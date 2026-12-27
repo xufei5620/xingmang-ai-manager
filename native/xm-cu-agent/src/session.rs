@@ -855,7 +855,7 @@ impl<D: Desktop> Operator<D> {
     /// 控件太多、有一块不回话、字太多发不完的，另说一声没读全。除了标题，一句弹窗自己的话都没读到的也一样：多半是画上去的，读不出来。
     fn read_dialog(&mut self, seen: &Observation) -> Option<Told> {
         let window = dialog_window(seen)?;
-        let mut waiting: Vec<Found<D::Node>> = self.desktop.root(&window.window_id).into_iter().map(|element| Found { element, listed: false, before_answer: false }).collect();
+        let mut waiting: Vec<Found<D::Node>> = self.desktop.root(&window.window_id).into_iter().map(|element| Found { element, listed: false, before: None }).collect();
         let mut found: Vec<Found<D::Node>> = Vec::new();
         let mut stopped = false;
         let mut visited = 0;
@@ -871,10 +871,10 @@ impl<D: Desktop> Operator<D> {
                 let listed = shown.listed || dialog::starts_list(&shown.element);
                 match self.desktop.children(&shown.element.node) {
                     Some(children) => {
-                        let answers: Vec<bool> = children.iter().map(dialog::takes_answer).collect();
+                        let answers: Vec<Option<Role>> = children.iter().map(|child| Some(child.role).filter(|_| dialog::takes_answer(child))).collect();
                         let own = |child: &Element<D::Node>| role == Role::Tab && rules::compact(&child.name) == rules::compact(&shown.element.name);
                         let inside = children.into_iter().enumerate().filter(|(_, child)| !own(child));
-                        let inside: Vec<Found<D::Node>> = inside.map(|(index, element)| Found { element, listed, before_answer: answers.get(index + 1) == Some(&true) }).collect();
+                        let inside: Vec<Found<D::Node>> = inside.map(|(index, element)| Found { element, listed, before: answers.get(index + 1).copied().flatten() }).collect();
                         waiting.extend(inside.into_iter().rev());
                     }
                     None => stopped = true,

@@ -12,8 +12,8 @@ pub(super) struct Found<Node> {
     pub element: Element<Node>,
     /// 在列表、表格里面。
     pub listed: bool,
-    /// 紧跟在它后面的那一个是等着填、等着选的。
-    pub before_answer: bool,
+    /// 紧跟在它后面的那一个是等着填、等着选的，是哪一种。
+    pub before: Option<Role>,
 }
 
 pub(super) struct Told {
@@ -34,19 +34,26 @@ pub(super) fn takes_answer<Node>(element: &Element<Node>) -> bool {
     }
 }
 
-/// 写在它左边同一行，或者就在它上面一行。
-fn is_beside(label: Rect, answer: Rect) -> bool {
+/// 写在它左边同一行，或者就在它上面一行的，隔开多远。
+fn gap(label: Rect, answer: Rect) -> Option<i32> {
     let shared = (label.y + label.height).min(answer.y + answer.height) - label.y.max(answer.y);
     let across = answer.x - (label.x + label.width);
     let down = answer.y - (label.y + label.height);
     let over = (label.x + label.width).min(answer.x + answer.width) - label.x.max(answer.x);
-    (shared * 2 >= label.height.min(answer.height) && (-4..=LABEL_GAP).contains(&across)) || (over > 0 && (-4..=label.height).contains(&down))
+    let aside = Some(across).filter(|across| shared * 2 >= label.height.min(answer.height) && (-4..=LABEL_GAP).contains(across));
+    aside.or(Some(down).filter(|down| over > 0 && (-4..=label.height).contains(down)))
 }
 
-fn is_label<Node>(found: &Found<Node>, answers: &[&Element<Node>]) -> bool {
-    let name = rules::compact(&found.element.name);
-    let is_for = |answer: &&Element<Node>| rules::compact(&answer.name) == name || matches!((found.element.bounds, answer.bounds), (Some(label), Some(answer)) if is_beside(label, answer));
-    found.element.role == Role::Text && (found.before_answer || answers.iter().any(is_for))
+/// 是说哪一格的：等着填的写 `Field`，等着在下拉框里选的写 `Pick`。不是一格的名字给 `None`。
+///
+/// 后面跟着的、同名的、离得最近的，有一个是下拉框就算：先后跟摆在哪不一定对得上，说不清的当成没读到选的是什么。
+fn read_label<Node>(found: &Found<Node>, answers: &[&Element<Node>]) -> Option<LineSource> {
+    let Element { role: Role::Text, name, bounds, .. } = &found.element else { return None };
+    let named = answers.iter().filter(|answer| rules::compact(&answer.name) == rules::compact(name)).map(|answer| answer.role);
+    let near = answers.iter().filter_map(|answer| Some((gap((*bounds)?, answer.bounds?)?, answer.role)));
+    let nearest = near.min_by_key(|(gap, role)| (*gap, *role != Role::ComboBox)).map(|(_, role)| role);
+    let kinds: Vec<Role> = named.chain(found.before).chain(nearest).collect();
+    (!kinds.is_empty()).then_some(if kinds.contains(&Role::ComboBox) { LineSource::Pick } else { LineSource::Field })
 }
 
 fn has_name<Node>(element: &Element<Node>) -> bool {
@@ -60,22 +67,24 @@ fn is_drawn_line<Node>(element: &Element<Node>) -> bool {
 }
 
 /// 这一个上写着的，每一样写在哪里。按钮、菜单、标签页、表头上的是它自己的名字，不是弹窗在问什么。
-fn read_lines<Node>(found: &Found<Node>, label: bool) -> Vec<(LineSource, &String)> {
+fn read_lines<Node>(found: &Found<Node>, label: Option<LineSource>) -> Vec<(LineSource, &String)> {
     let element = &found.element;
     let Element { role, name, value, .. } = element;
     let (named, holds) = match role {
         Role::ListItem | Role::DataItem | Role::TreeItem | Role::Cell => (LineSource::Data, LineSource::Data),
         // 有的软件把填着的字又当成名字报一遍。
         Role::Edit | Role::Document => (if value.as_ref() == Some(name) { LineSource::Data } else { LineSource::Field }, LineSource::Data),
-        Role::Text => (if label { LineSource::Field } else { LineSource::Said }, LineSource::Said),
+        Role::Text => (label.unwrap_or(LineSource::Said), LineSource::Said),
         Role::Link | Role::Image => (LineSource::Said, LineSource::Said),
         // 分组框的名字跟一格的名字一样，“收货信息”不是在问要不要收货。
         Role::Container | Role::Custom => (if element.holder == Holder::Section && rules::dialog::is_section_name(name) { LineSource::Field } else { LineSource::Shown }, LineSource::Shown),
         Role::CheckBox | Role::RadioButton => (LineSource::Choice, LineSource::Choice),
+        // 前面没有字，“付款方式”是下拉框自己的名字。别的名字不算：有的软件把选中的那一项当成名字报。
+        Role::ComboBox if !found.listed && rules::dialog::tells_how_to_pay(name) => return vec![(LineSource::Pick, name)],
         _ => return Vec::new(),
     };
     // 软件拿一段字、一张图当按钮，只写着“取消”的，跟真的按钮一样，不算弹窗说的。
-    let button = !found.listed && !label && matches!(role, Role::Text | Role::Link | Role::Image | Role::Container | Role::Custom) && rules::is_only_a_button(name);
+    let button = !found.listed && label.is_none() && matches!(role, Role::Text | Role::Link | Role::Image | Role::Container | Role::Custom) && rules::is_only_a_button(name);
     let lines = [(named, Some(name).filter(|_| !button)), (holds, value.as_ref())];
     lines.into_iter().filter_map(|(from, text)| Some((if found.listed { LineSource::Data } else { from }, text.filter(|text| !text.trim().is_empty())?))).collect()
 }
@@ -141,9 +150,9 @@ pub(super) fn tell<Node>(title: &str, found: &[Found<Node>], stopped: bool) -> T
     push(LineSource::Title, title);
     let (mut unread, mut said) = (stopped, false);
     for shown in found {
-        let label = !shown.listed && is_label(shown, &answers);
+        let label = if shown.listed { None } else { read_label(shown, &answers) };
         unread |= shown.element.unreadable;
-        said |= says_something(&shown.element, title, label);
+        said |= says_something(&shown.element, title, label.is_some());
         for (from, text) in read_lines(shown, label) {
             push(from, text);
         }

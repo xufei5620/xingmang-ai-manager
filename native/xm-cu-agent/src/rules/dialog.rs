@@ -236,7 +236,7 @@ fn sort_line(line: &DialogLine) -> Kind {
         LineSource::Choice => Kind::Choice,
         LineSource::Said if settled && !is_yes_no(text) => Kind::Field,
         LineSource::Shown if short && is_loud(text) && !settled => Kind::Shown,
-        LineSource::Shown | LineSource::Field if is_field_name(text) => Kind::Field,
+        LineSource::Shown | LineSource::Field | LineSource::Pick if is_field_name(text) => Kind::Field,
         _ if short && is_status_text(text) => Kind::Shown,
         _ => Kind::Said,
     }
@@ -255,6 +255,7 @@ fn without_file_names(text: &str) -> String {
 ///
 /// 窗口里不管哪里写着付款的词都算，列表里、一格的名字、勾选框上、输入框里的也算：真会付款的窗口，写法太多，认不全，多停几下比替客户付了钱好。
 /// 只放过说得清的：文件叫什么名字；列表里、格子里、勾选框上单独写着的“已付款”“付款记录”；写着“付款方式”“结算方式”，又看不出有钱要付的。
+/// “付款方式”是个下拉框的不放过：选的是什么没有读，里面说不定就是“余额支付”。
 /// 还没付的（“待付款”）不放过，写在列表里的也一样：这时候按“确定”，可能就是去付。
 fn may_pay(sorted: &[(Kind, &DialogLine)]) -> bool {
     let dialogs = &RULES.dialogs;
@@ -268,12 +269,21 @@ fn may_pay(sorted: &[(Kind, &DialogLine)]) -> bool {
             !instant && !is_speech(&value) && find_risk_word(&value) != Some(Word::Payment)
         })
     };
-    let is_clear = |text: &str| {
+    let is_clear = |text: &str, picked: bool| {
         let name = command_name(text);
-        (dialogs.paid_names.is_match(&compact(&name)) && !asks_something(text)) || is_terms(&name)
+        (dialogs.paid_names.is_match(&compact(&name)) && !asks_something(text)) || (!picked && is_terms(&name))
     };
-    let kept: Vec<&str> = written.iter().map(|(kind, text)| if !owes && matches!(kind, Kind::Choice | Kind::Field | Kind::Data) && is_clear(text) { "|" } else { text.as_str() }).collect();
+    let keep = |((kind, text), (_, line)): (&(Kind, String), &(Kind, &DialogLine))| {
+        let clear = !owes && matches!(kind, Kind::Choice | Kind::Field | Kind::Data) && is_clear(text, line.from == LineSource::Pick);
+        if clear { "|".to_string() } else { text.clone() }
+    };
+    let kept: Vec<String> = written.iter().zip(sorted).map(keep).collect();
     find_risk_word(&kept.join(" ")) == Some(Word::Payment)
+}
+
+/// “付款方式”“支付方式”“结算方式”这样，写着怎么付、什么时候付的一格。
+pub fn tells_how_to_pay(name: &str) -> bool {
+    is_field_name(name) && ends(&RULES.dialogs.settled_endings, name) && find_risk_word(name) == Some(Word::Payment)
 }
 
 fn split_sentences(text: &str) -> Vec<String> {
@@ -296,7 +306,7 @@ impl Words {
             choices: pick(Kind::Choice),
             fields: pick(Kind::Field),
             data: pick(Kind::Data),
-            is_form: sorted.iter().any(|(kind, line)| line.from == LineSource::Data || (line.from == LineSource::Field && *kind == Kind::Field)),
+            is_form: sorted.iter().any(|(kind, line)| line.from == LineSource::Data || (matches!(line.from, LineSource::Field | LineSource::Pick) && *kind == Kind::Field)),
             whole: join(&|_, _| true),
             unlabelled: join(&|kind, _| kind != Kind::Field),
             pays: may_pay(&sorted),

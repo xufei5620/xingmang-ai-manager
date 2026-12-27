@@ -145,7 +145,7 @@ export function sortDialogWords(lines: readonly DialogLine[]): DialogWords {
   const title = pick('title').join(' ')
   // 里面又写了一遍标题的，还是那个标题。
   const said = sorted.filter(({ kind, text }) => kind === 'said' && compactScreenText(withoutFileNames(text)) !== compactScreenText(title)).flatMap(({ text }) => splitSentences(text))
-  const isForm = sorted.some(({ from, kind }) => from === 'data' || (from === 'field' && kind === 'fields'))
+  const isForm = sorted.some(({ from, kind }) => from === 'data' || ((from === 'field' || from === 'pick') && kind === 'fields'))
   return {
     title,
     said,
@@ -189,18 +189,19 @@ const paidNames = /^(?:已经?(?:付款|支付|付清|付讫|结清|结算|结�
  *
  * 窗口里不管哪里写着付款的词都算，列表里、一格的名字、勾选框上、输入框里的也算：真会付款的窗口，写法太多，认不全，多停几下比替客户付了钱好。
  * 只放过说得清的：文件叫什么名字；列表里、格子里、勾选框上单独写着的“已付款”“付款记录”；写着“付款方式”“结算方式”，又看不出有钱要付的。
+ * “付款方式”是个下拉框的不放过：选的是什么没有读，里面说不定就是“余额支付”。
  */
-function mayPay(lines: ReadonlyArray<{ readonly kind: Kind, readonly text: string }>): boolean {
+function mayPay(lines: ReadonlyArray<DialogLine & { readonly kind: Kind }>): boolean {
   const written = lines.map(({ text }) => withoutFileNames(text))
   const has = (pattern: RegExp): boolean => written.some((text) => pattern.test(compactScreenText(text)))
   const [owes, isInstant] = [has(owingWords), has(instantWays)]
-  const isClear = (text: string): boolean => {
+  const isClear = (text: string, isPicked: boolean): boolean => {
     const name = commandName(text)
     const [isTerms, value = ''] = paymentTerms.exec(compactScreenText(name.replace(fieldTail, ''))) ?? []
-    return (paidNames.test(compactScreenText(name)) && !asksSomething(text)) || (isTerms !== undefined && !isInstant && !isSpeech(value) && findRiskWord(value) !== 'payment')
+    return (paidNames.test(compactScreenText(name)) && !asksSomething(text)) || (isTerms !== undefined && !isPicked && !isInstant && !isSpeech(value) && findRiskWord(value) !== 'payment')
   }
   const isWatched = (kind: Kind): boolean => kind === 'title' || kind === 'said' || kind === 'shown'
-  return findRiskWord(lines.map(({ kind }, index) => !owes && !isWatched(kind) && isClear(written[index]) ? '|' : written[index]).join(' ')) === 'payment'
+  return findRiskWord(lines.map(({ from, kind }, index) => !owes && !isWatched(kind) && isClear(written[index], from === 'pick') ? '|' : written[index]).join(' ')) === 'payment'
 }
 
 /** 弹窗自己写着的：标题、说的话、单独摆着的那几个字、“删除原因”“付款金额”这样的一格。 */

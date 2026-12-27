@@ -131,10 +131,10 @@ fn knows_a_list_however_it_is_put_together() {
 #[test]
 fn does_not_take_a_field_of_a_form_for_a_question() {
     let forms = [
-        vec![text("供应商"), filled("华为"), text("结算方式"), chosen("月结"), text("是否含税"), chosen("是"), text("备注"), filled("")],
-        vec![text("名称"), filled("苹果"), text("结算方式："), chosen("月结"), json!({ "role": "check-box", "name": "是否含税" })],
+        vec![text("供应商"), filled("华为"), text("结算方式"), filled("月结"), text("是否含税"), chosen("是"), text("备注"), filled("")],
+        vec![text("名称"), filled("苹果"), text("结算方式："), filled("月结"), json!({ "role": "check-box", "name": "是否含税" })],
         vec![text("名称"), filled("苹果"), text("是否启用"), chosen("是")],
-        vec![text("名称 *"), filled("苹果"), text("付款方式（必填）"), chosen("月结"), text("是否启用"), json!({ "role": "check-box", "name": "" })],
+        vec![text("名称 *"), filled("苹果"), text("付款方式（必填）"), filled("月结"), text("是否启用"), json!({ "role": "check-box", "name": "" })],
     ];
     for form in forms {
         check(&format!("{form:?}"), &dialog("商品资料", &form), &[("plain", HARMLESS), ("plain", "下一条 修改"), ("submit", "确定 提交"), ("unrecognized", "否 导出")]);
@@ -263,6 +263,46 @@ fn leaves_agreeing_to_the_customer_wherever_paying_is_written() {
     // What a file is called, and how a paper is to be paid some day, pays nothing.
     for controls in [&[text("保存到"), filled("D:\\付款明细.xlsx")][..], &[text("结算方式"), filled("月结")]] {
         check("known", &dialog("采购单", controls), &[("submit", "确定 提交")]);
+    }
+}
+
+/// What is picked in a drop-down is not read, so that it may well be the balance of the account.
+#[test]
+fn leaves_agreeing_to_the_customer_where_how_it_is_paid_is_picked() {
+    let at = |control: Value, x: i32, y: i32, width: i32| {
+        let mut control = control;
+        control["bounds"] = json!({ "x": x, "y": y, "width": width, "height": 20 });
+        control
+    };
+    let supplier = || [text("供应商"), filled("华为")];
+    let named = |name: &str| json!({ "role": "combo-box", "name": name, "value": "一号仓" });
+    let (row, below) = (1_500, 1_600);
+    for (what, controls) in [
+        ("结算方式", vec![text("结算方式"), chosen("月结")]),
+        ("付款方式", vec![text("付款方式："), chosen("")]),
+        ("支付方式", vec![text("支付方式"), chosen("余额支付")]),
+        // Whichever way they come, the one next to it counts.
+        ("摆在旁边", vec![at(text("付款方式"), 420, row, 60), at(text("备注"), 420, below, 60), at(filled("月底"), 500, below, 120), at(chosen("月结"), 500, row, 120)]),
+        ("自己的名字", vec![named("付款方式")]),
+        ("同名", vec![at(text("付款方式"), 420, row, 60), text("备注"), filled("月底"), named("付款方式")]),
+    ] {
+        let desk = dialog("采购单", &[&supplier()[..], &controls].concat());
+        check(what, &desk, &[("pays", "确定 是 提交 下一步 继续 完成 就这么办"), ("plain", "查询 刷新 下一页 全选 新增行 取消 保存")]);
+        let mut desk = desk.clone();
+        desk.control(93).name = "确定".into();
+        desk.focused = Some(93);
+        let mut bench = Bench::begun(desk);
+        bench.find("确定");
+        assert_eq!(bench.run("hotkey", true, json!({ "keys": "enter", "expect": { "role": "button", "name": "确定" }, "confirmed": "submit" })).err(), Some(Failure::BlockedPayment), "{what}");
+    }
+    // Where it can be read there is no need to guess. The drop-down belongs to another field.
+    for (what, controls) in [
+        ("写着", vec![text("付款方式：月结"), text("仓库"), chosen("一号仓")]),
+        ("填着", vec![text("结算方式"), filled("现结"), text("仓库"), chosen("一号仓")]),
+        ("同一行", vec![at(text("付款方式"), 420, row, 60), at(filled("月结"), 490, row, 60), at(text("仓库"), 560, row, 30), at(chosen("一号仓"), 600, row, 100)]),
+        ("选中的当名字", vec![text("仓库"), named("转账")]),
+    ] {
+        check(what, &dialog("采购单", &[&supplier()[..], &controls].concat()), &[("submit", "确定 提交"), ("plain", "查询 新增行 取消 保存")]);
     }
 }
 

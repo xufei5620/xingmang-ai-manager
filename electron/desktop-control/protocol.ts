@@ -251,10 +251,10 @@ export interface AgentWindowOwner {
 /**
  * 弹窗里的一行字写在哪里。拿来判的只有弹窗自己说的话，所以要分清，见 dialog-words.ts。
  *
- * `title` 标题；`said` 写着的一段字、一个链接；`field` 输入框前面那几个字、输入框自己的名字；`shown` 框框、认不出的控件上写着的；`choice` 勾选框、单选上写着的；
+ * `title` 标题；`said` 写着的一段字、一个链接；`field` 输入框前面那几个字、输入框自己的名字；`pick` 下拉框前面的，选的是什么没有读；`shown` 框框、认不出的控件上写着的；`choice` 勾选框、单选上写着的；
  * `data` 列表、表格的一行里的，输入框里填着的。拿不准的写 `said`。
  */
-export const dialogLineSources = ['title', 'said', 'field', 'shown', 'choice', 'data'] as const
+export const dialogLineSources = ['title', 'said', 'field', 'pick', 'shown', 'choice', 'data'] as const
 
 export interface DialogLine {
   readonly from: (typeof dialogLineSources)[number]

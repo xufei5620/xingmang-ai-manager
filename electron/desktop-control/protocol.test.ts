@@ -74,7 +74,7 @@ describe('desktop agent answers', () => {
     for (const dialogUnread of [undefined, null, 1, 'true']) expect(answer('observe', { ...observation(), dialogUnread }), String(dialogUnread)).toBeNull()
     expect(answer('observe', observation({ dialogUnread: true }))).toMatchObject({ payload: { dialogUnread: true } })
     // Every line of a dialog says where it is written.
-    const lines = [{ from: 'title', text: '提示' }, { from: 'said', text: '要保存吗？' }, { from: 'field', text: '备注' }, { from: 'shown', text: '说明' }, { from: 'choice', text: '不再提示' }, { from: 'data', text: '张三' }]
+    const lines = [{ from: 'title', text: '提示' }, { from: 'said', text: '要保存吗？' }, { from: 'field', text: '备注' }, { from: 'pick', text: '仓库' }, { from: 'shown', text: '说明' }, { from: 'choice', text: '不再提示' }, { from: 'data', text: '张三' }]
     for (const dialog of [null, [], lines, [{ from: 'said', text: '长'.repeat(1_000) }], Array.from({ length: 400 }, () => ({ from: 'data', text: '长'.repeat(900) }))]) {
       expect(answer('observe', { ...observation(), dialog })).toMatchObject({ payload: { dialog } })
     }

@@ -142,6 +142,21 @@ describe('what a dialog says', () => {
     expect(told(['field', '付款方式'], ['choice', '转账'])).toEqual(left)
   })
 
+  it('leaves agreeing to the customer where how it is paid is picked from a drop-down', () => {
+    const order: readonly Written[] = [['title', '采购单'], ['field', '供应商'], ['data', '华为']]
+    for (const text of ['付款方式', '结算方式：', '支付方式', '付款方式（必填）*']) {
+      for (const rest of [[], [['data', '月结']]] as const) {
+        const picked = [...order, ['pick', text], ...rest] as const
+        expect([agreeing.map((name) => press(name, ...picked)), enter(...picked)].flat(), text).toEqual(Array.from({ length: agreeing.length + 1 }, () => 'payment'))
+        expect(['查询', '刷新', '下一页', '全选', '新增行', '取消', '保存'].map((name) => press(name, ...picked)), text).toEqual(Array.from({ length: 7 }, () => 'plain'))
+      }
+    }
+    // 别的都跟输入框前面的一样。
+    expect(press('确定', ...order, ['pick', '仓库'])).toBe('submit')
+    expect(press('确定', ...order, ['field', '结算方式'], ['data', '月结'], ['pick', '仓库'])).toBe('submit')
+    expect(words(['title', '付款单录入'], ['pick', '仓库'])).toMatchObject({ fields: ['仓库'], isForm: true, spoken: null })
+  })
+
   it('takes an ordinary button for an answer only where the dialog itself asks', () => {
     const asks = (name: string, ...written: readonly Written[]): boolean => mayAnswerDialog(name, words(...written))
     expect(asks('查询', ['title', '库存查询'], ['field', '商品名称'])).toBe(false)

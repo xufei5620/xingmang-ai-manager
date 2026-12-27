@@ -57,9 +57,9 @@ const spoken = [
   '', '已经有同名文件', '付款方式 月结', '保存后立即付款，确定吗', '保 存 后付款，并覆盖原来的', '保存后将自动提交审核，是否继续？', '保存后将删除原来的单子', '要保存吗？不 保 存 的会丢失', "Save it? If you don't save, it is lost", 'Save and pay now', '返回后已填的内容将清空，要返回吗', '要返回首页吗', '请稍后再试', '以后不再提醒',
 ]
 
-/** 一个弹窗一行，每个字写在哪里：`=` 标题，`-` 一格的名字，`+` 勾选框，`*` 框框，`|` 列表里的、填着的，别的是弹窗说的话。 */
+/** 一个弹窗一行，每个字写在哪里：`=` 标题，`-` 一格的名字，`~` 下拉框的名字，`+` 勾选框，`*` 框框，`|` 列表里的、填着的，别的是弹窗说的话。 */
 function parseForm(form: string): readonly DialogLine[] {
-  const sources = { '=': 'title', '-': 'field', '*': 'shown', '+': 'choice', '|': 'data' } as const
+  const sources = { '=': 'title', '-': 'field', '~': 'pick', '*': 'shown', '+': 'choice', '|': 'data' } as const
   return form.split(' / ').map((line) => {
     const from = Object.entries(sources).find(([mark]) => line.startsWith(mark))?.[1]
     return from ? { from, text: line.slice(1) } : { from: 'said', text: line }
@@ -79,12 +79,13 @@ const forms = [
   '=采购单 / -金额 / |816.00 / +保存后立即付款', '=采购单 / -金额 / |816.00 / +同时付款', '=采购单 / -付款方式 / +转账 / +月结', '=采购单 / -付款方式 / +现金 / +月结', '=采购单 / -付款方式 / |余额', '=采购单 / -付款方式 / +转账 / +同时付款', '=采购单 / |结算方式：月结', '=采购单 / |结算方式：银行转账', '=采购单 / -结算方式 / -付款记录 / 确定要删除吗？',
   '=采购入库 / -供应商 / +确定后自动扣款', '=采购单 / +停用 / +作废', '=采购单 / +同时作废原单', '=另存为 / -名称 / |a / +同时删除原文件', '=另存为 / +删除原文件 / +同时付款', '=提示 / 保存后将自动提交审核 / +同时付款', '=提示 / 请核对以下信息 / |付款金额 / |816.00 / |收款人 / |张三', '=提示 / |付款金额：816.00', '=提示 / +立即付款 / +稍后付款', '=提示 / |请支付 816.00 元',
   '=提示 / “确认付款 ¥816.00”的更改', '=提示 / 是否保存对“付款 816 元”的更改？', '=提示 / 是否保存对“付款明细2026”的更改？', '=提示 / Save changes to "Pay $816"?', '=提示 / Save changes to "Payment 2026"?', '=提示 / “转账 1,200”的更改', '=提示 / 没存', '=提示 / 您有内容没存，确定离开？', '=提示 / |没有存盘', '=提示 / -还没存的单号', '=提示 / 没有存货',
+  '=采购单 / -供应商 / |华为 / ~结算方式', '=采购单 / ~付款方式： / -备注', '=提示 / ~支付方式', '=提示 / ~付款方式', '=提示 / ~付款记录', '=提示 / ~付款金额', '=提示 / ~仓库 / 要保存更改吗？', '=付款单录入 / ~仓库', '=提示 / ~删除原因', '=提示 / ~是否现在付款',
 ].map(parseForm)
 
-/** 每个词都写在每一处看一遍。 */
+/** 每个词都写在每一处看一遍。下拉框前面的跟输入框前面的只差在“付款方式”上，见 `forms`。 */
 function writtenDialogs(): ReadonlyArray<readonly DialogLine[]> {
   const texts = [...new Set([...spoken.filter((text) => text !== null), ...forms.flatMap((lines) => lines.map(({ text }) => text)), ...stands, ...extraNames, ...retreatNames, '供应商', '审核人', '登录名', '付款人', '付款单', '购买数量', '确认付款金额', '是否开票', '是否打印', '是否需要发票', '是否退款', '覆盖到', '备份位置', '未存内容'])]
-  return [...forms, ...texts.flatMap((text) => dialogLineSources.map((from) => [{ from, text }]))]
+  return [...forms, ...texts.flatMap((text) => dialogLineSources.filter((from) => from !== 'pick').map((from) => [{ from, text }]))]
 }
 
 const retreatNames = ['取消', '关闭', '返回', '稍后', '否', '不', '不用了', '保存', '确定', '是', 'Cancel', 'Close', 'No', 'Save', 'OK', '×', '取 消', '否(N)', '保存(S)', '取消(&C)', '不保存(N)', '返 回', 'Back', '稍后提醒', '以后再说', '暂不', 'Later', 'Maybe later', 'Not now', 'x']
