@@ -1,12 +1,13 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { APP_CENTER_DISPLAY_NAMES } from '../../../core/app-center-contract'
 import type { MailAppState, MailEvent, MailReport } from '../../../core/mail-contract'
 import { mailBodies, mailState, miaTranslation, todayReport } from '../../fixtures/mail'
 import { describeDisclosure } from '../../pages/mail/mail-view'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
 import { HostApp } from '../HostApp'
-import { createInitialHostState } from '../host-state'
+import { createInitialHostState, type HostUiState } from '../host-state'
 import { createMailController, createMailPageMemory, type MailApi } from './mail-controller'
 import { mailPage } from './MailPage'
 
@@ -262,12 +263,19 @@ describe('mail controller', () => {
 describe('mail page', () => {
   const bridge = { domains: { list: async () => ok(['mail']), forSession: () => ({ mail: { getState: async () => ok(mailState), subscribe: () => () => undefined } }) as unknown as UiDomainApis } } as unknown as XingmangUiBridgeApi
   const signedIn = { ...createInitialHostState(), phase: 'signed-in' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
-  const draw = (readyDomains: readonly string[]) => renderToStaticMarkup(<HostApp bridge={bridge} pages={[mailPage]} initialState={signedIn} initialReadyDomains={readyDomains} initialPageId="mail" />)
+  const draw = (readyDomains: readonly string[], state: HostUiState = signedIn) => renderToStaticMarkup(<HostApp bridge={bridge} pages={[mailPage]} initialState={state} initialReadyDomains={readyDomains} initialPageId="mail" />)
 
-  it('has an entry only while the main process serves mail', () => {
+  it('has an entry only while the main process serves mail, under the name the app center uses', () => {
     expect(draw(['mail'])).toContain('正在读取')
-    expect(draw(['mail'])).toContain('每日邮件')
-    expect(draw([])).not.toContain('每日邮件')
+    expect(draw(['mail'])).toContain(APP_CENTER_DISPLAY_NAMES.mail)
+    expect(draw([])).not.toContain(APP_CENTER_DISPLAY_NAMES.mail)
+    expect(mailPage.entry).toEqual({ label: APP_CENTER_DISPLAY_NAMES.mail, icon: 'mail-open' })
+  })
+
+  it('does not ask to sign in while the sign-in is being restored', () => {
+    const html = draw(['mail'], { ...signedIn, phase: 'restoring', authenticated: false, restoringMessage: '网络恢复后将自动登录' })
+    expect(html).toContain('登录恢复后显示邮件汇报')
+    expect(html).not.toContain('请先登录')
   })
 
   it('says before agreeing where the mail goes and what is not promised', () => {

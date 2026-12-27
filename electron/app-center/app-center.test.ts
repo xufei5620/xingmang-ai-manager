@@ -68,6 +68,21 @@ function createFixture(overridden: { directory?: string; store?: AppChoiceStore;
 }
 
 describe('app center choices', () => {
+  it('keeps an app off the sidebar once the customer took it off, over a restart', async () => {
+    const fixture = createFixture()
+    expect(await fixture.chosen()).toContain('mail')
+    const kept = defaultMyAppIds.filter((appId) => appId !== 'mail')
+    await fixture.service.setMyApps({ appIds: kept })
+    expect(fs.readFileSync(path.join(fixture.directory, 'xm-7.json'), 'utf8')).toBe(`${JSON.stringify({ version: 1, appIds: kept })}\n`)
+    const reopened = createFixture({ directory: fixture.directory })
+    expect((await reopened.chosen()).sort()).toEqual([...kept].sort())
+    // 换成别人再换回来，也还是他自己定的那样。
+    reopened.switchTo(lease(8, 2))
+    expect(await reopened.chosen()).toContain('mail')
+    reopened.switchTo(lease(7, 3))
+    expect(await reopened.chosen()).not.toContain('mail')
+  })
+
   it('starts with the same apps the sidebar shows by default', async () => {
     const ids: Partial<Record<AppCenterAppId, string>> = { workbench: 'coding', canvas: 'canvas', companion: 'bots', compare: 'group-chat', mail: 'mail' }
     // 主进程的类型检查不收 .tsx，所以读源码核对，不直接引界面那份。

@@ -20,7 +20,7 @@ import {
 } from './mail-run'
 import { MailStoreError, type MailStore, type StoredMailData } from './mail-store'
 import { normalizeSpace, splitMailParagraphs } from './mail-text'
-import { mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential, resolveMailHost } from './providers'
+import { describeRefusal, mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential, resolveMailHost } from './providers'
 
 export interface MailServiceOptions {
   readonly createStore: (owner: RealmAccountOwner, isCurrent: () => boolean) => MailStore
@@ -363,8 +363,10 @@ export function createMailService(options: MailServiceOptions): MailService {
     for (const mailboxId of connected) session.mailboxControllers.set(mailboxId, new AbortController())
     session.isLoaded = true
     armSchedule(session)
-    void refreshOptions(session)
+    if (needsOptions(session)) void refreshOptions(session)
     tick(session)
+    // 页面可能比这里先打开，那时回的是“请先登录”。
+    emitState(session)
   }
 
   function armSchedule(session: Session): void {
@@ -467,6 +469,14 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   // —— 型号 ——
+
+  /**
+   * 问一遍要挨个读账号能用的分组，历史账号还会因此签出密钥。没连邮箱的客户用不上，
+   * 不能因为软件里有这个功能，每个人一登录就问一次。
+   */
+  function needsOptions({ profile }: Session): boolean {
+    return profile.mailboxes.length > 0
+  }
 
   function refreshOptions(session: Session): Promise<void> {
     session.readingOptions ??= (async () => {
@@ -648,7 +658,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       mailboxes: session.profile.mailboxes.map((mailbox) => {
         const outcome = outcomes.find(({ mailboxId }) => mailboxId === mailbox.mailboxId)
         if (!outcome) return mailbox
-        if (outcome.failure !== null) return { ...mailbox, health: outcome.failure === 'credential' ? 'credential-invalid' as const : 'unreachable' as const, missedSince: resolveMissedSince(started, mailbox) }
+        if (outcome.failure !== null) return { ...mailbox, health: outcome.failure === 'unreachable' ? 'unreachable' as const : 'credential-invalid' as const, missedSince: resolveMissedSince(started, mailbox) }
         // 连接时数过最近 30 天的，第一次收到的这些已经在里面了。
         const isCounted = mailbox.receivedUntil === null && mailbox.senders.length > 0
         const { missedSince: _missedSince, ...rest } = mailbox
@@ -952,7 +962,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         signal: AbortSignal.any([session.controller.signal, controller.signal, AbortSignal.timeout(CONNECT_TIMEOUT_MS)]), ...(options.openSocket ? { openSocket: options.openSocket } : {}),
       }).catch((error: unknown) => {
         requireCurrent(session)
-        if (error instanceof MailConnectionError && error.failure === 'credential') throw new MailFailure('CREDENTIAL_REJECTED', '授权码不正确，请检查后重试')
+        if (error instanceof MailConnectionError && error.failure !== 'unreachable') throw new MailFailure('CREDENTIAL_REJECTED', describeRefusal(providerId, error.failure))
         throw new MailFailure('MAILBOX_UNREACHABLE', '暂时无法连接邮箱，请检查网络后重试', { retryable: true })
       })
       let mailbox: StoredMailbox
@@ -971,6 +981,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         throw error
       }
       emitState(session)
+      if (session.aiOptionsReadAt === null) void refreshOptions(session)
       // 数一数最近谁常来信。做不成也不影响连接，不让客户等。
       void collectFrequentSenders(opened, now())
         .then((senders) => changeProfile(session, (profile) => ({ ...profile, mailboxes: profile.mailboxes.map((candidate) => candidate.mailboxId === mailbox.mailboxId ? { ...candidate, senders } : candidate) })))
@@ -1066,6 +1077,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   return {
     getState: () => answer(async (session) => {
       const { aiOptionsReadAt } = session
+      if (!needsOptions(session)) return buildState(session)
       if (aiOptionsReadAt === null) await waitAtMost(refreshOptions(session), OPTIONS_WAIT_MS)
       else if (now().getTime() - aiOptionsReadAt > OPTIONS_FRESH_MS) void refreshOptions(session)
       return buildState(session)

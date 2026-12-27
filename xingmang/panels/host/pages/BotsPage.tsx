@@ -28,7 +28,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
       service: () => latest.current.domains.bots,
       newId: () => crypto.randomUUID(),
       showToast: (message) => latest.current.showToast(message),
-      onOpenMail: () => open('mail', '每日邮件暂未开放'),
+      onOpenMail: () => open('mail', '邮件汇报暂未开放'),
       onRecharge: () => open('recharge', '暂时无法充值'),
       onChangeStartAtLogin: () => open('settings', '请在设置中更改开机自动启动'),
     })

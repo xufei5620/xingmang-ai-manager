@@ -36,6 +36,45 @@ function diskText(bench: MailBench): string {
   return [...bench.disk.files.values()].join('\n')
 }
 
+describe('before a mailbox is connected', () => {
+  it('asks nobody anything and writes nothing: at start, sign-in, another account, or the daily time', async () => {
+    const bench = await createMailBench()
+    function expectNothing(moment: string): void {
+      expect(bench.model.listCount, moment).toBe(0)
+      expect(bench.model.calls, moment).toEqual([])
+      expect(Object.values(bench.servers).flatMap(({ hosts }) => hosts), moment).toEqual([])
+      expect(bench.disk.files.size, moment).toBe(0)
+      expect(bench.errors, moment).toEqual([])
+      expect(bench.service.countRunning(), moment).toBe(0)
+    }
+    expectNothing('start')
+    await bench.service.switchAccount(null)
+    await bench.service.switchAccount({ ...leaseA, sessionRevision: 3 })
+    await bench.settle()
+    expectNothing('sign-in')
+    await bench.service.switchAccount(leaseB)
+    await bench.settle()
+    expectNothing('another account')
+    await bench.advance(3 * DAY)
+    bench.service.wake()
+    await bench.settle()
+    expectNothing('daily time')
+    unwrap(await bench.service.getState())
+    expectNothing('page opened')
+  })
+
+  it('knows the models as soon as a mailbox is connected, and at the next start', async () => {
+    const bench = await createConnected()
+    const known = { aiOptions: [{ family: 'deepseek', available: true }, { family: 'claude', available: true }] }
+    expect(unwrap(await bench.service.getState())).toMatchObject(known)
+    expect(bench.model.listCount).toBe(1)
+    await bench.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk })
+    expect(reopened.model.listCount).toBe(1)
+    expect(unwrap(await reopened.service.getState())).toMatchObject(known)
+  })
+})
+
 describe('connecting a mailbox', () => {
   it('checks the password with the real server and never gives it back', async () => {
     const bench = await createMailBench()
@@ -58,6 +97,44 @@ describe('connecting a mailbox', () => {
     expect(codeOf(await bench.service.connectMailbox({ providerId: 'netease', address: 'lin@163.com', credential }))).toBe('MAILBOX_UNREACHABLE')
     expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
     expect(bench.disk.files.size).toBe(0)
+  })
+
+  it('says what to do next when it cannot connect', async () => {
+    const bench = await createMailBench()
+    async function sayFor(providerId: 'qq' | 'netease' | 'icloud' | 'gmail', change: { greeting?: string; login?: string }) {
+      Object.assign(bench.servers[providerId].options, { greeting: change.greeting, answer: (command: string) => command === 'LOGIN' ? change.login : undefined })
+      const result = await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential })
+      return result.ok ? 'ok' : result.error.customerMessage
+    }
+    // QQ 不管是授权码错还是服务没开，回的都是同一句，分不出来，两样都得说。
+    const unclear = 'NO Login fail. Account is abnormal, service is not open, password is incorrect, login frequency limited, or system is busy.'
+    const wrongOrOff = '授权码不正确，或邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。'
+    expect(await sayFor('qq', { login: unclear })).toBe(wrongOrOff)
+    expect(await sayFor('netease', { login: 'NO LOGIN Login error or password error' })).toBe(wrongOrOff)
+    expect(await sayFor('icloud', { login: 'NO [AUTHENTICATIONFAILED] Authentication Failed' })).toBe('App 专用密码不正确，请重新生成并粘贴')
+    expect(await sayFor('gmail', { login: 'NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)' })).toBe('应用专用密码不正确，请重新生成并粘贴')
+
+    const off = '邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。'
+    expect(await sayFor('qq', { login: 'NO Login fail. IMAP service is not open.' })).toBe(off)
+    expect(await sayFor('netease', { login: 'NO LOGIN IMAP service disabled' })).toBe(off)
+    expect(await sayFor('gmail', { login: 'NO [ALERT] Your account is not enabled for IMAP use. (Failure)' })).toBe('邮箱未开启 IMAP 服务。请在邮箱网页的设置中开启，然后重试。')
+
+    // 断网、服务器忙，跟授权码没关系。
+    for (const change of [{ greeting: '* BYE' }, { login: 'NO [UNAVAILABLE] busy' }, { login: 'close' }]) expect(await sayFor('qq', change)).toBe('暂时无法连接邮箱，请检查网络后重试')
+    expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
+    expect(await bench.service.runNow({ clientRequestId: nextRequestId() })).toMatchObject({ ok: false, error: { customerMessage: '请先同意并开始使用' } })
+    expect(await bench.service.acceptAndStart({ clientRequestId: nextRequestId(), aiFamily: 'deepseek' })).toMatchObject({ ok: false, error: { customerMessage: '请先连接邮箱' } })
+  })
+
+  it('stops asking, like for a wrong password, a mailbox whose service was switched off later', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.answer = (command) => command === 'LOGIN' ? 'NO Login fail. IMAP service is not open.' : undefined
+    await bench.runNow()
+    expect(unwrap(await bench.service.getState()).mailboxes).toMatchObject([{ health: 'credential-invalid' }])
+    const connections = bench.servers.qq.hosts.length
+    await bench.advance(DAY)
+    expect(bench.servers.qq.hosts).toHaveLength(connections)
   })
 
   it('keeps one mailbox per provider and reconnects only the same address', async () => {

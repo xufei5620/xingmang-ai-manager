@@ -113,6 +113,38 @@ describe('buildDraftParts', () => {
     for (const [source, draft, shown] of cases) expect(show(draft, [source]), `${source} -> ${draft}`).toBe(shown)
   })
 
+  it('leaves the time open when it belongs to another appointment in the mail', () => {
+    const two = '周三下午 3 点看样，周五上午 10 点签约。'
+    const cases: readonly (readonly [string, string, string])[] = [
+      [two, '周三上午 10 点看样，周五下午 3 点签约。', '周三[日期]看样，周五[日期]签约。'],
+      [two, '周三下午 3 点看样，周五上午 10 点签约。', '周三下午 3 点看样，周五上午 10 点签约。'],
+      [two, '周三 15:00 看样，周五 10 点签约。', '周三 15:00 看样，周五 10 点签约。'],
+      [two, '星期三 10:00 看样。', '星期三 [日期] 看样。'],
+      [two, '上午 10 点可以，下午 3 点也可以。', '上午 10 点可以，下午 3 点也可以。'],
+      ['1 月 5 日（周三）下午 3 点看样，1 月 7 日（周五）上午 10 点签约。', '周三下午 3 点见，1 月 7 日上午 10 点见。', '周三下午 3 点见，1 月 7 日上午 10 点见。'],
+      ['1 月 5 日（周三）下午 3 点看样，1 月 7 日（周五）上午 10 点签约。', '5 日上午 10 点见。', '5 日[日期]见。'],
+      ['明天 14:00 开会，后天 9:30 复盘。', '明天 9:30 开会，后天 14:00 复盘。', '明天 [日期] 开会，后天 [日期] 复盘。'],
+      ['明晚 8 点吃饭，后天早上 8 点出发。', '后天晚上 8 点吃饭。', '后天[日期]吃饭。'],
+      ['Wednesday at 3 pm for samples, Friday at 10 am to sign.', 'See you Wednesday at 10 am and Friday at 3 pm.', 'See you Wednesday at [日期] and Friday at [日期].'],
+      ['Meet at 3 pm on Wednesday, or at 10 am on Friday.', '10 am on Wednesday works.', '[日期] on Wednesday works.'],
+      ['Meet at 3 pm on Wednesday, or at 10 am on Friday.', '3 pm on Wednesday works.', '3 pm on Wednesday works.'],
+      ['Meet at 3 pm on Wednesday, or at 10 am on Friday.', '周五上午 10 点可以。', '周五上午 10 点可以。'],
+      // 同一个时间给了两天，或者时间单独说的，哪天都行。
+      ['周三、周五都是下午 3 点。', '周三下午 3 点见。', '周三下午 3 点见。'],
+      ['周三或周五，下午 3 点见。', '周三下午 3 点见。', '周三下午 3 点见。'],
+      ['周三下午 3 点看样，周五下午 3 点签约。', '周五下午 3 点见。', '周五下午 3 点见。'],
+      ['周三可以吗？下午 3 点以后我都在。', '周三下午 3 点见。', '周三下午 3 点见。'],
+      ['周三下午 3 点看样。周五也有空，时间您定。', '周五下午 3 点见。', '周五[日期]见。'],
+      // 信里前面说了下周三，后面只写周三：是同一天，不留空。
+      ['我们下周三见。周三下午 3 点可以吗？', '下周三下午 3 点可以。', '下周三下午 3 点可以。'],
+      ['我们 1 月 5 日见。5 日下午 3 点可以吗？', '1 月 5 日下午 3 点可以。', '1 月 5 日下午 3 点可以。'],
+      ['下周三下午 3 点看样，这周三上午 10 点先通个电话。', '下周三上午 10 点见。', '下周三[日期]见。'],
+    ]
+    for (const [source, draft, shown] of cases) expect(show(draft, [source]), `${source} -> ${draft}`).toBe(shown)
+    // 客户自己说的那句也算数，不管信里怎么写。
+    expect(show('周三上午 10 点见。', [two, '改到周三上午 10 点'])).toBe('周三上午 10 点见。')
+  })
+
   it('tells twelve at noon from twelve at night, and from zero', () => {
     const noon = ['中午 12 点', '下午 12 点', '12 pm', 'noon', '12 noon']
     const start = ['凌晨 12 点', '0 点', '零点', '凌晨 0 点', '0:00', '12 am', '12:00 a.m.']
