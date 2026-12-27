@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { MAIL_DOMAINS, MAIL_REGIONAL_DOMAINS } from '../../../core/mail-contract'
 import { mailNow, mailState, partlyFailedReport, quietReport, stoppedReport, todayReport } from '../../fixtures/mail'
 import {
-  checkCredential, countUnanalyzed, credentialGuides, describeDeadline, draftKey, formatReceivedAt, groupMails, listReportDays, localDate, mailDomains, mailProviderIds, mailRegionalDomains, nameDay, reportHeadline, reportTitle, showTime, stepDailyTime,
+  checkCredential, countUnanalyzed, credentialGuides, describeDeadline, draftKey, formatReceivedAt, groupMails, listReportDays, localDate, mailDomains, mailProviderIds, mailRegionalDomains, nameDay, needsGoogleConfirmation, reportHeadline, reportTitle, showTime, stepDailyTime,
 } from './mail-view'
 
 const today = localDate(mailNow)
@@ -14,6 +14,24 @@ describe('credentialGuides', () => {
       const words = steps.map(({ title, note = '' }) => title + note).join()
       for (const shown of [picture.title, picture.rows[picture.target], picture.action]) expect(words, providerId).toContain(shown)
     }
+  })
+})
+
+describe('needsGoogleConfirmation', () => {
+  it('only asks for a complete address with an unknown suffix when Gmail is selected', () => {
+    for (const providerId of mailProviderIds) {
+      expect(needsGoogleConfirmation(providerId, ' lin@mail.company.example ')).toBe(providerId === 'gmail')
+    }
+    for (const address of ['', 'lin@', '@company.example', 'lin@company', 'li n@company.example', 'a@b@company.example']) {
+      expect(needsGoogleConfirmation('gmail', address), address).toBe(false)
+    }
+  })
+
+  it('keeps known providers and unsupported personal mail out of the confirmation step', () => {
+    for (const suffix of [...Object.keys(MAIL_DOMAINS), 'hotmail.co.uk', 'yahoo.jp', 'outlook.com.au']) {
+      expect(needsGoogleConfirmation('gmail', ` lin@${suffix.toUpperCase()} `), suffix).toBe(false)
+    }
+    expect(needsGoogleConfirmation('gmail', 'lin@gmail.com.example')).toBe(true)
   })
 })
 

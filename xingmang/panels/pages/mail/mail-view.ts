@@ -117,6 +117,15 @@ export function findMailOwner(address: string): MailProviderId | null {
   return findDomain(address)?.providerId ?? null
 }
 
+function isCompleteAddress(address: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())
+}
+
+/** 公司域名可能由 Google 托管。已知但不支持的邮箱也没有 owner，仍要按原规则拒绝。 */
+export function needsGoogleConfirmation(providerId: MailProviderId, address: string): boolean {
+  return providerId === 'gmail' && isCompleteAddress(address) && findDomain(address) === null
+}
+
 function nameAddress(name: string): string {
   return `${name}${name.endsWith('箱') ? '' : ' '}的地址`
 }
@@ -158,7 +167,7 @@ function describeCredentialProblem(providerId: MailProviderId, credential: strin
  * 填的是另一家的地址时，授权码多半也是那一家的，不挑它的错。
  */
 export function checkCredential(providerId: MailProviderId, address: string, credential: string, place: SwitchPlace = 'left'): CredentialProblems {
-  const isComplete = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())
+  const isComplete = isCompleteAddress(address)
   const misplaced = isComplete ? describeAddressProblem(providerId, address, place) : null
   if (misplaced !== null) return { address: misplaced }
   const refused = describeCredentialProblem(providerId, credential)
