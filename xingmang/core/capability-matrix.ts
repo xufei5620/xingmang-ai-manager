@@ -997,7 +997,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
       'duplicateProject', 'deleteProject', 'restoreProject', 'listClassicProjects', 'importClassicProject',
       'listAssets', 'getAssetImage', 'importPictures', 'importPictureBytes', 'exportPictures', 'removeAsset',
       'restoreAsset', 'getGenerationOptions', 'listTurns', 'generateImages', 'editImage', 'generateKit',
-      'stopTurn', 'checkOutput', 'cropPicture', 'cutoutPicture', 'upscalePicture', 'listTemplates', 'useTemplate',
+      'generateVideo', 'stopTurn', 'checkOutput', 'cropPicture', 'cutoutPicture', 'upscalePicture', 'listTemplates', 'useTemplate',
       'saveTemplate', 'deleteTemplate', 'listPrompts', 'savePrompt', 'setPromptFavorite', 'deletePrompt',
       'planPictures', 'subscribe',
     ],

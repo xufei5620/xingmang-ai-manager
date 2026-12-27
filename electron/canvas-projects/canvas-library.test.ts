@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { brokenPng, canvasFixture, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
+import { publishGenerationResult, stashGenerationResult } from '../generation-results'
+import { brokenPng, canvasFixture, plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { buildAssetTitle, createCanvasLibrary } from './canvas-library'
 
 afterEach(removeCanvasFixtures)
@@ -70,6 +71,62 @@ describe('canvas library', () => {
     await library.add(folder, projectId, await solidPng(11, 10), { title: 'y', origin: 'imported' })
     expect(fs.readdirSync(directory).some((name) => name.startsWith('library.damaged-'))).toBe(true)
     expect((await library.read(folder, assetId)).width).toBe(10)
+  })
+
+  /** The way generation-desk.ts puts a finished clip into the folder. */
+  async function storedVideo(bytes = plainVideo(720, 1280, 10_040)) {
+    const context = await opened()
+    const { fixture, folder, projectId } = context
+    const key = { projectId, requestId: randomUUID() }
+    const { objectId, relativePath } = await folder.change(async (root) => publishGenerationResult(
+      { owner: folder.owner, userData: folder.userData, assertCurrent: folder.assertCurrent }, root, key, await stashGenerationResult(root, key, bytes, folder.assertCurrent),
+    ))
+    return { ...context, bytes, assetId: objectId, file: path.join(fixture.account(), relativePath) }
+  }
+
+  it('measures a stored video and lists it without ever taking it for a picture', async () => {
+    const { fixture, folder, library, assetId, bytes } = await storedVideo()
+    const video = await library.measureVideo(folder, assetId)
+    expect(video).toEqual({ assetId, kind: 'video', width: 720, height: 1280, durationSeconds: 10.04 })
+    expect(await library.register(folder, video, { title: '跑鞋', origin: 'generated', modelName: 'MiniMax H3 Base' })).toMatchObject({ kind: 'video', durationSeconds: 10.04 })
+    expect((await library.list(folder, undefined, 9)).assets).toMatchObject([{ assetId, kind: 'video', title: '跑鞋', width: 720, height: 1280, durationSeconds: 10.04 }])
+    // A version that knows no videos says "please update" instead of putting the list aside as damaged.
+    expect(JSON.parse(fs.readFileSync(path.join(fixture.account(), 'projects', 'v1', 'library.json'), 'utf8')).version).toBe(2)
+    await expect(library.read(folder, assetId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    expect(await library.openVideo(folder, assetId, async (handle, size) => (await handle.read(Buffer.alloc(size), 0, size, 0)).buffer)).toEqual(bytes)
+  })
+
+  it('keeps a paid clip whose size cannot be told', async () => {
+    const { folder, library, assetId } = await storedVideo(Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(12)]))
+    const video = await library.measureVideo(folder, assetId)
+    expect(video).toEqual({ assetId, kind: 'video', width: 1, height: 1 })
+    expect(await library.register(folder, video, { title: '', origin: 'generated' })).toMatchObject({ title: '视频' })
+  })
+
+  it('opens no video that was exchanged, linked, moved away or belongs to someone else', async () => {
+    const { fixture, folder, library, assetId, bytes, file } = await storedVideo()
+    const open = (from = folder, id = assetId) => library.openVideo(from, id, async (_handle, size) => size)
+    expect(await open()).toBe(bytes.length)
+    await expect(open(folder, '../../../secret')).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    const aside = path.join(fixture.base, 'aside.mp4')
+    fs.renameSync(file, aside)
+    await expect(open()).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    // Not the size on record, the right size but no MP4, a second name for the file.
+    fs.writeFileSync(file, Buffer.concat([bytes, Buffer.from('x')]))
+    await expect(open()).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    fs.writeFileSync(file, Buffer.alloc(bytes.length, 1))
+    await expect(open()).rejects.toThrow('MP4')
+    fs.rmSync(file)
+    fs.linkSync(aside, file)
+    await expect(open()).rejects.toThrow()
+    fs.rmSync(file)
+    fs.renameSync(aside, file)
+    // Changed while it is being read.
+    await expect(library.openVideo(folder, assetId, async () => fs.writeFileSync(file, Buffer.alloc(bytes.length, 2)))).rejects.toThrow()
+    fs.writeFileSync(file, bytes)
+    await fixture.switchAccount(8)
+    await expect(open()).rejects.toThrow()
+    await expect(open(fixture.folder())).rejects.toMatchObject({ code: 'NOT_FOUND' })
   })
 
   it('makes a short one-line title from a description', () => {

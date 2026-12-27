@@ -47,9 +47,15 @@ export interface CanvasPictureSenderOptions {
 
 const senderId = 1
 
-function sourceId(bytes: Buffer, index: number): string {
+export function sourceId(bytes: Buffer, index: number): string {
   // 出图服务只认它自己那种 43 位编号；同一张图放两次也要是两个编号。
   return createHash('sha256').update(`${index}:`).update(bytes).digest('base64url')
+}
+
+/** 服务端明确说了不行的那一次，按它的话分成界面上的几种画面。 */
+export function buildRefusedOutcome(message: string): CanvasPictureOutcome {
+  const kind = matchRelayQuotaFailureMessage(message) === 'balance' ? 'insufficient-balance' : message.includes('安全审核') ? 'rejected' : 'other'
+  return { reply: { kind: 'failed', reason: message }, failure: { kind, message } }
 }
 
 /**
@@ -131,10 +137,7 @@ export function createCanvasPictureSender(options: CanvasPictureSenderOptions): 
       if (files.length) return { reply: { kind: 'content', files } }
       if (link) return { reply: { kind: 'link', url: link } }
       // 服务端明明白白说了不行。有没有扣费要看用量明细，这里不替它说。
-      if (status >= 400 && status < 500) {
-        const kind = matchRelayQuotaFailureMessage(message) === 'balance' ? 'insufficient-balance' : message.includes('安全审核') ? 'rejected' : 'other'
-        return { reply: { kind: 'failed', reason: message }, failure: { kind, message } }
-      }
+      if (status >= 400 && status < 500) return buildRefusedOutcome(message)
       throw error
     } finally {
       context.signal.removeEventListener('abort', stop)

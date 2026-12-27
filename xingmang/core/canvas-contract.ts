@@ -149,6 +149,8 @@ export interface CanvasAssetSummary {
   readonly width: number
   readonly height: number
   readonly createdAt: string
+  /** 视频有多长，量不出来的不写。 */
+  readonly durationSeconds?: number
 }
 
 export type CanvasAssetImageSize = 'thumbnail' | 'preview'
@@ -209,6 +211,8 @@ export interface CanvasGenerationProvider {
 export interface CanvasGenerationOptions {
   readonly image: readonly CanvasGenerationProvider[]
   readonly video: readonly CanvasGenerationProvider[]
+  /** 一个能用的视频模型都没有时写为什么，整页就显示这一句。 */
+  readonly videoUnavailable?: string
 }
 
 // ---- 生成 ----
@@ -243,7 +247,7 @@ export interface CanvasOutput {
   readonly kitItem?: CanvasKitItemId
 }
 
-export type CanvasTurnPlace = 'image' | 'edit' | 'kit' | 'board'
+export type CanvasTurnPlace = 'image' | 'edit' | 'kit' | 'video' | 'board'
 
 export interface CanvasTurn {
   readonly turnId: string
@@ -258,7 +262,15 @@ export interface CanvasTurn {
   readonly ratio?: string
   readonly resolution?: string
   readonly referenceAssetIds: readonly string[]
+  /** 只有视频写。首帧、尾帧也在 `referenceAssetIds` 里。 */
+  readonly video?: CanvasTurnVideo
   readonly outputs: readonly CanvasOutput[]
+}
+
+export interface CanvasTurnVideo {
+  readonly seconds: number
+  readonly firstFrameAssetId?: string
+  readonly lastFrameAssetId?: string
 }
 
 export interface CanvasGenerationChoice {
@@ -277,6 +289,23 @@ export interface CanvasGenerateImagesInput extends CanvasGenerationChoice {
   /** 第一张当主图，其余当参考，顺序就是发出去的顺序。最多 4 张。 */
   readonly referenceAssetIds: readonly string[]
   /** 重做画布里还没查清的那一格时带上，主进程据此挡住重复扣费。 */
+  readonly retryOutputId?: string
+  readonly startNew?: true
+}
+
+export type CanvasVideoSeconds = 5 | 10 | 15
+
+/** 一次只做一段。两张图都不带就是照文字做。 */
+export interface CanvasGenerateVideoInput {
+  readonly clientRequestId: string
+  readonly prompt: string
+  readonly modelId: string
+  readonly ratio: '16:9' | '9:16' | '1:1'
+  readonly resolution?: string
+  readonly seconds: CanvasVideoSeconds
+  readonly firstFrameAssetId?: string
+  /** 只有厂商写了 `lastFrame` 的能带，而且要先有首帧。 */
+  readonly lastFrameAssetId?: string
   readonly retryOutputId?: string
   readonly startNew?: true
 }
@@ -408,6 +437,7 @@ export interface CanvasDomainService {
   importClassicProject(input: { readonly classicId: string }): Promise<UiResult<CanvasClassicImportResult, CanvasErrorCode>>
 
   listAssets(input: { readonly cursor?: string; readonly limit: number }): Promise<UiResult<CanvasAssetPage, CanvasErrorCode>>
+  /** 视频交回来的是封面，宽高是视频自己的；这台电脑取不出封面时是一张透明的，界面看到的就是空底。 */
   getAssetImage(input: { readonly assetId: string; readonly size: CanvasAssetImageSize }): Promise<UiResult<CanvasAssetImage, CanvasErrorCode>>
   /** 弹系统的选文件窗口，或者读剪贴板里的图。 */
   importPictures(input: { readonly source: 'files' | 'clipboard'; readonly multiple: boolean }): Promise<UiResult<CanvasImportResult, CanvasErrorCode>>
@@ -424,6 +454,8 @@ export interface CanvasDomainService {
   generateImages(input: CanvasGenerateImagesInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
   editImage(input: CanvasEditImageInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
   generateKit(input: CanvasGenerateKitInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+  /** 服务端收下以后要等几分钟。关掉软件也不丢：下次登录接着取，不会再发。 */
+  generateVideo(input: CanvasGenerateVideoInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
   /** 还在排队的不发了；已经发出去的照样收完，钱扣了图不丢。 */
   stopTurn(input: { readonly turnId: string; readonly projectId?: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
   /** 只核对和取回已经发出去的那一次，绝不再发。在画布里生成的带上 `projectId`，上面那个也是。 */

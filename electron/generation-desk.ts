@@ -32,6 +32,9 @@ export class GenerationNotSubmitted extends Error {
   constructor(message = generationNotSubmittedMessage) { super(message) }
 }
 
+/** The server says that an accepted task came to nothing. Whether it charged is not known here. */
+export class GenerationTaskFailed extends Error {}
+
 /** An automatic run stands still until the customer clicks "continue". */
 export class GenerationPaused extends Error {
   constructor(readonly kind: GenerationPause, readonly reason: string | null) {
@@ -683,7 +686,8 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
 
   /**
    * Saves or fetches a result that is already paid for. There is no way to send
-   * a generation from here. Two clicks share one attempt.
+   * a generation from here. Two clicks share one attempt. `task` throws
+   * GenerationTaskFailed only when the server itself says the task failed.
    */
   function recover(userId: number, key: GenerationKey, sources: {
     task?(taskId: string, signal: AbortSignal): Promise<GenerationContent[]>
@@ -716,11 +720,18 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         return keep(desk, request, reply.files)
       }
       if (request.recovery === 'task' && request.taskId && sources.task) {
-        const files = await sources.task(request.taskId, signal)
+        const open = request.phase === 'pending_reconcile'
+        let files: GenerationContent[]
+        try { files = await sources.task(request.taskId, signal) } catch (error) {
+          // Only the server's own word ends an open order. Anything else, a refused check included, leaves it to be asked again.
+          if (!(error instanceof GenerationTaskFailed) || !open || request.assets.length) throw error
+          desk.session.assertCurrent()
+          return record(desk, request, () => ({ phase: 'failed_unverified', recovery: null }))
+        }
         desk.session.assertCurrent()
         const result = await keep(desk, request, files)
         // Its outcome was still open when the run went on. A result that is already there was counted then.
-        if (request.phase === 'pending_reconcile' && result.phase === 'saved') await countFetchedTask(desk, key)
+        if (open && result.phase === 'saved') await countFetchedTask(desk, key)
         return result
       }
       if (request.recovery !== saved.recovery || request.phase !== saved.phase) {

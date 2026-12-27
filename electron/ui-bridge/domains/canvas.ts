@@ -1,5 +1,6 @@
 import { maximumPictureBytes } from '../../canvas-projects/canvas-library'
 import { isCanvasBoardDocument, isCanvasProjectName } from '../../canvas-projects/canvas-document'
+import { canvasVideoRatios, canvasVideoResolutions, canvasVideoSeconds } from '../../canvas-projects/canvas-video-models'
 import { canvasKitItems, canvasPlaces, maximumPromptLength } from '../../canvas-projects/canvas-turns'
 import { isRecoveryUuid } from '../../recovery-inbox-v1'
 import type {
@@ -80,7 +81,7 @@ function readChoice(input: Record<string, unknown>) {
 
 function readRetry(input: Record<string, unknown>) {
   return {
-    ...present('retryOutputId', optionalUuid(input.retryOutputId, '重做的图片')),
+    ...present('retryOutputId', optionalUuid(input.retryOutputId, '要重做的那一次')),
     ...present('startNew', requireLiteralTrue(input.startNew, '重新生成')),
   }
 }
@@ -273,6 +274,24 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
         }
       },
     },
+    generateVideo: {
+      log: 'secret',
+      input(value) {
+        const input = requirePlainObject(value, [
+          'clientRequestId', 'prompt', 'modelId', 'ratio', 'resolution', 'seconds', 'firstFrameAssetId', 'lastFrameAssetId', 'retryOutputId', 'startNew',
+        ], '生成视频')
+        const firstFrameAssetId = optionalUuid(input.firstFrameAssetId, '首帧')
+        const lastFrameAssetId = optionalUuid(input.lastFrameAssetId, '尾帧')
+        if (lastFrameAssetId && !firstFrameAssetId) fail('要先选首帧，才能选尾帧')
+        return {
+          clientRequestId: requireUuid(input.clientRequestId, '生成编号'), prompt: requireNonEmptyString(input.prompt, '描述', maximumPromptLength),
+          modelId: requireModelId(input.modelId), ratio: requireOneOf(input.ratio, canvasVideoRatios, '画面比例'),
+          ...present('resolution', input.resolution === undefined ? undefined : requireOneOf(input.resolution, canvasVideoResolutions, '清晰度')),
+          seconds: requireOneOf(input.seconds, canvasVideoSeconds, '视频时长'), ...present('firstFrameAssetId', firstFrameAssetId),
+          ...present('lastFrameAssetId', lastFrameAssetId), ...readRetry(input),
+        }
+      },
+    },
     stopTurn: {
       log: 'normal',
       input(value) {
@@ -285,7 +304,7 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
       input(value) {
         const input = requirePlainObject(value, ['turnId', 'outputId', 'projectId'], '生成')
         return {
-          turnId: requireUuid(input.turnId, '生成'), outputId: requireUuid(input.outputId, '图片'),
+          turnId: requireUuid(input.turnId, '生成'), outputId: requireUuid(input.outputId, '要核对的那一次'),
           ...present('projectId', optionalUuid(input.projectId, '画布')),
         }
       },

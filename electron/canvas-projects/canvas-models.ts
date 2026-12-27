@@ -102,7 +102,7 @@ export function describeImageModel(model: string, group: string): CanvasImageMod
   }
 }
 
-function costOf(ratio: number | string): number {
+export function costOf(ratio: number | string): number {
   const value = typeof ratio === 'number' ? ratio : Number(ratio)
   return Number.isFinite(value) && value >= 0 ? value : Number.POSITIVE_INFINITY
 }
@@ -149,21 +149,26 @@ export function buildGenerationOptions(models: readonly CanvasImageModel[]): Can
 }
 
 /** 型号清单五分钟内不重复问服务端；换了账号从头来。 */
-export function createCanvasModels(now: () => number = Date.now) {
-  let known: { readonly owner: string; readonly at: number; readonly models: Promise<readonly CanvasImageModel[]> } | null = null
-
-  function load(owner: string, source: CanvasModelSource): Promise<readonly CanvasImageModel[]> {
-    if (known?.owner === owner && now() - known.at < keepListMs) return known.models
-    const models = loadImageModels(source)
-    const entry = { owner, at: now(), models }
-    known = entry
-    // 没读到的不记着，下一次再问。
-    void models.then((list) => { if (!list.length && known === entry) known = null }, () => { if (known === entry) known = null })
-    return models
-  }
-
+export function createKeptModels<T>(now: () => number, read: (source: CanvasModelSource) => Promise<readonly T[]>) {
+  let known: { readonly owner: string; readonly at: number; readonly models: Promise<readonly T[]> } | null = null
   return {
-    load,
+    load(owner: string, source: CanvasModelSource): Promise<readonly T[]> {
+      if (known?.owner === owner && now() - known.at < keepListMs) return known.models
+      const models = read(source)
+      const entry = { owner, at: now(), models }
+      known = entry
+      // 没读到的不记着，下一次再问。
+      void models.then((list) => { if (!list.length && known === entry) known = null }, () => { if (known === entry) known = null })
+      return models
+    },
+    forget(): void { known = null },
+  }
+}
+
+export function createCanvasModels(now: () => number = Date.now) {
+  const { load, forget } = createKeptModels(now, loadImageModels)
+  return {
+    load, forget,
     async require(owner: string, source: CanvasModelSource, modelId: string, task: CanvasGenerationTask): Promise<CanvasImageModel> {
       const model = (await load(owner, source)).find(({ id }) => id === modelId)
       if (!model) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型现在用不了，请换一个再试。')
@@ -172,7 +177,6 @@ export function createCanvasModels(now: () => number = Date.now) {
       }
       return model
     },
-    forget() { known = null },
   }
 }
 
