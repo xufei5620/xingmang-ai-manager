@@ -2127,14 +2127,39 @@ describe('canvas controller, video', () => {
     expect(fake.service.exportPictures).toHaveBeenCalledTimes(2)
   })
 
-  it('asks for the models again on the way back when they could not be read', async () => {
+  it('gives the reason on the video page when no model at all could be read, and recovers from there', async () => {
+    async function openUnread(video: boolean) {
+      return open(({ service }) => {
+        service.getGenerationOptions.mockResolvedValue(uiErr('READ_FAILED', '没有读到能用的模型，请检查网络后再试。'))
+        service.getOverview.mockResolvedValue(uiOk({
+          features: { image: true, video, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500,
+        }))
+      })
+    }
+    expect((await openUnread(false)).controller.getState().options).toEqual({ image: [], video: [] })
+    const { fake, controller, texts } = await openUnread(true)
+    expect(controller.getState().options).toEqual({ image: [], video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
+    expect(texts()).toEqual([])
+    fake.service.getGenerationOptions.mockResolvedValue(uiOk(videoOptions))
+    controller.open('video')
+    await settleWork()
+    expect(controller.getState().options).toEqual(videoOptions)
+    expect(controller.getState().selections).toEqual((await openVideo()).controller.getState().selections)
+    // What is known already stays when a later question goes unanswered.
+    fake.service.getGenerationOptions.mockResolvedValue(uiErr('READ_FAILED', '没有读到。'))
+    controller.connect(fake.service)
+    await settleWork()
+    expect(controller.getState().options).toEqual(videoOptions)
+  })
+
+  it('asks for the models again when the page is opened once more, also from that page itself', async () => {
     const { fake, controller } = await openVideo()
     fake.service.getGenerationOptions.mockResolvedValue(uiOk({ image: [], video: [], videoUnavailable: '没有读到能用的模型。' }))
     controller.connect(fake.service)
     await settleWork()
     expect(controller.getState().options.videoUnavailable).toBe('没有读到能用的模型。')
     fake.service.getGenerationOptions.mockResolvedValue(uiOk(videoOptions))
-    controller.open('assets')
+    expect(controller.getState().section).toBe('video')
     controller.open('video')
     await settleWork()
     expect(controller.getState().options).toEqual(videoOptions)

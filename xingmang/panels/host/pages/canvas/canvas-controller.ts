@@ -94,6 +94,8 @@ export interface CanvasControllerOptions {
 }
 
 const noOptions: CanvasGenerationOptions = { image: [], video: [] }
+/** 跟主进程单单没读到视频型号时写的是同一句。 */
+const videoModelsNotRead = '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。'
 const idleEdit: EditState = { tool: 'mask', local: [], cutout: { running: false } }
 
 function startState(): CanvasViewState {
@@ -207,8 +209,16 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   const loadProjects = () => load((current) => current.listProjects(), (projects) => set({ projects }))
   const loadClassic = async () => state.overview?.features.classicImport === true && load((current) => current.listClassicProjects(), (classic) => set({ classic }), true)
-  const loadOptions = () => load((current) => current.getGenerationOptions(), (options) => set({ options, selections: settleSelections(options, state.options === noOptions ? undefined : state.selections) }), true)
   const loadTemplates = () => load((current) => current.listTemplates(), (templates) => set({ templates }))
+
+  async function loadOptions(): Promise<void> {
+    const current = api
+    const read = await load((service) => service.getGenerationOptions(), (options) => set({ options, selections: settleSelections(options, state.options === noOptions ? undefined : state.selections) }), true)
+    const { overview, options } = state
+    if (read || current !== api || !overview?.folderReady || !overview.features.video || options.video.length > 0 || options.videoUnavailable) return
+    // 断网时连图片的型号都没读到，主进程来不及单说视频：照样整页写原因，不留一个点了必失败的「生成」。
+    set({ options: { ...options, videoUnavailable: videoModelsNotRead } })
+  }
 
   async function loadTurns(place: TurnPlace, fresh = false): Promise<void> {
     // 重新对一遍时，手上原来那些可能漏了结果，用读回来的；开始读以后才变的不算。

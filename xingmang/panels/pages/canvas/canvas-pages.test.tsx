@@ -317,6 +317,17 @@ describe('canvas video page', () => {
     expect(drawClip({ id: 'o', status: 'queued', ahead: 2 })).toContain('前面还有 2 段')
   })
 
+  // The main process names these buttons in what it tells the customer, see outputMessages in canvas-turns.ts.
+  it.each([
+    ['unconfirmed', '查询结果'],
+    ['unsaved', '重新保存'],
+  ] as const)('offers one way on for a clip that is %s, and no second order', (status, label) => {
+    const html = drawClip({ id: 'o', status })
+    expect(button(html, label)).not.toBe('')
+    expect(button(html, '重试')).toBe('')
+    expect(button(html, '重新生成')).toBe('')
+  })
+
   it('says while waiting that it takes minutes and that the app may be closed', () => {
     const running = drawClip({ id: 'o', status: 'running' })
     expect(running).toContain('正在生成，可能要几分钟')

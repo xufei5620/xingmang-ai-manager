@@ -115,7 +115,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   ): Promise<void> {
     await account.folder.change(async (root) => {
       const next = change(await readTurns(root, place, projectId))
-      if (!next) throw new CanvasFailure('LIMIT_REACHED', '还没查清的生成太多了，请先把它们核对完。')
+      if (!next) throw new CanvasFailure('LIMIT_REACHED', '还没查清的生成太多了，请先点它们上面的「查询结果」。')
       await writeKeptJson(turnsPath(root, place, projectId), { version: 1, turns: next }, turnsFormat, account.folder.assertCurrent)
     })
   }

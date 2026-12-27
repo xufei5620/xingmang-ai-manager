@@ -337,7 +337,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     } catch (error) {
       if (!account.isCurrent()) throw error
       if (!(error instanceof CanvasFailure)) options.log?.('canvas.video-models.failed', error)
-      return { video: [], videoUnavailable: videoMessages.modelsNotRead }
+      return { video: [], videoUnavailable: videoMessages.modelsNotReadPage }
     }
   }
 
