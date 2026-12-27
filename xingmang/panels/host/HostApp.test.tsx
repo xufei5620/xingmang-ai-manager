@@ -80,7 +80,7 @@ describe('panels 1.0 host entry', () => {
         function VisitWork() {
           const shell = HostApp({ bridge, initialState: signedIn, initialPageId: 'canvas', pages })
           const { sidebar, children, toast, onToastDismiss } = shell.props
-          const page = children.props.children.props.children.props.draw()
+          const page = children.props.children.props.children.props.children.props.draw()
           switch (step++) {
             case 0:
               if (queued) page.props.showToast({ text: '画布已删除', actionLabel: '撤销' })
