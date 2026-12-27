@@ -955,11 +955,9 @@ describe('codex-remote-service helpers', () => {
     expect(inspectCommandDisplay('command', { command: 'npm test', cwd: '/Users/alice/projects/demo' }, display)).toBe('full')
     expect(inspectCommandDisplay('command', { command: 'npm test', cwd: `/tmp/${apiKey}` }, display)).toBe('hidden')
     expect(inspectCommandDisplay('command', { command: 'npm test', cwd: `/tmp/${'d'.repeat(300)}` }, display)).toBe('too-long')
-    // Words that only look like a secret are shown as they are, in the check and on the card.
-    for (const command of ['rg "token:" /Users/alice/src', 'sort --key=2 a.csv', 'curl "https://a.example/list?page_token=2"']) {
-      expect(inspectCommandDisplay('command', { command }, display), command).toBe('full')
-      expect(buildApprovalRequest('9', 'nonce-nine', 'command', { command }, [], display).summary).toBe(command.replace('/Users/alice', '~'))
-      expect(inspectCommandDisplay('command', { command: `${command} && echo ${apiKey}` }, display), command).toBe('hidden')
+    // Looking like one is enough: telling them apart by the words around them kept letting real ones through.
+    for (const command of ['rg "token:" src', 'sort --key=2 a.csv', 'curl "https://a.example/list?page_token=2"']) {
+      expect(inspectCommandDisplay('command', { command }, display), command).toBe('hidden')
     }
     // The home folder written as ~ and ordinary escapes still mean the same thing.
     expect(inspectCommandDisplay('command', { command: `cat /Users/alice/a.txt | sed 's/a\\/b/c\\n/'` }, display)).toBe('full')
@@ -3909,6 +3907,15 @@ describe('codex-remote-service approvals', () => {
     channel.handlers?.onInbound(text(alice, '同意'))
     expect((await hiding).result).toEqual({ decision: 'decline' })
     await vi.waitFor(() => expect(channel.texts()).toContain('Codex 请求运行的命令中含有密钥等需要隐去的内容，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。'))
+    expect(approvalsSent(channel)).toHaveLength(0)
+    for (const [index, command] of [
+      'rg "token:|Zq8xW2mN4pR7tY1u" src',
+      'sort --key=Zq8xW2mN4pR7tY1u a.csv',
+      'curl "https://a.example/list?page_token=2;Zq8xW2mN4pR7tY1u"',
+    ].entries()) {
+      const asked = codex.ask('item/commandExecution/requestApproval', { ...commandRequest, itemId: `s${index}`, command })
+      expect((await asked).result, command).toEqual({ decision: 'decline' })
+    }
     expect(approvalsSent(channel)).toHaveLength(0)
     const elsewhere = codex.ask('item/commandExecution/requestApproval', { ...commandRequest, itemId: 'i1b', cwd: '/tmp/token=Zq8xW2mN4pR7tY1u' })
     expect((await elsewhere).result).toEqual({ decision: 'decline' })

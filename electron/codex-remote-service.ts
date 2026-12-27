@@ -45,7 +45,6 @@ import {
 } from './codex-remote-channel'
 import { sniffRemoteImageType, type RemoteImageStore } from './codex-remote-images'
 import { appendRecentMessageId, emptyChannelSettings, maxConversationTitleLength, maxRemoteWorkspaces, remoteWorkspaceList, type CodexRemoteChosenConversation, type CodexRemoteSettings, type CodexRemoteStore } from './codex-remote-store'
-import { settleSecretLookalikes } from './codex-remote-lookalikes'
 import {
   approvalAcceptedMessage,
   approvalDeclinedMessage,
@@ -838,16 +837,6 @@ export function permissionsShowInFull(permissions: unknown, options: ApprovalDis
   return requested !== null && showsInFull(describePermissions(requested, options), options)
 }
 
-/** 命令照同一条规矩，只多一步：搜代码的字、排序的列号、页码这几类看着像密钥、其实不是的，不算要遮的。 */
-function commandShowsInFull(command: string, options: ApprovalDisplayOptions): boolean {
-  if (showsInFull(command, options)) return true
-  if (options.secrets.some((secret) => secret.length >= 6 && command.includes(secret))) return false
-  const settled = settleSecretLookalikes(command)
-  return settled !== command
-    && remoteDisplayPath(command, options.homeDirectory, options.platform).length <= maxSummaryLength
-    && redactRemoteText(settled, options) === remoteDisplayPath(settled, options.homeDirectory, options.platform)
-}
-
 export type CommandApprovalKind = Extract<RemoteApprovalKind, 'command' | 'terminal-input' | 'network'>
 
 /**
@@ -882,7 +871,7 @@ export function inspectCommandDisplay(kind: CommandApprovalKind, params: Record<
   const summary = commandApprovalSummary(kind, params)
   if (!summary.trim()) return 'blank'
   if (remoteDisplayPath(summary, options.homeDirectory, options.platform).length > maxSummaryLength) return 'too-long'
-  if (!commandShowsInFull(summary, options)) return 'hidden'
+  if (!showsInFull(summary, options)) return 'hidden'
   // 同一条命令在哪个文件夹里跑，结果可以完全不同，所以文件夹也要看得全。
   const cwd = stringField(params.cwd) ?? ''
   if (remoteDisplayPath(cwd, options.homeDirectory, options.platform).length > maxFolderLength) return 'too-long'
@@ -1018,10 +1007,7 @@ export function buildApprovalRequest(
     approvalId,
     nonce,
     kind,
-    // 看过没有要遮的就照原样给：再遮一遍，会把不是密钥的那几类遮掉。
-    summary: isCommandApprovalKind(kind) && commandShowsInFull(summary, options)
-      ? displayPath(summary, options)
-      : truncateRemoteText(redact(summary), maxSummaryLength),
+    summary: truncateRemoteText(redact(summary), maxSummaryLength),
     ...(cwd ? { cwd: truncateRemoteText(redact(displayPath(cwd, options)), maxFolderLength) } : {}),
     ...(reason ? { reason: truncateRemoteText(redact(reason), maxReasonLength) } : {}),
   }

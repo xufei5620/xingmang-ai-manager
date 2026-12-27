@@ -101,7 +101,6 @@
 - `codex-remote-http.ts` — 渠道请求平台开放接口的唯一出口：只许 HTTPS 和渠道给的那几个主机、超时、响应体上限、不跟跳转（I10），报错不带令牌和消息正文；取图用的 `requestRemoteBytes` 是同样四件、交回原样字节
 - `codex-remote-images.ts` — 手机上发来的图暂放 `<userData>/codex-remote/images`（YF-14）：只收开头字节认得的 PNG、JPEG、GIF、WebP，随机文件名、经 safe-local-data 原子写（I8），只删自己存的；关遥控、换人、退出时删，下次打开遥控先清
 - `codex-remote-text.ts` — 发到手机上的每一句话（帮助、配对成功、审批、断开、「对话」列表和换对话的回复）和脱敏：主目录换成 `~`、密钥和 Codex 自己的 Key 打码（I13）
-- `codex-remote-lookalikes.ts` — 手机上问命令之前，把看着像密钥、其实不是的三类（搜代码的字、`sort --key=2`、`?page_token=2`）挑出来，免得误拒；只用来判断，拿不准的照旧拒
 - `codex-remote-app-server.ts` — 驱动 `codex app-server` 的 JSON-RPC 客户端（stdio，一行一条）：握手、开对话、发一轮、中断，Codex 反过来问的审批交给底座；退出时 stderr 只留尾巴
 - `codex-remote-process.ts` — 起 `codex app-server`：可执行文件由 `resolveCodexCommand` 认过、argv 数组不经 shell（I1）；Windows 上停的时候用 System32 的 `taskkill /T` 连 Codex 跑起来的命令一起停（I14）
 - `codex-remote-store.ts` — 遥控的设置（干活的文件夹：正在用的 `workspaceDirectory` 加电脑上加过的 `workspaceDirectories`，最多 5 个，YF-19；每个渠道绑定的人、上一条审批的编号、手机上单独选的模型 `model`，读回来只收像型号名的字）和渠道凭据（`safeStorage` 加密，Linux 没有密钥环时只记在内存）；「打开遥控」开关故意不落盘，每次打开星芒都是关的，只有客户自己打开了「打开星芒时自动打开遥控」（`autoStart`，默认关，YF-9）才由 `startOnLaunch` 替他连配对过人的渠道（连不上时原因进快照 `autoStartFailure`、卡片上说，3 分钟后再试一次，YR-7）
