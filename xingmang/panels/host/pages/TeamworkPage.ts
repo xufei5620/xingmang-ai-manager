@@ -5,9 +5,10 @@ import { TeamworkStart } from './teamwork/TeamworkStart'
 
 /** 从应用中心进来还没有哪一组，先写任务；从首页发出第一句、在历史对话里点开的，直接看那一组。 */
 function HostTeamworkPage(props: HostPageProps<'teamwork' | 'taskRollback'>) {
-  const { openedId, chat, chatState, teamworkEntrance } = props
+  const { openedId, chat, chatState, teamworkEntrance, openFeatures, navigate } = props
   if (openedId === null && chat && chatState && teamworkEntrance) {
-    return createElement(TeamworkStart, { chat, state: chatState, entrance: teamworkEntrance, back: props.back })
+    const onOpenAgents = openFeatures.has('agents') ? () => navigate('agents') : undefined
+    return createElement(TeamworkStart, { chat, state: chatState, entrance: teamworkEntrance, back: props.back, onOpenAgents })
   }
   return createElement(HostTeamwork, props)
 }
