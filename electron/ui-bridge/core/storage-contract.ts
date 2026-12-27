@@ -36,6 +36,8 @@ export type StorageFolderState = (typeof STORAGE_FOLDER_STATES)[number]
 
 export interface StoragePlace {
   readonly placeId: string
+  /** 由主进程按实际目录判断，显示名相同的两个目录可能不是同一个。 */
+  readonly current?: boolean
   /** 只给客户看，例如「D 盘 · 星芒AI素材」，不是完整路径。 */
   readonly displayLocation: string
   readonly availableBytes: number | null

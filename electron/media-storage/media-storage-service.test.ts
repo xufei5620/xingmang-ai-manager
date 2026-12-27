@@ -122,6 +122,27 @@ describe('media storage service', () => {
     expect(fs.readFileSync(f.image).equals(png)).toBe(true)
   })
 
+  it.each([true, false])('marks exactly the folder in use, including a custom folder (default: %s)', async (defaultFolder) => {
+    const f = fixture({ defaultFolder })
+    const name = defaultFolder ? '星芒AI素材' : '我的项目'
+    await f.host.onAccountChanged()
+    if (!defaultFolder) await f.service.chooseFolder({ placeId: (await f.pick(name)).placeId })
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    const result = await f.service.listPlaces()
+    if (!result.ok) throw new Error(result.error.code)
+    const current = result.data.filter((place) => place.current)
+    expect(current).toHaveLength(1)
+    expect(current[0].displayLocation).toBe((await f.state()).displayLocation)
+    expect(result.data).toHaveLength(defaultFolder ? 1 : 2)
+    const same = await f.pick(name)
+    expect(same.current).toBe(true)
+    const other = await f.pick(path.join('另一处', name))
+    expect(other.displayLocation).toBe(same.displayLocation)
+    expect(other.current).not.toBe(true)
+    expect(await f.service.chooseFolder({ placeId: same.placeId })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(await f.state()).toMatchObject({ state: 'ready', lastMove: null })
+  })
+
   it('never sends a full path to the interface', async () => {
     const f = fixture()
     await f.host.onAccountChanged()
