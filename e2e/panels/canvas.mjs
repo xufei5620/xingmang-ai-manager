@@ -436,6 +436,29 @@ export default function register({ check, open }) {
     await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
   })
 
+  check('stopping a turn that has just finished never starts and pays for another one', async (page) => {
+    await openExtra(page, 'finishesOnStop', '.canvas-turns')
+    const header = page.locator('.canvas-turn-header').last()
+    // 第二下在新按钮刚画出来的那一刻就点，跟机器快慢无关。
+    await header.evaluate(async (row) => {
+      const find = (text) => [...row.querySelectorAll('button')].find((button) => button.textContent.trim() === text)
+      find('停止').click()
+      for (let frame = 0; frame < 120 && !find('重新生成'); frame += 1) await new Promise((resolve) => { requestAnimationFrame(resolve) })
+      find('重新生成').click()
+    })
+    await page.waitForTimeout(200)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    // 停手看过了再点就算，只发一次。
+    await page.waitForTimeout(1500)
+    await header.getByRole('button', { name: '重新生成' }).click()
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+
+    // 没有顶替谁的，一打开就能点。
+    await open('应用2_生成图片', '.canvas-section')
+    await page.getByRole('button', { name: '重新生成', exact: true }).first().click()
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+  })
+
   check('canvas assets load page by page while scrolling, not all at once', async (page) => {
     await openExtra(page, 'pagedAssets', '.canvas-assets')
     const shown = () => page.locator('.canvas-assets > button').count()

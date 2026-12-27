@@ -24,15 +24,17 @@ export function useSubmitOnce(submitting = false): (action: () => void) => void 
 /**
  * 弹窗里会花钱的按钮：弹窗出来就当点过一下，停手一秒才收。
  * 连点把弹窗点出来的那个按钮时，第二下正好落在它上面，客户还没看见问的是什么。
+ * 就地换掉别的按钮的也用它；`replaces` 是 false 的没有顶替谁，一出来就收。
  */
-export function useSubmitOnceShown(): (action: () => void) => void {
-  const lastAttempt = useRef(Infinity)
+export function useSubmitOnceShown(replaces = true): (action: () => void) => void {
+  const lastAttempt = useRef(replaces ? Infinity : -Infinity)
   useEffect(() => {
+    if (!replaces) return undefined
     // 过两帧，等它真的画出来了再数。画布大、电脑慢时要卡一会儿才画出来，卡着的时候点的几下全排在后面等着。
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => { lastAttempt.current = performance.now() })
     })
     return () => cancelAnimationFrame(frame)
-  }, [])
+  }, [replaces])
   return (action) => submitWhenQuiet(lastAttempt, false, action)
 }

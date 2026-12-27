@@ -111,6 +111,10 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     submissions.current += 1
     notify({ text: `已提交 ${submissions.current} 次` })
   }
+  function stopTurn() {
+    if (!screen.finishesOnStop) return notYet()
+    setTurns((current) => current.map((turn) => ({ ...turn, outputs: turn.outputs.map((output) => output.status === 'done' ? output : { id: output.id, status: 'done', url: sampleEditable.url }) })))
+  }
   function submitTurn() {
     const id = `turn-${turns.length}`
     setTurns([...turns, { id, prompt: prompt.trim(), detail: 'GPT Image 2.6 Flare', outputs: Array.from({ length: selections.image.amount }, (_, index) => ({ id: `${id}-${index}`, status: 'running' as const })) }])
@@ -173,7 +177,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         turns={turns}
         options={options}
         prompt={{ text: prompt, references: [], onTextChange: setPrompt, onAddReference: notYet, onRemoveReference: notYet, onVoice: notYet, onSubmit: submitTurn }}
-        actions={{ onRegenerate: submitted, onRetry: submitted, onStop: notYet, onCheck: notYet }}
+        actions={{ onRegenerate: submitted, onRetry: submitted, onStop: stopTurn, onCheck: notYet }}
         onAddToBoard={() => showBoard('perfume')}
         onEdit={(_, tool) => editImage(tool)}
         onUpscale={() => setSection('upscale')}
