@@ -527,6 +527,8 @@ describe('teamwork file queueing', () => {
   it('makes an unplanned write wait until the other task has passed its check', async () => {
     const order: string[] = []
     let releaseReview = (): void => undefined
+    // 先备好再开始：任务写着「检查中」时，检查那一轮可能还没真的开始。
+    const reviewReleased = new Promise<void>((resolve) => { releaseReview = resolve })
     const world = create(behaveWell(plan({ title: '甲', writes: ['共用.md'] }, { title: '乙', writes: ['乙.md'], provider: 'deepseek' }), {
       work: async (turn) => {
         if (titleOf(turn) === '乙') await until(world, (snapshot) => task(snapshot, '甲').status === 'checking')
@@ -535,7 +537,7 @@ describe('teamwork file queueing', () => {
         turn.finish({ summary: '好' })
       },
       review: async (turn) => {
-        if (titleOf(turn) === '甲') await new Promise<void>((resolve) => { releaseReview = resolve })
+        if (titleOf(turn) === '甲') await reviewReleased
         order.push(`检查${titleOf(turn)}`)
         turn.finish({ passed: true, summary: '好' })
       },
@@ -692,12 +694,11 @@ describe('teamwork file queueing', () => {
     await start(world)
     await until(world, () => order.length === 1)
     const child = unwrap(await world.domain.create({ clientRequestId: 'second', conversationId: 'child', projectId: 'child', coordinatorProviderId: 'claude', permissionMode: 'auto', text: '写周报' }))
+    const readChild = async () => unwrap(await world.domain.getByConversation({ conversationId: 'child' }))
+    await vi.waitFor(async () => expect((await readChild())?.status).toBe('awaiting-start'), { timeout: 5_000 })
+    unwrap(await world.domain.start({ teamworkId: child.teamworkId, revision: (await readChild())?.revision ?? 0 }))
+    await until(world, () => rounds(world, 'work').length === 2)
     await settle()
-    const ready = unwrap(await world.domain.getByConversation({ conversationId: 'child' }))
-    expect(ready?.status).toBe('awaiting-start')
-    unwrap(await world.domain.start({ teamworkId: child.teamworkId, revision: ready?.revision ?? 0 }))
-    await settle()
-    expect(rounds(world, 'work')).toHaveLength(2)
     expect(order).toEqual(['上级'])
   })
 })

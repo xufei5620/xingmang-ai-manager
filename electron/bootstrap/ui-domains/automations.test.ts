@@ -416,8 +416,10 @@ describe('automations after a quit that was called off', () => {
     await knock()
     expect(chats.turns).toHaveLength(1)
     await runtime.quitAborted?.()
+    // 接回来要真的读一遍盘，机器慢时不止一秒。
+    await vi.waitFor(async () => expect((await service.getOverview()).ok).toBe(true), { timeout: 5_000 })
     await vi.advanceTimersByTimeAsync(60_000)
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(2))
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(2), { timeout: 5_000 })
     chats.turns[1].complete('补上了')
     await vi.advanceTimersByTimeAsync(12 * 3_600_000)
     expect(chats.turns).toHaveLength(2)
