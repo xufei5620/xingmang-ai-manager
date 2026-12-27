@@ -65,7 +65,7 @@ describe('tool install board', () => {
     expect(createToolInstallBoard({ filePath }).interrupted('codex')).toBe(true)
   })
 
-  it('passes a cancel on to the page that started it, unless it can no longer stop', () => {
+  it('passes a cancel on to the page that started it, unless it can no longer stop', async () => {
     const board = createToolInstallBoard({ filePath: temporaryFile() })
     const cancel = vi.fn()
     expect(board.cancel('codex')).toBe(false)
@@ -74,14 +74,16 @@ describe('tool install board', () => {
     run.report({ cancellable: false })
     expect(board.cancel('codex')).toBe(false)
     expect(cancel).toHaveBeenCalledTimes(1)
+    await board.whenSaved()
   })
 
-  it('ignores a late result of an install that was started again', () => {
+  it('ignores a late result of an install that was started again', async () => {
     const board = createToolInstallBoard({ filePath: temporaryFile() })
     const first = board.start('codex', 'home', () => undefined)
     board.start('codex', 'home', () => undefined)
     first.finish()
     expect(board.current('codex')).not.toBeNull()
+    await board.whenSaved()
   })
 
   it('starts clean when the record is damaged, and never stops an install because it cannot be written', async () => {
