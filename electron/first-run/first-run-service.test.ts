@@ -455,7 +455,7 @@ describe('first run journey', () => {
     await settle()
     expect(await state()).toMatchObject({
       installState: { phase: 'needs-restart', restartRequired: true },
-      pendingSend: { customerMessage: '消息尚未发送，重启后会放回首页输入框。' },
+      pendingSend: { customerMessage: '消息尚未发送，重启后会放回输入框。' },
     })
     world.lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
     host.onAccountChanged({ userChanged: true })

@@ -827,7 +827,11 @@ describe('teamwork interruptions', () => {
 
   it('does not send when the round cannot be recorded first', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] })))
+    // 状态先变、随后才写进硬盘，写完了才通知。写到一半就删文件夹，会删不掉。
+    let saved = 0
+    world.domain.subscribe((event) => { if (event.type === 'teamwork-updated') saved = event.snapshot.revision })
     const ready = await prepare(world)
+    await happens(() => saved >= ready.revision)
     const directory = path.join(base, 'data', 'teamwork', 'xm-7')
     fs.rmSync(directory, { recursive: true })
     fs.writeFileSync(directory, '')
