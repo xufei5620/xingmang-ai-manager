@@ -1,6 +1,7 @@
 import { platformSystemService } from '../../platform/system-service-bridge'
 import type { AppActivity } from '../../app-center/service'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
+import type { MessageSource } from '../../ui-bridge/core/messages-contract'
 import type { UiBridgeConnection } from '../../ui-bridge/registrar'
 import * as definitionRegistry from '../../ui-bridge/domains/registry'
 import { registerUiDomainHandlers, type UiDomainDefinitions } from '../../ui-bridge/domains/register'
@@ -18,6 +19,9 @@ import type {
 const QUIESCE_TIMEOUT_MS = 10_000
 /** 跟退出前其余收尾用的是同一段时间。 */
 const QUIT_TIMEOUT_MS = 2_000
+
+/** 对话不是领域，由消息中心自己接。 */
+const messageSourceIds = ['automations', 'bots', 'teamwork', 'groupChat', 'announcements'] as const satisfies readonly MessageSource[]
 
 type AnyRuntime = UiDomainRuntime<object>
 type AnyFactory = (environment: UiDomainEnvironment) => AnyRuntime | null
@@ -116,6 +120,10 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       }
       return { items, failedDomainIds }
     },
+    messageSources: () => new Map(messageSourceIds.flatMap((id) => {
+      const messages = runtimes.get(id)?.messages
+      return messages ? [[id, messages] as const] : []
+    })),
     captureAccount() {
       const captured = transitioning || disposed ? null : readAccountLease()
       if (!captured) return null

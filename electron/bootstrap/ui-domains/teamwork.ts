@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { net, shell } from 'electron'
+import { buildTeamworkMessages, unwrapMessages } from '../../message-center/source-messages'
 import { createHostedAgents, createTeamworkService, type TeamworkService } from '../../orchestration'
 import { createTaskRollbackService, type TaskRollbackService } from '../../task-rollback'
 import type { TaskRollbackDomainService } from '../../ui-bridge/core/task-rollback-contract'
@@ -80,6 +81,10 @@ export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomai
     // 登录过期不走上面那一段，只有这里知道。
     accountChanged(change) {
       if (isNewSession(change)) void teamwork.handleAccountChange()
+    },
+    messages: {
+      read: async () => buildTeamworkMessages(unwrapMessages(await teamwork.domain.list())),
+      subscribe: (listener) => teamwork.domain.subscribe((event) => { if (event.type === 'teamwork-updated') listener(null) }),
     },
     activeWork: () => [{ label: '多 AI 分工', count: teamwork.getActiveCount(), mayCost: true }],
     prepareToQuit: () => teamwork.dispose(),

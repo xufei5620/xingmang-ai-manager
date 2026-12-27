@@ -9,7 +9,7 @@ import { createProfileDraft } from '../../../pages/settings/invoices/profile-dra
 import { defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
 import { defineSettingsPage, findSettingsPage, readySettingsPages } from '../define'
 import { buildProfileInput, rebaseInvoiceDraft } from './InvoicesTab'
-import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord } from './mapping'
+import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord, withholdRefundedOrders } from './mapping'
 import { createOperationIds, isOutcomeUnknown } from './operation-ids'
 import { findOlderOrders, readAllOrders, toOrderRecords } from './orders-source'
 import { createPaymentController } from './payment-controller'
@@ -91,6 +91,16 @@ describe('order mapping', () => {
     const record = toOrderRecord({ ...order, status }, 'api', [invoiceOrder], 'USR9')
     expect(record).toMatchObject({ status, canContinue: false, invoice: 'none' })
     expect(toOrderRecord({ ...order, status }, 'api', [{ ...invoiceOrder, state: 'issued' }], null).invoice).toBe('issued')
+  })
+
+  it('withholds refunded orders on the invoice page even when the invoice service still offers them', () => {
+    const invoiceOrder: InvoiceOrder = { orderRef: 'o', kind: 'topup', state: 'available', planTitle: null, amountMinor: 1800, occurredAt: order.createdAt, tradeNo: 'USR9', topupOrderId: null }
+    const overview = { orders: [invoiceOrder, { ...invoiceOrder, orderRef: 'p', tradeNo: 'USR1' }] } as unknown as Parameters<typeof withholdRefundedOrders>[0]
+    const states = (status: TopupOrder['status']) => withholdRefundedOrders(overview, [{ ...order, status }]).orders.map(({ state }) => state)
+    for (const status of ['refunding', 'partially-refunded', 'refunded'] as const) expect(states(status)).toEqual(['unavailable', 'available'])
+    expect(states('success')).toEqual(['available', 'available'])
+    const issued = { ...overview, orders: [{ ...invoiceOrder, state: 'issued' as const }] }
+    expect(withholdRefundedOrders(issued, [{ ...order, status: 'refunded' }])).toBe(issued)
   })
 
   it('takes the order kind from the account service before guessing from the number', () => {

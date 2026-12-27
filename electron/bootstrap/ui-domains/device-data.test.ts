@@ -1,3 +1,6 @@
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { deviceDataDomain } from '../../ui-bridge/domains/device-data'
 import { createDeviceDataRuntime } from './device-data'
@@ -10,7 +13,7 @@ function backup(id: string, change: Record<string, unknown> = {}) {
   return { id, provider: 'codex', reason: 'pre-save', createdAt: '2026-12-26T10:00:00.000Z', valid: true, existingFileCount: 2, ...change }
 }
 
-function createFixture({ backups = [backup('b1')], sizes = {} as Record<string, number | null>, installing = false, kept = 0, existingFileCount = 1 } = {}) {
+function createFixture({ backups = [backup('b1')], sizes = {} as Record<string, number | null>, installing = false, kept = 0, existingFileCount = 1, licensesPath = undefined as string | undefined } = {}) {
   const storageUsage = {
     inspect: vi.fn(async (part: string) => ({ bytes: part in sizes ? sizes[part] : 10, ...(part === 'downloads' ? { installing } : {}) })),
     clean: vi.fn(async (_target: string) => ({ freedBytes: kept ? 0 : 5, kept })),
@@ -32,7 +35,7 @@ function createFixture({ backups = [backup('b1')], sizes = {} as Record<string, 
       accountService: { getSessionState: () => ({ authenticated: false }) },
     },
   } as unknown as UiDomainEnvironment
-  const runtime = createDeviceDataRuntime(environment)!
+  const runtime = createDeviceDataRuntime(environment, licensesPath)!
   const events = vi.fn()
   runtime.service.subscribe(events)
   return { ...runtime, storageUsage, backupStore, openPath, exception, events }
@@ -96,6 +99,20 @@ describe('device data domain', () => {
     const f = createFixture()
     await expect(f.service.openLogs()).resolves.toEqual({ ok: true, data: { opened: true } })
     expect(f.openPath).toHaveBeenCalledExactlyOnceWith('/home/demo/logs')
+  })
+
+  it('hands over the licences that came with the app, and never a local path when they are missing', async () => {
+    const folder = await mkdtemp(path.join(await realpath(tmpdir()), 'xingmang-licenses-'))
+    try {
+      const licensesPath = path.join(folder, 'THIRD-PARTY-NOTICES.txt')
+      const missing = await createFixture({ licensesPath }).service.readLicenses()
+      expect(missing).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', customerMessage: '许可清单读取失败' } })
+      expect(JSON.stringify(missing)).not.toContain(folder)
+      await writeFile(licensesPath, 'react\nMIT\n')
+      await expect(createFixture({ licensesPath }).service.readLicenses()).resolves.toEqual({ ok: true, data: { text: 'react\nMIT\n' } })
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
   })
 
   it('refuses a backup id that is not a plain name', () => {

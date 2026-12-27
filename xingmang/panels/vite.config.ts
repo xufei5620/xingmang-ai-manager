@@ -2,6 +2,7 @@ import react from '@vitejs/plugin-react'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import { createThirdPartyCollector } from '../../scripts/third-party-collector.mjs'
+import { largeTextPlugin } from './scripts/large-text'
 
 const thirdParty = createThirdPartyCollector({
   bundle: 'panels',
@@ -16,6 +17,7 @@ export default defineConfig({
   base: './',
   plugins: [react(), thirdParty.plugin],
   worker: { plugins: () => [thirdParty.workerPlugin()] },
+  css: { postcss: { plugins: [largeTextPlugin()] } },
   build: {
     outDir: fileURLToPath(new URL('../../dist-panels', import.meta.url)),
     emptyOutDir: true,

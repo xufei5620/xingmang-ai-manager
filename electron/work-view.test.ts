@@ -71,6 +71,7 @@ function createFakes(load: () => Promise<void> = async () => undefined, content:
   const contents = Object.assign(new EventEmitter(), {
     session, isDestroyed: () => false, close: vi.fn(), loadURL: vi.fn(load), setZoomFactor: vi.fn(),
     setWindowOpenHandler: vi.fn(), setWebRTCIPHandlingPolicy: vi.fn(),
+    debugger: { isAttached: () => false, attach: vi.fn(), sendCommand: vi.fn(async () => ({})) }, navigationHistory: { clear: vi.fn() },
   })
   const view = { webContents: contents, setBounds: vi.fn(), setVisible: vi.fn(), setBorderRadius: vi.fn(), setBackgroundColor: vi.fn() }
   const window = Object.assign(new EventEmitter(), {
@@ -100,15 +101,40 @@ describe('isolated work view', () => {
     expect(first.additionalArguments).toEqual(isolatedWindowArguments)
     expect(first.partition).toMatch(/^persist:work-[0-9a-f]{32}$/)
     expect(second.partition).toBe(first.partition)
-    await vi.waitFor(() => expect(contents.loadURL).toHaveBeenCalled())
+    const address = `https://${first.partition!.slice('persist:'.length)}.invalid/`
+    await vi.waitFor(() => expect(contents.loadURL).toHaveBeenCalledWith(address))
     // 浏览器按地址分存储，地址变了就读不到上次填的。
-    expect(contents.loadURL.mock.calls).toEqual([[`https://${first.partition!.slice('persist:'.length)}.invalid/`]])
+    expect(contents.loadURL.mock.calls).toEqual([['about:blank'], [address]])
     contents.emit('destroyed')
     expect(session.flushStorageData).toHaveBeenCalled()
 
     const someoneElse = createFakes(undefined, { ...page, storageKey: buildWorkStorageKey({ siteId: 'xm', userId: 8 }, `page-${'a'.repeat(24)}`) })
     someoneElse.open()
     expect(someoneElse.created[0].webPreferences!.partition).not.toBe(first.partition)
+  })
+
+  it('takes real-time calls away before a web work is opened, and leaves no blank page to go back to', async () => {
+    const { contents, onOpen, open } = createFakes()
+    open()
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
+    const { sendCommand } = contents.debugger
+    const calls = sendCommand.mock.calls as unknown as [string, { source?: string }?][]
+    expect(calls.map(([command]) => command)).toEqual(['Page.enable', 'Page.addScriptToEvaluateOnNewDocument'])
+    expect(sendCommand.mock.invocationCallOrder[1]).toBeLessThan(contents.loadURL.mock.invocationCallOrder[1])
+    expect(contents.navigationHistory.clear).toHaveBeenCalledOnce()
+    // 真跑一遍这段脚本，两个名字都要没有。
+    const globals = { RTCPeerConnection: class {}, webkitRTCPeerConnection: class {}, kept: 1 }
+    new Function('globalThis', calls[1][1]?.source ?? '')(globals)
+    expect(globals).toEqual({ kept: 1 })
+  })
+
+  it('does not open a work whose limits could not be put in place', async () => {
+    const { contents, onOpen, onFailed, open } = createFakes()
+    contents.debugger.sendCommand.mockRejectedValue(new Error('no answer'))
+    open()
+    await vi.waitFor(() => expect(onFailed).toHaveBeenCalledExactlyOnceWith('no answer'))
+    expect(contents.loadURL.mock.calls).toEqual([['about:blank']])
+    expect(onOpen).not.toHaveBeenCalled()
   })
 
   it('uses one in-memory place for every picture and video, and takes nothing from one to the next', async () => {
@@ -231,7 +257,7 @@ describe('isolated work view', () => {
     const work = open()
     expect(view.setVisible).not.toHaveBeenCalledWith(true)
     await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
-    expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^https:\/\/work-[0-9a-f]{32}\.invalid\/$/))
+    expect(contents.loadURL).toHaveBeenLastCalledWith(expect.stringMatching(/^https:\/\/work-[0-9a-f]{32}\.invalid\/$/))
     expect(view.setBounds).toHaveBeenLastCalledWith({ x: 100, y: 50, width: 1000, height: 500 })
     expect(view.setVisible).toHaveBeenLastCalledWith(true)
     work.place({ bounds: { x: 0, y: 0, width: 400, height: 200 }, visible: false })

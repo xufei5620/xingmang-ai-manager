@@ -69,3 +69,48 @@
   --shadow-card: 0 1px 2px #0006, 0 8px 22px #0003;
   --shadow-popover: 0 2px 6px #0007, 0 24px 60px #0009;
 }
+
+/* 大字模式：20 像素以内的字都大 2 像素，见 scripts/large-text.mjs */
+[data-large-text='true'] { --text-extra: 2px; }
+
+/* 增强对比度：次要文字跟底色的反差不低于 7，边框、开关这类看得见才能操作的不低于 3 */
+[data-high-contrast='true'] .xm-app {
+  --ink: #06101f;
+  --ink-2: #26344d;
+  --ink-3: #37455d;
+  --line: #14284a85;
+  --line-2: #14284aa6;
+  --blue: #174387;
+  --selected: #2560b826;
+  --nav-selected: #2560b833;
+  --gold: #573804;
+  --gold-line: #9a741f;
+  --success: #0a4a31;
+  --danger: #85190f;
+  --track: #7b889d;
+  --ring-track: #6c7a91;
+  --hover: #12294d24;
+  --hover-soft: #12294d1f;
+  --scrollbar: #14284a99;
+  --scrollbar-hover: #14284acc;
+}
+[data-high-contrast='true'] .xm-app[data-theme='dark'] {
+  --ink: #fff;
+  --ink-2: #dbe4f2;
+  --ink-3: #c6d1e3;
+  --line: #ffffff70;
+  --line-2: #ffffff94;
+  --blue: #b8d4fb;
+  --selected: #6ea4ea2e;
+  --nav-selected: #6ea4ea38;
+  --gold: #f8dfb0;
+  --gold-line: #b8954f;
+  --success: #a3e6c6;
+  --danger: #ffc4bd;
+  --track: #7a8ba8;
+  --ring-track: #8a9ab5;
+  --hover: #ffffff2b;
+  --hover-soft: #ffffff24;
+  --scrollbar: #ffffff99;
+  --scrollbar-hover: #ffffffcc;
+}

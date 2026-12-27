@@ -1643,6 +1643,10 @@
     "page": "set-data",
     "script": "doit(\"law:0\")"
   },
+  "设置_数据隐私_开源许可": {
+    "page": "set-data",
+    "script": "doit(\"osl\");doit(\"osl:5\")"
+  },
   "设置_版本更新": {
     "page": "home",
     "script": "to('set-ver')"

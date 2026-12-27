@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { nextRunAt } from '../automations/schedule'
 import type { ModelFamilyOption } from '../unattended-model/client'
 import type { StoredBot, StoredSite, StoredTidy } from './bot-schema'
@@ -111,6 +112,19 @@ function buildQuestion(bot: StoredBot, sessionRevision: number): ChatQuestionPro
     : null
 }
 
+/** 这一次停下来是为哪一件事。只有时间、文件夹归类这类变了的，编号不变。 */
+function identifyWaiting(bot: StoredBot, state: CompanionState, newFiles: readonly CompanionSourceFile[]): NonNullable<CompanionSummary['waiting']> {
+  const since = bot.last?.startedAt ?? bot.last?.scheduledFor ?? null
+  const run = bot.last?.runId ?? bot.botId
+  if (state === 'awaiting-answer' && bot.question) return { id: bot.question.requestId, since: bot.question.createdAt }
+  if (state === 'awaiting-confirmation' && bot.tidy) return { id: bot.tidy.planId, since }
+  if (newFiles.length > 0) {
+    const names = createHash('sha256').update(newFiles.map(({ name }) => name).sort().join('\n')).digest('hex').slice(0, 16)
+    return { id: `${run}:files:${names}`, since }
+  }
+  return { id: `${run}:${state}:${bot.stopReason ?? ''}`, since }
+}
+
 export function buildSummary(bot: StoredBot, activity: BotActivity | null, { sessionRevision, files }: SummaryContext): CompanionSummary {
   const state = resolveState(bot, activity)
   const newFiles = findNewFiles(bot, files)
@@ -122,6 +136,8 @@ export function buildSummary(bot: StoredBot, activity: BotActivity | null, { ses
     statusLabel: describeStatus(bot, state, activity, newFiles.length),
     needsCustomer: attentionText !== null, attentionText,
     newFiles: newFiles.slice(0, sourceLimits.listed), quickQuestion: question && question.questions[0]!.options.length <= 3 ? question : null,
+    lastRun: bot.last,
+    waiting: attentionText === null ? null : identifyWaiting(bot, state, newFiles),
   }
 }
 

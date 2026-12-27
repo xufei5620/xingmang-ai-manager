@@ -17,6 +17,7 @@
 .xm-app-content { position: relative; flex: 1; }
 .xm-column { position: relative; width: 200px; flex: none; background: var(--fill); box-shadow: inset -1px 0 0 var(--line); z-index: 2; }
 .xm-app[data-theme='dark'] .xm-column { background: #17233a; }
+[data-large-text='true'] .xm-column { width: 226px; }
 .xm-column .xm-scroll-view > div { padding: 12px 10px; }
 .xm-column-title { height: 42px; display: flex; align-items: center; gap: 9px; padding: 0 2px 0 6px; margin-top: 4px; }
 .xm-column-title > b { flex: 1; font-size: 16px; white-space: nowrap; }

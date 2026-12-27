@@ -3,6 +3,7 @@ import os from 'node:os'
 import { createBotStore } from '../../bots/bot-store'
 import { createBotsService } from '../../bots/bots-service'
 import type { CompanionDomainService } from '../../bots/contract'
+import { buildBotMessages, unwrapMessages } from '../../message-center/source-messages'
 import { printHtml } from '../../print-page-window'
 import { createWebReader } from '../../bots/web-reader'
 import { realmForExplicitSite } from '../../realm-account'
@@ -86,11 +87,23 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
   })
   void Promise.all([environment.accountSessionReady, elevationChecked]).then(() => service.start(), () => undefined)
 
+  // 还没运行过、已经在等客户的没有时间可写，记第一次看见它的时候。
+  const seenAt = new Map<string, string>()
+  function firstSeen(id: string): string {
+    const at = seenAt.get(id) ?? new Date().toISOString()
+    seenAt.set(id, at)
+    return at
+  }
+
   return {
     service,
     accountChanged: () => { for (const listener of [...accountListeners]) listener() },
     transitionSettled: () => { void service.start() },
     resumed: () => service.wake(),
+    messages: {
+      read: async () => buildBotMessages(unwrapMessages(await service.getOverview()), firstSeen),
+      subscribe: (listener) => service.subscribe((event) => { if (event.type === 'overview-changed') listener(buildBotMessages(event.overview, firstSeen)) }),
+    },
     activeWork() {
       const { asking, moving } = service.activeWork()
       return [{ label: 'Bot', count: asking, mayCost: true }, { label: '文件整理', count: moving, mayCost: false }]

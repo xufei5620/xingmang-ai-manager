@@ -206,6 +206,15 @@
 .settings-backups .settings-row-text > small { font-size: 14px; }
 .settings-backup-icon { color: #4c5b74; }
 .settings-empty-list { padding: 34px 20px; text-align: center; color: var(--ink-3); }
+.settings-empty-list > .xm-button { margin-top: 14px; }
+.settings-license + .settings-license { border-top: 1px solid var(--line); }
+.settings-license > .settings-row { width: 100%; min-height: 52px; border-top: 0; transition: background .14s; }
+.settings-license > .settings-row:hover { background: var(--hover-soft); }
+.settings-license .settings-row-text { overflow-wrap: anywhere; }
+.settings-license .settings-faint { max-width: 40%; text-align: right; overflow-wrap: anywhere; }
+.settings-license-arrow { display: grid; color: var(--ink-3); transition: transform .18s; }
+.settings-license-arrow.open { transform: rotate(180deg); }
+.settings-license > pre { margin: 0; padding: 14px 20px 18px; background: var(--fill); font-size: 13px; line-height: 1.65; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .settings-transfer-card { margin-top: 18px; }
 .settings-transfer-note { display: flex; align-items: center; gap: 8px; margin: 14px 2px 0; font-size: 13px; color: var(--ink-3); }
 .settings-transfer-progress { margin-top: 18px; }
@@ -229,6 +238,7 @@
 .settings-update-summary b { display: block; font-size: 18px; }
 .settings-update-summary small { display: block; font-size: 14px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .settings-update-summary small.failed { color: var(--danger); }
+.settings-update-note { margin: 14px 0 0; font-size: 14px; line-height: 21px; color: var(--ink-2); }
 .settings-update > .settings-progress { margin-top: 18px; }
 .xm-dialog.settings-releases { --side: 0px; --bottom: 12px; }
 .settings-releases h2 { padding: 0 30px 14px; }

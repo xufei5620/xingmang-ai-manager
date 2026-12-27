@@ -243,6 +243,7 @@ import {
 } from './window-presentation'
 import { createUiSupportHost } from './bootstrap/ui-support-host'
 import type { UiRequestedPage } from './ui-bridge/contract'
+import { toolInstallWorkLabel } from './bootstrap/ui-domains/types'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
 import { createChatFileHost } from './bootstrap/chat-files'
 import { createUiChatHost } from './bootstrap/ui-chat'
@@ -735,7 +736,8 @@ function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, ui
 }
 
 function focusExistingWindow(): boolean {
-  const window = BrowserWindow.getAllWindows()[0]
+  // 群聊画预览图、画布、付款都有自己的窗口，画图的那扇还是藏着的。只有主窗口登记过界面释放。
+  const window = BrowserWindow.getAllWindows().find((candidate) => rendererReleases.has(candidate.webContents))
   if (!window || window.isDestroyed()) return false
   if (window.isMinimized()) window.restore()
   if (!window.isVisible()) window.show()
@@ -967,6 +969,9 @@ for (const imeSwitch of linuxImeSwitches) app.commandLine.appendSwitch(imeSwitch
 // 各的会话，不占这六条。
 app.commandLine.appendSwitch('disable-quic')
 app.commandLine.appendSwitch('disable-http2')
+// 只准连自己那几个地方的窗口，网页里写的外面的地址也不许提前去查。每个窗口各自带的那一份（isolated-window.ts）
+// 管不到浏览器另开进程的小框，这里整个软件都关掉。星芒自己的页面用不到。
+app.commandLine.appendSwitch('blink-settings', 'dnsPrefetchingEnabled=false')
 // 窗口没响应时要问得出界面卡在哪（collectJavaScriptCallStack）：Chromium 这项要在 ready 之前打开，页面还要
 // 带 Document-Policy 头（app-protocol.ts）。只是让这一个接口能用，页面能做的事不变。已经有人给了
 // --enable-features 就接在后面，不把人家的冲掉。
@@ -3949,8 +3954,10 @@ if (!hasSingleInstanceLock) {
         const trayReady = applicationTray?.available ?? false
         // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
         if (trayReady) {
-          const running = uiServices?.activeWork().reduce((total, { count }) => total + count, 0) ?? 0
-          const installing = resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) ? 1 : 0
+          const work = uiServices?.activeWork() ?? []
+          const running = work.reduce((total, { count }) => total + count, 0)
+          // 从智能体页装的它自己报过了，别把同一个安装算两次。
+          const installing = !work.some(({ label }) => label === toolInstallWorkLabel) && resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) ? 1 : 0
           const choice = await askUiCloseChoice({ runningTaskCount: running + installing })
           if (choice) return choice
         }

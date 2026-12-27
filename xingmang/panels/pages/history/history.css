@@ -35,6 +35,7 @@ li.history-row:hover { background: var(--fill); }
 .history-status.stopped { color: var(--ink-3); }
 .history-status.running svg, .history-loading svg { animation: xm-spin 1s linear infinite; }
 .history-time { width: 78px; flex: none; text-align: right; padding-right: 4px; font-size: 14px; color: var(--ink-3); white-space: nowrap; transition: opacity .14s; }
+[data-large-text='true'] .history-time { width: auto; min-width: 78px; }
 .history-row > .history-more { position: absolute; right: 14px; top: 50%; margin-top: -17px; opacity: 0; transition: opacity .14s; }
 .history-row:is(:hover, :focus-within) > .history-more, .history-more[aria-expanded='true'] { opacity: 1; }
 .history-row:is(:hover, :focus-within):has(> .history-more) .history-time, .history-row:has(> .history-more[aria-expanded='true']) .history-time { opacity: 0; }

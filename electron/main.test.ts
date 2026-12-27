@@ -58,6 +58,15 @@ describe('main process window events', () => {
     }
   })
 
+  it('brings the main window forward on a second launch, never a helper window that happens to come first', () => {
+    // 群聊画预览图时有一扇藏着的窗口，双击图标把它当成主窗口就露出来了。
+    const { source } = mainSource()
+    const focus = moduleFunction(source, 'focusExistingWindow').getText(source)
+    expect(focus).toContain('rendererReleases.has(')
+    expect(focus).not.toContain('getAllWindows()[0]')
+    expect(source.getFullText().match(/rendererReleases\.set\((.*?),/g)).toEqual(['rendererReleases.set(mainWindow.webContents,'])
+  })
+
   it('routes startup and stream events through the same checked main window and queues navigation', () => {
     const source = readMainWiringSource()
     for (const event of [
@@ -651,6 +660,10 @@ describe('main process hang reports', () => {
     const sourceText = readMainWiringSource()
     expect(sourceText).toContain('if (hangReportsSampled && crashReportingEnabled()) mainHangWatchdog.arm()')
     expect(sourceText).toContain('if (update.crashReporting === false) mainHangWatchdog.stop()')
+  })
+
+  it('keeps every page, also a frame in a process of its own, from looking up outside addresses early', () => {
+    expect(readMainWiringSource()).toContain("app.commandLine.appendSwitch('blink-settings', 'dnsPrefetchingEnabled=false')")
   })
 
   it('switches the call stack feature on without dropping an --enable-features someone else passed', () => {

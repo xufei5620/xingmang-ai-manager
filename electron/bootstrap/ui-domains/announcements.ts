@@ -4,6 +4,7 @@ import { createAnnouncementCenter, type AnnouncementCenter } from '../../announc
 import { createAnnouncementRecordStore, type AnnouncementRecordStore } from '../../announcement-record-store'
 import type { AnnouncementReminder } from '../../announcement-reminders'
 import { localDayKey } from '../../announcement-promos'
+import { buildAnnouncementMessages, unwrapMessages } from '../../message-center/source-messages'
 import type { HostNotificationRequest } from '../../platform/host-notification-bridge'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type {
@@ -111,47 +112,55 @@ export function createAnnouncementsRuntime(
     return center ? run(center) : failed('READ_FAILED', '暂时读不到公告，请稍后再试。', true)
   }
 
+  const service: AnnouncementsDomainService = {
+    getSnapshot: () => withCenter(async (center) => {
+      // 界面比开机那次先到：这里就开始读，读到了走事件。
+      if (!center.snapshot().loaded) void center.refresh().catch(() => undefined)
+      return { ok: true as const, data: center.snapshot() }
+    }),
+    refresh: () => withCenter(async (center) => {
+      try {
+        await center.refresh()
+      } catch {
+        return failed('READ_FAILED', '公告没有读到，请检查网络后重新读取。', true)
+      }
+      return { ok: true as const, data: center.snapshot() }
+    }),
+    open: ({ id }) => withCenter(async (center) => {
+      const detail = await center.open(id)
+      return detail ? { ok: true as const, data: detail } : failed('NOT_FOUND', '这条公告已经撤下了。', false)
+    }),
+    markAllRead: () => withCenter(async (center) => {
+      try {
+        await center.markAllRead()
+      } catch (error) {
+        logFailure('mark-all-read', error)
+        return failed('WRITE_FAILED', '没有保存成功，请稍后再试。', true)
+      }
+      return { ok: true as const, data: center.snapshot() }
+    }),
+    setPromoReminder: ({ id, choice }) => withCenter(async (center) => {
+      try {
+        if (!await center.setPromoReminder(id, choice)) return failed('NOT_FOUND', '这个活动已经结束了。', false)
+      } catch (error) {
+        logFailure('promo-reminder', error)
+        return failed('WRITE_FAILED', '没有保存成功，请稍后再试。', true)
+      }
+      return { ok: true as const, data: center.snapshot() }
+    }),
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+
   return {
-    service: {
-      getSnapshot: () => withCenter(async (center) => {
-        // 界面比开机那次先到：这里就开始读，读到了走事件。
-        if (!center.snapshot().loaded) void center.refresh().catch(() => undefined)
-        return { ok: true as const, data: center.snapshot() }
-      }),
-      refresh: () => withCenter(async (center) => {
-        try {
-          await center.refresh()
-        } catch {
-          return failed('READ_FAILED', '公告没有读到，请检查网络后重新读取。', true)
-        }
-        return { ok: true as const, data: center.snapshot() }
-      }),
-      open: ({ id }) => withCenter(async (center) => {
-        const detail = await center.open(id)
-        return detail ? { ok: true as const, data: detail } : failed('NOT_FOUND', '这条公告已经撤下了。', false)
-      }),
-      markAllRead: () => withCenter(async (center) => {
-        try {
-          await center.markAllRead()
-        } catch (error) {
-          logFailure('mark-all-read', error)
-          return failed('WRITE_FAILED', '没有保存成功，请稍后再试。', true)
-        }
-        return { ok: true as const, data: center.snapshot() }
-      }),
-      setPromoReminder: ({ id, choice }) => withCenter(async (center) => {
-        try {
-          if (!await center.setPromoReminder(id, choice)) return failed('NOT_FOUND', '这个活动已经结束了。', false)
-        } catch (error) {
-          logFailure('promo-reminder', error)
-          return failed('WRITE_FAILED', '没有保存成功，请稍后再试。', true)
-        }
-        return { ok: true as const, data: center.snapshot() }
-      }),
-      subscribe(listener) {
-        listeners.add(listener)
-        return () => listeners.delete(listener)
-      },
+    service,
+    messages: {
+      // 开机那次还没读到时先是空的，读到了会报。
+      read: async () => buildAnnouncementMessages(unwrapMessages(await service.getSnapshot())),
+      subscribe: (listener) => service.subscribe(({ snapshot }) => listener(buildAnnouncementMessages(snapshot))),
+      markRead: async (ids) => { await currentCenter()?.markRead(ids) },
     },
     transitionSettled: () => { void poll() },
     online: () => { void poll() },

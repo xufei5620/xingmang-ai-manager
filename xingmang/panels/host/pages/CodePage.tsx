@@ -100,7 +100,9 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
   async function start(target: string | undefined, toolId: CodeToolId) {
     const providerId = toProviderId(toolId)
     if (providerId === undefined) return
-    if (tools.find(({ id }) => id === toolId)?.installed === false) return navigate('agents')
+    const tool = tools.find(({ id }) => id === toolId)
+    if (tool?.installed === false) return navigate('agents')
+    if (tool?.unavailable) return notify(`${tool.fullName} 暂不可用`)
     const id = target ?? await code.addProject()
     if (id === undefined) return
     if (await code.startConversation(id, providerId) !== undefined) setView({ projectId: id })

@@ -35,6 +35,8 @@ export interface StoredMember {
   lastAttachments: readonly ChatMessageAttachmentInput[]
   /** 接着做的时候参考文件还得在，所以也记着。 */
   lastReferences: readonly GroupChatVersionRef[]
+  /** 最近一轮什么时候结束的。以前的记录没有。 */
+  finishedAt?: string
   /** 这一轮照哪句话改的，做完记进版本。 */
   lastRequest: string | null
 }
@@ -116,6 +118,7 @@ function isStoredMember(value: unknown): value is StoredMember {
     && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number))
     && isNullableVersion(value.currentVersion) && isNullableVersion(value.workVersion) && isNullableVersion(value.restoreVersion)
     && [value.workReady, value.sent, value.hasProgress, value.resultUnsaved].every((flag) => typeof flag === 'boolean')
+    && (value.finishedAt === undefined || typeof value.finishedAt === 'string')
     && (value.sendUnsettled === undefined || value.sendUnsettled === true)
     && (value.failure === null || (isRecord(value.failure) && typeof value.failure.customerMessage === 'string'))
     && Array.isArray(value.lastReferences) && value.lastReferences.every((reference) => isRecord(reference)

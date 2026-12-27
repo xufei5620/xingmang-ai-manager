@@ -19,7 +19,8 @@ function createFakes(measure: () => Promise<unknown> = async () => 900) {
   const contents = Object.assign(new EventEmitter(), {
     setAudioMuted: vi.fn(), setWebRTCIPHandlingPolicy: vi.fn(), setWindowOpenHandler: vi.fn(),
     executeJavaScriptInIsolatedWorld: vi.fn(measure),
-    debugger: { attach: vi.fn(), sendCommand: vi.fn(async (command: string) => command === 'Page.captureScreenshot' ? { data: Buffer.from('picture').toString('base64') } : {}) },
+    loadURL: vi.fn(async () => undefined),
+    debugger: { isAttached: () => false, attach: vi.fn(), sendCommand: vi.fn(async (command: string) => command === 'Page.captureScreenshot' ? { data: Buffer.from('picture').toString('base64') } : {}) },
   })
   const window = { webContents: contents, loadURL: vi.fn(async () => undefined), destroy: vi.fn(), isDestroyed: () => false }
   const partitions: string[] = []

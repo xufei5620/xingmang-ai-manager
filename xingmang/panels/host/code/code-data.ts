@@ -46,7 +46,9 @@ export function toCodeTools(options: ReadonlyArray<Pick<ChatProviderOption, 'id'
     const option = options.find((candidate) => candidate.id === id)
     const usable = options.length === 0 || (option !== undefined && option.availability !== 'unsupported-on-platform')
     if (!usable && !used.has(id)) return []
-    return [{ id: toolIds[id], ...toolInfo[id], installed: options.length === 0 || (option !== undefined && option.availability !== 'not-installed') }]
+    const installed = options.length === 0 || (option !== undefined && option.availability !== 'not-installed')
+    const unavailable = installed && option !== undefined && option.availability !== 'ready'
+    return [{ id: toolIds[id], ...toolInfo[id], installed, ...(unavailable ? { unavailable } : {}) }]
   })
 }
 

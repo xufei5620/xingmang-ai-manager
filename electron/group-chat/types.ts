@@ -44,6 +44,7 @@ export interface GroupChatPendingRequest {
   readonly kind: 'permission' | 'question' | 'plan'
   readonly requestId: string
   readonly conversationId: string
+  readonly createdAt?: string
 }
 
 export interface GroupChatPendingResponse extends GroupChatPendingRequest {
