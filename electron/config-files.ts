@@ -421,19 +421,24 @@ function isTomlConfigFileBroken(content: Buffer): boolean {
   return isCodexConfigBroken(content, parseToml)
 }
 
+// 老记事本存的中文注释不算坏：没有凭据说 Grok 自己读不了，照旧跟着换线路、按合并写（D78）。
+function isGrokConfigFileBroken(content: Buffer): boolean {
+  return isTomlConfigFileBroken(Buffer.from(content.toString('utf8')))
+}
+
 // 每个工具的主配置（providerConfigPaths 的第一份）它自己读不读得了。
 const mainConfigBrokenChecks: Record<ProviderId, (content: Buffer) => boolean> = {
   codex: isTomlConfigFileBroken,
   claude: isClaudeSettingsBroken,
   gemini: isGeminiSettingsBroken,
-  grok: isTomlConfigFileBroken,
+  grok: isGrokConfigFileBroken,
 }
 
 // 切换账号时从检测到真正落盘可能隔着一次取密钥、查型号。读不到就停，已经修好就照合并保留客户的设置。
 function grokWriteMode(filePath: string, requested: NativeConfigWriteMode): NativeConfigWriteMode {
   if (requested !== 'repair') return requested
   const content = requireRawConfigBytes(filePath, '现有 Grok config.toml')
-  return content !== null && isTomlConfigFileBroken(content) ? 'repair' : 'merge'
+  return content !== null && isGrokConfigFileBroken(content) ? 'repair' : 'merge'
 }
 
 function readFileNotUtf8(filePath: string): boolean {
