@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { canvasFixture, solidPng } from '../../canvas-projects/canvas-fixture.test-support'
 import { dataOf } from '../../canvas-projects/canvas-service.test-support'
 import type { CanvasVideoSender } from '../../canvas-projects/canvas-video-sender'
+import * as safeLocalData from '../../safe-local-data'
 import { createCanvasRuntime } from './canvas'
 import type { UiDomainEnvironment } from './types'
 
@@ -100,6 +101,28 @@ describe('canvas runtime', () => {
     expect(collect).toHaveBeenCalledTimes(3)
     expect(send).toHaveBeenCalledTimes(1)
     expect(collect).toHaveBeenLastCalledWith({ userId: 7, group: '视频', taskId: 'task-1' }, expect.any(AbortSignal), expect.any(Function))
+  })
+
+  it('says before quitting that a clip is paid for when its number could not be kept on this computer', async () => {
+    const real = safeLocalData.writeAtomicSafeUtf8File
+    const full = vi.spyOn(safeLocalData, 'writeAtomicSafeUtf8File').mockImplementation(async (file, ...rest) => {
+      if (file.includes('canvas-videos')) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      return real(file, ...rest)
+    })
+    const send = vi.fn<CanvasVideoSender['send']>(async (_request, context) => {
+      await context.note({ taskId: 'task-1' })
+      return { reply: { kind: 'task' } }
+    })
+    const { runtime, runtimeLog } = await fixture({ send, collect: () => Promise.reject(new Error('offline')) })
+    const waiting = () => runtime.activeWork?.().find(({ label }) => label === '等待取回的视频')
+    dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
+    // Also when nobody is fetching it at the moment.
+    await vi.waitFor(() => expect(runtimeLog.exception).toHaveBeenCalledWith('canvas', 'canvas.video.not-fetched', expect.any(Error)), { timeout: 25_000 })
+    expect(waiting()).toEqual({ label: '等待取回的视频', count: 1, mayCost: true })
+    full.mockRestore()
+    await runtime.service.listTurns({ place: 'video' })
+    await vi.waitFor(() => expect(waiting()).toMatchObject({ mayCost: false }), { timeout: 25_000 })
+    runtime.dispose?.()
   })
 
   it.each(['quiesce', 'prepareToQuit'] as const)('%s waits until a paid order has its number', async (leave) => {
