@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { app, clipboard, dialog, nativeImage, type BrowserWindow } from 'electron'
 import { readBoundedOwnedFile } from '../ai-asset-store'
+import { readBoundedFilePrefix } from '../bounded-file'
 import { readClipboardFilePaths, readClipboardPng } from '../clipboard-image'
 import type { NativeChatServiceOptions } from '../native-chat/service'
 import { writeAtomicSafeUtf8File } from '../safe-local-data'
@@ -31,6 +32,10 @@ export function createChatFileHost(parentWindow: () => BrowserWindow | null): Re
     }).openPath(directory),
     attachments: {
       codec: nativeChatImageCodec,
+      async inspectFile(filePath, headBytes) {
+        const { bytes, size } = await readBoundedFilePrefix(filePath, headBytes, '附件')
+        return { size, head: bytes }
+      },
       readLocalFile: (filePath, maximumBytes) => readBoundedOwnedFile(filePath, maximumBytes),
       async pickFiles(kinds) {
         const options = {

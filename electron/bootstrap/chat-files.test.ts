@@ -1,4 +1,9 @@
-import { describe, expect, it, vi } from 'vitest'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createNativeChatAttachments } from '../native-chat/service-attachments'
+import { createChatScope } from '../native-chat/service-scope'
 import { buildAttachmentFilters, createChatFileHost } from './chat-files'
 
 const openPath = vi.hoisted(() => vi.fn(async (_: string) => undefined))
@@ -13,6 +18,97 @@ describe('opening the chosen folder', () => {
     for (const mode of ['same-user', 'trusted-only', undefined] as const) await openFolder('/work/shop', mode)
     expect(createDomainExternalShell.mock.calls.map(([parts]) => (parts as { windowsExecution: { highIntegrity: boolean } }).windowsExecution.highIntegrity)).toEqual([false, true, true])
     expect(openPath.mock.calls).toEqual([['/work/shop'], ['/work/shop'], ['/work/shop']])
+  })
+})
+
+describe('adding real files to a message', () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+  const jpeg = Buffer.from('ffd8ffe000104a46494600010100000100010000ffc0000b080001000101011100ffd9', 'hex')
+  const webp = Buffer.concat([Buffer.from('RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0', 'latin1'), Buffer.alloc(10)])
+  let folder: string
+
+  beforeEach(async () => { folder = await fs.promises.mkdtemp(path.join(fs.realpathSync.native(os.tmpdir()), 'xingmang-attach-')) })
+  afterEach(async () => { await fs.promises.rm(folder, { recursive: true, force: true }) })
+
+  /** The same files once from the dialog and once copied in a file manager. */
+  async function add(...names: string[]) {
+    const files = names.map((name) => path.join(folder, name))
+    const { attachments } = createChatFileHost(() => null)
+    const readLocalFile = vi.fn(attachments.readLocalFile)
+    const { methods } = createNativeChatAttachments(createChatScope(() => ({ siteId: 'xm', userId: 7, sessionRevision: 1 })), {
+      ...attachments, readLocalFile, pickFiles: async () => files, readClipboardImage: async () => null, readClipboardFiles: async () => files,
+    })
+    const [picked, pasted] = [await methods.selectAttachments({ source: 'dialog' }), await methods.selectAttachments({ source: 'paste' })]
+    const say = (result: typeof picked) => result.ok ? result.data.added.map(({ name, kind, mimeType }) => [name, kind, mimeType]) : result.error.customerMessage
+    expect(say(pasted)).toEqual(say(picked))
+    expect(JSON.stringify([picked, pasted])).not.toContain(path.basename(folder))
+    return { said: say(picked), readLocalFile }
+  }
+
+  function write(name: string, content: Buffer | string): string {
+    fs.writeFileSync(path.join(folder, name), content)
+    return name
+  }
+
+  function writeOfSize(name: string, bytes: number): string {
+    write(name, '')
+    fs.truncateSync(path.join(folder, name), bytes)
+    return name
+  }
+
+  it('says empty, too large and unreadable apart, the same from the dialog and from the clipboard', async () => {
+    const tooLarge = 20 * 1024 * 1024 + 1
+    expect((await add(write('空.txt', ''))).said).toBe('“空.txt”是空文件，没有内容。')
+    expect((await add(write('空.png', ''))).said).toBe('“空.png”是空文件，没有内容。')
+    expect((await add(writeOfSize('大.log', tooLarge))).said).toBe('“大.log”超过 20 MB。请将文件放入项目文件夹，再让 AI 读取。')
+    writeOfSize('大.png', tooLarge)
+    const picture = fs.openSync(path.join(folder, '大.png'), 'r+')
+    fs.writeSync(picture, png)
+    fs.closeSync(picture)
+    expect((await add('大.png')).said).toBe('“大.png”超过 20 MB，请更换较小的图片。')
+    expect((await add('不在了.txt')).said).toBe('“不在了.txt”无法读取，可能已被移走、正被其他程序使用，或没有权限。')
+  })
+
+  it('refuses a file that only calls itself a picture, after a look at its beginning', async () => {
+    for (const [name, content] of [
+      ['笔记.jpg', '其实是文字'], ['笔记.PNG', 'BM 开头的文字'], ['压缩包.jpeg', Buffer.from('504b030414000000', 'hex')], ['开头是图.webp', 'RIFF1234 不是图片'],
+    ] as const) {
+      const { said, readLocalFile } = await add(write(name, content))
+      expect(said).toBe(`“${name}”不是可用的图片，请更换文件。`)
+      expect(readLocalFile).not.toHaveBeenCalled()
+    }
+    // Starts like one and has nothing after it.
+    expect((await add(write('坏了.png', png.subarray(0, 12)))).said).toBe('“坏了.png”不是可用的图片，请更换文件。')
+  })
+
+  it('takes every real picture for what it is, whatever its name says', async () => {
+    write('a.png', png)
+    write('b.jpg', jpeg)
+    write('c.webp', webp)
+    expect((await add('a.png', 'b.jpg', 'c.webp')).said).toEqual([['a.png', 'image', 'image/png'], ['b.jpg', 'image', 'image/jpeg'], ['c.webp', 'image', 'image/webp']])
+    write('png.jpg', png)
+    write('jpg.png', jpeg)
+    write('webp.jpeg', webp)
+    write('png.txt', png)
+    expect((await add('png.jpg', 'jpg.png', 'webp.jpeg', 'png.txt')).said).toEqual([
+      ['png.jpg', 'image', 'image/png'], ['jpg.png', 'image', 'image/jpeg'], ['webp.jpeg', 'image', 'image/webp'], ['png.txt', 'image', 'image/png'],
+    ])
+    // Some phones put more data after the picture.
+    expect((await add(write('手机照片.jpg', Buffer.concat([jpeg, Buffer.from('trailer')])))).said).toEqual([['手机照片.jpg', 'image', 'image/jpeg']])
+  })
+
+  it('does not call a picture of another kind a false one', async () => {
+    for (const [name, head] of [
+      ['动图.gif', 'GIF89a'], ['动图.jpg', 'GIF87a'], ['照片.heic', '\0\0\0\x18ftypheic'], ['照片.jpg', '\0\0\0\x18ftypmif1'], ['图.bmp', 'BM\x36\0\0\0\0\0\0\0'], ['扫描.tif', 'II*\0'],
+    ] as const) {
+      expect((await add(write(name, Buffer.concat([Buffer.from(head, 'latin1'), Buffer.alloc(32, 1)])))).said).toBe(`暂不支持“${name}”这种图片，请转换为 PNG 或 JPG 后添加。`)
+    }
+  })
+
+  it('still takes text, also when its name is unusual', async () => {
+    write('说明.txt', '第一行')
+    write('GIF89a', 'BM GIF 都只是文字')
+    expect((await add('说明.txt', 'GIF89a')).said).toEqual([['说明.txt', 'text', 'text/plain'], ['GIF89a', 'text', 'text/plain']])
   })
 })
 

@@ -147,6 +147,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     windowsExecutionMode: 'same-user',
     attachments: {
       codec: { decode: () => null }, readLocalFile: async file => fs.readFileSync(file),
+      inspectFile: async (file, headBytes) => ({ size: fs.statSync(file).size, head: fs.readFileSync(file).subarray(0, headBytes) }),
       pickFiles: async () => ['picture.png', 'notes.txt'].map(name => path.join(project, name)),
       readClipboardImage: async () => null, readClipboardFiles: async () => [],
     },
