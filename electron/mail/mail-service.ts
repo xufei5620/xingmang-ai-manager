@@ -977,7 +977,8 @@ export function createMailService(options: MailServiceOptions): MailService {
     if (address === null) throw new MailFailure('INVALID_INPUT', '请输入完整的邮箱地址')
     const problem = describeAddressProblem(providerId, address)
     if (problem !== null) throw new MailFailure('INVALID_INPUT', problem)
-    if (credential === null) throw new MailFailure('INVALID_INPUT', `${credentialName}格式不正确，请重新复制`)
+    // 页面按哪一类错决定红哪一格：INVALID_INPUT 是地址，CREDENTIAL_REJECTED 是授权码。
+    if (credential === null) throw new MailFailure('CREDENTIAL_REJECTED', `${credentialName}格式不正确，请重新复制`)
     function findExisting(): StoredMailbox | undefined {
       const existing = session.profile.mailboxes.find((mailbox) => mailbox.providerId === providerId)
       if (mailboxId === undefined && existing) throw new MailFailure('MAILBOX_ALREADY_CONNECTED', `已连接 ${name}，请先断开再更换`)

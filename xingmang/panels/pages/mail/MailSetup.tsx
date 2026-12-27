@@ -7,7 +7,7 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
-import { checkCredential, credentialGuides, describeDay, findMailOwner, localDate, mailProviderIds, mailProviderNames, stepDailyTime } from './mail-view'
+import { checkCredential, credentialGuides, describeDay, findMailOwner, localDate, mailProviderIds, mailProviderNames, stepDailyTime, type CredentialProblems } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { PrivacyFilters } from './PrivacyFilters'
 import { TimeStepper } from './TimeStepper'
@@ -104,7 +104,9 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
   const name = mailProviderNames[providerId]
   const [address, setAddress] = useState(() => findMailOwner(misplacedAddress) === providerId ? misplacedAddress : '')
   const [credential, setCredential] = useState('')
-  const [error, setError] = useState<string>()
+  const [problems, setProblems] = useState<CredentialProblems>({})
+  /** 断网、服务器连不上：跟两格都没关系，只写字，不标哪一格。 */
+  const [failure, setFailure] = useState<string>()
   const [connecting, setConnecting] = useState(false)
   const credentialInput = useRef<HTMLInputElement>(null)
   const addressInput = useRef<HTMLInputElement>(null)
@@ -116,15 +118,23 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
     return () => { alive.current = false }
   }, [])
 
+  /** 哪一格错标哪一格，光标放进第一个错的格里。 */
+  function markProblems(next: CredentialProblems) {
+    setProblems(next)
+    const input = next.address !== undefined ? addressInput : next.credential !== undefined ? credentialInput : null
+    input?.current?.focus()
+  }
+
   async function connect(event: FormEvent) {
     event.preventDefault()
     if (connecting) return
     // 左侧那四家只在第一次设置时有，见 MailColumn。从设置里添加的，返回后能选的是还没连上的那几家。
     const { enabled, mailboxes } = data.state
     const canGoBack = view.from === 'settings' && mailboxId === undefined && !mailboxes.some((mailbox) => mailbox.providerId === findMailOwner(address))
-    const problem = checkCredential(providerId, address, credential, !enabled ? 'left' : canGoBack ? 'back' : null)
-    setError(problem ?? undefined)
-    if (problem) {
+    const found = checkCredential(providerId, address, credential, !enabled ? 'left' : canGoBack ? 'back' : null)
+    markProblems(found)
+    setFailure(undefined)
+    if (found.address !== undefined || found.credential !== undefined) {
       if (findMailOwner(address) !== providerId) onMisplacedAddress(address.trim())
       return
     }
@@ -133,7 +143,8 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
     if (!alive.current) return
     setConnecting(false)
     if (result.error !== undefined) {
-      setError(result.error)
+      if (result.field === undefined) setFailure(result.error)
+      else markProblems(result.field === 'address' ? { address: result.error } : { credential: result.error })
       return
     }
     setCredential('')
@@ -151,7 +162,8 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
     credentialInput.current?.focus()
     if (!text) return
     setCredential(text.trim().slice(0, 64))
-    setError(undefined)
+    setProblems(({ address: addressProblem }) => addressProblem === undefined ? {} : { address: addressProblem })
+    setFailure(undefined)
   }
 
   return (
@@ -177,14 +189,16 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
           </div>
         </div>
         <form className="mail-card mail-connect" onSubmit={(event) => void connect(event)} noValidate>
-          <label>邮箱地址<input ref={addressInput} type="email" autoComplete="off" spellCheck={false} placeholder={guide.addressPlaceholder} value={address} onChange={(event) => { setAddress(event.target.value); onMisplacedAddress('') }} /></label>
+          <label>邮箱地址<input ref={addressInput} type="email" autoComplete="off" spellCheck={false} placeholder={guide.addressPlaceholder} value={address} className={problems.address === undefined ? undefined : 'invalid'} aria-invalid={problems.address !== undefined} aria-describedby={problems.address === undefined ? undefined : 'mail-address-note'} onChange={(event) => { setAddress(event.target.value); onMisplacedAddress('') }} /></label>
+          {problems.address !== undefined && <div id="mail-address-note" role="alert" className="mail-connect-error">{problems.address}</div>}
           <label>{guide.credentialName}
-            <span className={error ? 'invalid' : undefined}>
-              <input ref={credentialInput} type="password" autoComplete="off" placeholder={`16 位${guide.credentialName}`} value={credential} aria-invalid={Boolean(error)} aria-describedby="mail-connect-note" onChange={(event) => setCredential(event.target.value)} />
+            <span className={problems.credential === undefined ? undefined : 'invalid'}>
+              <input ref={credentialInput} type="password" autoComplete="off" placeholder={`16 位${guide.credentialName}`} value={credential} aria-invalid={problems.credential !== undefined} aria-describedby="mail-connect-note" onChange={(event) => setCredential(event.target.value)} />
               <button type="button" onClick={() => void paste()}>粘贴</button>
             </span>
           </label>
-          <div id="mail-connect-note" role={error ? 'alert' : undefined} className={error ? 'mail-connect-error' : 'mail-connect-note'}>{error ?? <><Icon name="lock" size={14} />{data.state.sessionOnly ? '当前系统无法加密保存，授权码仅保留到退出软件' : '加密保存在本机，断开连接时删除'}</>}</div>
+          {failure !== undefined && <div role="alert" className="mail-connect-error">{failure}</div>}
+          <div id="mail-connect-note" role={problems.credential === undefined ? undefined : 'alert'} className={problems.credential === undefined ? 'mail-connect-note' : 'mail-connect-error'}>{problems.credential ?? <><Icon name="lock" size={14} />{data.state.sessionOnly ? '当前系统无法加密保存，授权码仅保留到退出软件' : '加密保存在本机，断开连接时删除'}</>}</div>
           <p id="mail-connect-charge" className="mail-connect-charge">{describeConnectCharge(mailboxId !== undefined, data.state.sessionOnly)}</p>
           <Button type="submit" variant="primary" disabled={connecting} aria-describedby="mail-connect-charge">{connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />连接中</> : '连接'}</Button>
         </form>

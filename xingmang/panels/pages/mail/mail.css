@@ -207,8 +207,12 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-connect label > span button:hover { background: var(--fill-2); }
 .mail-connect label > .invalid { box-shadow: inset 0 0 0 1.5px #cf5a4e; }
 .mail-connect label > input:focus, .mail-connect label > span:focus-within { box-shadow: inset 0 0 0 2px #4a86d8; }
+/* 光标在错的那一格里，红框也还看得见 */
+.mail-connect label > .invalid:is(:focus, :focus-within) { box-shadow: inset 0 0 0 2px #cf5a4e; }
 .mail-connect-error { font-size: 14px; line-height: 1.55; color: var(--danger); margin-top: -4px; }
 .mail-connect-note { font-size: 13px; color: var(--ink-3); display: flex; align-items: center; gap: 7px; margin-top: -2px; }
+.mail-connect-error + label { margin-top: 14px; }
+.mail-connect-error + .mail-connect-note { margin-top: 8px; }
 .mail-connect .mail-connect-charge { font-size: 14px; line-height: 1.55; margin-top: 14px; }
 .mail-connect .xm-button.primary { height: 44px; width: 100%; margin-top: 14px; font-size: 15px; }
 

@@ -5,6 +5,9 @@ import type {
 /** 失败时带一句能直接给客户看的话。 */
 export type ActionResult<T = null> = { readonly data: T; readonly error?: undefined } | { readonly data?: undefined; readonly error: string }
 
+/** `field` 是错在哪一格；断网、服务器连不上，跟两格都没关系的不写。 */
+export type ConnectResult = { readonly data: null; readonly error?: undefined } | { readonly data?: undefined; readonly error: string; readonly field?: 'address' | 'credential' }
+
 export type MailSetupStep = 'choose' | 'credential' | 'privacy'
 
 /** 停在哪一屏。放在外面存，切到别的页面再回来还在原处。 */
@@ -15,7 +18,7 @@ export type MailView =
 
 /** 改设置的几个等存好了（或没存成）才算完；没存成的提示由接数据的那一层给。 */
 export interface MailActions {
-  connect(input: { providerId: MailProviderId; address: string; credential: string; mailboxId?: string }): Promise<ActionResult>
+  connect(input: { providerId: MailProviderId; address: string; credential: string; mailboxId?: string }): Promise<ConnectResult>
   disconnect(mailboxId: string): Promise<ActionResult>
   readClipboard(): Promise<string>
   /** 打开这家邮箱的网页，地址写死在主进程。 */
