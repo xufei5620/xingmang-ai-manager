@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
-/** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回。 */
-function installFakeHost({ agreed = true, refusal = null } = {}) {
+/** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回，`code` 是哪一类。 */
+function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED' } = {}) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
@@ -27,7 +27,7 @@ function installFakeHost({ agreed = true, refusal = null } = {}) {
     },
     connectMailbox: async ({ providerId, address }) => {
       mailConnections.push(`${providerId} ${address}`)
-      return { ok: false, error: { code: 'CREDENTIAL_REJECTED', customerMessage: refusal, retryable: false } }
+      return { ok: false, error: { code, customerMessage: refusal, retryable: false } }
     },
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => ok((await fixtures()).mailBodies[mailId]),
@@ -138,7 +138,7 @@ export default function register({ check, open }) {
       await readBoth('连接后将整理最近 24 小时的邮件，按实际用量扣费。断开后重新连接，会重新整理并再次扣费。')
       // 填错了、报着错，这句也还在。
       await page.getByRole('button', { name: '连接', exact: true }).click()
-      await page.getByRole('alert').waitFor()
+      await page.getByRole('alert').first().waitFor()
       await readBoth('连接后将整理最近 24 小时的邮件，按实际用量扣费。断开后重新连接，会重新整理并再次扣费。')
     }
     // 断开以后从设置里连回来，看到的是同一句。
@@ -398,6 +398,58 @@ export default function register({ check, open }) {
     await page.getByRole('heading', { name: '获取 163 邮箱授权码' }).waitFor()
     assert.equal(await address.inputValue(), 'abc@163.com')
     assert.equal(await page.locator('.mail-connect input[type=password]').inputValue(), '')
+  })
+
+  check('the box that is wrong is the one marked, with the words under it and the cursor in it', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    const code = 'abcdefghijklmnop'
+    const refusal = '授权码不正确，或邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。'
+    const offline = '暂时无法连接邮箱，请检查网络后重试'
+    const cases = [
+      { typed: ['', ''], address: '请输入完整的邮箱地址', credential: '请输入授权码', focus: 'address' },
+      { typed: ['notanemail', code], address: '请输入完整的邮箱地址', credential: null, focus: 'address' },
+      { typed: ['abc@163.com', code], address: '这是 163 邮箱的地址，请在左侧选择 163 邮箱', credential: null, focus: 'address' },
+      { typed: ['abc@qq.com', ''], address: null, credential: '请输入授权码', focus: 'credential' },
+      { typed: ['abc@qq.com', 'abc'], address: null, credential: '授权码应为 16 位，当前 3 位', focus: 'credential' },
+      { typed: ['abc@qq.com', code], address: null, credential: refusal, focus: 'credential' },
+      { answer: { refusal: offline, code: 'MAILBOX_UNREACHABLE' }, typed: ['abc@qq.com', code], address: null, credential: null, failure: offline, focus: null },
+      { answer: { refusal: '请使用原来的地址 l***n@qq.com', code: 'INVALID_INPUT' }, typed: ['abc@qq.com', code], address: '请使用原来的地址 l***n@qq.com', credential: null, focus: 'address' },
+    ]
+    for (const { typed, answer = { refusal }, address, credential, failure = null, focus } of cases) {
+      const page = await shared.context().browser().newPage({ viewport: { width: 1067, height: 622 } })
+      try {
+        await page.addInitScript(installFakeHost, answer)
+        await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+        await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+        await page.locator('.mail-providers').getByRole('button', { name: 'QQ 邮箱' }).click()
+        await page.getByLabel('邮箱地址').fill(typed[0])
+        await page.locator('.mail-connect input[type=password]').fill(typed[1])
+        await page.getByRole('button', { name: '连接', exact: true }).click()
+        await page.getByRole('alert').first().waitFor()
+        await page.getByRole('button', { name: '连接', exact: true }).waitFor()
+        const seen = await page.evaluate(() => {
+          const [email, secret] = document.querySelectorAll('.mail-connect input')
+          const boxOf = { address: email, credential: secret.closest('span') }
+          const read = (name, input) => {
+            const isRed = getComputedStyle(boxOf[name]).boxShadow.includes('rgb(207, 90, 78)')
+            const isMarked = input.getAttribute('aria-invalid') === 'true'
+            if (isRed !== isMarked) return `red ${isRed}, marked ${isMarked}`
+            if (!isMarked) return null
+            const words = document.getElementById(input.getAttribute('aria-describedby') ?? '')
+            const gap = words === null ? NaN : words.getBoundingClientRect().top - boxOf[name].getBoundingClientRect().bottom
+            // 字紧挨在这一格下面，中间没有别的格子。
+            return gap >= 0 && gap <= 16 && words.getAttribute('role') === 'alert' ? words.textContent : `words ${gap} below the box`
+          }
+          return {
+            address: read('address', email), credential: read('credential', secret), alerts: [...document.querySelectorAll('.mail-connect [role=alert]')].map((element) => element.textContent),
+            focus: document.activeElement === email ? 'address' : document.activeElement === secret ? 'credential' : null,
+          }
+        })
+        assert.deepEqual(seen, { address, credential, alerts: [address, credential, failure].filter((words) => words !== null), focus }, JSON.stringify(typed))
+      } finally {
+        await page.close()
+      }
+    }
   })
 
   check('leaving the mail setup without agreeing starts nothing, and it still waits there', async (shared) => {

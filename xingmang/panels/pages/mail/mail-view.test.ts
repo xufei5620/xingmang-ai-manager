@@ -9,37 +9,43 @@ const today = localDate(mailNow)
 
 describe('checkCredential', () => {
   it('accepts a code pasted with the spaces and dashes the providers print', () => {
-    expect(checkCredential('gmail', 'a@gmail.com', 'abcd efgh ijkl mnop')).toBeNull()
-    expect(checkCredential('icloud', 'a@icloud.com', 'abcd-efgh-ijkl-mnop')).toBeNull()
-    expect(checkCredential('netease', 'a@163.com', 'ABCD1234EFGH5678')).toBeNull()
+    expect(checkCredential('gmail', 'a@gmail.com', 'abcd efgh ijkl mnop')).toEqual({})
+    expect(checkCredential('icloud', 'a@icloud.com', 'abcd-efgh-ijkl-mnop')).toEqual({})
+    expect(checkCredential('netease', 'a@163.com', 'ABCD1234EFGH5678')).toEqual({})
   })
 
   it('names the common mistake, a login password, before the length', () => {
-    expect(checkCredential('qq', 'a@qq.com', 'Passw0rd!')).toContain('这可能是登录密码')
-    expect(checkCredential('qq', 'a@qq.com', 'abcdef')).toBe('授权码应为 16 位，当前 6 位')
-    expect(checkCredential('qq', 'a@qq.com', '')).toBe('请输入授权码')
-    expect(checkCredential('qq', '12345', 'abcdefghijklmnop')).toBe('请输入完整的邮箱地址')
+    expect(checkCredential('qq', 'a@qq.com', 'Passw0rd!')).toEqual({ credential: '这可能是登录密码，请输入 16 位授权码' })
+    expect(checkCredential('qq', 'a@qq.com', 'abcdef')).toEqual({ credential: '授权码应为 16 位，当前 6 位' })
+    expect(checkCredential('qq', 'a@qq.com', '')).toEqual({ credential: '请输入授权码' })
+  })
+
+  it('names what is wrong with each of the two boxes, not only with the first', () => {
+    expect(checkCredential('qq', '12345', 'abcdefghijklmnop')).toEqual({ address: '请输入完整的邮箱地址' })
+    expect(checkCredential('qq', '', '')).toEqual({ address: '请输入完整的邮箱地址', credential: '请输入授权码' })
+    // 填的是另一家的地址，授权码多半也是那一家的，不按这一家的样子挑它的错。
+    expect(checkCredential('gmail', 'a@163.com', 'ABCD1234EFGH5678')).toEqual({ address: '这是 163 邮箱的地址，请在左侧选择 163 邮箱' })
   })
 
   it('sends an address of another provider there before looking at the code', () => {
     const code = 'abcdefghijklmnop'
-    expect(checkCredential('gmail', 'abc@163.com', code)).toBe('这是 163 邮箱的地址，请在左侧选择 163 邮箱')
-    expect(checkCredential('gmail', ' ABC@Foxmail.com ', '')).toBe('这是 Foxmail 邮箱的地址，请在左侧选择 QQ 邮箱')
-    expect(checkCredential('gmail', 'abc@126.com', code)).toBe('这是 126 邮箱的地址，请在左侧选择 163 邮箱')
-    expect(checkCredential('qq', 'abc@me.com', code)).toBe('这是 iCloud 的地址，请在左侧选择 iCloud')
-    expect(checkCredential('icloud', 'abc@gmail.com', code)).toBe('这是 Gmail 的地址，请在左侧选择 Gmail')
+    expect(checkCredential('gmail', 'abc@163.com', code)).toEqual({ address: '这是 163 邮箱的地址，请在左侧选择 163 邮箱' })
+    expect(checkCredential('gmail', ' ABC@Foxmail.com ', '')).toEqual({ address: '这是 Foxmail 邮箱的地址，请在左侧选择 QQ 邮箱' })
+    expect(checkCredential('gmail', 'abc@126.com', code)).toEqual({ address: '这是 126 邮箱的地址，请在左侧选择 163 邮箱' })
+    expect(checkCredential('qq', 'abc@me.com', code)).toEqual({ address: '这是 iCloud 的地址，请在左侧选择 iCloud' })
+    expect(checkCredential('icloud', 'abc@gmail.com', code)).toEqual({ address: '这是 Gmail 的地址，请在左侧选择 Gmail' })
     // 从设置里添加的时候左侧没有那四家，要回设置里选；换授权码、那家已经连着的，没有别处可选。
-    expect(checkCredential('gmail', 'abc@163.com', code, 'back')).toBe('这是 163 邮箱的地址，请返回后选择 163 邮箱')
-    expect(checkCredential('qq', 'abc@163.com', code, null)).toBe('这是 163 邮箱的地址，请输入 QQ 邮箱的地址')
+    expect(checkCredential('gmail', 'abc@163.com', code, 'back')).toEqual({ address: '这是 163 邮箱的地址，请返回后选择 163 邮箱' })
+    expect(checkCredential('qq', 'abc@163.com', code, null)).toEqual({ address: '这是 163 邮箱的地址，请输入 QQ 邮箱的地址' })
   })
 
   it('gives an example for a suffix it does not know, and says which mail cannot be connected', () => {
     const code = 'abcdefghijklmnop'
-    expect(checkCredential('qq', 'abc@company.example', code)).toBe('请输入 QQ 邮箱的地址，例如 QQ 号@qq.com')
-    expect(checkCredential('netease', 'abc@company.example', code)).toBe('请输入 163 邮箱的地址，例如 名字@163.com')
-    expect(checkCredential('icloud', 'abc@company.example', code)).toBe('请输入 iCloud 的地址，例如 名字@icloud.com')
-    for (const domain of ['outlook.com', 'hotmail.com', 'live.com', 'MSN.com']) for (const providerId of mailProviderIds) expect(checkCredential(providerId, `abc@${domain}`, code), domain).toBe('暂不支持 Outlook 邮箱')
-    expect(checkCredential('netease', 'abc@vip.163.com', code)).toBe('暂不支持 163 VIP 邮箱')
+    expect(checkCredential('qq', 'abc@company.example', code)).toEqual({ address: '请输入 QQ 邮箱的地址，例如 QQ 号@qq.com' })
+    expect(checkCredential('netease', 'abc@company.example', code)).toEqual({ address: '请输入 163 邮箱的地址，例如 名字@163.com' })
+    expect(checkCredential('icloud', 'abc@company.example', code)).toEqual({ address: '请输入 iCloud 的地址，例如 名字@icloud.com' })
+    for (const domain of ['outlook.com', 'hotmail.com', 'live.com', 'MSN.com']) for (const providerId of mailProviderIds) expect(checkCredential(providerId, `abc@${domain}`, code), domain).toEqual({ address: '暂不支持 Outlook 邮箱' })
+    expect(checkCredential('netease', 'abc@vip.163.com', code)).toEqual({ address: '暂不支持 163 VIP 邮箱' })
   })
 
   it('names every personal mailbox that cannot be connected, also with a country behind it', () => {
@@ -47,8 +53,8 @@ describe('checkCredential', () => {
       新浪邮箱: ['sina.com', 'sina.cn', 'vip.sina.com'], 搜狐邮箱: ['sohu.com'], 阿里云邮箱: ['aliyun.com'], 沃邮箱: ['wo.cn'], ' 139 邮箱': ['139.com'], ' 189 邮箱': ['189.cn'], ' TOM 邮箱': ['tom.com'], ' 21CN 邮箱': ['21cn.com'], ' 263 邮箱': ['263.net'],
       ' Outlook 邮箱': ['live.cn', 'outlook.jp', 'hotmail.co.uk', 'msn.cn'], ' Yahoo 邮箱': ['yahoo.com', 'yahoo.co.jp', 'yahoo.com.tw'], ' Proton 邮箱': ['proton.me'], ' Mail.ru 邮箱': ['mail.ru'],
     }
-    for (const [name, domains] of Object.entries(personalMail)) for (const domain of domains) for (const providerId of mailProviderIds) expect(checkCredential(providerId, `abc@${domain}`, 'abcdefghijklmnop'), domain).toBe(`暂不支持${name}`)
-    for (const domain of ['live.company.example', 'yahoo.company.example', 'outlook.company.co.uk', 'live.io', 'live.me', 'live.co']) expect(checkCredential('gmail', `abc@${domain}`, 'abcdefghijklmnop'), domain).toBeNull()
+    for (const [name, domains] of Object.entries(personalMail)) for (const domain of domains) for (const providerId of mailProviderIds) expect(checkCredential(providerId, `abc@${domain}`, 'abcdefghijklmnop'), domain).toEqual({ address: `暂不支持${name}` })
+    for (const domain of ['live.company.example', 'yahoo.company.example', 'outlook.company.co.uk', 'live.io', 'live.me', 'live.co']) expect(checkCredential('gmail', `abc@${domain}`, 'abcdefghijklmnop'), domain).toEqual({})
   })
 
   it('reads the same suffixes as the main process', () => {
@@ -58,7 +64,7 @@ describe('checkCredential', () => {
 
   it('lets through every suffix that can be connected, and a company address at Google', () => {
     const suffixes = { qq: ['qq.com', 'vip.qq.com', 'foxmail.com', 'QQ.COM'], netease: ['163.com', '126.com', 'yeah.net'], icloud: ['icloud.com', 'me.com', 'mac.com'], gmail: ['gmail.com', 'googlemail.com', 'company.example', 'mail.company.example'] }
-    for (const providerId of mailProviderIds) for (const suffix of suffixes[providerId]) expect(checkCredential(providerId, ` lin@${suffix} `, 'abcdefghijklmnop'), suffix).toBeNull()
+    for (const providerId of mailProviderIds) for (const suffix of suffixes[providerId]) expect(checkCredential(providerId, ` lin@${suffix} `, 'abcdefghijklmnop'), suffix).toEqual({})
   })
 })
 

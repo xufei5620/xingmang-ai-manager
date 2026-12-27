@@ -128,20 +128,32 @@ function describeAddressProblem(providerId: MailProviderId, address: string, pla
   return `这是 ${nameAddress(name)}，${advice}`
 }
 
-/**
- * 按“连接”时先在本机看一眼：地址是不是这一家的，填的像不像授权码（最常见的错是填成了登录密码）。
- * 有一样不对就不连。
- */
-export function checkCredential(providerId: MailProviderId, address: string, credential: string, place: SwitchPlace = 'left'): string | null {
+/** 两格各自错在哪，没错的不写。 */
+export interface CredentialProblems {
+  readonly address?: string
+  readonly credential?: string
+}
+
+/** 填的像不像授权码，最常见的错是填成了登录密码。 */
+function describeCredentialProblem(providerId: MailProviderId, credential: string): string | null {
   const { credentialName } = credentialGuides[providerId]
   const compact = credential.replace(/[\s-]/g, '')
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())) return '请输入完整的邮箱地址'
-  const problem = describeAddressProblem(providerId, address, place)
-  if (problem !== null) return problem
   if (compact === '') return `请输入${credentialName}`
   if (providerId !== 'netease' && /[^a-z]/i.test(compact)) return `这可能是登录密码，请输入 16 位${credentialName}`
   if (compact.length !== 16) return `${credentialName}应为 16 位，当前 ${compact.length} 位`
   return null
+}
+
+/**
+ * 按“连接”时先在本机看一眼，有一样不对就不连。
+ * 填的是另一家的地址时，授权码多半也是那一家的，不挑它的错。
+ */
+export function checkCredential(providerId: MailProviderId, address: string, credential: string, place: SwitchPlace = 'left'): CredentialProblems {
+  const isComplete = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())
+  const misplaced = isComplete ? describeAddressProblem(providerId, address, place) : null
+  if (misplaced !== null) return { address: misplaced }
+  const refused = describeCredentialProblem(providerId, credential)
+  return { ...(isComplete ? {} : { address: '请输入完整的邮箱地址' }), ...(refused === null ? {} : { credential: refused }) }
 }
 
 const weekdayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']

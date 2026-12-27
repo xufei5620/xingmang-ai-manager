@@ -90,7 +90,7 @@ describe('connecting a mailbox', () => {
   it('explains what is wrong with what was typed', async () => {
     const bench = await createMailBench()
     expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@evil.test', credential }))).toBe('INVALID_INPUT')
-    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential: 'abc' }))).toBe('INVALID_INPUT')
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential: 'abc' }))).toBe('CREDENTIAL_REJECTED')
     expect(bench.servers.qq.hosts).toEqual([])
     expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential: 'wrongwrongwrong1' }))).toBe('CREDENTIAL_REJECTED')
     bench.servers.netease.options.greeting = '* BYE'
@@ -155,7 +155,7 @@ describe('connecting a mailbox', () => {
   it('calls the code what the page calls it when its format is wrong', async () => {
     const bench = await createMailBench()
     for (const [providerId, name] of [['qq', '授权码'], ['netease', '授权码'], ['icloud', 'App 专用密码'], ['gmail', '应用专用密码']] as const) {
-      expect(await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'abc' })).toMatchObject({ ok: false, error: { customerMessage: `${name}格式不正确，请重新复制` } })
+      expect(await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'abc' })).toMatchObject({ ok: false, error: { code: 'CREDENTIAL_REJECTED', customerMessage: `${name}格式不正确，请重新复制` } })
     }
   })
 
