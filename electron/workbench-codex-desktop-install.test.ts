@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
+import { setPageNamesUi } from './ui-page-names'
 import * as appx from './codex-desktop-appx'
 import * as bucket from './desktop-package-bucket'
 import * as windowsElevation from './windows-elevation'
@@ -116,6 +117,15 @@ function offlinePackageFixture(overrides: Partial<CodexDesktopServiceOptions> = 
 }
 
 describe('workbench Codex Desktop install only', () => {
+  it('names the workbench retry button after an inconclusive running check', async () => {
+    setPageNamesUi('1.0')
+    try {
+      const f = fixture({ platform: 'win32', probeDesktopRunning: async () => null })
+      await expect(f.install()).rejects.toThrow(/检测未完成，请点击「重试」/)
+      expect(f.downloadFetch).not.toHaveBeenCalled()
+    } finally { setPageNamesUi('classic') }
+  })
+
   it('requires an explicit empty process array without CIM errors for a workbench install', async () => {
     vi.spyOn(windowsElevation, 'resolveWindowsPowerShellExecutable').mockReturnValue('mock-inspection')
     const app = { ProcessId: 101, ExecutablePath: 'C:\\WindowsApps\\OpenAI.Codex_26.915.1.0_x64__test\\app\\ChatGPT.exe' }

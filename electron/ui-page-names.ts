@@ -43,6 +43,8 @@ export interface UiPageNames {
   readonly openAgain: string
   /** 同上，Codex 桌面端那一颗。 */
   readonly openCodexDesktopAgain: string
+  readonly codexDesktopDetectionUnfinished: string
+  readonly codexDesktopVersionUnreadable: string
   /** 等到启动结果后，提示如何用开始菜单区分两种情况。 */
   codexDesktopLaunchHelp(menuName: string): string
   /** Codex 桌面端这一版打不开，先用命令行版。 */
@@ -139,6 +141,8 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     changeFolder: '请返回星芒重新选择文件夹',
     openAgain: '点击「打开」',
     openCodexDesktopAgain: '点击「重试」',
+    codexDesktopDetectionUnfinished: 'Codex 桌面端检测未完成，请重新检测后再试',
+    codexDesktopVersionUnreadable: '已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重新检测」后重试',
     codexDesktopLaunchHelp: (name) => '请关闭所有 Codex 窗口后点击「重试」。'
       + `如需确认是否为 Codex 自身问题，可在开始菜单中搜索「${name}」并直接打开：`
       + '如同样无法打开，则为 Codex 当前版本的问题，可等待微软商店更新，或先使用 Codex CLI；'
@@ -203,6 +207,8 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     changeFolder: '请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」',
     openAgain: '点击「在终端中打开」或「开始使用」',
     openCodexDesktopAgain: '点击「开始使用」',
+    codexDesktopDetectionUnfinished: 'Codex 桌面端检测未完成，请点击「重试」',
+    codexDesktopVersionUnreadable: '已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重试」',
     codexDesktopLaunchHelp: (name) => '关闭 Codex 后点击「开始使用」。'
       + `仍失败，请在开始菜单搜索「${name}」并打开。能打开请联系客服，打不开可先用 Codex CLI，等商店更新。`,
     useCodexCli: '可先在「AI 智能体」中使用 Codex CLI',
