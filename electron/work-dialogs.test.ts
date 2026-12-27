@@ -31,10 +31,10 @@ function createFakes(builtIns = 1) {
 }
 
 describe('dialogs of a work', () => {
-  it('names them after the app the customer knows, never after the package', async () => {
+  it('always says it comes from a web work, and never shows the package name', async () => {
     const { ask, boxes, builtIn, show, window } = createFakes()
     const answer = ask('alert')
-    expect(boxes[0].options).toMatchObject({ title: '星芒 AI', message: '保存成功', buttons: ['确定'] })
+    expect(boxes[0].options).toMatchObject({ title: '星芒 AI · 网页作品', message: '保存成功', buttons: ['确定'] })
     expect(show.mock.calls[0][0]).toBe(window)
     await boxes[0].press(0)
     expect(answer.mock.calls).toEqual([[true, '']])
@@ -44,7 +44,7 @@ describe('dialogs of a work', () => {
   it('gives the page the answer that was picked', async () => {
     const { ask, boxes } = createFakes()
     const [yes, no] = [ask('confirm', '要清空吗'), ask('confirm', '要清空吗')]
-    expect(boxes[0].options).toMatchObject({ title: '星芒 AI', buttons: ['确定', '取消'], cancelId: 1 })
+    expect(boxes[0].options).toMatchObject({ title: '星芒 AI · 网页作品', buttons: ['确定', '取消'], cancelId: 1 })
     await boxes[0].press(0)
     await boxes[1].press(1)
     expect([yes.mock.calls, no.mock.calls]).toEqual([[[true, '']], [[false, '']]])
@@ -107,7 +107,7 @@ describe('dialogs of a work', () => {
 
   it('is checked again whenever Electron moves to another major version', () => {
     const { version } = JSON.parse(fs.readFileSync(path.resolve('node_modules/electron/package.json'), 'utf8')) as { version: string }
-    // 红了不要只改数字：先在真的 Electron 里弹一次 alert 和 confirm，标题还是“星芒 AI”再改。
+    // 红了不要只改数字：先在真的 Electron 里弹一次 alert 和 confirm，标题还是“星芒 AI · 网页作品”再改。
     expect(Number.parseInt(version, 10), `Electron ${version}`).toBe(checkedElectronMajor)
   })
 })

@@ -109,6 +109,7 @@ export function HostApp(props: HostAppProps) {
   const notify = useCallback((text: string) => showToast({ text }), [showToast])
   const [hero, setHero] = useState<HeroPreferences>(defaultHostHeroPreferences)
   const [readyDomains, setReadyDomains] = useState<readonly string[]>(props.initialReadyDomains ?? [])
+  const [switchingAccount, setSwitchingAccount] = useState(false)
   const [panel, setPanel] = useState<'account' | 'switch-account' | 'messages' | 'search' | null>(null)
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
   const settingsKey = useRef(0)
@@ -417,7 +418,7 @@ export function HostApp(props: HostAppProps) {
       })
     }
     if (isWorkPage(trail.current)) {
-      return works && openWork && <HostWork api={works.api} workId={openWork.id} kind={openWork.kind} title={openWork.title} back={back} showToast={showToast} onShortcut={(shortcut) => runWorkShortcut(shortcut, { openPage: openFromKeyboard, onSearch: () => setPanel('search'), onBack: goBack })} />
+      return works && openWork && <HostWork api={works.api} workId={openWork.id} kind={openWork.kind} title={openWork.title} back={back} showToast={showToast} leavingAccount={switchingAccount} onShortcut={(shortcut) => runWorkShortcut(shortcut, { openPage: openFromKeyboard, onSearch: () => setPanel('search'), onBack: goBack })} />
     }
     if (!chat) return null
     if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} others={teamworks.map(toTeamworkHistoryEntry)} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />
@@ -547,6 +548,7 @@ export function HostApp(props: HostAppProps) {
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
                 runningTaskCount={countRunningConversations(chatState)}
                 onBack={() => setPanel('account')}
+                onSwitching={setSwitchingAccount}
                 onSwitched={(name) => {
                   setPanel(null)
                   notify(`已切换到 ${name}`)

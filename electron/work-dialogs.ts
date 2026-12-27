@@ -12,7 +12,7 @@ export const checkedElectronMajor = 45
 
 const runDialog = '-run-dialog'
 const cancelDialogs = '-cancel-dialogs'
-const title = '星芒 AI'
+const title = '星芒 AI · 网页作品'
 export const silenceLabel = '不再显示这个作品的提示框'
 
 type ShowMessageBox = (window: BrowserWindow, options: MessageBoxOptions) => Promise<MessageBoxReturnValue>

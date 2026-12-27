@@ -151,6 +151,74 @@ export default function register({ check, open }) {
     await page.locator('.xm-main').getByText('帮助与客服').first().waitFor()
   })
 
+  async function openPoster(page) {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    // 左侧栏收窄的那一下过去了再开菜单。
+    await page.waitForTimeout(500)
+  }
+  const picture = (page) => page.locator('.works-picture')
+  const openAccountMenu = (page) => page.locator('.xm-sidebar').getByRole('button', { name: /客户甲/ }).click()
+  const told = (page, visible) => page.waitForFunction((shown) => window.appsHost.calls.at(-1)[0] === 'place' && window.appsHost.calls.at(-1)[1] === shown, visible)
+
+  check('works: a menu over an open one leaves a picture of it in place, never stretched', async (page) => {
+    await openPoster(page)
+    const slotOf = () => page.locator('.works-slot').evaluate((element) => { const { width, height } = element.getBoundingClientRect(); return { width, height } })
+    const sizeOf = () => picture(page).evaluate((element) => { const { width, height } = element.getBoundingClientRect(); return { width, height } })
+    const before = await slotOf()
+    await openAccountMenu(page)
+    await told(page, false)
+    // 先垫上，再让开。
+    assert.deepEqual((await calls(page)).slice(-2).map(([name]) => name), ['capture', 'place'])
+    assert.deepEqual(await sizeOf(), before)
+    await page.setViewportSize({ width: 1100, height: 700 })
+    await page.waitForFunction((width) => document.querySelector('.works-slot').getBoundingClientRect().width < width - 100, before.width)
+    assert.deepEqual(await sizeOf(), before)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false)
+    await page.emulateMedia({ colorScheme: 'dark' })
+    assert.deepEqual(await sizeOf(), before)
+    await page.emulateMedia({ colorScheme: null })
+    // 切换账号的菜单还没点，画面留着；关上菜单，作品回来，画面收掉。
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /客户乙/ }).waitFor()
+    assert.equal(await picture(page).count(), 1)
+    await page.keyboard.press('Escape')
+    await told(page, true)
+    await picture(page).waitFor({ state: 'detached' })
+    assert.equal((await calls(page)).filter(([name]) => name === 'capture').length, 1)
+
+    // 截不到就跟以前一样直接让开。
+    await page.evaluate(() => { window.appsHost.captureHangs = true })
+    await openAccountMenu(page)
+    await told(page, false)
+    assert.equal(await picture(page).count(), 0)
+  })
+
+  check('works: the picture is gone the moment the account is being changed, signed out or expired', async (page) => {
+    await openPoster(page)
+    await page.evaluate(() => { window.appsHost.switchHangs = true })
+    await openAccountMenu(page)
+    await picture(page).waitFor()
+    await page.getByTitle('切换账号').click()
+    // 切换还没有结果，画面已经没了。
+    await page.getByRole('menuitemradio', { name: /客户乙/ }).click()
+    await picture(page).waitFor({ state: 'detached', timeout: 1_000 })
+    assert.equal(await page.locator('.works-page').count(), 1)
+
+    for (const leave of ['switchAccount', 'signOut', 'expire']) {
+      await openPoster(page)
+      await openAccountMenu(page)
+      await picture(page).waitFor()
+      // 同一个动作里就看：这一下以后画面上不能再有它。
+      await page.evaluate((name) => window.appsHost[name](), leave)
+      await picture(page).waitFor({ state: 'detached', timeout: 1_000 })
+      await page.waitForTimeout(300)
+      assert.equal(await picture(page).count(), 0, leave)
+    }
+  })
+
   check('works: names of the sidebar icons stay out from under an open one', async (page) => {
     await openPage('应用中心')
     await openHost(page)

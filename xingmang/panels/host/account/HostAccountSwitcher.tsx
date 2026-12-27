@@ -19,6 +19,8 @@ interface HostAccountSwitcherProps {
   /** 正在答的对话有几段。 */
   readonly runningTaskCount: number
   onBack(): void
+  /** 点了换到另一个账号是 true，有了结果是 false。 */
+  onSwitching(switching: boolean): void
   onSwitched(name: string): void
   onSignIn(request: SignInRequest): void
   onRestartApp(): void
@@ -53,7 +55,7 @@ function useSavedAvatars(avatars: HostAccountSwitcherProps['avatars'], entries: 
   return urls
 }
 
-export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack, onSwitched, onSignIn, onRestartApp }: HostAccountSwitcherProps) {
+export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack, onSwitching, onSwitched, onSignIn, onRestartApp }: HostAccountSwitcherProps) {
   const load = useCallback(() => account.listSavedAccounts(), [account])
   const { data, refresh } = useLoaded(load)
   const entries = data.status === 'ready' ? data.value : []
@@ -79,13 +81,14 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack
     setSwitchingId(entry.savedAccountId)
     let expired = false
     let actionHint: UiActionHint | undefined
+    onSwitching(true)
     const result = await run(async () => {
       const outcome = await settle(() => account.switchSavedAccount({ savedAccountId: entry.savedAccountId }))
       if (outcome.ok) return { ok: true }
       expired = outcome.error.code === 'SAVED_ACCOUNT_EXPIRED'
       actionHint = outcome.error.actionHint
       return { ok: false, message: outcome.error.customerMessage }
-    })
+    }).finally(() => onSwitching(false))
     if (!result) return
     setSwitchingId(undefined)
     if (result.ok) onSwitched(entry.displayName?.trim() || entry.username)

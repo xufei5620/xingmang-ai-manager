@@ -359,6 +359,13 @@ export function createWorksRuntime(
         applyPlace()
         return { ok: true, data: { placed: true } }
       },
+      async captureWork() {
+        const mine = opened
+        if (!mine?.view || !mine.account.isCurrent()) return { ok: true, data: { picture: null } }
+        const picture = await mine.view.capture()
+        // 截的这一会儿换了账号、换了作品，这一张就不能给了。
+        return { ok: true, data: { picture: opened === mine && mine.account.isCurrent() ? picture : null } }
+      },
       async closeWork() {
         closeView()
         return { ok: true, data: { closed: true } }

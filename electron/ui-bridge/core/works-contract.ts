@@ -61,6 +61,8 @@ export interface WorksDomainService {
   openWork(input: { readonly workId: string; readonly bounds: WorkViewBounds; readonly visible: boolean }): Promise<UiResult<{ readonly opening: true }, WorksErrorCode>>
   /** 窗口大小变了、弹窗出来了：挪位置，或者先藏起来。placed 是 false 说明没有开着的作品了，要重新打开。 */
   placeWork(input: { readonly bounds: WorkViewBounds; readonly visible: boolean }): Promise<UiResult<{ readonly placed: boolean }, WorksErrorCode>>
+  /** 弹窗要出来、作品要让开之前，截一张它这会儿的画面垫在原处。只在内存里，不落盘、不进日志；截不到、正在换账号时是 null。 */
+  captureWork(): Promise<UiResult<{ readonly picture: string | null }, WorksErrorCode>>
   closeWork(): Promise<UiResult<{ readonly closed: true }, WorksErrorCode>>
   subscribe(listener: (event: WorksDomainEvent) => void): UiUnsubscribe
 }
