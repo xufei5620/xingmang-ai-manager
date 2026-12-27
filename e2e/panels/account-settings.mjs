@@ -2,13 +2,12 @@ import assert from 'node:assert/strict'
 
 const resetMail = '您正在重置密码，请点击：https://example.com/user/reset?email=alex@example.com&token=0123456789abcdef0123456789abcdef'
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   const openSettings = (scenario) => open(scenario, '.settings-page')
   /** 界面稿里没有的样子，名字见 `preview/pages/profile.tsx`。 */
   const openProfileVariant = async (page, variant) => {
     await openSettings('账号1_账号资料')
-    await page.goto(`${page.url()}&variant=${variant}`)
-    await page.locator('.settings-page').waitFor()
+    await visit(page, `${page.url()}&variant=${variant}`, '.settings-page')
   }
 
   check('account and settings pages fit 960x560 without sideways scrolling or cut-off dialog buttons', async (page) => {

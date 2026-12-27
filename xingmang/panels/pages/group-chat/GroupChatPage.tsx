@@ -2,13 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { GroupChatFolderInput, GroupChatMemberView, GroupChatVersionRef, GroupChatView } from '../../../core/group-chat-contract'
 import { AppLayout } from '../../app/AppLayout'
 import { PageHeader } from '../../app/PageHeader'
-import { Button, IconButton } from '../../ui/controls'
+import { Button, Segmented } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { StatusMark } from '../../ui/marks'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderBadge } from '../../ui/ProviderLogo'
-import { ScrollArea } from '../../ui/ScrollArea'
-import { UserBubble } from '../conversation/Bubbles'
 import '../conversation/conversation.css'
 import '../home/home.css'
 import { FolderMenu } from './FolderMenu'
@@ -19,7 +17,6 @@ import {
   currentVersionOf,
   describeAttachments,
   describeOmitted,
-  describeUnfinished,
   canKeepAsIs,
   isClickTooSoon,
   listUnrestored,
@@ -27,18 +24,21 @@ import {
   type UnrestoredNotice,
   restoreLabel,
   formatCount,
-  isBusy,
   isPreparing,
   logoOf,
+  latestRoundOf,
   pickPrompt,
 } from './group-chat-state'
 import { GroupChatColumn } from './GroupChatColumn'
+import { GroupChatRounds } from './GroupChatRounds'
 import { AdoptDialog, DeleteDialog, KeepDialog, UndoDialog } from './GroupChatDialogs'
 import { MemberPrompt } from './MemberPrompt'
 import { NewGroupChat } from './NewGroupChat'
 import type { GroupChatDevice, GroupChatPageProps, GroupChatPicture } from './types'
 import { VersionCard, type VersionCardLayout } from './VersionCard'
 import { formatFileSize } from '../conversation/format'
+
+const contentViews = [{ value: 'versions', label: '成品' }, { value: 'rounds', label: '全部问答' }] as const
 
 const noPicture: GroupChatPicture = { status: 'none' }
 
@@ -52,11 +52,13 @@ function DeviceSwitch({ device, onChange }: { device: GroupChatDevice; onChange(
 }
 
 function RequestChip({ group, plain }: { group: GroupChatView; plain?: boolean }) {
-  const attachments = plain ? '' : describeAttachments(group.attachments)
+  // 下面摆的是最近问的那一句做出来的，这里写的也得是那一句。
+  const { text, attachments: files } = latestRoundOf(group)
+  const attachments = plain ? '' : describeAttachments(files)
   return (
-    <span className="group-chat-request" title={group.requestText}>
-      <span>{group.requestText}</span>
-      {attachments && <i><Icon name={group.attachments.every(({ kind }) => kind === 'image') ? 'images' : 'paperclip'} size={15} />{attachments}</i>}
+    <span className="group-chat-request" title={text}>
+      <span>{text}</span>
+      {attachments && <i><Icon name={files.every(({ kind }) => kind === 'image') ? 'images' : 'paperclip'} size={15} />{attachments}</i>}
     </span>
   )
 }
@@ -88,32 +90,14 @@ function PreparingGroup({ group, inspection, onCancel }: { group: GroupChatView;
   )
 }
 
-function Answer({ member, onCopy, onResume }: { member: GroupChatMemberView; onCopy(text: string): void; onResume(): void }) {
-  const logo = logoOf(member.providerId)
-  const unfinished = describeUnfinished(member)
-  const { answer } = member
-  const [lead, ...rest] = (answer ?? '').split('\n\n')
-  return (
-    <div className="group-chat-answer" data-provider={member.providerId}>
-      {logo && <ProviderBadge name={logo} />}
-      <div className="xm-spacer">
-        <b>{member.displayName}</b>
-        {isBusy(member) && !member.stopUnconfirmed
-          ? <span className="group-chat-thinking" role="status">{member.state === 'stopping' ? '正在停止' : member.activity ?? '思考中'}</span>
-          : unfinished
-            ? <div className="group-chat-answer-row"><span className="group-chat-unfinished">{unfinished.title}{unfinished.detail && `，${unfinished.detail}`}</span><Button small onClick={onResume}>{unfinished.actionLabel}</Button></div>
-            : <div className="group-chat-answer-row"><div className="group-chat-answer-text"><p>{answer === null ? '未读取到回复' : lead}</p>{rest.length > 0 && <span>{rest.join('\n\n')}</span>}</div>{answer !== null && <IconButton icon="copy" iconSize={17} label="复制" onClick={() => onCopy(answer)} />}</div>}
-      </div>
-    </div>
-  )
-}
-
 function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView; zoomedId: string | null; onZoom(providerId: string | null): void } & GroupChatPageProps) {
   const { groupId } = group
   const [device, setDevice] = useState<GroupChatDevice>('desktop')
   const [chosenIds, setChosenIds] = useState<ReadonlyArray<string>>(() => group.members.map(({ providerId }) => providerId))
   /** 点了“重新选择”以后先并排摆开，项目里的那一版不动。 */
   const [reselecting, setReselecting] = useState(false)
+  /** 有成品的群聊也能翻前几轮说过什么。 */
+  const [content, setContent] = useState<'versions' | 'rounds'>('versions')
   /** 客户点开要先看的那一家。答完就放回按先后排，不然它接连来问时别家一直轮不到。 */
   const [promptId, setPromptId] = useState<string | null>(null)
   const [closedReply, setClosedReply] = useState<string | null>(null)
@@ -205,22 +189,18 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
     )
   }
 
+  const roundList = <GroupChatRounds group={group} covered={covered} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={(providerId) => props.onResume(groupId, providerId)} />
+  const showsRounds = content === 'rounds' && group.rounds.length > 1
+
   if (isPreparing(group)) return <PreparingGroup group={group} inspection={props.inspection} onCancel={() => props.onCancelStart(groupId)} />
 
   return (
     <>
       {group.presentation === 'answers'
-        ? (
-          <div className="group-chat-answers">
-            <ScrollArea>
-              <UserBubble text={group.requestText} />
-              {group.members.map((member) => <Answer key={member.providerId} member={member} onCopy={props.onCopy} onResume={() => describeUnfinished(member)?.actionLabel === '再次停止' ? props.onStop(groupId, member.providerId) : props.onResume(groupId, member.providerId)} />)}
-            </ScrollArea>
-          </div>
-        )
+        ? roundList
         : (
           <>
-            <div className="group-chat-bar" inert={covered}><RequestChip group={group} /><span className="xm-spacer" /><DeviceSwitch device={device} onChange={setDevice} /></div>
+            <div className="group-chat-bar" inert={covered}>{!showsRounds && <RequestChip group={group} />}<span className="xm-spacer" />{group.rounds.length > 1 && <span className="group-chat-content"><Segmented label="显示内容" options={contentViews} value={content} onChange={(next) => setContent(next === 'rounds' ? next : 'versions')} /></span>}{!showsRounds && <DeviceSwitch device={device} onChange={setDevice} />}</div>
             {notices.map((notice) => (
               <div key={notice.earlierFolder ? 'earlier' : 'current'} className="group-chat-folder-notice group-chat-unrestored" role="alert">
                 <Icon name="triangle-alert" size={17} />
@@ -229,7 +209,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
                 <Button disabled={props.busy} onClick={(event) => restore(notice, event.timeStamp)}>{restoreLabel(notice.reason)}</Button>
               </div>
             ))}
-            {featured
+            {showsRounds ? roundList : featured
               ? <div className="group-chat-chosen" inert={covered}>{drawCard(featured, 'featured')}{group.members.length > 1 && <div className="group-chat-aside">{group.members.filter((member) => member !== featured).map((member) => drawCard(member, 'aside'))}</div>}</div>
               : <div className="group-chat-cards" inert={covered}>{group.members.map((member) => drawCard(member, 'plain'))}</div>}
           </>

@@ -1,22 +1,31 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { UiAccessEntry, UiAccessList, UiAccessModelScope } from '../../../../core/access-contract'
+import type { UiAccessEntry, UiAccessList, UiAccessModelScope, UiChangeQuotaInput } from '../../../../core/access-contract'
 import type { UiResult } from '../../../../core/common'
 import type { KeyModelScope, NewKeyRequest } from '../../../pages/settings/ApiKeyDialogs'
 import { ApiKeysPage, type AccessKeySummary } from '../../../pages/settings/ApiKeysPage'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
+import { useLatestRequest } from '../../latest-request'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 
 const stoppedLabels: Readonly<Record<Exclude<UiAccessEntry['status'], 'enabled'>, string>> = { disabled: '已停用', expired: '已到期', exhausted: '额度已用完' }
 const daysByLifetime = { forever: null, 30: 30, 90: 90, 365: 365 } as const
 
-export function toAccessSummary({ entryId, name, tail, usedAmount, status, expiresAt }: UiAccessEntry): AccessKeySummary {
+function describeRemaining(amount: number | null, unlimited: boolean): string {
+  if (unlimited) return '不限额'
+  if (amount === null || !Number.isFinite(amount)) return '剩余额度未读到'
+  // 很小的余额也要和已用完区分开；用过的几乎都带六位小数，跟「已使用」一样只写到分。
+  return amount > 0 && amount < 0.01 ? '剩余不到 $0.01' : `剩余 $${amount.toFixed(2)}`
+}
+
+export function toAccessSummary({ entryId, name, tail, usedAmount, remainingAmount, unlimited, status, expiresAt }: UiAccessEntry): AccessKeySummary {
   const expiry = expiresAt === null ? null : new Date(expiresAt)
   return {
     id: entryId,
     name,
     tail,
     usedLabel: usedAmount === null ? undefined : `$${usedAmount.toFixed(2)}`,
+    remainingLabel: describeRemaining(remainingAmount, unlimited),
     enabled: status === 'enabled',
     stoppedLabel: status === 'enabled' ? undefined : stoppedLabels[status],
     expiryLabel: expiry && status !== 'expired' ? `${expiry.getFullYear()} 年 ${expiry.getMonth() + 1} 月 ${expiry.getDate()} 日到期` : undefined,
@@ -35,8 +44,21 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
   /** 每开一次新建就重新读一遍可选的模型，0 是还没开过。 */
   const [opened, setOpened] = useState(0)
   const list = data.status === 'ready' ? data.value : null
+  const sessionRevision = list?.sessionRevision
+  const quotaRequest = useLatestRequest()
 
-  useEffect(() => access.subscribe(() => refresh()), [access, refresh])
+  useEffect(() => {
+    const unsubscribe = access.subscribe((event) => {
+      if (sessionRevision !== undefined && event.sessionRevision !== sessionRevision) {
+        quotaRequest.invalidate()
+        retry()
+      } else refresh()
+    })
+    return () => {
+      quotaRequest.invalidate()
+      unsubscribe()
+    }
+  }, [access, sessionRevision, quotaRequest, refresh, retry])
 
   useEffect(() => {
     if (opened === 0) return
@@ -69,6 +91,24 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
     return { ok: true, summary: `连接正常，${result.data.durationMs} 毫秒` } as const
   }
 
+  async function changeQuota(input: UiChangeQuotaInput): Promise<SettingsActionResult> {
+    const switched = { ok: false, message: '登录状态已变化，请重新打开额度设置' } as const
+    if (input.sessionRevision !== sessionRevision) return switched
+    const current = quotaRequest.begin()
+    const result = await settle(() => access.changeQuota(input))
+    if (!current()) return switched
+    if (!result.ok) {
+      if (result.error.code === 'UNCONFIRMED' || result.error.code === 'UNEXPECTED') {
+        refresh()
+        return { ok: false, message: '未能确认额度是否已改，请先核对剩余额度再操作。' }
+      }
+      return { ok: false, message: result.error.customerMessage }
+    }
+    const messages = { saved: '额度已改', enabled: '额度已改，已启用', 'needs-enable': '额度已改，还没启用' }
+    showToast({ text: messages[result.data.outcome] })
+    return { ok: true }
+  }
+
   return (
     <ApiKeysPage
       keys={list ? list.entries.map(toAccessSummary) : null}
@@ -81,6 +121,7 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
       }}
       onReload={retry}
       onCreate={create}
+      quota={list ? { sessionRevision: list.sessionRevision, save: changeQuota } : undefined}
       onEnable={list?.canEnable ? (entryId) => act(() => access.enable({ entryId })) : undefined}
       onDelete={(entryId) => act(() => access.remove({ entryId }))}
       onCopySecret={(entryId) => copy(() => access.copyContent({ entryId }), '已复制，1 分钟后从剪贴板清除')}

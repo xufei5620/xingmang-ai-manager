@@ -83,7 +83,7 @@ function installFakeBridge() {
     },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
-      list: async () => ok(['canvas', 'closeWindow', 'storage']),
+      list: async () => ok({ ready: ['canvas', 'closeWindow', 'storage'], failed: [] }),
       forSession: () => ({
         canvas: {
           getOverview: async () => ok({ features: { image: true, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: disk.folder === 'ready', maximumNodes: 500 }),
@@ -150,8 +150,9 @@ function installFakeBridge() {
     return ok({ turnId: clientRequestId, place: placeOf(input), ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) })
   })
   const paidCanvas = {
-    getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
+    getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
     getGenerationOptions: async () => ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] }),
+    listPrompts: async () => ok([{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }]),
     listTurns: async ({ place, projectId }) => ok(disk.paid.turns.filter((turn) => turn.place === place && turn.projectId === projectId)),
     importPictures: async () => ok({ assets: [{ assetId: 'product', kind: 'image', title: '商品', origin: 'imported', width: 320, height: 320, createdAt: new Date().toISOString() }], skipped: 0 }),
     getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。'),
@@ -171,7 +172,7 @@ function installFakeBridge() {
   window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts }
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   let installed = false
 
   /** `disk` 是打开星芒时硬盘的样子。 */
@@ -181,17 +182,13 @@ export default function register({ check, open }) {
       installed = true
     }
     await open('首页5_消息')
-    await page.evaluate((value) => {
-      sessionStorage.removeItem('canvas-host-disk')
-      window.name = value
-    }, JSON.stringify({ kind: 'canvas-host', disk }))
-    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
-    await page.locator('.composer').waitFor()
+    await page.evaluate(() => sessionStorage.removeItem('canvas-host-disk'))
+    await visit(page, '/xingmang/panels/host/index.html', '.composer', () => page.evaluate((value) => { window.name = value }, JSON.stringify({ kind: 'canvas-host', disk })))
   }
   /** 关掉星芒再打开，到画布里看看。 */
   async function reopen(page) {
-    await page.reload()
-    await page.locator('.composer').waitFor()
+    const name = await page.evaluate(() => window.name)
+    await visit(page, page.url(), '.composer', () => page.evaluate((value) => { window.name = value }, name))
     await openCanvas(page)
   }
   const openCanvas = (page) => page.getByRole('button', { name: '无限画布' }).first().click()
@@ -773,6 +770,30 @@ export default function register({ check, open }) {
     }
     assert.equal((await called(page, 'generateImages')).length, 3)
     assert.equal(await paidFor(page), 0)
+  })
+
+  check('a prompt from the library arrives selected and ready to generate, with no board yet, one not opened and one already open', async (page) => {
+    const place = 'C 盘 · 星芒AI素材'
+    const stored = [{ projectId: crypto.randomUUID(), place, name: '早先的', updatedAt: '2026-12-27T00:00:00.000Z', document: { nodes: [], edges: [] } }]
+    const useFromLibrary = async () => {
+      await page.locator('.xm-column').getByRole('button', { name: '提示词库' }).click()
+      await page.getByRole('button', { name: '添加到画布，暖橙水果' }).click()
+      await words(page).getByText('暖橙背景，橙子切片').last().waitFor()
+      // 头一秒灰着，跟别处一样；过了就能点，不用客户自己再去选那一格。
+      await page.waitForFunction(() => {
+        const button = [...document.querySelectorAll('.canvas-board-prompt button')].find(({ textContent }) => textContent.startsWith('生成'))
+        return button && !button.disabled && button.getAttribute('aria-disabled') !== 'true'
+      }, null, { timeout: 5_000 })
+      assert.equal(await page.locator('[data-node].selected').count(), 1)
+      assert.equal((await called(page, 'generateImages')).length, 0)
+    }
+    for (const projects of [[], stored]) {
+      await openHost(page, { projects, paid: { turns: [], asks: 0 } })
+      await openCanvas(page)
+      await useFromLibrary()
+      // 这一张已经开过了，再放一条。
+      await useFromLibrary()
+    }
   })
 
   check('a picture left on the old drive says so on the board, and comes up by itself when the drive is back', async (page) => {

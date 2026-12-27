@@ -19,6 +19,49 @@ export default function register({ check, open }) {
     }
   })
 
+  check('every question asked so far can be scrolled back to, in a plain chat and beside the versions', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    async function show(name) {
+      await openGroupChat('5已完成')
+      await page.evaluate(async (fixtureName) => {
+        const { groupChatFixtures, groupChatUndrawnFixtures } = await import('/xingmang/panels/fixtures/group-chat.ts')
+        const [group] = groupChatUndrawnFixtures.versionRounds.groups
+        const plain = groupChatUndrawnFixtures.rounds.groups[0]
+        groupChatFixtures.done.groups[0] = { ...(fixtureName === 'versionRounds' ? group : { ...group, ...plain }), groupId: group.groupId, title: '花店官网' }
+      }, name)
+      await page.getByRole('button', { name: '市集海报', exact: true }).click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+    }
+    const view = page.locator('.group-chat-answers .xm-scroll-view')
+    const seen = (text) => page.locator('.group-chat-round').getByText(text, { exact: true }).evaluate((element) => {
+      const box = element.getBoundingClientRect()
+      const area = element.closest('.xm-scroll-view').getBoundingClientRect()
+      return box.top >= area.top - 1 && box.bottom <= area.bottom + 1
+    })
+    for (const name of ['rounds', 'versionRounds']) {
+      await show(name)
+      if (name === 'versionRounds') {
+        assert.equal(await page.locator('.group-chat-request').innerText(), '再写一句适合发朋友圈的')
+        if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-${name}-cards.png` })
+        await page.getByRole('radio', { name: '全部问答' }).click()
+      }
+      await view.waitFor()
+      if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-${name}.png` })
+      assert.equal(await seen('再写一句适合发朋友圈的'), true, `${name}: opens at the last question`)
+      await view.evaluate((element) => { element.scrollTop = 0 })
+      assert.equal(await seen('撰写母亲节贺卡文案'), true, `${name}: the first question is at the top`)
+      assert.equal(await page.locator('.group-chat-round').nth(1).getByText('已停止').count(), 1)
+      if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-${name}-top.png` })
+    }
+    await page.getByRole('radio', { name: '成品' }).click()
+    await page.locator('.group-chat-cards').waitFor()
+    if (process.env.SHOT) {
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await page.getByRole('radio', { name: '全部问答' }).click()
+      await page.screenshot({ path: `${process.env.SHOT}-wide.png` })
+    }
+  })
+
   check('the folder left behind can be restored, and what a deletion would lose is listed, in the smallest window', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await openGroupChat('5已完成')
@@ -225,6 +268,68 @@ export default function register({ check, open }) {
     await dialog.getByRole('button', { name: '删除', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
     assert.equal(await page.locator('.group-chat-row', { hasText: '花店官网' }).count(), 0)
+  })
+
+  check('a second quick click never sends the follow-up still being written, nor stops the one just sent', async (page) => {
+    await openGroupChat('6已采用')
+    // 示例页发出去没人收，这里只把输入框单独画出来，发出去就换成正在做。
+    await page.evaluate(async () => {
+      const loaded = performance.getEntriesByType('resource').map(({ name }) => name)
+      const { default: React } = await import(loaded.find((name) => /\/deps\/react\.js/.test(name)))
+      const { default: ReactDom } = await import(loaded.find((name) => /\/deps\/react-dom_client\.js/.test(name)))
+      const { FollowUpComposer } = await import('/xingmang/panels/pages/group-chat/FollowUpComposer.tsx')
+      const { groupChatFixtures, groupChatMembers } = await import('/xingmang/panels/fixtures/group-chat.ts')
+      const { groups, currentGroupId } = groupChatFixtures.done
+      const group = groups.find(({ groupId }) => groupId === currentGroupId)
+      const quiet = () => undefined
+      window.followUp = { sent: [], stops: 0 }
+      function Host() {
+        const [running, setRunning] = React.useState(false)
+        const [draft, setDraft] = React.useState({ text: '', attachments: [] })
+        const inputRef = React.useRef(null)
+        return React.createElement(FollowUpComposer, {
+          openFeatures: new Set(), members: groupChatMembers, chosenIds: group.members.map(({ providerId }) => providerId), focusedId: null, draft, inputRef,
+          group: { ...group, members: group.members.map((member) => ({ ...member, state: running ? 'running' : 'stopped' })) },
+          onChosenChange: quiet, onUpload: quiet, onPasteFiles: quiet, onVoice: quiet,
+          onDraftChange: (change) => setDraft((current) => ({ ...current, ...change })),
+          onSend: ({ text }) => {
+            window.followUp.sent.push(text)
+            setDraft({ text: '', attachments: [] })
+            setRunning(true)
+          },
+          onStopAll: () => {
+            window.followUp.stops += 1
+            setRunning(false)
+          },
+        })
+      }
+      const place = document.createElement('div')
+      place.id = 'follow-up'
+      place.style.cssText = 'position: fixed; inset: 0; z-index: 9999; background: #fff'
+      document.body.append(place)
+      ReactDom.createRoot(place).render(React.createElement(Host))
+    })
+    const input = page.locator('#follow-up input')
+    const press = page.locator('#follow-up .composer-send')
+    const read = () => page.evaluate(() => window.followUp)
+    async function clickTwice() {
+      const box = await press.boundingBox()
+      await page.mouse.click(box.x + 18, box.y + 18)
+      await page.waitForTimeout(250)
+      await page.mouse.click(box.x + 18, box.y + 18)
+      await page.waitForTimeout(150)
+    }
+    await input.fill('标题放大')
+    await clickTwice()
+    assert.deepEqual(await read(), { sent: ['标题放大'], stops: 0 })
+    await input.fill('写到一半')
+    await page.waitForTimeout(600)
+    await clickTwice()
+    assert.deepEqual(await read(), { sent: ['标题放大'], stops: 1 })
+    assert.equal(await input.inputValue(), '写到一半')
+    await page.waitForTimeout(1500)
+    await press.click()
+    assert.deepEqual(await read(), { sent: ['标题放大', '写到一半'], stops: 1 })
   })
 
   check('half-written words stay when a color is borrowed, when nothing took them, and across groups', async (page) => {

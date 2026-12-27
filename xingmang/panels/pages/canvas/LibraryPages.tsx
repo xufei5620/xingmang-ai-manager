@@ -6,6 +6,7 @@ import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Picture } from './Picture'
+import { FavoriteButton, usePromptList, type PromptListProps } from './prompt-list'
 import type { CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, PromptSample } from './types'
 import { useSubmitOnce, useSubmitOnceSettled } from '../../ui/use-submit-once'
 
@@ -190,24 +191,20 @@ function AssetViewer({ asset, alone, onMove, onClose, onAddToBoard, onEdit, onDo
   )
 }
 
-const promptCategories = ['全部', '商品图', '海报', '场景', '食物', '我的收藏'] as const
-
-interface PromptLibraryPageProps {
-  prompts: ReadonlyArray<PromptSample>
+interface PromptLibraryPageProps extends PromptListProps {
+  /** 放到画布上，不生成。 */
   onUse(prompt: PromptSample): void
   onCopy(prompt: PromptSample): void
-  onFavorite(prompt: PromptSample, favorite: boolean): void
 }
 
-export function PromptLibraryPage({ prompts, onUse, onCopy, onFavorite }: PromptLibraryPageProps) {
-  const [category, setCategory] = useState<typeof promptCategories[number]>('全部')
-  const [search, setSearch] = useState('')
-  const shown = prompts.filter((prompt) => (category === '全部' || (category === '我的收藏' ? prompt.favorite : prompt.category === category)) && matches(search, prompt.title, prompt.text))
+export function PromptLibraryPage({ onUse, onCopy, ...list }: PromptLibraryPageProps) {
+  const { options, category, setCategory, search, setSearch, shown, toggleFavorite, emptyText } = usePromptList(list)
+  const once = useSubmitOnce()
   return (
     <div className="canvas-section">
       <PageHeader title="提示词库" />
       <div className="canvas-filters">
-        <Segmented<typeof promptCategories[number]> label="分类" options={promptCategories.map((value) => ({ value, label: value }))} value={category} onChange={setCategory} />
+        <Segmented label="分类" options={options.map((value) => ({ value, label: value }))} value={category} onChange={setCategory} />
         <span className="xm-spacer" /><SearchField label="搜索提示词" value={search} onChange={setSearch} />
       </div>
       <div className="canvas-scroll below-filters">
@@ -217,14 +214,17 @@ export function PromptLibraryPage({ prompts, onUse, onCopy, onFavorite }: Prompt
               <div className="canvas-prompts">
                 {shown.map((prompt) => (
                   <div key={prompt.id} className="canvas-card">
-                    <button type="button" aria-label={`使用提示词，${prompt.title}`} onClick={() => onUse(prompt)}><i>{prompt.url && <img src={prompt.url} alt="" loading="lazy" />}</i><span><b>{prompt.title}</b><small>{prompt.text}</small></span></button>
-                    <IconButton icon="heart" iconSize={16} className="favorite" label={prompt.favorite ? '取消收藏' : '收藏'} aria-pressed={Boolean(prompt.favorite)} onClick={() => onFavorite(prompt, !prompt.favorite)} />
+                    <button type="button" aria-label={`添加到画布，${prompt.title}`} title="添加到画布" onClick={() => once(() => onUse(prompt))}>
+                      {prompt.url ? <i><img src={prompt.url} alt="" loading="lazy" /></i> : <i className="words" data-category={prompt.category}>{prompt.text}</i>}
+                      <span><b>{prompt.title}</b><small>{prompt.url ? prompt.text : prompt.category}</small></span>
+                    </button>
+                    <FavoriteButton prompt={prompt} onToggle={toggleFavorite} />
                     <IconButton icon="copy" iconSize={16} label="复制提示词" onClick={() => onCopy(prompt)} />
                   </div>
                 ))}
               </div>
             )
-            : <NothingFound text={category === '我的收藏' && !search.trim() ? '还没有收藏的提示词' : '没有找到提示词'} />}
+            : <div className="canvas-nothing-found" role="status">{emptyText}{list.status === 'failed' && <Button small onClick={list.onReload}>重试</Button>}</div>}
         </ScrollArea>
       </div>
     </div>

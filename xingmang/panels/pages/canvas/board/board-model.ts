@@ -135,7 +135,8 @@ export function textHeight(text: string, width: number): number {
   const room = width - 24
   const lines = text.split('\n').reduce((total, line) => {
     const length = [...line].reduce((sum, letter) => sum + ((letter.codePointAt(0) ?? 0) > 0x2e80 ? 14 : 8), 0)
-    return total + Math.max(1, Math.ceil(length / room))
+    // 一行末尾放不下一个整字，标点也不放在行首，所以换行的每行最多空出两个字。
+    return total + (length <= room ? 1 : Math.ceil(length / (room - 28)))
   }, 0)
   return Math.min(2000, lines * 23 + 20)
 }
@@ -421,6 +422,13 @@ export function placePictures(document: BoardDocument, placement: PicturePlaceme
     operationId: picture.operationId,
   }))
   return addNodes({ ...document, nodes }, placed, placed.flatMap(({ id }) => sources.map((from) => ({ id: createId(), from, to: id }))))
+}
+
+/** 放一段文字，高矮按字数来，不压着别的格子。 */
+export function placeText(document: BoardDocument, id: string, text: string, center: Point): BoardDocument {
+  const width = text.length > 40 ? 260 : 200
+  const node = createNode('text', id, center, { text, width, height: Math.max(defaultSizes.text.height, textHeight(text, width)) })
+  return addNodes(document, [{ ...node, ...freeSpot(document.nodes, nodeRect(node)) }], [])
 }
 
 /** 往下找第一处不压着别的格子的地方。分组是底，压着不算。 */

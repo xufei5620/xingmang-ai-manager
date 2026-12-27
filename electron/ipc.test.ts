@@ -9691,6 +9691,25 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         }
       })
 
+      it.each(['account', 'official'] as const)('chooses repair only for a broken Grok config when switching to %s', async (target) => {
+        for (const [current, mode] of [[{ configBroken: true }, 'repair'], [{}, 'merge']] as const) {
+          electronMocks.handlers.clear()
+          const options = sourceSwitchOptions()
+          const { service } = setup(accountKey({}), undefined, false, options)
+          vi.mocked(service.fetchAvailableModels).mockResolvedValue(['grok-4.6'])
+          vi.mocked(service.getConfig).mockReturnValue({ workspace: '', providers: { grok: current } } as never)
+
+          await expect(electronMocks.handlers.get('config:switch-account-source')!(trustedEvent(), 'grok', target)).resolves.toMatchObject({ target })
+
+          const write = target === 'account' ? service.saveConfig : service.switchToOfficialAccount
+          expect(vi.mocked(options.backupStore!.create).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(write).mock.invocationCallOrder[0])
+          if (target === 'official') expect(service.switchToOfficialAccount).toHaveBeenCalledWith('grok', mode)
+          else expect(service.saveConfig).toHaveBeenCalledWith(
+            expect.objectContaining({ provider: 'grok', mode }), false, expect.any(Function), { source: 'account', automatic: false },
+          )
+        }
+      })
+
       // 0.2.24 深查「反复切换」N5：以前这里一个型号都不带，切回过官方再改用当前账号就回到默认型号。
       it('carries the model the customer chose into the account source switch', async () => {
         for (const [current, remembered, expected] of [

@@ -26,6 +26,8 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly dark: boolean
   readonly platform: DesktopPlatform
   readonly openFeatures: OpenFeatures
+  /** 没起来的几块：入口还在，点进去只有一句说明。只有要替它们留位置的页面（应用中心）才用。 */
+  readonly failedFeatures?: OpenFeatures
   /** 从别处点开某一条时是它的编号，例如历史对话里的一组分工。没有就是 null。 */
   readonly openedId: string | null
   readonly back: BackTarget
@@ -42,13 +44,15 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly chatState?: ChatSessionState
   /** 客户自己的作品，跟左侧栏用同一份。这一块没接通时是 null。 */
   readonly works?: WorksView | null
+  /** 作品那一块没起来，跟还没开放分开说。 */
+  readonly worksFailed?: boolean
   /** 开一组新的分工、打开做过的。分工没接通时没有。 */
   readonly teamworkEntrance?: TeamworkEntrance
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {
   readonly id: FeatureId
-  /** 要用到的领域。有一个没接通，入口就不显示。 */
+  /** 要用到的领域。有一个没接通，入口就不显示；出错没起来的，入口留着，点进去说明怎么办。 */
   readonly requires: readonly TDomain[]
   /** 左侧栏里的名字和图标。入口在别处（充值、消息、AI 智能体）的不写。 */
   readonly entry?: Pick<SidebarEntry, 'label' | 'icon'>
@@ -82,9 +86,24 @@ function orderOf({ id }: HostPage): number {
   return index < 0 ? pageOrder.length : index
 }
 
-/** 页面登记了、要用的领域也都接通了，才算开放。先后跟左侧栏设计的一样。 */
-export function readyHostPages(pages: Iterable<HostPage>, readyDomains: readonly string[]): HostPage[] {
+/** 要用的领域里有没起来的、其余都接通了。有一个是故意没开放的，就照旧不显示。 */
+export function hasFailedToStart(requires: readonly string[], readyDomains: readonly string[], failedDomains: readonly string[]): boolean {
+  return requires.some((id) => failedDomains.includes(id)) && requires.every((id) => readyDomains.includes(id) || failedDomains.includes(id))
+}
+
+/** 没起来的那几页，占着原来的入口，点进去是同一张说明。 */
+export function failedHostPages(pages: Iterable<HostPage>, readyDomains: readonly string[], failedDomains: readonly string[], explain: (page: HostPage) => ReactElement): HostPage[] {
   return [...pages]
-    .filter(({ requires }) => requires.every((id) => readyDomains.includes(id)))
-    .sort((left, right) => orderOf(left) - orderOf(right))
+    .filter(({ requires }) => hasFailedToStart(requires, readyDomains, failedDomains))
+    .map((page) => ({ id: page.id, entry: page.entry, requires: page.requires, worksSignedOut: true, render: () => explain(page) }))
+}
+
+/** 先后跟左侧栏设计的一样。 */
+export function sortHostPages(pages: readonly HostPage[]): HostPage[] {
+  return [...pages].sort((left, right) => orderOf(left) - orderOf(right))
+}
+
+/** 页面登记了、要用的领域也都接通了，才算开放。 */
+export function readyHostPages(pages: Iterable<HostPage>, readyDomains: readonly string[]): HostPage[] {
+  return sortHostPages([...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id))))
 }

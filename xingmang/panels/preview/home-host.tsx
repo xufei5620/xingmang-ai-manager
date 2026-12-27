@@ -166,7 +166,7 @@ window.homeHost = {
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok(['skills']), forSession: () => ({ skills }) },
+  domains: { list: async () => ok({ ready: ['skills'], failed: [] }), forSession: () => ({ skills }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} pages={[examplePage('skills', '技能插件页'), examplePage('agents', 'AI 智能体页')]} />)

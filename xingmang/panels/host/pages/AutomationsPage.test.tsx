@@ -94,7 +94,7 @@ describe('automations host page', () => {
   it('has its entry only while the main process serves it', () => {
     const { api } = createSource()
     const bridge = {
-      domains: { list: async () => uiOk(['automations']), forSession: () => ({ automations: api }) as unknown as UiDomainApis },
+      domains: { list: async () => uiOk({ ready: ['automations'], failed: [] }), forSession: () => ({ automations: api }) as unknown as UiDomainApis },
     } as unknown as XingmangUiBridgeApi
     const state = { ...createInitialHostState(), phase: 'signed-in' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 1 }
     const render = (ready: readonly string[]) => renderToStaticMarkup(

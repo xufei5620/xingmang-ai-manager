@@ -121,6 +121,7 @@
 .xm-relogin p { margin: -4px 2px 0; color: var(--ink-3); font-size: 14px; }
 
 .xm-page-error { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
+.xm-page-error.in-settings { position: static; padding: 88px 0 40px; }
 .xm-page-error img { height: 190px; }
 .xm-page-error h1 { font-size: 24px; margin-top: 14px; }
 .xm-page-error p { color: var(--ink-2); }

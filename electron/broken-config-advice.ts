@@ -1,8 +1,7 @@
 import { uiPageNames } from './ui-page-names'
 
-// 换账号来源时，读不了的配置会先备份再重建的只有这两家（ipc/handlers/config.ts 的 writeAccountConfig 看 configBroken，
-// config-files.ts 的 mainConfigBrokenChecks 不判 Grok）。
-const toolsRebuiltOnSwitch: ReadonlySet<string> = new Set(['Codex', 'Claude Code'])
+// 在 1.0 里选回当前账号时，确认损坏的配置会先备份再重建（ipc/handlers/config.ts）。
+const toolsRebuiltOnSwitch: ReadonlySet<string> = new Set(['Codex', 'Claude Code', 'Grok CLI'])
 
 /**
  * 读不懂原来的配置文件、星芒没敢动它时给客户的那句（第三十批 C）：哪里坏了、星芒没改、去哪点
@@ -20,6 +19,6 @@ export function describeConfigReset(tool: string, problem: string, rebuildable =
 }
 
 /** 配置文件本身写错了字。TOML 带行号（tomlErrorLocation 的「（第 N 行附近）」），只报行号，不带原文（I13）。 */
-export function describeBrokenConfig(tool: string, location = ''): string {
-  return describeConfigReset(tool, `${tool} 的配置文件内容有误${location}`, toolsRebuiltOnSwitch.has(tool))
+export function describeBrokenConfig(tool: string, location = '', confirmed = true): string {
+  return describeConfigReset(tool, `${tool} 的配置文件内容有误${location}`, confirmed && toolsRebuiltOnSwitch.has(tool))
 }

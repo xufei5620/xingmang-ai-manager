@@ -176,6 +176,15 @@ export interface RelayBackendCapabilities {
   supportsAccountSession: boolean
 }
 
+export interface KeyQuotaChangeInput {
+  readonly id: number
+  /** 还可使用的额度。星芒用站点单位，历史账号用美元，明确选不限时为 0。 */
+  readonly remainQuota: number
+  readonly unlimitedQuota: boolean
+}
+
+export type KeyQuotaChangeResult = 'saved' | 'enabled' | 'needs-enable' | 'unconfirmed' | 'refused'
+
 /**
  * The subset of a relay backend's account client that today's real callers
  * use: the account:* handlers in ipc/handlers/, chat-credential-coordinator.ts (the
@@ -289,6 +298,8 @@ export interface RelayBackendClient {
   createKey(input: NewApiAccountKeyCreateInput): Promise<void>
   /** ipc.ts: account:update-key */
   updateKey(input: NewApiAccountKeyUpdateInput): Promise<void>
+  /** 1.0 API Key 页只改额度。每次写入前核对调用方持有的登录，结果不明时不重发。 */
+  changeKeyQuota?(input: KeyQuotaChangeInput, assertCurrent: () => void): Promise<KeyQuotaChangeResult>
   /**
    * ipc.ts: account:enable-key -- turns a disabled, expired or used-up key back on.
    * new-api only; the 历史账号 backend leaves it out, and the keys page hides 「启用」 there.

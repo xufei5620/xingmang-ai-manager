@@ -1,0 +1,123 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import * as TOML from '@iarna/toml'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ConfigBackupStore } from './backups'
+import { providerBaseUrls } from './catalog'
+import { inspectProviderConfig, providerConfigPaths, saveProviderConfig, switchProviderToOfficialAccount, type NativeConfigWriteHooks } from './config-files'
+import { providerRoots, removeTemporaryHomes, temporaryHome, testModels } from './config-files.test-support'
+import { setPageNamesUi } from './ui-page-names'
+
+afterEach(() => {
+  setPageNamesUi('classic')
+  vi.restoreAllMocks()
+  removeTemporaryHomes()
+})
+
+const broken = '[models\ndefault = "grok"\n'
+const custom = '[preferences]\ncolor = "keep"\n'
+
+function grok(content: string | Buffer) {
+  const roots = providerRoots(temporaryHome())
+  const [file] = providerConfigPaths('grok', roots)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, content)
+  return {
+    roots, file,
+    inspect: () => inspectProviderConfig('grok', roots),
+    merge: () => saveProviderConfig('grok', 'fixture-key', testModels.grok, 'merge', roots, {}, providerBaseUrls),
+    repair: (target: 'account' | 'official', hooks: NativeConfigWriteHooks = {}) => target === 'account'
+      ? saveProviderConfig('grok', 'fixture-key', testModels.grok, 'repair', roots, hooks, providerBaseUrls)
+      : switchProviderToOfficialAccount('grok', roots, hooks, providerBaseUrls, 'repair'),
+  }
+}
+
+describe('Grok config repair on source changes', () => {
+  it('recognizes definite TOML damage and invalid encoding, without treating custom syntax as damage', () => {
+    const { file, inspect } = grok(broken)
+    for (const content of [broken, 'model = "a"\nmodel = "b"\n', Buffer.from([0xff]), Buffer.alloc(20)]) {
+      fs.writeFileSync(file, content)
+      expect(inspect().configBroken).toBe(true)
+    }
+    for (const content of ['', '# just a comment\n', '\uFEFF' + custom, 'mixed = [1, "a"]\n', 'x = {\n  b = 1,\n}\n', '[models]\ndefault = "missing"\n']) {
+      fs.writeFileSync(file, content)
+      expect(inspect().configBroken).toBeUndefined()
+    }
+  })
+
+  it('suggests rebuilding in 1.0 only when the damage is confirmed', () => {
+    setPageNamesUi('1.0')
+    const config = grok(broken)
+    expect(config.merge).toThrow(/账号来源.*先备份.*重新生成/)
+    for (const content of ['mixed = [1, "a"]\n', '[models]\ndefault = "missing"\n']) {
+      fs.writeFileSync(config.file, content)
+      expect(config.merge).toThrow(/还原出错前的备份/)
+      expect(fs.readFileSync(config.file, 'utf8')).toBe(content)
+    }
+  })
+
+  it.each(['account', 'official'] as const)('keeps a recoverable byte-for-byte backup before rebuilding for %s', (target) => {
+    const { roots, file, inspect, repair } = grok(broken)
+    const backups = new ConfigBackupStore({ userDataDirectory: temporaryHome(), providerRoots: roots })
+    const saved = backups.create('grok', 'pre-save')
+    const result = repair(target)
+    expect(fs.readFileSync(result.backups[0], 'utf8')).toBe(broken)
+    expect(inspect().configBroken).toBeUndefined()
+    expect(inspect().hasApiKey).toBe(target === 'account')
+    expect(TOML.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ cli: { auto_update: false } })
+    backups.restore(saved.id)
+    expect(fs.readFileSync(file, 'utf8')).toBe(broken)
+  })
+
+  it.each(['account', 'official'] as const)('preserves custom settings when the file was fixed before the %s repair', (target) => {
+    const { file, repair } = grok(broken)
+    fs.writeFileSync(file, '[models]\ndefault = "user"\n[model.user]\nbase_url = "' + providerBaseUrls.grok + '"\napi_key = "fixture"\n' + custom)
+    repair(target)
+    expect(TOML.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ preferences: { color: 'keep' } })
+  })
+
+  it('still adds a missing default on merge without replacing unrelated settings', () => {
+    const config = grok(custom)
+    expect(config.inspect().configBroken).toBeUndefined()
+    config.merge()
+    expect(TOML.parse(fs.readFileSync(config.file, 'utf8'))).toMatchObject({ models: { default: 'grok' }, preferences: { color: 'keep' } })
+  })
+
+  it.each(['EACCES', 'EBUSY'])('does not classify or overwrite a file that cannot be opened (%s)', (code) => {
+    const { file, inspect, repair } = grok(broken)
+    const open = fs.openSync
+    const blocked = vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
+      if (String(target) === file) throw Object.assign(new Error('unavailable'), { code })
+      return open(target, flags, mode)
+    })
+    expect(inspect().configBroken).toBeUndefined()
+    expect(() => repair('account')).toThrow()
+    expect(() => repair('official')).toThrow()
+    blocked.mockRestore()
+    expect(fs.readFileSync(file, 'utf8')).toBe(broken)
+  })
+
+  it('rejects a directory in place of the file', () => {
+    const { file, inspect, repair } = grok(broken)
+    fs.unlinkSync(file)
+    fs.mkdirSync(file)
+    expect(inspect).toThrow(/普通文件/)
+    expect(() => repair('account')).toThrow(/普通文件/)
+    expect(() => repair('official')).toThrow(/普通文件/)
+    expect(fs.readdirSync(file)).toEqual([])
+  })
+
+  it('rolls back the first replacement when the second one fails', () => {
+    const { file, repair } = grok(broken)
+    let replaced = false
+    expect(() => repair('account', { beforeReplace: (_path, index) => {
+      if (index === 1) {
+        replaced = fs.readFileSync(file, 'utf8') !== broken
+        throw new Error('second write failed')
+      }
+    } })).toThrow(/second write failed/)
+    expect(replaced).toBe(true)
+    expect(fs.readFileSync(file, 'utf8')).toBe(broken)
+    expect(fs.existsSync(path.join(path.dirname(file), 'AGENTS.md'))).toBe(false)
+  })
+})

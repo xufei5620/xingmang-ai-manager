@@ -55,7 +55,11 @@ export function progressChange(target: AgentToolTarget, channel: string, payload
   if (channel === 'harness:install-progress') return target.kind === 'deepseek' ? phaseChange(payload.phase, payload.percent) : null
   if (channel === 'desktop:codex-install-progress') return target.kind === 'codex-desktop' ? phaseChange(payload.phase, payload.percent) : null
   if (channel === 'external-clients:install-progress') {
-    return target.kind === 'external' && payload.tool === target.tool ? phaseChange(payload.phase, payload.percent) : null
+    if (target.kind !== 'external' || payload.tool !== target.tool) return null
+    const change = phaseChange(payload.phase, payload.percent)
+    if (target.tool === 'claudeDesktop' && payload.switchedToOfficial === true && payload.phase === 'downloading'
+      && typeof change?.percent === 'number') return { ...change, step: 'official-download' }
+    return change
   }
   if (channel === 'antigravity:install-progress') {
     // 它没有取消这回事，哪一步都停不下来。
@@ -65,10 +69,11 @@ export function progressChange(target: AgentToolTarget, channel: string, payload
   return null
 }
 
-const stepOrder: readonly AgentInstallStep[] = ['runtime', 'download', 'install', 'configure']
+const stepOrder: readonly AgentInstallStep[] = ['runtime', 'download', 'official-download', 'install', 'configure', 'cancelling']
 
-/** 同一次安装只往前走。换下载源要重新下载、装完还要补别的组件，步骤名不跟着跳回去；那一段的百分比说的是别的，也不写。 */
+/** 通常只往前走。仅 Claude Desktop 确实换到官网且有进度时，单独显示新下载的百分比。 */
 export function keepForward(reached: AgentInstallStep, change: ProgressChange): ProgressChange {
+  if (reached === 'install' && change.step === 'official-download') return change
   if (!change.step || stepOrder.indexOf(change.step) >= stepOrder.indexOf(reached)) return change
   return { ...change, step: reached, percent: null }
 }

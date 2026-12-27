@@ -73,6 +73,8 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
   const factories = options.factories ?? (shippedFactories as Readonly<Record<string, AnyFactory>>)
   const { runtimeLog, readAccountLease } = options
   const runtimes = new Map<string, AnyRuntime>()
+  /** 出错没建起来的。工厂回 null 的是故意没开放，不算。 */
+  const failedIds = new Set<string>()
   let transitioning = false
   let disposed = false
   let previousLease = readAccountLease()
@@ -181,6 +183,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       const runtime = factory(environment)
       if (runtime) runtimes.set(id, runtime)
     } catch (error) {
+      failedIds.add(id)
       noteFailure(id, 'create', error)
     }
   }
@@ -247,7 +250,9 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     definitions,
     services: Object.fromEntries([...runtimes].map(([id, runtime]) => [id, runtime.service as Readonly<Record<string, unknown>>])),
     readAccountLease,
+    failedDomainIds: () => [...failedIds],
     onDomainUnavailable(id) {
+      failedIds.add(id)
       const runtime = runtimes.get(id)
       runtimes.delete(id)
       try {

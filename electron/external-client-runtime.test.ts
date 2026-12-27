@@ -1358,6 +1358,16 @@ describe('Windows Claude Desktop official package route', () => {
   }
   const noWinget = { resolveWingetExecutable: async () => ({ executable: null, reason: 'missing' }) }
 
+  it('marks real Claude Desktop fallback progress after switching away from the system installer', async () => {
+    const f = claudeFixture()
+    f.failWinget(wingetError({ exitCode: 1 }))
+    const progress: ExternalClientInstallProgress[] = []
+    await f.runtime.install('claudeDesktop', (event) => progress.push(event))
+    expect(progress.filter((event) => event.switchedToOfficial)).toEqual([
+      expect.objectContaining({ phase: 'downloading', percent: 42 }),
+    ])
+  })
+
   it('offers one-click installation without winget and installs from the Claude website inside the download route', async () => {
     const f = claudeFixture({ ...noWinget, windowsExecutionMode: 'same-user' })
     expect((await f.runtime.scan())[1]).toMatchObject({ installSupported: true, installHint: null, officialDownloadUrl: null })

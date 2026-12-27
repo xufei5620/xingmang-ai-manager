@@ -17,6 +17,7 @@ import {
   type GroupChatPreviewAdoptionInput,
   type GroupChatRespondInput,
   type GroupChatResumeInput,
+  type GroupChatRoundInput,
   type GroupChatShowInFolderInput,
   type GroupChatStartInput,
   type GroupChatStopInput,
@@ -118,6 +119,10 @@ function parseGroupId(value: unknown): string {
 
 export function parseGroupInput(value: unknown): GroupChatGroupInput {
   return { groupId: parseGroupId(record(value).groupId) }
+}
+
+export function parseRoundInput(value: unknown): GroupChatRoundInput {
+  return { ...parseGroupInput(value), round: versionNumber(record(value).round) }
 }
 
 const unrestoredReasons: ReadonlyArray<GroupChatNoticeRef['reason']> = ['missing', 'unsure', 'changed', 'busy']

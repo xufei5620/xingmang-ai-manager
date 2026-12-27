@@ -54,6 +54,51 @@ export default function register({ check, open }) {
     assert.equal(await cell(page, 'chat-1').getByText('之前的内容暂时无法显示').count(), 0)
   })
 
+  check('conversation: a second quick click never sends the words still being written, nor stops what was just sent', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    const input = cell(page, 'chat-1').locator('textarea')
+    const send = cell(page, 'chat-1').getByRole('button', { name: '发送', exact: true })
+    const stop = cell(page, 'chat-1').getByRole('button', { name: '停止', exact: true })
+    const sent = () => page.evaluate(() => window.codeHost.sent.map(({ text }) => text))
+    // 从头到尾鼠标不动：两个按钮就在同一个位置。
+    async function clickTwice(button, gap) {
+      const box = await button.boundingBox()
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+      await page.mouse.down()
+      await page.mouse.up()
+      await page.waitForTimeout(gap)
+      await page.mouse.down()
+      await page.mouse.up()
+      await page.waitForTimeout(300)
+    }
+
+    await input.fill('第一句')
+    await clickTwice(send, 250)
+    assert.deepEqual(await sent(), ['第一句'])
+    assert.equal(await stop.count(), 1, '刚发出去的被自己停掉了')
+
+    await input.fill('写到一半的下一句')
+    await page.waitForTimeout(600)
+    await clickTwice(stop, 250)
+    assert.deepEqual(await sent(), ['第一句'])
+    assert.equal(await input.inputValue(), '写到一半的下一句')
+    assert.equal(await send.getAttribute('aria-disabled'), 'true')
+
+    // 停手以后点一下就发，回车一直都能发。
+    await page.waitForTimeout(1500)
+    assert.equal(await send.getAttribute('aria-disabled'), null)
+    await send.click()
+    await page.waitForFunction(() => window.codeHost.sent.length === 2)
+    await page.waitForTimeout(600)
+    await stop.click()
+    await input.fill('按回车发')
+    await send.waitFor()
+    await input.press('Enter')
+    await page.waitForFunction(() => window.codeHost.sent.length === 3)
+  })
+
   check('coding: a second click never takes up a conversation that has just come under the mouse', async (page) => {
     await enter(page)
     await page.getByRole('button', { name: '打开 Codex' }).click()

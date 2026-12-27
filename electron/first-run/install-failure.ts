@@ -1,5 +1,5 @@
 import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
-import { classifyNetworkFailure } from '../network-failure'
+import { classifyNetworkFailure, networkFailureMessages } from '../network-failure'
 import { npmFailureReasonFor } from '../npm-failure-reasons'
 import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from '../ui-bridge/core/first-run-contract'
 
@@ -53,7 +53,10 @@ function failureText(error: unknown, maxDepth: number): string {
  */
 export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
   // 最外面那句是安装服务最后的结论，里面夹着的可能是前一个下载源的错。
-  const outer = classifyFailureText(failureText(error, 1), null)
+  const text = failureText(error, 1)
+  // fetch 的这一层只有笼统的失败，具体的证书错误由 cause 带回来。
+  if (/^fetch failed$/i.test(text.trim())) return classifyFailureText(failureText(error, maxCauseDepth), error)
+  const outer = classifyFailureText(text, null)
   return outer.restart || outer.kind !== 'unknown' || outer.message ? outer : classifyFailureText(failureText(error, maxCauseDepth), error)
 }
 
@@ -67,6 +70,12 @@ function classifyFailureText(text: string, error: unknown): FirstRunInstallFailu
   if (/\b(?:EPERM|EACCES|EBUSY|ETXTBSY)\b|拒绝访问|文件被占用|(?:主程序|聊天组件)校验失败|安装(?:位置安全|目录权限)|未找到可用的 Node\.js/.test(text)) {
     return { restart: false, kind: 'antivirus-or-permission' }
   }
+  // 证书校验发生在获取安装包之前，不能说安装包已损坏或已清理。
+  const connection = classifyNetworkFailure(text)
+  if (connection === 'certDate') return { restart: false, kind: 'unknown', message: networkFailureMessages.certDate }
+  if (connection === 'tls' || text.includes('安全证书未通过校验')) {
+    return { restart: false, kind: 'unknown', message: '下载时安全证书未通过校验，已停止安装。请更换网络后重试，或联系网络管理员。' }
+  }
   if (/\bEINTEGRITY\b|校验失败|未通过校验|安装清单|安装信息不符|数字签名|SHA-256/.test(text)) {
     return { restart: false, kind: 'integrity-or-trust' }
   }
@@ -75,7 +84,7 @@ function classifyFailureText(text: string, error: unknown): FirstRunInstallFailu
   if (/错误 1603/.test(text)) return { restart: false, kind: 'unknown', message: '请重启电脑后重试。' }
   if (/请重启本程序/.test(text)) return { restart: false, kind: 'unknown', message: '请重启星芒 AI 后重试。' }
   const npm = npmFailureReasonFor(text)?.kind
-  if (npm === 'network' || npm === 'source' || npm === 'certificate') return { restart: false, kind: 'network' }
+  if (npm === 'network' || npm === 'source') return { restart: false, kind: 'network' }
   if (classifyNetworkFailure(error) || /网络不通|下载源出错|fetch failed|请求超时|下载长时间未完成/.test(text)) {
     return { restart: false, kind: 'network' }
   }

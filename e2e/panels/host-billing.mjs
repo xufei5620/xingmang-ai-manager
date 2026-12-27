@@ -39,7 +39,7 @@ function installFakeBridge() {
   const api = {
     account: partly({ getSession: async () => ok(session), subscribe: listen('account') }),
     chat: partly({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), restartApp: record('restartApp', async () => ok({ restarting: true })), subscribe: quiet },
     billing: {
       getCapabilities: async () => ok({ siteId: 'xm', supportsTopup: true, supportsRedemption: true, supportsAffiliateTransfer: true, affiliateTransferFullBalanceOnly: false, supportsInvoicePortal: true, supportsSubscriptions: true, supportsSubscriptionPreference: true, supportsSubscriptionOnlinePayment: true, supportsSubscriptionBalancePurchase: true, supportedSubscriptionProviders: ['epay'] }),
       getBalance: async () => ok(snapshot()),
@@ -77,7 +77,7 @@ function installFakeBridge() {
       },
     },
     domains: {
-      list: async () => ok(setup.domains ?? ['payments', 'usage', 'invoice']),
+      list: async () => ok({ ready: setup.domains ?? ['payments', 'usage', 'invoice'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
         payments: {
           getCurrent: async () => ok(payment),
@@ -123,7 +123,7 @@ function installFakeBridge() {
   window.fakeHost = { calls, session, orders, overview, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   let installed = false
 
   async function openHost(page, setup = {}) {
@@ -132,9 +132,7 @@ export default function register({ check, open }) {
       installed = true
     }
     await open('首页5_消息')
-    await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
-    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
-    await page.locator('.composer').waitFor()
+    await visit(page, '/xingmang/panels/host/index.html', '.composer', () => page.evaluate((value) => { window.name = value }, JSON.stringify(setup)))
   }
   const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
   const push = (page, change) => page.evaluate((value) => window.fakeHost.setPayment(value), change)
@@ -164,6 +162,24 @@ export default function register({ check, open }) {
     await payDialog(page).getByRole('button', { name: '完成' }).click()
     assert.equal(await payDialog(page).count(), 0)
     assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
+  check('a part that failed to start keeps its entry, says what to do, and still lets people pay on the website', async (page) => {
+    await openHost(page, { domains: ['usage'], failedDomains: ['payments', 'mail', 'appCenter', 'invites'] })
+    const sidebar = page.locator('.sidebar, .xm-sidebar, nav').first()
+    await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+    await page.getByRole('heading', { name: '邮件汇报暂时打不开' }).waitFor()
+    await page.getByText('请重新打开星芒，还不行请联系客服', { exact: true }).waitFor()
+    if (process.env.XINGMANG_SHOT_DIR) await page.screenshot({ path: `${process.env.XINGMANG_SHOT_DIR}/failed-page.png` })
+    // 说好了先不开放的，不在名单里，也不冒出来。
+    assert.equal(await page.getByRole('button', { name: '手机遥控' }).count(), 0)
+    await page.getByRole('button', { name: /充值/ }).first().click()
+    await settings(page).getByRole('heading', { name: '余额充值暂时打不开' }).waitFor()
+    await settings(page).getByRole('button', { name: '去官网充值' }).waitFor()
+    if (process.env.XINGMANG_SHOT_DIR) await page.waitForTimeout(400)
+    if (process.env.XINGMANG_SHOT_DIR) await page.screenshot({ path: `${process.env.XINGMANG_SHOT_DIR}/failed-settings.png` })
+    await settings(page).getByRole('button', { name: '重新打开星芒' }).click()
+    assert.equal((await called(page, 'restartApp')).length, 1)
   })
 
   check('each payment method keeps its own minimum amount', async (page) => {

@@ -907,7 +907,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   groupChat: {
     methods: [
       'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers',
-      'inspectFolder', 'start', 'cancelStart', 'followUp', 'resume', 'stop', 'respond', 'readAnswers',
+      'inspectFolder', 'start', 'cancelStart', 'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'readRound',
       'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt', 'undoAdoption',
       'previewDeletion', 'deleteGroup', 'subscribe',
     ],
@@ -1018,7 +1018,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     note: '跟账号没关系，没登录也能用。',
   },
   access: {
-    methods: ['list', 'listModelScopes', 'create', 'enable', 'remove', 'copyContent', 'copyAddress', 'test', 'subscribe'],
+    methods: ['list', 'listModelScopes', 'create', 'changeQuota', 'enable', 'remove', 'copyContent', 'copyAddress', 'test', 'subscribe'],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '明文不进界面，复制由主进程放进剪贴板。',

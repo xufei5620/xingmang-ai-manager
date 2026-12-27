@@ -3,7 +3,7 @@ import emptyBird from '../../assets/illustrations/empty-bird.png'
 import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
-import { AccessKeyDialog, NewKeyDialog, type AccessKeyHandlers, type KeyModelScope, type NewKeyRequest } from './ApiKeyDialogs'
+import { AccessKeyDialog, KeyQuotaDialog, NewKeyDialog, type AccessKeyHandlers, type KeyModelScope, type KeyQuota, type NewKeyRequest } from './ApiKeyDialogs'
 import { SettingsCard, SettingsHeading, SettingsPage, SettingsRow } from './SettingsLayout'
 import { FailureLine, IconTile } from './SettingsParts'
 import { useSettingsAction, type SettingsActionResult } from './use-settings-action'
@@ -15,6 +15,7 @@ export interface AccessKeySummary {
   tail: string
   /** 没读到就不给。 */
   usedLabel?: string
+  remainingLabel?: string
   enabled: boolean
   /** 不能用的原因，不给写“已停用”。 */
   stoppedLabel?: string
@@ -37,19 +38,25 @@ interface ApiKeysPageProps extends AccessKeyHandlers {
   /** 能启用、停用哪几个动作由账号决定，不给就没有那个按钮。 */
   onEnable?(id: string): Promise<SettingsActionResult>
   onDisable?(id: string): Promise<SettingsActionResult>
+  quota?: {
+    sessionRevision: number
+    save(request: KeyQuota & { entryId: string; sessionRevision: number }): Promise<SettingsActionResult>
+  }
   onDelete(id: string): Promise<SettingsActionResult>
   /** 客户自己在 DeepSeek 开放平台的密钥。不给就不显示这一段。 */
   ownDeepSeekKey?: { saved: boolean; onAdd(): void; onRemove(): void }
 }
 
-function describeKey({ tail, usedLabel, expiryLabel }: AccessKeySummary): string {
-  return [tail && `尾号 ${tail}`, usedLabel && `已使用 ${usedLabel}`, expiryLabel].filter(Boolean).join('，')
+function describeKey({ tail, usedLabel, remainingLabel, expiryLabel }: AccessKeySummary): string {
+  return [tail && `尾号 ${tail}`, usedLabel && `已使用 ${usedLabel}`, remainingLabel, expiryLabel].filter(Boolean).join('，')
 }
 
 export function ApiKeysPage(props: ApiKeysPageProps) {
-  const { keys, ownDeepSeekKey, onEnable, onDisable } = props
-  const [dialog, setDialog] = useState<{ kind: 'new' } | { kind: 'access'; key: AccessKeySummary }>()
-  const [menuId, setMenuId] = useState<string>()
+  const { keys, ownDeepSeekKey, onEnable, onDisable, quota } = props
+  const [dialog, setDialog] = useState<{ kind: 'new' } | { kind: 'access'; key: AccessKeySummary } | { kind: 'quota'; id: string; sessionRevision: number }>()
+  const [menu, setMenu] = useState<{ id: string; sessionRevision?: number }>()
+  const menuId = menu?.sessionRevision === quota?.sessionRevision ? menu?.id : undefined
+  const editing = dialog?.kind === 'quota' && dialog.sessionRevision === quota?.sessionRevision ? keys?.find(({ id }) => id === dialog.id) : undefined
   const [deletingId, setDeletingId] = useState<string>()
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
@@ -98,7 +105,7 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
                     aria-expanded={menuId === key.id}
                     onClick={(event) => {
                       menuAnchor.current = event.currentTarget
-                      setMenuId(key.id)
+                      setMenu({ id: key.id, sessionRevision: quota?.sessionRevision })
                     }}
                   />
                 </>
@@ -126,25 +133,37 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
         </>
       )}
       {menuKey && (
-        <Popover anchor={menuAnchor} width={176} label={`${menuKey.name} 的更多操作`} compact onClose={() => setMenuId(undefined)}>
+        <Popover anchor={menuAnchor} width={176} label={`${menuKey.name} 的更多操作`} compact onClose={() => setMenu(undefined)}>
           <PopoverCard>
             <MenuRow icon="copy" label="复制" onSelect={() => {
-              setMenuId(undefined)
+              setMenu(undefined)
               void submit(() => props.onCopySecret(menuKey.id))
             }} />
+            {quota && <MenuRow icon="wallet" label="改额度" onSelect={() => {
+              setMenu(undefined)
+              setDialog({ kind: 'quota', id: menuKey.id, sessionRevision: quota.sessionRevision })
+            }} />}
             {changeEnabled && <MenuRow icon={menuKey.enabled ? 'circle-pause' : 'circle-play'} label={menuKey.enabled ? '停用' : '启用'} onSelect={() => {
-              setMenuId(undefined)
+              setMenu(undefined)
               void submit(() => changeEnabled(menuKey.id))
             }} />}
             <div className="xm-menu-rule" />
             <div className="settings-menu-danger"><MenuRow icon="trash-2" label="删除" onSelect={() => {
-              setMenuId(undefined)
+              setMenu(undefined)
               setDeletingId(menuKey.id)
             }} /></div>
           </PopoverCard>
         </Popover>
       )}
       {dialog?.kind === 'access' && <AccessKeyDialog accessKey={dialog.key} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
+      {dialog?.kind === 'quota' && editing && quota && (
+        <KeyQuotaDialog
+          name={editing.name}
+          current={describeKey(editing)}
+          onSave={(value) => quota.save({ entryId: dialog.id, sessionRevision: dialog.sessionRevision, ...value })}
+          onClose={() => setDialog(undefined)}
+        />
+      )}
       {dialog?.kind === 'new' && <NewKeyDialog takenNames={(keys ?? []).map(({ name }) => name)} modelScopes={props.modelScopes} onCreate={props.onCreate} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
     </SettingsPage>
   )

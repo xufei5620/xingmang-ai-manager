@@ -118,7 +118,9 @@ export interface GroupChatMemberView {
   readonly activity: string | null
   readonly versions: readonly GroupChatVersionView[]
   readonly currentVersion: number | null
-  /** 最近一次回复。重启以后先是 null，由 readAnswers 从工具自己的记录里读。 */
+  /** state、answer 说的是第几轮，见 GroupChatView.rounds。没被问到的那几轮不算。 */
+  readonly round: number
+  /** 这一轮的回复，前几轮的用 readRound 读。重启以后先是 null，由 readAnswers 读。 */
   readonly answer: string | null
   readonly failure: UiDomainError | null
   /** 停下之前做过事没有。做过就给「继续」，没做过给「重试」。 */
@@ -133,6 +135,27 @@ export interface GroupChatMemberView {
 export interface GroupChatAdoptionView {
   readonly providerId: string
   readonly version: number
+}
+
+/** 客户说的一句话，和它问了哪几家。 */
+export interface GroupChatRoundView {
+  /** 从 1 开始，第一轮就是 requestText。 */
+  readonly number: number
+  readonly text: string
+  readonly attachments: readonly GroupChatAttachmentView[]
+  readonly askedAt: string
+  /** end 是这一家问下一句以前停在哪。还停在这一轮的是 null，看成员自己的 state。 */
+  readonly members: ReadonlyArray<{ readonly providerId: string; readonly end: GroupChatMemberState | null }>
+}
+
+/** 一轮里各家的回复。没有回复，或者没读到，是 null。 */
+export interface GroupChatRoundAnswers {
+  readonly answers: ReadonlyArray<{ readonly providerId: string; readonly text: string | null }>
+}
+
+export interface GroupChatRoundInput {
+  readonly groupId: string
+  readonly round: number
 }
 
 export interface GroupChatAttachmentView {
@@ -167,6 +190,8 @@ export interface GroupChatView {
   readonly requestText: string
   /** 第一句话带的附件，只给名字。 */
   readonly attachments: readonly GroupChatAttachmentView[]
+  /** 每一轮问的话，先问的在前，至少一轮。 */
+  readonly rounds: readonly GroupChatRoundView[]
   readonly folder: GroupChatFolderView
   readonly omitted: readonly GroupChatOmission[]
   /** 客户点过「仍要提供」：可能含密钥的文件也给了 AI，不能再说没带。 */
@@ -412,6 +437,8 @@ export interface GroupChatDomainService {
   stop(input: GroupChatStopInput): Promise<UiResult<GroupChatStopResult, GroupChatErrorCode>>
   respond(input: GroupChatRespondInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   readAnswers(input: GroupChatGroupInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  /** 往上翻时读以前那一轮的回复。 */
+  readRound(input: GroupChatRoundInput): Promise<UiResult<GroupChatRoundAnswers, GroupChatErrorCode>>
   /** 换到旧的一版。下一次修改从这一版接着改。 */
   selectVersion(input: GroupChatVersionInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   describeVersion(input: GroupChatVersionInput): Promise<UiResult<GroupChatVersionDetail, GroupChatErrorCode>>

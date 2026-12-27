@@ -75,6 +75,9 @@ export interface GroupChatFollowUp {
   references: ReadonlyArray<GroupChatVersionRef>
 }
 
+/** 以前那一轮里各家说了什么。没有回复，或者没读到，是 null。 */
+export type GroupChatRoundTexts = Readonly<Record<string, string | null>>
+
 export interface GroupChatActions {
   onNew(): void
   onOpenGroup(groupId: string): void
@@ -136,6 +139,8 @@ export interface GroupChatPageProps extends GroupChatActions {
   dialog: GroupChatDialog | null
   tuning?: GroupChatTuning
   pictureOf(groupId: string, version: GroupChatVersionRef, device: GroupChatDevice): GroupChatPicture
+  /** 前几轮的回复，还没读到是 undefined。还停在那一轮的看成员自己的 answer。 */
+  answersOf(groupId: string, round: number): GroupChatRoundTexts | undefined
   /** 还没读到是 undefined。 */
   filesOf(groupId: string, version: GroupChatVersionRef): ReadonlyArray<GroupChatVersionFile> | undefined
 }

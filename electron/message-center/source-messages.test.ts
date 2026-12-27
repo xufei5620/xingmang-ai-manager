@@ -87,7 +87,7 @@ describe('teamwork messages', () => {
 
 describe('group chat messages', () => {
   const member: GroupChatMemberView = {
-    providerId: 'codex', displayName: 'Codex', state: 'ready', preparePercent: 100, activity: null, versions: [], currentVersion: null, answer: null,
+    providerId: 'codex', displayName: 'Codex', state: 'ready', preparePercent: 100, activity: null, round: 1, versions: [], currentVersion: null, answer: null,
     failure: null, hasProgress: false, stopUnconfirmed: false, pendingRequest: null, finishedAt: at,
   }
   const build = (change: Partial<GroupChatMemberView>, updatedAt = at) => buildGroupChatMessages([{ groupId: 'g1', title: '做首页', updatedAt, members: [{ ...member, ...change }] }])

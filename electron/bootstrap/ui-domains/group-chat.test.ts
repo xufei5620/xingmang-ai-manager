@@ -416,6 +416,7 @@ describe('what the interface may send', () => {
     stop: { groupId },
     respond: { groupId, providerId: 'codex', response: { kind: 'permission', requestId: 'r', conversationId: 'c', decision: 'deny' } },
     readAnswers: { groupId },
+    readRound: { groupId, round: 1 },
     selectVersion: version,
     describeVersion: version,
     getPagePicture: { ...version, device: 'phone' },

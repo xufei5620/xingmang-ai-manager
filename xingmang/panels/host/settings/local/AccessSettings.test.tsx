@@ -1,0 +1,60 @@
+import type { ReactNode } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import type { UiAccessEntry } from '../../../../core/access-contract'
+import { KeyQuotaDialog, readKeyQuota } from '../../../pages/settings/ApiKeyDialogs'
+import { ApiKeysPage } from '../../../pages/settings/ApiKeysPage'
+import { toAccessSummary } from './AccessSettings'
+
+vi.mock('../../../ui/Dialog', () => ({ Dialog: ({ children }: { children: ReactNode }) => children }))
+
+const key: UiAccessEntry = {
+  entryId: 'auto', name: '自动创建', tail: '001', status: 'enabled', expiresAt: null,
+  usedAmount: 3.5, remainingAmount: 2.25, unlimited: false,
+}
+
+function drawKey(changes: Partial<UiAccessEntry> = {}) {
+  const summary = toAccessSummary({ ...key, ...changes })
+  const unused = async () => ({ ok: false as const, message: '' })
+  return renderToStaticMarkup(<ApiKeysPage keys={[summary]} modelScopes={null} onReload={vi.fn()} onCreate={unused} onDelete={unused} onCopySecret={unused} onCopyAddress={unused} onTest={unused} />)
+}
+
+describe('API Key remaining quota', () => {
+  it('shows remaining dollars separately from usage, including for automatically created keys', () => {
+    const html = drawKey()
+    expect(html).toContain('自动创建')
+    expect(html).toContain('已使用 $3.50')
+    expect(html).toContain('剩余 $2.25')
+    expect(drawKey({ remainingAmount: 0.000002 })).toContain('剩余不到 $0.01')
+    expect(drawKey({ remainingAmount: 3.482716 })).toContain('剩余 $3.48')
+  })
+
+  it('distinguishes zero, unavailable and explicitly unlimited quota', () => {
+    expect(drawKey({ status: 'exhausted', remainingAmount: 0 })).toContain('剩余 $0.00')
+    const unknown = drawKey({ usedAmount: null, remainingAmount: null })
+    expect(unknown).toContain('剩余额度未读到')
+    expect(unknown).not.toContain('$0.00')
+    expect(unknown).not.toContain('不限额')
+    const unlimited = drawKey({ unlimited: true, remainingAmount: null })
+    expect(unlimited).toContain('不限额')
+    expect(unlimited).not.toContain('剩余额度未读到')
+  })
+
+  it('starts with an empty amount and never chooses unlimited for the customer', () => {
+    const html = renderToStaticMarkup(<KeyQuotaDialog name={key.name} current="已使用 $3.50，不限额" onSave={vi.fn()} onClose={vi.fn()} />)
+    expect(html).toContain('>改额度</h2>')
+    expect(html).toContain('已使用 $3.50，不限额')
+    expect(html).toMatch(/aria-checked="true" aria-label="指定金额"/)
+    expect(html).toMatch(/aria-checked="false" aria-label="不限额"/)
+    expect(html).toMatch(/<input[^>]*value=""/)
+  })
+
+  it('accepts only a positive decimal amount unless unlimited was explicitly chosen', () => {
+    for (const invalid of ['', '   ', '0', '0.00', '-1', 'NaN', 'Infinity', '0x10', '1e3', '1,25', '9'.repeat(400)]) {
+      expect(readKeyQuota('limited', invalid)).toBeNull()
+    }
+    expect(readKeyQuota('limited', ' 2.25 ')).toEqual({ unlimited: false, remainingAmount: 2.25 })
+    expect(readKeyQuota('limited', '.5')).toEqual({ unlimited: false, remainingAmount: 0.5 })
+    expect(readKeyQuota('unlimited', '2.25')).toEqual({ unlimited: true, remainingAmount: null })
+  })
+})

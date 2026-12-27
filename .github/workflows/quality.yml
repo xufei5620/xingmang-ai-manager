@@ -197,7 +197,10 @@ jobs:
           # does below; the other files run whole in one share each. Four
           # shares lasted a day: at 300 tests (#2740) they took 6 to 9 minutes
           # and the second was cut off at 10, again with nothing failing, so
-          # there are six. When a share nears 10, deal to a seventh rather
+          # there were six. A slow runner cut the first of those off on #2747
+          # after 62 passing tests, two of them walking every page at three
+          # window sizes for 169 seconds; those are one test per size now, and
+          # there are eight. When a share nears 10, deal to a ninth rather
           # than raising the number.
           - shard: node
             command: npm run test:scripts
@@ -219,6 +222,12 @@ jobs:
             timeout: 10
           - shard: node-browser-6
             command: npm run test:browser:6
+            timeout: 10
+          - shard: node-browser-7
+            command: npm run test:browser:7
+            timeout: 10
+          - shard: node-browser-8
+            command: npm run test:browser:8
             timeout: 10
           # test:v2's browser half stays on the shipping platform, split below;
           # the legacy test:ui suites live in linux-test, because they assert
@@ -706,7 +715,7 @@ jobs:
           path: dist-orca/main
       - run: npx --no-install playwright install chromium
       - run: npm run typecheck
-      # The rest of `npm test`; its vitest half and the other five browser shares
+      # The rest of `npm test`; its vitest half and the other seven browser shares
       # run in macos-vitest below. The 1.0 pages had grown test:browser to 24 of
       # this job's 42 minutes (#2734), so it is dealt like the Windows shards.
       - run: npm run test:scripts && npm run test:browser:1
@@ -795,7 +804,7 @@ jobs:
     runs-on: macos-15
     # With two shards the second one needed 15.5 minutes for vitest and 13 for
     # its two browser shares, and was cut off at 30 with every step green
-    # (#2740). A third should take about 9, a browser share about 6.
+    # (#2740). A third takes 8 to 11, a browser share about 4.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -806,10 +815,10 @@ jobs:
             browser: npm run test:browser:2 && npm run test:browser:3
           - shard: 2
             command: npm run test:vitest -- --shard=2/3
-            browser: npm run test:browser:4 && npm run test:browser:5
+            browser: npm run test:browser:4 && npm run test:browser:5 && npm run test:browser:6
           - shard: 3
             command: npm run test:vitest -- --shard=3/3
-            browser: npm run test:browser:6
+            browser: npm run test:browser:7 && npm run test:browser:8
     name: macos-vitest (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1233,9 +1242,9 @@ jobs:
           # The browser half of `npm test`, which linux-test ran until the 1.0
           # pages outgrew it.
           - shard: node-1
-            command: npm run test:browser:1 && npm run test:browser:2 && npm run test:browser:3
+            command: npm run test:browser:1 && npm run test:browser:3 && npm run test:browser:5 && npm run test:browser:7
           - shard: node-2
-            command: npm run test:browser:4 && npm run test:browser:5 && npm run test:browser:6
+            command: npm run test:browser:2 && npm run test:browser:4 && npm run test:browser:6 && npm run test:browser:8
     name: linux-renderer-v2-browser (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

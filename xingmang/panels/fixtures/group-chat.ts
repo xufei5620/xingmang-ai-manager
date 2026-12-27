@@ -1,5 +1,5 @@
 import type { ChatInteractiveRequest } from '../../core/chat-contract'
-import type { GroupChatAdoptionView, GroupChatFolderInspection, GroupChatFolderView, GroupChatMemberView, GroupChatVersionFile, GroupChatVersionView, GroupChatView } from '../../core/group-chat-contract'
+import type { GroupChatAdoptionView, GroupChatFolderInspection, GroupChatFolderView, GroupChatMemberView, GroupChatRoundView, GroupChatVersionFile, GroupChatVersionView, GroupChatView } from '../../core/group-chat-contract'
 import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatAdoptionPreview, mockGroupChatInspection, mockGroupChatMembers } from '../../core/mocks/group-chat-mock'
 import claude from '../assets/group-chat/claude.webp'
 import claudePhone from '../assets/group-chat/claude-phone.webp'
@@ -7,7 +7,7 @@ import codex from '../assets/group-chat/codex.webp'
 import codexPhone from '../assets/group-chat/codex-phone.webp'
 import deepseek from '../assets/group-chat/deepseek.webp'
 import deepseekPhone from '../assets/group-chat/deepseek-phone.webp'
-import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject } from '../pages/group-chat/types'
+import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject, GroupChatRoundTexts } from '../pages/group-chat/types'
 
 // 界面稿里的示例数据，只给截图比对和离线预览用，正式界面不许引用这个目录。
 export interface GroupChatFixture {
@@ -156,6 +156,20 @@ function version(number: number, request: string | null = null): GroupChatVersio
   return { number, request, createdAt: '2026-12-26T02:00:00.000Z', added: 7, modified: 2, deleted: 0 }
 }
 
+const threeRounds: ReadonlyArray<GroupChatRoundView> = ['撰写母亲节贺卡文案', '改短一些，不超过 20 个字', '再写一句适合发朋友圈的'].map((text, index) => ({
+  number: index + 1,
+  text,
+  attachments: [],
+  askedAt: '2026-12-26T02:00:00.000Z',
+  members: index === 1 ? [{ providerId: 'dsh', end: 'ready' }, { providerId: 'codex', end: 'stopped' }] : ['dsh', 'codex', 'claude'].map((providerId) => ({ providerId, end: index === 0 ? 'ready' : null })),
+}))
+
+/** 前两轮里各家说过的话。 */
+export const sampleRoundTexts: Readonly<Record<number, GroupChatRoundTexts>> = {
+  1: { dsh: '妈，花会谢，我会常回来。\n\n语气亲切，适合日常表达。', codex: '妈妈，节日快乐。今天请好好休息，晚餐由我来准备。', claude: '每一枝花都由我亲手挑选，愿它陪您度过温暖的一天。' },
+  2: { dsh: '妈，花会谢，我常回来。', codex: null },
+}
+
 /** 界面稿没画、照规矩补的几种状况。只给用例和比对时临时看，不进示例清单。 */
 export const groupChatUndrawnFixtures = {
   awaiting: showing(flowerShop([awaiting('dsh', deletionRequest('one', '旧首页.html', 1)), awaiting('codex', deletionRequest('two', '价目表.xlsx', 2)), working('claude', '正在排版')])),
@@ -171,6 +185,13 @@ export const groupChatUndrawnFixtures = {
     createMockGroupChatMember('codex', { state: 'stopping', versions: [], currentVersion: null, answer: null }),
     createMockGroupChatMember('claude', { state: 'stopped', versions: [], currentVersion: null, answer: null, stopUnconfirmed: true }),
   ])),
+  /** 接着问过两次，只回了话。第二句只问了两家。 */
+  rounds: showing({ ...greetingCard, rounds: threeRounds, members: greetingCard.members.map((member) => ({ ...member, round: 3, answer: `${member.displayName} 的第三轮回复` })) }),
+  /** 接着改过两次，有成品。Claude Code 这次没被问到。 */
+  versionRounds: showing(flowerShop([
+    ...['dsh', 'codex'].map((providerId) => createMockGroupChatMember(providerId, { round: 3, versions: [version(1), version(2, threeRounds[2].text)], currentVersion: 2 })),
+    createMockGroupChatMember('claude'),
+  ], { rounds: threeRounds.map((round) => round.number === 3 ? { ...round, members: round.members.slice(0, 2) } : round) })),
   mixed: showing(flowerShop([answering('dsh', '花店现在有照片吗？有的话先添加进来。'), createMockGroupChatMember('grok'), ...ready('codex')])),
   missingFolder: showing(flowerShop(doneMembers, { folder: { ...flowerFolder, missing: true } })),
   removing: showing(chosen, { dialog: { kind: 'delete', title: '花店官网', preview: { groupId: flowerId, totalBytes: 640 * 1024 ** 2, unrestoredFiles: [], unusedVersions: [{ providerId: 'dsh', version: 1 }, { providerId: 'claude', version: 1 }] } } }),

@@ -8,7 +8,7 @@ import { describePage, enterPage, leavePage, pageBehind, switchPage, type PageTr
 import { firstVisit, goToPage, markPageFailed, type PageVisit } from '../app/page-visit'
 import { SearchDialog } from '../app/SearchDialog'
 import { SignedOutShell } from '../app/SignedOutShell'
-import type { SettingsSectionId } from '../app/settings'
+import { settingsSections, type SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
@@ -18,6 +18,8 @@ import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
 import { UnsavedTextProvider, useUnsavedTextGuard } from '../pages/shared/unsaved-text'
 import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
+import { teamworkCard } from '../pages/app-center/app-presentation'
+import { FeatureUnavailable, unavailableAdvice } from '../pages/error/FeatureUnavailable'
 import { PageError } from '../pages/error/PageError'
 import type { HeroPreferences } from '../pages/home/types'
 import type { SettingsActionResult } from '../pages/settings/use-settings-action'
@@ -45,11 +47,11 @@ import { useOpenActions } from './open-actions'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
-import { readyHostPages, type HostPage } from './pages/define'
+import { failedHostPages, readyHostPages, sortHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
 import { useAutomationCount } from './pages/use-automation-count'
-import { availableSettingsPages, findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
+import { availableSettingsPages, failedSettingsPages, findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
 import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
 import { useAvatar } from './settings/local/use-avatar'
@@ -75,6 +77,7 @@ export interface HostAppProps {
   readonly pages?: readonly HostPage[]
   readonly settingsPages?: readonly HostSettingsPage[]
   readonly initialReadyDomains?: readonly string[]
+  readonly initialFailedDomains?: readonly string[]
   readonly initialPageId?: SidebarPageId
   readonly initialSettingsSection?: SettingsSectionId
 }
@@ -132,6 +135,7 @@ export function HostApp(props: HostAppProps) {
   const notify = useCallback((text: string) => showToast({ text }), [showToast])
   const [hero, setHero] = useState<HeroPreferences>(defaultHostHeroPreferences)
   const [readyDomains, setReadyDomains] = useState<readonly string[]>(props.initialReadyDomains ?? [])
+  const [failedDomains, setFailedDomains] = useState<readonly string[]>(props.initialFailedDomains ?? [])
   const [switchingAccount, setSwitchingAccount] = useState(false)
   const [panel, setPanel] = useState<'account' | 'switch-account' | 'messages' | 'search' | null>(null)
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
@@ -180,14 +184,23 @@ export function HostApp(props: HostAppProps) {
     setLeaving(null)
   }
 
-  const readyPages = readyHostPages(props.pages ?? Object.values<HostPage>(shippedPages), readyDomains)
+  const allPages = props.pages ?? Object.values<HostPage>(shippedPages)
+  const failedPages = failedHostPages(allPages, readyDomains, failedDomains, ({ id, entry }) => explainUnavailable(entry?.label ?? (id === 'teamwork' ? teamworkCard.name : describePage(id))))
+  const readyPages = sortHostPages([...readyHostPages(allPages, readyDomains), ...failedPages])
   // 一个应用都没开放时，应用中心点进去是空的，先不给入口。分工在里面也有一张卡片。
   const pages = readyPages.some(({ id }) => id === 'teamwork' || sidebarApps.some((app) => app.id === id))
     ? readyPages
     : readyPages.filter(({ id }) => id !== 'apps')
-  const settingsPages = readySettingsPages(props.settingsPages ?? Object.values<HostSettingsPage>(shippedSettings), readyDomains)
+  const allSettingsPages = props.settingsPages ?? Object.values<HostSettingsPage>(shippedSettings)
+  const settingsPages = [
+    ...readySettingsPages(allSettingsPages, readyDomains),
+    ...failedSettingsPages(allSettingsPages, readyDomains, failedDomains, (section) => explainUnavailable(settingsSections[section].label, section)),
+  ]
   const canSwitchAccount = hostState.capabilities?.supportsSavedAccountSwitch ?? false
   const openFeatures = resolveOpenFeatures(pages, settingsPages, canSwitchAccount)
+  const failedFeatures = new Set(failedPages.map(({ id }) => id))
+  /** 真能用的。页面里要接着用那一块的（首页的分工、技能）看这一份，入口看上面那一份。 */
+  const workingFeatures = new Set([...openFeatures].filter((id) => !failedFeatures.has(id)))
   const domains = useMemo(
     () => activeBridge?.domains.forSession(hostState.sessionRevision),
     [activeBridge, hostState.sessionRevision],
@@ -200,12 +213,12 @@ export function HostApp(props: HostAppProps) {
     activeId: place.trail.current,
     works: sidebarWorks(works),
   })
-  const teamwork = openFeatures.has('teamwork') ? domains?.teamwork : undefined
+  const teamwork = workingFeatures.has('teamwork') ? domains?.teamwork : undefined
   const teamworks = useTeamworkList(teamwork)
 
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
-  const messages = useMessages(domains && hostState.authenticated && openFeatures.has('messages') ? domains.messages : null, owner)
+  const messages = useMessages(domains && hostState.authenticated && workingFeatures.has('messages') ? domains.messages : null, owner)
   const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
   useEffect(() => messagesApi ? watchRequestedMessage(messagesApi, (target) => requestMessage.current(target)) : undefined, [messagesApi, owner])
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
@@ -234,10 +247,15 @@ export function HostApp(props: HostAppProps) {
     if (!activeBridge) return undefined
     let current = true
     void activeBridge.domains.list()
-      .then((result) => { if (current && result.ok) setReadyDomains(result.data) })
-      .catch(() => undefined)
+      .then((result) => {
+        if (!current) return
+        if (!result.ok) return notify(`部分功能暂时打不开，${unavailableAdvice}`)
+        setReadyDomains(result.data.ready)
+        setFailedDomains(result.data.failed)
+      })
+      .catch(() => { if (current) notify(`部分功能暂时打不开，${unavailableAdvice}`) })
     return () => { current = false }
-  }, [activeBridge])
+  }, [activeBridge, notify])
 
   const onSignedIn = useCallback((snapshot: AccountSessionSnapshot) => {
     session.current?.applySession(snapshot)
@@ -277,6 +295,18 @@ export function HostApp(props: HostAppProps) {
     void activeBridge?.window.restartApp()
       .then((result) => { if (!result.ok) notify(result.error.customerMessage) })
       .catch(() => notify('星芒暂时无法重新打开，请完全退出后再打开'))
+  }
+
+  function explainUnavailable(name: string, section?: SettingsSectionId) {
+    return (
+      <FeatureUnavailable
+        name={name}
+        inSettings={section !== undefined}
+        onRestart={restartApp}
+        onSupport={() => openLink('support')}
+        onOpenWebsite={section === 'recharge' ? () => openLink('account-website') : undefined}
+      />
+    )
   }
 
   function chooseTheme(choice: ThemeChoice): void {
@@ -517,7 +547,7 @@ export function HostApp(props: HostAppProps) {
   const notice: SidebarNotice | undefined = hostState.restoringMessage === null
     ? undefined
     : { tone: 'offline', icon: 'wifi-off', title: signInRetry.title, detail: '连上后自动登录', actionLabel: signInRetry.retrying ? '正在重试' : '重试' }
-  const upgradeNotice = atHome && panel === null && openSettings === null && firstRun?.snapshot.upgradeNotice.visible === true && openFeatures.has('agents')
+  const upgradeNotice = atHome && panel === null && openSettings === null && firstRun?.snapshot.upgradeNotice.visible === true && workingFeatures.has('agents')
   const narrow = panel === 'account' && readNarrow()
 
   function drawPage(): ReactNode {
@@ -529,7 +559,8 @@ export function HostApp(props: HostAppProps) {
         signedIn: hostState.authenticated,
         dark: hostState.theme === 'dark',
         platform: hostState.platform,
-        openFeatures,
+        openFeatures: activePage.id === 'apps' ? openFeatures : workingFeatures,
+        failedFeatures,
         openedId: conversationId,
         back,
         showToast,
@@ -543,6 +574,7 @@ export function HostApp(props: HostAppProps) {
         chat,
         chatState,
         works,
+        worksFailed: failedDomains.includes('works'),
         teamworkEntrance: teamwork && startTeamwork ? { items: teamworks, start: () => startTeamwork(teamwork, owner), open: openTeamwork } : undefined,
       })
     }
@@ -558,7 +590,7 @@ export function HostApp(props: HostAppProps) {
           chat={chat}
           state={chatState}
           platform={hostState.platform}
-          openFeatures={openFeatures}
+          openFeatures={workingFeatures}
           back={back}
           onRecharge={() => openPage('recharge', 'page')}
           onOpenConversation={openConversation}
@@ -571,7 +603,7 @@ export function HostApp(props: HostAppProps) {
           chat={chat}
           state={chatState}
           conversationId={conversationId}
-          openFeatures={openFeatures}
+          openFeatures={workingFeatures}
           back={back}
           onNewConversation={() => {
             chat.carryUnsentHome(conversationId)
@@ -596,7 +628,7 @@ export function HostApp(props: HostAppProps) {
         state={chatState}
         firstRun={firstRun}
         platform={hostState.platform}
-        openFeatures={openFeatures}
+        openFeatures={workingFeatures}
         offline={notice && { title: signInRetry.title, retrying: signInRetry.retrying, onRetry: signInRetry.retry }}
         startTeamwork={teamwork && startTeamwork ? () => startTeamwork(teamwork, owner) : undefined}
         dark={hostState.theme === 'dark'}

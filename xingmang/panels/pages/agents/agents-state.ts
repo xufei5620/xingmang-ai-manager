@@ -30,6 +30,8 @@ function withPercent(text: string, percent: number | null): string {
 export function describeProgress(status: Extract<AgentStatus, { kind: 'waiting' | 'running' }>): string {
   if (status.uninstalling) return '正在卸载'
   if (status.kind === 'waiting') return status.updating ? '等待更新' : '等待安装'
+  if (status.step === 'cancelling') return '已取消，正在等待系统安装结束'
+  if (status.step === 'official-download') return withPercent('正在从官网下载', status.percent)
   if (status.updating) return withPercent('正在更新', status.percent)
   return withPercent(`正在${installSteps.find(({ id }) => id === status.step)?.label ?? '安装'}`, status.percent)
 }

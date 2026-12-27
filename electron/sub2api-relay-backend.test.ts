@@ -420,6 +420,87 @@ describe('Sub2API announcement sessions', () => {
   })
 })
 
+describe('changeKeyQuota', () => {
+  const input = { id: 42, remainQuota: 2.25, unlimitedQuota: false }
+  async function prepare(patch: Record<string, unknown> = {}) {
+    const f = fixture()
+    await f.restore(saved())
+    const record: Key = keyRecord(42, { status: 'quota_exhausted', quota: 3.5, quota_used: 3.5, ...patch })
+    f.state.keys = [record]
+    f.calls.length = 0
+    const writes = () => f.calls.filter(({ init }) => init.method === 'PUT').map(({ body }) => body)
+    return { ...f, record, change: f.client.changeKeyQuota!, writes }
+  }
+
+  it.each([false, true])('sends only the fresh USD total, then verifies automatic recovery (unlimited %s)', async (unlimitedQuota) => {
+    const { record, calls, state, change, writes } = await prepare({
+      group_id: null, expires_at: '2034-03-04T05:06:07.321Z', quota_used: 4,
+    })
+    state.override = ({ init, body }) => {
+      if (init.method !== 'PUT') return
+      Object.assign(record, body, { status: 'active' })
+      return json(record)
+    }
+    await expect(change({ id: 42, remainQuota: unlimitedQuota ? 0 : 2.25, unlimitedQuota }, vi.fn())).resolves.toBe('enabled')
+    expect(writes()).toEqual([{ quota: unlimitedQuota ? 0 : 6.25 }])
+    expect(calls.map(({ init, url }) => [init.method, url.pathname])).toEqual([
+      ['GET', '/api/v1/keys/42'], ['PUT', '/api/v1/keys/42'], ['GET', '/api/v1/keys/42'],
+    ])
+  })
+
+  it.each(['active', 'inactive', 'expired', 'quota_exhausted'])('does not force a status change on %s', async (status) => {
+    const { change, writes } = await prepare({ status, expires_at: status === 'expired' ? '2020-01-01T00:00:00Z' : null })
+    await expect(change(input, vi.fn())).resolves.toBe(status === 'quota_exhausted' ? 'needs-enable' : 'saved')
+    expect(writes()).toEqual([{ quota: 5.75 }])
+  })
+
+  it('does not let a quota-only edit reactivate an already expired exhausted key', async () => {
+    const { change, writes } = await prepare({ expires_at: new Date(now).toISOString() })
+    await expect(change(input, vi.fn())).resolves.toBe('refused')
+    expect(writes()).toEqual([])
+  })
+
+  it('refuses missing raw quota or expiry and invalid, unrepresentable or overflowing USD amounts', async () => {
+    for (const patch of [{ quota: undefined }, { quota_used: undefined }, { expires_at: undefined }, { quota_used: 999_999_999_999 }]) {
+      const { change, writes } = await prepare(patch)
+      await expect(change(input, vi.fn())).resolves.toBe('refused')
+      expect(writes()).toEqual([])
+    }
+    const { change, writes } = await prepare()
+    for (const patch of [{ id: 0 }, { remainQuota: NaN }, { remainQuota: -1 }, { remainQuota: 0 }, { remainQuota: 1e-10 }, { unlimitedQuota: true }]) {
+      await expect(change({ ...input, ...patch }, vi.fn())).resolves.toBe('refused')
+    }
+    expect(writes()).toEqual([])
+  })
+
+  it('preserves amounts at the server’s eight-decimal precision', async () => {
+    const { change, writes } = await prepare({ status: 'active', quota_used: 0.1 })
+    await expect(change({ ...input, remainQuota: 0.2 }, vi.fn())).resolves.toBe('saved')
+    expect(writes()).toEqual([{ quota: 0.3 }])
+  })
+
+  it('does not replay an uncertain edit or trust the status from the PUT alone', async () => {
+    for (const lost of [false, true]) {
+      const { change, record, state, writes } = await prepare()
+      state.override = ({ init, body }) => {
+        if (init.method !== 'PUT') return
+        if (lost) throw new Error('lost')
+        return json({ ...record, ...body, status: 'active' })
+      }
+      await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+      expect(writes()).toEqual([{ quota: 5.75 }])
+    }
+  })
+
+  it('does not write when the caller switched away during the fresh read', async () => {
+    const { change, state, writes } = await prepare()
+    let current = true
+    state.override = () => { current = false; return undefined }
+    await expect(change(input, () => { if (!current) throw new Error('stale') })).rejects.toThrow('stale')
+    expect(writes()).toEqual([])
+  })
+})
+
 describe('Sub2API RelayBackend adapter', () => {
   it('uses the subscription group before the row group and never looks up a plan', async () => {
     const f = fixture()

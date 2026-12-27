@@ -22,6 +22,12 @@ function pendingSend(patch: Partial<FirstRunPendingSendSnapshot>): FirstRunPendi
 }
 
 describe('reading the install state', () => {
+  it('keeps the pending cancellation visible on the home page', () => {
+    const view = readInstallView(installState({ phase: 'installing-runtime', step: 'cancelling' }), false)
+    expect(view).toEqual({ status: 'installing', stage: 'cancelling', percent: null })
+    expect(describeStage('cancelling')).toBe('已取消，正在等待系统安装结束')
+  })
+
   it('shows a percentage only when the main process really has one', () => {
     expect(readInstallView(installState({}), false)).toEqual({ status: 'installing', stage: 'download', percent: null })
     expect(readInstallView(installState({ progressPercent: Number.NaN }), false)).toMatchObject({ percent: null })

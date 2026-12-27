@@ -57,7 +57,7 @@ export interface UiPageNames {
   readonly installAgain: string
   /** 同上，前面接“请”“请稍后”。 */
   readonly installOnceMore: string
-  /** 在单独的窗口里卸完以后，怎样看到最新状态。1.0 的工具页平时没有「重新检测」，也不知道窗口里卸完了。 */
+  /** 在单独的窗口里卸完以后，1.0 回到主窗口自动检测，经典版需要点击「重新检测」。 */
   readonly afterUninstall: string
   /** 那个窗口里没卸成。1.0 再点一次「卸载」会重新看一遍，已经卸掉的当场就变。 */
   readonly uninstallAgain: string
@@ -217,7 +217,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     installButton: '「重试」',
     installAgain: '点击「重试」',
     installOnceMore: '点击「重试」',
-    afterUninstall: '退出并重新打开星芒后，工具状态会更新',
+    afterUninstall: '返回星芒后会自动检查是否已卸载',
     uninstallAgain: '返回星芒再次点击「卸载」',
     officialDownload: '请从该软件的官网下载',
     updateByHand: '请联系客服获取新版本安装包',
@@ -230,8 +230,8 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     viewPromo: '请返回星芒查看',
     copyFullKey: '请在「设置 › API Key」中点击该密钥的「…」（更多），再点击「复制」',
     keys: {
-      raiseToolLimit: '请联系客服',
-      raiseLimit: '请联系客服',
+      raiseToolLimit: '请前往「设置 › API Key」，选择该工具的「改额度」调高额度后重试',
+      raiseLimit: '请前往「设置 › API Key」，选择「改额度」调高额度后重试',
       enable: '请在「设置 › API Key」中找到该密钥并点击「启用」，如仍失败，请联系客服',
       enableOnWebsite: '请在历史账号官网的「API 密钥」中点击「启用」（如已到期，请点击「编辑」延后过期时间）后重试',
       // 换账号来源没成才说这句：那时已经退回原来的来源，再打开工具也不会问要不要换。

@@ -31,7 +31,7 @@ export interface FirstRunInstaller {
 
 /** 排队、走到哪一步，换成首页的那几个阶段。 */
 export function toFirstRunProgress({ kind, step, percent }: Pick<ToolInstallProgress, 'kind' | 'step' | 'percent'>): FirstRunInstallProgress {
-  const phase = kind === 'waiting' ? 'queued' : step === 'runtime' ? 'installing-runtime' : step === 'configure' ? 'verifying' : 'installing-tool'
+  const phase = kind === 'waiting' ? 'queued' : step === 'runtime' || step === 'cancelling' ? 'installing-runtime' : step === 'configure' ? 'verifying' : 'installing-tool'
   return { phase, step, percent }
 }
 

@@ -11,9 +11,9 @@ export function WorkingLabel({ children }: { readonly children: ReactNode }) {
 
 interface PageStatusProps {
   readonly loading: string
-  /** 给了就是没读到，写原因，并给一个重新读取。 */
+  /** 给了就是没读到，写原因；重读有用的再给一个重新读取。 */
   readonly failure?: string
-  onRetry(): void
+  onRetry?(): void
 }
 
 export function PageStatus({ loading, failure, onRetry }: PageStatusProps) {
@@ -21,7 +21,7 @@ export function PageStatus({ loading, failure, onRetry }: PageStatusProps) {
   return (
     <div className="page-status" role="alert">
       <b>{failure}</b>
-      <Button onClick={onRetry}><Icon name="refresh-cw" size={16} />重新读取</Button>
+      {onRetry && <Button onClick={onRetry}><Icon name="refresh-cw" size={16} />重新读取</Button>}
     </div>
   )
 }

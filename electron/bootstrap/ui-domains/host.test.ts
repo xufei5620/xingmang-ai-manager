@@ -132,7 +132,7 @@ afterEach(() => { vi.useRealTimers() })
 describe('1.0 UI domains host', () => {
   it('serves a domain end to end: list, call, and event', async () => {
     const fixture = createFixture()
-    expect(await fixture.call(uiDomainListChannel)).toEqual({ ok: true, data: ['example'] })
+    expect(await fixture.call(uiDomainListChannel)).toEqual({ ok: true, data: { ready: ['example'], failed: [] } })
     expect(await fixture.call(addChannel, 1, { title: '甲' })).toEqual({ ok: true, data: { id: '甲', title: '甲' } })
     expect(await fixture.call(listChannel, 1)).toEqual({ ok: true, data: [{ id: '甲', title: '甲' }] })
     fixture.host.onOnline()
@@ -240,11 +240,12 @@ describe('1.0 UI domains host', () => {
     expect(said).not.toContain('/home/someone')
   })
 
-  it('keeps a domain that is missing, unsupported, or failed to start off the list', async () => {
+  it('tells the interface about a domain that failed to start, but not about one that is missing or not offered', async () => {
     const boom = vi.fn((): null => { throw new Error('boom') })
-    for (const factories of [{}, { example: () => null }, { example: boom }] as Array<Record<string, () => null>>) {
+    // 只有出错没起来的才报给界面。没登记的、说好了先不开放的不报，不然会冒出一个不该有的入口。
+    for (const { factories, failed } of [{ factories: {}, failed: [] }, { factories: { example: () => null }, failed: [] }, { factories: { example: boom }, failed: ['example'] }]) {
       const fixture = createFixture({ factories })
-      expect(await fixture.call(uiDomainListChannel)).toEqual({ ok: true, data: [] })
+      expect(await fixture.call(uiDomainListChannel)).toEqual({ ok: true, data: { ready: [], failed } })
       expect(await fixture.call(listChannel, 1)).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
       fixture.host.dispose()
     }
@@ -296,7 +297,7 @@ describe('1.0 UI domains host', () => {
       definitions: { example: exampleDomain, broken: { ...exampleDomain, id: 'broken' } },
       extraFactories: { broken: () => ({ service: { listItems: async () => ({ ok: true, data: [] }), subscribe: (listener: (event: unknown) => void) => { lateListener = listener; throw new Error('boom') } }, online, dispose }) },
     })
-    expect(await fixture.call(uiDomainListChannel)).toEqual({ ok: true, data: ['example'] })
+    expect(await fixture.call(uiDomainListChannel)).toEqual({ ok: true, data: { ready: ['example'], failed: ['broken'] } })
     expect(await fixture.call(listChannel, 1)).toEqual({ ok: true, data: [] })
     expect(await fixture.call('xingmang-ui:broken.listItems', 1)).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
     expect(fixture.runtimeLog.exception).toHaveBeenCalledWith('ipc', 'ui-domains.subscribe-failed', expect.any(Error), { domain: 'broken' })

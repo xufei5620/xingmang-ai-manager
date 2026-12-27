@@ -12,7 +12,7 @@ import type {
 import type { ChatInteractiveResponseInput, ChatMessageAttachmentInput } from '../../../core/chat-contract'
 import type { UiAccountLease, UiResult } from '../../../core/common'
 import type { ComposerAttachment } from '../../pages/home/types'
-import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUp, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject, UndoNotice } from '../../pages/group-chat/types'
+import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUp, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject, GroupChatRoundTexts, UndoNotice } from '../../pages/group-chat/types'
 import { listUnrestored, toUndoNotice } from '../../pages/group-chat/group-chat-state'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
@@ -55,6 +55,8 @@ export interface GroupChatStoreState extends GroupChatWork {
   readonly busy: boolean
   readonly pictures: Readonly<Record<string, GroupChatPicture>>
   readonly files: Readonly<Record<string, readonly GroupChatVersionFile[]>>
+  /** 前几轮的回复。 */
+  readonly rounds: Readonly<Record<string, GroupChatRoundTexts>>
 }
 
 export interface GroupChatStoreOptions {
@@ -95,6 +97,7 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   /** 画的时候就能问：还没有就记下来，画完再去要。 */
   pictureOf(groupId: string, version: GroupChatVersionRef, device: GroupChatDevice): GroupChatPicture
   filesOf(groupId: string, version: GroupChatVersionRef): readonly GroupChatVersionFile[] | undefined
+  answersOf(groupId: string, round: number): GroupChatRoundTexts | undefined
 }
 
 export const emptyFollowUp: GroupChatFollowUpDraft = { text: '', attachments: [] }
@@ -148,6 +151,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     busy: false,
     pictures: {},
     files: {},
+    rounds: {},
   })
   let disposed = false
   let loads = 0
@@ -233,7 +237,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   function open(groupId: string | null): void {
     // 换一个群聊看，就把上一个的预览图放掉；没画出来的，回来时会再试一次。
     asked.clear()
-    set({ currentGroupId: groupId, pictures: {}, files: {} })
+    set({ currentGroupId: groupId, pictures: {}, files: {}, rounds: {} })
     const group = store.getState().groups.find((item) => item.groupId === groupId)
     if (group) readMissingAnswers(group, true)
   }
@@ -539,6 +543,26 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
         })
       }
       return store.getState().files[key]
+    },
+
+    answersOf(groupId, round) {
+      const group = store.getState().groups.find((item) => item.groupId === groupId)
+      const turn = group?.rounds[round - 1]
+      if (!group || !turn) return undefined
+      // 又有一家问了下一句，它在这一轮的回复才定下来，要再读一次。没读回来以前先用上一次读到的。
+      const settled = turn.members.filter(({ providerId }) => group.members.some((member) => member.providerId === providerId && member.round !== round)).length
+      const key = `${groupId}/${round}`
+      const known = `rounds/${key}/${settled}`
+      if (!asked.has(known)) {
+        asked.add(known)
+        queueMicrotask(async () => {
+          const result = await ask(() => domain.readRound({ groupId, round }), '', () => true)
+          if (store.getState().currentGroupId !== groupId) return
+          const texts = Object.fromEntries(turn.members.map(({ providerId }) => [providerId, result?.data.answers.find((answer) => answer.providerId === providerId)?.text ?? null]))
+          set({ rounds: { ...store.getState().rounds, [key]: texts } })
+        })
+      }
+      return store.getState().rounds[key]
     },
   }
 

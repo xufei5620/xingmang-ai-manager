@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { openFixturePage } from '../fixture-readiness.mjs'
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   /** 真的首页，主程序是假的。 */
   async function enter(page) {
     await open('首页1_首页')
@@ -188,8 +188,7 @@ export default function register({ check, open }) {
 
   /** 关掉软件再打开。 */
   async function reopen(page) {
-    await page.reload()
-    await page.locator('.composer-model-bar .model').waitFor()
+    await visit(page, page.url(), '.composer-model-bar .model')
     await page.waitForTimeout(200)
   }
 

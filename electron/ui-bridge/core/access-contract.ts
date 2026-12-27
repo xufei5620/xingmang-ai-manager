@@ -9,6 +9,9 @@ export interface UiAccessEntry {
   readonly tail: string
   /** 已使用的金额，单位跟余额一样；没读到是 null。 */
   readonly usedAmount: number | null
+  /** 还能用多少美元；不限额或本次未能换算时为 null。 */
+  readonly remainingAmount: number | null
+  readonly unlimited: boolean
   /** 停用、到期、用完的都不能用。 */
   readonly status: 'enabled' | 'disabled' | 'expired' | 'exhausted'
   /** 一直有效是 null。 */
@@ -22,11 +25,21 @@ export interface UiAccessModelScope {
 }
 
 export interface UiAccessList {
+  /** 提交时核对拿到这份列表的账号，避免切换后改到同编号的另一把。 */
+  readonly sessionRevision: number
   readonly entries: ReadonlyArray<UiAccessEntry>
   /** 账号里还有没列出来的。 */
   readonly incomplete: boolean
   /** 停用、到期的能不能在这里重新启用。 */
   readonly canEnable: boolean
+}
+
+export interface UiChangeQuotaInput {
+  readonly entryId: string
+  readonly sessionRevision: number
+  /** 不限额必须明确选择，金额留空不能代替。 */
+  readonly unlimited: boolean
+  readonly remainingAmount: number | null
 }
 
 export interface UiCreateAccessInput {
@@ -57,6 +70,7 @@ export interface AccessDomainService {
   listModelScopes(): Promise<UiResult<ReadonlyArray<UiAccessModelScope>, UiAccessErrorCode>>
   /** 建好了但列表里还找不到时回 null，界面重新读列表。 */
   create(input: UiCreateAccessInput): Promise<UiResult<{ readonly entry: UiAccessEntry | null }, UiAccessErrorCode>>
+  changeQuota(input: UiChangeQuotaInput): Promise<UiResult<{ readonly outcome: 'saved' | 'enabled' | 'needs-enable' }, UiAccessErrorCode>>
   enable(input: { readonly entryId: string }): Promise<UiResult<{ readonly enabled: true }, UiAccessErrorCode>>
   /** 正被本机工具使用的不删，回 REFUSED 并说出是哪个工具。 */
   remove(input: { readonly entryId: string }): Promise<UiResult<{ readonly removed: true }, UiAccessErrorCode>>

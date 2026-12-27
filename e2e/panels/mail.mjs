@@ -63,11 +63,11 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     // 续上登录会换成新的一份，跟真的一样。
-    domains: { list: async () => ok(refusal === null ? ['mail'] : ['mail', 'appCenter']), forSession: () => ({ mail, appCenter }) },
+    domains: { list: async () => ok({ ready: refusal === null ? ['mail'] : ['mail', 'appCenter'], failed: [] }), forSession: () => ({ mail, appCenter }) },
   }
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   const openMail = (scenario) => open(scenario, '.mail-steps, .mail-report, .mail-settings')
 
   check('mail screens fit 960x560, 1100x700 and 1920x1080 without sideways scrolling', async (page) => {
@@ -247,7 +247,7 @@ export default function register({ check, open }) {
     const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
     try {
       await page.addInitScript(installFakeHost)
-      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       const entry = page.getByRole('button', { name: '邮件汇报' })
       const instruction = page.getByLabel('自定义回复要求')
       const openReply = async () => {
@@ -289,7 +289,7 @@ export default function register({ check, open }) {
       const page = await shared.context().browser().newPage({ viewport })
       try {
         await page.addInitScript(installFakeHost, { refusal })
-        await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+        await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
         const inSidebar = (name) => page.locator('.xm-sidebar').getByRole('button', { name })
         // 从没连过邮箱的客户，点进左侧栏那一项看一眼就走：只问一次现状，别的都不做。
         const calls = async () => [...new Set(await page.evaluate(() => window.mailCalls))].sort()
@@ -335,7 +335,7 @@ export default function register({ check, open }) {
       const page = await shared.context().browser().newPage({ viewport })
       try {
         await page.addInitScript(installFakeHost, { refusal: '授权码不正确' })
-        await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+        await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
         await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
         await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
         const inColumn = (name) => page.locator('.xm-column').getByRole('button', { name })
@@ -420,7 +420,7 @@ export default function register({ check, open }) {
       const page = await shared.context().browser().newPage({ viewport: { width: 1067, height: 622 } })
       try {
         await page.addInitScript(installFakeHost, answer)
-        await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+        await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
         await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
         await page.locator('.mail-providers').getByRole('button', { name: 'QQ 邮箱' }).click()
         await page.getByLabel('邮箱地址').fill(typed[0])
@@ -461,7 +461,7 @@ export default function register({ check, open }) {
         const page = await shared.context().browser().newPage({ viewport })
         try {
           await page.addInitScript(installFakeHost, { refusal: '授权码不正确' })
-          await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+          await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
           await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
           await page.locator('.mail-providers').getByRole('button', { name }).click()
           await page.getByRole('heading', { name: `获取 ${name}` }).waitFor()
@@ -489,7 +489,7 @@ export default function register({ check, open }) {
     const page = await shared.context().browser().newPage({ viewport: { width: 853, height: 498 } })
     try {
       await page.addInitScript(installFakeHost, { refusal: '授权码不正确，或邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。' })
-      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
       await page.locator('.mail-providers').getByRole('button', { name: 'QQ 邮箱' }).click()
       await page.getByLabel('邮箱地址').fill('abc@qq.com')
@@ -513,7 +513,7 @@ export default function register({ check, open }) {
     const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
     try {
       await page.addInitScript(installFakeHost, { agreed: false })
-      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       const entry = page.getByRole('button', { name: '邮件汇报' })
       const agree = page.getByRole('button', { name: '同意并开始' })
       await entry.click()

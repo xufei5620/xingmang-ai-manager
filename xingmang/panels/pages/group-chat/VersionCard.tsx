@@ -7,7 +7,7 @@ import { ProviderBadge, ProviderLogo } from '../../ui/ProviderLogo'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { FileRow } from '../conversation/FileChanges'
 import { Icon } from '../../ui/Icon'
-import { adoptLabel, canAdopt, describeUnfinished, isAdopted, isBusy, logoOf } from './group-chat-state'
+import { adoptLabel, canAdopt, describeUnfinished, isAdopted, isBusy, logoOf, requestOf } from './group-chat-state'
 import type { GroupChatDevice, GroupChatPicture } from './types'
 
 /** plain 并排挑；featured 已采用、放大看；aside 缩在右边；zoomed 铺满。 */
@@ -75,7 +75,7 @@ export function VersionCard(props: VersionCardProps) {
   const own = group.adoption?.providerId === member.providerId
   const adoptable = canAdopt(group, member)
   // 内容里已经写着的，标题下面不再写一遍。
-  const note = member.stopUnconfirmed || (member.state === 'stopping' && !hasVersion) ? '' : member.state === 'stopping' ? '停止中' : busy && hasVersion ? '修改中' : adopted && group.adoption && layout === 'plain' ? '已采用' : versions.find(({ number }) => number === currentVersion)?.request ?? ''
+  const note = member.stopUnconfirmed || (member.state === 'stopping' && !hasVersion) ? '' : member.state === 'stopping' ? '停止中' : busy && hasVersion ? '修改中' : adopted && group.adoption && layout === 'plain' ? '已采用' : requestOf(group, member)
 
   let body: ReactNode
   if (hasVersion) {

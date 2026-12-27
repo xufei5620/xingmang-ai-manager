@@ -95,7 +95,8 @@ export function createMailRuntime(environment: UiDomainEnvironment): UiDomainRun
 export { createMailRuntime as mail } from './mail'
 ```
 
-- **没接通之前不要登记这一行。** 没登记就不建服务，界面上也没有入口，不会让客户点了才看到“暂时用不了”。这台电脑用不了的，返回 `null`，效果一样。
+- **没接通之前不要登记这一行。** 没登记就不建服务，界面上也没有入口，不会让客户点了才看到“暂时用不了”。这台电脑用不了的、说好了先不开放的，返回 `null`，效果一样。
+- **建的时候抛错不等于没有入口。** 抛错的算“没起来”：入口留在原处，点进去写“某某暂时打不开，请重新打开星芒，还不行请联系客服”，不用自己写。所以故意不开放的只能返回 `null`，不能靠抛错。
 - 要用的东西都从 `environment` 拿，有哪些看 `types.ts`。设置、更新、备份、诊断、剪贴板这些经典界面已经在用的，在 `environment.hostOptions` 里；它只在主进程里用，不要整个交给界面。不够用先找主线程，不要自己去改 `main.ts`。
 - 建的时候不要联网、不要读大文件，等 `accountSessionReady` 或者第一次用到再做。
 - 除了 `service` 都是可选的：`quiesce`、`accountChanged`、`transitionSettled`、`online`、`toolNoticed`、`resumed`、`rendererReleased`、`activeWork`、`prepareToQuit`、`quitAborted`、`dispose`，各自什么时候叫写在 `types.ts` 里。
@@ -169,7 +170,7 @@ export { mailPage } from './MailPage'
 - 画面用 `xingmang/panels/pages/` 里现成的，这里只管把数据接上。
 - 只用传进来的 `domains`，不要自己去 `window.xingmangUi` 拿。传进来的这份绑着这一次登录，换了账号，旧页面手里那份再发请求也落不到新账号上。
 - `useEffect` 的依赖写上 `domains`。同一个人续期时它会换成新的一份，页面不重来；换了人整页重来。
-- `requires` 里有一个没接通，入口就不显示。入口在别处的（充值、消息、AI 智能体）不写 `entry`。
+- `requires` 里有一个没接通，入口就不显示；出错没起来的入口还在，点进去是统一的那张说明。入口在别处的（充值、消息、AI 智能体）不写 `entry`。
 - 一个页面用几个领域，都写进 `requires`。两个页面用同一个领域，`declare module` 只写一次。
 
 ## 自查

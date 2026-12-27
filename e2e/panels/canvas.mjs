@@ -3,13 +3,12 @@ import assert from 'node:assert/strict'
 const boardScreen = '应用2_无限画布'
 const sections = ['应用2_生成图片', '应用2_生成视频', '应用2_修改图片1_圈选', '应用2_修改图片4_调整角度', '应用2_修改图片5_更换背景', '应用2_修改图片6_扩展画面', '应用2_商品套图', '应用2_高清放大', '应用2_全部画布', '应用2_我的素材', '应用2_提示词库', '应用2_画布模板']
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   const openBoard = (scenario = boardScreen) => open(scenario, '.canvas-board')
   /** 界面稿没有画的几种，见 preview/pages/canvas.tsx 的 extraScreen。 */
   async function openExtra(page, name, ready = '.canvas-board') {
     await openBoard()
-    await page.goto(`${page.url()}&canvas=${name}`)
-    await page.locator(ready).first().waitFor()
+    await visit(page, `${page.url()}&canvas=${name}`, ready)
   }
   const node = (page, id) => page.locator(`[data-node="${id}"]`)
   const nodeCount = (page) => page.locator('[data-node]').count()
@@ -232,6 +231,8 @@ export default function register({ check, open }) {
     const count = await nodeCount(page)
     const words = page.locator('.canvas-board-prompt textarea')
     const generate = page.locator('.canvas-board-prompt').getByRole('button', { name: '生成', exact: true })
+    // 画布刚打开的头一秒「生成」不收点击，等它收了再看。
+    await generate.click({ trial: true })
     await words.fill('')
     assert.equal(await generate.isEnabled(), true)
     // 没选中东西时没有连着的文字，空着照旧点不了。
@@ -530,23 +531,82 @@ export default function register({ check, open }) {
     }
   })
 
-  check('double-clicking to add the plan to the canvas never pays for the pictures', async (page) => {
-    await open('应用2_创作助手2_规划', '.canvas-assistant')
+  check('double-clicking a prompt puts one text on the board and never pays', async (page) => {
+    await open('应用2_创作助手1_打开', '.canvas-assistant')
+    const before = await nodeCount(page)
     const assistant = page.locator('.canvas-assistant')
-    await assistant.getByRole('button', { name: '添加到画布' }).dblclick()
-    const generate = assistant.getByRole('button', { name: '生成 3 张' })
-    await generate.waitFor()
-    assert.equal(await generate.getAttribute('aria-disabled'), 'true')
-    assert.equal(await assistant.getByRole('img', { name: '正在生成' }).count(), 0)
-    // 满一秒变亮，Playwright 会等到它能点。
+    await assistant.getByRole('button', { name: '添加到画布，水中场景' }).dblclick()
+    assert.equal(await nodeCount(page), before + 1)
+    assert.equal(await page.locator('[data-node].selected .canvas-node-text').innerText(), '透明水面，水花飞溅，蓝绿色调')
+    assert.equal(await page.evaluate(() => String(window.getSelection())), '', 'the second click selects no words')
+    // 另一条马上接着点也要收，两格不叠在一起。
+    await assistant.getByRole('button', { name: '添加到画布，奶油蛋糕' }).click()
+    assert.equal(await nodeCount(page), before + 2)
+    const boxes = await page.locator('[data-node]').evaluateAll((nodes) => nodes.slice(-2).map((item) => [item.offsetTop, item.offsetTop + item.offsetHeight]))
+    assert.ok(boxes[1][0] >= boxes[0][1] || boxes[0][0] >= boxes[1][1], JSON.stringify(boxes))
+    await page.waitForTimeout(1300)
+    assert.equal(await nodeCount(page), before + 2, 'nothing was generated')
+    // 要出图，另外点描述框里的「生成」；描述框不压在助手下面。
+    const generate = page.locator('.canvas-board-prompt').getByRole('button', { name: '生成', exact: true })
+    const [button, panel] = [await generate.boundingBox(), await assistant.boundingBox()]
+    assert.ok(button.x + button.width <= panel.x)
     await generate.click()
-    await assistant.getByRole('img', { name: '正在生成' }).first().waitFor()
+    await page.waitForFunction((count) => document.querySelectorAll('[data-node]').length > count, before + 2)
   })
 
-  check('canvas pages fit 960x560, 1100x700 and 1920x1080 without sideways scrolling or lost buttons', async (page) => {
-    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
+  check('prompts can be searched and kept, and one taken out stays in place until the list changes', async (page) => {
+    await open('应用2_创作助手1_打开', '.canvas-assistant')
+    const assistant = page.locator('.canvas-assistant')
+    const rows = assistant.locator('.canvas-assistant-prompt')
+    // 搜索框的定宽规则在竖排的面板里会变成高度，把列表挤到底下去。
+    assert.ok((await assistant.locator('.canvas-assistant-search').boundingBox()).height < 50)
+    const category = (name) => assistant.getByRole('radio', { name, exact: true }).click()
+    await assistant.getByRole('textbox', { name: '搜索提示词' }).fill('背景 食物')
+    assert.equal(await rows.count(), 1)
+    await rows.getByRole('button', { name: '收藏', exact: true }).click()
+    await assistant.getByRole('textbox', { name: '搜索提示词' }).fill('')
+    await rows.first().getByRole('button', { name: '收藏', exact: true }).click()
+    await category('我的收藏')
+    assert.equal(await rows.count(), 2)
+    // 双击第一条的爱心：只动它自己，第二条还收藏着。
+    await rows.first().locator('.favorite').click()
+    assert.equal(await rows.count(), 2)
+    assert.equal(await rows.nth(1).locator('.favorite').getAttribute('aria-pressed'), 'true')
+    await category('全部')
+    await category('我的收藏')
+    assert.equal(await rows.count(), 1)
+    await assistant.getByRole('textbox', { name: '搜索提示词' }).fill('没有这个词')
+    assert.match(await assistant.getByRole('status').innerText(), /没有找到/)
+  })
+
+  check('a text on the board can be kept as an own prompt', async (page) => {
+    await open('应用2_创作助手1_打开', '.canvas-assistant')
+    const assistant = page.locator('.canvas-assistant')
+    assert.equal(await assistant.getByRole('button', { name: '收藏选中的文字' }).count(), 0)
+    await node(page, 'text').click()
+    await assistant.getByRole('button', { name: '收藏选中的文字' }).click()
+    await assistant.getByRole('radio', { name: '我的收藏', exact: true }).click()
+    assert.match(await assistant.locator('.canvas-assistant-prompt').innerText(), /橙香/)
+  })
+
+  check('a board opened by a double click does not take the second click as generate', async (page) => {
+    await open('应用2_提示词库', '.canvas-prompts')
+    await page.getByRole('button', { name: '添加到画布，圆台展示' }).click()
+    const generate = page.locator('.canvas-board-prompt').getByRole('button', { name: '生成', exact: true })
+    assert.equal(await generate.getAttribute('aria-disabled'), 'true')
+    const before = await nodeCount(page)
+    await generate.click({ force: true })
+    assert.equal(await nodeCount(page), before)
+    await page.waitForFunction(() => document.querySelector('.canvas-board-prompt .canvas-prompt-tools > .xm-button').getAttribute('aria-disabled') !== 'true')
+    await generate.click()
+    await page.waitForFunction((count) => document.querySelectorAll('[data-node]').length > count, before)
+  })
+
+  // 一种窗口一条：合在一条里最长，慢机器上能占掉一整份十分钟里的两分钟。
+  for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
+    check(`canvas pages fit ${viewport.width}x${viewport.height} without sideways scrolling or lost buttons`, async (page) => {
       await page.setViewportSize(viewport)
-      for (const scenario of [...sections, boardScreen, '应用2_创作助手2_规划']) {
+      for (const scenario of [...sections, boardScreen, '应用2_创作助手1_打开']) {
         await open(scenario, '.canvas-section, .canvas-board')
         const lost = await page.evaluate(() => {
           const reachable = (element) => {
@@ -565,8 +625,8 @@ export default function register({ check, open }) {
         })
         assert.deepEqual(lost, { wide: false, scrolled: 0, sideways: 0, primary: [], outside: [] }, `${scenario} ${viewport.width}x${viewport.height}`)
       }
-    }
-  })
+    })
+  }
 
   check('five hundred canvas nodes still follow the mouse', async (page) => {
     await openExtra(page, 'crowded')

@@ -6,6 +6,7 @@ import { ContextRing } from '../../ui/ContextRing'
 import { IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
+import { SendOrStopButton } from '../conversation/SendOrStopButton'
 import { pasteFiles } from '../home/Composer'
 import { ContextMenu, EffortMenu, ModelMenu, PermissionMenu } from '../home/ComposerMenus'
 import { resolveComposer } from '../home/composer-state'
@@ -102,9 +103,7 @@ export function FollowUpComposer({ openFeatures, group, members, chosenIds, onCh
           ? <><MemberPicker members={members} chosenIds={chosenIds} onChange={onChosenChange} /><span className="xm-spacer" /><span className="group-chat-billing">{billing}</span></>
           : tuning ? <TuningBar {...tuning} /> : <><span className="xm-spacer" /><span className="group-chat-billing">{billing}</span></>}
         {openFeatures.has('voice') && <IconButton icon="mic" iconSize={18} label="语音输入" onClick={onVoice} />}
-        {running
-          ? <button type="button" className="composer-send" title="全部停止" aria-label="全部停止" onClick={onStopAll}><i className="conversation-stop-mark" /></button>
-          : <button type="button" className="composer-send" title="发送" aria-label="发送" disabled={!ready} onClick={send}><Icon name="arrow-up" size={19} /></button>}
+        <SendOrStopButton stop={running ? { label: '全部停止', onStop: onStopAll } : undefined} send={{ title: '发送', disabled: !ready, onSend: send }} />
       </div>
     </div>
   )

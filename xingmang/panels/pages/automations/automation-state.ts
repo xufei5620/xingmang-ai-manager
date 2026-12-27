@@ -140,6 +140,11 @@ function describeSkip(run: AutomationRunView, attention: AutomationRunView | und
   return attention?.status === 'awaiting-answer' ? '未运行，上次待回答' : '未运行，上次待处理'
 }
 
+/** 还在做，或者停下来等客户：同一件事这时不能再来一次。 */
+export function isUnderway(run: AutomationRunView): boolean {
+  return run.status === 'queued' || run.status === 'running' || run.status === 'awaiting-answer' || run.status === 'awaiting-confirmation'
+}
+
 export type RunAction = 'answer' | 'decline' | 'review' | 'continue' | 'retry' | 'stop' | 'view'
 
 /** 一行右边的按钮，主要的在最后。要批准的只能在这里拒绝，允许得进对话看过内容。 */

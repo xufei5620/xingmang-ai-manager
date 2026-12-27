@@ -26,6 +26,7 @@ export function createMockGroupChatMember(providerId: string, overrides: Partial
     activity: null,
     versions: [{ number: 1, request: null, createdAt, added: 7, modified: 2, deleted: 0 }],
     currentVersion: 1,
+    round: 1,
     answer: '网页已完成。',
     failure: null,
     hasProgress: true,
@@ -36,15 +37,15 @@ export function createMockGroupChatMember(providerId: string, overrides: Partial
 }
 
 export function createMockGroupChatView(overrides: Partial<GroupChatView> = {}): GroupChatView {
-  return {
+  const group = {
     groupId: 'a1b2c3d4e5f6',
     title: '花店官网',
     requestText: '为花店制作官网，使用附件照片，支持在线下单',
-    attachments: [{ name: '花店照片，6 张', kind: 'image' }],
-    folder: { kind: 'project', folderId: 'flower-shop', name: '花店', missing: false },
+    attachments: [{ name: '花店照片，6 张', kind: 'image' as const }],
+    folder: { kind: 'project' as const, folderId: 'flower-shop', name: '花店', missing: false },
     omitted: [],
     secretFilesIncluded: false,
-    presentation: 'versions',
+    presentation: 'versions' as const,
     members: ['dsh', 'codex', 'claude'].map((providerId) => createMockGroupChatMember(providerId)),
     adoption: null,
     unrestoredFiles: [],
@@ -56,6 +57,8 @@ export function createMockGroupChatView(overrides: Partial<GroupChatView> = {}):
     updatedAt: createdAt,
     ...overrides,
   }
+  const { requestText, attachments, members } = group
+  return { rounds: [{ number: 1, text: requestText, attachments, askedAt: createdAt, members: members.map(({ providerId }) => ({ providerId, end: null })) }], ...group }
 }
 
 export const mockGroupChatInspection: GroupChatFolderInspection = {

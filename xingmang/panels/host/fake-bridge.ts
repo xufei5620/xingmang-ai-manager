@@ -74,7 +74,7 @@ export function createFakeBridge(parts: FakeBridgeParts = {}): FakeBridge {
       recovery: fillUnsupported<UiRecoveryService>({}),
       billing: fillUnsupported<BillingDomainService>({ getBalance: async () => uiOk(createFakeBalance(2.5)), subscribe: billing.subscribe, ...parts.billing }),
       chat: fillUnsupported<ChatDomainService>({ subscribe: chat.subscribe, ...parts.chat }),
-      domains: { list: async () => uiOk([]), forSession: () => ({}) as ReturnType<XingmangUiBridgeApi['domains']['forSession']> },
+      domains: { list: async () => uiOk({ ready: [], failed: [] }), forSession: () => ({}) as ReturnType<XingmangUiBridgeApi['domains']['forSession']> },
     },
     emit: { window: window.emit, account: account.emit, billing: billing.emit, chat: chat.emit },
     listenerCount: () => window.listeners.size + account.listeners.size + billing.listeners.size + chat.listeners.size,

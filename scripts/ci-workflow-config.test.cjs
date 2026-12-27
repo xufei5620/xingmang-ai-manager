@@ -547,8 +547,12 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   // The page files hand their cases to the check() they are given. One that
   // imported a test() of its own would register it in every share.
   for (const file of fs.readdirSync(path.join(root, 'e2e', 'panels')).filter((name) => name.endsWith('.mjs'))) {
-    assert.doesNotMatch(fs.readFileSync(path.join(root, 'e2e', 'panels', file), 'utf8'), /['"]node:test['"]|shard-tests\.mjs/,
+    const source = fs.readFileSync(path.join(root, 'e2e', 'panels', file), 'utf8')
+    assert.doesNotMatch(source, /['"]node:test['"]|shard-tests\.mjs/,
       `e2e/panels/${file} must register its cases through check(), not a test() of its own`)
+    // They open no page through openFixturePage by name, so the scan further down
+    // cannot see them: #2747 lost one to net::ERR_NO_BUFFER_SPACE on a plain goto.
+    assert.doesNotMatch(source, /\.goto\(/, `e2e/panels/${file} must navigate through open() or visit(), which retry a lost navigation`)
   }
   const linuxShares = numberedShares(/^test:v2:browser:fixture:linux:\d+$/)
   assert.ok(linuxShares.length >= 2, 'the Linux fixture browser job must be cut into at least two runners')

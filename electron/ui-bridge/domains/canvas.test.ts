@@ -52,7 +52,7 @@ const samples: Partial<Record<Method, { readonly input: Record<string, unknown>;
   saveTemplate: { input: { projectId: id, name: '我的模板' } },
   deleteTemplate: { input: { templateId: id } },
   savePrompt: { input: { title: '海报', text: '一张海报', category: '海报' } },
-  setPromptFavorite: { input: { promptId: id, favorite: true } },
+  setPromptFavorite: { input: { promptId: 'poster-summer-orange', favorite: true } },
   deletePrompt: { input: { promptId: id } },
   planPictures: { input: { clientRequestId: id, question: '做三张图', referenceAssetIds: [] } },
 }

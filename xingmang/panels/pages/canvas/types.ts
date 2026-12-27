@@ -195,7 +195,7 @@ export interface PromptSample {
   category: string
   title: string
   text: string
-  /** 自己存的没有配图。 */
+  /** 没有配图的，卡片上直接写这段话。 */
   url?: string
   favorite?: boolean
 }
@@ -205,20 +205,6 @@ export interface CanvasTemplate {
   name: string
   thumbnailUrl?: string
   savedLabel: string
-}
-
-export interface AssistantPlanItem {
-  id: string
-  title: string
-  previewUrl: string
-  status: 'planned' | 'running' | 'done' | 'failed' | 'unconfirmed'
-}
-
-export interface AssistantState {
-  status: 'idle' | 'planning' | 'planned' | 'added' | 'generating' | 'done' | 'failed'
-  question?: string
-  summary?: string
-  items: ReadonlyArray<AssistantPlanItem>
 }
 
 export interface CanvasToolEntry {

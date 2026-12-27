@@ -1640,6 +1640,27 @@ describe('canvas controller, single pages', () => {
     ])
   })
 
+  it('opens one file window however often the upload is pressed, and another once that one is closed', async () => {
+    const { fake, controller } = await open()
+    let close: () => void = () => undefined
+    fake.service.importPictures.mockImplementationOnce(() => new Promise((resolve) => { close = () => resolve(uiErr('CANCELLED', '没有选图片。')) }))
+    const first = controller.assets.upload()
+    await Promise.all([controller.assets.upload(), controller.edit.pick(), controller.image.addReference()])
+    expect(fake.service.importPictures).toHaveBeenCalledTimes(1)
+    close()
+    await first
+    await controller.edit.pick()
+    expect(fake.service.importPictures).toHaveBeenCalledTimes(2)
+  })
+
+  it('can pick again after reading the chosen files broke', async () => {
+    const { fake, controller } = await open()
+    fake.service.importPictures.mockRejectedValueOnce(new Error('broken'))
+    await controller.assets.upload()
+    await controller.assets.upload()
+    expect(fake.service.importPictures).toHaveBeenCalledTimes(2)
+  })
+
   // 拖进来一张空的图，以前说的是“图片太大了”。
   it('says which dropped picture is empty, too large or unreadable, and still takes in the others', async () => {
     const { fake, texts, controller } = await open()
@@ -1908,5 +1929,36 @@ describe('canvas controller, sign-in', () => {
     controller.retry()
     await settleWork()
     expect(controller.getState()).toMatchObject({ problem: undefined, overview: { folderReady: true } })
+  })
+})
+
+describe('canvas prompts', () => {
+  it('puts a prompt from the library on the board as a selected text and never generates', async () => {
+    const { controller, fake, nodes, texts } = await open()
+    controller.open('prompts')
+    await settleWork()
+    expect(fake.service.listPrompts).toHaveBeenCalledTimes(1)
+    await controller.prompts.use('暖橙背景，橙子切片')
+    await settleWork()
+    const { section, arrivedNodeId } = controller.getState()
+    expect(section).toBe('board')
+    expect(nodes()).toMatchObject([{ id: arrivedNodeId, kind: 'text', text: '暖橙背景，橙子切片' }])
+    expect(texts()).toEqual(['已添加到画布，点「生成」才会出图'])
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    // 离开再回来，不再替客户选中它。
+    controller.open('all')
+    controller.open('board')
+    expect(controller.getState().arrivedNodeId).toBeUndefined()
+  })
+
+  it('reads the prompts when the assistant opens, and again when the folder changes', async () => {
+    const { controller, fake } = await open()
+    controller.prompts.toggleAssistant(true)
+    await settleWork()
+    expect(controller.getState()).toMatchObject({ assistantOpen: true, prompts: { prompts: [] } })
+    controller.prompts.toggleAssistant(false)
+    await controller.checkFolder()
+    await settleWork()
+    expect(fake.service.listPrompts).toHaveBeenCalledTimes(2)
   })
 })

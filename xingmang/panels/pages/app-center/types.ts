@@ -50,7 +50,8 @@ export interface AppCenterPageProps {
   /** 作品那一块没接通时不给，整段都不显示。 */
   readonly works?: LoadState<AppCenterWorks>
   onReloadApps(): void
-  onReloadWorks(): void
+  /** 不给就没有「重新读取」：这一块没起来，重读也没用。 */
+  onReloadWorks?(): void
   onOpenApp(appId: AppCenterAppId): void
   /** 打开多 AI 分工。没接通时不给，就没有那张卡片。 */
   onOpenTeamwork?(): void

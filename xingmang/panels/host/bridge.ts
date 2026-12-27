@@ -91,9 +91,15 @@ export type UiDomainApi<TService> = {
  */
 export interface UiDomainApis {}
 
+export interface UiDomainNames {
+  readonly ready: readonly string[]
+  /** 该有、但这次打开没起来的。故意没开放的不在里面。 */
+  readonly failed: readonly string[]
+}
+
 export interface UiDomainAccess {
-  /** 这次打开接好了的领域。 */
-  list(): Promise<UiResult<readonly string[]>>
+  /** 这次打开接好了的，和没起来的领域。 */
+  list(): Promise<UiResult<UiDomainNames>>
   /** 绑在这一次登录上的各领域；没登录传 null。 */
   forSession(sessionRevision: number | null): UiDomainApis
 }

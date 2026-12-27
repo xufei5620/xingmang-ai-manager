@@ -24,8 +24,11 @@ function Plain({ children }: { children: ReactNode }) {
 
 function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccount: boolean }) {
   const steps = installStepsFor(ownAccount)
-  const current = steps.findIndex(({ id }) => id === status.step)
-  const title = status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
+  const stage = status.step === 'cancelling' ? 'runtime' : status.step === 'official-download' ? 'download' : status.step
+  const current = steps.findIndex(({ id }) => id === stage)
+  const title = status.step === 'cancelling' || status.step === 'official-download'
+    ? describeProgress({ ...status, percent: null })
+    : status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
   return (
     <div className="agents-card agents-installing">
       <div className="agents-installing-title"><b>{title}</b>{status.percent !== null && <span className="xm-number">{status.percent}%</span>}</div>
@@ -123,6 +126,7 @@ export function AgentDialog(props: AgentDialogProps) {
   })()
 
   const footer = (() => {
+    if (isBusy(status) && status.step === 'cancelling') return <span className="agents-background">可关闭此窗口</span>
     if (isBusy(status)) return <><span className="agents-background">可关闭此窗口，{status.uninstalling ? '卸载' : status.updating ? '更新' : '安装'}将在后台继续</span>{!status.uncancellable && <Button onClick={() => props.onCancel(tool.id)}>{status.updating ? '取消更新' : '取消安装'}</Button>}</>
     switch (status.kind) {
       case 'checking': return null

@@ -1,4 +1,4 @@
-import { app, dialog, type MessageBoxOptions } from 'electron'
+import { app, dialog, type BrowserWindow, type MessageBoxOptions } from 'electron'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -34,6 +34,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     operations,
     system: {
       scan: (force) => systemService.scanSystem(force),
+      ...(systemService.workbenchInstall ? { cliInstalled: systemService.workbenchInstall.installed } : {}),
       officialProviders: () => systemService.readStoredConfig().officialProviders ?? [],
       ...(systemService.subscribeToolsChanged ? { subscribeToolsChanged: systemService.subscribeToolsChanged } : {}),
       harness: systemService.harnessRuntime,
@@ -68,7 +69,10 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     runtimeLog: environment.runtimeLog,
   })
   let disposed = false
-  const foreground = (): void => setup?.foreground()
+  const foreground = (_event: unknown, window: BrowserWindow): void => {
+    setup?.foreground()
+    if (window === environment.mainWindow()) agents.foreground()
+  }
   app.on('browser-window-focus', foreground)
   // 历史账号的套餐是按密钥的分组扣的：买了、到期了，工具里的密钥要跟着换分组，不然接着扣余额。
   let subscriptions: string | null = null
@@ -87,6 +91,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
 
   return {
     service: agents,
+    quiesce: agents.stopUninstallChecks,
     accountChanged({ userChanged }) {
       setup?.accountChanged()
       agents.accountChanged(userChanged)
@@ -97,7 +102,10 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     },
     online: () => setup?.networkRecovered(),
     activeWork: () => [{ label: toolInstallWorkLabel, count: agents.activeCount(), mayCost: false }],
-    prepareToQuit: () => closeToolInstalls(installs),
+    prepareToQuit() {
+      agents.stopUninstallChecks()
+      return closeToolInstalls(installs)
+    },
     quitAborted: () => installs.reopen(),
     dispose() {
       installs.close()

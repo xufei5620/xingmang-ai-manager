@@ -25,6 +25,8 @@ export interface RegisterUiDomainsOptions extends UiBridgeConnection {
   /** 建好了的服务。总表里有、这里没有的，方法照样登记，一律回「暂时用不了」。 */
   readonly services: Readonly<Record<string, UiDomainServiceInstance | undefined>>
   readonly readAccountLease: () => UiAccountLease | null
+  /** 该建、但没建起来的。这里接不上界面的也由 `onDomainUnavailable` 记进去。 */
+  readonly failedDomainIds: () => readonly string[]
   /** 这个领域没能接上界面：它在主进程那一半也要停掉，不然活照干，客户却没有入口去停。 */
   readonly onDomainUnavailable: (id: string) => void
 }
@@ -114,7 +116,7 @@ export function registerUiDomainHandlers(options: RegisterUiDomainsOptions): () 
 
   registrar.registerTrustedHandler(uiDomainListChannel, (_event, ...args) => {
     if (args.length > 0) throw new UiBridgeValidationError('接口不接受参数')
-    return { ok: true, data: Object.keys(definitions).filter((id) => services[id] !== undefined) }
+    return { ok: true, data: { ready: Object.keys(definitions).filter((id) => services[id] !== undefined), failed: options.failedDomainIds() } }
   })
 
   for (const [id, definition] of Object.entries(definitions)) {

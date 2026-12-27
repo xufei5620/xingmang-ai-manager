@@ -35,6 +35,17 @@ export const accessDomain = defineUiDomain<AccessDomainService>()({
         }
       },
     },
+    changeQuota: {
+      log: 'quiet-success',
+      input(value) {
+        const { entryId, sessionRevision, remainingAmount, unlimited } = requirePlainObject(value, ['entryId', 'sessionRevision', 'remainingAmount', 'unlimited'], 'API Key')
+        const entry = requireEntryId({ entryId })
+        if (typeof sessionRevision !== 'number' || !Number.isSafeInteger(sessionRevision) || sessionRevision < 0) fail('账号版本格式错误')
+        if (unlimited === true && remainingAmount === null) return { ...entry, sessionRevision, remainingAmount, unlimited }
+        if (unlimited !== false || typeof remainingAmount !== 'number' || !Number.isFinite(remainingAmount) || remainingAmount <= 0 || remainingAmount > Number.MAX_SAFE_INTEGER) fail('请填写大于 0 的有效额度')
+        return { ...entry, sessionRevision, remainingAmount, unlimited }
+      },
+    },
     enable: { log: 'normal', input: requireEntryId },
     remove: { log: 'normal', input: requireEntryId },
     copyContent: { log: 'quiet-success', input: requireEntryId },

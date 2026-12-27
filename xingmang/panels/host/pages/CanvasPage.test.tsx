@@ -6,7 +6,7 @@ import { createInitialHostState } from '../host-state'
 import { canvasPage } from './CanvasPage'
 
 function render(change: Partial<ReturnType<typeof createInitialHostState>>, readyDomains: readonly string[] = ['canvas', 'storage']): string {
-  const bridge = { domains: { list: async () => ({ ok: true, data: ['canvas'] }), forSession: vi.fn(() => ({ canvas: {}, storage: {} }) as unknown as UiDomainApis) } } as unknown as XingmangUiBridgeApi
+  const bridge = { domains: { list: async () => ({ ok: true, data: { ready: ['canvas'], failed: [] } }), forSession: vi.fn(() => ({ canvas: {}, storage: {} }) as unknown as UiDomainApis) } } as unknown as XingmangUiBridgeApi
   return renderToStaticMarkup(
     <HostApp bridge={bridge} pages={[canvasPage]} initialState={{ ...createInitialHostState(), ...change }} initialReadyDomains={readyDomains} initialPageId="canvas" />,
   )
