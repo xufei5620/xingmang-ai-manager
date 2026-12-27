@@ -206,48 +206,47 @@ describe('work package', () => {
       'titles without a name': repeated('', '<title>'),
     }
 
-    // 不写死毫秒，慢的电脑上也量得准：内容翻倍，时间不许超过三倍。每样取几次里最快的，别的程序抢一下不算。
-    function expectSteady(what: string, small: () => void, large: () => void): void {
+    // 不只看毫秒，慢的电脑上也量得准。内容放大 16 倍：只往前走一遍的约 16 倍，从头找的约 256 倍，拿 96 分开。
+    // 不能只放大一倍去比三倍：机器忙的时候大的那份慢得更多，好好的也会过三倍。小的不到一毫秒，抖一下倍数就很大，
+    // 所以再让出四分之一秒；写坏了的规则在大的那份上都要一秒以上。
+    function expectSteady(what: string, prepare: (size: number) => () => void, small: number): void {
+      const runs = [prepare(small), prepare(small * 16)]
       const best = [Infinity, Infinity]
-      for (let round = 0; round < 3 || (round < 8 && best[1] > best[0] * 3); round += 1) {
-        for (const [index, run] of [small, large].entries()) {
+      for (let round = 0; round < 3; round += 1) {
+        for (const [index, run] of runs.entries()) {
           const started = performance.now()
           run()
           best[index] = Math.min(best[index], performance.now() - started)
         }
       }
-      expect(best[1] / best[0], `${what}: ${best.map((ms) => ms.toFixed(2)).join(' -> ')} ms`).toBeLessThan(3)
+      expect(best[1], `${what}: ${best.map((ms) => ms.toFixed(2)).join(' -> ')} ms`).toBeLessThan(best[0] * 96 + 250)
     }
 
     const kilobyte = 1024
-    const megabyte = 1024 * kilobyte
 
     it.each(Object.entries(worst))('takes time in proportion to its size: %s', (_what, make) => {
       const look = (size: number) => {
         const work = page(make(size))
         return () => { expect(usesOnlineContent(work)).toBe(false) }
       }
-      // 从小的量起，写坏了的规则在小的上就红，不用等大的跑完。
-      for (const size of [128 * kilobyte, 512 * kilobyte, 10 * megabyte]) expectSteady(`${size / kilobyte} KB doubled`, look(size), look(size * 2))
-      const spread = (total: number) => {
+      // 从小的量起，写坏了的规则在小的上就红，不用等大的跑完。再大的只看前面 1 MB，上面那条看过了。
+      for (const size of [16 * kilobyte, 64 * kilobyte]) expectSteady(`from ${size / kilobyte} KB`, look, size)
+      expectSteady('300 files', (total) => {
         const bytes = make(Math.floor(total / 300))
         const files = new Map(Array.from({ length: 300 }, (_item, index) => [`${index}.${['html', 'css', 'js'][index % 3]}`, bytes] as const))
         return () => { expect(usesOnlineContent({ entry: '0.html', files })).toBe(false) }
-      }
-      for (const total of [megabyte, 10 * megabyte]) expectSteady(`300 files, ${total / megabyte} MB doubled`, spread(total), spread(total * 2))
-      const name = (size: number) => {
+      }, 256 * kilobyte)
+      expectSteady('the name', (size) => {
         const work = page(make(size))
         return () => { for (let time = 0; time < 5; time += 1) readPageTitle(work, '作品') }
-      }
-      expectSteady('the name', name(32 * kilobyte), name(64 * kilobyte))
+      }, 4 * kilobyte)
     })
 
     it('takes time in proportion to its size: an old page that never says which encoding', () => {
-      const old = (size: number) => {
+      expectSteady('spaces after charset', (size) => {
         const work = page(Buffer.concat([repeated('', '<meta ')(240), spaces('charset=')(size), gbkTitle]))
         return () => { for (let time = 0; time < 20; time += 1) readPageTitle(work, '作品') }
-      }
-      expectSteady('spaces after charset', old(1_800), old(3_600))
+      }, 225)
     })
   })
 
