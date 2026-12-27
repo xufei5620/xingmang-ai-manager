@@ -305,7 +305,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     aborts.set(id, new AbortController())
     // 更新、重新安装时原来那份还能用，退出软件也不算「没装完」。
     if (deps.installs && task === 'install' && detectedStatus(id, facts).kind !== 'installed') {
-      const run = deps.installs.start(id, 'agents', () => { void cancelOwnInstall(id) })
+      const run = deps.installs.start(id, 'agents', () => cancelOwnInstall(id))
       run.report({ cancellable })
       sharedRuns.set(id, run)
     }
@@ -639,19 +639,19 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  async function cancelOwnInstall(toolId: AgentToolId): Promise<UiResult<AgentsAccepted, AgentsErrorCode>> {
+  async function cancelOwnInstall(toolId: AgentToolId): Promise<InstallCancellationOutcome> {
     const task = tasks.get(toolId)
-    if (!task || task.kind === 'failed') return accepted
+    const stopped = { cancelled: true, reason: null }
+    if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]
-    if (!task.cancellable) return refused('NOT_CANCELLABLE', '安装即将完成，无法取消。')
+    if (!task.cancellable) return { cancelled: false, reason: null }
     if (target.kind === 'deepseek') {
       aborts.get(toolId)?.abort()
-      return accepted
+      return stopped
     }
-    const outcome = await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
+    return await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
       : target.kind === 'external' ? deps.operations.run('external-clients:cancel-install', [target.tool], silent)
         : deps.operations.run('desktop:cancel-install-codex', [], silent)) as InstallCancellationOutcome
-    return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
   }
 
   const unsubscribeInstalls = deps.installs?.subscribe((id) => {
@@ -716,8 +716,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return accepted
     },
     async cancelInstall({ toolId }) {
-      if (deps.installs?.current(toolId)?.page !== 'home') return cancelOwnInstall(toolId)
-      return deps.installs.cancel(toolId) ? accepted : refused('NOT_CANCELLABLE', '安装即将完成，无法取消。')
+      const outcome = await (homeProgress(toolId) && deps.installs ? deps.installs.cancel(toolId) : cancelOwnInstall(toolId))
+      return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
     },
     async update({ toolId }) {
       if (isBusy(toolId)) return accepted

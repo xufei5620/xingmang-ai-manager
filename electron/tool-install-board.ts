@@ -7,6 +7,7 @@
  */
 import path from 'node:path'
 import { isRecord } from './input-guards'
+import type { InstallCancellationOutcome } from './install-cancellation'
 import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
 import { AGENT_TOOL_IDS, type AgentInstallStep, type AgentToolId } from './ui-bridge/core/agents-contract'
 
@@ -35,12 +36,15 @@ export interface ToolInstallRun {
   finish(): void
 }
 
+/** 停没停下来照实说；停不下来时带着能给客户看的原因。 */
+export type ToolInstallCancel = () => InstallCancellationOutcome | Promise<InstallCancellationOutcome>
+
 export interface ToolInstallBoard {
   current(id: AgentToolId): ToolInstallEntry | null
   /** `cancel` 给另一页用：客户在那边点了取消。 */
-  start(id: AgentToolId, page: ToolInstallPage, cancel: () => void): ToolInstallRun
-  /** 没在装、或者停不下来时回 false。 */
-  cancel(id: AgentToolId): boolean
+  start(id: AgentToolId, page: ToolInstallPage, cancel: ToolInstallCancel): ToolInstallRun
+  /** 没在装、或者说好了停不下来的，不去问那一页，原因是 null。 */
+  cancel(id: AgentToolId): Promise<InstallCancellationOutcome>
   /** 上次退出软件时还没装完，这次也还没再装过。 */
   interrupted(id: AgentToolId): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
@@ -74,7 +78,7 @@ function readUnfinished(filePath: string): AgentToolId[] {
 
 export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolInstallBoard {
   if (!path.isAbsolute(options.filePath)) throw new Error('工具安装记录必须使用绝对路径。')
-  const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: () => void }>()
+  const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: ToolInstallCancel }>()
   const leftovers = new Set(readUnfinished(options.filePath))
   const listeners = new Set<(id: AgentToolId) => void>()
   const missed = new Set<AgentToolId>()
@@ -132,11 +136,9 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
         },
       }
     },
-    cancel(id) {
+    async cancel(id) {
       const held = running.get(id)
-      if (!held?.entry.cancellable) return false
-      held.cancel()
-      return true
+      return held?.entry.cancellable ? held.cancel() : { cancelled: false, reason: null }
     },
     interrupted: (id) => leftovers.has(id) && !running.has(id),
     forget(id) {
