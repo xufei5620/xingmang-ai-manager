@@ -132,7 +132,7 @@ const teamwork = {
     calls.push(['teamwork', input.text])
     return ok({ teamworkId: 'team-new', conversationId: input.conversationId })
   },
-  getSnapshot: () => new Promise(() => undefined),
+  getByConversation: () => new Promise(() => undefined),
   subscribe: () => () => undefined,
 }
 const taskRollback = { subscribe: () => () => undefined }
