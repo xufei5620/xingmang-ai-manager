@@ -19,6 +19,7 @@ import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } f
 
 const label = '未发送的文字'
 const asidePrefix = 'after-'
+const noWords = '{"version":1,"draft":null}\n'
 const maximumTextLength = 200_000
 const maximumDrafts = 500
 const maximumExtras = 64
@@ -222,6 +223,12 @@ async function store(file: string, content: string | null): Promise<void> {
 /** True once the file says this, and nothing beside it says otherwise. */
 async function put(slot: Slot, content: string | null): Promise<boolean> {
   try {
+    if (content === null && slot.aside) {
+      // Without the file, the words that were put down beside it would count again.
+      if (slot.written !== noWords && await store(slot.file, noWords).then(() => true, () => false)) slot.written = noWords
+      await store(asideOf(slot.file), null)
+      slot.aside = undefined
+    }
     if (content !== slot.written) await store(slot.file, content)
     slot.written = content
     if (slot.aside !== undefined) await store(asideOf(slot.file), null)
@@ -262,7 +269,9 @@ async function fill(slot: Slot, limit: number): Promise<void> {
     return
   }
   slot.entry = unpack(parseFile(content)?.draft)
-  slot.written = slot.entry ? content : undefined
+  slot.written = slot.entry || content === noWords ? content : undefined
+  // It speaks of something the file no longer says. Left there, it would count again once the same words are typed again.
+  if (beside) slot.aside = contentOf(slot)
 }
 
 export function createNativeChatDrafts(root: string): NativeChatDrafts {

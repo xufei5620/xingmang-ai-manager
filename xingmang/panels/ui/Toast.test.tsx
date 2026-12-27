@@ -29,6 +29,7 @@ describe('Toast', () => {
     expect(next).toEqual({ shown: first, waiting: [second] })
     const last = { key: 5, text: '已保存' }
     expect(receiveToast(next, last)).toEqual({ shown: first, waiting: [second, last] })
+    expect(receiveToast(next, { key: 6, text: '没有存上' })).toBe(next)
     expect(dismissToast(dismissToast(next))).toEqual(emptyToastLine)
   })
 

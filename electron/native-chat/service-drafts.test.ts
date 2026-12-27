@@ -233,6 +233,39 @@ describe('the files with unsent words', () => {
       writeFileSync(held, '{"version":1,"draft":{"conversationId":"talk-1","text":"后来写的"}}')
       expect(await restart()).toEqual([{ conversationId: 'talk-1', text: '后来写的' }])
     })
+
+    it('are the ones typed last, although they are the same as those that were sent before', async () => {
+      const { drafts, held, release } = await holdFile()
+      const again = { conversationId: 'talk-1', text: '发出去的一句' }
+      await drafts.save(owner, { ...again, text: '' })
+      release()
+      writeFileSync(held, '{"version":1,"draft":{"conversationId":"talk-1","text":"后来写的"}}')
+      const next = createNativeChatDrafts(root)
+      await next.read(owner)
+      await next.flush()
+      expect(readdirSync(folderOf(owner))).toEqual(['talk-talk-1.json'])
+      expect(await next.save(owner, again)).toEqual({ kept: true })
+      expect(await restart()).toEqual([again])
+    })
+
+    it('do not come back from the second file once the first one is gone', async () => {
+      const { drafts, held, release } = await holdFile()
+      await drafts.save(owner, sent)
+      release()
+      const remove = vi.mocked(safeLocalData.removeSafeDataFile)
+      const real = remove.getMockImplementation()!
+      remove.mockImplementation(async (...input) => {
+        if (input[0] !== held) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        return real(...input)
+      })
+      await drafts.save(owner, { conversationId: 'talk-1', text: '' })
+      expect(await restart()).toEqual([])
+      remove.mockImplementation(real)
+      const next = createNativeChatDrafts(root)
+      await next.read(owner)
+      await next.flush()
+      expect(readdirSync(folderOf(owner))).toEqual([])
+    })
   })
 
   it('are said not to be kept when there is no room, and never keep half of a text', async () => {
