@@ -83,6 +83,8 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   let revision = opened?.revision ?? 0
   /** 盘上那份应该是什么样：上次读到、或者上次存成的。 */
   let lastStored = opened?.document
+  /** 交出去了、没等到说存成了的那一份：可能已经写进去了，只是回话没收到。 */
+  let unanswered: CanvasBoardDocument | undefined
   let dirty = false
   let writing = false
   let failure: string | undefined
@@ -122,6 +124,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   function startFrom(created: CanvasProjectSnapshot): void {
     revision = created.revision
     lastStored = created.document
+    unanswered = undefined
   }
 
   /** `turnsFrom` 是换编号以前那一张：没查清的生成跟着走，再做之前才认得出来、先问客户。 */
@@ -146,6 +149,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     if (saved.ok) {
       revision = saved.data.revision
       lastStored = document
+      unanswered = undefined
       failure = undefined
       // 没有要改的也说一声：外面数着还有几个没存上的。
       set({ saveProblem: undefined })
@@ -157,6 +161,9 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       set({ projectId: undefined })
       return writeOnce(true, projectId)
     }
+    if (saved.error.code !== 'CHANGED_ELSEWHERE') unanswered = document
+    // 盘上其实就是上次交出去的那一份：接着存，不算两份，也不用多出一张。
+    else if (!again && await compare(projectId) === 'same') return writeOnce(true)
     return noteFailure(saved.error)
   }
 
@@ -167,7 +174,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   async function compare(projectId: string): Promise<'same' | 'other' | 'missing' | 'unreadable'> {
     const read = await ask(() => options.api().openProject({ projectId }))
     if (!read.ok) return read.error.code === 'NOT_FOUND' ? 'missing' : 'unreadable'
-    if (!isSameDocument(read.data.document, lastStored)) return 'other'
+    if (!isSameDocument(read.data.document, lastStored) && !isSameDocument(read.data.document, unanswered)) return 'other'
     // 只改过名字、删了又拿回来的，内容没变，接着它的次数往下存。
     revision = read.data.revision
     return 'same'

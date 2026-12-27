@@ -371,7 +371,7 @@ describe('canvas controller, an older copy of the same board in the folder that 
     await settleWork()
     expect(controller.getState().projects.map(({ name }) => name)).toEqual(['海报'])
     expect(fake.projects.get(projectId)).toEqual(backup)
-    expect(toasts.at(-1)).toMatchObject({ text: '画布已删除', actionLabel: '撤销' })
+    expect(toasts.at(-1)).toMatchObject({ text: '刚才画的已删除，文件夹里原来的「海报」还在', actionLabel: '撤销' })
     toasts.at(-1)!.onAction!()
     await settleWork()
     expect(controller.getState().projects.map(({ name, nodeCount }) => [name, nodeCount])).toEqual([['海报', 1], ['海报（刚才画的）', 4]])
@@ -398,6 +398,16 @@ describe('canvas controller, an older copy of the same board in the folder that 
     expect(controller.getState().section).toBe('board')
     expect(nodes().map(({ id }) => id)).toEqual(['a', 'b', 'c', 'd'])
     expect(controller.countUnsaved()).toBe(0)
+  })
+
+  it('points at the words next to the title when something else needs it stored first', async () => {
+    const { fake, controller, texts, nodes } = await openConflict()
+    await controller.board.generate(draw)
+    await controller.board.saveTemplate()
+    expect(texts()).toEqual(['文件夹里有另一份，先点标题旁边的“点此另存这份”，再生成。', '文件夹里有另一份，先点标题旁边的“点此另存这份”，再保存为模板。'])
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    expect(fake.service.saveTemplate).not.toHaveBeenCalled()
+    expect(nodes()).toHaveLength(4)
   })
 
   it('gives every one of them a name of its own', async () => {
@@ -460,6 +470,40 @@ describe('canvas controller, an older copy of the same board in the folder that 
     // 其实还在做的，做好了照样收。
     fake.emit({ type: 'turn-changed', sessionRevision: 1, turn: { turnId, place: 'board', projectId, createdAt: '2026-12-26T02:00:00.000Z', prompt: '', modelId: 'gpt-image-2', modelName: 'GPT Image 2', referenceAssetIds: [], outputs: [{ outputId: nodes()[0].operationId!, status: 'done', assetId: 'late' }] } })
     expect(nodes()).toEqual([expect.objectContaining({ state: undefined, assetId: 'late' })])
+  })
+})
+
+describe('canvas controller, an answer that got lost on the way', () => {
+  it.each([['came back as nothing', async () => { throw new Error('窗口正在关') }], ['came back as a failure', async () => uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。')]])('goes on storing the same board when the file was written but the answer %s', async (_name, answer) => {
+    const { fake, controller, texts } = await open()
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    const add = async (id: string) => {
+      controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', id, { x: 0, y: 0 })], []) }))
+      await settleWork()
+    }
+    const save = fake.service.saveProject.getMockImplementation()!
+    fake.service.saveProject.mockImplementationOnce(async (input) => {
+      await save(input)
+      return answer()
+    })
+    await add('a')
+    expect(controller.getState().board!.saveProblem).toBe('failed')
+    await add('b')
+    expect(controller.getState()).toMatchObject({ unsaved: [], board: { projectId, saveProblem: undefined } })
+    expect([...fake.projects.values()].map(({ name, document }) => [name, document.nodes.length])).toEqual([['海报', 2]])
+    expect(texts()).toEqual([])
+  })
+
+  it('says why a board that cannot be stored does not become a template', async () => {
+    const { fake, controller, texts } = await open()
+    controller.board.open(fake.addProject('海报'))
+    await settleWork()
+    fake.service.saveProject.mockImplementation(async () => uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。'))
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'a', { x: 0, y: 0 })], []) }))
+    await controller.board.saveTemplate()
+    expect(texts()).toEqual(['没有存上，请看看硬盘空间，再试一次。'])
   })
 })
 
