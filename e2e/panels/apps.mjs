@@ -138,6 +138,8 @@ export default function register({ check, open }) {
     // 打的字是给搜索框的。
     await page.keyboard.type('记账')
     assert.equal(await page.getByRole('combobox').inputValue(), '记账')
+    // 让开之前先等画面垫好。没等到让开就关掉搜索框的话，作品一直没动过，后面也就没有“回来”这一下。
+    await lastPlace(false)
     await page.keyboard.press('Escape')
     await lastPlace(true)
     await press('back')

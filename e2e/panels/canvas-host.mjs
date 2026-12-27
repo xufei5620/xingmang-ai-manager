@@ -35,6 +35,10 @@ function installFakeBridge() {
   const find = (projectId) => disk.projects.find((project) => project.projectId === projectId && project.place === disk.place)
   const missing = () => fail('NOT_FOUND', '没有找到这个画布，可能已经删掉了。')
   let unsavedBoardCount = 0
+  let failDrafts = () => undefined
+  const draftsUnreadable = new Promise((resolve) => { failDrafts = () => resolve(fail('READ_FAILED', '没有读到')) })
+  /** `draftsHeld` 时一直不回，等用例叫 failDrafts，好让那句“读不出来”在想要的时候才出现。 */
+  const readDrafts = async () => disk.draftsHeld ? draftsUnreadable : ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] })
   window.xingmangUi = {
     account: {
       getSession: async () => ok(session()),
@@ -55,7 +59,7 @@ function installFakeBridge() {
       }),
       subscribe: listen('account'),
     },
-    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }), listConversations: async () => ok({ items: [], nextCursor: null }), subscribe: quiet },
+    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), listDrafts: record('listDrafts', readDrafts), saveDraft: async () => ok({ kept: true }), listConversations: async () => ok({ items: [], nextCursor: null }), subscribe: quiet },
     window: {
       getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }),
       reportReady: async () => ok({ recorded: true }),
@@ -117,7 +121,7 @@ function installFakeBridge() {
     },
   }
   const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
-  window.fakeHost = { calls, change, setFolder, expire }
+  window.fakeHost = { calls, change, setFolder, expire, failDrafts }
 }
 
 export default function register({ check, open }) {
@@ -351,6 +355,23 @@ export default function register({ check, open }) {
         assert.ok(x + length <= width, 'the message runs out of the window')
       }
     }
+  })
+
+  check('an undo stays until it is used, and the message that came meanwhile follows', async (page) => {
+    await openHost(page, { draftsHeld: true, full: true })
+    await openCanvas(page)
+    await draw(page, '删错了')
+    await page.getByRole('button', { name: /^更多操作/ }).click()
+    await page.getByRole('menuitem', { name: '删除' }).click()
+    const toast = page.locator('.xm-toast')
+    const undo = toast.getByRole('button', { name: '撤销' })
+    await undo.hover()
+    await page.evaluate(() => window.fakeHost.failDrafts())
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'listDrafts').length >= 2)
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await undo.click()
+    await toast.getByText('上次没发出去的文字暂时读不出来').waitFor()
+    await words(page).getByText('删错了').waitFor()
   })
 
   check('a folder that disappears while drawing keeps the board, and it is saved into the next folder', async (page) => {

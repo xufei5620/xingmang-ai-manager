@@ -16,12 +16,31 @@ export function shortenQuotedNames(text: string): string {
   })
 }
 
+interface KeyedToast extends ToastMessage { key: number }
+
+export interface ToastLine {
+  shown?: KeyedToast
+  waiting?: KeyedToast
+}
+
+/** 正显示的那条带按钮时，后来的普通提示等它收走再出来，不然客户还没点到“撤销”就没了。 */
+export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
+  return line.shown?.actionLabel && !message.actionLabel ? { ...line, waiting: message } : { ...line, shown: message }
+}
+
+export function dismissToast(line: ToastLine): ToastLine {
+  return { shown: line.waiting }
+}
+
 export function useToast() {
-  const [toast, setToast] = useState<ToastMessage & { key: number }>()
+  const [line, setLine] = useState<ToastLine>({})
   const nextKey = useRef(0)
-  const show = useCallback((message: ToastMessage) => setToast({ ...message, key: nextKey.current += 1 }), [])
-  const dismiss = useCallback(() => setToast(undefined), [])
-  return { toast, show, dismiss }
+  const show = useCallback((message: ToastMessage) => {
+    const key = nextKey.current += 1
+    setLine((current) => receiveToast(current, { ...message, key }))
+  }, [])
+  const dismiss = useCallback(() => setLine(dismissToast), [])
+  return { toast: line.shown, show, dismiss }
 }
 
 /** 鼠标或键盘停在上面时不收走，来得及点“撤销”。 */
