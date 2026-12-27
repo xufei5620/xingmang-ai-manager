@@ -350,6 +350,8 @@ pub struct Observation {
     pub control_in_dialog: bool,
     /// 光标停着的那个也一样。
     pub focused_in_dialog: bool,
+    /// 要点的是窗口标题栏上系统自己的那个关闭按钮。单子、卡片上自己画的“×”不算。
+    pub control_in_title_bar: bool,
     /// 弹窗里的字没读全：控件太多、有一块对方软件不回话、字太多。
     pub dialog_unread: bool,
 }

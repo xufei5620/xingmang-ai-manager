@@ -25,6 +25,8 @@ interface DialogFacts {
   readonly dialogUnread: boolean
   /** 要按的那个就在这个弹窗里，见 `AgentObservation`。 */
   readonly inDialog: boolean
+  /** 要按的是窗口标题栏上系统自己的那个关闭按钮，见 `AgentObservation`。 */
+  readonly inTitleBar: boolean
 }
 
 export type RiskyAction =
@@ -57,7 +59,7 @@ const doubleClickRoles: ControlRoles = new Set(['edit', 'document', 'cell'])
 const plain: ActionRisk = { level: 'plain' }
 const unrecognized: ActionRisk = { level: 'confirm', kind: 'unrecognized' }
 const passwordBox: ActionRisk = { level: 'hand-over', reason: 'password' }
-const noDialog: DialogFacts = { dialogText: null, dialogUnread: false, inDialog: false }
+const noDialog: DialogFacts = { dialogText: null, dialogUnread: false, inDialog: false, inTitleBar: false }
 
 function riskOf(word: RiskWord): ActionRisk {
   return word === 'payment' ? { level: 'hand-over', reason: 'payment' } : { level: 'confirm', kind: word }
@@ -81,7 +83,7 @@ function classifyPress(control: AgentControl | null, dialog: DialogFacts): Actio
   return risk.level === 'plain' && opaqueRoles.has(role) ? unrecognized : risk
 }
 
-function classifyNamed(control: AgentControl, { dialogText, inDialog }: DialogFacts): ActionRisk {
+function classifyNamed(control: AgentControl, { dialogText, inDialog, inTitleBar }: DialogFacts): ActionRisk {
   const { role } = control
   const name = compactScreenText(control.name)
   if (!name) return namelessRoles.has(role) ? plain : unrecognized
@@ -92,7 +94,7 @@ function classifyNamed(control: AgentControl, { dialogText, inDialog }: DialogFa
   const stands = own !== null && tellsHowItStands(control)
   if (own === 'payment' || (own === 'delete' && !stands)) return riskOf(own)
   const asked = gravestDialogRisk(dialogText)
-  const retreat = readRetreat(control.name, dialogText, asked, inDialog)
+  const retreat = readRetreat(control.name, dialogText, asked, inDialog, inTitleBar)
   if (retreat) return retreatRisks[retreat]
   // “确定”本身说明不了什么，要看弹窗里问的是什么：问的是删除，这个“确定”就是删除。
   // 别的不认得的名字也一样，只要不是退一步的那几个，就当它是同意。
@@ -145,7 +147,8 @@ function classifyAround(around: AgentControl, control: AgentControl | null, dial
 function classifyBoth(action: Omit<Extract<RiskyAction, { readonly type: 'click' }>, 'type' | 'count'>): { readonly risk: ActionRisk, readonly pressed: AgentControl | null } {
   const { control, around, aroundUnread } = action
   const own = classifyPress(control, action)
-  const outer = around ? classifyAround(around, control, action) : plain
+  // 在标题栏上的只是要点的那一个。
+  const outer = around ? classifyAround(around, control, { ...action, inTitleBar: false }) : plain
   // 图标叫什么客户看不见。两样一样重，说外面那个的名字。
   const isPicture = control?.role === 'image' && own.level !== 'plain' && weigh(outer) === weigh(own)
   if (weigh(outer) > weigh(own) || isPicture) return { risk: outer, pressed: around }

@@ -13,6 +13,8 @@ pub struct Element<Node> {
     pub value: Option<String>,
     /// 装字的框，里面写着什么却问不出来，见 `roles::is_unreadable`。
     pub unreadable: bool,
+    /// 窗口标题栏上系统自己的那个关闭按钮，见 `roles::is_system_close`。
+    pub title_bar: bool,
     pub enabled: bool,
     pub focused: bool,
     /// 看不见的给 `None`。

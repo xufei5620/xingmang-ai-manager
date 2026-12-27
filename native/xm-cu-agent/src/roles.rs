@@ -82,10 +82,10 @@ pub fn is_unreadable(control_type: i32, role: Role, value: Option<&str>) -> bool
 /// 系统的标题栏。
 const TITLE_BAR: i32 = 50_037;
 
-/// 窗口右上角系统自己的那个关闭按钮，名字报的也是“关闭”。它关的是窗口，不是哪张单子，所以照它画的样子叫“×”。
-/// `around` 是装着它的那一个的种类，真的叫这个名字才去问；问不到的照原来的名字。
-pub fn shown_name(role: Role, name: String, around: impl FnOnce() -> Option<i32>) -> String {
-    if role == Role::Button && is_named_close(&name) && around() == Some(TITLE_BAR) { "×".into() } else { name }
+/// 是不是窗口右上角系统自己的那个关闭按钮，名字报的也是“关闭”。单子、卡片上自己画的“×”不算。
+/// `around` 是装着它的那一个的种类，真的叫这个名字才去问；问不到的不算。
+pub fn is_system_close(role: Role, name: &str, around: impl FnOnce() -> Option<i32>) -> bool {
+    role == Role::Button && is_named_close(name) && around() == Some(TITLE_BAR)
 }
 
 #[cfg(test)]
@@ -136,20 +136,19 @@ mod tests {
     }
 
     #[test]
-    fn calls_the_close_button_of_the_system_what_it_looks_like() {
-        let name = |role, name: &str, parent: Option<i32>| shown_name(role, name.into(), || parent);
+    fn knows_the_close_button_of_the_system() {
         for close in ["关闭", "關閉", "Close", "关闭(&C)"] {
-            assert_eq!(name(Role::Button, close, Some(50_037)), "×", "{close}");
-            // On anything else, or on nobody knows what, it is the word.
+            assert!(is_system_close(Role::Button, close, || Some(50_037)), "{close}");
+            // On anything else, or on nobody knows what, it is a button like any other.
             for parent in [Some(50_032), Some(50_021), Some(50_033), Some(50_000), None] {
-                assert_eq!(name(Role::Button, close, parent), close, "{close} {parent:?}");
+                assert!(!is_system_close(Role::Button, close, || parent), "{close} {parent:?}");
             }
             for role in [Role::Text, Role::Custom, Role::Link, Role::MenuItem, Role::Container] {
-                assert_eq!(name(role, close, Some(50_037)), close, "{close} {role:?}");
+                assert!(!is_system_close(role, close, || Some(50_037)), "{close} {role:?}");
             }
         }
-        for other in ["最小化", "取消", "关闭订单", "帮助", ""] {
-            assert_eq!(shown_name(Role::Button, other.into(), || panic!("asked what {other} is in")), other);
+        for other in ["最小化", "取消", "关闭订单", "×", "帮助", ""] {
+            assert!(!is_system_close(Role::Button, other, || panic!("asked what {other} is in")), "{other}");
         }
     }
 

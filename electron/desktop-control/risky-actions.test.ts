@@ -5,14 +5,14 @@ import type { AgentControlRole } from './protocol'
 import { classifyActionRisk, describeConfirmation, pickPressed, tellsPaymentStatus, type ActionRisk } from './risky-actions'
 
 /** Whatever is pressed is in the dialog, and that was read in full, unless said otherwise. */
-interface DialogChange { readonly inDialog?: boolean, readonly dialogUnread?: boolean }
+interface DialogChange { readonly inDialog?: boolean, readonly dialogUnread?: boolean, readonly inTitleBar?: boolean }
 
 function click(name: string, role: AgentControlRole = 'button', dialogText: string | null = null, count: 1 | 2 = 1, change: DialogChange = {}): ActionRisk {
-  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, aroundUnread: false, dialogText, dialogUnread: false, inDialog: dialogText !== null, count, ...change })
+  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, aroundUnread: false, dialogText, dialogUnread: false, inDialog: dialogText !== null, inTitleBar: false, count, ...change })
 }
 
 function press(effect: DesktopKeyEffect, role: AgentControlRole | null, dialogText: string | null = null, name = '', change: DialogChange = {}): ActionRisk {
-  return classifyActionRisk({ type: 'key', effect, focused: role ? control({ role, name }) : null, dialogText, dialogUnread: false, inDialog: dialogText !== null, ...change })
+  return classifyActionRisk({ type: 'key', effect, focused: role ? control({ role, name }) : null, dialogText, dialogUnread: false, inDialog: dialogText !== null, inTitleBar: false, ...change })
 }
 
 const plain = { level: 'plain' }
@@ -34,7 +34,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   it('presses ordinary buttons without asking', () => {
-    for (const name of ['保存', '新增', '新增客户', '返回', '查询', '查詢', '×', 'Save', 'Search']) expect(click(name), name).toEqual(plain)
+    for (const name of ['保存', '新增', '新增客户', '返回', '查询', '查詢', 'Save', 'Search']) expect(click(name), name).toEqual(plain)
     for (const name of ['是否含税', '友好价', '记住选择']) expect(click(name, 'check-box'), name).toEqual(plain)
   })
 
@@ -72,9 +72,29 @@ describe('classifyActionRisk for clicks', () => {
       }
     }
     for (const [name, dialogText] of [['返回', '要返回首页吗'], ['Back', 'Go back to the first page?'], ['稍后', '稍后自动重启'], ['以后再说', '以后不再提醒'], ['Later', 'Restarts later']] as const) expect(click(name, 'button', dialogText), dialogText).toEqual(unsure)
-    for (const name of ['×', '✕']) {
-      for (const [dialogText, inDialog] of [[null, false], ['换个颜色', false], ['换个颜色', true], ['确定要删除这 3 条记录吗？', true]] as const) expect(click(name, 'button', dialogText, 1, { inDialog }), `${name} ${dialogText}`).toEqual(plain)
+  })
+
+  it('asks about × except on a dialog and on the title bar of a window', () => {
+    for (const name of ['×', '✕', '✖', 'x', 'X']) {
+      for (const role of ['button', 'link', 'text', 'image'] as const) {
+        // On a line of a list, on a card, on a page of the program, on the window behind the dialog.
+        for (const dialogText of [null, '', '换个颜色']) {
+          expect(click(name, role, dialogText, 1, { inDialog: false }), `${role} ${name} ${dialogText}`).toEqual(unsure)
+          expect(press('press', role, dialogText, name, { inDialog: false }), `space on ${role} ${name} ${dialogText}`).toEqual(unsure)
+        }
+        for (const dialogText of ['换个颜色', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？']) {
+          expect(click(name, role, dialogText), `${role} ${name} ${dialogText}`).toEqual(plain)
+          expect(press('press', role, dialogText, name), `space on ${role} ${name} ${dialogText}`).toEqual(plain)
+        }
+        expect(click(name, role, '还没有保存'), `${role} ${name}`).toEqual(deletes)
+      }
+      for (const dialogText of [null, '换个颜色', '确定要删除这 3 条记录吗？']) expect(click(name, 'button', dialogText, 1, { inDialog: false, inTitleBar: true }), `${name} ${dialogText}`).toEqual(plain)
+      expect(click(name, 'button', '还没有保存', 1, { inDialog: false, inTitleBar: true }), name).toEqual(deletes)
+      expect(click(name, 'button', '换个颜色', 1, { inDialog: false, inTitleBar: true, dialogUnread: true }), name).toEqual(unsure)
     }
+    // It is only that one button that is on the title bar, and only × that is so well known.
+    expect(click('关闭', 'button', null, 1, { inTitleBar: true })).toEqual(unsure)
+    expect(on('', '×', { outer: 'button', role: 'image' })).toEqual([unsure, '×'])
   })
 
   it('asks about a button that needs no nod elsewhere when the dialog asks something or speaks of what the button does', () => {
@@ -158,7 +178,7 @@ describe('classifyActionRisk for clicks', () => {
     }
     // Words on a button of it, and the button around them.
     const onButton = (name: string, around: string) => {
-      const action = { type: 'click', count: 1, control: control({ role: 'text', name }), around: control({ name: around }), aroundUnread: false, dialogText: '换个颜色', dialogUnread: true, inDialog: true } as const
+      const action = { type: 'click', count: 1, control: control({ role: 'text', name }), around: control({ name: around }), aroundUnread: false, dialogText: '换个颜色', dialogUnread: true, inDialog: true, inTitleBar: false } as const
       return [classifyActionRisk(action), pickPressed(action)?.name]
     }
     expect(onButton('刷新', '刷新')).toEqual([unsure, '刷新'])
@@ -220,7 +240,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   it('asks when it cannot tell what is there', () => {
-    expect(classifyActionRisk({ type: 'click', control: null, around: null, aroundUnread: false, dialogText: null, dialogUnread: false, inDialog: false, count: 1 })).toEqual(unsure)
+    expect(classifyActionRisk({ type: 'click', control: null, around: null, aroundUnread: false, dialogText: null, dialogUnread: false, inDialog: false, inTitleBar: false, count: 1 })).toEqual(unsure)
     expect(click('', 'button')).toEqual(unsure)
     expect(click('\u200b ', 'link')).toEqual(unsure)
     // A drawn surface says nothing about what is painted on that spot, however harmless it calls itself.
@@ -248,7 +268,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   function on(name: string, around: string, change: { readonly role?: AgentControlRole, readonly outer?: AgentControlRole, readonly dialogText?: string, readonly inDialog?: boolean, readonly count?: 1 | 2 } = {}): [ActionRisk, string | undefined] {
-    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), aroundUnread: false, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.inDialog ?? change.dialogText !== undefined } as const
+    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), aroundUnread: false, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.inDialog ?? change.dialogText !== undefined, inTitleBar: false } as const
     return [classifyActionRisk(action), pickPressed(action)?.name]
   }
 
@@ -294,7 +314,7 @@ describe('classifyActionRisk for clicks', () => {
         }
       }
       // Nothing to ask about the button, nothing to ask about its words.
-      for (const [name, around] of [['刷新', '刷新'], ['×', '返回'], ['查询', '查询库存']] as const) expect(on(name, around, { outer })).toEqual([plain, around])
+      for (const [name, around] of [['刷新', '刷新'], ['查询', '返回'], ['查询', '查询库存']] as const) expect(on(name, around, { outer })).toEqual([plain, around])
       expect(on('取消', '关闭', { outer, dialogText: '换个颜色' })).toEqual([plain, '关闭'])
       expect(on('', '刷新', { outer, role: 'image' })).toEqual([unsure, '刷新'])
       expect(on('刷新', '刷新', { outer, count: 2 })).toEqual([unsure, '刷新'])
@@ -305,7 +325,7 @@ describe('classifyActionRisk for clicks', () => {
 
   it('asks when there was no answer about what is around it', () => {
     const unread = (name: string, around: string | null, change: { readonly role?: AgentControlRole, readonly dialogText?: string } = {}): [ActionRisk, string | undefined] => {
-      const action = { type: 'click', count: 1, control: control({ role: change.role ?? 'text', name }), around: around === null ? null : control({ role: 'custom', name: around }), aroundUnread: true, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.dialogText !== undefined } as const
+      const action = { type: 'click', count: 1, control: control({ role: change.role ?? 'text', name }), around: around === null ? null : control({ role: 'custom', name: around }), aroundUnread: true, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.dialogText !== undefined, inTitleBar: false } as const
       return [classifyActionRisk(action), pickPressed(action)?.name]
     }
     for (const around of [null, '', 'Panel1']) {

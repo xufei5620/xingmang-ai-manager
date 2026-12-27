@@ -73,7 +73,7 @@ describe('desktop agent answers', () => {
     expect(answer('observe', observation({ unnamedBetween: true }))).toMatchObject({ payload: { unnamedBetween: true } })
     for (const dialogUnread of [undefined, null, 1, 'true']) expect(answer('observe', { ...observation(), dialogUnread }), String(dialogUnread)).toBeNull()
     expect(answer('observe', observation({ dialogUnread: true }))).toMatchObject({ payload: { dialogUnread: true } })
-    for (const field of ['controlInDialog', 'focusedInDialog']) {
+    for (const field of ['controlInDialog', 'focusedInDialog', 'controlInTitleBar']) {
       for (const value of [undefined, null, 1, 'true']) expect(answer('observe', { ...observation(), [field]: value }), `${field} ${value}`).toBeNull()
       expect(answer('observe', observation({ [field]: true }))).toMatchObject({ payload: { [field]: true } })
     }
