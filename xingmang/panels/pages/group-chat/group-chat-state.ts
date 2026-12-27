@@ -219,10 +219,9 @@ export function describeUnfinished(member: GroupChatMemberView): FailureView | u
 }
 
 /** 写到一半没成、又没能全部恢复。恢复完之前不能写入，也不能删除。 */
-export function describeUnrestored({ unrestoredFiles: files, folder }: Pick<GroupChatView, 'unrestoredFiles' | 'folder'>): string {
+export function describeUnrestored(files: ReadonlyArray<string>): string {
   const names = files.slice(0, 2).join('、')
-  const reason = folder.missing ? '找不到原文件夹。可以重新连接后重试，也可以采用版本保存到新文件夹' : '可能正在使用，请关闭后重试'
-  return `上次写入未完成，${names}${files.length > 2 ? ` 等 ${files.length} 个文件` : ''}未能恢复，${reason}`
+  return `上次写入未完成，${names}${files.length > 2 ? ` 等 ${files.length} 个文件` : ''}未能恢复，可能正在使用，请关闭后重试`
 }
 
 export function describeAttachments(attachments: GroupChatView['attachments']): string | undefined {
@@ -238,7 +237,7 @@ export function currentVersionOf({ providerId, currentVersion }: GroupChatMember
 
 /** 正在做、没停稳的那一家不能采用，采用了可能还会变。 */
 export function canAdopt(group: GroupChatView, member: GroupChatMemberView): boolean {
-  return (group.unrestoredFiles.length === 0 || group.folder.missing) && currentVersionOf(member) !== undefined && !isBusy(member) && !member.stopUnconfirmed && !isAdopted(group, member)
+  return group.unrestoredFiles.length === 0 && currentVersionOf(member) !== undefined && !isBusy(member) && !member.stopUnconfirmed && !isAdopted(group, member)
 }
 
 export function isAdopted({ adoption }: GroupChatView, { providerId, currentVersion }: GroupChatMemberView): boolean {

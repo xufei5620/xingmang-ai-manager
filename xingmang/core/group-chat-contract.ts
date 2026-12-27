@@ -153,7 +153,7 @@ export interface GroupChatView {
   readonly members: readonly GroupChatMemberView[]
   /** 现在写在项目里的是哪一版。撤销以后回到再上一次写入的，没有就是 null。 */
   readonly adoption: GroupChatAdoptionView | null
-  /** 写入到一半没成、还没能恢复原样的文件。不空时界面给「重试」，调 undoAdoption；文件夹找不到了可以另存到新文件夹，别的情况不能写入。 */
+  /** 写入到一半没成、还没能恢复原样的文件。不空时不能写入和删除，界面给「重试」，调 undoAdoption。 */
   readonly unrestoredFiles: readonly string[]
   /** 正在写进项目，0 到 100；没在写是 null。文件多的要几十秒。 */
   readonly writePercent: number | null
@@ -333,8 +333,6 @@ export interface GroupChatDeletionPreview {
   readonly totalBytes: number
   /** 没写进项目的版本，删了就找不回来。 */
   readonly unusedVersions: readonly GroupChatVersionRef[]
-  /** 写到一半时文件夹找不到了，还没恢复的文件。删了群聊，留着的备份也没了。 */
-  readonly unrestoredFiles: readonly string[]
 }
 
 /** 带着是哪一次登录的，换了账号以后晚到的由公用部分丢掉。 */

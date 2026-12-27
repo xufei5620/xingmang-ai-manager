@@ -65,7 +65,7 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
       onUndo={(groupId) => { updateGroup(groupId, (group) => ({ ...group, unrestoredFiles: [] })); change({ dialog: null }) }}
       onRequestDelete={(groupId) => {
         const group = groups.find((item) => item.groupId === groupId)
-        if (group) change({ dialog: { kind: 'delete', title: group.title, preview: { groupId, totalBytes: 640 * 1024 ** 2, unrestoredFiles: [], unusedVersions: group.members.filter(({ versions, providerId }) => versions.length > 0 && providerId !== group.adoption?.providerId).map(({ providerId }) => ({ providerId, version: 1 })) } } })
+        if (group) change({ dialog: { kind: 'delete', title: group.title, preview: { groupId, totalBytes: 640 * 1024 ** 2, unusedVersions: group.members.filter(({ versions, providerId }) => versions.length > 0 && providerId !== group.adoption?.providerId).map(({ providerId }) => ({ providerId, version: 1 })) } } })
       }}
       onDelete={(groupId) => change({ groups: groups.filter((group) => group.groupId !== groupId), currentGroupId: currentGroupId === groupId ? null : currentGroupId, dialog: null })}
       onDialogClose={() => change({ dialog: null })}

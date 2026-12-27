@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ChatMessageAttachmentInput } from '../native-chat/types'
-import type { GroupChatConversationInput, GroupChatFolderOwner, GroupChatFolderPort, GroupChatPort, GroupChatSendOutcome, GroupChatTurnEvent } from './port'
+import type { GroupChatConversationInput, GroupChatFolderPort, GroupChatPort, GroupChatSendOutcome, GroupChatTurnEvent } from './port'
 import type { GroupChatLease, GroupChatMemberOption, GroupChatPendingResponse } from './types'
 
 /** 假的三家 AI：不连网、不花钱，什么时候出字、做完、断掉都由用例说了算。 */
@@ -126,7 +126,6 @@ export class FakeGroupChatPort implements GroupChatPort {
 export class FakeFolders implements GroupChatFolderPort {
   readonly known = new Map<string, { name: string; path: string }>()
   readonly locked: string[] = []
-  readonly makers: GroupChatFolderOwner[] = []
 
   constructor(private readonly root: string) {}
 
@@ -145,8 +144,7 @@ export class FakeFolders implements GroupChatFolderPort {
     return this.known.get(folderId) ?? null
   }
 
-  async create(name: string, { siteId, userId }: GroupChatFolderOwner) {
-    this.makers.push({ siteId, userId })
+  async create(name: string) {
     const folderId = `made-${this.known.size + 1}`
     const folder = path.join(this.root, `${name}-${folderId}`)
     fs.mkdirSync(folder, { recursive: true })

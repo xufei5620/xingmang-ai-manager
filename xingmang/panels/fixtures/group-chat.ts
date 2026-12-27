@@ -171,7 +171,7 @@ export const groupChatUndrawnFixtures = {
   ])),
   mixed: showing(flowerShop([answering('dsh', '花店现在有照片吗？有的话先添加进来。'), createMockGroupChatMember('grok'), ...ready('codex')])),
   missingFolder: showing(flowerShop(doneMembers, { folder: { ...flowerFolder, missing: true } })),
-  removing: showing(chosen, { dialog: { kind: 'delete', title: '花店官网', preview: { groupId: flowerId, totalBytes: 640 * 1024 ** 2, unrestoredFiles: [], unusedVersions: [{ providerId: 'dsh', version: 1 }, { providerId: 'claude', version: 1 }] } } }),
+  removing: showing(chosen, { dialog: { kind: 'delete', title: '花店官网', preview: { groupId: flowerId, totalBytes: 640 * 1024 ** 2, unusedVersions: [{ providerId: 'dsh', version: 1 }, { providerId: 'claude', version: 1 }] } } }),
 } satisfies Readonly<Record<string, GroupChatFixture>>
 
 const pictures: Readonly<Record<string, Readonly<Record<GroupChatDevice, GroupChatPicture>>>> = {

@@ -45,15 +45,11 @@ describe('group chat state', () => {
     expect(canAdopt(group, { ...member, stopUnconfirmed: true })).toBe(false)
     expect(canAdopt({ ...group, adoption: { providerId: 'codex', version: 1 } }, member)).toBe(false)
     expect(canAdopt({ ...group, unrestoredFiles: ['index.html'] }, member)).toBe(false)
-    // 原来的文件夹找不到了，等不到它恢复，要能另存出来。
-    expect(canAdopt({ ...group, unrestoredFiles: ['index.html'], folder: { ...group.folder, missing: true } }, member)).toBe(true)
   })
 
   it('names the files a broken write left behind', () => {
-    const { folder } = createMockGroupChatView()
-    expect(describeUnrestored({ unrestoredFiles: ['a.html'], folder })).toContain('a.html未能恢复')
-    expect(describeUnrestored({ unrestoredFiles: ['a.html', 'b.css', 'c.js'], folder })).toContain('a.html、b.css 等 3 个文件未能恢复')
-    expect(describeUnrestored({ unrestoredFiles: ['a.html'], folder: { ...folder, missing: true } })).toContain('保存到新文件夹')
+    expect(describeUnrestored(['a.html'])).toContain('a.html未能恢复')
+    expect(describeUnrestored(['a.html', 'b.css', 'c.js'])).toContain('a.html、b.css 等 3 个文件未能恢复')
   })
 
   it('shows one request at a time, oldest first, unless a member is picked', () => {

@@ -52,38 +52,26 @@ export interface StoredPendingAdoption extends StoredAdoption {
   readonly folder?: { readonly folderId: string; readonly name: string }
 }
 
-/** 群聊写到哪里、写过几次。换了文件夹就换一份。 */
-export interface StoredPlacement {
-  folderKind: GroupChatFolderInput['kind']
-  folderId: string | null
-  folderName: string | null
-  /** 原来的文件夹不在了，另建过一个。写入时整份写，不只写改过的。没有就是旧记录，当作没换过。 */
-  wholeVersions?: boolean
-  /** 写入过的，最后一个是现在项目里的那一版。撤销一次去掉一个。 */
-  adoptions: StoredAdoption[]
-  /** 正在写入的。打开时还在，说明上次没写完。 */
-  pendingAdoption: StoredPendingAdoption | null
-  ledger: AdoptionLedger
-}
-
-/** 找不到了、已经另存到别处的那个文件夹。接回来以后要能接着恢复和撤销。账本不存，写入记录里有一份。 */
-export interface StoredEarlierFolder extends Omit<StoredPlacement, 'ledger'> {
-  /** 那里还有写到一半、没退回去的文件。 */
-  readonly owed: boolean
-}
-
-export interface StoredGroup extends StoredPlacement {
+export interface StoredGroup {
   readonly formatVersion: 1
   readonly groupId: string
   readonly title: string
   readonly requestText: string
   /** 第一句话带的附件。后来加入的、第一句没送到的，要一起补给它。 */
   readonly attachments: readonly ChatMessageAttachmentInput[]
-  /** 最近离开的在最后。 */
-  earlierFolders?: StoredEarlierFolder[]
+  folderKind: GroupChatFolderInput['kind']
+  folderId: string | null
+  folderName: string | null
+  /** 原来的文件夹不在了，另建过一个。写入时整份写，不只写改过的。没有就是旧记录，当作没换过。 */
+  wholeVersions?: boolean
   readonly includeSecretFiles: boolean
   omitted: readonly GroupChatOmission[]
   members: StoredMember[]
+  /** 写入过的，最后一个是现在项目里的那一版。撤销一次去掉一个。 */
+  adoptions: StoredAdoption[]
+  /** 正在写入的。打开时还在，说明上次没写完。 */
+  pendingAdoption: StoredPendingAdoption | null
+  ledger: AdoptionLedger
   /** 用过的发送编号和当时内容的摘要。重复到达的只算一次，重启以后还认得。 */
   requests: Array<{ readonly id: string; readonly digest: string }>
   readonly createdAt: string
@@ -148,25 +136,19 @@ function isStoredPendingAdoption(value: unknown): value is StoredPendingAdoption
   return folder === undefined || (isRecord(folder) && typeof folder.folderId === 'string' && typeof folder.name === 'string')
 }
 
-function isPlacement(value: Record<string, unknown>): boolean {
-  return ['new', 'project', 'none'].includes(String(value.folderKind))
-    && isNullableString(value.folderId) && isNullableString(value.folderName)
-    && (value.wholeVersions === undefined || typeof value.wholeVersions === 'boolean')
-    && Array.isArray(value.adoptions) && value.adoptions.every(isStoredAdoption)
-    && (value.pendingAdoption === null || isStoredPendingAdoption(value.pendingAdoption))
-}
-
 function parseGroup(text: string, groupId: string): StoredGroup {
   const value: unknown = JSON.parse(text)
   if (
     !isRecord(value) || value.formatVersion !== 1 || value.groupId !== groupId
     || typeof value.title !== 'string' || typeof value.requestText !== 'string'
     || !Array.isArray(value.attachments) || !value.attachments.every((file) => isRecord(file) && typeof file.name === 'string' && typeof file.kind === 'string')
-    || !isPlacement(value)
-    || !(value.earlierFolders === undefined || (Array.isArray(value.earlierFolders)
-      && value.earlierFolders.every((folder) => isRecord(folder) && isPlacement(folder) && typeof folder.owed === 'boolean')))
+    || !['new', 'project', 'none'].includes(String(value.folderKind))
+    || !isNullableString(value.folderId) || !isNullableString(value.folderName)
+    || !(value.wholeVersions === undefined || typeof value.wholeVersions === 'boolean')
     || typeof value.includeSecretFiles !== 'boolean' || !Array.isArray(value.omitted)
     || !Array.isArray(value.members) || !value.members.every(isStoredMember)
+    || !Array.isArray(value.adoptions) || !value.adoptions.every(isStoredAdoption)
+    || !(value.pendingAdoption === null || isStoredPendingAdoption(value.pendingAdoption))
     || !isLedger(value.ledger)
     || !Array.isArray(value.requests) || !value.requests.every((request) => isRecord(request) && typeof request.id === 'string' && typeof request.digest === 'string')
     || typeof value.createdAt !== 'string' || typeof value.updatedAt !== 'string'
