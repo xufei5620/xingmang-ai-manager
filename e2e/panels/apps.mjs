@@ -151,6 +151,16 @@ export default function register({ check, open }) {
     await page.locator('.xm-main').getByText('帮助与客服').first().waitFor()
   })
 
+  check('works: a picture still goes back by the key that its button names', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    assert.equal(await page.getByRole('button', { name: '返回应用中心' }).getAttribute('title'), '返回应用中心  Alt ←')
+    await page.keyboard.press('Alt+ArrowLeft')
+    await page.getByRole('button', { name: '打开新品海报' }).waitFor()
+  })
+
   // 填了一半的字在网页那一层里，那一层不关、不重开，字就在。真的 Electron 里字还在不在另外核对。
   check('works: no shortcut closes a web work that may be half filled in', async (page) => {
     await openPage('应用中心')
@@ -166,9 +176,18 @@ export default function register({ check, open }) {
       assert.deepEqual([names.filter((name) => name === 'open').length, names.filter((name) => name === 'close').length], [1, 0])
     }
 
-    await page.keyboard.press('F1')
-    await page.waitForTimeout(300)
-    await stillOpen()
+    // 关掉账号菜单以后，光标在作品外面，按键到的是主界面。
+    await page.locator('.xm-sidebar').getByRole('button', { name: /客户甲/ }).click()
+    await lastPlace(false)
+    await page.keyboard.press('Escape')
+    await lastPlace(true)
+    for (const key of ['F1', 'Alt+ArrowLeft']) {
+      await page.keyboard.press(key)
+      await page.waitForTimeout(300)
+      await stillOpen()
+    }
+    // 按了不返回，按钮上就不写这个键。
+    assert.equal(await page.getByRole('button', { name: '返回应用中心' }).getAttribute('title'), '返回应用中心')
     for (const [shortcut, opened] of [['settings', page.getByRole('dialog', { name: '设置' })], ['search', page.getByRole('combobox')]]) {
       await page.evaluate((name) => window.appsHost.pressInWork(name), shortcut)
       await opened.waitFor()

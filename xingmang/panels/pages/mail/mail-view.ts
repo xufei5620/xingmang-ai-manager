@@ -145,7 +145,8 @@ export interface CredentialProblems {
 /** 填的像不像授权码，最常见的错是填成了登录密码。 */
 function describeCredentialProblem(providerId: MailProviderId, credential: string): string | null {
   const { credentialName } = credentialGuides[providerId]
-  const compact = credential.replace(/[\s-]/g, '')
+  // 去掉的跟主进程一样（electron/mail/providers.ts），另外横线不算位数。
+  const compact = credential.replace(/[\s\p{Cc}\p{Cf}-]/gu, '')
   if (compact === '') return `请输入${credentialName}`
   if (providerId !== 'netease' && /[^a-z]/i.test(compact)) return `这可能是登录密码，请输入 16 位${credentialName}`
   if (compact.length !== 16) return `${credentialName}应为 16 位，当前 ${compact.length} 位`

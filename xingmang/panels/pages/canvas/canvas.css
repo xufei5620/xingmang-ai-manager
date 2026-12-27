@@ -12,6 +12,11 @@
 .canvas-nothing { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 60px 24px 200px; color: var(--ink-2); text-align: center; }
 .canvas-nothing b { font-size: 20px; margin-top: 14px; color: var(--ink); }
 .canvas-nothing .xm-button { margin-top: 14px; }
+/* 提示条平时在标题那一行的中间。画板标题旁的名字、“未能保存”长短不定，窗口一窄或开了大字，别的页的标题和搜索框也挨到中间：放到那一行下面。
+   往下放就跟左栏里的几项一样高了，所以放在左栏右边那一块的中间，写不下就换行，不压着左栏。 */
+.xm-app:has(.canvas-board, .canvas-section) > .xm-overlay-root > .xm-toast { --canvas-left: 268px; top: 64px; left: calc(50% + var(--canvas-left) / 2); width: max-content; max-width: calc(100% - var(--canvas-left) - 24px); height: auto; min-height: 44px; padding-block: 6px; line-height: 1.5; white-space: normal; }
+[data-large-text='true'] .xm-app:has(.canvas-board, .canvas-section) > .xm-overlay-root > .xm-toast { --canvas-left: 294px; }
+.xm-app:has(.canvas-filters) > .xm-overlay-root > .xm-toast { top: 114px; }
 /* 素材文件夹没选好时的那一页，借用设置里那一段。 */
 .canvas-folder { width: min(620px, 100%); margin: 0 auto; padding: 72px 24px 40px; color: var(--ink-2); text-align: center; }
 .canvas-folder > svg { display: block; margin: 0 auto; }

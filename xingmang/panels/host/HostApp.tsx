@@ -322,7 +322,8 @@ export function HostApp(props: HostAppProps) {
     }
   })
 
-  useHostShortcuts({ platform: hostState.platform, phase: hostState.phase, signingIn: signingInTo !== null, webWorkOpen: findOpenWork(works, place.trail.current)?.kind === 'web' }, openFromKeyboard)
+  const webWorkOpen = findOpenWork(works, place.trail.current)?.kind === 'web'
+  useHostShortcuts({ platform: hostState.platform, phase: hostState.phase, signingIn: signingInTo !== null, webWorkOpen }, openFromKeyboard)
   function openFromKeyboard(id: ShortcutPage): void {
     setPanel(null)
     openPage(id, 'sidebar')
@@ -451,7 +452,8 @@ export function HostApp(props: HostAppProps) {
   const waitingForSignIn = hostState.phase === 'restoring' && trail.current !== 'home' && !activePage?.worksSignedOut
   const atHome = !activePage && trail.current === 'home'
   const macos = hostState.platform === 'macos'
-  const back = { label: describePage(pageBehind(trail)), shortcut: macos ? '⌘ [' : 'Alt ←', onBack: goBack }
+  // 返回会把网页作品关掉，填了一半的字就没了：键盘上不接，按钮上也不写，要走就点按钮。
+  const back = { label: describePage(pageBehind(trail)), shortcut: webWorkOpen ? undefined : macos ? '⌘ [' : 'Alt ←', onBack: goBack }
   const account = {
     name: hostState.accountName,
     avatarUrl,
@@ -576,7 +578,7 @@ export function HostApp(props: HostAppProps) {
       accountRef={accountRef}
       agentsRef={agentsRef}
       messagesRef={messagesRef}
-      onBack={trail.current === 'conversation' || trail.current === 'teamwork' || insideApp ? goBack : undefined}
+      onBack={trail.current === 'conversation' || trail.current === 'teamwork' || (insideApp && !webWorkOpen) ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),

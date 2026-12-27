@@ -58,6 +58,20 @@ describe('dialogs of a work', () => {
     }
   })
 
+  it('puts single marks inside, whichever marks the page writes', () => {
+    for (const mark of ['”', '"', '＂', '❞', '〞', '″', 'ˮ', 'ʺ']) expect(quotePageWords(`甲${mark}乙`), mark).toBe('“甲’乙”')
+    // 两个挨着的单引号看着又像一个双引号，只留一个；中间夹着看不见的字符也一样。
+    for (const marks of ['""', '’’', '"\u200b"', '＂\ufe0f”']) expect(quotePageWords(`甲${marks}乙`), marks).toBe('“甲’乙”')
+    expect(quotePageWords('It’s “ok”')).toBe('“It’s ‘ok’”')
+  })
+
+  it('drops what cannot be seen', () => {
+    for (const hidden of ['\u00ad', '\u200b', '\u2060', '\u2061', '\u2064', '\ufe00', '\ufe0f', '\ufeff']) {
+      expect(quotePageWords(`保${hidden}存`), hidden.charCodeAt(0).toString(16)).toBe('“保存”')
+      expect(quotePageWords(hidden)).toBe('')
+    }
+  })
+
   it('shows nothing while the work is covered, and asks once it is back', async () => {
     const { ask, boxes, dialogs, show } = createFakes(1, false)
     const answer = ask('confirm', '要清空吗')

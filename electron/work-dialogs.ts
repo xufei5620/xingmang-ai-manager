@@ -37,13 +37,15 @@ function readPageDialog(args: readonly unknown[]): PageDialog | null {
   return { kind: info.dialogType, message: info.messageText, answer: (accepted, text) => { answer(accepted, text) } }
 }
 
-/** 网页自己的话整段放在引号里：看不见的字符和空行去掉，最多 8 行、300 个字，再长的截断。 */
+/** 网页自己的话整段放在引号里，里面的引号换成单的；看不见的字符和空行去掉，最多 8 行、300 个字，再长的截断。 */
 export function quotePageWords(raw: string): string {
   const lines = raw.slice(0, 4_000)
     .replace(/\r\n?|[\v\f\x85\u2028\u2029]/g, '\n')
-    .replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, '')
+    .replace(/[\u00ad\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufe00-\ufe0f\ufeff]/g, '')
     .replace(/[\0-\x09\x0e-\x1f\x7f-\x9f\u115f\u1160\u2800\u3164\uffa0]/g, ' ')
-    .replace(/[“”]/g, (mark) => (mark === '“' ? '‘' : '’'))
+    .replace(/“/g, '‘')
+    // 看着像右引号的都换掉，挨着的几个只留一个：两个单引号并排，看着又是一个双引号。
+    .replace(/[”"＂❞〞″ˮʺ’]+/g, '’')
     .split('\n')
     .map((line) => line.replace(/\s+/g, ' ').trim())
     .filter((line) => line !== '')
