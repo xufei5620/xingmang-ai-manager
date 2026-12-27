@@ -368,6 +368,8 @@ export interface NewApiTopupInfo {
   // Set only by accounts whose tiers are the amount paid: the balance credited is
   // amount × creditMultiplier. Absent = the tier is the amount credited (new-api).
   creditMultiplier?: number
+  /** 从这个金额起，按倍数算不出准确的实付或到账。缺省 = 都算得准。 */
+  creditUnknownFrom?: number
   topupLink: string | null
 }
 

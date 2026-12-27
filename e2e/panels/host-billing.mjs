@@ -149,6 +149,7 @@ export default function register({ check, open }) {
   check('recharge shows what the account offers and places exactly one order for a double click', async (page) => {
     await openRecharge(page)
     await settings(page).getByRole('button', { name: '$20', exact: true }).click()
+    await settings(page).getByText('支付 ¥18，到账 $20', { exact: true }).waitFor()
     await settings(page).getByRole('button', { name: '立即支付 ¥18' }).dblclick()
     await payDialog(page).waitFor()
     assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])

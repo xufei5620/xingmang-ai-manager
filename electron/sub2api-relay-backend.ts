@@ -139,7 +139,19 @@ function parseTopupInfo(payload: unknown): NewApiTopupInfo {
   const p = record(payload); const methods = record(p.methods); const paymentMethods = Object.entries(methods).filter(([, value]) => record(value).available !== false).map(([type, value]) => { const x = record(value); return { name: str(x.display_name, type), type, provider: 'epay' as const, color: null, icon: null, minTopup: num(x.single_min) } })
   const rawOptions = Array.isArray(p.amount_options) ? p.amount_options.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0) : []
   const amountOptions = rawOptions.length ? rawOptions.slice(0, 12) : [10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
-  return { onlineTopupEnabled: Boolean(p.payment_enabled ?? paymentMethods.length), stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods, minTopup: num(p.global_min ?? p.min_amount), amountOptions, discounts: {}, creditMultiplier: creditMultiplier(p.balance_recharge_multiplier), topupLink: null }
+  const unknownFrom = creditUnknownFrom(p)
+  return { onlineTopupEnabled: Boolean(p.payment_enabled ?? paymentMethods.length), stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods, minTopup: num(p.global_min ?? p.min_amount), amountOptions, discounts: {}, creditMultiplier: creditMultiplier(p.balance_recharge_multiplier), ...(unknownFrom === null ? {} : { creditUnknownFrom: unknownFrom }), topupLink: null }
+}
+// 对照 Wei-Shaw/sub2api c14f577 的 payment_recharge_bonus.go：配了阶梯以后，够得上档位的金额会多送余额或少收钱，
+// 档位以下的不受影响。读不懂的档位当作从 0 起都说不准。
+function creditUnknownFrom(p: Record<string, unknown>): number | null {
+  if (typeof p.balance_recharge_multiplier !== 'number') return 0
+  if (Object.values(record(p.methods)).some((method) => { const currency = str(record(method).currency); return currency !== '' && currency.toUpperCase() !== 'CNY' })) return 0
+  const tiers = p.recharge_bonus_tiers
+  if (tiers === undefined || tiers === null) return null
+  if (!Array.isArray(tiers)) return 0
+  const starts = tiers.map(record).filter((tier) => tier.bonus_percent !== 0).map((tier) => typeof tier.min_amount === 'number' && Number.isFinite(tier.min_amount) ? Math.max(0, tier.min_amount) : 0)
+  return starts.length ? Math.min(...starts) : null
 }
 // Sub2API credits amount × balance_recharge_multiplier for every tier (no per-tier
 // bonus). Mirror its own page: anything not a finite positive number counts as 1.

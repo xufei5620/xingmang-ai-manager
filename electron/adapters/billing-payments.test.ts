@@ -65,7 +65,7 @@ function fixture(store: BillingPaymentStore = memoryStore(), siteId: 'solov' | '
     adapter.onPaymentTerminal({ status: 'closed', tradeNo, confirming })
   }
   const pay = () => adapter.service.topup.createTopupPayment({ amount: 10, paymentMethod: 'alipay' })
-  return { state, client, window, readStatus, adapter, payments, events, closeWindow, pay, store }
+  return { state, info, client, window, readStatus, adapter, payments, events, closeWindow, pay, store }
 }
 
 async function balanceFixture(store: BillingPaymentStore = memoryStore()) {
@@ -101,6 +101,15 @@ describe('billing payments', () => {
       payable: { amount: 71.5, currency: 'CNY' }, topupAmount: 10, creditedUsd: 10,
     } })
     expect(JSON.stringify([current, f.events, await f.store.read({ siteId: 'xm', userId: 3 })])).not.toContain('secret-token')
+    f.adapter.dispose()
+  })
+
+  it.each([[11, 20], [10, null]])('promises an arrived amount only when it can be worked out (unknown from %d)', async (creditUnknownFrom, creditedUsd) => {
+    const f = fixture()
+    Object.assign(f.info, { creditMultiplier: 2, creditUnknownFrom })
+    expect(await f.adapter.service.topup.getTopupInfo()).toMatchObject({ ok: true, data: { creditUnknownFrom } })
+    await f.pay()
+    expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { creditedUsd } })
     f.adapter.dispose()
   })
 

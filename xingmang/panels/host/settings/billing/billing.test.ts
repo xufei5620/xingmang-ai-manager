@@ -124,8 +124,10 @@ describe('order mapping', () => {
   it('works out names, credits and end days without guessing', () => {
     expect(resolveMethodLabel('wxpay', 'wxpay')).toBe('微信支付')
     expect(resolveMethodLabel('alipay', '星星支付')).toBe('星星支付')
-    expect(resolveCreditedUsd(10, undefined)).toBe(10)
-    expect(resolveCreditedUsd(10, 0.143)).toBe(1.43)
+    expect(resolveCreditedUsd(10, {})).toBe(10)
+    expect(resolveCreditedUsd(10, { creditMultiplier: 0.143 })).toBe(1.43)
+    expect(resolveCreditedUsd(49, { creditMultiplier: 2, creditUnknownFrom: 50 })).toBe(98)
+    expect(resolveCreditedUsd(50, { creditMultiplier: 2, creditUnknownFrom: 50 })).toBeNull()
     expect(resolvePlanEndDay({ durationUnit: 'custom', durationValue: 0, customSeconds: 0 }, new Date())).toBeNull()
   })
 })
