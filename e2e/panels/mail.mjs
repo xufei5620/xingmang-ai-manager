@@ -370,9 +370,10 @@ export default function register({ check, open, visit }) {
         await alert.getByText('授权码不正确', { exact: true }).waitFor()
         assert.deepEqual(await connections(), ['netease abc@163.com'])
 
-        // 自己域名的谷歌邮箱照样能连。
+        // 自己域名的谷歌邮箱确认后照样能连。
         await inColumn('Gmail').click()
         await address.fill('lin@company.example')
+        await page.getByRole('button', { name: '是，由 Google 提供' }).click()
         await credential.fill('abcdefghijklmnop')
         await connect.click()
         await alert.waitFor()
@@ -380,6 +381,63 @@ export default function register({ check, open, visit }) {
       } finally {
         await page.close()
       }
+    }
+  })
+
+  check('Gmail waits for confirmation of each unknown address before taking a code or contacting the host', async (shared) => {
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.addInitScript(installFakeHost, { refusal: '授权码不正确' })
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+      await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
+      const address = page.getByLabel('邮箱地址')
+      const credential = page.getByPlaceholder('16 位应用专用密码')
+      const paste = page.locator('.mail-connect').getByRole('button', { name: '粘贴' })
+      const connect = page.getByRole('button', { name: '连接', exact: true })
+      const question = page.getByText('这个邮箱由 Google 提供吗？', { exact: true })
+      const confirm = page.getByRole('button', { name: '是，由 Google 提供' })
+      const connections = () => page.evaluate(() => window.mailConnections)
+
+      // 认得的后缀不用问。先填过密码再改成公司地址，也不能直接连。
+      await address.fill('lin@GoogleMail.com')
+      await credential.fill('abcdefghijklmnop')
+      await address.fill('lin@company.example')
+      await address.press('Enter')
+      await page.locator('.mail-connect').evaluate((form) => form.requestSubmit())
+      assert.deepEqual(await connections(), [])
+      assert.equal(await question.isVisible(), true)
+      assert.equal(await credential.count(), 0)
+      assert.equal(await paste.count(), 0)
+      assert.equal(await connect.isDisabled(), true)
+      await page.getByRole('button', { name: '修改地址' }).click()
+      assert.equal(await address.evaluate((element) => element === document.activeElement), true)
+      await confirm.click()
+      assert.equal(await credential.inputValue(), '')
+      assert.equal(await credential.evaluate((element) => element === document.activeElement), true)
+
+      // 只改 @ 前面的字再改回来，也要重问。旧的粘贴结果此时才到，不能替客户填上。
+      await credential.fill('abcdefghijklmnop')
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: {
+          readText: () => new Promise((resolve) => { window.finishPaste = () => resolve('abcdefghijklmnop') }),
+        } })
+      })
+      await paste.click()
+      await address.fill('mei@company.example')
+      assert.equal(await question.isVisible(), true)
+      await address.fill('lin@company.example')
+      assert.equal(await question.isVisible(), true)
+      await confirm.press('Enter')
+      await page.evaluate(() => window.finishPaste())
+      assert.equal(await credential.inputValue(), '')
+      assert.deepEqual(await connections(), [])
+      await credential.fill('abcdefghijklmnop')
+      await connect.click()
+      await page.getByRole('alert').waitFor()
+      assert.deepEqual(await connections(), ['gmail lin@company.example'])
+    } finally {
+      await page.close()
     }
   })
 
