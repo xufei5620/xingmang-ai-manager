@@ -6,7 +6,7 @@ import { resolveRelocatedPath } from '../relocated-folders'
 import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
 import type { GroupChatFolder } from '../ui-bridge/core/group-chat-contract'
 import { classifyWorkspace } from '../workspace-guard'
-import type { GroupChatFolderPort } from './port'
+import type { GroupChatFolderOwner, GroupChatFolderPort } from './port'
 import { GroupChatError, type GroupChatLease } from './types'
 
 /**
@@ -54,6 +54,10 @@ function isPlainFolder(folder: string): boolean {
   }
 }
 
+function keyOf({ siteId, userId }: GroupChatFolderOwner): string {
+  return `${siteId}-${userId}`
+}
+
 export function createGroupChatFolders(options: GroupChatFoldersOptions): GroupChatFolders {
   const known = new Map<string, Promise<StoredFolder[]>>()
   const writing = new Map<string, Promise<unknown>>()
@@ -63,7 +67,7 @@ export function createGroupChatFolders(options: GroupChatFoldersOptions): GroupC
   function accountKey(): string {
     const lease = options.currentLease()
     if (!lease) throw new GroupChatError('UNAUTHENTICATED')
-    return `${lease.siteId}-${lease.userId}`
+    return keyOf(lease)
   }
 
   async function load(key: string): Promise<StoredFolder[]> {
@@ -127,13 +131,12 @@ export function createGroupChatFolders(options: GroupChatFoldersOptions): GroupC
       }
     },
 
-    async resolve(folderId) {
-      const folder = (await read(accountKey())).find((candidate) => candidate.folderId === folderId)
+    async resolve(folderId, owner) {
+      const folder = (await read(keyOf(owner))).find((candidate) => candidate.folderId === folderId)
       return folder && isPlainFolder(folder.path) ? { name: folder.name, path: folder.path } : null
     },
 
-    async create(name) {
-      const key = accountKey()
+    async create(name, owner) {
       let created: string
       try {
         created = claimCanvasDefaultProjectFolder(resolveRelocatedPath(options.projectsDirectory()), name)
@@ -141,7 +144,7 @@ export function createGroupChatFolders(options: GroupChatFoldersOptions): GroupC
         const { code } = error as NodeJS.ErrnoException
         throw new GroupChatError(code === 'ENOSPC' ? 'INSUFFICIENT_SPACE' : 'STORAGE_FAILED', code === 'ENOSPC' ? undefined : '无法在“文档”中新建项目文件夹，请检查写入权限后重试')
       }
-      return remember(key, created)
+      return remember(keyOf(owner), created)
     },
 
     async withExclusiveWrite(folderPath, work) {

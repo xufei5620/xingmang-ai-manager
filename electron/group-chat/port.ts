@@ -67,11 +67,14 @@ export interface GroupChatPort {
   subscribe(listener: (event: GroupChatTurnEvent) => void): () => void
 }
 
+/** 名单是谁的。写到一半可能换了账号，所以由发起的那一方报上，不看现在登录的是谁。 */
+export type GroupChatFolderOwner = Pick<GroupChatLease, 'siteId' | 'userId'>
+
 export interface GroupChatFolderPort {
   /** 项目列表里的文件夹在哪。找不到了返回 null。跟智能编程用同一份列表、同一个编号。 */
-  resolve(folderId: string): Promise<{ readonly name: string; readonly path: string } | null>
+  resolve(folderId: string, owner: GroupChatFolderOwner): Promise<{ readonly name: string; readonly path: string } | null>
   /** 采用「新建文件夹」的群聊时才调用：真的建出来，并放进项目列表。 */
-  create(name: string): Promise<{ readonly folderId: string; readonly name: string; readonly path: string }>
+  create(name: string, owner: GroupChatFolderOwner): Promise<{ readonly folderId: string; readonly name: string; readonly path: string }>
   /** 正有别的 AI 在改这个文件夹时等它做完，再执行 work。 */
   withExclusiveWrite<TResult>(folderPath: string, work: () => Promise<TResult>): Promise<TResult>
 }
