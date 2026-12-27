@@ -101,16 +101,16 @@ function installFakeBridge() {
           listProjects: onDisk(async () => ok(disk.projects.filter(({ place }) => place === disk.place).map(summary).reverse())),
           listClassicProjects: async () => ok([]),
           listTurns: async ({ place }) => ok(place === 'video' ? disk.video?.turns ?? [] : []),
-          generateVideo: record('generateVideo', async ({ clientRequestId, prompt, ratio, seconds, firstFrameAssetId }) => {
+          generateVideo: record('generateVideo', async ({ clientRequestId, prompt, ratio, seconds, resolution, firstFrameAssetId }) => {
             const turn = {
-              turnId: clientRequestId, place: 'video', createdAt: new Date().toISOString(), prompt, modelId: 'h3', modelName: 'MiniMax H3 Base', ratio, referenceAssetIds: [],
+              turnId: clientRequestId, place: 'video', createdAt: new Date().toISOString(), prompt, modelId: 'h3', modelName: 'MiniMax H3 Base', ratio, resolution, referenceAssetIds: [],
               video: { seconds, ...(firstFrameAssetId ? { firstFrameAssetId } : {}) }, outputs: [{ outputId: crypto.randomUUID(), status: 'running' }],
             }
             putTurn(turn)
             return ok(turn)
           }),
           checkOutput: record('checkOutput', async () => ok(disk.video.turns.at(-1))),
-          getAssetImage: async ({ assetId }) => ok({ assetId, dataUrl: disk.video.cover, width: 320, height: 180, ...(assetId.startsWith('film') ? { video: { mediaUrl: disk.video.film, durationSeconds: 5 } } : {}) }),
+          getAssetImage: async ({ assetId }) => disk.video.gone?.includes(assetId) ? fail('NOT_FOUND', '没有找到这段视频，可能已经移走了。') : ok({ assetId, dataUrl: disk.video.cover, width: 320, height: 180, ...(assetId.startsWith('film') ? { video: { mediaUrl: disk.video.film, durationSeconds: 5 } } : {}) }),
           importPictures: record('importPictures', async () => ok({ assets: [picture('frame-1', '首帧图')], skipped: 0 })),
           importPictureBytes: record('importPictureBytes', async ({ name, bytes }) => ok({ ...picture('grabbed', name), bytes: bytes.length })),
           exportPictures: record('exportPictures', async ({ assetIds }) => ok({ saved: assetIds.length, failed: 0 })),
@@ -849,8 +849,9 @@ export default function register({ check, open }) {
       await page.locator('.canvas-video .canvas-duration').getByText('0:05').waitFor()
       await page.getByRole('button', { name: '播放视频' }).click()
       await page.waitForFunction(() => document.querySelector('.canvas-video video')?.currentTime > 0)
-      await page.getByRole('button', { name: '截取画面' }).click()
+      await page.getByRole('button', { name: '截取画面' }).dblclick()
       await page.getByText('已截取画面，放进了「我的素材」').waitFor()
+      assert.equal((await called(page, 'importPictureBytes')).length, 1)
       const colours = await page.evaluate(async () => {
         const [, { name, bytes }] = window.fakeHost.calls.find(([call]) => call === 'importPictureBytes')
         const picture = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
@@ -904,6 +905,69 @@ export default function register({ check, open }) {
       await page.getByText('视频打不开，可能已经移走了').waitFor()
       await page.getByRole('button', { name: '截取画面' }).click()
       await page.getByText('没有截到画面，请看看这段视频能不能播放，再试一次。').waitFor()
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('a clip whose file is gone says so when it is played, when a frame is taken and among the own works', async (page) => {
+    const turn = {
+      turnId: 'turn-gone', place: 'video', createdAt: '2026-12-26T02:00:00.000Z', prompt: '跑鞋慢慢旋转', modelId: 'h3', modelName: 'MiniMax H3 Base', ratio: '16:9', referenceAssetIds: [],
+      video: { seconds: 5 }, outputs: [{ outputId: 'output-gone', status: 'done', assetId: 'film-1' }],
+    }
+    await openVideoHost(page, { turns: [turn], gone: ['film-1'] })
+    // 一处一处来：上一句收起来了再点下一处，不然看不出是谁说的。
+    async function says(button) {
+      await button.click()
+      const text = page.getByText('没有找到这段视频，可能已经移走了。')
+      await text.waitFor()
+      await text.waitFor({ state: 'detached', timeout: 15_000 })
+    }
+    try {
+      await videoSection(page).click()
+      await says(page.getByRole('button', { name: '播放视频' }))
+      await says(page.getByRole('button', { name: '截取画面' }))
+      await page.locator('.xm-column').getByRole('button', { name: '我的素材' }).click()
+      await page.getByRole('button', { name: '查看素材，跑鞋慢慢旋转' }).click()
+      await says(page.getByRole('dialog', { name: '查看素材' }).getByRole('button', { name: '播放' }))
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('a refused clip comes back with its frame and its shape, ready to be described anew', async (page) => {
+    await openVideoHost(page)
+    try {
+      await videoSection(page).click()
+      await page.getByRole('button', { name: '首尾帧' }).click()
+      await page.locator('.canvas-references').getByText('首帧').waitFor()
+      await page.getByRole('button', { name: '比例与时长' }).or(page.locator('.canvas-prompt .canvas-chip').first()).first().click()
+      await page.getByRole('radio', { name: '9:16' }).click()
+      await page.getByRole('radio', { name: '10 秒' }).click()
+      await page.keyboard.press('Escape')
+      const words = page.getByRole('textbox', { name: '描述你想生成的视频' })
+      const send = page.locator('.canvas-prompt-tools > .xm-button')
+      await words.fill('模特穿跑鞋走路')
+      // 853×498 是最小的窗口把界面大小调到 125%：「生成」要在框里面，不能被滚动条挡着点不到。
+      await page.setViewportSize({ width: 853, height: 498 })
+      const [bar, button] = [await page.locator('.canvas-floating-prompt').boundingBox(), await send.boundingBox()]
+      assert.ok(button.x + button.width <= bar.x + bar.width && button.y + button.height <= bar.y + bar.height, 'the button sticks out')
+      await send.click()
+      await page.locator('.canvas-video').getByText('正在生成').waitFor()
+      await settleVideo(page, { status: 'rejected', charge: 'unknown', customerMessage: '内容未通过安全审核' })
+      assert.equal(await page.locator('.canvas-references').count(), 0)
+      await page.getByRole('button', { name: '修改描述' }).click()
+      await page.locator('.canvas-references').getByText('首帧').waitFor()
+      assert.equal(await words.inputValue(), '模特穿跑鞋走路')
+      assert.equal(await words.evaluate((field) => field === document.activeElement), true)
+      await words.fill('跑鞋走路')
+      await page.waitForTimeout(1100)
+      await send.click()
+      await page.locator('.canvas-video').getByText('正在生成').waitFor()
+      const [[first], [second], ...others] = await called(page, 'generateVideo')
+      assert.deepEqual(others, [])
+      assert.deepEqual({ ...second, clientRequestId: '', prompt: '' }, { ...first, clientRequestId: '', prompt: '' })
+      assert.deepEqual([second.prompt, second.ratio, second.seconds, second.firstFrameAssetId], ['跑鞋走路', '9:16', 10, 'frame-1'])
     } finally {
       await closeVideoHost(page)
     }

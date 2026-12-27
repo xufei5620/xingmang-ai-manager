@@ -56,6 +56,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
     block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready' : undefined,
     onRecharge: () => navigate('recharge'),
     onChooseFolder: controller.chooseFolder,
+    loading: state.readingOptions,
     image: state.options.image,
     video: state.options.video,
     selections: state.selections,
@@ -153,6 +154,8 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
             onStop: (turnId) => void controller.video.stop(turnId),
             onCheck: (turnId, outputId) => void controller.video.check(turnId, outputId),
           }}
+          onEditAgain={(turnId) => void controller.video.editAgain(turnId)}
+          onFindVideo={(id) => void controller.video.find(id)}
           onAddToBoard={(id) => void controller.video.addToBoard(id)}
           onGrabFrame={(id, seconds) => void controller.video.grabFrame(id, seconds)}
           onDownload={(id) => void controller.video.download(id)}
@@ -233,6 +236,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           assets={toCanvasAssets(state.assets, state.openAssetId, picture, clip, now)}
           openId={state.openAssetId}
           onOpen={controller.assets.open}
+          onFindVideo={(id) => void controller.assets.find(id)}
           onUpload={() => void controller.assets.upload()}
           onReachEnd={state.assetsCursor === undefined ? undefined : () => void controller.assets.more()}
           onAddToBoard={(id) => void controller.assets.addToBoard(id)}

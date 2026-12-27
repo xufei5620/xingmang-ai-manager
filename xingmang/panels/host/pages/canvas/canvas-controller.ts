@@ -4,7 +4,7 @@ import type {
 import type { UiResult } from '../../../../core/common'
 import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import { boardFullText, maximumNodes, type NewPicture, type Point } from '../../../pages/canvas/board/board-model'
-import { findProvider, maximumPrompt } from '../../../pages/canvas/generation-options'
+import { findProvider, maximumPrompt, settleGeneration } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
 import { describeUnreadablePicture, findPictureProblem } from '../../picked-picture'
@@ -60,6 +60,8 @@ export interface CanvasViewState {
   /** 没存成的画布，眼前这一张也算。关掉软件就没了，要一直找得到。 */
   readonly unsaved: readonly BoardSnapshot[]
   readonly options: CanvasGenerationOptions
+  /** 正在读有哪些型号。读完之前不能说“没有”。 */
+  readonly readingOptions: boolean
   readonly selections: CanvasSelections
   /** 正在登记一次会扣费的生成，这时再点不算。 */
   readonly submitting: boolean
@@ -70,7 +72,7 @@ export interface CanvasViewState {
   readonly references: readonly CanvasAssetSummary[]
   readonly videoPrompt: string
   /** 首帧、尾帧，按顺序。 */
-  readonly frames: readonly CanvasAssetSummary[]
+  readonly frames: readonly Pick<CanvasAssetSummary, 'assetId'>[]
   readonly assets: readonly CanvasAssetSummary[]
   /** 后面还有，写着从哪一张接着读。 */
   readonly assetsCursor?: string
@@ -94,7 +96,7 @@ const idleEdit: EditState = { tool: 'mask', local: [], cutout: { running: false 
 
 function startState(): CanvasViewState {
   return {
-    section: 'all', entered: false, choosingFolder: false, unsaved: [], online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, selections: settleSelections(noOptions), submitting: false, unresolved: false,
+    section: 'all', entered: false, choosingFolder: false, unsaved: [], online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, readingOptions: false, selections: settleSelections(noOptions), submitting: false, unresolved: false,
     turns: { image: [], edit: [], kit: [], video: [] }, prompt: '', references: [], videoPrompt: '', frames: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [],
   }
 }
@@ -149,6 +151,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const listeners = new Set<() => void>()
   /** 换画布时画板整个重来，复制的那几格放在这里才能贴到另一张上。换了账号这一份也跟着没了。 */
   const clipboard: BoardClipboard = { current: null }
+  let optionReads = 0
   /** 改图没成要重做时，涂的位置只有这里还记着。 */
   const editRequests = new Map<string, { readonly assetId: string; readonly request: EditRequest }>()
 
@@ -190,6 +193,20 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     return result.ok
   }
 
+  /**
+   * 放一段视频、截一张画面之前要它的地址。封面没读出来的就没有地址，点那一下再去问一次：
+   * 在就补上，文件已经不在了，把主进程那句话说给客户，不能点了没反应。
+   */
+  async function findClip(assetId: string | undefined): Promise<string | undefined> {
+    if (assetId === undefined) return undefined
+    const known = clip(assetId)?.mediaUrl
+    if (known) return known
+    let mediaUrl: string | undefined
+    await load((current) => current.getAssetImage({ assetId, size: 'thumbnail' }), ({ video }) => { mediaUrl = video?.mediaUrl })
+    if (mediaUrl) await pictures.load(assetId, 'thumbnail')
+    return mediaUrl
+  }
+
   function folderLost(): void {
     if (state.overview?.folderReady) set({ overview: { ...state.overview, folderReady: false } })
   }
@@ -200,7 +217,11 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   async function loadOptions(): Promise<void> {
     const current = api
+    optionReads += 1
+    set({ readingOptions: true })
     const read = await load((service) => service.getGenerationOptions(), (options) => set({ options, selections: settleSelections(options, state.options === noOptions ? undefined : state.selections) }), true)
+    optionReads -= 1
+    set({ readingOptions: optionReads > 0 })
     const { overview, options } = state
     if (read || current !== api || !overview?.folderReady || !overview.features.video || options.video.length > 0 || options.videoUnavailable) return
     // 断网时连图片的型号都没读到，主进程来不及单说视频：照样整页写原因，不留一个点了必失败的「生成」。
@@ -796,6 +817,36 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     }, undefined, earlier?.status === 'failed' || earlier?.status === 'rejected' ? 'failed' : true)
   }
 
+  /**
+   * 没过审核的改一改再来：描述、首尾帧、比例、时长、型号都照那一段放回来，不能悄悄少一样，少了客户看不出来，钱照花。
+   * 先放回去再去问图还在不在：客户手快点了「生成」，也不会把首尾帧漏在外面。
+   */
+  async function editAgain(turnId: string): Promise<void> {
+    const turn = state.turns.video.find((item) => item.turnId === turnId)
+    if (!turn?.video) return
+    const { seconds, firstFrameAssetId, lastFrameAssetId } = turn.video
+    const { selections, options } = state
+    const provider = options.video.find(({ models }) => models.some(({ id }) => id === turn.modelId))
+    const frames = [firstFrameAssetId, lastFrameAssetId].flatMap((assetId) => assetId ? [{ assetId }] : [])
+    set({
+      videoPrompt: turn.prompt, frames,
+      selections: {
+        ...selections, video: settleGeneration(options.video, 'video', {
+          ...selections.video, ...(provider ? { providerId: provider.id, modelIds: { ...selections.video.modelIds, [provider.id]: turn.modelId } } : {}),
+          ratio: turn.ratio ?? selections.video.ratio, amount: seconds, ...(turn.resolution ? { resolution: turn.resolution } : {}),
+        }),
+      },
+    })
+    if (!provider) notify({ text: '原来的模型现在用不了，请看看下面选的是哪一个。' })
+    // 手上的小图是以前读的，文件移走了它还在，所以直接问主进程。
+    const answers = await Promise.all(frames.map(({ assetId }) => ask(() => requireApi().getAssetImage({ assetId, size: 'preview' }))))
+    const gone = answers.map((answer) => !answer.ok && answer.error.code === 'NOT_FOUND')
+    if (!gone.includes(true) || state.frames !== frames) return
+    // 首帧没了，只放尾帧回去会变成拿它当首帧。
+    set({ frames: gone[0] ? [] : frames.slice(0, 1) })
+    notify({ text: !gone[0] ? '尾帧的图片已经不在了，没有放回来。' : frames.length > 1 ? '首帧的图片已经不在了，首帧和尾帧都没有放回来，请重新添加。' : '首帧的图片已经不在了，没有放回来。' })
+  }
+
   function payVideo(input: Omit<CanvasGenerateVideoInput, 'clientRequestId' | 'startNew'>, accept?: () => void, earlier?: true | 'failed'): Promise<void> {
     return pay((current, ticket) => current.generateVideo({ ...ticket, ...input }), (turn) => {
       acceptTurn('video')(turn)
@@ -837,20 +888,32 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     },
     /** 一轮只有一段，「重试」和「重新生成」是同一件事。 */
     repeat: repeatVideo,
+    editAgain,
+    find: (outputId: string) => findClip(assetOf('video', outputId)),
     addToBoard: (outputId: string) => addToBoard(only(assetOf('video', outputId)), 'video'),
     /** 截下来的跟自己上传的图一样，放进「我的素材」。 */
     async grabFrame(outputId: string, seconds: number) {
       const found = findOutput(state.turns.video, outputId)
-      const mediaUrl = clip(found?.output.assetId)?.mediaUrl
-      if (!found || !mediaUrl || grabbing) return
+      const clipId = found?.output.assetId
+      if (!found || !clipId || grabbing) return
+      // 存好了才算完：连点几下只留一张。
       grabbing = true
-      const bytes = await capture(mediaUrl, seconds).catch(() => null)
-      grabbing = false
-      if (!bytes) return notify({ text: '没有截到画面，请看看这段视频能不能播放，再试一次。' })
-      const name = `${[...found.turn.prompt.replace(/\s+/g, ' ')].slice(0, 30).join('')} 画面.png`
-      await load((current) => current.importPictureBytes({ name, bytes }), ({ assetId }) => notify({
-        text: '已截取画面，放进了「我的素材」', actionLabel: '添加到画布', onAction: () => void addToBoard([assetId]),
-      }))
+      try {
+        const mediaUrl = await findClip(clipId)
+        if (!mediaUrl) return
+        const bytes = await capture(mediaUrl, seconds).catch(() => null)
+        if (!bytes) {
+          // 地址是以前读的，文件可能刚刚才不见：不见了的由主进程那句话说。
+          await load((current) => current.getAssetImage({ assetId: clipId, size: 'preview' }), () => notify({ text: '没有截到画面，请看看这段视频能不能播放，再试一次。' }))
+          return
+        }
+        const name = `${[...found.turn.prompt.replace(/\s+/g, ' ')].slice(0, 30).join('')} 画面.png`
+        await load((current) => current.importPictureBytes({ name, bytes }), ({ assetId }) => notify({
+          text: '已截取画面，放进了「我的素材」', actionLabel: '添加到画布', onAction: () => void addToBoard([assetId]),
+        }))
+      } finally {
+        grabbing = false
+      }
     },
     download: (outputId: string) => download(only(assetOf('video', outputId))),
   }
@@ -1056,6 +1119,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     open: (openAssetId: string | undefined) => set({ openAssetId }),
     upload: () => importTo(() => undefined, true),
     more: loadMoreAssets,
+    find: findClip,
     addToBoard: (assetId: string) => addToBoard([assetId], state.assets.some((asset) => asset.assetId === assetId && asset.kind === 'video') ? 'video' : undefined),
     edit: (assetId: string) => editAsset(assetId),
     download: (assetId: string) => download([assetId]),

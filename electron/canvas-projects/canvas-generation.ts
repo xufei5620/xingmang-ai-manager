@@ -482,8 +482,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     const { requests, uncertain } = await known(account, deskProjectId)
     const unresolved = uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
       && (['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase)
-        // 服务端收下以后又说没做成的，扣没扣费没有查实，再做一次也先问。
-        || (request.phase === 'failed_unverified' && request.taskId !== null)))
+        // 没做成、扣没扣费又没有查实的视频，页面上写着“可能已扣费”，再做一次也先问：当场没收下的一样。图片没有任务号，不问。
+        || (request.phase === 'failed_unverified' && (turn.place === 'video' || request.taskId !== null))))
     if (unresolved && !startNew) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
     const stored: StoredTurn = {
       ...turn, deskProjectId, createdAt: new Date(now()).toISOString(),

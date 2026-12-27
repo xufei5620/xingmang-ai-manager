@@ -107,6 +107,8 @@ interface AssetsPageProps {
   /** 正在看大图的那一个。 */
   openId?: string
   onOpen(id: string | undefined): void
+  /** 点了播放，片子的地址却没有：再去找一次，真没有的由它说一声。 */
+  onFindVideo(id: string): void
   onUpload(): void
   /** 还有没拿来的才给：快滚到底时叫一次。 */
   onReachEnd?(): void
@@ -154,16 +156,20 @@ export function AssetsPage({ kinds, assets, openId, onOpen, onUpload, onReachEnd
   )
 }
 
-interface AssetViewerProps extends Pick<AssetsPageProps, 'onAddToBoard' | 'onEdit' | 'onDownload' | 'onDelete'> {
+interface AssetViewerProps extends Pick<AssetsPageProps, 'onFindVideo' | 'onAddToBoard' | 'onEdit' | 'onDownload' | 'onDelete'> {
   asset: CanvasAsset
   alone: boolean
   onMove(step: number): void
   onClose(): void
 }
 
-function AssetViewer({ asset, alone, onMove, onClose, onAddToBoard, onEdit, onDownload, onDelete }: AssetViewerProps) {
+function AssetViewer({ asset, alone, onMove, onClose, onFindVideo, onAddToBoard, onEdit, onDownload, onDelete }: AssetViewerProps) {
   const [playingId, setPlayingId] = useState<string>()
   const playable = asset.kind === 'video' || asset.kind === 'audio'
+  function play() {
+    setPlayingId(asset.id)
+    if (!asset.mediaUrl) onFindVideo(asset.id)
+  }
   return (
     <Dialog label="查看素材" width={1440} bare closeOnScrim className="canvas-viewer" onClose={onClose}>
       <div className="canvas-viewer-keys" onKeyDown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') onMove(event.key === 'ArrowLeft' ? -1 : 1) }}>
@@ -171,7 +177,7 @@ function AssetViewer({ asset, alone, onMove, onClose, onAddToBoard, onEdit, onDo
         <div className="canvas-viewer-picture">
           {playable && playingId === asset.id && asset.mediaUrl
             ? <VideoPlayer src={asset.mediaUrl} />
-            : <>{asset.kind !== 'audio' && asset.kind !== 'text' && <img src={asset.url} alt={asset.title} />}{playable && <button type="button" className="canvas-play large" aria-label="播放" onClick={() => setPlayingId(asset.id)}><Icon name="play" size={29} /></button>}</>}
+            : <>{asset.kind !== 'audio' && asset.kind !== 'text' && <img src={asset.url} alt={asset.title} />}{playable && <button type="button" className="canvas-play large" aria-label="播放" onClick={play}><Icon name="play" size={29} /></button>}</>}
           {asset.kind === 'text' && <p>{asset.title}</p>}
         </div>
         {!alone && <button type="button" className="canvas-viewer-step next" title="下一个 →" aria-label="下一个" onClick={() => onMove(1)}><Icon name="chevron-right" size={26} /></button>}
