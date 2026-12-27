@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { isRecord } from '../input-guards'
+import { resolveRelocatedPath } from '../relocated-folders'
 import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File,
 } from '../safe-local-data'
@@ -96,7 +97,8 @@ function parseMessage(id: string, content: string): UnsentMessage | null {
   }
 }
 
-export function createFirstRunUnsentStore(root: string): FirstRunUnsentStore {
+export function createFirstRunUnsentStore(userDataDirectory: string): FirstRunUnsentStore {
+  const root = resolveRelocatedPath(userDataDirectory)
   const slots = new Map<string, Slot>()
 
   function folderOf({ siteId, userId }: UnsentOwner): string {

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setRelocatedFolderPolicy } from '../relocated-folders'
 import { createFirstRunUnsentStore } from './unsent-store'
 
 const owner = { siteId: 'xm', userId: 7 } as const
@@ -19,6 +20,7 @@ function draft(text: string) {
 
 beforeEach(() => { root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-unsent-')) })
 afterEach(() => {
+  setRelocatedFolderPolicy(null)
   vi.restoreAllMocks()
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -89,6 +91,20 @@ describe('messages waiting for an install', () => {
 
   it('refuse a name that is not one of their own', async () => {
     await expect(createFirstRunUnsentStore(root).keep(owner, '../../x', draft('x'))).rejects.toThrow('invalid message id')
+  })
+
+  // 「C 盘搬家」：用户文件夹整个搬到别的盘，原处留一个联接。写跟着去了，读和删不跟的话，这句永远发不出去。
+  it('come back and can be let go when the user folder was moved to another drive', async () => {
+    const moved = path.join(root, 'moved')
+    const home = path.join(root, 'home')
+    fs.mkdirSync(moved)
+    fs.symlinkSync(moved, home, 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: () => true })
+    await createFirstRunUnsentStore(home).keep(owner, first, draft('还没发'))
+    const next = createFirstRunUnsentStore(home)
+    expect((await next.read(owner)).map(({ text }) => text)).toEqual(['还没发'])
+    expect(await next.drop(owner, first)).toBe(true)
+    expect(await createFirstRunUnsentStore(home).read(owner)).toEqual([])
   })
 
   it.runIf(process.platform !== 'win32')('are never read through a link', async () => {
