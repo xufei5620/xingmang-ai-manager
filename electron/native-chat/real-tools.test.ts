@@ -7,7 +7,9 @@ import { crc32, deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
 import type { CodexhostHost } from '../codexhost-host'
-import { createNativeChatService } from './service'
+import { applyStandingInstructions } from '../standing-instructions'
+import { buildClaudeSystemPromptAddition } from './claude/session-preferences'
+import { createNativeChatService, type NativeChatServiceOptions } from './service'
 import type { NativeChatTiming } from './types'
 import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
@@ -89,7 +91,7 @@ function noisyPicture(): Buffer {
   ])
 }
 
-async function start(provider: Provider, replies: (Reply | ((request: string) => Reply))[]) {
+async function start(provider: Provider, replies: (Reply | ((request: string) => Reply))[], more: Partial<NativeChatServiceOptions> = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-real-')))
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }))
   const home = path.join(root, 'home')
@@ -156,6 +158,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
       const target = new URL(String(url))
       return fetch(`http://127.0.0.1:${port}${target.pathname}${target.search}`, init)
     },
+    ...more,
   })
   const chat = build()
   cleanups.push(() => chat.dispose())
@@ -221,6 +224,25 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         expect(earlier.messages.flatMap(said)).toEqual(messages.filter(([role]) => role === 'user' || role === 'assistant'))
         expect(earlier.title).toBe('你好')
         expect(f.requests).toHaveLength(3)
+      })
+
+      it.each([false, true])('goes by what the customer wrote in the settings, except when hidden: %s', async (hidden) => {
+        const wanted = '先说结论，再说原因'
+        const f = await start(provider, [{ text: '好的' }], {
+          hidden, readClaudePreferences: () => ({ instructions: wanted, hidesCommitAttribution: true }),
+        })
+        const home = path.dirname(f.project)
+        // What saving it in the settings does: Codex reads this file by itself, and Claude Code is kept from it.
+        const saved = applyStandingInstructions(provider, wanted, { userHome: home, codexHome: path.join(home, '.codex') })
+        expect(saved.outcome).toBe('written')
+        await f.send(await f.create())
+        await f.idle()
+        expect(f.requests).toHaveLength(1)
+        expect(f.requests[0].includes(wanted)).toBe(!hidden)
+        if (provider === 'claude') {
+          expect(f.requests[0].includes(JSON.stringify(buildClaudeSystemPromptAddition(wanted)).slice(1, -1))).toBe(!hidden)
+          expect(f.requests[0].includes('Co-Authored-By')).toBe(hidden)
+        }
       })
 
       it('opens the tool once for a message, and logs how long each step took', async () => {

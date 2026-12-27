@@ -105,7 +105,7 @@ export interface ClaudeStreamClient {
   ): Promise<T>
   sendControlResponseSuccess(requestId: string, response: Record<string, unknown>): Promise<boolean>
   sendControlResponseError(requestId: string, error: string, errorCode?: string): Promise<boolean>
-  initialize(timeoutMs?: number): Promise<Record<string, unknown>>
+  initialize(timeoutMs?: number, options?: { readonly appendSystemPrompt?: string }): Promise<Record<string, unknown>>
   listModels(timeoutMs?: number): Promise<Record<string, unknown>>
   getSettings(timeoutMs?: number): Promise<Record<string, unknown>>
   interrupt(timeoutMs?: number): Promise<Record<string, unknown>>
@@ -812,8 +812,8 @@ export async function spawnClaudeStreamClient(
     sendControlRequest,
     sendControlResponseSuccess,
     sendControlResponseError,
-    initialize(timeoutMs) {
-      return sendControlRequest('initialize', undefined, timeoutMs)
+    initialize(timeoutMs, options) {
+      return sendControlRequest('initialize', { ...options }, timeoutMs)
     },
     listModels(timeoutMs) {
       return sendControlRequest('list_models', undefined, timeoutMs)

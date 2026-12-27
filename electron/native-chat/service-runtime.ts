@@ -9,7 +9,7 @@ import { resolveCliCommand } from '../tool-installation'
 import { nativeCliSingleLinkMessage } from '../trusted-native-cli'
 import type { WindowsCliExecutionMode } from '../windows-elevation'
 import type { NativeChatAttachmentResolver } from './attachments'
-import { createClaudeNativeChatAdapter, type ClaudeToolKnowledge, type ClaudeToolMemory } from './claude'
+import { createClaudeNativeChatAdapter, type ClaudeSessionPreferences, type ClaudeToolKnowledge, type ClaudeToolMemory } from './claude'
 import { createCodexNativeChatAdapter } from './codex'
 import { createDeepSeekNativeChatAdapter, type DeepSeekModelDefinition } from './deepseek'
 import type { UiAccountLease } from '../ui-bridge/core/common'
@@ -39,6 +39,8 @@ export interface NativeChatRuntimeDependencies extends NativeChatAccountModels {
   ) => ReturnType<NativeChatAttachmentResolver>
   fetchImpl?: typeof fetch
   claudeTools?: ClaudeToolMemory<ClaudeToolKnowledge>
+  /** What the customer set for Claude Code. Codex reads it from its own folder. */
+  readClaudePreferences?: () => ClaudeSessionPreferences
   onTiming?: (timing: NativeChatTiming) => void
 }
 
@@ -237,7 +239,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         case 'claude':
           return createClaudeNativeChatAdapter({
             windowsExecutionMode: deps.windowsExecutionMode, resolveAttachment, fetchImpl: guardedFetch(),
-            resolveCommand: resolveTool, toolMemory: deps.claudeTools,
+            resolveCommand: resolveTool, toolMemory: deps.claudeTools, readPreferences: deps.readClaudePreferences,
             onTiming: (step, milliseconds) => deps.onTiming?.({ providerId, step, milliseconds }),
             resolveCredentials: async () => {
               const { baseUrl, apiKey } = authorized()
