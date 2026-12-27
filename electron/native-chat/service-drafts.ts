@@ -99,6 +99,14 @@ function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras
   return { draft, json, bytes: Buffer.byteLength(json) + 1 }
 }
 
+/** The same words with something else to go along were typed apart from these. A conversation does not list its folder. */
+function hasArrived(typed: ChatDraft, { unconfirmedText, unconfirmedExtras }: ChatDraft): boolean {
+  function listOf(extras: ChatDraft['extras']): string {
+    return JSON.stringify((extras ?? []).flatMap(({ kind, name }) => kind === 'folder' ? [] : [[kind, name]]).sort())
+  }
+  return unconfirmedText === typed.text && listOf(unconfirmedExtras) === listOf(typed.extras)
+}
+
 function isText(value: unknown): value is string {
   return typeof value === 'string' && value.length <= maximumTextLength
 }
@@ -366,7 +374,8 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       for (const slot of shelf.values()) if (!await ready(shelf, slot)) unread.push(slot.conversationId)
       const drafts = [...shelf.values()].flatMap(({ entry }) => entry ? [entry.draft] : [])
       // The app was killed after the words had arrived in a conversation and before they left the home page.
-      const moved = isFirstLook && drafts.some(({ unconfirmedText }) => unconfirmedText !== undefined && unconfirmedText === home.entry?.draft.text)
+      const typed = home?.entry?.draft
+      const moved = isFirstLook && typed !== undefined && drafts.some(draft => hasArrived(typed, draft))
       if (moved) clear(shelf, home)
       return {
         drafts: moved ? drafts.filter(({ conversationId }) => conversationId !== null) : drafts,

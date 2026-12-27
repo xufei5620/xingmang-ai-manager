@@ -376,6 +376,21 @@ describe('the files with unsent words', () => {
     expect(await again.read(owner)).toEqual({ drafts: [typed, moved] })
   })
 
+  it('stay on the home page when the same words there have something else to go along', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const doubtful = { conversationId: 'talk-1', text: '', unconfirmedText: '看看这份', unconfirmedExtras: [{ kind: 'attachment' as const, name: '报价.xlsx' }] }
+    const typed = { conversationId: null, text: '看看这份', extras: [{ kind: 'attachment' as const, name: '合同.docx' }] }
+    await drafts.save(owner, doubtful)
+    await drafts.save(owner, typed)
+    expect(await restart()).toEqual([typed, doubtful])
+    expect(readSaved()).toEqual([typed, doubtful])
+
+    // The very same files, and a folder only the home page knows about: these did arrive.
+    const again = createNativeChatDrafts(root)
+    await again.save(owner, { ...typed, extras: [{ kind: 'folder', name: '进销存' }, ...doubtful.unconfirmedExtras] })
+    expect(await restart()).toEqual([doubtful])
+  })
+
   it('are not looked for in a folder that leads to somebody else', async () => {
     const drafts = createNativeChatDrafts(root)
     await drafts.save(colleague, { conversationId: null, text: '同事写的' })
