@@ -936,6 +936,8 @@ export default function register({ check, open }) {
     assert.equal((await called(page, 'switchAccount')).length, 0)
     await page.getByRole('button', { name: '取消', exact: true }).click()
     // 「继续切换」压在「添加账号」和最后一个账号上，双击的第二下不能算。
+    const cards = await page.locator('.account-switcher > .xm-popover-card').evaluateAll((all) => all.map((card) => { const { paddingTop, marginTop } = getComputedStyle(card); return `${paddingTop} ${marginTop}` }))
+    assert.deepEqual(cards, ['6px 0px', '6px 7px'])
     const question = page.getByRole('alertdialog', { name: '切换账号' })
     await page.getByRole('menuitem', { name: '添加账号' }).dblclick()
     await question.waitFor()

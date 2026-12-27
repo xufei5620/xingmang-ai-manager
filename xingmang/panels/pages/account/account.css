@@ -93,7 +93,10 @@
 .account-consequences svg { color: var(--danger); }
 .account-delete .settings-check-line { margin-top: 0; }
 .account-sign-out .settings-sub-footer > .xm-button { height: 42px; }
+/* 多包了一层，弹出层给里面卡片的边距按父子关系选不中，这里照样写一遍。 */
 .account-switcher { display: contents; }
+.account-switcher > .xm-popover-card { padding: 6px; }
+.account-switcher > .xm-popover-card + .xm-popover-card { margin-top: 7px; }
 .account-switcher-ask { padding: 10px 11px; }
 .account-switcher-ask p { margin: 0 0 12px; font-size: 14px; line-height: 21px; }
 .account-switcher-ask > div { display: flex; justify-content: flex-end; gap: 8px; }
