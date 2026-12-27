@@ -244,7 +244,7 @@ describe('words that were not sent', () => {
   it('are asked for again while they cannot be read, and nothing is handed over that would replace them', async () => {
     vi.useFakeTimers()
     try {
-      const busy = uiErr('CONVERSATION_READ_FAILED' as const, '没有读到，请稍后重试')
+      const busy = uiErr('CONVERSATION_READ_FAILED' as const, '没有读到，请稍后重试', { retryable: true })
       const listDrafts = vi.fn(async (): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>> => busy)
       const opening = openWithDrafts([], { listDrafts })
       await vi.advanceTimersByTimeAsync(100)
