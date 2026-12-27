@@ -48,6 +48,21 @@ describe('findArticles', () => {
     expect(search('clash', 'account')).toEqual(['proxy'])
   })
 
+  it('finds the new guides by everyday names, charges and ways to stop', () => {
+    const guides = [
+      ['首页对话', 'home-chat'], ['分工', 'teamwork'], ['群聊', 'group-chat'], ['bot', 'bots'],
+      ['每日汇报', 'mail-report'], ['自动任务', 'automations'], ['画布', 'canvas'], ['经典界面', 'classic'],
+    ]
+    for (const [query, id] of guides) {
+      expect(search(query, 'network'), query).toContain(id)
+      expect(search(`${query} 扣费`), query).toContain(id)
+      expect(search(`${query} 停止`), query).toContain(id)
+    }
+    expect(search('群聊')[0]).toBe('group-chat')
+    expect(search('停止')).toContain('automations')
+    expect(search('扣费')).toContain('mail-report')
+  })
+
   it('returns nothing instead of guessing when no piece matches', () => {
     expect(search('zzzz')).toEqual([])
   })
