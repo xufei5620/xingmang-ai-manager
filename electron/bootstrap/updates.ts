@@ -266,11 +266,8 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       // electron-updater 按 `uname -a`（带电脑名）判断 Apple 芯片，Intel Mac 会被挑上 arm64 包（#1155）。
       // Intel 版在 Apple 芯片上经 Rosetta 跑时 process.arch 是 x64，这时照样算能跑 arm64，让它换回 M 系列芯片版。
       ...(process.platform === 'darwin' ? { macRunsArm64: process.arch === 'arm64' || app.runningUnderARM64Translation } : {}),
-      // 未签名通道里 Windows 和 Linux 的清单由发布者 Ed25519 签过（update-package-signature.ts），
-      // 两边的包自己都没有装前能核的签名，只认它。Mac 的包由 Squirrel.Mac 按钉住的发布证书验签。
-      // Linux 从第一次对外发的那一版起清单就带签名，没有不认签名的老客户端要照顾。
-      // 两套包同钥同名（0.2.27 起），只认签了本包这一站的那份签名，另一站的包换进来也装不上。
-      ...(unsignedChannel && shouldVerifyUpdateSignature(process.platform)
+      // 两站的 Mac 包共用同一张证书。交给 Squirrel.Mac 验证书之前，先用清单签名认准本包这一站。
+      ...(shouldVerifyUpdateSignature(process.platform, unsignedChannel)
         ? { verifyPackageSignature: (version: string, entry: Readonly<Record<string, unknown>>) => verifyUpdateEntrySignature(version, entry, packageSite) }
         : {}),
       // 盘快满的电脑上别每 3 小时下一次注定失败的安装包（第二十二批 2）。

@@ -22,7 +22,7 @@ export const updateSigningPublicKeys: readonly string[] = [
 // update-signing-keys:end
 
 /**
- * Field that publish-release adds to every `files[]` entry of latest.yml and the two Linux manifests,
+ * Field that publish-release adds to every `files[]` entry of the update manifests,
  * signed over the v1 text below. Clients up to 0.2.26 check only this one, so publishing keeps adding it.
  */
 export const UPDATE_SIGNATURE_FIELD = 'xingmangSignature'
@@ -34,16 +34,12 @@ export const UPDATE_SIGNATURE_FIELD = 'xingmangSignature'
 export const UPDATE_SITE_SIGNATURE_FIELD = 'xingmangSiteSignature'
 
 /**
- * Which platforms' unsigned-channel updates must carry the publisher signature.
- * Windows has no Authenticode signature; a Linux .deb is opened as root by the
- * system installer and dpkg checks no signature of its own (Debian and Ubuntu
- * ship `no-debsig`). Both manifests sit in the bucket next to the package, so
- * without this a leaked upload credential reaches every client's next update.
- * macOS is left out: Squirrel.Mac already checks the Apple signature against
- * the publisher certificate the installed app pins.
+ * Windows and Linux require the publisher signature on the unsigned channel.
+ * The two Mac builds share a native signing identity. Squirrel.Mac checks that
+ * identity separately, so even a natively signed build needs the site signature.
  */
-export function shouldVerifyUpdateSignature(platform: NodeJS.Platform): boolean {
-  return platform === 'win32' || platform === 'linux'
+export function shouldVerifyUpdateSignature(platform: NodeJS.Platform, unsignedChannel = true): boolean {
+  return platform === 'darwin' || (unsignedChannel && (platform === 'win32' || platform === 'linux'))
 }
 
 // The signed text binds the version as well as the file: without it an old,
