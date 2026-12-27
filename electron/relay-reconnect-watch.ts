@@ -9,17 +9,17 @@ import { relayAnswerMayRedirect, relayLineFailureAnswer, relayLineFailureReason 
 import { relayEndpointForUrl, type RelayRouteSiteId } from './relay-sites'
 
 /**
- * 叫过一声以后至少隔这么久才叫下一声。重读的时候又有请求没走通，就一次比一次隔得久：有一个接口一直连不上、
- * 别的都好好的时候，不至于过一会儿就把所有页面重读一遍。
+ * 叫过一声以后至少隔这么久才叫下一声。最近一小时里叫过几次，就翻几番：有一个接口隔一会儿就失败一次、别的都
+ * 好好的时候，不至于每次都把所有页面重读一遍。叫过的满一小时就不算了，安静一阵又回到半分钟。
  */
 export const reconnectQuietMs = 30_000
 export const maximumReconnectQuietMs = 30 * 60_000
+export const reconnectMemoryMs = 60 * 60_000
 
 interface SiteState {
   down: boolean
-  relapsed: boolean
-  announcedAt: number | null
-  quietMs: number
+  /** 最近一小时里哪几个时刻叫过，从早到晚。 */
+  announced: number[]
 }
 
 export interface RelayReconnectWatch {
@@ -32,41 +32,46 @@ export interface RelayReconnectWatch {
   subscribe(listener: (siteId: RelayRouteSiteId) => void): () => void
 }
 
-export function createRelayReconnectWatch(now: () => number = Date.now): RelayReconnectWatch {
+export function createRelayReconnectWatch(now: () => number = Date.now, onListenerError: (error: unknown) => void = () => undefined): RelayReconnectWatch {
   const sites = new Map<RelayRouteSiteId, SiteState>()
   const listeners = new Set<(siteId: RelayRouteSiteId) => void>()
 
   function stateOf(siteId: RelayRouteSiteId): SiteState {
     let state = sites.get(siteId)
     if (!state) {
-      state = { down: false, relapsed: false, announcedAt: null, quietMs: reconnectQuietMs }
+      state = { down: false, announced: [] }
       sites.set(siteId, state)
     }
     return state
   }
 
-  function withinQuiet(state: SiteState): boolean {
-    if (state.announcedAt === null) return false
-    const elapsed = now() - state.announcedAt
-    // 时钟往回拨了也算过了：不然改一次系统时间就再也不叫了。
-    return elapsed >= 0 && elapsed < state.quietMs
+  function withinQuiet(state: SiteState, at: number): boolean {
+    // 时钟往回拨了，拨之前叫的都不算：不然改一次系统时间就再也不叫了。
+    state.announced = state.announced.filter((time) => time <= at && at - time < reconnectMemoryMs)
+    const last = state.announced.at(-1)
+    return last !== undefined && at - last < Math.min(reconnectQuietMs * 2 ** (state.announced.length - 1), maximumReconnectQuietMs)
   }
 
   function lost(siteId: RelayRouteSiteId): void {
-    const state = stateOf(siteId)
-    if (state.down) return
-    state.down = true
-    state.relapsed = withinQuiet(state)
+    stateOf(siteId).down = true
   }
 
   function reached(siteId: RelayRouteSiteId): void {
     const state = sites.get(siteId)
     // 还没到时候就先留着，等下一次请求走通再叫。
-    if (!state?.down || withinQuiet(state)) return
-    state.quietMs = state.relapsed ? Math.min(state.quietMs * 2, maximumReconnectQuietMs) : reconnectQuietMs
+    if (!state?.down) return
+    const at = now()
+    if (withinQuiet(state, at)) return
     state.down = false
-    state.announcedAt = now()
-    for (const listener of [...listeners]) listener(siteId)
+    state.announced.push(at)
+    for (const listener of [...listeners]) {
+      // 这一声是夹在客户的请求中间叫的：听的人出了错，不能把已经成功的那次请求变成失败，也不能连累别的听的人。
+      try {
+        listener(siteId)
+      } catch (error) {
+        onListenerError(error)
+      }
+    }
   }
 
   return {

@@ -60,6 +60,8 @@ export interface NativeChatCatalog extends Pick<ChatDomainService,
   ): CatalogResult<ChatProviderOptionsSnapshot>
   /** Drop what is known about one tool, or about all of them. */
   forget(providerId?: ServiceProviderId): void
+  /** Keep what the tools have answered, but do not wait for the ones being asked right now: ask those anew. */
+  forgetUnanswered(): void
 }
 
 const providers: readonly ServiceProviderId[] = ['dsh', 'codex', 'claude']
@@ -185,7 +187,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     }
   }
 
-  const known = new Map<string, { readonly id: ServiceProviderId; readonly at: number; readonly answer: Promise<ChatProviderOption> }>()
+  const known = new Map<string, { readonly id: ServiceProviderId; readonly at: number; readonly answer: Promise<ChatProviderOption>; answered: boolean }>()
 
   function forget(id?: ServiceProviderId): void {
     for (const [key, entry] of known) {
@@ -199,10 +201,10 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     const now = Date.now()
     const previous = known.get(key)
     if (previous && now >= previous.at && now - previous.at < knownFor) return previous.answer
-    const entry = { id, at: now, answer: ask(lease, id, folder) }
+    const entry = { id, at: now, answer: ask(lease, id, folder), answered: false }
     known.set(key, entry)
     // A tool that could not answer is asked again next time.
-    entry.answer.catch(() => { if (known.get(key) === entry) known.delete(key) })
+    entry.answer.then(() => { entry.answered = true }, () => { if (known.get(key) === entry) known.delete(key) })
     for (const [other, { at }] of known) {
       if (now - at >= knownFor) known.delete(other)
     }
@@ -280,6 +282,9 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
 
   return {
     forget,
+    forgetUnanswered() {
+      for (const [key, { answered }] of known) if (!answered) known.delete(key)
+    },
     listProviders(input) {
       return scoped(async (lease) => {
         const { items, selection } = await catalog(lease, input)

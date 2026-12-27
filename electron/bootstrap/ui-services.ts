@@ -100,6 +100,8 @@ export interface UiChatHost {
   /** 停掉在回复的，等它们停稳。停着的时候所有请求都拒绝，直到 accountSwitched。 */
   quiesce(): Promise<void>
   accountSwitched(): Promise<void>
+  /** 断过一次网，又连上了。 */
+  onOnline(): void
   dispose(): Promise<void>
 }
 
@@ -699,6 +701,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     onOnline() {
       if (disposed) return
       billingAdapter.onOnline()
+      chat?.onOnline()
       domains?.onOnline()
     },
     onAccountUsageChanged(event) {

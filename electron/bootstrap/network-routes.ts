@@ -44,7 +44,7 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   // 那条路（relayFetch，下面才建）。
   const relayPreferences = resolveRelayRoutePreferences(settingsStore.read().relayEndpointIds)
   const relayRouteConclusions = createRelayRouteConclusionStore(path.join(managerDataDirectory, 'relay-route-lines.json'))
-  const relayReconnect = createRelayReconnectWatch()
+  const relayReconnect = createRelayReconnectWatch(undefined, (error) => runtimeLog.exception('network', 'relay.reconnect.listener-failed', error))
   const relayRouteController = createRelayRouteController({
     preferences: relayPreferences,
     ...relayRouteConclusions,

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createRelayReconnectWatch, maximumReconnectQuietMs, reconnectQuietMs } from './relay-reconnect-watch'
+import { createRelayReconnectWatch, reconnectMemoryMs, reconnectQuietMs } from './relay-reconnect-watch'
 
 const url = 'https://xm.solov.cc/api/user/self'
 const json = () => new Response('{}', { headers: { 'content-type': 'application/json' } })
@@ -9,12 +9,13 @@ const offline = () => { throw new TypeError('net::ERR_INTERNET_DISCONNECTED') }
 function createFixture() {
   let time = 1_000
   let answer: () => Response = json
-  const watch = createRelayReconnectWatch(() => time)
+  const onListenerError = vi.fn()
+  const watch = createRelayReconnectWatch(() => time, onListenerError)
   const announced = vi.fn()
   watch.subscribe(announced)
   const send = watch.observe(async () => answer(), { abortMeansNoAnswer: true })
   return {
-    watch, announced, send,
+    watch, announced, send, onListenerError,
     pass: (milliseconds: number) => { time += milliseconds },
     async ask(next: () => Response, target = url, init?: RequestInit) {
       answer = next
@@ -76,18 +77,20 @@ describe('relay reconnect watch', () => {
   })
 
   // 有一个接口一直连不上、别的都好好的：每次重读它又失败一次。隔的时间越来越长，不会每半分钟重读一遍。
-  it('waits longer and longer when something keeps failing right after a re-read, and recovers afterwards', async () => {
+  it.each([5, 60, 300])('waits longer and longer when something fails every %i seconds, and recovers afterwards', async (seconds) => {
     const { ask, pass, announced } = createFixture()
-    for (let second = 0; second < 3_600; second += 5) {
+    for (let second = 0; second < 3 * 3_600; second += seconds) {
+      const before = announced.mock.calls.length
       await ask(offline)
       await ask(json)
-      pass(5_000)
+      pass(seconds * 1_000)
+      if (second === 0) expect(announced.mock.calls.length).toBe(before + 1)
     }
-    expect(announced.mock.calls.length).toBeLessThanOrEqual(8)
+    expect(announced.mock.calls.length).toBeLessThanOrEqual(3 * 8)
 
-    pass(maximumReconnectQuietMs)
+    pass(reconnectMemoryMs)
     await ask(json)
-    pass(maximumReconnectQuietMs)
+    pass(reconnectMemoryMs)
     await ask(offline)
     await ask(json)
     const settled = announced.mock.calls.length
@@ -107,6 +110,20 @@ describe('relay reconnect watch', () => {
     pass(reconnectQuietMs)
     await ask(json)
     expect(announced).toHaveBeenCalledTimes(2)
+  })
+
+  it('still hands over the answer, and tells the others, when somebody listening breaks', async () => {
+    const { watch, send, ask, onListenerError } = createFixture()
+    const broken = new Error('listener')
+    watch.subscribe(() => { throw broken })
+    const last = vi.fn()
+    watch.subscribe(last)
+    await ask(offline)
+    await ask(json)
+    expect(last).toHaveBeenCalledTimes(1)
+    expect(onListenerError).toHaveBeenCalledExactlyOnceWith(broken)
+    watch.clear()
+    await expect(send(url)).resolves.toMatchObject({ ok: true })
   })
 
   it('forgets an earlier drop once the pages were asked to read again anyway', async () => {

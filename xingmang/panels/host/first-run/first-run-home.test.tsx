@@ -17,7 +17,7 @@ const missing = toComposerProvider(createFakeProvider('codex', { availability: '
 const state: ChatSessionState = { ...emptyChatState, catalog: 'ready', providers: [missing], providerId: 'codex', homeText: '做周报' }
 
 function homeOf(install: InstallView, pendingSend: object = { phase: 'none', draft: null }): FirstRunHome {
-  const phase = install.status === 'ready' ? 'ready' : 'installing-tool'
+  const phase = install.status === 'ready' ? 'ready' : install.status === 'missing' ? 'idle' : 'installing-tool'
   const snapshot = {
     defaultTool: { effectiveProviderId: 'codex', showInstallAction: false, notice: null }, installState: { phase, retryable: false }, pendingSend, upgradeNotice: { visible: false },
   } as unknown as FirstRunSnapshot
@@ -53,6 +53,12 @@ describe('the home page during the first run', () => {
     expect(sendButton(html)).not.toContain('disabled')
     expect(html).toContain('正在安装 Codex')
     expect(html).not.toContain('Codex 未安装')
+  })
+
+  it('says only once that the picked tool is not installed, in the line that can install it', () => {
+    const html = drawHome(homeOf({ status: 'missing' }))
+    expect(html).toContain('本机尚未安装 Codex')
+    expect(html).not.toContain('Codex 未安装</div>')
   })
 
   it('shows the way back to a message that is still waiting', () => {

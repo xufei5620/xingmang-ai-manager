@@ -332,7 +332,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return
       case 'antigravity': {
         const result = await deps.operations.run('antigravity:install', [target.target], progress) as AntigravityInstallResult
-        return result.configureError ? `${spaced(id)}已安装，打开时会再次配置账号。` : undefined
+        return result.configureError ? `${spaced(id)}已安装，开始使用时会再次配置账号。` : undefined
       }
       case 'deepseek':
         await installHarness(id, progress)

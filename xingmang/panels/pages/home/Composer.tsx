@@ -43,6 +43,8 @@ export interface ComposerProps extends ComposerActions, AddMenuOptions {
   voice: VoiceInputState
   /** AI 名单还没读到、正在建对话这类，现在一律不能发送的原因。 */
   sendBlockedBy?: string
+  /** 这家还没装，底边那一条已经写了、还带「安装」：输入框里不用再说一遍。 */
+  installShownBelow?: boolean
   /** 工具还在装、型号和权限都还没有：照样能发送，由主程序先收着，装好再发。 */
   sendsWhenReady?: boolean
   /** 输入框底边的一条，例如默认工具装到哪了。 */
@@ -89,7 +91,8 @@ export function Composer(props: ComposerProps) {
   const sendBlock = props.sendBlockedBy ?? (props.sendsWhenReady ? undefined : findSendBlock(provider, props.selection, props.attachments))
   const ready = props.text.trim().length > 0 && sendBlock === undefined
   const effortNotice = provider && efforts.length > 0 && !effort ? `思考强度未选择，将使用 ${provider.name} 的默认设置` : undefined
-  const notice = sendBlock ?? props.selection.notice ?? effortNotice
+  const shownBlock = props.installShownBelow ? undefined : sendBlock
+  const notice = shownBlock ?? props.selection.notice ?? effortNotice
   const providerLabel = provider ? `切换 AI，当前：${provider.name}` : '选择 AI'
   const prompt = provider ? `向 ${provider.name} 描述你的任务` : '描述你的任务'
 
@@ -162,7 +165,7 @@ export function Composer(props: ComposerProps) {
           onPaste={(event) => pasteFiles(event, props.onPasteFiles)}
         />
       </div>
-      {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
+      {notice && <div className={classNames('composer-notice', shownBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
       <div className="composer-toolbar">
         {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider?.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}
         {provider && provider.permissions.length > 0 && (
