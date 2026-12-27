@@ -385,8 +385,97 @@ describe('automations runtime', () => {
 describe('automations after a quit that was called off', () => {
   afterEach(() => { vi.useRealTimers() })
 
-  async function openAt(hour: number, minute = 0) {
-    const fixture = await createFixture()
+  function updateHost(currentVersion = '1.0.0', step: 'installing' | 'ready' | 'countdown' = 'installing'): Partial<UiDomainEnvironment> {
+    return {
+      launch: { currentVersion, hadPriorRun: true, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
+      hostOptions: {
+        updaterService: { getState: () => ({
+          currentVersion, phase: 'downloaded', installHandoffLocked: step !== 'ready',
+          launchInstallNotice: step === 'countdown' ? { installAt: Date.now() + 10_000 } : null,
+        }) },
+      } as UiDomainEnvironment['hostOptions'],
+    }
+  }
+
+  it('marks only the runs actually stopped for a cancelled install, and continues once on request', async () => {
+    const { runtime, tasks, chats } = await openAt(8, 0, updateHost())
+    const { service } = runtime
+    const task = await service.createTask({ draft })
+    if (!task.ok) throw new Error(task.error.customerMessage)
+    await service.tryTask({ taskId: null, draft, clientRequestId: number })
+    await until(() => expect(chats.turns).toHaveLength(1))
+    // 同一文件夹里第二条还在排队。两条都要等客户点头，排队的不能算已经发过。
+    await service.tryTask({ taskId: task.data.taskId, draft, clientRequestId: '00000000-0000-4000-8000-000000000002' })
+    await Promise.all([runtime.prepareToQuit?.(), runtime.prepareToQuit?.()])
+    expect((await service.getOverview()).ok).toBe(false)
+    expect(chats.turns).toHaveLength(1)
+    await runtime.quitAborted?.()
+    await until(async () => expect((await service.getOverview()).ok).toBe(true))
+    const [queued, running] = (await tasks()).runs
+    expect(queued).toMatchObject({ status: 'stopped', updateInterrupted: true, requestCount: 0, summary: '' })
+    expect(running).toMatchObject({ status: 'stopped', updateInterrupted: true, resume: 'continue', requestCount: 1, summary: '' })
+    await vi.advanceTimersByTimeAsync(30 * 60_000)
+    expect(chats.turns).toHaveLength(1)
+    const go = { runId: running.runId, clientRequestId: '00000000-0000-4000-8000-000000000003' }
+    const replies = await Promise.all([service.continueRun(go), service.continueRun(go)])
+    expect(replies.map(({ ok }) => ok)).toEqual([true, true])
+    await until(() => expect(chats.turns).toHaveLength(2))
+    expect(chats.turns.map(({ input }) => input.text)).toEqual([draft.content, '继续'])
+    expect((await tasks()).runs[1]).not.toHaveProperty('updateInterrupted')
+    chats.turns[1].complete('完成')
+    await until(async () => expect((await tasks()).runs[1].status).toBe('completed'))
+    // 没点继续的那次试运行不补发。另一个原本没到点的计划仍按时执行。
+    await vi.advanceTimersByTimeAsync(35 * 60_000)
+    await until(() => expect(chats.turns).toHaveLength(3))
+    expect((await tasks()).runs).toMatchObject([
+      { trigger: 'schedule', taskId: task.data.taskId, requestCount: 1 },
+      { runId: queued.runId, status: 'stopped', requestCount: 0 },
+      { runId: running.runId, status: 'completed', requestCount: 2 },
+    ])
+    await runtime.prepareToQuit?.()
+  })
+
+  it.each([
+    ['failed install', 'installing', '1.0.0', true],
+    ['successful install', 'installing', '1.0.1', false],
+    ['normal exit with a download ready', 'ready', '1.0.0', false],
+    ['normal exit during the countdown', 'countdown', '1.0.0', false],
+  ] as const)('remembers the right stop reason after a %s without resending', async (_name, step, nextVersion, interrupted) => {
+    const first = await createFixture(updateHost('1.0.0', step))
+    await first.runtime.service.tryTask({ taskId: null, draft, clientRequestId: number })
+    await until(() => expect(first.chats.turns).toHaveLength(1))
+    await first.runtime.prepareToQuit?.()
+    first.runtime.dispose?.()
+    const next = await createFixture(updateHost(nextVersion, 'ready'), first.userDataDirectory)
+    const [run] = (await next.tasks()).runs
+    expect(run).toMatchObject({ status: 'stopped', requestCount: 1, resume: 'continue' })
+    if (interrupted) expect(run).toMatchObject({ updateInterrupted: true })
+    else expect(run).not.toHaveProperty('updateInterrupted')
+    expect(next.chats.turns).toHaveLength(0)
+    await next.runtime.prepareToQuit?.()
+  })
+
+  it.each(['running', 'awaiting-confirmation'])('keeps an uncertain stop view-only after an update while %s', async (status) => {
+    const { runtime, tasks, chats } = await createFixture(updateHost())
+    await runtime.service.tryTask({ clientRequestId: number, taskId: null, draft })
+    await until(() => expect(chats.turns).toHaveLength(1))
+    if (status === 'awaiting-confirmation') void chats.turns[0].askApproval()
+    await until(async () => expect((await tasks()).runs[0].status).toBe(status))
+    chats.loseTool()
+    await runtime.prepareToQuit?.()
+    await runtime.quitAborted?.()
+    await until(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
+    const [run] = (await tasks()).runs
+    expect(run).toMatchObject({ status: 'unconfirmed', resume: null, pendingRequestId: null })
+    expect(run).not.toHaveProperty('updateInterrupted')
+    expect(await runtime.service.continueRun({ clientRequestId: '00000000-0000-4000-8000-000000000004', runId: run.runId }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    expect(chats.turns).toHaveLength(1)
+    await runtime.prepareToQuit?.()
+  })
+
+  async function openAt(hour: number, minute = 0, extras: Partial<UiDomainEnvironment> = {}) {
+    const fixture = await createFixture(extras)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, hour, minute) })
     return fixture
   }
