@@ -64,10 +64,11 @@
 .xm-field-error :is(.xm-link, button) { color: var(--blue); font-size: inherit; font-weight: 500; line-height: inherit; border-radius: 6px; display: inline-flex; align-items: center; gap: 2px; }
 .xm-field-error :is(.xm-link, button):hover { text-decoration: underline; text-underline-offset: 4px; }
 
-.xm-toast { position: absolute; top: 12px; left: calc(50% + 114px); transform: translateX(-50%); z-index: 80; height: 44px; max-width: calc(100% - 32px); white-space: nowrap; border-radius: 14px; background: #14284af2; color: #fff; padding: 0 8px 0 18px; display: flex; align-items: center; gap: 14px; font-size: 14px; box-shadow: var(--shadow-popover); animation: xm-drop .18s ease-out; font-family: var(--font-cjk); pointer-events: auto; }
-.xm-overlay-root[data-collapsed='true'] > .xm-toast { left: calc(50% + 30px); }
-.xm-overlay-root[data-signed-out='true'] > .xm-toast { left: 50%; }
-.xm-toast > span { overflow: hidden; text-overflow: ellipsis; }
+/* 居中的是左侧栏右边那一块。最宽到右上角的窗口按钮为止，再长就折行，最多三行 */
+.xm-toast { position: absolute; top: 12px; left: calc(50% + 114px); transform: translateX(-50%); z-index: 80; min-height: 44px; width: max-content; max-width: calc(100% - 532px); border-radius: 14px; background: #14284af2; color: #fff; padding: 6px 8px 6px 18px; display: flex; align-items: center; gap: 14px; font-size: 14px; box-shadow: var(--shadow-popover); animation: xm-drop .18s ease-out; font-family: var(--font-cjk); pointer-events: auto; }
+.xm-overlay-root[data-collapsed='true'] > .xm-toast { left: calc(50% + 30px); max-width: calc(100% - 364px); }
+.xm-overlay-root[data-signed-out='true'] > .xm-toast { left: 50%; max-width: calc(100% - 304px); }
+.xm-toast > span { min-width: 0; overflow: hidden; overflow-wrap: anywhere; line-height: 21px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .xm-toast > i { width: 10px; }
 .xm-toast > button { height: 32px; padding: 0 12px; border-radius: 9px; background: #ffffff24; font-weight: 600; flex: none; }
 @keyframes xm-drop { from { opacity: 0; transform: translate(-50%, -8px); } }

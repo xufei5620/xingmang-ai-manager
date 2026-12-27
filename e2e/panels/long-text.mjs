@@ -29,4 +29,25 @@ export default function register({ check, open }) {
       assert.equal(await page.locator('.xm-search-results').evaluate((element) => element.scrollHeight <= element.clientHeight && element.scrollWidth <= element.clientWidth), true)
     })
   }
+
+  for (const [width, height] of windows) {
+    // 窗口窄的时候左侧栏自己收起来，没有“展开”那一种。
+    const besideSidebar = [['beside the open sidebar', undefined, 228], ['beside the collapsed sidebar', 'data-collapsed', 60]].slice(width < 1000 ? 1 : 0)
+    for (const [place, attribute, contentLeft] of [...besideSidebar, ['on the sign-in screen', 'data-signed-out', 0]]) {
+      check(`a notice with a long file name stays inside the window and off the window buttons ${place} at ${width}x${height}`, async (page) => {
+        await page.setViewportSize({ width, height })
+        await page.emulateMedia({ reducedMotion: 'reduce' })
+        await open('提示条', '.xm-toast')
+        await page.evaluate(([name, text]) => {
+          if (name) document.querySelector('.xm-overlay-root').setAttribute(name, 'true')
+          document.querySelector('.xm-toast > span').textContent = text
+          // 名字中间没有空格，断不了行的时候最容易伸出去。
+        }, [attribute, `已导出 1,204 条，文件名 ${'quarterly-sales-report_'.repeat(9)}.csv`])
+        const [toast, action, controls] = [await boxOf(page.locator('.xm-toast')), await boxOf(page.locator('.xm-toast > button')), await boxOf(page.locator('.xm-window-controls').first())]
+        const measured = JSON.stringify({ toast, action, controls })
+        assert.ok(toast.left >= contentLeft && toast.right <= controls.left, measured)
+        assert.ok(action.right <= toast.right && action.bottom <= toast.bottom && toast.bottom <= 96, measured)
+      })
+    }
+  }
 }
