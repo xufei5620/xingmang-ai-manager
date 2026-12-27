@@ -31,7 +31,7 @@ export const credentialGuides: Readonly<Record<MailProviderId, CredentialGuide>>
   },
   gmail: {
     host: 'myaccount.google.com', credentialName: '应用专用密码', addressPlaceholder: '名字@gmail.com',
-    steps: [{ title: '登录 Google 账号网页', note: '需能访问 Google' }, { title: '开启两步验证' }, { title: '新建应用专用密码，名称填写“星芒”', note: '企业版 Gmail 可能不支持' }, { title: '复制 16 位授权码' }],
+    steps: [{ title: '登录 Google 账号网页', note: '需能访问 Google' }, { title: '进入“安全性”，开启两步验证' }, { title: '新建应用专用密码，名称填写“星芒”', note: '企业版 Gmail 可能不支持' }, { title: '复制 16 位授权码' }],
     picture: { title: '安全性', subtitle: '应用专用密码', rows: ['两步验证', '应用专用密码'], target: 1, action: '开启' },
   },
 }
