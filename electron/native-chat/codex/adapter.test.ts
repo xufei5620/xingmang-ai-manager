@@ -244,6 +244,10 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       scenario: {
         hitGatewayOnTurn: true,
         emitActionItem: true,
+        skills: [
+          { name: 'code-review', description: '', path: '/skills/code-review/SKILL.md', scope: 'user', enabled: true },
+          { name: 'skill.helper', description: '', path: '/skills/helper/SKILL.md', scope: 'user', enabled: true },
+        ],
         streamDeltas: [
           { channel: 'reasoning', delta: 'step 1' },
           { channel: 'text', delta: 'hello world' },
@@ -332,7 +336,11 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       text: '$code-review $skill.helper\n\ninspect repo',
       text_elements: [],
     })
-    expect(turnInput[1]).toEqual({ type: 'localImage', path: trustedShotPath })
+    expect(turnInput.slice(1)).toEqual([
+      { type: 'skill', name: 'code-review', path: '/skills/code-review/SKILL.md' },
+      { type: 'skill', name: 'skill.helper', path: '/skills/helper/SKILL.md' },
+      { type: 'localImage', path: trustedShotPath },
+    ])
     expect(JSON.stringify(turnInput)).not.toContain('renderer-spoofed-shot.png')
     expect((turnStarts[0]?.params as Record<string, unknown>).collaborationMode).toEqual({
       mode: 'plan',
@@ -351,6 +359,59 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(fs.existsSync(path.join(codexHome, 'auth.json'))).toBe(false)
 
     await guard.close()
+  })
+
+  describe('skills chosen for a message', () => {
+    const report = { name: '周报整理', description: '', path: '/skills/weekly/SKILL.md', scope: 'user', enabled: true }
+
+    async function openWith(skills: ReadonlyArray<Record<string, unknown>> | null) {
+      const projectDir = trackTempDir('xm-codex-skills-')
+      const { adapter, logFile } = makeAdapterForScenario({
+        scenario: { skills, streamDeltas: [{ channel: 'text', delta: 'done' }] },
+      })
+      const guard = createNativeChatGuard(adapter)
+      const opened = await guard.openOrResumeSession({ projectFolder: projectDir, modelId: 'gpt-5', permissionMode: 'ask' })
+      if (!opened.ok) throw new Error('not opened')
+      return {
+        guard, projectDir,
+        send: (requestId: string, skillIds: readonly string[]) => guard.sendMessage({ requestId, nativeSessionId: opened.data.nativeSessionId, text: '整理这一周', skillIds }),
+        logged: (type: string) => readJsonLines(logFile).filter((line) => line.type === type).map((line) => line.params as Record<string, unknown>),
+      }
+    }
+
+    it('asks Codex itself where the skill is, for the folder of this conversation, and sends exactly that one', async () => {
+      const ownCopy = { ...report, path: '/project/.codex/skills/weekly/SKILL.md', scope: 'repo' }
+      const { guard, projectDir, send, logged } = await openWith([ownCopy, report, { ...report, name: 'PDF 处理', path: '/skills/pdf/SKILL.md' }])
+      expect(await send('first', ['周报整理', 'PDF 处理'])).toMatchObject({ ok: true, data: { accepted: true } })
+      expect(logged('skills/list')).toEqual([{ cwds: [projectDir], forceReload: true }])
+      expect(logged('turn/start')[0]?.input).toEqual([
+        // A name with a space in it cannot be mentioned in the text. The item alone is enough.
+        { type: 'text', text: '$周报整理\n\n整理这一周', text_elements: [] },
+        { type: 'skill', name: '周报整理', path: '/skills/weekly/SKILL.md' },
+        { type: 'skill', name: 'PDF 处理', path: '/skills/pdf/SKILL.md' },
+      ])
+      await guard.close()
+    })
+
+    it.each([
+      ['removed or renamed', []],
+      ['turned off', [{ ...report, enabled: false }]],
+      ['listed without a place', [{ ...report, path: '' }]],
+      ['only one that came with the folder', [{ ...report, scope: 'repo' }]],
+      ['not listed by this version', null],
+    ])('sends nothing when the skill is %s, and says so', async (_, skills) => {
+      const { guard, send, logged } = await openWith(skills)
+      expect(await send('first', ['周报整理'])).toMatchObject({ ok: false, error: { code: 'SKILL_UNAVAILABLE' } })
+      expect(logged('turn/start')).toEqual([])
+      await guard.close()
+    })
+
+    it('does not ask for the list when no skill was chosen', async () => {
+      const { guard, send, logged } = await openWith([report])
+      expect(await send('first', [])).toMatchObject({ ok: true })
+      expect([logged('skills/list'), logged('turn/start')[0]?.input]).toEqual([[], [{ type: 'text', text: '整理这一周', text_elements: [] }]])
+      await guard.close()
+    })
   })
 
   it('aligns modelProviderName automatically on thread/resume after -32600 provider mismatch', async () => {

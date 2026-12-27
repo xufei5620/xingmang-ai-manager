@@ -135,6 +135,7 @@ export const uiBridgeInvokeChannels = {
   chatSelectAttachments: 'xingmang-ui:chat.selectAttachments',
   chatRemoveAttachment: 'xingmang-ui:chat.removeAttachment',
   chatSelectProjectFolder: 'xingmang-ui:chat.selectProjectFolder',
+  chatOpenProjectFolder: 'xingmang-ui:chat.openProjectFolder',
   chatListConversations: 'xingmang-ui:chat.listConversations',
   chatGetConversation: 'xingmang-ui:chat.getConversation',
   chatGetFileChangeDiff: 'xingmang-ui:chat.getFileChangeDiff',

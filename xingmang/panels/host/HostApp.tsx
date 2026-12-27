@@ -169,6 +169,9 @@ export function HostApp(props: HostAppProps) {
   const messages = useMessages(domains && hostState.authenticated && openFeatures.has('messages') ? domains.messages : null, owner)
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
 
+  const skills = domains && hostState.authenticated && readyDomains.includes('skills') ? domains.skills : null
+  useEffect(() => chat?.connectSkills(skills), [chat, skills])
+
   useEffect(() => {
     if (!activeBridge || !chat) return
     const mounted = mountHostSession(activeBridge, { updateState: setHostState, chat, onPageRequested: (page) => requestPage.current(page) })
@@ -441,6 +444,11 @@ export function HostApp(props: HostAppProps) {
           // 过期时“登录已过期”的卡片已经在上面了；软件还没发现过期的，请客户自己退出再登。
           onSignIn={() => hostState.phase !== 'expired' && notify('请在账号菜单中退出登录，然后重新登录')}
           onOpenAgents={() => openPage('agents', 'page')}
+          onOpenSkills={() => openPage('skills', 'page')}
+          onUseProvider={(providerId) => {
+            chat.selectProvider(providerId)
+            openPage('home', 'sidebar')
+          }}
           onNotify={notify}
         />
       )
@@ -459,6 +467,8 @@ export function HostApp(props: HostAppProps) {
         onOpenConversation={openConversation}
         onOpenPending={() => openConversation(pendingMessageId)}
         onOpenTeamwork={openTeamwork}
+        onOpenAgents={() => openPage('agents', 'page')}
+        onOpenSkills={() => openPage('skills', 'page')}
         onNotify={notify}
       />
     )

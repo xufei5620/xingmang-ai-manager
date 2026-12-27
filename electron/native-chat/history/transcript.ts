@@ -120,7 +120,7 @@ export type HistoryTurnEnd =
   | { readonly kind: 'failed'; readonly error: unknown }
 
 export interface HistoryTurnBuilder {
-  user(id: string, text: string, at: string, attachments?: readonly ChatMessageAttachmentInput[]): void
+  user(id: string, text: string, at: string, attachments?: readonly ChatMessageAttachmentInput[], skillIds?: readonly string[]): void
   text(id: string, text: string, at: string): void
   reasoning(id: string, text: string, at: string, durationMs?: number | null): void
   notice(id: string, text: string, at: string): void
@@ -215,9 +215,10 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
   }
 
   return {
-    user(id, text, at, attachments) {
+    user(id, text, at, attachments, skillIds) {
       const draft = push(id, 'user', text, at)
       if (attachments && attachments.length > 0) draft.attachments = attachments
+      if (skillIds && skillIds.length > 0) draft.skillIds = skillIds
     },
     text(id, text, at) {
       if (text.trim()) push(id, 'assistant', text, at)

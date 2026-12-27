@@ -49,6 +49,8 @@ export interface ComposerProvider {
   planModeLabel?: string
   /** 附了图片时要说明的一句，例如图片在官方软件里看不到。 */
   imageNotice?: string
+  /** 能随消息使用技能，每条最多几个。不能用的不写。 */
+  usesSkills?: { max: number }
 }
 
 /**
@@ -88,6 +90,9 @@ export interface ComposerSkill {
   icon: IconName
   color: string
   background: string
+  summary?: string
+  /** 选好了、现在却用不了的原因，写在标签上。 */
+  unavailable?: string
 }
 
 export type VoiceInputState =

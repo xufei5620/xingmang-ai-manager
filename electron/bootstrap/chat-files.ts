@@ -6,6 +6,7 @@ import type { NativeChatServiceOptions } from '../native-chat/service'
 import { writeAtomicSafeUtf8File } from '../safe-local-data'
 import type { ChatAttachmentKind } from '../ui-bridge/core/chat-contract'
 import { nativeChatImageCodec } from './ai-services'
+import { createDomainExternalShell } from './ui-domains/external-shell'
 
 const imageExtensions = ['png', 'jpg', 'jpeg', 'webp']
 const textExtensions = ['txt', 'md', 'csv', 'json', 'log', 'xml', 'yaml', 'yml', 'html', 'css', 'js', 'ts', 'py', 'java', 'c', 'cpp', 'cs', 'go', 'rs', 'sql', 'ini', 'toml']
@@ -21,9 +22,13 @@ export function buildAttachmentFilters(kinds: readonly ChatAttachmentKind[]): Ar
   ]
 }
 
-/** 首页对话要用的系统对话框和剪贴板：加附件、导出对话。路径只在主进程里，不给界面。 */
-export function createChatFileHost(parentWindow: () => BrowserWindow | null): Required<Pick<NativeChatServiceOptions, 'attachments' | 'saveExport'>> {
+/** 首页对话要用的系统对话框、文件管理器和剪贴板：加附件、导出对话、打开选好的文件夹。路径只在主进程里，不给界面。 */
+export function createChatFileHost(parentWindow: () => BrowserWindow | null): Required<Pick<NativeChatServiceOptions, 'attachments' | 'saveExport' | 'openFolder'>> {
   return {
+    // 跟别处的“打开文件夹”同一种办法。没确认是平常权限的，一律交给资源管理器。
+    openFolder: (directory, mode) => createDomainExternalShell({
+      platform: process.platform, windowsExecution: { mode: mode ?? 'trusted-only', highIntegrity: mode !== 'same-user' },
+    }).openPath(directory),
     attachments: {
       codec: nativeChatImageCodec,
       readLocalFile: (filePath, maximumBytes) => readBoundedOwnedFile(filePath, maximumBytes),

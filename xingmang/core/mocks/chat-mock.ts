@@ -2668,6 +2668,16 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       })
     },
 
+    async openProjectFolder(input: { readonly folderId: string }) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const staged = stagedFolders.get(input?.folderId)
+      if (!staged || staged.ownerSlot !== accountSlot(lease) || staged.sessionRevision !== lease.sessionRevision) {
+        return uiErr('PROJECT_FOLDER_NOT_FOUND', '这次选择已过期，请重新选择文件夹。')
+      }
+      return uiOk({ opened: true as const })
+    },
+
     async listConversations(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()

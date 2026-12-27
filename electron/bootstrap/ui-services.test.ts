@@ -506,6 +506,7 @@ describe('ui-services bootstrap host', () => {
       chat.selectAttachments(),
       chat.removeAttachment({ attachmentId: 'att-1' }),
       chat.selectProjectFolder(),
+      chat.openProjectFolder({ folderId: 'folder-1' }),
       chat.listConversations(),
       chat.getConversation({ conversationId: 'c1' }),
       chat.createConversation({ providerId: 'claude', billingSourceKind: 'xingmang-account' }),

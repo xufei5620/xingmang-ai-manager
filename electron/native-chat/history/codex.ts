@@ -13,6 +13,7 @@ import {
   resolveCodexLaunchHome,
 } from '../codex/launch-config'
 import { startCodexLoopbackGateway } from '../codex/loopback-gateway'
+import { isPlainSkillName, splitSkillMentions } from '../skill-names'
 import {
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NativeChatAdapterError,
@@ -74,8 +75,10 @@ function secondsToIso(value: unknown, fallback: string): string {
 function readUserInput(item: Record<string, unknown>, messageId: string): {
   text: string
   attachments: ChatMessageAttachmentInput[]
+  skillIds: string[]
 } {
   const texts: string[] = []
+  const skills = new Set<string>()
   const attachments: ChatMessageAttachmentInput[] = []
   function attach(name: string, kind: ChatMessageAttachmentInput['kind'], sizeBytes: number): void {
     attachments.push({ attachmentId: `history:${messageId}:${attachments.length + 1}`, name, kind, sizeBytes })
@@ -89,9 +92,12 @@ function readUserInput(item: Record<string, unknown>, messageId: string): {
       else texts.push(text(part.text))
     } else if (part.type === 'localImage' || part.type === 'image') {
       attach(part.type === 'localImage' ? path.basename(text(part.path)) || '图片' : '图片', 'image', 0)
-    }
+    } else if (part.type === 'skill' && isPlainSkillName(part.name)) skills.add(part.name)
   }
-  return { text: texts.join('\n'), attachments }
+  // 发送时把技能名写在了最前面，那一行不是客户自己打的。
+  const said = splitSkillMentions(texts.join('\n'))
+  for (const name of said.skillIds) skills.add(name)
+  return { text: said.text, attachments, skillIds: [...skills] }
 }
 
 function stepStatus(status: unknown): HistoryStepResult['status'] | null {
@@ -153,7 +159,7 @@ function addCodexItem(turn: HistoryTurnBuilder, item: unknown, turnTime: string)
   switch (item.type) {
     case 'userMessage': {
       const input = readUserInput(item, id)
-      turn.user(id, input.text, at, input.attachments)
+      turn.user(id, input.text, at, input.attachments, input.skillIds)
       return true
     }
     case 'agentMessage':

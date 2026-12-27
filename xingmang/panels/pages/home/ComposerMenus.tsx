@@ -4,8 +4,8 @@ import { classNames } from '../../ui/class-names'
 import { Button, MenuRow, Segmented, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ProviderBadge } from '../../ui/ProviderLogo'
-import { SkillTile } from '../../ui/SkillTile'
 import { formatContextSize, resolveComposer } from './composer-state'
+import { SkillsMenu, type SkillMenuState } from './SkillsMenu'
 import type { ComposerFolder, ComposerProvider, ComposerSelection, ComposerSkill, VoiceInputState } from './types'
 
 interface ChoiceProps {
@@ -206,6 +206,8 @@ export interface AddMenuOptions {
   folderId: string | null
   skills: ReadonlyArray<ComposerSkill>
   chosenSkillIds: ReadonlyArray<string>
+  /** 技能读到哪了、这个 AI 用不用得了。不给就只列 `skills`。 */
+  skillMenu?: SkillMenuState
   /** 没在设置里打开过、已经能用、这次对话正在用。 */
   desktopControl: 'off' | 'ready' | 'on'
 }
@@ -254,15 +256,7 @@ export function AddMenu(props: AddMenuProps) {
     return (
       <>
         <SubmenuHeading title="使用技能" onBack={() => setSubmenu(null)} />
-        <div className="composer-skills">
-          {props.skills.map((skill) => (
-            <button key={skill.id} type="button" role="menuitemcheckbox" aria-checked={props.chosenSkillIds.includes(skill.id)} className="xm-menu-row" onClick={() => props.onSkillToggle(skill.id)}>
-              <SkillTile icon={skill.icon} color={skill.color} background={skill.background} size={26} />
-              <span className="xm-spacer">{skill.name}</span>
-              {props.chosenSkillIds.includes(skill.id) && checked}
-            </button>
-          ))}
-        </div>
+        <SkillsMenu skills={props.skills} chosenSkillIds={props.chosenSkillIds} menu={props.skillMenu} onSkillToggle={props.onSkillToggle} />
       </>
     )
   }

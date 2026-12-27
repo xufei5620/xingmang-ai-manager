@@ -42,6 +42,8 @@ export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjec
    * runs out after half an hour.
    */
   inspect(lease: UiAccountLease, folderId: string | null): UiResult<Project, ChatErrorCode>
+  /** Where a folder that was just chosen is, to show it to the customer. Says which of the things that can be wrong with it is. */
+  locate(lease: UiAccountLease, folderId: string): UiResult<string, ChatErrorCode>
   verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   /** The same, but fails with the reason to tell the customer. */
   confirm(lease: UiAccountLease, conversation: IndexedConversation): Promise<void>
@@ -183,6 +185,15 @@ function folderIsGone(folder: string): boolean {
   }
 }
 
+function folderIsClosed(folder: string): boolean {
+  try {
+    fs.opendirSync(folder).closeSync()
+    return false
+  } catch (error) {
+    return isRecord(error) && (error.code === 'EACCES' || error.code === 'EPERM')
+  }
+}
+
 function sameProject(a: Project, b: Project): boolean {
   return a.projectPath === b.projectPath && a.projectFolder.folderId === b.projectFolder.folderId
     && a.projectFolder.displayName === b.projectFolder.displayName
@@ -296,6 +307,12 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
     }
   }
 
+  function unusedSelection(scope: Scope, folderId: string): Grant | undefined {
+    const grant = scope.staged.get(folderId)
+    const age = grant ? Date.now() - grant.createdAt : -1
+    return grant && !grant.conversationId && age >= 0 && age < selectionLifetime ? grant : undefined
+  }
+
   return {
     selectProjectFolder,
     defaultProjectFolder(lease) {
@@ -332,11 +349,24 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
         if (folderId === null || folderId === scope.defaultRef.folderId) {
           return { ok: true, data: { projectPath: workspace(scope, true), projectFolder: scope.defaultRef } }
         }
-        const grant = scope.staged.get(folderId)
-        const age = grant ? Date.now() - grant.createdAt : -1
-        if (!grant || grant.conversationId || age < 0 || age >= selectionLifetime
-          || directoryIdentity(grant.projectPath) !== grant.fingerprint) return invalid()
+        const grant = unusedSelection(scope, folderId)
+        if (!grant || directoryIdentity(grant.projectPath) !== grant.fingerprint) return invalid()
         return { ok: true, data: { projectPath: grant.projectPath, projectFolder: grant.projectFolder } }
+      } catch {
+        return invalid()
+      }
+    },
+    locate(lease, folderId) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return switched()
+      const grant = unusedSelection(scope, folderId)
+      if (!grant) return failure('PROJECT_FOLDER_NOT_FOUND', '这次选择已过期，请重新选择文件夹。')
+      if (folderIsGone(grant.projectPath)) {
+        return failure('PROJECT_FOLDER_NOT_FOUND', '这个文件夹已不存在，可能已改名、移走或删除，请重新选择。')
+      }
+      if (folderIsClosed(grant.projectPath)) return failure('INVALID_INPUT', '没有权限打开这个文件夹，请换一个文件夹。')
+      try {
+        return directoryIdentity(grant.projectPath) === grant.fingerprint ? { ok: true, data: grant.projectPath } : invalid()
       } catch {
         return invalid()
       }

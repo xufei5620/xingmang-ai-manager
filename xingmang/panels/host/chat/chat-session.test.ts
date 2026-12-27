@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { uiErr, uiOk, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
+import { uiErr, uiOk, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { createChatSession, deriveTitle } from './chat-session'
 
@@ -54,7 +54,131 @@ describe('deriveTitle', () => {
   })
 })
 
+describe('skills that go with one message', () => {
+  const report = { id: '周报整理', name: '周报整理', summary: '' }
+  const table = { id: 'table', name: 'table', summary: '' }
+  const canUseSkills = { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 2 } } as const
+
+  async function openWithSkills(chat: Partial<ChatDomainService> = {}) {
+    const opened = await open({ listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', canUseSkills), createFakeProvider('claude')])), ...chat })
+    const listForChat = vi.fn(async (_: { readonly providerId: string }): Promise<UiResult<{ readonly skills: readonly SkillForChat[] }, SkillsErrorCode>> => uiOk({ skills: [report, table] }))
+    opened.session.connectSkills({ listForChat })
+    await opened.session.loadSkills('codex')
+    return { ...opened, listForChat }
+  }
+
+  it('sends the chosen skills once and starts the next message without them', async () => {
+    const { session, sent, view, start, emit } = await openWithSkills()
+    const finish = (id: string, turnId: string, text: string) => {
+      start(id, turnId, text)
+      emit({ type: 'turn-completed', sessionRevision: 1, conversationId: id, turnId, message: createFakeMessage(`${turnId}:reply`, turnId, 'assistant', '好的'), contextUsage: { status: 'unknown', reason: 'provider-unreported' } })
+    }
+    session.toggleSkill(null, report.id)
+    session.toggleSkill(null, table.id)
+    session.toggleSkill(null, table.id)
+    session.setHomeText('整理这一周')
+    const id = await session.sendFromHome() as string
+    await settle()
+    expect(sent[0]).toMatchObject({ text: '整理这一周', skillIds: ['周报整理'] })
+    expect([session.getState().homeSkills, view(id)?.skills]).toEqual([[], []])
+    finish(id, 'turn-1', '整理这一周')
+    session.toggleSkill(id, table.id)
+    session.setText(id, '再来一份')
+    session.send(id)
+    await settle()
+    finish(id, 'turn-2', '再来一份')
+    session.setText(id, '不带技能')
+    session.send(id)
+    await settle()
+    expect(sent.slice(1).map(({ text, skillIds }) => [text, skillIds])).toEqual([['再来一份', ['table']], ['不带技能', undefined]])
+  })
+
+  it('takes no more than one message may carry', async () => {
+    const { session, notes, listForChat } = await openWithSkills()
+    listForChat.mockResolvedValue(uiOk({ skills: [report, table, { id: 'third', name: 'third', summary: '' }] }))
+    await session.loadSkills('codex')
+    for (const id of ['周报整理', 'table', 'third', 'unknown']) session.toggleSkill(null, id)
+    expect(session.getState().homeSkills.map(({ id }) => id)).toEqual(['周报整理', 'table'])
+    expect(notes).toEqual(['每条消息最多使用 2 个技能'])
+  })
+
+  it('looks again right before a conversation is made, and makes none when a skill is gone or the list cannot be read', async () => {
+    const { session, notes, sent, createConversation, listForChat } = await openWithSkills()
+    session.toggleSkill(null, report.id)
+    session.setHomeText('整理这一周')
+    listForChat.mockResolvedValueOnce(uiErr('FAILED', '技能没有读到'))
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(notes).toEqual(['没有读到技能，消息没有发送，请重试'])
+    listForChat.mockResolvedValueOnce(uiOk({ skills: [table] }))
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(session.getState()).toMatchObject({ creating: false, homeText: '整理这一周', homeSkills: [report], skillLists: { codex: { status: 'ready', items: [table] } } })
+    expect([createConversation.mock.calls, sent]).toEqual([[], []])
+  })
+
+  it('gives the words and the skills back when the main process no longer finds one', async () => {
+    const { session, notes, sendMessage, view, listForChat } = await openWithSkills()
+    session.toggleSkill(null, report.id)
+    session.setHomeText('整理这一周')
+    sendMessage.mockResolvedValueOnce(uiErr('SKILL_UNAVAILABLE', '没有找到所选的技能'))
+    const id = await session.sendFromHome() as string
+    listForChat.mockResolvedValue(uiOk({ skills: [] }))
+    await settle()
+    expect(view(id)).toMatchObject({ text: '整理这一周', skills: [report], outgoing: undefined })
+    expect(session.getState().skillLists.codex).toEqual({ status: 'ready', items: [] })
+    expect(notes).toEqual(['没有找到所选的技能'])
+  })
+
+  it('keeps the skills with a message that is sent again, under the same number', async () => {
+    const { session, sent, sendMessage, view } = await openWithSkills()
+    session.toggleSkill(null, report.id)
+    session.setHomeText('整理这一周')
+    sendMessage.mockResolvedValueOnce(uiErr('NETWORK_ERROR', '网络断开'))
+    const id = await session.sendFromHome() as string
+    await settle()
+    expect(view(id)?.outgoing?.attachments.map(({ name }) => name)).toEqual(['周报整理'])
+    session.resend(id)
+    await settle()
+    expect(sent.map(({ clientRequestId, skillIds }) => [clientRequestId, skillIds])).toEqual([['id-1', ['周报整理']], ['id-1', ['周报整理']]])
+  })
+
+  it('keeps what was chosen when the AI is changed, and forgets it for the next person', async () => {
+    const { session } = await openWithSkills()
+    session.toggleSkill(null, report.id)
+    session.selectProvider('claude')
+    expect(session.getState().homeSkills).toEqual([report])
+    session.signIn('xm:8')
+    expect(session.getState()).toMatchObject({ homeSkills: [], skillLists: {} })
+  })
+
+  it('shows the newest list when an older read comes back later', async () => {
+    const { session, listForChat } = await openWithSkills()
+    let finish: (value: UiResult<{ readonly skills: readonly SkillForChat[] }, SkillsErrorCode>) => void = () => undefined
+    listForChat.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const slow = session.loadSkills('codex')
+    listForChat.mockResolvedValueOnce(uiOk({ skills: [table] }))
+    await session.loadSkills('codex')
+    finish(uiOk({ skills: [report] }))
+    await slow
+    expect(session.getState().skillLists.codex.items).toEqual([table])
+  })
+})
+
 describe('chat session on the home page', () => {
+  it('opens the chosen folder by its number, says why it could not, and keeps the choice', async () => {
+    const openProjectFolder = vi.fn(async (_: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>> => uiOk({ opened: true }))
+    const { session, notes } = await open({
+      selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } }),
+      openProjectFolder,
+    })
+    await session.browseFolder()
+    await session.openFolder('folder-1')
+    expect([openProjectFolder.mock.calls, notes]).toEqual([[[{ folderId: 'folder-1' }]], []])
+    openProjectFolder.mockResolvedValue(uiErr('PROJECT_FOLDER_NOT_FOUND', '这个文件夹已不存在'))
+    await session.openFolder('folder-1')
+    expect(notes).toEqual(['这个文件夹已不存在'])
+    expect(session.getState().folderId).toBe('folder-1')
+  })
+
   it('sends exactly the options on screen, once, and gives the new conversation back at once', async () => {
     const { session, sent, createConversation, sendMessage, view } = await open()
     sendMessage.mockImplementation(() => new Promise(() => undefined))

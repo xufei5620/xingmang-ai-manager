@@ -60,6 +60,7 @@ const uiBridgeInvokeChannels = {
   chatSelectAttachments: 'xingmang-ui:chat.selectAttachments',
   chatRemoveAttachment: 'xingmang-ui:chat.removeAttachment',
   chatSelectProjectFolder: 'xingmang-ui:chat.selectProjectFolder',
+  chatOpenProjectFolder: 'xingmang-ui:chat.openProjectFolder',
   chatListConversations: 'xingmang-ui:chat.listConversations',
   chatGetConversation: 'xingmang-ui:chat.getConversation',
   chatGetFileChangeDiff: 'xingmang-ui:chat.getFileChangeDiff',
@@ -191,7 +192,7 @@ const uiDomainMethods = {
   works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'closeWork'],
 
   // 插件和技能（skills）
-  skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
+  skills: ['getOverview', 'listForChat', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
   canvas: [
@@ -342,6 +343,7 @@ const api: XingmangUiApi = {
     selectAttachments: (input) => invokeOptional(uiBridgeInvokeChannels.chatSelectAttachments, input),
     removeAttachment: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatRemoveAttachment, input),
     selectProjectFolder: (input) => invokeOptional(uiBridgeInvokeChannels.chatSelectProjectFolder, input),
+    openProjectFolder: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatOpenProjectFolder, input),
     listConversations: (input) => invokeOptional(uiBridgeInvokeChannels.chatListConversations, input),
     getConversation: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatGetConversation, input),
     getFileChangeDiff: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatGetFileChangeDiff, input),

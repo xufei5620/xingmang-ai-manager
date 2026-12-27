@@ -18,6 +18,8 @@ export interface ComposerActions extends AddMenuActions {
   onRemoveAttachment(id: string): void
   /** 粘贴的是图片或文件。内容由主程序去剪贴板取；还不能加附件时不给。 */
   onPasteFiles?(): void
+  /** 打开选好的工作文件夹看看。不给就没有这个按钮。 */
+  onOpenFolder?(id: string): void
   onCompact?(): void
   onTeamworkChange(enabled: boolean): void
   onVoiceDownload(): void
@@ -82,7 +84,7 @@ export function Composer(props: ComposerProps) {
   const anchor = useRef<HTMLButtonElement>(null)
   const provider = props.providers.find(({ id }) => id === props.providerId)
   const { model, efforts, effort, permission } = provider ? resolveComposer(provider, props.selection) : nothingResolved
-  const { openFeatures, voice, onUpload, onFolderChange, onCompact } = props
+  const { openFeatures, voice, onUpload, onFolderChange, onOpenFolder, onCompact } = props
   const chips = buildComposerChips({ ...props, planMode: Boolean(props.selection.planMode) })
   const sendBlock = props.sendBlockedBy ?? (props.sendsWhenReady ? undefined : findSendBlock(provider, props.selection, props.attachments))
   const ready = props.text.trim().length > 0 && sendBlock === undefined
@@ -142,6 +144,8 @@ export function Composer(props: ComposerProps) {
             <span key={chip.key}>
               <Icon name={chip.icon} size={15} />
               <span className="xm-nowrap">{chip.label}</span>
+              {chip.problem !== undefined && <em>{chip.problem}</em>}
+              {chip.remove === 'folder' && onOpenFolder && <button type="button" title="打开文件夹" aria-label="打开文件夹" onClick={() => onOpenFolder(chip.id)}><Icon name="folder-open" size={14} /></button>}
               <button type="button" title="移除" aria-label={`移除 ${chip.label}`} onClick={() => removeChip(chip)}><Icon name="x" size={13} /></button>
             </span>
           ))}
@@ -214,6 +218,7 @@ export function Composer(props: ComposerProps) {
                 folderId={props.folderId}
                 skills={props.skills}
                 chosenSkillIds={props.chosenSkillIds}
+                skillMenu={props.skillMenu}
                 desktopControl={props.desktopControl}
                 planMode={provider?.planModeLabel === undefined ? undefined : { label: provider.planModeLabel, enabled: Boolean(props.selection.planMode), onChange: (planMode) => props.onSelectionChange({ planMode }) }}
                 onUpload={onUpload && (() => act(onUpload))}

@@ -140,6 +140,7 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.chatSelectAttachments, (input: Parameters<ChatDomainService['selectAttachments']>[0]) => chat.selectAttachments(input))
   handle(uiBridgeInvokeChannels.chatRemoveAttachment, (input: Parameters<ChatDomainService['removeAttachment']>[0]) => chat.removeAttachment(input))
   handle(uiBridgeInvokeChannels.chatSelectProjectFolder, (input: Parameters<ChatDomainService['selectProjectFolder']>[0]) => chat.selectProjectFolder(input))
+  handle(uiBridgeInvokeChannels.chatOpenProjectFolder, (input: Parameters<ChatDomainService['openProjectFolder']>[0]) => chat.openProjectFolder(input))
   handle(uiBridgeInvokeChannels.chatListConversations, (input: Parameters<ChatDomainService['listConversations']>[0]) => chat.listConversations(input))
   handle(uiBridgeInvokeChannels.chatGetConversation, (input: Parameters<ChatDomainService['getConversation']>[0]) => chat.getConversation(input))
   handle(uiBridgeInvokeChannels.chatGetFileChangeDiff, (input: Parameters<ChatDomainService['getFileChangeDiff']>[0]) => chat.getFileChangeDiff(input))

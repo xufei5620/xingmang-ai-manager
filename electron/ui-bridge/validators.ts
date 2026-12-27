@@ -547,6 +547,11 @@ function validateSelectProjectFolder(args: readonly unknown[]): ChatSelectProjec
   return conversationId !== undefined ? { conversationId } : {}
 }
 
+function validateOpenProjectFolder(args: readonly unknown[]): { readonly folderId: string } {
+  const obj = requirePlainObject(requireSingleArg(args), ['folderId'], '打开文件夹参数')
+  return { folderId: requireIdentifier(obj.folderId, '文件夹标识') }
+}
+
 function validateListConversations(args: readonly unknown[]): {
   readonly providerId?: string
   readonly cursor?: string
@@ -940,6 +945,7 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.selectAttachments': validateSelectAttachments,
   'xingmang-ui:chat.removeAttachment': validateRemoveAttachment,
   'xingmang-ui:chat.selectProjectFolder': validateSelectProjectFolder,
+  'xingmang-ui:chat.openProjectFolder': validateOpenProjectFolder,
   'xingmang-ui:chat.listConversations': validateListConversations,
   'xingmang-ui:chat.getConversation': validateGetConversation,
   'xingmang-ui:chat.getFileChangeDiff': validateFileChangeRef,

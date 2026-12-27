@@ -3,12 +3,13 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { app, dialog, type BrowserWindow, type OpenDialogOptions } from 'electron'
 import type { ActiveProviderId } from '../../catalog'
-import type { CodexExtensionService } from '../../codex-extensions'
+import type { CodexExtensionService, SkillDto } from '../../codex-extensions'
 import { buildCuratedMcp, readBundledCuratedCatalog, type CuratedCatalogItem } from '../../curated-extension-catalog'
+import { isPlainSkillName } from '../../native-chat/skill-names'
 import type { ProviderExtensionMutation, ProviderExtensionService, ProviderMcpInstallConfiguration } from '../../provider-extensions'
 import { discardSkillArchiveExtractions, extractSkillArchive } from '../../skill-archive'
 import type { UiResult } from '../../ui-bridge/core/common'
-import type { SkillsDomainEvent, SkillsDomainService, SkillsErrorCode, SkillsOverview } from '../../ui-bridge/core/skills-contract'
+import type { SkillForChat, SkillsDomainEvent, SkillsDomainService, SkillsErrorCode, SkillsOverview } from '../../ui-bridge/core/skills-contract'
 import {
   buildSkillsTable,
   providersByName,
@@ -119,6 +120,19 @@ export function describeSkillFailure(error: unknown, fallback: string): string {
   if (/符号链接|硬链接|不安全的内容|目录联接/.test(message)) return '里面有链接到别处的文件，为了安全没有导入'
   if (/损坏、设有密码/.test(message)) return '压缩包打不开，可能已损坏或设有密码'
   return fallback
+}
+
+/**
+ * 名字和说明是写技能的人写的：名字不是一行平常文字的不列，说明去掉换行和看不见的字符。位置不给界面。
+ * 只列客户自己装的。项目里的那些只在那个文件夹里有，这里还不知道对话会在哪个文件夹。
+ */
+export function listSkillsForChat(skills: readonly SkillDto[]): SkillForChat[] {
+  const listed = new Map<string, SkillForChat>()
+  for (const { name, description, scope, enabled } of skills) {
+    if (scope !== 'user' || !enabled || !isPlainSkillName(name) || listed.has(name)) continue
+    listed.set(name, { id: name, name, summary: [...description.replace(/[\s\p{C}\p{Zl}\p{Zp}]+/gu, ' ').trim()].slice(0, 200).join('') })
+  }
+  return [...listed.values()]
 }
 
 export function createSkillsRuntime(
@@ -360,6 +374,15 @@ export function createSkillsRuntime(
         // 客户可能刚在别处装了工具，隔一会儿再打开这一页时在后台重读一遍，屏幕上先留着原来的。
         if (!ready || now() - readAt > staleAfterMs || isAnotherProject()) startReading(false)
         return { ok: true, data: overview() }
+      },
+      async listForChat({ providerId }) {
+        if (providerId !== 'codex') return failure('NO_TOOL', '这个 AI 暂不支持使用技能')
+        try {
+          return { ok: true, data: { skills: listSkillsForChat(await services.codex.listSkills()) } }
+        } catch (error) {
+          runtimeLog.exception('main', 'skills.chat-list-failed', error)
+          return failure('FAILED', '技能没有读到，请稍后重试', true)
+        }
       },
       async refresh() {
         startReading(true)

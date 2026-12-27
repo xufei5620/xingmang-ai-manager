@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 界面与后端统一接口方法全集（共 137 项：对话 33、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
+ * M1-01 界面与后端统一接口方法全集（共 138 项：对话 34、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
  * 其余领域按领域记在 `UI_DOMAIN_CAPABILITY_MATRIX`。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
@@ -15,6 +15,7 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.selectAttachments',
   'chat.removeAttachment',
   'chat.selectProjectFolder',
+  'chat.openProjectFolder',
   'chat.listConversations',
   'chat.getConversation',
   'chat.getFileChangeDiff',
@@ -196,6 +197,11 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '系统弹窗选择项目目录并只返回目录标识与显示名，未选择时使用默认工作目录。',
+  },
+  'chat.openProjectFolder': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '用系统的文件管理器打开刚选好的项目目录，只收目录标识；目录不在了、没有权限分开说明。',
   },
   'chat.listConversations': {
     sites: { xm: 'supported', api: 'supported' },
@@ -968,7 +974,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     note: '作品在单独隔离的窗口里打开，碰不到账号和别的文件。',
   },
   skills: {
-    methods: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer', 'subscribe'],
+    methods: ['getOverview', 'listForChat', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer', 'subscribe'],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '各家工具支持的项目不一样，以 getOverview 返回的为准。',
