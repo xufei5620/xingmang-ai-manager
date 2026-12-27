@@ -254,12 +254,12 @@ describe('close decision dialog', () => {
   // 决定单 D30：Mac 上把「托盘」说成菜单栏，Windows、Linux 不变。
   it('calls hiding the window "收到菜单栏" on macOS and keeps the tray wording elsewhere', () => {
     expect(closeDecisionDialogText('darwin', true)).toEqual({
-      detail: '收到菜单栏会保留正在执行的任务。强制退出不等待任务完成，未保存的输入不会保留。',
+      detail: '收到菜单栏会保留正在执行的任务。强制退出会中断正在执行的任务。已保存的草稿会保留，尚未保存的内容可能丢失。',
       buttons: ['收到菜单栏', '强制退出程序', '返回'],
     })
     for (const platform of ['win32', 'linux'] as const) {
       expect(closeDecisionDialogText(platform, true)).toEqual({
-        detail: '缩到托盘会保留正在执行的任务。强制退出不等待任务完成，未保存的输入不会保留。',
+        detail: '缩到托盘会保留正在执行的任务。强制退出会中断正在执行的任务。已保存的草稿会保留，尚未保存的内容可能丢失。',
         buttons: ['缩到托盘', '强制退出程序', '返回'],
       })
     }
@@ -279,7 +279,7 @@ describe('close decision dialog', () => {
   it('offers only quit and back when there is nowhere to hide the window', () => {
     for (const platform of ['win32', 'darwin', 'linux'] as const) {
       expect(closeDecisionDialogText(platform, false)).toEqual({
-        detail: '系统托盘不可用。强制退出不等待任务完成，未保存的输入不会保留。',
+        detail: '系统托盘不可用。强制退出会中断正在执行的任务。已保存的草稿会保留，尚未保存的内容可能丢失。',
         buttons: ['强制退出程序', '返回'],
       })
     }
