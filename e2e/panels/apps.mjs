@@ -119,7 +119,8 @@ export default function register({ check, open }) {
       assert.ok(await icons.count() >= 4)
       for (const icon of await icons.all()) {
         await icon.hover()
-        await tip.waitFor()
+        // 上一个图标的名字可能还挂着，等到这一个的才量。
+        await tip.filter({ hasText: await icon.getAttribute('data-tip') }).waitFor()
         const { left, right, top, bottom, cut } = await tipPlace()
         const slotLeft = await page.locator('.works-slot').evaluate((element) => element.getBoundingClientRect().left)
         const name = `${await icon.getAttribute('data-tip')} at ${size.width}`
