@@ -2,6 +2,7 @@ import { cliCatalog, type ProviderId } from './catalog'
 import type { ConnectionCheckLayer, ConnectionCheckResult } from './connection-check'
 import { networkFailureMessages } from './network-failure'
 import { describeRunningTools, type RunningToolsReport } from './running-tools'
+import { uiPageNames } from './ui-page-names'
 
 /**
  * 一键切换账号来源（首页工具行「切到当前账号 / 切回官方账号」）。
@@ -171,7 +172,7 @@ export async function switchAccountSource(
 
   function failure(prefix: string, rollbackFailure: string | null): Error {
     return new Error(rollbackFailure
-      ? `${prefix}自动恢复也未完成（${rollbackFailure}），请在「设置 › 备份迁移」中恢复切换前的备份。`
+      ? `${prefix}自动恢复也未完成（${rollbackFailure}），请在${uiPageNames().backups}中恢复切换前的备份。`
       : `${prefix}已恢复到切换前的配置。`)
   }
 

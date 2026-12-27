@@ -1,5 +1,6 @@
 import { Notification, type NotificationConstructorOptions } from 'electron'
 import { describeUpdateDiskShortfall } from './disk-space-copy'
+import { uiPageNames } from './ui-page-names'
 import type { UpdateSnapshot } from './updater'
 
 export interface DesktopNotificationCapability {
@@ -110,9 +111,9 @@ export function updateDesktopNotification(snapshot: UpdateSnapshot, autoUpdate =
       stage: snapshot.phase,
       title,
       body: snapshot.phase === 'downloaded'
-        ? `新版 ${version} 已下载，请前往「设置 › 版本更新」点击「安装新版本」。`
+        ? `新版 ${version} 已下载，请前往「设置 › 版本更新」点击「${uiPageNames().openInstaller}」。`
         : autoUpdate
-          ? `新版 ${version} 正在后台下载，下载完成后请前往「设置 › 版本更新」点击「安装新版本」。`
+          ? `新版 ${version} 正在后台下载，下载完成后请前往「设置 › 版本更新」点击「${uiPageNames().openInstaller}」。`
           : `版本 ${version} 已可下载。`,
     }
   }
@@ -124,7 +125,7 @@ export function updateDesktopNotification(snapshot: UpdateSnapshot, autoUpdate =
       version,
       stage: 'downloaded',
       title,
-      body: standardAccountUpdateNotice,
+      body: standardAccountUpdateNotice.replace('重启并安装', uiPageNames().restartToUpdate),
     }
   }
   return {

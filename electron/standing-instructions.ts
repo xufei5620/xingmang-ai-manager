@@ -16,12 +16,12 @@ import { providerConfigRoot, type ProviderConfigRoots } from './codex-home'
 import { MAX_NATIVE_CONFIG_BYTES, executeFilePlans, normalizeProviderConfigRoots } from './config-files-context'
 import type { FilePlan } from './config-files'
 import { assertNoReparseComponents, ensureSafeDataDirectory } from './safe-local-data'
+import { uiPageNames } from './ui-page-names'
 
 export const STANDING_INSTRUCTIONS_MAX_LENGTH = 2000
 export const STANDING_INSTRUCTIONS_MARKER = '星芒AI管理工具：给 AI 的长期嘱咐'
 const START_TAG = `${STANDING_INSTRUCTIONS_MARKER}（开始）`
 const END_TAG = `${STANDING_INSTRUCTIONS_MARKER}（结束）`
-const START_LINE = `<!-- ${START_TAG}。此段内容请在星芒「设置 › 工具管理」中修改，在此直接修改将在下次保存时被覆盖；此段以外的内容星芒不会改动。 -->`
 const END_LINE = `<!-- ${END_TAG} -->`
 const BYTE_ORDER_MARK = '﻿'
 
@@ -81,6 +81,11 @@ export function standingInstructionsFile(provider: ActiveProviderId, roots: Prov
   }
 }
 
+// 认这一段只看里面的 START_TAG，后面这句话怎么改都认得出以前写下的，下次保存时整行换成新的。
+function startLine(): string {
+  return `<!-- ${START_TAG}。此段内容请在星芒${uiPageNames().standingInstructions}中修改，在此直接修改将在下次保存时被覆盖；此段以外的内容星芒不会改动。 -->`
+}
+
 interface MarkedRange {
   start: number
   end: number
@@ -138,7 +143,7 @@ export function buildStandingInstructionsContent(existing: string | null, text: 
   const bom = existing?.startsWith(BYTE_ORDER_MARK) ? BYTE_ORDER_MARK : ''
   const body = existing === null ? '' : existing.slice(bom.length)
   const eol = body.includes('\r\n') ? '\r\n' : '\n'
-  const block = text ? [START_LINE, ...text.split('\n'), END_LINE].join(eol) : ''
+  const block = text ? [startLine(), ...text.split('\n'), END_LINE].join(eol) : ''
   const lines = sourceLines(body)
   const range = existing === null ? null : findMarkedRange(lines.map((line) => line.text))
   if (!range) {
