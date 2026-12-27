@@ -15,7 +15,7 @@ import { buildDetail, buildDraft, buildSummary, findNewFiles, listRecentRuns, re
 import { COMPANION_LIMITS, type ChatQuestionItem, type CompanionAvatar, type CompanionDetail, type CompanionDomainEvent, type CompanionDomainService, type CompanionDraft, type CompanionErrorCode, type CompanionOverview, type CompanionResultBlock, type CompanionSourceFile, type UiAccountLease, type UiResult } from './contract'
 import { appendAnswer, createCustomEngine, createDescribeEngine } from './custom-engine'
 import { createNewsEngine } from './news-engine'
-import { buildPrintPage, ensureOutputFolder, isSavedOutput, saveOutput } from './outputs'
+import { buildPrintPage, ensureOutputFolder, isFolderThere, isSavedOutput, OutputRootMissingError, saveOutput } from './outputs'
 import { listSourceFiles } from './source-files'
 import { createTidyEngine } from './tidy-engine'
 import { countTidyFiles, isRealFolder, listTidyFiles, normalizeFolderName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
@@ -35,17 +35,18 @@ export interface BotsServiceOptions {
   /** 登录、退出、换账号都要叫一次。返回取消函数。 */
   readonly onAccountChanged: (listener: () => void) => () => void
   readonly folders: FolderGuardContext
-  readonly places: { readonly downloads: string; readonly desktop: string }
+  /** 系统的“下载”“桌面”在哪里，找不到返回 null。每次用到都会再问。 */
+  readonly findPlace: (place: 'downloads' | 'desktop') => string | null
   readonly isElevated: () => boolean
-  /** 系统的选文件夹窗口，取消返回 null。 */
-  readonly chooseFolder: () => Promise<string | null>
+  /** 系统的选文件夹窗口，取消返回 null。`reason` 写在窗口上，告诉客户为什么要选。 */
+  readonly chooseFolder: (reason?: string) => Promise<string | null>
   readonly openPath: (target: string) => Promise<void>
   /** 用系统浏览器打开。只会收到客户自己加的网站上的文章地址。 */
   readonly openExternal: (url: string) => Promise<void>
   /** 弹系统的打印窗口。给的是一整页，没有脚本，也不引外面的东西。 */
   readonly printHtml: (html: string) => Promise<void>
-  /** 系统的“文档”文件夹，Bot 写出的文件放在它里面。 */
-  readonly documents: string
+  /** 系统的“文档”文件夹在哪里，Bot 写出的文件放在它里面。找不到返回 null，每次用到都会再问。 */
+  readonly findDocuments: () => string | null
   readonly web: WebReader
   /** “开机自动启动”开着没有。 */
   readonly startsWithComputer: () => boolean
@@ -74,6 +75,8 @@ const presets = {
   news: { name: '每日资讯', avatar: 'news', description: '每天从您添加的网站挑选相关内容' },
 } as const
 
+const placeNames = { downloads: '下载', desktop: '桌面' } as const
+
 const defaultFamily = 'deepseek'
 const draftAvatars = ['owl', 'crane', 'pink'] as const
 const avatars: readonly CompanionAvatar[] = ['owl', 'crane', 'pink', 'mail', 'news', 'tidy']
@@ -99,10 +102,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   const isEnabled = options.isEnabled ?? (() => true)
   const listeners = new Set<(event: CompanionDomainEvent) => void>()
   const undoTokens = new Map<string, string>()
+  /** 找不到“文档”时客户另选的位置。“文档”找得到就还用“文档”，重开软件后重新问。 */
+  let otherOutputRoot: string | null = null
   const engines = {
     tidy: createTidyEngine({ folders, isElevated: options.isElevated, now: () => now().getTime() }),
     news: createNewsEngine({ web: options.web, now }),
-    custom: createCustomEngine({ folders, web: options.web, now, save: (bot, fileName, blocks) => saveOutput(options.documents, bot.name, fileName, blocks) }),
+    custom: createCustomEngine({ folders, web: options.web, now, save: (bot, fileName, blocks) => inOutputRoot((root) => saveOutput(root, bot.name, fileName, blocks)) }),
     describe: createDescribeEngine(),
   }
   /** 每个 Bot 的文件夹里最近一次看到有什么。只有名字和大小，不存盘。 */
@@ -319,6 +324,22 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     if (session.list().length >= COMPANION_LIMITS.maxCompanions) throw new BotRequestError('LIMIT_REACHED', `最多添加 ${COMPANION_LIMITS.maxCompanions} 个 Bot`)
   }
 
+  function listOutputRoots(): readonly string[] {
+    return [options.findDocuments(), otherOutputRoot].filter((root): root is string => root !== null)
+  }
+
+  /** 依次试“文档”和客户另选的位置。文件夹还在却没做成的是别的原因，照实往外报，不换地方。 */
+  async function inOutputRoot<T>(work: (root: string) => T | Promise<T>): Promise<T> {
+    for (const root of listOutputRoots()) {
+      try {
+        return await work(root)
+      } catch (error) {
+        if (isFolderThere(root)) throw error
+      }
+    }
+    throw new OutputRootMissingError()
+  }
+
   /** 选中的编号换成名字。编号对不上的、读不了的一律不收。 */
   function readSelection(botId: string, fileIds: readonly string[]): readonly string[] {
     const files = new Map((scans.get(botId) ?? []).map((file) => [file.fileId, file]))
@@ -334,10 +355,18 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     const outputs = bot.result?.kind === 'custom' ? bot.result.outputs : []
     const output = outputs.find((candidate) => candidate.fileId === fileId)
     if (!output) throw new BotRequestError('REQUEST_NOT_FOUND', '没有可以打开的文件')
-    let target = output.path
-    if (target === null || !isSavedOutput(options.documents, target)) {
-      const written = await saveOutput(options.documents, bot.name, output.name, bot.result!.kind === 'custom' ? (bot.result as StoredCustomResult).blocks : [])
-        .catch(() => { throw new BotRequestError('OPERATION_FAILED', '无法保存到“文档”文件夹') })
+    const { path: saved } = output
+    let target = saved !== null && listOutputRoots().some((root) => isSavedOutput(root, saved)) ? saved : null
+    if (target === null) {
+      const save = (root: string) => saveOutput(root, bot.name, output.name, bot.result!.kind === 'custom' ? (bot.result as StoredCustomResult).blocks : [])
+      const written = await inOutputRoot(save).catch(async (error: unknown) => {
+        if (!(error instanceof OutputRootMissingError)) throw new BotRequestError('OPERATION_FAILED', '无法保存到“文档”文件夹')
+        const chosen = await options.chooseFolder('没有找到“文档”文件夹，请选择其他保存位置')
+        if (chosen === null) throw new BotRequestError('FOLDER_UNAVAILABLE', error.message)
+        const file = await save(chosen).catch(() => { throw new BotRequestError('OPERATION_FAILED', '无法保存到这个文件夹，请选择其他位置') })
+        otherOutputRoot = chosen
+        return file
+      })
       target = written
       await session.update(bot.botId, (latest) => latest.result?.kind === 'custom'
         ? { ...latest, result: { ...latest.result, outputs: latest.result.outputs.map((candidate) => candidate.fileId === output.fileId ? { ...candidate, path: written } : candidate) } }
@@ -364,7 +393,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
   async function refreshPlaces(): Promise<void> {
     const time = now().getTime()
-    tidyPlaces = await Promise.all((['downloads', 'desktop'] as const).map(async (place) => ({ place, fileCount: await countTidyFiles(options.places[place], folders, time) })))
+    tidyPlaces = await Promise.all((['downloads', 'desktop'] as const).map(async (place) => {
+      const folder = options.findPlace(place)
+      return { place, fileCount: folder === null ? null : await countTidyFiles(folder, folders, time) }
+    }))
   }
 
   /** 新建时先用能用的那一家，省得一上来就要改。 */
@@ -623,7 +655,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       if (bot.kind !== 'tidy') throw invalid()
       if (activity) throw new BotRequestError('ALREADY_RUNNING', '正在运行，请稍后再试')
       requireMovable()
-      const chosen = place === 'other' ? await options.chooseFolder() : options.places[place]
+      const chosen = place === 'other' ? await options.chooseFolder() : options.findPlace(place)
+      if (place !== 'other' && (chosen === null || !isFolderThere(chosen))) {
+        throw new BotRequestError('FOLDER_UNAVAILABLE', `没有找到“${placeNames[place]}”文件夹，请检查所在的硬盘是否接好，或选择其他文件夹`)
+      }
       if (chosen === null) return
       const target = resolveTidyFolder(chosen, folders)
       await listTidyFiles(target, folders, now().getTime())
@@ -795,8 +830,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const { session } = await open()
       const live = findBot(session, readId(fields, 'companionId'))
       if (fields.fileId === undefined) {
-        const folder = await Promise.resolve().then(() => ensureOutputFolder(options.documents, live.bot.name))
-          .catch(() => { throw new BotRequestError('OPERATION_FAILED', '无法打开输出文件夹') })
+        const folder = await inOutputRoot((root) => ensureOutputFolder(root, live.bot.name)).catch((error: unknown) => {
+          if (error instanceof OutputRootMissingError) throw new BotRequestError('FOLDER_UNAVAILABLE', error.message)
+          throw new BotRequestError('OPERATION_FAILED', '无法打开输出文件夹')
+        })
         await options.openPath(folder)
       } else await openResultFile(session, live, readId(fields, 'fileId'))
       return null

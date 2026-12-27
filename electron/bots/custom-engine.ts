@@ -7,7 +7,7 @@ import { cleanLine } from './bot-input'
 import { botLimits, type StoredBot, type StoredCustomResult } from './bot-schema'
 import { COMPANION_LIMITS, type CompanionResultBlock } from './contract'
 import { parseCustomAnswer } from './custom-answer'
-import { toFileName } from './outputs'
+import { OutputRootMissingError, toFileName } from './outputs'
 import { readSourceFiles, sourceLimits, type SourceContent } from './source-files'
 import type { DataTable } from './tables'
 import { describeMemories, parseJsonAnswer } from './tidy-classify'
@@ -153,16 +153,19 @@ export function createCustomEngine({ folders, web, now, save }: CustomEngineOpti
       report({ steps, completedSteps: steps.length - 1, currentLabel: '保存结果' })
       const name = parsed.fileName === null ? null : `${toFileName(parsed.fileName)}.xlsx`
       let path: string | null = null
+      let summary = parsed.summary.slice(0, 100)
       if (name !== null && !bot.draft) {
         try {
           path = await save(bot, name, parsed.blocks)
-        } catch {
-          throw new BotStepError('other', '保存结果', '无法保存到“文档”文件夹')
+        } catch (error) {
+          if (!(error instanceof OutputRootMissingError)) throw new BotStepError('other', '保存结果', '无法保存到“文档”文件夹')
+          // AI 已经用过了，结果留给客户看。点打开时再存，那时能另选位置。
+          summary = `${summary}（文件未保存：没有找到“文档”文件夹）`
         }
         signal.throwIfAborted()
       }
       const result: StoredCustomResult = { kind: 'custom', blocks: parsed.blocks, outputs: name === null ? [] : [{ fileId: randomUUID(), name, path }] }
-      return { outcome: 'completed', summary: parsed.summary.slice(0, 100), changes: { result, question: null, ...(bot.draft && { draft: { ...bot.draft, revision: bot.draft.revision + 1, phase: 'reviewing' as const, failedAt: null, failureMessage: null } }) } }
+      return { outcome: 'completed', summary, changes: { result, question: null, ...(bot.draft && { draft: { ...bot.draft, revision: bot.draft.revision + 1, phase: 'reviewing' as const, failedAt: null, failureMessage: null } }) } }
     },
   }
 }

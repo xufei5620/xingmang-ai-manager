@@ -5,9 +5,10 @@ import type { UiDomainEnvironment } from './types'
 
 const calls = vi.hoisted(() => ({
   direct: vi.fn(async () => ''), brokered: vi.fn(async () => undefined), administrator: vi.fn(async () => true),
+  getPath: vi.fn((_name: string) => '/customer'),
   options: null as BotsServiceOptions | null,
 }))
-vi.mock('electron', () => ({ app: { getPath: () => '/customer' }, dialog: {}, safeStorage: {}, shell: { openPath: calls.direct, openExternal: calls.direct } }))
+vi.mock('electron', () => ({ app: { getPath: calls.getPath }, dialog: {}, safeStorage: {}, shell: { openPath: calls.direct, openExternal: calls.direct } }))
 vi.mock('../../system-shell', async (original) => {
   const { createExternalShellLauncher } = await original<typeof import('../../system-shell')>()
   return {
@@ -52,5 +53,22 @@ describe('opening files and pages for the customer', () => {
     calls.administrator.mockResolvedValue(false)
     await open()
     expect([calls.brokered.mock.calls.length, calls.direct.mock.calls.length]).toEqual([0, 2])
+  })
+})
+
+describe('finding the folders of the customer', () => {
+  it.each(['desktop', 'documents', 'downloads'])('still starts when the system cannot name the %s folder, and asks again each time', async (missing) => {
+    calls.administrator.mockResolvedValue(false)
+    calls.getPath.mockImplementation((name) => {
+      if (name === missing) throw new Error(`Failed to get '${name}' path`)
+      return `/customer/${name}`
+    })
+    await open()
+    const { findPlace, findDocuments } = calls.options!
+    const find = () => ({ desktop: findPlace('desktop'), documents: findDocuments(), downloads: findPlace('downloads') })
+    const all = { desktop: '/customer/desktop', documents: '/customer/documents', downloads: '/customer/downloads' }
+    expect(find()).toEqual({ ...all, [missing]: null })
+    calls.getPath.mockImplementation((name) => `/customer/${name}`)
+    expect(find()).toEqual(all)
   })
 })

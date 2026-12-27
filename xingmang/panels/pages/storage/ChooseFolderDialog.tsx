@@ -22,24 +22,37 @@ interface ChooseFolderDialogProps {
 
 export function ChooseFolderDialog({ service, isWindows, replacing, lost = false, onFind, onClose }: ChooseFolderDialogProps) {
   const [places, setPlaces] = useState<readonly StoragePlace[]>()
+  const [listed, setListed] = useState(false)
   const [selectedId, setSelectedId] = useState<string>()
   const [syncAccepted, setSyncAccepted] = useState(false)
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
   const selected = places?.find(({ placeId }) => placeId === selectedId)
+  const canConfirm = !!selected && !selected.current && (!selected.syncedBy || syncAccepted)
 
   useEffect(() => {
+    // A progress update can recreate the service. Keep this dialog’s list
+    // and selection: a second enumeration gives the same places new ids.
+    if (listed) return
     let current = true
     void service.listPlaces().then((result) => {
       if (!current) return
-      setPlaces((picked) => [...(result.ok ? result.data : []), ...(picked ?? [])])
-      if (result.ok) setSelectedId((id) => id ?? result.data[0]?.placeId)
-      else setFailure(result.error.customerMessage)
+      setListed(true)
+      setPlaces((picked) => {
+        const known = picked ?? []
+        const choices = result.ok ? result.data : []
+        const alreadyPicked = known.some((place) => place.current)
+        return [...choices.filter((place) => !alreadyPicked || !place.current), ...known]
+      })
+      if (result.ok) {
+        const initial = replacing ? result.data.find((place) => place.current) : result.data[0]
+        setSelectedId((id) => id ?? initial?.placeId)
+      } else setFailure(result.error.customerMessage)
     }, () => {
       if (current) setPlaces((picked) => picked ?? [])
     })
     return () => { current = false }
-  }, [service])
+  }, [service, replacing, listed])
 
   function select(placeId: string) {
     setSelectedId(placeId)
@@ -54,7 +67,7 @@ export function ChooseFolderDialog({ service, isWindows, replacing, lost = false
       if (!result.ok) return { ok: false, message: result.error.customerMessage }
       const place = result.data
       if (place) {
-        setPlaces((known) => [...(known ?? []), place])
+        setPlaces((known) => [...(known ?? []).filter((entry) => !place.current || !entry.current), place])
         select(place.placeId)
       }
       return { ok: true }
@@ -63,7 +76,7 @@ export function ChooseFolderDialog({ service, isWindows, replacing, lost = false
   }
 
   async function confirm() {
-    if (!selected) return
+    if (!canConfirm) return
     setFailure(undefined)
     const outcome = await run(async () => {
       const result = await service.chooseFolder({ placeId: selected.placeId, syncedConfirmed: syncAccepted, lostConfirmed: lost })
@@ -83,7 +96,7 @@ export function ChooseFolderDialog({ service, isWindows, replacing, lost = false
         <>
           <Button disabled={pending} onClick={() => void browse()}><Icon name="folder-search" size={16} />选择其他位置</Button>
           <span className="xm-spacer" />
-          <Button variant="primary" disabled={pending || !selected || (selected.syncedBy !== null && !syncAccepted)} onClick={() => void confirm()}>{lost ? '确认更换' : replacing ? '更换' : '使用此位置'}</Button>
+          <Button variant="primary" disabled={pending || !canConfirm} onClick={() => void confirm()}>{lost ? '确认更换' : replacing ? '更换' : '使用此位置'}</Button>
         </>
       )}
     >
@@ -108,7 +121,7 @@ export function ChooseFolderDialog({ service, isWindows, replacing, lost = false
         {!places && <p className="storage-note" role="status">正在查找可用位置</p>}
         {places?.length === 0 && !failure && <p className="storage-note">没有找到合适的位置，请选择其他位置</p>}
       </div>
-      {selected?.syncedBy && (
+      {selected?.syncedBy && !selected.current && (
         <button type="button" role="checkbox" aria-checked={syncAccepted} className="settings-check-line storage-sync" onClick={() => setSyncAccepted(!syncAccepted)}>
           <i><Icon name="check" size={13} /></i>
           <span>此位置由 {selected.syncedBy} 同步，作品可能被上传、移走或占用。仍要使用</span>

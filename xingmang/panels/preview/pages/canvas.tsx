@@ -111,6 +111,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     submissions.current += 1
     notify({ text: `已提交 ${submissions.current} 次` })
   }
+  const [editOutputs, setEditOutputs] = useState(screen.editOutputs)
   function stopTurn() {
     if (!screen.finishesOnStop) return notYet()
     setTurns((current) => current.map((turn) => ({ ...turn, outputs: turn.outputs.map((output) => output.status === 'done' ? output : { id: output.id, status: 'done', url: sampleEditable.url }) })))
@@ -206,10 +207,10 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         backgrounds={sampleBackgrounds}
         options={options}
         start={editTool ? { tool: editTool } : screen.edit}
-        outputs={screen.editOutputs}
+        outputs={editOutputs}
         onPickImage={notYet}
-        onStop={notYet}
-        onRetry={notYet}
+        onStop={() => setEditOutputs((current) => current?.map((output) => output.status === 'queued' ? { id: output.id, status: 'failed', charge: 'not-charged' } : output))}
+        onRetry={submitted}
         onCheck={notYet}
         onSubmit={submitted}
         onCrop={(box) => void cropSample(editing, box).then((image) => {

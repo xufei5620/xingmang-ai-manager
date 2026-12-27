@@ -1,6 +1,7 @@
 import type { ButtonHTMLAttributes, ReactNode, Ref } from 'react'
 import { classNames } from './class-names'
 import { Icon, type IconName } from './Icon'
+import type { SubmitOnceShown } from './use-submit-once'
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'plain' | 'primary' | 'quiet' | 'danger'
@@ -9,6 +10,19 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 export function Button({ variant = 'plain', small, className, type = 'button', ...rest }: ButtonProps) {
   return <button type={type} className={classNames('xm-button', variant !== 'plain' && variant, small && 'small', className)} {...rest} />
+}
+
+interface SettlingButtonProps extends Omit<ButtonProps, 'onClick'> {
+  guard: SubmitOnceShown
+  onSubmit(): void
+}
+
+/**
+ * 会花钱、又刚在手底下冒出来的按钮。没到时候显示成灰的，点了不算。
+ * 不用 disabled：那样 Tab 会跳过它，读屏也念不到。
+ */
+export function SettlingButton({ guard, onSubmit, className, ...rest }: SettlingButtonProps) {
+  return <Button className={classNames(!guard.ready && 'settling', className)} aria-disabled={!guard.ready || undefined} onClick={(event) => guard.submit(event, onSubmit)} {...rest} />
 }
 
 interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {

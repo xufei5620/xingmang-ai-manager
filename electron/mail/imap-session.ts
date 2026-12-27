@@ -17,7 +17,7 @@ const failureMessages: Readonly<Record<MailConnectionFailure, string>> = { crede
 export class MailConnectionError extends Error {
   readonly failure: MailConnectionFailure
 
-  constructor(failure: MailConnectionFailure) {
+  constructor(failure: MailConnectionFailure, readonly detail?: 'inbox-denied') {
     // 服务器的原话可能带着邮箱地址，不往外带（I13）。
     super(failureMessages[failure])
     this.name = 'MailConnectionError'
@@ -283,7 +283,11 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
     if (!/^\* OK\b/i.test(greeting.response.text)) throw new MailConnectionError('unreachable')
     await login()
     if (needsClientId) await run('ID', '("name" "Xingmang" "version" "1.0" "vendor" "Xingmang")')
-    const { ok, untagged } = await run('EXAMINE', 'INBOX')
+    const { ok, text, untagged } = await run('EXAMINE', 'INBOX')
+    // 已登录，不能让定时收信把它当作授权码失效。只有明确拒绝访问时才换连接提示。
+    if (/^NO (?:\[NOPERM\](?: |$)|(?:\[ALERT\] )?(?:EXAMINE )?(?:Access denied|Unsafe Login)\b)/i.test(text)) {
+      throw new MailConnectionError('unreachable', 'inbox-denied')
+    }
     const uidValidity = untagged.map(({ text }) => /\[UIDVALIDITY (\d{1,10})\]/i.exec(text)?.[1]).find((value) => value !== undefined)
     if (!ok || uidValidity === undefined) throw new MailConnectionError('unreachable')
 

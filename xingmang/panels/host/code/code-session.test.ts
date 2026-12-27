@@ -74,6 +74,27 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
 }
 
 describe('coding page session', () => {
+  it('opens a project folder once until completion and drops an error after reconnecting', async () => {
+    const { session, api, notify } = createFixture()
+    const disconnect = session.connect(api)
+    const first = session.openFolder('shop')
+    const repeated = session.openFolder('shop')
+    const other = session.openFolder('other')
+    await Promise.all([first, repeated, other])
+    expect(api.openFolder).toHaveBeenCalledTimes(2)
+    await session.openFolder('shop')
+    expect(api.openFolder).toHaveBeenCalledTimes(3)
+    disconnect()
+    const fail = session.connect({ ...api, openFolder: async () => refused('SAVE_FAILED', '上次连接的错误') })
+    const old = session.openFolder('shop')
+    fail()
+    const stop = session.connect(api)
+    await Promise.all([old, session.openFolder('shop')])
+    expect(api.openFolder).toHaveBeenCalledTimes(4)
+    expect(notify).not.toHaveBeenCalled()
+    stop()
+  })
+
   it('starts from the saved windows, and from the unfinished conversations when nothing was saved', async () => {
     const saved = { windowIds: ['b'], panel: 'changes' as const, panelWidth: 400 }
     const { session, api, layout } = createFixture({

@@ -5,7 +5,7 @@ import { ProviderBadge, ProviderLogo, type ProviderLogoName } from '../../../ui/
 import { ScrollArea } from '../../../ui/ScrollArea'
 import { BlockNotice, SpendButton } from '../GenerationControls'
 import { Picture } from '../Picture'
-import { useSubmitOnce } from '../use-submit-once'
+import { useSubmitOnce } from '../../../ui/use-submit-once'
 import type { AssistantPlanItem, AssistantState, CanvasFeatures, GenerationOptions } from '../types'
 
 const suggestions: ReadonlyArray<{ text: string; needs?: 'image' | 'video' }> = [
@@ -47,7 +47,7 @@ function AssistantReply({ state, options, onAdd, onGenerate }: Pick<CreationAssi
       <div className="canvas-assistant-summary">{state.summary}</div>
       {state.items.length > 0 && <div className="canvas-card">{state.items.map((item) => <PlanRow key={item.id} item={item} faded={item.status !== 'done'} />)}</div>}
       {state.status === 'planned' && state.items.length > 0 && <div><Button variant="primary" onClick={() => once(onAdd)}><Icon name="plus" size={16} />添加到画布</Button></div>}
-      {state.status === 'added' && <><BlockNotice options={options} /><div><SpendButton task="image" options={options} label={`生成 ${state.items.length} 张`} work={`生成 ${state.items.length} 张图片`} onSubmit={onGenerate} /></div></>}
+      {state.status === 'added' && <><BlockNotice options={options} /><div><SpendButton task="image" options={options} label={`生成 ${state.items.length} 张`} work={`生成 ${state.items.length} 张图片`} replaces onSubmit={onGenerate} /></div></>}
     </>
   )
 }

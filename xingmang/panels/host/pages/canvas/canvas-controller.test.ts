@@ -1737,6 +1737,26 @@ describe('canvas controller, single pages', () => {
     expect(controller.getState().assets.map(({ assetId }) => assetId)).toEqual(['a', 'b'])
   })
 
+  it('brings back every picture of one go when the newest notice is taken back, and only those', async () => {
+    const { fake, toasts, controller } = await open()
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1_000)
+    fake.assets.push(...['a', 'b', 'c', 'd'].map((id) => sampleAsset(id)))
+    controller.open('assets')
+    await settleWork()
+    await controller.assets.remove('a')
+    clock.mockReturnValue(20_000)
+    await controller.assets.remove('b')
+    clock.mockReturnValue(22_000)
+    await controller.assets.remove('c')
+    expect(toasts.at(-1)).toMatchObject({ text: '已删除 2 个素材', actionLabel: '撤销' })
+    toasts.at(-1)?.onAction?.()
+    await settleWork()
+    expect(fake.service.restoreAsset.mock.calls).toEqual([[{ assetId: 'b' }], [{ assetId: 'c' }]])
+    await controller.assets.remove('d')
+    expect(toasts.at(-1)).toMatchObject({ text: '已删除', actionLabel: '撤销' })
+    clock.mockRestore()
+  })
+
   it('can still look up an earlier kit picture after a newer one was made, and says where it is', async () => {
     const { fake, texts, controller } = await open()
     await controller.kit.pick('product')

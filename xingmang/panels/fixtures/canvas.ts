@@ -306,6 +306,8 @@ export const canvasExtraScreens: Readonly<Record<string, CanvasScreen>> = {
   noBalance: { section: 'edit', block: 'insufficient-balance', edit: { tool: 'background', prompts: { background: '傍晚海边，微风' } } },
   notSaved: { ...board, saveProblem: 'failed' },
   imageUnconfirmed: { section: 'image', output: { id: 'second-2', status: 'unconfirmed' } },
+  editQueued: { section: 'edit', edit: { tool: 'angle' }, editOutputs: [{ id: 'edit-1', status: 'queued' }] },
+  editFailed: { section: 'edit', edit: { tool: 'angle' }, editOutputs: [{ id: 'edit-1', status: 'failed', charge: 'not-charged' }] },
   editUnconfirmed: { section: 'edit', edit: { tool: 'angle' }, editOutputs: [{ id: 'edit-1', status: 'unconfirmed' }, { id: 'edit-2', status: 'failed', charge: 'not-charged', message: '图片太大，换一张再试' }] },
   nodeStates: { ...board, boardId: 'states' },
   upscaled: { section: 'upscale', upscaled: true },

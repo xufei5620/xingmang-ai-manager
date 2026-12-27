@@ -65,6 +65,18 @@ describe('plugins page', () => {
     expect(draw({ state: ready([{ ...sampleSkills[0], summary }]) })).toContain(`title="${summary}"`)
   })
 
+  it('labels a saved connection as view only when its tool is absent', () => {
+    const connection = {
+      ...samplePlugins[0], listed: false, name: 'shop', summary: '您自己添加的连接',
+      installs: [{ id: 'x', toolName: 'Codex', enabled: true, canToggle: false, canRemove: false, note: '未安装' }],
+    }
+    const markup = draw({ state: ready([connection]), initialTab: 'mine' })
+    expect(markup).toContain('您自己添加的连接')
+    expect(markup).toContain('仅查看')
+    expect(markup).not.toContain('工具自带')
+    expect(markup).not.toContain('role="switch"')
+  })
+
   it('does not draw a switch for something that comes with the tool', () => {
     const builtin = { ...sampleSkills[0], listed: false, installs: [{ id: 'x', toolName: 'Codex', enabled: true, canToggle: false, canRemove: false }] }
     const markup = draw({ state: ready([builtin]) })

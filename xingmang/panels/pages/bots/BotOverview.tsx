@@ -4,6 +4,7 @@ import { useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, usePending } from './ActionButton'
 import { BirdTile } from './BotParts'
 import { BotScene, type PerchedBird } from './BotScene'
@@ -30,6 +31,8 @@ export function DescribeBox({ initialRequest = '', voiceButton, onDescribe }: De
   const input = useRef<HTMLInputElement>(null)
   const [pending, run] = usePending()
   const empty = request.trim() === ''
+  // 已经交给 AI 去写的、点例子填进去的，丢了也不用重打。
+  useUnsavedText('Bot 的描述', !empty && !pending && request.trim() !== initialRequest.trim() && !examples.includes(request))
   function submit(event: FormEvent) {
     event.preventDefault()
     if (!empty) run(() => onDescribe(request.trim()))

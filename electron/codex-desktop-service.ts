@@ -175,8 +175,6 @@ const maximumCodexDesktopAppManifestBytes = 512 * 1024
 const codexDesktopInstallKey = 'desktop:codex:install'
 /** Mac 上工具箱以 root 身份运行时不装：装出来的应用归 root，客户自己的账号更新不了它。 */
 const codexDesktopMacRootMessage = '请使用您日常登录 Mac 的账号重新打开星芒，再安装 Codex 桌面端。'
-/** Mac 上检测没做完，说不准装没装：点「打开」和点「安装」时都照这句说。 */
-const codexDesktopDetectionUnfinishedMessage = 'Codex 桌面端检测未完成，请重新检测后再试'
 // 下载可以随时丢掉，Add-AppxPackage 不行：它中途被杀会留下一个装了一半的包，
 // 之后既打不开也更新不了。这是拒绝取消时给用户看的原因。
 const codexDesktopInstallSealReason = '正在安装 Codex 桌面端，此步骤中断将留下未安装完成的程序，请等待安装结束。'
@@ -270,10 +268,7 @@ export function describeCodexDesktopLaunchFailure(
     ? 'Codex 启动后随即退出，未出现窗口'
     : 'Codex 未能启动'
   return `${codexDesktopNotStartedPrefix}：等待 ${outcome.waitedSeconds} 秒，${what}。`
-    + '请关闭所有 Codex 窗口后点击「重试」。'
-    + `如需确认是否为 Codex 自身问题，可在开始菜单中搜索「${resolveCodexDesktopStartMenuName(startMenuName)}」并直接打开：`
-    + '如同样无法打开，则为 Codex 当前版本的问题，可等待微软商店更新，或先使用 Codex CLI；'
-    + '如开始菜单中可以打开而星芒中无法打开，请联系客服。'
+    + uiPageNames().codexDesktopLaunchHelp(resolveCodexDesktopStartMenuName(startMenuName))
 }
 
 export interface CodexDesktopActivationFailureSummary {
@@ -3007,18 +3002,18 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     }
     if (platform === 'darwin') {
       const current = await detectMacosCodexApp(stagedBundlePath ? { stagedBundlePath } : undefined).catch(() => null)
-      if (!current || current.detectionFailed || current.detectionError) throw new Error(codexDesktopDetectionUnfinishedMessage)
+      if (!current || current.detectionFailed || current.detectionError) throw new Error(uiPageNames().codexDesktopDetectionUnfinished)
       if (current.app) return current.app
     } else {
       const probe = await detectWindowsCodexPackage().catch(() => null)
-      if (!probe || probe.error) throw new Error(codexDesktopDetectionUnfinishedMessage)
+      if (!probe || probe.error) throw new Error(uiPageNames().codexDesktopDetectionUnfinished)
       if (probe.value) return probe.value
-      if (probe.confirmedAbsent !== true) throw new Error(codexDesktopDetectionUnfinishedMessage)
+      if (probe.confirmedAbsent !== true) throw new Error(uiPageNames().codexDesktopDetectionUnfinished)
     }
     // 安装登记和实际进程可能不同步。不能用首页扫描把未知进程状态折成「没开」。
     const running = await probeDesktopRunning(platform, 'workbench').catch(() => null)
     if (running === true) throw new Error('Codex 桌面端正在运行，请先自行退出后重新检测')
-    if (running !== false) throw new Error(codexDesktopDetectionUnfinishedMessage)
+    if (running !== false) throw new Error(uiPageNames().codexDesktopDetectionUnfinished)
     return null
   }
 
@@ -3117,7 +3112,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     const installedProbe = await detectWindowsCodexPackage()
     workbench?.assertCurrent()
     if (workbench && (installedProbe.error || (!installedProbe.value && installedProbe.confirmedAbsent !== true))) {
-      throw new WorkbenchCodexInstallStopped(null, new Error(codexDesktopDetectionUnfinishedMessage))
+      throw new WorkbenchCodexInstallStopped(null, new Error(uiPageNames().codexDesktopDetectionUnfinished))
     }
     const installed = installedProbe.value
     if (installed) {
@@ -3181,7 +3176,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     })
     const installedPackage = await verifyInstalledCodexDesktop(downloaded.version, detectWindowsCodexPackage).catch((cause: unknown) => {
       // 安装命令已经成功交回，验证失败时无法断言「没装」，工作台不能接着换一路重装。
-      if (workbench) throw new WorkbenchCodexInstallStopped(null, new Error(codexDesktopDetectionUnfinishedMessage, { cause }))
+      if (workbench) throw new WorkbenchCodexInstallStopped(null, new Error(uiPageNames().codexDesktopDetectionUnfinished, { cause }))
       throw cause
     })
     invalidateCodexDesktopManifestCache()
@@ -3538,7 +3533,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         assertNewInstallCurrent: workbench.assertCurrent,
       } : {}),
       ...(detectionUnfinished
-        ? { detectionUnfinished: { message: codexDesktopDetectionUnfinishedMessage, rejectedPaths: current?.rejectedPaths ?? [] } }
+        ? { detectionUnfinished: { message: uiPageNames().codexDesktopDetectionUnfinished, rejectedPaths: current?.rejectedPaths ?? [] } }
         : {}),
       // 先从星芒自己的存储桶下（国内直连）；只有问官方那一路接下载线路。
       ...(bucketDownloads ? { bucket: bucketDownloads } : {}),
@@ -3663,7 +3658,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         currentProbe.confirmedAbsent === true,
       )
       if (!firstInstall && !currentPackage) {
-        throw new Error('已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重新检测」后重试')
+        throw new Error(uiPageNames().codexDesktopVersionUnreadable)
       }
     }
     const previousVersion = currentPackage?.version ?? null
@@ -4030,7 +4025,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       // Reuse the bundle/architecture/OpenAI-signature verifier and bind
       // LaunchServices to that exact app, rather than a PATH or bundle alias.
       const desktopApp = await inspectCodexDesktop()
-      if (desktopApp.detectionFailed) throw new Error(codexDesktopDetectionUnfinishedMessage)
+      if (desktopApp.detectionFailed) throw new Error(uiPageNames().codexDesktopDetectionUnfinished)
       if (!desktopApp.installed || !desktopApp.path) {
         throw new Error('未检测到 Codex 桌面端，请先安装 Codex App 后重新检测')
       }

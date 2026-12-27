@@ -110,7 +110,10 @@ export function PluginsPage(props: PluginsPageProps) {
   function switchAction(item: ExtensionItem) {
     if (item.busy) return addAction(item)
     const on = combinedSwitch(item)
-    if (on === null) return <span className="plugins-builtin">工具自带</span>
+    if (on === null) {
+      const savedConnection = item.kind === 'plugin' && item.installs.some(({ note }) => note === '未安装')
+      return <span className="plugins-builtin">{savedConnection ? '仅查看' : '工具自带'}</span>
+    }
     return <Switch checked={on} label={`使用 ${item.name}`} onChange={(enabled) => props.onToggle(item.id, installsToToggle(item, enabled), enabled)} />
   }
 

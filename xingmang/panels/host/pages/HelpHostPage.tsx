@@ -12,6 +12,7 @@ import type { LogEntry } from '../../pages/logs/types'
 import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
 import type { UiDomainApi } from '../bridge'
+import { useOpenActions } from '../open-actions'
 import { diagnosisRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 import {
@@ -36,6 +37,7 @@ const homeScreen: HelpScreen = { id: 'home' }
 /** 帮助、解决步骤、检测修复、运行日志是一页里的四屏：来回走时草稿和检测结果都还在。 */
 function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPageProps<'diagnostics'>) {
   const { diagnostics } = domains
+  const openWebsite = useOpenActions(diagnostics)
   const [trail, setTrail] = useState<readonly HelpScreen[]>([homeScreen])
   const [view, setView] = useState<HelpView>({ query: '', categoryId: null })
   const [check, setCheck] = useState(emptyCheck)
@@ -245,8 +247,8 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
         onContactSupport={openSupport}
         onOpenSupportInBrowser={() => runHostAction(diagnostics.openLink({ link: 'support' }))}
         onOpenLogs={openLogs}
-        onOpenTerms={() => void diagnostics.openLink({ link: 'terms' })}
-        onOpenPrivacy={() => void diagnostics.openLink({ link: 'privacy' })}
+        onOpenTerms={() => void openWebsite('terms', () => diagnostics.openLink({ link: 'terms' }))}
+        onOpenPrivacy={() => void openWebsite('privacy', () => diagnostics.openLink({ link: 'privacy' }))}
         onNotify={showToast}
       />
     )

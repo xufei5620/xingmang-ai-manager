@@ -182,7 +182,10 @@ function installFakeBridge() {
         },
         storage: {
           getState: async () => ok(folder),
-          listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
+          listPlaces: async () => ok([
+            { placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null },
+            { placeId: 'place-c', displayLocation: 'C 盘 · 个人文件夹 · 星芒AI素材', availableBytes: 38 * 1024 ** 3, onSystemDisk: true, syncedBy: null, current: folder.state === 'ready' },
+          ]),
           browseForExistingFolder: record('findStorage', async () => ok(null)),
           chooseFolder: record('chooseStorage', async () => { setFolder({ state: 'moving', progress: { files: 3, totalFiles: 12, bytes: 25, totalBytes: 100 } }); return ok(folder) }),
           measureOlderCopies: async () => ok({ bytes: olderBytes }),
@@ -517,6 +520,38 @@ export default function register({ check, open }) {
     assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: '回答尽量简洁' }]])
   })
 
+  check('instructions half written are asked about before the settings close', async (page) => {
+    await openSettings(page, {}, '对话偏好')
+    const editor = page.getByRole('dialog', { name: '自定义指令' })
+    const text = editor.getByRole('textbox', { name: '自定义指令' })
+    const question = page.getByRole('dialog', { name: '有没保存的内容' })
+    const close = () => settings(page).getByRole('button', { name: '关闭', exact: true }).click()
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    await text.fill('回答尽量简洁')
+    await page.keyboard.press('Escape')
+    await settings(page).getByText('有未保存的修改').waitFor()
+    // 去看别的页不算离开，关设置才算。
+    await settings(page).getByRole('button', { name: '通用设置', exact: true }).click()
+    await close()
+    await question.getByText('自定义指令还没保存').waitFor()
+    await question.getByRole('button', { name: '继续编辑' }).click()
+    await settings(page).getByRole('button', { name: '对话偏好', exact: true }).click()
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    assert.equal(await text.inputValue(), '回答尽量简洁')
+    await page.keyboard.press('Escape')
+    await close()
+    await question.waitFor()
+    await readTheQuestion(page)
+    await question.getByRole('button', { name: '不保存' }).click()
+    await settings(page).waitFor({ state: 'detached' })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    await settings(page).waitFor()
+    await close()
+    await settings(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'saveInstructions'), [])
+  })
+
   check('an API key is created, copied and tested without ever being shown', async (page) => {
     await openSettings(page, {}, 'API Key')
     await settings(page).getByText('尾号 7f21，已使用 $3.20').waitFor()
@@ -653,6 +688,19 @@ export default function register({ check, open }) {
     assert.equal(await settings(page).getByRole('button', { name: '查看用量' }).count(), 0)
     await settings(page).getByRole('button', { name: '更换素材文件夹' }).click()
     const dialog = page.getByRole('dialog', { name: '选择素材文件夹' })
+    const current = dialog.getByRole('radio', { name: /C 盘/ })
+    await current.waitFor()
+    assert.equal(await current.isChecked(), true)
+    const change = dialog.getByRole('button', { name: '更换', exact: true })
+    assert.equal(await change.isEnabled(), false)
+    await page.evaluate(() => window.fakeHost.setFolder({ waitingWorks: 1 }))
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    assert.equal(await dialog.getByRole('radio').count(), 2)
+    assert.equal(await current.isChecked(), true)
+    await dialog.getByRole('radio', { name: /D 盘/ }).click()
+    assert.equal(await change.isEnabled(), true)
+    await current.click()
+    assert.equal(await change.isEnabled(), false)
     await dialog.getByRole('radio', { name: /D 盘/ }).click()
     await dialog.getByRole('button', { name: '更换', exact: true }).click()
     await settings(page).getByText('已复制 3/12 个文件').waitFor()
@@ -919,7 +967,18 @@ export default function register({ check, open }) {
     await page.getByText('1 个对话正在进行').waitFor()
     assert.equal((await called(page, 'switchAccount')).length, 0)
     await page.getByRole('button', { name: '取消', exact: true }).click()
-    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    // 「继续切换」压在「添加账号」和最后一个账号上，双击的第二下不能算。
+    const cards = await page.locator('.account-switcher > .xm-popover-card').evaluateAll((all) => all.map((card) => { const { paddingTop, marginTop } = getComputedStyle(card); return `${paddingTop} ${marginTop}` }))
+    assert.deepEqual(cards, ['6px 0px', '6px 7px'])
+    const question = page.getByRole('alertdialog', { name: '切换账号' })
+    await page.getByRole('menuitem', { name: '添加账号' }).dblclick()
+    await question.waitFor()
+    assert.equal(await page.getByLabel('密码', { exact: true }).count(), 0)
+    await question.getByRole('button', { name: '取消' }).click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).dblclick()
+    await question.waitFor()
+    assert.equal((await called(page, 'switchAccount')).length, 0)
+    await readTheQuestion(page)
     await page.getByRole('button', { name: '继续切换' }).click()
     await page.getByText('已切换到 小林').waitFor()
     assert.equal((await called(page, 'switchAccount')).length, 1)

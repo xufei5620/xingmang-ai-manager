@@ -25,6 +25,7 @@ import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLog
 import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { createObservable } from '../observable'
+import { createOpenActions } from '../open-actions'
 import { joinExtras, noExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
 import { createDraftKeeper, joinWords } from './draft-keeper'
 import { replayEvents } from './pending-events'
@@ -219,6 +220,7 @@ export type ChatSession = ReturnType<typeof createChatSession>
 export function createChatSession(options: ChatSessionOptions) {
   const { chat, notify, now } = options
   const store = createObservable<ChatSessionState>(emptyChatState)
+  const folders = createOpenActions()
   const ledgers = new Map<string, SendLedger>()
   const loads = new Map<string, { events: ChatDomainEvent[] }>()
   const buffers = new Map<string, ReturnType<typeof createEventBuffer>>()
@@ -671,6 +673,7 @@ export function createChatSession(options: ChatSessionOptions) {
 
   function clear() {
     generation += 1
+    folders.reset()
     // 在清画面之前停下，清空的那一下不能当成客户自己删掉的。
     drafts.stop()
     for (const buffer of buffers.values()) buffer.clear()
@@ -696,6 +699,7 @@ export function createChatSession(options: ChatSessionOptions) {
      */
     signIn(next: string | null) {
       if (next === owner && next !== null) {
+        folders.reset()
         // 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。字还在屏幕上，少了文件夹要写明。
         store.setState((current) => ({ ...current, folders: [], folderId: null, homeMissing: joinExtras(current.homeMissing, toExtras([], [], folderNameOf(current))) }))
         refresh()
@@ -870,10 +874,8 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     /** 在系统的文件管理器里打开选好的文件夹。位置由主程序自己找，打不开的原因也由它说。 */
-    async openFolder(folderId: string) {
-      const started = generation
-      const result = await ask(() => chat.openProjectFolder({ folderId }))
-      if (started === generation && !result.ok) notify(result.error.customerMessage)
+    openFolder(folderId: string) {
+      return folders.open(folderId, () => chat.openProjectFolder({ folderId }), notify, unfinishedMessage)
     },
 
     async browseFolder() {

@@ -5,6 +5,7 @@ import { openProject, openWindow, type CodeWorkspaceState } from '../../pages/co
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession } from '../chat/chat-session'
 import { createObservable } from '../observable'
+import { createOpenActions } from '../open-actions'
 import { toChangesState, toCodeProject, toLayout, toWorkspace } from './code-data'
 import { decideTakeUp } from './take-up'
 
@@ -56,6 +57,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
   /** 每个项目正在等的那一次读改动，只认最后一次，晚到的旧结果不要。 */
   const changeReads = new Map<string, symbol>()
   let api: CodingApi | null = null
+  const folders = createOpenActions()
   let reads = 0
   let choosing = false
   let starting = false
@@ -172,6 +174,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
     /** 接上这一次登录的接口。同一个人重新登录会再来一次，已经打开的不动。 */
     connect(next: CodingApi): () => void {
+      folders.reset()
       api = next
       const unsubscribe = next.subscribe(({ snapshot }) => {
         // 比正在读的那一份新。
@@ -183,7 +186,10 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         unsubscribe()
         for (const projectId of [...pendingSaves.keys()]) void save(projectId)
         reads += 1
-        if (api === next) api = null
+        if (api === next) {
+          api = null
+          folders.reset()
+        }
       }
     },
 
@@ -239,8 +245,8 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       }
     },
 
-    async openFolder(projectId: string): Promise<void> {
-      take(await ask((coding) => coding.openFolder({ projectId })))
+    openFolder(projectId: string): Promise<void> {
+      return folders.open(projectId, () => ask((coding) => coding.openFolder({ projectId })), notify)
     },
 
     async setViewed(projectId: string, changeId: string, viewed: boolean): Promise<void> {

@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MacosCodexAppInspection } from './macos-codex-app'
 import { scanPowerShell, unbalancedBracket } from './powershell-script-scan.test-support'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
+import { customerSentence } from './agents/install-progress'
 import { AppSettingsStore } from './app-settings'
+import { setPageNamesUi } from './ui-page-names'
 import type { DesktopBucketPackageId } from './desktop-package-bucket'
 import { createMacosDesktopLatestVersionLookup } from './macos-desktop-app-update'
 import { InstallationQueue } from './installation-queue'
@@ -144,6 +146,25 @@ describe('Codex Desktop AppModel launch diagnostics', () => {
     expect(generic).toContain('点击「重试」')
     expect(generic).toContain('开始菜单中搜索「Codex」')
     expect(generic).toContain('联系客服')
+  })
+
+  it.each([true, false])('keeps the actual launch outcome in the 1.0 agent notice (process seen: %s)', (processSeen) => {
+    setPageNamesUi('1.0')
+    try {
+      for (const name of ['Codex', 'ChatGPT', 'X'.repeat(40)]) {
+        const reason = describeCodexDesktopLaunchFailure({ waitedSeconds: 38, processSeen }, null, false, name)
+        const shown = customerSentence(new Error(reason), '请重试或联系客服。')
+        expect(shown).toBe(reason)
+        expect(shown).toContain(processSeen ? '启动后随即退出' : '未能启动')
+        expect(shown).toContain('等待 38 秒')
+        expect(shown).toContain('点击「开始使用」')
+        expect(shown).toContain(`搜索「${name}」`)
+        expect(shown).toContain('Codex CLI')
+        expect(shown).toContain('联系客服')
+      }
+    } finally {
+      setPageNamesUi('classic')
+    }
   })
 
   it('says how long it waited and gives a start-menu check the customer can do alone', () => {

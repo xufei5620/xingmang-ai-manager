@@ -25,6 +25,15 @@ function readOwnFolders(environment: UiDomainEnvironment): readonly string[] {
   return [...new Set(folders)]
 }
 
+/** 搬去的那个盘没接上时，系统说不出这个文件夹在哪里。每次用到再问，盘接回来就能用。 */
+function findSystemFolder(name: 'downloads' | 'desktop' | 'documents'): string | null {
+  try {
+    return app.getPath(name)
+  } catch {
+    return null
+  }
+}
+
 export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRuntime<CompanionDomainService> {
   const { platform, runtimeLog, mainWindow } = environment
   const accountListeners = new Set<() => void>()
@@ -67,12 +76,13 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
       return () => { accountListeners.delete(listener) }
     },
     folders: { platform, home: os.homedir(), get ownFolders() { return readOwnFolders(environment) }, ...(platform === 'win32' && { listHiddenFiles }) },
-    places: { downloads: app.getPath('downloads'), desktop: app.getPath('desktop') },
-    documents: app.getPath('documents'),
+    findPlace: findSystemFolder,
+    findDocuments: () => findSystemFolder('documents'),
     isElevated: () => elevated,
-    async chooseFolder() {
+    async chooseFolder(reason) {
       const window = mainWindow()
-      const choice: Electron.OpenDialogOptions = { title: '选择文件夹', properties: ['openDirectory'] }
+      // Mac 的选择窗口不显示标题，只显示 message。
+      const choice: Electron.OpenDialogOptions = { title: reason ?? '选择文件夹', ...(reason !== undefined && { message: reason }), properties: ['openDirectory'] }
       const { canceled, filePaths } = window ? await dialog.showOpenDialog(window, choice) : await dialog.showOpenDialog(choice)
       return canceled ? null : filePaths[0] ?? null
     },

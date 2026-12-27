@@ -1,8 +1,10 @@
+import type { AccountStartupGate } from '../account-startup-gate'
 import { createAccountAdapter, type AccountAdapterOptions, type AccountRealmPort } from '../adapters/account'
 import type { AccountDomainService } from '../ui-bridge/contract'
 
 export interface UiAccountHostOptions extends Omit<AccountAdapterOptions, 'realmAccounts'> {
   readonly realmAccounts: AccountRealmPort
+  readonly startup?: { readonly gate: AccountStartupGate; readonly settled: Promise<void> }
   /** 客户点退出时，先停掉这个账号还在做的事、关掉付款窗口。 */
   stopAccountWork(): void
   /** 画图技能的密钥是上一个账号自己的，换了人、退出就清。自己收住错误，不抛。 */
@@ -20,8 +22,10 @@ export interface UiAccountHost {
  * 里替每次登录、换号、退出多做的两件事，两个界面换账号以后留下的东西才一样。
  */
 export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHost {
-  const { realmAccounts, stopAccountWork, clearSkillSecrets, ...adapterOptions } = options
-  const adapter = createAccountAdapter({ realmAccounts, ...adapterOptions })
+  const { realmAccounts, stopAccountWork, clearSkillSecrets, startup, ...adapterOptions } = options
+  const adapter = createAccountAdapter({ realmAccounts, ...adapterOptions, startupPending: startup?.gate.pending })
+  // 没有保存的登录时，账号本身没有变化，也要让提前放行的页面离开「恢复中」。
+  if (startup?.gate.pending()) void startup.settled.then(() => adapter.onSessionChanged())
   const { service } = adapter
 
   function currentOwner(): string | null {
@@ -44,6 +48,10 @@ export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHos
   return {
     service: {
       ...service,
+      async getSession() {
+        if (startup?.gate.pending()) await startup.gate.released
+        return service.getSession()
+      },
       login: clearsSkillSecrets((input) => service.login(input)),
       submitTwoFactorCode: clearsSkillSecrets((input) => service.submitTwoFactorCode(input)),
       reauthenticate: clearsSkillSecrets((input) => service.reauthenticate(input)),

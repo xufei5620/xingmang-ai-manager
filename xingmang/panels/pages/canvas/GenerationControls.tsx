@@ -3,13 +3,13 @@ import google from '../../assets/canvas/logos/google.svg'
 import jimeng from '../../assets/canvas/logos/jimeng.svg'
 import minimax from '../../assets/canvas/logos/minimax.svg'
 import { classNames } from '../../ui/class-names'
-import { Button, IconButton } from '../../ui/controls'
+import { Button, IconButton, SettlingButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { Picture } from './Picture'
 import { amountLabel, amountsFor, blockTexts, findModel, findProvider, maximumPrompt, providerTasks, ratiosFor, settleGeneration, sizeLabel, spendTitle, unavailableReason } from './generation-options'
-import { useSubmitOnce } from './use-submit-once'
+import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import type { GenerationLogoName, GenerationOptions, GenerationTask } from './types'
 
 const ownLogos = { google, jimeng, minimax } as const
@@ -153,16 +153,18 @@ interface SpendButtonProps extends GenerationControlProps {
   /** 还缺什么，例如没写描述。 */
   incomplete?: boolean
   submitting?: boolean
+  /** 就地顶替了别的按钮：连点前一个，第二下正好落在它上面，停手一秒才收。 */
+  replaces?: boolean
   className?: string
   onSubmit(): void
 }
 
 /** 会花钱的按钮都用它：连点只算一次，没有能用的型号、断网、没余额时按不动。 */
-export function SpendButton({ task, options, label, work, incomplete, submitting, className, onSubmit }: SpendButtonProps) {
-  const once = useSubmitOnce(submitting)
+export function SpendButton({ task, options, label, work, incomplete, submitting, replaces = false, className, onSubmit }: SpendButtonProps) {
+  const guard = useSubmitOnceShown({ replaces, submitting })
   const { model } = useGeneration({ task, options })
   const ready = !incomplete && !submitting && !options.block && model?.tasks.includes(task) === true
-  return <Button variant="primary" className={className} title={spendTitle(work)} disabled={!ready} onClick={() => once(onSubmit)}>{label}</Button>
+  return <SettlingButton guard={guard} variant="primary" className={className} title={spendTitle(work)} disabled={!ready} onSubmit={onSubmit}>{label}</SettlingButton>
 }
 
 /** 一次做几张。 */

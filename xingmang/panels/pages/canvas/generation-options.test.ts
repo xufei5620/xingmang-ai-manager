@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { blockTexts, chargeLabel, ratiosFor, settleGeneration, sizeLabel, spendTitle, unavailableReason } from './generation-options'
 import { editToolAvailable, nodeKindAvailable, sectionAvailable } from './features'
 import type { CanvasFeatures, GenerationProvider, GenerationSelection } from './types'
-import { acceptSubmit } from './use-submit-once'
+import { acceptSubmit } from '../../ui/use-submit-once'
 
 const providers: ReadonlyArray<GenerationProvider> = [
   { id: 'one', name: 'One', logo: 'openai', models: [{ id: 'fast', name: 'Fast', resolutions: ['1K'], tasks: ['image'] }, { id: 'mask', name: 'Mask', resolutions: ['1K', '2K'], tasks: ['image', 'edit', 'mask'] }] },

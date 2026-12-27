@@ -111,6 +111,48 @@ describe('building a bot', () => {
     expect(kit.requests).toHaveLength(3)
   })
 
+  describe('while the documents folder cannot be found', () => {
+    const notFound = { ok: false, error: { code: 'FOLDER_UNAVAILABLE', customerMessage: '没有找到“文档”文件夹，请检查所在的硬盘是否接好' } }
+
+    async function finished(): Promise<{ readonly companionId: string; readonly fileId: string }> {
+      const { companionId } = await enabled()
+      kit.documents = null
+      answers(result('对账单'))
+      unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+      const { result: done, currentRun } = await until(read(companionId), ({ state, currentRun: run }) => state === 'idle' && run?.outcome === 'completed')
+      expect(currentRun?.summary).toContain('文件未保存：没有找到“文档”文件夹')
+      expect((done as CompanionCustomResult).blocks[0]).toMatchObject({ value: '¥30.30' })
+      return { companionId, fileId: (done as CompanionCustomResult).outputFiles[0]!.fileId }
+    }
+
+    it('keeps the paid result, and saves it where the customer chooses without asking the model or the customer again', async () => {
+      const file = await finished()
+      const paid = kit.requests.length
+      kit.chosen = null
+      expect(await service.openOutput(file)).toMatchObject(notFound)
+      expect(await service.openOutput({ companionId: file.companionId })).toMatchObject(notFound)
+      expect(kit.opened).toEqual([])
+      kit.chosen = path.join(kit.home, '别处')
+      fs.mkdirSync(kit.chosen)
+      unwrap(await service.openOutput(file))
+      unwrap(await service.openOutput(file))
+      const saved = path.join(kit.chosen, '星芒 Bot', '销售对账')
+      expect(kit.opened).toEqual([path.join(saved, '对账单.xlsx'), path.join(saved, '对账单.xlsx')])
+      unwrap(await service.openOutput({ companionId: file.companionId }))
+      expect(kit.opened[2]).toBe(saved)
+      expect(kit.reasons).toEqual(Array(2).fill('没有找到“文档”文件夹，请选择其他保存位置'))
+      expect(kit.requests).toHaveLength(paid)
+    })
+
+    it('uses it again as soon as the disk is back', async () => {
+      const file = await finished()
+      kit.documents = path.join(kit.home, 'Documents')
+      unwrap(await service.openOutput(file))
+      expect(kit.opened).toEqual([path.join(kit.documents, '星芒 Bot', '销售对账', '对账单.xlsx')])
+      expect(kit.reasons).toEqual([])
+    })
+  })
+
   // 点了「重启并安装」没装成，星芒还开着：配置页上的那份要能接着做完。
   describe('while an update is called off', () => {
     it('goes on from the same config, folder and result', async () => {

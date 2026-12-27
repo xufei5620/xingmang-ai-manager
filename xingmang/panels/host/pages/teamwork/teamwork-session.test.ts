@@ -22,6 +22,18 @@ async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, task
 }
 
 describe('teamwork page session', () => {
+  it('opens each teamwork location once while pending and allows a retry after rejection', async () => {
+    const showInFolder = vi.fn<TeamworkDomains['teamwork']['showInFolder']>(async () => ({ ok: true as const, data: null }))
+      .mockRejectedValueOnce(new Error('offline'))
+    const f = await fixture({ showInFolder })
+    await Promise.all([f.session.showInFolder(null), f.session.showInFolder(null), f.session.showInFolder('work.txt')])
+    expect(showInFolder.mock.calls.map(([input]) => input.location)).toEqual([null, 'work.txt'])
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith('操作未完成，请重试')
+    await f.session.showInFolder(null)
+    expect(showInFolder).toHaveBeenCalledTimes(3)
+    f.stop()
+  })
+
   it('follows this teamwork only and never goes back to an older state', async () => {
     const f = await fixture()
     f.emit(snapshot(4))

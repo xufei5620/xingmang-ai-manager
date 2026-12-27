@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { activeProviderIds, type ActiveProviderId } from '../../catalog'
-import type { SkillDto } from '../../codex-extensions'
+import type { McpServerDto, SkillDto } from '../../codex-extensions'
 import type { CuratedCatalogItem } from '../../curated-extension-catalog'
 import type { ProviderExtensionItem, ProviderExtensionKind, ProviderExtensionsSnapshot } from '../../provider-extensions'
 import type { SkillItem, SkillItemCategory, SkillItemInstall } from '../../ui-bridge/core/skills-contract'
@@ -24,6 +24,8 @@ export interface ToolExtensions {
 }
 
 export type ToolReadings = Partial<Record<ActiveProviderId, ToolExtensions | 'failed'>>
+
+export type SavedCodexConnection = Pick<McpServerDto, 'name' | 'enabled'>
 
 export interface InstalledCopy {
   readonly provider: ActiveProviderId
@@ -85,6 +87,7 @@ interface Draft {
   summary: string
   readonly curated: CuratedCatalogItem | null
   readonly copies: InstalledCopy[]
+  savedCodexEnabled?: boolean
 }
 
 function toInstall(copy: InstalledCopy, nativeSkill: SkillDto | undefined): SkillItemInstall {
@@ -134,6 +137,7 @@ export function buildSkillsTable(
   catalog: readonly CuratedCatalogItem[],
   tools: InstalledTools,
   busy: ReadonlySet<string> = new Set(),
+  savedCodexConnections: readonly SavedCodexConnection[] = [],
 ): SkillsTable {
   const drafts = new Map<string, Draft>()
   for (const curated of catalog) {
@@ -142,6 +146,7 @@ export function buildSkillsTable(
   }
   const nativeSkills = new Map<string, SkillDto>()
   for (const provider of activeProviderIds) {
+    if (!tools.providers.includes(provider)) continue
     const reading = readings[provider]
     if (!reading || reading === 'failed') continue
     for (const skill of reading.nativeSkills ?? []) nativeSkills.set(pathKey(skill.path), skill)
@@ -166,6 +171,13 @@ export function buildSkillsTable(
       })
     }
   }
+  // 客户卸掉 Codex 后，自己的连接仍能看。它和其他工具里的同名连接共用一张卡片。
+  for (const { name, enabled } of savedCodexConnections) {
+    const key = `mcp:${name}`
+    const draft: Draft = drafts.get(key) ?? { key, kind: 'mcp', name, summary: '您自己添加的连接', curated: null, copies: [] }
+    draft.savedCodexEnabled = enabled
+    drafts.set(key, draft)
+  }
   const copies = new Map<string, InstalledCopy>()
   const curatedById = new Map<string, CuratedCatalogItem>()
   const items = [...drafts.values()].map((draft): SkillItem => {
@@ -175,6 +187,13 @@ export function buildSkillsTable(
       copies.set(install.id, copy)
       return install
     })
+    // 只读的编号不进可操作的 copies 表，重新装好以后也不能拿它去改配置。
+    if (draft.savedCodexEnabled !== undefined) {
+      installs.push({
+        id: digest('saved-codex', draft.key), toolName: skillToolNames.codex,
+        enabled: draft.savedCodexEnabled, canToggle: false, canRemove: false, note: '未安装',
+      })
+    }
     const { curated } = draft
     if (curated) curatedById.set(id, curated)
     const ready = draft.kind === 'plugin' ? tools.pluginProviders : tools.providers
