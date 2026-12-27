@@ -119,6 +119,55 @@ function seedEverything(f: ReturnType<typeof fixture>) {
 }
 
 describe('1.0 takeover of an existing account', () => {
+  it.each(['video', 'image'] as const)('finishes the interrupted first %s receipt only with independent evidence', async kind => {
+    const f = fixture()
+    await f.manager.takeOver(7)
+    await f.manager.chooseFirstRoot(7, f.custom)
+    const original = kind === 'image' ? f.image : f.chatFile
+    const before = kind === 'image' ? png : Buffer.from(JSON.stringify({ version: 2, userId: 7, tasks: [task('waiting')] }))
+    save(original, before)
+    const unlink = fs.unlinkSync
+    let staged = ''
+    const fault = vi.spyOn(fs, 'unlinkSync').mockImplementation(file => {
+      if (String(file).includes(path.sep + 'records' + path.sep) && String(file).endsWith('.tmp')) {
+        staged = String(file)
+        throw Object.assign(new Error('interrupted'), { code: 'EIO' })
+      }
+      unlink(file)
+    })
+    await expect(f.manager.takeOver(7)).rejects.toThrow()
+    fault.mockRestore()
+    const bytes = fs.readFileSync(staged)
+    const { deliveryId } = JSON.parse(bytes.toString())
+    const final = path.join(path.dirname(staged), deliveryId + '.json')
+    expect(fs.lstatSync(final).nlink).toBe(2)
+    f.relogin()
+    const reopened = fixture({ base: f.base })
+    fs.unlinkSync(original)
+    await expect(reopened.manager.takeOver(7)).rejects.toThrow()
+    save(original, kind === 'image' ? Buffer.concat([png, Buffer.from([1])]) :
+      { version: 2, userId: 7, tasks: [task('waiting', { requestId: 'different' })] })
+    await expect(reopened.manager.takeOver(7)).rejects.toThrow()
+    expect(fs.readFileSync(staged)).toEqual(bytes)
+    expect(fs.lstatSync(final).nlink).toBe(2)
+    save(original, before)
+    await expect(reopened.manager.takeOver(7)).resolves.toMatchObject({ created: false, mediaRoot: 'ready' })
+    expect(fs.existsSync(staged)).toBe(false)
+    expect(fs.lstatSync(final).nlink).toBe(1)
+    expect(fs.readFileSync(final)).toEqual(bytes)
+    if (kind === 'image') {
+      expect(await reopened.manager.images.flush(7)).toBe('complete')
+      expect(await reopened.manager.images.flush(7)).toBe('complete')
+      expect(reopened.fetchImpl).not.toHaveBeenCalled()
+    } else {
+      const service = reopened.service()
+      const video = await service.resumeVideoTask(1, 7, 'waiting')
+      await expect(service.resumeVideoTask(2, 7, 'waiting')).resolves.toMatchObject({ assetId: video.assetId })
+      expect(reopened.fetchImpl).toHaveBeenCalledTimes(2)
+    }
+    expect(await reopened.records()).toMatchObject([{ deliveryId, phase: 'delivered' }])
+  })
+
   it.each(['recovered', 'objects'])('retains a prepared image after a commit interrupted in %s', async stage => {
     const f = fixture()
     save(f.image, png)

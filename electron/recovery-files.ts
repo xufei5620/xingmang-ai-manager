@@ -7,7 +7,7 @@ import { sameLocalPathIdentity } from './path-identity'
 import { activeRelocatedFolderPolicy, resolveRelocatedPath } from './relocated-folders'
 import { readBoundedFile, readBoundedFileDigest, readBoundedFileSync } from './bounded-file'
 import { assertNoReparseComponents, renameWithTransientRetrySync, unlinkWithTransientRetrySync } from './safe-local-data'
-import { isRecoveryUuid, parseRecoveryRecord, parseRecoveryState, parseStrictJson } from './recovery-inbox-v1'
+import { isRecoveryUuid, parseRecoveryRecord, parseRecoveryState, parseStrictJson, type RecoveryOwner, type RecoveryRecord } from './recovery-inbox-v1'
 
 const label = '找回文件'
 const jsonLimit = 64 * 1024
@@ -240,12 +240,19 @@ function verifyPublication(
 export function resumeAccountJson(
   file: string, assertCurrent: () => void, validate: (raw: Buffer) => void, backupOnly = false,
 ): void {
+  prepareAccountPublication(file, assertCurrent, validate, backupOnly ? 'backup' : 'either')?.()
+}
+
+function prepareAccountPublication(
+  file: string, assertCurrent: () => void, validate: (raw: Buffer) => void, kind: 'backup' | 'first' | 'either',
+): (() => void) | undefined {
   const dir = path.dirname(file)
   const name = path.basename(file)
   const backup = path.join(dir, '.' + name + '.bak')
   const pendingAt = (target: string) => fs.lstatSync(target, { bigint: true, throwIfNoEntry: false })
-  const primary = backupOnly ? undefined : pendingAt(file)
+  const primary = kind === 'backup' ? undefined : pendingAt(file)
   const copy = pendingAt(backup)
+  if (kind === 'first' && copy) changed()
   if (primary?.nlink !== 2n && copy?.nlink !== 2n) return
   assertCurrent()
   localPathParts(file)
@@ -269,9 +276,28 @@ export function resumeAccountJson(
     if (original && !original.bytes.equals(bytes)) changed()
     validate(bytes)
   })
-  assertCurrent()
-  if (original) assertUnchanged(file, original)
-  finishPublication(source, target, parent, pending)
+  return () => {
+    assertCurrent()
+    if (original) assertUnchanged(file, original)
+    else if (pendingAt(backup)) changed()
+    finishPublication(source, target, parent, pending)
+  }
+}
+
+/** Only the locked inventory can match a first receipt against the earlier source independently. */
+export async function resumeFirstReceipt(
+  file: string, owner: RecoveryOwner, deliveryId: string, assertCurrent: () => void,
+  confirm: (record: RecoveryRecord) => Promise<boolean>,
+): Promise<void> {
+  let candidate: RecoveryRecord | undefined
+  const finish = prepareAccountPublication(file, assertCurrent, raw => {
+    const record = parseRecoveryRecord(raw, owner, deliveryId)
+    if (record.revision !== 1 || record.attempt !== null || record.reason === 'conflict'
+      || !raw.equals(Buffer.from(JSON.stringify(record)))) changed()
+    candidate = record
+  }, 'first')
+  if (!finish || !candidate || !await confirm(candidate)) changed()
+  finish()
 }
 
 interface ExpectedMedia { bytes: number; sha256: string }
