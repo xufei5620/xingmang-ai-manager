@@ -1,7 +1,3 @@
-## 用户
-
-- Windows 上点「打开日志文件夹」「打开文件夹」等按钮，窗口会正常弹出；文件夹已被移走或没有权限时会说明原因。
-
 ## 开发
 
 - 经资源管理器打开文件夹、文件、网址（`electron/system-shell.ts`）和 Claude Desktop、WorkBuddy、OpenCode 的「打开」（`electron/external-client-runtime.ts`）不再要求隐藏窗口：资源管理器会把这个要求带给它打开的窗口，客户什么都看不到。固定的 `explorer.exe`、一个参数、不经 shell、净化过的环境都没有变；别的隐藏启动都是后台的探测、安装和结束进程，照旧。
