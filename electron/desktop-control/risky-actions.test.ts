@@ -128,7 +128,7 @@ describe('classifyActionRisk for clicks', () => {
         for (const inDialog of [true, false]) {
           for (const dialogText of ['保存后立即付款，确定吗', '保存后立即付款', '是否现在付款', '保存后付款，并覆盖原来的文件', '保 存 后立即 支 付', 'Save and pay now']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(handOver)
           for (const dialogText of ['保存后将自动提交审核，是否继续？', '保存后自动发货', '要一起打印吗', 'Saving will send it to the customer']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(submits)
-          for (const dialogText of ['保存后将删除原来的单子', '原来的单子要作废吗', '已经有同名文件，要覆盖吗？']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(deletes)
+          for (const dialogText of ['保存后将删除原来的单子', '原来的单子要作废吗', '已经有同名文件，要覆盖吗？', '已经有同名文件', '这个文件已存在，是否取代？', 'report.xlsx already exists']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(deletes)
         }
         for (const dialogText of ['', '要保存更改吗', '文档还没有保存，要保存吗？', '要保存吗？不保存的会丢失', '是否保留这些记录？', '付款方式 月结', '收货地址 发货日期', '新增客户 名称 电话', '要看别的吗？', 'Save changes to orders.xlsx?', "Save changes? If you don't save, they are lost"]) expect(asked(dialogText), `${name} ${dialogText}`).toEqual(plain)
       }
