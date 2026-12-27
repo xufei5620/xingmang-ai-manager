@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ActiveProviderId } from '../../catalog'
-import type { SkillDto } from '../../codex-extensions'
+import type { McpServerDto, SkillDto } from '../../codex-extensions'
 import { parseCuratedCatalog } from '../../curated-extension-catalog'
 import type { ProviderExtensionItem, ProviderExtensionMutation, ProviderExtensionsSnapshot } from '../../provider-extensions'
 import type { SkillsDomainEvent, SkillsOverview } from '../../ui-bridge/core/skills-contract'
@@ -56,6 +56,7 @@ function createFixture(overrides: {
   }
   const mutate = vi.fn(overrides.mutate ?? (async () => undefined))
   const codex = {
+    listMcpServers: vi.fn(async (): Promise<Pick<McpServerDto, 'name' | 'enabled' | 'origin' | 'url'>[]> => []),
     addMcpServer: vi.fn(async () => []), removeMcpServer: vi.fn(async () => []), listSkills: vi.fn(async () => [nativeSkill]),
     importSkill: vi.fn(async () => []), setSkillEnabled: vi.fn(async () => ({ skills: [] })), uninstallSkill: vi.fn(async () => ({ skills: [], trashPath: '' })),
     setPluginEnabled: vi.fn(async () => ({})),
@@ -217,6 +218,73 @@ describe('skills domain', () => {
     await vi.waitFor(() => expect(fixture.latest()).toMatchObject({ ready: true, hasTools: true, problems: [] }))
     fixture.finishSwitch(null)
     expect(await fixture.call('getOverview')).toMatchObject({ ok: true, data: { ready: true } })
+  })
+
+  it('keeps only saved user connections visible without making an absent Codex writable', async () => {
+    const readTools = vi.fn<SkillsDependencies['readTools']>().mockResolvedValue({ providers: [], pluginProviders: [] })
+    const fixture = createFixture({ dependencies: { readTools } })
+    fixture.codex.listMcpServers.mockResolvedValue([
+      { name: 'shop', enabled: false, origin: 'user', url: 'https://example.test/?key=secret' },
+      { name: 'other', enabled: true, origin: 'plugin', url: null },
+    ])
+    await fixture.open()
+    expect(fixture.latest()).toMatchObject({ ready: true, hasTools: false, problems: [] })
+    expect(fixture.latest().items.filter((item) => item.catalogId === null)).toMatchObject([{
+      name: 'shop', summary: '您自己添加的连接', addsTo: [],
+      installs: [{ toolName: 'Codex', enabled: false, canToggle: false, canRemove: false, note: '未安装' }],
+    }])
+    expect(JSON.stringify(fixture.latest())).not.toContain('secret')
+    expect(fixture.list).not.toHaveBeenCalled()
+    expect(fixture.codex.listSkills).not.toHaveBeenCalled()
+    const item = fixture.item('shop')
+    const target = { itemId: item.id, installIds: [item.installs[0].id] }
+    expect(await fixture.call('setEnabled', { ...target, enabled: true })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(await fixture.call('removeItem', target)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(await fixture.call('addItem', { itemId: fixture.item('GitHub').id })).toMatchObject({ ok: false, error: { code: 'NO_TOOL' } })
+    expect(await fixture.call('connectServer', { name: 'new', url: 'https://example.test/' })).toMatchObject({ ok: false, error: { code: 'NO_TOOL' } })
+    expect(await fixture.call('importSkill', { from: 'folder' })).toMatchObject({ ok: false, error: { code: 'NO_TOOL' } })
+    expect(fixture.mutate).not.toHaveBeenCalled()
+    expect(fixture.codex.removeMcpServer).not.toHaveBeenCalled()
+    expect(fixture.codex.addMcpServer).not.toHaveBeenCalled()
+
+    // 只装回桌面端后，恢复原有操作，不再多列一份。旧的只读编号不能用来移除。
+    readTools.mockResolvedValue({ providers: ['codex'], pluginProviders: [] })
+    fixture.lists.codex = async () => snapshot('codex', [extension('codex', 'mcp', 'shop')])
+    await fixture.call('refresh')
+    await vi.waitFor(() => expect(fixture.latest().hasTools).toBe(true))
+    expect(fixture.item('shop').installs).toMatchObject([{ canToggle: true, canRemove: true }])
+    expect(await fixture.call('removeItem', target)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(fixture.codex.listMcpServers).toHaveBeenCalledOnce()
+  })
+
+  it('has no warning or extra items when neither Codex nor its configuration exists', async () => {
+    const fixture = createFixture({ dependencies: { readTools: async () => ({ providers: [], pluginProviders: [] }) } })
+    await fixture.open()
+    expect(fixture.latest()).toMatchObject({ ready: true, hasTools: false, problems: [] })
+    expect(fixture.latest().items.every(({ installs, addsTo }) => !installs.length && !addsTo.length)).toBe(true)
+    expect(fixture.list).not.toHaveBeenCalled()
+    expect(fixture.runtimeLog.exception).not.toHaveBeenCalled()
+  })
+
+  it('keeps the matching connection on another tool writable while the saved Codex copy is read only', async () => {
+    const fixture = createFixture({
+      dependencies: { readTools: async () => ({ providers: ['claude'], pluginProviders: ['claude'] }) },
+      lists: { claude: async () => snapshot('claude', [extension('claude', 'mcp', 'shop')]) },
+    })
+    fixture.codex.listMcpServers.mockResolvedValue([{ name: 'shop', enabled: true, origin: 'user', url: null }])
+    await fixture.open()
+    const item = fixture.item('shop')
+    expect(fixture.latest().items.filter(({ name }) => name === 'shop')).toHaveLength(1)
+    expect(item.installs).toMatchObject([
+      { toolName: 'Claude Code', canToggle: true, canRemove: true },
+      { toolName: 'Codex', canToggle: false, canRemove: false },
+    ])
+    expect(fixture.item('GitHub').addsTo).toEqual(['Claude Code'])
+    expect(await fixture.call('removeItem', { itemId: item.id, installIds: item.installs.map(({ id }) => id) })).toMatchObject({ ok: false })
+    expect(fixture.mutate).not.toHaveBeenCalled()
+    await fixture.call('removeItem', { itemId: item.id, installIds: [item.installs[0].id] })
+    await vi.waitFor(() => expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'shop', scope: 'user' }))
+    expect(fixture.codex.removeMcpServer).not.toHaveBeenCalled()
   })
 
   it('reads again in the background when the page is opened much later', async () => {
