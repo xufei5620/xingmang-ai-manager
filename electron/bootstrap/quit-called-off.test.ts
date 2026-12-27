@@ -110,13 +110,13 @@ function openApp() {
     mainWindow: () => null, isRendererReleased: () => false, readTheme: () => 'light', platform: 'linux', accountWork, accountSessionReady, assertReady: () => undefined,
     accountClient: { getSessionState: () => ({ authenticated: true, account: { userId: lease.userId } }), getSessionRevision: () => lease.sessionRevision, getActiveSiteId: () => 'solov' },
     billingAdapterFactory: () => ({ service: { subscribe: () => () => undefined }, onSessionChanged() {}, suspendPayment() {}, resumePayment() {}, startBalanceRefresh() {}, setForeground() {}, onOnline() {}, dispose() {} }) as never,
-    registerBridge: () => () => undefined, onAccountBalance() {}, onRendererActivity() {}, chat,
+    registerBridge: () => () => undefined, retrySignIn: async () => false, onAccountBalance() {}, onRendererActivity() {}, chat,
     domains: {
       runtimeLog, accountWork, accountSessionReady, userDataDirectory: system.folder, platform: 'linux', mainWindow: () => null as UiWindowTarget | null,
       readAccountLease: () => lease, hostedChats: () => hostedChats, whenChatReady: chat.whenReady, notifyCustomer: () => 'requested', unattendedModel: () => null,
       windowsExecution: { mode: 'same-user' }, hostOptions: { externalShell: {} }, remoteFeatures: { isOff: () => false, assertOn: () => undefined, subscribe: () => () => undefined },
     },
-    createDomains: (options) => createUiDomainsHost({
+    createDomains: (options: Parameters<typeof createUiDomainsHost>[0]) => createUiDomainsHost({
       ...options,
       definitions: { automations: automationsDomain, mail: mailDomain, bots: botsDomain },
       factories: {
