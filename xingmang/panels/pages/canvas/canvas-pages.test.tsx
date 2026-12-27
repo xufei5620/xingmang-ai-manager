@@ -87,7 +87,7 @@ describe('canvas features switched off from outside', () => {
     expect(drawBoard()).toContain('视频')
     expect(drawBoard({ features: off })).not.toMatch(/视频|声音/)
     expect(drawBoard({ features: off, assistantOpen: true })).not.toContain('视频')
-    expect(draw(<AssetsPage kinds={['image']} assets={sampleAssets.filter(({ kind }) => kind === 'image')} onOpen={nothing} onUpload={nothing} onAddToBoard={nothing} onEdit={nothing} onDownload={nothing} onDelete={nothing} />)).not.toContain('素材类型')
+    expect(draw(<AssetsPage kinds={['image']} assets={sampleAssets.filter(({ kind }) => kind === 'image')} onOpen={nothing} onFindVideo={nothing} onUpload={nothing} onAddToBoard={nothing} onEdit={nothing} onDownload={nothing} onDelete={nothing} />)).not.toContain('素材类型')
   })
 
   it('keeps cropping when nothing else works', () => {
@@ -246,10 +246,17 @@ describe('canvas video page', () => {
       <VideoGenerationPage
         turns={output ? [{ id: 'turn', prompt: text, detail: '', durationLabel: '0:05', output }] : []} unavailable={unavailable} options={options}
         prompt={{ text: '跑鞋', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }}
-        actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }} onAddToBoard={nothing} onGrabFrame={nothing} onDownload={nothing}
+        actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }} onEditAgain={nothing} onFindVideo={nothing} onAddToBoard={nothing} onGrabFrame={nothing} onDownload={nothing}
       />,
     )
   }
+
+  it('does not call it "no model" while the models are still being read', () => {
+    const bar = (loading: boolean) => draw(<VideoGenerationPage turns={[]} options={{ ...options, video: [], loading }} prompt={{ text: '', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }} actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }} onEditAgain={nothing} onFindVideo={nothing} onAddToBoard={nothing} onGrabFrame={nothing} onDownload={nothing} />)
+    expect(bar(true)).toContain('正在读取模型')
+    expect(bar(true)).not.toContain('暂无可用模型')
+    expect(bar(false)).toContain('暂无可用模型')
+  })
 
   it('says that a failed clip may have been charged and where to check', () => {
     const failed = drawClip({ id: 'o', status: 'failed', charge: 'unknown' })

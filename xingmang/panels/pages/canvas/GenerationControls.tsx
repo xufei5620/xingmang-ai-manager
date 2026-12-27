@@ -58,7 +58,7 @@ export function ModelBar({ task, options }: GenerationControlProps) {
   const modelRef = useRef<HTMLButtonElement>(null)
   const resolutionRef = useRef<HTMLButtonElement>(null)
   const { providers, selection, provider, model } = useGeneration({ task, options })
-  if (!provider || !model) return <span className="canvas-model-empty">暂无可用模型</span>
+  if (!provider || !model) return <span className="canvas-model-empty">{options.loading ? '正在读取模型' : '暂无可用模型'}</span>
   function choose(change: Partial<typeof selection>) {
     options.onSelectionChange(task, settleGeneration(providers, task, { ...selection, ...change }))
     setMenu(null)

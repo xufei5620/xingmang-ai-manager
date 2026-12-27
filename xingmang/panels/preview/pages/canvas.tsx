@@ -186,6 +186,8 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         options={options}
         prompt={{ text: videoPrompt, references: [], onTextChange: setVideoPrompt, onAddReference: notYet, onRemoveReference: notYet, onVoice: notYet, onSubmit: submitted }}
         actions={{ onRegenerate: submitted, onRetry: submitted, onStop: notYet, onCheck: notYet }}
+        onEditAgain={notYet}
+        onFindVideo={notYet}
         onAddToBoard={() => showBoard('perfume')}
         onGrabFrame={notYet}
         onDownload={notYet}
@@ -241,6 +243,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         assets={assets}
         openId={assetId}
         onOpen={setAssetId}
+        onFindVideo={notYet}
         onUpload={notYet}
         onReachEnd={screen.pagedAssets && assets.length < 80 ? () => setAssets([...assets, ...sampleAssets.slice(0, 5).map((asset, index) => ({ ...asset, id: `${asset.id}-${assets.length + index}` }))]) : undefined}
         onAddToBoard={() => showBoard('perfume')}
