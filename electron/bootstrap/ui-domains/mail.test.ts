@@ -243,7 +243,7 @@ describe('mail runtime', () => {
   it('does nothing new once switched off by the server', async () => {
     const fixture = await createFixture()
     fixture.switchOff()
-    expect(await fixture.runtime.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential })).toMatchObject({ ok: false, error: { code: 'FEATURE_OFF', customerMessage: '每日邮件已暂时停用，修复后将自动恢复。' } })
+    expect(await fixture.runtime.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential })).toMatchObject({ ok: false, error: { code: 'FEATURE_OFF', customerMessage: '邮件汇报已暂时停用，修复后将自动恢复。' } })
     expect(fixture.mailbox.hosts).toEqual([])
   })
 

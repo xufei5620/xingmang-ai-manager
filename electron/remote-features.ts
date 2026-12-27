@@ -87,7 +87,7 @@ export const codexRemoteOffMessage = `遥控已暂时停用，${remoteFeatureOff
 export const accelerationOffMessage = `网络加速已暂时停用，${remoteFeatureOffMarker}。`
 export const codexDesktopChineseOffMessage = `Codex 已打开，中文界面已暂时停用，本次使用英文界面，${remoteFeatureOffMarker}。`
 
-export const mailDigestOffMessage = `每日邮件已暂时停用，${remoteFeatureOffMarker}。`
+export const mailDigestOffMessage = `邮件汇报已暂时停用，${remoteFeatureOffMarker}。`
 
 export function toolInstallOffMessage(toolName: string): string {
   return `${possessive(toolName)}安装和更新已暂时停用，${remoteFeatureOffMarker}。`

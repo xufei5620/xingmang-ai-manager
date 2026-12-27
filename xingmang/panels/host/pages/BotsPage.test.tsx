@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { overview } from '../../fixtures/bots'
+import { mailNow, mailState } from '../../fixtures/mail'
 import { BotsPage } from '../../pages/bots/BotsPage'
+import { resolveMailEntry } from '../../pages/bots/mail-bot'
 import type { BotsActions } from '../../pages/bots/types'
 import { botsPage } from './BotsPage'
 import * as registry from './registry'
@@ -20,5 +22,15 @@ describe('the connected bots page', () => {
     expect(draw(true)).toContain('连接邮箱')
     expect(draw(false)).not.toContain('连接邮箱')
     expect(draw(false)).toContain('选择文件夹')
+  })
+
+  it('opens the mail digest once a mailbox is connected, instead of asking to connect', () => {
+    const { mail, offersMail } = resolveMailEntry({ kind: 'known', state: mailState }, mailNow)
+    const shown = { ...overview, suggestedKinds: overview.suggestedKinds.filter((kind) => kind !== 'mail') }
+    const html = renderToStaticMarkup(<BotsPage view={{ page: 'overview' }} overview={shown} mail={mail} mailOpen={offersMail} now={mailNow} back={{ label: '首页', onBack: () => undefined }} actions={actions} />)
+    expect(html).toContain('3 封待回复')
+    expect(html).toContain('>打开<')
+    expect(html).not.toContain('连接邮箱')
+    expect(html).not.toContain('每天早上汇总待回复')
   })
 })
