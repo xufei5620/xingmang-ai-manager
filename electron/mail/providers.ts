@@ -1,5 +1,5 @@
 import type { ConnectionOptions } from 'node:tls'
-import { MAIL_DOMAINS, type MailProviderId } from '../ui-bridge/core/mail-contract'
+import { MAIL_DOMAINS, MAIL_REGIONAL_DOMAINS, type MailDomain, type MailProviderId } from '../ui-bridge/core/mail-contract'
 
 interface MailProvider {
   readonly name: string
@@ -7,7 +7,7 @@ interface MailProvider {
   readonly inboxUrl: string
   readonly credentialUrl: string
   readonly defaultHost: string
-  /** 同一家里不走 `defaultHost` 的后缀。哪些后缀归哪一家只看契约里的 `MAIL_DOMAINS`。 */
+  /** 同一家里不走 `defaultHost` 的后缀。哪些后缀归哪一家只看契约里的那张表。 */
   readonly otherHosts?: Readonly<Record<string, string>>
   /** 那家网页上管它叫什么，跟引导页写的一样（mail-view.ts）。 */
   readonly credentialName: string
@@ -57,8 +57,15 @@ function readDomain(address: string): string {
   return address.slice(address.lastIndexOf('@') + 1).toLowerCase()
 }
 
-function isKnownDomain(domain: string): domain is keyof typeof MAIL_DOMAINS {
-  return Object.hasOwn(MAIL_DOMAINS, domain)
+/** 认不出的是 null。跟页面上的是同一套（mail-view.ts）。 */
+function findDomain(domain: string): MailDomain | null {
+  const known = new Map<string, MailDomain>(Object.entries(MAIL_DOMAINS)).get(domain)
+  if (known !== undefined) return known
+  const { names, genericCodes } = MAIL_REGIONAL_DOMAINS
+  const [, brand = '', second, country] = /^([a-z]+)\.(com?\.)?([a-z]{2})$/.exec(domain) ?? []
+  const name = new Map<string, string>(Object.entries(names)).get(brand)
+  if (name === undefined || (second === undefined && genericCodes.some((code) => code === country))) return null
+  return { providerId: null, name }
 }
 
 function nameAddress(name: string): string {
@@ -70,10 +77,10 @@ function nameAddress(name: string): string {
  * Gmail 认不出的后缀放行：公司可以把自己的域名放在谷歌那里。
  */
 export function describeAddressProblem(providerId: MailProviderId, address: string): string | null {
-  const domain = readDomain(address)
-  if (!isKnownDomain(domain)) return providerId === 'gmail' ? null : `请输入 ${nameAddress(mailProviders[providerId].name)}`
-  const { providerId: owner, name } = MAIL_DOMAINS[domain]
-  if (owner === null) return `暂不支持 ${name}`
+  const found = findDomain(readDomain(address))
+  if (found === null) return providerId === 'gmail' ? null : `请输入 ${nameAddress(mailProviders[providerId].name)}`
+  const { providerId: owner, name } = found
+  if (owner === null) return `暂不支持${/^[A-Za-z0-9]/.test(name) ? ' ' : ''}${name}`
   return owner === providerId ? null : `这是 ${nameAddress(name)}，请选择 ${mailProviders[owner].name}`
 }
 
