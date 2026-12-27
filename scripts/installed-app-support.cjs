@@ -9,7 +9,7 @@ const { parseRuntimeLog } = require('./upgrade-smoke-support.cjs')
 // The walk's steps in order. `home` is always required; the workflow names the
 // others it requires, so a step nobody has wired up yet is reported as missing
 // instead of being mistaken for a pass.
-const WALK_STEPS = Object.freeze(['home', 'login', 'chat', 'reopen', 'classic'])
+const WALK_STEPS = Object.freeze(['home', 'login', 'storage', 'chat', 'reopen', 'classic'])
 const PACKAGE_UIS = Object.freeze(['classic', '1.0'])
 const SEED_USER_ID = 7
 const SEED_TIME = '2026-12-21T00:00:00.000Z'

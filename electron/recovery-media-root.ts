@@ -32,6 +32,11 @@ export interface Location {
 export interface Volumes {
   mounts: readonly string[]
   blocked: readonly string[]
+  /**
+   * Windows only: local fixed drives that may still be hot-pluggable. Usable
+   * only when the app keeps its own data there, never offered for anything else.
+   */
+  fixed?: readonly string[]
 }
 
 interface Registry {
@@ -54,31 +59,69 @@ function invalid(): never {
   throw new Error('素材位置或清单无法核实，请核对。')
 }
 
+/** The disk itself was not recognised, as opposed to a record or a folder on it that does not check out. */
+export class UnrecognisedDiskError extends Error {
+  constructor() {
+    super('没有认出这块硬盘，暂时不能存放素材。请重新检查，仍不行请联系客服。')
+    this.name = 'UnrecognisedDiskError'
+  }
+}
+
+function unrecognised(): never {
+  throw new UnrecognisedDiskError()
+}
+
 // Query the local storage stack, never all drive letters. A mapped share must
 // not even be opened to find out whether it matches a recorded volume number.
 // Storage and PnpDevice can fail to import in ConstrainedLanguage. Query the
 // same CIM classes and associations directly, with their raw numeric enums.
+//
+// Each line is a drive letter and how the disk was recognised:
+//   internal  an internal bus, and Windows says that it cannot be removed.
+//   system    the disk of the running Windows (IsBoot, not IsSystem: the latter
+//             marks the boot loader's disk, which can be another one). Virtual
+//             machines report it as SCSI, cheap laptops as eMMC or UFS, some
+//             mainboards as hot-pluggable, so neither the bus nor the removal
+//             policy counts. It cannot leave while the app is running. That
+//             includes a Windows started from a USB disk: the app and its data
+//             are on that same disk and always travel together with the works.
+//   fixed     a local bus, but not proven to stay. Only the drive with the
+//             app's own data may use this, see admitDataVolume.
+// USB, 1394, SD, iSCSI, Fibre Channel, mounted disk images and unknown buses
+// are never looked at any further, unless Windows itself runs from the disk.
 export const windowsVolumesScript = [
   buildPowerShellModuleImportStatement(['CimCmdlets']),
   "$ErrorActionPreference = 'Stop'",
   '$drives = @(Get-CimInstance -ClassName Win32_DiskDrive -Property Index,PNPDeviceID)',
   `$devices = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass='DiskDrive'" -Property DeviceID)`,
   "foreach ($disk in Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName MSFT_Disk) {",
+  '  if ($disk.IsOffline -ne $false) { continue }',
+  "  $kind = ''",
+  // SCSI, ATA, RAID, SAS, SATA, MMC, Virtual, Storage Spaces, NVMe, SCM, UFS.
+  "  if ($disk.IsBoot -eq $true) { $kind = 'system' } elseif ($disk.BusType -in @(1,3,8,10,11,13,14,16,17,18,19)) { $kind = 'fixed' }",
+  '  if (!$kind) { continue }',
   // ATA, RAID, SAS, SATA, NVMe, SCM. Even a fixed disk on one of these buses can be hot-pluggable.
-  '  if ($disk.IsOffline -ne $false -or $disk.BusType -notin @(3,8,10,11,17,18)) { continue }',
-  '  $drive = @($drives | Where-Object { $_.Index -eq $disk.Number })',
-  '  if ($drive.Count -ne 1 -or !$drive[0].PNPDeviceID) { continue }',
-  '  $device = @($devices | Where-Object { $_.DeviceID -eq $drive[0].PNPDeviceID })',
-  '  if ($device.Count -ne 1) { continue }',
-  "  $keys = @{ devicePropertyKeys = [string[]]@('DEVPKEY_Device_RemovalPolicy') }",
-  '  $policy = Invoke-CimMethod -InputObject $device[0] -MethodName GetDeviceProperties -Arguments $keys -ErrorAction SilentlyContinue',
-  '  if ($policy.ReturnValue -ne 0 -or $policy.deviceProperties.Count -ne 1 -or $policy.deviceProperties[0].Data -ne 1) { continue }',
-  '  foreach ($part in Get-CimAssociatedInstance -InputObject $disk -Association MSFT_DiskToPartition -ResultClassName MSFT_Partition) {',
+  "  if ($kind -eq 'fixed' -and $disk.BusType -in @(3,8,10,11,17,18)) {",
+  '    $drive = @($drives | Where-Object { $_.Index -eq $disk.Number })',
+  '    if ($drive.Count -eq 1 -and $drive[0].PNPDeviceID) {',
+  '      $device = @($devices | Where-Object { $_.DeviceID -eq $drive[0].PNPDeviceID })',
+  '      if ($device.Count -eq 1) {',
+  "        $keys = @{ devicePropertyKeys = [string[]]@('DEVPKEY_Device_RemovalPolicy') }",
+  '        $policy = Invoke-CimMethod -InputObject $device[0] -MethodName GetDeviceProperties -Arguments $keys -ErrorAction SilentlyContinue',
+  '        if ($policy -and $policy.ReturnValue -eq 0 -and $policy.deviceProperties.Count -eq 1 -and $policy.deviceProperties[0].Data -eq 1) {',
+  "          $kind = 'internal'",
+  '        }',
+  '      }',
+  '    }',
+  '  }',
+  // A disk nobody relies on yet must not break the query for the others.
+  "  $onError = if ($kind -eq 'fixed') { 'SilentlyContinue' } else { 'Stop' }",
+  '  foreach ($part in Get-CimAssociatedInstance -InputObject $disk -Association MSFT_DiskToPartition -ResultClassName MSFT_Partition -ErrorAction $onError) {',
   "    if ($part.DriveLetter -cnotmatch '^[A-Z]$') { continue }",
-  '    $volume = @(Get-CimAssociatedInstance -InputObject $part -Association MSFT_PartitionToVolume -ResultClassName MSFT_Volume)',
+  '    $volume = @(Get-CimAssociatedInstance -InputObject $part -Association MSFT_PartitionToVolume -ResultClassName MSFT_Volume -ErrorAction $onError)',
   "    if ($volume.Count -ne 1 -or !$volume[0].FileSystem -or $volume[0].FileSystem -in @('RAW','Unknown')) { continue }",
   '    if ($volume[0].DriveType -eq 3 -and $volume[0].DriveLetter -ceq $part.DriveLetter) {',
-  '      [string]$part.DriveLetter',
+  "      [string]$part.DriveLetter + ' ' + $kind",
   '    }',
   '  }',
   '}',
@@ -92,14 +135,41 @@ async function probe(executable: string, argv: string[]): Promise<string> {
   return result.stdout.trim()
 }
 
+export function parseWindowsVolumes(output: string): Volumes {
+  const mounts: string[] = []
+  const fixed: string[] = []
+  for (const line of output.split(/\r?\n/).filter(Boolean)) {
+    const [, letter, kind] = /^([A-Z]) (internal|system|fixed)$/.exec(line) ?? invalid()
+    ;(kind === 'fixed' ? fixed : mounts).push(letter + ':\\')
+  }
+  return { mounts, fixed, blocked: [] }
+}
+
+function sameDrive(mount: string, file: string): boolean {
+  return /^[a-z]:[\\/]/i.test(file) && mount.slice(0, 2).toLowerCase() === file.slice(0, 2).toLowerCase()
+}
+
+/**
+ * The app already depends on the disk with its own data: without that disk it
+ * does not even start. Works may go there although Windows reports the disk as
+ * hot-pluggable, as some mainboards do for every SATA port.
+ */
+export function admitDataVolume(volumes: Volumes, userData: string): Volumes {
+  const own = (volumes.fixed ?? []).filter((mount) => sameDrive(mount, userData))
+  return { mounts: [...volumes.mounts, ...own], blocked: volumes.blocked }
+}
+
+/** Nothing on any disk can be used or suggested before the drive with the app's own data is recognised. */
+export function assertDataVolume(volumes: Volumes, userData: string, platform: NodeJS.Platform): void {
+  if (platform === 'win32' && !volumes.mounts.some((mount) => sameDrive(mount, userData))) unrecognised()
+}
+
 async function probeVolumes(): Promise<Volumes> {
   if (process.platform === 'win32') {
     const output = await probe(resolveWindowsPowerShellExecutable(), [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodeWindowsPowerShellCommand(windowsVolumesScript),
     ])
-    const letters = output.split(/\r?\n/)
-    if (letters.some((value) => !/^[A-Z]$/.test(value))) invalid()
-    return { mounts: letters.map((letter) => letter + ':\\'), blocked: [] }
+    return parseWindowsVolumes(output)
   }
   // Only the built-in system data volume is supported on POSIX. Reject every
   // nested mount (including automounters) before looking up any path on it.
@@ -108,7 +178,7 @@ async function probeVolumes(): Promise<Volumes> {
       probe('/usr/sbin/diskutil', ['info', '-plist', '/System/Volumes/Data']),
       probe('/sbin/mount', []),
     ])
-    if (!/<key>Internal<\/key>\s*<true\s*\/>/.test(info)) invalid()
+    if (!/<key>Internal<\/key>\s*<true\s*\/>/.test(info)) unrecognised()
     const mounts = listing.split('\n').map((row) => /^.+? on (\/.+|\/) \([^()]+\)$/.exec(row)?.[1] ?? invalid())
     if (!mounts.includes('/System/Volumes/Data')) invalid()
     // APFS firmlinks can expose a Data mount at its logical path as well.
@@ -125,11 +195,12 @@ async function probeVolumes(): Promise<Volumes> {
   ])
   const disks: unknown = JSON.parse(devices)
   const mounts: unknown = JSON.parse(listing)
-  if (!isRealmRecord(disks) || !Array.isArray(disks.blockdevices) || !disks.blockdevices.some((disk: unknown) =>
+  if (!isRealmRecord(disks) || !Array.isArray(disks.blockdevices)) invalid()
+  if (!disks.blockdevices.some((disk: unknown) =>
     isRealmRecord(disk) && disk.type === 'disk' && disk.rm === false && disk.hotplug === false
     && ['ata', 'sata', 'sas', 'nvme'].includes(String(disk.tran)) && Array.isArray(disk.children)
     && disk.children.some((part: unknown) => isRealmRecord(part) && part.type === 'part'
-      && Array.isArray(part.mountpoints) && part.mountpoints.includes('/')))) invalid()
+      && Array.isArray(part.mountpoints) && part.mountpoints.includes('/')))) unrecognised()
   if (!isRealmRecord(mounts) || !Array.isArray(mounts.filesystems)) invalid()
   const targets = mounts.filesystems.map((row: unknown) => isRealmRecord(row) && typeof row.target === 'string' ? row.target : invalid())
   if (!targets.includes('/')) invalid()
@@ -138,13 +209,14 @@ async function probeVolumes(): Promise<Volumes> {
 
 let probing: Promise<Volumes> | undefined
 
-export async function localVolumes(options: RecoveryRootOptions): Promise<Volumes> {
+export async function localVolumes(options: RecoveryRootOptions, userData: string): Promise<Volumes> {
   if (options.localVolumes) return { mounts: await options.localVolumes(), blocked: [] }
   // Share only a concurrent probe, never reuse a previous drive assignment.
   probing ??= probeVolumes().finally(() => { probing = undefined })
   try {
-    return await probing
-  } catch {
+    return admitDataVolume(await probing, userData)
+  } catch (error) {
+    if (error instanceof UnrecognisedDiskError) throw error
     invalid()
   }
 }
@@ -177,6 +249,7 @@ export function volumeId(file: string): string {
 export function mapVolumes(volumes: Volumes, userData: string): Map<string, string> {
   const byId = new Map<string, string>()
   if (!path.isAbsolute(userData) || volumes.blocked.some((dir) => contains(dir, userData))) invalid()
+  assertDataVolume(volumes, userData, process.platform)
   for (const mount of volumes.mounts) {
     if (process.platform === 'win32' ? !/^[a-z]:\\$/i.test(mount) : mount !== '/') invalid()
     // The macOS system root is read-only. /Users and /private live on its
@@ -285,7 +358,7 @@ export async function resolveRecoveryRoot(
   const excluded = [userData, ...(options.excludedRoots ?? [])]
   const checkLease = options.assertCurrent
   checkLease?.()
-  const volumes = await localVolumes(options)
+  const volumes = await localVolumes(options, userData)
   checkLease?.()
   const byId = mapVolumes(volumes, userData)
   if (volumes.blocked.some((dir) => overlaps(dir, registry))) invalid()

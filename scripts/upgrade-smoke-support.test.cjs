@@ -503,7 +503,7 @@ const installedApp = require('./installed-app-support.cjs')
 
 test('the installed-app walk never counts a step nobody wired up as passed', () => {
   assert.deepEqual(installedApp.parseRequiredSteps(undefined), ['home'])
-  assert.deepEqual(installedApp.parseRequiredSteps('chat, login'), ['home', 'login', 'chat'])
+  assert.deepEqual(installedApp.parseRequiredSteps('chat, storage, login'), ['home', 'login', 'storage', 'chat'])
   assert.throws(() => installedApp.parseRequiredSteps('login,chatt'), /不认识的步骤：chatt/)
   const results = [{ name: 'home', status: 'passed' }, { name: 'login', status: 'missing' }]
   assert.deepEqual(installedApp.findUnmetSteps(['home'], results), [])

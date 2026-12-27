@@ -63,7 +63,7 @@ function fixture(options: { defaultFolder?: boolean; base?: string } = {}) {
     recovery, onFolderReady, openDirectory, retryDelayMs: 5,
     getLease: (): UiAccountLease | null => userId === null || switching ? null : { siteId: 'xm', userId, sessionRevision: revision },
     choice: {
-      platform: process.platform, home: base, // Windows then suggests the home folder, never a real folder on the test machine's disks.
+      platform: process.platform, home: base, userData, // Windows then suggests the home folder, never a real folder on the test machine's disks.
       env: { ...process.env, SystemDrive: path.parse(base).root.slice(0, 2) }, media,
       readSpace: async () => ({ availableBytes: 50 * 1024 ** 3, totalBytes: 100 * 1024 ** 3 }) as never,
     },

@@ -131,11 +131,11 @@ jobs:
       - name: Keep the launched client off the production servers
         id: offline
         run: node scripts/ci-block-production-hosts.cjs
-      # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
+      # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、素材文件夹、对话走一遍 → 卸载。
       - name: Install, open and walk the package the way a customer does
         timeout-minutes: 25
         shell: bash
-        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require login,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
+        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require login,storage,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
       # 出包核对只看得见识别库齐不齐、签没签。这里拿刚打的包真加载一次：只初始化，不下模型、不碰麦克风。
       # 上一遍没过也照样跑，一次就能看全。
       - name: Load the speech recognizer inside the packaged app

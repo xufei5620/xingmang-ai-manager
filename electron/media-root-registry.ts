@@ -83,7 +83,7 @@ export async function readMediaRootMarker(directory: string, assertCurrent: () =
  * marker decides. Two matches mean that one of them is a copy.
  */
 export async function findMediaRootDirectories(session: RecoverySession, location: Location): Promise<string[]> {
-  const volumes = await localVolumes(session.media)
+  const volumes = await localVolumes(session.media, session.userData)
   session.assertCurrent()
   const found: string[] = []
   for (const mount of mapVolumes(volumes, session.userData).values()) {
