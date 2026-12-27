@@ -771,6 +771,32 @@ describe('skills that go with one message', () => {
 })
 
 describe('chat session on the home page', () => {
+  it('opens a folder once per sign-in while pending, and never lets the old reply unlock the new one', async () => {
+    let finishOld: () => void = () => undefined
+    let finishNew: () => void = () => undefined
+    const old = new Promise<void>((resolve) => { finishOld = resolve })
+    const next = new Promise<void>((resolve) => { finishNew = resolve })
+    const openProjectFolder = vi.fn<ChatDomainService['openProjectFolder']>(async () => uiOk({ opened: true as const }))
+      .mockImplementationOnce(async () => { await old; return uiErr('PROJECT_FOLDER_NOT_FOUND', '上次登录的失败') })
+      .mockImplementationOnce(async () => { await next; return uiErr('PROJECT_FOLDER_NOT_FOUND', '请重新选择') })
+    const { session, notes } = await open({ openProjectFolder })
+    const first = session.openFolder('same')
+    const duplicate = session.openFolder('same')
+    expect(openProjectFolder).toHaveBeenCalledTimes(1)
+    session.signIn('xm:8')
+    const second = session.openFolder('same')
+    finishOld()
+    await Promise.all([first, duplicate])
+    const repeated = session.openFolder('same')
+    await session.openFolder('other')
+    expect(openProjectFolder.mock.calls.map(([input]) => input.folderId)).toEqual(['same', 'same', 'other'])
+    finishNew()
+    await Promise.all([second, repeated])
+    expect(notes).toEqual(['请重新选择'])
+    await session.openFolder('same')
+    expect(openProjectFolder).toHaveBeenCalledTimes(4)
+  })
+
   it('opens the chosen folder by its number, says why it could not, and keeps the choice', async () => {
     const openProjectFolder = vi.fn(async (_: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>> => uiOk({ opened: true }))
     const { session, notes } = await open({

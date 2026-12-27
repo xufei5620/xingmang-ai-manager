@@ -4,6 +4,7 @@ import type { UiResult } from '../../../core/common'
 import { AgentsPage } from '../../pages/agents/AgentsPage'
 import { OwnKeyDialog } from '../../pages/agents/OwnKeyDialog'
 import type { UiDomainApi } from '../bridge'
+import { useOpenActions } from '../open-actions'
 import { agentLooks, blankSnapshot, isAgentToolId, toAgentTools } from './agents-view'
 import { defineHostPage, type HostPageProps } from './define'
 
@@ -15,6 +16,7 @@ function doNothing() {}
 
 function AgentsHostPage({ domains, platform, chat, chatState, showToast, navigate }: HostPageProps<'agents'>) {
   const { agents } = domains
+  const openLocation = useOpenActions(agents)
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const [openToolId, setOpenToolId] = useState<string>()
   const [models, setModels] = useState<Partial<Record<AgentToolId, readonly string[]>>>({})
@@ -124,7 +126,7 @@ function AgentsHostPage({ domains, platform, chat, chatState, showToast, navigat
         onEnterOwnKey={forTool(setOwnKeyToolId)}
         onModelChange={(id, modelId) => { if (isAgentToolId(id)) send(agents.setModel({ toolId: id, modelId })) }}
         onDriveChange={doNothing}
-        onOpenLocation={forTool((toolId) => send(agents.openLocation({ toolId })))}
+        onOpenLocation={forTool((toolId) => void openLocation(toolId, () => agents.openLocation({ toolId }), (text) => toast.current({ text })))}
         onShowBackups={doNothing}
         onSupport={() => navigate('help')}
       />
