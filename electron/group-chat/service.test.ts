@@ -1110,6 +1110,30 @@ describe('a project folder that is gone', () => {
     expect(data(await service.previewAdoption(version)).added).toEqual(['index.html', 'logo.svg'])
   })
 
+  it('ignores what a check of the old folder says once the project has moved to a new one', async () => {
+    folders.add('shop', { 'index.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    folders.known.delete('shop')
+    const version = { groupId, providerId: 'codex', version: 1 }
+    const preview = data(await service.previewAdoption({ ...version, destination: { kind: 'new' } }))
+    const resolve = folders.resolve.bind(folders)
+    let answer = () => {}
+    const late = vi.spyOn(folders, 'resolve').mockImplementationOnce(() => new Promise((done) => { answer = () => done(null) }))
+    await service.getSnapshot()
+    expect(late).toHaveBeenCalledTimes(1)
+    late.mockImplementation(resolve)
+    data(await service.adopt({ previewId: preview.previewId }))
+    const missing: boolean[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') missing.push(event.group.folder.missing) })
+    answer()
+    await new Promise((done) => setTimeout(done, 0))
+    unsubscribe()
+    expect(missing).not.toContain(true)
+    expect(data(await service.getSnapshot()).groups[0].folder.missing).toBe(false)
+  })
+
   it('tells the interface as soon as a preview finds the folder gone or back', async () => {
     folders.add('shop', { 'index.html': 'old' })
     const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })

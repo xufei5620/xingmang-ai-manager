@@ -625,7 +625,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const { folderId } = group.record
     if (folderId === null) return
     const missing = await folders.resolve(folderId).then((folder) => folder === null, () => true)
-    if (missing === group.folderMissing) return
+    // 等的时候可能刚存到了新的文件夹，旧的在不在不算数。
+    if (group.record.folderId !== folderId || missing === group.folderMissing) return
     group.folderMissing = missing
     emit(scope, group)
   }
