@@ -998,7 +998,10 @@ export function createMailService(options: MailServiceOptions): MailService {
       }).catch((error: unknown) => {
         requireCurrent(session)
         if (error instanceof MailConnectionError && error.failure !== 'unreachable') throw new MailFailure('CREDENTIAL_REJECTED', describeRefusal(providerId, error.failure))
-        throw new MailFailure('MAILBOX_UNREACHABLE', '暂时无法连接邮箱，请检查网络后重试', { retryable: true })
+        const message = error instanceof MailConnectionError && error.detail === 'inbox-denied'
+          ? '已登录邮箱，但邮箱拒绝了访问收件箱的请求。请登录网页版邮箱，检查安全设置后重试。'
+          : '暂时无法连接邮箱，请检查网络后重试'
+        throw new MailFailure('MAILBOX_UNREACHABLE', message, { retryable: true })
       })
       let mailbox: StoredMailbox
       try {
