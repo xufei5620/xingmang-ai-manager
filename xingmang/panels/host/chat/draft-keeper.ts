@@ -28,7 +28,9 @@ const notWrittenMessage = '没发出去的文字没能存到电脑上，退出�
 
 /** 上次的字正被别的程序占着，隔多久再读一次，用完了就一直按最后一个。读到第几次还不行就说一声。 */
 const readAgainDelays = [2_000, 5_000, 15_000, 30_000]
-const readsBeforeTelling = 4
+const readsBeforeTelling = 2
+/** 写不进电脑的，主程序自己隔一会儿再写。界面也照这个间隔再交一遍，才知道写进去了没有。 */
+const handAgainDelay = 10_000
 
 /** 没发出去的字放回输入框。里面已经有字的接在前面，两边都不丢。 */
 export function joinWords(returned: string, draft: string): string {
@@ -82,6 +84,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   let round = 0
   /** 写不进电脑这件事说过了，写得进去以后再出事才再说。 */
   let toldNotWritten = false
+  let handAgain: ReturnType<typeof setTimeout> | undefined
   let reads = 0
   let readAgain: ReturnType<typeof setTimeout> | undefined
   /** 已经交给主程序的，null 是首页。 */
@@ -108,13 +111,25 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     if (tooLong || handed.get(id) !== entry) return
     const lost = !saved?.ok || !saved.data.kept
     handed.set(id, { ...entry, lost })
-    if (saved?.ok) {
-      const notWritten = saved.data.problem === 'not-written'
-      if (notWritten && !toldNotWritten) notify(notWrittenMessage)
-      if (lost && !notWritten && !entry.lost) notify(noRoomMessage)
-      toldNotWritten = notWritten
+    // 刚点了发送、只有那一句没记下的不说：它还在屏幕上，说了像是没发成。
+    const typed = words.text.trim() !== ''
+    if (saved?.ok && saved.data.problem === 'not-written') {
+      handAgain ??= setTimeout(handLost, handAgainDelay)
+      if (typed && !toldNotWritten) notify(notWrittenMessage)
+      toldNotWritten ||= typed
+    } else if (saved?.ok) {
+      if (lost && !entry.lost) notify(noRoomMessage)
+      // 清掉一段不用占地方，磁盘满着也清得掉，不能当成又写得进去了。
+      if (typed) toldNotWritten = false
     }
     reportRisk()
+  }
+
+  /** 没留住的再交一遍。太长的交了也一样。 */
+  function handLost() {
+    clearTimeout(handAgain)
+    handAgain = undefined
+    for (const [id, { words, lost, tooLong }] of [...handed]) if (lost && !tooLong) void hand(id, words)
   }
 
   function follow() {
@@ -126,10 +141,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
 
   /** 读回这个人上次没发出去的字。已经读过的（例如重新登录），只把没交成的再交一遍。 */
   async function load(owner: string): Promise<void> {
-    if (kept) {
-      for (const [id, { words, lost, tooLong }] of [...handed]) if (lost && !tooLong) void hand(id, words)
-      return
-    }
+    if (kept) return handLost()
     const started = round
     clearTimeout(readAgain)
     const result = await chat.listDrafts().catch(() => undefined)
@@ -182,6 +194,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       toldNotWritten = false
       reads = 0
       clearTimeout(readAgain)
+      clearTimeout(handAgain)
+      handAgain = undefined
       handed.clear()
       waiting.clear()
     },
