@@ -175,7 +175,11 @@ function sessionOf(userId: number) {
 }
 
 const fake = createFakeBridge({
-  chat: { listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex')])) },
+  chat: {
+    listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex')])),
+    listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200_000, drafts: [] }),
+    saveDraft: async () => ok({ kept: true }),
+  },
   account: {
     getSession: async () => ok(sessionOf(7)),
     listSavedAccounts: async () => ok([

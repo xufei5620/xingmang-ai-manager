@@ -100,6 +100,8 @@ const fake = createFakeBridge({
   chat: {
     listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude', claudeDown ? { availability: 'not-configured' } : {}), createFakeProvider('dsh', { displayName: 'DeepSeek Harness', availability: 'not-installed' })])),
     listConversations: async () => ok({ items: [], nextCursor: null, hasMore: false }),
+    listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200_000, drafts: [] }),
+    saveDraft: async () => ok({ kept: true }),
     getConversation: async ({ conversationId }) => {
       const detail = known.has(conversationId) ? details.get(conversationId) : undefined
       return detail ? ok(structuredClone(detail)) : missing()
