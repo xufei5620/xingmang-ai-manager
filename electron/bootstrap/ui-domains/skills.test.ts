@@ -204,6 +204,7 @@ describe('skills safety helpers', () => {
     expect(describeSkillFailure(new Error('spawn EPERM C:\\Users\\demo'), '没有做成')).toBe('没有做成')
     expect(describeSkillFailure(new Error('Skill 已存在：report'), '没有做成')).toBe('已经有同名的了，没有覆盖它')
     expect(describeSkillFailure('x', '没有做成')).toBe('没有做成')
+    expect(describeSkillFailure(new Error('该压缩包是空文件，没有内容。'), '没有做成')).toBe('压缩包是空文件，没有内容')
   })
 })
 

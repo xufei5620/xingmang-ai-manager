@@ -22,8 +22,17 @@ describe('canvas files', () => {
     expect(await readPickedPicture(file)).toEqual({ name: '杯子.png', bytes })
     fs.linkSync(file, path.join(folder, 'link.png'))
     await expect(readPickedPicture(path.join(folder, 'link.png'))).rejects.toThrow()
+  })
+
+  it('says whether a picked picture is empty, too large or unreadable', async () => {
     fs.writeFileSync(path.join(folder, 'empty.png'), '')
-    await expect(readPickedPicture(path.join(folder, 'empty.png'))).rejects.toMatchObject({ code: 'PICTURE_UNSUPPORTED' })
+    fs.writeFileSync(path.join(folder, 'large.png'), await solidPng(4, 4))
+    fs.truncateSync(path.join(folder, 'large.png'), 64 * 1024 * 1024 + 1)
+    for (const [name, message] of [
+      ['empty.png', '“empty.png”是空文件，没有内容。'],
+      ['large.png', '“large.png”超过 64 MB，请更换较小的图片。'],
+      ['gone.png', '“gone.png”无法读取，可能已被移走、正被其他程序使用，或没有权限。'],
+    ]) await expect(readPickedPicture(path.join(folder, name)), name).rejects.toMatchObject({ code: 'PICTURE_UNSUPPORTED', message })
   })
 
   it('replaces the file the customer agreed to replace', async () => {

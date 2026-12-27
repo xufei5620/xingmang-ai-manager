@@ -209,7 +209,9 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
       log: 'normal',
       input(value) {
         const { name, bytes } = requirePlainObject(value, ['name', 'bytes'], '图片')
-        if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > maximumPictureBytes) fail('图片太大了，请换一张 64 MB 以内的')
+        if (!(bytes instanceof Uint8Array)) fail('图片无法读取，请更换图片')
+        if (bytes.byteLength === 0) fail('图片是空文件，没有内容')
+        if (bytes.byteLength > maximumPictureBytes) fail('图片太大了，请换一张 64 MB 以内的')
         return { name: requireDisplayLabel(name, '图片名字', 255), bytes }
       },
     },

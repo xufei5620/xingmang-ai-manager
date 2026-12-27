@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { attachmentName, decodeAttachmentText, type NativeChatAttachmentHost } from './service-attachments'
+import { attachmentName } from '../picked-file'
+import { decodeAttachmentText, type NativeChatAttachmentHost } from './service-attachments'
 import { take } from './service-scope'
 import { account, cleanUpServices, fixture } from './service.test-support'
 

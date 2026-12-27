@@ -596,7 +596,9 @@ describe('canvas service: pictures in and out', () => {
     const { service } = fixture.open()
     fixture.dialogs.readPicture.mockImplementation(async (filePath) => ({ name: filePath, bytes: filePath === 'b.png' ? await solidPng(6, 4) : Buffer.from('not a picture') }))
     fixture.dialogs.pickPictures.mockResolvedValue(['a.gif', 'b.png', 'c.txt'])
-    expect(dataOf(await service.importPictures({ source: 'files', multiple: true }))).toMatchObject({ assets: [{ title: 'b' }], skipped: 2 })
+    expect(dataOf(await service.importPictures({ source: 'files', multiple: true }))).toMatchObject({
+      assets: [{ title: 'b' }], skipped: 2, skippedReason: '这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
+    })
     fixture.dialogs.pickPictures.mockResolvedValue(['a.gif'])
     expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
   })

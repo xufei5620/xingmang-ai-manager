@@ -1264,6 +1264,35 @@ describe('canvas controller, single pages', () => {
     ])
   })
 
+  // 拖进来一张空的图，以前说的是“图片太大了”。
+  it('says which dropped picture is empty, too large or unreadable, and still takes in the others', async () => {
+    const { fake, texts, controller } = await open()
+    controller.board.create()
+    const at = { x: 0, y: 0 }
+    const good = new File(['x'], 'good.png', { type: 'image/png' })
+    const empty = new File([], 'empty.png', { type: 'image/png' })
+    const large = new File(['x'], 'large.png', { type: 'image/png' })
+    Object.defineProperty(large, 'size', { value: 64 * 1024 * 1024 + 1 })
+    const locked = new File(['x'], 'locked.png', { type: 'image/png' })
+    Object.defineProperty(locked, 'arrayBuffer', { value: async () => { throw new Error('locked') } })
+    for (const files of [[empty], [large], [locked], [good, empty], [empty, large, locked]]) await controller.board.importPictures(files, at)
+    expect(texts()).toEqual([
+      '“empty.png”是空文件，没有内容。',
+      '“large.png”超过 64 MB，请更换较小的图片。',
+      '“locked.png”无法读取，可能已被移走、正被其他程序使用，或没有权限。',
+      '有 1 张没有加进来。“empty.png”是空文件，没有内容。',
+      '“empty.png”是空文件，没有内容。“large.png”超过 64 MB，请更换较小的图片。',
+    ])
+    expect(fake.service.importPictureBytes).toHaveBeenCalledTimes(1)
+  })
+
+  it('passes on why a picked picture was left out', async () => {
+    const { fake, texts, controller } = await open()
+    fake.service.importPictures.mockResolvedValueOnce(uiOk({ assets: [sampleAsset('a')], skipped: 1, skippedReason: '“b.png”是空文件，没有内容。' }))
+    await controller.assets.upload()
+    expect(texts()).toEqual(['有 1 张没有加进来。“b.png”是空文件，没有内容。'])
+  })
+
   describe('a board that is full', () => {
     const maximum = 500
     async function openAlmostFull(count: number) {

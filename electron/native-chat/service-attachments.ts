@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { CHAT_ATTACHMENT_LIMITS, prepareChatImage, type ChatImageCodec } from '../ai-chat-attachments'
 import { inspectAiImage } from '../ai-asset-store'
-import { redactSecretPatterns } from '../redaction-patterns'
+import { attachmentName, describePickedPicture } from '../picked-file'
 import type {
   ChatAttachmentCompatibilityWarning, ChatAttachmentLimits, ChatDomainService, ChatMessageAttachmentInput, ChatModelOption,
 } from '../ui-bridge/core/chat-contract'
@@ -44,13 +44,6 @@ interface Held {
   readonly lease: UiAccountLease
   readonly ref: ChatMessageAttachmentInput
   readonly content: ResolvedNativeChatAttachment
-}
-
-/** The name is shown and also given to the model, so it holds no folder and nothing that breaks a line. */
-export function attachmentName(filePath: string): string {
-  const name = redactSecretPatterns(path.basename(filePath)).replace(/[\p{Cc}\p{Cf}\u2028\u2029\\/:]+/gu, ' ').trim()
-  const extension = path.extname(name).slice(0, 16)
-  return name.length <= 120 ? name || '附件' : name.slice(0, 119 - extension.length) + '…' + extension
 }
 
 /** Older Windows programs save Chinese text as GB18030. Null for anything that is not text. */
@@ -126,17 +119,18 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
 
   async function read(filePath: string, name: string): Promise<ResolvedNativeChatAttachment> {
     const { inspectFile, readLocalFile, codec } = host ?? reject('UNSUPPORTED')
-    const unreadable = (): never => reject('UNSUPPORTED', `“${name}”无法读取，可能已被移走、正被其他程序使用，或没有权限。`)
+    const unreadable = (): never => reject('UNSUPPORTED', describePickedPicture('unreadable', name, limits.maxSingleFileBytes))
     const { size: fileSize, head } = await inspectFile(filePath, headBytes).catch(unreadable)
     const extension = path.extname(filePath).toLowerCase()
     const claimsPicture = pictureExtensions.has(extension)
-    if (fileSize === 0) reject('UNSUPPORTED', `“${name}”是空文件，没有内容。`)
+    if (fileSize === 0) reject('UNSUPPORTED', describePickedPicture('empty', name, limits.maxSingleFileBytes))
     const kind = inspectPictureHead(head, extension)
     if (claimsPicture && kind === 'other-kind') reject('UNSUPPORTED', `暂不支持“${name}”这种图片，请转换为 PNG 或 JPG 后添加。`)
     if (claimsPicture && !kind) reject('UNSUPPORTED', `“${name}”不是可用的图片，请更换文件。`)
     if (fileSize > limits.maxSingleFileBytes) {
-      const advice = kind === 'usable' ? '，请更换较小的图片。' : '。请将文件放入项目文件夹，再让 AI 读取。'
-      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”超过 ${limits.maxSingleFileBytes / megabyte} MB${advice}`)
+      reject('ATTACHMENT_LIMIT_EXCEEDED', kind === 'usable'
+        ? describePickedPicture('too-large', name, limits.maxSingleFileBytes)
+        : `“${name}”超过 ${limits.maxSingleFileBytes / megabyte} MB。请将文件放入项目文件夹，再让 AI 读取。`)
     }
     const bytes = await readLocalFile(filePath, limits.maxSingleFileBytes).catch(unreadable)
     const picture = withoutTrailer(bytes)

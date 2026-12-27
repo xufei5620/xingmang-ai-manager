@@ -118,6 +118,7 @@ export function describeSkillFailure(error: unknown, fallback: string): string {
   if (/包含多个技能/.test(message)) return '压缩包里有多个技能，每次只能导入一个'
   if (/过大|超过安全限制/.test(message)) return '内容太大，没有导入'
   if (/符号链接|硬链接|不安全的内容|目录联接/.test(message)) return '里面有链接到别处的文件，为了安全没有导入'
+  if (/是空文件/.test(message)) return '压缩包是空文件，没有内容'
   if (/损坏、设有密码/.test(message)) return '压缩包打不开，可能已损坏或设有密码'
   return fallback
 }

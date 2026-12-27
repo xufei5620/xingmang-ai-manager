@@ -23,6 +23,7 @@ const MAX_SKILL_ARCHIVE_DEPTH = 32
 const MAX_SEGMENT_BYTES = 255
 
 export const SKILL_ARCHIVE_UNREADABLE = '无法打开该压缩包：文件可能已损坏、设有密码，或不是 zip 格式。'
+export const SKILL_ARCHIVE_EMPTY = '该压缩包是空文件，没有内容。'
 export const SKILL_ARCHIVE_TOO_LARGE = '该压缩包过大，最多支持 50 MB、2000 个文件。'
 export const SKILL_ARCHIVE_UNSAFE = '该压缩包包含不安全的内容（超出文件夹范围的路径或链接文件），未导入。'
 export const SKILL_ARCHIVE_NO_SKILL = '该压缩包中未找到技能（需包含一个 SKILL.md 文件）。'
@@ -359,6 +360,7 @@ async function unpackSkillArchive(archivePath: string, baseDirectory: string): P
     return unreadable()
   }
   if (archiveStats.isFile() && archiveStats.size > MAX_SKILL_ARCHIVE_BYTES) tooLarge()
+  if (archiveStats.isFile() && archiveStats.size === 0) throw new SkillArchiveError(SKILL_ARCHIVE_EMPTY)
   const archive = await readBoundedFile(archivePath, MAX_SKILL_ARCHIVE_BYTES, label)
   const entries = readSkillArchiveEntries(archive)
   const plan = buildSkillArchivePlan(entries, archiveName)

@@ -333,6 +333,11 @@ describe('skill-archive', () => {
     expect(fs.readdirSync(base)).toEqual([])
   })
 
+  it('says an archive with nothing in it is empty, not damaged', async () => {
+    const root = temporaryRoot()
+    await expect(extractSkillArchive(writeArchive(root, 'empty.zip', Buffer.alloc(0)), path.join(root, 'extracted'))).rejects.toThrow('该压缩包是空文件，没有内容。')
+  })
+
   it('refuses an entry whose content does not match its checksum', async () => {
     const root = temporaryRoot()
     const archivePath = writeArchive(root, 'bad.zip', buildZip([{ name: 'skill/SKILL.md', data: skillText, crc32: 1 }]))
