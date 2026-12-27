@@ -6,6 +6,7 @@ import defaultPicture from '../../assets/announcements/release-1.0.webp'
 import type { ToastMessage } from '../../ui/Toast'
 import { buildAnnouncementView, type AnnouncementView } from '../announcements/announcement-view'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
+import { useLatestRequest } from '../latest-request'
 import { requestGroup } from '../group-chat/requested-group'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 
@@ -84,23 +85,32 @@ export interface MessageActions {
 
 export function useMessageActions({ domains, snapshot, canRecharge, showToast, navigate, openConversation }: MessageActionsOptions): MessageActions {
   const [view, setView] = useState<AnnouncementView | null>(null)
+  const latest = useLatestRequest()
+
+  function closeAnnouncement(): void {
+    latest.invalidate()
+    setView(null)
+  }
 
   function openAnnouncement(id: string): void {
+    // 带图的公告读得慢，后点的先到时不能再被它盖掉。
+    const current = latest.begin()
     void domains.announcements.open({ id })
       .then((result) => {
+        if (!current()) return
         if (result.ok) setView(buildAnnouncementView(result.data, defaultPicture, canRecharge))
         else showToast({ text: result.error.customerMessage })
       })
-      .catch(() => showToast({ text: '公告未能打开，请重试' }))
+      .catch(() => { if (current()) showToast({ text: '公告未能打开，请重试' }) })
   }
 
   return {
     reading: view && (
       <AnnouncementDialog
         announcement={view.dialog}
-        onClose={() => setView(null)}
+        onClose={closeAnnouncement}
         onAccept={() => {
-          setView(null)
+          closeAnnouncement()
           if (view.opensRecharge) navigate('recharge')
         }}
       />
@@ -108,6 +118,8 @@ export function useMessageActions({ domains, snapshot, canRecharge, showToast, n
     open(id) {
       const target = snapshot?.items.find((item) => item.id === id)?.target
       if (!target) return
+      // 点了别的，还在读的公告就不用再弹出来。
+      latest.invalidate()
       // 打开公告时主进程就记成读过了。
       if (target.kind === 'announcement') return openAnnouncement(target.announcementId)
       // 没记上不挡客户去看，下次还显示未读而已。

@@ -370,20 +370,25 @@ describe('teamwork permissions', () => {
     const item = async () => unwrap(await world.domain.list())[0]
     const { teamworkId, revision } = await prepare(world)
     const planned = await item()
-    expect(planned).toMatchObject({ status: 'awaiting-start', waitingId: expect.any(String) })
+    expect(planned).toMatchObject({ status: 'awaiting-start', stopId: expect.any(String) })
     unwrap(await world.domain.start({ teamworkId, revision }))
-    const seen = [planned.waitingId]
+    const seen = [planned.stopId]
     for (const question of ['第一句', '第二句']) {
       const { questions } = await until(world, (snapshot) => snapshot.questions[0]?.questions[0]?.question === question)
       const waiting = await item()
-      expect(waiting).toMatchObject({ status: 'awaiting-customer', waitingId: expect.any(String) })
+      expect(waiting).toMatchObject({ status: 'awaiting-customer', stopId: expect.any(String) })
       expect(await item()).toEqual(waiting)
-      seen.push(waiting.waitingId)
+      seen.push(waiting.stopId)
       unwrap(await world.domain.respondQuestion({ teamworkId, questionId: questions[0].questionId, answers: { a: ['好'] } }))
     }
     expect(new Set(seen).size).toBe(3)
     await until(world, ({ status }) => status === 'completed')
-    expect(await item()).not.toHaveProperty('waitingId')
+    const done = await item()
+    expect(done.stopId).toEqual(expect.any(String))
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'later', text: '谢谢' }))
+    expect((await item()).stopId).toBe(done.stopId)
+    await until(world, ({ entries }) => entries.at(-1)?.kind === 'coordinator-message')
+    expect(await item()).toMatchObject({ status: 'completed', stopId: done.stopId })
   })
 
   it('gives a second plan its own number, which stays the same after a restart', async () => {
@@ -394,9 +399,9 @@ describe('teamwork permissions', () => {
     await until(world, ({ status, revision }) => status === 'plan-failed' && revision > failed.revision)
     const [second] = unwrap(await world.domain.list())
     expect([first.status, second.status]).toEqual(['plan-failed', 'plan-failed'])
-    expect(second.waitingId).not.toBe(first.waitingId)
+    expect(second.stopId).not.toBe(first.stopId)
     await world.service.dispose()
-    expect(unwrap(await create(behaveWell(null)).domain.list())).toMatchObject([{ status: 'plan-failed', waitingId: second.waitingId }])
+    expect(unwrap(await create(behaveWell(null)).domain.list())).toMatchObject([{ status: 'plan-failed', stopId: second.stopId }])
   })
 
   it('lists this account only, and shows only files inside the folder', async () => {

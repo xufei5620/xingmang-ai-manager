@@ -92,8 +92,8 @@ describe('message center', () => {
 
   it('counts a second stop of the same teamwork or bot as unread, but not a stop that only got older', async () => {
     const at = '2026-12-27T01:00:00.000Z'
-    const team = (waitingId: string, updatedAt = at) => buildTeamworkMessages([
-      { teamworkId: 'w1', conversationId: 'c1', title: '改官网', status: 'awaiting-customer', coordinatorProviderId: 'claude', folderName: 'site', updatedAt, waitingId },
+    const team = (stopId: string, updatedAt = at) => buildTeamworkMessages([
+      { teamworkId: 'w1', conversationId: 'c1', title: '改官网', status: 'awaiting-customer', coordinatorProviderId: 'claude', folderName: 'site', updatedAt, stopId },
     ])
     const bot = (id: string, since = at) => buildBotMessages({
       companions: [{

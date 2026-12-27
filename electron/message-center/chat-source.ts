@@ -1,9 +1,9 @@
-import type { ChatDomainService, ChatInteractiveRequest } from '../ui-bridge/core/chat-contract'
+import type { ChatConversationListPage, ChatConversationSummary, ChatDomainService, ChatInteractiveRequest } from '../ui-bridge/core/chat-contract'
 import { buildChatMessages, unwrapMessages } from './source-messages'
 import type { SourceMessages } from './types'
 
-/** 停着等客户的对话都是刚动过的，不用往更早的翻。 */
-const recentConversations = 100
+/** 对话服务一页最多给这么多，多数人一页就够。 */
+const pageSize = 200
 
 /** 首页和对话页那一份对话。只看有没有停着等客户的，不碰正文。 */
 export function createChatMessages(chat: Pick<ChatDomainService, 'listConversations' | 'subscribe'>, whenReady: () => Promise<void>): SourceMessages {
@@ -11,7 +11,14 @@ export function createChatMessages(chat: Pick<ChatDomainService, 'listConversati
   return {
     async read() {
       await whenReady()
-      return buildChatMessages(unwrapMessages(await chat.listConversations({ limit: recentConversations })).items, requests)
+      const waiting = new Map<string, ChatConversationSummary>()
+      // 置顶的排在前面，正等着客户的可能在很后面，要翻到底。翻页时顺序变了会重复，按编号去掉。
+      for (let cursor: string | null | undefined; cursor !== null;) {
+        const page: ChatConversationListPage = unwrapMessages(await chat.listConversations({ limit: pageSize, ...(cursor === undefined ? {} : { cursor }) }))
+        for (const conversation of page.items) if (conversation.hasPendingRequest) waiting.set(conversation.conversationId, conversation)
+        cursor = page.hasMore ? page.nextCursor : null
+      }
+      return buildChatMessages([...waiting.values()], requests)
     },
     subscribe: (listener) => chat.subscribe((event) => {
       switch (event.type) {
