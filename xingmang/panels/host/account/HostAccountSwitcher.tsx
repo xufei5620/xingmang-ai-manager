@@ -7,6 +7,7 @@ import { useSettingsAction } from '../../pages/settings/use-settings-action'
 import type { UiDomainApis } from '../bridge'
 import { buildAvatarUrl } from '../settings/local/avatar-image'
 import { settle, useLoaded } from '../settings/use-loaded'
+import { saveBeforeLeaving, type UnsavedWork } from '../unsaved-work'
 import { restartAppLabel } from './login-actions'
 
 /** 要去登录页的两种情况：加一个新账号，或者存着的那一个登录已经过期。 */
@@ -18,6 +19,8 @@ interface HostAccountSwitcherProps {
   readonly avatars: UiDomainApis['avatars'] | null
   /** 正在答的对话有几段。 */
   readonly runningTaskCount: number
+  /** 还没存上的画布。只有眼前这个账号能存，换之前先存一次。 */
+  readonly unsaved: Pick<UnsavedWork, 'count' | 'save'>
   onBack(): void
   onSwitched(name: string): void
   onSignIn(request: SignInRequest): void
@@ -53,7 +56,7 @@ function useSavedAvatars(avatars: HostAccountSwitcherProps['avatars'], entries: 
   return urls
 }
 
-export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack, onSwitched, onSignIn, onRestartApp }: HostAccountSwitcherProps) {
+export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsaved, onBack, onSwitched, onSignIn, onRestartApp }: HostAccountSwitcherProps) {
   const load = useCallback(() => account.listSavedAccounts(), [account])
   const { data, refresh } = useLoaded(load)
   const entries = data.status === 'ready' ? data.value : []
@@ -62,12 +65,17 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack
   const [failure, setFailure] = useState<{ readonly message: string; readonly actionHint?: UiActionHint }>()
   const shownFailure = failure ?? (data.status === 'failed' ? data : undefined)
   /** 等客户点头以后再做的那一步。 */
-  const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly proceed: () => void }>()
+  const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly unsavedBoardCount: number; readonly proceed: () => void }>()
   const { run } = useSettingsAction()
 
   // 去登录页登别的账号，登成了一样会停掉正在答的，所以走之前也问。
   function askFirst(proceed: () => void): void {
-    if (runningTaskCount > 0) setWaiting({ runningTaskCount, proceed })
+    if (unsaved.count() === 0) return askAbout(0, proceed)
+    void saveBeforeLeaving(unsaved).then((unsavedBoardCount) => askAbout(unsavedBoardCount, proceed))
+  }
+
+  function askAbout(unsavedBoardCount: number, proceed: () => void): void {
+    if (runningTaskCount > 0 || unsavedBoardCount > 0) setWaiting({ runningTaskCount, unsavedBoardCount, proceed })
     else proceed()
   }
 
@@ -115,6 +123,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack
       failureAction={shownFailure?.actionHint === 'restart-app' ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
       asking={waiting && {
         runningTaskCount: waiting.runningTaskCount,
+        unsavedBoardCount: waiting.unsavedBoardCount,
         onConfirm: () => {
           setWaiting(undefined)
           waiting.proceed()

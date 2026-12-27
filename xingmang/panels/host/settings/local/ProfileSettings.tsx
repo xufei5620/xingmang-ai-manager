@@ -8,6 +8,7 @@ import { ResetCodeDialog } from '../../../pages/account/ResetCodeDialog'
 import { SignOutDialog } from '../../../pages/account/SignOutDialog'
 import type { AccountDevices } from '../../../pages/account/types'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
+import { saveBeforeLeaving } from '../../unsaved-work'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 import { toAvatar } from './avatar-image'
@@ -56,12 +57,13 @@ function useLoginDevices(account: AccountDomainService, supported: boolean, syst
   return { devices: { status: 'ready', systemLabel, others }, reload: retry, refresh }
 }
 
-function ProfileSettings({ account, domains, platform, runningTaskCount, showToast }: HostSettingsProps<'avatars'>) {
+function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved, showToast }: HostSettingsProps<'avatars'>) {
   const load = useCallback(() => readProfile(account), [account])
   const { data, retry, refresh } = useLoaded(load)
   const { avatar, imageUrl } = useAvatar(domains.avatars)
   const [nameDraft, setNameDraft] = useSettingsDraft('display-name')
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
+  const [unsavedBoardCount, setUnsavedBoardCount] = useState(0)
   const [codeNote, setCodeNote] = useState('')
   const [photo, setPhoto] = useState<{ file: File }>()
   const [mailSentAt, setMailSentAt] = useState<number | null>(null)
@@ -136,7 +138,10 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, showToa
           refreshDevices()
           return result
         }}
-        onSignOut={() => setDialog('sign-out')}
+        onSignOut={() => void saveBeforeLeaving(unsaved).then((count) => {
+          setUnsavedBoardCount(count)
+          setDialog('sign-out')
+        })}
       />
       {dialog === 'avatar' && (
         <AvatarDialog
@@ -209,7 +214,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, showToa
           }}
         />
       )}
-      {dialog === 'sign-out' && <SignOutDialog name={name} avatarUrl={imageUrl} runningTaskCount={runningTaskCount} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}
+      {dialog === 'sign-out' && <SignOutDialog name={name} avatarUrl={imageUrl} runningTaskCount={runningTaskCount} unsavedBoardCount={unsavedBoardCount} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}
     </>
   )
 }

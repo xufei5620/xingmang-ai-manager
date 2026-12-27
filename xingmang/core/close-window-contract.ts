@@ -9,6 +9,8 @@ export interface UiCloseAskedEvent {
   readonly type: 'close-asked'
   readonly requestId: string
   readonly runningTaskCount: number
+  /** 还没存上的画布，不算在上面那个数里。退出以后就没了，要先跟客户说。 */
+  readonly unsavedBoardCount: number
 }
 
 /** 不用再问了：主进程已经改用系统询问框，或者软件正在退出。 */
@@ -32,5 +34,10 @@ export interface CloseWindowDomainService {
   /** 已经把询问框画出来了。要在 2 秒内叫，不然主进程改用系统询问框。 */
   confirmShown(input: { readonly requestId: string }): Promise<UiResult<{ readonly shown: true }, UiCloseWindowErrorCode>>
   answer(input: UiCloseAnswer): Promise<UiResult<{ readonly accepted: true }, UiCloseWindowErrorCode>>
+  /**
+   * 还没存上的画布有几个。内容只在界面手里，主进程看不到，数一变就报一次，全存上了报 0；
+   * 退出、重启之前照这个数问客户。登录过期时也要能报，所以跟账号没关系。
+   */
+  reportUnsaved(input: { readonly boardCount: number }): Promise<UiResult<{ readonly noted: true }, UiCloseWindowErrorCode>>
   subscribe(listener: (event: UiCloseWindowEvent) => void): UiUnsubscribe
 }

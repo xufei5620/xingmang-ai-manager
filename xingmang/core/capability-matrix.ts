@@ -994,7 +994,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     note: '系统不支持的那几项列在返回的 unavailable 里。',
   },
   closeWindow: {
-    methods: ['confirmShown', 'answer', 'subscribe'],
+    methods: ['confirmShown', 'answer', 'reportUnsaved', 'subscribe'],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '跟账号没关系，没登录也能用。',

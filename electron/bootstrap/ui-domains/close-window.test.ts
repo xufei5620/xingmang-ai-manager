@@ -81,6 +81,28 @@ describe('close window domain', () => {
     }
   })
 
+  it('asks about boards that are not stored apart from the running tasks, and forgets them once they are', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    expect(await runtime.service.reportUnsaved({ boardCount: 2 })).toMatchObject({ ok: true })
+    expect(runtime.activeWork?.()).toEqual([{ label: '画布', count: 2, mayCost: false, unsaved: true }])
+    // 主进程把各领域报的都加在一起了：1 个任务，2 个画布。
+    void askUiCloseChoice({ runningTaskCount: 3 })
+    expect(lastAsked()).toMatchObject({ runningTaskCount: 1, unsavedBoardCount: 2 })
+    await runtime.service.reportUnsaved({ boardCount: 0 })
+    expect(runtime.activeWork?.()).toEqual([expect.objectContaining({ count: 0 })])
+    dismissUiCloseChoice()
+    expect(active.contents.eventNames()).toEqual([])
+  })
+
+  it.each(['render-process-gone', 'did-navigate'])('does not ask about boards that went with the page on %s', async (reason) => {
+    active = fixture()
+    await active.runtime.service.reportUnsaved({ boardCount: 1 })
+    active.contents.emit(reason)
+    expect(active.runtime.activeWork?.()).toEqual([expect.objectContaining({ count: 0 })])
+    expect(active.contents.eventNames()).toEqual([])
+  })
+
   it('leaves the native question in place once the new interface is gone', async () => {
     active = fixture()
     const asked = askUiCloseChoice({ runningTaskCount: 0 })

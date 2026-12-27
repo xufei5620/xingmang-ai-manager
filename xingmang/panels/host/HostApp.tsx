@@ -12,10 +12,13 @@ import type { SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
+import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
+import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
 import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
 import { PageError } from '../pages/error/PageError'
 import type { HeroPreferences } from '../pages/home/types'
+import type { SettingsActionResult } from '../pages/settings/use-settings-action'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
 import { AnnouncementPopup } from './announcements/AnnouncementPopup'
@@ -50,7 +53,9 @@ import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
+import { saveBeforeLeaving } from './unsaved-work'
 import { useSidebarApps } from './use-sidebar-apps'
+import { useUnsavedWork } from './use-unsaved-work'
 import { HostWork } from './works/HostWork'
 import { findOpenWork, sidebarWorks, useWorks } from './works/use-works'
 
@@ -115,6 +120,8 @@ export function HostApp(props: HostAppProps) {
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
   const [leftRelogin, setLeftRelogin] = useState<'switch-account' | 'forgot-password' | 'code' | null>(null)
+  /** 走之前问一声：手上有几个画布存不上，走了就没了。 */
+  const [leaving, setLeaving] = useState<{ readonly by: 'sign-out' | 'switch-account'; readonly unsavedBoardCount: number } | null>(null)
   const accountRef = useRef<HTMLButtonElement>(null)
   const agentsRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
@@ -139,6 +146,7 @@ export function HostApp(props: HostAppProps) {
     setPanel(null)
     setOpenSettings(null)
     setSigningInTo(null)
+    setLeaving(null)
   }
 
   const readyPages = readyHostPages(props.pages ?? Object.values<HostPage>(shippedPages), readyDomains)
@@ -168,6 +176,13 @@ export function HostApp(props: HostAppProps) {
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   const messages = useMessages(domains && hostState.authenticated && openFeatures.has('messages') ? domains.messages : null, owner)
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
+  const unsaved = useUnsavedWork({
+    accountScope: place.scope,
+    closeWindow: domains && readyDomains.includes('closeWindow') ? domains.closeWindow : null,
+    atCanvas: place.trail.current === 'canvas',
+    showToast,
+    onBackToCanvas: () => openPage('canvas', 'sidebar'),
+  })
 
   useEffect(() => {
     if (!activeBridge || !chat) return
@@ -206,7 +221,8 @@ export function HostApp(props: HostAppProps) {
         .catch(() => undefined)
     },
     close() {
-      void activeBridge?.window.close().catch(() => undefined)
+      // 先把画布存一次，存不上的主进程会问客户。
+      void saveBeforeLeaving(unsaved).then(() => activeBridge?.window.close()).catch(() => undefined)
     },
   }
 
@@ -231,11 +247,18 @@ export function HostApp(props: HostAppProps) {
       .catch(() => notify('外观未能保存，请重试'))
   }
 
-  function signOutOfAccount(): void {
+  async function signOutOfAccount(): Promise<void> {
     setPanel(null)
-    void activeBridge?.account.logout()
-      .then((result) => { if (!result.ok) notify(result.error.customerMessage) })
-      .catch(() => notify('未能退出登录，请重试'))
+    const unsavedBoardCount = await saveBeforeLeaving(unsaved)
+    if (unsavedBoardCount > 0) return setLeaving({ by: 'sign-out', unsavedBoardCount })
+    const result = await signOut()
+    if (!result.ok) notify(result.message)
+  }
+
+  async function signOut(): Promise<SettingsActionResult> {
+    const result = await activeBridge?.account.logout().catch(() => undefined)
+    if (!result) return { ok: false, message: '未能退出登录，请重试' }
+    return result.ok ? { ok: true } : { ok: false, message: result.error.customerMessage }
   }
 
   function reloadBalance(): void {
@@ -529,7 +552,7 @@ export function HostApp(props: HostAppProps) {
                   openPage(target, 'sidebar')
                 }}
                 onSwitchAccount={() => setPanel('switch-account')}
-                onSignOut={signOutOfAccount}
+                onSignOut={() => void signOutOfAccount()}
               />
             </Popover>
           )}
@@ -539,6 +562,7 @@ export function HostApp(props: HostAppProps) {
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
                 runningTaskCount={countRunningConversations(chatState)}
+                unsaved={unsaved}
                 onBack={() => setPanel('account')}
                 onSwitched={(name) => {
                   setPanel(null)
@@ -592,6 +616,7 @@ export function HostApp(props: HostAppProps) {
               platform={hostState.platform}
               openFeatures={openFeatures}
               runningTaskCount={countRunningConversations(chatState)}
+              unsaved={unsaved}
               showToast={showToast}
               navigate={(id) => {
                 setOpenSettings(null)
@@ -609,8 +634,33 @@ export function HostApp(props: HostAppProps) {
               onSignedIn={onSignedIn}
               onTwoFactor={() => setLeftRelogin('code')}
               onForgotPassword={() => setLeftRelogin('forgot-password')}
-              onSwitchAccount={() => setLeftRelogin('switch-account')}
+              onSwitchAccount={() => {
+                // 登录过期了存不进去，换了账号就再也存不上了。
+                const unsavedBoardCount = unsaved.count()
+                if (unsavedBoardCount > 0) setLeaving({ by: 'switch-account', unsavedBoardCount })
+                else setLeftRelogin('switch-account')
+              }}
               onRestartApp={restartApp}
+            />
+          )}
+          {leaving?.by === 'sign-out' && hostState.authenticated && (
+            <SignOutDialog
+              name={hostState.accountName}
+              avatarUrl={avatarUrl}
+              runningTaskCount={countRunningConversations(chatState)}
+              unsavedBoardCount={leaving.unsavedBoardCount}
+              onSignOut={signOut}
+              onClose={() => setLeaving(null)}
+            />
+          )}
+          {leaving?.by === 'switch-account' && hostState.phase === 'expired' && (
+            <LeaveUnsavedDialog
+              unsavedBoardCount={leaving.unsavedBoardCount}
+              onLeave={() => {
+                setLeaving(null)
+                setLeftRelogin('switch-account')
+              }}
+              onClose={() => setLeaving(null)}
             />
           )}
           {hostState.authenticated && domains && readyDomains.includes('announcements') && (

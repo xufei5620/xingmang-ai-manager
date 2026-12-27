@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import { CanvasBoard } from '../../pages/canvas/board/CanvasBoard'
 import { CanvasPage } from '../../pages/canvas/CanvasPage'
@@ -12,11 +12,13 @@ import type { AssistantState, CanvasFeatures, EditableImage, EditBackground, Gen
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
-import { createCanvasController, type CanvasController, type CanvasViewState } from './canvas/canvas-controller'
+import { CanvasFolderGate } from './canvas/CanvasFolderGate'
+import { createCanvasController, needsFolder, type CanvasController, type CanvasViewState } from './canvas/canvas-controller'
 import {
   blankPicture, listVersions, pendingEdits, toCanvasAssets, toCanvasEntries, toCanvasTemplates, toClassicBoards, toGenerationOutput, toGenerationTurns, toImageVersions, toKitItems,
 } from './canvas/canvas-mapping'
 import type {} from './canvas/domains'
+import { canvasOf, showCanvas } from './canvas/kept-canvas'
 import { defineHostPage, type HostPageProps } from './define'
 
 /** 没读到开关之前什么入口都不给，免得闪一下又没了。 */
@@ -53,7 +55,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
   const options: GenerationOptions = {
     block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready' : undefined,
     onRecharge: () => navigate('recharge'),
-    onChooseFolder: () => navigate('settings'),
+    onChooseFolder: controller.chooseFolder,
     image: state.options.image,
     video: state.options.video,
     selections: state.selections,
@@ -221,7 +223,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
     default:
       return (
         <AllBoardsPage
-          boards={toCanvasEntries(state.projects, picture, now)}
+          boards={toCanvasEntries(state.projects, picture, now, undefined, state.unsaved)}
           classic={{ boards: toClassicBoards(state.classic, now), importingId: state.importingClassicId, onImport: (id) => void controller.board.importClassic(id) }}
           onNew={controller.board.create}
           onOpen={controller.board.open}
@@ -230,13 +232,13 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
   }
 }
 
-export function CanvasHostPage({ domains, signedIn, platform, showToast, navigate }: HostPageProps<'canvas'>) {
-  const toast = useRef(showToast)
-  useEffect(() => { toast.current = showToast })
-  const [controller] = useState(() => createCanvasController({ notify: (message) => toast.current(message) }))
+export function CanvasHostPage({ domains, accountScope, signedIn, platform, openFeatures, showToast, navigate }: HostPageProps<'canvas' | 'storage'>) {
+  // 上次离开时有没存上的，接着用手上那一份。
+  const [controller] = useState(() => canvasOf(accountScope) ?? createCanvasController({ notify: showToast }))
   const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
-  const { canvas } = domains
+  const { canvas, storage } = domains
 
+  useEffect(() => showCanvas(accountScope, controller), [accountScope, controller])
   useEffect(() => signedIn ? controller.connect(canvas) : undefined, [controller, canvas, signedIn])
   useEffect(() => {
     const update = () => controller.setOnline(navigator.onLine !== false)
@@ -253,11 +255,37 @@ export function CanvasHostPage({ domains, signedIn, platform, showToast, navigat
     }
   }, [controller])
 
+  // 素材文件夹选好了、换了、找不到了，画布跟着重新看一眼。复制作品时一直报进度，只认换了样子的。
+  useEffect(() => {
+    if (!signedIn) return undefined
+    let seen: string | undefined
+    return storage.subscribe((event) => {
+      if (event.type !== 'storage-changed') return
+      const { state: folder, displayLocation } = event.snapshot
+      const now = `${folder} ${displayLocation}`
+      if (now === seen) return
+      seen = now
+      void controller.checkFolder()
+    })
+  }, [controller, storage, signedIn])
+
   let content: ReactNode
   // 登录过期时密码框盖在上面，下面还是客户正看着的那一页；续上以后没存的会接着存。
   if (!signedIn && !state.overview) content = <CanvasNotice text="登录后使用无限画布" detail="画布和图片按账号分开保存" />
   else if (state.problem !== undefined) content = <CanvasNotice text={state.problem} actionLabel="重试" onAction={controller.retry} />
   else if (!state.overview) content = null
+  else if (needsFolder(state)) {
+    content = (
+      <CanvasFolderGate
+        storage={storage}
+        isWindows={platform === 'windows'}
+        unsavedCount={state.unsaved.length}
+        onRecheck={controller.checkFolder}
+        onBackToBoard={state.board?.history.present.nodes.length ? () => controller.open('board') : undefined}
+        onSupport={openFeatures.has('help') ? () => navigate('help') : undefined}
+      />
+    )
+  }
   else content = <CanvasScreen controller={controller} state={state} platform={platform} navigate={navigate} notify={showToast} />
 
   return (
@@ -265,8 +293,8 @@ export function CanvasHostPage({ domains, signedIn, platform, showToast, navigat
       back={{ label: '首页', onBack: () => navigate('home') }}
       section={state.section}
       features={state.overview?.features ?? nothingReady}
-      boardId={state.board?.projectId}
-      boards={toCanvasEntries(state.projects, controller.picture, new Date(), state.section === 'all' ? undefined : 3)}
+      boardId={state.board?.projectId ?? state.board?.key}
+      boards={toCanvasEntries(state.projects, controller.picture, new Date(), state.section === 'all' ? undefined : 3, state.unsaved)}
       onOpen={controller.open}
       onOpenBoard={controller.board.open}
     >
@@ -276,4 +304,4 @@ export function CanvasHostPage({ domains, signedIn, platform, showToast, navigat
   )
 }
 
-export const canvasPage = defineHostPage({ id: 'canvas', requires: ['canvas'], entry: { label: '无限画布', icon: 'brush' }, insideApp: true, Page: CanvasHostPage })
+export const canvasPage = defineHostPage({ id: 'canvas', requires: ['canvas', 'storage'], entry: { label: '无限画布', icon: 'brush' }, insideApp: true, Page: CanvasHostPage })
