@@ -330,12 +330,16 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         await work()
         done = true
       } catch (error) {
-        if (isInstallCancelledError(error) || aborts.get(id)?.signal.aborted) tasks.delete(id)
+        const cancelled = isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
+        // 卡片上写着「原因已写入运行日志」，这里就得真的写进去；日志那一层会脱敏。
+        deps.runtimeLog.log(cancelled ? 'info' : 'warn', 'maintenance', 'agents.task.stopped', '智能体页的这次操作没有做完', {
+          tool: id, task, ...(cancelled ? {} : { error }),
+        })
+        if (cancelled) tasks.delete(id)
         else if (task === 'uninstall') {
           tasks.delete(id)
           notify(id, 'problem', customerSentence(error, `${spaced(id)}未能卸载，请重试或联系客服。`))
         } else tasks.set(id, await describeFailure(error, task, id))
-        deps.runtimeLog.log('info', 'maintenance', 'agents.task.stopped', '智能体页的这次操作没有做完', { tool: id, task })
       } finally {
         aborts.delete(id)
         sharedRuns.get(id)?.finish()

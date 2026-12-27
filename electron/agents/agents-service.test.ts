@@ -156,9 +156,13 @@ describe('agents service', () => {
     await fixture.ready()
     await fixture.service.install({ toolIds: ['codex'] })
     await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'failed', task: 'install', reason: 'disk-space' }))
+    // 客户把日志发给客服，得查得出是什么原因。
+    expect(fixture.runtimeLog.log).toHaveBeenCalledWith('warn', 'maintenance', 'agents.task.stopped', expect.any(String), { tool: 'codex', task: 'install', error: failure })
+    fixture.runtimeLog.log.mockClear()
     failure = new InstallCancelledError()
     await fixture.service.install({ toolIds: ['codex'] })
     await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toEqual({ kind: 'not-installed' }))
+    expect(fixture.runtimeLog.log).toHaveBeenCalledWith('info', 'maintenance', 'agents.task.stopped', expect.any(String), { tool: 'codex', task: 'install' })
   })
 
   it('opens a tool in the remembered project, and stays silent when the customer backs out', async () => {
