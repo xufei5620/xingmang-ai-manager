@@ -22,6 +22,7 @@ import {
   describeUnfinished,
   describeEarlierFolder,
   describeUnrestored,
+  restoreLabel,
   formatCount,
   isBusy,
   isPreparing,
@@ -206,14 +207,14 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
               <div className="group-chat-folder-notice group-chat-unrestored" role="alert">
                 <Icon name="triangle-alert" size={17} />
                 <span title={group.unrestoredFiles.join('\n')}>{describeUnrestored(group)}</span>
-                <Button disabled={props.busy} onClick={() => props.onUndo(groupId)}>重试</Button>
+                <Button disabled={props.busy} onClick={() => props.onUndo(groupId)}>{restoreLabel(group.unrestoredReason)}</Button>
               </div>
             )}
             {group.earlierFolder && (
               <div className="group-chat-folder-notice group-chat-unrestored" role="alert">
                 <Icon name="triangle-alert" size={17} />
                 <span title={group.earlierFolder.unrestoredFiles.join('\n')}>{describeEarlierFolder(group.earlierFolder)}</span>
-                <Button disabled={props.busy} onClick={() => props.onUndo(groupId, true)}>恢复</Button>
+                <Button disabled={props.busy} onClick={() => props.onUndo(groupId, true)}>{restoreLabel(group.earlierFolder.reason)}</Button>
               </div>
             )}
             {featured

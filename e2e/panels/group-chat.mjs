@@ -30,7 +30,7 @@ export default function register({ check, open }) {
     })
     await page.getByRole('button', { name: '市集海报', exact: true }).click()
     await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
-    await page.getByRole('button', { name: '恢复', exact: true }).waitFor()
+    await page.getByRole('button', { name: '改回写入前', exact: true }).waitFor()
     await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()
     await page.getByRole('button', { name: '更多，花店官网', exact: true }).click()
     await page.getByRole('menuitem', { name: '删除' }).click()
@@ -42,8 +42,8 @@ export default function register({ check, open }) {
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'detached' })
     if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-notice.png` })
-    await page.getByRole('button', { name: '恢复', exact: true }).click()
-    await page.getByRole('button', { name: '恢复', exact: true }).waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '改回写入前', exact: true }).click()
+    await page.getByRole('button', { name: '改回写入前', exact: true }).waitFor({ state: 'detached' })
   })
 
   check('the last of several versions can be scrolled to from the list on the left', async (page) => {

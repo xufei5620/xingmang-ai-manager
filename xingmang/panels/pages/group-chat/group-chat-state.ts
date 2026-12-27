@@ -219,14 +219,26 @@ export function describeUnfinished(member: GroupChatMemberView): FailureView | u
 }
 
 /** 写到一半没成、又没能全部恢复。恢复完之前不能写入；原来的文件夹找不到了，可以另存。 */
-export function describeUnrestored({ unrestoredFiles: files, folder }: Pick<GroupChatView, 'unrestoredFiles' | 'folder'>): string {
-  const names = files.slice(0, 2).join('、')
-  const reason = folder.missing ? '找不到原文件夹。可以重新连接后重试，也可以采用版本保存到新文件夹' : '可能正在使用，请关闭后重试'
-  return `上次写入未完成，${names}${files.length > 2 ? ` 等 ${files.length} 个文件` : ''}未能恢复，${reason}`
+export function describeUnrestored({ unrestoredFiles: files, unrestoredReason, folder }: Pick<GroupChatView, 'unrestoredFiles' | 'unrestoredReason' | 'folder'>): string {
+  const names = `${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个文件` : ''}`
+  const reason = folder.missing ? '找不到原文件夹。可以重新连接后重试，也可以采用版本保存到新文件夹' : describeHold(unrestoredReason ?? 'busy')
+  return `上次写入未完成，${names}尚未改回写入前的内容。${reason}`
 }
 
-export function describeEarlierFolder({ name, unrestoredFiles }: NonNullable<GroupChatView['earlierFolder']>): string {
-  return `“${name}”中有 ${unrestoredFiles.length} 个文件上次写入未完成，尚未恢复。请确认是原来的文件夹，并关闭正在使用这些文件的软件`
+function describeHold(reason: NonNullable<GroupChatView['unrestoredReason']>): string {
+  if (reason === 'missing') return '找不到原文件夹，请重新连接后重试'
+  if (reason === 'unsure') return '无法确认是否为原来的文件夹，请确认后再改回'
+  if (reason === 'changed') return '改回后，你修改过的文件会保留'
+  return '文件可能正在使用，请关闭后重试'
+}
+
+/** 说清楚是改回去，不是接着写完。 */
+export function restoreLabel(reason: GroupChatView['unrestoredReason']): string {
+  return reason === 'unsure' || reason === 'changed' ? '改回写入前' : '重试'
+}
+
+export function describeEarlierFolder({ name, unrestoredFiles, reason }: NonNullable<GroupChatView['earlierFolder']>): string {
+  return `“${name}”上次写入未完成，${unrestoredFiles.length} 个文件尚未改回写入前的内容。${describeHold(reason)}`
 }
 
 export function describeAttachments(attachments: GroupChatView['attachments']): string | undefined {

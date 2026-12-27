@@ -66,15 +66,15 @@ describe('GroupChatPage', () => {
 
   it('offers to finish the restore and nothing to adopt after a write broke off', () => {
     const html = draw(groupChatUndrawnFixtures.unrestored)
-    expect(html).toContain('index.html、价目表.xlsx 等 3 个文件未能恢复')
+    expect(html).toContain('index.html、价目表.xlsx 等 3 个文件尚未改回写入前的内容')
     expect(html).toContain('重试')
     expect(html).not.toContain('采用此版本')
   })
 
   it('offers to restore the folder left behind without blocking the one in use now', () => {
     const html = draw(groupChatUndrawnFixtures.earlierFolder)
-    expect(html).toContain('“花店素材”中有 2 个文件上次写入未完成')
-    expect(html).toContain('恢复</button>')
+    expect(html).toContain('“花店素材”上次写入未完成，2 个文件尚未改回写入前的内容')
+    expect(html).toContain('改回写入前</button>')
     expect(html).not.toContain('重试')
   })
 
