@@ -58,6 +58,9 @@ interface Live {
   state: 'queued' | 'running'
 }
 
+/** 扣费记在哪个编号下面，要发的几张就怎么编号。只算编号，不读盘、不发请求。 */
+export type BuildOutputs = (deskProjectId: string) => Promise<readonly NewOutput[]>
+
 export function createCanvasGeneration(options: CanvasGenerationOptions) {
   const now = options.now ?? Date.now
   const live = new Map<string, Live>()
@@ -247,7 +250,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   async function begin(
-    account: CanvasAccount, turn: NewTurn, startNew: boolean, earlierDesk: string | undefined, build: (deskProjectId: string) => Promise<readonly NewOutput[]>,
+    account: CanvasAccount, turn: NewTurn, startNew: boolean, earlierDesk: string | undefined, build: BuildOutputs,
   ): Promise<CanvasTurn> {
     const existing = (await account.folder.read((root) => readTurns(root, turn.place, turn.projectId))).find(({ turnId }) => turnId === turn.turnId)
     // 同一次点击再交一遍（界面重发、双击）：交回第一次那一轮，不再发。
@@ -262,20 +265,38 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }
     for (const id of operations) reserved.add(id)
     try {
-      return await register(account, turn, startNew, deskProjectId, outputs, operations)
+      return await register(account, turn, startNew, deskProjectId, outputs, build)
     } finally {
       for (const id of operations) reserved.delete(id)
     }
   }
 
+  async function isUnresolved(account: CanvasAccount, deskProjectId: string, outputs: readonly NewOutput[]): Promise<boolean> {
+    const operations = new Set(outputs.map(({ operationId }) => operationId))
+    const { requests, uncertain } = await known(account, deskProjectId)
+    return uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
+      && ['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase))
+  }
+
+  /**
+   * 套图不属于哪张画布，记在素材文件夹自己的编号下面。换过盘又搬回来的，两块盘各有一个编号，
+   * 上一次没查清的可能在另一个下面。同一件商品图的操作编号跟着编号变，所以每个都重算一遍再查。
+   */
+  async function isKitUnresolvedElsewhere(account: CanvasAccount, { place, projectId }: NewTurn, deskProjectId: string, build: BuildOutputs): Promise<boolean> {
+    const turns = await account.folder.read((root) => readTurns(root, place, projectId))
+    for (const earlier of new Set(turns.map((turn) => turn.deskProjectId))) {
+      if (earlier !== deskProjectId && await isUnresolved(account, earlier, await build(earlier))) return true
+    }
+    return false
+  }
+
   /** 登记好就交给 `run`，`live` 里从这时起有它，占位才能放开。 */
   async function register(
-    account: CanvasAccount, turn: NewTurn, startNew: boolean, deskProjectId: string, outputs: readonly NewOutput[], operations: ReadonlySet<string>,
+    account: CanvasAccount, turn: NewTurn, startNew: boolean, deskProjectId: string, outputs: readonly NewOutput[], build: BuildOutputs,
   ): Promise<CanvasTurn> {
-    const { requests, uncertain } = await known(account, deskProjectId)
-    const unresolved = uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
-      && ['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase))
-    if (unresolved && !startNew) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
+    const unresolved = !startNew && (await isUnresolved(account, deskProjectId, outputs)
+      || (outputs.some(({ kitItem }) => kitItem) && await isKitUnresolvedElsewhere(account, turn, deskProjectId, build)))
+    if (unresolved) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
     const stored: StoredTurn = {
       ...turn, deskProjectId, createdAt: new Date(now()).toISOString(),
       outputs: outputs.map(({ outputId, operationId, kitItem }) => ({ outputId, operationId, kitItem: kitItem ?? null, settled: false, ending: null, message: null })),
@@ -315,7 +336,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
 
     /** 登记好就返回，结果走事件。 */
     start(
-      account: CanvasAccount, turn: NewTurn, startNew: boolean, earlierDesk: string | undefined, build: (deskProjectId: string) => Promise<readonly NewOutput[]>,
+      account: CanvasAccount, turn: NewTurn, startNew: boolean, earlierDesk: string | undefined, build: BuildOutputs,
     ): Promise<CanvasTurn> {
       const id = `${account.userId}/${turn.turnId}`
       const pending = starting.get(id)
