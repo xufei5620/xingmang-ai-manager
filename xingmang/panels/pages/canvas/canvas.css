@@ -111,6 +111,7 @@
 .canvas-video-row { display: flex; gap: 16px; }
 .canvas-video { flex: 836 1 0; aspect-ratio: 836 / 470; border-radius: 18px; box-shadow: 0 0 0 1px #14284a1a, 0 12px 32px #12294d24; }
 .canvas-video video { position: absolute; inset: 0; width: 100%; height: 100%; background: #0b1424; }
+.canvas-video-broken { position: absolute; inset: 0; display: grid; place-items: center; padding: 12px; background: #0b1424; color: #fff; text-align: center; }
 .canvas-video > .canvas-output { height: 100%; border-radius: 18px; }
 .canvas-frames { flex: 264 1 0; display: flex; flex-direction: column; gap: 12px; }
 .canvas-frames .canvas-picture { flex: 1; border-radius: 16px; box-shadow: 0 0 0 1px #14284a1a; }

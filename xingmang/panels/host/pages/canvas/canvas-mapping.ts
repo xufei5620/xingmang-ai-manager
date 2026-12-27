@@ -1,12 +1,12 @@
 import type {
-  CanvasAssetSummary, CanvasBoardDocument, CanvasClassicProjectSummary, CanvasDomainService, CanvasGenerationChoice, CanvasKitItemId, CanvasOutput, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn,
+  CanvasAssetImage, CanvasAssetSummary, CanvasBoardDocument, CanvasClassicProjectSummary, CanvasDomainService, CanvasGenerationChoice, CanvasKitItemId, CanvasOutput, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasVideoSeconds,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardDocument, BoardNode, Point } from '../../../pages/canvas/board/board-model'
 import type { BoardHistory, NodeResult } from '../../../pages/canvas/board/board-history'
 import { findModel, findProvider, ratiosFor, settleGeneration } from '../../../pages/canvas/generation-options'
 import type {
-  CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, ImageVersion, KitItem,
+  CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, ImageVersion, KitItem, VideoTurn,
 } from '../../../pages/canvas/types'
 import type { UiDomainApi } from '../../bridge'
 import type { BoardSnapshot } from './board-session'
@@ -15,6 +15,8 @@ import type { BoardSnapshot } from './board-session'
 
 export type CanvasApi = UiDomainApi<CanvasDomainService>
 export type PictureUrl = (assetId: string | undefined, size?: 'thumbnail' | 'preview') => string | undefined
+/** 视频在哪放、多长，跟封面一起取回来。不是视频、还没取回来时没有。 */
+export type ClipOf = (assetId: string | undefined) => CanvasAssetImage['video']
 
 /** 图还没取回来的时候先垫一张透明的，不出现破图标。 */
 export const blankPicture = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA='
@@ -41,6 +43,11 @@ export function describeDay(value: string, now: Date): string {
 
 function clockOf(date: Date): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+export function describeDuration(seconds: number): string {
+  const whole = Math.max(1, Math.round(seconds))
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`
 }
 
 /** `covers` 是前几个要配封面。没存上的排最前面：盘上没有它，或者盘上是旧的，要一眼看见。 */
@@ -95,15 +102,16 @@ export function toBoardDocument({ nodes, edges }: CanvasBoardDocument): BoardDoc
  * 给画布上的每一格配上图。没变的格子、没变的整张画布都交回原来那一份，
  * 五百张图一张张取回来时，画板不会跟着把五百格重画五百遍。
  */
-export function createBoardPainter(picture: PictureUrl): (history: BoardHistory) => BoardHistory {
+export function createBoardPainter(picture: PictureUrl, clip: ClipOf): (history: BoardHistory) => BoardHistory {
   const painted = new WeakMap<BoardNode, BoardNode>()
   let last: { readonly source: BoardHistory; readonly result: BoardHistory } | undefined
   function paint(node: BoardNode): BoardNode {
-    if (node.assetId === undefined || node.kind !== 'image') return node
+    if (node.assetId === undefined || (node.kind !== 'image' && node.kind !== 'video')) return node
     const previewUrl = picture(node.assetId)
+    const mediaUrl = node.kind === 'video' ? clip(node.assetId)?.mediaUrl : undefined
     const known = painted.get(node)
-    if (known && known.previewUrl === previewUrl) return known
-    const next = { ...node, previewUrl }
+    if (known && known.previewUrl === previewUrl && known.mediaUrl === mediaUrl) return known
+    const next = { ...node, previewUrl, ...(mediaUrl ? { mediaUrl } : {}) }
     painted.set(node, next)
     return next
   }
@@ -155,6 +163,7 @@ export function toGenerationOutput(output: CanvasOutput, picture: PictureUrl, si
     case 'running': return { id, status }
     case 'queued': return { id, status, ahead }
     case 'failed': case 'rejected': return { id, status, charge, message: shortMessage(customerMessage) }
+    case 'insufficient-balance': return { id, status, charge }
     default: return { id, status }
   }
 }
@@ -168,6 +177,20 @@ export function toGenerationTurns(turns: readonly CanvasTurn[], picture: Picture
     referenceUrl: referenceAssetIds.length > 0 ? picture(referenceAssetIds[0]) : undefined,
     outputs: outputs.map((output) => toGenerationOutput(output, picture, index >= turns.length - sharpTurns ? 'preview' : 'thumbnail')),
   }))
+}
+
+export function toVideoTurns(turns: readonly CanvasTurn[], picture: PictureUrl, clip: ClipOf): VideoTurn[] {
+  return turns.flatMap(({ turnId, prompt, modelName, video, outputs: [output] }) => {
+    if (!video || !output) return []
+    const { seconds, firstFrameAssetId, lastFrameAssetId } = video
+    const made = output.status === 'done' ? clip(output.assetId) : undefined
+    return [{
+      id: turnId, prompt, detail: `${modelName}，${seconds} 秒`,
+      ...(output.status === 'done' ? { posterUrl: picture(output.assetId) ?? blankPicture } : {}), videoUrl: made?.mediaUrl, durationLabel: describeDuration(made?.durationSeconds ?? seconds),
+      ...(firstFrameAssetId ? { firstFrameUrl: picture(firstFrameAssetId) ?? blankPicture } : {}), ...(lastFrameAssetId ? { lastFrameUrl: picture(lastFrameAssetId) ?? blankPicture } : {}),
+      output: toGenerationOutput(output, picture),
+    }]
+  })
 }
 
 export function putTurn(turns: readonly CanvasTurn[], turn: CanvasTurn): readonly CanvasTurn[] {
@@ -185,10 +208,11 @@ export function findOutput(turns: readonly CanvasTurn[], outputId: string): { re
 
 const tileWidth = 200
 
-export function toCanvasAssets(assets: readonly CanvasAssetSummary[], openId: string | undefined, picture: PictureUrl, now: Date): CanvasAsset[] {
-  return assets.map(({ assetId, kind, title, modelName, width, height, createdAt }) => ({
-    id: assetId, kind, title, detail: [modelName, `${width} × ${height}`, describeDay(createdAt, now)].filter(Boolean).join('，'),
-    url: (assetId === openId ? picture(assetId, 'preview') : undefined) ?? picture(assetId) ?? blankPicture,
+export function toCanvasAssets(assets: readonly CanvasAssetSummary[], openId: string | undefined, picture: PictureUrl, clip: ClipOf, now: Date): CanvasAsset[] {
+  return assets.map(({ assetId, kind, title, modelName, width, height, createdAt, durationSeconds }) => ({
+    id: assetId, kind, title, detail: [modelName, width > 1 ? `${width} × ${height}` : '', describeDay(createdAt, now)].filter(Boolean).join('，'),
+    url: (assetId === openId && kind === 'image' ? picture(assetId, 'preview') : undefined) ?? picture(assetId) ?? blankPicture,
+    ...(kind === 'video' ? { mediaUrl: clip(assetId)?.mediaUrl, ...(durationSeconds ? { durationLabel: describeDuration(durationSeconds) } : {}) } : {}),
     tileHeight: Math.round(Math.min(360, Math.max(110, tileWidth * height / width))),
   }))
 }
@@ -219,7 +243,7 @@ export function settleSelections(options: Readonly<Record<'image' | 'video', rea
 }
 
 /** 点下去那一刻选的是什么。现在没有能做这件事的型号就回 null。 */
-export function resolveChoice(providers: readonly GenerationProvider[], task: 'image' | 'edit' | 'mask', selection: GenerationSelection): (CanvasGenerationChoice & { readonly count: number }) | null {
+export function resolveChoice(providers: readonly GenerationProvider[], task: GenerationTask, selection: GenerationSelection): (CanvasGenerationChoice & { readonly count: number }) | null {
   const provider = findProvider(providers, selection)
   const model = findModel(provider, selection, task)
   if (!model?.tasks.includes(task)) return null
@@ -229,6 +253,16 @@ export function resolveChoice(providers: readonly GenerationProvider[], task: 'i
     ...(ratiosFor(task, provider) ? { ratio: selection.ratio } : {}),
     ...(resolution !== undefined && model.resolutions.includes(resolution) ? { resolution } : {}),
   }
+}
+
+const videoRatios = ['16:9', '9:16', '1:1'] as const
+const videoSeconds: readonly CanvasVideoSeconds[] = [5, 10, 15]
+
+/** 视频的比例和秒数只有固定几档。选的不在里面就回 null，不替客户换一档去花钱。 */
+export function resolveVideoShape(ratio: string | undefined, amount: number): { readonly ratio: typeof videoRatios[number]; readonly seconds: CanvasVideoSeconds } | null {
+  const shape = videoRatios.find((value) => value === ratio)
+  const seconds = videoSeconds.find((value) => value === amount)
+  return shape && seconds ? { ratio: shape, seconds } : null
 }
 
 export interface PictureSize {

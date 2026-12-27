@@ -16,7 +16,7 @@ export function sectionAvailable(section: CanvasSection, features: CanvasFeature
 }
 
 export function nodeKindAvailable(kind: BoardNodeKind, features: CanvasFeatures): boolean {
-  if (kind === 'video') return features.video
+  if (kind === 'video') return features.video && Boolean(features.videoFiles)
   if (kind === 'audio') return Boolean(features.audio)
   return true
 }
