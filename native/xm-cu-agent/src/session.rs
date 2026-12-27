@@ -27,6 +27,8 @@ const FOCUS_WAIT: Duration = Duration::from_millis(30);
 const MAX_VISITED: usize = 6_000;
 const MAX_WALK_MS: u64 = 6_000;
 const MAX_DIALOG_ELEMENTS: usize = 200;
+/// 从弹窗里的一个按钮往外，最多找这么多层找到弹窗自己。
+const MAX_DIALOG_LAYERS: usize = 60;
 /// 从鼠标下面那个往外找这么几层，看是不是在下拉框、数字框里面。
 const MAX_AROUND: usize = 4;
 /// 从落点往外一层层找到目标，最多这么多层。再多就是看不清，不点。
@@ -881,7 +883,7 @@ impl<D: Desktop> Operator<D> {
         let window = dialog_window(seen)?;
         let mut parts = vec![window.title.clone()];
         let mut waiting: Vec<Element<D::Node>> = self.desktop.root(&window.window_id).into_iter().collect();
-        let mut unread = waiting.is_empty();
+        let mut unread = false;
         let mut said = false;
         let mut visited = 0;
         while let Some(element) = waiting.pop() {
@@ -913,9 +915,25 @@ impl<D: Desktop> Operator<D> {
     }
 
     /// 一层层往外，外面是这个弹窗的才算在里面。不能看位置：弹窗后面、主窗口上的按钮也在那一块。
+    ///
+    /// 中间隔着有名字的框框的不算：弹窗里也会摆着一张张卡片，卡片上的“取消”取消的是那一张。跟它自己同名的那一层还是它，画出来的按钮就这样包着。
+    /// 主窗口自己是系统对话框的也不算：整个软件都在里面，不是在问一件事。
     fn is_in_dialog(&mut self, seen: &Observation, element: &Element<D::Node>) -> bool {
-        let root = dialog_window(seen).and_then(|window| self.desktop.root(&window.window_id));
-        root.is_some_and(|root| self.desktop.within(&element.node, &root.node))
+        let Some(root) = seen.popup.as_ref().and_then(|popup| self.desktop.root(&popup.window_id)) else { return false };
+        let own = rules::compact(&element.name);
+        let mut at = element.node.clone();
+        for _ in 0..MAX_DIALOG_LAYERS {
+            if self.desktop.same(&at, &root.node) {
+                return true;
+            }
+            let Ok(Some(around)) = self.desktop.parent(&at) else { return false };
+            let name = rules::compact(&around.name);
+            if !name.is_empty() && name != own && !rules::is_button(around.role) && !self.desktop.same(&around.node, &root.node) {
+                return false;
+            }
+            at = around.node;
+        }
+        false
     }
 
     /// 看一眼、核一遍，还要跟 AI 看的时候一样：前面没有多出来、少掉小窗口。

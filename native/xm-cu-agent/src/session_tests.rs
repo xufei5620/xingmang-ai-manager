@@ -2156,13 +2156,70 @@ fn tells_whether_the_button_and_the_cursor_are_in_the_dialog() {
     let at = bench.find("新增");
     let seen = bench.observe(at);
     assert_eq!((seen.control_in_dialog, seen.focused_in_dialog), (false, true));
-    // A window that is a dialog all by itself.
-    let mut desk = world();
-    desk.windows[0].window_class = "#32770".into();
-    let mut bench = Bench::begun(desk);
-    let at = bench.find("新增");
-    assert!(bench.observe(at).control_in_dialog);
     assert!(!Bench::begun(world()).observe(Value::Null).control_in_dialog);
+}
+
+#[test]
+fn does_not_take_a_card_or_a_whole_program_for_the_dialog() {
+    let layer = |id: u32, parent: u32, role: &str, name: &str| {
+        extra(json!({ "id": id, "parent": parent, "window": "1009", "role": role, "name": name, "bounds": { "x": 600, "y": 430, "width": 190, "height": 60 } }))
+    };
+    let cases: [(Vec<FakeControl>, bool); 8] = [
+        (vec![], true),
+        (vec![layer(80, 90, "container", "")], true),
+        (vec![layer(80, 90, "custom", " "), layer(81, 80, "container", "\u{200b}")], true),
+        (vec![layer(80, 90, "container", "张三 816.00")], false),
+        (vec![layer(80, 90, "custom", "订单 20261227-0001")], false),
+        (vec![layer(80, 90, "container", "张三 816.00"), layer(81, 80, "container", "")], false),
+        (vec![layer(80, 90, "container", ""), layer(81, 80, "container", "张三 816.00")], false),
+        (vec![layer(80, 90, "text", "张三")], false),
+    ];
+    for (layers, inside) in cases {
+        for name in ["取消", "关闭"] {
+            let mut desk = asking("换个颜色");
+            desk.control(93).name = name.into();
+            desk.control(93).parent = layers.last().map_or(Some(90), |layer| Some(layer.id));
+            let shown: Vec<String> = layers.iter().map(|layer| layer.name.clone()).collect();
+            let at = desk.controls.len() - 1;
+            desk.controls.splice(at..at, layers.clone());
+            let mut bench = Bench::begun(desk.clone());
+            let place = bench.find(name);
+            let seen = bench.observe(place);
+            assert_eq!((seen.control_in_dialog, seen.focused_in_dialog), (inside, inside), "{name} {shown:?}");
+            for op in ["click", "hotkey"] {
+                assert_eq!(press_either_way(&desk, op, name, &Value::Null), if inside { Ok(Payload::Ack) } else { ASKS }, "{op} {name} {shown:?}");
+                assert_eq!(press_either_way(&desk, op, name, &json!("unrecognized")), Ok(Payload::Ack), "{op} {name} {shown:?}");
+            }
+        }
+    }
+    // A block with the same name around it is how a button is drawn. The dialog then says that word as well, and that is asked about for words like Cancel.
+    for (name, drawn, expected) in [("取消", "取 消", ASKS), ("关闭", "关闭", ASKS), ("×", "×", Ok(Payload::Ack))] {
+        let mut desk = asking("换个颜色");
+        desk.control(93).name = name.into();
+        desk.control(93).parent = Some(80);
+        desk.controls.insert(desk.controls.len() - 1, layer(80, 90, "custom", drawn));
+        let mut bench = Bench::begun(desk.clone());
+        let nodes = bench.tree();
+        let at = json!({ "snapshotId": nodes.0, "ref": nodes.1.iter().find(|node| node.name == name && node.role == Role::Button).unwrap().reference });
+        let seen = bench.observe(at);
+        assert_eq!((seen.control_in_dialog, seen.focused_in_dialog), (true, true), "{name}");
+        assert_eq!(press_either_way(&desk, "hotkey", name, &Value::Null), expected, "{name}");
+    }
+    // A small program whose own window is a dialog: Cancel on it cancels an order just as well.
+    for name in ["取消", "关闭"] {
+        let mut desk = world();
+        desk.windows[0].window_class = "#32770".into();
+        desk.control(2).name = name.into();
+        desk.focused = Some(2);
+        let mut bench = Bench::begun(desk.clone());
+        let at = bench.find(name);
+        let seen = bench.observe(at);
+        assert!(seen.dialog_text.is_some() && !seen.dialog_unread && !seen.control_in_dialog && !seen.focused_in_dialog, "{name}");
+        for op in ["click", "hotkey"] {
+            assert_eq!(press_either_way(&desk, op, name, &Value::Null), ASKS, "{op} {name}");
+            assert_eq!(press_either_way(&desk, op, name, &json!("unrecognized")), Ok(Payload::Ack), "{op} {name}");
+        }
+    }
 }
 
 #[test]
