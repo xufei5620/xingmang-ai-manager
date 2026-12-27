@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
 import { readDirectoryEntriesSync } from './bounded-directory'
@@ -221,6 +222,11 @@ function checkPublicationPair(source: string, target: string, parent: fs.BigIntS
   }
 }
 
+function requirePendingIdentity(stat: fs.BigIntStats, pending: fs.BigIntStats): void {
+  if (!stat.isFile() || stat.nlink !== 2n || !sameIdentity(stat, pending) || stat.size !== pending.size
+    || stat.mtimeNs !== pending.mtimeNs || stat.ctimeNs !== pending.ctimeNs) changed()
+}
+
 function verifyPublication(
   source: string, target: string, parent: fs.BigIntStats, pending: fs.BigIntStats,
   limit: number, check: (chunk: Buffer) => void,
@@ -229,11 +235,7 @@ function verifyPublication(
   if (pending.size < 1n || pending.size > BigInt(limit)) changed()
   const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
   try {
-    const checkHandle = () => {
-      const stat = fs.fstatSync(fd, { bigint: true })
-      if (!stat.isFile() || stat.nlink !== 2n || !sameIdentity(stat, pending) || stat.size !== pending.size
-        || stat.mtimeNs !== pending.mtimeNs || stat.ctimeNs !== pending.ctimeNs) changed()
-    }
+    const checkHandle = () => requirePendingIdentity(fs.fstatSync(fd, { bigint: true }), pending)
     checkHandle()
     const chunk = Buffer.alloc(Math.min(Number(pending.size), jsonLimit))
     for (let offset = 0; offset < Number(pending.size);) {
@@ -294,9 +296,59 @@ export function resumeAccountJson(
   finishPublication(source, target, parent, pending)
 }
 
+interface ExpectedMedia { bytes: number; sha256: string }
+
+type MediaEvidence =
+  | { kind: 'asset'; expected: ExpectedMedia }
+  | { kind: 'stash'; inspect: (content: Buffer) => void }
+
+// The stash can outlive the process that was about to record its digest. In
+// that case run the same format check as discovery. Published media always
+// has an independent digest; verify it in chunks before removing any name.
+async function verifyMediaPublication(
+  source: string, target: string, parent: fs.BigIntStats, pending: fs.BigIntStats,
+  evidence: MediaEvidence, assertCurrent: () => void,
+): Promise<void> {
+  checkPublicationPair(source, target, parent, pending)
+  const video = target.endsWith('.mp4')
+  if (pending.size < 1n || pending.size > BigInt(video ? videoLimit : imageLimit)) changed()
+  const size = Number(pending.size)
+  if (evidence.kind === 'asset' && size !== evidence.expected.bytes) changed()
+  const inspectBytes = evidence.kind === 'stash' ? (video ? Math.min(16, size) : size) : 0
+  const length = inspectBytes || size
+  const buffer = Buffer.alloc(inspectBytes || Math.min(size, 256 * 1024))
+  const digest = createHash('sha256')
+  const handle = await fs.promises.open(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+  try {
+    const verifyHandle = async () => {
+      const stat = await handle.stat({ bigint: true })
+      assertCurrent()
+      requirePendingIdentity(stat, pending)
+    }
+    await verifyHandle()
+    for (let offset = 0; offset < length;) {
+      const start = inspectBytes ? offset : 0
+      const count = Math.min(256 * 1024, length - offset)
+      const { bytesRead } = await handle.read(buffer, start, count, offset)
+      assertCurrent()
+      if (!bytesRead) changed()
+      if (!inspectBytes) digest.update(buffer.subarray(0, bytesRead))
+      offset += bytesRead
+    }
+    await verifyHandle()
+  } finally {
+    await handle.close()
+  }
+  assertCurrent()
+  if (evidence.kind === 'stash') evidence.inspect(buffer)
+  else if (digest.digest('hex') !== evidence.expected.sha256) changed()
+}
+
 // Only the owner retrying a generation may finish an interrupted publication.
 // A generic read is deliberately never a cleanup operation.
-export function resumeGenerationPublication(target: string, assertCurrent: () => void): void {
+export async function resumeGenerationPublication(
+  target: string, assertCurrent: () => void, evidence: MediaEvidence | { kind: 'row'; expected: object },
+): Promise<void> {
   const parts = localPathParts(target).segments
   const dir = path.dirname(target)
   const parent = directoryAt(dir)
@@ -309,7 +361,7 @@ export function resumeGenerationPublication(target: string, assertCurrent: () =>
   const stash = media && parts.at(-5) === 'stash' && folder === 'v1' && isRecoveryUuid(version) && isRecoveryUuid(group)
   const asset = media && folder === 'assets' && version === 'v1' && isRecoveryUuid(group)
   const row = folder === 'objects' && version === 'v1' && group === id.slice(0, 2) && name === id + '.json'
-  if (!stash && !asset && !row) changed()
+  if (evidence.kind === 'stash' ? !stash : evidence.kind === 'asset' ? !asset : !row) changed()
   const prefix = '.' + name + '.'
   const part = stash ? id + '.part' : readDirectoryEntriesSync(dir, 65_536, label).find(entry => {
     if (!entry.isFile()) return false
@@ -320,8 +372,17 @@ export function resumeGenerationPublication(target: string, assertCurrent: () =>
     return stats?.isFile() && sameIdentity(stats, pending)
   })?.name
   if (!part) changed()
+  const source = path.join(dir, part)
   assertCurrent()
-  finishPublication(path.join(dir, part), target, parent, pending)
+  if (evidence.kind === 'row') {
+    verifyPublication(source, target, parent, pending, jsonLimit, raw => {
+      if (!isDeepStrictEqual(parseStrictJson(raw, jsonLimit), evidence.expected)) changed()
+    })
+  } else {
+    await verifyMediaPublication(source, target, parent, pending, evidence, assertCurrent)
+  }
+  assertCurrent()
+  finishPublication(source, target, parent, pending)
 }
 
 // Everything in the staged directory is already synced. One rename makes the
@@ -601,18 +662,21 @@ export async function publishRecoveryFile(part: string, final: string, assertCur
 
 // Called under the attempt, root and inbox locks with a confirmed prepared
 // receipt. Only the part named in that receipt can be the other directory entry.
-export function resumePreparedPublication(
-  target: string, attemptId: string, bytes: number, assertCurrent: () => void,
-): void {
+export async function resumePreparedPublication(
+  target: string, attemptId: string, expected: ExpectedMedia, assertCurrent: () => void,
+): Promise<void> {
   const [folder, version, deliveryId, name] = localPathParts(target).segments.slice(-4)
   if (folder !== 'recovered' || version !== 'v1' || !isRecoveryUuid(deliveryId) || !isRecoveryUuid(attemptId)
     || !/^asset\.(?:png|jpg|webp|mp4)$/.test(name)) changed()
   const dir = path.dirname(target)
   const parent = directoryAt(dir)
   const pending = fs.lstatSync(target, { bigint: true })
-  if (!pending.isFile() || pending.nlink !== 2n || pending.size !== BigInt(bytes)) changed()
+  if (!pending.isFile() || pending.nlink !== 2n) changed()
+  const source = path.join(dir, attemptId + '.part')
   assertCurrent()
-  finishPublication(path.join(dir, attemptId + '.part'), target, parent, pending)
+  await verifyMediaPublication(source, target, parent, pending, { kind: 'asset', expected }, assertCurrent)
+  assertCurrent()
+  finishPublication(source, target, parent, pending)
 }
 
 // Caller holds the pending attempt, root and inbox locks and has revalidated

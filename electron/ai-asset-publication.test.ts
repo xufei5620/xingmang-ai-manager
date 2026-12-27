@@ -1,0 +1,189 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AiAssetStore, readBoundedOwnedFile } from './ai-asset-store'
+import { AiVideoAssetStore } from './ai-video-asset-store'
+
+const roots: string[] = []
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+})
+
+function fixture(kind: 'image' | 'bytes' | 'stream') {
+  const outputRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pub-')))
+  roots.push(outputRoot)
+  const bytes = kind === 'image'
+    ? Buffer.from('89504e470d0a1a0a00000000494844520000000200000003', 'hex')
+    : Buffer.from('000000146674797069736f6d0000000069736f6d0000000d6d646174766964656f', 'hex')
+  const randomBytes = (size: number) => Buffer.alloc(size, 37)
+  const id = randomBytes(32).toString('base64url')
+  const directory = path.join(outputRoot, 'user-7', '2026-08-14')
+  const name = 'xingmang-' + id + (kind === 'image' ? '.png' : '.mp4')
+  const final = path.join(directory, name)
+  const temporary = path.join(directory, '.' + name + '.' + randomBytes(16).toString('hex') + '.tmp')
+  const publicationDirectory = path.join(outputRoot, 'private')
+  const options = { outputRoot, publicationDirectory, randomBytes, now: () => new Date(2026, 7, 14, 12) }
+  const stored = vi.fn(async () => {})
+  const received = vi.fn(() => bytes)
+  const keepUnsaved = vi.fn(async () => null)
+  async function write() {
+    const body = received()
+    if (kind === 'image') return new AiAssetStore({ ...options, keepUnsaved }).storeBase64(7, body.toString('base64'))
+    const videos = new AiVideoAssetStore(options)
+    if (kind === 'bytes') return videos.storeMp4(7, body, { taskId: 'fixture' })
+    const session = await videos.beginGeneratedWrite(7, 'fixture', stored)
+    await session.writeChunk(0, body)
+    return session.finish()
+  }
+  function reopen() {
+    return kind === 'image' ? new AiAssetStore(options) : new AiVideoAssetStore(options)
+  }
+  return { bytes, directory, final, temporary, id, write, reopen, stored, received, keepUnsaved, publicationDirectory }
+}
+
+// Deny deletion only after a real hard link has been created. A permanent,
+// non-transient failure leaves the same disk state as exit just after link.
+function interrupt(f: ReturnType<typeof fixture>, holdMs?: number) {
+  let deadline = 0
+  const original = fs.promises.rm
+  return vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+    if (file === f.temporary && fs.existsSync(f.final)) {
+      if (!deadline) deadline = Date.now() + (holdMs ?? 0)
+      if (holdMs === undefined || Date.now() < deadline) {
+        throw Object.assign(new Error('locked'), { code: holdMs === undefined ? 'EIO' : 'EBUSY' })
+      }
+    }
+    await original(file, options)
+  })
+}
+
+describe.each(['image', 'bytes', 'stream'] as const)('exclusive publication of %s', (kind) => {
+  it.each([100, 1000])('keeps the published file during a %d ms sharing violation', async (ms) => {
+    const f = fixture(kind)
+    const remove = interrupt(f, ms)
+    await expect(f.write()).resolves.toMatchObject({ assetId: f.id })
+    expect(remove.mock.calls.filter(([name]) => name === f.temporary).length).toBeGreaterThan(1)
+    expect(remove.mock.calls.some(([name]) => name === f.final)).toBe(false)
+    expect(fs.existsSync(f.temporary)).toBe(false)
+    expect(fs.lstatSync(f.final).nlink).toBe(1)
+    await expect(f.reopen().readOwned(7, f.id)).resolves.toMatchObject({ bytes: f.bytes })
+    expect(f.received).toHaveBeenCalledTimes(1)
+    expect(f.keepUnsaved).not.toHaveBeenCalled()
+    expect(f.stored).toHaveBeenCalledTimes(kind === 'stream' ? 1 : 0)
+  })
+
+  it('finishes a proven interrupted link after restart without asking for the payload again', async () => {
+    const f = fixture(kind)
+    const remove = interrupt(f)
+    await expect(f.write()).rejects.toThrow()
+    remove.mockRestore()
+    const original = fs.lstatSync(f.temporary, { bigint: true })
+    expect(original.nlink).toBe(2n)
+    expect(fs.lstatSync(f.final, { bigint: true }).ino).toBe(original.ino)
+    await expect(readBoundedOwnedFile(f.final, 1024)).rejects.toThrow()
+    await expect(f.reopen().readOwned(8, f.id)).rejects.toThrow()
+    expect(fs.lstatSync(f.temporary).nlink).toBe(2)
+    await expect(f.reopen().readOwned(7, f.id)).resolves.toMatchObject({ bytes: f.bytes })
+    expect(fs.lstatSync(f.final, { bigint: true })).toMatchObject({ ino: original.ino, nlink: 1n })
+    expect(fs.existsSync(f.temporary)).toBe(false)
+    expect(f.received).toHaveBeenCalledTimes(1)
+    expect(f.stored).not.toHaveBeenCalled()
+  })
+
+  it('handles an ambiguous cleanup error only when the exact committed file remains', async () => {
+    const f = fixture(kind)
+    const original = fs.promises.rm
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+      await original(file, options)
+      if (file === f.temporary) throw Object.assign(new Error('unknown outcome'), { code: 'EIO' })
+    })
+    await expect(f.write()).resolves.toMatchObject({ assetId: f.id })
+    await expect(f.reopen().readOwned(7, f.id)).resolves.toMatchObject({ bytes: f.bytes })
+    expect(fs.readdirSync(f.publicationDirectory)).toEqual([])
+  })
+
+  it('rechecks the staged name and never removes a replacement during backoff', async () => {
+    const f = fixture(kind)
+    const original = fs.promises.rm
+    let calls = 0
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+      if (file === f.temporary && calls++ === 0) {
+        fs.renameSync(f.temporary, f.temporary + '.held')
+        fs.writeFileSync(f.temporary, 'replacement')
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      await original(file, options)
+    })
+    await expect(f.write()).rejects.toThrow()
+    expect(calls).toBe(1)
+    expect(fs.readFileSync(f.temporary, 'utf8')).toBe('replacement')
+    expect(fs.lstatSync(f.final).nlink).toBe(2)
+    await expect(f.reopen().readOwned(7, f.id)).rejects.toThrow()
+  })
+
+  it.each(['missing', 'different owner', 'digest', 'replacement', 'third link', 'swapped pair'])(
+    'refuses to finish with invalid evidence (%s)', async (reason) => {
+      const f = fixture(kind)
+      const remove = interrupt(f)
+      await expect(f.write()).rejects.toThrow()
+      remove.mockRestore()
+      const records = fs.readdirSync(f.publicationDirectory)
+      expect(records).toHaveLength(1)
+      const record = path.join(f.publicationDirectory, records[0])
+      const copy = fs.readFileSync(record, 'utf8')
+      if (reason === 'missing') fs.renameSync(record, path.join(f.directory, records[0]))
+      if (reason === 'different owner') fs.writeFileSync(record, JSON.stringify({ ...JSON.parse(copy), userId: 8 }))
+      if (reason === 'digest') fs.writeFileSync(record, JSON.stringify({ ...JSON.parse(copy), digest: '0'.repeat(64) }))
+      if (reason === 'replacement') {
+        fs.renameSync(record, record + '.original')
+        fs.writeFileSync(record, copy)
+      }
+      if (reason === 'third link') fs.linkSync(f.final, f.final + '.extra')
+      if (reason === 'swapped pair') {
+        fs.renameSync(f.final, f.final + '.original')
+        fs.renameSync(f.temporary, f.temporary + '.original')
+        fs.writeFileSync(f.temporary, f.bytes)
+        fs.linkSync(f.temporary, f.final)
+      }
+      await expect(f.reopen().readOwned(7, f.id)).rejects.toThrow()
+      expect(fs.lstatSync(f.temporary).nlink).toBe(reason === 'third link' ? 3 : 2)
+      expect(fs.readFileSync(f.final)).toEqual(f.bytes)
+    },
+  )
+
+  it('refuses extra links even on a cached path and never reuses a completed record', async () => {
+    const f = fixture(kind)
+    await f.write()
+    const store = f.reopen()
+    await store.readOwned(7, f.id)
+    expect(fs.readdirSync(f.publicationDirectory)).toEqual([])
+    fs.linkSync(f.final, f.temporary)
+    await expect(store.readOwned(7, f.id)).rejects.toThrow()
+    await expect(store.resolveOwnedFilePath(7, f.id)).rejects.toThrow()
+    expect(fs.lstatSync(f.temporary).nlink).toBe(2)
+  })
+
+  it('never claims or deletes matching names or bytes without a publication record, including wx collisions', async () => {
+    const f = fixture(kind)
+    fs.mkdirSync(f.directory, { recursive: true })
+    fs.writeFileSync(f.temporary, f.bytes)
+    fs.linkSync(f.temporary, f.final)
+    await expect(f.reopen().readOwned(7, f.id)).rejects.toThrow()
+    await expect(f.write()).rejects.toThrow()
+    expect(fs.lstatSync(f.temporary).nlink).toBe(2)
+    expect(fs.lstatSync(f.final).nlink).toBe(2)
+    expect(fs.readFileSync(f.final)).toEqual(f.bytes)
+  })
+
+  it('keeps an unrelated existing destination and removes only the new private temp', async () => {
+    const f = fixture(kind)
+    fs.mkdirSync(f.directory, { recursive: true })
+    fs.writeFileSync(f.final, 'unrelated')
+    await expect(f.write()).rejects.toThrow('冲突')
+    expect(fs.readFileSync(f.final, 'utf8')).toBe('unrelated')
+    expect(fs.existsSync(f.temporary)).toBe(false)
+  })
+})

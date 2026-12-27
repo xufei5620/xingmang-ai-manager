@@ -7,6 +7,7 @@ import { BlockList, isIP, type LookupFunction } from 'node:net'
 import { Readable } from 'node:stream'
 import {
   assertNoReparseComponents,
+  assertSafeDataFile,
   ensureSafeDataDirectory,
   removeSafeDataFile,
   writeAtomicSafeBinaryFile,
@@ -16,6 +17,7 @@ import { resolveRelocatedPath } from './relocated-folders'
 import { scopedLocalAssetId } from './content-addressed-asset'
 import { indexOwnedAssetFiles, type AiAssetIndexEntry } from './ai-asset-index'
 import { OwnedAssetLocator } from './ai-asset-locator'
+import { assetPublicationDirectory, resumeAssetPublication, storeAssetBytes } from './ai-asset-publication'
 import { missingAiAssetMessages } from './ai-asset-missing'
 import { readBoundedResponseBytes } from './bounded-response'
 import { describeInsufficientDiskSpace, paidGenerationMinimumFreeBytes, readDiskSpace, type DiskSpaceReading } from './disk-space'
@@ -152,6 +154,8 @@ export type AiImageKeptPlace = 'disk' | 'memory'
 
 export interface AiAssetStoreOptions {
   outputRoot: string
+  /** Private main-process journal directory for isolated store fixtures. */
+  publicationDirectory?: string
   fetchImpl?: AiAssetFetch
   trustedProxyFetchImpl?: AiAssetProxyFetch
   dnsLookup?: AiAssetDnsLookup
@@ -665,6 +669,7 @@ export async function readBoundedOwnedFile(requestedPath: string, maximumBytes: 
 
 export class AiAssetStore {
   private readonly outputRoot: string
+  private readonly publicationDirectory?: string
   private readonly fetchImpl: AiAssetFetch
   private readonly trustedProxyFetchImpl: AiAssetProxyFetch
   private readonly dnsLookup: AiAssetDnsLookup
@@ -682,6 +687,7 @@ export class AiAssetStore {
 
   constructor(options: AiAssetStoreOptions) {
     this.outputRoot = path.resolve(options.outputRoot)
+    this.publicationDirectory = assetPublicationDirectory(options.publicationDirectory)
     this.fetchImpl = options.fetchImpl ?? defaultPinnedAiAssetFetch
     this.trustedProxyFetchImpl = options.trustedProxyFetchImpl ?? ((input, init) => fetch(input, init))
     this.dnsLookup = options.dnsLookup ?? defaultDnsLookup
@@ -861,6 +867,7 @@ export class AiAssetStore {
    */
   async resolveOwnedFilePath(userId: number, assetId: string): Promise<string> {
     const record = await this.resolveOwned(userId, assetId)
+    if (!assertSafeDataFile(record.filePath, FILE_LABEL)) throw new Error(MISSING_ASSET_MESSAGE)
     return record.filePath
   }
 
@@ -928,6 +935,7 @@ export class AiAssetStore {
         const batch = await Promise.all(candidates.slice(offset, offset + 4).map(async (candidate) => {
           try {
             const filePath = path.join(directory, candidate.entry.name)
+            await resumeAssetPublication({ userId, filePath, publicationDirectory: this.publicationDirectory }, this.maximumImageBytes)
             const bytes = await readBoundedOwnedFile(filePath, this.maximumImageBytes, true)
             const inspection = inspectAiImage(bytes)
             if (inspection.extension !== candidate.extension) throw new Error('AI 图片扩展名与内容不一致')
@@ -1096,27 +1104,12 @@ export class AiAssetStore {
       throw new Error('AI 图片输出路径越界')
     }
     const temporaryPath = path.join(directory, `.${asset.fileName}.${this.randomBytes(16).toString('hex')}.tmp`)
-    let finalLinked = false
     try {
       ensureSafeDataDirectory(this.outputRoot, FILE_LABEL)
       ensureSafeDataDirectory(accountRoot, FILE_LABEL)
       ensureSafeDataDirectory(directory, FILE_LABEL)
-      const handle = await fs.promises.open(temporaryPath, 'wx', 0o600)
-      try {
-        await handle.writeFile(bytes)
-        await handle.sync()
-      } finally {
-        await handle.close()
-      }
-      // A same-directory hard link publishes the fully-synced inode in one
-      // exclusive operation: unlike rename on POSIX it cannot overwrite an
-      // existing random-id collision.
-      await fs.promises.link(temporaryPath, filePath)
-      finalLinked = true
-      await fs.promises.rm(temporaryPath)
+      await storeAssetBytes({ userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory }, bytes)
     } catch (error) {
-      await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined)
-      if (finalLinked) await fs.promises.rm(filePath, { force: true }).catch(() => undefined)
       if ((error as NodeJS.ErrnoException).code === 'EEXIST' && preferredAssetId) {
         const existing = await this.readMatchingContent(userId, assetId, bytes)
         if (existing) return existing
@@ -1183,6 +1176,7 @@ export class AiAssetStore {
       if (known && this.records.get(assetId) === known) this.records.delete(assetId)
       throw new Error(MISSING_ASSET_MESSAGE)
     }
+    await resumeAssetPublication({ userId, filePath, publicationDirectory: this.publicationDirectory }, this.maximumImageBytes)
     if (known && known.filePath === filePath) return known
     const bytes = await this.readRecordedFile(assetId, filePath)
     const inspection = inspectAiImage(bytes)

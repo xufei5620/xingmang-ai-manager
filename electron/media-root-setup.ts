@@ -2,19 +2,19 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { readDirectoryEntries } from './bounded-directory'
+import { readDirectoryEntries, readDirectoryEntriesSync } from './bounded-directory'
 import { isRealmRecord, realmForExplicitSite } from './realm-account'
 import { readRecoveryState, requireEvidence, type RecoverySession } from './recovery-account'
 import { recoveryRoot } from './recovery-delivery'
 import {
-  assertRecoveryPath, ensureRecoveryDirectory, recoveryDirectoryExists, writeRecoveryJson,
+  assertRecoveryPath, ensureRecoveryDirectory, recoveryDirectoryExists, resumeAccountJson, writeRecoveryJson,
 } from './recovery-files'
-import { isRecoveryUuid } from './recovery-inbox-v1'
+import { isRecoveryUuid, parseStrictJson } from './recovery-inbox-v1'
 import {
   contains, localVolumes, mapVolumes, objectIndex, overlaps, validHint, volumeId,
   type RecoveryRoot, type RecoveryRootOptions,
 } from './recovery-media-root'
-import { mediaRootManifestDocument, mediaRootMarkerName, readMediaRootDocument } from './media-root-registry'
+import { mediaRootJsonLimit, mediaRootManifestDocument, mediaRootMarkerName, readMediaRootDocument } from './media-root-registry'
 import { readRecoveryIndex } from './recovery-record-index'
 import { localPathPresentSync } from './safe-local-data'
 
@@ -101,12 +101,21 @@ export async function locateMediaRoot(
 export async function claimMediaRootFolder(directory: string, assertCurrent: () => void): Promise<string> {
   ensureRecoveryDirectory(directory)
   const file = path.join(directory, mediaRootMarkerName)
-  const existing = await readMediaRootDocument(file, assertCurrent)
-  if (existing !== null) {
-    if (!isRealmRecord(existing) || !isDeepStrictEqual(existing, { version: 1, rootId: existing.rootId })
-      || !isRecoveryUuid(existing.rootId)) refuse('这个文件夹的标记无法核对，请换一个。')
-    return existing.rootId
+  const rootIdOf = (value: unknown): string => {
+    if (!isRealmRecord(value) || !isDeepStrictEqual(value, { version: 1, rootId: value.rootId })
+      || !isRecoveryUuid(value.rootId)) refuse('这个文件夹的标记无法核对，请换一个。')
+    return value.rootId
   }
+  // Only the initial claim can leave two names. No account folder exists yet.
+  resumeAccountJson(file, assertCurrent, raw => {
+    rootIdOf(parseStrictJson(raw, mediaRootJsonLimit))
+    const names = readDirectoryEntriesSync(directory, 64, '素材文件夹')
+      .filter(entry => !entry.isFile() || !FOLDER_NOISE.has(entry.name.toLowerCase()))
+    requireEvidence(names.length === 2 && names.every(entry => entry.isFile()
+      && (entry.name === mediaRootMarkerName || isRecoveryUuid(markerStage.exec(entry.name)?.[1]))))
+  })
+  const existing = await readMediaRootDocument(file, assertCurrent)
+  if (existing !== null) return rootIdOf(existing)
   const entries = await readDirectoryEntries(directory, 64, '素材文件夹')
   assertCurrent()
   if (entries.some((entry) => !entry.isFile()
@@ -159,6 +168,9 @@ export async function createFirstMediaRoot(session: RecoverySession, directory: 
     const manifestFile = path.join(accountDirectory, 'manifest.json')
     const manifest = mediaRootManifestDocument(owner, { rootId, generation: 1, predecessorRootIds: [] })
     const objects = objectIndex(accountDirectory)
+    resumeAccountJson(manifestFile, assertCurrent, raw => {
+      requireEvidence(!recoveryDirectoryExists(objects) && isDeepStrictEqual(parseStrictJson(raw, mediaRootJsonLimit), manifest))
+    })
     const saved = await readMediaRootDocument(manifestFile, assertCurrent)
     if (saved === null) {
       if (recoveryDirectoryExists(objects)) refuse('这个文件夹里有以前的作品，请用「找回原文件夹」。')

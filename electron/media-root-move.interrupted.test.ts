@@ -8,6 +8,30 @@ import { png, folders, removeMediaFolders, save, read, tree, fixture, copyTree, 
 afterEach(removeMediaFolders)
 
 describe('when a move cannot finish', () => {
+  it.each(['.xingmang-media-root.json', 'manifest.json'])('resumes the interrupted first folder document %s', async (name) => {
+    const f = fixture()
+    await f.manager.takeOver(7)
+    const file = path.join(name === 'manifest.json' ? f.account(f.a) : f.a, name)
+    const unlink = fs.unlinkSync
+    const stop = vi.spyOn(fs, 'unlinkSync').mockImplementation(candidate => {
+      if (typeof candidate === 'string' && candidate.startsWith(path.join(path.dirname(file), '.' + name + '.'))
+        && candidate.endsWith('.tmp') && fs.lstatSync(candidate).nlink === 2) {
+        throw Object.assign(new Error('interrupted'), { code: 'EIO' })
+      }
+      unlink(candidate)
+    })
+    await expect(f.manager.chooseFirstRoot(7, f.a)).rejects.toThrow()
+    stop.mockRestore()
+    const saved = fs.readFileSync(file)
+    expect(fs.lstatSync(file).nlink).toBe(2)
+    await f.login()
+    await f.manager.chooseFirstRoot(7, f.a)
+    expect((await f.login()).mediaRoot).toBe('ready')
+    expect(fs.lstatSync(file).nlink).toBe(1)
+    expect(fs.readFileSync(file)).toEqual(saved)
+    await expect(f.move(f.c)).resolves.toMatchObject({ missing: 0 })
+  })
+
   it.each(['roots.json', '.roots.json.bak', 'transaction.json', '.transaction.json.bak'])(
     'finishes an interrupted account publication of %s before reading or moving again', async (name) => {
       const f = fixture()
