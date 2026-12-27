@@ -9,6 +9,7 @@ import type { GenerationContent } from '../generation-results'
 import { CanvasFailure } from './canvas-failure'
 import { buildRefusedOutcome, sourceId, type CanvasPictureOutcome } from './canvas-picture-sender'
 import type { CanvasVideoModel, CanvasVideoRatio } from './canvas-video-models'
+import { describeUnsentVideo, describeVideoRefusal } from './canvas-video-wording'
 
 export interface CanvasVideoRequest {
   readonly userId: number
@@ -136,9 +137,11 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
     } catch (error) {
       if (accepted) return { reply: { kind: 'task' } }
       const message = error instanceof Error ? error.message : String(error)
-      if (!dispatched) throw new GenerationNotSubmitted(message)
-      if (!unclear) return buildRefusedOutcome(message)
-      throw error
+      if (!dispatched) throw new GenerationNotSubmitted(describeUnsentVideo(message))
+      if (unclear) throw error
+      // 分哪种画面、记哪句原因都认原话，换字只换给客户看的那一句。
+      const { reply, failure: { kind } } = buildRefusedOutcome(message)
+      return { reply, failure: { kind, message: describeVideoRefusal(message, kind === 'rejected' ? '请改一下描述或首尾帧再生成。' : undefined) } }
     } finally {
       context.signal.removeEventListener('abort', stop)
       await Promise.all(notes)

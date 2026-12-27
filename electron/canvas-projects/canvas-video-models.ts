@@ -59,7 +59,6 @@ export async function loadVideoModels(source: CanvasModelSource): Promise<readon
     // 有一个分组没读出来，别的照样能用。
     try { return { name, models: await source.listModels(name) } } catch { return null }
   })
-  if (groups.length && listed.every((entry) => entry === null)) throw new CanvasFailure('READ_FAILED', videoMessages.modelsNotRead)
   const found = new Map<string, CanvasVideoModel>()
   for (const entry of listed) {
     for (const model of entry?.models ?? []) {
@@ -67,6 +66,8 @@ export async function loadVideoModels(source: CanvasModelSource): Promise<readon
       if (described && !found.has(described.fullName)) found.set(described.fullName, described)
     }
   }
+  // 有视频的正好是没读到的那一组时，不能说成这个账号没有。
+  if (!found.size && listed.includes(null)) throw new CanvasFailure('READ_FAILED', videoMessages.modelsNotRead)
   return [...found.values()]
 }
 

@@ -53,7 +53,7 @@ export function sourceId(bytes: Buffer, index: number): string {
 }
 
 /** 服务端明确说了不行的那一次，按它的话分成界面上的几种画面。 */
-export function buildRefusedOutcome(message: string): CanvasPictureOutcome {
+export function buildRefusedOutcome(message: string): Required<CanvasPictureOutcome> {
   const kind = matchRelayQuotaFailureMessage(message) === 'balance' ? 'insufficient-balance' : message.includes('安全审核') ? 'rejected' : 'other'
   return { reply: { kind: 'failed', reason: message }, failure: { kind, message } }
 }

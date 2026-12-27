@@ -587,6 +587,41 @@ describe('canvas video', () => {
     expect(f.relay).not.toHaveBeenCalled()
   })
 
+  it('says "not read" while the video group cannot be read, and "none" only once every group was', async () => {
+    const f = await videoFixture()
+    const answers: { video: readonly string[] | Error } = { video: new Error('模型查询失败，服务返回 500') }
+    vi.mocked(f.modelSource.listGroups).mockResolvedValue([{ name: '画图', ratio: 1, image: true }, { name: '视频', ratio: 2 }])
+    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => {
+      if (group === '画图') return ['gpt-image-2']
+      if (answers.video instanceof Error) throw answers.video
+      return answers.video
+    })
+    const { service } = f.open()
+    expect(dataOf(await service.getGenerationOptions())).toMatchObject({ video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
+    answers.video = ['claude-sonnet-5']
+    expect(dataOf(await service.getGenerationOptions())).toMatchObject({ video: [], videoUnavailable: '当前账号没有能用的视频模型。' })
+    answers.video = ['minimax-h3-base']
+    const options = dataOf(await service.getGenerationOptions())
+    expect(options.video.map(({ id }) => id)).toEqual(['minimax'])
+    expect(options).not.toHaveProperty('videoUnavailable')
+  })
+
+  it('puts a refusal in words of this page and leaves what was charged as it was', async () => {
+    const f = await videoFixture()
+    const opened = f.open()
+    f.answers.submit = () => relayAnswer({ error: { message: 'ref2va requires media' } }, 422)
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    f.answers.submit = () => relayAnswer({ error: { message: 'Invalid URL (POST /v1/video_generation)' } }, 404)
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    expect(await listed(opened)).toMatchObject([
+      { status: 'failed', charge: 'unknown', customerMessage: '这一段没有被接受，请换一下时长、比例或首尾帧再生成。' },
+      { status: 'failed', charge: 'unknown', customerMessage: '这个模型现在生成不了视频，请换一个模型，或联系客服。' },
+    ])
+    expect(f.sent).toHaveLength(2)
+  })
+
   it('shows a cover, saves copies of the file itself and still hides a video that was put away', async () => {
     const f = await videoFixture()
     const opened = f.open()
