@@ -124,7 +124,9 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
 
     async showInFolder(location: string | null): Promise<void> {
       const { snapshot } = store.getState()
-      if (snapshot) await look(() => teamwork.showInFolder({ teamworkId: snapshot.teamworkId, location }))
+      if (!snapshot) return
+      const { teamworkId } = snapshot
+      await once(`show:${JSON.stringify([teamworkId, location])}`, () => look(() => teamwork.showInFolder({ teamworkId, location })))
     },
 
     async openUndo(): Promise<void> {

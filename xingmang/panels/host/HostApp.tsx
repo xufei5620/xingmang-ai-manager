@@ -41,6 +41,7 @@ import { countWaiting } from './messages/count-waiting'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
 import { settingsRequest } from './page-request'
+import { useOpenActions } from './open-actions'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
@@ -169,6 +170,7 @@ export function HostApp(props: HostAppProps) {
   const owner = ownerOf(hostState)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = resolvePlace(savedPlace, owner, hostState.phase)
+  const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
   if (place !== savedPlace) {
     setPlace(place)
     setPanel(null)
@@ -268,9 +270,7 @@ export function HostApp(props: HostAppProps) {
   }
 
   function openLink(target: UiWindowLinkTarget): void {
-    void activeBridge?.window.openLink({ target })
-      .then((result) => { if (!result.ok) notify(result.error.customerMessage) })
-      .catch(() => notify('网页未能打开，请重试'))
+    if (activeBridge) void openWebsite(target, () => activeBridge.window.openLink({ target }), notify, '网页未能打开，请重试')
   }
 
   function restartApp(): void {
