@@ -93,7 +93,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     /** 读回这个人上次没发出去的字。已经读过的（例如重新登录），只把没交成的再交一遍。 */
     async load(owner: string): Promise<void> {
       if (kept) {
-        for (const [id, words] of [...handed]) if (words.lost && !words.tooLong) void hand(id, words)
+        for (const [id, { text, unconfirmedText, lost, tooLong }] of [...handed]) if (lost && !tooLong) void hand(id, unconfirmedText === undefined ? { text } : { text, unconfirmedText })
         return
       }
       const started = round

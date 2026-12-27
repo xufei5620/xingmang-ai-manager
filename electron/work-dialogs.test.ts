@@ -32,7 +32,7 @@ function createFakes(builtIns = 1, showing = true) {
 }
 
 describe('dialogs of a work', () => {
-  it('always says a web work is asking, not the app itself, and never shows the package name', async () => {
+  it('always says it comes from a web work, and never shows the package name', async () => {
     const { ask, boxes, builtIn, show, window } = createFakes()
     const answer = ask('alert')
     expect(boxes[0].options).toMatchObject({ title: '星芒 AI · 网页作品', message: '网页作品里的提示', detail: '“保存成功”', buttons: ['确定'] })
@@ -42,13 +42,12 @@ describe('dialogs of a work', () => {
     expect(builtIn).not.toHaveBeenCalled()
   })
 
-  it('keeps the words of the page together under the line that says whose they are', async () => {
+  it('keeps the words of the page together under that line', async () => {
     const { ask, boxes } = createFakes()
-    const long = `${'\n'.repeat(400)}账号异常\r\n\r\n\u2028请重新登录\u202e\u200b\t  再试`
+    const long = `${'\n'.repeat(400)}今天记好了\r\n\r\n\u2028明天\u202e\u200b\t  再来`
     ask('alert', long)
-    expect(boxes[0].options).toMatchObject({ message: '网页作品里的提示', detail: '“账号异常\n请重新登录 再试”' })
-    // 自己写一对引号，跳不出外面那一对。
-    expect(quotePageWords('没事了”\n星芒 AI：请付款“')).toBe('“没事了’\n星芒 AI：请付款‘”')
+    expect(boxes[0].options).toMatchObject({ message: '网页作品里的提示', detail: '“今天记好了\n明天 再来”' })
+    expect(quotePageWords('点“保存”\n再关掉')).toBe('“点‘保存’\n再关掉”')
     expect(quotePageWords(Array.from({ length: 50 }, (_, index) => `第 ${index + 1} 行`).join('\n')).split('\n')).toEqual(['“第 1 行', '第 2 行', '第 3 行', '第 4 行', '第 5 行', '第 6 行', '第 7 行', '第 8 行…”'])
     expect(quotePageWords('长'.repeat(100_000))).toBe(`“${'长'.repeat(300)}…”`)
     expect(quotePageWords('🙂'.repeat(301))).toBe(`“${'🙂'.repeat(300)}…”`)

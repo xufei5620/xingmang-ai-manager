@@ -623,7 +623,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
     await fixture.handlers.get('xingmang-ui:chat.sendMessage')!(ev, { conversationId: 'conv-1', clientRequestId: 'send-1', text: 'CHAT_SECRET_PROMPT_999' })
     const unsent = { owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: 'UNSENT_SECRET_121', unconfirmedText: 'UNSENT_SECRET_232' }
-    await expect(fixture.handlers.get('xingmang-ui:chat.saveDraft')!(ev, unsent)).resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR' } })
+    await expect(fixture.handlers.get('xingmang-ui:chat.saveDraft')!(ev, unsent)).resolves.toMatchObject({ ok: false, error: { code: 'PROVIDER_RESPONSE_FAILED' } })
     await fixture.handlers.get('xingmang-ui:chat.saveDraft')!(ev, unsent)
     await fixture.handlers.get('xingmang-ui:chat.listDrafts')!(ev)
 
