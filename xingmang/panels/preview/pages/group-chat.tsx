@@ -62,7 +62,7 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
         change({ dialog: null })
         context.notify({ text: `已将 ${groupChatMembers.find((member) => member.providerId === providerId)?.displayName} 的版本保存到“${dialog.preview.folderName}”` })
       }}
-      onUndo={(groupId, earlierFolder) => { updateGroup(groupId, (group) => earlierFolder ? { ...group, earlierFolder: null } : { ...group, unrestoredFiles: [], unrestoredReason: null }); change({ dialog: null }) }}
+      onUndo={(groupId, notice) => { updateGroup(groupId, (group) => notice?.reason === 'busy' ? { ...group, unrestoredReason: 'changed' } : notice?.earlierFolder ? { ...group, earlierFolder: null } : { ...group, unrestoredFiles: [], unrestoredReason: null }); change({ dialog: null }) }}
       onKeepAsIs={(groupId) => updateGroup(groupId, (group) => ({ ...group, earlierFolder: null }))}
       onRequestDelete={(groupId) => {
         const group = groups.find((item) => item.groupId === groupId)

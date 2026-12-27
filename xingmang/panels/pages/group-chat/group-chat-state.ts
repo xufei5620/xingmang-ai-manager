@@ -10,7 +10,7 @@ import type {
 import { mostUrgent, type MarkStatus } from '../../ui/marks'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 import { formatFileSize } from '../conversation/format'
-import type { GroupChatDraft, GroupChatProject } from './types'
+import type { GroupChatDraft, GroupChatProject, UndoNotice } from './types'
 
 const logos: Readonly<Record<string, ProviderLogoName>> = { dsh: 'deepseek', codex: 'openai', claude: 'claude-code', grok: 'grok', antigravity: 'antigravity' }
 
@@ -218,9 +218,14 @@ export function describeUnfinished(member: GroupChatMemberView): FailureView | u
   return { title: member.versions.length > 0 ? '修改失败' : '生成失败', detail: member.failure?.customerMessage, actionLabel }
 }
 
+function listNames(files: ReadonlyArray<string>): string {
+  return `${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个文件` : ''}`
+}
+
 /** 写到一半没成、又没能全部恢复。恢复完之前不能写入；原来的文件夹找不到了，可以另存。 */
 export function describeUnrestored({ unrestoredFiles: files, unrestoredReason, folder }: Pick<GroupChatView, 'unrestoredFiles' | 'unrestoredReason' | 'folder'>): string {
-  const names = `${files.slice(0, 2).join('、')}${files.length > 2 ? ` 等 ${files.length} 个文件` : ''}`
+  const names = listNames(files)
+  if (!folder.missing && (unrestoredReason ?? 'busy') === 'busy') return `上次写入未完成，${names}可能正在使用，请关闭后重试`
   const reason = folder.missing ? '找不到原文件夹。可以重新连接后重试，也可以采用版本保存到新文件夹' : describeHold(unrestoredReason ?? 'busy')
   return `上次写入未完成，${names}尚未改回写入前的内容。${reason}`
 }
@@ -243,6 +248,7 @@ export function restoreLabel(reason: GroupChatView['unrestoredReason']): string 
 }
 
 export function describeEarlierFolder({ name, unrestoredFiles, reason }: NonNullable<GroupChatView['earlierFolder']>): string {
+  if (reason === 'busy') return `“${name}”上次写入未完成，${listNames(unrestoredFiles)}可能正在使用，请关闭后重试`
   return `“${name}”上次写入未完成，${unrestoredFiles.length} 个文件尚未改回写入前的内容。${describeHold(reason)}`
 }
 
@@ -254,11 +260,23 @@ export interface UnrestoredNotice {
   readonly earlierFolder: boolean
 }
 
+/** 客户点的是哪一条，原样带回去。 */
+export function toUndoNotice({ noticeId, reason, earlierFolder }: UnrestoredNotice): UndoNotice | undefined {
+  return noticeId !== null && reason !== null ? { noticeId, reason, earlierFolder } : undefined
+}
+
+/** 横条变了以后，头半秒点「改回写入前」不算：多半是连点「重试」的第二下。 */
+export const noticeSettleMs = 500
+
+export function isClickTooSoon(clickedAt: number, changedAt: number): boolean {
+  return clickedAt - changedAt < noticeSettleMs
+}
+
 /** 现在用着的文件夹在前，另存以前的那个在后。 */
 export function listUnrestored(group: GroupChatView): ReadonlyArray<UnrestoredNotice> {
   const { unrestoredFiles, unrestoredNoticeId, unrestoredReason, earlierFolder } = group
   return [
-    ...(unrestoredFiles.length > 0 ? [{ noticeId: unrestoredNoticeId, text: describeUnrestored(group), files: unrestoredFiles, reason: group.folder.missing ? 'missing' as const : unrestoredReason, earlierFolder: false }] : []),
+    ...(unrestoredFiles.length > 0 ? [{ noticeId: unrestoredNoticeId, text: describeUnrestored(group), files: unrestoredFiles, reason: unrestoredReason, earlierFolder: false }] : []),
     ...(earlierFolder ? [{ noticeId: earlierFolder.noticeId, text: describeEarlierFolder(earlierFolder), files: earlierFolder.unrestoredFiles, reason: earlierFolder.reason, earlierFolder: true }] : []),
   ]
 }

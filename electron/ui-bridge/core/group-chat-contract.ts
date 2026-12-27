@@ -145,6 +145,12 @@ export interface GroupChatAttachmentView {
  */
 export type GroupChatUnrestoredReason = 'missing' | 'unsure' | 'changed' | 'busy'
 
+/** 客户点按钮时看到的是哪一条提示、写着什么原因。 */
+export interface GroupChatNoticeRef {
+  readonly noticeId: string
+  readonly reason: GroupChatUnrestoredReason
+}
+
 /** 另存以前用的那个文件夹又接上了，里面还有写到一半的文件，要客户点了才改回写入前的内容。 */
 export interface GroupChatEarlierFolderView {
   /** 点「保留现状」时带回去，见 GroupChatUndoInput.keepNoticeId。 */
@@ -345,6 +351,11 @@ export interface GroupChatAdoptInput {
 export interface GroupChatUndoInput extends GroupChatGroupInput {
   /** 恢复 GroupChatView.earlierFolder 写着的那个文件夹，不撤销现在这个。 */
   readonly earlierFolder?: true
+  /**
+   * 点「重试」「改回写入前」时带上客户看到的那一条。跟现在的对不上，或者有提示却没带，一个文件都不动，
+   * 只把最新的情况还回来：连点「重试」时第二下可能正好点在「改回写入前」上。
+   */
+  readonly notice?: GroupChatNoticeRef
   /**
    * 「保留现状」：文件一个都不动，写入前的备份删掉，以后不能再改回。填客户看到的那一条的编号，已经变了的不算数。
    * 原因是 unsure、changed 时才行。

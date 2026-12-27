@@ -48,7 +48,7 @@ export const groupChatDomain = defineUiDomain<GroupChatDomainService>()({
     getPagePicture: { log: 'quiet-success', input: checked(['groupId', 'providerId', 'version', 'device'], parsePagePictureInput) },
     previewAdoption: { log: 'quiet-success', input: checked(['groupId', 'providerId', 'version', 'destination'], parsePreviewAdoptionInput) },
     adopt: { log: 'secret', input: checked(['previewId', 'conflictChoices', 'deletePaths'], parseAdoptInput) },
-    undoAdoption: { log: 'normal', input: checked(['groupId', 'earlierFolder', 'keepNoticeId'], parseUndoInput) },
+    undoAdoption: { log: 'normal', input: checked(['groupId', 'earlierFolder', 'keepNoticeId', 'notice'], parseUndoInput) },
     previewDeletion: { log: 'quiet-success', input: group },
     deleteGroup: { log: 'normal', input: group },
   },

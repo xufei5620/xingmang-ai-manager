@@ -10,6 +10,7 @@ import {
   type GroupChatFolderInput,
   type GroupChatFollowUpInput,
   type GroupChatGroupInput,
+  type GroupChatNoticeRef,
   type GroupChatUndoInput,
   type GroupChatInspectFolderInput,
   type GroupChatPagePictureInput,
@@ -109,11 +110,19 @@ export function parseGroupInput(value: unknown): GroupChatGroupInput {
   return { groupId: parseGroupId(record(value).groupId) }
 }
 
+const unrestoredReasons: ReadonlyArray<GroupChatNoticeRef['reason']> = ['missing', 'unsure', 'changed', 'busy']
+
 export function parseUndoInput(value: unknown): GroupChatUndoInput {
-  const { earlierFolder, keepNoticeId } = record(value)
+  const { earlierFolder, keepNoticeId, notice } = record(value)
   if (earlierFolder !== undefined && earlierFolder !== true) return fail()
   if (keepNoticeId !== undefined && !isGroupId(keepNoticeId)) return fail()
-  return { ...parseGroupInput(value), ...(earlierFolder ? { earlierFolder } : {}), ...(keepNoticeId === undefined ? {} : { keepNoticeId }) }
+  return { ...parseGroupInput(value), ...(earlierFolder ? { earlierFolder } : {}), ...(keepNoticeId === undefined ? {} : { keepNoticeId }), ...(notice === undefined ? {} : { notice: parseNoticeRef(notice) }) }
+}
+
+function parseNoticeRef(value: unknown): GroupChatNoticeRef {
+  const { noticeId, reason } = record(value)
+  const known = unrestoredReasons.find((name) => name === reason)
+  return isGroupId(noticeId) && known ? { noticeId, reason: known } : fail()
 }
 
 export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInput {

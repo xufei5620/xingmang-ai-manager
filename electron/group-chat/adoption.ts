@@ -765,7 +765,9 @@ export async function recoverAdoption(adoptionRoot: string, options: { readonly 
   if (!confirmed) {
     const progress = await readProgress(journal)
     const remaining = progress.filter(({ state }) => state !== 'before').map((file) => file.path)
-    if (progress.some(({ state }) => state === 'locked')) return hold('locked', remaining)
+    // 只说读不了的那几个，客户才知道该关哪个软件。
+    const locked = progress.filter(({ state }) => state === 'locked').map((file) => file.path)
+    if (locked.length > 0) return hold('locked', locked)
     if (verdict === 'unsure') return hold('unsure', remaining)
     // 全写完了，只差记一笔：断电正好落在那一刻，或者客户自己补齐了。记成写完，要退客户可以点撤销。
     if (progress.length > 0 && progress.every(({ state }) => state === 'after')) {

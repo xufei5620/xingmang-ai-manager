@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatInspection } from '../../../core/mocks/group-chat-mock'
 import { emptyGroupChatDraft, groupChatMembers, groupChatProjects, groupChatUndrawnFixtures } from '../../fixtures/group-chat'
-import { appendColorRequest, arrangeGroups, canAdopt, colorRequest, describeBilling, describeFolder, describeUnfinished, describeUnrestored, findStartBlock, pickPrompt, referencesIn, resolveFollowUp, restoreLabel } from './group-chat-state'
+import { appendColorRequest, arrangeGroups, canAdopt, colorRequest, describeBilling, describeFolder, describeUnfinished, describeUnrestored, findStartBlock, isClickTooSoon, pickPrompt, referencesIn, resolveFollowUp, restoreLabel } from './group-chat-state'
 
 const draft = { ...emptyGroupChatDraft, text: '做一张海报' }
 const folderDraft = { ...draft, folder: { kind: 'project', folderId: mockGroupChatInspection.folderId } as const }
@@ -55,8 +55,13 @@ describe('group chat state', () => {
     expect(describeUnrestored({ unrestoredFiles: ['a.html'], unrestoredReason: 'unsure', folder })).toContain('无法确认是否为原来的文件夹')
     expect(describeUnrestored({ unrestoredFiles: ['a.html'], unrestoredReason: 'changed', folder })).not.toContain('正在使用')
     expect([restoreLabel('busy'), restoreLabel('unsure'), restoreLabel('changed')]).toEqual(['重试', '改回写入前', '改回写入前'])
-    expect(describeUnrestored({ unrestoredFiles: ['a.html', 'b.css', 'c.js'], unrestoredReason: 'busy', folder })).toContain('a.html、b.css 等 3 个文件尚未改回写入前的内容')
+    expect(describeUnrestored({ unrestoredFiles: ['a.html', 'b.css', 'c.js'], unrestoredReason: 'busy', folder })).toContain('a.html、b.css 等 3 个文件可能正在使用，请关闭后重试')
     expect(describeUnrestored({ unrestoredFiles: ['a.html'], unrestoredReason: 'missing', folder: { ...folder, missing: true } })).toContain('保存到新文件夹')
+  })
+
+  it('ignores going back only right after the notice changed', () => {
+    expect([0, 120, 250, 499].map((gap) => isClickTooSoon(1000 + gap, 1000))).toEqual([true, true, true, true])
+    expect([isClickTooSoon(1500, 1000), isClickTooSoon(0, -Infinity)]).toEqual([false, false])
   })
 
   it('shows one request at a time, oldest first, unless a member is picked', () => {
