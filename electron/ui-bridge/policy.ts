@@ -93,6 +93,7 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
 
   'xingmang-ui:window.getState': { log: 'quiet-success', account: 'none' },
   'xingmang-ui:window.minimize': { log: 'quiet-success', account: 'none' },
+  'xingmang-ui:window.restartApp': { log: 'normal', account: 'none' },
   'xingmang-ui:window.toggleMaximize': { log: 'quiet-success', account: 'none' },
   'xingmang-ui:window.close': { log: 'quiet-success', account: 'none' },
   'xingmang-ui:window.setThemeChoice': { log: 'normal', account: 'none' },

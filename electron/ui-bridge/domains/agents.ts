@@ -1,4 +1,4 @@
-import { AGENT_TOOL_IDS, type AgentsDomainService, type AgentSourceId, type AgentToolId } from '../core/agents-contract'
+import { AGENT_TOOL_IDS, type AgentsDomainService, type AgentSetSourceInput, type AgentToolId } from '../core/agents-contract'
 import { fail, requireNonEmptyString, requirePlainObject } from '../validators'
 import { defineUiDomain } from './define'
 
@@ -13,7 +13,7 @@ function requireToolId(value: unknown): AgentToolId {
   return value
 }
 
-function requireSource(value: unknown): AgentSourceId {
+function requireSource(value: unknown): AgentSetSourceInput['source'] {
   if (value !== 'account' && value !== 'official') fail('未知的账号来源')
   return value
 }
@@ -50,6 +50,14 @@ export const agentsDomain = defineUiDomain<AgentsDomainService>()({
       input(value) {
         const input = requirePlainObject(value, ['toolId', 'source'], '账号来源')
         return { toolId: requireToolId(input.toolId), source: requireSource(input.source) }
+      },
+    },
+    saveOwnKey: {
+      // 明文只在这条通道里进来（AGENTS.md I3 的登记）。成功不记，失败只记错误码。
+      log: 'secret',
+      input(value) {
+        const input = requirePlainObject(value, ['toolId', 'ownApiKey'], '密钥')
+        return { toolId: requireToolId(input.toolId), ownApiKey: requireNonEmptyString(input.ownApiKey, '密钥', 4_096) }
       },
     },
     listModels: { log: 'quiet-success', input: toolInput },

@@ -3,6 +3,7 @@ import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { resolveCliCommand } from '../tool-installation'
 import { resolveHarnessDirectories } from '../harness-directories'
+import { createClaudeToolMemory, type ClaudeToolKnowledge } from './claude'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import { createNativeChatAttachments, type NativeChatAttachmentHost } from './service-attachments'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
@@ -27,15 +28,18 @@ import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactor
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory, deepSeekAccount, type NativeChatRuntimeDependencies } from './service-runtime'
 import { checkFields, createChatScope, failure, reject, sameOwner, take, validId, type ChatResult } from './service-scope'
 import {
-  createTurns, type NativeChatActiveTurn, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
+  createTurns, type NativeChatActiveTurn, type NativeChatHoldUntil, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
 } from './service-turns'
+import type { NativeChatTiming } from './types'
 
-export type { NativeChatActiveTurn, NativeChatSubmitOutcome, NativeChatTurnOrigin }
+export type { NativeChatActiveTurn, NativeChatHoldUntil, NativeChatSubmitOutcome, NativeChatTurnOrigin }
 
 /** For `internal/` only. It takes and returns full paths, so nothing here may be offered to a renderer. */
 export interface NativeChatHostedAccess {
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
   grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
+  /** What the customer has picked, without using the selection up. Carries the full path. */
+  inspectFolder(folderId: string | null): Promise<ChatResult<{ projectPath: string; projectFolder: ChatProjectFolderRef }>>
   restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
   respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
   /** Both act only on a turn that the same origin has asked for. */
@@ -69,9 +73,9 @@ export interface NativeChatService extends ChatDomainService {
   /**
    * Take no new message while something else is still being stopped, or it would
    * be stopped, and paid for, right after. Running answers go on. Call the result
-   * to let go; `accountSwitched` lets go as well.
+   * to let go; `accountSwitched` lets go as well, unless it is held until released.
    */
-  holdNewTurns(): () => void
+  holdNewTurns(until?: NativeChatHoldUntil): () => void
   /** Stop everything and wait. Before quitting or updating the app, call this and then `dispose`. */
   quiesce(): Promise<void>
   /**
@@ -93,7 +97,7 @@ interface Host {
 }
 
 export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChatAccountModels>[0] &
-  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment'> & {
+  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment' | 'claudeTools'> & {
     /** Conversations that must never show up in the list on the home page keep their own index. */
     hidden?: boolean
     /** Where the DeepSeek tool keeps its conversations. Without it they cannot be read back. */
@@ -101,6 +105,9 @@ export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChat
     /** Only a code for the reason. */
     log?: (event: string, detail: { readonly providerId: string; readonly reason: string }) => void
   }
+
+// The home page and the hidden conversations use the same copy of the tool.
+const claudeTools = createClaudeToolMemory<ClaudeToolKnowledge>()
 
 // Nobody can tidy up conversations they cannot see.
 const hiddenRecords = 1_000
@@ -148,8 +155,10 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     keepRecords: options.hidden ? hiddenRecords : undefined,
     listAccountModels: models.listAccountModels,
     createRuntime: createNativeChatRuntimeFactory({
-      ...options, ...models, ...(options.hidden ? { codexHome } : {}),
+      ...options, ...models, claudeTools, ...(options.hidden ? { codexHome } : {}),
     }),
+    forgetTool: (id) => { if (!id || id === 'claude') claudeTools.forget() },
+    onTiming: options.onTiming,
     defaultProjectPath: lease => ownFolder(root, lease, 'workspace'),
   })
 }
@@ -165,6 +174,8 @@ interface ChatDependencies extends Host {
   rememberFolders?: boolean
   homeFolder?: string
   now?: () => string
+  forgetTool?: NativeChatCatalogDeps['forgetTool']
+  onTiming?: (timing: NativeChatTiming) => void
 }
 
 async function unsupported(): Promise<ChatResult<never>> {
@@ -183,7 +194,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const catalog = createNativeChatCatalog({
     store, now: scope.now, getLease: scope.getLease, isCurrent: scope.isCurrent, emit: scope.emit,
-    attachments, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder,
+    attachments, forgetTool: deps.forgetTool, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder,
     async verifyProject(lease, entry) {
       const room = await rooms.open(lease, entry.conversationId)
       if (!room) return false
@@ -205,7 +216,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const { questions } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
-  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments })
+  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, onTiming: deps.onTiming })
   const { restore, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, busy: turns.busy,
     keepRecords: deps.keepRecords ?? nativeChatIndexLimits.conversations,
@@ -217,6 +228,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const hosted: NativeChatHostedAccess = {
     submitTurn: turns.submitTurn, respond: turns.respond,
     grantFolder: projectPath => scope.scoped(async lease => take(folders.grant(lease, projectPath))),
+    inspectFolder: folderId => scope.scoped(async lease => take(folders.inspect(lease, folderId))),
     restore: (id, projectPath) => scope.scoped(async lease => {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)
@@ -232,6 +244,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       found.messages = []
       found.earlier = found.record.nativeSessionId ? 'unread' : 'none'
       found.anchor = null
+      found.since = undefined
       found.released = true
     },
     latestAnswer: id => scope.scoped(async () => {
@@ -246,7 +259,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     ++transition
     scope.pause()
     if (!draining) {
-      draining = Promise.all([turns.drain(), ...[...checks].map(guard => guard.shutdown())])
+      draining = Promise.all([turns.drain(), rooms.stopReading(), ...[...checks].map(guard => guard.shutdown())])
         .then(() => undefined).finally(() => { draining = undefined })
     }
     return draining
@@ -301,7 +314,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       await waiting
       if (transition !== id) return
       scope.settle((next, same) => {
-        turns.letGo()
+        turns.accountSwitched()
         catalog.forget()
         folders.clear(next)
         if (!same) {

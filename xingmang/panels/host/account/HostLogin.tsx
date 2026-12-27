@@ -18,6 +18,7 @@ export interface HostLoginProps {
   onSignedIn(session: AccountSessionSnapshot): void
   onNotify(text: string): void
   onOpenLink(target: UiWindowLinkTarget): void
+  onRestartApp(): void
 }
 
 /** 登录页点“打开邮箱”以后说的那一句。 */
@@ -55,7 +56,7 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
   }
 }
 
-export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedIn, onNotify, onOpenLink }: HostLoginProps) {
+export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedIn, onNotify, onOpenLink, onRestartApp }: HostLoginProps) {
   const [start, setStart] = useState<LoginStart>()
   const { capabilities } = host
   const site = capabilities?.accountKind ?? 'xingmang'
@@ -101,6 +102,7 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
       onLeaveTwoFactor={leaveTwoFactor}
       // 各家邮箱的网址不在允许打开的名单里，先请客户自己打开。
       onNotify={(text) => onNotify(text === mailboxOpenedText ? '请在浏览器中打开邮箱查看' : text)}
+      onRestartApp={onRestartApp}
       onContactSupport={() => onOpenLink('support')}
       onOpenWebsite={(purpose) => {
         if (purpose !== 'mailbox') onOpenLink(purpose === 'terms' || purpose === 'privacy' ? purpose : 'account-website')

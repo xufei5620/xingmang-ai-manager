@@ -83,7 +83,7 @@ export function AppearancePage({ theme, preferences, background, unavailable = [
       <SettingsHeading>字号</SettingsHeading>
       <SettingsCard>
         <SettingsRow title="界面大小"><Segmented<InterfaceScale> label="界面大小" options={scales} value={preferences.scale} onChange={(scale) => onChange({ scale })} /></SettingsRow>
-        <SettingsRow title="大字模式"><Switch label="大字模式" checked={preferences.largeText} onChange={(largeText) => onChange({ largeText })} /></SettingsRow>
+        {!unavailable.includes('largeText') && <SettingsRow title="大字模式"><Switch label="大字模式" checked={preferences.largeText} onChange={(largeText) => onChange({ largeText })} /></SettingsRow>}
       </SettingsCard>
       <SettingsHeading>显示</SettingsHeading>
       <SettingsCard>

@@ -2,6 +2,7 @@ import { createHash, type Hash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { discardResponseBody, raceAbort, requestWithAbort } from '../bounded-response'
+import { DesktopBucketAccessDeniedByServiceError } from '../desktop-bucket-ticket'
 import { DesktopBucketAccessDeniedError, fetchDesktopBucketResource } from '../desktop-package-bucket'
 import { describeInsufficientDiskSpace, readDiskSpace } from '../disk-space'
 import { isExpectedContentRange } from '../download-retry'
@@ -38,13 +39,10 @@ export class SpeechModelError extends Error {
 export interface SpeechModelStoreOptions {
   readonly directory: string
   readonly files: readonly SpeechModelFile[]
-  /** 桶里的目录。为空时不会有任何请求。 */
-  readonly bucketDirectory: string | null
   readonly fetch: typeof fetch
   readonly request?: typeof fetchDesktopBucketResource
   readonly readSpace?: typeof readDiskSpace
   readonly wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>
-  readonly stallMs?: number
 }
 
 export interface SpeechModelStore {
@@ -125,8 +123,8 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
     return handle
   }
 
-  async function downloadFile(file: SpeechModelFile, bucketDirectory: string, signal: AbortSignal, onBytes: (transferred: number) => void): Promise<void> {
-    const url = speechModelUrl(file, bucketDirectory)
+  async function downloadFile(file: SpeechModelFile, signal: AbortSignal, onBytes: (transferred: number) => void): Promise<void> {
+    const url = speechModelUrl(file)
     const handle = await onDisk(() => openPart(file))
     let hash: Hash = createHash('sha256')
     let transferred = 0
@@ -170,12 +168,12 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
 
     /** 连一次，能下多少下多少。抛 SpeechModelError 的重连也没用，其余的都可以再试。 */
     async function transfer(): Promise<void> {
-      const stalled = new AbortController()
-      const connection = AbortSignal.any([signal, stalled.signal])
+      const hangUp = new AbortController()
+      const connection = AbortSignal.any([signal, hangUp.signal])
       let timer: ReturnType<typeof setTimeout>
       function touch(): void {
         clearTimeout(timer)
-        timer = setTimeout(() => stalled.abort(new Error('下载没有动静')), options.stallMs ?? stallMs)
+        timer = setTimeout(() => hangUp.abort(new Error('下载没有动静')), stallMs)
       }
       touch()
       try {
@@ -190,10 +188,11 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
           signal: connection,
         }, options.fetch))
         const { body, status } = response
+        let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
         try {
           await acceptResponse(response)
           if (!body) throw new Error('没有内容')
-          const reader = body.getReader()
+          reader = body.getReader()
           for (;;) {
             const { done, value } = await raceAbort(reader.read(), connection)
             if (done) return
@@ -201,7 +200,9 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
             await append(value)
           }
         } catch (error) {
-          discardResponseBody(body)
+          // Electron 的 net.fetch 上，取消正文只是不再读，连接照样开着、那头照样在发，要中止这次请求才会断。
+          hangUp.abort(error)
+          discardResponseBody(reader ?? body)
           throw error instanceof Error ? error : new Error(`HTTP ${status}`)
         }
       } finally {
@@ -235,7 +236,8 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
             await transfer()
           } catch (error) {
             if (signal.aborted) throw signal.reason
-            if (error instanceof DesktopBucketAccessDeniedError) throw new SpeechModelError('denied', error.message, error)
+            // 本机查出来没余额，和发临时地址的服务说不给，是同一回事，重连多少次都一样。
+            if (error instanceof DesktopBucketAccessDeniedError || error instanceof DesktopBucketAccessDeniedByServiceError) throw new SpeechModelError('denied', error.message, error)
             if (error instanceof SpeechModelError) throw error
           }
         }
@@ -277,15 +279,13 @@ export function createSpeechModelStore(options: SpeechModelStoreOptions): Speech
       return describeInsufficientDiskSpace(await readSpace(directory), totalBytes - existing + spareBytes)
     },
     async download(signal, onProgress) {
-      const { bucketDirectory } = options
-      if (bucketDirectory === null) throw new SpeechModelError('missing', '语音包的地址还没有定')
       try {
         await onDisk(() => ensureSafeDataDirectory(directory, label))
         const states = await onDisk(present)
         const transferred = states.map(({ bytes }) => bytes)
         for (const [index, file] of files.entries()) {
           if (states[index].ready) continue
-          await downloadFile(file, bucketDirectory, signal, (bytes) => {
+          await downloadFile(file, signal, (bytes) => {
             transferred[index] = bytes
             onProgress(transferred.reduce((total, part) => total + part, 0))
           })

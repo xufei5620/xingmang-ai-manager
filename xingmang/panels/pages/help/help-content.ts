@@ -62,7 +62,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     keywords: '充值 没到 支付宝 微信 订单',
     steps: [
       { text: '付款完成后通常 1 分钟内到账，可在订单发票中查看订单状态。', action: { label: '订单发票', target: 'orders' } },
-      { text: '订单显示“待支付”但已扣款时，请联系客服，订单号会自动附上。', action: { label: '联系客服', target: 'support' } },
+      { text: '订单显示“待支付”但已扣款时，请联系客服，并说明订单号和付款时间。', action: { label: '联系客服', target: 'support' } },
     ],
   },
   {
@@ -101,7 +101,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     keywords: '密钥 失效 401 认证 登录',
     issueId: 'key',
     steps: [
-      { text: '运行检测修复，将自动重新配置受影响的工具。', action: { label: '检测修复', target: 'diagnosis' } },
+      { text: '运行检测修复，查看出现问题的项目；能自动处理的，可点击“修复”。', action: { label: '检测修复', target: 'diagnosis' } },
       { text: '使用官方账号的工具需要在该工具内重新登录。', action: { label: 'AI 智能体', target: 'agents' } },
     ],
   },
@@ -133,9 +133,9 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     id: 'image-failed',
     categoryId: 'image',
     title: '图片生成失败',
-    keywords: '画图 扣费 审核 违规',
+    keywords: '画图 没扣费 审核 违规',
     steps: [
-      { text: '重新生成前，可先在用量明细中确认本次是否已扣费。', action: { label: '用量明细', target: 'usage' } },
+      { text: '生成失败不扣费，可以重试。如果提示“已扣费”，或可以重新下载，请勿重新生成，以免重复扣费。', action: { label: '生成图片', target: 'image-generation' } },
       { text: '提示内容未通过审核时，请修改描述后重新生成。' },
     ],
   },

@@ -1,10 +1,10 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { OpenFeatures } from '../../app/features'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, recentWorks } from '../../fixtures/home'
 import { allFeatures, firstReleaseFeatures } from '../../fixtures/open-features'
 import { BackgroundMenu } from './BackgroundMenu'
-import type { ComposerProps } from './Composer'
+import { pasteFiles, type ComposerProps } from './Composer'
 import { AddMenu, ProviderMenu } from './ComposerMenus'
 import { HomePage } from './HomePage'
 import { quickStartItems } from './quick-start-items'
@@ -151,5 +151,20 @@ describe('home page', () => {
     const background = (cities: typeof heroCities) => renderToStaticMarkup(<BackgroundMenu preferences={heroPreferences} cities={cities} dark={false} onChange={doNothing} onUpload={doNothing} />)
     expect(background(heroCities)).toContain('随天气变化')
     expect(background([])).not.toContain('随天气变化')
+  })
+})
+
+describe('pasting into the composer', () => {
+  it('takes files and pictures, but leaves copied text and table cells to the text box', () => {
+    const onPasteFiles = vi.fn()
+    const paste = (types: string[], handler: (() => void) | undefined = onPasteFiles) => {
+      const preventDefault = vi.fn()
+      pasteFiles({ clipboardData: { types } as unknown as DataTransfer, preventDefault }, handler)
+      return preventDefault.mock.calls.length
+    }
+    expect(paste(['Files'])).toBe(1)
+    expect(paste(['text/plain', 'text/html', 'Files'])).toBe(0)
+    expect(paste(['text/plain'])).toBe(0)
+    expect(onPasteFiles).toHaveBeenCalledOnce()
   })
 })

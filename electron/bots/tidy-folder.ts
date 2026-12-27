@@ -13,6 +13,8 @@ export interface FolderGuardContext {
   readonly home: string
   /** 星芒自己放东西的地方：应用数据、素材文件夹。 */
   readonly ownFolders: readonly string[]
+  /** 这一层里带隐藏或系统属性的文件名。只有 Windows 要问；没问成时照列，不让整个功能停下。 */
+  readonly listHiddenFiles?: (folder: string) => Promise<ReadonlySet<string>>
 }
 
 export interface FileIdentity {
@@ -122,6 +124,10 @@ export function isPlainFileName(name: string): boolean {
   return name.length > 0 && name.length <= 255 && !/[/\\\0]/.test(name) && name !== '.' && name !== '..'
 }
 
+export async function readHiddenNames(folder: string, { listHiddenFiles }: FolderGuardContext): Promise<ReadonlySet<string>> {
+  return await listHiddenFiles?.(folder).catch(() => null) ?? new Set()
+}
+
 function shouldSkip(name: string): boolean {
   const lower = name.toLowerCase()
   return !isPlainFileName(name) || name.startsWith('.') || name.startsWith('~$') || skippedNames.has(lower) || skippedExtensions.has(path.extname(lower))
@@ -187,9 +193,10 @@ export async function listTidyFiles(folder: string, context: FolderGuardContext,
     throw new BotStepError('folder-unavailable', '读取文件夹', '无法读取这个文件夹')
   }
   if (looksLikeProject(entries.map(({ name }) => name))) throw new BotStepError('folder-not-allowed', '选择文件夹', '这是一个软件项目的文件夹，移动文件会让它无法使用')
+  const hidden = await readHiddenNames(resolved, context)
   const files: ListedFile[] = []
   for (const entry of entries) {
-    if (!entry.isFile() || shouldSkip(entry.name)) continue
+    if (!entry.isFile() || shouldSkip(entry.name) || hidden.has(entry.name)) continue
     try {
       const stats = await fs.promises.lstat(path.join(resolved, entry.name), { bigint: true })
       if (!stats.isFile() || stats.nlink !== 1n) continue

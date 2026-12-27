@@ -389,12 +389,15 @@ export {
   type TaskUndoRollbackResult,
 } from './task-rollback-contract'
 
+export * from './code-workbench-contract'
+
 export {
   MOCK_UI_SCENARIOS,
   createMockAccountService,
   createMockAppCenterService,
   createMockBillingService,
   createMockChatService,
+  createMockCodeWorkbenchService,
   createMockFirstRunService,
   createMockOrchestrationService,
   createMockTaskRollbackService,
@@ -414,6 +417,8 @@ export {
   type MockChatController,
   type MockChatScenarioId,
   type MockChatStateReader,
+  type MockCodeWorkbenchController,
+  type MockCodeWorkbenchStateReader,
   type MockFirstRunController,
   type MockFirstRunStateReader,
   type MockOrchestrationController,

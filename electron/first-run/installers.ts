@@ -16,6 +16,8 @@ export interface FirstRunInstallProgress {
 export interface FirstRunInstaller {
   /** 接下来会不会弹系统授权窗口。会的话先在首页说清楚，等客户点「继续安装」。 */
   needsElevation(): Promise<boolean>
+  /** 装之前要客户先点头的才给。点了「取消」就不装，停在「安装」按钮。 */
+  confirmInstall?(): Promise<boolean>
   install(options: { signal: AbortSignal; onProgress(progress: FirstRunInstallProgress): void }): Promise<void>
 }
 
@@ -67,10 +69,12 @@ export function createCliInstaller(options: {
   readonly provider: ProviderId
   readonly installCli: (provider: ProviderId, target: RendererMessageTarget) => Promise<void>
   readonly needsElevation: () => Promise<boolean>
+  readonly confirmInstall?: () => Promise<boolean>
   readonly cancel: (provider: ProviderId) => void
 }): FirstRunInstaller {
   return {
     needsElevation: options.needsElevation,
+    ...(options.confirmInstall ? { confirmInstall: options.confirmInstall } : {}),
     async install({ signal, onProgress }) {
       signal.throwIfAborted()
       onProgress({ phase: 'checking' })

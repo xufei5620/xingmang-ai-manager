@@ -14,7 +14,7 @@ export type UpdateState =
   | { status: 'available'; version: string }
   | { status: 'downloading'; version: string; percent: number; progressLabel: string }
   | { status: 'ready'; version: string }
-  | { status: 'failed'; version: string; message: string }
+  | { status: 'failed'; version: string; message: string; failedStep?: 'install' }
 
 export interface UpdateHandlers {
   onCheck(): void
@@ -56,7 +56,7 @@ export function describeUpdate(state: UpdateState, currentVersion: string): Upda
     case 'available': return { title: `${state.version} 可更新`, detail: current }
     case 'downloading': return { title: `正在下载 ${state.version}`, detail: state.progressLabel }
     case 'ready': return { title: `${state.version} 已下载`, detail: '重启后完成更新，任务与对话会保留' }
-    case 'failed': return { title: '下载失败', detail: state.message, failed: true }
+    case 'failed': return { title: state.failedStep === 'install' ? '安装失败' : '下载失败', detail: state.message, failed: true }
   }
 }
 
@@ -68,7 +68,9 @@ function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; o
     case 'available': return <Button variant="primary" onClick={handlers.onDownload}>下载更新</Button>
     case 'downloading': return handlers.onCancelDownload ? <Button onClick={handlers.onCancelDownload}>取消</Button> : <Button disabled>正在下载</Button>
     case 'ready': return <Button variant="primary" onClick={onRestart}>重启更新</Button>
-    case 'failed': return <Button variant="primary" onClick={handlers.onDownload}>重新下载</Button>
+    case 'failed': return state.failedStep === 'install'
+      ? <Button variant="primary" onClick={onRestart}>重新安装</Button>
+      : <Button variant="primary" onClick={handlers.onDownload}>重新下载</Button>
   }
 }
 

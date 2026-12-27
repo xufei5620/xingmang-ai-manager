@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import { classNames } from '../../ui/class-names'
 import { ContextRing } from '../../ui/ContextRing'
@@ -16,6 +16,8 @@ export interface ComposerActions extends AddMenuActions {
   onSelectionChange(change: Partial<ComposerSelection>): void
   onSend(): void
   onRemoveAttachment(id: string): void
+  /** 粘贴的是图片或文件。内容由主程序去剪贴板取；还不能加附件时不给。 */
+  onPasteFiles?(): void
   onCompact?(): void
   onTeamworkChange(enabled: boolean): void
   onVoiceDownload(): void
@@ -52,6 +54,14 @@ type ComposerMenu = 'add' | 'permission' | 'provider' | 'model' | 'effort' | 'co
 const nothingResolved: ResolvedComposer = { model: undefined, efforts: [], effort: undefined, permission: undefined }
 const menuWidths: Readonly<Record<ComposerMenu, number>> = { add: 288, permission: 396, provider: 288, model: 372, effort: 350, context: 316, voice: 300 }
 const menuLabels: Readonly<Record<ComposerMenu, string>> = { add: '添加内容', permission: '权限', provider: '切换 AI', model: '模型', effort: '思考强度', context: '上下文窗口', voice: '语音输入' }
+
+/** 剪贴板里有字就照常粘贴字：从表格里复制时，字和图片会一起在里面。 */
+export function pasteFiles(event: Pick<ClipboardEvent<HTMLElement>, 'clipboardData' | 'preventDefault'>, onPasteFiles: (() => void) | undefined): void {
+  const { types } = event.clipboardData
+  if (!onPasteFiles || !types.includes('Files') || types.includes('text/plain')) return
+  event.preventDefault()
+  onPasteFiles()
+}
 
 function Listening({ elapsedSeconds, onFinish }: { elapsedSeconds: number; onFinish(keepText: boolean): void }) {
   const minutes = Math.floor(elapsedSeconds / 60)
@@ -145,6 +155,7 @@ export function Composer(props: ComposerProps) {
           aria-label={prompt}
           onChange={(event) => props.onTextChange(event.target.value)}
           onKeyDown={sendOnEnter}
+          onPaste={(event) => pasteFiles(event, props.onPasteFiles)}
         />
       </div>
       {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}

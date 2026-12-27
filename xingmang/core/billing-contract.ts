@@ -92,7 +92,11 @@ export interface TopupCheckoutOpenedResult {
   readonly tradeNo: string | null
 }
 
-export type TopupOrderStatus = 'pending' | 'success' | 'failed' | 'expired' | 'unknown'
+/** 退款的三种只有会另外标明退款的账号才有，都是付过款的单子，不能再付，也不算进已付。 */
+export type TopupOrderStatus = 'pending' | 'success' | 'failed' | 'expired' | 'unknown' | 'refunding' | 'partially-refunded' | 'refunded'
+
+/** balance：充值余额；subscription：买套餐。 */
+export type TopupOrderKind = 'balance' | 'subscription'
 
 export interface TopupOrder {
   readonly id: number
@@ -104,6 +108,8 @@ export interface TopupOrder {
   readonly createdAt: string
   readonly completedAt: string | null
   readonly status: TopupOrderStatus
+  /** 账号服务没说是哪种就不带，由界面自己认。 */
+  readonly kind?: TopupOrderKind
 }
 
 export interface TopupOrdersQuery {

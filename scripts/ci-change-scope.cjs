@@ -72,6 +72,7 @@ const macPackagingFiles = new Set([
   'scripts/prepare-acceleration-bundle.cjs',
   'scripts/stage-acceleration-bundle.cjs',
   'scripts/stage-image-upscale-runtime.cjs',
+  'scripts/stage-speech-engine.cjs',
   'scripts/verify-packaged-hardening.cjs',
   'scripts/package-ui-utils.cjs',
   'scripts/verify-panels-dist.cjs',

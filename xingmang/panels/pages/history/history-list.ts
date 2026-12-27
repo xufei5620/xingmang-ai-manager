@@ -21,6 +21,8 @@ export interface HistoryEntry {
   status?: HistoryStatus
   updatedAt: string
   pinned?: boolean
+  /** 不归对话管的那几条（多 AI 分工）改不了名、置不了顶、也移不走，不给「更多」。 */
+  menu?: false
 }
 
 export type HistoryFilter = 'all' | 'waiting' | 'active' | 'finished'
@@ -61,7 +63,7 @@ const stopLabels: Readonly<Record<ChatTurnStopReason, string>> = {
 
 type SummaryState = Pick<ChatConversationSummary, 'runState' | 'hasPendingRequest' | 'lastStopReason'>
 
-/** 列表接口只说有没有在等客户，不说等什么；知道是哪一种的再传进来。 */
+/** 没说在等什么时只写“待处理”，不猜。 */
 export function describeStatus({ runState, hasPendingRequest, lastStopReason }: SummaryState, pending?: 'permission' | 'plan' | 'question'): HistoryStatus | undefined {
   if (hasPendingRequest || runState === 'awaiting-answer') {
     const answer = pending === 'question'
@@ -72,6 +74,30 @@ export function describeStatus({ runState, hasPendingRequest, lastStopReason }: 
   if (lastStopReason === 'user-stopped') return { kind: 'stopped', label: stopLabels[lastStopReason] }
   if (lastStopReason) return { kind: 'failed', label: stopLabels[lastStopReason] }
   return runState === 'failed' ? { kind: 'failed', label: '未完成' } : undefined
+}
+
+/** 摘要只有一行，不排版。回答里的排版符号去掉，截断后只剩半边的也一样；乘号、文件名里的下划线不动。 */
+export function readPreview(text: string): string {
+  return text
+    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
+    .replace(/^\s*(?:#{1,6}|>|[-*+])\s+/gm, '')
+    .replace(/```\w*|`/g, '')
+    .replace(/\*\*(?=\S)|(?<=\S)\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** 主程序给的一条对话，变成列表里的一行。 */
+export function buildHistoryEntry(summary: ChatConversationSummary, provider: HistoryEntry['provider']): HistoryEntry {
+  return {
+    id: summary.conversationId,
+    title: summary.title,
+    summary: readPreview(summary.lastMessagePreview ?? '') || undefined,
+    provider,
+    status: describeStatus(summary, summary.pendingRequestKind),
+    updatedAt: summary.updatedAt,
+    pinned: summary.pinned,
+  }
 }
 
 function dayNumber(date: Date): number {
@@ -92,7 +118,7 @@ export function formatUpdatedAt(updatedAt: string, now: Date): string {
   return date.getFullYear() === now.getFullYear() ? day : `${date.getFullYear()} 年 ${day}`
 }
 
-export const maximumTitleLength = 40
+export const maximumTitleLength = 60
 
 /** 没改、改成空的都当没改。 */
 export function readNewTitle(written: string, current: string): string | undefined {

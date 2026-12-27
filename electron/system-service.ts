@@ -645,6 +645,8 @@ export interface SystemService {
   noteCodexPayloadRestart?(stillCurrent?: () => boolean): Promise<boolean>
   /** 自动写密钥（M1-04e）。新界面接好以后由它 start；没 start 之前一个字都不写。可选 = 旧实现不提供。 */
   accountToolSetup?: AccountToolSetup
+  /** Windows 上按哪种权限装命令行工具；trusted-only 装进只有管理员终端能用的目录。 */
+  windowsExecutionMode?: WindowsCliExecutionMode
   /** 命令行工具、桌面端装好、卸掉、换了账号来源以后叫一声，返回取消函数。 */
   subscribeToolsChanged?(listener: () => void): () => void
   /** ipc.ts 注册时交进来，注销时交 null。 */
@@ -1574,6 +1576,7 @@ export function createSystemService(
     noteRouteFollowRestart,
     noteCodexPayloadRestart,
     accountToolSetup,
+    windowsExecutionMode: context.windowsExecutionMode,
     subscribeToolsChanged: (listener) => {
       toolsChangedListeners.add(listener)
       return () => { toolsChangedListeners.delete(listener) }

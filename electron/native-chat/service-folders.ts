@@ -36,6 +36,12 @@ export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjec
   resolve(lease: UiAccountLease, folderId?: string | null, conversationId?: string): Promise<UiResult<GrantedProject, ChatErrorCode>>
   /** Gives the choice back to the customer if the conversation could not be created after all. */
   release(lease: UiAccountLease, conversationId: string): void
+  /**
+   * The same checks as `resolve`, but the selection stays usable. The full path
+   * stays in the main process and has to be kept by the caller: a selection
+   * runs out after half an hour.
+   */
+  inspect(lease: UiAccountLease, folderId: string | null): UiResult<Project, ChatErrorCode>
   verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   /** The same, but fails with the reason to tell the customer. */
   confirm(lease: UiAccountLease, conversation: IndexedConversation): Promise<void>
@@ -315,6 +321,22 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
           ok: true,
           data: { projectPath: grant.projectPath, projectFolder: grant.projectFolder, folderIdentity: lastingIdentity(grant.fingerprint) },
         }
+      } catch {
+        return invalid()
+      }
+    },
+    inspect(lease, folderId) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return switched()
+      try {
+        if (folderId === null || folderId === scope.defaultRef.folderId) {
+          return { ok: true, data: { projectPath: workspace(scope, true), projectFolder: scope.defaultRef } }
+        }
+        const grant = scope.staged.get(folderId)
+        const age = grant ? Date.now() - grant.createdAt : -1
+        if (!grant || grant.conversationId || age < 0 || age >= selectionLifetime
+          || directoryIdentity(grant.projectPath) !== grant.fingerprint) return invalid()
+        return { ok: true, data: { projectPath: grant.projectPath, projectFolder: grant.projectFolder } }
       } catch {
         return invalid()
       }

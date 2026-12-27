@@ -61,6 +61,44 @@ describe('speech phrase cutter', () => {
     expect(push(target, 0.8, 0.05)).toHaveLength(1)
   })
 
+  it('drops a click that nobody spoke after instead of recognizing twenty silent seconds', () => {
+    const target = cutter()
+    push(target, 0.1, 0.9, 0.9)
+    expect(push(target, 45, 0.05, 0.001)).toEqual([])
+    expect(target.current()).toBeNull()
+    expect(target.flush()).toBeNull()
+  })
+
+  it('keeps the first word when it begins just as the silence after a click is dropped', () => {
+    const target = cutter()
+    push(target, 0.1, 0.9, 0.9)
+    push(target, 19.7, 0.05, 0.001)
+    push(target, 1, 0.9, 0.3)
+    const [phrase] = push(target, 0.8, 0.05, 0.001)
+    // 前面那一大段安静没跟着来，一秒的话一帧不少。
+    expect(seconds(phrase)).toBeLessThan(6)
+    expect(phrase.filter((sample) => sample > 0.2)).toHaveLength(Math.ceil(1 / frameSeconds) * frameSamples)
+    expect(phrase.some((sample) => sample > 0.8)).toBe(false)
+  })
+
+  it('does not recognize the silence left over when a long phrase is split after its last word', () => {
+    const target = cutter()
+    expect(push(target, 19.7, 0.9)).toEqual([])
+    const finished = push(target, 3, 0.05, 0.001)
+    expect(finished).toHaveLength(1)
+    expect(seconds(finished[0])).toBeGreaterThan(19.6)
+    expect(target.flush()).toBeNull()
+  })
+
+  it('still recognizes a last short word that fell behind the split', () => {
+    const target = cutter()
+    push(target, 19.6, 0.9)
+    push(target, 0.2, 0.9, 0.001)
+    expect(push(target, 0.2, 0.9)).toHaveLength(1)
+    const [tail] = push(target, 1, 0.05, 0.001)
+    expect(tail.some((sample) => sample > 0.2)).toBe(true)
+  })
+
   it('splits a very long phrase at its quietest point and keeps every sample', () => {
     const target = cutter()
     const finished = [...push(target, 17, 0.9), ...push(target, 0.3, 0.9, 0.001), ...push(target, 3, 0.9)]

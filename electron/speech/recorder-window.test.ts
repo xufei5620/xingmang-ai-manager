@@ -18,16 +18,28 @@ class FakePort extends EventEmitter {
 
 type Handler = (...values: never[]) => unknown
 
-function setup(options: { loadFails?: boolean } = {}) {
+/** 照 Electron 的样子：同一个分区的 https 登记过就不能再登记。 */
+function fakeSession() {
   const handlers: Record<string, Handler> = {}
   const session = Object.assign(new EventEmitter(), {
-    protocol: { handle: (scheme: string, handler: Handler) => { handlers[scheme] = handler } },
+    protocol: {
+      isProtocolHandled: (scheme: string) => scheme in handlers,
+      handle: vi.fn((scheme: string, handler: Handler) => {
+        if (scheme in handlers) throw new Error('The scheme has been registered')
+        handlers[scheme] = handler
+      }),
+    },
     webRequest: { onBeforeRequest: (handler: Handler) => { handlers.request = handler } },
     setPermissionRequestHandler: (handler: Handler) => { handlers.permission = handler },
     setPermissionCheckHandler: (handler: Handler) => { handlers.check = handler },
     setDevicePermissionHandler: (handler: Handler) => { handlers.device = handler },
     setDisplayMediaRequestHandler: vi.fn(),
   })
+  return { session, handlers }
+}
+
+function setup(options: { loadFails?: boolean, partition?: ReturnType<typeof fakeSession> } = {}) {
+  const { session, handlers } = options.partition ?? fakeSession()
   const contents = Object.assign(new EventEmitter(), {
     session,
     crashed: false,
@@ -70,7 +82,7 @@ beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.useRealTimers() })
 
 describe('speech recorder window', () => {
-  it('is hidden, sandboxed and gets a new in-memory partition every time', () => {
+  it('is hidden, sandboxed and keeps to one in-memory partition', () => {
     const first = recorderWindowOptions('preload.js')
     const second = recorderWindowOptions('preload.js')
     expect(first).toMatchObject({ show: false, focusable: false, skipTaskbar: true })
@@ -78,8 +90,40 @@ describe('speech recorder window', () => {
       preload: 'preload.js', sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true,
       devTools: false, webviewTag: false, navigateOnDragDrop: false, allowRunningInsecureContent: false,
     })
-    expect(first.webPreferences?.partition).not.toMatch(/^persist:/)
-    expect(first.webPreferences?.partition).not.toBe(second.webPreferences?.partition)
+    expect(first.webPreferences?.partition).toMatch(/^xingmang-speech-[0-9a-f-]{36}$/)
+    expect(second.webPreferences?.partition).toBe(first.webPreferences?.partition)
+  })
+
+  it('sets one partition up once for fifty dictations, and gives the microphone only to the window that is open', async () => {
+    const partition = fakeSession()
+    const audioOnly = { isMainFrame: true, requestingUrl: recorderPageUrl, mediaTypes: ['audio'] }
+    function granted(contents: unknown): boolean[] {
+      const answer = vi.fn()
+      call(partition.handlers.permission, contents, 'media', answer, audioOnly)
+      return [answer.mock.calls[0][0] as boolean,
+        call(partition.handlers.check, contents, 'media', 'https://speech.invalid/', { isMainFrame: true, mediaType: 'audio' }) as boolean]
+    }
+    const names = new Set<string | undefined>()
+    let previous: unknown = null
+    for (let count = 0; count < 50; count += 1) {
+      const f = setup({ partition })
+      await settle()
+      names.add(f.created().webPreferences?.partition)
+      f.report({ type: 'started' })
+      expect(f.events.onStarted).toHaveBeenCalledTimes(1)
+      expect(granted(f.contents)).toEqual([true, true])
+      if (previous) expect(granted(previous)).toEqual([false, false])
+      const stopped = f.recorder.stop()
+      f.report({ type: 'released' })
+      await stopped
+      expect(f.window.isDestroyed()).toBe(true)
+      expect(granted(f.contents)).toEqual([false, false])
+      previous = f.contents
+    }
+    expect(names.size).toBe(1)
+    expect(partition.session.protocol.handle).toHaveBeenCalledTimes(1)
+    expect(partition.session.listenerCount('will-download')).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('hands the audio port to its own page only, once it loaded', async () => {

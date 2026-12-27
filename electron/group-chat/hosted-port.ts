@@ -1,0 +1,228 @@
+import type { HostedChatError, HostedChatEvent, HostedChatImage, HostedChatPort, HostedChatProviderId, HostedChatResult } from '../native-chat/internal/types'
+import type { ChatActivityKind, ChatInteractiveResponseInput, ChatMessageAttachmentInput, ChatProviderAvailability } from '../ui-bridge/core/chat-contract'
+import type { GroupChatConversationInput, GroupChatPort, GroupChatSendOutcome, GroupChatTurnEvent } from './port'
+import { GroupChatError, type GroupChatErrorCode, type GroupChatLease } from './types'
+
+/**
+ * 群聊跟对话服务之间的转接：两边的说法对上，不加自己的主意。发送只转一次，说不准的原样说说不准。
+ * 每一轮都用「每次写文件、运行命令都先问」，哪些可以直接答应由群聊自己核对（write-permission.ts）。
+ */
+export interface HostedGroupChatPortOptions {
+  readonly port: HostedChatPort
+  /** 按编号取客户加的图片，只取这个账号自己的。取不到就抛错，这一轮不发。 */
+  readImage(lease: GroupChatLease, attachmentId: string): Promise<HostedChatImage>
+}
+
+const providerIds: readonly HostedChatProviderId[] = ['dsh', 'codex', 'claude']
+
+const unavailableLabels: Readonly<Record<Exclude<ChatProviderAvailability, 'ready'>, string>> = {
+  'not-installed': '未安装',
+  'not-configured': '未配置',
+  'unsupported-on-platform': '不支持此系统',
+  unavailable: '暂不可用',
+}
+
+const activityLabels: Readonly<Partial<Record<ChatActivityKind, string>>> = {
+  thinking: '思考中',
+  'read-file': '正在读取文件',
+  'list-directory': '正在查看文件夹',
+  search: '正在搜索',
+  command: '正在运行命令',
+  'edit-file': '正在编辑文件',
+  web: '正在查阅网页',
+}
+
+const lostAccount: ReadonlySet<string> = new Set(['UNAUTHENTICATED', 'ACCOUNT_SWITCHED'])
+
+function isProviderId(value: string): value is HostedChatProviderId {
+  return providerIds.some((id) => id === value)
+}
+
+function toError(error: HostedChatError, fallback: GroupChatErrorCode): GroupChatError {
+  const code = lostAccount.has(error.code) ? error.code as GroupChatErrorCode : fallback
+  return new GroupChatError(code, error.customerMessage)
+}
+
+function unwrap<TData>(result: HostedChatResult<TData>, fallback: GroupChatErrorCode): TData {
+  if (!result.ok) throw toError(result.error, fallback)
+  return result.data
+}
+
+type EndEvent = Extract<GroupChatTurnEvent, { type: 'completed' | 'stopped' | 'failed' }>
+
+export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPortOptions): GroupChatPort & { dispose(): void } {
+  const listeners = new Set<(event: GroupChatTurnEvent) => void>()
+  /** 这次打开以后开过、接上过的对话。别的要先接上才能发；没接上过的也就没有工具在跑。 */
+  const ready = new Set<string>()
+  /** 工具说做完了，却没能确认已经关掉、可能还在写文件的。先压着不说做完，关掉了再说。 */
+  const held = new Map<string, EndEvent>()
+
+  function emit(event: GroupChatTurnEvent): void {
+    for (const listener of listeners) listener(event)
+  }
+
+  function release(conversationId: string): void {
+    const event = held.get(conversationId)
+    if (!event) return
+    held.delete(conversationId)
+    emit(event)
+  }
+
+  async function ensureReady({ lease, conversationId, folderPath }: GroupChatConversationInput): Promise<HostedChatResult<unknown>> {
+    if (ready.has(conversationId)) return { ok: true, data: null }
+    const result = await port.resume({ lease, conversationId, projectPath: folderPath })
+    if (result.ok) ready.add(conversationId)
+    return result
+  }
+
+  /** 停下或放开。closed 只在确实关掉了、或本来就没有打开过时为 true。 */
+  async function halt(action: 'stop' | 'close', { lease, conversationId }: GroupChatConversationInput): Promise<{ closed: boolean }> {
+    if (!ready.has(conversationId) && !held.has(conversationId)) return { closed: true }
+    const result = await port[action]({ lease, conversationId })
+    const closed = result.ok ? result.data.toolClosed : result.error.code === 'CONVERSATION_NOT_FOUND'
+    if (closed) {
+      if (action === 'close') ready.delete(conversationId)
+      release(conversationId)
+    }
+    return { closed }
+  }
+
+  function end(event: EndEvent, toolClosed: boolean): void {
+    if (toolClosed) {
+      held.delete(event.conversationId)
+      emit(event)
+      return
+    }
+    // 还在算忙。客户点停止会再关一次，关掉了再把这一轮的结果交出去。
+    held.set(event.conversationId, event)
+    emit({ type: 'activity', conversationId: event.conversationId, turnId: event.turnId, label: '等待退出' })
+  }
+
+  function forward(event: HostedChatEvent): void {
+    if (event.type === 'account-reset') {
+      // 上一次登录的都已经停下。没确认关掉的留着，换回来还要再关。
+      ready.clear()
+      return
+    }
+    const { conversationId, turnId } = event
+    const turn = { conversationId, turnId }
+    switch (event.type) {
+      case 'turn-started':
+      case 'reasoning':
+        return
+      case 'text':
+        return emit({ ...turn, type: 'text', delta: event.delta })
+      case 'step': {
+        const { activity } = event.message
+        const label = activity?.status === 'running' ? activityLabels[activity.kind] : undefined
+        if (label) emit({ ...turn, type: 'activity', label })
+        return
+      }
+      case 'approval-opened':
+        return emit({
+          ...turn,
+          type: 'request-opened',
+          request: event.request,
+          writeTargets: event.writeTargets && { paths: event.writeTargets.map((target) => target.absolutePath) },
+        })
+      case 'question-opened':
+        return emit({ ...turn, type: 'request-opened', request: event.request, writeTargets: null })
+      case 'request-closed':
+        return emit({ type: 'request-resolved', conversationId, requestId: event.requestId })
+      case 'completed':
+        return end({ ...turn, type: 'completed', answer: event.answer }, event.toolClosed)
+      case 'stopped':
+        return end({ ...turn, type: 'stopped', hasProgress: event.hasProgress }, event.toolClosed)
+      case 'failed':
+        return end({ ...turn, type: 'failed', hasProgress: event.hasProgress, failure: event.error }, event.toolClosed)
+    }
+  }
+
+  async function readImages(lease: GroupChatLease, attachments: readonly ChatMessageAttachmentInput[]): Promise<HostedChatImage[]> {
+    const images: HostedChatImage[] = []
+    for (const { attachmentId, kind } of attachments) {
+      if (kind !== 'image') throw new GroupChatError('INVALID_INPUT', '暂时只能附加图片')
+      images.push(await readImage(lease, attachmentId))
+    }
+    return images
+  }
+
+  const unsubscribe = port.subscribe(forward)
+
+  return {
+    async listMembers({ lease }) {
+      const { providers } = unwrap(await port.listProviders({ lease }), 'MEMBER_UNAVAILABLE')
+      return providers.filter(({ id }) => isProviderId(id)).map(({ id, displayName, availability, billingSource }) => ({
+        providerId: id,
+        displayName,
+        available: availability === 'ready',
+        unavailableReason: availability === 'ready' ? null : unavailableLabels[availability],
+        billingSource: billingSource.activeSource ?? 'xingmang-account',
+      }))
+    },
+
+    async openConversation({ lease, providerId, folderPath, title }) {
+      if (!isProviderId(providerId)) throw new GroupChatError('MEMBER_UNAVAILABLE')
+      const { conversationId } = unwrap(await port.open({
+        lease, providerId, projectPath: folderPath, title, permission: 'ask-every-write',
+      }), 'MEMBER_UNAVAILABLE')
+      ready.add(conversationId)
+      return { conversationId }
+    },
+
+    async send(input): Promise<GroupChatSendOutcome> {
+      const { lease, conversationId, clientRequestId, text, attachments } = input
+      // 到 port.send 以前什么都没交出去，出错都算确定没发。
+      let images: HostedChatImage[]
+      try {
+        const opened = await ensureReady(input)
+        if (!opened.ok) return { status: 'rejected', failure: opened.error }
+        images = await readImages(lease, attachments)
+      } catch (error) {
+        const { code, message } = error instanceof GroupChatError ? error : new GroupChatError('INVALID_INPUT', '附件无法读取，请重新添加')
+        return { status: 'rejected', failure: { code, customerMessage: message, retryable: false } }
+      }
+      const result = await port.send({
+        lease, conversationId, clientRequestId, text, permission: 'ask-every-write', ...(images.length > 0 ? { images } : {}),
+      })
+      if (result.outcome === 'accepted') return { status: 'accepted', turnId: result.turnId }
+      return result.outcome === 'not-sent' ? { status: 'rejected', failure: result.error } : { status: 'unknown' }
+    },
+
+    stop: (input) => halt('stop', input),
+    close: (input) => halt('close', input),
+
+    async respond({ lease, conversationId, response }) {
+      // 界面的回答原样带过来，内容由对话服务核对。
+      const reply = response as ChatInteractiveResponseInput
+      const { requestId } = response
+      if (reply.kind === 'question') {
+        const { answers, freeTextAnswers, unanswered } = reply
+        unwrap(await port.respondQuestion({
+          lease, conversationId, requestId, answers,
+          ...(freeTextAnswers === undefined ? {} : { freeTextAnswers }), ...(unanswered === undefined ? {} : { unanswered }),
+        }), 'REQUEST_EXPIRED')
+        return
+      }
+      if (reply.kind !== 'permission') throw new GroupChatError('REQUEST_EXPIRED')
+      const decision = reply.decision === 'allow-once' ? 'allow-once' : 'deny'
+      unwrap(await port.respondApproval({ lease, conversationId, requestId, decision }), 'REQUEST_EXPIRED')
+    },
+
+    async readAnswer(input) {
+      if (!(await ensureReady(input)).ok) return null
+      const result = await port.readLatestAnswer({ lease: input.lease, conversationId: input.conversationId })
+      return result.ok && result.data.status === 'found' ? result.data.text : null
+    },
+
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+
+    dispose() {
+      unsubscribe()
+      listeners.clear()
+    },
+  }
+}

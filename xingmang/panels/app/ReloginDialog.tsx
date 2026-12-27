@@ -9,6 +9,8 @@ interface ReloginDialogProps {
   avatarUrl?: string
   accountLabel: string
   error?: string
+  /** 跟在那句错误后面的按钮。 */
+  errorAction?: { readonly label: string; onSelect(): void }
   busy?: boolean
   onSubmit(password: string): void
   onForgotPassword(): void
@@ -16,7 +18,7 @@ interface ReloginDialogProps {
 }
 
 /** 没有关闭按钮，也不能按 Esc：不重新登录什么都用不了，出路是登录或切换账号。 */
-export function ReloginDialog({ name, avatarUrl, accountLabel, error, busy, onSubmit, onForgotPassword, onSwitchAccount }: ReloginDialogProps) {
+export function ReloginDialog({ name, avatarUrl, accountLabel, error, errorAction, busy, onSubmit, onForgotPassword, onSwitchAccount }: ReloginDialogProps) {
   const [password, setPassword] = useState('')
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -38,7 +40,7 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, error, busy, onSu
           label="密码"
           autoComplete="current-password"
           value={password}
-          error={error}
+          feedback={error ? { kind: 'error', content: errorAction ? <>{error}<button type="button" className="xm-link" onClick={errorAction.onSelect}>{errorAction.label}</button></> : error } : undefined}
           action={<button type="button" className="xm-link" onClick={onForgotPassword}>忘记密码？</button>}
           onValueChange={setPassword}
         />

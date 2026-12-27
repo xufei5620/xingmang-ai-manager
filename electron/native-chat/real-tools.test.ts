@@ -2,10 +2,13 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { crc32, deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
 import type { CodexhostHost } from '../codexhost-host'
 import { createNativeChatService } from './service'
+import type { NativeChatTiming } from './types'
 import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { decodeNativeChatIndex } from './service-index-codec'
@@ -23,7 +26,7 @@ const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 type Provider = 'codex' | 'claude'
-type Reply = { text?: string; command?: string; patch?: string; write?: string; plan?: string; status?: number; hang?: boolean; cut?: boolean }
+type Reply = { text?: string; before?: string; command?: string; patch?: string; write?: string; plan?: string; status?: number; hang?: boolean; cut?: boolean }
 
 function frames(provider: Provider, turn: number, reply: Reply): string[] {
   const sse = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
@@ -53,6 +56,11 @@ function frames(provider: Provider, turn: number, reply: Reply): string[] {
     : reply.patch ? { id: `ct_${turn}`, type: 'custom_tool_call', call_id: id, name: 'apply_patch', input: reply.patch } : null
   return [
     sse('response.created', { response: { id: `resp_${turn}` } }),
+    ...(reply.before ? [
+      sse('response.output_item.added', { output_index: 0, item: { ...message, id: `pre_${turn}`, phase: 'commentary', content: [] } }),
+      sse('response.output_text.delta', { item_id: `pre_${turn}`, output_index: 0, content_index: 0, delta: reply.before }),
+      sse('response.output_item.done', { output_index: 0, item: { ...message, id: `pre_${turn}`, phase: 'commentary', content: [{ type: 'output_text', text: reply.before, annotations: [] }] } }),
+    ] : []),
     ...(reply.text ? [
       sse('response.output_item.added', { output_index: 0, item: { ...message, content: [] } }),
       ...[...reply.text].map(delta => sse('response.output_text.delta', { item_id: message.id, output_index: 0, content_index: 0, delta })),
@@ -61,6 +69,24 @@ function frames(provider: Provider, turn: number, reply: Reply): string[] {
     ...(call ? [sse('response.output_item.done', { output_index: 1, item: call })] : []),
     sse('response.completed', { response: { id: `resp_${turn}`, usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } }),
   ]
+}
+
+/** A picture that cannot be made smaller, just under what is sent as it is. */
+function noisyPicture(): Buffer {
+  const edge = 800
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type), data])
+    const size = Buffer.alloc(4)
+    const sum = Buffer.alloc(4)
+    size.writeUInt32BE(data.length)
+    sum.writeUInt32BE(crc32(body))
+    return Buffer.concat([size, body, sum])
+  }
+  const header = Buffer.from([0, 0, edge >> 8, edge & 255, 0, 0, edge >> 8, edge & 255, 8, 2, 0, 0, 0])
+  const rows = Buffer.concat(Array.from({ length: edge }, () => Buffer.concat([Buffer.alloc(1), randomBytes(edge * 3)])))
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0)),
+  ])
 }
 
 async function start(provider: Provider, replies: (Reply | ((request: string) => Reply))[]) {
@@ -105,7 +131,9 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
   const models = [model]
   // Our relay asks for the line just before it lets a request out.
   const relay: { beforeRequest?: () => void } = {}
+  const timings: NativeChatTiming[] = []
   const build = () => createNativeChatService({
+    onTiming: timing => { timings.push(timing) },
     currentLease: () => lease, chooseFolder: async () => project, userDataPath: path.join(root, 'data'),
     accountService: {
       getActiveSiteId: () => 'solov', listUsableGroups: async () => [{ name: group }], listGroupModels: async () => models,
@@ -159,7 +187,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     const file = path.join(root, 'data', 'native-chat', 'v1', lease.siteId, `user-${lease.userId}`, 'index.json')
     return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations.find(item => item.conversationId === id)
   }
-  return { relay, chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
+  return { timings, relay, chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
 }
 
 describe.runIf(tools)('released tools against a model on this machine', () => {
@@ -194,6 +222,22 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         expect(f.requests).toHaveLength(3)
       })
 
+      it('opens the tool once for a message, and logs how long each step took', async () => {
+        const f = await start(provider, [{ text: '好的' }])
+        // The home page has asked for the options by now. Nothing of that reaches the site.
+        expect(f.requests).toEqual([])
+        const id = await f.create()
+        f.timings.length = 0
+        await f.send(id)
+        await f.idle()
+        expect(f.timings.map(({ step }) => step).filter(step => step !== 'find'))
+          .toEqual(provider === 'claude' ? ['prepare', 'launch', 'open', 'first-output'] : ['prepare', 'open', 'first-output'])
+        for (const timing of f.timings) {
+          expect(timing).toEqual({ providerId: provider, step: timing.step, milliseconds: expect.any(Number) })
+        }
+        expect(f.requests).toHaveLength(1)
+      })
+
       it('passes on a picture and a text file, and shows them again after a restart', async () => {
         const f = await start(provider, [{ text: '看到了' }])
         const picture = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
@@ -210,6 +254,50 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         cleanups.push(() => again.dispose())
         const [first] = take(await again.getConversation({ conversationId: id })).messages
         expect(first).toMatchObject({ role: 'user', attachments: expect.arrayContaining([expect.objectContaining({ kind: 'image' })]) })
+      })
+
+      it.runIf(provider === 'codex')('keeps what Codex says on the way apart from its answer, now and after a restart', async () => {
+        const f = await start(provider, [{ before: '我先看一下s', text: '看完了s' }])
+        const id = await f.create()
+        await f.send(id)
+        await f.idle()
+        const expected = [['user', '你好'], ['assistant', '我先看一下s'], ['assistant', '看完了s']]
+        expect(await f.shown(id)).toEqual(expected)
+        await f.chat.dispose()
+        const again = f.build()
+        cleanups.push(() => again.dispose())
+        expect(take(await again.getConversation({ conversationId: id })).messages.map(({ role, content }) => [role, content])).toEqual(expected)
+      })
+
+      it.runIf(provider === 'codex')('says to start a new conversation once its pictures no longer fit, also for plain text', async () => {
+        const f = await start(provider, Array.from({ length: 12 }, () => ({ text: '看到了' })))
+        const id = await f.create()
+        const failures = () => f.events.flatMap(event => event.type === 'turn-failed' ? [event] : [])
+        for (let sent = 0; sent < 10 && !failures().length; sent += 1) {
+          fs.writeFileSync(path.join(f.project, 'picture.png'), noisyPicture())
+          const { added } = take(await f.chat.selectAttachments({ conversationId: id }))
+          expect(await f.send(id, '看看这张', added)).toMatchObject({ outcome: 'accepted' })
+          await f.idle()
+        }
+        const asked = f.requests.length
+        expect(asked).toBeGreaterThan(2)
+        await f.send(id, '那就只说话')
+        await f.idle()
+        expect(f.requests).toHaveLength(asked)
+        expect(failures()).toHaveLength(2)
+        for (const failure of failures()) {
+          expect(failure).toMatchObject({
+            stopReason: 'context-full', requestSent: false,
+            error: { code: 'ATTACHMENT_LIMIT_EXCEEDED', customerMessage: expect.stringContaining('请新建对话'), retryable: false },
+          })
+        }
+        // What was said can still be read after a restart.
+        await f.chat.dispose()
+        const again = f.build()
+        cleanups.push(() => again.dispose())
+        const { messages } = take(await again.getConversation({ conversationId: id }))
+        expect(messages.at(-1)).toMatchObject({ content: expect.any(String) })
+        expect(messages.some(({ content }) => content === '那就只说话')).toBe(true)
       })
 
       it('names the files before changing them', async () => {

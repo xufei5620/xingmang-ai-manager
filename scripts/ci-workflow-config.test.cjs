@@ -46,9 +46,24 @@ function windowsShardCommands() {
 }
 
 // Linux and macOS run `npm test` in two jobs that start together: the vitest
-// half in linux-vitest and the two macos-vitest shards, the rest inside
-// linux-test and macos-test.
+// half in linux-vitest and the two macos-vitest shards, the scripts inside
+// linux-test and macos-test. The browser half is dealt into the same numbered
+// shares Windows runs: on Linux beside the renderer v2 shards, on macOS between
+// macos-test and the vitest shards.
 const nodeHalfOfNpmTest = 'npm run test:scripts && npm run test:browser'
+const linuxScriptsStep = 'npm run test:scripts'
+const macosNodeStep = 'npm run test:scripts && npm run test:browser:1 && npm run test:browser:2'
+
+/** Every command a job runs, matrix entries included, cut at `&&`. */
+function jobCommands(jobName) {
+  const job = workflow.jobs[jobName]
+  return [
+    ...runSteps(jobName).filter((command) => !command.includes('matrix.')),
+    ...(job.strategy?.matrix?.include || []).flatMap(({ command, browser }) => [command, browser]),
+  ]
+    .filter((command) => typeof command === 'string')
+    .flatMap((command) => command.split('&&').map((part) => part.trim()))
+}
 
 function macosVitestShardCommands() {
   return workflow.jobs['macos-vitest'].strategy.matrix.include.map((entry) => entry.command)
@@ -57,7 +72,9 @@ function macosVitestShardCommands() {
 // The Linux fixture browser job is a matrix of its own, cut along the same
 // deal as the Windows shards; its one test step runs the matrix command.
 function linuxFixtureShardCommands() {
-  return workflow.jobs['linux-renderer-v2-browser'].strategy.matrix.include.map((entry) => entry.command)
+  return workflow.jobs['linux-renderer-v2-browser'].strategy.matrix.include
+    .map((entry) => entry.command)
+    .filter((command) => !command.startsWith('npm run test:browser:'))
 }
 
 function windowsCommands() {
@@ -186,11 +203,12 @@ test('the common test suite excludes Darwin filesystem and signing fixtures', ()
 
 test('browser-backed tests install Chromium first on every job that runs them', () => {
   for (const [jobName, testCommand, installCommand] of [
-    ['macos-test', nodeHalfOfNpmTest, 'npx --no-install playwright install chromium'],
+    ['macos-test', macosNodeStep, 'npx --no-install playwright install chromium'],
     ['macos-vitest', '${{ matrix.command }}', 'npx --no-install playwright install chromium'],
+    ['macos-vitest', '${{ matrix.browser }}', 'npx --no-install playwright install chromium'],
     // Linux also needs Chromium's apt libraries; that half is its own bounded
     // step, pinned by the test below.
-    ['linux-test', nodeHalfOfNpmTest, 'npx --no-install playwright install chromium'],
+    ['linux-test', 'npm run test:v2:browser:e2e', 'npx --no-install playwright install chromium'],
     ['linux-vitest', 'npm run test:vitest', 'npx --no-install playwright install chromium'],
     ['linux-renderer-v2-browser', '${{ matrix.command }}', 'npx --no-install playwright install chromium'],
   ]) {
@@ -237,7 +255,7 @@ test('the Linux jobs bound and retry the apt install of Chromium system librarie
 
   // Every Linux job that starts Chromium installs the libraries, so each carries the bound.
   for (const [jobName, firstBrowserCommand] of [
-    ['linux-test', nodeHalfOfNpmTest],
+    ['linux-test', 'npm run test:v2:browser:e2e'],
     ['linux-vitest', 'npm run test:vitest'],
     ['linux-renderer-v2-browser', '${{ matrix.command }}'],
   ]) {
@@ -478,12 +496,13 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   const dealtOf = (files) => files.filter((file) => dealtImport.test(fs.readFileSync(path.join(root, file), 'utf8')))
   const dealt = dealtOf(fixture)
   const e2eDealt = dealtOf(e2e)
+  const nodeBrowserDealt = dealtOf(suites('test:browser'))
   assert.ok(dealt.includes('src/renderer-v2/testing/app-check.mjs'), 'app-check.mjs must deal its tests across the fixture runners')
   assert.ok(e2eDealt.includes('e2e/v2-business.test.mjs'), 'v2-business.test.mjs must deal its tests across the e2e runners')
   // Only hooks may come from node:test in a dealt file: test, it, describe or a
   // default import would register tests past the deal, in every half.
   const hooks = ['before', 'after', 'beforeEach', 'afterEach', 'mock']
-  for (const file of [...dealt, ...e2eDealt]) {
+  for (const file of [...dealt, ...e2eDealt, ...nodeBrowserDealt]) {
     const source = fs.readFileSync(path.join(root, file), 'utf8')
     for (const { index } of source.matchAll(/\bfrom\s+'node:test'/g)) {
       const clause = source.slice(source.lastIndexOf('import', index) + 'import'.length, index).trim()
@@ -518,6 +537,19 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
     platform: 'Windows', kind: 'fixture', whole: 'test:v2:browser:fixture', dealt })
   assertShares({ prefix: 'test:v2:browser:e2e:', names: e2eShards, dispatched: shardCommands,
     platform: 'Windows', kind: 'e2e', whole: 'test:v2:browser:e2e', dealt: e2eDealt })
+  // test:browser is dealt the same way: panels-overlays.test.mjs carries every
+  // 1.0 page and is nearly all of its time.
+  const nodeBrowserShards = numberedShares(/^test:browser:\d+$/)
+  assert.ok(nodeBrowserShards.length >= 2, 'the browser half of npm test must be cut into at least two Windows runners')
+  assert.ok(nodeBrowserDealt.includes('e2e/panels-overlays.test.mjs'), 'panels-overlays.test.mjs must deal its tests across the browser runners')
+  assertShares({ prefix: 'test:browser:', names: nodeBrowserShards, dispatched: shardCommands,
+    platform: 'Windows', kind: 'node browser', whole: 'test:browser', dealt: nodeBrowserDealt })
+  // The page files hand their cases to the check() they are given. One that
+  // imported a test() of its own would register it in every share.
+  for (const file of fs.readdirSync(path.join(root, 'e2e', 'panels')).filter((name) => name.endsWith('.mjs'))) {
+    assert.doesNotMatch(fs.readFileSync(path.join(root, 'e2e', 'panels', file), 'utf8'), /['"]node:test['"]|shard-tests\.mjs/,
+      `e2e/panels/${file} must register its cases through check(), not a test() of its own`)
+  }
   const linuxShares = numberedShares(/^test:v2:browser:fixture:linux:\d+$/)
   assert.ok(linuxShares.length >= 2, 'the Linux fixture browser job must be cut into at least two runners')
   assertShares({ prefix: 'test:v2:browser:fixture:linux:', names: linuxShares, dispatched: linuxFixtureShardCommands(),
@@ -526,13 +558,15 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
 
   // T-B6: the matrix has to cover exactly the leaves `npm test` runs, so a
   // leaf added later that no shard dispatches fails here instead of silently
-  // going untested on the shipping platform. test:vitest is the one exception:
-  // it is dispatched as the two --shard halves checked above.
+  // going untested on the shipping platform. test:vitest and test:browser are
+  // the exceptions: they are dispatched as the numbered shares checked above,
+  // and must not also run whole.
   const dispatched = shardCommands.flatMap((command) => command.split('&&').map((part) => part.trim()))
   const testLeaves = scripts.test.split('&&').map((part) => part.trim())
   assert.deepEqual(testLeaves, ['npm run test:vitest', 'npm run test:scripts', 'npm run test:browser'])
-  for (const leaf of testLeaves.filter((leaf) => leaf !== 'npm run test:vitest')) {
-    assert.ok(dispatched.includes(leaf), `the matrix must dispatch ${leaf}`)
+  const dealtLeaves = ['npm run test:vitest', 'npm run test:browser']
+  for (const leaf of testLeaves) {
+    assert.equal(dispatched.includes(leaf), !dealtLeaves.includes(leaf), `the matrix must dispatch ${leaf} whole or in shares, not both`)
   }
 
   // T-G10: each of these two suites launches its own Chromium against its own
@@ -724,7 +758,7 @@ test('the Linux suite type-checks and runs the common test command', () => {
   assert.equal(job['runs-on'], 'ubuntu-latest')
   assert.equal(workflow.jobs['linux-vitest']['runs-on'], 'ubuntu-latest')
   assert.ok(commands.includes('npm run typecheck'), 'linux-test must run npm run typecheck')
-  assert.ok(commands.includes(nodeHalfOfNpmTest), 'linux-test must run the script and browser half of npm test')
+  assert.ok(commands.includes(linuxScriptsStep), 'linux-test must run the scripts of npm test')
   assert.ok(runSteps('linux-vitest').includes('npm run test:vitest'), 'linux-vitest must run the vitest half of npm test')
   const codexhostSteps = job.steps.filter((step) => step['working-directory'] === 'vendor/codexhost')
   assert.deepEqual(
@@ -758,7 +792,7 @@ test('the Linux job carries the shipping renderer coverage the Windows job used 
   // add up to test:v2:browser:fixture. Its vitest half and test:canvas need no
   // step of their own: linux-vitest already runs them (#1066).
   const placement = {
-    'linux-test': [nodeHalfOfNpmTest, 'npm run test:v2:browser:e2e', 'npm run test:ui', 'npm run check:v2'],
+    'linux-test': [linuxScriptsStep, 'npm run test:v2:browser:e2e', 'npm run test:ui', 'npm run check:v2'],
     'linux-vitest': ['npm run test:vitest'],
     'linux-renderer-v2-browser': ['${{ matrix.command }}'],
   }
@@ -829,9 +863,26 @@ test('each platform runs every vitest file once, through npm test or its shards'
   // two halves are cut from the script itself, so a leaf added to it later has
   // to be placed here too.
   assert.equal(packageJson.scripts.test, `npm run test:vitest && ${nodeHalfOfNpmTest}`)
-  for (const jobName of ['linux-test', 'macos-test']) {
-    assert.equal(runSteps(jobName).filter((command) => command === nodeHalfOfNpmTest).length, 1,
-      `${jobName} must run the script and browser half of npm test once`)
+  // The browser half is dealt on every platform. Each share exactly once and
+  // the whole nowhere: a share no runner names would drop a quarter of the 1.0
+  // pages with every check green.
+  const browserShares = Object.keys(packageJson.scripts).filter((name) => /^test:browser:\d+$/.test(name)).map((name) => `npm run ${name}`).sort()
+  assert.ok(browserShares.length >= 2)
+  for (const [platform, jobNames] of [['Linux', ['linux-test', 'linux-vitest', 'linux-renderer-v2-browser']], ['macOS', ['macos-test', 'macos-vitest']]]) {
+    const ran = jobNames.flatMap(jobCommands)
+    assert.deepEqual(ran.filter((command) => /^npm run test:browser\b/.test(command)).sort(), browserShares,
+      `${platform} must run every share of test:browser once`)
+    assert.equal(ran.filter((command) => command === 'npm run test:scripts').length, 1, `${platform} must run test:scripts once`)
+  }
+  const besideVitest = workflow.jobs['macos-vitest'].steps.filter((step) => step.run === '${{ matrix.browser }}')
+  assert.equal(besideVitest.length, 1, 'macos-vitest must run the browser share its matrix names')
+  assert.equal(besideVitest[0].if, undefined)
+  assert.equal(besideVitest[0]['continue-on-error'], undefined)
+  assert.ok(workflow.jobs['macos-vitest'].strategy.matrix.include.every(({ browser }) => typeof browser === 'string'),
+    'an entry without a share would run an empty step and stay green')
+  for (const [jobName, step] of [['linux-test', linuxScriptsStep], ['macos-test', macosNodeStep]]) {
+    assert.equal(runSteps(jobName).filter((command) => command === step).length, 1,
+      `${jobName} must run its part of npm test once`)
     const rootSteps = workflow.jobs[jobName].steps.filter((step) => step['working-directory'] === undefined)
     assert.equal(rootSteps.some((step) => /^npm test\b|\btest:vitest\b/.test(String(step.run || ''))), false,
       `${jobName} must not run the vitest half a second time`)
@@ -1284,6 +1335,8 @@ test('the Windows job packages and exercises a hardened non-publishing build', (
   assert.ok(commands.includes('node scripts/verify-packaged-hardening.cjs release/win-unpacked'))
   assert.ok(commands.includes('node e2e/packaged-hardening-smoke.mjs "release/win-unpacked/星芒AI管理工具.exe"'))
   assert.ok(commands.includes('node e2e/asar-tamper-smoke.mjs release/win-unpacked'))
+  // Only the 1.0 package carries the speech recognizer, and only loading it shows it can be loaded.
+  assert.ok(commands.includes('node e2e/packaged-speech-engine-smoke.mjs release-1.0/win-unpacked'))
   assert.match(buildCommand, /XINGMANG_LOCAL_BUILD=1/)
   assert.match(buildCommand, /--win/)
   assert.match(buildCommand, /--x64/)
@@ -2057,7 +2110,7 @@ test('the macOS packaging gate runs on every pull request, not only after a merg
   assert.ok(macBuild['timeout-minutes'] > 0, 'the macOS packaging gate needs its own step bound')
 
   const commands = runSteps('macos-test')
-  for (const guarded of ['npm run typecheck', nodeHalfOfNpmTest, 'npm run test:mac:dev-origin']) {
+  for (const guarded of ['npm run typecheck', macosNodeStep, 'npm run test:mac:dev-origin']) {
     const step = workflow.jobs['macos-test'].steps.find((entry) => entry.run === guarded)
     assert.ok(step, `${guarded} must still run`)
     assert.equal(step.if, undefined, `${guarded} must stay unconditional`)
@@ -2916,6 +2969,9 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
   assert.equal(orcaSetupNode.with['package-manager-cache'], false)
   const orcaRuns = orcaJob.steps.map((step) => String(step.run || ''))
   assert.ok(orcaRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile')))
+  // Two packages compile at once; without this both download the Node headers into one directory.
+  const orcaInstall = orcaRuns.find((cmd) => cmd.includes('install --frozen-lockfile'))
+  assert.match(orcaInstall, /test -f "\$npm_config_nodedir\/include\/node\/uv\.h"\nexport npm_config_nodedir\nnpx /)
   const orcaTestStep = orcaJob.steps.find((step) => String(step.run || '').includes('run test --shard='))
   assert.ok(orcaTestStep)
   assert.equal(orcaTestStep.env.ORCA_SHARD, '${{ matrix.shard }}/8')

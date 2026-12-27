@@ -438,6 +438,15 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     if (paused.providerId === target.resolution.effectiveProviderId) startInstall(target, paused.elevationConfirmed, true)
   }
 
+  /** 客户不让装：不算失败，留一个「安装」按钮，写好的那条停在原处，等他点了再装再发。 */
+  function declineInstall(target: Session): void {
+    target.run = null
+    target.resolution = { ...target.resolution, autoInstallAllowed: false, showInstallAction: true }
+    emitResolution(target)
+    setInstall(target, restingInstallState(target.providers, target.resolution))
+    pausePending(target)
+  }
+
   /** 从不抛错。装的是整台电脑的东西，这里只认「还是不是这一次」，登录续期不影响它。 */
   async function runInstall(target: Session, run: InstallRun, resumed: boolean): Promise<void> {
     const { providerId, elevationConfirmed } = run
@@ -474,6 +483,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         pausePending(target)
         return
       }
+      if (installer.confirmInstall && !await installer.confirmInstall()) {
+        if (!owns()) return
+        declineInstall(target)
+        return
+      }
+      if (!owns()) return
       if (!elevationConfirmed && await installer.needsElevation()) {
         if (!owns()) return
         // 不在登录完就弹授权窗口：先说清楚，客户点「继续安装」再往下走。

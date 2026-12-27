@@ -1,0 +1,183 @@
+import type { TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
+import type { TeamworkSnapshot } from '../../../../core/teamwork-contract'
+import type { UiDomainApis } from '../../bridge'
+import { createObservable } from '../../observable'
+import { findRestorable } from './to-teamwork'
+
+export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
+
+export interface TeamworkSessionState {
+  readonly status: 'loading' | 'failed' | 'missing' | 'ready'
+  readonly snapshot: TeamworkSnapshot | null
+  readonly rollback: TaskRollbackSnapshot | null
+  /** 打开撤销那张清单时定下的，照它撤，撤的就是客户看到的那几个。 */
+  readonly preview: TaskRollbackPreviewResult | null
+}
+
+type Reply<TData> = Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly customerMessage: string } }>
+
+const unfinishedText = '操作未完成，请重试'
+const unconfirmedText = '未能确认是否已完成，请以页面显示为准'
+
+export type TeamworkSession = ReturnType<typeof createTeamworkSession>
+
+/** 一组分工的画面背后那一份：读、跟着事件更新、把客户点的交出去。 */
+export function createTeamworkSession({ domains, conversationId, notify }: { readonly domains: TeamworkDomains; readonly conversationId: string; notify(text: string): void }) {
+  const { teamwork, taskRollback } = domains
+  const store = createObservable<TeamworkSessionState>({ status: 'loading', snapshot: null, rollback: null, preview: null })
+  let open = false
+  const busy = new Set<string>()
+
+  function showSnapshot(next: TeamworkSnapshot): void {
+    if (!open || next.conversationId !== conversationId) return
+    // 回复和事件谁先到都不一定，旧的不能盖掉新的。
+    store.setState((current) => current.snapshot && current.snapshot.teamworkId === next.teamworkId && current.snapshot.revision > next.revision ? current : { ...current, status: 'ready', snapshot: next })
+  }
+
+  function showRollback(next: TaskRollbackSnapshot): void {
+    store.setState((current) => open && current.snapshot?.teamworkId === next.taskId ? { ...current, rollback: next } : current)
+  }
+
+  async function ask<TData>(send: () => Reply<TData>): Promise<TData | undefined> {
+    const reply = await send().catch(() => undefined)
+    if (!open) return undefined
+    if (reply?.ok) return reply.data
+    if (reply) notify(reply.error.customerMessage)
+    else {
+      // 回复丢了，可能已经做了：先读一次最新的，免得拿着旧画面再点一次。
+      await read()
+      if (open) notify(unconfirmedText)
+    }
+    return undefined
+  }
+
+  /** 只看不改的，没回复就是没做成。 */
+  async function look<TData>(send: () => Reply<TData>): Promise<TData | undefined> {
+    const reply = await send().catch(() => undefined)
+    if (!open) return undefined
+    if (reply?.ok) return reply.data
+    notify(reply?.error.customerMessage ?? unfinishedText)
+    return undefined
+  }
+
+  async function readRollback(): Promise<void> {
+    const taskId = store.getState().snapshot?.teamworkId
+    if (taskId === undefined) return
+    // 还没动过文件时没有这一份，不用告诉客户。
+    const reply = await taskRollback.getTaskSnapshot({ taskId }).catch(() => undefined)
+    if (reply?.ok) showRollback(reply.data)
+  }
+
+  async function read(): Promise<void> {
+    const reply = await teamwork.getByConversation({ conversationId }).catch(() => undefined)
+    if (!open) return
+    if (reply?.ok && reply.data) {
+      showSnapshot(reply.data)
+      await readRollback()
+    } else {
+      store.setState((current) => current.snapshot ? current : { ...current, status: reply?.ok ? 'missing' : 'failed' })
+    }
+  }
+
+  /** 同一件事连点两下不会做两遍；别的事不用等它，要点头的更不能因为在等别的就白点。 */
+  async function once<TData>(key: string, work: () => Promise<TData>): Promise<TData | undefined> {
+    if (busy.has(key)) return undefined
+    busy.add(key)
+    try {
+      return await work()
+    } finally {
+      busy.delete(key)
+    }
+  }
+
+  return {
+    getState: store.getState,
+    subscribe: store.subscribe,
+
+    start(): () => void {
+      open = true
+      const stops = [
+        teamwork.subscribe((event) => { if (event.type === 'teamwork-updated') showSnapshot(event.snapshot) }),
+        taskRollback.subscribe((event) => { if (event.type === 'task-updated') showRollback(event.snapshot) }),
+      ]
+      void read()
+      return () => {
+        open = false
+        for (const stop of stops) stop()
+      }
+    },
+
+    reload(): void {
+      store.setState((current) => ({ ...current, status: 'loading' }))
+      void read()
+    },
+
+    /** 照最新的那一份去做；做成了回 true。 */
+    act(key: string, send: (snapshot: TeamworkSnapshot, api: TeamworkDomains['teamwork']) => Reply<TeamworkSnapshot>): Promise<boolean> {
+      return once(key, async () => {
+        const { snapshot } = store.getState()
+        const next = snapshot && await ask(() => send(snapshot, teamwork))
+        if (next) showSnapshot(next)
+        return Boolean(next)
+      }).then((done) => done === true)
+    },
+
+    async showInFolder(location: string | null): Promise<void> {
+      const { snapshot } = store.getState()
+      if (snapshot) await look(() => teamwork.showInFolder({ teamworkId: snapshot.teamworkId, location }))
+    },
+
+    async openUndo(): Promise<void> {
+      await once('undo', async () => {
+        const taskId = store.getState().snapshot?.teamworkId
+        const preview = taskId !== undefined && await look(() => taskRollback.previewRollback({ taskId, scope: 'whole-task' }))
+        if (preview) store.setState((current) => ({ ...current, preview }))
+      })
+    },
+
+    closeUndo(): void {
+      store.setState((current) => ({ ...current, preview: null }))
+    },
+
+    /** 清单里没选的一律不动。选上的，客户在清单里已经看到它后来又改过、会进回收站。 */
+    async undo(chosenIds: ReadonlyArray<string>): Promise<string | undefined> {
+      return once('undo', async () => {
+        const { preview } = store.getState()
+        if (!preview) return undefined
+        const chosen = new Set(chosenIds)
+        const result = await ask(() => taskRollback.executeRollback({
+          taskId: preview.taskId,
+          previewId: preview.previewId,
+          scope: 'whole-task',
+          customerFileChoices: preview.rollbackableFiles.map(({ fileChangeId }) => ({ fileChangeId, decision: chosen.has(fileChangeId) ? 'overwrite' : 'skip' })),
+          confirmCascadeLaterAiEdits: true,
+          confirmRecycleBinDelete: true,
+        }))
+        store.setState((current) => ({ ...current, preview: null }))
+        if (!result) return undefined
+        showRollback(result.snapshot)
+        return result.customerNotice
+      })
+    },
+
+    async restore(): Promise<void> {
+      await once('undo', async () => {
+        const { rollback } = store.getState()
+        const rollbackRecordId = findRestorable(rollback)
+        if (!rollback || rollbackRecordId === undefined) return
+        const target = { taskId: rollback.taskId, rollbackRecordId }
+        let result = await ask(() => taskRollback.undoRollback(target))
+        let kept = 0
+        if (result && !result.executed) {
+          // 撤销以后客户自己又改过的，留着客户的，不盖掉。
+          const { customerModifiedFiles } = result
+          kept = customerModifiedFiles.length
+          result = await ask(() => taskRollback.undoRollback({ ...target, customerFileChoices: customerModifiedFiles.map(({ fileChangeId }) => ({ fileChangeId, decision: 'skip' })) }))
+        }
+        if (!result) return
+        showRollback(result.snapshot)
+        notify(kept > 0 ? `${kept} 个文件在撤销后修改过，已保留您的版本` : result.customerNotice)
+      })
+    },
+  }
+}

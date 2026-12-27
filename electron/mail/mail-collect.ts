@@ -1,0 +1,200 @@
+import { createHash } from 'node:crypto'
+import { openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
+import { localDay } from './mail-dates'
+import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
+import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
+import { toFilteredMail } from './mail-run'
+import { cleanHtmlText, cleanPlainText, detectForeignLanguage, maskLinks, MAX_MAIL_TEXT } from './mail-text'
+import { decodeMailPart, parseMailHeader, trimToLength, type MailSender } from './mime-decode'
+import { mailLoginNames, mailProviders, resolveMailHost } from './providers'
+
+/** 每个邮箱一次最多读这么多封新信，再多的记个数。 */
+export const MAX_NEW_MAILS = 50
+const MAX_RUN_BYTES = 48 * 1024 * 1024
+/** 标题一次要这么多封，跟着就下载正文。一口气全要的话，网络慢时时间全花在标题上。 */
+const HEADER_BATCH = 10
+const DAY_MS = 86_400_000
+/** 汇报留七天，今天算一天。再往回就认不出哪些已经整理过，会重列、重扣一次费。 */
+const MAX_MISSED_DAYS = 6
+const HOUR_MS = 3_600_000
+const MAX_SUBJECT = 300
+
+export type MailboxAccess = Pick<StoredMailbox, 'mailboxId' | 'providerId' | 'address' | 'credential'>
+
+export interface MailConnection {
+  readonly signal: AbortSignal
+  readonly openSocket?: OpenMailSocket
+  readonly budget?: { remainingBytes: number }
+}
+
+export function createRunBudget(): { remainingBytes: number } {
+  return { remainingBytes: MAX_RUN_BYTES }
+}
+
+export function openMailbox({ providerId, address, credential }: MailboxAccess, connection: MailConnection): Promise<ReadOnlyMailSession> {
+  const host = resolveMailHost(providerId, address)
+  if (host === null) throw new Error('邮箱地址与邮箱不符')
+  return openMailSession({ host, loginNames: mailLoginNames(providerId, address), credential, needsClientId: mailProviders[providerId].needsClientId, ...connection })
+}
+
+/**
+ * 同一个地址每次连接都是同一个编号：设置读不懂、重新连接以后，以前整理过的信还认得出来，不会再列一遍、再扣一次费。
+ * 掺了账号，两个账号连同一个邮箱也对不上。
+ */
+export function createMailboxId(ownerKey: string, address: string): string {
+  return createHash('sha256').update(`mailbox\n${ownerKey}\n${address}`).digest('hex').slice(0, 32)
+}
+
+export function createMailId(mailboxId: string, uidValidity: string, uid: number): string {
+  return createHash('sha256').update(`${mailboxId}\n${uidValidity}\n${uid}`).digest('hex').slice(0, 32)
+}
+
+/**
+ * 平时看最近 24 小时。上一次收信稍早了一点的，从那时接着看，免得两次之间漏掉几分钟；软件停了好几天的不往回补。
+ * 整理过、只是这个邮箱没连上或者没收完的，从没收到的那时接着看，不然中间那段的信哪一天的汇报里都没有。
+ */
+export function resolveWindowStart(now: Date, { receivedUntil, missedSince }: Pick<StoredMailbox, 'receivedUntil' | 'missedSince'>): Date {
+  const usual = now.getTime() - DAY_MS
+  const previous = receivedUntil === null ? Number.NaN : Date.parse(receivedUntil)
+  const start = previous < usual && previous >= usual - 3 * HOUR_MS ? previous : usual
+  const earliest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - MAX_MISSED_DAYS).getTime()
+  return new Date(missedSince === undefined ? start : Math.min(start, Math.max(Date.parse(missedSince), earliest)))
+}
+
+/** 这次没连上，或者没收完：记下从什么时候起的信还没收到。以前收到过的那段不算，连着几天的以第一次为准。 */
+export function resolveMissedSince(now: Date, mailbox: Pick<StoredMailbox, 'receivedUntil' | 'missedSince'>): string {
+  const start = resolveWindowStart(now, mailbox).toISOString()
+  return mailbox.missedSince ?? (mailbox.receivedUntil !== null && mailbox.receivedUntil > start ? mailbox.receivedUntil : start)
+}
+
+/** 解码、去掉网页标签以后的全文，还没过滤，也没裁。只在内存里过一下，不写盘、不进日志。 */
+export interface ReceivedMail {
+  readonly mailId: string
+  readonly sender: MailSender
+  readonly receivedAt: Date
+  readonly subject: string
+  readonly fullText: string
+  /** 太大，没有下载全：后面还有什么不知道。 */
+  readonly truncated: boolean
+  readonly linkCount: number
+}
+
+export interface MailboxCollection {
+  /** 时间范围内、以前已经整理过的，没有重新下载。 */
+  readonly knownIds: readonly string[]
+  /** 时间范围内还没收的。 */
+  readonly skipped: number
+}
+
+export interface CollectMailboxOptions extends MailConnection {
+  readonly mailbox: MailboxAccess
+  readonly since: Date
+  readonly isKnown: (mailId: string) => boolean
+  /** 前几天的汇报里已经有了：往回翻时又看到，不下载，也不再列一遍。 */
+  readonly isPast?: (mailId: string, receivedAt: Date) => boolean
+  readonly onMail: (mail: ReceivedMail) => void
+  /** 时间用完了：已经下载好的留着，剩下的算到 `skipped`。一封都没下载好的算没连上。 */
+  readonly timeUp?: AbortSignal
+}
+
+async function readText(session: ReadOnlyMailSession, { uid, parts }: MailHeader): Promise<{ readonly text: string; readonly linkCount: number; readonly truncated: boolean }> {
+  for (const part of parts) {
+    const { bytes, truncated } = await session.fetchText(uid, part)
+    const decoded = decodeMailPart(bytes, part)
+    const cleaned = part.kind === 'html' ? cleanHtmlText(decoded) : cleanPlainText(decoded)
+    // 有的信纯文字那份是空的，字都在网页那份里。
+    if (cleaned.text) return { ...cleaned, truncated }
+  }
+  return { text: '', linkCount: 0, truncated: false }
+}
+
+export async function collectMailbox(options: CollectMailboxOptions): Promise<MailboxCollection> {
+  const { mailbox, since, isKnown, isPast, onMail, signal, timeUp } = options
+  const session = await openMailbox(mailbox, { ...options, signal: timeUp ? AbortSignal.any([signal, timeUp]) : signal })
+  try {
+    // SINCE 只看日期，还是服务器那边的日期，先多要一天，再按收到的时间细分。
+    const uids = await session.searchSince(new Date(since.getTime() - DAY_MS))
+    const dates = uids.length > 0 ? await session.fetchDates(uids) : new Map<number, Date>()
+    const recent = [...dates].filter(([, date]) => date.getTime() > since.getTime()).sort((left, right) => right[1].getTime() - left[1].getTime() || right[0] - left[0])
+    const knownIds: string[] = []
+    const fresh: number[] = []
+    for (const [uid, receivedAt] of recent) {
+      const mailId = createMailId(mailbox.mailboxId, session.uidValidity, uid)
+      if (isPast?.(mailId, receivedAt)) continue
+      if (isKnown(mailId)) knownIds.push(mailId)
+      else fresh.push(uid)
+    }
+    const wanted = fresh.slice(0, MAX_NEW_MAILS)
+    let downloaded = 0
+    try {
+      for (let start = 0; start < wanted.length; start += HEADER_BATCH) {
+        for (const header of await session.fetchHeaders(wanted.slice(start, start + HEADER_BATCH))) {
+          const receivedAt = dates.get(header.uid)
+          if (!receivedAt) continue
+          const { sender, subject } = parseMailHeader(header.header)
+          const title = maskLinks(subject)
+          const { text, linkCount, truncated } = await readText(session, header)
+          onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated: truncated || header.truncated, linkCount: linkCount + title.count })
+          downloaded += 1
+        }
+      }
+    } catch (error) {
+      if (downloaded === 0 || !timeUp?.aborted || signal.aborted) throw error
+      return { knownIds, skipped: fresh.length - downloaded }
+    }
+    return { knownIds, skipped: fresh.length - wanted.length }
+  } finally {
+    session.close()
+  }
+}
+
+/** 标题和正文都先拿全文过滤，再裁：账单的字样、客户加的关键词常在最后一段。没下载全的不敢说查过。 */
+export function screenMail(mailbox: MailboxAccess, mail: ReceivedMail, rules: MailRuleSettings, isImportant: (address: string) => boolean): StoredMail | StoredFilteredMail {
+  const { mailId, sender, subject, fullText } = mail
+  const matched = classifyMail(subject, fullText, sender)
+  const reason = findBlockReason({ subject, text: fullText, sender, matched }, rules)
+  if (reason) return toFilteredMail({ mailId, mailboxId: mailbox.mailboxId }, reason, rules)
+  const text = trimToLength(fullText, MAX_MAIL_TEXT).trimEnd()
+  return {
+    mailId, mailboxId: mailbox.mailboxId, providerId: mailbox.providerId,
+    senderName: sender.name, senderAddress: sender.address, receivedAt: mail.receivedAt.toISOString(), subject: trimToLength(subject, MAX_SUBJECT), text,
+    truncated: mail.truncated || fullText.length > MAX_MAIL_TEXT || subject.length > MAX_SUBJECT, ...(mail.truncated ? { isPartial: true as const } : {}), linkCount: mail.linkCount,
+    matched, checkedKeywords: mail.truncated ? [] : rules.blockedKeywords, foreignLanguage: detectForeignLanguage(`${subject}\n${fullText}`), impersonation: detectImpersonation(sender, subject, fullText),
+    state: 'waiting', conclusion: null, done: false, bucketOverride: null, important: isImportant(sender.address), drafts: [], translation: null, pendingRequests: [],
+  }
+}
+
+const SENDER_DAYS = 30
+const MAX_SENDER_MAILS = 2_000
+const MAX_SENDERS = 500
+
+/** 最近 30 天来了几封。没有新信的日子也要按今天算，不能等下一次数的时候才减掉。 */
+export function readSenderCount({ days }: Pick<StoredSender, 'days'>, now: Date): number {
+  const first = localDay(now) - SENDER_DAYS + 1
+  return days.reduce((total, [day, count]) => day >= first ? total + count : total, 0)
+}
+
+/** 把新到的加进去，满 30 天的去掉，一封都不剩的人也去掉。 */
+export function countSenders(senders: readonly StoredSender[], mails: readonly { readonly address: string; readonly name: string; readonly receivedAt: Date }[], now: Date): readonly StoredSender[] {
+  const first = localDay(now) - SENDER_DAYS + 1
+  const counted = new Map(senders.map(({ address, name, days }) => [address, { name, days: new Map(days) }] as const))
+  for (const { address, name, receivedAt } of mails) {
+    if (!address.includes('@')) continue
+    const sender = counted.get(address) ?? { name, days: new Map<number, number>() }
+    const day = localDay(receivedAt)
+    sender.days.set(day, (sender.days.get(day) ?? 0) + 1)
+    counted.set(address, sender)
+  }
+  return [...counted]
+    .map(([address, { name, days }]) => ({ address, name, days: [...days].filter(([day]) => day >= first) }))
+    .filter(({ days }) => days.length > 0)
+    .sort((left, right) => readSenderCount(right, now) - readSenderCount(left, now))
+    .slice(0, MAX_SENDERS)
+}
+
+/** 只读发件人那一栏，数一数谁常来信，给客户挑“不发给 AI”的人用。 */
+export async function collectFrequentSenders(session: ReadOnlyMailSession, now: Date): Promise<readonly StoredSender[]> {
+  const uids = (await session.searchSince(new Date(now.getTime() - SENDER_DAYS * DAY_MS))).slice(0, MAX_SENDER_MAILS)
+  const mails = uids.length > 0 ? await session.fetchSenders(uids) : []
+  return countSenders([], mails.map(({ header, receivedAt }) => ({ ...parseMailHeader(header).sender, receivedAt: receivedAt ?? now })), now)
+}

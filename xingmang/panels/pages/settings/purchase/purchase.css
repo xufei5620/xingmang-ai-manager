@@ -1,0 +1,23 @@
+/* 充值页和订阅页共用：左边选，右边付 */
+.purchase { display: flex; align-items: stretch; gap: 16px; }
+.purchase-choices { flex: 1.85; padding: 18px 20px 20px; container-type: inline-size; }
+.purchase-choices > b { display: block; }
+.purchase-methods { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 11px; }
+.purchase-methods > button { display: flex; align-items: center; flex: 1; height: 48px; border-radius: 13px; padding: 0 15px; gap: 10px; font-weight: 500; box-shadow: inset 0 0 0 1px var(--line-2); white-space: nowrap; }
+.purchase-methods > button > small { flex: 1; font-size: 14px; font-weight: 400; color: var(--ink-3); text-align: right; }
+.purchase-methods > button > .chosen { color: var(--blue); }
+.purchase-methods > .balance { flex: 1.32; padding: 0 13px; gap: 8px; }
+.purchase-methods > button:disabled { opacity: .5; cursor: default; }
+/* 右边这块压在照片上，深色界面里也是同一张亮的照片，所以字的颜色不跟着换 */
+.purchase-pay { flex: 1; display: flex; flex-direction: column; border-radius: 18px; padding: 19px 20px 20px; color: #16243d; background-size: cover; background-position: 50%; box-shadow: 0 0 0 1px #14284a1a, 0 10px 28px #12294d26; }
+.purchase-pay > span { font-size: 14px; color: #33486a; }
+.purchase-pay > strong { font-size: 36px; font-weight: 600; line-height: 1.3; }
+.purchase-pay > div { display: flex; align-items: center; justify-content: space-between; height: 36px; margin: auto -8px 0; padding: 0 12px; border-radius: 10px; background: #0f1f3bd9; color: #fff; font-size: 14px; }
+.purchase-pay > div > span { color: #d5e0f0; }
+.purchase-pay > button { height: 44px; margin-top: 12px; border-radius: 12px; font-size: 15px; font-weight: 500; text-align: center; background: #fff; color: #12294d; box-shadow: 0 0 0 1px #14284a24, 0 1px 2px #12294d0f; }
+.purchase-pay > button:disabled { color: #5c6a82; background: #e6edf6; cursor: default; }
+.purchase-methods > button[aria-checked='true'] { background: var(--selected); box-shadow: inset 0 0 0 2px #3a78d0; }
+
+@container (max-width: 400px) {
+  .purchase-methods > button, .purchase-methods > .balance { flex: 1 1 40%; }
+}

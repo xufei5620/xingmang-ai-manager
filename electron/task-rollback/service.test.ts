@@ -1,0 +1,864 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { TaskRollbackDomainEvent, TaskRollbackExecuteInput, TaskRollbackFileItem } from '../ui-bridge/core/task-rollback-contract'
+import { createTaskRollbackService, type PrepareWriteInput, type TaskReviewRunner, type TaskRollbackServiceOptions } from './service'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
+
+const taskId = 'team-1'
+let base: string
+let folder: string
+let bin: string
+let lease: UiAccountLease | null
+let clock: number
+
+function at(relative: string): string {
+  return path.join(folder, relative)
+}
+
+function write(relative: string, content: string): void {
+  fs.mkdirSync(path.dirname(at(relative)), { recursive: true })
+  fs.writeFileSync(at(relative), content)
+}
+
+function read(relative: string): string | null {
+  return fs.existsSync(at(relative)) ? fs.readFileSync(at(relative), 'utf8') : null
+}
+
+async function trashItem(filePath: string): Promise<void> {
+  fs.renameSync(filePath, path.join(bin, `${fs.readdirSync(bin).length}-${path.basename(filePath)}`))
+}
+
+function create(options: Partial<TaskRollbackServiceOptions> = {}) {
+  return createTaskRollbackService({
+    rootDirectory: path.join(base, 'data', 'task-rollback'),
+    getLease: () => lease,
+    trashItem,
+    now: () => new Date(clock += 1_000),
+    ...options,
+  })
+}
+
+type Service = ReturnType<typeof create>
+
+function unwrap<T>(result: UiResult<T>): T {
+  if (!result.ok) throw new Error(`${result.error.code} ${result.error.customerMessage}`)
+  return result.data
+}
+
+async function begin(service: Service, id = taskId, provider = 'claude'): Promise<void> {
+  await service.recorder.beginTask({ taskId: id, projectId: 'project', conversationId: 'conversation', title: '每周经营周报', folder, providerId: provider, providerName: provider })
+}
+
+async function change(service: Service, relative: string, content: string | null, input: Partial<PrepareWriteInput> = {}): Promise<string> {
+  const prepared = await service.recorder.prepareWrite({ taskId, path: relative, kind: content === null ? 'delete' : 'write', providerId: 'claude', providerName: 'Claude Code', ...input })
+  if (!prepared.ok) throw new Error(prepared.reason)
+  if (input.kind === 'move' && input.destination) {
+    fs.mkdirSync(path.dirname(at(input.destination)), { recursive: true })
+    fs.renameSync(at(relative), at(input.destination))
+  } else if (content === null) fs.rmSync(at(relative))
+  else write(relative, content)
+  await service.recorder.settleWrite(input.taskId ?? taskId, prepared.changeId)
+  return prepared.changeId
+}
+
+async function filesOf(service: Service, id = taskId): Promise<ReadonlyArray<TaskRollbackFileItem>> {
+  return unwrap(await service.domain.getTaskSnapshot({ taskId: id })).files
+}
+
+async function fileOf(service: Service, relative: string, id = taskId): Promise<TaskRollbackFileItem> {
+  const file = (await filesOf(service, id)).find(({ relativeLocation }) => relativeLocation === relative)
+  if (!file) throw new Error(`no change for ${relative}`)
+  return file
+}
+
+async function rollBack(service: Service, options: Partial<TaskRollbackExecuteInput> = {}) {
+  const input = { taskId, scope: 'whole-task' as const, ...options }
+  const preview = unwrap(await service.domain.previewRollback(input))
+  return unwrap(await service.domain.executeRollback({ ...input, previewId: preview.previewId, confirmRecycleBinDelete: true, confirmCascadeLaterAiEdits: true }))
+}
+
+beforeEach(() => {
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-')))
+  folder = path.join(base, '经营数据')
+  bin = path.join(base, 'bin')
+  fs.mkdirSync(folder)
+  fs.mkdirSync(bin)
+  lease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+  clock = Date.parse('2026-12-26T00:00:00Z')
+})
+
+afterEach(() => {
+  fs.rmSync(base, { recursive: true, force: true })
+})
+
+describe('keeping the original before a write', () => {
+  it('has a verified copy on disk before it allows the write', async () => {
+    write('汇总.csv', '旧')
+    const service = create()
+    await begin(service)
+    const prepared = await service.recorder.prepareWrite({ taskId, path: at('汇总.csv'), kind: 'write', providerId: 'claude', providerName: 'Claude Code' })
+    expect(prepared).toMatchObject({ ok: true, hasCopy: true, relativeLocation: '汇总.csv' })
+    const copies = path.join(base, 'data/task-rollback/xm-7', taskId, 'files')
+    expect(fs.readdirSync(copies).map((name) => fs.readFileSync(path.join(copies, name), 'utf8'))).toEqual(['旧'])
+  })
+
+  it('refuses files outside the folder, however the path is spelled', async () => {
+    fs.writeFileSync(path.join(base, 'secret.txt'), 'x')
+    const service = create()
+    await begin(service)
+    for (const target of ['../secret.txt', path.join(base, 'secret.txt'), 'a/../../secret.txt', '..', '.', folder]) {
+      expect(await service.recorder.prepareWrite({ taskId, path: target, kind: 'write', providerId: 'claude', providerName: 'Claude Code' })).toMatchObject({ ok: false, reason: 'outside-folder' })
+    }
+    expect(await service.recorder.prepareWrite({ taskId, path: 'a.txt\0b', kind: 'write', providerId: 'claude', providerName: 'Claude Code' })).toMatchObject({ ok: false, reason: 'unsafe-path' })
+  })
+
+  it('refuses to go through a link inside the folder', async () => {
+    const outside = path.join(base, 'outside')
+    fs.mkdirSync(outside)
+    fs.writeFileSync(path.join(outside, 'a.txt'), 'x')
+    fs.symlinkSync(outside, at('link'), process.platform === 'win32' ? 'junction' : 'dir')
+    const service = create()
+    await begin(service)
+    expect(await service.recorder.prepareWrite({ taskId, path: 'link/a.txt', kind: 'write', providerId: 'claude', providerName: 'Claude Code' })).toMatchObject({ ok: false, reason: 'unsafe-path' })
+    expect(await service.recorder.prepareWrite({ taskId, path: 'link/new.txt', kind: 'write', providerId: 'claude', providerName: 'Claude Code' })).toMatchObject({ ok: false, reason: 'unsafe-path' })
+  })
+
+  it('refuses a file with a second hard link, because the other name would change too', async () => {
+    write('a.txt', 'x')
+    fs.linkSync(at('a.txt'), path.join(base, 'other.txt'))
+    const service = create()
+    await begin(service)
+    expect(await service.recorder.prepareWrite({ taskId, path: 'a.txt', kind: 'write', providerId: 'claude', providerName: 'Claude Code' })).toMatchObject({ ok: false, reason: 'not-a-file' })
+  })
+
+  it('asks before touching a file that is too large to keep, and says it cannot be undone', async () => {
+    write('视频.mov', '0123456789')
+    const service = create({ limits: { maxSingleFileBytes: 5, maxTotalBackupBytes: 100, retentionDays: 30 } })
+    await begin(service)
+    const input = { taskId, path: '视频.mov', kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'too-large', sizeBytes: 10 })
+    expect(await filesOf(service)).toEqual([])
+    await change(service, '视频.mov', '01234', { customerAcceptedNoCopy: true })
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await fileOf(service, '视频.mov')).toMatchObject({ canRollback: false, cannotRollbackCode: 'oversized-without-backup', oversizedBackupSkipped: true })
+  })
+
+  it('drops the oldest finished copies first and never those of a running task', async () => {
+    const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 10, retentionDays: 30 } })
+    write('a.txt', '123456')
+    write('b.txt', '123456')
+    await begin(service)
+    await change(service, 'a.txt', 'new')
+    const next = { taskId: 'team-2', path: 'b.txt', kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    await begin(service, 'team-2')
+    expect(await service.recorder.prepareWrite(next)).toMatchObject({ ok: false, reason: 'copy-failed', customerMessage: expect.stringContaining('5 GB') })
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await service.recorder.prepareWrite(next)).toMatchObject({ ok: true })
+    expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'backup-missing-or-expired' })
+  })
+
+  it('makes room for an undo without clearing the originals it is about to put back', async () => {
+    const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 22, retentionDays: 30 } })
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) write(name, '123456')
+    await begin(service)
+    await change(service, 'a.txt', 'new-a')
+    await change(service, 'b.txt', 'new-b')
+    await service.recorder.finishTask(taskId, 'completed')
+    await begin(service, 'team-2')
+    await change(service, 'c.txt', 'new-c', { taskId: 'team-2' })
+    await service.recorder.finishTask('team-2', 'completed')
+    // 要撤销的最旧，地方从别的任务那里腾。
+    expect(await rollBack(service)).toMatchObject({ outcome: 'all-succeeded' })
+    expect([read('a.txt'), read('b.txt'), read('c.txt')]).toEqual(['123456', '123456', 'new-c'])
+    expect(await fileOf(service, 'c.txt', 'team-2')).toMatchObject({ canRollback: false, cannotRollbackCode: 'backup-missing-or-expired' })
+  })
+
+  it('keeps the present file as the new original when the first copy was cleared to make room', async () => {
+    const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 11, retentionDays: 30 } })
+    write('a.txt', '最初')
+    write('b.txt', '123456')
+    await begin(service)
+    await change(service, 'a.txt', 'first')
+    await service.recorder.finishTask(taskId, 'completed')
+    await begin(service, 'team-2')
+    await change(service, 'b.txt', '1', { taskId: 'team-2' })
+    await service.recorder.finishTask('team-2', 'completed')
+    expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'backup-missing-or-expired' })
+    expect(await service.recorder.resumeTask(taskId)).toBe(true)
+    await change(service, 'a.txt', 'second')
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: true })
+    expect(await rollBack(service)).toMatchObject({ outcome: 'all-succeeded' })
+    expect(read('a.txt')).toBe('first')
+  })
+
+  it('refuses to undo or restore while a stopped tool may still be writing', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', '新')
+    service.recorder.setMayStillWrite(taskId, true)
+    await service.recorder.finishTask(taskId, 'interrupted')
+    expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'task-still-running' })
+    expect(await service.domain.previewRollback({ taskId, scope: 'whole-task' })).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+    service.recorder.setMayStillWrite(taskId, false)
+    const { record } = await rollBack(service)
+    expect(read('a.txt')).toBe('原文')
+    service.recorder.setMayStillWrite(taskId, true)
+    expect(await service.domain.undoRollback({ taskId, rollbackRecordId: record.rollbackRecordId })).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+  })
+
+  it('still asks next time when the customer said yes but nothing was written', async () => {
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI 写的')
+    write('a.txt', '客户改的')
+    const input = { taskId, path: 'a.txt', kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    const refused = await service.recorder.prepareWrite(input)
+    if (refused.ok || !refused.currentVersion) throw new Error('should ask')
+    const accepted = await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: refused.currentVersion })
+    if (!accepted.ok) throw new Error('not allowed')
+    expect(await service.recorder.settleWrite(taskId, accepted.changeId)).toBe(false)
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'edited-since' })
+    // 真写成了的，照常记成 AI 的那一版。
+    const again = await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: refused.currentVersion })
+    if (!again.ok) throw new Error('not allowed')
+    write('a.txt', 'AI 又写的')
+    expect(await service.recorder.settleWrite(taskId, again.changeId)).toBe(true)
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: true })
+  })
+
+  it('stops before touching anything when an undo cannot keep the current files, and works once there is room', async () => {
+    const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 24, retentionDays: 30 } })
+    for (const name of ['a.txt', 'b.txt', 'c.txt', 'd.txt']) write(name, '123456')
+    await begin(service)
+    await change(service, 'a.txt', 'new-a')
+    await change(service, 'b.txt', 'new-b')
+    await service.recorder.finishTask(taskId, 'completed')
+    await begin(service, 'team-2')
+    await change(service, 'c.txt', 'new-c', { taskId: 'team-2' })
+    await service.recorder.finishTask('team-2', 'completed')
+    await begin(service, 'team-3')
+    await change(service, 'd.txt', '1', { taskId: 'team-3' })
+    const copies = path.join(base, 'data/task-rollback/xm-7', taskId, 'files')
+    const before = fs.readdirSync(copies)
+    const input = { taskId, scope: 'whole-task' as const, confirmRecycleBinDelete: true }
+    // 要另存 22 个字节，把做完的那个任务清了也不够：那就别白白清掉它。
+    write('a.txt', 'new-a-much-longer')
+    const preview = unwrap(await service.domain.previewRollback(input))
+    const execute = () => service.domain.executeRollback({ ...input, previewId: preview.previewId, customerFileChoices: preview.rollbackableFiles.map(({ fileChangeId }) => ({ fileChangeId, decision: 'overwrite' as const })) })
+    expect(await execute()).toMatchObject({ ok: false, error: { retryable: true, customerMessage: '保存原文件的空间不足，文件没有改动。请等其他任务完成后重试。' } })
+    expect([read('a.txt'), read('b.txt')]).toEqual(['new-a-much-longer', 'new-b'])
+    expect(fs.readdirSync(copies)).toEqual(before)
+    expect(await fileOf(service, 'c.txt', 'team-2')).toMatchObject({ canRollback: true })
+    await service.recorder.finishTask('team-3', 'completed')
+    expect(await execute()).toMatchObject({ ok: false, error: { customerMessage: '保存原文件的空间不足，文件没有改动。请一次少选几个文件。' } })
+    write('a.txt', 'new-a')
+    const again = unwrap(await service.domain.previewRollback(input))
+    expect(unwrap(await service.domain.executeRollback({ ...input, previewId: again.previewId })).outcome).toBe('all-succeeded')
+    expect([read('a.txt'), read('b.txt')]).toEqual(['123456', '123456'])
+  })
+
+  it('asks before it writes over what somebody changed since the last checked write', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI 第一次')
+    const input = { taskId, path: at('a.txt'), kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    write('a.txt', '客户改过')
+    const asked = await service.recorder.prepareWrite(input)
+    expect(asked).toMatchObject({ ok: false, reason: 'edited-since', currentVersion: expect.any(String) })
+    if (asked.ok) throw new Error('not asked')
+    // 点头以后又改了一次，那次点头不算。
+    write('a.txt', '客户又改了一次')
+    expect(await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: asked.currentVersion })).toMatchObject({ ok: false, reason: 'edited-since' })
+    write('a.txt', '客户改过')
+    const allowed = await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: asked.currentVersion })
+    if (!allowed.ok) throw new Error('not allowed')
+    write('a.txt', 'AI 第二次')
+    await service.recorder.settleWrite(taskId, allowed.changeId)
+    // 自己刚写的、改回原样的、已经删掉的，都没有东西会丢，不问。
+    for (const content of ['AI 第二次', '原文', null]) {
+      if (content === null) fs.rmSync(at('a.txt'))
+      else write('a.txt', content)
+      const again = await service.recorder.prepareWrite(input)
+      expect(again).toMatchObject({ ok: true })
+      write('a.txt', 'AI 又写')
+      if (again.ok) await service.recorder.settleWrite(taskId, again.changeId)
+    }
+  })
+
+  it('notices an edit that kept both the size and the time of the file', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    const input = { taskId, path: at('a.txt'), kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    // 整秒的时间两次写出来一定相同，不会因为小数位对不上而显得改过。
+    const savedAt = new Date('2026-12-27T00:00:00Z')
+    const first = await service.recorder.prepareWrite(input)
+    if (!first.ok) throw new Error('not allowed')
+    write('a.txt', 'AI 第一次')
+    fs.utimesSync(at('a.txt'), savedAt, savedAt)
+    await service.recorder.settleWrite(taskId, first.changeId)
+    const { size, mtimeMs } = fs.statSync(at('a.txt'))
+    write('a.txt', '客户改过')
+    fs.utimesSync(at('a.txt'), savedAt, savedAt)
+    expect(fs.statSync(at('a.txt'))).toMatchObject({ size, mtimeMs })
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'edited-since' })
+  })
+
+  it('asks again when a file that was already edited changes once more after the list was shown', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI 写的')
+    await service.recorder.finishTask(taskId, 'completed')
+    write('a.txt', '客户改过')
+    const preview = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    write('a.txt', '客户又改了一次')
+    const choices = [{ fileChangeId: preview.rollbackableFiles[0].fileChangeId, decision: 'overwrite' as const }]
+    expect(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: preview.previewId, customerFileChoices: choices })).toMatchObject({ ok: false, error: { code: 'PREVIEW_INVALID_OR_EXPIRED' } })
+    expect(read('a.txt')).toBe('客户又改了一次')
+  })
+
+  it('leaves a file alone while another task is still working on it', async () => {
+    write('a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', '第一个任务')
+    await service.recorder.finishTask(taskId, 'completed')
+    const undone = await rollBack(service)
+    await begin(service, 'team-2')
+    await change(service, 'a.txt', '第二个任务', { taskId: 'team-2' })
+    expect(await service.domain.undoRollback({ taskId, rollbackRecordId: undone.record.rollbackRecordId })).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+    await service.recorder.finishTask('team-2', 'completed')
+    await begin(service, 'team-3')
+    await change(service, 'a.txt', '第三个任务', { taskId: 'team-3' })
+    expect(await fileOf(service, 'a.txt', 'team-2')).toMatchObject({ canRollback: false, cannotRollbackCode: 'task-still-running' })
+    expect(await service.domain.previewRollback({ taskId: 'team-2', scope: 'whole-task' })).toMatchObject({ ok: false })
+    expect(read('a.txt')).toBe('第三个任务')
+    await service.recorder.finishTask('team-3', 'completed')
+    expect(await fileOf(service, 'a.txt', 'team-2')).toMatchObject({ canRollback: true })
+  })
+
+  it('keeps the rest of the record after a command deletes a file the task had created', async () => {
+    write('keep.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'keep.txt', '改过')
+    await change(service, 'temp.txt', '临时')
+    const run = await service.recorder.beginCommand(taskId)
+    fs.rmSync(at('temp.txt'))
+    expect(await service.recorder.finishCommand(run)).toMatchObject({ complete: true, changed: [{ relative: 'temp.txt' }] })
+    await service.recorder.finishTask(taskId, 'completed')
+    const reopened = create()
+    expect((await filesOf(reopened)).map(({ relativeLocation }) => relativeLocation)).toEqual(['keep.txt'])
+  })
+
+  it('forgets writes that never happened', async () => {
+    write('a.txt', 'x')
+    const service = create()
+    await begin(service)
+    for (const target of ['a.txt', 'new.txt']) {
+      const prepared = await service.recorder.prepareWrite({ taskId, path: target, kind: 'write', providerId: 'claude', providerName: 'Claude Code' })
+      if (prepared.ok) await service.recorder.settleWrite(taskId, prepared.changeId)
+    }
+    expect(await filesOf(service)).toEqual([])
+    expect(fs.readdirSync(path.join(base, 'data/task-rollback/xm-7', taskId, 'files'))).toEqual([])
+  })
+
+  it('stops allowing writes once the task stopped or the account changed', async () => {
+    const service = create()
+    await begin(service)
+    const input = { taskId, path: 'a.txt', kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'task-unavailable' })
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    await service.recorder.finishTask(taskId, 'interrupted')
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'task-unavailable' })
+  })
+})
+
+describe('rolling back', () => {
+  it('returns every kind of change to where it was, and can bring all of it back', async () => {
+    write('modified.txt', 'before')
+    write('deleted.txt', 'gone')
+    write('old/moved.txt', 'same')
+    write('both.txt', 'one')
+    const service = create()
+    await begin(service)
+    await change(service, 'modified.txt', 'after')
+    await change(service, 'modified.txt', 'after twice')
+    await change(service, 'deleted.txt', null)
+    await change(service, 'new/created.txt', 'fresh')
+    await change(service, 'old/moved.txt', '', { kind: 'move', destination: 'new/moved.txt' })
+    await change(service, 'both.txt', '', { kind: 'move', destination: 'both-2.txt' })
+    await change(service, 'both-2.txt', 'two')
+    await service.recorder.finishTask(taskId, 'completed')
+    expect((await filesOf(service)).map(({ operation, relativeLocation }) => [operation, relativeLocation])).toEqual([
+      ['modified', 'modified.txt'], ['deleted', 'deleted.txt'], ['created', 'new/created.txt'], ['moved', 'new/moved.txt'], ['moved', 'both-2.txt'],
+    ])
+
+    const result = await rollBack(service)
+    expect(result).toMatchObject({ outcome: 'all-succeeded', customerNotice: '已撤销 5 项修改' })
+    expect(['modified.txt', 'deleted.txt', 'new/created.txt', 'old/moved.txt', 'new/moved.txt', 'both.txt', 'both-2.txt'].map(read)).toEqual(['before', 'gone', null, 'same', null, 'one', null])
+    expect(fs.readdirSync(bin)).toHaveLength(2)
+
+    const undone = unwrap(await service.domain.undoRollback({ taskId, rollbackRecordId: result.record.rollbackRecordId }))
+    expect(undone).toMatchObject({ executed: true, outcome: 'all-succeeded', undoneRecord: { undone: true } })
+    expect(['modified.txt', 'deleted.txt', 'new/created.txt', 'old/moved.txt', 'new/moved.txt', 'both.txt', 'both-2.txt'].map(read)).toEqual(['after twice', null, 'fresh', null, 'same', null, 'two'])
+    expect((await filesOf(service)).every(({ canRollback }) => canRollback)).toBe(true)
+  })
+
+  it('leaves no temporary files and keeps the original modified time', async () => {
+    write('a.txt', 'before')
+    fs.utimesSync(at('a.txt'), 1_700_000_000, 1_700_000_000)
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    expect(fs.readdirSync(folder)).toEqual(['a.txt'])
+    expect(Math.round(fs.statSync(at('a.txt')).mtimeMs / 1000)).toBe(1_700_000_000)
+  })
+
+  it('asks about files the customer edited later and keeps their version either way', async () => {
+    write('a.txt', 'before')
+    write('b.txt', 'before')
+    const service = create()
+    await begin(service)
+    const first = await change(service, 'a.txt', 'after')
+    const second = await change(service, 'b.txt', 'after')
+    await service.recorder.finishTask(taskId, 'completed')
+    write('a.txt', 'customer wrote this')
+    write('b.txt', 'customer wrote that')
+    const preview = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    expect(preview.customerModifiedFiles.map(({ customerModifiedNotice }) => customerModifiedNotice)).toEqual(['完成后您修改过此文件', '完成后您修改过此文件'])
+    const input = { taskId, scope: 'whole-task' as const, previewId: preview.previewId }
+    expect(await service.domain.executeRollback(input)).toMatchObject({ ok: false, error: { code: 'CUSTOMER_FILE_CHOICE_REQUIRED' } })
+    expect(read('a.txt')).toBe('customer wrote this')
+    const result = unwrap(await service.domain.executeRollback({ ...input, customerFileChoices: [{ fileChangeId: first, decision: 'overwrite' }, { fileChangeId: second, decision: 'skip' }] }))
+    expect([read('a.txt'), read('b.txt')]).toEqual(['before', 'customer wrote that'])
+    unwrap(await service.domain.undoRollback({ taskId, rollbackRecordId: result.record.rollbackRecordId }))
+    expect(read('a.txt')).toBe('customer wrote this')
+  })
+
+  it('does not overwrite a file that changed after the customer confirmed', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    await service.recorder.finishTask(taskId, 'completed')
+    const preview = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    write('a.txt', 'saved in the meantime')
+    expect(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: preview.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_INVALID_OR_EXPIRED' } })
+    expect(read('a.txt')).toBe('saved in the meantime')
+  })
+
+  it('uses a confirmation once, only for its own scope, and not after it expired', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    const changeId = await change(service, 'a.txt', 'after')
+    await service.recorder.finishTask(taskId, 'completed')
+    const expired = { ok: false, error: { code: 'PREVIEW_INVALID_OR_EXPIRED' } }
+    const preview = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    expect(await service.domain.executeRollback({ taskId, scope: 'single-file', fileChangeId: changeId, previewId: preview.previewId })).toMatchObject(expired)
+    clock += 6 * 60_000
+    expect(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: preview.previewId })).toMatchObject(expired)
+    const second = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    unwrap(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: second.previewId }))
+    expect(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: second.previewId })).toMatchObject(expired)
+  })
+
+  it('asks before putting created files into the recycle bin', async () => {
+    const service = create()
+    await begin(service)
+    await change(service, 'new.txt', 'x')
+    await service.recorder.finishTask(taskId, 'completed')
+    const preview = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    expect(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: preview.previewId })).toMatchObject({ ok: false, error: { code: 'RECYCLE_BIN_CONFIRMATION_REQUIRED' } })
+    expect(read('new.txt')).toBe('x')
+  })
+
+  it('reports one busy file, finishes the rest, and lets that one be tried again', async () => {
+    write('a.txt', 'before')
+    let busy = true
+    const service = create({
+      trashItem: async (filePath) => {
+        if (busy) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+        await trashItem(filePath)
+      },
+    })
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    const created = await change(service, '报表.xlsx', 'x')
+    await service.recorder.finishTask(taskId, 'completed')
+    const first = await rollBack(service)
+    expect(first).toMatchObject({ outcome: 'partial-succeeded', failedFiles: [{ fileChangeId: created, reasonCode: 'file-in-use', reasonMessage: '文件正被其他软件使用，请关闭后重试。', retryable: true }] })
+    expect([read('a.txt'), read('报表.xlsx')]).toEqual(['before', 'x'])
+    busy = false
+    const second = await rollBack(service, { scope: 'retry-failed', rollbackRecordId: first.record.rollbackRecordId })
+    expect(second.restoredFileChangeIds).toEqual([created])
+    expect(second.snapshot.rollbackHistory[0]).toMatchObject({ failedFiles: [], canRetryFailedFiles: false })
+    unwrap(await service.domain.undoRollback({ taskId, rollbackRecordId: second.record.rollbackRecordId }))
+    expect(read('报表.xlsx')).toBe('x')
+  })
+
+  it('can still restore everything when a moved and edited file was only half rolled back', async () => {
+    write('a.txt', 'before')
+    let busy = true
+    const service = create({
+      trashItem: async (filePath) => {
+        if (busy) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+        await trashItem(filePath)
+      },
+    })
+    await begin(service)
+    await change(service, 'a.txt', 'edited')
+    await change(service, 'a.txt', '', { kind: 'move', destination: 'b.txt' })
+    await service.recorder.finishTask(taskId, 'completed')
+    const first = await rollBack(service)
+    expect([read('a.txt'), read('b.txt')]).toEqual(['before', 'edited'])
+    expect(first.snapshot.files[0]).toMatchObject({ canRollback: true, modifiedByCustomerAfterTask: false })
+    busy = false
+    const second = await rollBack(service, { scope: 'retry-failed', rollbackRecordId: first.record.rollbackRecordId })
+    expect([read('a.txt'), read('b.txt')]).toEqual(['before', null])
+    unwrap(await service.domain.undoRollback({ taskId, rollbackRecordId: second.record.rollbackRecordId }))
+    expect([read('a.txt'), read('b.txt')]).toEqual([null, 'edited'])
+  })
+
+  it('warns that later work on the same file goes too, and can bring both back', async () => {
+    write('a.txt', 'one')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'two')
+    await service.recorder.finishTask(taskId, 'completed')
+    await begin(service, 'team-2')
+    await change(service, 'a.txt', 'three', { taskId: 'team-2', providerId: 'codex', providerName: 'Codex' })
+    await service.recorder.finishTask('team-2', 'completed')
+    expect(await fileOf(service, 'a.txt')).toMatchObject({ modifiedByCustomerAfterTask: false, subsequentAiEdits: [{ laterTaskId: 'team-2', providerId: 'codex' }] })
+    const preview = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    expect(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: preview.previewId })).toMatchObject({ ok: false, error: { code: 'CASCADE_CONFIRMATION_REQUIRED' } })
+    const result = await rollBack(service)
+    expect(read('a.txt')).toBe('one')
+    expect(await fileOf(service, 'a.txt', 'team-2')).toMatchObject({ canRollback: false, modifiedByCustomerAfterTask: false })
+    unwrap(await service.domain.undoRollback({ taskId, rollbackRecordId: result.record.rollbackRecordId }))
+    expect(read('a.txt')).toBe('three')
+    expect(await fileOf(service, 'a.txt', 'team-2')).toMatchObject({ canRollback: true })
+  })
+
+  it('asks before undoing over a file the customer edited after the rollback, and never destroys it', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    const changeId = await change(service, 'a.txt', 'after')
+    await service.recorder.finishTask(taskId, 'completed')
+    const { record } = await rollBack(service)
+    write('a.txt', 'customer again')
+    const undo = { taskId, rollbackRecordId: record.rollbackRecordId }
+    expect(unwrap(await service.domain.undoRollback(undo))).toMatchObject({ executed: false, requiresCustomerChoice: true })
+    expect(read('a.txt')).toBe('customer again')
+    unwrap(await service.domain.undoRollback({ ...undo, customerFileChoices: [{ fileChangeId: changeId, decision: 'overwrite' }] }))
+    expect(read('a.txt')).toBe('after')
+    expect(fs.readdirSync(bin).map((name) => fs.readFileSync(path.join(bin, name), 'utf8'))).toEqual(['customer again'])
+  })
+
+  it('refuses while the task is still running', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    expect(await service.domain.previewRollback({ taskId, scope: 'whole-task' })).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+    expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'task-still-running' })
+  })
+
+  it('does not follow a folder that was replaced by a link after the task', async () => {
+    write('sub/a.txt', 'before')
+    const service = create()
+    await begin(service)
+    await change(service, 'sub/a.txt', 'after')
+    await service.recorder.finishTask(taskId, 'completed')
+    const outside = path.join(base, 'outside')
+    fs.mkdirSync(outside)
+    fs.writeFileSync(path.join(outside, 'a.txt'), 'untouched')
+    fs.rmSync(at('sub'), { recursive: true })
+    fs.symlinkSync(outside, at('sub'), process.platform === 'win32' ? 'junction' : 'dir')
+    const changeId = (await filesOf(service))[0].fileChangeId
+    const result = await rollBack(service, { customerFileChoices: [{ fileChangeId: changeId, decision: 'overwrite' }] })
+    expect(result.outcome).toBe('all-failed')
+    expect(fs.readFileSync(path.join(outside, 'a.txt'), 'utf8')).toBe('untouched')
+  })
+})
+
+describe('commands', () => {
+  it('lists what a command changed as impossible to undo', async () => {
+    write('a.txt', 'x')
+    const service = create()
+    await begin(service)
+    const run = await service.recorder.beginCommand(taskId)
+    write('out/result.txt', 'made by a command')
+    fs.rmSync(at('a.txt'))
+    expect(await service.recorder.finishCommand(run)).toMatchObject({ complete: true, changed: [{ relative: 'out/result.txt', operation: 'created' }, { relative: 'a.txt', operation: 'deleted' }] })
+    await service.recorder.finishTask(taskId, 'completed')
+    const snapshot = unwrap(await service.domain.getTaskSnapshot({ taskId }))
+    expect(snapshot.commandSummary).toEqual({ ranCommands: true, commandCount: 1, untrackedDiffCount: 2, notice: '这几处由命令改动，退不回来' })
+    expect(snapshot.files.every(({ canRollback, cannotRollbackCode }) => !canRollback && cannotRollbackCode === 'ran-by-command')).toBe(true)
+  })
+
+  it('still undoes a file whose original was kept before a command changed it again', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    const run = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'formatted by a command')
+    await service.recorder.finishCommand(run)
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await filesOf(service)).toMatchObject([{ canRollback: true, modifiedByCustomerAfterTask: false }])
+    await rollBack(service)
+    expect(read('a.txt')).toBe('before')
+  })
+
+  it('says it did not check when there are too many files, instead of guessing', async () => {
+    for (let index = 0; index < 6; index += 1) write(`${index}.txt`, 'x')
+    const service = create({ scanLimits: { maxEntries: 5, maxDurationMs: 60_000 } })
+    await begin(service)
+    const run = await service.recorder.beginCommand(taskId)
+    write('new.txt', 'x')
+    expect(await service.recorder.finishCommand(run)).toEqual({ complete: false, changed: [], contested: [] })
+    expect(unwrap(await service.domain.getTaskSnapshot({ taskId })).commandSummary.notice).toBe('文件太多，没有逐个核对')
+  })
+
+  it('reports a file that changed while another write to it was still open', async () => {
+    write('b.txt', '原文')
+    const service = create()
+    await begin(service)
+    await begin(service, 'team-2')
+    await service.recorder.prepareWrite({ taskId: 'team-2', path: 'b.txt', kind: 'write', providerId: 'claude', providerName: 'Claude Code' })
+    const run = await service.recorder.beginCommand(taskId)
+    write('b.txt', '命令写的内容')
+    expect(await service.recorder.finishCommand(run)).toEqual({ complete: true, changed: [], contested: ['b.txt'] })
+  })
+
+  it('recognises the same file when two tasks were given a folder and its parent', async () => {
+    write('sub/a.txt', '原文')
+    const service = create()
+    await begin(service)
+    await change(service, 'sub/a.txt', '上级写的')
+    await service.recorder.finishTask(taskId, 'completed')
+    await service.recorder.beginTask({ taskId: 'team-2', projectId: 'sub', conversationId: 'other', title: '下级', folder: at('sub'), providerId: 'grok', providerName: 'grok' })
+    const prepared = await service.recorder.prepareWrite({ taskId: 'team-2', path: 'a.txt', kind: 'write', providerId: 'grok', providerName: 'grok' })
+    if (!prepared.ok) throw new Error(prepared.reason)
+    write('sub/a.txt', '下级后来写的')
+    await service.recorder.settleWrite('team-2', prepared.changeId)
+    expect(await fileOf(service, 'sub/a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'task-still-running' })
+    await service.recorder.finishTask('team-2', 'completed')
+    expect(await fileOf(service, 'sub/a.txt')).toMatchObject({ canRollback: true, modifiedByCustomerAfterTask: false, subsequentAiEdits: [{ laterTaskId: 'team-2' }] })
+  })
+
+  it('does not walk through links or blame a command for another write', async () => {
+    fs.mkdirSync(path.join(base, 'outside'))
+    fs.symlinkSync(path.join(base, 'outside'), at('link'), process.platform === 'win32' ? 'junction' : 'dir')
+    const service = create()
+    await begin(service)
+    await begin(service, 'team-2')
+    const run = await service.recorder.beginCommand(taskId)
+    await change(service, 'b.txt', 'x', { taskId: 'team-2' })
+    fs.writeFileSync(path.join(base, 'outside/c.txt'), 'x')
+    expect(await service.recorder.finishCommand(run)).toEqual({ complete: true, changed: [], contested: [] })
+  })
+})
+
+describe('after a restart or an account switch', () => {
+  it('reports an unfinished task as interrupted and still undoes it', async () => {
+    write('a.txt', 'before')
+    write('b.txt', 'before')
+    const first = create()
+    await begin(first)
+    await change(first, 'a.txt', 'after')
+    await first.recorder.prepareWrite({ taskId, path: 'b.txt', kind: 'write', providerId: 'claude', providerName: 'Claude Code' })
+    await first.recorder.prepareWrite({ taskId, path: 'never.txt', kind: 'write', providerId: 'claude', providerName: 'Claude Code' })
+    write('b.txt', 'half writ')
+
+    const service = create()
+    const snapshot = unwrap(await service.domain.getTaskSnapshot({ taskId }))
+    expect(snapshot).toMatchObject({ taskStatus: 'interrupted', interruptionProgress: { interruptionReason: 'app-crash-or-power-loss' } })
+    expect(snapshot.files).toMatchObject([{ relativeLocation: 'a.txt', modifiedByCustomerAfterTask: false }, { relativeLocation: 'b.txt', modifiedByCustomerAfterTask: true, customerModifiedNotice: '软件曾意外关闭，无法确认此文件是否改完' }])
+    await rollBack(service, { customerFileChoices: [{ fileChangeId: snapshot.files[1].fileChangeId, decision: 'overwrite' }] })
+    expect([read('a.txt'), read('b.txt')]).toEqual(['before', 'before'])
+  })
+
+  it('keeps rollback history, so an undo works after reopening', async () => {
+    write('a.txt', 'before')
+    const first = create()
+    await begin(first)
+    await change(first, 'a.txt', 'after')
+    await first.recorder.finishTask(taskId, 'completed')
+    const { record } = await rollBack(first)
+    const service = create()
+    unwrap(await service.domain.undoRollback({ taskId, rollbackRecordId: record.rollbackRecordId }))
+    expect(read('a.txt')).toBe('after')
+  })
+
+  it('shows each account only its own tasks and forgets confirmations of the other', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    const events: TaskRollbackDomainEvent[] = []
+    service.domain.subscribe((event) => events.push(event))
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    await service.recorder.finishTask(taskId, 'completed')
+    const preview = unwrap(await service.domain.previewRollback({ taskId, scope: 'whole-task' }))
+    lease = { siteId: 'api', userId: 7, sessionRevision: 2 }
+    service.recorder.handleAccountChange()
+    expect(events.at(-1)).toEqual({ type: 'account-scope-reset', sessionRevision: 2, lease })
+    expect(await service.domain.getTaskSnapshot({ taskId })).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
+    expect(unwrap(await service.domain.listTasks()).items).toEqual([])
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    expect(await service.domain.executeRollback({ taskId, scope: 'whole-task', previewId: preview.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_INVALID_OR_EXPIRED' } })
+    lease = null
+    expect(await service.domain.listTasks()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+  })
+
+  it('finishes the record of whoever started it after the login ran out, but allows nothing new', async () => {
+    const service = create()
+    const events: TaskRollbackDomainEvent[] = []
+    await begin(service)
+    const prepared = await service.recorder.prepareWrite({ taskId, path: at('a.txt'), kind: 'write', providerId: 'claude', providerName: 'Claude Code' })
+    if (!prepared.ok) throw new Error('not prepared')
+    write('a.txt', '新')
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    service.domain.subscribe((event) => events.push(event))
+    expect(await service.recorder.prepareWrite({ taskId, path: at('b.txt'), kind: 'write', providerId: 'claude', providerName: 'Claude Code' })).toMatchObject({ ok: false })
+    await expect(service.recorder.beginCommand(taskId)).rejects.toThrow()
+    expect(await service.recorder.settleWrite(taskId, prepared.changeId)).toBe(true)
+    await service.recorder.finishTask(taskId, 'interrupted')
+    expect(events).toEqual([])
+    lease = null
+    await service.recorder.updateProgress(taskId, 1)
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    expect(unwrap(await service.domain.getTaskSnapshot({ taskId }))).toMatchObject({ interruptionProgress: { interrupted: true, completedSteps: 1 }, files: [{ relativeLocation: 'a.txt' }] })
+    await rollBack(service)
+    expect(fs.existsSync(at('a.txt'))).toBe(false)
+  })
+
+  it('ignores a damaged record without deleting it or losing the others', async () => {
+    const first = create()
+    await begin(first)
+    await begin(first, 'team-2')
+    const damaged = path.join(base, 'data/task-rollback/xm-7', taskId, 'task.json')
+    fs.writeFileSync(damaged, '{"schemaVersion":1,"taskId":"team-1","changes":"no"}')
+    expect(unwrap(await create().domain.listTasks()).items.map((item) => item.taskId)).toEqual(['team-2'])
+    expect(fs.existsSync(damaged)).toBe(true)
+  })
+
+  it('does not trust a path or copy name that was edited in the saved record', async () => {
+    fs.writeFileSync(path.join(base, 'victim.txt'), 'untouched')
+    write('a.txt', 'before')
+    const first = create()
+    await begin(first)
+    await change(first, 'a.txt', 'after')
+    await first.recorder.finishTask(taskId, 'completed')
+    const file = path.join(base, 'data/task-rollback/xm-7', taskId, 'task.json')
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+    fs.writeFileSync(file, JSON.stringify({ ...saved, changes: [{ ...saved.changes[0], originalPath: '../victim.txt', currentPath: '../victim.txt' }] }))
+    const service = create()
+    const changeId = (await filesOf(service))[0].fileChangeId
+    expect((await rollBack(service, { customerFileChoices: [{ fileChangeId: changeId, decision: 'overwrite' }] })).outcome).toBe('all-failed')
+    expect(fs.readFileSync(path.join(base, 'victim.txt'), 'utf8')).toBe('untouched')
+    fs.writeFileSync(file, JSON.stringify({ ...saved, changes: [{ ...saved.changes[0], copy: { ...saved.changes[0].copy, copyId: '../../../../victim.txt' } }] }))
+    expect(await create().domain.getTaskSnapshot({ taskId })).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
+  })
+
+  it('removes records after thirty days but not those of a running task', async () => {
+    const service = create({ now: () => new Date(Date.now() + 31 * 24 * 60 * 60 * 1000) })
+    await begin(service)
+    await begin(service, 'team-2')
+    await service.recorder.finishTask('team-2', 'completed')
+    await service.recorder.prune()
+    expect(unwrap(await service.domain.listTasks()).items.map((item) => item.taskId)).toEqual([taskId])
+  })
+
+  it('never sends a full path to the page', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    const events: TaskRollbackDomainEvent[] = []
+    service.domain.subscribe((event) => events.push(event))
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    await service.recorder.finishTask(taskId, 'completed')
+    const result = await rollBack(service)
+    expect(JSON.stringify([events, result, await service.domain.listTasks()])).not.toContain(path.basename(base))
+  })
+})
+
+describe('checks by another AI', () => {
+  function createRunner(started: string[], fail = false): TaskReviewRunner {
+    return {
+      listReviewers: async () => [{ providerId: 'codex', displayName: 'Codex', billingSourceKind: 'xingmang-account', available: true, unavailableReason: null }],
+      start: async ({ reviewId }) => {
+        if (fail) throw new Error('offline')
+        started.push(reviewId)
+      },
+      stop: async () => undefined,
+    }
+  }
+
+  it('starts one check per confirmation and ignores a verdict that arrives after a stop', async () => {
+    const started: string[] = []
+    const service = create({ reviewRunner: createRunner(started) })
+    await begin(service)
+    await service.recorder.finishTask(taskId, 'completed')
+    const [candidate] = unwrap(await service.domain.listReviewCandidates({ taskId }))
+    const { review } = unwrap(await service.domain.requestReview({ taskId, candidateId: candidate.candidateId }))
+    expect(await service.domain.requestReview({ taskId, candidateId: candidate.candidateId })).toMatchObject({ ok: false, error: { code: 'CANDIDATE_INVALID_OR_EXPIRED' } })
+    expect(started).toEqual([review.reviewId])
+    unwrap(await service.domain.stopReview({ taskId, reviewId: review.reviewId }))
+    await service.recorder.recordReview(taskId, { ...review, verdict: 'passed' })
+    expect(unwrap(await service.domain.getReviews({ taskId }))).toMatchObject([{ verdict: 'stopped' }])
+  })
+
+  it('does not call a check passed when it could not start or was cut off', async () => {
+    const service = create({ reviewRunner: createRunner([], true) })
+    await begin(service)
+    const [candidate] = unwrap(await service.domain.listReviewCandidates({ taskId }))
+    expect(unwrap(await service.domain.requestReview({ taskId, candidateId: candidate.candidateId })).review.verdict).toBe('failed')
+    const cutOff = create({ reviewRunner: createRunner([]) })
+    const [next] = unwrap(await cutOff.domain.listReviewCandidates({ taskId }))
+    unwrap(await cutOff.domain.requestReview({ taskId, candidateId: next.candidateId }))
+    expect(unwrap(await create().domain.getReviews({ taskId })).map(({ verdict }) => verdict)).toEqual(['failed', 'stopped'])
+  })
+
+  it('has nobody to offer until the runner is connected', async () => {
+    const service = create()
+    await begin(service)
+    expect(unwrap(await service.domain.listReviewCandidates({ taskId }))).toEqual([])
+  })
+})
+
+describe('rollback with random inputs', () => {
+  it('always brings the folder back to where the task found it', async () => {
+    const names = ['a.md', 'b.md', '子/c.md']
+    const step = fc.record({ name: fc.constantFrom(...names), content: fc.option(fc.string({ maxLength: 12 }), { nil: null }), provider: fc.constantFrom('claude', 'grok') })
+    let round = 0
+    await fc.assert(fc.asyncProperty(fc.subarray(names), fc.array(step, { minLength: 1, maxLength: 8 }), async (existing, steps) => {
+      fs.rmSync(folder, { recursive: true, force: true })
+      fs.mkdirSync(folder)
+      for (const name of existing) write(name, `原来的 ${name}`)
+      const service = create()
+      const id = `random-${round += 1}`
+      await begin(service, id)
+      for (const { name, content, provider } of steps) {
+        if (content === null && read(name) === null) continue
+        await change(service, name, content, { taskId: id, providerId: provider })
+      }
+      await service.recorder.finishTask(id, 'completed')
+      if ((await filesOf(service, id)).length > 0) await rollBack(service, { taskId: id })
+      for (const name of names) expect(read(name)).toBe(existing.includes(name) ? `原来的 ${name}` : null)
+    }), { numRuns: 40 })
+  })
+})

@@ -73,6 +73,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   let visit = 0
   /** 离开新建那一页再回来，还是原来那张。 */
   let kept: CompanionDraft | null = null
+  /** 只在刚打开这一页时向主进程要一次，之后以这里的为准，晚到的总览不会把放弃的那份带回来。 */
+  let draftKnown = false
 
   function applyEdits(): BotsState {
     const { view } = server
@@ -167,10 +169,25 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     if (server.view.page === 'detail') void openBot(server.view.bot.companionId)
   }
 
+  /** 一个 Bot 都没有时，首页没有「新建」可点，新建到一半的那份就直接放在眼前。 */
+  function homeView(overview: CompanionOverview | null): BotsState['view'] {
+    return kept && overview?.companions.length === 0 ? { page: 'create', draft: kept } : { page: 'overview' }
+  }
+
+  function showOverview(overview: CompanionOverview): void {
+    const reopened = !draftKnown
+    if (reopened) kept = overview.draft ?? null
+    draftKnown = true
+    // AI 还在写、还在试运行的，回来就直接看到，能停。
+    const running = kept?.phase === 'writing' || kept?.phase === 'trying'
+    const view = !reopened || server.view.page !== 'overview' ? server.view : running ? { page: 'create' as const, draft: kept } : homeView(overview)
+    commit({ overview, loadFailed: null, view })
+  }
+
   function loadOverview(): Promise<unknown> {
     return options.service().getOverview().then(
       (reply) => {
-        if (reply.ok) commit({ overview: reply.data, loadFailed: null })
+        if (reply.ok) showOverview(reply.data)
         else if (server.overview === null) commit({ loadFailed: reply.error.customerMessage })
       },
       () => { if (server.overview === null) commit({ loadFailed: failedToReach }) },
@@ -247,7 +264,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const actions: BotsActions = {
     onOpenOverview() {
       visit += 1
-      commit({ view: { page: 'overview' } })
+      commit({ view: homeView(server.overview) })
       void loadOverview()
     },
     onOpenBot: openBot,
@@ -264,6 +281,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onDescribe: (request) => once('describe', async () => {
       return pay(`describe:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId }), (draft) => {
         kept = draft
+        draftKnown = true
         // 首次打开那一页也能直接描述；这时已经去看别的 Bot 的，不拉回来。
         if (server.view.page !== 'detail') commit({ view: { page: 'create', draft } })
       })
@@ -367,7 +385,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   }
 
   function handle(event: CompanionDomainEvent): void {
-    if (event.type === 'overview-changed') commit({ overview: event.overview, loadFailed: null })
+    if (event.type === 'overview-changed') showOverview(event.overview)
     else if (event.type === 'companion-changed') showBot(event.detail)
     else if (event.type === 'draft-changed') showDraft(event.draft)
   }

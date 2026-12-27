@@ -48,7 +48,7 @@ beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.useRealTimers() })
 
 describe('announcements domain', () => {
-  it('reads after start, publishes, and keeps polling without extra requests', async () => {
+  it('reads after start, publishes, and reads afresh on every poll so that a changed notice shows up', async () => {
     const { runtime, getNotice, notify } = createFixture()
     const listener = vi.fn()
     runtime.service.subscribe(listener)
@@ -57,7 +57,7 @@ describe('announcements domain', () => {
     expect(listener).toHaveBeenCalledExactlyOnceWith({ type: 'changed', sessionRevision: 1, snapshot: expect.objectContaining({ loaded: true, unreadCount: 1, popupId: null }) })
     getNotice.mockResolvedValue(text('**乙**\n正文'))
     await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
-    expect(getNotice).toHaveBeenLastCalledWith('cached')
+    expect(getNotice.mock.calls).toEqual([[undefined], [undefined]])
     expect(notify).toHaveBeenCalledExactlyOnceWith({ activity: 'announcement', eventKey: expect.stringMatching(/^notice-[a-f0-9]{24}$/) })
     runtime.dispose?.()
     expect(vi.getTimerCount()).toBe(0)

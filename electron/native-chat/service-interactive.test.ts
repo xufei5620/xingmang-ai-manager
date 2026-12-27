@@ -4,6 +4,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
+import { buildWhitelistedAdapterEvent, createStreamBuffers } from './events'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
 import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
@@ -27,7 +28,7 @@ const question: NativeChatQuestionRequestedEvent = {
   ],
 }
 
-function fixture(unattended = false) {
+function fixture(options: { unattended?: boolean; plans?: boolean } = {}) {
   const events: ChatDomainEvent[] = []
   const guard = {
     respondApproval: vi.fn<NativeChatGuard['respondApproval']>(async ({ approvalId, decision }) =>
@@ -38,7 +39,7 @@ function fixture(unattended = false) {
   const onChange = vi.fn()
   let current = true
   const prompts = createNativeChatPrompts({
-    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(), unattended,
+    lease, conversationId, turnId: 'public-turn', guard, projectPath: process.cwd(), ...options,
     isCurrent: () => current, isAccountCurrent: () => current,
     now: () => '2026-12-20T01:00:00Z', emit: event => events.push(event), onChange,
   })
@@ -606,6 +607,38 @@ describe('native chat interactive prompts', () => {
       ]) expect(build('fileChange', { changes }).approval).toMatchObject({ kind: 'delete-file', complete: false })
     })
 
+    it('names every file of a patch that can only be refused, and what a move would cover', () => {
+      for (const name of ['a.txt', 'b.txt', 'c.txt']) fs.writeFileSync(path.join(root, name), 'old\n')
+      const move = (from: string, to: string) => ({
+        path: path.join(root, from), kind: { type: 'update', move_path: path.join(root, to) }, diff: '@@\n-old\n+new\n',
+      })
+      const mixed = build('fileChange', { changes: [
+        { path: path.join(root, 'a.txt'), kind: { type: 'delete' }, diff: 'old\n' }, move('b.txt', 'c.txt'), move('c.txt', 'new/d.txt'),
+      ] })
+      expect(mixed.approval).toMatchObject({ complete: false, files: [
+        { displayName: 'a.txt', change: 'delete' },
+        { displayName: 'b.txt', change: 'move', movedToName: 'c.txt', overwritesExisting: true },
+        { displayName: 'c.txt', change: 'move', movedToName: 'new/d.txt' },
+      ] })
+      expect(mixed.approval.files[2]).not.toHaveProperty('overwritesExisting')
+      expect(mixed.fileChanges).toEqual([
+        { absolutePath: path.join(root, 'a.txt'), change: 'delete' },
+        { absolutePath: path.join(root, 'b.txt'), change: 'move', movedTo: path.join(root, 'c.txt'), replaces: true },
+        { absolutePath: path.join(root, 'c.txt'), change: 'move', movedTo: path.join(root, 'new', 'd.txt') },
+      ])
+      // One that leads out of the project leaves nothing certain to name.
+      expect(build('fileChange', { changes: [move('b.txt', '../c.txt')] }).approval).toMatchObject({ complete: false, files: [] })
+    })
+
+    it('shows every place that the same words are replaced in', () => {
+      const file = path.join(root, 'a.txt')
+      fs.writeFileSync(file, 'x = 1\r\nkeep\r\nx = 1\r\n')
+      const edit = { file_path: file, old_string: 'x = 1', new_string: 'x = $&' }
+      expect(build('Edit', edit).approval.files[0].previewDiff).toBe('-x = 1\n+x = $&')
+      expect(build('Edit', { ...edit, replace_all: true }).approval.files[0].previewDiff).toBe('-x = 1\n-keep\n-x = 1\n+x = $&\n+keep\n+x = $&')
+      expect(build('Edit', { ...edit, old_string: 'gone', replace_all: true }).approval.files[0]).toMatchObject({ previewDiffTruncated: true })
+    })
+
     it('knows a folder inside the project from one outside of it', () => {
       const folder = path.join(root, 'app')
       fs.mkdirSync(folder)
@@ -621,26 +654,71 @@ describe('native chat interactive prompts', () => {
       }
     })
 
+    it('cannot approve a patch once any of its text has been masked', () => {
+      fs.writeFileSync(path.join(root, 'b.txt'), 'b')
+      function buildMasked(input: string) {
+        const context = { getSensitiveValues: () => [], userHome: os.homedir(), logFailure: vi.fn() }
+        const event = buildWhitelistedAdapterEvent({ ...permission, toolName: 'apply_patch', arguments: { input } }, createStreamBuffers(), context)
+        if (event?.type !== 'approval-requested') throw new Error('no approval')
+        return { event, view: buildNativeApproval(event, root) }
+      }
+      for (const between of ['*** Delete File: b.txt', '*** Update File: b.txt\n@@\n-b\n+c']) {
+        const { event, view } = buildMasked(['*** Begin Patch', '*** Add File: c.txt', '+-----BEGIN PRIVATE KEY-----', between, '*** Add File: d.txt', '+-----END PRIVATE KEY-----', '*** End Patch'].join('\n'))
+        expect(JSON.stringify(event)).toContain('REDACTED')
+        expect(view).toMatchObject({ writeTargets: null, approval: { complete: false } })
+      }
+      expect(buildMasked('*** Begin Patch\n*** Add File: c.txt\n+a\n*** End Patch').view.approval.complete).toBe(true)
+    })
+
     it('can approve a search only if it is clear what is looked for', () => {
       expect(build('WebSearch', { query: '天气' }).approval).toMatchObject({ kind: 'other', complete: true, aiPurpose: '在网上搜索“天气”' })
       for (const args of [{}, { query: ' ' }, { query: '天气', upload: 'x' }]) expect(build('WebSearch', args).approval.complete).toBe(false)
     })
   })
 
-  it('refuses deletions and plans of turns that were not sent from the home page', async () => {
+  it('refuses deletions and plans of turns that nobody watches at this computer', async () => {
     const deletion = { ...permission, toolName: 'fileChange', arguments: { changes: [{ path: path.join(process.cwd(), 'package.json'), kind: { type: 'delete' } }] } }
     const plan = { ...permission, toolName: 'ExitPlanMode', arguments: { plan: '计划' } }
     const home = fixture()
     home.add(deletion)
     expect(home.pending()).toMatchObject({ approval: { kind: 'delete-file', complete: true } })
     for (const event of [deletion, plan]) {
-      const p = fixture(true)
+      const p = fixture({ unattended: true, plans: false })
       p.add(event)
       expect(p.pending()).toMatchObject({ kind: 'permission', approval: { complete: false } })
       expect(await p.respond(p.allow())).toMatchObject({ ok: false })
       expect(p.guard.respondApproval).not.toHaveBeenCalled()
       expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: true })
     }
+  })
+
+  it('masks what looks like a key in a file, and still lets the customer agree to its place', () => {
+    for (const [toolName, args] of [
+      ['Write', { file_path: 'settings.env', content: 'KEY=[REDACTED]\n' }],
+      ['Edit', { file_path: 'package.json', old_string: '[REDACTED]', new_string: 'home = "%USERPROFILE%"' }],
+    ] as const) {
+      const p = fixture()
+      p.add({ ...permission, toolName, arguments: args })
+      expect(p.pending(), toolName).toMatchObject({ approval: { kind: 'edit-file', complete: true, files: [{ previewDiff: expect.stringContaining('（已隐藏）') }] } })
+      expect(JSON.stringify(p.pending())).not.toContain('REDACTED')
+    }
+    for (const args of [
+      { file_path: '[REDACTED].env', content: 'x' }, { file_path: 'a.env', content: 'x', justification: '[REDACTED]' }, { file_path: 'a.env', content: '[TRUNCATED]' },
+    ]) {
+      const p = fixture()
+      p.add({ ...permission, toolName: 'Write', arguments: args })
+      expect(p.pending()).toMatchObject({ approval: { complete: false } })
+    }
+  })
+
+  it('lets teamwork and group chats delete a named file after a yes, but has no card for their plans', async () => {
+    const p = fixture({ plans: false })
+    p.add({ ...permission, toolName: 'fileChange', arguments: { changes: [{ path: path.join(process.cwd(), 'package.json'), kind: { type: 'delete' } }] } })
+    expect(p.pending()).toMatchObject({ approval: { kind: 'delete-file', complete: true } })
+    expect(await p.respond(p.allow())).toMatchObject({ ok: true })
+    const other = fixture({ plans: false })
+    other.add({ ...permission, toolName: 'ExitPlanMode', arguments: { plan: '计划' } })
+    expect(other.pending()).toMatchObject({ kind: 'permission', approval: { complete: false } })
   })
 
   it('puts a plan before the customer, and turns it into nothing but leaving plan mode', async () => {

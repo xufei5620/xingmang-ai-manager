@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict'
+import { openFixturePage } from '../fixture-readiness.mjs'
+
+export default function register({ check, open }) {
+  const cell = (page, id) => page.locator(`[data-window-id="${id}"]`)
+  const cells = (page) => page.locator('.code-area > .code-window[data-window-id]').evaluateAll((elements) => elements.map((element) => element.dataset.windowId).sort())
+
+  /** 从左侧栏点进智能编程。fresh：第一次打开软件，什么都没有。 */
+  async function enter(page, { fresh = true, query = '' } = {}) {
+    if (fresh) {
+      await open('应用1_编程工具', '.code-app')
+      await page.evaluate(() => sessionStorage.clear())
+    }
+    await openFixturePage(page, new URL(`/xingmang/panels/preview/code-host.html${query}`, page.url()).href,
+      (timeout) => page.getByRole('button', { name: '智能编程' }).first().waitFor({ timeout }), { label: 'coding page host' })
+    await page.getByRole('button', { name: '智能编程' }).first().click()
+    await page.locator('.code-app').waitFor()
+  }
+
+  async function say(page, id, text) {
+    await cell(page, id).locator('textarea').fill(text)
+    await cell(page, id).locator('textarea').press('Enter')
+    await page.waitForFunction(([conversationId, expected]) => window.codeHost.sent.some((entry) => entry.conversationId === conversationId && entry.text === expected), [id, text])
+  }
+
+  check('coding: pick a folder, open several AIs side by side, talk to each, and find it all again after a restart', async (page) => {
+    await enter(page)
+    // 还没有项目：点一个工具先选文件夹，选好就开第一格。
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await page.locator('.code-bar').getByRole('button', { name: '新建窗口' }).click()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+    await cell(page, 'chat-2').waitFor()
+    assert.deepEqual(await cells(page), ['chat-1', 'chat-2'])
+
+    await say(page, 'chat-1', '把首页改成蓝色')
+    await say(page, 'chat-2', '写一份说明')
+    await page.locator('.code-record', { hasText: '把首页改成蓝色' }).waitFor()
+    await page.evaluate(() => window.codeHost.finish('chat-1', '首页已经是蓝色'))
+    await cell(page, 'chat-1').getByText('首页已经是蓝色').waitFor()
+    assert.equal(await cell(page, 'chat-2').getByText('首页已经是蓝色').count(), 0)
+
+    await page.locator('.code-bar').getByRole('button', { name: '改动' }).click()
+    await page.getByRole('option', { name: /首页\.tsx/ }).waitFor()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('code-host-preview')).projects[0].layout?.panel === 'changes')
+
+    await enter(page, { fresh: false })
+    await cell(page, 'chat-2').waitFor()
+    assert.deepEqual(await cells(page), ['chat-1', 'chat-2'])
+    await page.getByRole('option', { name: /首页\.tsx/ }).waitFor()
+    await cell(page, 'chat-1').getByText('之前的内容暂时无法显示，可以继续对话').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.codeHost.restored.sort()), ['chat-1', 'chat-2'])
+    await say(page, 'chat-1', '再加一个按钮')
+    assert.equal(await cell(page, 'chat-1').getByText('之前的内容暂时无法显示').count(), 0)
+  })
+
+  check('coding: the running page only refuses what it shows or opens it, and takes up a stopped conversation once', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await say(page, 'chat-1', '安装依赖')
+    const running = page.locator('.code-app').getByRole('button', { name: '正在运行' })
+    // 点两下也只发一句。
+    async function takeUp(label, texts) {
+      await running.click()
+      await page.locator('.code-running-card').getByRole('button', { name: '停止' }).click()
+      await page.locator('.code-running-card').getByRole('button', { name: label }).dblclick()
+      await cell(page, 'chat-1').waitFor()
+      await page.waitForFunction((count) => window.codeHost.sent.length >= count, texts.length)
+      await page.waitForTimeout(200)
+      assert.deepEqual(await page.evaluate(() => window.codeHost.sent.map(({ text }) => text)), texts)
+    }
+    // 什么都没做就停了的，把原话再发一次。
+    await takeUp('重试', ['安装依赖', '安装依赖'])
+
+    await page.evaluate(() => window.codeHost.ask('chat-1'))
+    await cell(page, 'chat-1').getByText('待确认').waitFor()
+    await running.click()
+    const card = page.locator('.code-approval')
+    assert.match(await card.innerText(), /Codex 请求运行命令/)
+    assert.doesNotMatch(await card.innerText(), /npm install/)
+    assert.equal(await card.getByRole('button', { name: '允许一次' }).count(), 0)
+
+    // 主程序那边已经换成另一条了：拒绝只能落在画出来的那一条上，换上来的那条不能跟着被拒绝。
+    await page.evaluate(() => window.codeHost.ask('chat-1', 'request-2', true))
+    await card.getByRole('button', { name: '拒绝' }).click()
+    await page.waitForFunction(() => window.codeHost.answers.length > 0)
+    assert.deepEqual(await page.evaluate(() => window.codeHost.answers), [{ requestId: 'request-1', decision: 'deny' }])
+    await page.evaluate(() => window.codeHost.ask('chat-1', 'request-2'))
+
+    await card.getByRole('button', { name: '查看' }).click()
+    const allow = cell(page, 'chat-1').getByRole('button', { name: '允许一次' })
+    await allow.waitFor()
+    // 刚换上来的卡片头半秒点了不算。
+    await page.waitForTimeout(600)
+    await allow.click()
+    await page.waitForFunction(() => window.codeHost.answers.length > 1)
+    assert.deepEqual(await page.evaluate(() => window.codeHost.answers[1]), { requestId: 'request-2', decision: 'allow-once' })
+
+    // 动过手的，只说接着做。
+    await takeUp('继续', ['安装依赖', '安装依赖', '继续'])
+  })
+
+  check('coding: a project leaves the list from its own menu, not while something runs in it, and comes back with undo', async (page) => {
+    await enter(page, { query: '?slow' })
+    await page.locator('.code-app').getByText('正在读取').waitFor()
+    await page.evaluate(() => window.codeHost.release())
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await say(page, 'chat-1', '把首页改成蓝色')
+
+    const more = page.getByRole('button', { name: '小店官网，更多' })
+    const leave = page.getByRole('menuitem', { name: /从列表移除/ })
+    await more.focus()
+    await page.keyboard.press('Enter')
+    await leave.waitFor()
+    assert.equal(await page.getByRole('menuitem').last().innerText().then((text) => text.replace(/\s+/g, ' ')), '从列表移除 进行中')
+    assert.equal(await leave.getAttribute('aria-disabled'), 'true')
+    await leave.click({ force: true })
+    assert.deepEqual(await page.evaluate(() => window.codeHost.removed), [])
+    await page.evaluate(() => window.codeHost.ask('chat-1'))
+    await page.getByRole('menuitem', { name: '从列表移除 待处理' }).waitFor()
+    await page.keyboard.press('Escape')
+
+    await page.evaluate(() => window.codeHost.finish('chat-1'))
+    await page.locator('.xm-column-folder', { hasText: '小店官网' }).hover()
+    await more.click()
+    await leave.click()
+    await page.getByText('已从列表移除').waitFor()
+    await cell(page, 'chat-1').waitFor({ state: 'detached' })
+    assert.equal(await more.count(), 0)
+    await page.getByRole('button', { name: '撤销' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await cell(page, 'chat-1').getByText('做好了').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent.map(({ text }) => text)), ['把首页改成蓝色'])
+  })
+
+  check('coding: a task keeps its text until it has been saved, and is only written into the composer', async (page) => {
+    await enter(page)
+    await page.locator('.code-app').getByRole('button', { name: '任务清单' }).click()
+    const input = page.getByRole('textbox', { name: '输入任务' })
+    await input.fill('改首页颜色')
+    await page.getByRole('button', { name: '添加', exact: true }).click()
+    await page.getByRole('button', { name: '文件夹：小店官网' }).waitFor()
+    assert.equal(await input.inputValue(), '改首页颜色')
+    // 没存成的，写好的字还在；存好了才清掉。
+    await page.evaluate(() => { window.codeHost.failSaves = true })
+    await page.getByRole('button', { name: '添加', exact: true }).click()
+    await page.getByText('保存失败，请重试').waitFor()
+    assert.equal(await input.inputValue(), '改首页颜色')
+    await page.evaluate(() => { window.codeHost.failSaves = false })
+    await page.getByRole('button', { name: '添加', exact: true }).click()
+    await page.waitForFunction(() => document.querySelector('.code-task-form input').value === '')
+    await page.getByRole('button', { name: '指派：改首页颜色' }).click()
+    assert.equal(await page.getByRole('menuitem', { name: /DeepSeek/ }).isDisabled(), true)
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await page.waitForFunction(() => document.querySelector('[data-window-id="chat-1"] textarea')?.value === '改首页颜色')
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
+  })
+
+  check('coding: a new window is always on screen, however small the main window is', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    for (const id of ['chat-2', 'chat-3', 'chat-4']) {
+      await page.locator('.code-bar').getByRole('button', { name: '新建窗口' }).click()
+      await page.getByRole('menuitem', { name: 'Codex' }).click()
+      await cell(page, id).waitFor()
+    }
+    assert.ok((await cells(page)).length < 4)
+    // 只露出一部分入口：没接好的不显示。
+    for (const name of ['合并请求', '远程电脑', '更多工具']) assert.equal(await page.locator('.code-app').getByRole('button', { name }).count(), 0, name)
+    await page.locator('.code-app').getByRole('button', { name: /返回/ }).first().click()
+    await page.locator('.composer').first().waitFor()
+  })
+}

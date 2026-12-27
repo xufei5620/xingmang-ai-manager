@@ -88,6 +88,23 @@ test('panels never touch the network, storage, the host bridge, or credentials d
   }
 })
 
+// 上面那条不许界面碰密钥。唯一的例外是客户自己填的那把（AGENTS.md I3 的登记，Alex 2026-12-27 同意）：只从弹窗进主进程，
+// 不回来。它只许叫 ownApiKey、只许出现在这几个文件里；要加文件、换名字，先去那条登记里写明。
+test('only the registered dialog and its channel handle the key a customer types in', () => {
+  const allowed = [
+    'xingmang/core/agents-contract.ts',
+    'xingmang/panels/host/pages/AgentsPage.tsx',
+    'xingmang/panels/pages/agents/OwnKeyDialog.tsx',
+    'xingmang/panels/preview/pages/agents.tsx',
+  ]
+  const found = walk(path.join(repoRoot, 'xingmang'))
+    .filter((file) => /\.tsx?$/.test(file) && /ownApiKey/i.test(fs.readFileSync(file, 'utf8')))
+    .map(relative).sort()
+  assert.deepEqual(found, allowed)
+  // 契约里只有交进来的那一处：快照、事件、返回内容里都没有它。
+  assert.equal(fs.readFileSync(path.join(repoRoot, allowed[0]), 'utf8').match(/ownApiKey/g).length, 1)
+})
+
 test('panels styles load nothing from the internet', () => {
   for (const file of shippedFiles(/\.css$/)) {
     const source = fs.readFileSync(file, 'utf8')

@@ -93,6 +93,7 @@ import {
   type ClaudeStreamClient,
   type SpawnClaudeStreamClientOptions,
 } from './stream-client'
+import { createClaudeToolMemory, identifyClaudeTool, type ClaudeToolMemory } from './tool-memory'
 
 export const CLAUDE_PERMISSION_BOUNDARIES: readonly NativeChatPermissionBoundaryEntry[] = [
   normalizePermissionBoundaryEntry({
@@ -163,6 +164,9 @@ export interface ClaudeNativeChatAdapterDependencies {
   probeTimeoutMs?: number
   turnControlTimeoutMs?: number
   stopGracefulTimeoutMs?: number
+  /** Share one between adapters, or each of them asks the tool about itself again. */
+  toolMemory?: ClaudeToolMemory<ClaudeToolKnowledge>
+  onTiming?: (step: 'find' | 'version' | 'models' | 'launch', milliseconds: number) => void
   onLog?: (level: 'info' | 'warn' | 'error', event: string, meta?: Record<string, unknown>) => void
 }
 
@@ -172,7 +176,7 @@ export interface ClaudeNativeChatAdapter extends NativeChatProviderAdapter {
   refreshContextUsage?(nativeSessionId: string): Promise<number | null>
 }
 
-interface ProbedCapabilitiesSnapshot {
+export interface ClaudeToolKnowledge {
   capabilities: ClaudeCliCapabilities
   options: NativeChatProviderOptions
   wireModelValueByCanonicalId: ReadonlyMap<string, string>
@@ -1057,7 +1061,9 @@ export function createClaudeNativeChatAdapter(
   const inFlightClosings = new Map<string, Promise<NativeChatCloseResult>>()
   const observedModelContextWindows = new Map<string, number>()
   const globalKnownSecrets = new Set<string>()
-  let cachedCapabilities: ProbedCapabilitiesSnapshot | null = null
+  const toolMemory = deps.toolMemory ?? createClaudeToolMemory<ClaudeToolKnowledge>()
+  // Questions to the tool that are still open, each with what ends when its process is gone.
+  const openQuestions = new Map<AbortController, Promise<unknown>>()
   let accountEpoch = 0
 
   const dispatchSafeEvent = (event: NativeChatGuardEvent) => {
@@ -1302,33 +1308,88 @@ export function createClaudeNativeChatAdapter(
     }
   }
 
-  const probeOptionsInternal = async (
-    input?: NativeChatReadOptionsInput,
-  ): Promise<ProbedCapabilitiesSnapshot> => {
-    let resolvedCommand: ResolvedClaudeCliExecutable | null = null
+  const timed = async <T>(
+    step: 'find' | 'version' | 'models' | 'launch',
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    const startedAt = performance.now()
+    try {
+      return await work()
+    } finally {
+      deps.onTiming?.(step, Math.round(performance.now() - startedAt))
+    }
+  }
+
+  const findTool = () => timed('find', () => resolveClaudeCliExecutable({
+    env: deps.env,
+    windowsExecutionMode,
+    resolveCliOptions: deps.resolveCliOptions,
+    resolveCommand: deps.resolveCommand,
+  }))
+
+  const learnAboutTool = async (
+    resolvedCommand: ResolvedClaudeCliExecutable,
+    input: NativeChatReadOptionsInput,
+  ): Promise<ClaudeToolKnowledge> => {
+    const question = new AbortController()
+    const { signal } = question
+    const giveUp = () => question.abort(new NativeChatAdapterError(
+      'PROVIDER_UNAVAILABLE',
+      NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE,
+      { retryable: true, cause: 'stopped' },
+    ))
+    if (input.signal?.aborted) giveUp()
+    input.signal?.addEventListener('abort', giveUp, { once: true })
+    const answer = identifyClaudeTool(resolvedCommand).then((identity) => toolMemory.learn(
+      identity, () => askTool(resolvedCommand, input, signal), signal,
+    ))
+    openQuestions.set(question, answer)
+    try {
+      return await answer
+    } catch (error) {
+      // A process that was ended from here has its own way of failing.
+      throw signal.aborted ? signal.reason : error
+    } finally {
+      openQuestions.delete(question)
+      input.signal?.removeEventListener('abort', giveUp)
+    }
+  }
+
+  /** Nothing is being answered yet, so there is nothing to wait for but the process. */
+  const dropOpenQuestions = async (accountSwitch: boolean): Promise<void> => {
+    const code = accountSwitch ? 'ACCOUNT_SWITCHED' : 'PROVIDER_UNAVAILABLE'
+    await Promise.all([...openQuestions].map(([question, answer]) => {
+      question.abort(new NativeChatAdapterError(code, NATIVE_CHAT_CUSTOMER_MESSAGES[code], { cause: 'stopped' }))
+      return answer.catch(() => undefined)
+    }))
+  }
+
+  const askTool = async (
+    resolvedCommand: ResolvedClaudeCliExecutable,
+    input: NativeChatReadOptionsInput,
+    signal: AbortSignal,
+  ): Promise<ClaudeToolKnowledge> => {
     let probeGateway: ClaudeLoopbackGateway | null = null
     let probeSettings: ClaudeSettingsFileHandle | null = null
     let probeClient: ClaudeStreamClient | null = null
+    const killProbe = () => { void probeClient?.forceKill().catch(() => undefined) }
+    signal.addEventListener('abort', killProbe, { once: true })
 
     try {
-      resolvedCommand = await resolveClaudeCliExecutable({
-        env: deps.env,
-        windowsExecutionMode,
-        resolveCliOptions: deps.resolveCliOptions,
-        resolveCommand: deps.resolveCommand,
-      })
       const childEnv = buildClaudeChildEnvironment({
         baseEnv: deps.env,
         windowsExecutionMode,
         platform,
       })
-      const versionInfo = await queryClaudeCliVersion({
+      const versionInfo = await timed('version', () => queryClaudeCliVersion({
         resolvedCommand,
         env: childEnv,
-        cwd: input?.projectFolder,
+        cwd: input.projectFolder,
         platform,
+        signal,
         runVersionCommand: deps.runVersionCommand,
-      })
+      }))
+      signal.throwIfAborted()
       const capabilities = versionInfo.capabilities
 
       probeGateway = await startClaudeLoopbackGateway({
@@ -1358,18 +1419,21 @@ export function createClaudeNativeChatAdapter(
         capabilities,
       })
 
+      signal.throwIfAborted()
+      const askedAt = performance.now()
       probeClient = await spawnClaudeStreamClient({
         resolvedCommand,
         args,
         env: childEnv,
-        cwd: input?.projectFolder,
+        cwd: input.projectFolder,
         platform,
         extraSecrets: [probeGateway.token],
         spawnProcess: deps.spawnProcess,
         execTaskkill: deps.execTaskkill,
       })
 
-      const timeoutMs = input?.timeoutMs ?? probeTimeoutMs
+      signal.throwIfAborted()
+      const timeoutMs = input.timeoutMs ?? probeTimeoutMs
       const initPayload = await probeClient.initialize(timeoutMs)
 
       let listModelsPayload: Record<string, unknown> | null = null
@@ -1385,6 +1449,9 @@ export function createClaudeNativeChatAdapter(
       } catch {
         getSettingsPayload = null
       }
+      // Both may fail on an older tool, but not because it was stopped here.
+      signal.throwIfAborted()
+      deps.onTiming?.('models', Math.round(performance.now() - askedAt))
 
       const settingsFlags = readSettingsPermissionFlags(getSettingsPayload)
       const supportsAutoMode = detectSupportsAutoMode(initPayload, listModelsPayload)
@@ -1431,20 +1498,19 @@ export function createClaudeNativeChatAdapter(
         supportsPlanMode: true,
       }
 
-      const snapshot: ProbedCapabilitiesSnapshot = {
+      return {
         capabilities,
         options: providerOptions,
         wireModelValueByCanonicalId: normalizedModels.wireModelValueByCanonicalId,
         allowFullAccess: permissionModes.includes('full-access'),
         allowAuto: permissionModes.includes('auto'),
       }
-      cachedCapabilities = snapshot
-      return snapshot
     } finally {
-      await probeClient?.close(800).catch(() => undefined)
+      signal.removeEventListener('abort', killProbe)
+      if (signal.aborted) await probeClient?.forceKill().catch(() => undefined)
+      else await probeClient?.close(800).catch(() => undefined)
       await probeGateway?.close().catch(() => undefined)
       await probeSettings?.cleanup().catch(() => undefined)
-      await resolvedCommand?.release?.().catch(() => undefined)
     }
   }
 
@@ -2677,45 +2743,7 @@ export function createClaudeNativeChatAdapter(
     const resumed = Boolean(input.nativeSessionId && input.nativeSessionId.trim())
     const nativeSessionId = resumed ? input.nativeSessionId!.trim() : randomUUID()
 
-    const snapshot =
-      cachedCapabilities ??
-      (await probeOptionsInternal({
-        projectFolder: input.projectFolder,
-        timeoutMs: input.timeoutMs,
-      }))
-
-    if (startEpoch !== accountEpoch) {
-      throw new NativeChatAdapterError(
-        'ACCOUNT_SWITCHED',
-        NATIVE_CHAT_CUSTOMER_MESSAGES.ACCOUNT_SWITCHED,
-      )
-    }
-
     const expectedInteractionMode: ChatInteractionMode = input.interactionMode ?? 'default'
-    if (input.permissionMode === 'full-access' && !snapshot.allowFullAccess) {
-      throw new NativeChatAdapterError(
-        'PERMISSION_MODE_UNSUPPORTED',
-        NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
-      )
-    }
-    if (input.permissionMode === 'auto' && !snapshot.allowAuto) {
-      throw new NativeChatAdapterError(
-        'PERMISSION_MODE_UNSUPPORTED',
-        NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
-      )
-    }
-    const requestedOpenEffort =
-      typeof input.reasoningEffort === 'string' && input.reasoningEffort.trim()
-        ? input.reasoningEffort.trim()
-        : null
-    if (requestedOpenEffort !== null && !snapshot.capabilities.supportsEffort) {
-      const msg = '当前版本过旧，不支持设置思考强度，请升级后再试。'
-      throw new NativeChatAdapterError('UNSUPPORTED', msg, {
-        customerMessage: msg,
-        retryable: false,
-      })
-    }
-
     const turnGate = createLoopbackTurnGate()
     let resolvedCommand: ResolvedClaudeCliExecutable | null = null
     let gateway: ClaudeLoopbackGateway | null = null
@@ -2724,12 +2752,30 @@ export function createClaudeNativeChatAdapter(
     let sessionRuntime: ClaudeSessionRuntime | null = null
 
     try {
-      resolvedCommand = await resolveClaudeCliExecutable({
-        env: deps.env,
-        windowsExecutionMode,
-        resolveCliOptions: deps.resolveCliOptions,
-        resolveCommand: deps.resolveCommand,
-      })
+      resolvedCommand = await findTool()
+      const snapshot = await learnAboutTool(resolvedCommand, input)
+      if (startEpoch !== accountEpoch) {
+        throw new NativeChatAdapterError(
+          'ACCOUNT_SWITCHED',
+          NATIVE_CHAT_CUSTOMER_MESSAGES.ACCOUNT_SWITCHED,
+        )
+      }
+      if (
+        (input.permissionMode === 'full-access' && !snapshot.allowFullAccess) ||
+        (input.permissionMode === 'auto' && !snapshot.allowAuto)
+      ) {
+        throw new NativeChatAdapterError(
+          'PERMISSION_MODE_UNSUPPORTED',
+          NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
+        )
+      }
+      if (input.reasoningEffort?.trim() && !snapshot.capabilities.supportsEffort) {
+        const msg = '当前版本过旧，不支持设置思考强度，请升级后再试。'
+        throw new NativeChatAdapterError('UNSUPPORTED', msg, {
+          customerMessage: msg,
+          retryable: false,
+        })
+      }
       const childEnv = buildClaudeChildEnvironment({
         baseEnv: deps.env,
         windowsExecutionMode,
@@ -2780,6 +2826,7 @@ export function createClaudeNativeChatAdapter(
         capabilities: snapshot.capabilities,
       })
 
+      const launchedAt = performance.now()
       client = await spawnClaudeStreamClient({
         resolvedCommand,
         args,
@@ -2908,6 +2955,7 @@ export function createClaudeNativeChatAdapter(
 
       const initTimeout = input.timeoutMs ?? probeTimeoutMs
       const initResult = await client.initialize(initTimeout)
+      deps.onTiming?.('launch', Math.round(performance.now() - launchedAt))
 
       if (startEpoch !== accountEpoch) {
         await closeSessionRuntime(sessionRuntime, { forced: true, reason: 'account-switched' })
@@ -3563,8 +3611,9 @@ export function createClaudeNativeChatAdapter(
     const isAccountSwitch = options?.reason === 'account-switched'
     if (isAccountSwitch) {
       accountEpoch += 1
-      cachedCapabilities = null
+      toolMemory.forget()
     }
+    if (!options?.nativeSessionId) await dropOpenQuestions(isAccountSwitch)
 
     if (options?.nativeSessionId) {
       const target =
@@ -3620,8 +3669,9 @@ export function createClaudeNativeChatAdapter(
   const forceTerminate = async (options?: NativeChatCloseOptions): Promise<void> => {
     if (options?.reason === 'account-switched') {
       accountEpoch += 1
-      cachedCapabilities = null
+      toolMemory.forget()
     }
+    if (!options?.nativeSessionId) await dropOpenQuestions(options?.reason === 'account-switched')
     if (options?.nativeSessionId) {
       const target =
         sessions.get(options.nativeSessionId) ?? lingeringSessions.get(options.nativeSessionId)
@@ -3686,8 +3736,14 @@ export function createClaudeNativeChatAdapter(
   return {
     providerId: 'claude',
     async readOptions(input?: NativeChatReadOptionsInput): Promise<NativeChatProviderOptions> {
-      const snapshot = await probeOptionsInternal(input)
-      return snapshot.options
+      const resolvedCommand = await findTool()
+      try {
+        // On its own an adapter keeps nothing between two readings.
+        if (input?.refresh || !deps.toolMemory) toolMemory.forget()
+        return (await learnAboutTool(resolvedCommand, input ?? {})).options
+      } finally {
+        await resolvedCommand.release?.().catch(() => undefined)
+      }
     },
     openOrResumeSession,
     sendMessage,

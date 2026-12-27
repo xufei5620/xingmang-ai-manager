@@ -442,6 +442,8 @@ async function setup(options: {
   startFails?: boolean
   /** 这台 Windows 电脑登录的账号本身就带管理员权限（CodexRemoteServiceOptions.alwaysElevatedAccount）。 */
   alwaysElevatedAccount?: boolean
+  /** 现在用的是新界面（CodexRemoteServiceOptions.newInterface）。 */
+  newInterface?: boolean
   /** 起出来的 Codex 报的版本（initialize 的 userAgent）；缺省读不出版本。 */
   codexVersion?: string
   /** 起出来的每份 Codex 对这些方法怎么回（FakeCodex.replies2）。 */
@@ -562,6 +564,7 @@ async function setup(options: {
     },
     inspectAvailability: () => unavailable.reason,
     ...(options.alwaysElevatedAccount ? { alwaysElevatedAccount: true } : {}),
+    ...(options.newInterface ? { newInterface: true } : {}),
     checkCodexReady: async () => options.codexProblem ?? null,
     onStateChanged: (snapshot) => {
       snapshots.push(snapshot)
@@ -1378,6 +1381,19 @@ describe('codex-remote-service switching on when Xingmang opens', () => {
     // 自己连上的也跟手动打开一样，给配对过的人说一声（YF-11），他在外面才知道能用了。
     await s.channels[0].sentUntil(() => s.channels[0].texts().some((line) => line.startsWith('电脑端已开启遥控')))
     expect(s.channels[0].sent[0].peer).toMatchObject({ userId: alice.userId })
+  })
+
+  it('does not open by itself in the new interface, which has its own phone remote', async () => {
+    const s = await relaunchedWithAutoStart({ newInterface: true })
+    await s.service.startOnLaunch()
+    expect(s.service.hasEnabledChannel()).toBe(false)
+    expect(s.channels).toHaveLength(0)
+    expect(autoStartLogs(s, 'remote.auto-started')).toEqual([])
+    // 不是出错：开关照旧开着，回经典界面还会自动打开。
+    const snapshot = await s.service.snapshot()
+    expect(snapshot.autoStart).toBe(true)
+    expect(snapshot.autoStartFailure).toBeUndefined()
+    s.service.dispose()
   })
 
   /** 上一次打开星芒时配对好、打开了自动打开，再「重开星芒」：返回新的这一份，还没调 startOnLaunch。 */

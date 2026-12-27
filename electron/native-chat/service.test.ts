@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ServiceProviderId } from './service-model'
 import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
-import { NativeChatAdapterError } from './types'
+import { NativeChatAdapterError, type NativeChatTiming } from './types'
 
 afterEach(cleanUpServices)
 
@@ -228,7 +228,11 @@ describe('M1-27 native chat service', () => {
     again()
     take(await f.send(other, 'second'))
     f.chat.holdNewTurns()
+    // Quitting does not stop halfway because the account changed as well.
+    const quit = f.chat.holdNewTurns('released')
     await f.switchTo({ ...account, sessionRevision: 7 })
+    expect(await f.send(other, 'fourth')).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    quit()
     take(await f.send(other, 'fourth'))
   })
 
@@ -544,5 +548,24 @@ describe('M1-27 native chat service', () => {
     expect(await next).toMatchObject({ ok: true })
     await f.idle()
     expect((await f.read(id)).messages.filter(message => message.role === 'assistant')).toHaveLength(2)
+  })
+
+  it('logs only the tool, the step and the time, and forgets the tool after a failed turn', async () => {
+    const timings: NativeChatTiming[] = []
+    const forgetTool = vi.fn()
+    const f = fixture({}, { onTiming: timing => { timings.push(timing) }, forgetTool })
+    const id = await f.create()
+    expect((await f.chat.sendMessage(f.input(id))).ok).toBe(true)
+    await f.idle()
+    expect(timings.map(({ step }) => step).slice(0, 2)).toEqual(['prepare', 'open'])
+    for (const timing of timings) {
+      expect(timing).toEqual({ providerId: 'codex', step: timing.step, milliseconds: expect.any(Number) })
+    }
+    expect(forgetTool).not.toHaveBeenCalled()
+    f.beginTurn.mockRejectedValueOnce(new Error('lost'))
+    expect((await f.chat.sendMessage(f.input(id, 'second'))).ok).toBe(false)
+    expect(forgetTool).toHaveBeenCalledWith('codex')
+    await f.chat.toolsChanged()
+    expect(forgetTool).toHaveBeenLastCalledWith(undefined)
   })
 })

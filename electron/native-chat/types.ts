@@ -19,6 +19,7 @@ export type UiActionHint =
   | 'choose-other-payment'
   | 'retry'
   | 'continue'
+  | 'restart-app'
   | 'none'
 
 export interface UiDomainError<TCode extends string = string> {
@@ -167,6 +168,7 @@ export interface ChatQuestionItem {
 export const NATIVE_CHAT_EVENT_TYPES = [
   'turn-started',
   'text-delta',
+  'message-ended',
   'action-started',
   'action-completed',
   'approval-requested',
@@ -222,6 +224,19 @@ export interface NativeChatModelOption {
   /** 必须由工具动态读取；不支持或读取不到时为 null 或 undefined，绝不硬编码假值。 */
   readonly reasoningEfforts?: readonly NativeChatEffortOption[] | null
   readonly defaultReasoningEffort?: string | null
+}
+
+/**
+ * One stretch of the wait between pressing send and the first word. `find` to
+ * `launch` are of the tool itself; `prepare` and `open` contain them.
+ */
+export type NativeChatTimingStep = 'find' | 'version' | 'models' | 'launch' | 'prepare' | 'open' | 'first-output'
+
+/** For the log. Never add anything that comes from the customer, the project or the site. */
+export interface NativeChatTiming {
+  readonly providerId: string
+  readonly step: NativeChatTimingStep
+  readonly milliseconds: number
 }
 
 export interface NativeChatReadOptionsInput {
@@ -469,6 +484,15 @@ export interface NativeChatTextDeltaEvent {
   readonly timestamp?: string
 }
 
+/** What the AI says next is a message of its own, although no step came in between. */
+export interface NativeChatMessageEndedEvent {
+  readonly type: 'message-ended'
+  readonly nativeSessionId: string
+  readonly turnId: string
+  readonly requestId?: string
+  readonly timestamp?: string
+}
+
 export interface NativeChatActionStartedEvent {
   readonly type: 'action-started'
   readonly nativeSessionId: string
@@ -586,6 +610,7 @@ export interface NativeChatDisconnectedEvent {
 export type NativeChatAdapterEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
+  | NativeChatMessageEndedEvent
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent
@@ -598,6 +623,7 @@ export type NativeChatAdapterEvent =
 export type NativeChatGuardEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
+  | NativeChatMessageEndedEvent
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent
@@ -811,6 +837,13 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   NATIVE_OPEN_UNSUPPORTED: '当前平台或工具暂不支持直接打开原生桌面应用。',
   UNSUPPORTED: '当前工具暂不支持该操作。',
 }
+
+/**
+ * Every message sends the whole conversation again, pictures included. Once
+ * that is over what the loopback relay takes, no later message gets through
+ * either, so this must not ask the customer to try again.
+ */
+export const conversationTooLargeMessage = '这个对话里的图片或内容太多，已经无法继续发送。请新建对话继续。'
 
 export const NATIVE_CHAT_GUARD_MESSAGES = {
   operationFailedRetry: '操作未完成，请重试。',
@@ -1034,7 +1067,8 @@ export function mapErrorToNativeChatError(
       && rec.customerMessage.trim()
     ) {
       explicitCustomerMessage = rec.customerMessage.trim()
-    } else if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim() && rec.code === 'PERMISSION_MODE_REQUIRED') {
+    } else if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim()
+      && (rec.code === 'PERMISSION_MODE_REQUIRED' || rec.customerMessage === conversationTooLargeMessage)) {
       explicitCustomerMessage = rec.customerMessage.trim()
     }
     if (typeof rec.message === 'string' && rec.message.trim()) {

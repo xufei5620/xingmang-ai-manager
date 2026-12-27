@@ -464,6 +464,8 @@ export function buildWhitelistedAdapterEvent(
       const delta = redactStreamDelta(buffers, raw.channel === 'reasoning' ? 'reasoning' : 'text', raw.delta, secrets)
       return delta ? { ...base, type: 'text-delta', turnId: raw.turnId, delta, ...(raw.channel !== undefined ? { channel: raw.channel } : {}) } : null
     }
+    case 'message-ended':
+      return { ...base, type: 'message-ended', turnId: raw.turnId }
     case 'action-started': {
       const args = raw.arguments !== undefined ? redactStructuredContent(raw.arguments, secrets) : undefined
       return {

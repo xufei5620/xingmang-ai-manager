@@ -101,6 +101,7 @@ export { createMailRuntime as mail } from './mail'
 - 除了 `service` 都是可选的：`quiesce`、`accountChanged`、`transitionSettled`、`online`、`resumed`、`rendererReleased`、`activeWork`、`prepareToQuit`、`dispose`，各自什么时候叫写在 `types.ts` 里。
 - `activeWork` 只报真在做的，`mayCost` 必须写：停下来钱可能已经扣了的写 `true`，下载、整理文件这类写 `false`。客户退出、重启更新时会看到“自动任务还有 2 项未完成”，电脑闲着时也不会自己重启。
 - 要在后台替客户跟 AI 对话的（分工、群聊、自动任务、遥控），从 `environment.hostedChats()` 拿自己那一个 `port`，不要用 `nativeChat`。它跟首页的对话一起停、一起换账号，领域里不用叫；在跑几个要用 `activeWork` 报，首页只数客户自己发的。
+- 在应用中心有卡片的领域再写一个 `appActivity`：在做的、等客户点头的、出了什么错。从内存里拿，马上就回，只报当前账号的。没写的，卡片上什么都不标。
 
 ### 换账号
 

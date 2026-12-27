@@ -15,7 +15,8 @@ export type UiUpdateState =
       readonly bytesPerSecond: number | null
     }
   | { readonly status: 'ready'; readonly version: string }
-  | { readonly status: 'failed'; readonly version: string; readonly message: string }
+  /** 没写哪一步的是下载。装的那一步没成时安装包还在，再装一次就行，不用重新下载。 */
+  | { readonly status: 'failed'; readonly version: string; readonly message: string; readonly failedStep?: 'install' }
 
 export interface UiReleaseNote {
   readonly version: string

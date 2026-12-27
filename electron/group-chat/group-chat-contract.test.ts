@@ -11,7 +11,8 @@ describe('group chat contract', () => {
     expectTypeOf<Omit<local.GroupChatView, 'members'>>().toEqualTypeOf<Omit<contract.GroupChatView, 'members'>>()
   })
 
-  it('offers every operation of the interface contract', () => {
-    expectTypeOf<Exclude<keyof contract.GroupChatDomainService, keyof GroupChatService>>().toEqualTypeOf<never>()
+  it('offers every operation of the interface contract that needs no window of the system', () => {
+    expectTypeOf<Exclude<keyof contract.GroupChatDomainService, keyof GroupChatService>>()
+      .toEqualTypeOf<'listFolders' | 'chooseFolder' | 'chooseImages' | 'showInFolder'>()
   })
 })

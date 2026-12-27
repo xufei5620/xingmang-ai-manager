@@ -268,7 +268,8 @@ describe('desktop package bucket addresses', () => {
       'xingmang/offline/opencode/latest.json', 'xingmang/offline/antigravity-cli/windows.json',
       `xingmang/offline/antigravity-cli/macos-arm64/sha256-${sha}/agy-1.5.15-macos-arm64.tar.gz`,
       `xingmang/offline/claude-components/vm/072b6cbfe74f428a98bd86035f83b322b369d1f1/win32-x64/${'a'.repeat(64)}/rootfs.vhdx.zst`,
-      `xingmang/offline/claude-components/code/2.1.326/darwin-arm64/${'b'.repeat(64)}/claude.app.tar.zst`]) {
+      `xingmang/offline/claude-components/code/2.1.326/darwin-arm64/${'b'.repeat(64)}/claude.app.tar.zst`,
+      'xingmang/offline/speech/1/SenseVoiceSmall-Q8_0.gguf']) {
       expect(validateDesktopBucketUrl(objectUrl(key)).href).toBe(objectUrl(key))
     }
     for (const value of [
@@ -284,6 +285,9 @@ describe('desktop package bucket addresses', () => {
       objectUrl('xingmang/offline/antigravity-clix/windows.json'),
       objectUrl('xingmang/offline/antigravity/windows.json'),
       objectUrl('xingmang/offline/claude-componentsx/vm/a.zst'),
+      objectUrl('xingmang/offline/speechx/1/a.gguf'),
+      objectUrl('xingmang/offline/speech'),
+      objectUrl('xingmang/offline/speech/../../releases/a.exe'),
       objectUrl('chatgpt/%2e%2e/secret.json'),
       objectUrl('chatgpt/a b.json'),
       'https://xingmang-downloads-1342302199.cos.ap-beijing.myqcloud.com/chatgpt/latest.json',

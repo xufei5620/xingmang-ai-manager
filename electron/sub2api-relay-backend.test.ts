@@ -793,6 +793,42 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(verification.body).toEqual({ out_trade_no: 'sub2_trade-31' })
     expect(f.calls.some(({ url }) => url.pathname === '/api/v1/payment/orders')).toBe(false)
   })
+  it.each([
+    ['PAID', 'processing'], ['RECHARGING', 'processing'], ['FAILED', 'review'],
+    ['PENDING', 'pending'], ['CANCELLED', 'failed'], ['COMPLETED', 'success'], ['EXPIRED', 'expired'], ['REFUNDED', 'unknown'],
+  ])('reports %s as %s so a paid order is never mistaken for an unpaid one', async (status, expected) => {
+    const f = fixture()
+    const order = { id: 31, user_id: 7, out_trade_no: 'sub2_trade-31', status }
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/orders/verify') ? json(order)
+      : url.pathname.endsWith('/payment/orders/my') ? json({ items: [order] }) : undefined
+    await f.client.login(loginInput)
+    await expect(f.client.getTopupOrderProgress!('sub2_trade-31')).resolves.toBe(expected)
+    const listed = (await f.client.listTopupOrders()).orders[0]
+    expect(listed.settlement).toBe(expected === 'processing' || expected === 'review' ? expected : undefined)
+  })
+  it.each([
+    ['REFUND_REQUESTED', 'refunding'], ['REFUNDING', 'refunding'], ['REFUND_PENDING', 'refunding'],
+    ['PARTIALLY_REFUNDED', 'partially-refunded'], ['REFUNDED', 'refunded'],
+    ['REFUND_FAILED', undefined], ['COMPLETED', undefined], ['NEW_STATUS', undefined],
+  ])('lists a %s order with refund %s and its kind', async (status, refund) => {
+    const f = fixture()
+    const order = { id: 31, user_id: 7, out_trade_no: 'sub2_trade-31', status }
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/orders/my')
+      ? json({ items: [{ ...order, order_type: 'subscription' }, { ...order, order_type: 'balance' }, { ...order, order_type: 'later' }] }) : undefined
+    await f.client.login(loginInput)
+    const { orders } = await f.client.listTopupOrders()
+    expect(orders.map(({ kind }) => kind)).toEqual(['subscription', 'balance', undefined])
+    expect(orders[0].refund).toBe(refund)
+  })
+  it('keeps the amount this order really charges on a payment page', async () => {
+    const f = fixture()
+    f.state.override = ({ url, init }) => url.pathname.endsWith('/payment/orders') && init.method === 'POST'
+      ? json({ out_trade_no: 'sub2_fee', pay_url: 'https://pay.example.test/fee', pay_amount: 71.5, currency: 'CNY' })
+      : undefined
+    await f.client.login(loginInput)
+    await expect(f.client.createTopupPayment({ amount: 70, paymentMethod: 'alipay' }))
+      .resolves.toMatchObject({ kind: 'url', payable: { amount: 71.5, currency: 'CNY' } })
+  })
   it('retries an authenticated order lookup once after refreshing a 401 response', async () => {
     const f = fixture()
     f.state.override = ({ url, token }) => url.pathname.endsWith('/payment/orders/verify')

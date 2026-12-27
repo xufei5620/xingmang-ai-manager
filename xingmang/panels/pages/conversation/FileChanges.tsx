@@ -79,7 +79,7 @@ export function FileRow({ name, kind, linesAdded, linesRemoved, sizeLabel, diff,
   )
 }
 
-interface FileChangesProps extends FileChangeActions {
+export interface FileChangesProps extends FileChangeActions {
   changes: ChatTurnFileChanges
   diffs: Readonly<Record<string, FileDiff>>
   isSystemOpenable(relativePath: string): boolean
@@ -88,7 +88,7 @@ interface FileChangesProps extends FileChangeActions {
 const maximumRows = 8
 const shortenedRows = 6
 
-function ChangeRow({ item, diffs, isSystemOpenable, onRequestDiff, onOpenFile, onRevealFile }: { item: ChatFileChangeItem } & Omit<FileChangesProps, 'changes'>) {
+export function ChangeRow({ item, diffs, isSystemOpenable, onRequestDiff, onOpenFile, onRevealFile }: { item: ChatFileChangeItem } & Omit<FileChangesProps, 'changes'>) {
   const openable = isSystemOpenable(item.relativePath)
   const expandable = item.isText && item.diffAvailable
   const name = item.relativePath.split(/[\\/]/).at(-1) ?? item.relativePath

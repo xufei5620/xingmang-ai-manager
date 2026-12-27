@@ -66,7 +66,7 @@ function isReopenable({ questions, settled }: QuestionLogEntry): boolean {
   return !settled && canAnswerLater(questions)
 }
 
-function Item({ item, actions, canReopen }: ItemProps) {
+export function Item({ item, actions, canReopen }: ItemProps) {
   switch (item.type) {
     case 'text': return <Markdown text={item.text} streaming={item.streaming} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />
     case 'thinking': return <Thinking item={item} />
@@ -92,7 +92,7 @@ export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
   active: boolean
   /** 只有最后一轮给“继续”“重试”这些按钮，前面的只留文字。 */
   latest: boolean
-  lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress'>
+  lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress' | 'lastStopRequestSent'>
   /** 正在等客户：批准一步操作、确认计划，还是回答问题。 */
   waiting?: 'approval' | 'plan' | 'question'
   /** 计划还没写进消息时，先用请求里带的那一份。 */
@@ -142,7 +142,8 @@ function TurnContent(props: TurnViewProps) {
           {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => <Item key={item.key} item={item} actions={actions} canReopen={latest && !active} />)}
           {showsPlan && <Markdown text={planMarkdown} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />}
           {waiting === 'approval' && !waitingSubagent && <div className="conversation-step-row waiting"><Icon name="hand" size={16} />等待批准</div>}
-          {idle && <Shimmer>{items.length === 0 && process.length === 0 ? `正在启动 ${providerName}` : '正在处理'}</Shimmer>}
+          {/* 这里的每一轮都已经交给工具了，等的是回答；还在打开工具时显示的是没发完的那一条。 */}
+          {idle && <Shimmer>正在处理</Shimmer>}
           {fileChanges && <FileChanges changes={fileChanges} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} onRequestDiff={actions.onRequestDiff} onOpenFile={actions.onOpenFile} onRevealFile={actions.onRevealFile} onOpenFolder={actions.onOpenFolder} />}
           {/* 提问那张卡片上已经写明停下来了，也有接着做的按钮，不再重复一行。 */}
           {stop && !(unanswered && latest && (stop.byCustomer || !stop.code)) && (stop.byCustomer

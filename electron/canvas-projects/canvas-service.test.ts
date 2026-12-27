@@ -1,0 +1,714 @@
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as results from '../generation-results'
+import type { CanvasBoardDocument, CanvasGenerateImagesInput, CanvasGenerateKitInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
+import { isCanvasBoardDocument } from './canvas-document'
+import { removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
+import { buildPictureFileName } from './canvas-service'
+import { canvasServiceFixture, dataOf, hold, relayAnswer } from './canvas-service.test-support'
+
+afterEach(async () => {
+  vi.restoreAllMocks()
+  await removeCanvasFixtures()
+})
+
+const missing = randomUUID()
+
+function draw(extra: Partial<CanvasGenerateImagesInput> = {}): CanvasGenerateImagesInput {
+  return { clientRequestId: randomUUID(), prompt: '一杯咖啡', modelId: 'gpt-image-2', ratio: '1:1', count: 1, referenceAssetIds: [], ...extra }
+}
+
+function lastTurn(events: readonly { readonly type: string }[]): CanvasTurn {
+  const found = events.filter((event): event is { readonly type: 'turn-changed'; readonly turn: CanvasTurn } => event.type === 'turn-changed').at(-1)
+  if (!found) throw new Error('no turn event')
+  return found.turn
+}
+
+describe('canvas service: generating pictures', () => {
+  it('registers first, sends once per picture and stores the result with the asset list', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const input = draw({ count: 2 })
+    const turn = dataOf(await service.generateImages(input))
+    expect(turn).toMatchObject({ turnId: input.clientRequestId, place: 'image', prompt: '一杯咖啡', ratio: '1:1', modelId: 'gpt-image-2' })
+    expect(turn.outputs).toHaveLength(2)
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+    const shown = lastTurn(events)
+    expect(shown.outputs.map(({ status }) => status)).toEqual(['done', 'done'])
+    const { assets } = dataOf(await service.listAssets({ limit: 20 }))
+    expect(assets).toHaveLength(2)
+    expect(assets[0]).toMatchObject({ kind: 'image', origin: 'generated', title: '一杯咖啡', width: 8, height: 8 })
+    expect(assets.map(({ assetId }) => assetId).sort()).toEqual(shown.outputs.map(({ assetId }) => assetId!).sort())
+    expect(events.some(({ type }) => type === 'assets-changed')).toBe(true)
+    expect(fixture.limiter.acquire).not.toHaveBeenCalled()
+  })
+
+  it('answers a repeated click with the first round instead of sending again', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const input = draw()
+    const [first, second] = await Promise.all([service.generateImages(input), service.generateImages(input)])
+    expect(dataOf(second).outputs[0].outputId).toBe(dataOf(first).outputs[0].outputId)
+    await fixture.idle(host)
+    expect(dataOf(await service.generateImages(input)).outputs[0]).toMatchObject({ status: 'done' })
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it('never calls an unanswered request free, never repeats it on its own, and blocks the retry until the customer insists', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const project = dataOf(await service.createProject({}))
+    fixture.relay.mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }))
+    await service.generateImages(draw({ projectId: project.projectId }))
+    await fixture.idle(host)
+    const { outputs: [output] } = lastTurn(events)
+    expect(output).toMatchObject({ status: 'unconfirmed' })
+    expect(output.customerMessage).toContain('可能已扣费')
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+    const retry = draw({ projectId: project.projectId, retryOutputId: output.outputId })
+    expect(await service.generateImages(retry)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+    dataOf(await service.generateImages({ ...retry, startNew: true }))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends once when two retries of the same picture arrive together, and lets a later one through again', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    fixture.relay.mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }))
+    await service.generateImages(draw())
+    await fixture.idle(host)
+    const { outputs: [{ outputId: retryOutputId }] } = lastTurn(events)
+    const answers = await Promise.all([1, 2].map(() => service.generateImages(draw({ retryOutputId, startNew: true }))))
+    expect(answers.filter(({ ok }) => ok)).toHaveLength(1)
+    expect(answers.find(({ ok }) => !ok)).toMatchObject({ error: { code: 'STILL_RUNNING' } })
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+    // 没登记成的要把编号放开，不然这一张永远「还在做」。
+    expect(await service.generateImages(draw({ retryOutputId }))).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    dataOf(await service.generateImages(draw({ retryOutputId, startNew: true })))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(3)
+  })
+
+  it('shows an unanswered request after a restart and checking it sends nothing', async () => {
+    const fixture = await canvasServiceFixture()
+    const first = fixture.open()
+    fixture.relay.mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }))
+    const turn = dataOf(await first.service.generateImages(draw()))
+    await fixture.idle(first.host)
+    const again = fixture.open()
+    const [listed] = dataOf(await again.service.listTurns({ place: 'image' }))
+    expect(listed.outputs[0]).toMatchObject({ status: 'unconfirmed' })
+    const checked = dataOf(await again.service.checkOutput({ turnId: turn.turnId, outputId: turn.outputs[0].outputId }))
+    expect(checked.outputs[0].status).toBe('unconfirmed')
+    expect(checked.outputs[0].customerMessage).toMatch(/[一-鿿]/)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it('says nothing was charged only when the request never left', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    fixture.relay.mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }))
+    await service.generateImages(draw())
+    await fixture.idle(host)
+    const { outputs: [output] } = lastTurn(events)
+    if (output.status === 'failed') expect(output.charge).toBe('not-charged')
+    else expect(output.status).toBe('unconfirmed')
+  })
+
+  it('keeps the balance and safety answers apart and leaves the charge to the usage page', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: '用户额度不足, 剩余额度: ＄0.00', code: 'insufficient_user_quota' } }, 403))
+    await service.generateImages(draw())
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'insufficient-balance', charge: 'unknown' })
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: 'Your request was rejected by the safety system', code: 'moderation_blocked' } }, 400))
+    await service.generateImages(draw())
+    await fixture.idle(host)
+    const { outputs: [output] } = lastTurn(events)
+    expect(['rejected', 'failed']).toContain(output.status)
+    expect(output.charge).toBe('unknown')
+    expect(output.customerMessage).not.toMatch(/safety|rejected/)
+  })
+
+  it('stops only what is still waiting in line', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const gate = hold<Response>()
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    await service.generateImages(draw({ count: 4 }))
+    const queued = dataOf(await service.generateImages(draw()))
+    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+    for (const again of [{}, { startNew: true as const }]) {
+      expect(await service.generateImages(draw({ retryOutputId: queued.outputs[0].outputId, ...again }))).toMatchObject({ ok: false, error: { code: 'STILL_RUNNING' } })
+    }
+    expect(dataOf(await service.stopTurn({ turnId: queued.turnId })).outputs[0].outputId).toBe(queued.outputs[0].outputId)
+    await vi.waitFor(() => expect(lastTurn(events)).toMatchObject({ turnId: queued.turnId, outputs: [{ status: 'failed', charge: 'not-charged' }] }))
+    gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(4)
+    expect(dataOf(await service.listTurns({ place: 'image' }))[0].outputs.map(({ status }) => status)).toEqual(['done', 'done', 'done', 'done'])
+  })
+
+  it('drops the answer from the screen when the account changed while it was on its way', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const gate = hold<Response>()
+    fixture.relay.mockImplementationOnce(() => gate.promise)
+    await service.generateImages(draw())
+    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
+    await fixture.switchAccount(8)
+    const before = events.length
+    gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    expect(events).toHaveLength(before)
+    expect(dataOf(await service.listTurns({ place: 'image' }))).toEqual([])
+    expect(dataOf(await service.listAssets({ limit: 20 })).assets).toEqual([])
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it('still reports the result when the same person was signed in again meanwhile', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const gate = hold<Response>()
+    fixture.relay.mockImplementationOnce(() => gate.promise)
+    await service.generateImages(draw())
+    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
+    await fixture.switchAccount()
+    gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0].status).not.toBe('running')
+    expect(events.at(-1)).toMatchObject({ sessionRevision: fixture.state.revision })
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { name: 'reports it when nobody new signed in', userId: 7, reported: true },
+    { name: 'keeps it from someone else', userId: 8, reported: false },
+  ])('holds a result that arrives while the login is changing and $name', async ({ userId, reported }) => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const gate = hold<Response>()
+    fixture.relay.mockImplementationOnce(() => gate.promise)
+    await service.generateImages(draw())
+    await vi.waitFor(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
+    const before = events.length
+    fixture.login.switching = true
+    host.stop()
+    gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    expect(events).toHaveLength(before)
+    if (userId !== 7) await fixture.switchAccount(userId)
+    fixture.login.switching = false
+    await host.transitionSettled()
+    if (reported) expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'done', assetId: expect.any(String) })
+    else expect(events).toHaveLength(before)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it('tells the page that local work was cut short when the login did not change after all', async () => {
+    const fixture = await canvasServiceFixture({
+      upscale: (_bytes, _size, _factor, signal) => new Promise((_resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason), { once: true }) }),
+    })
+    const { service, host, events } = fixture.open()
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '杯子.png', bytes: await fixture.picture(20, 10) }))
+    const { workId } = dataOf(await service.upscalePicture({ assetId, factor: 2 }))
+    expect(host.activeWork()).toEqual({ paid: 0, local: 1 })
+    fixture.login.switching = true
+    host.stop()
+    await fixture.idle(host)
+    fixture.login.switching = false
+    await host.transitionSettled()
+    expect(events.at(-1)).toEqual({ type: 'local-work-finished', sessionRevision: fixture.state.revision, workId, customerMessage: '刚才没有做完，请再试一次。' })
+  })
+
+  it('does not send what was still waiting in line when the account changed', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const gate = hold<Response>()
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    await service.generateImages(draw({ count: 4 }))
+    await service.generateImages(draw())
+    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+    await fixture.switchAccount(8)
+    gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(4)
+    await fixture.switchAccount(7)
+    const [first, second] = dataOf(await service.listTurns({ place: 'image' }))
+    expect(first.outputs.every(({ status }) => status === 'done' || status === 'unconfirmed' || status === 'unsaved')).toBe(true)
+    expect(second.outputs[0]).toMatchObject({ status: 'failed', charge: 'not-charged' })
+  })
+
+  it('sends the references in the order they were given and refuses one that is not there', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const product = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(10, 10, [1, 2, 3, 255]) }))
+    const style = dataOf(await service.importPictureBytes({ name: '风格', bytes: await solidPng(10, 10, [9, 9, 9, 255]) }))
+    expect(await service.generateImages(draw({ referenceAssetIds: [missing] }))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    dataOf(await service.generateImages(draw({ referenceAssetIds: [product.assetId, style.assetId] })))
+    await fixture.idle(host)
+    const [[url, init]] = fixture.relay.mock.calls
+    expect(String(url)).toContain('/images/edits')
+    const pictures = [...(init!.body as FormData).entries()].filter(([, value]) => typeof value !== 'string').map(([, value]) => value as File)
+    const contents = await Promise.all(pictures.map(async (picture) => Buffer.from(await picture.arrayBuffer())))
+    expect(contents[0].equals(await solidPng(10, 10, [1, 2, 3, 255]))).toBe(true)
+    expect(contents[1].equals(await solidPng(10, 10, [9, 9, 9, 255]))).toBe(true)
+  })
+
+  it('keeps the shape of the first reference when no ratio was chosen', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '横的', bytes: await solidPng(32, 16) }))
+    const turn = dataOf(await service.generateImages(draw({ ratio: undefined, referenceAssetIds: [assetId] })))
+    expect(turn.ratio).toBeUndefined()
+    await fixture.idle(host)
+    const [width, height] = String((fixture.relay.mock.calls[0][1]!.body as FormData).get('size')).split('x').map(Number)
+    expect(width / height).toBeCloseTo(2, 1)
+  })
+
+  it('refuses an unknown model or ratio before anything is registered', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    expect(await service.generateImages(draw({ modelId: 'gpt-image-99' }))).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE' } })
+    expect(await service.generateImages(draw({ ratio: '7:5' }))).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE' } })
+    expect(dataOf(await service.listTurns({ place: 'image' }))).toEqual([])
+    expect(fixture.relay).not.toHaveBeenCalled()
+  })
+
+  it('keeps a finished picture that could not be written, then stores it without paying again', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const publish = vi.spyOn(results, 'publishGenerationResult').mockRejectedValueOnce(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    const turn = dataOf(await service.generateImages(draw()))
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'unsaved' })
+    publish.mockRestore()
+    const checked = dataOf(await service.checkOutput({ turnId: turn.turnId, outputId: turn.outputs[0].outputId }))
+    expect(checked.outputs[0]).toMatchObject({ status: 'done' })
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not leave a round on running when the drive goes away before the answer', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const gate = hold<Response>()
+    fixture.relay.mockImplementationOnce(() => gate.promise)
+    const turn = dataOf(await service.generateImages(draw()))
+    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
+    const away = `${fixture.account()}-away`
+    fs.renameSync(fixture.account(), away)
+    gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'unconfirmed' })
+    if (fs.existsSync(fixture.account())) await fs.promises.rm(fixture.account(), { recursive: true, force: true })
+    fs.renameSync(away, fixture.account())
+    const checked = dataOf(await service.checkOutput({ turnId: turn.turnId, outputId: turn.outputs[0].outputId }))
+    expect(checked.outputs[0]).toMatchObject({ status: 'done' })
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('canvas service: models', () => {
+  it('lists the drawing models of the account and picks the cheapest group for each', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const { image, video } = dataOf(await service.getGenerationOptions())
+    expect(image.map(({ id }) => id)).toEqual(['openai', 'google'])
+    expect(video).toEqual([])
+    await service.generateImages(draw())
+    await fixture.idle(host)
+    expect(fixture.modelSource.listGroups).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('canvas service: editing and kits', () => {
+  it('sends a mask of the picture size and refuses an empty selection without sending', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const source = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) }))
+    const base = { assetId: source.assetId, modelId: 'gpt-image-2', count: 1 }
+    expect(await service.editImage({ ...base, clientRequestId: randomUUID(), recipe: { tool: 'mask', prompt: '换成蓝色', strokes: [] } }))
+      .toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
+    expect(fixture.relay).not.toHaveBeenCalled()
+    const strokes = [{ tool: 'brush' as const, points: [[0.2, 0.5], [0.8, 0.5]] as const, width: 0.1 }]
+    dataOf(await service.editImage({ ...base, clientRequestId: randomUUID(), recipe: { tool: 'mask', prompt: '换成蓝色', strokes } }))
+    await fixture.idle(host)
+    const form = fixture.relay.mock.calls[0][1]!.body as FormData
+    const mask = Buffer.from(await (form.get('mask') as File).arrayBuffer())
+    expect([mask.readUInt32BE(16), mask.readUInt32BE(20)]).toEqual([40, 20])
+    expect(lastTurn(events)).toMatchObject({ place: 'edit', prompt: '换成蓝色' })
+    expect(dataOf(await service.listAssets({ limit: 1 })).assets[0]).toMatchObject({ origin: 'edited' })
+  })
+
+  /** 文件很小、尺寸很大的图：真的画一张要占几百 MB，这里只改文件头。 */
+  async function hugePng(width: number, height: number): Promise<Buffer> {
+    const bytes = await solidPng(1, 1)
+    bytes.writeUInt32BE(width, 16)
+    bytes.writeUInt32BE(height, 20)
+    return bytes
+  }
+
+  it('refuses a picture with too many pixels before taking memory, in plain words and without sending', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, events } = fixture.open()
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '很大', bytes: await hugePng(9_000, 9_000) }))
+    const customerMessage = '这张图片的尺寸太大了，请换一张小一点的。'
+    const refused = { ok: false, error: { code: 'PICTURE_UNSUPPORTED', customerMessage } }
+    const strokes = [{ tool: 'brush' as const, points: [[0.2, 0.5], [0.8, 0.5]] as const, width: 0.1 }]
+    expect(await service.editImage({ assetId, modelId: 'gpt-image-2', count: 1, clientRequestId: randomUUID(), recipe: { tool: 'mask', prompt: '换成蓝色', strokes } }))
+      .toMatchObject(refused)
+    expect(await service.cropPicture({ assetId, box: { x: 0, y: 0, width: 10, height: 10 } })).toMatchObject(refused)
+    const { workId } = dataOf(await service.cutoutPicture({ assetId }))
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: 'local-work-finished', workId, customerMessage })))
+    expect(fixture.relay).not.toHaveBeenCalled()
+  })
+
+  it('refuses to extend a thin picture into a huge one', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const bytes = await hugePng(1, 12_000)
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '细长', bytes }))
+    fixture.decoded.set(bytes.toString('base64'), { width: 1, height: 12_000, rgba: new Uint8Array(48_000) })
+    expect(await service.editImage({ assetId, modelId: 'gpt-image-2', count: 1, clientRequestId: randomUUID(), recipe: { tool: 'extend', prompt: '', sides: ['left', 'right'] } }))
+      .toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED', customerMessage: '扩出来的图会太大，请换一张小一点的。' } })
+    expect(fixture.relay).not.toHaveBeenCalled()
+  })
+
+  it('makes one request for each kit picture and labels which one it is', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const product = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) }))
+    dataOf(await service.generateKit({ clientRequestId: randomUUID(), modelId: 'gpt-image-2', productAssetId: product.assetId, items: ['main', 'banner'] }))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+    expect(lastTurn(events).outputs.map(({ kitItem }) => kitItem)).toEqual(['main', 'banner'])
+  })
+})
+
+describe('canvas service: asking before a kit picture is paid for twice', () => {
+  const dropped = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } })
+
+  async function kitFixture() {
+    const fixture = await canvasServiceFixture()
+    const opened = fixture.open()
+    const product = dataOf(await opened.service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) }))
+    const kit = (items: CanvasGenerateKitInput['items'], extra: Partial<CanvasGenerateKitInput> = {}): CanvasGenerateKitInput => (
+      { clientRequestId: randomUUID(), modelId: 'gpt-image-2', productAssetId: product.assetId, items, ...extra }
+    )
+    return { fixture, ...opened, product, kit }
+  }
+
+  const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } }
+
+  it('sends nothing while the last one is unconfirmed, also for a mixed choice and after a restart', async () => {
+    const { fixture, service, host, events, kit } = await kitFixture()
+    fixture.relay.mockRejectedValueOnce(dropped())
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'unconfirmed', kitItem: 'main' })
+    expect(await service.generateKit(kit(['main']))).toMatchObject(unresolved)
+    expect(await service.generateKit(kit(['poster', 'main']))).toMatchObject(unresolved)
+    const again = fixture.open()
+    expect(await again.service.generateKit(kit(['main']))).toMatchObject(unresolved)
+    expect(await again.service.generateKit(kit(['main', 'poster']))).toMatchObject(unresolved)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+    expect(dataOf(await again.service.listTurns({ place: 'kit' }))).toHaveLength(1)
+    dataOf(await again.service.generateKit(kit(['main', 'poster'], { startNew: true })))
+    await fixture.idle(again.host)
+    expect(fixture.relay).toHaveBeenCalledTimes(3)
+  })
+
+  it('recognises the same product picture when it was picked again', async () => {
+    const { fixture, service, host, kit } = await kitFixture()
+    fixture.relay.mockRejectedValueOnce(dropped())
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    const { assetId: productAssetId } = dataOf(await service.importPictureBytes({ name: '又选了一遍', bytes: await solidPng(40, 20) }))
+    expect(await service.generateKit(kit(['main'], { productAssetId }))).toMatchObject(unresolved)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks as well when the last one was paid for but could not be stored', async () => {
+    const { fixture, service, host, events, kit } = await kitFixture()
+    const publish = vi.spyOn(results, 'publishGenerationResult').mockRejectedValueOnce(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    const turn = dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    publish.mockRestore()
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'unsaved' })
+    expect(await service.generateKit(kit(['main']))).toMatchObject(unresolved)
+    expect(dataOf(await service.checkOutput({ turnId: turn.turnId, outputId: turn.outputs[0].outputId })).outputs[0]).toMatchObject({ status: 'done' })
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not ask for another picture kind, another product or after a finished one', async () => {
+    const { fixture, service, host, kit } = await kitFixture()
+    dataOf(await service.generateKit(kit(['banner'])))
+    await fixture.idle(host)
+    dataOf(await service.generateKit(kit(['banner'])))
+    await fixture.idle(host)
+    fixture.relay.mockRejectedValueOnce(dropped())
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    dataOf(await service.generateKit(kit(['poster'])))
+    const { assetId: productAssetId } = dataOf(await service.importPictureBytes({ name: '盘子', bytes: await solidPng(20, 40) }))
+    dataOf(await service.generateKit(kit(['main'], { productAssetId })))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(5)
+  })
+
+  it('sends once when two clicks for the same picture arrive together', async () => {
+    const { fixture, service, host, kit } = await kitFixture()
+    const answers = await Promise.all([service.generateKit(kit(['main'])), service.generateKit(kit(['main', 'poster']))])
+    expect(answers.filter(({ ok }) => ok)).toHaveLength(1)
+    expect(answers.find(({ ok }) => !ok)).toMatchObject({ error: { code: 'STILL_RUNNING' } })
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(answers[0].ok ? 1 : 2)
+  })
+})
+
+describe('canvas service: local work', () => {
+  it('crops, cuts out and reports each local job once, without a request', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const source = dataOf(await service.importPictureBytes({ name: '杯子.png', bytes: await fixture.picture(20, 10) }))
+    const cropped = dataOf(await service.cropPicture({ assetId: source.assetId, box: { x: 0, y: 0, width: 10, height: 10 } }))
+    expect(cropped).toMatchObject({ width: 10, height: 10, origin: 'local' })
+    const { workId } = dataOf(await service.cutoutPicture({ assetId: source.assetId }))
+    await fixture.idle(host)
+    const finished = events.filter(({ type }) => type === 'local-work-finished')
+    expect(finished).toHaveLength(1)
+    expect(finished[0]).toMatchObject({ workId })
+    expect(await service.upscalePicture({ assetId: source.assetId, factor: 2 })).toMatchObject({ ok: false })
+    expect(dataOf(await service.getOverview()).features.upscale).toBe(false)
+    expect(fixture.relay).not.toHaveBeenCalled()
+  })
+
+  it('stores the enlarged picture and drops it when the account changed meanwhile', async () => {
+    const gate = hold<Buffer>()
+    const upscale = vi.fn(() => gate.promise)
+    const fixture = await canvasServiceFixture({ upscale })
+    const { service, host, events } = fixture.open()
+    const source = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(20, 10) }))
+    dataOf(await service.upscalePicture({ assetId: source.assetId, factor: 4 }))
+    await vi.waitFor(() => expect(upscale).toHaveBeenCalledWith(expect.any(Buffer), { width: 20, height: 10 }, 4, expect.any(AbortSignal)))
+    await fixture.switchAccount(8)
+    const before = events.length
+    gate.release(await solidPng(80, 40))
+    await fixture.idle(host)
+    expect(events).toHaveLength(before)
+    expect(dataOf(await service.listAssets({ limit: 20 })).assets).toEqual([])
+  })
+})
+
+describe('canvas service: pictures in and out', () => {
+  it('imports from a dialog and says nothing when the customer closed it', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'CANCELLED' } })
+    fixture.dialogs.pickPictures.mockResolvedValue(['a.png', 'b.png'])
+    const { assets, skipped } = dataOf(await service.importPictures({ source: 'files', multiple: true }))
+    expect({ titles: assets.map(({ title }) => title), skipped }).toEqual({ titles: ['a', 'b'], skipped: 0 })
+    expect(await service.importPictures({ source: 'clipboard', multiple: false })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(await service.importPictureBytes({ name: 'x', bytes: Buffer.from('not a picture') })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
+  })
+
+  it('counts the picked pictures that could not be taken in, and fails when none could', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    fixture.dialogs.readPicture.mockImplementation(async (filePath) => ({ name: filePath, bytes: filePath === 'b.png' ? await solidPng(6, 4) : Buffer.from('not a picture') }))
+    fixture.dialogs.pickPictures.mockResolvedValue(['a.gif', 'b.png', 'c.txt'])
+    expect(dataOf(await service.importPictures({ source: 'files', multiple: true }))).toMatchObject({ assets: [{ title: 'b' }], skipped: 2 })
+    fixture.dialogs.pickPictures.mockResolvedValue(['a.gif'])
+    expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
+  })
+
+  it('goes on after a picture that could not be stored and says how many are there', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const assetIds: string[] = []
+    for (const name of ['一', '二', '三']) assetIds.push(dataOf(await service.importPictureBytes({ name, bytes: await solidPng(20, 10) })).assetId)
+    fixture.dialogs.pickSaveFolder.mockResolvedValue('C:/unit')
+    fixture.dialogs.addPicture.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('in use'))
+    expect(dataOf(await service.exportPictures({ assetIds: [...assetIds, missing] }))).toEqual({ saved: 2, failed: 2 })
+    expect(fixture.dialogs.addPicture.mock.calls.map(([, name]) => name)).toEqual(['一.png', '二.png', '三.png'])
+    fixture.dialogs.addPicture.mockRejectedValue(new Error('full'))
+    expect(await service.exportPictures({ assetIds })).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
+  })
+
+  it('exports one with a save dialog and several into a folder', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const first = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(20, 10) }))
+    const second = dataOf(await service.importPictureBytes({ name: '盘子', bytes: await solidPng(10, 20) }))
+    fixture.dialogs.pickSavePath.mockResolvedValue('C:/unit/out.png')
+    expect(dataOf(await service.exportPictures({ assetIds: [first.assetId] }))).toEqual({ saved: 1, failed: 0 })
+    expect(fixture.dialogs.pickSavePath).toHaveBeenCalledWith('杯子.png')
+    fixture.dialogs.pickSaveFolder.mockResolvedValue('C:/unit')
+    expect(dataOf(await service.exportPictures({ assetIds: [first.assetId, second.assetId] }))).toEqual({ saved: 2, failed: 0 })
+    expect(fixture.dialogs.addPicture.mock.calls.map(([, name]) => name)).toEqual(['杯子.png', '盘子.png'])
+  })
+
+  it('hands small pictures over as they are and shrinks the big ones', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const small = dataOf(await service.importPictureBytes({ name: '小', bytes: await solidPng(20, 10) }))
+    const large = dataOf(await service.importPictureBytes({ name: '大', bytes: await solidPng(900, 600) }))
+    expect(dataOf(await service.getAssetImage({ assetId: small.assetId, size: 'thumbnail' }))).toMatchObject({ width: 20, dataUrl: expect.stringMatching(/^data:image\/png;base64,/) })
+    expect(dataOf(await service.getAssetImage({ assetId: large.assetId, size: 'thumbnail' }))).toMatchObject({ width: 900, height: 600, dataUrl: 'data:image/jpeg;base64,c21hbGw=' })
+    expect(dataOf(await service.getAssetImage({ assetId: large.assetId, size: 'preview' })).dataUrl).toMatch(/^data:image\/png/)
+  })
+
+  it('makes a file name every system accepts', () => {
+    expect(buildPictureFileName('a/b:c?', 'png')).toBe('a b c.png')
+    expect(buildPictureFileName('CON', 'jpg')).toBe('图片.jpg')
+    expect(buildPictureFileName('..', 'webp')).toBe('图片.webp')
+    for (const title of ['con.txt', 'Nul .backup', 'lpt1.a.b', 'COM¹']) expect(buildPictureFileName(title, 'png')).toBe('图片.png')
+    for (const title of ['console.log', '杯子.con', 'com10']) expect(buildPictureFileName(title, 'png')).toBe(`${title}.png`)
+  })
+})
+
+describe('canvas service: boards, templates and the classic canvas', () => {
+  const document: CanvasBoardDocument = {
+    nodes: [{ id: 'a', kind: 'text', title: '文字', x: 0, y: 0, width: 200, height: 80, text: '你好', state: 'running', operationId: missing }], edges: [],
+  }
+
+  it('creates, saves, renames, deletes and restores a board and announces the list only when it changed', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, events } = fixture.open()
+    const { projectId, revision } = dataOf(await service.createProject({ name: '海报' }))
+    const listChanges = () => events.filter(({ type }) => type === 'projects-changed').length
+    expect(listChanges()).toBe(1)
+    const kept = { ...document, nodes: [{ ...document.nodes[0], state: 'failed' as const }] }
+    dataOf(await service.saveProject({ projectId, baseRevision: revision, document: kept }))
+    expect(listChanges()).toBe(1)
+    dataOf(await service.renameProject({ projectId, name: '新海报' }))
+    dataOf(await service.deleteProject({ projectId }))
+    expect(dataOf(await service.listProjects())).toEqual([])
+    dataOf(await service.restoreProject({ projectId }))
+    expect(dataOf(await service.listProjects())).toMatchObject([{ projectId, name: '新海报' }])
+    expect(dataOf(await fixture.open().service.openProject({ projectId }))).toMatchObject({ name: '新海报', document: kept })
+    expect(await service.openProject({ projectId: missing })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', retryable: false } })
+  })
+
+  it('saves a template without the running parts and opens a new board from it', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const { projectId } = dataOf(await service.createProject({ name: '海报' }))
+    dataOf(await service.saveProject({ projectId, baseRevision: 1, document }))
+    const { templateId } = dataOf(await service.saveTemplate({ projectId, name: '我的海报' }))
+    const used = dataOf(await service.useTemplate({ templateId }))
+    expect(used.projectId).not.toBe(projectId)
+    expect(used.document.nodes[0]).toMatchObject({ text: '你好' })
+    expect(used.document.nodes[0].operationId).toBeUndefined()
+    expect(dataOf(await service.listTemplates())).toMatchObject([{ templateId, origin: 'mine', title: '我的海报' }])
+    dataOf(await service.deleteTemplate({ templateId }))
+    expect(dataOf(await service.listTemplates())).toEqual([])
+  })
+
+  it('copies a classic canvas, keeps the original, and tells what did not come along', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const classicId = randomUUID()
+    const node = (id: string, kind: string, data: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ id, kind, position: { x: 10, y: 20 }, data, ...extra })
+    fixture.classic.list.mockResolvedValue([{
+      id: classicId, updatedAt: '2026-10-01T00:00:00.000Z',
+      workflow: {
+        schemaVersion: 2, name: '老画布',
+        nodes: [
+          node('g', 'group', { prompt: '一组' }, { width: 600, height: 400 }),
+          node('t', 'text', { prompt: '描述' }, { parentId: 'g' }),
+          node('p', 'image-generate', { prompt: '画', result: { kind: 'image', assetId: 'kept', width: 100, height: 200 } }),
+          node('q', 'image', { prompt: '', result: { kind: 'image', assetId: 'gone', width: 100, height: 100 } }),
+          node('v', 'video', { prompt: '动', result: { kind: 'video', assetId: 'movie' } }),
+          node('x', 'video-merge', { prompt: '' }),
+        ],
+        edges: [{ id: '1', source: 't', target: 'p' }, { id: '2', source: 'p', target: 'v' }, { id: '3', source: 't', target: 'p' }],
+      },
+    }])
+    fixture.classic.readPicture.mockImplementation(async (_userId, _projectId, assetId) => {
+      if (assetId === 'gone') throw new Error('missing')
+      return solidPng(7, 5)
+    })
+    const before = JSON.stringify(await fixture.classic.list(7))
+    expect(dataOf(await service.listClassicProjects())).toEqual([{ classicId, name: '老画布', updatedAt: '2026-10-01T00:00:00.000Z', nodeCount: 6 }])
+    const { project, skippedNodes, missingAssets } = dataOf(await service.importClassicProject({ classicId }))
+    expect({ skippedNodes, missingAssets, nodeCount: project.nodeCount }).toEqual({ skippedNodes: 2, missingAssets: 1, nodeCount: 4 })
+    const opened = dataOf(await service.openProject({ projectId: project.projectId }))
+    expect(isCanvasBoardDocument(opened.document)).toBe(true)
+    expect(opened.document.nodes.find(({ text }) => text === '描述')).toMatchObject({ x: 20, y: 40, groupId: 'n1' })
+    expect(opened.document.nodes.filter(({ kind }) => kind === 'image').map(({ assetId }) => assetId !== undefined)).toEqual([true, false])
+    expect(opened.document.edges).toHaveLength(1)
+    expect(dataOf(await service.listClassicProjects())[0].importedProjectId).toBe(project.projectId)
+    expect(JSON.stringify(await fixture.classic.list(7))).toBe(before)
+  })
+})
+
+describe('canvas service: copying a classic canvas once', () => {
+  it('hands a second call that comes meanwhile the same new canvas', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, events } = fixture.open()
+    const classicId = randomUUID()
+    fixture.classic.list.mockResolvedValue([{
+      id: classicId, updatedAt: '2026-10-01T00:00:00.000Z',
+      workflow: { schemaVersion: 2, name: '老画布', nodes: [{ id: 'p', kind: 'image', position: { x: 0, y: 0 }, data: { prompt: '', result: { kind: 'image', assetId: 'kept', width: 7, height: 5 } } }], edges: [] },
+    }])
+    const gate = hold<Buffer>()
+    fixture.classic.readPicture.mockImplementationOnce(() => gate.promise)
+    const calls = [service.importClassicProject({ classicId }), service.importClassicProject({ classicId })]
+    await vi.waitFor(() => expect(fixture.classic.readPicture).toHaveBeenCalled())
+    gate.release(await solidPng(7, 5))
+    const [first, second] = (await Promise.all(calls)).map(dataOf)
+    expect(second).toEqual(first)
+    expect(fixture.classic.readPicture).toHaveBeenCalledTimes(1)
+    expect(dataOf(await service.listProjects())).toHaveLength(1)
+    expect(events.filter(({ type }) => type === 'projects-changed')).toHaveLength(1)
+    // 导入完再点是客户又要一份，照样给。
+    expect(dataOf(await service.importClassicProject({ classicId })).project.projectId).not.toBe(first.project.projectId)
+  })
+})
+
+describe('canvas service: account and folder', () => {
+  it('rejects work that started before an account switch with the shared wording', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const gate = hold<readonly string[]>()
+    fixture.dialogs.pickPictures.mockImplementationOnce(() => gate.promise)
+    const pending = service.importPictures({ source: 'files', multiple: true })
+    await fixture.switchAccount(8)
+    gate.release(['a.png'])
+    await expect(pending).rejects.toThrow('账号正在切换')
+    expect(dataOf(await service.listAssets({ limit: 20 })).assets).toEqual([])
+  })
+
+  it('reports a folder that cannot be used instead of an empty library', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    await service.createProject({ name: '海报' })
+    const moved = `${fixture.account()}-away`
+    fs.renameSync(fixture.account(), moved)
+    expect(dataOf(await service.getOverview()).folderReady).toBe(false)
+    expect(await service.listProjects()).toMatchObject({ ok: false, error: { code: 'FOLDER_NOT_READY', retryable: true } })
+    fs.renameSync(moved, fixture.account())
+    expect(dataOf(await service.listProjects())).toHaveLength(1)
+  })
+
+  it('leaves no listener behind after it is disposed', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    host.dispose()
+    dataOf(await service.createProject({}))
+    expect(events).toEqual([])
+    expect(host.activeCount()).toBe(0)
+  })
+})
+

@@ -2246,6 +2246,18 @@ describe('billing and subscription requests', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(8)
   })
 
+  it('treats a balance purchase answer that does not say whether it worked as unanswered', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl
+      .mockResolvedValueOnce(jsonResponse({ message: 'ok', data: null }))
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '已达到购买上限' }))
+    await expect(client.purchaseSubscriptionWithBalance(3)).rejects.toBeInstanceOf(NewApiNetworkError)
+    const refused: unknown = await client.purchaseSubscriptionWithBalance(3).catch((error: unknown) => error)
+    expect(refused).not.toBeInstanceOf(NewApiNetworkError)
+    expect(requestDiagnosticsOf(refused)?.status).toBe(200)
+  })
+
   it('lists subscriptions, reads current subscriptions, and purchases a plan with balance', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)

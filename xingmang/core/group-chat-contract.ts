@@ -10,6 +10,7 @@ export const GROUP_CHAT_LIMITS = {
   folderFiles: 20_000,
   textLength: 100_000,
   members: 8,
+  images: 8,
 } as const
 
 export type GroupChatErrorCode =
@@ -143,6 +144,8 @@ export interface GroupChatView {
   readonly attachments: readonly GroupChatAttachmentView[]
   readonly folder: GroupChatFolderView
   readonly omitted: readonly GroupChatOmission[]
+  /** 客户点过「仍要提供」：可能含密钥的文件也给了 AI，不能再说没带。 */
+  readonly secretFilesIncluded: boolean
   /** answers：几家都只回了话，按普通群聊排；versions：有成品，并排摆出来挑。 */
   readonly presentation: 'versions' | 'answers'
   readonly members: readonly GroupChatMemberView[]
@@ -150,6 +153,8 @@ export interface GroupChatView {
   readonly adoption: GroupChatAdoptionView | null
   /** 写入到一半没成、还没能恢复原样的文件。不空时不能写入和删除，界面给「重试」，调 undoAdoption。 */
   readonly unrestoredFiles: readonly string[]
+  /** 正在写进项目，0 到 100；没在写是 null。文件多的要几十秒。 */
+  readonly writePercent: number | null
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -165,6 +170,25 @@ export interface GroupChatSnapshot {
 /** 只要指明哪个群聊的那几种。 */
 export interface GroupChatGroupInput {
   readonly groupId: string
+}
+
+/** 群聊里用过的文件夹。界面只拿编号和名字。 */
+export interface GroupChatFolder {
+  readonly folderId: string
+  readonly name: string
+}
+
+export interface GroupChatChooseImagesInput {
+  /** 已经加了几张，跟这次选的一起不超过上限。 */
+  readonly attached: number
+}
+
+export interface GroupChatShowInFolderInput {
+  readonly groupId: string
+  /** 不写就打开项目文件夹；写了就在文件夹里选中这个文件。 */
+  readonly relativePath?: string
+  /** 看的是哪一版存着的文件；不写就是项目里现在那一份。 */
+  readonly version?: GroupChatVersionRef
 }
 
 export interface GroupChatInspectFolderInput {
@@ -240,6 +264,19 @@ export interface GroupChatVersionDetail extends GroupChatVersionRef {
   readonly pages: readonly string[]
 }
 
+export interface GroupChatPagePictureInput extends GroupChatVersionInput {
+  readonly device: 'desktop' | 'phone'
+}
+
+/** 那一版的首页画成的图。界面里只放图，不放网页本身。 */
+export interface GroupChatPagePicture extends GroupChatVersionRef {
+  readonly device: 'desktop' | 'phone'
+  /** data: 开头的图片地址，直接放进 img。 */
+  readonly url: string
+  readonly width: number
+  readonly height: number
+}
+
 export interface GroupChatPreviewAdoptionInput extends GroupChatVersionInput {
   /** 「不使用文件夹」的群聊在写入时才问放到哪里，别的群聊不用写。 */
   readonly destination?: Exclude<GroupChatFolderInput, { readonly kind: 'none' }>
@@ -296,12 +333,21 @@ export interface GroupChatDeletionPreview {
   readonly unusedVersions: readonly GroupChatVersionRef[]
 }
 
-export type GroupChatEvent =
+/** 带着是哪一次登录的，换了账号以后晚到的由公用部分丢掉。 */
+export type GroupChatEvent = { readonly sessionRevision: number } & (
   | { readonly type: 'group-updated'; readonly group: GroupChatView }
   | { readonly type: 'group-removed'; readonly groupId: string }
-  | { readonly type: 'account-scope-reset'; readonly snapshot: GroupChatSnapshot }
+)
 
 export interface GroupChatDomainService {
+  /** 用过的在前。 */
+  listFolders(): Promise<UiResult<readonly GroupChatFolder[], GroupChatErrorCode>>
+  /** 打开系统的文件夹选择窗口。取消是 null。 */
+  chooseFolder(): Promise<UiResult<GroupChatFolder | null, GroupChatErrorCode>>
+  /** 打开系统的图片选择窗口。过大的缩小以后再存。取消是空的。 */
+  chooseImages(input: GroupChatChooseImagesInput): Promise<UiResult<readonly ChatMessageAttachmentInput[], GroupChatErrorCode>>
+  /** 只在文件夹里指给客户看，不替客户打开 AI 写的文件。 */
+  showInFolder(input: GroupChatShowInFolderInput): Promise<UiResult<{ readonly shown: true }, GroupChatErrorCode>>
   getSnapshot(): Promise<UiResult<GroupChatSnapshot, GroupChatErrorCode>>
   listMembers(): Promise<UiResult<readonly GroupChatMemberOption[], GroupChatErrorCode>>
   inspectFolder(input: GroupChatInspectFolderInput): Promise<UiResult<GroupChatFolderInspection, GroupChatErrorCode>>
@@ -318,6 +364,8 @@ export interface GroupChatDomainService {
   /** 换到旧的一版。下一次修改从这一版接着改。 */
   selectVersion(input: GroupChatVersionInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   describeVersion(input: GroupChatVersionInput): Promise<UiResult<GroupChatVersionDetail, GroupChatErrorCode>>
+  /** 要一两秒。没有网页的那一版返回 null，按文件清单显示。 */
+  getPagePicture(input: GroupChatPagePictureInput): Promise<UiResult<GroupChatPagePicture | null, GroupChatErrorCode>>
   previewAdoption(input: GroupChatPreviewAdoptionInput): Promise<UiResult<GroupChatAdoptionPreview, GroupChatErrorCode>>
   adopt(input: GroupChatAdoptInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
   undoAdoption(input: GroupChatGroupInput): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>

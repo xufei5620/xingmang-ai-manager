@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { UiResult } from '../../../core/index'
+import { useCallback, useEffect, useState } from 'react'
+import type { UiActionHint, UiResult } from '../../../core/index'
+import { useLatestRequest } from '../latest-request'
 
 export type Loaded<T> =
   | { readonly status: 'loading' }
-  | { readonly status: 'failed'; readonly message: string }
+  | { readonly status: 'failed'; readonly message: string; readonly actionHint?: UiActionHint }
   | { readonly status: 'ready'; readonly value: T }
 
 const unexpectedMessage = '暂时读不到，请稍后重试。'
@@ -23,20 +24,20 @@ export async function settle<T, TCode extends string>(call: () => Promise<UiResu
  */
 export function useLoaded<T, TCode extends string>(load: () => Promise<UiResult<T, TCode>>): { readonly data: Loaded<T>; refresh(): void; retry(): void } {
   const [data, setData] = useState<Loaded<T>>({ status: 'loading' })
-  const sequence = useRef(0)
+  const latest = useLatestRequest()
   const read = useCallback((quiet: boolean) => {
-    const id = sequence.current += 1
+    const current = latest.begin()
     if (!quiet) setData({ status: 'loading' })
     void settle(load).then((result) => {
-      if (id !== sequence.current) return
+      if (!current()) return
       if (result.ok) setData({ status: 'ready', value: result.data })
-      else setData((current) => (quiet && current.status === 'ready' ? current : { status: 'failed', message: result.error.customerMessage }))
+      else setData((shown) => (quiet && shown.status === 'ready' ? shown : { status: 'failed', message: result.error.customerMessage, actionHint: result.error.actionHint }))
     })
-  }, [load])
+  }, [latest, load])
   useEffect(() => {
     read(false)
-    return () => { sequence.current += 1 }
-  }, [read])
+    return latest.invalidate
+  }, [latest, read])
   const refresh = useCallback(() => read(true), [read])
   const retry = useCallback(() => read(false), [read])
   return { data, refresh, retry }

@@ -257,7 +257,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
     <AppShell
       platform={platform}
       theme={theme}
-      insideApp={sidebarApps.some(({ id }) => id === highlightId)}
+      insideApp={Boolean(findPreviewPage(activeId)?.insideApp) || sidebarApps.some(({ id }) => id === highlightId)}
       onBack={activeId === 'home' ? undefined : goBack}
       overHero={!page.failed && (activeId === 'home' || Boolean(findPreviewPage(activeId)?.overHero))}
       windowActions={host}

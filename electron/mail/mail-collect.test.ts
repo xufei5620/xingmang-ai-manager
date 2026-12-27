@@ -1,0 +1,203 @@
+import { describe, expect, it } from 'vitest'
+import { collectFrequentSenders, collectMailbox, countSenders, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, readSenderCount, resolveMissedSince, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
+import { localDay } from './mail-dates'
+import type { MailRuleSettings } from './mail-rules'
+import { canReuseMail, reviewMail } from './mail-run'
+import { createFakeMailbox, type FakeMail } from './mailbox-server.test-support'
+
+const mailbox: MailboxAccess = { mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'code-123456' }
+const now = new Date('2026-12-26T08:00:00Z')
+const since = new Date('2026-12-25T08:00:00Z')
+const rules: MailRuleSettings = { filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: ['离婚'], isSenderBlocked: (address) => address === 'blocked@a.test', customRules: 'rules-1' }
+
+function mail(uid: number, minutesAgo: number, text = '请提供报价。', extra: Partial<FakeMail> = {}): FakeMail {
+  return { uid, receivedAt: new Date(now.getTime() - minutesAgo * 60_000), from: '陈越 <chen@example.test>', subject: '茶杯', text, ...extra }
+}
+
+async function collect(mails: FakeMail[], isKnown: (mailId: string) => boolean = () => false) {
+  const server = createFakeMailbox({ mails, credential: 'code-123456' })
+  const received: ReceivedMail[] = []
+  const result = await collectMailbox({ mailbox, since, isKnown, onMail: (item) => received.push(item), signal: new AbortController().signal, openSocket: server.openSocket, budget: createRunBudget() })
+  return { ...result, received, server }
+}
+
+describe('collectMailbox', () => {
+  it('reads the last 24 hours, newest first, and never touches the mailbox', async () => {
+    const { received, skipped, server } = await collect([mail(1, 24 * 60 + 1), mail(2, 24 * 60 - 1), mail(3, 5)])
+    expect(received.map(({ mailId }) => mailId)).toEqual([createMailId('mailbox-1', '7', 3), createMailId('mailbox-1', '7', 2)])
+    expect(received[0]).toMatchObject({ sender: { name: '陈越', address: 'chen@example.test' }, subject: '茶杯', fullText: '请提供报价。', truncated: false, linkCount: 0 })
+    expect(skipped).toBe(0)
+    expect(server.forbidden).toEqual([])
+    expect(server.hosts).toEqual(['imap.qq.com'])
+  })
+
+  it('does not download mail it already has', async () => {
+    const known = createMailId('mailbox-1', '7', 3)
+    const { received, knownIds, server } = await collect([mail(2, 60), mail(3, 5)], (mailId) => mailId === known)
+    expect(knownIds).toEqual([known])
+    expect(received).toHaveLength(1)
+    expect(server.commands.filter((line) => line.includes('BODY.PEEK') && line.includes(' 3 '))).toEqual([])
+  })
+
+  it('hands over the whole subject, however long', async () => {
+    const { received } = await collect([mail(1, 5, '请看。', { subject: `${'茶'.repeat(301)}离婚` })])
+    expect(received[0]!.subject.endsWith('离婚')).toBe(true)
+    expect(screenMail(mailbox, received[0]!, rules, () => false)).toMatchObject({ reason: 'custom' })
+    // 长得离谱、标题栏没拿全的，后面有没有就不知道了。
+    const long = await collect([mail(1, 5, '请看。', { subject: 'a'.repeat(20_000) })])
+    expect(screenMail(mailbox, long.received[0]!, rules, () => false)).toMatchObject({ state: 'waiting', isPartial: true, checkedKeywords: [] })
+  })
+
+  it('takes the newest 50 and counts the rest', async () => {
+    const { received, skipped } = await collect(Array.from({ length: 60 }, (_value, index) => mail(index + 1, 60 - index)))
+    expect(received).toHaveLength(MAX_NEW_MAILS)
+    expect(skipped).toBe(10)
+    expect(received[0]!.mailId).toBe(createMailId('mailbox-1', '7', 60))
+  })
+
+  it('counts what it left also when a day brought thousands', async () => {
+    const { received, skipped } = await collect(Array.from({ length: 2_300 }, (_value, index) => mail(index + 1, (2_300 - index) / 2)))
+    expect(received).toHaveLength(MAX_NEW_MAILS)
+    expect(skipped).toBe(2_300 - MAX_NEW_MAILS)
+  })
+
+  it('uses the page when the plain text is empty and masks every link', async () => {
+    const { received } = await collect([mail(1, 5, '', { subject: '看 https://a.test/x', html: `<p>打开<a href="https://phish.test/login">这里</a>${'。'.repeat(40)}</p><img src="https://track.bad/1.gif">` })])
+    expect(received[0]!.subject).toBe('看 [链接：a.test]')
+    expect(received[0]!.fullText).toContain('这里[链接：phish.test]')
+    expect(received[0]!.linkCount).toBe(2)
+  })
+
+  it('keeps what it has when the time is up, and counts the rest', async () => {
+    for (const { texts, expected } of [{ texts: 0, expected: null }, { texts: 12, expected: 12 }]) {
+      const timeUp = new AbortController()
+      let downloaded = 0
+      const server = createFakeMailbox({
+        mails: Array.from({ length: 60 }, (_value, index) => mail(index + 1, 60 - index)), credential: 'code-123456',
+        answer(command, parameters) {
+          if (command !== 'UID FETCH' || !parameters.includes('BODY.PEEK[1]')) return undefined
+          downloaded += 1
+          if (downloaded <= texts) return undefined
+          timeUp.abort()
+          return 'silent'
+        },
+      })
+      const received: ReceivedMail[] = []
+      const work = collectMailbox({ mailbox, since, isKnown: () => false, onMail: (item) => received.push(item), signal: new AbortController().signal, timeUp: timeUp.signal, openSocket: server.openSocket })
+      if (expected === null) await expect(work).rejects.toMatchObject({ failure: 'unreachable' })
+      else expect(await work).toEqual({ knownIds: [], skipped: 60 - expected })
+      expect(received.map(({ mailId }) => mailId)).toEqual(Array.from({ length: texts }, (_value, index) => createMailId('mailbox-1', '7', 60 - index)))
+    }
+  })
+
+  it('keeps nothing when it was stopped for another reason', async () => {
+    const controller = new AbortController()
+    const server = createFakeMailbox({
+      mails: [mail(1, 9), mail(2, 5)], credential: 'code-123456',
+      answer(command, parameters) {
+        if (command !== 'UID FETCH' || !parameters.startsWith('1 (') || !parameters.includes('BODY.PEEK[1]')) return undefined
+        controller.abort()
+        return 'silent'
+      },
+    })
+    await expect(collectMailbox({ mailbox, since, isKnown: () => false, onMail: () => undefined, signal: controller.signal, timeUp: new AbortController().signal, openSocket: server.openSocket })).rejects.toMatchObject({ failure: 'unreachable' })
+  })
+
+  it('refuses an address that does not belong to the provider', async () => {
+    const server = createFakeMailbox({ mails: [], credential: 'x' })
+    expect(() => openMailbox({ ...mailbox, address: 'lin@evil.test' }, { signal: new AbortController().signal, openSocket: server.openSocket })).toThrow()
+    expect(server.hosts).toEqual([])
+  })
+})
+
+describe('resolveWindowStart', () => {
+  it('closes a small gap but does not go back days', () => {
+    const startAfter = (receivedUntil: string | null) => resolveWindowStart(now, { receivedUntil })
+    expect(startAfter(null)).toEqual(since)
+    expect(startAfter('2026-12-25T07:50:00Z')).toEqual(new Date('2026-12-25T07:50:00Z'))
+    expect(startAfter('2026-12-20T07:50:00Z')).toEqual(since)
+    expect(startAfter('2026-12-26T07:50:00Z')).toEqual(since)
+  })
+
+  it('goes back to where a mailbox that was down had stopped, as far as the reports are kept', () => {
+    const received = '2026-12-24T08:00:00.000Z'
+    // 早上收过、下午没连上：收过的那段不算漏掉的。
+    expect(resolveMissedSince(now, { receivedUntil: '2026-12-26T07:00:00.000Z' })).toBe('2026-12-26T07:00:00.000Z')
+    expect(resolveMissedSince(now, { receivedUntil: null })).toBe('2026-12-25T08:00:00.000Z')
+    expect(resolveMissedSince(now, { receivedUntil: '2026-12-25T07:50:00.000Z' })).toBe('2026-12-25T07:50:00.000Z')
+    // 软件停了很多天的照旧不补。
+    expect(resolveMissedSince(now, { receivedUntil: '2026-12-01T08:00:00.000Z' })).toBe('2026-12-25T08:00:00.000Z')
+    expect(resolveMissedSince(now, { receivedUntil: received, missedSince: received })).toBe(received)
+    expect(resolveWindowStart(now, { receivedUntil: received, missedSince: received })).toEqual(new Date(received))
+    expect(resolveWindowStart(now, { receivedUntil: null, missedSince: '2026-12-26T07:00:00.000Z' })).toEqual(since)
+    expect(resolveWindowStart(now, { receivedUntil: null, missedSince: '2026-12-01T07:00:00.000Z' })).toEqual(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6))
+  })
+})
+
+describe('screenMail', () => {
+  const received: ReceivedMail = { mailId: 'a'.repeat(32), sender: { name: '陈越', address: 'chen@example.test' }, receivedAt: now, subject: '茶杯', fullText: '请提供报价。', truncated: false, linkCount: 0 }
+  const screen = (change: Partial<ReceivedMail>) => screenMail(mailbox, { ...received, ...change }, rules, (address) => address === 'boss@a.test')
+
+  it('checks the whole text before cutting it', () => {
+    const padding = '正文。'.repeat(2_000)
+    expect(screen({ fullText: `${padding}本期账单已出` })).toEqual({ mailId: received.mailId, mailboxId: 'mailbox-1', reason: 'bank' })
+    expect(screen({ fullText: `${padding}离婚` })).toMatchObject({ reason: 'custom' })
+    const kept = screen({ fullText: padding })
+    expect(kept).toMatchObject({ state: 'waiting', truncated: true })
+    expect('text' in kept && kept.text.length).toBeLessThanOrEqual(4_000)
+  })
+
+  it('checks the whole subject before cutting it', () => {
+    const padding = '茶'.repeat(301)
+    expect(screen({ subject: `${padding}离婚` })).toMatchObject({ reason: 'custom' })
+    expect(screen({ subject: `${padding}本期账单已出` })).toMatchObject({ reason: 'bank' })
+    const kept = screen({ subject: `${padding}最后` })
+    expect(kept).toMatchObject({ state: 'waiting', truncated: true })
+    expect('subject' in kept && kept.subject).toBe('茶'.repeat(300))
+  })
+
+  it('does not vouch for a part that was never downloaded', () => {
+    const kept = screen({ truncated: true })
+    expect(kept).toMatchObject({ truncated: true, isPartial: true, checkedKeywords: [] })
+    expect('state' in kept && [reviewMail(kept, rules), canReuseMail(kept, rules), reviewMail(kept, { ...rules, blockedKeywords: [] })]).toEqual(['unverifiable', true, 'allowed'])
+  })
+
+  it('keeps nothing but the reason of a blocked mail', () => {
+    expect(Object.keys(screen({ subject: '您的验证码', fullText: '839201' }))).toEqual(['mailId', 'mailboxId', 'reason'])
+    expect(screen({ sender: { name: 'x', address: 'blocked@a.test' } })).toMatchObject({ reason: 'custom' })
+  })
+
+  it('marks foreign mail, important people and fake official senders', () => {
+    expect(screen({ subject: 'Photos', fullText: 'Could you please let us know by January 5 whether we may print them?' })).toMatchObject({ foreignLanguage: '英文' })
+    expect(screen({ sender: { name: '老板', address: 'boss@a.test' } })).toMatchObject({ important: true })
+    expect(screen({ sender: { name: 'QQ邮箱安全中心', address: 'a@b.test' } })).toMatchObject({ impersonation: expect.stringContaining('QQ 邮箱') as string })
+  })
+})
+
+describe('countSenders', () => {
+  const day = localDay(now)
+  const chen = { address: 'chen@example.test', name: '陈越' }
+  const from = (daysAgo: number, address = chen.address) => ({ address, name: '新名字', receivedAt: new Date(now.getTime() - daysAgo * 86_400_000) })
+
+  it('keeps thirty days and nothing older', () => {
+    expect(countSenders([{ ...chen, days: [[day - 1, 2], [day - 29, 3], [day - 30, 40]] }], [from(0), from(1)], now)).toEqual([{ ...chen, days: [[day - 1, 3], [day - 29, 3], [day, 1]] }])
+    expect(countSenders([{ ...chen, days: [[day - 30, 40]] }], [from(31, 'old@a.test')], now)).toEqual([])
+    expect(readSenderCount({ ...chen, days: [[day, 1], [day - 29, 3], [day - 30, 40]] }, now)).toBe(4)
+  })
+
+  it('puts who writes most first and leaves out who has no address', () => {
+    const counted = countSenders([], [from(0, 'a@a.test'), from(1, 'b@a.test'), from(2, 'b@a.test'), from(0, '')], now)
+    expect(counted.map(({ address }) => address)).toEqual(['b@a.test', 'a@a.test'])
+  })
+})
+
+describe('collectFrequentSenders', () => {
+  it('counts who writes most, day by day', async () => {
+    const server = createFakeMailbox({ credential: 'code-123456', mails: [mail(1, 24 * 60 + 5), mail(2, 5), mail(3, 5, 'x', { from: 'Mia <mia@mag.test>' })] })
+    const today = localDay(mail(2, 5).receivedAt)
+    const session = await openMailbox(mailbox, { signal: new AbortController().signal, openSocket: server.openSocket })
+    expect(await collectFrequentSenders(session, now)).toEqual([{ address: 'chen@example.test', name: '陈越', days: [[today, 1], [today - 1, 1]] }, { address: 'mia@mag.test', name: 'Mia', days: [[today, 1]] }])
+    session.close()
+    expect(server.commands.some((line) => /SUBJECT|BODY\.PEEK\[\d/.test(line))).toBe(false)
+  })
+})

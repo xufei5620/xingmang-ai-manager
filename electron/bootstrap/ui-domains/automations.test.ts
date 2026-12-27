@@ -1,0 +1,354 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { safeStorage } from 'electron'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createAccountWorkGate } from '../../account-work-gate'
+import type { CustomerNotification } from '../../desktop-notifications'
+import { createFakeHostedChatPort } from '../../native-chat/internal/fake.test-support'
+import type { HostedChats } from '../../native-chat/internal/types'
+import type { AutomationDomainEvent, AutomationTaskDraft } from '../../ui-bridge/core/automation-contract'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
+import { automationsDomain } from '../../ui-bridge/domains/automations'
+import { createAutomationsRuntime } from './automations'
+import { createUiDomainsHost } from './host'
+import type { UiDomainEnvironment, UiDomainHostParts } from './types'
+import { resolveUnattendedParts } from './unattended'
+
+const picked = vi.hoisted(() => ({ canceled: false, filePaths: [] as string[] }))
+vi.mock('electron', () => ({
+  dialog: { showOpenDialog: async () => picked },
+  ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {},
+  safeStorage: {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
+    encryptString: (text: string) => Buffer.from(Buffer.from(text).toString('hex')),
+    decryptString: (data: Buffer) => Buffer.from(data.toString(), 'hex').toString(),
+  },
+}))
+
+const alice: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision: 1 }
+const bob: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
+const number = '00000000-0000-4000-8000-000000000001'
+const draft: AutomationTaskDraft = {
+  templateId: null, title: '日报', content: '做日报', schedule: { frequency: 'daily', time: '09:00' },
+  providerId: 'codex', folderId: null, notifyOnCompletion: true,
+}
+const directories: string[] = []
+
+function createDirectory(): string {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-automations-')))
+  directories.push(directory)
+  return directory
+}
+
+const unused = (() => { throw new Error('unused') }) as never
+
+function createHostParts(parts: Partial<UiDomainHostParts> = {}): UiDomainHostParts {
+  return {
+    userDataDirectory: parts.userDataDirectory ?? createDirectory(),
+    platform: process.platform,
+    runtimeLog: { log: vi.fn(), exception: vi.fn() },
+    accountWork: unused, accountSessionReady: Promise.resolve(), readAccountLease: () => null, mainWindow: () => null,
+    showMainWindow: unused, systemService: unused, nativeChat: null, whenChatReady: unused, hostedChats: () => null, launch: unused, accountClient: unused,
+    hostOptions: unused, authorizeAccountRequest: unused, unattendedModel: () => null, windowsExecution: { mode: 'same-user' }, remoteFeatures: unused,
+    support: unused, billing: unused, currentBusiness: unused, notify: unused, sessionFetch: unused, routedRelayFetch: unused,
+    notifyCustomer: () => 'requested',
+    ...parts,
+  }
+}
+
+/** 自动任务只拿自己那一个入口，别的都不该碰。 */
+function hosted(chats: ReturnType<typeof createFakeHostedChatPort>): HostedChats {
+  return {
+    port(origin: string) {
+      expect(origin).toBe('automation')
+      return chats.port
+    },
+  } as HostedChats
+}
+
+function createRuntime(userDataDirectory: string) {
+  const environment: UiDomainEnvironment = {
+    ...createHostParts({ userDataDirectory }),
+    captureAccount: () => ({ lease: alice, isCurrent: () => true }),
+    readLaunchAtLogin: async () => null,
+    writeLaunchAtLogin: async () => undefined,
+    externalShell: { openPath: unused, openExternal: unused }, connectedDomainIds: unused, readAppActivity: unused,
+  }
+  return { runtime: createAutomationsRuntime(environment) }
+}
+
+async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userDataDirectory = createDirectory()) {
+  let lease: UiAccountLease | null = alice
+  const chats = createFakeHostedChatPort({ origin: 'automation', lease })
+  const notices: CustomerNotification[] = []
+  const log = vi.fn()
+  const environment: UiDomainEnvironment = {
+    ...createHostParts({
+      userDataDirectory,
+      runtimeLog: { log, exception: vi.fn() },
+      notifyCustomer(notice) {
+        notices.push(notice)
+        return 'requested'
+      },
+    }),
+    captureAccount: () => (lease ? { lease, isCurrent: () => true } : null),
+    readLaunchAtLogin: async () => null,
+    writeLaunchAtLogin: async () => { throw new Error('当前运行环境不能设置开机自动启动。') },
+    hostedChats: () => hosted(chats),
+    externalShell: { openPath: unused, openExternal: unused }, connectedDomainIds: unused, readAppActivity: unused,
+    ...extras,
+  }
+  const runtime = createAutomationsRuntime(environment)
+  await vi.waitFor(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
+  return {
+    runtime, environment, chats, notices, log, userDataDirectory,
+    async tasks() {
+      const reply = await runtime.service.getOverview()
+      if (!reply.ok) throw new Error(reply.error.customerMessage)
+      return reply.data
+    },
+    async switchTo(next: UiAccountLease | null) {
+      await runtime.quiesce?.()
+      lease = next
+      chats.accountSwitched(next)
+      runtime.accountChanged?.({ lease: next, previous: alice, userChanged: true })
+      runtime.transitionSettled?.()
+    },
+    renew(next: UiAccountLease) {
+      lease = next
+      chats.changeLease(next)
+      runtime.accountChanged?.({ lease: next, previous: alice, userChanged: false })
+    },
+  }
+}
+
+afterEach(async () => {
+  for (const directory of directories.splice(0)) await fs.promises.rm(directory, { recursive: true, force: true })
+})
+
+describe('automations runtime', () => {
+  it('runs a trial in the chosen folder without showing its path, and reports it as running', async () => {
+    const fixture = await createFixture()
+    const { service } = fixture.runtime
+    const shop = path.join(fixture.userDataDirectory, '店里')
+    picked.filePaths = [shop]
+    const folder = await service.chooseFolder()
+    if (!folder.ok || !folder.data) throw new Error('no folder')
+    const events: AutomationDomainEvent[] = []
+    service.subscribe((event) => events.push(event))
+    await service.tryTask({ clientRequestId: number, taskId: null, draft: { ...draft, folderId: folder.data.folderId } })
+    await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+    expect(fixture.chats.opened()[0].projectPath).toBe(shop)
+    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 1, mayCost: true }])
+    fixture.chats.turns[0].complete('做好了')
+    await vi.waitFor(() => expect(events.at(-1)?.overview.runs[0]).toMatchObject({ status: 'completed', summary: '做好了', folderName: '店里' }))
+    expect(events.at(-1)?.sessionRevision).toBe(1)
+    expect(JSON.stringify([events, folder, fixture.log.mock.calls])).not.toContain(fixture.userDataDirectory)
+    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 0, mayCost: true }])
+    expect(fixture.notices).toMatchObject([{ title: '日报', body: '已完成' }])
+  })
+
+  it('stops the work of the previous account and writes nothing of it into the next one', async () => {
+    const fixture = await createFixture()
+    const { service } = fixture.runtime
+    await service.createTask({ draft })
+    await service.tryTask({ clientRequestId: number, taskId: null, draft })
+    await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+    const events: AutomationDomainEvent[] = []
+    service.subscribe((event) => events.push(event))
+    await fixture.switchTo(bob)
+    fixture.chats.turns[0].complete('晚到的')
+    await vi.waitFor(async () => expect(await fixture.tasks()).toMatchObject({ tasks: [], runs: [] }))
+    expect(events.filter(({ sessionRevision }) => sessionRevision === 2).every(({ overview }) => overview.runs.length === 0)).toBe(true)
+    await fixture.switchTo({ ...alice, sessionRevision: 3 })
+    await vi.waitFor(async () => expect(await fixture.tasks()).toMatchObject({ tasks: [{ title: '日报' }], runs: [{ status: 'stopped' }] }))
+  })
+
+  it('goes on after the same customer renews the sign-in or a switch falls through', async () => {
+    const fixture = await createFixture()
+    const { service } = fixture.runtime
+    await service.tryTask({ clientRequestId: number, taskId: null, draft })
+    await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+    fixture.renew({ ...alice, sessionRevision: 4 })
+    expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 1, mayCost: true }])
+    const { runs } = await fixture.tasks()
+    expect(await service.stopRun({ runId: runs[0].runId })).toMatchObject({ ok: true })
+    expect(fixture.chats.turns[0].settled).toBe('stopped')
+    await fixture.runtime.quiesce?.()
+    expect((await service.getOverview()).ok).toBe(false)
+    fixture.runtime.transitionSettled?.()
+    await vi.waitFor(async () => expect((await service.getOverview()).ok).toBe(true))
+  })
+
+  it('runs once at the next time after a wrong password, with the sign-in of now', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, 8, 0) })
+    try {
+      let lease: UiAccountLease = alice
+      const chats = createFakeHostedChatPort({ origin: 'automation', lease })
+      let runtime!: ReturnType<typeof createAutomationsRuntime>
+      const host = createUiDomainsHost({
+        ...createHostParts({
+          accountWork: createAccountWorkGate({ assertReady: () => undefined, revision: () => lease.sessionRevision }),
+          readAccountLease: () => lease,
+          hostedChats: () => hosted(chats),
+        }),
+        urlPolicy: { rendererRoot: '/repo/dist-panels' },
+        definitions: { automations: automationsDomain },
+        factories: {
+          automations(environment) {
+            runtime = createAutomationsRuntime(environment)
+            return runtime
+          },
+        },
+      })
+      const { service } = runtime
+      await vi.waitFor(async () => expect((await service.getOverview()).ok).toBe(true))
+      expect(await service.createTask({ draft })).toMatchObject({ ok: true })
+      // 真的账号服务一开始换就把代次加一，密码输错也算。没换成时只叫这两下，不报换了人。
+      lease = { ...alice, sessionRevision: 2 }
+      chats.changeLease(lease)
+      host.beginQuiesce()
+      await host.quiesced()
+      expect((await service.getOverview()).ok).toBe(false)
+      host.onTransitionSettled()
+      await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [{ title: '日报' }], runs: [] } }))
+      expect(chats.turns).toHaveLength(0)
+
+      // 每个任务会往后错开几分钟，不全挤在整点。
+      await vi.advanceTimersByTimeAsync(3_600_000 + 4 * 60_000)
+      await vi.waitFor(() => expect(chats.turns).toHaveLength(1))
+      expect(chats.turns[0].input.lease).toEqual(lease)
+      chats.turns[0].complete('做好了')
+      await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ data: { runs: [{ status: 'completed' }] } }))
+      await vi.advanceTimersByTimeAsync(12 * 3_600_000)
+      expect(chats.turns).toHaveLength(1)
+      await host.prepareToQuit()
+      host.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('sends nothing before the entrance to the conversations is there, and shows only the settings this computer has', async () => {
+    const without = await createFixture({ hostedChats: () => null })
+    expect(await without.tasks()).toMatchObject({ aiOptions: [], launchAtLogin: null })
+    expect(await without.runtime.service.setLaunchAtLogin({ enabled: true })).toMatchObject({ ok: false, error: { code: 'OPERATION_FAILED' } })
+    await without.runtime.service.tryTask({ clientRequestId: number, taskId: null, draft })
+    await vi.waitFor(async () => expect((await without.tasks()).runs).toMatchObject([{ status: 'failed', failureReason: 'ai-unavailable', requestCount: 0 }]))
+
+    let enabled = false
+    const withIt = await createFixture({ readLaunchAtLogin: async () => enabled, writeLaunchAtLogin: async (next) => { enabled = next } })
+    expect(await withIt.runtime.service.setLaunchAtLogin({ enabled: true })).toMatchObject({ ok: true })
+    expect((await withIt.tasks()).launchAtLogin).toBe(true)
+  })
+
+  it('waits its turn behind the other features that send without anyone watching', async () => {
+    const fixture = await createFixture()
+    const { limiter } = resolveUnattendedParts(fixture.environment)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'], now: new Date(2026, 11, 26, 8, 0) })
+    try {
+      await fixture.runtime.service.createTask({ draft })
+      await vi.advanceTimersByTimeAsync(3_600_000)
+      // 任务最晚会往后错开 4 分钟，这 5 份把头 5 分钟都占满。
+      const others = Array.from({ length: 5 }, () => limiter.acquire({ units: 12 }))
+      const acquire = vi.spyOn(limiter, 'acquire')
+      await vi.advanceTimersByTimeAsync(4 * 60_000 + 30_000)
+      await Promise.all(others)
+      await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce())
+      expect(fixture.chats.turns).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+      await fixture.runtime.prepareToQuit?.()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('makes up a slot slept through half a minute after waking up, when the network is back', async () => {
+    const fixture = await createFixture()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, 8, 0) })
+    try {
+      await fixture.runtime.service.createTask({ draft })
+      await vi.advanceTimersByTimeAsync(1_000)
+      vi.setSystemTime(new Date(2026, 11, 26, 10, 0))
+      fixture.runtime.resumed?.()
+      await vi.advanceTimersByTimeAsync(29_000)
+      expect(fixture.chats.turns).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+      await fixture.runtime.prepareToQuit?.()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('never brings a task back to life that was turned off or deleted, even if the file breaks right afterwards', async () => {
+    for (const action of ['turned off', 'deleted'] as const) {
+      const fixture = await createFixture()
+      const { service } = fixture.runtime
+      const kept = await service.createTask({ draft: { ...draft, title: '留着的' } })
+      const created = await service.createTask({ draft })
+      if (!kept.ok || !created.ok) throw new Error('not created')
+      const { taskId } = created.data
+      expect(await (action === 'deleted' ? service.removeTask({ taskId }) : service.setEnabled({ taskId, enabled: false }))).toMatchObject({ ok: true })
+      await fixture.runtime.prepareToQuit?.()
+      const [file] = await fs.promises.readdir(fixture.userDataDirectory, { recursive: true })
+        .then((names) => names.filter((name) => path.basename(name) === 'state.dat'))
+      fs.writeFileSync(path.join(fixture.userDataDirectory, file), 'broken')
+
+      const reopened = await createFixture({}, fixture.userDataDirectory)
+      const overview = await reopened.tasks()
+      expect(overview.restored).toBe(true)
+      expect(overview.tasks.map(({ title, enabled }) => [title, enabled])).toEqual(
+        action === 'deleted' ? [['留着的', true]] : [['留着的', true], ['日报', false]],
+      )
+      await reopened.runtime.prepareToQuit?.()
+    }
+  })
+
+  it('leaves every file as it is while a newer version owns the tasks, whatever the customer does', async () => {
+    const fixture = await createFixture()
+    await fixture.runtime.service.createTask({ draft })
+    await fixture.runtime.prepareToQuit?.()
+    const folder = path.join(fixture.userDataDirectory, 'automations', 'v1', 'xm-account', 'user-1')
+    const readFolder = () => fs.readdirSync(folder).sort().map((name) => [name, fs.readFileSync(path.join(folder, name), 'utf8')])
+    const file = path.join(folder, 'state.dat')
+    const ours = fs.readFileSync(file, 'utf8')
+    const saved = JSON.parse(safeStorage.decryptString(Buffer.from(ours, 'base64')))
+    fs.writeFileSync(file, safeStorage.encryptString(JSON.stringify({ ...saved, version: 2, tasks: { list: saved.tasks } })).toString('base64'))
+    const before = readFolder()
+
+    const { runtime } = createRuntime(fixture.userDataDirectory)
+    const { service } = runtime
+    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER' } }))
+    for (const reply of [
+      await service.startOver(), await service.createTask({ draft }), await service.tryTask({ clientRequestId: number, taskId: null, draft }),
+    ]) expect(reply).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER', customerMessage: expect.stringContaining('请更新星芒 AI') } })
+    await runtime.prepareToQuit?.()
+    expect(readFolder()).toEqual(before)
+
+    // 换上读得懂它的版本，什么都还在。
+    fs.writeFileSync(file, ours)
+    const updated = await createFixture({}, fixture.userDataDirectory)
+    expect(await updated.tasks()).toMatchObject({ tasks: [{ title: '日报', content: '做日报' }] })
+    expect((await updated.tasks()).restored).toBeUndefined()
+  })
+
+  it('leaves no timer behind after quitting', async () => {
+    const fixture = await createFixture()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await fixture.runtime.service.createTask({ draft })
+      fixture.runtime.resumed?.()
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      await fixture.runtime.prepareToQuit?.()
+      fixture.runtime.dispose?.()
+      fixture.runtime.transitionSettled?.()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

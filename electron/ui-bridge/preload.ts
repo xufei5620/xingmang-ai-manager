@@ -85,6 +85,7 @@ const uiBridgeInvokeChannels = {
   chatStopVoiceInput: 'xingmang-ui:chat.stopVoiceInput',
   windowGetState: 'xingmang-ui:window.getState',
   windowMinimize: 'xingmang-ui:window.minimize',
+  windowRestartApp: 'xingmang-ui:window.restartApp',
   windowToggleMaximize: 'xingmang-ui:window.toggleMaximize',
   windowClose: 'xingmang-ui:window.close',
   windowSetThemeChoice: 'xingmang-ui:window.setThemeChoice',
@@ -109,14 +110,34 @@ const uiBridgeEventChannels = {
 // 在自己那条注释下面加一行：mail: ['getSettings', 'updateSettings'],
 const uiDomainMethods = {
   // 自动任务（automations）
+  automations: [
+    'getOverview', 'startOver', 'createTask', 'updateTask', 'setEnabled', 'removeTask', 'restoreTask', 'tryTask', 'continueRun', 'stopRun',
+    'declineRequest', 'rememberAnswer', 'forgetAnswer', 'chooseFolder', 'setLaunchAtLogin',
+  ],
 
   // 邮件（mail）
+  mail: [
+    'getState', 'connectMailbox', 'disconnectMailbox', 'updateSettings', 'setSenderBlocked', 'acceptAndStart', 'runNow', 'rerun', 'getReport', 'readMail', 'changeMail', 'draftReply', 'translateMail', 'openWebmail',
+  ],
 
   // 手机遥控（remoteControl）
+  remoteControl: [
+    'getSnapshot', 'startScan', 'submitScanCode', 'cancelScan', 'connectFeishuManually', 'openFeishuConsole', 'setEnabled',
+    'startPairing', 'cancelPairing', 'disconnect', 'reconnect', 'updatePreferences',
+  ],
 
   // 多 AI 分工（teamwork）
+  teamwork: [
+    'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
+    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume',
+  ],
 
   // AI 群聊（groupChat）
+  groupChat: [
+    'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers', 'inspectFolder', 'start', 'cancelStart',
+    'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt',
+    'undoAdoption', 'previewDeletion', 'deleteGroup',
+  ],
 
   // 机器人（bots）
   bots: [
@@ -129,9 +150,13 @@ const uiDomainMethods = {
   ],
 
   // AI 智能体（agents）
-  agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'listModels', 'setModel', 'openLocation'],
+  agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation'],
 
   // 应用中心（appCenter）
+  appCenter: [
+    'listApps', 'setMyApps', 'getAppResumeSnapshot', 'getOverviewSnapshot',
+    'notifyViewVisibility', 'setOverlayState', 'acknowledgeAlert',
+  ],
 
   // 第一次打开（firstRun）
   firstRun: [
@@ -140,25 +165,47 @@ const uiDomainMethods = {
   ],
 
   // 任务撤回（taskRollback）
+  taskRollback: [
+    'listTasks', 'getTaskSnapshot', 'previewRollback', 'executeRollback', 'undoRollback',
+    'listReviewCandidates', 'requestReview', 'stopReview', 'getReviews',
+  ],
 
   // 公告和通知（announcements）
   announcements: ['getSnapshot', 'refresh', 'open', 'markAllRead', 'setPromoReminder'],
 
   // 用量（usage）
+  usage: ['getOverview', 'listRequests', 'listConversations', 'exportRecords'],
 
   // 充值付款（payments）
+  payments: ['getCurrent', 'check', 'reopen', 'acknowledge'],
 
   // 发票（invoice）
+  invoice: ['getOverview', 'listRequests', 'saveProfile', 'removeProfile', 'updateDefaults', 'submitRequest', 'withdrawRequest', 'saveDocument', 'sendDocument'],
 
   // 邀请（invites）
+  invites: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage'],
 
   // 灵感和作品（inspiration）
+  works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'closeWork'],
 
   // 插件和技能（skills）
+  skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
+  canvas: [
+    'getOverview', 'listProjects', 'createProject', 'openProject', 'saveProject', 'renameProject', 'duplicateProject',
+    'deleteProject', 'restoreProject', 'listClassicProjects', 'importClassicProject', 'listAssets', 'getAssetImage',
+    'importPictures', 'importPictureBytes', 'exportPictures', 'removeAsset', 'restoreAsset', 'getGenerationOptions',
+    'listTurns', 'generateImages', 'editImage', 'generateKit', 'stopTurn', 'checkOutput', 'cropPicture',
+    'cutoutPicture', 'upscalePicture', 'listTemplates', 'useTemplate', 'saveTemplate', 'deleteTemplate', 'listPrompts',
+    'savePrompt', 'setPromptFavorite', 'deletePrompt', 'planPictures',
+  ],
 
   // 智能编程（coding）
+  coding: [
+    'getWorkspace', 'addProject', 'removeProject', 'restoreProject', 'createConversation', 'openConversation', 'saveLayout', 'openFolder',
+    'listChanges', 'setChangeViewed', 'addTask', 'setTaskDone', 'assignTask',
+  ],
 
   // 电脑操控（desktopControl）
 
@@ -182,13 +229,18 @@ const uiDomainMethods = {
   // 素材文件夹（storage）
   storage: [
     'getState', 'recheck', 'listPlaces', 'browseForPlace', 'chooseFolder', 'continueMove', 'cancelMove',
-    'browseForExistingFolder', 'useExistingFolder', 'openFolder',
+    'browseForExistingFolder', 'useExistingFolder', 'measureOlderCopies', 'removeOlderCopies', 'openFolder',
   ],
 
   // 软件更新（updates）
   updates: ['getState', 'check', 'download', 'install'],
 
   // 帮助和诊断（diagnostics）
+  diagnostics: [
+    'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional',
+    'listLogs', 'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport',
+    'getServiceStatus', 'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+  ],
 
   // 这台电脑上的提示（deviceNotices）
   deviceNotices: ['getNotices', 'restartComputer'],
@@ -316,6 +368,7 @@ const api: XingmangUiApi = {
   window: {
     getState: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowGetState),
     minimize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowMinimize),
+    restartApp: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowRestartApp),
     toggleMaximize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowToggleMaximize),
     close: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowClose),
     setThemeChoice: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.windowSetThemeChoice, input),

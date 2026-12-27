@@ -1,7 +1,7 @@
-import type { ChatConversationDetail, ChatDomainEvent, ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
+import type { ChatConversationDetail, ChatDomainEvent, ChatMessageRecord, ChatQuestionItem, ChatQuestionPromptRequest, ChatQuestionRecord } from '../../../core/chat-contract'
 import { buildRecordEntries, type QuestionRecordEntry, type QuestionResponse } from './question-draft'
 
-/** 问过客户的每一次提问，和它的下场。对话记录里没有这一样，由打开对话的那一层记着。 */
+/** 问过客户的每一次提问，和它的下场。这次打开以后问的由打开对话的那一层记着，选项都还在；更早的从对话记录里读，见 mergeQuestionRecords。 */
 export interface QuestionLogEntry {
   requestId: string
   turnId: string
@@ -17,7 +17,7 @@ export interface QuestionLogEntry {
 }
 
 function lastMessageId({ messages }: ChatConversationDetail, turnId: string): string | undefined {
-  return messages.filter((message) => message.turnId === turnId).at(-1)?.messageId
+  return messages.filter((message) => message.turnId === turnId && !message.question).at(-1)?.messageId
 }
 
 function append(log: ReadonlyArray<QuestionLogEntry>, entry: QuestionLogEntry): ReadonlyArray<QuestionLogEntry> {
@@ -40,4 +40,37 @@ export function logQuestionEvent(log: ReadonlyArray<QuestionLogEntry>, detail: C
 
 export function settleQuestion(log: ReadonlyArray<QuestionLogEntry>, requestId: string): ReadonlyArray<QuestionLogEntry> {
   return log.map((entry) => entry.requestId === requestId ? { ...entry, settled: true } : entry)
+}
+
+function readRecord({ requestId, state, items }: ChatQuestionRecord, turnId: string, afterMessageId: string | undefined, settled: boolean): QuestionLogEntry {
+  return {
+    requestId,
+    turnId,
+    // 记录里没有当时的选项，补答时只能自己写。
+    questions: items.map(({ question, header, secretFilled }, index) => ({ id: String(index), question, header, options: [], multiSelect: false, allowFreeText: true, ...(secretFilled === undefined ? {} : { secretInput: true }) })),
+    ...(afterMessageId === undefined ? {} : { afterMessageId }),
+    result: state === 'expired' ? { kind: 'unanswered', byCustomer: false } : {
+      kind: state === 'answered' ? 'answered' : 'skipped',
+      entries: items.map(({ question, header, selected, freeText, secretFilled }) => {
+        const answer = secretFilled === undefined ? [...selected, ...(freeText ? [freeText] : [])].join('、') : secretFilled ? '已填写' : ''
+        return { question, header, answer: answer === '' ? undefined : answer, ...(secretFilled === undefined ? {} : { secret: true }) }
+      }),
+    },
+    ...(settled ? { settled: true } : {}),
+  }
+}
+
+/** 把对话记录里的提问跟这次打开以后记着的合到一起。两边都有的用记着的那一份：选项全，也知道补没补答过。 */
+export function mergeQuestionRecords(messages: ReadonlyArray<ChatMessageRecord>, log: ReadonlyArray<QuestionLogEntry> = []): ReadonlyArray<QuestionLogEntry> {
+  if (!messages.some(({ question }) => question)) return log
+  const known = new Set(log.map(({ requestId }) => requestId))
+  const lastTurnId = messages.at(-1)?.turnId
+  const previous = new Map<string, string>()
+  const recorded: QuestionLogEntry[] = []
+  for (const { messageId, turnId, question } of messages) {
+    // 后面又说过别的话了，就不再叫客户补答。
+    if (question && !known.has(question.requestId)) recorded.push(readRecord(question, turnId, previous.get(turnId), turnId !== lastTurnId))
+    if (!question) previous.set(turnId, messageId)
+  }
+  return [...recorded, ...log]
 }

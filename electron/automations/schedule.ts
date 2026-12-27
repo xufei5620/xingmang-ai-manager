@@ -1,8 +1,6 @@
-/** 电脑当地时间，time 写成 "09:00"；weekday 1 是星期一，7 是星期日。 */
-export type AutomationSchedule =
-  | { readonly frequency: 'daily' | 'workdays'; readonly time: string }
-  | { readonly frequency: 'weekly'; readonly weekday: 1 | 2 | 3 | 4 | 5 | 6 | 7; readonly time: string }
-  | { readonly frequency: 'monthly'; readonly day: number; readonly time: string }
+import type { AutomationSchedule } from '../ui-bridge/core/automation-contract'
+
+export type { AutomationSchedule }
 
 /**
  * 电脑当地时间的一个时间点，写成 "2026-12-26 09:00"，按字符串就能比先后。

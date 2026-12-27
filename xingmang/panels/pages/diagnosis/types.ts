@@ -1,6 +1,6 @@
 import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
-import type { HostActionResult, MaybePromise } from '../shared/host-action'
+import type { HostActionFailure, HostActionResult, MaybePromise } from '../shared/host-action'
 
 export interface DiagnosisIssue {
   readonly id: string
@@ -68,6 +68,8 @@ export interface DiagnosisPageProps {
   /** 装完才返回，装的过程里进度从 optional 传进来。 */
   onInstall(itemId: string): MaybePromise<HostActionResult>
   onOpenLogs?(): void
+  /** 导出给客服排查用的诊断包。没有这个能力就不传。 */
+  onExportBundle?(): MaybePromise<{ readonly ok: true; readonly folderLabel: string } | HostActionFailure>
   onContactSupport?(): void
   onNotify(toast: ToastMessage): void
 }

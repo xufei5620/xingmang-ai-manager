@@ -209,7 +209,7 @@ export function ConversationPage(props: ConversationPageProps) {
         <SettingsRow title="工作文件夹" description={work.folderLabel}><Button onClick={props.onPickFolder}><Icon name="folder-open" size={16} />更改</Button></SettingsRow>
         <SettingsRow title="自定义指令" description={props.instructionsDraft !== undefined && props.instructionsDraft.trim() !== work.instructions.trim() ? '有未保存的修改' : work.instructions || '未设置'} className="settings-one-line"><Button onClick={() => setEditing(true)}>编辑</Button></SettingsRow>
         {!unavailable.includes('omitAiSignature') && <SettingsRow title="提交代码时不添加 AI 署名"><Switch label="提交代码时不添加 AI 署名" checked={work.omitAiSignature} onChange={(omitAiSignature) => props.onWorkChange({ omitAiSignature })} /></SettingsRow>}
-        <SettingsRow title="命令行工具自动更新到最新版本"><Switch label="命令行工具自动更新到最新版本" checked={work.autoUpdateTools} onChange={(autoUpdateTools) => props.onWorkChange({ autoUpdateTools })} /></SettingsRow>
+        <SettingsRow title="命令行工具始终安装最新版本"><Switch label="命令行工具始终安装最新版本" checked={work.autoUpdateTools} onChange={(autoUpdateTools) => props.onWorkChange({ autoUpdateTools })} /></SettingsRow>
       </SettingsCard>
       {menu && openProvider && (
         <Popover anchor={anchor as RefObject<HTMLElement | null>} width={menuWidths[menu.kind]} label={`${openProvider.name} 的${menuLabels[menu.kind]}`} compact onClose={() => setMenu(null)}>

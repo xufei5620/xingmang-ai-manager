@@ -199,6 +199,13 @@ describe('building a bot', () => {
     unwrap(await service.enableDraft({ draftId: stopped.draftId, revision: stopped.revision }))
   })
 
+  it('hands an unfinished draft to a page that opens again', async () => {
+    const { draftId } = await tried()
+    expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, phase: 'reviewing' })
+    unwrap(await service.discardDraft({ draftId }))
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+  })
+
   it('forgets an unfinished draft after a restart', async () => {
     const { draftId } = await described()
     await service.dispose()

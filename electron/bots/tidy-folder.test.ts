@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { describeForbiddenFolder, folderDisplayName, listTidyFiles, normalizeFolderName, resolveTidyFolder, type FolderGuardContext } from './tidy-folder'
+import { listSourceFiles } from './source-files'
 
 const windows: FolderGuardContext = { platform: 'win32', home: 'C:\\Users\\li', ownFolders: ['C:\\Users\\li\\AppData\\Roaming\\xingmang'] }
 const mac: FolderGuardContext = { platform: 'darwin', home: '/Users/li', ownFolders: ['/Users/li/Library/Application Support/xingmang'] }
@@ -77,6 +78,17 @@ describe('listTidyFiles', () => {
     fs.linkSync(path.join(folder, '合同.pdf'), path.join(home, 'other-link.pdf'))
     write('报价.xlsx')
     expect((await list()).files.map(({ name }) => name)).toEqual(['报价.xlsx'])
+  })
+
+  it('leaves out hidden files for both kinds of bot, and still lists when the system does not answer', async () => {
+    for (const name of ['合同.pdf', '隐藏.csv']) write(name)
+    const base: FolderGuardContext = { ...context(), platform: process.platform === 'win32' ? 'win32' : 'linux' }
+    const names = async (listHiddenFiles: FolderGuardContext['listHiddenFiles']) => {
+      const asked: FolderGuardContext = { ...base, listHiddenFiles }
+      return [(await listTidyFiles(folder, asked, later())).files, await listSourceFiles(folder, asked)].map((files) => files.map(({ name }) => name).sort())
+    }
+    expect(await names(async () => new Set(['隐藏.csv']))).toEqual([['合同.pdf'], ['合同.pdf']])
+    expect(await names(async () => { throw new Error('blocked') })).toEqual([['合同.pdf', '隐藏.csv'].sort(), ['合同.pdf', '隐藏.csv'].sort()])
   })
 
   it('skips files touched within ten minutes', async () => {

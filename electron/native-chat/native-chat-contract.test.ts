@@ -114,6 +114,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(NATIVE_CHAT_EVENT_TYPES).toEqual([
       'turn-started',
       'text-delta',
+      'message-ended',
       'action-started',
       'action-completed',
       'approval-requested',
