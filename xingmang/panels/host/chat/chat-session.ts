@@ -97,7 +97,7 @@ const maximumTitleLength = 40
 /** 停下来的卡片认得的原因；别的只写“未发送”，原因放在提示条里。 */
 const noticeCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
   'PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'TOOL_EXITED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_INSTALLED',
-  'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'MODEL_UNAVAILABLE',
+  'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'ATTACHMENT_LIMIT_EXCEEDED', 'MODEL_UNAVAILABLE',
 ])
 
 /** 跟着每条事件记提问的下场。`detail` 是改之前的那一份。 */
@@ -699,6 +699,17 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     hasUnsentWords: () => hasUnsentWords(store.getState()),
+
+    /** 这个对话再也发不出去时，没发成的那一句连附件带到首页，新对话里不用重打、重新加。 */
+    carryUnsentHome(id: string) {
+      const view = conversation(id)
+      const status = view?.outgoing?.status
+      if (!view?.outgoing || status?.kind !== 'blocked' || status.code !== 'ATTACHMENT_LIMIT_EXCEEDED') return
+      const text = joinWords(view.outgoing.text, view.text)
+      const attachments = [...view.outgoingAttachments ?? [], ...view.attachments]
+      store.setState((current) => ({ ...current, homeText: joinWords(text, current.homeText), homeAttachments: [...attachments, ...current.homeAttachments] }))
+      patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, text: '', attachments: [] }))
+    },
 
     /** 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。 */
     async sendFromHome(): Promise<string | undefined> {

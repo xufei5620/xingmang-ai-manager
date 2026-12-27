@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ServiceProviderId } from './service-model'
 import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
-import { NativeChatAdapterError, type NativeChatTiming } from './types'
+import { conversationTooLargeMessage, mapErrorToNativeChatError, nativeChatRequestLimitBytes, NativeChatAdapterError, type NativeChatTiming } from './types'
 
 afterEach(cleanUpServices)
 
@@ -479,6 +479,49 @@ describe('M1-27 native chat service', () => {
     f.hasForwarded.mockReturnValue(true)
     expect(await f.send(id, 'second')).toMatchObject({ ok: true })
     expect(f.resumedIds).toEqual([null, null])
+  })
+
+  it.each(['codex', 'dsh'] as const)('%s: refuses a message that no longer fits before anything is sent, and only in that conversation', async providerId => {
+    const f = fixture()
+    const id = await f.create(providerId)
+    f.lastRequestBytes.mockReturnValue(20 * 1024 * 1024)
+    take(await f.send(id))
+    await f.idle()
+    f.lastRequestBytes.mockReturnValue(nativeChatRequestLimitBytes - 100)
+    take(await f.send(id, 'second'))
+    await f.idle()
+    const before = (await f.store.read(account)).conversations[0]
+    const events = f.events.length
+    expect(await f.send(id, 'third')).toMatchObject({
+      ok: false, error: { code: 'ATTACHMENT_LIMIT_EXCEEDED', customerMessage: conversationTooLargeMessage },
+    })
+    await f.idle()
+    expect(f.operations).toHaveLength(2)
+    expect(f.events.slice(events)).toEqual([])
+    expect((await f.store.read(account)).conversations[0]).toEqual(before)
+    take(await f.send(await f.create(providerId), 'elsewhere'))
+  })
+
+  it('counts new pictures at the size they travel in', async () => {
+    const f = fixture()
+    const id = await f.create('codex')
+    f.lastRequestBytes.mockReturnValue(26 * 1024 * 1024)
+    take(await f.send(id))
+    await f.idle()
+    const picture = (megabytes: number) => ({ images: [{ mimeType: 'image/png' as const, bytes: Buffer.alloc(megabytes * 1024 * 1024) }] })
+    expect(await f.chat.hosted.submitTurn(f.input(id, 'second'), 'group', picture(4))).toMatchObject({
+      outcome: 'not-sent', error: { customerMessage: conversationTooLargeMessage },
+    })
+    expect(await f.chat.hosted.submitTurn(f.input(id, 'second'), 'group', picture(3))).toMatchObject({ outcome: 'accepted' })
+  })
+
+  it.each(['codex', 'claude'] as const)('%s: after a conversation turned out not to fit, only Claude Code may try again, because it shortens its own', async providerId => {
+    const f = fixture({ defaultScript: { deltas: [], emitTurnFailed: mapErrorToNativeChatError(new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', 'full')) } })
+    const id = await f.create(providerId)
+    f.lastRequestBytes.mockReturnValue(providerId === 'claude' ? nativeChatRequestLimitBytes : 0)
+    take(await f.send(id))
+    await f.idle()
+    expect(await f.send(id, 'second')).toMatchObject({ ok: providerId === 'claude' })
   })
 
   it('keeps the session when something else than opening it failed', async () => {

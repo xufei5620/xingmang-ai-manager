@@ -459,6 +459,28 @@ describe('attachments', () => {
     return { selectAttachments, ...await open({ selectAttachments, removeAttachment: async ({ attachmentId }) => uiOk({ attachmentId, removed: true as const }), ...change }) }
   }
 
+  it('takes the unsent message home when its conversation can take no more, and leaves any other unsent one where it is', async () => {
+    const { session, sendMessage, stored, view } = await openWithPicture()
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.open('talk-1')
+    await settle()
+    session.setHomeText('首页原来的字')
+    sendMessage.mockResolvedValue(uiErr('NETWORK_ERROR', '网络连接失败'))
+    session.setText('talk-1', '看图')
+    await session.addAttachments('talk-1', 'dialog')
+    session.send('talk-1')
+    await settle()
+    session.carryUnsentHome('talk-1')
+    expect(session.getState().homeText).toBe('首页原来的字')
+    sendMessage.mockResolvedValue(uiErr('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多'))
+    session.resend('talk-1')
+    await settle()
+    expect(view('talk-1')?.outgoing).toMatchObject({ text: '看图', status: { kind: 'blocked', code: 'ATTACHMENT_LIMIT_EXCEEDED' } })
+    session.carryUnsentHome('talk-1')
+    expect(session.getState()).toMatchObject({ homeText: '看图\n首页原来的字', homeAttachments: [{ attachmentId: 'file-1' }] })
+    expect(view('talk-1')).toMatchObject({ text: '', attachments: [], outgoing: undefined })
+  })
+
   it('sends what was added on the home page along with the words and then lets go of it', async () => {
     const { session, sent, selectAttachments, view } = await openWithPicture()
     expect(session.getState().acceptsAttachments).toBe(true)

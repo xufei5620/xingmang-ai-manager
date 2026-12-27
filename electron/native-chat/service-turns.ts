@@ -19,12 +19,14 @@ import type { NativeChatSupportedImageMime, ResolvedNativeChatAttachment } from 
 import type { NativeChatAttachments } from './service-attachments'
 import type { NativeFileChange, NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
-import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
+import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
 import { isRetired } from './service-index-tidy'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
 import { checkFields, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
 import { createNativeChatStream, type NativeChatStream, type NativeChatStreamResult } from './service-stream'
-import { mapErrorToNativeChatError, toChatUiError, type NativeChatGuardEvent, type NativeChatTiming } from './types'
+import {
+  conversationTooLargeMessage, mapErrorToNativeChatError, nativeChatRequestLimitBytes, toChatUiError, type NativeChatGuardEvent, type NativeChatTiming,
+} from './types'
 
 /** Who asked for this turn. The home page is the customer in front of the screen. */
 export type NativeChatTurnOrigin = 'home' | 'remote' | 'automation' | 'teamwork' | 'group'
@@ -111,10 +113,37 @@ function interruption(code: ChatErrorCode): ChatTurnStopReason {
   }
 }
 
+/**
+ * Codex and DeepSeek send every picture again each time and cannot make the
+ * conversation smaller once it no longer fits: then nothing gets through, not
+ * even plain text. So say so before the message leaves the composer. Claude
+ * Code shortens the conversation by itself and must not be kept from it.
+ * Held in memory: after a restart the first message is stopped by the gateway
+ * instead, equally unsent and free of charge.
+ */
+function createRequestSizes() {
+  const sizes = new Map<string, number>()
+  // For the last answer and what the tools read during this turn.
+  const spare = 1024 * 1024
+
+  return {
+    note(conversationId: string, providerId: ServiceProviderId, bytes: number, refused: boolean): void {
+      if (providerId === 'claude') return
+      if (refused) sizes.set(conversationId, nativeChatRequestLimitBytes)
+      else if (bytes > 0) sizes.set(conversationId, bytes)
+    },
+    /** Pictures travel as base64, which makes them a third larger. */
+    fits(conversationId: string, text: string, attachmentBytes: number): boolean {
+      const last = sizes.get(conversationId)
+      return last === undefined || last + Buffer.byteLength(text) + attachmentBytes * 4 / 3 + spare <= nativeChatRequestLimitBytes
+    },
+  }
+}
+
 type PromptQueue = ReturnType<typeof createNativeChatPrompts>
 
 function begin(
-  deps: TurnDeps, unclosed: ReturnType<typeof createUnclosedTools>, lease: UiAccountLease, request: Submission,
+  deps: TurnDeps, unclosed: ReturnType<typeof createUnclosedTools>, sizes: ReturnType<typeof createRequestSizes>, lease: UiAccountLease, request: Submission,
   origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras, release: () => void,
 ) {
   const { scope, rooms, catalog, store, folders, questions } = deps
@@ -247,6 +276,11 @@ function begin(
         toolClosed = !guard || (!!closed?.ok && closed.data.closed)
       } finally {
         if (guard && !toolClosed) unclosed.add(conversationId, guard)
+        if (room && runtime) {
+          // Refused before it was accepted means something else, such as one file that is too large.
+          const refused = acknowledged && result?.status === 'failed' && result.error.code === 'ATTACHMENT_LIMIT_EXCEEDED'
+          sizes.note(conversationId, room.record.providerId, runtime.lastRequestBytes?.() ?? 0, refused)
+        }
         if (reserved && log) {
           // Every request goes through our own relay. If none was let through
           // and the tool can no longer make one, the site knows nothing of it.
@@ -358,6 +392,8 @@ function begin(
     check()
     const selection = preferences(options, scope.now())
     const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
+    const attached = deps.attachments.sizeOf(lease, request.attachmentIds) + attachments.reduce((total, item) => total + item.sizeBytes, 0)
+    if (!sizes.fits(conversationId, input.text, attached)) reject('ATTACHMENT_LIMIT_EXCEEDED', conversationTooLargeMessage)
     log = journal(store, scope, lease, room, request, selection, extras.keepPermission)
     const duplicate = await log.reserve()
     if (duplicate) return duplicate
@@ -493,6 +529,7 @@ export function createTurns(deps: TurnDeps) {
   const { scope, store } = deps
   const active = new Map<string, ReturnType<typeof begin>>()
   const unclosed = createUnclosedTools()
+  const sizes = createRequestSizes()
   // Messages that wait for the conversation to be read or for the last tool to
   // be put away. Nothing of them has left yet, so stopping the conversation has to stop them as well.
   const waiting = new Map<string, Map<() => void, NativeChatTurnOrigin>>()
@@ -562,7 +599,7 @@ export function createTurns(deps: TurnDeps) {
       if (previous) return previous
       reject('BACKEND_GUARD_BLOCKED', heldMessage)
     }
-    const turn = begin(deps, unclosed, lease, request, origin, extras, () => {
+    const turn = begin(deps, unclosed, sizes, lease, request, origin, extras, () => {
       if (active.get(conversationId) === turn) active.delete(conversationId)
     })
     active.set(conversationId, turn)
