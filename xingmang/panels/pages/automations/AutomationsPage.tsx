@@ -24,6 +24,7 @@ import {
   type NewTaskEntry,
   type RunAction,
 } from './automation-state'
+import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import './automations.css'
 import { TaskEditor } from './TaskEditor'
 import { automationTemplates, findTemplate, templateGroups, type AutomationTemplate, type TemplateGroup } from './templates'
@@ -128,6 +129,10 @@ export function AutomationsPage(props: AutomationsPageProps) {
   const running = useRef(false)
   /** 同一件事再点一次用同一个编号，主进程就知道不是新的一次；内容改了才换。 */
   const requestIds = useRef(new Map<string, string>())
+  /** 新建的关掉会留着；改已有的任务不留，走之前先问一句。 */
+  const changed = editor !== null && editor.task !== null && JSON.stringify(editor.draft) !== JSON.stringify(editor.opened)
+  const leaveEditor = useLeaveGuard()
+  useUnsavedText('自动任务', changed)
   // 填写窗口开着时整页被换掉（登录过期去了登录页），跟点关闭一样留着。
   const leave = useRef(keepNewTask)
   useEffect(() => { leave.current = keepNewTask })
@@ -331,7 +336,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           draft={editor.draft}
           folder={editor.folder}
           restored={editor.restored}
-          changed={editor.task !== null && JSON.stringify(editor.draft) !== JSON.stringify(editor.opened)}
+          changed={changed}
           busy={busy}
           aiOptions={aiOptions}
           launchAtLogin={loaded.launchAtLogin}
@@ -349,7 +354,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           onTry={() => tryNow(editor)}
           onSave={() => save(editor)}
           onNotify={onNotify}
-          onClose={closeEditor}
+          onClose={() => leaveEditor(closeEditor)}
         />
       )}
     </div>

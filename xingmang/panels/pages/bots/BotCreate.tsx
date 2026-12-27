@@ -1,5 +1,5 @@
 import type { CompanionAvatar, CompanionDraft } from '../../../core/companion-contract'
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
@@ -48,6 +48,7 @@ const badgePoses: Readonly<Record<CompanionDraft['phase'], BirdPose>> = { writin
 function Badge({ draft, actions }: { draft: CompanionDraft; actions: BotsActions }) {
   const [name, setName] = useState(draft.name)
   const [description, setDescription] = useState(draft.description)
+  const typing = useRef(false)
   const editable = draft.phase === 'configuring' || draft.phase === 'failed'
   const position = avatars.indexOf(draft.avatar)
   /** 没存上就变回原来的字，框里写的跟真正用的一直是一回事。 */
@@ -66,6 +67,10 @@ function Badge({ draft, actions }: { draft: CompanionDraft; actions: BotsActions
     if (description.trim() === '') setDescription(draft.description)
     else if (description.trim() !== draft.description) save({ description: description.trim() }, () => setDescription(draft.description))
   }
+  // 离开输入框就存。用快捷键去别的页面时输入框来不及离开，拿掉之前替它存一次；已经在存的不再存。
+  const leaving = useRef(() => undefined as void)
+  useLayoutEffect(() => { leaving.current = () => { if (typing.current) commitDescription() } })
+  useLayoutEffect(() => () => leaving.current(), [])
   return (
     <div className="bots-badge">
       <i className="strap" /><i className="strap back" />
@@ -81,7 +86,13 @@ function Badge({ draft, actions }: { draft: CompanionDraft; actions: BotsActions
             <>
               {/* 看试运行结果时不能改任务，结果是照当时那句做的，要改就写修改意见。 */}
               <input className="bots-badge-name" aria-label="名称" readOnly={draft.phase === 'trying'} maxLength={limits.maxNameLength} autoComplete="off" value={name} onChange={(event) => setName(event.target.value)} onBlur={commitName} />
-              <textarea className="bots-badge-task" aria-label="任务描述" readOnly={!editable} maxLength={limits.maxDescriptionLength} value={description} onChange={(event) => setDescription(event.target.value)} onBlur={commitDescription} />
+              <textarea className="bots-badge-task" aria-label="任务描述" readOnly={!editable} maxLength={limits.maxDescriptionLength} value={description} onChange={(event) => {
+                typing.current = true
+                setDescription(event.target.value)
+              }} onBlur={() => {
+                typing.current = false
+                commitDescription()
+              }} />
               <div className="bots-badge-time" inert={draft.phase === 'trying'}>
                 <FrequencyMenu schedule={draft.schedule} onChange={(schedule) => actions.onChangeDraft({ schedule })} />
                 <TimeStepper time={draft.schedule.time} onChange={(time) => actions.onChangeDraft({ schedule: { ...draft.schedule, time } })} />
