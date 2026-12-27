@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { activeRelocatedFolderPolicy, configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 import {
   assertRecoveryPath, createRecoveryPart, discardRecoveryPart, ensureRecoveryDirectory, hashRecoveryFile, ownershipProbeRoot,
-  publishRecoveryFile, readRecoveryFile, recoveryDirectoryExists, streamRecoveryVideoPart, writeRecoveryJson,
+  publishRecoveryFile, readRecoveryFile, recoveryDirectoryExists, streamRecoveryVideoPart, withRecoveryFile, writeRecoveryJson,
 } from './recovery-files'
 
 const directories: string[] = []
@@ -99,6 +99,38 @@ describe('recovery file boundary', () => {
     expect(() => assertRecoveryPath(file)).toThrow()
     await expect(readRecoveryFile(file, bytes.length)).rejects.toThrow()
     await expect(hashRecoveryFile(file, bytes.length)).rejects.toThrow()
+  })
+
+  it('reads parts of a large file only while it stays the one file that was checked', async () => {
+    const root = directory()
+    const file = path.join(root, 'film.mp4')
+    const bytes = Buffer.from('0123456789')
+    const part = async (handle: fs.promises.FileHandle, size: number) => {
+      const { buffer } = await handle.read(Buffer.alloc(3), 0, 3, size - 3)
+      return buffer.toString()
+    }
+    await expect(withRecoveryFile(file, 64, part)).resolves.toBeNull()
+    fs.writeFileSync(file, bytes)
+    await expect(withRecoveryFile(file, bytes.length, part)).resolves.toBe('789')
+    const use = vi.fn(async () => 'x')
+    await expect(withRecoveryFile(file, bytes.length - 1, use)).rejects.toThrow()
+    fs.writeFileSync(path.join(root, 'empty.mp4'), '')
+    await expect(withRecoveryFile(path.join(root, 'empty.mp4'), 64, use)).rejects.toThrow()
+    await expect(withRecoveryFile(root, 64, use)).rejects.toThrow()
+    // Exchanged between the check and the opening: what is open is not what was checked.
+    const open = fs.promises.open.bind(fs.promises)
+    vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...parameters) => {
+      fs.rmSync(file)
+      fs.writeFileSync(file, 'another one')
+      return open(...parameters)
+    })
+    await expect(withRecoveryFile(file, 64, use)).rejects.toThrow()
+    expect(use).not.toHaveBeenCalled()
+    // Changed while it was read.
+    await expect(withRecoveryFile(file, 64, async () => { fs.appendFileSync(file, '!') })).rejects.toThrow()
+    fs.linkSync(file, path.join(root, 'second'))
+    await expect(withRecoveryFile(file, 64, use)).rejects.toThrow()
+    expect(use).not.toHaveBeenCalled()
   })
 
   it('never treats a path removed during a read as missing on entry', async () => {

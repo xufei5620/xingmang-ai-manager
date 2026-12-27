@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import type { ImageResolution } from '../ai-chat-protocol'
+import type { ImageResolution, MiniMaxVideoResolution } from '../ai-chat-protocol'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type {
   CanvasAssetImage, CanvasAssetSummary, CanvasClassicImportResult, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasFeatures,
-  CanvasGenerationTask, CanvasProjectSnapshot, CanvasProjectSummary, CanvasSaveResult, CanvasTurn, CanvasTurnPlace,
+  CanvasGenerationOptions, CanvasGenerationTask, CanvasProjectSnapshot, CanvasProjectSummary, CanvasSaveResult, CanvasTurn, CanvasTurnPlace,
 } from '../ui-bridge/core/canvas-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createCanvasBoardStore, withoutRunning, type ListedBoard } from './canvas-board-store'
@@ -20,6 +20,14 @@ import { assertWorkingSize, cropPixels, encodePng, normalizeCrop, removePlainBac
 import { buildEditPlan, buildKitPlan, describeRecipe, requiredTask, type CanvasPictureDecoder, type PicturePlan } from './canvas-recipes'
 import type { CanvasTemplates } from './canvas-templates'
 import { buildKitOperationId } from './canvas-turns'
+import { buildVideoProviders, createCanvasVideoModels, videoMessages, type CanvasVideoModel } from './canvas-video-models'
+import type { CanvasVideoSender } from './canvas-video-sender'
+
+/**
+ * 画布「生成视频」的总开关。用真账号做一条走通、点过头以后才改成 true，改这一处就够：
+ * 关着的时候没有入口，不问视频型号，也不接着取以前的视频。
+ */
+const videoGenerationReady = false
 
 /** 主进程认得的那一次登录。 */
 export interface CanvasAccountTicket {
@@ -38,6 +46,9 @@ export interface CanvasFileDialogs {
   writePicture(filePath: string, bytes: Buffer): Promise<void>
   /** 放进文件夹里，重名的后面加数字，不盖别的文件。 */
   addPicture(folder: string, name: string, bytes: Buffer): Promise<void>
+  /** 视频太大，不读进内存，按文件抄。 */
+  copyVideo(source: string, filePath: string): Promise<void>
+  addVideo(folder: string, name: string, source: string): Promise<void>
 }
 
 export interface CanvasCodec extends CanvasPictureDecoder {
@@ -55,6 +66,8 @@ export interface CanvasBusiness {
   readonly openFolder: (userId: number) => CanvasFolder
   readonly desk: CanvasAccount['desk']
   readonly sender: CanvasPictureSender
+  /** 这个站没有视频接口时是 null。 */
+  readonly videoSender: CanvasVideoSender | null
   readonly models: CanvasModelSource
   readonly classic: CanvasClassicSource
 }
@@ -66,7 +79,11 @@ export interface CanvasServiceOptions {
   /** 随包带的放大模型；装不上时给 null，入口不显示。 */
   readonly upscale: ((bytes: Buffer, size: { readonly width: number; readonly height: number }, factor: 2 | 4, signal: AbortSignal) => Promise<Buffer>) | null
   readonly dialogs: CanvasFileDialogs
+  /** 请系统取一张视频封面；取不出、这个系统没有这一样时回 null。 */
+  readonly videoCover: (filePath: string) => Promise<{ readonly mimeType: string; readonly bytes: Buffer } | null>
   readonly templates: CanvasTemplates
+  /** 只给测试用，不给就按上面的总开关。 */
+  readonly video?: boolean
   now?(): number
   log?(event: string, error: unknown): void
 }
@@ -81,6 +98,9 @@ const keptThumbnails = 300
 
 const retryable: ReadonlySet<CanvasErrorCode> = new Set(['READ_FAILED', 'WRITE_FAILED', 'FOLDER_NOT_READY'])
 
+/** 一张透明的图：这台电脑取不出视频封面时给界面垫着。 */
+const noCover = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA='
+
 /** 文件名当图片名用，后面的 .png 不要。 */
 export function readPictureTitle(fileName: string): string {
   return fileName.replace(/\.(?:png|jpe?g|webp|gif|bmp|avif)$/i, '')
@@ -89,7 +109,8 @@ export function readPictureTitle(fileName: string): string {
 export function buildPictureFileName(title: string, extension: string): string {
   const safe = title.replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, ' ').replace(/[. ]+$/g, '').trim()
   // Windows 上这几个名字不能当文件名。有的版本只看第一个点前面那段，`con.txt.png` 一样存不上。
-  return `${!safe || /^(?:con|prn|aux|nul|com[\d¹²³]|lpt[\d¹²³]) *(?:\.|$)/i.test(safe) ? '图片' : safe}.${extension}`
+  const refused = !safe || /^(?:con|prn|aux|nul|com[\d¹²³]|lpt[\d¹²³]) *(?:\.|$)/i.test(safe)
+  return `${refused ? extension === 'mp4' ? '视频' : '图片' : safe}.${extension}`
 }
 
 export function createCanvasService(options: CanvasServiceOptions) {
@@ -99,6 +120,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   const library = createCanvasLibrary({ now })
   const prompts = createCanvasPrompts({ now })
   const models = createCanvasModels(now)
+  const videoModels = createCanvasVideoModels(now)
   const listeners = new Set<(event: CanvasDomainEvent) => void>()
   const thumbnails = new Map<string, CanvasAssetImage>()
   const localWork = new Map<string, AbortController>()
@@ -137,6 +159,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }
     return {
       lease, business, userId: lease.userId, folder, desk: business.desk, download: business.sender.download,
+      collectVideo: features.video ? business.videoSender?.collect ?? null : null,
       isCurrent,
       emit: (event) => send({ ...event, sessionRevision }),
       turnChanged: (turn) => send({ type: 'turn-changed', sessionRevision, turn }),
@@ -219,7 +242,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     return models.require(modelOwner(account), account.business.models, modelId, task)
   }
 
-  function requireResolution(model: CanvasImageModel, value: string | undefined): ImageResolution | undefined {
+  function requireResolution<T extends ImageResolution | MiniMaxVideoResolution>(model: { readonly resolutions: readonly T[] }, value: string | undefined): T | undefined {
     if (value === undefined) return model.resolutions[0]
     const found = model.resolutions.find((resolution) => resolution === value)
     if (!found) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不支持这个清晰度，请换一档再试。')
@@ -242,10 +265,17 @@ export function createCanvasService(options: CanvasServiceOptions) {
     readonly plans: readonly (PicturePlan & { readonly kitItem?: NewOutput['kitItem'] })[]
   }
 
+  /** 重做哪一次：没带就是新的一次，带了却找不到就不发。 */
+  async function findRetry(account: Account, { place, projectId }: Pick<NewTurn, 'place' | 'projectId'>, retryOutputId: string | undefined) {
+    if (!retryOutputId) return null
+    const earlier = await generation.findEarlier(account, place, projectId, retryOutputId)
+    if (!earlier) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
+    return earlier
+  }
+
   async function begin(account: Account, start: Start): Promise<CanvasTurn> {
     const { turn, model, plans, startNew, retryOutputId, productSha256 } = start
-    const earlier = retryOutputId ? await generation.findEarlier(account, turn.place, turn.projectId, retryOutputId) : null
-    if (retryOutputId && !earlier) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
+    const earlier = await findRetry(account, turn, retryOutputId)
     return generation.start(account, { ...turn, modelId: model.id, modelName: model.name }, startNew, earlier?.deskProjectId, async (deskProjectId) => plans.map(({ kitItem, ...plan }, index) => {
       const outputId = randomUUID()
       const kitOperation = kitItem && productSha256 ? buildKitOperationId(deskProjectId, productSha256, kitItem) : null
@@ -292,6 +322,20 @@ export function createCanvasService(options: CanvasServiceOptions) {
     return { project: summarize({ state: 'ready', project: created }), skippedNodes: converted.skippedNodes, missingAssets: converted.pictures.size - assets.size }
   }
 
+  /** 能用的视频模型，或者为什么一个都没有。读不出来只影响视频这一页，图片照样能出。 */
+  async function videoOptions(account: Account): Promise<Pick<CanvasGenerationOptions, 'video' | 'videoUnavailable'>> {
+    if (!features.video) return { video: [] }
+    if (!account.collectVideo) return { video: [], videoUnavailable: videoMessages.accountUnsupported }
+    try {
+      const video = buildVideoProviders(await videoModels.load(modelOwner(account), account.business.models))
+      return video.length ? { video } : { video, videoUnavailable: videoMessages.noModel }
+    } catch (error) {
+      if (!account.isCurrent()) throw error
+      if (!(error instanceof CanvasFailure)) options.log?.('canvas.video-models.failed', error)
+      return { video: [], videoUnavailable: videoMessages.modelsNotRead }
+    }
+  }
+
   function remember(key: string, image: CanvasAssetImage): void {
     thumbnails.set(key, image)
     if (thumbnails.size > keptThumbnails) thumbnails.delete(thumbnails.keys().next().value!)
@@ -302,6 +346,47 @@ export function createCanvasService(options: CanvasServiceOptions) {
     const shown = small ? { bytes, mimeType } : options.codec.shrink(bytes, edge) ?? (bytes.length <= maximumPictureBytes / 4 ? { bytes, mimeType } : null)
     if (!shown) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图片太大，暂时显示不出来。')
     return { assetId, dataUrl: `data:${shown.mimeType};base64,${shown.bytes.toString('base64')}`, width, height }
+  }
+
+  async function renderVideoCover(account: Account, assetId: string): Promise<CanvasAssetImage> {
+    const { width, height } = await library.measureVideo(account.folder, assetId)
+    const cover = await library.openVideo(account.folder, assetId, (_handle, _bytes, filePath) => options.videoCover(filePath))
+    return { assetId, dataUrl: cover ? `data:${cover.mimeType};base64,${cover.bytes.toString('base64')}` : noCover, width, height }
+  }
+
+  async function renderAsset(account: Account, assetId: string, edge: number): Promise<CanvasAssetImage> {
+    try {
+      return render(await library.read(account.folder, assetId), edge)
+    } catch (error) {
+      // 不是图片，就看看是不是视频；两样都不是，按图片没找到说。
+      if (!(error instanceof CanvasFailure) || error.code !== 'NOT_FOUND') throw error
+      return renderVideoCover(account, assetId).catch((problem: unknown) => {
+        throw problem instanceof CanvasFailure && problem.code === 'NOT_FOUND' ? error : problem
+      })
+    }
+  }
+
+  interface Export {
+    readonly name: string
+    save(filePath: string): Promise<void>
+    add(folder: string): Promise<void>
+  }
+
+  /** 读得出来才往下走：文件不见了，不用先让客户选半天存到哪里。 */
+  async function openExport(account: Account, assetId: string): Promise<Export> {
+    const known = await library.describe(account.folder, assetId)
+    const { dialogs } = options
+    if (known?.kind === 'video') {
+      const name = buildPictureFileName(known.title, 'mp4')
+      const withFile = (use: (source: string) => Promise<void>) => library.openVideo(account.folder, assetId, (_handle, _bytes, filePath) => use(filePath))
+      await withFile(async () => undefined)
+      return {
+        name, save: (filePath) => withFile((source) => dialogs.copyVideo(source, filePath)), add: (folder) => withFile((source) => dialogs.addVideo(folder, name, source)),
+      }
+    }
+    const { bytes, extension } = await library.read(account.folder, assetId)
+    const name = buildPictureFileName(known?.title ?? '图片', extension)
+    return { name, save: (filePath) => dialogs.writePicture(filePath, bytes), add: (folder) => dialogs.addPicture(folder, name, bytes) }
   }
 
   async function addPicture(account: Account, bytes: Buffer, title: string, origin: 'imported' | 'local' | 'edited'): Promise<CanvasAssetSummary> {
@@ -347,7 +432,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   }
 
   const features: CanvasFeatures = {
-    image: true, video: false, kit: true, upscale: options.upscale !== null, cutout: true, prompts: true, templates: true, assistant: true,
+    image: true, video: options.video ?? videoGenerationReady, kit: true, upscale: options.upscale !== null, cutout: true, prompts: true, templates: true, assistant: true,
     classicImport: true,
   }
 
@@ -423,8 +508,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
       const key = `${modelOwner(account)}/${assetId}`
       const known = size === 'thumbnail' ? thumbnails.get(key) : undefined
       if (known) return known
-      const image = render(await library.read(account.folder, assetId), size === 'thumbnail' ? thumbnailEdge : previewEdge)
-      if (size === 'thumbnail' && account.isCurrent()) remember(key, image)
+      const image = await renderAsset(account, assetId, size === 'thumbnail' ? thumbnailEdge : previewEdge)
+      if (size === 'thumbnail' && image.dataUrl !== noCover && account.isCurrent()) remember(key, image)
       return image
     }),
     importPictures: ({ source, multiple }) => write('import', async (account) => {
@@ -460,11 +545,11 @@ export function createCanvasService(options: CanvasServiceOptions) {
     )),
     exportPictures: ({ assetIds }) => write('export', async (account) => {
       if (assetIds.length === 1) {
-        const picture = await library.read(account.folder, assetIds[0])
-        const target = await options.dialogs.pickSavePath(buildPictureFileName(await titleOf(account, assetIds[0]), picture.extension))
+        const work = await openExport(account, assetIds[0])
+        const target = await options.dialogs.pickSavePath(work.name)
         if (!target) throw new CanvasFailure('CANCELLED', '没有保存。')
         account.folder.assertCurrent()
-        await options.dialogs.writePicture(target, picture.bytes)
+        await work.save(target)
         return { saved: 1, failed: 0 }
       }
       const folder = await options.dialogs.pickSaveFolder()
@@ -473,9 +558,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
       let problem: unknown = null
       for (const assetId of assetIds) {
         try {
-          const picture = await library.read(account.folder, assetId)
+          const work = await openExport(account, assetId)
           account.folder.assertCurrent()
-          await options.dialogs.addPicture(folder, buildPictureFileName(await titleOf(account, assetId), picture.extension), picture.bytes)
+          await work.add(folder)
           saved += 1
         } catch (error) {
           // 一张没成接着存下一张；换了账号就停。
@@ -498,7 +583,10 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return null
     }),
 
-    getGenerationOptions: () => read('models', async (account) => buildGenerationOptions(await models.load(modelOwner(account), account.business.models))),
+    getGenerationOptions: () => read('models', async (account) => {
+      const [image, video] = await Promise.all([models.load(modelOwner(account), account.business.models), videoOptions(account)])
+      return { ...buildGenerationOptions(image), ...video }
+    }),
     listTurns: ({ place, projectId }) => read('turns', async (account) => {
       if (place === 'board' && !projectId) throw new CanvasFailure('NOT_FOUND', canvasMessages.projectMissing)
       return generation.list(account, place, place === 'board' ? projectId! : null)
@@ -556,6 +644,30 @@ export function createCanvasService(options: CanvasServiceOptions) {
           referenceAssetIds: [productAssetId, ...(styleAssetId ? [styleAssetId] : [])],
         },
         model, startNew: input.startNew === true, productSha256: product.sha256, plans: items.map((kitItem) => ({ ...buildKitPlan(kitItem, product, style, model, resolution), kitItem })),
+      })
+    }),
+    generateVideo: (input) => write('video', async (account) => {
+      const { clientRequestId, prompt, ratio, seconds, firstFrameAssetId, lastFrameAssetId } = input
+      const { videoSender } = account.business
+      if (!features.video || !videoSender) throw new CanvasFailure('MODEL_UNAVAILABLE', videoMessages.accountUnsupported)
+      const before = await startedBefore(account, clientRequestId, 'video', null)
+      if (before) return before
+      const model: CanvasVideoModel = await videoModels.require(modelOwner(account), account.business.models, input.modelId)
+      const resolution = requireResolution(model, input.resolution)
+      if (lastFrameAssetId && !model.lastFrame) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不能带尾帧，请换一个再试。')
+      const referenceAssetIds = [firstFrameAssetId, lastFrameAssetId].filter((assetId) => assetId !== undefined)
+      const frames = (await readAll(account, referenceAssetIds)).map(({ bytes }) => bytes)
+      const turn: NewTurn = {
+        turnId: clientRequestId, place: 'video', projectId: null, prompt, modelId: model.id, modelName: model.fullName, ratio, resolution: resolution ?? null, referenceAssetIds,
+        video: { group: model.group, seconds, ...(firstFrameAssetId ? { firstFrameAssetId } : {}), ...(lastFrameAssetId ? { lastFrameAssetId } : {}) },
+      }
+      const earlier = await findRetry(account, turn, input.retryOutputId)
+      return generation.start(account, turn, input.startNew === true, earlier?.deskProjectId, async () => {
+        const outputId = randomUUID()
+        return [{
+          outputId, operationId: earlier?.operationId ?? outputId,
+          send: (context) => videoSender.send({ userId: account.userId, model, prompt, seconds, ratio, resolution, frames }, context),
+        }]
       })
     }),
     stopTurn: ({ turnId, projectId }) => write('stop', async (account) => {
@@ -637,6 +749,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     boards.forget()
     myTemplates.forget()
     models.forget()
+    videoModels.forget()
     thumbnails.clear()
   }
 
@@ -648,6 +761,12 @@ export function createCanvasService(options: CanvasServiceOptions) {
       for (const controller of localWork.values()) controller.abort()
     },
     forget,
+    /** 把还没拿到的视频重新扫一遍，接着取，见 canvas-generation.ts。没登录、正在换账号时什么都不做。 */
+    async resumeVideos(): Promise<void> {
+      const account = features.video ? openAccount() : null
+      if (!account) return
+      await generation.resumeVideos(account).catch((error: unknown) => { if (account.isCurrent()) options.log?.('canvas.video.resume-failed', error) })
+    },
     /** 换账号这件事有结果了。还是这个人的，把刚才做完、停下的都告诉界面。 */
     async transitionSettled(): Promise<void> {
       for (const { account, workId } of interruptedWork.splice(0)) {
@@ -658,7 +777,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     },
     activeCount: () => generation.activeCount() + localWork.size,
     /** 会扣费的跟本机处理分开报：退出时前一种要多提醒一句。 */
-    activeWork: () => ({ paid: generation.activeCount(), local: localWork.size }),
+    activeWork: () => ({ paid: generation.activeCount(), local: localWork.size, videos: generation.fetchingCount() }),
     dispose(): void {
       listeners.clear()
       generation.stopAll()

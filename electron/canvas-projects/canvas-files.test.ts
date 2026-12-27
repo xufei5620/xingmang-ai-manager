@@ -3,8 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createCanvasCodec, type NativeImageFactory } from './canvas-codec'
-import { addPictureToFolder, readPickedPicture, writePickedPicture } from './canvas-files'
-import { solidPng } from './canvas-fixture.test-support'
+import { addPictureToFolder, addVideoToFolder, copyPickedVideo, readPickedPicture, writePickedPicture } from './canvas-files'
+import { plainVideo, solidPng } from './canvas-fixture.test-support'
 
 let folder = ''
 
@@ -50,6 +50,35 @@ describe('canvas files', () => {
     expect(fs.readdirSync(folder).sort()).toEqual(['杯子 2.png', '杯子 3.png', '杯子.png'])
     expect(fs.readFileSync(path.join(folder, '杯子.png'), 'utf8')).toBe('mine')
     await expect(addPictureToFolder(folder, '../out.png', Buffer.from('x'))).rejects.toThrow()
+  })
+
+  it('copies a video as a file, over the one the customer agreed to replace and beside the others', async () => {
+    const source = path.join(folder, 'source.mp4')
+    const film = plainVideo(1280, 720, 5_000, 3 * 1024 * 1024)
+    fs.writeFileSync(source, film)
+    const readFile = vi.spyOn(fs.promises, 'readFile')
+    const target = path.join(folder, 'out.mp4')
+    fs.writeFileSync(target, 'old')
+    await copyPickedVideo(source, target)
+    expect(fs.readFileSync(target)).toEqual(film)
+    await addVideoToFolder(folder, 'out.mp4', source)
+    expect(fs.readdirSync(folder).sort()).toEqual(['out 2.mp4', 'out.mp4', 'source.mp4'])
+    expect(readFile).not.toHaveBeenCalled()
+    await expect(copyPickedVideo(source, 'out.mp4')).rejects.toThrow()
+    await expect(addVideoToFolder(folder, '../out.mp4', source)).rejects.toThrow()
+  })
+
+  it('keeps the old copy and leaves nothing half done when a video cannot be written', async () => {
+    const target = path.join(folder, 'out.mp4')
+    fs.writeFileSync(target, 'old')
+    await expect(copyPickedVideo(path.join(folder, 'gone.mp4'), target)).rejects.toThrow()
+    await expect(addVideoToFolder(folder, 'new.mp4', path.join(folder, 'gone.mp4'))).rejects.toThrow()
+    const source = path.join(folder, 'source.mp4')
+    fs.writeFileSync(source, plainVideo())
+    vi.spyOn(fs.promises, 'rename').mockRejectedValue(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    await expect(copyPickedVideo(source, target)).rejects.toThrow('full')
+    expect(fs.readdirSync(folder).sort()).toEqual(['out.mp4', 'source.mp4'])
+    expect(fs.readFileSync(target, 'utf8')).toBe('old')
   })
 
   it('leaves no half file behind when the disk is full', async () => {

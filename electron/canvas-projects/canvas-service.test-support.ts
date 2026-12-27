@@ -5,7 +5,8 @@ import { canvasFixture, solidPng } from './canvas-fixture.test-support'
 import type { CanvasModelSource } from './canvas-models'
 import { createCanvasPictureSender } from './canvas-picture-sender'
 import type { CanvasPixels } from './canvas-pixels'
-import { createCanvasService, type CanvasAccountTicket, type CanvasClassicSource, type CanvasFileDialogs, type CanvasServiceOptions } from './canvas-service'
+import { createCanvasVideoSender } from './canvas-video-sender'
+import { createCanvasService, type CanvasAccountTicket, type CanvasClassicSource, type CanvasFileDialogs, type CanvasHost, type CanvasServiceOptions } from './canvas-service'
 
 export function relayAnswer(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -30,7 +31,7 @@ export function dataOf<T>(result: UiResult<T, string>): T {
 }
 
 /** 整块接起来跑：真的存盘、真的 generation-desk、真的出图服务，只有网络、系统窗口和解码是假的。 */
-export async function canvasServiceFixture(options: Partial<CanvasServiceOptions> & { readonly siteId?: 'solov' | 'solov-api' } = {}) {
+export async function canvasServiceFixture(options: Partial<CanvasServiceOptions> & { readonly siteId?: 'solov' | 'solov-api'; readonly noVideoSender?: true } = {}) {
   const fixture = await canvasFixture({ siteId: options.siteId })
   const { state } = fixture
   const relay = vi.fn<typeof fetch>(async () => relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
@@ -47,6 +48,8 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
     readPicture: vi.fn<CanvasFileDialogs['readPicture']>(async (filePath) => ({ name: filePath, bytes: await solidPng(6, 4) })),
     writePicture: vi.fn<CanvasFileDialogs['writePicture']>(async () => undefined),
     addPicture: vi.fn<CanvasFileDialogs['addPicture']>(async () => undefined),
+    copyVideo: vi.fn<CanvasFileDialogs['copyVideo']>(async () => undefined),
+    addVideo: vi.fn<CanvasFileDialogs['addVideo']>(async () => undefined),
   }
   const classic = {
     list: vi.fn<CanvasClassicSource['list']>(async () => []),
@@ -54,20 +57,25 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
   }
   const decoded = new Map<string, CanvasPixels>()
   const log = vi.fn()
-  const sender = createCanvasPictureSender({
+  const shared: Pick<Parameters<typeof createCanvasPictureSender>[0], 'baseUrl' | 'fetchImpl' | 'credentials'> = {
     baseUrl: 'https://relay.test',
     fetchImpl: (...request) => {
       const answer = relay(...request)
       wake()
       return answer
     },
-    download,
     credentials: {
       resolveCredential: async (group) => ({
-        userId: state.userId, group, models: ['gpt-image-2', 'gemini-3.1-flash-image'], keyCreated: false, apiKey: 'sk-unit-test', keyId: 1, keyName: 'image',
+        userId: state.userId, group, models: ['gpt-image-2', 'gemini-3.1-flash-image', 'minimax-h3-base', 'grok-imagine-video'],
+        keyCreated: false, apiKey: 'sk-unit-test', keyId: 1, keyName: 'image',
       }),
     },
-  })
+  }
+  const sender = createCanvasPictureSender({ ...shared, download })
+  /** 这台电脑上存着的密钥。取以前的视频只读它。 */
+  const readKey = vi.fn(async (_userId: number, _group: string): Promise<string | undefined> => 'sk-unit-test')
+  const videoSender = createCanvasVideoSender({ ...shared, readKey, timing: { pollIntervalMs: 1, maximumPollIntervalMs: 2, maximumPollOutageMs: 40 } })
+  const videoCover = vi.fn<CanvasServiceOptions['videoCover']>(async () => ({ mimeType: 'image/jpeg', bytes: Buffer.from('cover') }))
   /** 跟 bootstrap/ui-domains/host.ts 的凭证一个脾气：正在换的那几秒谁都不算，同一个人重新登录以后照样算他的。 */
   const login = { switching: false }
   const watchers = new Set<() => void>()
@@ -83,12 +91,12 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
   function open() {
     const desk = fixture.openDesk()
     const host = createCanvasService({
-      captureAccount, business: () => ({ openFolder: fixture.openFolder, desk, sender, models: modelSource, classic }),
+      captureAccount, business: () => ({ openFolder: fixture.openFolder, desk, sender, videoSender: options.noVideoSender ? null : videoSender, models: modelSource, classic }),
       codec: {
         decode: (bytes) => decoded.get(bytes.toString('base64')) ?? null,
         shrink: () => ({ mimeType: 'image/jpeg', bytes: Buffer.from('small') }),
       },
-      upscale: null, dialogs, now: fixture.now, log,
+      upscale: null, dialogs, videoCover, now: fixture.now, log,
       templates: { list: async () => [], open: async () => null },
       ...options,
     })
@@ -97,7 +105,7 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
     return { host, service: host.service, events, desk }
   }
   return {
-    ...fixture, login, relay, download, modelSource, dialogs, classic, decoded, log, open,
+    ...fixture, login, relay, readKey, videoCover, download, modelSource, dialogs, classic, decoded, log, open,
     /** 造一张能「解开」的图。 */
     async picture(width: number, height: number, color: readonly [number, number, number, number] = [255, 0, 0, 255]) {
       const bytes = await solidPng(width, height, color)
@@ -122,8 +130,11 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
       })
     },
     /** 没有在做的了。每一步都真的写盘，慢的机器上几轮下来要十几秒。 */
-    async idle(host: { activeCount(): number }) {
-      await vi.waitFor(() => { if (host.activeCount()) throw new Error('still working') }, { timeout: 25_000, interval: 10 })
+    async idle(host: Pick<CanvasHost, 'activeWork'>) {
+      await vi.waitFor(() => {
+        const { paid, local, videos } = host.activeWork()
+        if (paid + local + videos) throw new Error('still working')
+      }, { timeout: 25_000, interval: 10 })
     },
   }
 }

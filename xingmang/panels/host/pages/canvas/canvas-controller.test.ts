@@ -119,6 +119,9 @@ function createFakeCanvas() {
       turns.splice(turns.indexOf(turn), 1, made)
       return uiOk(made)
     }),
+    generateVideo: vi.fn<CanvasDomainService['generateVideo']>(async ({ clientRequestId, prompt, ratio, seconds }) => uiOk(
+      register('video', clientRequestId, 1, { prompt, ratio, video: { seconds } }),
+    )),
     stopTurn: vi.fn<CanvasDomainService['stopTurn']>(async ({ turnId }) => uiOk(turns.find((turn) => turn.turnId === turnId)!)),
     checkOutput: vi.fn<CanvasDomainService['checkOutput']>(async ({ turnId }) => uiOk(turns.find((turn) => turn.turnId === turnId)!)),
     cropPicture: vi.fn<CanvasDomainService['cropPicture']>(async () => uiOk(sampleAsset(nextId('asset')))),
