@@ -22,6 +22,12 @@ describe('teamwork start', () => {
     expect(page).toContain('多 AI 分工暂不支持使用技能')
   })
 
+  it('says what did not come back with the words, like the home page does', () => {
+    const page = render({ homeMissing: [{ kind: 'attachment', name: '销售表.xlsx' }] })
+    expect(page).toContain('附件“销售表.xlsx”没有保留')
+    expect(page).toContain('知道了')
+  })
+
   it('can start as soon as no skill is chosen', () => {
     expect(render({})).not.toContain('暂不支持')
   })

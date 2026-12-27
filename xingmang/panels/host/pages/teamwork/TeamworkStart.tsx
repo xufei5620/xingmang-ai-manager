@@ -11,6 +11,7 @@ import { Icon } from '../../../ui/Icon'
 import { ScrollArea } from '../../../ui/ScrollArea'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from '../../chat/chat-session'
 import { unfinishedComposerProps } from '../../chat/composer-props'
+import { describeMissing } from '../../chat/draft-extras'
 import { toComposerSkills } from '../../chat/skill-props'
 import { describeMissingProvider, emptyChoice, toSelection } from '../../chat/provider-options'
 import './teamwork-start.css'
@@ -45,6 +46,7 @@ export function TeamworkStart({ chat, state, entrance, back }: TeamworkStartProp
   const shown = useRef(true)
   const [now] = useState(() => new Date())
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
+  const missing = describeMissing(state.homeMissing)
   const recent = [...entrance.items].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)).slice(0, shownItems)
 
   useEffect(() => {
@@ -74,6 +76,7 @@ export function TeamworkStart({ chat, state, entrance, back }: TeamworkStartProp
               openFeatures={noOptionalEntries}
               teamworkEnabled
               text={homeText}
+              missing={missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) }}
               attachments={homeAttachments.map(toComposerAttachment)}
               onRemoveAttachment={(attachmentId) => chat.removeAttachment(null, attachmentId)}
               skills={toComposerSkills({ provider, list: state.skillLists[providerId], chosen: homeSkills })}
