@@ -28,7 +28,7 @@ export function InstallBar({ target, view, platform, actions }: InstallBarProps)
       </span>
       {view.status === 'installing' && (
         <>
-          <span className="first-run-stage">{describeStage(view.stage)}</span>
+          <span className="first-run-stage" role="status">{describeStage(view.stage)}</span>
           <InstallProgress label={copy.title} percent={view.percent} />
           {view.percent !== null && <span className="first-run-percent xm-number">{view.percent}%</span>}
         </>

@@ -39,6 +39,7 @@ describe('install bar', () => {
     expect(html).toContain('indeterminate')
     expect(html).not.toContain('aria-valuenow')
     expect(html).not.toContain('first-run-percent')
+    expect(html).toContain('role="status">正在下载<')
   })
 
   it('leaves out buttons whose page is not open yet', () => {

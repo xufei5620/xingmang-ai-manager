@@ -35,7 +35,7 @@ import {
 } from '../ui-bridge/core/agents-contract'
 import { connectExternalClient, connectsAutomatically, type ExternalConnectCredential } from './external-connect'
 import type { HostOperations } from './host-operations'
-import { customerSentence, describeInstallFailure, progressChange } from './install-progress'
+import { customerSentence, describeInstallFailure, keepForward, progressChange } from './install-progress'
 import {
   agentTools,
   buildAgentsSnapshot,
@@ -289,7 +289,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   function updateTask(id: AgentToolId, change: Partial<AgentToolProgress>): void {
     const task = tasks.get(id)
     if (!task || task.kind === 'failed') return
-    const next = { ...task, ...change }
+    const next = { ...task, ...keepForward(task.step, change) }
     tasks.set(id, next)
     const { kind, step, percent, cancellable } = next
     sharedRuns.get(id)?.report({ kind, step, percent, cancellable })

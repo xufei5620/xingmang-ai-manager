@@ -4,7 +4,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ChoiceButton, ProgressBar } from './AgentParts'
-import { describeStatus, installLabel, installStepsFor, isBusy, spaceAfter } from './agents-state'
+import { describeProgress, describeStatus, installLabel, installStepsFor, isBusy, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -30,6 +30,8 @@ function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccoun
     <div className="agents-card agents-installing">
       <div className="agents-installing-title"><b>{title}</b>{status.percent !== null && <span className="xm-number">{status.percent}%</span>}</div>
       <ProgressBar label={title} percent={status.percent} />
+      {/* 开着这个弹窗时，后面那一页是念不到的。 */}
+      <p className="xm-visually-hidden" role="status">{describeProgress({ ...status, percent: null })}</p>
       {!status.uninstalling && <ol>
         {steps.map(({ id, label }, index) => {
           const done = index < current

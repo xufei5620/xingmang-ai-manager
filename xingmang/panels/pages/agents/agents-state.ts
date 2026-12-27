@@ -34,6 +34,11 @@ export function describeProgress(status: Extract<AgentStatus, { kind: 'waiting' 
   return withPercent(`正在${installSteps.find(({ id }) => id === status.step)?.label ?? '安装'}`, status.percent)
 }
 
+/** 给读屏软件念的：换了步骤才变，百分比一直在动，不念。 */
+export function announceProgress(tools: ReadonlyArray<Pick<AgentTool, 'name' | 'status'>>): string {
+  return tools.flatMap(({ name, status }) => (isBusy(status) ? [`${spaceAfter(name)}${describeProgress({ ...status, percent: null })}`] : [])).join('，')
+}
+
 /** 详情标题下面那一行。 */
 export function describeStatus(status: AgentStatus): string {
   switch (status.kind) {
