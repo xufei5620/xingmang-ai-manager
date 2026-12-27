@@ -6,6 +6,7 @@ import { assetLargeImageThumbnailUrl, assetThumbnailUrl, assetThumbnailVersion }
 
 const assetId = 'a'.repeat(43)
 const mediaUrl = `xingmang-asset://image/${assetId}`
+const canvasVideoId = '0f3b7c52-9d4e-4a61-8b20-5c7e1d9a4f36'
 const thumbnailUrl = assetThumbnailUrl(assetId, 'image')
 
 function deferred<T>() {
@@ -35,6 +36,15 @@ function fixture() {
       async readOwned(owner, id, kind) { calls.push({ kind, userId: owner, assetId: id }); return media },
       async readOwnedVideoRange(owner, id, select) {
         calls.push({ kind: 'video', userId: owner, assetId: id })
+        const range = select(media.bytes.byteLength)
+        const bytes = range ? media.bytes.subarray(range.start, range.end + 1) : Buffer.alloc(0)
+        videoReads.push(bytes.byteLength)
+        return { bytes, totalBytes: media.bytes.byteLength, asset: { mimeType: 'video/mp4' } }
+      },
+    },
+    canvasVideos: {
+      async readOwnedRange(owner, id, select) {
+        calls.push({ kind: 'canvas-video', userId: owner, assetId: id })
         const range = select(media.bytes.byteLength)
         const bytes = range ? media.bytes.subarray(range.start, range.end + 1) : Buffer.alloc(0)
         videoReads.push(bytes.byteLength)
@@ -215,6 +225,16 @@ describe('account-owned asset protocol', () => {
     })
   }
 
+  it('reads a canvas video by its own kind of number and only the part asked for', async () => {
+    const example = fixture()
+    const response = await example.handler(new Request(`xingmang-asset://canvas-video/${canvasVideoId}`, { headers: { Range: 'bytes=2-5' } }))
+    assert.equal(response.status, 206)
+    assert.equal(response.headers.get('content-type'), 'video/mp4')
+    assert.equal(await response.text(), '2345')
+    assert.deepEqual(example.calls, [{ kind: 'canvas-video', userId: 7, assetId: canvasVideoId }])
+    assert.deepEqual(example.videoReads, [4])
+  })
+
   for (const range of ['bytes=100-', 'bytes=1-0', 'bytes=0-1,4-5']) {
     it(`rejects an invalid range without asset bytes: ${range}`, async () => {
       const response = await fixture().handler(new Request(mediaUrl, { headers: { Range: range } }))
@@ -228,6 +248,8 @@ describe('account-owned asset protocol', () => {
     `xingmang-asset://image:81/${assetId}`, `${mediaUrl}?x=1`, `${mediaUrl}#x`,
     'xingmang-asset://image/%ZZ', `xingmang-asset://image/${'a'.repeat(42)}`,
     `${mediaUrl}/extra`, `xingmang-asset://thumb/v2/audio/${assetId}`,
+    `xingmang-asset://canvas-video/${assetId}`, `xingmang-asset://video/${canvasVideoId}`, `xingmang-asset://canvas-video/${canvasVideoId.toUpperCase()}`,
+    `xingmang-asset://canvas-video/${canvasVideoId}/extra`, `xingmang-asset://canvas-video/..%2F${canvasVideoId}`, `xingmang-asset://canvas-video/`,
     `xingmang-asset://thumb/v2/image/${assetId}/extra`, `xingmang-asset://thumb/v2/video-large/${assetId}`,
     `xingmang-asset://thumb/v2/constructor/${assetId}`, `xingmang-asset://thumb/v1/image-large/${assetId}`,
   ]) {

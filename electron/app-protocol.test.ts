@@ -8,10 +8,10 @@ import {
   rendererCallStackDocumentPolicy,
 } from './app-protocol'
 
-function declaredPagePolicy(): string {
-  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8')
+function declaredPagePolicy(page = 'index.html'): string {
+  const html = fs.readFileSync(path.join(__dirname, '..', page), 'utf8')
   const match = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html)
-  if (!match?.[1]) throw new Error('index.html declares no Content-Security-Policy')
+  if (!match?.[1]) throw new Error(`${page} declares no Content-Security-Policy`)
   return match[1]
 }
 
@@ -49,6 +49,11 @@ describe('applicationSecurityResponseHeaders', () => {
       expect(sources, name).not.toMatch(/\*|https?:|wss?:|blob:|filesystem:/)
       if (name !== 'style-src') expect(sources, name).not.toContain('unsafe')
     }
+  })
+
+  // Both policies apply at once: without this the 1.0 page would refuse its own videos, and anything wider would do nothing but mislead.
+  it('lets the 1.0 page play media from the asset library only', () => {
+    expect(directives(declaredPagePolicy('xingmang/panels/host/index.html')).get('media-src')).toBe('xingmang-asset:')
   })
 
   it('hands every response its own header list', () => {
