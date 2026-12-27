@@ -23,6 +23,7 @@ import {
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
 import { isRecord } from './input-guards'
+import { uiPageNames } from './ui-page-names'
 import { isShippedXingmangAiSkillFile, xingmangAiSkillFileDigest as skillFileDigest } from './xingmang-ai-skill-history'
 
 const MAX_CODEX_CONFIG_BYTES = 2 * 1024 * 1024
@@ -1373,7 +1374,7 @@ export function buildXingmangAiSkillLauncher(nodeExecutable: string | null): str
       '  exec "$fallback_node" "$script_dir/generate.mjs" "$@"',
       'fi',
     ] : []),
-    "echo '未找到 Node.js，无法运行画图脚本。请在管理工具首页的「运行环境」中完成安装后重新运行。' >&2",
+    `echo '未找到 Node.js，无法运行画图脚本。请${uiPageNames().installNode}重新运行。' >&2`,
     'exit 1',
     '',
   ].join('\n')

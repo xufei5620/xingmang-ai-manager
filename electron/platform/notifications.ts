@@ -1,4 +1,5 @@
 import { accelerationExpiryWarningSeconds } from '../acceleration-contract'
+import { uiPageNames } from '../ui-page-names'
 import type {
   PlatformActivityDetail,
   PlatformActivityKind,
@@ -67,7 +68,7 @@ const messages = {
   },
   balance: {
     title: '余额不足提醒',
-    body: '星芒余额不足 $5，请前往个人中心查看并充值。',
+    get body() { return `星芒余额不足 $5，请前往${uiPageNames().topup}查看并充值。` },
   },
   task: {
     title: '生成任务已完成',
@@ -79,7 +80,7 @@ const messages = {
   // 一个命令行工具都没有，看到「命令行工具有新版本」会以为发错了人。
   cliUpdate: {
     title: '工具有新版本',
-    body: '您安装的工具有新版本，请返回星芒首页逐个更新。',
+    get body() { return `您安装的工具有新版本，${uiPageNames().updateTools}。` },
   },
   // 公告正文可能很长、也可能带图，通知里只说有新公告，点开回到星芒看全文。
   announcement: {
@@ -105,8 +106,8 @@ const chatMessages = {
 // 充值活动也借「公告」这一类的偏好开关，说法换成活动自己的。编号前缀由首页的活动卡片写死
 // （promo: 活动开始，promo-daily: 每天第一次提醒）。活动的标题和正文不进通知：点开回到首页看卡片。
 const promoMessages = {
-  arrival: { title: '有新的充值活动', body: '当前账号有一项充值活动，请返回星芒首页，点击「前往充值」参与。' },
-  daily: { title: '充值活动进行中', body: '当前账号的充值活动尚未结束，请返回星芒首页查看。' },
+  arrival: { title: '有新的充值活动', get body() { return `当前账号有一项充值活动，${uiPageNames().joinPromo}。` } },
+  daily: { title: '充值活动进行中', get body() { return `当前账号的充值活动尚未结束，${uiPageNames().viewPromo}。` } },
 } as const satisfies Record<string, NotificationMessage>
 
 // 钱包到了 $0、又没有能扣的订阅（主进程 empty-balance-alert.ts 判断，编号前缀 balance-empty:），借「余额」

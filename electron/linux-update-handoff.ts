@@ -25,6 +25,7 @@ import { assertHandoffPackage, systemInstallerFailureMessage, type SystemInstall
 import { isLinuxForeignWritablePath } from './linux-path-trust'
 import type { LinuxTerminalLaunchPlan, LinuxTerminalMessages } from './linux-terminal'
 import { ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
+import { uiPageNames } from './ui-page-names'
 import { updatePackageChangedMessage } from './updater'
 
 /** 「下载」里放安装包的那个文件夹。不带点：snap 打包的安装程序读不了家目录下的隐藏文件夹。 */
@@ -369,8 +370,8 @@ export function resolvePreviousLinuxHandoff(
 export function previousLinuxHandoffFailureMessage(route: LinuxUpdateHandoffRoute, version: string, rollback: boolean): string {
   const subject = rollback ? `建议回退的 ${version} 版` : `新版本 ${version} `
   return route === 'installer'
-    ? `上次已打开安装窗口，但${subject}未安装成功。请点击「安装新版本」重试，本次将改用命令窗口完成安装。`
-    : `上次已打开命令窗口，但${subject}未安装成功。请点击「安装新版本」重试，并在命令窗口中输入开机密码；如仍无法安装，请联系客服。`
+    ? `上次已打开安装窗口，但${subject}未安装成功。请点击「${uiPageNames().retryInstaller}」重试，本次将改用命令窗口完成安装。`
+    : `上次已打开命令窗口，但${subject}未安装成功。请点击「${uiPageNames().retryInstaller}」重试，并在命令窗口中输入开机密码；如仍无法安装，请联系客服。`
 }
 
 /**
