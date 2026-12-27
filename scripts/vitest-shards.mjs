@@ -245,6 +245,9 @@ export const measuredSeconds = {
   'canvas-v2/src/nodes/WorkflowNodes.test.ts': 5,
   'canvas-v2/src/library/browser-image-transform.test.ts': 5,
   'electron/workbench-config-restore.test.ts': 5,
+  // Added on 2026-12-28, not measured there: their share of media-root-move.interrupted on one computer.
+  'electron/media-root-move.returning.test.ts': 42,
+  'electron/canvas-projects/canvas-return.test.ts': 21,
 }
 
 // Every other file, measured the same way, held its shard 0.61 seconds on

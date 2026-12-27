@@ -11,8 +11,8 @@ export const canvasPlaces = ['image', 'edit', 'kit', 'board'] as const
 export const canvasKitItems = ['main', 'poster', 'banner', 'detail'] as const
 const endings = ['stopped', 'not-sent', 'rejected', 'insufficient-balance', 'failed'] as const
 /** 一页留最近这么多轮。没查清的不会被挤掉。 */
-const keptTurns = 100
-const maximumTurns = 400
+export const keptTurns = 100
+export const maximumTurns = 400
 
 export type OutputEnding = typeof endings[number]
 
