@@ -3,6 +3,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createBotsRuntime } from '../bootstrap/ui-domains/bots'
 import type { UiDomainEnvironment } from '../bootstrap/ui-domains/types'
+import { buildBotMessages } from '../message-center/source-messages'
 import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
@@ -136,13 +137,77 @@ describe('requests to the model', () => {
   it('does not ask the model about an empty folder', async () => {
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const choice = await until(read(companionId), ({ state }) => state === 'idle')
+    expect(choice.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(kit.requests).toHaveLength(0)
+
+    // 「立即运行」仍是一次任务，不是又选了一次文件夹。
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const detail = await until(read(companionId), ({ state }) => state === 'idle')
     expect(detail.currentRun?.summary).toBe('没有需要整理的文件')
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有需要整理的文件' }])
     expect(kit.requests).toHaveLength(0)
   })
 })
 
 describe('tidy', () => {
+  it('keeps both shortcuts after empty and nested-only choices, then plans the next folder', async () => {
+    kit.write('示例合同.pdf')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    const events: CompanionDomainEvent[] = []
+    service.subscribe((event) => { events.push(event) })
+    const choose = (place: 'downloads' | 'desktop' | 'other') =>
+      service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() })
+    const nested = path.join(kit.downloads, '子文件夹')
+    fs.mkdirSync(nested)
+    for (const place of ['desktop', 'downloads'] as const) {
+      // 页面打开后移走最后一份文件，点「下载」时只剩下子文件夹。
+      if (place === 'downloads') fs.renameSync(path.join(kit.downloads, '示例合同.pdf'), path.join(nested, '示例合同.pdf'))
+      unwrap(await choose(place))
+      const detail = await until(read(companionId), ({ state }) => state === 'idle')
+      expect(detail.result).toBeNull()
+      const places = [{ place: 'downloads', fileCount: place === 'desktop' ? 1 : 0 }, { place: 'desktop', fileCount: 0 }]
+      expect(detail.tidyPlaces).toEqual(places)
+      const listed = events.flatMap((event) => event.type === 'companion-changed' && event.detail.state === 'idle' ? [event.detail] : [])
+      expect(listed.at(-1)?.tidyPlaces).toEqual(places)
+      expect(kit.requests).toHaveLength(0)
+      expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+    }
+    expect(events.flatMap((event) => event.type === 'overview-changed' ? buildBotMessages(event.overview) : [])).toEqual([])
+
+    kit.chosen = nested
+    kit.answer = (request) => handOver(request, planFor(['合同', [1]]))
+    unwrap(await choose('other'))
+    const plan = await until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
+    expect(tidyOf(plan).files.map(({ name }) => name)).toEqual(['示例合同.pdf'])
+    expect(kit.requests).toHaveLength(1)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'waiting' }])
+  })
+
+  it('does not treat unclassified files as an empty choice', async () => {
+    kit.write('资料.pdf')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const detail = await until(read(companionId), ({ state }) => state === 'idle')
+    expect(detail.tidyPlaces).toEqual([])
+    expect(kit.requests).toHaveLength(1)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有找到能归类的文件' }])
+  })
+
+  it('restores the shortcuts on reopen without turning an empty choice into a task message', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    kit.chosen = path.join(kit.home, '空目录')
+    fs.mkdirSync(kit.chosen)
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'other', clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    await restart()
+    kit.write('发票.pdf')
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+    expect(unwrap(await read(companionId)()).tidyPlaces).toEqual([{ place: 'downloads', fileCount: 1 }, { place: 'desktop', fileCount: 0 }])
+    await kit.clock.advance(8 * day)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有需要整理的文件' }])
+  })
+
   it('lists, waits, moves only after the customer confirms, and restores', async () => {
     const detail = await planned()
     expect(detail).toMatchObject({ statusLabel: '整理方案待确认', attentionText: '将 2 个文件整理到 2 个文件夹', folder: { displayName: '下载' } })
