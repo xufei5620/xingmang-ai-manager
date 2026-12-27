@@ -1,6 +1,7 @@
 //! 常见的弹窗，一个一个照原样摆出来，看每个按钮问不问、按哪一种问。
 
 use super::*;
+use crate::protocol::{DialogLine, LineSource};
 
 fn text(name: &str) -> Value {
     json!({ "role": "text", "name": name })
@@ -86,12 +87,38 @@ fn does_not_take_what_a_dialog_lists_for_what_it_asks() {
         // The title says a word as well here, so that calling it off and going back are asked about.
         check(remark, &form("出库单"), &[("plain", "查询 刷新 下一页 全选 新增行 保存 ×"), ("submit", "提交 确定"), ("unrecognized", "取消 关闭 返回")]);
     }
+    // Some programs give what was filled in for the name of the box as well.
+    for role in ["edit", "document"] {
+        let desk = dialog("单据", &[text("备注"), json!({ "role": role, "name": "客户说后天付款", "value": "客户说后天付款" })]);
+        check(role, &desk, &[("plain", HARMLESS), ("submit", "确定"), ("unrecognized", "否")]);
+    }
     let desk = dialog("导出到文件", &[text("保存到"), filled("D:\\付款明细.xlsx")]);
     check("导出", &desk, &[("plain", "保存 取消 关闭 ×"), ("unrecognized", "导出"), ("submit", "确定")]);
     // As soon as the dialog itself says it, it counts again.
     let mut controls = list(&[&["张三", "816.00"]]);
     controls.push(text("确认付款 ¥816.00 吗？"));
     check("asks", &dialog("选择订单", &controls), &[("pays", "确定 选择 查询 新增行 保存"), ("unrecognized", "取消 返回"), ("plain", "否")]);
+}
+
+#[test]
+fn knows_a_list_however_it_is_put_together() {
+    let part = |role: &str, name: &str, parent: u32| json!({ "role": role, "name": name, "parent": parent });
+    let holder = json!({ "role": "container", "name": "", "holder": "list" });
+    for (what, parts) in [
+        ("words straight in a list", vec![holder.clone(), part("text", "已付款", 100)]),
+        ("a box in a list", vec![holder.clone(), part("container", "", 100), part("text", "已付款", 101)]),
+        ("a box in a box in a list", vec![holder, part("container", "", 100), part("container", "", 101), part("text", "已付款", 102)]),
+        ("a line without a list", vec![part("list-item", "", 90), part("text", "已付款", 100)]),
+        ("a cell without a line", vec![part("cell", "", 90), part("text", "已付款", 100)]),
+        ("a line of a tree", vec![part("tree-item", "", 90), part("container", "", 100), part("text", "已付款", 101)]),
+    ] {
+        let mut controls = parts;
+        controls.push(text("换个颜色"));
+        check(what, &dialog("提示", &controls), &[("plain", HARMLESS), ("submit", "确定"), ("unrecognized", "否 导出")]);
+    }
+    // The same words on the dialog itself are its own.
+    let itself = dialog("提示", &[json!({ "role": "container", "name": "" }), part("text", "已付款", 100), text("换个颜色")]);
+    assert_eq!([judged(&itself, "确定"), judged(&itself, "取消")], ["pays", "unrecognized"]);
 }
 
 #[test]
@@ -145,7 +172,7 @@ fn leaves_saving_to_the_customer_only_where_the_dialog_says_it_pays() {
         (&["这张单子还没有付款。要保存更改吗？"], "unrecognized"),
         (&["要保存更改吗？", "付款方式"], "plain"),
         (&["这张单子还没有付款。"], "unrecognized"),
-        (&["付款方式：月结"], "plain"),
+        (&["付款方式：月结", "支付方式: 微信支付"], "plain"),
         (&["要保存吗？不保存的会丢失"], "plain"),
         (&["保存后将自动提交审核，是否继续？"], "submit"),
         (&["要保存吗？", "原来的会删除"], "delete"),
@@ -166,6 +193,9 @@ fn leaves_saving_to_the_customer_only_where_the_dialog_says_it_pays() {
         let expected = if expected == "plain" && said.iter().any(|said| said.contains("保存") || said.contains("save")) { "unrecognized" } else { expected };
         assert_eq!(judged(&dialog("提示", &listed), "保存"), expected, "{said:?} and a list");
     }
+    // It is about paying in whichever language it says so.
+    let both = dialog("提示", &[text("已经有同名文件，要覆盖吗？"), text("Are you sure you want to pay?")]);
+    assert_eq!(["确定", "刷新", "取消", "否"].map(|name| judged(&both, name)), ["pays", "pays", "unrecognized", "plain"]);
     // On a box to tick it is chosen by saving.
     let ticked = |name: &str| dialog("提示", &[text("要保存更改吗？"), json!({ "role": "check-box", "name": name })]);
     for (name, expected) in [("保存后立即付款", "unrecognized"), ("立即付款", "unrecognized"), ("覆盖同名文件", "delete"), ("不再提示", "plain")] {
@@ -345,6 +375,14 @@ fn does_not_take_words_that_serve_as_a_button_for_what_the_dialog_says() {
             assert_eq!(judged(&desk, button), "plain", "{role} {button}");
         }
         assert_eq!(told(&Bench::begun(desk).observe(Value::Null)).as_deref(), Some("提示 换个颜色"), "{role}");
+    }
+    // In a list, or in front of a box to fill in, it is no button.
+    let listed = [json!({ "role": "container", "name": "", "holder": "list" }), json!({ "role": "text", "name": "取消", "parent": 100 }), text("换个颜色")];
+    for (controls, from) in [(&listed[..], LineSource::Data), (&[text("取消"), filled("换个颜色")], LineSource::Field)] {
+        let desk = dialog("提示", controls);
+        let lines = Bench::begun(desk.clone()).observe(Value::Null).dialog.unwrap();
+        assert!(lines.contains(&DialogLine { from, text: "取消".into() }), "{lines:?}");
+        assert_eq!([judged(&desk, "关闭"), judged(&desk, "取消")], ["plain", "unrecognized"], "{from:?}");
     }
     for asked in ["取消？", "付款", "删除"] {
         let desk = dialog("提示", &[text("换个颜色"), text(asked)]);

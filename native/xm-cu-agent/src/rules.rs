@@ -507,10 +507,10 @@ pub fn find_risk_word(value: &str) -> Option<Word> {
         return Some(Word::Payment);
     }
     let matches = |word: &String| if commands.whole_name.contains(word) { text == *word } else { text.contains(word.as_str()) };
-    if let Some(entry) = commands.chinese.iter().find(|entry| entry.words.iter().any(matches)) {
-        return Some(entry.risk);
-    }
-    RULES.commands.iter().find(|(_, words)| words.is_match(&name)).map(|(risk, _)| *risk)
+    let chinese = commands.chinese.iter().find(|entry| entry.words.iter().any(matches)).map(|entry| entry.risk);
+    let english = RULES.commands.iter().find(|(_, words)| words.is_match(&name)).map(|(risk, _)| *risk);
+    // 中文英文都写着的，算最重的：“确定要删除吗？Pay now”。
+    [Word::Payment, Word::Delete, Word::Submit].into_iter().find(|risk| chinese == Some(*risk) || english == Some(*risk))
 }
 
 /// 只说办到哪一步了：“已付款”“未审核”“付款状态”“付款中”。付款类的只用来决定怎么退回去，两样都不点；别的用来决定问客户的时候当不当它是那件事。
@@ -840,7 +840,7 @@ fn classify_named(control: &Control, dialog: Dialog) -> Risk {
     if let Some(word) = own.filter(|word| *word == Word::Payment || (*word == Word::Delete && !stands)) {
         return risk_of(word);
     }
-    match read_retreat(&control.name, dialog.words, dialog.words.and_then(Words::asked_risk), dialog.inside, dialog.title_bar) {
+    match read_retreat(&control.name, dialog.words, dialog.words.and_then(Words::spoken_risk), dialog.inside, dialog.title_bar) {
         Some(Retreat::Safe) => return Risk::Plain,
         Some(Retreat::LosesWork) => return risk_of(Word::Delete),
         Some(Retreat::Submits) => return risk_of(Word::Submit),

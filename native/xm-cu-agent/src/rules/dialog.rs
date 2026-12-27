@@ -190,7 +190,8 @@ fn split_filled(line: &DialogLine) -> Vec<DialogLine> {
     match found {
         Some((name, value)) if matches!(line.from, LineSource::Said | LineSource::Shown) => {
             let field = is_field_name(&name) && (ends(&RULES.dialogs.settled_endings, &name) || is_yes_no(&name));
-            let grave = gravest(std::iter::once(&value)).is_some() || matches(&RULES.keep_words, &value) || matches(&RULES.overwrite_words, &value);
+            // “付款方式：微信支付”只是写着怎么付。
+            let grave = gravest(std::iter::once(&value)) == Some(Word::Delete) || matches(&RULES.keep_words, &value) || matches(&RULES.overwrite_words, &value);
             if field && !is_speech(&value) && (!grave || is_status_text(&value)) {
                 vec![DialogLine { from: LineSource::Field, text: name }, DialogLine { from: LineSource::Data, text: value }]
             } else {
@@ -262,12 +263,9 @@ impl Words {
         gravest(self.own().chain(&self.shown).chain(self.fields.iter().filter(|field| !ends(&RULES.dialogs.settled_endings, field)))).or(chosen)
     }
 
-    /// 弹窗问的是付款还是删除。按“否”是不是退一步，看的是这个，里面有哪些数据不算。
-    pub(super) fn asked_risk(&self) -> Option<Word> {
-        gravest(self.own())
-    }
-
     /// 查询、翻页、保存、勾一下、选一行，不会答应什么，只有弹窗自己就在说付款、删除的才算。
+    /// 按“否”是不是退一步，看的也是这个。
+    ///
     /// 一张要填的表单叫“付款单录入”，那是这张单子的名字，在里面“新增行”不是在付款；叫“确认付款”的，说的就是付款。
     pub(super) fn spoken_risk(&self) -> Option<Word> {
         let is_name = self.is_form && !is_speech(&self.title) && find_risk_word(&RULES.dialogs.paper_names.replace_all(&self.title, " | ")).is_none();

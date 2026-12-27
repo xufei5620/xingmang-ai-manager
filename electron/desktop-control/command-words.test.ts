@@ -7,6 +7,8 @@ describe('findRiskWord', () => {
   it('reads traditional spellings and the words of accounting programs', () => {
     for (const name of ['付款', '結帳', '轉帳', '匯款', '儲值', '繳納', '扣款', '付清', '放款', '兌換', '代扣', '付 ¥816', 'Remit', 'Redeem']) expect(findRiskWord(name), name).toBe('payment')
     for (const name of ['刪除', '清除', '作廢', '反结账', '不保留', '還原', 'Void']) expect(findRiskWord(name), name).toBe(name === '反结账' ? 'payment' : 'delete')
+    for (const name of ['确定要删除吗？Pay now', 'Are you sure you want to pay? 要覆盖吗', '删除 Transfer']) expect(findRiskWord(name), name).toBe('payment')
+    for (const name of ['提交 Delete', '删除 Submit']) expect(findRiskWord(name), name).toBe('delete')
     for (const name of ['確定', '送出', '傳送', '核准', '核销', '红冲', '结转', '申报', '登入']) expect(findRiskWord(name), name).toBe('submit')
   })
 })

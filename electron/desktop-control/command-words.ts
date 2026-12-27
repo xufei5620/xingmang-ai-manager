@@ -72,10 +72,10 @@ export function findRiskWord(value: string): RiskWord | null {
   if (!compact) return null
   // “付 ¥816”这样只写一个字的。
   if (payAmount.test(compact)) return 'payment'
-  for (const { risk, words } of chineseWords) {
-    if (words.some((word) => wholeNameWords.has(word) ? compact === word : compact.includes(word))) return risk
-  }
-  return englishWords.find(({ pattern }) => pattern.test(name))?.risk ?? null
+  const chinese = chineseWords.find(({ words }) => words.some((word) => wholeNameWords.has(word) ? compact === word : compact.includes(word)))?.risk
+  const english = englishWords.find(({ pattern }) => pattern.test(name))?.risk
+  // 中文英文都写着的，算最重的：“确定要删除吗？Pay now”。
+  return (['payment', 'delete', 'submit'] as const).find((risk) => risk === chinese || risk === english) ?? null
 }
 
 const statusLeads = ['已经', '尚未', '还未', '还没有', '还没', '没有', '未', '已', '待'] as const

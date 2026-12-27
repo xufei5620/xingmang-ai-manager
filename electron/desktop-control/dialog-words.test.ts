@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { mayAnswerDialog, readRetreat } from './command-words'
-import { findAgreedRisk, findAskedRisk, isFieldName, joinDialogText, sortDialogWords } from './dialog-words'
+import { findAgreedRisk, isFieldName, joinDialogText, sortDialogWords } from './dialog-words'
 import { control } from './fixtures.test-support'
 import type { DialogLine } from './protocol'
 import { classifyActionRisk } from './risky-actions'
@@ -29,7 +29,7 @@ describe('what a dialog says', () => {
       'Payment method:', 'Save to', 'Name', 'Replace with',
     ]
     const sentences = [
-      '是否付款', '是否删除', '是否保存', '是否取消', '是否提交', '是否覆盖原来的', '是否启用？', '是否启用该账户并继续使用它', '请先付款', '保存后立即付款', '确认付款', '付款', '立即付款', '删除', '转账', '修改后不能恢复', '要修改吗', '还没有保存',
+      '是否付款', '是否删除', '是否保存', '是否保留', '是否备份', '是否取消', '是否提交', '是否覆盖原来的', '是否启用？', '是否启用该账户并继续使用它', '请先付款', '保存后立即付款', '确认付款', '付款', '立即付款', '删除', '转账', '修改后不能恢复', '要修改吗', '还没有保存',
       '这个名字实在是太长了一眼看不完', 'Do you agree', 'Pay now', 'Your changes', '',
     ]
     expect(fields.filter((text) => !isFieldName(text))).toEqual([])
@@ -47,7 +47,8 @@ describe('what a dialog says', () => {
     expect(words(['shown', '付款方式'], ['shown', '付款信息'], ['shown', '基本资料'], ['shown', '确认付款 816.00'])).toMatchObject({ said: ['确认付款 816.00'], shown: ['付款信息'], fields: ['付款方式', '基本资料'] })
     // 名字跟填着的写在一起的，拆开来看。
     expect(words(['said', '付款方式：月结'], ['said', '付款状态: 已付款'], ['shown', '是否含税：是'], ['said', '付款日期：2026-12-28 10:30'])).toMatchObject({ said: [], shown: [], fields: ['付款方式', '付款状态', '是否含税', '付款日期'], data: ['月结', '已付款', '是', '2026-12-28 10:30'], isForm: true })
-    for (const text of ['付款金额：816.00', '付款方式：立即付款', '保存状态：未保存', '付款方式：现在付款吗', '是否付款：是', '提示：已付款', '付款方式：', '付款：月结', '付款期限：过了今天就不能再付款，请现在付款']) expect(words(['said', text]).data, text).toEqual([])
+    for (const value of ['微信支付', '银行转账', '货到付款']) expect(words(['said', `付款方式：${value}`]), value).toMatchObject({ said: [], fields: ['付款方式'], data: [value], spoken: null })
+    for (const text of ['付款金额：816.00', '删除方式：彻底删除', '付款方式：确认付款', '付款方式：立即付款', '保存状态：未保存', '付款方式：现在付款吗', '是否付款：是', '提示：已付款', '付款方式：', '付款：月结', '付款期限：过了今天就不能再付款，请现在付款']) expect(words(['said', text]).data, text).toEqual([])
     expect(words(['title', '付款方式：月结'], ['choice', '付款方式：月结'])).toMatchObject({ fields: [], data: [] })
     // 里面又写了一遍标题的，不算它说的话。
     expect(words(['title', '新增采购单'], ['said', '新增 采购单'], ['said', '新增采购单吗？'])).toMatchObject({ said: ['新增采购单吗?'] })
@@ -70,24 +71,24 @@ describe('what a dialog says', () => {
   it('tells what is agreed to, what is asked and what is said', () => {
     const risks = (...written: readonly Written[]): readonly (string | null)[] => {
       const sorted = words(...written)
-      return [findAgreedRisk(sorted), findAskedRisk(sorted), sorted.spoken]
+      return [findAgreedRisk(sorted), sorted.spoken]
     }
-    expect(risks(['title', '提示'], ['said', '确认付款 816.00 元？'])).toEqual(['payment', 'payment', 'payment'])
-    expect(risks(['title', '提示'], ['said', '确定要删除吗？'], ['data', '已付款'])).toEqual(['delete', 'delete', 'delete'])
-    expect(risks(['title', '付款确认'], ['said', '¥816.00'])).toEqual(['payment', 'payment', 'payment'])
-    expect(risks(['title', '付款单录入'], ['field', '收款人'], ['data', '张三'])).toEqual(['payment', 'payment', null])
-    expect(risks(['title', '现在付款吗？'], ['field', '收款人'], ['data', '张三'])).toEqual(['payment', 'payment', 'payment'])
-    expect(['付款记录', '新增付款单', 'Payment history'].map((title) => risks(['title', title], ['data', '张三'])[2])).toEqual([null, null, null])
-    expect(['支付订单', '确认付款', '确认付款单', '审核付款单', '付款单位', '付款'].map((title) => risks(['title', title], ['data', '张三'])[2])).toEqual(Array.from({ length: 6 }, () => 'payment'))
-    expect(risks(['title', '付款单录入'], ['said', '收款人'])).toEqual(['payment', 'payment', 'payment'])
-    expect(risks(['title', '提示'], ['shown', '付款'])).toEqual(['payment', null, null])
-    expect(risks(['title', '提示'], ['choice', '立即付款'])).toEqual([null, null, null])
-    expect(risks(['title', '提示'], ['choice', '删除原文件'], ['choice', '转账'])).toEqual([null, null, null])
-    expect(risks(['title', '提示'], ['choice', '删除原文件'])).toEqual(['delete', null, null])
-    expect(risks(['title', '提示'], ['field', '付款金额'])).toEqual(['payment', null, null])
-    expect(risks(['title', '提示'], ['field', '付款方式'], ['data', '付款'], ['data', 'Delete it?'])).toEqual([null, null, null])
+    expect(risks(['title', '提示'], ['said', '确认付款 816.00 元？'])).toEqual(['payment', 'payment'])
+    expect(risks(['title', '提示'], ['said', '确定要删除吗？'], ['data', '已付款'])).toEqual(['delete', 'delete'])
+    expect(risks(['title', '付款确认'], ['said', '¥816.00'])).toEqual(['payment', 'payment'])
+    expect(risks(['title', '付款单录入'], ['field', '收款人'], ['data', '张三'])).toEqual(['payment', null])
+    expect(risks(['title', '现在付款吗？'], ['field', '收款人'], ['data', '张三'])).toEqual(['payment', 'payment'])
+    expect(['付款记录', '新增付款单', 'Payment history'].map((title) => risks(['title', title], ['data', '张三'])[1])).toEqual([null, null, null])
+    expect(['支付订单', '确认付款', '确认付款单', '审核付款单', '付款单位', '付款'].map((title) => risks(['title', title], ['data', '张三'])[1])).toEqual(Array.from({ length: 6 }, () => 'payment'))
+    expect(risks(['title', '付款单录入'], ['said', '收款人'])).toEqual(['payment', 'payment'])
+    expect(risks(['title', '提示'], ['shown', '付款'])).toEqual(['payment', null])
+    expect(risks(['title', '提示'], ['choice', '立即付款'])).toEqual([null, null])
+    expect(risks(['title', '提示'], ['choice', '删除原文件'], ['choice', '转账'])).toEqual([null, null])
+    expect(risks(['title', '提示'], ['choice', '删除原文件'])).toEqual(['delete', null])
+    expect(risks(['title', '提示'], ['field', '付款金额'])).toEqual(['payment', null])
+    expect(risks(['title', '提示'], ['field', '付款方式'], ['data', '付款'], ['data', 'Delete it?'])).toEqual([null, null])
     // 拆开了的字照样连着看。
-    expect(risks(['title', '提示'], ['said', '付'], ['said', '款'])).toEqual(['payment', 'payment', 'payment'])
+    expect(risks(['title', '提示'], ['said', '付'], ['said', '款'])).toEqual(['payment', 'payment'])
   })
 
   it('takes an ordinary button for an answer only where the dialog itself asks', () => {
@@ -139,6 +140,8 @@ describe('what a dialog says', () => {
   it('never lets what is listed say that it is about paying', () => {
     const listed: readonly Written[] = [['title', '选择订单'], ['data', '已付款'], ['data', '客户说后天付款'], ['data', '要删除的'], ['field', '备注']]
     expect(['查询', '刷新', '下一页', '全选', '新增行', '返回', '取消', '关闭', '保存', '×'].map((name) => press(name, ...listed))).toEqual(Array.from({ length: 10 }, () => 'plain'))
+    expect(press('否', ['title', '付款单录入'], ['field', '备注'], ['data', '张三'])).toBe('unrecognized')
+    expect(press('否', ['title', '确认付款'], ['field', '备注'], ['data', '张三'])).toBe('plain')
     expect(['确定', '否', '选择', '付款', '删除'].map((name) => press(name, ...listed))).toEqual(['submit', 'unrecognized', 'unrecognized', 'payment', 'delete'])
   })
 

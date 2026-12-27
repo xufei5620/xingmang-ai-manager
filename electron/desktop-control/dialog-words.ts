@@ -100,7 +100,8 @@ function splitFilled(line: DialogLine): readonly DialogLine[] {
   const [, name, value] = filledField.exec(normalizeScreenText(line.text)) ?? []
   if ((line.from !== 'said' && line.from !== 'shown') || name === undefined || value === undefined) return [line]
   const isField = isFieldName(name) && (ends(settledEndings, name) || yesNoField.test(compactScreenText(name)))
-  const grave = gravest([value]) !== null || test(keepWords, value) || test(overwriteWords, value)
+  // “付款方式：微信支付”只是写着怎么付。
+  const grave = gravest([value]) === 'delete' || test(keepWords, value) || test(overwriteWords, value)
   return isField && !isSpeech(value) && (!grave || isStatusText(value)) ? [{ from: 'field', text: name }, { from: 'data', text: value }] : [line]
 }
 
@@ -169,16 +170,13 @@ export function findAgreedRisk(words: DialogWords): 'payment' | 'delete' | null 
   return gravest([words.title, ...words.said, ...words.shown, ...words.fields.filter((field) => !ends(settledEndings, field))]) ?? (chosen === 'delete' ? chosen : null)
 }
 
-/** 弹窗问的是付款还是删除。按“否”是不是退一步，看的是这个，里面有哪些数据不算。 */
-export function findAskedRisk({ title, said }: DialogWords): 'payment' | 'delete' | null {
-  return gravest([title, ...said])
-}
-
 /** 一张单子、一份记录叫什么名字：“付款单录入”“付款记录”。“支付订单”说的是去付，不算。 */
 const paperNames = /(?:付款|支付|收款|退款|转账|汇款|充值|购买)(?:申请)?(?:单据?|记录|明细|清单|列表|报表|查询|统计|台账|管理)(?![位笔价号个独])|\bpayment (?:list|records?|history|slip|voucher)\b/g
 
 /**
  * 查询、翻页、保存、勾一下、选一行，不会答应什么，只有弹窗自己就在说付款、删除的才算。
+ * 按“否”是不是退一步，看的也是这个。
+ *
  * 一张要填的表单叫“付款单录入”，那是这张单子的名字，在里面“新增行”不是在付款；叫“确认付款”的，说的就是付款。
  */
 function findSpokenRisk(title: string, said: readonly string[], isForm: boolean): 'payment' | 'delete' | null {

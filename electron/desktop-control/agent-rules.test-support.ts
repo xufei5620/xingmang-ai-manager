@@ -72,8 +72,8 @@ const forms = [
   '=付款单录入 / -收款人 / |张三 / -付款金额 / |816.00 / -付款方式', '=付款单录入 / |张三', '=付款单录入 / 张三', '=付款记录 / |张三', '=支付订单 / |张三', '=确认付款 / |张三', '=确认付款单 / |张三', '=审核付款单 / |张三', '=付款单位 / |张三', '=删除记录 / |张三', '=Payment history / |张三', '=付款确认 / ¥816.00 / 张三', '=付款确认 / *我已核对', '=要付款吗？ / -收款人', '=提示 / 这张单子还没有付款。 / 要保存更改吗？', '=提示 / 这张单子还没有付款。要保存更改吗？', '=提示 / 要保存更改吗？ / |已付款',
   '=提示 / 要保存更改吗？ / -付款方式', '=提示 / 要保存更改吗？ / *立即付款', '=提示 / 要保存更改吗？ / +立即付款', '=提示 / +保存后立即付款', '=提示 / +保存并付款', '=提示 / +删除原文件', '=提示 / +转账 / +现金', '=提示 / +修改后立即付款', '=提示 / +自动提交审核 / 换个颜色', '=提示 / +是否付款', '=提示 / +覆盖同名文件', '=商品资料 / +是否含税 / +已付款', '=提示 / 要保存更改吗？ / |待审核', '=提示 / *保存并付款', '=提示 / *保存后立即付款', '=提示 / *修改后立即付款', '=提示 / *修改并付款', '=提示 / |保存后立即付款', '=提示 / |要修改这张单子吗', '=提示 / |要修改这张单子吗 / -备注',
   '=提示 / |要取消这张单子吗', '=提示 / |已取消', '=提示 / -取消原因', '=提示 / |还没有保存', '=提示 / -保存到', '=提示 / *自动保存', '=提示 / 是否保存对“付款明细.xlsx”的更改？', '=提示 / 是否保存对“付款明细”的更改？', '=提示 / 确定要删除“付款明细.xlsx”吗？', '=提示 / 是否将更改保存到 D:\\付款\\明细.txt?',
-  '=提示 / 是否要保存对 付款明细.txt 的更改?', '=提示 / 付款后生成回单.pdf，是否保存？', "=提示 / Do you want to save changes to 'Payment.xlsx'?", '=提示 / Save changes to payment.docx and pay now?', '=付款明细.xlsx / 换个颜色', '=提示 / 已付款 / 换个颜色', '=提示 / 付款方式 / 换个颜色', '=提示 / 付款金额 / ¥816.00', '=提示 / 付款方式：月结', '=提示 / *是否含税：是 / 付款状态：已付款', '=提示 / 付款金额：816.00', '=提示 / 付款方式：立即付款', '=提示 / 付款期限：请现在付款', '=付款明细 / 付款日期：2026-12-28 10:30',
-  '=提示 / -是否付款', '=提示 / -是否已付款', '=提示 / -是否保存', '=提示 / -是否启用该付款账户', '=提示 / -是否启用？', '=提示 / -请先付款', '=提示 / -付款方式（必填） *', '=提示 / -删除原因', '=提示 / *删除原文件', '=提示 / *张三', '=提示 / -Payment method:', '=提示 / -Pay now', '=提示 / -Save to', '=提示 / -Do you agree', '=', '=提示',
+  '=提示 / 是否要保存对 付款明细.txt 的更改?', '=提示 / 付款后生成回单.pdf，是否保存？', "=提示 / Do you want to save changes to 'Payment.xlsx'?", '=提示 / Save changes to payment.docx and pay now?', '=付款明细.xlsx / 换个颜色', '=提示 / 已付款 / 换个颜色', '=提示 / 付款方式 / 换个颜色', '=提示 / 付款金额 / ¥816.00', '=提示 / 付款方式：月结', '=提示 / *是否含税：是 / 付款状态：已付款', '=提示 / 付款金额：816.00', '=提示 / 已经有同名文件，要覆盖吗？ / Are you sure you want to pay?', '=提示 / 保存后将自动提交审核 / Delete it?', '=提示 / 付款方式：立即付款', '=提示 / 付款方式：微信支付', '=提示 / 删除方式：彻底删除', '=提示 / 付款期限：请现在付款', '=付款明细 / 付款日期：2026-12-28 10:30',
+  '=提示 / -是否付款', '=提示 / -是否已付款', '=提示 / -是否保存', '=提示 / -是否保留', '=提示 / -是否启用该付款账户', '=提示 / -是否启用？', '=提示 / -请先付款', '=提示 / -付款方式（必填） *', '=提示 / -删除原因', '=提示 / *删除原文件', '=提示 / *张三', '=提示 / -Payment method:', '=提示 / -Pay now', '=提示 / -Save to', '=提示 / -Do you agree', '=', '=提示',
   '=提示 / *基本资料', '=提示 / *付款信息', '=提示 / -这个名字实在是太长了一眼看不完', '=提示 / 第一句。第二句！第三句?第四句;第五句', '=提示 / 保存后付款 / 确定吗？', '=提示 / 覆盖同名文件 / -替换为', '=提示 / |report.xlsx already exists', '=保存付款单 / -名称',
 ].map(parseForm)
 
@@ -166,7 +166,7 @@ function actions(): readonly RiskyAction[] {
   const answering = ['查询', '刷新', '下一页', '全选', '新增行', '修改', '保存', '取消', '关闭', '返回', '否', '×', '确定', '提交', '就这么办', '删除']
   const filled = forms.map((dialog) => ({ dialog, dialogUnread: false, inDialog: true, inTitleBar: false }))
   return [
-    ...filled.flatMap((dialog) => [...answering.map((name) => control({ role: 'button', name })), control({ role: 'check-box', name: '张三' }), control({ role: 'list-item', name: '张三' }), control({ role: 'custom', name: '刷新' })].flatMap((shown): RiskyAction[] => [
+    ...filled.flatMap((dialog) => [...answering.map((name) => control({ role: 'button', name })), control({ role: 'check-box', name: '张三' }), control({ role: 'list-item', name: '张三' }), control({ role: 'custom', name: '刷新' }), control({ role: 'custom', name: '就这么办' })].flatMap((shown): RiskyAction[] => [
       { type: 'click', count: 1, control: shown, around: null, aroundUnread: false, ...dialog }, ...(shown.name === '张三' ? [{ type: 'key', effect: 'submit', focused: shown, ...dialog } as const] : []),
     ])),
     ...crossed.flatMap((dialog) => ['×', 'X', '关闭', '保存'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'custom'] as const).flatMap((role): RiskyAction[] => [

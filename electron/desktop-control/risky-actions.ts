@@ -1,5 +1,5 @@
 import { findRiskWord, isHarmlessCommand, isStatusText, mayAnswerDialog, readRetreat, type Retreat, type RiskWord } from './command-words'
-import { findAgreedRisk, findAskedRisk, sortDialogWords, type DialogWords } from './dialog-words'
+import { findAgreedRisk, sortDialogWords, type DialogWords } from './dialog-words'
 import { mayReachOutside } from './formulas'
 import type { DesktopKeyEffect } from './keys'
 import { operationBarLine } from './operation-bar'
@@ -93,7 +93,7 @@ function classifyNamed(control: AgentControl, dialog: DialogFacts): ActionRisk {
   const stands = own !== null && tellsHowItStands(control)
   if (own === 'payment' || (own === 'delete' && !stands)) return riskOf(own)
   const words = readDialog(dialog)
-  const retreat = readRetreat(control.name, words, words && findAskedRisk(words), dialog.inDialog, dialog.inTitleBar)
+  const retreat = readRetreat(control.name, words, words && words.spoken, dialog.inDialog, dialog.inTitleBar)
   if (retreat) return retreatRisks[retreat]
   const isHarmless = isHarmlessCommand(control.name) && !mayAnswerDialog(control.name, words)
   // 勾一下、选一行，跟查询、翻页一样，不会答应什么。
