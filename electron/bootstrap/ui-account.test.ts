@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
+import { createAccountStartupGate } from '../account-startup-gate'
 import { NewApiTwoFactorRequiredError } from '../new-api-client'
 import { accountRealms } from '../realm-account'
 import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 
 const savedId = '8'.repeat(64)
 
-function createFixture() {
-  let userId: number | null = 7
+function createFixture(startup?: UiAccountHostOptions['startup']) {
+  let userId: number | null = startup ? null : 7
   let revision = 1
   let nextUserId: number | Error = 7
   const order: string[] = []
@@ -45,14 +46,49 @@ function createFixture() {
 
   const clearSkillSecrets = vi.fn(async () => { order.push('clear') })
   const host = createUiAccountHost({
-    realmAccounts,
+    realmAccounts, startup,
     stopAccountWork: () => { order.push('stop') },
     clearSkillSecrets,
   })
-  return { host, switchSavedAccount, clearSkillSecrets, order, setNext(next: number | Error) { nextUserId = next } }
+  return { host, signIn, switchSavedAccount, clearSkillSecrets, order, setNext(next: number | Error) { nextUserId = next } }
 }
 
 describe('1.0 account host', () => {
+  it('keeps the first session read behind the startup budget while the saved account is still unknown', async () => {
+    let finish!: () => void
+    const settled = new Promise<void>((resolve) => { finish = resolve })
+    const gate = createAccountStartupGate({ settled, budgetMs: 3000, offline: false, restoringAccount: () => null })
+    const { host, signIn } = createFixture({ gate, settled })
+    const first = host.service.getSession()
+    await Promise.resolve()
+    await signIn()
+    host.onSessionChanged()
+    finish()
+    expect(await first).toMatchObject({ ok: true, data: { authenticated: true, restoring: null } })
+    host.dispose()
+  })
+
+  it.each([true, false])('keeps a delayed startup neutral until the saved account check settles (saved %s)', async (saved) => {
+    let finish!: () => void
+    const settled = new Promise<void>((resolve) => { finish = resolve })
+    const gate = createAccountStartupGate({ settled, budgetMs: 3000, offline: true, restoringAccount: () => null })
+    const { host, signIn } = createFixture({ gate, settled })
+    const events: unknown[] = []
+    host.service.subscribe((event) => { if (event.type === 'session-changed') events.push(event.session) })
+    expect(await host.service.getSession()).toMatchObject({
+      ok: true, data: { authenticated: false, lease: null, account: null, restoring: { userId: null, retrying: false } },
+    })
+    if (saved) await signIn()
+    host.onSessionChanged()
+    finish()
+    await settled
+    await Promise.resolve()
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ authenticated: saved, restoring: null })
+    expect(await host.service.getSession()).toMatchObject({ ok: true, data: { authenticated: saved, restoring: null } })
+    host.dispose()
+  })
+
   it('drops the previous owner\'s skill secrets when another person signs in on the same site (2692-9)', async () => {
     const fixture = createFixture()
     fixture.setNext(8)

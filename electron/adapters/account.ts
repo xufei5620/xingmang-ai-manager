@@ -94,6 +94,7 @@ export interface AccountAdapterOptions {
   credentialsStore?(siteId: RealmAccountSiteId): RememberedCredentialStore | undefined
   supportsRememberLogin?(): boolean
   startupRestoring?(): { siteId: RealmAccountSiteId; userId: number } | null
+  startupPending?(): boolean
   now?(): number
   onCredentialCommitted?(owner: { siteId: RealmAccountSiteId; userId: number }): void
   /** 主进程的敏感剪贴板（到时自动清掉），只给「复制临时密码」用；密码不经过界面。 */
@@ -386,6 +387,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         customerMessage: '正在恢复上次登录，请稍候。',
       }
     }
+    // 本机账号库还没读完，不能把未知当成已退出，也不猜测身份或授权。
+    if (options.startupPending?.()) return { userId: null, retrying: false, customerMessage: '正在恢复上次登录，请稍候。' }
     return null
   }
 

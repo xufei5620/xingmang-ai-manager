@@ -1,9 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createFakeBridge } from './fake-bridge'
 import { HostApp } from './HostApp'
 import { createInitialHostState, expireSession, type HostUiState } from './host-state'
 import { defineHostPage, type HostPage } from './pages/define'
+import { tellAboutPage, type WorksApi } from './works/HostWork'
+import * as works from './works/use-works'
 
 const signedIn: HostUiState = { ...createInitialHostState(), platform: 'windows', phase: 'signed-in', accountName: '客户甲', authenticated: true, accountUserId: 7, siteId: 'xm', sessionRevision: 1, balance: '2.50' }
 
@@ -60,6 +62,53 @@ describe('panels 1.0 host entry', () => {
 
   it('opens the history page', () => {
     expect(draw(signedIn, 'history')).not.toContain('想做什么，交给星芒')
+  })
+
+  it('leaves visible and queued work notices behind when switching to the canvas, without losing undo', () => {
+    const added = ['visible', 'queued', 'internet'].map((id) => ({ id, title: id, kind: 'web' as const, inSidebar: true }))
+    const snapshot = vi.spyOn(works, 'useWorks').mockReturnValue({
+      api: {} as WorksApi, overview: { status: 'ready', data: { added, recent: [], recentUnavailable: false } }, reload() {},
+    })
+    const pages = [defineHostPage({ id: 'canvas', requires: [], Page: () => <p>画布内容</p> })]
+    try {
+      for (const { id } of added) {
+        const { bridge } = createFakeBridge()
+        const queued = id === 'queued'
+        const notice = id === 'internet' ? '网页里引用了网上的内容' : '填写的内容只保存在这台电脑上'
+        // 静态渲染不运行 effect。沿着同一份外壳状态，依次走侧栏、作品打开时的提醒和切回画布。
+        let step = 0
+        function VisitWork() {
+          const shell = HostApp({ bridge, initialState: signedIn, initialPageId: 'canvas', pages })
+          const { sidebar, children, toast, onToastDismiss } = shell.props
+          const page = children.props.children.props.children.props.draw()
+          switch (step++) {
+            case 0:
+              if (queued) page.props.showToast({ text: '画布已删除', actionLabel: '撤销' })
+              sidebar.onNavigate(`work:${id}`)
+              break
+            case 1:
+              expect(page.props.workId).toBe(id)
+              tellAboutPage(id, id === 'internet', page.props.showToast)
+              break
+            case 2:
+              expect(toast?.text).toContain(queued ? '画布已删除' : notice)
+              sidebar.onNavigate('canvas')
+              break
+            case 3:
+              if (queued) {
+                expect(toast?.actionLabel).toBe('撤销')
+                onToastDismiss()
+              }
+          }
+          return shell
+        }
+        const html = renderToStaticMarkup(<VisitWork />)
+        expect(html).toContain('画布内容')
+        expect.soft(html.includes(notice), id).toBe(false)
+      }
+    } finally {
+      snapshot.mockRestore()
+    }
   })
 
   it('keeps the page and asks for the password when the sign-in expires', () => {
