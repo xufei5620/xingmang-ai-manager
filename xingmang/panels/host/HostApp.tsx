@@ -142,8 +142,8 @@ export function HostApp(props: HostAppProps) {
   }
 
   const readyPages = readyHostPages(props.pages ?? Object.values<HostPage>(shippedPages), readyDomains)
-  // 一个应用都没开放时，应用中心点进去是空的，先不给入口。
-  const pages = readyPages.some(({ id }) => sidebarApps.some((app) => app.id === id))
+  // 一个应用都没开放时，应用中心点进去是空的，先不给入口。分工在里面也有一张卡片。
+  const pages = readyPages.some(({ id }) => id === 'teamwork' || sidebarApps.some((app) => app.id === id))
     ? readyPages
     : readyPages.filter(({ id }) => id !== 'apps')
   const settingsPages = readySettingsPages(props.settingsPages ?? Object.values<HostSettingsPage>(shippedSettings), readyDomains)
@@ -242,11 +242,12 @@ export function HostApp(props: HostAppProps) {
     void session.current?.reloadBalance().then((failure) => { if (failure !== undefined) notify(failure) })
   }
 
-  function moveTo(next: (trail: PageTrail) => PageTrail, conversationId?: string): void {
+  /** 不说哪一条就还是原来那条；给 null 是一条都不开。 */
+  function moveTo(next: (trail: PageTrail) => PageTrail, conversationId?: string | null): void {
     setPlace((saved) => {
       const current = saved.owner === owner ? saved : startAt(owner)
       const trail = next(current.trail)
-      const opened = conversationId ?? current.conversationId
+      const opened = conversationId === undefined ? current.conversationId : conversationId
       return { ...current, trail, conversationId: opened, visit: goToPage(current.visit, visitKeyOf(trail, opened)) }
     })
   }
@@ -263,7 +264,8 @@ export function HostApp(props: HostAppProps) {
   }
 
   function openPage(id: SidebarAppId, from: 'sidebar' | 'page'): void {
-    if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id))
+    // 直接打开分工是要开一组新的，不能带着刚才看的那一条。
+    if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id), id === 'teamwork' ? null : undefined)
     const settingsPage = id === 'settings' ? firstSettingsPage(settingsPages) : findSettingsPage(settingsPages, id)
     if (settingsPage) return openSection(settingsPage.section)
     // 软件里的充值页还没接上时，先去官网充，不能让客户付不了钱。
@@ -407,6 +409,7 @@ export function HostApp(props: HostAppProps) {
         chat,
         chatState,
         works,
+        teamworkEntrance: teamwork && startTeamwork ? { items: teamworks, start: () => startTeamwork(teamwork, owner), open: openTeamwork } : undefined,
       })
     }
     if (isWorkPage(trail.current)) {
@@ -490,7 +493,7 @@ export function HostApp(props: HostAppProps) {
         openFeatures,
         counts: { ...countWaiting(messages.snapshot), automations: automationCount },
         account,
-        activeId: trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
+        activeId: trail.current === 'teamwork' && conversationId === null ? 'apps' : trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
         agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
         agentsHighlighted: upgradeNotice,

@@ -1,5 +1,16 @@
-import { defineHostPage } from './define'
+import { createElement } from 'react'
+import { defineHostPage, type HostPageProps } from './define'
 import { HostTeamwork } from './teamwork/HostTeamwork'
+import { TeamworkStart } from './teamwork/TeamworkStart'
 
-/** 从首页打开「多 AI 分工」发出第一句、或者在历史对话里点开，才会进来，左侧栏没有单独的入口。 */
-export const teamworkPage = defineHostPage({ id: 'teamwork', requires: ['teamwork', 'taskRollback'], Page: HostTeamwork })
+/** 从应用中心进来还没有哪一组，先写任务；从首页发出第一句、在历史对话里点开的，直接看那一组。 */
+function HostTeamworkPage(props: HostPageProps<'teamwork' | 'taskRollback'>) {
+  const { openedId, chat, chatState, teamworkEntrance } = props
+  if (openedId === null && chat && chatState && teamworkEntrance) {
+    return createElement(TeamworkStart, { chat, state: chatState, entrance: teamworkEntrance, back: props.back })
+  }
+  return createElement(HostTeamwork, props)
+}
+
+/** 左侧栏没有单独的入口。 */
+export const teamworkPage = defineHostPage({ id: 'teamwork', requires: ['teamwork', 'taskRollback'], Page: HostTeamworkPage })

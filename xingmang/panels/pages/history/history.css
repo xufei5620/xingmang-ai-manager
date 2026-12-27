@@ -45,6 +45,7 @@ li.history-row:hover { background: var(--fill); }
 
 .history-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; height: min(480px, 70cqh); min-height: 240px; }
 .history-empty b { font-size: 16px; margin-top: 8px; }
+.history-empty small { font-size: 14px; color: var(--ink-3); }
 .history-empty > svg { color: var(--ink-3); }
 .history-empty .xm-button { margin-top: 10px; }
 .history-loading { display: flex; align-items: center; justify-content: center; gap: 8px; height: 52px; font-size: 14px; color: var(--ink-3); }

@@ -29,6 +29,8 @@ export interface PluginsPageProps {
   onImportFolder?(): void
   onImportArchive?(): void
   onConnectServer?(connection: ServerConnection): Promise<string | null>
+  /** 去装工具的那一页。 */
+  onOpenAgents?(): void
 }
 
 type ItemAction = (item: ExtensionItem) => ReactNode
@@ -38,7 +40,7 @@ function ItemGrid({ items, action, onOpen }: { items: ReadonlyArray<ExtensionIte
     <div className="plugins-grid">
       {items.map((item) => (
         <div key={item.id} className="plugins-card">
-          <button type="button" className="plugins-card-open" aria-label={item.name} onClick={() => onOpen(item.id)} />
+          <button type="button" className="plugins-card-open" aria-label={item.name} title={item.summary} onClick={() => onOpen(item.id)} />
           <ExtensionArtwork art={item.art} />
           <div><b>{item.name}</b><span>{item.summary}</span></div>
           {action(item)}
@@ -116,13 +118,27 @@ export function PluginsPage(props: PluginsPageProps) {
     return <ItemGrid items={shown} action={action} onOpen={setOpenItemId} />
   }
 
-  function section(title: string, shown: ReadonlyArray<ExtensionItem>, action: ItemAction, emptyText?: string) {
-    if (shown.length === 0 && emptyText === undefined) return null
+  function section(title: string, shown: ReadonlyArray<ExtensionItem>, action: ItemAction, empty?: ReactNode) {
+    if (shown.length === 0 && empty === undefined) return null
     return (
       <section className="plugins-section">
         <h2>{title}</h2>
-        {shown.length > 0 ? grid(shown, action) : <p className="plugins-none">{emptyText}</p>}
+        {shown.length > 0 ? grid(shown, action) : empty}
       </section>
+    )
+  }
+
+  /** 空着时写明下一步：有推荐的去挑，没有推荐的从“自定义”加，一个工具都没有的先去装。 */
+  function emptyMine(label: string, from: PluginsTab) {
+    const canPick = tabs.some(({ value }) => value === from)
+    const needsTool = !canPick && !canCustomize && props.onOpenAgents !== undefined
+    const hint = canPick ? '' : canCustomize ? '，可点右上角“自定义”添加' : needsTool ? '，安装 Codex 等工具后可添加' : ''
+    return (
+      <div className="plugins-none">
+        <span>{`暂无${label}${hint}`}</span>
+        {canPick && <Button small aria-label={`去添加${label}`} onClick={() => setChosenTab(from)}>去添加</Button>}
+        {needsTool && <Button small onClick={props.onOpenAgents}>去安装</Button>}
+      </div>
     )
   }
 
@@ -162,7 +178,7 @@ export function PluginsPage(props: PluginsPageProps) {
     }
     if (tab === 'plugins') return pluginsTab(bundles)
     if (tab === 'skills') return grid(listedItems(items, 'skill'), addAction)
-    return <>{section('插件', addedItems(items, 'plugin'), switchAction, '暂无插件')}{section('技能', addedItems(items, 'skill'), switchAction, '暂无技能')}</>
+    return <>{section('插件', addedItems(items, 'plugin'), switchAction, emptyMine('插件', 'plugins'))}{section('技能', addedItems(items, 'skill'), switchAction, emptyMine('技能', 'skills'))}</>
   }
 
   return (
@@ -202,6 +218,7 @@ export function PluginsPage(props: PluginsPageProps) {
           onToggle={(installIds, enabled) => props.onToggle(openItem.id, installIds, enabled)}
           onRemove={(installIds) => props.onRemove(openItem.id, installIds)}
           onUseExample={props.onUseExample}
+          onOpenAgents={props.onOpenAgents}
           onClose={() => setOpenItemId(null)}
         />
       )}

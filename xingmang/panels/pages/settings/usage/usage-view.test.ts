@@ -1,26 +1,40 @@
 import { describe, expect, it } from 'vitest'
 import { buildUsageChart } from './usage-chart'
-import { clearUsageFilter, defaultUsageFilter, describeBillingSources, describePartialUsage, describeUsageAmount, describeUsageBilling, describeUsageTitle, isUsageFiltered, refineUsageFilter, summarizeShares } from './usage-view'
+import { clearUsageFilter, defaultUsageFilter, describeBillingSources, describePartialUsage, describeUsageAmount, describeUsageBilling, describeUsageCharge, describeUsageTitle, isUsageFiltered, refineUsageFilter, summarizeShares } from './usage-view'
 
 describe('usage billing source', () => {
   it('writes what the site returned and never guesses', () => {
     expect(describeUsageBilling({ kind: 'balance' })).toBe('API')
     expect(describeUsageBilling({ kind: 'subscription', planTitle: '套餐二' })).toBe('订阅 · 套餐二')
     expect(describeUsageBilling({ kind: 'subscription', planTitle: null })).toBe('订阅套餐')
-    expect(describeUsageBilling({ kind: 'free' })).toBe('—')
+    expect(describeUsageBilling({ kind: 'free' })).toBe('未扣费')
     expect(describeUsageBilling({ kind: 'unknown' })).toBe('不确定')
     expect(describeBillingSources([])).toBe('不确定')
     expect(describeBillingSources([{ kind: 'balance' }, { kind: 'balance' }, { kind: 'unknown' }])).toBe('API、不确定')
   })
 
-  it('shows refunds as money coming back and free use as a dash', () => {
+  it('says plainly that nothing was charged, and calls a refund a refund', () => {
+    const free = { kind: 'free' } as const
+    expect(describeBillingSources([free])).toBe('未扣费')
+    expect(describeBillingSources([{ kind: 'balance' }, free])).toBe('API')
+    expect(describeBillingSources([free], 'refunded')).toBe('退款')
+    expect(describeUsageCharge(0, [free], 'CNY')).toBe('¥0.00')
+    // 没写从哪扣、金额又是 0 的说不准，不能写成没扣钱。
+    expect(describeUsageCharge(0, [{ kind: 'unknown' }], 'CNY')).toBe('—')
+    expect(describeUsageCharge(0, [], 'CNY')).toBe('—')
+    expect(describeUsageCharge(.5, [{ kind: 'balance' }, free], 'CNY')).toBe('¥0.50')
+  })
+
+  it('shows refunds as money coming back', () => {
     expect(describeUsageAmount(0, 'CNY')).toBe('—')
     expect(describeUsageAmount(-.5, 'CNY')).toBe('+¥0.50')
   })
 
-  it('keeps usage that cannot be matched apart from conversations', () => {
-    expect(describeUsageTitle({ origin: 'unmatched', title: null, keyName: null })).toEqual({ text: '未关联对话', faint: true })
-    expect(describeUsageTitle({ origin: 'other-device', title: null, keyName: null })).toEqual({ text: '其他设备', faint: true })
+  it('names the tool or the key when usage cannot be matched to a conversation', () => {
+    expect(describeUsageTitle({ origin: 'unmatched', sourceId: 'codex', title: null, keyName: null })).toEqual({ text: '通过 Codex 使用', faint: true })
+    expect(describeUsageTitle({ origin: 'unmatched', sourceId: 'unknown', title: null, keyName: null })).toEqual({ text: '其他用量', faint: true })
+    expect(describeUsageTitle({ origin: 'external-app', sourceId: 'external-app', title: null, keyName: '巡检' })).toEqual({ text: '密钥“巡检”', faint: false })
+    expect(describeUsageTitle({ origin: 'other-device', sourceId: 'codex', title: null, keyName: null })).toEqual({ text: '其他设备', faint: true })
   })
 })
 

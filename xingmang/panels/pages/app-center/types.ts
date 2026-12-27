@@ -52,6 +52,8 @@ export interface AppCenterPageProps {
   onReloadApps(): void
   onReloadWorks(): void
   onOpenApp(appId: AppCenterAppId): void
+  /** 打开多 AI 分工。没接通时不给，就没有那张卡片。 */
+  onOpenTeamwork?(): void
   onOpenWork(workId: string): void
   onSetInMyApps(appId: AppCenterAppId, inMyApps: boolean): MaybePromise<HostActionResult>
   onSetWorkInSidebar(workId: string, inSidebar: boolean): MaybePromise<HostActionResult>
