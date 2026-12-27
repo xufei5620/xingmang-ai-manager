@@ -79,6 +79,8 @@ interface Slot {
   aside: Aside | undefined
   /** What a restart would find was sent or deleted since, and must not be offered to be paid for again. */
   settled: boolean
+  /** Why the last write came to nothing, as far as that is known. */
+  cause: ChatSaveDraftResult['cause']
   /** Whether the words of last time are known. Null until somebody asks, and again when they could not be read. */
   filling: Promise<boolean> | null
   timer: NodeJS.Timeout | null
@@ -203,8 +205,27 @@ function createSlot(folder: string, conversationId: string | null, files?: Reado
   return {
     conversationId, file: path.join(folder, fileName), entry: null, written: files ? undefined : null,
     aside: files?.has(asidePrefix + fileName) ? { content: undefined, instead: '' } : undefined,
-    settled: false, filling: files ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
+    settled: false, cause: undefined, filling: files ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
   }
+}
+
+/** The one of the two files that a restart goes by. */
+function fileOf(slot: Slot): string {
+  return counts(slot) ? asideOf(slot.file) : slot.file
+}
+
+/** Undefined when it could be either, or something else. */
+function causeOf(error: unknown): ChatSaveDraftResult['cause'] {
+  const told = error instanceof Error && error.cause !== undefined ? error.cause : error
+  const code = isRecord(told) ? told.code : undefined
+  if (code === 'ENOSPC' || code === 'EDQUOT') return 'disk-full'
+  // Not being allowed to make a new file in the folder is not the same as a file that will not be replaced.
+  return code === 'EBUSY' || (told !== error && (code === 'EPERM' || code === 'EACCES')) ? 'in-use' : undefined
+}
+
+/** A full disk is what the customer can do something about, so nothing else hides it. */
+function noteCause(slot: Slot, error: unknown): void {
+  if (slot.cause !== 'disk-full') slot.cause = causeOf(error)
 }
 
 function pause(delay: number): Promise<void> {
@@ -239,7 +260,7 @@ async function listFiles(folder: string): Promise<string[]> {
   }
 }
 
-async function store(file: string, content: string | null): Promise<void> {
+async function store(file: string, content: string | null, attempts = removeAttempts): Promise<void> {
   if (findReparseComponent(file)) throw new Error('redirected')
   if (content !== null) {
     ensureSafeDataDirectory(path.dirname(file), label)
@@ -249,7 +270,7 @@ async function store(file: string, content: string | null): Promise<void> {
     try {
       await removeSafeDataFile(file, label)
     } catch (error) {
-      if (attempt === removeAttempts) throw error
+      if (attempt === attempts) throw error
       await pause(removeDelay * 2 ** attempt)
     }
   }
@@ -286,12 +307,13 @@ async function put(slot: Slot, content: string | null): Promise<boolean> {
     slot.written = content
     await dropAside(slot)
     return true
-  } catch {
+  } catch (error) {
+    noteCause(slot, error)
     return false
   }
 }
 
-/** Another program holds on to words that were sent. Until it lets go, a second file says what is true instead of exactly that content. */
+/** Another program holds on to words that were sent, or that have been changed since. Until it lets go, a second file says what is true instead of exactly that content. */
 async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
   const content = contentOf({ entry })
   const { written } = slot
@@ -300,7 +322,8 @@ async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
   try {
     await store(asideOf(slot.file), `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${instead}"}\n`)
     slot.aside = { content, instead }
-  } catch {
+  } catch (error) {
+    noteCause(slot, error)
     // Neither works. It is tried again like any other write.
   }
 }
@@ -385,6 +408,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const { entry, settled } = slot
       const content = contentOf({ entry })
       slot.settled = false
+      slot.cause = undefined
       // Words that went from the home page into a conversation are on the disk there first.
       let mayGo = true
       if (slot.conversationId === null && content === null && foundIn(slot) !== null) {
@@ -394,12 +418,14 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       }
       // A file nobody could read may be from a newer version. It stays until there is something to put in its place.
       let done = mayGo && ((content === null && slot.written === undefined && !settled) || await put(slot, content))
-      if (!done && mayGo && foundIn(slot) !== content && slot.written !== content && (settled || counts(slot))) {
+      if (!done && mayGo && foundIn(slot) !== content && slot.written !== content) {
         await putAside(slot, entry)
         // Taking the old words away needs no room on the disk, and makes some. The new ones are safe beside them, if they fit there.
+        // While somebody types this comes round every second, and a file that is held has just refused five times.
+        // Where there is room, clearing first would only open a gap in which neither the old ones nor the new ones are there.
         const emptied = content !== null && foundIn(slot) === content
-          ? await store(slot.file, null).then(() => { slot.written = null; return true }, () => false)
-          : settled && await put(slot, null)
+          ? await store(slot.file, null, settled ? removeAttempts : 1).then(() => { slot.written = null; return true }, () => false)
+          : settled && (content === null || slot.cause !== 'in-use') && await put(slot, null)
         if (emptied) done = await put(slot, content)
       }
       if (settled && foundIn(slot) !== content) slot.settled = true
@@ -442,7 +468,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       let moved = false
       if (isFirstLook && home.entry) {
         const typed = home.entry.draft
-        for (const { entry, file } of shelf.values()) moved ||= entry !== null && hasArrived(typed, entry.draft) && await isOlder(home.file, file)
+        for (const slot of shelf.values()) moved ||= slot.entry !== null && hasArrived(typed, slot.entry.draft) && await isOlder(fileOf(home), fileOf(slot))
       }
       if (moved && home) clear(shelf, home)
       return {
@@ -466,7 +492,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       schedule(shelf, slot, settles ? settledDelay : typingDelay)
       if (!fits) return { kept: false, problem: 'no-room' }
       await written
-      return isKept(slot) ? { kept: true } : { kept: false, problem: 'not-written' }
+      return isKept(slot) ? { kept: true } : { kept: false, problem: 'not-written', ...(slot.cause ? { cause: slot.cause } : {}) }
     },
     async forget(owner, conversationIds) {
       const shelf = await open(owner).catch(() => null)

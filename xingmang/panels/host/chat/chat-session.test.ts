@@ -231,7 +231,7 @@ describe('words that were not sent', () => {
       session.setText('talk-1', text)
       await settle()
     }
-    const said = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'
+    const said = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，可能是磁盘满了，或者有别的程序正占着星芒的文件'
     expect(notes).toEqual([said])
     expect(session.hasUnsentWords()).toBe(true)
     saveDraft.mockResolvedValue(uiOk({ kept: true }))
@@ -251,6 +251,17 @@ describe('words that were not sent', () => {
     session.setHomeText('还是满的')
     await settle()
     expect(notes).toEqual([said, said])
+  })
+
+  it.each([
+    ['disk-full', '磁盘满了，没发出去的文字存不进电脑，退出账号或关闭星芒后不会保留，请先清理磁盘'],
+    ['in-use', '没发出去的文字暂时存不进电脑，可能有别的程序正占着星芒的文件，退出账号或关闭星芒后不会保留'],
+  ] as const)('are said not to be kept with the reason when there is one: %s', async (cause, said) => {
+    const { session, notes, saveDraft } = await openWithDrafts()
+    saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'not-written', cause }))
+    session.setHomeText('写不进去')
+    await settle()
+    expect(notes).toEqual([said])
   })
 
   it('are said once not to be kept, even while a shorter one still fits', async () => {
@@ -392,7 +403,7 @@ describe('words that were not sent', () => {
     expect(notes).toEqual([])
     session.setText('talk-2', '另一句')
     await settle()
-    expect(notes).toEqual(['没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'])
+    expect(notes).toEqual(['没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，可能是磁盘满了，或者有别的程序正占着星芒的文件'])
   })
 
   it('are asked for again while they cannot be read, and nothing is handed over that would replace them', async () => {

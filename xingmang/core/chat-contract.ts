@@ -1186,6 +1186,8 @@ export interface ChatSaveDraftResult {
   readonly kept: boolean
   /** 没留住的原因：存满了，或者写不进这台电脑。 */
   readonly problem?: 'no-room' | 'not-written'
+  /** `not-written` 时系统说得清的原因：磁盘满了，或者文件不让改，多半是别的程序正占着。说不清就不写。 */
+  readonly cause?: 'disk-full' | 'in-use'
 }
 
 export interface ChatDomainService {
