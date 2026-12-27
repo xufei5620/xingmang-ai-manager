@@ -14,6 +14,7 @@ import type { IndexedConversation, NativeChatIndex, NativeChatIndexStore, Servic
 import { settleStaleTurn } from './service-receipts'
 import { checkFields, reject, take, validId, type ChatScope } from './service-scope'
 import { newRoom, type ChatRoom, type ChatRooms } from './service-rooms'
+import type { NativeChatDrafts } from './service-drafts'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { dropOldConversations } from './service-index-tidy'
 import { customerTitle } from './service-text'
@@ -101,6 +102,7 @@ interface Dependencies {
   folders: NativeChatFolders
   rooms: ChatRooms
   questions?: NativeChatQuestionLog
+  drafts?: NativeChatDrafts
   busy(id: string): boolean
   /** Beyond this number the oldest records go. The tools keep their own. */
   keepRecords: number
@@ -115,17 +117,19 @@ interface HostedConversations {
 }
 
 export function createConversations({
-  scope, catalog, store, rooms, folders, busy, questions, keepRecords,
+  scope, catalog, store, rooms, folders, busy, questions, drafts, keepRecords,
 }: Dependencies): Conversations & HostedConversations {
   async function opened(lease: UiAccountLease, id: unknown): Promise<ChatRoom> {
     if (!validId(id)) reject('INVALID_INPUT')
     return await rooms.open(lease, id) ?? reject('CONVERSATION_NOT_FOUND')
   }
 
-  /** The notes are of no use to anybody once the conversation has gone. Failing to delete them must not keep it. */
+  /** The notes and the unsent words are of no use to anybody once the conversation has gone. Failing to delete them must not keep it. */
   async function forget(lease: UiAccountLease, ids: readonly string[]): Promise<void> {
     for (const id of ids) rooms.rooms.delete(id)
-    if (ids.length) await questions?.remove(lease, ids).catch(() => undefined)
+    if (!ids.length) return
+    await questions?.remove(lease, ids).catch(() => undefined)
+    await drafts?.forget(lease, ids)
   }
 
   async function detail(lease: UiAccountLease, room: ChatRoom, before?: string, limit?: number): Promise<ChatConversationDetail> {
@@ -287,6 +291,7 @@ export function createConversations({
         if (!await store.reset(lease)) reject('INVALID_INPUT', '对话列表可以正常打开，不需要重新开始。')
         rooms.rooms.clear()
         catalog.forget()
+        await drafts?.forget(lease)
         return { reset: true as const }
       })
     },

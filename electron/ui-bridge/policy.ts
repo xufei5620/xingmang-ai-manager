@@ -68,6 +68,8 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
   'xingmang-ui:chat.removeAttachment': { log: 'normal', account: 'scoped' },
   'xingmang-ui:chat.selectProjectFolder': { log: 'normal', account: 'scoped' },
   'xingmang-ui:chat.openProjectFolder': { log: 'normal', account: 'scoped' },
+  'xingmang-ui:chat.listDrafts': { log: 'secret', account: 'scoped' },
+  'xingmang-ui:chat.saveDraft': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.listConversations': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.getConversation': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.getFileChangeDiff': { log: 'secret', account: 'scoped' },

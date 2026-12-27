@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { uiErr, uiOk, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
+import { uiErr, uiOk, type ChatDraft, type ChatSaveDraftInput, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { createChatSession, deriveTitle } from './chat-session'
 
@@ -51,6 +51,154 @@ describe('deriveTitle', () => {
     expect(deriveTitle('用 sk-abcdef 登录')).toBeUndefined()
     expect([...deriveTitle('长'.repeat(80)) ?? '']).toHaveLength(40)
     expect(deriveTitle('   ')).toBeUndefined()
+  })
+})
+
+describe('words that were not sent', () => {
+  const owner = { siteId: 'xm', userId: 7 } as const
+
+  async function openWithDrafts(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {}) {
+    const handed: ChatDraft[] = []
+    const saveDraft = vi.fn(async (_: ChatSaveDraftInput): Promise<UiResult<{ readonly kept: boolean }, ChatErrorCode>> => uiOk({ kept: true }))
+    const listDrafts = vi.fn(async () => uiOk({ owner, maxTextLength: 50, drafts: saved }))
+    const opened = await open({
+      listDrafts,
+      ...chat,
+      async saveDraft(input) {
+        const { owner: writer, ...draft } = input
+        expect(writer).toEqual(owner)
+        handed.push(draft)
+        return saveDraft(input)
+      },
+    })
+    return { ...opened, handed, saveDraft, listDrafts }
+  }
+
+  it('are handed over as they are written, and taken back once they are sent or deleted', async () => {
+    const { session, handed, start } = await openWithDrafts()
+    session.setHomeText('写')
+    session.setHomeText('写一半')
+    session.selectFolder(null)
+    session.setHomeText('')
+    session.setHomeText('写完了')
+    expect(handed).toEqual(['写', '写一半', '', '写完了'].map((text) => ({ conversationId: null, text })))
+    handed.length = 0
+    const id = await session.sendFromHome() as string
+    // 发的时候还说不准到没到，先记着；到了就清掉。
+    expect(handed).toEqual([{ conversationId: null, text: '' }, { conversationId: id, text: '', unconfirmedText: '写完了' }])
+    start(id, 'turn-1', '写完了')
+    await settle()
+    expect(handed.slice(2)).toEqual([{ conversationId: id, text: '' }])
+    session.setText(id, '下一句')
+    expect(handed.at(-1)).toEqual({ conversationId: id, text: '下一句' })
+  })
+
+  it('come back in the home page and in each conversation, in front of what was typed meanwhile', async () => {
+    let answer: (() => void) | undefined
+    const { session, handed, view, stored } = await openWithDrafts([], {
+      listDrafts: () => new Promise((resolve) => { answer = () => resolve(uiOk({ owner, maxTextLength: 50, drafts: [{ conversationId: null, text: '上次写的' }, { conversationId: 'talk-1', text: '接着问' }, { conversationId: 'talk-2', text: '第二条' }] })) }),
+    })
+    for (const id of ['talk-1', 'talk-2']) stored.set(id, createFakeConversation(id))
+    session.setHomeText('刚写的')
+    session.open('talk-1')
+    await settle()
+    expect(handed, 'nothing may be handed over before the old words are known').toEqual([])
+    answer?.()
+    await settle()
+    expect(session.getState().homeText).toBe('上次写的\n刚写的')
+    expect(view('talk-1')?.text).toBe('接着问')
+    expect(handed).toEqual([{ conversationId: null, text: '上次写的\n刚写的' }])
+    session.open('talk-2')
+    expect(view('talk-2')?.text).toBe('第二条')
+    // 清空再打开，不会又冒出来。
+    session.setText('talk-2', '')
+    session.open('talk-2')
+    expect(view('talk-2')?.text).toBe('')
+  })
+
+  it('are not doubled when the same person signs in again, and those that could not be handed over are tried once more', async () => {
+    const { session, handed, saveDraft, listDrafts } = await openWithDrafts([{ conversationId: null, text: '上次写的' }])
+    saveDraft.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '账号已变化'))
+    session.setHomeText('上次写的，又加一句')
+    await settle()
+    session.signIn('xm:7')
+    await settle()
+    expect(session.getState().homeText).toBe('上次写的，又加一句')
+    expect(listDrafts).toHaveBeenCalledTimes(1)
+    expect(handed).toEqual([1, 2].map(() => ({ conversationId: null, text: '上次写的，又加一句' })))
+  })
+
+  it('are left alone when somebody signs out, and an answer for the person before is ignored', async () => {
+    let answer: (() => void) | undefined
+    const { session, handed } = await openWithDrafts([{ conversationId: null, text: '客户甲写的' }])
+    session.signIn(null)
+    expect(handed, 'clearing the screen is not the customer deleting it').toEqual([])
+    expect(session.getState().homeText).toBe('')
+    session.setHomeText('没有人登录')
+    expect(handed).toEqual([])
+
+    const next = await openWithDrafts([], { listDrafts: () => new Promise((resolve) => { answer = () => resolve(uiOk({ owner, maxTextLength: 50, drafts: [{ conversationId: null, text: '客户甲写的' }] })) }) })
+    next.session.signIn('xm:8')
+    answer?.()
+    await settle()
+    expect(next.session.getState().homeText).toBe('')
+    expect(next.handed).toEqual([])
+  })
+
+  it('go back in the box after a failed send, and only what may have arrived is checked against the record', async () => {
+    const { session, handed, view, stored, sendMessage } = await openWithDrafts([
+      { conversationId: 'talk-1', text: '后面写的', unconfirmedText: '其实到了' },
+      { conversationId: 'talk-2', text: '后面写的', unconfirmedText: '真的没到' },
+    ])
+    stored.set('talk-1', { ...createFakeConversation('talk-1'), messages: [createFakeMessage('m1', 'turn-1', 'user', '其实到了')] })
+    stored.set('talk-2', createFakeConversation('talk-2'))
+    session.open('talk-1')
+    session.open('talk-2')
+    await settle()
+    expect(view('talk-1')).toMatchObject({ text: '后面写的', outgoing: undefined })
+    expect(view('talk-2')).toMatchObject({ text: '后面写的', outgoing: { text: '真的没到', status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } } })
+    expect(handed).toEqual([{ conversationId: 'talk-1', text: '后面写的' }])
+
+    handed.length = 0
+    sendMessage.mockResolvedValueOnce(uiErr('NETWORK_ERROR', '没有发送'))
+    session.send('talk-1')
+    await settle()
+    session.setText('talk-1', '另一句')
+    expect(handed.at(-1)).toEqual({ conversationId: 'talk-1', text: '后面写的\n另一句' })
+  })
+
+  it('are said not to be kept when they are too long or there is no room, once, and never cut', async () => {
+    const { session, handed, notes, saveDraft } = await openWithDrafts()
+    session.setHomeText('字'.repeat(50))
+    session.setHomeText('字'.repeat(51))
+    session.setHomeText('字'.repeat(52))
+    await settle()
+    expect(notes).toEqual(['这段文字太长，退出账号或关闭星芒后不会保留'])
+    expect(handed.map(({ text }) => text.length)).toEqual([50, 0])
+    expect(session.hasUnsentWords()).toBe(true)
+    session.setHomeText('短了')
+    await settle()
+    expect(session.hasUnsentWords()).toBe(false)
+
+    saveDraft.mockResolvedValue(uiOk({ kept: false }))
+    session.setHomeText('存不下')
+    await settle()
+    session.setHomeText('还是存不下')
+    await settle()
+    expect(notes.slice(1)).toEqual(['没发出去的文字太多，这一段在退出账号或关闭星芒后不会保留'])
+    expect(session.hasUnsentWords()).toBe(true)
+  })
+
+  it('no longer hold the window open once the main process has them, but files do', async () => {
+    const { session, view } = await openWithDrafts([{ conversationId: null, text: '上次写的' }], {
+      selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } as never),
+    })
+    expect(session.hasUnsentWords()).toBe(false)
+    session.setHomeText('接着写')
+    expect(session.hasUnsentWords()).toBe(false)
+    await session.addAttachments(null, 'dialog')
+    expect(session.hasUnsentWords()).toBe(true)
+    expect(view('talk-1')).toBeUndefined()
   })
 })
 

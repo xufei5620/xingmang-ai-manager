@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
-import type { ChatConversationDetail, ChatProviderOption, ChatSendMessageInput } from '../../core/index'
+import type { ChatConversationDetail, ChatDraft, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput } from '../../core/index'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
 import type { XingmangUiBridgeApi } from '../host/bridge'
@@ -18,6 +18,11 @@ declare global {
       folderProblem: string | null
       /** 发送时主程序说技能用不了。 */
       refuseSkills: boolean
+      /** 发送时主程序说没发出去。 */
+      refuseSend: boolean
+      /** 主程序还没回话。放开以前，正在发的那一句停在那里。 */
+      holdSend: boolean
+      signIn(userId: number): void
       setCodexInstalled(installed: boolean): void
     }
   }
@@ -33,7 +38,36 @@ function refused(code: string, customerMessage: string) {
 
 const skillSupport = { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 8 } as const
 const calls: Window['homeHost']['calls'] = []
-const conversations = new Map<string, ChatConversationDetail>()
+// 重新载入这一页就是关掉软件再打开，所以主程序那边的东西都放在页面外面，每个账号一份。
+function readStored<T>(key: string, fallback: T): T {
+  const saved = sessionStorage.getItem(`home-host:${key}`)
+  return saved === null ? fallback : JSON.parse(saved) as T
+}
+
+function writeStored(key: string, value: unknown) {
+  sessionStorage.setItem(`home-host:${key}`, JSON.stringify(value))
+}
+
+let person = readStored<number | null>('person', 7)
+let revision = 1
+let conversations = loadConversations()
+
+function loadConversations() {
+  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, []))
+}
+
+function keepConversation(detail: ChatConversationDetail) {
+  conversations.set(detail.conversationId, detail)
+  writeStored(`conversations:${person}`, [...conversations])
+}
+
+function changePerson(next: number | null) {
+  person = next
+  revision += 1
+  writeStored('person', person)
+  conversations = loadConversations()
+  fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: person, revision }) })
+}
 
 function listProviders(codexInstalled: boolean): ChatProviderOption[] {
   return [
@@ -49,12 +83,18 @@ function answer({ conversationId, clientRequestId, text, skillIds }: ChatSendMes
   const detail = conversations.get(conversationId)
   if (!detail) return refused('CONVERSATION_NOT_FOUND', '对话已关闭，请重新打开。')
   const asked = { ...createFakeMessage(`ask-${clientRequestId}`, clientRequestId, 'user', text), ...(skillIds ? { skillIds } : {}) }
-  conversations.set(conversationId, { ...detail, messages: [...detail.messages, asked, createFakeMessage(`answer-${clientRequestId}`, clientRequestId, 'assistant', '已完成')] })
+  keepConversation({ ...detail, messages: [...detail.messages, asked, createFakeMessage(`answer-${clientRequestId}`, clientRequestId, 'assistant', '已完成')] })
   return ok({ accepted: true, conversationId, turnId: clientRequestId, userMessageId: asked.messageId })
 }
 
 const fake = createFakeBridge({
-  account: { getSession: async () => ok(createFakeSession()) },
+  account: {
+    getSession: async () => ok(createFakeSession({ userId: person, revision })),
+    async logout() {
+      changePerson(null)
+      return ok({ loggedOut: true as const, sessionRevision: revision })
+    },
+  },
   chat: {
     listProviders: async () => ok(catalog),
     getDefaults: async ({ providerId }: { providerId: string }) => ok({ providerId, modelId: `${providerId}-large`, reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null, missingNotices: [] }),
@@ -69,12 +109,24 @@ const fake = createFakeBridge({
     async createConversation(input: { readonly providerId: string }) {
       calls.push(['create', input])
       const detail = createFakeConversation(`chat-${conversations.size + 1}`, { providerId: input.providerId, title: '新对话' })
-      conversations.set(detail.conversationId, detail)
+      keepConversation(detail)
       return ok(detail)
     },
     getConversation: async ({ conversationId }: { conversationId: string }) => ok(conversations.get(conversationId)),
+    listDrafts: async () => person === null
+      ? refused('UNAUTHENTICATED', '请先登录')
+      : ok({ owner: { siteId: 'xm', userId: person }, maxTextLength: 200, drafts: readStored<ChatDraft[]>(`drafts:${person}`, []) }),
+    async saveDraft({ owner, ...draft }: ChatSaveDraftInput) {
+      calls.push(['draft', { owner, ...draft }])
+      if (owner.userId !== person) return refused('ACCOUNT_SWITCHED', '账号已切换')
+      const others = readStored<ChatDraft[]>(`drafts:${person}`, []).filter(({ conversationId }) => conversationId !== draft.conversationId)
+      writeStored(`drafts:${person}`, draft.text.trim() || draft.unconfirmedText ? [...others, draft] : others)
+      return ok({ kept: true })
+    },
     async sendMessage(input: ChatSendMessageInput) {
       calls.push(['send', input])
+      if (window.homeHost.holdSend) return new Promise(() => undefined)
+      if (window.homeHost.refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')
       return answer(input)
     },
@@ -103,9 +155,12 @@ window.homeHost = {
   ],
   folderProblem: null,
   refuseSkills: false,
+  refuseSend: false,
+  holdSend: false,
+  signIn: changePerson,
   setCodexInstalled(installed) {
     catalog = createFakeCatalog(listProviders(installed), 'dsh')
-    fake.emit.chat({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog })
+    fake.emit.chat({ type: 'providers-changed', sessionRevision: revision, snapshot: catalog })
   },
 }
 

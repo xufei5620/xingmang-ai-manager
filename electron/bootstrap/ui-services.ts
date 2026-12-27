@@ -276,6 +276,8 @@ export function createUnsupportedChatService(): ChatDomainService {
     removeAttachment: () => unsupportedResult(),
     selectProjectFolder: () => unsupportedResult(),
     openProjectFolder: () => unsupportedResult(),
+    listDrafts: () => unsupportedResult(),
+    saveDraft: () => unsupportedResult(),
     listConversations: () => unsupportedResult(),
     getConversation: () => unsupportedResult(),
     getFileChangeDiff: () => unsupportedResult(),
