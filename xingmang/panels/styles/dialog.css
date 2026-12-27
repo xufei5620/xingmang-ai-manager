@@ -104,7 +104,9 @@
 .xm-search-results .xm-menu-row.highlighted { background: var(--fill); }
 .xm-search-empty { display: flex; flex-direction: column; align-items: center; padding: 26px 0 22px; gap: 4px; }
 .xm-search-empty img { height: 96px; }
-.xm-search-empty b { margin-top: 8px; }
+.xm-search-empty b { margin-top: 8px; max-width: 100%; padding: 0 18px; display: flex; white-space: nowrap; }
+/* 贴进来几千字时只收短搜的那一段，后半句照样看得见 */
+.xm-search-empty b > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 .xm-new-conversation h1 { text-align: center; font-size: 28px; color: #fff; margin-bottom: 16px; text-shadow: 0 2px 14px #0c1a3380; }
 .xm-new-conversation-ideas { display: flex; flex-wrap: wrap; justify-content: center; gap: 9px; margin-top: 18px; }

@@ -88,7 +88,7 @@ export function SearchDialog({ entries, openFeatures, onOpen, onClose }: SearchD
             <Icon name={entry.icon} size={18} />{entry.label}
           </button>
         ))}
-        {matches.length === 0 && <div className="xm-search-empty"><img src={emptyBird} alt="" /><b>没有与“{query.trim()}”相关的结果</b></div>}
+        {matches.length === 0 && <div className="xm-search-empty"><img src={emptyBird} alt="" /><b>没有与“<span>{query.trim()}</span>”相关的结果</b></div>}
       </div>
     </Dialog>
   )
