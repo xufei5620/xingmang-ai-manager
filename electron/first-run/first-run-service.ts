@@ -631,10 +631,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         },
       })
       trackInstall(providerId, installing)
+      let installed = false
       try {
         await installing
+        installed = true
       } finally {
-        shared?.finish()
+        shared?.finish(installed)
       }
       if (!owns()) return
       await reloadProviders(target)

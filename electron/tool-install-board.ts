@@ -35,8 +35,8 @@ export interface ToolInstallEntry extends ToolInstallProgress {
 
 export interface ToolInstallRun {
   report(change: Partial<ToolInstallProgress>): void
-  /** 有结果了：装好、没装成、取消都算。叫几次都行。 */
-  finish(): void
+  /** 有结果了：装好、没装成、取消都算。叫几次都行。不给 `installed` 就当是装好了。 */
+  finish(installed?: boolean): void
 }
 
 /** 停没停下来照实说；停不下来时带着能给客户看的原因。 */
@@ -55,7 +55,8 @@ export interface ToolInstallBoard {
   interrupted(id: AgentToolId): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(id: AgentToolId): void
-  subscribe(listener: (id: AgentToolId) => void): () => void
+  /** `stopped`：刚有结果，没装成或者取消了。 */
+  subscribe(listener: (id: AgentToolId, stopped: boolean) => void): () => void
   /** 软件要退出了：之后停下来的都算没装完，记录不再改。 */
   close(): void
   /** 没退成（装更新时没给授权）：接着记、接着说，中间变过的补说一次。 */
@@ -87,7 +88,7 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
   const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: ToolInstallCancel }>()
   const preparations = new Map<AgentToolId, ToolInstallPreparation>()
   const leftovers = new Set(readUnfinished(options.filePath))
-  const listeners = new Set<(id: AgentToolId) => void>()
+  const listeners = new Set<(id: AgentToolId, stopped: boolean) => void>()
   const missed = new Set<AgentToolId>()
   let saved = JSON.stringify([...leftovers])
   let writing: Promise<void> = Promise.resolve()
@@ -110,12 +111,12 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
     })
   }
 
-  function announce(id: AgentToolId): void {
+  function announce(id: AgentToolId, stopped = false): void {
     if (closed) {
       missed.add(id)
       return
     }
-    for (const listener of [...listeners]) listener(id)
+    for (const listener of [...listeners]) listener(id, stopped)
   }
 
   return {
@@ -135,11 +136,11 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
           held.entry = next
           announce(id)
         },
-        finish() {
+        finish(installed = true) {
           if (running.get(id) !== held) return
           running.delete(id)
           save()
-          announce(id)
+          announce(id, !installed)
         },
       }
     },

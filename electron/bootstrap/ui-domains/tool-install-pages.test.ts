@@ -39,6 +39,9 @@ function createComputer() {
     userDataDirectory, installed: new Set<string>(), nodeVersion: 'v24.22.3' as string | null, chosen: null as string | null, openedBefore: false,
     /** 真电脑上看一遍装没装要几秒，配置和 DeepSeek 先看完。 */
     scanMs: 0,
+    /** 看过几遍；`scanning` 没完之前，这一遍出不来结果。 */
+    scans: 0,
+    scanning: Promise.resolve(),
     /** 首页装之前要问一遍要不要授权，问完之前停在这里。 */
     inspecting: Promise.resolve(),
   }
@@ -106,7 +109,7 @@ function openApp(computer: ReturnType<typeof createComputer>) {
       installs.filter(({ name }) => name === id).at(-1)?.fail(new Error('安装已取消'))
       return { cancelled: true, reason: null }
     }),
-    scanSystem: () => new Promise((resolve) => { setTimeout(resolve, computer.scanMs) }).then(() => ({ clis: { codex: cli('codex'), claude: cli('claude'), grok: cli('grok') }, desktopApps: {} })),
+    scanSystem: () => new Promise((resolve) => { computer.scans += 1; setTimeout(resolve, computer.scanMs) }).then(() => computer.scanning).then(() => ({ clis: { codex: cli('codex'), claude: cli('claude'), grok: cli('grok') }, desktopApps: {} })),
     readStoredConfig: () => ({}),
     subscribeToolsChanged(listener: () => void) {
       listeners.add(listener)
@@ -448,10 +451,55 @@ describe('installing a tool while two pages show it', () => {
     else await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
     await vi.waitFor(() => expect(app.installs).toHaveLength(1))
     app.installs[0].target.send('cli:install-progress', { provider: 'codex', stage: 'download' })
+    const looked = computer.scans
     app.installs[0].finish()
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
+    // 慢的电脑上看一遍要好几秒，看两遍客户就多等一倍。
+    expect(computer.scans - looked).toBe(1)
     // 首页要先核对磁盘和授权，那一会儿这一页也写「正在检测」。
     expect(seen.filter((kind) => kind !== 'waiting')).toEqual([...(page === 'home' ? ['checking'] : []), 'running', 'installed'])
+    await app.quit()
+  })
+
+  // 首页那边已经写「已就绪」，这一页还在看装没装上：那几秒没有东西可以取消了。
+  it.each(['agents', 'home'] as const)('offers no cancel on the tools page once the %s page is done installing', async (page) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    let showResult!: () => void
+    computer.scanning = new Promise((resolve) => { showResult = resolve })
+    if (page === 'agents') await app.agents.service.install({ toolIds: ['codex'] })
+    else await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].target.send('cli:install-progress', { provider: 'codex', stage: 'install' })
+    expect(await app.onAgents('codex')).toMatchObject({ kind: 'running', step: 'install', cancellable: true })
+    app.installs[0].finish()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'running', step: 'install', cancellable: false }))
+    expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toMatchObject({
+      ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '安装即将完成，无法取消。' },
+    })
+    showResult()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
+    await app.quit()
+  })
+
+  it('says a home install stopped right away on the tools page, without waiting for another look at the computer', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    let showResult!: () => void
+    computer.scanning = new Promise((resolve) => { showResult = resolve })
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    // 这时又看了一遍，还没有结果。
+    await app.agents.service.recheck()
+    expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' }))
+    showResult()
     await app.quit()
   })
 
