@@ -22,7 +22,10 @@ declare global {
   }
 }
 
-const ok = <TData,>(data: TData) => ({ ok: true as const, data })
+function ok<TData>(data: TData) {
+  return { ok: true as const, data }
+}
+
 const calls: Window['appsHost']['calls'] = []
 let added: readonly AddedWork[] = [{ id: 'image-1', title: '新品海报', kind: 'image', inSidebar: false }]
 let recent: readonly RecentWork[] = [{ id: 'video-1', title: '开店短片', kind: 'video' }]
