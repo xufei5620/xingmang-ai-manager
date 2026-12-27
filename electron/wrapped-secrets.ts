@@ -7,15 +7,36 @@ const redacted = '[REDACTED]'
 
 // 引号的几种包法：前面带反斜杠（几层都算）、写成 \u0022、写成网页里的 &quot;。
 const wrappedQuote = '\\\\+["\']|\\\\*u00(?:22|27)|&quot;|&#(?:34|39);'
-// 值读到同一层的引号为止；更深一层的引号前面多一个反斜杠，不算。没有收尾的（被截断的）只读到换行：
-// 再往后是别的话，一起遮掉就看不出后面写了什么。
-const wrappedSecretField = new RegExp(
-  `(${SECRET_FIELD_NAME}(${wrappedQuote})\\s*[:=]\\s*)\\2(?:(?!(?<!\\\\)\\2)[^\\r\\n])*`,
-  'gi',
-)
+const wrappedSecretField = new RegExp(`${SECRET_FIELD_NAME}(${wrappedQuote})\\s*[:=]\\s*\\1`, 'gi')
+
+/** 值读到同一层的引号为止，中间换了行也算；更深一层的引号前面多一个反斜杠，不算。没有就返回 -1。 */
+function closingQuoteAt(value: string, quote: string, from: number): number {
+  let at = value.indexOf(quote, from)
+  while (at > 0 && value[at - 1] === '\\') at = value.indexOf(quote, at + 1)
+  return at
+}
 
 function redactEscapedFields(value: string): string {
-  return value.replace(wrappedSecretField, (_match, name: string, quote: string) => `${name}${quote}${redacted}`)
+  const unclosed = new Set<string>()
+  let result = ''
+  let copied = 0
+  wrappedSecretField.lastIndex = 0
+  for (let field = wrappedSecretField.exec(value); field; field = wrappedSecretField.exec(value)) {
+    const start = wrappedSecretField.lastIndex
+    const quote = field[1]
+    // 从前面找不到的，从后面也找不到：记下来，免得每一处都读到头。
+    let end = unclosed.has(quote) ? -1 : closingQuoteAt(value, quote, start)
+    if (end < 0) {
+      // 没有收尾的（被截断的）只读到换行：再往后是别的话，一起遮掉就看不出后面写了什么。
+      unclosed.add(quote)
+      const rest = value.slice(start).search(/[\r\n]/)
+      end = rest < 0 ? value.length : start + rest
+    }
+    result += `${value.slice(copied, start)}${redacted}`
+    copied = end
+    wrappedSecretField.lastIndex = end
+  }
+  return copied === 0 ? value : result + value.slice(copied)
 }
 
 // 转义过的一个字：JSON 和各种语言里的反斜杠写法、网页里的写法。
