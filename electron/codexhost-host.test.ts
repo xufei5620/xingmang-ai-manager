@@ -625,7 +625,7 @@ describe('codexhost-host', () => {
     )).toThrowError(/硬链接/)
   })
 
-  it('tracks real OS child processes across graceful exit, hung force-kill (<1.5s), and worker crash while refusing reused PIDs (2657-2)', async () => {
+  function createProcessTreeFixture() {
     const isPidAlive = (pid: number): boolean => {
       try {
         process.kill(pid, 0)
@@ -648,9 +648,11 @@ describe('codexhost-host', () => {
       forkWorker: () => CodexhostWorkerProcess
       spawnedChildPids: number[]
       workerPids: number[]
+      stopWorker: () => void
     } => {
       const spawnedChildPids: number[] = []
       const workerPids: number[] = []
+      let current: CodexhostWorkerProcess | undefined
       const forkWorker = (): CodexhostWorkerProcess => {
         const proc = spawn(process.execPath, [scriptPath, workerMode], {
           stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
@@ -698,9 +700,10 @@ describe('codexhost-host', () => {
         proc.on('exit', (code) => {
           emitter.emit('exit', code ?? 1)
         })
+        current = wrapped
         return wrapped
       }
-      return { forkWorker, spawnedChildPids, workerPids }
+      return { forkWorker, spawnedChildPids, workerPids, stopWorker: () => current?.kill() }
     }
 
     const work = makeTempDir('codexhost-2657-2-')
@@ -756,6 +759,82 @@ describe('codexhost-host', () => {
       'utf8',
     )
 
+    return { work, appRoot, stateDir, fakeWorkerScript, fakeChildScript, createRealWorkerBridge, isPidAlive, waitForPidDead }
+  }
+
+  it.runIf(process.platform === 'win32')('reaps a hung Windows worker and its children even if PowerShell never replies (X-26)', async () => {
+    const { work, appRoot, stateDir, fakeWorkerScript, createRealWorkerBridge, waitForPidDead } = createProcessTreeFixture()
+    const bridge = createRealWorkerBridge(fakeWorkerScript, 'hang-shutdown')
+    const inspectProcessIdentity = vi.fn(() => new Promise<null>(() => {}))
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      forkWorker: bridge.forkWorker,
+      resolveClaudeCommand: async () => ({ executable: process.execPath, argv: [] }),
+      inspectProcessIdentity,
+    })
+    try {
+      await host.open({ sessionId: 'hung', engine: 'claude', cwd: work })
+      expect(bridge.spawnedChildPids).toHaveLength(1)
+      const disposed = host.dispose()
+      await vi.waitFor(() => expect(host.getState().status).toBe('disposed'), { timeout: 1_500 })
+      await disposed
+      expect(inspectProcessIdentity).not.toHaveBeenCalled()
+      for (const pid of [...bridge.workerPids, ...bridge.spawnedChildPids]) {
+        expect(await waitForPidDead(pid)).toBe(true)
+      }
+    } finally {
+      bridge.stopWorker()
+    }
+  })
+
+  it.runIf(process.platform === 'win32')('uses the Windows worker PID before killing the worker and checks surviving children on failure (X-26)', async () => {
+    const { appRoot, stateDir } = createFixtureDirs()
+    const worker = new MockUtilityChild()
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore', windowsHide: true })
+    const events: string[] = []
+    const killTrackedChild = vi.fn()
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      shutdownTimeoutMs: 20,
+      forkWorker: () => {
+        worker.postMessage = (msg) => {
+          const req = msg as { type: string; id: string }
+          if (req.type === 'ping') worker.emitWorkerMessage({ type: 'pong', id: req.id })
+        }
+        queueMicrotask(() => worker.emitWorkerMessage({ type: 'ready', pid: worker.pid + 1 }))
+        return worker
+      },
+      killProcessTree: (pid) => {
+        events.push(`tree ${pid} ${worker.killed}`)
+        throw new Error('taskkill failed')
+      },
+      inspectProcessIdentity: (pid) => {
+        events.push(`inspect ${pid} ${worker.killed}`)
+        return { pid, exists: true, startTimeId: '1000000000000', commandLine: process.execPath }
+      },
+      killTrackedChild,
+    })
+    try {
+      await host.ping()
+      worker.emitWorkerMessage({
+        type: 'childProcess', phase: 'spawned', pid: bystander.pid,
+        engine: 'claude', command: process.execPath, startedAtMs: Date.now(),
+      })
+      await host.dispose()
+      expect(events).toEqual([`tree ${worker.pid} false`, `inspect ${bystander.pid} true`])
+      expect(killTrackedChild).not.toHaveBeenCalled()
+      expect(process.kill(bystander.pid!, 0)).toBe(true)
+    } finally {
+      bystander.kill()
+    }
+  })
+
+  it('tracks real OS child processes across graceful exit, hung force-kill (<1.5s), and worker crash while refusing reused PIDs (2657-2)', async () => {
+    const { work, appRoot, stateDir, fakeWorkerScript, fakeChildScript, createRealWorkerBridge, isPidAlive, waitForPidDead } = createProcessTreeFixture()
     const cleanTrackedLeftovers: number[] = []
     try {
       // Scenario 1: graceful shutdown leaves 0 child processes and completes fast

@@ -14,7 +14,7 @@ import { prepareHarnessDirectories } from './harness-directories'
 import type { RuntimeLogLevel } from './runtime-log'
 import { assertNoReparseComponents, ensureSafeDataDirectory } from './safe-local-data'
 import { resolveCliCommand } from './tool-installation'
-import { resolveWindowsCliExecutionModeDetailed } from './windows-elevation'
+import { resolveWindowsCliExecutionModeDetailed, windowsPowerShellExecutable } from './windows-elevation'
 
 export type CodexhostEngine = 'claude' | 'deepseek'
 export type CodexhostProfile = 'default' | 'read-only'
@@ -500,6 +500,8 @@ export interface CodexhostHostOptions {
 
 const DEFAULT_READY_TIMEOUT_MS = 15_000
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 750
+// Leave time after the graceful wait for the worker handle and its children to close.
+const WINDOWS_WORKER_TREE_BUDGET_MS = 500
 const DEFAULT_CONTROL_TIMEOUT_MS = 10_000
 const DEFAULT_CHECK_TIMEOUT_MS = 30_000
 const STDERR_TAIL_LIMIT_BYTES = 8 * 1024
@@ -1308,20 +1310,38 @@ function defaultForkWorker(
   return electron.utilityProcess.fork(modulePath, args, options)
 }
 
+function windowsProcessHasExited(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    // Access denied and other probe failures do not establish that the PID is free.
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+  }
+}
+
 async function defaultKillProcessTree(
   pid: number,
   platform: NodeJS.Platform,
   baseEnv: NodeJS.ProcessEnv,
+  worker?: CodexhostWorkerProcess,
 ): Promise<void> {
   if (!Number.isSafeInteger(pid) || pid <= 0) return
 
   if (platform === 'win32') {
+    const started = performance.now()
     let taskkillPath: string
     try {
       taskkillPath = windowsSystemExecutable('taskkill.exe', baseEnv, platform)
     } catch {
       taskkillPath = windowsSystemExecutable('taskkill.exe', process.env, platform)
     }
+    if (worker && (worker.pid !== pid || windowsProcessHasExited(pid))) return
+    // Include cold system path resolution in the worker budget. Wait for taskkill
+    // to stop before the handle fallback so it cannot act on a recycled PID later.
+    const timeout = worker
+      ? Math.max(1, Math.floor(WINDOWS_WORKER_TREE_BUDGET_MS - (performance.now() - started)))
+      : 1_500
     const cleanEnv = buildMinimalSystemCommandEnvironment(platform, baseEnv)
     await new Promise<void>((resolve) => {
       execFile(
@@ -1330,7 +1350,7 @@ async function defaultKillProcessTree(
         {
           env: cleanEnv,
           windowsHide: true,
-          timeout: 1_500,
+          timeout,
         },
         () => resolve(),
       )
@@ -1512,9 +1532,9 @@ async function inspectWindowsProcessIdentitiesBatch(
 
   let psPath: string
   try {
-    psPath = windowsSystemExecutable('powershell.exe', baseEnv, platform)
+    psPath = windowsPowerShellExecutable(baseEnv)
   } catch {
-    psPath = windowsSystemExecutable('powershell.exe', process.env, platform)
+    return results
   }
   const cleanEnv = buildMinimalSystemCommandEnvironment(platform, baseEnv)
   const idList = validPids.join(',')
@@ -1622,6 +1642,10 @@ async function defaultKillTrackedChild(
 
   if (platform === 'win32') {
     await defaultKillProcessTree(child.pid, platform, baseEnv)
+    if (windowsProcessHasExited(child.pid)) return
+    // taskkill may have taken long enough for the PID to change owners.
+    const identities = await inspectWindowsProcessIdentitiesBatch([child.pid], platform, baseEnv)
+    if (!matchesTrackedChildIdentity(child, identities.get(child.pid))) return
     try {
       process.kill(child.pid, 'SIGKILL')
     } catch {
@@ -1770,12 +1794,22 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     return true
   }
 
-  async function cleanupTrackedChildren(filterEpoch?: number): Promise<void> {
-    const entries: CodexhostTrackedChildProcess[] = []
+  async function cleanupTrackedChildren(filterEpoch?: number, afterWorkerKill = false): Promise<void> {
+    let entries: CodexhostTrackedChildProcess[] = []
     for (const [pid, tracked] of [...trackedChildren.entries()]) {
       if (filterEpoch !== undefined && tracked.workerEpoch !== filterEpoch) continue
       trackedChildren.delete(pid)
       entries.push(tracked.info)
+    }
+    if (platform === 'win32' && entries.length > 0) {
+      // Termination is asynchronous. Give the worker's children a short chance
+      // to disappear, then verify every remaining PID exactly as before.
+      const deadline = performance.now() + 100
+      for (;;) {
+        entries = entries.filter((entry) => !windowsProcessHasExited(entry.pid))
+        if (!afterWorkerKill || entries.length === 0 || performance.now() >= deadline) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
     }
     if (entries.length === 0) return
 
@@ -1904,23 +1938,38 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     }
   }
 
-  async function forceKillWorkerTree(child: CodexhostWorkerProcess, pid: number | null): Promise<void> {
-    try {
-      child.kill()
-    } catch {
-      // 忽略 kill 调用本身抛出的已退出错误。
+  async function forceKillWorkerTree(child: CodexhostWorkerProcess, pid: number | null, epoch: number): Promise<void> {
+    function killWorker(): void {
+      try {
+        child.kill()
+      } catch {
+        // 忽略 kill 调用本身抛出的已退出错误。
+      }
     }
-    if (pid !== null && pid > 0) {
+
+    async function killTree(pid: number | null | undefined): Promise<void> {
+      if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return
       try {
         if (options.killProcessTree) {
           await options.killProcessTree(pid)
         } else {
-          await defaultKillProcessTree(pid, platform, baseEnv)
+          await defaultKillProcessTree(pid, platform, baseEnv, child)
         }
       } catch (error) {
         options.log?.('warn', 'codexhost.kill-tree.failed', sanitize(error), { pid })
       }
     }
+
+    if (platform === 'win32') {
+      // taskkill /T needs a live root. Only the process handle, never a ready
+      // message, can supply that root. Fall back even if taskkill failed.
+      await killTree(child.pid)
+      killWorker()
+      await cleanupTrackedChildren(epoch, true)
+      return
+    }
+    killWorker()
+    await Promise.allSettled([killTree(pid), cleanupTrackedChildren(epoch)])
   }
 
   function sanitizeIncomingEvent(raw: Record<string, unknown>): CodexhostHostEvent | null {
@@ -2315,10 +2364,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         })
       } catch (error) {
         detachListeners()
-        await Promise.allSettled([
-          forceKillWorkerTree(child, observedPid),
-          cleanupTrackedChildren(currentEpoch),
-        ])
+        await forceKillWorkerTree(child, observedPid, currentEpoch)
         status = 'crashed'
         const safe = sanitize(error)
         lastError = safe
@@ -2328,10 +2374,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
       if (disposed || suspendedForQuit || currentEpoch !== workerEpoch || startGeneration !== hostGeneration) {
         detachListeners()
-        await Promise.allSettled([
-          forceKillWorkerTree(child, observedPid),
-          cleanupTrackedChildren(currentEpoch),
-        ])
+        await forceKillWorkerTree(child, observedPid, currentEpoch)
         if (disposed) {
           throw new CodexhostHostError('workerDisposed', 'CodexHost 宿主已停止工作')
         }
@@ -2450,10 +2493,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           acked,
           reason,
         })
-        await Promise.allSettled([
-          forceKillWorkerTree(child, pid),
-          cleanupTrackedChildren(shutdownEpoch),
-        ])
+        await forceKillWorkerTree(child, pid, shutdownEpoch)
       } else {
         await cleanupTrackedChildren(shutdownEpoch)
       }
