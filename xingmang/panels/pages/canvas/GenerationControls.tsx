@@ -186,6 +186,8 @@ interface PromptBarProps extends GenerationControlProps {
   multiline?: boolean
   /** 正在交给主程序，这时再点不算数。 */
   submitting?: boolean
+  /** 这一页刚打开。双击别处打开的，第二下可能正好落在「生成」上，停手一秒才收。只看它出来那一刻的。 */
+  justOpened?: boolean
   onTextChange(text: string): void
   onAddReference(): void
   onRemoveReference?(id: string): void
@@ -195,11 +197,12 @@ interface PromptBarProps extends GenerationControlProps {
 }
 
 /** 画布里几处写描述的框：参考图、比例、型号、生成。 */
-export function PromptBar({ task, options, text, hasLinkedText, references = [], multiline, submitting, onTextChange, onAddReference, onRemoveReference, onVoice, onSubmit }: PromptBarProps) {
+export function PromptBar({ task, options, text, hasLinkedText, references = [], multiline, submitting, justOpened = false, onTextChange, onAddReference, onRemoveReference, onVoice, onSubmit }: PromptBarProps) {
   const video = task === 'video'
   const placeholder = video ? '描述你想生成的视频' : '描述你想生成的图片'
   const { provider } = useGeneration({ task, options })
   const bar = useRef<HTMLDivElement>(null)
+  const [replaces] = useState(justOpened)
   // 回车跟点按钮走同一条路，连点的锁只有一把。
   function submit() {
     bar.current?.querySelector<HTMLButtonElement>('.canvas-prompt-tools > .xm-button')?.click()
@@ -224,7 +227,7 @@ export function PromptBar({ task, options, text, hasLinkedText, references = [],
         <span className="xm-spacer" />
         <ModelBar task={task} options={options} />
         {onVoice && <IconButton icon="mic" iconSize={multiline ? 18 : 19} label="语音输入" onClick={onVoice} />}
-        <SpendButton task={task} options={options} label="生成" work={task === 'video' ? `生成 ${amountLabel(task, options.selections.video.amount)}视频` : pictureWork(options, task)} incomplete={!hasLinkedText && !text.trim()} submitting={submitting} onSubmit={onSubmit} />
+        <SpendButton task={task} options={options} label="生成" work={task === 'video' ? `生成 ${amountLabel(task, options.selections.video.amount)}视频` : pictureWork(options, task)} incomplete={!hasLinkedText && !text.trim()} submitting={submitting} replaces={replaces} onSubmit={onSubmit} />
       </div>
     </div>
   )

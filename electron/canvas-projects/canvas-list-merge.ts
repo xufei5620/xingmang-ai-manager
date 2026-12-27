@@ -1,9 +1,10 @@
 import { libraryFormat, maximumListed, type StoredAsset } from './canvas-library'
+import { mergePrompts, promptsFormat } from './canvas-prompts'
 import { keptTurns, maximumTurns, turnsFormat, type StoredTurn } from './canvas-turns'
 import type { KeptJsonFormat } from './kept-json-file'
 
 /**
- * 两个素材文件夹又合到一起时，「我的素材」清单和生成记录合成一份，不是谁盖掉谁。这里只算合好以后是什么样，
+ * 两个素材文件夹又合到一起时，「我的素材」清单、生成记录、提示词收藏合成一份，不是谁盖掉谁。这里只算合好以后是什么样，
  * 写盘在 media-root-move.ts。`kept` 是留下来用的那边：同一单的扣费记录也用它的，所以两边都有的以它为准。
  * 不看钟、不用随机数：合到一半断电，重来一次算出来的还是同一份。
  */
@@ -24,7 +25,7 @@ export interface CombinedList {
   readonly aside?: { readonly side: ListSide; readonly file: string }
 }
 
-const listName = /^projects\/v1\/(?:library|turns-[a-z]+|[a-f0-9-]{36}\/turns)\.json$/
+const listName = /^projects\/v1\/(?:library|prompts|turns-[a-z]+|[a-f0-9-]{36}\/turns)\.json$/
 
 function listOf(file: string): string | null {
   const main = file.endsWith('.bak') ? file.slice(0, -'.bak'.length) : file
@@ -164,6 +165,7 @@ export function combineCanvasList(main: string, files: ListFiles, parted: number
       assets: mergeAssets(kept.assets, other.assets, parted),
     }), files, main)
   }
+  if (main.endsWith('/prompts.json')) return combine(promptsFormat, mergePrompts, files, main)
   return combine(turnsFormat, (kept, other) => {
     const turns = mergeTurns(kept.turns, other.turns)
     return turns && { version: kept.version, turns }

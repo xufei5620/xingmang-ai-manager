@@ -4,11 +4,12 @@ import { CanvasBoard } from '../../pages/canvas/board/CanvasBoard'
 import { CanvasPage } from '../../pages/canvas/CanvasPage'
 import { EditImagePage } from '../../pages/canvas/EditImagePage'
 import { ImageGenerationPage } from '../../pages/canvas/GenerationPages'
-import { AllBoardsPage, AssetsPage, TemplatesPage } from '../../pages/canvas/LibraryPages'
+import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from '../../pages/canvas/LibraryPages'
 import { ProductKitPage } from '../../pages/canvas/ProductKitPage'
 import { UnresolvedDialog } from '../../pages/canvas/UnresolvedDialog'
 import { UpscalePage } from '../../pages/canvas/UpscalePage'
-import type { AssistantState, CanvasFeatures, EditableImage, EditBackground, GenerationOptions } from '../../pages/canvas/types'
+import type { PromptListProps } from '../../pages/canvas/prompt-list'
+import type { CanvasFeatures, EditableImage, EditBackground, GenerationOptions } from '../../pages/canvas/types'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
@@ -19,15 +20,14 @@ import {
 } from './canvas/canvas-mapping'
 import type {} from './canvas/domains'
 import { canvasOf, showCanvas } from './canvas/kept-canvas'
+import { toPromptSample } from './canvas/prompt-shelf'
+import { copyText } from '../settings/billing/copy'
 import { defineHostPage, type HostPageProps } from './define'
 
 /** 没读到开关之前什么入口都不给，免得闪一下又没了。 */
 const nothingReady: CanvasFeatures = { image: false, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false }
-const noAssistant: AssistantState = { status: 'idle', items: [] }
 const noBackgrounds: readonly EditBackground[] = []
 const recentPictures = 8
-
-function doNothing() {}
 
 function CanvasNotice({ text, detail, actionLabel, onAction }: { text: string; detail?: string; actionLabel?: string; onAction?(): void }) {
   return (
@@ -62,6 +62,13 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
     onSelectionChange: controller.select,
   }
 
+  const promptList: PromptListProps = {
+    prompts: state.prompts.prompts.map(toPromptSample),
+    status: state.prompts.status,
+    onReload: controller.prompts.reload,
+    onFavorite: ({ id }, favorite) => controller.prompts.setFavorite(id, favorite),
+  }
+
   function editable(assetId: string | undefined): EditableImage | undefined {
     if (assetId === undefined) return undefined
     const { width, height } = controller.describePicture(assetId) ?? { width: 1024, height: 1024 }
@@ -86,9 +93,11 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           options={options}
           submitting={state.submitting}
           saveProblem={board.saveProblem}
-          assistantOpen={false}
-          assistant={{ state: noAssistant, provider: { name: '', logo: 'openai' }, onAsk: doNothing, onAdd: doNothing, onGenerate: doNothing }}
-          onAssistantToggle={doNothing}
+          initialSelection={state.arrivedNodeId === undefined ? undefined : [state.arrivedNodeId]}
+          assistantOpen={state.assistantOpen}
+          assistant={promptList}
+          onAssistantToggle={controller.prompts.toggleAssistant}
+          onSavePrompt={controller.prompts.save}
           onRetrySave={() => void controller.board.retrySave()}
           onRename={(name) => void controller.board.rename(name)}
           onDuplicate={() => void controller.board.duplicate()}
@@ -219,7 +228,9 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
       const { featured, mine } = toCanvasTemplates(state.templates, picture, now)
       return <TemplatesPage featured={featured} templates={mine} onUse={(id) => void controller.templates.use(id)} onSaveCurrent={() => void controller.templates.saveCurrent()} />
     }
-    // 视频、提示词库还没接，左栏里没有它们的入口。
+    case 'prompts':
+      return <PromptLibraryPage {...promptList} onUse={({ text }) => void controller.prompts.use(text)} onCopy={({ text }) => copyText(text, notify)} />
+    // 视频还没接，左栏里没有它的入口。
     default:
       return (
         <AllBoardsPage

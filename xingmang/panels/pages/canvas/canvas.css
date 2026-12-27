@@ -28,6 +28,7 @@
 .canvas-folder-refused svg { flex: none; margin-top: 3px; color: var(--danger); }
 .canvas-folder-actions { display: flex; justify-content: center; gap: 10px; margin-top: 18px; }
 .canvas-nothing-found { padding: 120px 24px; text-align: center; color: var(--ink-2); }
+.canvas-nothing-found .xm-button { display: flex; margin: 14px auto 0; }
 
 /* 选比例、选型号 */
 .canvas-chip { height: 36px; padding: 0 13px; border-radius: 11px; background: var(--fill); display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; white-space: nowrap; flex: none; transition: .14s; }
@@ -144,7 +145,7 @@
 .canvas-unresolved p { margin: 10px 0 20px; line-height: 1.65; color: var(--ink-2); }
 .canvas-unresolved > div { display: flex; justify-content: flex-end; gap: 10px; }
 .canvas-turn-header .xm-button[aria-disabled='true'] { color: var(--ink-3); transform: none; cursor: default; }
-:is(.canvas-unresolved, .canvas-assistant) .xm-button[aria-disabled='true'] { background: var(--fill-2); color: var(--ink-3); box-shadow: none; filter: none; transform: none; cursor: default; }
+.canvas-unresolved .xm-button[aria-disabled='true'] { background: var(--fill-2); color: var(--ink-3); box-shadow: none; filter: none; transform: none; cursor: default; }
 .canvas-board-card:not(:disabled):hover > .canvas-picture { transform: translateY(-2px); box-shadow: 0 12px 28px #12294d24; }
 .canvas-board-card > span:last-child { display: flex; align-items: center; margin-top: 10px; padding: 0 3px; }
 .canvas-board-card b { flex: 1; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -161,6 +162,14 @@
 .canvas-prompts > div > button:first-child { display: block; width: 100%; border-radius: inherit; }
 .canvas-prompts > div > button:first-child > i { display: block; height: 206px; overflow: hidden; }
 .canvas-prompts img { width: 100%; height: 207px; object-fit: cover; translate: 0 -.5px; }
+.canvas-prompts i.words { padding: 20px 18px; font-style: normal; font-size: 15px; line-height: 24px; color: var(--ink-2); text-align: left; background: var(--fill); overflow-wrap: anywhere; }
+.canvas-prompts > div > button:first-child > i.words { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 7; }
+.canvas-prompts i.words[data-category='商品图'] { background: color-mix(in srgb, #8a6fd8 13%, var(--card)); }
+.canvas-prompts i.words[data-category='海报'] { background: color-mix(in srgb, #ee8a3c 14%, var(--card)); }
+.canvas-prompts i.words[data-category='场景'] { background: color-mix(in srgb, #3f8fd6 13%, var(--card)); }
+.canvas-prompts i.words[data-category='食物'] { background: color-mix(in srgb, #4c9a5b 14%, var(--card)); }
+.canvas-prompts i.words[data-category='人像'] { background: color-mix(in srgb, #d9608a 12%, var(--card)); }
+.canvas-prompts i.words[data-category='插画'] { background: color-mix(in srgb, #1f9d9a 13%, var(--card)); }
 .canvas-prompts span { display: block; padding: 13px 15px 15px; }
 .canvas-prompts b { display: block; font-size: 16px; line-height: 24.5px; }
 .canvas-prompts small { display: block; margin-top: 3px; font-size: 13px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

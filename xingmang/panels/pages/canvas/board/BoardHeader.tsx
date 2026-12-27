@@ -68,7 +68,7 @@ export function BoardHeader({ undoShortcut, empty, canUndo, saveProblem, assista
       {saveProblem && <button type="button" className="canvas-save-failed" onClick={onRetrySave}><Icon name="circle-alert" size={16} />{saveProblem === 'failed' ? '未能保存，点此重试' : '文件夹里有另一份，点此另存这份'}</button>}
       <span className="xm-spacer" />
       <IconButton icon="undo-2" label="撤销" title={`撤销 ${undoShortcut}`} aria-disabled={!canUndo} onClick={onUndo} />
-      {onAssistantToggle && <Button aria-pressed={assistantOpen} disabled={empty} onClick={() => onAssistantToggle(!assistantOpen)}><Icon name="message-circle" size={16} />创作助手</Button>}
+      {onAssistantToggle && <Button aria-pressed={assistantOpen} onClick={() => onAssistantToggle(!assistantOpen)}><Icon name="message-circle" size={16} />创作助手</Button>}
       <Button variant="primary" disabled={empty} onClick={onExport}><Icon name="download" size={16} />导出</Button>
     </div>
   )

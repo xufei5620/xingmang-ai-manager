@@ -423,6 +423,13 @@ export function placePictures(document: BoardDocument, placement: PicturePlaceme
   return addNodes({ ...document, nodes }, placed, placed.flatMap(({ id }) => sources.map((from) => ({ id: createId(), from, to: id }))))
 }
 
+/** 放一段文字，高矮按字数来，不压着别的格子。 */
+export function placeText(document: BoardDocument, id: string, text: string, center: Point): BoardDocument {
+  const width = text.length > 40 ? 260 : 200
+  const node = createNode('text', id, center, { text, width, height: Math.max(defaultSizes.text.height, textHeight(text, width)) })
+  return addNodes(document, [{ ...node, ...freeSpot(document.nodes, nodeRect(node)) }], [])
+}
+
 /** 往下找第一处不压着别的格子的地方。分组是底，压着不算。 */
 function freeSpot(nodes: ReadonlyArray<BoardNode>, rect: Rect): Point {
   const others = nodes.filter(({ kind }) => kind !== 'group').map(nodeRect)

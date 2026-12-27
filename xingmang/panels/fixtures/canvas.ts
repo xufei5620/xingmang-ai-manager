@@ -1,6 +1,6 @@
 import type { BoardDocument, BoardView } from '../pages/canvas/board/board-model'
 import type { EditImageStart } from '../pages/canvas/EditImagePage'
-import type { AssistantState, CanvasAsset, CanvasEntry, CanvasFeatures, CanvasSection, CanvasTemplate, ClassicBoard, EditableImage, GenerationBlock, GenerationModel, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, KitItem, PromptSample, VideoTurn } from '../pages/canvas/types'
+import type { CanvasAsset, CanvasEntry, CanvasFeatures, CanvasSection, CanvasTemplate, ClassicBoard, EditableImage, GenerationBlock, GenerationModel, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, KitItem, PromptSample, VideoTurn } from '../pages/canvas/types'
 import dPer5 from '../assets/canvas/samples/d-per5.webp'
 import fOld1 from '../assets/canvas/samples/f-old1.webp'
 import fOld2 from '../assets/canvas/samples/f-old2.webp'
@@ -93,27 +93,6 @@ export function sampleBoard(id: string): { document: BoardDocument; prompt: stri
       ],
     },
   }
-}
-
-const plan = [
-  { id: 'wide', title: '横版构图', previewUrl: dPer5 },
-  { id: 'square', title: '方形构图', previewUrl: perfumeSq },
-  { id: 'close', title: '近景特写', previewUrl: perfumeClose },
-]
-
-/** 助手排好的三张，放上画布以后的位置。 */
-export function withPlannedNodes(document: BoardDocument, state: 'planned' | 'running' | undefined): BoardDocument {
-  return {
-    ...document,
-    nodes: [...document.nodes, ...plan.map(({ id, title, previewUrl }, index) => ({ id, kind: 'image' as const, title, previewUrl, x: 318 + index * 216, y: 556, width: 198, height: 150, assetId: `asset-${id}`, state }))],
-  }
-}
-
-export const idleAssistant: AssistantState = { status: 'idle', items: [] }
-
-export function sampleAssistant(status: AssistantState['status'], question = '再制作 3 种不同构图'): AssistantState {
-  if (status === 'idle' || status === 'planning') return { status, question, items: [] }
-  return { status, question, summary: '已规划 3 张图片，以“海报”为参考图。', items: plan.map((item) => ({ ...item, status: status === 'done' ? 'done' as const : status === 'generating' ? 'running' as const : 'planned' as const })) }
 }
 
 const resolutions = ['1K', '2K', '4K']
@@ -233,9 +212,8 @@ export interface CanvasScreen {
   section: CanvasSection
   /** 不给就是一个新画布。 */
   boardId?: string
-  assistant?: AssistantState
+  assistantOpen?: boolean
   view?: BoardView
-  planned?: 'planned' | 'running' | 'done'
   output?: GenerationOutput
   edit?: EditImageStart & { wide?: boolean; cropped?: boolean }
   assetId?: string
@@ -264,10 +242,6 @@ export interface CanvasScreen {
 const besideAssistant: BoardView = { x: 84, y: 28, scale: .72 }
 const board: CanvasScreen = { section: 'board', boardId: 'perfume', view: { x: 84, y: 0, scale: 1 } }
 
-function besideOpenAssistant(status: AssistantState['status'], planned?: CanvasScreen['planned']): CanvasScreen {
-  return { ...board, view: besideAssistant, assistant: sampleAssistant(status), planned }
-}
-
 export const canvasScreens = {
   board,
   boardMenu: { ...board, fromApps: true },
@@ -290,10 +264,7 @@ export const canvasScreens = {
   assetOpen: { section: 'assets', fromApps: true, assetId: 'asset-3' },
   prompts: { section: 'prompts' },
   templates: { section: 'templates' },
-  assistantOpen: besideOpenAssistant('idle'),
-  assistantPlanned: besideOpenAssistant('planned'),
-  assistantAdded: besideOpenAssistant('added', 'planned'),
-  assistantDone: besideOpenAssistant('done', 'done'),
+  assistantOpen: { ...board, view: besideAssistant, assistantOpen: true },
 } satisfies Record<string, CanvasScreen>
 
 /** 界面稿没有画的几种，给用例和人工看。 */
@@ -301,7 +272,7 @@ export const canvasExtraScreens: Readonly<Record<string, CanvasScreen>> = {
   nothingPaid: { ...board, features: { image: false, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, audio: false } },
   noVideo: { ...board, features: { video: false, audio: false } },
   noVideoAssets: { section: 'assets', features: { video: false } },
-  noVideoAssistant: { ...board, view: besideAssistant, assistant: idleAssistant, features: { video: false } },
+  noVideoAssistant: { ...board, view: besideAssistant, assistantOpen: true, features: { video: false } },
   offline: { ...board, block: 'offline' },
   noBalance: { section: 'edit', block: 'insufficient-balance', edit: { tool: 'background', prompts: { background: '傍晚海边，微风' } } },
   notSaved: { ...board, saveProblem: 'failed' },

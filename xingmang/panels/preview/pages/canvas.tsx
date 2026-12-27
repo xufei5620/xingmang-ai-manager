@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  canvasExtraScreens, canvasScreens, idleAssistant, sampleAssets, sampleAssistant, sampleBackgrounds, sampleBoard, sampleBoards, sampleEditable, sampleFeatured, sampleImageProviders, sampleKit, sampleKitItems, samplePrompts,
-  sampleSelections, sampleTemplates, sampleTurns, sampleUpscale, sampleUpscaleRecent, sampleVersions, sampleVideoProviders, sampleVideoTurns, sampleWideImage, withPlannedNodes, type CanvasScreen,
+  canvasExtraScreens, canvasScreens, sampleAssets, sampleBackgrounds, sampleBoard, sampleBoards, sampleEditable, sampleFeatured, sampleImageProviders, sampleKit, sampleKitItems, samplePrompts,
+  sampleSelections, sampleTemplates, sampleTurns, sampleUpscale, sampleUpscaleRecent, sampleVersions, sampleVideoProviders, sampleVideoTurns, sampleWideImage, type CanvasScreen,
 } from '../../fixtures/canvas'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory } from '../../pages/canvas/board/board-history'
 import { placePictures, type NewPicture } from '../../pages/canvas/board/board-model'
@@ -10,17 +10,18 @@ import { CanvasPage } from '../../pages/canvas/CanvasPage'
 import { EditImagePage } from '../../pages/canvas/EditImagePage'
 import { ImageGenerationPage, VideoGenerationPage } from '../../pages/canvas/GenerationPages'
 import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from '../../pages/canvas/LibraryPages'
+import type { PromptListProps } from '../../pages/canvas/prompt-list'
 import { ProductKitPage } from '../../pages/canvas/ProductKitPage'
 import { UnresolvedDialog } from '../../pages/canvas/UnresolvedDialog'
 import { UpscalePage } from '../../pages/canvas/UpscalePage'
-import type { AssistantState, CanvasFeatures, CanvasSection, CropBox, EditableImage, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
+import type { CanvasFeatures, CanvasSection, CropBox, EditableImage, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 
 const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true }
 
-function openBoard(id: string | undefined, planned?: CanvasScreen['planned']): { history: BoardHistory; prompt: string } {
+function openBoard(id: string | undefined): { history: BoardHistory; prompt: string } {
   const { document, prompt } = sampleBoard(id ?? '')
-  return { prompt, history: startHistory(planned ? withPlannedNodes(document, planned === 'done' ? undefined : planned) : document) }
+  return { prompt, history: startHistory(document) }
 }
 
 /** 界面稿没有画的几种（断网、没余额、五百格），网址后面加 `&canvas=名字` 打开。 */
@@ -48,9 +49,8 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
   const [section, setSection] = useState<CanvasSection>(screen.section)
   const [boards, setBoards] = useState(sampleBoards)
   const [boardId, setBoardId] = useState(screen.boardId)
-  const [board, setBoard] = useState(() => openBoard(screen.boardId, screen.planned))
-  const [assistant, setAssistant] = useState<AssistantState>(screen.assistant ?? idleAssistant)
-  const [assistantOpen, setAssistantOpen] = useState(screen.assistant !== undefined)
+  const [board, setBoard] = useState(() => openBoard(screen.boardId))
+  const [assistantOpen, setAssistantOpen] = useState(screen.assistantOpen === true)
   const [selections, setSelections] = useState(sampleSelections)
   const [turns, setTurns] = useState<ReadonlyArray<GenerationTurn>>(() => sampleTurns(screen.output))
   const [prompt, setPrompt] = useState('')
@@ -72,7 +72,6 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     setBoardId(id)
     setBoard(openBoard(id))
     setAssistantOpen(false)
-    setAssistant(idleAssistant)
     setSection('board')
   }
   const sampleImage = screen.edit?.wide && !editTool ? sampleWideImage : sampleEditable
@@ -86,25 +85,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     setEditTool(tool)
     setSection('edit')
   }
-  function askAssistant(question: string) {
-    setAssistant({ ...sampleAssistant('planning'), question })
-    window.setTimeout(() => setAssistant(sampleAssistant('planned', question)), 900)
-  }
-  function addPlan() {
-    setHistory((current) => startHistory(withPlannedNodes(current.present, 'planned')))
-    setAssistant(sampleAssistant('added', assistant.question))
-    notify({ text: '已添加 3 个节点', actionLabel: '撤销', onAction: () => { showBoard(boardId); setAssistantOpen(true) } })
-  }
-  function generatePlan() {
-    const setStates = (state: 'running' | undefined) => setHistory((current) => ({ ...current, present: { ...current.present, nodes: current.present.nodes.map((node) => node.state ? { ...node, state } : node) } }))
-    setStates('running')
-    setAssistant(sampleAssistant('generating', assistant.question))
-    window.setTimeout(() => {
-      setStates(undefined)
-      setAssistant(sampleAssistant('done', assistant.question))
-      notify({ text: '已生成 3 张图片' })
-    }, 1800)
-  }
+  const promptList: PromptListProps = { prompts, onFavorite: ({ id }, favorite) => setPrompts(prompts.map((item) => item.id === id ? { ...item, favorite } : item)) }
   const [unresolved, setUnresolved] = useState(Boolean(screen.unresolved))
   /** 演示里不真的发，只让点了几次看得出来。 */
   function submitted() {
@@ -139,7 +120,8 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         initialSelection={['poster']}
         assistantOpen={assistantOpen}
         onAssistantToggle={setAssistantOpen}
-        assistant={{ state: assistant, provider: { name: 'DeepSeek', logo: 'deepseek' }, onAsk: askAssistant, onAdd: addPlan, onGenerate: generatePlan, onVoice: notYet }}
+        assistant={promptList}
+        onSavePrompt={(text) => { setPrompts([{ id: `own-${prompts.length}`, category: '我的', title: text.slice(0, 16), text, favorite: true }, ...prompts]); notify({ text: '已存进我的收藏' }) }}
         onRetrySave={notYet}
         onRename={(name) => setBoards((current) => current.map((item) => item.id === boardId ? { ...item, name } : item))}
         onDuplicate={notYet}
@@ -260,7 +242,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         }}
       />
     ),
-    prompts: () => <PromptLibraryPage prompts={prompts} onFavorite={({ id }, favorite) => setPrompts(prompts.map((item) => item.id === id ? { ...item, favorite } : item))} onUse={({ text }) => { setPrompt(text); setSection('image') }} onCopy={() => notify({ text: '已复制' })} />,
+    prompts: () => <PromptLibraryPage {...promptList} onUse={() => showBoard('perfume')} onCopy={() => notify({ text: '已复制' })} />,
     templates: () => <TemplatesPage featured={sampleFeatured} templates={sampleTemplates} onUse={() => showBoard('perfume')} onSaveCurrent={notYet} />,
   } satisfies Record<CanvasSection, () => React.ReactNode>
 
@@ -299,9 +281,6 @@ export default definePreviewPage<CanvasScreen>({
     应用2_提示词库: { data: canvasScreens.prompts },
     应用2_画布模板: { data: canvasScreens.templates },
     应用2_创作助手1_打开: { data: canvasScreens.assistantOpen },
-    应用2_创作助手2_规划: { data: canvasScreens.assistantPlanned },
-    应用2_创作助手3_添加到画布: { data: canvasScreens.assistantAdded },
-    应用2_创作助手4_已生成: { data: canvasScreens.assistantDone },
   },
   draw: (screen, context) => <CanvasPreview screen={extraScreen() ?? screen} context={context} />,
 })
