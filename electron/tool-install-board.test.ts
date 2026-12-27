@@ -94,7 +94,7 @@ describe('tool install board', () => {
     board.reopen()
     board.reopen()
     // 等着退出那一会儿变过的，补说一次。
-    expect(changed.mock.calls).toEqual([['codex'], ['claude']])
+    expect(changed.mock.calls.map(([id]) => id)).toEqual(['codex', 'claude'])
     claude.report({ percent: 20 })
     expect(changed).toHaveBeenCalledTimes(3)
     await board.whenSaved()
@@ -115,6 +115,17 @@ describe('tool install board', () => {
     expect(stop).toHaveBeenCalledTimes(2)
   })
 
+  it('tells the other page apart an install that worked from one that stopped', () => {
+    const board = openBoard({ filePath: temporaryFile() })
+    const changed = vi.fn()
+    const codex = board.start('codex', 'home', cancel)
+    const claude = board.start('claude', 'home', cancel)
+    board.subscribe(changed)
+    codex.finish(true)
+    claude.finish(false)
+    expect(changed.mock.calls).toEqual([['codex', false], ['claude', true]])
+  })
+
   it('says what one page is still getting ready for, and never writes that down', async () => {
     const filePath = temporaryFile()
     const board = createToolInstallBoard({ filePath })
@@ -126,7 +137,7 @@ describe('tool install board', () => {
     board.prepare('deepseek', 'authorization')
     board.prepare('deepseek', 'authorization')
     expect(board.preparing('deepseek')).toBe('authorization')
-    expect(changed.mock.calls).toEqual([['deepseek'], ['deepseek']])
+    expect(changed.mock.calls.map(([id]) => id)).toEqual(['deepseek', 'deepseek'])
     board.prepare('deepseek', null)
     expect(board.preparing('deepseek')).toBeNull()
     await board.whenSaved()

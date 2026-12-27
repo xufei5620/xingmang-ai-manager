@@ -125,6 +125,41 @@ describe('agents service', () => {
     await vi.waitFor(async () => expect(await fixture.statusOf('deepseek')).toMatchObject({ kind: 'installed' }))
   })
 
+  // 装完喊一声「工具变了」，写完账号配置又喊一声。慢的电脑上看一遍要好几秒，客户只该等装完那一遍。
+  it.each(['install', 'update', 'uninstall'] as const)('shows how an %s ended after a single look at the computer', async (task) => {
+    let version = task === 'install' ? null : '1.0.0'
+    let changed = () => {}
+    const looks: (() => void)[] = []
+    let slow = false
+    const change = (next: string | null) => { version = next; changed() }
+    const fixture = createFixture({
+      'cli:install': () => change('1.1.0'),
+      'cli:uninstall': () => { change(null); return { outcome: 'uninstalled', previousVersion: '1.0.0' } },
+    }, undefined, {
+      system: {
+        scan: async () => {
+          const found = version
+          if (slow) await new Promise<void>((resolve) => { looks.push(resolve) })
+          return { clis: { claude: cli(found !== null, { version: found, updateAvailable: found === '1.0.0', latestVersion: '1.1.0' }) }, desktopApps: {} } as never
+        },
+        officialProviders: () => [],
+        harness: { inspect: async () => ({ installedVersion: null, nodeVersion: null, ready: false }), install: vi.fn() },
+        subscribeToolsChanged: (listener) => { changed = listener; return () => undefined },
+        toolSetup: { whenReady: async () => { changed(); return { status: 'ready' } }, retry: vi.fn(), confirmReplacement: vi.fn(), states: () => fixture.setupStates },
+      },
+    })
+    await fixture.service.getSnapshot()
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: task === 'install' ? 'not-installed' : 'installed' }))
+    slow = true
+    if (task === 'install') await fixture.service.install({ toolIds: ['claude'] })
+    else await fixture.service[task]({ toolId: 'claude' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'running', task, cancellable: false }))
+    await vi.waitFor(() => expect(looks).toHaveLength(1))
+    looks[0]()
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject(task === 'uninstall' ? { kind: 'not-installed' } : { kind: 'installed', version: '1.1.0' }))
+    for (const finish of looks) finish()
+  })
+
   it('installs only what is missing, and never starts the same tool twice', async () => {
     const gate = deferred<void>()
     const fixture = createFixture({ 'cli:install': () => gate.promise })
