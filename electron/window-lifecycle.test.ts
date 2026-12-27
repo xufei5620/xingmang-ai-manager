@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildChatReplyQuitPrompt } from './quit-blocking-tasks'
 import { createWindowLifecycle, type QuitConfirmation, type WindowCloseChoice, type WindowLifecycleOptions } from './window-lifecycle'
 
 function deferred<T>() {
@@ -32,6 +33,20 @@ describe('window close coordination', () => {
     expect(options.hide).not.toHaveBeenCalled()
     expect(options.prepareToQuit).not.toHaveBeenCalled()
     expect(options.quit).not.toHaveBeenCalled()
+  })
+
+  it('still asks about boards that are not stored when the window was set to quit or hide without asking', async () => {
+    const confirmQuit = vi.fn((): QuitConfirmation => buildChatReplyQuitPrompt([], [{ label: '画布', count: 1, mayCost: false, unsaved: true }]) ? 'cancel' : 'quit')
+    const quits = fixture({ readPreference: () => 'quit', confirmQuit })
+    expect(await quits.lifecycle.requestClose()).toBe('cancelled')
+    expect(quits.options.quit).not.toHaveBeenCalled()
+
+    // 缩到托盘时界面还在，画布也还在；从托盘退出时再问。
+    const hides = fixture({ readPreference: () => 'tray', confirmQuit })
+    expect(await hides.lifecycle.requestClose()).toBe('hidden')
+    expect(confirmQuit).toHaveBeenCalledOnce()
+    expect(await hides.lifecycle.requestQuit()).toBe('cancelled')
+    expect(hides.options.quit).not.toHaveBeenCalled()
   })
 
   it('only hides after flushing, without preparing or cancelling background tasks', async () => {

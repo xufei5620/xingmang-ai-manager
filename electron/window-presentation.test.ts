@@ -259,6 +259,17 @@ describe('close decision dialog', () => {
     }
   })
 
+  it('says first what quitting would lose, and changes nothing else about the question', () => {
+    const lost = '有 2 个画布还没存上，退出后就没了，请先回去存好。'
+    for (const platform of ['win32', 'darwin', 'linux'] as const) {
+      for (const trayReady of [true, false]) {
+        const usual = closeDecisionDialogText(platform, trayReady)
+        expect(closeDecisionDialogText(platform, trayReady, lost)).toEqual({ detail: `${lost}\n${usual.detail}`, buttons: usual.buttons })
+        expect(closeDecisionDialogText(platform, trayReady, null)).toEqual(usual)
+      }
+    }
+  })
+
   it('offers only quit and back when there is nowhere to hide the window', () => {
     for (const platform of ['win32', 'darwin', 'linux'] as const) {
       expect(closeDecisionDialogText(platform, false)).toEqual({

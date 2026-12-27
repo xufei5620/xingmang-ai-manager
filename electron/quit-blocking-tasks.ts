@@ -109,7 +109,8 @@ function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出'
   return work.flatMap(({ label, count, unsaved }) => unsaved && count > 0 ? [`有 ${count} 个${label}还没存上，${action}后就没了，请先回去存好。`] : [])
 }
 
-function describeNotKept(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string | null {
+/** 退出、重启就没了的东西，没有时返回 null。关窗口时的系统框选了退出不再问第二遍，也用这一份（main.ts）。 */
+export function describeNotKept(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string | null {
   function countMessages(message: UnfinishedDomainWork['message']): number {
     return work.reduce((total, entry) => total + (entry.message === message ? entry.count : 0), 0)
   }
