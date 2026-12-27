@@ -158,6 +158,14 @@ describe('codex-remote-text', () => {
     expect(redactRemoteText('a b c', { secrets: ['a'], homeDirectory: '' })).toBe('a b c')
   })
 
+  it('hides a secret inside escaped or encoded output', () => {
+    const json = JSON.stringify({ token: 'Zq8xW2mN4pR7tY1u' })
+    const options = { secrets: [], homeDirectory: '/home/alice', platform: 'linux' as const }
+    expect(redactRemoteText(JSON.stringify(json), options)).toBe(JSON.stringify('{"token":"[已隐去]"}'))
+    expect(redactRemoteText(`data=${encodeURIComponent(json)} 完成`, options)).toBe('data=[已隐去] 完成')
+    expect(redactRemoteText('https://example.com/a?b=1&c=%20', options)).toBe('https://example.com/a?b=1&c=%20')
+  })
+
   it('splits long text at line breaks and caps the number of messages', () => {
     const text = Array.from({ length: 40 }, (_, index) => `line ${index} ${'x'.repeat(20)}`).join('\n')
     const chunks = splitRemoteText(text, 200, 3)
