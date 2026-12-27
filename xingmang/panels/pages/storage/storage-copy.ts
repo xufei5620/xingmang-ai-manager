@@ -35,7 +35,7 @@ export function summarizeFolder({ state, displayLocation, waitingWorks, earlierF
       : { title: '尚未设置素材文件夹', description: waiting || '设置后可保存生成的图片和视频' }
     case 'unavailable': return missingWorks > 0
       ? { title: '素材文件夹是较早的备份', description: `缺少后来的 ${missingWorks} 件作品，未自动使用。请找回最近使用的文件夹` }
-      : { title: '未找到素材文件夹', description: displayLocation ? `原文件夹：${displayLocation}` : '可能已被移动或改名' }
+      : { title: '未找到素材文件夹', description: `${displayLocation ? `原文件夹：${displayLocation}。` : ''}硬盘可能没有接上，或文件夹已被移动、改名` }
     case 'moving': return { title: '正在更换素材文件夹', description: '原文件夹会保留' }
     case 'move-paused': return { title: '上次更换未完成', description: '继续更换，或取消并使用原文件夹' }
     case 'ready': return { title: displayLocation ?? '素材文件夹', description: '生成的图片和视频保存在此处' }

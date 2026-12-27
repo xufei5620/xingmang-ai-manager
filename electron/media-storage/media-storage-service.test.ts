@@ -293,6 +293,18 @@ describe('media storage service', () => {
     expect(await f.service.useExistingFolder({ foundId: found.data.foundId })).toMatchObject({ ok: true, data: { state: 'ready' } })
   })
 
+  it('notices by itself that the folder is gone once it could not be opened', async () => {
+    const f = fixture()
+    await f.host.onAccountChanged()
+    await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    fs.renameSync(path.join(f.base, '甲'), path.join(f.base, '搬走了'))
+    expect(await f.state()).toMatchObject({ state: 'ready' })
+    expect(await f.service.openFolder()).toMatchObject({ ok: false, error: { code: 'FOLDER_REJECTED' } })
+    await eventually(async () => expect(await f.state()).toMatchObject({ state: 'unavailable', displayLocation: '甲' }))
+    expect(f.openDirectory).not.toHaveBeenCalled()
+  })
+
   it('offers the works of an earlier installation instead of making an empty folder', async () => {
     const before = fixture({ defaultFolder: true })
     await before.host.onAccountChanged()

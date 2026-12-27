@@ -452,7 +452,14 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       if (session.move) return fail('MOVE_IN_PROGRESS', '正在搬家，完成后再打开。')
       const { directory } = await recovery.mediaRoots.describe(session.lease.userId)
       if (!alive(session)) return { ok: true, data: null }
-      if (!directory) return fail('FOLDER_REJECTED', '素材文件夹没有找到。')
+      if (!directory) {
+        // 盘是开着软件时没的，这里才知道。不重新看一遍，页面还一直写着作品保存在那里。
+        void exclusive<null>(async () => {
+          await refresh(session)
+          return { ok: true, data: null }
+        })
+        return fail('FOLDER_REJECTED', '素材文件夹没有找到。')
+      }
       await options.openDirectory(directory)
       return { ok: true, data: null }
     }),

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { PageHeader } from '../../../app/PageHeader'
 import type { StorageDomainService, StorageFolderState } from '../../../../core/storage-contract'
 import { StorageFolderSection } from '../../../pages/storage/StorageFolderSection'
@@ -48,6 +48,28 @@ function useFolderState(storage: CanvasFolderGateProps['storage']): StorageFolde
 export function CanvasFolderGate({ storage, isWindows, unsavedCount, onRecheck, onBackToBoard, onSupport }: CanvasFolderGateProps) {
   const state = useFolderState(storage)
   const [refused, setRefused] = useState<string>()
+  const [checking, setChecking] = useState(false)
+  const [stillUnusable, setStillUnusable] = useState(false)
+  // 盘是开着软件时没的，文件夹那边还当它好好的，不会给「找回原文件夹」。先让它自己看一眼。
+  const looked = useRef(false)
+  async function check(): Promise<void> {
+    setChecking(true)
+    setStillUnusable(false)
+    try {
+      const result = await storage.recheck()
+      await onRecheck()
+      setStillUnusable(!result.ok || result.data.state === 'ready')
+    } catch {
+      setStillUnusable(true)
+    } finally {
+      setChecking(false)
+    }
+  }
+  useEffect(() => {
+    if (state !== 'ready' || looked.current) return
+    looked.current = true
+    void check()
+  })
   // 选择框关掉以后，没选成的原因还要看得见。
   const service = useMemo(() => ({
     ...storage,
@@ -65,9 +87,15 @@ export function CanvasFolderGate({ storage, isWindows, unsavedCount, onRecheck, 
         <ScrollArea>
           <div className="canvas-folder">
             <Icon name="folder" size={34} />
-            <h2>{titles[state ?? 'checking']}</h2>
+            <h2>{titles[state === undefined || (checking && state === 'ready') ? 'checking' : state]}</h2>
             <p>画布和图片都存在素材文件夹里，没有它就存不下来。{unsavedCount > 0 && `还有 ${unsavedCount} 个画布没存上，文件夹能用以后会接着存。`}</p>
             <StorageFolderSection service={service} isWindows={isWindows} />
+            {stillUnusable && state === 'ready' && (
+              <div className="canvas-folder-refused" role="alert">
+                <Icon name="circle-alert" size={16} />
+                <p>素材文件夹还是用不了。请看看硬盘有没有接好、文件夹能不能打开，再试一次。仍不行请联系客服。</p>
+              </div>
+            )}
             {refused && (
               <div className="canvas-folder-refused" role="alert">
                 <Icon name="circle-alert" size={16} />
@@ -76,8 +104,8 @@ export function CanvasFolderGate({ storage, isWindows, unsavedCount, onRecheck, 
             )}
             <div className="canvas-folder-actions">
               {onBackToBoard && <Button onClick={onBackToBoard}>先回画布</Button>}
-              {state === 'ready' && <Button onClick={() => void onRecheck()}>再试一次</Button>}
-              {refused && onSupport && <Button onClick={onSupport}>联系客服</Button>}
+              {state === 'ready' && <Button disabled={checking} onClick={() => void check()}>{checking ? '正在检查' : '再试一次'}</Button>}
+              {(refused || (stillUnusable && state === 'ready')) && onSupport && <Button onClick={onSupport}>联系客服</Button>}
             </div>
           </div>
         </ScrollArea>

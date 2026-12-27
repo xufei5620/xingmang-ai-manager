@@ -30,6 +30,13 @@ describe('storage folder', () => {
     expect(html).toContain('找回原文件夹')
   })
 
+  it('says that the disk may not be connected when the folder cannot be found', () => {
+    const html = draw({ state: 'unavailable', displayLocation: '星芒AI素材' })
+    expect(html).toContain('未找到素材文件夹')
+    expect(html).toContain('原文件夹：星芒AI素材。硬盘可能没有接上，或文件夹已被移动、改名')
+    expect(html).not.toContain('保存在此处')
+  })
+
   it('offers exactly what works in each state', () => {
     expect(Object.fromEntries(STORAGE_FOLDER_STATES.map((state) => [state, buttons(draw({ state }))]))).toEqual({
       checking: [],
