@@ -270,6 +270,68 @@ export default function register({ check, open }) {
     assert.equal(await page.locator('.group-chat-row', { hasText: '花店官网' }).count(), 0)
   })
 
+  check('a second quick click never sends the follow-up still being written, nor stops the one just sent', async (page) => {
+    await openGroupChat('6已采用')
+    // 示例页发出去没人收，这里只把输入框单独画出来，发出去就换成正在做。
+    await page.evaluate(async () => {
+      const loaded = performance.getEntriesByType('resource').map(({ name }) => name)
+      const { default: React } = await import(loaded.find((name) => /\/deps\/react\.js/.test(name)))
+      const { default: ReactDom } = await import(loaded.find((name) => /\/deps\/react-dom_client\.js/.test(name)))
+      const { FollowUpComposer } = await import('/xingmang/panels/pages/group-chat/FollowUpComposer.tsx')
+      const { groupChatFixtures, groupChatMembers } = await import('/xingmang/panels/fixtures/group-chat.ts')
+      const { groups, currentGroupId } = groupChatFixtures.done
+      const group = groups.find(({ groupId }) => groupId === currentGroupId)
+      const quiet = () => undefined
+      window.followUp = { sent: [], stops: 0 }
+      function Host() {
+        const [running, setRunning] = React.useState(false)
+        const [draft, setDraft] = React.useState({ text: '', attachments: [] })
+        const inputRef = React.useRef(null)
+        return React.createElement(FollowUpComposer, {
+          openFeatures: new Set(), members: groupChatMembers, chosenIds: group.members.map(({ providerId }) => providerId), focusedId: null, draft, inputRef,
+          group: { ...group, members: group.members.map((member) => ({ ...member, state: running ? 'running' : 'stopped' })) },
+          onChosenChange: quiet, onUpload: quiet, onPasteFiles: quiet, onVoice: quiet,
+          onDraftChange: (change) => setDraft((current) => ({ ...current, ...change })),
+          onSend: ({ text }) => {
+            window.followUp.sent.push(text)
+            setDraft({ text: '', attachments: [] })
+            setRunning(true)
+          },
+          onStopAll: () => {
+            window.followUp.stops += 1
+            setRunning(false)
+          },
+        })
+      }
+      const place = document.createElement('div')
+      place.id = 'follow-up'
+      place.style.cssText = 'position: fixed; inset: 0; z-index: 9999; background: #fff'
+      document.body.append(place)
+      ReactDom.createRoot(place).render(React.createElement(Host))
+    })
+    const input = page.locator('#follow-up input')
+    const press = page.locator('#follow-up .composer-send')
+    const read = () => page.evaluate(() => window.followUp)
+    async function clickTwice() {
+      const box = await press.boundingBox()
+      await page.mouse.click(box.x + 18, box.y + 18)
+      await page.waitForTimeout(250)
+      await page.mouse.click(box.x + 18, box.y + 18)
+      await page.waitForTimeout(150)
+    }
+    await input.fill('标题放大')
+    await clickTwice()
+    assert.deepEqual(await read(), { sent: ['标题放大'], stops: 0 })
+    await input.fill('写到一半')
+    await page.waitForTimeout(600)
+    await clickTwice()
+    assert.deepEqual(await read(), { sent: ['标题放大'], stops: 1 })
+    assert.equal(await input.inputValue(), '写到一半')
+    await page.waitForTimeout(1500)
+    await press.click()
+    assert.deepEqual(await read(), { sent: ['标题放大', '写到一半'], stops: 1 })
+  })
+
   check('half-written words stay when a color is borrowed, when nothing took them, and across groups', async (page) => {
     await openGroupChat('6已采用')
     const input = page.getByPlaceholder('继续让 Codex 修改')
