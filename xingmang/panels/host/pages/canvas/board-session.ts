@@ -42,6 +42,8 @@ export interface BoardSession {
   rename(name: string): Promise<string | null>
   /** 现在就存，等它存完。交回画布编号；没存上回 null。 */
   save(): Promise<string | null>
+  /** 盘上那份跟手上的对不上：手上的另存成一张叫 `name` 的，盘上那份不动。没另存成回 null，手上的还是原来那样。 */
+  saveApart(name: string): Promise<string | null>
   /** 有没存的才存。空的新画布不会因为它建出文件来。 */
   flush(): Promise<void>
   /** 交回有几张放不下。 */
@@ -136,10 +138,29 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     return noteFailure(saved.error)
   }
 
-  function save(): Promise<string | null> {
+  /** 排到自己时要是已经存上了（文件夹又换回来了），就不用再多一张。 */
+  async function writeApart(name: string): Promise<string | null> {
+    if (closed || snapshot.saveProblem !== 'changed-elsewhere') return writeOnce()
+    const created = await ask(() => options.api().createProject({ name }))
+    if (!created.ok) {
+      failure = created.error.customerMessage
+      if (created.error.code === 'FOLDER_NOT_READY') options.folderLost()
+      return null
+    }
+    revision = created.data.revision
+    dirty = true
+    set({ projectId: created.data.projectId, name: created.data.name, saveProblem: undefined })
+    return writeOnce()
+  }
+
+  function enqueueWrite(write: () => Promise<string | null>): Promise<string | null> {
     if (timer !== undefined) clearTimeout(timer)
     timer = undefined
-    return enqueue(() => writeOnce())
+    return enqueue(write)
+  }
+
+  function save(): Promise<string | null> {
+    return enqueueWrite(() => writeOnce())
   }
 
   function update(change: (history: BoardHistory) => BoardHistory, stored = true): void {
@@ -198,6 +219,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       })
     },
     save,
+    saveApart: (name) => enqueueWrite(() => writeApart(name)),
     async flush() {
       if (dirty) await save()
       else await queue

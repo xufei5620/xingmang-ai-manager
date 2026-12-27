@@ -58,6 +58,19 @@ export function toCanvasEntries(projects: readonly CanvasProjectSummary[], pictu
   ]
 }
 
+/** 主进程收的画布名字最多这么长。 */
+const maximumNameLength = 60
+
+/** 同一个画布变成两张时，手上那张叫这个，一眼分得出哪张是刚才画的。 */
+export function nameApart(name: string, taken: readonly string[]): string {
+  const base = name.replace(/（刚才画的(?: \d+)?）$/, '')
+  for (let index = 1; ; index += 1) {
+    const suffix = index === 1 ? '（刚才画的）' : `（刚才画的 ${index}）`
+    const candidate = `${[...base].slice(0, maximumNameLength - suffix.length).join('').trimEnd()}${suffix}`
+    if (!taken.includes(candidate)) return candidate
+  }
+}
+
 /** 旧版画布里还没抄过来的。抄过的那份删掉以后会再列出来。 */
 export function toClassicBoards(classic: readonly CanvasClassicProjectSummary[], now: Date): ClassicBoard[] {
   return classic.filter(({ importedProjectId }) => importedProjectId === undefined)

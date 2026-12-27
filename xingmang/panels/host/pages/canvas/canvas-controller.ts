@@ -9,7 +9,7 @@ import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection
 import type { ToastMessage } from '../../../ui/Toast'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
 import {
-  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
+  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
@@ -376,11 +376,35 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     }
   }
 
+  async function saveApart(board: BoardSession): Promise<boolean> {
+    const saved = await board.saveApart(nameApart(board.read().name, state.projects.map(({ name }) => name)))
+    if (saved) void loadProjects()
+    return saved !== null
+  }
+
+  /** 是文件夹的事，直接带客户去选；别的（硬盘满了之类）说清楚为什么。 */
+  function explainUnsaved(board: BoardSession): void {
+    if (state.overview?.folderReady === false) return set({ choosingFolder: true })
+    const reason = board.saveFailure() ?? '画布没有存上，请稍后再试。'
+    notify({ text: board.read().saveProblem === 'changed-elsewhere' ? `两份都还在，还没另存成。${reason}` : reason })
+  }
+
+  /**
+   * 手上的存不进去。盘上是另一份同一个画布（找回的是以前备份的文件夹）时，手上的另存成一张新的，盘上那份一个字不动。
+   * 哪一份都不替客户扔掉：没另存成，手上的照样开着。
+   */
+  async function settleUnsaved(board: BoardSession): Promise<void> {
+    const { name, saveProblem } = board.read()
+    if (saveProblem === 'changed-elsewhere' && await saveApart(board)) notify({ text: `刚才画的已另存为「${board.read().name}」，原来的「${name}」也还在。` })
+    else explainUnsaved(board)
+  }
+
   /** `left` 是读完时客户已经去了别处，没有打开。 */
   async function openBoard(id: string): Promise<'opened' | 'failed' | 'left'> {
     const known = sessions.get(id) ?? [...drafts].find((draft) => draft.read().key === id)
-    if (known && known.read().saveProblem !== 'changed-elsewhere') {
+    if (known) {
       openSession(known)
+      if (known.read().saveProblem === 'changed-elsewhere' && !await known.save()) await settleUnsaved(known)
       return 'opened'
     }
     const stillWanted = claimOpening()
@@ -390,7 +414,6 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         left = true
         return
       }
-      known?.close()
       const board = createSession(project)
       openSession(board)
       if (project.restoredFromBackup) notify({ text: '最近一次的内容没有读出来，打开的是上一次存的。' })
@@ -488,17 +511,16 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     async retrySave() {
       const current = session
       if (!current) return
-      const { projectId, saveProblem } = current.read()
-      if (saveProblem === 'changed-elsewhere' && projectId) await openBoard(projectId)
-      else if (await current.save()) return
-      // 是文件夹的事，直接带客户去选；别的（硬盘满了之类）说清楚为什么。
-      else if (state.overview?.folderReady === false) set({ choosingFolder: true })
-      else notify({ text: current.saveFailure() ?? '画布没有存上，请稍后再试。' })
+      if (!await current.save()) await settleUnsaved(current)
     },
     async duplicate() {
+      const current = session
+      if (!current) return
       const stillWanted = claimOpening()
-      const projectId = await session?.save()
-      if (projectId) await load((current) => current.duplicateProject({ projectId }), (project) => void (stillWanted() ? openBoard(project.projectId) : loadProjects()))
+      const projectId = await current.save()
+      // 盘上是另一份，抄它抄不到手上的：手上的另存出来的那一张就是副本。
+      if (!projectId) return settleUnsaved(current)
+      await load((current) => current.duplicateProject({ projectId }), (project) => void (stillWanted() ? openBoard(project.projectId) : loadProjects()))
     },
     async saveTemplate() {
       const current = session
@@ -512,7 +534,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       if (!current) return
       // 先存完再删，点「撤销」拿回来的才是全的。
       if (current.isEmpty()) current.close()
-      else await current.save()
+      // 盘上是另一份的，删的只是手上这张：先另存出来再删，不能把客户没看过的那份删掉。
+      else if (!await current.save() && current.read().saveProblem === 'changed-elsewhere' && !await saveApart(current)) return explainUnsaved(current)
       const { projectId } = current.read()
       if (!projectId) {
         if (session === current) session = undefined
@@ -572,7 +595,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const found = current?.findTurn(nodeId)
       const projectId = current?.read().projectId
       if (!current || !found || !projectId) return notify({ text: '没有找到这一次生成。' })
-      await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId }), (turn) => {
+      // 另存过的画布换了编号，生成记录还在原来那个编号下面。
+      await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId: found.turn.projectId ?? projectId }), (turn) => {
         current.applyTurn(turn)
         tellIfUnresolved(turn, found.outputId)
       })
@@ -887,7 +911,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       case 'turn-changed': {
         const { turn } = event
         if (turn.place === 'board') {
-          if (turn.projectId) sessions.get(turn.projectId)?.applyTurn(turn)
+          // 另存过的画布换了编号，还在出的图记的是原来那个：手上有这一轮的也要给。
+          for (const board of openBoards()) {
+            if ((turn.projectId !== undefined && board.read().projectId === turn.projectId) || board.turns().some(({ turnId }) => turnId === turn.turnId)) board.applyTurn(turn)
+          }
           return
         }
         set({ turns: { ...state.turns, [turn.place]: putTurn(state.turns[turn.place], turn) } })
