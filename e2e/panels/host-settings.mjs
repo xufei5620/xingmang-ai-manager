@@ -102,6 +102,13 @@ function installFakeBridge() {
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), retrySignIn: record('retrySignIn', async () => {
+      if (setup.signInLost) {
+        offline = false
+        signedOut = true
+        emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        return ok({ signedIn: false })
+      }
       if (!setup.networkBack) return ok({ signedIn: false })
       offline = false
       emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
@@ -144,6 +151,11 @@ function installFakeBridge() {
           getAvatar: async () => ok(avatar),
           setAvatar: record('setAvatar', async (next) => { if (setup.avatarFails) { setup.avatarFails = false; return fail('UNAVAILABLE', '头像未能保存') } avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
           subscribe: listen('avatars'),
+        },
+        messages: { getMessages: async () => fail('UNAUTHENTICATED', '请先登录。'), subscribe: quiet },
+        automations: {
+          getOverview: record('readAutomations', async () => fail(offline ? 'UNAUTHENTICATED' : 'UNAVAILABLE', offline ? '请先登录。' : '自动任务读取失败')),
+          subscribe: quiet,
         },
         closeWindow: {
           confirmShown: record('confirmShown', async () => ok({ shown: true })),
@@ -727,6 +739,34 @@ export default function register({ check, open }) {
     assert.equal(await page.getByText('暂时无法连接').count(), 0)
   })
 
+  check('a page opened before the sign-in is back never asks to sign in, and reads itself once it is', async (page) => {
+    await openHost(page, { offline: true, domains: ['settings', 'automations'] })
+    await page.getByRole('button', { name: '自动任务' }).click()
+    await page.getByRole('heading', { name: '暂时无法连接' }).waitFor()
+    const main = page.locator('.xm-page-error')
+    await main.getByRole('button', { name: '重试' }).click()
+    await page.getByText('仍无法连接，请检查网络后重试').waitFor()
+    assert.equal(await page.getByText('请先登录').count(), 0)
+    assert.deepEqual(await called(page, 'readAutomations'), [])
+    await page.getByRole('button', { name: '历史对话' }).click()
+    await page.getByRole('heading', { name: '暂时无法连接' }).waitFor()
+    await page.getByRole('button', { name: '自动任务' }).click()
+
+    await page.evaluate(() => window.fakeHost.networkBack())
+    await main.getByRole('button', { name: '重试' }).click()
+    // 留在这一页，自己去读。
+    await page.locator('.xm-main, main').first().getByText('自动任务读取失败').waitFor()
+    assert.equal(await page.getByRole('heading', { name: '暂时无法连接' }).count(), 0)
+  })
+
+  check('a retry that finds the sign-in gone goes to the sign-in page without blaming the network', async (page) => {
+    await openHost(page, { offline: true, signInLost: true })
+    await page.locator('.composer').getByRole('button', { name: '重试' }).click()
+    await page.locator('.login-form').waitFor()
+    await page.waitForTimeout(200)
+    assert.equal(await page.getByText('仍无法连接').count(), 0)
+  })
+
   check('a refused keychain is explained as soon as the sign-in page opens', async (page) => {
     await openHost(page, { signedOut: true, keychainRefused: true })
     await page.getByText('Mac 钥匙串未授权').waitFor()
@@ -750,6 +790,16 @@ export default function register({ check, open }) {
     assert.equal(await read(), '')
     // 停一下再点，照常能用。
     await page.waitForTimeout(700)
+    await page.mouse.click(...point)
+    await page.waitForFunction(() => { const element = document.querySelector('.composer textarea, .composer [contenteditable]'); return (element.value ?? element.textContent) !== '' })
+  })
+
+  check('the first click counts when the sign-in did not come from a click on the button', async (page) => {
+    await openHost(page, { signedOut: true })
+    const button = await page.locator('.login-submit').boundingBox()
+    const point = [button.x + button.width / 2, button.y + button.height / 2]
+    await page.locator('.login-submit').press('Enter')
+    await page.locator('.composer').waitFor()
     await page.mouse.click(...point)
     await page.waitForFunction(() => { const element = document.querySelector('.composer textarea, .composer [contenteditable]'); return (element.value ?? element.textContent) !== '' })
   })

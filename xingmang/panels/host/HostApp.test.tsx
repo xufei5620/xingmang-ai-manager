@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { createFakeBridge } from './fake-bridge'
 import { HostApp } from './HostApp'
 import { createInitialHostState, expireSession, type HostUiState } from './host-state'
-import type { HostPage } from './pages/define'
+import { defineHostPage, type HostPage } from './pages/define'
 
 const signedIn: HostUiState = { ...createInitialHostState(), platform: 'windows', phase: 'signed-in', accountName: '客户甲', authenticated: true, accountUserId: 7, siteId: 'xm', sessionRevision: 1, balance: '2.50' }
 
@@ -66,6 +66,21 @@ describe('panels 1.0 host entry', () => {
     const html = draw(expireSession(signedIn, null), 'history')
     expect(html).toContain('客户甲')
     expect(html).toContain('历史对话')
+  })
+
+  it('holds back the pages that need an account until the sign-in is back, and only those', () => {
+    const restoring: HostUiState = { ...signedIn, phase: 'restoring', authenticated: false, accountUserId: null, siteId: null, sessionRevision: null }
+    const pages: HostPage[] = [
+      defineHostPage({ id: 'mail', requires: [], Page: () => <p>要账号的内容</p> }),
+      defineHostPage({ id: 'help', requires: [], worksSignedOut: true, Page: () => <p>这台电脑的内容</p> }),
+    ]
+    const open = (state: HostUiState, id: 'mail' | 'help') => renderToStaticMarkup(<HostApp bridge={createFakeBridge().bridge} initialState={state} pages={pages} initialPageId={id} />)
+    expect(open(restoring, 'mail')).toContain('正在恢复登录')
+    const offline = open({ ...restoring, restoringMessage: '连不上' }, 'mail')
+    expect(offline).toContain('连上后自动登录')
+    expect(offline).not.toContain('要账号的内容')
+    expect(open({ ...restoring, restoringMessage: '连不上' }, 'help')).toContain('这台电脑的内容')
+    expect(open(signedIn, 'mail')).toContain('要账号的内容')
   })
 
   it('tells the customer when the last sign-in is waiting for the network', () => {

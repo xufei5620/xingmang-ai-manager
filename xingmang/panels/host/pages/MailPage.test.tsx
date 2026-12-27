@@ -283,7 +283,7 @@ describe('mail page', () => {
 
   it('does not ask to sign in while the sign-in is being restored', () => {
     const html = draw(['mail'], { ...signedIn, phase: 'restoring', authenticated: false, restoringMessage: '网络恢复后将自动登录' })
-    expect(html).toContain('登录恢复后显示邮件汇报')
+    expect(html).toContain('连上后自动登录')
     expect(html).not.toContain('请先登录')
   })
 

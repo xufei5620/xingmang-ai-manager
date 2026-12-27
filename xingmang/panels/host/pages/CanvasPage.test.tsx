@@ -22,7 +22,7 @@ describe('canvas host page', () => {
 
   it('shows no tools while the last sign-in is still being restored', () => {
     const html = render({ phase: 'restoring', restoringMessage: '网络恢复后会自动登录' })
-    expect(html).toContain('登录后使用无限画布')
+    expect(html).toContain('连上后自动登录')
     expect(html).not.toContain('生成图片')
   })
 
