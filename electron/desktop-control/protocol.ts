@@ -282,13 +282,13 @@ export interface AgentObservation {
   /** 跟要点的控件同一个弹窗里的说明文字，用来分清“确定”是确定什么。不带按钮自己的名字。 */
   readonly dialogText: string | null
   /**
-   * 要点的那个就在弹窗里，不是弹窗后面主窗口上的，也不在弹窗里哪张单子的一行里。说不准的给 false。
-   * “取消”“关闭”要靠它分：弹窗上的是不办了，单子上的是取消那张单子。
+   * 要点的那个就在弹窗里：不是弹窗后面主窗口上的，不在弹窗里哪张单子的一行里、哪张有名字的卡片上；主窗口自己是系统对话框的也不算。说不准的给 false。
+   * “取消”“关闭”要靠它分：弹窗上的是不办了，单子上、卡片上的是取消那张单子。
    */
   readonly controlInDialog: boolean
   /** 光标停着的那个也一样。 */
   readonly focusedInDialog: boolean
-  /** 弹窗里的字没读全：控件太多、有一块对方软件不回话、字太多。`dialogText` 是读到了的那些。 */
+  /** 弹窗里的字没读全：控件太多、有一块对方软件不回话、有个框问不出写着什么、字太多，或者除了标题一句都没读到。`dialogText` 是读到了的那些。 */
   readonly dialogUnread: boolean
 }
 
