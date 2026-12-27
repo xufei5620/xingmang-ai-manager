@@ -2,7 +2,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { isRealmRecord } from './realm-account'
 import { requireEvidence, type RecoverySession } from './recovery-account'
-import { readRecoveryFile, recoveryDirectoryExists } from './recovery-files'
+import { readRecoveryFile, recoveryDirectoryExists, resumeAccountJson } from './recovery-files'
 import { isRecoveryUuid, parseStrictJson, type RecoveryOwner } from './recovery-inbox-v1'
 import {
   localVolumes, mapVolumes, overlaps, parseTable, uniqueIds, type Location,
@@ -48,6 +48,11 @@ export function mediaRootManifestDocument(owner: RecoveryOwner, manifest: MediaR
     version: 1, siteId: owner.siteId, userId: owner.userId, rootId: manifest.rootId,
     generation: manifest.generation, predecessorRootIds: manifest.predecessorRootIds,
   }
+}
+
+/** Only while holding the inbox lock. Reads outside the lock never finish a write. */
+export function resumeMediaRootTable(session: RecoverySession, file: string): void {
+  resumeAccountJson(file, session.assertCurrent, raw => parseTable(parseStrictJson(raw, mediaRootJsonLimit), session.owner))
 }
 
 export async function readMediaRootTable(

@@ -197,19 +197,101 @@ function finishPublication(source: string, target: string, parent: fs.BigIntStat
   // Persist the new directory entry before dropping the old one.
   syncDirectory(dir, parent)
   unlinkWithTransientRetrySync(source, () => {
-    directoryAt(dir, parent)
-    for (const name of [target, source]) {
-      const linked = fs.lstatSync(name, { bigint: true })
-      if (!linked.isFile() || linked.nlink !== 2n || !sameIdentity(linked, sourceStats)
-        || linked.size !== sourceStats.size || linked.mtimeNs !== sourceStats.mtimeNs) changed()
-      const native = fs.realpathSync.native(name)
-      if (windows ? native.toLowerCase() !== name.toLowerCase() : native !== name) changed()
-    }
+    checkPublicationPair(source, target, parent, sourceStats)
   })
   syncDirectory(dir, parent)
   const result = inspectPath(target)
   if (!result?.isFile() || !sameIdentity(result, sourceStats) || result.size !== sourceStats.size
     || result.mtimeNs !== sourceStats.mtimeNs) changed()
+}
+
+// Verification is private to the interrupted commit. No ordinary read accepts
+// more than one name. Even the verifier only sees a pinned, bounded record.
+function checkPublicationPair(source: string, target: string, parent: fs.BigIntStats, expected: fs.BigIntStats): void {
+  const dir = path.dirname(target)
+  if (path.dirname(source) !== dir || source === target || expected.dev !== parent.dev || expected.ino === 0n) changed()
+  directoryAt(dir, parent)
+  for (const name of [target, source]) {
+    const linked = fs.lstatSync(name, { bigint: true })
+    if (!linked.isFile() || linked.nlink !== 2n || !sameIdentity(linked, expected)
+      || linked.size !== expected.size || linked.mtimeNs !== expected.mtimeNs
+      || (expected.nlink === 2n && linked.ctimeNs !== expected.ctimeNs)) changed()
+    const native = fs.realpathSync.native(name)
+    if (windows ? native.toLowerCase() !== name.toLowerCase() : native !== name) changed()
+  }
+}
+
+function verifyPublication(
+  source: string, target: string, parent: fs.BigIntStats, pending: fs.BigIntStats,
+  limit: number, check: (chunk: Buffer) => void,
+): void {
+  checkPublicationPair(source, target, parent, pending)
+  if (pending.size < 1n || pending.size > BigInt(limit)) changed()
+  const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+  try {
+    const checkHandle = () => {
+      const stat = fs.fstatSync(fd, { bigint: true })
+      if (!stat.isFile() || stat.nlink !== 2n || !sameIdentity(stat, pending) || stat.size !== pending.size
+        || stat.mtimeNs !== pending.mtimeNs || stat.ctimeNs !== pending.ctimeNs) changed()
+    }
+    checkHandle()
+    const chunk = Buffer.alloc(Math.min(Number(pending.size), jsonLimit))
+    for (let offset = 0; offset < Number(pending.size);) {
+      const length = Math.min(chunk.length, Number(pending.size) - offset)
+      let count = 0
+      while (count < length) {
+        const bytes = fs.readSync(fd, chunk, count, length - count, offset + count)
+        if (!bytes) changed()
+        count += bytes
+      }
+      check(chunk.subarray(0, length))
+      offset += length
+    }
+    checkHandle()
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+// A record and its first backup are published with a new temporary name.
+// The writer cannot have replaced the record until the backup is a single
+// link, so only an exact copy of the authenticated current record is eligible.
+// Called with owner-specific parsers and the corresponding write lock held.
+export function resumeAccountJson(
+  file: string, assertCurrent: () => void, validate: (raw: Buffer) => void, backupOnly = false,
+): void {
+  const dir = path.dirname(file)
+  const name = path.basename(file)
+  const backup = path.join(dir, '.' + name + '.bak')
+  const pendingAt = (target: string) => fs.lstatSync(target, { bigint: true, throwIfNoEntry: false })
+  const primary = backupOnly ? undefined : pendingAt(file)
+  const copy = pendingAt(backup)
+  if (primary?.nlink !== 2n && copy?.nlink !== 2n) return
+  assertCurrent()
+  localPathParts(file)
+  const parent = directoryAt(dir)
+  const isBackup = copy?.nlink === 2n
+  const target = isBackup ? backup : file
+  const pending = isBackup ? copy : primary
+  if (!pending?.isFile() || pending.nlink !== 2n || (!isBackup && copy)) changed()
+  const prefix = '.' + path.basename(target) + '.'
+  const part = readDirectoryEntriesSync(dir, 65_536, label).find(entry => {
+    if (!entry.isFile() || !entry.name.startsWith(prefix) || !entry.name.endsWith('.tmp')
+      || !isRecoveryUuid(entry.name.slice(prefix.length, -4))) return false
+    const candidate = pendingAt(path.join(dir, entry.name))
+    return candidate?.isFile() && sameIdentity(candidate, pending)
+  })
+  if (!part) changed()
+  const source = path.join(dir, part.name)
+  const original = isBackup ? readJsonSnapshot(file) : null
+  if (isBackup && !original) changed()
+  verifyPublication(source, target, parent, pending, jsonLimit, bytes => {
+    if (original && !original.bytes.equals(bytes)) changed()
+    validate(bytes)
+  })
+  assertCurrent()
+  if (original) assertUnchanged(file, original)
+  finishPublication(source, target, parent, pending)
 }
 
 // Only the owner retrying a generation may finish an interrupted publication.

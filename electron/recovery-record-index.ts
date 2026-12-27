@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { assertRecoveryPath, readRecoveryFile, recoveryDirectoryExists } from './recovery-files'
+import { assertRecoveryPath, readRecoveryFile, recoveryDirectoryExists, resumeAccountJson } from './recovery-files'
 import { isRecoveryOwner, isRecoveryUuid, parseRecoveryRecord, type RecoveryOwner, type RecoveryRecord } from './recovery-inbox-v1'
 
 const MAX_RECORD_BYTES = 64 * 1024
@@ -94,8 +94,13 @@ function addRecord(index: RecoveryIndex, aliases: Set<string>, record: RecoveryR
 
 /** Caller holds the owner's .inbox.lock. Only a complete scan is usable. */
 export async function readRecoveryIndex(inbox: string, owner: RecoveryOwner, assertCurrent: () => void): Promise<RecoveryIndex> {
+  return scanIndex(inbox, owner, assertCurrent, true)
+}
+
+async function scanIndex(inbox: string, owner: RecoveryOwner, assertCurrent: () => void, mayResume: boolean): Promise<RecoveryIndex> {
   assertCurrent()
   if (!isRecoveryOwner(owner)) incomplete()
+  const pending = new Map<string, string>()
   const index: RecoveryIndex = {
     hasUncommittedRecords: false, byId: new Map(), byTask: new Map(), byRequest: new Map(), byImage: new Map(),
   }
@@ -116,7 +121,14 @@ export async function readRecoveryIndex(inbox: string, owner: RecoveryOwner, ass
         const name = /^([a-f0-9-]{36})\.json$|^\.([a-f0-9-]{36})\.json\.bak$/.exec(stage?.[1] ?? entry.name)
         const deliveryId = name?.[1] ?? name?.[2]
         if (!isRecoveryUuid(deliveryId) || !deliveryId.startsWith(shard.name)) incomplete()
-        const raw = await readRecoveryFile(path.join(dir, entry.name), MAX_RECORD_BYTES)
+        const file = path.join(dir, entry.name)
+        // Changing a directory mid-scan invalidates its snapshot. Finish only
+        // backups after the handles close, then inspect the entire index anew.
+        if (mayResume && name?.[2] && fs.lstatSync(file).nlink === 2) {
+          pending.set(path.join(dir, deliveryId + '.json'), deliveryId)
+          return
+        }
+        const raw = await readRecoveryFile(file, MAX_RECORD_BYTES)
         assertCurrent()
         if (!raw) incomplete()
         if (stage) {
@@ -143,6 +155,12 @@ export async function readRecoveryIndex(inbox: string, owner: RecoveryOwner, ass
       })
       assertCurrent()
     })
+    if (pending.size) {
+      for (const [primary, id] of pending) {
+        resumeAccountJson(primary, assertCurrent, raw => parseRecoveryRecord(raw, owner, id), true)
+      }
+      return await scanIndex(inbox, owner, assertCurrent, false)
+    }
   } catch {
     // Native directory errors may include a private path. Preserve expiry.
     assertCurrent()
