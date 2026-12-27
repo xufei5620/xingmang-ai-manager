@@ -1,4 +1,5 @@
-import { existsSync, globSync, readFileSync } from 'node:fs'
+import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { switchAccountSource } from './account-source-switch'
@@ -307,6 +308,14 @@ const notInNewInterface: ReadonlyArray<readonly [files: readonly string[], names
   [['macos-desktop-app-installer.ts'], ['App 管理'], 'Mac 系统设置里的'],
 ]
 
+/** 跟真的启动一样，先定界面再载入，把说的话取出来。 */
+async function startAs<T>(ui: PackageUi, say: () => Promise<T>): Promise<T> {
+  vi.resetModules()
+  const names = await import('./ui-page-names')
+  names.setPageNamesUi(ui)
+  return say()
+}
+
 function fileMatches(pattern: string, file: string): boolean {
   return new RegExp(`^${pattern.split('*').map((part) => part.replace(/[.\\/]/g, '\\$&')).join('.*')}$`).test(file)
 }
@@ -495,5 +504,78 @@ describe('the block written into the tools instruction files', () => {
     expect(buildStandingInstructionsContent(renamed, '请用中文')).toBeNull()
     expect(buildStandingInstructionsContent(renamed, '')).toBe(own)
     expect(buildStandingInstructionsContent(classic, '')).toBe(own)
+  })
+})
+
+// “密钥”“安装”“重试”“卸载”这些字 1.0 到处都有，上面对名字查不出叫错了哪颗按钮，所以这几句照原样写死。
+describe('sentences that name a button by an everyday word', () => {
+  it('sends a customer who pasted a masked key to where the whole one can be copied', async () => {
+    const say = async () => (await import('./pasted-api-key')).maskedApiKeyMessage
+    expect(await startAs('classic', say)).toBe('这是打码后的密钥，请到「密钥」页点复制按钮，复制完整的那串')
+    const said = await startAs('1.0', say)
+    expect(said).toBe('这是打码后的密钥，请在「设置 › API Key」中点击该密钥的「…」（更多），再点击「复制」')
+    expect(missingFromNewInterface([said])).toEqual([])
+  })
+
+  it('names the button a failed install really shows, which is a retry in the new interface', async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'xingmang-page-names-'))
+    try {
+      mkdirSync(path.join(home, '.grok', 'bin'), { recursive: true })
+      writeFileSync(path.join(home, '.grok', 'bin', 'grok'), 'hand-made')
+      const say = async () => {
+        const { assertDarwinGrokCanonicalLinkReplaceable } = await import('./macos-grok')
+        const { runLinuxGrokPostInstallTransaction } = await import('./linux-grok')
+        const desktop = await import('./macos-desktop-install-failure')
+        const messageOf = (error: unknown) => error instanceof Error ? error.message : ''
+        let grokOnMac = ''
+        try { assertDarwinGrokCanonicalLinkReplaceable(home) } catch (error) { grokOnMac = messageOf(error) }
+        return {
+          grokOnMac,
+          grokOnLinux: await runLinuxGrokPostInstallTransaction({ homeDirectory: home } as never).then(() => '', messageOf),
+          download: desktop.macosDesktopDownloadFailedMessage('OpenCode'),
+          notOfficial: desktop.macosDesktopNotOfficialMessage,
+          nameTaken: desktop.macosDesktopNameTakenMessage('OpenCode'),
+          oldChatgpt: desktop.macosLegacyChatgptMessage,
+          install: desktop.macosDesktopInstallFailedMessage('Codex 桌面端'),
+        }
+      }
+      const foreignGrok = '本机已存在一份并非由星芒安装的 Grok CLI。为避免损坏该程序，已停止安装。请先按原安装方式将其卸载，再返回点击'
+      const classic = {
+        grokOnMac: `${foreignGrok}「使用星芒安装」。`,
+        grokOnLinux: `${foreignGrok}「安装」。`,
+        download: 'OpenCode 下载失败，请检查网络后再次点击「安装」。',
+        notOfficial: '下载的安装包不是官方原版，已删除，未安装。请稍后再次点击「安装」。',
+        nameTaken: '「应用程序」中已有一个 OpenCode，但并非官方原版。请先将其移到废纸篓，再点击「安装」。',
+        oldChatgpt: '「应用程序」中的 ChatGPT 是旧版聊天程序。新版 ChatGPT 即 Codex 桌面端，二者同名，请先将旧版移到废纸篓，再点击「安装」。',
+        install: 'Codex 桌面端安装失败，请再次点击「安装」。',
+      }
+      expect(await startAs('classic', say)).toEqual(classic)
+      const said = await startAs('1.0', say)
+      expect(said).toEqual({
+        grokOnMac: `${foreignGrok}「重试」。`,
+        grokOnLinux: `${foreignGrok}「重试」。`,
+        download: 'OpenCode 下载失败，请检查网络后点击「重试」。',
+        notOfficial: '下载的安装包不是官方原版，已删除，未安装。请稍后点击「重试」。',
+        nameTaken: '「应用程序」中已有一个 OpenCode，但并非官方原版。请先将其移到废纸篓，再点击「重试」。',
+        oldChatgpt: '「应用程序」中的 ChatGPT 是旧版聊天程序。新版 ChatGPT 即 Codex 桌面端，二者同名，请先将旧版移到废纸篓，再点击「重试」。',
+        install: 'Codex 桌面端安装失败，请点击「重试」。',
+      })
+      // 太长或者带技术词，那张卡就换成笼统的一句。
+      for (const sentence of Object.values(said)) expect(customerSentence(sentence, '没有显示原话')).toBe(sentence)
+      // 那张卡、首页那一条、卡片点开以后，没装成时都是这一颗。
+      expect(readAll('xingmang/panels/host/pages/agents-view.ts')).toContain("retryLabel: '重试'")
+      expect(readAll('xingmang/panels/pages/first-run/install-copy.ts')).toContain("{ id: 'install', label: '重试' }")
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('sends a customer whose update is refused to support, as the new interface has no download page', async () => {
+    const say = async () => {
+      const verdict = (await import('./update-package-signature')).verifyUpdateEntrySignature('1.0.1', {}, 'xm', [])
+      return verdict.ok ? '' : verdict.message
+    }
+    expect(await startAs('classic', say)).toBe('当前版本未配置更新包签名公钥，已阻止安装，请前往官网下载新版安装包。')
+    expect(await startAs('1.0', say)).toBe('当前版本未配置更新包签名公钥，已阻止安装，请联系客服获取新版本安装包。')
   })
 })

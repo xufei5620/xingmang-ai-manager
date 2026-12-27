@@ -5,6 +5,7 @@ import type { UpdateInfo } from 'builder-util-runtime'
 import { describe, expect, it, vi } from 'vitest'
 import { updateNetworkFailureMessages } from './network-failure'
 import { parseServiceStatus, type ServiceStatus } from './service-status'
+import { setPageNamesUi } from './ui-page-names'
 import { UPDATE_SITE_SIGNATURE_FIELD, buildUpdateSiteSignaturePayload, verifyUpdateEntrySignature } from './update-package-signature'
 import { buildIntelMacUpdateInfo, createSharedDirectRetry, createUpdaterService, decideUpdateOffer, resolveDownloadedPackageBytes, resolveGatedRequiredVersion, downloadRateWindowMs, recordDownloadProgressSample, resolveAverageDownloadRate, resolveDownloadRateAt, resolveDownloadSecondsRemaining, describeUnrecognizedUpdateFailure, isMacUpdateSignatureRejection, isOlderVersion, isTransientDownloadFailure, requiredUpdateDiskBytes, resolveDownloadRetryDelay, rollbackFloorVersion, resolveRequiredVersion, resolveUpdateDiskShortfall, resolveUpdatePackageBytes, updateDiskFallbackBytes, updateDiskMinimumBytes, updateCheckStallMs, updateDownloadCancelWaitMs, updateDownloadRetryStallMs, updateDownloadSettleMs, updateDownloadStallMs, updateDownloadRetryDelaysMs, updateDownloadWatchMs, updateHandoffBlockedCode, updateHandoffBlockedMessage, updateHandoffQuitTimeoutCode, updateInstallCancelledMessage, updateInstallNotQuitMessage, updatePackageChangedMessage, updatePreviousInstallFailedMessage, systemInstallerNotQuitMessage, updateSignatureRejectedCode, type UpdateClient, type UpdateDownloadCancellation, type UpdateDownloadMeasure, type UpdateDownloadRetry, type UpdateDownloadStall, type UpdaterRuntime, type UpdaterService } from './updater'
 
@@ -4958,9 +4959,18 @@ describe('system installer channel (Linux .deb)', () => {
     const service = createUpdaterService(client, linuxRuntime())
     await service.check()
     expect(service.getState()).toMatchObject({ phase: 'error', failedStep: 'check', error: { code: 'UPDATE_INACTIVE' } })
+    expect(service.getState().error?.message).toBe('本机的星芒无法自动更新。请前往下载页下载新版本安装包，安装后打开即可；如需协助，请联系客服。')
+    // 1.0 没有下载页可去，跟别的更新话一样联系客服。
+    setPageNamesUi('1.0')
+    try {
+      await service.check()
+      expect(service.getState().error?.message).toBe('本机的星芒无法自动更新。请联系客服获取新版本安装包，安装后打开即可。')
+    } finally {
+      setPageNamesUi('classic')
+    }
     // The next check is not swallowed by a stuck 'checking' phase.
     await service.check()
-    expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
+    expect(client.checkForUpdates).toHaveBeenCalledTimes(3)
     service.dispose()
   })
 
