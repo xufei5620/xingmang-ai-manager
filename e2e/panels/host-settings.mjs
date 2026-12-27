@@ -432,6 +432,42 @@ export default function register({ check, open }) {
 
   const askToClose = (page, requestId) => page.evaluate((id) => window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: id, runningTaskCount: 2 }), requestId)
 
+  check('tray requests leave search and confirmations in place', async (page) => {
+    const requestSettings = () => page.evaluate(async () => {
+      window.fakeHost.emit('window', { type: 'page-requested', page: 'settings' })
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    await openHost(page)
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('dialog', { name: '搜索', exact: true })
+    await search.waitFor()
+    await requestSettings()
+    assert.equal(await search.count(), 1)
+    assert.equal(await settings(page).count(), 0)
+    await page.keyboard.press('Escape')
+    await search.waitFor({ state: 'detached' })
+
+    await askToClose(page, 'before-settings')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await requestSettings()
+    assert.equal(await closing.count(), 1)
+    assert.equal(await settings(page).count(), 0)
+    await page.keyboard.press('Escape')
+    await closing.waitFor({ state: 'detached' })
+
+    await requestSettings()
+    await settings(page).getByRole('button', { name: '退出登录' }).click()
+    const confirm = page.getByRole('dialog', { name: '退出登录' })
+    await confirm.waitFor()
+    await requestSettings()
+    assert.equal(await confirm.count(), 1)
+    assert.deepEqual(await called(page, 'logout'), [])
+    await page.keyboard.press('Escape')
+    await confirm.waitFor({ state: 'detached' })
+    await settings(page).waitFor()
+  })
+
   check('closing the window asks once, over the settings too, and passes the answer on', async (page) => {
     await openSettings(page)
     await askToClose(page, 'first')
