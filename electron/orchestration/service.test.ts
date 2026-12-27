@@ -7,7 +7,9 @@ import { createTaskRollbackService } from '../task-rollback'
 import type { AgentProvider } from './agent-port'
 import type { TeamworkSnapshot, TeamworkTask } from '../ui-bridge/core/teamwork-contract'
 import { createFakeAgents, type FakeBehavior, type FakeTurn } from './fake-agents.test-support'
+import * as fileLocks from './file-locks'
 import { createTeamworkService, type TeamworkServiceOptions } from './service'
+import * as teamworkStore from './store'
 
 const providers: ReadonlyArray<AgentProvider> = [
   { providerId: 'claude', displayName: 'Claude Code', available: true, unavailableLabel: null, billingSource: 'xingmang-account', asksBeforeWriting: true },
@@ -533,6 +535,32 @@ describe('what the customer changed while the work is going on', () => {
 })
 
 describe('teamwork file queueing', () => {
+  // 在 Windows 上复测慢盘时给每次真实保存加 200 毫秒，平常不拖慢整套测试。
+  beforeEach(() => {
+    if (process.env.XINGMANG_TEAMWORK_SLOW_SAVE !== '1') return
+    const createStore = teamworkStore.createTeamworkStore
+    vi.spyOn(teamworkStore, 'createTeamworkStore').mockImplementation((root) => {
+      const store = createStore(root)
+      return {
+        ...store,
+        async save(team) {
+          await new Promise((resolve) => setTimeout(resolve, 200))
+          await store.save(team)
+        },
+      }
+    })
+  })
+
+  afterEach(() => { vi.restoreAllMocks() })
+
+  // 发出工作轮次后还要存盘。等真正排进文件队列，才知道没写是因为锁住了。
+  function observeFileWaits() {
+    const locks = fileLocks.createFileLocks()
+    vi.spyOn(fileLocks, 'createFileLocks').mockReturnValueOnce(locks)
+    const wait = vi.spyOn(locks, 'wait')
+    return (attempt = 1) => vi.waitFor(() => expect(wait).toHaveNthReturnedWith(attempt, true), { timeout: 5_000 })
+  }
+
   it('puts two tasks that change the same file one after the other', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['同一个.md'] }, { title: '乙', writes: ['同一个.md'] })))
     const ready = await prepare(world)
@@ -540,6 +568,7 @@ describe('teamwork file queueing', () => {
   })
 
   it('makes an unplanned write wait until the other task has passed its check', async () => {
+    const waitUntilQueued = observeFileWaits()
     const order: string[] = []
     const reviewing = gate()
     const world = create(behaveWell(plan({ title: '甲', writes: ['共用.md'] }, { title: '乙', writes: ['乙.md'], provider: 'deepseek' }), {
@@ -558,7 +587,7 @@ describe('teamwork file queueing', () => {
     await start(world, 'auto')
     // 状态先写「检查中」，检查那一轮过一会儿才开始。
     await reviewing.reached
-    await settle()
+    await waitUntilQueued()
     expect(order).toEqual(['甲'])
     expect(read('共用.md')).toBe('甲')
     reviewing.open()
@@ -627,6 +656,7 @@ describe('teamwork file queueing', () => {
 
   /** 第一组写到一半停下，工具说没关掉；第二组要写同一个文件。 */
   async function stopWithoutClosing({ fileWaitTimeoutMs, ...options }: Partial<TeamworkServiceOptions>) {
+    const waitUntilQueued = observeFileWaits()
     const allowed: string[] = []
     const world = create(async (turn) => {
       const first = turn.purpose === 'plan' ? rounds(world, 'plan').length === 1 : turn.providerId === 'claude'
@@ -651,13 +681,13 @@ describe('teamwork file queueing', () => {
     await vi.waitFor(async () => expect((await other()).status).toBe('awaiting-start'), { timeout: 5_000 })
     unwrap(await world.domain.start({ teamworkId: two.teamworkId, revision: (await other()).revision }))
     await until(world, () => rounds(world, 'work').length === 2)
-    await settle()
+    await waitUntilQueued()
     expect(allowed).toEqual(['第一组'])
     world.control.toolCloses = false
     // 停下以后等待会重新计时。早早就设短的话，慢的电脑上第一组还没停，第二组就先等够了，说的是另一句话。
     if (fileWaitTimeoutMs !== undefined) world.settings.fileWaitTimeoutMs = fileWaitTimeoutMs
     unwrap(await world.domain.stop({ teamworkId: one.teamworkId }))
-    await settle()
+    await waitUntilQueued(2)
     expect(allowed).toEqual(['第一组'])
     return { world, allowed, other, one }
   }
@@ -687,15 +717,18 @@ describe('teamwork file queueing', () => {
 
   it('keeps the file for the stopped team when it carries on before the tool confirms', async () => {
     const { world, allowed, one } = await stopWithoutClosing({ closeCheckDelaysMs: [150] })
-    world.control.toolCloses = true
     const stopped = await current(world)
     unwrap(await world.domain.resume({ teamworkId: one.teamworkId, revision: stopped.revision }))
     await until(world, () => rounds(world, 'work').length === 3)
+    // 第一组接着写以后才允许确认关闭，避免慢盘上先确认、先放掉文件。
+    await happens(() => allowed.length >= 2)
+    world.control.toolCloses = true
     await new Promise((resolve) => setTimeout(resolve, 300))
     expect(allowed).toEqual(['第一组', '第一组'])
   })
 
   it('lets only one team write a file when their folders contain each other', async () => {
+    const waitUntilQueued = observeFileWaits()
     fs.mkdirSync(at('下级'))
     const order: string[] = []
     const world = create(async (turn) => {
@@ -715,7 +748,7 @@ describe('teamwork file queueing', () => {
     }, { timeout: 5_000 })
     unwrap(await world.domain.start({ teamworkId: child.teamworkId, revision: ready.revision }))
     await happens(() => rounds(world, 'work').length === 2)
-    await settle()
+    await waitUntilQueued()
     expect(order).toEqual(['上级'])
   })
 })
