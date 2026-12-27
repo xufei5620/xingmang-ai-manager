@@ -30,6 +30,8 @@ const typingDelay = 1_000
 const settledDelay = 50
 /** A full disk may get room again without another word being typed. */
 const retryDelay = 10_000
+/** Once both files are released, a restart should show a pending send instead of offering it again. */
+const heldSendRetryDelay = 1_000
 /** Another program looking at the file is done in a moment, as a rule. */
 const readAttempts = 4
 const readDelay = 100
@@ -430,7 +432,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       }
       if (settled && foundIn(slot) !== content) slot.settled = true
       // The words are still held here. The next change tries again, and so does leaving.
-      if (!done) schedule(shelf, slot, retryDelay)
+      if (!done) schedule(shelf, slot, slot.cause === 'in-use' && !isSentKept(slot) ? heldSendRetryDelay : retryDelay)
       // The home page may have been waiting for this one.
       const home = shelf.get(null)
       if (home && home !== slot && home.settled && home.timer && isSentKept(slot)) schedule(shelf, home, settledDelay)
@@ -482,7 +484,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId)
       shelf.set(draft.conversationId, slot)
       if (!await ready(shelf, slot)) throw new Error('unread')
-      const next = draft.text.trim() || draft.unconfirmedText ? pack(draft) : null
+      const next = draft.text.trim() || draft.unconfirmedText || draft.extras?.length ? pack(draft) : null
       const others = [...shelf.values()].flatMap(({ entry }) => entry && entry !== slot.entry ? [entry.bytes] : [])
       const fits = !next || (others.length < maximumDrafts && others.reduce((sum, bytes) => sum + bytes, next.bytes) <= maximumBytes)
       const settles = !next || !fits || next.draft.unconfirmedText !== slot.entry?.draft.unconfirmedText

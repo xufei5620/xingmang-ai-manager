@@ -14,7 +14,7 @@ import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { readHeroPicture } from '../picked-picture'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
-import { describeMissing } from './draft-extras'
+import { describeMissing, missingChoiceHint } from './draft-extras'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
@@ -87,10 +87,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
     // 菜单不关，换好以后直接就能选。
     switchTo: { label: (name) => `换用 ${name}`, onSelect: (id) => { chat.selectProvider(id); void chat.loadSkills(id) } },
   })
-  const blockedBy = offline?.title ?? blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined)
+  const blockedBy = offline?.title ?? blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (missing ? missingChoiceHint : undefined)
+    ?? (homeAttachments.length > 0 ? attachmentBlock : undefined)
     ?? (teamworkEnabled && state.homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : skillBlock)
 
   async function send() {
+    if (missing) return
     if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
     if (queues && firstRun) {
       setQueueing(true)

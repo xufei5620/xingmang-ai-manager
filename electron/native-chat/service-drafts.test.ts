@@ -491,6 +491,20 @@ describe('the files with unsent words', () => {
         return { held, seen }
       }
 
+      it('show an unconfirmed send within two seconds after both files are released', async () => {
+        const drafts = createNativeChatDrafts(root)
+        const { held, seen } = holdSome()
+        await drafts.save(owner, first)
+        held.add('file')
+        held.add('second')
+        expect(await drafts.save(owner, sent)).toEqual({ kept: false, problem: 'not-written', cause: 'in-use' })
+        expect(await restart()).toEqual([first])
+        held.clear()
+        // No new keystroke or flush. Each successful write in holdSome records what a restart sees.
+        await vi.waitFor(() => expect(seen).toContainEqual([sent]), { timeout: 2_000 })
+        expect(await restart()).toEqual([sent])
+      })
+
       it('are not said to be settled while a restart would offer them again', async () => {
         const drafts = createNativeChatDrafts(root)
         const { held } = holdSome()
@@ -947,6 +961,20 @@ describe('unsent words in the chat service', () => {
     expect(readSaved(owner, base)).toEqual([drafts[0], drafts[2]])
   })
 
+  it('keeps only the display names without words until the last choice is removed', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const file = { kind: 'attachment' as const, name: '合同.pdf' }
+    const skill = { kind: 'skill' as const, name: '整理合同' }
+    const home = { conversationId: null, text: '', extras: [file] }
+    const talk = { conversationId: 'talk-1', text: '', extras: [skill] }
+    expect(await drafts.save(owner, { ...home, extras: [{ ...file, name: 'D:\\临时\\合同.pdf' }] })).toEqual({ kept: true })
+    expect(await drafts.save(owner, talk)).toEqual({ kept: true })
+    expect(await restart()).toEqual([home, talk])
+    await drafts.save(owner, { conversationId: null, text: '', extras: [] })
+    await drafts.save(owner, { conversationId: 'talk-1', text: '' })
+    expect(await restart()).toEqual([])
+  })
+
   it('keeps what else was chosen by kind and name, and never where it is', async () => {
     const { chat, root: base } = fixture()
     const extras = [
@@ -955,10 +983,11 @@ describe('unsent words in the chat service', () => {
     await chat.saveDraft({ owner, conversationId: null, text: '整理', extras, unconfirmedText: '上一句', unconfirmedExtras: [extras[1]], unconfirmedRepeats: 3 })
     await chat.saveDraft({ owner, conversationId: 'talk-1', text: '', extras })
     await chat.quiesce()
+    const names = [{ kind: 'attachment', name: '报价 单.xlsx' }, { kind: 'skill', name: 'PDF 处理' }, { kind: 'folder', name: '网店' }, { kind: 'folder', name: '' }]
     const kept = [{
       conversationId: null, text: '整理', unconfirmedText: '上一句', unconfirmedExtras: [extras[1]], unconfirmedRepeats: 3,
-      extras: [{ kind: 'attachment', name: '报价 单.xlsx' }, { kind: 'skill', name: 'PDF 处理' }, { kind: 'folder', name: '网店' }, { kind: 'folder', name: '' }],
-    }]
+      extras: names,
+    }, { conversationId: 'talk-1', text: '', extras: names }]
     expect(readSaved(owner, base)).toEqual(kept)
     expect(await restart(owner, base)).toEqual(kept)
   })
