@@ -176,7 +176,7 @@ describe('canvas video', () => {
     const { polls } = f.asked
     f.answers.poll = completed
     const after = f.open()
-    expect(await listed(after)).toMatchObject([{ status: 'unconfirmed', customerMessage: expect.stringContaining('不要急着重做') }])
+    expect(await listed(after)).toMatchObject([{ status: 'unconfirmed', customerMessage: '发出去了，但还没有拿到视频，可能已扣费。请先点「查询结果」，不要急着重做。' }])
     expect(f.asked.polls).toBe(polls)
     // Signing in, waking up and coming online all ask at once. It is still one fetch.
     await Promise.all([after.host.resumeVideos(), after.host.resumeVideos(), after.host.resumeVideos()])
@@ -264,7 +264,7 @@ describe('canvas video', () => {
     const [output] = await listed(opened)
     expect(output.status).toBe('unconfirmed')
     const said = opened.events.flatMap((event) => event.type === 'turn-changed' ? [event.turn.outputs[0]] : []).at(-1)
-    expect(said).toMatchObject({ status: 'unconfirmed', customerMessage: expect.stringContaining('服务端可能还在做') })
+    expect(said).toMatchObject({ status: 'unconfirmed', customerMessage: '还没有取到视频，服务端可能还在做。请稍后再点「查询结果」，不要重做。' })
     const retry = f.input({ retryOutputId: output.outputId })
     expect(await opened.service.generateVideo(retry)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
     expect(f.sent).toHaveLength(1)
@@ -330,7 +330,7 @@ describe('canvas video', () => {
     const turn = dataOf(await opened.service.generateVideo(f.input()))
     await f.idle(opened.host)
     const [output] = await listed(opened)
-    expect(output).toMatchObject({ status: 'unsaved', customerMessage: expect.stringContaining('视频已经做好') })
+    expect(output).toMatchObject({ status: 'unsaved', customerMessage: '视频已经做好，还没有存进素材文件夹。请点「重新保存」，不会再扣费。' })
     expect(fs.readdirSync(path.join(f.account(), 'stash'), { recursive: true, encoding: 'utf8' }).filter((name) => /\.(?:mp4|part)/.test(name))).toEqual([])
     f.answers.content = () => clip()
     dataOf(await opened.service.checkOutput({ turnId: turn.turnId, outputId: output.outputId }))
@@ -575,8 +575,15 @@ describe('canvas video', () => {
 
     const f = await videoFixture()
     vi.mocked(f.modelSource.listModels).mockResolvedValue(['gpt-image-2', 'minimax-h3-pro', 'sora-2'])
-    expect(dataOf(await f.open().service.getGenerationOptions())).toMatchObject({ video: [], videoUnavailable: '当前账号没有能用的视频模型。' })
+    const { service: signedIn } = f.open()
+    expect(dataOf(await signedIn.getGenerationOptions())).toMatchObject({ video: [], videoUnavailable: '当前账号没有能用的视频模型。' })
     expect(await f.open().service.generateVideo(f.input({ modelId: 'sora-2' }))).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE' } })
+
+    // The picture models are still remembered, the video ones cannot be read.
+    // Nothing on that page can be pressed again, so it names the way back in.
+    vi.mocked(f.modelSource.listModels).mockRejectedValue(new Error('offline'))
+    expect(dataOf(await signedIn.getGenerationOptions())).toMatchObject({ video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
+    expect(await signedIn.generateVideo(f.input())).toMatchObject({ ok: false, error: { code: 'READ_FAILED', customerMessage: '没有读到能用的视频模型，请检查网络后再试。' } })
     expect(f.relay).not.toHaveBeenCalled()
   })
 
