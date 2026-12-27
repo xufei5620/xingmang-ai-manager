@@ -18,8 +18,8 @@ export type ActionRisk =
   | { readonly level: 'hand-over', readonly reason: 'payment' | 'password' }
 
 export type RiskyAction =
-  /** `around` 是外面那个按钮，见 `AgentObservation`。 */
-  | { readonly type: 'click', readonly count: 1 | 2, readonly control: AgentControl | null, readonly around: AgentControl | null, readonly dialogText: string | null }
+  /** `around` 是外面那个按钮，`aroundUnread` 是往外没看全，见 `AgentObservation`。 */
+  | { readonly type: 'click', readonly count: 1 | 2, readonly control: AgentControl | null, readonly around: AgentControl | null, readonly aroundUnread: boolean, readonly dialogText: string | null }
   /** `focused` 是 null 说明读不到光标在哪。 */
   | { readonly type: 'key', readonly effect: DesktopKeyEffect, readonly focused: AgentControl | null, readonly dialogText: string | null }
   | { readonly type: 'type', readonly control: AgentControl | null, readonly text: string, readonly replace: boolean }
@@ -34,6 +34,8 @@ const namelessRoles: ControlRoles = new Set(['edit', 'document', 'combo-box', 's
 const opaqueRoles: ControlRoles = new Set(['container', 'custom'])
 /** 点下去就是叫软件做一件事的。文字和图片也算：不少软件的按钮就是一段字、一张图。 */
 const commandRoles: ControlRoles = new Set(['button', 'split-button', 'menu-item', 'link', 'text', 'image'])
+/** 真的按钮，看种类就知道。别的（字、图、自己画的块）只是也有软件拿来当按钮。 */
+const buttonRoles: ControlRoles = new Set(['button', 'split-button', 'menu-item', 'link'])
 /** 一行一行的数据里什么字都可能有，点一下只是选中。像按钮那么短的才当按钮看；付款的词不管长短都算。 */
 const rowRoles: ControlRoles = new Set(['list-item', 'data-item', 'cell'])
 const longestCommandName = 8
@@ -90,11 +92,15 @@ function tellsHowItStands(control: AgentControl): boolean {
   return (rowRoles.has(control.role) || control.role === 'text') && isStatusText(control.name)
 }
 
-/** 付款最重，其次删除、提交。说不准的不算。 */
+/** 付款最重，其次删除、提交，再其次是说不准的。 */
 function weigh(risk: ActionRisk): number {
   if (risk.level === 'plain') return 0
-  if (risk.level === 'hand-over') return 3
-  return risk.kind === 'delete' ? 2 : risk.kind === 'submit' ? 1 : 0
+  if (risk.level === 'hand-over') return 4
+  return risk.kind === 'delete' ? 3 : risk.kind === 'submit' ? 2 : 1
+}
+
+function isNamedButton(control: AgentControl): boolean {
+  return buttonRoles.has(control.role) && compactScreenText(control.name) !== ''
 }
 
 /**
@@ -103,6 +109,9 @@ function weigh(risk: ActionRisk): number {
  * 图也一样：图标的名字客户看不见，叫“保存”“关闭”的都可能画在“就这么办”上面。
  *
  * 外面那段字写着“待审核”，自己被点到时说不上是去审核；里面画着别的（“新增”“×”），点到那个时要照审核算，每次都问。
+ *
+ * 外面是真的按钮、又不认得要办什么事的（“取消订单”），点它自己要问，点它上面的“取消”“刷新”也一样要问。
+ * 没名字的按钮、不认得的框框没有什么可说的，不算，不然每一段字都要问。
  */
 function classifyAround(around: AgentControl, control: AgentControl | null, dialogText: string | null): ActionRisk {
   const spoken = control !== null && (opaqueRoles.has(control.role) || control.role === 'text') && compactScreenText(control.name) !== ''
@@ -111,17 +120,19 @@ function classifyAround(around: AgentControl, control: AgentControl | null, dial
   const word = findRiskWord(around.name)
   // 一段“待审核”外面再包着一段同样的字，还是同一个，照它自己判过的算。
   const isSame = control !== null && tellsHowItStands(control) && compactScreenText(around.name) === compactScreenText(control.name)
-  return risk.level === 'confirm' && risk.kind === 'unrecognized' && word && !isSame ? riskOf(word) : risk
+  if (risk.level !== 'confirm' || risk.kind !== 'unrecognized') return risk
+  return word && !isSame ? riskOf(word) : isNamedButton(around) ? risk : plain
 }
 
-/** 外面那个更重就照外面那个算。 */
-function classifyBoth({ control, around, dialogText }: Pick<Extract<RiskyAction, { readonly type: 'click' }>, 'control' | 'around' | 'dialogText'>): { readonly risk: ActionRisk, readonly pressed: AgentControl | null } {
+/** 外面那个更重就照外面那个算。往外看到一半对方不回话的，不知道外面是什么按钮，照不认得的算。 */
+function classifyBoth({ control, around, aroundUnread, dialogText }: Pick<Extract<RiskyAction, { readonly type: 'click' }>, 'control' | 'around' | 'aroundUnread' | 'dialogText'>): { readonly risk: ActionRisk, readonly pressed: AgentControl | null } {
   const own = classifyPress(control, dialogText)
   const outer = around ? classifyAround(around, control, dialogText) : plain
-  return weigh(outer) > weigh(own) ? { risk: outer, pressed: around } : { risk: own, pressed: control }
+  if (weigh(outer) > weigh(own)) return { risk: outer, pressed: around }
+  return { risk: aroundUnread && own.level === 'plain' ? unrecognized : own, pressed: around && isNamedButton(around) ? around : control }
 }
 
-/** 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就算点了它。判断照它来，问客户时说的也是它的名字。 */
+/** 点在按钮上的字、图上，办的是外面那个按钮的事，问客户时说它的名字。外面是自己画的块、框框的，比里面的重才算点了它。 */
 export function pickPressed(action: Parameters<typeof classifyBoth>[0]): AgentControl | null {
   return classifyBoth(action).pressed
 }
@@ -163,18 +174,16 @@ export function classifyActionRisk(action: RiskyAction): ActionRisk {
 }
 
 /**
- * 认不出名字的按钮，客户点过一次头，同一次操作里再点它就不再问：同一个窗口、同一个弹窗、同一行、同一个名字和种类、外面同一个按钮、同样的点法。
- * 付款、删除、提交每次都问，按键、画出来的一整块、读不出那一行写着什么的也每次都问，都给 null。
+ * 认不出名字的按钮，在读得出是哪一行的地方，客户点过一次头，同一次操作里再点它就不再问：同一个窗口、同一个弹窗、同一行、同一个名字和种类、外面同一个按钮、同样的点法。
+ * 付款、删除、提交每次都问，按键、画出来的一整块、往外没看全的也每次都问，都给 null。
  *
- * 名字或者外面那个按钮带着删除、提交这些词的（“已收货”“待审核”），还要说得出是哪一行才行：订单是一张张卡片的，
- * 每张上都有一段一样的字，点头是给第一张的，不能连第二张也算上。那一行除了这几个字什么都没写，也说不出是哪一行。
+ * 说不出是哪一行的一律每次都问：订单是一张张卡片的，每张上都有一个一样的“取消订单”，点头是给第一张的，不能连第二张也算上。
+ * 那一行没读全、除了按钮上这几个字什么都没写，也说不出是哪一行。
  */
 export function buildRepeatKey(action: Extract<RiskyAction, { readonly type: 'click' }>, risk: ActionRisk, seen: Pick<AgentObservation, 'window' | 'popup' | 'row' | 'rowMark'>): string | null {
-  const { control, around, count, dialogText } = action
-  if (risk.level !== 'confirm' || risk.kind !== 'unrecognized' || !control || opaqueRoles.has(control.role) || !compactScreenText(control.name)) return null
-  const names = [control.name, around?.name]
-  if (isRowUnknown(seen.row, names) || (seen.row !== null && seen.rowMark === null)) return null
-  if (seen.row === null && names.some((name) => name && findRiskWord(name))) return null
+  const { control, around, aroundUnread, count, dialogText } = action
+  if (risk.level !== 'confirm' || risk.kind !== 'unrecognized' || aroundUnread || !control || opaqueRoles.has(control.role) || !compactScreenText(control.name)) return null
+  if (!describeRow(seen.row, [control.name, around?.name])) return null
   return JSON.stringify([seen.window.windowId, seen.popup?.windowId ?? null, seen.rowMark, control.role, control.name, around && [around.role, around.name], count, dialogText])
 }
 
@@ -240,6 +249,8 @@ export function describeConfirmation(input: {
   readonly control: Pick<AgentControl, 'role' | 'name'> | null
   /** 真正点到的是 `control` 里面的哪个。就是它自己的给 null。 */
   readonly inside: Pick<AgentControl, 'role' | 'name'> | null
+  /** 往外没看全，不知道它在哪个按钮上，见 `AgentObservation`。 */
+  readonly aroundUnread: boolean
   /** 在一行里的，那一行写着什么，见 `AgentObservation`。 */
   readonly row: string | null
   readonly dialogText: string | null
@@ -288,6 +299,7 @@ export function describeConfirmation(input: {
 
   const facts: Array<readonly [lead: string, text: string]> = []
   if (rowUnknown && !isAskedWhole) facts.push(['读不出是哪一行', ''])
+  if (input.aroundUnread) facts.push(['读不出它在哪个按钮上', ''])
   if (dialog) facts.push(['弹窗写着', describeWhole(dialog, input.dialogText, agentPayloadLimits.dialogLength)])
   if (row && !isAskedWhole) facts.push(['这一行写着', describeWhole(row, input.row, agentPayloadLimits.rowLength)])
   function sayFacts(longest: number): string[] {
@@ -319,5 +331,5 @@ export function describeConfirmation(input: {
 /** 助手照同样的分法再核一遍，见 agent-rules.test-support.ts。 */
 export const actionRiskRules = {
   passiveRoles: [...passiveRoles], namelessRoles: [...namelessRoles], opaqueRoles: [...opaqueRoles], commandRoles: [...commandRoles], rowRoles: [...rowRoles], typableRoles: [...typableRoles],
-  doubleClickRoles: [...doubleClickRoles], longestCommandName,
+  buttonRoles: [...buttonRoles], doubleClickRoles: [...doubleClickRoles], longestCommandName,
 }

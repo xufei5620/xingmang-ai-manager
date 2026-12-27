@@ -275,7 +275,7 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     const counts = new Map<string, number>()
     const wrong: string[] = []
     for (const window of ['1001', '1009']) {
-      for (const around of ['付款单', '提交申请', '删除记录', 'Panel1', '确定', '']) {
+      for (const around of ['付款单', '提交申请', '删除记录', 'Panel1', '确定', '取消订单', '']) {
         for (const kind of ['custom', 'container', 'button', 'list-item']) {
           for (const place of [area(110, 690, 1_000, 180), area(300, 740, 100, 40)]) {
             for (const [role, name] of [['text', '新增'], ['text', '816.00'], ['text', '提交'], ['text', '取消'], ['image', ''], ['custom', ''], ['container', '删除'], ['edit', '备注'], ['cell', '单价'], ['tree-item', '总部'], ['button', '导出']]) {
@@ -287,8 +287,8 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
               await request('begin', { pauseOnInput: true })
               const { snapshotId } = await request('capture_region', { maxEdge: 1_600 })
               const at = { snapshotId, x: 125, y: 340 }
-              const { control, around: outer, dialogText }: AgentObservation = await request('observe', { at })
-              const risk = classifyActionRisk({ type: 'click', count: 1, control, around: outer, dialogText })
+              const { control, around: outer, aroundUnread, dialogText }: AgentObservation = await request('observe', { at })
+              const risk = classifyActionRisk({ type: 'click', count: 1, control, around: outer, aroundUnread, dialogText })
               const button = outer && { role: outer.role, name: outer.name }
               const click = (confirmed: AgentConfirmation | null, expected = button): Promise<string> => request('click', { at, count: 1, expect: control && { role: control.role, name: control.name }, around: expected, confirmed }).then(() => 'done', codeOf)
               const expected = risk.level === 'plain' ? ['done'] : risk.level === 'confirm' ? ['needs_confirmation', 'done'] : ['blocked_payment']

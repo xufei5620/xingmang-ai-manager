@@ -107,6 +107,7 @@ struct Risks {
     command_roles: HashSet<Role>,
     row_roles: HashSet<Role>,
     typable_roles: HashSet<Role>,
+    button_roles: HashSet<Role>,
     double_click_roles: HashSet<Role>,
     longest_command_name: usize,
 }
@@ -639,10 +640,11 @@ pub enum Risk {
 }
 
 pub enum Act<'a> {
-    /// `around` 是外面那个按钮，见 `Observation`。
+    /// `around` 是外面那个按钮，`around_unread` 是往外没看全，见 `Observation`。
     Click {
         control: Option<&'a Control>,
         around: Option<&'a Control>,
+        around_unread: bool,
         count: u8,
         dialog: Option<&'a str>,
     },
@@ -729,20 +731,34 @@ pub fn classify_inside(control: &Control) -> Risk {
     }
 }
 
-/// 付款最重，其次删除、提交。说不准的不算。
+/// 付款最重，其次删除、提交，再其次是说不准的。
 fn weigh(risk: Risk) -> u8 {
     match risk {
-        Risk::Payment | Risk::Password => 3,
-        Risk::Confirm(Confirmation::Delete) => 2,
-        Risk::Confirm(Confirmation::Submit) => 1,
-        Risk::Confirm(Confirmation::Unrecognized) | Risk::Plain => 0,
+        Risk::Payment | Risk::Password => 4,
+        Risk::Confirm(Confirmation::Delete) => 3,
+        Risk::Confirm(Confirmation::Submit) => 2,
+        Risk::Confirm(Confirmation::Unrecognized) => 1,
+        Risk::Plain => 0,
     }
+}
+
+/// 真的按钮，看种类就知道。
+pub fn is_button(role: Role) -> bool {
+    RULES.source.risks.button_roles.contains(&role)
+}
+
+/// 没名字的说不出它办什么事。
+pub fn is_named_button(role: Role, name: &str) -> bool {
+    is_button(role) && !compact(name).is_empty()
 }
 
 /// 外面的框框、自己画的块，名字没说办什么事（“Panel1”）的，不拿弹窗的话去判它：里面写着“取消”的那段字才是按钮，
 /// 已经连着弹窗判过了。里面那个读不出名字的，没有别的可看，还是照弹窗判。图也一样：图标的名字客户看不见。
 ///
 /// 外面那段字写着“待审核”，自己被点到时说不上是去审核；里面画着别的（“新增”“×”），点到那个时要照审核算，每次都问。
+///
+/// 外面是真的按钮、又不认得要办什么事的（“取消订单”），点它自己要问，点它上面的“取消”“刷新”也一样要问。
+/// 没名字的按钮、不认得的框框没有什么可说的，不算，不然每一段字都要问。
 fn classify_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> Risk {
     let opaque = &RULES.source.risks.opaque_roles;
     let spoken = control.is_some_and(|control| (control.role == Role::Text || opaque.contains(&control.role)) && !compact(&control.name).is_empty());
@@ -750,28 +766,35 @@ fn classify_around(around: &Control, control: Option<&Control>, dialog: Option<&
         return Risk::Plain;
     }
     let risk = classify_press(Some(around), dialog);
+    if risk != UNRECOGNIZED {
+        return risk;
+    }
     // 一段“待审核”外面再包着一段同样的字，还是同一个，照它自己判过的算。
     let is_same = control.is_some_and(|control| tells_how_it_stands(control) && compact(&control.name) == compact(&around.name));
-    let told = find_risk_word(&around.name).filter(|_| risk == UNRECOGNIZED && !is_same);
-    told.map_or(risk, risk_of)
+    match find_risk_word(&around.name).filter(|_| !is_same) {
+        Some(word) => risk_of(word),
+        None if is_named_button(around.role, &around.name) => risk,
+        None => Risk::Plain,
+    }
 }
 
 pub fn weigh_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> u8 {
     weigh(classify_around(around, control, dialog))
 }
 
-/// 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就照它算。
-fn classify_both(control: Option<&Control>, around: Option<&Control>, dialog: Option<&str>) -> Risk {
+/// 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就照它算。往外看到一半对方不回话的，不知道外面是什么按钮，照不认得的算。
+fn classify_both(control: Option<&Control>, around: Option<&Control>, around_unread: bool, dialog: Option<&str>) -> Risk {
     let own = classify_press(control, dialog);
     let outer = around.map_or(Risk::Plain, |around| classify_around(around, control, dialog));
-    if weigh(outer) > weigh(own) { outer } else { own }
+    let risk = if weigh(outer) > weigh(own) { outer } else { own };
+    if around_unread && risk == Risk::Plain { UNRECOGNIZED } else { risk }
 }
 
 pub fn classify(act: &Act) -> Risk {
     let roles = &RULES.source.risks;
     match act {
-        Act::Click { control, around, count, dialog } => {
-            let risk = classify_both(*control, *around, *dialog);
+        Act::Click { control, around, around_unread, count, dialog } => {
+            let risk = classify_both(*control, *around, *around_unread, *dialog);
             let selects_only = control.is_some_and(|control| roles.double_click_roles.contains(&control.role));
             if risk == Risk::Plain && *count == 2 && !selects_only { UNRECOGNIZED } else { risk }
         }

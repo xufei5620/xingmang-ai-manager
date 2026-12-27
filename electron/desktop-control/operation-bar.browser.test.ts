@@ -34,7 +34,7 @@ async function draw(drawing: OperationBarDrawing): Promise<void> {
 type Question = Parameters<typeof describeConfirmation>[0]
 
 const question: Question = {
-  kind: 'delete', gesture: { type: 'click', count: 1 }, control: control({ name: '删除' }), inside: null, row: null, dialogText: null,
+  kind: 'delete', gesture: { type: 'click', count: 1 }, control: control({ name: '删除' }), inside: null, aroundUnread: false, row: null, dialogText: null,
   windowTitle: '出库单管理 - 某某进销存系统 V8.2', typed: [], providerName: 'Claude', note: null,
 }
 

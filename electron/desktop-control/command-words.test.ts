@@ -14,6 +14,12 @@ describe('isHarmlessCommand', () => {
     for (const name of ['新增', '+ 新增', '新增(N)', '新增客户', '查询库存', '查詢', '取消', '展开 ▾', '上一页', '保存(S)', '查看详情 >', 'Next page', 'Show more…']) expect(isHarmlessCommand(name), name).toBe(true)
   })
 
+  it('knows the ones that only turn to another part of what is shown, so that they are not asked about over and over', () => {
+    for (const name of ['下一页', '上一页', '展开', '收起', '刷新', '查询', '返回', '上一张', '下一张', '上一屏', '下一屏', '上一周', '下一周', '上一月', '下一月', '上一年', '下一年', '返回顶部', '回到顶部', '加载更多', '全屏', '退出全屏', 'Prev', 'Back to top', 'Load more']) expect(isHarmlessCommand(name), name).toBe(true)
+    // These do something somewhere.
+    for (const name of ['确定', '完成', '返回列表', '上一步', '下个月', '下周', '重新加载', '置顶', '转交', '派单', '取消订单', '关闭订单', '全屏并录制', '加载更多并保存']) expect(isHarmlessCommand(name), name).toBe(false)
+  })
+
   it('does not vouch for anything else', () => {
     for (const name of ['就这么办', '新增并提交', '查看后确认', '查询和支付', '新增转账', '添加好友', '修改密码', '一键处理', '导出', '复制', '粘贴', '设置', 'Go', 'Payload', '1', '']) expect(isHarmlessCommand(name), name).toBe(false)
   })

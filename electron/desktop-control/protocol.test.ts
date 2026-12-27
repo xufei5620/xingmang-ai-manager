@@ -67,6 +67,8 @@ describe('desktop agent answers', () => {
     for (const [row, rowMark] of [['张三', null], ['张三', ''], ['张三', undefined], ['张三', 7], ['张三', 'a'.repeat(65)], ['', 'ab'], [null, 'ab']]) {
       expect(answer('observe', { ...observation(), row, rowMark }), `${row} ${rowMark}`).toBeNull()
     }
+    for (const aroundUnread of [undefined, null, 0, 'false']) expect(answer('observe', { ...observation(), aroundUnread }), String(aroundUnread)).toBeNull()
+    expect(answer('observe', observation({ aroundUnread: true }))).toMatchObject({ payload: { aroundUnread: true } })
     expect(answer('observe', { ...observation(), session: 'fine' })).toBeNull()
     expect(answer('observe', { ...observation(), control: { ...control(), role: 'secret-box' } })).toBeNull()
     expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), windowId: '-1' } })).toBeNull()
