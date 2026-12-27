@@ -1,0 +1,133 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { UiActionHint } from '../../../core/index'
+import type { AccountDomainService, AccountSavedEntry } from '../../../core/account-contract'
+import { AccountSwitcher } from '../../pages/account/AccountSwitcher'
+import type { SavedAccount } from '../../pages/account/types'
+import { useSettingsAction } from '../../pages/settings/use-settings-action'
+import type { UiDomainApis } from '../bridge'
+import { buildAvatarUrl } from '../settings/local/avatar-image'
+import { settle, useLoaded } from '../settings/use-loaded'
+import { restartAppLabel } from './login-actions'
+
+/** 要去登录页的两种情况：加一个新账号，或者存着的那一个登录已经过期。 */
+export type SignInRequest = { readonly kind: 'add' } | { readonly kind: 'expired'; readonly username: string }
+
+interface HostAccountSwitcherProps {
+  readonly account: AccountDomainService
+  /** 头像领域没接通时给 null，显示名字首字。 */
+  readonly avatars: UiDomainApis['avatars'] | null
+  /** 正在答的对话有几段。 */
+  readonly runningTaskCount: number
+  onBack(): void
+  onSwitched(name: string): void
+  onSignIn(request: SignInRequest): void
+  onRestartApp(): void
+}
+
+export function toSavedAccount(entry: AccountSavedEntry, avatarUrl: string | undefined): SavedAccount {
+  return {
+    id: entry.savedAccountId,
+    name: entry.displayName?.trim() || entry.username,
+    email: entry.username,
+    avatarUrl,
+    current: entry.isCurrent,
+    expired: entry.sessionExpired,
+  }
+}
+
+function useSavedAvatars(avatars: HostAccountSwitcherProps['avatars'], entries: readonly AccountSavedEntry[]): ReadonlyMap<string, string> {
+  const [urls, setUrls] = useState<ReadonlyMap<string, string>>(new Map())
+  const ids = entries.map(({ savedAccountId }) => savedAccountId).join('\n')
+  useEffect(() => {
+    if (!avatars || !ids) return undefined
+    let current = true
+    void settle(() => avatars.listSavedAvatars({ savedAccountIds: ids.split('\n') })).then(async (result) => {
+      if (!result.ok) return
+      const pictures = await Promise.all(result.data.map(async ({ savedAccountId, avatar }) => [savedAccountId, await buildAvatarUrl(avatar)] as const))
+      if (current) setUrls(new Map(pictures.flatMap(([id, url]) => url ? [[id, url] as const] : [])))
+    })
+    return () => {
+      current = false
+    }
+  }, [avatars, ids])
+  return urls
+}
+
+export function HostAccountSwitcher({ account, avatars, runningTaskCount, onBack, onSwitched, onSignIn, onRestartApp }: HostAccountSwitcherProps) {
+  const load = useCallback(() => account.listSavedAccounts(), [account])
+  const { data, refresh } = useLoaded(load)
+  const entries = data.status === 'ready' ? data.value : []
+  const urls = useSavedAvatars(avatars, entries)
+  const [switchingId, setSwitchingId] = useState<string>()
+  const [failure, setFailure] = useState<{ readonly message: string; readonly actionHint?: UiActionHint }>()
+  const shownFailure = failure ?? (data.status === 'failed' ? data : undefined)
+  /** 等客户点头以后再做的那一步。 */
+  const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly proceed: () => void }>()
+  const { run } = useSettingsAction()
+
+  // 去登录页登别的账号，登成了一样会停掉正在答的，所以走之前也问。
+  function askFirst(proceed: () => void): void {
+    if (runningTaskCount > 0) setWaiting({ runningTaskCount, proceed })
+    else proceed()
+  }
+
+  useEffect(() => account.subscribe((event) => { if (event.type === 'saved-accounts-changed') refresh() }), [account, refresh])
+
+  async function switchTo(entry: AccountSavedEntry) {
+    if (entry.sessionExpired) return onSignIn({ kind: 'expired', username: entry.username })
+    setFailure(undefined)
+    setSwitchingId(entry.savedAccountId)
+    let expired = false
+    let actionHint: UiActionHint | undefined
+    const result = await run(async () => {
+      const outcome = await settle(() => account.switchSavedAccount({ savedAccountId: entry.savedAccountId }))
+      if (outcome.ok) return { ok: true }
+      expired = outcome.error.code === 'SAVED_ACCOUNT_EXPIRED'
+      actionHint = outcome.error.actionHint
+      return { ok: false, message: outcome.error.customerMessage }
+    })
+    if (!result) return
+    setSwitchingId(undefined)
+    if (result.ok) onSwitched(entry.displayName?.trim() || entry.username)
+    else if (expired) onSignIn({ kind: 'expired', username: entry.username })
+    else setFailure({ message: result.message, actionHint })
+  }
+
+  async function remove(savedAccountId: string) {
+    setFailure(undefined)
+    let actionHint: UiActionHint | undefined
+    const result = await run(async () => {
+      const outcome = await settle(() => account.removeSavedAccount({ savedAccountId }))
+      if (outcome.ok) return { ok: true }
+      actionHint = outcome.error.actionHint
+      return { ok: false, message: outcome.error.customerMessage }
+    })
+    if (!result) return
+    if (result.ok) refresh()
+    else setFailure({ message: result.message, actionHint })
+  }
+
+  return (
+    <AccountSwitcher
+      accounts={entries.map((entry) => toSavedAccount(entry, urls.get(entry.savedAccountId)))}
+      switchingId={switchingId}
+      failure={shownFailure?.message}
+      failureAction={shownFailure?.actionHint === 'restart-app' ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
+      asking={waiting && {
+        runningTaskCount: waiting.runningTaskCount,
+        onConfirm: () => {
+          setWaiting(undefined)
+          waiting.proceed()
+        },
+        onCancel: () => setWaiting(undefined),
+      }}
+      onBack={onBack}
+      onSwitch={(id) => {
+        const entry = entries.find(({ savedAccountId }) => savedAccountId === id)
+        if (entry) askFirst(() => void switchTo(entry))
+      }}
+      onRemove={(id) => void remove(id)}
+      onAdd={() => askFirst(() => onSignIn({ kind: 'add' }))}
+    />
+  )
+}

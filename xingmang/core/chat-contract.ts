@@ -539,6 +539,12 @@ export interface ChatApprovalFileItem {
   readonly displayName: string
   readonly sizeBytes?: number
   readonly outsideProjectFolder: boolean
+  /** 工具说是新建，但这个位置已经有文件，同意以后会盖掉它。 */
+  readonly overwritesExisting?: true
+  /** 一次请求里又删又改又挪时，每个文件各是哪一种；没有这一项就按卡片的 `kind`。 */
+  readonly change?: 'edit' | 'delete' | 'move'
+  /** `change` 是 `move` 时，挪到项目文件夹里的哪里。那里已经有文件时带 `overwritesExisting`。 */
+  readonly movedToName?: string
   /** 与 `getFileChangeDiff` 共用同一行数与字节上限的只读改动预览；是否被截短由 `previewDiffTruncated` 标出。 */
   readonly previewDiff?: string
   readonly previewDiffTruncated?: boolean
@@ -730,6 +736,12 @@ export type ChatErrorCode =
   | 'SKILL_UNSUPPORTED'
   | 'CONVERSATION_NOT_FOUND'
   | 'CONVERSATION_READ_FAILED'
+  /** 本机的对话列表打不开。原样留着，客户可以用 `resetConversationRecords` 保留旧文件、重新开始。 */
+  | 'CONVERSATION_RECORDS_UNREADABLE'
+  /** 项目文件夹被改名、移走或删掉了，或者要由客户重新选一次。 */
+  | 'PROJECT_FOLDER_NOT_FOUND'
+  /** 说不准这一条有没有发出去，可能已经扣费。不自动再发，由客户先核对对话内容。 */
+  | 'SEND_UNCONFIRMED'
   | 'FILE_CHANGE_NOT_FOUND'
   | 'FILE_CHANGE_NOT_TEXT'
   | 'FILE_CHANGE_DELETED'
@@ -762,7 +774,31 @@ export interface ChatMessageRecord {
   readonly stopReason?: ChatTurnStopReason
   /** 该轮结束前是否已产生实质进展（做过一步或出过任意字含思考）；老记录缺省时界面按 `true` 处理。 */
   readonly hasProgress?: boolean
+  /** 中止或失败之前，这一轮有没有发出过请求；为 `true` 时可能已经扣费，再发一次要先告诉客户。 */
+  readonly requestSent?: boolean
   readonly failure?: UiDomainError<ChatErrorCode>
+  /** `role === 'system'` 时的一次提问与回答，按时间排在原来的位置。 */
+  readonly question?: ChatQuestionRecord
+}
+
+export const CHAT_QUESTION_RECORD_STATES = ['answered', 'unanswered', 'expired'] as const
+
+export type ChatQuestionRecordState = (typeof CHAT_QUESTION_RECORD_STATES)[number]
+
+export interface ChatQuestionRecordItem {
+  readonly question: string
+  readonly header?: string
+  /** 选中的选项标签。 */
+  readonly selected: readonly string[]
+  readonly freeText?: string
+  /** 标了保密的题：只说明填没填，内容不保存。 */
+  readonly secretFilled?: boolean
+}
+
+export interface ChatQuestionRecord {
+  readonly requestId: string
+  readonly state: ChatQuestionRecordState
+  readonly items: readonly ChatQuestionRecordItem[]
 }
 
 export interface ChatConversationSummary {
@@ -782,9 +818,16 @@ export interface ChatConversationSummary {
   readonly fastMode: boolean | null
   readonly contextUsage: ChatContextUsage
   readonly hasPendingRequest: boolean
+  /** `hasPendingRequest` 为真时必给。 */
+  readonly pendingRequestKind?: ChatInteractiveRequest['kind']
+  /** 最近一句话，最多 80 个字、没有换行、密钥已遮住；没有就不给。 */
+  readonly lastMessagePreview?: string
+  readonly pinned?: boolean
   readonly lastStopReason?: ChatTurnStopReason | null
   /** 最近一次中止或失败的轮次在结束前是否已产生实质进展；老记录缺省时界面按 `true` 处理。 */
   readonly lastStopHasProgress?: boolean
+  /** 同 `ChatMessageRecord.requestSent`，说的是最近一次中止或失败的轮次。 */
+  readonly lastStopRequestSent?: boolean
   readonly nativeAppAccess: ChatNativeAppAccessInfo
   readonly createdAt: string
   readonly updatedAt: string
@@ -836,13 +879,35 @@ export interface ChatUpdateConversationOptionsInput {
   readonly pendingAttachmentIds?: readonly string[]
 }
 
+export const CHAT_CONVERSATION_TITLE_MAX_LENGTH = 60
+
+/** 只改星芒列表里的名字，不改工具自己的记录；客户改过以后不再被自动取的标题盖掉。 */
+export interface ChatUpdateConversationInput {
+  readonly conversationId: string
+  readonly title?: string
+  readonly pinned?: boolean
+}
+
+export interface ChatRemoveConversationResult {
+  readonly conversationId: string
+  readonly removed: true
+}
+
+export interface ChatExportConversationResult {
+  readonly canceled: boolean
+}
+
+export interface ChatResetConversationRecordsResult {
+  readonly reset: true
+}
+
 export interface ChatSendMessageInput {
   readonly conversationId: string
   /**
    * 这一条的发送编号：1 到 64 个字符，只许字母、数字和 `-`，页面用 `crypto.randomUUID()` 生成。
    * 编号跟着输入框里那份草稿走，没收到「已接受」之前再点发送还用同一个；改过正文、附件、选项，或点「重试」「继续」才换新的。
    * 同一个对话里编号相同、内容也相同时不再发，返回当时那一轮；编号相同、内容不同返回 `INVALID_INPUT`；
-   * 说不准上一次有没有送到时返回 `BACKEND_GUARD_BLOCKED`，由客户先核对对话内容，不自动再发。
+   * 说不准上一次有没有送到时返回 `SEND_UNCONFIRMED`，由客户先核对对话内容，不自动再发。
    */
   readonly clientRequestId: string
   readonly text: string
@@ -975,6 +1040,15 @@ export type ChatDomainEvent =
   | { readonly type: 'defaults-changed'; readonly sessionRevision: number; readonly defaults: ChatConversationDefaultsSnapshot }
   | { readonly type: 'conversation-created'; readonly sessionRevision: number; readonly conversation: ChatConversationSummary }
   | { readonly type: 'conversation-updated'; readonly sessionRevision: number; readonly conversation: ChatConversationSummary }
+  /** 问过什么、怎么答的已经记下，`message.question` 必有。 */
+  | {
+      readonly type: 'question-recorded'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly message: ChatMessageRecord
+    }
+  | { readonly type: 'conversation-removed'; readonly sessionRevision: number; readonly conversationId: string }
   | {
       readonly type: 'turn-started'
       readonly sessionRevision: number
@@ -1041,6 +1115,7 @@ export type ChatDomainEvent =
       readonly reason?: ChatTurnStopReason
       readonly fileChanges?: ChatTurnFileChanges
       readonly hasProgress: boolean
+      readonly requestSent?: boolean
     }
   | {
       readonly type: 'turn-failed'
@@ -1051,6 +1126,7 @@ export type ChatDomainEvent =
       readonly stopReason?: ChatTurnStopReason
       readonly fileChanges?: ChatTurnFileChanges
       readonly hasProgress: boolean
+      readonly requestSent?: boolean
     }
   | {
       readonly type: 'voice-input-state-changed'
@@ -1103,6 +1179,13 @@ export interface ChatDomainService {
   updateConversationOptions(
     input: ChatUpdateConversationOptionsInput,
   ): Promise<UiResult<ChatProviderOptionsSnapshot, ChatErrorCode>>
+  updateConversation(input: ChatUpdateConversationInput): Promise<UiResult<ChatConversationSummary, ChatErrorCode>>
+  /** 只从星芒的列表里移除，工具自己的记录不动；正在回答的不能移除。 */
+  removeConversation(input: { readonly conversationId: string }): Promise<UiResult<ChatRemoveConversationResult, ChatErrorCode>>
+  /** 主进程弹保存框，存成 Markdown：只有问和答、每个步骤一行，没有思考过程、命令输出和完整路径。 */
+  exportConversation(input: { readonly conversationId: string }): Promise<UiResult<ChatExportConversationResult, ChatErrorCode>>
+  /** 只在返回过 `CONVERSATION_RECORDS_UNREADABLE` 时可用：旧文件改名留在原处，从空列表重新开始。 */
+  resetConversationRecords(): Promise<UiResult<ChatResetConversationRecordsResult, ChatErrorCode>>
   sendMessage(input: ChatSendMessageInput): Promise<UiResult<ChatSendMessageResult, ChatErrorCode>>
   stopTurn(input: { readonly conversationId: string; readonly turnId?: string }): Promise<UiResult<ChatStopTurnResult, ChatErrorCode>>
   respondInteractiveRequest(

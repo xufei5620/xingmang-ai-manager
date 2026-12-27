@@ -1,0 +1,241 @@
+import type { ComponentProps, ReactNode } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { idleAssistant, sampleAssistant, sampleAssets, sampleBoards, sampleEditable, sampleImageProviders, sampleKit, samplePrompts, sampleSelections, sampleTurns, sampleVersions, sampleVideoProviders } from '../../fixtures/canvas'
+import { CanvasBoard, type CanvasBoardProps } from './board/CanvasBoard'
+import { startHistory } from './board/board-history'
+import type { BoardNode } from './board/board-model'
+import { CreationAssistant } from './board/CreationAssistant'
+import { CanvasColumn } from './CanvasColumn'
+import { EditImagePage, type EditImagePageProps } from './EditImagePage'
+import { ImageGenerationPage } from './GenerationPages'
+import { AllBoardsPage, AssetsPage, PromptLibraryPage } from './LibraryPages'
+import { ProductKitPage } from './ProductKitPage'
+import type { CanvasFeatures, GenerationOptions, GenerationOutput } from './types'
+import { UnresolvedDialog } from './UnresolvedDialog'
+import { UpscalePage } from './UpscalePage'
+
+const nothing = vi.fn()
+const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true }
+const options: GenerationOptions = { image: sampleImageProviders, video: sampleVideoProviders, selections: sampleSelections, onSelectionChange: nothing, onRecharge: nothing, onChooseFolder: nothing }
+const picture: BoardNode = { id: 'a', kind: 'image', title: '海报', x: 0, y: 0, width: 240, height: 180, assetId: 'asset-a', previewUrl: 'a.webp' }
+
+function draw(element: ReactNode): string {
+  return renderToStaticMarkup(element)
+}
+/** 那个字样的按钮能不能点。 */
+function button(html: string, label: string): string {
+  return html.match(new RegExp(`<button[^>]*>(?:(?!</button>).)*${label}</button>`))?.[0] ?? ''
+}
+function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<BoardNode> = [picture]): string {
+  const props: CanvasBoardProps = {
+    platform: 'windows', clipboard: { current: null }, name: '香水新品', features: everything, history: startHistory({ nodes, edges: [] }), onHistoryChange: nothing, prompt: '改成傍晚', onPromptChange: nothing, options, initialSelection: ['a'], assistantOpen: false,
+    assistant: { state: idleAssistant, provider: { name: 'DeepSeek', logo: 'deepseek' }, onAsk: nothing, onAdd: nothing, onGenerate: nothing },
+    onAssistantToggle: nothing, onRetrySave: nothing, onRename: nothing, onDuplicate: nothing, onSaveTemplate: nothing, onDelete: nothing, onGenerate: nothing, onRetryNode: nothing, onCheckNode: nothing, onImport: nothing,
+    onEditImage: nothing, onUpscaleImage: nothing, onExport: nothing, onNotify: nothing, ...change,
+  }
+  return draw(<CanvasBoard {...props} />)
+}
+/** 选中「海报」，再连上一段文字。 */
+function drawLinked(text: string, prompt: string): string {
+  const note: BoardNode = { id: 'note', kind: 'text', title: '画面描述', x: 0, y: 300, width: 200, height: 88, text }
+  return drawBoard({ prompt, history: startHistory({ nodes: [picture, note], edges: [{ id: 'e', from: 'note', to: 'a' }] }) })
+}
+function drawEdit(change: Partial<EditImagePageProps> = {}): string {
+  const props: EditImagePageProps = {
+    features: everything, image: sampleEditable, versions: sampleVersions, currentVersionId: 'current', backgrounds: [], options, onPickImage: nothing, onStop: nothing, onRetry: nothing, onCheck: nothing, onSubmit: nothing,
+    onCrop: nothing, onRecrop: nothing, onUndo: nothing, onOpenVersion: nothing, onAddToBoard: nothing, onDownload: nothing, onNotify: nothing, ...change,
+  }
+  return draw(<EditImagePage {...props} />)
+}
+function drawTurn(output: GenerationOutput, change: Partial<GenerationOptions> = {}): string {
+  return draw(
+    <ImageGenerationPage
+      features={everything} turns={[{ id: 'turn', prompt: '水面', detail: '', outputs: [output] }]} options={{ ...options, ...change }}
+      prompt={{ text: '', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }}
+      actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }}
+      onAddToBoard={nothing} onEdit={nothing} onUpscale={nothing} onDownload={nothing}
+    />,
+  )
+}
+
+describe('generating from words that are already on the board', () => {
+  it('needs no typing when the selected picture or text already has words, and still needs some otherwise', () => {
+    expect(button(drawLinked('橙香，傍晚的水面', ''), '生成')).not.toContain('disabled')
+    expect(button(drawLinked('  ', ''), '生成')).toContain('disabled')
+    expect(button(drawLinked('  ', '改成傍晚'), '生成')).not.toContain('disabled')
+    const note: BoardNode = { id: 'note', kind: 'text', title: '文字', x: 0, y: 0, width: 200, height: 88, text: '橙香' }
+    expect(button(drawBoard({ prompt: '', initialSelection: ['note'] }, [note]), '生成')).not.toContain('disabled')
+    expect(button(drawBoard({ prompt: '' }), '生成')).toContain('disabled')
+    expect(button(drawBoard({ prompt: '', initialSelection: [] }, [picture, note]), '生成')).toContain('disabled')
+    const standalone = drawTurn({ id: 'o', status: 'done', url: 'a.webp' })
+    expect(button(standalone.slice(standalone.indexOf('canvas-floating-prompt')), '生成')).toContain('disabled')
+  })
+})
+
+describe('canvas features switched off from outside', () => {
+  const off: CanvasFeatures = { ...everything, video: false, audio: false }
+
+  it('lists only the pages that work, and no heading without pages', () => {
+    const column = (features: CanvasFeatures) => draw(<CanvasColumn section="all" boardId={undefined} boards={sampleBoards} features={features} onOpen={nothing} onOpenBoard={nothing} />)
+    expect(column(everything)).toContain('生成视频')
+    expect(column(off)).not.toContain('视频')
+    expect(column({ ...off, image: false, kit: false, upscale: false, prompts: false, templates: false })).not.toMatch(/生成图片|商品套图|高清放大|提示词库|画布模板/)
+  })
+
+  it('shows no way into video on the board, in the assistant, or among the assets', () => {
+    expect(drawBoard()).toContain('视频')
+    expect(drawBoard({ features: off })).not.toMatch(/视频|声音/)
+    expect(drawBoard({ features: off, assistantOpen: true })).not.toContain('视频')
+    expect(draw(<AssetsPage kinds={['image']} assets={sampleAssets.filter(({ kind }) => kind === 'image')} onOpen={nothing} onUpload={nothing} onAddToBoard={nothing} onEdit={nothing} onDownload={nothing} onDelete={nothing} />)).not.toContain('素材类型')
+  })
+
+  it('keeps cropping when nothing else works', () => {
+    const bare: CanvasFeatures = { image: false, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false }
+    expect(drawEdit({ features: bare })).toContain('裁剪')
+    expect(drawEdit({ features: bare })).not.toMatch(/抠图<|局部修改|生成<\/button>/)
+    expect(drawBoard({ features: bare })).not.toMatch(/创作助手|描述你想生成的图片|局部修改|放大<\/button>/)
+  })
+})
+
+describe('canvas money wording', () => {
+  it('says what a paid button will do before it is clicked', () => {
+    expect(button(drawBoard(), '生成')).toContain('title="生成 4 张图片，按用量扣费"')
+    expect(button(drawEdit({ start: { tool: 'angle' } }), '生成')).toContain('按用量扣费')
+    expect(button(draw(<UpscalePage image={sampleEditable} recent={[]} onPickImage={nothing} onChoose={nothing} onUpscale={nothing} />), '放大并下载')).toContain('在本机处理，不扣费')
+    expect(drawEdit({ start: { tool: 'cutout' } })).toContain('在本机处理，不扣费')
+  })
+
+  it('turns every paid button off and says why when offline or out of money', () => {
+    for (const [block, reason] of [['offline', '网络已断开'], ['insufficient-balance', '余额不足'], ['folder-not-ready', '素材文件夹']] as const) {
+      const stopped = { ...options, block }
+      const kit = draw(<ProductKitPage {...sampleKit} items={[]} options={stopped} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+      const assistant = draw(<CreationAssistant state={sampleAssistant('added')} provider={{ name: 'DeepSeek', logo: 'deepseek' }} options={stopped} features={everything} onAsk={nothing} onAdd={nothing} onGenerate={nothing} onClose={nothing} />)
+      for (const [html, label] of [[drawBoard({ options: stopped }), '生成'], [drawEdit({ options: stopped, start: { tool: 'angle' } }), '生成'], [kit, '生成套图'], [assistant, '生成 3 张'], [drawTurn({ id: '1', status: 'failed', charge: 'unknown' }, { block }), '重试']] as const) {
+        expect(html).toContain(reason)
+        expect(button(html, label)).toContain('disabled=""')
+      }
+    }
+  })
+
+  it('cannot be submitted without a model that does the job', () => {
+    expect(button(drawBoard({ options: { ...options, image: [] } }), '生成')).toContain('disabled=""')
+    expect(drawBoard({ options: { ...options, image: [] } })).toContain('暂无可用模型')
+  })
+
+  it('never says nothing was charged unless that is known', () => {
+    expect(drawTurn({ id: '1', status: 'failed', charge: 'not-charged' })).toContain('未扣费')
+    for (const html of [drawTurn({ id: '1', status: 'failed', charge: 'unknown' }), drawTurn({ id: '1', status: 'unconfirmed' }), drawBoard({}, [{ ...picture, state: 'failed' }]), drawBoard({}, [{ ...picture, state: 'unconfirmed' }])]) {
+      expect(html).toContain('可能已扣费')
+      expect(html).not.toContain('未扣费')
+    }
+    expect(drawTurn({ id: '1', status: 'unsaved' })).toMatch(/已经生成并扣费.*重新保存/)
+    expect(drawTurn({ id: '1', status: 'failed', charge: 'not-charged', message: '图片太大' })).toContain('图片太大（未扣费）')
+  })
+
+  it('asks only to look the result up when it is unclear, never to generate again', () => {
+    const html = drawEdit({ start: { tool: 'angle' }, outputs: [{ id: '1', status: 'unconfirmed' }, { id: '2', status: 'running' }] })
+    expect(html).toContain('查询结果')
+    expect(html).not.toContain('重试')
+    expect(html).toContain('正在生成，还有 1 张')
+    expect(button(html, '生成')).toContain('disabled=""')
+  })
+})
+
+describe('canvas pictures shown as they are', () => {
+  const upscale = (change: Partial<ComponentProps<typeof UpscalePage>> = {}) => draw(<UpscalePage image={{ id: 'room', url: 'room.webp', width: 700, height: 467 }} recent={[]} onPickImage={nothing} onChoose={nothing} onUpscale={nothing} {...change} />)
+
+  it('compares nothing before the picture is enlarged, then uses the size that was really made', () => {
+    const before = upscale()
+    expect(before).toContain('原图，700 × 467')
+    expect(before).toContain('放大后会变成 2800 × 1868')
+    expect(before).not.toMatch(/放大前|拖动对比/)
+    expect(before.match(/<img/g)).toHaveLength(1)
+    const after = upscale({ enlarged: { url: 'large.webp', width: 1400, height: 934 } })
+    expect(after).toContain('放大前，700 × 467')
+    expect(after).toContain('放大后，1400 × 934')
+    // 倍数还停在 4 倍，那是下一次的事，不改眼前这张的尺寸。
+    expect(after).toContain('放大后会变成 2800 × 1868')
+    expect(upscale({ enlarged: { url: 'large.webp', width: 2800, height: 1868 } })).not.toContain('会变成')
+  })
+
+  it('shows the cropped picture without the old frame, and cannot crop twice at once', () => {
+    const crop = { x: 0, y: 0, width: 300, height: 300 }
+    expect(drawEdit({ start: { tool: 'crop', crop } })).toContain('300 × 300')
+    const cropped = drawEdit({ start: { tool: 'crop', crop }, cropped: true })
+    expect(cropped).toContain('已裁剪为 1024 × 1536')
+    expect(cropped).toContain('重新裁剪')
+    expect(cropped).not.toContain('300 × 300')
+    expect(button(drawEdit({ start: { tool: 'crop' }, cropping: true }), '正在裁剪')).toContain('disabled=""')
+  })
+
+  it('offers a way out of a refused picture that really exists on that page', () => {
+    const refused: GenerationOutput = { id: '1', status: 'rejected', charge: 'not-charged' }
+    const kit = (styleUrl: string | undefined) => draw(<ProductKitPage {...sampleKit} styleUrl={styleUrl} items={[{ id: 'main', output: refused }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+    expect(button(kit('style.webp'), '更换参考风格')).not.toBe('')
+    expect(button(kit(undefined), '更换商品图')).not.toBe('')
+    expect(kit('style.webp')).not.toContain('修改描述')
+    expect(button(drawTurn(refused), '修改描述')).not.toBe('')
+    expect(button(drawEdit({ start: { tool: 'mask' }, outputs: [refused] }), '修改描述')).not.toBe('')
+    expect(button(drawEdit({ start: { tool: 'angle' }, outputs: [refused] }), '更换图片')).not.toBe('')
+  })
+
+  it('keeps an earlier kit picture that is still unclear within reach', () => {
+    const html = draw(<ProductKitPage {...sampleKit} items={[{ id: 'main', output: { id: 'new', status: 'done', url: 'a.webp' }, earlierIds: ['old'] }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+    expect(html).toContain('之前有 1 张没拿到')
+    expect(html).toContain('可能已扣费，查询不会再扣')
+    expect(button(html, '查询结果')).not.toBe('')
+  })
+})
+
+describe('canvas saving', () => {
+  it('never claims to be saved, and says so when it is not', () => {
+    expect(drawBoard()).not.toMatch(/已保存|未能保存/)
+    expect(drawBoard({ saveProblem: 'failed' })).toContain('未能保存，点此重试')
+    expect(drawBoard({ saveProblem: 'changed-elsewhere' })).toContain('在别处改过')
+  })
+
+  it('lists boards that cannot be opened instead of hiding them', () => {
+    const html = draw(<AllBoardsPage boards={[{ id: 'x', name: '旧画布', editedLabel: '昨天', problem: 'damaged' }]} onNew={nothing} onOpen={nothing} />)
+    expect(html).toContain('旧画布')
+    expect(html).toContain('原文件还留着')
+    expect(html).toMatch(/canvas-board-card" disabled=""/)
+  })
+})
+
+describe('old canvases', () => {
+  it('offers the ones that are not imported yet and promises to leave them alone', () => {
+    const classic = { boards: [{ id: 'old', name: '春季海报', editedLabel: '11 月 3 日', nodeCount: 18 }], onImport: nothing }
+    const html = draw(<AllBoardsPage boards={[]} classic={classic} onNew={nothing} onOpen={nothing} />)
+    expect(html).toContain('春季海报')
+    expect(html).toContain('旧的不会改动')
+    expect(button(draw(<AllBoardsPage boards={[]} classic={{ ...classic, importingId: 'old' }} onNew={nothing} onOpen={nothing} />), '正在导入')).toContain('disabled=""')
+    expect(draw(<AllBoardsPage boards={[]} classic={{ ...classic, boards: [] }} onNew={nothing} onOpen={nothing} />)).not.toContain('旧版画布')
+  })
+})
+
+describe('canvas board', () => {
+  it('gives all nodes one Tab stop and names them for screen readers', () => {
+    const html = drawBoard({}, [picture, { ...picture, id: 'b', x: 300 }, { ...picture, id: 'c', x: 600 }])
+    expect(html.match(/data-node="\w+" role="group" tabindex="0"/gi)).toHaveLength(1)
+    expect(html).toContain('海报，已选中')
+  })
+
+  it('writes shortcuts the way the system does', () => {
+    expect(drawBoard()).toContain('title="撤销 Ctrl Z"')
+    expect(drawBoard({ platform: 'linux' })).toContain('title="撤销 Ctrl Z"')
+    expect(drawBoard({ platform: 'macos' })).toContain('title="撤销 ⌘Z"')
+    expect(drawBoard({ platform: 'macos' })).not.toContain('Ctrl')
+  })
+
+  it('hides the prompt when a video, a sound or a group is selected', () => {
+    for (const kind of ['video', 'audio', 'group'] as const) expect(drawBoard({}, [{ ...picture, kind }])).not.toContain('描述你想生成')
+    expect(drawBoard({}, [{ ...picture, kind: 'text' }])).toContain('描述你想生成的图片')
+  })
+
+  it('lets prompts be kept', () => {
+    const html = draw(<PromptLibraryPage prompts={samplePrompts.map((prompt, index) => ({ ...prompt, favorite: index === 0 }))} onUse={nothing} onCopy={nothing} onFavorite={nothing} />)
+    expect(html.match(/aria-label="取消收藏"/g)).toHaveLength(1)
+    expect(sampleTurns().length).toBeGreaterThan(0)
+  })
+})

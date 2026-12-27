@@ -10,6 +10,7 @@ import {
   captureDarwinGrokAgentLink,
   captureDarwinGrokCanonicalLink,
   ensureDarwinGrokAgentLink,
+  GrokLinkRollbackError,
   inspectDarwinGrokVerifiedSelection,
   listDarwinGrokHistoricalQuarantineFiles,
   listDarwinGrokOrphanedDownloads,
@@ -112,6 +113,197 @@ afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true })
   }
+})
+
+describe('Grok postinstall link ownership', () => {
+  // Windows 也要跑撤权测试，不要求创建符号链接的权限。只把临时目录里的链接目标
+  // 存成文本，文件身份、移动和删除仍然走真实文件系统。Unix 直接用链接。
+  function transactionFixture() {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-grok-transaction-')))
+    temporaryDirectories.push(home)
+    const bin = path.join(home, '.grok', 'bin')
+    fs.mkdirSync(bin, { recursive: true })
+    const grok = path.join(bin, 'grok')
+    const agent = path.join(bin, 'agent')
+    for (const version of ['1.2.2', '1.2.3']) fs.writeFileSync(path.join(bin, `grok-${version}`), 'fixture', { mode: 0o700 })
+    if (process.platform === 'win32') {
+      const statSync = fs.statSync
+      vi.spyOn(fs, 'statSync').mockImplementation((file, options) => {
+        const stats = statSync(file, options)
+        if (stats && path.dirname(String(file)) === bin && typeof stats.mode === 'bigint') stats.mode |= 0o111n
+        return stats
+      })
+      const lstatSync = fs.lstatSync
+      vi.spyOn(fs, 'lstatSync').mockImplementation((file, options) => {
+        const stats = lstatSync(file, options as never)
+        if (stats && (file === grok || file === agent)) stats.isSymbolicLink = () => true
+        return stats as never
+      })
+      const lstat = fs.promises.lstat
+      vi.spyOn(fs.promises, 'lstat').mockImplementation(async (file, options) => {
+        const stats = await lstat(file, options)
+        if (file === grok || file === agent) stats.isSymbolicLink = () => true
+        return stats
+      })
+      vi.spyOn(fs, 'readlinkSync').mockImplementation((file) => fs.readFileSync(file, 'utf8') as never)
+      vi.spyOn(fs.promises, 'readlink').mockImplementation(async (file) => fs.readlinkSync(file) as never)
+      vi.spyOn(fs.promises, 'symlink').mockImplementation(async (target, file) => {
+        fs.writeFileSync(file, String(target), { flag: 'wx' })
+      })
+    }
+    return { home, grok, agent }
+  }
+
+  it('leaves both links created while awaiting a denied launch check untouched', async () => {
+    const { home, grok, agent } = transactionFixture()
+    const refusal = new Error('permission revoked')
+    const verify = vi.fn()
+    await expect(runDarwinGrokPostInstallTransaction({
+      homeDirectory: home,
+      expectedVersion: '1.2.3',
+      lifecycle: async () => {
+        await fs.promises.symlink('grok-1.2.3', grok)
+        await fs.promises.symlink('my-agent', agent)
+        throw refusal
+      },
+      verify,
+    })).rejects.toBe(refusal)
+    expect(verify).not.toHaveBeenCalled()
+    expect(fs.readlinkSync(grok)).toBe('grok-1.2.3')
+    expect(fs.readlinkSync(agent)).toBe('my-agent')
+  })
+
+  it('stops before launch if another writer left a dangling link during authorization', async () => {
+    const { home, grok } = transactionFixture()
+    const launched = vi.fn()
+    await expect(runDarwinGrokPostInstallTransaction({
+      homeDirectory: home,
+      expectedVersion: '1.2.3',
+      lifecycle: async beforeLaunch => {
+        await fs.promises.symlink('grok-1.2.1', grok)
+        beforeLaunch()
+        launched()
+      },
+      verify: vi.fn(),
+    })).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(launched).not.toHaveBeenCalled()
+    expect(fs.readlinkSync(grok)).toBe('grok-1.2.1')
+  })
+
+  it('reverses a failed npm switch to the links present at launch, even when authorization took time', async () => {
+    const { home, grok, agent } = transactionFixture()
+    const failure = new Error('npm failed after switching links')
+    await expect(runDarwinGrokPostInstallTransaction({
+      homeDirectory: home,
+      expectedVersion: '1.2.3',
+      lifecycle: async beforeLaunch => {
+        await fs.promises.symlink('grok-1.2.2', grok)
+        await fs.promises.symlink('grok-1.2.2', agent)
+        beforeLaunch()
+        for (const link of [grok, agent]) {
+          await fs.promises.unlink(link)
+          await fs.promises.symlink('grok-1.2.3', link)
+        }
+        throw failure
+      },
+      verify: vi.fn(),
+    })).rejects.toBe(failure)
+    expect(fs.readlinkSync(grok)).toBe('grok-1.2.2')
+    expect(fs.readlinkSync(agent)).toBe('grok-1.2.2')
+  })
+
+  it.each(['my-grok', 'grok-1.2.2'])('refuses to claim an unrelated npm result %s', async target => {
+    const { home, grok, agent } = transactionFixture()
+    await expect(runDarwinGrokPostInstallTransaction({
+      homeDirectory: home,
+      expectedVersion: '1.2.3',
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
+        await fs.promises.symlink(target, grok)
+        await fs.promises.symlink('my-agent', agent)
+        throw new Error('npm failed')
+      },
+      verify: vi.fn(),
+    })).rejects.toBeInstanceOf(GrokLinkRollbackError)
+    expect(fs.readlinkSync(grok)).toBe(target)
+    expect(fs.readlinkSync(agent)).toBe('my-agent')
+  })
+
+  it('keeps a canonical link swapped while staging its rollback', async () => {
+    const { home, grok } = transactionFixture()
+    await fs.promises.symlink('grok-1.2.2', grok)
+    const snapshot = captureDarwinGrokCanonicalLink(home)
+    await fs.promises.unlink(grok)
+    await fs.promises.symlink('grok-1.2.3', grok)
+    const installed = fs.lstatSync(grok, { bigint: true })
+    const rollback = restoreDarwinGrokCanonicalLink(snapshot, installed)
+    // The temporary symlink write is pending. Install an unrelated regular file before the rename.
+    fs.unlinkSync(grok)
+    fs.writeFileSync(grok, 'mine')
+    await expect(rollback).rejects.toThrow('命令链接已发生变化')
+    expect(fs.readFileSync(grok, 'utf8')).toBe('mine')
+    expect(fs.readdirSync(path.dirname(grok)).filter(name => name.startsWith('.'))).toEqual([])
+  })
+
+  it.each(['grok', 'agent'] as const)('keeps a same-target replacement of %s during verification and restores the other link', async replaced => {
+    const links = transactionFixture()
+    await expect(runDarwinGrokPostInstallTransaction({
+      homeDirectory: links.home,
+      expectedVersion: '1.2.3',
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
+        await fs.promises.symlink('grok-1.2.3', links.grok)
+      },
+      verify: async onAgentLinkWritten => {
+        const canonical = resolveDarwinGrokCanonicalSelection(links.home)
+        await ensureDarwinGrokAgentLink(links.home, canonical, onAgentLinkWritten)
+        const replacement = path.join(links.home, 'replacement')
+        await fs.promises.symlink('grok-1.2.3', replacement)
+        await fs.promises.rename(replacement, links[replaced])
+        throw new Error('verification failed')
+      },
+    })).rejects.toBeInstanceOf(GrokLinkRollbackError)
+    expect(fs.readlinkSync(links[replaced])).toBe('grok-1.2.3')
+    expect(fs.lstatSync(replaced === 'agent' ? links.grok : links.agent, { throwIfNoEntry: false })).toBeUndefined()
+  })
+
+  it.each(['grok-1.2.2', 'grok-1.2.3'])('keeps an agent link to %s another writer created before ensure', async target => {
+    const { home, grok, agent } = transactionFixture()
+    const failure = new Error('verification failed')
+    await expect(runDarwinGrokPostInstallTransaction({
+      homeDirectory: home,
+      expectedVersion: '1.2.3',
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
+        await fs.promises.symlink('grok-1.2.3', grok)
+      },
+      verify: async onAgentLinkWritten => {
+        await fs.promises.symlink(target, agent)
+        await ensureDarwinGrokAgentLink(home, resolveDarwinGrokCanonicalSelection(home), onAgentLinkWritten)
+        throw failure
+      },
+    })).rejects.toBe(failure)
+    expect(fs.lstatSync(grok, { throwIfNoEntry: false })).toBeUndefined()
+    expect(fs.readlinkSync(agent)).toBe(target)
+  })
+
+  it.each(['create', 'retarget'])('stops an agent %s when authorization is revoked before the write', async operation => {
+    const { home, grok, agent } = transactionFixture()
+    await fs.promises.symlink('grok-1.2.3', grok)
+    if (operation === 'retarget') await fs.promises.symlink('grok-1.2.2', agent)
+    const denied = new Error('revoked')
+    const wrote = vi.fn()
+    const check = () => {
+      if (operation === 'create' || fs.readdirSync(path.dirname(agent)).some(name => name.startsWith('.agent-retarget-'))) {
+        throw denied
+      }
+    }
+    await expect(ensureDarwinGrokAgentLink(home, resolveDarwinGrokCanonicalSelection(home), wrote, check)).rejects.toBe(denied)
+    expect(wrote).not.toHaveBeenCalled()
+    if (operation === 'retarget') expect(fs.readlinkSync(agent)).toBe('grok-1.2.2')
+    else expect(fs.lstatSync(agent, { throwIfNoEntry: false })).toBeUndefined()
+    expect(fs.readdirSync(path.dirname(agent)).filter(name => name.startsWith('.'))).toEqual([])
+  })
 })
 
 describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', () => {
@@ -443,7 +635,7 @@ describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', 
     fs.unlinkSync(fixture.canonicalLink)
     fs.symlinkSync(path.join('..', 'downloads', path.basename(updated)), fixture.canonicalLink)
 
-    await restoreDarwinGrokCanonicalLink(snapshot)
+    await restoreDarwinGrokCanonicalLink(snapshot, fs.lstatSync(fixture.canonicalLink, { bigint: true }))
 
     expect(fs.readlinkSync(fixture.canonicalLink)).toBe('../downloads/grok-0.2.111-macos-aarch64')
   })
@@ -454,7 +646,7 @@ describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', 
     const snapshot = captureDarwinGrokCanonicalLink(fixture.home)
     fs.symlinkSync(path.join('..', 'downloads', path.basename(fixture.binary)), fixture.canonicalLink)
 
-    await restoreDarwinGrokCanonicalLink(snapshot)
+    await restoreDarwinGrokCanonicalLink(snapshot, fs.lstatSync(fixture.canonicalLink, { bigint: true }))
 
     expect(fs.existsSync(fixture.canonicalLink)).toBe(false)
     expect(fs.existsSync(fixture.binary)).toBe(true)
@@ -466,7 +658,7 @@ describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', 
     fs.unlinkSync(fixture.canonicalLink)
     fs.writeFileSync(fixture.canonicalLink, 'unrelated file')
 
-    await expect(restoreDarwinGrokCanonicalLink(snapshot)).rejects.toThrow('non-symlink')
+    await expect(restoreDarwinGrokCanonicalLink(snapshot, null)).rejects.toThrow('non-symlink')
   })
 
   it('restores the prior selection when final service verification fails after lifecycle work', async () => {
@@ -476,7 +668,9 @@ describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', 
 
     await expect(runDarwinGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => {
+      expectedVersion: '0.2.118',
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
         fs.unlinkSync(fixture.canonicalLink)
         fs.symlinkSync(path.join('..', 'downloads', path.basename(updated)), fixture.canonicalLink)
       },
@@ -492,7 +686,9 @@ describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', 
 
     await expect(runDarwinGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => {
+      expectedVersion: '0.2.118',
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
         fs.symlinkSync(path.join('..', 'downloads', path.basename(fixture.binary)), fixture.canonicalLink)
       },
       verify: async () => { throw new Error('service inspection rejected canonical selection') },
@@ -516,10 +712,11 @@ describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', 
 
     await expect(runDarwinGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => undefined,
-      verify: async () => {
+      expectedVersion: '0.2.118',
+      lifecycle: async beforeLaunch => beforeLaunch(),
+      verify: async onAgentLinkWritten => {
         const canonical = resolveDarwinGrokCanonicalSelection(fixture.home)
-        await ensureDarwinGrokAgentLink(fixture.home, canonical)
+        await ensureDarwinGrokAgentLink(fixture.home, canonical, onAgentLinkWritten)
         throw new Error('service inspection rejected canonical selection')
       },
     })).rejects.toThrow('service inspection')
@@ -537,7 +734,8 @@ describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', 
 
     await expect(runDarwinGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => undefined,
+      expectedVersion: '0.2.118',
+      lifecycle: async beforeLaunch => beforeLaunch(),
       verify: async () => { throw new Error('service inspection rejected canonical selection') },
     })).rejects.toThrow('service inspection')
 
@@ -555,14 +753,16 @@ describe.runIf(process.platform === 'darwin')('macOS Grok canonical selection', 
 
     await expect(runDarwinGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => {
+      expectedVersion: '0.2.118',
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
         fs.writeFileSync(updatedBinary, 'updated binary', { mode: 0o700 })
         fs.unlinkSync(fixture.canonicalLink)
         fs.symlinkSync(updatedTarget, fixture.canonicalLink)
       },
-      verify: async () => {
+      verify: async onAgentLinkWritten => {
         const canonical = resolveDarwinGrokCanonicalSelection(fixture.home)
-        await ensureDarwinGrokAgentLink(fixture.home, canonical)
+        await ensureDarwinGrokAgentLink(fixture.home, canonical, onAgentLinkWritten)
         expect(fs.readlinkSync(agentLink)).toBe(updatedTarget)
         throw new Error('service inspection rejected canonical selection')
       },
@@ -725,7 +925,9 @@ describe.runIf(process.platform === 'darwin')('macOS Grok from the unversioned x
     expect(() => assertDarwinGrokCanonicalLinkReplaceable(fixture.home)).not.toThrow()
     await expect(runDarwinGrokPostInstallTransaction({
       homeDirectory: fixture.home,
-      lifecycle: async () => {
+      expectedVersion: '1.0.77',
+      lifecycle: async beforeLaunch => {
+        beforeLaunch()
         fs.unlinkSync(fixture.canonicalLink)
         fs.symlinkSync(path.basename(npmBinary), fixture.canonicalLink)
       },
@@ -926,8 +1128,9 @@ describe.runIf(process.platform === 'darwin')('Darwin Grok agent link rollback',
     fs.unlinkSync(agentLink)
     fs.symlinkSync(path.join('..', 'downloads', path.basename(fixture.binary)), agentLink)
 
-    await restoreDarwinGrokAgentLink(snapshot)
-    await restoreDarwinGrokAgentLink(snapshot)
+    const installed = fs.lstatSync(agentLink, { bigint: true })
+    await restoreDarwinGrokAgentLink(snapshot, installed)
+    await restoreDarwinGrokAgentLink(snapshot, installed)
 
     expect(fs.readlinkSync(agentLink)).toBe(previousTarget)
     expect(fs.readdirSync(fixture.bin).filter((name) => name.startsWith('.'))).toEqual([])
@@ -939,7 +1142,7 @@ describe.runIf(process.platform === 'darwin')('Darwin Grok agent link rollback',
     fs.writeFileSync(agentLink, 'not a symlink')
     const snapshot = captureDarwinGrokAgentLink(fixture.home)
 
-    await restoreDarwinGrokAgentLink(snapshot)
+    await restoreDarwinGrokAgentLink(snapshot, null)
 
     expect(fs.readFileSync(agentLink, 'utf8')).toBe('not a symlink')
   })
@@ -950,7 +1153,7 @@ describe.runIf(process.platform === 'darwin')('Darwin Grok agent link rollback',
     const agentLink = path.join(fixture.bin, 'agent')
     fs.symlinkSync(fixture.canonicalLink, agentLink)
 
-    await restoreDarwinGrokAgentLink(snapshot)
+    await restoreDarwinGrokAgentLink(snapshot, fs.lstatSync(agentLink, { bigint: true }))
 
     expect(fs.existsSync(agentLink)).toBe(false)
   })
@@ -959,7 +1162,7 @@ describe.runIf(process.platform === 'darwin')('Darwin Grok agent link rollback',
     const fixture = createFixture()
     const snapshot = captureDarwinGrokAgentLink(fixture.home)
 
-    await expect(restoreDarwinGrokAgentLink(snapshot)).resolves.toBeUndefined()
+    await expect(restoreDarwinGrokAgentLink(snapshot, null)).resolves.toBeUndefined()
 
     expect(fs.existsSync(path.join(fixture.bin, 'agent'))).toBe(false)
   })
@@ -970,7 +1173,7 @@ describe.runIf(process.platform === 'darwin')('Darwin Grok agent link rollback',
     fs.symlinkSync(fixture.canonicalLink, agentLink)
     const snapshot = captureDarwinGrokAgentLink(fixture.home)
 
-    await restoreDarwinGrokAgentLink(snapshot)
+    await restoreDarwinGrokAgentLink(snapshot, null)
 
     expect(fs.readlinkSync(agentLink)).toBe(fixture.canonicalLink)
   })
@@ -981,7 +1184,7 @@ describe.runIf(process.platform === 'darwin')('Darwin Grok agent link rollback',
     const agentLink = path.join(fixture.bin, 'agent')
     fs.writeFileSync(agentLink, 'not a symlink')
 
-    await restoreDarwinGrokAgentLink(snapshot)
+    await restoreDarwinGrokAgentLink(snapshot, null)
 
     expect(fs.lstatSync(agentLink).isSymbolicLink()).toBe(false)
     expect(fs.readFileSync(agentLink, 'utf8')).toBe('not a symlink')

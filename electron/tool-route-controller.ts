@@ -10,7 +10,7 @@
  *   直接回洛杉矶）。目标这一轮没探测通过不切；全都不通不改配置，只出提示。
  * - 两次切换至少隔 5 分钟，开机那一次除外。
  * - 全新安装（这台电脑上工具线路、应用线路都还没有结论）：洛杉矶只是没查过的默认值。第一次没通就去查 CF，
- *   CF 通了马上切，不等三轮；CF 也不通照原来的节奏接着查。查出结论以前不落盘（#963）。
+ *   CF 通了马上切，不等三轮；CF 也不通照原来的节奏接着查。存提示时间也不能把没查通的默认值当成结论（#963）。
  * - 回升带退避：7 天内从这条线路因故障降下来的次数决定冷却期（0 / 1 / 6 / 24 小时，墙钟，落盘），
  *   冷却期满每 2 分钟查一次，连续 6 次通才切回。7 天内没失败过的，开机 30 秒内 3 次全通就切回。
  *   退出时不做回升。
@@ -97,6 +97,8 @@ export type ToolRouteOutageReason = 'reset' | 'certificate' | 'dns' | 'unreachab
 
 export interface ToolRouteStoredState {
   line: RelayEndpointId
+  /** 首次开机两条都不通时，限频提示需要落盘，这条线路仍未定。旧文件没有此项。 */
+  unconcluded?: true
   /** 每条线路 7 天内因故障降下来的时刻（毫秒），旧的在前。 */
   failures: Partial<Record<RelayEndpointId, number[]>>
   lastChange?: ToolRouteChange
@@ -106,6 +108,8 @@ export interface ToolRouteStoredState {
 
 export interface ToolRouteSnapshot {
   line: RelayEndpointId
+  /** 未查过的默认值、服务端正在切换、所有候选都不通时，不能据此迁移工具配置。 */
+  settled: boolean
   /** 只有「自动」会探测、会换线。 */
   automatic: boolean
   /** 服务端说当前线路正在处理整体故障，这边先不改配置（首页安静显示一行）。 */
@@ -178,8 +182,8 @@ export interface ToolRouteController {
    * 不看两次切换的间隔。CF 本来就排在洛杉矶后面，换过去以后没有「CF 好了切回去」这回事；洛杉矶自己连不上
    * 照旧按原来的规矩退回 CF。
    */
-  holdDirect(trigger: string): Promise<ToolRouteHoldResult>
-  /** 线路、服务端切换状态、三线全挂状态变了就叫一声。 */
+  holdDirect(trigger: string, isCurrent?: () => boolean): Promise<ToolRouteHoldResult>
+  /** 第一次定下线路（包括与默认值相同）、换线路、服务端切换状态、三线全挂状态变了就叫一声。 */
   subscribe(listener: (snapshot: ToolRouteSnapshot) => void): () => void
   dispose(): void
 }
@@ -287,7 +291,7 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
     if (saved) {
       const restored: ToolRouteStoredState = { line: saved.line, failures: { ...saved.failures }, notices: { ...saved.notices } }
       if (saved.lastChange) restored.lastChange = { ...saved.lastChange }
-      return { state: restored, firstRun: false, unconcluded: false }
+      return { state: restored, firstRun: false, unconcluded: saved.unconcluded === true }
     }
     let legacy: RelayRouteConclusions | null = null
     try { legacy = dependencies.readLegacyConclusions?.() ?? null } catch { legacy = null }
@@ -304,6 +308,7 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
   function snapshot(): ToolRouteSnapshot {
     return {
       line: current,
+      settled: !unconcluded && incidentSince === null && outage === null,
       automatic,
       serverSwitching: incidentSince !== null,
       outage: outage ? { ...outage } : null,
@@ -326,6 +331,7 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
     }
     state = { ...state, line: current, failures }
     const copy: ToolRouteStoredState = JSON.parse(JSON.stringify(state)) as ToolRouteStoredState
+    if (unconcluded) copy.unconcluded = true
     // 一个写完再写下一个。存不下最多下次开机从上次那条重新查，不影响这次。
     writing = writing.then(() => dependencies.writeState(copy)).catch((error: unknown) => {
       log('warn', 'relay.route.persist-failed', '工具线路状态没有存下来，下次开机会再查一次', {
@@ -488,6 +494,16 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
     return label
   }
 
+  // 第一次查通的可能正是开机时暂用的那条。即使地址没变，也要让等结论的跟线任务醒来。
+  function confirmCurrent(clearStatus: boolean): void {
+    const first = unconcluded
+    if (unconcluded) {
+      unconcluded = false
+      persist()
+    }
+    if ((clearStatus && clearTransient()) || first) emit()
+  }
+
   async function checkCurrent(): Promise<void> {
     const active = round
     if (!active || roundBusy) return
@@ -500,11 +516,7 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
       // 通了，或者慢但有进展（不算失败）：这一轮结束。
       roundBusy = false
       round = null
-      if (unconcluded) {
-        unconcluded = false
-        persist()
-      }
-      if (result.ok && clearTransient()) emit()
+      confirmCurrent(result.ok)
       watch()
       return
     }
@@ -577,8 +589,7 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
     if (again.ok || !toolPathFailureCounted(again)) {
       roundBusy = false
       round = null
-      clearTransient()
-      emit()
+      confirmCurrent(true)
       watch()
       return
     }
@@ -727,11 +738,12 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
       reportedAt = at
       beginRound(triggerPattern.test(trigger) ? trigger : 'request')
     },
-    async holdDirect(trigger) {
-      if (!automatic || disposed) return 'fixed'
+    async holdDirect(trigger, isCurrent) {
+      if (!automatic || disposed || isCurrent?.() === false) return 'fixed'
       if (current === 'direct') return 'already'
       const result = await probe('direct')
-      if (disposed) return 'fixed'
+      // 旧账号发起的探测迟到时，不能替新账号换线并唤起配置改写。
+      if (disposed || isCurrent?.() === false) return 'fixed'
       // 查的这一会儿已经换过去了（定时那一轮回升）。
       if (snapshot().line === 'direct') return 'already'
       if (!result.ok) return 'unreachable'
@@ -798,7 +810,10 @@ export function parseToolRouteState(text: string): ToolRouteStoredState | null {
     }
   }
   const lastChange = parseChange(value.lastChange)
-  return { line: value.line, failures, ...(lastChange ? { lastChange } : {}), notices }
+  return {
+    line: value.line, ...(value.unconcluded === true ? { unconcluded: true } : {}),
+    failures, ...(lastChange ? { lastChange } : {}), notices,
+  }
 }
 
 /** 存工具线路状态（tool-route-state.json）。读坏了一律当没有：最多开机从上次应用线路的结论重新开始。 */

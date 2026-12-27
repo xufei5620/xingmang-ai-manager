@@ -16,6 +16,7 @@ const uiBridgeInvokeChannels = {
   accountGetSession: 'xingmang-ui:account.getSession',
   accountLogin: 'xingmang-ui:account.login',
   accountSubmitTwoFactorCode: 'xingmang-ui:account.submitTwoFactorCode',
+  accountCancelTwoFactorLogin: 'xingmang-ui:account.cancelTwoFactorLogin',
   accountReauthenticate: 'xingmang-ui:account.reauthenticate',
   accountGetRememberedLogin: 'xingmang-ui:account.getRememberedLogin',
   accountClearRememberedLogin: 'xingmang-ui:account.clearRememberedLogin',
@@ -23,6 +24,7 @@ const uiBridgeInvokeChannels = {
   accountRegister: 'xingmang-ui:account.register',
   accountSendPasswordResetCode: 'xingmang-ui:account.sendPasswordResetCode',
   accountResetPassword: 'xingmang-ui:account.resetPassword',
+  accountCopyResetTemporaryPassword: 'xingmang-ui:account.copyResetTemporaryPassword',
   accountListSavedAccounts: 'xingmang-ui:account.listSavedAccounts',
   accountSwitchSavedAccount: 'xingmang-ui:account.switchSavedAccount',
   accountRemoveSavedAccount: 'xingmang-ui:account.removeSavedAccount',
@@ -67,6 +69,10 @@ const uiBridgeInvokeChannels = {
   chatUpdateConversationOptions: 'xingmang-ui:chat.updateConversationOptions',
   chatSendMessage: 'xingmang-ui:chat.sendMessage',
   chatStopTurn: 'xingmang-ui:chat.stopTurn',
+  chatUpdateConversation: 'xingmang-ui:chat.updateConversation',
+  chatRemoveConversation: 'xingmang-ui:chat.removeConversation',
+  chatExportConversation: 'xingmang-ui:chat.exportConversation',
+  chatResetConversationRecords: 'xingmang-ui:chat.resetConversationRecords',
   chatRespondInteractiveRequest: 'xingmang-ui:chat.respondInteractiveRequest',
   chatOpenInNativeApp: 'xingmang-ui:chat.openInNativeApp',
   chatForkConversationToCli: 'xingmang-ui:chat.forkConversationToCli',
@@ -79,6 +85,7 @@ const uiBridgeInvokeChannels = {
   chatStopVoiceInput: 'xingmang-ui:chat.stopVoiceInput',
   windowGetState: 'xingmang-ui:window.getState',
   windowMinimize: 'xingmang-ui:window.minimize',
+  windowRestartApp: 'xingmang-ui:window.restartApp',
   windowToggleMaximize: 'xingmang-ui:window.toggleMaximize',
   windowClose: 'xingmang-ui:window.close',
   windowSetThemeChoice: 'xingmang-ui:window.setThemeChoice',
@@ -103,58 +110,140 @@ const uiBridgeEventChannels = {
 // 在自己那条注释下面加一行：mail: ['getSettings', 'updateSettings'],
 const uiDomainMethods = {
   // 自动任务（automations）
+  automations: [
+    'getOverview', 'startOver', 'createTask', 'updateTask', 'setEnabled', 'removeTask', 'restoreTask', 'tryTask', 'continueRun', 'stopRun',
+    'declineRequest', 'rememberAnswer', 'forgetAnswer', 'chooseFolder', 'setLaunchAtLogin',
+  ],
 
   // 邮件（mail）
+  mail: [
+    'getState', 'connectMailbox', 'disconnectMailbox', 'updateSettings', 'setSenderBlocked', 'acceptAndStart', 'runNow', 'rerun', 'getReport', 'readMail', 'changeMail', 'draftReply', 'translateMail', 'openWebmail',
+  ],
 
   // 手机遥控（remoteControl）
+  remoteControl: [
+    'getSnapshot', 'startScan', 'submitScanCode', 'cancelScan', 'connectFeishuManually', 'openFeishuConsole', 'setEnabled',
+    'startPairing', 'cancelPairing', 'disconnect', 'reconnect', 'updatePreferences',
+  ],
 
   // 多 AI 分工（teamwork）
+  teamwork: [
+    'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
+    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume',
+  ],
 
   // AI 群聊（groupChat）
+  groupChat: [
+    'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers', 'inspectFolder', 'start', 'cancelStart',
+    'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt',
+    'undoAdoption', 'previewDeletion', 'deleteGroup',
+  ],
 
   // 机器人（bots）
+  bots: [
+    'getOverview', 'getCompanion', 'addPreset', 'describeDraft', 'updateDraft', 'chooseDraftFolder',
+    'tryDraft', 'enableDraft', 'openDraftOutput', 'printDraft', 'stopDraft', 'discardDraft',
+    'updateSettings', 'updateNewsSettings', 'chooseTidyFolder', 'runNow', 'continueRun', 'stopRun',
+    'pause', 'resume', 'remove', 'undoRemove', 'answerQuestion', 'decideNewFiles',
+    'saveMemory', 'removeMemory', 'setNewsItemReduced', 'openNewsSource', 'updateTidyPlan', 'confirmTidyPlan',
+    'continueTidyPlan', 'restoreTidyPlan', 'openOutput', 'openTidyFolder', 'printResult',
+  ],
 
   // AI 智能体（agents）
+  agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation'],
 
   // 应用中心（appCenter）
+  appCenter: [
+    'listApps', 'setMyApps', 'getAppResumeSnapshot', 'getOverviewSnapshot',
+    'notifyViewVisibility', 'setOverlayState', 'acknowledgeAlert',
+  ],
 
   // 第一次打开（firstRun）
+  firstRun: [
+    'getState', 'getDefaultToolResolution', 'retryDefaultToolInstall', 'enqueuePendingSend', 'beginEditPendingSend', 'commitEditPendingSend',
+    'retryDispatchPendingSend', 'withdrawPendingSend', 'dismissUpgradeNotice', 'openArtifact',
+  ],
 
   // 任务撤回（taskRollback）
+  taskRollback: [
+    'listTasks', 'getTaskSnapshot', 'previewRollback', 'executeRollback', 'undoRollback',
+    'listReviewCandidates', 'requestReview', 'stopReview', 'getReviews',
+  ],
 
   // 公告和通知（announcements）
+  announcements: ['getSnapshot', 'refresh', 'open', 'markAllRead', 'setPromoReminder'],
 
   // 用量（usage）
+  usage: ['getOverview', 'listRequests', 'listConversations', 'exportRecords'],
 
   // 充值付款（payments）
+  payments: ['getCurrent', 'check', 'reopen', 'acknowledge'],
 
   // 发票（invoice）
+  invoice: ['getOverview', 'listRequests', 'saveProfile', 'removeProfile', 'updateDefaults', 'submitRequest', 'withdrawRequest', 'saveDocument', 'sendDocument'],
 
   // 邀请（invites）
+  invites: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage'],
 
   // 灵感和作品（inspiration）
+  works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'closeWork'],
 
   // 插件和技能（skills）
+  skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
+  canvas: [
+    'getOverview', 'listProjects', 'createProject', 'openProject', 'saveProject', 'renameProject', 'duplicateProject',
+    'deleteProject', 'restoreProject', 'listClassicProjects', 'importClassicProject', 'listAssets', 'getAssetImage',
+    'importPictures', 'importPictureBytes', 'exportPictures', 'removeAsset', 'restoreAsset', 'getGenerationOptions',
+    'listTurns', 'generateImages', 'editImage', 'generateKit', 'stopTurn', 'checkOutput', 'cropPicture',
+    'cutoutPicture', 'upscalePicture', 'listTemplates', 'useTemplate', 'saveTemplate', 'deleteTemplate', 'listPrompts',
+    'savePrompt', 'setPromptFavorite', 'deletePrompt', 'planPictures',
+  ],
 
   // 智能编程（coding）
+  coding: [
+    'getWorkspace', 'addProject', 'removeProject', 'restoreProject', 'createConversation', 'openConversation', 'saveLayout', 'openFolder',
+    'listChanges', 'setChangeViewed', 'addTask', 'setTaskDone', 'assignTask',
+  ],
 
   // 电脑操控（desktopControl）
 
   // 语音（voice）
 
   // 设置（settings）
+  settings: ['getSettings', 'updateSettings', 'saveInstructions', 'chooseWorkFolder'],
+
+  // 关闭窗口时问一次（closeWindow）
+  closeWindow: ['confirmShown', 'answer'],
+
+  // 账号头像（avatars）
+  avatars: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars'],
+
+  // API Key（access）
+  access: ['list', 'listModelScopes', 'create', 'enable', 'remove', 'copyContent', 'copyAddress', 'test'],
+
+  // 占用空间、工具配置备份、运行日志（deviceData）
+  deviceData: ['getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs'],
 
   // 素材文件夹（storage）
   storage: [
     'getState', 'recheck', 'listPlaces', 'browseForPlace', 'chooseFolder', 'continueMove', 'cancelMove',
-    'browseForExistingFolder', 'useExistingFolder', 'openFolder',
+    'browseForExistingFolder', 'useExistingFolder', 'measureOlderCopies', 'removeOlderCopies', 'openFolder',
   ],
 
   // 软件更新（updates）
+  updates: ['getState', 'check', 'download', 'install'],
 
   // 帮助和诊断（diagnostics）
+  diagnostics: [
+    'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional',
+    'listLogs', 'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport',
+    'getServiceStatus', 'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+  ],
+
+  // 这台电脑上的提示（deviceNotices）
+  deviceNotices: ['getNotices', 'restartComputer'],
 
 } as const satisfies { readonly [TId in keyof UiDomainServices]: ReadonlyArray<UiDomainMethodName<UiDomainServices[TId]>> }
 
@@ -200,6 +289,8 @@ const api: XingmangUiApi = {
     reauthenticate: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.accountReauthenticate, input),
     getRememberedLogin: () => ipcRenderer.invoke(uiBridgeInvokeChannels.accountGetRememberedLogin),
     clearRememberedLogin: () => ipcRenderer.invoke(uiBridgeInvokeChannels.accountClearRememberedLogin),
+    copyResetTemporaryPassword: () => ipcRenderer.invoke(uiBridgeInvokeChannels.accountCopyResetTemporaryPassword),
+    cancelTwoFactorLogin: () => ipcRenderer.invoke(uiBridgeInvokeChannels.accountCancelTwoFactorLogin),
     sendRegistrationCode: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.accountSendRegistrationCode, input),
     register: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.accountRegister, input),
     sendPasswordResetCode: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.accountSendPasswordResetCode, input),
@@ -258,6 +349,10 @@ const api: XingmangUiApi = {
     updateConversationOptions: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatUpdateConversationOptions, input),
     sendMessage: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatSendMessage, input),
     stopTurn: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatStopTurn, input),
+    updateConversation: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatUpdateConversation, input),
+    removeConversation: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatRemoveConversation, input),
+    exportConversation: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatExportConversation, input),
+    resetConversationRecords: () => ipcRenderer.invoke(uiBridgeInvokeChannels.chatResetConversationRecords),
     respondInteractiveRequest: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatRespondInteractiveRequest, input),
     openInNativeApp: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatOpenInNativeApp, input),
     forkConversationToCli: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatForkConversationToCli, input),
@@ -273,6 +368,7 @@ const api: XingmangUiApi = {
   window: {
     getState: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowGetState),
     minimize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowMinimize),
+    restartApp: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowRestartApp),
     toggleMaximize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowToggleMaximize),
     close: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowClose),
     setThemeChoice: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.windowSetThemeChoice, input),

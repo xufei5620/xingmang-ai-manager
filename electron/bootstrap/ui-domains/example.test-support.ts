@@ -1,10 +1,13 @@
 import type { ExampleDomainEvent, ExampleDomainService, ExampleItem } from '../../ui-bridge/domains/example.test-support'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './types'
 
-// 示例领域在主进程这一半。真的领域照这个样子写，数据按账号分开放。
+// 示例领域在主进程这一半。真的领域照这个样子写，数据按站点和账号分开放：两个站的用户编号会撞上。
+export type ExampleOwner = Pick<UiAccountLease, 'siteId' | 'userId'>
+
 export interface ExampleStore {
-  read(userId: number): Promise<readonly ExampleItem[]>
-  add(userId: number, title: string): Promise<ExampleItem>
+  read(owner: ExampleOwner): Promise<readonly ExampleItem[]>
+  add(owner: ExampleOwner, title: string): Promise<ExampleItem>
 }
 
 export function createExampleRuntime(environment: UiDomainEnvironment, store: ExampleStore): UiDomainRuntime<ExampleDomainService> {
@@ -15,7 +18,7 @@ export function createExampleRuntime(environment: UiDomainEnvironment, store: Ex
   async function refresh(): Promise<void> {
     const account = environment.captureAccount()
     if (!account) return
-    const items = await store.read(account.lease.userId)
+    const items = await store.read(account.lease)
     // 读的时候换了账号，这一份是上一个人的，丢掉。
     if (!account.isCurrent()) return
     for (const listener of listeners) listener({ type: 'items-changed', sessionRevision: account.lease.sessionRevision, items })
@@ -29,7 +32,7 @@ export function createExampleRuntime(environment: UiDomainEnvironment, store: Ex
       held.push({ account, items })
       return
     }
-    for (const listener of listeners) listener({ type: 'items-changed', sessionRevision: account.lease.sessionRevision, items })
+    for (const listener of listeners) listener({ type: 'import-finished', sessionRevision: account.lease.sessionRevision, items })
   }
 
   async function runImport(account: UiAccountTicket, titles: readonly string[], signal: AbortSignal): Promise<void> {
@@ -37,7 +40,7 @@ export function createExampleRuntime(environment: UiDomainEnvironment, store: Ex
     for (const title of titles) {
       // 每写一条之前都问一次：叫停了、换了人，就停在这里。
       if (signal.aborted || !account.isCurrent()) break
-      added.push(await store.add(account.lease.userId, title))
+      added.push(await store.add(account.lease, title))
     }
     if (added.length > 0) publish(account, added)
   }
@@ -47,14 +50,14 @@ export function createExampleRuntime(environment: UiDomainEnvironment, store: Ex
       async listItems() {
         const account = environment.captureAccount()
         if (!account) return { ok: false, error: { code: 'READ_FAILED', customerMessage: '暂时读不到内容', retryable: true } }
-        return { ok: true, data: await store.read(account.lease.userId) }
+        return { ok: true, data: await store.read(account.lease) }
       },
       async addItem({ title }) {
         const account = environment.captureAccount()
         if (!account) return { ok: false, error: { code: 'WRITE_FAILED', customerMessage: '没有保存成功', retryable: false } }
         saving += 1
         try {
-          return { ok: true, data: await store.add(account.lease.userId, title) }
+          return { ok: true, data: await store.add(account.lease, title) }
         } finally {
           saving -= 1
         }

@@ -215,14 +215,14 @@ describe('chat session in a conversation', () => {
   })
 
   it('never sends again by itself when it cannot know whether the message was sent', async () => {
-    for (const failure of [async () => uiErr('BACKEND_GUARD_BLOCKED' as const, '请核对对话内容'), async () => uiErr('ACCOUNT_SWITCHED' as const, ''), async () => { throw new Error('gone') }]) {
+    for (const failure of [async () => uiErr('SEND_UNCONFIRMED' as const, '请核对对话内容'), async () => uiErr('ACCOUNT_SWITCHED' as const, ''), async () => { throw new Error('gone') }]) {
       const { session, sent, sendMessage, view } = await openTalk()
       sendMessage.mockImplementation(failure)
       session.setText('talk-1', '你好')
       session.send('talk-1')
       await settle()
       expect(sent).toHaveLength(1)
-      expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'blocked', code: 'BACKEND_GUARD_BLOCKED' })
+      expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'blocked', code: 'SEND_UNCONFIRMED' })
       expect(view('talk-1')?.text).toBe('')
     }
   })
@@ -231,7 +231,7 @@ describe('chat session in a conversation', () => {
     const { session, sendMessage, stored, view } = await openTalk()
     sendMessage.mockImplementation(async () => {
       stored.set('talk-1', createFakeConversation('talk-1', { messages: [createFakeMessage('m1', 'turn-1', 'user', '你好')] }))
-      return uiErr('BACKEND_GUARD_BLOCKED', '')
+      return uiErr('SEND_UNCONFIRMED', '')
     })
     session.setText('talk-1', '你好')
     session.send('talk-1')
@@ -286,10 +286,10 @@ describe('chat session in a conversation', () => {
     const { session, sendMessage, stored, view } = await openTalk()
     stored.set('talk-1', createFakeConversation('talk-1', { messages: [createFakeMessage('m1', 'turn-1', 'user', '继续')] }))
     await session.reload('talk-1')
-    sendMessage.mockResolvedValue(uiErr('BACKEND_GUARD_BLOCKED', ''))
+    sendMessage.mockResolvedValue(uiErr('SEND_UNCONFIRMED', ''))
     session.say('talk-1', '继续')
     await settle()
-    expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'blocked', code: 'BACKEND_GUARD_BLOCKED' })
+    expect(view('talk-1')?.outgoing?.status).toEqual({ kind: 'blocked', code: 'SEND_UNCONFIRMED' })
   })
 
   it('knows whether words are still waiting to be sent', async () => {
@@ -297,7 +297,7 @@ describe('chat session in a conversation', () => {
     expect(session.hasUnsentWords()).toBe(false)
     session.setText('talk-1', '你好')
     expect(session.hasUnsentWords()).toBe(true)
-    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', ''))
+    sendMessage.mockResolvedValueOnce(uiErr('SEND_UNCONFIRMED', ''))
     session.send('talk-1')
     await settle()
     expect(session.hasUnsentWords()).toBe(true)
@@ -326,11 +326,11 @@ describe('chat session in a conversation', () => {
     stored.set('talk-2', createFakeConversation('talk-2', { lastStopReason: 'insufficient-balance' }))
     session.open('talk-2')
     await settle()
-    session.noteBalance(0, '¥0.00')
-    session.noteBalance(0, '¥0.00')
+    session.noteBalance(0, '$0.00')
+    session.noteBalance(0, '$0.00')
     expect(view('talk-2')?.rechargedBalanceLabel).toBeUndefined()
-    session.noteBalance(20, '¥20.00')
-    expect(view('talk-2')?.rechargedBalanceLabel).toBe('¥20.00')
+    session.noteBalance(20, '$20.00')
+    expect(view('talk-2')?.rechargedBalanceLabel).toBe('$20.00')
     expect(view('talk-1')?.rechargedBalanceLabel).toBeUndefined()
   })
 })
@@ -377,6 +377,19 @@ describe('chat session across sign-ins', () => {
   })
 })
 
+describe('the conversation list', () => {
+  it('keeps what changed while the list was being read', async () => {
+    let finish: ((value: never) => void) | undefined
+    const { session, emit } = await open({ listConversations: () => new Promise((resolve) => { finish = resolve as never }) })
+    const old = createFakeConversation('talk-2', { title: '旧名字' })
+    emit({ type: 'conversation-created', sessionRevision: 1, conversation: createFakeConversation('talk-1', { title: '新对话' }) })
+    emit({ type: 'conversation-updated', sessionRevision: 1, conversation: { ...old, title: '新名字' } })
+    finish?.(uiOk({ items: [old], nextCursor: null, hasMore: false }) as never)
+    await settle()
+    expect(session.getState().list.items.map(({ title }) => title).sort()).toEqual(['新名字', '新对话'].sort())
+  })
+})
+
 describe('questions left open when a turn ends', () => {
   const question = { kind: 'question', requestId: 'ask-1', conversationId: 'talk-1', turnId: 'turn-1', sessionRevision: 1, questions: [{ id: 'q1', question: '用哪种格式？', options: [{ id: 'a', label: '表格' }] }], createdAt: '2026-12-26T00:00:00.000Z' } as never
   const base = { sessionRevision: 1, conversationId: 'talk-1' }
@@ -409,5 +422,247 @@ describe('questions left open when a turn ends', () => {
     emit({ ...base, type: 'turn-stopped', turnId: 'turn-1', reason: 'user-stopped', hasProgress: false })
     await vi.waitFor(() => expect(view('talk-1')?.detail?.runState).not.toBe('running'))
     expect(view('talk-1')?.questionLog).toMatchObject([{ result: { kind: 'answered' } }])
+  })
+})
+
+describe('the home page while the default tool is being prepared', () => {
+  it('follows the default tool until the customer picks one', async () => {
+    const { session } = await open({ setDefaultProvider: async () => uiOk({}) as never })
+    const others = session.getState().providers.map(({ id }) => id).filter((id) => id !== session.getState().providerId)
+    expect(others.length).toBeGreaterThan(0)
+    session.followDefaultProvider('missing')
+    expect(session.getState().providerId).not.toBe('missing')
+    session.followDefaultProvider(others[0])
+    expect(session.getState().providerId).toBe(others[0])
+    session.selectProvider('codex')
+    session.followDefaultProvider(others[0])
+    expect(session.getState().providerId).toBe('codex')
+  })
+
+  it('keeps both the returned words and what was typed meanwhile', async () => {
+    const { session } = await open()
+    session.setHomeText('做周报')
+    session.clearHome('做周报')
+    expect(session.getState().homeText).toBe('')
+    session.setHomeText('再画张图')
+    session.returnToHome('做周报', null)
+    expect(session.getState().homeText).toBe('做周报\n再画张图')
+  })
+})
+
+describe('attachments', () => {
+  const picture = { attachmentId: 'file-1', name: '截图', kind: 'image', mimeType: 'image/png', sizeBytes: 10 } as const
+  const limits = { maxCount: 5, maxSingleFileBytes: 1024, maxTotalBytes: 4096, allowedKinds: ['image'] } as const
+
+  async function openWithPicture(change: Partial<ChatDomainService> = {}) {
+    const selectAttachments = vi.fn(async () => uiOk({ canceled: false, added: [picture], limits }))
+    return { selectAttachments, ...await open({ selectAttachments, removeAttachment: async ({ attachmentId }) => uiOk({ attachmentId, removed: true as const }), ...change }) }
+  }
+
+  it('sends what was added on the home page along with the words and then lets go of it', async () => {
+    const { session, sent, selectAttachments, view } = await openWithPicture()
+    expect(session.getState().acceptsAttachments).toBe(true)
+    await session.addAttachments(null, 'paste')
+    expect(selectAttachments).toHaveBeenCalledWith({ source: 'paste', providerId: 'codex', modelId: 'codex-large', existingAttachmentIds: [] })
+    session.setHomeText('看看这张图')
+    await session.sendFromHome()
+    expect(sent[0]).toMatchObject({ text: '看看这张图', attachments: [picture] })
+    expect(session.getState().homeAttachments).toEqual([])
+    expect(view('talk-1')?.attachments).toEqual([])
+  })
+
+  it('asks for text only when the model cannot look at pictures', async () => {
+    const { session, selectAttachments } = await openWithPicture()
+    session.changeHomeSelection({ modelId: 'codex-small' })
+    await session.addAttachments(null, 'dialog')
+    expect(selectAttachments).toHaveBeenCalledWith(expect.objectContaining({ allowedKinds: ['text'] }))
+  })
+
+  it('sends the same files under the same number when an unsent message is sent again', async () => {
+    const { session, sent, sendMessage, view } = await openWithPicture()
+    await session.addAttachments(null, 'dialog')
+    session.setHomeText('看图')
+    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', '正在切换账号'))
+    await session.sendFromHome()
+    await settle()
+    expect(view('talk-1')?.outgoing).toMatchObject({ status: { kind: 'unsent' }, attachments: [{ key: 'file-1' }] })
+    session.resend('talk-1')
+    await settle()
+    expect(sent[1]).toEqual(sent[0])
+  })
+
+  it('puts an unsent message and its files back in the box when a different one is sent instead', async () => {
+    const { session, sent, sendMessage, notes, start, view } = await openWithPicture()
+    await session.addAttachments(null, 'dialog')
+    session.setHomeText('看图')
+    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', '正在切换账号'))
+    await session.sendFromHome()
+    await settle()
+    session.setText('talk-1', '先说别的')
+    session.send('talk-1')
+    expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [picture], outgoing: { text: '先说别的', status: { kind: 'sending' } } })
+    expect(notes.at(-1)).toBe('上一句未发送，已放回输入框')
+    start('talk-1', 'turn-1', '先说别的')
+    await settle()
+    expect(sent[1]).toMatchObject({ text: '先说别的' })
+    expect(sent[1]).not.toHaveProperty('attachments')
+    expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [picture], outgoing: undefined })
+  })
+
+  it('does not call a message unsent when it may have arrived', async () => {
+    for (const failure of [async () => uiErr('SEND_UNCONFIRMED' as const, ''), async () => uiErr('ACCOUNT_SWITCHED' as const, ''), async () => { throw new Error('gone') }]) {
+      const { session, sendMessage, notes, view } = await openWithPicture()
+      await session.addAttachments(null, 'dialog')
+      session.setHomeText('看图')
+      sendMessage.mockImplementationOnce(failure)
+      await session.sendFromHome()
+      await settle()
+      session.setText('talk-1', '先说别的')
+      session.send('talk-1')
+      expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [picture] })
+      expect(notes.at(-1)).toBe('上一句未能确认是否已发送，已放回输入框，请先查看对话再发送')
+    }
+  })
+
+  it('loses neither message when the second one comes back as well', async () => {
+    const { session, sendMessage, view } = await openWithPicture()
+    await session.addAttachments(null, 'dialog')
+    session.setHomeText('看图')
+    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', '')).mockResolvedValueOnce(uiErr('TURN_NOT_RUNNING', ''))
+    await session.sendFromHome()
+    await settle()
+    session.setText('talk-1', '先说别的')
+    session.send('talk-1')
+    await settle()
+    expect(view('talk-1')).toMatchObject({ text: '先说别的\n看图', attachments: [picture], outgoing: undefined })
+  })
+
+  it('gives the words back when the files are gone, instead of sending without them', async () => {
+    const { session, sent, sendMessage, notes, view } = await openWithPicture()
+    await session.addAttachments(null, 'dialog')
+    session.setHomeText('看图')
+    sendMessage.mockResolvedValueOnce(uiErr('ATTACHMENT_NOT_FOUND', '附件已失效，请重新添加。'))
+    await session.sendFromHome()
+    await settle()
+    expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [], outgoing: undefined })
+    expect(notes).toEqual(['附件已失效，请重新添加。'])
+    expect(sent).toHaveLength(1)
+  })
+
+  it('never repeats a question without the files it came with', async () => {
+    const { session, sent, notes, stored, view } = await openWithPicture()
+    stored.set('talk-2', createFakeConversation('talk-2', { messages: [{ ...createFakeMessage('m', 'turn-1', 'user', '看图'), attachments: [picture] }] }))
+    session.open('talk-2')
+    await settle()
+    session.retry('talk-2', 'turn-1')
+    await settle()
+    expect(sent).toEqual([])
+    expect(view('talk-2')?.text).toBe('看图')
+    expect(notes).toEqual(['请重新添加附件后再发送'])
+  })
+
+  it('drops files chosen for somebody who has signed out meanwhile', async () => {
+    let choose = (): void => undefined
+    const { session } = await openWithPicture({ selectAttachments: () => new Promise((resolve) => { choose = () => resolve(uiOk({ canceled: false, added: [picture], limits })) }) })
+    const adding = session.addAttachments(null, 'dialog')
+    session.signIn('xm:8')
+    choose()
+    await adding
+    expect(session.getState().homeAttachments).toEqual([])
+  })
+})
+
+describe('the conversation list', () => {
+  it('renames, pins and removes, and forgets the draft of what was removed', async () => {
+    const { session, stored, view } = await open({
+      updateConversation: async (input) => uiOk(createFakeConversation(input.conversationId, { title: input.title ?? '整理订单', pinned: input.pinned })),
+      removeConversation: async ({ conversationId }) => uiOk({ conversationId, removed: true as const }),
+    })
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.reloadList()
+    session.open('talk-1')
+    await settle()
+    await session.rename('talk-1', '十二月订单')
+    expect(session.getState().list.items[0]).toMatchObject({ title: '十二月订单' })
+    expect(view('talk-1')?.detail?.title).toBe('十二月订单')
+    await session.pin('talk-1', true)
+    expect(session.getState().list.items[0]?.pinned).toBe(true)
+    await session.remove('talk-1')
+    expect(session.getState().list.items).toEqual([])
+    expect(view('talk-1')).toBeUndefined()
+  })
+
+  it('takes away a conversation that was removed elsewhere', async () => {
+    const { session, stored, emit } = await open()
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    await session.reloadList()
+    emit({ type: 'conversation-removed', sessionRevision: 1, conversationId: 'talk-1' })
+    expect(session.getState().list.items).toEqual([])
+  })
+
+  /** 跟主程序一样翻页：从 `cursor` 那一段往后数，找不到那一段就拒绝。 */
+  async function openPaged(count: number) {
+    const all = Array.from({ length: count }, (_, index) => createFakeConversation(`talk-${index + 1}`, { updatedAt: new Date(Date.UTC(2026, 0, 1) - index * 60_000).toISOString() }))
+    const listConversations = vi.fn(async ({ cursor, limit = 50 }: { cursor?: string; limit?: number } = {}) => {
+      const start = cursor === undefined ? 0 : all.findIndex(({ conversationId }) => conversationId === cursor) + 1
+      if (cursor !== undefined && start === 0) return uiErr('INVALID_INPUT', '操作未完成，请重试。') as never
+      const items = all.slice(start, start + limit)
+      const hasMore = start + items.length < all.length
+      return uiOk({ items, hasMore, nextCursor: hasMore ? items[items.length - 1].conversationId : null }) as never
+    })
+    const opened = await open({ listConversations })
+    const remove = (id: string) => {
+      all.splice(all.findIndex(({ conversationId }) => conversationId === id), 1)
+      opened.emit({ type: 'conversation-removed', sessionRevision: 1, conversationId: id })
+    }
+    return { ...opened, all, listConversations, remove, shown: () => opened.session.getState().list.items.map(({ conversationId }) => conversationId) }
+  }
+
+  it('still reads the older conversations after the one paging continues from is removed', async () => {
+    const { session, all, remove, shown } = await openPaged(60)
+    remove('talk-50')
+    remove('talk-49')
+    await session.loadMore()
+    expect(shown()).toEqual(all.map(({ conversationId }) => conversationId))
+    expect(session.getState().list).toMatchObject({ nextCursor: null, loadingMore: false })
+  })
+
+  it('reads the list again when nothing before the removed one is left to continue from', async () => {
+    const { session, all, emit, remove, shown } = await openPaged(60)
+    // 最后那一段有了新消息，排到最前面，翻页还记着它。
+    const last = all.splice(49, 1)[0]
+    const bumped = { ...last, updatedAt: '2026-06-01T00:00:00.000Z' }
+    all.unshift(bumped)
+    emit({ type: 'conversation-updated', sessionRevision: 1, conversationId: bumped.conversationId, conversation: bumped } as never)
+    remove('talk-50')
+    await settle()
+    expect(shown()).toHaveLength(50)
+    await session.loadMore()
+    expect(shown()).toEqual(all.map(({ conversationId }) => conversationId))
+  })
+
+  it('does not bring a conversation back when it was removed while an older page was being read', async () => {
+    const { session, all, listConversations, remove, shown } = await openPaged(60)
+    let finish: (() => void) | undefined
+    const page = uiOk({ items: all.slice(50), hasMore: false, nextCursor: null })
+    listConversations.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(page as never) }) as never)
+    const loading = session.loadMore()
+    remove('talk-55')
+    finish?.()
+    await loading
+    expect(shown()).not.toContain('talk-55')
+    await session.loadMore()
+    expect(shown()).toEqual(all.map(({ conversationId }) => conversationId))
+  })
+
+  it('offers to start over only when the records themselves cannot be read', async () => {
+    const listConversations = vi.fn(async () => uiErr('CONVERSATION_RECORDS_UNREADABLE', '对话记录无法读取') as never)
+    const resetConversationRecords = vi.fn(async () => uiOk({ reset: true as const }))
+    const { session } = await open({ listConversations, resetConversationRecords })
+    expect(session.getState().list).toMatchObject({ status: 'failed', unreadable: true })
+    listConversations.mockResolvedValue(uiOk({ items: [], nextCursor: null, hasMore: false }) as never)
+    await session.startOver()
+    expect(resetConversationRecords).toHaveBeenCalledOnce()
+    expect(session.getState().list.status).toBe('ready')
   })
 })

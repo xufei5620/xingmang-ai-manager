@@ -212,6 +212,43 @@ describe('media storage service', () => {
     await eventually(async () => expect(await f.state()).toMatchObject({ state: 'missing' }))
   })
 
+  it('says that the records cannot be read, and gets on after another look', async () => {
+    const f = fixture({ defaultFolder: true })
+    vi.spyOn(f.recovery, 'takeOver').mockRejectedValueOnce(new Error('unverifiable'))
+    await f.host.onAccountChanged()
+    expect(await f.state()).toMatchObject({ state: 'check-failed' })
+    expect(await f.service.recheck()).toMatchObject({ ok: true, data: { state: 'ready' } })
+  })
+
+  it('looks again by itself for a folder whose disk was only away for a while', async () => {
+    const f = fixture()
+    await f.host.onAccountChanged()
+    await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    const folder = path.join(f.base, '甲')
+    fs.renameSync(folder, folder + '-unplugged')
+    await f.service.recheck()
+    expect((await f.state()).state).toBe('unavailable')
+    fs.renameSync(folder + '-unplugged', folder)
+    await eventually(async () => expect((await f.state()).state).toBe('ready'))
+  })
+
+  it('says what did not come along to the new folder', async () => {
+    const f = fixture()
+    await f.host.onAccountChanged()
+    await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    const account = path.join(f.base, '甲', 'xm-account', 'user-7')
+    fs.writeFileSync(path.join(account, '客户放的.txt'), 'mine')
+    const work = fs.readdirSync(path.join(account), { recursive: true, encoding: 'utf8' }).find((name) => name.endsWith('.png'))!
+    fs.unlinkSync(path.join(account, work))
+    await f.service.chooseFolder({ placeId: (await f.pick('乙')).placeId })
+    await eventually(async () => expect((await f.state()).lastMove).toMatchObject({ result: 'finished' }))
+    const message = (await f.state()).lastMove!.customerMessage
+    expect(message).toContain('有 1 件作品')
+    expect(message).toContain('另有 1 项')
+  })
+
   it('finds a folder again after the customer moved it by hand', async () => {
     const f = fixture()
     await f.host.onAccountChanged()
@@ -264,7 +301,7 @@ describe('media storage service', () => {
     expect(await f.state()).toMatchObject({ state: 'ready', createdByDefault: true })
     const place = await f.pick('以前的')
     await f.service.chooseFolder({ placeId: place.placeId })
-    await eventually(async () => expect((await f.state()).lastMove?.customerMessage).toMatch(/找回原来的文件夹/))
+    await eventually(async () => expect((await f.state()).lastMove?.customerMessage).toMatch(/找回原文件夹/))
     const found = await f.service.browseForExistingFolder()
     if (!found.ok || !found.data) throw new Error('not found')
     expect(found.data.works).toBe(1)
@@ -316,6 +353,7 @@ describe('media storage service', () => {
     expect(lastMove?.customerMessage).not.toContain(f.base)
     await f.service.chooseFolder({ placeId: lastMove!.changedWorkPlaceId!, changedConfirmed: true })
     await eventually(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'finished', changedWorkPlaceId: null } }))
+    expect((await f.state()).lastMove?.customerMessage).toContain('有 1 件改过的作品按现在的样子搬了过来')
     expect(fs.readFileSync(path.join(f.base, '乙', recovered, id, 'asset.png'), 'utf8')).toBe('edited')
   })
 

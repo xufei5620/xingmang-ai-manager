@@ -518,6 +518,8 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
       body: JSON.stringify({ pad: 'a'.repeat(128) }),
     })
     expect(res.status).toBe(413)
+    // Codex itself only reports that something went wrong.
+    expect(gateway.getLastUpstreamError()).toMatchObject({ statusCode: 413, code: 'ATTACHMENT_LIMIT_EXCEEDED' })
   })
 
   it('never retries upstream 500, 403 balance error, or mid-stream drop, and allows slow continuous chunked streams past both connectTimeoutMs and idleTimeoutMs', async () => {

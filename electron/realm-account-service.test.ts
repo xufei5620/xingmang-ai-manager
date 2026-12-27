@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createRealmAccountService, type RealmAccountServiceOptions, type RealmAccountSiteId } from './realm-account-service'
-import { createRealmAccountVault, createSessionRealmAccountVault, realmVaultKeyStoreRefusedMessage, type RealmVaultStorage } from './realm-account-vault'
+import { createRealmAccountVault, createSessionRealmAccountVault, realmVaultKeyStoreRefusedMessage, RealmVaultStorageError, type RealmVaultStorage } from './realm-account-vault'
 import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
 import type { RelayBackendCapabilities, RelayBackendClient } from './relay-backend'
 import type { NewApiLoginInput, NewApiSessionState } from './new-api-client'
@@ -1413,6 +1413,14 @@ describe('realm account re-login of the same account (#476)', () => {
     expect(savedSignOuts(f)).toEqual([])
     expect(failing.client.getSessionState().authenticated).toBe(true)
     expect((await f.vault.active())?.realmId).toBe('api-account')
+  })
+
+  it('keeps why the saved accounts could not be read: a refused keychain needs its own advice', async () => {
+    const f = fixture()
+    await f.service.login(login)
+    const refused = new RealmVaultStorageError('availability')
+    const failing = createRealmAccountService({ ...f.options, vault: { ...f.vault, get: async () => { throw refused } } })
+    await expect(failing.login(login)).rejects.toBe(refused)
   })
 
   it('keeps sessions alive when nothing was replaced: other accounts, first logins, switching', async () => {

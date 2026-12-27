@@ -19,14 +19,8 @@ export function HistoryPreview({ initial = { status: 'ready', entries: historyEn
   }
 
   function remove(id: string) {
-    if (state.status !== 'ready') return
-    const index = state.entries.findIndex((entry) => entry.id === id)
-    const removed = state.entries[index]
-    if (!removed) return
-    setState({ ...state, entries: state.entries.filter((entry) => entry.id !== id) })
-    // 只把删掉的放回去，删完以后改的名、置的顶都留着。
-    const restore = () => setState((current) => current.status === 'ready' ? { ...current, entries: [...current.entries.slice(0, index), removed, ...current.entries.slice(index)] } : current)
-    onNotify({ text: `${removed.title} 已删除`, actionLabel: '撤销', onAction: restore })
+    setState((current) => current.status === 'ready' ? { ...current, entries: current.entries.filter((entry) => entry.id !== id) } : current)
+    onNotify({ text: '已从列表移除' })
   }
 
   return (
@@ -40,7 +34,7 @@ export function HistoryPreview({ initial = { status: 'ready', entries: historyEn
         onRename: (id, title) => change(id, { title }),
         onPin: (id, pinned) => change(id, { pinned }),
         onExport: () => onNotify({ text: '示例数据，不会真的导出' }),
-        onDelete: remove,
+        onRemove: remove,
       }}
     />
   )

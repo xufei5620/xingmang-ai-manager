@@ -338,7 +338,11 @@ async function syncLaunchers(env: NodeJS.ProcessEnv, homeDirectory: string, skip
       if (target.path) {
         ensureSafeDataDirectory(launcherDirectory, launcherLabel)
         const content = buildLinuxTerminalLauncher(command, target.path, target.nodeBinDirectory)
-        const current = await readSafeUtf8File(launcherPath, launcherLabel, maximumLauncherBytes).catch(() => null)
+        // 目录归星芒管理，也不能把客户放的同名命令或读不出的文件当成空位。
+        const current = await readSafeUtf8File(launcherPath, launcherLabel, maximumLauncherBytes)
+        if (current !== null && !current.startsWith(`#!/bin/sh\n${launcherSignature}\n`)) {
+          throw new Error(`${launcherLabel}已被别的内容占用`)
+        }
         if (current !== content) await writeAtomicSafeUtf8File(launcherPath, content, launcherLabel, { mode: 0o700 })
         launchers.push(command)
       } else if (pathExists(launcherPath)) {

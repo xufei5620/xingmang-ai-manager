@@ -66,6 +66,8 @@ export interface UiRecoveryService {
 export interface UiWindowService {
   getState(): Promise<UiResult<UiWindowState, 'UNAVAILABLE'>>
   minimize(): Promise<UiResult<{ readonly minimized: true }, 'UNAVAILABLE'>>
+  /** 重新打开星芒。还有事没做完时先问，客户取消给 `restarting: false`。 */
+  restartApp(): Promise<UiResult<{ readonly restarting: boolean }, 'UNAVAILABLE'>>
   toggleMaximize(): Promise<UiResult<{ readonly maximized: boolean }, 'UNAVAILABLE'>>
   close(): Promise<UiResult<{ readonly closed: true }, 'UNAVAILABLE'>>
   setThemeChoice(input: { readonly choice: UiThemeChoice }): Promise<UiResult<{ readonly saved: true }, 'UNAVAILABLE'>>
@@ -89,6 +91,7 @@ export const uiBridgeInvokeChannels = {
   accountGetSession: 'xingmang-ui:account.getSession',
   accountLogin: 'xingmang-ui:account.login',
   accountSubmitTwoFactorCode: 'xingmang-ui:account.submitTwoFactorCode',
+  accountCancelTwoFactorLogin: 'xingmang-ui:account.cancelTwoFactorLogin',
   accountReauthenticate: 'xingmang-ui:account.reauthenticate',
   accountGetRememberedLogin: 'xingmang-ui:account.getRememberedLogin',
   accountClearRememberedLogin: 'xingmang-ui:account.clearRememberedLogin',
@@ -96,6 +99,7 @@ export const uiBridgeInvokeChannels = {
   accountRegister: 'xingmang-ui:account.register',
   accountSendPasswordResetCode: 'xingmang-ui:account.sendPasswordResetCode',
   accountResetPassword: 'xingmang-ui:account.resetPassword',
+  accountCopyResetTemporaryPassword: 'xingmang-ui:account.copyResetTemporaryPassword',
   accountListSavedAccounts: 'xingmang-ui:account.listSavedAccounts',
   accountSwitchSavedAccount: 'xingmang-ui:account.switchSavedAccount',
   accountRemoveSavedAccount: 'xingmang-ui:account.removeSavedAccount',
@@ -140,6 +144,10 @@ export const uiBridgeInvokeChannels = {
   chatUpdateConversationOptions: 'xingmang-ui:chat.updateConversationOptions',
   chatSendMessage: 'xingmang-ui:chat.sendMessage',
   chatStopTurn: 'xingmang-ui:chat.stopTurn',
+  chatUpdateConversation: 'xingmang-ui:chat.updateConversation',
+  chatRemoveConversation: 'xingmang-ui:chat.removeConversation',
+  chatExportConversation: 'xingmang-ui:chat.exportConversation',
+  chatResetConversationRecords: 'xingmang-ui:chat.resetConversationRecords',
   chatRespondInteractiveRequest: 'xingmang-ui:chat.respondInteractiveRequest',
   chatOpenInNativeApp: 'xingmang-ui:chat.openInNativeApp',
   chatForkConversationToCli: 'xingmang-ui:chat.forkConversationToCli',
@@ -152,6 +160,7 @@ export const uiBridgeInvokeChannels = {
   chatStopVoiceInput: 'xingmang-ui:chat.stopVoiceInput',
   windowGetState: 'xingmang-ui:window.getState',
   windowMinimize: 'xingmang-ui:window.minimize',
+  windowRestartApp: 'xingmang-ui:window.restartApp',
   windowToggleMaximize: 'xingmang-ui:window.toggleMaximize',
   windowClose: 'xingmang-ui:window.close',
   windowSetThemeChoice: 'xingmang-ui:window.setThemeChoice',

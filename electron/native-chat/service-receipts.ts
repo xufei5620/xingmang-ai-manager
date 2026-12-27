@@ -1,26 +1,33 @@
 import { createHash } from 'node:crypto'
 import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { checkRoom, indexEntry, optionFields, type ChatRoom } from './service-conversations'
+import { checkRoom, indexEntry, optionFields } from './service-conversations'
+import { isRetired } from './service-index-tidy'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
+import type { ChatRoom } from './service-rooms'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
+import { previewOf, titleOf } from './service-text'
 
 export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
 
 export interface Submission {
   input: ChatSendMessageInput
   digest: string
+  attachmentIds: readonly string[]
 }
 
-export function submission(value: ChatSendMessageInput): Submission {
+/** `extra` stands for everything that belongs to this message but is not part of the input. */
+export function submission(value: ChatSendMessageInput, extra?: string): Submission {
   checkFields(value, ['clientRequestId', 'conversationId', 'text', 'attachments', 'skillIds', ...optionFields])
   if (!validId(value.conversationId) || typeof value.clientRequestId !== 'string' ||
       !/^[a-zA-Z0-9-]{1,64}$/.test(value.clientRequestId) || typeof value.text !== 'string' ||
       !value.text.trim() || value.text.length > 200_000 || value.text.includes('\0')) reject('INVALID_INPUT')
   if (value.attachments !== undefined) {
-    if (!Array.isArray(value.attachments)) reject('INVALID_INPUT')
-    if (value.attachments.length) reject('UNSUPPORTED')
+    if (!Array.isArray(value.attachments) || value.attachments.length > 32) reject('INVALID_INPUT')
   }
+  // Only the numbers count: what they stand for is known in this process.
+  const attachmentIds = (value.attachments ?? []).map(item => validId(item?.attachmentId) ? item.attachmentId : reject('INVALID_INPUT'))
+  if (new Set(attachmentIds).size !== attachmentIds.length) reject('INVALID_INPUT')
   if (value.skillIds !== undefined) {
     if (!Array.isArray(value.skillIds)) reject('INVALID_INPUT')
     if (value.skillIds.length) reject('SKILL_UNSUPPORTED')
@@ -37,16 +44,18 @@ export function submission(value: ChatSendMessageInput): Submission {
     conversationId: value.conversationId, clientRequestId: value.clientRequestId,
     text: value.text, modelId, reasoningEffort, permissionMode, interactionMode, fastMode,
   }
-  return { input, digest: createHash('sha256').update(JSON.stringify(input)).digest('hex') }
+  const hash = createHash('sha256').update(JSON.stringify(input))
+  // A message without files keeps the fingerprint it always had.
+  if (attachmentIds.length) hash.update('\0files' + JSON.stringify(attachmentIds))
+  if (extra) hash.update('\0' + extra)
+  return { input, digest: hash.digest('hex'), attachmentIds }
 }
 
-// The interface shows this one apart from an ordinary refusal: the message may
-// or may not have reached the site, so it must not be offered as "not sent".
-const unconfirmedMessage = '未能确认上一次发送的结果，请先核对对话内容。'
-
+// Apart from every ordinary refusal: the message may or may not have reached
+// the site, so it must not be offered as "not sent".
 export class UnconfirmedSend extends ServiceFault {
   constructor() {
-    super(failure('BACKEND_GUARD_BLOCKED', unconfirmedMessage))
+    super(failure('SEND_UNCONFIRMED'))
   }
 }
 
@@ -58,8 +67,13 @@ export class UnconfirmedSend extends ServiceFault {
 export function settleStaleTurn(item: IndexedConversation, at: string): boolean {
   if (!item.activeTurnId) return false
   const receipt = item.receipts.find(r => r.turnId === item.activeTurnId)
-  if (receipt?.status === 'pending') receipt.status = 'interrupted'
-  Object.assign(item, { activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, updatedAt: at })
+  if (receipt?.status === 'pending') {
+    receipt.status = 'interrupted'
+    // The tool never confirmed the very first message, and keeps nothing of a
+    // session before that. Its number would lead nowhere for good.
+    if (!item.retiredRequests && !item.receipts.some(({ status }) => status === 'accepted')) item.nativeSessionId = null
+  }
+  Object.assign(item, { activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, lastStopRequestSent: true, updatedAt: at })
   return true
 }
 
@@ -71,7 +85,7 @@ export function replay(previous: ChatSendReceipt, request: Submission): Accepted
 
 export function journal(
   store: NativeChatIndexStore, scope: ChatScope, lease: UiAccountLease, room: ChatRoom,
-  request: Submission, selection: ServicePreferences,
+  request: Submission, selection: ServicePreferences, keepPermission = false,
 ) {
   const { conversationId, clientRequestId } = request.input
   const receipt: ChatSendReceipt = {
@@ -86,6 +100,7 @@ export function journal(
       const item = indexEntry(draft, conversationId)
       const found = item.receipts.find(r => r.requestId === clientRequestId)
       if (found) return replay(found, request)
+      if (isRetired(item, clientRequestId)) throw new UnconfirmedSend()
       checkRoom(item, room)
       if (item.activeTurnId) reject('TURN_ALREADY_RUNNING')
       item.activeTurnId = receipt.turnId
@@ -103,7 +118,7 @@ export function journal(
   // As soon as dispatch becomes ambiguous, the pending receipt must survive.
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
-    details: { nativeSessionId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean } = {},
+    details: { nativeSessionId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
       if (status === 'opened') scope.check(lease)
@@ -116,7 +131,13 @@ export function journal(
         if (!details.nativeSessionId || (item.nativeSessionId && item.nativeSessionId !== details.nativeSessionId)) reject('BACKEND_GUARD_BLOCKED')
         item.nativeSessionId = details.nativeSessionId
       } else if (status === 'accepted') {
-        Object.assign(item, selection, { lastStopReason: null, lastStopHasProgress: false })
+        const { permissionMode } = keepPermission ? item : selection
+        Object.assign(item, selection, {
+          permissionMode, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
+          preview: previewOf(request.input.text) ?? item.preview,
+        })
+        const title = item.titleSource === 'default' ? titleOf(request.input.text) : null
+        if (title) Object.assign(item, { title, titleSource: 'message' })
         pending.status = 'accepted'
       } else {
         if (status === 'unused') {
@@ -133,6 +154,8 @@ export function journal(
           if (status === 'unknown' && pending.status !== 'accepted') pending.status = 'interrupted'
           item.lastStopReason = details.reason ?? null
           item.lastStopHasProgress = !!details.progress
+          item.lastStopRequestSent = !!item.lastStopReason && !!details.requestSent
+          item.preview = previewOf(details.answer ?? '') ?? item.preview
           item.updatedAt = scope.now()
         }
         item.activeTurnId = null

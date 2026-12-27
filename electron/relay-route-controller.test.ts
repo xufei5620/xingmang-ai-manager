@@ -1409,6 +1409,17 @@ describe('relay route controller', () => {
   })
 
   describe('holding line 2 for a Codex conversation too large for line 1', () => {
+    it('drops the payload probe and hold if its account changed before the result came back', async () => {
+      const run = harness({ preferences: { 'solov-api': 'auto' }, conclusions: { 'solov-api': 'primary' } })
+      let current = true
+      const switching = run.controller.holdDirect('solov-api', 'payload-too-large', () => current)
+      current = false
+      expect(await switching).toBe('fixed')
+      expect(run.controller.lines()['solov-api']).toEqual({ line: 'primary', settled: true })
+      expect(run.changes).toEqual([])
+      expect(run.writes).toEqual([])
+    })
+
     it('moves the historical site to line 2 on one passing check and keeps it there for a day without counting a failure', async () => {
       const run = harness({ preferences: { 'solov-api': 'auto' } })
       run.controller.start()

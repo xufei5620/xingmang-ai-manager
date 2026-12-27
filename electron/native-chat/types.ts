@@ -19,6 +19,7 @@ export type UiActionHint =
   | 'choose-other-payment'
   | 'retry'
   | 'continue'
+  | 'restart-app'
   | 'none'
 
 export interface UiDomainError<TCode extends string = string> {
@@ -107,6 +108,9 @@ export type ChatErrorCode =
   | 'SKILL_UNSUPPORTED'
   | 'CONVERSATION_NOT_FOUND'
   | 'CONVERSATION_READ_FAILED'
+  | 'CONVERSATION_RECORDS_UNREADABLE'
+  | 'PROJECT_FOLDER_NOT_FOUND'
+  | 'SEND_UNCONFIRMED'
   | 'FILE_CHANGE_NOT_FOUND'
   | 'FILE_CHANGE_NOT_TEXT'
   | 'FILE_CHANGE_DELETED'
@@ -164,6 +168,7 @@ export interface ChatQuestionItem {
 export const NATIVE_CHAT_EVENT_TYPES = [
   'turn-started',
   'text-delta',
+  'message-ended',
   'action-started',
   'action-completed',
   'approval-requested',
@@ -219,6 +224,19 @@ export interface NativeChatModelOption {
   /** 必须由工具动态读取；不支持或读取不到时为 null 或 undefined，绝不硬编码假值。 */
   readonly reasoningEfforts?: readonly NativeChatEffortOption[] | null
   readonly defaultReasoningEffort?: string | null
+}
+
+/**
+ * One stretch of the wait between pressing send and the first word. `find` to
+ * `launch` are of the tool itself; `prepare` and `open` contain them.
+ */
+export type NativeChatTimingStep = 'find' | 'version' | 'models' | 'launch' | 'prepare' | 'open' | 'first-output'
+
+/** For the log. Never add anything that comes from the customer, the project or the site. */
+export interface NativeChatTiming {
+  readonly providerId: string
+  readonly step: NativeChatTimingStep
+  readonly milliseconds: number
 }
 
 export interface NativeChatReadOptionsInput {
@@ -466,6 +484,15 @@ export interface NativeChatTextDeltaEvent {
   readonly timestamp?: string
 }
 
+/** What the AI says next is a message of its own, although no step came in between. */
+export interface NativeChatMessageEndedEvent {
+  readonly type: 'message-ended'
+  readonly nativeSessionId: string
+  readonly turnId: string
+  readonly requestId?: string
+  readonly timestamp?: string
+}
+
 export interface NativeChatActionStartedEvent {
   readonly type: 'action-started'
   readonly nativeSessionId: string
@@ -509,6 +536,8 @@ export interface NativeChatApprovalRequestedEvent {
   readonly summary: string
   readonly server?: string
   readonly arguments?: unknown
+  /** A helper asks, not the main AI: its number in this turn, from 1. */
+  readonly subagentNumber?: number
   readonly detailsTruncated?: boolean
   readonly allowedDecisions: readonly NativeChatApprovalDecision[]
   readonly timestamp?: string
@@ -540,6 +569,8 @@ export interface NativeChatTurnCompletedEvent {
   readonly turnId: string
   readonly requestId?: string
   readonly text?: string
+  /** `text` is the last message alone. Without it, it may as well be the whole turn over again. */
+  readonly lastMessageOnly?: true
   readonly usage?: NativeChatTokenUsage
   readonly stopReason?: string
   readonly timestamp?: string
@@ -579,6 +610,7 @@ export interface NativeChatDisconnectedEvent {
 export type NativeChatAdapterEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
+  | NativeChatMessageEndedEvent
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent
@@ -591,6 +623,7 @@ export type NativeChatAdapterEvent =
 export type NativeChatGuardEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
+  | NativeChatMessageEndedEvent
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent
@@ -676,6 +709,9 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
   SKILL_UNSUPPORTED: true,
   CONVERSATION_NOT_FOUND: true,
   CONVERSATION_READ_FAILED: true,
+  CONVERSATION_RECORDS_UNREADABLE: true,
+  PROJECT_FOLDER_NOT_FOUND: true,
+  SEND_UNCONFIRMED: true,
   FILE_CHANGE_NOT_FOUND: true,
   FILE_CHANGE_NOT_TEXT: true,
   FILE_CHANGE_DELETED: true,
@@ -782,6 +818,9 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   SKILL_UNSUPPORTED: '当前对话工具不支持以该方式附带技能。',
   CONVERSATION_NOT_FOUND: '对话已关闭，请重新打开。',
   CONVERSATION_READ_FAILED: '对话内容读取失败，请重新读取。',
+  CONVERSATION_RECORDS_UNREADABLE: '本机的对话列表无法打开，可以保留旧文件并重新开始。',
+  PROJECT_FOLDER_NOT_FOUND: '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。',
+  SEND_UNCONFIRMED: '未能确认上一次发送的结果，请先核对对话内容。',
   FILE_CHANGE_NOT_FOUND: '未找到对应的文件改动记录。',
   FILE_CHANGE_NOT_TEXT: '该文件不是纯文本格式，请在系统中打开查看。',
   FILE_CHANGE_DELETED: '该文件已被删除，无法查看或打开。',
@@ -798,6 +837,13 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   NATIVE_OPEN_UNSUPPORTED: '当前平台或工具暂不支持直接打开原生桌面应用。',
   UNSUPPORTED: '当前工具暂不支持该操作。',
 }
+
+/**
+ * Every message sends the whole conversation again, pictures included. Once
+ * that is over what the loopback relay takes, no later message gets through
+ * either, so this must not ask the customer to try again.
+ */
+export const conversationTooLargeMessage = '这个对话里的图片或内容太多，已经无法继续发送。请新建对话继续。'
 
 export const NATIVE_CHAT_GUARD_MESSAGES = {
   operationFailedRetry: '操作未完成，请重试。',
@@ -1021,7 +1067,8 @@ export function mapErrorToNativeChatError(
       && rec.customerMessage.trim()
     ) {
       explicitCustomerMessage = rec.customerMessage.trim()
-    } else if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim() && rec.code === 'PERMISSION_MODE_REQUIRED') {
+    } else if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim()
+      && (rec.code === 'PERMISSION_MODE_REQUIRED' || rec.customerMessage === conversationTooLargeMessage)) {
       explicitCustomerMessage = rec.customerMessage.trim()
     }
     if (typeof rec.message === 'string' && rec.message.trim()) {

@@ -1,4 +1,5 @@
 import { discardResponseBody, raceAbort, readBoundedResponseText, requestWithAbort } from './bounded-response'
+import { workbenchBucketPreflight } from './workbench-download'
 import { compareWindowsPackageVersions } from './codex-desktop'
 import { downloadWithResume, DownloadStalledError, verifyDownloadedFile, type ResumableDownloadOptions } from './download-retry'
 import { isRecord } from './input-guards'
@@ -370,7 +371,7 @@ export function parseDesktopBucketIndex(text: string, id: DesktopBucketPackageId
 /**
  * 只认桶本身的固定地址：https、这个主机、没有端口和账号、没有查询和片段，路径只能在同步脚本写的
  * 那几个目录下（Codex 插件目录那一路见 codex-plugin-catalog-bucket.ts，Grok 那一路见 grok-bucket.ts，
- * Antigravity 命令行那一路见 antigravity-cli-bucket.ts，
+ * Antigravity 命令行那一路见 antigravity-cli-bucket.ts，语音输入的模型那一路见 speech/model-files.ts，
  * Claude 桌面端的工作区和 Mac 程序包那一路见 claude-desktop-workspace-seed.ts、claude-desktop-mac-code-seed.ts）。
  */
 export function validateDesktopBucketUrl(value: string): URL {
@@ -388,7 +389,7 @@ export function validateDesktopBucketUrl(value: string): URL {
     || url.password
     || url.search
     || url.hash
-    || !/^\/(?:chatgpt|xingmang\/offline\/(?:antigravity-cli|antigravity-desktop|claude|claude-components|codex-plugins|grok|opencode))\/[A-Za-z0-9._\-/]+$/.test(url.pathname)
+    || !/^\/(?:chatgpt|xingmang\/offline\/(?:antigravity-cli|antigravity-desktop|claude|claude-components|codex-plugins|grok|opencode|speech))\/[A-Za-z0-9._\-/]+$/.test(url.pathname)
     || url.pathname.split('/').some((segment) => segment === '..' || segment === '.')
   ) {
     throw new Error('存储桶地址不在允许的范围内')
@@ -505,11 +506,14 @@ export async function fetchDesktopBucketResource(
   const target = validateDesktopBucketUrl(url)
   const { signal } = init
   if (isDesktopBucketIndexPath(target.pathname)) return fetchDesktopBucketTarget(target, init, fetchImplementation)
+  const preflight = workbenchBucketPreflight(fetchImplementation)
+  if (preflight) await preflight(signal)
   if (!await bucketDecision(signal, desktopBucketObjectsAllowed)) throw new DesktopBucketAccessDeniedError()
   const signer = objectSigner
   if (!signer) return fetchDesktopBucketTarget(target, init, fetchImplementation)
   const key = target.pathname.slice(1)
   for (let renewals = 0; ; renewals += 1) {
+    if (preflight) await preflight(signal)
     const signed = await bucketDecision(signal, () => signer.signedUrlFor(key, { renew: renewals > 0, signal }))
     if (signed === null) return fetchDesktopBucketTarget(target, init, fetchImplementation)
     const response = await fetchDesktopBucketTarget(validateSignedDesktopBucketUrl(signed, target), init, fetchImplementation)

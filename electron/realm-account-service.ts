@@ -338,7 +338,10 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     // 所以提交成功后把它注销掉。切换已保存账号、开机恢复用的就是库里那份，不能动。
     // 读不出库里原来那份就不往下写：写了就把它盖掉，那个旧会话再也没人能注销（#476
     // 复核 F05）。这里报错后 login 的 finally 会把刚登上的新会话注销，本机什么都没变。
-    const stored = fresh ? await options.vault.get(saved).catch(() => { throw new RealmAccountError('STORAGE') }) : null
+    const stored = fresh ? await options.vault.get(saved).catch((error: unknown) => {
+      // 是系统钥匙串没放行还是盘满了，要留着告诉客户。
+      throw error instanceof RealmAccountError && error.code === 'STORAGE' ? error : new RealmAccountError('STORAGE')
+    }) : null
     await options.vault.activate(saved, identifier)
     // No await between durable commit and the synchronous pointer swap.
     const previous = active

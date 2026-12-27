@@ -2,9 +2,14 @@ import path from 'node:path'
 import type { BrowserWindow } from 'electron'
 import type { AccountWorkGate } from '../account-work-gate'
 import { createBillingAdapter, type BillingAdapterOptions } from '../adapters/billing'
+import { createBillingPaymentStore } from '../adapters/billing-payment-store'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
+import type { NativeChatHoldUntil } from '../native-chat/service'
+import { createPaymentOrderProgressReader } from '../payment-status-reader'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
+import { RealmAccountError } from '../realm-account'
+import type { RelayBackendClient } from '../relay-backend'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { ApplicationUrlPolicy } from '../security'
 import {
@@ -80,7 +85,7 @@ export interface UiWindowTarget extends UiBridgeMainWindow {
   removeListener(event: UiWindowEventName, listener: () => void): unknown
 }
 
-export type UiBillingClient = BillingAdapterOptions['client'] & {
+export type UiBillingClient = BillingAdapterOptions['client'] & Pick<RelayBackendClient, 'getTopupOrderStatus' | 'getTopupOrderProgress' | 'getUsage' | 'getDashboard' | 'listKeys'> & {
   getSessionRevision?(): number
 }
 
@@ -90,6 +95,8 @@ export type UiAccountBalanceSnapshot = Parameters<NonNullable<BillingAdapterOpti
 export interface UiChatHost {
   readonly service: ChatDomainService
   getActiveTurnCount(): number
+  /** 新消息先不收，确定没发出去；在回复的照常。accountSwitched 会放开；给 `released` 的只有叫返回的那个才放开。 */
+  holdNewTurns(until?: NativeChatHoldUntil): () => void
   /** 停掉在回复的，等它们停稳。停着的时候所有请求都拒绝，直到 accountSwitched。 */
   quiesce(): Promise<void>
   accountSwitched(): Promise<void>
@@ -234,6 +241,8 @@ export function createUnsupportedAccountService(): AccountDomainService {
     reauthenticate: () => unsupportedResult(),
     getRememberedLogin: () => unsupportedResult(),
     clearRememberedLogin: () => unsupportedResult(),
+    copyResetTemporaryPassword: () => unsupportedResult(),
+    cancelTwoFactorLogin: () => unsupportedResult(),
     sendRegistrationCode: () => unsupportedResult(),
     register: () => unsupportedResult(),
     sendPasswordResetCode: () => unsupportedResult(),
@@ -275,6 +284,10 @@ export function createUnsupportedChatService(): ChatDomainService {
     updateConversationOptions: () => unsupportedResult(),
     sendMessage: () => unsupportedResult(),
     stopTurn: () => unsupportedResult(),
+    updateConversation: () => unsupportedResult(),
+    removeConversation: () => unsupportedResult(),
+    exportConversation: () => unsupportedResult(),
+    resetConversationRecords: () => unsupportedResult(),
     respondInteractiveRequest: () => unsupportedResult(),
     openInNativeApp: () => unsupportedResult(),
     forkConversationToCli: () => unsupportedResult(),
@@ -431,6 +444,19 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     onBalanceRead: (_lease, balance) => {
       options.onAccountBalance(balance)
     },
+    payments: {
+      store: createBillingPaymentStore(path.join(options.userDataDirectory, 'billing-payments')),
+      readStatus: async (tradeNo) => {
+        const read = createPaymentOrderProgressReader({
+          client: options.accountClient,
+          assertReady: options.assertReady,
+          getSiteId: () => options.accountClient.getActiveSiteId?.() === 'solov-api' ? 'solov-api' : 'solov',
+        }, tradeNo)
+        if (!read) throw new RealmAccountError('SIGNED_OUT')
+        return read()
+      },
+      onStoreError: (error) => options.runtimeLog.exception('main', 'billing-payments.store-failed', error),
+    },
   })
 
   const windowService: UiWindowService = {
@@ -444,6 +470,15 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       if (disposed || !isWindowTarget(target)) return unavailableWindowResult('主窗口当前不可用')
       ;(target as UiWindowTarget).minimize()
       return { ok: true, data: { minimized: true } }
+    },
+    async restartApp() {
+      if (disposed) return unavailableWindowResult('星芒暂时无法重新打开，请完全退出后再打开')
+      try {
+        return { ok: true, data: { restarting: await options.relaunchApp() } }
+      } catch (error) {
+        options.runtimeLog.exception('window', 'ui-bridge.restart-failed', error)
+        return unavailableWindowResult('星芒暂时无法重新打开，请完全退出后再打开')
+      }
     },
     async toggleMaximize() {
       const target = options.mainWindow()
@@ -539,6 +574,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   // 换账号时先 quiesce，换完、没换成都要叫一次 accountSwitched 放开。登录过期不走那一段，
   // 只报账号变化，所以也看一眼当前是谁：站、人、登录代次有一样变了就叫。静默续期代次不变，不会打断回复。
   let chatPaused = false
+  let chatPausing: object | null = null
+  /** 准备退出时挡着新消息的那一下。这段时间里登录续上了也不放开，不然发出去的马上又被停掉。 */
+  let releaseQuitHold: (() => void) | null = null
   let chatOwner = readChatOwner()
   let chatStopped: Promise<void> = Promise.resolve()
 
@@ -556,6 +594,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     const owner = readChatOwner()
     if (!always && !chatPaused && owner === chatOwner) return
     chatPaused = false
+    chatPausing = null
     chatOwner = owner
     // 登录过期、退出以后没有人：只停着，不说换了人。同一个人回来能接着聊，换成别人时对话服务自己会清。
     if (options.accountClient.getSessionState().account == null || !options.accountClient.getSessionState().authenticated) {
@@ -573,6 +612,26 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     if (!chat) return
     chatPaused = true
     chatStopped = chat.quiesce().catch((error) => {
+      options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
+    })
+  }
+
+  /**
+   * 换账号时对话排在各领域后面停：手机遥控、自动任务收尾要叫自己开的对话停下，对话服务先停的话，它们就停不成了。
+   * 等的时候换账号可能已经收场、对话也放开了，那就不能再停，不然一直停着。
+   */
+  function pauseChatAfterDomains(): void {
+    if (!domains) return pauseChat()
+    if (!chat) return
+    chatPaused = true
+    // 等各领域停下的这段时间里新消息不收，不然刚发出去就被停掉，钱照扣。收场时 accountSwitched 会放开。
+    chat.holdNewTurns()
+    const pausing = {}
+    chatPausing = pausing
+    chatStopped = domains.quiesced().then(() => {
+      if (!chatPaused || chatPausing !== pausing) return undefined
+      return chat.quiesce()
+    }).catch((error) => {
       options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
     })
   }
@@ -645,8 +704,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     onQuiesceBeforePaymentSuspend() {
       if (disposed) return
       billingAdapter.suspendPayment()
-      pauseChat()
       domains?.beginQuiesce()
+      pauseChatAfterDomains()
     },
     async domainsQuiesced() {
       await Promise.all([chatStopped, domains?.quiesced()])
@@ -656,10 +715,15 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
     },
     async prepareToQuit() {
-      if (!disposed) pauseChat()
+      if (!disposed) {
+        releaseQuitHold ??= chat?.holdNewTurns('released') ?? null
+        pauseChat()
+      }
       await Promise.all([chatStopped, domains?.prepareToQuit()])
     },
     resumeAfterAbortedQuit() {
+      releaseQuitHold?.()
+      releaseQuitHold = null
       if (!disposed && chatPaused) settleChat()
     },
     onAccountChanged() {

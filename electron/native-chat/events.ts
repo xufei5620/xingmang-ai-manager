@@ -464,6 +464,8 @@ export function buildWhitelistedAdapterEvent(
       const delta = redactStreamDelta(buffers, raw.channel === 'reasoning' ? 'reasoning' : 'text', raw.delta, secrets)
       return delta ? { ...base, type: 'text-delta', turnId: raw.turnId, delta, ...(raw.channel !== undefined ? { channel: raw.channel } : {}) } : null
     }
+    case 'message-ended':
+      return { ...base, type: 'message-ended', turnId: raw.turnId }
     case 'action-started': {
       const args = raw.arguments !== undefined ? redactStructuredContent(raw.arguments, secrets) : undefined
       return {
@@ -512,6 +514,7 @@ export function buildWhitelistedAdapterEvent(
         ...(raw.server !== undefined ? { server: redactText(raw.server) } : {}),
         ...(args !== undefined ? { arguments: args.value } : {}),
         ...(args?.truncated ? { detailsTruncated: true } : {}),
+        ...(Number.isSafeInteger(raw.subagentNumber) && Number(raw.subagentNumber) > 0 ? { subagentNumber: Number(raw.subagentNumber) } : {}),
         allowedDecisions: filtered.length > 0 ? filtered : ['deny'],
       }
     }
@@ -530,6 +533,7 @@ export function buildWhitelistedAdapterEvent(
         type: 'turn-completed',
         turnId: raw.turnId,
         ...(raw.text !== undefined ? { text: redactFinishedText(raw.text, secrets) } : {}),
+        ...(raw.lastMessageOnly === true ? { lastMessageOnly: true } : {}),
         ...(usage !== undefined ? { usage } : {}),
         ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
       }

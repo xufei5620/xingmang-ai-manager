@@ -1,0 +1,220 @@
+import type { CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
+import type { SaveProblem } from '../../../pages/canvas/board/BoardHeader'
+import { addGenerated, applyResult, record, startHistory, type BoardHistory, type NodeResult } from '../../../pages/canvas/board/board-history'
+import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, scaledHeight, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
+import { ask, findOperationNode, findOutput, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
+
+const saveDelay = 800
+
+export interface BoardSnapshot {
+  /** 只给界面当 key 用：新画布第一次存上、有了编号，也不重新打开一遍。 */
+  readonly key: string
+  readonly projectId?: string
+  readonly name: string
+  readonly history: BoardHistory
+  readonly prompt: string
+  readonly saveProblem?: SaveProblem
+}
+
+export interface BoardSessionOptions {
+  /** 同一个人续期以后接口会换一份，每次都拿最新的。 */
+  api(): CanvasApi
+  changed(): void
+  /** 再放就超过一张画布能存的数了，这一下没有算数。 */
+  full(): void
+  pictureSize(assetId: string): Promise<{ readonly width: number; readonly height: number } | null>
+}
+
+export interface BoardSession {
+  read(): BoardSnapshot
+  /** 有没有往里放过东西。空的新画布不建文件。 */
+  isEmpty(): boolean
+  update(change: (history: BoardHistory) => BoardHistory): void
+  setPrompt(prompt: string): void
+  rename(name: string): Promise<string | null>
+  /** 现在就存，等它存完。交回画布编号；没存上回 null。 */
+  save(): Promise<string | null>
+  /** 有没存的才存。空的新画布不会因为它建出文件来。 */
+  flush(): Promise<void>
+  /** 交回有几张放不下。 */
+  place(placement: Omit<PicturePlacement, 'pictures'> & { readonly pictures: readonly NewPicture[] }): number
+  /** 登记好的一轮放上画布：每张图一格。交回有几张放不下。 */
+  placeTurn(turn: CanvasTurn, placement: Omit<PicturePlacement, 'pictures'>, ratio: string | undefined): number
+  retryNode(nodeId: string, turn: CanvasTurn): void
+  applyTurn(turn: CanvasTurn): void
+  /** 手上的几轮。 */
+  turns(): readonly CanvasTurn[]
+  /** 从记录里读回来的。`before` 是开始读的时候手上的样子：之后变过的是刚收到的，比读回来的新，不用它盖。 */
+  applyTurns(loaded: readonly CanvasTurn[], before: readonly CanvasTurn[]): void
+  findTurn(nodeId: string): { readonly turn: CanvasTurn; readonly outputId: string } | null
+  /** 删掉以后不再存，不然刚删的又写回去。 */
+  close(): void
+}
+
+/**
+ * 打开着的一张画布。改动攒一小会儿存一次，一次一次排队存，后面的不会比前面的先落盘。
+ * 切到别的页面、别的画布它都还在，晚到的图照样写进自己这一张。
+ */
+export function createBoardSession(options: BoardSessionOptions, opened?: CanvasProjectSnapshot): BoardSession {
+  let snapshot: BoardSnapshot = {
+    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? '新画布', prompt: '',
+    history: startHistory(opened ? toBoardDocument(opened.document) : emptyBoard),
+  }
+  let revision = opened?.revision ?? 0
+  let dirty = false
+  let closed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let queue: Promise<unknown> = Promise.resolve()
+  let turns: readonly CanvasTurn[] = []
+
+  function set(change: Partial<BoardSnapshot>): void {
+    snapshot = { ...snapshot, ...change }
+    options.changed()
+  }
+
+  function schedule(): void {
+    dirty = true
+    if (timer === undefined && !closed) timer = setTimeout(() => void save(), saveDelay)
+  }
+
+  function enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const next = queue.then(work, work)
+    queue = next.catch(() => undefined)
+    return next
+  }
+
+  async function writeOnce(): Promise<string | null> {
+    if (closed) return null
+    if (!snapshot.projectId) {
+      const created = await ask(() => options.api().createProject({}))
+      if (!created.ok) {
+        set({ saveProblem: 'failed' })
+        return null
+      }
+      revision = created.data.revision
+      set({ projectId: created.data.projectId, name: created.data.name })
+    }
+    const { projectId } = snapshot
+    if (!projectId) return null
+    if (!dirty) return projectId
+    dirty = false
+    const document = savedDocument(snapshot.history.present)
+    const saved = await ask(() => options.api().saveProject({ projectId, baseRevision: revision, document }))
+    if (saved.ok) {
+      revision = saved.data.revision
+      if (snapshot.saveProblem) set({ saveProblem: undefined })
+      return projectId
+    }
+    dirty = true
+    set({ saveProblem: saved.error.code === 'CHANGED_ELSEWHERE' ? 'changed-elsewhere' : 'failed' })
+    return null
+  }
+
+  function save(): Promise<string | null> {
+    if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
+    return enqueue(writeOnce)
+  }
+
+  function update(change: (history: BoardHistory) => BoardHistory, stored = true): void {
+    const history = change(snapshot.history)
+    if (history === snapshot.history) return
+    // 撤销、把删掉的拿回来也会变多。超过一格，主进程就整份不收，后面改的全都存不上。
+    if (history.present.nodes.length > Math.max(maximumNodes, snapshot.history.present.nodes.length)) return options.full()
+    const edited = history.present !== snapshot.history.present
+    set({ history })
+    if (edited && stored) schedule()
+  }
+
+  /** 出来的图多半不是占位的那个形状，按图本来的比例改高，不裁掉一截。 */
+  async function fitPicture(nodeId: string, assetId: string): Promise<void> {
+    const size = await options.pictureSize(assetId)
+    const node = snapshot.history.present.nodes.find(({ id }) => id === nodeId)
+    if (!size || node?.assetId !== assetId) return
+    const height = scaledHeight(node.width, size.width, size.height)
+    if (Math.abs(height - node.height) > 2) update((history) => applyResult(history, nodeId, { height }))
+  }
+
+  function applyTo(node: BoardNode, result: NodeResult): void {
+    const changed = (Object.keys(result) as (keyof NodeResult)[]).filter((key) => node[key] !== result[key])
+    if (changed.length === 0) return
+    // 扣没扣费不进画布文件，重新打开时从生成记录里补回来。光补它不算改过，不能只看了一眼就变成「刚刚编辑」。
+    update((history) => applyResult(history, node.id, result), changed.some((key) => key !== 'charge'))
+    if (result.assetId !== undefined) void fitPicture(node.id, result.assetId)
+  }
+
+  function applyTurn(turn: CanvasTurn): void {
+    turns = putTurn(turns, turn)
+    for (const output of turn.outputs) {
+      const node = findOperationNode(snapshot.history, output.outputId)
+      if (node) applyTo(node, toNodeResult(output))
+    }
+  }
+
+  return {
+    read: () => snapshot,
+    isEmpty: () => snapshot.projectId === undefined && snapshot.history.present.nodes.length === 0,
+    update: (change) => update(change),
+    setPrompt: (prompt) => set({ prompt }),
+    async rename(name) {
+      if (!await save()) return '没有存上，名字没有改，请稍后再试。'
+      return enqueue(async () => {
+        const { projectId } = snapshot
+        if (!projectId || closed) return null
+        const result = await ask(() => options.api().renameProject({ projectId, name }))
+        if (!result.ok) return result.error.customerMessage
+        revision = result.data.revision
+        set({ name })
+        return null
+      })
+    },
+    save,
+    async flush() {
+      if (dirty) await save()
+      else await queue
+    },
+    place(placement) {
+      const left = placement.pictures.length - countFitting(snapshot.history.present, placement)
+      update((history) => record(history, placePictures(history.present, placement, () => crypto.randomUUID())))
+      return left
+    },
+    placeTurn(turn, placement, ratio) {
+      const pictures = turn.outputs.map(({ outputId }): NewPicture => ({ id: crypto.randomUUID(), state: 'running', operationId: outputId, ratio }))
+      const left = pictures.length - countFitting(snapshot.history.present, { ...placement, pictures })
+      update((history) => addGenerated(history, { ...placement, pictures }, () => crypto.randomUUID()))
+      // 图可能比登记的回话先到：格子放好以后，把已经收到的那一份再对一遍。
+      applyTurn(turns.find(({ turnId }) => turnId === turn.turnId) ?? turn)
+      void save()
+      return left
+    },
+    retryNode(nodeId, turn) {
+      const [output] = turn.outputs
+      if (!output) return
+      update((history) => applyResult(history, nodeId, { state: 'running', charge: undefined, operationId: output.outputId }))
+      applyTurn(turns.find(({ turnId }) => turnId === turn.turnId) ?? turn)
+      void save()
+    },
+    applyTurn,
+    turns: () => turns,
+    applyTurns(loaded, before) {
+      for (const turn of loaded) {
+        const held = turns.find(({ turnId }) => turnId === turn.turnId)
+        if (!held || before.includes(held)) applyTurn(turn)
+      }
+      // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。
+      for (const node of snapshot.history.present.nodes) {
+        if (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId))) applyTo(node, { state: 'failed', charge: 'unknown' })
+      }
+    },
+    findTurn(nodeId) {
+      const operationId = snapshot.history.present.nodes.find(({ id }) => id === nodeId)?.operationId
+      const found = operationId === undefined ? undefined : findOutput(turns, operationId)
+      return found ? { turn: found.turn, outputId: found.output.outputId } : null
+    },
+    close() {
+      closed = true
+      if (timer !== undefined) clearTimeout(timer)
+      timer = undefined
+    },
+  }
+}

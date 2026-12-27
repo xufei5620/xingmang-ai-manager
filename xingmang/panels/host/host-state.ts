@@ -1,3 +1,4 @@
+import { formatBalance } from '../app/balance'
 import type { DesktopPlatform } from '../app/types'
 import type { HeroPreferences } from '../pages/home/types'
 import type {
@@ -118,7 +119,8 @@ export function applySessionSnapshot(current: HostUiState, session: AccountSessi
     return {
       ...(samePerson ? known : signOut(known)),
       phase: 'signed-in',
-      accountName: displayNameOf(session.account),
+      // 续上登录的结果里没有客户取的名字，同一个人就留着读到过的。
+      accountName: samePerson && !session.account.displayName?.trim() ? current.accountName : displayNameOf(session.account),
       authenticated: true,
       accountUserId: session.account.userId,
       siteId,
@@ -221,16 +223,29 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     apply(updater)
     // 过期时人没变，内容留着；真退出、换了人才清。
     const owner = ownerOf(state)
-    if (owner !== ownerOf(before)) options.chat?.signIn(owner)
+    if (owner !== ownerOf(before)) {
+      options.chat?.signIn(owner)
+      if (state.phase === 'signed-in') void readName()
+    }
     else if (state.phase === 'signed-in' && before.sessionRevision !== state.sessionRevision) options.chat?.signIn(owner)
     else return
     if (state.phase === 'signed-in') void readBalance()
     else balanceRead += 1
   }
 
+  /** 登录的结果里只有登录名，客户自己取的名字要另外读；读不到就照旧显示登录名。 */
+  async function readName(): Promise<void> {
+    const result = await bridge.account.getProfile().catch(() => undefined)
+    if (result?.ok) applyName(result.data)
+  }
+
+  function applyName(profile: AccountBasicProfile) {
+    apply((current) => current.accountUserId === profile.userId ? { ...current, accountName: displayNameOf(profile) } : current)
+  }
+
   function applyBalance(balance: BillingBalanceSnapshot) {
     apply((current) => applyBalanceSnapshot(current, balance))
-    options.chat?.noteBalance(balance.displayAmount, `¥${balance.displayAmount.toFixed(2)}`)
+    options.chat?.noteBalance(balance.displayAmount, formatBalance(String(balance.displayAmount)))
   }
 
   async function readBalance(): Promise<string | undefined> {
@@ -271,7 +286,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
         // 登录还在的，跟着来的 session-changed 会说清是谁；同一个人续上登录不能清他的东西。
         if (event.lease === null) applyAccount((current) => current.phase === 'expired' ? current : signOut(current))
       } else if (event.type === 'profile-changed') {
-        apply((current) => current.accountUserId === event.profile.userId ? { ...current, accountName: displayNameOf(event.profile) } : current)
+        applyName(event.profile)
       }
     }),
     bridge.billing.subscribe((event: BillingDomainEvent) => {

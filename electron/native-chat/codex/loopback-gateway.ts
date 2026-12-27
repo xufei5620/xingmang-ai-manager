@@ -23,7 +23,7 @@ import {
   type LoopbackTurnGateAcquireAllowed,
 } from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
-import type { NativeChatTokenUsage } from '../types'
+import { conversationTooLargeMessage, type NativeChatTokenUsage } from '../types'
 
 const DEFAULT_MAX_REQUEST_BYTES = 16 * 1024 * 1024
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -524,6 +524,10 @@ export async function startCodexLoopbackGateway(
     try {
       const bodyRead = await readBoundedRequestBody(req, maxRequestBytes)
       if (!bodyRead.ok) {
+        if (bodyRead.status === 413) {
+          activeRequestSeq = ++requestCounter
+          lastUpstreamError = { statusCode: 413, code: 'ATTACHMENT_LIMIT_EXCEEDED', message: conversationTooLargeMessage }
+        }
         writeJsonResponse(res, bodyRead.status, { error: { message: bodyRead.message, type: 'invalid_request_error' } })
         return
       }

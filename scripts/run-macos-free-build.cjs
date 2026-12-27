@@ -21,6 +21,7 @@ const {
 } = require('./merge-macos-free-artifacts.cjs')
 const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const { compressMacosDmgArtifacts } = require('./compress-macos-dmg.cjs')
+const { PRELOAD_PATH: DMG_BUSY_RETRY_PRELOAD_PATH } = require('./macos-dmg-busy-retry.cjs')
 const { createRehearsalSigningLedger } = require('./macos-published-signing-identity.cjs')
 
 const SECURITY_PATH = '/usr/bin/security'
@@ -480,6 +481,9 @@ async function runFreeMacBuild(options = {}) {
     await run('编译应用', [build.npmCliPath, 'run', 'compile'], build.baseEnvironment)
   }
   const outputClaim = claimReleaseOutputDirectory(build.outputDirectory)
+  // 两次构建都带上 --require：映像弹出时被占用的那一种失败，在 electron-builder 自己的进程里
+  // 只重打那一个映像（macos-dmg-busy-retry.cjs）。在这一层重跑 electron-builder 会把两个架构
+  // 都重新签一遍，所以不在这里重试。
   try {
     const candidate = { outputDirectory: build.outputDirectory, version: build.packageVersion }
     if (build.accelerationTargets) {
@@ -487,6 +491,7 @@ async function runFreeMacBuild(options = {}) {
       // 一次 --arm64 --x64 的构建会在不匹配的那个架构上被 beforePack 拒掉。
       for (const target of build.accelerationTargets) {
         await run(`构建 macOS 免费分发包（${target.architecture}，含私有加速线路）`, [
+          '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
           build.electronBuilderCliPath,
           '--config', 'electron-builder.config.cjs',
           '--mac', 'dmg', 'zip',
@@ -507,6 +512,7 @@ async function runFreeMacBuild(options = {}) {
       })
     } else {
       await run('构建 macOS 免费分发包', [
+        '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
         build.electronBuilderCliPath,
         '--config', 'electron-builder.config.cjs',
         '--mac', 'dmg', 'zip',

@@ -5,6 +5,7 @@ import type {
   ChatActivityRecord,
   ChatContextUsage,
   ChatMessageRecord,
+  ChatSubagentRef,
 } from '../ui-bridge/core/chat-contract'
 import type { ServiceProviderId } from './service-model'
 import type { NativeChatActionCompletedEvent, NativeChatActionStartedEvent, NativeChatTokenUsage } from './types'
@@ -12,6 +13,11 @@ import type { NativeChatActionCompletedEvent, NativeChatActionStartedEvent, Nati
 type Action = NativeChatActionStartedEvent | NativeChatActionCompletedEvent
 const MAX_OUTPUT = 8 * 1024
 const MAX_COMMAND = 4 * 1024
+
+/** Helpers are numbered within a turn. Their own names and numbers never leave the adapter. */
+export function helperRef(turnId: string, ordinal: number): ChatSubagentRef {
+  return { subagentId: `${turnId}-helper-${ordinal}`, displayName: `帮手 ${ordinal}`, taskSummary: '' }
+}
 
 export function buildStreamUserMessage(input: ChatMessageRecord, turnId: string): ChatMessageRecord {
   const { messageId, content, createdAt, skillIds, attachments } = input
@@ -98,7 +104,7 @@ export function buildActivityMessage(
       messageId: activityId, role: 'tool', turnId, content: label, createdAt, status: 'stopped',
       activity: {
         activityId, sequence, kind: command ? 'command' : 'edit-file', status: 'denied', label,
-        subagent: { subagentId: `${turnId}-helper-${ordinal}`, displayName: `帮手 ${ordinal}`, taskSummary: '' },
+        subagent: helperRef(turnId, ordinal),
       },
     }
   }

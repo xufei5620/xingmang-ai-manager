@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { uiErr, uiOk, type AccountSessionSnapshot, type UiResult } from '../../core/index'
+import { uiErr, uiOk, type AccountProfileSnapshot, type AccountSessionSnapshot, type UiResult } from '../../core/index'
 import { createFakeBalance, createFakeBridge, createFakeSession, fakeWindowState, settle, type FakeBridge } from './fake-bridge'
 import { createInitialHostState, mountHostSession, type HostUiState } from './host-state'
 
@@ -52,6 +52,18 @@ describe('host session', () => {
     session.dispose()
     expect(fake.listenerCount()).toBe(0)
     expect(chat.disconnect).toHaveBeenCalledOnce()
+  })
+
+  it('shows the name the customer chose although the sign-in only carries the login name', async () => {
+    const nameless = createFakeSession()
+    const session = { ...nameless, account: { ...nameless.account!, displayName: null } }
+    const profile = { userId: 7, username: 'member-7', displayName: '小林' } as AccountProfileSnapshot
+    const fake = createFakeBridge({ account: { getSession: async () => uiOk(session), getProfile: async () => uiOk(profile) } })
+    const { view } = mount(fake)
+    await settle()
+    expect(view.state.accountName).toBe('小林')
+    fake.emit.account({ type: 'session-changed', sessionRevision: 2, session: { ...session, sessionRevision: 2 } })
+    expect(view.state).toMatchObject({ accountName: '小林', sessionRevision: 2 })
   })
 
   it('clears the name, the balance and the chats on sign-out', async () => {
@@ -185,7 +197,7 @@ describe('host session', () => {
     await settle()
     fake.emit.billing({ type: 'balance-changed', sessionRevision: 1, balance: createFakeBalance(12.5) })
     expect(view.state.balance).toBe('12.50')
-    expect(chat.noteBalance).toHaveBeenLastCalledWith(12.5, '¥12.50')
+    expect(chat.noteBalance).toHaveBeenLastCalledWith(12.5, '$12.50')
   })
 
   describe('with a balance that never answers', () => {

@@ -10,9 +10,13 @@ export interface LoginActionsOptions {
   onSignedIn(session: AccountSessionSnapshot): void
 }
 
+/** 跟主进程那句话里写的按钮名一样。 */
+export const restartAppLabel = '重新打开星芒'
+
 type AccountFailure = UiDomainError<AccountErrorCode>
 
-function describeFailure({ code, customerMessage }: AccountFailure, field: LoginErrorState['field']): LoginActionResult {
+function describeFailure({ code, customerMessage, actionHint }: AccountFailure, field: LoginErrorState['field']): LoginActionResult {
+  if (actionHint === 'restart-app') return { error: { message: customerMessage, field, highlightBox: false, action: { label: restartAppLabel, kind: 'restart-app' } } }
   switch (code) {
     // 连不上不是客户填错了，不标红，填好的和存好的密码都留着。
     case 'NETWORK_ERROR':

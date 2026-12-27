@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench-download'
 import {
   describeDesktopBucketFallback, DesktopBucketAccessDeniedError, desktopBucketIndexMaximumAgeMs, desktopBucketIndexUrl, desktopBucketObjectsAllowed,
   desktopBucketResponseTime, desktopPackageBucketOrigin, DesktopBucketIndexStaleError, setDesktopBucketObjectAccess, setDesktopBucketObjectSigner, DesktopBucketUnavailableError, downloadDesktopBucketPackage, fetchDesktopBucketResource,
@@ -267,7 +268,8 @@ describe('desktop package bucket addresses', () => {
       'xingmang/offline/opencode/latest.json', 'xingmang/offline/antigravity-cli/windows.json',
       `xingmang/offline/antigravity-cli/macos-arm64/sha256-${sha}/agy-1.5.15-macos-arm64.tar.gz`,
       `xingmang/offline/claude-components/vm/072b6cbfe74f428a98bd86035f83b322b369d1f1/win32-x64/${'a'.repeat(64)}/rootfs.vhdx.zst`,
-      `xingmang/offline/claude-components/code/2.1.326/darwin-arm64/${'b'.repeat(64)}/claude.app.tar.zst`]) {
+      `xingmang/offline/claude-components/code/2.1.326/darwin-arm64/${'b'.repeat(64)}/claude.app.tar.zst`,
+      'xingmang/offline/speech/1/SenseVoiceSmall-Q8_0.gguf']) {
       expect(validateDesktopBucketUrl(objectUrl(key)).href).toBe(objectUrl(key))
     }
     for (const value of [
@@ -283,6 +285,9 @@ describe('desktop package bucket addresses', () => {
       objectUrl('xingmang/offline/antigravity-clix/windows.json'),
       objectUrl('xingmang/offline/antigravity/windows.json'),
       objectUrl('xingmang/offline/claude-componentsx/vm/a.zst'),
+      objectUrl('xingmang/offline/speechx/1/a.gguf'),
+      objectUrl('xingmang/offline/speech'),
+      objectUrl('xingmang/offline/speech/../../releases/a.exe'),
       objectUrl('chatgpt/%2e%2e/secret.json'),
       objectUrl('chatgpt/a b.json'),
       'https://xingmang-downloads-1342302199.cos.ap-beijing.myqcloud.com/chatgpt/latest.json',
@@ -360,6 +365,29 @@ function signedObjectUrl(objectUrlValue: string, signature = 'sig'): string {
 }
 
 describe('desktop package bucket temporary addresses', () => {
+  it.each(['access', 'signer', 'renewal'] as const)('blocks revoked workbench requests before %s', async stage => {
+    const item = release(Buffer.alloc(4096, 0x5a))
+    const denied = new Error('operator stopped')
+    let allowed = stage !== 'access'
+    const access = vi.fn(async () => {
+      if (stage === 'signer') allowed = false
+      return true
+    })
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(item.url))
+    setDesktopBucketObjectAccess(access)
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const transport = vi.fn<typeof fetch>(async () => {
+      allowed = false
+      return new Response(null, { status: 403 })
+    })
+    const guard = createWorkbenchDownloadGuard(undefined, async () => { if (!allowed) throw denied })
+    const send = guardedWorkbenchFetch(transport, guard.signal, guard.beforeDownload, guard.assertCurrent)
+    await expect(fetchDesktopBucketResource(item.url, { signal: guard.signal }, send)).rejects.toBe(denied)
+    expect(access).toHaveBeenCalledTimes(stage === 'access' ? 0 : 1)
+    expect(signedUrlFor).toHaveBeenCalledTimes(stage === 'renewal' ? 1 : 0)
+    expect(transport).toHaveBeenCalledTimes(stage === 'renewal' ? 1 : 0)
+  })
+
   it('downloads packages through the address the ticket service signed', async () => {
     const payload = Buffer.alloc(4096, 0x5a)
     const item = release(payload)

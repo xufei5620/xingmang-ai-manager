@@ -41,6 +41,7 @@ import type { StoredManagedCliKey } from './managed-cli-key-store'
 import { AppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
 import { calculateUiZoom, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
 import { attachEditContextMenu } from './context-menu'
+import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
 import { fitOversizedWindow, recoverOffscreenWindow } from './window-recovery'
@@ -119,6 +120,7 @@ import { createCanvasPriceSnapshotReader } from './canvas-price-snapshot'
 import { createCanvasWindowController } from './canvas-window'
 import { resolveCodexHomeContext } from './codex-home'
 import { runCodexContextLimitsMigration } from './codex-config-migration'
+import { recoverPendingToolRoutes } from './tool-route-recovery'
 import { runClaudeDesktopModelRepair } from './claude-desktop-model-repair'
 import { claudeDesktopStartupWorkDelayMs } from './claude-desktop-model-check'
 import { findExecutable, isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from './command-runner'
@@ -239,12 +241,15 @@ import {
   v1WindowChrome,
   windowIconFileName,
 } from './window-presentation'
+import { createUiSupportHost } from './bootstrap/ui-support-host'
 import type { UiRequestedPage } from './ui-bridge/contract'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
+import { createChatFileHost } from './bootstrap/chat-files'
 import { createUiChatHost } from './bootstrap/ui-chat'
 import { writeAtomicSafeUtf8File } from './safe-local-data'
 import { createUiRecovery, type UiCrashPageQuery, type UiRecovery } from './bootstrap/ui-recovery'
-import { createNativeChatService } from './native-chat/service'
+import { createHostedChats } from './native-chat/internal/hosted-chats'
+import { createNativeChatService, type NativeChatServiceOptions } from './native-chat/service'
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
@@ -252,6 +257,8 @@ import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-fai
 import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
+import { isRemoteControlOffered } from './remote-control/offered'
+import { sharedRemoteSystemLock } from './remote-control/system-lock'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction, type CodexRemoteResetReason } from './codex-remote-service'
 import { feishuDeveloperConsoleUrl, type CodexRemoteSnapshot } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
@@ -430,7 +437,8 @@ let resolveInitialWindowAppearance: (fallbackTheme: AppTheme) => {
   reducedMotion: boolean
 } = (theme) => ({ theme, highContrast: false, largeText: false, reducedMotion: false })
 
-function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons = false): void {
+// 必须传：新界面没有系统标题栏，去改它的颜色 Electron 会抛错，设置明明存了却报失败。
+function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButtons: boolean): void {
   const target = windowForContents(contents)
   const resolved = resolveInitialWindowAppearance(theme)
   const palette = resolveWindowPalette(theme, resolved.highContrast)
@@ -1315,15 +1323,25 @@ if (!hasSingleInstanceLock) {
     let systemTextScale: number | null | undefined
     if (process.platform === 'win32') void readWindowsTextScaleFactor().then((factor) => { systemTextScale = factor })
 
+    // 必须在第一次配置迁移之前比对换线现场。只有原件或写后结果完全相符才能恢复归属。
+    const routeRecovery = await recoverPendingToolRoutes(managerDataDirectory, rootedOptions.system.providerRoots)
+    if (routeRecovery.protected.length) {
+      runtimeLog.log('warn', 'config', 'route.recovery.protected', '上次换线未完成，已保留现有工具配置，请确认来源', {
+        providers: routeRecovery.protected,
+      })
+    }
     // Overlap the migration's asynchronous marker write with the Windows probe.
     // Both operations still complete before services and the window are created.
-    const migrationPromise = runCodexContextLimitsMigration(managerDataDirectory, rootedOptions.system.providerRoots)
+    // 未确认的内容留给客户处理，既不改文件，也不把一次性迁移记成完成。
+    const migrationPromise = routeRecovery.protected.includes('codex')
+      ? Promise.resolve(null)
+      : runCodexContextLimitsMigration(managerDataDirectory, rootedOptions.system.providerRoots)
     const windowsCliExecutionModePromise = resolveWindowsCliExecutionModeDetailed({
       isPackaged: app.isPackaged,
     })
     try {
       const migration = await migrationPromise
-      if (!migration.skipped) {
+      if (migration && !migration.skipped) {
         runtimeLog.log('info', 'config', 'codex.context-limits.migrated', 'Codex 上下文限制一次性检查已完成', {
           changedFiles: migration.files.length,
           backups: migration.backups.length,
@@ -1358,11 +1376,6 @@ if (!hasSingleInstanceLock) {
     })
     if (uiShell.activeUi === '1.0') {
       setWindowChrome(v1WindowChrome)
-      // 1.0 的设置和更新页接上之前，Mac 应用菜单里先不出这两项。
-      for (const id of ['open-updates', 'open-settings']) {
-        const item = Menu.getApplicationMenu()?.getMenuItemById(id)
-        if (item) item.visible = false
-      }
     }
     const urlPolicy = applicationUrlPolicy(uiShell)
     let uiServices: UiServicesHost | null = null
@@ -1452,6 +1465,8 @@ if (!hasSingleInstanceLock) {
     }
     let readAccountSiteId: () => string = () => 'solov'
     let readExternalClientAccountId: () => string | null = () => null
+    let readAccountRevision = () => 0
+    let readRouteAccount: () => string | null = () => null
     // Codex 有个对话太大、要客户新开对话的那条提示（codex-payload-limit.ts）：系统服务放进设置快照，下面开始盯会话记录。
     const codexPayloadNotices = createCodexPayloadNoticeBoard()
     // 客户正看着星芒时角落那张卡就够了，不另弹系统通知（同付款到账那条）。主窗口建得比这里晚，用到时才读。
@@ -1514,12 +1529,14 @@ if (!hasSingleInstanceLock) {
       appVersion: app.getVersion(),
       getRelaySiteId: () => readAccountSiteId(),
       relayEndpointRouting: toolRouting,
+      runAccountWork: (task) => accountWork.run(task),
       relayToolRouting: {
         applicationLines: () => relayRouting.lines(),
         // 历史账号没有工具线路，也就没有这几样提示。
         status: () => readAccountSiteId() === 'solov' ? toolRouteStatusBoard.status(toolRouteController.snapshot()) : undefined,
       },
       getExternalClientAccountId: () => readExternalClientAccountId(),
+      getExternalClientSessionRevision: () => readAccountRevision(),
       readCurrentManagedCliKeys: () => readCurrentManagedCliKeys(),
       readOtherManagedCliKeyAccounts: () => readOtherManagedCliKeyAccounts(),
       getToolRouteRewriteMode: () => toolRouteRewriteMode,
@@ -1540,14 +1557,17 @@ if (!hasSingleInstanceLock) {
       measureInstallLeftovers,
       ...(process.platform === 'win32'
         ? {
-            ensureWindowsUserPath: (directory: string) => ensureDirectoryOnWindowsUserPath(directory),
-            removeWindowsUserPath: (directory: string) => removeDirectoryFromWindowsUserPath(directory),
+            ensureWindowsUserPath: (directory: string, assertCurrent?: () => void, signal?: AbortSignal, receiptId?: string) =>
+              ensureDirectoryOnWindowsUserPath(directory, { assertCurrent, signal, receiptId }),
+            removeWindowsUserPath: (directory: string, receiptId?: string) =>
+              removeDirectoryFromWindowsUserPath(directory, { onlyOwnedGrok: true, receiptId }),
           }
         : {}),
       ...(process.platform === 'darwin'
         ? {
-            ensureMacosShellProfile: (reason: 'install' | 'startup') => ensureMacosShellProfile({
+            ensureMacosShellProfile: (reason: 'install' | 'startup', assertCurrent?: () => void) => ensureMacosShellProfile({
               reason,
+              assertCurrent,
               // 登录 shell 是 zsh、bash 时顺带给 fish 的那份没写上：主的那份照旧算数，这里只留一笔。
               skipped: (file, error) => runtimeLog.log('warn', 'system', 'cli.shell-profile.fish-skipped', '顺带给 fish 的终端启动设置没写上', {
                 file,
@@ -1614,17 +1634,13 @@ if (!hasSingleInstanceLock) {
       releaseCodexRemote: (action) => releaseCodexRemote(action),
       onCodexConfigChanged: () => resetCodexRemoteSession('config-changed'),
     })
-    const { unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
-      systemService,
-      readAccountSiteId: () => readAccountSiteId(),
-      onOnline: () => uiServices?.onOnline(),
-    })
     const codexPayloadWatch = startCodexPayloadWatch({
       managerDataDirectory,
       codexHome: codexContext.codexHome,
       runtimeLog,
       readAccountSiteId: () => readAccountSiteId(),
-      readAccountOwner: () => readExternalClientAccountId(),
+      readAccountOwner: () => readRouteAccount(),
+      runAccountWork: (task) => toolRouteFollowing.runPayload(task),
       routes: networkRoutes,
       systemService,
       notices: codexPayloadNotices,
@@ -1632,6 +1648,15 @@ if (!hasSingleInstanceLock) {
         kind === 'nearing' ? 'codexPayloadNearing' : kind === 'too-large' ? 'codexPayloadLineTwoTooLarge' : 'codexPayloadTooLarge',
         eventKey,
       ),
+    })
+    const { toolRouteFollowing, unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
+      systemService,
+      readAccountSiteId: () => readAccountSiteId(),
+      readAccountOwner: () => readRouteAccount(),
+      runAccountWork: (task) => accountWork.run(task),
+      onFollowError: (error) => runtimeLog.exception('config', 'route.follow.failed', error),
+      onReadyAccount: codexPayloadWatch.setAccount,
+      onOnline: () => uiServices?.onOnline(),
     })
     const storedSettings = systemService.readStoredConfig()
     const sessionsService = new CodexSessionsService({
@@ -1944,6 +1969,7 @@ if (!hasSingleInstanceLock) {
       },
       onOpenUpdates: () => { deliverToMainWindow('onNavigate', 'updates') },
       onError: (error) => runtimeLog.exception('window', 'notification.failed', error),
+      onCustomerLimited: () => runtimeLog.log('warn', 'window', 'notification.limited', '短时间内系统通知过多，后面的先不弹出'),
       iconPath: path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'),
       readAutoUpdate: () => updaterService.autoUpdateEnabled(),
     })
@@ -2214,6 +2240,7 @@ if (!hasSingleInstanceLock) {
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
         readActive: () => accountSessionStore.read() } : undefined,
       quiesce: async () => {
+        toolRouteFollowing.setAccount(null)
         if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
         // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
         // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
@@ -2252,6 +2279,7 @@ if (!hasSingleInstanceLock) {
       // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条），
       // 且工作台须按真实在用账号会话重新收敛（不能在 quiesce 后永久停在未登录态）。
       onTransitionSettled: () => {
+        toolRouteFollowing.setAccount(readRouteAccount())
         const currentSiteId = accounts.getSiteId()
         const currentSession = accounts.client.getSessionState()
         uiServices?.onTransitionSettledBeforePaymentResume()
@@ -2269,6 +2297,7 @@ if (!hasSingleInstanceLock) {
         // 没连上、正等着重试（这时当前的站还是开机时那个没登录的星芒账号）。
         relayRouteController.ensureWatching(siteId)
         if (state.restoring) relayRouteController.ensureWatching(state.restoring.account.siteId)
+        toolRouteFollowing.setAccount(readRouteAccount())
         const sessionRevision = accounts.client.getSessionRevision!()
         const identity = buildAccountIdentity(siteId, state.account?.userId, sessionRevision)
         uiServices?.onAccountChanged()
@@ -2416,6 +2445,15 @@ if (!hasSingleInstanceLock) {
     readExternalClientAccountId = () => {
       const state = accountService.getSessionState()
       return state.authenticated && state.account ? externalClientOwner(accounts.getSiteId(), state.account.userId) : null
+    }
+    readAccountRevision = () => accountService.getSessionRevision!()
+    readRouteAccount = () => {
+      // 迟到重试提交新会话时，候选对象要等回调结束才释放。以已提交的会话为准。
+      if (previewOnboarding || accounts.stalledAccount()) return null
+      const state = accountService.getSessionState()
+      return state.authenticated && state.account
+        ? buildAccountIdentity(accounts.getSiteId(), state.account.userId, readAccountRevision())
+        : null
     }
     // 匿名使用统计（usage-stats.ts，yoyo 10-26 选的「推荐档」）：每天最多发成一次版本、系统、装了哪些工具、
     // 更新和安装成没成功、卡住几次，不带账号和电脑编号。开关 usageStatsEnabled 在上面接反馈报告那里。
@@ -3026,7 +3064,7 @@ if (!hasSingleInstanceLock) {
     // 遥控连不回去时不去探程序包，省得每条遥控消息都跟着试一次能不能写。
     // 状态文件关掉了闲时装（remote-features.ts）也不说，跳框器那边同一条（unattended）。
     const refreshIdleInstall = () => {
-      updaterService.setIdleInstall(codexRemote.idleInstallHold() !== 'drops' && !remoteFeatures.isOff('mac-idle-install')
+      updaterService.setIdleInstall(codexRemote.idleInstallHold() !== 'drops' && sharedRemoteSystemLock.holder() !== 'current' && !remoteFeatures.isOff('mac-idle-install')
         && installUnattended(updaterService.getState().installMethod))
     }
     // 托盘那一项「关掉手机遥控」跟着有没有渠道开着走，「打开手机遥控」跟着都关着时齐没齐走（YF-8）。
@@ -3050,6 +3088,7 @@ if (!hasSingleInstanceLock) {
       codexEnv: rootedOptions.codexExtensions.env,
       providerRoots: rootedOptions.system.providerRoots,
       windowsExecution: windowsCliExecution,
+      newInterface: uiShell.activeUi === '1.0' && isRemoteControlOffered(app.isPackaged),
       enqueueLaunch: (launch) => systemService.enqueueCodexRemoteLaunch(launch),
       onStateChanged: (snapshot) => {
         codexRemoteKeepAwake.observe(snapshot)
@@ -3081,6 +3120,11 @@ if (!hasSingleInstanceLock) {
     const unsubscribeRemoteFeatureFollowers = remoteFeatures.subscribe(() => {
       void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
       void orcaWorkbenchHost.syncRemoteFeatureEnabled().catch((cause: unknown) => runtimeLog.exception('workbench', 'workbench.feature-sync.failed', cause))
+      refreshIdleInstall()
+      applicationTray?.updateSnapshot()
+    })
+    // 1.0 的手机遥控开了、关了：托盘那一行、「下好了」那句跟着变。
+    const unsubscribeRemoteSystemLock = sharedRemoteSystemLock.subscribe(() => {
       refreshIdleInstall()
       applicationTray?.updateSnapshot()
     })
@@ -3280,7 +3324,7 @@ if (!hasSingleInstanceLock) {
       onAccountSubscription: (subscription) => { latestTraySubscription = subscription; applicationTray?.updateSnapshot() },
       setWindowMode,
       setWindowTheme: (contents, theme) => {
-        setWindowTheme(contents, theme)
+        setWindowTheme(contents, theme, uiShell.customWindowButtons)
         const appearance = systemService.readStoredConfig()
         const resolved = resolveInitialWindowAppearance(theme)
         canvasController.setAppearance({
@@ -3408,7 +3452,7 @@ if (!hasSingleInstanceLock) {
       },
     }) : null
     quitCleanup.add('ui-recovery', () => uiRecovery?.dispose())
-    const nativeChat = uiShell.activeUi === '1.0' ? createNativeChatService({
+    const nativeChatOptions: NativeChatServiceOptions = {
       currentLease: () => resolveOrcaAccountLeaseFromSession(
         accounts.getSiteId(),
         accounts.client.getSessionState(),
@@ -3420,6 +3464,10 @@ if (!hasSingleInstanceLock) {
         const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
         return result.canceled ? null : result.filePaths[0] ?? null
       },
+      ...createChatFileHost(() => managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null),
+      deepSeekStateDirectory: path.join(managerDataDirectory, 'codexhost'),
+      log: (event, detail) => runtimeLog.log('warn', 'main', event, '对话记录读取失败', detail),
+      onTiming: (timing) => runtimeLog.log('info', 'main', 'native-chat.timing', '对话各步用时', timing),
       accountService,
       getAccountGroupHints: readAccountGroupHints,
       // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
@@ -3430,9 +3478,12 @@ if (!hasSingleInstanceLock) {
       bundledDeepSeekCodexModelCatalogPath: resolveBundledDeepSeekCodexModelCatalogPath(app.getAppPath()),
       isPackaged: app.isPackaged,
       windowsExecutionMode: windowsCliExecutionMode,
-    }) : null
-    const uiChat = nativeChat ? createUiChatHost({
+    }
+    const nativeChat = uiShell.activeUi === '1.0' ? createNativeChatService(nativeChatOptions) : null
+    const hostedChats = nativeChat ? createHostedChats(nativeChatOptions, nativeChat) : null
+    const uiChat = nativeChat && hostedChats ? createUiChatHost({
       service: nativeChat,
+      hostedChats,
       onInstallationQueueChange: (listener) => systemService.onInstallationQueueChange(listener),
       onRouteChange: (listener) => relayRouteController.subscribe(listener),
       onError: (error) => runtimeLog.exception('ipc', 'ui-chat.tools-changed.failed', error),
@@ -3466,6 +3517,7 @@ if (!hasSingleInstanceLock) {
         realmAccounts: accounts,
         credentialsStore: (siteId) => ensureBusiness(siteId).accountCredentialStore,
         supportsRememberLogin: () => credentialPersistence === 'durable',
+        writeSensitiveClipboard: (text) => sensitiveClipboard.write(text),
         // 跟经典界面的「退出登录」（ipc/handlers/account.ts）停的是同一批。
         stopAccountWork: () => {
           const business = currentBusiness()
@@ -3517,6 +3569,8 @@ if (!hasSingleInstanceLock) {
         showMainWindow: () => showMainWindow(),
         systemService,
         nativeChat,
+        whenChatReady: () => uiChat?.whenReady() ?? Promise.resolve(),
+        hostedChats: () => hostedChats,
         launch: { currentVersion: app.getVersion(), hadPriorRun, installedRelease },
         hostOptions,
         currentBusiness,
@@ -3525,8 +3579,26 @@ if (!hasSingleInstanceLock) {
         notify: (request) => hostNotifier()(request),
         sessionFetch,
         routedRelayFetch,
+        // 没人看着时用的模型接好以后，换成返回那一份。
+        unattendedModel: () => null,
+        windowsExecution: windowsCliExecution,
+        remoteFeatures,
+        support: createUiSupportHost({
+          diagnostics,
+          packageSite,
+          codexContext,
+          runtimeLog,
+          readServiceStatus: async () => await serviceStatusMonitor?.refresh() ?? null,
+          mainWindow: () => managedMainWindow,
+        }),
       },
     })
+    // 注册已绑定工具的账号钩子。只等真实的恢复请求，界面可提前显示的超时信号不能解锁配置写入。
+    // 恢复迟到或首次恢复失败时，后续账号变化仍会唤起同一队列。
+    void accountSessionReady.then(() => {
+      toolRouteFollowing.setAccount(readRouteAccount())
+      toolRouteFollowing.setReady()
+    }).catch((error) => runtimeLog.exception('config', 'route.startup.failed', error))
     quitCleanup.add('cli-hook-events', () => cliHookEvents.dispose())
     quitCleanup.add('keep-awake', () => {
       cliKeepAwake.dispose()
@@ -3581,6 +3653,7 @@ if (!hasSingleInstanceLock) {
     // 等你同意的一律拒绝，停掉渠道连接和 Codex 进程；放在 IPC 之后，界面不会再点到它。
     quitCleanup.add('codex-remote', () => {
       unsubscribeRemoteFeatureFollowers()
+      unsubscribeRemoteSystemLock()
       codexRemote.dispose()
     })
     quitCleanup.add('business-services', () => {
@@ -3783,7 +3856,7 @@ if (!hasSingleInstanceLock) {
       toolsWorking: () => cliKeepAwake.tools().length > 0,
       accelerationActive: () => acceleration?.hasPossibleSession() === true,
       // 遥控开着、重开以后又不会自己连回去，就不在闲时重启：人在外面开不了（YK-2）。
-      remoteControlActive: () => codexRemote.idleInstallHold() === 'drops',
+      remoteControlActive: () => codexRemote.idleInstallHold() === 'drops' || sharedRemoteSystemLock.holder() === 'current',
       // 开了「打开星芒时自动打开遥控」的重开会自己连回去，只等手上没活、半小时没收到手机消息（YR-3）。
       remoteControlBusy: () => codexRemote.idleInstallHold() === 'busy',
       // 视频剪辑页、画布出的视频，连同登录时接着取回来的：重启会打断，交给服务端的照样扣钱。
@@ -3874,6 +3947,13 @@ if (!hasSingleInstanceLock) {
       trayAvailable: () => applicationTray?.available ?? false,
       requestCloseDecision: async () => {
         const trayReady = applicationTray?.available ?? false
+        // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
+        if (trayReady) {
+          const running = uiServices?.activeWork().reduce((total, { count }) => total + count, 0) ?? 0
+          const installing = resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) ? 1 : 0
+          const choice = await askUiCloseChoice({ runningTaskCount: running + installing })
+          if (choice) return choice
+        }
         const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady)
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: '关闭星芒AI管理工具', message: '关闭窗口后如何处理？',
@@ -3886,6 +3966,7 @@ if (!hasSingleInstanceLock) {
         const decision = trayReady ? result.response === 0 ? 'hide' : result.response === 1 ? 'quit' : 'cancel' : result.response === 0 ? 'quit' : 'cancel'
         return { decision, remember: result.checkboxChecked }
       },
+      dismissCloseDecision: dismissUiCloseChoice,
       rememberCloseBehavior: async (closeBehavior) => {
         await systemService.updateStoredConfig({ version: 2, closeBehavior })
         runtimeLog.log('info', 'window', 'close.remembered', closeBehavior === 'tray' ? '以后点关闭直接缩到托盘' : '以后点关闭直接退出')
@@ -4319,11 +4400,11 @@ if (!hasSingleInstanceLock) {
           acceleration: trayAcceleration?.entry() ?? null,
           keepAwakeLabel: trayKeepAwakeLabel({
             tools: cliKeepAwake.tools().map((tool) => isProviderId(tool) ? cliCatalog[tool].name : tool),
-            remoteControl: codexRemoteKeepAwake.holding(),
+            remoteControl: codexRemoteKeepAwake.holding() || sharedRemoteSystemLock.holder() === 'current',
             installing: installKeepAwake.reasons().includes('install'),
             downloadingUpdate: installKeepAwake.reasons().includes('update-download'),
           }),
-          remoteControlOn: codexRemote.hasEnabledChannel(),
+          remoteControlOn: codexRemote.hasEnabledChannel() || sharedRemoteSystemLock.holder() === 'current',
           remoteControlReady: trayRemoteControlReady,
         }
       },
@@ -4335,9 +4416,9 @@ if (!hasSingleInstanceLock) {
         if (id === 'codexDesktop' || isProviderId(id)) deliverToMainWindow('onLaunchTool', id)
       },
       onAccelerationToggle: () => trayAcceleration?.toggle(),
-      onRemoteControlOff: () => {
+      onRemoteControlOff: async () => {
         runtimeLog.log('info', 'codex-remote', 'remote.tray-off', '托盘里点了关掉手机遥控')
-        return codexRemote.disableAllChannels()
+        await Promise.all([codexRemote.disableAllChannels(), sharedRemoteSystemLock.turnOff()])
       },
       // 打不开时窗口多半缩在托盘里、没人看设置页：弹一条系统通知说原因；通知被关掉时 Windows 退到托盘气泡。
       onRemoteControlOn: async () => {
@@ -4353,7 +4434,7 @@ if (!hasSingleInstanceLock) {
       // 主窗口缩到托盘之后渲染层那边的加速轮询是停的，菜单弹出来这一刻是唯一
       // 能把剩余时长读新的时机；读一次，不起定时器。
       onMenuOpen: () => { trayAcceleration?.refresh() },
-      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup'] as const, offersToolLaunch: false } : {}),
+      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup', 'settings', 'updates'] as const, offersToolLaunch: false } : {}),
       ...(uiShell.trayUiSwitch
         ? {
             uiSwitchLabel: uiShell.trayUiSwitch.label,

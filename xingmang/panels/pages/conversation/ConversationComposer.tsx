@@ -4,7 +4,7 @@ import { ContextRing } from '../../ui/ContextRing'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
-import type { ComposerProps } from '../home/Composer'
+import { pasteFiles, type ComposerProps } from '../home/Composer'
 import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, VoiceMenu } from '../home/ComposerMenus'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip } from '../home/composer-state'
 import type { ComposerProvider, ComposerSelection } from '../home/types'
@@ -76,7 +76,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
   const { provider, selection, openFeatures, voice, running, stopping, onUpload, onFolderChange, onCompact } = props
   const { model, efforts, effort, permission } = resolveComposer(provider, selection)
   const chips = buildComposerChips({ ...props, planMode: Boolean(selection.planMode) })
-  const sendBlock = findSendBlock(provider, selection, props.attachments)
+  const sendBlock = props.sendBlockedBy ?? (props.sendsWhenReady ? undefined : findSendBlock(provider, selection, props.attachments))
   const ready = !running && props.text.trim().length > 0 && sendBlock === undefined
   const effortNotice = efforts.length > 0 && !effort ? `思考强度未选择，将使用 ${provider.name} 的默认设置` : undefined
   const notice = sendBlock ?? selection.notice ?? effortNotice
@@ -132,7 +132,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
           {provider.imageNotice && !sendBlock && props.attachments.some(({ image }) => image) && <small>{provider.imageNotice}</small>}
         </div>
       )}
-      <textarea ref={props.textareaRef} rows={1} value={props.text} placeholder={prompt} aria-label={prompt} onChange={(event) => props.onTextChange(event.target.value)} onKeyDown={sendOnEnter} />
+      <textarea ref={props.textareaRef} rows={1} value={props.text} placeholder={prompt} aria-label={prompt} onChange={(event) => props.onTextChange(event.target.value)} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, props.onPasteFiles)} />
       {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
       <div className="conversation-composer-toolbar">
         {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}

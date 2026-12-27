@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 界面与后端统一接口方法全集（共 117 项：对话 29、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 22、第一次打开 11）。
+ * M1-01 界面与后端统一接口方法全集（共 137 项：对话 33、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
 export const UI_BACKEND_METHOD_IDS = [
@@ -23,6 +23,10 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.updateConversationOptions',
   'chat.sendMessage',
   'chat.stopTurn',
+  'chat.updateConversation',
+  'chat.removeConversation',
+  'chat.exportConversation',
+  'chat.resetConversationRecords',
   'chat.respondInteractiveRequest',
   'chat.openInNativeApp',
   'chat.forkConversationToCli',
@@ -93,6 +97,7 @@ export const UI_BACKEND_METHOD_IDS = [
   'account.getSession',
   'account.login',
   'account.submitTwoFactorCode',
+  'account.cancelTwoFactorLogin',
   'account.reauthenticate',
   'account.getRememberedLogin',
   'account.clearRememberedLogin',
@@ -100,6 +105,7 @@ export const UI_BACKEND_METHOD_IDS = [
   'account.register',
   'account.sendPasswordResetCode',
   'account.resetPassword',
+  'account.copyResetTemporaryPassword',
   'account.listSavedAccounts',
   'account.switchSavedAccount',
   'account.removeSavedAccount',
@@ -122,6 +128,20 @@ export const UI_BACKEND_METHOD_IDS = [
   'firstRun.dismissUpgradeNotice',
   'firstRun.openArtifact',
   'firstRun.subscribe',
+  'coding.getWorkspace',
+  'coding.addProject',
+  'coding.removeProject',
+  'coding.restoreProject',
+  'coding.createConversation',
+  'coding.openConversation',
+  'coding.saveLayout',
+  'coding.openFolder',
+  'coding.listChanges',
+  'coding.setChangeViewed',
+  'coding.addTask',
+  'coding.setTaskDone',
+  'coding.assignTask',
+  'coding.subscribe',
 ] as const
 
 export type UiBackendMethodId = (typeof UI_BACKEND_METHOD_IDS)[number]
@@ -220,6 +240,26 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '核对进行中轮次标识后即时中止流式生成，仅发出唯一停止终态事件。',
+  },
+  'chat.updateConversation': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只改星芒列表里的名字和置顶，不改工具自己的记录。',
+  },
+  'chat.removeConversation': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只从星芒列表移除，工具自己的记录不动；正在回答时拒绝。',
+  },
+  'chat.exportConversation': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '主进程弹保存框并写文件，界面拿不到保存位置。',
+  },
+  'chat.resetConversationRecords': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只在本机对话列表打不开时可用，旧文件保留。',
   },
   'chat.respondInteractiveRequest': {
     sites: { xm: 'supported', api: 'supported' },
@@ -571,6 +611,16 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
     note: '仅星芒账号域支持提交两步验证码完成登录，历史账号域不支持。',
   },
+  'account.cancelTwoFactorLogin': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'supported' },
+    note: '只放下还没输完的两步验证，不联网，不影响登录着的账号。',
+  },
+  'account.copyResetTemporaryPassword': {
+    sites: { xm: 'supported', api: 'unsupported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'supported' },
+    note: '由主进程写进剪贴板，界面拿不到明文；历史账号域没有找回密码，没有可复制的。',
+  },
   'account.reauthenticate': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
@@ -715,5 +765,75 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '第一次打开状态事件总线，主进程独立通道待后续批次接入。',
+  },
+  'coding.getWorkspace': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按账号读回项目、对话、窗口摆法和任务。',
+  },
+  'coding.addProject': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '打开系统的选择框；选了已有的文件夹给回原来那个项目，移除过的一起回来。',
+  },
+  'coding.removeProject': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只是不再列出来，文件、对话和任务都留着；有对话在进行或等客户处理时拒绝。',
+  },
+  'coding.restoreProject': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '撤销刚才的移除。',
+  },
+  'coding.createConversation': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '在项目文件夹里新开一段普通对话，走首页那一份对话服务，不发消息，不产生费用。',
+  },
+  'coding.openConversation': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '重新打开软件以后先把以前的对话接回来，再读内容。',
+  },
+  'coding.saveLayout': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '记住窗口怎么摆，不发事件。',
+  },
+  'coding.openFolder': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '用系统的文件管理器打开项目文件夹。',
+  },
+  'coding.listChanges': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只读，跟项目自己的版本记录比；没有版本记录、没装 Git、以管理员身份运行时说明原因。',
+  },
+  'coding.setChangeViewed': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '「已查看」跟着改动的编号走，内容变了就不算看过。',
+  },
+  'coding.addTask': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '任务存好了才算加上。',
+  },
+  'coding.setTaskDone': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '划掉或改回待处理。',
+  },
+  'coding.assignTask': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只开一段新对话，发不发由客户定。',
+  },
+  'coding.subscribe': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '项目、对话、任务有一样变了就给完整的一份。',
   },
 }

@@ -57,6 +57,8 @@ export interface TurnStop {
   customerMessage?: string
   /** 老记录里没有这一项时当作做过，避免把同一句话从头再来一遍、再扣一次钱。 */
   hasProgress: boolean
+  /** 停之前已经发出过请求，再来一次可能又扣一次钱。 */
+  requestSent?: boolean
 }
 
 export interface TranscriptTurn {
@@ -169,7 +171,7 @@ function isTurnEnd({ role, status, stopReason, activity }: ChatMessageRecord): b
   return stopReason !== undefined || (activity === undefined && role !== 'tool' && (status === 'stopped' || status === 'failed'))
 }
 
-function readStop(messages: ReadonlyArray<ChatMessageRecord>, fallback: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress'> | undefined): TurnStop | undefined {
+function readStop(messages: ReadonlyArray<ChatMessageRecord>, fallback: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress' | 'lastStopRequestSent'> | undefined): TurnStop | undefined {
   const marked = findLast(messages, ({ failure }) => failure !== undefined) ?? findLast(messages, isTurnEnd)
   if (marked) {
     const reason = marked.stopReason ?? findLast(messages, ({ stopReason }) => stopReason !== undefined)?.stopReason
@@ -179,17 +181,18 @@ function readStop(messages: ReadonlyArray<ChatMessageRecord>, fallback: Pick<Cha
       code: marked.failure?.code,
       customerMessage: marked.failure?.customerMessage,
       hasProgress: marked.hasProgress ?? findLast(messages, ({ hasProgress }) => hasProgress !== undefined)?.hasProgress ?? true,
+      requestSent: findLast(messages, ({ requestSent }) => requestSent !== undefined)?.requestSent,
     }
   }
   // 对话上这一份在下一轮开始时就清掉，有它就是这一轮停在半路。前面有没有说完的话都不影响。
   if (!fallback?.lastStopReason) return undefined
-  return { byCustomer: fallback.lastStopReason === 'user-stopped', reason: fallback.lastStopReason, hasProgress: fallback.lastStopHasProgress ?? true }
+  return { byCustomer: fallback.lastStopReason === 'user-stopped', reason: fallback.lastStopReason, hasProgress: fallback.lastStopHasProgress ?? true, requestSent: fallback.lastStopRequestSent }
 }
 
 interface BuildTurnOptions {
   active: boolean
   /** 只给最后一轮：消息上没标原因时，用对话上记的那一份。 */
-  lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress'>
+  lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress' | 'lastStopRequestSent'>
   /** 这一轮问过客户什么。 */
   questions?: ReadonlyArray<QuestionLogEntry>
 }
@@ -201,7 +204,7 @@ function hasCustomerDecision(items: ReadonlyArray<TranscriptItem>): boolean {
 
 export function buildTurn({ turnId, messages }: TurnGroup, { active, lastStop, questions = [] }: BuildTurnOptions): TranscriptTurn {
   const user = messages.find(({ role }) => role === 'user')
-  const replies = messages.filter((message) => message !== user)
+  const replies = messages.filter((message) => message !== user && !message.question)
   const items = readItems(replies, active, questions)
   const stop = active ? undefined : readStop(replies, lastStop)
   const fileChanges = findLast(messages, (message) => message.fileChanges !== undefined)?.fileChanges

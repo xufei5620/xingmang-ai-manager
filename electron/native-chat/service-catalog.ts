@@ -4,6 +4,7 @@ import {
   buildPreferences,
   catalogAttachmentLimits,
   CatalogFault,
+  displayNames,
   emptyProvider,
   isCatalogId,
   isCatalogModel,
@@ -21,6 +22,7 @@ import type {
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
+import type { NativeChatAttachments } from './service-attachments'
 import type { IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import {
   isChatErrorCode,
@@ -43,6 +45,9 @@ export interface NativeChatCatalogDeps {
   verifyProject(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   readOptions(lease: UiAccountLease, provider: ServiceProviderId, folder?: string): Promise<NativeChatResult<NativeChatProviderOptions>>
   listAccountModels(lease: UiAccountLease, provider: ServiceProviderId): Promise<readonly string[]>
+  attachments?: Pick<NativeChatAttachments, 'limits' | 'warnings'>
+  /** Also drops what is kept about the tools below this level. */
+  forgetTool?(providerId?: ServiceProviderId): void
 }
 
 type CatalogResult<T> = Promise<UiResult<T, ChatErrorCode>>
@@ -86,15 +91,15 @@ function providerId(value: unknown): ServiceProviderId {
   throw new CatalogFault('UNSUPPORTED', '暂不支持这个对话工具。')
 }
 
-function checkAttachments(value: unknown): void {
-  if (value === undefined) return
-  if (!Array.isArray(value)) invalid()
-  if (value.length) throw new CatalogFault('UNSUPPORTED', '暂不支持随消息发送附件。')
+function attachmentIds(value: unknown): readonly string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.length > 32 || !value.every(isCatalogId)) invalid()
+  return value
 }
 
 function parseChanges(input: ChatUpdateDefaultsInput): ChatUpdateDefaultsInput {
   const changes = request(input, preferenceFields)
-  checkAttachments(changes.pendingAttachmentIds)
+  attachmentIds(changes.pendingAttachmentIds)
   if (changes.modelId != null && !isCatalogModel(changes.modelId)) invalid()
   if (changes.reasoningEffort != null && (!isCatalogId(changes.reasoningEffort) || changes.reasoningEffort.length > 64)) invalid()
   if (changes.fastMode != null && typeof changes.fastMode !== 'boolean') invalid()
@@ -130,14 +135,30 @@ function selectDefault(
   }
 }
 
+// Only our own wording goes out, never what the tool said.
+function toolFault(id: ServiceProviderId, code: ChatErrorCode, actionHint: unknown): CatalogFault {
+  return code === 'PROVIDER_UNAVAILABLE' && actionHint === 'install-tool'
+    ? new CatalogFault(code, `请在星芒里重新安装 ${displayNames[id]}。`, true)
+    : new CatalogFault(code)
+}
+
 function failure(fault: CatalogFault): UiResult<never, ChatErrorCode> {
   const safe = toChatUiError(mapErrorToNativeChatError({ code: fault.code }))
-  return { ok: false, error: { ...safe, customerMessage: fault.message } }
+  return {
+    ok: false,
+    error: { ...safe, customerMessage: fault.message, ...(fault.reinstall ? { retryable: false, actionHint: 'install-tool' } : {}) },
+  }
 }
 
 export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChatCatalog {
   function current(lease: UiAccountLease): boolean {
     try { return deps.isCurrent(lease) } catch { return false }
+  }
+
+  function withFiles(lease: UiAccountLease, options: ChatProviderOptionsSnapshot, ids: readonly string[] = []): ChatProviderOptionsSnapshot {
+    if (!deps.attachments) return options
+    const model = options.models.find(item => item.id === options.selectedModelId)
+    return { ...options, attachmentLimits: deps.attachments.limits(), attachmentWarnings: deps.attachments.warnings(lease, model, ids) }
   }
 
   function check(lease: UiAccountLease): void {
@@ -170,6 +191,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     for (const [key, entry] of known) {
       if (!id || entry.id === id) known.delete(key)
     }
+    deps.forgetTool?.(id)
   }
 
   function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {
@@ -193,19 +215,20 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     try {
       native = await deps.readOptions(lease, id, folder)
     } catch (error) {
-      if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw new CatalogFault(error.code)
+      if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw toolFault(id, error.code, error.actionHint)
       throw new CatalogFault('PROVIDER_UNAVAILABLE')
     }
     check(lease)
     if (!native.ok) {
       const code = isChatErrorCode(native.error.code) ? native.error.code : 'PROVIDER_UNAVAILABLE'
-      if (code !== 'TOOL_NOT_INSTALLED') throw new CatalogFault(code)
+      if (code !== 'TOOL_NOT_INSTALLED') throw toolFault(id, code, native.error.actionHint)
     }
     let models: readonly string[]
     try {
       models = await deps.listAccountModels(lease, id)
     } catch (error) {
-      if (!native.ok) throw new CatalogFault('TOOL_NOT_INSTALLED')
+      // Also when the tool is missing: until the account answers, nobody knows whether
+      // installing it would be of any use.
       if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw new CatalogFault(error.code)
       throw new CatalogFault('NETWORK_ERROR', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
@@ -241,7 +264,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     return {
       lease, providers: items, defaultProviderId: selection.defaultProviderId,
       missingDefaultProviderNotice: selection.missingNotice, refreshedAt: selection.updatedAt,
-      attachmentLimits: catalogAttachmentLimits(), defaultProjectFolder: { folderId, displayName, isDefaultWorkspace },
+      attachmentLimits: deps.attachments?.limits() ?? catalogAttachmentLimits(), defaultProjectFolder: { folderId, displayName, isDefaultWorkspace },
     }
   }
 
@@ -291,7 +314,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         const query = request(input, ['providerId', 'conversationId', 'pendingAttachmentIds'])
         const id = providerId(query.providerId)
         if (query.conversationId !== undefined && !isCatalogId(query.conversationId)) invalid()
-        checkAttachments(query.pendingAttachmentIds)
+        attachmentIds(query.pendingAttachmentIds)
         const index = await deps.store.read(lease)
         check(lease)
         const conversation = query.conversationId === undefined ? undefined
@@ -306,7 +329,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         }
         const provider = await probe(lease, id, conversation?.projectPath)
         const saved = conversation ?? index.defaults[id] ?? buildPreferences(null, query, deps.now())
-        return buildOptions(provider, resolvePreferences(provider, saved, query, false))
+        return withFiles(lease, buildOptions(provider, resolvePreferences(provider, saved, query, false)), query.pendingAttachmentIds)
       })
     },
     getDefaults(input) {
@@ -348,7 +371,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
           saved.reasoningEffort = null
         }
         const provider = await probe(owner, id, folder)
-        return buildOptions(provider, resolvePreferences(provider, saved, changes, true))
+        return withFiles(owner, buildOptions(provider, resolvePreferences(provider, saved, changes, true)), changes.pendingAttachmentIds)
       }, lease)
     },
   }

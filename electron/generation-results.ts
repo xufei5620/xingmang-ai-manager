@@ -1,3 +1,4 @@
+import { noteKnownWork } from './media-root-known-works'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -112,7 +113,7 @@ export async function findStashedResults(
 
 /** Caller holds the root lock. Safe to repeat after an interruption at any point. */
 export async function publishGenerationResult(
-  session: RecoverySession, root: RecoveryRoot, key: GenerationKey, asset: GenerationAsset,
+  session: Pick<RecoverySession, 'owner' | 'userData' | 'assertCurrent'>, root: RecoveryRoot, key: GenerationKey, asset: GenerationAsset,
 ): Promise<GenerationAsset> {
   const { assertCurrent, owner } = session
   const extension = path.posix.extname(asset.relativePath).slice(1)
@@ -143,8 +144,10 @@ export async function publishGenerationResult(
   ensureRecoveryDirectory(path.dirname(row))
   const saved = await readRecoveryFile(row, 64 * 1024)
   assertCurrent()
-  if (saved === null) await writeRecoveryJson(row, null, entry, assertCurrent)
-  else {
+  if (saved === null) {
+    await writeRecoveryJson(row, null, entry, assertCurrent)
+    await noteKnownWork(session, root, asset.objectId)
+  } else {
     // After a move the same row carries the new generation and its first folder.
     const known = parseStrictJson(saved, 64 * 1024)
     requireEvidence(typeof known === 'object' && known && 'source' in known
@@ -154,7 +157,7 @@ export async function publishGenerationResult(
 }
 
 /** Only after the published file and its row were both read back. */
-export function discardGenerationStash(session: RecoverySession, root: RecoveryRoot, key: GenerationKey, asset: GenerationAsset): void {
+export function discardGenerationStash(session: Pick<RecoverySession, 'assertCurrent'>, root: RecoveryRoot, key: GenerationKey, asset: GenerationAsset): void {
   const extension = path.posix.extname(asset.relativePath).slice(1)
   const file = path.join(root.directory, stashRelativePath(key, asset.objectId, extension))
   session.assertCurrent()

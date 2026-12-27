@@ -14,14 +14,16 @@ export type UpdateState =
   | { status: 'available'; version: string }
   | { status: 'downloading'; version: string; percent: number; progressLabel: string }
   | { status: 'ready'; version: string }
-  | { status: 'failed'; version: string; message: string }
+  | { status: 'failed'; version: string; message: string; failedStep?: 'install' }
 
 export interface UpdateHandlers {
   onCheck(): void
   onDownload(): void
-  onCancelDownload(): void
+  /** 不给就不能中途取消，按钮显示“正在下载”。 */
+  onCancelDownload?(): void
   onRestart(): void
-  onRestartAfterTasks(): void
+  /** 不给就由主进程自己问要不要等，这里不再问。 */
+  onRestartAfterTasks?(): void
 }
 
 interface UpdatePageProps extends UpdateHandlers {
@@ -52,7 +54,7 @@ export function describeUpdate(state: UpdateState, currentVersion: string): Upda
     case 'available': return { title: `${state.version} 可更新`, detail: current }
     case 'downloading': return { title: `正在下载 ${state.version}`, detail: state.progressLabel }
     case 'ready': return { title: `${state.version} 已下载`, detail: '重启后完成更新，任务与对话会保留' }
-    case 'failed': return { title: '下载失败', detail: state.message, failed: true }
+    case 'failed': return { title: state.failedStep === 'install' ? '安装失败' : '下载失败', detail: state.message, failed: true }
   }
 }
 
@@ -62,9 +64,11 @@ function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; o
     case 'check-failed': return <Button onClick={handlers.onCheck}>检查更新</Button>
     case 'checking': return <Button disabled>正在检查</Button>
     case 'available': return <Button variant="primary" onClick={handlers.onDownload}>下载更新</Button>
-    case 'downloading': return <Button onClick={handlers.onCancelDownload}>取消</Button>
+    case 'downloading': return handlers.onCancelDownload ? <Button onClick={handlers.onCancelDownload}>取消</Button> : <Button disabled>正在下载</Button>
     case 'ready': return <Button variant="primary" onClick={onRestart}>重启更新</Button>
-    case 'failed': return <Button variant="primary" onClick={handlers.onDownload}>重新下载</Button>
+    case 'failed': return state.failedStep === 'install'
+      ? <Button variant="primary" onClick={onRestart}>重新安装</Button>
+      : <Button variant="primary" onClick={handlers.onDownload}>重新下载</Button>
   }
 }
 
@@ -80,7 +84,7 @@ export function UpdatePage(props: UpdatePageProps) {
           <img src={props.dark ? symbolDark : symbolStandard} height={62} alt="" />
           <div role="status"><b>{summary.title}</b><small className={summary.failed ? 'failed' : undefined}>{summary.detail}</small></div>
           <Button variant="quiet" onClick={() => setDialog('notes')}>更新内容</Button>
-          <UpdateAction state={state} onCheck={props.onCheck} onDownload={props.onDownload} onCancelDownload={props.onCancelDownload} onRestart={() => props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()} />
+          <UpdateAction state={state} onCheck={props.onCheck} onDownload={props.onDownload} onCancelDownload={props.onCancelDownload} onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()} />
         </div>
         {state.status === 'downloading' && <ProgressBar percent={state.percent} label="下载进度" />}
       </SettingsCard>
@@ -101,7 +105,7 @@ export function UpdatePage(props: UpdatePageProps) {
           runningTaskCount={props.runningTaskCount}
           onLater={() => {
             closeDialog()
-            props.onRestartAfterTasks()
+            props.onRestartAfterTasks?.()
           }}
           onRestart={() => {
             closeDialog()

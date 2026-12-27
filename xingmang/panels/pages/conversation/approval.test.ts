@@ -51,4 +51,19 @@ describe('what an approval card may offer', () => {
     expect(describeApproval(details({ kind: 'edit-file', files: outside })).tags).toEqual([{ label: '涉及项目以外的文件夹', warning: true }])
     expect(describeApproval(details({ kind: 'edit-file', files: outside, showCommandReasons: [{ code: 'outside-project-folder' }] })).tags).toHaveLength(1)
   })
+
+  it('says what a patch of several kinds does, and warns before something is covered', () => {
+    const at = (displayName: string, change: 'edit' | 'delete' | 'move', more = {}) => ({ displayName, outsideProjectFolder: false, change, ...more })
+    const moved = at('a.txt', 'move', { movedToName: 'b.txt', overwritesExisting: true })
+    const view = describeApproval(details({ kind: 'delete-file', command: undefined, complete: false, files: [at('c.txt', 'delete'), moved] }))
+    expect(view).toMatchObject({ title: '更改 2 个文件', canAllow: false, tags: [{ label: '会覆盖已有文件', warning: true }] })
+    expect(describeApproval(details({ kind: 'edit-file', command: undefined, complete: false, files: [at('a.txt', 'move', { movedToName: 'b.txt' })] })))
+      .toMatchObject({ title: '移动 1 个文件', tags: [] })
+  })
+
+  it('points out files that belong to Git itself', () => {
+    const tags = (displayName: string) => describeApproval(details({ kind: 'edit-file', files: [{ displayName, outsideProjectFolder: false }] })).tags
+    for (const name of ['.git/hooks/pre-commit', '.git/config', 'vendor/.git/config']) expect(tags(name), name).toEqual([{ label: '涉及 Git 内部文件', warning: true }])
+    for (const name of ['.gitignore', '.github/ci.yml', 'my.git/a']) expect(tags(name), name).toEqual([])
+  })
 })

@@ -1,0 +1,61 @@
+import path from 'node:path'
+import { app, clipboard, dialog, nativeImage, type BrowserWindow } from 'electron'
+import { readBoundedOwnedFile } from '../ai-asset-store'
+import { readClipboardFilePaths, readClipboardPng } from '../clipboard-image'
+import type { NativeChatServiceOptions } from '../native-chat/service'
+import { writeAtomicSafeUtf8File } from '../safe-local-data'
+import type { ChatAttachmentKind } from '../ui-bridge/core/chat-contract'
+import { nativeChatImageCodec } from './ai-services'
+
+const imageExtensions = ['png', 'jpg', 'jpeg', 'webp']
+const textExtensions = ['txt', 'md', 'csv', 'json', 'log', 'xml', 'yaml', 'yml', 'html', 'css', 'js', 'ts', 'py', 'java', 'c', 'cpp', 'cs', 'go', 'rs', 'sql', 'ini', 'toml']
+
+/** 选文件框里能看见哪些。没列出来的文字文件，客户可以换成「所有文件」再选，合不合用由对话服务读过再说。 */
+export function buildAttachmentFilters(kinds: readonly ChatAttachmentKind[]): Array<{ name: string; extensions: string[] }> {
+  const images = kinds.includes('image')
+  const text = kinds.includes('text')
+  if (images && !text) return [{ name: '图片', extensions: imageExtensions }]
+  return [
+    { name: images ? '图片和文本文件' : '文本文件', extensions: [...(images ? imageExtensions : []), ...textExtensions] },
+    { name: '所有文件', extensions: ['*'] },
+  ]
+}
+
+/** 首页对话要用的系统对话框和剪贴板：加附件、导出对话。路径只在主进程里，不给界面。 */
+export function createChatFileHost(parentWindow: () => BrowserWindow | null): Required<Pick<NativeChatServiceOptions, 'attachments' | 'saveExport'>> {
+  return {
+    attachments: {
+      codec: nativeChatImageCodec,
+      readLocalFile: (filePath, maximumBytes) => readBoundedOwnedFile(filePath, maximumBytes),
+      async pickFiles(kinds) {
+        const options = {
+          title: '选择附件',
+          properties: ['openFile', 'multiSelections'] as Array<'openFile' | 'multiSelections'>,
+          filters: buildAttachmentFilters(kinds),
+        }
+        const parent = parentWindow()
+        const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
+        return result.canceled ? [] : result.filePaths
+      },
+      async readClipboardImage() {
+        const png = await readClipboardPng(clipboard)
+        if (!png) return null
+        const image = nativeImage.createFromBuffer(png)
+        return image.isEmpty() ? null : image.toPNG()
+      },
+      readClipboardFiles: () => readClipboardFilePaths(clipboard, process.platform),
+    },
+    async saveExport(fileName, markdown) {
+      const options = {
+        title: '导出对话',
+        defaultPath: path.join(app.getPath('downloads'), fileName),
+        filters: [{ name: 'Markdown', extensions: ['md'] }],
+      }
+      const parent = parentWindow()
+      const result = await (parent ? dialog.showSaveDialog(parent, options) : dialog.showSaveDialog(options))
+      if (result.canceled || !result.filePath) return false
+      await writeAtomicSafeUtf8File(result.filePath, markdown, '对话导出文件')
+      return true
+    },
+  }
+}

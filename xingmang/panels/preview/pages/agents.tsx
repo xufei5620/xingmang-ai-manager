@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { agentDrives, agentMoreTools, agentTools, withStatus } from '../../fixtures/agents'
 import { AgentsPage } from '../../pages/agents/AgentsPage'
+import { OwnKeyDialog } from '../../pages/agents/OwnKeyDialog'
 import { spaceAfter } from '../../pages/agents/agents-state'
 import { moreToolCatalog } from '../../pages/agents/more-tools'
 import type { AgentProgress, AgentStatus, AgentTool, MoreTool } from '../../pages/agents/types'
@@ -21,6 +22,7 @@ function AgentsPreview({ data, context, still }: { data: AgentsPreviewData; cont
   const [tools, setTools] = useState(data.tools ?? agentTools)
   const [moreTools, setMoreTools] = useState(data.moreTools ?? agentMoreTools)
   const [openToolId, setOpenToolId] = useState(data.openToolId)
+  const [ownKeyToolId, setOwnKeyToolId] = useState<string>()
   const [driveId, setDriveId] = useState('d')
   const [moving, setMoving] = useState(!still)
   const all: ReadonlyArray<AgentTool | MoreTool> = [...tools, ...moreTools]
@@ -50,45 +52,61 @@ function AgentsPreview({ data, context, still }: { data: AgentsPreviewData; cont
   })
 
   return (
-    <AgentsPage
-      tools={tools}
-      moreTools={moreTools}
-      openToolId={openToolId}
-      drives={agentDrives}
-      driveId={driveId}
-      onOpenTool={setOpenToolId}
-      onInstall={begin}
-      onInstallAll={(ids) => {
-        ids.forEach((id) => begin(id))
-        context.notify({ text: ids.length > 0 ? `正在安装 ${ids.length} 个工具` : '常用工具已全部安装' })
-      }}
-      onRetry={begin}
-      onCancel={(id) => {
-        setStatus(id, { kind: 'not-installed' })
-        context.notify({ text: '已取消' })
-      }}
-      onUpdate={(id) => begin(id, true)}
-      onReinstall={begin}
-      onUninstall={(id) => {
-        const before = all.find((tool) => tool.id === id)
-        setOpenToolId(undefined)
-        setStatus(id, { kind: 'not-installed' })
-        context.notify({ text: `${spaceAfter(nameOf(id))}已卸载`, actionLabel: '撤销', onAction: () => before && setStatus(id, before.status) })
-      }}
-      onLaunch={(id) => context.notify({ text: `已打开 ${nameOf(id)}` })}
-      onRestart={(id) => {
-        setTools((current) => withStatus(current, id, { needsRestart: false }))
-        context.notify({ text: `${spaceAfter(nameOf(id))}已重新打开` })
-      }}
-      onRecheck={(id) => setStatus(id, { kind: 'installed', version: '1.0.0' })}
-      onSourceChange={(id, sourceId) => setTools((current) => withStatus(current, id, { sourceId, needsRestart: true }))}
-      onEnterOwnKey={context.notYet}
-      onModelChange={(id, modelId) => setTools((current) => withStatus(current, id, { modelId }))}
-      onDriveChange={setDriveId}
-      onOpenLocation={context.notYet}
-      onShowBackups={context.notYet}
-      onSupport={() => context.goTo('help')}
-    />
+    <>
+      <AgentsPage
+        tools={tools}
+        moreTools={moreTools}
+        openToolId={openToolId}
+        drives={agentDrives}
+        driveId={driveId}
+        onOpenTool={setOpenToolId}
+        onInstall={begin}
+        onInstallAll={(ids) => {
+          ids.forEach((id) => begin(id))
+          context.notify({ text: ids.length > 0 ? `正在安装 ${ids.length} 个工具` : '常用工具已全部安装' })
+        }}
+        onRetry={begin}
+        onCancel={(id) => {
+          setStatus(id, { kind: 'not-installed' })
+          context.notify({ text: '已取消' })
+        }}
+        onUpdate={(id) => begin(id, true)}
+        onReinstall={begin}
+        onUninstall={(id) => {
+          const before = all.find((tool) => tool.id === id)
+          setOpenToolId(undefined)
+          setStatus(id, { kind: 'not-installed' })
+          context.notify({ text: `${spaceAfter(nameOf(id))}已卸载`, actionLabel: '撤销', onAction: () => before && setStatus(id, before.status) })
+        }}
+        onLaunch={(id) => context.notify({ text: `已打开 ${nameOf(id)}` })}
+        onRestart={(id) => {
+          setTools((current) => withStatus(current, id, { needsRestart: false }))
+          context.notify({ text: `${spaceAfter(nameOf(id))}已重新打开` })
+        }}
+        onRecheck={(id) => setStatus(id, { kind: 'installed', version: '1.0.0' })}
+        onSourceChange={(id, sourceId) => setTools((current) => withStatus(current, id, { sourceId, needsRestart: true }))}
+        onEnterOwnKey={setOwnKeyToolId}
+        onModelChange={(id, modelId) => setTools((current) => withStatus(current, id, { modelId }))}
+        onDriveChange={setDriveId}
+        onOpenLocation={context.notYet}
+        onShowBackups={context.notYet}
+        onSupport={() => context.goTo('help')}
+      />
+      {ownKeyToolId && (
+        <OwnKeyDialog
+          toolName={nameOf(ownKeyToolId)}
+          replacing={tools.some(({ id, sourceId }) => id === ownKeyToolId && sourceId === 'own-key')}
+          onSave={async (ownApiKey) => {
+            if (!ownApiKey.startsWith('sk-')) return 'API Key 无效或已停用，请核对后重新填写。'
+            setTools((current) => withStatus(current, ownKeyToolId, { sourceId: 'own-key', needsRestart: true }))
+            setOwnKeyToolId(undefined)
+            context.notify({ text: 'API Key 已保存' })
+            return undefined
+          }}
+          onClose={() => setOwnKeyToolId(undefined)}
+        />
+      )}
+    </>
   )
 }
 

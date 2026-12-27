@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "purpose": "语音输入的识别库、模型和微软运行库的来源与许可。这个目录只有许可原文和这份记录，不进安装包；内容由 scripts/third-party-notices.cjs 写进安装包里的 THIRD-PARTY-NOTICES.txt",
+  "engine": {
+    "version": "0.6.0",
+    "repository": "https://github.com/handy-computer/transcribe.cpp",
+    "tag": "v0.6.0",
+    "licenses": {
+      "LICENSE.transcribe-cpp": { "path": "LICENSE", "sha256": "86a53633b56f6b029d3cb42158bcc7aac0cdff898aceb13e83b93e368bbc4ac6" },
+      "LICENSE.ggml": { "path": "ggml/LICENSE", "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d" },
+      "LICENSE.miniz": { "path": "src/third_party/miniz/LICENSE", "sha256": "6f20fa7672b00e2e975c291df737cf227addf3ad32e36fef3fe0f416e4664d3d" },
+      "LICENSE.silero-vad": { "path": "src/third_party/silero_vad/LICENSE", "sha256": "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b" }
+    }
+  },
+  "ffi": {
+    "version": "3.3.6",
+    "repository": "https://github.com/Koromix/rygel",
+    "commit": "28d8f1e9e5585bca64af12433940e905650f0dd6",
+    "licenses": {
+      "LICENSE.koffi": { "path": "src/koffi/LICENSE.txt", "sha256": "22bcbbbacd739b026a8dc484f62a31484ce4c4e31f3408b60b29b4e41d62b290" }
+    }
+  },
+  "models": [
+    {
+      "name": "SenseVoiceSmall",
+      "file": "SenseVoiceSmall-Q8_0.gguf",
+      "bytes": 252684608,
+      "sha256": "6c759ee4c9748c9b3f7a5a60ca74f0f7e685fb9d45d1378fce7cfd62f59adf29",
+      "author": "FunAudioLLM (Alibaba Group)",
+      "original": "https://huggingface.co/FunAudioLLM/SenseVoiceSmall",
+      "source": "https://huggingface.co/handy-computer/SenseVoiceSmall-gguf/tree/4a08b8e900b38a977e32eb08d5d0697d6e72ba04",
+      "license": "FunASR Model Open Source License Agreement 1.1",
+      "licenseFile": "MODEL_LICENSE.funasr",
+      "licenseSource": "https://github.com/modelscope/FunASR/blob/a9eb1a7c89226118a09e79da4226585e601019bf/MODEL_LICENSE",
+      "licenseSha256": "31cd43b90a6deee4effd002a4f76f5d591e5b3903992472858b97836acc9d1e5"
+    },
+    {
+      "name": "Silero VAD v6.2",
+      "file": "silero-vad-v6.2-F32.gguf",
+      "bytes": 1241056,
+      "sha256": "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6",
+      "author": "Silero Team",
+      "original": "https://github.com/snakers4/silero-vad",
+      "source": "https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/tree/97bbd75179f535e4708bccdf61e9278b8b60dfc7",
+      "license": "MIT",
+      "licenseFile": "LICENSE.silero-vad",
+      "licenseSource": "https://github.com/snakers4/silero-vad/blob/master/LICENSE",
+      "licenseSha256": "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b"
+    }
+  ],
+  "windowsRuntime": {
+    "files": ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"],
+    "product": "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
+    "source": "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist",
+    "note": "打包时从 Windows 打包机的系统目录拷，签名必须是微软的、版本 14.40 以上（scripts/stage-speech-engine.cjs）；原样分发，不改"
+  }
+}

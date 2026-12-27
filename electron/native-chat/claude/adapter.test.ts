@@ -205,7 +205,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     ).rejects.toSatisfy(
       (e: unknown) => e instanceof NativeChatAdapterError && e.code === 'PROVIDER_UNAVAILABLE',
     )
-    expect(openReleaseCount).toBe(2)
+    expect(openReleaseCount).toBe(1)
     expect(fs.readdirSync(sb.tempRootDir)).toEqual([])
 
     // SupportsAutoMode=true and disableAutoMode=false -> exposes 'auto' & 'full-access', never 'dontAsk', contextWindowTokens=null

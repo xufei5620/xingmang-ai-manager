@@ -44,6 +44,9 @@ function isComplete(details: ChatApprovalDetails): boolean {
 
 function titleFor(details: ChatApprovalDetails): string {
   const count = details.files.length
+  if (details.files.some(({ change }) => change !== undefined)) {
+    return details.files.every(({ change }) => change === 'move') ? `移动 ${count} 个文件` : `更改 ${count} 个文件`
+  }
   switch (details.kind) {
     case 'command': return '运行命令'
     case 'edit-file': return count > 0 ? `修改 ${count} 个文件` : '修改文件'
@@ -67,11 +70,14 @@ function statementFor(details: ChatApprovalDetails, complete: boolean): Approval
 }
 
 function tagsFor(details: ChatApprovalDetails): ReadonlyArray<ApprovalTag> {
-  const tags = details.showCommandReasons.flatMap((reason): ReadonlyArray<ApprovalTag> => {
+  const tags = details.showCommandReasons.flatMap((reason): ApprovalTag[] => {
     if (reason.code === 'chained-commands') return [{ label: `包含 ${reason.commandCount} 条命令`, warning: false }]
     if (reason.code === 'requires-elevation') return [{ label: '需要管理员权限', warning: true }]
     return reason.code === 'outside-project-folder' ? [{ label: '涉及项目以外的文件夹', warning: true }] : []
   })
+  if (details.files.some(({ overwritesExisting }) => overwritesExisting)) tags.push({ label: '会覆盖已有文件', warning: true })
+  // 里面的设置和脚本会影响以后每一次操作，光看文件名看不出来。
+  if (details.files.some(({ displayName, movedToName = '' }) => /(?:^|\/)\.git(?:\/|$)/im.test(`${displayName}\n${movedToName}`))) tags.push({ label: '涉及 Git 内部文件', warning: true })
   const marked = details.showCommandReasons.some(({ code }) => code === 'outside-project-folder')
   return !marked && details.files.some(({ outsideProjectFolder }) => outsideProjectFolder) ? [...tags, { label: '涉及项目以外的文件夹', warning: true }] : tags
 }

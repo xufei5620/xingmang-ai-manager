@@ -62,14 +62,9 @@ export type DiagnosisSummary =
   | { readonly status: 'idle' | 'running' | 'failed' }
   | { readonly status: 'done'; readonly issues: ReadonlyArray<DiagnosisIssue>; readonly fixed: ReadonlyArray<DiagnosisFixedItem> }
 
-export interface HelpService {
-  readonly id: string
-  readonly label: string
-  readonly state: 'normal' | 'slow' | 'maintenance'
-}
-
+/** 只读得到有没有在维护，分不出各项服务，所以不写“全部正常”。 */
 export interface HelpServiceStatus {
-  readonly services: ReadonlyArray<HelpService>
+  readonly maintenance: boolean
   readonly updatedLabel?: string
 }
 

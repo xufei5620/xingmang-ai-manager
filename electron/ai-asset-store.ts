@@ -362,7 +362,7 @@ function decodedBase64Size(value: string): number {
   return (value.length / 4) * 3 - padding
 }
 
-function parseBase64Image(value: string, maximumBytes: number): { bytes: Buffer; declaredMime: string | null } {
+export function parseBase64Image(value: string, maximumBytes: number): { bytes: Buffer; declaredMime: string | null } {
   let payload = value
   let declaredMime: string | null = null
   if (value.startsWith('data:')) {
@@ -636,7 +636,7 @@ async function fetchRemoteImage(
   }
 }
 
-async function readBoundedOwnedFile(requestedPath: string, maximumBytes: number, directoryAlreadyChecked = false): Promise<Buffer> {
+export async function readBoundedOwnedFile(requestedPath: string, maximumBytes: number, directoryAlreadyChecked = false): Promise<Buffer> {
   // 「文档」被搬到别的盘时按实际位置核对，否则 realpath 与原路径永远对不上（relocated-folders.ts）。
   const filePath = resolveRelocatedPath(requestedPath)
   if (!directoryAlreadyChecked) assertNoReparseComponents(filePath, FILE_LABEL)
@@ -793,6 +793,13 @@ export class AiAssetStore {
         await waitBeforeDownloadRetry(delay)
       }
     }
+  }
+
+  /** 只下载、核对，不入库：1.0 的扣费生成由 generation-desk.ts 自己存。 */
+  async downloadPaidImage(url: string): Promise<Buffer> {
+    const { bytes, declaredMime } = await this.downloadRemoteImage(url, {})
+    inspectAiImage(bytes, declaredMime)
+    return bytes
   }
 
   async storeLocalFile(userId: number, filePath: string): Promise<AiStoredAsset> {

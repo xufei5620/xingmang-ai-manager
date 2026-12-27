@@ -258,6 +258,11 @@ export interface ProviderExtensionMutation {
    * 缺省 = 不带，Grok 会拒绝安装（旧行为）。
    */
   trust?: boolean
+  /**
+   * 这一项是在哪个项目里列出来的（getRepositoryRoot）。跟现在的不是同一个就不做：这些操作按名字找，
+   * 会改到新项目里同名的那一份。只给主进程自己填，界面交来的那份挑字段，带不进来。缺省 = 不核对（旧行为）。
+   */
+  expectedRepositoryRoot?: string | null
 }
 
 export interface ProviderCliInvocationOptions {
@@ -708,6 +713,10 @@ function equivalentProjectPath(left: string, right: string): boolean {
     return process.platform === 'win32' ? normalized.toLowerCase() : normalized
   }
   return normalize(left) === normalize(right)
+}
+
+function sameRepositoryRoot(left: string | null, right: string | null): boolean {
+  return left === null || right === null ? left === right : equivalentProjectPath(left, right)
 }
 
 interface ConfiguredMcpServers {
@@ -2310,6 +2319,10 @@ export class ProviderExtensionService {
     })
   }
 
+  getRepositoryRoot(): string | null {
+    return this.repositoryRoot
+  }
+
   setRepositoryRoot(repositoryRoot: string | null): void {
     this.repositoryRoot = repositoryRoot ? path.resolve(repositoryRoot) : null
   }
@@ -2378,6 +2391,8 @@ export class ProviderExtensionService {
 
   async list(provider: ProviderId): Promise<ProviderExtensionsSnapshot> {
     if (!providerIds.includes(provider)) throw new Error('未知的 Provider')
+    // 一遍列表从头到尾看同一个项目：中间换了工作文件夹，也不能一半是这个项目、一半是那个项目的。
+    const projectRoot = this.repositoryRoot
     const checkedAt = this.now().toISOString()
     const capabilities = categoryCapabilities()
     const warnings: string[] = []
@@ -2398,8 +2413,8 @@ export class ProviderExtensionService {
         // Grok 和 Codex 都是命令在哪个项目里跑就读哪个项目的配置，不在项目里跑就列不出来（#1092）。
         // Grok 没带 scope 的条目按它自己的缺省 user 算；Codex 不带层，对照配置文件补上。工作目录不在了
         // （删了、换了盘）就不进去跑：列不出项目那层，总比整张连接列表报错强。
-        const repositoryRoot = this.repositoryRoot && isExistingDirectory(this.repositoryRoot)
-          ? this.repositoryRoot
+        const repositoryRoot = projectRoot && isExistingDirectory(projectRoot)
+          ? projectRoot
           : null
         const listed = parseMcpJson(await this.invoke(provider, argv, {
           cwd: repositoryRoot ?? undefined,
@@ -2409,7 +2424,7 @@ export class ProviderExtensionService {
           ? listed.map((server) => ({ ...server, scope: server.scope ?? 'user' }))
           : placeCodexMcpServers(listed, this.codexHome, repositoryRoot)
       } else {
-        const configured = await readConfiguredMcpServers(provider as 'claude' | 'gemini', this.homeDirectory, this.repositoryRoot)
+        const configured = await readConfiguredMcpServers(provider as 'claude' | 'gemini', this.homeDirectory, projectRoot)
         servers = configured.servers
         warnings.push(...configured.warnings.map((warning) => `${cliCatalog[provider].name} ${warning}`))
         if (configured.unreadScopes.length) capabilities.mcp = { ...capabilities.mcp, unreadScopes: configured.unreadScopes }
@@ -2425,16 +2440,16 @@ export class ProviderExtensionService {
     try {
       if (provider === 'gemini') {
         const output = await this.invoke(provider, ['skills', 'list', '--all'], {
-          cwd: this.repositoryRoot ?? undefined,
+          cwd: projectRoot ?? undefined,
           maxOutputBytes: MAX_OUTPUT_BYTES,
         })
-        items.push(...parseGeminiSkillList(output, this.homeDirectory, this.repositoryRoot))
+        items.push(...parseGeminiSkillList(output, this.homeDirectory, projectRoot))
       } else {
         const skills = await scanSkills(
           provider,
           this.homeDirectory,
           this.codexHome,
-          this.repositoryRoot,
+          projectRoot,
           provider === 'codex' ? readCodexSkillEnablement(path.join(this.codexHome, 'config.toml')) : undefined,
         )
         if (isOwnSkillProvider(provider)) {
@@ -2444,7 +2459,7 @@ export class ProviderExtensionService {
             for (const skill of skills) {
               skill.operations = {
                 ...skill.operations,
-                uninstall: inOwnSkillRoot(provider, skill.id, this.homeDirectory, this.repositoryRoot),
+                uninstall: inOwnSkillRoot(provider, skill.id, this.homeDirectory, projectRoot),
               }
             }
           }
@@ -2462,7 +2477,7 @@ export class ProviderExtensionService {
     if (!codexWithoutCli) {
       try {
         const output = await this.invoke(provider, pluginListArgv(provider), {
-          cwd: provider === 'gemini' ? this.repositoryRoot ?? undefined : undefined,
+          cwd: provider === 'gemini' ? projectRoot ?? undefined : undefined,
           maxOutputBytes: MAX_OUTPUT_BYTES,
         })
         let listed: unknown
@@ -2481,7 +2496,7 @@ export class ProviderExtensionService {
           // 这里如实标 user，免得界面带着猜出来的 workspace 去启停（#488）。
           // Grok 的插件命令没有范围参数，装、卸、启停都落在 ~/.grok 里（1.0.52、1.0.62 实测，#1092）。
           provider === 'gemini' || provider === 'grok' ? 'user' : null,
-          provider === 'claude' ? this.repositoryRoot : undefined,
+          provider === 'claude' ? projectRoot : undefined,
         )
         if (provider === 'codex') await describeCodexCatalogPlugins(plugins, this.codexHome)
         items.push(...plugins)
@@ -2788,7 +2803,7 @@ export class ProviderExtensionService {
       const source = resolveSkillImportSource(input.source ?? '')
       const root = ownSkillRoot(provider, this.homeDirectory, repositoryRoot, input.scope ?? 'user')
       if (!root) throw new Error('该项属于某个项目，请先选择该项目的文件夹后再操作。')
-      copySkillImport(source, root)
+      await copySkillImport(source, root)
     } else if (input.action === 'uninstall') {
       if (!input.id || !path.isAbsolute(input.id)) throw new Error('Skill 路径必须是绝对路径')
       const requested = pathKey(path.resolve(input.id))
@@ -2798,7 +2813,7 @@ export class ProviderExtensionService {
       if (!skill || !inOwnSkillRoot(provider, skill.id, this.homeDirectory, repositoryRoot)) {
         throw new Error('Skill 路径不在受管目录中')
       }
-      moveSkillToTrash(skill.id, trashDirectory)
+      await moveSkillToTrash(skill.id, trashDirectory)
     } else {
       throw new Error('当前 Provider 不支持该原生操作')
     }
@@ -2841,6 +2856,9 @@ export class ProviderExtensionService {
 
   async mutate(input: ProviderExtensionMutation): Promise<ProviderExtensionsSnapshot> {
     if (!providerIds.includes(input.provider)) throw new Error('未知的 Provider')
+    if (input.expectedRepositoryRoot !== undefined && !sameRepositoryRoot(input.expectedRepositoryRoot, this.repositoryRoot)) {
+      throw new Error('工作文件夹已更换，请重新加载后再操作。')
+    }
     if (input.provider === 'codex' && input.kind === 'mcp' && (input.action === 'enable' || input.action === 'disable')) {
       return this.toggleCodexMcpServer(input.id, input.scope, input.action === 'enable')
     }

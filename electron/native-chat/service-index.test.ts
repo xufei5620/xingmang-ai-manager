@@ -26,6 +26,8 @@ function conversation(): IndexedConversation {
     projectFolder: { folderId: 'workspace-default', displayName: '项目', isDefaultWorkspace: true },
     projectPath: '/example/workspace', createdAt: preferences.updatedAt,
     activeTurnId: 'turn_1', lastStopReason: null, lastStopHasProgress: false,
+    titleSource: 'default', pinned: false, preview: null, folderIdentity: null, lastStopRequestSent: false,
+    retiredRequests: '',
     receipts: [{
       requestId: 'request-1', digest: 'a'.repeat(64), turnId: 'turn_1', userMessageId: 'message-1', status: 'pending',
     }],
@@ -230,7 +232,7 @@ describe('native chat index', () => {
     const { store, data } = fixture()
     const projectPath = '/' + '文'.repeat(nativeChatIndexLimits.projectPath - 1)
     await expect(store.update(xm, draft => {
-      draft.conversations = Array.from({ length: 350 }, (_, index) => ({
+      draft.conversations = Array.from({ length: 700 }, (_, index) => ({
         ...conversation(), conversationId: 'c' + index, projectPath, nativeSessionId: null,
       }))
     })).rejects.toMatchObject({ code: 'limit' })

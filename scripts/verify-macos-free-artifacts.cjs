@@ -31,6 +31,7 @@ const {
   inspectPackagedOrcaWorkbench,
   inspectPackagedReleaseNotes,
 } = require('./verify-packaged-hardening.cjs')
+const { assertPackagedSpeechEngine, listSpeechEngineBinaries } = require('./stage-speech-engine.cjs')
 
 const runFile = promisify(execFile)
 const APP_IDENTIFIER = 'com.xingmang.ai.manager'
@@ -38,10 +39,11 @@ const MACHO_ARCHITECTURES = {
   arm64: 'arm64',
   x64: 'x86_64',
 }
-// V8 needs MAP_JIT pages and nothing else does, so this is the whole grant for
-// a signature Apple issued. The verifier asserts set equality rather than a
-// subset: a build that quietly gains an entitlement must fail here, not ship.
-const BASE_ENTITLEMENT_KEYS = ['com.apple.security.cs.allow-jit']
+// V8 needs MAP_JIT pages and dictation needs the microphone; nothing else needs
+// anything, so this is the whole grant for a signature Apple issued. The
+// verifier asserts set equality rather than a subset: a build that quietly
+// gains an entitlement must fail here, not ship.
+const BASE_ENTITLEMENT_KEYS = ['com.apple.security.cs.allow-jit', 'com.apple.security.device.audio-input']
 // The one exception, and it is decided by the signature rather than by taste.
 // Library validation compares the team identifier of a process against every
 // library it loads, and only Apple issues that identifier. A signature made
@@ -63,10 +65,14 @@ const LIBRARY_VALIDATION_EXCEPTION_KEY = 'com.apple.security.cs.disable-library-
 // is a reading of electron-builder's merge code: an upgrade that stopped
 // honouring null would otherwise ship the English prompts again unnoticed.
 const UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS = [
-  'NSMicrophoneUsageDescription',
   'NSCameraUsageDescription',
   'NSAudioCaptureUsageDescription',
 ]
+// The one device the app does ask for. Electron ships an English sentence under
+// the same key, so a build that lost ours still prompts and still works; only
+// the exact text tells the two apart. scripts/macos-build-config.test.cjs holds
+// the packaging config to this constant.
+const MICROPHONE_USAGE_DESCRIPTION = '语音输入要用麦克风。你说的话只在这台 Mac 上识别，不会传出去。'
 
 function expectedEntitlementKeys(teamIdentifier) {
   return teamIdentifier === null
@@ -771,6 +777,9 @@ function assertExactPackagedInfoPlist(infoPlist, expectedVersion) {
       throw new Error(`Info.plist 不能带 ${key}：星芒用不到这项设备，Electron 自带的英文说明应在打包配置里删掉`)
     }
   }
+  if (infoPlist.NSMicrophoneUsageDescription !== MICROPHONE_USAGE_DESCRIPTION) {
+    throw new Error(`Info.plist 的麦克风说明（NSMicrophoneUsageDescription）不是打包配置里那句中文，实际为：${infoPlist.NSMicrophoneUsageDescription ?? '（没有）'}`)
+  }
 }
 
 async function verifyPackagedInfoPlist(appPath, expectedVersion, commandRunner) {
@@ -787,6 +796,26 @@ async function verifyPackagedInfoPlist(appPath, expectedVersion, commandRunner) 
   assertFileIdentity(infoPlistPath, infoPlistIdentity, 'Info.plist')
   assertExactPackagedInfoPlist(infoPlist, expectedVersion)
   return { infoPlistPath, infoPlistIdentity }
+}
+
+// 1.0 的包带语音识别库（经典界面的不带）。主程序的整体签名只封住这些文件的内容，不管它们自己的签名：
+// 上游的 .dylib 自带的是没有身份的临时签名，打包时漏签一个，整个应用照样验得过。所以逐个核它们
+// 是用签应用的同一张证书签的。
+async function verifyPackagedSpeechEngine({ appPath, executable, packagedPackage, certificateSha1, commandRunner }) {
+  const resourcesDirectory = safeBundleDirectory(appPath, path.join('Contents', 'Resources'), 'Contents/Resources')
+  const engine = assertPackagedSpeechEngine({
+    resourcesDirectory,
+    executablePath: executable,
+    enabled: packagedPackage.xingmangUi === '1.0',
+    projectRoot: path.resolve(__dirname, '..'),
+  })
+  if (!engine.enabled) return engine
+  const binaries = listSpeechEngineBinaries(resourcesDirectory)
+  for (const binary of binaries) {
+    const result = await commandRunner('/usr/bin/codesign', ['--verify', '--strict', '-R', `=certificate leaf = H"${certificateSha1}"`, binary])
+    assertCommandSucceeded(result, `语音识别库 ${path.basename(binary)} 的签名验证`)
+  }
+  return { ...engine, signedBinaries: binaries.length }
 }
 
 async function inspectPackagedApplication(
@@ -900,6 +929,7 @@ async function inspectPackagedApplication(
     const codexhost = inspectPackagedCodexhost(asarPath, codexhostManifest)
     const orcaWorkbench = inspectPackagedOrcaWorkbench(asarPath)
     const notices = verifyPackagedThirdPartyNotices(appPath, asarPath)
+    const speechEngine = await verifyPackagedSpeechEngine({ appPath, executable, packagedPackage, certificateSha1, commandRunner })
     assertBundleIdentity()
     return {
       architecture,
@@ -912,6 +942,7 @@ async function inspectPackagedApplication(
       imageUpscaleRuntimeFiles: imageUpscale.runtimeFiles,
       codexhostWorkerBytes: codexhost.workerBytes,
       orcaWorkbenchFiles: orcaWorkbench.fileCount,
+      speechEngineFiles: speechEngine.files,
       entitlementKeys: mainEntitlements,
       helperEntitlements,
       ...requirement,
@@ -988,11 +1019,36 @@ function resolveSingleMountPoint(mountRoot, reportedMountPoints) {
   return mounted[0]
 }
 
-async function detachMountPoints(mountPoints, commandRunner) {
+// 核对做完要卸载时，系统里别的程序（多半是安全扫描）可能还在读这个映像，`-force` 也会被拒。
+// 这时候核对的结果已经有了，等一会儿再卸就行，不用让整次出包从头来。
+// 只认“被占用”这一种，别的失败当场报；等完还是卸不掉，照旧算失败。
+const DETACH_RETRY_DELAYS_MS = [5_000, 10_000, 20_000]
+
+function isBusyDetachError(error) {
+  return [error?.message, error?.stderr].some((text) => typeof text === 'string' && /hdiutil: [^\n]* - Resource busy/.test(text))
+}
+
+function waitMilliseconds(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+async function detachMountPoint(mountPoint, commandRunner, wait) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await commandRunner('/usr/bin/hdiutil', ['detach', mountPoint, '-force'])
+      return
+    } catch (error) {
+      if (attempt >= DETACH_RETRY_DELAYS_MS.length || !isBusyDetachError(error)) throw error
+      await wait(DETACH_RETRY_DELAYS_MS[attempt])
+    }
+  }
+}
+
+async function detachMountPoints(mountPoints, commandRunner, wait) {
   const failures = []
   for (const mountPoint of mountPoints) {
     try {
-      await commandRunner('/usr/bin/hdiutil', ['detach', mountPoint, '-force'])
+      await detachMountPoint(mountPoint, commandRunner, wait)
     } catch (error) {
       failures.push(`${mountPoint}：${error.message}`)
     }
@@ -1057,7 +1113,7 @@ async function verifyDmgApplication(dmgPath, architecture, options) {
   } catch (error) {
     if (!inspectionError) inspectionError = error
   }
-  const detachFailures = await detachMountPoints(mounted, commandRunner)
+  const detachFailures = await detachMountPoints(mounted, commandRunner, options.wait || waitMilliseconds)
   // Clear the mount root only once nothing is attached under it: deleting it
   // while a read-only volume is still mounted fails on that volume's own files
   // and would replace the detach error with a misleading one.
@@ -1247,6 +1303,7 @@ if (require.main === module) {
 module.exports = {
   BASE_ENTITLEMENT_KEYS,
   LIBRARY_VALIDATION_EXCEPTION_KEY,
+  MICROPHONE_USAGE_DESCRIPTION,
   UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS,
   assertAllowedEntitlements,
   expectedEntitlementKeys,

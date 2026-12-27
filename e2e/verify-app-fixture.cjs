@@ -310,7 +310,13 @@ function boot(config) {
   }
 
   // A native folder dialog cannot be answered from outside the app.
-  if (config.chooseFolder) electron.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [config.chooseFolder] })
+  if (config.chooseFolder) {
+    electron.dialog.showOpenDialog = async (...args) => {
+      const picksFile = config.chooseFile && args.at(-1)?.properties?.includes('openFile')
+      return { canceled: false, filePaths: [picksFile ? config.chooseFile : config.chooseFolder] }
+    }
+  }
+  if (config.saveFile) electron.dialog.showSaveDialog = async () => ({ canceled: false, filePath: config.saveFile })
 
   function guardSession(target) {
     // Some writes (managed key sync) use Session.fetch, which does not go through

@@ -1,0 +1,245 @@
+import type {
+  GroupChatFolderInspection,
+  GroupChatMemberOption,
+  GroupChatMemberState,
+  GroupChatMemberView,
+  GroupChatOmission,
+  GroupChatVersionRef,
+  GroupChatView,
+} from '../../../core/group-chat-contract'
+import { mostUrgent, type MarkStatus } from '../../ui/marks'
+import type { ProviderLogoName } from '../../ui/ProviderLogo'
+import { formatFileSize } from '../conversation/format'
+import type { GroupChatDraft, GroupChatProject } from './types'
+
+const logos: Readonly<Record<string, ProviderLogoName>> = { dsh: 'deepseek', codex: 'openai', claude: 'claude-code', grok: 'grok', antigravity: 'antigravity' }
+
+export function logoOf(providerId: string): ProviderLogoName | undefined {
+  return Object.hasOwn(logos, providerId) ? logos[providerId] : undefined
+}
+
+const busyStates: ReadonlySet<GroupChatMemberState> = new Set(['preparing', 'running', 'awaiting', 'stopping'])
+
+export function isBusy(member: GroupChatMemberView): boolean {
+  return busyStates.has(member.state)
+}
+
+/** 停止还没确认的可能还在改文件，也算没停下。 */
+export function isGroupBusy(group: GroupChatView): boolean {
+  return group.members.some(isBusy)
+}
+
+export function markOfMember(member: GroupChatMemberView): MarkStatus | undefined {
+  if (member.state === 'awaiting') return 'waiting'
+  if (isBusy(member)) return 'running'
+  return member.state === 'failed' || member.state === 'interrupted' ? 'failed' : undefined
+}
+
+export function isWaitingForChoice(group: GroupChatView): boolean {
+  return group.presentation === 'versions' && group.adoption === null && group.members.some(({ state, versions }) => state === 'ready' && versions.length > 0)
+}
+
+export function markOfGroup(group: GroupChatView): MarkStatus | undefined {
+  const marks = group.members.map(markOfMember)
+  if (marks.includes('waiting')) return 'waiting'
+  if (marks.includes('running')) return 'running'
+  return isWaitingForChoice(group) ? 'waiting' : mostUrgent(marks)
+}
+
+/** 鼠标停在左栏那一行上看到的一句。 */
+export function summarizeGroup(group: GroupChatView): string {
+  const done = group.members.filter(({ state, versions }) => state === 'ready' && versions.length > 0).length
+  if (group.members.some(({ state }) => state === 'awaiting')) return '待确认'
+  if (isPreparing(group)) return '准备文件中'
+  if (isGroupBusy(group)) return group.presentation === 'answers' ? '回答中' : done ? `进行中，已完成 ${done} 个` : '进行中'
+  if (group.presentation === 'answers') return '已回答'
+  const adopted = group.members.find(({ providerId }) => providerId === group.adoption?.providerId)
+  if (adopted) return `已采用 ${adopted.displayName}`
+  if (done) return `${done} 个版本待选择`
+  return group.members.some(({ state }) => state === 'failed') ? '生成失败' : '已停止'
+}
+
+/** 第一次发送前每家各复制一份项目，这时整页显示进度。没有文件要复制的不显示。 */
+export function isPreparing(group: GroupChatView): boolean {
+  return group.folder.kind === 'project' && group.members.every(({ state, versions }) => state === 'preparing' && versions.length === 0)
+}
+
+export interface PendingPrompt {
+  member: GroupChatMemberView
+  position: number
+  total: number
+}
+
+/** 要客户处理的一次只显示一个，点了某一家就先看它的。 */
+export function pickPrompt(group: GroupChatView, preferredId: string | null): PendingPrompt | undefined {
+  const waiting = group.members
+    .filter(({ pendingRequest }) => pendingRequest !== null)
+    .sort((first, second) => (first.pendingRequest?.createdAt ?? '').localeCompare(second.pendingRequest?.createdAt ?? ''))
+  const preferred = waiting.findIndex(({ providerId }) => providerId === preferredId)
+  const index = Math.max(0, preferred)
+  const member = waiting[index]
+  return member && { member, position: index + 1, total: waiting.length }
+}
+
+export interface FolderGroups {
+  /** 没进项目列表的（还没写入过的新文件夹）用群聊编号当键。 */
+  key: string
+  name: string
+  icon: GroupChatProject['icon']
+  background: string
+  groups: ReadonlyArray<GroupChatView>
+}
+
+/** 左栏：用了文件夹的收在项目下面，先后跟项目列表一样；没用文件夹的放“其他群聊”。 */
+export function arrangeGroups(groups: ReadonlyArray<GroupChatView>, projects: ReadonlyArray<GroupChatProject>): { folders: ReadonlyArray<FolderGroups>; others: ReadonlyArray<GroupChatView> } {
+  const others = groups.filter(({ folder }) => folder.kind === 'none')
+  const byKey = new Map<string, GroupChatView[]>()
+  for (const group of groups) {
+    if (group.folder.kind === 'none') continue
+    const key = group.folder.folderId ?? group.groupId
+    byKey.set(key, [...byKey.get(key) ?? [], group])
+  }
+  const known = projects.flatMap((project) => {
+    const inside = byKey.get(project.id)
+    byKey.delete(project.id)
+    return inside ? [{ key: project.id, name: project.name, icon: project.icon, background: project.background, groups: inside }] : []
+  })
+  const rest = [...byKey].map(([key, inside]) => ({ key, name: inside[0]?.folder.name ?? inside[0]?.title ?? '新建文件夹', icon: 'folder' as const, background: '#dfe9f5', groups: inside }))
+  return { folders: [...rest, ...known], others }
+}
+
+/** 扣哪里：都一样就说一次，不一样就分开写。只写事实，不估钱。 */
+export function describeBilling(chosen: ReadonlyArray<GroupChatMemberOption>): string {
+  if (chosen.length === 0) return '请先选择 AI'
+  const own = chosen.filter(({ billingSource }) => billingSource === 'customer-own-credential').map(({ displayName }) => displayName)
+  const ours = chosen.filter(({ billingSource }) => billingSource !== 'customer-own-credential').map(({ displayName }) => displayName)
+  const sources = own.length === 0 ? (chosen.length === 1 ? ['API'] : []) : [...(ours.length ? [`${ours.join('、')}：API`] : []), `${own.join('、')}：自有 API Key`]
+  return [...(chosen.length > 1 ? [`${chosen.length} 个 AI 分别计费`] : []), ...sources].join('，')
+}
+
+export function chosenMembers(members: ReadonlyArray<GroupChatMemberOption>, providerIds: ReadonlyArray<string>): ReadonlyArray<GroupChatMemberOption> {
+  return members.filter(({ providerId, available }) => available && providerIds.includes(providerId))
+}
+
+export type FolderNotice =
+  | { kind: 'too-large'; text: string }
+  | { kind: 'cloud'; text: string; accepted: boolean }
+  | { kind: 'secrets'; text: string; accepted: boolean }
+
+/** 选好文件夹以后要先告诉客户的。查到的不是现在选的那个就不用。 */
+export function describeFolder(draft: GroupChatDraft, inspection: GroupChatFolderInspection | null): ReadonlyArray<FolderNotice> {
+  if (draft.folder.kind !== 'project' || inspection?.folderId !== draft.folder.folderId) return []
+  if (inspection.tooLarge) {
+    const text = inspection.totalBytes > 1024 ** 3
+      ? `“${inspection.name}”大小为 ${formatFileSize(inspection.totalBytes)}，超出 1 GB 上限`
+      : `“${inspection.name}”有 ${formatCount(inspection.fileCount)} 个文件，超出 20,000 个上限`
+    return [{ kind: 'too-large', text }]
+  }
+  const notices: FolderNotice[] = []
+  if (inspection.cloudOnlyFiles > 0) {
+    const amount = `${formatCount(inspection.cloudOnlyFiles)} 个文件，共 ${formatFileSize(inspection.cloudOnlyBytes)}`
+    notices.push({ kind: 'cloud', accepted: draft.downloadCloudFiles, text: draft.downloadCloudFiles ? `发送后将先从网盘下载 ${amount}` : `有 ${amount}，尚未从网盘下载` })
+  }
+  const [first] = inspection.secretFiles
+  if (first !== undefined) {
+    const names = inspection.secretFiles.length === 1 ? first : `${first} 等 ${inspection.secretFiles.length} 个文件`
+    notices.push({ kind: 'secrets', accepted: draft.includeSecretFiles, text: draft.includeSecretFiles ? `${names} 将提供给所选 AI` : `${names} 可能包含密钥，默认不提供给 AI` })
+  }
+  return notices
+}
+
+/** 现在为什么不能发送。能发送时是 undefined。 */
+export function findStartBlock(draft: GroupChatDraft, members: ReadonlyArray<GroupChatMemberOption>, inspection: GroupChatFolderInspection | null): string | undefined {
+  if (!draft.text.trim()) return '请输入你的需求'
+  if (chosenMembers(members, draft.providerIds).length === 0) return '请先选择 AI'
+  const notices = describeFolder(draft, inspection)
+  if (notices.some(({ kind }) => kind === 'too-large')) return '所选文件夹超出上限'
+  if (notices.some((notice) => notice.kind === 'cloud' && !notice.accepted)) return '所选文件夹有文件尚未下载'
+  return undefined
+}
+
+export function formatCount(value: number): string {
+  return value.toLocaleString('en-US')
+}
+
+const omissionLabels: Readonly<Record<GroupChatOmission, string>> = { dependencies: '依赖包', 'version-control': '.git', links: '链接', unsupported: '无法读取的文件' }
+
+export function describeOmitted(omitted: ReadonlyArray<GroupChatOmission>, secretFiles: ReadonlyArray<string>): string {
+  const [secret] = secretFiles
+  const names = [...omitted.map((omission) => omissionLabels[omission]), ...(secret === undefined ? [] : [secretFiles.length > 1 ? `${secret} 等 ${secretFiles.length} 个文件` : secret])]
+  return names.length ? `未包含：${names.join('、')}` : ''
+}
+
+export interface FollowUpTargets {
+  providerIds: ReadonlyArray<string>
+  placeholder: string
+}
+
+/** 已采用一版、还在看它的时候只跟它说，不然发给选中的那几家。 */
+export function resolveFollowUp(group: GroupChatView, chosenIds: ReadonlyArray<string>, focusedId: string | null): FollowUpTargets {
+  const focused = group.members.find(({ providerId }) => providerId === focusedId)
+  if (focused) return { providerIds: [focused.providerId], placeholder: `继续让 ${focused.displayName} 修改` }
+  return { providerIds: chosenIds, placeholder: group.presentation === 'answers' ? '继续提问' : '补充修改要求' }
+}
+
+/** “使用此配色”往输入框里写的话。话还在，发送时就把那一版一起带上；客户删了就不带。 */
+export function colorRequest(displayName: string): string {
+  return `使用 ${displayName} 的配色`
+}
+
+/** 接在客户写了一半的话后面，已经写过的不再加一遍。 */
+export function appendColorRequest(text: string, displayName: string): string {
+  const request = colorRequest(displayName)
+  const written = text.trimEnd()
+  if (written.includes(request)) return text
+  return written === '' ? request : `${written}${/[，。；、！？,.;!?]$/.test(written) ? '' : '，'}${request}`
+}
+
+export function referencesIn(text: string, group: GroupChatView, targetIds: ReadonlyArray<string>): ReadonlyArray<GroupChatVersionRef> {
+  return group.members.flatMap(({ providerId, displayName, currentVersion }) => (
+    currentVersion !== null && text.includes(colorRequest(displayName)) && targetIds.some((id) => id !== providerId) ? [{ providerId, version: currentVersion }] : []
+  ))
+}
+
+export interface FailureView {
+  title: string
+  detail: string | undefined
+  /** 做过事就接着做，什么都没做才从头再来：再来一次会再扣一次钱。 */
+  actionLabel: '继续' | '重试' | '再次停止'
+}
+
+/** 没做完的那一家要写什么。正常的返回 undefined。 */
+export function describeUnfinished(member: GroupChatMemberView): FailureView | undefined {
+  if (member.stopUnconfirmed) return { title: '未确认停止', detail: `${member.displayName} 可能仍在运行`, actionLabel: '再次停止' }
+  const actionLabel = member.hasProgress ? '继续' : '重试'
+  if (member.state === 'stopped') return { title: '已停止', detail: undefined, actionLabel }
+  if (member.state === 'interrupted') return { title: '已中断', detail: member.failure?.customerMessage, actionLabel: '继续' }
+  if (member.state !== 'failed') return undefined
+  return { title: member.versions.length > 0 ? '修改失败' : '生成失败', detail: member.failure?.customerMessage, actionLabel }
+}
+
+/** 写到一半没成、又没能全部恢复。恢复完之前不能写入，也不能删除。 */
+export function describeUnrestored(files: ReadonlyArray<string>): string {
+  const names = files.slice(0, 2).join('、')
+  return `上次写入未完成，${names}${files.length > 2 ? ` 等 ${files.length} 个文件` : ''}未能恢复，可能正在使用，请关闭后重试`
+}
+
+export function describeAttachments(attachments: GroupChatView['attachments']): string | undefined {
+  const [first] = attachments
+  if (!first) return undefined
+  if (attachments.length === 1) return first.name
+  return attachments.every(({ kind }) => kind === 'image') ? `${attachments.length} 张图片` : `${attachments.length} 个附件`
+}
+
+export function currentVersionOf({ providerId, currentVersion }: GroupChatMemberView): GroupChatVersionRef | undefined {
+  return currentVersion === null ? undefined : { providerId, version: currentVersion }
+}
+
+/** 正在做、没停稳的那一家不能采用，采用了可能还会变。 */
+export function canAdopt(group: GroupChatView, member: GroupChatMemberView): boolean {
+  return group.unrestoredFiles.length === 0 && currentVersionOf(member) !== undefined && !isBusy(member) && !member.stopUnconfirmed && !isAdopted(group, member)
+}
+
+export function isAdopted({ adoption }: GroupChatView, { providerId, currentVersion }: GroupChatMemberView): boolean {
+  return adoption?.providerId === providerId && adoption.version === currentVersion
+}

@@ -1,0 +1,198 @@
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import type { HostedChatPort } from '../native-chat/internal/types'
+import { failure } from '../native-chat/service-scope'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import type { AutomationConversationEvent } from './conversation-port'
+import { createHostedConversations } from './hosted-conversations'
+
+const alice: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision: 1 }
+const bob: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
+const number = '00000000-0000-4000-8000-000000000001'
+
+function createFixture() {
+  const chats = createFakeHostedChatPort({ origin: 'automation', lease: alice })
+  const paths = new Map([['shop', '/home/me/店里']])
+  const port = createHostedConversations(() => chats.port, { pathOf: async (_owner, folderId) => paths.get(folderId) ?? null })
+  const events: AutomationConversationEvent[] = []
+  port.subscribe((event) => events.push(event))
+  async function open(folderId: string | null = 'shop'): Promise<string> {
+    const opened = await port.open({ lease: alice, title: '日报', providerId: 'codex', folderId })
+    if (!opened.ok) throw new Error(opened.reason)
+    return opened.conversationId
+  }
+  const send = (conversationId: string, lease = alice, folderId: string | null = 'shop') => (
+    port.send({ lease, conversationId, folderId, clientRequestId: number, text: '做日报' })
+  )
+  return { chats, port, paths, events, open, send }
+}
+
+describe('hosted conversations for scheduled tasks', () => {
+  it('asks before every write, and tells the customer only the folder name', async () => {
+    const { chats, port, open, send } = createFixture()
+    expect(await port.open({ lease: alice, title: '日报', providerId: 'codex', folderId: 'shop' })).toMatchObject({ ok: true, folderName: '店里' })
+    expect(await port.open({ lease: alice, title: '日报', providerId: 'codex', folderId: null })).toMatchObject({ ok: true, folderName: '默认文件夹' })
+    await send(await open())
+    expect(chats.opened()[0]).toMatchObject({ projectPath: '/home/me/店里', permission: 'ask-every-write' })
+    expect(chats.turns[0].input.permission).toBe('ask-every-write')
+  })
+
+  it('reports what the AI does, waits for and finally says', async () => {
+    const { chats, port, events, open, send } = createFixture()
+    const conversationId = await open()
+    expect(await send(conversationId)).toEqual({ outcome: 'accepted' })
+    const turn = chats.turns[0]
+    turn.text('开始')
+    const answer = turn.askApproval()
+    const waiting = events.at(-1)
+    if (waiting?.type !== 'waiting') throw new Error('not waiting')
+    expect(waiting).toMatchObject({ kind: 'confirmation', canRemember: false })
+    expect(await port.decline({ lease: alice, conversationId, requestId: waiting.requestId })).toBe(true)
+    expect(await answer).toMatchObject({ decision: 'deny' })
+    expect(await port.decline({ lease: alice, conversationId, requestId: waiting.requestId })).toBe(false)
+    void turn.ask([])
+    expect(events.at(-1)).toMatchObject({ type: 'waiting', kind: 'answer', canRemember: true })
+    const [, , , , asked] = events
+    if (asked?.type !== 'waiting') throw new Error('not waiting')
+    await chats.port.respondQuestion({ lease: alice, conversationId, requestId: asked.requestId, answers: {} })
+    void turn.ask([{ id: 'q1', question: '店铺名', multiSelect: false, options: [] }, { id: 'q2', question: '密码', multiSelect: false, options: [], secretInput: true }])
+    expect(events.at(-1)).toMatchObject({ type: 'waiting', kind: 'answer', canRemember: false })
+    turn.complete('做好了')
+    expect(events.map(({ type }) => type)).toEqual([
+      'turn-started', 'progress', 'waiting', 'resolved', 'waiting', 'resolved', 'waiting', 'resolved', 'completed',
+    ])
+    expect(events.at(-1)).toEqual({ conversationId, type: 'completed', text: '做好了', stillOpen: false })
+  })
+
+  it('names the files that wait, never their folders, and knows what can only be declined', async () => {
+    const { chats, port, events, open, send } = createFixture()
+    const conversationId = await open()
+    await send(conversationId)
+    const [turn] = chats.turns
+    const inShop = (name: string) => path.join(path.resolve('/home/me/店里'), name)
+    async function waiting(options: Parameters<typeof turn.askApproval>[0]) {
+      const answer = turn.askApproval(options)
+      const event = events.at(-1)
+      if (event?.type !== 'waiting') throw new Error('not waiting')
+      await port.decline({ lease: alice, conversationId, requestId: event.requestId })
+      await answer
+      return event
+    }
+    expect(await waiting({ writeTargets: [{ absolutePath: inShop('日报.txt'), change: 'create' }] }))
+      .toMatchObject({ change: { action: 'create', fileName: '日报.txt', fileCount: 1 }, declineOnly: false })
+    expect(await waiting({ writeTargets: [{ absolutePath: inShop('日报.txt'), change: 'modify' }, { absolutePath: inShop('汇总.txt'), change: 'create' }] }))
+      .toMatchObject({ change: { action: 'several', fileName: '日报.txt', fileCount: 2 }, declineOnly: false })
+    // 只写不能允许的那几个，客户才知道为什么只能拒绝。
+    expect(await waiting({ approval: { complete: false }, fileChanges: [{ absolutePath: inShop('日报.txt'), change: 'modify' }, { absolutePath: inShop('旧的.txt'), change: 'delete' }] }))
+      .toMatchObject({ change: { action: 'delete', fileName: '旧的.txt', fileCount: 1 }, declineOnly: true })
+    expect(await waiting({ approval: { complete: false }, fileChanges: [{ absolutePath: inShop('旧的.txt'), change: 'move', movedTo: inShop('新的.txt') }] }))
+      .toMatchObject({ change: { action: 'move', fileName: '旧的.txt', fileCount: 1 }, declineOnly: true })
+    expect(await waiting({ approval: { complete: false } })).toMatchObject({ change: null, declineOnly: true })
+    expect(await waiting({})).toMatchObject({ change: null, declineOnly: false })
+    expect(JSON.stringify(events)).not.toContain('店里')
+  })
+
+  it('refuses every call once the sign-in has changed', async () => {
+    const { chats, port, open, send } = createFixture()
+    const conversationId = await open()
+    chats.changeLease(bob)
+    expect(await port.open({ lease: alice, title: '日报', providerId: 'codex', folderId: null })).toEqual({ ok: false, reason: 'account-switched' })
+    expect(await send(conversationId)).toEqual({ outcome: 'not-sent', reason: 'account-switched' })
+    expect(await port.listAiOptions(alice)).toEqual([])
+    await port.stop({ lease: alice, conversationId })
+    expect(chats.turns).toHaveLength(0)
+    expect(chats.opened()).toHaveLength(1)
+  })
+
+  it('picks a conversation up again after a restart, in its own folder', async () => {
+    const { chats, paths, open, send } = createFixture()
+    const conversationId = await open()
+    chats.restart()
+    const later = createHostedConversations(() => chats.port, { pathOf: async (_owner, folderId) => paths.get(folderId) ?? null })
+    const again = { lease: alice, conversationId, clientRequestId: number, text: '继续' }
+    expect(await later.send({ ...again, folderId: 'gone' })).toEqual({ outcome: 'not-sent', reason: 'folder-unavailable' })
+    expect(await later.send({ ...again, folderId: 'shop' })).toEqual({ outcome: 'accepted' })
+    expect(await send('missing')).toMatchObject({ outcome: 'not-sent' })
+    expect(chats.turns).toHaveLength(1)
+  })
+
+  it('never claims a stop that could not be confirmed', async () => {
+    const { chats, port, open, send } = createFixture()
+    const conversationId = await open()
+    await send(conversationId)
+    await port.stop({ lease: alice, conversationId })
+    chats.loseTool()
+    await expect(port.stop({ lease: alice, conversationId })).rejects.toThrow('没有确认停下')
+  })
+
+  it('keeps an unclear send unclear, and names why others failed', async () => {
+    const { chats, events, open, send } = createFixture()
+    chats.failNextSend('unknown')
+    expect(await send(await open())).toEqual({ outcome: 'unknown' })
+    chats.failNextSend('not-sent')
+    expect(await send(await open())).toEqual({ outcome: 'not-sent', reason: 'network' })
+    await send(await open())
+    chats.turns[0].fail(failure('INSUFFICIENT_BALANCE'))
+    expect(events.at(-1)).toMatchObject({ type: 'failed', reason: 'insufficient-balance', hasProgress: false, stillOpen: false })
+  })
+
+  it('says how far a turn got and whether its tool may still be writing', async () => {
+    const { chats, port, events, open, send } = createFixture()
+    const conversationId = await open()
+    await send(conversationId)
+    chats.turns[0].text('做到一半')
+    chats.loseTool()
+    await expect(port.stop({ lease: alice, conversationId })).rejects.toThrow('没有确认停下')
+    expect(events.at(-1)).toEqual({ conversationId, type: 'stopped', hasProgress: true, stillOpen: true })
+    await send(await open())
+    chats.turns[1].fail()
+    expect(events.at(-1)).toMatchObject({ type: 'failed', hasProgress: false, stillOpen: true })
+    await send(await open())
+    chats.turns[2].complete('做好了')
+    expect(events.at(-1)).toMatchObject({ type: 'completed', stillOpen: true })
+  })
+
+  it('sends nothing before the entrance is there, and listens to the newest one only', async () => {
+    const first = createFakeHostedChatPort({ origin: 'automation', lease: alice })
+    const second = createFakeHostedChatPort({ origin: 'automation', lease: alice })
+    let current: HostedChatPort | null = null
+    const port = createHostedConversations(() => current, { pathOf: async () => null })
+    const events: AutomationConversationEvent[] = []
+    const unsubscribe = port.subscribe((event) => events.push(event))
+    const input = { lease: alice, title: '日报', providerId: 'codex', folderId: null }
+    const message = { lease: alice, conversationId: 'any', folderId: null, clientRequestId: number, text: '做日报' }
+    expect(await port.open(input)).toEqual({ ok: false, reason: 'ai-unavailable' })
+    expect(await port.send(message)).toEqual({ outcome: 'not-sent', reason: 'ai-unavailable' })
+    await expect(port.stop(message)).rejects.toThrow('没有确认停下')
+    for (const chats of [first, second]) {
+      current = chats.port
+      const opened = await port.open(input)
+      if (!opened.ok) throw new Error(opened.reason)
+      await port.send({ ...message, conversationId: opened.conversationId })
+    }
+    events.length = 0
+    first.turns[0].complete('旧的')
+    expect(events).toEqual([])
+    second.turns[0].complete('新的')
+    expect(events).toMatchObject([{ type: 'completed', text: '新的' }])
+    unsubscribe()
+    const opened = await port.open(input)
+    if (!opened.ok) throw new Error(opened.reason)
+    await port.send({ ...message, conversationId: opened.conversationId })
+    second.turns[1].complete('没人听')
+    expect(events).toHaveLength(1)
+  })
+
+  it('finds an answer only when it was given since the app was opened', async () => {
+    const { chats, port, open, send } = createFixture()
+    const conversationId = await open()
+    expect(await port.readNewAnswer({ lease: alice, conversationId })).toBeNull()
+    await send(conversationId)
+    chats.turns[0].complete('做好了')
+    expect(await port.readNewAnswer({ lease: alice, conversationId })).toBe('做好了')
+    expect(await port.readNewAnswer({ lease: bob, conversationId })).toBeNull()
+    chats.port.readLatestAnswer = async () => ({ ok: true, data: { status: 'found', text: '上次的', turnId: null } })
+    expect(await port.readNewAnswer({ lease: alice, conversationId })).toBeNull()
+  })
+})

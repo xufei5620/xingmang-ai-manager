@@ -79,6 +79,23 @@ describe('diagnostics wiring', () => {
     expect(runs[1].shellDocumentsDirectory).toBe('/fixture/Documents')
   })
 
+  it('keeps the newer report when an older check finishes after it', async () => {
+    const { diagnostics } = create(runnable())
+    const older = { ...leakyReport(), generatedAt: 'older' }
+    const newer = { ...leakyReport(), generatedAt: 'newer' }
+    mocks.runDiagnostics.mockReset()
+    let finishOlder: (report: DiagnosticsReport) => void = () => undefined
+    mocks.runDiagnostics
+      .mockImplementationOnce(() => new Promise<DiagnosticsReport>((resolve) => { finishOlder = resolve }))
+      .mockResolvedValueOnce(newer)
+    const stopped = diagnostics.diagnosticsService.run()
+    await vi.waitFor(() => expect(mocks.runDiagnostics).toHaveBeenCalledOnce())
+    await diagnostics.diagnosticsService.run()
+    finishOlder(older)
+    await stopped
+    expect(diagnostics.latestReport()?.generatedAt).toBe('newer')
+  })
+
   it('has nothing to export or report before the first diagnosis', () => {
     const { diagnostics } = create()
     expect(() => diagnostics.diagnosticsService.exportLatest()).toThrow('请先运行一次健康诊断')

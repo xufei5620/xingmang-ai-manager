@@ -2,6 +2,7 @@ import type { ChatActivityRecord, ChatApprovalDetails, ChatConversationDetail, C
 import type { ComposerSelection } from '../pages/home/types'
 import type { ConversationPageProps } from '../pages/conversation/ConversationPage'
 import type { FileDiff } from '../pages/conversation/FileChanges'
+import { projectScenarios } from './projects'
 import { questionScenarios } from './questions'
 
 /** 示例数据里的一刻：正在跑的那一步从这时往前算。 */
@@ -229,6 +230,9 @@ export interface ConversationScenario {
   questionLog?: ConversationPageProps['questionLog']
   /** 打开、点完以后往提问卡片里填的字。 */
   typed?: string
+  /** 右边的“文件、过程”摊开。 */
+  workPanelOpen?: boolean
+  diffs?: Readonly<Record<string, FileDiff>>
   selection?: Partial<ComposerSelection>
   state?: ConversationPageProps['state']['status']
   detail?: Partial<ChatConversationDetail>
@@ -290,7 +294,7 @@ export const openedConversation: ConversationScenario = { detail: { ...completed
 
 /** 键是界面稿里的画面名。 */
 export const conversationScenarios: Readonly<Record<string, ConversationScenario>> = {
-  对话状态01_正在启动: { ...running([]), selection: noUsage },
+  对话状态01_正在启动: { detail: { messages: [] }, selection: noUsage, outgoing: { text: question, attachments: orderFiles.map(({ attachmentId, name }) => ({ key: attachmentId, icon: 'sheet', name })), status: { kind: 'sending' } } },
   对话状态02_正在思考: running([thinkingNow]),
   对话状态03_思考过程展开: { ...running([thinkingNow]), open: ['正在思考'] },
   对话状态04_正在运行命令: running([...read, runningNow]),
@@ -315,7 +319,7 @@ export const conversationScenarios: Readonly<Record<string, ConversationScenario
   对话状态23_网络中断: interrupted,
   对话状态24_重启后中断: failed([...edited, cut], 'APP_RESTARTED'),
   对话状态25_余额不足: { ...failed(merged, 'INSUFFICIENT_BALANCE'), balance: { text: '0.08', low: true } },
-  对话状态26_充值后继续: { ...failed(merged, 'INSUFFICIENT_BALANCE'), rechargedBalanceLabel: '¥100.08', balance: { text: '100.08' } },
+  对话状态26_充值后继续: { ...failed(merged, 'INSUFFICIENT_BALANCE'), rechargedBalanceLabel: '$100.08', balance: { text: '100.08' } },
   对话状态27_未安装: { detail: { messages: [] }, provider: 'claude-code', selection: noUsage, outgoing: { text: question, attachments: [], status: { kind: 'blocked', code: 'TOOL_NOT_INSTALLED' } } },
   对话状态28_正在安装: { detail: { messages: [] }, provider: 'claude-code', installPercent: 42, outgoing: { text: question, attachments: [], status: { kind: 'blocked', code: 'TOOL_NOT_INSTALLED' } } },
   对话状态29_登录已失效: failed([], 'UNAUTHENTICATED'),
@@ -345,9 +349,10 @@ export const conversationScenarios: Readonly<Record<string, ConversationScenario
   对话状态_深色6_宽表格: { ...longConversation, scroll: 'table-end', theme: 'dark' },
   对话状态_深色7_批准_内容不完整: { ...incomplete, theme: 'dark' },
   ...questionScenarios,
+  ...projectScenarios,
 }
 
-const baseDetail: ChatConversationDetail = {
+export const baseDetail: ChatConversationDetail = {
   conversationId,
   owner: { siteId: 'xm', userId: 1 },
   providerId: 'codex',

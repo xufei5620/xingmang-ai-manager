@@ -114,6 +114,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(NATIVE_CHAT_EVENT_TYPES).toEqual([
       'turn-started',
       'text-delta',
+      'message-ended',
       'action-started',
       'action-completed',
       'approval-requested',
@@ -3305,6 +3306,9 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
       SKILL_UNSUPPORTED: true,
       CONVERSATION_NOT_FOUND: true,
       CONVERSATION_READ_FAILED: true,
+      CONVERSATION_RECORDS_UNREADABLE: true,
+      PROJECT_FOLDER_NOT_FOUND: true,
+      SEND_UNCONFIRMED: true,
       FILE_CHANGE_NOT_FOUND: true,
       FILE_CHANGE_NOT_TEXT: true,
       FILE_CHANGE_DELETED: true,

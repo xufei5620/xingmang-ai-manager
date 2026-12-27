@@ -2110,6 +2110,39 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
     }
   })
 
+  it('refuses to change a project copy that was listed in another project', async () => {
+    const [projectA, projectB] = ['project-a', 'project-b'].map((name) => path.join(temporaryDirectory(), name))
+    const { calls, invoke } = recordingInvoke(() => undefined)
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), repositoryRoot: projectA, invoke })
+    const removal = { provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'orders', scope: 'project', expectedRepositoryRoot: projectA } as const
+    service.setRepositoryRoot(projectB)
+    await expect(service.mutate(removal)).rejects.toThrow('工作文件夹已更换')
+    service.setRepositoryRoot(null)
+    await expect(service.mutate(removal)).rejects.toThrow('工作文件夹已更换')
+    expect(calls).toEqual([])
+    service.setRepositoryRoot(projectA)
+    await service.mutate(removal)
+    expect(calls[0]).toMatchObject({ argv: ['mcp', 'remove', '--scope', 'project', 'orders'], cwd: path.resolve(projectA) })
+    expect(service.getRepositoryRoot()).toBe(path.resolve(projectA))
+  })
+
+  it('lists one project from start to end when the folder changes in the middle', async () => {
+    const [projectA, projectB] = ['project-a', 'project-b'].map((name) => path.join(temporaryDirectory(), name))
+    for (const [project, name] of [[projectA, 'from-a'], [projectB, 'from-b']]) {
+      const directory = path.join(project, '.grok', 'skills', name)
+      fs.mkdirSync(directory, { recursive: true })
+      fs.writeFileSync(path.join(directory, 'SKILL.md'), `---\nname: ${name}\ndescription: x\n---\n`)
+    }
+    let service!: ProviderExtensionService
+    const { invoke } = recordingInvoke(() => {
+      service.setRepositoryRoot(projectB)
+      return '[]'
+    })
+    service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), repositoryRoot: projectA, invoke })
+    const { items } = await service.list('grok')
+    expect(items.filter(({ kind }) => kind === 'skill').map(({ name }) => name)).toEqual(['from-a'])
+  })
+
   it('keeps a Gemini skill operation inside the project it started in when the folder changes mid-flight', async () => {
     const home = temporaryDirectory()
     const projectA = path.join(temporaryDirectory(), 'project-a')
@@ -2814,12 +2847,12 @@ describe('Claude Code and Grok CLI skills managed in the app', () => {
       const source = skillSource('taken')
       const skillsRoot = path.resolve(home, `.${provider}`, 'skills')
       write(path.join(skillsRoot, 'taken', 'SKILL.md'), '---\nname: taken\ndescription: mine\n---\n')
-      const originalRm = fs.rmSync.bind(fs)
-      const spy = vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+      const originalRm = fs.promises.rm.bind(fs.promises)
+      const spy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
         if (isSkillImportStagingName(path.basename(String(target)))) {
           throw Object.assign(new Error('EBUSY: resource busy or locked, rmdir'), { code: 'EBUSY' })
         }
-        originalRm(target, options)
+        await originalRm(target, options)
       })
 
       try {

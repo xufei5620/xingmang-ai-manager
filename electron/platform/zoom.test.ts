@@ -33,9 +33,10 @@ describe('a single window zoom formula', () => {
 
   it('keeps the D79 ceilings: 1.25 for the automatic factor, 1.25 x 110% after the user multiplier', () => {
     expect(UI_AUTO_MAX_ZOOM).toBe(1.25)
-    expect(UI_MAX_ZOOM).toBe(1.375)
+    expect(UI_MAX_ZOOM).toBe(1.5625)
     expect(calculatePlatformZoom(3840)).toBe(UI_AUTO_MAX_ZOOM)
-    expect(calculatePlatformZoom(3840, '110')).toBe(UI_MAX_ZOOM)
+    expect(calculatePlatformZoom(3840, '110')).toBe(1.375)
+    expect(calculatePlatformZoom(3840, '125')).toBe(UI_MAX_ZOOM)
   })
 
   it('agrees on every scale across the widths where the two formulas used to differ', () => {

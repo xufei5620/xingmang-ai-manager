@@ -15,7 +15,7 @@ export interface SupportSession {
   readonly fixed: ReadonlyArray<DiagnosisFixedItem>
   readonly optional: ReadonlyArray<DiagnosisOptionalItem>
   readonly run: DiagnosisRun
-  readonly imageServiceSlow: boolean
+  readonly serviceMaintenance: boolean
   readonly draft: SupportDraft
   readonly draftKept: boolean
   readonly supportOpen: boolean
@@ -39,7 +39,7 @@ const usual: SupportSession = {
   fixed: [],
   optional: diagnosisOptional,
   run: finished,
-  imageServiceSlow: false,
+  serviceMaintenance: false,
   draft: buildSupportDraft({ topic: 'problem', text: '' }),
   draftKept: false,
   supportOpen: false,

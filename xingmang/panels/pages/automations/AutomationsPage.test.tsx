@@ -1,0 +1,80 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { createSampleActions, emptyOverview, everythingAvailable, sampleNow, sampleOverview, waitingAnswerOverview } from '../../fixtures/automations'
+import { AutomationsPage } from './AutomationsPage'
+import type { AutomationsPageProps } from './types'
+
+function doNothing() {}
+
+function render(change: Partial<AutomationsPageProps> = {}): string {
+  return renderToStaticMarkup(
+    <AutomationsPage
+      overview={sampleOverview}
+      now={sampleNow}
+      available={everythingAvailable}
+      actions={createSampleActions(() => sampleOverview, doNothing)}
+      unfinished={null}
+      onUnfinishedChange={doNothing}
+      onReload={doNothing}
+      onOpenConversation={doNothing}
+      onNotify={doNothing}
+      {...change}
+    />,
+  )
+}
+
+describe('automations page', () => {
+  it('lists tasks, recommendations and runs', () => {
+    const html = render()
+    for (const text of ['昨日订单检查', '每日单词', '执行记录', '2 笔订单待退款', '运行满 1 小时，已暂停']) expect(html).toContain(text)
+    expect(html).toContain('aria-label="拒绝 每周壁纸"')
+    expect(html).not.toContain('>确认<')
+  })
+
+  it('offers no way to allow a deletion, and says which file it is about', () => {
+    const [waiting, ...rest] = sampleOverview.runs
+    const html = render({ overview: { ...sampleOverview, runs: [{ ...waiting, pendingChange: { action: 'delete', fileName: '旧壁纸.png', fileCount: 1 }, declineOnly: true }, ...rest] } })
+    expect(html).toContain('只能拒绝：删除 旧壁纸.png')
+    expect(html).toContain('aria-label="拒绝 每周壁纸"')
+    expect(html).not.toContain('允许')
+  })
+
+  it('marks the task that is waiting for an answer', () => {
+    expect(render()).not.toContain('automations-attention')
+    expect(render({ overview: waitingAnswerOverview })).toContain('automations-attention')
+  })
+
+  it('leaves out categories and the whole section when nothing in them works yet', () => {
+    const html = render({ available: new Set() })
+    expect(html).not.toContain('>生活<')
+    expect(html).not.toContain('每日资讯')
+    expect(html).toContain('文件整理')
+  })
+
+  it('separates still reading, could not read, and nothing there', () => {
+    expect(render({ overview: null })).toContain('正在读取')
+    const failed = render({ overview: null, loadError: { text: '自动任务暂时无法读取', damaged: false } })
+    expect(failed).toContain('自动任务暂时无法读取')
+    expect(failed).toContain('重新读取')
+    expect(failed).not.toContain('重新开始')
+    expect(render({ overview: emptyOverview })).toContain('暂无自动任务')
+    expect(render({ overview: emptyOverview })).not.toContain('执行记录')
+  })
+
+  it('says what is lost before it offers to start over with a damaged file', () => {
+    const html = render({ overview: null, loadError: { text: '自动任务读取失败，原有内容未修改。', damaged: true } })
+    expect(html).toContain('之前的自动任务和执行记录会看不到')
+    expect(html).toContain('重新开始')
+    expect(html).not.toContain('重新读取')
+  })
+
+  it('offers neither to start over nor to read again what a newer version wrote, only the update', () => {
+    const loadError = { text: '由新版本保存，请更新星芒 AI。', damaged: false, newer: true }
+    const html = render({ overview: null, loadError, onOpenUpdates: doNothing })
+    expect(html).toContain('由新版本保存，请更新星芒 AI。')
+    expect(html).toContain('前往更新')
+    for (const text of ['重新开始', '重新读取', '损坏']) expect(html).not.toContain(text)
+    // 设置里的「版本更新」没开放时，不放点了没反应的按钮。
+    expect(render({ overview: null, loadError })).not.toContain('前往更新')
+  })
+})

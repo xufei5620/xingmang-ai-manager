@@ -69,3 +69,4 @@ vendor/codexhost/node_modules/
 vendor/codexhost/**/node_modules/
 vendor/codexhost/**/dist/
 vendor/codexhost/**/*.tsbuildinfo
+__pycache__/

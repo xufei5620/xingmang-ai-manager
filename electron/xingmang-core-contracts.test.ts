@@ -578,9 +578,10 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.taskRollback).map((m) => `taskRollback.${m}`),
       ...Object.keys(backend.account).map((m) => `account.${m}`),
       ...Object.keys(backend.firstRun).map((m) => `firstRun.${m}`),
+      ...Object.keys(backend.coding).map((m) => `coding.${m}`),
     ].sort()
 
-    expect(UI_BACKEND_METHOD_IDS).toHaveLength(117)
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(137)
     expect(Object.keys(backend.taskRollback)).toHaveLength(10)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)

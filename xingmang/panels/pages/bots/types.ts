@@ -1,0 +1,128 @@
+import type {
+  CompanionAiFamily,
+  CompanionAvatar,
+  CompanionDetail,
+  CompanionDraft,
+  CompanionOverview,
+  CompanionSchedule,
+} from '../../../core/companion-contract'
+import type { ReactNode } from 'react'
+import type { ToastMessage } from '../../ui/Toast'
+import type { BackTarget } from '../../ui/BackButton'
+import type { BotTone } from './bot-state'
+import type { QuestionAnswer } from './question-state'
+
+/** 邮件助手由“邮件汇报”自己管，这里只放一个入口。没连接邮箱时不传。 */
+export interface MailBot {
+  readonly name: string
+  readonly tone: BotTone
+  readonly statusLabel: string
+  readonly attentionText: string | null
+  /** 今天运行过才有。 */
+  readonly lastRun: { readonly startedAt: string; readonly summary: string } | null
+}
+
+export type BotsView =
+  | { readonly page: 'overview' }
+  /** request 是刚停下的那句话，放回输入框。 */
+  | { readonly page: 'create'; readonly draft: CompanionDraft | null; readonly request?: string }
+  | { readonly page: 'detail'; readonly bot: CompanionDetail }
+
+export interface SettingsChange {
+  readonly schedule?: CompanionSchedule
+  readonly ai?: CompanionAiFamily
+  readonly folderAllowed?: boolean
+  readonly webAllowed?: boolean
+  readonly removeSiteId?: string
+  readonly addSite?: string
+}
+
+export interface DraftChange extends SettingsChange {
+  readonly name?: string
+  readonly avatar?: CompanionAvatar
+  readonly description?: string
+  readonly selectedFileIds?: ReadonlyArray<string>
+}
+
+export interface NewsChange {
+  readonly topics?: ReadonlyArray<string>
+  readonly recommendedSourcesEnabled?: boolean
+  readonly removeSiteId?: string
+  readonly addSite?: string
+}
+
+export type SuggestedKind = CompanionOverview['suggestedKinds'][number]
+
+/**
+ * 动作做完回 true，没成回 false，原因已经提示过客户。没做完之前按钮是灰的。
+ * 保存类的也回结果：没存上的，输入框要变回原来的字。
+ */
+export type ActionResult = Promise<boolean> | void
+
+export interface BotsActions {
+  onOpenOverview(): void
+  onOpenBot(companionId: string): ActionResult
+  onOpenMail(): void
+  onCreate(): void
+  /** 点推荐里的那几个：还没有就加上，再打开它。邮件的去连接邮箱。 */
+  onAddSuggested(kind: SuggestedKind): ActionResult
+  onChangeStartAtLogin(enabled: boolean): void
+  onRecharge(): void
+
+  onDescribe(request: string): ActionResult
+  onChangeDraft(change: DraftChange): ActionResult
+  /** 不要这张了，从头描述。正在生成配置的也停下。 */
+  onDiscardDraft(): ActionResult
+  /** 停下试运行，配置留着。 */
+  onStopDraft(): ActionResult
+  onChooseDraftFolder(): ActionResult
+  onTryDraft(feedback?: string): ActionResult
+  onEnableDraft(): ActionResult
+  onOpenDraftOutput(fileId: string): ActionResult
+  onPrintDraft(): ActionResult
+
+  onRun(companionId: string): ActionResult
+  onContinue(companionId: string): ActionResult
+  onStop(companionId: string): ActionResult
+  onPause(companionId: string): ActionResult
+  onResume(companionId: string): ActionResult
+  onRemove(companionId: string): ActionResult
+  onChangeSettings(companionId: string, change: SettingsChange): ActionResult
+  onSaveMemory(companionId: string, text: string, memoryId?: string): ActionResult
+  onRemoveMemory(companionId: string, memoryId: string): ActionResult
+  onAnswer(companionId: string, requestId: string, answer: QuestionAnswer): ActionResult
+  onDecideNewFiles(companionId: string, decision: 'allow' | 'ignore'): ActionResult
+  onOpenOutput(companionId: string, fileId?: string): ActionResult
+  onPrint(companionId: string, runId: string): ActionResult
+
+  onChangeNews(companionId: string, change: NewsChange): ActionResult
+  onReduceNews(companionId: string, itemId: string, reduced: boolean): ActionResult
+  onOpenNewsSource(companionId: string, itemId: string): ActionResult
+
+  onChooseTidyFolder(companionId: string, place: 'downloads' | 'desktop' | 'other'): ActionResult
+  onMoveTidyFile(companionId: string, fileId: string, targetFolderId: string | null): ActionResult
+  onRenameTidyFolder(companionId: string, folderId: string, name: string): ActionResult
+  onConfirmTidy(companionId: string): ActionResult
+  /** 接着做没做成的那些，不再用 AI。 */
+  onContinueTidy(companionId: string): ActionResult
+  /** 传 runId 就是还原历史里的那一次。 */
+  onRestoreTidy(companionId: string, runId?: string): ActionResult
+  onOpenTidyFolder(companionId: string, folderId?: string): ActionResult
+  /** 界面自己发现的小问题，例如网址写得不对。 */
+  onNotify(message: ToastMessage): void
+}
+
+export interface BotsPageProps {
+  readonly view: BotsView
+  readonly overview: CompanionOverview
+  readonly mail: MailBot | null
+  /** 邮件还没开放时写 false，介绍里不出现邮件助手。 */
+  readonly mailOpen?: boolean
+  readonly now: Date
+  /** 刚建好的那一个，第一次出现时飞到树枝上。 */
+  readonly newCompanionId?: string
+  /** 语音按钮跟首页输入框共用一个，由外面传进来。 */
+  readonly voiceButton?: ReactNode
+  readonly back: BackTarget
+  readonly actions: BotsActions
+}

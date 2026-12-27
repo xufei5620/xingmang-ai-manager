@@ -6,6 +6,7 @@ import {
   codexDesktopChineseOffMessage,
   codexRemoteOffMessage,
   isRemoteFeatureOffMessage,
+  mailDigestOffMessage,
   RemoteFeatureOffError,
   remoteFeatureIds,
   remoteFeatureOffErrorName,
@@ -35,7 +36,7 @@ describe('remote features', () => {
 
   it('says every switched-off sentence with the half the renderer recognizes it by', () => {
     const sentences = [
-      videoStudioOffMessage, codexRemoteOffMessage, accelerationOffMessage, codexDesktopChineseOffMessage,
+      videoStudioOffMessage, codexRemoteOffMessage, accelerationOffMessage, codexDesktopChineseOffMessage, mailDigestOffMessage,
       toolInstallOffMessage('Codex CLI'), toolLaunchOffMessage('Codex CLI'),
     ]
     for (const sentence of sentences) expect(isRemoteFeatureOffMessage(sentence)).toBe(true)

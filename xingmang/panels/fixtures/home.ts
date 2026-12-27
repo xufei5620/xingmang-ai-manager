@@ -75,7 +75,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     models: withDefaults(codexModels, 'GPT-6.2-Sol', 'medium'),
     effortsByModel: effortsFor([[codexModels[0], 7], [codexModels[1], 6], [codexModels[2], 6], [codexModels[3], 5]], codexEfforts),
     permissions: [
-      { id: 'ask', name: '请求审批', description: '联网或访问外部文件时需要确认', icon: 'hand' },
+      { id: 'ask', name: '请求审批', description: '可直接修改和删除项目文件，联网或访问外部文件时需要确认', icon: 'hand' },
       { id: 'auto', name: '替我审批', description: '自动审核请求，有风险时需要确认', icon: 'shield-check' },
       fullAccess('完全访问权限'),
     ],

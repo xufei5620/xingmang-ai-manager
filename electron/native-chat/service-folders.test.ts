@@ -50,7 +50,7 @@ function fixture() {
       ...result.data, conversationId: id, providerId: 'codex', title: '新对话', billingSourceKind: 'xingmang-account',
       projectLabel: null, modelId: null, nativeSessionId: null, reasoningEffort: null, permissionMode: 'ask',
       interactionMode: null, fastMode: null, updatedAt: now, createdAt: now, activeTurnId: null,
-      lastStopReason: null, lastStopHasProgress: false, receipts: [],
+      lastStopReason: null, titleSource: 'default', pinned: false, preview: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [], retiredRequests: '',
     }
     await store.update(xm, draft => { draft.conversations.push(item) })
     return item

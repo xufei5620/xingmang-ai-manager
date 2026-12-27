@@ -1,0 +1,929 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+  CanvasAssetSummary, CanvasBoardDocument, CanvasDomainEvent, CanvasDomainService, CanvasGenerationOptions, CanvasOutput, CanvasProjectSummary, CanvasTurn, CanvasTurnPlace,
+} from '../../../../core/canvas-contract'
+import { uiErr, uiOk } from '../../../../core/common'
+import { restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
+import { addNodes, createNode, removeNodes } from '../../../pages/canvas/board/board-model'
+import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
+import type { ToastMessage } from '../../../ui/Toast'
+import { createCanvasController } from './canvas-controller'
+import type { CanvasApi } from './canvas-mapping'
+
+const sampleOptions: CanvasGenerationOptions = {
+  image: [
+    { id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: ['1K', '2K'], tasks: ['image', 'edit', 'mask'] }] },
+    { id: 'google', name: 'Google', logo: 'google', automaticRatio: true, models: [{ id: 'nano', name: 'Nano', resolutions: [], tasks: ['image', 'edit'] }] },
+  ],
+  video: [],
+}
+
+function sampleAsset(assetId: string, change: Partial<CanvasAssetSummary> = {}): CanvasAssetSummary {
+  return { assetId, kind: 'image', title: `图 ${assetId}`, origin: 'generated', width: 800, height: 400, createdAt: '2026-12-20T02:00:00.000Z', ...change }
+}
+
+/** 主进程那一半的样子：存什么记什么，生成的结果由用例自己发事件。 */
+function createFakeCanvas() {
+  const listeners = new Set<(event: CanvasDomainEvent) => void>()
+  const projects = new Map<string, { name: string; revision: number; updatedAt: string; document: CanvasBoardDocument }>()
+  const deleted = new Set<string>()
+  const turns: CanvasTurn[] = []
+  const assets: CanvasAssetSummary[] = []
+  let count = 0
+  const nextId = (kind: string) => `${kind}-${count += 1}`
+
+  function summary(projectId: string): CanvasProjectSummary {
+    const { name, updatedAt, document } = projects.get(projectId)!
+    return { projectId, name, createdAt: updatedAt, updatedAt, nodeCount: document.nodes.length }
+  }
+  function register(place: CanvasTurnPlace, turnId: string, outputs: number, change: Partial<CanvasTurn>): CanvasTurn {
+    const turn: CanvasTurn = {
+      turnId, place, createdAt: `2026-12-26T02:00:${String(turns.length).padStart(2, '0')}.000Z`, prompt: '', modelId: 'gpt-image-2', modelName: 'GPT Image 2', referenceAssetIds: [],
+      outputs: Array.from({ length: outputs }, () => ({ outputId: nextId('output'), status: 'running' as const })), ...change,
+    }
+    turns.push(turn)
+    return turn
+  }
+  function addProject(name: string, document: CanvasBoardDocument = { nodes: [], edges: [] }): string {
+    const projectId = nextId('project')
+    projects.set(projectId, { name, revision: 1, updatedAt: '2026-12-26T02:00:00.000Z', document })
+    return projectId
+  }
+
+  const service = {
+    getOverview: vi.fn<CanvasDomainService['getOverview']>(async () => uiOk({
+      features: { image: true, video: false, kit: true, upscale: true, cutout: true, prompts: false, templates: true, assistant: false, classicImport: true }, folderReady: true, maximumNodes: 500,
+    })),
+    listProjects: vi.fn<CanvasDomainService['listProjects']>(async () => uiOk([...projects.keys()].filter((id) => !deleted.has(id)).map(summary))),
+    createProject: vi.fn<CanvasDomainService['createProject']>(async ({ name = '画布 1' }) => {
+      const projectId = addProject(name)
+      return uiOk({ projectId, name, updatedAt: '2026-12-26T02:00:00.000Z', revision: 1, document: { nodes: [], edges: [] } })
+    }),
+    openProject: vi.fn<CanvasDomainService['openProject']>(async ({ projectId }) => {
+      const project = projects.get(projectId)
+      return project ? uiOk({ projectId, ...project }) : uiErr('NOT_FOUND', '没有找到这个画布，可能已经删掉了。')
+    }),
+    saveProject: vi.fn<CanvasDomainService['saveProject']>(async ({ projectId, baseRevision, document }) => {
+      const project = projects.get(projectId)!
+      if (project.revision !== baseRevision) return uiErr('CHANGED_ELSEWHERE', '这个画布已经有一份更新的，这次没有存。请重新打开再改。')
+      projects.set(projectId, { ...project, revision: baseRevision + 1, document })
+      return uiOk({ projectId, revision: baseRevision + 1, updatedAt: project.updatedAt })
+    }),
+    renameProject: vi.fn<CanvasDomainService['renameProject']>(async ({ projectId, name }) => {
+      const project = projects.get(projectId)!
+      projects.set(projectId, { ...project, name, revision: project.revision + 1 })
+      return uiOk({ projectId, revision: project.revision + 1, updatedAt: project.updatedAt })
+    }),
+    duplicateProject: vi.fn<CanvasDomainService['duplicateProject']>(async ({ projectId }) => uiOk(summary(addProject(`${projects.get(projectId)!.name} 副本`, projects.get(projectId)!.document)))),
+    deleteProject: vi.fn<CanvasDomainService['deleteProject']>(async ({ projectId }) => {
+      deleted.add(projectId)
+      return uiOk(null)
+    }),
+    restoreProject: vi.fn<CanvasDomainService['restoreProject']>(async ({ projectId }) => {
+      deleted.delete(projectId)
+      return uiOk(summary(projectId))
+    }),
+    listClassicProjects: vi.fn<CanvasDomainService['listClassicProjects']>(async () => uiOk([])),
+    importClassicProject: vi.fn<CanvasDomainService['importClassicProject']>(async () => uiOk({ project: summary(addProject('旧海报')), skippedNodes: 2, missingAssets: 0 })),
+    listAssets: vi.fn<CanvasDomainService['listAssets']>(async ({ cursor, limit }) => {
+      const from = cursor === undefined ? 0 : assets.findIndex(({ assetId }) => assetId === cursor) + 1
+      const page = assets.slice(from, from + limit)
+      return uiOk({ assets: page, ...(assets.length > from + limit ? { nextCursor: page.at(-1)!.assetId } : {}) })
+    }),
+    getAssetImage: vi.fn<CanvasDomainService['getAssetImage']>(async ({ assetId, size }) => uiOk({ assetId, dataUrl: `data:image/png;base64,${size}-${assetId}`, width: 800, height: 400 })),
+    importPictures: vi.fn<CanvasDomainService['importPictures']>(async () => uiOk({ assets: [sampleAsset(nextId('asset'))], skipped: 0 })),
+    importPictureBytes: vi.fn<CanvasDomainService['importPictureBytes']>(async ({ name }) => uiOk(sampleAsset(nextId('asset'), { title: name }))),
+    exportPictures: vi.fn<CanvasDomainService['exportPictures']>(async ({ assetIds }) => uiOk({ saved: assetIds.length, failed: 0 })),
+    removeAsset: vi.fn<CanvasDomainService['removeAsset']>(async () => uiOk(null)),
+    restoreAsset: vi.fn<CanvasDomainService['restoreAsset']>(async () => uiOk(null)),
+    getGenerationOptions: vi.fn<CanvasDomainService['getGenerationOptions']>(async () => uiOk(sampleOptions)),
+    listTurns: vi.fn<CanvasDomainService['listTurns']>(async ({ place, projectId }) => uiOk(turns.filter((turn) => turn.place === place && turn.projectId === projectId))),
+    generateImages: vi.fn<CanvasDomainService['generateImages']>(async ({ clientRequestId, projectId, prompt, count, ratio, resolution, referenceAssetIds }) => uiOk(
+      register(projectId ? 'board' : 'image', clientRequestId, count, { projectId, prompt, ratio, resolution, referenceAssetIds }),
+    )),
+    editImage: vi.fn<CanvasDomainService['editImage']>(async ({ clientRequestId, assetId, count }) => uiOk(register('edit', clientRequestId, count, { referenceAssetIds: [assetId] }))),
+    generateKit: vi.fn<CanvasDomainService['generateKit']>(async ({ clientRequestId, productAssetId, items }) => {
+      const turn = register('kit', clientRequestId, 0, { referenceAssetIds: [productAssetId] })
+      const made = { ...turn, outputs: items.map((kitItem) => ({ outputId: nextId('output'), status: 'running' as const, kitItem })) }
+      turns.splice(turns.indexOf(turn), 1, made)
+      return uiOk(made)
+    }),
+    stopTurn: vi.fn<CanvasDomainService['stopTurn']>(async ({ turnId }) => uiOk(turns.find((turn) => turn.turnId === turnId)!)),
+    checkOutput: vi.fn<CanvasDomainService['checkOutput']>(async ({ turnId }) => uiOk(turns.find((turn) => turn.turnId === turnId)!)),
+    cropPicture: vi.fn<CanvasDomainService['cropPicture']>(async () => uiOk(sampleAsset(nextId('asset')))),
+    cutoutPicture: vi.fn<CanvasDomainService['cutoutPicture']>(async () => uiOk({ workId: nextId('work') })),
+    upscalePicture: vi.fn<CanvasDomainService['upscalePicture']>(async () => uiOk({ workId: nextId('work') })),
+    listTemplates: vi.fn<CanvasDomainService['listTemplates']>(async () => uiOk([])),
+    useTemplate: vi.fn<CanvasDomainService['useTemplate']>(async () => uiOk({ projectId: addProject('模板'), name: '模板', updatedAt: '2026-12-26T02:00:00.000Z', revision: 1, document: { nodes: [], edges: [] } })),
+    saveTemplate: vi.fn<CanvasDomainService['saveTemplate']>(async ({ name }) => uiOk({ templateId: nextId('template'), origin: 'mine' as const, title: name })),
+    deleteTemplate: vi.fn<CanvasDomainService['deleteTemplate']>(async () => uiOk(null)),
+    listPrompts: vi.fn<CanvasDomainService['listPrompts']>(async () => uiOk([])),
+    savePrompt: vi.fn<CanvasDomainService['savePrompt']>(async () => uiErr('READ_FAILED', '')),
+    setPromptFavorite: vi.fn<CanvasDomainService['setPromptFavorite']>(async () => uiOk(null)),
+    deletePrompt: vi.fn<CanvasDomainService['deletePrompt']>(async () => uiOk(null)),
+    planPictures: vi.fn<CanvasDomainService['planPictures']>(async () => uiErr('READ_FAILED', '')),
+    subscribe(listener: (event: CanvasDomainEvent) => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  } satisfies CanvasApi
+
+  function emit(event: CanvasDomainEvent): void {
+    for (const listener of listeners) listener(event)
+  }
+  return {
+    service, projects, turns, assets, listeners, addProject, emit,
+    /** 一轮里的第几张变成什么样，跟主进程一样整轮发一次。 */
+    settle(turnId: string, change: Partial<CanvasOutput>, index = 0): CanvasTurn {
+      const at = turns.findIndex((turn) => turn.turnId === turnId)
+      const turn: CanvasTurn = { ...turns[at], outputs: turns[at].outputs.map((output, position) => position === index ? { ...output, ...change } : output) }
+      turns[at] = turn
+      emit({ type: 'turn-changed', sessionRevision: 1, turn })
+      return turn
+    },
+  }
+}
+
+beforeEach(() => { vi.useFakeTimers({ now: new Date('2026-12-26T10:00:00') }) })
+afterEach(() => { vi.useRealTimers() })
+
+async function settleWork(): Promise<void> {
+  await vi.advanceTimersByTimeAsync(1_000)
+}
+
+async function open() {
+  const fake = createFakeCanvas()
+  const toasts: ToastMessage[] = []
+  const controller = createCanvasController({ notify: (message) => toasts.push(message) })
+  const disconnect = controller.connect(fake.service)
+  await settleWork()
+  const nodes = () => controller.getState().board!.history.present.nodes
+  return { fake, toasts, controller, disconnect, nodes, texts: () => toasts.map(({ text }) => text) }
+}
+
+function shown(controller: Awaited<ReturnType<typeof open>>['controller']): (string | undefined)[] {
+  const { section, board } = controller.getState()
+  return [section, board?.projectId]
+}
+
+const draw: BoardGenerateRequest = { prompt: '一杯咖啡', linkedTexts: [], task: 'image', fromIds: [], referenceAssetIds: [], center: { x: 0, y: 0 } }
+
+describe('canvas controller, boards', () => {
+  it('creates no file for a board nothing was put on, then saves the first change once', async () => {
+    const { fake, controller, nodes } = await open()
+    controller.board.create()
+    await settleWork()
+    expect(fake.service.createProject).not.toHaveBeenCalled()
+    const key = controller.getState().board!.key
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 }, { text: '你好' })], []) }))
+    controller.board.update((history) => ({ ...history, present: { ...history.present, nodes: history.present.nodes.map((node) => ({ ...node, x: 30 })) } }))
+    await settleWork()
+    expect(fake.service.createProject).toHaveBeenCalledOnce()
+    expect(fake.service.saveProject).toHaveBeenCalledOnce()
+    const [{ document }] = fake.service.saveProject.mock.calls[0]
+    expect(document.nodes).toEqual([expect.objectContaining({ id: 'note', text: '你好', x: 30 })])
+    expect(controller.getState().board).toMatchObject({ key, name: '画布 1' })
+    expect(controller.getState().board!.saveProblem).toBeUndefined()
+    expect(nodes()).toHaveLength(1)
+  })
+
+  it('says a save failed and stores the same content when asked again', async () => {
+    const { fake, controller } = await open()
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    fake.service.saveProject.mockResolvedValueOnce(uiErr('WRITE_FAILED', '没有存上'))
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 })], []) }))
+    await settleWork()
+    expect(controller.getState().board!.saveProblem).toBe('failed')
+    await controller.board.retrySave()
+    expect(controller.getState().board!.saveProblem).toBeUndefined()
+    expect(fake.projects.get(projectId)!.document.nodes).toHaveLength(1)
+  })
+
+  it('never writes over a newer copy; reopening shows that copy', async () => {
+    const { fake, controller, nodes } = await open()
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    const newer = { nodes: [{ id: 'theirs', kind: 'text' as const, title: '文字', x: 0, y: 0, width: 200, height: 80 }], edges: [] }
+    fake.projects.set(projectId, { ...fake.projects.get(projectId)!, revision: 7, document: newer })
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'mine', { x: 0, y: 0 })], []) }))
+    await settleWork()
+    expect(controller.getState().board!.saveProblem).toBe('changed-elsewhere')
+    expect(fake.projects.get(projectId)!.document).toBe(newer)
+    await controller.board.retrySave()
+    expect(nodes().map(({ id }) => id)).toEqual(['theirs'])
+    expect(controller.getState().board!.saveProblem).toBeUndefined()
+  })
+
+  it('stores everything before deleting, writes nothing after it, and offers to undo', async () => {
+    const { fake, toasts, controller, nodes } = await open()
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 })], []) }))
+    await controller.board.remove()
+    expect(fake.service.saveProject.mock.invocationCallOrder[0]).toBeLessThan(fake.service.deleteProject.mock.invocationCallOrder[0])
+    expect(controller.getState()).toMatchObject({ section: 'all', board: undefined })
+    await settleWork()
+    expect(fake.service.saveProject).toHaveBeenCalledOnce()
+    expect(controller.getState().projects).toEqual([])
+    toasts.at(-1)!.onAction!()
+    await settleWork()
+    expect(controller.getState().projects.map(({ name }) => name)).toEqual(['海报'])
+    controller.board.open(projectId)
+    await settleWork()
+    expect(nodes().map(({ id }) => id)).toEqual(['note'])
+  })
+
+  it('stores a brand-new board before deleting it, and keeps it at hand when it could not be stored', async () => {
+    const { fake, toasts, controller, nodes } = await open()
+    const add = () => controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 })], []) }))
+    controller.board.create()
+    add()
+    await controller.board.remove()
+    expect([...fake.projects.values()].map(({ document }) => document.nodes.length)).toEqual([1])
+    expect(fake.service.deleteProject).toHaveBeenCalledOnce()
+
+    controller.board.create()
+    add()
+    fake.service.createProject.mockResolvedValue(uiErr('WRITE_FAILED', '没有存上'))
+    await controller.board.remove()
+    expect(fake.service.deleteProject).toHaveBeenCalledOnce()
+    expect(controller.getState()).toMatchObject({ section: 'all', board: undefined })
+    toasts.at(-1)!.onAction!()
+    expect(controller.getState().section).toBe('board')
+    expect(nodes()).toHaveLength(1)
+
+    controller.board.create()
+    const shown = toasts.length
+    await controller.board.remove()
+    expect(toasts).toHaveLength(shown)
+  })
+
+  describe('while an earlier board is still being read', () => {
+    /** 「慢」点了还没读完，「快」早就打开过。 */
+    async function slowBoard() {
+      const opened = await open()
+      const { fake, controller } = opened
+      const [slow, quick] = [fake.addProject('慢'), fake.addProject('快')]
+      controller.board.open(quick)
+      await settleWork()
+      controller.open('all')
+      let answer: () => void = () => undefined
+      const read = fake.service.openProject.getMockImplementation()!
+      fake.service.openProject.mockImplementationOnce(async (input) => {
+        await new Promise<void>((resolve) => { answer = resolve })
+        return read(input)
+      })
+      controller.board.open(slow)
+      await settleWork()
+      return { ...opened, slow, quick, async finish() { answer(); await settleWork() } }
+    }
+
+    it('stays on the board that was chosen last, also when that one was open before', async () => {
+      const { controller, quick, slow, finish } = await slowBoard()
+      controller.board.open(quick)
+      expect(shown(controller)).toEqual(['board', quick])
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+      controller.board.open(slow)
+      await settleWork()
+      expect(shown(controller)).toEqual(['board', slow])
+    })
+
+    it('stays on the page the customer went to meanwhile', async () => {
+      const { controller, finish } = await slowBoard()
+      controller.open('assets')
+      await finish()
+      expect(controller.getState().section).toBe('assets')
+    })
+
+    it('stays on the board a picture was just put on', async () => {
+      const { controller, quick, finish } = await slowBoard()
+      await controller.assets.addToBoard('photo')
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+    })
+  })
+
+  it('lists a board made from a template or a copy without opening it when the customer went on', async () => {
+    const { fake, controller } = await open()
+    const first = fake.addProject('原来的')
+    controller.board.open(first)
+    await settleWork()
+    controller.open('templates')
+    const using = controller.templates.use('template')
+    controller.open('assets')
+    await using
+    await settleWork()
+    expect(shown(controller)).toEqual(['assets', first])
+    controller.board.open(first)
+    const copying = controller.board.duplicate()
+    controller.open('image')
+    await copying
+    await settleWork()
+    expect(shown(controller)).toEqual(['image', first])
+    expect(controller.getState().projects.map(({ name }) => name)).toEqual(['原来的', '模板', '原来的 副本'])
+  })
+
+  it('opens the latest board for a picture, and says so when the customer left before it was read', async () => {
+    const { fake, controller, texts } = await open()
+    fake.addProject('最近的')
+    controller.open('all')
+    await settleWork()
+    let answer: () => void = () => undefined
+    const read = fake.service.openProject.getMockImplementation()!
+    fake.service.openProject.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { answer = resolve })
+      return read(input)
+    })
+    controller.open('assets')
+    const adding = controller.assets.addToBoard('photo')
+    controller.open('image')
+    answer()
+    await adding
+    expect(shown(controller)).toEqual(['image', undefined])
+    expect(texts()).toEqual(['还没有放到画布上，请再点一次。'])
+    expect(fake.service.createProject).not.toHaveBeenCalled()
+  })
+
+  it('copies an old board once when asked and says what was left out', async () => {
+    const { fake, texts, controller } = await open()
+    fake.service.listClassicProjects.mockResolvedValue(uiOk([{ classicId: 'old', name: '旧海报', updatedAt: '2026-10-01T00:00:00.000Z', nodeCount: 3 }]))
+    controller.retry()
+    await settleWork()
+    expect(controller.getState().classic).toHaveLength(1)
+    expect(fake.service.importClassicProject).not.toHaveBeenCalled()
+    void controller.board.importClassic('old')
+    void controller.board.importClassic('old')
+    expect(controller.getState().importingClassicId).toBe('old')
+    await settleWork()
+    expect(fake.service.importClassicProject).toHaveBeenCalledOnce()
+    expect(fake.service.importClassicProject).toHaveBeenCalledWith({ classicId: 'old' })
+    expect(controller.getState()).toMatchObject({ section: 'board', board: { name: '旧海报' }, importingClassicId: undefined })
+    expect(texts()).toEqual(['已导入，2 项新画布还不支持，没有带过来'])
+  })
+})
+
+describe('canvas controller, paid work on a board', () => {
+  async function openWithBoard() {
+    const opened = await open()
+    const projectId = opened.fake.addProject('海报')
+    opened.controller.open('all')
+    opened.controller.board.open(projectId)
+    await settleWork()
+    return { ...opened, projectId }
+  }
+
+  it('sends one request for one click, however often it is pressed while registering', async () => {
+    const { fake, controller, nodes, projectId } = await openWithBoard()
+    await Promise.all([controller.board.generate(draw), controller.board.generate(draw)])
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(fake.service.generateImages).toHaveBeenCalledWith({
+      clientRequestId: expect.stringMatching(/^[0-9a-f-]{36}$/), projectId, prompt: '一杯咖啡', modelId: 'gpt-image-2', count: 1, ratio: '1:1', resolution: '1K', referenceAssetIds: [],
+    })
+    expect(nodes()).toEqual([expect.objectContaining({ state: 'running', operationId: fake.turns[0].outputs[0].outputId })])
+  })
+
+  it('stores the board before paying and does not pay when that fails', async () => {
+    const { fake, texts, controller } = await openWithBoard()
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 })], []) }))
+    fake.service.saveProject.mockResolvedValue(uiErr('WRITE_FAILED', '没有存上'))
+    await controller.board.generate(draw)
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    expect(texts()).toEqual(['画布没有存上，先不生成。请看看硬盘空间，再试一次。'])
+  })
+
+  it('puts the picture in its place in its own shape, also after an undo', async () => {
+    const { fake, controller, nodes, projectId } = await openWithBoard()
+    await controller.board.generate(draw)
+    controller.board.update((history) => ({ ...history, past: [history.present], present: { ...history.present, nodes: history.present.nodes.map((node) => ({ ...node, x: 900 })) } }))
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'made' })
+    await settleWork()
+    expect(nodes()[0]).toMatchObject({ x: 900, assetId: 'made', state: undefined, operationId: undefined, width: 240, height: 120 })
+    controller.board.update(undo)
+    expect(nodes()[0]).toMatchObject({ assetId: 'made', state: undefined })
+    await settleWork()
+    expect(fake.projects.get(projectId)!.document.nodes[0]).not.toHaveProperty('state')
+    expect(controller.getState().projects.map(({ coverAssetId }) => coverAssetId)).toEqual(['made'])
+  })
+
+  it('takes a result that arrives before the answer to the click', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    const answer = fake.service.generateImages.getMockImplementation()!
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      const result = await answer(input)
+      if (result.ok) fake.settle(result.data.turnId, { status: 'done', assetId: 'quick' })
+      return result
+    })
+    await controller.board.generate(draw)
+    await settleWork()
+    expect(nodes()).toEqual([expect.objectContaining({ assetId: 'quick', state: undefined })])
+  })
+
+  it('keeps a late picture for the board it belongs to after another board was opened', async () => {
+    const { fake, controller, projectId } = await openWithBoard()
+    await controller.board.generate(draw)
+    controller.board.create()
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'late' })
+    await settleWork()
+    expect(controller.getState().board!.history.present.nodes).toEqual([])
+    expect(fake.projects.get(projectId)!.document.nodes[0]).toMatchObject({ assetId: 'late' })
+  })
+
+  it('shows what became of the pictures that were still running when the board was closed', async () => {
+    const { fake, controller, nodes } = await open()
+    const node = { kind: 'image' as const, title: '图片', x: 0, y: 0, width: 240, height: 180, state: 'running' as const }
+    const projectId = fake.addProject('海报', { nodes: [{ ...node, id: 'done', operationId: 'o1' }, { ...node, id: 'unsure', operationId: 'o2' }, { ...node, id: 'lost', operationId: 'o3' }], edges: [] })
+    fake.turns.push({
+      turnId: 't', place: 'board', projectId, createdAt: '2026-12-26T00:00:00.000Z', prompt: '', modelId: 'gpt-image-2', modelName: '', referenceAssetIds: [],
+      outputs: [{ outputId: 'o1', status: 'done', assetId: 'made' }, { outputId: 'o2', status: 'unconfirmed' }],
+    })
+    controller.board.open(projectId)
+    await settleWork()
+    expect(nodes().map(({ id, state, charge, assetId }) => ({ id, state, charge, assetId }))).toEqual([
+      { id: 'done', state: undefined, charge: undefined, assetId: 'made' },
+      { id: 'unsure', state: 'unconfirmed', charge: undefined, assetId: undefined },
+      { id: 'lost', state: 'failed', charge: 'unknown', assetId: undefined },
+    ])
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
+  it('says again after a restart which failed pictures cost nothing, without counting that as an edit', async () => {
+    const { fake, controller, nodes } = await open()
+    const node = { kind: 'image' as const, title: '图片', x: 0, y: 0, width: 240, height: 180, state: 'failed' as const }
+    const projectId = fake.addProject('海报', { nodes: [{ ...node, id: 'free', operationId: 'o1' }, { ...node, id: 'unsure', operationId: 'o2' }, { ...node, id: 'poor', operationId: 'o3' }, { ...node, id: 'forgotten', operationId: 'o4' }], edges: [] })
+    fake.turns.push({
+      turnId: 't', place: 'board', projectId, createdAt: '2026-12-26T00:00:00.000Z', prompt: '', modelId: 'gpt-image-2', modelName: '', referenceAssetIds: [],
+      outputs: [{ outputId: 'o1', status: 'failed', charge: 'not-charged' }, { outputId: 'o2', status: 'rejected', charge: 'unknown' }, { outputId: 'o3', status: 'insufficient-balance', charge: 'not-charged' }],
+    })
+    controller.board.open(projectId)
+    await settleWork()
+    expect(nodes().map(({ id, charge = 'unknown' }) => [id, charge])).toEqual([['free', 'not-charged'], ['unsure', 'unknown'], ['poor', 'not-charged'], ['forgotten', 'unknown']])
+    expect(fake.service.saveProject).not.toHaveBeenCalled()
+  })
+
+  it('generates from linked words alone, and stops words that are too long before anything is sent', async () => {
+    const { fake, texts, controller } = await openWithBoard()
+    await controller.board.generate({ ...draw, prompt: '', linkedTexts: ['橙香'] })
+    expect(fake.service.generateImages).toHaveBeenCalledWith(expect.objectContaining({ prompt: '橙香' }))
+    await controller.board.generate({ ...draw, prompt: '傍晚', linkedTexts: ['字'.repeat(8_000)] })
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(texts()).toEqual(['描述太长了，连着的文字和这里写的合起来最多 8000 字。'])
+  })
+
+  it('checks without paying, and pays again only after the customer insists', async () => {
+    const { fake, toasts, controller, nodes, projectId } = await openWithBoard()
+    await controller.board.generate(draw)
+    const { turnId, outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unconfirmed', customerMessage: '还没有查到结果。' })
+    const nodeId = nodes()[0].id
+    expect(nodes()[0].state).toBe('unconfirmed')
+    await controller.board.checkNode(nodeId)
+    expect(fake.service.checkOutput).toHaveBeenCalledWith({ turnId, outputId, projectId })
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。'))
+    await controller.board.retryNode(nodeId)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    const [refused] = fake.service.generateImages.mock.calls[1]
+    expect(refused).toMatchObject({ count: 1, retryOutputId: outputId, prompt: '一杯咖啡' })
+    expect(refused).not.toHaveProperty('startNew')
+    expect(controller.getState().unresolved).toBe(true)
+    controller.answerUnresolved(false)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(controller.getState().unresolved).toBe(false)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。'))
+    await controller.board.retryNode(nodeId)
+    controller.answerUnresolved(true)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(4)
+    const [insisted] = fake.service.generateImages.mock.calls[3]
+    expect(insisted).toMatchObject({ startNew: true, retryOutputId: outputId })
+    expect(insisted.clientRequestId).not.toBe(refused.clientRequestId)
+    expect(nodes()).toEqual([expect.objectContaining({ id: nodeId, state: 'running', operationId: fake.turns[1].outputs[0].outputId })])
+
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('STILL_RUNNING', '这张还在做，做完再试。'))
+    await controller.board.retryNode(nodeId)
+    expect(controller.getState().unresolved).toBe(false)
+    expect(toasts.at(-1)).toEqual({ text: '这张还在做，做完再试。' })
+  })
+
+  it('puts a new picture beside one that is still unclear, asks first, and still finds the old one', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unconfirmed' })
+    const [{ id: unclear }] = nodes()
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。'))
+    await controller.board.generate({ ...draw, prompt: '换成茶', targetId: unclear })
+    expect(fake.service.generateImages.mock.calls[1][0]).toMatchObject({ prompt: '换成茶', retryOutputId: outputId })
+    expect(controller.getState().unresolved).toBe(true)
+    expect(nodes()).toHaveLength(1)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(nodes()).toEqual([
+      expect.objectContaining({ id: unclear, state: 'unconfirmed', operationId: outputId }), expect.objectContaining({ state: 'running', operationId: fake.turns[1].outputs[0].outputId }),
+    ])
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'coffee' })
+    expect(nodes()[0]).toMatchObject({ id: unclear, assetId: 'coffee', state: undefined })
+  })
+
+  it('does not send again when the main process gave no answer', async () => {
+    const { fake, texts, controller, nodes } = await openWithBoard()
+    fake.service.generateImages.mockRejectedValueOnce(new Error('ipc closed'))
+    await controller.board.generate(draw)
+    await settleWork()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(texts()).toEqual(['没有得到回应，可能已经提交。请先看看有没有出图，不要马上重做。'])
+    expect(nodes()).toEqual([])
+    expect(controller.getState().submitting).toBe(false)
+  })
+})
+
+describe('canvas controller, single pages', () => {
+  it('clears the description only after the request was accepted', async () => {
+    const { fake, texts, controller } = await open()
+    controller.open('image')
+    controller.image.setPrompt(' 一只猫 ')
+    await controller.image.addReference()
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('MODEL_UNAVAILABLE', '这个模型暂时不能用。'))
+    await controller.image.submit()
+    expect(controller.getState().prompt).toBe(' 一只猫 ')
+    expect(texts()).toEqual(['这个模型暂时不能用。'])
+    await controller.image.submit()
+    expect(fake.service.generateImages.mock.calls[1][0]).toMatchObject({ prompt: '一只猫', referenceAssetIds: [expect.any(String)] })
+    expect(controller.getState()).toMatchObject({ prompt: '', references: [] })
+    expect(controller.getState().turns.image).toHaveLength(1)
+  })
+
+  it('turns every way of editing into a version of the same picture', async () => {
+    const { fake, controller } = await open()
+    controller.edit.open('cup')
+    await controller.edit.submit({ tool: 'mask', prompt: '换成蓝色', strokes: [{ tool: 'brush', width: 0.1, points: [[0.1, 0.1]] }] })
+    expect(fake.service.editImage).toHaveBeenCalledWith(expect.objectContaining({ assetId: 'cup', count: 1, recipe: { tool: 'mask', prompt: '换成蓝色', strokes: [{ tool: 'brush', width: 0.1, points: [[0.1, 0.1]] }] } }))
+    expect(fake.service.editImage.mock.calls[0][0]).not.toHaveProperty('ratio')
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'blue' })
+    expect(controller.getState().edit.currentId).toBe('blue')
+    await controller.edit.crop({ x: 0, y: 0, width: 10, height: 10 })
+    const cropped = controller.getState().edit.currentId
+    expect(cropped).not.toBe('blue')
+    controller.edit.undo()
+    expect(controller.getState().edit.currentId).toBe('blue')
+    controller.edit.undo()
+    expect(controller.getState().edit.currentId).toBe('cup')
+  })
+
+  it('works on the cropped picture from then on, and goes back to the one before when asked', async () => {
+    const { fake, toasts, controller } = await open()
+    const box = { x: 0, y: 0, width: 10, height: 10 }
+    controller.edit.open('cup', 'crop')
+    await Promise.all([controller.edit.crop(box), controller.edit.crop(box)])
+    expect(fake.service.cropPicture).toHaveBeenCalledOnce()
+    const cropped = controller.getState().edit.currentId!
+    expect(cropped).not.toBe('cup')
+    expect(controller.getState().edit).toMatchObject({ cropping: false, local: [{ fromId: 'cup', assetId: cropped, tool: 'crop' }] })
+    await controller.edit.download()
+    expect(fake.service.exportPictures).toHaveBeenLastCalledWith({ assetIds: [cropped] })
+    await controller.edit.submit({ tool: 'background', prompt: '海边' })
+    expect(fake.service.editImage).toHaveBeenLastCalledWith(expect.objectContaining({ assetId: cropped }))
+
+    controller.edit.recrop()
+    expect(controller.getState().edit.currentId).toBe('cup')
+    controller.edit.recrop()
+    expect(controller.getState().edit.currentId).toBe('cup')
+
+    await controller.edit.crop(box)
+    const again = controller.getState().edit.currentId
+    const undo = toasts.at(-1)
+    expect(undo).toMatchObject({ text: '已裁剪', actionLabel: '撤销' })
+    undo?.onAction?.()
+    expect(controller.getState().edit.currentId).toBe('cup')
+    controller.edit.openVersion(cropped)
+    undo?.onAction?.()
+    expect([cropped, again]).toContain(controller.getState().edit.currentId)
+    expect(controller.getState().edit.currentId).toBe(cropped)
+  })
+
+  it('goes to the edited picture even when it is ready before the click is answered', async () => {
+    const { fake, controller } = await open()
+    controller.edit.open('photo')
+    await settleWork()
+    const answer = fake.service.editImage.getMockImplementation()!
+    fake.service.editImage.mockImplementationOnce(async (input) => {
+      const result = await answer(input)
+      fake.settle(input.clientRequestId, { status: 'done', assetId: 'evening' })
+      return result
+    })
+    await controller.edit.submit({ tool: 'mask', prompt: '改成傍晚', strokes: [] })
+    await settleWork()
+    expect(controller.getState().edit.currentId).toBe('evening')
+    expect(fake.service.editImage).toHaveBeenCalledTimes(1)
+  })
+
+  it('says the picture could not be cropped and stays on it', async () => {
+    const { fake, texts, controller } = await open()
+    controller.edit.open('cup', 'crop')
+    fake.service.cropPicture.mockResolvedValueOnce(uiErr('PICTURE_UNSUPPORTED', '这张图片的格式暂时不能裁剪，请换成 PNG 或 JPG。'))
+    await controller.edit.crop({ x: 0, y: 0, width: 10, height: 10 })
+    expect(controller.getState().edit).toMatchObject({ currentId: 'cup', cropping: false, local: [] })
+    expect(texts()).toEqual(['这张图片的格式暂时不能裁剪，请换成 PNG 或 JPG。'])
+  })
+
+  it('redoes one failed edit with what was drawn, and asks to redo it by hand once that is gone', async () => {
+    const { fake, texts, controller } = await open()
+    controller.edit.open('cup')
+    await controller.edit.submit({ tool: 'extend', prompt: '', sides: ['left'] })
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'not-charged' })
+    await controller.edit.retry(outputId)
+    expect(fake.service.editImage.mock.calls[1][0]).toMatchObject({ assetId: 'cup', count: 1, retryOutputId: outputId, recipe: { tool: 'extend', prompt: '', sides: ['left'] } })
+    await controller.edit.retry('someone-else')
+    expect(fake.service.editImage).toHaveBeenCalledTimes(2)
+    expect(texts()).toEqual(['上次的设置没有留下来，请重新选好再生成。'])
+  })
+
+  it('finds the result of local work even when it is finished before its number arrives', async () => {
+    const { fake, controller } = await open()
+    controller.edit.open('cup')
+    fake.service.cutoutPicture.mockImplementationOnce(async () => {
+      fake.emit({ type: 'local-work-finished', sessionRevision: 1, workId: 'fast', asset: sampleAsset('cut') })
+      return uiOk({ workId: 'fast' })
+    })
+    await controller.edit.submit({ tool: 'cutout' })
+    expect(controller.getState().edit).toMatchObject({ currentId: 'cut', tool: 'cutout', cutout: { running: false } })
+  })
+
+  it('downloads the enlarged picture once it is ready and keeps the reason when it is not', async () => {
+    const { fake, controller } = await open()
+    controller.upscale.choose('cup')
+    await controller.upscale.start(4)
+    expect(controller.getState().upscale.running).toBe(true)
+    fake.emit({ type: 'local-work-finished', sessionRevision: 1, workId: (await fake.service.upscalePicture.mock.results[0].value).data.workId, asset: sampleAsset('large') })
+    await settleWork()
+    expect(fake.service.exportPictures).toHaveBeenCalledWith({ assetIds: ['large'] })
+    expect(controller.getState().upscale.enlarged).toMatchObject({ assetId: 'large', width: 800, height: 400 })
+    await controller.upscale.start(2)
+    expect(controller.getState().upscale.enlarged).toBeUndefined()
+    fake.emit({ type: 'local-work-finished', sessionRevision: 1, workId: (await fake.service.upscalePicture.mock.results[1].value).data.workId, customerMessage: '显存不够。' })
+    expect(controller.getState().upscale).toMatchObject({ assetId: 'cup', running: false, problem: '显存不够。' })
+  })
+
+  it('never shows an enlarged picture beside another one that was chosen meanwhile', async () => {
+    const { fake, texts, controller } = await open()
+    const finish = async (index: number, change: Partial<Extract<CanvasDomainEvent, { type: 'local-work-finished' }>>) => {
+      fake.emit({ type: 'local-work-finished', sessionRevision: 1, workId: (await fake.service.upscalePicture.mock.results[index].value).data.workId, ...change })
+      await settleWork()
+    }
+    controller.upscale.choose('cup')
+    await controller.upscale.start(4)
+    controller.upscale.choose('shoe')
+    expect(controller.getState().upscale).toMatchObject({ assetId: 'shoe', running: true })
+    await finish(0, { asset: sampleAsset('large') })
+    expect(controller.getState().upscale).toEqual({ assetId: 'shoe', running: false })
+    expect(fake.service.exportPictures).toHaveBeenCalledWith({ assetIds: ['large'] })
+    await controller.upscale.start(4)
+    controller.upscale.choose('cup')
+    await finish(1, { customerMessage: '显存不够。' })
+    expect(controller.getState().upscale).toEqual({ assetId: 'cup', running: false })
+    expect(texts().at(-1)).toBe('显存不够。')
+  })
+
+  it('says how many pictures were stored and taken in when some were not', async () => {
+    const { fake, texts, controller } = await open()
+    fake.service.exportPictures.mockResolvedValueOnce(uiOk({ saved: 3, failed: 2 }))
+    await controller.assets.download('cup')
+    fake.service.importPictures.mockResolvedValueOnce(uiOk({ assets: [sampleAsset('a')], skipped: 2 }))
+    await controller.assets.upload()
+    controller.board.create()
+    fake.service.importPictureBytes.mockResolvedValueOnce(uiErr('PICTURE_UNSUPPORTED', '这张图片打不开，请换成 PNG、JPG 或 WebP 再试。'))
+    await controller.board.importPictures([new File(['x'], 'a.gif', { type: 'image/gif' }), new File(['x'], 'b.png', { type: 'image/png' })], { x: 0, y: 0 })
+    expect(texts()).toEqual([
+      '已保存 3 张，还有 2 张没有存成', '有 2 张没有加进来。只能放 PNG、JPG 或 WebP，每张 64 MB 以内。', '有 1 张没有加进来。这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
+    ])
+  })
+
+  describe('a board that is full', () => {
+    const maximum = 500
+    async function openAlmostFull(count: number) {
+      const opened = await open()
+      const { fake, controller } = opened
+      const node = { kind: 'text' as const, title: '文字', x: 0, y: 0, width: 200, height: 88, text: '' }
+      const projectId = fake.addProject('海报', { nodes: Array.from({ length: count }, (_, index) => ({ ...node, id: `n${index}` })), edges: [] })
+      controller.board.open(projectId)
+      await settleWork()
+      return { ...opened, stored: () => fake.projects.get(projectId)!.document.nodes.length }
+    }
+    const files = (count: number) => Array.from({ length: count }, (_, index) => new File(['x'], `${index}.png`, { type: 'image/png' }))
+
+    it('takes no more pictures from files, from dropping or from the library, and says so', async () => {
+      const { fake, controller, nodes, texts } = await openAlmostFull(maximum)
+      fake.assets.push(sampleAsset('cup'))
+      await controller.board.importPictures(undefined, { x: 0, y: 0 })
+      await controller.board.importPictures(files(1), { x: 0, y: 0 })
+      await controller.assets.addToBoard('cup')
+      await settleWork()
+      expect(nodes()).toHaveLength(maximum)
+      expect(fake.service.saveProject).not.toHaveBeenCalled()
+      // 放不下就不叫客户挑文件，也不往素材里白存一份。
+      expect(fake.service.importPictures).not.toHaveBeenCalled()
+      expect(fake.service.importPictureBytes).not.toHaveBeenCalled()
+      expect(texts()).toEqual(Array.from({ length: 3 }, () => '一张画布最多放 500 项，可以新建一张画布继续'))
+    })
+
+    it('puts down what still fits and says where the rest is', async () => {
+      const { fake, controller, nodes, texts, stored } = await openAlmostFull(maximum - 2)
+      fake.service.importPictures.mockResolvedValueOnce(uiOk({ assets: ['a', 'b', 'c'].map((id) => sampleAsset(id)), skipped: 1 }))
+      await controller.board.importPictures(undefined, { x: 0, y: 0 })
+      await settleWork()
+      expect(nodes().slice(-2).map(({ assetId }) => assetId)).toEqual(['a', 'b'])
+      expect(stored()).toBe(maximum)
+      expect(texts()).toEqual(['有 1 张没有加进来。只能放 PNG、JPG 或 WebP，每张 64 MB 以内。画布放满了，还有 1 张没有放上来，在「我的素材」里能找到。'])
+    })
+
+    it('does not go past the limit when deleted items are taken back', async () => {
+      const { controller, nodes, texts, stored } = await openAlmostFull(maximum)
+      controller.board.update((history) => ({ ...history, past: [history.present], present: removeNodes(history.present, new Set(['n0'])) }))
+      await controller.board.importPictures(files(1), { x: 0, y: 0 })
+      await settleWork()
+      expect(nodes()).toHaveLength(maximum)
+      controller.board.update((history) => restoreRemoved(history, new Set(['n0'])))
+      await settleWork()
+      expect(nodes()).toHaveLength(maximum)
+      expect(stored()).toBe(maximum)
+      expect(texts()).toEqual(['一张画布最多放 500 项，可以新建一张画布继续'])
+      expect(controller.getState().board!.saveProblem).toBeUndefined()
+    })
+  })
+
+  it('brings a deleted picture back when the customer takes it back', async () => {
+    const { fake, toasts, controller } = await open()
+    fake.assets.push(sampleAsset('a'), sampleAsset('b'))
+    controller.open('assets')
+    await settleWork()
+    controller.assets.open('a')
+    await controller.assets.remove('a')
+    expect(controller.getState()).toMatchObject({ openAssetId: 'b', assets: [{ assetId: 'b' }] })
+    expect(toasts.at(-1)).toMatchObject({ text: '已删除', actionLabel: '撤销' })
+    toasts.at(-1)?.onAction?.()
+    await settleWork()
+    expect(fake.service.restoreAsset).toHaveBeenCalledWith({ assetId: 'a' })
+    expect(controller.getState().assets.map(({ assetId }) => assetId)).toEqual(['a', 'b'])
+  })
+
+  it('can still look up an earlier kit picture after a newer one was made, and says where it is', async () => {
+    const { fake, texts, controller } = await open()
+    await controller.kit.pick('product')
+    await controller.kit.generate(['main'])
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unconfirmed' })
+    fake.service.generateKit.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。'))
+    await controller.kit.generate(['main', 'poster'])
+    expect(controller.getState().unresolved).toBe(true)
+    expect(fake.turns).toHaveLength(1)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.service.generateKit).toHaveBeenLastCalledWith(expect.objectContaining({ startNew: true, items: ['main', 'poster'] }))
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'new-main' })
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'old-main' })
+    await controller.kit.check(outputId)
+    expect(fake.service.checkOutput).toHaveBeenLastCalledWith({ turnId: fake.turns[0].turnId, outputId })
+    expect(texts()).toEqual(['找到了，这张图片在「我的素材」里'])
+  })
+
+  it('shows the newest picture of each kind for the chosen product', async () => {
+    const { fake, controller } = await open()
+    await controller.kit.pick('product')
+    const { productId } = controller.getState().kit
+    await controller.kit.generate(['main', 'poster'])
+    expect(fake.service.generateKit).toHaveBeenCalledWith(expect.objectContaining({ productAssetId: productId, items: ['main', 'poster'], modelId: 'gpt-image-2', resolution: '1K' }))
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'main-picture' })
+    await controller.kit.downloadAll()
+    expect(fake.service.exportPictures).toHaveBeenCalledWith({ assetIds: ['main-picture'] })
+  })
+
+  it('puts a picture from another page beside what is already on the latest board', async () => {
+    const { fake, controller, nodes } = await open()
+    fake.addProject('海报', { nodes: [{ id: 'note', kind: 'text', title: '文字', x: 0, y: 0, width: 200, height: 80 }], edges: [] })
+    controller.open('all')
+    await settleWork()
+    await controller.assets.addToBoard('cup')
+    expect(controller.getState()).toMatchObject({ section: 'board', board: { name: '海报' } })
+    expect(nodes()[1]).toMatchObject({ assetId: 'cup' })
+    expect(nodes()[1].x).toBeGreaterThan(200)
+  })
+
+  it('reads the pictures page by page and keeps what was already shown when something changes', async () => {
+    const { fake, controller } = await open()
+    fake.assets.push(...Array.from({ length: 130 }, (_, index) => sampleAsset(`a${index}`)))
+    controller.open('assets')
+    await settleWork()
+    const listed = () => controller.getState().assets.map(({ assetId }) => assetId)
+    expect(listed()).toHaveLength(60)
+    await Promise.all([controller.assets.more(), controller.assets.more()])
+    expect(listed()).toHaveLength(120)
+    fake.assets.unshift(sampleAsset('new'))
+    fake.emit({ type: 'assets-changed', sessionRevision: 1 })
+    await settleWork()
+    expect(listed()).toEqual(fake.assets.slice(0, 120).map(({ assetId }) => assetId))
+    await controller.assets.more()
+    expect(listed()).toEqual(fake.assets.map(({ assetId }) => assetId))
+    expect(controller.getState().assetsCursor).toBeUndefined()
+  })
+
+  it('says nothing when the customer closes the file window', async () => {
+    const { fake, texts, controller } = await open()
+    fake.service.importPictures.mockResolvedValue(uiErr('CANCELLED', '没有选图片。'))
+    await controller.image.addReference()
+    await controller.kit.pick('product')
+    expect(texts()).toEqual([])
+  })
+})
+
+describe('canvas controller, sign-in', () => {
+  it('after a renewal reads what it missed and stores what was waiting through the new interface', async () => {
+    const { fake, controller, disconnect, nodes } = await open()
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    await controller.board.generate(draw)
+    await settleWork()
+    disconnect()
+    expect(fake.listeners.size).toBe(0)
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'missed' })
+    expect(nodes()[0].state).toBe('running')
+    controller.connect({ ...fake.service })
+    await settleWork()
+    expect(nodes()[0]).toMatchObject({ assetId: 'missed', state: undefined })
+    expect(fake.projects.get(projectId)!.document.nodes[0]).toMatchObject({ assetId: 'missed' })
+  })
+
+  it('saves a board that never got stored once the sign-in is renewed', async () => {
+    const { fake, controller, disconnect } = await open()
+    fake.service.createProject.mockResolvedValue(uiErr('WRITE_FAILED', '没有存上'))
+    controller.board.create()
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 }, { text: '过期时写的' })], []) }))
+    await settleWork()
+    expect(controller.getState().board).toMatchObject({ projectId: undefined, saveProblem: 'failed' })
+    disconnect()
+    await settleWork()
+    const renewed = createFakeCanvas()
+    controller.connect(renewed.service)
+    await settleWork()
+    expect(controller.getState().board!.saveProblem).toBeUndefined()
+    expect([...renewed.projects.values()].map(({ document }) => document.nodes.map(({ id }) => id))).toEqual([['note']])
+  })
+
+  it('never lets an older answer undo a picture that finished while everything was being read again', async () => {
+    const { fake, controller, disconnect } = await open()
+    controller.open('image')
+    controller.image.setPrompt('水面')
+    await controller.image.submit()
+    controller.board.create()
+    await controller.board.generate(draw)
+    await settleWork()
+    disconnect()
+    const [first, second] = fake.turns
+    const older = [...fake.turns]
+    const answers: (() => void)[] = []
+    fake.service.listTurns.mockImplementation(({ place }) => new Promise((resolve) => { answers.push(() => resolve(uiOk(older.filter((turn) => turn.place === place)))) }))
+    controller.connect({ ...fake.service })
+    await settleWork()
+    expect(answers).toHaveLength(2)
+    fake.settle(first.turnId, { status: 'done', assetId: 'made-1' })
+    fake.settle(second.turnId, { status: 'done', assetId: 'made-2' })
+    for (const answer of answers) answer()
+    await settleWork()
+    expect(controller.getState().turns.image[0].outputs[0]).toMatchObject({ status: 'done', assetId: 'made-1' })
+    expect(controller.getState().board!.history.present.nodes[0]).toMatchObject({ assetId: 'made-2', state: undefined })
+  })
+
+  it('ignores what the old interface still answers', async () => {
+    const { fake, controller } = await open()
+    let answer!: (value: ReturnType<typeof uiOk<never[]>>) => void
+    fake.service.listProjects.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve }))
+    controller.open('all')
+    const next = createFakeCanvas()
+    next.addProject('新的')
+    controller.connect(next.service)
+    await settleWork()
+    answer(uiOk([]))
+    await settleWork()
+    expect(controller.getState().projects.map(({ name }) => name)).toEqual(['新的'])
+  })
+
+  it('offers to try again when even the start could not be read', async () => {
+    const fake = createFakeCanvas()
+    fake.service.getOverview.mockResolvedValueOnce(uiErr('READ_FAILED', '没有读出来，请稍后再试。'))
+    const controller = createCanvasController({ notify: vi.fn() })
+    controller.connect(fake.service)
+    await settleWork()
+    expect(controller.getState().problem).toBe('没有读出来，请稍后再试。')
+    expect(controller.getState().overview).toBeUndefined()
+    controller.retry()
+    await settleWork()
+    expect(controller.getState()).toMatchObject({ problem: undefined, overview: { folderReady: true } })
+  })
+})

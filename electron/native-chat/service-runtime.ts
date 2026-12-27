@@ -1,3 +1,4 @@
+import type { ProviderId } from '../catalog'
 import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
@@ -5,16 +6,17 @@ import { deepSeekCodexModels } from '../deepseek-platform'
 import { isManagedCliGroupName } from '../managed-cli-groups'
 import { requireRelaySite, type RelayEndpointRoutingSnapshot } from '../relay-sites'
 import { resolveCliCommand } from '../tool-installation'
+import { nativeCliSingleLinkMessage } from '../trusted-native-cli'
 import type { WindowsCliExecutionMode } from '../windows-elevation'
 import type { NativeChatAttachmentResolver } from './attachments'
-import { createClaudeNativeChatAdapter } from './claude'
+import { createClaudeNativeChatAdapter, type ClaudeToolKnowledge, type ClaudeToolMemory } from './claude'
 import { createCodexNativeChatAdapter } from './codex'
 import { createDeepSeekNativeChatAdapter, type DeepSeekModelDefinition } from './deepseek'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatRuntimeFactory } from './service-model'
 import { assertRuntimeLease, runtimeError, safeAccountError } from './service-runtime-errors'
 import type { NativeChatAccountModels } from './service-runtime-groups'
-import type { NativeChatProviderAdapter } from './types'
+import { NativeChatAdapterError, type NativeChatProviderAdapter, type NativeChatTiming } from './types'
 
 export { createNativeChatAccountModels } from './service-runtime-groups'
 
@@ -27,10 +29,17 @@ export interface NativeChatRuntimeDependencies extends NativeChatAccountModels {
   bundledDeepSeekCodexModelCatalogPath?: string
   isPackaged?: boolean
   windowsExecutionMode?: WindowsCliExecutionMode
+  /**
+   * Keeps the records of Codex away from those of the customer. What the
+   * customer has told Codex never to ask about again does not count there.
+   */
+  codexHome?: (lease: UiAccountLease) => string
   resolveAttachment?: (
     lease: UiAccountLease, conversationId: string, attachment: Parameters<NativeChatAttachmentResolver>[0],
   ) => ReturnType<NativeChatAttachmentResolver>
   fetchImpl?: typeof fetch
+  claudeTools?: ClaudeToolMemory<ClaudeToolKnowledge>
+  onTiming?: (timing: NativeChatTiming) => void
 }
 
 interface Turn {
@@ -65,9 +74,36 @@ function deepSeekCapabilities(catalogPath?: string): DeepSeekModelDefinition[] {
   })
 }
 
+/** Whose DeepSeek folders these are. Opening and reading back must agree. */
+export function deepSeekAccount(lease: UiAccountLease) {
+  return {
+    source: 'xingmang-account' as const,
+    owner: { realmId: lease.siteId === 'xm' ? 'xm-account' as const : 'api-account' as const, userId: String(lease.userId) },
+  }
+}
+
+const toolNames: Partial<Record<ProviderId, string>> = { codex: 'Codex', claude: 'Claude Code' }
+
+async function resolveTool(...args: Parameters<typeof resolveCliCommand>): ReturnType<typeof resolveCliCommand> {
+  try {
+    return await resolveCliCommand(...args)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : ''
+    if (message.startsWith('未检测到')) throw runtimeError('TOOL_NOT_INSTALLED')
+    // A copy the customer installed with their own npm is hard linked, and an elevated app
+    // refuses to run that. Waiting does not help; our own installation of the tool does.
+    if (message === nativeCliSingleLinkMessage) {
+      throw new NativeChatAdapterError('PROVIDER_UNAVAILABLE', message, {
+        customerMessage: `请在星芒里重新安装 ${toolNames[args[0]] ?? '这个工具'}。`, retryable: false, actionHint: 'install-tool',
+      })
+    }
+    throw error
+  }
+}
+
 export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependencies): NativeChatRuntimeFactory {
   let deepSeekModels: DeepSeekModelDefinition[] | undefined
-  return ({ providerId, lease: owner, conversationId, isCurrent }) => {
+  return ({ providerId, lease: owner, conversationId, isCurrent, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
     const lease = Object.freeze({ siteId: owner.siteId, userId: owner.userId, sessionRevision: owner.sessionRevision })
     const siteId = lease.siteId === 'xm' ? 'solov' : 'solov-api'
     let active: Turn | null = null
@@ -180,32 +216,27 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
     }
 
     const resolveAttachment: NativeChatAttachmentResolver = async (attachment) => {
-      if (!conversationId || !deps.resolveAttachment) return null
+      if (!conversationId || !(resolveOwn || deps.resolveAttachment)) return null
       const { turn } = authorized()
-      const result = await deps.resolveAttachment(lease, conversationId, attachment)
+      const result = await (resolveOwn ? resolveOwn(attachment) : deps.resolveAttachment?.(lease, conversationId, attachment))
       assertTurn(turn)
-      return result
+      return result ?? null
     }
 
     function createAdapter(): NativeChatProviderAdapter {
       switch (providerId) {
         case 'codex':
           return createCodexNativeChatAdapter({
-            resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged,
+            resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged, askBeforeEveryWrite,
+            ...(deps.codexHome ? { env: { ...process.env, CODEX_HOME: deps.codexHome(lease) } } : {}),
             windowsExecutionMode: deps.windowsExecutionMode,
-            resolveCommand: () => resolveCliCommand('codex', process.env, deps.windowsExecutionMode),
+            resolveCommand: () => resolveTool('codex', process.env, deps.windowsExecutionMode),
           })
         case 'claude':
           return createClaudeNativeChatAdapter({
             windowsExecutionMode: deps.windowsExecutionMode, resolveAttachment, fetchImpl: guardedFetch(),
-            resolveCommand: async (...args) => {
-              try {
-                return await resolveCliCommand(...args)
-              } catch (error) {
-                if (error instanceof Error && error.message.startsWith('未检测到')) throw runtimeError('TOOL_NOT_INSTALLED')
-                throw error
-              }
-            },
+            resolveCommand: resolveTool, toolMemory: deps.claudeTools,
+            onTiming: (step, milliseconds) => deps.onTiming?.({ providerId, step, milliseconds }),
             resolveCredentials: async () => {
               const { baseUrl, apiKey } = authorized()
               return { baseUrl, apiKey }
@@ -224,8 +255,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
               return {
                 providerId: 'xingmang-deepseek', models,
                 harnessAccount: {
-                  userDataPath: deps.userDataPath, isCurrent: current, source: 'xingmang-account',
-                  owner: { realmId: lease.siteId === 'xm' ? 'xm-account' : 'api-account', userId: String(lease.userId) },
+                  userDataPath: deps.userDataPath, isCurrent: current, ...deepSeekAccount(lease),
                 },
               }
             },

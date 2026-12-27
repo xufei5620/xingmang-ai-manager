@@ -104,10 +104,11 @@ test('hosts named only by tests and fixtures are left out of the block', () => {
     write('electron/relay-sites.test.ts', "expect('https://only-in-a-test.solov.cc')\n")
     write('electron/update.browser.test.ts', "'https://only-in-a-browser-test.solov.cc'\n")
     write('src/renderer-v2/pages-home.tsx', "const docs = 'https://docs-new.solov.cc'\n")
+    write('xingmang/panels/app/help.tsx', "const help = 'https://panels-help.solov.cc'\n")
     write('src/renderer-v2/testing/app-check.ts', "'https://fixture.solov.cc'\n")
     write('electron-builder.config.cjs', 'module.exports = {}\n')
     write('scripts/update-release-utils.cjs', "const NEW_UPDATE_URL = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'\n")
-    assert.deepEqual(collectProductionHosts(fixture), ['docs-new.solov.cc', 'updatesnew.shenfengwl.fun', 'xm.solov.cc'])
+    assert.deepEqual(collectProductionHosts(fixture), ['docs-new.solov.cc', 'panels-help.solov.cc', 'updatesnew.shenfengwl.fun', 'xm.solov.cc'])
   } finally {
     fs.rmSync(fixture, { recursive: true, force: true })
   }

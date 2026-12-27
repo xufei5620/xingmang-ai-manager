@@ -47,7 +47,7 @@ function fixture() {
   }))
   const listAccountModels = vi.fn<NativeChatCatalogDeps['listAccountModels']>(async () => ['plain', 'shared', 'remote-only'])
   const deps: NativeChatCatalogDeps = {
-    store: { async read() { return index }, async update(_lease, change) { return change(index) } },
+    store: { async read() { return index }, async update(_lease, change) { return change(index) }, reset: async () => false },
     verifyProject: async () => true,
     getLease: () => state.lease,
     isCurrent: (lease) => state.lease?.siteId === lease.siteId && state.lease.userId === lease.userId
@@ -75,7 +75,7 @@ describe('native chat catalog', () => {
       .toEqual(['dsh', 'codex', 'claude'])
     for (const entry of result.data.providers.filter((item) => item.availability === 'ready')) {
       expect(entry.models.map((model) => model.id)).toEqual(['shared', 'plain'])
-      expect(entry.models[0]).toMatchObject({ isDefault: true, contextWindowTokens: 12345, supportsImages: false })
+      expect(entry.models[0]).toMatchObject({ isDefault: true, contextWindowTokens: 12345, supportsImages: true })
       expect(entry.models[1]).not.toHaveProperty('contextWindowTokens')
       expect(entry.billingSource.availableSources.map((item) => item.kind)).toEqual(['xingmang-account'])
       expect(entry.compactionSupport.supported || entry.fastModeSupport.supported || entry.skillSupport.supported).toBe(false)
@@ -118,7 +118,7 @@ describe('native chat catalog', () => {
     [{ permissionMode: 'auto' }, 'PERMISSION_MODE_UNSUPPORTED'],
     [{ providerId: 'dsh', interactionMode: 'plan' }, 'INTERACTION_MODE_UNSUPPORTED'],
     [{ fastMode: true }, 'FAST_MODE_UNSUPPORTED'],
-    [{ pendingAttachmentIds: ['image'] }, 'UNSUPPORTED'],
+    [{ pendingAttachmentIds: ['../image'] }, 'INVALID_INPUT'],
     [{ modelId: 42 }, 'INVALID_INPUT'],
     [{ projectFolder: '/sensitive' }, 'INVALID_INPUT'],
   ] as const)('rejects the whole options patch for %j', async (patch, code) => {
@@ -156,7 +156,7 @@ describe('native chat catalog', () => {
       ...preferences, conversationId: 'conversation', nativeSessionId: null, providerId: 'codex',
       billingSourceKind: 'xingmang-account', title: '测试', projectLabel: null, projectFolder: folder,
       projectPath: '/private/example', createdAt: now, activeTurnId: null, lastStopReason: null,
-      lastStopHasProgress: false, receipts: [],
+      titleSource: 'default', pinned: false, preview: null, folderIdentity: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [], retiredRequests: '',
     })
     const input = { ...codex, conversationId: 'conversation' }
     const verifyProject = vi.spyOn(deps, 'verifyProject')
@@ -254,6 +254,25 @@ describe('native chat catalog', () => {
     const list = await service.listProviders()
     expect(list).toMatchObject({ data: { defaultProviderId: 'codex', missingDefaultProviderNotice: null } })
     expect(list.ok && list.data.providers.map((entry) => entry.availability)).toEqual(['not-configured', 'not-installed', 'not-installed'])
+  })
+
+  it('does not call a tool missing before it knows whether the account could use it', async () => {
+    const { service, readOptions, listAccountModels } = fixture()
+    readOptions.mockResolvedValue({ ok: false, error: mapErrorToNativeChatError({ code: 'TOOL_NOT_INSTALLED' }) })
+    listAccountModels.mockRejectedValueOnce(new Error('/private/raw'))
+    expect(await service.getDefaults(codex)).toMatchObject({ error: { code: 'NETWORK_ERROR', customerMessage: '暂时无法读取当前账号的可用模型，请稍后重试。' } })
+    expect(await service.getDefaults(codex)).toMatchObject({ error: { code: 'TOOL_NOT_INSTALLED' } })
+  })
+
+  it('asks for a new installation when the one on this computer cannot be used, in its own words', async () => {
+    const { service, readOptions } = fixture()
+    readOptions.mockResolvedValue({
+      ok: false, error: { ...mapErrorToNativeChatError({ code: 'PROVIDER_UNAVAILABLE' }), customerMessage: '/private/raw', actionHint: 'install-tool' },
+    })
+    const customerMessage = '请在星芒里重新安装 Claude Code。'
+    expect(await service.getDefaults({ providerId: 'claude' })).toMatchObject({ error: { code: 'PROVIDER_UNAVAILABLE', customerMessage, retryable: false, actionHint: 'install-tool' } })
+    const list = await service.listProviders()
+    expect(list.ok && list.data.providers.at(-1)).toMatchObject({ id: 'claude', availability: 'unavailable', unavailableReason: customerMessage })
   })
 
   it('shares one answer per tool and folder for a few minutes, but never a failure', async () => {

@@ -373,6 +373,17 @@ describe('relay site registry', () => {
     expect(pinned.require('solov-api').accountBaseUrl).toBe('https://api-direct.solov.cc')
   })
 
+  it('keeps an unconfirmed xm tool line separate from the application line and fixed preferences', () => {
+    const application = () => ({ solov: { line: 'primary' as const, settled: true } })
+    const tool = { line: 'direct' as const, settled: false }
+    const routing = createToolRouteRoutingSnapshot({}, application, () => tool)
+    expect(routing.selection('solov')).toBeUndefined()
+    expect(routing.lines().solov).toEqual({ line: 'direct', settled: false })
+    expect(createToolRouteRoutingSnapshot({ solov: 'primary' }, application, () => tool).selection('solov')).toBe('primary')
+    tool.settled = true
+    expect(routing.selection('solov')).toBe('direct')
+  })
+
   it('moves an auto site with the reported line and lets tools migrate only once the line is settled', () => {
     let reported: Partial<Record<'solov' | 'solov-api', { line: 'primary' | 'direct'; settled: boolean }>> = {}
     const routing = createRelayEndpointRoutingSnapshot({}, () => reported)

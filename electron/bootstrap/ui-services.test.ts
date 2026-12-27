@@ -8,7 +8,7 @@ import { createAccountWorkGate } from '../account-work-gate'
 import type { BillingAdapterOptions } from '../adapters/billing'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
 import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
-import { installPlatformAppearanceObserver } from '../platform/install-system-api'
+import { installPlatformSystemApi } from '../platform/install-system-api'
 import { uiBridgeEventChannels, uiBridgeInvokeChannels, type UiWindowEvent } from '../ui-bridge/contract'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
@@ -90,6 +90,9 @@ function createFakeAccountClient(): UiBillingClient {
     quoteTopupAmount: vi.fn(),
     createTopupPayment: vi.fn(),
     listTopupOrders: vi.fn(),
+    getUsage: vi.fn(),
+    getDashboard: vi.fn(),
+    listKeys: vi.fn(),
     redeemTopupCode: vi.fn(),
     transferAffiliateQuota: vi.fn(),
     listSubscriptionPlans: vi.fn(),
@@ -371,6 +374,7 @@ describe('ui-services bootstrap host', () => {
       chat: {
         service: createUnsupportedChatService(),
         getActiveTurnCount: () => running,
+        holdNewTurns: () => () => undefined,
         quiesce: async () => { running = 0; calls.push('quiesce') },
         accountSwitched: async () => { calls.push(`switched:${userId}`) },
         dispose: async () => { calls.push('dispose') },
@@ -424,6 +428,21 @@ describe('ui-services bootstrap host', () => {
     expect(calls.slice(-2)).toEqual(['quiesce', 'dispose'])
   })
 
+  it('restarts the app on request and says so when the customer keeps the current run', async () => {
+    const dir = await makeTempUserDataDir()
+    const relaunchApp = vi.fn(async () => true)
+    const { host } = createHostHarness(dir, '1.0', true, { relaunchApp })
+    expect(await host.windowService!.restartApp()).toEqual({ ok: true, data: { restarting: true } })
+    relaunchApp.mockResolvedValueOnce(false)
+    expect(await host.windowService!.restartApp()).toEqual({ ok: true, data: { restarting: false } })
+    relaunchApp.mockRejectedValueOnce(new Error('/Users/someone secret detail'))
+    const failed = await host.windowService!.restartApp()
+    expect(failed).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(JSON.stringify(failed)).not.toContain('secret')
+    host.dispose()
+    expect(await host.windowService!.restartApp()).toMatchObject({ ok: false })
+  })
+
   it('saves the theme choice, reports it back, and never hands a link failure to the page', async () => {
     const dir = await makeTempUserDataDir()
     let choice: 'light' | 'dark' | 'auto' = 'light'
@@ -454,6 +473,8 @@ describe('ui-services bootstrap host', () => {
       account.reauthenticate({ loginPassword: 'p' }),
       account.getRememberedLogin(),
       account.clearRememberedLogin(),
+      account.copyResetTemporaryPassword(),
+      account.cancelTwoFactorLogin(),
       account.sendRegistrationCode({ email: 'u@example.test' }),
       account.register({ username: 'u', email: 'u@example.test', registerPassword: 'p' }),
       account.sendPasswordResetCode({ email: 'u@example.test' }),
@@ -617,7 +638,7 @@ describe('ui-services bootstrap host', () => {
     expect(harness.win.listenerCount('focus')).toBe(0)
   })
 
-  it('produces a 1.0 window state-changed event when nativeTheme updates under installPlatformAppearanceObserver', async () => {
+  it('produces a 1.0 window state-changed event when nativeTheme updates under installPlatformSystemApi', async () => {
     const dir = await makeTempUserDataDir()
     await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({
       version: 2,
@@ -699,7 +720,7 @@ describe('ui-services bootstrap host', () => {
       latestTheme = appearance.theme
       host.onThemeChanged(appearance.theme)
     })
-    const disposeObserver = installPlatformAppearanceObserver({
+    const disposeObserver = installPlatformSystemApi({
       app: app as unknown as App,
       nativeTheme: nativeTheme as unknown as NativeTheme,
     })
@@ -740,7 +761,19 @@ describe('ui-services bootstrap host', () => {
       prepareToQuit: async () => { calls.push('prepare-to-quit') },
       dispose: () => { calls.push('dispose') },
     }))
-    const overrides = { createDomains, domains: {} as NonNullable<UiServicesHostOptions['domains']> }
+    const overrides = {
+      createDomains,
+      domains: {} as NonNullable<UiServicesHostOptions['domains']>,
+      accountSessionReady: new Promise<void>(() => undefined),
+      chat: {
+        service: createUnsupportedChatService(),
+        getActiveTurnCount: () => 0,
+        holdNewTurns: () => { calls.push('hold-chat'); return () => undefined },
+        quiesce: async () => { calls.push('quiesce-chat') },
+        accountSwitched: async () => { calls.push('chat-switched') },
+        dispose: async () => undefined,
+      },
+    }
 
     const classic = createHostHarness(await makeTempUserDataDir(), 'classic', true, overrides)
     classic.host.onQuiesceBeforePaymentSuspend()
@@ -762,6 +795,59 @@ describe('ui-services bootstrap host', () => {
     await host.prepareToQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'quiesced', 'account-changed', 'settled', 'online', 'resumed', 'released', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'online', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'dispose'])
+  })
+
+  it('does not stop the chat again when a slow domain finishes after the account change has settled', async () => {
+    const calls: string[] = []
+    let finish = () => undefined as void
+    const slow = new Promise<void>((resolve) => { finish = resolve })
+    const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, {
+      domains: {} as NonNullable<UiServicesHostOptions['domains']>,
+      createDomains: vi.fn(() => ({
+        beginQuiesce() {}, quiesced: () => slow, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onResumed() {}, onRendererReleased() {},
+        activeWork: () => [], prepareToQuit: async () => undefined, dispose() {},
+      })),
+      accountSessionReady: new Promise<void>(() => undefined),
+      chat: {
+        service: createUnsupportedChatService(),
+        getActiveTurnCount: () => 0,
+        holdNewTurns: () => { calls.push('hold'); return () => undefined },
+        quiesce: async () => { calls.push('quiesce') },
+        accountSwitched: async () => { calls.push('switched') },
+        dispose: async () => undefined,
+      },
+    })
+    host.onQuiesceBeforePaymentSuspend()
+    host.onTransitionSettledBeforePaymentResume()
+    const settled = [...calls]
+    finish()
+    await host.domainsQuiesced()
+    expect(calls).toEqual(settled)
+    host.dispose()
+  })
+
+  it('keeps new messages out while quitting even if the sign-in is renewed meanwhile, and lets them in when quitting is called off', async () => {
+    const calls: string[] = []
+    const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, {
+      accountSessionReady: new Promise<void>(() => undefined),
+      chat: {
+        service: createUnsupportedChatService(),
+        getActiveTurnCount: () => 0,
+        holdNewTurns: (until) => { calls.push(`hold:${until}`); return () => { calls.push('let-go') } },
+        quiesce: async () => { calls.push('quiesce') },
+        accountSwitched: async () => { calls.push('switched') },
+        dispose: async () => undefined,
+      },
+    })
+    await host.prepareToQuit()
+    await host.prepareToQuit()
+    expect(calls).toEqual(['hold:released', 'quiesce', 'quiesce'])
+    host.onTransitionSettledBeforePaymentResume()
+    expect(calls).not.toContain('let-go')
+    host.resumeAfterAbortedQuit()
+    host.resumeAfterAbortedQuit()
+    expect(calls.filter((call) => call === 'let-go')).toHaveLength(1)
+    host.dispose()
   })
 })

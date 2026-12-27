@@ -770,6 +770,14 @@ describe('billing adapter in an account-scoped host', () => {
     expect(window.close).toHaveBeenCalledTimes(1)
   })
 
+  it('passes the refund state and kind of an order on, and leaves other orders as they were', async () => {
+    const { service, client } = fixture()
+    const order = { id: 1, amount: 1, money: 1, tradeNo: 'order-r', paymentMethod: 'alipay', paymentProvider: 'alipay', createdAt: '', completedAt: null, status: 'unknown' as const }
+    client.listTopupOrders.mockResolvedValueOnce({ page: 1, pageSize: 10, total: 2, orders: [{ ...order, refund: 'refunded', kind: 'subscription' }, order] } as never)
+    const result = await service.topup.listTopupOrders()
+    expect(result.ok && result.data.orders.map(({ status, kind }) => [status, kind])).toEqual([['refunded', 'subscription'], ['unknown', undefined]])
+  })
+
   it('never closes another account window opened after switching while an untracked checkout was loading', async () => {
     const { service, client, window, state, adapter, events } = fixture()
     client.createTopupPayment
