@@ -60,7 +60,11 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
     quiesce: () => host.quiesce(),
     transitionSettled: follow,
     online: () => host.resumeWaiting(),
-    activeWork: () => [{ label: '更换素材文件夹', count: host.moving() ? 1 : 0, mayCost: false }],
+    activeWork: () => [
+      { label: '更换素材文件夹', count: host.moving() ? 1 : 0, mayCost: false },
+      // 硬盘满了或断开时，已经付过钱的作品只在内存里，退出就没了。
+      { label: '作品保存', count: currentBusiness().generationDesk.countUnsavedResults(), mayCost: true },
+    ],
     dispose() {
       disposed = true
       host.dispose()
