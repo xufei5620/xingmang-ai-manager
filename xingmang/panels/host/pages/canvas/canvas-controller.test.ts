@@ -55,8 +55,9 @@ function createFakeCanvas() {
       features: { image: true, video: false, kit: true, upscale: true, cutout: true, prompts: false, templates: true, assistant: false, classicImport: true }, folderReady: true, maximumNodes: 500,
     })),
     listProjects: vi.fn<CanvasDomainService['listProjects']>(async () => uiOk([...projects.keys()].filter((id) => !deleted.has(id)).map(summary))),
-    createProject: vi.fn<CanvasDomainService['createProject']>(async ({ name = '画布 1' }) => {
+    createProject: vi.fn<CanvasDomainService['createProject']>(async ({ name = '画布 1', turnsFrom }) => {
       const projectId = addProject(name)
+      if (turnsFrom) turns.push(...turns.filter((turn) => turn.projectId === turnsFrom).map((turn) => ({ ...turn, projectId })))
       return uiOk({ projectId, name, updatedAt: '2026-12-26T02:00:00.000Z', revision: 1, document: { nodes: [], edges: [] } })
     }),
     openProject: vi.fn<CanvasDomainService['openProject']>(async ({ projectId }) => {
@@ -428,9 +429,36 @@ describe('canvas controller, an older copy of the same board in the folder that 
     fake.settle(turn.turnId, { status: 'unconfirmed' })
     const waiting = nodes().find(({ state }) => state === 'unconfirmed')!
     await controller.board.checkNode(waiting.id)
-    expect(fake.service.checkOutput).toHaveBeenCalledWith(expect.objectContaining({ turnId: turn.turnId, projectId }))
+    // 记录跟着抄过去了，查、重做都认新的这一张。
+    const apart = controller.getState().board!.projectId!
+    expect(fake.service.createProject).toHaveBeenCalledWith({ name: '海报（刚才画的）', turnsFrom: projectId })
+    expect(fake.service.checkOutput).toHaveBeenCalledWith(expect.objectContaining({ turnId: turn.turnId, projectId: apart }))
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。'))
+    await controller.board.retryNode(waiting.id)
+    expect(fake.service.generateImages.mock.lastCall![0]).toMatchObject({ projectId: apart, retryOutputId: turn.outputs[0].outputId })
+    controller.answerUnresolved(false)
     fake.settle(turn.turnId, { status: 'done', assetId: 'asset-late' })
     expect(nodes().map(({ assetId }) => assetId)).toContain('asset-late')
+  })
+
+  it('does not leave a picture turning when its record did not come along', async () => {
+    const { fake, controller, nodes } = await open()
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    await controller.board.generate(draw)
+    await settleWork()
+    expect(nodes()).toEqual([expect.objectContaining({ state: 'running' })])
+    const [{ turnId }] = fake.turns
+    fake.turns.length = 0
+    // 接口断过一次再接上：登记过的那一轮读不到了，不知道扣没扣。
+    fake.service.getOverview.mockClear()
+    await controller.checkFolder()
+    await settleWork()
+    expect(nodes()).toEqual([expect.objectContaining({ state: 'unconfirmed' })])
+    // 其实还在做的，做好了照样收。
+    fake.emit({ type: 'turn-changed', sessionRevision: 1, turn: { turnId, place: 'board', projectId, createdAt: '2026-12-26T02:00:00.000Z', prompt: '', modelId: 'gpt-image-2', modelName: 'GPT Image 2', referenceAssetIds: [], outputs: [{ outputId: nodes()[0].operationId!, status: 'done', assetId: 'late' }] } })
+    expect(nodes()).toEqual([expect.objectContaining({ state: undefined, assetId: 'late' })])
   })
 })
 

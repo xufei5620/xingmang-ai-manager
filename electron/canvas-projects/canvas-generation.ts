@@ -247,12 +247,13 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   async function begin(
-    account: CanvasAccount, turn: NewTurn, startNew: boolean, build: (deskProjectId: string) => Promise<readonly NewOutput[]>,
+    account: CanvasAccount, turn: NewTurn, startNew: boolean, earlierDesk: string | undefined, build: (deskProjectId: string) => Promise<readonly NewOutput[]>,
   ): Promise<CanvasTurn> {
     const existing = (await account.folder.read((root) => readTurns(root, turn.place, turn.projectId))).find(({ turnId }) => turnId === turn.turnId)
     // 同一次点击再交一遍（界面重发、双击）：交回第一次那一轮，不再发。
     if (existing) return refresh(account, turn.turnId, turn.place, turn.projectId)
-    const deskProjectId = turn.projectId ?? await account.desk.standaloneProject(account.userId)
+    // 重做的跟上一次记在一起。另存过的画布，上一次记在原来那张下面，换了地方就查不出「还没查清」。
+    const deskProjectId = earlierDesk ?? turn.projectId ?? await account.desk.standaloneProject(account.userId)
     const outputs = await build(deskProjectId)
     const operations = new Set(outputs.map(({ operationId }) => operationId))
     // 先占住再去读盘、存盘。两次点击同时到，都先看一眼再各发各的，就扣了两次费。
@@ -313,19 +314,34 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     },
 
     /** 登记好就返回，结果走事件。 */
-    start(account: CanvasAccount, turn: NewTurn, startNew: boolean, build: (deskProjectId: string) => Promise<readonly NewOutput[]>): Promise<CanvasTurn> {
+    start(
+      account: CanvasAccount, turn: NewTurn, startNew: boolean, earlierDesk: string | undefined, build: (deskProjectId: string) => Promise<readonly NewOutput[]>,
+    ): Promise<CanvasTurn> {
       const id = `${account.userId}/${turn.turnId}`
       const pending = starting.get(id)
       if (pending) return pending
-      const work = begin(account, turn, startNew, build).finally(() => starting.delete(id))
+      const work = begin(account, turn, startNew, earlierDesk, build).finally(() => starting.delete(id))
       starting.set(id, work)
       return work
     },
 
-    /** 重做哪一格：认出它原来的操作编号。没有找到就当成新的。 */
-    async findOperation(account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null, outputId: string): Promise<string | null> {
-      const turns = await account.folder.read((root) => readTurns(root, place, projectId))
-      return turns.flatMap(({ outputs }) => outputs).find((output) => output.outputId === outputId)?.operationId ?? null
+    /** 重做哪一格：认出它原来的操作编号，和扣费记在哪里。没有找到回 null。 */
+    async findEarlier(
+      account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null, outputId: string,
+    ): Promise<{ readonly operationId: string; readonly deskProjectId: string } | null> {
+      for (const { deskProjectId, outputs } of await account.folder.read((root) => readTurns(root, place, projectId))) {
+        const output = outputs.find((item) => item.outputId === outputId)
+        if (output) return { operationId: output.operationId, deskProjectId }
+      }
+      return null
+    },
+
+    /** 画布另存了一张：原来那张的记录抄一份过去。扣费的事实不抄，`deskProjectId` 仍指着原来那份。 */
+    async copyTurns(account: CanvasAccount, from: string, to: string): Promise<void> {
+      await account.folder.change(async (root) => {
+        const turns = (await readTurns(root, 'board', from)).map((turn) => ({ ...turn, projectId: to }))
+        if (turns.length) await writeKeptJson(turnsPath(root, 'board', to), { version: 1, turns }, turnsFormat, account.folder.assertCurrent)
+      })
     },
 
     /** 界面只报轮次编号；在画布里的另外带着画布编号。 */
@@ -350,7 +366,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
 
     async check(account: CanvasAccount, turnId: string, outputId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
       const turn = (await account.folder.read((root) => readTurns(root, place, projectId))).find((entry) => entry.turnId === turnId)
-      if (!turn?.outputs.some((output) => output.outputId === outputId)) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
+      if (!turn?.outputs.some((output) => output.outputId === outputId)) throw new CanvasFailure('NOT_FOUND', '没有找到这一次的记录，请到用量明细里看有没有扣费。')
       let message: string | null = null
       if (!live.has(outputId)) {
         try {

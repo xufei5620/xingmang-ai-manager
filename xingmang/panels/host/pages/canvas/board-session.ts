@@ -1,4 +1,4 @@
-import type { CanvasBoardDocument, CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
+import type { CanvasBoardDocument, CanvasOutput, CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
 import type { SaveProblem } from '../../../pages/canvas/board/BoardHeader'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory, type NodeResult } from '../../../pages/canvas/board/board-history'
 import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, scaledHeight, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
@@ -9,6 +9,10 @@ const changedElsewhere = { code: 'CHANGED_ELSEWHERE', customerMessage: '文件�
 
 /** 还没存过的叫这个，存的时候由主进程取一个不重的名字。 */
 const unnamed = '新画布'
+
+function isWaiting({ status }: CanvasOutput): boolean {
+  return status === 'running' || status === 'queued'
+}
 
 export interface BoardSnapshot {
   /** 只给界面当 key 用：新画布第一次存上、有了编号，也不重新打开一遍。 */
@@ -114,10 +118,11 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     return null
   }
 
-  async function writeOnce(again = false): Promise<string | null> {
+  /** `turnsFrom` 是换编号以前那一张：没查清的生成跟着走，再做之前才认得出来、先问客户。 */
+  async function writeOnce(again = false, turnsFrom?: string): Promise<string | null> {
     if (closed) return null
     if (!snapshot.projectId) {
-      const created = await ask(() => options.api().createProject(snapshot.name === unnamed ? {} : { name: snapshot.name }))
+      const created = await ask(() => options.api().createProject({ ...(snapshot.name === unnamed ? {} : { name: snapshot.name }), ...(turnsFrom ? { turnsFrom } : {}) }))
       if (!created.ok) return noteFailure(created.error)
       revision = created.data.revision
       set({ projectId: created.data.projectId, name: created.data.name })
@@ -142,7 +147,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     // 原来的盘不在了、换了一个新的素材文件夹：新的里面没有这个画布，东西还在手上，不能一直存不上。
     if (saved.error.code === 'NOT_FOUND' && !again && !closed) {
       set({ projectId: undefined })
-      return writeOnce(true)
+      return writeOnce(true, projectId)
     }
     return noteFailure(saved.error)
   }
@@ -176,7 +181,8 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   /** 排到自己时要是已经存上了（文件夹又换回来了），就不用再多一张。 */
   async function writeApart(name: string): Promise<string | null> {
     if (closed || snapshot.saveProblem !== 'changed-elsewhere') return writeOnce()
-    const created = await ask(() => options.api().createProject({ name }))
+    const { projectId: turnsFrom } = snapshot
+    const created = await ask(() => options.api().createProject({ name, ...(turnsFrom ? { turnsFrom } : {}) }))
     if (!created.ok) {
       failure = created.error.customerMessage
       if (created.error.code === 'FOLDER_NOT_READY') options.folderLost()
@@ -288,6 +294,11 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
         const held = turns.find(({ turnId }) => turnId === turn.turnId)
         if (!held || before.includes(held)) applyTurn(turn)
       }
+      // 早就登记过、现在读不到的：结果不会再来了，按没查清算，不能让它一直转圈。其实还在做的，做好了照样收。
+      for (const turn of before) {
+        if (!turns.includes(turn) || loaded.some(({ turnId }) => turnId === turn.turnId)) continue
+        if (turn.outputs.some(isWaiting)) applyTurn({ ...turn, outputs: turn.outputs.map((output) => isWaiting(output) ? { outputId: output.outputId, status: 'unconfirmed' } : output) })
+      }
       // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。
       for (const node of snapshot.history.present.nodes) {
         if (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId))) applyTo(node, { state: 'failed', charge: 'unknown' })
@@ -296,7 +307,8 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     findTurn(nodeId) {
       const operationId = snapshot.history.present.nodes.find(({ id }) => id === nodeId)?.operationId
       const found = operationId === undefined ? undefined : findOutput(turns, operationId)
-      return found ? { turn: found.turn, outputId: found.output.outputId } : null
+      // 另存过的换了编号，正在做的那几轮发回来的还是原来的编号：查、重做都用现在这张的。
+      return found ? { turn: { ...found.turn, projectId: snapshot.projectId }, outputId: found.output.outputId } : null
     },
     close() {
       closed = true

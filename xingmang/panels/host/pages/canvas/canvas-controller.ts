@@ -603,8 +603,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const found = current?.findTurn(nodeId)
       const projectId = current?.read().projectId
       if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
-      // 另存过的画布换了编号，生成记录还在原来那个编号下面。
-      await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId: found.turn.projectId ?? projectId }), (turn) => {
+      await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId }), (turn) => {
         current.applyTurn(turn)
         tellIfUnresolved(turn, found.outputId)
       })

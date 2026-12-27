@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as results from '../generation-results'
 import type { CanvasBoardDocument, CanvasGenerateImagesInput, CanvasGenerateKitInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
@@ -313,6 +314,69 @@ describe('canvas service: generating pictures', () => {
     const checked = dataOf(await service.checkOutput({ turnId: turn.turnId, outputId: turn.outputs[0].outputId }))
     expect(checked.outputs[0]).toMatchObject({ status: 'done' })
     expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('canvas service: a board that is stored apart takes its records along', () => {
+  const dropped = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } })
+
+  it('still knows after a restart what is unconfirmed, can check it, and asks before paying again', async () => {
+    const fixture = await canvasServiceFixture()
+    const first = fixture.open()
+    const { projectId: from } = dataOf(await first.service.createProject({ name: '海报' }))
+    fixture.relay.mockRejectedValueOnce(dropped())
+    const { turnId } = dataOf(await first.service.generateImages(draw({ projectId: from })))
+    await fixture.idle(first.host)
+    const { projectId } = dataOf(await first.service.createProject({ name: '海报（刚才画的）', turnsFrom: from }))
+
+    const { service, host } = fixture.open()
+    const [turn] = dataOf(await service.listTurns({ place: 'board', projectId }))
+    expect(turn).toMatchObject({ turnId, projectId, prompt: '一杯咖啡', outputs: [{ status: 'unconfirmed' }] })
+    const [{ outputId }] = turn.outputs
+    expect(dataOf(await service.checkOutput({ turnId, outputId, projectId })).outputs).toEqual([expect.objectContaining({ outputId, status: 'unconfirmed' })])
+    const retry = draw({ projectId, retryOutputId: outputId })
+    expect(await service.generateImages(retry)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+    dataOf(await service.generateImages({ ...retry, startNew: true }))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+    // 做过一次又没查清的，照样认得是同一格。
+    const again = dataOf(await service.listTurns({ place: 'board', projectId })).at(-1)!
+    expect(again.outputs).toEqual([expect.objectContaining({ status: 'done' })])
+    expect(await service.generateImages(draw({ projectId, retryOutputId: again.outputs[0].outputId }))).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    // 原来那张的记录一条不少。
+    expect(dataOf(await service.listTurns({ place: 'board', projectId: from })).map((item) => item.turnId)).toEqual([turnId])
+  })
+
+  it('shows a picture that was finished after the board was stored apart', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const { projectId: from } = dataOf(await service.createProject({}))
+    const answer = hold<Response>()
+    fixture.relay.mockReturnValueOnce(answer.promise)
+    dataOf(await service.generateImages(draw({ projectId: from })))
+    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalled())
+    const { projectId } = dataOf(await service.createProject({ turnsFrom: from }))
+    expect(dataOf(await service.listTurns({ place: 'board', projectId }))[0].outputs).toEqual([expect.objectContaining({ status: 'running' })])
+    answer.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    const [{ outputs: [made] }] = dataOf(await service.listTurns({ place: 'board', projectId }))
+    expect(made).toMatchObject({ status: 'done', assetId: expect.any(String) })
+    expect(dataOf(await service.listAssets({ limit: 20 })).assets).toHaveLength(1)
+  })
+
+  it('makes no board when the records cannot be taken along, and simply an empty one when there are none', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const { projectId: from } = dataOf(await service.createProject({ name: '海报' }))
+    const { projectId } = dataOf(await service.createProject({ name: '没画过图', turnsFrom: from }))
+    expect(dataOf(await service.listTurns({ place: 'board', projectId }))).toEqual([])
+    dataOf(await service.generateImages(draw({ projectId: from })))
+    await fixture.idle(host)
+    const file = path.join(fixture.account(), 'projects', 'v1', from, 'turns.json')
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), version: 9 }))
+    expect(await service.createProject({ name: '海报（刚才画的）', turnsFrom: from })).toMatchObject({ ok: false, error: { code: 'NEWER_VERSION' } })
+    expect(dataOf(await service.listProjects()).map(({ name }) => name).sort()).toEqual(['没画过图', '海报'].sort())
   })
 })
 

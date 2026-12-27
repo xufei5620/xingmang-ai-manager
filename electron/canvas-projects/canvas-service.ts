@@ -242,13 +242,13 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
   async function begin(account: Account, start: Start): Promise<CanvasTurn> {
     const { turn, model, plans, startNew, retryOutputId, productSha256 } = start
-    const operation = retryOutputId ? await generation.findOperation(account, turn.place, turn.projectId, retryOutputId) : null
-    if (retryOutputId && !operation) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
-    return generation.start(account, { ...turn, modelId: model.id, modelName: model.name }, startNew, async (deskProjectId) => plans.map(({ kitItem, ...plan }, index) => {
+    const earlier = retryOutputId ? await generation.findEarlier(account, turn.place, turn.projectId, retryOutputId) : null
+    if (retryOutputId && !earlier) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
+    return generation.start(account, { ...turn, modelId: model.id, modelName: model.name }, startNew, earlier?.deskProjectId, async (deskProjectId) => plans.map(({ kitItem, ...plan }, index) => {
       const outputId = randomUUID()
       const kitOperation = kitItem && productSha256 ? buildKitOperationId(deskProjectId, productSha256, kitItem) : null
       return {
-        outputId, kitItem, operationId: kitOperation ?? (index === 0 && operation ? operation : outputId),
+        outputId, kitItem, operationId: kitOperation ?? (index === 0 && earlier ? earlier.operationId : outputId),
         send: (context) => account.business.sender.send({ ...plan, userId: account.userId, group: model.group, model: model.id }, context),
       }
     }))
@@ -355,8 +355,17 @@ export function createCanvasService(options: CanvasServiceOptions) {
     listProjects: () => read('projects', async (account) => (await boards.list(account.folder))
       .filter((board) => board.state !== 'ready' || !board.project.deletedAt).map(summarize)
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))),
-    createProject: ({ name }) => write('project-create', async (account) => {
+    createProject: ({ name, turnsFrom }) => write('project-create', async (account) => {
       const project = await boards.create(account.folder, name, { nodes: [], edges: [] })
+      if (turnsFrom) {
+        try {
+          await generation.copyTurns(account, turnsFrom, project.projectId)
+        } catch (error) {
+          // 少了记录，没查清的图就会再扣一次费：不留下这张，请客户再试。
+          await boards.remove(account.folder, project.projectId).catch((problem: unknown) => options.log?.('canvas.project-create.left-over', problem))
+          throw error
+        }
+      }
       account.emit({ type: 'projects-changed' })
       return snapshot(project)
     }),
