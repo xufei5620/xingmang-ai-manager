@@ -104,6 +104,7 @@ function installFakeBridge() {
           createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
           restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
           openLogs: record('openLogs', async () => ok({ opened: true })),
+          readLicenses: record('readLicenses', async () => setup.licensesFail ? fail('UNAVAILABLE', '许可清单读取失败') : ok({ text: `开头\n${'='.repeat(80)}\nreact 19.2.8\nLicense: MIT\n\nCopyright (c) Meta Platforms` })),
           subscribe: listen('deviceData'),
         },
         access: {
@@ -166,7 +167,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { capabilities, emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { capabilities, emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
 }
 
 export default function register({ check, open }) {
@@ -517,6 +518,18 @@ export default function register({ check, open }) {
     assert.equal(await toast.count(), 0)
     await signIn(8, 3)
     await toast.waitFor()
+  })
+
+  check('the licences that came with the app are read when asked for, and can be read again', async (page) => {
+    await openSettings(page, { licensesFail: true }, '数据隐私')
+    assert.equal((await called(page, 'readLicenses')).length, 0)
+    await settings(page).getByRole('button', { name: '查看开源许可' }).click()
+    const dialog = page.getByRole('dialog', { name: '开源许可' })
+    await dialog.getByText('许可清单读取失败').waitFor()
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await dialog.getByRole('button', { name: '重试' }).click()
+    await dialog.getByRole('button', { name: /react 19\.2\.8/ }).click()
+    await dialog.getByText('Meta Platforms').waitFor()
   })
 
   check('backups that cannot be read are not called missing', async (page) => {
