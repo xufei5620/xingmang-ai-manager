@@ -5,6 +5,7 @@ import { canvasFixture, solidPng } from '../../canvas-projects/canvas-fixture.te
 import { dataOf } from '../../canvas-projects/canvas-service.test-support'
 import type { CanvasVideoSender } from '../../canvas-projects/canvas-video-sender'
 import * as safeLocalData from '../../safe-local-data'
+import { until } from '../../until.test-support'
 import { createCanvasRuntime } from './canvas'
 import type { UiDomainEnvironment } from './types'
 
@@ -67,8 +68,8 @@ describe('canvas runtime', () => {
     })
     const { runtime } = await fixture({ send, collect })
     const waiting = () => runtime.activeWork?.().find(({ label }) => label === '等待取回的视频')
-    const asked = (times: number) => vi.waitFor(() => expect(collect).toHaveBeenCalledTimes(times), { timeout: 25_000 })
-    const still = () => vi.waitFor(() => expect(waiting()).toMatchObject({ count: 0 }), { timeout: 25_000 })
+    const asked = (times: number) => until(() => expect(collect).toHaveBeenCalledTimes(times))
+    const still = () => until(() => expect(waiting()).toMatchObject({ count: 0 }))
     dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
     await asked(1)
     // Leaving loses nothing: the server has the order and the number is on disk.
@@ -117,11 +118,11 @@ describe('canvas runtime', () => {
     const waiting = () => runtime.activeWork?.().find(({ label }) => label === '等待取回的视频')
     dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
     // Also when nobody is fetching it at the moment.
-    await vi.waitFor(() => expect(runtimeLog.exception).toHaveBeenCalledWith('canvas', 'canvas.video.not-fetched', expect.any(Error)), { timeout: 25_000 })
+    await until(() => expect(runtimeLog.exception).toHaveBeenCalledWith('canvas', 'canvas.video.not-fetched', expect.any(Error)))
     expect(waiting()).toEqual({ label: '等待取回的视频', count: 1, mayCost: true })
     full.mockRestore()
     await runtime.service.listTurns({ place: 'video' })
-    await vi.waitFor(() => expect(waiting()).toMatchObject({ mayCost: false }), { timeout: 25_000 })
+    await until(() => expect(waiting()).toMatchObject({ mayCost: false }))
     runtime.dispose?.()
   })
 
@@ -136,7 +137,7 @@ describe('canvas runtime', () => {
     const collect = vi.fn<CanvasVideoSender['collect']>()
     const { runtime, stored } = await fixture({ send, collect })
     dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
-    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { timeout: 25_000 })
+    await until(() => expect(send).toHaveBeenCalledOnce())
     let left = false
     const leaving = Promise.resolve(runtime[leave]?.()).then(() => { left = true })
     await new Promise((resolve) => setImmediate(resolve))

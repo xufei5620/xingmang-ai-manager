@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as recoveryFiles from '../recovery-files'
 import * as safeLocalData from '../safe-local-data'
 import type { CanvasDomainEvent, CanvasGenerateVideoInput, CanvasOutput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
+import { until } from '../until.test-support'
 import { plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { canvasServiceFixture, dataOf, hold, relayAnswer } from './canvas-service.test-support'
 import type { CanvasServiceOptions } from './canvas-service'
@@ -72,7 +73,7 @@ function found(directory: string, part = ''): string[] {
 
 /** Windows refuses while a record in there is still open for a moment. */
 function replug(from: string, to: string): Promise<void> {
-  return vi.waitFor(() => fs.promises.rename(from, to), { timeout: 10_000 })
+  return until(() => fs.promises.rename(from, to))
 }
 
 function statuses(events: readonly CanvasDomainEvent[]): string[] {
