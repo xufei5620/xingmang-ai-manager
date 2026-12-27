@@ -141,7 +141,7 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '添加作品' }).click()
     await page.getByRole('menuitem', { name: '导入网页文件', exact: true }).click()
     await page.getByRole('button', { name: '打开记账小工具' }).click()
-    await page.locator('.xm-toast').getByText('作品不能联网，网页里引用的网上内容不会显示').waitFor()
+    await page.locator('.xm-toast').getByText('网页里引用了网上的内容，在这里不会显示').waitFor()
     await page.getByRole('button', { name: /^返回/ }).click()
     await page.getByRole('button', { name: '打开记账小工具' }).click()
     await page.locator('.xm-toast').getByText('填写的内容只保存在这台电脑上，移除作品时一起删除').waitFor()

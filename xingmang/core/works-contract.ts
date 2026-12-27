@@ -39,7 +39,7 @@ export type WorksErrorCode = 'NOT_FOUND' | 'BUSY' | 'TOO_MANY' | 'NOT_A_PAGE' | 
 
 export type WorksDomainEvent = { readonly sessionRevision: number } & (
   | { readonly type: 'changed' }
-  /** wantsInternet：网页里引用了网上的东西。作品不能联网，那些显示不出来，要告诉客户。 */
+  /** wantsInternet：网页里引用了网上的内容，在这里显示不出来，要告诉客户。 */
   | { readonly type: 'view'; readonly workId: string; readonly state: 'open'; readonly wantsInternet?: true }
   | { readonly type: 'view'; readonly workId: string; readonly state: 'failed'; readonly message: string }
 )

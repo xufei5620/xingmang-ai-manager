@@ -117,7 +117,7 @@ export function tellOnce(key: string, tell: () => void): boolean {
 
 /** 网页作品打开时要说的话，一次只说得了一句：眼前缺了东西先说为什么，存在哪里下次打开再说。 */
 export function tellAboutPage(workId: string, wantsInternet: boolean, showToast: (message: ToastMessage) => void): void {
-  if (wantsInternet && tellOnce(`internet:${workId}`, () => showToast({ text: '作品不能联网，网页里引用的网上内容不会显示' }))) return
+  if (wantsInternet && tellOnce(`internet:${workId}`, () => showToast({ text: '网页里引用了网上的内容，在这里不会显示' }))) return
   tellOnce(workId, () => showToast({ text: '填写的内容只保存在这台电脑上，移除作品时一起删除' }))
 }
 

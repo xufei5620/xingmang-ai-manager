@@ -124,7 +124,7 @@ describe('host work', () => {
     for (let opening = 0; opening < 4; opening += 1) tellAboutPage('page-9', true, showToast)
     tellAboutPage('page-10', false, showToast)
     expect(showToast.mock.calls.map(([{ text }]) => text)).toEqual([
-      '作品不能联网，网页里引用的网上内容不会显示',
+      '网页里引用了网上的内容，在这里不会显示',
       '填写的内容只保存在这台电脑上，移除作品时一起删除',
       '填写的内容只保存在这台电脑上，移除作品时一起删除',
     ])

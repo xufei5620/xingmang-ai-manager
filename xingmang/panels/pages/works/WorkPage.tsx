@@ -9,7 +9,7 @@ import './works.css'
 
 export type WorkViewState =
   | { status: 'opening' }
-  /** wantsInternet：网页里引用了网上的东西，作品不能联网，那些不会显示。 */
+  /** wantsInternet：网页里引用了网上的内容，在这里不会显示。 */
   | { status: 'open'; wantsInternet?: true }
   | { status: 'failed'; message: string }
 

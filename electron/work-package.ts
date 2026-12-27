@@ -154,7 +154,7 @@ const entities: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>',
 function decodePageHead(page: Buffer): string {
   const head = page.subarray(0, 64 * 1024)
   if (isUtf8(page)) return head.toString('utf8')
-  const named = /<meta[^>]{0,400}?charset\s*=\s*["']?\s*([\w-]{1,40})/i.exec(head.toString('latin1', 0, 4_096))?.[1]
+  const named = /<meta[^<>]{0,400}?charset\s*=\s*(?:["']\s*)?([\w-]{1,40})/i.exec(head.toString('latin1', 0, 4_096))?.[1]
   for (const encoding of [head[0] === 0xff && head[1] === 0xfe ? 'utf-16le' : named, 'gb18030']) {
     try {
       if (encoding) return new TextDecoder(encoding).decode(head)
@@ -168,7 +168,7 @@ function decodePageHead(page: Buffer): string {
 /** 网页自己写的名字。没写就用文件名。 */
 export function readPageTitle(work: WorkPackage, fallback: string): string {
   const html = decodePageHead(work.files.get(work.entry) ?? Buffer.alloc(0))
-  const title = /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1] ?? ''
+  const title = /<title[^<>]*>([^<]*)<\/title>/i.exec(html)?.[1] ?? ''
   return cleanWorkTitle(title.replace(/&(amp|lt|gt|quot|nbsp);/g, (_match, name: string) => entities[name]), cleanWorkTitle(fallback, '网页作品'))
 }
 
@@ -187,7 +187,8 @@ function withoutComments(html: string): string {
 /** 打开就要去网上拿东西的那几种标签。只是指过去的链接（a、rel=canonical）不算，点了才去。 */
 function tagWantsInternet(name: string, attributes: string): boolean {
   if (name.toLowerCase() === 'link') {
-    return /\srel\s*=\s*["']?[\w\s-]{0,60}\b(?:stylesheet|icon|preload|modulepreload)\b/i.test(attributes) && /\shref\s*=\s*(?:["']\s*)?(?:https?:)?\/\//i.test(attributes)
+    const rel = /\srel\s*=\s*(?:"([^"]{0,60})|'([^']{0,60})|([^\s"'>]{1,60}))/i.exec(attributes)
+    return /\b(?:stylesheet|icon|preload|modulepreload)\b/i.test(rel?.[1] ?? rel?.[2] ?? rel?.[3] ?? '') && /\shref\s*=\s*(?:["']\s*)?(?:https?:)?\/\//i.test(attributes)
   }
   return /\s(?:src|srcset|poster|data|(?:xlink:)?href)\s*=\s*(?:["']\s*)?(?:https?:)?\/\//i.test(attributes)
 }
@@ -200,24 +201,42 @@ const onlineScript = new RegExp([
   String.raw`\.src\s*=\s*["'\x60]https?:\/\/`,
 ].join('|'), 'i')
 
+function pageWantsInternet(text: string): boolean {
+  const html = withoutComments(text)
+  if (onlineStyle.test(html) || onlineScript.test(html)) return true
+  // 只认收了尾的整个标签。属性里不许有 <，所以一段没收尾的不会从每个开头都一路找到底。
+  for (const { 0: whole, 1: tag, 2: attributes, index } of html.matchAll(/<(script|link|img|iframe|video|audio|source|track|embed|object|input|image|use)(\s[^<>"']*(?:(?:"[^"<]*"|'[^'<]*')[^<>"']*)*)>/gi)) {
+    if (tagWantsInternet(tag, attributes)) return true
+    if (tag.toLowerCase() !== 'script' || !/\stype\s*=\s*["']?importmap\b/i.test(attributes)) continue
+    const start = index + whole.length
+    const end = html.indexOf('<', start)
+    if (end >= 0 && /https?:\/\//i.test(html.slice(start, end))) return true
+  }
+  return false
+}
+
+const maximumScannedFileBytes = 1024 * 1024
+const maximumScannedBytes = 4 * maximumScannedFileBytes
+
 /**
- * 网页里有没有要从网上拿的东西。作品不能联网，这种打开以后会缺东西，得告诉客户为什么。只为说这一句，
- * 认不全没关系，不能把离线的说成要联网。内容是不可信的，所以每条都只往前走一遍（两段可有可无的空白
- * 不能挨着写），专门写来拖慢的也卡不住。
+ * 网页里有没有要从网上拿的东西。这里拿不到，打开以后会缺一块，得告诉客户为什么。只为说这一句，认不全没关系，
+ * 不能把都带齐了的说成缺东西。
+ * 内容是不可信的，又是在主进程里当场看完的：每条规则都只往前走一遍（两段可有可无的空白不能挨着写，一段里不能
+ * 再套着从头找），每个文件、整个作品都只看前面一截，专门写来拖慢的也卡不住。
  */
 export function usesOnlineContent(work: WorkPackage): boolean {
-  for (const [name, bytes] of work.files) {
-    const text = bytes.toString('latin1')
-    if (isPage(name)) {
-      const html = withoutComments(text)
-      if (onlineStyle.test(html) || onlineScript.test(html)) return true
-      for (const [, tag, attributes] of html.matchAll(/<(script|link|img|iframe|video|audio|source|track|embed|object|input|image|use)(\s(?:"[^"<]*"|'[^'<]*'|[^<>"'])*)>/gi)) {
-        if (tagWantsInternet(tag, attributes)) return true
-      }
-      for (const [, imports] of html.matchAll(/<script[^<>]*\btype\s*=\s*["']?importmap\b[^<>]*>([^<]*)/gi)) {
-        if (/https?:\/\//i.test(imports)) return true
-      }
-    } else if (/\.css$/i.test(name) ? onlineStyle.test(text) : /\.m?js$/i.test(name) && onlineScript.test(text)) return true
+  let left = maximumScannedBytes
+  // 要打开的那一页先看，别让旁边的大文件把份额用完。
+  for (const name of [work.entry, ...[...work.files.keys()].filter((other) => other !== work.entry)]) {
+    const wantsInternet = isPage(name) ? pageWantsInternet
+      : /\.css$/i.test(name) ? (text: string) => onlineStyle.test(text)
+        : /\.m?js$/i.test(name) ? (text: string) => onlineScript.test(text) : null
+    const bytes = work.files.get(name)
+    if (!wantsInternet || !bytes) continue
+    const seen = bytes.subarray(0, Math.min(maximumScannedFileBytes, left))
+    left -= seen.byteLength
+    if (wantsInternet(seen.toString('latin1'))) return true
+    if (left <= 0) return false
   }
   return false
 }
