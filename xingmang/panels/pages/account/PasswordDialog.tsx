@@ -75,6 +75,8 @@ export function PasswordDialog(props: PasswordDialogProps) {
   const [availableAt, setAvailableAt] = useState(props.resendAvailableAt ?? null)
   const remaining = useRemainingSeconds(availableAt)
   const { pending, run } = useSettingsAction()
+  /** 正在存的那一份不能再改，不然存下的跟客户最后填的不是一份。复制临时密码、发邮件不算。 */
+  const [saving, setSaving] = useState(false)
   const canUseMail = Boolean(onSendResetMail && onResetPassword && profile.email)
   const relogin = describeReloginAfterChange(profile.kind, props.otherDeviceNames)
   const waitingForLink = step === 'link' && !link
@@ -120,7 +122,9 @@ export function PasswordDialog(props: PasswordDialogProps) {
       setError(problem)
       return
     }
+    setSaving(true)
     const result = await run(() => step === 'current' ? props.onChangePassword(current, next) : onResetPassword ? onResetPassword(link, next) : Promise.reject(new Error('missing reset handler')))
+    setSaving(false)
     if (!result) return
     if (result.ok) {
       props.onClose()
@@ -205,6 +209,7 @@ export function PasswordDialog(props: PasswordDialogProps) {
             icon="lock"
             label="当前密码"
             autoComplete="current-password"
+            readOnly={saving}
             value={current}
             action={renderForgot()}
             error={error?.field === 'current' ? error.message : undefined}
@@ -220,6 +225,7 @@ export function PasswordDialog(props: PasswordDialogProps) {
         icon="lock"
         label="新密码"
         autoComplete="new-password"
+        readOnly={saving}
         value={next}
         reserveFeedbackSpace={false}
         error={error?.field === 'next' ? error.message : undefined}
