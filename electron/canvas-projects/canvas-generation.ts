@@ -135,6 +135,21 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return { requests: new Map(requests.map((request) => [request.requestId, request])), uncertain: damaged > 0 }
   }
 
+  /**
+   * 给客户看、和再做之前要不要先问，用这一份。程序资料夹里还留着任务号，就说明服务端收下过：
+   * 素材文件夹和账本里都没有它，也不能说成「没有发出去」。只查只取的地方不用它：补不进去的，取回来也存不下。
+   */
+  async function shownFacts(account: CanvasAccount, { place, deskProjectId }: Pick<StoredTurn, 'place' | 'deskProjectId'>): Promise<Known> {
+    const facts = await known(account, deskProjectId)
+    if (place !== 'video') return facts
+    const requests = new Map(facts.requests)
+    for (const video of await accepted.list(account.folder)) {
+      const order = buildAcceptedOrder(account.folder.owner, video)
+      if (order.projectId === deskProjectId && !requests.has(order.requestId)) requests.set(order.requestId, order)
+    }
+    return { ...facts, requests }
+  }
+
   function view(turn: StoredTurn, { requests, uncertain }: Known): CanvasTurn {
     return buildTurnView(turn, turn.outputs.map((output) => (
       describeOutput(output, liveState(output.outputId), requests.get(output.outputId), uncertain, turn.place === 'video')
@@ -164,7 +179,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function refresh(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
     const turn = (await account.folder.read((root) => readTurns(root, place, projectId))).find((entry) => entry.turnId === turnId)
     if (!turn) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
-    const shown = view(turn, await known(account, turn.deskProjectId))
+    const shown = view(turn, await shownFacts(account, turn))
     await settle(account, turn, shown).catch((error: unknown) => {
       account.folder.assertCurrent()
       options.log?.('canvas.turn.settle-failed', error)
@@ -358,11 +373,12 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       let order = buildAcceptedOrder(folder.owner, video)
       try {
         if (turns) {
-          order = await desk.restore(userId, { projectId: turn.deskProjectId, requestId: outputId }, order)
+          // 先让页面上有它：单子补不进去的（账本里也没有它了）照样要看得见，见 shownFacts。
           if (!known) {
             await keepTurn(account, turn)
             added = true
           }
+          order = await desk.restore(userId, { projectId: turn.deskProjectId, requestId: outputId }, order)
         }
       } catch (error) {
         if (!account.isCurrent()) return added
@@ -479,7 +495,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function register(
     account: CanvasAccount, turn: NewTurn, startNew: boolean, deskProjectId: string, outputs: readonly NewOutput[], operations: ReadonlySet<string>,
   ): Promise<CanvasTurn> {
-    const { requests, uncertain } = await known(account, deskProjectId)
+    const { requests, uncertain } = await shownFacts(account, { place: turn.place, deskProjectId })
     const unresolved = uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
       && (['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase)
         // 没做成、扣没扣费又没有查实的视频，页面上写着“可能已扣费”，再做一次也先问：当场没收下的一样。图片没有任务号，不问。
@@ -511,7 +527,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       const shown: CanvasTurn[] = []
       for (const turn of turns) {
         let facts = byProject.get(turn.deskProjectId)
-        if (!facts) byProject.set(turn.deskProjectId, facts = await known(account, turn.deskProjectId))
+        if (!facts) byProject.set(turn.deskProjectId, facts = await shownFacts(account, turn))
         const current = view(turn, facts)
         shown.push(current)
         if (turn.outputs.some(({ settled }) => !settled)) {
