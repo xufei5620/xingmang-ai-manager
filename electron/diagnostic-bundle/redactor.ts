@@ -1,11 +1,12 @@
 import { redactDiagnosticText } from '../diagnostics-redaction'
-import { maskEmailAddresses } from '../redaction-patterns'
+import { maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
+import { decodePercent, redactWrappedSecrets } from '../wrapped-secrets'
 
 // 诊断包、运行日志页、联系客服那份报告共用的一道。先走全仓那张密钥样式表和目录替换
 // （redaction-patterns.ts、diagnostics-redaction.ts），再补只有这里才要管的几样：
 // 别人目录下的绝对路径、单独出现的本机用户名和电脑名、对象存储签名、机器人凭据。
 
-export const bundleRedactorVersion = 2
+export const bundleRedactorVersion = 3
 
 export interface BundleRedactionContext {
   readonly userHome: string
@@ -31,6 +32,21 @@ const userLabel = '[USER]'
 // 这里管的是单独打印出来的参数。
 // 参数名限了长度：不限的话，`x-amz-` 连着重复的一长行要从每一处都找到行尾，会卡住主进程。真的参数名都短得多。
 const signedUrlParameter = /\b((?:q-(?:sign-[a-z-]{1,128}|signature|ak|key-time|header-list|url-param-list)|x-amz-[a-z-]{1,128}|x-cos-security-token|OSSAccessKeyId|Signature)=)[^&\s"'<>]+/gi
+
+// 公用那一步只拿掉 http 网址的参数。这里管其余的：相对地址、别的协议、`#` 后面的一截，整个拿掉。
+const addressParameters = /([?#])(?=[A-Za-z0-9_.~[\]%-]{1,64}=)[^\s"'<>`，。；）]+/g
+// 单独打印出来的一串 `a=1&b=2`（表单、回调的内容）：名字留着，值不留。单个的 `code=EACCES` 不算。
+const bareParameters = /(?<![\w.&-])[\w.-]{1,64}=[^&=\s"'<>]*=*(?:&[\w.-]{1,64}=[^&=\s"'<>]*=*)+/g
+
+function redactParameters(value: string): string {
+  return value
+    .replace(addressParameters, `$1${redacted}`)
+    .replace(bareParameters, (list) => list.replace(/=[^&]*/g, `=${redacted}`))
+}
+
+function redactPlainSecrets(value: string): string {
+  return redactParameters(redactSecretPatterns(value))
+}
 
 // 飞书的 app id 和按前缀认的 tenant / user access token。app_secret、tenant_access_token、bot_token
 // 这类带名字的由公用表的字段规则管。
@@ -190,6 +206,8 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     let result = value.replace(embeddedMedia, '[MEDIA]')
     // 先去密钥：密钥里带斜杠时，后面换路径会把它拆开，就认不出来了。
     for (const secret of secretForms) result = result.replaceAll(secret, redacted)
+    // 编码过的要在还原分隔符之前看：还原了一半就解不开了。
+    result = redactWrappedSecrets(result, { redactPlain: redactPlainSecrets, hideAllPacked: true })
     result = restoreSeparators(result)
     for (const { label, pattern, neighbour } of homes) {
       result = replacePaths(result, neighbour, neighbourLabel)
@@ -223,7 +241,7 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
 
   function isClean(value: string): boolean {
     const unescaped = value.replaceAll('\\\\', '\\')
-    const forms = [value, unescaped, restoreSeparators(unescaped)]
+    const forms = [value, unescaped, restoreSeparators(unescaped), decodePercent(unescaped)]
     return !gluedLabelLeft.test(value) && forms.every((form) => (
       !secrets.some((secret) => form.includes(secret)) && !homes.some(({ pattern }) => form.search(pattern) !== -1)
     ))

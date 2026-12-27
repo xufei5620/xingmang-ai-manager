@@ -26,7 +26,7 @@ export interface AppPresentation {
  */
 export const appPresentations: ReadonlyArray<AppPresentation> = [
   { appId: 'workbench', summary: '多个 AI 在同一项目中协作编程', icon: 'terminal', background: 'linear-gradient(150deg, #3f6fb0, #142c52)', pictureUrl: workbenchPicture, waitingUnit: '项待确认' },
-  { appId: 'canvas', summary: '图片生成、编辑与视频创作', icon: 'brush', background: 'linear-gradient(150deg, #ffbd85, #e4653f)', pictureUrl: canvasPicture, waitingUnit: '项待处理' },
+  { appId: 'canvas', summary: '图片生成、编辑与商品套图', icon: 'brush', background: 'linear-gradient(150deg, #ffbd85, #e4653f)', pictureUrl: canvasPicture, waitingUnit: '项待处理' },
   { appId: 'companion', summary: '按计划自动执行固定任务', icon: 'bird', background: 'linear-gradient(150deg, #f7c04a, #c9770c)', pictureUrl: companionPicture, waitingUnit: '项待处理' },
   { appId: 'compare', summary: '一次提问，多个 AI 同时作答', icon: 'messages-square', background: 'linear-gradient(150deg, #58bfa6, #1c7768)', pictureUrl: comparePicture, waitingUnit: '个版本待选择' },
   { appId: 'mail', summary: '每日汇总重要邮件与待办', icon: 'mail-open', background: 'linear-gradient(150deg, #86bdf0, #2f6fce)', pictureUrl: mailPicture, waitingUnit: '封待回复' },
