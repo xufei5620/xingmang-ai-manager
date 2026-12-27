@@ -123,10 +123,11 @@ describe('connecting a mailbox', () => {
   /** 不能连的个人邮箱，和页面上的叫法。 */
   const personalMail = {
     新浪邮箱: ['sina.com', 'sina.cn', 'vip.sina.com', 'vip.sina.cn', 'sina.com.cn'], 搜狐邮箱: ['sohu.com', 'vip.sohu.com'], 阿里云邮箱: ['aliyun.com'], '139 邮箱': ['139.com'], '189 邮箱': ['189.cn'],
-    沃邮箱: ['wo.cn', 'wo.com.cn'], '21CN 邮箱': ['21cn.com'], 'TOM 邮箱': ['tom.com', 'vip.tom.com'], '263 邮箱': ['263.net'],
+    沃邮箱: ['wo.cn', 'wo.com.cn'], '21CN 邮箱': ['21cn.com'], 'TOM 邮箱': ['tom.com', 'vip.tom.com'], '263 邮箱': ['263.net'], 搜狗邮箱: ['sogou.com'], 亿邮邮箱: ['eyou.com'], '188 VIP 邮箱': ['vip.188.com'],
     'Outlook 邮箱': ['live.cn', 'outlook.jp', 'hotmail.co.uk', 'hotmail.com.tw', 'live.com.my', 'msn.cn', 'Outlook.FR'],
     'Yahoo 邮箱': ['yahoo.com', 'yahoo.co.jp', 'yahoo.com.tw', 'yahoo.com.co', 'yahoo.de', 'ymail.com'],
-    'AOL 邮箱': ['aol.com'], 'Proton 邮箱': ['proton.me', 'protonmail.com', 'pm.me'], 'GMX 邮箱': ['gmx.com', 'gmx.de', 'gmx.net'], 'Yandex 邮箱': ['yandex.com', 'yandex.ru', 'ya.ru'], 'Mail.ru 邮箱': ['mail.ru', 'bk.ru'], 'Zoho 邮箱': ['zohomail.com', 'zoho.com'],
+    'AOL 邮箱': ['aol.com'], 'Proton 邮箱': ['proton.me', 'protonmail.com', 'pm.me'], 'GMX 邮箱': ['gmx.com', 'gmx.de', 'gmx.net', 'gmx.info'], 'Yandex 邮箱': ['yandex.com', 'yandex.ru', 'yandex.com.tr', 'ya.ru'], 'Mail.ru 邮箱': ['mail.ru', 'bk.ru'], 'Zoho 邮箱': ['zohomail.com', 'zoho.com'],
+    'Tuta 邮箱': ['tutanota.com', 'tuta.io', 'tutamail.com'], 'HiNet 邮箱': ['hinet.net'], 'Kakao 邮箱': ['kakao.com'], 'T-Online 邮箱': ['t-online.de'], 'Orange 邮箱': ['orange.fr'], 'Comcast 邮箱': ['comcast.net'],
   }
   /** 看着像、其实是公司自己的域名。 */
   const lookalikes = ['live.company.example', 'yahoo.company.example', 'outlook.company.co.uk', 'sina.company.example', 'company-163.com', 'my-yahoo.com', 'live.io', 'live.me', 'live.tv', 'live.co', 'live.com.company.example']

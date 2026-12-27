@@ -320,6 +320,7 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 @container xm-main (max-height: 560px) {
   .mail-credential { padding-top: 10px; }
   .mail-credential-side { padding-top: 0; }
-  .mail-connect { padding-block: 14px 16px; }
+  .mail-connect { padding-block: 12px; }
   .mail-connect label { margin-bottom: 10px; }
+  .mail-connect .mail-connect-charge, .mail-connect .xm-button.primary { margin-top: 10px; }
 }

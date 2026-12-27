@@ -483,6 +483,30 @@ export default function register({ check, open }) {
     }
   })
 
+  check('the connect button stays whole under the longest refusal in the smallest window at 125%', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    const page = await shared.context().browser().newPage({ viewport: { width: 853, height: 498 } })
+    try {
+      await page.addInitScript(installFakeHost, { refusal: '授权码不正确，或邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。' })
+      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+      await page.locator('.mail-providers').getByRole('button', { name: 'QQ 邮箱' }).click()
+      await page.getByLabel('邮箱地址').fill('abc@qq.com')
+      await page.locator('.mail-connect input[type=password]').fill('abcdefghijklmnop')
+      const connect = page.getByRole('button', { name: '连接', exact: true })
+      await connect.click()
+      await page.getByRole('alert').waitFor()
+      const room = await connect.evaluate((element) => {
+        const view = element.closest('.xm-scroll-view')
+        view.scrollTop = 0
+        return view.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom
+      })
+      assert.ok(room >= 4, `${room}px below the button`)
+    } finally {
+      await page.close()
+    }
+  })
+
   check('leaving the mail setup without agreeing starts nothing, and it still waits there', async (shared) => {
     await openMail('应用4_邮件汇报_4今日汇报')
     const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
