@@ -72,8 +72,11 @@ const HARMLESS: &str = "查询 刷新 下一页 全选 新增行 返回 取消 �
 
 #[test]
 fn does_not_take_what_a_dialog_lists_for_what_it_asks() {
-    for rows in [&[&["张三", "已付款", "816.00"][..], &["李四", "客户说删掉一件"]][..], &[&["充值卡", "100"]], &[&["转账手续费"]], &[&["816.00"]]] {
+    for rows in [&[&["张三", "已付款", "816.00"][..], &["李四", "客户说删掉一件"]][..], &[&["付款记录"]], &[&["816.00"]]] {
         check(&format!("{rows:?}"), &dialog("选择订单", &list(rows)), &[("plain", HARMLESS), ("submit", "确定"), ("unrecognized", "选择 导出 否"), ("delete", "删除"), ("pays", "付款")]);
+    }
+    for rows in [&[&["张三", "待付款", "816.00"][..], &["李四", "已付款"]][..], &[&["充值卡", "100"]], &[&["转账手续费"]]] {
+        check(&format!("{rows:?}"), &dialog("选择订单", &list(rows)), &[("plain", HARMLESS), ("pays", "确定 选择 导出"), ("unrecognized", "否")]);
     }
     // What stands in every row is told once.
     let same = dialog("选择订单", &list(&[&["张三", "已付款"], &["李四", "已付款"]]));
@@ -85,16 +88,16 @@ fn does_not_take_what_a_dialog_lists_for_what_it_asks() {
     controls.push(text("已取消"));
     check("asks", &dialog("选择订单", &controls), &[("unrecognized", "取消"), ("plain", "关闭 返回 查询")]);
     // What was filled in.
-    for remark in ["客户说后天付款", "上一张作废了", "D:\\付款明细.xlsx"] {
+    for (remark, agrees, exports) in [("客户说后天付款", "pays", "pays"), ("上一张作废了", "submit", "unrecognized"), ("D:\\付款明细.xlsx", "submit", "unrecognized")] {
         let form = |title: &str| dialog(title, &[text("客户"), filled("张三"), text("备注"), filled(remark)]);
-        check(remark, &form("单据"), &[("plain", HARMLESS), ("submit", "提交 确定"), ("unrecognized", "导出 否")]);
+        check(remark, &form("单据"), &[("plain", HARMLESS), (agrees, "提交 确定"), (exports, "导出"), ("unrecognized", "否")]);
         // The title says a word as well here, so that calling it off and going back are asked about.
-        check(remark, &form("出库单"), &[("plain", "查询 刷新 下一页 全选 新增行 保存 ×"), ("submit", "提交 确定"), ("unrecognized", "取消 关闭 返回")]);
+        check(remark, &form("出库单"), &[("plain", "查询 刷新 下一页 全选 新增行 保存 ×"), (agrees, "提交 确定"), ("unrecognized", "取消 关闭 返回")]);
     }
     // Some programs give what was filled in for the name of the box as well.
     for role in ["edit", "document"] {
         let desk = dialog("单据", &[text("备注"), json!({ "role": role, "name": "客户说后天付款", "value": "客户说后天付款" })]);
-        check(role, &desk, &[("plain", HARMLESS), ("submit", "确定"), ("unrecognized", "否")]);
+        check(role, &desk, &[("plain", HARMLESS), ("pays", "确定"), ("unrecognized", "否")]);
     }
     let desk = dialog("导出到文件", &[text("保存到"), filled("D:\\付款明细.xlsx")]);
     check("导出", &desk, &[("plain", "保存 取消 关闭 ×"), ("unrecognized", "导出"), ("submit", "确定")]);
@@ -208,17 +211,59 @@ fn leaves_saving_to_the_customer_only_where_the_dialog_says_it_pays() {
 }
 
 #[test]
-fn does_not_leave_a_dialog_to_the_customer_for_a_box_to_tick() {
+fn leaves_only_what_agrees_to_the_customer_for_a_box_to_tick() {
     for role in ["check-box", "radio-button"] {
-        for name in ["已付款", "立即付款", "转账", "货到付款", "删除原文件"] {
+        for (name, agrees, saves) in [
+            ("已付款", "submit", "plain"),
+            ("立即付款", "pays", "unrecognized"),
+            ("保存后付款", "pays", "unrecognized"),
+            ("同时付款", "pays", "unrecognized"),
+            ("同时删除原文件", "delete", "delete"),
+            ("停用", "delete", "plain"),
+        ] {
             let desk = dialog("提示", &[text("换个颜色"), json!({ "role": role, "name": name })]);
-            check(name, &desk, &[("plain", HARMLESS), ("unrecognized", "否 导出")][..if name == "删除原文件" { 1 } else { 2 }]);
-            assert_eq!(judged(&desk, "确定"), if name == "删除原文件" { "delete" } else { "submit" }, "{name}");
+            check(name, &desk, &[("plain", "查询 刷新 下一页 全选 新增行 取消"), (agrees, "确定 提交 下一步"), (saves, "保存")]);
+        }
+        // How it is to be paid is one thing to choose, paying it along with the paper another.
+        for (name, saves) in [("转账", "plain"), ("微信支付", "plain"), ("同时付款", "unrecognized")] {
+            let desk = dialog("采购单", &[text("付款方式"), json!({ "role": role, "name": name }), text("备注"), filled("")]);
+            check(name, &desk, &[("plain", "查询 新增行 取消"), ("pays", "确定"), (saves, "保存")]);
         }
     }
     // What nobody knows to be a box to tick may be the question.
     let painted = dialog("提示", &[text("换个颜色"), json!({ "role": "custom", "name": "确认付款 ¥816.00" })]);
     check("custom", &painted, &[("pays", "确定 查询 导出"), ("unrecognized", "取消")]);
+}
+
+#[test]
+fn leaves_agreeing_to_the_customer_wherever_paying_is_written() {
+    let box_to_tick = |name: &str| json!({ "role": "check-box", "name": name });
+    let with = |others: &[Value], rows: &[&[&str]]| [list(rows), others.to_vec()].concat();
+    let windows = [
+        ("结账", dialog("订单", &[text("商品：苹果 10 箱"), text("应付金额：816.00"), text("支付方式：余额支付")])),
+        ("下拉框", dialog("订单", &[text("应付金额"), text("816.00"), text("支付方式"), chosen("余额支付")])),
+        ("待支付", dialog("订单 20261227", &[text("订单状态：待支付"), text("应付金额：816.00")])),
+        ("勾着", dialog("采购单", &[text("供应商"), filled("华为"), text("金额"), filled("816.00"), box_to_tick("保存后立即付款")])),
+        ("自动", dialog("采购单", &[text("供应商"), filled("华为"), box_to_tick("确定后自动扣款")])),
+        ("表里", dialog("提示", &with(&[text("请核对以下信息")], &[&["付款金额", "816.00"], &["收款人", "张三"]]))),
+        ("一行里在问", dialog("提示", &with(&[text("请核对以下信息")], &[&["确认付款 ¥816.00 给张三吗？"]]))),
+        ("还没付", dialog("批量处理", &with(&[text("共 3 张单子")], &[&["待付款"], &["待付款"]]))),
+        ("问付没付", dialog("提示", &with(&[text("请核对以下信息")], &[&["已付款？"]]))),
+        ("应付的", dialog("订单", &with(&[text("应付金额：816.00")], &[&["已付款"]]))),
+    ];
+    for (what, desk) in &windows {
+        check(what, desk, &[("pays", "确定 是 提交 下一步 继续 完成 就这么办"), ("plain", "查询 刷新 下一页 全选 新增行 取消")]);
+        let mut desk = desk.clone();
+        desk.control(93).name = "确定".into();
+        desk.focused = Some(93);
+        let mut bench = Bench::begun(desk);
+        bench.find("确定");
+        assert_eq!(bench.run("hotkey", true, json!({ "keys": "enter", "expect": { "role": "button", "name": "确定" }, "confirmed": "submit" })).err(), Some(Failure::BlockedPayment), "{what}");
+    }
+    // What a file is called, and how a paper is to be paid some day, pays nothing.
+    for controls in [&[text("保存到"), filled("D:\\付款明细.xlsx")][..], &[text("结算方式"), filled("月结")]] {
+        check("known", &dialog("采购单", controls), &[("submit", "确定 提交")]);
+    }
 }
 
 #[test]

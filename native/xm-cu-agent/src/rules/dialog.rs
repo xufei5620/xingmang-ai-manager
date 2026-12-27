@@ -1,10 +1,12 @@
 //! 弹窗里写着的字，先分清是谁说的，再拿来判（dialog-words.ts）。
 //!
 //! 问客户的只有弹窗自己：标题、写着的话。列表里的一行、输入框里填着的、勾选框上的，是客户自己的数据、客户自己选的，什么词都可能有；“结算方式”“是否含税”是表单里的一格。
+//!
+//! 查询、翻页、取消照这个分法看。“确定”不一样：真会付款的窗口，付款两个字也常常只写在列表里、勾选框上，所以窗口里不管哪里写着都算，见 `may_pay`。
 
 use serde::Deserialize;
 
-use super::{RULES, Word, command_name, compact, find_risk_word, is_status_text, normalize, pattern};
+use super::{RULES, Word, asks_something, command_name, compact, find_risk_word, is_status_text, normalize, pattern};
 use crate::pattern::Pattern;
 use crate::protocol::{DialogLine, LineSource};
 
@@ -12,6 +14,12 @@ use crate::protocol::{DialogLine, LineSource};
 #[serde(rename_all = "camelCase")]
 pub(super) struct Source {
     file_names: String,
+    quoted_names: String,
+    written_amount: String,
+    owing_words: String,
+    instant_ways: String,
+    payment_terms: String,
+    paid_names: String,
     speech_words: String,
     noun_endings: String,
     settled_endings: String,
@@ -26,6 +34,12 @@ pub(super) struct Source {
 
 pub(super) struct Patterns {
     file_names: Pattern,
+    quoted_names: Pattern,
+    written_amount: Pattern,
+    owing_words: Pattern,
+    instant_ways: Pattern,
+    payment_terms: Pattern,
+    paid_names: Pattern,
     speech_words: Pattern,
     noun_endings: Pattern,
     settled_endings: Pattern,
@@ -42,6 +56,12 @@ impl Patterns {
     pub(super) fn of(source: &Source) -> Patterns {
         Patterns {
             file_names: pattern(&source.file_names),
+            quoted_names: pattern(&source.quoted_names),
+            written_amount: pattern(&source.written_amount),
+            owing_words: pattern(&source.owing_words),
+            instant_ways: pattern(&source.instant_ways),
+            payment_terms: pattern(&source.payment_terms),
+            paid_names: pattern(&source.paid_names),
             speech_words: pattern(&source.speech_words),
             noun_endings: pattern(&source.noun_endings),
             settled_endings: pattern(&source.settled_endings),
@@ -66,7 +86,7 @@ pub struct Words {
     pub said: Vec<String>,
     /// 单独摆着的几个字：“已付款”，认不出是什么的一块上写着“付款”。说不上在问客户，可是按“确定”就连着它一起定了。
     pub shown: Vec<String>,
-    /// 勾选框、单选上写着的：“转账”“删除原文件”。勾不勾客户看得见，写着付款也只是先问。
+    /// 勾选框、单选上写着的：“转账”“删除原文件”。
     pub choices: Vec<String>,
     /// 表单里一格一格的名字。
     pub fields: Vec<String>,
@@ -74,6 +94,8 @@ pub struct Words {
     pub data: Vec<String>,
     /// 是一张要填的表、一个能挑的列表，不是只写着一句话的那种。
     pub is_form: bool,
+    /// 按“确定”可能就把钱付出去了，见 `may_pay`。
+    pub pays: bool,
     /// 全部，一个字都没去掉。只用来看提没提到按钮自己的字：提到了就多问一次。
     pub whole: String,
     /// 不算一格一格的名字。“保存到”是一格的名字，不是说还没有保存。
@@ -221,7 +243,37 @@ fn sort_line(line: &DialogLine) -> Kind {
 }
 
 fn without_file_names(text: &str) -> String {
-    RULES.dialogs.file_names.replace_all(&normalize(text), " | ")
+    let text = RULES.dialogs.file_names.replace_all(&normalize(text), " | ");
+    // 引号里写着付多少钱的，不是文件名，是在说付款。
+    RULES
+        .dialogs
+        .quoted_names
+        .replace_all_with(&text, |name| if RULES.dialogs.written_amount.is_match(name) && find_risk_word(name) == Some(Word::Payment) { name.to_string() } else { " | ".to_string() })
+}
+
+/// 按“确定”“提交”“下一步”、按不认得的按钮、按回车，会不会就把钱付出去。
+///
+/// 窗口里不管哪里写着付款的词都算，列表里、一格的名字、勾选框上、输入框里的也算：真会付款的窗口，写法太多，认不全，多停几下比替客户付了钱好。
+/// 只放过说得清的：文件叫什么名字；列表里、格子里、勾选框上单独写着的“已付款”“付款记录”；写着“付款方式”“结算方式”，又看不出有钱要付的。
+/// 还没付的（“待付款”）不放过，写在列表里的也一样：这时候按“确定”，可能就是去付。
+fn may_pay(sorted: &[(Kind, &DialogLine)]) -> bool {
+    let dialogs = &RULES.dialogs;
+    let written: Vec<(Kind, String)> = sorted.iter().map(|(kind, line)| (*kind, without_file_names(&line.text))).collect();
+    let has = |words: &Pattern| written.iter().any(|(_, text)| words.is_match(&compact(text)));
+    let (owes, instant) = (has(&dialogs.owing_words), has(&dialogs.instant_ways));
+    let is_terms = |name: &str| {
+        let name: Vec<char> = compact(&dialogs.field_tail.replace_first(name, |_, _| String::new())).chars().collect();
+        dialogs.payment_terms.find(&name, 0).is_some_and(|found| {
+            let value: String = found[1].map(|(start, end)| name[start..end].iter().collect()).unwrap_or_default();
+            !instant && !is_speech(&value) && find_risk_word(&value) != Some(Word::Payment)
+        })
+    };
+    let is_clear = |text: &str| {
+        let name = command_name(text);
+        (dialogs.paid_names.is_match(&compact(&name)) && !asks_something(text)) || is_terms(&name)
+    };
+    let kept: Vec<&str> = written.iter().map(|(kind, text)| if !owes && matches!(kind, Kind::Choice | Kind::Field | Kind::Data) && is_clear(text) { "|" } else { text.as_str() }).collect();
+    find_risk_word(&kept.join(" ")) == Some(Word::Payment)
 }
 
 fn split_sentences(text: &str) -> Vec<String> {
@@ -247,6 +299,7 @@ impl Words {
             is_form: sorted.iter().any(|(kind, line)| line.from == LineSource::Data || (line.from == LineSource::Field && *kind == Kind::Field)),
             whole: join(&|_, _| true),
             unlabelled: join(&|kind, _| kind != Kind::Field),
+            pays: may_pay(&sorted),
             unsettled: join(&|kind, text| kind != Kind::Data || !RULES.dialogs.settled_line.is_match(&compact(text))),
             title,
         }
@@ -257,10 +310,25 @@ impl Words {
         std::iter::once(&self.title).chain(&self.said)
     }
 
-    /// 按“确定”、按不认得的按钮，答应的是什么：弹窗说的话、标题、单独摆着的那几个字，和“付款金额”这样的一格。勾选框上写着删除的，也说成删除。
-    pub(super) fn agreed_risk(&self) -> Option<Word> {
+    /// 弹窗自己写着的：标题、说的话、单独摆着的那几个字、“删除原因”“付款金额”这样的一格。
+    fn written(&self) -> impl Iterator<Item = &String> {
+        self.own().chain(&self.shown).chain(self.fields.iter().filter(|field| !ends(&RULES.dialogs.settled_endings, field)))
+    }
+
+    /// 平常不用问的“修改”“刷新”，弹窗问着话的时候按下去是答应，答应的是什么。看弹窗自己写着的，列表里的付款不算。
+    pub(super) fn answered_risk(&self) -> Option<Word> {
         let chosen = gravest(self.choices.iter()).filter(|word| *word == Word::Delete);
-        gravest(self.own().chain(&self.shown).chain(self.fields.iter().filter(|field| !ends(&RULES.dialogs.settled_endings, field)))).or(chosen)
+        gravest(self.written()).or(chosen)
+    }
+
+    /// 按“确定”、按不认得的按钮，答应的是什么。付款见 `may_pay`；删除看弹窗自己写着的，和勾选框上写着的。
+    pub(super) fn agreed_risk(&self) -> Option<Word> {
+        if self.pays {
+            return Some(Word::Payment);
+        }
+        // 一句一句看，再连起来看：放过了的“付款记录”跟删除写在一个弹窗里，不能把删除盖住。
+        let deletes = |texts: &[&String]| texts.iter().any(|text| find_risk_word(text) == Some(Word::Delete)) || risk_of_all(texts.iter().copied()) == Some(Word::Delete);
+        (deletes(&self.written().collect::<Vec<_>>()) || deletes(&self.choices.iter().collect::<Vec<_>>())).then_some(Word::Delete)
     }
 
     /// 查询、翻页、保存、勾一下、选一行，不会答应什么，只有弹窗自己就在说付款、删除的才算。

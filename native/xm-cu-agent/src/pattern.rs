@@ -334,13 +334,18 @@ impl Pattern {
     }
 
     pub fn replace_all(&self, text: &str, by: &str) -> String {
+        self.replace_all_with(text, |_| by.to_string())
+    }
+
+    /// 每一处换成什么，看那一处写着什么。
+    pub fn replace_all_with(&self, text: &str, by: impl Fn(&str) -> String) -> String {
         let text: Vec<char> = text.chars().collect();
         let mut result = String::new();
         let mut at = 0;
         while at <= text.len() {
             match self.match_at(&text, at).and_then(|found| found[0]) {
                 Some((_, end)) if end > at => {
-                    result.push_str(by);
+                    result.push_str(&by(&text[at..end].iter().collect::<String>()));
                     at = end;
                 }
                 _ => {

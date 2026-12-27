@@ -16,6 +16,16 @@ function words(...written: readonly Written[]): ReturnType<typeof sortDialogWord
   return sortDialogWords(lines(...written))
 }
 
+/** 在这个弹窗里按回车。 */
+function enter(...written: readonly Written[]): string {
+  const risk = classifyActionRisk({ type: 'key', effect: 'submit', focused: control({ role: 'edit', name: '备注' }), dialog: lines(...written), dialogUnread: false, inDialog: true, inTitleBar: false })
+  return risk.level === 'plain' ? 'plain' : risk.level === 'hand-over' ? risk.reason : risk.kind
+}
+
+const agreeing = ['确定', '是', '提交', '下一步', '继续', '完成', '好的', 'OK', '就这么办', '导出']
+/** 写在标题、话里以外的地方。 */
+const elsewhere = ['field', 'choice', 'data'] as const
+
 /** 在这个弹窗里按这个按钮。 */
 function press(name: string, ...written: readonly Written[]): string {
   const risk = classifyActionRisk({ type: 'click', count: 1, control: control({ role: 'button', name }), around: null, aroundUnread: false, dialog: lines(...written), dialogUnread: false, inDialog: true, inTitleBar: false })
@@ -38,7 +48,7 @@ describe('what a dialog says', () => {
 
   it('keeps apart what it says, what stands on it, what a field is called and what is data', () => {
     expect(words(['title', '采购单'], ['said', '这张单子还没有付款。要保存更改吗？'], ['field', '结算方式'], ['data', '已付款'], ['choice', '转账'], ['choice', '区分大小写'], ['choice', '保存后立即付款'], ['said', '已付款'], ['shown', '付款'], ['field', '是否付款'])).toEqual({
-      title: '采购单', said: ['这张单子还没有付款。', '要保存更改吗?', '是否付款'], shown: ['已付款', '付款'], choices: ['转账', '保存后立即付款'], fields: ['结算方式', '区分大小写'], data: ['已付款'], isForm: true, spoken: 'payment',
+      title: '采购单', said: ['这张单子还没有付款。', '要保存更改吗?', '是否付款'], shown: ['已付款', '付款'], choices: ['转账', '保存后立即付款'], fields: ['结算方式', '区分大小写'], data: ['已付款'], isForm: true, spoken: 'payment', pays: true,
       whole: '采购单 这张单子还没有付款。要保存更改吗? 结算方式 已付款 转账 区分大小写 保存后立即付款 已付款 付款 是否付款', unlabelled: '采购单 这张单子还没有付款。要保存更改吗? 已付款 转账 保存后立即付款 已付款 付款 是否付款',
       unsettled: '采购单 这张单子还没有付款。要保存更改吗? 结算方式 已付款 转账 区分大小写 保存后立即付款 已付款 付款 是否付款',
     })
@@ -63,6 +73,9 @@ describe('what a dialog says', () => {
     ]) {
       expect(kept(text), text).not.toMatch(/付款|payment/i)
     }
+    // 引号里写着付多少钱的，是在说付款。
+    for (const text of ['“确认付款 ¥816.00”的更改', '要保留“付款 816 元”的修改吗？', 'Save changes to "Pay $816"?', '“转账 1,200”的更改', '“付款 816.00”的更改']) expect(kept(text), text).toMatch(/付款|转账|pay/i)
+    for (const text of ['“付款明细2026”的更改', '“付款单 20261227-0001”的更改', '“库存 816 元”的更改', '“付款 816 元.xlsx”的更改', 'Save changes to "Payment 2026"?', 'Save changes to Payment 816.00.xlsx?']) expect(kept(text), text).not.toMatch(/付款|库存|payment/i)
     for (const text of ['付款后生成回单.pdf，是否保存？', '是否保存对“付款明细.xlsx”的更改并付款？', '要“付款”吗？', '对这次付款的更改', '确认付款：816.00', 'Pay for changes to your plan?']) {
       expect(kept(text), text).toMatch(/付款|pay/i)
     }
@@ -82,13 +95,51 @@ describe('what a dialog says', () => {
     expect(['支付订单', '确认付款', '确认付款单', '立即付款单', '审核付款单', '付款单位', '付款'].map((title) => risks(['title', title], ['data', '张三'])[1])).toEqual(Array.from({ length: 7 }, () => 'payment'))
     expect(risks(['title', '付款单录入'], ['said', '收款人'])).toEqual(['payment', 'payment'])
     expect(risks(['title', '提示'], ['shown', '付款'])).toEqual(['payment', null])
-    expect(risks(['title', '提示'], ['choice', '立即付款'])).toEqual([null, null])
-    expect(risks(['title', '提示'], ['choice', '删除原文件'], ['choice', '转账'])).toEqual([null, null])
+    expect(risks(['title', '提示'], ['choice', '立即付款'])).toEqual(['payment', null])
+    expect(risks(['title', '提示'], ['choice', '删除原文件'], ['choice', '转账'])).toEqual(['payment', null])
     expect(risks(['title', '提示'], ['choice', '删除原文件'])).toEqual(['delete', null])
+    expect(risks(['title', '提示'], ['choice', '已付款'], ['choice', '删除原文件'])).toEqual(['delete', null])
+    expect(risks(['title', '提示'], ['field', '付款记录'], ['said', '确定要删除吗？'])).toEqual(['delete', 'delete'])
     expect(risks(['title', '提示'], ['field', '付款金额'])).toEqual(['payment', null])
-    expect(risks(['title', '提示'], ['field', '付款方式'], ['data', '付款'], ['data', 'Delete it?'])).toEqual([null, null])
+    expect(risks(['title', '提示'], ['field', '付款方式'], ['data', 'Delete it?'])).toEqual([null, null])
     // 拆开了的字照样连着看。
     expect(risks(['title', '提示'], ['said', '付'], ['said', '款'])).toEqual(['payment', 'payment'])
+  })
+
+  it('leaves whatever agrees to the customer wherever paying is written', () => {
+    const texts = [
+      '确认付款 ¥816.00 给张三吗？', '立即付款', '请支付 816.00 元', '付款金额', '付款金额：816.00', '实付 ¥816.00', '余额支付', '支付方式', '支付方式：余额支付', '付款账户', '付款日期', '付款时间', '付款条件', '保存后立即付款', '同时付款', '确定后自动扣款', '充值 100 元', '充值卡', '转账手续费',
+      '客户说后天付款', '已付款，还要再付款', '已付款？', '已付款 816.00', '待付款', '待支付', '未付款', '尚未支付', '还没有付款', '部分付款', '付款中', '付款状态', '付款状态：待付款', '未付款 / 已付款', '已下单', '待付款完成', '付款单', '结算方式：银行转账', '付款方式：立即', 'Pay now', 'Payment method',
+    ]
+    for (const text of texts) for (const from of elsewhere) {
+      const written: readonly Written[] = [['title', '提示'], ['said', '请核对以下信息'], [from, text]]
+      expect(agreeing.map((name) => press(name, ...written)), `${from} ${text}`).toEqual(agreeing.map(() => 'payment'))
+      expect(enter(...written), `${from} ${text}`).toBe('payment')
+    }
+    // 标题里、弹窗自己的话里的，一样都不放过。
+    for (const from of ['title', 'said', 'shown'] as const) for (const text of ['已付款', '付款记录', '付款单录入', '待付款']) expect(press('确定', [from, text], ['data', '张三']), `${from} ${text}`).toBe('payment')
+    // 同一个窗口里，不会答应什么的那几个照旧不问。
+    for (const from of ['choice', 'data'] as const) for (const text of ['客户说后天付款', '待付款', '确认付款 ¥816.00']) expect(['查询', '刷新', '下一页', '全选', '新增行', '取消', '关闭'].map((name) => press(name, ['title', '选择订单'], ['field', '备注'], [from, text])), `${from} ${text}`).toEqual(Array.from({ length: 7 }, () => 'plain'))
+  })
+
+  it('asks instead only where what is written plainly pays nothing', () => {
+    const told = (...written: readonly Written[]): readonly string[] => [press('确定', ['title', '选择订单'], ...written), enter(['title', '选择订单'], ...written)]
+    const asked = ['submit', 'submit'], left = ['payment', 'payment']
+    for (const text of ['已付款', '已支付', '已经付款', '已结清', '付款完成', '付款记录', '充值历史', '付款明细.xlsx', 'D:\\付款\\付款明细.xlsx', '结算方式', '付款方式：', '付款方式（必填）*', '付款方式：月结', '货物 816.00']) {
+      expect(told(['field', '备注'], ['data', text], ['data', '816.00']), text).toEqual(asked)
+    }
+    for (const from of ['field', 'choice'] as const) expect(told([from, '付款方式'], ['data', '816.00']), from).toEqual(asked)
+    expect(told(['said', '付款方式：月结'])).toEqual(asked)
+    // 别处写着有一笔钱要付的，说得清的那几样也不算说得清了。
+    for (const text of ['应付', '应付金额：816.00', '实付', '需付 816.00', '待付金额']) for (const known of ['已付款', '付款方式', '付款记录'] as const) expect(told(['said', text], ['data', known]), `${text} ${known}`).toEqual(left)
+    expect(told(['said', '应付金额：816.00'])).toEqual(asked)
+    // 怎么付的那一格，填着、挑着的是点一下钱就出去的。
+    for (const text of ['余额', '微信', '银联', '银行卡(尾号 1234)', '余额(816.00)']) {
+      for (const from of ['choice', 'data', 'said'] as const) expect(told(['field', '付款方式'], [from, text]), `${from} ${text}`).toEqual(left)
+      expect(told(['data', '已付款'], ['data', text]), text).toEqual(asked)
+    }
+    expect(told(['field', '付款方式'], ['choice', '现金'], ['choice', '月结'])).toEqual(asked)
+    expect(told(['field', '付款方式'], ['choice', '转账'])).toEqual(left)
   })
 
   it('takes an ordinary button for an answer only where the dialog itself asks', () => {
@@ -141,14 +192,33 @@ describe('what a dialog says', () => {
     expect(readRetreat('保存', null, null, false)).toBe('safe')
   })
 
+  it('asks before saving where a box to tick does something along with it', () => {
+    const saving = (...written: readonly Written[]): string | null => readRetreat('保存', words(['title', '采购单'], ['field', '供应商'], ...written), null, true)
+    expect(['同时付款', '保存后付款', '自动扣款', '付款', '转账', '生成付款单'].map((text) => saving(['choice', text]))).toEqual(Array.from({ length: 6 }, () => 'unclear'))
+    expect(['同时删除原文件', '删除原文件', '清空原来的明细', '同时作废原单', '保存后停用', 'Delete the original'].map((text) => saving(['choice', text]))).toEqual(Array.from({ length: 6 }, () => 'loses-work'))
+    expect(saving(['choice', '同时付款'], ['choice', '删除原文件'])).toBe('loses-work')
+    expect(saving(['choice', '同时付款'], ['said', '保存后将自动提交审核'])).toBe('unclear')
+    // 在挑怎么付、挑这张单子是什么状态的，不是跟着保存一起办。
+    expect(['转账', '微信支付', '货到付款'].map((text) => saving(['field', '付款方式'], ['choice', text]))).toEqual(['safe', 'safe', 'safe'])
+    expect(['同时付款', '保存后付款'].map((text) => saving(['field', '付款方式'], ['choice', text]))).toEqual(['unclear', 'unclear'])
+    expect(['停用', '作废', '已付款', '已删除', '是否含税', '自动提交审核'].map((text) => saving(['choice', text]))).toEqual(Array.from({ length: 6 }, () => 'safe'))
+    expect(saving(['data', '同时付款'])).toBe('safe')
+  })
+
+  it('knows that something is not saved yet however it is put', () => {
+    const leaving = (from: DialogLine['from'], text: string): readonly string[] => ['×', '关闭', '返回', '稍后', '否'].map((name) => press(name, ['title', '提示'], [from, text]))
+    for (const text of ['没存', '还没有存盘', '您有内容没存，确定离开？', '没有存过', '单据没存', '还没存的单号']) for (const from of ['said', 'shown', 'field', 'choice', 'data'] as const) expect(leaving(from, text), `${from} ${text}`).toEqual(Array.from({ length: 5 }, () => 'delete'))
+    for (const text of ['没有存货', '没存货', '没有存储卡']) expect(leaving('said', text).slice(0, 4), text).toEqual(['plain', 'plain', 'plain', 'plain'])
+  })
+
   it('never lets what is listed say that it is about paying', () => {
     const listed: readonly Written[] = [['title', '选择订单'], ['data', '已付款'], ['data', '客户说后天付款'], ['data', '要删除的'], ['field', '备注']]
     expect(['查询', '刷新', '下一页', '全选', '新增行', '返回', '取消', '关闭', '保存', '×'].map((name) => press(name, ...listed))).toEqual(Array.from({ length: 10 }, () => 'plain'))
     expect(press('否', ['title', '付款单录入'], ['field', '备注'], ['data', '张三'])).toBe('unrecognized')
     expect(press('否', ['title', '确认付款'], ['field', '备注'], ['data', '张三'])).toBe('plain')
     const ticking: readonly Written[] = [['title', '提示'], ['said', '换个颜色'], ['choice', '立即付款'], ['choice', '删除原文件']]
-    expect(['取消', '关闭', '返回', '查询', '保存', '×'].map((name) => press(name, ...ticking))).toEqual(Array.from({ length: 6 }, () => 'plain'))
-    expect(['确定', '否', '选择', '付款', '删除'].map((name) => press(name, ...listed))).toEqual(['submit', 'unrecognized', 'unrecognized', 'payment', 'delete'])
+    expect(['取消', '关闭', '返回', '查询', '×'].map((name) => press(name, ...ticking))).toEqual(Array.from({ length: 5 }, () => 'plain'))
+    expect(['否', '付款', '删除'].map((name) => press(name, ...listed))).toEqual(['unrecognized', 'payment', 'delete'])
   })
 
   it('judges each kind of button by its own share of what is written', () => {

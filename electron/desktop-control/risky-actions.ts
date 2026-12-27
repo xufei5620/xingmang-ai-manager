@@ -1,5 +1,5 @@
 import { findRiskWord, isHarmlessCommand, isStatusText, mayAnswerDialog, readRetreat, type Retreat, type RiskWord } from './command-words'
-import { findAgreedRisk, sortDialogWords, type DialogWords } from './dialog-words'
+import { findAgreedRisk, findAnsweredRisk, sortDialogWords, type DialogWords } from './dialog-words'
 import { mayReachOutside } from './formulas'
 import type { DesktopKeyEffect } from './keys'
 import { operationBarLine } from './operation-bar'
@@ -95,12 +95,13 @@ function classifyNamed(control: AgentControl, dialog: DialogFacts): ActionRisk {
   const words = readDialog(dialog)
   const retreat = readRetreat(control.name, words, words && words.spoken, dialog.inDialog, dialog.inTitleBar)
   if (retreat) return retreatRisks[retreat]
-  const isHarmless = isHarmlessCommand(control.name) && !mayAnswerDialog(control.name, words)
+  const isOrdinary = isHarmlessCommand(control.name)
+  const isHarmless = isOrdinary && !mayAnswerDialog(control.name, words)
   // 勾一下、选一行，跟查询、翻页一样，不会答应什么。
   const selects = !commandRoles.has(role) && !opaqueRoles.has(role)
   // “确定”本身说明不了什么，要看弹窗里问的是什么：问的是删除，这个“确定”就是删除。
   // 别的不认得的名字也一样，只要不是退一步的那几个，就当它是同意。
-  const asked = words && (isHarmless || selects ? words.spoken : findAgreedRisk(words))
+  const asked = words && (isHarmless || selects ? words.spoken : isOrdinary ? findAnsweredRisk(words) : findAgreedRisk(words))
   if (asked) return riskOf(asked)
   if (stands) return unrecognized
   if (own) return riskOf(own)

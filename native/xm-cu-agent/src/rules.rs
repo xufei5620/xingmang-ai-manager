@@ -92,6 +92,9 @@ struct Commands {
     cancel_words: String,
     save_words: String,
     refusing_save: String,
+    along_words: String,
+    removing_words: String,
+    way_fields: String,
     question_words: String,
     overwrite_words: String,
 }
@@ -203,6 +206,9 @@ struct Rules {
     cancel_words: Pattern,
     save_words: Pattern,
     refusing_save: Pattern,
+    along_words: Pattern,
+    removing_words: Pattern,
+    way_fields: Pattern,
     question_words: Pattern,
     overwrite_words: Pattern,
     dialogs: dialog::Patterns,
@@ -251,6 +257,9 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         cancel_words: pattern(&commands.cancel_words),
         save_words: pattern(&commands.save_words),
         refusing_save: pattern(&commands.refusing_save),
+        along_words: pattern(&commands.along_words),
+        removing_words: pattern(&commands.removing_words),
+        way_fields: pattern(&commands.way_fields),
         question_words: pattern(&commands.question_words),
         overwrite_words: pattern(&commands.overwrite_words),
         dialogs: dialog::Patterns::of(&source.dialogs),
@@ -653,9 +662,30 @@ pub fn read_retreat(value: &str, dialog: Option<&Words>, dialog_risk: Option<Wor
     either(dialog_risk.is_some() && !mentions(&RULES.reversed_words), Retreat::Unclear, Retreat::Safe)
 }
 
+/// 勾选框上写着的，勾着的话，按“保存”会连着办什么。“转账”“微信支付”摆在“付款方式”下面，是在挑怎么付，不算；
+/// “停用”“作废”单独写着的，多半是这张单子的一种状态，也不算。
+fn find_alongside(dialog: &Words) -> Option<Word> {
+    let way = dialog.fields.iter().any(|field| matches(&RULES.way_fields, field));
+    let done: Vec<Word> = dialog
+        .choices
+        .iter()
+        .filter(|choice| !is_status_text(choice))
+        .filter_map(|choice| {
+            let along = matches(&RULES.along_words, choice);
+            find_risk_word(choice).filter(|risk| match risk {
+                Word::Payment => !way || along,
+                Word::Delete => along || matches(&RULES.removing_words, choice),
+                Word::Submit => false,
+            })
+        })
+        .collect();
+    [Word::Delete, Word::Payment].into_iter().find(|risk| done.contains(risk))
+}
+
 /// “保存”以后会怎样，弹窗里可能写着。表单里本来就有“付款方式”这一格，不算。
 ///
 /// 要跟问话、跟“保存”写在同一句里，才说得上按下去就是付款。写在别的一句里的、在列表里的，说不清，先问；没有问话，弹窗自己却在说付款、删除的，也先问。
+/// 勾选框上写着“同时付款”“同时删除原文件”的，没有问话也先问：勾没勾着这里看不出来。
 fn read_saving(dialog: &Words, overwrites: bool) -> Retreat {
     let speaks = |text: &String| asks_something(text) || matches(&RULES.save_words, text);
     // “不保存会丢失”说的是不按它会怎样。
@@ -668,10 +698,12 @@ fn read_saving(dialog: &Words, overwrites: bool) -> Retreat {
     }
     let told: Vec<&String> = dialog.own().chain(&dialog.shown).chain(&dialog.choices).collect();
     let speaking = told.iter().any(|text| speaks(text));
+    let alongside = find_alongside(dialog);
     match if speaking { follows(&told) } else { None } {
         Some(Word::Delete) => Retreat::LosesWork,
-        _ if overwrites => Retreat::LosesWork,
+        _ if overwrites || alongside == Some(Word::Delete) => Retreat::LosesWork,
         Some(Word::Payment) => Retreat::Unclear,
+        _ if alongside.is_some() => Retreat::Unclear,
         Some(Word::Submit) => Retreat::Submits,
         None if !speaking && dialog.spoken_risk().is_some() => Retreat::Unclear,
         None if dialog.data.iter().any(|line| (speaking || speaks(line)) && matches!(follows(&[line]), Some(Word::Payment | Word::Delete))) => Retreat::Unclear,
@@ -848,10 +880,19 @@ fn classify_named(control: &Control, dialog: Dialog) -> Risk {
         Some(Retreat::Unclear) => return UNRECOGNIZED,
         None => {}
     }
-    let harmless = is_harmless_command(&control.name) && !may_answer_dialog(&control.name, dialog.words);
+    let ordinary = is_harmless_command(&control.name);
+    let harmless = ordinary && !may_answer_dialog(&control.name, dialog.words);
     // 勾一下、选一行，跟查询、翻页一样，不会答应什么。
     let selects = !roles.command_roles.contains(&control.role) && !roles.opaque_roles.contains(&control.role);
-    let asked = dialog.words.and_then(|words| if harmless || selects { words.spoken_risk() } else { words.agreed_risk() });
+    let asked = dialog.words.and_then(|words| {
+        if harmless || selects {
+            words.spoken_risk()
+        } else if ordinary {
+            words.answered_risk()
+        } else {
+            words.agreed_risk()
+        }
+    });
     if let Some(word) = asked.or(own.filter(|_| !stands)) {
         return risk_of(word);
     }

@@ -183,7 +183,7 @@ const crossNames = /^(?:x|×|✕|✖)$/
 const declineNames = /^(?:否|不|不了|不用|不用了|不要|no|no thanks)$/
 const saveNames = /^(?:保存|save)$/
 
-export const keepWords = /保存|保留|留存|留着|备份|未存|丢失|丢弃|放弃|\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\b/
+export const keepWords = /保存|保留|留存|留着|备份|未存|没有?存(?![货在量款储])|丢失|丢弃|放弃|\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\b/
 const reversedWords = /取消|停止|中止|终止|撤销|不(?:删|要|再|付|用)|别|\b(?:cancel|abort|stop|don'?t|undo)\b/
 const cancelWords = /取消|\bcancel\b/
 const saveWords = /保存|\bsav(?:e|ed|ing)\b/
@@ -193,12 +193,32 @@ export const overwriteWords = /覆盖|替换|取代|同名|\b(?:overwrite|replac
 
 export type Retreat = 'safe' | 'loses-work' | 'submits' | 'pays' | 'unclear'
 
+/** 说的是跟这一下一起办：“同时付款”“保存后付款”“自动扣款”。 */
+const alongWords = /同时|一并|一起|顺便|并|自动|直接|立即|马上|现在|(?:保存|确定|确认|提交|审核|完成|关闭)后|\b(?:also|automatically|immediately|now|after)\b/
+/** “停用”“作废”单独写着的，多半是这张单子的一种状态；这几个是真的把东西去掉。 */
+const removingWords = /删|清空|清除|清理|移除|销毁|\b(?:delete|remove|erase|wipe|empty)\b/
+const wayFields = /方式|\bmethod\b/
+
+/** 勾选框上写着的，勾着的话，按“保存”会连着办什么。“转账”“微信支付”摆在“付款方式”下面，是在挑怎么付，不算。 */
+function findAlongside({ choices, fields }: DialogWords): 'payment' | 'delete' | null {
+  const mentions = (pattern: RegExp, text: string): boolean => pattern.test(compactScreenText(text)) || pattern.test(text)
+  const isWay = fields.some((field) => mentions(wayFields, field))
+  const done = choices.filter((choice) => !isStatusText(choice)).map((choice) => {
+    const risk = findRiskWord(choice)
+    if (risk === 'payment') return !isWay || mentions(alongWords, choice) ? risk : null
+    return risk === 'delete' && (mentions(removingWords, choice) || mentions(alongWords, choice)) ? risk : null
+  })
+  return done.find((risk) => risk === 'delete') ?? done.find((risk) => risk === 'payment') ?? null
+}
+
 /**
  * “保存”以后会怎样，弹窗里可能写着：“保存后立即付款”“保存后将自动提交审核，是否继续？”。表单里本来就有“付款方式”这一格，不算。
  *
  * 要跟问话、跟“保存”写在同一句里，才说得上按下去就是付款。写在别的一句里的、在列表里的、在勾选框上的，说不清，先问；没有问话，弹窗自己却在说付款、删除的，也先问。
+ * 勾选框上写着“同时付款”“同时删除原文件”的，没有问话也先问：勾没勾着这里看不出来。
  */
-function readSaving({ title, said, shown, choices, data, spoken }: DialogWords, overwrites: boolean): Retreat {
+function readSaving(words: DialogWords, overwrites: boolean): Retreat {
+  const { title, said, shown, choices, data, spoken } = words
   const speaks = (text: string): boolean => asksSomething(text) || saveWords.test(compactScreenText(text)) || saveWords.test(text)
   const follows = (texts: readonly string[]): RiskWord | null => findRiskWord(texts.map((text) => text.replace(refusingSave, ' | ')).join(' '))
   const own = [title, ...said, ...shown]
@@ -206,8 +226,10 @@ function readSaving({ title, said, shown, choices, data, spoken }: DialogWords, 
   const told = [...own, ...choices]
   const isSpeaking = told.some(speaks)
   const risk = isSpeaking ? follows(told) : null
-  if (risk === 'delete' || overwrites) return 'loses-work'
-  if (risk) return risk === 'submit' ? 'submits' : 'unclear'
+  const alongside = findAlongside(words)
+  if (risk === 'delete' || alongside === 'delete' || overwrites) return 'loses-work'
+  if (risk === 'payment' || alongside) return 'unclear'
+  if (risk) return 'submits'
   if (!isSpeaking && spoken) return 'unclear'
   return data.some((line) => (isSpeaking || speaks(line)) && ['payment', 'delete'].includes(follows([line]) ?? '')) ? 'unclear' : 'safe'
 }
@@ -246,5 +268,5 @@ export const commandRules = {
   chinese: chineseWords, wholeName: [...wholeNameWords], statusLeads, statusTail, paymentStatusLeads, paymentStatusTails, paymentPlace, english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands],
   shortcutHint: shortcutHint.source, leadingMarks: leadingMarks.source, trailingMarks: trailingMarks.source, payAmount: payAmount.source, harmlessLeads: harmlessLeads.source, joinedCommand: joinedCommand.source,
   cancelNames: cancelNames.source, closeNames: closeNames.source, leaveWays: leaveWays.map(({ names, words }) => ({ names: names.source, words: words.source })), crossNames: crossNames.source, declineNames: declineNames.source, saveNames: saveNames.source,
-  keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, saveWords: saveWords.source, refusingSave: refusingSave.source, questionWords: questionWords.source, overwriteWords: overwriteWords.source,
+  keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, saveWords: saveWords.source, refusingSave: refusingSave.source, alongWords: alongWords.source, removingWords: removingWords.source, wayFields: wayFields.source, questionWords: questionWords.source, overwriteWords: overwriteWords.source,
 }
