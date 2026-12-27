@@ -47,19 +47,24 @@ function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folde
 }
 
 /** 说不准发没发出去的那一句单独记，下次打开先对一遍记录；确定没发出去的，下次直接在输入框里。 */
-function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras }: OpenConversation): Words {
+function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras, outgoingRepeats }: OpenConversation): Words {
   const extras = joinExtras(missing, toExtras(attachments, skills))
   if (!outgoing) return toWords(text, extras)
   const outgoingExtras = joinExtras(outgoingMissing, toExtras(outgoingAttachments, outgoingSkills))
   const { kind } = outgoing.status
   if (kind === 'sending' || (kind === 'blocked' && outgoing.status.code === 'SEND_UNCONFIRMED')) {
-    return { ...toWords(text, extras), unconfirmedText: outgoing.text, ...(outgoingExtras.length > 0 ? { unconfirmedExtras: outgoingExtras } : {}) }
+    return {
+      ...toWords(text, extras),
+      unconfirmedText: outgoing.text,
+      ...(outgoingExtras.length > 0 ? { unconfirmedExtras: outgoingExtras } : {}),
+      ...(outgoingRepeats ? { unconfirmedRepeats: outgoingRepeats } : {}),
+    }
   }
   return toWords(joinWords(outgoing.text, text), joinExtras(outgoingExtras, extras))
 }
 
 function sameWords(left: Words | undefined, right: Words): boolean {
-  return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText
+  return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText && left?.unconfirmedRepeats === right.unconfirmedRepeats
     && sameExtras(left?.extras, right.extras) && sameExtras(left?.unconfirmedExtras, right.unconfirmedExtras)
 }
 

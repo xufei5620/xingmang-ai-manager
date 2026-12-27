@@ -1160,6 +1160,8 @@ export interface ChatDraft {
   readonly unconfirmedText?: string
   /** `unconfirmedText` 当时带着的。没有就不写。 */
   readonly unconfirmedExtras?: readonly ChatDraftExtra[]
+  /** 交出去之前，客户在这段对话最后已经连着说过几遍一样的话。没说过就不写。下次多出来一遍，才算这一句到了。 */
+  readonly unconfirmedRepeats?: number
 }
 
 /** 这些字是谁的。换账号时晚到的一次保存，凭它才不会记到新账号名下。 */

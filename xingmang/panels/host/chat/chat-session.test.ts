@@ -167,6 +167,34 @@ describe('words that were not sent', () => {
     expect(handed.at(-1)).toEqual({ conversationId: 'talk-1', text: '后面写的\n另一句' })
   })
 
+  it('are not taken for the same short sentence the customer had said before', async () => {
+    const said = (count: number) => Array.from({ length: count }, (_, index) => [
+      createFakeMessage(`m${index}`, `turn-${index}`, 'user', '继续'), createFakeMessage(`a${index}`, `turn-${index}`, 'assistant', '好'),
+    ]).flat()
+    const first = await openWithDrafts()
+    first.stored.set('talk-1', { ...createFakeConversation('talk-1'), messages: [createFakeMessage('m', 'turn', 'user', '整理订单'), ...said(2)] })
+    first.session.open('talk-1')
+    await settle()
+    first.sendMessage.mockReturnValueOnce(new Promise(() => undefined))
+    first.session.setText('talk-1', '继续')
+    first.session.send('talk-1')
+    const kept = first.handed.at(-1)!
+    expect(kept).toEqual({ conversationId: 'talk-1', text: '', unconfirmedText: '继续', unconfirmedRepeats: 2 })
+
+    // 关掉再打开。编号都换了，只能看连着说了几遍。
+    for (const [count, outgoing] of [[2, { text: '继续', status: { code: 'SEND_UNCONFIRMED' } }], [3, undefined]] as const) {
+      const again = await openWithDrafts([kept])
+      again.stored.set('talk-1', { ...createFakeConversation('talk-1'), messages: said(count).map((message) => ({ ...message, messageId: `history:${message.messageId}` })) })
+      again.session.open('talk-1')
+      await settle()
+      const view = again.view('talk-1')
+      if (outgoing) expect(view?.outgoing, 'it never arrived').toMatchObject(outgoing)
+      else expect(view?.outgoing, 'it did arrive').toBeUndefined()
+      // 又关了一次，记着的还是一样。
+      if (outgoing) expect(again.handed).toEqual([])
+    }
+  })
+
   it('are said not to be kept when they are too long or there is no room, once, and never cut', async () => {
     const { session, handed, notes, saveDraft } = await openWithDrafts()
     session.setHomeText('字'.repeat(50))
