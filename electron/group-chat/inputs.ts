@@ -10,6 +10,7 @@ import {
   type GroupChatFolderInput,
   type GroupChatFollowUpInput,
   type GroupChatGroupInput,
+  type GroupChatUndoInput,
   type GroupChatInspectFolderInput,
   type GroupChatPagePictureInput,
   type GroupChatPreviewAdoptionInput,
@@ -106,6 +107,12 @@ function parseGroupId(value: unknown): string {
 
 export function parseGroupInput(value: unknown): GroupChatGroupInput {
   return { groupId: parseGroupId(record(value).groupId) }
+}
+
+export function parseUndoInput(value: unknown): GroupChatUndoInput {
+  const { earlierFolder } = record(value)
+  if (earlierFolder !== undefined && earlierFolder !== true) return fail()
+  return { ...parseGroupInput(value), ...(earlierFolder ? { earlierFolder } : {}) }
 }
 
 export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInput {

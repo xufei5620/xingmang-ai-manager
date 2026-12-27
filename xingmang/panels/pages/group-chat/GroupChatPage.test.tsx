@@ -71,6 +71,20 @@ describe('GroupChatPage', () => {
     expect(html).not.toContain('采用此版本')
   })
 
+  it('offers to restore the folder left behind without blocking the one in use now', () => {
+    const html = draw(groupChatUndrawnFixtures.earlierFolder)
+    expect(html).toContain('“花店素材”中有 2 个文件上次写入未完成')
+    expect(html).toContain('恢复</button>')
+    expect(html).not.toContain('重试')
+  })
+
+  it('lets a version that was already adopted be saved again once its folder is gone', () => {
+    const { groups: [group], ...rest } = groupChatFixtures.adopted
+    const shown = (missing: boolean) => draw({ ...rest, groups: [{ ...group, folder: { ...group.folder, missing } }] })
+    expect(shown(true)).toContain('保存到新文件夹')
+    expect(shown(false)).not.toContain('保存到新文件夹')
+  })
+
   it('neither adopts nor resends a member that may still be running', () => {
     const html = draw(groupChatUndrawnFixtures.stopped)
     expect(card(html, 'Claude Code')).toContain('再次停止')
