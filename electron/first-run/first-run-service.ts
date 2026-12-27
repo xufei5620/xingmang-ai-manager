@@ -14,6 +14,7 @@ import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } 
 import { classifyInstallFailure, installFailureMessages, measureDiskShortage, restartMessage } from './install-failure'
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
+import type { FirstRunUnsentStore, UnsentMessage } from './unsent-store'
 import type { UpgradeNoticeController } from './upgrade-notice'
 import type { ToolInstallCancel, ToolInstallEntry, ToolInstallPreparation, ToolInstallRun } from '../tool-install-board'
 import type { ChatBillingSourceKind } from '../ui-bridge/core/chat-contract'
@@ -65,6 +66,8 @@ export interface FirstRunServiceOptions {
   readonly whenChatReady: () => Promise<void>
   readonly dispatch: (request: FirstRunDispatchRequest) => Promise<FirstRunDispatchOutcome>
   readonly upgradeNotice: UpgradeNoticeController
+  /** 等着发的那条在这台电脑上留一份，退出、关掉以后回到输入框。不给就只在内存里。 */
+  readonly unsent?: FirstRunUnsentStore
   /** 带着 linkId 关提示时，先替客户打开那一处。界面自己跳转的不用传。 */
   readonly openRelocationLink?: (linkId: string) => Promise<void>
   readonly artifacts: FirstRunArtifacts
@@ -84,7 +87,7 @@ export interface FirstRunServiceHost {
   /** 设置里换了默认工具、别处装好或卸掉了工具之后调。 */
   onToolsChanged(): Promise<void>
   /**
-   * 没有结果的那条消息，只在内存里，退出就没了。`maybe-sent` 是正在发、或者说不准发没发的：
+   * 退出就没了的那条消息。已经在这台电脑上留了一份的不算：下次打开会回到输入框。`maybe-sent` 是正在发、或者说不准发没发的：
    * 不能叫客户复制了重发，会付两次钱。正在装的由安装队列自己报，这里不算。
    */
   pendingMessage(): 'unsent' | 'maybe-sent' | null
@@ -93,6 +96,8 @@ export interface FirstRunServiceHost {
 
 interface PendingSend {
   readonly id: string
+  /** 这条在这台电脑上留的那几份。上次留下的可能不止一份。 */
+  readonly heldIds: readonly string[]
   phase: Exclude<FirstRunPendingSendPhase, 'none' | 'discarded-on-account-change'>
   draft: FirstRunPendingSendDraft
   clientRequestId: string
@@ -152,7 +157,8 @@ const maybeSentMessage = '上一条可能已经发出，请先查看对话。'
 const recheckFailedMessage = '暂时未能核对，请稍后再试。'
 const queuedMessage = '安装完成后自动发送。'
 const pausedMessage = '安装未完成，消息尚未发送，内容已保留。'
-const restartPausedMessage = '消息尚未发送，重启后不保留，请先复制。'
+const restartPausedMessage = '消息尚未发送，重启后会放回首页输入框。'
+const restoredMessage = '上次等待发送的内容已放回输入框，请核对后再发送。'
 const switchedToolMessage = '已切换工具，内容已退回输入框。'
 const billingChangedMessage = '扣费来源已变化，请核对后再发送。'
 
@@ -230,7 +236,8 @@ function sameConversationOptions(left: FirstRunPendingSendDraft, right: FirstRun
 
 /**
  * 第一次打开这一段的主进程状态：默认用哪一家、装到哪了、装好前点的那条消息、旧版升级提示、打开成果文件。
- * 全部状态只在内存里，跟着登录的那个人走；换了人整份作废，不续发、不留给下一个人。
+ * 状态只在内存里，跟着登录的那个人走；换了人整份作废，不续发、不留给下一个人。
+ * 只有等着发的那条另留一份在这台电脑上，同一个人下次来时回到输入框，由他自己再点发送。
  */
 export function createFirstRunService(options: FirstRunServiceOptions): FirstRunServiceHost {
   const listeners = new Set<(event: FirstRunDomainEvent) => void>()
@@ -266,7 +273,21 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     }
   }
 
+  function dropHeld(target: Session, pending: PendingSend | null): void {
+    for (const id of pending?.heldIds ?? []) void options.unsent?.drop(target.lease, id)
+  }
+
+  /** 电脑里留的那一份跟着这条走：还没发的留着，发出去的、说不准发没发的不留。 */
+  function hold(target: Session): void {
+    const { pending } = target
+    // 正在发的由发送那一步自己拿掉、放回；上次留下的本来就在，等界面收到了再删。
+    if (!pending || pending.phase === 'auto-dispatching') return
+    if (pending.phase === 'dispatched' || pending.unconfirmed) dropHeld(target, pending)
+    else if (pending.heldIds.includes(pending.id)) void options.unsent?.keep(target.lease, pending.id, pending.draft)
+  }
+
   function emitPending(target: Session): void {
+    hold(target)
     emit({ type: 'pending-send-changed', sessionRevision: target.lease.sessionRevision, pendingSend: describePending(target.pending) })
   }
 
@@ -385,6 +406,32 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     return true
   }
 
+  /** 上次没发的只回到输入框，绝不接着自动发：客户这次不一定还想发，发了要付钱。 */
+  function restorePending(left: readonly UnsentMessage[], resolution: FirstRunDefaultToolResolution): PendingSend | null {
+    if (left.length === 0) return null
+    return {
+      id: `pending-${randomUUID()}`,
+      heldIds: left.map(({ id }) => id),
+      phase: 'withdrawn',
+      draft: {
+        providerId: resolution.effectiveProviderId ?? builtinDefaultProviderId,
+        billingSourceKind: resolution.billingSourceKind ?? 'xingmang-account',
+        text: left.map(({ text }) => text).join('\n'),
+        attachmentIds: [],
+        skillIds: [...new Set(left.flatMap(({ skillIds }) => skillIds))],
+        folderId: left.find(({ folderId }) => folderId !== null)?.folderId ?? null,
+        modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null,
+      },
+      clientRequestId: randomUUID(),
+      conversationId: null,
+      turnId: null,
+      failure: null,
+      unconfirmed: false,
+      restoreToComposer: true,
+      message: restoredMessage,
+    }
+  }
+
   /** 读一次工具列表和客户以前的选择。同一次登录里同时来几个请求，只读一次。 */
   async function ensureSession(): Promise<Session | null> {
     const lease = options.getLease()
@@ -394,11 +441,11 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const epoch = loadEpoch
     const promise = (async () => {
       await options.whenChatReady()
-      const [providers, profile] = await Promise.all([options.listProviders(lease), options.readProfile(lease)])
+      const [providers, profile, left] = await Promise.all([options.listProviders(lease), options.readProfile(lease), options.unsent?.read(lease) ?? []])
       if (disposed || epoch !== loadEpoch || !sameLease(options.getLease(), lease)) return null
       const resolution = resolveTool(profile, providers)
       const created: Session = {
-        lease, providers, resolution, install: restingInstallState(providers, resolution), pending: null, run: null, paused: null, others: '[]',
+        lease, providers, resolution, install: restingInstallState(providers, resolution), pending: restorePending(left, resolution), run: null, paused: null, others: '[]',
       }
       session = created
       forgetInstalled(providers)
@@ -678,6 +725,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     pending.message = pending.unconfirmed ? '正在核对。' : '正在发送。'
     emitPending(target)
     options.metrics?.mark('first_send_clicked')
+    const { lease, unconfirmed } = { lease: target.lease, unconfirmed: pending.unconfirmed }
+    const { unsent } = options
     let outcome: FirstRunDispatchOutcome
     try {
       await options.whenChatReady()
@@ -686,6 +735,9 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         clientRequestId: pending.clientRequestId,
         conversationId: pending.conversationId,
         isCurrent: () => isCurrent(target) && target.pending === pending,
+        ...(unsent && !unconfirmed ? {
+          held: { release: () => unsent.drop(lease, pending.id), restore: () => unsent.keep(lease, pending.id, pending.draft) },
+        } : {}),
       })
     } catch (error) {
       options.log?.('error', 'first_run.dispatch_failed', '等待安装的消息未能发出', { error })
@@ -950,8 +1002,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         if (target.pending && target.pending.phase !== 'withdrawn' && target.pending.phase !== 'dispatched') {
           return fail('PENDING_SEND_SLOT_OCCUPIED', '已有一条消息等待发送，可以修改或撤回。')
         }
+        // 退回输入框的上一条，界面早就填好了，留的那份不能下次再出来。
+        dropHeld(target, target.pending)
+        const id = `pending-${randomUUID()}`
         target.pending = {
-          id: `pending-${randomUUID()}`,
+          id,
+          heldIds: [id],
           phase: 'queued-for-install',
           draft: {
             providerId: provider.id,
@@ -1056,6 +1112,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
           message: isUnconfirmed(pending) ? `内容已退回输入框。${maybeSentMessage}` : '已撤回，内容已退回输入框。',
         }
         target.pending = null
+        dropHeld(target, pending)
         const snapshot = describePending(withdrawn)
         emit({
           type: 'pending-send-changed',
@@ -1157,7 +1214,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     pendingMessage() {
       const pending = session?.pending
       if (!pending || pending.phase === 'dispatched' || pending.phase === 'withdrawn') return null
-      return pending.unconfirmed || pending.phase === 'auto-dispatching' ? 'maybe-sent' : 'unsent'
+      if (pending.unconfirmed || pending.phase === 'auto-dispatching') return 'maybe-sent'
+      return session && options.unsent?.isKept(session.lease, pending.id) ? null : 'unsent'
     },
     dispose() {
       disposed = true

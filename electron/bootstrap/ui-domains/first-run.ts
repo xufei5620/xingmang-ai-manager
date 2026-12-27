@@ -6,9 +6,11 @@ import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunToolReadi
 import { createFirstRunService, type FirstRunSharedInstalls } from '../../first-run/first-run-service'
 import { createCliInstaller, createHarnessInstaller, type FirstRunInstaller } from '../../first-run/installers'
 import { createFirstRunMetrics } from '../../first-run/metrics'
+import { createFirstRunUnsentStore } from '../../first-run/unsent-store'
 import { createUpgradeNotice } from '../../first-run/upgrade-notice'
 import type { ToolInstallBoard } from '../../tool-install-board'
 import type { AgentToolId } from '../../ui-bridge/core/agents-contract'
+import type { ChatDraft } from '../../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { NativeChatService } from '../../native-chat/service'
 import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
@@ -105,6 +107,8 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     onWriteFailure: (error) => runtimeLog.exception('main', 'first_run.upgrade_notice_failed', error),
   })
 
+  const unsent = createFirstRunUnsentStore(environment.userDataDirectory)
+
   const host = createFirstRunService({
     // 换账号期间的停和续由服务自己管（quiesce、transitionSettled），这里要的是当前登录本身。
     getLease: () => environment.readAccountLease(),
@@ -125,6 +129,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
       whenToolReady: ports.whenToolReady,
     }),
     upgradeNotice,
+    unsent,
     artifacts: createFirstRunArtifacts({
       async openPath(filePath) {
         await environment.externalShell.openPath(filePath).catch(() => { throw new Error('系统没有打开这个文件') })
@@ -156,7 +161,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
       return message ? [{ label: '待发送消息', count: 1, mayCost: false, message }] : []
     },
     async prepareToQuit() {
-      await Promise.all([upgradeNotice.whenSaved(), closeToolInstalls(installs)])
+      await Promise.all([upgradeNotice.whenSaved(), unsent.flush(), closeToolInstalls(installs)])
     },
     quitAborted: () => installs.reopen(),
     dispose() {
@@ -173,10 +178,21 @@ function unwrap<T>(result: UiResult<T>): T {
 }
 
 type FirstRunNativeChat = Pick<NativeChatService,
-  'listProviders' | 'getProviderHistory' | 'setDefaultProvider' | 'createConversation' | 'submitTurn'>
+  'listProviders' | 'getProviderHistory' | 'setDefaultProvider' | 'createConversation' | 'submitTurn' | 'listDrafts' | 'saveDraft'>
 
 /** 对话服务这边只有当前登录一份，不收登录代次：读完、存完之后还是不是同一个人，由引导服务自己核对。 */
 export function createFirstRunChatPorts(chat: FirstRunNativeChat, whenReady: () => Promise<void>): FirstRunPorts['chat'] {
+  /** 存不进去的不挡发送：那只是强行关掉时少一句提醒。 */
+  async function changeDraft(conversationId: string, change: (draft: ChatDraft | undefined) => Omit<ChatDraft, 'conversationId'> | null): Promise<void> {
+    try {
+      const { owner, drafts } = unwrap(await chat.listDrafts())
+      const next = change(drafts.find((draft) => draft.conversationId === conversationId))
+      if (next) await chat.saveDraft({ owner, conversationId, ...next })
+    } catch {
+      return
+    }
+  }
+
   return {
     async listProviders() {
       return unwrap(await chat.listProviders()).providers
@@ -190,6 +206,12 @@ export function createFirstRunChatPorts(chat: FirstRunNativeChat, whenReady: () 
     },
     createConversation: (input) => chat.createConversation(input),
     submitTurn: (input, origin) => chat.submitTurn(input, origin),
+    async noteSending(conversationId, unconfirmedText) {
+      await changeDraft(conversationId, (draft) => ({ text: draft?.text ?? '', extras: draft?.extras, unconfirmedText }))
+    },
+    async forgetSending(conversationId, sentText) {
+      await changeDraft(conversationId, (draft) => draft?.unconfirmedText === sentText ? { text: draft.text, extras: draft.extras } : null)
+    },
   }
 }
 
