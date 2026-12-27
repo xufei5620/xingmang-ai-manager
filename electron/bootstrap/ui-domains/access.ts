@@ -53,13 +53,24 @@ const scopeLabels: ReadonlyArray<readonly [RegExp, string]> = [
 /** 账号自己那个分组，站点写的说明就是这几个字，看不出是什么。 */
 const ownGroupDescription = /^(?:user group|用户分组)$/i
 
-/** 站点那边有中文说明就用它的，没有才按认得的名字写。两个写出来一样时带上原名，不然分不清选的是哪个。 */
+/** 除了这一家的名字什么都没多说的说明。 */
+const bareDescription = /^(?:default(?: group)?|auto|claude|gpt|codex|grok|gemini)$/i
+/** 专做图片、视频这些的，不能写成那一家的全部模型。 */
+const specialPurpose = /image|video|audio|speech|embed/i
+
+function describeKnownScope(name: string): string | undefined {
+  const matches = scopeLabels.filter(([pattern]) => pattern.test(name))
+  return matches.length === 1 && !specialPurpose.test(name) ? matches[0][1] : undefined
+}
+
+/** 站点那边有中文说明就用它的，没有才按认得的名字写；说明里还写了别的、名字说不准是哪一家的，照原样。两个写出来一样时带上原名，不然分不清选的是哪个。 */
 export function describeModelScopes(groups: ReadonlyArray<{ name: string; description: string }>): UiAccessModelScope[] {
   const labels = groups.map(({ name, description }) => {
     const own = ownGroupDescription.test(description.trim())
     const written = own ? '' : description.trim()
     const chinese = [written, name].find((text) => /\p{Script=Han}/u.test(text))
-    return chinese ?? scopeLabels.find(([pattern]) => pattern.test(name))?.[1] ?? (own ? '默认模型' : written || name)
+    const bare = !written || written === name || bareDescription.test(written)
+    return chinese ?? (bare ? describeKnownScope(name) : undefined) ?? (own ? '默认模型' : written || name)
   })
   return groups.map(({ name }, index) => {
     const label = labels[index]
