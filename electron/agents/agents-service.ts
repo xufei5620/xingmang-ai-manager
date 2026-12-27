@@ -146,7 +146,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const tasks = new Map<AgentToolId, AgentToolProgress | AgentToolFailure>()
   const aborts = new Map<AgentToolId, AbortController>()
   const sharedRuns = new Map<AgentToolId, ToolInstallRun>()
-  const installingAtHome = new Set<AgentToolId>()
+  /** 首页在装的，和刚装完、这一页还没看清楚装没装上的。 */
+  const installingAtHome = new Map<AgentToolId, AgentToolProgress>()
   const opening = new Set<AgentToolId>()
   const changing = new Set<string>()
   let elevatedInstallAccepted = false
@@ -166,14 +167,19 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   /** 首页正在装的这一页也照样显示，两边说的是同一次安装。 */
   function operations(): AgentOperations {
-    const shown = new Map(tasks)
+    const shown = new Map([...tasks, ...installingAtHome])
     for (const id of AGENT_TOOL_IDS) {
-      const entry = deps.installs?.current(id)
-      if (entry?.page !== 'home') continue
-      const { kind, step, percent, cancellable } = entry
-      shown.set(id, { kind, task: 'install', step, percent, cancellable })
+      const progress = homeProgress(id)
+      if (progress) shown.set(id, progress)
     }
     return shown
+  }
+
+  function homeProgress(id: AgentToolId): AgentToolProgress | null {
+    const entry = deps.installs?.current(id)
+    if (entry?.page !== 'home') return null
+    const { kind, step, percent, cancellable } = entry
+    return { kind, task: 'install', step, percent, cancellable }
   }
 
   function snapshot(): AgentsSnapshot {
@@ -269,7 +275,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   function isBusy(id: AgentToolId): boolean {
     const task = tasks.get(id)
-    return (task !== undefined && task.kind !== 'failed') || deps.installs?.current(id)?.page === 'home'
+    return (task !== undefined && task.kind !== 'failed') || homeProgress(id) !== null || installingAtHome.has(id)
   }
 
   function updateTask(id: AgentToolId, change: Partial<AgentToolProgress>): void {
@@ -305,9 +311,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
     publishChange()
     void (async () => {
+      let done = false
       try {
         await work()
-        tasks.delete(id)
+        done = true
       } catch (error) {
         if (isInstallCancelledError(error) || aborts.get(id)?.signal.aborted) tasks.delete(id)
         else if (task === 'uninstall') {
@@ -320,8 +327,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         sharedRuns.get(id)?.finish()
         sharedRuns.delete(id)
       }
-      await refresh(partsFor(id))
-      publishChange()
+      // 做完的先看清楚再换，免得装好的闪一下「安装」；停下来的、没做成的马上说。
+      if (done) updateTask(id, { cancellable: false })
+      else publishChange()
+      try {
+        await refresh(partsFor(id))
+      } finally {
+        if (done) tasks.delete(id)
+        publishChange()
+      }
     })()
   }
 
@@ -641,11 +655,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   const unsubscribeInstalls = deps.installs?.subscribe((id) => {
-    if (deps.installs?.current(id)?.page === 'home') installingAtHome.add(id)
+    // 这一页自己装的，begin 和 updateTask 会说。
+    if (sharedRuns.has(id) || deps.installs?.current(id)?.page === 'agents') return
+    const progress = homeProgress(id)
+    if (progress) installingAtHome.set(id, progress)
     else if (installingAtHome.has(id)) {
       // 首页那次有结果了，先看清楚装没装上再换掉，免得装好的又闪一下「安装」。
       void refresh(partsFor(id)).then(() => {
-        if (deps.installs?.current(id)?.page !== 'home') installingAtHome.delete(id)
+        if (!homeProgress(id)) installingAtHome.delete(id)
         publishChange()
       })
       return
