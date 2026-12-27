@@ -13,6 +13,7 @@ import { relaySiteEndpointChoices, type RelayEndpointId } from './relay-sites'
 import { classifyResolvedAddress, parseIpAddress, resolvedAddressCategories, type LegitimateAddresses } from './route-failure-classifier'
 import type { RouteStatus } from './route-status-file'
 import { toolRouteLegitimateAddresses } from './tool-route-controller'
+import { uiPageNames } from './ui-page-names'
 
 /** 拿来对照的两家：首页那句提示叫客户改成的也是这两个（route-label.ts 的 hijack）。 */
 export const publicDnsServers: readonly string[] = Object.freeze(['223.5.5.5', '119.29.29.29'])
@@ -77,18 +78,18 @@ const dnsSettingsAdvice = '将电脑的 DNS 改为 223.5.5.5 和 119.29.29.29'
 export const dnsCheckSummaries = {
   ok: '电脑的 DNS 解析星芒地址正确',
   proxy: '域名解析已交由代理软件处理，此项无需处理',
-  unknown: '本次未能确认 DNS 是否正确，请稍后点击「重新检查」',
+  get unknown() { return `本次未能确认 DNS 是否正确，请稍后${uiPageNames().checkItems.recheck}` },
   wrong: `本机使用的 DNS 将星芒地址解析错误，AI 工具将无法连接。请${dnsSettingsAdvice}，或更换网络（如手机热点）后重试。`,
   missing: `本机使用的 DNS 无法解析星芒地址，AI 工具将无法连接。请${dnsSettingsAdvice}，或更换网络（如手机热点）后重试。`,
 } as const
 
-/** 改 DNS 的入口每个系统都不一样；Windows、Mac 配着「打开网络设置」那颗按钮说。 */
+/** 改 DNS 的入口每个系统都不一样；经典界面在 Windows、Mac 上配着「打开网络设置」那颗按钮说。 */
 export function dnsSettingsGuidance(platform: NodeJS.Platform): string {
   if (platform === 'win32') {
-    return '修改方法：点击「打开网络设置」，选择正在使用的 WLAN 或以太网，找到「DNS 服务器分配」（Windows 10 位于「IP 设置」中），点击「编辑」，选择「手动」，开启 IPv4，首选 DNS 填写 223.5.5.5，备用 DNS 填写 119.29.29.29，然后保存。'
+    return `修改方法：${uiPageNames().checkItems.systemNetwork}，选择正在使用的 WLAN 或以太网，找到「DNS 服务器分配」（Windows 10 位于「IP 设置」中），点击「编辑」，选择「手动」，开启 IPv4，首选 DNS 填写 223.5.5.5，备用 DNS 填写 119.29.29.29，然后保存。`
   }
   if (platform === 'darwin') {
-    return '修改方法：点击「打开网络设置」，选择正在使用的 Wi-Fi 或以太网，点击「详细信息」中的「DNS」，使用左下角的「+」添加 223.5.5.5 和 119.29.29.29，然后点击「好」。'
+    return `修改方法：${uiPageNames().checkItems.systemNetwork}，选择正在使用的 Wi-Fi 或以太网，点击「详细信息」中的「DNS」，使用左下角的「+」添加 223.5.5.5 和 119.29.29.29，然后点击「好」。`
   }
   return '修改方法：打开系统设置中的「网络」，在正在使用的连接中将 DNS 改为 223.5.5.5 和 119.29.29.29。'
 }
@@ -138,11 +139,11 @@ export function dnsCheckOutcome(input: {
       return { state: 'pass', summary: `${lead}，星芒将自动使用${goodName}，不影响使用。如需彻底解决，请${dnsSettingsAdvice}。`, details }
     }
     if (route.line !== badLine) {
-      return { state: 'pass', summary: `${lead}。您选择了「只用${goodName}」，不影响使用。`, details }
+      return { state: 'pass', summary: `${lead}。您选择了${uiPageNames().checkItems.fixedLine(goodName)}，不影响使用。`, details }
     }
     return {
       state: 'warn',
-      summary: `${lead}。您选择了「只用${badName}」，AI 工具将无法连接：请点击「前往处理」改为「自动」，或${dnsSettingsAdvice}。${dnsSettingsGuidance(platform)}`,
+      summary: `${lead}。您选择了${uiPageNames().checkItems.fixedLine(badName)}，AI 工具将无法连接：${uiPageNames().checkItems.automaticLine}，或${dnsSettingsAdvice}。${dnsSettingsGuidance(platform)}`,
       details: { ...details, ...dnsSettingsFix(platform), reroute: 'auto' },
     }
   }

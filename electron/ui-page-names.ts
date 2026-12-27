@@ -41,6 +41,22 @@ export interface UiPageNames {
   readonly changeFolder: string
   /** 工具没打开成，再打开一次。1.0 里 Codex、Claude Code 是前一颗按钮，别的工具是后一颗。 */
   readonly openAgain: string
+  /** 同上，Codex 桌面端那一颗。 */
+  readonly openCodexDesktopAgain: string
+  /** Codex 桌面端这一版打不开，先用命令行版。 */
+  readonly useCodexCli: string
+  /** 工具不是星芒装的，卸掉以后回来装的那颗按钮。 */
+  readonly installButton: string
+  /** 星芒装不了，要客户自己去下。 */
+  readonly officialDownload: string
+  /** 新版本自动装不上，要自己装一次。 */
+  readonly updateByHand: string
+  /** 说不清是哪一类毛病时的下一步。 */
+  readonly retryOrReport: string
+  /** 把工具换回官方账号，前面接“请关闭 X 后再次”。 */
+  readonly switchToOfficial: string
+  /** 客户自己改过的设置跟当前账号冲突，星芒没动。 */
+  readonly ownSettingsConflict: string
   readonly joinPromo: string
   readonly viewPromo: string
   /** 密钥有额度上限、停用、到期时的下一步。1.0 能启用密钥，改不了上限。 */
@@ -54,6 +70,17 @@ export interface UiPageNames {
     readonly replaceExpired: Readonly<Record<ActiveProviderId, string>>
     readonly resetUnreadableLimit: string
     readonly resetBeforeRevoke: string
+  }
+  /** 查电脑的那一页上，每一项自己的下一步。经典界面每一行有按钮，1.0 只写字。 */
+  readonly checkItems: {
+    readonly recheck: string
+    readonly report: string
+    readonly updateNode: string
+    readonly systemNetwork: string
+    readonly systemProxy: string
+    /** 线路固定在哪一条，`line` 是“线路1”“线路2”。 */
+    fixedLine(line: string): string
+    readonly automaticLine: string
   }
   /** 工具的配置读不懂时怎么重新来过。`rebuildable`：换账号来源时星芒会不会先备份再重建它。 */
   resetConfig(tool: string, rebuildable: boolean): string
@@ -95,6 +122,14 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     resume: '如需继续对话，请返回星芒点击「继续对话」',
     changeFolder: '请返回星芒重新选择文件夹',
     openAgain: '点击「打开」',
+    openCodexDesktopAgain: '点击「重试」',
+    useCodexCli: '请点击「改用 Codex CLI」',
+    installButton: '「使用星芒安装」',
+    officialDownload: '请点击「前往官网下载」',
+    updateByHand: '请点击「打开下载页」下载新版本安装包，安装后打开即可',
+    retryOrReport: '请点击「重试」；如仍失败，请在「反馈与客服」中将报告发送给客服',
+    switchToOfficial: '点击「切回官方账号」',
+    ownSettingsConflict: '请点「打开配置文件夹」核对后重新检测，或联系客服',
     joinPromo: '请返回星芒首页，点击「前往充值」参与',
     viewPromo: '请返回星芒首页查看',
     keys: {
@@ -106,6 +141,15 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
       replaceExpired: { claude: classicReplaceExpired, codex: classicReplaceExpired, grok: classicReplaceExpired },
       resetUnreadableLimit: '请前往「个人中心 › 密钥管理」确认其额度，再点击「重新写入密钥」完成更换',
       resetBeforeRevoke: '请前往「个人中心 › 密钥管理」确认各工具的额度，点击「重新写入密钥」后再返回撤销',
+    },
+    checkItems: {
+      recheck: '点击「重新检查」',
+      report: '请在「反馈与客服」页导出报告并发送给客服',
+      updateNode: '请点击「前往处理」更新至新版本',
+      systemNetwork: '点击「打开网络设置」',
+      systemProxy: '点击「打开系统代理设置」',
+      fixedLine: (line) => `「只用${line}」`,
+      automaticLine: '请点击「前往处理」改为「自动」',
     },
     resetConfig: (tool) => `请在首页 ${tool} 卡片的「…」中点击「配置…」，选择「当前账号」，展开最下方的「高级」并点击「重置为初始状态」：将先备份原文件（可在「设置 › 备份迁移」中找回），再重新生成。`,
     connectionStep: (_remedy, classic) => classic,
@@ -131,6 +175,14 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     resume: '如需继续使用，请返回星芒重新打开',
     changeFolder: '请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」',
     openAgain: '点击「在终端中打开」或「开始使用」',
+    openCodexDesktopAgain: '点击「开始使用」',
+    useCodexCli: '可先在「AI 智能体」中使用 Codex CLI',
+    installButton: '「安装」',
+    officialDownload: '请从该软件的官网下载',
+    updateByHand: '请联系客服获取新版本安装包',
+    retryOrReport: '请重试；如仍失败，请在「帮助与客服」中联系客服',
+    switchToOfficial: '将「账号来源」选为「官方账号」',
+    ownSettingsConflict: '请联系客服',
     joinPromo: '请返回星芒查看',
     viewPromo: '请返回星芒查看',
     keys: {
@@ -141,12 +193,22 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
       // 换账号来源没成才说这句：那时已经退回原来的来源，再打开工具也不会问要不要换。
       confirmReplacement: '请联系客服',
       replaceExpired: {
-        claude: '请在「AI 智能体」中点击 Claude Code 的「管理」，再点击「在终端中打开」，确认更换新密钥',
-        codex: '请在「AI 智能体」中点击 Codex 的「管理」，再点击「在终端中打开」（仅安装桌面端时，点击 Codex 桌面端的「开始使用」），确认更换新密钥',
+        claude: '请在「AI 智能体」中点击 Claude Code 的「…」（管理），再点击「在终端中打开」，确认更换新密钥',
+        codex: '请在「AI 智能体」中点击 Codex 的「…」（管理），再点击「在终端中打开」（仅安装桌面端时，点击 Codex 桌面端的「开始使用」），确认更换新密钥',
         grok: '请在「AI 智能体」中点击 Grok 的「开始使用」，确认更换新密钥',
       },
       resetUnreadableLimit: '请联系客服',
       resetBeforeRevoke: '请联系客服',
+    },
+    checkItems: {
+      recheck: '点击「重新检测」',
+      report: '请在「帮助与客服」中联系客服',
+      // 装着旧版时那一页的 Node.js 一项算正常，没有“修复”可点。
+      updateNode: '请联系客服更新 Node.js',
+      systemNetwork: '打开系统的网络设置',
+      systemProxy: '在系统设置中',
+      fixedLine: (line) => `「${line.replace(/(\d)$/, ' $1')}」`,
+      automaticLine: '请在「设置 › 网络设置」中将「线路」改为「自动」',
     },
     // 1.0 没有“重置为初始状态”。选回星芒账号时，读不了的配置会先备份再重建（ipc/handlers/config.ts 的
     // writeAccountConfig）；它认不出来的那几种照样写不进去，只能还原以前的备份。

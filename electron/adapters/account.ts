@@ -1831,7 +1831,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
               return accountErr('INVALID_CREDENTIALS', parsed.useResetTemporaryCredential
                 ? '临时密码已不能使用，新密码可能已经生效。请用新密码重新登录，或重新获取重置邮件。'
                 : '当前密码不正确。')
-            case 'no-password': return accountErr('INVALID_INPUT', '该账号尚未设置密码，请通过「忘记当前密码」设置。')
+            case 'no-password': return accountErr('INVALID_INPUT', '该账号尚未设置密码，请通过「忘记密码？」设置。')
             case 'needs-other-proof': return accountErr('UNSUPPORTED', parsed.useResetTemporaryCredential
               ? '该账号需要完成安全验证，请先复制临时密码，再前往官网用它作为原密码修改。'
               : '该账号需要完成安全验证，请前往官网修改密码。')

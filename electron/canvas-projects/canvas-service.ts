@@ -575,7 +575,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       const pixels = options.codec.decode(picture.bytes)
       if (!pixels) throw new CanvasFailure('PICTURE_UNSUPPORTED', '这张图片的格式暂时不能抠图，请换成 PNG 或 JPG。')
       const cut = await removePlainBackground(pixels)
-      if (!cut) throw new CanvasFailure('PICTURE_UNSUPPORTED', '本机抠图只适合纯色背景，这张的背景比较复杂。可以用「换背景」。')
+      if (!cut) throw new CanvasFailure('PICTURE_UNSUPPORTED', '本机抠图只适合纯色背景，这张的背景比较复杂。可以用「更换背景」。')
       return encodePng(cut)
     })),
     upscalePicture: ({ assetId, factor }) => write('upscale', async (account) => {
