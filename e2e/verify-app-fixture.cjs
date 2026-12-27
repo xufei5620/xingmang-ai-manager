@@ -171,6 +171,23 @@ function buildChatAnswer(route, text) {
   ]
 }
 
+// What the released tools are downloaded from. Only a run that installs them for
+// real asks for this (config.toolDownloads); the account sites stay faked.
+const toolDownloadHosts = Object.freeze(['registry.npmjs.org', 'registry.npmmirror.com', 'cdn.npmmirror.com', 'nodejs.org', 'downloads.claude.ai'])
+
+function isToolDownload(raw) {
+  const url = new URL(raw)
+  return url.protocol === 'https:' && toolDownloadHosts.includes(url.hostname)
+}
+
+// A plain 256x256 PNG. config.imageAnswer asks for it; without that an image request stays withheld.
+const generatedImage = 'iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAACAElEQVR42u3TQQ0AAAjEsJOIMCQihjcaaFIFS5bqgbciAQYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABMIAKGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAYAA4ABwABgADAAGAAMAAbAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAGUAEDgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAAGAAMAAYAAwABgADgAHAABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwABgADAAGAAOAAcAAYAAwAFwLIe4ZydfdN8kAAAAASUVORK5CYII='
+
+function buildImageAnswer(route) {
+  if (route !== '/v1/images/generations' && route !== '/v1/images/edits') return null
+  return { status: 200, payload: { created: 1_763_000_000, data: [{ b64_json: generatedImage }] } }
+}
+
 function boot(config) {
   const electron = require('electron')
   const { app, net, safeStorage, session, shell } = electron
@@ -223,7 +240,27 @@ function boot(config) {
     const method = String(init.method || (typeof input === 'object' && input.method) || 'GET').toUpperCase()
     const record = { origin: url.origin, route: url.pathname, method, outcome: 'refused' }
     calls.push(record)
+    if (config.offline) throw new Error('net::ERR_INTERNET_DISCONNECTED')
+    if (config.toolDownloads && isToolDownload(raw)) {
+      record.outcome = 'downloaded'
+      return downloadFetch(input, init)
+    }
     if (!siteOf(url.origin)) throw new Error(refused)
+    const image = config.imageAnswer && method === 'POST' ? buildImageAnswer(url.pathname) : null
+    if (image) {
+      record.outcome = 'served'
+      await new Promise((resolve) => setTimeout(resolve, config.imageDelayMs ?? 500))
+      const response = Response.json(image.payload, { status: image.status })
+      Object.defineProperty(response, 'url', { value: raw })
+      return response
+    }
+    if (config.chatError && method === 'POST' && generationRoute.test(url.pathname)) {
+      record.outcome = 'served'
+      const { status, message } = config.chatError
+      const response = Response.json({ error: { message, type: 'new_api_error' } }, { status })
+      Object.defineProperty(response, 'url', { value: raw })
+      return response
+    }
     const chat = config.chatAnswer && method === 'POST' ? buildChatAnswer(url.pathname, config.chatAnswer) : null
     if (chat) {
       record.outcome = 'served'
@@ -255,6 +292,39 @@ function boot(config) {
     return response
   }
 
+  // net.fetch goes through the default session, whose fetch is replaced below,
+  // so the real one is kept here for the downloads that are let through.
+  let sessionFetch = null
+  const cutOff = new Set()
+  async function downloadFetch(input, init) {
+    const response = await sessionFetch(input, init)
+    if (!response.body) return response
+    const reader = response.body.getReader()
+    let cut
+    const body = new ReadableStream({
+      start(controller) {
+        cut = () => {
+          controller.error(new Error('net::ERR_INTERNET_DISCONNECTED'))
+          reader.cancel().catch(() => undefined)
+        }
+        cutOff.add(cut)
+      },
+      async pull(controller) {
+        const { done, value } = await reader.read()
+        if (!cutOff.has(cut)) return
+        if (!done) return controller.enqueue(value)
+        cutOff.delete(cut)
+        controller.close()
+      },
+      cancel(reason) {
+        cutOff.delete(cut)
+        return reader.cancel(reason)
+      },
+    })
+    const answer = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+    Object.defineProperty(answer, 'url', { value: response.url })
+    return answer
+  }
   net.fetch = fixtureFetch
   globalThis.fetch = fixtureFetch
 
@@ -263,8 +333,13 @@ function boot(config) {
   // way Electron hands it over.
   const { EventEmitter } = require('node:events')
   const { PassThrough } = require('node:stream')
+  const realRequest = net.request.bind(net)
   net.request = (options) => {
     const target = typeof options === 'string' ? options : options.url
+    if (config.toolDownloads && !config.offline && isToolDownload(target)) {
+      calls.push({ origin: new URL(target).origin, route: new URL(target).pathname, method: 'GET', outcome: 'downloaded' })
+      return realRequest(options)
+    }
     if (!siteOf(new URL(target).origin)) {
       calls.push({ origin: new URL(target).origin, route: new URL(target).pathname, method: 'GET', outcome: 'refused' })
       throw new Error(refused)
@@ -319,10 +394,15 @@ function boot(config) {
   if (config.saveFile) electron.dialog.showSaveDialog = async () => ({ canceled: false, filePath: config.saveFile })
 
   function guardSession(target) {
+    if (target === session.defaultSession) sessionFetch ??= target.fetch.bind(target)
+    // npm runs outside this process, so it is cut off through the proxy the
+    // application hands it: the system proxy, as the application reads it.
+    if (config.downloadProxy) target.resolveProxy = async (url) => isToolDownload(url) ? `PROXY ${config.downloadProxy}` : 'DIRECT'
     // Some writes (managed key sync) use Session.fetch, which does not go through
     // net.request. Account sites get the fixture, everything else is refused.
     target.fetch = (input, init) => fixtureFetch(input, init)
     target.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
+      if (config.toolDownloads && !config.offline && isToolDownload(details.url)) return callback({})
       calls.push({ origin: new URL(details.url).origin, route: new URL(details.url).pathname, method: details.method, outcome: 'refused' })
       callback({ cancel: true })
     })
@@ -331,6 +411,14 @@ function boot(config) {
   app.whenReady().then(() => guardSession(session.defaultSession))
 
   globalThis.__verifyApp = {
+    // Switches a run flips while the app is open: offline, chooseFile, imageDelayMs.
+    set: (changes) => {
+      Object.assign(config, changes)
+      if (!config.offline) return
+      const downloads = [...cutOff]
+      cutOff.clear()
+      for (const cut of downloads) cut()
+    },
     calls: () => calls.map((call) => ({ ...call })),
     openedExternally: () => [...openedExternally],
     keyGroups: () => ({ xm: state.keys.xm.map((key) => key.group), api: state.keys.api.length }),
@@ -358,4 +446,4 @@ if (process.versions.electron && process.type === 'browser') {
   boot(JSON.parse(raw))
 }
 
-module.exports = { accountOrigins, answerAccountRequest, buildChatAnswer, createFixtureState, loginAccount, loginPassword, quotaPerUnit, siteOf }
+module.exports = { accountOrigins, answerAccountRequest, buildChatAnswer, buildImageAnswer, isToolDownload, createFixtureState, loginAccount, loginPassword, quotaPerUnit, siteOf }

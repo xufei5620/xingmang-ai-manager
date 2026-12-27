@@ -15,19 +15,15 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { _electron as electron } from '@playwright/test'
 import { fixtureReadyTimeoutMs } from './fixture-readiness.mjs'
+import { greeting, openApplication, prepareSandbox, signIn, waitVisible } from './installed-app-session.mjs'
 import { createSmokeRuntime } from './smoke-runtime.mjs'
 
 const require = createRequire(import.meta.url)
 const { extractFile } = require('@electron/asar')
 const { buildWalkReport, findUnmetSteps, parseExpectedUi, parseOptions, parseRequiredSteps } = require('../scripts/installed-app-support.cjs')
-const { loginAccount, loginPassword } = require('./verify-app-fixture.cjs')
 
-const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const options = parseOptions(process.argv.slice(2), ['--resources', '--expected-ui', '--require', '--tools', '--out'])
 if (!options['--resources']) throw new Error('用法：--resources <装好的 resources 目录> --expected-ui <classic|1.0> [--require 步骤,步骤] [--tools 目录] [--out 目录]')
 const appRoot = path.join(path.resolve(options['--resources']), 'app.asar')
@@ -36,15 +32,13 @@ const required = parseRequiredSteps(options['--require'])
 const out = path.resolve(options['--out'] ?? 'output/installed-app-walk')
 const packageJson = JSON.parse(extractFile(appRoot, 'package.json').toString('utf8'))
 const tools = options['--tools'] ? path.resolve(options['--tools']) : null
-const greeting = '想做什么，交给星芒'
 const chatQuestion = '用一句话介绍你自己'
 const chatAnswer = '你好，我可以帮你**写代码、改文件、整理资料**。想从哪一件开始？'
 const visibleAnswer = '写代码、改文件、整理资料'
 
-const { stepBudgetMs, progress, withDeadline, trackProcessIds, releaseProcessIds, run } = createSmokeRuntime({
-  name: 'installed-app-walk',
-  totalBudgetMs: 480_000,
-})
+const runtime = createSmokeRuntime({ name: 'installed-app-walk', totalBudgetMs: 480_000 })
+const { stepBudgetMs, progress, withDeadline, run } = runtime
+const launch = { appRoot, tools, fixture: { chatAnswer } }
 const results = []
 
 class NotWiredError extends Error {}
@@ -59,79 +53,8 @@ async function step(name, body) {
   }
 }
 
-async function prepareSandbox() {
-  // The vault compares real paths, and macOS hands out /var/… for /private/var/….
-  const sandbox = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-installed-walk-')))
-  const userHome = path.join(sandbox, 'home')
-  const userData = path.join(sandbox, 'user-data')
-  const workspace = path.join(userHome, 'projects')
-  await fs.mkdir(workspace, { recursive: true })
-  await fs.mkdir(userData)
-  await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({
-    version: 2, workspace, theme: 'light', closeBehavior: 'tray', checkUpdatesOnStartup: false,
-    runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true,
-  }))
-  return { sandbox, userHome, userData, workspace }
-}
-
-function launchEnvironment({ sandbox, userHome, userData, workspace }) {
-  const env = {
-    ...process.env,
-    HOME: userHome,
-    USERPROFILE: userHome,
-    APPDATA: path.join(sandbox, 'appdata'),
-    LOCALAPPDATA: path.join(sandbox, 'local-appdata'),
-    XINGMANG_CODEX_HOME_OVERRIDE: path.join(userHome, '.codex'),
-    XINGMANG_DISABLE_SINGLE_INSTANCE: '1',
-    XINGMANG_VERIFY_APP_CONFIG: JSON.stringify({
-      userHome, userData, projectRoot: appRoot, balance: 25, chatAnswer, chooseFolder: workspace,
-      entry: path.join(appRoot, 'dist-electron', 'platform', 'entry.js'),
-      catalog: path.join(appRoot, 'dist-electron', 'catalog.js'),
-    }),
-  }
-  if (tools) {
-    // Windows spells it Path; adding a second PATH would leave both in the block.
-    const name = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH'
-    env[name] = [process.platform === 'win32' ? tools : path.join(tools, 'bin'), env[name]].filter(Boolean).join(path.delimiter)
-  }
-  // Which shell opens has to come from the installed package, not from a
-  // variable left over from the build.
-  for (const key of ['XINGMANG_UI', 'XINGMANG_RENDERER', 'VITE_DEV_SERVER_URL', 'XINGMANG_PANELS_DEV_SERVER_URL', 'NODE_OPTIONS', 'ELECTRON_RUN_AS_NODE']) delete env[key]
-  for (const key of Object.keys(env)) if (/^(ANTHROPIC|CLAUDE|OPENAI)/.test(key)) delete env[key]
-  return env
-}
-
-async function openApplication(profile) {
-  const args = [path.join(projectRoot, 'e2e', 'verify-app-fixture.cjs'), `--user-data-dir=${profile.userData}`]
-  if (process.platform === 'linux' && process.getuid?.() === 0) args.push('--no-sandbox')
-  const application = await withDeadline('launch', stepBudgetMs, () => electron.launch({
-    cwd: projectRoot, args, env: launchEnvironment(profile), timeout: stepBudgetMs,
-  }))
-  const pid = application.process().pid
-  trackProcessIds([pid])
-  const page = await withDeadline('first window', stepBudgetMs, () => application.firstWindow({ timeout: stepBudgetMs }))
-  const errors = []
-  page.on('pageerror', (error) => errors.push(error.message))
-  return {
-    page,
-    errors,
-    // app.quit runs the application's own shutdown, which is what writes the
-    // session a reopen depends on; app.exit would skip it.
-    async close() {
-      const exited = new Promise((resolve) => application.process().once('exit', resolve))
-      await application.evaluate(({ app }) => { setImmediate(() => app.quit()) }).catch(() => undefined)
-      await withDeadline('quit', 45_000, () => exited).catch(() => undefined)
-      releaseProcessIds([pid])
-    },
-  }
-}
-
 async function capture(page, name) {
   await withDeadline(`screenshot ${name}`, stepBudgetMs, () => page.screenshot({ path: path.join(out, `${name}.png`), animations: 'disabled' }))
-}
-
-async function waitVisible(locator, timeout = 15_000) {
-  return locator.first().waitFor({ state: 'visible', timeout }).then(() => true, () => false)
 }
 
 // 从首页发一句，到看见回答为止。选哪一家写明，免得默认换了这里悄悄改测别家。
@@ -191,15 +114,15 @@ async function main() {
   let session
   try {
     await step('home', async () => {
-      session = await openApplication(profile)
+      session = await openApplication(profile, launch, runtime)
       const { page, errors } = session
       const bridge = expectedUi === '1.0' ? 'xingmangUi' : 'xingmang'
       await page.waitForFunction((name) => typeof window[name] === 'object', bridge, { timeout: fixtureReadyTimeoutMs })
       const other = expectedUi === '1.0' ? 'xingmang' : 'xingmangUi'
       assert.equal(await page.evaluate((name) => typeof window[name], other), 'undefined', '两套界面的接口不该同时在')
       if (expectedUi === '1.0') {
-        const signIn = page.getByRole('region', { name: '账号登录' })
-        assert.ok(await waitVisible(signIn.or(page.getByText(greeting)), fixtureReadyTimeoutMs), '没等到登录页或首页')
+        const signInPage = page.getByRole('region', { name: '账号登录' })
+        assert.ok(await waitVisible(signInPage.or(page.getByText(greeting)), fixtureReadyTimeoutMs), '没等到登录页或首页')
       } else {
         await page.getByTestId('welcome-page').waitFor({ timeout: fixtureReadyTimeoutMs })
       }
@@ -211,19 +134,9 @@ async function main() {
 
     await step('login', async () => {
       const { page } = session
-      const signIn = page.getByRole('region', { name: '账号登录' })
-      if (!await waitVisible(signIn, 5_000)) throw new NotWiredError('没登录时没有登录页')
-      const passwordTab = signIn.getByRole('tab', { name: '密码登录' })
-      if (await passwordTab.isVisible()) await passwordTab.click()
-      await signIn.getByLabel('邮箱或用户名').fill(loginAccount)
-      await signIn.getByLabel('密码', { exact: true }).fill(loginPassword)
-      const agreement = signIn.getByRole('checkbox', { name: /协议/ })
-      if (await agreement.isVisible() && await agreement.getAttribute('aria-checked') !== 'true') await agreement.click()
-      await signIn.getByRole('button', { name: '登录', exact: true }).click()
-      assert.ok(await waitVisible(page.getByText(greeting), 30_000), '登录以后没到首页')
+      if (!await waitVisible(page.getByRole('region', { name: '账号登录' }), 5_000)) throw new NotWiredError('没登录时没有登录页')
+      await signIn(page)
       await capture(page, '2-登录后')
-      // 刚从登录页换过来的一小会儿不收鼠标点击（use-leftover-clicks.ts），像客户那样看清了再点。
-      await page.waitForTimeout(1_000)
       return '假账号登录成功，到了首页'
     })
     const signedIn = results.at(-1).status === 'passed'
@@ -259,7 +172,7 @@ async function main() {
     await step('reopen', async () => {
       if (!signedIn) throw new NotWiredError('登录还没接上')
       await session.close()
-      session = await openApplication(profile)
+      session = await openApplication(profile, launch, runtime)
       assert.ok(await waitVisible(session.page.getByText(greeting), fixtureReadyTimeoutMs), '重开以后没直接到首页')
       assert.equal(await session.page.getByRole('region', { name: '账号登录' }).isVisible(), false, '重开以后又要登录')
       await capture(session.page, '4-重开')
@@ -271,7 +184,7 @@ async function main() {
       // The tray entry writes exactly this file before it relaunches
       // (ui-trial-preference.ts); ui-tray-switch-smoke.mjs covers the click.
       await fs.writeFile(path.join(profile.userData, 'ui-trial-preference.json'), '{"version":1,"ui":"classic"}\n')
-      session = await openApplication(profile)
+      session = await openApplication(profile, launch, runtime)
       await session.page.waitForFunction(() => typeof window.xingmang === 'object', null, { timeout: fixtureReadyTimeoutMs })
       if (signedIn) {
         assert.ok(!await waitVisible(session.page.getByTestId('welcome-page'), 10_000), '退回经典界面以后要重新登录')

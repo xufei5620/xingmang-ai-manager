@@ -9,11 +9,18 @@
 #
 # 不碰线上：真开星芒之前先把正式环境的域名指回本机并逐个核过（scripts/ci-block-production-hosts.cjs），
 # 登录和对话那一遍全用假账号站。不读任何 secret，不挂 environment。
+# 手动点的还会照装机单子点一遍容易出事的（装工具断网和取消、写一半的字、画布、坏图片、提示里的页名），
+# 见 e2e/installed-app-checklist.mjs；装工具要连 npm 官方源，别人的服务器出问题时不该挡合并，所以只在手动点时跑。
 # 检查做了什么、还没接上的步骤怎么算，见 e2e/installed-app-smoke.mjs 和 installed-app-walk.mjs 开头。
 name: test-build
 
 on:
   workflow_dispatch:
+    inputs:
+      upgrade:
+        description: 从 0.2.27、0.2.19 升上来再退回去
+        type: boolean
+        default: true
   push:
     branches: [v1-orca]
 
@@ -115,7 +122,7 @@ jobs:
       # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面，
       # 校验值写死：发出去的旧包哪天被换了要红。
       - name: Download the versions customers have
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.upgrade
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,6 +143,11 @@ jobs:
         timeout-minutes: 25
         shell: bash
         run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require login,storage,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
+      - name: Click through the risky parts of the hand-test list
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        timeout-minutes: 25
+        shell: bash
+        run: node e2e/installed-app-checklist.mjs --resources release/win-unpacked/resources --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/checklist
       # 出包核对只看得见识别库齐不齐、签没签。这里拿刚打的包真加载一次：只初始化，不下模型、不碰麦克风。
       # 上一遍没过也照样跑，一次就能看全。
       - name: Load the speech recognizer inside the packaged app
@@ -146,12 +158,12 @@ jobs:
       # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
       # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
       - name: Upgrade from 0.2.27, go back and upgrade again
-        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.upgrade }}
         timeout-minutes: 20
         shell: bash
         run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.27-Setup.exe" --old-version 0.2.27 --out output/installed-app/from-0.2.27
       - name: Upgrade from 0.2.19, go back and upgrade again
-        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.upgrade }}
         timeout-minutes: 20
         shell: bash
         run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.19-Setup.exe" --old-version 0.2.19 --out output/installed-app/from-0.2.19
@@ -215,7 +227,7 @@ jobs:
       # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面，
       # 校验值写死：发出去的旧包哪天被换了要红。
       - name: Download the versions customers have
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.upgrade
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -236,6 +248,13 @@ jobs:
         timeout-minutes: 25
         shell: bash
         run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --require login,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
+      - name: Click through the risky parts of the hand-test list
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/checklist-disk" "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg"
+          node e2e/installed-app-checklist.mjs --resources "$(ls -d "$RUNNER_TEMP/checklist-disk/"*.app)/Contents/Resources" --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/checklist
       # 出包核对只看得见识别库齐不齐、签没签。这里拿刚打的包真加载一次：只初始化，不下模型、不碰麦克风。
       # 上一遍没过也照样跑，一次就能看全。
       - name: Load the speech recognizer inside the packaged app
@@ -246,12 +265,12 @@ jobs:
       # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
       # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
       - name: Upgrade from 0.2.27, go back and upgrade again
-        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.upgrade }}
         timeout-minutes: 20
         shell: bash
         run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.27-Apple-Silicon-arm64.dmg" --old-version 0.2.27 --out output/installed-app/from-0.2.27
       - name: Upgrade from 0.2.19, go back and upgrade again
-        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.upgrade }}
         timeout-minutes: 20
         shell: bash
         run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.19-Apple-Silicon-arm64.dmg" --old-version 0.2.19 --out output/installed-app/from-0.2.19
