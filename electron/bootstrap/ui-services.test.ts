@@ -188,6 +188,7 @@ function createHostHarness(userDataDirectory: string, activeUi: 'classic' | '1.0
     onAccountBalance,
     onRendererActivity,
     relaunchApp,
+    retrySignIn: async () => false,
     billingAdapterFactory: (adapterOptions) => {
       capturedAdapterOptions = adapterOptions
       return fakeBillingAdapter as never
@@ -301,6 +302,7 @@ describe('ui-services bootstrap host', () => {
       onAccountBalance: vi.fn(),
       onRendererActivity: vi.fn(),
       relaunchApp,
+      retrySignIn: async () => false,
       billingAdapterFactory: () => ({
         service: { subscribe: vi.fn(() => () => {}) } as never,
         onPaymentTerminal: vi.fn(),
@@ -441,6 +443,22 @@ describe('ui-services bootstrap host', () => {
     expect(JSON.stringify(failed)).not.toContain('secret')
     host.dispose()
     expect(await host.windowService!.restartApp()).toMatchObject({ ok: false })
+  })
+
+  it('tries the kept sign-in again on request and as soon as the network is back', async () => {
+    const dir = await makeTempUserDataDir()
+    const retrySignIn = vi.fn(async () => true)
+    const { host } = createHostHarness(dir, '1.0', true, { retrySignIn })
+    expect(await host.windowService!.retrySignIn()).toEqual({ ok: true, data: { signedIn: true } })
+    host.onOnline()
+    expect(retrySignIn).toHaveBeenCalledTimes(2)
+    retrySignIn.mockRejectedValueOnce(new Error('/Users/someone secret detail'))
+    const failed = await host.windowService!.retrySignIn()
+    expect(failed).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(JSON.stringify(failed)).not.toContain('secret')
+    host.dispose()
+    host.onOnline()
+    expect(retrySignIn).toHaveBeenCalledTimes(3)
   })
 
   it('saves the theme choice, reports it back, and never hands a link failure to the page', async () => {
@@ -699,6 +717,7 @@ describe('ui-services bootstrap host', () => {
       onAccountBalance: vi.fn(),
       onRendererActivity: vi.fn(),
       relaunchApp: async () => true,
+      retrySignIn: async () => false,
       billingAdapterFactory: () => ({
         service: {
           subscribe: vi.fn(() => () => {}),

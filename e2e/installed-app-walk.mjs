@@ -222,6 +222,8 @@ async function main() {
       await signIn.getByRole('button', { name: '登录', exact: true }).click()
       assert.ok(await waitVisible(page.getByText(greeting), 30_000), '登录以后没到首页')
       await capture(page, '2-登录后')
+      // 刚从登录页换过来的一小会儿不收鼠标点击（use-leftover-clicks.ts），像客户那样看清了再点。
+      await page.waitForTimeout(1_000)
       return '假账号登录成功，到了首页'
     })
     const signedIn = results.at(-1).status === 'passed'

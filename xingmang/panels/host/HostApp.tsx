@@ -42,7 +42,7 @@ import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
 import { useAutomationCount } from './pages/use-automation-count'
-import { findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
+import { availableSettingsPages, findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
 import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
 import { useAvatar } from './settings/local/use-avatar'
@@ -50,6 +50,8 @@ import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
+import { useLeftoverClicks } from './use-leftover-clicks'
+import { useSignInRetry } from './use-sign-in-retry'
 import { useSidebarApps } from './use-sidebar-apps'
 import { HostWork } from './works/HostWork'
 import { findOpenWork, sidebarWorks, useWorks } from './works/use-works'
@@ -131,13 +133,18 @@ export function HostApp(props: HostAppProps) {
   const startTeamwork = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify])
   const chatState = useSyncExternalStore(chat?.subscribe ?? noSubscription, chat?.getState ?? readEmptyChat, chat?.getState ?? readEmptyChat)
 
+  const signInRetry = useSignInRetry(activeBridge?.window ?? null, notify)
+
+  useLeftoverClicks(hostState.phase === 'signed-out' || hostState.phase === 'expired' || signingInTo !== null)
+
   const owner = ownerOf(hostState)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = savedPlace.owner === owner ? savedPlace : startAt(owner)
   if (place !== savedPlace) {
     setPlace(place)
     setPanel(null)
-    setOpenSettings(null)
+    // 断网时打开的只有跟账号无关的几页，连上以后接着看，不关掉。
+    if (savedPlace.owner !== null || !hostState.authenticated) setOpenSettings(null)
     setSigningInTo(null)
   }
 
@@ -258,7 +265,7 @@ export function HostApp(props: HostAppProps) {
 
   function openSection(section: SettingsSectionId, intent: SettingsIntent | null = null): void {
     if (!findSettingsPage(settingsPages, section)) return notify(pendingFeatureText)
-    if (!hostState.authenticated) return notify(hostState.phase === 'restoring' ? '正在恢复登录，请稍后再试' : '请先登录')
+    if (hostState.phase === 'expired' || !findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), section)) return notify(hostState.phase === 'restoring' ? '正在恢复登录，请稍后再试' : '请先登录')
     settingsKey.current += 1
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
@@ -266,7 +273,7 @@ export function HostApp(props: HostAppProps) {
   function openPage(id: SidebarAppId, from: 'sidebar' | 'page'): void {
     // 直接打开分工是要开一组新的，不能带着刚才看的那一条。
     if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id), id === 'teamwork' ? null : undefined)
-    const settingsPage = id === 'settings' ? firstSettingsPage(settingsPages) : findSettingsPage(settingsPages, id)
+    const settingsPage = id === 'settings' ? firstSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated)) ?? firstSettingsPage(settingsPages) : findSettingsPage(settingsPages, id)
     if (settingsPage) return openSection(settingsPage.section)
     // 软件里的充值页还没接上时，先去官网充，不能让客户付不了钱。
     if (id === 'recharge') openLink('account-website')
@@ -275,7 +282,7 @@ export function HostApp(props: HostAppProps) {
 
   useEffect(() => {
     requestPage.current = (page) => {
-      if (hostState.phase === 'signed-in') openPage(page, 'page')
+      if (hostState.phase !== 'starting') openPage(page, 'page')
     }
   })
 
@@ -327,6 +334,32 @@ export function HostApp(props: HostAppProps) {
     onToastDismiss: dismissToast,
   }
 
+  const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
+    <HostSettingsDialog
+      pages={settingsPages}
+      open={openSettings}
+      authenticated={hostState.authenticated}
+      accountName={hostState.accountName}
+      accountAvatarUrl={avatarUrl}
+      accountKey={owner ?? 'signed-out'}
+      domains={domains}
+      billing={activeBridge.billing}
+      account={activeBridge.account}
+      readyDomains={readyDomains}
+      dark={hostState.theme === 'dark'}
+      platform={hostState.platform}
+      openFeatures={openFeatures}
+      runningTaskCount={countRunningConversations(chatState)}
+      showToast={showToast}
+      navigate={(id) => {
+        setOpenSettings(null)
+        openPage(id, 'page')
+      }}
+      openSection={openSection}
+      onClose={() => setOpenSettings(null)}
+    />
+  )
+
   // 没登录时一样能关窗口，三种样子都要放。
   const closePrompt = domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />
 
@@ -334,7 +367,7 @@ export function HostApp(props: HostAppProps) {
   if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={closePrompt}>{null}</SignedOutShell>
   if (hostState.phase === 'signed-out' || (hostState.phase === 'expired' && leftRelogin !== null)) {
     return (
-      <SignedOutShell {...shell} overHero overlays={closePrompt}>
+      <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{closePrompt}</>}>
         {activeBridge && (
           <HostLogin
             bridge={activeBridge}
@@ -378,13 +411,13 @@ export function HostApp(props: HostAppProps) {
     name: hostState.accountName,
     avatarUrl,
     balance: hostState.balance,
-    // 登录还没恢复，读不了余额，也不能写成读失败。
-    balanceLoading: hostState.balanceLoading || hostState.phase === 'restoring',
+    // 登录正在恢复，读不了余额，也不能写成读失败；已经知道连不上了就别一直转。
+    balanceLoading: hostState.balanceLoading || (hostState.phase === 'restoring' && (hostState.restoringMessage === null || signInRetry.retrying)),
     unreadCount: messages.snapshot?.unreadCount ?? 0,
   }
   const notice: SidebarNotice | undefined = hostState.restoringMessage === null
     ? undefined
-    : { tone: 'offline', icon: 'wifi-off', title: '正在重新连接', detail: hostState.restoringMessage, actionLabel: '' }
+    : { tone: 'offline', icon: 'wifi-off', title: signInRetry.title, detail: '连上后自动登录', actionLabel: signInRetry.retrying ? '正在重试' : '重试' }
   const upgradeNotice = atHome && panel === null && openSettings === null && firstRun?.snapshot.upgradeNotice.visible === true && openFeatures.has('agents')
   const narrow = panel === 'account' && readNarrow()
 
@@ -455,6 +488,7 @@ export function HostApp(props: HostAppProps) {
         firstRun={firstRun}
         platform={hostState.platform}
         openFeatures={openFeatures}
+        offline={notice && { title: signInRetry.title, retrying: signInRetry.retrying, onRetry: signInRetry.retry }}
         startTeamwork={teamwork && startTeamwork ? () => startTeamwork(teamwork, owner) : undefined}
         dark={hostState.theme === 'dark'}
         hero={hero}
@@ -495,6 +529,7 @@ export function HostApp(props: HostAppProps) {
         account,
         activeId: trail.current === 'teamwork' && conversationId === null ? 'apps' : trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
+        onNoticeAction: signInRetry.retry,
         agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
         agentsHighlighted: upgradeNotice,
         openPanel: panel === 'account' || panel === 'switch-account' ? 'account' : panel === 'messages' ? 'messages' : undefined,
@@ -502,7 +537,7 @@ export function HostApp(props: HostAppProps) {
         onBrand: () => openPage('home', 'sidebar'),
         onSearch: () => setPanel('search'),
         onRecharge: () => openPage('recharge', 'sidebar'),
-        onReloadBalance: reloadBalance,
+        onReloadBalance: notice ? signInRetry.retry : reloadBalance,
         onOpenAccount: () => setPanel('account'),
         // 一条都没有时小面板是空的，直接去消息中心看“暂无消息”。
         onOpenMessages: () => messages.snapshot?.items.length ? setPanel('messages') : openPage('messages', 'sidebar'),
@@ -580,30 +615,7 @@ export function HostApp(props: HostAppProps) {
               onClose={() => setPanel(null)}
             />
           )}
-          {openSettings && activeBridge && domains && hostState.authenticated && (
-            <HostSettingsDialog
-              pages={settingsPages}
-              open={openSettings}
-              accountName={hostState.accountName}
-              accountAvatarUrl={avatarUrl}
-              accountKey={owner ?? 'signed-out'}
-              domains={domains}
-              billing={activeBridge.billing}
-              account={activeBridge.account}
-              readyDomains={readyDomains}
-              dark={hostState.theme === 'dark'}
-              platform={hostState.platform}
-              openFeatures={openFeatures}
-              runningTaskCount={countRunningConversations(chatState)}
-              showToast={showToast}
-              navigate={(id) => {
-                setOpenSettings(null)
-                openPage(id, 'page')
-              }}
-              openSection={openSection}
-              onClose={() => setOpenSettings(null)}
-            />
-          )}
+          {settingsDialog}
           {hostState.phase === 'expired' && activeBridge && (
             <HostRelogin
               account={activeBridge.account}

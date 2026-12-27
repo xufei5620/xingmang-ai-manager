@@ -23,6 +23,8 @@ export interface AccountRestoreRetryOptions {
 export interface AccountRestoreRetry {
   /** 恢复没成且登录还留着时调用；已经排着一次就不再重复排。 */
   schedule(): void
+  /** 网络恢复了，或客户点了「重试」：不等下一次，马上试。没有等重试的账号、正在退出时什么都不做。 */
+  retryNow(): Promise<boolean>
   /** 退出准备期间不再动账号。安装器未能启动时，程序会撤回这次退出。 */
   suspendForQuit(): void
   resumeAfterAbortedQuit(): void
@@ -35,26 +37,36 @@ export function createAccountRestoreRetry(options: AccountRestoreRetryOptions): 
   const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>))
   let attempt = 0
   let timer: unknown = null
-  let running = false
+  let running: Promise<boolean> | null = null
   let state: 'active' | 'suspended' | 'disposed' = 'active'
 
   function schedule(): void {
     if (state !== 'active' || running || timer !== null || !options.stalled()) return
-    timer = setTimer(run, resolveAccountRestoreRetryDelay(attempt))
+    timer = setTimer(() => { void run() }, resolveAccountRestoreRetryDelay(attempt))
   }
-  function run(): void {
+  function run(): Promise<boolean> {
     timer = null
-    if (state !== 'active' || !options.stalled()) return
-    running = true
+    if (state !== 'active' || !options.stalled()) return Promise.resolve(false)
     const current = attempt
     attempt += 1
-    void options.restore().catch((error: unknown) => {
+    const attempting = options.restore().catch((error: unknown) => {
       options.onFailure?.(error, current)
       return false
-    }).then(() => {
-      running = false
+    }).then((restored) => {
+      running = null
       schedule()
+      return restored
     })
+    running = attempting
+    return attempting
+  }
+  async function retryNow(): Promise<boolean> {
+    if (state !== 'active' || !options.stalled()) return false
+    if (timer !== null) clearTimer(timer)
+    const attempting = running ?? run()
+    // 刚联上网时头一次常常还差一点，接着按最短的间隔试，不沿用断网时拉长的间隔。
+    attempt = 0
+    return attempting
   }
   function suspendForQuit(): void {
     if (state === 'disposed') return
@@ -64,6 +76,7 @@ export function createAccountRestoreRetry(options: AccountRestoreRetryOptions): 
   }
   return {
     schedule,
+    retryNow,
     suspendForQuit,
     resumeAfterAbortedQuit() {
       if (state !== 'suspended') return

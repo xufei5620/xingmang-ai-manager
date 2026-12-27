@@ -3518,6 +3518,7 @@ if (!hasSingleInstanceLock) {
         mainRendererRelease?.reportActivity(activity.busy, work)
       },
       relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      retrySignIn: () => accountRestoreRetry.retryNow(),
       account: {
         realmAccounts: accounts,
         credentialsStore: (siteId) => ensureBusiness(siteId).accountCredentialStore,
@@ -4441,7 +4442,7 @@ if (!hasSingleInstanceLock) {
       // 主窗口缩到托盘之后渲染层那边的加速轮询是停的，菜单弹出来这一刻是唯一
       // 能把剩余时长读新的时机；读一次，不起定时器。
       onMenuOpen: () => { trayAcceleration?.refresh() },
-      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup', 'settings', 'updates'] as const, offersToolLaunch: false } : {}),
+      ...(uiShell.activeUi === '1.0' ? { offeredPages: ['topup', 'settings', 'updates'] as const, accountPages: ['topup'] as const, offersToolLaunch: false } : {}),
       ...(uiShell.trayUiSwitch
         ? {
             uiSwitchLabel: uiShell.trayUiSwitch.label,

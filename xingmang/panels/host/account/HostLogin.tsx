@@ -4,7 +4,7 @@ import { LoginPage } from '../../pages/login/LoginPage'
 import type { LoginInitialState, LoginSavedAccount } from '../../pages/login/types'
 import type { UiWindowLinkTarget, XingmangUiBridgeApi } from '../bridge'
 import type { HostUiState } from '../host-state'
-import { createLoginActions } from './login-actions'
+import { createLoginActions, describeFailure } from './login-actions'
 
 export interface HostLoginProps {
   readonly bridge: XingmangUiBridgeApi
@@ -41,6 +41,8 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
   const savedAccounts = saved?.ok
     ? saved.data.filter(({ sessionExpired }) => !sessionExpired).map(({ savedAccountId, displayName, username }) => ({ id: savedAccountId, name: displayName?.trim() || username, accountLabel: username }))
     : []
+  // 系统没让读本机存的登录信息（Mac 上点了「拒绝」）：一进来就说，不等客户填好再点一次才知道。
+  const refused = saved && !saved.ok && saved.error.actionHint === 'restart-app' ? describeFailure(saved.error, 'pwd').error : null
   // 存着的密码是给存着的那个账号的，过期的是另一个账号时不能用。
   const useSaved = Boolean(remembered?.ok && remembered.data.hasStoredCredential && identifier && (loginHint === null || loginHint === identifier))
   return {
@@ -50,8 +52,9 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
       savedPassword: useSaved,
       showSavedAccounts: savedAccounts.length > 0,
       rememberPassword: capabilities?.supportsRememberLogin ?? false,
-      ...(startAt === 'forgot-password' ? { step: 'fp' as const } : {}),
-      ...(pendingTwoFactor || startAt === 'code' ? { step: 'code' as const, codePurpose: '2fa' as const, initialFocus: 'c6' as const } : {}),
+      error: refused,
+      ...(startAt === 'forgot-password' ? { step: 'fp' as const, error: null } : {}),
+      ...(pendingTwoFactor || startAt === 'code' ? { step: 'code' as const, error: null, codePurpose: '2fa' as const, initialFocus: 'c6' as const } : {}),
     },
   }
 }

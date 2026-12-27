@@ -22,6 +22,8 @@ export interface HostHomeProps {
   readonly firstRun: FirstRunHome | null
   readonly platform: DesktopPlatform
   readonly openFeatures: OpenFeatures
+  /** 上次的登录还没连上：AI 名单读不了，说清原因，给「重试」。连上了就没有。 */
+  readonly offline?: { readonly title: string; readonly retrying: boolean; onRetry(): void }
   /** 没接上时没有「多 AI 分工」开关。 */
   readonly startTeamwork?: () => Promise<string | undefined>
   readonly dark: boolean
@@ -56,7 +58,7 @@ function readImage(file: File): Promise<string | undefined> {
   })
 }
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
@@ -116,11 +118,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId] ?? defaultNotice),
         folders,
         folderId,
-        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined),
+        sendBlockedBy: offline?.title ?? blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined),
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
           <>
+            {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
             {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
             {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{ ...firstRun.actions, onInstall: () => firstRun.control.install(install.providerId) }} />}

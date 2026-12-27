@@ -122,6 +122,8 @@ export interface UiServicesHostOptions {
   readonly onAccountBalance: (balance: UiAccountBalanceSnapshot) => void
   readonly onRendererActivity: (activity: UiWindowActivity) => void
   readonly relaunchApp: () => Promise<boolean>
+  /** 上次的登录在等网络时马上再试一次；没有在等的不做。 */
+  readonly retrySignIn: () => Promise<boolean>
   /** 不给就照旧回「暂时不可用」。 */
   readonly account?: UiAccountHostOptions
   readonly chat?: UiChatHost
@@ -471,6 +473,15 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       ;(target as UiWindowTarget).minimize()
       return { ok: true, data: { minimized: true } }
     },
+    async retrySignIn() {
+      if (disposed) return unavailableWindowResult('暂时无法重新连接，请稍后再试')
+      try {
+        return { ok: true, data: { signedIn: await options.retrySignIn() } }
+      } catch (error) {
+        options.runtimeLog.exception('window', 'ui-bridge.retry-sign-in.failed', error)
+        return unavailableWindowResult('暂时无法重新连接，请稍后再试')
+      }
+    },
     async restartApp() {
       if (disposed) return unavailableWindowResult('星芒暂时无法重新打开，请完全退出后再打开')
       try {
@@ -695,6 +706,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     onOnline() {
       if (disposed) return
+      void options.retrySignIn().catch((error: unknown) => options.runtimeLog.exception('window', 'ui-bridge.retry-sign-in.failed', error))
       billingAdapter.onOnline()
       domains?.onOnline()
     },

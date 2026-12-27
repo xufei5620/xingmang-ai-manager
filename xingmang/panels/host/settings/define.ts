@@ -32,22 +32,30 @@ export interface HostSettingsDefinition<TDomain extends UiDomainId = UiDomainId>
   readonly section: SettingsSectionId
   /** 要用到的领域。有一个没接通，左边就没有这一项。 */
   readonly requires: readonly TDomain[]
+  /** 只管这台电脑、跟账号没关系的，没登录、没有网络时也打得开。用到的方法在主进程那边都要是 `login: 'optional'`。 */
+  readonly worksSignedOut?: boolean
   readonly Page: ComponentType<HostSettingsProps<TDomain>>
 }
 
 export interface HostSettingsPage {
   readonly section: SettingsSectionId
   readonly requires: readonly string[]
+  readonly worksSignedOut: boolean
   render(props: HostSettingsProps): ReactElement
 }
 
 export function defineSettingsPage<TDomain extends UiDomainId>(definition: HostSettingsDefinition<TDomain>): HostSettingsPage {
-  const { section, requires, Page } = definition
-  return { section, requires, render: (props) => createElement(Page, props) }
+  const { section, requires, worksSignedOut = false, Page } = definition
+  return { section, requires, worksSignedOut, render: (props) => createElement(Page, props) }
 }
 
 export function readySettingsPages(pages: Iterable<HostSettingsPage>, readyDomains: readonly string[]): HostSettingsPage[] {
   return [...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id)))
+}
+
+/** 登录好之前能打开的那几页。 */
+export function availableSettingsPages(pages: readonly HostSettingsPage[], authenticated: boolean): readonly HostSettingsPage[] {
+  return authenticated ? pages : pages.filter(({ worksSignedOut }) => worksSignedOut)
 }
 
 export function settingsFeatures(pages: readonly HostSettingsPage[]): FeatureId[] {
