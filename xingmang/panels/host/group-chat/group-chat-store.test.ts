@@ -280,6 +280,19 @@ describe('the group chat page on real data', () => {
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ attachments: [image] }))
   })
 
+  it('adds the same picture only once', async () => {
+    const picture = (attachmentId: string, name: string) => ({ attachmentId, name, kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 })
+    const chooseImages = vi.fn(async () => ok([picture('asset-1', '图片 1')]))
+    const live = await open(createDomain({ chooseImages }).domain)
+    await live.addImages(null, 'paste')
+    await live.addImages(null, 'paste')
+    expect(live.getState().draft?.attachments).toHaveLength(1)
+    expect(toasts).toEqual([{ text: '该图片已添加' }])
+    chooseImages.mockResolvedValueOnce(ok([picture('asset-1', '图片 2'), picture('asset-2', '图片 3')]))
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments.map(({ id }) => id)).toEqual(['asset-1', 'asset-2'])
+  })
+
   it('takes pasted pictures from the clipboard, and says so when there is none', async () => {
     const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
     const chooseImages = vi.fn(async () => ok([image]))

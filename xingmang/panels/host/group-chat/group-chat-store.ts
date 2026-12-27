@@ -337,8 +337,15 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
         if (source === 'paste') notify({ text: '仅支持粘贴 PNG、JPG 和 WebP 图片' })
         return
       }
-      for (const image of result.data) keeper.images.set(image.attachmentId, image)
-      const added = result.data.map(({ attachmentId, name }): ComposerAttachment => ({ id: attachmentId, name, icon: 'image', image: true }))
+      // 同一张图的编号一样。再加一遍会占两个名额、发两次，移除时又一起没了。
+      const known = new Set(attachments().map(({ id }) => id))
+      const images = result.data.filter(({ attachmentId }) => !known.has(attachmentId))
+      if (images.length === 0) {
+        notify({ text: '该图片已添加' })
+        return
+      }
+      for (const image of images) keeper.images.set(image.attachmentId, image)
+      const added = images.map(({ attachmentId, name }): ComposerAttachment => ({ id: attachmentId, name, icon: 'image', image: true }))
       const next = { attachments: [...attachments(), ...added] }
       if (groupId === null) changeDraft(next)
       else changeFollowUp(groupId, next)
