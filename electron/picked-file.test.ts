@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { describePickedPicture, inspectPickedFile, PickedPictureError } from './picked-file'
+import { RuntimeLogStore } from './runtime-log'
 
 const limit = 20 * 1024 * 1024
 let folder = ''
@@ -37,5 +38,13 @@ describe('a picked file that cannot be used', () => {
   it('names the file to the customer only, without its folder', () => {
     const error = new PickedPictureError('empty', path.join(folder, 'a.png'), limit)
     expect(error).toMatchObject({ message: '有图片是空文件，没有内容。', customerMessage: '“a.png”是空文件，没有内容。' })
+  })
+
+  it('leaves the file name out of the log and out of the exported feedback', async () => {
+    const store = new RuntimeLogStore({ directory: path.join(folder, 'logs'), appName: '星芒AI管理工具', appVersion: '1.0.0', packaged: false })
+    store.exception('ipc', 'invoke.failed', new PickedPictureError('empty', path.join(folder, '张三的身份证.png'), limit))
+    const report = (await store.captureFeedbackReport()).text
+    expect(report).toContain('有图片是空文件，没有内容。')
+    expect(report + JSON.stringify(await store.snapshot())).not.toContain('张三')
   })
 })

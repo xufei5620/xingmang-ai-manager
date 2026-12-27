@@ -38,10 +38,15 @@ export async function inspectPickedFile(filePath: string, maximumBytes: number):
 
 /** `message` 会进运行日志，不带文件名；`customerMessage` 只给界面看，点名是哪一张。 */
 export class PickedPictureError extends Error {
-  readonly customerMessage: string
+  // The log writes down every own field of an error, so the sentence with the name must not be one.
+  readonly #customerMessage: string
 
   constructor(problem: PickedFileProblem, filePath: string, maximumBytes: number) {
     super(describePickedPicture(problem, null, maximumBytes))
-    this.customerMessage = describePickedPicture(problem, attachmentName(filePath), maximumBytes)
+    this.#customerMessage = describePickedPicture(problem, attachmentName(filePath), maximumBytes)
+  }
+
+  get customerMessage(): string {
+    return this.#customerMessage
   }
 }
