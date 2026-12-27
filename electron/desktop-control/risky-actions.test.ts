@@ -116,11 +116,12 @@ describe('classifyActionRisk for clicks', () => {
     }
   })
 
+  function on(name: string, around: string, change: { readonly role?: AgentControlRole, readonly outer?: AgentControlRole, readonly dialogText?: string, readonly count?: 1 | 2 } = {}): [ActionRisk, string | undefined] {
+    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), dialogText: change.dialogText ?? null } as const
+    return [classifyActionRisk(action), pickPressed(action)?.name]
+  }
+
   it('judges words and pictures by the button around them when that one is graver', () => {
-    const on = (name: string, around: string, change: { role?: AgentControlRole, dialogText?: string, count?: 1 | 2 } = {}) => {
-      const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ name: around }), dialogText: change.dialogText ?? null } as const
-      return [classifyActionRisk(action), pickPressed(action)?.name]
-    }
     expect(on('', '付款', { role: 'image' })).toEqual([handOver, '付款'])
     expect(on('816.00', '删除')).toEqual([deletes, '删除'])
     expect(on('新增', '提交')).toEqual([{ level: 'confirm', kind: 'submit' }, '提交'])
@@ -134,6 +135,31 @@ describe('classifyActionRisk for clicks', () => {
     expect(on('新增', '就这么办')).toEqual([plain, '新增'])
     expect(on('', '导出', { role: 'image' })).toEqual([unsure, ''])
     expect(on('新增', '导出', { count: 2 })).toEqual([unsure, '新增'])
+  })
+
+  it('does not judge a box that says nothing by what the window asks when the words in it say it', () => {
+    const [deleting, paying] = [{ dialogText: '确定要删除这 3 条记录吗？' }, { dialogText: '确认付款 ¥816.00？' }]
+    for (const outer of ['container', 'custom'] as const) {
+      for (const role of ['text', 'custom', 'container'] as const) {
+        const cancelled = role === 'text' ? plain : unsure
+        for (const asked of [deleting, paying]) expect(on('取消', 'Panel1', { ...asked, outer, role }), `${outer} ${role}`).toEqual([cancelled, '取消'])
+        // Whatever is not a way back is taken for a yes, by its own name.
+        for (const name of ['确定', '就这么办', '816.00', '继续']) {
+          expect(on(name, 'Panel1', { ...deleting, outer, role }), `${outer} ${role} ${name}`).toEqual([deletes, name])
+          expect(on(name, 'Panel1', { ...paying, outer, role }), `${outer} ${role} ${name}`).toEqual([handOver, name])
+        }
+      }
+      // Nothing to read in it: there is only the box.
+      expect(on('', 'Panel1', { ...deleting, outer, role: 'image' })).toEqual([deletes, 'Panel1'])
+      expect(on(' ', 'Panel1', { ...paying, outer })).toEqual([handOver, 'Panel1'])
+      // A box that says what it does is judged the way it was.
+      for (const [name, risk] of [['删除', deletes], ['确定', deletes], ['提交', deletes], ['付款', handOver]] as const) expect(on('取消', name, { ...deleting, outer }), name).toEqual([risk, name])
+      expect(on('取消', '确定', { ...paying, outer })).toEqual([handOver, '确定'])
+      expect(on('取消', '保存', { dialogText: '文件已存在，要覆盖吗？', outer })).toEqual([deletes, '保存'])
+      expect(on('备注', 'Panel1', { ...deleting, outer, role: 'edit' })).toEqual([deletes, 'Panel1'])
+    }
+    // So is a real button, whatever it is called.
+    expect(on('取消', 'Panel1', deleting)).toEqual([deletes, 'Panel1'])
   })
 
   it('leaves password boxes to the customer', () => {

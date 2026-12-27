@@ -180,9 +180,9 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
         snapshotId: picture.snapshotId,
         x: Math.round((bounds.x + bounds.width / 2 - window.bounds.x) * scale), y: Math.round((bounds.y + bounds.height / 2 - window.bounds.y) * scale),
       }
-      const { control } = await observe(at)
+      const { control, around } = await observe(at)
       check(control?.role === 'document', `图里那个位置读到的是 ${control?.role ?? '没有东西'}`)
-      await request('click', { at, count: 1, expect: { role: control.role, name: control.name }, confirmed: null })
+      await request('click', { at, count: 1, expect: { role: control.role, name: control.name }, around: around && { role: around.role, name: around.name }, confirmed: null })
       return `图 ${picture.width}×${picture.height}，窗口 ${window.bounds.width}×${window.bounds.height}`
     })
     await step('全选，再换成别的字', async () => {
@@ -259,20 +259,24 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       const answers = {}
       for (let count = 0; count < 200; count += 1) {
         const { at, expect } = await find(['document'])
-        const code = await request('click', { at, count: 1, expect, confirmed: null }).then(() => '点成', (error) => error.code)
+        const code = await request('click', { at, count: 1, expect, around: null, confirmed: null }).then(() => '点成', (error) => error.code)
         answers[code] = (answers[code] ?? 0) + 1
         check(['点成', 'input_rejected', 'customer_input'].includes(code), `第 ${count + 1} 下：${code}`)
       }
-      const stillShaken = shaken && await isShaking(3_000)
-      say('>>> 停')
-      check(answers['点成'], '一下都没点成')
       const strange = (answers.input_rejected ?? 0) + (answers.customer_input ?? 0)
-      check(shaken || !strange, `没看到有人晃鼠标，却有 ${strange} 下没点成，像是中间被人挪走、手上按着键：${JSON.stringify(answers)}`)
+      // 前面没看到有人晃，也可能是晃得晚了。最后再看一眼：有人在晃的，那几下就是他挪的，不能算助手不对。
+      const stillShaken = (shaken || strange > 0) && await isShaking(3_000)
+      say('>>> 停')
+      // 听到“停”手才停下来。等一等，别把这一阵晃的算进下一样。
+      if (stillShaken) await pause(1_000)
+      check(answers['点成'], '一下都没点成')
+      check(shaken || !strange || stillShaken, `没看到有人晃鼠标，却有 ${strange} 下没点成，像是中间被人挪走、手上按着键：${JSON.stringify(answers)}`)
       const { window, popup } = await observe()
       check(popup === null && window.windowId === target.windowId, '点着点着冒出来别的窗口')
       // `input_rejected` 就是“挪”和“按下”之间真的插进来过别人的，被自己吞掉了。
       const counts = `点成 ${answers['点成']}，中间被人挪走、自己吞掉 ${answers.input_rejected ?? 0}，手上按着键 ${answers.customer_input ?? 0}`
-      return stillShaken ? counts : { untried: `${shaken ? '没有一直晃到说“停”' : '没看到有人晃鼠标'}，不算验过。${counts}` }
+      if (shaken && stillShaken) return counts
+      return { untried: `${shaken ? '没有一直晃到说“停”' : stillShaken ? '开始晃得晚了' : '没看到有人晃鼠标'}，不算验过。${counts}` }
     })
     await step('客户动了鼠标就停', async () => {
       await request('begin', { pauseOnInput: true })
@@ -309,7 +313,7 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
         const prepare = async () => {
           if (kind !== '点一下') return prepareKeys(kind)
           const { at, expect } = await find(['document'])
-          return () => request('click', { at, count: 1, expect, confirmed: null }).then(() => 'done', (error) => error.code)
+          return () => request('click', { at, count: 1, expect, around: null, confirmed: null }).then(() => 'done', (error) => error.code)
         }
         // 先完整做一遍，量出要多久，再围着快做完的那一段下手。
         const act = await prepare()
@@ -336,6 +340,8 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       }
       return `${killRounds} 次都没有。停在哪一下数不出来，人再按一下字母键、动一下鼠标看看`
     })
+    // 换上来看按键的那个要是没了，上面已经算过不对，不带到下一样去。
+    seen.losses.length = 0
   }
 
   let target = null

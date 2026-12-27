@@ -206,6 +206,8 @@ pub struct ClickParams {
     pub at: Place,
     pub count: u8,
     pub expect: Option<Expectation>,
+    /// 外面那个按钮，见 `Observation`。没有就是核的时候没有，那现在也得没有。
+    pub around: Option<Expectation>,
     pub confirmed: Option<Confirmation>,
 }
 

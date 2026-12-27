@@ -76,10 +76,23 @@ function launch(desk: Desk, mode: AgentMode, more: readonly string[] = []): Chil
   return child
 }
 
-function createDeskSession(desk: Desk): Session {
+function createDeskSession(desk: Desk, before: BeforeWriting = () => undefined): Session {
   return createSession({}, {
-    startAgent: ({ mode, ...events }) => startAgentProcess({ ...events, hostProcessId: process.pid, launch: () => launch(desk, mode) }),
+    startAgent: ({ mode, ...events }) => startAgentProcess({ ...events, hostProcessId: process.pid, launch: () => interfere(launch(desk, mode), before) }),
   })
+}
+
+type BeforeWriting = (op: string, child: ChildProcess) => void
+
+/** What happens between the last look of the main process and the moment the helper hears what to do. */
+function interfere(child: ReturnType<typeof launch>, before: BeforeWriting): ReturnType<typeof launch> {
+  const { stdin } = child
+  const write = stdin.write.bind(stdin) as (line: string) => boolean
+  stdin.write = ((line: string) => {
+    before((JSON.parse(line) as { op: string }).op, child)
+    return write(line)
+  }) as typeof stdin.write
+  return child
 }
 
 function on(reply: DesktopToolReply, name: string, rest: Record<string, unknown> = {}): Record<string, unknown> {
@@ -160,7 +173,75 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     await submitting
   })
 
-  it('is asked here about everything the helper wants a nod for', async () => {
+  const [button, onIt] = [area(300, 740, 100, 40), area(338, 750, 24, 20)]
+  const pictured = (name: string, id = 40, bounds = button): object[] => [{ id, parent: 1, role: 'button', name, bounds }, { id: id + 1, parent: id, role: 'image', name: '', bounds: onIt }]
+
+  it.each([
+    { what: 'the button got another name', byPicture: false, was: '删除', now: pictured('删除全部') },
+    { what: 'the button got another name', byPicture: true, was: '删除', now: pictured('删除全部') },
+    { what: 'another button came to that spot', byPicture: true, was: '删除', now: pictured('删除全部', 50, area(280, 730, 140, 60)) },
+    { what: 'a button that says nothing grave got another name', byPicture: false, was: '归档', now: pictured('全部归档') },
+    { what: 'another such button came to that spot', byPicture: true, was: '归档', now: pictured('全部归档', 50, area(280, 730, 140, 60)) },
+  ])('does not click a picture once $what after the nod, by picture: $byPicture', async ({ byPicture, was, now }) => {
+    const desk = createDesk({ controls: [...controls, ...pictured(was)] })
+    const session = createDeskSession(desk, (op) => { if (op === 'click') desk.change({ controls: [...controls, ...now] }) })
+    const { tools, reply } = await session.begin()
+    const place = byPicture ? { snapshot: snapshotOf(await tools.call('look', { picture: true })), x: 125, y: 340 } : on(reply, '')
+    const clicking = tools.call('click', place)
+    await session.shows('confirming')
+    await session.agree()
+    expect(await clicking).toMatchObject({ failed: true, text: expect.stringContaining('不一样') })
+    expect(desk.journal()).toEqual([])
+  })
+
+  it('does not turn cancel into the answer because of the box it is in', async () => {
+    const popup = inventoryWindow({ windowId: '1009', windowClass: '#32770', title: '提示', bounds: { x: 300, y: 300, width: 400, height: 200 } })
+    const inside = [
+      { id: 90, window: '1009', role: 'container', name: '提示', bounds: popup.bounds }, { id: 91, parent: 90, window: '1009', role: 'text', name: '确定要删除这 3 条记录吗？', bounds: area(320, 340, 300, 20) },
+      { id: 92, parent: 90, window: '1009', role: 'container', name: 'Panel1', bounds: area(320, 420, 90, 32) }, { id: 93, parent: 92, window: '1009', role: 'text', name: '取消', bounds: area(345, 426, 40, 20) },
+      { id: 94, parent: 90, window: '1009', role: 'container', name: '删除', bounds: area(460, 420, 90, 32) }, { id: 95, parent: 94, window: '1009', role: 'text', name: '好了', bounds: area(485, 426, 40, 20) },
+    ]
+    const desk = createDesk({ popup, controls: [...controls, ...inside] })
+    const session = createDeskSession(desk)
+    const { tools, reply } = await session.begin()
+    const cancelling = tools.call('click', on(reply, '取消'))
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“取消”吗？', accept: '点', refuse: '不点' })
+    await session.agree()
+    const latest = await cancelling
+    expect(latest).not.toHaveProperty('failed')
+    expect(desk.journal()).toEqual(['click 取消'])
+    const deleting = tools.call('click', on(latest, '好了'))
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“好了”吗？', accept: '删除', refuse: '不删除' })
+    session.press('stop')
+    await deleting
+    expect(desk.journal()).toHaveLength(1)
+  })
+
+  it('does not call the customer because of a row that says it is paid', async () => {
+    const row = { id: 40, parent: 1, role: 'list-item', name: '订单 001 张三', bounds: area(300, 740, 300, 40) }
+    for (const [words, stopped] of [['已付款', false], ['未付款', false], ['已审核', false], ['去付款', true]] as const) {
+      const desk = createDesk({ controls: [...controls, row, { id: 41, parent: 40, role: 'text', name: words, bounds: area(420, 750, 60, 20) }, { id: 42, parent: 40, role: 'cell', name: '张三', bounds: area(310, 750, 40, 20) }] })
+      const session = createDeskSession(desk)
+      const { tools, reply } = await session.begin()
+      const clicking = tools.call('click', on(reply, row.name))
+      const paused = until(() => session.view().state.status === 'paused' && session.view().state).catch(() => null)
+      const answer = await Promise.race([clicking, paused])
+      if (stopped) {
+        expect(answer, words).toMatchObject({ status: 'paused', message: '付款请您自己点，好了再继续' })
+        session.press('stop')
+        await clicking
+      } else {
+        expect(answer, words).toMatchObject({ failed: true, text: expect.stringContaining('别的格子') })
+        // Another part of the same row will do.
+        expect(await tools.call('click', on(await tools.call('look', {}), '张三')), words).not.toHaveProperty('failed')
+      }
+      expect(desk.journal().join(), words).not.toContain('付款')
+      tools.end('finished')
+      await allGone()
+    }
+  })
+
+  it('is asked here about everything the helper wants a nod for', { timeout: 60_000 }, async () => {
     const desk = createDesk()
     const agent = await startAgentProcess({ launch: () => launch(desk, 'operate'), hostProcessId: process.pid, onCustomerInput: () => undefined, onGone: () => undefined })
     type Asked = Extract<AgentCommand, { readonly op: 'begin' | 'observe' | 'capture_region' | 'click' }>
@@ -169,10 +250,10 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     const counts = new Map<string, number>()
     const wrong: string[] = []
     for (const window of ['1001', '1009']) {
-      for (const around of ['付款单', '提交申请', '删除记录', '主面板', '']) {
+      for (const around of ['付款单', '提交申请', '删除记录', 'Panel1', '确定', '']) {
         for (const kind of ['custom', 'container', 'button', 'list-item']) {
           for (const place of [area(110, 690, 1_000, 180), area(300, 740, 100, 40)]) {
-            for (const [role, name] of [['text', '新增'], ['text', '816.00'], ['text', '提交'], ['image', ''], ['custom', ''], ['container', '删除'], ['edit', '备注'], ['cell', '单价'], ['tree-item', '总部'], ['button', '导出']]) {
+            for (const [role, name] of [['text', '新增'], ['text', '816.00'], ['text', '提交'], ['text', '取消'], ['image', ''], ['custom', ''], ['container', '删除'], ['edit', '备注'], ['cell', '单价'], ['tree-item', '总部'], ['button', '导出']]) {
               const front = window === '1009' ? [{ id: 90, window, role: 'container', name: '提示', bounds: popup.bounds }, { id: 91, parent: 90, window, role: 'text', name: '确定要删除这 3 条记录吗？', bounds: area(120, 650, 300, 20) }] : []
               desk.change({
                 ...(front.length > 0 ? { popup } : {}),
@@ -183,9 +264,17 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
               const at = { snapshotId, x: 125, y: 340 }
               const { control, around: outer, dialogText }: AgentObservation = await request('observe', { at })
               const risk = classifyActionRisk({ type: 'click', count: 1, control, around: outer, dialogText })
-              const click = (confirmed: AgentConfirmation | null): Promise<string> => request('click', { at, count: 1, expect: control && { role: control.role, name: control.name }, confirmed }).then(() => 'done', codeOf)
+              const button = outer && { role: outer.role, name: outer.name }
+              const click = (confirmed: AgentConfirmation | null, expected = button): Promise<string> => request('click', { at, count: 1, expect: control && { role: control.role, name: control.name }, around: expected, confirmed }).then(() => 'done', codeOf)
               const expected = risk.level === 'plain' ? ['done'] : risk.level === 'confirm' ? ['needs_confirmation', 'done'] : ['blocked_payment']
+              // With another button around it than the one that was judged here, nothing is clicked whatever the nod was for.
+              for (const other of [{ role: 'button', name: `${outer?.name}！` } as const, ...(button ? [null] : [])]) {
+                const answer = await click(risk.level === 'confirm' ? risk.kind : null, other)
+                if (answer !== 'control_changed') wrong.push(`${window} ${kind} ${around} > ${role} ${name}, another button: ${answer}`)
+              }
+              const before = desk.journal().length
               const answers = [await click(null)]
+              if (desk.journal().length !== before + (risk.level === 'plain' ? 1 : 0)) wrong.push(`${window} ${kind} ${around} > ${role} ${name}: ${desk.journal().at(-1)}`)
               if (risk.level === 'confirm') answers.push(await click(risk.kind))
               if (answers.join() !== expected.join()) wrong.push(`${window} ${kind} ${around} > ${role} ${name}: ${answers.join()}, expected ${expected.join()}`)
               counts.set(expected.join(), (counts.get(expected.join()) ?? 0) + 1)
@@ -294,14 +383,13 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
   type Show = (change?: Partial<AgentWindow>, more?: Record<string, unknown>) => void
 
   /** The real one is only ever run on a machine that is there for it. Here its notepad, its mouse and the person are made up. */
-  async function rehearse({ there = false, elevated = false, asked }: { there?: boolean, elevated?: boolean, asked?: (what: string, show: Show) => void }) {
+  async function rehearse({ there = false, elevated = false, asked, before = () => undefined }: { there?: boolean, elevated?: boolean, asked?: (what: string, show: Show, desk: Desk) => void, before?: BeforeWriting }) {
     const { runTrial } = createRequire(__filename)('../../native/xm-cu-agent/trial.cjs') as { runTrial(parts: Record<string, unknown>): Promise<boolean> }
     const desk = createDesk({ windows: [], controls: [] })
     const said: string[] = []
     const closed: number[] = []
     let title = ''
     const show: Show = (change = {}, more = {}) => desk.change({
-      ...more,
       // Slow keys, so that there is an in-between to stop in.
       keyMs: 4,
       foreground: null,
@@ -311,10 +399,11 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
         { id: 2, parent: 1, role: 'document', name: '文本编辑器', value: title, takesLines: true, bounds: area(100, 120, 1200, 700) },
         { id: 3, parent: 1, role: 'edit', name: '查找', value: '', bounds: area(900, 90, 200) },
       ],
+      ...more,
     })
     const passed = await runTrial({
       startAgentProcess, buildProgramIdentity,
-      launch: (mode: AgentMode) => launch(desk, mode, ['--tell-presses']),
+      launch: (mode: AgentMode) => interfere(launch(desk, mode, ['--tell-presses']), before),
       killRounds: 6,
       personMs: there ? 5_000 : 300,
       openNotepad(marker: string) {
@@ -323,7 +412,7 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
       },
       closeNotepad: (processId: number) => closed.push(processId),
       async ask(what: string) {
-        asked?.(what, show)
+        asked?.(what, show, desk)
         if (!there) return true
         if (what.includes('最小化')) {
           show({ bounds: { x: -32_000, y: -32_000, width: 160, height: 28 } }, { minimized: true, restoresTo: inventoryWindow().bounds })
@@ -379,6 +468,25 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     const { passed, wrong } = await rehearse({ asked: (what, show) => show({}, what.includes('晃鼠标') ? { accepts: 1 } : {}) })
     expect(wrong).toEqual([expect.stringMatching(/点 200 下.*没看到有人晃.*1/)])
     expect(passed).toBe(false)
+  })
+
+  it('puts it down as not tried when somebody began to move the mouse too late', async () => {
+    const { passed, untried, wrong } = await rehearse({ asked: (what, show, desk) => {
+      // It may still be moving when the next thing is asked for, and then it has to be the window in front.
+      show({}, what.includes('晃鼠标') ? { accepts: 1 } : { foreground: { windowId: '1001', processId: 4200 } })
+      if (what.includes('晃鼠标')) setTimeout(() => desk.person('mouse'), 700)
+    } })
+    expect(wrong).toEqual([])
+    expect(passed).toBe(true)
+    expect(untried.find((line) => line.includes('点 200 下'))).toMatch(/晚了.*自己吞掉 [1-9]/)
+  })
+
+  it('does not blame the next step for a helper that broke down in the one before', async () => {
+    // One to look, one to operate, one that is broken off on purpose, and the one that comes after it.
+    const { passed, good, wrong } = await rehearse({ before: (op, child) => { if (op === 'begin' && children.indexOf(child) === 3) child.kill('SIGKILL') } })
+    expect(passed).toBe(false)
+    expect(wrong).toEqual([expect.stringContaining('按到一半强行结束助手')])
+    expect(good.some((line) => line.includes('管道一断'))).toBe(true)
   })
 
   it('quits when nobody listens any more, and when it is told nonsense', async () => {

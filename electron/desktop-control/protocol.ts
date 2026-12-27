@@ -105,7 +105,14 @@ export type AgentCommand =
   | {
     readonly op: 'click'
     readonly target: AgentTarget
-    readonly params: { readonly at: AgentPlace, readonly count: 1 | 2, readonly expect: AgentExpectation | null, readonly confirmed: AgentConfirmation | null }
+    readonly params: {
+      readonly at: AgentPlace
+      readonly count: 1 | 2
+      readonly expect: AgentExpectation | null
+      /** 外面那个按钮（见 `AgentObservation.around`）也要还是核的时候那一个。没有给 null，那现在也得没有。 */
+      readonly around: AgentExpectation | null
+      readonly confirmed: AgentConfirmation | null
+    }
   }
   | {
     /**

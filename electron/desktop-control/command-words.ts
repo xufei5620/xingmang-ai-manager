@@ -77,6 +77,25 @@ export function findRiskWord(value: string): RiskWord | null {
   return englishWords.find(({ pattern }) => pattern.test(name))?.risk ?? null
 }
 
+const statusLeads = ['已经', '尚未', '还未', '还没有', '还没', '没有', '未', '已', '待'] as const
+const statusTail = '状态'
+
+/**
+ * 是不是只说办到哪一步了：“已付款”“未审核”“付款状态”。去掉这些以后还剩着有后果的词（“未付款 去付款”），就不是。
+ * 只用来决定怎么退回去：退给 AI 换个地方点，还是停下来找客户。两样都不点，所以这里认宽了也点不下去。
+ */
+export function isStatusText(value: string): boolean {
+  const name = commandName(value)
+  if (englishWords.some(({ pattern }) => pattern.test(name))) return false
+  const compact = compactScreenText(name)
+  let rest = compact
+  for (const word of chineseWords.flatMap(({ words }) => words)) {
+    for (const lead of statusLeads) rest = rest.replaceAll(`${lead}${word}`, '|')
+    rest = rest.replaceAll(`${word}${statusTail}`, '|')
+  }
+  return rest !== compact && findRiskWord(rest) === null
+}
+
 /** 点了只是看、翻、打开一个空白的，或者能再改回来的。加词前先想：在随便哪个软件里点它，都不会办成一件事。 */
 const harmlessCommands: ReadonlySet<string> = new Set([
   '新增', '新建', '添加', '增加', '新增一行', '增加一行', '添加一行', '新增行', '添加行', '增行', '加行', '查询', '搜索', '查找', '检索', '筛选', '高级筛选', '过滤', '排序', '刷新', '取消', '关闭', '返回', '后退', '前进',
@@ -133,7 +152,7 @@ export const commandWords = { chinese: chineseWords.flatMap(({ words }) => words
 
 /** 助手照同样的词表和写法再核一遍，见 agent-rules.test-support.ts。 */
 export const commandRules = {
-  chinese: chineseWords, wholeName: [...wholeNameWords], english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands],
+  chinese: chineseWords, wholeName: [...wholeNameWords], statusLeads, statusTail, english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands],
   shortcutHint: shortcutHint.source, leadingMarks: leadingMarks.source, trailingMarks: trailingMarks.source, payAmount: payAmount.source, harmlessLeads: harmlessLeads.source, joinedCommand: joinedCommand.source,
   cancelNames: cancelNames.source, leaveNames: leaveNames.source, declineNames: declineNames.source, saveNames: saveNames.source,
   keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, overwriteWords: overwriteWords.source,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { control, inventoryWindow } from './fixtures.test-support'
+import type { DesktopToolReply } from './operator'
 import { at, createSession, findAppId, until } from './session.test-support'
 
 describe('what is asked before a step', () => {
@@ -97,6 +98,65 @@ describe('what is asked before a step', () => {
     }
   })
 
+  it('keeps apart what was typed before and after a nod to something that may not have been the button', async () => {
+    const session = createSession({ controls: [control({ ref: 'e1', role: 'edit', name: '数量', value: '' }), control({ ref: 'e2', role: 'custom', name: '提交' }), control({ ref: 'e3', name: '提交' }), control({ ref: 'e4', name: '新增' })] })
+    const { tools, reply } = await session.begin()
+    let latest = reply
+    for (const [text, replace] of [['40', true], ['50', false], ['60', true]] as const) {
+      latest = await tools.call('type', at(latest, 'e1', { text, replace }))
+      const clicking = tools.call('click', at(latest, 'e2'))
+      await session.agree()
+      latest = await clicking
+    }
+    // Without anything in between, or only the cursor put there, it is still one piece.
+    latest = await tools.call('type', at(latest, 'e1', { text: '7', replace: true }))
+    latest = await tools.call('click', at(latest, 'e1'))
+    latest = await tools.call('type', at(latest, 'e1', { text: '0' }))
+    // A click that needs no nod may have begun another one as well.
+    latest = await tools.call('click', at(latest, 'e4'))
+    latest = await tools.call('type', at(latest, 'e1', { text: '80' }))
+    const submitting = tools.call('click', at(latest, 'e3'))
+    expect(await session.shows('confirming')).toMatchObject({ detail: '窗口“出库单 - 进销存” · 填了 5 处，一共 10 字', fullText: '数量：40\n数量：50\n数量：60\n数量：70\n数量：80' })
+    await session.agree()
+    latest = await submitting
+    const again = tools.call('click', at(latest, 'e3'))
+    expect(await session.shows('confirming')).toMatchObject({ detail: '窗口“出库单 - 进销存”', fullText: null })
+    session.press('stop')
+    await again
+  })
+
+  it('tells the model to click elsewhere when what is there only says how it stands', async () => {
+    const stands = [['list-item', '张三 已付款 816.00'], ['cell', '未付款'], ['data-item', '待付款'], ['text', '已付款'], ['cell', '已审核'], ['text', '已提交'], ['cell', '付款状态']] as const
+    const session = createSession({ controls: [...stands.map(([role, name], index) => control({ ref: `e${index + 1}`, role, name })), control({ ref: 'e20', role: 'text', name: '去付款' }), control({ ref: 'e21', name: '已付款' }), control({ ref: 'e22', role: 'cell', name: '张三' }), control({ ref: 'e23', role: 'cell', name: '' }), control({ ref: 'e24', role: 'list-item', name: '2026-12-27 王五 已提交 3 张' })] })
+    const { tools, reply } = await session.begin()
+    let latest = reply
+    const settle = (clicking: Promise<DesktopToolReply>) => Promise.race([clicking, until(() => ['paused', 'confirming'].includes(session.view().state.status) && session.view().state).catch(() => null)])
+    for (const [index, [, name]] of stands.entries()) {
+      expect(await settle(tools.call('click', at(latest, `e${index + 1}`))), name).toMatchObject({ failed: true, text: expect.stringContaining('别的格子') })
+      latest = await tools.call('look', {})
+    }
+    expect(session.world.actions).toEqual([])
+    // What pays, and a button whatever it says, is still for the customer.
+    for (const ref of ['e20', 'e21']) {
+      const clicking = tools.call('click', at(latest, ref))
+      expect(await session.shows('paused')).toMatchObject({ message: '付款请您自己点，好了再继续' })
+      session.press('resume')
+      await clicking
+      latest = await tools.call('look', {})
+    }
+    expect(session.world.actions).toEqual([])
+    // Words like that on a button that deletes are that button, and other words are clicked as before.
+    session.world.seen = { around: control({ ref: 'a1', name: '删除' }) }
+    const deleting = tools.call('click', at(latest, 'e6'))
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“删除”里的“已提交”吗？' })
+    await session.agree()
+    latest = await deleting
+    session.world.seen = {}
+    // A whole line of data is only picked, whatever is in it.
+    for (const ref of ['e22', 'e23', 'e24']) latest = await tools.call('click', at(latest, ref))
+    expect(session.world.actions).toHaveLength(4)
+  })
+
   it('asks about the button around what is clicked, by the name of that button', async () => {
     const session = createSession({ controls: [control({ ref: 'e1', role: 'image', name: '' }), control({ ref: 'e2', role: 'text', name: '新增' })] })
     const { tools, reply } = await session.begin()
@@ -106,7 +166,7 @@ describe('what is asked before a step', () => {
     expect(await session.shows('confirming')).toMatchObject({ question: '替您点“删除”吗？', accept: '删除' })
     await session.agree()
     const latest = await first
-    expect(session.world.actions).toMatchObject([{ op: 'click', params: { expect: { role: 'image', name: '' }, confirmed: 'delete' } }])
+    expect(session.world.actions).toMatchObject([{ op: 'click', params: { expect: { role: 'image', name: '' }, around: { role: 'button', name: '删除' }, confirmed: 'delete' } }])
     // Another button by the time the customer nodded.
     const second = tools.call('click', at(latest, 'e2'))
     await session.shows('confirming')

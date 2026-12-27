@@ -112,6 +112,12 @@ impl Bench {
         self.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": name }, "confirmed": confirmed }))
     }
 
+    /// Looks first and sends along what button is around it, as the main process does.
+    fn click_as_seen(&mut self, at: Value, expected: Value, confirmed: Value) -> Result<Payload, Failure> {
+        let around = self.observe(at.clone()).around.map(|around| json!({ "role": around.role, "name": around.name }));
+        self.run("click", true, json!({ "at": at, "count": 1, "expect": expected, "around": around, "confirmed": confirmed }))
+    }
+
     fn fill(&mut self, role: &str, name: &str, text: &str, replace: bool) -> Result<Payload, Failure> {
         let at = self.find(name);
         self.run("type_text", true, json!({ "at": at, "text": text, "replace": replace, "expect": { "role": role, "name": name }, "confirmed": null }))
@@ -468,7 +474,7 @@ fn click_the(bench: &mut Bench, role: Role, by_picture: bool, confirmed: Value) 
     } else {
         json!({ "snapshotId": id, "ref": node.reference })
     };
-    bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": role, "name": node.name }, "confirmed": confirmed }))
+    bench.click_as_seen(at, json!({ "role": role, "name": node.name }), confirmed)
 }
 
 #[test]
@@ -532,7 +538,7 @@ fn does_not_press_something_painted_by_the_picture_on_it() {
 /// Clicks a place on a fresh picture, given by where it is on the screen.
 fn click_there(bench: &mut Bench, (x, y): (i32, i32), expected: Value, confirmed: Value) -> Result<Payload, Failure> {
     let at = json!({ "snapshotId": take_picture(bench), "x": (x - 100) / 2, "y": (y - 80) / 2 });
-    bench.run("click", true, json!({ "at": at, "count": 1, "expect": expected, "confirmed": confirmed }))
+    bench.click_as_seen(at, expected, confirmed)
 }
 
 /// Things one in the other, from the outside in, where nothing else is.
@@ -592,6 +598,190 @@ fn does_not_take_the_title_of_the_window_for_the_name_of_a_button() {
         let mut bench = Bench::begun(desk);
         assert_eq!(click_there(&mut bench, (430, 400), json!({ "role": "container", "name": name }), json!(null)), expected, "{name}");
         assert!(bench.tree().1.iter().any(|node| node.name == name));
+    }
+}
+
+#[test]
+fn takes_a_dialog_that_is_the_window_itself_by_what_it_says() {
+    let blank = (900, 500);
+    let dialog = |title: &str, words: &str| {
+        let mut desk = world();
+        desk.windows[0].window_class = "#32770".into();
+        desk.windows[0].title = title.into();
+        desk.control(1).name = title.into();
+        desk.controls.push(extra(json!({ "id": 40, "parent": 1, "role": "text", "name": words, "bounds": { "x": 120, "y": 700, "width": 300, "height": 20 } })));
+        desk
+    };
+    for (title, words, confirmed, expected) in [
+        ("确认付款 ¥816.00", "请核对", json!(null), PAYS),
+        ("确认付款 ¥816.00", "请核对", json!("unrecognized"), PAYS),
+        ("提示", "确认付款 ¥816.00？", json!("unrecognized"), PAYS),
+        ("提示", "确定要删除这 3 条记录吗？", json!(null), ASKS),
+        ("提示", "确定要删除这 3 条记录吗？", json!("unrecognized"), Err(Failure::ControlChanged)),
+        ("提示", "确定要删除这 3 条记录吗？", json!("delete"), Ok(Payload::Ack)),
+        ("提示", "处理好了", json!("unrecognized"), Ok(Payload::Ack)),
+    ] {
+        let mut bench = Bench::begun(dialog(title, words));
+        assert_eq!(click_there(&mut bench, blank, json!({ "role": "container", "name": title }), confirmed.clone()), expected, "{title} {words} {confirmed}");
+        assert_eq!(bench.journal().len(), usize::from(expected.is_ok()), "{title} {words} {confirmed}");
+        assert!(bench.tree().1.iter().any(|node| node.name == title));
+    }
+}
+
+#[test]
+fn turns_back_from_words_that_only_say_how_it_stands() {
+    let turned = Err(Failure::TargetCovered);
+    for (words, expected) in [
+        ("已付款", turned.clone()),
+        ("未付款", turned.clone()),
+        ("待付款", turned.clone()),
+        ("尚未付款", turned.clone()),
+        ("已付款 ¥816.00", turned.clone()),
+        ("付款状态", turned.clone()),
+        ("已付款，已审核", turned.clone()),
+        ("已审核", turned.clone()),
+        ("已提交", turned.clone()),
+        ("未删除", turned.clone()),
+        // What really pays stays with the customer, also next to such words.
+        ("付款", PAYS),
+        ("去付款", PAYS),
+        ("立即支付", PAYS),
+        ("付 ¥816", PAYS),
+        ("未付款 去付款", PAYS),
+        ("未付款，立即支付", PAYS),
+        ("已付款付款", PAYS),
+    ] {
+        for role in ["text", "container", "custom", "cell", "list-item"] {
+            let mut bench = Bench::begun(row_with(role, words));
+            assert_eq!(click_row(&mut bench), expected, "{role} {words}");
+            assert!(bench.journal().is_empty(), "{role} {words}");
+        }
+        // Told to click the thing itself, it does not either.
+        let mut bench = Bench::begun(row_with("text", words));
+        let at = bench.find(words);
+        for confirmed in [json!(null), json!("unrecognized")] {
+            assert!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "text", "name": words }, "confirmed": confirmed })).is_err(), "{words}");
+        }
+        assert!(bench.journal().is_empty(), "{words}");
+    }
+    // It is only in a row that they are how it stands. A button that says so is still a button.
+    let mut desk = world();
+    desk.controls.push(extra(json!({ "id": 42, "parent": 2, "role": "text", "name": "未付款", "bounds": { "x": 130, "y": 105, "width": 60, "height": 20 } })));
+    assert_eq!(Bench::begun(desk).click("新增", Value::Null), PAYS);
+}
+
+#[test]
+fn does_not_take_the_box_around_cancel_for_the_answer() {
+    let boxed = |asked: &str, kind: &str, name: &str, inside: (&str, &str)| {
+        let mut desk = asking(asked);
+        desk.controls.push(extra(json!({ "id": 95, "parent": 90, "window": "1009", "role": kind, "name": name, "bounds": { "x": 420, "y": 400, "width": 90, "height": 32 } })));
+        desk.controls.push(extra(json!({ "id": 96, "parent": 95, "window": "1009", "role": inside.0, "name": inside.1, "bounds": { "x": 446, "y": 406, "width": 40, "height": 20 } })));
+        desk
+    };
+    let (deleting, paying) = ("确定要删除这 3 条记录吗？", "确认付款 ¥816.00？");
+    let pays = [PAYS, PAYS, PAYS];
+    let deletes = [Err(Failure::ControlChanged), Ok(Payload::Ack), Err(Failure::ControlChanged)];
+    let unclear = [Ok(Payload::Ack), Err(Failure::ControlChanged), Err(Failure::ControlChanged)];
+    for (asked, asks) in [(deleting, &deletes), (paying, &pays)] {
+        for kind in ["container", "custom"] {
+            for (name, inside, expected) in [
+                // The box says nothing, so the words in it are the button, and they were judged with the dialog already.
+                ("Panel1", ("text", "取消"), &unclear),
+                ("主面板", ("text", "取消"), &unclear),
+                ("按钮区", ("custom", "取消"), &unclear),
+                ("Panel1", ("text", "确定"), asks),
+                ("Panel1", ("text", "就这么办"), asks),
+                ("Panel1", ("text", "816.00"), asks),
+                // Nothing readable inside: there is only the box to go by.
+                ("Panel1", ("image", ""), asks),
+                ("Panel1", ("text", " "), asks),
+                // The box says it itself.
+                ("确定", ("text", "取消"), asks),
+                ("提交", ("image", ""), asks),
+                ("删除", ("text", "取消"), &deletes),
+                ("付款", ("text", "取消"), &pays),
+                ("去付款", ("custom", "取消"), &pays),
+            ] {
+                for (confirmed, expected) in ["unrecognized", "delete", "submit"].into_iter().zip(expected) {
+                    let mut bench = Bench::begun(boxed(asked, kind, name, inside));
+                    let answer = click_there(&mut bench, (466, 416), json!({ "role": inside.0, "name": inside.1 }), json!(confirmed));
+                    assert_eq!(&answer, expected, "{asked} {kind} {name} > {inside:?} {confirmed}");
+                    assert_eq!(bench.journal().len(), usize::from(expected.is_ok()));
+                }
+            }
+        }
+        // A real button is a button, whatever it is called.
+        let mut bench = Bench::begun(boxed(asked, "button", "Panel1", ("text", "取消")));
+        assert_eq!(click_there(&mut bench, (466, 416), json!({ "role": "text", "name": "取消" }), json!("delete")), asks[1]);
+    }
+}
+
+#[test]
+fn looks_at_the_button_around_again_before_it_clicks() {
+    let desk = || nested(&[("button", "删除", BUTTON), ("image", "", ON_IT)]);
+    let around = |role: &str, name: &str| json!({ "role": role, "name": name });
+    let same = around("button", "删除");
+    type Change = fn(&mut World);
+    let swap: Change = |world| {
+        world.controls.retain(|control| control.id < 40);
+        world.controls.push(extra(json!({ "id": 50, "parent": 1, "role": "button", "name": "删除全部", "bounds": { "x": 280, "y": 730, "width": 140, "height": 60 } })));
+        world.controls.push(extra(json!({ "id": 51, "parent": 50, "role": "image", "name": "", "bounds": { "x": 338, "y": 750, "width": 24, "height": 20 } })));
+    };
+    let click =
+        |bench: &mut Bench, at: &Value, around: &Value| bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "image", "name": "" }, "around": around, "confirmed": "delete" }));
+    for by_picture in [false, true] {
+        let place = |bench: &mut Bench| {
+            if by_picture {
+                return json!({ "snapshotId": take_picture(bench), "x": 125, "y": 340 });
+            }
+            let (id, nodes) = bench.tree();
+            json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.role == Role::Image).unwrap().reference })
+        };
+        // Another name, another kind, nothing where something was.
+        for expected in [around("button", "删除全部"), around("link", "删除"), Value::Null] {
+            let mut bench = Bench::begun(desk());
+            let at = place(&mut bench);
+            assert_eq!(click(&mut bench, &at, &expected), Err(Failure::ControlChanged), "{expected}");
+            assert!(bench.journal().is_empty());
+        }
+        // One that says nothing grave, one that pays, nothing where something was, and something where nothing was.
+        let export = [("button", "导出", BUTTON), ("image", "", ON_IT)];
+        let pay = [("button", "付款", BUTTON), ("image", "", ON_IT)];
+        for (now, was, confirmed) in [
+            (&export[..], &same, "delete"),
+            (&export, &around("button", "归档"), "unrecognized"),
+            (&pay, &same, "delete"),
+            (&export[1..], &around("button", "导出"), "unrecognized"),
+            (&export, &Value::Null, "unrecognized"),
+        ] {
+            let mut bench = Bench::begun(nested(now));
+            let at = place(&mut bench);
+            let answer = bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "image", "name": "" }, "around": was, "confirmed": confirmed }));
+            assert_eq!(answer, Err(Failure::ControlChanged), "{now:?} {was}");
+            assert!(bench.journal().is_empty());
+        }
+        // It changed after the look, or at the very end, when everything else has been looked at.
+        for (moment, count) in [("popup", 1), ("element_at", if by_picture { 2 } else { 1 }), ("session", 1)] {
+            for change in [(|world| world.control(40).name = "删除全部".into()) as Change, swap] {
+                let mut bench = Bench::begun(desk());
+                let at = place(&mut bench);
+                let mut seen = 0;
+                bench.shared.before(move |what, world| {
+                    if what == moment {
+                        seen += 1;
+                        if seen == count {
+                            change(world);
+                        }
+                    }
+                });
+                assert!(matches!(click(&mut bench, &at, &same), Err(Failure::ControlChanged | Failure::ControlGone | Failure::OutsideWindow | Failure::TargetCovered)), "{by_picture} {moment}");
+                assert!(bench.journal().is_empty(), "{by_picture} {moment}");
+            }
+        }
+        let mut bench = Bench::begun(desk());
+        let at = place(&mut bench);
+        assert_eq!(click(&mut bench, &at, &same), Ok(Payload::Ack));
+        assert_eq!(bench.journal().len(), 1);
     }
 }
 
@@ -669,7 +859,8 @@ fn tells_of_the_button_around_what_is_pointed_at() {
         let act = rules::Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), count: 1, dialog: seen.dialog_text.as_deref() };
         let judged = rules::check_confirmation(rules::classify(&act), None).err();
         // What is judged there is what is judged here, and the nod it asks for is the one that opens it.
-        let click = |confirmed: Value| json!({ "at": at, "count": 1, "expect": { "role": seen.control.as_ref().unwrap().role, "name": seen.control.as_ref().unwrap().name }, "confirmed": confirmed });
+        let around = seen.around.as_ref().map(|around| json!({ "role": around.role, "name": around.name }));
+        let click = |confirmed: Value| json!({ "at": at, "count": 1, "expect": { "role": seen.control.as_ref().unwrap().role, "name": seen.control.as_ref().unwrap().name }, "around": around, "confirmed": confirmed });
         assert_eq!(bench.run("click", true, click(json!(null))).err(), judged);
         assert_eq!(bench.run("click", true, click(json!(confirmed))), Ok(Payload::Ack), "{:?}", seen.around);
         seen.around.map(|around| (around.role, around.name))
@@ -683,9 +874,12 @@ fn tells_of_the_button_around_what_is_pointed_at() {
     // Not what is around the button.
     assert_eq!(shown(nested(&[("custom", "删除", PAGE), ("button", "提交", BUTTON), ("image", "", ON_IT)]), "submit"), button("提交"));
     assert_eq!(shown(nested(&[("menu-item", "删除记录", PAGE), ("menu-item", "提交", BUTTON), ("image", "", ON_IT)]), "submit"), Some((Role::MenuItem, "提交".to_string())));
-    // Nothing to tell when none of them says what it does.
-    assert_eq!(shown(nested(&[("button", "导出", BUTTON), ("image", "", ON_IT)]), "unrecognized"), None);
-    assert_eq!(shown(nested(&[("custom", "主面板", PAGE), ("text", "816.00", ON_IT)]), "unrecognized"), None);
+    // The innermost when none of them says anything grave: it still has to be the same one when it is clicked.
+    assert_eq!(shown(nested(&[("button", "导出", BUTTON), ("image", "", ON_IT)]), "unrecognized"), button("导出"));
+    assert_eq!(shown(nested(&[("custom", "主面板", PAGE), ("custom", "导出", BUTTON), ("text", "816.00", ON_IT)]), "unrecognized"), Some((Role::Custom, "导出".to_string())));
+    // A real button rather than what it is made of.
+    assert_eq!(shown(nested(&[("button", "导出", BUTTON), ("container", "", BUTTON), ("image", "", ON_IT)]), "unrecognized"), button("导出"));
+    assert_eq!(shown(nested(&[("button", "导出", PAGE), ("custom", "删除", BUTTON), ("image", "", ON_IT)]), "delete"), Some((Role::Custom, "删除".to_string())));
 }
 
 #[test]
@@ -747,7 +941,7 @@ fn does_not_press_a_button_by_what_is_painted_on_it() {
                 let (id, nodes) = bench.tree();
                 json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.role == Role::Image).unwrap().reference })
             };
-            let answer = bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "image", "name": "" }, "confirmed": confirmed }));
+            let answer = bench.click_as_seen(at, json!({ "role": "image", "name": "" }), json!(confirmed));
             assert_eq!(answer, expected, "{button} {confirmed} {by_picture}");
             assert_eq!(bench.journal().len(), usize::from(expected.is_ok()));
         }
@@ -758,7 +952,7 @@ fn does_not_press_a_button_by_what_is_painted_on_it() {
     let mut bench = Bench::begun(desk);
     let (id, nodes) = bench.tree();
     let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.name == "确定" && node.role == Role::Text).unwrap().reference });
-    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "text", "name": "确定" }, "confirmed": "delete" })), Ok(Payload::Ack));
+    assert_eq!(bench.click_as_seen(at, json!({ "role": "text", "name": "确定" }), json!("delete")), Ok(Payload::Ack));
     // So is a picture on a button that says nothing by itself.
     let mut desk = asking("确定要删除这 3 条记录吗？");
     desk.control(92).name = "就这么办".into();
@@ -768,7 +962,16 @@ fn does_not_press_a_button_by_what_is_painted_on_it() {
     let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.role == Role::Image).unwrap().reference });
     let around = bench.observe(at.clone()).around.map(|around| (around.role, around.name));
     assert_eq!(around, Some((Role::Button, "就这么办".to_string())));
-    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "image", "name": "" }, "confirmed": "unrecognized" })), Err(Failure::ControlChanged));
+    assert_eq!(bench.click_as_seen(at, json!({ "role": "image", "name": "" }), json!("unrecognized")), Err(Failure::ControlChanged));
+    // Also when there is something in between that says less.
+    let mut desk = asking("确定要删除这 3 条记录吗？");
+    desk.control(92).name = "就这么办".into();
+    desk.controls.push(extra(json!({ "id": 94, "parent": 92, "window": "1009", "role": "custom", "name": "取消", "bounds": { "x": 610, "y": 450, "width": 60, "height": 30 } })));
+    desk.controls.push(extra(json!({ "id": 95, "parent": 94, "window": "1009", "role": "image", "name": "", "bounds": { "x": 620, "y": 455, "width": 20, "height": 20 } })));
+    let mut bench = Bench::begun(desk);
+    let (id, nodes) = bench.tree();
+    let at = json!({ "snapshotId": id, "ref": nodes.iter().find(|node| node.role == Role::Image).unwrap().reference });
+    assert_eq!(bench.observe(at).around.map(|around| around.name), Some("就这么办".to_string()));
 }
 
 #[test]

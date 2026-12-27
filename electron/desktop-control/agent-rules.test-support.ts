@@ -1,5 +1,5 @@
 import { blockedProgramRules, classifyBlockedProgram, type BlockedProgramFacts } from './blocked-programs'
-import { commandRules, commandWords, findRiskWord, isHarmlessCommand, readRetreat } from './command-words'
+import { commandRules, commandWords, findRiskWord, isHarmlessCommand, isStatusText, readRetreat } from './command-words'
 import { control, inventoryWindow, observation, ownProgram } from './fixtures.test-support'
 import { formulaRules, mayReachOutside } from './formulas'
 import { listDesktopKeys, resolveDesktopKey } from './keys'
@@ -63,6 +63,11 @@ function commandNames(): readonly string[] {
   return [...commandWords.chinese, ...commandWords.harmless, ...extraNames, ...commandWords.chinese.map((word) => `批量${word}(D)`), ...commandWords.harmless.map((word) => `${word}客户`)]
 }
 
+const stands = [
+  '已付款', '未付款', '待付款', '已经付款', '尚未付款', '还没有付款', '已付', '已付 ¥816', '已付¥816.00', '付款状态', '付款状态 行 0', '张三 已付款 816.00', '已付款，已审核', '已审核', '未审核', '已提交(王五)', '已删除', '未发货/未付款', '已結清', '已 付 款', '已\u200b付款', '待下单',
+  '付款', '去付款', '立即支付', '付 ¥816', '未付款 去付款', '未付款，立即支付', '已付款付款', '付款已', '付款方式', '已付款 Pay now', '未支付 delete', '取消付款', '已', '状态', '未', '张三', '导出', '已读', '', '…', '已付款|付款', '招待付款', '付未付款款',
+]
+
 const titles = [
   '出库单 - 进销存', '登录 - 进销存', '修改密码', '收银台', '支付宝 - 付款码', '驗證碼', '銀行卡管理', 'Sign in - App', 'design insights', 'Log on to server', 'my_password.txt', 'payment-list', 'Banking', 'embanking', 'wallet', 'OTP', 'laptop', 'potpourri',
   '登 录', '登\u200b录', 'ｌｏｇｉｎ', 'PayPal', 'pay pal', 'Checkout', 'cvv', '私钥导出', '库存报表', '', 'Microsoft Excel - 单价.xlsx', 'pass-word', 'verification code', 'secret key', 'keyboard',
@@ -113,7 +118,7 @@ function actions(): readonly RiskyAction[] {
   const names = ['保存', '提交', '付款', '删除', '新增', '导出', '确定', '取消', '否', '', '这是一行很长的备注提交说明', '付款方式：月结，三十天']
   const presses = agentControlRoles.flatMap((role) => names.map((name) => control({ role, name })))
   const inside = (['text', 'image', 'custom', 'container', 'edit', 'list-item', 'cell'] as const).flatMap((role) => ['提交', '删除', '新增', '取消', ''].map((name) => control({ role, name })))
-  const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', ''].map((name) => control({ role, name })))
+  const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '否', ''].map((name) => control({ role, name })))
   return [
     ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, dialogText }))),
     ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, dialogText: null })),
@@ -166,6 +171,7 @@ export function buildAgentExamples(): unknown {
   return {
     text: [...new Set(texts)].filter((value) => /[^\u4e00-\u9fff]/.test(value)).map((value) => [value, normalizeScreenText(value), compactScreenText(value)]),
     commands: commandNames().map((value) => [value, findRiskWord(value), isHarmlessCommand(value)]),
+    statuses: [...stands, ...commandWords.chinese.flatMap((word) => [`已${word}`, `${word}状态`, `已${word}${word}`])].map((value) => [value, isStatusText(value)]),
     retreats: retreatNames.flatMap((name) => dialogs.flatMap((dialog) => ([null, 'payment', 'delete'] as const).map((risk) => [name, dialog, risk, readRetreat(name, dialog, risk)]))),
     screens: titles.map((value) => [value, findSensitiveScreenText(value)]),
     ownDirectory: ownProgram.installDirectory,

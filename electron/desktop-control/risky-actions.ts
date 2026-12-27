@@ -1,4 +1,4 @@
-import { findRiskWord, isHarmlessCommand, readRetreat, type RiskWord } from './command-words'
+import { findRiskWord, isHarmlessCommand, isStatusText, readRetreat, type RiskWord } from './command-words'
 import { mayReachOutside } from './formulas'
 import type { DesktopKeyEffect } from './keys'
 import type { AgentConfirmation, AgentControl, AgentObservation } from './protocol'
@@ -88,9 +88,29 @@ function weigh(risk: ActionRisk): number {
   return risk.kind === 'delete' ? 2 : risk.kind === 'submit' ? 1 : 0
 }
 
+/**
+ * 弹窗问着删除，里面的字不管叫什么都当成同意。外面的框框（“Panel1”）不能这么算：它的名字没说办什么事，
+ * 里面写着“取消”的那段字才是按钮，已经连着弹窗判过了。里面那个读不出名字的，没有别的可看，还是照弹窗判。
+ */
+function weighAround(around: AgentControl, control: AgentControl | null, dialogText: string | null): number {
+  const drawn = control !== null && (opaqueRoles.has(control.role) || control.role === 'text' || control.role === 'image')
+  const spoken = drawn && compactScreenText(control.name) !== ''
+  if (spoken && opaqueRoles.has(around.role) && findRiskWord(around.name) === null && readRetreat(around.name, dialogText, null) === null) return 0
+  return weigh(classifyPress(around, dialogText))
+}
+
 /** 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就算点了它。判断照它来，问客户时说的也是它的名字。 */
 export function pickPressed({ control, around, dialogText }: Pick<Extract<RiskyAction, { readonly type: 'click' }>, 'control' | 'around' | 'dialogText'>): AgentControl | null {
-  return around && weigh(classifyPress(around, dialogText)) > weigh(classifyPress(control, dialogText)) ? around : control
+  return around && weighAround(around, control, dialogText) > weigh(classifyPress(control, dialogText)) ? around : control
+}
+
+/**
+ * 一行、一格、一段字，只说办到哪一步（“已付款”）。点它办不成事，不该停下来请客户付款，也不拿去问：退回去让 AI 点别的格。
+ * 按钮不算，按钮上写什么都照原来的办。
+ */
+export function tellsStatusOnly(control: AgentControl | null, risk: ActionRisk): boolean {
+  if (!control || risk.level === 'plain' || (risk.level === 'confirm' && risk.kind === 'unrecognized')) return false
+  return (rowRoles.has(control.role) || control.role === 'text') && isStatusText(control.name)
 }
 
 /** 是不是说不清到底是不是按钮的一整块。 */

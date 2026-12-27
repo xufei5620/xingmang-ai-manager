@@ -13,7 +13,7 @@ import {
   agentPayloadLimits, type AgentCommand, type AgentConfirmation, type AgentControl, type AgentFailureCode, type AgentObservation, type AgentPayloadOf, type AgentPlace, type AgentRect,
   type AgentTarget, type AgentWindow,
 } from './protocol'
-import { buildRepeatKey, classifyActionRisk, describeConfirmation, isOpaque, pickPressed, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
+import { buildRepeatKey, classifyActionRisk, describeConfirmation, isOpaque, pickPressed, tellsStatusOnly, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
 import { describeAppList, describeScreen } from './screen-report'
 import { displayScreenText } from './screen-text'
 import { checkTarget, identifyWindow, inspectOperableWindow, type TargetAction, type TargetRules, type TargetVerdict } from './target-check'
@@ -194,8 +194,8 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     let progress: DesktopOperationProgress | null = null
     let step: string | null = null
     let note: string | null = null
-    /** 从上一次提交以后填的，问客户时一起写出来。同一个框接着填的合在一起。 */
-    let typed: readonly (TypedText & { readonly place: string })[] = []
+    /** 从上一次提交以后填的，问客户时一起写出来。同一个框接着填的合在一起。`handed` 是填完以后又点过别处、点过头的，可能已经交出去了。 */
+    let typed: readonly (TypedText & { readonly place: string, readonly handed?: boolean })[] = []
     /** 认不出名字、客户已经点过头的那些按钮，只在这一次操控里算。 */
     const approved = new Set<string>()
     /** AI 手里的那一份。`popup` 是看的时候前面有没有小窗口：后来冒出来一个，照着原来的位置点就点到它上面去了。 */
@@ -481,12 +481,17 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       return { type: 'click', count, control, around, dialogText }
     }
 
-    /** 在同一个框里接着填的，跟上一段合成一段；`replace` 是把刚填的换掉。隔了别的框就另起一段，宁可多写，不能漏写。 */
+    function boxOf(control: AgentControl | null): string {
+      return JSON.stringify([control?.role, control?.name, control?.bounds])
+    }
+
+    /** 在同一个框里接着填的，跟上一段合成一段；`replace` 是把刚填的换掉。中间点过别处的就另起一段，宁可多写，不能漏写。 */
     function withTyped(action: Extract<OperatedAction, { readonly type: 'type' }>, control: AgentControl | null): typeof typed {
-      const place = JSON.stringify([control?.role, control?.name, control?.bounds])
+      const place = boxOf(control)
       const last = typed.at(-1)
-      const text = last?.place === place && !action.replace ? last.text + action.text : action.text
-      return [...(last?.place === place ? typed.slice(0, -1) : typed), { place, field: control?.name ?? '', text }]
+      const goesOn = last?.place === place && !last.handed
+      const text = goesOn && !action.replace ? last.text + action.text : action.text
+      return [...(goesOn ? typed.slice(0, -1) : typed), { place, field: control?.name ?? '', text }]
     }
 
     /** 停在操作条上问。客户点了同意、手停下来才回来；不同意、没回答都是停掉整个操控。 */
@@ -503,13 +508,14 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     }
 
     function buildCommand(action: OperatedAction, seen: AgentObservation, confirmed: AgentConfirmation | null): OperationCommand {
-      const control = seen.control && { role: seen.control.role, name: seen.control.name }
-      if (action.type === 'click') return { op: 'click', target, params: { at: action.at, count: action.count, expect: control, confirmed } }
+      const expected = (shown: AgentControl | null) => shown && { role: shown.role, name: shown.name }
+      const control = expected(seen.control)
+      if (action.type === 'click') return { op: 'click', target, params: { at: action.at, count: action.count, expect: control, around: expected(seen.around), confirmed } }
       if (action.type === 'type') {
         if (!control) throw new AgentError('control_gone')
         return { op: 'type_text', target, params: { at: action.at, text: action.text, replace: action.replace, expect: control, confirmed } }
       }
-      if (action.type === 'key') return { op: 'hotkey', target, params: { keys: action.key.keys, expect: seen.focused && { role: seen.focused.role, name: seen.focused.name }, confirmed } }
+      if (action.type === 'key') return { op: 'hotkey', target, params: { keys: action.key.keys, expect: expected(seen.focused), confirmed } }
       return { op: 'scroll', target, params: { at: action.at, direction: action.direction, amount: action.amount } }
     }
 
@@ -534,12 +540,13 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       if (action.type === 'type' && action.text.includes('\n') && aimed?.role !== 'document') throw new AgentError('line_break')
 
       const risk = assess(action, seen)
+      const pressed = action.type === 'click' ? pickPressed(describeClick(action, seen)) : aimed
+      if (action.type === 'click' && pressed === aimed && tellsStatusOnly(aimed, risk)) throw new AgentError('target_covered')
       if (risk.level === 'hand-over') {
         pause('hand-over', risk.reason === 'payment' ? customerCopy.handOverPayment : customerCopy.handOverSecret)
         return look(providerCopy.handedOver)
       }
       let confirmed: AgentConfirmation | null = null
-      const pressed = action.type === 'click' ? pickPressed(describeClick(action, seen)) : aimed
       const repeatKey = action.type === 'click' ? buildRepeatKey(describeClick(action, seen), risk, seen) : null
       if (risk.level === 'confirm' && repeatKey !== null && approved.has(repeatKey)) {
         confirmed = risk.kind
@@ -559,6 +566,8 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       const command = buildCommand(action, seen, confirmed)
       // 先记着再发：填到一半被打断、说没填成的，可能已经写进去一部分，问客户时宁可多写。
       if (action.type === 'type') typed = withTyped(action, aimed)
+      // 40 填完点了一下，同一个框里再填 50，是两回，不能连成 4050。
+      else if (confirmed || (action.type === 'click' && boxOf(aimed) !== typed.at(-1)?.place)) typed = typed.map((item) => ({ ...item, handed: true }))
       const answer = await attempt(command)
       if ('yielded' in answer) {
         snapshots = {}

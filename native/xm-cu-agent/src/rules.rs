@@ -64,6 +64,8 @@ struct Commands {
     chinese: Vec<RiskWords>,
     whole_name: HashSet<String>,
     english: Vec<RiskPattern>,
+    status_leads: Vec<String>,
+    status_tail: String,
     harmless: HashSet<String>,
     shortcut_hint: String,
     leading_marks: String,
@@ -478,6 +480,24 @@ pub fn find_risk_word(value: &str) -> Option<Word> {
     RULES.commands.iter().find(|(_, words)| words.is_match(&name)).map(|(risk, _)| *risk)
 }
 
+/// 只说办到哪一步了：“已付款”“未审核”“付款状态”。只用来决定怎么退回去，两样都不点。
+pub fn is_status_text(value: &str) -> bool {
+    let commands = &RULES.source.commands;
+    let name = command_name(value);
+    if RULES.commands.iter().any(|(_, words)| words.is_match(&name)) {
+        return false;
+    }
+    let text = compact(&name);
+    let mut rest = text.clone();
+    for word in commands.chinese.iter().flat_map(|entry| &entry.words).filter(|word| text.contains(word.as_str())) {
+        for lead in &commands.status_leads {
+            rest = rest.replace(&format!("{lead}{word}"), "|");
+        }
+        rest = rest.replace(&format!("{word}{}", commands.status_tail), "|");
+    }
+    rest != text && find_risk_word(&rest).is_none()
+}
+
 pub fn is_harmless_command(value: &str) -> bool {
     let harmless = &RULES.source.commands.harmless;
     let name = command_name(value);
@@ -691,9 +711,21 @@ pub fn weigh(control: Option<&Control>, dialog: Option<&str>) -> u8 {
     }
 }
 
+/// 外面的框框、自己画的块，名字没说办什么事（“Panel1”）的，不拿弹窗的话去判它：里面写着“取消”的那段字才是按钮，
+/// 已经连着弹窗判过了。里面那个读不出名字的，没有别的可看，还是照弹窗判。
+pub fn weigh_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> u8 {
+    let opaque = &RULES.source.risks.opaque_roles;
+    let drawn = |role: Role| opaque.contains(&role) || matches!(role, Role::Text | Role::Image);
+    let spoken = control.is_some_and(|control| drawn(control.role) && !compact(&control.name).is_empty());
+    if spoken && opaque.contains(&around.role) && find_risk_word(&around.name).is_none() && read_retreat(&around.name, dialog, None).is_none() {
+        return 0;
+    }
+    weigh(Some(around), dialog)
+}
+
 /// 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就算点了它。
 fn pick_pressed<'a>(control: Option<&'a Control>, around: Option<&'a Control>, dialog: Option<&str>) -> Option<&'a Control> {
-    if around.is_some() && weigh(around, dialog) > weigh(control, dialog) { around } else { control }
+    if around.is_some_and(|around| weigh_around(around, control, dialog) > weigh(control, dialog)) { around } else { control }
 }
 
 pub fn classify(act: &Act) -> Risk {

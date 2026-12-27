@@ -79,6 +79,9 @@ fn reads_buttons_the_same_way() {
             .map(|row| format!("{row:?} -> {:?} {}", rules::find_risk_word(&row.0), rules::is_harmless_command(&row.0)))
             .collect(),
     );
+    let rows: Vec<(String, bool)> = examples("statuses");
+    assert!(rows.len() > 500);
+    expect_none("statuses", rows.iter().filter(|(value, status)| rules::is_status_text(value) != *status).map(|row| format!("{row:?}")).collect());
     type Row = (String, Option<String>, Option<Word>, Option<Retreat>);
     let rows: Vec<Row> = examples("retreats");
     expect_none("retreats", rows.iter().filter(|(name, dialog, risk, expected)| rules::read_retreat(name, dialog.as_deref(), *risk) != *expected).map(|row| format!("{row:?}")).collect());

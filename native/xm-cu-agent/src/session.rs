@@ -33,6 +33,11 @@ const MAX_LAYERS: usize = 12;
 const BUTTON_HEIGHTS: i32 = 5;
 const BUTTON_WIDTHS: i32 = 30;
 const BUTTON_HEIGHT: i32 = 160;
+/// 系统对话框的窗口种类。
+const DIALOG: &str = "#32770";
+
+/// 要点的位置，和刚刚在那里读到的控件。
+type Landing<Node> = ((i32, i32), Option<Element<Node>>);
 
 struct Tree<Node> {
     id: String,
@@ -142,6 +147,16 @@ fn check_expected(expected: Option<&Expectation>, found: Option<&Control>) -> Re
     }
 }
 
+/// 外面那个按钮也一样。一边有、一边没有，也算换了。
+fn check_around(expected: Option<&Expectation>, found: Option<&Control>) -> Result<(), Failure> {
+    let kept = match (expected, found) {
+        (None, None) => true,
+        (Some(expected), Some(found)) => expected.role == found.role && expected.name == found.name,
+        _ => false,
+    };
+    if kept { Ok(()) } else { Err(Failure::ControlChanged) }
+}
+
 fn check_enabled(control: Option<&Control>) -> Result<(), Failure> {
     if control.is_some_and(|control| !control.enabled) { Err(Failure::ControlDisabled) } else { Ok(()) }
 }
@@ -206,6 +221,8 @@ fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool
     match rules::classify(&Act::Click { control: Some(&describe(layer, String::new(), 0)), around: None, count: 1, dialog: None }) {
         Risk::Plain | Risk::Confirm(Confirmation::Unrecognized) => {}
         Risk::Confirm(kind) if confirmed == Some(kind) => {}
+        // 一行中间写着“已付款”“未付款”，只是说办到哪一步。不点，也不用停下来请客户付款，让 AI 换一格点。
+        Risk::Payment if row && rules::is_status_text(&layer.name) => return Err(Failure::TargetCovered),
         // 写着删除、提交，客户没有答应过。主进程只看得到目标，问不到它，所以让 AI 直接去点它自己，那时候再问。
         Risk::Confirm(_) => return Err(Failure::TargetCovered),
         risk => rules::check_confirmation(risk, confirmed)?,
@@ -478,13 +495,18 @@ impl<D: Desktop> Operator<D> {
             None => None,
         };
         let focused = self.desktop.focused(target.process_id);
-        let itself = self.desktop.root(&target.window_id).map(|root| root.node);
+        let itself = self.window_itself(&seen.window);
         seen.control = aimed.and_then(|aimed| control.as_ref().map(|control| self.describe_shown(control, aimed.reference.clone(), itself.as_ref())));
         seen.focused = focused.as_ref().map(|focused| self.describe_shown(focused, "f1".into(), itself.as_ref()));
         // 读弹窗里的字可能要一两秒。这之后控件都要再读一遍才能动。
         seen.dialog_text = self.read_dialog(&seen);
         seen.around = control.as_ref().and_then(|control| self.look_around(control, itself.as_ref(), seen.dialog_text.as_deref()));
         Ok(Look { seen, control, focused })
+    }
+
+    /// 主窗口自己是哪一个，它的名字只是标题。系统的对话框当主窗口用的不算：它的标题就是在问什么，照它写着的判。
+    fn window_itself(&mut self, window: &Window) -> Option<D::Node> {
+        if window.window_class == DIALOG { None } else { self.desktop.root(&window.window_id).map(|root| root.node) }
     }
 
     /// 要报给主进程的样子。主窗口自己（`itself`）的名字就是标题，“付款单”说的是这个窗口，不是空白处有个付款的按钮，所以不报。
@@ -497,7 +519,8 @@ impl<D: Desktop> Operator<D> {
     }
 
     /// 要点的是按钮上的字、图时，办的是外面那个按钮的事。往外找到真的按钮为止，把说了算的那一个报给主进程：
-    /// 两边照它判，客户看到的也是它的名字。有好几层就报最重的，都说不出办什么事的不报。
+    /// 两边照它判，客户看到的也是它的名字。有好几层就报最重的，一样重就报最里面的。
+    /// 都说不出办什么事的也报，有真的按钮就报按钮：点之前要对得上还是这一个。
     ///
     /// 自己画的一整块、跟按钮差不多大的框框也算按钮，不过只在要点的本来就说不清是什么的时候才算，隔着别的东西的也不算：
     /// 整页都是画出来的软件，页面叫“付款单”，里面的输入框、列表照样要能点。隔了一层框框的，再往外也只认跟按钮差不多大的。
@@ -505,6 +528,7 @@ impl<D: Desktop> Operator<D> {
         if check_inside(control.role).is_err() {
             return None;
         }
+        let inside = describe(control, String::new(), 0);
         let mut drawn = is_drawn(control.role) || matches!(control.role, Role::Text | Role::Image);
         let mut boxed = false;
         let mut gravest: Option<Control> = None;
@@ -520,7 +544,8 @@ impl<D: Desktop> Operator<D> {
             drawn = drawn && matches!(around.role, Role::Custom | Role::Image | Role::Text | Role::Container) && (!boxed || is_button_around(&around, control));
             if button || drawn {
                 let shown = describe(&around, "a1".into(), 0);
-                if rules::weigh(Some(&shown), dialog) > gravest.as_ref().map_or(0, |gravest| rules::weigh(Some(gravest), dialog)) {
+                let weigh = |around: &Control| rules::weigh_around(around, Some(&inside), dialog);
+                if gravest.as_ref().is_none_or(|gravest| weigh(&shown) > weigh(gravest) || (button && weigh(gravest) == 0)) {
                     gravest = Some(shown);
                 }
             }
@@ -534,7 +559,7 @@ impl<D: Desktop> Operator<D> {
 
     /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。
     fn read_dialog(&mut self, seen: &Observation) -> Option<String> {
-        let window = seen.popup.as_ref().or_else(|| (seen.window.window_class == "#32770").then_some(&seen.window))?;
+        let window = seen.popup.as_ref().or_else(|| (seen.window.window_class == DIALOG).then_some(&seen.window))?;
         let mut parts = vec![window.title.clone()];
         let mut waiting: Vec<Element<D::Node>> = self.desktop.root(&window.window_id).into_iter().collect();
         let mut visited = 0;
@@ -575,7 +600,7 @@ impl<D: Desktop> Operator<D> {
         let seen = self.verify(target, None, Aim::Look, None)?.seen;
         let popup = seen.popup.as_ref().map(|popup| popup.window_id.clone());
         let main = self.desktop.root(&target.window_id).ok_or(Failure::TargetGone)?;
-        let itself = main.node.clone();
+        let itself = self.window_itself(&seen.window);
         // 前面有小窗口、主窗口又点不动的，只看小窗口。
         let mut roots = Vec::new();
         if let Some(id) = &popup {
@@ -600,7 +625,7 @@ impl<D: Desktop> Operator<D> {
             // 看不见的不列，没名字的框框不列，主窗口自己也不列（它的名字就是标题），它们里面的照样往下找。
             let listed = element.bounds.is_some()
                 && (element.role != Role::Container || !element.name.trim().is_empty() || element.value.is_some())
-                && !(is_drawn(element.role) && self.desktop.same(&itself, &element.node));
+                && !(is_drawn(element.role) && itself.as_ref().is_some_and(|itself| self.desktop.same(itself, &element.node)));
             if listed {
                 shown.push(describe(&element, format!("e{}", nodes.len() + 1), depth));
                 nodes.push(element.node.clone());
@@ -652,21 +677,21 @@ impl<D: Desktop> Operator<D> {
         gate.send(seq, events, || last_look(desktop, target, last))
     }
 
-    /// 核完了，弹窗里的字也读完了，再读一遍那个位置上现在是什么。跟核的不一样就不动，一样就给回要点哪。
-    fn check_landing(&mut self, aimed: &Aimed<D::Node>, control: Option<&Element<D::Node>>, purpose: Purpose) -> Result<(i32, i32), Failure> {
+    /// 核完了，弹窗里的字也读完了，再读一遍那个位置上现在是什么。跟核的不一样就不动，一样就给回要点哪、刚读到的那个控件。
+    fn check_landing(&mut self, aimed: &Aimed<D::Node>, control: Option<&Element<D::Node>>, purpose: Purpose) -> Result<Landing<D::Node>, Failure> {
         let point = aimed.point.ok_or(Failure::OutsideWindow)?;
         let landed = self.desktop.element_at(point.0, point.1);
         // 照图点、那个位置上什么都读不出来的：客户点过头，现在也还得读不出来。
         let Some(control) = control else {
             return match (aimed.named, landed) {
                 (true, _) => Err(Failure::ControlGone),
-                (false, None) => Ok(point),
+                (false, None) => Ok((point, None)),
                 (false, Some(_)) => Err(Failure::ControlChanged),
             };
         };
         let Some(landed) = landed else { return Err(if aimed.named { Failure::TargetCovered } else { Failure::ControlChanged }) };
         if !aimed.named || self.desktop.same(&landed.node, &control.node) {
-            return check_same(&landed, control).map(|()| point);
+            return check_same(&landed, control).map(|()| (point, Some(landed)));
         }
         // 同一个窗口里也会互相盖着：往外找不到目标的，那个位置上就是别的控件，点下去就点到别的上面了。
         let layers = self.layers_up_to(landed, control).ok_or(Failure::TargetCovered)?;
@@ -674,7 +699,7 @@ impl<D: Desktop> Operator<D> {
             check_layer(layer, control, depth == 0, purpose)?;
         }
         let now = self.desktop.refresh(&control.node).ok_or(Failure::ControlGone)?;
-        check_same(&now, control).map(|()| point)
+        check_same(&now, control).map(|()| (point, Some(now)))
     }
 
     /// 从落点往外，到目标为止的每一层，目标自己不在里面。中间有一层读不出来、层数太多，都给 `None`。
@@ -697,10 +722,15 @@ impl<D: Desktop> Operator<D> {
         let aimed = self.locate(target, &params.at)?;
         let Look { seen, control, .. } = self.verify(target, Some(&aimed), Aim::Input { pointed: true }, Some(&aimed.popup))?;
         check_expected(params.expect.as_ref(), seen.control.as_ref())?;
+        check_around(params.around.as_ref(), seen.around.as_ref())?;
         check_enabled(seen.control.as_ref())?;
         let act = Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), count: params.count, dialog: seen.dialog_text.as_deref() };
         rules::check_confirmation(rules::classify(&act), params.confirmed)?;
-        let point = self.check_landing(&aimed, control.as_ref(), Purpose::Press(params.confirmed))?;
+        let (point, landed) = self.check_landing(&aimed, control.as_ref(), Purpose::Press(params.confirmed))?;
+        // 读弹窗里的字花掉的那一会儿，外面的按钮也可能换了。从刚读到的那个控件往外再看一遍。
+        let itself = self.window_itself(&seen.window);
+        let around = landed.and_then(|landed| self.look_around(&landed, itself.as_ref(), seen.dialog_text.as_deref()));
+        check_around(params.around.as_ref(), around.as_ref())?;
         self.gate.spend(seq)?;
         self.press_at(seq, target, &Layout::of(&seen), point, params.count)?;
         self.forget();
@@ -799,7 +829,7 @@ impl<D: Desktop> Operator<D> {
             return Err(Failure::LineBreak);
         }
         rules::check_confirmation(rules::classify(&Act::Type { control: Some(&control), text, replace: params.replace }), params.confirmed)?;
-        let point = self.check_landing(&aimed, Some(&element), Purpose::Write)?;
+        let (point, _) = self.check_landing(&aimed, Some(&element), Purpose::Write)?;
         self.gate.spend(seq)?;
         // 往下每一下都可能已经写进去一点，手里那份画面先作废。
         self.forget();
