@@ -162,7 +162,7 @@ describe('words that were not sent', () => {
     expect(handed).toEqual([{ conversationId: 'talk-1', text: '后面写的' }])
 
     handed.length = 0
-    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', '没有发送'))
+    sendMessage.mockResolvedValueOnce(uiErr('NETWORK_ERROR', '没有发送'))
     session.send('talk-1')
     await settle()
     session.setText('talk-1', '另一句')
@@ -299,7 +299,7 @@ describe('words that were not sent', () => {
 
     async function openWithChoices(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {}) {
       const opened = await openWithDrafts(saved, {
-        listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 10 } })])),
+        listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 8 } })])),
         selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } as never),
         selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'f1', displayName: '网店', isDefaultWorkspace: false } } as never),
         ...chat,
