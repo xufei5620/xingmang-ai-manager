@@ -8,7 +8,7 @@ import type {
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ResolvedNativeChatAttachment } from './attachments'
-import { checkFields, failure, reject, sameOwner, ServiceFault, validId, type ChatScope } from './service-scope'
+import { checkFields, failure, reject, sameOwner, validId, type ChatScope } from './service-scope'
 
 // The renderer only learns a number, a name and a size. Paths and contents
 // come from the system dialog or the clipboard and stay in this process. They
@@ -16,6 +16,8 @@ import { checkFields, failure, reject, sameOwner, ServiceFault, validId, type Ch
 
 export interface NativeChatAttachmentHost {
   readonly codec: ChatImageCodec
+  /** How large a file is and how it begins, however large it is. */
+  inspectFile(filePath: string, headBytes: number): Promise<{ readonly size: number; readonly head: Buffer }>
   readLocalFile(filePath: string, maximumBytes: number): Promise<Buffer>
   /** Opens the system dialog. Absolute paths, or an empty list if the customer changed their mind. */
   pickFiles(kinds: ChatAttachmentLimits['allowedKinds']): Promise<readonly string[]>
@@ -63,6 +65,28 @@ export function decodeAttachmentText(bytes: Buffer): string | null {
   return null
 }
 
+const pictureExtensions = new Set(['.png', '.jpg', '.jpeg', '.jfif', '.webp', '.gif', '.bmp', '.heic', '.heif', '.avif', '.tif', '.tiff'])
+const headBytes = 16
+
+/**
+ * What a file is, by how it begins: a picture that can be added, one of a kind
+ * that cannot, or something else. Customers rename files, so the name does not count.
+ */
+function inspectPictureHead(head: Buffer): 'usable' | 'other-kind' | null {
+  const text = head.toString('latin1')
+  if (text.startsWith('\x89PNG\r\n\x1a\n') || text.startsWith('\xff\xd8\xff') || (text.startsWith('RIFF') && text.startsWith('WEBP', 8))) return 'usable'
+  if (/^GIF8[79]a/.test(text) || text.startsWith('II*\0') || text.startsWith('MM\0*') || /^BM[^]{4}\0{4}/.test(text)
+    || /^[^]{4}ftyp(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs])/.test(text)) return 'other-kind'
+  return null
+}
+
+/** Some phones put a short film or more data after the picture. Everything up to its own last mark is the picture. */
+function withoutTrailer(bytes: Buffer): Buffer {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return bytes
+  const end = bytes.lastIndexOf(Buffer.from([0xff, 0xd9]))
+  return end < 0 ? bytes : bytes.subarray(0, end + 2)
+}
+
 function isImage(bytes: Buffer): boolean {
   try {
     inspectAiImage(bytes)
@@ -97,14 +121,22 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
   }
 
   async function read(filePath: string, name: string): Promise<ResolvedNativeChatAttachment> {
-    let bytes: Buffer
-    try {
-      bytes = await (host ?? reject('UNSUPPORTED')).readLocalFile(filePath, limits.maxSingleFileBytes)
-    } catch (error) {
-      if (error instanceof ServiceFault) throw error
-      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”无法读取，或超过 ${limits.maxSingleFileBytes / megabyte} MB。`)
+    const { inspectFile, readLocalFile, codec } = host ?? reject('UNSUPPORTED')
+    const unreadable = (): never => reject('UNSUPPORTED', `“${name}”无法读取，可能已被移走、正被其他程序使用，或没有权限。`)
+    const { size: fileSize, head } = await inspectFile(filePath, headBytes).catch(unreadable)
+    const claimsPicture = pictureExtensions.has(path.extname(filePath).toLowerCase())
+    if (fileSize === 0) reject('UNSUPPORTED', `“${name}”是空文件，没有内容。`)
+    const kind = inspectPictureHead(head)
+    if (claimsPicture && kind === 'other-kind') reject('UNSUPPORTED', `暂不支持“${name}”这种图片，请转换为 PNG 或 JPG 后添加。`)
+    if (claimsPicture && !kind) reject('UNSUPPORTED', `“${name}”不是可用的图片，请更换文件。`)
+    if (fileSize > limits.maxSingleFileBytes) {
+      const advice = kind === 'usable' ? '，请更换较小的图片。' : '。请将文件放入项目文件夹，再让 AI 读取。'
+      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”超过 ${limits.maxSingleFileBytes / megabyte} MB${advice}`)
     }
-    if (isImage(bytes)) return readImage(bytes, host!.codec)
+    const bytes = await readLocalFile(filePath, limits.maxSingleFileBytes).catch(unreadable)
+    const picture = withoutTrailer(bytes)
+    if (isImage(picture)) return readImage(picture, codec)
+    if (claimsPicture) reject('UNSUPPORTED', `“${name}”不是可用的图片，请更换文件。`)
     const text = decodeAttachmentText(bytes)
     if (text === null) reject('UNSUPPORTED', `暂不支持添加“${name}”。请将文件放入项目文件夹，再让 AI 读取。`)
     if (!text.trim()) reject('UNSUPPORTED', `“${name}”没有内容。`)
