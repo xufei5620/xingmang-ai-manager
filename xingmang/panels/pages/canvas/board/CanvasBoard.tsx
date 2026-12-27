@@ -320,8 +320,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
 
   function continueGesture(event: PointerEvent<HTMLDivElement>) {
     if (!gesture) return
-    // 松手的时候窗口没收到，回来时按键已经抬起，就在这里收尾。
-    if (event.buttons === 0) return finishGesture(event)
+    // 松手的时候窗口没收到，回来时按键已经抬起，就在这里收尾。还没真的拖起来的不算拖，不能跳到鼠标回来的地方。
+    if (event.buttons === 0) return gesture.kind === 'move' && !gesture.moved ? cancelGesture() : finishGesture(event)
     const next = track(gesture, event)
     // 抢走以后双击会算在整块画板上，点不进那一格。按着一格时手抖一两个像素还不算拖，等真的拖起来再抢。
     if ((next.kind !== 'move' || next.moved) && !event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.setPointerCapture(event.pointerId)

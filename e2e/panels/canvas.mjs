@@ -75,7 +75,7 @@ export default function register({ check, open }) {
     assert.equal(await page.getByRole('button', { name: '撤销' }).getAttribute('aria-disabled'), 'true')
   })
 
-  check('a drag counts from where the mouse went down, and a quick flick is not lost', async (page) => {
+  check('a drag counts from where the mouse went down, and goes on outside the window', async (page) => {
     await openBoard()
     const start = await placeOf(page, 'product')
     const from = await middle(node(page, 'product'))
@@ -91,7 +91,7 @@ export default function register({ check, open }) {
     assert.equal((await placeOf(page, 'product')).x, start.x + 3)
     await page.keyboard.press('Control+z')
 
-    // 一下甩到窗口外面再松手，也算到松手的地方。
+    // 拖起来以后出了窗口再松手，也算到松手的地方。
     await page.mouse.move(from.x, from.y)
     await page.mouse.down()
     await page.mouse.move(from.x + 200, from.y)
@@ -99,6 +99,29 @@ export default function register({ check, open }) {
     await page.mouse.move(from.x + 200, outside)
     await page.mouse.up()
     assert.equal((await placeOf(page, 'product')).x, start.x + 200)
+  })
+
+  check('letting go outside the canvas before a drag has really started leaves the node where it was', async (page) => {
+    await openBoard()
+    const first = await placeOf(page, 'product')
+    const from = await middle(node(page, 'product'))
+    const board = await page.locator('.canvas-board').boundingBox()
+    // 先把这一格拖到画板左边上，露出一半。
+    const edge = { x: board.x + 1, y: from.y }
+    await drag(page, from, edge)
+    const start = await placeOf(page, 'product')
+    // 挪两个像素就出去了，或者一下甩出去：画板都没收到，松手也没收到。
+    for (const distance of [2, 150]) {
+      await page.mouse.move(edge.x, edge.y)
+      await page.mouse.down()
+      await page.mouse.move(edge.x - distance, edge.y)
+      await page.mouse.up()
+      await page.mouse.move(edge.x + 320, edge.y + 40)
+      assert.deepEqual(await placeOf(page, 'product'), start)
+    }
+    // 也没有多出一步撤销。
+    await page.keyboard.press('Control+z')
+    assert.deepEqual(await placeOf(page, 'product'), first)
   })
 
   check('canvas lines connect, refuse to go in circles, and can be deleted', async (page) => {
