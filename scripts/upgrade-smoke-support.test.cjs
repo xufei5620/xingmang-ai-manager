@@ -353,6 +353,7 @@ function heldFileScene(held, code = 'EBUSY') {
     budgetMs: 60_000,
     pollMs: 2000,
     now: () => scene.clock,
+    isAppOpen: () => false,
     sleep: async (milliseconds) => { scene.clock += milliseconds },
     write(filePath, content) {
       scene.tries += 1
@@ -383,6 +384,14 @@ test('writeWhenReleased fails on a file that is never let go, and on any other r
     await assert.rejects(writeWhenReleased('app.exe', 'new', refused.options), { code })
     assert.equal(refused.tries, 1)
   }
+})
+
+test('writeWhenReleased does not wait out an old version that opened itself after a silent install', async () => {
+  const scene = heldFileScene(3)
+  await assert.rejects(writeWhenReleased('app.exe', 'new', { ...scene.options, isAppOpen: () => scene.clock >= 2000 }),
+    /app\.exe 被旧版本自己占着：静默装完它就自己打开了/)
+  assert.equal(scene.tries, 2)
+  assert.deepEqual(scene.written, [])
 })
 
 test('the version records read the way the apps write them', () => {

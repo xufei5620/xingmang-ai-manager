@@ -320,7 +320,7 @@ const windows = {
   async patchOld(installed, { feedUrl, key }) {
     const rewrite = async (filePath, content) => {
       const { retries, elapsedMs } = await writeWhenReleased(filePath, content, {
-        write: fs.writeFileSync, sleep: delay, budgetMs: RELEASE_BUDGET_MS, pollMs: POLL_MS,
+        write: fs.writeFileSync, isAppOpen: () => windows.alive(), sleep: delay, budgetMs: RELEASE_BUDGET_MS, pollMs: POLL_MS,
       })
       if (retries > 0) report(`${path.basename(filePath)} 刚装好还被占着，等了 ${Math.round(elapsedMs / 1000)} 秒才改`)
     }

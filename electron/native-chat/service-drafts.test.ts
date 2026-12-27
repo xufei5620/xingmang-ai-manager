@@ -42,6 +42,11 @@ async function restart(who = owner, base = root): Promise<readonly ChatDraft[]> 
   return (await createNativeChatDrafts(copy).read(who)).drafts
 }
 
+/** The app of an earlier test may still be tidying up in its own folder. That is none of what this one counts. */
+function isOfThisTest(file: string): boolean {
+  return file.startsWith(root + path.sep)
+}
+
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, milliseconds) })
 }
@@ -340,9 +345,11 @@ describe('the files with unsent words', () => {
       const real = remove.getMockImplementation()!
       const copies: string[] = []
       remove.mockImplementation(async (...input) => {
-        const copy = path.join(root, `killed-${copies.length}`)
-        fs.cpSync(path.join(root, 'native-chat'), path.join(copy, 'native-chat'), { recursive: true })
-        copies.push(copy)
+        if (isOfThisTest(input[0])) {
+          const copy = path.join(root, `killed-${copies.length}`)
+          fs.cpSync(path.join(root, 'native-chat'), path.join(copy, 'native-chat'), { recursive: true })
+          copies.push(copy)
+        }
         return real(...input)
       })
       await work()
@@ -493,7 +500,7 @@ describe('the files with unsent words', () => {
     const remove = vi.mocked(safeLocalData.removeSafeDataFile)
     const real = remove.getMockImplementation()!
     remove.mockImplementation(async (...input) => {
-      seen.push(readSaved())
+      if (isOfThisTest(input[0])) seen.push(readSaved())
       return real(...input)
     })
     await Promise.all([drafts.save(owner, { conversationId: null, text: '' }), drafts.save(owner, moved)])

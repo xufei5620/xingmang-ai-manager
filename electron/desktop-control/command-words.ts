@@ -107,8 +107,6 @@ export function isStatusText(value: string): boolean {
 /**
  * 翻看用的：只是换一段看，单子、数据一点不动。不认得的按钮每点一次都问，翻一本账要点几十下，所以把常用的这几个认下来。
  * 每加一行都写明为什么没后果；“确定”“完成”“保存”“关闭”这样到处有、办什么事看上下文的，不许加进来。
- *
- * 弹窗里问着话的时候不算，见 `mayAnswerDialog`。
  */
 const viewingCommands = [
   '首页', '末页', '尾页', '第一页', '最后一页', '上一页', '下一页', '上页', '下页', 'first page', 'last page', 'previous', 'previous page', 'prev', 'prev page', 'next page', // 翻页
@@ -121,7 +119,10 @@ const viewingCommands = [
   '更多', '查看更多', '显示更多', '加载更多', 'more', 'show more', 'see more', 'load more', // 往下多列出几条
 ] as const
 
-/** 点了只是看、翻、打开一个空白的，或者能再改回来的。加词前先想：在随便哪个软件里点它，都不会办成一件事。 */
+/**
+ * 点了只是看、翻、打开一个空白的，或者能再改回来的。加词前先想：在随便哪个软件里点它，都不会办成一件事。
+ * 弹窗里问着话的时候不算，见 `mayAnswerDialog`。
+ */
 const harmlessCommands: ReadonlySet<string> = new Set([
   ...viewingCommands,
   '新增', '新建', '添加', '增加', '新增一行', '增加一行', '添加一行', '新增行', '添加行', '增行', '加行', '查询', '搜索', '查找', '检索', '筛选', '高级筛选', '过滤', '排序', '刷新', '返回',
@@ -144,38 +145,57 @@ export function isHarmlessCommand(value: string): boolean {
   return thing !== undefined && !joinedCommand.test(thing) && findRiskWord(value) === null
 }
 
-const viewingNames: ReadonlySet<string> = new Set(viewingCommands)
 /** 弹窗里有一样，就当它在问话。宁可把“是否含税”这样的一格也当成在问。 */
 const questionWords = /[?吗呢么哪]|是否|要不要|是不是|能不能|可不可以|有没有|还是|\b(?:are you sure|whether|(?:do|would|will|shall|should|can|may) (?:you|we|i))\b/
 
-/** 弹窗里问着话，按翻看用的那几个就不是翻看，是答应它问的那件事。 */
-export function mayAnswerDialog(value: string, dialogText: string | null): boolean {
-  const name = commandName(value)
-  if (!dialogText || (!viewingNames.has(name) && !viewingNames.has(compactScreenText(name)))) return false
+function asksSomething(dialogText: string): boolean {
   return questionWords.test(compactScreenText(dialogText)) || questionWords.test(normalizeScreenText(dialogText))
 }
 
+/**
+ * 不用问的那些，弹窗里问着话（“要修改这张单子吗”），或者说的就是它办的这件事（“修改后不能恢复”），按下去就是答应，照样要问。
+ * “新增客户”这样后面带着东西的，弹窗里只提到“新增”也算。
+ */
+export function mayAnswerDialog(value: string, dialogText: string | null): boolean {
+  if (!dialogText || !isHarmlessCommand(value)) return false
+  const told = compactScreenText(dialogText)
+  const name = compactScreenText(commandName(value))
+  const thing = harmlessCommands.has(name) ? undefined : harmlessLeads.exec(name)?.[1]
+  return asksSomething(dialogText) || told.includes(name) || (thing !== undefined && told.includes(name.slice(0, -thing.length)))
+}
+
 const cancelNames = /^(?:取消|cancel)$/
-/** 单子每一行、每张卡片上也有，点下去是取消订单、关闭订单，所以跟上面那个一起，只有在弹窗里才算退一步。“×”不在里面。 */
+/** 单子每一行、每张卡片上也有，点下去是取消订单、关闭订单，所以跟上面那个一起，只有在弹窗里才算退一步。 */
 const closeNames = /^(?:关闭|close)$/
-const leaveNames = /^(?:关闭|返回|稍后|稍后再说|稍后提醒|以后再说|下次再说|暂不|close|back|later|not now|maybe later|x|×|✕|✖)$/
+/** 叫这个的是离开。后一半是它自己的字：弹窗的话里提到了，问的就是要不要这样，“要关闭这张单子吗？”上面的“关闭”是同意。 */
+const leaveWays = [
+  { names: closeNames, words: /关闭|\bclose\b/ },
+  { names: /^(?:返回|back)$/, words: /返回|\bback\b/ },
+  { names: /^(?:稍后|稍后再说|稍后提醒|以后再说|下次再说|暂不|later|not now|maybe later)$/, words: /稍后|以后|下次|暂不|\b(?:later|not now)\b/ },
+]
+/** 单子的一行里、卡片上也有，点下去是删掉那一行。只有在弹窗里的，和窗口标题栏上系统自己的那个，才是退一步。 */
+const crossNames = /^(?:x|×|✕|✖)$/
 const declineNames = /^(?:否|不|不了|不用|不用了|不要|no|no thanks)$/
 const saveNames = /^(?:保存|save)$/
 
 const keepWords = /保存|保留|留存|留着|备份|未存|丢失|丢弃|放弃|\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\b/
 const reversedWords = /取消|停止|中止|终止|撤销|不(?:删|要|再|付|用)|别|\b(?:cancel|abort|stop|don'?t|undo)\b/
 const cancelWords = /取消|\bcancel\b/
-/** 问的就是要不要关掉它：“要关闭这张单子吗？”上面的“关闭”是同意。 */
-const closeWords = /关闭|\bclose\b/
+const saveWords = /保存|\bsav(?:e|ed|ing)\b/
+/** 说的是不按“保存”会怎样，不是按了会怎样。 */
+const refusingSave = /不\s*保\s*存|\bdon'?t save\b/g
 const overwriteWords = /覆盖|替换|取代|同名|\b(?:overwrite|replace|already exists)\b/
 
 /**
  * 弹窗里退一步的那几个按钮。是不是真的退一步，要看弹窗问的是什么：问“要不要保存”，“否”就是把客户的东西丢了。
- * 给 null 是它不是这一类按钮。`dialogRisk` 是弹窗问的是删除还是付款，`inDialog` 是它就在这个弹窗里。
+ * 给 null 是它不是这一类按钮。`dialogRisk` 是弹窗问的是删除还是付款，`inDialog` 是它就在这个弹窗里，`inTitleBar` 是它就是标题栏上系统自己的那个关闭按钮。
  *
  * “取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。别的都说不清：是不办了，还是取消那张单子。
+ * “返回”“稍后”一样，只是没有弹窗的时候不算：主窗口上的“返回”是回到上一页。
+ *
+ * “保存”以后会怎样，弹窗里可能写着：“保存后立即付款”“保存后将自动提交审核，是否继续？”。弹窗没有问话、也没提到保存的不算，表单里本来就有“付款方式”这一格。
  */
-export function readRetreat(value: string, dialogText: string | null, dialogRisk: 'payment' | 'delete' | null, inDialog: boolean): 'safe' | 'loses-work' | 'unclear' | null {
+export function readRetreat(value: string, dialogText: string | null, dialogRisk: 'payment' | 'delete' | null, inDialog: boolean, inTitleBar = false): 'safe' | 'loses-work' | 'submits' | 'pays' | 'unclear' | null {
   const name = commandName(value)
   const compact = compactScreenText(name)
   const asked = dialogText ? compactScreenText(dialogText) : ''
@@ -183,10 +203,17 @@ export function readRetreat(value: string, dialogText: string | null, dialogRisk
   const mentions = (words: RegExp): boolean => words.test(asked) || words.test(askedWords)
   const isCalm = inDialog && asked !== '' && findRiskWord(askedWords) === null
   if (cancelNames.test(name) || cancelNames.test(compact)) return isCalm && !mentions(cancelWords) ? 'safe' : 'unclear'
-  if (saveNames.test(name) || saveNames.test(compact)) return mentions(overwriteWords) ? 'loses-work' : 'safe'
-  if (leaveNames.test(name) || leaveNames.test(compact)) {
+  if (saveNames.test(name) || saveNames.test(compact)) {
+    const follows = mentions(questionWords) || mentions(saveWords) ? findRiskWord(askedWords.replace(refusingSave, ' | ')) : null
+    if (follows === 'payment') return 'pays'
+    return follows === 'delete' || mentions(overwriteWords) ? 'loses-work' : follows ? 'submits' : 'safe'
+  }
+  if (crossNames.test(name)) return mentions(keepWords) ? 'loses-work' : inDialog || inTitleBar ? 'safe' : 'unclear'
+  const leaving = leaveWays.find(({ names }) => names.test(name) || names.test(compact))
+  if (leaving) {
     if (mentions(keepWords)) return 'loses-work'
-    return (isCalm && !mentions(closeWords)) || !(closeNames.test(name) || closeNames.test(compact)) ? 'safe' : 'unclear'
+    if (dialogText === null && leaving.names !== closeNames) return 'safe'
+    return isCalm && !mentions(leaving.words) ? 'safe' : 'unclear'
   }
   if (!declineNames.test(name) && !declineNames.test(compact)) return null
   if (mentions(keepWords)) return 'loses-work'
@@ -197,8 +224,8 @@ export const commandWords = { chinese: chineseWords.flatMap(({ words }) => words
 
 /** 助手照同样的词表和写法再核一遍，见 agent-rules.test-support.ts。 */
 export const commandRules = {
-  chinese: chineseWords, wholeName: [...wholeNameWords], statusLeads, statusTail, paymentStatusLeads, paymentStatusTails, paymentPlace, english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands], viewing: [...viewingCommands],
+  chinese: chineseWords, wholeName: [...wholeNameWords], statusLeads, statusTail, paymentStatusLeads, paymentStatusTails, paymentPlace, english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands],
   shortcutHint: shortcutHint.source, leadingMarks: leadingMarks.source, trailingMarks: trailingMarks.source, payAmount: payAmount.source, harmlessLeads: harmlessLeads.source, joinedCommand: joinedCommand.source,
-  cancelNames: cancelNames.source, closeNames: closeNames.source, leaveNames: leaveNames.source, declineNames: declineNames.source, saveNames: saveNames.source,
-  keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, closeWords: closeWords.source, questionWords: questionWords.source, overwriteWords: overwriteWords.source,
+  cancelNames: cancelNames.source, closeNames: closeNames.source, leaveWays: leaveWays.map(({ names, words }) => ({ names: names.source, words: words.source })), crossNames: crossNames.source, declineNames: declineNames.source, saveNames: saveNames.source,
+  keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, saveWords: saveWords.source, refusingSave: refusingSave.source, questionWords: questionWords.source, overwriteWords: overwriteWords.source,
 }

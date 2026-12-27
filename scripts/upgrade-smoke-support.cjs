@@ -428,8 +428,10 @@ async function waitForHostsBlock(hosts, { resolvesOutward, retry, sleep, budgetM
  * installer has exited: run 52125538665 found it held 17 seconds after the
  * install began, one try and out. Only that answer is asked again; any other
  * failure, and a file still held after `budgetMs`, fails the run as before.
+ * An old version that opened itself after a silent install holds the same file
+ * and is a fault of the package, so it is never waited out.
  */
-async function writeWhenReleased(filePath, content, { write, sleep, budgetMs, pollMs, now = Date.now }) {
+async function writeWhenReleased(filePath, content, { write, isAppOpen, sleep, budgetMs, pollMs, now = Date.now }) {
   const started = now()
   for (let retries = 0; ; retries += 1) {
     try {
@@ -437,6 +439,7 @@ async function writeWhenReleased(filePath, content, { write, sleep, budgetMs, po
       return { retries, elapsedMs: now() - started }
     } catch (error) {
       if (error?.code !== 'EBUSY') throw error
+      if (isAppOpen()) throw new Error(`${filePath} 被旧版本自己占着：静默装完它就自己打开了，等多久都不该改`, { cause: error })
       const elapsedMs = now() - started
       if (elapsedMs >= budgetMs) {
         throw new Error(`${filePath} 一直被别的程序占着，试了 ${retries + 1} 遍、等了 ${Math.round(elapsedMs / 1000)} 秒，改不了`, { cause: error })

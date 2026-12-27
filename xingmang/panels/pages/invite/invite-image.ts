@@ -17,6 +17,14 @@ export const inviteBackgrounds: ReadonlyArray<{ id: HeroSceneId; label: string; 
   { id: 'sunrise', label: '日出', focusPercent: 60 },
 ]
 
+export const uploadTypes = ['image/png', 'image/jpeg', 'image/webp']
+
+/** 自己选的背景为什么用不了。空文件也有扩展名，不先说清楚就只剩一块空白。 */
+export function findUploadProblem({ type, size }: Pick<File, 'type' | 'size'>): string | undefined {
+  if (!uploadTypes.includes(type)) return '请选择 PNG、JPG 或 WebP 图片'
+  return size === 0 ? '图片是空文件，没有内容，请更换图片' : undefined
+}
+
 export type InviteBackground = { kind: 'scene'; id: HeroSceneId } | { kind: 'custom'; url: string }
 
 export function backgroundPicture(background: InviteBackground): { url: string; focusPercent: number } {

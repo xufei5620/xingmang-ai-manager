@@ -85,7 +85,8 @@ export async function readSourceFiles(folder: string, context: FolderGuardContex
     try {
       data = await readBoundedFile(path.join(resolved, name), sourceLimits.fileBytes, '文件')
     } catch {
-      throw new BotStepError('other', step, fs.existsSync(path.join(resolved, name)) ? `无法读取“${name}”，可能正在使用或超过 10 MB` : `找不到“${name}”`)
+      const stats = await fs.promises.lstat(path.join(resolved, name)).catch(() => null)
+      throw new BotStepError('other', step, !stats ? `找不到“${name}”` : stats.size > sourceLimits.fileBytes ? `“${name}”超过 10 MB` : `无法读取“${name}”，可能正在使用`)
     }
     total += data.length
     if (total > sourceLimits.totalBytes) throw new BotStepError('other', step, '文件合计超过 30 MB，请减少文件')
@@ -102,7 +103,7 @@ export async function readSourceFiles(folder: string, context: FolderGuardContex
     } catch (error) {
       if (error instanceof TableLimitError) throw new BotStepError('other', step, `“${name}”${error.message}`)
       if (error instanceof FormulaResultMissingError) throw new BotStepError('other', step, `“${name}”中有公式没有保存结果，请用表格软件打开并保存后重试`)
-      throw new BotStepError('other', step, `无法读取“${name}”，文件可能已损坏或设有密码`)
+      throw new BotStepError('other', step, data.length === 0 ? `“${name}”是空文件，没有内容` : `无法读取“${name}”，文件可能已损坏或设有密码`)
     }
     if (tables > tableLimits.sheets) throw new BotStepError('other', step, '工作表合计超过 100 个，请减少文件')
     if (cells > tableLimits.cells || letters > sourceLimits.tableLetters) throw new BotStepError('other', step, '表格太大，请减少文件')

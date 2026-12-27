@@ -258,6 +258,54 @@ describe('what is asked before a step', () => {
     expect(session.world.actions).toHaveLength(done)
   })
 
+  it('asks each time about × on a line or a card, and not about the one of the window itself', async () => {
+    const session = createSession({ controls: [control({ ref: 'e1', name: '×' })] })
+    const { tools, reply } = await session.begin()
+    let latest = reply
+    const cases = [
+      [{ row: '张三\n816.00' }, '替您点“张三 816.00”这一行的“×”吗？'], [{}, '替您点“×”吗？'], [{}, '替您点“×”吗？'], [{ dialogText: '换个颜色' }, '替您点“×”吗？'],
+      [{ controlInTitleBar: true }, null], [{ dialogText: '换个颜色', controlInDialog: true }, null], [{ dialogText: '换个颜色', controlInTitleBar: true }, null],
+    ] as const
+    for (const [seen, question] of cases) {
+      session.world.seen = seen
+      const clicking = tools.call('click', at(latest, 'e1'))
+      const shown = await Promise.race([clicking.then(() => null), session.shows('confirming').catch(() => null)])
+      expect(shown?.question ?? null, JSON.stringify(seen)).toBe(question)
+      if (question !== null) await session.agree()
+      latest = await clicking
+      expect(latest).not.toHaveProperty('failed')
+    }
+    expect(session.world.actions).toHaveLength(cases.length)
+  })
+
+  it('asks before it answers a dialog with a button that needs no nod elsewhere, by a click and by the space key', async () => {
+    const answers = [['修改', '要修改这张单子吗', '点'], ['新增', '是否新增采购单？', '点'], ['刷新', '未保存的内容会丢失，要刷新吗', '点'], ['修改', '修改后不能恢复，请核对', '点'], ['返回', '返回后已填的内容将清空，要返回吗', '点'], ['保存', '保存后将自动提交审核，是否继续？', '提交'], ['保存', '保存后立即付款，确定吗', null]] as const
+    const session = createSession({ controls: answers.map(([name], index) => control({ ref: `e${index + 1}`, name })) })
+    const { tools, reply } = await session.begin()
+    let latest = reply
+    for (const [index, [name, dialogText, accept]] of answers.entries()) {
+      session.world.seen = { dialogText, controlInDialog: true, focusedInDialog: true, focused: control({ ref: 'f1', name }) }
+      for (const way of ['click', 'space'] as const) {
+        const done = session.world.actions.length
+        const acting = way === 'click' ? tools.call('click', at(latest, `e${index + 1}`)) : tools.call('key', { key: 'space' })
+        if (accept === null) {
+          const shown = await Promise.race([acting.then(() => 'done'), session.shows('paused')])
+          expect(shown, `${way} ${name}`).toMatchObject({ message: '付款请您自己点，好了再继续' })
+          session.press('stop')
+          await acting
+          expect(session.world.actions).toHaveLength(done)
+          return
+        }
+        const shown = await Promise.race([acting.then(() => 'done'), session.shows('confirming')])
+        expect(shown, `${way} ${name}`).toMatchObject({ question: way === 'click' ? `替您点“${name}”吗？` : `替您在“${name}”上按空格吗？`, detail: expect.stringContaining(`弹窗写着“${dialogText}”`), accept: way === 'click' ? accept : '按' })
+        expect(session.world.actions).toHaveLength(done)
+        await session.agree()
+        latest = await acting
+        expect(latest).not.toHaveProperty('failed')
+      }
+    }
+  })
+
   it('cancels without asking in a dialog only, and asks each time anywhere else', async () => {
     const session = createSession({ controls: [control({ ref: 'e1', name: '取消' }), control({ ref: 'e2', name: '关闭' })] })
     const { tools, reply } = await session.begin()
@@ -326,7 +374,7 @@ describe('what is asked before a step', () => {
     let latest = reply
     const around = control({ ref: 'a1', name: '华为手机' })
     for (const [ref, seen, question] of [
-      ['e1', { around, unnamedBetween: true }, '替您点“华为手机”里一个没写名字的按钮吗？'], ['e1', { around }, '替您点“华为手机”吗？'], ['e2', {}, '认不出要点的是什么，替您点吗？'],
+      ['e1', { around, unnamedBetween: true }, '替您点“华为手机”里一个没写名字的按钮吗？'], ['e1', { around }, '替您点“华为手机”吗？'], ['e1', { around: { ...around, role: 'link' } }, '替您点“华为手机”里一个没写名字的地方吗？'], ['e2', {}, '认不出要点的是什么，替您点吗？'],
     ] as const) {
       session.world.seen = seen
       const clicking = tools.call('click', at(latest, ref))
@@ -341,7 +389,7 @@ describe('what is asked before a step', () => {
     session.world.seen = { around, unnamedBetween: true }
     await session.agree()
     expect(await clicking).toMatchObject({ failed: true, text: expect.stringContaining('不一样') })
-    expect(session.world.actions).toHaveLength(3)
+    expect(session.world.actions).toHaveLength(4)
   })
 
   it('says which row it is, and takes a nod for that row only', async () => {

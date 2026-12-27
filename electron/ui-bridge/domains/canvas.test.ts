@@ -89,6 +89,11 @@ describe('canvas domain input', () => {
     expect(() => parse('useTemplate', { templateId: '../x' })).toThrow()
   })
 
+  it('does not call an empty picture too large', () => {
+    expect(() => parse('importPictureBytes', { name: 'a.png', bytes: new Uint8Array() })).toThrow('图片是空文件，没有内容')
+    expect(() => parse('importPictureBytes', { name: 'a.png', bytes: 'x' })).toThrow('图片无法读取')
+  })
+
   it('refuses a board with an unknown field, a loose end or too many nodes', () => {
     const save = (changed: unknown) => () => parse('saveProject', { projectId: id, baseRevision: 1, document: changed })
     expect(save({ ...document, script: 'x' })).toThrow()

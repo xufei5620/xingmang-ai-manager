@@ -8,7 +8,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { sceneImages } from '../home/scene-images'
-import { backgroundPicture, defaultInviteText, drawInviteImage, inviteBackgrounds, inviteTextLimit, qrPath, type InviteBackground } from './invite-image'
+import { backgroundPicture, defaultInviteText, drawInviteImage, findUploadProblem, inviteBackgrounds, inviteTextLimit, qrPath, uploadTypes, type InviteBackground } from './invite-image'
 import { InviteFlock } from './InviteFlock'
 import { canTransfer, formatReward, transferButtonLabel } from './reward'
 import { TransferDialog } from './TransferDialog'
@@ -41,7 +41,6 @@ export interface InvitePageProps {
 
 export const imageNotCopied = '图片没有复制成功，请重试'
 export const imageNotSaved = '图片没有保存成功，请重试'
-const uploadTypes = ['image/png', 'image/jpeg', 'image/webp']
 
 const emptySummary: InviteSummary = {
   code: null, qr: null, rebatePercent: null, invitedCount: 0, availableReward: 0, totalReward: 0, records: null, transferAllOnly: false,
@@ -128,8 +127,9 @@ export function InvitePage(props: InvitePageProps) {
 
   function chooseFile(file: File | undefined) {
     if (!file) return
-    if (uploadTypes.includes(file.type)) setBackground({ kind: 'custom', url: URL.createObjectURL(file) })
-    else props.onImageFailed('请选择 PNG、JPG 或 WebP 图片')
+    const problem = findUploadProblem(file)
+    if (problem) props.onImageFailed(problem)
+    else setBackground({ kind: 'custom', url: URL.createObjectURL(file) })
   }
 
   return (

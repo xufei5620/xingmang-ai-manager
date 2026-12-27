@@ -7,6 +7,7 @@ import { boardFullText, maximumNodes, type Point } from '../../../pages/canvas/b
 import { maximumPrompt } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
+import { describeUnreadablePicture, findPictureProblem } from '../../picked-picture'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
 import {
   ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, saveApartFirst, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
@@ -241,7 +242,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     set({ overview: result.data, entered: state.entered || folderReady, choosingFolder: state.choosingFolder && !folderReady, problem: undefined })
     // 文件夹还用不了，列表、型号读了也是报错，请客户先选好。
     if (!folderReady) return
-    await Promise.all([loadProjects(), loadClassic(), result.data.features.image ? loadOptions() : undefined])
+    // 开着的这些不一定在现在这个文件夹里：不对一遍，画面还在、关掉就没了。型号要问服务器，不等它；
+    // 对的时候可能另存出一张，列表等对完再读。
+    const checked = Promise.all(fresh ? [...openBoards()].map((board) => board.recheck()) : [])
+    await Promise.all([checked.then(loadProjects), loadClassic(), result.data.features.image ? loadOptions() : undefined])
     if (fresh) await refreshTurns()
   }
 
@@ -249,12 +253,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   async function checkFolder(): Promise<void> {
     if (!state.overview) return
     pictures.retryMissing()
-    await start(false)
-    if (!state.overview.folderReady) return
-    // 换了文件夹以后，开着的这些不一定在里面：不对一遍，画面还在、关掉就没了。先对过再存，不盖掉里面别的一份。
-    await Promise.all([...openBoards()].map((board) => board.recheck()))
-    void loadProjects()
-    await refreshTurns()
+    await start(true)
   }
 
   /** 一次都没存成过的还不在 `sessions` 里，要存的时候不能漏了它们。 */
@@ -486,22 +485,28 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   }
 
   async function importTo(accept: AcceptPictures, multiple: boolean): Promise<void> {
-    await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped }) => {
+    await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped, skippedReason = '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。' }) => {
       const left = accept(added)
-      tell(skipped > 0 ? describeSkipped(skipped, '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。') : undefined, left)
+      tell(skipped > 0 ? describeSkipped(skipped, skippedReason) : undefined, left)
     })
   }
 
   async function importFiles(files: readonly File[], accept: AcceptPictures): Promise<void> {
-    const usable = files.filter(({ size }) => size > 0 && size <= maximumPictureBytes)
     const added: CanvasAssetSummary[] = []
-    let refused = usable.length < files.length ? '图片太大了，请换一张 64 MB 以内的。' : undefined
-    for (const file of usable) {
-      const bytes = new Uint8Array(await file.arrayBuffer())
-      const result = await ask(() => requireApi().importPictureBytes({ name: file.name.slice(0, 200) || '图片', bytes }))
+    const reasons = new Set<string>()
+    for (const file of files) {
+      const problem = findPictureProblem(file, maximumPictureBytes)
+      const content = problem === undefined ? await file.arrayBuffer().catch(() => null) : null
+      if (!content) {
+        reasons.add(problem ?? describeUnreadablePicture(file.name))
+        continue
+      }
+      const result = await ask(() => requireApi().importPictureBytes({ name: file.name.slice(0, 200) || '图片', bytes: new Uint8Array(content) }))
       if (result.ok) added.push(result.data)
-      else refused = result.error.customerMessage
+      else reasons.add(result.error.customerMessage)
     }
+    // 拖进来一大堆都不行时，全念出来一条提示放不下。
+    const refused = [...reasons].slice(0, 2).join('')
     if (added.length === 0) return tell(refused)
     const left = accept(added)
     tell(refused && describeSkipped(files.length - added.length, refused), left)
@@ -650,11 +655,15 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     },
   }
 
-  /** 撤销删除：重新打开的是手上那一份，删的那会儿又落下的一笔也在。盘上的没拿回来，就重新存一份。 */
+  /**
+   * 撤销删除：重新打开的是手上那一份，删的那会儿又落下的一笔也在。盘上的没拿回来，就重新存一份。
+   * 还没拿回来客户就去了别处的，不把他拉回来，拿回来的在列表里。
+   */
   async function bringBack(board: BoardSession, projectId: string): Promise<void> {
+    const stillWanted = claimOpening()
     const restored = await load((current) => current.restoreProject({ projectId }), () => undefined)
     sessions.set(projectId, board)
-    openSession(board)
+    if (stillWanted()) openSession(board)
     await board.reopen(restored)
     void refreshBoardTurns(board.read().projectId ?? projectId, board)
     void loadProjects()

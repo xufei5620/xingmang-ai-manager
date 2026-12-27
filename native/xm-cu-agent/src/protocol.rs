@@ -346,10 +346,12 @@ pub struct Observation {
     pub row_digest: Option<String>,
     pub focused: Option<Control>,
     pub dialog_text: Option<String>,
-    /// 要点的那个就在弹窗里，不是弹窗后面主窗口上的，也不在弹窗里哪张单子的一行里。说不准的给 `false`。
+    /// 要点的那个就在弹窗里，不是弹窗后面主窗口上的，也不在弹窗里哪张单子的一行里、哪张有名字的卡片上。主窗口自己是系统对话框的也不算。说不准的给 `false`。
     pub control_in_dialog: bool,
     /// 光标停着的那个也一样。
     pub focused_in_dialog: bool,
+    /// 要点的是窗口标题栏上系统自己的那个关闭按钮。单子、卡片上自己画的“×”不算。
+    pub control_in_title_bar: bool,
     /// 弹窗里的字没读全：控件太多、有一块对方软件不回话、字太多。
     pub dialog_unread: bool,
 }

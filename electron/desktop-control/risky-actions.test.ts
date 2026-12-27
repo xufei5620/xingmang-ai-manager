@@ -5,14 +5,14 @@ import type { AgentControlRole } from './protocol'
 import { classifyActionRisk, describeConfirmation, pickPressed, tellsPaymentStatus, type ActionRisk } from './risky-actions'
 
 /** Whatever is pressed is in the dialog, and that was read in full, unless said otherwise. */
-interface DialogChange { readonly inDialog?: boolean, readonly dialogUnread?: boolean }
+interface DialogChange { readonly inDialog?: boolean, readonly dialogUnread?: boolean, readonly inTitleBar?: boolean }
 
 function click(name: string, role: AgentControlRole = 'button', dialogText: string | null = null, count: 1 | 2 = 1, change: DialogChange = {}): ActionRisk {
-  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, aroundUnread: false, dialogText, dialogUnread: false, inDialog: dialogText !== null, count, ...change })
+  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, aroundUnread: false, dialogText, dialogUnread: false, inDialog: dialogText !== null, inTitleBar: false, count, ...change })
 }
 
 function press(effect: DesktopKeyEffect, role: AgentControlRole | null, dialogText: string | null = null, name = '', change: DialogChange = {}): ActionRisk {
-  return classifyActionRisk({ type: 'key', effect, focused: role ? control({ role, name }) : null, dialogText, dialogUnread: false, inDialog: dialogText !== null, ...change })
+  return classifyActionRisk({ type: 'key', effect, focused: role ? control({ role, name }) : null, dialogText, dialogUnread: false, inDialog: dialogText !== null, inTitleBar: false, ...change })
 }
 
 const plain = { level: 'plain' }
@@ -34,7 +34,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   it('presses ordinary buttons without asking', () => {
-    for (const name of ['保存', '新增', '新增客户', '返回', '查询', '查詢', '×', 'Save', 'Search']) expect(click(name), name).toEqual(plain)
+    for (const name of ['保存', '新增', '新增客户', '返回', '查询', '查詢', 'Save', 'Search']) expect(click(name), name).toEqual(plain)
     for (const name of ['是否含税', '友好价', '记住选择']) expect(click(name, 'check-box'), name).toEqual(plain)
   })
 
@@ -55,10 +55,86 @@ describe('classifyActionRisk for clicks', () => {
     // It may be the very thing that is asked about.
     for (const [name, dialogText] of [['取消', '要取消这张单子吗？'], ['关闭', '要关闭这张单子吗？'], ['Cancel', 'Cancel the booking?'], ['Close', 'Close this order?']] as const) expect(click(name, 'button', dialogText), dialogText).toEqual(unsure)
     expect(click('关闭', 'button', '还没有保存')).toEqual(deletes)
-    // The other ways back are what they were, wherever they are.
-    for (const name of ['×', '✕', '返回', '稍后', '保存', 'Back']) {
-      for (const [dialogText, inDialog] of [[null, false], ['换个颜色', false], ['换个颜色', true], ['确定要删除这 3 条记录吗？', true]] as const) expect(click(name, 'button', dialogText, 1, { inDialog }), `${name} ${dialogText}`).toEqual(plain)
+  })
+
+  it('takes Back and Later for a way back the same as Close, and leaves them alone where there is no dialog', () => {
+    for (const name of ['返回', '稍后', '稍后再说', '以后再说', '暂不', '返 回', '返回(B)', 'Back', 'Later', 'Not now']) {
+      for (const role of ['button', 'link', 'text', 'image'] as const) {
+        const asked = (dialogText: string | null, change: DialogChange = {}) => {
+          const risk = click(name, role, dialogText, 1, change)
+          expect(press('press', role, dialogText, name, change), `space on ${role} ${name}`).toEqual(risk)
+          return risk
+        }
+        for (const dialogText of [null, '换个颜色', '新增客户 名称 电话 地址', '要看别的吗？']) expect(asked(dialogText), `${role} ${name} ${dialogText}`).toEqual(plain)
+        expect(asked('换个颜色', { inDialog: false }), `${role} ${name}`).toEqual(unsure)
+        for (const dialogText of ['', '返回后已填的内容将清空，要返回吗', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？', '要提交吗？']) expect(asked(dialogText), `${role} ${name} ${dialogText}`).toEqual(unsure)
+        expect(asked('已填的内容还没有保存'), `${role} ${name}`).toEqual(deletes)
+      }
     }
+    for (const [name, dialogText] of [['返回', '要返回首页吗'], ['Back', 'Go back to the first page?'], ['稍后', '稍后自动重启'], ['以后再说', '以后不再提醒'], ['Later', 'Restarts later']] as const) expect(click(name, 'button', dialogText), dialogText).toEqual(unsure)
+  })
+
+  it('asks about × except on a dialog and on the title bar of a window', () => {
+    for (const name of ['×', '✕', '✖', 'x', 'X']) {
+      for (const role of ['button', 'link', 'text', 'image'] as const) {
+        // On a line of a list, on a card, on a page of the program, on the window behind the dialog.
+        for (const dialogText of [null, '', '换个颜色']) {
+          expect(click(name, role, dialogText, 1, { inDialog: false }), `${role} ${name} ${dialogText}`).toEqual(unsure)
+          expect(press('press', role, dialogText, name, { inDialog: false }), `space on ${role} ${name} ${dialogText}`).toEqual(unsure)
+        }
+        for (const dialogText of ['换个颜色', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？']) {
+          expect(click(name, role, dialogText), `${role} ${name} ${dialogText}`).toEqual(plain)
+          expect(press('press', role, dialogText, name), `space on ${role} ${name} ${dialogText}`).toEqual(plain)
+        }
+        expect(click(name, role, '还没有保存'), `${role} ${name}`).toEqual(deletes)
+      }
+      for (const dialogText of [null, '换个颜色', '确定要删除这 3 条记录吗？']) expect(click(name, 'button', dialogText, 1, { inDialog: false, inTitleBar: true }), `${name} ${dialogText}`).toEqual(plain)
+      expect(click(name, 'button', '还没有保存', 1, { inDialog: false, inTitleBar: true }), name).toEqual(deletes)
+      expect(click(name, 'button', '换个颜色', 1, { inDialog: false, inTitleBar: true, dialogUnread: true }), name).toEqual(unsure)
+    }
+    // It is only that one button that is on the title bar, and only × that is so well known.
+    expect(click('关闭', 'button', null, 1, { inTitleBar: true })).toEqual(unsure)
+    expect(on('', '×', { outer: 'button', role: 'image' })).toEqual([unsure, '×'])
+  })
+
+  it('asks about a button that needs no nod elsewhere when the dialog asks something or speaks of what the button does', () => {
+    const asking = [
+      ['修改', '要修改这张单子吗'], ['新增', '是否新增采购单？'], ['刷新', '未保存的内容会丢失，要刷新吗'], ['修改', '修改后不能恢复，请核对'], ['修 改', '修改后不能恢复，请核对'], ['修改(M)', '修 改 后不能恢复'], ['查询', '是否含税'], ['新增', '新增客户 名称 电话'],
+      ['编辑', '编辑以后原来的就没有了'], ['新增客户', '新增后不能改，请核对'], ['刷新列表', '刷新以后填了一半的就没有了'], ['新增客户', '是否新增？'], ['暂存', '要暂存吗'], ['展开', '展开以后收不回来'], ['下一张', '换到下一张'], ['窗口', '窗口'],
+      ['Edit', 'Editing cannot be undone'], ['Add row', 'Add row 3'], ['Refresh', 'Are you sure you want to refresh'],
+    ] as const
+    for (const [name, dialogText] of asking) {
+      for (const role of ['button', 'split-button', 'menu-item', 'link', 'text', 'image'] as const) {
+        for (const inDialog of [true, false]) {
+          expect(click(name, role, dialogText, 1, { inDialog }), `${role} ${name} ${dialogText}`).toEqual(unsure)
+          expect(press('press', role, dialogText, name, { inDialog }), `space on ${role} ${name} ${dialogText}`).toEqual(unsure)
+        }
+      }
+      // Whatever is only picked is what it was.
+      expect(click(name, 'list-item', dialogText), name).toEqual(plain)
+    }
+    for (const [name, dialogText] of [['修改', '新增客户 名称 电话'], ['新增行', '新增采购单 仓库 日期'], ['查询', '换个颜色'], ['展开', '库存报表'], ['Edit', 'Orders of today']] as const) expect(click(name, 'button', dialogText), `${name} ${dialogText}`).toEqual(plain)
+  })
+
+  it('takes Save for what the dialog says comes with it', () => {
+    const submits = { level: 'confirm', kind: 'submit' }
+    for (const name of ['保存', '保存(S)', '保 存', 'Save']) {
+      for (const role of ['button', 'link', 'text', 'image'] as const) {
+        const asked = (dialogText: string, inDialog = true) => {
+          const risk = click(name, role, dialogText, 1, { inDialog })
+          expect(press('press', role, dialogText, name, { inDialog }), `space on ${role} ${name}`).toEqual(risk)
+          return risk
+        }
+        for (const inDialog of [true, false]) {
+          for (const dialogText of ['保存后立即付款，确定吗', '保存后立即付款', '是否现在付款', '保存后付款，并覆盖原来的文件', '保 存 后立即 支 付', 'Save and pay now']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(handOver)
+          for (const dialogText of ['保存后将自动提交审核，是否继续？', '保存后自动发货', '要一起打印吗', 'Saving will send it to the customer']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(submits)
+          for (const dialogText of ['保存后将删除原来的单子', '原来的单子要作废吗', '已经有同名文件，要覆盖吗？', '已经有同名文件', '这个文件已存在，是否取代？', 'report.xlsx already exists']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(deletes)
+        }
+        for (const dialogText of ['', '要保存更改吗', '文档还没有保存，要保存吗？', '要保存吗？不保存的会丢失', '是否保留这些记录？', '付款方式 月结', '收货地址 发货日期', '新增客户 名称 电话', '要看别的吗？', 'Save changes to orders.xlsx?', "Save changes? If you don't save, they are lost"]) expect(asked(dialogText), `${name} ${dialogText}`).toEqual(plain)
+      }
+    }
+    // What is painted around it counts the same.
+    for (const outer of ['button', 'custom', 'container'] as const) expect(on('', '保存', { outer, role: 'image', dialogText: '保存后立即付款，确定吗' }), outer).toEqual([handOver, '保存'])
   })
 
   it('asks about Cancel on a drawn block that is called Cancel the order', () => {
@@ -84,7 +160,7 @@ describe('classifyActionRisk for clicks', () => {
         for (const dialogText of ['', '换个颜色', '付款方式 月结']) {
           for (const name of ['保存', '确定', '取消', '关闭', '×', '返回', '刷新', '提交', '新增客户', '就这么办', '']) {
             // Whatever is not a way back is taken for a yes to paying.
-            const known = dialogText.includes('付款') && ['确定', '刷新', '提交', '新增客户', '就这么办'].includes(name) ? handOver : unsure
+            const known = dialogText.includes('付款') && ['确定', '刷新', '提交', '新增客户', '就这么办'].includes(name) ? handOver : ['确定', '提交'].includes(name) ? { level: 'confirm', kind: 'submit' } : unsure
             expect(click(name, role, dialogText, 1, unread), `${role} ${name} ${dialogText}`).toEqual(known)
             expect(press('press', role, dialogText, name, unread), `space on ${role} ${name} ${dialogText}`).toEqual(known)
           }
@@ -102,7 +178,7 @@ describe('classifyActionRisk for clicks', () => {
     }
     // Words on a button of it, and the button around them.
     const onButton = (name: string, around: string) => {
-      const action = { type: 'click', count: 1, control: control({ role: 'text', name }), around: control({ name: around }), aroundUnread: false, dialogText: '换个颜色', dialogUnread: true, inDialog: true } as const
+      const action = { type: 'click', count: 1, control: control({ role: 'text', name }), around: control({ name: around }), aroundUnread: false, dialogText: '换个颜色', dialogUnread: true, inDialog: true, inTitleBar: false } as const
       return [classifyActionRisk(action), pickPressed(action)?.name]
     }
     expect(onButton('刷新', '刷新')).toEqual([unsure, '刷新'])
@@ -141,7 +217,7 @@ describe('classifyActionRisk for clicks', () => {
   it('reads the question to tell what a plain OK stands for', () => {
     expect(click('确定', 'button', '确定要删除这 3 条记录吗？')).toEqual({ level: 'confirm', kind: 'delete' })
     expect(click('是', 'button', '余额不足，是否立即充值？')).toEqual(handOver)
-    expect(click('返回', 'button', '确定要删除这 3 条记录吗？')).toEqual(plain)
+    expect(click('否', 'button', '确定要删除这 3 条记录吗？')).toEqual(plain)
   })
 
   it('sees through buttons that are really plain text or pictures', () => {
@@ -164,7 +240,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   it('asks when it cannot tell what is there', () => {
-    expect(classifyActionRisk({ type: 'click', control: null, around: null, aroundUnread: false, dialogText: null, dialogUnread: false, inDialog: false, count: 1 })).toEqual(unsure)
+    expect(classifyActionRisk({ type: 'click', control: null, around: null, aroundUnread: false, dialogText: null, dialogUnread: false, inDialog: false, inTitleBar: false, count: 1 })).toEqual(unsure)
     expect(click('', 'button')).toEqual(unsure)
     expect(click('\u200b ', 'link')).toEqual(unsure)
     // A drawn surface says nothing about what is painted on that spot, however harmless it calls itself.
@@ -192,7 +268,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   function on(name: string, around: string, change: { readonly role?: AgentControlRole, readonly outer?: AgentControlRole, readonly dialogText?: string, readonly inDialog?: boolean, readonly count?: 1 | 2 } = {}): [ActionRisk, string | undefined] {
-    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), aroundUnread: false, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.inDialog ?? change.dialogText !== undefined } as const
+    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), aroundUnread: false, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.inDialog ?? change.dialogText !== undefined, inTitleBar: false } as const
     return [classifyActionRisk(action), pickPressed(action)?.name]
   }
 
@@ -222,6 +298,9 @@ describe('classifyActionRisk for clicks', () => {
     expect(on('新增', '待审核', { outer: 'text', dialogText: '确定要删除这 3 条记录吗？' })).toEqual([deletes, '新增'])
     expect(on('新增', '已付款', { outer: 'text' })).toEqual([handOver, '已付款'])
     expect(on('新增', '张三', { outer: 'text' })).toEqual([plain, '新增'])
+    // Nobody sees what a picture is called. Where there is nothing to ask it keeps its name.
+    expect(on('取消', '关闭', { role: 'image', outer: 'custom' })).toEqual([unsure, '关闭'])
+    expect(on('新增', '保存', { role: 'image', outer: 'custom' })).toEqual([plain, '新增'])
     // One that is drawn and that nobody knows says nothing about what is on it.
     for (const outer of ['custom', 'container', 'text', 'image'] as const) expect(on('新增', '就这么办', { outer }), outer).toEqual([plain, '新增'])
     expect(on('', '导出', { role: 'image', outer: 'custom' })).toEqual([unsure, ''])
@@ -235,7 +314,7 @@ describe('classifyActionRisk for clicks', () => {
         }
       }
       // Nothing to ask about the button, nothing to ask about its words.
-      for (const [name, around] of [['刷新', '刷新'], ['×', '返回'], ['查询', '查询库存']] as const) expect(on(name, around, { outer })).toEqual([plain, around])
+      for (const [name, around] of [['刷新', '刷新'], ['查询', '返回'], ['查询', '查询库存']] as const) expect(on(name, around, { outer })).toEqual([plain, around])
       expect(on('取消', '关闭', { outer, dialogText: '换个颜色' })).toEqual([plain, '关闭'])
       expect(on('', '刷新', { outer, role: 'image' })).toEqual([unsure, '刷新'])
       expect(on('刷新', '刷新', { outer, count: 2 })).toEqual([unsure, '刷新'])
@@ -246,7 +325,7 @@ describe('classifyActionRisk for clicks', () => {
 
   it('asks when there was no answer about what is around it', () => {
     const unread = (name: string, around: string | null, change: { readonly role?: AgentControlRole, readonly dialogText?: string } = {}): [ActionRisk, string | undefined] => {
-      const action = { type: 'click', count: 1, control: control({ role: change.role ?? 'text', name }), around: around === null ? null : control({ role: 'custom', name: around }), aroundUnread: true, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.dialogText !== undefined } as const
+      const action = { type: 'click', count: 1, control: control({ role: change.role ?? 'text', name }), around: around === null ? null : control({ role: 'custom', name: around }), aroundUnread: true, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.dialogText !== undefined, inTitleBar: false } as const
       return [classifyActionRisk(action), pickPressed(action)?.name]
     }
     for (const around of [null, '', 'Panel1']) {
@@ -263,8 +342,8 @@ describe('classifyActionRisk for clicks', () => {
     for (const outer of ['container', 'custom'] as const) {
       for (const role of ['text', 'custom', 'container'] as const) {
         for (const asked of [deleting, paying]) {
-          expect(on('取消', 'Panel1', { ...asked, outer, role }), `${outer} ${role}`).toEqual([unsure, '取消'])
-          expect(on('返回', 'Panel1', { ...asked, outer, role }), `${outer} ${role}`).toEqual([role === 'text' ? plain : unsure, '返回'])
+          for (const name of ['取消', '返回']) expect(on(name, 'Panel1', { ...asked, outer, role }), `${outer} ${role} ${name}`).toEqual([unsure, name])
+          expect(on('否', 'Panel1', { ...asked, outer, role }), `${outer} ${role}`).toEqual([role === 'text' ? plain : unsure, '否'])
         }
         // Whatever is not a way back is taken for a yes, by its own name.
         for (const name of ['确定', '就这么办', '816.00', '继续']) {
@@ -385,7 +464,7 @@ describe('turning to another part of what is shown', () => {
   })
 
   it('leaves what else needs no nod as it was', () => {
-    for (const name of ['保存', '返回', '×', '查询', '展开']) expect(click(name, 'button', '要看别的吗？'), name).toEqual(plain)
+    for (const name of ['保存', '返回', '×']) expect(click(name, 'button', '要看别的吗？'), name).toEqual(plain)
     // An entry of a list is only picked.
     expect(click('下一年', 'list-item', '结转到下一年吗')).toEqual(plain)
   })
@@ -431,6 +510,12 @@ describe('describeConfirmation', () => {
     expect(describeConfirmation({ ...card, inside: icon, unnamedBetween: true, gesture: { type: 'click', count: 2 } }).question).toBe('替您双击“华为手机”里一个没写名字的按钮吗？')
     // A picture on the button is how the button looks, and what has a name is called by it.
     expect(describeConfirmation({ ...card, inside: icon }).question).toBe('替您点“华为手机”吗？')
+    // On a link it may just as well be a heart that is painted there.
+    const link = { ...card, control: control({ role: 'link', name: '华为手机' }) } as const
+    for (const role of ['image', 'custom', 'container', 'text'] as const) expect(describeConfirmation({ ...link, inside: control({ role, name: ' ' }) }).question, role).toBe('替您点“华为手机”里一个没写名字的地方吗？')
+    expect(describeConfirmation({ ...link, inside: icon, unnamedBetween: true }).question).toBe(asked)
+    expect(describeConfirmation({ ...link, inside: control({ role: 'text', name: '收藏' }) }).question).toBe('替您点“华为手机”里的“收藏”吗？')
+    expect(describeConfirmation({ ...link, inside: null }).question).toBe('替您点“华为手机”吗？')
     expect(describeConfirmation({ ...card, inside: control({ role: 'text', name: '收藏' }), unnamedBetween: true }).question).toBe('替您点“华为手机”里的“收藏”吗？')
     expect(describeConfirmation({ ...card, inside: control({ role: 'text', name: '华为手机' }), unnamedBetween: true }).question).toBe('替您点“华为手机”吗？')
     // No room for it all: it still says so, and the whole name is below.
@@ -438,6 +523,9 @@ describe('describeConfirmation', () => {
     const cut = describeConfirmation({ ...card, control: control({ name: long }), inside: icon, unnamedBetween: true })
     expect(cut.question).toMatch(/^替您点“华为手机.*…”里一个没写名字的按钮吗？$/)
     expect(cut.fullText).toBe(`要点的是：${long}，里面一个没写名字的按钮\n窗口：出库单 - 进销存`)
+    const cutLink = describeConfirmation({ ...link, control: control({ role: 'link', name: long }), inside: icon })
+    expect(cutLink.question).toMatch(/^替您点“华为手机.*…”里一个没写名字的地方吗？$/)
+    expect(cutLink.fullText).toBe(`要点的是：${long}，里面一个没写名字的地方\n窗口：出库单 - 进销存`)
   })
 
   it('names the button that the words are on, and says so when nobody knows which one that is', () => {

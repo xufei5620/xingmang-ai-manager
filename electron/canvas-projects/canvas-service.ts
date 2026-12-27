@@ -8,7 +8,7 @@ import type {
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createCanvasBoardStore, withoutRunning, type ListedBoard } from './canvas-board-store'
 import { attachClassicPictures, classicCanvasName, convertClassicCanvas, type ClassicCanvasProject } from './canvas-classic-import'
-import { findCanvasCover, maximumCanvasNameLength, maximumCanvasNodes, type StoredCanvasProject } from './canvas-document'
+import { canvasRevision, findCanvasCover, maximumCanvasNameLength, maximumCanvasNodes, type StoredCanvasProject } from './canvas-document'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
 import { createCanvasGeneration, type CanvasAccount, type NewOutput, type NewTurn } from './canvas-generation'
@@ -201,12 +201,12 @@ export function createCanvasService(options: CanvasServiceOptions) {
   }
 
   function snapshot(project: StoredCanvasProject, fromBackup = false): CanvasProjectSnapshot {
-    const { projectId, name, updatedAt, revision, document } = project
-    return { projectId, name, updatedAt, revision, document, ...(fromBackup ? { restoredFromBackup: true as const } : {}) }
+    const { projectId, name, updatedAt, document } = project
+    return { projectId, name, updatedAt, revision: canvasRevision(document), document, ...(fromBackup ? { restoredFromBackup: true as const } : {}) }
   }
 
-  function saved({ projectId, revision, updatedAt }: StoredCanvasProject): CanvasSaveResult {
-    return { projectId, revision, updatedAt }
+  function saved({ projectId, updatedAt, document }: StoredCanvasProject): CanvasSaveResult {
+    return { projectId, revision: canvasRevision(document), updatedAt }
   }
 
   function modelOwner({ lease }: Account): string {
@@ -437,6 +437,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (!account.isCurrent()) throw new Error('账号正在切换')
       const assets: CanvasAssetSummary[] = []
       let refused: CanvasFailure | null = null
+      const reasons = new Set<string>()
       for (const filePath of paths) {
         try {
           const { name, bytes } = await options.dialogs.readPicture(filePath)
@@ -444,10 +445,13 @@ export function createCanvasService(options: CanvasServiceOptions) {
         } catch (error) {
           if (!(error instanceof CanvasFailure)) throw error
           refused = error
+          reasons.add(error.message)
         }
       }
-      if (!assets.length && refused) throw refused
-      return { assets, skipped: paths.length - assets.length }
+      // 选了一大堆都不行时，全念出来一条提示放不下。
+      const reason = [...reasons].slice(0, 2).join('')
+      if (!assets.length && refused) throw new CanvasFailure(refused.code, reason)
+      return { assets, skipped: paths.length - assets.length, ...(reason && { skippedReason: reason }) }
     }),
     importPictureBytes: ({ name, bytes }) => write('import-bytes', (account) => (
       addPicture(account, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), readPictureTitle(name), 'imported')

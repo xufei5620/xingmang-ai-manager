@@ -1,4 +1,5 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import { uiPageNames } from './ui-page-names'
 
 /**
  * Mac 上一键装桌面端没装成时，客户看到的那句话。
@@ -7,7 +8,7 @@
  * 认出这一类、配上「查看安装指南」按钮：两边共用一份字面量，改了一边另一边不会认不出来。
  * 原因原话（HTTP 状态、退出码之类）不进这句话，挂在错误的 detail 上进运行日志。
  *
- * 这个模块同时给主进程和渲染层用，所以和 network-failure.ts 一样不许引 Node（I6）。
+ * 这个模块同时给主进程和渲染层用，所以和 network-failure.ts 一样不许引 Node（I6）；按钮叫什么跟着界面走，从 ui-page-names.ts 取。
  */
 
 /**
@@ -23,10 +24,10 @@ function subject(name: string): string {
 }
 
 export function macosDesktopDownloadFailedMessage(name: string): string {
-  return `${subject(name)}下载失败，请检查网络后再次点击「安装」。`
+  return `${subject(name)}下载失败，请检查网络后${uiPageNames().installOnceMore}。`
 }
 
-export const macosDesktopNotOfficialMessage = '下载的安装包不是官方原版，已删除，未安装。请稍后再次点击「安装」。'
+export const macosDesktopNotOfficialMessage = `下载的安装包不是官方原版，已删除，未安装。请稍后${uiPageNames().installOnceMore}。`
 
 export function macosDesktopSystemTooOldMessage(name: string, minimumVersion: string): string {
   return `${subject(name)}需要 macOS ${minimumVersion} 或更高版本，本机无法安装。`
@@ -34,7 +35,7 @@ export function macosDesktopSystemTooOldMessage(name: string, minimumVersion: st
 
 /** applicationName 是「应用程序」里那个应用的名字（不带 .app），客户在访达里看到的就是它。 */
 export function macosDesktopNameTakenMessage(applicationName: string): string {
-  return `「应用程序」中已有一个 ${applicationName}，但并非官方原版。请先将其移到废纸篓，再点击「安装」。`
+  return `「应用程序」中已有一个 ${applicationName}，但并非官方原版。请先将其移到废纸篓，再${uiPageNames().installAgain}。`
 }
 
 /**
@@ -42,10 +43,10 @@ export function macosDesktopNameTakenMessage(applicationName: string): string {
  * 新版 ChatGPT 就是 Codex 桌面端，用的是同一个名字；照「不是官方原版」那句说会吓到人，
  * 它其实是官方的，只是旧了。照样不替客户删，请他自己挪走。
  */
-export const macosLegacyChatgptMessage = '「应用程序」中的 ChatGPT 是旧版聊天程序。新版 ChatGPT 即 Codex 桌面端，二者同名，请先将旧版移到废纸篓，再点击「安装」。'
+export const macosLegacyChatgptMessage = `「应用程序」中的 ChatGPT 是旧版聊天程序。新版 ChatGPT 即 Codex 桌面端，二者同名，请先将旧版移到废纸篓，再${uiPageNames().installAgain}。`
 
 export function macosDesktopInstallFailedMessage(name: string): string {
-  return `${subject(name)}安装失败，请再次点击「安装」。`
+  return `${subject(name)}安装失败，请${uiPageNames().installOnceMore}。`
 }
 
 /**
@@ -63,11 +64,11 @@ export function isMacosDesktopSystemTooOld(message: string): boolean {
 
 /** 系统太旧那一句另归一类（重试救不了），不算在这里。 */
 export function isMacosDesktopInstallFailure(message: string): boolean {
-  return message.includes('下载失败，请检查网络后再次点击「安装」')
+  return message.includes(`下载失败，请检查网络后${uiPageNames().installOnceMore}`)
     || message.includes(macosDesktopNotOfficialMessage)
     || message.includes('但并非官方原版。请先将其移到废纸篓')
     || message.includes(macosLegacyChatgptMessage)
-    || message.includes('安装失败，请再次点击「安装」')
+    || message.includes(`安装失败，请${uiPageNames().installOnceMore}`)
 }
 
 /**

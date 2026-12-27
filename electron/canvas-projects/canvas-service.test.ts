@@ -596,7 +596,9 @@ describe('canvas service: pictures in and out', () => {
     const { service } = fixture.open()
     fixture.dialogs.readPicture.mockImplementation(async (filePath) => ({ name: filePath, bytes: filePath === 'b.png' ? await solidPng(6, 4) : Buffer.from('not a picture') }))
     fixture.dialogs.pickPictures.mockResolvedValue(['a.gif', 'b.png', 'c.txt'])
-    expect(dataOf(await service.importPictures({ source: 'files', multiple: true }))).toMatchObject({ assets: [{ title: 'b' }], skipped: 2 })
+    expect(dataOf(await service.importPictures({ source: 'files', multiple: true }))).toMatchObject({
+      assets: [{ title: 'b' }], skipped: 2, skippedReason: '这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
+    })
     fixture.dialogs.pickPictures.mockResolvedValue(['a.gif'])
     expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
   })
@@ -669,11 +671,52 @@ describe('canvas service: boards, templates and the classic canvas', () => {
     expect(await service.openProject({ projectId: missing })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', retryable: false } })
   })
 
+  it('never writes over another copy that was changed exactly as many times, and goes on after the same one was only renamed or put away', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const { projectId, revision } = dataOf(await service.createProject({ name: '海报' }))
+    const draw = (text: string): CanvasBoardDocument => ({ nodes: [{ ...document.nodes[0], text }], edges: [] })
+    const first = dataOf(await service.saveProject({ projectId, baseRevision: revision, document: draw('手上的') }))
+    expect(dataOf(await service.renameProject({ projectId, name: '新海报' })).revision).toBe(first.revision)
+    dataOf(await service.deleteProject({ projectId }))
+    // 收起来的时候不往里写。
+    expect(await service.saveProject({ projectId, baseRevision: first.revision, document: draw('late') })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    dataOf(await service.restoreProject({ projectId }))
+    fixture.state.time += 60_000
+    expect(dataOf(await service.openProject({ projectId })).revision).toBe(first.revision)
+    const second = dataOf(await service.saveProject({ projectId, baseRevision: first.revision, document: draw('又画一笔') }))
+    // 文件里记的还是改过几次：新建、存、改名、删、拿回来、存。
+    const file = path.join(fixture.account(), 'projects', 'v1', projectId, 'project.json')
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'))
+    expect(stored.revision).toBe(6)
+
+    // 换到以前备份的文件夹：同一张、同样改过这么多次，画的是别的。
+    const backup = JSON.stringify({ ...stored, document: draw('备份里画的') })
+    fs.writeFileSync(file, backup)
+    expect(await service.saveProject({ projectId, baseRevision: second.revision, document: draw('late') })).toMatchObject({ ok: false, error: { code: 'CHANGED_ELSEWHERE' } })
+    expect(fs.readFileSync(file, 'utf8')).toBe(backup)
+  })
+
+  it('goes on storing a board that was opened from its previous copy because the latest is damaged', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const { projectId, revision } = dataOf(await service.createProject({ name: '海报' }))
+    const draw = (text: string): CanvasBoardDocument => ({ nodes: [{ ...document.nodes[0], text }], edges: [] })
+    const first = dataOf(await service.saveProject({ projectId, baseRevision: revision, document: draw('上一份') }))
+    dataOf(await service.saveProject({ projectId, baseRevision: first.revision, document: draw('最新的') }))
+    fs.writeFileSync(path.join(fixture.account(), 'projects', 'v1', projectId, 'project.json'), '{"version":1,')
+    const opened = dataOf(await service.openProject({ projectId }))
+    expect(opened).toMatchObject({ restoredFromBackup: true, revision: first.revision, document: draw('上一份') })
+    let base = opened.revision
+    for (const text of ['接着画', '再画', '还画']) base = dataOf(await service.saveProject({ projectId, baseRevision: base, document: draw(text) })).revision
+    expect(dataOf(await service.openProject({ projectId }))).toMatchObject({ revision: base, document: draw('还画') })
+  })
+
   it('saves a template without the running parts and opens a new board from it', async () => {
     const fixture = await canvasServiceFixture()
     const { service } = fixture.open()
-    const { projectId } = dataOf(await service.createProject({ name: '海报' }))
-    dataOf(await service.saveProject({ projectId, baseRevision: 1, document }))
+    const { projectId, revision } = dataOf(await service.createProject({ name: '海报' }))
+    dataOf(await service.saveProject({ projectId, baseRevision: revision, document }))
     const { templateId } = dataOf(await service.saveTemplate({ projectId, name: '我的海报' }))
     const used = dataOf(await service.useTemplate({ templateId }))
     expect(used.projectId).not.toBe(projectId)

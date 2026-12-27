@@ -45,12 +45,24 @@ export interface UiPageNames {
   readonly openCodexDesktopAgain: string
   /** Codex 桌面端这一版打不开，先用命令行版。 */
   readonly useCodexCli: string
-  /** 工具不是星芒装的，卸掉以后回来装的那颗按钮。 */
+  /** Grok 不是星芒装的，卸掉以后回来装的那颗按钮（Mac）。1.0 说这句时那张卡已经是没装成，上面是「重试」。 */
   readonly installButton: string
+  /** 没装成以后再装一次，前面接“请…后”“再”。1.0 没装成时那颗按钮叫「重试」。 */
+  readonly installAgain: string
+  /** 同上，前面接“请”“请稍后”。 */
+  readonly installOnceMore: string
+  /** 在单独的窗口里卸完以后，怎样看到最新状态。1.0 的工具页平时没有「重新检测」，也不知道窗口里卸完了。 */
+  readonly afterUninstall: string
+  /** 那个窗口里没卸成。1.0 再点一次「卸载」会重新看一遍，已经卸掉的当场就变。 */
+  readonly uninstallAgain: string
   /** 星芒装不了，要客户自己去下。 */
   readonly officialDownload: string
   /** 新版本自动装不上，要自己装一次。 */
   readonly updateByHand: string
+  /** 新版本没通过核对，不能装。 */
+  readonly updateRejected: string
+  /** 这台电脑的星芒不会自动更新。 */
+  readonly updateUnavailable: string
   /** 说不清是哪一类毛病时的下一步。 */
   readonly retryOrReport: string
   /** 把工具换回官方账号，前面接“请关闭 X 后再次”。 */
@@ -59,6 +71,8 @@ export interface UiPageNames {
   readonly ownSettingsConflict: string
   readonly joinPromo: string
   readonly viewPromo: string
+  /** 粘进来的是打码的那串时，去哪里复制完整的。 */
+  readonly copyFullKey: string
   /** 密钥有额度上限、停用、到期时的下一步。1.0 能启用密钥，改不了上限。 */
   readonly keys: {
     readonly raiseToolLimit: string
@@ -125,13 +139,20 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     openCodexDesktopAgain: '点击「重试」',
     useCodexCli: '请点击「改用 Codex CLI」',
     installButton: '「使用星芒安装」',
+    installAgain: '点击「安装」',
+    installOnceMore: '再次点击「安装」',
+    afterUninstall: '返回星芒点击「重新检测」',
+    uninstallAgain: '返回星芒点击「重新检测」',
     officialDownload: '请点击「前往官网下载」',
     updateByHand: '请点击「打开下载页」下载新版本安装包，安装后打开即可',
+    updateRejected: '请前往官网下载新版安装包',
+    updateUnavailable: '请前往下载页下载新版本安装包，安装后打开即可；如需协助，请联系客服',
     retryOrReport: '请点击「重试」；如仍失败，请在「反馈与客服」中将报告发送给客服',
     switchToOfficial: '点击「切回官方账号」',
     ownSettingsConflict: '请点「打开配置文件夹」核对后重新检测，或联系客服',
     joinPromo: '请返回星芒首页，点击「前往充值」参与',
     viewPromo: '请返回星芒首页查看',
+    copyFullKey: '请到「密钥」页点复制按钮，复制完整的那串',
     keys: {
       raiseToolLimit: '请在「个人中心 › 密钥管理」的「每个工具的额度上限」中调高后重试',
       raiseLimit: '请在「个人中心 › 密钥管理」中调高上限后重试',
@@ -177,14 +198,21 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     openAgain: '点击「在终端中打开」或「开始使用」',
     openCodexDesktopAgain: '点击「开始使用」',
     useCodexCli: '可先在「AI 智能体」中使用 Codex CLI',
-    installButton: '「安装」',
+    installButton: '「重试」',
+    installAgain: '点击「重试」',
+    installOnceMore: '点击「重试」',
+    afterUninstall: '退出并重新打开星芒后，工具状态会更新',
+    uninstallAgain: '返回星芒再次点击「卸载」',
     officialDownload: '请从该软件的官网下载',
     updateByHand: '请联系客服获取新版本安装包',
+    updateRejected: '请联系客服获取新版本安装包',
+    updateUnavailable: '请联系客服获取新版本安装包，安装后打开即可',
     retryOrReport: '请重试；如仍失败，请在「帮助与客服」中联系客服',
     switchToOfficial: '将「账号来源」选为「官方账号」',
     ownSettingsConflict: '请联系客服',
     joinPromo: '请返回星芒查看',
     viewPromo: '请返回星芒查看',
+    copyFullKey: '请在「设置 › API Key」中点击该密钥的「…」（更多），再点击「复制」',
     keys: {
       raiseToolLimit: '请联系客服',
       raiseLimit: '请联系客服',

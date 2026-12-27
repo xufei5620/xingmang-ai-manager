@@ -12,7 +12,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::{BSTR, Interface, Result};
 use xm_cu_agent::desktop::{Element, Inserted, Unanswered};
 use xm_cu_agent::protocol::{Rect, Role};
-use xm_cu_agent::roles::{Facts, role_of, shown_name};
+use xm_cu_agent::roles::{Facts, is_system_close, is_unreadable, role_of};
 
 use super::native_edit::{NativeEdit, insert_lines, inspect_edit, read_text};
 use super::windows_list::children;
@@ -104,8 +104,12 @@ impl Controls {
         };
         let role = role_of(&facts);
         let value = if role == Role::Password { None } else { self.read_value(&node, edit.as_ref(), has_value) };
-        let name = shown_name(role, cut(&name), || self.type_around(&node));
-        Some(Element { role, name, value, enabled, focused, bounds, node })
+        let name = cut(&name);
+        let title_bar = is_system_close(role, &name, || self.type_around(&node));
+        // 它关的是窗口，不是哪张单子，所以照它画的样子叫“×”。
+        let name = if title_bar { "×".into() } else { name };
+        let unreadable = is_unreadable(facts.control_type, role, value.as_deref());
+        Some(Element { role, name, value, unreadable, title_bar, enabled, focused, bounds, node })
     }
 
     /// 装着它的那一个是哪一种，读不到给 `None`。

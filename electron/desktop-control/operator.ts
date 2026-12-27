@@ -471,12 +471,12 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       if (action.type === 'scroll') return { level: 'plain' }
       const risky: RiskyAction = action.type === 'click' ? describeClick(action, seen)
         : action.type === 'type' ? { type: 'type', control: seen.control, text: action.text, replace: action.replace }
-          : { type: 'key', effect: action.key.effect, focused: seen.focused, dialogText: seen.dialogText, dialogUnread: seen.dialogUnread, inDialog: seen.focusedInDialog }
+          : { type: 'key', effect: action.key.effect, focused: seen.focused, dialogText: seen.dialogText, dialogUnread: seen.dialogUnread, inDialog: seen.focusedInDialog, inTitleBar: false }
       return classifyActionRisk(risky)
     }
 
-    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, aroundUnread, dialogText, dialogUnread, controlInDialog }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
-      return { type: 'click', count, control, around, aroundUnread, dialogText, dialogUnread, inDialog: controlInDialog }
+    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, aroundUnread, dialogText, dialogUnread, controlInDialog, controlInTitleBar }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
+      return { type: 'click', count, control, around, aroundUnread, dialogText, dialogUnread, inDialog: controlInDialog, inTitleBar: controlInTitleBar }
     }
 
     function boxOf(control: AgentControl | null): string {

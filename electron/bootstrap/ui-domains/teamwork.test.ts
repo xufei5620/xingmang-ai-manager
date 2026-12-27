@@ -7,6 +7,7 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { TeamworkSnapshot } from '../../ui-bridge/core/teamwork-contract'
 import { taskRollbackDomain } from '../../ui-bridge/domains/task-rollback'
 import { teamworkDomain } from '../../ui-bridge/domains/teamwork'
+import { until } from '../../until.test-support'
 import { createTaskRollbackRuntime, createTeamworkRuntime } from './teamwork'
 import type { UiDomainEnvironment } from './types'
 
@@ -50,14 +51,14 @@ function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
   const teamwork = createTeamworkRuntime(environment)
   const rollback = createTaskRollbackRuntime(environment)
   if (!teamwork || !rollback) throw new Error('not connected')
-  async function until(status: TeamworkSnapshot['status']): Promise<TeamworkSnapshot> {
-    return vi.waitFor(async () => {
+  async function reach(status: TeamworkSnapshot['status']): Promise<TeamworkSnapshot> {
+    return until(async () => {
       const result = await teamwork!.service.getByConversation({ conversationId: 'c' })
       if (!result.ok || result.data?.status !== status) throw new Error(`not ${status}: ${JSON.stringify(result.ok ? result.data?.status : result.error)}`)
       return result.data
-    }, { timeout: 5_000, interval: 5 })
+    })
   }
-  return { chats, teamwork, rollback, until, subscribed: () => subscribed, signIn(next: UiAccountLease | null) { lease = next; chats.changeLease(next) } }
+  return { chats, teamwork, rollback, until: reach, subscribed: () => subscribed, signIn(next: UiAccountLease | null) { lease = next; chats.changeLease(next) } }
 }
 
 function finish(turn: FakeHostedTurn, value: unknown): void {
@@ -114,7 +115,7 @@ describe('teamwork domain', () => {
   it('stops the paid work when the account changes, and keeps it from the next one', async () => {
     const f = fixture(() => undefined)
     await f.teamwork.service.create(request)
-    await vi.waitFor(() => expect(f.chats.turns).toHaveLength(1))
+    await until(() => expect(f.chats.turns).toHaveLength(1))
     expect(f.teamwork.activeWork?.()).toMatchObject([{ count: 1 }])
     f.signIn({ siteId: 'xm', userId: 8, sessionRevision: 2 })
     await f.teamwork.quiesce?.()
@@ -127,13 +128,13 @@ describe('teamwork domain', () => {
   it('stops when the login runs out, which no transition announces', async () => {
     const f = fixture(() => undefined)
     await f.teamwork.service.create(request)
-    await vi.waitFor(() => expect(f.chats.turns).toHaveLength(1))
+    await until(() => expect(f.chats.turns).toHaveLength(1))
     f.teamwork.accountChanged?.({ lease: first, previous: first, userChanged: false })
     expect(f.teamwork.activeWork?.()).toMatchObject([{ count: 1 }])
     f.signIn(null)
     f.teamwork.accountChanged?.({ lease: null, previous: first, userChanged: true })
     f.rollback.accountChanged?.({ lease: null, previous: first, userChanged: true })
-    await vi.waitFor(() => expect(f.teamwork.activeWork?.()).toMatchObject([{ count: 0 }]))
+    await until(() => expect(f.teamwork.activeWork?.()).toMatchObject([{ count: 0 }]))
     f.signIn({ ...first, sessionRevision: 2 })
     expect((await f.until('plan-failed')).startBlockedReason).toBe('已停止生成任务清单。')
     f.teamwork.dispose?.()
@@ -174,7 +175,7 @@ describe('teamwork domain', () => {
     fs.utimesSync(path.join(old, 'task.json'), longAgo, longAgo)
     fs.utimesSync(old, longAgo, longAgo)
     const f = fixture(() => undefined)
-    await vi.waitFor(() => expect(fs.existsSync(old)).toBe(false))
+    await until(() => expect(fs.existsSync(old)).toBe(false))
     f.rollback.dispose?.()
   })
 
@@ -212,7 +213,7 @@ describe('teamwork when the update was not installed', () => {
     expect(await f.teamwork.service.create(request)).toMatchObject({ ok: true })
     const { teamworkId, revision } = await f.until('awaiting-start')
     await f.teamwork.service.start({ teamworkId, revision })
-    await vi.waitFor(() => expect(written).toBe(1), { timeout: 5_000 })
+    await until(() => expect(written).toBe(1))
     expect(f.chats.turns).toHaveLength(2)
     return { ...f, file, teamworkId }
   }
@@ -301,7 +302,7 @@ describe('teamwork when the update was not installed', () => {
       await f.teamwork.prepareToQuit?.()
       f.teamwork.dispose?.()
       f.rollback.dispose?.()
-      await vi.waitFor(async () => expect(await preview()).toMatchObject({ ok: true }))
+      await until(async () => expect(await preview()).toMatchObject({ ok: true }))
       expect({ timers: vi.getTimerCount(), subscribed: f.subscribed() }).toEqual({ timers: 0, subscribed: 0 })
       expect(f.chats.turns).toHaveLength(2)
     } finally {

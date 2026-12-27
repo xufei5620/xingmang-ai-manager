@@ -86,6 +86,7 @@ import {
   type ResolveClaudeExecutableDependencies,
   type ResolvedClaudeCliExecutable,
 } from './settings-config'
+import { buildClaudeSystemPromptAddition, type ClaudeSessionPreferences } from './session-preferences'
 import {
   buildClaudeStreamArgs,
   spawnClaudeStreamClient,
@@ -166,6 +167,8 @@ export interface ClaudeNativeChatAdapterDependencies {
   stopGracefulTimeoutMs?: number
   /** Share one between adapters, or each of them asks the tool about itself again. */
   toolMemory?: ClaudeToolMemory<ClaudeToolKnowledge>
+  /** Read again for every session that opens, so a change counts from the next one. */
+  readPreferences?: () => ClaudeSessionPreferences
   onTiming?: (step: 'find' | 'version' | 'models' | 'launch', milliseconds: number) => void
   onLog?: (level: 'info' | 'warn' | 'error', event: string, meta?: Record<string, unknown>) => void
 }
@@ -2799,10 +2802,12 @@ export function createClaudeNativeChatAdapter(
         expectedInteractionMode,
       )
       const settingsMode = mapPermissionModeToClaudeWire(input.permissionMode, 'default')
+      const preferences = deps.readPreferences?.()
       settingsHandle = await writeClaudeSettingsFile({
         loopbackBaseUrl: gateway.baseUrl,
         loopbackToken: gateway.token,
         defaultMode: settingsMode,
+        hidesCommitAttribution: preferences?.hidesCommitAttribution,
         probeMode: false,
         tempRootDir: deps.tempRootDir,
         platform,
@@ -2954,7 +2959,9 @@ export function createClaudeNativeChatAdapter(
       }
 
       const initTimeout = input.timeoutMs ?? probeTimeoutMs
-      const initResult = await client.initialize(initTimeout)
+      // Over stdin, not on the command line: it is free text, and Windows would show it to every program.
+      const initResult = await client.initialize(initTimeout, preferences
+        ? { appendSystemPrompt: buildClaudeSystemPromptAddition(preferences.instructions) } : undefined)
       deps.onTiming?.('launch', Math.round(performance.now() - launchedAt))
 
       if (startEpoch !== accountEpoch) {

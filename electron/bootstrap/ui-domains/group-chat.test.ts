@@ -9,6 +9,9 @@ import type { HostedChats } from '../../native-chat/internal/types'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { GroupChatDomainService, GroupChatEvent, GroupChatView } from '../../ui-bridge/core/group-chat-contract'
 import { groupChatDomain } from '../../ui-bridge/domains/group-chat'
+import { readBoundedOwnedFile } from '../../ai-asset-store'
+import { inspectPickedFile } from '../../picked-file'
+import { until } from '../../until.test-support'
 import { createGroupChatRuntime } from './group-chat'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -109,7 +112,7 @@ async function start(): Promise<GroupChatView> {
   const group = data(await runtime.service.start({
     clientRequestId: 'request-1', text: '做网页', providerIds: ['dsh', 'codex', 'claude'], folder: { kind: 'project', folderId: folder.folderId }, attachments,
   }))
-  await vi.waitFor(() => expect(chats.turns).toHaveLength(3), { timeout: 3000 })
+  await until(() => expect(chats.turns).toHaveLength(3))
   return group
 }
 
@@ -139,7 +142,7 @@ describe('the group chat domain', () => {
     fs.writeFileSync(path.join(folder, 'index.html'), 'new')
     turn.complete('好了')
     turnOf('dsh').turn.fail()
-    await vi.waitFor(async () => expect((await state()).members.map((member) => member.state)).toEqual(['failed', 'ready', 'running']))
+    await until(async () => expect((await state()).members.map((member) => member.state)).toEqual(['failed', 'ready', 'running']))
     const reported = await runtime.messages!.read()
     expect(reported.map(({ detail, target }) => [detail, target])).toEqual([['dsh 未完成', { kind: 'group-chat', groupId }], ['codex 已完成', { kind: 'group-chat', groupId }]])
     const stopped = data(await runtime.service.stop({ groupId }))
@@ -169,7 +172,7 @@ describe('the group chat domain', () => {
     expect(events).toEqual([])
     switching = false
     runtime.transitionSettled?.()
-    await vi.waitFor(() => expect(events.length).toBeGreaterThan(0))
+    await until(() => expect(events.length).toBeGreaterThan(0))
     expect(events.every((event) => event.sessionRevision === 2)).toBe(true)
   })
 
@@ -202,6 +205,7 @@ describe('the group chat domain', () => {
     const attachments = createChatAttachmentService({
       store: {
         readLocalFile: async (file) => picture(Number.parseInt(path.basename(file), 10)),
+        inspectLocalFile: async () => 'unreadable',
         storeLocalBytes: async (_userId, bytes) => {
           const assetId = `asset-${bytes.readUInt32BE(16)}`
           saved.set(assetId, bytes)
@@ -230,6 +234,32 @@ describe('the group chat domain', () => {
     }
     expect(showOpenDialog).toHaveBeenCalledTimes(3)
     expect(readClipboardImage).toHaveBeenCalledTimes(2)
+    dispose?.()
+  })
+
+  it('says which picture is empty, too large or unreadable, and keeps the message box as it was', async () => {
+    const files = { good: '好的.png', empty: '空的.png', large: '大的.png', gone: '走了.png' }
+    const place = (name: string) => path.join(root, name)
+    fs.writeFileSync(place(files.good), picture(100))
+    fs.writeFileSync(place(files.empty), '')
+    fs.writeFileSync(place(files.large), picture(100))
+    fs.truncateSync(place(files.large), 20 * 1024 * 1024 + 1)
+    const storeLocalBytes = vi.fn(async () => ({ assetId: 'asset-1', localUrl: '', mimeType: 'image/png' as const, fileName: 'asset-1.png' }))
+    const attachments = createChatAttachmentService({
+      store: { readLocalFile: readBoundedOwnedFile, inspectLocalFile: inspectPickedFile, storeLocalBytes, readOwned: async () => { throw new Error('not read') } },
+      codec: { decode: () => null }, pickFiles: async () => [], readClipboardImage: async () => null, readClipboardFiles: async () => [],
+    })
+    const { service, dispose } = createGroupChatRuntime(createEnvironment({ port: () => chats.port } as unknown as HostedChats, attachments), { pictures, home: root })!
+    const said = async (...names: string[]) => {
+      showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: names.map(place) })
+      const result = await service.chooseImages({ attached: 0 })
+      return result.ok ? 'added' : result.error.customerMessage
+    }
+    expect(await said(files.empty)).toBe('“空的.png”是空文件，没有内容。')
+    expect(await said(files.good, files.empty)).toBe('“空的.png”是空文件，没有内容。')
+    expect(await said(files.large)).toBe('“大的.png”超过 20 MB，请更换较小的图片。')
+    expect(await said(files.gone)).toBe('“走了.png”无法读取，可能已被移走、正被其他程序使用，或没有权限。')
+    expect(storeLocalBytes).not.toHaveBeenCalled()
     dispose?.()
   })
 
@@ -269,20 +299,20 @@ describe('group chats when the update was not installed', () => {
 
     await runtime.quitAborted?.()
     const group = data(await startSmall('request-4'))
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(4), { timeout: 3000 })
+    await until(() => expect(chats.turns).toHaveLength(4))
     chats.turns[3].text('第一句')
-    await vi.waitFor(() => expect(shown(group.groupId)).toBe('第一句'), { timeout: 3000 })
+    await until(() => expect(shown(group.groupId)).toBe('第一句'))
     // 停下的那几家还停着，等客户点。
     const before = data(await runtime.service.getSnapshot()).groups.find((item) => item.groupId === groupId)
     expect(before?.members.map((member) => member.state)).toEqual(['stopped', 'stopped', 'stopped'])
     expect(chats.turns).toHaveLength(4)
     data(await runtime.service.resume({ groupId, providerId: 'codex', clientRequestId: 'request-5' }))
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(5), { timeout: 3000 })
+    await until(() => expect(chats.turns).toHaveLength(5))
   })
 
   it('goes on showing the text of an AI that could not be stopped in time', async () => {
     const { groupId } = data(await startSmall('request-1'))
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(1), { timeout: 3000 })
+    await until(() => expect(chats.turns).toHaveLength(1))
     // 叫停了没有回音；等停的时候它又出了一句，正攒着要送给界面。
     chats.port.stop = () => new Promise(() => undefined)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -313,7 +343,7 @@ describe('group chats when the update was not installed', () => {
     expect(events).toEqual([])
     expect(chats.turns).toHaveLength(3)
     data(await startSmall('request-2'))
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(4), { timeout: 3000 })
+    await until(() => expect(chats.turns).toHaveLength(4))
     expect(chats.turns[3].input.lease.userId).toBe(8)
   })
 
@@ -335,7 +365,7 @@ describe('group chats when the update was not installed', () => {
       await runtime.quitAborted?.()
       expect(subscribed).toBe(1)
       data(await startSmall('request-2'))
-      await vi.waitFor(() => expect(chats.turns).toHaveLength(4))
+      await until(() => expect(chats.turns).toHaveLength(4))
       chats.turns[3].text('写到一半')
       await runtime.prepareToQuit?.()
       await runtime.prepareToQuit?.()

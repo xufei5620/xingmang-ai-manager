@@ -9,6 +9,7 @@ export {
   type ClaudeToolKnowledge,
 } from './adapter'
 
+export type { ClaudeSessionPreferences } from './session-preferences'
 export { createClaudeToolMemory, type ClaudeToolMemory } from './tool-memory'
 
 export {

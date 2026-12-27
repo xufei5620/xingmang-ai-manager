@@ -12,6 +12,7 @@ import type { RemoteControlSnapshot } from '../../ui-bridge/core/remote-control-
 import { uiDomainListChannel } from '../../ui-bridge/domains/define'
 import { remoteControlDomain } from '../../ui-bridge/domains/remote-control'
 import type { UiBridgeMainWindow, UiBridgeTargetFrame } from '../../ui-bridge/registrar'
+import { until } from '../../until.test-support'
 import { createCodexRemote, resolveCodexRemoteAvailability, type CodexRemoteWindowsExecution } from '../codex-remote'
 import { readMainWiringSource } from '../main-source.test-support'
 import { createUiDomainsHost } from './host'
@@ -218,7 +219,7 @@ describe('remote control in the 1.0 host', () => {
     const fixture = createFixture({ fetch: () => new Promise<Response>((resolve) => { answer = resolve }) })
     await fixture.state()
     const connecting = fixture.connect()
-    await vi.waitFor(() => expect(fixture.runtimeLog.exception).not.toHaveBeenCalled())
+    await until(() => expect(fixture.runtimeLog.exception).not.toHaveBeenCalled())
     fixture.beginSwitch()
     await fixture.host.quiesced()
     fixture.finishSwitch(other)
@@ -240,9 +241,9 @@ describe('remote control in the 1.0 host', () => {
     const code = snapshot.ok ? snapshot.data.channels[0].pairing?.code : null
     if (!code) throw new Error('没有配对码')
     feishu.say(code)
-    await vi.waitFor(async () => expect(await fixture.state()).toBe('connected'))
+    await until(async () => expect(await fixture.state()).toBe('connected'))
     feishu.say('整理一下会议记录')
-    await vi.waitFor(() => expect(fixture.chats.sends).toHaveLength(1))
+    await until(() => expect(fixture.chats.sends).toHaveLength(1))
     expect(fixture.host.activeWork()).toContainEqual({ label: '手机遥控任务', count: 1, mayCost: true })
     fixture.beginSwitch()
     await fixture.host.quiesced()
@@ -259,7 +260,7 @@ describe('remote control in the 1.0 host', () => {
     await fixture.connect()
     fixture.beginSwitch()
     await fixture.host.quiesced()
-    await vi.waitFor(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
+    await until(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
     fixture.finishSwitch({ ...xiaoming, sessionRevision: 2 })
     expect(await fixture.call('getSnapshot')).toMatchObject({ ok: true, data: { lease: { userId: xiaoming.userId, sessionRevision: 2 } } })
   })
@@ -281,7 +282,7 @@ describe('remote control in the 1.0 host', () => {
     const fixture = createFixture()
     await fixture.connect()
     fixture.turnFeatureOff()
-    await vi.waitFor(async () => expect(await fixture.state()).toBe('off'))
+    await until(async () => expect(await fixture.state()).toBe('off'))
     expect(await fixture.call('setEnabled', { channel: 'feishu', enabled: true })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
   })
 
@@ -299,10 +300,10 @@ describe('remote control in the 1.0 host', () => {
     const connected = await first.connect()
     const code = connected.ok ? connected.data.channels[0].pairing?.code ?? '' : ''
     channels.fake.say(code)
-    await vi.waitFor(async () => expect(await first.state()).toBe('connected'))
+    await until(async () => expect(await first.state()).toBe('connected'))
     expect((await first.call('updatePreferences', { autoStart: true })).ok).toBe(true)
     first.host.dispose()
-    await vi.waitFor(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
+    await until(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
 
     channels.fake = createFakeChannel('feishu')
     const besideClassic = createFixture({ classicOn: true })
@@ -311,7 +312,7 @@ describe('remote control in the 1.0 host', () => {
     besideClassic.host.dispose()
 
     const alone = createFixture()
-    await vi.waitFor(async () => expect(await alone.state()).toBe('connected'))
+    await until(async () => expect(await alone.state()).toBe('connected'))
     expect(channels.fake.starts).toBe(1)
   })
 
@@ -323,14 +324,14 @@ describe('remote control in the 1.0 host', () => {
     if (!environment) throw new Error('没有建起来')
     const connected = await fixture.connect()
     feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
-    await vi.waitFor(async () => expect(await fixture.state()).toBe('connected'))
+    await until(async () => expect(await fixture.state()).toBe('connected'))
     // 相当于自动任务、邮件、机器人这一分钟里已经用满了。
     await resolveUnattendedParts(environment).limiter.acquire({ units: 12 })
     feishu.say('整理一下会议记录')
-    await vi.waitFor(() => expect(feishu.said().at(-1)).toBe('一分钟内发送较多，正在排队，稍后会自动开始。'))
+    await until(() => expect(feishu.said().at(-1)).toBe('一分钟内发送较多，正在排队，稍后会自动开始。'))
     expect(fixture.chats.sends).toHaveLength(0)
     feishu.say('停止')
-    await vi.waitFor(() => expect(fixture.host.activeWork().every(({ count }) => count === 0)).toBe(true))
+    await until(() => expect(fixture.host.activeWork().every(({ count }) => count === 0)).toBe(true))
   })
 
   it('is not there at all without the conversation service', async () => {
@@ -345,11 +346,11 @@ describe('remote control in the 1.0 host', () => {
     const fixture = createFixture()
     const connected = await fixture.connect()
     feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
-    await vi.waitFor(async () => expect(await fixture.state()).toBe('connected'))
+    await until(async () => expect(await fixture.state()).toBe('connected'))
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       const quitting = fixture.host.prepareToQuit()
-      await vi.waitFor(() => expect(feishu.said().at(-1)).toBe('电脑上的星芒已退出，遥控已停止。'))
+      await until(() => expect(feishu.said().at(-1)).toBe('电脑上的星芒已退出，遥控已停止。'))
       await quitting
       expect(feishu.isRunning()).toBe(false)
       // 安装程序最多等 20 秒才有结果。这段时间里重新登录了也不连，手机上说什么都不算。
@@ -362,13 +363,13 @@ describe('remote control in the 1.0 host', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(fixture.chats.turns).toHaveLength(0)
       fixture.host.resumeAfterAbortedQuit(async () => undefined)
-      await vi.waitFor(() => expect(feishu.said().at(-1)).toBe('遥控已开启，现在可以发送消息。'))
+      await until(() => expect(feishu.said().at(-1)).toBe('遥控已开启，现在可以发送消息。'))
       expect(feishu.starts).toBe(2)
       // 真退出了就不再接回来。
       await fixture.host.prepareToQuit()
       fixture.host.dispose()
       fixture.host.resumeAfterAbortedQuit(async () => undefined)
-      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0))
+      await until(() => expect(vi.getTimerCount()).toBe(0))
       expect(feishu.starts).toBe(2)
     } finally {
       vi.useRealTimers()
@@ -381,18 +382,18 @@ describe('remote control in the 1.0 host', () => {
     const fixture = createFixture()
     const connected = await fixture.connect()
     feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
-    await vi.waitFor(async () => expect(await fixture.state()).toBe('connected'))
+    await until(async () => expect(await fixture.state()).toBe('connected'))
     await fixture.host.prepareToQuit()
     fixture.beginSwitch()
     await fixture.host.quiesced()
     fixture.finishSwitch(null)
     fixture.host.resumeAfterAbortedQuit(async () => undefined)
-    await vi.waitFor(async () => expect(await fixture.state()).toBe('UNAUTHENTICATED'))
+    await until(async () => expect(await fixture.state()).toBe('UNAUTHENTICATED'))
     // 退出过登录，回来的哪怕是同一个人，也从关着开始，跟平时一样。
     fixture.beginSwitch()
     await fixture.host.quiesced()
     fixture.finishSwitch({ ...xiaoming, sessionRevision: 9 })
-    await vi.waitFor(async () => expect(await fixture.state()).not.toBe('UNAUTHENTICATED'))
+    await until(async () => expect(await fixture.state()).not.toBe('UNAUTHENTICATED'))
     expect(feishu.isRunning()).toBe(false)
     expect(feishu.starts).toBe(1)
   })
@@ -431,10 +432,10 @@ describe('remote control in the 1.0 host', () => {
     await fixture.connect()
     expect(fixture.chats.listenerCount()).toBe(1)
     fixture.host.dispose()
-    await vi.waitFor(() => {
+    await until(() => {
       expect(countRealTimers()).toBeLessThanOrEqual(before)
       expect(sharedRemoteSystemLock.holder()).toBeNull()
-    }, { timeout: 5000 })
+    })
     expect(fixture.chats.listenerCount()).toBe(0)
     expect(fixture.featureListeners.size).toBe(0)
     expect(electron.stop).toHaveBeenCalledWith(41)
@@ -470,10 +471,10 @@ describe('the classic remote control and the 1.0 one', () => {
     const first = createFixture()
     const connected = await first.connect()
     feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
-    await vi.waitFor(async () => expect(await first.state()).toBe('connected'))
+    await until(async () => expect(await first.state()).toBe('connected'))
     expect((await first.call('updatePreferences', { autoStart: true })).ok).toBe(true)
     first.host.dispose()
-    await vi.waitFor(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
+    await until(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
     const workspace = path.join(userDataDirectory, 'project')
     await fs.promises.mkdir(workspace)
     const settings = classicRemote(false)
@@ -541,7 +542,7 @@ describe('the classic remote control and the 1.0 one', () => {
     await pairedBefore()
     const current = createFixture()
     expect(await current.call('setEnabled', { channel: 'feishu', enabled: true })).toMatchObject({ ok: true })
-    await vi.waitFor(async () => expect(await current.state()).toBe('connected'))
+    await until(async () => expect(await current.state()).toBe('connected'))
     await sharedRemoteSystemLock.turnOff()
     expect(await current.state()).toBe('off')
     expect(sharedRemoteSystemLock.holder()).toBeNull()

@@ -51,11 +51,34 @@ describe('readRetreat', () => {
     expect(readRetreat('否', '不保留的记录会被删除，保留吗？', 'delete', true)).toBe('loses-work')
     expect(readRetreat('取消', '要取消预约吗？', null, true)).toBe('unclear')
     expect(readRetreat('保存', '已经有同名文件，要覆盖吗？', 'delete', true)).toBe('loses-work')
+    // It need not ask, nor say what Save would do.
+    for (const dialog of ['已经有同名文件', '同名的会被替换', 'The file already exists']) expect(readRetreat('保存', dialog, null, true), dialog).toBe('loses-work')
   })
 
-  it('keeps Back, × and Save plain in ordinary windows', () => {
-    for (const name of ['保存', '返回', '稍后', 'Back', '×']) for (const inDialog of [true, false]) expect(readRetreat(name, null, null, inDialog), name).toBe('safe')
+  it('takes Save for what the dialog says comes with it, and never for what not saving does', () => {
+    for (const inDialog of [true, false]) {
+      expect(readRetreat('保存', '保存后立即付款，确定吗', 'payment', inDialog)).toBe('pays')
+      expect(readRetreat('保存', '保存后将自动提交审核，是否继续？', null, inDialog)).toBe('submits')
+      expect(readRetreat('保存', '保存后将删除原来的单子', 'delete', inDialog)).toBe('loses-work')
+      for (const dialog of ['付款方式 月结', '要保存更改吗', '要保存吗？不保存的会丢失', '要保存吗？不 保 存 的会丢失', "Save it? If you don't save, it is lost"]) expect(readRetreat('保存', dialog, null, inDialog), dialog).toBe('safe')
+    }
+  })
+
+  it('keeps Back and Save plain in ordinary windows', () => {
+    for (const name of ['保存', '返回', '稍后', 'Back']) for (const inDialog of [true, false]) expect(readRetreat(name, null, null, inDialog), name).toBe('safe')
     expect(readRetreat('确定', null, null, false)).toBeNull()
+  })
+
+  it('takes × for a way back only on a dialog and on the title bar of a window', () => {
+    for (const name of ['×', '✕', '✖', 'x']) {
+      for (const dialog of [null, '', '换个颜色', '确定要删除这 3 条记录吗？']) {
+        expect(readRetreat(name, dialog, null, false, false), `${name} ${dialog}`).toBe('unclear')
+        for (const [inDialog, inTitleBar] of [[true, false], [false, true], [true, true]] as const) expect(readRetreat(name, dialog, null, inDialog, inTitleBar), `${name} ${dialog}`).toBe('safe')
+      }
+      for (const [inDialog, inTitleBar] of [[false, false], [true, false], [false, true]] as const) expect(readRetreat(name, '还没有保存', null, inDialog, inTitleBar), name).toBe('loses-work')
+    }
+    // Whatever else is on a title bar is not known by where it is.
+    for (const name of ['关闭', '取消']) expect(readRetreat(name, null, null, false, true), name).toBe('unclear')
   })
 
   it('takes Cancel and Close for a way back only in a dialog that says something, and nothing grave', () => {

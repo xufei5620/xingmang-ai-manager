@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CanvasBoardDocument, CanvasBoardNode } from '../ui-bridge/core/canvas-contract'
 import { createCanvasBoardStore } from './canvas-board-store'
-import { findCanvasCover, isCanvasBoardDocument, maximumCanvasNodes, readStoredCanvasProject } from './canvas-document'
+import { canvasRevision, findCanvasCover, isCanvasBoardDocument, maximumCanvasNodes, readStoredCanvasProject } from './canvas-document'
 import { canvasFixture, removeCanvasFixtures, type CanvasFixture } from './canvas-fixture.test-support'
 
 afterEach(async () => {
@@ -38,7 +38,7 @@ describe('canvas board store', () => {
     const second = await store.create(folder, undefined, empty)
     expect([first.name, second.name]).toEqual(['画布 1', '画布 2'])
     fixture.state.time += 60_000
-    const saved = await store.save(folder, first.projectId, 1, board('a', 'b'))
+    const saved = await store.save(folder, first.projectId, canvasRevision(empty), board('a', 'b'))
     expect(saved).toMatchObject({ revision: 2, updatedAt: '2026-12-26T00:01:00.000Z' })
     const again = createCanvasBoardStore({ shelf: 'projects/v1' })
     expect(await again.open(folder, first.projectId)).toEqual({ project: saved, fromBackup: false })
@@ -48,21 +48,23 @@ describe('canvas board store', () => {
   it('refuses to save over a newer copy and leaves that copy alone', async () => {
     const { folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', empty)
-    await store.save(folder, projectId, 1, board('kept'))
-    await expect(store.save(folder, projectId, 1, board('late'))).rejects.toMatchObject({ code: 'CHANGED_ELSEWHERE' })
+    await store.save(folder, projectId, canvasRevision(empty), board('kept'))
+    await expect(store.save(folder, projectId, canvasRevision(empty), board('late'))).rejects.toMatchObject({ code: 'CHANGED_ELSEWHERE' })
     expect((await store.open(folder, projectId)).project.document).toEqual(board('kept'))
   })
 
   it('opens the previous copy when the latest is damaged and never overwrites the damaged file', async () => {
     const { fixture, folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', empty)
-    await store.save(folder, projectId, 1, board('previous'))
-    await store.save(folder, projectId, 2, board('latest'))
+    await store.save(folder, projectId, canvasRevision(empty), board('previous'))
+    await store.save(folder, projectId, canvasRevision(board('previous')), board('latest'))
     const file = projectFile(fixture, projectId)
     fs.writeFileSync(file, '{"version":1,"projectId":"')
     const restored = await store.open(folder, projectId)
     expect(restored).toMatchObject({ fromBackup: true, project: { revision: 2, document: board('previous') } })
-    await store.save(folder, projectId, 2, board('after'))
+    // 手上还是坏掉的那一份，盘上只剩上一份：也是两份不一样的。打开过上一份的，接着它往下存。
+    await expect(store.save(folder, projectId, canvasRevision(board('latest')), board('late'))).rejects.toMatchObject({ code: 'CHANGED_ELSEWHERE' })
+    await store.save(folder, projectId, canvasRevision(restored.project.document), board('after'))
     expect((await store.open(folder, projectId)).project.document).toEqual(board('after'))
     const aside = fs.readdirSync(path.dirname(file)).filter((name) => name.includes('.damaged-'))
     expect(aside).toHaveLength(1)
@@ -76,7 +78,7 @@ describe('canvas board store', () => {
     fs.writeFileSync(file, 'broken')
     expect(await store.list(folder)).toMatchObject([{ state: 'damaged', projectId }])
     await expect(store.open(folder, projectId)).rejects.toMatchObject({ code: 'DAMAGED' })
-    await expect(store.save(folder, projectId, 1, board('a'))).rejects.toMatchObject({ code: 'DAMAGED' })
+    await expect(store.save(folder, projectId, canvasRevision(empty), board('a'))).rejects.toMatchObject({ code: 'DAMAGED' })
     expect(fs.readFileSync(file, 'utf8')).toBe('broken')
   })
 
@@ -87,7 +89,7 @@ describe('canvas board store', () => {
     const newer = JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), version: 2 })
     fs.writeFileSync(file, newer)
     expect(await store.list(folder)).toMatchObject([{ state: 'newer-version' }])
-    for (const attempt of [() => store.open(folder, projectId), () => store.save(folder, projectId, 1, empty), () => store.remove(folder, projectId)]) {
+    for (const attempt of [() => store.open(folder, projectId), () => store.save(folder, projectId, canvasRevision(empty), empty), () => store.remove(folder, projectId)]) {
       await expect(attempt()).rejects.toMatchObject({ code: 'NEWER_VERSION' })
     }
     expect(fs.readFileSync(file, 'utf8')).toBe(newer)
@@ -97,7 +99,7 @@ describe('canvas board store', () => {
     const { fixture, folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', board('old'))
     vi.spyOn(fs.promises, 'rename').mockRejectedValue(Object.assign(new Error('full'), { code: 'ENOSPC' }))
-    await expect(store.save(folder, projectId, 1, board('new'))).rejects.toThrow()
+    await expect(store.save(folder, projectId, canvasRevision(board('old')), board('new'))).rejects.toThrow()
     vi.restoreAllMocks()
     expect((await store.open(folder, projectId)).project.document).toEqual(board('old'))
     expect(fs.readdirSync(path.dirname(projectFile(fixture, projectId))).filter((name) => name.endsWith('.tmp'))).toEqual([])
@@ -108,7 +110,7 @@ describe('canvas board store', () => {
     const created = await store.create(folder, '海报', board('a'))
     await store.remove(folder, created.projectId)
     await expect(store.open(folder, created.projectId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
-    await expect(store.save(folder, created.projectId, 2, empty)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await expect(store.save(folder, created.projectId, canvasRevision(board('a')), empty)).rejects.toMatchObject({ code: 'NOT_FOUND' })
     const restored = await store.restore(folder, created.projectId)
     expect(restored).toMatchObject({ deletedAt: null, updatedAt: created.updatedAt, document: board('a') })
   })
@@ -127,7 +129,7 @@ describe('canvas board store', () => {
     const { fixture, folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', empty)
     await fixture.switchAccount(8)
-    await expect(store.save(folder, projectId, 1, board('late'))).rejects.toThrow()
+    await expect(store.save(folder, projectId, canvasRevision(empty), board('late'))).rejects.toThrow()
     const other = fixture.folder()
     expect(await store.list(other)).toEqual([])
     await expect(store.open(other, projectId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
@@ -142,6 +144,20 @@ describe('canvas board store', () => {
 })
 
 describe('canvas document', () => {
+  it('gives the same revision to the same content however it got there, and another one to any other', () => {
+    const full: CanvasBoardDocument = {
+      nodes: [node('a', { text: '半个\ud83d 换\n行 \u2028', x: -0, y: 0.1 + 0.2, width: 1e-7 }), node('b', { kind: 'image', assetId: undefined })],
+      edges: [{ id: 'e', from: 'a', to: 'b' }],
+    }
+    expect(canvasRevision(JSON.parse(JSON.stringify(full)))).toBe(canvasRevision(full))
+    const others = [empty, board('a'), board('b'), board('a', 'b'), board('b', 'a'), { ...board('a', 'b'), edges: [{ id: 'e', from: 'a', to: 'b' }] }, full]
+    const revisions = others.map(canvasRevision)
+    expect(new Set(revisions).size).toBe(others.length)
+    expect(revisions.every((revision) => Number.isSafeInteger(revision) && revision >= 1)).toBe(true)
+    // 关掉再开、换一版软件，算出来都得是这个数。
+    expect(canvasRevision(empty)).toBe(180_739_731_078_223)
+  })
+
   it('rejects unknown fields, loose edges, repeated ids and too many nodes', () => {
     expect(isCanvasBoardDocument(board('a', 'b'))).toBe(true)
     expect(isCanvasBoardDocument({ ...board('a'), view: {} })).toBe(false)

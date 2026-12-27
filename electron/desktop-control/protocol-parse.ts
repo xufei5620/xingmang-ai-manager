@@ -180,6 +180,7 @@ function observation(found: Record<string, unknown>): AgentObservation {
     dialogUnread: flag(found.dialogUnread, '弹窗里的字'),
     controlInDialog: flag(found.controlInDialog, '在不在弹窗里'),
     focusedInDialog: flag(found.focusedInDialog, '在不在弹窗里'),
+    controlInTitleBar: flag(found.controlInTitleBar, '在不在标题栏上'),
   }
 }
 

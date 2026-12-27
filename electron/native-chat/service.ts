@@ -170,7 +170,9 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     keepRecords: options.hidden ? hiddenRecords : undefined,
     listAccountModels: models.listAccountModels,
     createRuntime: createNativeChatRuntimeFactory({
-      ...options, ...models, claudeTools, ...(options.hidden ? { codexHome } : {}),
+      ...options, ...models, claudeTools,
+      // What the customer wrote for their own conversations is not meant for the ones the app runs by itself.
+      ...(options.hidden ? { codexHome, readClaudePreferences: undefined } : {}),
     }),
     forgetTool: (id) => { if (!id || id === 'claude') claudeTools.forget() },
     onTiming: options.onTiming,

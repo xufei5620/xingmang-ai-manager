@@ -109,6 +109,19 @@ async function fixture(options: { base?: string; siteId?: Shared['siteId']; user
 
 const picture = async (): Promise<GenerationReply> => ({ kind: 'content', files: [png] })
 
+/** Tells when it is called for the first time. Several writes come before that, and a slow disk takes its time over them. */
+function watched<Input extends unknown[], Output>(run: (...input: Input) => Output) {
+  let notice = () => {}
+  const called = new Promise<void>((resolve) => { notice = resolve })
+  return {
+    called,
+    run: vi.fn((...input: Input): Output => {
+      notice()
+      return run(...input)
+    }),
+  }
+}
+
 /** Every file with its bytes. */
 function files(directory: string): string[] {
   if (!fs.existsSync(directory)) return []
@@ -297,13 +310,13 @@ describe('results that could not be saved', () => {
     const value = f.input()
     let arrive = () => {}
     const arrived = new Promise<void>((resolve) => { arrive = resolve })
-    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+    const { run: send, called } = watched(async (context: GenerationSendContext): Promise<GenerationReply> => {
       await arrived
       await context.note({ taskId: 'task-1' })
       return { kind: 'task' }
     })
     const first = f.desk.generate(7, value, send)
-    await vi.waitFor(() => expect(send).toHaveBeenCalled())
+    await Promise.race([called, first])
     await expect(f.inbox.mediaRoots.move(7, target)).rejects.toThrow(/正在生成/)
     arrive()
     expect((await first).request).toMatchObject({ recovery: 'task', taskId: 'task-1' })
@@ -422,9 +435,9 @@ describe('results that could not be saved', () => {
     free()
     expect(f.desk.countUnsavedResults()).toBe(1)
     let answer: (reply: GenerationReply) => void = () => {}
-    const sent = vi.fn(() => new Promise<GenerationReply>((resolve) => { answer = resolve }))
+    const { run: sent, called } = watched(() => new Promise<GenerationReply>((resolve) => { answer = resolve }))
     const running = f.desk.generate(7, f.input(), sent)
-    await vi.waitFor(() => expect(sent).toHaveBeenCalled())
+    await Promise.race([called, running])
     f.relogin()
     await f.desk.list(7, f.projectId)
     expect(f.desk.countUnsavedResults()).toBe(1)
@@ -887,14 +900,16 @@ describe('automatic work', () => {
   it('cancels everything in line the moment the customer stops it', async () => {
     const f = await fixture()
     const runId = randomUUID()
-    f.wait.mockImplementation((_milliseconds, signal) => new Promise((_resolve, reject) => {
+    const { run: waitInLine, called } = watched((_milliseconds: number, signal: AbortSignal) => new Promise<void>((_resolve, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true })
     }))
+    f.wait.mockImplementation(waitInLine)
     await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture)
     const send = vi.fn(picture)
     const waiting = [8, 8].map((unitCount) => f.desk.generate(7, automatic(f, runId, { unitCount }), send))
     const settled = Promise.allSettled(waiting)
-    await vi.waitFor(() => expect(f.wait).toHaveBeenCalled())
+    await Promise.race([called, settled])
+    expect(f.wait).toHaveBeenCalled()
     await f.desk.stopRun(7, runId)
     expect((await settled).map((item) => item.status)).toEqual(['rejected', 'rejected'])
     await expect(f.desk.generate(7, automatic(f, runId), send)).rejects.toMatchObject({ kind: 'stopped' })

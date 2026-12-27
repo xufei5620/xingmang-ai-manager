@@ -27,6 +27,8 @@ const FOCUS_WAIT: Duration = Duration::from_millis(30);
 const MAX_VISITED: usize = 6_000;
 const MAX_WALK_MS: u64 = 6_000;
 const MAX_DIALOG_ELEMENTS: usize = 200;
+/// 从弹窗里的一个按钮往外，最多找这么多层找到弹窗自己。
+const MAX_DIALOG_LAYERS: usize = 60;
 /// 从鼠标下面那个往外找这么几层，看是不是在下拉框、数字框里面。
 const MAX_AROUND: usize = 4;
 /// 从落点往外一层层找到目标，最多这么多层。再多就是看不清，不点。
@@ -235,9 +237,9 @@ fn dialog_window(seen: &Observation) -> Option<&Window> {
     seen.popup.as_ref().or_else(|| (seen.window.window_class == DIALOG).then_some(&seen.window))
 }
 
-/// 点的时候拿去判的弹窗。按键时要换成光标停着的那个在不在里面。
+/// 点的时候拿去判的弹窗。按键时要换成光标停着的那个在不在里面；按键没有要点的那个，标题栏上的那一样总是 `false`。
 fn dialog_of(seen: &Observation) -> Dialog<'_> {
-    Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog }
+    Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog, title_bar: seen.control_in_title_bar }
 }
 
 /// 主进程核的是哪个控件，现在就得还是它。
@@ -358,6 +360,40 @@ fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool
         _ => false,
     };
     if row && unclear { Err(Failure::TargetCovered) } else { Ok(()) }
+}
+
+/// 弹窗里这些上面写着的，算弹窗的话。按钮、菜单、标签页、表头上的是它自己的名字，不是弹窗在问什么。
+fn has_words(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Text
+            | Role::Container
+            | Role::Custom
+            | Role::Edit
+            | Role::Document
+            | Role::ListItem
+            | Role::DataItem
+            | Role::TreeItem
+            | Role::Cell
+            | Role::Link
+            | Role::Image
+            | Role::CheckBox
+            | Role::RadioButton
+    )
+}
+
+/// 看得见、又不是标题和按钮上的字，才算真的读到了弹窗的话。
+///
+/// 图和框框的名字客户看不见，“Panel1”说明不了读到了什么；链接、勾选框、能改的输入框旁边多半还有别的话，只读到它们也不算。
+fn says_something<Node>(element: &Element<Node>, title: &str) -> bool {
+    let shown = match element.role {
+        Role::Text | Role::ListItem | Role::DataItem | Role::TreeItem | Role::Cell => [Some(&element.name), element.value.as_ref()],
+        Role::Container | Role::Custom => [None, element.value.as_ref()],
+        _ => [None, None],
+    };
+    let title = rules::compact(title);
+    let is_said = |words: &String| !rules::compact(words).is_empty() && rules::compact(words) != title && !rules::is_button_word(words);
+    element.bounds.is_some() && shown.into_iter().flatten().any(is_said)
 }
 
 fn is_row(role: Role) -> bool {
@@ -650,6 +686,7 @@ impl<D: Desktop> Operator<D> {
             dialog_unread: false,
             control_in_dialog: false,
             focused_in_dialog: false,
+            control_in_title_bar: false,
         };
         if rules::check_outside(target, session, &seen.window, seen.popup.as_ref(), self.host_directory.as_deref()).is_err() {
             return Ok(Look::from_outside(seen));
@@ -691,6 +728,7 @@ impl<D: Desktop> Operator<D> {
             seen.row_digest = digest;
         }
         seen.control = aimed.and_then(|aimed| control.as_ref().map(|control| self.describe_shown(control, aimed.reference.clone(), itself.as_ref())));
+        seen.control_in_title_bar = control.as_ref().is_some_and(|control| control.title_bar);
         seen.focused = focused.as_ref().map(|focused| self.describe_shown(focused, "f1".into(), itself.as_ref()));
         // 读弹窗里的字可能要一两秒。这之后控件都要再读一遍才能动。
         if let Some((text, unread)) = self.read_dialog(&seen) {
@@ -840,12 +878,15 @@ impl<D: Desktop> Operator<D> {
         }
     }
 
-    /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。控件太多、有一块不回话、字太多发不完的，另说一声没读全。
+    /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。话不一定写在一段字里：输入框、正文、列表、格子、链接、勾选框上的都读。
+    ///
+    /// 控件太多、有一块不回话、字太多发不完的，另说一声没读全。除了标题，一句弹窗自己的话都没读到的也一样：多半是画上去的，读不出来。
     fn read_dialog(&mut self, seen: &Observation) -> Option<(String, bool)> {
         let window = dialog_window(seen)?;
         let mut parts = vec![window.title.clone()];
         let mut waiting: Vec<Element<D::Node>> = self.desktop.root(&window.window_id).into_iter().collect();
-        let mut unread = waiting.is_empty();
+        let mut unread = false;
+        let mut said = false;
         let mut visited = 0;
         while let Some(element) = waiting.pop() {
             visited += 1;
@@ -853,9 +894,14 @@ impl<D: Desktop> Operator<D> {
                 unread = true;
                 break;
             }
-            if visited > 1 && matches!(element.role, Role::Text | Role::Container | Role::Custom) {
-                parts.push(element.name.clone());
-                parts.extend(element.value.clone());
+            if visited > 1 && has_words(element.role) {
+                unread |= element.unreadable;
+                said |= says_something(&element, &window.title);
+                for part in std::iter::once(&element.name).chain(&element.value) {
+                    if !parts.contains(part) {
+                        parts.push(part.clone());
+                    }
+                }
             }
             // 按钮上的字是它自己的名字，不是弹窗在问什么。
             if check_inside(element.role).is_ok() {
@@ -867,13 +913,29 @@ impl<D: Desktop> Operator<D> {
         }
         parts.retain(|part| !part.trim().is_empty());
         let text = parts.join(" ");
-        Some((clip(&text, protocol::DIALOG_LENGTH), unread || text.encode_utf16().count() > protocol::DIALOG_LENGTH))
+        Some((clip(&text, protocol::DIALOG_LENGTH), unread || !said || text.encode_utf16().count() > protocol::DIALOG_LENGTH))
     }
 
     /// 一层层往外，外面是这个弹窗的才算在里面。不能看位置：弹窗后面、主窗口上的按钮也在那一块。
+    ///
+    /// 中间隔着有名字的框框的不算：弹窗里也会摆着一张张卡片，卡片上的“取消”取消的是那一张。跟它自己同名的那一层还是它，画出来的按钮就这样包着。
+    /// 主窗口自己是系统对话框的也不算：整个软件都在里面，不是在问一件事。
     fn is_in_dialog(&mut self, seen: &Observation, element: &Element<D::Node>) -> bool {
-        let root = dialog_window(seen).and_then(|window| self.desktop.root(&window.window_id));
-        root.is_some_and(|root| self.desktop.within(&element.node, &root.node))
+        let Some(root) = seen.popup.as_ref().and_then(|popup| self.desktop.root(&popup.window_id)) else { return false };
+        let own = rules::compact(&element.name);
+        let mut at = element.node.clone();
+        for _ in 0..MAX_DIALOG_LAYERS {
+            if self.desktop.same(&at, &root.node) {
+                return true;
+            }
+            let Ok(Some(around)) = self.desktop.parent(&at) else { return false };
+            let name = rules::compact(&around.name);
+            if !name.is_empty() && name != own && !rules::is_button(around.role) && !self.desktop.same(&around.node, &root.node) {
+                return false;
+            }
+            at = around.node;
+        }
+        false
     }
 
     /// 看一眼、核一遍，还要跟 AI 看的时候一样：前面没有多出来、少掉小窗口。

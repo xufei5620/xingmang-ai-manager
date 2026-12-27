@@ -148,6 +148,7 @@ export interface ClaudeTempSettingsPayload {
   permissions: {
     defaultMode: ClaudeWirePermissionMode
   }
+  attribution?: { commit: ''; pr: '' }
   disableAllHooks?: true
 }
 
@@ -164,6 +165,7 @@ export interface WriteClaudeSettingsOptions {
   loopbackBaseUrl: string
   loopbackToken: string
   defaultMode: ClaudeWirePermissionMode
+  hidesCommitAttribution?: boolean
   probeMode?: boolean
   tempRootDir?: string
   platform?: NodeJS.Platform
@@ -724,6 +726,7 @@ export async function writeClaudeSettingsFile(
     permissions: {
       defaultMode: options.defaultMode,
     },
+    ...(options.hidesCommitAttribution ? { attribution: { commit: '', pr: '' } } : {}),
     ...(options.probeMode ? { disableAllHooks: true } : {}),
   }
 

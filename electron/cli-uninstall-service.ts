@@ -45,6 +45,7 @@ import { redactHomeDirectory } from './startup-log'
 import type { CliLeftoverCleanupResult, CliUninstallOptions, ToolStatus, ToolUninstallResult } from './system-service'
 import { buildDarwinTrustedVerificationRunner, type ServiceContext } from './system-service-context'
 import { type CliInstallation, cliUninstallCapability, findNpmExecutable } from './tool-installation'
+import { uiPageNames } from './ui-page-names'
 import {
   captureUninstallLeftovers,
   removeUninstallLeftovers,
@@ -487,8 +488,8 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
             text: {
               title: `星芒：卸载 ${name}`,
               running: `正在卸载 ${name}，请稍候，请勿关闭此窗口。`,
-              succeeded: '卸载完成。现在可以关闭此窗口，返回星芒点击「重新检测」。',
-              failed: '卸载未完成（错误代码 {code}）。请关闭此窗口，返回星芒点击「重新检测」；如仍未卸载，请联系客服。',
+              succeeded: `卸载完成。现在可以关闭此窗口，${uiPageNames().afterUninstall}。`,
+              failed: `卸载未完成（错误代码 {code}）。请关闭此窗口，${uiPageNames().uninstallAgain}；如仍未卸载，请联系客服。`,
             },
             env: trustedCommandEnvironment(readProcessEnvironment(), machinePaths, 'win32'),
             machinePaths,

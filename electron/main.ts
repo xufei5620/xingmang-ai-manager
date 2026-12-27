@@ -3484,6 +3484,10 @@ if (!hasSingleInstanceLock) {
       bundledDeepSeekCodexModelCatalogPath: resolveBundledDeepSeekCodexModelCatalogPath(app.getAppPath()),
       isPackaged: app.isPackaged,
       windowsExecutionMode: windowsCliExecutionMode,
+      readClaudePreferences: () => {
+        const { standingInstructions, claudeHidesCommitAttribution } = systemService.readStoredConfig()
+        return { instructions: standingInstructions ?? '', hidesCommitAttribution: claudeHidesCommitAttribution === true }
+      },
     }
     const nativeChat = uiShell.activeUi === '1.0' ? createNativeChatService(nativeChatOptions) : null
     const hostedChats = nativeChat ? createHostedChats(nativeChatOptions, nativeChat) : null

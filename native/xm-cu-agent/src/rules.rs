@@ -70,7 +70,6 @@ struct Commands {
     payment_status_tails: Vec<String>,
     payment_place: [String; 2],
     harmless: HashSet<String>,
-    viewing: HashSet<String>,
     shortcut_hint: String,
     leading_marks: String,
     trailing_marks: String,
@@ -79,15 +78,24 @@ struct Commands {
     joined_command: String,
     cancel_names: String,
     close_names: String,
-    leave_names: String,
+    leave_ways: Vec<Way>,
+    cross_names: String,
     decline_names: String,
     save_names: String,
     keep_words: String,
     reversed_words: String,
     cancel_words: String,
-    close_words: String,
+    save_words: String,
+    refusing_save: String,
     question_words: String,
     overwrite_words: String,
+}
+
+/// 叫这个的是离开，`words` 是它自己的字。
+#[derive(Deserialize)]
+struct Way {
+    names: String,
+    words: String,
 }
 
 #[derive(Deserialize)]
@@ -181,13 +189,15 @@ struct Rules {
     joined_command: Pattern,
     cancel_names: Pattern,
     close_names: Pattern,
-    leave_names: Pattern,
+    leave_ways: Vec<(Pattern, Pattern)>,
+    cross_names: Pattern,
     decline_names: Pattern,
     save_names: Pattern,
     keep_words: Pattern,
     reversed_words: Pattern,
     cancel_words: Pattern,
-    close_words: Pattern,
+    save_words: Pattern,
+    refusing_save: Pattern,
     question_words: Pattern,
     overwrite_words: Pattern,
     tokens: Vec<(String, Pattern)>,
@@ -226,13 +236,15 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         joined_command: pattern(&commands.joined_command),
         cancel_names: pattern(&commands.cancel_names),
         close_names: pattern(&commands.close_names),
-        leave_names: pattern(&commands.leave_names),
+        leave_ways: commands.leave_ways.iter().map(|way| (pattern(&way.names), pattern(&way.words))).collect(),
+        cross_names: pattern(&commands.cross_names),
         decline_names: pattern(&commands.decline_names),
         save_names: pattern(&commands.save_names),
         keep_words: pattern(&commands.keep_words),
         reversed_words: pattern(&commands.reversed_words),
         cancel_words: pattern(&commands.cancel_words),
-        close_words: pattern(&commands.close_words),
+        save_words: pattern(&commands.save_words),
+        refusing_save: pattern(&commands.refusing_save),
         question_words: pattern(&commands.question_words),
         overwrite_words: pattern(&commands.overwrite_words),
         tokens: formulas.tokens.iter().map(|(kind, source)| (kind.clone(), pattern(source))).collect(),
@@ -526,9 +538,24 @@ pub fn is_harmless_command(value: &str) -> bool {
     if harmless.contains(&name) || harmless.contains(&text) {
         return true;
     }
+    split_lead(&text).is_some_and(|(_, thing)| !RULES.joined_command.is_match(&thing) && find_risk_word(value).is_none())
+}
+
+/// “新增客户”拆成“新增”和“客户”。不是这个写法的给 `None`。
+fn split_lead(text: &str) -> Option<(String, String)> {
     let characters: Vec<char> = text.chars().collect();
-    let Some(thing) = RULES.harmless_leads.find(&characters, 0).and_then(|found| found[1]).map(|(start, end)| characters[start..end].iter().collect::<String>()) else { return false };
-    !RULES.joined_command.is_match(&thing) && find_risk_word(value).is_none()
+    let (start, end) = RULES.harmless_leads.find(&characters, 0)?[1]?;
+    Some((characters[..start].iter().collect(), characters[start..end].iter().collect()))
+}
+
+/// 整个就是一个按钮上常写的词，“取消”“确定”“保存”。软件拿一段字当按钮时，读到这几个字不算读到了弹窗在说什么。
+pub fn is_button_word(value: &str) -> bool {
+    let name: Vec<char> = command_name(value).chars().collect();
+    let text = compact(value);
+    is_harmless_command(value)
+        || read_retreat(value, None, None, false, false).is_some()
+        || RULES.source.commands.chinese.iter().any(|entry| entry.words.contains(&text))
+        || RULES.commands.iter().any(|(_, words)| words.find(&name, 0).and_then(|found| found[0]) == Some((0, name.len())))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -536,15 +563,19 @@ pub fn is_harmless_command(value: &str) -> bool {
 pub enum Retreat {
     Safe,
     LosesWork,
+    Submits,
+    Pays,
     Unclear,
 }
 
-/// 弹窗里问着话，按翻看用的那几个（“下一张”“下一年”）就不是翻看，是答应它问的那件事。
+/// 不用问的那些，弹窗里问着话，或者说的就是它办的这件事（“修改后不能恢复”），按下去就是答应，照样要问。
+/// “新增客户”这样后面带着东西的，弹窗里只提到“新增”也算。
 pub fn may_answer_dialog(value: &str, dialog: Option<&str>) -> bool {
-    let name = command_name(value);
-    let viewing = &RULES.source.commands.viewing;
-    let Some(dialog) = dialog.filter(|_| viewing.contains(&name) || viewing.contains(&compact(&name))) else { return false };
-    RULES.question_words.is_match(&compact(dialog)) || RULES.question_words.is_match(&normalize(dialog))
+    let Some(dialog) = dialog.filter(|dialog| !dialog.is_empty() && is_harmless_command(value)) else { return false };
+    let told = compact(dialog);
+    let name = compact(&command_name(value));
+    let lead = if RULES.source.commands.harmless.contains(&name) { None } else { split_lead(&name) };
+    RULES.question_words.is_match(&told) || RULES.question_words.is_match(&normalize(dialog)) || told.contains(&name) || lead.is_some_and(|(lead, _)| told.contains(&lead))
 }
 
 /// 是不是就叫“关闭”。
@@ -553,8 +584,13 @@ pub fn is_named_close(value: &str) -> bool {
     RULES.close_names.is_match(&name) || RULES.close_names.is_match(&compact(&name))
 }
 
-/// `in_dialog` 是它就在这个弹窗里。“取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。
-pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>, in_dialog: bool) -> Option<Retreat> {
+/// `in_dialog` 是它就在这个弹窗里，`title_bar` 是它就是标题栏上系统自己的那个关闭按钮。“取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。
+/// “返回”“稍后”一样，只是没有弹窗的时候不算：主窗口上的“返回”是回到上一页。
+///
+/// “×”单子的一行里、卡片上也有，只有在弹窗里的，和标题栏上系统自己的那个，才是退一步。
+///
+/// “保存”以后会怎样，弹窗里可能写着。弹窗没有问话、也没提到保存的不算，表单里本来就有“付款方式”这一格。
+pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>, in_dialog: bool, title_bar: bool) -> Option<Retreat> {
     let name = command_name(value);
     let text = compact(&name);
     let asked = [dialog.map(compact).unwrap_or_default(), dialog.map(normalize).unwrap_or_default()];
@@ -566,13 +602,29 @@ pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>
         return either(!calm || mentions(&RULES.cancel_words), Retreat::Safe, Retreat::Unclear);
     }
     if named(&RULES.save_names) {
-        return either(mentions(&RULES.overwrite_words), Retreat::Safe, Retreat::LosesWork);
+        let speaks = mentions(&RULES.question_words) || mentions(&RULES.save_words);
+        // “不保存会丢失”说的是不按它会怎样。
+        let follows = if speaks { find_risk_word(&RULES.refusing_save.replace_all(&asked[1], " | ")) } else { None };
+        return Some(match follows {
+            Some(Word::Payment) => Retreat::Pays,
+            Some(Word::Delete) => Retreat::LosesWork,
+            _ if mentions(&RULES.overwrite_words) => Retreat::LosesWork,
+            Some(Word::Submit) => Retreat::Submits,
+            None => Retreat::Safe,
+        });
     }
-    if named(&RULES.leave_names) {
+    if named(&RULES.cross_names) {
+        let safe = if in_dialog || title_bar { Retreat::Safe } else { Retreat::Unclear };
+        return either(mentions(&RULES.keep_words), safe, Retreat::LosesWork);
+    }
+    if let Some((_, words)) = RULES.leave_ways.iter().find(|(names, _)| named(names)) {
         if mentions(&RULES.keep_words) {
             return Some(Retreat::LosesWork);
         }
-        return either(named(&RULES.close_names) && (!calm || mentions(&RULES.close_words)), Retreat::Safe, Retreat::Unclear);
+        if dialog.is_none() && !named(&RULES.close_names) {
+            return Some(Retreat::Safe);
+        }
+        return either(!calm || mentions(words), Retreat::Safe, Retreat::Unclear);
     }
     if !named(&RULES.decline_names) {
         return None;
@@ -677,6 +729,8 @@ pub struct Dialog<'a> {
     pub unread: bool,
     /// 要按的那个就在这个弹窗里，见 `Observation`。
     pub inside: bool,
+    /// 要按的是窗口标题栏上系统自己的那个关闭按钮，见 `Observation`。
+    pub title_bar: bool,
 }
 
 pub enum Act<'a> {
@@ -714,7 +768,7 @@ fn gravest(dialog: Option<&str>) -> Option<Word> {
     dialog.and_then(find_risk_word).filter(|word| *word != Word::Submit)
 }
 
-/// 弹窗没读全的，不知道它在问什么，上面的按钮一律照认不出的问。写着付款、删除的照旧。
+/// 弹窗没读全的，不知道它在问什么，上面平常不用问的按钮也照认不出的问。本来就要问的照旧。
 fn classify_press(control: Option<&Control>, dialog: Dialog) -> Risk {
     let roles = &RULES.source.risks;
     let Some(control) = control else { return UNRECOGNIZED };
@@ -722,7 +776,7 @@ fn classify_press(control: Option<&Control>, dialog: Dialog) -> Risk {
         return Risk::Password;
     }
     let risk = classify_named(control, dialog);
-    if dialog.unread && roles.command_roles.contains(&control.role) && weigh(risk) < weigh(risk_of(Word::Delete)) {
+    if dialog.unread && roles.command_roles.contains(&control.role) && risk == Risk::Plain {
         return UNRECOGNIZED;
     }
     if risk == Risk::Plain && roles.opaque_roles.contains(&control.role) { UNRECOGNIZED } else { risk }
@@ -747,9 +801,11 @@ fn classify_named(control: &Control, dialog: Dialog) -> Risk {
         return risk_of(word);
     }
     let asked = gravest(dialog.text);
-    match read_retreat(&control.name, dialog.text, asked, dialog.inside) {
+    match read_retreat(&control.name, dialog.text, asked, dialog.inside, dialog.title_bar) {
         Some(Retreat::Safe) => return Risk::Plain,
         Some(Retreat::LosesWork) => return risk_of(Word::Delete),
+        Some(Retreat::Submits) => return risk_of(Word::Submit),
+        Some(Retreat::Pays) => return Risk::Payment,
         Some(Retreat::Unclear) => return UNRECOGNIZED,
         None => {}
     }
@@ -805,7 +861,9 @@ pub fn is_named_button(role: Role, name: &str) -> bool {
 /// 外面是真的按钮、又不认得要办什么事的（“取消订单”），点它自己要问，点它上面的“取消”“刷新”也一样要问。
 /// 没名字的按钮、不认得的框框没有什么可说的，不算，不然每一段字都要问。框框自己写着“取消”“关闭”、又说不清是不是退一步的，也要问。
 fn classify_around(around: &Control, control: Option<&Control>, dialog: Dialog) -> Risk {
-    let retreat = read_retreat(&around.name, dialog.text, None, dialog.inside);
+    // 在标题栏上的只是要点的那一个。
+    let dialog = Dialog { title_bar: false, ..dialog };
+    let retreat = read_retreat(&around.name, dialog.text, None, dialog.inside, dialog.title_bar);
     let opaque = &RULES.source.risks.opaque_roles;
     let spoken = control.is_some_and(|control| (control.role == Role::Text || opaque.contains(&control.role)) && !compact(&control.name).is_empty());
     if spoken && opaque.contains(&around.role) && find_risk_word(&around.name).is_none() && retreat.is_none() {

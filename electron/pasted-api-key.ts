@@ -1,7 +1,8 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import { uiPageNames } from './ui-page-names'
 
-// Imports nothing on purpose: the renderer value-imports this file (registered in
-// scripts/verify-renderer-boundary.test.cjs), so it must stay free of Node APIs (I6).
+// The renderer value-imports this file (registered in scripts/verify-renderer-boundary.test.cjs),
+// so it and what it imports must stay free of Node APIs (I6).
 
 // 客户自己粘贴的密钥（深查 J7）：页面查格式、主进程检测模型和保存配置都先过这一遍，
 // 两边去掉的是同一批字符，页面放行的那串就是主进程拿去用的那串。
@@ -26,7 +27,7 @@ export function normalizePastedApiKey(value: string): string {
 // 格式检查（sk- 开头、20 位以上），送到服务端才回 401「无效的令牌」，客户以为密钥坏了。
 const maskCharacters = /[*\uFF0A\u2022\u25CF]/
 
-export const maskedApiKeyMessage = '这是打码后的密钥，请到「密钥」页点复制按钮，复制完整的那串'
+export const maskedApiKeyMessage = `这是打码后的密钥，${uiPageNames().copyFullKey}`
 export const pastedApiKeyFormatMessage = '密钥格式不对，请重新复制完整的密钥'
 
 /** 粘贴的是不是打码后的那串（带 *、＊、•、● 之一）。 */

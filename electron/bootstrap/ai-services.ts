@@ -26,6 +26,7 @@ import { createAiAssetProtocolHandler } from '../ai-asset-protocol'
 import { AiAssetStore } from '../ai-asset-store'
 import { AiAudioAssetStore } from '../ai-audio-asset-store'
 import { createChatAttachmentService, prepareImageReference, type ChatImageCodec } from '../ai-chat-attachments'
+import { inspectPickedFile } from '../picked-file'
 import { AI_CHAT_STREAM_LIMITS, createAiChatService } from '../ai-chat-service'
 import { markImageChatGroups } from '../ai-chat-protocol'
 import { buildImageDownloadHeldNotice, createAiImageService } from '../ai-image-service'
@@ -507,6 +508,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     const chatAttachments = createChatAttachmentService({
       store: {
         readLocalFile: (filePath, maximumBytes) => assetStore.readLocalFile(filePath, maximumBytes),
+        inspectLocalFile: inspectPickedFile,
         storeLocalBytes: async (userId, bytes) => {
           const asset = await assetStore.storeLocalBytes(userId, bytes)
           notifyAiAssetsChanged({ mediaType: 'image', reason: 'imported', assetId: asset.assetId })

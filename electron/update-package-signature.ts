@@ -1,5 +1,6 @@
 import { createPublicKey, verify, type KeyObject } from 'node:crypto'
 import type { PackageSite } from './package-site'
+import { uiPageNames } from './ui-page-names'
 
 // Why this exists: the Windows installer carries no Authenticode signature, and
 // latest.yml sits in the same R2 bucket as the installer it describes. Anyone who
@@ -170,7 +171,7 @@ export function verifyUpdateEntrySignature(
 ): UpdateSignatureVerdict {
   const keys = publicKeys.map(parsePublicKey).filter((key): key is KeyObject => key !== null)
   if (keys.length === 0) {
-    return { ok: false, code: 'UPDATE_SIGNATURE_UNCONFIGURED', message: '当前版本未配置更新包签名公钥，已阻止安装，请前往官网下载新版安装包。' }
+    return { ok: false, code: 'UPDATE_SIGNATURE_UNCONFIGURED', message: `当前版本未配置更新包签名公钥，已阻止安装，${uiPageNames().updateRejected}。` }
   }
   const signature = entry[UPDATE_SITE_SIGNATURE_FIELD]
   if (signature === undefined || signature === null || signature === '') {

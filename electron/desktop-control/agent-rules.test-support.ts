@@ -52,8 +52,9 @@ export function buildAgentRules(): unknown {
 const dialogs = [
   null, '是否保存对“出库单”的更改？', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？', '文件已存在，要替换它吗？', '有未保存的修改，要丢弃吗？', '是否取消这张订单？', '不要删除最后一行', 'Do you want to save changes?',
   'Delete this item?', "Don't save?", '提交后不能修改', '处理完成', '换个颜色', '要关闭这张单子吗？', 'Close it?',
+  '', '已经有同名文件', '付款方式 月结', '保存后立即付款，确定吗', '保 存 后付款，并覆盖原来的', '保存后将自动提交审核，是否继续？', '保存后将删除原来的单子', '要保存吗？不 保 存 的会丢失', "Save it? If you don't save, it is lost", 'Save and pay now', '返回后已填的内容将清空，要返回吗', '要返回首页吗', '请稍后再试', '以后不再提醒',
 ]
-const retreatNames = ['取消', '关闭', '返回', '稍后', '否', '不', '不用了', '保存', '确定', '是', 'Cancel', 'Close', 'No', 'Save', 'OK', '×', '取 消', '否(N)', '保存(S)', '取消(&C)', '不保存(N)']
+const retreatNames = ['取消', '关闭', '返回', '稍后', '否', '不', '不用了', '保存', '确定', '是', 'Cancel', 'Close', 'No', 'Save', 'OK', '×', '取 消', '否(N)', '保存(S)', '取消(&C)', '不保存(N)', '返 回', 'Back', '稍后提醒', '以后再说', '暂不', 'Later', 'Maybe later', 'Not now', 'x']
 const extraNames = [
   '付 ¥816', '付款并打印', '新增并提交', '新增客户', '查询库存', '新增付款单', '查看后删除', '刪除', '結帳', '確定', '確 定(O)', '删\u200b除', '支\u2060付', '提　交', '＋ 新增', '+ 新增', 'Delete…', 'Send\tCtrl+Enter', 'next page', 'Next',
   'Checkout', 'check out', 'designing', 'Sign in', '是否含税', '友好', '好', '批量审核', 'ＯＫ', 'OK', 'Payment terms', 'pay', 'repay', '第 3 页', '导出', '1', '', ' ', '…', '下一步 >', '更多▾', '①', '℃', 'Ⅳ', '㈱', '新增一行', '刷新列表再提交',
@@ -123,12 +124,23 @@ function actions(): readonly RiskyAction[] {
   const outside = (['button', 'split-button', 'menu-item', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '取消订单', '刷新', '否', ''].map((name) => control({ role, name })))
   // 一段字里又套着别的：外面那段说的是办到哪一步，里面那个不认得，也要问。
   const written = ['待审核', '已删除', '已付款', '张三', '提交', ''].map((name) => control({ role: 'text', name }))
-  const none = { dialogText: null, dialogUnread: false, inDialog: false } as const
-  const [calm, deleting, paying] = ['换个颜色', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText) => ({ dialogText, dialogUnread: false, inDialog: true }))
+  const none = { dialogText: null, dialogUnread: false, inDialog: false, inTitleBar: false } as const
+  const [calm, deleting, paying] = ['换个颜色', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText) => ({ dialogText, dialogUnread: false, inDialog: true, inTitleBar: false }))
   const dialogs = [none, deleting, paying, calm, { ...calm, inDialog: false }, { ...calm, dialogUnread: true }, { ...deleting, dialogUnread: true }]
   // 翻看用的，弹窗里问着话就不是翻看。
-  const turning = [none, calm, ...['打印下一张吗', '结转到下一年吗', '出库单\n审核人', '是否打印', 'Print the next one?', '要 不 要看', 'Do you want to print it'].flatMap((dialogText) => [true, false].map((inDialog) => ({ dialogText, dialogUnread: false, inDialog })))]
+  const turning = [none, calm, ...['打印下一张吗', '结转到下一年吗', '出库单\n审核人', '是否打印', 'Print the next one?', '要 不 要看', 'Do you want to print it'].flatMap((dialogText) => [true, false].map((inDialog) => ({ dialogText, dialogUnread: false, inDialog, inTitleBar: false })))]
+  // 不用问的那些，弹窗里问着话、说的就是它办的事，按下去就是答应。
+  const answered = ['要修改这张单子吗', '修 改 后不能恢复', '是否新增采购单？', '新增后不能改', '未保存的内容会丢失，要刷新吗', '保存后将自动提交审核，是否继续？', '保存后立即付款，确定吗', '保存后将删除原来的单子', '返回后已填的内容将清空，要返回吗', '付款方式 月结', 'Editing cannot be undone', ''].flatMap((dialogText) => [true, false].map((inDialog) => ({ dialogText, dialogUnread: false, inDialog, inTitleBar: false })))
+  // “×”在弹窗里、在标题栏上，还是在别的什么上面。
+  const crossed = [null, '', '换个颜色', '确定要删除这 3 条记录吗？', '还没有保存'].flatMap((dialogText) => [[true, false], [false, false], [false, true]].map(([inDialog, inTitleBar]) => ({ dialogText, dialogUnread: false, inDialog, inTitleBar })))
   return [
+    ...crossed.flatMap((dialog) => ['×', 'X', '关闭', '保存'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'custom'] as const).flatMap((role): RiskyAction[] => [
+      { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog, inTitleBar: false },
+      { type: 'click', count: 1, control: control({ role: 'text', name: '刷新' }), around: control({ role, name }), aroundUnread: false, ...dialog },
+    ]))),
+    ...answered.flatMap((dialog) => ['修改', '修 改(M)', '新增', '新增客户', '新增行', '刷新列表', '保存', '返回', '稍后', '×', 'Edit', 'Add row'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'container'] as const).flatMap((role): RiskyAction[] => [
+      { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog },
+    ]))),
     ...turning.flatMap((dialog) => ['下一张', '下一年', '下一页 >', '加载更多', 'Next page', '全屏', '查询'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'custom'] as const).flatMap((role): RiskyAction[] => [
       { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog },
     ]))),
@@ -155,7 +167,7 @@ function shortControl(shown: AgentControl | null): unknown {
 
 function shortAction(action: RiskyAction): unknown {
   if (action.type === 'type') return withoutNulls({ ...action, control: shortControl(action.control) })
-  const dialog = { dialogUnread: action.dialogUnread || null, inDialog: action.inDialog || null }
+  const dialog = { dialogUnread: action.dialogUnread || null, inDialog: action.inDialog || null, inTitleBar: action.inTitleBar || null }
   if (action.type === 'key') return withoutNulls({ ...action, focused: shortControl(action.focused), ...dialog })
   return withoutNulls({ ...action, control: shortControl(action.control), around: shortControl(action.around), aroundUnread: action.aroundUnread || null, ...dialog })
 }
@@ -188,7 +200,7 @@ export function buildAgentExamples(): unknown {
     text: [...new Set(texts)].filter((value) => /[^\u4e00-\u9fff]/.test(value)).map((value) => [value, normalizeScreenText(value), compactScreenText(value)]),
     commands: commandNames().map((value) => [value, findRiskWord(value), isHarmlessCommand(value)]),
     statuses: [...stands, ...commandWords.chinese.flatMap((word) => [`已${word}`, `${word}状态`, `已${word}${word}`])].map((value) => [value, isStatusText(value)]),
-    retreats: retreatNames.flatMap((name) => dialogs.flatMap((dialog) => ([null, 'payment', 'delete'] as const).flatMap((risk) => [true, false].map((inDialog) => [name, dialog, risk, inDialog, readRetreat(name, dialog, risk, inDialog)])))),
+    retreats: retreatNames.flatMap((name) => dialogs.flatMap((dialog) => ([null, 'payment', 'delete'] as const).flatMap((risk) => ([[true, false], [false, false], [false, true]] as const).filter(([, inTitleBar]) => !inTitleBar || risk === null).map(([inDialog, inTitleBar]) => [name, dialog, risk, inDialog, inTitleBar, readRetreat(name, dialog, risk, inDialog, inTitleBar)])))),
     screens: titles.map((value) => [value, findSensitiveScreenText(value)]),
     ownDirectory: ownProgram.installDirectory,
     programs: programs().map((facts) => {
