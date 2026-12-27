@@ -50,7 +50,7 @@ import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
-import { useHostShortcuts, type ShortcutPage } from './shortcuts'
+import { runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
 import { useSidebarApps } from './use-sidebar-apps'
 import { HostWork } from './works/HostWork'
 import { findOpenWork, sidebarWorks, useWorks } from './works/use-works'
@@ -420,7 +420,7 @@ export function HostApp(props: HostAppProps) {
       })
     }
     if (isWorkPage(trail.current)) {
-      return works && openWork && <HostWork api={works.api} workId={openWork.id} kind={openWork.kind} title={openWork.title} back={back} showToast={showToast} />
+      return works && openWork && <HostWork api={works.api} workId={openWork.id} kind={openWork.kind} title={openWork.title} back={back} showToast={showToast} onShortcut={(shortcut) => runWorkShortcut(shortcut, { openPage: openFromKeyboard, onSearch: () => setPanel('search'), onBack: goBack })} />
     }
     if (!chat) return null
     if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} others={teamworks.map(toTeamworkHistoryEntry)} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />

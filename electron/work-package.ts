@@ -64,7 +64,25 @@ export function workContentType(name: string): string | null {
  */
 export function describeWorkFile(name: string, bytes: Buffer): string | null {
   const type = workContentType(name)
-  return type?.startsWith('text/') && !isUtf8(bytes) ? type.replace('; charset=utf-8', '') : type
+  if (!type?.startsWith('text/')) return type
+  // 没带记号的 UTF-16，浏览器自己认不出来，看出来了就替它说。
+  const wide = findUtf16(bytes)
+  if (wide) return type.replace('utf-8', wide)
+  return isUtf8(bytes) ? type : type.replace('; charset=utf-8', '')
+}
+
+/** 带记号的一定是；没带的看标签：每个英文字母都多占一个空字节，多在前面还是后面就是哪一种。 */
+function findUtf16(bytes: Buffer): 'utf-16le' | 'utf-16be' | null {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le'
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be'
+  const head = bytes.toString('latin1', 0, 4_096)
+  if (/^(?:[^\0]\0|[^\0]{2}){0,200}<\0[a-z!]\0/i.test(head)) return 'utf-16le'
+  return /^(?:\0[^\0]|[^\0]{2}){0,200}\0<\0[a-z!]/i.test(head) ? 'utf-16be' : null
+}
+
+function decodeUtf16(bytes: Buffer, encoding: 'utf-16le' | 'utf-16be'): string {
+  const even = Buffer.from(bytes.subarray(0, bytes.byteLength - bytes.byteLength % 2))
+  return (encoding === 'utf-16be' ? even.swap16() : even).toString('utf16le').replace(/^\ufeff/, '')
 }
 
 function isPage(name: string): boolean {
@@ -83,6 +101,34 @@ export function chooseEntryPage(names: readonly string[]): string | null {
   return top.find((name) => /^index\.html?$/i.test(name)) ?? (top.length === 1 ? top[0] : null)
 }
 
+/** 这些一看开头就知道不是网页。别的（程序、表格、录音）里面都有一大堆不会出现在文字里的字节，下面数出来。 */
+const otherFileStarts = /^(?:\x89PNG|\xff\xd8\xff|GIF8[79]a|%PDF-|PK\x03\x04|\{\\rtf|Rar!\x1a|7z\xbc\xaf|\x1f\x8b|RIFF[\s\S]{4}(?:WEBP|WAVE|AVI ))/
+
+function countControls(text: string): number {
+  return text.match(/[\0-\x08\x0b\x0e-\x1a\x1c-\x1f]/g)?.length ?? 0
+}
+
+/** 老软件写的网页会夹一两个，不能当成别的文件。 */
+function hasTooManyControls(text: string): boolean {
+  const controls = countControls(text)
+  return controls > 2 && controls > text.length / 50
+}
+
+/**
+ * 只看扩展名会把空文件、改了名字的图片也收进来，打开是白的或者一片乱码。只挑一定打不开的拦：没有标签、只有几个字的、
+ * 不知道是什么编码的，浏览器都显示得出来，照样收。
+ */
+export function whyNotAPage(bytes: Buffer): '是空的' | '不是网页' | null {
+  const wide = findUtf16(bytes)
+  const head = bytes.subarray(0, 64 * 1024)
+  // 老软件会在结尾补几个记号。
+  const text = (wide ? decodeUtf16(head, wide) : head.toString('latin1').replace(/^\xef\xbb\xbf/, '')).replace(/[\0\x1a]{1,512}$/, '')
+  if (text.trim() === '') return bytes.byteLength <= head.byteLength ? '是空的' : null
+  if (!wide && otherFileStarts.test(text)) return '不是网页'
+  // 图片这类文件不带文字的多半在开头，后面大片一样的颜色会把比例冲淡，所以开头单独数一次。
+  return hasTooManyControls(text) || hasTooManyControls(text.slice(0, 512)) ? '不是网页' : null
+}
+
 async function readPageFile(filePath: string): Promise<Buffer> {
   // 先看大小，好告诉客户是太大；真读的时候还会再核对一次。
   const { size } = await fs.promises.lstat(filePath)
@@ -93,6 +139,8 @@ async function readPageFile(filePath: string): Promise<Buffer> {
 export async function collectWorkFile(filePath: string): Promise<WorkPackage> {
   if (!isPage(filePath)) throw new WorkPackageRejected('请选择网页文件（.html）')
   const bytes = await readPageFile(filePath)
+  const problem = whyNotAPage(bytes)
+  if (problem) throw new WorkPackageRejected(`这个文件${problem}，打不开`)
   return { entry: 'index.html', files: new Map([['index.html', bytes]]) }
 }
 
@@ -122,6 +170,8 @@ export async function collectWorkFolder(directory: string): Promise<WorkPackage>
     const bytes = await readPageFile(path.join(directory, name))
     total += bytes.byteLength
     if (total > maximumPackageBytes) throw new WorkPackageRejected(tooLargeMessage)
+    const problem = name === entry ? whyNotAPage(bytes) : null
+    if (problem) throw new WorkPackageRejected(`文件夹里的 ${entry} ${problem}，打不开`)
     files.set(name, bytes)
   }
   return { entry, files }
@@ -153,9 +203,11 @@ const entities: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>',
 /** 只为认出名字。跟打开时一样先看是不是 UTF-8，再看网页自己写的编码；没写的多半是 GBK。 */
 function decodePageHead(page: Buffer): string {
   const head = page.subarray(0, 64 * 1024)
+  const wide = findUtf16(page)
+  if (wide) return decodeUtf16(head, wide)
   if (isUtf8(page)) return head.toString('utf8')
   const named = /<meta[^<>]{0,400}?charset\s*=\s*(?:["']\s*)?([\w-]{1,40})/i.exec(head.toString('latin1', 0, 4_096))?.[1]
-  for (const encoding of [head[0] === 0xff && head[1] === 0xfe ? 'utf-16le' : named, 'gb18030']) {
+  for (const encoding of [named, 'gb18030']) {
     try {
       if (encoding) return new TextDecoder(encoding).decode(head)
     } catch {

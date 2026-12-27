@@ -37,11 +37,15 @@ export interface WorkViewBounds {
 
 export type WorksErrorCode = 'NOT_FOUND' | 'BUSY' | 'TOO_MANY' | 'NOT_A_PAGE' | 'FAILED'
 
+/** 光标在作品里时也管用的几个星芒快捷键，别的按键归作品自己。只说按了哪一个，网页里的东西一概不带。 */
+export type WorkShortcut = 'settings' | 'search' | 'help' | 'back'
+
 export type WorksDomainEvent = { readonly sessionRevision: number } & (
   | { readonly type: 'changed' }
   /** wantsInternet：网页里引用了网上的内容，在这里显示不出来，要告诉客户。 */
   | { readonly type: 'view'; readonly workId: string; readonly state: 'open'; readonly wantsInternet?: true }
   | { readonly type: 'view'; readonly workId: string; readonly state: 'failed'; readonly message: string }
+  | { readonly type: 'shortcut'; readonly workId: string; readonly shortcut: WorkShortcut }
 )
 
 export interface WorksDomainService {

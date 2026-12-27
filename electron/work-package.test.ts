@@ -83,8 +83,76 @@ describe('work package', () => {
     write('video.mp4', Buffer.alloc(20 * 1024 * 1024 + 1))
     await expect(collectWorkFolder(root)).rejects.toStrictEqual(tooLarge)
     // 正好 20 MB 的收得下。
-    write('note.html', Buffer.alloc(20 * 1024 * 1024))
+    write('note.html', Buffer.alloc(20 * 1024 * 1024, '<p>hi</p>'))
     await expect(collectWorkFile(path.join(root, 'note.html'))).resolves.toMatchObject({ entry: 'index.html' })
+  })
+
+  describe('what is in the file', () => {
+    const utf16 = (text: string, order: 'le' | 'be', mark = true) => {
+      const bytes = Buffer.from(`${mark ? '\ufeff' : ''}${text}`, 'utf16le')
+      return order === 'be' ? bytes.swap16() : bytes
+    }
+    /** 改了扩展名的别的文件，只留开头和一段压缩过的内容。 */
+    const noise = Buffer.from(Array.from({ length: 4_000 }, (_item, index) => (index * index * 31 + index * 7) % 256))
+    const starting = (...start: Array<string | number[]>) => Buffer.concat([...start.map((part) => typeof part === 'string' ? Buffer.from(part, 'latin1') : Buffer.from(part)), noise])
+
+    async function pick(name: string, content: string | Buffer): Promise<string | null> {
+      write(name, content)
+      return collectWorkFile(path.join(root, name)).then(() => null, (error: unknown) => {
+        expect(error).toBeInstanceOf(WorkPackageRejected)
+        return (error as Error).message
+      })
+    }
+
+    it('says an empty file is empty', async () => {
+      for (const content of ['', '\r\n  \r\n', '\ufeff', '\ufeff\r\n', '\x1a', utf16('', 'le'), utf16(' \r\n', 'le'), utf16('', 'be')]) {
+        expect(await pick('空.html', content), JSON.stringify(content)).toBe('这个文件是空的，打不开')
+      }
+    })
+
+    it('says a renamed picture, document or program is not a page', async () => {
+      const others: Record<string, Buffer> = {
+        png: starting([0x89], 'PNG\r\n\x1a\n', [0, 0, 0, 13], 'IHDR'), jpg: starting([0xff, 0xd8, 0xff, 0xe0, 0, 16], 'JFIF'), gif: starting('GIF89a'), webp: starting('RIFF', [1, 2, 3, 4], 'WEBPVP8 '),
+        pdf: Buffer.from('%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj'), docx: starting('PK\x03\x04'), rtf: Buffer.from('{\\rtf1\\ansi hello}'), exe: starting('MZ', [0x90, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0xff, 0xff, 0, 0]),
+        doc: starting([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0, 0, 0]), mp4: starting([0, 0, 0, 0x20], 'ftypisom', [0, 0, 2, 0]), heic: starting([0, 0, 0, 0x18], 'ftypheic', [0, 0, 0, 0]), mp3: starting('ID3', [3, 0, 0, 0, 0, 0, 0x7f]),
+        ico: starting([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0]), encrypted: noise,
+        // 一张白色的位图：除了开头，全是一样的字节。
+        bmp: Buffer.concat([Buffer.from('BM'), Buffer.from([0x36, 0x10, 0x0e, 0, 0, 0, 0, 0, 0x36, 0, 0, 0, 0x28, 0, 0, 0, 0x80, 2, 0, 0, 0xe0, 1, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Buffer.alloc(100_000, 0xff)]),
+      }
+      for (const [name, content] of Object.entries(others)) expect(await pick(`${name}.html`, content), name).toBe('这个文件不是网页，打不开')
+    })
+
+    it('takes old pages, unusual encodings and a few words without a single tag', async () => {
+      const pages: Record<string, string | Buffer> = {
+        gbk: Buffer.concat([Buffer.from('<meta charset="gb2312"><title>'), gbkTitle, Buffer.from('</title>')]), 'gbk words': gbkTitle, big5: Buffer.from([0xb0, 0x4f, 0xb1, 0x62]),
+        'utf-8 with a mark': '\ufeff<p>记账</p>', 'utf-16 little': utf16('<p>记账</p>', 'le'), 'utf-16 big': utf16('<p>记账</p>', 'be'), 'utf-16 words': utf16('记账', 'le'), 'utf-16 words, big': utf16('记账', 'be'),
+        'utf-16 without a mark': utf16('\r\n<!DOCTYPE html><p>记账</p>', 'le', false), 'utf-16 big without a mark': utf16('<html><p>记账</p>', 'be', false),
+        words: '记账', letter: 'a', 'words that look like a picture': 'BMW 汽车保养记录', 'marks at the end': '<p>记账</p>\x1a\0\0', 'a stray mark': '记\0账', japanese: Buffer.from([0x1b, 0x24, 0x42, 0x24, 0x22, 0x1b, 0x28, 0x42]),
+        svg: '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'starts with many blank lines': `${'\n'.repeat(70_000)}<p>记账</p>`, 'picture inside': `<img src="data:image/png;base64,${'iVBORw0KGgo'.repeat(200)}">`,
+      }
+      for (const [name, content] of Object.entries(pages)) expect(await pick('page.html', content), name).toBeNull()
+    })
+
+    it('looks at the page a folder opens with, not at the others', async () => {
+      write('beside.html', '')
+      write('index.html', '')
+      await expect(collectWorkFolder(root)).rejects.toStrictEqual(new WorkPackageRejected('文件夹里的 index.html 是空的，打不开'))
+      write('index.html', starting([0x89], 'PNG\r\n\x1a\n'))
+      await expect(collectWorkFolder(root)).rejects.toStrictEqual(new WorkPackageRejected('文件夹里的 index.html 不是网页，打不开'))
+      write('index.html', '<p>hi</p>')
+      await expect(collectWorkFolder(root)).resolves.toMatchObject({ entry: 'index.html' })
+    })
+
+    it('tells the browser about UTF-16 it could not find out by itself, and reads the name', () => {
+      const html = '<!DOCTYPE html><html><head><title>记账</title></head></html>'
+      for (const [order, encoding] of [['le', 'utf-16le'], ['be', 'utf-16be']] as const) {
+        for (const mark of [true, false]) {
+          expect(describeWorkFile('index.html', utf16(html, order, mark))).toBe(`text/html; charset=${encoding}`)
+          expect(readPageTitle(page(utf16(html, order, mark)), '网页')).toBe('记账')
+        }
+      }
+      expect(describeWorkFile('index.html', Buffer.from(html))).toBe('text/html; charset=utf-8')
+    })
   })
 
   it('reads the name of an old page in its own encoding, and never rewrites the page', async () => {

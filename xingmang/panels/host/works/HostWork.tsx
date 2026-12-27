@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { WorkKind, WorksDomainService, WorkViewBounds } from '../../../core/works-contract'
+import type { WorkKind, WorksDomainService, WorkShortcut, WorkViewBounds } from '../../../core/works-contract'
 import { WorkPage, type WorkPageProps, type WorkViewState } from '../../pages/works/WorkPage'
 import type { IconName } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
@@ -52,11 +52,12 @@ export function createWorkSlot(element: HTMLElement): WorkSlot {
   }
 }
 
-export function watchWorkView(api: Pick<WorksApi, 'subscribe'>, workId: string, onState: (state: WorkViewState) => void): () => void {
+export function watchWorkView(api: Pick<WorksApi, 'subscribe'>, workId: string, onState: (state: WorkViewState) => void, onShortcut: (shortcut: WorkShortcut) => void): () => void {
   let current = true
   const unsubscribe = api.subscribe((event) => {
-    if (!current || event.type !== 'view' || event.workId !== workId) return
-    if (event.state === 'failed') onState({ status: 'failed', message: event.message })
+    if (!current || event.type === 'changed' || event.workId !== workId) return
+    if (event.type === 'shortcut') onShortcut(event.shortcut)
+    else if (event.state === 'failed') onState({ status: 'failed', message: event.message })
     else onState(event.wantsInternet ? { status: 'open', wantsInternet: true } : { status: 'open' })
   })
   return () => {
@@ -126,21 +127,25 @@ export interface HostWorkProps extends Pick<WorkPageProps, 'back' | 'title' | 'o
   readonly workId: string
   readonly kind: WorkKind
   showToast(message: ToastMessage): void
+  /** 光标在作品里时按了星芒自己的快捷键，跟在外面按做同一件事。 */
+  onShortcut(shortcut: WorkShortcut): void
 }
 
 /** 打开以后的那一整页。画面由主程序放在中间那块空地上，这里只管告诉它摆在哪。 */
-export function HostWork({ api, workId, kind, showToast, ...page }: HostWorkProps) {
+export function HostWork({ api, workId, kind, showToast, onShortcut, ...page }: HostWorkProps) {
   const slot = useRef<HTMLDivElement>(null)
   const [state, setState] = useState<WorkViewState>({ status: 'opening' })
   const [attempt, setAttempt] = useState(0)
 
   const latestApi = useRef(api)
   const run = useRef<WorkRun>(undefined)
+  const runShortcut = useRef(onShortcut)
+  useEffect(() => { runShortcut.current = onShortcut })
 
   useEffect(() => {
     const renewed = latestApi.current !== api
     latestApi.current = api
-    const unsubscribe = watchWorkView(api, workId, setState)
+    const unsubscribe = watchWorkView(api, workId, setState, (shortcut) => runShortcut.current(shortcut))
     // 切换账号没切成、续上登录以后接口都会换一份，换的那一会儿主程序说的话这边收不到：作品已经收掉的，重新打开。
     if (renewed && state.status !== 'failed') void run.current?.check(reopen)
     return unsubscribe

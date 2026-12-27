@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { WebContentsView, type BrowserWindow, type Session, type WebContents, type WebContentsViewConstructorOptions } from 'electron'
 import { parseSingleByteRange, type ByteRange } from './byte-range'
 import { isolatedWindowArguments, removeRealtimeCalls } from './isolated-window'
+import type { WorkShortcut } from './ui-bridge/core/works-contract'
+import { silenceLabel, takeOverWorkDialogs } from './work-dialogs'
 import { describeWorkFile, type WorkPackage } from './work-package'
+import { readWorkShortcut } from './work-shortcuts'
 import { watchWorkStorage, workHost, workPartition } from './work-storage'
 
 // 作品是 AI 写的、或者客户从别处拿来的网页，跟画布一样当成不可信的代码（I15）。它单独一层：没有 preload，
@@ -44,6 +47,8 @@ export interface WorkViewOptions {
   onFailed(reason: string): void
   /** 往这台电脑上存得太多，已经收掉。存进去的都还在。 */
   onStorageFull(): void
+  /** 客户在作品里按了星芒自己的快捷键。只有真的键盘按得出来，网页里的脚本造的按键到不了这里。 */
+  onShortcut(shortcut: WorkShortcut): void
 }
 
 type CreateView = (options: WebContentsViewConstructorOptions) => WebContentsView
@@ -209,7 +214,7 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
       webSecurity: true,
       devTools: false,
       safeDialogs: true,
-      safeDialogsMessage: '不再显示这个作品的提示框',
+      safeDialogsMessage: silenceLabel,
       navigateOnDragDrop: false,
       spellcheck: false,
       autoplayPolicy: 'user-gesture-required',
@@ -231,6 +236,7 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
   function close(): void {
     if (closed) return
     closed = true
+    closeDialogs?.()
     window.removeListener('closed', close)
     if (!window.isDestroyed()) {
       window.webContents.removeListener('did-start-navigation', closeWhenPageLeaves)
@@ -261,6 +267,16 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
 
   const takeOut = putInSession(session, { host, respondTo: createWorkResponder(host, content) })
   lockContents(contents, host)
+  const closeDialogs = takeOverWorkDialogs(contents, window)
+  contents.on('before-input-event', (event, input) => {
+    const shortcut = closed || !ready || !place.visible || window.isDestroyed() ? null : readWorkShortcut(input, process.platform)
+    if (!shortcut) return
+    event.preventDefault()
+    if (input.isAutoRepeat) return
+    // 先把光标收回主界面，接着打的字是给星芒的，不能落进网页里。
+    window.webContents.focus()
+    options.onShortcut(shortcut)
+  })
   const stopWatching = session.storagePath === null ? () => undefined : watchWorkStorage(session.storagePath, () => {
     if (closed) return
     close()

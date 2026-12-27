@@ -100,23 +100,29 @@ describe('host work', () => {
     let listener: (event: WorksDomainEvent) => void = () => undefined
     const unsubscribe = vi.fn()
     const states = vi.fn()
-    const stop = watchWorkView({ subscribe: (next) => { listener = next; return unsubscribe } }, 'page-1', states)
+    const shortcuts = vi.fn()
+    const stop = watchWorkView({ subscribe: (next) => { listener = next; return unsubscribe } }, 'page-1', states, shortcuts)
     listener({ type: 'changed', sessionRevision: 1 })
     listener({ type: 'view', workId: 'page-2', state: 'open', sessionRevision: 1 })
+    listener({ type: 'shortcut', workId: 'page-2', shortcut: 'settings', sessionRevision: 1 })
+    expect([states.mock.calls, shortcuts.mock.calls]).toEqual([[], []])
+    listener({ type: 'shortcut', workId: 'page-1', shortcut: 'settings', sessionRevision: 1 })
+    expect(shortcuts.mock.calls).toEqual([['settings']])
     expect(states).not.toHaveBeenCalled()
     listener({ type: 'view', workId: 'page-1', state: 'open', sessionRevision: 1 })
     listener({ type: 'view', workId: 'page-1', state: 'failed', message: '没有打开', sessionRevision: 1 })
     expect(states.mock.calls).toEqual([[{ status: 'open' }], [{ status: 'failed', message: '没有打开' }]])
     stop()
     listener({ type: 'view', workId: 'page-1', state: 'open', sessionRevision: 1 })
-    expect(states).toHaveBeenCalledTimes(2)
+    listener({ type: 'shortcut', workId: 'page-1', shortcut: 'back', sessionRevision: 1 })
+    expect([states.mock.calls.length, shortcuts.mock.calls.length]).toEqual([2, 1])
     expect(unsubscribe).toHaveBeenCalledOnce()
   })
 
   it('says first why part of a page is missing, and where the content is kept the next time', () => {
     let listener: (event: WorksDomainEvent) => void = () => undefined
     const states = vi.fn()
-    watchWorkView({ subscribe: (next) => { listener = next; return () => undefined } }, 'page-9', states)
+    watchWorkView({ subscribe: (next) => { listener = next; return () => undefined } }, 'page-9', states, vi.fn())
     listener({ type: 'view', workId: 'page-9', state: 'open', wantsInternet: true, sessionRevision: 1 })
     expect(states).toHaveBeenLastCalledWith({ status: 'open', wantsInternet: true })
 

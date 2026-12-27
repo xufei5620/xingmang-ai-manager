@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot } from '../../core/messages-contract'
-import type { AddedWork, RecentWork, WorksDomainEvent } from '../../core/works-contract'
+import type { AddedWork, RecentWork, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
 import { createFakeBridge, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
 import type { XingmangUiBridgeApi } from '../host/bridge'
@@ -17,12 +17,15 @@ declare global {
       chosen: string | null
       setWaiting(bots: number): void
       failView(message: string): void
+      /** 光标在作品里时按了星芒的快捷键，由主程序认出来告诉界面。 */
+      pressInWork(shortcut: WorkShortcut): void
       switchAccount(): void
       signOut(): void
       /** 在账号菜单里点另一个账号，断网没切成：主程序那边图片已经收掉了，还是同一个人，登录代次变了。 */
       switchFails: boolean
       /** 打开的网页里引用了网上的东西。 */
       wantsInternet: boolean
+      refused: string | null
     }
   }
 }
@@ -40,7 +43,7 @@ let waiting = 0
 const workListeners = new Set<(event: WorksDomainEvent) => void>()
 const messageListeners = new Set<(event: MessageCenterEvent) => void>()
 
-function emit(event: { type: 'changed' } | { type: 'view'; workId: string; state: 'open'; wantsInternet?: true } | { type: 'view'; workId: string; state: 'failed'; message: string }) {
+function emit(event: { type: 'changed' } | { type: 'view'; workId: string; state: 'open'; wantsInternet?: true } | { type: 'view'; workId: string; state: 'failed'; message: string } | { type: 'shortcut'; workId: string; shortcut: WorkShortcut }) {
   for (const listener of workListeners) listener({ ...event, sessionRevision: revision })
 }
 
@@ -61,6 +64,8 @@ const works = {
     calls.push(['import', input.from])
     const title = window.appsHost.chosen
     if (title === null) return ok({ workId: null })
+    // 选到打不开的文件，主程序说为什么，不留卡片。
+    if (window.appsHost.refused) return { ok: false as const, error: { code: 'NOT_A_PAGE', customerMessage: window.appsHost.refused, retryable: false } }
     const workId = `page-${added.length}`
     setAdded([...added, { id: workId, title, kind: 'web', inSidebar: false }])
     return ok({ workId })
@@ -162,10 +167,12 @@ window.appsHost = {
   chosen: '记账小工具',
   switchFails: true,
   wantsInternet: false,
+  refused: null,
   setWaiting(bots) {
     waiting = bots
     for (const listener of messageListeners) listener({ type: 'changed', sessionRevision: 1, snapshot: messagesNow() })
   },
+  pressInWork: (shortcut) => { if (opened) emit({ type: 'shortcut', workId: opened, shortcut }) },
   failView: (message) => { if (opened) emit({ type: 'view', workId: opened, state: 'failed', message }) },
   switchAccount() {
     added = []

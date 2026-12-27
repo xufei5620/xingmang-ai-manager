@@ -89,6 +89,20 @@ export default function register({ check, open }) {
     await pinned.waitFor({ state: 'detached' })
   })
 
+  check('works: a file that is not a page says so at once and leaves no card behind', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    const cards = await page.locator('.app-work').count()
+    for (const reason of ['这个文件是空的，打不开', '这个文件不是网页，打不开']) {
+      await page.evaluate((text) => { window.appsHost.refused = text }, reason)
+      await page.getByRole('button', { name: '添加作品' }).click()
+      await page.getByRole('menuitem', { name: '导入网页文件', exact: true }).click()
+      await page.getByText(reason).waitFor()
+    }
+    assert.equal(await page.locator('.app-work').count(), cards)
+    assert.equal(await page.getByText('网页已添加到应用中心').count(), 0)
+  })
+
   check('works: an open one comes back when switching to another account did not work', async (page) => {
     await openPage('应用中心')
     await openHost(page)
@@ -104,6 +118,37 @@ export default function register({ check, open }) {
     await page.waitForFunction(() => window.appsHost.calls.at(-1)[1] === true || window.appsHost.calls.at(-1)[1]?.visible === true)
     await page.waitForFunction(() => !document.querySelector('.works-message'))
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'open').map(([, { workId }]) => workId), ['image-1', 'image-1'])
+  })
+
+  check('works: the shortcuts of the app still work while the cursor is inside an open one', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    const press = (shortcut) => page.evaluate((name) => window.appsHost.pressInWork(name), shortcut)
+    const lastPlace = (visible) => page.waitForFunction((shown) => window.appsHost.calls.at(-1)[0] === 'place' && window.appsHost.calls.at(-1)[1] === shown, visible)
+
+    await press('settings')
+    await page.getByRole('dialog', { name: '设置' }).waitFor()
+    await lastPlace(false)
+    await page.keyboard.press('Escape')
+    await lastPlace(true)
+    await press('search')
+    await page.getByRole('combobox').waitFor()
+    // 打的字是给搜索框的。
+    await page.keyboard.type('记账')
+    assert.equal(await page.getByRole('combobox').inputValue(), '记账')
+    await page.keyboard.press('Escape')
+    await lastPlace(true)
+    await press('back')
+    await page.getByRole('button', { name: '打开新品海报' }).waitFor()
+    assert.deepEqual((await calls(page)).at(-1), ['close', 'image-1'])
+
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    await press('help')
+    await page.locator('.works-slot').waitFor({ state: 'detached' })
+    await page.locator('.xm-main').getByText('帮助与客服').first().waitFor()
   })
 
   check('works: names of the sidebar icons stay out from under an open one', async (page) => {
