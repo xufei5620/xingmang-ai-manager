@@ -67,7 +67,10 @@ interface Slot {
   entry: Entry | null
   /** What is in the file, null without one. Undefined when that is not known, or nothing this version can read. */
   written: string | null | undefined
-  /** What was put down beside a file that would neither change nor go away, and counts instead of it. Undefined without. */
+  /**
+   * What was put down beside a file that would neither change nor go away, and counts instead of it. Undefined without
+   * such a second file, null as well for one that has yet to be read.
+   */
   aside: string | null | undefined
   /** Whether there are words in that second file. They count by themselves as soon as the file is gone. */
   asideHasWords: boolean
@@ -101,7 +104,7 @@ function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras
   return { draft, json, bytes: Buffer.byteLength(json) + 1 }
 }
 
-/** The same words with something else to go along were typed apart from these. A conversation does not list its folder. */
+/** A conversation does not list its folder. */
 function hasArrived(typed: ChatDraft, { unconfirmedText, unconfirmedExtras }: ChatDraft): boolean {
   function listOf(extras: ChatDraft['extras']): string {
     return JSON.stringify((extras ?? []).flatMap(({ kind, name }) => kind === 'folder' ? [] : [[kind, name]]).sort())
@@ -175,10 +178,12 @@ function isKept(slot: Slot): boolean {
   return (slot.aside === undefined ? slot.written : slot.aside) === contentOf(slot)
 }
 
-function createSlot(folder: string, conversationId: string | null, hasFile: boolean): Slot {
+/** With the names of all files for one that has yet to be read. */
+function createSlot(folder: string, conversationId: string | null, files?: ReadonlySet<string>): Slot {
+  const fileName = fileNameOf(conversationId)
   return {
-    conversationId, file: path.join(folder, fileNameOf(conversationId)), entry: null, written: hasFile ? undefined : null, aside: undefined, asideHasWords: false, settled: false,
-    filling: hasFile ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
+    conversationId, file: path.join(folder, fileName), entry: null, written: files ? undefined : null, aside: files?.has(asidePrefix + fileName) ? null : undefined,
+    asideHasWords: false, settled: false, filling: files ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
   }
 }
 
@@ -272,7 +277,7 @@ async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
 /** Throws while one of the two files cannot be read. */
 async function fill(slot: Slot, limit: number): Promise<void> {
   const content = await readFile(slot.file, limit)
-  const beside = parseFile(await readFile(asideOf(slot.file), limit))
+  const beside = slot.aside === undefined ? null : parseFile(await readFile(asideOf(slot.file), limit))
   const unpack = (value: unknown) => {
     const draft = parseDraft(value)
     return draft?.conversationId === slot.conversationId ? pack(draft) : null
@@ -289,10 +294,20 @@ async function fill(slot: Slot, limit: number): Promise<void> {
   }
   slot.entry = unpack(parseFile(content)?.draft)
   slot.written = slot.entry || content === noWords ? content : undefined
-  // It speaks of something the file no longer says. Left there, it would count again once the same words are typed again.
-  if (beside) {
+  // It speaks of something the file no longer says. Left there, it would count again as soon as the file is gone or says the same once more.
+  if (slot.aside !== undefined) {
     slot.aside = contentOf(slot)
-    slot.asideHasWords = unpack(beside.draft) !== null
+    slot.asideHasWords = beside !== null && unpack(beside.draft) !== null
+  }
+}
+
+/** False as well when nobody can tell. */
+async function isOlder(file: string, than: string): Promise<boolean> {
+  try {
+    const [first, second] = await Promise.all([file, than].map(name => fs.promises.lstat(name)))
+    return first.mtimeMs <= second.mtimeMs
+  } catch {
+    return false
   }
 }
 
@@ -303,7 +318,8 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     const names = await listFiles(folder)
     for (const name of names.filter(isLeftover)) await store(path.join(folder, name), null).catch(() => undefined)
     const ids = new Set(names.map(conversationOf).filter(id => id !== undefined))
-    return new Map([...ids].slice(0, maximumDrafts).map(id => [id, createSlot(folder, id, true)]))
+    const files = new Set(names)
+    return new Map([...ids].slice(0, maximumDrafts).map(id => [id, createSlot(folder, id, files)]))
   }
 
   function folderOf({ siteId, userId }: ChatDraftOwner): string {
@@ -389,9 +405,13 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       for (const slot of shelf.values()) if (!await ready(shelf, slot)) unread.push(slot.conversationId)
       const drafts = [...shelf.values()].flatMap(({ entry }) => entry ? [entry.draft] : [])
       // The app was killed after the words had arrived in a conversation and before they left the home page.
-      const typed = home?.entry?.draft
-      const moved = isFirstLook && typed !== undefined && drafts.some(draft => hasArrived(typed, draft))
-      if (moved) clear(shelf, home)
+      // The same words written later, or with something else to go along, were typed once more.
+      let moved = false
+      if (isFirstLook && home.entry) {
+        const typed = home.entry.draft
+        for (const { entry, file } of shelf.values()) moved ||= entry !== null && hasArrived(typed, entry.draft) && await isOlder(home.file, file)
+      }
+      if (moved && home) clear(shelf, home)
       return {
         drafts: moved ? drafts.filter(({ conversationId }) => conversationId !== null) : drafts,
         ...(unread.length ? { unread } : {}),
@@ -400,7 +420,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     },
     async save(owner, draft) {
       const shelf = await open(owner)
-      const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId, false)
+      const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId)
       shelf.set(draft.conversationId, slot)
       if (!await ready(shelf, slot)) throw new Error('unread')
       const next = draft.text.trim() || draft.unconfirmedText ? pack(draft) : null
