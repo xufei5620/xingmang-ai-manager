@@ -66,13 +66,27 @@ async function view(groupId: string): Promise<GroupChatView> {
   return group
 }
 
-/** 读列表时离开过的文件夹在后台看，多读几次、等它们都看完。 */
-async function lookAgain(groupId: string): Promise<GroupChatView> {
-  for (let round = 0; round < 3; round += 1) {
-    await view(groupId)
-    await new Promise((resolve) => setTimeout(resolve, 60))
+/**
+ * 读列表、重开以后的退回都在后台做，一样一样排队。这里等队里的都做完，不猜要多久：机器一慢，猜的时间就不够，
+ * 「一个文件都没动」那几条还会因为没等到而照样绿。
+ */
+async function settleBackground(groupId: string): Promise<void> {
+  // 看预览要先等文件夹看完一遍。看预览本身成不成都行。
+  const waitForLook = () => service.previewAdoption({ groupId, providerId: 'codex', version: 1 })
+  await waitForLook()
+  if ((await view(groupId)).earlierFolder === null) {
+    // 没有离开过的文件夹时，上面那一次不排队。「恢复原来那个」一定排队，轮到了发现没有要恢复的，什么都不做。
+    expect(await service.undoAdoption({ groupId, earlierFolder: true })).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
   }
-  return view(groupId)
+  // 上面读列表又起了一次，等它也看完，后面用例才好搬文件夹。
+  await waitForLook()
+}
+
+async function lookAgain(groupId: string): Promise<GroupChatView> {
+  await settleBackground(groupId)
+  const seen = await view(groupId)
+  await settleBackground(groupId)
+  return seen
 }
 
 function readFiles(folder: string): Record<string, string> {
@@ -139,7 +153,7 @@ async function savedElsewhere({ forgetFolder = false } = {}): Promise<{ groupId:
   const away = `${project}-away`
   fs.renameSync(project, away)
   restart()
-  await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ folder: { missing: true }, unrestoredFiles: ['extra.css', 'index.html'] }))
+  expect(await lookAgain(groupId)).toMatchObject({ folder: { missing: true }, unrestoredFiles: ['extra.css', 'index.html'] })
   await saveElsewhere(groupId)
   const saved = path.join(projects, 'shop')
   expect(readFiles(saved)).toEqual(finished)
@@ -152,7 +166,7 @@ describe('a folder that is no longer the one that was written to', () => {
     await losePower(groupId, folder)
     fs.rmSync(folder, { recursive: true })
     restart()
-    await vi.waitFor(async () => expect((await view(groupId)).folder.missing).toBe(true))
+    expect((await lookAgain(groupId)).folder.missing).toBe(true)
     await saveElsewhere(groupId)
     expect(readFiles(folder)).toEqual(finished)
     expect(await lookAgain(groupId)).toMatchObject({ adoption: { version: 1 }, folder: { missing: false }, unrestoredFiles: [], earlierFolder: null })
@@ -164,7 +178,7 @@ describe('a folder that is no longer the one that was written to', () => {
   it('does not say a version is still in the project after undoing it in a folder made in the same place', async () => {
     const { groupId, folder } = await adoptOnce(false)
     fs.rmSync(folder, { recursive: true })
-    await vi.waitFor(async () => expect((await view(groupId)).folder.missing).toBe(true))
+    expect((await lookAgain(groupId)).folder.missing).toBe(true)
     await saveElsewhere(groupId)
     data(await service.undoAdoption({ groupId }))
     expect(readFiles(folder)).toEqual({})
@@ -206,7 +220,7 @@ describe('a folder that is no longer the one that was written to', () => {
     const mine = kind === 'an empty folder' ? {} : { 'index.html': 'mine' }
     for (const [name, content] of Object.entries(mine)) fs.writeFileSync(path.join(project, name), content)
     restart()
-    await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ folder: { missing: true }, unrestoredFiles: ['extra.css', 'index.html'] }))
+    expect(await lookAgain(groupId)).toMatchObject({ folder: { missing: true }, unrestoredFiles: ['extra.css', 'index.html'] })
     expect((await service.undoAdoption({ groupId })).ok).toBe(false)
     expect(readFiles(project)).toEqual(mine)
     await saveElsewhere(groupId)
@@ -239,8 +253,7 @@ describe('a folder that cannot be told apart', () => {
     const { groupId } = await adoptOnce(true)
     await losePower(groupId, project, { forgetFolder: true })
     restart()
-    await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ unrestoredFiles: ['index.html'], unrestoredReason: 'unsure' }))
-    expect((await lookAgain(groupId)).folder.missing).toBe(false)
+    expect(await lookAgain(groupId)).toMatchObject({ unrestoredFiles: ['index.html'], unrestoredReason: 'unsure', folder: { missing: false } })
     expect(readFiles(project)).toEqual(halfway)
     expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ restored: 1, group: { unrestoredFiles: [] } })
     expect(readFiles(project)).toEqual(original)
@@ -330,7 +343,7 @@ describe('trouble while putting an old folder right', () => {
       return rename(from, to)
     })
     restart()
-    await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ unrestoredFiles: ['index.html'], unrestoredReason: 'busy' }), { timeout: 8000 })
+    expect(await lookAgain(groupId)).toMatchObject({ unrestoredFiles: ['index.html'], unrestoredReason: 'busy' })
     data(await service.previewDeletion({ groupId }))
     const refused = await service.deleteGroup({ groupId })
     expect(refused.ok ? '' : refused.error.customerMessage).toContain('“index.html”未能恢复')
@@ -358,7 +371,7 @@ describe('trouble while putting an old folder right', () => {
     const { groupId } = await adoptOnce(true)
     fs.writeFileSync(journalOf(groupId), 'broken')
     fs.renameSync(project, `${project}-away`)
-    await vi.waitFor(async () => expect((await view(groupId)).folder.missing).toBe(true))
+    expect((await lookAgain(groupId)).folder.missing).toBe(true)
     for (let attempt = 0; attempt < 2; attempt += 1) await expect(saveElsewhere(groupId)).rejects.toThrow()
     expect(fs.readdirSync(projects)).toEqual([])
   })
