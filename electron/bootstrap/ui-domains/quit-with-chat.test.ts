@@ -248,14 +248,14 @@ describe('quitting for an update that is called off, with the real chat', () => 
     app.picture.opened = new Promise((resolve) => { finishReading = resolve })
     const picture = { attachmentId: 'picture-1', kind: 'image', name: '图片 1', sizeBytes: 70 } as const
     const { groupId } = data(await app.group.start({ clientRequestId: 'request-1', text: '写口号', providerIds: ['codex'], folder: { kind: 'new' }, attachments: [picture] }))
-    await waitUntil(() => expect(app.picture.reading).toBe(1))
+    await until(() => expect(app.picture.reading).toBe(1))
     await app.prepareToQuit()
     app.host.resumeAfterAbortedQuit()
     await app.anHourLater()
     finishReading()
     // 从读完到发出去要走好几步真的读写，得给真的时间，走假时间没有用。
-    const until = performance.now() + 500
-    while (performance.now() < until) await new Promise((resolve) => setImmediate(resolve))
+    const readingOver = performance.now() + 500
+    while (performance.now() < readingOver) await new Promise((resolve) => setImmediate(resolve))
     await app.anHourLater()
     expect(app.sent).toEqual([])
     const [member] = data(await app.group.getSnapshot()).groups[0].members
@@ -263,7 +263,7 @@ describe('quitting for an update that is called off, with the real chat', () => 
 
     // 确定没发出去，继续就是把那句话和图片重新发一次。
     data(await app.group.resume({ groupId, providerId: 'codex', clientRequestId: 'request-2' }))
-    await waitUntil(() => expect(app.sent).toEqual(['codex']))
+    await until(() => expect(app.sent).toEqual(['codex']))
     expect(app.picture.reading).toBe(2)
   })
 
