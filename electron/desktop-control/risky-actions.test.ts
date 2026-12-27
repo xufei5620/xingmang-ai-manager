@@ -160,7 +160,7 @@ describe('classifyActionRisk for clicks', () => {
         for (const dialogText of ['', '换个颜色', '付款方式 月结']) {
           for (const name of ['保存', '确定', '取消', '关闭', '×', '返回', '刷新', '提交', '新增客户', '就这么办', '']) {
             // Whatever is not a way back is taken for a yes to paying.
-            const known = dialogText.includes('付款') && ['确定', '刷新', '提交', '新增客户', '就这么办'].includes(name) ? handOver : unsure
+            const known = dialogText.includes('付款') && ['确定', '刷新', '提交', '新增客户', '就这么办'].includes(name) ? handOver : ['确定', '提交'].includes(name) ? { level: 'confirm', kind: 'submit' } : unsure
             expect(click(name, role, dialogText, 1, unread), `${role} ${name} ${dialogText}`).toEqual(known)
             expect(press('press', role, dialogText, name, unread), `space on ${role} ${name} ${dialogText}`).toEqual(known)
           }
@@ -510,6 +510,12 @@ describe('describeConfirmation', () => {
     expect(describeConfirmation({ ...card, inside: icon, unnamedBetween: true, gesture: { type: 'click', count: 2 } }).question).toBe('替您双击“华为手机”里一个没写名字的按钮吗？')
     // A picture on the button is how the button looks, and what has a name is called by it.
     expect(describeConfirmation({ ...card, inside: icon }).question).toBe('替您点“华为手机”吗？')
+    // On a link it may just as well be a heart that is painted there.
+    const link = { ...card, control: control({ role: 'link', name: '华为手机' }) } as const
+    for (const role of ['image', 'custom', 'container', 'text'] as const) expect(describeConfirmation({ ...link, inside: control({ role, name: ' ' }) }).question, role).toBe('替您点“华为手机”里一个没写名字的地方吗？')
+    expect(describeConfirmation({ ...link, inside: icon, unnamedBetween: true }).question).toBe(asked)
+    expect(describeConfirmation({ ...link, inside: control({ role: 'text', name: '收藏' }) }).question).toBe('替您点“华为手机”里的“收藏”吗？')
+    expect(describeConfirmation({ ...link, inside: null }).question).toBe('替您点“华为手机”吗？')
     expect(describeConfirmation({ ...card, inside: control({ role: 'text', name: '收藏' }), unnamedBetween: true }).question).toBe('替您点“华为手机”里的“收藏”吗？')
     expect(describeConfirmation({ ...card, inside: control({ role: 'text', name: '华为手机' }), unnamedBetween: true }).question).toBe('替您点“华为手机”吗？')
     // No room for it all: it still says so, and the whole name is below.
@@ -517,6 +523,9 @@ describe('describeConfirmation', () => {
     const cut = describeConfirmation({ ...card, control: control({ name: long }), inside: icon, unnamedBetween: true })
     expect(cut.question).toMatch(/^替您点“华为手机.*…”里一个没写名字的按钮吗？$/)
     expect(cut.fullText).toBe(`要点的是：${long}，里面一个没写名字的按钮\n窗口：出库单 - 进销存`)
+    const cutLink = describeConfirmation({ ...link, control: control({ role: 'link', name: long }), inside: icon })
+    expect(cutLink.question).toMatch(/^替您点“华为手机.*…”里一个没写名字的地方吗？$/)
+    expect(cutLink.fullText).toBe(`要点的是：${long}，里面一个没写名字的地方\n窗口：出库单 - 进销存`)
   })
 
   it('names the button that the words are on, and says so when nobody knows which one that is', () => {

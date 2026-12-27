@@ -136,6 +136,7 @@ function actions(): readonly RiskyAction[] {
   return [
     ...crossed.flatMap((dialog) => ['×', 'X', '关闭', '保存'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'custom'] as const).flatMap((role): RiskyAction[] => [
       { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog, inTitleBar: false },
+      { type: 'click', count: 1, control: control({ role: 'text', name: '刷新' }), around: control({ role, name }), aroundUnread: false, ...dialog },
     ]))),
     ...answered.flatMap((dialog) => ['修改', '修 改(M)', '新增', '新增客户', '新增行', '刷新列表', '保存', '返回', '稍后', '×', 'Edit', 'Add row'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'container'] as const).flatMap((role): RiskyAction[] => [
       { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog },

@@ -88,7 +88,10 @@ fn reads_buttons_the_same_way() {
     let rows: Vec<Row> = examples("retreats");
     expect_none(
         "retreats",
-        rows.iter().filter(|(name, dialog, risk, inside, title_bar, expected)| rules::read_retreat(name, dialog.as_deref(), *risk, *inside, *title_bar) != *expected).map(|row| format!("{row:?}")).collect(),
+        rows.iter()
+            .filter(|(name, dialog, risk, inside, title_bar, expected)| rules::read_retreat(name, dialog.as_deref(), *risk, *inside, *title_bar) != *expected)
+            .map(|row| format!("{row:?}"))
+            .collect(),
     );
 }
 
