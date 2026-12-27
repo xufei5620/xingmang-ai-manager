@@ -243,6 +243,7 @@ import {
 } from './window-presentation'
 import { createUiSupportHost } from './bootstrap/ui-support-host'
 import type { UiRequestedPage } from './ui-bridge/contract'
+import { toolInstallWorkLabel } from './bootstrap/ui-domains/types'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
 import { createChatFileHost } from './bootstrap/chat-files'
 import { createUiChatHost } from './bootstrap/ui-chat'
@@ -3953,8 +3954,10 @@ if (!hasSingleInstanceLock) {
         const trayReady = applicationTray?.available ?? false
         // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
         if (trayReady) {
-          const running = uiServices?.activeWork().reduce((total, { count }) => total + count, 0) ?? 0
-          const installing = resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) ? 1 : 0
+          const work = uiServices?.activeWork() ?? []
+          const running = work.reduce((total, { count }) => total + count, 0)
+          // 从智能体页装的它自己报过了，别把同一个安装算两次。
+          const installing = !work.some(({ label }) => label === toolInstallWorkLabel) && resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) ? 1 : 0
           const choice = await askUiCloseChoice({ runningTaskCount: running + installing })
           if (choice) return choice
         }

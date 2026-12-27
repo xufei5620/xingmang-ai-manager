@@ -7,7 +7,7 @@ import { createHostOperations } from '../../agents/host-operations'
 import { createExternalShellLauncher } from '../../system-shell'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
-import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+import { toolInstallWorkLabel, type UiDomainEnvironment, type UiDomainRuntime } from './types'
 
 // 顺序就是按钮的顺序；Esc、关掉弹框都算取消。
 const expiredKeyChoices: readonly ExpiredKeyChoice[] = ['replace', 'keep', 'cancel']
@@ -90,7 +90,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       agents.accountSettled()
     },
     online: () => setup?.networkRecovered(),
-    activeWork: () => [{ label: '工具安装', count: agents.activeCount(), mayCost: false }],
+    activeWork: () => [{ label: toolInstallWorkLabel, count: agents.activeCount(), mayCost: false }],
     dispose() {
       disposed = true
       app.removeListener('browser-window-focus', foreground)

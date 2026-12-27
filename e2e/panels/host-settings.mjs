@@ -37,7 +37,7 @@ function installFakeBridge() {
     unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: '',
   }
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
-  let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false }
+  let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
   const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
   const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, status, expiresAt: null })
   let entries = [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
@@ -104,6 +104,7 @@ function installFakeBridge() {
           createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
           restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
           openLogs: record('openLogs', async () => ok({ opened: true })),
+          readLicenses: record('readLicenses', async () => setup.licensesFail ? fail('UNAVAILABLE', '许可清单读取失败') : ok({ text: `开头\n${'='.repeat(80)}\nreact 19.2.8\nLicense: MIT\n\nCopyright (c) Meta Platforms` })),
           subscribe: listen('deviceData'),
         },
         access: {
@@ -166,7 +167,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { capabilities, emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { capabilities, emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
 }
 
 export default function register({ check, open }) {
@@ -520,6 +521,18 @@ export default function register({ check, open }) {
     await toast.waitFor()
   })
 
+  check('the licences that came with the app are read when asked for, and can be read again', async (page) => {
+    await openSettings(page, { licensesFail: true }, '数据隐私')
+    assert.equal((await called(page, 'readLicenses')).length, 0)
+    await settings(page).getByRole('button', { name: '查看开源许可' }).click()
+    const dialog = page.getByRole('dialog', { name: '开源许可' })
+    await dialog.getByText('许可清单读取失败').waitFor()
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await dialog.getByRole('button', { name: '重试' }).click()
+    await dialog.getByRole('button', { name: /react 19\.2\.8/ }).click()
+    await dialog.getByText('Meta Platforms').waitFor()
+  })
+
   check('backups that cannot be read are not called missing', async (page) => {
     await openSettings(page, { backupsFail: true }, '数据隐私')
     await settings(page).getByText('暂时无法读取备份').waitFor()
@@ -535,6 +548,7 @@ export default function register({ check, open }) {
     await settings(page).getByText('25.0 MB / 100 MB · 2.0 MB/秒').waitFor()
     assert.equal(await settings(page).getByRole('button', { name: '取消' }).count(), 0)
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    await settings(page).getByText('重启后可能弹出系统密码框').waitFor()
     await settings(page).getByRole('button', { name: '重启更新' }).click()
     assert.equal((await called(page, 'install')).length, 1)
   })

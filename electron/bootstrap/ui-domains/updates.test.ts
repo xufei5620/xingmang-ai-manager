@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
 import type { UpdateSnapshot } from '../../updater'
 import type { UiDomainEnvironment } from './types'
 import { buildUiUpdateSnapshot, createUpdatesRuntime } from './updates'
@@ -124,6 +125,12 @@ describe('update snapshot', () => {
     [{ phase: 'downloading', availableVersion: '1.0.1', progress: { percent: 41.7, bytesPerSecond: 9, transferred: 4, total: 10 } }, { status: 'downloading', version: '1.0.1', percent: 41, transferredBytes: 4, totalBytes: 10, bytesPerSecond: null }],
   ] as ReadonlyArray<[Partial<UpdateSnapshot>, object]>)('reads %o', (change, state) => {
     expect(buildUiUpdateSnapshot(updateSnapshot(change)).state).toEqual(state)
+  })
+
+  it('says before installing on a Mac that the system will ask for a password, and nothing elsewhere', () => {
+    expect(buildUiUpdateSnapshot(updateSnapshot(), 'darwin').installNote).toBe(macKeychainUpdateHint)
+    expect(buildUiUpdateSnapshot(updateSnapshot(), 'win32').installNote).toBeNull()
+    expect(buildUiUpdateSnapshot(updateSnapshot(), 'linux').installNote).toBeNull()
   })
 
   it('lists the coming version before the installed one', () => {

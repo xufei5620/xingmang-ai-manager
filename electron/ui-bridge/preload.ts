@@ -226,7 +226,7 @@ const uiDomainMethods = {
   access: ['list', 'listModelScopes', 'create', 'enable', 'remove', 'copyContent', 'copyAddress', 'test'],
 
   // 占用空间、工具配置备份、运行日志（deviceData）
-  deviceData: ['getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs'],
+  deviceData: ['getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs', 'readLicenses'],
 
   // 素材文件夹（storage）
   storage: [

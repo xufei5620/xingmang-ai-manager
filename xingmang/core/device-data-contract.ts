@@ -56,5 +56,7 @@ export interface DeviceDataDomainService {
   restoreBackup(input: { readonly backupId: string; readonly acceptOtherOwner: boolean }): Promise<UiResult<{ readonly providerId: string }, UiDeviceDataErrorCode>>
   /** 在系统的文件管理器里打开运行日志。 */
   openLogs(): Promise<UiResult<{ readonly opened: true }, UiDeviceDataErrorCode>>
+  /** 随软件带的第三方许可清单，原文。没打包时没有这份文件，回 UNAVAILABLE。 */
+  readLicenses(): Promise<UiResult<{ readonly text: string }, UiDeviceDataErrorCode>>
   subscribe(listener: (event: UiBackupsChangedEvent) => void): UiUnsubscribe
 }
