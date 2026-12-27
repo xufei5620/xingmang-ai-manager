@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { AccountDomainService, AccountErrorCode, AccountProfileSnapshot, AccountSessionSnapshot } from '../../../../core/account-contract'
+import type { AccountDomainService, AccountErrorCode, AccountSessionSnapshot } from '../../../../core/account-contract'
 import type { UiResult } from '../../../../core/common'
 import { AccountPage } from '../../../pages/account/AccountPage'
 import { AvatarDialog } from '../../../pages/account/AvatarDialog'
@@ -17,19 +17,18 @@ import { SettingsState } from './SettingsState'
 import { useSettingsDraft } from './settings-drafts'
 import { useAvatar } from './use-avatar'
 
-interface ProfileSource {
+interface LocalAccount {
   readonly session: AccountSessionSnapshot
-  readonly profile: AccountProfileSnapshot
   readonly remembered: boolean
 }
 
 const systemLabels = { windows: 'Windows', macos: 'macOS', linux: 'Linux' } as const
 
-export async function readProfile(account: AccountDomainService): Promise<UiResult<ProfileSource, AccountErrorCode>> {
-  const [session, profile, remembered] = await Promise.all([account.getSession(), account.getProfile(), account.getRememberedLogin()])
+/** 联网补读账号资料时，不重复读取本机的登录状态和记住密码设置。 */
+async function readLocalAccount(account: AccountDomainService): Promise<UiResult<LocalAccount, AccountErrorCode>> {
+  const [session, remembered] = await Promise.all([account.getSession(), account.getRememberedLogin()])
   if (!session.ok) return session
-  if (!profile.ok) return profile
-  return { ok: true, data: { session: session.data, profile: profile.data, remembered: remembered.ok && remembered.data.hasStoredCredential } }
+  return { ok: true, data: { session: session.data, remembered: remembered.ok && remembered.data.hasStoredCredential } }
 }
 
 /** 改密码、重置密码出错时标红哪一格。认不出来的标在新密码那一格。 */
@@ -45,7 +44,7 @@ async function toAction(call: () => Promise<UiResult<unknown, string>>, field?: 
 
 function useLoginDevices(account: AccountDomainService, supported: boolean, systemLabel: string): { devices?: AccountDevices; reload(): void; refresh(): void } {
   const load = useCallback(async () => supported ? account.listLoginDevices() : { ok: true as const, data: [] }, [account, supported])
-  const { data, retry, refresh } = useLoaded(load)
+  const { data, retry, refresh } = useLoaded(load, { retryOnReconnect: supported })
   if (!supported) return { reload: retry, refresh }
   if (data.status !== 'ready') return { devices: { status: data.status }, reload: retry, refresh }
   const now = new Date()
@@ -58,8 +57,14 @@ function useLoginDevices(account: AccountDomainService, supported: boolean, syst
 }
 
 function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved, showToast }: HostSettingsProps<'avatars'>) {
-  const load = useCallback(() => readProfile(account), [account])
-  const { data, retry, refresh } = useLoaded(load)
+  const loadLocal = useCallback(() => readLocalAccount(account), [account])
+  const loadProfile = useCallback(() => account.getProfile(), [account])
+  const { data: local, retry: retryLocal, refresh: refreshLocal } = useLoaded(loadLocal)
+  const { data, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
+  const refresh = useCallback(() => {
+    refreshLocal()
+    refreshProfile()
+  }, [refreshLocal, refreshProfile])
   const { avatar, imageUrl } = useAvatar(domains.avatars)
   const [nameDraft, setNameDraft] = useSettingsDraft('display-name')
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
@@ -67,13 +72,20 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const [codeNote, setCodeNote] = useState('')
   const [photo, setPhoto] = useState<{ file: File }>()
   const [mailSentAt, setMailSentAt] = useState<number | null>(null)
-  const capabilities = data.status === 'ready' ? data.value.session.capabilities : null
+  const capabilities = local.status === 'ready' && data.status === 'ready' ? local.value.session.capabilities : null
   const { devices, reload: reloadDevices, refresh: refreshDevices } = useLoginDevices(account, capabilities?.supportsLoginDevices ?? false, systemLabels[platform])
 
   useEffect(() => account.subscribe((event) => { if (event.type === 'profile-changed') refresh() }), [account, refresh])
 
-  if (data.status !== 'ready' || !capabilities) return <SettingsState section="profile" failure={data.status === 'failed' ? data.message : undefined} onRetry={retry} />
-  const { profile, remembered, session } = data.value
+  if (local.status !== 'ready' || data.status !== 'ready' || !capabilities) {
+    const failure = local.status === 'failed' ? local.message : data.status === 'failed' ? data.message : undefined
+    return <SettingsState section="profile" failure={failure} onRetry={() => {
+      if (local.status === 'failed') retryLocal()
+      if (data.status === 'failed') retry()
+    }} />
+  }
+  const { remembered, session } = local.value
+  const profile = data.value
   const needsNewPassword = session.pendingNewPasswordSetup
   const name = profile.displayName?.trim() || profile.username
   const email = profile.email ?? undefined

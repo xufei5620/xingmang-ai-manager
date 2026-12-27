@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { UiActionHint, UiResult } from '../../../core/index'
 import { useLatestRequest } from '../latest-request'
 
@@ -21,23 +21,45 @@ export async function settle<T, TCode extends string>(call: () => Promise<UiResu
 /**
  * 读一份数据。`load` 变了就重新读，旧的那次晚回来也不算（AGENTS.md T6）。
  * `refresh` 是后台重读：读到之前照旧显示原来的，读不到也不拿失败盖掉它。`retry` 从转圈开始。
+ * 只有可安全重读的远端查询才开启 retryOnReconnect，且仅重试允许重试的网络错误。
  */
-export function useLoaded<T, TCode extends string>(load: () => Promise<UiResult<T, TCode>>): { readonly data: Loaded<T>; refresh(): void; retry(): void } {
+export function useLoaded<T, TCode extends string>(
+  load: () => Promise<UiResult<T, TCode>>,
+  { retryOnReconnect = false }: { readonly retryOnReconnect?: boolean } = {},
+): { readonly data: Loaded<T>; refresh(): void; retry(): void } {
   const [data, setData] = useState<Loaded<T>>({ status: 'loading' })
   const latest = useLatestRequest()
-  const read = useCallback((quiet: boolean) => {
+  const reconnect = useRef<'idle' | 'reading' | 'reconnected' | 'failed'>('idle')
+  const read = useCallback(function read(quiet: boolean, afterReconnect = false) {
     const current = latest.begin()
+    reconnect.current = retryOnReconnect && !afterReconnect ? 'reading' : 'idle'
     if (!quiet) setData({ status: 'loading' })
     void settle(load).then((result) => {
       if (!current()) return
+      const networkFailure = retryOnReconnect && !result.ok && result.error.code === 'NETWORK_ERROR' && result.error.retryable
+      // 联网通知可能比上一次的失败先到。等结果确定再补读，避免两个请求并发。
+      if (networkFailure && reconnect.current === 'reconnected') {
+        read(quiet, true)
+        return
+      }
+      reconnect.current = networkFailure ? 'failed' : 'idle'
       if (result.ok) setData({ status: 'ready', value: result.data })
       else setData((shown) => (quiet && shown.status === 'ready' ? shown : { status: 'failed', message: result.error.customerMessage, actionHint: result.error.actionHint }))
     })
-  }, [latest, load])
+  }, [latest, load, retryOnReconnect])
   useEffect(() => {
+    function online() {
+      if (reconnect.current === 'failed') read(true, true)
+      else if (reconnect.current === 'reading') reconnect.current = 'reconnected'
+    }
     read(false)
-    return latest.invalidate
-  }, [latest, read])
+    if (!retryOnReconnect) return latest.invalidate
+    window.addEventListener('online', online)
+    return () => {
+      window.removeEventListener('online', online)
+      latest.invalidate()
+    }
+  }, [latest, read, retryOnReconnect])
   const refresh = useCallback(() => read(true), [read])
   const retry = useCallback(() => read(false), [read])
   return { data, refresh, retry }
