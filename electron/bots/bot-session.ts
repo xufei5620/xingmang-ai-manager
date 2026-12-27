@@ -491,14 +491,16 @@ export function createBotSession(options: BotSessionOptions) {
     const { tidy } = entry.bot
     if (tidy?.phase === 'moving' || tidy?.phase === 'restoring') await update(entry, (bot) => ({ ...bot, tidy: settleInterruptedMoves(bot.tidy!) }))
     if (rewindAnswer(entry.bot)) await update(entry, (bot) => rewindAnswer(bot) ?? bot)
-    const { run, stopReason, question } = entry.bot
+    const { run, stopReason, question, draft } = entry.bot
+    // 草稿建好了、还没来得及去问 AI 就停下：不写明没做成，会一直显示正在生成，也不让再生成。
+    if (!run && draft?.phase === 'writing') await update(entry, (bot) => failDraft(bot, draft, '运行中断'))
     if (!run || stopReason !== null || question) return
     const engine = engineOf(entry.bot)
     if (run.phase === 'answered' && engine) {
       const active = begin(entry, 'run', { step: 'running', processed: 0, progress: null })
       active.done = execute(entry, active, engine)
-    } else if (entry.bot.draft) {
-      await update(entry, (bot) => failDraft(bot, bot.draft!, run.phase === 'handed-over' ? '没有收到 AI 的回复，本次可能已经扣费' : '运行中断'))
+    } else if (draft) {
+      await update(entry, (bot) => failDraft(bot, draft, run.phase === 'handed-over' ? '没有收到 AI 的回复，本次可能已经扣费' : '运行中断'))
     } else {
       await update(entry, (bot) => run.phase === 'handed-over'
         ? { ...bot, stopReason: 'result-unknown', last: describeRun(bot, run, 'failed', '没有收到 AI 的回复') }

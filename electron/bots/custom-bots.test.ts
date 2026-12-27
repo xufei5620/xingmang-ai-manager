@@ -155,6 +155,18 @@ describe('building a bot', () => {
       expect(kit.requests).toHaveLength(1)
     })
 
+    it('can be written again when it was stopped just before the AI was asked', async () => {
+      answers(config)
+      let stopped: Promise<void> | undefined
+      service.subscribe((event) => { if (event.type === 'draft-changed') stopped ??= service.suspend() })
+      expect(await service.describeDraft({ request: '每天核对销售表', clientRequestId: requestId() })).toMatchObject({ ok: false })
+      await stopped
+      await service.reopen()
+      expect(unwrap(await service.getOverview()).draft).toMatchObject({ phase: 'failed', failedAt: 'writing', failureMessage: '运行中断' })
+      expect(kit.requests).toHaveLength(0)
+      await described()
+    })
+
     it('is not there for somebody else, nor after the app was really closed', async () => {
       await described()
       await service.suspend()
