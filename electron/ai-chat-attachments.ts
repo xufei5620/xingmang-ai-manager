@@ -45,9 +45,12 @@ export interface ChatAttachmentServiceOptions {
 }
 
 export interface ChatAttachmentService {
-  /** pickFiles 换掉默认的选文件框：要贴在自己窗口上的那几处用。 */
-  pick(userId: number, remaining: number, pickFiles?: () => Promise<string[]>): Promise<AiStoredAsset[]>
-  paste(userId: number, remaining: number): Promise<AiStoredAsset[]>
+  /**
+   * pickFiles 换掉默认的选文件框：要贴在自己窗口上的那几处用。
+   * limit 是一条消息最多几张，不写就按对话页的来；remaining 照它核对，所以自己有上限的地方要一起给。
+   */
+  pick(userId: number, remaining: number, pickFiles?: () => Promise<string[]>, limit?: number): Promise<AiStoredAsset[]>
+  paste(userId: number, remaining: number, limit?: number): Promise<AiStoredAsset[]>
   readDataUri(userId: number, assetId: string): Promise<string>
 }
 
@@ -93,9 +96,9 @@ export function prepareImageReference(bytes: Buffer, codec: ChatImageCodec): Buf
 }
 
 export function createChatAttachmentService(options: ChatAttachmentServiceOptions): ChatAttachmentService {
-  function assertRemaining(remaining: number): void {
-    if (!Number.isSafeInteger(remaining) || remaining < 1 || remaining > AI_CHAT_LIMITS.imagesPerMessage) {
-      throw new Error(`每条消息最多附带 ${AI_CHAT_LIMITS.imagesPerMessage} 张图片`)
+  function assertRemaining(remaining: number, limit: number): void {
+    if (!Number.isSafeInteger(remaining) || remaining < 1 || remaining > limit) {
+      throw new Error(`每条消息最多附带 ${limit} 张图片`)
     }
   }
 
@@ -124,8 +127,8 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     return assets
   }
 
-  async function pick(userId: number, remaining: number, pickFiles = options.pickFiles): Promise<AiStoredAsset[]> {
-    assertRemaining(remaining)
+  async function pick(userId: number, remaining: number, pickFiles = options.pickFiles, limit: number = AI_CHAT_LIMITS.imagesPerMessage): Promise<AiStoredAsset[]> {
+    assertRemaining(remaining, limit)
     const paths = await pickFiles()
     if (!paths.length) return []
     return storeFiles(userId, remaining, paths)
@@ -133,8 +136,8 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
 
   // 截图在前：剪贴板里位图和文件都有时照旧用位图，以前贴得进来的一张都不变。
   // 没有位图才看是不是在文件夹里复制了图片文件，跟选文件框选来的走同一套检查（J4）。
-  async function paste(userId: number, remaining: number): Promise<AiStoredAsset[]> {
-    assertRemaining(remaining)
+  async function paste(userId: number, remaining: number, limit: number = AI_CHAT_LIMITS.imagesPerMessage): Promise<AiStoredAsset[]> {
+    assertRemaining(remaining, limit)
     const bytes = await options.readClipboardImage()
     if (bytes && bytes.length > 0) return [await options.store.storeLocalBytes(userId, prepareChatImage(bytes, options.codec))]
     const paths = await options.readClipboardFiles()

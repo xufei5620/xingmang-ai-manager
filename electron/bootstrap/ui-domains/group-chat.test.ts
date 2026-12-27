@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createChatAttachmentService, type ChatAttachmentService } from '../../ai-chat-attachments'
 import type { PagePictureMaker } from '../../group-chat/page-picture'
 import { createFakeHostedChatPort, type FakeHostedChatPort } from '../../native-chat/internal/fake.test-support'
 import type { HostedChats } from '../../native-chat/internal/types'
@@ -27,7 +28,7 @@ let revealed: string[]
 
 const pictures: PagePictureMaker = { draw: async () => ({ url: 'data:image/webp;base64,AA==', width: 10, height: 10 }) as never, dispose: vi.fn() }
 
-function createEnvironment(hostedChats: HostedChats | null): UiDomainEnvironment {
+function createEnvironment(hostedChats: HostedChats | null, chatAttachments?: ChatAttachmentService): UiDomainEnvironment {
   const environment: Partial<UiDomainEnvironment> = {
     userDataDirectory: path.join(root, 'data'),
     platform: process.platform,
@@ -39,7 +40,7 @@ function createEnvironment(hostedChats: HostedChats | null): UiDomainEnvironment
     mainWindow: () => mainWindow,
     hostOptions: {
       documentsDirectory: () => path.join(root, 'documents'),
-      chatAttachments: {
+      chatAttachments: chatAttachments ?? {
         pick: async (_userId: number, _remaining: number, pickFiles: () => Promise<string[]>) => (await pickFiles()).map(() => ({ assetId: 'asset-1', localUrl: '', mimeType: 'image/png', fileName: 'asset-1.png' })),
         paste: async () => [{ assetId: 'asset-2', localUrl: '', mimeType: 'image/png', fileName: 'asset-2.png' }],
         readDataUri: async () => 'data:image/png;base64,AQID',
@@ -47,6 +48,16 @@ function createEnvironment(hostedChats: HostedChats | null): UiDomainEnvironment
     } as never,
   }
   return environment as UiDomainEnvironment
+}
+
+/** 只有文件头的 PNG，宽度用来认是哪一张。 */
+function picture(width: number): Buffer {
+  const bytes = Buffer.alloc(64)
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes)
+  bytes.write('IHDR', 12, 'ascii')
+  bytes.writeUInt32BE(width, 16)
+  bytes.writeUInt32BE(10, 20)
+  return bytes
 }
 
 function data<TData>(result: UiResult<TData, string>): TData {
@@ -170,6 +181,45 @@ describe('the group chat domain', () => {
     showOpenDialog.mockClear()
     expect(data(await runtime.service.chooseImages({ attached: 1, source: 'paste' }))).toMatchObject([{ attachmentId: 'asset-2', name: '图片 2' }])
     expect(showOpenDialog).not.toHaveBeenCalled()
+  })
+
+  // 上面的假附件服务什么张数都收，真的那份按 4 张核对过，群聊一张都加不进来。这里用真的。
+  it('adds up to eight pictures through the real attachment service', async () => {
+    const readClipboardImage = vi.fn(async (): Promise<Buffer | null> => picture(100))
+    const saved = new Map<string, Buffer>()
+    const describeAsset = (assetId: string) => ({ assetId, localUrl: '', mimeType: 'image/png' as const, fileName: `${assetId}.png` })
+    const attachments = createChatAttachmentService({
+      store: {
+        readLocalFile: async (file) => picture(Number.parseInt(path.basename(file), 10)),
+        storeLocalBytes: async (_userId, bytes) => {
+          const assetId = `asset-${bytes.readUInt32BE(16)}`
+          saved.set(assetId, bytes)
+          return describeAsset(assetId)
+        },
+        readOwned: async (_userId, assetId) => ({ asset: describeAsset(assetId), bytes: saved.get(assetId)! }),
+      },
+      codec: { decode: () => null }, pickFiles: async () => [], readClipboardImage, readClipboardFiles: async () => [],
+    })
+    const { service, dispose } = createGroupChatRuntime(createEnvironment({ port: () => chats.port } as unknown as HostedChats, attachments), { pictures, home: root })!
+    const choose = async (count: number) => { showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: Array.from({ length: count }, (_, index) => `${index + 1}.png`) }) }
+    showOpenDialog.mockClear()
+    await choose(8)
+    expect(data(await service.chooseImages({ attached: 0 })).map(({ attachmentId }) => attachmentId)).toEqual(Array.from({ length: 8 }, (_, index) => `asset-${index + 1}`))
+    expect(data(await service.chooseImages({ attached: 0, source: 'paste' }))).toMatchObject([{ attachmentId: 'asset-100', name: '图片 1' }])
+    expect(data(await service.chooseImages({ attached: 7, source: 'paste' }))).toMatchObject([{ name: '图片 8' }])
+    // 选多了一张都不加，说清还能加几张。
+    await choose(4)
+    expect(await service.chooseImages({ attached: 5 })).toMatchObject({ ok: false, error: { customerMessage: expect.stringMatching(/还可添加 3 张图片，本次选择了 4 张/) } })
+    await choose(3)
+    expect(data(await service.chooseImages({ attached: 5 })).map(({ name }) => name)).toEqual(['图片 6', '图片 7', '图片 8'])
+    expect(showOpenDialog).toHaveBeenCalledTimes(3)
+    expect(readClipboardImage).toHaveBeenCalledTimes(2)
+    for (const source of [undefined, 'paste'] as const) {
+      expect(await service.chooseImages({ attached: 8, ...(source ? { source } : {}) })).toMatchObject({ ok: false, error: { customerMessage: '最多附加 8 张图片' } })
+    }
+    expect(showOpenDialog).toHaveBeenCalledTimes(3)
+    expect(readClipboardImage).toHaveBeenCalledTimes(2)
+    dispose?.()
   })
 
   it('refuses a whole desktop, home or disk as a project folder', async () => {

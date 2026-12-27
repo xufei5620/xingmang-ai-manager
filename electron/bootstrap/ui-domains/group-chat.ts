@@ -111,7 +111,10 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
         if (!lease) throw new GroupChatError('UNAUTHENTICATED')
         const remaining = groupChatLimits.images - attached
         if (remaining <= 0) throw new GroupChatError('INVALID_INPUT', `最多附加 ${groupChatLimits.images} 张图片`)
-        const images = await (source === 'paste' ? chatAttachments.paste(lease.userId, remaining) : chatAttachments.pick(lease.userId, remaining, pickPictures)).catch((error: unknown) => {
+        const images = await (source === 'paste'
+          ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images)
+          : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images)
+        ).catch((error: unknown) => {
           throw new GroupChatError('INVALID_INPUT', error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '图片无法读取，请重新选择')
         })
         return Promise.all(images.map(async ({ assetId, mimeType }, index) => {
