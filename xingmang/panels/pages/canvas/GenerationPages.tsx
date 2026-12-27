@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import emptyBird from '../../assets/illustrations/empty-bird.png'
 import { PageHeader } from '../../app/PageHeader'
-import { Button } from '../../ui/controls'
+import { Button, SettlingButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { PromptBar, type PromptReference } from './GenerationControls'
 import { spendTitle } from './generation-options'
 import { OutputTile, type OutputAction, type OutputRecovery } from './OutputTile'
 import { Picture } from './Picture'
-import { useSubmitOnceShown } from './use-submit-once'
+import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationOutput, GenerationTurn, VideoTurn } from './types'
 
 interface PromptState {
@@ -44,8 +44,8 @@ interface TurnHeaderProps {
 
 /** 点「停止」时最后一张可能正好做完，它就出现在鼠标底下。 */
 function RegenerateButton({ replacesStop, disabled, onRegenerate }: { replacesStop: boolean; disabled: boolean; onRegenerate(): void }) {
-  const once = useSubmitOnceShown({ replaces: replacesStop })
-  return <Button variant="quiet" title={spendTitle('按这段描述再生成一次')} disabled={disabled} aria-disabled={!once.ready || undefined} onClick={(event) => once.submit(event, onRegenerate)}><Icon name="refresh-cw" size={15} />重新生成</Button>
+  const guard = useSubmitOnceShown({ replaces: replacesStop })
+  return <SettlingButton guard={guard} variant="quiet" title={spendTitle('按这段描述再生成一次')} disabled={disabled} onSubmit={onRegenerate}><Icon name="refresh-cw" size={15} />重新生成</SettlingButton>
 }
 
 function TurnHeader({ turn, outputs, options, actions }: TurnHeaderProps) {

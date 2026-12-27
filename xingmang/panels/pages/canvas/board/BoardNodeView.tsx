@@ -4,7 +4,7 @@ import { Button } from '../../../ui/controls'
 import { Icon, type IconName } from '../../../ui/Icon'
 import { chargeLabel, spendTitle } from '../generation-options'
 import { Picture } from '../Picture'
-import { useSubmitOnce } from '../use-submit-once'
+import { useSubmitOnce } from '../../../ui/use-submit-once'
 import { maximumNodeText, titleHeight, type BoardNode, type BoardNodeKind } from './board-model'
 
 const nodeIcons: Readonly<Record<BoardNodeKind, IconName>> = { image: 'image', text: 'type', video: 'video', audio: 'music', group: 'frame' }

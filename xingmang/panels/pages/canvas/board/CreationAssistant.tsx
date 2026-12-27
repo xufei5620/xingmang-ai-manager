@@ -5,7 +5,7 @@ import { ProviderBadge, ProviderLogo, type ProviderLogoName } from '../../../ui/
 import { ScrollArea } from '../../../ui/ScrollArea'
 import { BlockNotice, SpendButton } from '../GenerationControls'
 import { Picture } from '../Picture'
-import { useSubmitOnce } from '../use-submit-once'
+import { useSubmitOnce } from '../../../ui/use-submit-once'
 import type { AssistantPlanItem, AssistantState, CanvasFeatures, GenerationOptions } from '../types'
 
 const suggestions: ReadonlyArray<{ text: string; needs?: 'image' | 'video' }> = [

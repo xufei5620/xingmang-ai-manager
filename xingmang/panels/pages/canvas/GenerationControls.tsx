@@ -3,13 +3,13 @@ import google from '../../assets/canvas/logos/google.svg'
 import jimeng from '../../assets/canvas/logos/jimeng.svg'
 import minimax from '../../assets/canvas/logos/minimax.svg'
 import { classNames } from '../../ui/class-names'
-import { Button, IconButton } from '../../ui/controls'
+import { Button, IconButton, SettlingButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { Picture } from './Picture'
 import { amountLabel, amountsFor, blockTexts, findModel, findProvider, maximumPrompt, providerTasks, ratiosFor, settleGeneration, sizeLabel, spendTitle, unavailableReason } from './generation-options'
-import { useSubmitOnceShown } from './use-submit-once'
+import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import type { GenerationLogoName, GenerationOptions, GenerationTask } from './types'
 
 const ownLogos = { google, jimeng, minimax } as const
@@ -161,10 +161,10 @@ interface SpendButtonProps extends GenerationControlProps {
 
 /** 会花钱的按钮都用它：连点只算一次，没有能用的型号、断网、没余额时按不动。 */
 export function SpendButton({ task, options, label, work, incomplete, submitting, replaces = false, className, onSubmit }: SpendButtonProps) {
-  const once = useSubmitOnceShown({ replaces, submitting })
+  const guard = useSubmitOnceShown({ replaces, submitting })
   const { model } = useGeneration({ task, options })
   const ready = !incomplete && !submitting && !options.block && model?.tasks.includes(task) === true
-  return <Button variant="primary" className={className} title={spendTitle(work)} disabled={!ready} aria-disabled={!once.ready || undefined} onClick={(event) => once.submit(event, onSubmit)}>{label}</Button>
+  return <SettlingButton guard={guard} variant="primary" className={className} title={spendTitle(work)} disabled={!ready} onSubmit={onSubmit}>{label}</SettlingButton>
 }
 
 /** 一次做几张。 */

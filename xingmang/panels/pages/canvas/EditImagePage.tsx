@@ -13,7 +13,7 @@ import { BlockNotice, ModelBar, pictureWork, SizePicker, SpendButton } from './G
 import { maximumPrompt } from './generation-options'
 import { MaskSurface, MaskToolbar } from './MaskEditor'
 import { describeProblem, ProblemButton } from './OutputTile'
-import { useSubmitOnce, useSubmitOnceSettled } from './use-submit-once'
+import { useSubmitOnce, useSubmitOnceSettled } from '../../ui/use-submit-once'
 import type { CanvasFeatures, CropBox, EditableImage, EditBackground, EditRequest, EditTool, GenerationOptions, GenerationOutput, ImageVersion, MaskStroke } from './types'
 
 const tools: ReadonlyArray<{ tool: EditTool; icon: IconName; label: string }> = [

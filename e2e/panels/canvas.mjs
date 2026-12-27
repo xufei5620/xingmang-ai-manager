@@ -327,6 +327,27 @@ export default function register({ check, open }) {
     assert.deepEqual([...new Set(order)].filter(Boolean).slice(0, 6), ['canvas-board-header', 'canvas-tools', 'canvas-node', 'canvas-node-tools', 'canvas-board-prompt', 'canvas-zoom'])
   })
 
+  check('double-clicking delete on an asset never takes the next one with it', async (page) => {
+    await open('应用2_我的素材', '.canvas-assets')
+    const tiles = page.locator('.canvas-assets > button')
+    const before = await tiles.count()
+    await tiles.first().click()
+    const name = page.locator('.canvas-viewer-bar b')
+    const first = await name.textContent()
+    const remove = page.getByRole('button', { name: '删除', exact: true })
+    const { x, y } = await middle(remove)
+    for (const gap of [20, 120, 300, 300]) {
+      await page.mouse.click(x, y)
+      await page.waitForTimeout(gap)
+    }
+    assert.equal(await tiles.count(), before - 1)
+    assert.notEqual(await name.textContent(), first)
+    assert.equal(await remove.getAttribute('aria-disabled'), 'true')
+    // 真的还要删下一张，等它变亮就行。
+    await remove.click()
+    assert.equal(await tiles.count(), before - 2)
+  })
+
   check('deleting a canvas node offers undo that keeps later edits', async (page) => {
     await openBoard()
     const count = await nodeCount(page)

@@ -23,7 +23,7 @@
 .xm-button.quiet:hover { background: var(--fill); color: var(--ink); transform: none; }
 .xm-button.danger { color: var(--danger); }
 .xm-button.small { height: 32px; }
-.xm-button[disabled] { background: var(--fill-2); color: var(--ink-3); box-shadow: none; filter: none; transform: none; cursor: default; }
+.xm-button:is([disabled], .settling) { background: var(--fill-2); color: var(--ink-3); box-shadow: none; filter: none; transform: none; cursor: default; }
 .xm-app[data-theme='dark'] .xm-button:not(.primary, .quiet) { background: #233149; }
 
 .xm-icon-button {
