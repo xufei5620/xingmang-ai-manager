@@ -91,7 +91,7 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
     transitionSettled: followAccount,
     online: () => { service.wake() },
     resumed: () => { service.wake() },
-    activeWork: () => [{ label: '每日邮件', count: service.countRunning(), mayCost: service.mayHaveCharged() }],
+    activeWork: () => [{ label: '邮件汇报', count: service.countRunning(), mayCost: service.mayHaveCharged() }],
     prepareToQuit: () => service.dispose(),
     dispose() {
       disposed = true

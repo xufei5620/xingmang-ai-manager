@@ -6,6 +6,7 @@
 export { createAutomationsRuntime as automations } from './automations'
 
 // 邮件（mail）
+export { createMailDomainRuntime as mail } from './mail'
 
 // 手机遥控（remoteControl）。没在真手机上试过，先不给客户看：没开放时它回 null。
 export { createRemoteControlRuntime as remoteControl } from './remote-control'

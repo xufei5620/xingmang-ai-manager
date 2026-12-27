@@ -112,7 +112,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
   const [providerId, setProviderId] = useState(scenario.providerId ?? 'deepseek')
   const [selections, setSelections] = useState(composerSelections)
   const [hero, setHero] = useState(heroPreferences)
-  const [pinnedAppIds, setPinnedAppIds] = useState(defaultPinnedAppIds)
+  const [pinnedAppIds, setPinnedAppIds] = useState<ReadonlyArray<string>>([...defaultPinnedAppIds, 'mail'])
   const [messages, setMessages] = useState(scenario.messages ?? sampleMessages)
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)

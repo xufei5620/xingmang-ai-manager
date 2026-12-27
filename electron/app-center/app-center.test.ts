@@ -68,6 +68,20 @@ function createFixture(overridden: { directory?: string; store?: AppChoiceStore;
 }
 
 describe('app center choices', () => {
+  it('leaves mail out of the sidebar until the customer puts it there', async () => {
+    expect(defaultMyAppIds).not.toContain('mail')
+    // 邮件还没开放时，它在默认名单里却不显示。那时改过左侧栏的，存着的名单里就带着它，客户并没有选过。
+    const fixture = createFixture()
+    fs.mkdirSync(fixture.directory)
+    fs.writeFileSync(path.join(fixture.directory, 'xm-7.json'), '{"version":1,"appIds":["workbench","mail"]}')
+    expect(await fixture.chosen()).toEqual(['workbench'])
+    // 这一次是客户自己加的，重开还在；拿掉了也记得住。
+    await fixture.service.setMyApps({ appIds: ['workbench', 'mail'] })
+    expect(await createFixture({ directory: fixture.directory }).chosen()).toEqual(['workbench', 'mail'])
+    await fixture.service.setMyApps({ appIds: ['workbench'] })
+    expect(await createFixture({ directory: fixture.directory }).chosen()).toEqual(['workbench'])
+  })
+
   it('starts with the same apps the sidebar shows by default', async () => {
     const ids: Partial<Record<AppCenterAppId, string>> = { workbench: 'coding', canvas: 'canvas', companion: 'bots', compare: 'group-chat', mail: 'mail' }
     // 主进程的类型检查不收 .tsx，所以读源码核对，不直接引界面那份。
@@ -124,8 +138,8 @@ describe('app center choices', () => {
     fs.mkdirSync(fixture.directory)
     fs.writeFileSync(path.join(fixture.directory, 'xm-7.json'), '{"version":1,')
     expect(await fixture.chosen()).toHaveLength(defaultMyAppIds.length)
-    expect(parseAppChoice('{"version":1,"appIds":["mail","from-a-newer-version","mail"]}')).toEqual(['mail'])
-    expect(parseAppChoice('{"version":2,"appIds":["mail"]}')).toBeNull()
+    expect(parseAppChoice('{"version":1,"appIds":["canvas","from-a-newer-version","canvas"]}')).toEqual(['canvas'])
+    expect(parseAppChoice('{"version":2,"appIds":["canvas"]}')).toBeNull()
   })
 
   it.runIf(process.platform !== 'win32')('refuses to read or write through a planted link', async () => {

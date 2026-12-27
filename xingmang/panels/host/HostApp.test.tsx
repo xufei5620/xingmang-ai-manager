@@ -43,14 +43,16 @@ describe('panels 1.0 host entry', () => {
   })
 
   it('offers the app center only once an app in it is open, and lists that app under my apps', () => {
-    const page = (id: 'apps' | 'mail', label: string): HostPage => ({ id, requires: ['appCenter'], entry: { label, icon: 'mail-open' }, render: () => <p>{label}</p> })
+    const page = (id: 'apps' | 'canvas' | 'mail', label: string): HostPage => ({ id, requires: ['appCenter'], entry: { label, icon: 'mail-open' }, render: () => <p>{label}</p> })
     const drawPages = (pages: readonly HostPage[]) => renderToStaticMarkup(
       <HostApp bridge={createFakeBridge().bridge} initialState={signedIn} pages={pages} initialReadyDomains={['appCenter']} />,
     )
     expect(drawPages([page('apps', '应用中心')])).not.toContain('应用中心')
-    const html = drawPages([page('apps', '应用中心'), page('mail', '邮件汇报')])
+    const html = drawPages([page('apps', '应用中心'), page('canvas', '无限画布'), page('mail', '邮件汇报')])
     expect(html).toContain('应用中心')
-    expect(html.split('>邮件汇报<')).toHaveLength(2)
+    expect(html.split('>无限画布<')).toHaveLength(2)
+    // 邮件要客户自己加进左侧栏。
+    expect(html).not.toContain('>邮件汇报<')
     expect(html).not.toContain('智能编程')
   })
 

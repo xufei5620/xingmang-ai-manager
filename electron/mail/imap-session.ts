@@ -9,14 +9,17 @@ import { buildMailTlsOptions } from './providers'
  */
 export const allowedMailCommands = ['LOGIN', 'ID', 'EXAMINE', 'UID SEARCH', 'UID FETCH', 'LOGOUT'] as const
 
-export type MailConnectionFailure = 'credential' | 'unreachable'
+/** `service-off`：授权码先不说对不对，这个邮箱没打开收信服务。 */
+export type MailConnectionFailure = 'credential' | 'service-off' | 'unreachable'
+
+const failureMessages: Readonly<Record<MailConnectionFailure, string>> = { credential: '授权码不正确或已失效', 'service-off': '邮箱未开启收信服务', unreachable: '暂时无法连接邮箱' }
 
 export class MailConnectionError extends Error {
   readonly failure: MailConnectionFailure
 
   constructor(failure: MailConnectionFailure) {
     // 服务器的原话可能带着邮箱地址，不往外带（I13）。
-    super(failure === 'credential' ? '授权码不正确或已失效' : '暂时无法连接邮箱')
+    super(failureMessages[failure])
     this.name = 'MailConnectionError'
     this.failure = failure
   }
@@ -61,6 +64,14 @@ function parseInternalDate(value: string): Date | null {
   if (month < 0) return null
   const offset = (Number(match[8]) * 60 + Number(match[9])) * (match[7] === '-' ? -1 : 1)
   return new Date(Date.UTC(Number(match[3]), month, Number(match[1]), Number(match[4]), Number(match[5]), Number(match[6])) - offset * 60_000)
+}
+
+/**
+ * 服务器明说是收信服务没打开。同一句里还提到密码的不算：QQ 不管哪样错，回的都是
+ * “服务没开、密码不对或者太忙”那一句，单说一样会让客户白忙。
+ */
+function isServiceOff(refusal: string): boolean {
+  return /\b(?:imap|service)\b/i.test(refusal) && /\b(?:not|doesn't|isn't)\s+(?:\w+\s+)?(?:enabled?|open(?:ed)?|activated)\b|\bdisabled\b/i.test(refusal) && !/passw|credential|auth/i.test(refusal)
 }
 
 interface Response {
@@ -222,7 +233,7 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
       if (ok) return
       // 服务器忙、连得太多，跟授权码错是两回事：说成授权码错，客户会白白重新生成一个。
       if (!/^NO\b/i.test(text) || /\[(UNAVAILABLE|INUSE|LIMIT|SERVERBUG)\]/i.test(text)) throw new MailConnectionError('unreachable')
-      if (index === loginNames.length - 1) throw new MailConnectionError('credential')
+      if (index === loginNames.length - 1) throw new MailConnectionError(isServiceOff(text) ? 'service-off' : 'credential')
     }
   }
 

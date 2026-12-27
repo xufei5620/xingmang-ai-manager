@@ -22,7 +22,11 @@ export function isAppCenterAppId(value: unknown): value is AppCenterAppId {
   return knownAppIds.has(value)
 }
 
-/** 更新的版本多出来的应用这一版不认识，略过它，不当成整份坏了。 */
+/**
+ * 更新的版本多出来的应用这一版不认识，略过它，不当成整份坏了。
+ * 邮件没开放的那几版，默认名单里就有它，只是不显示；那时改过左侧栏的，存下来的也带着它。
+ * 客户没见过、也没选过，所以没写着 `mailOpen` 的，里面的邮件不算。
+ */
 export function parseAppChoice(content: string): readonly AppCenterAppId[] | null {
   let value: unknown
   try {
@@ -31,7 +35,8 @@ export function parseAppChoice(content: string): readonly AppCenterAppId[] | nul
     return null
   }
   if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.appIds)) return null
-  return [...new Set(value.appIds.filter(isAppCenterAppId))]
+  const { mailOpen } = value
+  return [...new Set(value.appIds.filter(isAppCenterAppId))].filter((appId) => appId !== 'mail' || mailOpen === true)
 }
 
 export function createAppChoiceStore(directory: string): AppChoiceStore {
@@ -49,7 +54,7 @@ export function createAppChoiceStore(directory: string): AppChoiceStore {
     async write(owner, appIds, assertCurrent) {
       const file = fileOf(owner)
       ensureSafeDataDirectory(directory, label)
-      await writeAtomicSafeUtf8File(file, `${JSON.stringify({ version: 1, appIds })}\n`, label, { beforeReplace: assertCurrent })
+      await writeAtomicSafeUtf8File(file, `${JSON.stringify({ version: 1, mailOpen: true, appIds })}\n`, label, { beforeReplace: assertCurrent })
     },
   }
 }

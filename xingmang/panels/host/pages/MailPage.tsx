@@ -22,7 +22,7 @@ function memoryOf(accountScope: object): MailPageMemory {
   return memory
 }
 
-function MailHostPage({ domains, accountScope, platform, showToast, navigate }: HostPageProps<'mail'>) {
+function MailHostPage({ domains, accountScope, signedIn, platform, back, showToast, navigate }: HostPageProps<'mail'>) {
   const memory = memoryOf(accountScope)
   const [now, setNow] = useState(() => new Date())
   // navigate 每次画都是新的，写进下面的依赖会让数据一直重新读。
@@ -45,6 +45,8 @@ function MailHostPage({ domains, accountScope, platform, showToast, navigate }: 
 
   const { state, stateFailure, view, ...shown } = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
   if (!state) {
+    // 联网后会自动登录，这时叫客户“请先登录”，他会去退出重来。
+    if (!signedIn) return <div className="mail-empty" role="status"><p>登录恢复后显示邮件汇报</p></div>
     return stateFailure === null ? <div className="mail-empty" role="status"><p>正在读取</p></div>
       : <div className="mail-empty" role="alert"><p>{stateFailure}</p><Button onClick={controller.reloadState}>重新读取</Button></div>
   }
@@ -54,7 +56,7 @@ function MailHostPage({ domains, accountScope, platform, showToast, navigate }: 
       view={view}
       actions={controller.actions}
       replyWork={memory.replyWork}
-      back={{ label: '首页', onBack: () => navigate('home') }}
+      back={back}
       onView={controller.show}
       notify={showToast}
     />
@@ -64,7 +66,7 @@ function MailHostPage({ domains, accountScope, platform, showToast, navigate }: 
 export const mailPage = defineHostPage({
   id: 'mail',
   requires: ['mail'],
-  entry: { label: '每日邮件', icon: 'mail' },
+  entry: { label: '邮件汇报', icon: 'mail-open' },
   insideApp: true,
   Page: MailHostPage,
 })

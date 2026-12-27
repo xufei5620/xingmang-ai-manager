@@ -22,8 +22,8 @@ export const sidebarApps: ReadonlyArray<SidebarApp & SidebarEntry> = [
   { id: 'phone', label: '手机遥控', icon: 'smartphone', background: 'linear-gradient(150deg, #b6a0ee, #6a50bd)' },
 ]
 
-/** 客户没改过时，左侧栏显示的应用。 */
-export const defaultPinnedAppIds: ReadonlyArray<string> = ['coding', 'canvas', 'bots', 'group-chat', 'mail']
+/** 客户没改过时，左侧栏显示的应用。邮件要连邮箱才有用，由客户自己从应用中心加进来。 */
+export const defaultPinnedAppIds: ReadonlyArray<string> = ['coding', 'canvas', 'bots', 'group-chat']
 
 /** 打开没加到左侧栏的应用时，它临时排在最后，不然左边没有一项是亮的；离开就收走。客户的作品由 `works` 给，跟应用一样排。 */
 export function pinnedSidebarApps(pinnedIds: ReadonlyArray<string>, activeId: string, works: ReadonlyArray<SidebarApp> = []): ReadonlyArray<SidebarApp> {
