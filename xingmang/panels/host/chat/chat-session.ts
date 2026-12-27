@@ -906,7 +906,7 @@ export function createChatSession(options: ChatSessionOptions) {
         homeSkills: joinSkills(skills, current.homeSkills),
         homeMissing: joinExtras(missing, current.homeMissing),
       }))
-      patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, text: '', attachments: [], skills: [], missing: undefined }))
+      patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, text: '', attachments: [], skills: [], missing: undefined }))
     },
 
     /** 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。 */
