@@ -95,6 +95,18 @@ function typing(seconds: number, level: number, keysPerSecond: number, random: (
   return audio
 }
 
+/** 单说一个字，中间弱下去一下。 */
+function fadingWord(seconds: number, fadeSeconds: number, peak: number, random: () => number): Float32Array {
+  const pitch = 120 + 60 * random()
+  return Float32Array.from({ length: Math.round(seconds * speechSampleRate) }, (_value, index) => {
+    const at = index / speechSampleRate
+    const phase = 2 * Math.PI * pitch * at
+    const envelope = Math.min(1, at / seconds / 0.12, (1 - at / seconds) / 0.25)
+    const faded = Math.abs(at - seconds / 2) < fadeSeconds / 2 ? 0.02 : 1
+    return peak / 2 * envelope * faded * (Math.sin(phase) + 0.6 * Math.sin(2 * phase) + 0.35 * Math.sin(3 * phase))
+  })
+}
+
 /** 像录音窗口那样一小块一小块地送。 */
 async function judge(audio: Float32Array): Promise<number[]> {
   const detector = createEnergyDetector()
@@ -230,6 +242,24 @@ describe('energy detector', () => {
     expect(between(judged, 6, 10).filter((value) => value >= 0.5)).toEqual([])
     expect(speechShare(between(judged, 10, 40))).toBeGreaterThan(0.75)
     expect(speechShare(between(judged, 42, 61))).toBeGreaterThan(0.75)
+  })
+
+  it.each([
+    [0.05, 0.2],
+    [0.1, 0.26],
+  ])('keeps a single soft word that fades for %d seconds in the middle, however long the silence after it', async (fadeSeconds, wordSeconds) => {
+    for (let seed = 1; seed <= 24; seed += 1) {
+      const random = createRandom(seed)
+      const word = fadingWord(wordSeconds + 0.07 * random(), fadeSeconds, 0.04, random)
+      const audio = mix(
+        joinAudio([new Float32Array(Math.round((1.5 + 0.1 * random()) * speechSampleRate)), word, new Float32Array(21 * speechSampleRate)]),
+        noise(23, roomLevel, 800, random),
+      )
+      const judged = await judge(audio)
+      const kept = recognizedSeconds(audio, judged)
+      expect(kept, `seed ${seed}`).toBeGreaterThan(wordSeconds)
+      expect(kept).toBeLessThan(2)
+    }
   })
 
   it('hears the beginning of a word early enough for the phrase to include it', async () => {

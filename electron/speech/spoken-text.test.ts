@@ -25,8 +25,19 @@ describe('spoken text', () => {
     ['今天天气', '明天天气', ''],
     ['今天', '今天天气', ''],
     ['今天天气', '', '今天天气'],
+    ['今天天气，很好', '今天天气', '，很好'],
+    ['open the file.', 'open the', 'file.'],
+    ['一共3.5元。', '一共3。', '5元。'],
   ])('finds in %j what comes after %j', (whole, before, expected) => {
     expect(textAfter(whole, before)).toBe(expected)
+  })
+
+  it.each([
+    ['一共3.5元。', '一共3'],
+    ['气温-5度。', '气温'],
+    ['涨了5%左右', '涨了5'],
+  ])('keeps the sign that belongs to the number in %j when it was cut after %j', (whole, before) => {
+    expect(joinSpokenText(before, textAfter(whole, before))).toBe(whole)
   })
 
   it('removes recognizer markers and control characters', () => {

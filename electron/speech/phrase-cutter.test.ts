@@ -107,6 +107,19 @@ describe('speech phrase cutter', () => {
     }
   })
 
+  it.each([[2, 1, 3], [4, 1, 4], [4, 2, 4], [1, 2, 4]])('keeps a word that fades for a moment in the middle: %d frames, %d quiet, %d more', (first, quiet, second) => {
+    const target = cutter()
+    push(target, 2, 0.05, 0.001)
+    // 后两帧是没把握的尾音，按音量判断时就是这样。
+    const heard = (frames: number) => Array.from({ length: frames }, (_value, index) =>
+      target.push(new Float32Array(frameSamples).fill(0.3), frames > 3 && index > 1 ? 0.4 : 0.9)).flat()
+    expect([...heard(first), ...push(target, quiet * frameSeconds, 0.05, 0.001), ...heard(second)]).toEqual([])
+    expect(push(target, 25, 0.05, 0.001)).toEqual([])
+    const rest = target.flush()
+    expect(rest?.filter((sample) => sample > 0.2)).toHaveLength((first + second) * frameSamples)
+    expect(seconds(rest!)).toBeLessThan(1.5)
+  })
+
   it('puts a short word that was waiting in front of what is said next', () => {
     const target = cutter()
     push(target, 0.16, 0.9, 0.3)

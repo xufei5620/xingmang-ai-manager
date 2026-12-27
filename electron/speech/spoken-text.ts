@@ -28,7 +28,8 @@ export function joinSpokenText(before: string, next: string): string {
 
 /**
  * `whole` 里接在 `before` 后面的字，对不上就是空的。比的时候不看标点：同一段声音多听几个字再识别，
- * 句号会变成逗号，或者挪到别处。
+ * 句号会变成逗号，或者挪到别处。前半句自己以标点结尾时，这个标点就是停在这里的那一个，不用再写一遍；
+ * 没带标点的，后面的是小数点、负号、百分号，要留着。
  */
 export function textAfter(whole: string, before: string): string {
   const characters = Array.from(whole)
@@ -42,8 +43,8 @@ export function textAfter(whole: string, before: string): string {
     if (characters[index] !== character) return ''
     index += 1
   }
-  skipPunctuation()
-  return characters.slice(index).join('')
+  if (punctuationOrSpace.test(before.slice(-1))) skipPunctuation()
+  return characters.slice(index).join('').trimStart()
 }
 
 export function limitTranscript(text: string): string {
