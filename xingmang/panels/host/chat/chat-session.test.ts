@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { uiErr, uiOk, type ChatDraft, type ChatSaveDraftInput, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
+import { uiErr, uiOk, type ChatDraft, type ChatSaveDraftInput, type ChatSaveDraftResult, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
 import { findSendBlock } from '../../pages/home/composer-state'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { createChatSession, deriveTitle } from './chat-session'
@@ -61,7 +61,7 @@ describe('words that were not sent', () => {
 
   async function openWithDrafts(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {}) {
     const handed: ChatDraft[] = []
-    const saveDraft = vi.fn(async (_: ChatSaveDraftInput): Promise<UiResult<{ readonly kept: boolean }, ChatErrorCode>> => uiOk({ kept: true }))
+    const saveDraft = vi.fn(async (_: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>> => uiOk({ kept: true }))
     const listDrafts = vi.fn(async () => uiOk({ owner, maxTextLength: 50, drafts: saved }))
     const opened = await open({
       listDrafts,
@@ -182,13 +182,37 @@ describe('words that were not sent', () => {
     await settle()
     expect(session.hasUnsentWords()).toBe(false)
 
-    saveDraft.mockResolvedValue(uiOk({ kept: false }))
+    saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'no-room' }))
     session.setHomeText('存不下')
     await settle()
     session.setHomeText('还是存不下')
     await settle()
     expect(notes.slice(1)).toEqual(['没发出去的文字太多，这一段在退出账号或关闭星芒后不会保留'])
     expect(session.hasUnsentWords()).toBe(true)
+  })
+
+  it('are said not to be kept when the disk takes nothing, once for all of them until it does again', async () => {
+    const { session, notes, saveDraft, stored } = await openWithDrafts()
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.open('talk-1')
+    saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'not-written' }))
+    for (const text of ['写', '写不进去']) {
+      session.setHomeText(text)
+      session.setText('talk-1', text)
+      await settle()
+    }
+    const said = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'
+    expect(notes).toEqual([said])
+    expect(session.hasUnsentWords()).toBe(true)
+    saveDraft.mockResolvedValue(uiOk({ kept: true }))
+    session.setHomeText('写进去了')
+    session.setText('talk-1', '写进去了')
+    await settle()
+    expect(session.hasUnsentWords()).toBe(false)
+    saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'not-written' }))
+    session.setHomeText('又满了')
+    await settle()
+    expect(notes).toEqual([said, said])
   })
 
   it('no longer hold the window open once the main process has them, but files do', async () => {
