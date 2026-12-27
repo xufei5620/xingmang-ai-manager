@@ -86,11 +86,19 @@ async function main() {
       }
     })
 
+    // electron/work-dialogs.ts takes over this Electron-internal event to name
+    // the dialogs of a work. When an Electron update moves it, works silently
+    // fall back to the unnamed dialogs, so this is where it has to show.
+    progress('checking the page dialog event')
+    const pageDialogListeners = await evaluateInMainProcess('page dialog event',
+      ({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.webContents.listenerCount('-run-dialog') ?? 0)
+
     progress('reading the welcome page')
     const expectedConstellationLabels = ['Claude Code', 'Codex CLI', 'Gemini', 'Grok CLI']
     const result = {
       title: await withDeadline('document title', stepBudgetMs, () => page.title()),
       pageErrors,
+      pageDialogListeners,
       windowMetrics,
       horizontalOverflow: await withDeadline('overflow probe', stepBudgetMs, () => page.evaluate(
         () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -128,6 +136,7 @@ async function main() {
     if (
       result.title !== '星芒AI管理工具'
       || pageErrors.length > 0
+      || pageDialogListeners !== 1
       || result.horizontalOverflow
       || !result.windowMetrics
       || result.windowMetrics.maximized !== result.windowMetrics.expectedMaximized

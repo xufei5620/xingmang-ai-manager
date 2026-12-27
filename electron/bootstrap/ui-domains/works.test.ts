@@ -209,6 +209,19 @@ describe('works domain', () => {
     expect(fixture.viewEvents()).toMatchObject([{ workId, state: 'failed', message: '这个作品存的内容太多，已关闭。填写的内容还在' }])
   })
 
+  it('passes on a shortcut pressed inside the open work, and none from a work that is no longer the one open', async () => {
+    const fixture = createFixture({ choose: async () => writePage() })
+    const workId = await importPage(fixture)
+    await fixture.call('openWork', { workId, ...place })
+    await vi.waitFor(() => expect(fixture.views).toHaveLength(1))
+    fixture.views[0].options.onShortcut('settings')
+    const shortcuts = () => (fixture.events() as WorksDomainEvent[]).filter((event) => event.type === 'shortcut')
+    expect(shortcuts()).toEqual([{ type: 'shortcut', workId, shortcut: 'settings', sessionRevision: 1 }])
+    await fixture.call('closeWork')
+    fixture.views[0].options.onShortcut('search')
+    expect(shortcuts()).toHaveLength(1)
+  })
+
   it('says plainly why a folder cannot be used and keeps raw errors to itself', async () => {
     const empty = path.join(root, 'empty')
     fs.mkdirSync(empty)

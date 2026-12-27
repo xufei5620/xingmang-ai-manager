@@ -229,6 +229,7 @@ export function createWorksRuntime(
         },
         onFailed: (reason) => fail(reason, '作品没有打开，请重新打开'),
         onStorageFull: () => fail('storage full', '这个作品存的内容太多，已关闭。填写的内容还在'),
+        onShortcut: (shortcut) => { if (isMine()) emit({ type: 'shortcut', workId: work.id, shortcut, sessionRevision: account.lease.sessionRevision }) },
       })
     } catch (error) {
       fail(error, '作品没有打开，请重新打开')

@@ -85,17 +85,18 @@ function createFakes(load: () => Promise<void> = async () => undefined, content:
   const view = { webContents: contents, setBounds: vi.fn(), setVisible: vi.fn(), setBorderRadius: vi.fn(), setBackgroundColor: vi.fn() }
   const window = Object.assign(new EventEmitter(), {
     isDestroyed: () => false,
-    webContents: Object.assign(new EventEmitter(), { getZoomFactor: () => 1.25 }),
+    webContents: Object.assign(new EventEmitter(), { getZoomFactor: () => 1.25, focus: vi.fn() }),
     contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
   })
   const created: WebContentsViewConstructorOptions[] = []
   const onOpen = vi.fn()
   const onFailed = vi.fn()
   const onStorageFull = vi.fn()
+  const onShortcut = vi.fn()
   const open = () => openWorkView({
-    window: window as never, content, place: { bounds: { x: 80, y: 40, width: 800, height: 400 }, visible: true }, onOpen, onFailed, onStorageFull,
+    window: window as never, content, place: { bounds: { x: 80, y: 40, width: 800, height: 400 }, visible: true }, onOpen, onFailed, onStorageFull, onShortcut,
   } satisfies WorkViewOptions, (options) => { created.push(options); return view as never })
-  return { session, contents, view, window, created, requests, onOpen, onFailed, open }
+  return { session, contents, view, window, created, requests, onOpen, onFailed, onShortcut, open }
 }
 
 describe('isolated work view', () => {
@@ -259,6 +260,35 @@ describe('isolated work view', () => {
     expect(download.preventDefault).toHaveBeenCalledOnce()
     expect(isWorkAddress('https://work-1.invalid.example.com/', host)).toBe(false)
     expect(isWorkAddress(`https://${host}/a.html`, host)).toBe(true)
+  })
+
+  it('hands over the shortcuts of the app, and takes the cursor back first', async () => {
+    const { contents, window, onOpen, onShortcut, open } = createFakes()
+    const order: string[] = []
+    window.webContents.focus.mockImplementation(() => { order.push('focus') })
+    onShortcut.mockImplementation((shortcut: string) => { order.push(shortcut) })
+    const press = (input: Record<string, unknown>) => {
+      const preventDefault = vi.fn()
+      contents.emit('before-input-event', { preventDefault }, { type: 'keyDown', control: false, meta: false, alt: false, shift: false, isAutoRepeat: false, isComposing: false, ...input })
+      return preventDefault.mock.calls.length === 1
+    }
+    const work = open()
+    // 还没打开时这一层没有露出来。
+    expect(press({ key: 'F1' })).toBe(false)
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
+    expect(press({ key: 'F1' })).toBe(true)
+    expect(order).toEqual(['focus', 'help'])
+    // 按住不放不再开第二次，也不漏给网页；别的键一个都不拿。
+    expect(press({ key: 'F1', isAutoRepeat: true })).toBe(true)
+    expect(press({ key: 'a' })).toBe(false)
+    expect(press({ key: 'n', control: true })).toBe(false)
+    expect(order).toEqual(['focus', 'help'])
+    work.place({ bounds: { x: 0, y: 0, width: 400, height: 200 }, visible: false })
+    expect(press({ key: 'F1' })).toBe(false)
+    work.place({ bounds: { x: 0, y: 0, width: 400, height: 200 }, visible: true })
+    work.close()
+    expect(press({ key: 'F1' })).toBe(false)
+    expect(onShortcut).toHaveBeenCalledOnce()
   })
 
   it('shows itself only once loaded, follows the zoomed page, and steps aside for dialogs', async () => {

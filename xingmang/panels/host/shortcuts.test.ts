@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { appShortcuts } from '../pages/settings/KeyboardPage'
-import { readPageShortcut, runPageShortcut, type ShortcutState } from './shortcuts'
+import { readPageShortcut, runPageShortcut, runWorkShortcut, type ShortcutState } from './shortcuts'
 
 type Press = Parameters<typeof readPageShortcut>[0]
 
@@ -74,6 +74,13 @@ describe('page shortcuts of the 1.0 host', () => {
 
   it('counts a held key once', () => {
     expect([...run(press('F1')), ...run(press('F1', { repeat: true })), ...run(press('F1', { repeat: true }))]).toEqual(['help'])
+  })
+
+  it('does the same for a key pressed inside a work', () => {
+    const did: string[] = []
+    const actions = { openPage: (page: string) => did.push(page), onSearch: () => did.push('搜索'), onBack: () => did.push('返回') }
+    for (const shortcut of ['settings', 'search', 'help', 'back'] as const) runWorkShortcut(shortcut, actions)
+    expect(did).toEqual(['settings', '搜索', 'help', '返回'])
   })
 
   it('has every shortcut the settings page promises', () => {

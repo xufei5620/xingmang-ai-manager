@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import type { WorkShortcut } from '../../core/works-contract'
 import type { DesktopPlatform } from '../app/types'
 import type { HostAccountPhase } from './host-state'
 
@@ -47,4 +48,17 @@ export function useHostShortcuts(state: ShortcutState, open: (page: ShortcutPage
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
+}
+
+export interface WorkShortcutActions {
+  openPage(page: ShortcutPage): void
+  onSearch(): void
+  onBack(): void
+}
+
+/** 光标在作品里时，主程序认出来的那几个，跟在主界面按做同一件事。 */
+export function runWorkShortcut(shortcut: WorkShortcut, { openPage, onSearch, onBack }: WorkShortcutActions): void {
+  if (shortcut === 'search') onSearch()
+  else if (shortcut === 'back') onBack()
+  else openPage(shortcut)
 }
