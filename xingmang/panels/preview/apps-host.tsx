@@ -133,15 +133,15 @@ const fake = createFakeBridge({
   account: {
     getSession: async () => ok(sessionOf(7)),
     listSavedAccounts: async () => ok([
-      { savedAccountId: 's7', username: 'member-7', displayName: '客户甲', isCurrent: true, sessionExpired: false },
-      { savedAccountId: 's8', username: 'member-8', displayName: '客户乙', isCurrent: false, sessionExpired: false },
+      { savedAccountId: 's7', userId: 7, updatedAt: '2026-12-27T00:00:00.000Z', username: 'member-7', displayName: '客户甲', isCurrent: true, sessionExpired: false },
+      { savedAccountId: 's8', userId: 8, updatedAt: '2026-12-27T00:00:00.000Z', username: 'member-8', displayName: '客户乙', isCurrent: false, sessionExpired: false },
     ]),
     async switchSavedAccount() {
       opened = null
       revision += 1
       const session = sessionOf(window.appsHost.switchFails ? 7 : 8)
       fake.emit.account({ type: 'session-changed', sessionRevision: revision, session })
-      return window.appsHost.switchFails ? { ok: false, error: { code: 'NETWORK_UNAVAILABLE', customerMessage: '网络连接失败，请检查网络', retryable: true } } : ok(session)
+      return window.appsHost.switchFails ? { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '网络连接失败，请检查网络', retryable: true } } : ok(session)
     },
   },
 })
