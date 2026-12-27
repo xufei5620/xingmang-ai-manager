@@ -23,8 +23,8 @@ export function displayFullText(value: string): string {
   return value.replace(/\u200d/g, '').replace(invisible, '□').replace(/[^\P{Cc}\n]|[\u2028\u2029]/gu, ' ')
 }
 
-/** 汉字、字母、常用标点：最宽一个字号。 */
-const plainWidth = /[\u0020-\u017f\u2010-\u2027\u3000-\u3029\u3030-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uffe6]/u
+/** 汉字、字母、常用标点：最宽一个字号。控制符不算在内，显示以前都换成了空格，自己画出来有多宽说不准。 */
+const plainWidth = /[\u0020-\u007e\u00a0-\u017f\u2010-\u2027\u3000-\u3029\u3030-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uffe6]/u
 /** 箭头、对勾、单位、表情：最宽两个字号。 */
 const doubleWidth = /[\u2030-\u205e\u2100-\u27bf\u3200-\u33ff\p{Extended_Pictographic}]/u
 
