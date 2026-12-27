@@ -39,7 +39,7 @@
 
 - **跨进程通道有四套，各自一组「契约 + preload + 注册」**：主窗口业务通道 `ipc-contract.ts` + `preload.ts` + `ipc.ts`；主窗口系统设置与通知 `platform/contract.ts` + `platform/preload.ts` + `platform/ipc.ts`（`xingmang-platform:*`，仅经典 `renderer-v2`）；1.0 新界面隔离桥 `ui-bridge/contract.ts` + `ui-bridge/preload.ts` + `ui-bridge/register.ts`（`xingmang-ui:*`）；画布窗口 `canvas-contract.ts` + `canvas-preload.ts` + `canvas-window.ts`（`canvas-host:*`）。四个 preload 里的通道表都是 sandbox 约束下的有意重复（见 I7、T1）。
 - **本项目的复杂度不在业务，在提权、可信路径与原子写入这套边界上**——`command-runner.ts` / `windows-elevation.ts` / `windows-machine-paths.ts` / `trusted-temp.ts` / `config-files.ts` / `config-files-context.ts`（见第 4 节）。
-- **画布是全项目唯一运行第三方前端代码且有宿主桥的地方**（源码 `canvas-v2/`，产物 `dist-canvas/` 不入 git），全部 AI 调用都在主进程完成（见 I15、T13）。另外两个加载外部网页的是充值的支付窗口 `payment-window.ts` 和「开发票」的开票窗口 `invoice-portal-window.ts`，都不挂 preload（见 I15）。
+- **画布是全项目唯一运行第三方前端代码且有宿主桥的地方**（源码 `canvas-v2/`，产物 `dist-canvas/` 不入 git），全部 AI 调用都在主进程完成（见 I15、T13）。另外两个加载外部网页的是充值的支付窗口 `payment-window.ts` 和「开发票」的开票窗口 `invoice-portal-window.ts`，都不挂 preload（见 I15）。群聊里画作品网页的 `group-chat/page-picture.ts` 打开的是 AI 写的网页，只出图片，也在 I15。
 
 **改跨平台代码前先读 `electron/platform-capabilities.ts`**，它是判断"当前平台支持什么"的单一入口。
 
@@ -180,6 +180,8 @@ renderer-v2 还直接从一批 `electron/*` 模块导入运行时值。真正守
 开票窗口（`invoice-portal-window.ts`，「我的订单」的「开发票」）显示开票中心，那是 xingmang-console 仓库的客户门户，不归本仓。它同样不挂 preload、`sandbox`、权限请求一律拒绝、导航只放行开票中心那一个 origin、新窗口一律拒绝。跟支付窗口不同的两处是有意的：分区按账号持久（开票中心的登录要记着），换人、退出时关窗并清掉上一个人的分区；下载只收开票中心页面自己的 `blob:` 发票文件，先落临时文件、按开头字节认过类型，再经保存框原子写（I8），Chromium 不直接写客户选的位置。开哪个账号的开票中心只由主进程按当前登录定，渲染层那条通道不带参数。
 
 「我的作品」（`work-view.ts`，yoyo 2026-12-27 同意）是另一处运行不可信网页的地方：作品由 AI 写成，或由客户导入。它的 preload（`isolated-window-preload.ts`）只从网页里拿走用不到的接口，什么都不给网页、也不跟主进程说话；开 `sandbox`，向网上拿东西一律拦下，联网的接口在网页打开前拿走（给客户看的字不许写成「完全不能联网」），只读得到这个作品自己的文件；跳到作品以外、开新窗口、下载、权限请求、后台脚本一律拒绝。跟支付窗口不同的一处是有意的：客户在作品里填的内容要留住，所以按「站点＋用户＋作品」各用一个持久分区（`work-storage.ts`），分区名只由主进程算，不收界面给的，删作品时一起删。放宽任何一条前先回答：这个网页存心使坏时，这个能力能干什么？
+
+作品网页的画图窗口（`group-chat/page-picture.ts`，群聊里看某一版网页，yoyo 2026-12-27 同意）打开的是 AI 写的网页，当不可信的外部网页对待。界面里从来不放这个网页，只放主进程截好的图。窗口不显示，preload 跟「我的作品」是同一份、只拿走接口，开 `sandbox`，每次一个用完就丢的分区，跟账号、密钥、别的网页都不相通；网页只读得到这一版清单里的文件；向网上拿东西一律拦下（请求白名单、指向空端口的代理、CSP 三处各自拦）；不能跳走、开新窗口、下载、要权限；画完、超时、出错都立刻销毁。要让客户直接点这个网页，或者给它放开联网、读别的文件，先问 yoyo。
 
 ---
 
