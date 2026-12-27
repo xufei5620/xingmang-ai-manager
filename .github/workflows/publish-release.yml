@@ -2,7 +2,9 @@
 # 应「整条发版搬上 GitHub」的要求添加）。
 #
 # 与 package-for-testing.yml 的分工：那条出的是给发布者自己装机验收的包，产物只
-# 躺在 Actions artifact 里；这条把包送到客户会更新到的地方。
+# 躺在 Actions artifact 里；这条默认把包送到客户会更新到的地方。
+# 勾选 archive_only 时只预存双站 Windows、Mac 回退档案。archive 和 publish 互斥，
+# 两者用同一套下载、签名和检查步骤，只有 publish 能切换根清单、触发镜像同步。
 #
 # ## 为什么这条工作流可以自动上传，而 release-build.yml 明说不行
 #
@@ -128,6 +130,10 @@ on:
           - '50: 先推给一半电脑'
           - '0: 先不自动推，只给自己点「检查更新」的人'
           - '100: 全部放开（只给快修：客户正卡着、要强制更新的）'
+      archive_only:
+        description: '只存档，不推给客户（平台请选择 both，忽略上面的放量比例）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -166,6 +172,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CONFIRM_VERSION: ${{ inputs.confirm_version }}
           PLATFORMS: ${{ inputs.platforms }}
+          ARCHIVE_ONLY: ${{ inputs.archive_only }}
           PUBLISH_LINUX: ${{ vars.XINGMANG_PUBLISH_LINUX }}
           # 代码里的 Linux 暂停（LINUX_PUBLISH_HOLD）：在这里加一行非空的值，仓库变量开着也不许这次
           # 带 Linux 对外发。代码只能把 Linux 关上、打不开它（打开仍只认仓库变量）。2026-11-09 yoyo
@@ -174,6 +181,10 @@ jobs:
           SHIPPED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          if [ "${ARCHIVE_ONLY:-}" = true ] && [ "$PLATFORMS" != both ]; then
+            echo '::error::只存档需要两个站的 Windows 和 macOS 四份清单，请选 both'
+            exit 1
+          fi
           # 只选 linux 而 Linux 开关没开：publish 作业整个跳过，这次什么都不对外发，也就
           # 不占 tag。开关照 GitHub 表达式的规矩不分大小写。
           publish_linux=$(printf '%s' "$PUBLISH_LINUX" | tr '[:upper:]' '[:lower:]')
@@ -289,6 +300,16 @@ jobs:
             plan=$(node scripts/release-tag-plan.cjs --version "$version" --shipped "$SHIPPED_SHA" \
               --tag-target "$existing" --release-exists "$release_exists" --live-dir "$live" --status "$status_file" \
               --api-live-dir "$api_live" --api-status "$api_status_file")
+          fi
+          # 仍检查两站已发版本和撤回名单。存档不建、不挪 tag，也不展示放量计划。
+          if [ "${ARCHIVE_ONLY:-}" = true ]; then
+            if [ -n "$existing" ] && [ "$existing" != "$SHIPPED_SHA" ]; then
+              echo "::error::$tag 已指向其他提交，不能存档"
+              exit 1
+            fi
+            echo "### $version 只存档，不推给客户（Windows 和 macOS 两站，不改放量）" >> "$GITHUB_STEP_SUMMARY"
+            echo 'action=none' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           printf '%s\n' "$plan"
           printf '%s\n' "$plan" >> "$GITHUB_OUTPUT"
@@ -1185,6 +1206,7 @@ jobs:
     # GitHub 比较字符串不分大小写，TRUE、True 也算打开。
     if: >-
       ${{ !cancelled()
+      && !inputs.archive_only
       && needs.release-tag.result == 'success'
       && ((inputs.platforms != 'all' && inputs.platforms != 'both' && inputs.platforms != 'windows')
         || needs.windows-build.result == 'success')
@@ -1229,16 +1251,20 @@ jobs:
       # 「Resolve the address clients will actually fetch from」那一步核。
       API_OBJECT_PREFIX: xingmang-manager-api
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &release-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - &release-node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci --registry=https://registry.npmjs.org/
+      - &release-dependencies
+        run: npm ci --registry=https://registry.npmjs.org/
 
-      - name: Fail early when the R2 credentials are not configured
+      - &check-storage
+        name: Fail early when the R2 credentials are not configured
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
@@ -1255,13 +1281,15 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &windows-xm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ needs.windows-build.result == 'success' }}
         with:
           name: windows-release-${{ needs.windows-build.outputs.version }}
           path: release-artifacts
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &macos-xm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ needs.macos-build.result == 'success' }}
         with:
           name: macos-release-${{ needs.macos-build.outputs.version }}
@@ -1280,13 +1308,15 @@ jobs:
       # 历史站那套：Windows、macOS 出包作业每次都出两套，历史站那套下到 release-artifacts-api，下面
       # 每一步按站各做一遍、传进它自己的目录。Linux 只出星芒站那套。排在 Linux 后面：前三次下载
       # 照旧是星芒站那套，cos-sync 同步的就是这三份；这两份由 cos-sync-api 另传进 COS 的历史站目录。
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &windows-api
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ needs.windows-build.result == 'success' }}
         with:
           name: windows-release-api-${{ needs.windows-build.outputs.version }}
           path: release-artifacts-api
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &macos-api
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ needs.macos-build.result == 'success' }}
         with:
           name: macos-release-api-${{ needs.macos-build.outputs.version }}
@@ -1302,7 +1332,8 @@ jobs:
       # 两个站的 latest.yml 都签：两套包内置的是同一把公钥，历史站那套缺签名一样拒装。
       # 每一项签两个：老格式的给 0.2.26 及更早的客户端，带站名的给 0.2.27 起的客户端（只认签着
       # 自己那一站的）。两套包同版本、同文件名、同一把钥匙，--site 不能写反：写反了那一站的新客户端全体拒装。
-      - name: Sign the Windows update manifest
+      - &sign-windows
+        name: Sign the Windows update manifest
         if: ${{ needs.windows-build.result == 'success' }}
         env:
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
@@ -1311,7 +1342,8 @@ jobs:
           node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/latest.yml" --site xm
           node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-api/latest.yml" --site api
 
-      - name: Sign the macOS update manifests
+      - &sign-macos
+        name: Sign the macOS update manifests
         if: ${{ needs.macos-build.result == 'success' }}
         env:
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
@@ -1321,7 +1353,8 @@ jobs:
           node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-api/latest-mac.yml" --site api
 
       # 对最终 YAML 逐站验双签并记录整份文件的 SHA-256，覆盖未纳入签名的系统下限等字段。
-      - name: Verify the merged macOS update manifests
+      - &verify-macos
+        name: Verify the merged macOS update manifests
         id: mac-verified
         env:
           MACOS_BUILT: ${{ needs.macos-build.result == 'success' }}
@@ -1364,7 +1397,8 @@ jobs:
             sha256sum "$directory"/*
           done
 
-      - name: Resolve the address clients will actually fetch from
+      - &resolve-feed
+        name: Resolve the address clients will actually fetch from
         id: feed
         # 更新地址随版本迁移过一次（update-release-utils.cjs 的 resolveUpdateUrlForVersion），
         # 在这里抄一份字面量就等于埋下「下次迁移后复核的是旧地址」。
@@ -1417,8 +1451,10 @@ jobs:
       # 两套包要发的平台得一样（星芒站有 latest-mac.yml、历史站没有，就是历史站那套漏下了）；历史站的
       # 每份清单都和星芒站同名的那份比一遍（publish-guard.cjs 的 --other-site），引用的安装文件有一个
       # 字节不差就停下，那是两套出成了同一套。
-      - name: Refuse to overwrite a version that already shipped
+      - &guard-release
+        name: Refuse to overwrite a version that already shipped
         env:
+          ARCHIVE_ONLY: ${{ inputs.archive_only }}
           GH_TOKEN: ${{ github.token }}
           SHIPPED_SHA: ${{ github.sha }}
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
@@ -1518,7 +1554,7 @@ jobs:
             fi
           done
           # 都过了才补建 tag：停在上面的，不该把别人删掉的 tag 又建回来。
-          if [ -z "$existing" ]; then
+          if [ -z "$existing" ] && [ "${ARCHIVE_ONLY:-}" != true ]; then
             if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f "ref=refs/tags/$tag" -f "sha=$SHIPPED_SHA" --silent; then
               echo "::error::$tag 不在了，这个令牌也补建不了（多半是出包之后 main 改过工作流文件），线上什么都没改。请用有 workflow 权限的账号把 $tag 建在 $SHIPPED_SHA 上（gh api --method POST repos/$GITHUB_REPOSITORY/git/refs -f ref=refs/tags/$tag -f sha=$SHIPPED_SHA），再用 Re-run failed jobs 重跑；或者从最新的 main 重新触发"
@@ -1982,6 +2018,48 @@ jobs:
               --notes-file "$RUNNER_TEMP/release-section.md" \
               "${assets[@]}"
           fi
+
+  # 单独列出允许存档的步骤。publish 被跳过时，它后面的 COS、出处证明、Sentry
+  # 都不会跑。仍需两次批准，写入期间仍与发布和回滚互斥。
+  archive:
+    needs: [release-tag, windows-build, macos-build]
+    if: ${{ inputs.archive_only && inputs.platforms == 'both' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    concurrency:
+      group: update-feed
+      cancel-in-progress: false
+    timeout-minutes: 60
+    env:
+      PACKAGE_VERSION: ${{ inputs.confirm_version }}
+      OBJECT_PREFIX: xingmang-manager
+      API_OBJECT_PREFIX: xingmang-manager-api
+    steps:
+      - *release-checkout
+      - *release-node
+      - *release-dependencies
+      - *check-storage
+      - *windows-xm
+      - *macos-xm
+      - *windows-api
+      - *macos-api
+      - *sign-windows
+      - *sign-macos
+      - *verify-macos
+      - *resolve-feed
+      - *guard-release
+      - name: Archive and verify both sites without switching the feeds
+        env:
+          XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
+          API_MAC_SHA256: ${{ steps.mac-verified.outputs.api_mac_sha256 }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: node scripts/release-archive.cjs
 
   # 发布成功后把这一批包同步到腾讯云 COS，教程页的国内下载按钮读的就是它。
   #
