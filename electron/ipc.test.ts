@@ -3518,7 +3518,8 @@ describe('registerIpcHandlers', () => {
     }
   })
 
-  it('says so when the folder of a project that was moved home does not open', async () => {
+  // macOS 的新项目一律直接建在主目录（resolveNewProjectParent），没有「改建到主目录」这一步，也就没有这句提示。
+  it.runIf(process.platform !== 'darwin')('says so when the folder of a project that was moved home does not open', async () => {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ipc-home-')))
     const documents = path.join(home, 'Documents')
     fs.mkdirSync(documents)
