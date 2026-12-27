@@ -25,7 +25,8 @@ describe('API Key remaining quota', () => {
     expect(html).toContain('自动创建')
     expect(html).toContain('已使用 $3.50')
     expect(html).toContain('剩余 $2.25')
-    expect(drawKey({ remainingAmount: 0.000002 })).toContain('剩余 $0.000002')
+    expect(drawKey({ remainingAmount: 0.000002 })).toContain('剩余不到 $0.01')
+    expect(drawKey({ remainingAmount: 3.482716 })).toContain('剩余 $3.48')
   })
 
   it('distinguishes zero, unavailable and explicitly unlimited quota', () => {

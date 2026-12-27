@@ -14,9 +14,8 @@ const daysByLifetime = { forever: null, 30: 30, 90: 90, 365: 365 } as const
 function describeRemaining(amount: number | null, unlimited: boolean): string {
   if (unlimited) return '不限额'
   if (amount === null || !Number.isFinite(amount)) return '剩余额度未读到'
-  // 很小的余额也要和已用完区分开。
-  const cents = amount.toFixed(2)
-  return `剩余 $${Number(cents) === amount ? cents : amount}`
+  // 很小的余额也要和已用完区分开；用过的几乎都带六位小数，跟「已使用」一样只写到分。
+  return amount > 0 && amount < 0.01 ? '剩余不到 $0.01' : `剩余 $${amount.toFixed(2)}`
 }
 
 export function toAccessSummary({ entryId, name, tail, usedAmount, remainingAmount, unlimited, status, expiresAt }: UiAccessEntry): AccessKeySummary {
