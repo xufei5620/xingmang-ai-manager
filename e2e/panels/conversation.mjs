@@ -104,18 +104,20 @@ export default function register({ check, open }) {
       await heldClock.dispose()
     }
     const setClock = (now) => page.evaluate((value) => { window.heldNow = value }, now)
+    // 等画面画完两次再看，刚按完就数，算了数的那一下也还没画出来。
+    const painted = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     const allow = page.getByRole('button', { name: '允许一次' })
     assert.equal(await page.evaluate(() => document.activeElement?.closest('.conversation-column') !== null && document.activeElement?.tagName !== 'BUTTON'), true, '焦点在卡片上，不在任何一个按钮上')
     // 批准突然出现时客户可能正在打字，头半秒按到什么都不算数，差一毫秒也不算。
     for (const now of [1000, 1499]) {
       await setClock(now)
       await allow.evaluate((button) => button.click())
-      // 等画面画完两次再看，刚点完就数，算了数的那一下也还没画出来。
-      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      await painted()
       assert.equal(await allow.count(), 1, `出现 ${now - 1000} 毫秒时点了不能算数`)
     }
     await setClock(1500)
     await page.keyboard.press('Enter')
+    await painted()
     assert.equal(await allow.count(), 1, '直接按回车不能等于同意')
     await allow.focus()
     await page.keyboard.press('Enter')
