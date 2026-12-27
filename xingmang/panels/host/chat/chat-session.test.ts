@@ -234,7 +234,7 @@ describe('words that were not sent', () => {
 
     async function openWithChoices(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {}) {
       const opened = await openWithDrafts(saved, {
-        listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', { skillSupport: { triggerSymbol: '$', supportsMultiSelect: true, maxSelectedSkills: 10 } })])),
+        listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 10 } })])),
         selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } as never),
         selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'f1', displayName: '网店', isDefaultWorkspace: false } } as never),
         ...chat,
