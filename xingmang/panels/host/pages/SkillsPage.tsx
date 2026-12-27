@@ -104,7 +104,7 @@ export async function connectServer(api: Pick<SkillsApi, 'connectServer'>, conne
   }
 }
 
-function SkillsHostPage({ domains, showToast, fillComposer }: HostPageProps<'skills'>) {
+function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatures }: HostPageProps<'skills'>) {
   const api = domains.skills
   const [overview, setOverview] = useState<SkillsOverview | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -137,6 +137,7 @@ function SkillsHostPage({ domains, showToast, fillComposer }: HostPageProps<'ski
       onImportFolder={canCustomize ? () => act(() => api.importSkill({ from: 'folder' })) : undefined}
       onImportArchive={canCustomize ? () => act(() => api.importSkill({ from: 'archive' })) : undefined}
       onConnectServer={canCustomize ? (connection) => connectServer(api, connection) : undefined}
+      onOpenAgents={openFeatures.has('agents') ? () => navigate('agents') : undefined}
     />
   )
 }
@@ -145,5 +146,6 @@ export const skillsPage = defineHostPage({
   id: 'skills',
   requires: ['skills'],
   entry: { label: '技能插件', icon: 'puzzle' },
+  worksSignedOut: true,
   Page: SkillsHostPage,
 })

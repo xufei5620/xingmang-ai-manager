@@ -36,6 +36,18 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
     return result.canceled ? null : result.filePaths[0] ?? null
   }
 
+  /** 要贴在主窗口上。单独开一个的话，在 Mac 上点一下主窗口它就沉到后面，看着像没弹出来，再点「添加附件」又被当成重复点击。 */
+  async function pickPictures(): Promise<string[]> {
+    const window = environment.mainWindow()
+    const options: Electron.OpenDialogOptions = {
+      title: '选择图片',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+    }
+    const result = await (window ? dialog.showOpenDialog(window, options) : dialog.showOpenDialog(options))
+    return result.canceled ? [] : result.filePaths
+  }
+
   async function reveal(target: string, kind: 'folder' | 'file'): Promise<void> {
     // Mac 上带后缀的文件夹可能是个应用，打开它就是运行它。
     if (kind === 'file' || (environment.platform === 'darwin' && path.extname(target) !== '')) shell.showItemInFolder(target)
@@ -94,12 +106,15 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
       ...service,
       listFolders: () => answer('list-folders', () => folders.list()),
       chooseFolder: () => answer('choose-folder', () => folders.choose()),
-      chooseImages: ({ attached }) => answer('choose-images', async () => {
+      chooseImages: ({ attached, source }) => answer('choose-images', async () => {
         const lease = currentLease()
         if (!lease) throw new GroupChatError('UNAUTHENTICATED')
         const remaining = groupChatLimits.images - attached
         if (remaining <= 0) throw new GroupChatError('INVALID_INPUT', `最多附加 ${groupChatLimits.images} 张图片`)
-        const images = await chatAttachments.pick(lease.userId, remaining).catch((error: unknown) => {
+        const images = await (source === 'paste'
+          ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images)
+          : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images)
+        ).catch((error: unknown) => {
           throw new GroupChatError('INVALID_INPUT', error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '图片无法读取，请重新选择')
         })
         return Promise.all(images.map(async ({ assetId, mimeType }, index) => {

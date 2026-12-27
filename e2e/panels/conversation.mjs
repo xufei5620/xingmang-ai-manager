@@ -93,15 +93,31 @@ export default function register({ check, open }) {
   })
 
   check('an approval takes the keyboard, ignores a key pressed too early, and gives the focus back', async (page) => {
-    await openConversation('对话状态12_批准运行命令')
+    // 半秒从卡片出现算起。机器慢时光是打开画面就过了半秒，所以钟由用例拨：先停住，出现以后再往前拨。
+    const heldClock = await page.addInitScript(() => {
+      window.heldNow = 1000
+      performance.now = () => window.heldNow
+    })
+    try {
+      await openConversation('对话状态12_批准运行命令')
+    } finally {
+      await heldClock.dispose()
+    }
+    const setClock = (now) => page.evaluate((value) => { window.heldNow = value }, now)
+    // 等画面画完两次再看，刚按完就数，算了数的那一下也还没画出来。
+    const painted = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     const allow = page.getByRole('button', { name: '允许一次' })
-    // 批准突然出现时客户可能正在打字，头半秒按到什么都不算数。
-    await allow.evaluate((button) => button.click())
-    const early = await allow.count()
     assert.equal(await page.evaluate(() => document.activeElement?.closest('.conversation-column') !== null && document.activeElement?.tagName !== 'BUTTON'), true, '焦点在卡片上，不在任何一个按钮上')
-    assert.equal(early, 1)
-    await page.waitForTimeout(600)
+    // 批准突然出现时客户可能正在打字，头半秒按到什么都不算数，差一毫秒也不算。
+    for (const now of [1000, 1499]) {
+      await setClock(now)
+      await allow.evaluate((button) => button.click())
+      await painted()
+      assert.equal(await allow.count(), 1, `出现 ${now - 1000} 毫秒时点了不能算数`)
+    }
+    await setClock(1500)
     await page.keyboard.press('Enter')
+    await painted()
     assert.equal(await allow.count(), 1, '直接按回车不能等于同意')
     await allow.focus()
     await page.keyboard.press('Enter')

@@ -82,6 +82,20 @@ describe('prepareImageReference', () => {
 })
 
 describe('chat attachment service', () => {
+  it('counts against the limit of the page that asks, and against the chat page when none is given', async () => {
+    const pickFiles = vi.fn(async () => ['/a.png'])
+    const readClipboardImage = vi.fn(async () => png(10, 10))
+    const service = createChatAttachmentService({ store: store(), codec: codec(10), pickFiles, readClipboardImage, readClipboardFiles: async () => [] })
+    await expect(service.pick(7, 5)).rejects.toThrow('最多附带 4 张图片')
+    await expect(service.paste(7, 5)).rejects.toThrow('最多附带 4 张图片')
+    await expect(service.pick(7, 9, pickFiles, 8)).rejects.toThrow('最多附带 8 张图片')
+    await expect(service.paste(7, 9, 8)).rejects.toThrow('最多附带 8 张图片')
+    expect(pickFiles).not.toHaveBeenCalled()
+    expect(readClipboardImage).not.toHaveBeenCalled()
+    await expect(service.pick(7, 8, pickFiles, 8)).resolves.toHaveLength(1)
+    await expect(service.paste(7, 8, 8)).resolves.toHaveLength(1)
+  })
+
   it('stores every picked image after all of them were checked', async () => {
     const files = store()
     const service = createChatAttachmentService({ store: files, codec: codec(10), pickFiles: async () => ['/a.png', '/b.png'], readClipboardImage: async () => null, readClipboardFiles: async () => [] })

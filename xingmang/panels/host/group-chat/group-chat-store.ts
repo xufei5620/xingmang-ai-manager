@@ -18,6 +18,9 @@ import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
 import { createObservable, type Observable } from '../observable'
 
+/** 契约里的 `GROUP_CHAT_LIMITS.imageBytes`。这一层只能从契约引入类型，两个数由用例核对。 */
+export const maximumImageBytes = 6 * 1024 ** 2
+
 export type GroupChatDomain = UiDomainApi<GroupChatDomainService>
 type GroupChatOutcome<TData> = UiResult<TData, GroupChatErrorCode | UiDomainBaseErrorCode>
 type Destination = Exclude<GroupChatFolderInput, { kind: 'none' }>
@@ -68,7 +71,7 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   openGroup(groupId: string): void
   changeDraft(change: Partial<GroupChatDraft>): void
   browseFolder(): Promise<void>
-  addImages(groupId: string | null): Promise<void>
+  addImages(groupId: string | null, source?: 'paste'): Promise<void>
   start(): Promise<void>
   cancelStart(groupId: string): Promise<void>
   changeFollowUp(groupId: string, change: Partial<GroupChatFollowUpDraft>): void
@@ -329,12 +332,28 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (folderId) changeDraft({ folder: { kind: 'project', folderId } })
     }),
 
-    addImages: (groupId) => once('choose-images', async () => {
+    addImages: (groupId, source) => once('choose-images', async () => {
       const attachments = () => (groupId === null ? store.getState().draft?.attachments : store.getState().followUps[groupId]?.attachments) ?? []
-      const result = await ask(() => domain.chooseImages({ attached: attachments().length }), '图片添加失败，请重试')
-      if (!result || result.data.length === 0) return
-      for (const image of result.data) keeper.images.set(image.attachmentId, image)
-      const added = result.data.map(({ attachmentId, name }): ComposerAttachment => ({ id: attachmentId, name, icon: 'image', image: true }))
+      const result = await ask(() => domain.chooseImages({ attached: attachments().length, ...(source ? { source } : {}) }), '图片添加失败，请重试')
+      if (!result) return
+      if (result.data.length === 0) {
+        if (source === 'paste') notify({ text: '仅支持粘贴 PNG、JPG 和 WebP 图片' })
+        return
+      }
+      // 同一张图的编号一样。再加一遍会占两个名额、发两次，移除时又一起没了。
+      const known = new Set(attachments().map(({ id }) => id))
+      const images = result.data.filter(({ attachmentId }) => !known.has(attachmentId))
+      if (images.length === 0) {
+        notify({ text: '该图片已添加' })
+        return
+      }
+      const total = [...attachments().map(({ id }) => keeper.images.get(id)), ...images].reduce((sum, image) => sum + (image?.sizeBytes ?? 0), 0)
+      if (total > maximumImageBytes) {
+        notify({ text: `图片合计不能超过 ${maximumImageBytes / 1024 ** 2} MB，请减少图片` })
+        return
+      }
+      for (const image of images) keeper.images.set(image.attachmentId, image)
+      const added = images.map(({ attachmentId, name }): ComposerAttachment => ({ id: attachmentId, name, icon: 'image', image: true }))
       const next = { attachments: [...attachments(), ...added] }
       if (groupId === null) changeDraft(next)
       else changeFollowUp(groupId, next)

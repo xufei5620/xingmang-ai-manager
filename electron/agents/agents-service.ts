@@ -17,17 +17,19 @@ import { isKeyGroupRejectionMessage, modelProbeFailurePrefix, relayQuotaFailureI
 import type { RunningToolsReport } from '../running-tools'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
+import type { ToolInstallBoard, ToolInstallRun } from '../tool-install-board'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
-import type {
-  AgentsAccepted,
-  AgentsDomainEvent,
-  AgentsDomainService,
-  AgentsErrorCode,
-  AgentSourceId,
-  AgentsSnapshot,
-  AgentToolFailure,
-  AgentToolId,
-  AgentToolProgress,
+import {
+  AGENT_TOOL_IDS,
+  type AgentsAccepted,
+  type AgentsDomainEvent,
+  type AgentsDomainService,
+  type AgentsErrorCode,
+  type AgentSourceId,
+  type AgentsSnapshot,
+  type AgentToolFailure,
+  type AgentToolId,
+  type AgentToolProgress,
 } from '../ui-bridge/core/agents-contract'
 import { connectExternalClient, connectsAutomatically, type ExternalConnectCredential } from './external-connect'
 import type { HostOperations } from './host-operations'
@@ -42,6 +44,7 @@ import {
   installDirectory,
   mayUseAnotherAccount,
   replacesNativeInstall,
+  type AgentOperations,
   type AgentToolFacts,
 } from './tool-facts'
 
@@ -56,6 +59,8 @@ export interface AgentsServiceDependencies {
     readonly harness: Pick<HarnessRuntimeService, 'inspect' | 'install'>
     readonly toolSetup?: Pick<AccountToolSetup, 'whenReady' | 'retry' | 'confirmReplacement' | 'states'>
   }
+  /** 跟首页合用的那份安装进度。不给就只认这一页自己装的。 */
+  readonly installs?: ToolInstallBoard
   /** 点的那一刻是哪个账号；没登录、正在换时是 null。 */
   captureAccount(): { readonly lease: UiAccountLease; isCurrent(): boolean } | null
   beginAccountWork(): QueuedAccountWork & { release(): void }
@@ -140,6 +145,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const listeners = new Set<(event: AgentsDomainEvent) => void>()
   const tasks = new Map<AgentToolId, AgentToolProgress | AgentToolFailure>()
   const aborts = new Map<AgentToolId, AbortController>()
+  const sharedRuns = new Map<AgentToolId, ToolInstallRun>()
+  const installingAtHome = new Set<AgentToolId>()
   const opening = new Set<AgentToolId>()
   const changing = new Set<string>()
   let elevatedInstallAccepted = false
@@ -157,10 +164,23 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   let lastPublished = ''
   let disposed = false
 
+  /** 首页正在装的这一页也照样显示，两边说的是同一次安装。 */
+  function operations(): AgentOperations {
+    const shown = new Map(tasks)
+    for (const id of AGENT_TOOL_IDS) {
+      const entry = deps.installs?.current(id)
+      if (entry?.page !== 'home') continue
+      const { kind, step, percent, cancellable } = entry
+      shown.set(id, { kind, task: 'install', step, percent, cancellable })
+    }
+    return shown
+  }
+
   function snapshot(): AgentsSnapshot {
     // 历史账号的安装包里不提星芒账号，两种账号互相不提。
     const accountLabel = deps.captureAccount()?.lease.siteId === 'xm' ? '星芒账号' : '当前账号'
-    return buildAgentsSnapshot(facts, { operations: tasks, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
+    const interrupted = new Set(AGENT_TOOL_IDS.filter((id) => deps.installs?.interrupted(id)))
+    return buildAgentsSnapshot(facts, { operations: operations(), interrupted, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
   }
 
   function emit(build: (sessionRevision: number) => AgentsDomainEvent): void {
@@ -214,6 +234,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       // 配置、来源跟着账号走，看的时候换了人就不要了。装没装跟账号没关系。
       if (disposed || (accountParts.includes(part) && !account?.isCurrent())) return
       facts = { ...facts, ...loaded, officialProviders: deps.system.officialProviders() }
+      for (const id of AGENT_TOOL_IDS) {
+        if (detectedStatus(id, facts).kind !== 'installed') continue
+        deps.installs?.forget(id)
+        // 这一页以前没装成、后来在首页装好了：那句失败已经不对，「重试」还会再装一遍。重新安装没做完的不算，原来那份本来就在。
+        if (installingAtHome.has(id) && tasks.get(id)?.kind === 'failed') tasks.delete(id)
+      }
       publishChange()
     }))
     if (parts.includes('externals')) void connectExternals()
@@ -243,13 +269,16 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   function isBusy(id: AgentToolId): boolean {
     const task = tasks.get(id)
-    return task !== undefined && task.kind !== 'failed'
+    return (task !== undefined && task.kind !== 'failed') || deps.installs?.current(id)?.page === 'home'
   }
 
   function updateTask(id: AgentToolId, change: Partial<AgentToolProgress>): void {
     const task = tasks.get(id)
     if (!task || task.kind === 'failed') return
-    tasks.set(id, { ...task, ...change })
+    const next = { ...task, ...change }
+    tasks.set(id, next)
+    const { kind, step, percent, cancellable } = next
+    sharedRuns.get(id)?.report({ kind, step, percent, cancellable })
     publishChange()
   }
 
@@ -268,6 +297,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const cancellable = task !== 'uninstall' && target.kind !== 'antigravity'
     tasks.set(id, { kind: 'waiting', task, step: 'runtime', percent: null, cancellable })
     aborts.set(id, new AbortController())
+    // 更新、重新安装时原来那份还能用，退出软件也不算「没装完」。
+    if (deps.installs && task === 'install' && detectedStatus(id, facts).kind !== 'installed') {
+      const run = deps.installs.start(id, 'agents', () => { void cancelOwnInstall(id) })
+      run.report({ cancellable })
+      sharedRuns.set(id, run)
+    }
     publishChange()
     void (async () => {
       try {
@@ -282,6 +317,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         deps.runtimeLog.log('info', 'maintenance', 'agents.task.stopped', '智能体页的这次操作没有做完', { tool: id, task })
       } finally {
         aborts.delete(id)
+        sharedRuns.get(id)?.finish()
+        sharedRuns.delete(id)
       }
       await refresh(partsFor(id))
       publishChange()
@@ -299,14 +336,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         isCurrent: () => work.isCurrent(),
       }, target, {
         waiting: () => updateTask(id, { kind: 'waiting' }),
-        started: () => updateTask(id, { kind: 'running', step: 'download', percent: null }),
+        started: () => updateTask(id, { kind: 'running', step: 'runtime', percent: null }),
       })
     } finally {
       work.release()
     }
   }
 
-  async function runInstaller(id: AgentToolId, task: 'install' | 'update'): Promise<void> {
+  /** 装好了、还有一件没做完的事要说，就把那句话交回去。 */
+  async function runInstaller(id: AgentToolId, task: 'install' | 'update'): Promise<string | undefined> {
     const { target } = agentTools[id]
     const progress = progressTarget(id)
     // Mac 上换掉装着的那一份要说明是更新；Windows 上装和更新是同一件事。
@@ -331,8 +369,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return
       case 'antigravity': {
         const result = await deps.operations.run('antigravity:install', [target.target], progress) as AntigravityInstallResult
-        if (result.configureError) notify(id, 'problem', `${spaced(id)}已安装，打开时会再次配置账号。`)
-        return
+        return result.configureError ? `${spaced(id)}已安装，开始使用时会再次配置账号。` : undefined
       }
       case 'deepseek':
         await installHarness(id, progress)
@@ -341,7 +378,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   function startInstall(id: AgentToolId, task: 'install' | 'update'): void {
     begin(id, task, async () => {
-      await runInstaller(id, task)
+      const unfinished = await runInstaller(id, task)
+      if (unfinished) {
+        notify(id, 'problem', unfinished)
+        return
+      }
       const provider = configProvider(id)
       if (provider && deps.system.toolSetup) {
         updateTask(id, { kind: 'running', step: 'configure', percent: null, cancellable: false })
@@ -353,7 +394,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       const { target } = agentTools[id]
       if (target.kind === 'external') connectAfterLogin.add(target.tool)
-      notify(id, 'success', `${spaced(id)}${task === 'update' ? '已更新' : '已安装'}`)
+      // 外部桌面应用这时候账号还没接好，不说已经能对话。
+      notify(id, 'success', `${spaced(id)}${task === 'update' ? '已更新' : `已装好，可以开始${target.kind === 'external' ? '使用' : '对话'}`}`)
     })
   }
 
@@ -583,7 +625,34 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  const unsubscribeTools = deps.system.subscribeToolsChanged?.(() => { void refresh(['system', 'config']) })
+  async function cancelOwnInstall(toolId: AgentToolId): Promise<UiResult<AgentsAccepted, AgentsErrorCode>> {
+    const task = tasks.get(toolId)
+    if (!task || task.kind === 'failed') return accepted
+    const { target } = agentTools[toolId]
+    if (!task.cancellable) return refused('NOT_CANCELLABLE', '安装即将完成，无法取消。')
+    if (target.kind === 'deepseek') {
+      aborts.get(toolId)?.abort()
+      return accepted
+    }
+    const outcome = await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
+      : target.kind === 'external' ? deps.operations.run('external-clients:cancel-install', [target.tool], silent)
+        : deps.operations.run('desktop:cancel-install-codex', [], silent)) as InstallCancellationOutcome
+    return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
+  }
+
+  const unsubscribeInstalls = deps.installs?.subscribe((id) => {
+    if (deps.installs?.current(id)?.page === 'home') installingAtHome.add(id)
+    else if (installingAtHome.has(id)) {
+      // 首页那次有结果了，先看清楚装没装上再换掉，免得装好的又闪一下「安装」。
+      void refresh(partsFor(id)).then(() => {
+        if (deps.installs?.current(id)?.page !== 'home') installingAtHome.delete(id)
+        publishChange()
+      })
+      return
+    }
+    publishChange()
+  })
+  const unsubscribeTools = deps.system.subscribeToolsChanged?.(() => { void refresh(['system', 'harness', 'config']) })
 
   return {
     async getSnapshot() {
@@ -630,18 +699,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return accepted
     },
     async cancelInstall({ toolId }) {
-      const task = tasks.get(toolId)
-      if (!task || task.kind === 'failed') return accepted
-      const { target } = agentTools[toolId]
-      if (!task.cancellable) return refused('NOT_CANCELLABLE', '安装即将完成，无法取消。')
-      if (target.kind === 'deepseek') {
-        aborts.get(toolId)?.abort()
-        return accepted
-      }
-      const outcome = await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
-        : target.kind === 'external' ? deps.operations.run('external-clients:cancel-install', [target.tool], silent)
-          : deps.operations.run('desktop:cancel-install-codex', [], silent)) as InstallCancellationOutcome
-      return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
+      if (deps.installs?.current(toolId)?.page !== 'home') return cancelOwnInstall(toolId)
+      return deps.installs.cancel(toolId) ? accepted : refused('NOT_CANCELLABLE', '安装即将完成，无法取消。')
     },
     async update({ toolId }) {
       if (isBusy(toolId)) return accepted
@@ -767,6 +826,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     dispose() {
       disposed = true
       unsubscribeTools?.()
+      unsubscribeInstalls?.()
       for (const controller of aborts.values()) controller.abort()
       listeners.clear()
     },

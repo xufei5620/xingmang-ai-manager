@@ -104,8 +104,25 @@ describe('agents service', () => {
     expect(fixture.notices()).toEqual([])
     key.resolve({ status: 'ready' })
     await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'installed' }))
-    expect(fixture.notices()).toEqual(['Codex 已安装'])
+    expect(fixture.notices()).toEqual(['Codex 已装好，可以开始对话'])
     expect(fixture.service.activeCount()).toBe(0)
+  })
+
+  it('notices DeepSeek being installed from the home page', async () => {
+    let changed = () => {}
+    let ready = false
+    const inspect = vi.fn(async () => ({ installedVersion: ready ? '0.3.0' : null, nodeVersion: 'v24.22.3', ready }))
+    const fixture = createFixture({}, undefined, {
+      system: {
+        scan: async () => ({ clis: {}, desktopApps: {} }) as never, officialProviders: () => [], harness: { inspect, install: vi.fn() },
+        subscribeToolsChanged: (listener) => { changed = listener; return () => undefined },
+      },
+    })
+    await fixture.service.getSnapshot()
+    await vi.waitFor(async () => expect(await fixture.statusOf('deepseek')).toEqual({ kind: 'not-installed' }))
+    ready = true
+    changed()
+    await vi.waitFor(async () => expect(await fixture.statusOf('deepseek')).toMatchObject({ kind: 'installed' }))
   })
 
   it('installs only what is missing, and never starts the same tool twice', async () => {
@@ -130,7 +147,7 @@ describe('agents service', () => {
     fails = false
     expect(await fixture.service.install({ toolIds: ['claude'] })).toMatchObject({ ok: true })
     await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' }))
-    expect(fixture.notices()).toEqual(['Claude Code 已安装'])
+    expect(fixture.notices()).toEqual(['Claude Code 已装好，可以开始对话'])
   })
 
   it('keeps the reason on the card when an install fails, and drops it after a cancel', async () => {
@@ -383,6 +400,13 @@ describe('agents service', () => {
     models.resolve(['claude-a'])
     expect(await saving).toMatchObject({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED' } })
     expect(fixture.run.mock.calls.some(([channel]) => channel === 'config:save')).toBe(false)
+  })
+
+  it('names the button that sets the account up again when Antigravity was installed without it', async () => {
+    const fixture = createFixture({ 'antigravity:install': () => ({ configureError: '写入失败' }) })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['antigravity'] })
+    await vi.waitFor(() => expect(JSON.stringify(fixture.events)).toContain('Antigravity 已安装，开始使用时会再次配置账号。'))
   })
 
   it('takes a customer key only for tools whose config it writes', async () => {

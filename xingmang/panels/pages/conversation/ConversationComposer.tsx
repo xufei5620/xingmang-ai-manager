@@ -5,6 +5,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { pasteFiles, type ComposerProps } from '../home/Composer'
+import { MissingNotice } from '../home/MissingNotice'
 import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, VoiceMenu } from '../home/ComposerMenus'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip } from '../home/composer-state'
 import type { ComposerProvider, ComposerSelection } from '../home/types'
@@ -126,6 +127,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
             <span key={chip.key}>
               <Icon name={chip.icon} size={15} />
               <span className="xm-nowrap">{chip.label}</span>
+              {chip.problem !== undefined && <em>{chip.problem}</em>}
               <button type="button" title="移除" aria-label={`移除 ${chip.label}`} onClick={() => removeChip(chip)}><Icon name="x" size={13} /></button>
             </span>
           ))}
@@ -133,6 +135,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
         </div>
       )}
       <textarea ref={props.textareaRef} rows={1} value={props.text} placeholder={prompt} aria-label={prompt} onChange={(event) => props.onTextChange(event.target.value)} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, props.onPasteFiles)} />
+      <MissingNotice missing={props.missing} />
       {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
       <div className="conversation-composer-toolbar">
         {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}
@@ -179,6 +182,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
                 folderId={props.folderId}
                 skills={props.skills}
                 chosenSkillIds={props.chosenSkillIds}
+                skillMenu={props.skillMenu}
                 desktopControl={props.desktopControl}
                 planMode={provider.planModeLabel === undefined ? undefined : { label: provider.planModeLabel, enabled: Boolean(selection.planMode), onChange: (planMode) => props.onSelectionChange({ planMode }) }}
                 onUpload={onUpload && (() => act(onUpload))}

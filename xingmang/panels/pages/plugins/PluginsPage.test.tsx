@@ -43,6 +43,28 @@ describe('plugins page', () => {
     expect(markup).toContain('aria-label="使用 表格处理"')
   })
 
+  it('says what to do next when nothing has been added', () => {
+    const recommended = { ...samplePlugins[0], installs: [] }
+    const markup = draw({ state: ready([recommended]), initialTab: 'mine', onImportFolder: doNothing, onOpenAgents: doNothing })
+    expect(markup).toContain('暂无插件')
+    expect(markup).toContain('aria-label="去添加插件"')
+    // 没有推荐的技能，没有那一页可以去。
+    expect(markup).not.toContain('aria-label="去添加技能"')
+    expect(markup).toContain('暂无技能，可点右上角“自定义”添加')
+    expect(draw({ state: ready([]), onImportFolder: doNothing })).toContain('暂无插件，可点右上角“自定义”添加')
+  })
+
+  it('sends someone without any tool to where tools are installed', () => {
+    const markup = draw({ state: ready([]), onOpenAgents: doNothing })
+    expect(markup).toContain('安装 Codex 等工具后可添加')
+    expect(markup).toContain('去安装')
+  })
+
+  it('keeps the whole description within reach of a card that cuts it short', () => {
+    const summary = '把周报里的数字做成表格，并写出每一项跟上周相比的变化。'.repeat(4)
+    expect(draw({ state: ready([{ ...sampleSkills[0], summary }]) })).toContain(`title="${summary}"`)
+  })
+
   it('does not draw a switch for something that comes with the tool', () => {
     const builtin = { ...sampleSkills[0], listed: false, installs: [{ id: 'x', toolName: 'Codex', enabled: true, canToggle: false, canRemove: false }] }
     const markup = draw({ state: ready([builtin]) })

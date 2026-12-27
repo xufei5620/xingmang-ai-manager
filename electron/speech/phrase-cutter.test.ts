@@ -69,6 +69,44 @@ describe('speech phrase cutter', () => {
     expect(target.flush()).toBeNull()
   })
 
+  it('keeps a single short word however long nobody says anything after it, without the silence', () => {
+    for (const wait of [1, 19, 25, 65]) {
+      const target = cutter()
+      push(target, 2, 0.05, 0.001)
+      push(target, 0.16, 0.9, 0.3)
+      expect(push(target, wait, 0.05, 0.001)).toEqual([])
+      const rest = target.flush()
+      expect(rest?.filter((sample) => sample > 0.2)).toHaveLength(5 * frameSamples)
+      if (wait > 20) expect(seconds(rest!)).toBeLessThan(1.5)
+      expect(target.flush()).toBeNull()
+    }
+  })
+
+  it('puts a short word that was waiting in front of what is said next', () => {
+    const target = cutter()
+    push(target, 0.16, 0.9, 0.3)
+    push(target, 25, 0.05, 0.001)
+    push(target, 0.16, 0.9, 0.5)
+    // 两个字合起来就够一句了，不用再等停下来。
+    const [phrase] = push(target, 1, 0.05, 0.001)
+    expect(seconds(phrase)).toBeLessThan(3)
+    const words = [...phrase].filter((sample) => sample > 0.2)
+    expect(words).toHaveLength(10 * frameSamples)
+    expect(words[0]).toBeCloseTo(0.3)
+    expect(words.at(-1)).toBeCloseTo(0.5)
+    expect(target.flush()).toBeNull()
+  })
+
+  it('keeps a short word when the phrase is split just after somebody goes on speaking', () => {
+    const target = cutter()
+    push(target, 0.16, 0.9, 0.3)
+    push(target, 18.5, 0.05, 0.001)
+    push(target, 3, 0.9, 0.5)
+    const [phrase] = push(target, 0.8, 0.05, 0.001)
+    expect(phrase.filter((sample) => sample > 0.2)).toHaveLength((5 + Math.ceil(3 / frameSeconds)) * frameSamples)
+    expect(seconds(phrase)).toBeLessThan(9)
+  })
+
   it('keeps the first word when it begins just as the silence after a click is dropped', () => {
     const target = cutter()
     push(target, 0.1, 0.9, 0.9)

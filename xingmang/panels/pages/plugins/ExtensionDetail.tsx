@@ -13,6 +13,8 @@ interface ExtensionDetailProps {
   onRemove(installIds: ReadonlyArray<string>): void
   /** 点示例会带到首页输入框。没接通时示例只是给客户看的字。 */
   onUseExample?(text: string): void
+  /** 去装工具的那一页。没开放时不给按钮。 */
+  onOpenAgents?(): void
   onClose(): void
 }
 
@@ -30,7 +32,7 @@ function RemoveDialog({ item, installIds, onRemove, onClose }: { item: Extension
   )
 }
 
-export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample, onClose }: ExtensionDetailProps) {
+export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample, onOpenAgents, onClose }: ExtensionDetailProps) {
   const [removing, setRemoving] = useState<ReadonlyArray<string> | null>(null)
   const close = useRef<HTMLButtonElement>(null)
   // 点过的“添加”“移除”会从弹窗里消失，光标跟着没了，Esc 就关不掉弹窗。这时把它放回关闭按钮上。
@@ -85,7 +87,7 @@ export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample,
         {added && <span className="plugins-added"><Icon name="circle-check" size={18} />已添加</span>}
         <span className="xm-spacer" />
         {added && removable.length > 0 && <Button className="plugins-remove-button" disabled={item.busy} onClick={() => setRemoving(removable)}>{removable.length > 1 ? '全部移除' : '移除'}</Button>}
-        {!added && !canAdd && <span className="plugins-unavailable">请先在“AI 智能体”中安装能使用它的工具</span>}
+        {!added && !canAdd && <><span className="plugins-unavailable">请先安装能使用它的工具</span>{onOpenAgents && <Button variant="primary" className="plugins-add-button" onClick={onOpenAgents}>去安装</Button>}</>}
         {canAdd && <Button variant="primary" className="plugins-add-button" disabled={item.busy} onClick={() => { close.current?.focus({ preventScroll: true }); onAdd() }}>{addLabel(item)}</Button>}
       </footer>
       {removing && <RemoveDialog item={item} installIds={removing} onClose={() => setRemoving(null)} onRemove={() => { setRemoving(null); onRemove(removing) }} />}

@@ -110,6 +110,7 @@ async function locate<TResult>(root: string, relativePath: string, work: () => P
     if (isLockedError(error)) {
       throw new GroupChatError('FILE_IN_USE', `“${relativePath}”正被其他软件占用，或没有读写权限，请处理后重试`)
     }
+    if ((error as NodeJS.ErrnoException).code === 'ENAMETOOLONG') throw new GroupChatError('STORAGE_FAILED', `“${relativePath}”的名称或所在位置过长，无法采用此版本`)
     const stats = fs.lstatSync(resolveInside(root, relativePath), { throwIfNoEntry: false })
     if (stats?.isDirectory()) throw new GroupChatError('STORAGE_FAILED', `项目中已有名为“${relativePath}”的文件夹，无法采用此版本`)
     throw new GroupChatError('STORAGE_FAILED', `项目中“${relativePath}”的位置是链接或无法读取，无法采用此版本`)
@@ -137,15 +138,20 @@ function isPresent(filePath: string): boolean {
     return true
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    return code !== 'ENOENT' && code !== 'ENOTDIR'
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    // 看不出有没有的不能当成有，不然找空名字时会一直找下去。
+    throw error
   }
 }
 
+const mostCopies = 1000
+
 function findCopyPath(root: string, relativePath: string, displayName: string, taken: ReadonlySet<string>): string {
-  for (let index = 1; ; index += 1) {
+  for (let index = 1; index <= mostCopies; index += 1) {
     const candidate = buildCopyPath(relativePath, displayName, index)
     if (!taken.has(foldName(candidate)) && !isPresent(resolveInside(root, candidate))) return candidate
   }
+  throw new GroupChatError('STORAGE_FAILED', `“${relativePath}”的副本过多，请整理项目文件夹后重试`)
 }
 
 export async function planAdoption(input: {
@@ -177,7 +183,7 @@ export async function planAdoption(input: {
     if (verdict === 'write' && file) {
       writes.push({ path: name, file, before: target })
     } else if (verdict === 'conflict' && file) {
-      const copyName = findCopyPath(targetRoot, name, input.displayName, takenNames)
+      const copyName = await locate(targetRoot, name, async () => findCopyPath(targetRoot, name, input.displayName, takenNames))
       takenNames.add(foldName(copyName))
       conflicts.push({
         relativePath: name,

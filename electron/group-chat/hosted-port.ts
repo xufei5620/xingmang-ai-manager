@@ -1,5 +1,7 @@
 import type { HostedChatError, HostedChatEvent, HostedChatImage, HostedChatPort, HostedChatProviderId, HostedChatResult } from '../native-chat/internal/types'
+import { conversationTooLargeMessage } from '../native-chat/types'
 import type { ChatActivityKind, ChatInteractiveResponseInput, ChatMessageAttachmentInput, ChatProviderAvailability } from '../ui-bridge/core/chat-contract'
+import { assertImageBytes } from './inputs'
 import type { GroupChatConversationInput, GroupChatPort, GroupChatSendOutcome, GroupChatTurnEvent } from './port'
 import { GroupChatError, type GroupChatErrorCode, type GroupChatLease } from './types'
 
@@ -41,6 +43,12 @@ function isProviderId(value: string): value is HostedChatProviderId {
 function toError(error: HostedChatError, fallback: GroupChatErrorCode): GroupChatError {
   const code = lostAccount.has(error.code) ? error.code as GroupChatErrorCode : fallback
   return new GroupChatError(code, error.customerMessage)
+}
+
+/** 对话服务说的是“新建对话”。群聊里没有这一步，要换成新建群聊。 */
+function inGroup(error: HostedChatError): HostedChatError {
+  return error.customerMessage === conversationTooLargeMessage
+    ? { ...error, customerMessage: '群聊里的图片或内容太多，该 AI 已无法继续回答。请新建群聊继续。' } : error
 }
 
 function unwrap<TData>(result: HostedChatResult<TData>, fallback: GroupChatErrorCode): TData {
@@ -134,7 +142,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       case 'stopped':
         return end({ ...turn, type: 'stopped', hasProgress: event.hasProgress }, event.toolClosed)
       case 'failed':
-        return end({ ...turn, type: 'failed', hasProgress: event.hasProgress, failure: event.error }, event.toolClosed)
+        return end({ ...turn, type: 'failed', hasProgress: event.hasProgress, failure: inGroup(event.error) }, event.toolClosed)
     }
   }
 
@@ -144,6 +152,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       if (kind !== 'image') throw new GroupChatError('INVALID_INPUT', '暂时只能附加图片')
       images.push(await readImage(lease, attachmentId))
     }
+    assertImageBytes(images.map(({ bytes }) => bytes.byteLength))
     return images
   }
 
@@ -186,7 +195,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
         lease, conversationId, clientRequestId, text, permission: 'ask-every-write', ...(images.length > 0 ? { images } : {}),
       })
       if (result.outcome === 'accepted') return { status: 'accepted', turnId: result.turnId }
-      return result.outcome === 'not-sent' ? { status: 'rejected', failure: result.error } : { status: 'unknown' }
+      return result.outcome === 'not-sent' ? { status: 'rejected', failure: inGroup(result.error) } : { status: 'unknown' }
     },
 
     stop: (input) => halt('stop', input),

@@ -6,6 +6,7 @@ import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-
 import { createHostOperations } from '../../agents/host-operations'
 import { createExternalShellLauncher } from '../../system-shell'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
+import { closeToolInstalls, resolveToolInstalls } from '../tool-installs'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
 import { toolInstallWorkLabel, type UiDomainEnvironment, type UiDomainRuntime } from './types'
 
@@ -25,6 +26,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   const confirmElevatedInstall = resolveSharedElevatedInstallPrompt(systemService, {
     platform: environment.platform, windowsExecutionMode: systemService.windowsExecutionMode, ask,
   })
+  const installs = resolveToolInstalls(environment)
   const agents = createAgentsService({
     platform: environment.platform,
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
@@ -36,6 +38,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       harness: systemService.harnessRuntime,
       ...(setup ? { toolSetup: setup } : {}),
     },
+    installs,
     captureAccount: environment.captureAccount,
     beginAccountWork: () => environment.accountWork.queue(),
     windowTarget: () => environment.mainWindow()?.webContents ?? null,
@@ -91,7 +94,9 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     },
     online: () => setup?.networkRecovered(),
     activeWork: () => [{ label: toolInstallWorkLabel, count: agents.activeCount(), mayCost: false }],
+    prepareToQuit: () => closeToolInstalls(installs),
     dispose() {
+      installs.close()
       disposed = true
       app.removeListener('browser-window-focus', foreground)
       unsubscribeBilling()

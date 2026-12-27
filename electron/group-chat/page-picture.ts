@@ -2,13 +2,13 @@
 //
 // 网页是 AI 写的，当成不可信的外部网页对待（I15）。守的几条：
 // - 界面里从来不放这个网页，只放主进程截好的图。网页里的链接、按钮、弹窗都碰不到客户。
-// - 窗口不显示、不挂 preload、开沙箱，每次一个用完就丢的分区，读不到登录、密钥和别的网页存的东西。
+// - 窗口不显示、开沙箱，preload 只拿走接口、什么都不给网页，每次一个用完就丢的分区，读不到登录、密钥和别的网页存的东西。
 // - 网页只读得到这一版自己的文件，由下面的 resolvePageFile 按清单给，清单外的一律没有。
 // - 不联网：所有请求先过白名单，代理指向一个没人听的端口，绕过白名单的（比如 WebRTC）也连不出去。
 // - 不能跳走、不能开新窗口、不能下载、不能要权限；画完、超时、出错都立刻销毁窗口。
 import { BrowserWindow, session as electronSession, type BrowserWindowConstructorOptions, type Session } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { isolatedWindowArguments, removeRealtimeCalls } from '../isolated-window'
+import { isolatedWindowArguments, isolatedWindowPreload, removeRealtimeCalls } from '../isolated-window'
 import { isSafeRelativePath } from './file-rules'
 
 export type PageDevice = 'desktop' | 'phone'
@@ -152,7 +152,7 @@ function buildPageWindowOptions(target: Session, device: PageDevice): BrowserWin
       additionalArguments: [...isolatedWindowArguments],
       contextIsolation: true,
       nodeIntegration: false,
-      nodeIntegrationInSubFrames: false,
+      ...isolatedWindowPreload,
       nodeIntegrationInWorker: false,
       webSecurity: true,
       allowRunningInsecureContent: false,

@@ -3,6 +3,7 @@ import type {
   FirstRunCommitEditPendingSendInput,
   FirstRunDomainService,
 } from '../core/first-run-contract'
+import { isPlainSkillName } from '../../native-chat/skill-names'
 import {
   fail,
   optionalBoolean,
@@ -31,8 +32,10 @@ function parseText(value: unknown): string {
   return value
 }
 
-function parseIds(value: unknown, label: string): string[] {
-  return requireBoundedStringArray(value, label, maximumIds, (item) => requireIdentifier(item, label))
+/** 技能的编号就是它的名字，会有中文和空格，跟直接发送时一样查。 */
+function parseSkillId(value: unknown): string {
+  if (!isPlainSkillName(value)) fail('技能格式无效')
+  return value
 }
 
 function nullable<T>(value: unknown, parse: (value: unknown) => T): T | null {
@@ -43,8 +46,8 @@ function parseDraft(input: Record<string, unknown>): Omit<FirstRunCommitEditPend
   const { attachmentIds, skillIds, folderId, modelId, reasoningEffort, permissionMode, interactionMode, fastMode } = input
   return {
     text: parseText(input.text),
-    ...(attachmentIds !== undefined ? { attachmentIds: parseIds(attachmentIds, '附件') } : {}),
-    ...(skillIds !== undefined ? { skillIds: parseIds(skillIds, '技能') } : {}),
+    ...(attachmentIds !== undefined ? { attachmentIds: requireBoundedStringArray(attachmentIds, '附件', maximumIds, (item) => requireIdentifier(item, '附件')) } : {}),
+    ...(skillIds !== undefined ? { skillIds: requireBoundedStringArray(skillIds, '技能', maximumIds, parseSkillId) } : {}),
     ...(folderId !== undefined ? { folderId: nullable(folderId, (value) => requireIdentifier(value, '文件夹')) } : {}),
     ...(modelId !== undefined ? { modelId: nullable(modelId, requireModelId) } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort: nullable(reasoningEffort, (value) => requireSingleLineId(value, '思考强度', 64)) } : {}),

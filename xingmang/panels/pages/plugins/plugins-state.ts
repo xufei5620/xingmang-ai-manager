@@ -74,7 +74,7 @@ export function addLabel({ installs, addsTo, busy, needsFolder }: Pick<Extension
 
 /** 添加之前要客户先看一眼的是什么。回 null 才能直接添加，单个加和成套加都照这一条。 */
 export function reasonToLook({ addsTo, caution, needsFolder }: Pick<ExtensionItem, 'addsTo' | 'caution' | 'needsFolder'>): string | null {
-  if (addsTo.length === 0) return '请先在“AI 智能体”中安装能使用它的工具'
+  if (addsTo.length === 0) return '请先安装能使用它的工具'
   if (caution) return caution
   return needsFolder ? '添加时需要选择文件夹' : null
 }

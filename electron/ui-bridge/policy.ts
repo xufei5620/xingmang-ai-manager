@@ -67,6 +67,9 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
   'xingmang-ui:chat.selectAttachments': { log: 'quiet-success', account: 'scoped' },
   'xingmang-ui:chat.removeAttachment': { log: 'normal', account: 'scoped' },
   'xingmang-ui:chat.selectProjectFolder': { log: 'normal', account: 'scoped' },
+  'xingmang-ui:chat.openProjectFolder': { log: 'normal', account: 'scoped' },
+  'xingmang-ui:chat.listDrafts': { log: 'secret', account: 'scoped' },
+  'xingmang-ui:chat.saveDraft': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.listConversations': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.getConversation': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.getFileChangeDiff': { log: 'secret', account: 'scoped' },
@@ -93,6 +96,7 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
 
   'xingmang-ui:window.getState': { log: 'quiet-success', account: 'none' },
   'xingmang-ui:window.minimize': { log: 'quiet-success', account: 'none' },
+  'xingmang-ui:window.retrySignIn': { log: 'normal', account: 'none' },
   'xingmang-ui:window.restartApp': { log: 'normal', account: 'none' },
   'xingmang-ui:window.toggleMaximize': { log: 'quiet-success', account: 'none' },
   'xingmang-ui:window.close': { log: 'quiet-success', account: 'none' },

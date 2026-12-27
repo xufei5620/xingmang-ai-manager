@@ -8,7 +8,7 @@ import type {
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ResolvedNativeChatAttachment } from './attachments'
-import { checkFields, failure, reject, sameOwner, ServiceFault, validId, type ChatScope } from './service-scope'
+import { checkFields, failure, reject, sameOwner, validId, type ChatScope } from './service-scope'
 
 // The renderer only learns a number, a name and a size. Paths and contents
 // come from the system dialog or the clipboard and stay in this process. They
@@ -16,6 +16,8 @@ import { checkFields, failure, reject, sameOwner, ServiceFault, validId, type Ch
 
 export interface NativeChatAttachmentHost {
   readonly codec: ChatImageCodec
+  /** How large a file is and how it begins, however large it is. */
+  inspectFile(filePath: string, headBytes: number): Promise<{ readonly size: number; readonly head: Buffer }>
   readLocalFile(filePath: string, maximumBytes: number): Promise<Buffer>
   /** Opens the system dialog. Absolute paths, or an empty list if the customer changed their mind. */
   pickFiles(kinds: ChatAttachmentLimits['allowedKinds']): Promise<readonly string[]>
@@ -28,7 +30,7 @@ export interface NativeChatAttachmentHost {
 const megabyte = 1024 * 1024
 const maximumText = 256 * 1024
 // The whole conversation travels with every request, pictures included, and
-// the local gateway takes 16 MB.
+// the local gateway takes 32 MB (nativeChatRequestLimitBytes).
 const limits: ChatAttachmentLimits = Object.freeze({
   maxCount: 5, maxSingleFileBytes: CHAT_ATTACHMENT_LIMITS.sourceBytes, maxTotalBytes: 6 * megabyte,
   allowedKinds: Object.freeze(['image', 'text'] as const),
@@ -61,6 +63,32 @@ export function decodeAttachmentText(bytes: Buffer): string | null {
     } catch { /* Not in this encoding. */ }
   }
   return null
+}
+
+const pictureExtensions = new Set(['.png', '.jpg', '.jpeg', '.jfif', '.webp', '.gif', '.bmp', '.heic', '.heif', '.avif', '.tif', '.tiff'])
+/** Cameras name dozens of variants of this family at the beginning of the file, and new ones keep coming. */
+const highEfficiencyExtensions = new Set(['.heic', '.heif', '.avif'])
+const headBytes = 16
+
+/**
+ * What a file is, by how it begins: a picture that can be added, one of a kind
+ * that cannot, or something else. Customers rename files, so the name does not
+ * count, except for a variant of a known family that is not in the list.
+ */
+function inspectPictureHead(head: Buffer, extension: string): 'usable' | 'other-kind' | null {
+  const text = head.toString('latin1')
+  if (text.startsWith('\x89PNG\r\n\x1a\n') || text.startsWith('\xff\xd8\xff') || (text.startsWith('RIFF') && text.startsWith('WEBP', 8))) return 'usable'
+  if (/^GIF8[79]a/.test(text) || text.startsWith('II*\0') || text.startsWith('MM\0*') || /^BM[^]{4}\0{4}/.test(text)
+    || /^[^]{4}ftyp(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs])/.test(text)) return 'other-kind'
+  if (text.startsWith('ftyp', 4) && highEfficiencyExtensions.has(extension)) return 'other-kind'
+  return null
+}
+
+/** Some phones put a short film or more data after the picture. Everything up to its own last mark is the picture. */
+function withoutTrailer(bytes: Buffer): Buffer {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return bytes
+  const end = bytes.lastIndexOf(Buffer.from([0xff, 0xd9]))
+  return end < 0 ? bytes : bytes.subarray(0, end + 2)
 }
 
 function isImage(bytes: Buffer): boolean {
@@ -97,14 +125,23 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
   }
 
   async function read(filePath: string, name: string): Promise<ResolvedNativeChatAttachment> {
-    let bytes: Buffer
-    try {
-      bytes = await (host ?? reject('UNSUPPORTED')).readLocalFile(filePath, limits.maxSingleFileBytes)
-    } catch (error) {
-      if (error instanceof ServiceFault) throw error
-      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”无法读取，或超过 ${limits.maxSingleFileBytes / megabyte} MB。`)
+    const { inspectFile, readLocalFile, codec } = host ?? reject('UNSUPPORTED')
+    const unreadable = (): never => reject('UNSUPPORTED', `“${name}”无法读取，可能已被移走、正被其他程序使用，或没有权限。`)
+    const { size: fileSize, head } = await inspectFile(filePath, headBytes).catch(unreadable)
+    const extension = path.extname(filePath).toLowerCase()
+    const claimsPicture = pictureExtensions.has(extension)
+    if (fileSize === 0) reject('UNSUPPORTED', `“${name}”是空文件，没有内容。`)
+    const kind = inspectPictureHead(head, extension)
+    if (claimsPicture && kind === 'other-kind') reject('UNSUPPORTED', `暂不支持“${name}”这种图片，请转换为 PNG 或 JPG 后添加。`)
+    if (claimsPicture && !kind) reject('UNSUPPORTED', `“${name}”不是可用的图片，请更换文件。`)
+    if (fileSize > limits.maxSingleFileBytes) {
+      const advice = kind === 'usable' ? '，请更换较小的图片。' : '。请将文件放入项目文件夹，再让 AI 读取。'
+      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”超过 ${limits.maxSingleFileBytes / megabyte} MB${advice}`)
     }
-    if (isImage(bytes)) return readImage(bytes, host!.codec)
+    const bytes = await readLocalFile(filePath, limits.maxSingleFileBytes).catch(unreadable)
+    const picture = withoutTrailer(bytes)
+    if (isImage(picture)) return readImage(picture, codec)
+    if (claimsPicture) reject('UNSUPPORTED', `“${name}”不完整或已损坏，请重新保存或更换图片。`)
     const text = decodeAttachmentText(bytes)
     if (text === null) reject('UNSUPPORTED', `暂不支持添加“${name}”。请将文件放入项目文件夹，再让 AI 读取。`)
     if (!text.trim()) reject('UNSUPPORTED', `“${name}”没有内容。`)
@@ -185,9 +222,13 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
     /** What goes out with a message. The renderer's own idea of names and sizes is not used. */
     collect(lease: UiAccountLease, ids: readonly string[]): readonly Held[] {
       const items = ids.map(id => find(lease, id) ?? reject('ATTACHMENT_NOT_FOUND', '附件已失效，请重新添加。'))
-      if (items.length > limits.maxCount || size(items) > limits.maxTotalBytes) reject('ATTACHMENT_LIMIT_EXCEEDED')
+      if (items.length > limits.maxCount || size(items) > limits.maxTotalBytes) {
+        // Not ATTACHMENT_LIMIT_EXCEEDED: a refused message with that code offers a new conversation, which would not help.
+        reject('INVALID_INPUT', `每条消息最多添加 ${limits.maxCount} 个附件，合计不能超过 ${limits.maxTotalBytes / megabyte} MB。`)
+      }
       return items
     },
+    sizeOf: (lease: UiAccountLease, ids: readonly string[]) => size(ids.map(id => find(lease, id)).filter(item => item !== undefined)),
     forget(ids: readonly string[]): void {
       for (const id of ids) held.delete(id)
     },

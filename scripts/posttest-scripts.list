@@ -28,4 +28,5 @@ scripts/sync-codex-plugins-cos.test.cjs
 scripts/sync-grok-cos.test.cjs
 scripts/sync-manager-release-cos.test.cjs
 scripts/sync-published-manager-cos.test.cjs
+scripts/sync-speech-models-cos.test.cjs
 scripts/verify-chatgpt-cos-index.test.cjs

@@ -85,13 +85,15 @@
 .composer-attachments svg { color: var(--ink-2); }
 .composer-attachments button { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; }
 .composer-attachments button:hover { background: var(--fill-2); }
+.composer-attachments > span > .xm-nowrap { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.composer-attachments em { font-style: normal; color: var(--gold); white-space: nowrap; }
 .composer-input { display: flex; align-items: flex-start; padding: 0 8px; }
 .composer-input textarea { flex: 1; height: 78px; resize: none; font-size: 16px; line-height: 1.6; }
 .composer-toolbar { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .composer-add { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; flex: none; color: var(--ink-3); transition: .16s; }
 .composer-add:is(:hover, [aria-expanded='true']) { background: var(--fill-2); }
 .composer-notice { display: flex; align-items: center; gap: 7px; padding: 0 8px; margin: 0 0 10px; font-size: 13px; color: var(--ink-3); }
-.composer-notice.blocked { color: var(--gold); }
+.composer-notice:is(.blocked, .missing) { color: var(--gold); }
 .composer-permission { height: 36px; padding: 0 10px; border-radius: 11px; display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; white-space: nowrap; flex: none; color: var(--ink-2); transition: .14s; }
 .composer-permission:is(:hover, [aria-expanded='true']) { background: var(--fill); }
 .composer-permission.risky { color: var(--gold); background: var(--gold-fill); }
@@ -133,6 +135,12 @@
 .composer-permissions .xm-choice > span { min-width: 0; }
 .composer-permissions .xm-choice small { white-space: normal; }
 .composer-skills { max-height: 236px; overflow: hidden auto; }
+.composer-skills .xm-menu-row { height: auto; min-height: 40px; padding-block: 6px; text-align: left; }
+.composer-skills .xm-spacer { min-width: 0; }
+.composer-skills :is(b, small) { display: block; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.composer-skills b { font-weight: 500; }
+.composer-skills small { font-size: 13px; color: var(--ink-3); }
+.composer-skills-note { padding: 8px 11px 10px; font-size: 14px; color: var(--ink-2); }
 .composer-context > p { color: var(--ink-2); font-size: 14px; margin: 4px 0 14px; }
 .composer-voice-cancel { display: flex; justify-content: flex-end; margin: -3px -8px -4px 0; }
 .composer-menu-option { display: flex; align-items: center; justify-content: space-between; height: 44px; padding: 0 10px 0 12px; font-weight: 500; }

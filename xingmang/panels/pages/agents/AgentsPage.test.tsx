@@ -18,6 +18,7 @@ const base: AgentsPageProps = {
   onReinstall: doNothing,
   onUninstall: doNothing,
   onLaunch: doNothing,
+  onOpenInTerminal: doNothing,
   onRestart: doNothing,
   onRecheck: doNothing,
   onSourceChange: doNothing,
@@ -37,7 +38,7 @@ describe('AgentsPage', () => {
   it('offers open for installed tools and update only when there is one', () => {
     const html = renderToStaticMarkup(<AgentsPage {...base} />)
     expect(card(html, 'Codex')).toContain('更新')
-    expect(card(html, 'Claude Code')).toContain('打开')
+    expect(card(html, 'Claude Code')).toContain('开始使用')
     expect(card(html, 'Claude Code')).not.toContain('更新')
   })
 
@@ -56,10 +57,24 @@ describe('AgentsPage', () => {
     expect(card(committed, 'Grok')).not.toContain('aria-valuenow')
   })
 
+  it('says what a desktop app is doing even when there is no number for it', () => {
+    const running = { kind: 'running', percent: null, step: 'install' } as const
+    expect(card(renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, 'codex-desktop', { status: running })} />), 'Codex 桌面端')).toContain('正在安装</span>')
+    expect(card(renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, 'codex-desktop', { status: { ...running, step: 'download', percent: 37 } })} />), 'Codex 桌面端')).toContain('正在下载 37%')
+  })
+
+  it('names an install that was cut off by quitting, on both kinds of cards', () => {
+    for (const [id, name] of [['grok', 'Grok'], ['codex-desktop', 'Codex 桌面端']] as const) {
+      const html = card(renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, id, { status: { kind: 'not-installed', interrupted: true } })} />), name)
+      expect(html).toContain('上次没装完')
+      expect(html).toContain('继续安装</button>')
+    }
+  })
+
   it('still opens a tool whose update failed, and installs nothing when nothing is missing', () => {
     const failed = { kind: 'failed', installed: true, shortLabel: '下载失败', title: '更新未完成', detail: '原来的版本仍可使用', retryLabel: '重试' } as const
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(withStatus(agentTools, 'codex', { status: failed }), 'antigravity', { status: { kind: 'installed' } })} />)
-    expect(card(html, 'Codex')).toContain('打开')
+    expect(card(html, 'Codex')).toContain('开始使用')
     expect(card(html, 'Codex')).toContain('重试')
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*全部安装/)
   })

@@ -51,7 +51,7 @@ export function buildAgentRules(): unknown {
 
 const dialogs = [
   null, '是否保存对“出库单”的更改？', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？', '文件已存在，要替换它吗？', '有未保存的修改，要丢弃吗？', '是否取消这张订单？', '不要删除最后一行', 'Do you want to save changes?',
-  'Delete this item?', "Don't save?", '提交后不能修改', '处理完成',
+  'Delete this item?', "Don't save?", '提交后不能修改', '处理完成', '换个颜色', '要关闭这张单子吗？', 'Close it?',
 ]
 const retreatNames = ['取消', '关闭', '返回', '稍后', '否', '不', '不用了', '保存', '确定', '是', 'Cancel', 'Close', 'No', 'Save', 'OK', '×', '取 消', '否(N)', '保存(S)', '取消(&C)', '不保存(N)']
 const extraNames = [
@@ -117,19 +117,28 @@ const typed = [
 const existing: ReadonlyArray<readonly [string | null, boolean]> = [['', true], ['', false], [null, false], ['=A1', false], ['今天', false], ['茶杯,=', false], ['=SUM(', false], ['&A1', false]]
 
 function actions(): readonly RiskyAction[] {
-  const names = ['保存', '提交', '付款', '删除', '新增', '导出', '确定', '取消', '否', '', '这是一行很长的备注提交说明', '付款方式：月结，三十天', '待审核', '已删除', '部分付款']
+  const names = ['保存', '提交', '付款', '删除', '新增', '导出', '确定', '取消', '关闭', '返回', '否', '', '这是一行很长的备注提交说明', '付款方式：月结，三十天', '待审核', '已删除', '部分付款']
   const presses = agentControlRoles.flatMap((role) => names.map((name) => control({ role, name })))
   const inside = (['text', 'image', 'custom', 'container', 'edit', 'list-item', 'cell'] as const).flatMap((role) => ['提交', '删除', '新增', '取消', '保存', '待审核', ''].map((name) => control({ role, name })))
-  const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '否', ''].map((name) => control({ role, name })))
+  const outside = (['button', 'split-button', 'menu-item', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '取消订单', '刷新', '否', ''].map((name) => control({ role, name })))
   // 一段字里又套着别的：外面那段说的是办到哪一步，里面那个不认得，也要问。
   const written = ['待审核', '已删除', '已付款', '张三', '提交', ''].map((name) => control({ role: 'text', name }))
+  const none = { dialogText: null, dialogUnread: false, inDialog: false } as const
+  const [calm, deleting, paying] = ['换个颜色', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText) => ({ dialogText, dialogUnread: false, inDialog: true }))
+  const dialogs = [none, deleting, paying, calm, { ...calm, inDialog: false }, { ...calm, dialogUnread: true }, { ...deleting, dialogUnread: true }]
+  // 翻看用的，弹窗里问着话就不是翻看。
+  const turning = [none, calm, ...['打印下一张吗', '结转到下一年吗', '出库单\n审核人', '是否打印', 'Print the next one?', '要 不 要看', 'Do you want to print it'].flatMap((dialogText) => [true, false].map((inDialog) => ({ dialogText, dialogUnread: false, inDialog })))]
   return [
-    ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, dialogText }))),
-    ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, dialogText: null })),
-    ...inside.flatMap((shown) => outside.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: dialogText ? 1 : 2, control: shown, around, dialogText })))),
-    ...inside.flatMap((shown) => written.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around, dialogText })))),
-    ...(['move', 'edit', 'press', 'submit', 'delete'] as const).flatMap((effect) => [...presses.filter(({ name }) => name === '保存' || name === '付款' || name === ''), null]
-      .flatMap((focused) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'key', effect, focused, dialogText })))),
+    ...turning.flatMap((dialog) => ['下一张', '下一年', '下一页 >', '加载更多', 'Next page', '全屏', '查询'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'custom'] as const).flatMap((role): RiskyAction[] => [
+      { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog },
+    ]))),
+    ...[...presses, null].flatMap((shown) => dialogs.map((dialog): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, aroundUnread: false, ...dialog }))),
+    ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, aroundUnread: false, ...none })),
+    ...inside.flatMap((shown) => outside.flatMap((around) => [none, deleting, { ...calm, dialogUnread: true }].map((dialog): RiskyAction => ({ type: 'click', count: dialog.dialogText ? 1 : 2, control: shown, around, aroundUnread: false, ...dialog })))),
+    ...inside.flatMap((shown) => ['取消', '关闭'].flatMap((name) => (['button', 'custom', 'container'] as const).flatMap((role) => [none, calm, { ...calm, inDialog: false }].map((dialog): RiskyAction => ({ type: 'click', count: 1, control: shown, around: control({ role, name }), aroundUnread: false, ...dialog }))))),
+    ...inside.flatMap((shown) => [null, control({ role: 'custom', name: 'Panel1' }), control({ role: 'custom', name: '删除' })].map((around): RiskyAction => ({ type: 'click', count: 1, control: shown, around, aroundUnread: true, ...none }))),
+    ...inside.flatMap((shown) => written.flatMap((around) => [none, deleting].map((dialog): RiskyAction => ({ type: 'click', count: 1, control: shown, around, aroundUnread: false, ...dialog })))),
+    ...(['move', 'edit', 'press', 'submit', 'delete'] as const).flatMap((effect) => [...presses.filter(({ name }) => ['保存', '付款', '取消', ''].includes(name)), null].flatMap((focused) => dialogs.map((dialog): RiskyAction => ({ type: 'key', effect, focused, ...dialog })))),
     ...agentControlRoles.flatMap((role) => ['12', '=NOPE(1)'].flatMap((text) => [true, false].map((replace): RiskyAction => ({ type: 'type', control: control({ role, name: '备注', value: '' }), text, replace })))),
     { type: 'type', control: null, text: '12', replace: true },
   ]
@@ -145,8 +154,10 @@ function shortControl(shown: AgentControl | null): unknown {
 }
 
 function shortAction(action: RiskyAction): unknown {
-  if (action.type === 'key') return withoutNulls({ ...action, focused: shortControl(action.focused) })
-  return withoutNulls({ ...action, control: shortControl(action.control), ...(action.type === 'click' ? { around: shortControl(action.around) } : {}) })
+  if (action.type === 'type') return withoutNulls({ ...action, control: shortControl(action.control) })
+  const dialog = { dialogUnread: action.dialogUnread || null, inDialog: action.inDialog || null }
+  if (action.type === 'key') return withoutNulls({ ...action, focused: shortControl(action.focused), ...dialog })
+  return withoutNulls({ ...action, control: shortControl(action.control), around: shortControl(action.around), aroundUnread: action.aroundUnread || null, ...dialog })
 }
 
 const rules = { platform: 'win32', own: ownProgram, browsers: false } as const
@@ -177,7 +188,7 @@ export function buildAgentExamples(): unknown {
     text: [...new Set(texts)].filter((value) => /[^\u4e00-\u9fff]/.test(value)).map((value) => [value, normalizeScreenText(value), compactScreenText(value)]),
     commands: commandNames().map((value) => [value, findRiskWord(value), isHarmlessCommand(value)]),
     statuses: [...stands, ...commandWords.chinese.flatMap((word) => [`已${word}`, `${word}状态`, `已${word}${word}`])].map((value) => [value, isStatusText(value)]),
-    retreats: retreatNames.flatMap((name) => dialogs.flatMap((dialog) => ([null, 'payment', 'delete'] as const).map((risk) => [name, dialog, risk, readRetreat(name, dialog, risk)]))),
+    retreats: retreatNames.flatMap((name) => dialogs.flatMap((dialog) => ([null, 'payment', 'delete'] as const).flatMap((risk) => [true, false].map((inDialog) => [name, dialog, risk, inDialog, readRetreat(name, dialog, risk, inDialog)])))),
     screens: titles.map((value) => [value, findSensitiveScreenText(value)]),
     ownDirectory: ownProgram.installDirectory,
     programs: programs().map((facts) => {

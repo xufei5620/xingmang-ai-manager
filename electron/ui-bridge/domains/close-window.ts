@@ -1,5 +1,5 @@
 import type { CloseWindowDomainService, UiCloseChoice } from '../core/close-window-contract'
-import { requireBoolean, requireEnumValue, requirePlainObject } from '../validators'
+import { requireBoolean, requireEnumValue, requirePlainObject, requireSafeIntInRange } from '../validators'
 import { defineUiDomain } from './define'
 
 const choices: ReadonlySet<UiCloseChoice> = new Set(['background', 'quit', 'cancel'])
@@ -31,6 +31,12 @@ export const closeWindowDomain = defineUiDomain<CloseWindowDomainService>()({
           remember: requireBoolean(input.remember, '不再询问'),
         }
       },
+    },
+    // 边画边报，成了不记。
+    reportUnsaved: {
+      log: 'quiet-success',
+      login: 'optional',
+      input: (value) => ({ boardCount: requireSafeIntInRange(requirePlainObject(value, ['boardCount'], '没存上的画布').boardCount, '没存上的画布', 0, 10_000) }),
     },
   },
 })

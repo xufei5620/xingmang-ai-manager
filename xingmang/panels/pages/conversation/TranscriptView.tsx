@@ -5,7 +5,7 @@ import { Icon } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 import { AssistantRow, UserBubble } from './Bubbles'
 import { FileChanges, type FileChangeActions, type FileDiff } from './FileChanges'
-import { formatClock, formatDuration, iconForFile } from './format'
+import { formatClock, formatDuration, iconForFile, toSkillBubble } from './format'
 import { Markdown, type MarkdownActions } from './Markdown'
 import { NoticeCard } from './NoticeCard'
 import { canAnswerLater } from './question-draft'
@@ -125,7 +125,7 @@ function TurnContent(props: TurnViewProps) {
   const empty = rest.length === 0 && process.length === 0 && quiet
   return (
     <div className="conversation-turn" data-turn={turnId}>
-      {user && <UserBubble text={user.content} attachments={user.attachments?.map(({ attachmentId, name }) => ({ key: attachmentId, name, icon: iconForFile(name) }))} />}
+      {user && <UserBubble text={user.content} attachments={[...(user.attachments ?? []).map(({ attachmentId, name }) => ({ key: attachmentId, name, icon: iconForFile(name) })), ...(user.skillIds ?? []).map(toSkillBubble)]} />}
       {parts.slice(0, -1).map(({ items: before, record }) => (
         <Fragment key={record?.requestId}>
           {before.length > 0 && <AssistantRow logo={props.providerLogo}>{before.map((item) => <Item key={item.key} item={item} actions={actions} />)}</AssistantRow>}

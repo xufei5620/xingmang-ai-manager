@@ -1481,7 +1481,8 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
         // Reuse the project's Explorer broker boundary for user-installed apps.
         // A signed Electron exe alone does not make writable sibling DLLs safe
         // for an elevated spawn; Explorer delegates to the interactive shell.
-        await launchProcess({ executable, argv: [client.applicationId ? `shell:AppsFolder\\${client.applicationId}` : client.path], cwd: machinePaths.systemRoot, env: environment(), windowsHide: true })
+        // Not hidden: Explorer would pass that on to the program the customer asked for (system-shell.ts).
+        await launchProcess({ executable, argv: [client.applicationId ? `shell:AppsFolder\\${client.applicationId}` : client.path], cwd: machinePaths.systemRoot, env: environment(), windowsHide: false })
       } else if (platform === 'darwin') {
         // platform/entry.ts 已经在最早的入口拦下 Mac 上的管理员身份（D18），这里只是兜底，说同一句话。
         if (runningAsRoot()) throw new Error(linuxLaunchRefusalNotice('root').message)

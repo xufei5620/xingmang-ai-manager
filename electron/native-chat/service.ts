@@ -22,6 +22,7 @@ import { createNativeChatFolders } from './service-folders'
 import { createNativeChatHistoryReader } from './history'
 import { buildHistoryPathScope } from './history/transcript'
 import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
+import { createDraftMethods, createNativeChatDrafts, type NativeChatDrafts } from './service-drafts'
 import { createNativeChatQuestionLog, type NativeChatQuestionLog } from './service-question-log'
 import { createRooms, type ChatRoom, type NativeChatHistory } from './service-rooms'
 import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
@@ -52,6 +53,9 @@ export interface NativeChatHostedAccess {
   latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | 'none' | 'unreadable'>>
 }
 
+/** The home page has no button for reading the list again, so a list that was read offline must not wait much longer than this. */
+export const providerFillGapMs = 2 * 60_000
+
 export interface NativeChatService extends ChatDomainService {
   readonly hosted: NativeChatHostedAccess
   getActiveTurnCount(): number
@@ -70,6 +74,13 @@ export interface NativeChatService extends ChatDomainService {
   getProviderHistory(): Promise<ChatResult<{ chosen: ServiceProviderId | null; newest: ServiceProviderId | null }>>
   /** Call after installing, updating or removing a tool, changing its settings, or changing the line. */
   toolsChanged(): Promise<void>
+  /** Call when the site can be reached again. Reads the list once more; tools that did answer are not started again. */
+  refreshProviders(): Promise<void>
+  /**
+   * Call whenever the site has just answered something else. Does nothing unless the list
+   * lacks the models of the account, and then only once in `providerFillGapMs`.
+   */
+  fillProviders(): Promise<void>
   /**
    * Take no new message while something else is still being stopped, or it would
    * be stopped, and paid for, right after. Running answers go on. Call the result
@@ -90,6 +101,8 @@ export interface NativeChatService extends ChatDomainService {
 interface Host {
   currentLease(): UiAccountLease | null
   chooseFolder(): Promise<string | null>
+  /** Shows a folder in the file manager of the system. */
+  openFolder?(directory: string, windowsExecutionMode?: NativeChatRuntimeDependencies['windowsExecutionMode']): Promise<void>
   /** Shows the save dialog and writes the file. False if the customer changed their mind. */
   saveExport?(fileName: string, markdown: string): Promise<boolean>
   /** Without it no files can be added to a message. */
@@ -146,8 +159,10 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
   }).read(input)
   return createChatDomain({
     currentLease: options.currentLease, chooseFolder: options.chooseFolder, saveExport: options.saveExport,
+    openFolder: options.openFolder && (directory => options.openFolder!(directory, options.windowsExecutionMode)),
     attachments: options.attachments, history,
     questions: createNativeChatQuestionLog(options.hidden ? hiddenRoot : root), homeFolder: userHome,
+    drafts: options.hidden ? undefined : createNativeChatDrafts(root),
     // Where a program of lower trust could edit the records, only a fresh
     // choice in a dialog may open a folder again.
     rememberFolders: options.windowsExecutionMode === 'same-user' || process.platform !== 'win32',
@@ -171,6 +186,7 @@ interface ChatDependencies extends Host {
   keepRecords?: number
   history?: NativeChatHistory
   questions?: NativeChatQuestionLog
+  drafts?: NativeChatDrafts
   rememberFolders?: boolean
   homeFolder?: string
   now?: () => string
@@ -214,11 +230,11 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       }
     },
   })
-  const { questions } = deps
+  const { questions, drafts } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
   const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, onTiming: deps.onTiming })
   const { restore, ...conversations } = createConversations({
-    scope, rooms, store, catalog, folders, questions, busy: turns.busy,
+    scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy,
     keepRecords: deps.keepRecords ?? nativeChatIndexLimits.conversations,
   })
   function room(id: string): ChatRoom {
@@ -262,14 +278,38 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       draining = Promise.all([turns.drain(), rooms.stopReading(), ...[...checks].map(guard => guard.shutdown())])
         .then(() => undefined).finally(() => { draining = undefined })
     }
-    return draining
+    // Every time, also while an earlier call is still waiting for replies to stop.
+    return Promise.all([draining, drafts?.flush()]).then(() => undefined)
+  }
+
+  let filledAt: number | null = null
+  let listings = 0
+  /** Only the newest read speaks: an older one may have set out before the site could be reached. */
+  async function announceProviders(): Promise<void> {
+    const own = ++listings
+    const lease = scope.getLease()
+    const result = await catalog.listProviders()
+    if (own === listings && lease && result.ok && scope.isCurrent(lease)) {
+      scope.emit({ type: 'providers-changed', sessionRevision: lease.sessionRevision, snapshot: result.data })
+    }
   }
 
   return {
     listProviders: catalog.listProviders, getDefaultProvider: catalog.getDefaultProvider,
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
-    selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods,
+    selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods, ...createDraftMethods(scope, drafts),
+    openProjectFolder: input => scope.scoped(async lease => {
+      checkFields(input, ['folderId'])
+      if (!deps.openFolder) reject('UNSUPPORTED')
+      const directory = take(folders.locate(lease, validId(input.folderId) ? input.folderId : reject('INVALID_INPUT')))
+      try {
+        await deps.openFolder(directory)
+      } catch {
+        reject('BACKEND_GUARD_BLOCKED', '文件夹没有打开，请重试。')
+      }
+      return { opened: true as const }
+    }),
     exportConversation: input => scope.scoped(async lease => {
       checkFields(input, ['conversationId'])
       if (!deps.saveExport) reject('UNSUPPORTED')
@@ -300,11 +340,23 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     }),
     async toolsChanged() {
       catalog.forget()
+      await announceProviders()
+    },
+    async refreshProviders() {
+      catalog.forgetUnanswered()
+      await announceProviders()
+    },
+    async fillProviders() {
       const lease = scope.getLease()
-      const result = await catalog.listProviders()
-      if (lease && result.ok && scope.isCurrent(lease)) {
-        scope.emit({ type: 'providers-changed', sessionRevision: lease.sessionRevision, snapshot: result.data })
-      }
+      if (!lease || !catalog.lacksAccountModels()) return
+      const elapsed = filledAt === null ? providerFillGapMs : Date.now() - filledAt
+      // A clock that was set back counts as time gone by, or the list would stay as it is until then.
+      if (elapsed >= 0 && elapsed < providerFillGapMs) return
+      filledAt = Date.now()
+      // Asking a tool means starting it, so ask the account first whether that is of any use yet.
+      if (!await catalog.accountAnswers(lease) || !scope.isCurrent(lease)) return
+      catalog.forgetUnanswered()
+      await announceProviders()
     },
     holdNewTurns: turns.hold,
     quiesce,
@@ -327,6 +379,8 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       const waiting = quiesce()
       scope.close()
       await waiting
+      // Something may have been typed while the replies were being stopped.
+      await drafts?.flush()
       rooms.rooms.clear()
       folders.clear()
       attachments.clear()

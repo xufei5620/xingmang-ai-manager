@@ -207,8 +207,12 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-connect label > span button:hover { background: var(--fill-2); }
 .mail-connect label > .invalid { box-shadow: inset 0 0 0 1.5px #cf5a4e; }
 .mail-connect label > input:focus, .mail-connect label > span:focus-within { box-shadow: inset 0 0 0 2px #4a86d8; }
+/* 光标在错的那一格里，红框也还看得见 */
+.mail-connect label > .invalid:is(:focus, :focus-within) { box-shadow: inset 0 0 0 2px #cf5a4e; }
 .mail-connect-error { font-size: 14px; line-height: 1.55; color: var(--danger); margin-top: -4px; }
 .mail-connect-note { font-size: 13px; color: var(--ink-3); display: flex; align-items: center; gap: 7px; margin-top: -2px; }
+.mail-connect-error + label { margin-top: 14px; }
+.mail-connect-error + .mail-connect-note { margin-top: 8px; }
 .mail-connect .mail-connect-charge { font-size: 14px; line-height: 1.55; margin-top: 14px; }
 .mail-connect .xm-button.primary { height: 44px; width: 100%; margin-top: 14px; font-size: 15px; }
 
@@ -287,13 +291,36 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
   .mail-report.reading { overflow: hidden; }
   .mail-report.reading .mail-main { display: none; }
   .mail-report.reading .mail-side { height: calc(100% - 22px); margin: 2px 1px; }
-  .mail-credential, .mail-privacy { flex-direction: column; align-items: center; padding-inline: 0; gap: 24px; }
-  .mail-credential > section, .mail-privacy > section { flex: none; width: 100%; }
-  .mail-credential-side { width: 100%; max-width: 556px; }
-  .mail-browser { display: none; }
-  .mail-connect { margin-top: 0; }
+  .mail-credential { padding-inline: 0; gap: 24px; }
+  .mail-credential > section, .mail-credential li > div { min-width: 0; }
+  .mail-credential li .xm-button { height: auto; min-height: 36px; max-width: 100%; padding-block: 6px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+  .mail-credential-side { width: 300px; }
+  .mail-privacy { flex-direction: column; align-items: center; padding-inline: 0; gap: 24px; }
+  .mail-privacy > section { flex: none; width: 100%; }
   .mail-start { width: 100%; max-width: 620px; align-self: center; margin-top: 0; }
   .mail-start > img { height: 120px; }
   .mail-settings > section, .mail-settings > section:first-of-type { flex: 0 0 100%; }
   .mail-settings > section + section { margin-top: 14px; }
+}
+
+/* 示意图和填写的卡片一起放不下时，只留卡片：“连接”不用滚动就看得见 */
+@container xm-main (max-width: 1080px) or (max-height: 770px) {
+  .mail-browser { display: none; }
+  .mail-connect { margin-top: 0; }
+}
+
+/* 小窗口再调大显示比例 */
+@container xm-main (max-width: 900px) {
+  .mail-credential { margin-inline: -20px; gap: 18px; }
+  .mail-credential h1 { font-size: 22px; }
+  .mail-credential li { gap: 10px; }
+  .mail-credential-side { width: 276px; }
+  .mail-connect { padding-inline: 16px; }
+}
+@container xm-main (max-height: 560px) {
+  .mail-credential { padding-top: 10px; }
+  .mail-credential-side { padding-top: 0; }
+  .mail-connect { padding-block: 12px; }
+  .mail-connect label { margin-bottom: 10px; }
+  .mail-connect .mail-connect-charge, .mail-connect .xm-button.primary { margin-top: 10px; }
 }

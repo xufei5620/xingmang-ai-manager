@@ -33,6 +33,7 @@ import {
 } from '../events'
 import { createLoopbackTurnGate, type LoopbackTurnGate } from '../loopback-turn-gate'
 import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../options'
+import { addSkillLine, isPlainSkillName } from '../skill-names'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
   conversationTooLargeMessage,
@@ -97,7 +98,6 @@ const MAX_MODEL_PAGES = 20
 const MODEL_PAGE_LIMIT = 100
 const MAX_STDERR_IN_ERROR = 400
 const MAX_PERMISSION_LIST_ENTRIES = 128
-const VALID_SKILL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
 
 const CODEX_NATIVE_CHAT_OPT_OUT_NOTIFICATIONS = [
   'rawResponseItem/completed',
@@ -662,40 +662,56 @@ function extractTokenUsageFromNotification(params: unknown): NativeChatTokenUsag
   })
 }
 
-function injectSkillMentions(text: string, skillIds?: readonly string[]): string {
-  if (skillIds === undefined) return text
-  if (!Array.isArray(skillIds)) {
+function readSkillNames(skillIds: readonly string[] | undefined): readonly string[] {
+  if (skillIds === undefined) return []
+  if (!Array.isArray(skillIds) || !skillIds.every(isPlainSkillName)) {
     throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT, { retryable: false })
   }
-  const missingMentions: string[] = []
-  const seen = new Set<string>()
-  for (const rawSkillId of skillIds) {
-    if (typeof rawSkillId !== 'string') {
-      throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT, { retryable: false })
-    }
-    const trimmed = rawSkillId.trim()
-    if (!trimmed || !VALID_SKILL_ID_RE.test(trimmed)) {
-      throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT, { retryable: false })
-    }
-    if (seen.has(trimmed)) continue
-    seen.add(trimmed)
-    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const tokenRe = new RegExp(`(?:^|\\s)\\$${escaped}(?=\\s|$|[.,;:!?)\\]}])`)
-    if (!tokenRe.test(text)) {
-      missingMentions.push(`$${trimmed}`)
-    }
+  return [...new Set(skillIds)]
+}
+
+/** Stopped by the customer while nothing had left yet. The words are not an answer that broke off. */
+function stoppedBeforeSending(): NativeChatAdapterError {
+  return new NativeChatAdapterError('TURN_NOT_RUNNING', NATIVE_CHAT_GUARD_MESSAGES.stoppedBeforeUpstream, { retryable: false })
+}
+
+function skillUnavailable(customerMessage?: string): NativeChatAdapterError {
+  return new NativeChatAdapterError('SKILL_UNAVAILABLE', NATIVE_CHAT_CUSTOMER_MESSAGES.SKILL_UNAVAILABLE, { ...(customerMessage ? { customerMessage } : {}), retryable: false })
+}
+
+/**
+ * Right before the message leaves, Codex itself says where the skills are. One
+ * that was removed, renamed or turned off since it was chosen would otherwise
+ * just be ignored, and the customer pays for an answer without it. The place
+ * only ever comes from Codex, never from the message.
+ */
+async function buildCodexSkillItems(
+  client: CodexAppServerClient, cwd: string, names: readonly string[], request: { readonly timeoutMs: number; readonly signal?: AbortSignal },
+): Promise<Array<Record<string, unknown>>> {
+  if (names.length === 0) return []
+  let reply: unknown
+  try {
+    reply = await client.request('skills/list', { cwds: [cwd], forceReload: true }, request)
+  } catch (error) {
+    if (request.signal?.aborted) throw stoppedBeforeSending()
+    throw skillUnavailable('没有读到 Codex 的技能，这条消息没有发出去。请重试，或更新 Codex。')
   }
-  if (missingMentions.length === 0) return text
-  const prefix = missingMentions.join(' ')
-  return text.trim() ? `${prefix}\n\n${text}` : prefix
+  const listed = isRecord(reply) && Array.isArray(reply.data) ? reply.data.flatMap((entry) => (isRecord(entry) && Array.isArray(entry.skills) ? entry.skills : [])) : []
+  return names.map((name) => {
+    // The customer chose one of their own. One of the same name that came with the folder is somebody else's.
+    const found = listed.find((skill) => isRecord(skill) && skill.name === name && skill.scope === 'user' && skill.enabled !== false && readNonEmptyString(skill.path))
+    if (!found) throw skillUnavailable()
+    return { type: 'skill', name, path: found.path }
+  })
 }
 
 async function buildCodexTurnInputItems(
   text: string,
+  skillItems: ReadonlyArray<Record<string, unknown>>,
   attachments: readonly ChatMessageAttachmentInput[] | undefined,
   resolveAttachment?: NativeChatAttachmentResolver,
 ): Promise<Array<Record<string, unknown>>> {
-  const items: Array<Record<string, unknown>> = [{ type: 'text', text, text_elements: [] }]
+  const items: Array<Record<string, unknown>> = [{ type: 'text', text, text_elements: [] }, ...skillItems]
   if (attachments === undefined || attachments.length === 0) return items
   if (!Array.isArray(attachments) || typeof resolveAttachment !== 'function') {
     throw new NativeChatAdapterError(
@@ -2514,9 +2530,11 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       )
     }
 
-    const effectiveText = injectSkillMentions(input.text, input.skillIds)
+    const skillNames = readSkillNames(input.skillIds)
+    const skillItems = await buildCodexSkillItems(session.client, session.projectFolder, skillNames, { timeoutMs: requestTimeoutMs, signal: input.signal })
     const turnInputItems = await buildCodexTurnInputItems(
-      effectiveText,
+      addSkillLine(input.text, skillNames),
+      skillItems,
       input.attachments,
       options.resolveAttachment,
     )
@@ -2527,6 +2545,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (session.activeTurn && !session.activeTurn.settled) {
       throw new NativeChatAdapterError('TURN_ALREADY_RUNNING', NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING)
     }
+    if (input.signal?.aborted) throw stoppedBeforeSending()
 
     session.gateway.resetObservedTurnState()
 

@@ -281,7 +281,10 @@ export function createMailController(options: MailControllerOptions): MailContro
   const actions: MailActions = {
     async connect(input) {
       const result = await settle(api.connectMailbox(input))
-      if (!result.ok) return { error: result.error.customerMessage }
+      if (!result.ok) {
+        const { code, customerMessage } = result.error
+        return { error: customerMessage, ...(code === 'INVALID_INPUT' ? { field: 'address' } : code === 'CREDENTIAL_REJECTED' ? { field: 'credential' } : {}) }
+      }
       if (isRunning) await readState()
       return { data: null }
     },

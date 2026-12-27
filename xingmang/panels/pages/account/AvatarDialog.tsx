@@ -72,6 +72,8 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
   const [grabbing, setGrabbing] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const { pending, run } = useSettingsAction()
+  /** 正在存的那一张不能再改。按钮靠 `pending` 置灰，拖动、滚轮、拖进来和选文件的窗口靠它挡。 */
+  const saving = useRef(false)
 
   function replaceDraft(next: Draft) {
     setDraft(next)
@@ -79,7 +81,7 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
   }
 
   function chooseFile(file: File | undefined, crop?: AvatarCrop) {
-    if (!file) return
+    if (!file || saving.current) return
     const problem = findAvatarFileProblem(file)
     if (problem) setFailure(problem)
     else replaceDraft({ kind: 'photo', file, imageUrl: null, size: null, crop: crop ?? initialCrop })
@@ -112,11 +114,12 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
   const changed = draft.kind === 'photo' ? draft.size !== null : draft.kind !== current.kind || (draft.kind === 'preset' && current.kind === 'preset' && draft.id !== current.id)
 
   function changeCrop(change: (size: ImageSize, crop: AvatarCrop) => AvatarCrop) {
+    if (saving.current) return
     setDraft((now) => now.kind === 'photo' && now.size ? { ...now, crop: change(now.size, now.crop) } : now)
   }
 
   function drag(event: PointerEvent<HTMLDivElement>) {
-    if (!photo?.size || event.button !== 0) return
+    if (!photo?.size || saving.current || event.button !== 0) return
     event.preventDefault()
     const handle = event.currentTarget
     const box = handle.getBoundingClientRect().width || cropSize
@@ -150,9 +153,11 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
 
   async function save() {
     const choice: AvatarChoice | null = draft.kind === 'photo' ? { kind: 'photo', file: draft.file, crop: draft.crop } : draft.kind === 'image' ? null : draft
-    if (!choice) return
+    if (!choice || saving.current) return
     setFailure(undefined)
+    saving.current = true
     const result = await run(() => onSave(choice))
+    saving.current = false
     if (!result) return
     if (result.ok) onClose()
     else setFailure(result.message)
@@ -161,7 +166,7 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
   const dropHandlers = {
     onDragOver(event: DragEvent) {
       event.preventDefault()
-      setDropping(true)
+      setDropping(!saving.current)
     },
     onDragLeave() {
       setDropping(false)
@@ -225,7 +230,7 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
             <>
               <div className="account-zoom">
                 <Icon name="image" size={15} />
-                <input type="range" min={1} max={3} step={.01} aria-label="缩放" value={photo.crop.zoom} onChange={(event) => {
+                <input type="range" min={1} max={3} step={.01} aria-label="缩放" disabled={pending} value={photo.crop.zoom} onChange={(event) => {
                   const zoom = Number(event.target.value)
                   changeCrop((size, crop) => zoomCrop(size, crop, zoom))
                 }} />
@@ -234,7 +239,7 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
               <p>拖动图片调整位置</p>
             </>
           )}
-          <Button className="account-upload" variant={photo ? 'plain' : 'primary'} onClick={() => fileInput.current?.click()}><Icon name="upload" size={17} />{photo ? '重新选择' : '上传图片'}</Button>
+          <Button className="account-upload" variant={photo ? 'plain' : 'primary'} disabled={pending} onClick={() => fileInput.current?.click()}><Icon name="upload" size={17} />{photo ? '重新选择' : '上传图片'}</Button>
           <input
             ref={fileInput}
             hidden
@@ -250,12 +255,12 @@ export function AvatarDialog({ name, current, initialPhoto, onSave, onClose }: A
           <h3>预设头像</h3>
           <div className="account-presets" role="group" aria-label="预设头像">
             {presetAvatars.map((preset) => (
-              <button key={preset.id} type="button" title={preset.name} aria-label={preset.name} aria-pressed={draft.kind === 'preset' && draft.id === preset.id} style={{ background: preset.background }} onClick={() => replaceDraft({ kind: 'preset', id: preset.id })}>
+              <button key={preset.id} type="button" disabled={pending} title={preset.name} aria-label={preset.name} aria-pressed={draft.kind === 'preset' && draft.id === preset.id} style={{ background: preset.background }} onClick={() => replaceDraft({ kind: 'preset', id: preset.id })}>
                 <img src={preset.imageUrl} {...fitPreset(preset, 44)} alt="" />
               </button>
             ))}
           </div>
-          {draft.kind !== 'initial' && <button type="button" className="xm-link account-use-initial" onClick={() => replaceDraft({ kind: 'initial' })}><span>使用昵称首字<span>{`“${[...name.trim()][0]?.toUpperCase() ?? ''}”`}</span></span></button>}
+          {draft.kind !== 'initial' && <button type="button" className="xm-link account-use-initial" disabled={pending} onClick={() => replaceDraft({ kind: 'initial' })}><span>使用昵称首字<span>{`“${[...name.trim()][0]?.toUpperCase() ?? ''}”`}</span></span></button>}
         </div>
       </div>
     </SettingsSubdialog>

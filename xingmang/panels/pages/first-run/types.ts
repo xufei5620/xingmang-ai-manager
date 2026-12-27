@@ -6,14 +6,17 @@ export interface InstallTarget {
   logo: ProviderLogoName
 }
 
-/** 一步一步往前走，界面写成“准备运行环境、下载、安装、配置 API Key”。 */
+/** 一步一步往前走，跟“AI 智能体”那一页是同样的四步。 */
 export type InstallStage = 'runtime' | 'download' | 'install' | 'configure'
 export type InstallFailure = 'network' | 'blocked' | 'disk' | 'authorization' | 'administrator' | 'damaged' | 'unknown'
 
-/** 首页默认那一家现在装到哪了。percent 只在工具真的报了进度时有，没有就画来回走的进度条。 */
+/** 首页默认那一家现在装到哪了。percent 是这一步真的做了多少，报不出来就画来回走的进度条、只写正在做什么。 */
 export type InstallView =
-  | { status: 'missing' }
+  /** interrupted：上次退出软件时还没装完。 */
+  | { status: 'missing'; interrupted?: boolean }
   | { status: 'queued' }
+  /** 点了安装或者要自动装，还在核对磁盘、要不要授权，没真的开始装。 */
+  | { status: 'checking' }
   | { status: 'installing'; stage: InstallStage; percent: number | null }
   /** 还没弹系统的授权窗口，等客户点了再弹。 */
   | { status: 'needs-authorization' }
@@ -51,11 +54,13 @@ export interface PendingAttachment {
 }
 
 /** `model`、`permission` 是还差一样没选，选好才能发。`unconfirmed` 是交出去以后没等到回音：可能已经发了、也扣了钱，不给改，只能去核对。 */
-export type SendFailure = 'balance' | 'model' | 'permission' | 'service' | 'network' | 'unconfirmed'
+export type SendFailure = 'balance' | 'model' | 'permission' | 'skill' | 'service' | 'network' | 'unconfirmed'
 
 export interface PendingMessageView {
   text: string
   attachments: ReadonlyArray<PendingAttachment>
+  /** 跟着这一条一起交出去的技能。 */
+  skillNames?: ReadonlyArray<string>
   /** 用示例数据时的一句，例如“示例数据，3 个文件”。 */
   sampleLabel?: string
   failure?: SendFailure

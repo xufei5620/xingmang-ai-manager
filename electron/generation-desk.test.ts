@@ -763,10 +763,14 @@ describe('automatic work', () => {
     await f.desk.generate(7, automatic(f, runId, { unitCount: 4 }), picture)
     f.relogin()
     // The counter itself starts empty after a restart.
-    const desk = f.open(f.createLimiter())
-    for (let index = 0; index < 14; index++) await desk.generate(7, f.input(), picture)
+    const limiter = f.createLimiter()
+    const desk = f.open(limiter)
+    // More than a whole minute allows. Two batches say it, fourteen single orders take a slow disk half a minute.
+    for (let index = 0; index < 2; index++) await desk.generate(7, f.input({ unitCount: 8 }), picture)
+    expect(limiter.acquire.mock.calls.map(([{ units }]) => units)).toEqual([12])
     expect(f.wait).not.toHaveBeenCalled()
     await desk.generate(7, automatic(f, runId), picture)
+    expect(limiter.acquire.mock.calls.map(([{ units }]) => units)).toEqual([12, 1])
     expect(f.waits).toEqual([60_000])
   })
 

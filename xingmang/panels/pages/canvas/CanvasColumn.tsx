@@ -26,9 +26,9 @@ const toolGroups: ReadonlyArray<{ title: string; tools: ReadonlyArray<CanvasTool
 ]
 const recentCount = 3
 
-/** 最近三个；正在看的不在里面时，也列出来。 */
+/** 最近三个；正在看的、没存上的不在里面时，也列出来。 */
 export function recentBoards(boards: ReadonlyArray<CanvasEntry>, currentId: string | undefined): CanvasEntry[] {
-  return boards.filter(({ id }, index) => index < recentCount || id === currentId)
+  return boards.filter(({ id, unsaved }, index) => index < recentCount || unsaved || id === currentId)
 }
 
 interface CanvasColumnProps {

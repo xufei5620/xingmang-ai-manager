@@ -6,7 +6,7 @@ export class CanvasFailure extends Error {
 }
 
 export const canvasMessages = {
-  folderNotReady: '素材文件夹还不能用，请到「设置 › 存储」看一下。',
+  folderNotReady: '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。',
   readFailed: '没有读出来，请稍后再试。',
   writeFailed: '没有存上，请看看硬盘空间，再试一次。',
   projectMissing: '没有找到这个画布，可能已经删掉了。',

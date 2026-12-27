@@ -42,6 +42,7 @@ function PluginsPreview({ data, context }: { data: PluginsPreviewData; context: 
       onCreateByConversation={context.notYet}
       onImportFolder={context.notYet}
       onImportArchive={context.notYet}
+      onOpenAgents={() => context.notify({ text: '打开 AI 智能体' })}
       onConnectServer={async () => {
         throwIfNoAnswer()
         context.notify({ text: '已连接' })

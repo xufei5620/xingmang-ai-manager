@@ -106,6 +106,7 @@ export type ChatErrorCode =
   | 'ATTACHMENT_LIMIT_EXCEEDED'
   | 'ATTACHMENT_NOT_FOUND'
   | 'SKILL_UNSUPPORTED'
+  | 'SKILL_UNAVAILABLE'
   | 'CONVERSATION_NOT_FOUND'
   | 'CONVERSATION_READ_FAILED'
   | 'CONVERSATION_RECORDS_UNREADABLE'
@@ -707,6 +708,7 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
   ATTACHMENT_LIMIT_EXCEEDED: true,
   ATTACHMENT_NOT_FOUND: true,
   SKILL_UNSUPPORTED: true,
+  SKILL_UNAVAILABLE: true,
   CONVERSATION_NOT_FOUND: true,
   CONVERSATION_READ_FAILED: true,
   CONVERSATION_RECORDS_UNREADABLE: true,
@@ -816,6 +818,7 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   ATTACHMENT_LIMIT_EXCEEDED: '附带文件数量或体积超出工具限制。',
   ATTACHMENT_NOT_FOUND: '指定的附件不存在或已失效，请重新添加。',
   SKILL_UNSUPPORTED: '当前对话工具不支持以该方式附带技能。',
+  SKILL_UNAVAILABLE: '没有找到所选的技能，可能已被移除、停用或改名。这条消息没有发出去，请重新选择技能。',
   CONVERSATION_NOT_FOUND: '对话已关闭，请重新打开。',
   CONVERSATION_READ_FAILED: '对话内容读取失败，请重新读取。',
   CONVERSATION_RECORDS_UNREADABLE: '本机的对话列表无法打开，可以保留旧文件并重新开始。',
@@ -844,6 +847,15 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
  * either, so this must not ask the customer to try again.
  */
 export const conversationTooLargeMessage = '这个对话里的图片或内容太多，已经无法继续发送。请新建对话继续。'
+
+/**
+ * The most our local gateways take in one request. The whole conversation,
+ * pictures included, goes out again with every request, tool steps too.
+ * Public limits in December 2026: Claude 128 MB (32 MB on Microsoft Foundry),
+ * DeepSeek 48 MB, OpenAI 512 MB, new-api 128 MB unless configured otherwise.
+ * Stay at the smallest; whoever takes less answers 413, which is handled.
+ */
+export const nativeChatRequestLimitBytes = 32 * 1024 * 1024
 
 export const NATIVE_CHAT_GUARD_MESSAGES = {
   operationFailedRetry: '操作未完成，请重试。',

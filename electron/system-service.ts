@@ -1560,6 +1560,22 @@ export function createSystemService(
     return result
   }
 
+  /** 没装成也说一声：前面那一步可能已经把运行环境装好了，别的工具就不用再要授权。 */
+  async function installingTools<T>(operation: Promise<T>, installed?: ProviderId): Promise<T> {
+    try {
+      return await changingTools(operation, installed)
+    } catch (error) {
+      noteToolsChanged()
+      throw error
+    }
+  }
+
+  const harnessRuntime = createHarnessRuntimeService(context, {
+    userDataPath: serviceOptions.managerDataDirectory,
+    inspectNetworkRegion,
+    installNodeInQueue: installHarnessNodeInQueue,
+  })
+
   // 设置快照里那条「新开 Codex 对话」的提示（codex-payload-limit.ts）：只给眼下这一条，过了半小时那边自己收起。
   function codexPayloadSnapshotFields(): { codexPayloadNotice?: CodexPayloadNotice } {
     const notice = serviceOptions.codexPayloadNotice?.()
@@ -1615,17 +1631,14 @@ export function createSystemService(
     refreshNetworkLocation,
     refreshOfficialChatGptUsage,
     inspectCodexSetupStatus,
-    harnessRuntime: createHarnessRuntimeService(context, {
-      userDataPath: serviceOptions.managerDataDirectory,
-      inspectNetworkRegion,
-      installNodeInQueue: installHarnessNodeInQueue,
-    }),
-    installNodeRuntime,
+    // DeepSeek 装好也说一声：首页和「AI 智能体」页各装各的，不说的话另一页一直停在装之前的样子。
+    harnessRuntime: { ...harnessRuntime, install: (...request) => installingTools(harnessRuntime.install(...request)) },
+    installNodeRuntime: (...request) => installingTools(installNodeRuntime(...request)),
     inspectWindowsProcessor,
     restartWindows,
     installPythonRuntime,
     installGitRuntime,
-    installCli: (provider, target, version) => changingTools(installCli(provider, target, version), provider),
+    installCli: (provider, target, version) => installingTools(installCli(provider, target, version), provider),
     workbenchInstall: {
       installed: workbenchCliInstalled,
       cli: installWorkbenchCli,

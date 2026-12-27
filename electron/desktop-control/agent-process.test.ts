@@ -1,4 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AgentError, startAgentProcess, type AgentLoss, type AgentProcess, type AgentProcessOptions } from './agent-process'
 import { createFakeAgentChild, createFakeWorld, fakeAgentProgramPath, type FakeAgentChild, type FakeWorld } from './fake-agent.test-support'
@@ -209,6 +212,51 @@ describe('helper process as a real child program', () => {
     await garbage.launched
     await garbage.exited
     expect(garbage.losses).toEqual(['malformed'])
+  })
+
+  it('does not blame the helper for an answer the main process was too busy to read', async () => {
+    const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'xm-cu-busy-'))
+    const counted = fs.openSync(path.join(directory, 'answers'), 'w')
+    const child = spawn(process.execPath, [fakeAgentProgramPath, 'counted'], { stdio: ['pipe', 'pipe', counted], windowsHide: true })
+    started.push(child)
+    const gone = new Promise<void>((resolve) => child.once('close', () => resolve()))
+    const losses: AgentLoss[] = []
+    const limitMs = 50
+    let answers = 0
+    /**
+     * Nothing else runs in the main process until the limit is over and the answer is in the pipe, however long this machine takes for it.
+     * A fixed pause would only be a race with the helper.
+     */
+    function isBusyUntilAnswered(): void {
+      answers += 1
+      const from = Date.now()
+      while (Date.now() - from < 2 * limitMs || (fs.fstatSync(counted).size < answers && Date.now() - from < 20_000)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+      expect(fs.fstatSync(counted).size).toBe(answers)
+    }
+    try {
+      const launched = startAgentProcess({
+        launch: () => child, hostProcessId: process.pid, onCustomerInput: () => undefined, onGone: (loss) => losses.push(loss), timing: { requestMs: limitMs, abortMs: limitMs },
+      })
+      // The handshake has a limit like any other question.
+      isBusyUntilAnswered()
+      const agent = await launched
+      for (const ask of [() => agent.abort(), () => agent.request(observe), () => agent.abort()]) {
+        const answered = ask()
+        isBusyUntilAnswered()
+        await answered
+        expect(losses).toEqual([])
+      }
+      const last = agent.request(observe)
+      isBusyUntilAnswered()
+      await expect(last).resolves.toMatchObject({ kind: 'observation' })
+      await agent.close()
+      expect(losses).toEqual([])
+    } finally {
+      child.kill('SIGKILL')
+      await gone
+      fs.closeSync(counted)
+      await fs.promises.rm(directory, { recursive: true, force: true })
+    }
   })
 
   it('leaves no helper behind when the main process is killed', async () => {

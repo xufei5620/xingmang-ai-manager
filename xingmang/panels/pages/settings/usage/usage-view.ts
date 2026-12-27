@@ -1,6 +1,7 @@
-import type { UsageBillingKind, UsageBillingSource, UsageConversation, UsageOrigin, UsageRequest, UsageSourceId } from '../../../../core/usage-contract'
+import type { UsageBillingKind, UsageBillingSource, UsageConversation, UsageOrigin, UsageOutcome, UsageRequest, UsageSourceId } from '../../../../core/usage-contract'
 import { describeRecentDay, toLocalDay, toLocalTime, type Day } from '../records/calendar'
 import { formatMoney, formatSpent, type Currency } from '../records/money'
+import { describeUsageSource } from './UsageSource'
 
 export type UsageBillingFilter = UsageBillingKind | 'refunded'
 
@@ -43,13 +44,16 @@ export function describeUsageBilling(source: UsageBillingSource): string {
   switch (source.kind) {
     case 'balance': return 'API'
     case 'subscription': return source.planTitle ? `订阅 · ${source.planTitle}` : '订阅套餐'
-    case 'free': return '—'
+    case 'free': return '未扣费'
     case 'unknown': return '不确定'
   }
 }
 
-export function describeBillingSources(sources: ReadonlyArray<UsageBillingSource>): string {
-  return [...new Set(sources.map(describeUsageBilling))].join('、') || '不确定'
+/** 退回来的那一条没写从哪扣时也归在 free 里，写“未扣费”会跟金额对不上。扣过钱的对话里夹着没扣的，只写扣的那几种。 */
+export function describeBillingSources(sources: ReadonlyArray<UsageBillingSource>, outcome?: UsageOutcome): string {
+  const charged = sources.filter(({ kind }) => kind !== 'free')
+  if (charged.length === 0 && sources.length > 0) return outcome === 'refunded' ? '退款' : describeUsageBilling({ kind: 'free' })
+  return [...new Set(charged.map(describeUsageBilling))].join('、') || '不确定'
 }
 
 export const billingFilterLabels: Readonly<Record<UsageBillingFilter, string>> = {
@@ -62,24 +66,31 @@ export const billingFilterLabels: Readonly<Record<UsageBillingFilter, string>> =
 
 interface TitledUsage {
   origin: UsageOrigin
+  sourceId: UsageSourceId
   title: string | null
   keyName: string | null
 }
 
 /** faint 的写成灰色：那不是对话的名字。 */
-export function describeUsageTitle({ origin, title, keyName }: TitledUsage): { text: string; faint: boolean } {
+export function describeUsageTitle({ origin, sourceId, title, keyName }: TitledUsage): { text: string; faint: boolean } {
   switch (origin) {
     case 'conversation': return title ? { text: title, faint: false } : { text: '未命名对话', faint: true }
-    case 'external-app': return keyName ? { text: keyName, faint: false } : { text: '未命名密钥', faint: true }
+    case 'external-app': return keyName ? { text: `密钥“${keyName}”`, faint: false } : { text: '未命名密钥', faint: true }
     case 'other-device': return { text: '其他设备', faint: true }
-    case 'unmatched': return { text: '未关联对话', faint: true }
+    case 'unmatched': return { text: sourceId === 'unknown' ? '其他用量' : `通过 ${describeUsageSource(sourceId)} 使用`, faint: true }
   }
 }
 
-/** 没扣钱写“—”，退回来的写成“+”。 */
+/** 0 写“—”，退回来的写成“+”。 */
 export function describeUsageAmount(amount: number, currency: Currency, digits = 2): string {
   if (amount === 0) return '—'
   return amount < 0 ? `+${formatMoney(-amount, currency, digits)}` : formatSpent(amount, currency, digits)
+}
+
+/** 确定没扣钱的写成 0.00；金额是 0、又说不准从哪扣的仍写“—”。 */
+export function describeUsageCharge(amount: number, billing: ReadonlyArray<UsageBillingSource>, currency: Currency, digits = 2): string {
+  const free = billing.length > 0 && billing.every(({ kind }) => kind === 'free')
+  return amount === 0 && free ? formatMoney(0, currency) : describeUsageAmount(amount, currency, digits)
 }
 
 export function describeDuration(milliseconds: number): string {

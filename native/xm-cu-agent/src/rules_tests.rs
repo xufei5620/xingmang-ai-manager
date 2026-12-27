@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::protocol::{self, Confirmation, Control, Failure, Observation, Operation, Role, Target, Window};
-use crate::rules::{self, Act, Aim, KeyEffect, Retreat, Risk, Word};
+use crate::rules::{self, Act, Aim, Dialog, KeyEffect, Retreat, Risk, Word};
 
 fn read(source: &str) -> Value {
     serde_json::from_str(source).unwrap()
@@ -84,9 +84,12 @@ fn reads_buttons_the_same_way() {
     let rows: Vec<(String, bool)> = examples("statuses");
     assert!(rows.len() > 500);
     expect_none("statuses", rows.iter().filter(|(value, status)| rules::is_status_text(value) != *status).map(|row| format!("{row:?}")).collect());
-    type Row = (String, Option<String>, Option<Word>, Option<Retreat>);
+    type Row = (String, Option<String>, Option<Word>, bool, Option<Retreat>);
     let rows: Vec<Row> = examples("retreats");
-    expect_none("retreats", rows.iter().filter(|(name, dialog, risk, expected)| rules::read_retreat(name, dialog.as_deref(), *risk) != *expected).map(|row| format!("{row:?}")).collect());
+    expect_none(
+        "retreats",
+        rows.iter().filter(|(name, dialog, risk, inside, expected)| rules::read_retreat(name, dialog.as_deref(), *risk, *inside) != *expected).map(|row| format!("{row:?}")).collect(),
+    );
 }
 
 #[test]
@@ -170,11 +173,44 @@ struct Shown {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Asked {
+    dialog_text: Option<String>,
+    #[serde(default)]
+    dialog_unread: bool,
+    #[serde(default)]
+    in_dialog: bool,
+}
+
+impl Asked {
+    fn dialog(&self) -> Dialog<'_> {
+        Dialog { text: self.dialog_text.as_deref(), unread: self.dialog_unread, inside: self.in_dialog }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", rename_all_fields = "camelCase")]
 enum Action {
-    Click { count: u8, control: Option<Shown>, around: Option<Shown>, dialog_text: Option<String> },
-    Key { effect: KeyEffect, focused: Option<Shown>, dialog_text: Option<String> },
-    Type { control: Option<Shown>, text: String, replace: bool },
+    Click {
+        count: u8,
+        control: Option<Shown>,
+        around: Option<Shown>,
+        #[serde(default)]
+        around_unread: bool,
+        #[serde(flatten)]
+        dialog: Asked,
+    },
+    Key {
+        effect: KeyEffect,
+        focused: Option<Shown>,
+        #[serde(flatten)]
+        dialog: Asked,
+    },
+    Type {
+        control: Option<Shown>,
+        text: String,
+        replace: bool,
+    },
 }
 
 fn control(shown: &Option<Shown>) -> Option<Control> {
@@ -187,10 +223,10 @@ fn judges_every_action_the_same_way() {
     assert!(rows.len() > 1_000);
     let judge = |action: &Action| {
         let risk = match action {
-            Action::Click { count, control: shown, around, dialog_text } => {
-                rules::classify(&Act::Click { control: control(shown).as_ref(), around: control(around).as_ref(), count: *count, dialog: dialog_text.as_deref() })
+            Action::Click { count, control: shown, around, around_unread, dialog } => {
+                rules::classify(&Act::Click { control: control(shown).as_ref(), around: control(around).as_ref(), around_unread: *around_unread, count: *count, dialog: dialog.dialog() })
             }
-            Action::Key { effect, focused, dialog_text } => rules::classify(&Act::Key { effect: *effect, focused: control(focused).as_ref(), dialog: dialog_text.as_deref() }),
+            Action::Key { effect, focused, dialog } => rules::classify(&Act::Key { effect: *effect, focused: control(focused).as_ref(), dialog: dialog.dialog() }),
             Action::Type { control: shown, text, replace } => rules::classify(&Act::Type { control: control(shown).as_ref(), text, replace: *replace }),
         };
         match risk {

@@ -212,8 +212,8 @@ function RemoveDialog({ entry: { title, provider, status }, onClose, onConfirm }
   )
 }
 
-function Empty({ label }: { label: string }) {
-  return <div className="history-empty"><img src={emptyPicture} height={150} alt="" /><b>{label}</b></div>
+function Empty({ label, onStart }: { label: string; onStart?(): void }) {
+  return <div className="history-empty"><img src={emptyPicture} height={150} alt="" /><b>{label}</b>{onStart && <><small>在首页写下想做的事，发送后会保存在这里</small><Button onClick={onStart}>开始对话</Button></>}</div>
 }
 
 /** 列表末尾露出来就接着读下一批。筛完剩得少时末尾一直露着，会一直读到有结果或者读完。 */
@@ -271,7 +271,7 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
               <div className="history-card">
                 {shown.length > 0
                   ? <ul>{shown.map((entry) => <Row key={entry.id} entry={entry} updatedLabel={formatUpdatedAt(entry.updatedAt, current)} renaming={renamingId === entry.id} onRenamingChange={(renaming) => setRenamingId(renaming ? entry.id : undefined)} onRemoving={() => setRemoving(entry)} actions={actions} />)}</ul>
-                  : !hasMore && <Empty label={text.trim() ? '未找到相关对话' : emptyLabels[filter]} />}
+                  : !hasMore && <Empty label={text.trim() ? '未找到相关对话' : emptyLabels[filter]} onStart={!text.trim() && filter === 'all' ? actions.onNewConversation : undefined} />}
               </div>
             )}
             {hasMore && <div ref={end} className="history-loading" role="status"><Icon name="loader-circle" size={16} />正在读取更早的对话</div>}

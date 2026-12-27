@@ -106,7 +106,7 @@ export function ChooseFolderDialog({ service, isWindows, replacing, lost = false
           </button>
         ))}
         {!places && <p className="storage-note" role="status">正在查找可用位置</p>}
-        {places?.length === 0 && <p className="storage-note">没有找到合适的位置，请选择其他位置</p>}
+        {places?.length === 0 && !failure && <p className="storage-note">没有找到合适的位置，请选择其他位置</p>}
       </div>
       {selected?.syncedBy && (
         <button type="button" role="checkbox" aria-checked={syncAccepted} className="settings-check-line storage-sync" onClick={() => setSyncAccepted(!syncAccepted)}>

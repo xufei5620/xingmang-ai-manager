@@ -281,4 +281,4 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
   )
 }
 
-export const helpPage = defineHostPage({ id: 'help', requires: ['diagnostics'], Page: HelpHostPage })
+export const helpPage = defineHostPage({ id: 'help', requires: ['diagnostics'], worksSignedOut: true, Page: HelpHostPage })

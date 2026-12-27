@@ -253,6 +253,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
               onSend={(followUp) => props.onFollowUp(groupId, followUp)}
               onStopAll={() => props.onStop(groupId)}
               onUpload={() => props.onUpload(groupId)}
+              onPasteFiles={() => props.onPasteFiles(groupId)}
               onVoice={() => props.onVoice(groupId)}
             />
           )}
@@ -306,7 +307,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
               <OpenGroup key={current.groupId} {...props} group={current} zoomedId={zoomedId} onZoom={setZoomedId} />
             </>
           )
-          : <NewGroupChat openFeatures={props.openFeatures} members={props.members} projects={projects} draft={props.draft} inspection={props.inspection} busy={props.busy} onDraftChange={props.onDraftChange} onBrowseFolder={props.onBrowseFolder} onUpload={props.onUpload} onStart={props.onStart} onVoice={props.onVoice} />}
+          : <NewGroupChat openFeatures={props.openFeatures} members={props.members} projects={projects} draft={props.draft} inspection={props.inspection} busy={props.busy} onDraftChange={props.onDraftChange} onBrowseFolder={props.onBrowseFolder} onUpload={props.onUpload} onPasteFiles={props.onPasteFiles} onStart={props.onStart} onVoice={props.onVoice} />}
       </div>
       {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} writePercent={groups.find(({ groupId }) => groupId === dialog.preview.groupId)?.writePercent} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
       {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.notice)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}

@@ -13,6 +13,9 @@ import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
+import { describeMissing } from './draft-extras'
+import { buildSkillProps } from './skill-props'
+import { useFreshSkills } from './use-fresh-skills'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
 
 export interface HostHomeProps {
@@ -22,6 +25,8 @@ export interface HostHomeProps {
   readonly firstRun: FirstRunHome | null
   readonly platform: DesktopPlatform
   readonly openFeatures: OpenFeatures
+  /** 上次的登录还没连上：AI 名单读不了，说清原因，给「重试」。连上了就没有。 */
+  readonly offline?: { readonly title: string; readonly retrying: boolean; onRetry(): void }
   /** 没接上时没有「多 AI 分工」开关。 */
   readonly startTeamwork?: () => Promise<string | undefined>
   readonly dark: boolean
@@ -32,6 +37,9 @@ export interface HostHomeProps {
   /** 去看装好之前就点了发送的那一条。 */
   onOpenPending(): void
   onOpenTeamwork(conversationId: string): void
+  /** 去安装、配置 AI 的那一页。 */
+  onOpenAgents(): void
+  onOpenSkills(): void
   onNotify(text: string): void
 }
 
@@ -56,8 +64,9 @@ function readImage(file: File): Promise<string | undefined> {
   })
 }
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
+  useFreshSkills(chat, null)
   const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
@@ -65,6 +74,8 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
   const defaultTool = firstRun?.snapshot.defaultTool
   const defaultNotice = defaultTool?.effectiveProviderId === providerId ? defaultTool.notice ?? undefined : undefined
   const install = firstRun ? pickHomeInstall(firstRun, provider) : undefined
+  // 选着的这一家正在「AI 智能体」那边装：底边那一条说着进度，这里就不能再说它没安装。
+  const installingElsewhere = install?.providerId !== undefined && (install.view.status === 'installing' || install.view.status === 'queued')
   const pending = firstRun?.snapshot.pendingSend
   const [queueing, setQueueing] = useState(false)
 
@@ -79,6 +90,15 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
   }
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
+
+  const missing = describeMissing(state.homeMissing)
+  const { block: skillBlock, ...skillProps } = buildSkillProps({
+    chat, state, provider, conversationId: null, onOpenAgents, onOpenSkills,
+    // 菜单不关，换好以后直接就能选。
+    switchTo: { label: (name) => `换用 ${name}`, onSelect: (id) => { chat.selectProvider(id); void chat.loadSkills(id) } },
+  })
+  const blockedBy = offline?.title ?? blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined)
+    ?? (teamworkEnabled && state.homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : skillBlock)
 
   async function send() {
     if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
@@ -104,9 +124,11 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
       recentWorks={[]}
       composer={{
         ...unfinishedComposerProps,
+        ...skillProps,
         teamworkEnabled,
         onTeamworkChange: setTeamworkEnabled,
         text: homeText,
+        missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) },
         attachments: homeAttachments.map(toComposerAttachment),
         // 装好之前先收着的那一条、开分工的那一条都带不了附件。
         ...(attachmentBlock === undefined && state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste') } : {}),
@@ -116,11 +138,14 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId] ?? defaultNotice),
         folders,
         folderId,
-        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined),
+        // 正在「AI 智能体」那边装：底边写着装到哪了，这一句留给发送按钮的提示。
+        sendBlockedBy: blockedBy ?? (installingElsewhere ? `${provider.name} 装好后可以发送` : undefined),
+        installShownBelow: blockedBy === undefined && install !== undefined && provider.installable === true,
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
           <>
+            {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
             {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
             {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{ ...firstRun.actions, onInstall: () => firstRun.control.install(install.providerId) }} />}
@@ -132,6 +157,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         onSend: () => void send(),
         onFolderChange: chat.selectFolder,
         onBrowseFolder: () => void chat.browseFolder(),
+        onOpenFolder: (id) => void chat.openFolder(id),
       }}
       onHeroChange={onHeroChange}
       onHeroUpload={(file) => {

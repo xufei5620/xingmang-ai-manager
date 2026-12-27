@@ -8,7 +8,7 @@ import type { FirstRunDomainEvent, FirstRunEnqueuePendingSendInput } from '../ui
 
 const gib = 1024 ** 3
 const message: FirstRunEnqueuePendingSendInput = {
-  text: '帮我整理这份会议记录', attachmentIds: ['att-1'], skillIds: ['skill-1'], folderId: 'folder-1',
+  text: '帮我整理这份会议记录', attachmentIds: ['att-1'], skillIds: ['周报整理', 'PDF 处理'], folderId: 'folder-1',
   modelId: 'model-1', reasoningEffort: 'high', permissionMode: 'ask', interactionMode: null, fastMode: false,
 }
 
@@ -142,7 +142,7 @@ describe('first run journey', () => {
     let pending = (await state()).pendingSend
     expect(pending).toMatchObject({
       phase: 'dispatch-failed', failureCode: 'INSUFFICIENT_BALANCE', actionHint: 'topup', canRetryDispatch: true,
-      draft: { text: message.text, attachmentIds: ['att-1'], skillIds: ['skill-1'], folderId: 'folder-1' },
+      draft: { text: message.text, attachmentIds: ['att-1'], skillIds: ['周报整理', 'PDF 处理'], folderId: 'folder-1' },
     })
     expect(world.paid).toEqual([])
 
@@ -655,6 +655,47 @@ describe('first run journey', () => {
     expect(await service.retryDefaultToolInstall()).toMatchObject({ ok: false, error: { code: 'ELEVATION_CONFIRMATION_REQUIRED' } })
     expect((await service.retryDefaultToolInstall({ elevationConfirmed: true })).ok).toBe(true)
     await settle()
+    expect(world.installs).toHaveLength(1)
+  })
+
+  it('goes on by itself once installing another tool has put the runtime in place', async () => {
+    const { world, host, state, enqueue, finishInstall } = createWorld()
+    world.needsElevation = true
+    await state()
+    await settle()
+    await enqueue()
+    world.availability.codex = 'ready'
+    await host.onToolsChanged()
+    await settle()
+    expect((await state()).installState.phase).toBe('waiting-elevation')
+    expect(world.installs).toEqual([])
+
+    world.needsElevation = false
+    await host.onToolsChanged()
+    await settle()
+    expect((await state()).installState).toMatchObject({ providerId: 'dsh', requiresElevationConfirmation: false })
+    expect(world.installs.map(({ id }) => id)).toEqual(['dsh'])
+    await finishInstall()
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it('takes back the missing permission without installing against a refusal once none is needed', async () => {
+    const { world, host, service, state } = createWorld()
+    world.needsElevation = true
+    await state()
+    await settle()
+    await service.retryDefaultToolInstall({ elevationConfirmed: true })
+    await settle()
+    world.installs[0].done.reject(new Error('已取消管理员授权'))
+    await settle()
+    expect((await state()).installState).toMatchObject({ phase: 'failed', failureKind: 'elevation-declined' })
+
+    world.needsElevation = false
+    await host.onToolsChanged()
+    await settle()
+    const { installState, defaultTool } = await state()
+    expect(installState).toMatchObject({ phase: 'idle', failureKind: null })
+    expect(defaultTool.showInstallAction).toBe(true)
     expect(world.installs).toHaveLength(1)
   })
 

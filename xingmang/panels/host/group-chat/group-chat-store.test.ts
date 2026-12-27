@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { GroupChatEvent, GroupChatView } from '../../../core/group-chat-contract'
+import { GROUP_CHAT_LIMITS, type GroupChatEvent, type GroupChatView } from '../../../core/group-chat-contract'
 import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatAdoptionPreview, mockGroupChatInspection, mockGroupChatMembers } from '../../../core/mocks/group-chat-mock'
 import type { ToastMessage } from '../../ui/Toast'
-import { createGroupChatKeeper, createGroupChatStore, placeGroup, type GroupChatDomain, type GroupChatKeeper, type GroupChatStore } from './group-chat-store'
+import { createGroupChatKeeper, createGroupChatStore, maximumImageBytes, placeGroup, type GroupChatDomain, type GroupChatKeeper, type GroupChatStore } from './group-chat-store'
 
 const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
 const group = createMockGroupChatView()
@@ -278,5 +278,48 @@ describe('the group chat page on real data', () => {
     expect(live.getState().draft?.attachments).toEqual([{ id: 'asset-1', name: '图片 1', icon: 'image', image: true }])
     await live.start()
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ attachments: [image] }))
+  })
+
+  it('adds the same picture only once', async () => {
+    const picture = (attachmentId: string, name: string) => ({ attachmentId, name, kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 })
+    const chooseImages = vi.fn(async () => ok([picture('asset-1', '图片 1')]))
+    const live = await open(createDomain({ chooseImages }).domain)
+    await live.addImages(null, 'paste')
+    await live.addImages(null, 'paste')
+    expect(live.getState().draft?.attachments).toHaveLength(1)
+    expect(toasts).toEqual([{ text: '该图片已添加' }])
+    chooseImages.mockResolvedValueOnce(ok([picture('asset-1', '图片 2'), picture('asset-2', '图片 3')]))
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments.map(({ id }) => id)).toEqual(['asset-1', 'asset-2'])
+  })
+
+  it('adds no more pictures than can go out together, and says so', async () => {
+    expect(maximumImageBytes).toBe(GROUP_CHAT_LIMITS.imageBytes)
+    const megabyte = 1024 ** 2
+    const picture = (attachmentId: string, sizeBytes: number) => ({ attachmentId, name: attachmentId, kind: 'image' as const, mimeType: 'image/png', sizeBytes })
+    const chooseImages = vi.fn(async () => ok([picture('asset-1', 2 * megabyte), picture('asset-2', 2 * megabyte)]))
+    const live = await open(createDomain({ chooseImages }).domain)
+    await live.addImages(null)
+    chooseImages.mockResolvedValueOnce(ok([picture('asset-3', 2 * megabyte), picture('asset-4', 1)]))
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments.map(({ id }) => id)).toEqual(['asset-1', 'asset-2'])
+    expect(toasts).toEqual([{ text: '图片合计不能超过 6 MB，请减少图片' }])
+    // 正好 6 MB 的加得进来，已经加过的那张不算两遍。
+    chooseImages.mockResolvedValueOnce(ok([picture('asset-1', 2 * megabyte), picture('asset-3', 2 * megabyte)]))
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments).toHaveLength(3)
+    expect(toasts).toHaveLength(1)
+  })
+
+  it('takes pasted pictures from the clipboard, and says so when there is none', async () => {
+    const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
+    const chooseImages = vi.fn(async () => ok([image]))
+    const live = await open(createDomain({ chooseImages }).domain)
+    await live.addImages(group.groupId, 'paste')
+    expect(chooseImages).toHaveBeenCalledWith({ attached: 0, source: 'paste' })
+    expect(live.getState().followUps[group.groupId]?.attachments).toHaveLength(1)
+    chooseImages.mockResolvedValueOnce(ok([]))
+    await live.addImages(group.groupId, 'paste')
+    expect(toasts).toEqual([{ text: '仅支持粘贴 PNG、JPG 和 WebP 图片' }])
   })
 })

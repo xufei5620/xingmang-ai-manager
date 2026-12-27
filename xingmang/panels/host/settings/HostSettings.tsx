@@ -2,7 +2,7 @@ import { Fragment } from 'react'
 import { SettingsDialog } from '../../app/SettingsDialog'
 import { settingsSections, type SettingsSectionId } from '../../app/settings'
 import { SettingsDrafts } from './local/settings-drafts'
-import { findSettingsPage, settingsFeatures, type HostSettingsPage, type HostSettingsProps, type SettingsIntent } from './define'
+import { availableSettingsPages, findSettingsPage, settingsFeatures, type HostSettingsPage, type HostSettingsProps, type SettingsIntent } from './define'
 
 const sectionFeatures = new Set(Object.values(settingsSections).map(({ feature }) => feature))
 
@@ -16,6 +16,7 @@ export interface OpenSettings {
 interface HostSettingsDialogProps extends Omit<HostSettingsProps, 'intent'> {
   readonly pages: readonly HostSettingsPage[]
   readonly open: OpenSettings
+  readonly authenticated: boolean
   readonly accountName: string
   readonly accountAvatarUrl?: string
   /** 换了人整页重来，上一个人的内容不留在屏幕上。 */
@@ -23,7 +24,8 @@ interface HostSettingsDialogProps extends Omit<HostSettingsProps, 'intent'> {
   onClose(): void
 }
 
-export function HostSettingsDialog({ pages, open, accountName, accountAvatarUrl, accountKey, onClose, ...props }: HostSettingsDialogProps) {
+export function HostSettingsDialog({ pages: readyPages, open, authenticated, accountName, accountAvatarUrl, accountKey, onClose, ...props }: HostSettingsDialogProps) {
+  const pages = availableSettingsPages(readyPages, authenticated)
   const page = findSettingsPage(pages, open.section)
   if (!page) return null
   // 充值可能只开了页面、设置里还没有那一页：左边不列点了没反应的。
@@ -33,6 +35,7 @@ export function HostSettingsDialog({ pages, open, accountName, accountAvatarUrl,
     <SettingsDrafts key={accountKey}><SettingsDialog
       section={open.section}
       openFeatures={sections}
+      onlySections={authenticated ? undefined : new Set(pages.map(({ section }) => section))}
       account={{ name: accountName, avatarUrl: accountAvatarUrl }}
       onOpen={(section) => props.openSection(section)}
       onInvite={() => props.navigate('invite')}

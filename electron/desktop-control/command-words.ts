@@ -104,15 +104,31 @@ export function isStatusText(value: string): boolean {
   return rest !== told && findRiskWord(rest) === null
 }
 
+/**
+ * 翻看用的：只是换一段看，单子、数据一点不动。不认得的按钮每点一次都问，翻一本账要点几十下，所以把常用的这几个认下来。
+ * 每加一行都写明为什么没后果；“确定”“完成”“保存”“关闭”这样到处有、办什么事看上下文的，不许加进来。
+ *
+ * 弹窗里问着话的时候不算，见 `mayAnswerDialog`。
+ */
+const viewingCommands = [
+  '首页', '末页', '尾页', '第一页', '最后一页', '上一页', '下一页', '上页', '下页', 'first page', 'last page', 'previous', 'previous page', 'prev', 'prev page', 'next page', // 翻页
+  '上一条', '下一条', '上一个', '下一个', '上一项', '下一项', '上一张', '下一张', // 换看前一张、后一张单子或者图
+  '上一屏', '下一屏', // 等于滚了一屏
+  '后退', '前进', // 回到刚才看的那一页
+  '上一周', '下一周', '上一月', '下一月', '上一年', '下一年', // 日历上的左右箭头，换看哪一段日子，不是选日子
+  '今天', '昨天', '本周', '上周', '本月', '上月', '下月', '今年', '去年', 'today', 'yesterday', // 报表、单子上面，换看哪一段日子的
+  '返回顶部', '回到顶部', 'back to top', // 滚回这一页的最上面，没有离开这一页
+  '更多', '查看更多', '显示更多', '加载更多', 'more', 'show more', 'see more', 'load more', // 往下多列出几条
+] as const
+
 /** 点了只是看、翻、打开一个空白的，或者能再改回来的。加词前先想：在随便哪个软件里点它，都不会办成一件事。 */
 const harmlessCommands: ReadonlySet<string> = new Set([
-  '新增', '新建', '添加', '增加', '新增一行', '增加一行', '添加一行', '新增行', '添加行', '增行', '加行', '查询', '搜索', '查找', '检索', '筛选', '高级筛选', '过滤', '排序', '刷新', '取消', '关闭', '返回', '后退', '前进',
-  '展开', '收起', '折叠', '展开全部', '全部展开', '收起全部', '全部收起', '首页', '末页', '尾页', '第一页', '最后一页', '上一页', '下一页', '上一条', '下一条', '上一个', '下一个', '上一项', '下一项', '上页', '下页',
-  '详情', '查看', '查看详情', '查看更多', '更多', '显示更多', '预览', '放大', '缩小', '编辑', '修改', '保存', '暂存', '保存草稿', '存草稿', '全选', '全不选', '取消全选', '反选', '帮助', '关于', '文件', '视图', '插入', '工具',
-  '窗口', '今天', '昨天', '本周', '上周', '本月', '上月', '下月', '今年', '去年',
-  'new', 'add', 'add row', 'search', 'find', 'filter', 'sort', 'refresh', 'cancel', 'close', 'back', 'expand', 'collapse', 'expand all', 'collapse all', 'previous', 'previous page', 'next page',
-  'first page', 'last page', 'more', 'show more', 'see more', 'details', 'view', 'view details', 'preview', 'zoom in', 'zoom out', 'edit', 'save', 'save draft', 'select all', 'help', 'about', 'file',
-  'insert', 'tools', 'window', 'today', 'yesterday',
+  ...viewingCommands,
+  '新增', '新建', '添加', '增加', '新增一行', '增加一行', '添加一行', '新增行', '添加行', '增行', '加行', '查询', '搜索', '查找', '检索', '筛选', '高级筛选', '过滤', '排序', '刷新', '返回',
+  '展开', '收起', '折叠', '展开全部', '全部展开', '收起全部', '全部收起', '详情', '查看', '查看详情', '预览', '放大', '缩小', '编辑', '修改', '保存', '暂存', '保存草稿', '存草稿', '全选', '全不选', '取消全选', '反选', '帮助', '关于', '文件', '视图', '插入', '工具',
+  '窗口',
+  'new', 'add', 'add row', 'search', 'find', 'filter', 'sort', 'refresh', 'back', 'expand', 'collapse', 'expand all', 'collapse all', 'details', 'view', 'view details', 'preview', 'zoom in', 'zoom out', 'edit', 'save', 'save draft', 'select all', 'help', 'about', 'file',
+  'insert', 'tools', 'window',
 ])
 
 /** 动词在前面，后面是个东西：“新增客户”“查询库存”。东西里带着有后果的词、带着“并”“后”的，不算。 */
@@ -128,7 +144,20 @@ export function isHarmlessCommand(value: string): boolean {
   return thing !== undefined && !joinedCommand.test(thing) && findRiskWord(value) === null
 }
 
+const viewingNames: ReadonlySet<string> = new Set(viewingCommands)
+/** 弹窗里有一样，就当它在问话。宁可把“是否含税”这样的一格也当成在问。 */
+const questionWords = /[?吗呢么哪]|是否|要不要|是不是|能不能|可不可以|有没有|还是|\b(?:are you sure|whether|(?:do|would|will|shall|should|can|may) (?:you|we|i))\b/
+
+/** 弹窗里问着话，按翻看用的那几个就不是翻看，是答应它问的那件事。 */
+export function mayAnswerDialog(value: string, dialogText: string | null): boolean {
+  const name = commandName(value)
+  if (!dialogText || (!viewingNames.has(name) && !viewingNames.has(compactScreenText(name)))) return false
+  return questionWords.test(compactScreenText(dialogText)) || questionWords.test(normalizeScreenText(dialogText))
+}
+
 const cancelNames = /^(?:取消|cancel)$/
+/** 单子每一行、每张卡片上也有，点下去是取消订单、关闭订单，所以跟上面那个一起，只有在弹窗里才算退一步。“×”不在里面。 */
+const closeNames = /^(?:关闭|close)$/
 const leaveNames = /^(?:关闭|返回|稍后|稍后再说|稍后提醒|以后再说|下次再说|暂不|close|back|later|not now|maybe later|x|×|✕|✖)$/
 const declineNames = /^(?:否|不|不了|不用|不用了|不要|no|no thanks)$/
 const saveNames = /^(?:保存|save)$/
@@ -136,21 +165,29 @@ const saveNames = /^(?:保存|save)$/
 const keepWords = /保存|保留|留存|留着|备份|未存|丢失|丢弃|放弃|\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\b/
 const reversedWords = /取消|停止|中止|终止|撤销|不(?:删|要|再|付|用)|别|\b(?:cancel|abort|stop|don'?t|undo)\b/
 const cancelWords = /取消|\bcancel\b/
+/** 问的就是要不要关掉它：“要关闭这张单子吗？”上面的“关闭”是同意。 */
+const closeWords = /关闭|\bclose\b/
 const overwriteWords = /覆盖|替换|取代|同名|\b(?:overwrite|replace|already exists)\b/
 
 /**
  * 弹窗里退一步的那几个按钮。是不是真的退一步，要看弹窗问的是什么：问“要不要保存”，“否”就是把客户的东西丢了。
- * 给 null 是它不是这一类按钮。`dialogRisk` 是弹窗问的是删除还是付款。
+ * 给 null 是它不是这一类按钮。`dialogRisk` 是弹窗问的是删除还是付款，`inDialog` 是它就在这个弹窗里。
+ *
+ * “取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。别的都说不清：是不办了，还是取消那张单子。
  */
-export function readRetreat(value: string, dialogText: string | null, dialogRisk: 'payment' | 'delete' | null): 'safe' | 'loses-work' | 'unclear' | null {
+export function readRetreat(value: string, dialogText: string | null, dialogRisk: 'payment' | 'delete' | null, inDialog: boolean): 'safe' | 'loses-work' | 'unclear' | null {
   const name = commandName(value)
   const compact = compactScreenText(name)
   const asked = dialogText ? compactScreenText(dialogText) : ''
   const askedWords = dialogText ? normalizeScreenText(dialogText) : ''
   const mentions = (words: RegExp): boolean => words.test(asked) || words.test(askedWords)
-  if (cancelNames.test(name) || cancelNames.test(compact)) return mentions(cancelWords) ? 'unclear' : 'safe'
+  const isCalm = inDialog && asked !== '' && findRiskWord(askedWords) === null
+  if (cancelNames.test(name) || cancelNames.test(compact)) return isCalm && !mentions(cancelWords) ? 'safe' : 'unclear'
   if (saveNames.test(name) || saveNames.test(compact)) return mentions(overwriteWords) ? 'loses-work' : 'safe'
-  if (leaveNames.test(name) || leaveNames.test(compact)) return mentions(keepWords) ? 'loses-work' : 'safe'
+  if (leaveNames.test(name) || leaveNames.test(compact)) {
+    if (mentions(keepWords)) return 'loses-work'
+    return (isCalm && !mentions(closeWords)) || !(closeNames.test(name) || closeNames.test(compact)) ? 'safe' : 'unclear'
+  }
   if (!declineNames.test(name) && !declineNames.test(compact)) return null
   if (mentions(keepWords)) return 'loses-work'
   return dialogRisk && !mentions(reversedWords) ? 'safe' : 'unclear'
@@ -160,8 +197,8 @@ export const commandWords = { chinese: chineseWords.flatMap(({ words }) => words
 
 /** 助手照同样的词表和写法再核一遍，见 agent-rules.test-support.ts。 */
 export const commandRules = {
-  chinese: chineseWords, wholeName: [...wholeNameWords], statusLeads, statusTail, paymentStatusLeads, paymentStatusTails, paymentPlace, english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands],
+  chinese: chineseWords, wholeName: [...wholeNameWords], statusLeads, statusTail, paymentStatusLeads, paymentStatusTails, paymentPlace, english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands], viewing: [...viewingCommands],
   shortcutHint: shortcutHint.source, leadingMarks: leadingMarks.source, trailingMarks: trailingMarks.source, payAmount: payAmount.source, harmlessLeads: harmlessLeads.source, joinedCommand: joinedCommand.source,
-  cancelNames: cancelNames.source, leaveNames: leaveNames.source, declineNames: declineNames.source, saveNames: saveNames.source,
-  keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, overwriteWords: overwriteWords.source,
+  cancelNames: cancelNames.source, closeNames: closeNames.source, leaveNames: leaveNames.source, declineNames: declineNames.source, saveNames: saveNames.source,
+  keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, closeWords: closeWords.source, questionWords: questionWords.source, overwriteWords: overwriteWords.source,
 }

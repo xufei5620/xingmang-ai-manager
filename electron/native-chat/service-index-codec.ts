@@ -4,9 +4,10 @@ import { redactSecretPatterns } from '../redaction-patterns'
 import { CHAT_INTERACTION_MODES, CHAT_PERMISSION_MODES, CHAT_TURN_STOP_REASONS } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatIndex, ServiceProviderId } from './service-model'
+import { isPlainSkillName, maxSkillsPerMessage } from './skill-names'
 
 export const nativeChatIndexLimits = Object.freeze({
-  bytes: 8 * 1024 * 1024, conversations: 2_000, receipts: 10_000,
+  bytes: 8 * 1024 * 1024, conversations: 2_000, receipts: 10_000, skillTurns: 10_000,
   id: 256, requestId: 64, title: 256, preview: 80, folderIdentity: 128, label: 256, model: 256, effort: 64, projectPath: 4096,
 })
 
@@ -31,8 +32,9 @@ const firstVersionKeys = [
   'projectFolder', 'projectPath', 'createdAt', 'activeTurnId', 'lastStopReason', 'lastStopHasProgress', 'receipts',
 ]
 const secondVersionKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
-const conversationKeys = [...secondVersionKeys, 'retiredRequests']
-const currentVersion = 3
+const thirdVersionKeys = [...secondVersionKeys, 'retiredRequests']
+const conversationKeys = [...thirdVersionKeys, 'skillTurns']
+const currentVersion = 4
 
 function invalid(): never {
   throw new NativeChatIndexError('invalid')
@@ -87,8 +89,12 @@ function text(value: unknown, maximum: number): value is string {
   return value.length > 0 && value.trim() === value && !/[\x00-\x1f\x7f\ufffd]/.test(value) && withoutSecrets(value)
 }
 
+function plainId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= limits.id && /^[a-z0-9][a-z0-9_.-]*$/i.test(value) && !value.includes('..')
+}
+
 function id(value: unknown): value is string {
-  return text(value, limits.id) && /^[a-z0-9][a-z0-9_.-]*$/i.test(value) && !value.includes('..')
+  return text(value, limits.id) && plainId(value)
 }
 
 function windowsAlias(value: string): boolean {
@@ -148,6 +154,16 @@ function validateReceipts(receipts: unknown[], activeTurnId: string | null): voi
   if (activeTurnId !== null && !turns.has(activeTurnId)) invalid()
 }
 
+function validateSkillTurns(turns: unknown): void {
+  array(turns, limits.skillTurns)
+  for (const turn of turns) {
+    fields(turn, ['turnId', 'skillIds'])
+    const { turnId, skillIds } = turn
+    array(skillIds, maxSkillsPerMessage)
+    if (!plainId(turnId) || !skillIds.length || !skillIds.every(isPlainSkillName) || new Set(skillIds).size !== skillIds.length) invalid()
+  }
+}
+
 function validateIndex(value: unknown): asserts value is NativeChatIndex {
   fields(value, ['defaultProviderId', 'defaults', 'conversations'])
   if (value.defaultProviderId !== null && !isProvider(value.defaultProviderId)) invalid()
@@ -189,6 +205,7 @@ function validateIndex(value: unknown): asserts value is NativeChatIndex {
     available -= item.receipts.length
     validateReceipts(item.receipts, item.activeTurnId)
     if (typeof item.retiredRequests !== 'string' || !/^(?:[0-9a-f]{12})*$/.test(item.retiredRequests)) invalid()
+    validateSkillTurns(item.skillTurns)
   }
 }
 
@@ -208,14 +225,15 @@ export function encodeNativeChatIndex(owner: Owner, index: NativeChatIndex): str
 }
 
 // Checks nothing beyond what it needs: the result is validated like any other.
-function upgrade(index: unknown, version: 1 | 2): unknown {
+function upgrade(index: unknown, version: 1 | 2 | 3): unknown {
   if (!isRecord(index) || !Array.isArray(index.conversations)) invalid()
   return {
     ...index, conversations: index.conversations.map(item => {
-      fields(item, version === 1 ? firstVersionKeys : secondVersionKeys)
-      if (version === 2) return { ...item, retiredRequests: '' }
+      fields(item, version === 1 ? firstVersionKeys : version === 2 ? secondVersionKeys : thirdVersionKeys)
+      if (version === 3) return { ...item, skillTurns: [] }
+      if (version === 2) return { ...item, retiredRequests: '', skillTurns: [] }
       return {
-        ...item, retiredRequests: '', titleSource: item.title === '新对话' ? 'default' : 'customer', pinned: false, preview: null, folderIdentity: null,
+        ...item, retiredRequests: '', skillTurns: [], titleSource: item.title === '新对话' ? 'default' : 'customer', pinned: false, preview: null, folderIdentity: null,
         // It was not recorded then. Rather warn once too often about a charge.
         lastStopRequestSent: item.lastStopReason !== null,
       }
@@ -232,11 +250,11 @@ export function decodeNativeChatIndex(owner: Owner, content: string): NativeChat
     invalid()
   }
   if (!isRecord(value)) invalid()
-  const version = value.version === 1 || value.version === 2 ? value.version : currentVersion
+  const version = value.version === 1 || value.version === 2 || value.version === 3 ? value.version : currentVersion
   // Round-trip the complete private format, including the expected owner,
   // to reject duplicate keys, unexpected fields and future schema versions.
   if (!isRecord(value.index) || serialize(owner, value.index, version) !== content) invalid()
-  const index = version === 1 || version === 2 ? upgrade(value.index, version) : value.index
+  const index = version === currentVersion ? value.index : upgrade(value.index, version)
   validateIndex(index)
   return index
 }

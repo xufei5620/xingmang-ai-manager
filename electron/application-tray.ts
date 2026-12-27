@@ -161,6 +161,8 @@ export interface ApplicationTrayOptions {
   onInstallUpdate?: TrayAction
   /** 界面里已经能打开的页面，没列的菜单里不出。缺省 = 都能打开。 */
   offeredPages?: readonly TrayNavigationTarget[]
+  /** 要登录才能用的页面，没登录时那一项置灰。缺省 = 没登录也点得了（经典界面会带去登录）。 */
+  accountPages?: readonly TrayNavigationTarget[]
   /** 界面接得住「打开某个工具」。缺省 = 接得住；false 时「已安装的工具」不出。 */
   offersToolLaunch?: boolean
   /** 「关掉手机遥控」：开着的渠道全关，手机上收到的跟在设置里点关一样；缺省时那一项不出。 */
@@ -313,7 +315,7 @@ export function buildApplicationTrayMenu(
   snapshot: ApplicationTraySnapshot,
   actions: Pick<
     ApplicationTrayOptions,
-    'onOpen' | 'onLaunchTool' | 'onNavigate' | 'onQuit' | 'onAccelerationToggle' | 'onInstallUpdate' | 'onRemoteControlOff' | 'onRemoteControlOn' | 'offeredPages' | 'offersToolLaunch' | 'uiSwitchLabel' | 'onSwitchUi'
+    'onOpen' | 'onLaunchTool' | 'onNavigate' | 'onQuit' | 'onAccelerationToggle' | 'onInstallUpdate' | 'onRemoteControlOff' | 'onRemoteControlOn' | 'offeredPages' | 'accountPages' | 'offersToolLaunch' | 'uiSwitchLabel' | 'onSwitchUi'
   >,
   run: (action: TrayAction) => void,
   appName = '星芒AI管理工具',
@@ -350,7 +352,7 @@ export function buildApplicationTrayMenu(
         : [{ label: '尚未安装工具', enabled: false }],
     }]),
     ...accelerationItems(snapshot.acceleration, actions.onAccelerationToggle, run),
-    ...(offers('topup') ? [{ label: '充值', click: () => navigate('topup') }] : []),
+    ...(offers('topup') ? [{ label: '充值', ...(!snapshot.signedIn && actions.accountPages?.includes('topup') ? { enabled: false } : {}), click: () => navigate('topup') }] : []),
     ...(offers('updates') || installable ? [updateItem(snapshot.update, actions.onInstallUpdate, navigate, run)] : []),
     ...(offers('settings') ? [{ label: '设置', click: () => navigate('settings') }] : []),
     ...(actions.uiSwitchLabel && actions.onSwitchUi

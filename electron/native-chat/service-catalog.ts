@@ -60,12 +60,20 @@ export interface NativeChatCatalog extends Pick<ChatDomainService,
   ): CatalogResult<ChatProviderOptionsSnapshot>
   /** Drop what is known about one tool, or about all of them. */
   forget(providerId?: ServiceProviderId): void
+  /** Keep what the tools have answered, but do not wait for the ones being asked right now: ask those anew. */
+  forgetUnanswered(): void
+  /** The list lacks the models of the account: it was read while the site could not be reached. */
+  lacksAccountModels(): boolean
+  /** Whether the account names its models now. Starts no tool. */
+  accountAnswers(lease: UiAccountLease): Promise<boolean>
 }
 
 const providers: readonly ServiceProviderId[] = ['dsh', 'codex', 'claude']
 // Asking a tool means starting it, which takes a second or two on Windows. The
 // home page alone asks several times, and every message once more.
 const knownFor = 5 * 60_000
+/** Failures that are an answer: asking again changes nothing until the customer does something. */
+const accountAnswered: ReadonlySet<string> = new Set(['UNAUTHENTICATED', 'ACCOUNT_SWITCHED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_CONFIGURED'])
 const preferenceFields = [
   'providerId', 'modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'pendingAttachmentIds',
 ]
@@ -185,13 +193,17 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     }
   }
 
-  const known = new Map<string, { readonly id: ServiceProviderId; readonly at: number; readonly answer: Promise<ChatProviderOption> }>()
+  const known = new Map<string, { readonly id: ServiceProviderId; readonly at: number; readonly answer: Promise<ChatProviderOption>; answered: boolean }>()
+
+  const unread = new Set<ServiceProviderId>()
 
   function forget(id?: ServiceProviderId): void {
     for (const [key, entry] of known) {
       if (!id || entry.id === id) known.delete(key)
     }
     deps.forgetTool?.(id)
+    if (id) unread.delete(id)
+    else unread.clear()
   }
 
   function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {
@@ -199,10 +211,10 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     const now = Date.now()
     const previous = known.get(key)
     if (previous && now >= previous.at && now - previous.at < knownFor) return previous.answer
-    const entry = { id, at: now, answer: ask(lease, id, folder) }
+    const entry = { id, at: now, answer: ask(lease, id, folder), answered: false }
     known.set(key, entry)
     // A tool that could not answer is asked again next time.
-    entry.answer.catch(() => { if (known.get(key) === entry) known.delete(key) })
+    entry.answer.then(() => { entry.answered = true }, () => { if (known.get(key) === entry) known.delete(key) })
     for (const [other, { at }] of known) {
       if (now - at >= knownFor) known.delete(other)
     }
@@ -226,7 +238,10 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     let models: readonly string[]
     try {
       models = await deps.listAccountModels(lease, id)
+      unread.delete(id)
     } catch (error) {
+      if (current(lease) && !(error instanceof NativeChatAdapterError && accountAnswered.has(error.code))) unread.add(id)
+      else unread.delete(id)
       // Also when the tool is missing: until the account answers, nobody knows whether
       // installing it would be of any use.
       if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw new CatalogFault(error.code)
@@ -280,6 +295,15 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
 
   return {
     forget,
+    forgetUnanswered() {
+      for (const [key, { answered }] of known) if (!answered) known.delete(key)
+    },
+    lacksAccountModels: () => unread.size > 0,
+    async accountAnswers(lease) {
+      const [id] = unread
+      if (!id) return true
+      return deps.listAccountModels(lease, id).then(() => true, () => false)
+    },
     listProviders(input) {
       return scoped(async (lease) => {
         const { items, selection } = await catalog(lease, input)

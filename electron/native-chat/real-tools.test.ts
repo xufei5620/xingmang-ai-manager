@@ -147,6 +147,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     windowsExecutionMode: 'same-user',
     attachments: {
       codec: { decode: () => null }, readLocalFile: async file => fs.readFileSync(file),
+      inspectFile: async (file, headBytes) => ({ size: fs.statSync(file).size, head: fs.readFileSync(file).subarray(0, headBytes) }),
       pickFiles: async () => ['picture.png', 'notes.txt'].map(name => path.join(project, name)),
       readClipboardImage: async () => null, readClipboardFiles: async () => [],
     },
@@ -270,34 +271,49 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
       })
 
       it.runIf(provider === 'codex')('says to start a new conversation once its pictures no longer fit, also for plain text', async () => {
-        const f = await start(provider, Array.from({ length: 12 }, () => ({ text: '看到了' })))
+        const f = await start(provider, Array.from({ length: 24 }, () => ({ text: '看到了' })))
         const id = await f.create()
         const failures = () => f.events.flatMap(event => event.type === 'turn-failed' ? [event] : [])
-        for (let sent = 0; sent < 10 && !failures().length; sent += 1) {
+        const sendPicture = async (chat: typeof f.chat, requestId: string) => {
           fs.writeFileSync(path.join(f.project, 'picture.png'), noisyPicture())
-          const { added } = take(await f.chat.selectAttachments({ conversationId: id }))
-          expect(await f.send(id, '看看这张', added)).toMatchObject({ outcome: 'accepted' })
+          const { added } = take(await chat.selectAttachments({ conversationId: id }))
+          return chat.submitTurn({ conversationId: id, clientRequestId: requestId, text: '看看这张', attachments: added, permissionMode: 'ask' }, 'home')
+        }
+        const tooLarge = { code: 'ATTACHMENT_LIMIT_EXCEEDED', customerMessage: expect.stringContaining('请新建对话'), retryable: false }
+        let sent = 0
+        let outcome = await sendPicture(f.chat, 'picture-0')
+        while (outcome.outcome === 'accepted' && sent < 20) {
           await f.idle()
+          sent += 1
+          outcome = await sendPicture(f.chat, 'picture-' + sent)
         }
-        const asked = f.requests.length
-        expect(asked).toBeGreaterThan(2)
-        await f.send(id, '那就只说话')
-        await f.idle()
-        expect(f.requests).toHaveLength(asked)
-        expect(failures()).toHaveLength(2)
-        for (const failure of failures()) {
-          expect(failure).toMatchObject({
-            stopReason: 'context-full', requestSent: false,
-            error: { code: 'ATTACHMENT_LIMIT_EXCEEDED', customerMessage: expect.stringContaining('请新建对话'), retryable: false },
-          })
-        }
-        // What was said can still be read after a restart.
+        // Refused before it was sent, so no answer has failed.
+        expect(outcome).toMatchObject({ outcome: 'not-sent', error: tooLarge })
+        expect(sent).toBeGreaterThan(9)
+        expect(f.requests).toHaveLength(sent)
+        expect(failures()).toEqual([])
+        // Nobody remembers the size after a restart, so there the gateway stops the message. It
+        // keeps no spare room: one more picture may still go through the first time.
         await f.chat.dispose()
-        const again = f.build()
+        let again = f.build()
         cleanups.push(() => again.dispose())
-        const { messages } = take(await again.getConversation({ conversationId: id }))
-        expect(messages.at(-1)).toMatchObject({ content: expect.any(String) })
-        expect(messages.some(({ content }) => content === '那就只说话')).toBe(true)
+        const events: ChatDomainEvent[] = []
+        const sendAfterRestart = async (requestId: string) => {
+          again.subscribe(event => events.push(event))
+          expect(await sendPicture(again, requestId)).toMatchObject({ outcome: 'accepted' })
+          await f.until(() => again.getActiveTurnCount() === 0)
+        }
+        await sendAfterRestart('after-restart')
+        if (!events.some(event => event.type === 'turn-failed')) {
+          await again.dispose()
+          again = f.build()
+          await sendAfterRestart('after-another-restart')
+        }
+        const total = f.requests.length
+        expect(events.find(event => event.type === 'turn-failed')).toMatchObject({ stopReason: 'context-full', requestSent: false, error: tooLarge })
+        expect(await again.submitTurn({ conversationId: id, clientRequestId: 'plain', text: '那就只说话', permissionMode: 'ask' }, 'home')).toMatchObject({ outcome: 'not-sent', error: tooLarge })
+        expect(f.requests).toHaveLength(total)
+        expect(take(await again.getConversation({ conversationId: id })).messages.at(-1)).toMatchObject({ content: expect.any(String) })
       })
 
       it('names the files before changing them', async () => {

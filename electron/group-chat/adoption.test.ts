@@ -218,6 +218,43 @@ describe('adopting a version', () => {
     expect(read('a')).toBe('mine')
   })
 
+  it('finishes keeping both when the name is already as long as the system allows, also more than once', async () => {
+    const letter = process.platform === 'win32' ? '测' : 'a'
+    const name = `${letter.repeat(250)}.html`
+    const base = put(target, { [name]: 'old' })
+    fs.writeFileSync(path.join(target, name), 'mine')
+    const copies: string[] = []
+    for (const content of ['ai 1', 'ai 2']) {
+      const { plan } = await adopt(base, put(versionFiles, { [name]: content }))
+      const [{ copyName }] = plan.conflicts
+      copies.push(copyName)
+      expect(copyName.endsWith('.html')).toBe(true)
+      expect(read(copyName)).toBe(content)
+    }
+    expect(new Set(copies).size).toBe(2)
+    expect(read(name)).toBe('mine')
+  })
+
+  it('reports a place it cannot look at, and gives up after many copies, instead of searching on', async () => {
+    const base = put(target, { 'a.txt': 'old' })
+    fs.writeFileSync(path.join(target, 'a.txt'), 'mine')
+    const version = put(versionFiles, { 'a.txt': 'ai' })
+    const plan = () => planAdoption({ targetRoot: target, displayName: 'Codex', base, version, ledger: emptyLedger })
+    const lstat = fs.lstatSync.bind(fs)
+    let looked = 0
+    let answer = (): unknown => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) }
+    vi.spyOn(fs, 'lstatSync').mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (!String(file).includes('（Codex')) return lstat(file, options)
+      looked += 1
+      return answer()
+    }) as typeof fs.lstatSync)
+    await expect(plan()).rejects.toMatchObject({ code: 'FILE_IN_USE', message: expect.stringContaining('a.txt') })
+    expect(looked).toBe(1)
+    answer = () => lstat(target)
+    await expect(plan()).rejects.toMatchObject({ code: 'STORAGE_FAILED', message: expect.stringContaining('副本过多') })
+    expect(looked).toBe(1001)
+  })
+
   it('goes back after losing power halfway, and cleans up the half-written file', async () => {
     const base = put(target, { a: 'old', b: 'old' })
     const { adoptionRoot, journal } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))

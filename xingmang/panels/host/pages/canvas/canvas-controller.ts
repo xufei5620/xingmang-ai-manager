@@ -43,6 +43,10 @@ export interface UpscaleState {
 export interface CanvasViewState {
   readonly section: CanvasSection
   readonly overview?: CanvasOverview
+  /** 素材文件夹好好的、进来过一次。之后才坏的，手上正做着的那一页不收走。 */
+  readonly entered: boolean
+  /** 客户自己点开了选素材文件夹那一页，选好了就回到手上的画布。 */
+  readonly choosingFolder: boolean
   /** 连开头都没读出来，整页只给一句话和重试。 */
   readonly problem?: string
   readonly online: boolean
@@ -51,6 +55,8 @@ export interface CanvasViewState {
   /** 正在抄的那一张旧画布。 */
   readonly importingClassicId?: string
   readonly board?: BoardSnapshot
+  /** 没存成的画布，眼前这一张也算。关掉软件就没了，要一直找得到。 */
+  readonly unsaved: readonly BoardSnapshot[]
   readonly options: CanvasGenerationOptions
   readonly selections: CanvasSelections
   /** 正在登记一次会扣费的生成，这时再点不算。 */
@@ -79,9 +85,15 @@ const idleEdit: EditState = { tool: 'mask', local: [], cutout: { running: false 
 
 function startState(): CanvasViewState {
   return {
-    section: 'all', online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, selections: settleSelections(noOptions), submitting: false, unresolved: false,
+    section: 'all', entered: false, choosingFolder: false, unsaved: [], online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, selections: settleSelections(noOptions), submitting: false, unresolved: false,
     turns: { image: [], edit: [], kit: [] }, prompt: '', references: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [],
   }
+}
+
+/** 素材文件夹用不了，没有地方放：没进来过的、要新画的、看列表的都先请客户选好。手上画着的不收走，不然没存上的就看不到了。 */
+export function needsFolder({ overview, entered, choosingFolder, section, board }: CanvasViewState): boolean {
+  if (!overview || overview.folderReady) return false
+  return !entered || choosingFolder || section === 'all' || (section === 'board' && board?.history.present.nodes.length === 0)
 }
 
 /** 自动存盘不叫列表重读，封面跟着手上的内容走。 */
@@ -123,6 +135,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   /** 客户点了「重新生成」才走的那一次。 */
   let payAgain: (() => void) | undefined
   const sessions = new Map<string, BoardSession>()
+  /** 放了东西、一次都没存成的新画布，还没有编号，进不了上面那一份。 */
+  const drafts = new Set<BoardSession>()
   const listeners = new Set<() => void>()
   /** 换画布时画板整个重来，复制的那几格放在这里才能贴到另一张上。换了账号这一份也跟着没了。 */
   const clipboard: BoardClipboard = { current: null }
@@ -159,8 +173,15 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     const result = await ask(() => work(current))
     if (current !== api) return false
     if (result.ok) accept(result.data)
-    else if (!quiet) refuse(result.error)
+    else {
+      if (result.error.code === 'FOLDER_NOT_READY') folderLost()
+      if (!quiet) refuse(result.error)
+    }
     return result.ok
+  }
+
+  function folderLost(): void {
+    if (state.overview?.folderReady) set({ overview: { ...state.overview, folderReady: false } })
   }
 
   const loadProjects = () => load((current) => current.listProjects(), (projects) => set({ projects }))
@@ -216,14 +237,29 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   async function start(fresh: boolean): Promise<void> {
     const result = await ask(() => requireApi().getOverview())
     if (!result.ok) return set({ problem: result.error.customerMessage })
-    set({ overview: result.data, problem: undefined })
+    const { folderReady } = result.data
+    set({ overview: result.data, entered: state.entered || folderReady, choosingFolder: state.choosingFolder && !folderReady, problem: undefined })
+    // 文件夹还用不了，列表、型号读了也是报错，请客户先选好。
+    if (!folderReady) return
     await Promise.all([loadProjects(), loadClassic(), result.data.features.image ? loadOptions() : undefined])
     if (fresh) await refreshTurns()
   }
 
-  /** 眼前那张新画布一次都没存成过时，还不在 `sessions` 里，要存的时候不能漏了它。 */
+  /** 素材文件夹换了、好了、坏了，整个重新对一遍。能用了就把没存的存上，刚才没读到的补回来。 */
+  async function checkFolder(): Promise<void> {
+    if (!state.overview) return
+    pictures.retryMissing()
+    await start(true)
+  }
+
+  /** 一次都没存成过的还不在 `sessions` 里，要存的时候不能漏了它们。 */
   function openBoards(): ReadonlySet<BoardSession> {
-    return new Set([...sessions.values(), ...(session ? [session] : [])])
+    return new Set([...sessions.values(), ...drafts, ...(session ? [session] : [])])
+  }
+
+  function listUnsaved(): readonly BoardSnapshot[] {
+    const unsaved = [...openBoards()].filter((board) => board.isUnsaved() && (board.read().saveProblem !== undefined || (drafts.has(board) && board !== session))).map((board) => board.read())
+    return unsaved.length === state.unsaved.length && unsaved.every((board, index) => board === state.unsaved[index]) ? state.unsaved : unsaved
   }
 
   /** 接口断过一次，中间的事件收不到，打开着的都重新对一遍。 */
@@ -304,7 +340,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   function openSession(next: BoardSession): void {
     opening += 1
     session = next
-    set({ section: 'board', board: next.read() })
+    set({ section: 'board', board: next.read(), choosingFolder: false, unsaved: listUnsaved() })
   }
 
   function createSession(opened?: Parameters<typeof createBoardSession>[1]): BoardSession {
@@ -312,10 +348,17 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       api: requireApi,
       changed() {
         const { projectId } = created.read()
-        if (projectId && !sessions.has(projectId)) remember(projectId, created)
-        set({ ...(session === created ? { board: created.read() } : {}), projects: withCover(state.projects, created.read()) })
+        // 换了素材文件夹另建一份的，编号也换了。
+        for (const [id, board] of sessions) if (board === created && id !== projectId) sessions.delete(id)
+        if (projectId) {
+          drafts.delete(created)
+          if (!sessions.has(projectId)) remember(projectId, created)
+        } else if (created.isEmpty()) drafts.delete(created)
+        else drafts.add(created)
+        set({ ...(session === created ? { board: created.read() } : {}), projects: withCover(state.projects, created.read()), unsaved: listUnsaved() })
       },
       full: () => notify({ text: boardFullText }),
+      folderLost,
       pictureSize: (assetId) => pictures.load(assetId, 'thumbnail'),
     }, opened)
     if (opened) remember(opened.projectId, created)
@@ -327,15 +370,15 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     sessions.set(projectId, board)
     for (const [oldId, old] of sessions) {
       if (sessions.size <= keptSessions) break
-      if (old === session || old === board) continue
-      void old.flush()
+      // 没存上的不能放掉，盘上没有它。
+      if (old === session || old === board || old.isUnsaved()) continue
       sessions.delete(oldId)
     }
   }
 
   /** `left` 是读完时客户已经去了别处，没有打开。 */
   async function openBoard(id: string): Promise<'opened' | 'failed' | 'left'> {
-    const known = sessions.get(id)
+    const known = sessions.get(id) ?? [...drafts].find((draft) => draft.read().key === id)
     if (known && known.read().saveProblem !== 'changed-elsewhere') {
       openSession(known)
       return 'opened'
@@ -447,7 +490,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       if (!current) return
       const { projectId, saveProblem } = current.read()
       if (saveProblem === 'changed-elsewhere' && projectId) await openBoard(projectId)
-      else await current.save()
+      else if (await current.save()) return
+      // 是文件夹的事，直接带客户去选；别的（硬盘满了之类）说清楚为什么。
+      else if (state.overview?.folderReady === false) set({ choosingFolder: true })
+      else notify({ text: current.saveFailure() ?? '画布没有存上，请稍后再试。' })
     },
     async duplicate() {
       const stillWanted = claimOpening()
@@ -470,16 +516,22 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const { projectId } = current.read()
       if (!projectId) {
         if (session === current) session = undefined
-        set({ section: 'all', board: session?.read() })
+        drafts.delete(current)
+        set({ section: 'all', board: session?.read(), unsaved: listUnsaved() })
         // 一次都没存上，盘上没有它：东西还在手里，撤销就是重新打开。
-        if (!current.isEmpty()) notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => openSession(current) })
+        if (!current.isEmpty()) {
+          notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => {
+            drafts.add(current)
+            openSession(current)
+          } })
+        }
         return
       }
       await load((latest) => latest.deleteProject({ projectId }), () => {
         current.close()
         sessions.delete(projectId)
         if (session === current) session = undefined
-        set({ section: 'all', board: session?.read(), projects: state.projects.filter((project) => project.projectId !== projectId) })
+        set({ section: 'all', board: session?.read(), unsaved: listUnsaved(), projects: state.projects.filter((project) => project.projectId !== projectId) })
         void loadClassic()
         notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => void load((latest) => latest.restoreProject({ projectId }), () => {
           void loadProjects()
@@ -847,18 +899,14 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         if (state.section === 'assets' || state.section === 'upscale') void loadAssets()
         return
       case 'local-work-finished': return finishLocalWork(event)
-      case 'folder-changed': {
-        pictures.retryMissing()
-        if (state.overview) set({ overview: { ...state.overview, folderReady: event.folderReady } })
-        if (event.folderReady) void start(true)
-      }
+      case 'folder-changed': return void checkFolder()
     }
   }
 
   function open(section: CanvasSection): void {
     // 点左栏的「新画布」会回到没存过的那一张。
     if (section === 'board' && !session) return newBoard()
-    set({ section })
+    set({ section, choosingFolder: false })
     if (section === 'all') {
       void loadProjects()
       void loadClassic()
@@ -868,8 +916,13 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     if (section === 'templates') void loadTemplates()
   }
 
+  /** 有没存的马上存，等都存过一遍。存没存上看 `countUnsaved`。 */
+  async function saveAll(): Promise<void> {
+    await Promise.all([...openBoards()].map((board) => board.flush()))
+  }
+
   function flush(): void {
-    for (const current of openBoards()) void current.flush()
+    void saveAll()
   }
 
   return {
@@ -897,7 +950,12 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         unsubscribe()
       }
     },
-    retry: () => void start(false),
+    retry: () => void start(state.entered),
+    checkFolder,
+    chooseFolder: () => set({ choosingFolder: true }),
+    /** 手上有几个画布的样子还没到硬盘上。换人、退出、关软件之前要问。 */
+    countUnsaved: () => [...openBoards()].filter((board) => board.isUnsaved()).length,
+    saveAll,
     answerUnresolved,
     setOnline: (online: boolean) => set({ online }),
     flush,

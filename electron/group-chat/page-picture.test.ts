@@ -1,7 +1,7 @@
 import type { BrowserWindow, BrowserWindowConstructorOptions, Session } from 'electron'
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
-import { isolatedWindowArguments } from '../isolated-window'
+import { isolatedWindowArguments, isolatedWindowPreload } from '../isolated-window'
 import { buildPageAddress, clampPageHeight, createPagePictureMaker, describePageFile, isAllowedPageRequest, resolvePageFile, type PagePictureRequest } from './page-picture'
 
 vi.mock('electron', () => ({ BrowserWindow: class {}, session: {} }))
@@ -69,13 +69,14 @@ describe('page addresses', () => {
 })
 
 describe('createPagePictureMaker', () => {
-  it('opens a hidden sandboxed window without a preload in a throwaway partition, and closes it', async () => {
+  it('opens a hidden sandboxed window that gives the page nothing, in a throwaway partition, and closes it', async () => {
     const { maker, session, contents, window, partitions, windowOptions } = createFakes()
     expect(await maker.draw(request)).toMatchObject({ bytes: Buffer.from('picture'), width: 1120, height: 900 })
     await maker.draw(request)
     const [options] = windowOptions
     expect(options).toMatchObject({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, webviewTag: false, disableDialogs: true } })
-    expect(options?.webPreferences).not.toHaveProperty('preload')
+    // 这一段只拿走接口，见 isolated-window-preload.test.ts。
+    expect(options?.webPreferences).toMatchObject(isolatedWindowPreload)
     expect(new Set(partitions).size).toBe(2)
     expect(partitions.some((name) => name.startsWith('persist:'))).toBe(false)
     expect(session.setProxy).toHaveBeenCalledWith({ mode: 'fixed_servers', proxyRules: 'http://127.0.0.1:9', proxyBypassRules: '<-loopback>' })

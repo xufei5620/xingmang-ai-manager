@@ -1,7 +1,7 @@
 import { clipboard } from 'electron'
 import { accountKeyAmount } from '../../account-key-quota'
 import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
-import { accountKeyNameMaxBytes, cliCatalog, accountKeyNameTooLongMessage, utf8Length, type ProviderId } from '../../catalog'
+import { accountKeyNameMaxBytes, cliCatalog, accountKeyNameTooLongMessage, managedCliKeyProfiles, providerIds, utf8Length, type ProviderId } from '../../catalog'
 import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
 import type { NewApiAccountKey } from '../../new-api-client'
 import type { RelayBackendClient } from '../../relay-backend'
@@ -11,6 +11,7 @@ import type {
   UiAccessChangedEvent,
   UiAccessEntry,
   UiAccessErrorCode,
+  UiAccessModelScope,
 } from '../../ui-bridge/core/access-contract'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
@@ -33,10 +34,55 @@ export function readMaskedTail(masked: string): string {
   return /[*•.…]([A-Za-z0-9_-]+)$/.exec(masked)?.[1].slice(-tailLength) ?? ''
 }
 
+/** 星芒自己签的那几把用的是固定的英文名，列表里换成说得清的；别的名字是客户起的，一个字不动。 */
+function describeEntryName(name: string): string {
+  if (/^xingmang-chat(?:-|$)/.test(name)) return 'AI 对话（自动创建）'
+  const provider = providerIds.find((id) => managedCliKeyProfiles[id].keyName === name)
+  return provider ? `${toolNames[provider]}（自动创建）` : name
+}
+
+const scopeLabels: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^default$/i, '默认模型'],
+  [/^auto$/i, '自动选择'],
+  [/claude/i, 'Claude 模型'],
+  [/gpt|codex/i, 'GPT 模型'],
+  [/grok/i, 'Grok 模型'],
+  [/gemini/i, 'Gemini 模型'],
+]
+
+/** 账号自己那个分组，站点写的说明就是这几个字，看不出是什么。 */
+const ownGroupDescription = /^(?:user group|用户分组)$/i
+
+/** 除了这一家的名字什么都没多说的说明。 */
+const bareDescription = /^(?:default(?: group)?|auto|claude|gpt|codex|grok|gemini)$/i
+/** 专做图片、视频这些的，不能写成那一家的全部模型。 */
+const specialPurpose = /image|video|audio|speech|embed/i
+
+function describeKnownScope(name: string): string | undefined {
+  const matches = scopeLabels.filter(([pattern]) => pattern.test(name))
+  return matches.length === 1 && !specialPurpose.test(name) ? matches[0][1] : undefined
+}
+
+/** 站点那边有中文说明就用它的，没有才按认得的名字写；说明里还写了别的、名字说不准是哪一家的，照原样。两个写出来一样时带上原名，不然分不清选的是哪个。 */
+export function describeModelScopes(groups: ReadonlyArray<{ name: string; description: string }>): UiAccessModelScope[] {
+  const labels = groups.map(({ name, description }) => {
+    const own = ownGroupDescription.test(description.trim())
+    const written = own ? '' : description.trim()
+    const chinese = [written, name].find((text) => /\p{Script=Han}/u.test(text))
+    const bare = !written || written === name || bareDescription.test(written)
+    return chinese ?? (bare ? describeKnownScope(name) : undefined) ?? (own ? '默认模型' : written || name)
+  })
+  return groups.map(({ name }, index) => {
+    const label = labels[index]
+    const repeated = label !== name && labels.filter((other) => other === label).length > 1
+    return { scopeId: name, label: repeated ? `${label}（${name}）` : label }
+  })
+}
+
 export function toAccessEntry(entry: NewApiAccountKey, quotaPerUnit: number | null): UiAccessEntry {
   return {
     entryId: String(entry.id),
-    name: entry.name,
+    name: describeEntryName(entry.name),
     tail: readMaskedTail(entry.maskedKey),
     usedAmount: quotaPerUnit === null ? null : accountKeyAmount(entry.usedQuota, quotaPerUnit),
     status: statusByCode[entry.status] ?? 'disabled',
@@ -153,7 +199,7 @@ export function createAccessRuntime(
         const account = requireAccount()
         const groups = await client.listUsableGroups()
         account.assertCurrent()
-        return groups.map(({ name, description }) => ({ scopeId: name, label: description.trim() || name }))
+        return describeModelScopes(groups)
       }),
       create: ({ name, scopeId, validDays }) => settle('create', new AccessError('UNCONFIRMED', '未能确认是否创建成功，请查看列表后再决定是否重试'), async () => {
         const account = requireAccount()

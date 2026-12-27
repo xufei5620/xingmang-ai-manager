@@ -79,6 +79,25 @@ export default function register({ check, open }) {
     await goBack.waitFor({ state: 'detached' })
   })
 
+  check('keeps every character of a long paste, and passes a pasted picture on instead of ignoring it', async (page) => {
+    for (const [scenario, label] of [['1新建', '输入你的需求'], ['5已完成', null]]) {
+      await openGroupChat(scenario)
+      const box = label ? page.getByLabel(label) : page.locator('.group-chat-composer input')
+      await box.fill('测'.repeat(5000))
+      await box.press('ControlOrMeta+a')
+      await box.press('ControlOrMeta+x')
+      assert.equal(await box.inputValue(), '')
+      await box.press('ControlOrMeta+v')
+      assert.equal(await box.inputValue(), '测'.repeat(5000))
+      const taken = await box.evaluate((element) => {
+        const clipboardData = new DataTransfer()
+        clipboardData.items.add(new File([new Uint8Array(8)], 'a.png', { type: 'image/png' }))
+        return !element.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
+      })
+      assert.equal(taken, true, scenario)
+    }
+  })
+
   check('the last of several versions can be scrolled to from the list on the left', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await openGroupChat('4进行中')

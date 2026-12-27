@@ -4,6 +4,7 @@ import type { FeatureId } from '../../app/features'
 import { settingsSectionIds, settingsSections, type SettingsSectionId } from '../../app/settings'
 import type { UiDomainApis } from '../bridge'
 import type { HostPageProps, UiDomainId } from '../pages/define'
+import type { UnsavedWork } from '../unsaved-work'
 
 /** 从一页带到另一页的东西。只在那一页打开时用一次。 */
 export type SettingsIntent =
@@ -24,6 +25,8 @@ export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> exte
   readonly readyDomains: readonly string[]
   /** 正在答的对话有几段。退出登录、重启更新会把它们停掉，要先说。 */
   readonly runningTaskCount: number
+  /** 还没存上的画布，退出登录就没了，要先存一次、再说。 */
+  readonly unsaved: Pick<UnsavedWork, 'count' | 'save'>
   readonly intent: SettingsIntent | null
   openSection(section: SettingsSectionId, intent?: SettingsIntent): void
 }
@@ -32,22 +35,30 @@ export interface HostSettingsDefinition<TDomain extends UiDomainId = UiDomainId>
   readonly section: SettingsSectionId
   /** 要用到的领域。有一个没接通，左边就没有这一项。 */
   readonly requires: readonly TDomain[]
+  /** 只管这台电脑、跟账号没关系的，没登录、没有网络时也打得开。用到的方法在主进程那边都要是 `login: 'optional'`。 */
+  readonly worksSignedOut?: boolean
   readonly Page: ComponentType<HostSettingsProps<TDomain>>
 }
 
 export interface HostSettingsPage {
   readonly section: SettingsSectionId
   readonly requires: readonly string[]
+  readonly worksSignedOut: boolean
   render(props: HostSettingsProps): ReactElement
 }
 
 export function defineSettingsPage<TDomain extends UiDomainId>(definition: HostSettingsDefinition<TDomain>): HostSettingsPage {
-  const { section, requires, Page } = definition
-  return { section, requires, render: (props) => createElement(Page, props) }
+  const { section, requires, worksSignedOut = false, Page } = definition
+  return { section, requires, worksSignedOut, render: (props) => createElement(Page, props) }
 }
 
 export function readySettingsPages(pages: Iterable<HostSettingsPage>, readyDomains: readonly string[]): HostSettingsPage[] {
   return [...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id)))
+}
+
+/** 登录好之前能打开的那几页。 */
+export function availableSettingsPages(pages: readonly HostSettingsPage[], authenticated: boolean): readonly HostSettingsPage[] {
+  return authenticated ? pages : pages.filter(({ worksSignedOut }) => worksSignedOut)
 }
 
 export function settingsFeatures(pages: readonly HostSettingsPage[]): FeatureId[] {

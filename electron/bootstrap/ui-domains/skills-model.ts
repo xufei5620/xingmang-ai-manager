@@ -57,7 +57,13 @@ const curatedCategories: Readonly<Record<string, SkillItemCategory>> = {
 }
 
 const kindNames: Readonly<Record<ProviderExtensionKind, string>> = { mcp: '连接', plugin: '插件', skill: '技能' }
-const maximumSummary = 300
+// 技能的说明最长一千来字，照全给；只拦不守规矩的超长内容。
+const maximumSummary = 2000
+
+function toSummary(description: string): string {
+  const text = description.trim()
+  return text.length > maximumSummary ? `${text.slice(0, maximumSummary - 1)}…` : text
+}
 
 function digest(...parts: readonly string[]): string {
   return createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 24)
@@ -148,10 +154,10 @@ export function buildSkillsTable(
       const key = `${item.kind}:${identity}`
       const draft = drafts.get(key) ?? {
         key, kind: item.kind, name: item.name, curated: null, copies: [],
-        summary: item.kind === 'mcp' ? '您自己添加的连接' : item.description.trim().slice(0, maximumSummary),
+        summary: item.kind === 'mcp' ? '您自己添加的连接' : toSummary(item.description),
       }
       drafts.set(key, draft)
-      if (!draft.summary && item.kind !== 'mcp') draft.summary = item.description.trim().slice(0, maximumSummary)
+      if (!draft.summary && item.kind !== 'mcp') draft.summary = toSummary(item.description)
       draft.copies.push({
         provider,
         item,

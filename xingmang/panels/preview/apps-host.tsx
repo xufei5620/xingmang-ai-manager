@@ -3,8 +3,9 @@ import { createRoot } from 'react-dom/client'
 import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot } from '../../core/messages-contract'
-import type { AddedWork, RecentWork, WorksDomainEvent } from '../../core/works-contract'
-import { createFakeBridge, createFakeSession } from '../host/fake-bridge'
+import type { AddedWork, RecentWork, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
+import type { TeamworkListItem } from '../../core/teamwork-contract'
+import { createFakeBridge, createFakeCatalog, createFakeProvider, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
 import type { XingmangUiBridgeApi } from '../host/bridge'
 
@@ -17,11 +18,18 @@ declare global {
       chosen: string | null
       setWaiting(bots: number): void
       failView(message: string): void
+      /** 光标在作品里时按了星芒的快捷键，由主程序认出来告诉界面。 */
+      pressInWork(shortcut: WorkShortcut): void
       switchAccount(): void
+      signOut(): void
+      expire(): void
       /** 在账号菜单里点另一个账号，断网没切成：主程序那边图片已经收掉了，还是同一个人，登录代次变了。 */
       switchFails: boolean
       /** 打开的网页里引用了网上的东西。 */
       wantsInternet: boolean
+      captureHangs: boolean
+      switchHangs: boolean
+      refused: string | null
     }
   }
 }
@@ -39,7 +47,7 @@ let waiting = 0
 const workListeners = new Set<(event: WorksDomainEvent) => void>()
 const messageListeners = new Set<(event: MessageCenterEvent) => void>()
 
-function emit(event: { type: 'changed' } | { type: 'view'; workId: string; state: 'open'; wantsInternet?: true } | { type: 'view'; workId: string; state: 'failed'; message: string }) {
+function emit(event: { type: 'changed' } | { type: 'view'; workId: string; state: 'open'; wantsInternet?: true } | { type: 'view'; workId: string; state: 'failed'; message: string } | { type: 'shortcut'; workId: string; shortcut: WorkShortcut }) {
   for (const listener of workListeners) listener({ ...event, sessionRevision: revision })
 }
 
@@ -60,6 +68,8 @@ const works = {
     calls.push(['import', input.from])
     const title = window.appsHost.chosen
     if (title === null) return ok({ workId: null })
+    // 选到打不开的文件，主程序说为什么，不留卡片。
+    if (window.appsHost.refused) return { ok: false as const, error: { code: 'NOT_A_PAGE', customerMessage: window.appsHost.refused, retryable: false } }
     const workId = `page-${added.length}`
     setAdded([...added, { id: workId, title, kind: 'web', inSidebar: false }])
     return ok({ workId })
@@ -82,6 +92,12 @@ const works = {
   async placeWork({ visible }: { visible: boolean }) {
     calls.push(['place', visible])
     return ok({ placed: opened !== null })
+  },
+  async captureWork() {
+    calls.push(['capture', opened])
+    if (window.appsHost.captureHangs) return new Promise(() => undefined)
+    const slot = document.querySelector('.works-slot')!.getBoundingClientRect()
+    return ok({ picture: opened === null ? null : drawPicture(slot.width, slot.height) })
   },
   async closeWork() {
     calls.push(['close', opened])
@@ -122,7 +138,36 @@ const messages = {
   },
 }
 
+const oldTeamwork: TeamworkListItem = {
+  teamworkId: 'team-old', conversationId: 'old', title: '整理旅行照片', status: 'completed', coordinatorProviderId: 'codex', folderName: '照片', updatedAt: '2026-12-26T00:00:00.000Z',
+}
+const teamwork = {
+  list: async () => ok([oldTeamwork]),
+  async create(input: { conversationId: string; text: string }) {
+    calls.push(['teamwork', input.text])
+    return ok({ teamworkId: 'team-new', conversationId: input.conversationId })
+  },
+  getByConversation: () => new Promise(() => undefined),
+  subscribe: () => () => undefined,
+}
+const taskRollback = { subscribe: () => () => undefined }
+
 const companion = { getOverview: () => new Promise(() => undefined), subscribe: () => () => undefined }
+
+/** 只为让设置、帮助这两处能打开，里面的内容一直在读。 */
+const alwaysReading = new Proxy({}, { get: (_target, name) => name === 'subscribe' ? () => () => undefined : () => new Promise(() => undefined) })
+
+/** 正式版里是主程序截下来的，这里现画一张。 */
+function drawPicture(width: number, height: number): string {
+  const canvas = Object.assign(document.createElement('canvas'), { width: Math.round(width), height: Math.round(height) })
+  const pen = canvas.getContext('2d')!
+  pen.fillStyle = '#fff7e8'
+  pen.fillRect(0, 0, canvas.width, canvas.height)
+  pen.fillStyle = '#22375a'
+  pen.font = '28px sans-serif'
+  for (let row = 0; row < 12; row += 1) pen.fillText(`今天买菜 ${row * 3 + 12} 元`, 40, 60 + row * 54)
+  return canvas.toDataURL('image/jpeg', 0.88)
+}
 
 function sessionOf(userId: number) {
   const session = createFakeSession({ userId, revision })
@@ -130,6 +175,7 @@ function sessionOf(userId: number) {
 }
 
 const fake = createFakeBridge({
+  chat: { listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex')])) },
   account: {
     getSession: async () => ok(sessionOf(7)),
     listSavedAccounts: async () => ok([
@@ -137,6 +183,7 @@ const fake = createFakeBridge({
       { savedAccountId: 's8', userId: 8, updatedAt: '2026-12-27T00:00:00.000Z', username: 'member-8', displayName: '客户乙', isCurrent: false, sessionExpired: false },
     ]),
     async switchSavedAccount() {
+      if (window.appsHost.switchHangs) return new Promise(() => undefined)
       opened = null
       revision += 1
       const session = sessionOf(window.appsHost.switchFails ? 7 : 8)
@@ -158,10 +205,14 @@ window.appsHost = {
   chosen: '记账小工具',
   switchFails: true,
   wantsInternet: false,
+  captureHangs: false,
+  switchHangs: false,
+  refused: null,
   setWaiting(bots) {
     waiting = bots
     for (const listener of messageListeners) listener({ type: 'changed', sessionRevision: 1, snapshot: messagesNow() })
   },
+  pressInWork: (shortcut) => { if (opened) emit({ type: 'shortcut', workId: opened, shortcut }) },
   failView: (message) => { if (opened) emit({ type: 'view', workId: opened, state: 'failed', message }) },
   switchAccount() {
     added = []
@@ -169,11 +220,19 @@ window.appsHost = {
     revision += 1
     fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: sessionOf(8) })
   },
+  expire() {
+    revision += 1
+    fake.emit.account({ type: 'session-expired', sessionRevision: revision, notice: { identifierHint: 'member-7' } } as never)
+  },
+  signOut() {
+    revision += 1
+    fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: null, revision }) })
+  },
 }
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok(['appCenter', 'works', 'messages', 'announcements', 'bots']), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
+  domains: { list: async () => ok(['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics']), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)

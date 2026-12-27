@@ -11,12 +11,14 @@ type CloseChoice = Exclude<CloseBehavior, 'ask'>
 interface CloseWindowDialogProps {
   platform: DesktopPlatform
   runningTaskCount: number
+  /** 还没存上的画布，退出就没了，留在后台还在。 */
+  unsavedBoardCount?: number
   /** `remember` 是勾了“不再询问”，设置里“关闭窗口时”跟着改。 */
   onConfirm(choice: CloseChoice, remember: boolean): void
   onClose(): void
 }
 
-export function CloseWindowDialog({ platform, runningTaskCount, onConfirm, onClose }: CloseWindowDialogProps) {
+export function CloseWindowDialog({ platform, runningTaskCount, unsavedBoardCount = 0, onConfirm, onClose }: CloseWindowDialogProps) {
   const [choice, setChoice] = useState<CloseChoice>('background')
   const [remember, setRemember] = useState(false)
   const busy = runningTaskCount > 0
@@ -27,6 +29,7 @@ export function CloseWindowDialog({ platform, runningTaskCount, onConfirm, onClo
   return (
     <SettingsSubdialog label="关闭窗口" width={440} top={210} className="small" onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant="primary" onClick={() => onConfirm(choice, remember)}>确定</Button></>}>
       <h2>关闭窗口</h2>
+      {unsavedBoardCount > 0 && <p className="settings-lead">有 {unsavedBoardCount} 个画布还没存上，退出星芒 AI 后就没了。可以点“取消”回去存好。</p>}
       <div className="settings-close-choices" role="radiogroup" aria-label="关闭窗口">
         {options.map(({ value, icon, label, detail }) => (
           <button key={value} type="button" role="radio" aria-checked={value === choice} onClick={() => setChoice(value)}>

@@ -123,7 +123,7 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
     return (
       <SettingsPage section="subscription">
         {current}
-        <div className="rec-card plan-none"><img src={emptyBird} height={150} alt="" /><b>暂无可购买的套餐</b><Button onClick={onRecharge}>余额充值</Button></div>
+        <div className="rec-card plan-none"><img src={emptyBird} height={150} alt="" /><b>暂无可购买的套餐</b>{subscriptions.length === 0 && <span>没有套餐也能使用，按用量从余额扣费</span>}<Button onClick={onRecharge}>余额充值</Button></div>
         {settings}
       </SettingsPage>
     )

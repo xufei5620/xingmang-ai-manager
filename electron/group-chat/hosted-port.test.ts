@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import { conversationTooLargeMessage } from '../native-chat/types'
 import { createHostedGroupChatPort } from './hosted-port'
 import type { GroupChatTurnEvent } from './port'
 
@@ -54,6 +55,14 @@ describe('group chat on top of the hosted chats', () => {
     expect(chats.turns).toHaveLength(0)
   })
 
+  it('says to start a new group chat, not a new conversation, once the pictures no longer fit', async () => {
+    const { chats, send } = await setUp()
+    vi.spyOn(chats.port, 'send').mockResolvedValue({
+      outcome: 'not-sent', error: { code: 'ATTACHMENT_LIMIT_EXCEEDED', customerMessage: conversationTooLargeMessage, retryable: false },
+    })
+    expect(await send()).toMatchObject({ status: 'rejected', failure: { customerMessage: expect.stringContaining('请新建群聊') } })
+  })
+
   it('sends nothing when an attachment cannot be read', async () => {
     const { chats, readImage, send } = await setUp()
     readImage.mockRejectedValueOnce(new Error('ENOENT /Users/x/photo.png'))
@@ -61,6 +70,14 @@ describe('group chat on top of the hosted chats', () => {
       status: 'rejected', failure: { code: 'INVALID_INPUT', customerMessage: '附件无法读取，请重新添加', retryable: false },
     })
     expect(chats.turns).toHaveLength(0)
+  })
+
+  it('counts the pictures by what was read, not by what the interface said', async () => {
+    const { chats, readImage, send } = await setUp()
+    readImage.mockResolvedValue({ bytes: new Uint8Array(2 * 1024 ** 2) })
+    expect(await send({ attachments: [photo, photo, photo, photo] })).toMatchObject({ status: 'rejected', failure: { customerMessage: '图片合计不能超过 6 MB，请减少图片' } })
+    expect(chats.turns).toHaveLength(0)
+    expect(await send({ attachments: [photo, photo, photo] })).toMatchObject({ status: 'accepted' })
   })
 
   it('picks a conversation up again after a restart, and knows that nothing was running', async () => {

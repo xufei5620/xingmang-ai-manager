@@ -56,7 +56,8 @@ function createFakeWorld(change = {}) {
 
 const inputOperations = new Set(['click', 'type_text', 'hotkey', 'scroll'])
 
-function runFakeAgent({ input, output, world, exit, beatMs = 1_000 }) {
+/** `onAnswered` 在一句回答整个进了管道以后叫，心跳不算。 */
+function runFakeAgent({ input, output, world, exit, onAnswered, beatMs = 1_000 }) {
   let held = ''
   let snapshot = 0
   let latest = []
@@ -64,7 +65,7 @@ function runFakeAgent({ input, output, world, exit, beatMs = 1_000 }) {
   const beat = beatMs > 0 ? setInterval(() => write({ event: 'beat' }), beatMs) : null
 
   function write(message) {
-    if (!output.destroyed && output.writable) output.write(`${JSON.stringify(message)}\n`)
+    if (!output.destroyed && output.writable) output.write(`${JSON.stringify(message)}\n`, message.seq === undefined ? undefined : onAnswered)
   }
 
   function describe(request) {
@@ -83,9 +84,9 @@ function runFakeAgent({ input, output, world, exit, beatMs = 1_000 }) {
     const at = params.at
     return {
       kind: 'observation', window, popup: null, foreground: owner, owner: at ? owner : null, session: 'unlocked', passwordVisible: false, fileDialog: false,
-      minimized: false, webAddress: null, control: at && at.ref ? world.controls.find(({ ref }) => ref === at.ref) ?? null : null, around: null, row: null,
-      rowMark: world.seen.row ? createHash('sha256').update(world.seen.row).digest('hex').slice(0, 32) : null,
-      focused: world.controls.find(({ focused }) => focused) ?? null, dialogText: null, ...world.seen,
+      minimized: false, webAddress: null, control: at && at.ref ? world.controls.find(({ ref }) => ref === at.ref) ?? null : null, around: null, unnamedBetween: false, aroundUnread: false, row: null,
+      rowDigest: world.seen.row ? createHash('sha256').update(world.seen.row).digest('hex').slice(0, 32) : null,
+      focused: world.controls.find(({ focused }) => focused) ?? null, dialogText: null, dialogUnread: false, controlInDialog: false, focusedInDialog: false, ...world.seen,
     }
   }
 
@@ -165,6 +166,8 @@ if (require.main === module) {
   if (mode === 'deaf') world.ignore = ({ op }) => op !== 'hello'
   if (mode === 'slow') world.before = ({ op }) => (op === 'observe' ? new Promise(() => undefined) : undefined)
   if (mode === 'dies') world.before = ({ op }) => { if (op === 'observe') process.exit(3) }
-  const agent = runFakeAgent({ input: process.stdin, output: process.stdout, world, exit: () => process.exit(0), beatMs: mode === 'quiet' ? 0 : 100 })
+  // 主进程那一半忙着、读不了管道的时候，从它给的文件有多长看得出回答到了几句。
+  const onAnswered = mode === 'counted' ? () => process.stderr.write('.') : undefined
+  const agent = runFakeAgent({ input: process.stdin, output: process.stdout, world, exit: () => process.exit(0), onAnswered, beatMs: mode === 'quiet' ? 0 : 100 })
   if (mode === 'garbage') setTimeout(() => agent.raw('oops\n'), 200)
 }

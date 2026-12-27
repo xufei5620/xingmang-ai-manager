@@ -1,7 +1,7 @@
 // npm 命令没成功时，从命令运行器的错误里挑出给客户看的那句（#1070 第 2 步从 system-service.ts 原样搬来）。
 // 装和卸载都用。npm-failure-reasons.ts 要进渲染层、碰不得 command-runner，所以这几个单放在这里。
 import { CommandRunnerError, redactCommandText } from './command-runner'
-import { npmDownloadTimedOutReason } from './npm-failure-reasons'
+import { npmDownloadTimedOutReason, npmFailureReasonFor } from './npm-failure-reasons'
 
 /**
  * 总时长到点和下载卡住被掐，对客户是一回事，都说这一句（渲染层按「超时」归成「下载超时」）。以前写的是
@@ -51,6 +51,21 @@ export function describeNpmCommandFailure(error: unknown): string {
 export function isMachineBoundNpmFailure(detail: string, writingFolderInUse: boolean): boolean {
   if (/\bENOSPC\b/.test(detail)) return true
   return writingFolderInUse && /\b(?:EBUSY|ETXTBSY|EPERM|EACCES)\b/.test(detail)
+}
+
+/**
+ * 换一个下载源可能就好：解析不了地址、连不上、断开、超时、404、429、5xx。原因只在 stderr 里，
+ * 命令运行器自己那句只有退出码（见上面 describeNpmCommandFailure）。
+ *
+ * 只认说得清的这几种。校验对不上不能换：那是下到的东西跟官方清单不一样，不是这个源不通。客户取消、
+ * 被安全检查拦下、磁盘满、没有权限、认不出来的，也都不换。
+ */
+export function isNpmSourceFailure(error: unknown): boolean {
+  if (!(error instanceof CommandRunnerError)) return false
+  if (error.code === 'TIMED_OUT') return true
+  if (error.code !== 'EXIT_NON_ZERO') return false
+  const reason = npmFailureReasonFor(npmFailureHighlights(error.stderr))
+  return reason?.kind === 'network' || reason?.kind === 'source' || reason?.code === 'E404'
 }
 
 /**

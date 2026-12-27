@@ -1,0 +1,15 @@
+/* 从应用中心进来的多 AI 分工：写任务，和最近做过的几项 */
+.teamwork-start-body { position: absolute; left: 0; right: 0; top: 62px; bottom: 0; }
+.teamwork-start-content { width: min(840px, 100% - 48px); margin: 0 auto; padding: clamp(24px, 12vh, 112px) 0 32px; }
+.teamwork-start-content > h2 { text-align: center; font-size: 28px; line-height: 1.4; }
+.teamwork-start-content > p { margin: 6px 0 24px; text-align: center; color: var(--ink-2); }
+.teamwork-start-content h3 { margin: 28px 2px 12px; font-size: 16px; }
+.teamwork-start-content ul { list-style: none; margin: 0; padding: 0; overflow: hidden; }
+.teamwork-start-content li + li { border-top: 1px solid var(--line); }
+.teamwork-start-content li > button { width: 100%; height: 52px; padding: 0 16px; display: flex; align-items: center; gap: 12px; text-align: left; transition: background .14s; }
+.teamwork-start-content li > button:hover { background: var(--fill); }
+.teamwork-start-content li > button:focus-visible { outline-offset: -2px; }
+.teamwork-start-content li svg { flex: none; color: var(--ink-2); }
+.teamwork-start-content li b { flex: 1; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-start-content li span { flex: 0 1 200px; min-width: 0; text-align: right; font-size: 14px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; }
+.teamwork-start-content li time { flex: none; font-size: 14px; color: var(--ink-3); font-variant-numeric: tabular-nums; }

@@ -15,7 +15,7 @@ interface AppShellProps {
   agentsRef?: RefObject<HTMLButtonElement | null>
   /** 进到应用里面时左侧栏收成图标，给应用自己的左栏让位置。 */
   insideApp?: boolean
-  /** 页面上有返回按钮时给，快捷键跟按钮是同一个动作：Alt ←，Mac 上是 ⌘ [。 */
+  /** 页面上有返回按钮时给，快捷键跟按钮是同一个动作：Alt ←，Mac 上是 ⌘ [。打开着网页作品时不给，免得误按把它关掉。 */
   onBack?(): void
   /** 页面顶上是整幅画面，窗口按钮改成浮在画上的样子。 */
   overHero?: boolean

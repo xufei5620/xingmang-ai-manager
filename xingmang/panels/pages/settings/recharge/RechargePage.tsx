@@ -8,7 +8,7 @@ import { MethodPicker, PayPanel } from '../purchase/PurchaseParts'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
 import { EmptyRecords, RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
-import { cleanCustomAmount, findCustomAmountProblem, formatTidyMoney, resolveTopupAmount, resolveTopupStep, type AmountChoice, type TopupMethod, type TopupQuote } from './recharge-view'
+import { cleanCustomAmount, describeTopupResult, findCustomAmountProblem, formatTidyMoney, resolveTopupAmount, resolveTopupStep, type AmountChoice, type TopupMethod, type TopupQuote } from './recharge-view'
 import '../records/records.css'
 import './recharge.css'
 
@@ -61,7 +61,8 @@ export function RechargePage(props: RechargePageProps) {
   const amount = resolveTopupAmount(choice, customAmount)
   const problem = findCustomAmountProblem(choice, customAmount)
   const step = resolveTopupStep({ amount, problem, minimum, method, quote, paying, currency: amountCurrency })
-  const showsResult = balance !== null && quote.status === 'ready' && (step.kind === 'pay' || paying)
+  const quoted = quote.status === 'ready' && (step.kind === 'pay' || paying) ? quote : null
+  const credited = quoted?.credited ?? null
 
   function act() {
     if (step.kind === 'pay' && amount !== null && method) return props.onPay(amount, method.id)
@@ -98,7 +99,8 @@ export function RechargePage(props: RechargePageProps) {
                 title="当前余额"
                 value={balance === null ? '—' : formatMoney(balance, balanceCurrency)}
                 resultLabel="充值后余额"
-                result={showsResult ? formatMoney(balance + quote.credited, balanceCurrency) : balance !== null && amount === null ? formatMoney(balance, balanceCurrency) : '—'}
+                result={balance !== null && credited !== null ? formatMoney(balance + credited, balanceCurrency) : balance !== null && amount === null ? formatMoney(balance, balanceCurrency) : '—'}
+                note={quoted && describeTopupResult(quoted, balanceCurrency)}
                 disabled={step.kind === 'blocked' || step.kind === 'working'}
                 onPay={act}
               >

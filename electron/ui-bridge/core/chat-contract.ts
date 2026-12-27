@@ -735,6 +735,8 @@ export type ChatErrorCode =
   | 'ATTACHMENT_LIMIT_EXCEEDED'
   | 'ATTACHMENT_NOT_FOUND'
   | 'SKILL_UNSUPPORTED'
+  /** 选好的技能在发送之前被移除、停用或改名了。这一条没有发出去，也没有扣费。 */
+  | 'SKILL_UNAVAILABLE'
   | 'CONVERSATION_NOT_FOUND'
   | 'CONVERSATION_READ_FAILED'
   /** 本机的对话列表打不开。原样留着，客户可以用 `resetConversationRecords` 保留旧文件、重新开始。 */
@@ -1142,6 +1144,47 @@ export type ChatDomainEvent =
     }
   | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
 
+/** 跟着那段字一起选好、这里留不住的一样东西。只有种类和给客户看的名字，没有位置。 */
+export interface ChatDraftExtra {
+  readonly kind: 'attachment' | 'skill' | 'folder'
+  readonly name: string
+}
+
+/** 输入框里还没发出去的字。附件、文件夹、技能本身不在里面，只记当时带着哪几样，下次好说要重新选。 */
+export interface ChatDraft {
+  /** null 是首页的输入框。 */
+  readonly conversationId: string | null
+  readonly text: string
+  /** `text` 当时带着的。没有就不写。 */
+  readonly extras?: readonly ChatDraftExtra[]
+  /** 已经交出去、说不准到没到的那一句。没有就不写。 */
+  readonly unconfirmedText?: string
+  /** `unconfirmedText` 当时带着的。没有就不写。 */
+  readonly unconfirmedExtras?: readonly ChatDraftExtra[]
+  /** 交出去之前，客户在这段对话最后已经连着说过几遍一样的话。没说过就不写。下次多出来一遍，才算这一句到了。 */
+  readonly unconfirmedRepeats?: number
+}
+
+/** 这些字是谁的。换账号时晚到的一次保存，凭它才不会记到新账号名下。 */
+export type ChatDraftOwner = Pick<UiAccountLease, 'siteId' | 'userId'>
+
+export interface ChatDraftsSnapshot {
+  readonly owner: ChatDraftOwner
+  /** 一段最多存多少个字。再长就不存，由界面当场说明，不截短。 */
+  readonly maxTextLength: number
+  readonly drafts: readonly ChatDraft[]
+}
+
+export interface ChatSaveDraftInput extends ChatDraft {
+  readonly owner: ChatDraftOwner
+}
+
+export interface ChatSaveDraftResult {
+  readonly kept: boolean
+  /** 没留住的原因：存满了，或者写不进这台电脑。 */
+  readonly problem?: 'no-room' | 'not-written'
+}
+
 export interface ChatDomainService {
   listProviders(input?: { readonly includeUnverified?: boolean }): Promise<UiResult<ChatProviderCatalogSnapshot, ChatErrorCode>>
   /**
@@ -1167,6 +1210,12 @@ export interface ChatDomainService {
   selectProjectFolder(
     input?: ChatSelectProjectFolderInput,
   ): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
+  /** 在系统的文件管理器里打开客户选好的文件夹。只收编号，位置由主程序自己找，也不还给界面。 */
+  openProjectFolder(input: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
+  /** 这个账号上次没发出去的字。只存在这台电脑上，每个账号各存各的。文件坏了当没有；正被别的程序占着时报 `CONVERSATION_READ_FAILED`，过一会儿再读。 */
+  listDrafts(): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>>
+  /** 每改一次叫一次，由主程序攒着写盘，写过了才回话。两段都是空的就清掉。`no-room` 时以前存的那一份也不留，免得回来时少了半截。 */
+  saveDraft(input: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>>
   listConversations(input?: {
     readonly providerId?: string
     readonly cursor?: string

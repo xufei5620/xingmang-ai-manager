@@ -9,7 +9,7 @@ import { CopyableText, EmptyRecords, Facts, RecordRow, RecordTableHead, RecordsF
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsHeading, SettingsRow } from '../records/SettingsRows'
 import { findProfile } from './invoice-draft'
-import { hasIssuedNumber, invoiceStatuses, invoiceTypeLabels, listAvailableOrders, sumOrders } from './invoice-view'
+import { describeAvailableCount, hasIssuedNumber, invoiceStatuses, invoiceTypeLabels, listAvailableOrders, sumOrders } from './invoice-view'
 import { InvoiceTypeChoice } from './InvoiceTypeChoice'
 import '../records/records.css'
 import './invoices.css'
@@ -137,7 +137,7 @@ export function InvoicesPage({ data, today, expandedId, busyRequestId, loadingMo
       <div className="rec-card invoice-available">
         <span className="invoice-mark large"><Icon name="receipt" size={23} /></span>
         <div><small>可开票金额</small><b>{formatFen(total)}</b></div>
-        <span>{enough ? `${available.length} 笔订单` : available.length > 0 ? `还差 ${formatFen(minimumMinor - total)} 可开票` : '暂无可开票订单'}</span>
+        <span>{enough ? describeAvailableCount(available) : available.length > 0 ? `还差 ${formatFen(minimumMinor - total)} 可开票` : '暂无可开票订单'}</span>
         <Button variant="primary" disabled={!enough} onClick={onCreate}>开发票</Button>
       </div>
       <SettingsHeading>开票设置</SettingsHeading>

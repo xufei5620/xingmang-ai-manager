@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { FirstRunInstallState, FirstRunPendingSendSnapshot } from '../../../core/first-run-contract'
 import { advanceBird, aimBird, hiddenBird, jumpHeight, resolveBirdMood, resolveBirdOffset } from './bird-motion'
-import { countBirds, describeInstall, formatGigabytes, readInstallView } from './install-copy'
-import { mergePendingAttachments, mergePendingText, readPendingMessage } from './pending-send'
+import { countBirds, describeInstall, describeSendFailure, describeStage, formatGigabytes, readInstallView } from './install-copy'
+import { mergePendingAttachments, mergePendingText, readPendingMessage, readSendFailure } from './pending-send'
 import type { InstallFailure, InstallView } from './types'
 
 function installState(patch: Partial<FirstRunInstallState>): FirstRunInstallState {
@@ -26,7 +26,20 @@ describe('reading the install state', () => {
     expect(readInstallView(installState({}), false)).toEqual({ status: 'installing', stage: 'download', percent: null })
     expect(readInstallView(installState({ progressPercent: Number.NaN }), false)).toMatchObject({ percent: null })
     expect(readInstallView(installState({ progressPercent: 36 }), false)).toEqual({ status: 'installing', stage: 'download', percent: 36 })
-    expect(readInstallView(installState({ progressPercent: 180 }), false)).toEqual({ status: 'installing', stage: 'install', percent: 100 })
+    expect(readInstallView(installState({ progressPercent: 180 }), false)).toMatchObject({ percent: 100 })
+  })
+
+  it('names the step the main process reports instead of guessing it from the number', () => {
+    expect(readInstallView(installState({ step: 'download', progressPercent: 96 }), false)).toEqual({ status: 'installing', stage: 'download', percent: 96 })
+    expect(readInstallView(installState({ step: 'install' }), false)).toEqual({ status: 'installing', stage: 'install', percent: null })
+    expect(readInstallView(installState({ phase: 'checking', step: 'runtime' }), false)).toMatchObject({ stage: 'runtime' })
+    expect(describeStage('download')).toBe('正在下载')
+  })
+
+  it('says an install was cut off by quitting, and offers to go on', () => {
+    const view = readInstallView(installState({ phase: 'idle', interrupted: true }), true)
+    expect(view).toEqual({ status: 'missing', interrupted: true })
+    expect(describeInstall(view!, 'DeepSeek', 'windows')).toMatchObject({ title: 'DeepSeek 上次没装完', actions: [{ id: 'install', label: '继续安装' }] })
   })
 
   it('says nothing while idle, unless the tool the customer chose was uninstalled', () => {
@@ -63,6 +76,13 @@ describe('install wording', () => {
     expect(describeInstall({ status: 'authorizing' }, 'DeepSeek', 'windows').title).toBe('等待 Windows 授权')
   })
 
+  it('says why permission is needed and what happens without it', () => {
+    const { title, detail } = describeInstall({ status: 'needs-authorization' }, 'DeepSeek', 'windows')
+    expect(title).toBe('安装 DeepSeek 需要 Windows 授权')
+    expect(detail).toBe('要先装好运行环境。不安装时，仍可使用其他已安装的 AI。')
+    expect(describeInstall({ status: 'needs-authorization' }, 'DeepSeek', 'macos').title).toBe('安装 DeepSeek 需要系统授权')
+  })
+
   it('offers a retry instead of an install while a tool is only out of reach', () => {
     const view = readInstallView(installState({ phase: 'idle', retryable: true, actionHint: 'retry' }), false)
     expect(describeInstall(view!, 'DeepSeek', 'windows')).toMatchObject({ title: 'DeepSeek 暂时无法连接', actions: [{ id: 'install', label: '重试' }] })
@@ -71,6 +91,8 @@ describe('install wording', () => {
   it('names what is still missing instead of blaming the service', () => {
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'MODEL_UNAVAILABLE' }), [])?.failure).toBe('model')
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'PERMISSION_MODE_REQUIRED' }), [])?.failure).toBe('permission')
+    for (const failureCode of ['SKILL_UNAVAILABLE', 'SKILL_UNSUPPORTED']) expect(readSendFailure({ phase: 'dispatch-failed', failureCode, actionHint: 'none' })).toBe('skill')
+    expect(describeSendFailure('skill')).toEqual({ title: '没有找到所选的技能', detail: '消息没有发送，请撤回后重新选择技能。' })
   })
 
   it('sends an account without administrator rights to one that has them', () => {
@@ -98,8 +120,10 @@ describe('install wording', () => {
 })
 
 describe('birds', () => {
-  it('brings out one more bird at every quarter and all of them when ready', () => {
-    expect([0, 24, 25, 50, 75, 100].map((percent) => countBirds({ status: 'installing', stage: 'download', percent }))).toEqual([1, 1, 2, 3, 4, 4])
+  it('brings out one more bird at every step, whatever the number of that step, and all of them when ready', () => {
+    for (const percent of [null, 0, 100]) {
+      expect((['runtime', 'download', 'install', 'configure'] as const).map((stage) => countBirds({ status: 'installing', stage, percent }))).toEqual([1, 2, 3, 4])
+    }
     expect(countBirds({ status: 'ready' })).toBe(4)
     expect(countBirds({ status: 'missing' })).toBe(0)
   })
@@ -127,6 +151,11 @@ describe('the one waiting message', () => {
 
   it('stops showing once it was sent, withdrawn, or belongs to another account', () => {
     for (const phase of ['none', 'dispatched', 'withdrawn', 'discarded-on-account-change'] as const) expect(readPendingMessage(pendingSend({ phase }), [])).toBeUndefined()
+  })
+
+  it('says which skills go with it', () => {
+    const { draft } = pendingSend({})
+    expect(readPendingMessage(pendingSend({ draft: { ...draft!, skillIds: ['周报整理', 'PDF 处理'] } }), [])).toMatchObject({ text: '生成周报', skillNames: ['周报整理', 'PDF 处理'] })
   })
 
   it('asks for a recharge only when the site said the balance ran out', () => {

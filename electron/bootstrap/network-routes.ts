@@ -8,6 +8,7 @@ import { relaySiteStatusProbeUrls, relayStatusProbeUrl } from '../relay-status-p
 import { parseChromiumProxyResult } from '../download-proxy'
 import { createSiteRouting } from '../proxy-bypass'
 import { createRelayLineFetch, createRelayObservedFetch } from '../relay-line-fetch'
+import { createRelayReconnectWatch } from '../relay-reconnect-watch'
 import { createRelayRouteConclusionStore, createRelayRouteController, probeRelayLineHealth } from '../relay-route-controller'
 import { createRelayEndpointRoutingSnapshot, createToolRouteRoutingSnapshot, requireRelaySite, resolveRelayRoutePreferences, type RelayEndpointId } from '../relay-sites'
 import { createRouteStatusReader, type RouteStatus } from '../route-status-file'
@@ -43,10 +44,15 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   // 那条路（relayFetch，下面才建）。
   const relayPreferences = resolveRelayRoutePreferences(settingsStore.read().relayEndpointIds)
   const relayRouteConclusions = createRelayRouteConclusionStore(path.join(managerDataDirectory, 'relay-route-lines.json'))
+  const relayReconnect = createRelayReconnectWatch(undefined, (error) => runtimeLog.exception('network', 'relay.reconnect.listener-failed', error))
   const relayRouteController = createRelayRouteController({
     preferences: relayPreferences,
     ...relayRouteConclusions,
-    probe: (siteId, line) => probeRelayLineHealth(relayFetch, relayStatusProbeUrl(requireRelaySite(siteId, line))),
+    probe: async (siteId, line) => {
+      const reachable = await probeRelayLineHealth(relayFetch, relayStatusProbeUrl(requireRelaySite(siteId, line)))
+      if (reachable) relayReconnect.reached(siteId)
+      return reachable
+    },
     // xm 三线路：日志里分得出是管理工具自己这套（应用线路）还是写进工具配置那套（工具线路）。
     log: (level, event, message, detail) => runtimeLog.log(level, 'network', event, message, { kind: 'app', ...detail }),
   })
@@ -125,9 +131,10 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   function logRelayLine(level: 'info' | 'warn', event: string, message: string, detail: Record<string, unknown>): void {
     runtimeLog.log(level, 'network', event, message, detail)
   }
-  const routedRelayFetch = createRelayLineFetch(relayRouteController, relayFetch, { log: logRelayLine })
-  const routedAccountRelayFetch = createRelayLineFetch(relayRouteController, relayFetch, { abortMeansNoAnswer: true, log: logRelayLine })
-  const routedAccountFetch = createRelayLineFetch(relayRouteController, accountFetch, { abortMeansNoAnswer: true, log: logRelayLine })
+  const noAnswer = { abortMeansNoAnswer: true }
+  const routedRelayFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, relayFetch, { log: logRelayLine }))
+  const routedAccountRelayFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, relayFetch, { ...noAnswer, log: logRelayLine }), noAnswer)
+  const routedAccountFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, accountFetch, { ...noAnswer, log: logRelayLine }), noAnswer)
   // 公告里官网自己的图（announcement-image.ts，决定单 D89 a）：跟着线路走、照样换线路重发，下不下来不报给线路那边。
   const announcementImageFetch = createRelayLineFetch(relayRouteController, relayFetch, { unreported: true, log: logRelayLine })
   // 历史账号要 Codex 中文启动通行票（codex-startup-ticket.ts）：历史站那边的服务没上线时回的是网页，不能叫线路
@@ -254,6 +261,7 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   relayRouteController.start(['solov'])
   return {
     relayRouteController,
+    relayReconnect,
     relayRouting,
     sessionFetch,
     resolveSystemProxy,
@@ -438,10 +446,10 @@ function createToolRouteFollowQueue(routing: NetworkRoutes['toolRouting'], optio
 
 /** 系统服务建好就开始探测。未决写入恢复、账号和工具绑定都就绪后才由主进程补查。 */
 export function startToolRouteFollowing(
-  routes: Pick<NetworkRoutes, 'relayRouteController' | 'toolRouteController' | 'toolRouting' | 'toolRouteStatusBoard' | 'notifyRelayRouteChanged' | 'recheckRoutes'>,
+  routes: Pick<NetworkRoutes, 'relayRouteController' | 'relayReconnect' | 'toolRouteController' | 'toolRouting' | 'toolRouteStatusBoard' | 'notifyRelayRouteChanged' | 'recheckRoutes'>,
   options: ToolRouteFollowingOptions,
 ) {
-  const { relayRouteController, toolRouteController, toolRouteStatusBoard, notifyRelayRouteChanged, recheckRoutes } = routes
+  const { relayRouteController, relayReconnect, toolRouteController, toolRouteStatusBoard, notifyRelayRouteChanged, recheckRoutes } = routes
   const { systemService, readAccountSiteId } = options
   const toolRouteFollowing = createToolRouteFollowQueue(routes.toolRouting, options)
   // 星芒账号只跟工具线路。服务端切换或候选全挂时先让在途任务失效，恢复到原线路也会再查一次。
@@ -473,10 +481,17 @@ export function startToolRouteFollowing(
   // 监听只在有加速时注册，不能挂在它上面。网络恢复没有现成的事件，隔 15 秒看一眼 net.isOnline()（只读
   // 本机状态，不出网）。
   function recheck(trigger: 'network' | 'resume'): void {
-    if (trigger === 'network' || net.isOnline()) options.onOnline?.()
+    if (trigger === 'network' || net.isOnline()) {
+      relayReconnect.clear()
+      options.onOnline?.()
+    }
     recheckRoutes(trigger)
     toolRouteFollowing.recheck(trigger)
   }
+  // 断得短，或者只是路由器往外那一段断了，电脑从头到尾都说自己在线，上面那两种都等不到：请求没走通过、又走通了也算。
+  const unsubscribeReconnect = relayReconnect.subscribe((siteId) => {
+    if (siteId === readAccountSiteId()) options.onOnline?.()
+  })
   const onRouteResume = () => recheck('resume')
   powerMonitor.on('resume', onRouteResume)
   let routeOnline = net.isOnline()
@@ -490,6 +505,7 @@ export function startToolRouteFollowing(
     toolRouteFollowing.dispose()
     unsubscribeToolRoutes()
     unsubscribeApplicationRoutes()
+    unsubscribeReconnect()
   }
   return { unsubscribeToolRoutes: unsubscribeRouteFollowing, onRouteResume, routeOnlineTimer, toolRouteFollowing }
 }

@@ -125,6 +125,7 @@ function AppCenterHostPage({ domains, openFeatures, showToast, navigate, works }
       }}
       onReloadWorks={() => works?.reload()}
       onOpenApp={openApp}
+      onOpenTeamwork={openFeatures.has('teamwork') ? () => navigate('teamwork') : undefined}
       onOpenWork={(workId) => navigate(workPageId(workId))}
       onSetInMyApps={(appId, inMyApps) => saver.set(appId, inMyApps)}
       onSetWorkInSidebar={(workId, inSidebar) => change(works ? () => works.api.setInSidebar({ workId, inSidebar }) : undefined)}

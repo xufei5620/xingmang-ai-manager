@@ -3304,6 +3304,7 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
       ATTACHMENT_LIMIT_EXCEEDED: true,
       ATTACHMENT_NOT_FOUND: true,
       SKILL_UNSUPPORTED: true,
+      SKILL_UNAVAILABLE: true,
       CONVERSATION_NOT_FOUND: true,
       CONVERSATION_READ_FAILED: true,
       CONVERSATION_RECORDS_UNREADABLE: true,

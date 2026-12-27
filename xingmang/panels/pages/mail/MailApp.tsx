@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import './mail.css'
 import { AppLayout } from '../../app/AppLayout'
 import type { BackTarget } from '../../ui/BackButton'
@@ -39,9 +40,11 @@ function NoReport({ data, actions }: { data: MailData; actions: MailActions }) {
 
 export function MailApp({ data, view: requested, actions, replyWork, back, onView, notify }: MailAppProps) {
   const view = settleMailView(requested, data.state)
+  // 从设置里添加的，要回到设置才能换一家，所以记在这里，不记在那一页里。
+  const [misplacedAddress, setMisplacedAddress] = useState('')
   return (
     <AppLayout appId="mail" back={back} column={<MailColumn state={data.state} view={view} now={data.now} onView={onView} />}>
-      {view.screen === 'setup' ? <MailSetup data={data} view={view} actions={actions} onView={onView} onLeave={back.onBack} notify={notify} />
+      {view.screen === 'setup' ? <MailSetup data={data} view={view} actions={actions} onView={onView} onLeave={back.onBack} notify={notify} misplacedAddress={misplacedAddress} onMisplacedAddress={setMisplacedAddress} />
         : view.screen === 'settings' ? <MailSettings data={data} actions={actions} onView={onView} notify={notify} />
           : data.report ? <MailReportPage key={data.report.reportId} data={data} report={data.report} mailId={view.mailId} actions={actions} replyWork={replyWork} onView={onView} notify={notify} />
             : <NoReport data={data} actions={actions} />}

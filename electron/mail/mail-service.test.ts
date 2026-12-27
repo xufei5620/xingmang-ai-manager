@@ -90,13 +90,86 @@ describe('connecting a mailbox', () => {
   it('explains what is wrong with what was typed', async () => {
     const bench = await createMailBench()
     expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@evil.test', credential }))).toBe('INVALID_INPUT')
-    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential: 'abc' }))).toBe('INVALID_INPUT')
+    expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential: 'abc' }))).toBe('CREDENTIAL_REJECTED')
     expect(bench.servers.qq.hosts).toEqual([])
     expect(codeOf(await bench.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential: 'wrongwrongwrong1' }))).toBe('CREDENTIAL_REJECTED')
     bench.servers.netease.options.greeting = '* BYE'
     expect(codeOf(await bench.service.connectMailbox({ providerId: 'netease', address: 'lin@163.com', credential }))).toBe('MAILBOX_UNREACHABLE')
     expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
     expect(bench.disk.files.size).toBe(0)
+  })
+
+  it('never contacts anybody with an address that belongs to another provider, and says which one', async () => {
+    const bench = await createMailBench()
+    const refused = {
+      gmail: {
+        'abc@163.com': '这是 163 邮箱的地址，请选择 163 邮箱', ' ABC@126.com ': '这是 126 邮箱的地址，请选择 163 邮箱', 'abc@foxmail.com': '这是 Foxmail 邮箱的地址，请选择 QQ 邮箱', 'abc@me.com': '这是 iCloud 的地址，请选择 iCloud',
+        'abc@outlook.com': '暂不支持 Outlook 邮箱', 'abc@Hotmail.com': '暂不支持 Outlook 邮箱', 'abc@live.com': '暂不支持 Outlook 邮箱', 'abc@msn.com': '暂不支持 Outlook 邮箱', 'abc@vip.163.com': '暂不支持 163 VIP 邮箱',
+      },
+      qq: { 'abc@163.com': '这是 163 邮箱的地址，请选择 163 邮箱', 'abc@gmail.com': '这是 Gmail 的地址，请选择 Gmail', 'abc@company.example': '请输入 QQ 邮箱的地址', 'abc': '请输入完整的邮箱地址' },
+      netease: { 'abc@qq.com': '这是 QQ 邮箱的地址，请选择 QQ 邮箱', 'abc@company.example': '请输入 163 邮箱的地址' },
+      icloud: { 'abc@163.com': '这是 163 邮箱的地址，请选择 163 邮箱', 'abc@company.example': '请输入 iCloud 的地址' },
+    } as const
+    for (const providerId of ['gmail', 'qq', 'netease', 'icloud'] as const) {
+      for (const [address, message] of Object.entries(refused[providerId])) {
+        expect(await bench.service.connectMailbox({ providerId, address, credential }), address).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', customerMessage: message } })
+      }
+    }
+    for (const server of Object.values(bench.servers)) expect([server.hosts, server.commands]).toEqual([[], []])
+    expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
+    expect(bench.disk.files.size).toBe(0)
+  })
+
+  /** 不能连的个人邮箱，和页面上的叫法。 */
+  const personalMail = {
+    新浪邮箱: ['sina.com', 'sina.cn', 'vip.sina.com', 'vip.sina.cn', 'sina.com.cn'], 搜狐邮箱: ['sohu.com', 'vip.sohu.com'], 阿里云邮箱: ['aliyun.com'], '139 邮箱': ['139.com'], '189 邮箱': ['189.cn'],
+    沃邮箱: ['wo.cn', 'wo.com.cn'], '21CN 邮箱': ['21cn.com'], 'TOM 邮箱': ['tom.com', 'vip.tom.com'], '263 邮箱': ['263.net'], 搜狗邮箱: ['sogou.com'], 亿邮邮箱: ['eyou.com'], '188 VIP 邮箱': ['vip.188.com'],
+    'Outlook 邮箱': ['live.cn', 'outlook.jp', 'hotmail.co.uk', 'hotmail.com.tw', 'live.com.my', 'msn.cn', 'Outlook.FR'],
+    'Yahoo 邮箱': ['yahoo.com', 'yahoo.co.jp', 'yahoo.com.tw', 'yahoo.com.co', 'yahoo.de', 'ymail.com'],
+    'AOL 邮箱': ['aol.com'], 'Proton 邮箱': ['proton.me', 'protonmail.com', 'pm.me'], 'GMX 邮箱': ['gmx.com', 'gmx.de', 'gmx.net', 'gmx.info'], 'Yandex 邮箱': ['yandex.com', 'yandex.ru', 'yandex.com.tr', 'ya.ru'], 'Mail.ru 邮箱': ['mail.ru', 'bk.ru'], 'Zoho 邮箱': ['zohomail.com', 'zoho.com'],
+    'Tuta 邮箱': ['tutanota.com', 'tuta.io', 'tutamail.com'], 'HiNet 邮箱': ['hinet.net'], 'Kakao 邮箱': ['kakao.com'], 'T-Online 邮箱': ['t-online.de'], 'Orange 邮箱': ['orange.fr'], 'Comcast 邮箱': ['comcast.net'],
+  }
+  /** 看着像、其实是公司自己的域名。 */
+  const lookalikes = ['live.company.example', 'yahoo.company.example', 'outlook.company.co.uk', 'sina.company.example', 'company-163.com', 'my-yahoo.com', 'live.io', 'live.me', 'live.tv', 'live.co', 'live.com.company.example']
+
+  it('never takes a personal mailbox it cannot connect to Google', async () => {
+    const bench = await createMailBench()
+    for (const [name, domains] of Object.entries(personalMail)) {
+      for (const domain of domains) {
+        const result = await bench.service.connectMailbox({ providerId: 'gmail', address: `lin@${domain}`, credential })
+        expect(result, domain).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', customerMessage: `暂不支持${/^[\w]/.test(name) ? ' ' : ''}${name}` } })
+      }
+    }
+    for (const server of Object.values(bench.servers)) expect([server.hosts, server.commands]).toEqual([[], []])
+    expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
+    expect(bench.disk.files.size).toBe(0)
+  })
+
+  it('still connects a company address that lives at Google, also one that looks like a personal mailbox', async () => {
+    for (const domain of ['company.example', ...lookalikes]) {
+      const bench = await createMailBench()
+      unwrap(await bench.service.connectMailbox({ providerId: 'gmail', address: `lin@${domain}`, credential }))
+      expect(bench.servers.gmail.hosts, domain).toEqual(['imap.gmail.com'])
+    }
+  })
+
+  it('calls the code what the page calls it when its format is wrong', async () => {
+    const bench = await createMailBench()
+    for (const [providerId, name] of [['qq', '授权码'], ['netease', '授权码'], ['icloud', 'App 专用密码'], ['gmail', '应用专用密码']] as const) {
+      expect(await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'abc' })).toMatchObject({ ok: false, error: { code: 'CREDENTIAL_REJECTED', customerMessage: `${name}格式不正确，请重新复制` } })
+    }
+  })
+
+  it('connects with a code copied with spaces in it, and never repeats a refused one', async () => {
+    for (const providerId of ['qq', 'netease', 'icloud', 'gmail'] as const) {
+      const bench = await createMailBench()
+      unwrap(await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: ' abcd efgh\u3000ijkl\u200b mnop\r\n' }))
+      const refused = await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'wron gcod ewro ngco', mailboxId: unwrap(await bench.service.getState()).mailboxes[0]!.mailboxId })
+      expect(codeOf(refused)).toBe('CREDENTIAL_REJECTED')
+      const malformed = await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'wr on\u3000g' })
+      const told = [JSON.stringify([refused, malformed]), ...bench.errors.map(String)].join()
+      for (const secret of [credential, 'wrongcodewrongco', 'wron gcod', 'wrong', 'wr on']) expect(told).not.toContain(secret)
+    }
   })
 
   it('says what to do next when it cannot connect', async () => {

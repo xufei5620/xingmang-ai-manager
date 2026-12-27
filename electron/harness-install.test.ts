@@ -5,6 +5,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as bounded from './bounded-file'
+import * as cliInstall from './cli-install-service'
 import * as commands from './command-runner'
 import * as managedPaths from './managed-cli-paths'
 import * as managedTrust from './managed-path-trust'
@@ -12,6 +13,8 @@ import * as trustedTemp from './trusted-temp'
 import * as elevation from './windows-elevation'
 import {
   assertOfficialHarnessLock,
+  countHarnessDownloads,
+  createHarnessDownloadMeter,
   ensureHarnessInstallation,
   inspectHarnessInstallation,
   resolveHarnessNpmCli,
@@ -112,6 +115,33 @@ async function fixture() {
   return { options, node, npm, execute, fetchMetadata, packages }
 }
 
+// What the runner really throws: the sentence names only the exit code, npm's own words are in stderr.
+function commandError(stderr: string, code: commands.CommandErrorCode = 'EXIT_NON_ZERO', message = '命令执行失败（退出码 1）：node.exe') {
+  return new commands.CommandRunnerError(message, {
+    code, executable: 'node.exe', argv: [], exitCode: code === 'EXIT_NON_ZERO' ? 1 : null, signal: null, stdout: '', stderr, outputBytes: 0, maxOutputBytes: 0, durationMs: 0,
+  })
+}
+
+/** Fails the first `npm ci`, or every one of them, and tells which source each of them used. */
+async function failingDownload(failures: readonly (() => unknown)[], beforeFailure?: (stage: string) => Promise<void>) {
+  const installation = await fixture()
+  const { execute } = installation
+  const original = execute.getMockImplementation()!
+  const sources: string[] = []
+  execute.mockImplementation(async (spec, run) => {
+    if (spec.argv[1] !== 'ci') return original(spec, run)
+    sources.push(spec.argv.find((arg) => arg.startsWith('--registry='))!.slice('--registry='.length))
+    const fail = failures[sources.length - 1]
+    if (!fail) return original(spec, run)
+    await beforeFailure?.(run!.cwd!)
+    throw fail()
+  })
+  return { ...installation, sources, options: { ...installation.options, networkRegion: 'mainland-china' as const } }
+}
+
+const mirror = 'https://registry.npmmirror.com'
+const official = 'https://registry.npmjs.org'
+
 describe('official DeepSeek Harness installation', () => {
   it('installs only the pinned chat package with the selected Node and isolated npm settings, then reuses it offline', async () => {
     vi.stubEnv('NODE_OPTIONS', '--require=untrusted')
@@ -160,7 +190,7 @@ describe('official DeepSeek Harness installation', () => {
     execute.mockImplementation(async (spec, run) => {
       if (spec.argv[1] === 'ci') {
         locks.push(await fs.promises.readFile(path.join(run!.cwd!, 'package-lock.json'), 'utf8'))
-        if (locks.length === 1) throw new Error('ETIMEDOUT')
+        if (locks.length === 1) throw commandError('npm error code ETIMEDOUT\nnpm error network request to https://registry.npmmirror.com/a failed, reason: connect ETIMEDOUT\n')
       }
       return original(spec, run)
     })
@@ -171,6 +201,160 @@ describe('official DeepSeek Harness installation', () => {
     ])
     expect(downloads.every((argv) => argv.includes('--replace-registry-host=always'))).toBe(true)
     expect(locks[0]).toBe(locks[1])
+  })
+
+  it('reports how many of the listed packages npm really finished downloading', async () => {
+    const { options, execute, packages } = await fixture()
+    const original = execute.getMockImplementation()!
+    const tarballs = Object.values(packages).flatMap((pkg) => (pkg as { resolved?: string }).resolved ?? [])
+    execute.mockImplementation(async (spec, run) => {
+      if (spec.argv[1] === 'ci') {
+        for (const url of [tarballs[0], tarballs[0], tarballs[1]]) run!.onOutput!({ stream: 'stderr', text: `npm http fetch GET 200 ${url} 12ms (cache miss)\n` })
+      }
+      return original(spec, run)
+    })
+    const progress: unknown[] = []
+    await ensureHarnessInstallation({ ...options, onProgress: (value) => progress.push(value) })
+    expect(progress).toEqual([
+      { phase: 'downloading', percent: null }, { phase: 'downloading', percent: 25 }, { phase: 'downloading', percent: 50 }, { phase: 'verifying', percent: null },
+    ])
+  })
+
+  it('keeps the reason of a failed download readable instead of burying it under the download log', async () => {
+    const { options, execute } = await fixture()
+    const original = execute.getMockImplementation()!
+    execute.mockImplementation(async (spec, run) => {
+      if (spec.argv[1] !== 'ci') return original(spec, run)
+      throw commandError(`${'npm http fetch GET 200 https://registry.npmjs.org/a/-/a-1.0.0.tgz 1ms (cache miss)\n'.repeat(200)}npm error code ENOSPC\n`)
+    })
+    const error = await ensureHarnessInstallation(options).catch((reason: unknown) => reason) as Error
+    expect(error.message).toBe('DeepSeek Harness 安装失败：国内 npm 镜像：磁盘空间不足（错误码 ENOSPC）。')
+    expect(JSON.stringify([error.cause, (error.cause as Error).cause])).not.toContain('npm http fetch')
+  })
+
+  // npm's own words, as version 11.21.3 printed them for these failures of a local test registry. Only ENOTFOUND is written by hand.
+  it.each([
+    ['an address that does not resolve', () => commandError('npm error code ENOTFOUND\nnpm error syscall getaddrinfo\nnpm error errno ENOTFOUND\nnpm error network request to https://registry.npmmirror.com/a/-/a-1.0.0.tgz failed, reason: getaddrinfo ENOTFOUND registry.npmmirror.com\n')],
+    ['a refused connection', () => commandError('npm error code ECONNREFUSED\nnpm error syscall connect\nnpm error errno ECONNREFUSED\nnpm error FetchError: request to https://registry.npmmirror.com/a/-/a-1.0.0.tgz failed, reason: connect ECONNREFUSED 127.0.0.1:9\n')],
+    ['a connection cut halfway', () => commandError('npm error code ECONNRESET\nnpm error network aborted\nnpm error network This is a problem related to network connectivity.\n')],
+    ['a source that does not answer', () => commandError('npm error code FETCH_ERROR\nnpm error errno FETCH_ERROR\nnpm error network timeout at: https://registry.npmmirror.com/a/-/a-1.0.0.tgz\n')],
+    ['a package the source lacks', () => commandError('npm error code E404\nnpm error 404 Not Found - GET https://registry.npmmirror.com/a/-/a-1.0.0.tgz\n')],
+    ['too many requests', () => commandError('npm error code E429\nnpm error 429 Too Many Requests - GET https://registry.npmmirror.com/a/-/a-1.0.0.tgz\n')],
+    ['a source out of service', () => commandError('npm error code E503\nnpm error 503 Service Unavailable - GET https://registry.npmmirror.com/a/-/a-1.0.0.tgz\n')],
+    ['an error of the gateway in front of it', () => commandError('npm error code E520\nnpm error 520 unknown - GET https://registry.npmmirror.com/a/-/a-1.0.0.tgz\n')],
+    ['the time limit of the whole command', () => commandError('', 'TIMED_OUT', '命令执行时间过长，已中止：node.exe')],
+  ])('goes to the other source after %s', async (_name, fail) => {
+    const { options, sources } = await failingDownload([fail])
+    await ensureHarnessInstallation(options)
+    expect(sources).toEqual([mirror, official])
+  })
+
+  it.each([
+    ['a file that fails its checksum', () => commandError('npm error code EINTEGRITY\nnpm error sha512-a/E503+b== integrity checksum failed when using sha512: wanted sha512-a/E503+b== but got sha512-c==. (60 bytes)\n'), '下载的文件未通过校验，已丢弃（错误码 EINTEGRITY）'],
+    ['a full disk', () => commandError('npm error code ENOSPC\nnpm error syscall write\nnpm error ENOSPC: no space left on device, write\n'), '磁盘空间不足（错误码 ENOSPC）'],
+    ['a folder that cannot be written', () => commandError('npm error code EPERM\nnpm error syscall open\nnpm error EPERM: operation not permitted\n'), '安装目录拒绝访问（错误码 EPERM）'],
+    ['a command the safety check stopped', () => commandError('', 'UNSAFE_COMMAND', '出于安全考虑，已阻止运行这条命令：node.exe'), '出于安全考虑，已阻止运行这条命令：node.exe'],
+    ['anything npm does not name', () => commandError('npm error Exit handler never called!\n'), 'npm 安装失败'],
+  ])('stays with the source after %s, and says why', async (_name, fail, reason) => {
+    const { options, sources } = await failingDownload([fail])
+    const error = await ensureHarnessInstallation(options).catch((failure: unknown) => failure) as Error
+    expect(sources).toEqual([mirror])
+    expect(error.message).toContain(reason)
+    expect(error.message).not.toContain('退出码')
+  })
+
+  it('stops when the list of packages changed, whatever the download said', async () => {
+    const reset = () => commandError('npm error code ECONNRESET\nnpm error network aborted\n')
+    const { options, sources } = await failingDownload([reset], (stage) => fs.promises.writeFile(path.join(stage, 'package-lock.json'), '{}'))
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('DeepSeek Harness 安装清单发生变化，已停止安装')
+    expect(sources).toEqual([mirror])
+  })
+
+  it('does not go on with the other source once the customer cancelled', async () => {
+    const cancel = new AbortController()
+    const { options, sources } = await failingDownload([() => {
+      cancel.abort(new Error('客户取消了安装'))
+      return commandError('npm error code ECONNRESET\nnpm error network aborted\n', 'ABORTED', '命令已取消：node.exe')
+    }])
+    await expect(ensureHarnessInstallation({ ...options, signal: cancel.signal })).rejects.toThrow('客户取消了安装')
+    expect(sources).toEqual([mirror])
+  })
+
+  it('gives up a source that sends nothing for minutes, long before the time limit', async () => {
+    const watches: { measured: number; stopped: boolean }[] = []
+    vi.spyOn(cliInstall, 'createNpmDownloadStallWatch').mockImplementation((measureBytes) => {
+      const watch = { measured: -1, stopped: false }
+      const abort = new AbortController()
+      const first = watches.push(watch) === 1
+      void measureBytes().then((bytes) => {
+        watch.measured = bytes
+        if (first) abort.abort(new Error('stalled'))
+      })
+      return { signal: abort.signal, get stalled() { return abort.signal.aborted }, bytes: 0, stop: () => { watch.stopped = true } }
+    })
+    const { options, execute } = await fixture()
+    const original = execute.getMockImplementation()!
+    const sources: string[] = []
+    execute.mockImplementation(async (spec, run) => {
+      if (spec.argv[1] !== 'ci' || sources.push(spec.argv.find((arg) => arg.startsWith('--registry='))!) > 1) return original(spec, run)
+      await new Promise((resolve) => run!.signal!.addEventListener('abort', resolve, { once: true }))
+      throw commandError('', 'ABORTED', '命令已取消：node.exe')
+    })
+    await ensureHarnessInstallation({ ...options, networkRegion: 'mainland-china' })
+    expect(sources).toEqual([`--registry=${mirror}`, `--registry=${official}`])
+    expect(watches).toEqual([{ measured: expect.any(Number), stopped: true }, { measured: expect.any(Number), stopped: true }])
+    expect(watches[0].measured).toBeGreaterThan(0)
+  })
+
+  it('says what went wrong with each source when neither works', async () => {
+    const { options, sources } = await failingDownload([
+      () => commandError('npm error code ECONNRESET\nnpm error network aborted\n'),
+      () => commandError('', 'TIMED_OUT', '命令执行时间过长，已中止：node.exe'),
+    ])
+    const error = await ensureHarnessInstallation(options).catch((failure: unknown) => failure) as Error
+    expect(sources).toEqual([mirror, official])
+    expect(error.message).toBe('DeepSeek Harness 安装失败：国内 npm 镜像：与下载源的连接已中断；npm 官方源：下载长时间未完成，已超时中止（错误码 ECONNRESET）。')
+  })
+
+  it('says why the list of packages could not be read either', async () => {
+    const { options, execute } = await fixture()
+    const original = execute.getMockImplementation()!
+    execute.mockImplementation(async (spec, run) => {
+      if (spec.argv[1] === 'install') throw commandError('npm error code ENOTFOUND\nnpm error network request to https://registry.npmjs.org/a failed\n')
+      return original(spec, run)
+    })
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('DeepSeek Harness 安装失败：npm 官方源：无法解析下载源地址（错误码 ENOTFOUND）。')
+  })
+
+  it('counts each package once, across split lines and a second source, and never goes back', () => {
+    const shown: number[] = []
+    const startAttempt = createHarnessDownloadMeter(4, (percent) => shown.push(percent))
+    const line = (id: number) => `npm http fetch GET 200 https://cdn.example/p${id}/p${id}-1.0.0.tgz 5ms (cache miss)\n`
+    const first = startAttempt()
+    first(line(1).slice(0, 30))
+    first(line(1).slice(30) + line(1) + 'npm http fetch GET 503 https://cdn.example/p2/p2-1.0.0.tgz 5ms\nnpm http fetch GET 200 https://cdn.example/p2 5ms\n')
+    first(line(2))
+    // npm takes what the first source delivered from its cache and does not name it again.
+    const second = startAttempt()
+    second(line(3))
+    second(line(4))
+    second(line(5))
+    expect(shown).toEqual([25, 50, 75, 100])
+    createHarnessDownloadMeter(0, () => { throw new Error('nothing to count') })()(line(1))
+  })
+
+  it('leaves out packages npm skips on this system', () => {
+    const lock = JSON.stringify({ packages: {
+      '': {},
+      a: { resolved: 'https://registry.npmjs.org/a.tgz' },
+      'nested/a': { resolved: 'https://registry.npmjs.org/a.tgz' },
+      windows: { resolved: 'https://registry.npmjs.org/w.tgz', os: ['win32'], cpu: ['x64', 'arm64'] },
+      mac: { resolved: 'https://registry.npmjs.org/m.tgz', os: ['darwin'] },
+      'not-windows': { resolved: 'https://registry.npmjs.org/n.tgz', os: ['!win32'] },
+    } })
+    expect(countHarnessDownloads(lock, 'win32', 'x64')).toBe(2)
+    expect(countHarnessDownloads(lock, 'win32', 'ia32')).toBe(1)
+    expect(countHarnessDownloads(lock, 'darwin', 'arm64')).toBe(3)
   })
 
   it('uses the official registry first outside mainland China and stops on integrity failure', async () => {

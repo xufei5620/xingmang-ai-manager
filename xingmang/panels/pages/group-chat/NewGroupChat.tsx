@@ -8,6 +8,7 @@ import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
+import { pasteFiles } from '../home/Composer'
 import { AttachmentChips } from './AttachmentChips'
 import { FolderMenu, FolderTile } from './FolderMenu'
 import { chosenMembers, describeBilling, describeFolder, findStartBlock } from './group-chat-state'
@@ -18,7 +19,7 @@ const examples = ['为花店制作官网', '撰写母亲节贺卡文案'] as con
 const otherFolder = { icon: 'folder', background: '#dfe9f5' } as const
 const samplePages = [deepseekPage, codexPage, claudePage] as const
 
-interface NewGroupChatProps extends Pick<GroupChatActions, 'onDraftChange' | 'onBrowseFolder' | 'onUpload' | 'onStart' | 'onVoice'> {
+interface NewGroupChatProps extends Pick<GroupChatActions, 'onDraftChange' | 'onBrowseFolder' | 'onUpload' | 'onPasteFiles' | 'onStart' | 'onVoice'> {
   openFeatures: OpenFeatures
   members: ReadonlyArray<GroupChatMemberOption>
   projects: ReadonlyArray<GroupChatProject>
@@ -27,7 +28,7 @@ interface NewGroupChatProps extends Pick<GroupChatActions, 'onDraftChange' | 'on
   busy?: boolean
 }
 
-export function NewGroupChat({ openFeatures, members, projects, draft, inspection, busy, onDraftChange, onBrowseFolder, onUpload, onStart, onVoice }: NewGroupChatProps) {
+export function NewGroupChat({ openFeatures, members, projects, draft, inspection, busy, onDraftChange, onBrowseFolder, onUpload, onPasteFiles, onStart, onVoice }: NewGroupChatProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const folderButton = useRef<HTMLButtonElement>(null)
   const box = useRef<HTMLDivElement>(null)
@@ -49,7 +50,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
       <h1>一次提问，多个 AI 同时作答</h1>
       <div className="composer" ref={box}>
         <AttachmentChips attachments={draft.attachments} onChange={(attachments) => onDraftChange({ attachments })} />
-        <div className="composer-input"><textarea value={draft.text} placeholder="输入你的需求" aria-label="输入你的需求" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} /></div>
+        <div className="composer-input"><textarea value={draft.text} placeholder="输入你的需求" aria-label="输入你的需求" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, () => onPasteFiles(null))} /></div>
         <MemberPicker named members={members} chosenIds={draft.providerIds} onChange={(providerIds) => onDraftChange({ providerIds })} />
         {notices.map((notice) => (
           <div key={notice.kind} className={classNames('group-chat-folder-notice', notice.kind === 'secrets' && 'quiet')} role="status">

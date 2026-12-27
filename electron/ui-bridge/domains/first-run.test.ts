@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { firstRunDomain } from './first-run'
 
 const draft = {
-  text: '你好', attachmentIds: [], skillIds: ['skill-1'], folderId: null, modelId: 'model-1', reasoningEffort: 'high',
+  text: '你好', attachmentIds: [], skillIds: ['skill-1', '周报整理', 'PDF 处理'], folderId: null, modelId: 'model-1', reasoningEffort: 'high',
   permissionMode: 'ask', interactionMode: null, fastMode: false,
 }
 const pendingSendId = 'pending-1'
@@ -21,7 +21,7 @@ const accepted: Readonly<Record<string, readonly unknown[]>> = {
 const refused: Readonly<Record<string, readonly unknown[]>> = {
   retryDefaultToolInstall: [null, { providerId: '../x' }, { elevationConfirmed: 1 }],
   enqueuePendingSend: [
-    undefined, {}, { text: 3 }, { text: 'a\0' }, { text: 'x', attachmentIds: ['../../secret'] }, { text: 'x', attachmentIds: new Array(101).fill('a') },
+    undefined, {}, { text: 3 }, { text: 'a\0' }, { text: 'x', attachmentIds: ['../../secret'] }, { text: 'x', skillIds: ['../secret'] }, { text: 'x', skillIds: ['a\nb'] }, { text: 'x', attachmentIds: new Array(101).fill('a') },
     { text: 'x', folderId: 'C:\\Users' }, { text: 'x', permissionMode: 'root' }, { text: 'x', billingSourceKind: 'free' }, { text: 'x', fastMode: 'yes' },
   ],
   beginEditPendingSend: [undefined, {}, { pendingSendId: 1 }],

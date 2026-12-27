@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { WorkKind, WorksDomainService, WorkViewBounds } from '../../../core/works-contract'
+import type { WorkKind, WorksDomainService, WorkShortcut, WorkViewBounds } from '../../../core/works-contract'
 import { WorkPage, type WorkPageProps, type WorkViewState } from '../../pages/works/WorkPage'
 import type { IconName } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
@@ -18,7 +18,7 @@ export const workLooks: Readonly<Record<WorkKind, { readonly icon: IconName; rea
   video: { icon: 'film', background: '#e3eef6' },
 }
 
-type ViewApi = Pick<WorksApi, 'openWork' | 'placeWork' | 'closeWork'>
+type ViewApi = Pick<WorksApi, 'openWork' | 'placeWork' | 'captureWork' | 'closeWork'>
 
 export interface WorkSlot {
   /** 这会儿那块空地在哪、上面有没有弹窗盖着。 */
@@ -52,17 +52,38 @@ export function createWorkSlot(element: HTMLElement): WorkSlot {
   }
 }
 
-export function watchWorkView(api: Pick<WorksApi, 'subscribe'>, workId: string, onState: (state: WorkViewState) => void): () => void {
+export function watchWorkView(api: Pick<WorksApi, 'subscribe'>, workId: string, onState: (state: WorkViewState) => void, onShortcut: (shortcut: WorkShortcut) => void): () => void {
   let current = true
   const unsubscribe = api.subscribe((event) => {
-    if (!current || event.type !== 'view' || event.workId !== workId) return
-    if (event.state === 'failed') onState({ status: 'failed', message: event.message })
+    if (!current || event.type === 'changed' || event.workId !== workId) return
+    if (event.type === 'shortcut') onShortcut(event.shortcut)
+    else if (event.state === 'failed') onState({ status: 'failed', message: event.message })
     else onState(event.wantsInternet ? { status: 'open', wantsInternet: true } : { status: 'open' })
   })
   return () => {
     current = false
     unsubscribe()
   }
+}
+
+/** 作品让开时垫在原处的画面。记着截的时候有多大，窗口变了也照原样摆，不拉它。 */
+export interface WorkPicture {
+  readonly src: string
+  readonly width: number
+  readonly height: number
+}
+
+/** 等画面最多等这么久，等不到就直接让开，不能让菜单一直压在作品下面。 */
+const pictureWaitMs = 200
+
+function waitAtMost(work: Promise<unknown>, milliseconds: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, milliseconds)
+    void work.catch(() => undefined).then(() => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
 }
 
 export interface WorkRun {
@@ -75,25 +96,72 @@ export interface WorkRun {
  * 从打开到离开这一页：只在位置真的变了时才告诉主程序。
  * 接口每次现取：同一个人续期会换一份接口，为这个关掉重开，客户在作品里填的就没了。
  */
-export function runWork(readApi: () => ViewApi, workId: string, slot: WorkSlot, onState: (state: WorkViewState) => void): WorkRun {
+export function runWork(readApi: () => ViewApi, workId: string, slot: WorkSlot, onState: (state: WorkViewState) => void, showPicture: (picture: WorkPicture | null) => Promise<void> | void): WorkRun {
   let current = true
   const first = slot.measure()
   let sent = JSON.stringify(first)
+  let shown = first.visible
+  // 每次让开、回来各算一回，上一回还没做完的就不算了。
+  let turn = 0
+  let steppingAside = false
+
+  async function tell(): Promise<void> {
+    const next = slot.measure()
+    const key = JSON.stringify(next)
+    if (key === sent) return
+    sent = key
+    shown = next.visible
+    await readApi().placeWork(next).catch(() => undefined)
+  }
+
+  async function putPictureDown(mine: number): Promise<void> {
+    const api = readApi()
+    const { width, height } = slot.measure().bounds
+    const result = await api.captureWork()
+    if (!current || mine !== turn || readApi() !== api || !result.ok || result.data.picture === null) return
+    await showPicture({ src: result.data.picture, width, height })
+  }
+
+  /** 先垫上画面再让开，中间不露出一整块白。 */
+  async function stepAside(): Promise<void> {
+    turn += 1
+    const mine = turn
+    steppingAside = true
+    await waitAtMost(putPictureDown(mine), pictureWaitMs)
+    if (!current || mine !== turn) return
+    // 这以后才到的画面不要了。
+    turn += 1
+    steppingAside = false
+    void tell()
+  }
+
+  async function comeBack(): Promise<void> {
+    turn += 1
+    const mine = turn
+    steppingAside = false
+    await tell()
+    if (current && mine === turn && shown) void showPicture(null)
+  }
+
   onState({ status: 'opening' })
   void readApi().openWork({ workId, ...first })
     .then((result) => { if (current && !result.ok) onState({ status: 'failed', message: result.error.customerMessage }) })
     .catch(() => { if (current) onState({ status: 'failed', message: '作品没有打开，请重新打开' }) })
   const unwatch = slot.watch(() => {
-    const next = slot.measure()
-    const key = JSON.stringify(next)
-    if (!current || key === sent) return
-    sent = key
-    void readApi().placeWork(next).catch(() => undefined)
+    if (!current) return
+    if (slot.measure().visible) void comeBack()
+    else if (!shown) void tell()
+    else if (!steppingAside) void stepAside()
   })
   return {
     async check(onGone) {
+      // 换过一份登录，之前那张画面不留。
+      turn += 1
+      steppingAside = false
+      void showPicture(null)
       const place = slot.measure()
       sent = JSON.stringify(place)
+      shown = place.visible
       const result = await readApi().placeWork(place).catch(() => undefined)
       if (current && result?.ok && !result.data.placed) onGone()
     },
@@ -126,34 +194,53 @@ export interface HostWorkProps extends Pick<WorkPageProps, 'back' | 'title' | 'o
   readonly workId: string
   readonly kind: WorkKind
   showToast(message: ToastMessage): void
+  /** 客户点了换到另一个账号：垫着的画面马上收掉，不等换成。 */
+  readonly leavingAccount: boolean
+  /** 光标在作品里时按了星芒自己的快捷键，跟在外面按做同一件事。 */
+  onShortcut(shortcut: WorkShortcut): void
 }
 
 /** 打开以后的那一整页。画面由主程序放在中间那块空地上，这里只管告诉它摆在哪。 */
-export function HostWork({ api, workId, kind, showToast, ...page }: HostWorkProps) {
+export function HostWork({ api, workId, kind, showToast, leavingAccount, onShortcut, ...page }: HostWorkProps) {
   const slot = useRef<HTMLDivElement>(null)
   const [state, setState] = useState<WorkViewState>({ status: 'opening' })
   const [attempt, setAttempt] = useState(0)
+  const [picture, setPicture] = useState<WorkPicture | null>(null)
 
   const latestApi = useRef(api)
   const run = useRef<WorkRun>(undefined)
+  const runShortcut = useRef(onShortcut)
+  useEffect(() => { runShortcut.current = onShortcut })
 
   useEffect(() => {
     const renewed = latestApi.current !== api
     latestApi.current = api
-    const unsubscribe = watchWorkView(api, workId, setState)
+    const unsubscribe = watchWorkView(api, workId, setState, (shortcut) => runShortcut.current(shortcut))
     // 切换账号没切成、续上登录以后接口都会换一份，换的那一会儿主程序说的话这边收不到：作品已经收掉的，重新打开。
     if (renewed && state.status !== 'failed') void run.current?.check(reopen)
     return unsubscribe
   }, [api, workId])
   useEffect(() => {
     if (!slot.current) return undefined
-    const mine = runWork(() => latestApi.current, workId, createWorkSlot(slot.current), setState)
+    const mine = runWork(() => latestApi.current, workId, createWorkSlot(slot.current), setState, showPicture)
     run.current = mine
     return () => {
       run.current = undefined
       mine.leave()
+      setPicture(null)
     }
   }, [workId, attempt])
+  useEffect(() => { if (leavingAccount) setPicture(null) }, [leavingAccount])
+
+  async function showPicture(next: WorkPicture | null): Promise<void> {
+    setPicture(next)
+    if (!next) return
+    // 画上去了作品才让开。
+    const image = new Image()
+    image.src = next.src
+    await image.decode()
+    await new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(resolve)) })
+  }
 
   function reopen() {
     // 打不开时那块空地不在页面上，先放回来，下面那次打开才量得到。
@@ -169,7 +256,9 @@ export function HostWork({ api, workId, kind, showToast, ...page }: HostWorkProp
 
   return (
     <WorkPage {...page} {...workLooks[kind]} state={state} onReload={reopen}>
-      <div ref={slot} className="works-slot" />
+      <div ref={slot} className="works-slot">
+        {picture && !leavingAccount && <img className="works-picture" src={picture.src} style={{ width: picture.width, height: picture.height }} alt="" />}
+      </div>
     </WorkPage>
   )
 }

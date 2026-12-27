@@ -9,6 +9,7 @@ import { chromium, expect } from '@playwright/test'
 import { createFixtureServer } from '../../../e2e/harness.mjs'
 import { fixtureMountSliceMs, openFixturePage, waitForFixtureMount } from '../../../e2e/fixture-readiness.mjs'
 import { assertNoToast, recordToasts, waitForToast } from '../../../e2e/toast-recording.mjs'
+import { recordDraggingPopups } from '../../../e2e/dragging-popup-recording.mjs'
 import { enterWorkspaceWithoutAccount } from './guest-workspace.mjs'
 
 let server, browser, origin
@@ -50,6 +51,7 @@ async function pickOption(page, testId, value) {
 async function open(query = '', clock = false, initScript = null, timezoneId = null) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 820 }, ...(timezoneId ? { timezoneId } : {}) })
   await page.addInitScript(recordToasts)
+  await page.addInitScript(recordDraggingPopups)
   if (initScript) await page.addInitScript(initScript)
   // The host outlives a renderer reload and does not share the page's localStorage.
   const noticeReads = new Map()
@@ -75,6 +77,8 @@ async function open(query = '', clock = false, initScript = null, timezoneId = n
 async function clean(page) {
   assert.deepEqual(await page.evaluate(() => window.v2Test.errors), [])
   assert.deepEqual(await page.evaluate(() => window.v2Test.unexpected), [])
+  // 每条用例里弹出来过的提示、菜单、弹窗都算，写法见 dragging-popup-recording.mjs。
+  assert.deepEqual(await page.evaluate(() => window.__v2DraggingPopups ?? []), [])
 }
 // v4 侧栏账号卡上没有「切换账号」了，它在个人中心「账号概览」底下那条「当前登录」上。
 // 切换框里的东西都在框里找。
@@ -14346,6 +14350,55 @@ test('nothing laid over a sidebar or top bar control turns it back into a window
     await page.getByTestId('account-entry').getByText('更新失败', { exact: true }).waitFor()
     assert.deepEqual(await windowDragOverControls(page), [], 'the account card with its balance failure line')
     await clean(page)
+  } finally { await page.close() }
+})
+
+// W32：窄条图标的名字提示一开，整个窗口都只当是在拖窗口，停住鼠标点哪颗图标都不换页。提示画在侧栏里，侧栏是拖窗口的地方，
+// 提示和浏览器垫在它底下、铺满窗口的背板都跟着变。无头 Chromium 不认拖动区，这里钉的是样式：提示自己不拖，背板不画。
+test('a rail tip leaves its icons clickable and the window draggable by the top bar', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('page-home').waitFor()
+    const shell = page.locator('.v2-shell')
+    const tip = page.getByRole('tooltip')
+    // 窗口窄了自己收成窄条，宽窗口里手动收起也是窄条。
+    for (const width of [1092, 1280]) {
+      await page.setViewportSize({ width, height: 820 })
+      if (width === 1280) await page.getByTestId('sidebar-collapse').click()
+      await expect.poll(() => shell.getAttribute('class')).toBe('v2-shell sidebar-collapsed')
+      const icons = await page.locator('.v2-sidebar .xm-tooltip-anchor > button').evaluateAll((buttons) => buttons.map((button) => button.dataset.testid))
+      assert.ok(icons.includes('nav-extensions') && icons.includes('nav-settings') && icons.includes('nav-recharge'), `the rail names its icons: ${icons}`)
+      for (const icon of icons) {
+        await page.getByTestId(icon).hover()
+        await expect.poll(() => page.locator('.xm-tooltip-anchor', { has: page.getByTestId(icon) }).getByRole('tooltip').count(), `${width}: ${icon} names itself`).toBe(1)
+        await expect(tip).toBeVisible()
+        assert.deepEqual(await tip.evaluate((element) => ({
+          tip: getComputedStyle(element).getPropertyValue('-webkit-app-region'),
+          backdrop: getComputedStyle(element, '::backdrop').display,
+          topbar: getComputedStyle(document.querySelector('.v2-topbar')).getPropertyValue('-webkit-app-region'),
+          sidebar: getComputedStyle(document.querySelector('.v2-sidebar')).getPropertyValue('-webkit-app-region'),
+        })), { tip: 'no-drag', backdrop: 'none', topbar: 'drag', sidebar: 'drag' }, `${width}: ${icon}`)
+        // 先挪开，下一颗的提示才是它自己的。
+        await page.mouse.move(width / 2, 400)
+        await expect(tip).toHaveCount(0)
+      }
+    }
+    await clean(page)
+    // 以后有人在侧栏、顶栏里加弹出来的东西忘了写这两样，每条用例收尾的 clean 都会报出来。
+    assert.deepEqual(await page.evaluate(() => {
+      const names = ['forgotten', 'half-done', 'done']
+      for (const name of names) {
+        const popup = document.createElement('div')
+        popup.className = name
+        popup.setAttribute('popover', 'manual')
+        if (name !== 'forgotten') popup.style.setProperty('-webkit-app-region', 'no-drag')
+        document.querySelector('.v2-topbar').append(popup)
+        if (name === 'done') document.head.append(Object.assign(document.createElement('style'), { textContent: '.done::backdrop { display: none }' }))
+        popup.showPopover()
+        popup.remove()
+      }
+      return window.__v2DraggingPopups.splice(0).map((found) => found.split(':')[0])
+    }), ['forgotten', 'forgotten', 'half-done'])
   } finally { await page.close() }
 })
 

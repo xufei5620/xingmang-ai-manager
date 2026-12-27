@@ -93,6 +93,15 @@ describe('tray update entry', () => {
     expect(labels({ kind: 'downloaded', version: '1.0.1' })).toContain('重启并安装新版本 1.0.1')
   })
 
+  it('greys out the pages that need an account until someone is signed in', () => {
+    const actions = { onOpen: vi.fn(), onNavigate: vi.fn(), onLaunchTool: vi.fn(), onQuit: vi.fn(), accountPages: ['topup'] as const }
+    const item = (label: string, signedIn: boolean, options = actions) => buildApplicationTrayMenu({ installedTools: [], signedIn }, options, () => undefined).find((entry) => entry.label === label)
+    expect(item('充值', false)?.enabled).toBe(false)
+    expect(item('充值', true)?.enabled).not.toBe(false)
+    expect(item('设置', false)?.enabled).not.toBe(false)
+    expect(item('版本更新', false)?.enabled).not.toBe(false)
+  })
+
   it('does not offer a restart once the installer already failed or a download broke', () => {
     const error = { code: 'install', message: '没装上' }
     expect(resolveTrayUpdateEntry({ ...base, phase: 'downloaded', error, failedStep: 'install' })).toEqual({ kind: 'failed', version: '0.2.12' })

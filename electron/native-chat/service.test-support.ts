@@ -6,6 +6,7 @@ import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/ch
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createFakeNativeChatAdapter, type FakeNativeChatAdapter, type FakeNativeChatAdapterConfig } from './fake-adapter.test-support'
 import { createChatDomain, type NativeChatService } from './service'
+import { createNativeChatDrafts } from './service-drafts'
 import { createNativeChatIndexStore } from './service-index'
 import type { NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
 import { take } from './service-scope'
@@ -29,6 +30,7 @@ export function fixture(config: FakeNativeChatAdapterConfig = {}, extra: Partial
   const endTurn = vi.fn()
   // As a rule a fake turn has reached the site, unless a test says otherwise.
   const hasForwarded = vi.fn(() => true)
+  const lastRequestBytes = vi.fn(() => 0)
   const readOptions = vi.fn()
   const resumedIds: (string | null)[] = []
   let lease: UiAccountLease | null = account
@@ -43,13 +45,13 @@ export function fixture(config: FakeNativeChatAdapterConfig = {}, extra: Partial
     }
     if (conversationId) operations.push(adapter)
     else readOptions(providerId)
-    return { adapter, beginTurn, endTurn, hasForwarded, getSensitiveValues: () => [] }
+    return { adapter, beginTurn, endTurn, hasForwarded, lastRequestBytes, getSensitiveValues: () => [] }
   }
   const listAccountModels = vi.fn(async () => ['fake-model-standard'])
   const services: NativeChatService[] = []
   function build(more: Partial<Parameters<typeof createChatDomain>[0]> = {}) {
     const app = createChatDomain({
-      currentLease: () => lease, createRuntime, store, listAccountModels, chooseFolder: async () => null,
+      currentLease: () => lease, createRuntime, store, drafts: createNativeChatDrafts(root), listAccountModels, chooseFolder: async () => null,
       defaultProjectPath: current => path.join(root, 'project', current.siteId, String(current.userId)),
       ...extra, ...more,
     })
@@ -76,7 +78,7 @@ export function fixture(config: FakeNativeChatAdapterConfig = {}, extra: Partial
   }
   function send(id: string, request?: string) { return chat.sendMessage(input(id, request)) }
   return {
-    root, chat, store, operations, resumedIds, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, readOptions, unsubscribe, listAccountModels,
+    root, chat, store, operations, resumedIds, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, lastRequestBytes, readOptions, unsubscribe, listAccountModels,
     renew() { lease = lease && { ...lease } },
     switchTo(next: UiAccountLease | null) { lease = next; return chat.accountSwitched() },
   }

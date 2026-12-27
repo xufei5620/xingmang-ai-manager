@@ -322,13 +322,13 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (!gesture) return
     // 松手的时候窗口没收到，回来时按键已经抬起，就在这里收尾。
     if (event.buttons === 0) return finishGesture(event)
-    // 一按下就抢走的话，双击会算在整块画板上，点不进那一格。真的动了再抢。
-    if (!event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.setPointerCapture(event.pointerId)
-    if (gesture.kind === 'pan') {
-      const point = localPoint(event)
-      return pan(gesture, { x: point.x - gesture.from.x, y: point.y - gesture.from.y })
-    }
     const next = track(gesture, event)
+    // 抢走以后双击会算在整块画板上，点不进那一格。按着一格时手抖一两个像素还不算拖，等真的拖起来再抢。
+    if ((next.kind !== 'move' || next.moved) && !event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.setPointerCapture(event.pointerId)
+    if (next.kind === 'pan') {
+      const point = localPoint(event)
+      return pan(next, { x: point.x - next.from.x, y: point.y - next.from.y })
+    }
     setGesture(next)
     if (next.kind === 'marquee') select(new Set([...next.kept, ...nodesInRect(nodes, rectBetween(next.from, next.to))]))
   }

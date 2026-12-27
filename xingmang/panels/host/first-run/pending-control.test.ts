@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { FirstRunInstallPhase, FirstRunPendingSendDraft, FirstRunPendingSendSnapshot, FirstRunSnapshot } from '../../../core/first-run-contract'
+import type { SkillForChat } from '../../../core/index'
 import { emptyChatState } from '../chat/chat-session'
 import { toComposerProvider } from '../chat/provider-options'
 import { createFakeProvider } from '../fake-bridge'
@@ -28,7 +29,7 @@ function snapshotOf(phase: FirstRunInstallPhase, pendingSend = pendingOf(), inst
 
 const chosen = { modelId: 'codex-large', reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null } as const
 
-function setup(snapshot: FirstRunSnapshot, { choice }: { choice?: typeof chosen } = {}) {
+function setup(snapshot: FirstRunSnapshot, { choice, skills = [] }: { choice?: typeof chosen; skills?: readonly SkillForChat[] } = {}) {
   const ok = async (_input?: unknown) => ({ ok: true, data: pendingOf() })
   const firstRun = {
     enqueuePendingSend: vi.fn(ok),
@@ -38,7 +39,7 @@ function setup(snapshot: FirstRunSnapshot, { choice }: { choice?: typeof chosen 
     retryDefaultToolInstall: vi.fn(ok),
     withdrawPendingSend: vi.fn(async (_input?: unknown) => ({ ok: true, data: { pendingSendId: 'p1', returnedDraft: draft, snapshot: pendingOf({ phase: 'withdrawn', restoreToComposer: true, customerMessage: '已撤回' }) } })),
   }
-  const state = { ...emptyChatState, homeText: '做周报', providerId: 'codex', providers: [toComposerProvider(createFakeProvider('codex'))], choices: choice ? { codex: choice } : {} }
+  const state = { ...emptyChatState, homeText: '做周报', homeSkills: skills, providerId: 'codex', providers: [toComposerProvider(createFakeProvider('codex'))], choices: choice ? { codex: choice } : {} }
   const chat = { getState: () => state, sendFromHome: vi.fn(async () => 'c1'), reloadCatalog: vi.fn(async () => undefined), clearHome: vi.fn(), returnToHome: vi.fn() }
   const page = { notify: vi.fn(), onOpenConversation: vi.fn(), onOpenPending: vi.fn(), onLeavePending: vi.fn() }
   const control = createPendingControl({ firstRun, chat, getSnapshot: () => snapshot, ...page } as unknown as Parameters<typeof createPendingControl>[0])
@@ -60,9 +61,23 @@ describe('sending before the tool is ready', () => {
     const { control, firstRun, chat, page } = setup(snapshotOf('checking', pendingOf({ phase: 'none', draft: null })))
     await control.send()
     expect(firstRun.enqueuePendingSend).toHaveBeenCalledWith({ providerId: 'codex', text: '做周报' })
-    expect(chat.clearHome).toHaveBeenCalledWith('做周报')
+    expect(chat.clearHome).toHaveBeenCalledWith('做周报', [])
     expect(page.onOpenPending).toHaveBeenCalledOnce()
     expect(chat.sendFromHome).not.toHaveBeenCalled()
+  })
+
+  it('hands the chosen skills over with the words, and gives them back with the words', async () => {
+    const skills = [{ id: 'PDF 处理', name: 'PDF 处理', summary: '' }]
+    const { control, firstRun, chat } = setup(snapshotOf('verifying'), { skills })
+    await control.send()
+    expect(firstRun.enqueuePendingSend).toHaveBeenCalledWith({ providerId: 'codex', text: '做周报', skillIds: ['PDF 处理'] })
+    expect(chat.clearHome).toHaveBeenCalledWith('做周报', skills)
+    const queued = { ...draft, skillIds: ['PDF 处理'] }
+    firstRun.withdrawPendingSend.mockResolvedValue({ ok: true, data: { pendingSendId: 'p1', returnedDraft: queued, snapshot: pendingOf({ phase: 'withdrawn' }) } })
+    await control.withdraw()
+    expect(chat.returnToHome).toHaveBeenLastCalledWith('做周报', null, ['PDF 处理'])
+    await control.takeReturned(pendingOf({ pendingSendId: 'p2', phase: 'withdrawn', restoreToComposer: true, draft: queued }))
+    expect(chat.returnToHome).toHaveBeenLastCalledWith('做周报', null, ['PDF 处理'])
   })
 
   it('sends normally when the tool turned out to be ready', async () => {
@@ -103,7 +118,7 @@ describe('changing the waiting message', () => {
     const { control, firstRun, chat } = setup(snapshotOf('ready', pendingOf({ phase: 'editing', canEdit: false })))
     await control.cancelEdit()
     expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
-    expect(chat.returnToHome).toHaveBeenCalledWith('做周报', null)
+    expect(chat.returnToHome).toHaveBeenCalledWith('做周报', null, [])
   })
 
   it('returns the words once although both the event and the answer say so', async () => {
@@ -188,6 +203,16 @@ describe('installing from the home page', () => {
     expect(pickHomeInstall(home, toComposerProvider(createFakeProvider('codex')))?.view.status).toBe('queued')
     expect(pickHomeInstall(home, toComposerProvider(claude))).toBeUndefined()
     expect(pickHomeInstall(home, toComposerProvider({ ...claude, availability: 'not-installed' }))).toMatchObject({ view: { status: 'missing' }, providerId: 'claude' })
+  })
+
+  it('says how far another tool has got instead of offering to install it again', () => {
+    const { installState } = snapshotOf('installing-tool')
+    const claude = toComposerProvider({ ...createFakeProvider('claude'), availability: 'not-installed' })
+    const other = { ...installState, providerId: 'claude', step: 'download', progressPercent: 40 } as const
+    const home = { snapshot: { ...snapshotOf('ready'), otherInstalls: [other] }, target: { id: 'codex', name: 'Codex', logo: 'openai' }, notice: undefined } as const
+    expect(pickHomeInstall(home, claude)).toMatchObject({ view: { status: 'installing', stage: 'download', percent: 40 }, providerId: 'claude' })
+    const cutOff = { ...other, phase: 'idle', interrupted: true } as const
+    expect(pickHomeInstall({ ...home, snapshot: { ...home.snapshot, otherInstalls: [cutOff] } }, claude)?.view).toEqual({ status: 'missing', interrupted: true })
   })
 
   it('stops showing a message that was sent or taken back', () => {

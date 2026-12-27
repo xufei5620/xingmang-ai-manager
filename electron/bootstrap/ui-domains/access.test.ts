@@ -69,6 +69,32 @@ describe('access domain', () => {
     expect(JSON.stringify(result)).not.toContain('sk-')
   })
 
+  it('names the entries this software made in plain words and leaves the customer\'s own names alone', async () => {
+    const names = ['xingmang-desktop-claude', 'xingmang-desktop-codex', 'xingmang-desktop-gemini', 'xingmang-desktop-grok', 'xingmang-chat', 'xingmang-chat-mvbyybt3-be1d5adce5a6', 'my-editor', 'xingmang-desktop-other']
+    const result = await createFixture({ keys: names.map((name, index) => accountKey({ id: index + 1, name })) }).service.list()
+    expect(result.ok && result.data.entries.map(({ name }) => name)).toEqual(['Claude Code（自动创建）', 'Codex（自动创建）', 'Antigravity（自动创建）', 'Grok（自动创建）', 'AI 对话（自动创建）', 'AI 对话（自动创建）', 'my-editor', 'xingmang-desktop-other'])
+  })
+
+  it('says which models a choice covers in Chinese, and keeps two choices apart', async () => {
+    const labelsOf = async (groups: ReadonlyArray<readonly [string, string]>) => {
+      const result = await createFixture({ backend: { listUsableGroups: async () => groups.map(([name, description]) => ({ name, description, ratio: 1 })) } }).service.listModelScopes()
+      return result.ok && result.data.map(({ label }) => label)
+    }
+    await expect(labelsOf([['default', ''], ['GPT', 'GPT'], ['Claude-MAX', 'Claude'], ['Grok', ''], ['Gemini', 'gemini'], ['图片模型', ''], ['视频模型', '仅视频'], ['auto', '']]))
+      .resolves.toEqual(['默认模型', 'GPT 模型', 'Claude 模型', 'Grok 模型', 'Gemini 模型', '图片模型', '仅视频', '自动选择'])
+    await expect(labelsOf([['Claude-MAX', 'Claude'], ['Claude AWS-B', 'Claude']])).resolves.toEqual(['Claude 模型（Claude-MAX）', 'Claude 模型（Claude AWS-B）'])
+    // 站点给账号自己那个分组的说明就是这几个字，不管分组叫什么。
+    await expect(labelsOf([['default', 'User group'], ['图片模型', '仅图片']])).resolves.toEqual(['默认模型', '仅图片'])
+    await expect(labelsOf([['member', '用户分组'], ['GPT', 'User group']])).resolves.toEqual(['默认模型', 'GPT 模型'])
+    // 说明里还写了别的，或者名字对得上两家、是专做图片视频的，都照原样，免得选错。
+    await expect(labelsOf([['gpt-image', 'Image only']])).resolves.toEqual(['Image only'])
+    await expect(labelsOf([['GPT', 'GPT for teams']])).resolves.toEqual(['GPT for teams'])
+    await expect(labelsOf([['claude-gpt', '']])).resolves.toEqual(['claude-gpt'])
+    await expect(labelsOf([['gpt-image', '']])).resolves.toEqual(['gpt-image'])
+    await expect(labelsOf([['default', 'Default group']])).resolves.toEqual(['默认模型'])
+    await expect(labelsOf([['somewhere-else', '']])).resolves.toEqual(['somewhere-else'])
+  })
+
   it('does not treat an unmasked value as the last characters', () => {
     expect(readMaskedTail(content.replaceAll('-', ''))).toBe('')
     expect(readMaskedTail('sk-ab**********')).toBe('')

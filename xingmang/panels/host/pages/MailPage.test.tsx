@@ -211,6 +211,15 @@ describe('mail controller', () => {
     expect(fixture.inputsOf('getState')).toHaveLength(1)
   })
 
+  it('says which box is wrong, and blames none of them when the mailbox cannot be reached', async () => {
+    const input = { providerId: 'qq', address: 'lin@qq.com', credential: 'abcdefghijklmnop' } as const
+    const cases = [['INVALID_INPUT', { field: 'address' }], ['CREDENTIAL_REJECTED', { field: 'credential' }], ['MAILBOX_UNREACHABLE', {}], ['MAILBOX_ALREADY_CONNECTED', {}], ['RUN_IN_PROGRESS', {}]] as const
+    for (const [code, field] of cases) {
+      const fixture = createFixture({ connectMailbox: async () => fail(code, '连不上') })
+      expect(await fixture.controller.actions.connect(input), code).toEqual({ error: '连不上', ...field })
+    }
+  })
+
   it('forgets half-written replies to the mail of a mailbox that was disconnected', async () => {
     const fixture = createFixture()
     await fixture.settle()
@@ -274,7 +283,7 @@ describe('mail page', () => {
 
   it('does not ask to sign in while the sign-in is being restored', () => {
     const html = draw(['mail'], { ...signedIn, phase: 'restoring', authenticated: false, restoringMessage: '网络恢复后将自动登录' })
-    expect(html).toContain('登录恢复后显示邮件汇报')
+    expect(html).toContain('连上后自动登录')
     expect(html).not.toContain('请先登录')
   })
 

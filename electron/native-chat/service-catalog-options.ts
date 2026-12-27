@@ -7,9 +7,11 @@ import type {
   ChatModelOption,
   ChatProviderOption,
   ChatProviderOptionsSnapshot,
+  ChatSkillInvocationSupport,
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
 import type { ServicePreferences, ServiceProviderId } from './service-model'
+import { maxSkillsPerMessage } from './skill-names'
 import {
   isInteractionMode,
   isPermissionMode,
@@ -43,11 +45,18 @@ export function isCatalogModel(value: unknown): value is string {
   return safeText(value) && /^[a-z0-9][a-z0-9._:/@+\[\]-]*$/i.test(value) && !value.includes('..') && !value.includes('//')
 }
 
+/** Only Codex can be told which installed skill to use without being given more permissions. */
+function skillSupportOf(id: ServiceProviderId): ChatSkillInvocationSupport {
+  return id === 'codex'
+    ? { supported: true, invocationPrefix: '$', maxSkillsPerMessage }
+    : { supported: false, unsupportedReason: '暂不支持随消息使用技能。' }
+}
+
 function providerBase(id: ServiceProviderId) {
   return {
     id, displayName: displayNames[id], homepageFeatured: true,
     fastModeSupport: { supported: false }, compactionSupport: { supported: false },
-    skillSupport: { supported: false, unsupportedReason: '暂不支持随消息使用技能。' },
+    skillSupport: skillSupportOf(id),
     nativeAppAccess: {
       storageDirectoryKind: 'unverified', nativeDesktopVisibility: 'unverified', nativeCliResumeVisibility: 'unverified',
       canForkToCli: false, canOpenNativeDesktopApp: false,

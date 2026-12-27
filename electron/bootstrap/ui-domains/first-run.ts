@@ -5,14 +5,17 @@ import { readDiskSpace, tightestDiskSpace } from '../../disk-space'
 import { createFirstRunArtifacts } from '../../first-run/artifacts'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunToolReadiness } from '../../first-run/dispatch'
-import { createFirstRunService } from '../../first-run/first-run-service'
+import { createFirstRunService, type FirstRunSharedInstalls } from '../../first-run/first-run-service'
 import { createCliInstaller, createHarnessInstaller, type FirstRunInstaller } from '../../first-run/installers'
 import { createFirstRunMetrics } from '../../first-run/metrics'
 import { createUpgradeNotice } from '../../first-run/upgrade-notice'
+import type { ToolInstallBoard } from '../../tool-install-board'
+import type { AgentToolId } from '../../ui-bridge/core/agents-contract'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { NativeChatService } from '../../native-chat/service'
 import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
+import { closeToolInstalls, resolveToolInstalls } from '../tool-installs'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 从对话服务和工具密钥那两边借的几样，由 createRegisteredFirstRunRuntime 接好。 */
@@ -30,6 +33,25 @@ export interface FirstRunPorts {
   readonly whenToolReady: (providerId: string) => Promise<FirstRunToolReadiness>
   /** 别处装好、卸掉了工具，或者换了默认。 */
   readonly subscribeToolsChanged: (listener: () => void) => () => void
+}
+
+/** 首页和「AI 智能体」对同一个工具用的编号。 */
+const installToolIds: ReadonlyMap<string, AgentToolId> = new Map([['dsh', 'deepseek'], ['codex', 'codex'], ['claude', 'claude']])
+
+function createSharedInstalls(board: ToolInstallBoard): FirstRunSharedInstalls {
+  function find<T>(providerId: string, read: (id: AgentToolId) => T): T | undefined {
+    const id = installToolIds.get(providerId)
+    return id && read(id)
+  }
+  return {
+    current: (providerId) => find(providerId, board.current) ?? null,
+    interrupted: (providerId) => find(providerId, board.interrupted) ?? false,
+    forget: (providerId) => { find(providerId, board.forget) },
+    start: (providerId, cancel) => find(providerId, (id) => board.start(id, 'home', cancel)) ?? null,
+    subscribe: (listener) => board.subscribe((id) => {
+      for (const [providerId, toolId] of installToolIds) if (toolId === id) listener(providerId)
+    }),
+  }
 }
 
 export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: FirstRunPorts): UiDomainRuntime<FirstRunDomainService> {
@@ -63,6 +85,8 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     })
   }
 
+  const installs = resolveToolInstalls(environment)
+
   const upgradeNotice = createUpgradeNotice({
     filePath: path.join(environment.userDataDirectory, 'first-run', 'upgrade-notice.json'),
     currentVersion: launch.currentVersion,
@@ -82,6 +106,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     },
     whenChatReady: () => ports.chat.whenReady(),
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
+    installs: createSharedInstalls(installs),
     installerFor: (providerId) => (Object.hasOwn(installers, providerId) ? installers[providerId] : null),
     readInstallDiskSpace: async () => tightestDiskSpace(await Promise.all(
       [os.tmpdir(), environment.userDataDirectory].map((target) => readDiskSpace(target)),
@@ -123,8 +148,11 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
       const message = host.pendingMessage()
       return message ? [{ label: '待发送消息', count: 1, mayCost: false, message }] : []
     },
-    prepareToQuit: () => upgradeNotice.whenSaved(),
+    async prepareToQuit() {
+      await Promise.all([upgradeNotice.whenSaved(), closeToolInstalls(installs)])
+    },
     dispose() {
+      installs.close()
       unsubscribe()
       host.dispose()
     },

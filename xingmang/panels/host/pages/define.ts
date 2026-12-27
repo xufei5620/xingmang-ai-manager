@@ -7,6 +7,7 @@ import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
 import type { WorksView } from '../works/use-works'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
+import type { TeamworkEntrance } from './teamwork/TeamworkStart'
 
 export type UiDomainId = Extract<keyof UiDomainApis, string>
 
@@ -39,6 +40,8 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly chatState?: ChatSessionState
   /** 客户自己的作品，跟左侧栏用同一份。这一块没接通时是 null。 */
   readonly works?: WorksView | null
+  /** 开一组新的分工、打开做过的。分工没接通时没有。 */
+  readonly teamworkEntrance?: TeamworkEntrance
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {
@@ -51,11 +54,13 @@ export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {
   readonly insideApp?: boolean
   /** 顶上铺着大图的页面写 true，窗口按钮换成浅色。 */
   readonly overHero?: boolean
+  /** 跟账号没关系、没登录也用得了的写 true：登录还没恢复时照样打得开。用到的方法在主进程那边都要是 `login: 'optional'`。 */
+  readonly worksSignedOut?: boolean
   readonly Page: ComponentType<HostPageProps<TDomain>>
 }
 
 /** 登记以后的样子：公用部分只管把当前登录的领域接口交进来，页面用哪几个领域已经核对过了。 */
-export interface HostPage extends Pick<HostPageDefinition, 'id' | 'entry' | 'insideApp' | 'overHero'> {
+export interface HostPage extends Pick<HostPageDefinition, 'id' | 'entry' | 'insideApp' | 'overHero' | 'worksSignedOut'> {
   readonly requires: readonly string[]
   render(props: HostPageProps): ReactElement
 }

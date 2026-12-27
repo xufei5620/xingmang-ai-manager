@@ -6,6 +6,7 @@ import { ContextRing } from '../../ui/ContextRing'
 import { IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
+import { pasteFiles } from '../home/Composer'
 import { ContextMenu, EffortMenu, ModelMenu, PermissionMenu } from '../home/ComposerMenus'
 import { resolveComposer } from '../home/composer-state'
 import { AttachmentChips } from './AttachmentChips'
@@ -29,6 +30,7 @@ interface FollowUpComposerProps {
   onSend(input: GroupChatFollowUp): void
   onStopAll(): void
   onUpload(): void
+  onPasteFiles(): void
   onVoice(): void
 }
 
@@ -68,7 +70,7 @@ function TuningBar({ provider, selection, onChange }: GroupChatTuning) {
   )
 }
 
-export function FollowUpComposer({ openFeatures, group, members, chosenIds, onChosenChange, focusedId, draft, onDraftChange, inputRef, tuning, busy, onSend, onStopAll, onUpload, onVoice }: FollowUpComposerProps) {
+export function FollowUpComposer({ openFeatures, group, members, chosenIds, onChosenChange, focusedId, draft, onDraftChange, inputRef, tuning, busy, onSend, onStopAll, onUpload, onPasteFiles, onVoice }: FollowUpComposerProps) {
   const { text, attachments } = draft
   const target = resolveFollowUp(group, chosenIds, focusedId)
   const running = isGroupBusy(group)
@@ -93,7 +95,7 @@ export function FollowUpComposer({ openFeatures, group, members, chosenIds, onCh
   return (
     <div className="group-chat-composer">
       <AttachmentChips attachments={attachments} onChange={(next) => onDraftChange({ attachments: next })} />
-      <input ref={inputRef} value={text} placeholder={target.placeholder} aria-label={target.placeholder} autoComplete="off" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} />
+      <input ref={inputRef} value={text} placeholder={target.placeholder} aria-label={target.placeholder} autoComplete="off" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, onPasteFiles)} />
       <div>
         <IconButton icon="plus" iconSize={20} label="添加附件" onClick={onUpload} />
         {focusedId === null

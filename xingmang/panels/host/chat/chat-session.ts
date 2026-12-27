@@ -3,6 +3,7 @@ import type {
   ChatConversationSummary,
   ChatDomainEvent,
   ChatDomainService,
+  ChatDraft,
   ChatErrorCode,
   ChatInteractiveResponseInput,
   ChatMessageAttachmentInput,
@@ -10,10 +11,12 @@ import type {
   ChatProviderCatalogSnapshot,
   ChatProviderOption,
   ChatQuestionPromptRequest,
+  SkillForChat,
+  SkillsDomainService,
   UiResult,
 } from '../../../core/index'
 import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
-import { iconForFile } from '../../pages/conversation/format'
+import { iconForFile, toSkillBubble } from '../../pages/conversation/format'
 import { applyChatEvent, createEventBuffer, prependEarlier } from '../../pages/conversation/conversation-store'
 import type { FileDiff } from '../../pages/conversation/FileChanges'
 import { findLast } from '../../pages/conversation/find-last'
@@ -22,7 +25,11 @@ import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLog
 import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { createObservable } from '../observable'
+import { joinExtras, noExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
+import { createDraftKeeper, joinWords } from './draft-keeper'
 import { replayEvents } from './pending-events'
+import type { UiDomainApi } from '../bridge'
+import type { SkillList } from './skill-props'
 import { applySelectionChange, describeMissingProvider, diffChoice, emptyChoice, settleChoice, toComposerProvider, toExplicitOptions, type ChatChoice } from './provider-options'
 
 export interface OpenConversation {
@@ -32,11 +39,20 @@ export interface OpenConversation {
   failedMessage?: string
   text: string
   attachments: ReadonlyArray<ChatMessageAttachmentInput>
+  /** 下一句要带上的技能。跟附件一样只管一句，发出去就清掉。 */
+  skills: ReadonlyArray<SkillForChat>
+  /** 输入框里的字以前带着、现在没有了的，要客户重新选。 */
+  missing?: DraftExtras
   /** 客户在这条对话里改过的选项。没改过就照对话自己记的。 */
   choice?: ChatChoice
   outgoing?: OutgoingMessage
   /** 跟着 `outgoing` 一起的附件，再点一次发送还是这几个。 */
   outgoingAttachments?: ReadonlyArray<ChatMessageAttachmentInput>
+  outgoingSkills?: ReadonlyArray<SkillForChat>
+  /** 上次交出去、没等到回话的那一句当时带着的。 */
+  outgoingMissing?: DraftExtras
+  /** 交出去之前，客户最后连着说过几遍一样的话。关掉再打开，消息的编号会变，只能靠它认出这一句到没到。 */
+  outgoingRepeats?: number
   earlier: 'idle' | 'loading' | 'failed'
   answeringRequestId?: string
   diffs: Readonly<Record<string, FileDiff>>
@@ -56,6 +72,10 @@ export interface ChatSessionState {
   notices: Readonly<Record<string, string>>
   homeText: string
   homeAttachments: ReadonlyArray<ChatMessageAttachmentInput>
+  homeSkills: ReadonlyArray<SkillForChat>
+  homeMissing: DraftExtras
+  /** 每个 AI 用得了的技能，打开过“使用技能”才有。 */
+  skillLists: Readonly<Record<string, SkillList>>
   /** 主程序收不收附件。不收时入口不显示。 */
   acceptsAttachments: boolean
   creating: boolean
@@ -63,6 +83,8 @@ export interface ChatSessionState {
   folderId: string | null
   list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; unreadable?: boolean }
   conversations: Readonly<Record<string, OpenConversation>>
+  /** 输入框里的字只有界面自己拿着，主程序没替客户留住。 */
+  wordsAtRisk: boolean
 }
 
 export interface ChatSessionOptions {
@@ -81,15 +103,21 @@ export const emptyChatState: ChatSessionState = {
   notices: {},
   homeText: '',
   homeAttachments: [],
+  homeSkills: [],
+  homeMissing: noExtras,
+  skillLists: {},
   acceptsAttachments: false,
   creating: false,
   folders: [],
   folderId: null,
   list: { status: 'loading', items: [], nextCursor: null, loadingMore: false },
   conversations: {},
+  wordsAtRisk: true,
 }
 
-const emptyConversation: OpenConversation = { status: 'loading', text: '', attachments: [], earlier: 'idle', diffs: {}, questionLog: [] }
+type SkillSource = Pick<UiDomainApi<SkillsDomainService>, 'listForChat'>
+
+const emptyConversation: OpenConversation = { status: 'loading', text: '', attachments: [], skills: [], earlier: 'idle', diffs: {}, questionLog: [] }
 
 const unfinishedMessage = '操作未完成，请重试'
 const maximumTitleLength = 40
@@ -97,7 +125,7 @@ const maximumTitleLength = 40
 /** 停下来的卡片认得的原因；别的只写“未发送”，原因放在提示条里。 */
 const noticeCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
   'PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'TOOL_EXITED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_INSTALLED',
-  'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'MODEL_UNAVAILABLE',
+  'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'ATTACHMENT_LIMIT_EXCEEDED', 'MODEL_UNAVAILABLE',
 ])
 
 /** 跟着每条事件记提问的下场。`detail` 是改之前的那一份。 */
@@ -128,32 +156,61 @@ function byUpdatedAt(left: ChatConversationSummary, right: ChatConversationSumma
   return right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId)
 }
 
-/** 有没有还没发出去、或者说不准发没发出去的话。它们只在内存里，这时候不能把界面关掉。 */
-export function hasUnsentWords({ homeText, homeAttachments, conversations }: ChatSessionState): boolean {
-  return homeText.trim() !== '' || homeAttachments.length > 0 || Object.values(conversations).some(({ text, attachments, outgoing }) => text.trim() !== '' || attachments.length > 0 || outgoing !== undefined)
+/** 有没有只在界面这里、关掉就没了的：挂着的附件、选好的技能和文件夹、正在发或者说不准的那一句、主程序没留住的字。这时候不能把界面关掉。 */
+export function hasUnsentWords({ homeText, homeAttachments, homeSkills, folderId, conversations, wordsAtRisk }: ChatSessionState): boolean {
+  return (wordsAtRisk && homeText.trim() !== '') || homeAttachments.length > 0 || homeSkills.length > 0 || folderId !== null
+    || Object.values(conversations).some(({ text, attachments, skills, outgoing }) => (wordsAtRisk && text.trim() !== '') || attachments.length > 0 || skills.length > 0 || outgoing !== undefined)
 }
 
 export function toComposerAttachment({ attachmentId, name, kind }: ChatMessageAttachmentInput): ComposerAttachment {
   return { id: attachmentId, name, icon: kind === 'image' ? 'image' : iconForFile(name), image: kind === 'image' }
 }
 
-/** 没发出去的字放回输入框。里面已经有字的接在前面，两边都不丢。 */
-function joinWords(returned: string, draft: string): string {
-  return draft.trim() === '' ? returned : `${returned.trimEnd()}\n${draft}`
+/** 上次交出去、没等到回话的那一句。读到对话以后跟记录对一遍，在里面就收掉。 */
+function toUnconfirmed({ unconfirmedText }: ChatDraft): OutgoingMessage | undefined {
+  return unconfirmedText ? { text: unconfirmedText, attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } } : undefined
 }
 
-/** 上一句停在“未发送”或者说不准发没发出去，客户改发了另一句：上一句连附件放回输入框，不能跟着没了。 */
-function keepUnsent(current: OpenConversation, text: string, attachments: ReadonlyArray<ChatMessageAttachmentInput>): Pick<OpenConversation, 'text' | 'attachments'> | undefined {
-  const { outgoing, outgoingAttachments = [] } = current
+/** 客户最后连着说了几遍这句话。“继续”这样的短句常常会连着说。 */
+function countRepeats({ messages }: ChatConversationDetail, text: string): number {
+  const asked = messages.filter(({ role }) => role === 'user')
+  let count = 0
+  while (asked.at(-1 - count)?.content === text) count += 1
+  return count
+}
+
+/** 只剩编号的技能。编号就是名字。 */
+function toChosenSkill(id: string): SkillForChat {
+  return { id, name: id, summary: '' }
+}
+
+function joinSkills(returned: ReadonlyArray<SkillForChat>, chosen: ReadonlyArray<SkillForChat>): ReadonlyArray<SkillForChat> {
+  return [...returned.filter(({ id }) => !chosen.some((skill) => skill.id === id)), ...chosen]
+}
+
+/** 上一句停在“未发送”或者说不准发没发出去，客户改发了另一句：上一句连附件和技能放回输入框，不能跟着没了。 */
+function keepUnsent(current: OpenConversation, text: string, attachments: ReadonlyArray<ChatMessageAttachmentInput>, skills: ReadonlyArray<SkillForChat>): Pick<OpenConversation, 'text' | 'attachments' | 'skills' | 'missing'> | undefined {
+  const { outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras, missing = noExtras } = current
   if (!outgoing) return undefined
   const ids = new Set(attachments.map(({ attachmentId }) => attachmentId))
   const left = outgoingAttachments.filter(({ attachmentId }) => !ids.has(attachmentId))
-  if (outgoing.text === text && left.length === 0) return undefined
-  return { text: outgoing.text === text ? current.text : joinWords(outgoing.text, current.text), attachments: [...left, ...current.attachments] }
+  const leftSkills = outgoingSkills.filter(({ id }) => !skills.some((skill) => skill.id === id))
+  if (outgoing.text === text && left.length === 0 && leftSkills.length === 0) return undefined
+  const again = outgoing.text === text
+  return {
+    text: again ? current.text : joinWords(outgoing.text, current.text),
+    attachments: [...left, ...current.attachments],
+    skills: joinSkills(leftSkills, current.skills),
+    missing: again ? missing : joinExtras(outgoingMissing, missing),
+  }
 }
 
-function toBubble({ attachmentId, name }: ChatMessageAttachmentInput) {
-  return { key: attachmentId, name, icon: iconForFile(name) }
+function folderNameOf({ folders, folderId }: ChatSessionState): string | undefined {
+  return folders.find(({ id }) => id === folderId)?.name
+}
+
+function toBubbles(attachments: ReadonlyArray<ChatMessageAttachmentInput>, skills: ReadonlyArray<SkillForChat>) {
+  return [...attachments.map(({ attachmentId, name }) => ({ key: attachmentId, name, icon: iconForFile(name) })), ...skills.map(({ id }) => toSkillBubble(id))]
 }
 
 export type ChatSession = ReturnType<typeof createChatSession>
@@ -174,6 +231,10 @@ export function createChatSession(options: ChatSessionOptions) {
   let lastBalance: number | undefined
   /** 客户自己点过首页的 AI。点过以后，不再跟着默认的那一家走。 */
   let providerChosen = false
+  let skillService: SkillSource | null = null
+  const skillReads = new Map<string, number>()
+  const drafts = createDraftKeeper({ chat, notify, getState: store.getState, onRestore: restoreDrafts, onRiskChange: (wordsAtRisk) => store.getState().wordsAtRisk !== wordsAtRisk && update({ wordsAtRisk }) })
+  store.subscribe(drafts.follow)
 
   function update(change: Partial<ChatSessionState>) {
     store.setState((current) => ({ ...current, ...change }))
@@ -192,7 +253,7 @@ export function createChatSession(options: ChatSessionOptions) {
     return store.getState().conversations[id]
   }
 
-  async function ask<T>(run: () => Promise<UiResult<T, ChatErrorCode>>): Promise<UiResult<T, ChatErrorCode | 'NO_ANSWER'>> {
+  async function ask<T, E extends string = ChatErrorCode>(run: () => Promise<UiResult<T, E>>): Promise<UiResult<T, E | 'NO_ANSWER'>> {
     try {
       return await run()
     } catch {
@@ -225,6 +286,24 @@ export function createChatSession(options: ChatSessionOptions) {
       }
     })
     void loadDefaults(store.getState().providerId)
+  }
+
+  /** 现读一遍，读不出来是 undefined。读的时候原来那一份先留着。 */
+  async function loadSkills(providerId: string): Promise<ReadonlyArray<SkillForChat> | undefined> {
+    const service = skillService
+    if (!service) return undefined
+    const started = generation
+    const read = (skillReads.get(providerId) ?? 0) + 1
+    skillReads.set(providerId, read)
+    const set = (list: SkillList) => store.setState((current) => ({ ...current, skillLists: { ...current.skillLists, [providerId]: list } }))
+    const known = store.getState().skillLists[providerId]
+    if (known?.status !== 'ready') set({ status: 'loading', items: known?.items ?? [] })
+    const result = await ask(() => service.listForChat({ providerId }))
+    if (started !== generation) return undefined
+    if (skillReads.get(providerId) === read) {
+      set(result.ok ? { status: 'ready', items: result.data.skills } : { status: 'failed', items: known?.items ?? [], failedMessage: result.error.customerMessage })
+    }
+    return result.ok ? result.data.skills : undefined
   }
 
   async function loadDefaults(providerId: string) {
@@ -294,6 +373,7 @@ export function createChatSession(options: ChatSessionOptions) {
     loads.delete(id)
     ledgers.delete(id)
     askedBefore.delete(id)
+    drafts.forget(id)
     store.setState((current) => {
       const conversations = { ...current.conversations }
       delete conversations[id]
@@ -372,7 +452,7 @@ export function createChatSession(options: ChatSessionOptions) {
     }
     const detail = replayEvents(result.data, load.events, now, shown)
     patch(id, (current) => {
-      const outgoing = settleOutgoing(current.outgoing, detail, id)
+      const outgoing = settleOutgoing(current, detail, id)
       const questions = load.events.reduce<OpenConversation>((view, event) => view.detail
         ? { ...view, ...followQuestion(view, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
         : view, current)
@@ -385,10 +465,12 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 重新读到对话以后：那一句已经在里面了就收掉；不在，就写“未发送”，再点还用原来的编号。 */
-  function settleOutgoing(outgoing: OutgoingMessage | undefined, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
+  function settleOutgoing({ outgoing, outgoingRepeats = 0 }: Pick<OpenConversation, 'outgoing' | 'outgoingRepeats'>, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
     if (!outgoing || inFlight.has(id)) return outgoing
     const last = lastAsked(detail)
-    if (last && last.content === outgoing.text && last.messageId !== askedBefore.get(id)) {
+    // 上次打开时交出去的，那时候的编号现在对不上了。
+    const arrived = askedBefore.has(id) ? last?.content === outgoing.text && last.messageId !== askedBefore.get(id) : countRepeats(detail, outgoing.text) > outgoingRepeats
+    if (arrived) {
       ledgers.delete(id)
       return undefined
     }
@@ -401,13 +483,36 @@ export function createChatSession(options: ChatSessionOptions) {
 
   function show(id: string, detail?: ChatConversationDetail) {
     if (conversation(id)) return
+    const draft = drafts.take(id)
+    const view: OpenConversation = draft ? { ...emptyConversation, text: draft.text, missing: draft.extras, outgoing: toUnconfirmed(draft), outgoingMissing: draft.unconfirmedExtras, outgoingRepeats: draft.unconfirmedRepeats } : emptyConversation
     store.setState((current) => ({
       ...current,
       conversations: {
         ...current.conversations,
-        [id]: detail ? { ...emptyConversation, status: 'ready', detail } : emptyConversation,
+        [id]: detail ? { ...view, status: 'ready', detail } : view,
       },
     }))
+  }
+
+  /** 读回来以前客户已经接着写了的，接在后面。没打开过的对话，等打开时再填。 */
+  function restoreDrafts(saved: ReadonlyArray<ChatDraft>) {
+    const home = saved.find(({ conversationId }) => conversationId === null)
+    if (home) store.setState((current) => ({ ...current, homeText: joinWords(home.text, current.homeText), homeMissing: joinExtras(home.extras ?? noExtras, current.homeMissing) }))
+    for (const id of Object.keys(store.getState().conversations)) {
+      const draft = drafts.take(id)
+      if (!draft) continue
+      patch(id, (current) => {
+        const { outgoing, outgoingMissing, outgoingRepeats } = current.outgoing ? current : { outgoing: toUnconfirmed(draft), outgoingMissing: draft.unconfirmedExtras, outgoingRepeats: draft.unconfirmedRepeats }
+        return {
+          ...current,
+          text: joinWords(draft.text, current.text),
+          missing: joinExtras(draft.extras ?? noExtras, current.missing ?? noExtras),
+          outgoing: current.detail ? settleOutgoing({ outgoing, outgoingRepeats }, current.detail, id) : outgoing,
+          outgoingMissing,
+          outgoingRepeats,
+        }
+      })
+    }
   }
 
   function open(id: string) {
@@ -427,15 +532,17 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 唯一往外发一句话的地方。编号先记下再发；结果说不准时停下来，不自己再发一次。 */
-  async function submit(id: string, text: string, keepsNumber: boolean, attachments: ReadonlyArray<ChatMessageAttachmentInput> = []): Promise<void> {
+  async function submit(id: string, text: string, keepsNumber: boolean, attachments: ReadonlyArray<ChatMessageAttachmentInput> = [], skills: ReadonlyArray<SkillForChat> = []): Promise<void> {
     const view = conversation(id)
     if (!view?.detail || text.trim() === '' || isBusy(view) || inFlight.has(id)) return
     const started = generation
     const choice = choiceFor(id)
+    const skillIds = skills.map((skill) => skill.id)
     const ledger = prepareSend(keepsNumber ? ledgers.get(id) ?? null : null, {
       conversationId: id,
       text,
       attachmentIds: attachments.map(({ attachmentId }) => attachmentId),
+      skillIds,
       modelId: choice.modelId ?? undefined,
       effortId: choice.reasoningEffort ?? undefined,
       permissionId: choice.permissionMode ?? undefined,
@@ -443,16 +550,18 @@ export function createChatSession(options: ChatSessionOptions) {
       planMode: choice.interactionMode === 'plan',
     }, options.createId)
     // 同一个编号再发一次时，记着的还是头一次发之前那一条。
-    if (ledgers.get(id)?.clientRequestId !== ledger.clientRequestId) askedBefore.set(id, lastAsked(view.detail)?.messageId)
+    const sameNumber = ledgers.get(id)?.clientRequestId === ledger.clientRequestId
+    if (!sameNumber) askedBefore.set(id, lastAsked(view.detail)?.messageId)
+    const outgoingRepeats = sameNumber ? view.outgoingRepeats : countRepeats(view.detail, text)
     ledgers.set(id, ledger)
     inFlight.add(id)
-    if (keepUnsent(view, text, attachments)) {
+    if (keepUnsent(view, text, attachments, skills)) {
       // 说不准的那一句可能已经到了、扣过钱，不能说成没发送，客户会照着再发一遍。
       const uncertain = view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'SEND_UNCONFIRMED'
       notify(uncertain ? '上一句未能确认是否已发送，已放回输入框，请先查看对话再发送' : '上一句未发送，已放回输入框')
     }
-    patch(id, (current) => ({ ...current, ...keepUnsent(current, text, attachments), outgoing: { text, attachments: attachments.map(toBubble), status: { kind: 'sending' } }, outgoingAttachments: attachments, rechargedBalanceLabel: undefined }))
-    const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice), ...(attachments.length > 0 ? { attachments } : {}) }))
+    patch(id, (current) => ({ ...current, ...keepUnsent(current, text, attachments, skills), outgoing: { text, attachments: toBubbles(attachments, skills), status: { kind: 'sending' } }, outgoingAttachments: attachments, outgoingSkills: skills, outgoingMissing: undefined, outgoingRepeats, rechargedBalanceLabel: undefined }))
+    const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice), ...(attachments.length > 0 ? { attachments } : {}), ...(skillIds.length > 0 ? { skillIds } : {}) }))
     if (started !== generation) return
     inFlight.delete(id)
     if (result.ok && result.data.accepted) {
@@ -468,7 +577,7 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   function settleFailure(id: string, text: string, { code, customerMessage }: { code: ChatErrorCode | 'NO_ANSWER'; customerMessage?: string }) {
-    const giveBack = (current: OpenConversation): OpenConversation => ({ ...current, outgoing: undefined, text: joinWords(text, current.text), attachments: [...current.outgoingAttachments ?? [], ...current.attachments] })
+    const giveBack = (current: OpenConversation): OpenConversation => ({ ...current, outgoing: undefined, text: joinWords(text, current.text), attachments: [...current.outgoingAttachments ?? [], ...current.attachments], skills: joinSkills(current.outgoingSkills ?? [], current.skills) })
     // 客户在它开始之前就点了停止，字放回输入框。
     if (code === 'TURN_NOT_RUNNING') {
       // 这一轮主程序没记下，不会有事件来说停好了。
@@ -485,6 +594,13 @@ export function createChatSession(options: ChatSessionOptions) {
       patch(id, (current) => ({ ...giveBack(current), attachments: current.attachments }))
       return notify(customerMessage || '附件已失效，请重新添加')
     }
+    // 选好的技能在发之前被删了、停用了、改了名：没发出去，也没扣钱。连技能一起放回去，重新读一遍，标签上会写明是哪一个。
+    if (code === 'SKILL_UNAVAILABLE' || code === 'SKILL_UNSUPPORTED') {
+      const providerId = conversation(id)?.detail?.providerId
+      patch(id, giveBack)
+      if (providerId !== undefined) void loadSkills(providerId)
+      return notify(customerMessage || '选好的技能现在用不了，消息没有发送')
+    }
     // 换登录、没等到回话时，那一句可能已经交出去了。
     const uncertain = code === 'SEND_UNCONFIRMED' || code === 'ACCOUNT_SWITCHED' || code === 'NO_ANSWER'
     if (uncertain) {
@@ -493,7 +609,7 @@ export function createChatSession(options: ChatSessionOptions) {
       return
     }
     const known = noticeCodes.has(code)
-    patch(id, (current) => ({ ...current, outgoing: { text, attachments: (current.outgoingAttachments ?? []).map(toBubble), status: known ? { kind: 'blocked', code, customerMessage } : { kind: 'unsent' } } }))
+    patch(id, (current) => ({ ...current, outgoing: { text, attachments: toBubbles(current.outgoingAttachments ?? [], current.outgoingSkills ?? []), status: known ? { kind: 'blocked', code, customerMessage } : { kind: 'unsent' } } }))
     if (!known && customerMessage) notify(customerMessage)
   }
 
@@ -516,10 +632,23 @@ export function createChatSession(options: ChatSessionOptions) {
     if (result.error.code === 'INTERACTIVE_REQUEST_EXPIRED' || result.error.code === 'NO_ANSWER') void readConversation(id)
   }
 
+  function changeSkills(id: string | null, change: (current: ReadonlyArray<SkillForChat>) => ReadonlyArray<SkillForChat>) {
+    if (id === null) store.setState((current) => ({ ...current, homeSkills: change(current.homeSkills) }))
+    else patch(id, (current) => ({ ...current, skills: change(current.skills) }))
+    forgetChosen(id)
+  }
+
+  /** 重新选上了的，不用再说少了它。 */
+  function forgetChosen(id: string | null) {
+    if (id === null) store.setState((current) => ({ ...current, homeMissing: withoutChosen(current.homeMissing, toExtras(current.homeAttachments, current.homeSkills, folderNameOf(current))) }))
+    else patch(id, (current) => current.missing ? { ...current, missing: withoutChosen(current.missing, toExtras(current.attachments, current.skills)) } : current)
+  }
+
   /** 一处草稿：首页的，或者某条对话的。 */
   function changeAttachments(id: string | null, change: (current: ReadonlyArray<ChatMessageAttachmentInput>) => ReadonlyArray<ChatMessageAttachmentInput>) {
     if (id === null) store.setState((current) => ({ ...current, homeAttachments: change(current.homeAttachments) }))
     else patch(id, (current) => ({ ...current, attachments: change(current.attachments) }))
+    forgetChosen(id)
   }
 
   async function updateSummary(input: { readonly conversationId: string; readonly title?: string; readonly pinned?: boolean }): Promise<void> {
@@ -536,11 +665,14 @@ export function createChatSession(options: ChatSessionOptions) {
   function refresh() {
     void loadCatalog()
     void loadList()
+    if (owner !== null) void drafts.load(owner)
     for (const id of Object.keys(store.getState().conversations)) void readConversation(id)
   }
 
   function clear() {
     generation += 1
+    // 在清画面之前停下，清空的那一下不能当成客户自己删掉的。
+    drafts.stop()
     for (const buffer of buffers.values()) buffer.clear()
     buffers.clear()
     loads.clear()
@@ -548,6 +680,7 @@ export function createChatSession(options: ChatSessionOptions) {
     askedBefore.clear()
     inFlight.clear()
     picking.clear()
+    skillReads.clear()
     lastBalance = undefined
     providerChosen = false
     store.setState(() => emptyChatState)
@@ -563,8 +696,8 @@ export function createChatSession(options: ChatSessionOptions) {
      */
     signIn(next: string | null) {
       if (next === owner && next !== null) {
-        // 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。
-        update({ folders: [], folderId: null })
+        // 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。字还在屏幕上，少了文件夹要写明。
+        store.setState((current) => ({ ...current, folders: [], folderId: null, homeMissing: joinExtras(current.homeMissing, toExtras([], [], folderNameOf(current))) }))
         refresh()
         return
       }
@@ -574,7 +707,13 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     setHomeText(text: string) {
-      update({ homeText: text })
+      store.setState((current) => ({ ...current, homeText: text, homeMissing: text.trim() === '' ? noExtras : current.homeMissing }))
+    },
+
+    /** 客户看过了少了哪几样，不用再写着。null 是首页。 */
+    dismissMissing(id: string | null) {
+      if (id === null) update({ homeMissing: noExtras })
+      else patch(id, (current) => ({ ...current, missing: undefined }))
     },
 
     /** 首页默认用哪一家由主程序定。客户自己选过、或者名单里没有这一家，就不换。 */
@@ -585,27 +724,72 @@ export function createChatSession(options: ChatSessionOptions) {
       void loadDefaults(providerId)
     },
 
-    /** 主程序先收下了这一句：清掉输入框。这时候又接着打了字的，留着。 */
-    clearHome(sentText: string) {
-      store.setState((current) => ({ ...current, homeText: current.homeText === sentText ? '' : current.homeText, folderId: null }))
-    },
-
-    /** 没发出去的一句退回输入框。这期间另外写了字的，接在后面，两边都不丢。 */
-    returnToHome(text: string, folderId: string | null) {
+    /** 主程序先收下了这一句，连同选好的技能：清掉输入框。这时候又接着打了字、另选了技能的，留着。 */
+    clearHome(sentText: string, sentSkills: ReadonlyArray<SkillForChat> = []) {
       store.setState((current) => ({
         ...current,
-        homeText: joinWords(text, current.homeText),
-        folderId: current.folderId ?? (current.folders.some(({ id }) => id === folderId) ? folderId : null),
+        homeText: current.homeText === sentText ? '' : current.homeText,
+        homeSkills: current.homeSkills.filter((skill) => !sentSkills.includes(skill)),
+        homeMissing: noExtras,
+        folderId: null,
       }))
     },
 
+    /** 没发出去的一句退回输入框。这期间另外写了字的，接在后面，两边都不丢。 */
+    returnToHome(text: string, folderId: string | null, skillIds: ReadonlyArray<string> = []) {
+      store.setState((current) => {
+        const known = current.folders.some(({ id }) => id === folderId)
+        return {
+          ...current,
+          homeText: joinWords(text, current.homeText),
+          homeSkills: joinSkills(skillIds.map(toChosenSkill), current.homeSkills),
+          folderId: current.folderId ?? (known ? folderId : null),
+          // 选过的文件夹已经不能用了，连名字也不知道了。
+          homeMissing: folderId === null || known || current.folderId !== null ? current.homeMissing : joinExtras(current.homeMissing, toExtras([], [], '')),
+        }
+      })
+    },
+
     dropFolder,
+
+    /** 读技能要问另一个领域，接通以后才给。没接通时是 null，“使用技能”那一行也不显示。 */
+    connectSkills(service: SkillSource | null) {
+      skillService = service
+    },
+
+    loadSkills,
+
+    /** 带着技能的输入框又露面了：技能停用以后再打开的，不重读就一直被“没有找到技能”挡着。null 是首页。 */
+    refreshSkills(id: string | null) {
+      const { homeSkills, providerId: homeProvider, conversations } = store.getState()
+      const view = id === null ? undefined : conversations[id]
+      const providerId = id === null ? homeProvider : view?.detail?.providerId
+      const chosen = id === null ? homeSkills : view?.skills ?? []
+      if (chosen.length === 0 || providerId === undefined) return
+      const provider = providerOf(providerId)
+      if (provider.usesSkills && !provider.unavailable) void loadSkills(providerId)
+    },
+
+    /** `id` 是 null 时是首页的输入框。 */
+    toggleSkill(id: string | null, skillId: string) {
+      const { homeSkills, providerId: homeProvider, skillLists } = store.getState()
+      const view = id === null ? undefined : conversation(id)
+      const chosen = id === null ? homeSkills : view?.skills ?? []
+      if (chosen.some((skill) => skill.id === skillId)) return changeSkills(id, (current) => current.filter((skill) => skill.id !== skillId))
+      const providerId = view?.detail?.providerId ?? homeProvider
+      const skill = skillLists[providerId]?.items.find((item) => item.id === skillId)
+      const max = providerOf(providerId).usesSkills?.max ?? 0
+      if (!skill) return
+      if (chosen.length >= max) return notify(`每条消息最多使用 ${max} 个技能`)
+      changeSkills(id, (current) => [...current, skill])
+    },
 
     selectProvider(providerId: string) {
       providerChosen = true
       update({ providerId })
       void loadDefaults(providerId)
-      void ask(() => chat.setDefaultProvider({ providerId }))
+      // 还没装的只是先看一眼，点了“安装”才由主程序记成默认。现在就记，下次打开会自己去装它。
+      if (!providerOf(providerId).installable) void ask(() => chat.setDefaultProvider({ providerId }))
     },
 
     changeHomeSelection(change: Partial<ComposerSelection>, providerId = store.getState().providerId) {
@@ -622,6 +806,7 @@ export function createChatSession(options: ChatSessionOptions) {
 
     selectFolder(folderId: string | null) {
       update({ folderId })
+      forgetChosen(null)
     },
 
     /** `id` 是 null 时加到首页的输入框。文件只由主程序去选、去读，这里只知道名字和大小。 */
@@ -684,6 +869,13 @@ export function createChatSession(options: ChatSessionOptions) {
       await loadList()
     },
 
+    /** 在系统的文件管理器里打开选好的文件夹。位置由主程序自己找，打不开的原因也由它说。 */
+    async openFolder(folderId: string) {
+      const started = generation
+      const result = await ask(() => chat.openProjectFolder({ folderId }))
+      if (started === generation && !result.ok) notify(result.error.customerMessage)
+    },
+
     async browseFolder() {
       const started = generation
       const result = await ask(() => chat.selectProjectFolder())
@@ -696,17 +888,44 @@ export function createChatSession(options: ChatSessionOptions) {
         folderId: folder.folderId,
         folders: [...current.folders.filter(({ id }) => id !== folder.folderId), { id: folder.folderId, name: folder.displayName }],
       }))
+      forgetChosen(null)
     },
 
     hasUnsentWords: () => hasUnsentWords(store.getState()),
 
+    /** 这个对话再也发不出去时，没发成的那一句连附件和技能带到首页，新对话里不用重打、重新加。 */
+    carryUnsentHome(id: string) {
+      const view = conversation(id)
+      const status = view?.outgoing?.status
+      if (!view?.outgoing || status?.kind !== 'blocked' || status.code !== 'ATTACHMENT_LIMIT_EXCEEDED') return
+      const { text, attachments, skills, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
+      store.setState((current) => ({
+        ...current,
+        homeText: joinWords(text, current.homeText),
+        homeAttachments: [...attachments, ...current.homeAttachments],
+        homeSkills: joinSkills(skills, current.homeSkills),
+        homeMissing: joinExtras(missing, current.homeMissing),
+      }))
+      patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, text: '', attachments: [], skills: [], missing: undefined }))
+    },
+
     /** 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。 */
     async sendFromHome(): Promise<string | undefined> {
-      const { homeText, homeAttachments, creating, providerId, choices, folderId } = store.getState()
+      const { homeText, homeAttachments, homeSkills, creating, providerId, choices, folderId } = store.getState()
       const choice = choices[providerId]
       if (creating || homeText.trim() === '' || !choice) return undefined
       const started = generation
       update({ creating: true })
+      // 建对话之前先看技能还在不在：选好以后可能在别处删掉、改名了。少了哪个，标签上会写明。
+      if (homeSkills.length > 0 && skillService) {
+        const listed = await loadSkills(providerId)
+        if (started !== generation) return undefined
+        if (!listed || homeSkills.some(({ id }) => !listed.some((skill) => skill.id === id))) {
+          update({ creating: false })
+          if (!listed) notify('没有读到技能，消息没有发送，请重试')
+          return undefined
+        }
+      }
       const input = { providerId, ...toExplicitOptions(choice), ...(folderId === null ? {} : { projectFolderId: folderId }) }
       const title = deriveTitle(homeText)
       let result = await ask(() => chat.createConversation(title === undefined ? input : { ...input, title }))
@@ -725,10 +944,10 @@ export function createChatSession(options: ChatSessionOptions) {
       noteSummary(detail)
       patch(detail.conversationId, (current) => ({ ...current, choice }))
       // 建对话的时候又接着打了字的，留着。
-      store.setState((current) => ({ ...current, homeText: current.homeText === homeText ? '' : current.homeText, homeAttachments: current.homeAttachments.filter((attachment) => !homeAttachments.includes(attachment)) }))
+      store.setState((current) => ({ ...current, homeText: current.homeText === homeText ? '' : current.homeText, homeMissing: noExtras, homeAttachments: current.homeAttachments.filter((attachment) => !homeAttachments.includes(attachment)), homeSkills: current.homeSkills.filter((skill) => !homeSkills.includes(skill)) }))
       // 选一次文件夹只够开一段对话，留在菜单里下一次就建不成。
       dropFolder(folderId)
-      void submit(detail.conversationId, homeText, false, homeAttachments)
+      void submit(detail.conversationId, homeText, false, homeAttachments, homeSkills)
       return detail.conversationId
     },
 
@@ -736,7 +955,7 @@ export function createChatSession(options: ChatSessionOptions) {
     reload: (id: string) => readConversation(id),
 
     setText(id: string, text: string) {
-      patch(id, (current) => ({ ...current, text }))
+      patch(id, (current) => ({ ...current, text, missing: text.trim() === '' ? undefined : current.missing }))
     },
 
     choiceFor,
@@ -752,15 +971,15 @@ export function createChatSession(options: ChatSessionOptions) {
     send(id: string) {
       const view = conversation(id)
       if (!view || view.text.trim() === '' || isBusy(view) || inFlight.has(id)) return
-      const { text, attachments } = view
-      patch(id, (current) => ({ ...current, text: '', attachments: [] }))
-      void submit(id, text, true, attachments)
+      const { text, attachments, skills } = view
+      patch(id, (current) => ({ ...current, text: '', attachments: [], skills: [], missing: undefined }))
+      void submit(id, text, true, attachments, skills)
     },
 
     /** 没发出去的那一句再发一次，编号不变：主程序认得出是同一句，不会发成两句。 */
     resend(id: string) {
       const view = conversation(id)
-      if (view?.outgoing) void submit(id, view.outgoing.text, true, view.outgoingAttachments)
+      if (view?.outgoing) void submit(id, view.outgoing.text, true, view.outgoingAttachments, view.outgoingSkills)
     },
 
     /** 在这条对话里发一句新的话，算新的一轮。 */
@@ -772,9 +991,10 @@ export function createChatSession(options: ChatSessionOptions) {
     retry(id: string, turnId: string) {
       const asked = conversation(id)?.detail?.messages.find((message) => message.turnId === turnId && message.role === 'user')
       if (!asked) return
-      if (!asked.attachments?.length) return void submit(id, asked.content, false)
+      const skills = (asked.skillIds ?? []).map(toChosenSkill)
+      if (!asked.attachments?.length) return void submit(id, asked.content, false, [], skills)
       // 附件交出去以后主程序就不留了。少带附件重发，等于花钱问另一句话。
-      patch(id, (current) => ({ ...current, text: current.text === '' ? asked.content : current.text }))
+      patch(id, (current) => ({ ...current, text: current.text === '' ? asked.content : current.text, skills: joinSkills(skills, current.skills) }))
       notify('请重新添加附件后再发送')
     },
 

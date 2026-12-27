@@ -9,6 +9,16 @@ const operationBarChannel = 'xingmang-desktop-control:bar'
 const settleMs = 500
 const ringLength = 2 * Math.PI * 10
 
+/** 一行单独放一块，放不下折下来的往里缩，靠最左边的只有操作条自己说的话。前面空着几格的，折下来的比它再多缩一格，见 `describeConfirmation`。 */
+function drawLines(text: string): Element[] {
+  return text.split('\n').map((line, index, lines) => {
+    const drawn = document.createElement('p')
+    drawn.textContent = index < lines.length - 1 ? `${line}\n` : line
+    drawn.className = line.startsWith('\u3000\u3000') ? 'in2' : line.startsWith('\u3000') ? 'in1' : ''
+    return drawn
+  })
+}
+
 function drawBar(port: MessagePort): void {
   let shownKey = ''
   let shownAt = 0
@@ -26,7 +36,7 @@ function drawBar(port: MessagePort): void {
     find('bar').className = data.tone
     find('title').textContent = data.title
     find('detail').textContent = data.detail
-    find('full').textContent = data.fullText ?? ''
+    find('full').replaceChildren(...data.fullText === null ? [] : drawLines(data.fullText))
     if (isNew) find('full').scrollTop = 0
     find('share').setAttribute('stroke-dasharray', `${ringLength * data.share} ${ringLength}`)
     find('buttons').replaceChildren(...data.buttons.map(({ label, key, primary, settle, action }) => {

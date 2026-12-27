@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { readDiskSpace } from './disk-space'
-import { localVolumes, overlaps, type RecoveryRootOptions } from './recovery-media-root'
+import { assertDataVolume, localVolumes, overlaps, type RecoveryRootOptions } from './recovery-media-root'
 import { isInsideOneDrive } from './starter-workspace'
 
 export const mediaRootFolderName = '星芒AI素材'
@@ -19,6 +19,8 @@ export interface MediaRootPlace {
 export interface MediaRootChoiceContext {
   platform: NodeJS.Platform
   home: string
+  /** The drive with the app's own data decides whether any disk can be used, so nothing is suggested without it. */
+  userData: string
   env: NodeJS.ProcessEnv
   media: RecoveryRootOptions
   readSpace?: typeof readDiskSpace
@@ -80,9 +82,10 @@ export async function suggestMediaRootFolders(context: MediaRootChoiceContext): 
 
 /** Every place where the app would put a folder by itself, whether or not it is suitable right now. */
 export async function listDefaultMediaRootFolders(context: MediaRootChoiceContext): Promise<string[]> {
-  const { platform, home, media } = context
-  const volumes = await localVolumes(media)
+  const { platform, home, media, userData } = context
+  const volumes = await localVolumes(media, userData)
   media.assertCurrent?.()
+  assertDataVolume(volumes, userData, platform)
   const folders = platform === 'win32'
     ? volumes.mounts.map((mount) => mount.slice(0, 2).toUpperCase() === systemDrive(context.env)
       ? path.win32.join(home, mediaRootFolderName) : path.win32.join(mount, mediaRootFolderName))

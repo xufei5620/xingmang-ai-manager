@@ -6,6 +6,7 @@ import { DesktopControlPage, type DesktopControlState } from './DesktopControlPa
 import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
 import { describeUpdate } from './UpdatePage'
+import { KeyboardPage } from './KeyboardPage'
 import { settleAction } from './use-settings-action'
 
 function doNothing() {}
@@ -40,6 +41,16 @@ describe('settings pages', () => {
     const failed = drawKeys({ keys: null, loadFailure: '网络中断' })
     expect(failed).toContain('加载失败')
     expect(failed).not.toContain('暂无 API Key')
+  })
+
+  it('says which shortcuts are fixed and which one can be changed', () => {
+    const voice = { enabled: true, shortcut: null, microphoneAllowed: true, pack: { status: 'missing' }, onVoiceEnabledChange: doNothing, onSaveShortcut: succeed, onClearShortcut: doNothing, onMicrophoneSettings: doNothing, onDownloadPack: doNothing, onCancelPackDownload: doNothing, onRemovePack: doNothing } as const
+    const fixed = renderToStaticMarkup(<KeyboardPage platform="windows" />)
+    expect(fixed).toContain('暂不支持修改')
+    expect(fixed).not.toContain('可修改')
+    const [shortcuts, spoken] = renderToStaticMarkup(<KeyboardPage platform="windows" voice={voice} />).split('语音输入</h2>')
+    expect(shortcuts).toContain('暂不支持修改')
+    expect(spoken).toContain('可修改')
   })
 
   it('cannot turn desktop control on while running as administrator or without permission', () => {
