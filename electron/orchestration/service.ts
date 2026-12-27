@@ -230,7 +230,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   const approvals = new Map<string, PendingApproval>()
   const questions = new Map<string, PendingQuestion>()
   /** 正停着等客户的那几组：是哪一次、在等哪几件。运行到一半的重新打开就算停止，不用存。 */
-  const waits = new Map<string, { readonly waitingId: string; readonly items: ReadonlySet<string> }>()
+  const waits = new Map<string, { readonly stopId: string; readonly items: ReadonlySet<string> }>()
   const waitingWrites = new Set<WaitingWrite>()
   const listeners = new Set<(event: TeamworkEvent) => void>()
   /** 这边开过的对话属于哪一组。口子可能跟别的功能共用，不是自己开的一律不碰。 */
@@ -293,11 +293,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   /** 又有新的事要客户处理才换编号：时间变了、几件里处理掉一件，都还是同一次。 */
-  function resolveWaiting(team: StoredTeamwork): Pick<TeamworkListItem, 'status' | 'waitingId'> {
+  function resolveWaiting(team: StoredTeamwork): Pick<TeamworkListItem, 'status' | 'stopId'> {
     const open = openRequestsOf(team)
     const status = resolveTeamStatus(team, open)
     // 停在清单上的重新打开以后还在，编号要跟以前一样，用存着的那一轮。
-    if (status === 'awaiting-start' || status === 'plan-failed') return { status, waitingId: team.rounds.filter(({ purpose }) => purpose === 'plan').at(-1)?.roundId ?? team.teamworkId }
+    if (status === 'awaiting-start' || status === 'plan-failed') return { status, stopId: team.rounds.filter(({ purpose }) => purpose === 'plan').at(-1)?.roundId ?? team.teamworkId }
+    // 做完以后点撤销、再找一家检查，都不算又做完一次。
+    if (status === 'completed') return { status, stopId: team.rounds.filter(({ purpose }) => purpose !== 'message' && purpose !== 'extra-review').at(-1)?.roundId ?? team.teamworkId }
     if (status !== 'awaiting-customer') {
       waits.delete(team.teamworkId)
       return { status }
@@ -309,9 +311,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         .map(({ plan: { taskId }, status: stuck }) => `${taskId}:${stuck}:${team.rounds.filter((round) => round.taskId === taskId).length}`),
     ])
     const known = waits.get(team.teamworkId)
-    const waitingId = known && [...items].every((item) => known.items.has(item)) ? known.waitingId : randomUUID()
-    waits.set(team.teamworkId, { waitingId, items })
-    return { status, waitingId }
+    const stopId = known && [...items].every((item) => known.items.has(item)) ? known.stopId : randomUUID()
+    waits.set(team.teamworkId, { stopId, items })
+    return { status, stopId }
   }
 
   async function commit(team: StoredTeamwork): Promise<void> {

@@ -5,6 +5,7 @@ import type { UiResult } from '../ui-bridge/core/common'
 import type { CompanionOverview, CompanionRunRecord } from '../ui-bridge/core/companion-contract'
 import type { TeamworkListItem } from '../ui-bridge/core/teamwork-contract'
 import type { GroupChatMemberView, GroupChatView } from '../group-chat/types'
+import { identifyRun } from '../bots/run-identity'
 import type { SourceMessage } from './types'
 
 const runFailures: Readonly<Record<AutomationFailureReason, string>> = {
@@ -66,13 +67,16 @@ export function buildBotMessages(
     const at = stopped.since ?? firstSeen(`${companionId}:${stopped.id}`)
     return [{ key: `${companionId}:${stopped.id}`, category: 'waiting', title: name, detail: attentionText ?? '待处理', at, target }]
   })
-  // 最近那一次正等着客户处理的，上面已经有一条了。
-  const waitingRunIds = new Set(companions.flatMap(({ needsCustomer, lastRun }) => needsCustomer && lastRun ? [lastRun.runId] : []))
-  const results = recentRuns.flatMap(({ runId, companionId, outcome, startedAt, scheduledFor, summary }): SourceMessage[] => {
+  const waitingKeys = new Set(waiting.map(({ key }) => key))
+  const askingRunIds = new Set(companions.flatMap(({ state, lastRun }) => state === 'awaiting-answer' && lastRun ? [lastRun.runId] : []))
+  const results = recentRuns.flatMap((run): SourceMessage[] => {
+    const { runId, companionId, outcome, startedAt, scheduledFor, summary, continued } = run
     const title = names.get(companionId)
     const at = startedAt ?? scheduledFor
-    if (!title || !at || !botResults.has(outcome) || waitingRunIds.has(runId)) return []
-    return [{ key: `${runId}:${outcome}`, category: 'task', title, detail: summary || (outcome === 'failed' ? '任务未完成' : '任务已完成'), at, target }]
+    const key = `${companionId}:${identifyRun(run)}`
+    // 正等着客户处理的，上面已经有一条了；后来又接着做的，前面那次停下不算结果。
+    if (!title || !at || !botResults.has(outcome) || continued || waitingKeys.has(key) || askingRunIds.has(runId)) return []
+    return [{ key, category: 'task', title, detail: summary || (outcome === 'failed' ? '任务未完成' : '任务已完成'), at, target }]
   })
   return [...waiting, ...results]
 }
@@ -85,10 +89,10 @@ const teamworkDetails: Readonly<Partial<Record<TeamworkListItem['status'], Pick<
 }
 
 export function buildTeamworkMessages(items: readonly TeamworkListItem[]): readonly SourceMessage[] {
-  return items.flatMap(({ teamworkId, conversationId, title, status, updatedAt, waitingId }) => {
+  return items.flatMap(({ teamworkId, conversationId, title, status, updatedAt, stopId }) => {
     const described = teamworkDetails[status]
     // 做完以后又说一句、再做完，是新的一条；等着的时候时间也会变，只认是哪一次停下来。
-    const key = `${teamworkId}:${status}:${waitingId ?? updatedAt}`
+    const key = `${teamworkId}:${status}:${stopId ?? updatedAt}`
     return described ? [{ key, ...described, title, at: updatedAt, target: { kind: 'teamwork' as const, conversationId } }] : []
   })
 }
@@ -100,12 +104,12 @@ export function buildAnnouncementMessages({ items }: Pick<AnnouncementsSnapshot,
   }])
 }
 
-function describeMember({ displayName, state, pendingRequest, finishedAt }: GroupChatMemberView, updatedAt: string): Pick<SourceMessage, 'key' | 'category' | 'detail' | 'at'> | null {
+function describeMember({ displayName, state, pendingRequest, finishedAt, failure }: GroupChatMemberView, updatedAt: string): Pick<SourceMessage, 'key' | 'category' | 'detail' | 'at'> | null {
   if (pendingRequest && state === 'awaiting') {
     return { key: pendingRequest.requestId, category: 'waiting', detail: `${displayName} ${requestDetails[pendingRequest.kind]}`, at: pendingRequest.createdAt ?? updatedAt }
   }
-  // 客户自己停的，和重新打开以后标成中断的不算。
-  if (finishedAt === undefined || (state !== 'ready' && state !== 'failed')) return null
+  // 客户自己停的不算；中断的只报没确认送到的那种，要客户看过再决定。
+  if (finishedAt === undefined || (state !== 'ready' && state !== 'failed' && !(state === 'interrupted' && failure))) return null
   return { key: `${state}:${finishedAt}`, category: 'task', detail: state === 'ready' ? `${displayName} 已完成` : `${displayName} 未完成`, at: finishedAt }
 }
 

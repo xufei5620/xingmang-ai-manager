@@ -2,6 +2,7 @@ import type { UiCapabilityMatrixEntry } from './common'
 
 /**
  * M1-01 界面与后端统一接口方法全集（共 137 项：对话 33、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
+ * 其余领域按领域记在 `UI_DOMAIN_CAPABILITY_MATRIX`。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
 export const UI_BACKEND_METHOD_IDS = [
@@ -837,3 +838,220 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     note: '项目、对话、任务有一样变了就给完整的一份。',
   },
 }
+
+/** 走公用领域通道、按领域记能力的那些：同一个领域的方法一起接通、一起停用，不逐个方法重复写。 */
+export interface UiDomainCapabilityEntry extends UiCapabilityMatrixEntry {
+  /** 跟主进程登记的一模一样，由 electron/ui-bridge/core-matrix.test.ts 核对。 */
+  readonly methods: readonly string[]
+}
+
+/** `sites` 是代码里接好了没有；没在对应的真电脑上点过的平台一律写 `unverified`。 */
+export const UI_DOMAIN_CAPABILITY_MATRIX = {
+  automations: {
+    methods: [
+      'getOverview', 'startOver', 'createTask', 'updateTask', 'setEnabled', 'removeTask', 'restoreTask',
+      'tryTask', 'continueRun', 'stopRun', 'declineRequest', 'rememberAnswer', 'forgetAnswer', 'chooseFolder',
+      'setLaunchAtLogin', 'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '到点自己跟 AI 对话；要客户点头的停下来等，不替客户选。',
+  },
+  mail: {
+    methods: [
+      'getState', 'connectMailbox', 'disconnectMailbox', 'updateSettings', 'setSenderBlocked', 'acceptAndStart',
+      'runNow', 'rerun', 'getReport', 'readMail', 'changeMail', 'draftReply', 'translateMail', 'openWebmail',
+      'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只读收信，授权码填完只能换、不能再看；远端开关关掉时回不可用。',
+  },
+  remoteControl: {
+    methods: [
+      'getSnapshot', 'startScan', 'submitScanCode', 'cancelScan', 'connectFeishuManually', 'openFeishuConsole',
+      'setEnabled', 'startPairing', 'cancelPairing', 'disconnect', 'reconnect', 'updatePreferences', 'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '没在真手机上试过，安装包里不建这个领域，界面上没有入口。',
+  },
+  teamwork: {
+    methods: [
+      'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
+      'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume', 'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '客户点「开始」以前不改文件；没点「继续」不会自己再发。',
+  },
+  groupChat: {
+    methods: [
+      'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers',
+      'inspectFolder', 'start', 'cancelStart', 'followUp', 'resume', 'stop', 'respond', 'readAnswers',
+      'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt', 'undoAdoption',
+      'previewDeletion', 'deleteGroup', 'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '每家在项目的副本里做，客户点「采用」才写进项目。',
+  },
+  bots: {
+    methods: [
+      'getOverview', 'getCompanion', 'addPreset', 'describeDraft', 'updateDraft', 'chooseDraftFolder', 'tryDraft',
+      'enableDraft', 'openDraftOutput', 'printDraft', 'stopDraft', 'discardDraft', 'updateSettings',
+      'updateNewsSettings', 'chooseTidyFolder', 'runNow', 'continueRun', 'stopRun', 'pause', 'resume', 'remove',
+      'undoRemove', 'answerQuestion', 'decideNewFiles', 'saveMemory', 'removeMemory', 'setNewsItemReduced',
+      'openNewsSource', 'updateTidyPlan', 'confirmTidyPlan', 'continueTidyPlan', 'restoreTidyPlan', 'openOutput',
+      'openTidyFolder', 'printResult', 'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '文件夹没点允许以前不读内容；整理文件要先看过方案。',
+  },
+  agents: {
+    methods: [
+      'getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch',
+      'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation', 'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '客户自己的密钥只进不出，返回内容和事件里都没有。',
+  },
+  announcements: {
+    methods: ['getSnapshot', 'refresh', 'open', 'markAllRead', 'setPromoReminder', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '已读跟弹窗、旧版界面是同一份；两站的公告各取各的。',
+  },
+  messages: {
+    methods: ['getSnapshot', 'markRead', 'markAllRead', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '消息来自各领域现有的记录，这里只存读过的编号。',
+  },
+  usage: {
+    methods: ['getOverview', 'listRequests', 'listConversations', 'exportRecords', 'subscribe'],
+    sites: { xm: 'partial', api: 'partial' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按对话看用量现在没有数据来源，listConversations 回 UNSUPPORTED。',
+  },
+  payments: {
+    methods: ['getCurrent', 'check', 'reopen', 'acknowledge', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '付没付成只以服务端的订单为准。',
+  },
+  invoice: {
+    methods: [
+      'getOverview', 'listRequests', 'saveProfile', 'removeProfile', 'updateDefaults', 'submitRequest',
+      'withdrawRequest', 'saveDocument', 'sendDocument', 'subscribe',
+    ],
+    sites: { xm: 'partial', api: 'partial' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只能开普通发票；removeProfile、sendDocument、专用发票和重开都回 UNSUPPORTED。',
+  },
+  invites: {
+    methods: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage', 'subscribe'],
+    sites: { xm: 'partial', api: 'partial' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: 'xm 没有邀请明细，records 是 null；api 的返利只能一次全部转入。',
+  },
+  works: {
+    methods: [
+      'getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'closeWork',
+      'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '作品在单独隔离的窗口里打开，不联网，碰不到账号和别的文件。',
+  },
+  skills: {
+    methods: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '各家工具支持的项目不一样，以 getOverview 返回的为准。',
+  },
+  canvas: {
+    methods: [
+      'getOverview', 'listProjects', 'createProject', 'openProject', 'saveProject', 'renameProject',
+      'duplicateProject', 'deleteProject', 'restoreProject', 'listClassicProjects', 'importClassicProject',
+      'listAssets', 'getAssetImage', 'importPictures', 'importPictureBytes', 'exportPictures', 'removeAsset',
+      'restoreAsset', 'getGenerationOptions', 'listTurns', 'generateImages', 'editImage', 'generateKit',
+      'stopTurn', 'checkOutput', 'cropPicture', 'cutoutPicture', 'upscalePicture', 'listTemplates', 'useTemplate',
+      'saveTemplate', 'deleteTemplate', 'listPrompts', 'savePrompt', 'setPromptFavorite', 'deletePrompt',
+      'planPictures', 'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '出图在主进程做，界面拿不到密钥和本地路径。',
+  },
+  settings: {
+    methods: ['getSettings', 'updateSettings', 'saveInstructions', 'chooseWorkFolder', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '系统不支持的那几项列在返回的 unavailable 里。',
+  },
+  closeWindow: {
+    methods: ['confirmShown', 'answer', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '跟账号没关系，没登录也能用。',
+  },
+  access: {
+    methods: ['list', 'listModelScopes', 'create', 'enable', 'remove', 'copyContent', 'copyAddress', 'test', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '明文不进界面，复制由主进程放进剪贴板。',
+  },
+  avatars: {
+    methods: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '头像只存在本机，按账号分开。',
+  },
+  storage: {
+    methods: [
+      'getState', 'recheck', 'listPlaces', 'browseForPlace', 'chooseFolder', 'continueMove', 'cancelMove',
+      'browseForExistingFolder', 'useExistingFolder', 'measureOlderCopies', 'removeOlderCopies', 'openFolder',
+      'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '搬动没确认完整以前不删旧的那一份。',
+  },
+  deviceData: {
+    methods: [
+      'getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs', 'readLicenses',
+      'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '许可清单随安装包带着，不联网。',
+  },
+  updates: {
+    methods: ['getState', 'check', 'download', 'install', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '跟账号没关系；Mac 更新前多一句钥匙串提示。',
+  },
+  diagnostics: {
+    methods: [
+      'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional', 'listLogs',
+      'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport', 'getServiceStatus',
+      'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+      'subscribe',
+    ],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '导出的内容先去掉密钥和主目录。',
+  },
+  deviceNotices: {
+    methods: ['getNotices', 'restartComputer', 'subscribe'],
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '跟账号没关系。',
+  },
+} as const satisfies Readonly<Record<string, UiDomainCapabilityEntry>>
+
+export type UiCapabilityDomainId = keyof typeof UI_DOMAIN_CAPABILITY_MATRIX

@@ -17,7 +17,7 @@
 
 三张总表和 `preload.ts` 里每个领域都留好了一条注释，**加在自己那条下面，别人的行不动、不重排**，合并时就不会冲突。没有自己那条的，在最后面加一条。
 
-`main.ts`、`ui-services.ts`、`ui-bridge/contract.ts`、`policy.ts`、`validators.ts`、`register.ts`、`HostApp.tsx` 都不用改。`xingmang/core/index.ts`、`capability-matrix.ts`、`mocks/index.ts` 和 12 号文档先不要动，由公用部分这条线程最后一次补齐。
+`main.ts`、`ui-services.ts`、`ui-bridge/contract.ts`、`policy.ts`、`validators.ts`、`register.ts`、`HostApp.tsx` 都不用改。`xingmang/core/index.ts`、`capability-matrix.ts` 的 `UI_DOMAIN_CAPABILITY_MATRIX` 和 12 号文档第 10 节各加一行，漏了 `electron/ui-bridge/core-matrix.test.ts` 会红。
 
 ## 1. 写接口
 
