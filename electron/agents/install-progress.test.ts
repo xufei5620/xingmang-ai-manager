@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { InstallAccountGateError } from '../install-account-gate'
 import { installationQueueWaitingMessage } from '../installation-queue-copy'
+import { classifyInstallFailure } from '../first-run/install-failure'
 import { customerSentence, describeInstallFailure, progressChange } from './install-progress'
 
 const codex = { kind: 'cli', provider: 'codex' } as const
@@ -31,14 +32,36 @@ describe('install progress', () => {
   })
 
   it('names the reasons a customer can act on', () => {
-    expect(describeInstallFailure(new Error('C 盘空间不足，只剩 640 MB，请先清理 C 盘再试'), 'install')).toMatchObject({ shortLabel: 'C 盘空间不足', detail: 'C 盘空间不足，只剩 640 MB，请先清理 C 盘再试' })
-    expect(describeInstallFailure(new InstallAccountGateError('recharge'), 'install').title).toBe('余额不足')
-    expect(describeInstallFailure(new Error('getaddrinfo ENOTFOUND registry.npmjs.org'), 'update')).toMatchObject({ title: '网络连接失败', detail: '请检查网络后重新更新。' })
+    expect(describeInstallFailure(new InstallAccountGateError('recharge'), 'install', codex).title).toBe('余额不足')
+    expect(describeInstallFailure(new Error('getaddrinfo ENOTFOUND registry.npmjs.org'), 'update', codex)).toMatchObject({ reason: 'network', title: '更新未完成' })
+  })
+
+  it.each([
+    ['C 盘空间不足，只剩 640 MB，请先清理 C 盘再试', 'disk-space'],
+    ['DeepSeek Harness 安装失败：国内 npm 镜像：下载源出错；npm 官方源：下载源出错（错误码 E503）。', 'network'],
+    ['DeepSeek Harness 安装失败：国内 npm 镜像：下载源出错；npm 官方源：下载源出错（错误码 E429）。', 'network'],
+    ['已取消管理员授权，未安装 Node.js', 'elevation-declined'],
+    ['此 Windows 账号没有管理员权限，请使用管理员账号登录', 'administrator-required'],
+    ['EPERM: operation not permitted, rename', 'antivirus-or-permission'],
+    ['请重启电脑后再安装', 'needs-restart'],
+  ])('sorts %s the way the home page does', (raw, reason) => {
+    expect(describeInstallFailure(new Error(raw), 'install', codex)).toMatchObject({ kind: 'failed', task: 'install', reason })
+    const home = classifyInstallFailure(new Error(raw))
+    expect(home.restart ? 'needs-restart' : home.retryable === false ? 'administrator-required' : home.kind).toBe(reason)
+  })
+
+  it('keeps what an installer says itself about something the home page never does', () => {
+    const running = new Error('WorkBuddy 正在运行，文件被占用，请先关闭它再试')
+    const kept = describeInstallFailure(running, 'install', { kind: 'external', tool: 'workbuddy' })
+    expect(kept).toMatchObject({ title: '安装未完成', detail: running.message })
+    expect(kept.reason).toBeUndefined()
+    expect(describeInstallFailure(new Error('EPERM: rename'), 'install', { kind: 'external', tool: 'workbuddy' }).reason).toBe('antivirus-or-permission')
+    expect(describeInstallFailure(new Error('Codex 正在运行，文件被占用，请先关闭它再试'), 'update', codex)).toMatchObject({ title: '更新未完成', detail: 'Codex 正在运行，文件被占用，请先关闭它再试' })
   })
 
   it('never puts English, technical words, or local paths on screen', () => {
     for (const raw of ['EPERM: operation not permitted', 'npm 官方源：校验失败', '无法写入 C:\\Users\\zhang\\AppData', '无法写入 /Users/zhang/tools', '下载失败（错误码 ECONNRESET）', '请访问 https://example.com 重试']) {
-      const failure = describeInstallFailure(new Error(raw), 'install')
+      const failure = describeInstallFailure(new Error(raw), 'install', codex)
       expect(JSON.stringify(failure), raw).not.toMatch(/EPERM|npm|zhang|ECONN|https/)
       expect(customerSentence(new Error(raw), '请重试')).toBe('请重试')
     }

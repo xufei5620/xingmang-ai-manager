@@ -1,7 +1,5 @@
-import os from 'node:os'
 import path from 'node:path'
 import { dialog, shell } from 'electron'
-import { readDiskSpace, tightestDiskSpace } from '../../disk-space'
 import { createFirstRunArtifacts } from '../../first-run/artifacts'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunToolReadiness } from '../../first-run/dispatch'
@@ -15,7 +13,7 @@ import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { NativeChatService } from '../../native-chat/service'
 import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
-import { closeToolInstalls, resolveToolInstalls } from '../tool-installs'
+import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 从对话服务和工具密钥那两边借的几样，由 createRegisteredFirstRunRuntime 接好。 */
@@ -119,9 +117,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
     installs: createSharedInstalls(installs),
     installerFor: (providerId) => (Object.hasOwn(installers, providerId) ? installers[providerId] : null),
-    readInstallDiskSpace: async () => tightestDiskSpace(await Promise.all(
-      [os.tmpdir(), environment.userDataDirectory].map((target) => readDiskSpace(target)),
-    )),
+    readInstallDiskSpace: () => readInstallDiskSpace(environment.userDataDirectory),
     dispatch: createFirstRunDispatcher({
       chat: ports.chat,
       // 第一版不收附件，界面上也没有上传入口；带了就不发，不能少带一个还照样扣钱。

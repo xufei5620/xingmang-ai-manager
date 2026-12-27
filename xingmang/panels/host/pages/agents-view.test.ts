@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import type { AgentInstallFailureReason } from '../../../core/agents-contract'
+import type { FirstRunInstallState } from '../../../core/first-run-contract'
+import { describeInstall, readInstallView } from '../../pages/first-run/install-copy'
 import { agentLooks, blankSnapshot, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
@@ -13,7 +16,7 @@ describe('agents page view', () => {
     const [tool] = toAgentTools({
       accountLabel: '星芒账号',
       tools: [{ ...base, status: { kind: 'installed', version: '1.2.0', updateVersion: null }, sources: ['account', 'official', 'customer-own-credential'], source: 'account', modelId: 'model-b' }],
-    }, { codex: ['model-a'] })
+    }, { codex: ['model-a'] }, 'windows')
     expect(tool.sources).toEqual([
       { id: 'account', label: '星芒账号', detail: '使用账号余额或订阅' },
       { id: 'official', label: '官方账号', detail: 'ChatGPT 账号' },
@@ -21,23 +24,51 @@ describe('agents page view', () => {
     ])
     expect(tool.models?.map(({ id }) => id)).toEqual(['model-b', 'model-a'])
     expect(tool.status).toEqual({ kind: 'installed', version: '1.2.0', updateVersion: undefined })
-    expect(toAgentTools({ accountLabel: '星芒账号', tools: [{ ...base, source: 'customer-own-credential' }] }, {})[0].sourceId).toBe('own-key')
+    expect(toAgentTools({ accountLabel: '星芒账号', tools: [{ ...base, source: 'customer-own-credential' }] }, {}, 'windows')[0].sourceId).toBe('own-key')
   })
 
   it('tells an update or an uninstall apart from an install', () => {
     const running = { kind: 'running', step: 'install', percent: null, cancellable: false } as const
-    expect(toAgentStatus({ ...running, task: 'uninstall' })).toMatchObject({ uninstalling: true, updating: false, uncancellable: true })
-    expect(toAgentStatus({ ...running, task: 'update' })).toMatchObject({ uninstalling: false, updating: true })
+    expect(toAgentStatus({ ...running, task: 'uninstall' }, 'windows')).toMatchObject({ uninstalling: true, updating: false, uncancellable: true })
+    expect(toAgentStatus({ ...running, task: 'update' }, 'windows')).toMatchObject({ uninstalling: false, updating: true })
+  })
+
+  // 同一次没装成，两页写的要是同一句、给同样的按钮。
+  it.each<[AgentInstallFailureReason, Partial<FirstRunInstallState>, string, string | undefined]>([
+    ['network', { failureKind: 'network' }, '网络连接中断', '重试'],
+    ['elevation-declined', { failureKind: 'elevation-declined' }, '未获得 Windows 授权', '重新授权'],
+    ['administrator-required', { failureKind: 'elevation-declined', retryable: false }, '需要管理员账号', '重试'],
+    ['disk-space', { failureKind: 'disk-space' }, '磁盘空间不足', '重试'],
+    ['antivirus-or-permission', { failureKind: 'antivirus-or-permission' }, '安装文件被安全软件拦截', '重试'],
+    ['integrity-or-trust', { failureKind: 'integrity-or-trust' }, '安装文件不完整', '重试'],
+    ['needs-restart', { phase: 'needs-restart' }, '需要重启电脑', undefined],
+  ])('words a failed install (%s) exactly like the home page does', (reason, state, title, retryLabel) => {
+    const own = { shortLabel: '安装未完成', title: '安装未完成', detail: '' }
+    const shown = toAgentStatus({ kind: 'failed', task: 'install', reason, ...own }, 'windows')
+    const view = readInstallView({ phase: 'failed', retryable: true, ...state } as FirstRunInstallState, false)
+    const home = describeInstall(view!, 'Codex', 'windows')
+    expect(shown).toMatchObject({ shortLabel: title, title: home.title, detail: home.detail })
+    // 首页现在只接了「安装」这一种按钮，要重启的两页都不摆。
+    expect(home.actions.find(({ id }) => id === 'install')?.label).toBe(retryLabel)
+    expect(shown).toHaveProperty('retryLabel', retryLabel)
+  })
+
+  it('writes how much space is missing when it is known, and says update when it was one', () => {
+    const own = { shortLabel: '更新未完成', title: '更新未完成', detail: '' }
+    const diskSpace = { requiredBytes: 1024 ** 3, availableBytes: 640 * 1024 ** 2, volumeLabel: 'C 盘' }
+    expect(toAgentStatus({ kind: 'failed', task: 'install', reason: 'disk-space', diskSpace, ...own }, 'windows')).toMatchObject({ title: 'C 盘空间不足', detail: '需要 1.0 GB，剩余 0.6 GB。' })
+    expect(toAgentStatus({ kind: 'failed', task: 'update', installed: true, reason: 'network', ...own }, 'windows')).toMatchObject({ detail: '恢复连接后可继续更新。', installed: true })
+    expect(toAgentStatus({ kind: 'failed', task: 'install', ...own, detail: '请重启星芒 AI 后重试。' }, 'windows')).toMatchObject({ title: '更新未完成', detail: '请重启星芒 AI 后重试。', retryLabel: '重试' })
   })
 
   it('hands on that an install was cut off by quitting', () => {
-    expect(toAgentStatus({ kind: 'not-installed', interrupted: true })).toEqual({ kind: 'not-installed', interrupted: true })
-    expect(toAgentStatus({ kind: 'not-installed' })).toEqual({ kind: 'not-installed' })
-    expect(toAgentStatus({ kind: 'not-installed', needsAuthorization: true })).toEqual({ kind: 'not-installed', needsAuthorization: true })
+    expect(toAgentStatus({ kind: 'not-installed', interrupted: true }, 'windows')).toEqual({ kind: 'not-installed', interrupted: true })
+    expect(toAgentStatus({ kind: 'not-installed' }, 'windows')).toEqual({ kind: 'not-installed' })
+    expect(toAgentStatus({ kind: 'not-installed', needsAuthorization: true }, 'windows')).toEqual({ kind: 'not-installed', needsAuthorization: true })
   })
 
   it('offers the terminal only for tools that start on the home page and have one', () => {
-    const tools = toAgentTools(blankSnapshot('unknown'), {})
+    const tools = toAgentTools(blankSnapshot('unknown'), {}, 'windows')
     expect(tools.filter(({ canOpenInTerminal }) => canOpenInTerminal).map(({ id }) => id)).toEqual(['codex', 'claude'])
   })
 

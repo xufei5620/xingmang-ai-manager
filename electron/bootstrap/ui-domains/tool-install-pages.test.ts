@@ -354,7 +354,7 @@ describe('installing a tool while two pages show it', () => {
     await app.agents.service.install({ toolIds: ['codex'] })
     await vi.waitFor(() => expect(app.installs).toHaveLength(1))
     app.installs[0].fail(new Error('fetch failed: ECONNRESET'))
-    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', title: '网络连接失败' }))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', reason: 'network' }))
 
     const seen: string[] = []
     const unsubscribe = app.agents.service.subscribe((event) => {

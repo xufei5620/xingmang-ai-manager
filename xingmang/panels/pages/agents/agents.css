@@ -46,9 +46,11 @@
 .agents-cover > .agents-tile { box-shadow: 0 0 0 1px #14284a12, 0 8px 20px #0a1c3a47; transition: .2s; }
 .agents-command-line:hover .agents-tile { transform: scale(1.06); }
 .agents-command-line-body { padding: 13px 14px 14px 16px; }
+/* 卡片最窄时，最长的那句和按钮要并排放得下。 */
+.agents-command-line-body :is(button.agents-note, .agents-failure) { font-size: 12px; letter-spacing: -.2px; margin: 0 -7px 0 -4px; }
 .agents-command-line-body > b { display: block; font-size: 16px; margin-bottom: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agents-actions { display: flex; align-items: center; gap: 4px; min-height: 36px; margin-left: -2px; }
-.agents-retry { padding: 0 13px; }
+.agents-retry { padding: 0 11px; }
 .xm-button.quiet.agents-update { color: var(--blue); }
 .agents-card-progress { flex: 1; }
 .agents-card-progress > .agents-percent { margin-bottom: 6px; }

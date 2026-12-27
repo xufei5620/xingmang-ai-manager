@@ -115,10 +115,19 @@ export default function register({ check, open }) {
   }
 
   async function shoot(page, name) {
-    if (process.env.XINGMANG_SHOT_DIR) await page.screenshot({ path: `${process.env.XINGMANG_SHOT_DIR}/${name}.png` })
+    if (!process.env.XINGMANG_SHOT_DIR) return
+    // 弹窗和侧栏有动画，等它停下来再截。
+    await page.waitForTimeout(400)
+    await page.screenshot({ path: `${process.env.XINGMANG_SHOT_DIR}/${name}.png` })
   }
 
   const calls = (page) => page.evaluate(() => window.world.calls)
+
+  /** 侧栏收放有动画，等它停下来再量。 */
+  async function resize(page, size) {
+    await page.setViewportSize(size)
+    await page.waitForTimeout(400)
+  }
 
   /** 字被切掉、伸出卡片的都算没放下。 */
   const findCut = (locator) => locator.evaluate((box) => {
@@ -168,7 +177,7 @@ export default function register({ check, open }) {
     await page.evaluate(() => { window.world.missing('dsh'); window.world.showInstall('dsh', 'waiting-elevation') })
     const bar = page.locator('.first-run-bar')
     for (const size of [{ width: 1200, height: 760 }, { width: 960, height: 560 }]) {
-      await page.setViewportSize(size)
+      await resize(page, size)
       await bar.waitFor()
       await shoot(page, `2-授权那一条-${size.width}`)
       const text = await bar.innerText()
@@ -184,8 +193,8 @@ export default function register({ check, open }) {
       for (const id of ['deepseek', 'codex-desktop']) window.world.showAgent(id, { kind: 'not-installed', needsAuthorization: true })
     })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    for (const size of [{ width: 1200, height: 760 }, { width: 960, height: 560 }]) {
-      await page.setViewportSize(size)
+    for (const size of [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]) {
+      await resize(page, size)
       for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
         const card = page.getByRole('article', { name, exact: true })
         await card.getByText('需要 Windows 授权').waitFor({ timeout: 3000 })
@@ -246,8 +255,8 @@ export default function register({ check, open }) {
     await bar.getByRole('button', { name: '继续安装' }).waitFor()
     assert.deepEqual(await calls(page), [])
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    for (const size of [{ width: 1200, height: 760 }, { width: 960, height: 560 }]) {
-      await page.setViewportSize(size)
+    for (const size of [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]) {
+      await resize(page, size)
       for (const name of ['Codex', 'Codex 桌面端']) {
         const card = page.getByRole('article', { name, exact: true })
         await card.getByText('上次没装完').waitFor({ timeout: 3000 })
@@ -261,6 +270,51 @@ export default function register({ check, open }) {
     assert.deepEqual(await calls(page), [['agents.install', { toolIds: ['codex'] }]])
   }))
 
+  check('both pages give the same reason and the same button when an install did not work', (shared) => withHost(shared, async (page) => {
+    const spaceless = { requiredBytes: 1024 ** 3, availableBytes: 640 * 1024 ** 2, volumeLabel: 'C 盘' }
+    const reasons = [
+      ['network', { failureKind: 'network' }, '网络连接中断', '重试'],
+      ['elevation-declined', { failureKind: 'elevation-declined' }, '未获得 Windows 授权', '重新授权'],
+      ['disk-space', { failureKind: 'disk-space', diskSpace: spaceless }, 'C 盘空间不足', '重试'],
+      ['antivirus-or-permission', { failureKind: 'antivirus-or-permission' }, '安装文件被安全软件拦截', '重试'],
+      ['needs-restart', { phase: 'needs-restart' }, '需要重启电脑', undefined],
+    ]
+    const buttons = (box) => box.getByRole('button').evaluateAll((all) => all.map((button) => button.textContent).filter((text) => ['重试', '重新授权', '安装', '继续安装'].includes(text)))
+    await page.evaluate(() => { window.world.missing('dsh'); window.world.addDesktop() })
+    const bar = page.locator('.first-run-bar')
+    const home = {}
+    for (const [reason, { phase = 'failed', ...extra }, title, button] of reasons) {
+      await page.evaluate(([at, more]) => window.world.showInstall('dsh', at, more), [phase, { retryable: true, ...extra }])
+      await bar.getByText(title).waitFor({ timeout: 3000 })
+      home[reason] = await bar.locator('.first-run-bar-text > span').innerText()
+      assert.deepEqual(await buttons(bar), button ? [button] : [], `首页：${title}`)
+      await shoot(page, `9-首页-${reason}`)
+    }
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    for (const size of [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]) {
+      await resize(page, size)
+      for (const [reason, { diskSpace }, title, button] of reasons) {
+        await page.evaluate(([why, disk]) => {
+          for (const id of ['deepseek', 'codex-desktop']) window.world.showAgent(id, { kind: 'failed', task: 'install', reason: why, ...(disk ? { diskSpace: disk } : {}), shortLabel: '安装未完成', title: '安装未完成', detail: '' })
+        }, [reason, diskSpace])
+        for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
+          const card = page.getByRole('article', { name, exact: true })
+          await card.getByText(title).waitFor({ timeout: 3000 })
+          assert.deepEqual(await buttons(card), button ? [button] : [], `${name}：${title}`)
+        }
+        await shoot(page, `9-智能体-${reason}-${size.width}`)
+        assert.deepEqual(await findCut(page.getByRole('article', { name: 'DeepSeek Harness', exact: true })), [], `${size.width} 宽时“${title}”放不下`)
+        await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByText(title).click()
+        const details = page.getByRole('dialog', { name: 'DeepSeek Harness' })
+        await details.getByText(title).waitFor()
+        assert.equal((await details.getByRole('alert').locator('p').innerText()).replace(/。$/, ''), home[reason], `${title} 两页说明不一样`)
+        assert.deepEqual(await buttons(details), button ? [button] : [])
+        if (size.width === 1200) await shoot(page, `9-智能体详情-${reason}`)
+        await page.keyboard.press('Escape')
+      }
+    }
+  }))
+
   check('an installed Codex starts in a conversation on the home page, and the terminal stays in its details', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => window.world.finish('codex'))
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
@@ -269,7 +323,7 @@ export default function register({ check, open }) {
     const details = page.getByRole('dialog', { name: 'Codex' })
     await details.waitFor()
     for (const size of [{ width: 1200, height: 760 }, { width: 960, height: 560 }]) {
-      await page.setViewportSize(size)
+      await resize(page, size)
       await shoot(page, `开始使用-Codex详情-${size.width}`)
     }
     await page.keyboard.press('Escape')
@@ -307,7 +361,7 @@ export default function register({ check, open }) {
     }
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
     for (const size of [{ width: 1200, height: 760 }, { width: 960, height: 560 }]) {
-      await page.setViewportSize(size)
+      await resize(page, size)
       for (const step of steps) {
         await show(step)
         await shoot(page, `7-智能体-${step[0]}-${size.width}`)
