@@ -1,5 +1,9 @@
 import type { MailTextPart } from './imap-parse'
 
+// 和 imap-session 的两次分段请求一致。服务器可能没有按要求截断，先限字节再展开编码词。
+const MAX_HEADER_BYTES = 16 * 1024
+const MAX_TEXT_BYTES = 256 * 1024
+
 /** 邮件里写的字符集名字五花八门，这几个要换成解码器认得的。GB18030 包着 GBK 和 GB2312，一律用它。 */
 const charsetAliases: Readonly<Record<string, string | null>> = {
   gb2312: 'gb18030', gbk: 'gb18030', 'x-gbk': 'gb18030', cp936: 'gb18030', ms936: 'gb18030', gb_1980: 'gb18030', 'gb_2312-80': 'gb18030', 'euc-cn': 'gb18030',
@@ -80,7 +84,7 @@ export function decodeTransferEncoding(bytes: Buffer, encoding: string): Buffer 
 }
 
 export function decodeMailPart(bytes: Buffer, part: Pick<MailTextPart, 'charset' | 'encoding'>): string {
-  return decodeCharset(decodeTransferEncoding(bytes, part.encoding), part.charset)
+  return decodeCharset(decodeTransferEncoding(bytes.subarray(0, MAX_TEXT_BYTES), part.encoding), part.charset)
 }
 
 const encodedWord = /=\?([^?\s]{1,60})\?([bBqQ])\?([^?]*)\?=/g
@@ -186,18 +190,20 @@ export function parseMailSender(raw: string): MailSender {
   }
   const cleanAddress = cleanLine(address, 254).toLowerCase()
   const cleanName = cleanLine(decodeHeaderText(name), 100)
-  return { address: cleanAddress, name: cleanName || cleanAddress || '未知发件人' }
+  return { address: cleanAddress, name: cleanName || trimToLength(cleanAddress, 100) || '未知发件人' }
 }
 
-/** 标题栏只取这两项。折行的下一行以空白开头。标题不在这里裁：客户加的关键词可能在很后面，要先过滤再裁。 */
+/** 只取标题栏里的两项。保留接收范围内的整个标题，过滤客户关键词后才按显示长度裁。 */
 export function parseMailHeader(header: Buffer): { readonly sender: MailSender; readonly subject: string } {
   const fields = new Map<string, string>()
-  const lines = header.toString('latin1').replace(/\r?\n(?=[ \t])/g, '').split(/\r?\n/)
+  const [block] = header.toString('latin1', 0, MAX_HEADER_BYTES).split(/\r?\n\r?\n/, 1)
+  const lines = block.replace(/\r?\n(?=[ \t])/g, '').split(/\r?\n/)
   for (const line of lines) {
     const colon = line.indexOf(':')
     if (colon <= 0) continue
     const name = line.slice(0, colon).trim().toLowerCase()
-    if (!fields.has(name)) fields.set(name, line.slice(colon + 1).trim())
+    if ((name === 'from' || name === 'subject') && !fields.has(name)) fields.set(name, line.slice(colon + 1).trim())
+    if (fields.size === 2) break
   }
   return {
     sender: parseMailSender(fields.get('from') ?? ''),

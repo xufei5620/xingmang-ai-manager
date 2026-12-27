@@ -9,20 +9,56 @@ export class ImapProtocolError extends Error {
 
 // 正常的信套不到十层，几万层括号是用来撑爆调用栈的。
 const MAX_DEPTH = 40
+// 一封 FETCH 里还可能有许多短字段和空列表。按整条响应计，不给每一段重新分配额度。
+const MAX_RESPONSE_BYTES = 1024 * 1024
+const MAX_VALUES = 16_384
+
+// 单段至少要写到传输编码和大小；多段至少要有一个子项和类型。
+function isBodyStructure(value: ImapValue | undefined): value is readonly ImapValue[] {
+  return isImapList(value) && value.length >= (isImapList(value[0]) ? 2 : 7)
+}
+
+/** ResponseReader 已经把每封信的响应分开。只丢弃这一条，不能拿解析到一半的 UID 和正文继续拼。 */
+export function parseImapResponse(segments: readonly (string | Buffer)[]): readonly ImapValue[] {
+  const first = segments[0]
+  if (typeof first !== 'string' || !/^\* +\d+ +FETCH\b/i.test(first)) return parseValues(segments)
+  try {
+    const values = parseValues(segments)
+    const fields = values[3]
+    if (values.length !== 4 || !isImapList(fields)) return []
+    // 允许最后多一个 NIL，不能把缺值的字段当成完整响应。
+    if (fields.length % 2 !== 0 && fields.at(-1) !== null) return []
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      const name = fields[index]
+      if (typeof name !== 'string') return []
+      if (name.toUpperCase() === 'BODYSTRUCTURE' && !isBodyStructure(fields[index + 1])) return []
+    }
+    return values
+  } catch (error) {
+    if (error instanceof ImapProtocolError) return []
+    throw error
+  }
+}
 
 /**
  * 一条响应是几段文字，中间夹着原样数据。解析成嵌套的列表：括号是列表，NIL 是 null，
  * 带引号的和不带引号的都是字符串，原样数据是 Buffer。
  */
-export function parseImapResponse(segments: readonly (string | Buffer)[]): readonly ImapValue[] {
+function parseValues(segments: readonly (string | Buffer)[]): readonly ImapValue[] {
   const root: ImapValue[] = []
   const stack: ImapValue[][] = [root]
+  let bytes = 0
+  let values = 0
 
   function push(value: ImapValue): void {
+    values += 1
+    if (values > MAX_VALUES) throw new ImapProtocolError()
     stack[stack.length - 1].push(value)
   }
 
   for (const segment of segments) {
+    bytes += segment.length
+    if (bytes > MAX_RESPONSE_BYTES) throw new ImapProtocolError()
     if (typeof segment !== 'string') {
       push(segment)
       continue
@@ -97,22 +133,49 @@ function readCharset(parameters: ImapValue | undefined): string | null {
   return null
 }
 
+// 有些客户端只给了文件名，或者把长文件名拆成了 filename*0*、filename*1* 等几段。
+function hasFileName(parameters: ImapValue | undefined): boolean {
+  if (!isImapList(parameters)) return false
+  for (let index = 0; index < parameters.length; index += 2) {
+    if (/^(?:file)?name(?:\*(?:\d+\*?)?)?$/i.test(imapText(parameters[index]).trim())) return true
+  }
+  return false
+}
+
+function isAttachment(node: readonly ImapValue[], parameters: number, extensions: number): boolean {
+  if (hasFileName(node[parameters])) return true
+  for (let index = extensions; index < node.length; index += 1) {
+    const field = node[index]
+    if (isImapList(field) && (imapText(field[0]).trim().toLowerCase() === 'attachment' || hasFileName(field[1]))) return true
+  }
+  return false
+}
+
 /** 只认正文里的文字，附件、图片、转发进来的整封信都不下载。 */
 export function findMailTextParts(structure: ImapValue | undefined): readonly MailTextPart[] {
   const parts: MailTextPart[] = []
+  let visited = 0
 
-  function visit(node: ImapValue | undefined, section: string): void {
-    if (!isImapList(node) || parts.length >= 20) return
+  function visit(node: ImapValue | undefined, section: string, depth: number): void {
+    if (!isBodyStructure(node) || depth > MAX_DEPTH || visited >= MAX_VALUES || parts.length >= 20) return
+    visited += 1
     if (isImapList(node[0])) {
-      for (let index = 0; index < node.length && isImapList(node[index]); index += 1) {
-        visit(node[index], section ? `${section}.${index + 1}` : String(index + 1))
+      // 先排除整个附件，再进入子项。fetchText 只接受每段最多三位的编号。
+      let children = 0
+      while (isImapList(node[children])) {
+        children += 1
+        if (children > 999) return
+      }
+      if (isAttachment(node, children + 1, children + 2)) return
+      for (let index = 0; index < children && parts.length < 20 && visited < MAX_VALUES; index += 1) {
+        visit(node[index], section ? `${section}.${index + 1}` : String(index + 1), depth + 1)
       }
       return
     }
     const type = imapText(node[0]).toLowerCase()
     const subtype = imapText(node[1]).toLowerCase()
     if (type !== 'text' || (subtype !== 'plain' && subtype !== 'html')) return
-    if (node.slice(7).some((extension) => isImapList(extension) && imapText(extension[0]).toLowerCase() === 'attachment')) return
+    if (isAttachment(node, 2, 7)) return
     const size = Number(imapText(node[6]))
     parts.push({
       section: section || '1',
@@ -123,7 +186,7 @@ export function findMailTextParts(structure: ImapValue | undefined): readonly Ma
     })
   }
 
-  visit(structure, '')
+  visit(structure, '', 1)
   const plain = parts.find(({ kind }) => kind === 'plain')
   const html = parts.find(({ kind }) => kind === 'html')
   const found = [plain, html].filter((part) => part !== undefined)

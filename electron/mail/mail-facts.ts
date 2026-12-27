@@ -396,6 +396,7 @@ function findAppointments(text: string, facts: readonly Fact[]): readonly Appoin
 /** 信里和客户那句话里有的。 */
 interface KnownFacts {
   readonly facts: readonly Fact[]
+  readonly dates: ReadonlyMap<string, readonly string[][]>
   readonly appointments: readonly Appointment[]
   readonly dayParts: ReadonlySet<string>
   readonly currencies: ReadonlySet<string>
@@ -405,13 +406,23 @@ function collectKnownFacts(sources: readonly string[]): KnownFacts {
   const texts = sources.map((source) => foldWidth(removeInvisibleCharacters(source)))
   const found = texts.map((text) => ({ text, facts: findFacts(text) }))
   const facts = found.flatMap((source) => source.facts)
-  const parts = facts.flatMap(({ value }): readonly string[] => {
-    const [type, first, second] = value.split(':')
-    if (type === 'part') return [first]
-    if (type === 'day') return [second]
-    return type === 'clock' && first ? partsOfHour(Number(first)) : []
-  })
-  return { facts, appointments: found.flatMap((source) => findAppointments(source.text, source.facts)), dayParts: new Set(parts), currencies: new Set(currencyClasses.filter(([, pattern]) => texts.some((text) => pattern.test(text))).map(([name]) => name)) }
+  // 排班表里同一天能写上百次。核对时只拆一次，判断约会是否串了日期仍用原文里的每一处。
+  const dates = new Map<string, string[][]>()
+  const dayParts = new Set<string>()
+  for (const value of new Set(facts.filter(({ kind }) => kind === 'date').map((fact) => fact.value))) {
+    const [type, ...fields] = value.split(':')
+    const group = dates.get(type)
+    if (group) group.push(fields)
+    else dates.set(type, [fields])
+    if (type === 'part') dayParts.add(fields[0])
+    if (type === 'day') dayParts.add(fields[1])
+    if (type === 'clock' && fields[0]) for (const part of partsOfHour(Number(fields[0]))) dayParts.add(part)
+  }
+  return {
+    facts, dates, dayParts,
+    appointments: found.flatMap((source) => findAppointments(source.text, source.facts)),
+    currencies: new Set(currencyClasses.filter(([, pattern]) => texts.some((text) => pattern.test(text))).map(([name]) => name)),
+  }
 }
 
 /** 原话没说上午还是下午，草稿说了，就是猜的；原话说了、草稿没说，对得上就行。 */
@@ -422,10 +433,10 @@ function matchesClock([full, hour, minute]: readonly string[], [knownFull, known
 }
 
 /** 草稿写得比原话粗可以（“5 日”对“1 月 5 日”），写得比原话细不行：多出来的年份、月份、上午下午是猜的。 */
-function matchesDate(draft: string, { facts, dayParts: parts }: KnownFacts): boolean {
+function matchesDate(draft: string, { dates, dayParts: parts }: KnownFacts): boolean {
   const [type, ...wanted] = draft.split(':')
   if (type === 'part') return parts.has(wanted[0])
-  const known = facts.filter(({ kind, value }) => kind === 'date' && value.startsWith(`${type}:`)).map(({ value }) => value.split(':').slice(1))
+  const known = dates.get(type) ?? []
   switch (type) {
     case 'clock': return known.some((source) => matchesClock(wanted, source))
     case 'day': return known.some(([day]) => day === wanted[0]) && (!wanted[1] || parts.has(wanted[1]))
@@ -523,10 +534,18 @@ export function hasUnknownFacts(text: string, sources: readonly string[]): boole
   return findBlanks(text, sources).length > 0
 }
 
+// mail-records 的 readDraft 最多接收 500 段。剩下的整段留空，不把未核实的字拼回正文。
+const MAX_DRAFT_PARTS = 500
+
 export function buildDraftParts(draft: string, sources: readonly string[]): readonly MailDraftPart[] {
   const parts: MailDraftPart[] = []
   let position = 0
   for (const { kind, start, end } of findBlanks(draft, sources)) {
+    const needed = Number(start > position) + 1 + Number(end < draft.length)
+    if (parts.length + needed > MAX_DRAFT_PARTS) {
+      parts.push({ kind: 'blank', blankId: 'remainder', blank: kind, label: '剩余内容请手动填写' })
+      return parts
+    }
     if (start > position) parts.push({ kind: 'text', text: draft.slice(position, start) })
     parts.push({ kind: 'blank', blankId: `b${parts.length}`, blank: kind, label: blankLabels[kind] })
     position = end

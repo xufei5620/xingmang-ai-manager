@@ -242,6 +242,29 @@ describe('buildDraftParts', () => {
     }), { numRuns: 600 })
   })
 
+  it('checks repeated schedule rows from a full-length message within one second', () => {
+    const text = '周一、周三、周五、'.repeat(440)
+    const started = performance.now()
+    const draft = buildDraftParts(text, [text])
+    expect(performance.now() - started).toBeLessThan(1_000)
+    expect(draft).toEqual([{ kind: 'text', text }])
+  })
+
+  it('keeps a dense draft within the saved part limit without leaving unverified amounts', () => {
+    const full = buildDraftParts('37元，'.repeat(250), [])
+    expect(full).toHaveLength(500)
+    expect(full.at(-1)).toEqual({ kind: 'text', text: '，' })
+    fc.assert(fc.property(fc.integer({ min: 251, max: 900 }), fc.constantFrom('元', '只', '箱'), (count, unit) => {
+      const started = performance.now()
+      const parts = buildDraftParts(`37${unit}，`.repeat(count), ['请把清单发给我'])
+      const elapsed = performance.now() - started
+      expect(parts.length).toBeLessThanOrEqual(500)
+      expect(parts.at(-1)).toMatchObject({ kind: 'blank', label: '剩余内容请手动填写' })
+      expect(parts.some((part) => part.kind === 'text' && part.text.includes('37'))).toBe(false)
+      expect(elapsed).toBeLessThan(1_000)
+    }), { numRuns: 10 })
+  })
+
   it('stays quick on input made to be slow', () => {
     const started = performance.now()
     for (const part of ['1', '1 ', '一', 'a.', 'a@', '1,', '路1', '{{', '___', '1 a ', '上午', '晚上 1', '一点', '下', '下下', '月', '周', '1:00 ', '1 点', 'half ', 'the day ', 'one ', '百', '半', '點']) buildDraftParts(part.repeat(Math.floor(6_000 / part.length)), [part.repeat(Math.floor(4_000 / part.length))])
