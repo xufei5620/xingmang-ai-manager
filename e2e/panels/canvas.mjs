@@ -489,9 +489,9 @@ export default function register({ check, open }) {
     await assistant.getByRole('button', { name: '添加到画布' }).dblclick()
     const generate = assistant.getByRole('button', { name: '生成 3 张' })
     await generate.waitFor()
-    await generate.click()
+    assert.equal(await generate.getAttribute('aria-disabled'), 'true')
     assert.equal(await assistant.getByRole('img', { name: '正在生成' }).count(), 0)
-    await page.waitForTimeout(1500)
+    // 满一秒变亮，Playwright 会等到它能点。
     await generate.click()
     await assistant.getByRole('img', { name: '正在生成' }).first().waitFor()
   })

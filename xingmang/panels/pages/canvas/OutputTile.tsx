@@ -28,6 +28,8 @@ export interface OutputRecovery {
   blocked: boolean
   /** 只重做这一张，会再扣一次费。 */
   onRetry(): void
+  /** 已经重做了，新的在后面，这一张不再给「重试」。 */
+  redone?: boolean
   /** 没过审核时去改哪里。套图没有描述可改，按钮上的字要跟点了做的事对得上。 */
   editLabel?: string
   onEditPrompt(): void
@@ -82,7 +84,7 @@ export function OutputTile({ output, highlighted, actions, label, ...recovery }:
   if (problem) {
     return (
       <div className="canvas-output waiting problem" role="status">
-        <Icon name={problem.icon} size={30} /><b>{problem.title}</b><span>{problem.detail}</span><ProblemButton problem={problem} blocked={recovery.blocked} />
+        <Icon name={problem.icon} size={30} /><b>{problem.title}</b><span>{problem.detail}</span>{!recovery.redone && <ProblemButton problem={problem} blocked={recovery.blocked} />}
       </div>
     )
   }

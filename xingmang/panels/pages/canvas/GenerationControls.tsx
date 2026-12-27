@@ -161,10 +161,10 @@ interface SpendButtonProps extends GenerationControlProps {
 
 /** 会花钱的按钮都用它：连点只算一次，没有能用的型号、断网、没余额时按不动。 */
 export function SpendButton({ task, options, label, work, incomplete, submitting, replaces = false, className, onSubmit }: SpendButtonProps) {
-  const once = useSubmitOnceShown(replaces, submitting)
+  const once = useSubmitOnceShown({ replaces, submitting })
   const { model } = useGeneration({ task, options })
   const ready = !incomplete && !submitting && !options.block && model?.tasks.includes(task) === true
-  return <Button variant="primary" className={className} title={spendTitle(work)} disabled={!ready} onClick={() => once(onSubmit)}>{label}</Button>
+  return <Button variant="primary" className={className} title={spendTitle(work)} disabled={!ready} aria-disabled={!once.ready || undefined} onClick={(event) => once.submit(event, onSubmit)}>{label}</Button>
 }
 
 /** 一次做几张。 */
