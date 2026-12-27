@@ -1,7 +1,7 @@
 import { useContext, useLayoutEffect, useRef, useState, createContext, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
-import { placePopover, type PopoverPlacement } from './popover-placement'
+import { placePopover, popoverMaxHeight, type PopoverPlacement } from './popover-placement'
 import { listFocusable, useTopLayerKeys } from './use-top-layer-keys'
 
 /**
@@ -41,7 +41,8 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
         root: { width: rootBox.width, height: rootBox.height },
         anchor: trigger.getBoundingClientRect(),
         boundaryRight: boundary?.current?.getBoundingClientRect().right,
-        size: { width, height: panel.current?.offsetHeight ?? 0 },
+        // 缩过高度后仍用整份内容判断哪边放得下，免得按缩短后的高度又翻回去。
+        size: { width, height: panel.current?.scrollHeight ?? 0 },
       }))
     }
     // 按钮自己没变大小，只是被旁边变长的字挤着挪了位置，ResizeObserver 不会响（字体晚一步读完就是这样）。
@@ -115,7 +116,7 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
         aria-label={label}
         tabIndex={-1}
         className={classNames('xm-popover', compact && 'compact')}
-        style={{ width, outline: 0, ...position }}
+        style={{ width, outline: 0, ...position, maxHeight: popoverMaxHeight(position) }}
         onKeyDown={moveFocus}
       >
         {children}
