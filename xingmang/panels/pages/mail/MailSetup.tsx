@@ -7,7 +7,7 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
-import { checkCredential, credentialGuides, describeDay, localDate, mailProviderIds, mailProviderNames, stepDailyTime } from './mail-view'
+import { checkCredential, credentialGuides, describeDay, findMailOwner, localDate, mailProviderIds, mailProviderNames, stepDailyTime } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { PrivacyFilters } from './PrivacyFilters'
 import { TimeStepper } from './TimeStepper'
@@ -95,11 +95,17 @@ function describeConnectCharge(isRenewal: boolean, sessionOnly: boolean): string
   return `连接后将整理最近 24 小时的邮件，按实际用量扣费。断开${sessionOnly ? '、退出登录或退出软件' : ''}后重新连接，会重新整理并再次扣费。`
 }
 
-function CredentialStep({ data, view, actions, onView, notify }: Omit<MailSetupProps, 'onLeave'>) {
+interface CredentialStepProps extends Omit<MailSetupProps, 'onLeave'> {
+  /** 刚才填错了家的地址。正好是这一家的就接着用，不用重打。 */
+  misplacedAddress: string
+  onMisplacedAddress(address: string): void
+}
+
+function CredentialStep({ data, view, actions, onView, notify, misplacedAddress, onMisplacedAddress }: CredentialStepProps) {
   const { providerId, mailboxId } = view
   const guide = credentialGuides[providerId]
   const name = mailProviderNames[providerId]
-  const [address, setAddress] = useState('')
+  const [address, setAddress] = useState(() => findMailOwner(misplacedAddress) === providerId ? misplacedAddress : '')
   const [credential, setCredential] = useState('')
   const [error, setError] = useState<string>()
   const [connecting, setConnecting] = useState(false)
@@ -108,16 +114,21 @@ function CredentialStep({ data, view, actions, onView, notify }: Omit<MailSetupP
   const alive = useRef(true)
   useEffect(() => {
     alive.current = true
-    addressInput.current?.focus({ preventScroll: true })
+    const input = address === '' ? addressInput : credentialInput
+    input.current?.focus({ preventScroll: true })
     return () => { alive.current = false }
   }, [])
 
   async function connect(event: FormEvent) {
     event.preventDefault()
     if (connecting) return
-    const problem = checkCredential(providerId, address, credential)
+    // 左侧那四家只在第一次设置时有，见 MailColumn。
+    const problem = checkCredential(providerId, address, credential, !data.state.enabled)
     setError(problem ?? undefined)
-    if (problem) return
+    if (problem) {
+      if (findMailOwner(address) !== providerId) onMisplacedAddress(address.trim())
+      return
+    }
     setConnecting(true)
     const result = await actions.connect({ providerId, address: address.trim(), credential, mailboxId })
     if (!alive.current) return
@@ -166,7 +177,7 @@ function CredentialStep({ data, view, actions, onView, notify }: Omit<MailSetupP
           </div>
         </div>
         <form className="mail-card mail-connect" onSubmit={(event) => void connect(event)} noValidate>
-          <label>邮箱地址<input ref={addressInput} type="email" autoComplete="off" spellCheck={false} placeholder={guide.addressPlaceholder} value={address} onChange={(event) => setAddress(event.target.value)} /></label>
+          <label>邮箱地址<input ref={addressInput} type="email" autoComplete="off" spellCheck={false} placeholder={guide.addressPlaceholder} value={address} onChange={(event) => { setAddress(event.target.value); onMisplacedAddress('') }} /></label>
           <label>{guide.credentialName}
             <span className={error ? 'invalid' : undefined}>
               <input ref={credentialInput} type="password" autoComplete="off" placeholder={`16 位${guide.credentialName}`} value={credential} aria-invalid={Boolean(error)} aria-describedby="mail-connect-note" onChange={(event) => setCredential(event.target.value)} />
@@ -246,6 +257,7 @@ function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
 export function MailSetup(props: MailSetupProps) {
   const { view, data, onView, onLeave } = props
   const canGoBack = view.step !== 'choose' || data.state.enabled
+  const [misplacedAddress, setMisplacedAddress] = useState('')
   function goBack() {
     if (view.from === 'settings') onView({ screen: 'settings' })
     else if (view.from === 'report') onView({ screen: 'report', reportId: null, mailId: null })
@@ -258,7 +270,7 @@ export function MailSetup(props: MailSetupProps) {
         <div className="mail-setup-back">{canGoBack && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
         <Steps current={view.step} />
         {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
-        {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} />}
+        {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} misplacedAddress={misplacedAddress} onMisplacedAddress={setMisplacedAddress} />}
         {view.step === 'privacy' && <PrivacyStep {...props} />}
       </div>
     </ScrollArea>

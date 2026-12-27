@@ -12,6 +12,26 @@ describe('fixed mail servers', () => {
     expect(resolveMailHost('qq', 'a@constructor')).toBeNull()
   })
 
+  it('knows every suffix each provider gives out, whatever the capitals', () => {
+    const known = {
+      qq: { 'qq.com': 'imap.qq.com', 'vip.qq.com': 'imap.qq.com', 'foxmail.com': 'imap.qq.com', 'QQ.com': 'imap.qq.com' },
+      netease: { '163.com': 'imap.163.com', '126.com': 'imap.126.com', 'yeah.net': 'imap.yeah.net' },
+      icloud: { 'icloud.com': 'imap.mail.me.com', 'me.com': 'imap.mail.me.com', 'mac.com': 'imap.mail.me.com' },
+      gmail: { 'gmail.com': 'imap.gmail.com', 'googlemail.com': 'imap.gmail.com' },
+    } as const
+    for (const [providerId, hosts] of Object.entries(known)) {
+      if (!isMailProviderId(providerId)) throw new Error(providerId)
+      for (const [domain, host] of Object.entries(hosts)) expect(resolveMailHost(providerId, `lin@${domain}`), domain).toBe(host)
+    }
+  })
+
+  it('has no server for an address that belongs to somebody else, so nothing can be sent to the wrong one', () => {
+    for (const domain of ['163.com', '126.com', 'yeah.net', 'qq.com', 'vip.qq.com', 'foxmail.com', 'icloud.com', 'me.com', 'mac.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'vip.163.com', 'vip.126.com', '188.com', 'Outlook.COM']) {
+      expect(resolveMailHost('gmail', `lin@${domain}`), domain).toBeNull()
+    }
+    for (const providerId of ['qq', 'netease', 'icloud'] as const) expect(resolveMailHost(providerId, 'lin@gmail.com'), providerId).toBeNull()
+  })
+
   it('checks certificates and refuses old TLS', () => {
     expect(buildMailTlsOptions('imap.qq.com')).toEqual({ host: 'imap.qq.com', port: 993, servername: 'imap.qq.com', minVersion: 'TLSv1.2', rejectUnauthorized: true })
   })
