@@ -70,6 +70,7 @@ struct Commands {
     payment_status_tails: Vec<String>,
     payment_place: [String; 2],
     harmless: HashSet<String>,
+    viewing: HashSet<String>,
     shortcut_hint: String,
     leading_marks: String,
     trailing_marks: String,
@@ -77,12 +78,15 @@ struct Commands {
     harmless_leads: String,
     joined_command: String,
     cancel_names: String,
+    close_names: String,
     leave_names: String,
     decline_names: String,
     save_names: String,
     keep_words: String,
     reversed_words: String,
     cancel_words: String,
+    close_words: String,
+    question_words: String,
     overwrite_words: String,
 }
 
@@ -176,12 +180,15 @@ struct Rules {
     harmless_leads: Pattern,
     joined_command: Pattern,
     cancel_names: Pattern,
+    close_names: Pattern,
     leave_names: Pattern,
     decline_names: Pattern,
     save_names: Pattern,
     keep_words: Pattern,
     reversed_words: Pattern,
     cancel_words: Pattern,
+    close_words: Pattern,
+    question_words: Pattern,
     overwrite_words: Pattern,
     tokens: Vec<(String, Pattern)>,
     numbers_only: Pattern,
@@ -218,12 +225,15 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         harmless_leads: pattern(&commands.harmless_leads),
         joined_command: pattern(&commands.joined_command),
         cancel_names: pattern(&commands.cancel_names),
+        close_names: pattern(&commands.close_names),
         leave_names: pattern(&commands.leave_names),
         decline_names: pattern(&commands.decline_names),
         save_names: pattern(&commands.save_names),
         keep_words: pattern(&commands.keep_words),
         reversed_words: pattern(&commands.reversed_words),
         cancel_words: pattern(&commands.cancel_words),
+        close_words: pattern(&commands.close_words),
+        question_words: pattern(&commands.question_words),
         overwrite_words: pattern(&commands.overwrite_words),
         tokens: formulas.tokens.iter().map(|(kind, source)| (kind.clone(), pattern(source))).collect(),
         numbers_only: pattern(&formulas.numbers_only),
@@ -529,21 +539,40 @@ pub enum Retreat {
     Unclear,
 }
 
-pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>) -> Option<Retreat> {
+/// 弹窗里问着话，按翻看用的那几个（“下一张”“下一年”）就不是翻看，是答应它问的那件事。
+pub fn may_answer_dialog(value: &str, dialog: Option<&str>) -> bool {
+    let name = command_name(value);
+    let viewing = &RULES.source.commands.viewing;
+    let Some(dialog) = dialog.filter(|_| viewing.contains(&name) || viewing.contains(&compact(&name))) else { return false };
+    RULES.question_words.is_match(&compact(dialog)) || RULES.question_words.is_match(&normalize(dialog))
+}
+
+/// 是不是就叫“关闭”。
+pub fn is_named_close(value: &str) -> bool {
+    let name = command_name(value);
+    RULES.close_names.is_match(&name) || RULES.close_names.is_match(&compact(&name))
+}
+
+/// `in_dialog` 是它就在这个弹窗里。“取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。
+pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>, in_dialog: bool) -> Option<Retreat> {
     let name = command_name(value);
     let text = compact(&name);
     let asked = [dialog.map(compact).unwrap_or_default(), dialog.map(normalize).unwrap_or_default()];
     let mentions = |words: &Pattern| asked.iter().any(|asked| words.is_match(asked));
     let named = |names: &Pattern| names.is_match(&name) || names.is_match(&text);
     let either = |risky: bool, otherwise: Retreat, when: Retreat| Some(if risky { when } else { otherwise });
+    let calm = in_dialog && !asked[0].is_empty() && find_risk_word(&asked[1]).is_none();
     if named(&RULES.cancel_names) {
-        return either(mentions(&RULES.cancel_words), Retreat::Safe, Retreat::Unclear);
+        return either(!calm || mentions(&RULES.cancel_words), Retreat::Safe, Retreat::Unclear);
     }
     if named(&RULES.save_names) {
         return either(mentions(&RULES.overwrite_words), Retreat::Safe, Retreat::LosesWork);
     }
     if named(&RULES.leave_names) {
-        return either(mentions(&RULES.keep_words), Retreat::Safe, Retreat::LosesWork);
+        if mentions(&RULES.keep_words) {
+            return Some(Retreat::LosesWork);
+        }
+        return either(named(&RULES.close_names) && (!calm || mentions(&RULES.close_words)), Retreat::Safe, Retreat::Unclear);
     }
     if !named(&RULES.decline_names) {
         return None;
@@ -639,6 +668,17 @@ pub enum Risk {
     Password,
 }
 
+/// 读到的弹窗。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Dialog<'a> {
+    /// 写着什么。没有弹窗给 `None`。
+    pub text: Option<&'a str>,
+    /// 没读全，见 `Observation`。
+    pub unread: bool,
+    /// 要按的那个就在这个弹窗里，见 `Observation`。
+    pub inside: bool,
+}
+
 pub enum Act<'a> {
     /// `around` 是外面那个按钮，`around_unread` 是往外没看全，见 `Observation`。
     Click {
@@ -646,12 +686,12 @@ pub enum Act<'a> {
         around: Option<&'a Control>,
         around_unread: bool,
         count: u8,
-        dialog: Option<&'a str>,
+        dialog: Dialog<'a>,
     },
     Key {
         effect: KeyEffect,
         focused: Option<&'a Control>,
-        dialog: Option<&'a str>,
+        dialog: Dialog<'a>,
     },
     Type {
         control: Option<&'a Control>,
@@ -674,17 +714,21 @@ fn gravest(dialog: Option<&str>) -> Option<Word> {
     dialog.and_then(find_risk_word).filter(|word| *word != Word::Submit)
 }
 
-fn classify_press(control: Option<&Control>, dialog: Option<&str>) -> Risk {
+/// 弹窗没读全的，不知道它在问什么，上面的按钮一律照认不出的问。写着付款、删除的照旧。
+fn classify_press(control: Option<&Control>, dialog: Dialog) -> Risk {
     let roles = &RULES.source.risks;
     let Some(control) = control else { return UNRECOGNIZED };
     if control.role == Role::Password {
         return Risk::Password;
     }
     let risk = classify_named(control, dialog);
+    if dialog.unread && roles.command_roles.contains(&control.role) && weigh(risk) < weigh(risk_of(Word::Delete)) {
+        return UNRECOGNIZED;
+    }
     if risk == Risk::Plain && roles.opaque_roles.contains(&control.role) { UNRECOGNIZED } else { risk }
 }
 
-fn classify_named(control: &Control, dialog: Option<&str>) -> Risk {
+fn classify_named(control: &Control, dialog: Dialog) -> Risk {
     let roles = &RULES.source.risks;
     let name = compact(&control.name);
     if name.is_empty() {
@@ -702,8 +746,8 @@ fn classify_named(control: &Control, dialog: Option<&str>) -> Risk {
     if let Some(word) = own.filter(|word| *word == Word::Payment || (*word == Word::Delete && !stands)) {
         return risk_of(word);
     }
-    let asked = gravest(dialog);
-    match read_retreat(&control.name, dialog, asked) {
+    let asked = gravest(dialog.text);
+    match read_retreat(&control.name, dialog.text, asked, dialog.inside) {
         Some(Retreat::Safe) => return Risk::Plain,
         Some(Retreat::LosesWork) => return risk_of(Word::Delete),
         Some(Retreat::Unclear) => return UNRECOGNIZED,
@@ -715,7 +759,8 @@ fn classify_named(control: &Control, dialog: Option<&str>) -> Risk {
     if stands {
         return UNRECOGNIZED;
     }
-    if roles.command_roles.contains(&control.role) && !is_harmless_command(&control.name) { UNRECOGNIZED } else { Risk::Plain }
+    let harmless = is_harmless_command(&control.name) && !may_answer_dialog(&control.name, dialog.text);
+    if roles.command_roles.contains(&control.role) && !harmless { UNRECOGNIZED } else { Risk::Plain }
 }
 
 /// 一行、一格、一段字，只说办到哪一步。按钮不算，按钮上写什么都是那个按钮。
@@ -725,7 +770,7 @@ fn tells_how_it_stands(control: &Control) -> bool {
 
 /// 要点的东西里面、正好落在上面的那个写着办什么事。“待审核”在这里照样算审核：点的是外面那个，没有人为它点过头。
 pub fn classify_inside(control: &Control) -> Risk {
-    match (classify_press(Some(control), None), find_risk_word(&control.name)) {
+    match (classify_press(Some(control), Dialog::default()), find_risk_word(&control.name)) {
         (UNRECOGNIZED, Some(word)) if tells_how_it_stands(control) => risk_of(word),
         (risk, _) => risk,
     }
@@ -758,11 +803,12 @@ pub fn is_named_button(role: Role, name: &str) -> bool {
 /// 外面那段字写着“待审核”，自己被点到时说不上是去审核；里面画着别的（“新增”“×”），点到那个时要照审核算，每次都问。
 ///
 /// 外面是真的按钮、又不认得要办什么事的（“取消订单”），点它自己要问，点它上面的“取消”“刷新”也一样要问。
-/// 没名字的按钮、不认得的框框没有什么可说的，不算，不然每一段字都要问。
-fn classify_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> Risk {
+/// 没名字的按钮、不认得的框框没有什么可说的，不算，不然每一段字都要问。框框自己写着“取消”“关闭”、又说不清是不是退一步的，也要问。
+fn classify_around(around: &Control, control: Option<&Control>, dialog: Dialog) -> Risk {
+    let retreat = read_retreat(&around.name, dialog.text, None, dialog.inside);
     let opaque = &RULES.source.risks.opaque_roles;
     let spoken = control.is_some_and(|control| (control.role == Role::Text || opaque.contains(&control.role)) && !compact(&control.name).is_empty());
-    if spoken && opaque.contains(&around.role) && find_risk_word(&around.name).is_none() && read_retreat(&around.name, dialog, None).is_none() {
+    if spoken && opaque.contains(&around.role) && find_risk_word(&around.name).is_none() && retreat.is_none() {
         return Risk::Plain;
     }
     let risk = classify_press(Some(around), dialog);
@@ -773,17 +819,17 @@ fn classify_around(around: &Control, control: Option<&Control>, dialog: Option<&
     let is_same = control.is_some_and(|control| tells_how_it_stands(control) && compact(&control.name) == compact(&around.name));
     match find_risk_word(&around.name).filter(|_| !is_same) {
         Some(word) => risk_of(word),
-        None if is_named_button(around.role, &around.name) => risk,
+        None if is_named_button(around.role, &around.name) || retreat == Some(Retreat::Unclear) => risk,
         None => Risk::Plain,
     }
 }
 
-pub fn weigh_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> u8 {
+pub fn weigh_around(around: &Control, control: Option<&Control>, dialog: Dialog) -> u8 {
     weigh(classify_around(around, control, dialog))
 }
 
 /// 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就照它算。往外看到一半对方不回话的，不知道外面是什么按钮，照不认得的算。
-fn classify_both(control: Option<&Control>, around: Option<&Control>, around_unread: bool, dialog: Option<&str>) -> Risk {
+fn classify_both(control: Option<&Control>, around: Option<&Control>, around_unread: bool, dialog: Dialog) -> Risk {
     let own = classify_press(control, dialog);
     let outer = around.map_or(Risk::Plain, |around| classify_around(around, control, dialog));
     let risk = if weigh(outer) > weigh(own) { outer } else { own };
@@ -837,10 +883,10 @@ pub fn classify(act: &Act) -> Risk {
                     }
                 }
                 KeyEffect::Submit => {
-                    if let Some(word) = gravest(*dialog) {
+                    if let Some(word) = gravest(dialog.text) {
                         return risk_of(word);
                     }
-                    let pressed = if writing { Risk::Plain } else { focused.map_or(Risk::Plain, |control| classify_press(Some(control), None)) };
+                    let pressed = if writing { Risk::Plain } else { focused.map_or(Risk::Plain, |control| classify_press(Some(control), Dialog::default())) };
                     if pressed == Risk::Plain { risk_of(Word::Submit) } else { pressed }
                 }
             }

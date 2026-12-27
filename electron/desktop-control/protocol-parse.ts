@@ -156,8 +156,8 @@ function isSession(value: unknown): value is AgentSession {
 function observation(found: Record<string, unknown>): AgentObservation {
   if (!isSession(found.session)) reject('锁屏状态')
   const row = optionalText(found.row, agentPayloadLimits.rowLength, '那一行的字')
-  const rowMark = optionalText(found.rowMark, 64, '那一行的记号')
-  if (Boolean(row) !== Boolean(rowMark) || rowMark === '') reject('那一行的记号')
+  const rowDigest = optionalText(found.rowDigest, 64, '那一行的摘要')
+  if (Boolean(row) !== Boolean(rowDigest) || rowDigest === '') reject('那一行的摘要')
   return {
     kind: 'observation',
     window: windowFacts(found.window),
@@ -171,11 +171,15 @@ function observation(found: Record<string, unknown>): AgentObservation {
     webAddress: optionalText(found.webAddress, 4_096, '网址'),
     control: found.control === null ? null : control(found.control),
     around: found.around === null ? null : control(found.around),
+    unnamedBetween: flag(found.unnamedBetween, '外面的按钮'),
     aroundUnread: flag(found.aroundUnread, '外面的按钮'),
     row,
-    rowMark,
+    rowDigest,
     focused: found.focused === null ? null : control(found.focused),
     dialogText: optionalText(found.dialogText, agentPayloadLimits.dialogLength, '弹窗里的字'),
+    dialogUnread: flag(found.dialogUnread, '弹窗里的字'),
+    controlInDialog: flag(found.controlInDialog, '在不在弹窗里'),
+    focusedInDialog: flag(found.focusedInDialog, '在不在弹窗里'),
   }
 }
 

@@ -337,12 +337,21 @@ pub struct Observation {
     pub web_address: Option<String>,
     pub control: Option<Control>,
     pub around: Option<Control>,
+    /// 从要点的那个往外找到 `around`，中间隔着没有名字的按钮。
+    pub unnamed_between: bool,
     /// 往外找按钮，找到一半对方软件不回话。
     pub around_unread: bool,
     pub row: Option<String>,
-    pub row_mark: Option<String>,
+    /// 没有截短的整行的摘要，客户点头以后主进程照它核还是不是刚才那一行。
+    pub row_digest: Option<String>,
     pub focused: Option<Control>,
     pub dialog_text: Option<String>,
+    /// 要点的那个就在弹窗里，不是弹窗后面主窗口上的，也不在弹窗里哪张单子的一行里。说不准的给 `false`。
+    pub control_in_dialog: bool,
+    /// 光标停着的那个也一样。
+    pub focused_in_dialog: bool,
+    /// 弹窗里的字没读全：控件太多、有一块对方软件不回话、字太多。
+    pub dialog_unread: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

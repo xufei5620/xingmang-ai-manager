@@ -83,9 +83,9 @@ function runFakeAgent({ input, output, world, exit, beatMs = 1_000 }) {
     const at = params.at
     return {
       kind: 'observation', window, popup: null, foreground: owner, owner: at ? owner : null, session: 'unlocked', passwordVisible: false, fileDialog: false,
-      minimized: false, webAddress: null, control: at && at.ref ? world.controls.find(({ ref }) => ref === at.ref) ?? null : null, around: null, aroundUnread: false, row: null,
-      rowMark: world.seen.row ? createHash('sha256').update(world.seen.row).digest('hex').slice(0, 32) : null,
-      focused: world.controls.find(({ focused }) => focused) ?? null, dialogText: null, ...world.seen,
+      minimized: false, webAddress: null, control: at && at.ref ? world.controls.find(({ ref }) => ref === at.ref) ?? null : null, around: null, unnamedBetween: false, aroundUnread: false, row: null,
+      rowDigest: world.seen.row ? createHash('sha256').update(world.seen.row).digest('hex').slice(0, 32) : null,
+      focused: world.controls.find(({ focused }) => focused) ?? null, dialogText: null, dialogUnread: false, controlInDialog: false, focusedInDialog: false, ...world.seen,
     }
   }
 

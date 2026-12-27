@@ -270,15 +270,26 @@ export interface AgentObservation {
    * 软件自己画的一块、比要点的大不了多少的框框也算按钮；要点的是输入框、一行、一格的，只算真的按钮。
    */
   readonly around: AgentControl | null
+  /** 从要点的那个往外找到 `around`，中间隔着没有名字的按钮：点的是那个没名字的，`around` 只是装着它。 */
+  readonly unnamedBetween: boolean
   /** 往外找按钮，找到一半对方软件不回话：外面还有没有按钮、是什么按钮都不知道。`around` 是在那以前看到的。 */
   readonly aroundUnread: boolean
-  /** 要点的在表格、列表的一行里时，那一行每一格写着什么，一格一行，太长的截短，给客户看。不在一行里给 null；读不全的给空字符串，那就不能只问一次。 */
+  /** 要点的在表格、列表的一行里时，那一行每一格写着什么，一格一行，太长的截短，给客户看。不在一行里给 null；读不全的给空字符串。 */
   readonly row: string | null
-  /** 认是不是同一行用的记号，照没有截短的整行算，每一格的名字和内容都算进去。`row` 是 null 或者空的，这里给 null。 */
-  readonly rowMark: string | null
+  /** 没有截短的整行的摘要，每一格的名字和内容都算进去。客户点头以后，照它核还是不是刚才那一行。`row` 是 null 或者空的，这里给 null。 */
+  readonly rowDigest: string | null
   readonly focused: AgentControl | null
   /** 跟要点的控件同一个弹窗里的说明文字，用来分清“确定”是确定什么。不带按钮自己的名字。 */
   readonly dialogText: string | null
+  /**
+   * 要点的那个就在弹窗里，不是弹窗后面主窗口上的，也不在弹窗里哪张单子的一行里。说不准的给 false。
+   * “取消”“关闭”要靠它分：弹窗上的是不办了，单子上的是取消那张单子。
+   */
+  readonly controlInDialog: boolean
+  /** 光标停着的那个也一样。 */
+  readonly focusedInDialog: boolean
+  /** 弹窗里的字没读全：控件太多、有一块对方软件不回话、字太多。`dialogText` 是读到了的那些。 */
+  readonly dialogUnread: boolean
 }
 
 export type AgentPayload =

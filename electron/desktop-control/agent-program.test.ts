@@ -287,8 +287,8 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
               await request('begin', { pauseOnInput: true })
               const { snapshotId } = await request('capture_region', { maxEdge: 1_600 })
               const at = { snapshotId, x: 125, y: 340 }
-              const { control, around: outer, aroundUnread, dialogText }: AgentObservation = await request('observe', { at })
-              const risk = classifyActionRisk({ type: 'click', count: 1, control, around: outer, aroundUnread, dialogText })
+              const { control, around: outer, aroundUnread, dialogText, dialogUnread, controlInDialog }: AgentObservation = await request('observe', { at })
+              const risk = classifyActionRisk({ type: 'click', count: 1, control, around: outer, aroundUnread, dialogText, dialogUnread, inDialog: controlInDialog })
               const button = outer && { role: outer.role, name: outer.name }
               const click = (confirmed: AgentConfirmation | null, expected = button): Promise<string> => request('click', { at, count: 1, expect: control && { role: control.role, name: control.name }, around: expected, confirmed }).then(() => 'done', codeOf)
               const expected = risk.level === 'plain' ? ['done'] : risk.level === 'confirm' ? ['needs_confirmation', 'done'] : ['blocked_payment']
@@ -504,6 +504,21 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     expect(wrong).toEqual([])
     expect(passed).toBe(true)
     expect(untried.find((line) => line.includes('点 200 下'))).toMatch(/晚了.*自己吞掉 [1-9]/)
+  })
+
+  it('does not take its own being busy for a helper that stops too slowly', async () => {
+    let [last, stopped] = ['', 0]
+    const { passed, wrong } = await rehearse({ before: (op) => {
+      if (op === 'abort' && last === 'type_text') {
+        stopped += 1
+        // Right after the word is out. The helper has long answered when the script gets round to reading it.
+        queueMicrotask(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300))
+      }
+      last = op
+    } })
+    expect(stopped).toBe(1)
+    expect(wrong).toEqual([])
+    expect(passed).toBe(true)
   })
 
   it('does not blame the next step for a helper that broke down in the one before', async () => {
