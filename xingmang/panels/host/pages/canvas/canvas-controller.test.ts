@@ -761,6 +761,47 @@ describe('canvas controller, paid work on a board', () => {
     expect(toasts.at(-1)).toEqual({ text: '这张还在做，做完再试。' })
   })
 
+  it('asks before paying again when the record of an unclear picture is not there, and sends nothing until then', async () => {
+    const { fake, texts, controller, nodes } = await open()
+    const projectId = fake.addProject('海报', { nodes: [{ id: 'unclear', kind: 'image', title: '咖啡', x: 0, y: 0, width: 240, height: 240, state: 'unconfirmed', operationId: 'gone' }], edges: [] })
+    controller.board.open(projectId)
+    await settleWork()
+    await controller.board.checkNode('unclear')
+    expect(texts()).toEqual(['没有找到这一次的记录，请到用量明细里看有没有扣费。'])
+    const again = { ...draw, targetId: 'unclear' }
+    await controller.board.generate(again)
+    expect(controller.getState()).toMatchObject({ unresolved: true, submitting: false })
+    controller.answerUnresolved(false)
+    await controller.board.generate(again)
+    expect(controller.getState().unresolved).toBe(true)
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    controller.answerUnresolved(true)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(fake.service.generateImages.mock.calls[0][0]).toMatchObject({ startNew: true, projectId, prompt: '一杯咖啡' })
+    expect(fake.service.generateImages.mock.calls[0][0]).not.toHaveProperty('retryOutputId')
+    expect(nodes()).toEqual([expect.objectContaining({ id: 'unclear', state: 'unconfirmed' }), expect.objectContaining({ state: 'running' })])
+  })
+
+  it('asks before paying again when the record is kept under another board', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unconfirmed' })
+    const again = { ...draw, targetId: nodes()[0].id }
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('NOT_FOUND', '没有找到这一次生成。'))
+    await controller.board.generate(again)
+    expect(fake.service.generateImages.mock.calls[1][0]).toMatchObject({ retryOutputId: outputId })
+    expect(controller.getState().unresolved).toBe(true)
+    expect(nodes()).toHaveLength(1)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(3)
+    expect(fake.service.generateImages.mock.calls[2][0]).toMatchObject({ startNew: true })
+    expect(fake.service.generateImages.mock.calls[2][0]).not.toHaveProperty('retryOutputId')
+    expect(nodes()).toHaveLength(2)
+  })
+
   it('puts a new picture beside one that is still unclear, asks first, and still finds the old one', async () => {
     const { fake, controller, nodes } = await openWithBoard()
     await controller.board.generate(draw)

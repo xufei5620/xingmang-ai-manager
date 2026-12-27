@@ -572,14 +572,22 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       if (!choice) return
       // 选中的那一格还没查清：带上它，主进程会先问客户要不要再花一次钱。新图放在旁边，那一格留着接着查。
       const target = current.read().history.present.nodes.find(({ id }) => id === targetId)
-      const retryOutputId = target?.state === 'unconfirmed' ? current.findTurn(target.id)?.outputId : undefined
+      const unclear = target?.state === 'unconfirmed'
+      let retryOutputId = unclear ? current.findTurn(target.id)?.outputId : undefined
+      const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: '上一次的结果还没核对清楚。', retryable: false } } as const
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
       await pay(
         // 先存画布也算在「正在提交」里：存得慢的时候再点一下，不能变成两次。
         async (latest, ticket) => {
+          // 那一次的记录不在手上，主进程认不出是重做，也就不会先问：在这里问过客户再发。
+          if (unclear && !retryOutputId && !ticket.startNew) return unresolved
           const projectId = await current.save()
           if (!projectId) return { ok: false, error: { code: 'WRITE_FAILED', customerMessage: '画布没有存上，先不生成。请看看硬盘空间，再试一次。', retryable: true } }
-          return latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
+          const result = await latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
+          if (!retryOutputId || result.ok || result.error.code !== 'NOT_FOUND') return result
+          // 主进程那边也没有这一次的记录，什么都没发。同样先问，客户要做就不再带着它。
+          retryOutputId = undefined
+          return unresolved
         },
         (turn) => tell(describeLeft(current.placeTurn(turn, { targetId, fromIds, center }, choice.ratio))),
       )
@@ -594,7 +602,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const current = session
       const found = current?.findTurn(nodeId)
       const projectId = current?.read().projectId
-      if (!current || !found || !projectId) return notify({ text: '没有找到这一次生成。' })
+      if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
       // 另存过的画布换了编号，生成记录还在原来那个编号下面。
       await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId: found.turn.projectId ?? projectId }), (turn) => {
         current.applyTurn(turn)
