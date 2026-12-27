@@ -1,5 +1,6 @@
 // 不要改这里。这一份抄自 xingmang/core/agents-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
 import type { UiResult, UiUnsubscribe } from './common'
+import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from './first-run-contract'
 
 /** AI 智能体页管的九个工具。命令行和桌面端各算一个。 */
 export const AGENT_TOOL_IDS = [
@@ -28,12 +29,22 @@ export interface AgentToolProgress {
   readonly cancellable: boolean
 }
 
+/**
+ * 跟首页同一套原因，字由界面那一处出，两页是同一句话、同样的按钮。
+ * needs-restart：重启电脑以前再装也没用。administrator-required：这个电脑账号自己授不了权。
+ */
+export type AgentInstallFailureReason = Exclude<FirstRunInstallFailureKind, 'unknown'> | 'administrator-required' | 'needs-restart'
+
 export interface AgentToolFailure {
   readonly kind: 'failed'
   /** 失败的是哪一件，“重试”就再做这一件。 */
   readonly task: 'install' | 'update'
   /** 原来那份还在，照样能打开。 */
   readonly installed?: true
+  /** 认不出是哪一类时不给，用下面三句。 */
+  readonly reason?: AgentInstallFailureReason
+  /** 只在空间不足、现在也确实不够时给。 */
+  readonly diskSpace?: FirstRunDiskSpace
   readonly shortLabel: string
   readonly title: string
   readonly detail: string

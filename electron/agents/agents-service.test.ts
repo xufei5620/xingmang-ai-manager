@@ -155,7 +155,7 @@ describe('agents service', () => {
     const fixture = createFixture({ 'cli:install': () => { throw failure } })
     await fixture.ready()
     await fixture.service.install({ toolIds: ['codex'] })
-    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'failed', task: 'install', shortLabel: 'C 盘空间不足' }))
+    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'failed', task: 'install', reason: 'disk-space' }))
     failure = new InstallCancelledError()
     await fixture.service.install({ toolIds: ['codex'] })
     await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toEqual({ kind: 'not-installed' }))

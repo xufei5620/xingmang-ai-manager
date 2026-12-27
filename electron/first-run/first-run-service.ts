@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
+import type { DiskSpaceReading } from '../disk-space'
 import type { FirstRunArtifacts } from './artifacts'
 import {
   builtinDefaultProviderId,
@@ -11,7 +11,7 @@ import {
 } from './default-tool'
 import { dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest } from './dispatch'
 import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
-import { classifyInstallFailure, describeDiskSpace, installFailureMessages } from './install-failure'
+import { classifyInstallFailure, installFailureMessages, measureDiskShortage, restartMessage } from './install-failure'
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { UpgradeNoticeController } from './upgrade-notice'
@@ -150,7 +150,6 @@ const elevationPrompt = {
 }
 const maybeSentMessage = '上一条可能已经发出，请先查看对话。'
 const recheckFailedMessage = '暂时未能核对，请稍后再试。'
-const restartMessage = '运行环境需要重启电脑后生效。'
 const queuedMessage = '安装完成后自动发送。'
 const pausedMessage = '安装未完成，消息尚未发送，内容已保留。'
 const restartPausedMessage = '消息尚未发送，重启后不保留，请先复制。'
@@ -457,7 +456,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     emitPending(target)
   }
 
-  function failInstall(target: Session, providerId: string, error: unknown): void {
+  function failInstall(target: Session, providerId: string, error: unknown, diskSpace: FirstRunDiskSpace | null = null): void {
     const failure = classifyInstallFailure(error)
     options.log?.('warn', 'first_run.install_failed', '默认工具未能装好', {
       providerId, kind: failure.restart ? 'needs-restart' : failure.kind, error,
@@ -467,7 +466,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       setInstall(target, buildInstallState(providerId, 'needs-restart', restartMessage))
     } else {
       setInstall(target, buildInstallState(providerId, 'failed', failure.message ?? installFailureMessages[failure.kind], {
-        failureKind: failure.kind, retryable: failure.retryable ?? true,
+        failureKind: failure.kind, retryable: failure.retryable ?? true, ...(diskSpace ? { diskSpace } : {}),
       }))
     }
     pausePending(target)
@@ -579,13 +578,11 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       }
       const installer = options.installerFor(providerId)
       if (!installer) throw new Error('该工具暂不支持自动安装。')
-      const disk = await options.readInstallDiskSpace().catch(() => null)
+      const diskSpace = await measureDiskShortage(options.readInstallDiskSpace)
       if (!owns()) return
-      if (disk && disk.availableBytes < installMinimumFreeBytes) {
+      if (diskSpace) {
         target.run = null
-        setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], {
-          failureKind: 'disk-space', diskSpace: describeDiskSpace(disk, installMinimumFreeBytes),
-        }))
+        setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], { failureKind: 'disk-space', diskSpace }))
         pausePending(target)
         return
       }
@@ -649,8 +646,11 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         declineInstall(target)
         return
       }
+      const failure = classifyInstallFailure(error)
+      const diskSpace = !failure.restart && failure.kind === 'disk-space' ? await measureDiskShortage(options.readInstallDiskSpace) : null
+      if (!owns()) return
       target.run = null
-      failInstall(target, providerId, error)
+      failInstall(target, providerId, error, diskSpace)
     }
   }
 

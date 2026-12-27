@@ -55,14 +55,14 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
     case 'failed': return (
       <>
         {status.installed && <Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button>}
-        <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
-        <span className="xm-spacer" />
+        {status.retryLabel && <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>}
+        {(status.installed || status.retryLabel) && <span className="xm-spacer" />}
         <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>
       </>
     )
     case 'not-installed': return (
       <>
-        <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
+        <Button variant="primary" className={isPaused(status) ? 'agents-retry' : undefined} onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
         <span className="xm-spacer" />
         {/* 卡片放不下两样，跟没装成的一样：点这句话打开详情。 */}
         {isPaused(status)
@@ -102,7 +102,7 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
     case 'running': return <CancelButton tool={tool} onCancel={actions.onCancel} />
     case 'failed': return status.installed
       ? <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
-      : <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+      : status.retryLabel && <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
     case 'not-installed': return <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
     case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
   }

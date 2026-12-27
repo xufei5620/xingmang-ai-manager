@@ -7,7 +7,8 @@
 - 「AI 智能体」装好、卸掉以后，先看清楚装没装上再换掉进度，不再闪一下「安装」；首页装的也一样。
 - 首页装的工具，在「AI 智能体」点「取消」：先问安装服务停不停得下来，停不下来的照实说，接着装完。
 - 首页在核对、在等授权时，通过 `tool-install-board.ts` 的 `prepare()` 告诉「AI 智能体」，不进「没装完」的记录。
+- 没装成归在哪一类，两页都用 `first-run/install-failure.ts`，字都从 `pages/first-run/install-copy.ts` 出；认不出的才用安装服务自己那句。更新和桌面应用首页不做，安装服务自己说得更具体时（例如先关掉它）照旧用它的。要重启电脑的不摆「重试」。
 - 首页停在「需要授权」时，装别的工具把运行环境装好了，DeepSeek 接着装；拒绝过授权的换回「安装」按钮。装工具没成功也走 `noteToolsChanged()`，运行环境可能已经装好了。
 - DeepSeek 的下载百分比是真的：`npm ci` 加 `--loglevel=http`，按清单里这台电脑要下的包数，数已经下完几个。准备运行环境、核对、写入这几步没有真实进度，不写数字。没下成时先去掉这些下载记录，免得把真正的原因挤掉。
-- 契约加的字段都可以不给：`FirstRunInstallState.step`、`interrupted`，首页快照的 `otherInstalls`，「AI 智能体」的 `interrupted`、`needsAuthorization`。
+- 契约加的字段都可以不给：`FirstRunInstallState.step`、`interrupted`，首页快照的 `otherInstalls`，「AI 智能体」的 `interrupted`、`needsAuthorization`、`reason`、`diskSpace`。
 - 给客户的几句并进了 `v1-install-from-home.md`。
