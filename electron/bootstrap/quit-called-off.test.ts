@@ -24,7 +24,7 @@ import { createUiDomainsHost } from './ui-domains/host'
 import { createMailRuntime } from './ui-domains/mail'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHostOptions, type UiWindowTarget } from './ui-services'
 
-const system = vi.hoisted(() => ({ folder: '' }))
+const system = vi.hoisted(() => ({ folder: '', lastState: '' }))
 vi.mock('electron', () => ({
   app: { getPath: () => system.folder, getLoginItemSettings: () => ({ openAtLogin: false }) },
   ipcMain: { handle: () => undefined, removeHandler: () => undefined },
@@ -32,7 +32,10 @@ vi.mock('electron', () => ({
   safeStorage: {
     isEncryptionAvailable: () => true,
     getSelectedStorageBackend: () => 'gnome_libsecret',
-    encryptString: (text: string) => Buffer.from(Buffer.from(text).toString('hex')),
+    encryptString: (text: string) => {
+      if (text.includes('"tasks":') && text.includes('"runs":')) system.lastState = text
+      return Buffer.from(Buffer.from(text).toString('hex'))
+    },
     decryptString: (data: Buffer) => Buffer.from(data.toString(), 'hex').toString(),
   },
 }))
@@ -45,6 +48,7 @@ const draft: AutomationTaskDraft = {
 const cleanups: (() => Promise<void>)[] = []
 
 beforeEach(() => {
+  system.lastState = ''
   system.folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-called-off-')))
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'], now: new Date(2026, 11, 26, 8, 0) })
 })
@@ -141,9 +145,13 @@ function openApp() {
   return { host, sent, model, mailbox, prepareToQuit, automations: automations.service, mail: mail.service, bots: bots.service }
 }
 
-/** 盘上存着的那份。页面上「发出去了还没回音」和「正在做」写的是同一个词，要在这里才分得出来。 */
-function readStored() {
-  return createAutomationStore({ userDataPath: system.folder, storage: safeStorage }).read(ownerOfLease(lease))
+/**
+ * 自动任务最近一次交去保存的那份里，最新这一次做到哪。页面上「发出去了还没回音」和「正在做」写的是同一个词，
+ * 要在这里才分得出来。等的时候不能反复去读盘上那份：Windows 上文件正被读着就换不掉，而保存的重试用的是
+ * 假时钟，偏偏每次都跟读撞在同一刻，五次全落空，那一次就真的没存上。
+ */
+function lastSavedStatus(): unknown {
+  return system.lastState ? JSON.parse(system.lastState).runs[0]?.status : undefined
 }
 
 async function openReadyApp() {
@@ -160,7 +168,7 @@ describe('an update that did not install, from the shell down to the features', 
     const { host, sent, model, mailbox, prepareToQuit, automations, mail, bots } = await openReadyApp()
     data(await automations.createTask({ draft: { ...draft, schedule: { frequency: 'daily', time: '20:00' } } }))
     data(await automations.tryTask({ clientRequestId: '00000000-0000-4000-8000-000000000001', taskId: null, draft }))
-    await waitUntil(async () => expect((await readStored()).runs[0].status).toBe('running'))
+    await waitUntil(() => expect(lastSavedStatus()).toBe('running'))
     data(await mail.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential }))
     model.answer = () => new Promise(() => undefined)
     data(await mail.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
@@ -205,7 +213,7 @@ describe('an update that did not install, from the shell down to the features', 
       host.onResumed()
       await vi.advanceTimersByTimeAsync(6 * 60_000)
       await waitUntil(() => expect(sent).toHaveLength(day + 1))
-      await waitUntil(async () => expect((await readStored()).runs[0].status).toBe('running'))
+      await waitUntil(() => expect(lastSavedStatus()).toBe('running'))
       await prepareToQuit()
       host.resumeAfterAbortedQuit()
       await waitUntil(async () => expect(await automations.getOverview()).toMatchObject({ ok: true }))
@@ -214,6 +222,9 @@ describe('an update that did not install, from the shell down to the features', 
     }
     // 算进「连着没做成」的话，第三次就会写「连续 3 次未完成，已暂停」，以后到点也不跑。
     expect(statuses).toEqual(Array.from({ length: 4 }, () => ({ status: 'stopped', failureReason: 'app-restarted', pauseReason: null, resume: 'continue' })))
-    expect((await readStored()).tasks[0].failures).toBe(0)
+    // 都存完了再读一次盘上那份。
+    await prepareToQuit()
+    const stored = await createAutomationStore({ userDataPath: system.folder, storage: safeStorage }).read(ownerOfLease(lease))
+    expect(stored.tasks[0].failures).toBe(0)
   })
 })
