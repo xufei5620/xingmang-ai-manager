@@ -26,6 +26,7 @@ import {
   type ShellStartupExport,
 } from './shell-startup-exports'
 import type { ToolConfigOwnership } from './tool-config-ownership'
+import { uiPageNames } from './ui-page-names'
 import {
   claudePlatformSwitches,
   describeOverride,
@@ -552,7 +553,7 @@ function environmentOverrideOutcome(
       // 这几个变量实测会让 CLI 绕开写入的配置（见 breaksAccount），用户在终端里
       // 跑就连不上当前账号，所以是「待处理」。本程序仍然不替他删。
       state: 'fail',
-      summary: `电脑中另行设置了 ${namesOf(reachingTools)}，将导致 ${toolsOf(reachingTools)} 不使用当前账号的设置。请删除这些设置后重新打开工具；如不清楚如何删除，请在「反馈与客服」页导出报告并发送给客服`,
+      summary: `电脑中另行设置了 ${namesOf(reachingTools)}，将导致 ${toolsOf(reachingTools)} 不使用当前账号的设置。请删除这些设置后重新打开工具；如不清楚如何删除，${uiPageNames().checkItems.report}`,
       details,
     }
   }

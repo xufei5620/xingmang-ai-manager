@@ -319,7 +319,7 @@ describe('agents service', () => {
     fixture.config.providers.claude = { ...fixture.config.providers.claude, configurationOwnership: 'unknown' }
     await fixture.ready()
     await fixture.service.launch({ toolId: 'claude' })
-    await vi.waitFor(() => expect(fixture.notices()).toEqual(['已打开 Claude Code。该工具可能未使用当前账号，请在管理中确认账号来源']))
+    await vi.waitFor(() => expect(fixture.notices()).toEqual(['已打开 Claude Code。该工具可能未使用当前账号，请在「…」（管理）中确认「账号来源」']))
     expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
   })
 

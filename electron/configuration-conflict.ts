@@ -1,4 +1,5 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import { uiPageNames } from './ui-page-names'
 
 /**
  * 客户自己改过的设置跟当前账号的连接冲突（#2375 C3、G1，Codex 的见下面）。客户设过的值星芒不动，所以只能不写、告诉他：
@@ -22,5 +23,5 @@ export type CodexConfigurationConflict = 'codexLegacyProfile' | 'codexModelCatal
  * 主进程拦保存时抛它，渲染层照它显示，两边一个字不差。
  */
 export function describeConfigurationConflict(tool: string): string {
-  return `${tool} 里还有您自己改过的设置，会和当前账号的连接冲突，星芒未做改动。请点「打开配置文件夹」核对后重新检测，或联系客服。`
+  return `${tool} 里还有您自己改过的设置，会和当前账号的连接冲突，星芒未做改动。${uiPageNames().ownSettingsConflict}。`
 }

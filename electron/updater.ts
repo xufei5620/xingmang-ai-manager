@@ -6,6 +6,7 @@ import { classifyNetworkFailure, isProxyConnectionFailure, isServiceUnavailableR
 import { redactSecretQueryParameters, redactSecretShapes } from './redaction-patterns'
 import type { RemoteFeatureId } from './remote-features'
 import { isOlderReleaseGuard, resolveFeaturesOffFor, resolveKnownIssuesFor, resolveMinimumVersionFor, resolveReleaseGuardFor, resolveReleasePlatforms, type KnownIssue, type ReleaseGuard, type ServiceMaintenance, type ServiceRollout, type ServiceStatus, type ServiceSwitches } from './service-status'
+import { uiPageNames } from './ui-page-names'
 import type { UpdateSignatureVerdict } from './update-package-signature'
 import type { WindowsUpdateHandoffOutcome, WindowsUpdateHandoffPackage } from './windows-update-handoff'
 import { compareVersionsBy, isUpdateBelowRequiredVersion, parseUpdateVersion } from './versions'
@@ -1033,10 +1034,10 @@ const windowsInstallLaunchFailedMessage = '新版本安装失败：安装程序�
 // 装法和核对都不放宽，只让客户手动装一次。渲染层 features/app/update-retry.ts 按这个代码把「重新安装」
 // 换成「打开下载页」，两边字面量要一致。字 2026-11-25 贴给 yoyo 确认。
 export const updateHandoffBlockedCode = 'UPDATE_HANDOFF_BLOCKED'
-export const updateHandoffBlockedMessage = '新版本已下载，但本机的安全设置不允许自动安装，重试也无法解决。请点击「打开下载页」下载新版本安装包，安装后打开即可。'
+export const updateHandoffBlockedMessage = `新版本已下载，但本机的安全设置不允许自动安装，重试也无法解决。${uiPageNames().updateByHand}。`
 const updatePackageMissingMessage = '未找到已下载的安装包，可能已被清理软件删除。请点击「重新下载」重试。'
 
-const updateSignatureRejectedMessage = '新版本已下载，但未通过本机系统校验，无法自动安装，重试也无法解决。请点击「打开下载页」下载新版本安装包，安装后打开即可。'
+const updateSignatureRejectedMessage = `新版本已下载，但未通过本机系统校验，无法自动安装，重试也无法解决。${uiPageNames().updateByHand}。`
 
 /** Squirrel.Mac 的原话是「Code signature at URL … did not pass validation: <系统给的原因>」，原因按系统语言走。 */
 export function isMacUpdateSignatureRejection(source: string): boolean {
