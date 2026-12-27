@@ -75,16 +75,18 @@ check('an open menu stays with its button when something beside the button chang
   await open('菜单_模型')
   const menu = page.getByRole('menu')
   await menu.waitFor()
-  const left = async () => (await menu.boundingBox()).x
-  const before = await left()
-  await page.locator('.composer [aria-expanded="true"]').evaluate((button) => {
+  const button = page.locator('.composer [aria-expanded="true"]')
+  const before = await button.evaluate((element) => {
+    const { left } = element.getBoundingClientRect()
     const spacer = document.createElement('span')
     spacer.style.cssText = 'flex: none; width: 30px'
-    button.after(spacer)
+    element.after(spacer)
+    return { button: left, menu: document.querySelector('[role="menu"]').getBoundingClientRect().left }
   })
+  // 比的是菜单离按钮多远，不是挪了几个像素：字体这会儿才读完的话，按钮自己还会再挪几个像素。
   await page.waitForFunction((previous) => {
-    const box = document.querySelector('[role="menu"]')?.getBoundingClientRect()
-    return box !== undefined && Math.abs(previous - box.left - 30) < 0.5
+    const [button, menu] = ['.composer [aria-expanded="true"]', '[role="menu"]'].map((selector) => document.querySelector(selector)?.getBoundingClientRect().left)
+    return previous.button - button > 20 && Math.abs((menu - button) - (previous.menu - previous.button)) < 0.5
   }, before, { timeout: 2000 })
 })
 
