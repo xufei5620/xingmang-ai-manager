@@ -157,6 +157,20 @@ describe('interrupted account records', () => {
     })
   }
 
+  it('recovers the interrupted standalone project without replacing its id', async () => {
+    const f = await fixture()
+    const file = path.join(f.account(), 'requests', 'standalone.json')
+    const stop = interrupt(file)
+    await expect(f.desk.standaloneProject(7)).rejects.toThrow()
+    stop.mockRestore()
+    expect(fs.lstatSync(file).nlink).toBe(2)
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')).projectId
+    f.relogin()
+    expect(await f.open().standaloneProject(7)).toBe(saved)
+    expect(fs.lstatSync(file).nlink).toBe(1)
+    expect(await f.open().standaloneProject(7)).toBe(saved)
+  })
+
   it.each(['request', 'ledger', 'ledger backup'])('finishes the first %s before reconciling other orders', async (kind) => {
     const f = await fixture()
     const value = f.input()

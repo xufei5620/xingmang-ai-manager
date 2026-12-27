@@ -97,7 +97,9 @@ export async function findStashedResults(
       const relativePath = stashRelativePath(key, objectId, extension)
       if (!['png', 'jpg', 'webp', 'mp4'].includes(extension)) continue
       const candidate = path.join(root.directory, relativePath)
-      resumeGenerationPublication(candidate, session.assertCurrent)
+      await resumeGenerationPublication(candidate, session.assertCurrent, {
+        kind: 'stash', inspect: content => requireEvidence(inspect(content) === extension),
+      })
       const file = await hashRecoveryFile(candidate, MAXIMUM_ASSET_BYTES)
       if (!file) continue
       // A picture needs more than its first bytes to be recognised.
@@ -129,7 +131,7 @@ export async function publishGenerationResult(
     return found && found.bytes === asset.bytes && found.sha256 === asset.sha256
   }
   if (localPathPresentSync(file)) {
-    resumeGenerationPublication(file, assertCurrent)
+    await resumeGenerationPublication(file, assertCurrent, { kind: 'asset', expected: asset })
     requireEvidence(await matches(file))
   } else {
     const stashed = path.join(root.directory, asset.relativePath)
@@ -147,7 +149,7 @@ export async function publishGenerationResult(
     relativePath, bytes: asset.bytes, sha256: asset.sha256, deleted: false, source: null,
   }
   ensureRecoveryDirectory(path.dirname(row))
-  resumeGenerationPublication(row, assertCurrent)
+  await resumeGenerationPublication(row, assertCurrent, { kind: 'row', expected: entry })
   const saved = await readRecoveryFile(row, 64 * 1024)
   assertCurrent()
   if (saved === null) {

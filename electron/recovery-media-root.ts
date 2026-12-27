@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { runCommand, trustedCommandEnvironment } from './command-runner'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { isRealmRecord, realmForExplicitSite } from './realm-account'
-import { assertRecoveryPath, ensureRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, writeRecoveryJson } from './recovery-files'
+import { assertRecoveryPath, ensureRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, resumeGenerationPublication, writeRecoveryJson } from './recovery-files'
 import { isRecoveryOwner, isRecoveryUuid, parseStrictJson, type RecoveryMediaAsset, type RecoveryOwner } from './recovery-inbox-v1'
 import { localPathPresentSync } from './safe-local-data'
 import { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable } from './windows-elevation'
@@ -433,7 +433,7 @@ export function assertNoRecoveryObject(root: RecoveryRoot, deliveryId: string): 
   if (localPathPresentSync(objectRecord(root, deliveryId))) invalid()
 }
 
-async function inspectObject(root: RecoveryRoot, deliveryId: string, asset: RecoveryMediaAsset) {
+async function inspectObject(root: RecoveryRoot, deliveryId: string, asset: RecoveryMediaAsset, resume?: () => void) {
   const registry = registries.get(root) ?? invalid()
   registry.assertCurrent()
   if (root.rootId !== asset.rootId && !registry.fallbackRootIds.includes(asset.rootId)) invalid()
@@ -444,6 +444,9 @@ async function inspectObject(root: RecoveryRoot, deliveryId: string, asset: Reco
   }
   const file = path.join(root.directory, asset.relativePath)
   const record = objectRecord(root, deliveryId)
+  if (resume && recoveryDirectoryExists(path.dirname(record))) {
+    await resumeGenerationPublication(record, resume, { kind: 'row', expected: entry })
+  }
   const bytes = await readRecoveryFile(record, jsonLimit)
   registry.assertCurrent()
   if (localPathPresentSync(path.join(path.dirname(record), '.' + path.basename(record) + '.bak'))) invalid()
@@ -453,12 +456,12 @@ async function inspectObject(root: RecoveryRoot, deliveryId: string, asset: Reco
 }
 
 export async function assertRecoveryPublishable(
-  root: RecoveryRoot, deliveryId: string, input: RecoveryMediaAsset,
+  root: RecoveryRoot, deliveryId: string, input: RecoveryMediaAsset, resume?: () => void,
 ): Promise<void> {
   const asset = validatedAsset(deliveryId, input)
   if (asset.rootId !== root.rootId) invalid()
   await assertRecoveryRoot(root)
-  await inspectObject(root, deliveryId, asset)
+  await inspectObject(root, deliveryId, asset, resume)
 }
 
 function published(file: string, root: RecoveryRoot, asset: RecoveryMediaAsset): boolean {

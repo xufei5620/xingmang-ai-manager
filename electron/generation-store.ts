@@ -138,14 +138,13 @@ export function createGenerationStore(session: RecoverySession, root: RecoveryRo
     },
     async standaloneProject() {
       const file = path.join(root.directory, 'requests', 'standalone.json')
-      const raw = await readRecoveryFile(file, generationRecordLimit)
-      assertCurrent()
-      if (raw) {
+      const saved = await read(file, (raw) => {
         const value = parseStrictJson(raw, generationRecordLimit)
         requireEvidence(isRealmRecord(value) && isRecoveryUuid(value.projectId)
           && isDeepStrictEqual(value, { version: 1, ...owner, projectId: value.projectId }))
         return value.projectId
-      }
+      })
+      if (saved) return saved.value
       const projectId = randomUUID()
       ensureRecoveryDirectory(path.dirname(file))
       await writeRecoveryJson(file, null, { version: 1, ...owner, projectId }, assertCurrent)

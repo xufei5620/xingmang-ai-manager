@@ -31,6 +31,31 @@ afterEach(() => {
 })
 
 describe('interrupted result publication', () => {
+  it.each(['stash', 'assets', 'objects'])('preserves both names when interrupted %s content does not match', async stage => {
+    const { session, root, key, stash, resume } = fixture()
+    const prior = stage === 'stash' ? null : await stash()
+    const unlink = fs.unlinkSync
+    let remnant = ''
+    const fault = vi.spyOn(fs, 'unlinkSync').mockImplementation(file => {
+      if (String(file).includes(path.sep + stage + path.sep)) {
+        remnant = String(file)
+        throw Object.assign(new Error('interrupted'), { code: 'EIO' })
+      }
+      unlink(file)
+    })
+    await expect(prior ? publishGenerationResult(session, root, key, prior) : stash()).rejects.toThrow('interrupted')
+    fault.mockRestore()
+    const dir = path.dirname(remnant)
+    const target = path.join(dir, fs.readdirSync(dir).find(name => name !== path.basename(remnant))!)
+    const altered = fs.readFileSync(target)
+    altered[0] ^= 0x51
+    fs.writeFileSync(target, altered)
+    if (prior) await expect(publishGenerationResult(session, root, key, prior)).rejects.toThrow()
+    else expect(await resume()).toEqual([])
+    expect(fs.lstatSync(target).nlink).toBe(2)
+    expect(fs.readFileSync(remnant)).toEqual(altered)
+  })
+
   it.each(['stash', 'assets', 'objects'])('retries a busy temporary name in %s without losing the image', async stage => {
     const { session, root, key, stash } = fixture()
     const unlink = fs.unlinkSync
