@@ -148,17 +148,23 @@ async function keySentences(ui: PackageUi): Promise<string[]> {
   const { relayQuotaFailureMessages } = await import('./relay-quota-failure')
   const { managedKeyReplacementUnreadableRevokeMessage } = await import('./managed-key-replacement-store')
   const { linuxFolderAccessHintLines } = await import('./cli-exit-hint')
+  const { describeToolSetupFailure } = await import('./account-tool-setup-plan')
+  const { linuxTerminalFailureMessages } = await import('./linux-terminal')
+  const { macosTerminalNotStartedMessage } = await import('./macos-platform')
+  const { macosWorkspaceAccessDeniedMessage } = await import('./workspace-access')
   return [
     quota.managedKeyQuotaExhaustedMessage, quota.managedKeyStoppedMessage, quota.sub2ApiManagedKeyStoppedMessage, quota.inheritedKeyExpiredMessage,
     relayQuotaFailureMessages.keyLimit, managedKeyReplacementUnreadableRevokeMessage, linuxFolderAccessHintLines[1],
+    describeToolSetupFailure(quota.inheritedKeyExpiredMessage).reason,
+    ...Object.values(linuxTerminalFailureMessages), macosTerminalNotStartedMessage, macosWorkspaceAccessDeniedMessage,
   ]
 }
 
-/** 只有经典界面才有的页和按钮。1.0 也有首页，但工具、余额、检查都不在那里。 */
-const classicPlaces = /首页|检查页|「检查」|工具卡片|个人中心|「运行环境」/
+/** 只有经典界面才有的页和按钮。1.0 也有首页，但工具、余额、检查都不在那里；工具那边也没有光叫“打开”的按钮。 */
+const classicPlaces = /首页|检查页|「检查」|工具卡片|个人中心|「运行环境」|「打开」/
 
 /** 不是星芒里的名字：历史账号官网和 Mac 自带的。 */
-const namesElsewhere = ['API 密钥', '编辑', '命令行开发者工具', '系统设置 → 隐私与安全性 → 文件和文件夹', '终端', '文稿', '桌面', '下载']
+const namesElsewhere = ['API 密钥', '编辑', '命令行开发者工具', '系统设置 → 隐私与安全性 → 文件和文件夹', '系统设置 › 隐私与安全性 › 文件和文件夹', '星芒AI管理工具', '终端', '文稿', '桌面', '下载']
 
 afterEach(() => setPageNamesUi('classic'))
 
@@ -176,9 +182,14 @@ describe('page names in what the main process says', () => {
   it('sends a customer of the new interface to no page only the classic one has', async () => {
     const said = [...await otherSentences('1.0'), ...await keySentences('1.0')]
     expect(said.filter((sentence) => classicPlaces.test(sentence))).toEqual([])
-    // 这一页不会拿密钥试连，话里不能让人以为会；工具那边的按钮也没有光叫“打开”的。
+    // 这一页不会拿密钥试连，话里不能让人以为会。
     expect(said.filter((sentence) => sentence.includes('自检未完成'))).toEqual([expect.stringContaining('检查网络和配置')])
-    expect(said.filter((sentence) => sentence.includes('「打开」'))).toEqual([])
+    // Codex、Claude Code 的“开始使用”是去首页对话，只有“在终端中打开”会问要不要换密钥；别的工具没有这颗按钮。
+    const [expired] = said.filter((sentence) => sentence.startsWith('原密钥已到期'))
+    expect(expired).toMatch(/点击「在终端中打开」（没有此按钮时点击「开始使用」），确认更换新密钥。$/)
+    // 先去系统设置放行，再回来打开。
+    const [denied] = said.filter((sentence) => sentence.startsWith('Mac 未允许星芒访问'))
+    expect(denied).toMatch(/请打开「系统设置 .+然后再次点击「在终端中打开」或「开始使用」。$/)
     const missing = said.flatMap((sentence) => [
       ...settingsPagesIn(sentence).filter((page) => !newSettings.includes(`label: '${page}'`)),
       ...namesIn(sentence).filter((name) => !namesElsewhere.includes(name) && !newInterface.includes(name)),
@@ -204,7 +215,10 @@ describe('page names in what the main process says', () => {
       const message = `切回官方账号未完成：${advice}已恢复到切换前的配置。`
       expect(customerSentence(message, '没有显示原话')).toBe(message)
     }
-    for (const message of [...await switchCheckSentences(), ...await keySentences('1.0')]) expect(customerSentence(message, '没有显示原话')).toBe(message)
+    for (const message of [...await switchCheckSentences(), ...await keySentences('1.0')]) {
+      expect(customerSentence(message, '没有显示原话')).toBe(message)
+      expect(customerSentence(`未能打开 Claude Code：${message}`, '没有显示原话')).toContain(message)
+    }
   })
 
   it('names no settings page that the new interface lacks, except where only the classic one can say it', () => {
@@ -232,6 +246,8 @@ describe('page names in what the main process says', () => {
       ['bootstrap/codex-remote.ts', '请先在首页完成安装', '经典界面的手机遥控，1.0 开着时不让用'],
       ['codex-desktop-service.ts', '再在首页点击「打开」', '1.0 打开桌面端时不看这一句'],
       ['codex-desktop-service.ts', '请先在首页点击「安装」完成安装', '1.0 没有重置桌面端'],
+      ['claude-desktop-config.ts', '再从此处点击「打开」即可生效', '1.0 替客户连好以后不看这一句'],
+      ['ipc/handlers/launch.ts', '可以再点一次「打开」，自己选一个文件夹', '1.0 选文件夹都带着 firstOpen，走不到这里'],
       ['codex-responses-probe.ts', '请在首页重新准备 Codex 后重试', '经典界面检查页的“Codex 干活检查”'],
       ['config-save-service.ts', '请先点击首页的「启用」', '1.0 没有这两个开关'],
       ['external-client-connection.ts', '首页', '经典界面检查页和配置窗口才说，1.0 不看下一步'],
@@ -242,6 +258,7 @@ describe('page names in what the main process says', () => {
       ['config-save-service.ts', '首页留着「立即修复」', '只进日志'],
       ['first-run/first-run-service.ts', '读取首页工具状态失败', '只进日志'],
       ['ipc-channel-policy.ts', "label: '检查页", '只进日志'],
+      ['codex-desktop-service.ts', '点「打开」以后换过账号', '只进日志'],
       ['ipc/handlers/launch.ts', '打开后在首页提醒', '只进日志'],
       ['provider-launch-service.ts', '打开后在首页提醒', '只进日志'],
       ['windows-cli-shell-access.ts', '从星芒首页「打开」不受影响', '只进日志'],
@@ -250,7 +267,7 @@ describe('page names in what the main process says', () => {
     const used = new Set<number>()
     const found = globSync('**/*.ts', { cwd: __dirname }).map((file) => file.replaceAll('\\', '/')).filter((file) => !file.includes('.test') && file !== 'ui-page-names.ts')
       .flatMap((file) => readFileSync(path.join(__dirname, file), 'utf8').split('\n')
-        .filter((line) => !/^\s*(?:\/\/|\/?\*)/.test(line) && !line.includes('.connectionStep(') && classicPlaces.test(line.replace(/\s\/\/ .*$/, '')))
+        .filter((line) => !/^\s*(?:\/\/|\/?\*)/.test(line) && !line.includes('.connectionStep(') && classicPlaces.test(line.replace(/\s\/\/ .*$|\/\*.*?\*\//g, '')))
         .filter((line) => {
           const known = elsewhere.findIndex(([where, words]) => where === file && line.includes(words))
           used.add(known)

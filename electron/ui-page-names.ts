@@ -36,8 +36,9 @@ export interface UiPageNames {
   readonly checkAgain: string
   /** 命令窗口里的工具退出以后，想接着用怎么办。 */
   readonly resume: string
-  /** 命令窗口进不去项目文件夹时，换一个文件夹、再打开一次。1.0 里 Codex、Claude Code 是前一颗按钮，别的工具是后一颗。 */
+  /** 命令窗口进不去项目文件夹时，换一个文件夹。 */
   readonly changeFolder: string
+  /** 工具没打开成，再打开一次。1.0 里 Codex、Claude Code 是前一颗按钮，别的工具是后一颗。 */
   readonly openAgain: string
   readonly joinPromo: string
   readonly viewPromo: string
@@ -48,6 +49,8 @@ export interface UiPageNames {
     readonly enable: string
     readonly enableOnWebsite: string
     readonly confirmReplacement: string
+    /** 工具里那把密钥到期了，去打开它，会问要不要换。1.0 里 Codex、Claude Code 的“开始使用”是去首页对话，不会问。 */
+    readonly replaceExpired: string
     readonly resetUnreadableLimit: string
     readonly resetBeforeRevoke: string
   }
@@ -97,6 +100,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
       enable: '请在「个人中心 › 密钥管理」中找到该密钥并点击「启用」，或将其撤销后重试',
       enableOnWebsite: '请在历史账号官网的「API 密钥」中点击「启用」（如已到期，请点击「编辑」延后过期时间），或在「个人中心 › 密钥管理」中将其撤销后重试',
       confirmReplacement: '请前往「个人中心 › 密钥」确认更换',
+      replaceExpired: '请点击「打开」，确认更换新密钥',
       resetUnreadableLimit: '请前往「个人中心 › 密钥管理」确认其额度，再点击「重新写入密钥」完成更换',
       resetBeforeRevoke: '请前往「个人中心 › 密钥管理」确认各工具的额度，点击「重新写入密钥」后再返回撤销',
     },
@@ -132,6 +136,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
       enable: '请在「设置 › API Key」中找到该密钥并点击「启用」，如仍失败，请联系客服',
       enableOnWebsite: '请在历史账号官网的「API 密钥」中点击「启用」（如已到期，请点击「编辑」延后过期时间）后重试',
       confirmReplacement: '请在「AI 智能体」中打开该工具并确认更换',
+      replaceExpired: '请在「AI 智能体」中点击该工具的「管理」，再点击「在终端中打开」（没有此按钮时点击「开始使用」），确认更换新密钥',
       resetUnreadableLimit: '请联系客服',
       resetBeforeRevoke: '请联系客服',
     },

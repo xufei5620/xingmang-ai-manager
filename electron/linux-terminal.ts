@@ -12,6 +12,7 @@ import {
   writeLauncherAtomically,
   type LauncherIdentity,
 } from './terminal-launcher-files'
+import { uiPageNames } from './ui-page-names'
 
 // Linux 上点「打开」：找一个命令窗口程序，交给它一份一次性启动脚本，脚本真的跑起来才算
 // 打开成功（Linux 版拆分 ⑤）。和 macOS 一样，工具的路径、参数、项目文件夹都只出现在脚本
@@ -440,9 +441,9 @@ export function buildLinuxTerminalScript(plan: LinuxTerminalScriptPlan): string 
  * system-service.ts 会在前面加上「未能打开 某某工具：」。
  */
 export const linuxTerminalFailureMessages = {
-  notFound: '本机未找到可打开命令窗口的程序（终端）。请在系统自带的应用商店中搜索并安装「终端」，安装完成后返回星芒，再次点击「打开」。',
-  notStarted: '命令窗口未能打开。请再次点击「打开」；如仍失败，请点击「联系客服」并将此提示发送给客服。',
-  notShown: '命令窗口始终未出现。请再次点击「打开」；如仍失败，请点击「联系客服」并将此提示发送给客服。',
+  notFound: `本机未找到可打开命令窗口的程序（终端）。请在系统自带的应用商店中搜索并安装「终端」，安装完成后返回星芒，再次${uiPageNames().openAgain}。`,
+  notStarted: `命令窗口未能打开。请再次${uiPageNames().openAgain}；如仍失败，请点击「联系客服」并将此提示发送给客服。`,
+  notShown: `命令窗口始终未出现。请再次${uiPageNames().openAgain}；如仍失败，请点击「联系客服」并将此提示发送给客服。`,
   noLauncherDirectory: '本机的临时文件夹无法使用，命令窗口未能打开。请重启电脑后重试；如仍失败，请点击「联系客服」。',
 } as const
 
