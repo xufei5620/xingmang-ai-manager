@@ -74,6 +74,11 @@ pub fn role_of(facts: &Facts) -> Role {
     }
 }
 
+/// 输入框和正文是装字的，说不出自己的内容，就不知道里面写着什么。密码框不算，那是有意不读。
+pub fn is_unreadable(control_type: i32, role: Role, value: Option<&str>) -> bool {
+    matches!(control_type, 50_004 | 50_030) && role != Role::Password && value.is_none()
+}
+
 /// 系统的标题栏。
 const TITLE_BAR: i32 = 50_037;
 
@@ -115,6 +120,19 @@ mod tests {
         assert_eq!(role_of(&Facts { control_type: 50_000, grid_item: true, ..Facts::default() }), Role::Button);
         assert_eq!(role_of(&facts(50_025, None, false)), Role::Custom);
         assert_eq!(role_of(&facts(1, None, false)), Role::Custom);
+    }
+
+    #[test]
+    fn tells_when_a_box_does_not_say_what_is_written_in_it() {
+        for (control_type, role) in [(50_004, Role::Edit), (50_004, Role::Container), (50_030, Role::Document), (50_030, Role::Container), (50_030, Role::Edit)] {
+            assert!(is_unreadable(control_type, role, None), "{control_type} {role:?}");
+            assert!(!is_unreadable(control_type, role, Some("")), "{control_type} {role:?}");
+        }
+        // A password is left unread on purpose, and the others have a name for what they say.
+        assert!(!is_unreadable(50_004, Role::Password, None));
+        for (control_type, role) in [(50_000, Role::Button), (50_020, Role::Text), (50_033, Role::Container), (50_007, Role::ListItem)] {
+            assert!(!is_unreadable(control_type, role, None), "{control_type}");
+        }
     }
 
     #[test]

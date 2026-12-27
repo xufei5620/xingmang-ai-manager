@@ -11,6 +11,8 @@ pub struct Element<Node> {
     pub name: String,
     /// 密码框一律不读，给 `None`。
     pub value: Option<String>,
+    /// 装字的框，里面写着什么却问不出来，见 `roles::is_unreadable`。
+    pub unreadable: bool,
     pub enabled: bool,
     pub focused: bool,
     /// 看不见的给 `None`。

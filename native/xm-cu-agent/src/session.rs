@@ -360,6 +360,40 @@ fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool
     if row && unclear { Err(Failure::TargetCovered) } else { Ok(()) }
 }
 
+/// 弹窗里这些上面写着的，算弹窗的话。按钮、菜单、标签页、表头上的是它自己的名字，不是弹窗在问什么。
+fn has_words(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Text
+            | Role::Container
+            | Role::Custom
+            | Role::Edit
+            | Role::Document
+            | Role::ListItem
+            | Role::DataItem
+            | Role::TreeItem
+            | Role::Cell
+            | Role::Link
+            | Role::Image
+            | Role::CheckBox
+            | Role::RadioButton
+    )
+}
+
+/// 看得见、又不是标题和按钮上的字，才算真的读到了弹窗的话。
+///
+/// 图和框框的名字客户看不见，“Panel1”说明不了读到了什么；链接、勾选框、能改的输入框旁边多半还有别的话，只读到它们也不算。
+fn says_something<Node>(element: &Element<Node>, title: &str) -> bool {
+    let shown = match element.role {
+        Role::Text | Role::ListItem | Role::DataItem | Role::TreeItem | Role::Cell => [Some(&element.name), element.value.as_ref()],
+        Role::Container | Role::Custom => [None, element.value.as_ref()],
+        _ => [None, None],
+    };
+    let title = rules::compact(title);
+    let is_said = |words: &String| !rules::compact(words).is_empty() && rules::compact(words) != title && !rules::is_button_word(words);
+    element.bounds.is_some() && shown.into_iter().flatten().any(is_said)
+}
+
 fn is_row(role: Role) -> bool {
     matches!(role, Role::ListItem | Role::DataItem | Role::TreeItem | Role::Cell)
 }
@@ -840,12 +874,15 @@ impl<D: Desktop> Operator<D> {
         }
     }
 
-    /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。控件太多、有一块不回话、字太多发不完的，另说一声没读全。
+    /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。话不一定写在一段字里：输入框、正文、列表、格子、链接、勾选框上的都读。
+    ///
+    /// 控件太多、有一块不回话、字太多发不完的，另说一声没读全。除了标题，一句弹窗自己的话都没读到的也一样：多半是画上去的，读不出来。
     fn read_dialog(&mut self, seen: &Observation) -> Option<(String, bool)> {
         let window = dialog_window(seen)?;
         let mut parts = vec![window.title.clone()];
         let mut waiting: Vec<Element<D::Node>> = self.desktop.root(&window.window_id).into_iter().collect();
         let mut unread = waiting.is_empty();
+        let mut said = false;
         let mut visited = 0;
         while let Some(element) = waiting.pop() {
             visited += 1;
@@ -853,9 +890,14 @@ impl<D: Desktop> Operator<D> {
                 unread = true;
                 break;
             }
-            if visited > 1 && matches!(element.role, Role::Text | Role::Container | Role::Custom) {
-                parts.push(element.name.clone());
-                parts.extend(element.value.clone());
+            if visited > 1 && has_words(element.role) {
+                unread |= element.unreadable;
+                said |= says_something(&element, &window.title);
+                for part in std::iter::once(&element.name).chain(&element.value) {
+                    if !parts.contains(part) {
+                        parts.push(part.clone());
+                    }
+                }
             }
             // 按钮上的字是它自己的名字，不是弹窗在问什么。
             if check_inside(element.role).is_ok() {
@@ -867,7 +909,7 @@ impl<D: Desktop> Operator<D> {
         }
         parts.retain(|part| !part.trim().is_empty());
         let text = parts.join(" ");
-        Some((clip(&text, protocol::DIALOG_LENGTH), unread || text.encode_utf16().count() > protocol::DIALOG_LENGTH))
+        Some((clip(&text, protocol::DIALOG_LENGTH), unread || !said || text.encode_utf16().count() > protocol::DIALOG_LENGTH))
     }
 
     /// 一层层往外，外面是这个弹窗的才算在里面。不能看位置：弹窗后面、主窗口上的按钮也在那一块。
