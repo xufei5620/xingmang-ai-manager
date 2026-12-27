@@ -329,10 +329,34 @@ describe('mail as the app connects it', () => {
     await waitForDisk()
     expect(fixture.traces(), 'daily time').toEqual([])
     expect(fixture.runtimeLog.log.mock.calls.filter(([level]) => level === 'error')).toEqual([])
+    fixture.host.dispose()
+  })
 
-    // 打开来看一眼也还没花什么：先选邮箱，连上了才去问有哪些型号。
-    expect(await fixture.call('getState')).toMatchObject({ ok: true, data: { mailboxes: [], enabled: false } })
-    expect(fixture.traces(), 'opened once').toEqual([])
+  it('still does nothing when that customer has a look at the page from the sidebar and connects no mailbox', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 27, 7, 0) })
+    const fixture = createRegistered(alice)
+    /** 点进去就问一次现状，别的什么都不做。先选邮箱，连上了才去问有哪些型号。 */
+    async function look(when: string): Promise<void> {
+      expect(await fixture.call('getState'), when).toMatchObject({ ok: true, data: { mailboxes: [], enabled: false, aiOptions: [] } })
+      await waitForDisk()
+      expect(fixture.traces(), when).toEqual([])
+    }
+    await waitForDisk()
+    await look('first look')
+    await look('second look')
+
+    // 看过以后放着，到了每天整理的时间、睡醒、网络恢复，也一样。
+    await vi.advanceTimersByTimeAsync(2 * 86_400_000)
+    fixture.host.onResumed()
+    fixture.host.onOnline()
+    await waitForDisk()
+    expect(fixture.traces(), 'daily time').toEqual([])
+    await look('another day')
+
+    fixture.beginSwitch()
+    fixture.finishSwitch(bob)
+    await waitForDisk()
+    await look('another account')
     fixture.host.dispose()
   })
 

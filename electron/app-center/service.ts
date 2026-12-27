@@ -51,7 +51,7 @@ export interface AppCenterController {
 }
 
 /** 跟左侧栏的默认一致（xingmang/panels/app/navigation.ts 的 defaultPinnedAppIds）。 */
-export const defaultMyAppIds: readonly AppCenterAppId[] = ['workbench', 'canvas', 'companion', 'compare']
+export const defaultMyAppIds: readonly AppCenterAppId[] = ['workbench', 'canvas', 'companion', 'compare', 'mail']
 
 /** 各应用靠哪个领域撑着。对话和安装配置一直都在。 */
 export const appDomainIds: Readonly<Record<AppCenterAppId, string | null>> = {
