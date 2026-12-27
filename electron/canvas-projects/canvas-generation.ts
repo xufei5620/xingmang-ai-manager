@@ -1,9 +1,11 @@
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { describeAiAssetDownloadFailure } from '../ai-asset-store'
 import {
-  GenerationNotSubmitted, generationLostMessage, generationUnresolvedMessage, type GenerationDesk, type GenerationSendContext,
+  GenerationNotSubmitted, GenerationTaskFailed, generationLostMessage, generationUnresolvedMessage, type GenerationDesk, type GenerationSendContext,
 } from '../generation-desk'
 import type { GenerationRequest } from '../generation-records'
+import type { GenerationContent } from '../generation-results'
 import type { RecoveryRoot } from '../recovery-media-root'
 import { matchRelayQuotaFailureMessage } from '../relay-quota-failure'
 import type { CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
@@ -50,6 +52,8 @@ export interface CanvasGenerationOptions {
   /** 同一个人续期以后，原来那份不能再用了，换成现在这一份；换了人回 null。 */
   readonly renew?: (account: CanvasAccount) => CanvasAccount | null
   now?(): number
+  /** 素材文件夹用不了时，隔多久再看一眼。 */
+  readonly folderRetryMs?: number
   /** 存不上这种不影响结果的小事，记一行日志。 */
   log?(event: string, error: unknown): void
 }
@@ -81,6 +85,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   const reserved = new Set<string>()
   let running = 0
   const fetching = new Map<string, Fetching>()
+  /** 交出去了、服务端还没回话的视频单子。任务号没记下之前先别换账号、别退出，不然钱花了，片子取不回来。 */
+  const ordering = new Set<Promise<void>>()
   /** 换账号、退出叫停以后，到 `resumeVideos` 之前，谁来叫都不开始取。 */
   let videosPaused = false
   /** 结果拿到了，正在往素材清单里记的。 */
@@ -217,39 +223,81 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }
   }
 
+  /** 文件夹好好的就回 false。硬盘没接上、正在搬的，隔一会儿看一眼，等到能用（或者叫停、换了人）才回 true。 */
+  async function waitedForFolder(account: CanvasAccount, signal: AbortSignal): Promise<boolean> {
+    for (let waited = false; ; waited = true) {
+      if (signal.aborted || !account.isCurrent()) return true
+      try {
+        await account.folder.read(async () => undefined)
+        return waited
+      } catch { /* 还用不了，等一会儿再看。 */ }
+      await delay(options.folderRetryMs ?? 15_000, undefined, { signal }).catch(() => undefined)
+    }
+  }
+
+  /** 等的时候原来的盘没了、换成了新的空文件夹：这一轮也记到新的里面，不然片子存好了，页面上却没有它。 */
+  async function keepTurn(account: CanvasAccount, turn: StoredTurn): Promise<void> {
+    const listed = (turns: readonly StoredTurn[]): boolean => turns.some(({ turnId }) => turnId === turn.turnId)
+    if (listed(await account.folder.read((root) => readTurns(root, turn.place, turn.projectId)))) return
+    await changeTurns(account, turn.place, turn.projectId, (turns) => listed(turns) ? turns : appendTurn(turns, turn))
+  }
+
   /** 一直取到有个说法：取到了、服务端说没做成、这次没取到。换了人、叫停了就悄悄停下，任务号都在扣费记录里，下次接着取。 */
-  async function takeVideo(started: CanvasAccount, turn: StoredTurn, outputId: string, entry: Fetching): Promise<void> {
+  async function takeVideo(started: CanvasAccount, turn: StoredTurn, outputId: string, entry: Fetching, first: GenerationRequest | undefined): Promise<void> {
     const { signal } = entry.controller
     const { group } = turn.video!
     let account = started
+    let order = first
     let message: string | null = null
     for (;;) {
-      const { collectVideo, folder, userId } = account
+      const { collectVideo, desk, folder, userId } = account
+      /** 这一次收尾了就放手：已经做好、却没有地方存的那一段，不能一直挂着等人来取。 */
+      const attempt = new AbortController()
       entry.again = false
       let asked = false
       try {
         signal.throwIfAborted()
         if (!collectVideo) return
-        await account.desk.recover(userId, { projectId: turn.deskProjectId, requestId: outputId }, {
-          task(taskId, expired) {
-            asked = true
-            return collectVideo({ userId, group, taskId }, AbortSignal.any([signal, expired]), folder.assertCurrent)
-          },
+        const facts = await known(account, turn.deskProjectId).catch((error: unknown) => {
+          // 硬盘这时没接上：问服务端用不着它，任务号手上有就先问着。
+          if (!order) throw error
+          return null
         })
+        order = facts?.requests.get(outputId) ?? order
+        let film: Promise<GenerationContent[]> | null = null
+        if (order?.recovery === 'task' && order.taskId) {
+          asked = true
+          film = collectVideo({ userId, group, taskId: order.taskId }, AbortSignal.any([signal, attempt.signal]), folder.assertCurrent)
+          // 服务端说没做成的也要往下记账。
+          await film.catch((error: unknown) => { if (!(error instanceof GenerationTaskFailed)) throw error })
+        }
+        // 等它做完的那几分钟不占着素材文件夹，要换、要搬都行；做好了才认现在用的是哪一个，存进那里。
+        await waitedForFolder(account, signal)
+        await keepTurn(account, turn)
+        const { phase } = await desk.recover(userId, { projectId: turn.deskProjectId, requestId: outputId }, film ? {
+          task(_taskId, expired) {
+            expired.addEventListener('abort', () => attempt.abort(expired.reason), { once: true })
+            return film
+          },
+        } : {}, order)
+        // 存到一半硬盘断开的，接上再取一次。文件夹好好的还没存下（空间满了），等客户来点。
+        if (phase === 'save_failed_after_charge' && await waitedForFolder(account, signal)) continue
         break
       } catch (error) {
         if (signal.aborted) return
         if (!account.isCurrent()) {
-          // 同一个人重新登录过：换成现在这一份接着等。
+          // 同一个人重新登录过：换成现在这一份接着等。换来的照样用不了（程序自己的资料夹没了），就不再试：接着换会一直空转。
           const renewed = options.renew?.(account)
-          if (!renewed) return
+          if (!renewed?.isCurrent()) return
           account = renewed
           continue
         }
-        if (entry.again) continue
+        if (await waitedForFolder(account, signal) || entry.again) continue
         options.log?.('canvas.video.not-fetched', error)
         message = error instanceof CanvasFailure ? error.message : asked ? outputMessages.videoNotReady : outputMessages.nothingFound
         break
+      } finally {
+        attempt.abort()
       }
     }
     // 存好了才被叫停的也一样：结果已经在盘上，下次登录补记进素材清单。
@@ -264,7 +312,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   /** 等它做完、取回来。同一段叫几次都是同一份。 */
-  function fetchVideo(account: CanvasAccount, turn: StoredTurn, { outputId, operationId }: StoredOutput): void {
+  function fetchVideo(account: CanvasAccount, turn: StoredTurn, { outputId, operationId }: StoredOutput, order?: GenerationRequest): void {
     if (videosPaused || !turn.video || !account.collectVideo) return
     const earlier = fetching.get(outputId)
     if (earlier && !earlier.controller.signal.aborted) {
@@ -278,7 +326,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       try {
         // 刚叫停的那一份先松手：generation-desk 里同一段只认一份在取的。
         await earlier?.done
-        await takeVideo(account, turn, outputId, entry)
+        await takeVideo(account, turn, outputId, entry, order)
       } catch (error) {
         options.log?.('canvas.video.fetch-failed', error)
       } finally {
@@ -310,6 +358,13 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     })
   }
 
+  function whileOrdering<T>(turn: StoredTurn, order: Promise<T>): Promise<T> {
+    if (!turn.video) return order
+    const answered = order.then(() => undefined, () => undefined).finally(() => ordering.delete(answered))
+    ordering.add(answered)
+    return order
+  }
+
   async function run(account: CanvasAccount, turn: StoredTurn, output: NewOutput, startNew: boolean): Promise<void> {
     const entry = live.get(output.outputId)!
     let ended: { readonly ending: OutputEnding; readonly message: string } | null = null
@@ -323,15 +378,15 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       entry.state = 'running'
       void announce(account, turn)
       try {
-        const { request } = await account.desk.generate(account.userId, {
+        const { request } = await whileOrdering(turn, account.desk.generate(account.userId, {
           projectId: turn.deskProjectId, requestId: output.outputId, operationId: output.operationId, trigger: 'manual', unitCount: 1, startNew,
         }, async (context) => {
           const { reply, failure } = await output.send(context)
           if (failure) ended = { ending: failure.kind === 'other' ? 'failed' : failure.kind, message: customerReason(failure.message) }
           return reply
-        }, { signal: entry.controller.signal })
+        }, { signal: entry.controller.signal }))
         // 视频服务端收下就算这一步做完了，接着等它做好。先接上再告诉界面，免得中间闪一下「待核对」。
-        if (request.recovery === 'task') fetchVideo(account, turn, turn.outputs.find(({ outputId }) => outputId === output.outputId)!)
+        if (request.recovery === 'task') fetchVideo(account, turn, turn.outputs.find(({ outputId }) => outputId === output.outputId)!, request)
       } catch (error) {
         const message = error instanceof Error ? error.message : ''
         if (error instanceof GenerationNotSubmitted) {
@@ -373,7 +428,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     const operations = new Set(outputs.map(({ operationId }) => operationId))
     const { requests, uncertain } = await known(account, deskProjectId)
     return uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
-      && ['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase))
+      && (['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase)
+        // 服务端收下以后又说没做成的，扣没扣费没有查实，再做一次也先问。
+        || (request.phase === 'failed_unverified' && request.taskId !== null)))
   }
 
   /**
@@ -527,11 +584,16 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
           if (request.phase === 'saved') changed = true
           else if (request.recovery === 'task' || request.recovery === 'disk') {
             changed = !fetching.has(output.outputId) || changed
-            fetchVideo(account, turn, output)
+            fetchVideo(account, turn, output, request)
           }
         }
         if (changed) await announce(account, turn)
       }
+    },
+
+    /** 交出去的视频单子都有回话了：任务号记下了，或者没有准信。 */
+    async ordersAnswered(): Promise<void> {
+      await Promise.all(ordering)
     },
 
     /** 正在等着取回来的视频。停下、关掉都不丢，下次接着取。 */

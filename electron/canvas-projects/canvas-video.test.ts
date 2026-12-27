@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as recoveryFiles from '../recovery-files'
 import type { CanvasDomainEvent, CanvasGenerateVideoInput, CanvasOutput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
 import { plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { canvasServiceFixture, dataOf, hold, relayAnswer } from './canvas-service.test-support'
@@ -60,6 +61,18 @@ async function listed({ service }: Opened): Promise<readonly CanvasOutput[]> {
   return dataOf(await service.listTurns({ place: 'video' })).flatMap(({ outputs }) => outputs)
 }
 
+/** Every record or work under a folder, without the previous versions kept beside them. */
+function found(directory: string, part = ''): string[] {
+  if (!fs.existsSync(directory)) return []
+  return fs.readdirSync(directory, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && entry.parentPath.includes(part)).map(({ name }) => name)
+}
+
+/** Windows refuses while a record in there is still open for a moment. */
+function replug(from: string, to: string): Promise<void> {
+  return vi.waitFor(() => fs.promises.rename(from, to), { timeout: 10_000 })
+}
+
 function statuses(events: readonly CanvasDomainEvent[]): string[] {
   return events.flatMap((event) => event.type === 'turn-changed' ? [event.turn.outputs[0].status] : [])
 }
@@ -108,6 +121,20 @@ describe('canvas video', () => {
     const [stored] = fs.readdirSync(file, { recursive: true, encoding: 'utf8' }).filter((name) => name.endsWith('.mp4'))
     expect(fs.readFileSync(path.join(file, stored))).toEqual(film)
     expect(f.limiter.acquire).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a length', { seconds: 7 }, '时长'],
+    ['a shape', { ratio: '4:3' }, '比例'],
+    ['a sharpness', { resolution: '4k' }, '清晰度'],
+  ])('refuses %s that the model does not take, before anything is sent or written down', async (_label, extra, word) => {
+    const f = await videoFixture()
+    const opened = f.open()
+    const input = { ...f.input(), ...extra } as CanvasGenerateVideoInput
+    expect(await opened.service.generateVideo(input)).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE', customerMessage: expect.stringContaining(word) } })
+    expect(f.relay).not.toHaveBeenCalled()
+    expect(await listed(opened)).toEqual([])
+    expect(fs.existsSync(path.join(f.userData, 'budget'))).toBe(false)
   })
 
   it('uses the cheapest group and one or two pictures as the first and the last frame', async () => {
@@ -196,10 +223,31 @@ describe('canvas video', () => {
     await again.host.resumeVideos()
     await f.idle(again.host)
     expect(f.asked).toEqual({ polls: 1, downloads: 0 })
-    // It is over, so making it once more needs no extra question.
+    // It is over, but nobody has proven that it cost nothing: making it once more is asked about first.
     f.answers.poll = completed
-    dataOf(await again.service.generateVideo(f.input({ retryOutputId: output.outputId })))
+    const retry = f.input({ retryOutputId: output.outputId })
+    expect(await again.service.generateVideo(retry)).toMatchObject({
+      ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: expect.stringContaining('可能已经扣费') },
+    })
+    expect(f.sent).toHaveLength(1)
+    dataOf(await again.service.generateVideo({ ...retry, startNew: true }))
     await f.idle(again.host)
+    expect(f.sent).toHaveLength(2)
+  })
+
+  it('asks nothing about a failed clip once its refund is proven', async () => {
+    const f = await videoFixture()
+    f.answers.poll = () => relayAnswer({ id: task, status: 'failed' })
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    const [{ outputId }] = await listed(opened)
+    const projectId = await opened.desk.standaloneProject(7)
+    await opened.desk.settle(7, { projectId, requestId: outputId }, { checkedAt: '2026-12-26T00:10:00.000Z', debitQuota: 50, refundQuota: 50 }, { source: 'wallet', micros: 0, ended: true })
+    expect(await listed(opened)).toMatchObject([{ status: 'failed', charge: 'not-charged' }])
+    f.answers.poll = completed
+    dataOf(await opened.service.generateVideo(f.input({ retryOutputId: outputId })))
+    await f.idle(opened.host)
     expect(f.sent).toHaveLength(2)
   })
 
@@ -291,6 +339,148 @@ describe('canvas video', () => {
     expect(f.sent).toHaveLength(1)
   })
 
+  it('lets go of a finished clip that could not be written, so that it can be fetched again', async () => {
+    const f = await videoFixture()
+    const collect = vi.spyOn(f.videoSender, 'collect')
+    const write = vi.spyOn(recoveryFiles, 'streamRecoveryVideoPart').mockRejectedValueOnce(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    const opened = f.open()
+    const turn = dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    const [output] = await listed(opened)
+    expect(output).toMatchObject({ status: 'unsaved' })
+    expect(write).toHaveBeenCalledOnce()
+    // Nobody came to take it: that attempt is over at once, not when half an hour has passed.
+    expect(collect.mock.calls.map(([, signal]) => signal.aborted)).toEqual([true])
+    expect(f.asked).toEqual({ polls: 1, downloads: 0 })
+    dataOf(await opened.service.checkOutput({ turnId: turn.turnId, outputId: output.outputId }))
+    await f.idle(opened.host)
+    expect(await listed(opened)).toMatchObject([{ status: 'done' }])
+    expect(f.asked).toEqual({ polls: 2, downloads: 1 })
+    expect(f.sent).toHaveLength(1)
+  })
+
+  it('has the number of an order that is on its way written down before the account changes', async () => {
+    const f = await videoFixture()
+    const answer = hold<Response>()
+    f.answers.submit = () => answer.promise
+    f.answers.poll = working
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.seen(() => expect(f.sent).toHaveLength(1))
+    opened.host.stop()
+    let answered = false
+    const waiting = opened.host.ordersAnswered().then(() => { answered = true })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(answered).toBe(false)
+    answer.release(relayAnswer({ id: task, status: 'queued' }))
+    await waiting
+    f.login.switching = true
+    opened.host.forget()
+    await f.switchAccount(8)
+    f.login.switching = false
+    await opened.host.transitionSettled()
+    await opened.host.resumeVideos()
+    expect(await listed(opened)).toEqual([])
+    f.answers.poll = completed
+    // Even after a restart, when nothing is left in memory.
+    await f.switchAccount(7)
+    const after = f.open()
+    await after.host.resumeVideos()
+    await f.idle(after.host)
+    expect(await listed(after)).toMatchObject([{ status: 'done' }])
+    expect(f.sent).toHaveLength(1)
+  })
+
+  it('still finds the clip when the answer came only after someone else had signed in', async () => {
+    const f = await videoFixture()
+    const answer = hold<Response>()
+    f.answers.submit = () => answer.promise
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.seen(() => expect(f.sent).toHaveLength(1))
+    f.login.switching = true
+    opened.host.stop()
+    opened.host.forget()
+    await f.switchAccount(8)
+    f.login.switching = false
+    await opened.host.transitionSettled()
+    expect(await listed(opened)).toEqual([])
+    answer.release(relayAnswer({ id: task, status: 'queued' }))
+    await opened.host.ordersAnswered()
+    expect(f.asked).toEqual({ polls: 0, downloads: 0 })
+    // Quitting now would lose it, and says so.
+    expect(opened.desk.countUnsavedResults()).toBe(1)
+    await f.switchAccount(7)
+    await opened.host.resumeVideos()
+    await f.idle(opened.host)
+    expect(await listed(opened)).toMatchObject([{ status: 'done' }])
+    expect(opened.desk.countUnsavedResults()).toBe(0)
+    expect(f.sent).toHaveLength(1)
+  })
+
+  describe('when the media folder changes while a clip is being made', () => {
+    async function ordered() {
+      const f = await videoFixture()
+      f.answers.poll = working
+      const opened = f.open()
+      dataOf(await opened.service.generateVideo(f.input()))
+      await f.seen(() => expect(f.asked.polls).toBeGreaterThan(1))
+      const other = path.join(f.base, '另一块盘', '素材')
+      const clips = (root: string): number => found(path.join(f.account(root), 'assets')).filter((name) => name.endsWith('.mp4')).length
+      /** One charge, one clip in the folder in use, one line on the page. */
+      async function once(root: string): Promise<void> {
+        await f.idle(opened.host)
+        expect(await listed(opened)).toMatchObject([{ status: 'done' }])
+        expect(dataOf(await opened.service.listAssets({ limit: 9 })).assets).toHaveLength(1)
+        expect(clips(root)).toBe(1)
+        expect(found(path.join(f.account(root), 'requests', 'v1'))).toHaveLength(1)
+        expect(found(path.join(f.userData, 'budget', 'v1'), 'entries')).toHaveLength(1)
+        expect(f.sent).toHaveLength(1)
+        expect(f.asked.downloads).toBe(1)
+      }
+      return { f, opened, other, clips, once }
+    }
+
+    it('stores it in the new one after a move', async () => {
+      const { f, other, clips, once } = await ordered()
+      await f.inbox.mediaRoots.move(7, other)
+      f.answers.poll = completed
+      await once(other)
+      expect(clips(f.mediaRoot)).toBe(0)
+    })
+
+    it('stores it in the first one after a move there and back', async () => {
+      const { f, other, clips, once } = await ordered()
+      await f.inbox.mediaRoots.move(7, other)
+      await f.inbox.mediaRoots.move(7, f.mediaRoot)
+      f.answers.poll = completed
+      await once(f.mediaRoot)
+      expect(clips(other)).toBe(0)
+    })
+
+    it('waits for a disk that is gone, then stores it in the folder that took its place, and in one place only when the old disk returns', async () => {
+      const { f, opened, other, clips, once } = await ordered()
+      const unplugged = path.join(f.base, '拔下来的盘')
+      await replug(f.mediaRoot, unplugged)
+      f.answers.poll = completed
+      const { polls } = f.asked
+      await f.seen(() => expect(f.asked.polls).toBeGreaterThan(polls))
+      // Finished, and nowhere to put it: not given up, and nothing is downloaded yet.
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(opened.host.activeWork().videos).toBe(1)
+      expect(f.asked.downloads).toBe(0)
+      await f.inbox.mediaRoots.replaceLost(7, other)
+      await once(other)
+
+      await replug(unplugged, f.mediaRoot)
+      await f.switchAccount()
+      expect(clips(f.mediaRoot)).toBe(0)
+      await f.inbox.mediaRoots.move(7, f.mediaRoot)
+      await opened.host.resumeVideos()
+      await once(f.mediaRoot)
+    })
+  })
+
   it('keeps a clip with the person who paid for it', async () => {
     const f = await videoFixture()
     f.answers.poll = working
@@ -326,6 +516,18 @@ describe('canvas video', () => {
     f.answers.poll = completed
     await f.idle(opened.host)
     expect(await listed(opened)).toMatchObject([{ status: 'done' }])
+    expect(f.sent).toHaveLength(1)
+  })
+
+  it('stops instead of trying for ever when the folder of the program itself is gone', async () => {
+    const f = await videoFixture()
+    f.answers.poll = working
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.seen(() => expect(f.asked.polls).toBeGreaterThan(1))
+    await replug(f.userData, `${f.userData}-gone`)
+    await f.idle(opened.host)
+    expect(f.asked.downloads).toBe(0)
     expect(f.sent).toHaveLength(1)
   })
 

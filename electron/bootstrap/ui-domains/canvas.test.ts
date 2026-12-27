@@ -102,6 +102,30 @@ describe('canvas runtime', () => {
     expect(collect).toHaveBeenLastCalledWith({ userId: 7, group: '视频', taskId: 'task-1' }, expect.any(AbortSignal), expect.any(Function))
   })
 
+  it.each(['quiesce', 'prepareToQuit'] as const)('%s waits until a paid order has its number', async (leave) => {
+    let answer!: () => void
+    const answered = new Promise<void>((resolve) => { answer = resolve })
+    const send = vi.fn<CanvasVideoSender['send']>(async (_request, context) => {
+      await answered
+      await context.note({ taskId: 'task-1' })
+      return { reply: { kind: 'task' } }
+    })
+    const collect = vi.fn<CanvasVideoSender['collect']>()
+    const { runtime, stored } = await fixture({ send, collect })
+    dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { timeout: 25_000 })
+    let left = false
+    const leaving = Promise.resolve(runtime[leave]?.()).then(() => { left = true })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(left).toBe(false)
+    answer()
+    await leaving
+    const desk = stored.openDesk()
+    expect((await desk.list(7, await desk.standaloneProject(7))).requests).toMatchObject([{ recovery: 'task', taskId: 'task-1' }])
+    expect(collect).not.toHaveBeenCalled()
+    runtime.dispose?.()
+  })
+
   it('offers the bundled template and opens it as a new board', async () => {
     const { runtime } = await fixture()
     const [template] = dataOf(await runtime.service.listTemplates())
