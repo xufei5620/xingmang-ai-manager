@@ -320,6 +320,40 @@ describe('agents service', () => {
     expect(fixture.confirmReplacement).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['missing-key', 'launch-failed', 'declined', 'no-folder', 'desktop'])(
+    'offers to replace the expired key again after an unsuccessful direct open (%s)',
+    async problem => {
+      const toolId = problem === 'desktop' ? 'codex-desktop' : 'claude'
+      const provider = problem === 'desktop' ? 'codex' : 'claude'
+      let first = true
+      const launch = vi.fn(() => {
+        if (first && (problem === 'launch-failed' || problem === 'desktop')) throw new Error('未能打开工具。')
+        return { declined: first && problem === 'declined' }
+      })
+      const fixture = createFixture({
+        'workspace:choose': () => first && problem === 'no-folder' ? null : '/work/project',
+        'cli:launch': launch,
+        'desktop:launch-codex': launch,
+      })
+      await fixture.ready()
+      if (problem === 'missing-key') fixture.config.providers.claude.hasApiKey = false
+      fixture.whenReady.mockResolvedValue({ status: 'needs-attention', reason: '原密钥已到期。', action: 'confirm-key' })
+      fixture.confirmExpiredKey.mockResolvedValueOnce('keep').mockResolvedValueOnce('replace')
+      fixture.confirmReplacement.mockImplementationOnce(async () => { fixture.whenReady.mockResolvedValueOnce({ status: 'ready' }) })
+      await fixture.service.launch({ toolId })
+      // launch accepts immediately. Drain the mocked picker and launch before the next click.
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(fixture.confirmExpiredKey).toHaveBeenCalledTimes(1)
+      expect(fixture.confirmReplacement).not.toHaveBeenCalled()
+      first = false
+      await fixture.service.launch({ toolId })
+      await vi.waitFor(() => expect(fixture.notices()).toHaveLength(problem === 'declined' || problem === 'no-folder' ? 1 : 2))
+      expect(fixture.confirmExpiredKey).toHaveBeenCalledTimes(2)
+      expect(fixture.confirmReplacement).toHaveBeenCalledWith(provider)
+      expect(fixture.notices().at(-1)).toContain('已打开')
+    },
+  )
+
   it('leaves an expired key alone when the account changed while the customer was being asked', async () => {
     const fixture = createFixture()
     await fixture.ready()

@@ -596,10 +596,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     await refresh(['config'])
   }
 
-  /** 能打开回 true，客户选了不打开回 false，打不开抛出原因。 */
-  async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<boolean> {
+  /** 只给这一次的决定。等工具打开成功，才记住沿用过期密钥。 */
+  async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<'ready' | 'keep' | 'cancel'> {
     const setup = deps.system.toolSetup
-    if (!setup) return true
+    if (!setup) return 'ready'
     let readiness = await setup.whenReady(provider)
     assertSameAccount()
     // 上一次没写成，或者登录以后客户自己才装上：先补一次，别把旧的结果交给客户。
@@ -609,12 +609,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       assertSameAccount()
       await refresh(['config'])
     }
-    if (readiness.status === 'needs-attention' && readiness.action === 'confirm-key' && !keptExpiredKeys.has(provider)) {
-      const choice = await deps.confirmExpiredKey(toolName)
+    assertSameAccount()
+    // 上次已经打开过也只沿用到本次结束。失败或取消后，下次再给客户更换的机会。
+    const kept = keptExpiredKeys.delete(provider)
+    if (readiness.status === 'needs-attention' && readiness.action === 'confirm-key') {
+      const choice = kept ? 'keep' : await deps.confirmExpiredKey(toolName)
       assertSameAccount()
-      if (choice === 'cancel') return false
-      if (choice === 'keep') keptExpiredKeys.add(provider)
-      else {
+      if (choice === 'cancel') return 'cancel'
+      if (choice === 'replace') {
         await setup.confirmReplacement(provider)
         readiness = await setup.whenReady(provider)
         // 客户点了更换却没换成，不能当没事一样用旧的打开。
@@ -623,10 +625,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       assertSameAccount()
     }
-    if (readiness.status === 'ready') return true
+    if (readiness.status === 'ready') return 'ready'
     // 客户自己接的、用官方登录的照样能打开，只拦真的什么账号都没有的。
     const config = facts.config?.providers[provider]
-    if (config?.hasApiKey || config?.officialLoginPresent) return true
+    if (config?.hasApiKey || config?.officialLoginPresent) return readiness.action === 'confirm-key' ? 'keep' : 'ready'
     throw new Error(customerSentence(readiness.reason, '账号尚未配置，请稍后重试。'))
   }
 
@@ -645,10 +647,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const switched = account ? !account.isCurrent() : deps.captureAccount() !== null
       if (switched) throw new Error('账号已更换，请重新打开。')
     }
-    if (provider) {
-      if (!await prepareAccount(provider, agentTools[id].name, assertSameAccount)) return null
-      // 里面最后一步也要等，桌面端后面没有别的地方再核对。
-      assertSameAccount()
+    const choice = provider ? await prepareAccount(provider, agentTools[id].name, assertSameAccount) : 'ready'
+    if (choice === 'cancel') return null
+    if (provider) assertSameAccount()
+    function rememberSuccessfulOpen(): void {
+      if (provider && choice === 'keep' && account?.isCurrent()) keptExpiredKeys.add(provider)
     }
     switch (target.kind) {
       case 'cli': {
@@ -657,10 +660,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         assertSameAccount()
         const result = await deps.operations.run('cli:launch', [target.provider, workspace, 'new'], window) as CliLaunchResult | undefined
         if (result?.declined) return null
+        rememberSuccessfulOpen()
         return result?.workspaceReadOnly ? `${done}，所选文件夹为只读，AI 无法修改其中的文件` : done
       }
       case 'codex-desktop':
         await deps.operations.run('desktop:launch-codex', [needsRestart.has(id) ? 'restart' : 'open'], window)
+        rememberSuccessfulOpen()
         return done
       case 'external':
         await deps.operations.run('external-clients:launch', [target.tool], window)
