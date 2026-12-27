@@ -47,7 +47,7 @@ const networkRows: readonly NpmReasonRow[] = [
   // npm 自己等到头时不报 ETIMEDOUT：写的是 FETCH_ERROR 加一句英文，或者它的连接池那几个 E…TIMEOUT。
   { test: /\b(?:ETIMEDOUT|ESOCKETTIMEDOUT|E(?:CONNECTION|IDLE|RESPONSE|TRANSFER)TIMEOUT)\b|network timeout at:|Response timeout while trying to fetch/, reason: npmDownloadTimedOutReason, kind: 'network', nextStep: null, impliedCode: 'ETIMEDOUT' },
   { test: /\b(?:ENOTFOUND|EAI_AGAIN)\b/, reason: '无法解析下载源地址', kind: 'network', nextStep: null },
-  { test: /\b(?:ECONNREFUSED|ECONNRESET)\b|socket hang up/i, reason: '与下载源的连接已中断', kind: 'network', nextStep: null, impliedCode: 'ECONNRESET' },
+  { test: /\b(?:ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|EPIPE|ERR_STREAM_PREMATURE_CLOSE)\b|socket hang up|premature close/i, reason: '与下载源的连接已中断', kind: 'network', nextStep: null, impliedCode: 'ECONNRESET' },
   { test: /\bE(?:429|5\d\d)\b/, reason: '下载源出错', kind: 'source', nextStep: null },
 ]
 

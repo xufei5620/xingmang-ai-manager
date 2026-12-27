@@ -340,9 +340,24 @@ async function installInto(
       ...(onStderr ? { onOutput: ({ stream, text }) => { if (stream === 'stderr') onStderr(text) } } : {}),
     })
   }
+  // 源一直不给数据时 npm 自己要等很久，装命令行工具也是这样看着目录：几分钟一点没变就算超时。
+  const untilStalled = async (run: (signal: AbortSignal) => Promise<void>) => {
+    const stallWatch = createNpmDownloadStallWatch(() => measureDirectoryBytes(transaction))
+    try {
+      await run(options.signal ? AbortSignal.any([options.signal, stallWatch.signal]) : stallWatch.signal)
+    } catch (error) {
+      if (stallWatch.stalled && error instanceof CommandRunnerError) {
+        throw new CommandRunnerError(error.message, { ...error.toJSON(), code: 'TIMED_OUT' })
+      }
+      throw error
+    } finally {
+      stallWatch.stop()
+    }
+  }
   options.onProgress?.({ phase: 'downloading', percent: null })
   try {
-    await runNpm(['install', '--package-lock-only'], npmResolutionTimeoutMs)
+    // 清单只向官方源要，连不上也不换：换了就没有东西可以核对镜像给的包了。
+    await untilStalled((signal) => runNpm(['install', '--package-lock-only'], npmResolutionTimeoutMs, npmOfficialRegistry, signal))
   } catch (error) {
     options.signal?.throwIfAborted()
     throw describeNpmFailures([{ registry: npmOfficialRegistry, error }])
@@ -355,18 +370,12 @@ async function installInto(
     options.onProgress?.({ phase: 'downloading', percent })
   })
   const download = async (registry: string) => {
-    // 源一直不给数据时 npm 自己要等很久，装命令行工具也是这样看着目录：几分钟一点没变就算超时。
-    const stallWatch = createNpmDownloadStallWatch(() => measureDirectoryBytes(transaction))
-    const signal = options.signal ? AbortSignal.any([options.signal, stallWatch.signal]) : stallWatch.signal
     try {
-      await runNpm(['ci', '--replace-registry-host=always', '--loglevel=http'], npmDownloadCeilingMs, registry, signal, startAttempt())
+      await untilStalled((signal) => (
+        runNpm(['ci', '--replace-registry-host=always', '--loglevel=http'], npmDownloadCeilingMs, registry, signal, startAttempt())
+      ))
     } catch (error) {
-      if (stallWatch.stalled && error instanceof CommandRunnerError) {
-        throw withoutFetchLog(new CommandRunnerError(error.message, { ...error.toJSON(), code: 'TIMED_OUT' }))
-      }
       throw withoutFetchLog(error)
-    } finally {
-      stallWatch.stop()
     }
   }
   const failures: { registry: string; error: unknown }[] = []
