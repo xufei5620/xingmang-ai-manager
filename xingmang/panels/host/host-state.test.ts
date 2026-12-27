@@ -170,6 +170,46 @@ describe('host session', () => {
     expect(chat.signIn).not.toHaveBeenCalled()
   })
 
+  describe('hearing that the sign-in changed while it is still being restored', () => {
+    const restoring = { userId: 7, retrying: true, customerMessage: '网络恢复后会自动登录' }
+    const still = createFakeSession({ userId: null, revision: 2, restoring })
+    beforeEach(() => { vi.useFakeTimers() })
+    afterEach(() => { vi.useRealTimers() })
+
+    async function mountRestoring() {
+      const fake = createFakeBridge({ account: { getSession: async () => uiOk(createFakeSession({ userId: null, restoring })) } })
+      const { view } = mount(fake)
+      await settle()
+      fake.emit.account({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+      return { fake, view }
+    }
+
+    it.each([
+      { next: 'it is still being restored', session: still, phase: 'restoring' },
+      { next: 'nobody is signed in', session: createFakeSession({ userId: null, revision: 2 }), phase: 'signed-out' },
+      { next: 'somebody else is signed in', session: createFakeSession({ userId: 8, revision: 2 }), phase: 'signed-in' },
+    ])('leaves the page alone until the next word, here that $next', async ({ session, phase }) => {
+      const { fake, view } = await mountRestoring()
+      // 登录页闪一下，写了一半的字和打开的那一页就没了。
+      expect(view.state.phase).toBe('restoring')
+      fake.emit.account({ type: 'session-changed', sessionRevision: 2, session })
+      expect(view.state.phase).toBe(phase)
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(view.state.phase, 'the wait is over').toBe(phase)
+    })
+
+    it('opens the login page when no word follows, and still listens when it comes late', async () => {
+      const { fake, view } = await mountRestoring()
+      // 接连再说几次“换登录了”，也不能越等越久。
+      await vi.advanceTimersByTimeAsync(700)
+      fake.emit.account({ type: 'account-scope-reset', sessionRevision: 3, lease: null })
+      await vi.advanceTimersByTimeAsync(400)
+      expect(view.state.phase).toBe('signed-out')
+      fake.emit.account({ type: 'session-changed', sessionRevision: 3, session: still })
+      expect(view.state.phase).toBe('restoring')
+    })
+  })
+
   it('does nothing to the content when the same sign-in is reported again', async () => {
     const fake = createFakeBridge()
     const { chat, view } = mount(fake)

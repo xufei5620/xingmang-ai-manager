@@ -201,6 +201,8 @@ export interface HostSession {
 
 const balanceTimeoutMilliseconds = 15_000
 const catalogWaitMilliseconds = 5_000
+/** 恢复登录时听到“换登录了”，后面那一句说清现在是谁，紧接着就到。等这么久还没来就当没登录。 */
+const explanationWaitMilliseconds = 1_000
 
 function delay(milliseconds: number): { readonly done: Promise<void>; cancel(): void } {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -222,6 +224,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   let balanceRead = 0
   let ready = false
   let reportedBusy: boolean | undefined
+  let explanationWait: ReturnType<typeof setTimeout> | undefined
 
   function apply(updater: (current: HostUiState) => HostUiState) {
     if (!disposed) options.updateState(updater)
@@ -247,6 +250,17 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     else return
     if (state.phase === 'signed-in') void readBalance()
     else balanceRead += 1
+  }
+
+  function applySession(session: AccountSessionSnapshot) {
+    accountUpdatedByEvent = true
+    stopWaiting()
+    applyAccount((current) => applySessionSnapshot(current, session))
+  }
+
+  function stopWaiting() {
+    clearTimeout(explanationWait)
+    explanationWait = undefined
   }
 
   /** 登录的结果里只有登录名，客户自己取的名字要另外读；读不到就照旧显示登录名。 */
@@ -292,15 +306,17 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     }),
     bridge.account.subscribe((event: AccountDomainEvent) => {
       if (event.type === 'session-changed') {
-        accountUpdatedByEvent = true
-        applyAccount((current) => applySessionSnapshot(current, event.session))
+        applySession(event.session)
       } else if (event.type === 'session-expired') {
         accountUpdatedByEvent = true
         applyAccount((current) => current.accountUserId === null ? current : expireSession(current, event.notice))
       } else if (event.type === 'account-scope-reset') {
         accountUpdatedByEvent = true
         // 登录还在的，跟着来的 session-changed 会说清是谁；同一个人续上登录不能清他的东西。
-        if (event.lease === null) applyAccount((current) => current.phase === 'expired' ? current : signOut(current))
+        if (event.lease !== null) return
+        // 正在恢复时本来就没登录：去登录页输错一次密码也会来这一句，跟着的那句说还在恢复。先不动，免得登录页闪一下、首页写的字没了。
+        if (state.phase === 'restoring') explanationWait ??= setTimeout(() => { stopWaiting(); applyAccount((current) => signOut(current)) }, explanationWaitMilliseconds)
+        else applyAccount((current) => current.phase === 'expired' ? current : signOut(current))
       } else if (event.type === 'profile-changed') {
         applyName(event.profile)
       }
@@ -360,12 +376,10 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
 
   return {
     reloadBalance: readBalance,
-    applySession(session) {
-      accountUpdatedByEvent = true
-      applyAccount((current) => applySessionSnapshot(current, session))
-    },
+    applySession,
     dispose() {
       disposed = true
+      stopWaiting()
       cancelFrame?.()
       for (const unsubscribe of unsubscribes) unsubscribe()
     },

@@ -96,6 +96,15 @@ async function open({ siteId = 'xm', restoring = restoringOf(7), drafts = [], li
       report(sessionOf(siteId, null, revision += 1))
       await settle()
     },
+    async stillRetrying() {
+      report(sessionOf(siteId, null, revision += 1, restoringOf(7, true)))
+      await settle()
+    },
+    /** 只说“换登录了”，后面那一句没跟来。 */
+    async resetOnly() {
+      fake.emit.account({ type: 'account-scope-reset', sessionRevision: revision += 1, lease: null })
+      await settle()
+    },
   }
 }
 
@@ -142,6 +151,14 @@ describe('words written while the last sign-in is being restored', () => {
     expect(chat.getState()).toMatchObject({ homeText: '刚打的', homeAttachments: [{ name: '订单.csv' }], homeSkills: [{ id: '周报整理' }], folderId: null, homeMissing: [{ kind: 'folder', name: '网店' }] })
   })
 
+  it('stay where they are when nobody knew yet who was coming back at the first question', async () => {
+    const { chat, home, signIn, stillRetrying } = await open({ restoring: restoringOf(null) })
+    chat.setHomeText('刚打的')
+    await stillRetrying()
+    await signIn(7)
+    expect(home()).toBe('刚打的')
+  })
+
   it('are cleared when it was never said who was coming back', async () => {
     const { chat, home, kept, signIn } = await open({ restoring: restoringOf(null) })
     chat.setHomeText('刚打的')
@@ -179,6 +196,17 @@ describe('words written while the last sign-in is being restored', () => {
     chat.setHomeText('刚打的')
     fake.emit.account({ type: 'session-changed', sessionRevision: 2, session: sessionOf('xm', null, 2, restoringOf(8, true)) })
     expect(home()).toBe('')
+  })
+
+  // 账号菜单里的“登录其他账号”。输错密码时登录没有变，主程序也会先说一声“换登录了”。
+  it.each([{ userId: 7, left: '刚打的' }, { userId: 8, left: '' }])('after a wrong password for another account stay only for the one coming back ($userId)', async ({ userId, left }) => {
+    const { chat, home, phases, signIn, stillRetrying } = await open({ restoring: restoringOf(7, true) })
+    chat.setHomeText('刚打的')
+    await stillRetrying()
+    expect(home()).toBe('刚打的')
+    expect(phases, 'the login page does not flash').not.toContain('signed-out')
+    await signIn(userId)
+    expect(home()).toBe(left)
   })
 
   it('cannot be sent yet, and go out exactly once afterwards', async () => {
@@ -242,6 +270,38 @@ describe('words written while the last sign-in is being restored', () => {
       await vi.advanceTimersByTimeAsync(10_000)
       expect(home()).toBe('上次没发的\n刚打的')
       expect(kept.map(({ text }) => text)).toEqual(['上次没发的\n刚打的'])
+    })
+
+    it('do not keep the page waiting for a sign-in that is never explained', async () => {
+      const { chat, created, home, kept, phase, resetOnly, signIn } = await open()
+      chat.setHomeText('刚打的')
+      await resetOnly()
+      expect(phase(), 'what comes right after decides').toBe('restoring')
+      expect(await chat.sendFromHome()).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(phase()).toBe('signed-out')
+      expect(home()).toBe('')
+      // 来晚了的那一句照样算数。
+      await signIn(7)
+      expect(phase()).toBe('signed-in')
+      expect(home()).toBe('')
+      expect([created, kept]).toEqual([[], []])
+    })
+
+    it.each([
+      { next: 'signed out', userId: null, phase: 'signed-out' },
+      { next: 'somebody else', userId: 8, phase: 'signed-in' },
+    ])('are cleared at once when what follows is $next', async ({ userId, phase: expected }) => {
+      const { chat, home, kept, phase, resetOnly, signIn, signOut } = await open()
+      chat.setHomeText('刚打的')
+      await resetOnly()
+      if (userId === null) await signOut()
+      else await signIn(userId)
+      expect(phase()).toBe(expected)
+      expect(home()).toBe('')
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(phase(), 'the wait is over').toBe(expected)
+      expect(kept).toEqual([])
     })
   })
 })

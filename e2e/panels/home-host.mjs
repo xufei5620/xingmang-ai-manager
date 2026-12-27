@@ -232,7 +232,9 @@ export default function register({ check, open }) {
   check('home: words typed before the sign-in is back stay, after the ones from last time, and typing goes on where it was', async (page) => {
     await enter(page)
     await reopenWhileRestoring(page, '上次没发的')
-    await page.keyboard.type('abcdef')
+    // 主程序一时没说清是不是还在恢复：登录页不能闪出来，把正打着的字打断。
+    await page.evaluate(() => setTimeout(() => window.homeHost.stayRestoring(), 100))
+    await page.keyboard.type('abcdef', { delay: 60 })
     // 回到中间接着写，写到一半登录恢复好了。
     for (let step = 0; step < 3; step += 1) await page.keyboard.press('ArrowLeft')
     await page.evaluate(() => setTimeout(() => window.homeHost.signIn(7), 150))
