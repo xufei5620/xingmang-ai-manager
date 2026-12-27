@@ -4,7 +4,7 @@ import { InstallAccountGateError } from '../install-account-gate'
 import { isRecord } from '../input-guards'
 import { administratorRequiredMessage, classifyInstallFailure, installFailureMessages, restartMessage } from '../first-run/install-failure'
 import { installationQueueWaitingMessage } from '../installation-queue-copy'
-import type { AgentInstallFailureReason, AgentToolFailure, AgentToolProgress } from '../ui-bridge/core/agents-contract'
+import type { AgentInstallFailureReason, AgentInstallStep, AgentToolFailure, AgentToolProgress } from '../ui-bridge/core/agents-contract'
 import type { AgentToolTarget } from './tool-facts'
 
 export type ProgressChange = Partial<Pick<AgentToolProgress, 'kind' | 'step' | 'percent' | 'cancellable'>>
@@ -36,14 +36,14 @@ function phaseChange(phase: unknown, percent: unknown): ProgressChange | null {
 export function progressChange(target: AgentToolTarget, channel: string, payload: unknown): ProgressChange | null {
   if (!isRecord(payload)) return null
   if (runtimeChannels.has(channel)) {
-    if (payload.phase === 'complete') return { kind: 'running', step: 'download', percent: null }
     return { kind: 'running', step: 'runtime', percent: payload.phase === 'downloading' ? percentOf(payload.percent) : null }
   }
   if (channel === 'cli:install-progress') {
     if (target.kind !== 'cli' || payload.provider !== target.provider) return null
     if (payload.message === installationQueueWaitingMessage) return { kind: 'waiting', step: 'runtime', percent: null }
     switch (payload.stage) {
-      case 'version':
+      // 这时还没开始下载，接下来往往是先装运行环境。
+      case 'version': return { kind: 'running', step: 'runtime', percent: null }
       case 'download':
       case 'switch-route': return { kind: 'running', step: 'download', percent: percentOf(payload.percent) }
       case 'verify':
@@ -63,6 +63,14 @@ export function progressChange(target: AgentToolTarget, channel: string, payload
     return change && { ...change, cancellable: false }
   }
   return null
+}
+
+const stepOrder: readonly AgentInstallStep[] = ['runtime', 'download', 'install', 'configure']
+
+/** 同一次安装只往前走。换下载源要重新下载、装完还要补别的组件，步骤名不跟着跳回去；那一段的百分比说的是别的，也不写。 */
+export function keepForward(reached: AgentInstallStep, change: ProgressChange): ProgressChange {
+  if (!change.step || stepOrder.indexOf(change.step) >= stepOrder.indexOf(reached)) return change
+  return { ...change, step: reached, percent: null }
 }
 
 const technicalWords = /npm|node_modules|sha-?\d|https?:|registry|\bE[A-Z]{3,}\b|errno|exit code|退出码|错误码|哈希|镜像|[a-z]:\\|\/(?:users|home|var|tmp|opt|usr)\//i

@@ -11,7 +11,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { AgentDialog } from './AgentDialog'
 import { AgentTile, MoreToolTile, ProgressBar } from './AgentParts'
-import { describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, isBusy, isPaused, missingToolIds } from './agents-state'
+import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, isBusy, isPaused, missingToolIds } from './agents-state'
 import { moreToolCatalog } from './more-tools'
 import type { AgentCover, AgentsPageProps, AgentStatus, AgentTool, MoreTool } from './types'
 import './agents.css'
@@ -176,6 +176,7 @@ export function AgentsPage(props: AgentsPageProps) {
       <ScrollArea viewRef={view}>
         <div className="agents-hero" style={{ backgroundImage: `radial-gradient(330px 120px at 100% 0, #0a2450b8, #0000), url(${heroImage})` }} />
         <h1>AI 智能体</h1>
+        <p className="xm-visually-hidden" role="status">{announceProgress(tools)}</p>
         <label className="agents-search">
           <Icon name="search" size={20} />
           <input value={query} placeholder="搜索 AI 工具" aria-label="搜索 AI 工具" onChange={(event) => setQuery(event.target.value)} />

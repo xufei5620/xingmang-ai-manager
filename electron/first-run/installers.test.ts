@@ -25,7 +25,7 @@ describe('first run installers', () => {
       { phase: 'checking', step: 'runtime' },
       { phase: 'installing-runtime', step: 'runtime', percent: 42 },
       { phase: 'installing-runtime', step: 'runtime', percent: null },
-      { phase: 'installing-tool', step: 'download', percent: null },
+      { phase: 'installing-runtime', step: 'runtime', percent: null },
       { phase: 'installing-tool', step: 'download', percent: 63 },
       { phase: 'installing-tool', step: 'install', percent: null },
     ])

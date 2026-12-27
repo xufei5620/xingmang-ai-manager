@@ -199,6 +199,34 @@ describe('installing a tool while two pages show it', () => {
     await app.quit()
   })
 
+  it.each(['agents', 'home'] as const)('only ever goes forward through the steps, whichever page (%s) started it', async (page) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    if (page === 'agents') await app.agents.service.install({ toolIds: ['codex'] })
+    else await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    const steps: string[] = []
+    for (const [channel, payload] of [
+      ['cli:install-progress', { provider: 'codex', stage: 'version' }],
+      ['runtime:node-install-progress', { phase: 'installing' }],
+      ['runtime:node-install-progress', { phase: 'complete' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'download' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'verify' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'switch-route' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'download' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'install' }],
+    ] as const) {
+      app.installs[0].target.send(channel, payload)
+      const status = await app.onAgents('codex')
+      if (status?.kind === 'running' && steps.at(-1) !== status.step) steps.push(status.step)
+    }
+    expect(steps).toEqual(['runtime', 'download', 'install'])
+    await app.quit()
+  })
+
   // 清单第 3 条：装到一半退出再打开，首页写「正在安装」，「AI 智能体」却是「安装」按钮。
   it('goes on with DeepSeek after quitting in the middle, and both pages say so while it really does', async () => {
     const computer = createComputer()

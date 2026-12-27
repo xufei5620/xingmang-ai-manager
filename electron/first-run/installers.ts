@@ -1,5 +1,5 @@
 import type { QueuedAccountWork } from '../account-work-gate'
-import { progressChange } from '../agents/install-progress'
+import { keepForward, progressChange } from '../agents/install-progress'
 import type { AgentToolTarget } from '../agents/tool-facts'
 import { supportsHarnessNode } from '../harness-node-version'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
@@ -37,11 +37,14 @@ export function toFirstRunProgress({ kind, step, percent }: Pick<ToolInstallProg
 
 /** 安装服务的原话由「AI 智能体」那一套翻译，同一次安装两页说的才是同一步。 */
 function progressTarget(tool: AgentToolTarget, onProgress: (progress: FirstRunInstallProgress) => void): RendererMessageTarget {
+  let reached: AgentInstallStep = 'runtime'
   return {
     isDestroyed: () => false,
     send(channel, payload) {
-      const change = progressChange(tool, channel, payload)
+      const reported = progressChange(tool, channel, payload)
+      const change = reported && keepForward(reached, reported)
       if (!change?.kind || !change.step) return
+      reached = change.step
       const progress = toFirstRunProgress({ kind: change.kind, step: change.step, percent: change.percent ?? null })
       onProgress(change.cancellable === undefined ? progress : { ...progress, cancellable: change.cancellable })
     },

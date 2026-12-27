@@ -71,6 +71,11 @@ describe('AgentsPage', () => {
     }
   })
 
+  it('reads out which step an install has reached', () => {
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, 'grok', { status: { kind: 'running', percent: 37, step: 'download' } })} />)
+    expect(html).toContain('role="status">Grok 正在下载，')
+  })
+
   it('says that a tool waits for permission, on both kinds of cards', () => {
     for (const [id, name] of [['grok', 'Grok'], ['codex-desktop', 'Codex 桌面端']] as const) {
       const html = card(renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, id, { status: { kind: 'not-installed', needsAuthorization: true } })} />), name)
