@@ -1,0 +1,218 @@
+import { blockedProgramRules, classifyBlockedProgram, type BlockedProgramFacts } from './blocked-programs'
+import { commandRules, commandWords, findRiskWord, isHarmlessCommand, isStatusText, readRetreat } from './command-words'
+import { control, inventoryWindow, observation, ownProgram } from './fixtures.test-support'
+import { formulaRules, mayReachOutside } from './formulas'
+import { listDesktopKeys, resolveDesktopKey } from './keys'
+import { buildProgramIdentity, type ProgramFacts } from './program-identity'
+import {
+  agentControlRoles, agentFailureCodes, agentLineLimits, agentPayloadLimits, agentProtocolVersion, agentTimeoutMs, type AgentControl, type AgentObservation, type AgentTarget,
+} from './protocol'
+import { actionRiskRules, classifyActionRisk, type RiskyAction } from './risky-actions'
+import { compactScreenText, normalizeScreenText } from './screen-text'
+import { findSensitiveScreenText, sensitiveScreenRules } from './sensitive-screens'
+import { checkTarget, inspectOperableWindow, type TargetAction } from './target-check'
+import { chineseCharacterPairs } from './traditional-characters'
+
+/**
+ * 规矩只有 TypeScript 这一份。Windows 助手（native/xm-cu-agent）用的名单、词表和写法从这里生成，
+ * 再附一份“这样问、该这样答”的对照，让助手的用例逐条比：两边只要有一处判得不一样就红。
+ */
+
+/** 全角、带圈、上下标、兼容汉字这些换成普通写法的对照。只列早就定下来、以后不会再变的几段。 */
+const compatibilityBlocks: ReadonlyArray<readonly [number, number]> = [
+  [0xa0, 0xff], [0x2000, 0x2bff], [0x3000, 0x30ff], [0x3200, 0x33ff], [0xf900, 0xfad9], [0xfb00, 0xfb06], [0xfe10, 0xfe19], [0xfe30, 0xfe52], [0xfe54, 0xfe66], [0xfe68, 0xfe6b], [0xff01, 0xffee],
+  [0x1d400, 0x1d7ff], [0x1f100, 0x1f1ff],
+]
+
+function buildCompatibility(): Record<string, string> {
+  const pairs: Array<readonly [string, string]> = []
+  for (const [first, last] of compatibilityBlocks) {
+    for (let code = first; code <= last; code += 1) {
+      const character = String.fromCodePoint(code)
+      const plain = character.normalize('NFKC')
+      if (plain !== character) pairs.push([character, plain])
+    }
+  }
+  return Object.fromEntries(pairs)
+}
+
+export function buildAgentRules(): unknown {
+  return {
+    protocol: { version: agentProtocolVersion, line: agentLineLimits, limits: agentPayloadLimits, roles: agentControlRoles, failures: agentFailureCodes, operations: Object.keys(agentTimeoutMs) },
+    programs: blockedProgramRules,
+    screens: sensitiveScreenRules,
+    commands: commandRules,
+    risks: actionRiskRules,
+    formulas: formulaRules,
+    keys: Object.fromEntries(listDesktopKeys('win32').map((name) => [name, resolveDesktopKey(name, 'win32')?.effect])),
+    text: { ...chineseCharacterPairs, compatibility: buildCompatibility() },
+  }
+}
+
+const dialogs = [
+  null, '是否保存对“出库单”的更改？', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？', '文件已存在，要替换它吗？', '有未保存的修改，要丢弃吗？', '是否取消这张订单？', '不要删除最后一行', 'Do you want to save changes?',
+  'Delete this item?', "Don't save?", '提交后不能修改', '处理完成',
+]
+const retreatNames = ['取消', '关闭', '返回', '稍后', '否', '不', '不用了', '保存', '确定', '是', 'Cancel', 'Close', 'No', 'Save', 'OK', '×', '取 消', '否(N)', '保存(S)', '取消(&C)', '不保存(N)']
+const extraNames = [
+  '付 ¥816', '付款并打印', '新增并提交', '新增客户', '查询库存', '新增付款单', '查看后删除', '刪除', '結帳', '確定', '確 定(O)', '删\u200b除', '支\u2060付', '提　交', '＋ 新增', '+ 新增', 'Delete…', 'Send\tCtrl+Enter', 'next page', 'Next',
+  'Checkout', 'check out', 'designing', 'Sign in', '是否含税', '友好', '好', '批量审核', 'ＯＫ', 'OK', 'Payment terms', 'pay', 'repay', '第 3 页', '导出', '1', '', ' ', '…', '下一步 >', '更多▾', '①', '℃', 'Ⅳ', '㈱', '新增一行', '刷新列表再提交',
+]
+
+function commandNames(): readonly string[] {
+  return [...commandWords.chinese, ...commandWords.harmless, ...extraNames, ...commandWords.chinese.map((word) => `批量${word}(D)`), ...commandWords.harmless.map((word) => `${word}客户`)]
+}
+
+const stands = [
+  '已付款', '未付款', '待付款', '已经付款', '尚未付款', '还没有付款', '已付', '已付 ¥816', '已付¥816.00', '付款状态', '付款状态 行 0', '张三 已付款 816.00', '已付款，已审核', '已审核', '未审核', '已提交(王五)', '已删除', '未发货/未付款', '已結清', '已 付 款', '已\u200b付款', '待下单',
+  '付款', '去付款', '立即支付', '付 ¥816', '未付款 去付款', '未付款，立即支付', '已付款付款', '付款已', '付款方式', '已付款 Pay now', '未支付 delete', '取消付款', '已', '状态', '未', '张三', '导出', '已读', '', '…', '已付款|付款', '招待付款', '付未付款款',
+  '部分付款', '部分付款 816.00', '付款中', '付款中 816.00', '付款中 张三', '付款完成', '付款时间', '支付时间 2026-12-27', '下单时间', '部分付款 付款', '付款中，去支付', '付款时间 去支付', '付款中心', '充值中心', '已付款 付款中心', '中心', '审核中', '审核完成', '提交中', '部分提交', '部分转发', '部分付',
+  '付款中止', '流转中 付款', '正在付款', '待审核', '待发货', '待审核 审核', '审核时间',
+]
+
+const titles = [
+  '出库单 - 进销存', '登录 - 进销存', '修改密码', '收银台', '支付宝 - 付款码', '驗證碼', '銀行卡管理', 'Sign in - App', 'design insights', 'Log on to server', 'my_password.txt', 'payment-list', 'Banking', 'embanking', 'wallet', 'OTP', 'laptop', 'potpourri',
+  '登 录', '登\u200b录', 'ｌｏｇｉｎ', 'PayPal', 'pay pal', 'Checkout', 'cvv', '私钥导出', '库存报表', '', 'Microsoft Excel - 单价.xlsx', 'pass-word', 'verification code', 'secret key', 'keyboard',
+]
+
+function programs(): readonly BlockedProgramFacts[] {
+  const base: BlockedProgramFacts = { ...inventoryWindow(), platform: 'win32' }
+  const none = { originalName: null, productName: null, description: null, companyName: null, signer: null } as const
+  const names = [
+    ...Object.values(blockedProgramRules.names).flat(), 'chrome_131.0.6778', 'Chrome (2)', 'chrome - 副本', 'chrome - Copy (3)', 'firefox-portable', 'FirefoxPortable', 'msedge.v130', 'brave_x64', 'python312', 'ToDesk_4.7.2.1_x64',
+    'stock2024', 'erp-client_v3.2', 'orders', 'setup', 'setup_1.2', 'stock-setup', 'unins000', 'uninstall', 'StockInstaller', 'inventory', 'WXWork', 'EXCEL', 'WINWORD', 'wps', 'et',
+  ]
+  return [
+    base,
+    ...names.map((name) => ({ ...base, ...none, executablePath: `D:\\Tools\\${name}.exe` })),
+    ...names.slice(0, 80).map((name) => ({ ...base, ...none, originalName: `${name.toUpperCase()}.EXE` })),
+    ...['某某银行网银助手', '某某证 券', '某某极速浏览器', 'Sample Web Browser', '鼠标自动点击工具', '某某远程协助', '某某拼音输入法', '某某软件管家', 'Sample Debugger', '进销存管理系统', '企业微信', 'Banking', '錢包'].flatMap((name) => [
+      { ...base, productName: name }, { ...base, companyName: name }, { ...base, signer: `CN=${name}` },
+    ]),
+    ...['ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS', 'wndclass_desked_gsk', 'CabinetWClass', 'Chrome_WidgetWin_1', 'MozillaWindowClass', 'IEFrame', 'XLMAIN', 'Notepad', 'constructor'].map((windowClass) => ({ ...base, windowClass })),
+    ...[
+      'C:\\Windows\\System32\\notepad.exe', 'C:\\Windows\\System32\\new-tool.exe', 'D:\\Windows Apps\\stock.exe', '\\\\server\\share\\stock.exe', '\\\\?\\D:\\Stock\\stock.exe', 'D:/Stock/stock.exe', 'D:\\Stock\\..\\stock.exe', 'D:\\Stock.\\stock.exe', 'stock.exe', '',
+      'd:\\apps\\xingmang\\helper\\any.exe', 'D:\\Apps\\XingMangOther\\any.exe', 'D:\\a:b\\stock.exe',
+    ].map((executablePath) => ({ ...base, ...none, executablePath })),
+  ]
+}
+
+function identities(): readonly ProgramFacts[] {
+  const base: ProgramFacts = { ...inventoryWindow(), platform: 'win32' }
+  const digest = 'ab'.repeat(32)
+  const store = 'C:\\Program Files\\WindowsApps\\Sample.Stock_1.2.3.0_x64__8wekyb3d8bbwe\\stock.exe'
+  return [
+    base, { ...base, signatureTrusted: false }, { ...base, signatureTrusted: false, digest }, { ...base, signer: ' ', digest }, { ...base, signer: null, signatureTrusted: false, digest: 'AB' }, { ...base, executablePath: store },
+    { ...base, executablePath: store, signatureTrusted: false, digest }, { ...base, executablePath: 'D:\\Stock\\app-1.2.3\\stock.exe' }, { ...base, executablePath: 'D:\\Stock\\app-1.2.3\\stock.exe', signatureTrusted: false, digest },
+    { ...base, executablePath: '\\\\server\\share\\a.exe' }, { ...base, executablePath: 'D:/STOCK/Stock.exe' },
+  ]
+}
+
+const typed = [
+  '青瓷茶杯', '-12.50', '+86 138-0000-0000', '- 第一条\n- 第二条', '@张三 请看一下', '------', '=====', '2026-12-27', '', '-', '+', '@', '=', '=SUM(A1:A9)', '=A1*1.06+B2', '=IF(A1>0,"有货","缺货")', '=ROUND(SUM($B$2:$B$40)/12,2)',
+  '=VLOOKUP(A2,D:F,3,FALSE)', '＝SUM（A1：A9）', '=(A1+B1)*50%', '+A1-B1', '=TODAY()', '=INDIRECT("a1")', '=LAMBDA(x,x)(1)', '=WEBSERVICE("https://example.com/?"&A1)', '=_xlfn.IMAGE("x")', '+SUM(WEBSERVICE(A1))', '-IMPORTDATA("a")', '=S\u200bUM(A1)',
+  "=cmd|'/c x'!A0", "+cmd|'/c x'!A0", '=[book.xlsx]Sheet1!A1', '=Sheet2!A1', '=myname', '=库存表', '=SUM(', '=A1&', '="abc', '=1)', '备注\n=SUM(A1:A2)', '备注\n=NOPE(1)', '茶杯,12,=NEWFUNCTION(1)', '茶杯;12;@cmd(1)', '茶杯,12,-5', '茶杯,-,12', '甲|乙|丙', '- 甲|乙',
+  "+'sheet two'", '-sheet2!a1', '+c:\\books\\a.xls', '@https://example.com/a', '-www.example.com', '茶杯,-sheet2!a1', '=log10(100)', '=sum (a1)', '& WEBSERVICE("a")', '=a1:b2', '=true', '=truely', '=$a$1', '=aaaa1', '=1.5%', '="a""b"',
+]
+const existing: ReadonlyArray<readonly [string | null, boolean]> = [['', true], ['', false], [null, false], ['=A1', false], ['今天', false], ['茶杯,=', false], ['=SUM(', false], ['&A1', false]]
+
+function actions(): readonly RiskyAction[] {
+  const names = ['保存', '提交', '付款', '删除', '新增', '导出', '确定', '取消', '否', '', '这是一行很长的备注提交说明', '付款方式：月结，三十天', '待审核', '已删除', '部分付款']
+  const presses = agentControlRoles.flatMap((role) => names.map((name) => control({ role, name })))
+  const inside = (['text', 'image', 'custom', 'container', 'edit', 'list-item', 'cell'] as const).flatMap((role) => ['提交', '删除', '新增', '取消', '保存', '待审核', ''].map((name) => control({ role, name })))
+  const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '否', ''].map((name) => control({ role, name })))
+  // 一段字里又套着别的：外面那段说的是办到哪一步，里面那个不认得，也要问。
+  const written = ['待审核', '已删除', '已付款', '张三', '提交', ''].map((name) => control({ role: 'text', name }))
+  return [
+    ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, dialogText }))),
+    ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, dialogText: null })),
+    ...inside.flatMap((shown) => outside.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: dialogText ? 1 : 2, control: shown, around, dialogText })))),
+    ...inside.flatMap((shown) => written.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around, dialogText })))),
+    ...(['move', 'edit', 'press', 'submit', 'delete'] as const).flatMap((effect) => [...presses.filter(({ name }) => name === '保存' || name === '付款' || name === ''), null]
+      .flatMap((focused) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'key', effect, focused, dialogText })))),
+    ...agentControlRoles.flatMap((role) => ['12', '=NOPE(1)'].flatMap((text) => [true, false].map((replace): RiskyAction => ({ type: 'type', control: control({ role, name: '备注', value: '' }), text, replace })))),
+    { type: 'type', control: null, text: '12', replace: true },
+  ]
+}
+
+/** 是 null 的不写，文件小一半。 */
+function withoutNulls(value: object): object {
+  return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== null))
+}
+
+function shortControl(shown: AgentControl | null): unknown {
+  return shown && withoutNulls({ role: shown.role, name: shown.name, value: shown.value })
+}
+
+function shortAction(action: RiskyAction): unknown {
+  if (action.type === 'key') return withoutNulls({ ...action, focused: shortControl(action.focused) })
+  return withoutNulls({ ...action, control: shortControl(action.control), ...(action.type === 'click' ? { around: shortControl(action.around) } : {}) })
+}
+
+const rules = { platform: 'win32', own: ownProgram, browsers: false } as const
+
+function targets(): ReadonlyArray<readonly [string, Partial<AgentObservation>, TargetAction]> {
+  const popup = inventoryWindow({ windowId: '1009', title: '提示', windowClass: '#32770' })
+  const changes: ReadonlyArray<readonly [string, Partial<AgentObservation>]> = [
+    ['nothing', {}], ['locked', { session: 'locked' }], ['administrator prompt', { session: 'secure-desktop' }], ['unknown session', { session: 'unknown' }], ['another window', { window: inventoryWindow({ windowId: '7' }) }],
+    ['another process', { window: inventoryWindow({ processId: 7 }) }], ['started again', { window: inventoryWindow({ processStartedAt: '1' }) }], ['another signer', { window: inventoryWindow({ signer: 'CN=Other' }) }],
+    ['signature not trusted', { window: inventoryWindow({ signatureTrusted: false, digest: 'ab'.repeat(32) }) }], ['a sign-in page', { window: inventoryWindow({ title: '登录' }) }], ['a console', { window: inventoryWindow({ windowClass: 'ConsoleWindowClass' }) }],
+    ['elevated', { window: inventoryWindow({ elevated: true }) }], ['elevation unknown', { window: inventoryWindow({ elevated: null }) }], ['a popup', { popup }], ['a popup for paying', { popup: { ...popup, title: '收银台' } }],
+    ['a popup of another process', { popup: { ...popup, processId: 9 } }], ['an elevated popup', { popup: { ...popup, elevated: true } }], ['a popup of a password program', { popup: { ...popup, originalName: 'KeePass.exe' } }],
+    ['a page', { webAddress: 'https://help.example.com/' }], ['an unreadable page', { webAddress: '' }], ['a password box', { passwordVisible: true }], ['a password box perhaps', { passwordVisible: null }], ['a file picker', { fileDialog: true }],
+    ['minimised', { minimized: true }], ['behind', { foreground: { windowId: '5', processId: 5 } }], ['no foreground', { foreground: null }], ['covered', { owner: { windowId: '5', processId: 5 } }], ['outside', { owner: null }],
+  ]
+  return changes.flatMap(([name, change]) => [
+    [name, change, { type: 'look' }], [name, change, { type: 'input', pointed: true }], [name, change, { type: 'input', pointed: false }],
+  ] as const)
+}
+
+/** 每一条都是真的照 TypeScript 那份算出来的，不是手写的答案。 */
+export function buildAgentExamples(): unknown {
+  const operable = inspectOperableWindow(inventoryWindow(), rules)
+  const target: AgentTarget | null = operable && 'target' in operable ? operable.target : null
+  if (!target) throw new Error('用例里的窗口应当能操作')
+  const texts = [...commandNames(), ...titles, ...typed]
+  return {
+    text: [...new Set(texts)].filter((value) => /[^\u4e00-\u9fff]/.test(value)).map((value) => [value, normalizeScreenText(value), compactScreenText(value)]),
+    commands: commandNames().map((value) => [value, findRiskWord(value), isHarmlessCommand(value)]),
+    statuses: [...stands, ...commandWords.chinese.flatMap((word) => [`已${word}`, `${word}状态`, `已${word}${word}`])].map((value) => [value, isStatusText(value)]),
+    retreats: retreatNames.flatMap((name) => dialogs.flatMap((dialog) => ([null, 'payment', 'delete'] as const).map((risk) => [name, dialog, risk, readRetreat(name, dialog, risk)]))),
+    screens: titles.map((value) => [value, findSensitiveScreenText(value)]),
+    ownDirectory: ownProgram.installDirectory,
+    programs: programs().map((facts) => {
+      const { executablePath, originalName, productName, description, companyName, signer, windowClass } = facts
+      return [withoutNulls({ executablePath, originalName, productName, description, companyName, signer, windowClass }), classifyBlockedProgram(facts, ownProgram)?.group ?? null]
+    }),
+    identities: identities().map((facts) => {
+      const { executablePath, signer, signatureTrusted, digest } = facts
+      const found = buildProgramIdentity(facts)
+      return [{ executablePath, signer, signatureTrusted, digest }, found && { program: found.program, signer: found.signer, digest: found.digest }]
+    }),
+    formulas: typed.flatMap((text) => existing.map(([before, replace]) => [text, before, replace, mayReachOutside(text, before, replace)])),
+    risks: actions().map((action) => {
+      const risk = classifyActionRisk(action)
+      return [shortAction(action), risk.level === 'plain' ? null : risk.level === 'confirm' ? risk.kind : risk.reason]
+    }),
+    target,
+    /** 下面每一条只写跟它不一样的那几项。 */
+    seen: observation(),
+    targets: targets().map(([name, change, action]) => {
+      const verdict = checkTarget(target, observation(change), action, rules)
+      return [name, change, action, verdict.ok ? null : verdict.code]
+    }),
+  }
+}
+
+/** 一项一行，改了什么在提交里看得清。 */
+export function formatAgentFile(value: unknown): string {
+  function lines(item: unknown, depth: number): string {
+    if (depth === 0 || typeof item !== 'object' || item === null) return JSON.stringify(item)
+    const indent = '  '
+    const parts = Array.isArray(item) ? item.map((entry) => lines(entry, depth - 1)) : Object.entries(item).map(([key, entry]) => `${JSON.stringify(key)}: ${lines(entry, depth - 1)}`)
+    if (parts.length === 0) return JSON.stringify(item)
+    const [open, close] = Array.isArray(item) ? '[]' : '{}'
+    return `${open}\n${parts.map((part) => part.split('\n').map((line) => `${indent}${line}`).join('\n')).join(',\n')}\n${close}`
+  }
+  return `${lines(value, 2)}\n`
+}
