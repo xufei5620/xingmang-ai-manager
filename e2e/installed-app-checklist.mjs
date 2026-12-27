@@ -7,7 +7,7 @@
 // 账号站和模型都是假的（verify-app-fixture.cjs）。只有「装工具」那一段真连 npm 官方源和几个下载地址，
 // 所以那一段不放进随合并必过的检查里，只在手动点的那一次跑。
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import http from 'node:http'
@@ -17,7 +17,6 @@ import { greeting, openApplication, prepareSandbox, projectRoot, signIn, waitVis
 import { createSmokeRuntime } from './smoke-runtime.mjs'
 
 const require = createRequire(import.meta.url)
-const { extractAll } = require('@electron/asar')
 const { parseOptions } = require('../scripts/installed-app-support.cjs')
 const { buildImageAnswer } = require('./verify-app-fixture.cjs')
 
@@ -31,7 +30,7 @@ const chatAnswer = '你好，我可以帮你写代码、改文件、整理资料
 const runtime = createSmokeRuntime({ name: 'installed-app-checklist', totalBudgetMs: 20 * 60_000 })
 const { stepBudgetMs, progress, withDeadline, run } = runtime
 const results = []
-let appRoot
+const appRoot = path.join(path.resolve(options['--resources']), 'app.asar')
 let shots = 0
 let current = null
 
@@ -43,6 +42,7 @@ async function check(name, body) {
   } catch (error) {
     if (current) {
       await capture(current, `没过-${name}`)
+      await describeScreen(current)
       // 没过的那一步可能留着菜单、弹窗，别挡住下一步。
       await current.keyboard.press('Escape').catch(() => undefined)
       await current.keyboard.press('Escape').catch(() => undefined)
@@ -58,10 +58,26 @@ async function capture(page, name) {
   await withDeadline(`screenshot ${name}`, stepBudgetMs, () => page.screenshot({ path: file, animations: 'disabled' })).catch(() => undefined)
 }
 
+/** 没过的时候把屏幕上的字和几家工具的状态写进日志：截图要另外下载，日志当场就看得到。 */
+async function describeScreen(page) {
+  await withDeadline('describe', 30_000, async () => {
+    process.stderr.write(`屏幕上：${oneLine(await page.evaluate(() => document.body.innerText)).slice(0, 700)}\n`)
+    const answer = await page.evaluate(() => window.xingmangUi.chat.listProviders())
+    process.stderr.write(`工具状态：${answer.ok ? answer.data.providers.map(({ id, availability, unavailableReason }) => `${id} ${availability} ${unavailableReason ?? ''}`).join('；') : JSON.stringify(answer.error)}\n`)
+  }).catch((error) => process.stderr.write(`看不到屏幕：${error.message}\n`))
+}
+
+/** 运行日志本来就脱敏；只挑出错和装工具的几行。 */
+async function printLog(file) {
+  const lines = (await fs.readFile(file, 'utf8').catch(() => '')).split('\n').filter((line) => /"level":"(error|warn)"|cli\.install|agents\.|first_run|native-chat/.test(line))
+  for (const line of lines.slice(-60)) process.stderr.write(`日志 ${line.slice(0, 420)}\n`)
+}
+
 /** 一段用一台「新电脑」：自己的用户目录和数据目录，用完就删。 */
 async function withComputer(section, launch, body) {
   if (only && !only.includes(section)) return
   const profile = await prepareSandbox()
+  const resultsBefore = results.length
   await fs.mkdir(path.join(profile.userHome, 'Documents'))
   await fs.mkdir(path.join(profile.userHome, 'Pictures'))
   const computer = {
@@ -69,7 +85,7 @@ async function withComputer(section, launch, body) {
     session: null,
     get page() { return this.session.page },
     async open(fixture = {}) {
-      this.session = await openApplication(profile, { appRoot, ...launch, fixture: { chatAnswer, ...launch.fixture, ...fixture } }, runtime)
+      this.session = await openApplication(profile, { appRoot, ...launch, fixture: { chatAnswer, packagedOutput: true, ...launch.fixture, ...fixture } }, runtime)
       current = this.session.page
       return current
     },
@@ -92,6 +108,7 @@ async function withComputer(section, launch, body) {
     if (computer.session) await capture(computer.page, `${section}-没走下去`)
   } finally {
     await computer.session?.close().catch(() => undefined)
+    if (results.slice(resultsBefore).some(({ passed }) => !passed)) await printLog(path.join(profile.userData, 'logs', 'runtime.jsonl'))
     await fs.copyFile(path.join(profile.userData, 'logs', 'runtime.jsonl'), path.join(out, `${section}-runtime.jsonl`)).catch(() => undefined)
     await fs.rm(profile.sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }).catch(() => undefined)
   }
@@ -198,7 +215,8 @@ const busy = /正在|等待|排队/
 async function installSection() {
   const proxy = await startCuttableProxy()
   try {
-    await withComputer('install', { fixture: { toolDownloads: true, downloadProxy: proxy.address } }, async (computer) => {
+    proxy.setCut(true)
+    await withComputer('install', { fixture: { toolDownloads: false, downloadProxy: proxy.address } }, async (computer) => {
       const { page, session } = computer
       const install = (name) => agentCard(page, name).getByRole('button', { name: /^(安装|重试)/ }).first().click()
       const describe = async (name) => {
@@ -206,16 +224,18 @@ async function installSection() {
         const home = await readHome(page, name)
         return { agent, home, text: `「AI 智能体」写“${agent}”，首页菜单写“${home.menu}”，首页底边写“${home.bar}”` }
       }
-      let installable = true
-      await check('装工具：没装过的电脑，两页都写没装', async () => {
+      // 第一次登录会自己开始装，这时网是断的，等它停下来再一条条走。
+      await check('装工具：刚登录就断着网，自动安装停下以后两页都说没装', async () => {
+        await openPage(page, 'AI 智能体')
+        await watchAgent(page, 'Codex', (text) => !busy.test(text), 180_000)
         const state = await describe('Codex')
         await capture(page, '没装过-首页')
-        installable = /安装/.test(state.agent)
-        assert.ok(installable && !/开始使用/.test(state.agent), state.text)
-        assert.match(state.home.menu, /未安装/, state.text)
+        assert.match(state.agent, /安装|重试/, state.text)
+        assert.match(`${state.home.menu} ${state.home.bar}`, /安装/, state.text)
         return state.text
       })
-      if (!installable) return
+      await session.setFixture({ toolDownloads: true })
+      proxy.setCut(false)
 
       await check('装工具：装到一半断网，两页写的一样，能重试', async () => {
         await openPage(page, 'AI 智能体')
@@ -291,17 +311,34 @@ async function openLatestTalk(page) {
   await page.waitForTimeout(1_200)
 }
 
+/** 刚打开时工具还在查版本，这一家先是灰的；最多等两分钟。 */
 async function pickProvider(page, name) {
-  await page.locator('.composer button.provider').first().click()
-  await page.getByRole('menuitemradio', { name }).click()
+  const startedAt = Date.now()
+  for (;;) {
+    await page.locator('.composer button.provider').first().click()
+    const row = page.getByRole('menuitemradio', { name })
+    await row.waitFor()
+    if (await row.isEnabled()) {
+      await row.click()
+      progress(`选上 ${name}，等了 ${Math.round((Date.now() - startedAt) / 1000)} 秒`)
+      return
+    }
+    const words = oneLine(await row.innerText())
+    await page.keyboard.press('Escape')
+    assert.ok(Date.now() - startedAt < 120_000, `两分钟了，首页还选不上 ${name}：${words}`)
+    await page.waitForTimeout(2_000)
+  }
 }
 
-/** 像 WPS、杀毒软件那样占着文件：Windows 上别的程序读不了也换不掉；Mac、Linux 没有这回事，改成目录不让写。 */
+/** 像 WPS、杀毒软件那样占着文件：Windows 上别的程序读不了也换不掉；Mac 上给文件加锁定，同样换不掉。 */
 async function holdFiles(directory) {
-  if (process.platform !== 'win32') {
-    await fs.chmod(directory, 0o500)
-    return () => fs.chmod(directory, 0o700)
+  if (process.platform === 'darwin') {
+    const files = (await fs.readdir(directory)).map((name) => path.join(directory, name))
+    const setLocked = (locked) => { execFileSync('/usr/bin/chflags', [locked ? 'uchg' : 'nouchg', ...files]) }
+    setLocked(true)
+    return async () => setLocked(false)
   }
+  if (process.platform !== 'win32') return async () => undefined
   const command = `$held = Get-ChildItem -LiteralPath '${directory.replaceAll("'", "''")}' -File | ForEach-Object { [IO.File]::Open($_.FullName, 'Open', 'Read', 'None') }; Write-Output 'held'; Start-Sleep -Seconds 300`
   const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   const holder = spawn(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], { stdio: ['ignore', 'pipe', 'inherit'] })
@@ -397,6 +434,20 @@ async function writeOnBoard(page, text) {
   await page.waitForTimeout(300)
 }
 
+/** 软件自己挑的位置：Windows 上可能是别的盘，不一定在用户目录里。 */
+async function findMediaFolder(profile) {
+  const registry = JSON.parse(await fs.readFile(path.join(profile.userData, 'media-roots', 'v1', 'xm-account', 'user-7', 'roots.json'), 'utf8'))
+  const { pathHint } = registry.locations.find(({ rootId }) => rootId === registry.activeRootId)
+  const found = []
+  for (const drive of process.platform === 'win32' ? ['C:\\', 'D:\\', 'E:\\'] : ['/']) {
+    const folder = path.join(drive, pathHint)
+    const stats = await fs.stat(folder).catch(() => null)
+    if (stats) found.push({ folder, made: stats.birthtimeMs })
+  }
+  assert.ok(found.length > 0, `找不到素材文件夹：${pathHint}`)
+  return found.sort((left, right) => right.made - left.made)[0].folder
+}
+
 const countImageCalls = async (session) => (await session.calls()).filter(({ route }) => route.startsWith('/v1/images/')).length
 
 async function canvasSection() {
@@ -434,7 +485,7 @@ async function canvasSection() {
       await newBoard(page)
       await writeOnBoard(page, '备份那天写的')
       await page.waitForTimeout(4_000)
-      const folder = path.join(profile.userHome, '星芒AI素材')
+      const folder = await findMediaFolder(profile)
       const backup = path.join(profile.userHome, '备份的素材')
       await fs.cp(folder, backup, { recursive: true })
       await writeOnBoard(page, '备份以后写的')
@@ -504,7 +555,10 @@ async function filesSection() {
     const bad = ['空的.png', '太大.png', '改了后缀.png']
     const places = {
       首页: {
-        open: () => openPage(page, '首页'),
+        async open() {
+          await openPage(page, '首页')
+          await pickProvider(page, 'Codex')
+        },
         async add() {
           await page.locator('.composer-add').first().click()
           await page.getByRole('menuitem', { name: /上传图片/ }).click()
@@ -626,19 +680,11 @@ async function promptsSection() {
 
 async function main() {
   await fs.mkdir(out, { recursive: true })
-  // 没打包的 Electron 会往程序目录里建 output 存作品，目录在 asar 里就建不成，所以拆开跑；代码一个字不变。
-  const unpacked = await prepareSandbox()
-  appRoot = path.join(unpacked.sandbox, 'app')
-  extractAll(path.join(path.resolve(options['--resources']), 'app.asar'), appRoot)
-  try {
-    if (!only || only.includes('install')) await installSection()
-    await draftsSection()
-    await canvasSection()
-    await filesSection()
-    if (!only || only.includes('prompts')) await promptsSection()
-  } finally {
-    await fs.rm(unpacked.sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }).catch(() => undefined)
-  }
+  if (!only || only.includes('install')) await installSection()
+  await draftsSection()
+  await canvasSection()
+  await filesSection()
+  if (!only || only.includes('prompts')) await promptsSection()
   const lines = results.map(({ name, passed, note }) => `- ${passed ? '过了' : '**没过**'}　${name}\n  ${note}`)
   const report = `# 照单子走一遍（${process.platform}）\n\n${lines.join('\n')}\n`
   await fs.writeFile(path.join(out, 'report.md'), report)

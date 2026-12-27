@@ -434,6 +434,12 @@ function boot(config) {
     manifest.exports = { ...require(manifestPath), xingmangPackageSite: 'api' }
     require.cache[manifestPath] = manifest
   }
+  // 开发版 Electron 会把作品存进程序目录的 output，程序在 app.asar 里就存不了；照装好的那样存「文档」。
+  if (config.packagedOutput) {
+    const location = require(path.join(config.projectRoot, 'dist-electron', 'ai-output-location.js'))
+    const resolveAiOutputRoot = location.resolveAiOutputRoot
+    location.resolveAiOutputRoot = (options) => resolveAiOutputRoot({ ...options, isPackaged: true })
+  }
   require(config.entry)
 }
 
