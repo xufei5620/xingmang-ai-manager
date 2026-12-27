@@ -43,7 +43,9 @@ function toFailure({ reason, diskSpace, task, installed, shortLabel, title, deta
     })
   return {
     kind: 'failed', shortLabel: copy.title, title: copy.title, detail: copy.detail ?? detail,
-    retryLabel: copy.actions.find(({ id }) => id === 'install')?.label, ...kept,
+    retryLabel: copy.actions.find(({ id }) => id === 'install')?.label,
+    restartLabel: copy.actions.find(({ id }) => id === 'restart')?.label,
+    ...kept,
   }
 }
 

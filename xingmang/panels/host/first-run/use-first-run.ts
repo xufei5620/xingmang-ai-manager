@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
+import type { DeviceNoticesDomainService } from '../../../core/device-notices-contract'
 import type { FirstRunDomainService, FirstRunSnapshot } from '../../../core/first-run-contract'
 import { readInstallView } from '../../pages/first-run/install-copy'
 import type { InstallActions, InstallTarget, InstallView, PendingBalance } from '../../pages/first-run/types'
@@ -10,6 +11,16 @@ import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 import { describeMissingProvider } from '../chat/provider-options'
 import { useFirstRunSnapshot } from './first-run-session'
 import { createPendingControl, type PendingControl, type PendingControlOptions } from './pending-control'
+
+declare module '../bridge' {
+  interface UiDomainApis { readonly deviceNotices: UiDomainApi<DeviceNoticesDomainService> }
+}
+
+/** 装完要重启电脑才能用的那颗按钮。有事没做完时由主进程先问。 */
+export async function restartComputer(api: Pick<UiDomainApi<DeviceNoticesDomainService>, 'restartComputer'>, notify: (text: string) => void): Promise<void> {
+  const result = await api.restartComputer().catch(() => null)
+  if (!result?.ok) notify(result?.error.customerMessage ?? '没能重启电脑，请从系统菜单里重启')
+}
 
 export interface FirstRunHome {
   readonly snapshot: FirstRunSnapshot
@@ -36,6 +47,7 @@ export function pickHomeInstall(home: Pick<FirstRunHome, 'snapshot' | 'target' |
 
 interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'onOpenConversation' | 'onOpenPending' | 'onLeavePending'> {
   readonly firstRun: UiDomainApi<FirstRunDomainService> | undefined
+  readonly deviceNotices: UiDomainApi<DeviceNoticesDomainService> | undefined
   readonly chat: ChatSession | null
   readonly chatState: ChatSessionState
   /** 读不到就是 null，不能当成 0。 */
@@ -44,7 +56,7 @@ interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'on
 
 /** 第一次打开这一段在首页的样子。`firstRun` 没接通、还没读到时是 null，首页照平常那样用。 */
 export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | null {
-  const { firstRun, chat, chatState, balance } = options
+  const { firstRun, deviceNotices, chat, chatState, balance, notify } = options
   const snapshot = useFirstRunSnapshot(firstRun)
   const latest = useRef({ options, snapshot })
   latest.current = { options, snapshot }
@@ -99,8 +111,8 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
     target: toTarget(provider),
     notice,
     install: view ?? { status: 'missing' },
-    // 软件不能替客户重启电脑，也还没有检测网络、查看步骤的页面，这几个按钮不摆。
-    actions: { onInstall: () => control.install() },
+    // 还没有检测网络、查看步骤的页面，那两颗按钮不摆。
+    actions: { onInstall: () => control.install(), ...(deviceNotices && { onRestart: () => restartComputer(deviceNotices, notify) }) },
     balance: balance === null || amount === null ? undefined : { amount: balance, state: blockedBalance.current !== null && amount > blockedBalance.current ? 'recharged' : 'empty' },
   }
 }

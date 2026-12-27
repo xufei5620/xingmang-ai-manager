@@ -17,6 +17,7 @@ import type {
   UiUpdateSettingsInput,
 } from '../../ui-bridge/core/settings-contract'
 import { resolveRememberedWorkspace, shouldRememberWorkspace } from '../../workspace-guard'
+import { createSettingsMessages } from './settings-messages'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 type NotificationSetting = Extract<UiSettingKey, `notify${string}`>
@@ -161,7 +162,17 @@ export function createSettingsRuntime(
     }
   }
 
+  const messages = createSettingsMessages({
+    readStored: () => systemService.readStoredConfig(),
+    updateStored: (update) => systemService.updateStoredConfig(update),
+    readUsageSharing() {
+      const state = readPlatform()?.getState()
+      return state ? state.preferences.privacy?.anonymousUsage !== false : null
+    },
+  })
+
   function emit(): void {
+    messages.refresh()
     if (listeners.size === 0) return
     const event: UiSettingsChangedEvent = { type: 'settings-changed', snapshot: buildSnapshot() }
     for (const listener of listeners) listener(event)
@@ -255,9 +266,13 @@ export function createSettingsRuntime(
         return () => listeners.delete(listener)
       },
     },
+    messages,
+    toolNoticed: () => messages.refresh(),
+    accountChanged: ({ userChanged }) => { if (userChanged) messages.forget() },
     dispose() {
       unsubscribePlatform?.()
       unsubscribePlatform = null
+      messages.dispose()
       listeners.clear()
     },
   }

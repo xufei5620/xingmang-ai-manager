@@ -494,6 +494,33 @@ export async function resolveRecoveryAsset(root: RecoveryRoot, deliveryId: strin
   invalid()
 }
 
+export interface EarlierRecoveryRoots {
+  /** Newest first. Read only; `assertCurrent` belongs before and after every read. */
+  readonly roots: readonly { readonly root: RecoveryRoot; readonly assertCurrent: () => void }[]
+  /** At least one earlier folder is not there now, or could not be verified. */
+  readonly absent: boolean
+}
+
+/** The folders this account used before the active one, each one verified the same way as the active one. */
+export async function openEarlierRecoveryRoots(active: RecoveryRoot): Promise<EarlierRecoveryRoots> {
+  const registry = registries.get(active) ?? invalid()
+  if (active.rootId !== registry.activeRootId) invalid()
+  const roots: { root: RecoveryRoot; assertCurrent: () => void }[] = []
+  for (const id of registry.fallbackRootIds) {
+    const directory = registry.directories.get(id)
+    if (!directory || !recoveryDirectoryExists(directory)) continue
+    try {
+      const root = await openRoot(registry, id)
+      roots.push({ root, assertCurrent: (registries.get(root) ?? invalid()).assertCurrent })
+    } catch {
+      // One damaged or half connected folder must not hide the others.
+      registry.assertCurrent()
+    }
+  }
+  registry.assertCurrent()
+  return { roots, absent: roots.length < registry.fallbackRootIds.length }
+}
+
 // Called after verifying the published file's digest under both locks. This
 // only installs a missing immutable row. It never updates an existing one.
 export async function registerRecoveryAsset(

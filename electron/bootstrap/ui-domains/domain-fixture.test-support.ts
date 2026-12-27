@@ -23,6 +23,8 @@ export function createDomainFixture<TService extends object>(options: {
     isDestroyed: () => false,
     webContents: { isDestroyed: () => false, getURL: () => frame.url, mainFrame: frame },
   }
+  const windowState = { focused: false }
+  Object.assign(mainWindow, { isVisible: () => true, isMinimized: () => false, isFocused: () => windowState.focused })
   const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>()
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const accountWork = createAccountWorkGate({
@@ -68,6 +70,7 @@ export function createDomainFixture<TService extends object>(options: {
     host,
     handlers,
     runtimeLog,
+    windowState,
     events: () => send.mock.calls.filter(([channel]) => channel === `xingmang-ui:${definition.id}.event`).map(([, payload]) => payload as unknown),
     call: async (name: string, ...input: unknown[]) => (
       handlers.get(`xingmang-ui:${definition.id}.${name}`)!(trusted, lease?.sessionRevision ?? null, ...input) as unknown

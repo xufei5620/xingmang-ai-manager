@@ -56,7 +56,7 @@ describe('install bar', () => {
 describe('waiting conversation', () => {
   it('says the waiting message will not survive a restart', () => {
     const html = renderConversation({ install: { status: 'restart' } })
-    expect(html).toContain('待发送的内容不会保留，请先复制')
+    expect(html).toContain('待发送的内容会放回首页输入框')
     expect(html).toContain('立即重启')
   })
 

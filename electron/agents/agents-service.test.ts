@@ -2,7 +2,10 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
 import type { ActiveProviderId } from '../catalog'
-import { InstallCancelledError } from '../install-cancellation'
+import { InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
+import type { IpcHandlerContext } from '../ipc/handlers/context'
+import { registerExternalClientHandlers } from '../ipc/handlers/external-clients'
+import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { RendererMessageTarget } from '../system-service'
 import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
@@ -160,6 +163,65 @@ describe('agents service', () => {
     for (const finish of looks) finish()
   })
 
+  it.each(['claude', 'codex', 'grok', 'codex-desktop', 'claude-desktop', 'workbuddy'] as const)(
+    'honours immediate cancellation during the account check for %s and keeps the next install independent',
+    async (toolId) => {
+      const checking = deferred<void>()
+      const writing = deferred<void>()
+      const registry = new InstallCancellationRegistry()
+      const install = vi.fn(async () => {
+        const handle = registry.begin(toolId)
+        handle.seal('正在写入程序文件，无法取消。')
+        try { await writing.promise } finally { handle.release() }
+      })
+      const cancel = vi.fn(() => registry.cancel(toolId))
+      const operations: Record<string, Handler> = {
+        'external-clients:scan': () => ['claudeDesktop', 'workbuddy'].map((tool) => ({ tool, installed: false })),
+      }
+      const registerTrustedHandler: IpcHandlerContext['registerTrustedHandler'] = (channel, handler) => {
+        if (channel.includes('install') && !channel.includes('uninstall')) {
+          operations[channel] = (args, target) => handler({ sender: target } as Parameters<typeof handler>[0], ...args)
+        }
+      }
+      const ctx = {
+        registerTrustedHandler, assertInstallAccount: () => checking.promise,
+        options: { runtimeLog: { log: vi.fn(), exception: vi.fn() } },
+        service: {
+          installCli: install, installCodexDesktop: install, installExternalClient: install,
+          cancelCliInstall: cancel, cancelCodexDesktopInstall: cancel, cancelExternalClientInstall: cancel,
+        },
+      } as unknown as IpcHandlerContext
+      registerToolHandlers(ctx)
+      registerExternalClientHandlers(ctx)
+      const app = createFixture(operations)
+      app.installed.delete('claude')
+      await app.service.getSnapshot()
+      await vi.waitFor(async () => expect(await app.statusOf(toolId)).toMatchObject({ kind: 'not-installed' }))
+      try {
+        expect(await app.service.install({ toolIds: [toolId] })).toMatchObject({ ok: true })
+        const result = await app.service.cancelInstall({ toolId })
+        checking.resolve()
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(install).not.toHaveBeenCalled()
+        expect(cancel).not.toHaveBeenCalled()
+        expect(result).toMatchObject({ ok: true })
+        expect(await app.statusOf(toolId)).toMatchObject({ kind: 'not-installed' })
+        expect(app.whenReady).not.toHaveBeenCalled()
+        expect(app.notices()).toEqual([])
+
+        await app.service.install({ toolIds: [toolId] })
+        await vi.waitFor(() => expect(install).toHaveBeenCalledTimes(1))
+        expect(await app.service.cancelInstall({ toolId })).toMatchObject({
+          ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '正在写入程序文件，无法取消。' },
+        })
+      } finally {
+        checking.resolve()
+        writing.resolve()
+        await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+      }
+    },
+  )
+
   it('installs only what is missing, and never starts the same tool twice', async () => {
     const gate = deferred<void>()
     const fixture = createFixture({ 'cli:install': () => gate.promise })
@@ -198,6 +260,27 @@ describe('agents service', () => {
     await fixture.service.install({ toolIds: ['codex'] })
     await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toEqual({ kind: 'not-installed' }))
     expect(fixture.runtimeLog.log).toHaveBeenCalledWith('info', 'maintenance', 'agents.task.stopped', expect.any(String), { tool: 'codex', task: 'install' })
+  })
+
+  it('reports how an install or an update ended, but not one the customer cancelled', async () => {
+    const onInstallFinished = vi.fn()
+    let failure: Error | null = null
+    const fixture = createFixture({ 'cli:install': () => { if (failure) throw failure; fixture.installed.add('codex') } }, undefined, { onInstallFinished })
+    await fixture.ready()
+    const install = async () => {
+      await fixture.service.install({ toolIds: ['codex'] })
+      await vi.waitFor(() => expect(fixture.service.activeCount()).toBe(0))
+    }
+    failure = new InstallCancelledError()
+    await install()
+    expect(onInstallFinished).not.toHaveBeenCalled()
+    failure = new Error('网络中断')
+    await install()
+    failure = null
+    await install()
+    expect(onInstallFinished.mock.calls).toEqual([
+      [{ name: 'Codex', task: 'install', succeeded: false }], [{ name: 'Codex', task: 'install', succeeded: true }],
+    ])
   })
 
   it('opens a tool in the remembered project, and stays silent when the customer backs out', async () => {
@@ -298,6 +381,40 @@ describe('agents service', () => {
     expect(fixture.confirmExpiredKey).toHaveBeenCalledTimes(1)
     expect(fixture.confirmReplacement).toHaveBeenCalledTimes(1)
   })
+
+  it.each(['missing-key', 'launch-failed', 'declined', 'no-folder', 'desktop'])(
+    'offers to replace the expired key again after an unsuccessful direct open (%s)',
+    async problem => {
+      const toolId = problem === 'desktop' ? 'codex-desktop' : 'claude'
+      const provider = problem === 'desktop' ? 'codex' : 'claude'
+      let first = true
+      const launch = vi.fn(() => {
+        if (first && (problem === 'launch-failed' || problem === 'desktop')) throw new Error('未能打开工具。')
+        return { declined: first && problem === 'declined' }
+      })
+      const fixture = createFixture({
+        'workspace:choose': () => first && problem === 'no-folder' ? null : '/work/project',
+        'cli:launch': launch,
+        'desktop:launch-codex': launch,
+      })
+      await fixture.ready()
+      if (problem === 'missing-key') fixture.config.providers.claude.hasApiKey = false
+      fixture.whenReady.mockResolvedValue({ status: 'needs-attention', reason: '原密钥已到期。', action: 'confirm-key' })
+      fixture.confirmExpiredKey.mockResolvedValueOnce('keep').mockResolvedValueOnce('replace')
+      fixture.confirmReplacement.mockImplementationOnce(async () => { fixture.whenReady.mockResolvedValueOnce({ status: 'ready' }) })
+      await fixture.service.launch({ toolId })
+      // launch accepts immediately. Drain the mocked picker and launch before the next click.
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(fixture.confirmExpiredKey).toHaveBeenCalledTimes(1)
+      expect(fixture.confirmReplacement).not.toHaveBeenCalled()
+      first = false
+      await fixture.service.launch({ toolId })
+      await vi.waitFor(() => expect(fixture.notices()).toHaveLength(problem === 'declined' || problem === 'no-folder' ? 1 : 2))
+      expect(fixture.confirmExpiredKey).toHaveBeenCalledTimes(2)
+      expect(fixture.confirmReplacement).toHaveBeenCalledWith(provider)
+      expect(fixture.notices().at(-1)).toContain('已打开')
+    },
+  )
 
   it('leaves an expired key alone when the account changed while the customer was being asked', async () => {
     const fixture = createFixture()

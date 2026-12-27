@@ -24,7 +24,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
   let current = start.getTime()
   const timers = new Set<{ callback: () => void; at: number }>()
   const files = new Map<string, string>()
-  const disk = { failing: false, writes: 0, refreshes: 0 }
+  const disk = { failing: false, writes: 0, refreshes: 0, onWrite: () => {} }
   const store: AutomationStore = {
     async read(owner) {
       const content = files.get(owner.userId)
@@ -36,6 +36,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
     async write(owner, state) {
       if (disk.failing) throw new Error('disk full')
       disk.writes += 1
+      disk.onWrite()
       files.set(owner.userId, JSON.stringify(state))
     },
     async refreshPrevious() {
@@ -479,6 +480,66 @@ describe('automation service', () => {
     expect(fixture.conversations.stopped.length).toBeGreaterThan(1)
     fixture.conversations.emit('conversation-1', { type: 'completed', text: '晚到的' })
     expect((await fixture.overview()).runs[0].status).toBe('stopped')
+  })
+
+  describe('while the conversation of an earlier attempt is still being picked up', () => {
+    async function continueSlowly() {
+      const { fixture, taskId } = await createWithTask()
+      await fixture.advanceTo(nine)
+      fixture.conversations.emit('conversation-1', { type: 'failed', reason: 'network', hasProgress: false })
+      const { runId } = (await fixture.overview()).runs[0]
+      let pickUp = () => {}
+      fixture.conversations.behavior.reconnect = () => new Promise((resolve) => { pickUp = () => resolve({ ok: true }) })
+      expect(await fixture.service.continueRun({ clientRequestId: requestId(5), runId })).toMatchObject({ ok: true })
+      await fixture.settle()
+      return { fixture, taskId, runId, pickUp: () => pickUp() }
+    }
+    type Service = ReturnType<typeof createFixture>['service']
+    const moments: Array<[string, (service: Service, ids: { taskId: string; runId: string }) => Promise<unknown>]> = [
+      ['stops it', (service, { runId }) => service.stopRun({ runId })],
+      ['turns the task off', (service, { taskId }) => service.setEnabled({ taskId, enabled: false })],
+      ['deletes the task', (service, { taskId }) => service.removeTask({ taskId })],
+      ['quits, and the quit is called off', (service) => service.suspend().then(() => service.switchAccount(alice))],
+      ['signs in as somebody else and comes back', (service) => service.switchAccount(bob).then(() => service.switchAccount(alice))],
+    ]
+
+    it.each(moments)('sends nothing when the customer %s, and exactly one request when they go on', async (_name, act) => {
+      const { fixture, taskId, runId, pickUp } = await continueSlowly()
+      await act(fixture.service, { taskId, runId })
+      pickUp()
+      await fixture.settle()
+      expect(fixture.conversations.sent).toHaveLength(1)
+      // 确定没发出去：不写「结果未确认」，也不算发过一次。
+      expect((await fixture.overview()).runs).toMatchObject([{ status: 'stopped', requestCount: 1, resume: 'retry' }])
+      fixture.conversations.behavior.reconnect = async () => ({ ok: true })
+      await fixture.service.continueRun({ clientRequestId: requestId(6), runId })
+      await fixture.settle()
+      expect(fixture.conversations.sent).toMatchObject([{}, { conversationId: 'conversation-1', clientRequestId: requestId(6), text: draft.content }])
+    })
+
+    it('gives up after a minute, and sends nothing when it answers after all', async () => {
+      const { fixture, pickUp } = await continueSlowly()
+      await fixture.advanceTo(new Date(2026, 11, 26, 9, 2))
+      pickUp()
+      expect((await fixture.overview()).runs).toMatchObject([{ status: 'failed', requestCount: 1, resume: 'retry' }])
+      expect(fixture.conversations.sent).toHaveLength(1)
+    })
+  })
+
+  it('does not call the result unknown when quitting begins while the request number is being stored', async () => {
+    const { fixture } = await createWithTask()
+    const { open } = fixture.conversations.behavior
+    fixture.conversations.behavior.open = (input) => {
+      fixture.disk.onWrite = () => {
+        fixture.disk.onWrite = () => {}
+        void fixture.service.suspend()
+      }
+      return open(input)
+    }
+    await fixture.advanceTo(nine)
+    await fixture.service.switchAccount(alice)
+    expect(fixture.conversations.sent).toHaveLength(0)
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'stopped', failureReason: 'app-restarted', requestCount: 0, resume: 'retry' }])
   })
 
   it('stops running work when the account changes and ignores what arrives late', async () => {

@@ -5,11 +5,30 @@ import { DataPage, type DataDialog } from './DataPage'
 import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
 import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
-import { describeUpdate } from './UpdatePage'
+import { describeUpdate, UpdatePage } from './UpdatePage'
 import { KeyboardPage } from './KeyboardPage'
 import { settleAction } from './use-settings-action'
 
 function doNothing() {}
+
+describe('update actions', () => {
+  it.each(['install', 'download'] as const)('hides the %s retry only for manual installation', step => {
+    function draw(manualInstallOnly: boolean) {
+      const state = {
+        status: 'failed' as const, version: '1.0.1', message: '请联系客服获取新版本安装包。', manualInstallOnly,
+        failedStep: step === 'install' ? 'install' as const : undefined,
+      }
+      return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+        checkOnStart downloadAutomatically runningTaskCount={0} onCancelDownload={doNothing} onCheck={doNothing}
+        onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    }
+    const html = draw(true)
+    expect(html).toContain('请联系客服获取新版本安装包。')
+    expect(html).toContain('更新内容')
+    expect(html).not.toMatch(/重新安装|重新下载/)
+    expect(draw(false)).toContain(step === 'install' ? '重新安装' : '重新下载')
+  })
+})
 
 async function succeed() {
   return { ok: true } as const

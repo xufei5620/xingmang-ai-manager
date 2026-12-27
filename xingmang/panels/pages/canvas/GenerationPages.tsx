@@ -8,7 +8,7 @@ import { PromptBar, type PromptReference } from './GenerationControls'
 import { spendTitle } from './generation-options'
 import { OutputTile, type OutputAction, type OutputRecovery } from './OutputTile'
 import { Picture } from './Picture'
-import { useSubmitOnce } from './use-submit-once'
+import { useSubmitOnceShown } from './use-submit-once'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationOutput, GenerationTurn, VideoTurn } from './types'
 
 interface PromptState {
@@ -42,15 +42,23 @@ interface TurnHeaderProps {
   actions: TurnActions
 }
 
+/** 点「停止」时最后一张可能正好做完，它就出现在鼠标底下。 */
+function RegenerateButton({ replacesStop, disabled, onRegenerate }: { replacesStop: boolean; disabled: boolean; onRegenerate(): void }) {
+  const once = useSubmitOnceShown(replacesStop)
+  return <Button variant="quiet" title={spendTitle('按这段描述再生成一次')} disabled={disabled} onClick={() => once(onRegenerate)}><Icon name="refresh-cw" size={15} />重新生成</Button>
+}
+
 function TurnHeader({ turn, outputs, options, actions }: TurnHeaderProps) {
-  const once = useSubmitOnce()
+  const waiting = outputs.some(isWaiting)
+  const [hadStop, setHadStop] = useState(waiting)
+  if (waiting && !hadStop) setHadStop(true)
   return (
     <div className="canvas-turn-header">
       {turn.referenceUrl && <Picture src={turn.referenceUrl} />}
       <b title={turn.detail}>{turn.prompt}</b>
-      {outputs.some(isWaiting)
+      {waiting
         ? <Button variant="quiet" onClick={() => actions.onStop(turn.id)}><Icon name="square" size={13} />停止</Button>
-        : outputs.every(({ status }) => status === 'done') && <Button variant="quiet" title={spendTitle('按这段描述再生成一次')} disabled={options.block !== undefined} onClick={() => once(() => actions.onRegenerate(turn.id))}><Icon name="refresh-cw" size={15} />重新生成</Button>}
+        : outputs.every(({ status }) => status === 'done') && <RegenerateButton replacesStop={hadStop} disabled={options.block !== undefined} onRegenerate={() => actions.onRegenerate(turn.id)} />}
     </div>
   )
 }

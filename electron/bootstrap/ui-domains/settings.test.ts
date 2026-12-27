@@ -87,6 +87,16 @@ function createFixture(options: { stored?: Partial<AppSettings>; site?: 'xm' | '
 }
 
 describe('settings domain', () => {
+  it('tells the message centre when a tool has something to say or a switch changed', async () => {
+    const f = createFixture()
+    const seen = vi.fn()
+    f.messages!.subscribe(seen)
+    f.toolNoticed!()
+    expect(seen).toHaveBeenLastCalledWith([expect.objectContaining({ key: 'sending:both', read: false })])
+    await f.service.updateSettings({ sendErrorReports: false, shareUsageStatistics: false })
+    expect(seen).toHaveBeenLastCalledWith([])
+  })
+
   it('reads both stored files as one set of settings', async () => {
     const f = createFixture({ stored: { closeBehavior: 'tray', uiScale: '125', relayEndpointIds: { solov: 'direct', 'solov-api': 'primary' }, mirrorPolicy: 'official-first', workspace: '/home/lin/projects/site', standingInstructions: '用中文' } })
     await expect(f.service.getSettings()).resolves.toMatchObject({

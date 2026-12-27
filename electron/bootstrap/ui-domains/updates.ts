@@ -10,6 +10,9 @@ const maximumNotes = 40
 function readState(snapshot: UpdateSnapshot): UiUpdateState {
   const version = snapshot.availableVersion
   const message = snapshot.error?.message
+  const code = snapshot.error?.code
+  const manual = code === 'UPDATE_HANDOFF_BLOCKED' || code === 'UPDATE_SIGNATURE_REJECTED' || code === 'UPDATE_SIGNATURE_UNCONFIGURED'
+    ? { manualInstallOnly: true } : {}
   switch (snapshot.phase) {
     case 'checking': return { status: 'checking' }
     case 'downloading': {
@@ -24,15 +27,16 @@ function readState(snapshot: UpdateSnapshot): UiUpdateState {
       }
     }
     case 'downloaded':
-      // 装的那一步没成，安装包还在：照实说，按钮还是再装一次。
-      return message && snapshot.failedStep === 'install' ? { status: 'failed', version: version ?? '', message, failedStep: 'install' } : { status: 'ready', version: version ?? '' }
+      return message && snapshot.failedStep === 'install'
+        ? { status: 'failed', version: version ?? '', message, failedStep: 'install', ...manual }
+        : { status: 'ready', version: version ?? '' }
     case 'available':
     case 'cancelled':
       if (!version) return { status: 'current' }
       return snapshot.diskShortfall ? { status: 'failed', version, message: '磁盘空间不足，请清理后重新下载' } : { status: 'available', version }
     case 'error':
       return version && snapshot.failedStep !== 'check'
-        ? { status: 'failed', version, message: message ?? '下载失败，请重试' }
+        ? { status: 'failed', version, message: message ?? '下载失败，请重试', ...manual }
         : { status: 'check-failed', message: message ?? '检查更新失败，请重试' }
     case 'disabled':
       return { status: 'check-failed', message: message ?? '当前安装方式不支持自动更新' }

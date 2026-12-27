@@ -36,6 +36,18 @@ function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<
   }
   return draw(<CanvasBoard {...props} />)
 }
+it('says on a picture without an image where it is, and nothing once it is there', () => {
+  const lost: BoardNode = { ...picture, previewUrl: undefined, pictureProblem: 'elsewhere' }
+  expect(drawBoard({}, [lost])).toMatch(/图片在原来的素材文件夹里.*那块硬盘接回来后自动显示/)
+  expect(drawBoard({}, [lost])).not.toContain('拖入图片')
+  expect(drawBoard({}, [{ ...lost, pictureProblem: 'missing' }])).toContain('没有找到这张图片')
+  expect(drawBoard({}, [picture])).not.toContain('原来的素材文件夹')
+})
+it('offers to store a paid picture again instead of saying that it may have cost something', () => {
+  const html = drawBoard({}, [{ ...picture, previewUrl: undefined, assetId: undefined, state: 'unconfirmed', unsaved: true }])
+  expect(html).toMatch(/图片没有存下来.*已经生成并扣费，重新保存不会再扣.*重新保存/)
+  expect(html).not.toContain('可能已扣费')
+})
 /** 选中「海报」，再连上一段文字。 */
 function drawLinked(text: string, prompt: string): string {
   const note: BoardNode = { id: 'note', kind: 'text', title: '画面描述', x: 0, y: 300, width: 200, height: 88, text }

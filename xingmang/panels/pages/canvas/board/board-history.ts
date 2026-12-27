@@ -43,7 +43,7 @@ function applyEverywhere(history: BoardHistory, change: (document: BoardDocument
   return { ...history, past: history.past.map(change), present: change(history.present), future: history.future.map(change) }
 }
 
-export type NodeResult = Partial<Pick<BoardNode, 'state' | 'charge' | 'operationId' | 'assetId' | 'previewUrl' | 'mediaUrl' | 'durationLabel' | 'height' | 'width'>>
+export type NodeResult = Partial<Pick<BoardNode, 'state' | 'charge' | 'unsaved' | 'operationId' | 'assetId' | 'previewUrl' | 'mediaUrl' | 'durationLabel' | 'height' | 'width'>>
 
 /** 主程序送来的生成结果。 */
 export function applyResult(history: BoardHistory, nodeId: string, result: NodeResult): BoardHistory {

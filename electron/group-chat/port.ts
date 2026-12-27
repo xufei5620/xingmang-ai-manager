@@ -57,8 +57,11 @@ export interface GroupChatPort {
     readonly text: string
     readonly attachments: readonly ChatMessageAttachmentInput[]
   }): Promise<GroupChatSendOutcome>
-  /** closed 为 true 才能认定工具已经停下、不会再碰文件。 */
-  stop(input: GroupChatConversationInput): Promise<{ readonly closed: boolean }>
+  /**
+   * closed 为 true 才能认定工具已经停下、不会再碰文件。
+   * unsent 为 true 时，那句话还没交出去就作罢了：send 马上会回 rejected，由发送那边收尾。
+   */
+  stop(input: GroupChatConversationInput): Promise<{ readonly closed: boolean; readonly unsent?: boolean }>
   /** 停下并放开这个对话占着的文件夹，closed 为 true 才算放开了。记录还在，以后照样能接着发。 */
   close(input: GroupChatConversationInput): Promise<{ readonly closed: boolean }>
   respond(input: GroupChatConversationInput & { readonly response: GroupChatPendingResponse }): Promise<void>

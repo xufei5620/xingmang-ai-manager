@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Button } from '../../ui/controls'
+import { useDeliberateClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { ProviderLogo, type ProviderLogoName } from '../../ui/ProviderLogo'
 import { FailureLine } from './SettingsParts'
@@ -26,6 +27,12 @@ interface BackupDialogProps extends BackupHandlers {
   backups: ReadonlyArray<ToolBackup>
   limit: number
   onClose(): void
+}
+
+/** 它就出现在刚点过的那个「还原」的位置上。 */
+function ConfirmRestoreButton({ disabled, onConfirm }: { disabled: boolean; onConfirm(): void }) {
+  const accept = useDeliberateClick()
+  return <Button variant="primary" disabled={disabled} onClick={(event) => accept(event, onConfirm)}>还原</Button>
 }
 
 /** 还原前在原来那一行里再问一次，还原成功就关掉，由外面的提示条说结果。 */
@@ -58,7 +65,7 @@ export function BackupDialog({ backups, limit, onRestore, onBackUpNow, onClose }
             <div key={id} className="settings-row asking">
               <div className="settings-row-text"><span>还原到 {timeLabel}？</span>{warning && <small className="settings-backup-warning">{warning}</small>}<small>当前配置会先自动备份</small></div>
               <Button variant="quiet" autoFocus disabled={pending} onClick={() => setAskingId(undefined)}>取消</Button>
-              <Button variant="primary" disabled={pending} onClick={() => void submit(() => onRestore(id, warning !== undefined), onClose)}>还原</Button>
+              <ConfirmRestoreButton disabled={pending} onConfirm={() => void submit(() => onRestore(id, warning !== undefined), onClose)} />
             </div>
           )
           : (

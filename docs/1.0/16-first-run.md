@@ -92,7 +92,7 @@
                                                                        或点「撤回」→ 原文退回输入框)
 ```
 
-> **切号/登出强制收敛**：处于任意非终态时只要 `sessionRevision` 变化（切换账号/登出），状态立即进入 `discarded-on-account-change`，**0 次自动发送、0 次写入**，所有暂存附件引用随旧租约失效。
+> **切号/登出强制收敛**：处于任意非终态时只要 `sessionRevision` 变化（切换账号/登出），状态立即进入 `discarded-on-account-change`，**0 次自动发送**，所有暂存附件引用随旧租约失效。还没发出去的原话按账号留在这台电脑上，同一个账号下次来时放回首页输入框，由客户自己再点发送；不给别的账号，也不自动发。
 
 ### 3.2 每一步细节与安全防重
 
@@ -101,7 +101,7 @@
    - 客户点击发送后，原输入内容（文字 + 已附加的 `attachmentId` + `skillIds` + 所选 `folderId`）立刻上屏为一笔带状态标签的 **待发消息卡片**（或等效待发区），状态标为 **「`<工具名>` 安装中，装好后将自动发送…」**，紧挨提供两个动作：**「修改」** 与 **「撤回」**。
    - **单槽防重原则**：首次引导待发槽同一时刻最多接纳 **1 条** 待发消息；待发期间输入框暂锁定“新增第二条自动排队发送”（若客户想改主意，只需点 **「修改」** 在原草稿上编辑或点 **「撤回」** 退回输入框重编），防止客户误连点产生多次生成请求。
 2. **后端状态与「修改 / 撤回」语义**：
-   - 点发送时主进程**不调用** `chat.sendMessage`、**不分配**扣费请求号、**0 次向站点发生成 `POST`**；仅在主进程受控内存中按 `(siteId, userId, sessionRevision)` 登记 `pendingSend = { pendingSendId, targetProviderId, billingSourceKind, text, attachmentIds, skillIds, folderId, state: 'queued-for-install' }`。
+   - 点发送时主进程**不调用** `chat.sendMessage`、**不分配**扣费请求号、**0 次向站点发生成 `POST`**；在主进程内存中按 `(siteId, userId, sessionRevision)` 登记（原话、技能和所选文件夹的编号另在 `userData/first-run/unsent/` 按账号留一份，真正交出去之前先删掉，没删成就不发） `pendingSend = { pendingSendId, targetProviderId, billingSourceKind, text, attachmentIds, skillIds, folderId, state: 'queued-for-install' }`。
    - **客户点「修改」**：状态立刻切为 **`editing`**，原话与附件回填到可编辑状态；**关键约束：只要处于 `editing`，即使此时后台安装刚好完成变为 `ready`，系统也绝不抢发用户还没改完的句子**，直到用户点击「确认修改 / 保存待发」或「直接发送」。
    - **客户点「撤回」**：状态立刻切为 **`withdrawn`**，彻底取消自动发送队列并**把原话（含文字与附件引用）退回输入框保留**，方便继续改写或切换别的工具。
 3. **安装成功后自动续发的 4 道前检**：

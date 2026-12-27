@@ -48,9 +48,11 @@ describe('agents page view', () => {
     const view = readInstallView({ phase: 'failed', retryable: true, ...state } as FirstRunInstallState, false)
     const home = describeInstall(view!, 'Codex', 'windows')
     expect(shown).toMatchObject({ shortLabel: title, title: home.title, detail: home.detail })
-    // 首页现在只接了「安装」这一种按钮，要重启的两页都不摆。
+    // 要重启的，两页都给「立即重启」，不给「重试」：没重启之前再装一遍也用不了。
     expect(home.actions.find(({ id }) => id === 'install')?.label).toBe(retryLabel)
     expect(shown).toHaveProperty('retryLabel', retryLabel)
+    expect(shown).toHaveProperty('restartLabel', reason === 'needs-restart' ? '立即重启' : undefined)
+    expect(home.actions.find(({ id }) => id === 'restart')?.label).toBe(reason === 'needs-restart' ? '立即重启' : undefined)
   })
 
   it('writes how much space is missing when it is known, and says update when it was one', () => {

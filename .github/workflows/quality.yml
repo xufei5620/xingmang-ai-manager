@@ -64,6 +64,11 @@ jobs:
         if: github.event_name == 'push'
         run: sleep 600
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # 拉全部历史时连接偶尔卡住不动，git 自己会一直等到作业超时。一分钟几乎没有数据就断开，
+        # actions/checkout 会接着重拉，最多三次。
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -1405,6 +1410,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
         with:
           # 对照要读 base 上那份 cli-verified-versions.ts。
           fetch-depth: 0
@@ -1515,6 +1523,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
         with:
           # TruffleHog walks the change's own commits one by one, not the merge
           # result, so they and the base have to be in the checkout.

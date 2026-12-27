@@ -64,6 +64,18 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
   const ready = new Set<string>()
   /** 工具说做完了，却没能确认已经关掉、可能还在写文件的。先压着不说做完，关掉了再说。 */
   const held = new Map<string, EndEvent>()
+  /** 还没交出去的那几轮：正在接上对话、读图片。 */
+  const preparing = new Map<AbortController, string>()
+
+  /**
+   * 叫停、换账号、准备退出都要让还没交出去的作罢。对话那边不知道有它们，停不到；
+   * 不作罢的话，图片读完了会自己发出去，扣了钱，界面上写的却是已停止。返回有没有这样的一轮。
+   */
+  function abandon(conversationId?: string): boolean {
+    const own = [...preparing].filter(([, id]) => conversationId === undefined || id === conversationId)
+    for (const [controller] of own) controller.abort()
+    return own.length > 0
+  }
 
   function emit(event: GroupChatTurnEvent): void {
     for (const listener of listeners) listener(event)
@@ -110,6 +122,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
     if (event.type === 'account-reset') {
       // 上一次登录的都已经停下。没确认关掉的留着，换回来还要再关。
       ready.clear()
+      abandon()
       return
     }
     const { conversationId, turnId } = event
@@ -156,6 +169,11 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
     return images
   }
 
+  async function prepareSend(input: Parameters<GroupChatPort['send']>[0]): Promise<HostedChatResult<HostedChatImage[]>> {
+    const opened = await ensureReady(input)
+    return opened.ok ? { ok: true, data: await readImages(input.lease, input.attachments) } : opened
+  }
+
   const unsubscribe = port.subscribe(forward)
 
   return {
@@ -180,16 +198,26 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
     },
 
     async send(input): Promise<GroupChatSendOutcome> {
-      const { lease, conversationId, clientRequestId, text, attachments } = input
+      const { lease, conversationId, clientRequestId, text } = input
+      const controller = new AbortController()
+      const abandoned = new Promise<never>((_, reject) => {
+        controller.signal.addEventListener('abort', () => reject(new GroupChatError('CANCELLED')))
+      })
+      preparing.set(controller, conversationId)
       // 到 port.send 以前什么都没交出去，出错都算确定没发。
       let images: HostedChatImage[]
       try {
-        const opened = await ensureReady(input)
-        if (!opened.ok) return { status: 'rejected', failure: opened.error }
-        images = await readImages(lease, attachments)
+        // 作罢的不等它读完：读得再慢，点了停止也马上停。
+        const prepared = await Promise.race([prepareSend(input), abandoned])
+        // 刚读完就被叫停的，也算停了。
+        if (controller.signal.aborted) throw new GroupChatError('CANCELLED')
+        if (!prepared.ok) return { status: 'rejected', failure: prepared.error }
+        images = prepared.data
       } catch (error) {
         const { code, message } = error instanceof GroupChatError ? error : new GroupChatError('INVALID_INPUT', '附件无法读取，请重新添加')
         return { status: 'rejected', failure: { code, customerMessage: message, retryable: false } }
+      } finally {
+        preparing.delete(controller)
       }
       const result = await port.send({
         lease, conversationId, clientRequestId, text, permission: 'ask-every-write', ...(images.length > 0 ? { images } : {}),
@@ -198,8 +226,15 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       return result.outcome === 'not-sent' ? { status: 'rejected', failure: inGroup(result.error) } : { status: 'unknown' }
     },
 
-    stop: (input) => halt('stop', input),
-    close: (input) => halt('close', input),
+    async stop(input) {
+      const unsent = abandon(input.conversationId)
+      const halted = await halt('stop', input)
+      return unsent ? { ...halted, unsent } : halted
+    },
+    async close(input) {
+      abandon(input.conversationId)
+      return halt('close', input)
+    },
 
     async respond({ lease, conversationId, response }) {
       // 界面的回答原样带过来，内容由对话服务核对。
@@ -230,6 +265,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
     },
 
     dispose() {
+      abandon()
       unsubscribe()
       listeners.clear()
     },

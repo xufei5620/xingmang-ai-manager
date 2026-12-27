@@ -34,9 +34,11 @@ function createFixture(sources: Partial<Record<MessageSource, SourceMessages>>, 
     write: vi.fn(async ({ siteId, userId }, record) => { saved.set(`${siteId}-${userId}`, record) }),
   }
   const onError = vi.fn()
+  const arrived = vi.fn<(source: MessageSource, messages: readonly SourceMessage[]) => void>()
   const center = createMessageCenter({
     store,
     onError,
+    onArrived: arrived,
     sources: () => new Map(Object.entries(sources) as [MessageSource, SourceMessages][]),
     captureAccount() {
       const captured = lease
@@ -47,7 +49,7 @@ function createFixture(sources: Partial<Record<MessageSource, SourceMessages>>, 
   const events = vi.fn()
   center.service.subscribe(events)
   return {
-    center, store, saved, onError, events,
+    center, store, saved, onError, arrived, events,
     switchTo(next: UiAccountLease | null) {
       lease = next
       epoch += 1
@@ -294,5 +296,83 @@ describe('message read store', () => {
     const ids = mergeReadIds(Array.from({ length: 600 }, (_, index) => `a:${index}`), ['a:new'])
     expect(ids).toHaveLength(600)
     expect(ids.at(-1)).toBe('a:new')
+  })
+})
+
+describe('what arrives while the app is open', () => {
+  it('tells each new one once, not what was there before', async () => {
+    const bots = createSource([message('old')])
+    const fixture = createFixture({ bots })
+    await readItems(fixture)
+    expect(fixture.arrived).not.toHaveBeenCalled()
+    bots.push([message('old'), message('new')])
+    bots.push([message('new')])
+    // Answered, then back in the list: still the same one.
+    bots.push([])
+    bots.push([message('new'), message('old')])
+    expect(fixture.arrived.mock.calls).toEqual([['bots', [expect.objectContaining({ key: 'new' })]]])
+  })
+
+  it('says nothing about one that is read already', async () => {
+    const announcements = createSource([])
+    const bots = createSource([])
+    const fixture = createFixture({ announcements, bots }, new Map([['xm-7', { read: ['bots:seen'], firstSeen: {} }]]))
+    await readItems(fixture)
+    announcements.push([message('news', { category: 'announcement', read: true })])
+    bots.push([message('seen')])
+    expect(fixture.arrived).not.toHaveBeenCalled()
+  })
+
+  it('starts over for the next account', async () => {
+    const bots = createSource([message('first')])
+    const fixture = createFixture({ bots })
+    await readItems(fixture)
+    bots.read.mockResolvedValue([message('second')])
+    fixture.switchTo({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    await readItems(fixture)
+    expect(fixture.arrived).not.toHaveBeenCalled()
+  })
+
+  it('goes on when a notice cannot be raised', async () => {
+    const bots = createSource([])
+    const fixture = createFixture({ bots })
+    await readItems(fixture)
+    fixture.arrived.mockImplementationOnce(() => { throw new Error('no notifications') })
+    bots.push([message('a')])
+    expect(fixture.onError).toHaveBeenCalledWith('arrived', expect.any(Error))
+    bots.push([message('a'), message('b'), message('c')])
+    expect(fixture.arrived.mock.lastCall?.[1].map(({ key }) => key)).toEqual(['b', 'c'])
+    expect((await readItems(fixture)).unreadCount).toBe(3)
+  })
+})
+
+describe('opening a message from a notice', () => {
+  const target = { kind: 'page', page: 'bots' } as const
+
+  it('gives the one that was clicked last, once, and counts all it was about as read', async () => {
+    const fixture = createFixture({ bots: createSource([message('a'), message('b'), message('c')]) })
+    await readItems(fixture)
+    fixture.center.requestOpen({ kind: 'conversation', conversationId: 'c1' })
+    fixture.center.requestOpen(target, { source: 'bots', keys: ['b', 'c'] })
+    expect(fixture.events).toHaveBeenLastCalledWith({ type: 'open-requested', sessionRevision: 1 })
+    expect(await fixture.center.service.takeRequested()).toEqual({ ok: true, data: { target } })
+    expect(await fixture.center.service.takeRequested()).toEqual({ ok: true, data: { target: null } })
+    await vi.waitFor(async () => expect((await readItems(fixture)).items.map(({ id, unread }) => [id, unread])).toEqual([['bots:a', true], ['bots:b', false], ['bots:c', false]]))
+  })
+
+  it('opens a conversation that has no message of its own', async () => {
+    const fixture = createFixture({ bots: createSource([message('a')]) })
+    await readItems(fixture)
+    fixture.center.requestOpen({ kind: 'conversation', conversationId: 'c1' })
+    expect(await fixture.center.service.takeRequested()).toEqual({ ok: true, data: { target: { kind: 'conversation', conversationId: 'c1' } } })
+    expect((await readItems(fixture)).unreadCount).toBe(1)
+  })
+
+  it('never opens it for the next account', async () => {
+    const fixture = createFixture({ bots: createSource([]) })
+    await readItems(fixture)
+    fixture.center.requestOpen(target)
+    fixture.switchTo({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    expect(await fixture.center.service.takeRequested()).toEqual({ ok: true, data: { target: null } })
   })
 })

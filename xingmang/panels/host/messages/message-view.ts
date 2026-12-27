@@ -12,6 +12,8 @@ const looks: Readonly<Record<MessageSource, Pick<MessageEntry, 'icon' | 'tone' |
   chat: { ...taskLook, icon: 'message-circle' },
   mail: { icon: 'mail-open', tone: 'app', background: sidebarApps.find(({ id }) => id === 'mail')?.background },
   announcements: { icon: 'megaphone', tone: 'system' },
+  diagnostics: { icon: 'scan-search', tone: 'system' },
+  settings: { icon: 'settings-2', tone: 'system' },
 }
 
 export function toMessageEntry({ id, source, category, title, detail, at, unread }: MessageCenterItem): MessageEntry {

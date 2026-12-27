@@ -1,6 +1,7 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
+import { isRepeatedClick } from './deliberate-click'
 import { OverlayRootContext } from './Popover'
 import { useTopLayerKeys } from './use-top-layer-keys'
 
@@ -15,7 +16,7 @@ interface DialogProps {
   className?: string
   /** 没有底色，内容直接浮在变暗的窗口上。 */
   bare?: boolean
-  /** 点空白处也能关。要客户做决定的弹窗不开。 */
+  /** 点空白处也能关。要客户做决定的弹窗不开。双击打开它的那第二下不算。 */
   closeOnScrim?: boolean
   /** 不给就不能用 Esc 关。 */
   onClose?(): void
@@ -66,7 +67,7 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
   return createPortal(
     <div ref={layer} className={classNames('xm-dialog-layer', topPercent === undefined && 'centered')} style={style} onKeyDown={closeOnEscape}>
       {/* 点空白处不把焦点带走，正在填的输入框接着能打字。 */}
-      <div className="xm-dialog-scrim" onMouseDown={(event) => event.preventDefault()} onClick={closeOnScrim ? onClose : undefined} />
+      <div className="xm-dialog-scrim" onMouseDown={(event) => event.preventDefault()} onClick={closeOnScrim ? (event) => { if (!isRepeatedClick(event)) onClose?.() } : undefined} />
       {windowStrip}
       <div ref={panel} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={classNames(!bare && 'xm-dialog', className)} style={{ width: `min(${width}px, 100% - 48px)` }}>
         <OverlayRootContext.Provider value={nestedRoot}>{children}</OverlayRootContext.Provider>

@@ -1219,7 +1219,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       live.listening = false
       // 确定没送到。下一句要把这之前没送到的补上，也不能说成已经发出去了。
       member.sent = wasSent
-      settle(scope, group, member, live, { state: 'failed', hasProgress: false, failure: outcome.failure })
+      // 是自己叫停的，不说成失败。准备退出时对话那边报的是「账号已切换」，照着写客户会以为账号出了事。
+      if (signal.aborted) settle(scope, group, member, live, { state: closed ? 'interrupted' : 'stopped', hasProgress: false })
+      else settle(scope, group, member, live, { state: 'failed', hasProgress: false, failure: outcome.failure })
       return
     }
     for (const event of early) applyTurnEvent(scope, group, member, live, event)
@@ -1228,7 +1230,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     // 工具可能收到了、正在做。先让它停稳：没停稳就还算在忙，不派新活，换账号和退出时也不会漏掉它。
     member.state = 'stopping'
     emit(scope, group)
-    const stopped = await requestStop(target)
+    const { closed: stopped } = await requestStop(target)
     // 等的这会儿客户可能自己停下、又开了新的一轮，那就不归这里管了。
     if (live.latest !== signal) return
     if (stopped) {
@@ -1381,12 +1383,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     else settle(scope, group, member, live, { state: 'failed', hasProgress: event.hasProgress, failure: event.failure })
   }
 
-  async function requestStop(target: GroupChatConversationInput): Promise<boolean> {
+  async function requestStop(target: GroupChatConversationInput): ReturnType<GroupChatPort['stop']> {
     try {
-      return (await port.stop({ ...target, lease: controlLease(target.lease) })).closed
+      return await port.stop({ ...target, lease: controlLease(target.lease) })
     } catch (error) {
       log('stop', error)
-      return false
+      return { closed: false }
     }
   }
 
@@ -1405,9 +1407,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       live.stopUnconfirmed = false
       emit(scope, group)
       const { controller } = live
-      void requestStop(conversationInput(scope, group, member, member.conversationId, live.lease)).then((closed) => {
+      void requestStop(conversationInput(scope, group, member, member.conversationId, live.lease)).then(({ closed: stopped, unsent }) => {
         // 已经停下、却没等到它自己说一声的（例如换账号时整个关掉）。做完的那种正在存这一版，不归这里管。
-        if (!closed || !live.listening || live.controller !== controller) return
+        // 确定没发出去的也不在这里收尾，不然会写成「上次发送未确认结果」。
+        if (!stopped || unsent || !live.listening || live.controller !== controller) return
         // 这一轮就此作废。它迟到的消息不能算到下一轮头上。
         if (live.turnId !== null) live.finishedTurns.add(live.turnId)
         for (const event of live.earlyEvents ?? []) if ('turnId' in event) live.finishedTurns.add(event.turnId)

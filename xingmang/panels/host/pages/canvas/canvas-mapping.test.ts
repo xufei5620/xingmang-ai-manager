@@ -105,7 +105,7 @@ describe('canvas mapping', () => {
 
   it('hands the board the very same nodes until something about them changes', () => {
     const urls = new Map([['x', 'one']])
-    const paint = createBoardPainter((assetId) => urls.get(assetId ?? ''))
+    const paint = createBoardPainter((assetId) => urls.get(assetId ?? ''), () => undefined)
     const node = { id: 'a', kind: 'image' as const, title: '', x: 0, y: 0, width: 1, height: 1 }
     const history = startHistory({ nodes: [{ ...node, assetId: 'x' }, { ...node, id: 'b', assetId: 'y' }], edges: [] })
     const first = paint(history)
@@ -153,5 +153,51 @@ describe('canvas pictures', () => {
     pictures.get('a', 'preview')
     await Promise.resolve()
     expect(fetchImage).toHaveBeenCalledTimes(2)
+  })
+  it('shows pictures by itself once the drive they stayed on is back, asking for only one of them until then', async () => {
+    vi.useFakeTimers()
+    try {
+      let connected = false
+      const ids = ['a', 'b', 'c']
+      const fetchImage = vi.fn(async (assetId: string) => connected ? image(assetId) : 'elsewhere' as const)
+      // 跟真的一样：每说一次变了，界面就再画一遍。
+      const draw = () => ids.map((id) => pictures.get(id, 'thumbnail')?.dataUrl)
+      const pictures = createCanvasPictures(fetchImage, () => void draw())
+      draw()
+      await vi.advanceTimersByTimeAsync(100)
+      expect(ids.map(pictures.problem)).toEqual(['elsewhere', 'elsewhere', 'elsewhere'])
+      expect(fetchImage).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(fetchImage).toHaveBeenCalledTimes(4)
+      // 一直没接上，越看越少。
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(fetchImage).toHaveBeenCalledTimes(4)
+      connected = true
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(draw()).toEqual(['data:a', 'data:b', 'data:c'])
+      expect(ids.map(pictures.problem)).toEqual([undefined, undefined, undefined])
+      expect(fetchImage).toHaveBeenCalledTimes(7)
+      await vi.advanceTimersByTimeAsync(3_600_000)
+      expect(fetchImage).toHaveBeenCalledTimes(7)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('looks at once when the customer comes back to the window, and not at all for pictures that are nowhere', async () => {
+    let connected = false
+    const fetchImage = vi.fn(async (assetId: string) => assetId === 'gone' ? 'missing' as const : connected ? image(assetId) : 'elsewhere' as const)
+    const pictures = createCanvasPictures(fetchImage, () => undefined)
+    await pictures.load('gone', 'thumbnail')
+    pictures.get('gone', 'thumbnail')
+    pictures.lookAgain()
+    expect(fetchImage).toHaveBeenCalledOnce()
+    expect(pictures.problem('gone')).toBe('missing')
+    await pictures.load('a', 'thumbnail')
+    pictures.get('a', 'thumbnail')
+    connected = true
+    pictures.lookAgain()
+    await vi.waitFor(() => expect(pictures.get('a', 'thumbnail')).toEqual(image('a')))
+    expect(fetchImage).toHaveBeenCalledTimes(3)
   })
 })

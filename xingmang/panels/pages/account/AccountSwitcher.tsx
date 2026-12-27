@@ -1,5 +1,7 @@
+import { useState } from 'react'
 import { Avatar } from '../../ui/Avatar'
 import { Button, IconButton, MenuRow } from '../../ui/controls'
+import { isRepeatedClick, useDeliberateClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { PopoverCard } from '../../ui/Popover'
 import type { SavedAccount } from './types'
@@ -16,13 +18,28 @@ interface AccountSwitcherProps {
   asking?: { runningTaskCount: number; unsavedBoardCount?: number; onConfirm(): void; onCancel(): void }
   onBack(): void
   onSwitch(id: string): void
-  /** 当前这一个不能移除。 */
+  /** 当前这一个不能移除。已经问过客户了。 */
   onRemove(id: string): void
   onAdd(): void
 }
 
+/** 移除以后剩下的往上挪，连点会落到别的账号上，所以先问，写清是哪一个。 */
+function RemoveAccountAsk({ name, onConfirm, onCancel }: { name: string; onConfirm(): void; onCancel(): void }) {
+  const accept = useDeliberateClick()
+  return (
+    <PopoverCard>
+      <div className="account-switcher-ask" role="alertdialog" aria-label="移除账号" aria-describedby="account-switcher-remove">
+        <p id="account-switcher-remove">移除账号“{name}”？这台电脑上不再保存它的登录，以后使用要重新登录。</p>
+        <div><Button variant="quiet" autoFocus onClick={onCancel}>取消</Button><Button variant="primary" onClick={(event) => accept(event, onConfirm)}>移除</Button></div>
+      </div>
+    </PopoverCard>
+  )
+}
+
 /** 放在左下角的菜单里，跟账号菜单同一个位置。 */
 export function AccountSwitcher({ accounts, switchingId, failure, failureAction, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
+  const [removingId, setRemovingId] = useState<string>()
+  const removing = accounts.find(({ id }) => id === removingId)
   if (asking) {
     const { runningTaskCount, unsavedBoardCount = 0 } = asking
     return (
@@ -37,8 +54,21 @@ export function AccountSwitcher({ accounts, switchingId, failure, failureAction,
       </PopoverCard>
     )
   }
+  if (removing) {
+    return (
+      <RemoveAccountAsk
+        name={removing.name}
+        onConfirm={() => {
+          setRemovingId(undefined)
+          onRemove(removing.id)
+        }}
+        onCancel={() => setRemovingId(undefined)}
+      />
+    )
+  }
   return (
-    <>
+    // 换了一屏以后，双击的第二下会落在别的账号、「添加账号」上，这里一概不收。
+    <div className="account-switcher" onClickCapture={(event) => { if (isRepeatedClick(event)) event.stopPropagation() }}>
       <div className="account-switcher-title"><button type="button" className="xm-button quiet" onClick={onBack}><Icon name="chevron-left" size={18} />切换账号</button></div>
       <PopoverCard>
         {accounts.map((account) => (
@@ -48,12 +78,12 @@ export function AccountSwitcher({ accounts, switchingId, failure, failureAction,
               <span><b>{account.name}</b><small>{switchingId === account.id ? '正在切换' : account.expired ? '需要重新登录' : account.email}</small></span>
               {account.current && <Icon name="check" size={17} className="xm-menu-check" />}
             </button>
-            {!account.current && <IconButton icon="x" iconSize={16} label={`移除账号 ${account.name}`} title="移除账号" disabled={switchingId !== undefined} onClick={() => onRemove(account.id)} />}
+            {!account.current && <IconButton icon="x" iconSize={16} label={`移除账号 ${account.name}`} title="移除账号" disabled={switchingId !== undefined} onClick={() => setRemovingId(account.id)} />}
           </div>
         ))}
         {failure && <p className="account-switcher-failure" role="alert">{failure}{failureAction && <button type="button" className="xm-link" onClick={failureAction.onSelect}>{failureAction.label}</button>}</p>}
       </PopoverCard>
       <PopoverCard><MenuRow icon="user-plus" label="添加账号" onSelect={onAdd} /></PopoverCard>
-    </>
+    </div>
   )
 }

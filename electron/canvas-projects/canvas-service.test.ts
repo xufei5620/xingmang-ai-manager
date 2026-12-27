@@ -296,6 +296,19 @@ describe('canvas service: generating pictures', () => {
     expect(fixture.relay).toHaveBeenCalledTimes(1)
   })
 
+  it('says the picture is made and paid for each time it still cannot be written, never that no result was found', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const publish = vi.spyOn(results, 'publishGenerationResult').mockRejectedValue(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    const turn = dataOf(await service.generateImages(draw()))
+    await fixture.idle(host)
+    const said = { status: 'unsaved', customerMessage: '图片没有存下来。已经生成并扣费，重新保存不会再扣。' }
+    expect(lastTurn(events).outputs[0]).toMatchObject(said)
+    expect(dataOf(await service.checkOutput({ turnId: turn.turnId, outputId: turn.outputs[0].outputId })).outputs[0]).toMatchObject(said)
+    publish.mockRestore()
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
   it('does not leave a round on running when the drive goes away before the answer', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

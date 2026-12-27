@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { describeAiAssetDownloadFailure } from '../ai-asset-store'
 import {
-  GenerationNotSubmitted, generationUnresolvedMessage, type GenerationDesk, type GenerationSendContext,
+  GenerationNotSubmitted, generationLostMessage, generationUnresolvedMessage, type GenerationDesk, type GenerationSendContext,
 } from '../generation-desk'
 import type { GenerationRequest } from '../generation-records'
 import type { RecoveryRoot } from '../recovery-media-root'
@@ -383,9 +383,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         }
       }
       const shown = await refresh(account, turnId, place, projectId)
-      return message === null ? shown : {
-        ...shown, outputs: shown.outputs.map((output): CanvasOutput => output.outputId === outputId && isOpenStatus(output)
-          ? { ...output, customerMessage: message! } : output),
+      if (message === null) return shown
+      const reason = message
+      return {
+        ...shown, outputs: shown.outputs.map((output): CanvasOutput => {
+          if (output.outputId !== outputId || !isOpenStatus(output)) return output
+          // 已经做好、只是又没存上的，不能说成「还没有查到结果」。手上那份也没了、存不回来的才换一句。
+          return output.status === 'unsaved' && reason !== generationLostMessage ? output : { ...output, customerMessage: reason }
+        }),
       }
     },
 

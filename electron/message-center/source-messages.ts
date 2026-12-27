@@ -73,7 +73,10 @@ export function buildBotMessages(
     const key = `${companionId}:${identifyRun(run)}`
     // 正等着客户处理的，上面已经有一条了；后来又接着做的，前面那次停下不算结果。
     if (!title || !at || !botResults.has(outcome) || continued || waitingKeys.has(key) || askingRunIds.has(runId)) return []
-    return [{ key, category: 'task', title, detail: summary || (outcome === 'failed' ? '任务未完成' : '任务已完成'), at, target }]
+    return [{
+      key, category: 'task', title, detail: summary || (outcome === 'failed' ? '任务未完成' : '任务已完成'), at, target,
+      ...(outcome === 'failed' ? { interrupted: true as const } : {}),
+    }]
   })
   return [...waiting, ...results]
 }
@@ -101,20 +104,27 @@ export function buildAnnouncementMessages({ items }: Pick<AnnouncementsSnapshot,
   }])
 }
 
-function describeMember({ displayName, state, pendingRequest, finishedAt }: GroupChatMemberView, updatedAt: string): Pick<SourceMessage, 'key' | 'category' | 'detail' | 'at'> | null {
+function describeMember({ displayName, state, pendingRequest, finishedAt }: GroupChatMemberView, updatedAt: string): Pick<SourceMessage, 'key' | 'category' | 'detail' | 'at' | 'interrupted'> | null {
   if (pendingRequest && state === 'awaiting') {
     return { key: pendingRequest.requestId, category: 'waiting', detail: `${displayName} ${requestDetails[pendingRequest.kind]}`, at: pendingRequest.createdAt ?? updatedAt }
   }
   // 客户自己停的不算。做到一半软件退出了、断电了的也报：客户以为它还在做。
   if (finishedAt === undefined || (state !== 'ready' && state !== 'failed' && state !== 'interrupted')) return null
-  return { key: `${state}:${finishedAt}`, category: 'task', detail: state === 'ready' ? `${displayName} 已完成` : `${displayName} 未完成`, at: finishedAt }
+  const finished = { key: `${state}:${finishedAt}`, category: 'task' as const, at: finishedAt }
+  return state === 'ready' ? { ...finished, detail: `${displayName} 已完成` } : { ...finished, detail: `${displayName} 未完成`, interrupted: true }
 }
 
 export function buildGroupChatMessages(groups: readonly Pick<GroupChatView, 'groupId' | 'title' | 'members' | 'updatedAt'>[]): readonly SourceMessage[] {
-  return groups.flatMap(({ groupId, title, members, updatedAt }) => members.flatMap((member): SourceMessage[] => {
-    const described = describeMember(member, updatedAt)
-    return described ? [{ ...described, key: `${groupId}:${member.providerId}:${described.key}`, title, target: { kind: 'group-chat', groupId } }] : []
-  }))
+  return groups.flatMap(({ groupId, title, members, updatedAt }) => {
+    const working = members.some(({ state }) => state === 'preparing' || state === 'running' || state === 'awaiting')
+    const partial = !working && members.some(({ state }) => state === 'ready') && members.some(({ state }) => state === 'failed' || state === 'interrupted')
+    return members.flatMap((member): SourceMessage[] => {
+      const described = describeMember(member, updatedAt)
+      if (!described) return []
+      const together = described.category !== 'task' ? {} : working ? { quiet: true as const } : partial ? { partial: true as const } : {}
+      return [{ ...described, ...together, key: `${groupId}:${member.providerId}:${described.key}`, title, target: { kind: 'group-chat', groupId } }]
+    })
+  })
 }
 
 const requestDetails: Readonly<Record<ChatInteractiveRequest['kind'], string>> = { permission: '待确认', question: '待回答', plan: '方案待确认' }

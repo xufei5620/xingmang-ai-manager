@@ -1479,6 +1479,26 @@ test('documentation-only changes do not build and package the app', () => {
   }
 })
 
+// secret-scan twice sat in a full-history checkout until the job's own time limit:
+// git waits forever on a connection that has gone silent. With a floor on the
+// speed it gives up after a minute, and actions/checkout fetches again by itself.
+test('every checkout of the whole history gives up on a connection that has gone silent', () => {
+  const directory = path.join(root, '.github', 'workflows')
+  const checkouts = fs.readdirSync(directory).filter((name) => name.endsWith('.yml')).flatMap((name) => {
+    const { jobs } = YAML.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
+    return Object.entries(jobs).flatMap(([job, { steps = [], 'timeout-minutes': limit }]) => steps
+      .filter((step) => String(step.uses || '').startsWith('actions/checkout@') && step.with?.['fetch-depth'] === 0)
+      .map((step) => ({ where: `${name} ${job}`, step, limit })))
+  })
+  assert.ok(checkouts.some(({ where }) => where === 'quality.yml secret-scan'))
+  for (const { where, step, limit } of checkouts) {
+    assert.equal(step.env?.GIT_HTTP_LOW_SPEED_LIMIT, '1000', where)
+    assert.equal(step.env?.GIT_HTTP_LOW_SPEED_TIME, '60', where)
+    // Three silent attempts and the pauses between them have to fit in the job.
+    assert.ok(limit >= 5, where)
+  }
+})
+
 test('the change-scope job also gates the unreleased changelog fragments', () => {
   const job = workflow.jobs.changes
   const checkout = job.steps.find((step) => String(step.uses || '').includes('actions/checkout'))

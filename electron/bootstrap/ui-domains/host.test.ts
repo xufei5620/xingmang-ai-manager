@@ -31,6 +31,7 @@ function createFixture(overrides: {
   extraFactories?: Parameters<typeof createUiDomainsHost>[0]['factories']
   definitions?: Parameters<typeof createUiDomainsHost>[0]['definitions']
   accountSessionReady?: Promise<void>
+  window?: { isVisible(): boolean; isMinimized(): boolean; isFocused(): boolean }
 } = {}) {
   let lease: UiAccountLease | null = exampleLease()
   let switching = false
@@ -47,7 +48,9 @@ function createFixture(overrides: {
   const mainWindow: UiBridgeMainWindow = {
     isDestroyed: () => false,
     webContents: { isDestroyed: () => false, getURL: () => frame.url, mainFrame: frame },
+    ...overrides.window,
   }
+  const notifyCustomer = vi.fn<UiDomainEnvironment['notifyCustomer']>(() => 'requested')
   const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>()
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const accountWork = createAccountWorkGate({
@@ -75,7 +78,7 @@ function createFixture(overrides: {
     billing: {} as never,
     currentBusiness: (() => ({})) as never,
     notify: vi.fn(),
-    notifyCustomer: vi.fn(),
+    notifyCustomer,
     sessionFetch: vi.fn(),
     routedRelayFetch: vi.fn(),
     unattendedModel: () => null,
@@ -104,6 +107,7 @@ function createFixture(overrides: {
     frame,
     written,
     runtimeLog,
+    notifyCustomer,
     foreign,
     environment: () => environment,
     call: async (channel: string, ...args: unknown[]) => handlers.get(channel)!(trusted, ...args),
@@ -320,12 +324,13 @@ describe('1.0 UI domains host', () => {
   it('isolates a throwing domain from the rest of the host lifecycle', async () => {
     const fail = () => { throw new Error('boom') }
     const fixture = createFixture({
-      extra: (runtime) => ({ ...runtime, quiesce: fail, accountChanged: fail, transitionSettled: fail, online: fail, rendererReleased: fail, activeWork: fail, prepareToQuit: fail, quitAborted: fail, dispose: fail }),
+      extra: (runtime) => ({ ...runtime, quiesce: fail, accountChanged: fail, transitionSettled: fail, online: fail, toolNoticed: fail, rendererReleased: fail, activeWork: fail, prepareToQuit: fail, quitAborted: fail, dispose: fail }),
     })
     fixture.beginSwitch()
     await fixture.host.quiesced()
     fixture.finishSwitch(exampleLease(8, 2))
     fixture.host.onOnline()
+    fixture.host.onToolNotice()
     fixture.host.onRendererReleased()
     expect(fixture.host.activeWork()).toEqual([])
     await fixture.host.prepareToQuit()
@@ -333,7 +338,7 @@ describe('1.0 UI domains host', () => {
     await vi.waitFor(() => expect(fixture.runtimeLog.exception.mock.lastCall?.[3]).toMatchObject({ step: 'quit-aborted' }))
     fixture.host.dispose()
     expect(fixture.runtimeLog.exception.mock.calls.map(([, , , detail]) => detail.step)).toEqual([
-      'quiesce', 'account-changed', 'transition-settled', 'online', 'renderer-released', 'active-work', 'prepare-to-quit', 'quit-aborted', 'dispose',
+      'quiesce', 'account-changed', 'transition-settled', 'online', 'tool-notice', 'renderer-released', 'active-work', 'prepare-to-quit', 'quit-aborted', 'dispose',
     ])
   })
 
@@ -409,6 +414,42 @@ describe('1.0 UI domains host', () => {
     saving.resolve({ id: '甲', title: '甲' })
     await pending
     expect(fixture.host.activeWork()).toEqual([])
+  })
+
+  it('raises no notice of a kind the customer turned off, and only that kind', () => {
+    const { environment, notifyCustomer } = createFixture()
+    const { notifyCustomer: raise } = environment()
+    const settings = { getState: () => ({ preferences: { notifications: { task: false, cliTrouble: true } } }) }
+    vi.mocked(platformSystemService).mockReturnValue(settings as unknown as ReturnType<typeof platformSystemService>)
+    expect(raise({ key: 'a', kind: 'task', title: '日报', body: '已完成' })).toBe('ignored')
+    expect(raise({ key: 'b', kind: 'cliTrouble', title: '日报', body: '未完成' })).toBe('requested')
+    expect(raise({ key: 'c', title: '邮件提醒', body: '今天到期' })).toBe('requested')
+    // The system settings are not there before the first window is.
+    vi.mocked(platformSystemService).mockReturnValue(null)
+    expect(raise({ key: 'd', kind: 'task', title: '日报', body: '已完成' })).toBe('requested')
+    expect(notifyCustomer.mock.calls.map(([{ key }]) => key)).toEqual(['b', 'c', 'd'])
+  })
+
+  it('never lets a notice that cannot be shown break the work it is about', () => {
+    const { environment, notifyCustomer, runtimeLog } = createFixture({ window: { isVisible: () => false, isMinimized: () => false, isFocused: () => false } })
+    notifyCustomer.mockImplementation(() => { throw new Error('no notification service') })
+    expect(environment().notifyWhenAway({ key: 'a', kind: 'install', title: 'Codex 已安装', body: '请返回星芒开始使用。' })).toBe('failed')
+    expect(runtimeLog.exception).toHaveBeenCalledWith('main', 'desktop-notice.failed', expect.any(Error), { key: 'a' })
+  })
+
+  it('holds back a notice only while the customer is looking at the main window', () => {
+    const state = { visible: true, minimized: false, focused: true }
+    const { environment, notifyCustomer } = createFixture({
+      window: { isVisible: () => state.visible, isMinimized: () => state.minimized, isFocused: () => state.focused },
+    })
+    const raise = () => environment().notifyWhenAway({ key: 'a', title: 'Codex 已完成', body: '请返回星芒查看结果。' })
+    expect(raise()).toBe('ignored')
+    expect(notifyCustomer).not.toHaveBeenCalled()
+    for (const away of [{ focused: false }, { minimized: true }, { visible: false }]) {
+      Object.assign(state, { visible: true, minimized: false, focused: true }, away)
+      expect(raise()).toBe('requested')
+    }
+    expect(notifyCustomer).toHaveBeenCalledTimes(3)
   })
 
   it('reads and writes the launch-at-login switch through the system settings', async () => {

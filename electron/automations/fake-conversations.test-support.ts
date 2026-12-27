@@ -1,7 +1,7 @@
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type {
   AutomationConversationEvent, AutomationConversationPort, AutomationOpenInput, AutomationOpenResult,
-  AutomationSendInput, AutomationSendResult,
+  AutomationReconnectInput, AutomationReconnectResult, AutomationSendInput, AutomationSendResult,
 } from './conversation-port'
 
 type EventBody = AutomationConversationEvent extends infer Event
@@ -25,6 +25,7 @@ export function createFakeConversations() {
     open: async (input: AutomationOpenInput): Promise<AutomationOpenResult> => (
       { ok: true, conversationId: `conversation-${opened.length}`, folderName: input.folderId ? '店里' : '默认文件夹' }
     ),
+    reconnect: async (_input: AutomationReconnectInput): Promise<AutomationReconnectResult> => ({ ok: true }),
     send: async (_input: AutomationSendInput): Promise<AutomationSendResult> => ({ outcome: 'accepted' }),
     stop: async (_conversationId: string): Promise<void> => undefined,
     decline: async (): Promise<boolean> => true,
@@ -38,6 +39,7 @@ export function createFakeConversations() {
       opened.push(input)
       return behavior.open(input)
     },
+    reconnect: async (input) => (refused(input.lease) ? { ok: false, reason: 'account-switched' } : behavior.reconnect(input)),
     async send(input) {
       if (refused(input.lease)) return { outcome: 'not-sent', reason: 'account-switched' }
       sent.push(input)

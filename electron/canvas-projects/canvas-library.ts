@@ -87,11 +87,14 @@ interface LocatedObject {
   readonly sha256: string
 }
 
-/** 一张图放在哪、多大、指纹是什么，都记在素材文件夹自己的清单里（objects/v1）。只认画布这边的位置。 */
-async function locate(root: RecoveryRoot, folder: CanvasFolder, assetId: string): Promise<LocatedObject | null> {
+/**
+ * 一张图放在哪、多大、指纹是什么，都记在素材文件夹自己的清单里（objects/v1）。只认画布这边的位置。
+ * 这个文件夹从来没记过它的回 `unknown`；记过、但是删了或者对不上的回 null。
+ */
+async function locate(root: RecoveryRoot, folder: CanvasFolder, assetId: string): Promise<LocatedObject | 'unknown' | null> {
   if (!isRecoveryUuid(assetId)) return null
   const raw = await readRecoveryFile(path.join(objectIndex(root.directory), assetId.slice(0, 2), assetId + '.json'), 64 * 1024)
-  if (!raw) return null
+  if (!raw) return 'unknown'
   const row = parseStrictJson(raw, 64 * 1024)
   if (typeof row !== 'object' || row === null || !('relativePath' in row) || typeof row.relativePath !== 'string'
     || !('objectId' in row) || row.objectId !== assetId || !('siteId' in row) || row.siteId !== folder.owner.siteId
@@ -129,18 +132,39 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     })
   }
 
-  async function read(folder: CanvasFolder, assetId: string): Promise<CanvasPicture> {
-    return folder.read(async (root) => {
-      const located = await locate(root, folder, assetId)
-      if (!located) throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
-      const bytes = await readRecoveryFile(path.join(root.directory, located.relativePath), maximumPictureBytes)
-      folder.assertCurrent()
-      if (!bytes || bytes.length !== located.bytes || createHash('sha256').update(bytes).digest('hex') !== located.sha256) {
-        throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+  async function readFrom(root: RecoveryRoot, folder: CanvasFolder, assetId: string, assertCurrent: () => void): Promise<CanvasPicture | 'unknown' | null> {
+    const located = await locate(root, folder, assetId)
+    if (located === null || located === 'unknown') return located
+    const bytes = await readRecoveryFile(path.join(root.directory, located.relativePath), maximumPictureBytes)
+    assertCurrent()
+    if (!bytes || bytes.length !== located.bytes || createHash('sha256').update(bytes).digest('hex') !== located.sha256) return null
+    const { mimeType, extension, width, height } = inspectAiImage(bytes)
+    return { assetId, bytes, sha256: located.sha256, mimeType, extension, width: width ?? 0, height: height ?? 0 }
+  }
+
+  /** 原来的硬盘找不到、换过文件夹以后，画布还在手上，图留在原来那边。接回来了就从那边读，没接上要说清图在哪。 */
+  async function lookBack(folder: CanvasFolder, assetId: string): Promise<CanvasPicture> {
+    const { roots, absent } = await folder.earlier()
+    let unreadable = absent
+    for (const { root, assertCurrent } of roots) {
+      try {
+        assertCurrent()
+        const found = await readFrom(root, folder, assetId, assertCurrent)
+        if (found !== null && found !== 'unknown') return found
+      } catch {
+        // 读到一半又拔了：跟没接上一样。
+        folder.assertCurrent()
+        unreadable = true
       }
-      const { mimeType, extension, width, height } = inspectAiImage(bytes)
-      return { assetId, bytes, sha256: located.sha256, mimeType, extension, width: width ?? 0, height: height ?? 0 }
-    })
+    }
+    throw unreadable ? new CanvasFailure('PICTURE_ELSEWHERE', canvasMessages.pictureElsewhere) : new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+  }
+
+  async function read(folder: CanvasFolder, assetId: string): Promise<CanvasPicture> {
+    const found = await folder.read((root) => readFrom(root, folder, assetId, folder.assertCurrent))
+    // 现在的文件夹里记过、又删掉的，不去以前那边翻出来。
+    if (found === null) throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+    return found === 'unknown' ? lookBack(folder, assetId) : found
   }
 
   /** 已经在素材文件夹里的（生成好的）记进清单。重复记不会变成两条。 */

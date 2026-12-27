@@ -10,7 +10,7 @@ import type { DiskSpaceReading } from '../disk-space'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
 import { measureDiskShortage } from '../first-run/install-failure'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
-import { isInstallCancelledError, type InstallCancellationOutcome } from '../install-cancellation'
+import { InstallCancelledError, isInstallCancelledError, onInstallReady, type InstallCancellationOutcome } from '../install-cancellation'
 import type { AccountKeyOptions, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
 import { classifyNetworkFailure } from '../network-failure'
 import { isMaskedApiKey, maskedApiKeyMessage, normalizePastedApiKey, pastedApiKeyFormatMessage } from '../pasted-api-key'
@@ -75,8 +75,16 @@ export interface AgentsServiceDependencies {
   /** 正在用的那把到期了，问客户换不换。 */
   confirmExpiredKey(toolName: string): Promise<ExpiredKeyChoice>
   openDirectory(directory: string): Promise<void>
+  /** 安装、更新有结果了；客户自己取消的不叫。不在这一页也要让他知道，页面上那句只有看着这一页的人看得到。 */
+  onInstallFinished?(finished: InstallFinished): void
   readonly runtimeLog: Pick<RuntimeLogStore, 'log' | 'exception'>
   now?(): number
+}
+
+export interface InstallFinished {
+  readonly name: string
+  readonly task: 'install' | 'update'
+  readonly succeeded: boolean
 }
 
 export type ExpiredKeyChoice = 'replace' | 'keep' | 'cancel'
@@ -340,6 +348,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       try {
         await work(() => { look = lookAfterChange(id) })
         done = true
+        if (task !== 'uninstall') deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
       } catch (error) {
         const cancelled = isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
         // 卡片上写着「原因已写入运行日志」，这里就得真的写进去；日志那一层会脱敏。
@@ -350,7 +359,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         else if (task === 'uninstall') {
           tasks.delete(id)
           notify(id, 'problem', customerSentence(error, `${spaced(id)}未能卸载，请重试或联系客服。`))
-        } else tasks.set(id, await describeFailure(error, task, id))
+        } else {
+          tasks.set(id, await describeFailure(error, task, id))
+          deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: false })
+        }
       } finally {
         aborts.delete(id)
         sharedRuns.get(id)?.finish(done)
@@ -390,6 +402,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   async function runInstaller(id: AgentToolId, task: 'install' | 'update'): Promise<string | undefined> {
     const { target } = agentTools[id]
     const progress = progressTarget(id)
+    // 点击安装时已经显示可取消。远程开关、账号检查通过之前，取消只属于本次任务。
+    // 更新可能要先卸后装，沿用安装器原有的取消边界。
+    if (task === 'install' && target.kind !== 'deepseek' && target.kind !== 'antigravity') {
+      const controller = aborts.get(id)
+      onInstallReady(progress, () => {
+        if (!controller || controller.signal.aborted || aborts.get(id) !== controller) throw new InstallCancelledError()
+        aborts.delete(id)
+      })
+    }
     // Mac 上换掉装着的那一份要说明是更新；Windows 上装和更新是同一件事。
     const desktopRequest = task === 'update' && deps.platform === 'darwin' ? [{ update: true, closeRunning: false }] : []
     switch (target.kind) {
@@ -584,10 +605,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     await refresh(['config'])
   }
 
-  /** 能打开回 true，客户选了不打开回 false，打不开抛出原因。 */
-  async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<boolean> {
+  /** 只给这一次的决定。等工具打开成功，才记住沿用过期密钥。 */
+  async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<'ready' | 'keep' | 'cancel'> {
     const setup = deps.system.toolSetup
-    if (!setup) return true
+    if (!setup) return 'ready'
     let readiness = await setup.whenReady(provider)
     assertSameAccount()
     // 上一次没写成，或者登录以后客户自己才装上：先补一次，别把旧的结果交给客户。
@@ -597,12 +618,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       assertSameAccount()
       await refresh(['config'])
     }
-    if (readiness.status === 'needs-attention' && readiness.action === 'confirm-key' && !keptExpiredKeys.has(provider)) {
-      const choice = await deps.confirmExpiredKey(toolName)
+    assertSameAccount()
+    // 上次已经打开过也只沿用到本次结束。失败或取消后，下次再给客户更换的机会。
+    const kept = keptExpiredKeys.delete(provider)
+    if (readiness.status === 'needs-attention' && readiness.action === 'confirm-key') {
+      const choice = kept ? 'keep' : await deps.confirmExpiredKey(toolName)
       assertSameAccount()
-      if (choice === 'cancel') return false
-      if (choice === 'keep') keptExpiredKeys.add(provider)
-      else {
+      if (choice === 'cancel') return 'cancel'
+      if (choice === 'replace') {
         await setup.confirmReplacement(provider)
         readiness = await setup.whenReady(provider)
         // 客户点了更换却没换成，不能当没事一样用旧的打开。
@@ -611,10 +634,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       assertSameAccount()
     }
-    if (readiness.status === 'ready') return true
+    if (readiness.status === 'ready') return 'ready'
     // 客户自己接的、用官方登录的照样能打开，只拦真的什么账号都没有的。
     const config = facts.config?.providers[provider]
-    if (config?.hasApiKey || config?.officialLoginPresent) return true
+    if (config?.hasApiKey || config?.officialLoginPresent) return readiness.action === 'confirm-key' ? 'keep' : 'ready'
     throw new Error(customerSentence(readiness.reason, '账号尚未配置，请稍后重试。'))
   }
 
@@ -633,10 +656,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const switched = account ? !account.isCurrent() : deps.captureAccount() !== null
       if (switched) throw new Error('账号已更换，请重新打开。')
     }
-    if (provider) {
-      if (!await prepareAccount(provider, agentTools[id].name, assertSameAccount)) return null
-      // 里面最后一步也要等，桌面端后面没有别的地方再核对。
-      assertSameAccount()
+    const choice = provider ? await prepareAccount(provider, agentTools[id].name, assertSameAccount) : 'ready'
+    if (choice === 'cancel') return null
+    if (provider) assertSameAccount()
+    function rememberSuccessfulOpen(): void {
+      if (provider && choice === 'keep' && account?.isCurrent()) keptExpiredKeys.add(provider)
     }
     switch (target.kind) {
       case 'cli': {
@@ -645,10 +669,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         assertSameAccount()
         const result = await deps.operations.run('cli:launch', [target.provider, workspace, 'new'], window) as CliLaunchResult | undefined
         if (result?.declined) return null
+        rememberSuccessfulOpen()
         return result?.workspaceReadOnly ? `${done}，所选文件夹为只读，AI 无法修改其中的文件` : done
       }
       case 'codex-desktop':
         await deps.operations.run('desktop:launch-codex', [needsRestart.has(id) ? 'restart' : 'open'], window)
+        rememberSuccessfulOpen()
         return done
       case 'external':
         await deps.operations.run('external-clients:launch', [target.tool], window)
@@ -675,7 +701,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]
     if (!task.cancellable) return { cancelled: false, reason: null }
-    if (target.kind === 'deepseek') {
+    if (target.kind === 'deepseek' || (task.task === 'install' && aborts.has(toolId))) {
       aborts.get(toolId)?.abort()
       return stopped
     }
@@ -748,7 +774,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return accepted
     },
     async cancelInstall({ toolId }) {
-      const outcome = await (homeProgress(toolId) && deps.installs ? deps.installs.cancel(toolId)
+      const shared = homeProgress(toolId) || (toolId === 'deepseek' && sharedRuns.has(toolId))
+      const outcome = await (shared && deps.installs ? deps.installs.cancel(toolId)
         : installingAtHome.has(toolId) ? { cancelled: false, reason: null } : cancelOwnInstall(toolId))
       return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
     },

@@ -1477,6 +1477,7 @@ if (!hasSingleInstanceLock) {
     const codexPayloadNotices = createCodexPayloadNoticeBoard()
     // 客户正看着星芒时角落那张卡就够了，不另弹系统通知（同付款到账那条）。主窗口建得比这里晚，用到时才读。
     function notifyCodexPayload(event: PlatformHostNotification, eventKey: string): void {
+      uiServices?.onToolNotice()
       try {
         const main = managedMainWindow
         const watching = Boolean(main && !main.isDestroyed() && main.isVisible() && !main.isMinimized() && main.isFocused())
@@ -1550,7 +1551,10 @@ if (!hasSingleInstanceLock) {
       relayRouteLastChange: (siteId) => relayRouteController.lastChange(siteId),
       cliModelHints: readCliModelHints,
       // 改完界面重读设置和配置：首页的线路标签、重开提示都在那里面。
-      onToolRouteFollowed: () => notifyRelayRouteChanged(),
+      onToolRouteFollowed: () => {
+        notifyRelayRouteChanged()
+        uiServices?.onToolNotice()
+      },
       onAntigravityFollowed: () => notifyAntigravitySettingsFollowed(),
       onExternalClientsChanged: () => notifyExternalClientsChanged(),
       onCodexPayloadRestart: () => notifyCodexPayload('codexPayloadSwitched', String(Date.now())),

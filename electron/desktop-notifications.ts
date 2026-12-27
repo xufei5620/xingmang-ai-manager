@@ -1,5 +1,6 @@
 import { Notification, type NotificationConstructorOptions } from 'electron'
 import { describeUpdateDiskShortfall } from './disk-space-copy'
+import type { PlatformNotificationKind } from './platform/contract'
 import { uiPageNames } from './ui-page-names'
 import type { UpdateSnapshot } from './updater'
 
@@ -55,8 +56,12 @@ const customerNoticeWindowMs = 10 * 60 * 1000
 export interface CustomerNotification {
   /** 同一个编号这次打开软件只提醒一次。 */
   key: string
+  /** 说的是同一件事（同一个对话、同一个群聊）的写一样的：后来的替掉还摆着的那条，次数上限里只算一次。不写就各算各的。 */
+  topic?: string
   title: string
   body: string
+  /** 归设置里哪一类通知管，客户关了那一类就不弹。不写的只看总开关。这里不核对，由各领域的 `notifyCustomer` 核对。 */
+  kind?: PlatformNotificationKind
   /** 点开时先叫回主窗口，再做这一步。 */
   onClick?(): unknown | Promise<unknown>
 }
@@ -166,19 +171,20 @@ export function createDesktopNotificationController(
   }
   // 功能自己发的单独记：发得再多，也不能把更新那几条挤掉、或者让它们再弹一次。
   const customerSeen = new Set<string>()
-  const customerTimes: number[] = []
+  const customerTimes: { readonly at: number; readonly topic: string }[] = []
   let customerLimited = false
+  /** 按说的是哪件事记，不按编号。 */
   const customerActive = new Map<string, DesktopNotificationHandle>()
-  const closeCustomer = (key: string) => {
-    const notification = customerActive.get(key)
+  const closeCustomer = (topic: string) => {
+    const notification = customerActive.get(topic)
     if (!notification) return
-    customerActive.delete(key)
+    customerActive.delete(topic)
     notification.removeAllListeners()
     try { notification.close() } catch (error) { report(error) }
   }
   const closeAll = () => {
     for (const key of active.keys()) close(key)
-    for (const key of customerActive.keys()) closeCustomer(key)
+    for (const topic of customerActive.keys()) closeCustomer(topic)
   }
   const readAutoUpdate = (): boolean => {
     try { return options.readAutoUpdate?.() === true } catch { return false }
@@ -256,26 +262,30 @@ export function createDesktopNotificationController(
       try {
         if (!options.readEnabled()) return 'ignored'
         if (!getDesktopNotificationCapability(runtime).supported) return 'unsupported'
-        const key = notice.key
+        const { key, topic = key } = notice
         if (customerSeen.has(key)) return 'duplicate'
         // 用只增不减的计时：客户把电脑时间往回调，也不会一直说到上限了。
         const now = performance.now()
-        while (customerTimes.length > 0 && now - customerTimes[0] >= customerNoticeWindowMs) customerTimes.shift()
-        if (customerTimes.length >= customerNoticeLimit) {
+        while (customerTimes.length > 0 && now - customerTimes[0].at >= customerNoticeWindowMs) customerTimes.shift()
+        // 一个对话要客户点十次头，不能把邮件提醒、自动任务的结果也挤掉。
+        const counted = customerTimes.some((spent) => spent.topic === topic)
+        if (!counted && customerTimes.length >= customerNoticeLimit) {
           if (!customerLimited) options.onCustomerLimited?.()
           customerLimited = true
           return 'limited'
         }
         customerLimited = false
+        closeCustomer(topic)
         while (customerActive.size >= 4) closeCustomer(customerActive.keys().next().value!)
         const notification = runtime.create({ title: notice.title.slice(0, 80), body: notice.body.slice(0, 240), silent: true, urgency: 'normal', ...(options.iconPath ? { icon: options.iconPath } : {}) })
-        customerActive.set(key, notification)
+        customerActive.set(topic, notification)
         customerSeen.add(key)
         while (customerSeen.size > 256) customerSeen.delete(customerSeen.values().next().value!)
-        customerTimes.push(now)
+        const spent = { at: now, topic }
+        if (!counted) customerTimes.push(spent)
         const release = (): boolean => {
-          if (customerActive.get(key) !== notification) return false
-          customerActive.delete(key)
+          if (customerActive.get(topic) !== notification) return false
+          customerActive.delete(topic)
           notification.removeAllListeners()
           return true
         }
@@ -283,8 +293,8 @@ export function createDesktopNotificationController(
           if (!release()) return
           customerSeen.delete(key)
           // 没弹出来的不占次数，不然连着失败几条，正常的那条也弹不出来。
-          const spent = customerTimes.indexOf(now)
-          if (spent >= 0) customerTimes.splice(spent, 1)
+          const index = customerTimes.indexOf(spent)
+          if (index >= 0) customerTimes.splice(index, 1)
           report(error)
         }
         notification.on('click', () => {

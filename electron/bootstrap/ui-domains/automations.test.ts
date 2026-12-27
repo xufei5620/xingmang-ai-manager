@@ -75,7 +75,7 @@ function createRuntime(userDataDirectory: string) {
     captureAccount: () => ({ lease: alice, isCurrent: () => true }),
     readLaunchAtLogin: async () => null,
     writeLaunchAtLogin: async () => undefined,
-    externalShell: { openPath: unused, openExternal: unused }, messageSources: unused, connectedDomainIds: unused, readAppActivity: unused,
+    notifyWhenAway: unused, externalShell: { openPath: unused, openExternal: unused }, messageSources: unused, connectedDomainIds: unused, readAppActivity: unused,
   }
   return { runtime: createAutomationsRuntime(environment) }
 }
@@ -98,7 +98,7 @@ async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userData
     readLaunchAtLogin: async () => null,
     writeLaunchAtLogin: async () => { throw new Error('当前运行环境不能设置开机自动启动。') },
     hostedChats: () => hosted(chats),
-    externalShell: { openPath: unused, openExternal: unused }, messageSources: unused, connectedDomainIds: unused, readAppActivity: unused,
+    notifyWhenAway: unused, externalShell: { openPath: unused, openExternal: unused }, messageSources: unused, connectedDomainIds: unused, readAppActivity: unused,
     ...extras,
   }
   const runtime = createAutomationsRuntime(environment)
@@ -175,7 +175,7 @@ describe('automations runtime', () => {
     expect(events.at(-1)?.sessionRevision).toBe(1)
     expect(JSON.stringify([events, folder, fixture.log.mock.calls])).not.toContain(fixture.userDataDirectory)
     expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 0, mayCost: true }])
-    expect(fixture.notices).toMatchObject([{ title: '日报', body: '已完成' }])
+    expect(fixture.notices).toMatchObject([{ kind: 'task', title: '日报', body: '已完成' }])
   })
 
   it('stops the work of the previous account and writes nothing of it into the next one', async () => {

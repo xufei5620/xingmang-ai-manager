@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DiagnosticItem, DiagnosticsProgress, DiagnosticsReport } from '../../diagnostics'
 import type { RuntimeLogEntry } from '../../runtime-log'
 import { sub2ApiSupportServiceUrl, supportServiceUrl } from '../../relay-sites'
@@ -36,7 +36,12 @@ function logEntry(id: string, overridden: Partial<RuntimeLogEntry> = {}): Runtim
 
 const chatEntry = logEntry('9', { source: 'chat', event: 'chat.failed', level: 'error', message: '客户写的原话', detail: { prompt: '客户写的原话', status: 500 } })
 
-function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }, platform: NodeJS.Platform = 'win32') {
+interface FixtureOptions {
+  readonly checkOnStartup?: boolean
+  readonly startupQuiet?: Promise<void>
+}
+
+function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }, platform: NodeJS.Platform = 'win32', { checkOnStartup = false, startupQuiet = Promise.resolve() }: FixtureOptions = {}) {
   const downloads = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-support-'))
   directories.push(downloads)
   const support: UiSupportHost = {
@@ -71,7 +76,9 @@ function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccount
     copy: vi.fn(async (_text: string, image?: Buffer) => image !== undefined),
     ...overridden,
   }
+  const account = { lease }
   const systemService = {
+    readStoredConfig: () => ({ runDiagnosticsOnStartup: checkOnStartup }),
     installPythonRuntime: vi.fn(async (target: { send(channel: string, payload: unknown): void }) => {
       target.send('runtime:python-install-progress', { percent: 40, message: 'C:\\Users\\Alice' })
       return { installed: true }
@@ -84,7 +91,9 @@ function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccount
     systemService,
     platform,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
-    readAccountLease: () => lease,
+    readAccountLease: () => account.lease,
+    accountSessionReady: Promise.resolve(),
+    hostOptions: { startupQuiet: { active: () => false, whenOver: () => startupQuiet } },
   } as unknown as UiDomainEnvironment)
   const events: DiagnosticsDomainEvent[] = []
   runtime.service.subscribe((event) => events.push(event))
@@ -102,7 +111,7 @@ function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccount
     await runtime.service.startCheck()
     await vi.waitFor(async () => expect((await state()).run.status).toBe('done'))
   }
-  return { runtime, service: runtime.service, support, systemService, downloads, events, settled, state, check }
+  return { runtime, account, service: runtime.service, support, systemService, downloads, events, settled, state, check }
 }
 
 describe('diagnostics domain', () => {
@@ -427,5 +436,99 @@ describe('diagnostics helpers', () => {
     expect(readInstallPercent({ message: 'x' })).toBeNull()
     expect(readInstallPercent({ percent: null })).toBeNull()
     expect(readInstallPercent({ percent: 140 })).toBe(100)
+  })
+})
+
+describe('checking the computer when the app opens', () => {
+  const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+  const broken = [item('RUNTIME_NODE', { state: 'fail', details: { installed: false } }), dotenv, item('DISK_SPACE')]
+
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }) })
+  afterEach(() => { vi.useRealTimers() })
+
+  /** 打开以后等首页检测完的那一小会儿。 */
+  async function opened() {
+    await vi.advanceTimersByTimeAsync(10_000)
+  }
+  const readMessages = (fixture: ReturnType<typeof createFixture>) => fixture.runtime.messages!.read()
+
+  it('does it once by itself, reuses what the home page found, and leaves one message', async () => {
+    const runCheck = vi.fn(async () => report(broken))
+    const fixture = createFixture({ runCheck }, lease, 'win32', { checkOnStartup: true })
+    const heard = vi.fn()
+    fixture.runtime.messages!.subscribe(heard)
+    await vi.advanceTimersByTimeAsync(9_000)
+    expect(runCheck).not.toHaveBeenCalled()
+    await opened()
+    expect(runCheck).toHaveBeenCalledExactlyOnceWith({ reuseRecentScan: true }, expect.any(Function))
+    const messages = await readMessages(fixture)
+    expect(messages).toMatchObject([{ category: 'waiting', title: '运行环境有 2 项需要处理', at: '2026-12-26T11:00:00.000Z', target: { kind: 'diagnosis' } }])
+    expect(heard.mock.calls).toEqual([[messages]])
+    fixture.runtime.transitionSettled?.()
+    await opened()
+    expect(runCheck).toHaveBeenCalledTimes(1)
+  })
+
+  it('does nothing when the customer has not turned it on, or finds nothing to say', async () => {
+    const runCheck = vi.fn(async () => report(broken))
+    const off = createFixture({ runCheck })
+    await opened()
+    expect(runCheck).not.toHaveBeenCalled()
+    expect(await readMessages(off)).toEqual([])
+
+    const healthy = createFixture({ runCheck: async () => report([item('DISK_SPACE'), item('RUNTIME_PYTHON', { state: 'warn', details: { installed: false } })]) }, lease, 'win32', { checkOnStartup: true })
+    await opened()
+    expect((await healthy.state()).run.status).toBe('done')
+    expect(await readMessages(healthy)).toEqual([])
+  })
+
+  it('waits until somebody is signed in', async () => {
+    const runCheck = vi.fn(async () => report(broken))
+    const fixture = createFixture({ runCheck }, null, 'win32', { checkOnStartup: true })
+    await opened()
+    expect(runCheck).not.toHaveBeenCalled()
+    fixture.account.lease = lease
+    fixture.runtime.transitionSettled?.()
+    await opened()
+    expect(await readMessages(fixture)).toHaveLength(1)
+  })
+
+  it('keeps the message until everything is fixed, and the same key for the same problems', async () => {
+    let found = broken
+    const runCheck = vi.fn(async () => report(found))
+    const fixture = createFixture({ runCheck }, lease, 'win32', { checkOnStartup: true })
+    await opened()
+    const [{ key }] = await readMessages(fixture)
+    found = [dotenv, item('RUNTIME_NODE')]
+    await fixture.service.startCheck()
+    expect(await readMessages(fixture)).toHaveLength(1)
+    await opened()
+    expect(await readMessages(fixture)).toMatchObject([{ key, title: '运行环境有 1 项需要处理' }])
+    found = [item('RUNTIME_NODE')]
+    await fixture.service.startCheck()
+    await opened()
+    expect(await readMessages(fixture)).toEqual([])
+
+    const nextTime = createFixture({ runCheck: async () => report([...broken].reverse()) }, lease, 'win32', { checkOnStartup: true })
+    await opened()
+    expect(await readMessages(nextTime)).toMatchObject([{ key }])
+  })
+
+  it('leaves nothing to the next person, and stays out of a check the customer started', async () => {
+    const runCheck = vi.fn(async () => report(broken))
+    const fixture = createFixture({ runCheck }, lease, 'win32', { checkOnStartup: true })
+    await opened()
+    fixture.runtime.accountChanged?.({ lease: null, previous: lease, userChanged: true })
+    expect(await readMessages(fixture)).toEqual([])
+
+    let finish: () => void = () => undefined
+    const busy = vi.fn(() => new Promise<DiagnosticsReport>((resolve) => { finish = () => resolve(report(broken)) }))
+    const own = createFixture({ runCheck: busy }, lease, 'win32', { checkOnStartup: true })
+    await own.service.startCheck()
+    await opened()
+    finish()
+    await opened()
+    expect(busy).toHaveBeenCalledTimes(1)
+    expect(await readMessages(own)).toEqual([])
   })
 })
