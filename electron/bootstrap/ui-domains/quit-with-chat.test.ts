@@ -61,6 +61,8 @@ async function openApp() {
   /** 打开得慢、要等到这个承诺兑现才打开好的那几家。 */
   const slow = new Map<string, Promise<void>>()
   const opening: string[] = []
+  /** 图片要等到 opened 兑现才读完。 */
+  const picture = { reading: 0, opened: Promise.resolve() }
   function createDomain(folder: string) {
     return createChatDomain({
       currentLease: () => lease,
@@ -113,7 +115,11 @@ async function openApp() {
       runtimeLog, accountWork, accountSessionReady, userDataDirectory: base, platform: 'win32', mainWindow: () => null,
       readAccountLease: () => lease, hostedChats: () => hostedChats, whenChatReady: chat.whenReady,
       windowsExecution: { mode: 'same-user', highIntegrity: false },
-      hostOptions: { externalShell: {}, documentsDirectory: () => path.join(base, 'documents'), chatAttachments: { pick: async () => [], readDataUri: async () => '' } },
+      hostOptions: { externalShell: {}, documentsDirectory: () => path.join(base, 'documents'), chatAttachments: { pick: async () => [], readDataUri: async () => {
+        picture.reading += 1
+        await picture.opened
+        return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+      } } },
     },
     createDomains: (options: Parameters<typeof createUiDomainsHost>[0]) => createUiDomainsHost({
       ...options,
@@ -150,7 +156,7 @@ async function openApp() {
     host.dispose()
     await chat.dispose()
   })
-  return { host, home, sent, tools, slow, opening, prepareToQuit, anHourLater, teamwork: teamwork.service, rollback: rollback.service, group: group.service }
+  return { host, home, sent, tools, slow, opening, picture, prepareToQuit, anHourLater, teamwork: teamwork.service, rollback: rollback.service, group: group.service }
 }
 
 type OpenApp = Awaited<ReturnType<typeof openApp>>
@@ -237,6 +243,31 @@ describe('quitting for an update that is called off, with the real chat', () => 
     app.host.resumeAfterAbortedQuit()
     await app.anHourLater()
     expect({ notices: await notices(), held: await isHeld(), sent: app.sent }).toEqual({ notices: 1, held: true, sent: ['claude', 'codex'] })
+  })
+
+  it('never sends a group message by itself whose picture was still being read', async () => {
+    const app = await openApp()
+    let finishReading = (): void => undefined
+    app.picture.opened = new Promise((resolve) => { finishReading = resolve })
+    const picture = { attachmentId: 'picture-1', kind: 'image', name: '图片 1', sizeBytes: 70 } as const
+    const { groupId } = data(await app.group.start({ clientRequestId: 'request-1', text: '写口号', providerIds: ['codex'], folder: { kind: 'new' }, attachments: [picture] }))
+    await waitUntil(() => expect(app.picture.reading).toBe(1))
+    await app.prepareToQuit()
+    app.host.resumeAfterAbortedQuit()
+    await app.anHourLater()
+    finishReading()
+    // 从读完到发出去要走好几步真的读写，得给真的时间，走假时间没有用。
+    const until = performance.now() + 500
+    while (performance.now() < until) await new Promise((resolve) => setImmediate(resolve))
+    await app.anHourLater()
+    expect(app.sent).toEqual([])
+    const [member] = data(await app.group.getSnapshot()).groups[0].members
+    expect(member).toMatchObject({ state: 'interrupted', failure: null })
+
+    // 确定没发出去，继续就是把那句话和图片重新发一次。
+    data(await app.group.resume({ groupId, providerId: 'codex', clientRequestId: 'request-2' }))
+    await waitUntil(() => expect(app.sent).toEqual(['codex']))
+    expect(app.picture.reading).toBe(2)
   })
 
   it('does not leave a member of a group stopping for ever', async () => {

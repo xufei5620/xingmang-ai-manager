@@ -72,6 +72,66 @@ describe('group chat on top of the hosted chats', () => {
     expect(chats.turns).toHaveLength(0)
   })
 
+  describe('while a picture is still being read', () => {
+    async function readSlowly() {
+      const world = await setUp()
+      let finish = (): void => undefined
+      world.readImage.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ bytes: new Uint8Array([1]) }) }))
+      const sending = world.send({ attachments: [photo] })
+      await vi.waitFor(() => expect(world.readImage).toHaveBeenCalledTimes(1))
+      return { ...world, sending, finish: () => finish() }
+    }
+    const cancelled = { status: 'rejected', failure: { code: 'CANCELLED', customerMessage: '已取消', retryable: false } }
+
+    it('gives the message up as soon as it is stopped', async () => {
+      const { chats, port, target, sending, finish } = await readSlowly()
+      const stopping = port.stop(target)
+      const waited = new Promise((resolve) => setTimeout(() => resolve('还在等图片读完'), 200))
+      expect(await Promise.race([sending, waited])).toEqual(cancelled)
+      finish()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(chats.turns).toHaveLength(0)
+      expect(await stopping).toEqual({ closed: true, unsent: true })
+      expect(await port.stop(target)).toEqual({ closed: true })
+    })
+
+    it('gives it up even if the chat did not answer the stop, and does not let the next message carry it along', async () => {
+      const { chats, port, target, send, sending, finish } = await readSlowly()
+      vi.spyOn(chats.port, 'stop').mockResolvedValueOnce({ ok: false, error: { code: 'ACCOUNT_SWITCHED', customerMessage: '当前账号已切换', retryable: false } })
+      expect(await port.stop(target)).toMatchObject({ closed: false })
+      chats.accountSwitched(lease)
+      expect(await send({ text: '继续' })).toMatchObject({ status: 'accepted' })
+      finish()
+      expect(await sending).toEqual(cancelled)
+      expect(chats.turns.map(({ input }) => input.text)).toEqual(['继续'])
+    })
+
+    it('gives it up when the sign-in changes, also when nobody stopped it', async () => {
+      const { chats, sending, finish } = await readSlowly()
+      chats.accountSwitched(lease)
+      finish()
+      expect(await sending).toEqual(cancelled)
+      expect(chats.turns).toHaveLength(0)
+    })
+  })
+
+  it('gives a message up that is stopped while its conversation is still being picked up', async () => {
+    const { chats, port, target, send } = await setUp()
+    await port.close(target)
+    const { resume } = chats.port
+    let open = (): void => undefined
+    vi.spyOn(chats.port, 'resume').mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { open = resolve })
+      return resume(input)
+    })
+    const sending = send()
+    expect(await port.stop(target)).toMatchObject({ closed: true })
+    open()
+    expect(await sending).toMatchObject({ status: 'rejected', failure: { code: 'CANCELLED' } })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(chats.turns).toHaveLength(0)
+  })
+
   it('counts the pictures by what was read, not by what the interface said', async () => {
     const { chats, readImage, send } = await setUp()
     readImage.mockResolvedValue({ bytes: new Uint8Array(2 * 1024 ** 2) })

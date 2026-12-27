@@ -249,6 +249,30 @@ describe('the group chat domain', () => {
   })
 })
 
+describe('stopping before the pictures have been read', () => {
+  it('sends nothing, says that it stopped, and starts over when the customer goes on', async () => {
+    runtime.dispose?.()
+    let finish = (): void => undefined
+    const reading = vi.fn(async () => {
+      if (reading.mock.calls.length === 1) await new Promise<void>((resolve) => { finish = resolve })
+      return 'data:image/png;base64,AQID'
+    })
+    runtime = createGroupChatRuntime(createEnvironment({ port: () => chats.port } as unknown as HostedChats, { readDataUri: reading } as never), {
+      pictures, home: root, stopTimeoutMs: 200,
+    })!
+    const attachments = [{ attachmentId: 'asset-1', kind: 'image' as const, name: '图片 1', sizeBytes: 3 }]
+    const { groupId } = data(await runtime.service.start({ clientRequestId: 'request-1', text: '写口号', providerIds: ['codex'], folder: { kind: 'new' }, attachments }))
+    await vi.waitFor(() => expect(reading).toHaveBeenCalledTimes(1), { timeout: 3000 })
+    expect(data(await runtime.service.stop({ groupId }))).toMatchObject({ stopped: ['codex'], unconfirmed: [] })
+    finish()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect({ sent: chats.turns.length, member: (await state()).members[0] }).toMatchObject({ sent: 0, member: { state: 'stopped', failure: null } })
+    data(await runtime.service.resume({ groupId, providerId: 'codex', clientRequestId: 'request-2' }))
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(1), { timeout: 3000 })
+    expect(chats.turns[0].input).toMatchObject({ images: [{ bytes: Buffer.from([1, 2, 3]) }] })
+  })
+})
+
 describe('group chats when the update was not installed', () => {
   function startSmall(clientRequestId: string) {
     return runtime.service.start({ clientRequestId, text: '写口号', providerIds: ['codex'], folder: { kind: 'new' }, attachments: [] })
