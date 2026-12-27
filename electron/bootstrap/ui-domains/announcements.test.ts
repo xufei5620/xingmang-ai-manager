@@ -63,6 +63,19 @@ describe('announcements domain', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('hands its announcements to the message center with the same read marks as here', async () => {
+    const { runtime } = createFixture()
+    runtime.service.subscribe(vi.fn())
+    await vi.advanceTimersByTimeAsync(0)
+    const heard = vi.fn()
+    runtime.messages!.subscribe(heard)
+    const snapshot = await runtime.service.getSnapshot()
+    await runtime.messages!.markRead!(snapshot.ok ? snapshot.data.items.map(({ id }) => id) : [])
+    expect(heard).toHaveBeenCalledTimes(1)
+    expect(await runtime.service.getSnapshot()).toMatchObject({ ok: true, data: { unreadCount: 0 } })
+    runtime.dispose?.()
+  })
+
   it('keeps each account to itself and follows a renewed session', async () => {
     const { runtime, saved, switchTo, renew } = createFixture()
     await vi.advanceTimersByTimeAsync(0)

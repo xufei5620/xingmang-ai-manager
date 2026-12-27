@@ -430,7 +430,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         // 上次没做完就退出了。只标出来，等客户决定要不要接着做。
         member.hasProgress = member.state !== 'preparing'
         member.state = 'interrupted'
-        if (member.sendUnsettled) member.failure = groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
+        if (member.sendUnsettled) {
+          member.failure = groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
+          member.finishedAt = now().toISOString()
+        }
         delete member.sendUnsettled
         changed = true
       }
@@ -795,6 +798,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       hasProgress: member.hasProgress,
       stopUnconfirmed: live.stopUnconfirmed,
       pendingRequest: live.requests[0] ?? null,
+      ...(member.finishedAt === undefined ? {} : { finishedAt: member.finishedAt }),
     }
   }
 
@@ -1076,6 +1080,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     member.state = outcome.state
     member.hasProgress = outcome.hasProgress
     member.failure = outcome.failure ?? null
+    member.finishedAt = now().toISOString()
     delete member.sendUnsettled
     live.activity = null
     live.requests = []
@@ -1092,6 +1097,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const controller = new AbortController()
     member.state = 'preparing'
     member.failure = null
+    delete member.finishedAt
     member.hasProgress = false
     member.resultUnsaved = false
     member.lastPrompt = turn.prompt

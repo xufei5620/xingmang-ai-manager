@@ -12,6 +12,8 @@ export interface CodeTool {
   fullName: string
   logo: ProviderLogoName
   installed: boolean
+  /** 装着但现在开不了，跟别处一样写“暂不可用”。 */
+  unavailable?: boolean
   /** 装着这一家的桌面端时才给，写它的名字。 */
   desktopAppName?: string
 }

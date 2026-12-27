@@ -35,7 +35,7 @@ function AssignButton({ task, tools, onAssign }: { task: CodeTask; tools: Readon
       {open && (
         <Popover compact anchor={anchor} width={240} label="指派" onClose={() => setOpen(false)}>
           <PopoverCard>
-            {tools.map(({ id, fullName, logo, installed }) => <button key={id} type="button" role="menuitem" className="xm-menu-row" disabled={!installed} onClick={() => { setOpen(false); onAssign(id) }}><ToolMark logo={logo} size={26} /><span className="xm-spacer xm-nowrap">{fullName}</span>{!installed && <span className="xm-menu-hint">未安装</span>}</button>)}
+            {tools.map(({ id, fullName, logo, installed, unavailable }) => <button key={id} type="button" role="menuitem" className="xm-menu-row" disabled={!installed || unavailable} onClick={() => { setOpen(false); onAssign(id) }}><ToolMark logo={logo} size={26} /><span className="xm-spacer xm-nowrap">{fullName}</span>{(!installed || unavailable) && <span className="xm-menu-hint">{installed ? '暂不可用' : '未安装'}</span>}</button>)}
           </PopoverCard>
         </Popover>
       )}

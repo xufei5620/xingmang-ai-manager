@@ -117,6 +117,10 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
       onCleanUp={cleanUp}
       onPrivacyChange={change}
       onOpenLogs={() => void openLogs()}
+      onReadLicenses={async () => {
+        const result = await settle(() => deviceData.readLicenses())
+        return result.ok ? { ok: true, text: result.data.text } : { ok: false, message: result.error.customerMessage }
+      }}
       backupHandlers={{ onRestore: restore, onBackUpNow: async () => toActionResult(await settle(() => deviceData.createBackup())) }}
     />
   )

@@ -363,7 +363,7 @@ describe('results that could not be saved', () => {
     const spy = failStash()
     expect((await f.desk.generate(7, first, picture)).request.recovery).toBe('memory')
     await f.desk.generate(7, second, picture)
-    expect(f.desk.hasUnsavedResults()).toBe(true)
+    expect(f.desk.countUnsavedResults()).toBeGreaterThan(0)
     spy.mockRestore()
     expect(await f.desk.recover(7, f.key(first))).toMatchObject({ phase: 'saved' })
     f.relogin()
@@ -403,12 +403,33 @@ describe('results that could not be saved', () => {
     expect(await f.desk.generate(7, value, send)).toMatchObject({ sent: true, request: { phase: 'save_failed_after_charge', recovery: 'memory' } })
     expect(f.request(value)).toMatchObject({ phase: 'unconfirmed', recovery: null })
     expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'save_failed_after_charge', recovery: 'memory' }])
-    expect(f.desk.hasUnsavedResults()).toBe(true)
+    expect(f.desk.countUnsavedResults()).toBeGreaterThan(0)
     await expect(f.desk.recover(7, f.key(value))).resolves.toMatchObject({ recovery: 'memory' })
     free()
     expect(await f.desk.recover(7, f.key(value))).toMatchObject({ phase: 'saved' })
-    expect(f.desk.hasUnsavedResults()).toBe(false)
+    expect(f.desk.countUnsavedResults()).toBe(0)
     expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('counts a result once that two logins of the same person share', async () => {
+    const f = await fixture()
+    const kept = f.input()
+    let free = () => {}
+    await f.desk.generate(7, kept, async () => {
+      free = fillDisk()
+      return { kind: 'content', files: [png] }
+    })
+    free()
+    expect(f.desk.countUnsavedResults()).toBe(1)
+    let answer: (reply: GenerationReply) => void = () => {}
+    const sent = vi.fn(() => new Promise<GenerationReply>((resolve) => { answer = resolve }))
+    const running = f.desk.generate(7, f.input(), sent)
+    await vi.waitFor(() => expect(sent).toHaveBeenCalled())
+    f.relogin()
+    await f.desk.list(7, f.projectId)
+    expect(f.desk.countUnsavedResults()).toBe(1)
+    answer({ kind: 'content', files: [png] })
+    await running.catch(() => undefined)
   })
 
   it('downloads by an address and by a task number that are only in memory', async () => {
@@ -425,13 +446,13 @@ describe('results that could not be saved', () => {
     free()
     expect((await f.desk.generate(7, tasked, send)).request).toMatchObject({ phase: 'pending_reconcile', recovery: 'task', taskId: 'task-9' })
     expect(f.request(tasked)).toMatchObject({ phase: 'unconfirmed', taskId: null })
-    expect(f.desk.hasUnsavedResults()).toBe(true)
+    expect(f.desk.countUnsavedResults()).toBeGreaterThan(0)
     free()
     expect(await f.desk.recover(7, f.key(linked), { download: async () => ({ status: 200, files: [png] }) })).toMatchObject({ phase: 'saved' })
     const task = vi.fn(async () => [mp4])
     expect(await f.desk.recover(7, f.key(tasked), { task })).toMatchObject({ phase: 'saved', taskId: 'task-9' })
     expect(task).toHaveBeenCalledWith('task-9', expect.anything())
-    expect(f.desk.hasUnsavedResults()).toBe(false)
+    expect(f.desk.countUnsavedResults()).toBe(0)
     expect(send).toHaveBeenCalledTimes(2)
   })
 
@@ -546,7 +567,7 @@ describe('results that could not be saved', () => {
       return { kind: 'content', files: [png] }
     }
     await expect(f.desk.generate(7, value, send)).rejects.toThrow()
-    expect(f.desk.hasUnsavedResults()).toBe(false)
+    expect(f.desk.countUnsavedResults()).toBe(0)
     f.state.userId = 7
     f.relogin()
     expect(files(path.join(f.account(), 'assets'))).toEqual([])
@@ -614,7 +635,7 @@ describe('results that could not be saved', () => {
     }
     await expect(f.desk.generate(7, value, send)).rejects.toThrow()
     vi.restoreAllMocks()
-    expect(f.desk.hasUnsavedResults()).toBe(true)
+    expect(f.desk.countUnsavedResults()).toBeGreaterThan(0)
     f.relogin()
     expect(await f.desk.recover(7, f.key(value))).toMatchObject({ phase: 'saved' })
     expect(files(path.join(f.account(), 'stash'))).toEqual([])
@@ -628,7 +649,7 @@ describe('results that could not be saved', () => {
       await context.note({ taskId: 'task-1' })
       return { kind: 'task' }
     })).rejects.toThrow()
-    expect(f.desk.hasUnsavedResults()).toBe(true)
+    expect(f.desk.countUnsavedResults()).toBeGreaterThan(0)
     f.relogin()
     const task = vi.fn(async (): Promise<Buffer[]> => [mp4])
     expect(await f.desk.recover(7, f.key(value), { task })).toMatchObject({ phase: 'saved', taskId: 'task-1' })

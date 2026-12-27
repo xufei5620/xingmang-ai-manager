@@ -72,9 +72,9 @@ export function NewWindowButton({ projectId, tools, capabilities, compact, defau
         <Popover compact anchor={anchor} width={272} label="新建窗口" onClose={() => setOpen(false)}>
           <PopoverCard className="code-new-menu">
             {capabilities.terminal && <><div className="code-new-view"><span>打开方式</span><ViewSwitch large value={view} onChange={setView} /></div><div className="xm-menu-rule" /></>}
-            {tools.map(({ id, fullName, logo, installed }) => (
-              <button key={id} type="button" role="menuitem" className="xm-menu-row" onClick={() => choose(() => onNewWindow({ projectId, toolId: id, view: capabilities.terminal ? view : 'chat', separateCopy }))}>
-                <ToolMark logo={logo} size={26} /><span className="xm-spacer xm-nowrap">{fullName}</span>{!installed && <span className="xm-menu-hint">未安装</span>}
+            {tools.map(({ id, fullName, logo, installed, unavailable }) => (
+              <button key={id} type="button" role="menuitem" className="xm-menu-row" disabled={unavailable} onClick={() => choose(() => onNewWindow({ projectId, toolId: id, view: capabilities.terminal ? view : 'chat', separateCopy }))}>
+                <ToolMark logo={logo} size={26} /><span className="xm-spacer xm-nowrap">{fullName}</span>{(!installed || unavailable) && <span className="xm-menu-hint">{installed ? '暂不可用' : '未安装'}</span>}
               </button>
             ))}
             {capabilities.moreTools && onMoreTools && (

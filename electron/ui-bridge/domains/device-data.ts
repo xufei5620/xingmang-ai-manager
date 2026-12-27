@@ -20,5 +20,6 @@ export const deviceDataDomain = defineUiDomain<DeviceDataDomainService>()({
       },
     },
     openLogs: { log: 'normal', input: 'none' },
+    readLicenses: { log: 'normal', input: 'none' },
   },
 })

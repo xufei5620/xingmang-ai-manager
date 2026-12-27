@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import type { AppCenterAppDescriptor, AppCenterAppId } from '../../../core/app-center-contract'
 import type { IconName } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
-import type { HostActionResult, MaybePromise } from '../shared/host-action'
+import type { HostActionFailure, HostActionResult, MaybePromise } from '../shared/host-action'
 import type { LoadState } from '../shared/load-state'
 
 export type AppCenterItem = Pick<AppCenterAppDescriptor, 'appId' | 'displayName' | 'availability' | 'inMyApps'>
@@ -15,8 +15,12 @@ export type AppAttention =
 export interface AppCenterWork {
   readonly id: string
   readonly title: string
+  /** 网页里填的内容跟着作品走，移除就没了；图片、视频只是从这里拿掉。 */
+  readonly kind: 'web' | 'image' | 'video'
   readonly inSidebar: boolean
-  /** 作品自己的预览图。没有就只画一块底色。 */
+  readonly icon: IconName
+  readonly background: string
+  /** 作品自己的预览图。没有就画底色和图标。 */
   readonly previewUrl?: string
   /** 直接画进预览框的内容，按 556×700 排版，页面负责缩小。示例数据用。 */
   readonly previewContent?: ReactNode
@@ -34,6 +38,8 @@ export interface AppCenterWorkOption {
 export interface AppCenterWorks {
   readonly added: ReadonlyArray<AppCenterWork>
   readonly recent: ReadonlyArray<AppCenterWorkOption>
+  /** 最近作品没读出来，跟“一个都没有”分开写。 */
+  readonly recentUnavailable?: boolean
 }
 
 export interface AppCenterPageProps {
@@ -41,7 +47,8 @@ export interface AppCenterPageProps {
   readonly sessionRevision: number
   readonly apps: LoadState<ReadonlyArray<AppCenterItem>>
   readonly attention?: Readonly<Partial<Record<AppCenterAppId, AppAttention>>>
-  readonly works: LoadState<AppCenterWorks>
+  /** 作品那一块没接通时不给，整段都不显示。 */
+  readonly works?: LoadState<AppCenterWorks>
   onReloadApps(): void
   onReloadWorks(): void
   onOpenApp(appId: AppCenterAppId): void
@@ -49,7 +56,9 @@ export interface AppCenterPageProps {
   onSetInMyApps(appId: AppCenterAppId, inMyApps: boolean): MaybePromise<HostActionResult>
   onSetWorkInSidebar(workId: string, inSidebar: boolean): MaybePromise<HostActionResult>
   onAddWork(workId: string): MaybePromise<HostActionResult>
-  /** 只是从应用中心拿掉，不删作品本身。 */
+  /** 客户在系统窗口里挑一个网页文件或文件夹，抄一份放进来。没选就回 canceled。没有这个功能时不给。 */
+  onImportPage?(from: 'file' | 'folder'): MaybePromise<{ readonly ok: true; readonly workId: string } | HostActionFailure>
+  /** 页面已经问过客户了。 */
   onRemoveWork(workId: string): MaybePromise<HostActionResult>
   onNotify(toast: ToastMessage): void
 }

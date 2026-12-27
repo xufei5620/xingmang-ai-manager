@@ -4,6 +4,7 @@ import { createFolderBook } from '../../automations/folder-book'
 import { createHostedConversations } from '../../automations/hosted-conversations'
 import { createAutomationService } from '../../automations/service'
 import { createAutomationStore } from '../../automations/store'
+import { buildAutomationMessages, unwrapMessages } from '../../message-center/source-messages'
 import type { AutomationDomainService } from '../../ui-bridge/core/automation-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveUnattendedParts } from './unattended'
@@ -69,6 +70,10 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
     transitionSettled: followAccount,
     online: () => service.wake(),
     resumed: () => service.resumed(),
+    messages: {
+      read: async () => buildAutomationMessages(unwrapMessages(await service.getOverview())),
+      subscribe: (listener) => service.subscribe(({ overview }) => listener(buildAutomationMessages(overview))),
+    },
     activeWork: () => [{ label: '自动任务', count: service.countRunning(), mayCost: true }],
     prepareToQuit: () => service.dispose(),
     dispose() {

@@ -23,9 +23,9 @@ export interface OrdersPageProps {
   data: OrdersData
   filter: OrdersFilter
   /** 筛选里列哪几种，不给就全列。站点查不到的那种不要列出来。 */
+  kinds?: ReadonlyArray<OrderKind>
   /** 只有一部分账号才会有的状态，有的才列进筛选。 */
   extraStatuses?: ReadonlyArray<OrderStatus>
-  kinds?: ReadonlyArray<OrderKind>
   today: Day
   earliest: Day
   expandedId: string | null

@@ -1,5 +1,6 @@
 import { inflateRawSync } from 'node:zlib'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -252,12 +253,52 @@ describe('bundle redactor', () => {
     const lead = fc.constantFrom('C:\\Users\\li', 'c:/Users/li', 'C:\\\\Users\\\\li', 'file:///C:/Users/li', 'C%3A%5CUsers%5Cli', 'C:\\Users\\li\\.codex')
     const after = fc.oneof(fc.constantFrom('', ' ', '\\a.txt', '/b', '"', '，失败', '\n'), fc.string({ maxLength: 8 }))
     // 前面凑出 `%5`，跟盘符的 `C` 连成一个编码过的反斜杠，盘符就没了，那已经不是一条路径。
-    const before = fc.string({ maxLength: 6 }).filter((head) => !head.includes('%'))
+    const before = fc.string({ maxLength: 6 }).filter((head) => !/%(?:25)*5$/.test(head))
     fc.assert(fc.property(before, lead, joiner, after, (head, start, join, tail) => {
       const output = others.text(`${head}${start}${join}Qzxwv${tail}`)
       expect(output).not.toMatch(/qzxwv/i)
       expect(others.isClean(JSON.stringify({ output }))).toBe(true)
     }), { numRuns: 2_000 })
+  })
+
+  it('hides parameters outside http addresses and keeps the address and the status readable', () => {
+    const value = 'Zq8xW2mN4pR7tY1u'
+    expect(others.text(`GET /api/pay?sign=${value}&x=1 500`)).toBe('GET /api/pay?[REDACTED] 500')
+    expect(others.text(`xingmang://callback?code=${value}&state=1`)).toBe('xingmang://callback?[REDACTED]')
+    expect(others.text(`pages/x#ticket=${value}`)).toBe('pages/x#[REDACTED]')
+    expect(others.text(`code=${value}&state=${value}`)).toBe('code=[REDACTED]&state=[REDACTED]')
+    for (const input of ['code=EACCES status=500', '是否重试？a=1', 'exit code=1, retry=2']) expect(others.text(input)).toBe(input)
+  })
+
+  it('hides packed text that can be read again, whatever it says', () => {
+    const packed = Buffer.from('请帮我写一封离婚协议').toString('base64')
+    expect(others.text(`body ${packed} 502`)).toBe('body [REDACTED] 502')
+    for (const input of ['request 3f2c9a1e-77b0-4d1c-9a55-0c1b2d3e4f5a', 'd41d8cd98f00b204e9800998ecf8427e5a5a5a5a', 'electron-winstaller-abcdefghijklmnop', `sha512-${createHash('sha512').update('a').digest('base64')}`]) {
+      expect(others.text(input)).toBe(input)
+    }
+  })
+
+  it('recognises a known secret or the customer\'s folder spelled with escapes, once and twice, in the text and in the last check', () => {
+    const secret = 'customer/key&99-77'
+    const escaped = 'customer\\/key\\u002699-77'
+    const redactor = createBundleRedactor({ userHome: 'C:\\Users\\李小明', codexHome: 'C:\\Users\\李小明\\.codex', identityNames: ['李小明'], secrets: [secret] })
+    for (const spelled of [escaped, 'C:\\\\Users\\\\\\u674e\\u5c0f\\u660e\\\\a.txt', '用户 \\u674e\\u5c0f\\u660e 登录']) {
+      for (const text of [spelled, JSON.stringify(spelled)]) {
+        const shown = redactor.text(`前面 ${text} 后面`)
+        expect(shown, text).not.toMatch(/99-77|u674e|李小明/)
+        expect(shown, text).toContain('前面')
+        expect(redactor.isClean(JSON.stringify({ shown })), text).toBe(true)
+      }
+    }
+    expect(redactor.isClean(escaped)).toBe(false)
+    expect(redactor.isClean(JSON.stringify({ line: escaped }))).toBe(false)
+    expect(redactor.isClean(JSON.stringify({ line: JSON.stringify(escaped) }))).toBe(false)
+  })
+
+  it('withholds a file that still carries a known secret percent-encoded', () => {
+    const secret = 'customer key/99+77'
+    const redactor = createBundleRedactor({ ...windowsContext, secrets: [secret] })
+    expect(redactor.isClean([...Buffer.from(secret)].map((byte) => `%${byte.toString(16)}`).join(''))).toBe(false)
   })
 
   it('still finds a signature after a long run of the same prefix', () => {
@@ -268,7 +309,7 @@ describe('bundle redactor', () => {
   it('reads a long line once', () => {
     const redactor = createBundleRedactor(windowsContext)
     const started = Date.now()
-    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-', 'q-sign-', '~/a ', '%25', ' /a/b', '~\\', 'C:\\a b', '~a', `${windowsContext.userHome}x `, `${windowsContext.userHome} `]) redactor.text(filler.repeat(20_000))
+    for (const filler of ['C:\\a ', '/Users/a ', '\\\\', '/home/', 'a\\', 'x-amz-', 'q-sign-', '~/a ', '%25', '%7B%22', 'YWFh', 'token\\":\\"', 'a=&', ' /a/b', '~\\', 'C:\\a b', '~a', `${windowsContext.userHome}x `, `${windowsContext.userHome} `]) redactor.text(filler.repeat(20_000))
     expect(Date.now() - started).toBeLessThan(5_000)
   })
 })

@@ -7,7 +7,10 @@ import { sidebarIdOf } from '../../pages/app-center/app-presentation'
 import type { AppAttention, AppCenterWorks } from '../../pages/app-center/types'
 import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
+import type { UiResult } from '../../../core/common'
 import type { UiDomainApi } from '../bridge'
+import { workLooks } from '../works/HostWork'
+import { workPageId, type WorksView } from '../works/use-works'
 import { attentionOf, createMyAppsSaver, openApps } from './app-center-model'
 import { defineHostPage, type HostPageProps } from './define'
 
@@ -15,16 +18,34 @@ declare module '../bridge' {
   interface UiDomainApis { readonly appCenter: UiDomainApi<AppCenterDomainService> }
 }
 
-// “我的作品”要等作品那个领域接通。两样都空时页面不画这一段，下面几个动作也就点不到。
-const noWorks: LoadState<AppCenterWorks> = { status: 'ready', data: { added: [], recent: [] } }
-
-function doNothing() {}
-
-function worksUnavailable(): HostActionResult {
-  return { ok: false }
+function toPageWorks(overview: WorksView['overview']): LoadState<AppCenterWorks> {
+  if (overview.status !== 'ready') return overview
+  const { added, recent, recentUnavailable } = overview.data
+  return {
+    status: 'ready',
+    data: {
+      added: added.map((work) => ({ ...work, ...workLooks[work.kind] })),
+      recent: recent.map(({ id, title, kind }) => ({ id, title, icon: workLooks[kind].icon, finished: true })),
+      recentUnavailable,
+    },
+  }
 }
 
-function AppCenterHostPage({ domains, openFeatures, showToast, navigate }: HostPageProps<'appCenter'>) {
+/** 作品那一块没接通时，页面不画这一段，这几个动作点不到。 */
+async function change(run: (() => Promise<UiResult<unknown, string>>) | undefined): Promise<HostActionResult> {
+  const result = await run?.()
+  if (!result) return { ok: false }
+  return result.ok ? { ok: true } : { ok: false, message: result.error.customerMessage }
+}
+
+async function importPage(api: WorksView['api'], from: 'file' | 'folder') {
+  const result = await api.importPage({ from })
+  if (!result.ok) return { ok: false, message: result.error.customerMessage } as const
+  const { workId } = result.data
+  return workId === null ? { ok: false, canceled: true } as const : { ok: true, workId } as const
+}
+
+function AppCenterHostPage({ domains, openFeatures, showToast, navigate, works }: HostPageProps<'appCenter'>) {
   const { appCenter } = domains
   const [apps, setApps] = useState<LoadState<readonly AppCenterAppDescriptor[]>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -97,18 +118,19 @@ function AppCenterHostPage({ domains, openFeatures, showToast, navigate }: HostP
       sessionRevision={0}
       apps={apps.status === 'ready' ? { status: 'ready', data: openApps(apps.data, openFeatures) } : apps}
       attention={attention}
-      works={noWorks}
+      works={works ? toPageWorks(works.overview) : undefined}
       onReloadApps={() => {
         setApps({ status: 'loading' })
         setAttempt((count) => count + 1)
       }}
-      onReloadWorks={doNothing}
+      onReloadWorks={() => works?.reload()}
       onOpenApp={openApp}
-      onOpenWork={doNothing}
+      onOpenWork={(workId) => navigate(workPageId(workId))}
       onSetInMyApps={(appId, inMyApps) => saver.set(appId, inMyApps)}
-      onSetWorkInSidebar={worksUnavailable}
-      onAddWork={worksUnavailable}
-      onRemoveWork={worksUnavailable}
+      onSetWorkInSidebar={(workId, inSidebar) => change(works ? () => works.api.setInSidebar({ workId, inSidebar }) : undefined)}
+      onAddWork={(workId) => change(works ? () => works.api.addWork({ workId }) : undefined)}
+      onImportPage={works ? (from) => importPage(works.api, from) : undefined}
+      onRemoveWork={(workId) => change(works ? () => works.api.removeWork({ workId }) : undefined)}
       onNotify={showToast}
     />
   )

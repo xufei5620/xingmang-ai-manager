@@ -255,6 +255,8 @@ export interface TeamworkListItem {
   readonly coordinatorProviderId: string
   readonly folderName: string
   readonly updatedAt: string
+  /** 停下来等客户、或者做完了，是哪一次：时间变了不变，又停下来、又做完才换一个。消息中心靠它分辨读没读过，还在做的不写。 */
+  readonly stopId?: string
 }
 
 export interface TeamworkDomainService {

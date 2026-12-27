@@ -7,6 +7,7 @@ import { createPagePictureMaker, type PagePictureMaker } from '../../group-chat/
 import { createGroupChatService } from '../../group-chat/service'
 import { GroupChatError, groupChatFailure, groupChatLimits, toGroupChatError, type GroupChatResult } from '../../group-chat/types'
 import type { GroupChatDomainService } from '../../ui-bridge/core/group-chat-contract'
+import { buildGroupChatMessages, unwrapMessages } from '../../message-center/source-messages'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 用例里换成假的：不开窗口，不碰系统的选择框。 */
@@ -115,6 +116,21 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
         })
       },
     } as GroupChatDomainService,
+    messages: {
+      read: async () => buildGroupChatMessages(unwrapMessages(await service.getSnapshot()).groups),
+      subscribe(listener) {
+        // 出字时一秒来好几次，消息没变就不叫。
+        const seen = new Map<string, string>()
+        return service.subscribe((event) => {
+          const groupId = event.type === 'group-removed' ? event.groupId : event.group.groupId
+          const messages = event.type === 'group-removed' ? null : JSON.stringify(buildGroupChatMessages([event.group]))
+          if (messages !== null && seen.get(groupId) === messages) return
+          if (messages === null) seen.delete(groupId)
+          else seen.set(groupId, messages)
+          listener(null)
+        })
+      },
+    },
     quiesce: () => service.stopAll(),
     transitionSettled() {
       void service.handleAccountChange()

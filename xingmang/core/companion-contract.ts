@@ -119,6 +119,10 @@ export interface CompanionSummary {
   readonly newFiles: readonly CompanionSourceFile[]
   /** 单选且不超过三项时，列表和桌面通知上能直接答；这样答的只算这一次。 */
   readonly quickQuestion: ChatQuestionPromptRequest | null
+  /** 眼前的结果、提问属于哪一次运行，消息中心用它写时间。还没运行过是 null。 */
+  readonly lastRun?: CompanionRunRecord | null
+  /** 这一次停下来等客户：等着的时候编号不变，又停下来就换一个，消息中心靠它分辨读没读过。since 说不准的是 null，例如发现了新文件。 */
+  readonly waiting?: { readonly id: string; readonly since: string | null } | null
 }
 
 export interface CompanionRunRecord {
@@ -130,6 +134,8 @@ export interface CompanionRunRecord {
   readonly summary: string
   /** 文件整理：这一次搬动过、还能全部放回去。runId 就是 restoreTidyPlan 要的 planId。 */
   readonly restorable?: true
+  /** 停下以后客户点过「继续」，这一次运行后来又接着做了。只在总览的最近运行里有。 */
+  readonly continued?: true
 }
 
 /** 结果只能用这几种格子拼，界面照格子画，AI 不能给网页代码。钱数由程序算好再放进来。 */

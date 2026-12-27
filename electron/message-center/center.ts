@@ -1,0 +1,290 @@
+import type {
+  MessageCenterCategory,
+  MessageCenterErrorCode,
+  MessageCenterEvent,
+  MessageCenterItem,
+  MessageCenterSnapshot,
+  MessagesDomainService,
+  MessageSource,
+} from '../ui-bridge/core/messages-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
+import { isMessageId, toMessageId } from './message-id'
+import { mergeReadIds, type MessageOwner, type MessageReadStore } from './read-store'
+import type { SourceMessage, SourceMessages } from './types'
+
+/** 等客户处理的一条不少，其余只留最近的。 */
+const maximumPastMessages = 100
+const coalesceMs = 500
+/** 有一块迟迟不回时，先把别的给客户看。 */
+const firstReadMs = 5_000
+const retryDelaysMs = [2_000, 10_000, 60_000]
+
+export interface MessageCenterTicket {
+  readonly lease: UiAccountLease
+  isCurrent(): boolean
+}
+
+export interface MessageCenterOptions {
+  readonly store: MessageReadStore
+  readonly captureAccount: () => MessageCenterTicket | null
+  /** 现在接上了的几块。各块都建好以后才问。 */
+  readonly sources: () => ReadonlyMap<MessageSource, SourceMessages>
+  readonly onError: (step: string, error: unknown) => void
+}
+
+export interface MessageCenter {
+  readonly service: MessagesDomainService
+  /** 登录恢复了、换好账号了、没换成：按现在是谁来。 */
+  follow(): void
+  /** 换了人，上一个人的马上丢掉。 */
+  reset(): void
+  dispose(): void
+}
+
+interface SourceState {
+  messages: readonly SourceMessage[] | null
+  failed: boolean
+  attempts: number
+  /** 读到一半又有新的来了，先读的那份作废。 */
+  version: number
+  timer: NodeJS.Timeout | null
+  /** 那个计时器什么时候到。 */
+  dueAt: number
+}
+
+interface AccountState {
+  readonly account: MessageCenterTicket
+  readonly sources: Map<MessageSource, SourceState>
+  readonly firstRead: Promise<void>
+  readIds: readonly string[]
+  /** 记录文件坏了：照样能看、能标已读，只记在内存里，不盖掉原文件。 */
+  storeBroken: boolean
+  published: string
+}
+
+export function selectMessages(items: readonly MessageCenterItem[]): readonly MessageCenterItem[] {
+  // 自动任务的对话在历史对话里也有，同一件事只说一次。
+  const reported = new Set(items.flatMap(({ source, category, target }) => (
+    source !== 'chat' && category === 'waiting' && target.kind === 'conversation' ? [target.conversationId] : []
+  )))
+  const sorted = items
+    .filter(({ source, target }) => source !== 'chat' || target.kind !== 'conversation' || !reported.has(target.conversationId))
+    .sort((left, right) => Date.parse(right.at) - Date.parse(left.at))
+  const past = new Set(sorted.filter(({ category }) => category !== 'waiting').slice(0, maximumPastMessages))
+  return sorted.filter((item) => item.category === 'waiting' || past.has(item))
+}
+
+export function resolveCategories(sources: Iterable<MessageSource>): readonly MessageCenterCategory[] {
+  const connected = new Set(sources)
+  const works = connected.has('automations') || connected.has('bots') || connected.has('teamwork') || connected.has('groupChat')
+  return [
+    ...(works || connected.has('chat') ? ['waiting' as const] : []),
+    ...(works ? ['task' as const] : []),
+    ...(connected.has('announcements') ? ['announcement' as const] : []),
+  ]
+}
+
+function ownerOf({ lease: { siteId, userId } }: MessageCenterTicket): MessageOwner {
+  return { siteId, userId }
+}
+
+function failed(code: MessageCenterErrorCode, customerMessage: string) {
+  return { ok: false as const, error: { code, customerMessage, retryable: true } }
+}
+
+export function createMessageCenter({ store, captureAccount, sources, onError }: MessageCenterOptions): MessageCenter {
+  const listeners = new Set<(event: MessageCenterEvent) => void>()
+  let connected: ReadonlyMap<MessageSource, SourceMessages> | null = null
+  let unsubscribes: (() => void)[] = []
+  let active: AccountState | null = null
+  let disposed = false
+  let writes: Promise<unknown> = Promise.resolve()
+
+  function isLive(state: AccountState): boolean {
+    return !disposed && active === state && state.account.isCurrent()
+  }
+
+  function snapshotOf(state: AccountState): MessageCenterSnapshot {
+    const read = new Set(state.readIds)
+    const items = selectMessages([...state.sources].flatMap(([source, { messages }]) => (messages ?? []).flatMap((message): MessageCenterItem[] => {
+      const { key, category, title, detail, at, target } = message
+      const id = toMessageId(source, key)
+      if (!isMessageId(id) || Number.isNaN(Date.parse(at))) return []
+      return [{ id, source, category, title, detail, at, unread: !(message.read ?? read.has(id)), target }]
+    })))
+    return { categories: resolveCategories(state.sources.keys()), items, unreadCount: items.filter(({ unread }) => unread).length }
+  }
+
+  function publish(state: AccountState): void {
+    if (!isLive(state)) return
+    const snapshot = snapshotOf(state)
+    const serialized = JSON.stringify(snapshot)
+    if (serialized === state.published) return
+    state.published = serialized
+    const { sessionRevision } = state.account.lease
+    for (const listener of listeners) listener({ type: 'changed', sessionRevision, snapshot })
+  }
+
+  function schedule(state: AccountState, id: MessageSource, delayMs: number): void {
+    const source = state.sources.get(id)!
+    const dueAt = Date.now() + delayMs
+    // 读失败后要等一分钟再试，这时有了新变化不能跟着等。
+    if (source.timer && source.dueAt <= dueAt) return
+    if (source.timer) clearTimeout(source.timer)
+    source.dueAt = dueAt
+    source.timer = setTimeout(() => {
+      source.timer = null
+      void readSource(state, id)
+    }, delayMs)
+    source.timer.unref?.()
+  }
+
+  async function readSource(state: AccountState, id: MessageSource): Promise<void> {
+    const source = state.sources.get(id)!
+    if (!isLive(state)) return
+    source.version += 1
+    const { version } = source
+    try {
+      const messages = await connected!.get(id)!.read()
+      if (!isLive(state) || version !== source.version) return
+      Object.assign(source, { messages, failed: false, attempts: 0 })
+      publish(state)
+    } catch (error) {
+      if (!isLive(state) || version !== source.version) return
+      // 手上原来的留着，别让客户看着消息忽然没了。
+      source.failed = true
+      const delay = retryDelaysMs[source.attempts]
+      source.attempts += 1
+      // 刚登录时有的还没准备好，过一会儿就读得到；一直读不到才记日志，只记一次。
+      if (delay !== undefined) schedule(state, id, delay)
+      else if (source.attempts === retryDelaysMs.length + 1) onError(`read-${id}`, error)
+    }
+  }
+
+  function receive(id: MessageSource, messages: readonly SourceMessage[] | null): void {
+    const state = active
+    if (!state || !isLive(state)) return
+    if (messages === null) return schedule(state, id, coalesceMs)
+    const source = state.sources.get(id)!
+    source.version += 1
+    Object.assign(source, { messages, failed: false, attempts: 0 })
+    publish(state)
+  }
+
+  function connect(): ReadonlyMap<MessageSource, SourceMessages> {
+    if (!connected) {
+      connected = sources()
+      unsubscribes = [...connected].map(([id, source]) => source.subscribe((messages) => receive(id, messages)))
+    }
+    return connected
+  }
+
+  async function readFirst(state: AccountState): Promise<void> {
+    try {
+      const readIds = await store.read(ownerOf(state.account))
+      state.readIds = mergeReadIds(readIds, state.readIds)
+    } catch (error) {
+      state.storeBroken = true
+      onError('record-read', error)
+    }
+    let timer: NodeJS.Timeout | undefined
+    await Promise.race([
+      Promise.all([...state.sources.keys()].map((id) => readSource(state, id))),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, firstReadMs) }),
+    ])
+    clearTimeout(timer)
+  }
+
+  function reset(): void {
+    for (const { timer } of active?.sources.values() ?? []) if (timer) clearTimeout(timer)
+    active = null
+  }
+
+  /** 当前账号那一份；没登录、正在换账号给 null。同一个人续期时接着用。 */
+  function currentState(): AccountState | null {
+    if (disposed) return null
+    if (active?.account.isCurrent()) return active
+    const account = captureAccount()
+    if (!account) return null
+    reset()
+    const known = new Map([...connect().keys()].map((id): [MessageSource, SourceState] => [id, { messages: null, failed: false, attempts: 0, version: 0, timer: null, dueAt: 0 }]))
+    let begin: () => void = () => undefined
+    const state: AccountState = {
+      account, sources: known, readIds: [], storeBroken: false, published: '',
+      firstRead: new Promise<void>((resolve) => { begin = resolve }).then(() => readFirst(state)),
+    }
+    active = state
+    begin()
+    return state
+  }
+
+  async function withState(run: (state: AccountState) => Promise<UiResult<MessageCenterSnapshot, MessageCenterErrorCode>>) {
+    const state = currentState()
+    if (!state) return failed('READ_FAILED', '暂时读不到消息，请稍后再试。')
+    await state.firstRead
+    return run(state)
+  }
+
+  /** 一次一件，不然后写的会盖掉先写的。先写文件再改内存，写不下来不说读过了。 */
+  function saveRead(state: AccountState, ids: readonly string[]): Promise<void> {
+    const saving = writes.then(async () => {
+      const next = mergeReadIds(state.readIds, ids)
+      if (!isLive(state)) return
+      if (!state.storeBroken) await store.write(ownerOf(state.account), next)
+      state.readIds = next
+    })
+    writes = saving.catch(() => undefined)
+    return saving
+  }
+
+  async function markItems(state: AccountState, items: readonly MessageCenterItem[]) {
+    const ownIds: string[] = []
+    try {
+      for (const [id, source] of connected!) {
+        const ids = items.filter((item) => item.source === id && item.unread).map((item) => item.id)
+        if (ids.length === 0) continue
+        if (source.markRead) {
+          await source.markRead(ids.map((messageId) => messageId.slice(toMessageId(id, '').length)))
+          await readSource(state, id)
+        } else ownIds.push(...ids)
+      }
+      if (ownIds.length > 0) await saveRead(state, ownIds)
+    } catch (error) {
+      onError('mark-read', error)
+      return failed('WRITE_FAILED', '没有保存成功，请稍后再试。')
+    }
+    publish(state)
+    return { ok: true as const, data: snapshotOf(state) }
+  }
+
+  return {
+    service: {
+      getSnapshot: () => withState(async (state) => {
+        const failures = [...state.sources].filter(([, source]) => source.failed).map(([id]) => id)
+        await Promise.all(failures.map((id) => readSource(state, id)))
+        const known = [...state.sources.values()]
+        if (known.length > 0 && known.every(({ messages }) => messages === null)) return failed('READ_FAILED', '消息没有读到，请重新读取。')
+        return { ok: true as const, data: snapshotOf(state) }
+      }),
+      markRead: ({ id }) => withState((state) => markItems(state, snapshotOf(state).items.filter((item) => item.id === id))),
+      markAllRead: () => withState((state) => markItems(state, snapshotOf(state).items)),
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    },
+    follow() {
+      const state = active
+      const next = currentState()
+      // 换账号那几秒里的变化没收，还是同一个人时补读一遍。
+      if (next && next === state) for (const id of next.sources.keys()) schedule(next, id, 0)
+    },
+    reset,
+    dispose() {
+      disposed = true
+      reset()
+      for (const unsubscribe of unsubscribes) unsubscribe()
+      listeners.clear()
+    },
+  }
+}

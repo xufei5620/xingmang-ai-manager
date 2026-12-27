@@ -1,3 +1,4 @@
+import { isWorkPage } from './features'
 import { pageSearchEntries, sidebarApps } from './navigation'
 
 /** 现在在哪一页，和一路走过来的那几页。 */
@@ -30,7 +31,7 @@ const parentPages: Readonly<Record<string, string>> = {
 
 /** 从通知、快捷键直接打开时没有来路，就回它的上一级。 */
 function parentPageOf(id: string): string {
-  if (sidebarApps.some((app) => app.id === id)) return 'apps'
+  if (sidebarApps.some((app) => app.id === id) || isWorkPage(id)) return 'apps'
   return parentPages[id] ?? 'home'
 }
 

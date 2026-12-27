@@ -243,7 +243,7 @@ describe('native chat interactive prompts', () => {
       expect(command).not.toMatch(/[;$`&|<>(){}\n]|--pre|(?:^|\s)[\\/~]/)
       expect(/~/.test(command) && !/^\s*git\s/.test(command)).toBe(false)
       expect(/\\/.test(command) && !/^\s*Get-/i.test(command)).toBe(false)
-    }), { numRuns: 2000, examples: [[['wc']], [['pwd']]] })
+    }), { numRuns: 2000, examples: [[['wc']], [['pwd']], [['rg', '"', '--pre', '"']], [['rg', '"', 'a', '--pre', '"']]] })
   })
 
   it('looks through long commands at once, whatever is in them', () => {

@@ -1,10 +1,11 @@
 import { createElement, type ComponentType, type ReactElement } from 'react'
-import type { FeatureId, OpenFeatures, SidebarPageId } from '../../app/features'
+import type { FeatureId, OpenFeatures, SidebarAppId, SidebarPageId } from '../../app/features'
 import { sidebarApps, sidebarEntries } from '../../app/navigation'
 import type { DesktopPlatform, SidebarEntry } from '../../app/types'
 import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
+import type { WorksView } from '../works/use-works'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 
 export type UiDomainId = Extract<keyof UiDomainApis, string>
@@ -28,7 +29,7 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly openedId: string | null
   readonly back: BackTarget
   showToast(message: ToastMessage): void
-  navigate(id: SidebarPageId): void
+  navigate(id: SidebarAppId): void
   /** 把一段话放进首页输入框并回到首页，由客户自己看过再发。写了一半的话还在，接在后面。 */
   fillComposer(text: string): void
   /** 打开某一条对话。对话页接上以前没有，页面先带客户去历史对话。 */
@@ -36,6 +37,8 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   /** 首页和对话页用的那一份对话。要在自己页面里摆对话的（智能编程）用它，不另建一份。 */
   readonly chat?: ChatSession | null
   readonly chatState?: ChatSessionState
+  /** 客户自己的作品，跟左侧栏用同一份。这一块没接通时是 null。 */
+  readonly works?: WorksView | null
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {

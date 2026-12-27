@@ -17,7 +17,7 @@
 
 三张总表和 `preload.ts` 里每个领域都留好了一条注释，**加在自己那条下面，别人的行不动、不重排**，合并时就不会冲突。没有自己那条的，在最后面加一条。
 
-`main.ts`、`ui-services.ts`、`ui-bridge/contract.ts`、`policy.ts`、`validators.ts`、`register.ts`、`HostApp.tsx` 都不用改。`xingmang/core/index.ts`、`capability-matrix.ts`、`mocks/index.ts` 和 12 号文档先不要动，由公用部分这条线程最后一次补齐。
+`main.ts`、`ui-services.ts`、`ui-bridge/contract.ts`、`policy.ts`、`validators.ts`、`register.ts`、`HostApp.tsx` 都不用改。`xingmang/core/index.ts`、`capability-matrix.ts` 的 `UI_DOMAIN_CAPABILITY_MATRIX` 和 12 号文档第 10 节各加一行，漏了 `electron/ui-bridge/core-matrix.test.ts` 会红。
 
 ## 1. 写接口
 
@@ -102,6 +102,8 @@ export { createMailRuntime as mail } from './mail'
 - `activeWork` 只报真在做的，`mayCost` 必须写：停下来钱可能已经扣了的写 `true`，下载、整理文件这类写 `false`。客户退出、重启更新时会看到“自动任务还有 2 项未完成”，电脑闲着时也不会自己重启。
 - 要在后台替客户跟 AI 对话的（分工、群聊、自动任务、遥控），从 `environment.hostedChats()` 拿自己那一个 `port`，不要用 `nativeChat`。它跟首页的对话一起停、一起换账号，领域里不用叫；在跑几个要用 `activeWork` 报，首页只数客户自己发的。
 - 在应用中心有卡片的领域再写一个 `appActivity`：在做的、等客户点头的、出了什么错。从内存里拿，马上就回，只报当前账号的。没写的，卡片上什么都不标。
+
+- 结果、等客户处理的要出现在消息中心的，再写一个 `messages`：`read` 给出当前账号的，`subscribe` 在有变化时叫一声。怎么变成一条消息写在 `electron/message-center/source-messages.ts`，并把领域编号加进 `MessageSource` 和 `host.ts` 的 `messageSourceIds`。同一件事有了新进展要换一个 `key`，才会重新算未读。等客户处理的，`key` 里要带这一次停下来的编号（提问编号这类），不能只写停在哪一步，不然第二次停下来铃铛不亮。
 
 ### 换账号
 

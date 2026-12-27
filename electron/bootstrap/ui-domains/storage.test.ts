@@ -24,6 +24,7 @@ function fixture(options: { takeOver?: () => Promise<unknown>; ready?: Promise<v
     },
     videoService: { resumeUser: vi.fn(async () => []) },
     chatVideoService: { resumeUser: vi.fn(async () => { throw new Error('offline') }) },
+    generationDesk: { countUnsavedResults: vi.fn(() => 0) },
     unsavedImages: { flush: vi.fn(async () => 1) },
   }
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
@@ -69,7 +70,10 @@ describe('storage domain', () => {
     await vi.waitFor(() => expect(f.runtimeLog.exception).toHaveBeenCalledWith('main', 'storage.fetch-waiting.failed', expect.any(Error)))
     f.runtime.online?.()
     expect(f.business.chatVideoService.resumeUser).toHaveBeenCalledTimes(2)
-    expect(f.runtime.activeWork?.()).toEqual([{ label: '更换素材文件夹', count: 0, mayCost: false }])
+    expect(f.runtime.activeWork?.().filter(({ count }) => count > 0)).toEqual([])
+    // Paid for, but the disk is full or gone: quitting now would lose it.
+    f.business.generationDesk.countUnsavedResults.mockReturnValue(2)
+    expect(f.runtime.activeWork?.()).toContainEqual({ label: '作品保存', count: 2, mayCost: true })
     f.runtime.dispose?.()
   })
 

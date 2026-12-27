@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { heroCities, heroPreferences } from '../../fixtures/home'
 import { BackgroundMenu } from '../../pages/home/BackgroundMenu'
 import { sceneImages } from '../../pages/home/scene-images'
@@ -11,6 +11,13 @@ const defaultAppearance: AppearancePreferences = { scale: '100', largeText: fals
 function AppearancePreview({ context }: { context: PreviewContext }) {
   const [appearance, setAppearance] = useState(defaultAppearance)
   const [hero, setHero] = useState(heroPreferences)
+  const { largeText, highContrast, reduceMotion } = appearance
+  useEffect(() => {
+    const { dataset } = document.documentElement
+    const chosen = Object.entries({ largeText, highContrast, reducedMotion: reduceMotion })
+    for (const [name, on] of chosen) if (on) dataset[name] = 'true'
+    return () => { for (const [name] of chosen) delete dataset[name] }
+  }, [largeText, highContrast, reduceMotion])
   return (
     <AppearancePage
       theme={context.theme}

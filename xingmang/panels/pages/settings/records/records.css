@@ -25,6 +25,8 @@
 .rec-head, .rec-line { display: grid; grid-template-columns: var(--record-columns); align-items: center; column-gap: 12px; padding: 0 14px 0 20px; width: 100%; text-align: left; font-size: 14px; }
 .rec-head { height: 38px; font-size: 13px; color: var(--ink-3); }
 .rec-head > span { white-space: nowrap; }
+/* 窗口窄时各列只够原来的字，大字模式在这里少放大一点，时间和类型才看得全。 */
+@container (max-width: 640px) { [data-large-text='true'] :is(.rec-head, .rec-line) { --text-extra: .5px; } }
 .rec-line { height: 48px; transition: background .12s; }
 .rec-line:hover { background: var(--fill); }
 .rec-line:focus-visible { outline-offset: -3px; border-radius: 12px; }

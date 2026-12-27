@@ -55,6 +55,8 @@ const hidden = new Map<string, SavedProject>()
 /** 批准过、已经动过手的那几轮。 */
 const worked = new Set<string>()
 let release: () => void = () => undefined
+/** Claude Code 装着但开不了。 */
+const claudeDown = new URLSearchParams(location.search).has('claude-down')
 const released = new URLSearchParams(location.search).has('slow') ? new Promise<void>((resolve) => { release = resolve }) : Promise.resolve()
 
 function ok<T>(data: T) {
@@ -96,7 +98,7 @@ function create(projectId: string, providerId: CodeWorkbenchConversation['provid
 
 const fake = createFakeBridge({
   chat: {
-    listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude'), createFakeProvider('dsh', { displayName: 'DeepSeek Harness', availability: 'not-installed' })])),
+    listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude', claudeDown ? { availability: 'not-configured' } : {}), createFakeProvider('dsh', { displayName: 'DeepSeek Harness', availability: 'not-installed' })])),
     listConversations: async () => ok({ items: [], nextCursor: null, hasMore: false }),
     getConversation: async ({ conversationId }) => {
       const detail = known.has(conversationId) ? details.get(conversationId) : undefined

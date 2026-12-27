@@ -138,6 +138,8 @@ function onlyReads(command: string): boolean {
   const searches = name === 'grep' || name === 'rg'
   return rest.every(word => {
     if (word.startsWith('-')) return options.test(word)
+    // Quoted, this is text to look for. It reads like an option all the same, so it is shown.
+    if (word.includes(' -')) return false
     let place = searches ? word.replace(/[ ,=+]/g, '_') : word
     if (revisions) place = place.replace(/^([\w/.-]+?)(?:~\d*)+$/, '$1')
     // Only a separator to PowerShell. To the other shells it changes the next letter.

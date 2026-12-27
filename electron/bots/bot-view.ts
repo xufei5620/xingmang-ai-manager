@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto'
 import { nextRunAt } from '../automations/schedule'
 import type { ModelFamilyOption } from '../unattended-model/client'
 import type { StoredBot, StoredSite, StoredTidy } from './bot-schema'
 import type { ChatQuestionPromptRequest, CompanionCustomResult, CompanionDetail, CompanionDraft, CompanionNewsResult, CompanionProgress, CompanionRunRecord, CompanionSite, CompanionSourceFile, CompanionState, CompanionStopReason, CompanionSummary, CompanionTidyPlan } from './contract'
+import { identifyRun } from './run-identity'
 import { sourceLimits } from './source-files'
 import { folderDisplayName, type FolderGuardContext } from './tidy-folder'
 
@@ -111,6 +113,28 @@ function buildQuestion(bot: StoredBot, sessionRevision: number): ChatQuestionPro
     : null
 }
 
+/**
+ * 这一次停下来是为哪一件事。只有时间变了的，编号不变；点了「继续」又停下，开始时间会变，就换一个。
+ * 因为结果停下的，编号跟那条结果一样，处理完以后不会再当成新的报一遍。
+ */
+function identifyWaiting(bot: StoredBot, state: CompanionState, newFiles: readonly CompanionSourceFile[]): NonNullable<CompanionSummary['waiting']> {
+  const { last, question, tidy } = bot
+  if (state === 'awaiting-answer' && question) {
+    // 答案没送出去、退回来重新等同一个问题的，也是又停下一次。
+    const startedAt = bot.run?.startedAt ?? last?.startedAt ?? ''
+    return { id: `${question.requestId}:${startedAt}`, since: startedAt > question.createdAt ? startedAt : question.createdAt }
+  }
+  const since = last?.startedAt ?? last?.scheduledFor ?? null
+  if (state === 'awaiting-confirmation' && tidy) return { id: tidy.planId, since }
+  if (newFiles.length > 0 && (state !== 'stopped' || bot.stopReason === 'customer')) {
+    // 跟哪一次运行没关系，不然每天到点跑一次就天天算新的。什么时候来的说不准。
+    return { id: `files:${createHash('sha256').update(newFiles.map(({ name }) => name).sort().join('\n')).digest('hex').slice(0, 16)}`, since: null }
+  }
+  if (!last) return { id: `${state}:${bot.stopReason ?? ''}`, since }
+  const result = identifyRun(last)
+  return { id: state === 'idle' && tidy ? `${result}:${tidy.notMoved.length}` : result, since }
+}
+
 export function buildSummary(bot: StoredBot, activity: BotActivity | null, { sessionRevision, files }: SummaryContext): CompanionSummary {
   const state = resolveState(bot, activity)
   const newFiles = findNewFiles(bot, files)
@@ -122,6 +146,8 @@ export function buildSummary(bot: StoredBot, activity: BotActivity | null, { ses
     statusLabel: describeStatus(bot, state, activity, newFiles.length),
     needsCustomer: attentionText !== null, attentionText,
     newFiles: newFiles.slice(0, sourceLimits.listed), quickQuestion: question && question.questions[0]!.options.length <= 3 ? question : null,
+    lastRun: bot.last,
+    waiting: attentionText === null ? null : identifyWaiting(bot, state, newFiles),
   }
 }
 
@@ -209,7 +235,15 @@ function markRestorable({ history, undo }: StoredBot): readonly CompanionRunReco
 }
 
 export function listRecentRuns(bots: readonly StoredBot[]): readonly CompanionRunRecord[] {
-  return bots.flatMap(({ last, history }) => last ? [last, ...history] : history)
+  return bots.flatMap(({ run, last, history }) => {
+    // 点「继续」沿用原来的运行编号，前面停下的那几次就不算结果了。
+    const continued = new Set(run && !last ? [run.runId] : [])
+    return (last ? [last, ...history] : history).map((record) => {
+      if (continued.has(record.runId)) return { ...record, continued: true as const }
+      continued.add(record.runId)
+      return record
+    })
+  })
     .sort((first, second) => (second.startedAt ?? second.scheduledFor ?? '').localeCompare(first.startedAt ?? first.scheduledFor ?? ''))
     .slice(0, 20)
 }

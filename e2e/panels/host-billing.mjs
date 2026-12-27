@@ -433,6 +433,18 @@ export default function register({ check, open }) {
     assert.deepEqual(searched.map(([{ keyword }]) => keyword), ['USR-OLD-1'])
   })
 
+  check('a refunded order cannot be invoiced from the orders or from the invoices', async (page) => {
+    await openRecharge(page)
+    await page.evaluate(() => { window.fakeHost.orders[0].status = 'refunded' })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByText('已退款').first().click()
+    await settings(page).getByText('USR900').waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '开发票' }).count(), 0)
+    await settings(page).getByRole('radio', { name: '发票' }).or(settings(page).getByRole('tab', { name: '发票' })).first().click()
+    await settings(page).getByText('暂无可开票订单').waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: '开发票' }).isDisabled(), true)
+  })
+
   check('settling the only order on the last page falls back to the page before it', async (page) => {
     const payment = { tradeNo: 'USR950', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 27, currency: 'CNY' }, topupAmount: 30, creditedUsd: 30, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: false, acknowledged: true }
     await openRecharge(page, { payment })
