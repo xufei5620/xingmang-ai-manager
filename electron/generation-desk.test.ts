@@ -128,6 +128,102 @@ function files(directory: string): string[] {
   return fs.readdirSync(directory, { recursive: true, withFileTypes: true }).filter((item) => item.isFile()).map((item) => item.name)
 }
 
+describe('interrupted account records', () => {
+  it('stashes the returned bytes before publishing an unchanged request backup', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const file = f.requestFile(f.key(value))
+    const backup = path.join(path.dirname(file), '.' + path.basename(file) + '.bak')
+    const link = fs.linkSync
+    const onDisk: number[] = []
+    const observed = vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      link(from, to)
+      if (to === backup) onDisk.push(files(path.join(f.account(), 'stash')).length)
+    })
+    try {
+      await expect(f.desk.generate(7, value, picture)).resolves.toMatchObject({ request: { phase: 'saved' } })
+      expect(onDisk).toEqual([1])
+    } finally { observed.mockRestore() }
+  })
+
+  function interrupt(file: string) {
+    const unlink = fs.unlinkSync
+    return vi.spyOn(fs, 'unlinkSync').mockImplementation((name) => {
+      if (typeof name === 'string' && name.startsWith(path.join(path.dirname(file), '.' + path.basename(file) + '.'))
+        && name.endsWith('.tmp') && fs.lstatSync(name).nlink === 2) {
+        throw Object.assign(new Error('interrupted'), { code: 'EIO' })
+      }
+      unlink(name)
+    })
+  }
+
+  it.each(['request', 'ledger', 'ledger backup'])('finishes the first %s before reconciling other orders', async (kind) => {
+    const f = await fixture()
+    const value = f.input()
+    const key = f.key(value)
+    const main = kind === 'request' ? f.requestFile(key) : f.entryFile(key)
+    const file = kind === 'ledger backup' ? path.join(path.dirname(main), '.' + path.basename(main) + '.bak') : main
+    const stop = interrupt(file)
+    const send = vi.fn(picture)
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    stop.mockRestore()
+    expect(fs.lstatSync(file).nlink).toBe(2)
+    f.relogin()
+    const desk = f.open()
+    await expect(desk.generate(7, f.input(), picture)).resolves.toMatchObject({ request: { phase: 'saved' } })
+    expect(fs.lstatSync(file).nlink).toBe(1)
+    expect(f.entry(value).phase).toBe('released')
+    if (kind === 'ledger') {
+      await expect(desk.generate(7, value, send)).rejects.toThrow()
+    } else {
+      await expect(desk.generate(7, value, send)).resolves.toMatchObject({ sent: false, request: { phase: 'not_submitted' } })
+    }
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('finishes the request backup before saving an already received result', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const key = f.key(value)
+    const file = f.requestFile(key)
+    const backup = path.join(path.dirname(file), '.' + path.basename(file) + '.bak')
+    const stop = interrupt(backup)
+    const send = vi.fn(picture)
+    await expect(f.desk.generate(7, value, send)).resolves.toMatchObject({ request: { phase: 'save_failed_after_charge' } })
+    stop.mockRestore()
+    expect(fs.lstatSync(backup).nlink).toBe(2)
+    f.relogin()
+    const desk = f.open()
+    await expect(desk.generate(7, value, send)).resolves.toMatchObject({ sent: false })
+    expect(fs.lstatSync(backup).nlink).toBe(1)
+    await expect(desk.recover(7, key)).resolves.toMatchObject({ phase: 'saved' })
+    expect(f.request(value).phase).toBe('saved')
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a damaged registration open without blocking unrelated projects', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const key = f.key(value)
+    const file = f.requestFile(key)
+    const stop = interrupt(file)
+    const send = vi.fn(picture)
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    stop.mockRestore()
+    const tmp = fs.readdirSync(path.dirname(file)).find(name => name.endsWith('.tmp'))!
+    fs.unlinkSync(path.join(path.dirname(file), tmp))
+    fs.writeFileSync(file, '{')
+    f.relogin()
+    const desk = f.open()
+    await expect(desk.generate(7, f.input({ projectId: randomUUID() }), picture)).resolves.toMatchObject({ request: { phase: 'saved' } })
+    await expect(desk.generate(7, value, send)).rejects.toThrow()
+    await expect(desk.generate(7, f.input(), send)).rejects.toThrow(/还没有核对清楚/)
+    expect(send).not.toHaveBeenCalled()
+    expect(f.entry(value).phase).toBe('registered')
+    expect(fs.readFileSync(file, 'utf8')).toBe('{')
+  })
+})
+
 describe('one paid request', () => {
   it('is recorded on both sides before it is sent, and saved with its row', async () => {
     const f = await fixture()

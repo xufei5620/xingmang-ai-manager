@@ -10,7 +10,7 @@ import { readRecoveryState, RecoveryBusy, requireEvidence, type RecoverySession 
 import { recoveryRoot, releaseLostAttempts, settleRecoveryAttempts } from './recovery-delivery'
 import {
   assertRecoveryPath, ensureRecoveryDirectory, publishRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, syncRecoveryDirectory,
-  writeRecoveryJson,
+  resumeAccountJson, writeRecoveryJson,
 } from './recovery-files'
 import { isRecoveryUuid, parseStrictJson, type RecoveryRecord } from './recovery-inbox-v1'
 import { tryRecoveryLock } from './recovery-lock'
@@ -143,7 +143,10 @@ async function readTransaction(session: RecoverySession): Promise<MoveTransactio
   const file = transactionPath(session)
   if (!recoveryDirectoryExists(path.dirname(file))) return null
   const value = await readMediaRootDocument(file, session.assertCurrent)
-  if (value === null) return null
+  return value === null ? null : parseTransaction(value, session)
+}
+
+function parseTransaction(value: unknown, session: RecoverySession): MoveTransaction {
   const { owner } = session
   if (!isRealmRecord(value) || Object.keys(value).length !== ('sourceLost' in value ? 12 : 11) || value.version !== 1
     || ('sourceLost' in value && value.sourceLost !== true)
@@ -168,7 +171,13 @@ export async function withMoveLock<T>(session: RecoverySession, work: () => Prom
   if (!recoveryDirectoryExists(directory)) refuse('还没有设置素材文件夹。')
   const release = tryRecoveryLock(path.join(directory, '.move.lock'))
   if (!release) throw new RecoveryBusy()
-  try { return await work() } finally { release() }
+  try {
+    // Only this lock can establish that the writer of the move has stopped.
+    resumeAccountJson(transactionPath(session), session.assertCurrent, raw => {
+      parseTransaction(parseStrictJson(raw, mediaRootJsonLimit), session)
+    })
+    return await work()
+  } finally { release() }
 }
 
 /** The new account folder is built beside its final name, on the same volume, and appears with one rename. */
