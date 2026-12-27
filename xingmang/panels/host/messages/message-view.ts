@@ -8,6 +8,7 @@ const looks: Readonly<Record<MessageSource, Pick<MessageEntry, 'icon' | 'tone' |
   automations: { ...taskLook, icon: 'calendar-clock' },
   bots: { icon: 'bird', tone: 'app', background: sidebarApps.find(({ id }) => id === 'bots')?.background },
   teamwork: { ...taskLook, icon: 'workflow' },
+  groupChat: { icon: 'messages-square', tone: 'app', background: sidebarApps.find(({ id }) => id === 'group-chat')?.background },
   chat: { ...taskLook, icon: 'message-circle' },
   announcements: { icon: 'megaphone', tone: 'system' },
 }

@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest'
 import type { AutomationRunView } from '../ui-bridge/core/automation-contract'
 import type { ChatConversationSummary } from '../ui-bridge/core/chat-contract'
 import type { CompanionRunRecord, CompanionSummary } from '../ui-bridge/core/companion-contract'
+import type { GroupChatMemberView } from '../group-chat/types'
 import type { TeamworkListItem } from '../ui-bridge/core/teamwork-contract'
-import { buildAnnouncementMessages, buildAutomationMessages, buildBotMessages, buildChatMessages, buildTeamworkMessages } from './source-messages'
+import { buildAnnouncementMessages, buildAutomationMessages, buildBotMessages, buildChatMessages, buildGroupChatMessages, buildTeamworkMessages } from './source-messages'
 
 const at = '2026-12-27T01:00:00.000Z'
 
@@ -53,16 +54,21 @@ describe('automation messages', () => {
 describe('bot messages', () => {
   it('says a run that waits for the customer once, not also as a result', () => {
     const lastRun = record({ outcome: 'awaiting-confirmation' })
-    const waiting = bot({ state: 'awaiting-confirmation', needsCustomer: true, attentionText: '将 3 个文件整理到 2 个文件夹', lastRun })
-    expect(buildBotMessages({ companions: [waiting], recentRuns: [lastRun, record({ runId: 'r0' })] })).toMatchObject([
+    const waiting = bot({ state: 'awaiting-confirmation', needsCustomer: true, waiting: { id: 'p1', since: at }, attentionText: '将 3 个文件整理到 2 个文件夹', lastRun })
+    expect(buildBotMessages({ companions: [waiting], recentRuns: [lastRun, record({ runId: 'r0' })] }, () => 'unused')).toMatchObject([
       { category: 'waiting', title: '文件整理', detail: '将 3 个文件整理到 2 个文件夹', at },
       { category: 'task', key: 'r0:completed', detail: '已整理 3 个文件' },
     ])
   })
 
+  it('still reports a bot that needs the customer before its first run', () => {
+    const waiting = bot({ needsCustomer: true, attentionText: '发现 2 个新文件，是否允许读取？', waiting: { id: 'b1:files:x', since: null } })
+    expect(buildBotMessages({ companions: [waiting], recentRuns: [] }, () => at)).toMatchObject([{ category: 'waiting', at }])
+  })
+
   it('leaves out runs of a removed bot, skipped runs and runs stopped by hand', () => {
     const recentRuns = [record({ companionId: 'gone' }), record({ outcome: 'stopped' }), record({ outcome: 'skipped-still-running' })]
-    expect(buildBotMessages({ companions: [bot({})], recentRuns })).toEqual([])
+    expect(buildBotMessages({ companions: [bot({})], recentRuns }, () => at)).toEqual([])
   })
 })
 
@@ -70,12 +76,38 @@ describe('teamwork messages', () => {
   const item: TeamworkListItem = { teamworkId: 'w1', conversationId: 'c1', title: '改官网', status: 'completed', coordinatorProviderId: 'claude', folderName: 'site', updatedAt: at }
   it('keeps the same waiting message while time moves on, and makes a new one for each completion', () => {
     const keyOf = (change: Partial<TeamworkListItem>) => buildTeamworkMessages([{ ...item, ...change }])[0]!.key
-    expect(keyOf({ status: 'awaiting-customer', updatedAt: 'x' })).toBe(keyOf({ status: 'awaiting-customer' }))
+    expect(keyOf({ status: 'awaiting-customer', waitingId: 'a', updatedAt: 'x' })).toBe(keyOf({ status: 'awaiting-customer', waitingId: 'a' }))
     expect(keyOf({ updatedAt: '2026-12-27T02:00:00.000Z' })).not.toBe(keyOf({}))
   })
 
   it('leaves out what is still going on or was stopped', () => {
     for (const status of ['planning', 'running', 'summarizing', 'stopped'] as const) expect(buildTeamworkMessages([{ ...item, status }])).toEqual([])
+  })
+})
+
+describe('group chat messages', () => {
+  const member: GroupChatMemberView = {
+    providerId: 'codex', displayName: 'Codex', state: 'ready', preparePercent: 100, activity: null, versions: [], currentVersion: null, answer: null,
+    failure: null, hasProgress: false, stopUnconfirmed: false, pendingRequest: null, finishedAt: at,
+  }
+  const build = (change: Partial<GroupChatMemberView>, updatedAt = at) => buildGroupChatMessages([{ groupId: 'g1', title: '做首页', updatedAt, members: [{ ...member, ...change }] }])
+
+  it('reports each AI that finished and each one that waits for the customer', () => {
+    const target = { kind: 'group-chat', groupId: 'g1' }
+    expect(build({})).toMatchObject([{ category: 'task', title: '做首页', detail: 'Codex 已完成', at, target }])
+    expect(build({ state: 'failed' })).toMatchObject([{ category: 'task', detail: 'Codex 未完成' }])
+    const pendingRequest = { kind: 'question', requestId: 'q1', conversationId: 'c1' } as const
+    expect(build({ state: 'awaiting', pendingRequest, finishedAt: undefined })).toMatchObject([{ category: 'waiting', key: 'g1:codex:q1', detail: 'Codex 待回答', target }])
+  })
+
+  it('makes a new message for each round, not for changes of the others in the group', () => {
+    expect(build({}, 'later')[0]!.key).toBe(build({})[0]!.key)
+    expect(build({ finishedAt: '2026-12-27T02:00:00.000Z' })[0]!.key).not.toBe(build({})[0]!.key)
+  })
+
+  it('leaves out what is still going on, was stopped, or was cut off by closing the app', () => {
+    for (const state of ['preparing', 'running', 'stopping', 'stopped', 'interrupted'] as const) expect(build({ state })).toEqual([])
+    expect(build({ finishedAt: undefined })).toEqual([])
   })
 })
 

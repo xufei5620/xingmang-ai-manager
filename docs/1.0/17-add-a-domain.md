@@ -103,7 +103,7 @@ export { createMailRuntime as mail } from './mail'
 - 要在后台替客户跟 AI 对话的（分工、群聊、自动任务、遥控），从 `environment.hostedChats()` 拿自己那一个 `port`，不要用 `nativeChat`。它跟首页的对话一起停、一起换账号，领域里不用叫；在跑几个要用 `activeWork` 报，首页只数客户自己发的。
 - 在应用中心有卡片的领域再写一个 `appActivity`：在做的、等客户点头的、出了什么错。从内存里拿，马上就回，只报当前账号的。没写的，卡片上什么都不标。
 
-- 结果、等客户处理的要出现在消息中心的，再写一个 `messages`：`read` 给出当前账号的，`subscribe` 在有变化时叫一声。怎么变成一条消息写在 `electron/message-center/source-messages.ts`，并把领域编号加进 `MessageSource` 和 `host.ts` 的 `messageSourceIds`。同一件事有了新进展要换一个 `key`，才会重新算未读。
+- 结果、等客户处理的要出现在消息中心的，再写一个 `messages`：`read` 给出当前账号的，`subscribe` 在有变化时叫一声。怎么变成一条消息写在 `electron/message-center/source-messages.ts`，并把领域编号加进 `MessageSource` 和 `host.ts` 的 `messageSourceIds`。同一件事有了新进展要换一个 `key`，才会重新算未读。等客户处理的，`key` 里要带这一次停下来的编号（提问编号这类），不能只写停在哪一步，不然第二次停下来铃铛不亮。
 
 ### 换账号
 

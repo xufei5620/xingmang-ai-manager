@@ -6,6 +6,7 @@ import { isPageOpen } from '../../app/features'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi } from '../bridge'
 import { createEmptyDraft, createGroupChatKeeper, createGroupChatStore, emptyFollowUp, type GroupChatStore } from '../group-chat/group-chat-store'
+import { takeRequestedGroup, watchRequestedGroup } from '../group-chat/requested-group'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
@@ -19,6 +20,17 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState)
   const { dialog, followUps } = state
   const home = isPageOpen('apps', openFeatures) ? { id: 'apps', label: '应用中心' } as const : { id: 'home', label: '首页' } as const
+
+  // 从消息里点进来的，直接打开那一个群聊；这一页本来就开着时也要换过去。
+  useEffect(() => {
+    if (state.phase !== 'ready') return undefined
+    function openRequested(): void {
+      const groupId = takeRequestedGroup()
+      if (groupId !== null && store.getState().groups.some((group) => group.groupId === groupId)) store.openGroup(groupId)
+    }
+    openRequested()
+    return watchRequestedGroup(openRequested)
+  }, [store, state.phase])
 
   async function copy(text: string, done = '已复制') {
     try {

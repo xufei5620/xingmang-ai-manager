@@ -122,6 +122,8 @@ export interface CompanionSummary {
   readonly quickQuestion: ChatQuestionPromptRequest | null
   /** 眼前的结果、提问属于哪一次运行，消息中心用它写时间。还没运行过是 null。 */
   readonly lastRun?: CompanionRunRecord | null
+  /** 这一次停下来等客户：等着的时候编号不变，又停下来就换一个，消息中心靠它分辨读没读过。since 说不准的是 null。 */
+  readonly waiting?: { readonly id: string; readonly since: string | null } | null
 }
 
 export interface CompanionRunRecord {

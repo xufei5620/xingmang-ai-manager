@@ -124,6 +124,8 @@ export interface GroupChatMemberView {
   /** 点了停止，但没等到工具确认。 */
   readonly stopUnconfirmed: boolean
   readonly pendingRequest: ChatInteractiveRequest | null
+  /** 最近一轮什么时候结束的。正在做、还没做过的，和以前没记下的不写。 */
+  readonly finishedAt?: string
 }
 
 export interface GroupChatAdoptionView {

@@ -6,6 +6,7 @@ import type { MessageCenterItem, MessageSource } from '../ui-bridge/core/message
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createMessageCenter, resolveCategories, selectMessages } from './center'
 import { createMessageReadStore, mergeReadIds, type MessageReadStore } from './read-store'
+import { buildBotMessages, buildTeamworkMessages } from './source-messages'
 import type { SourceMessage, SourceMessages } from './types'
 
 function message(key: string, change: Partial<SourceMessage> = {}): SourceMessage {
@@ -87,6 +88,45 @@ describe('message center', () => {
     fixture.switchTo({ siteId: 'xm', userId: 7, sessionRevision: 3 })
     expect(await readItems(fixture)).toMatchObject({ unreadCount: 1 })
     expect(fixture.saved).toEqual(new Map([['xm-7', ['bots:one']]]))
+  })
+
+  it('counts a second stop of the same teamwork or bot as unread, but not a stop that only got older', async () => {
+    const at = '2026-12-27T01:00:00.000Z'
+    const team = (waitingId: string, updatedAt = at) => buildTeamworkMessages([
+      { teamworkId: 'w1', conversationId: 'c1', title: '改官网', status: 'awaiting-customer', coordinatorProviderId: 'claude', folderName: 'site', updatedAt, waitingId },
+    ])
+    const bot = (id: string, since = at) => buildBotMessages({
+      companions: [{
+        companionId: 'b1', kind: 'custom', name: '对账', avatar: 'tidy', state: 'awaiting-answer', stopReason: null, statusLabel: '待回答', needsCustomer: true,
+        attentionText: '是否计入？', newFiles: [], quickQuestion: null, waiting: { id, since },
+      }],
+      recentRuns: [],
+    }, () => at)
+    const teamwork = createSource(team('first'))
+    const bots = createSource(bot('q1'))
+    const fixture = createFixture({ teamwork, bots })
+    expect(await fixture.center.service.markAllRead()).toMatchObject({ ok: true, data: { unreadCount: 0 } })
+    teamwork.push(team('first', '2026-12-27T01:05:00.000Z'))
+    bots.push(bot('q1', '2026-12-27T01:05:00.000Z'))
+    expect(await readItems(fixture)).toMatchObject({ items: [{}, {}], unreadCount: 0 })
+    teamwork.push(team('second'))
+    expect(await readItems(fixture)).toMatchObject({ items: [{}, {}], unreadCount: 1 })
+    bots.push(bot('q2'))
+    expect(await readItems(fixture)).toMatchObject({ items: [{}, {}], unreadCount: 2 })
+  })
+
+  it('reads at once when something changes while it waits to try again', async () => {
+    const source = createSource([message('one')])
+    source.read.mockRejectedValue(new Error('busy'))
+    const fixture = createFixture({ bots: source })
+    await fixture.center.service.getSnapshot()
+    // 过了 2 秒、10 秒那两次，正在等 60 秒那一次。
+    await vi.advanceTimersByTimeAsync(20_000)
+    source.read.mockResolvedValue([message('one')])
+    fixture.events.mockClear()
+    source.push(null)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(fixture.events).toHaveBeenCalledTimes(1)
   })
 
   it('drops what the previous account was still reading', async () => {
@@ -198,6 +238,7 @@ describe('selecting messages', () => {
   it('offers only categories that have a source', () => {
     expect(resolveCategories(['announcements'])).toEqual(['announcement'])
     expect(resolveCategories(['chat'])).toEqual(['waiting'])
+    expect(resolveCategories(['groupChat'])).toEqual(['waiting', 'task'])
   })
 })
 

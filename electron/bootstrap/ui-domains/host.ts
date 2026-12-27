@@ -21,7 +21,7 @@ const QUIESCE_TIMEOUT_MS = 10_000
 const QUIT_TIMEOUT_MS = 2_000
 
 /** 对话不是领域，由消息中心自己接。 */
-const messageSourceIds = ['automations', 'bots', 'teamwork', 'announcements'] as const satisfies readonly MessageSource[]
+const messageSourceIds = ['automations', 'bots', 'teamwork', 'groupChat', 'announcements'] as const satisfies readonly MessageSource[]
 
 type AnyRuntime = UiDomainRuntime<object>
 type AnyFactory = (environment: UiDomainEnvironment) => AnyRuntime | null

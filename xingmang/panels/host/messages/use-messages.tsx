@@ -6,6 +6,7 @@ import defaultPicture from '../../assets/announcements/release-1.0.webp'
 import type { ToastMessage } from '../../ui/Toast'
 import { buildAnnouncementView, type AnnouncementView } from '../announcements/announcement-view'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
+import { requestGroup } from '../group-chat/requested-group'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 
 declare module '../bridge' {
@@ -112,6 +113,10 @@ export function useMessageActions({ domains, snapshot, canRecharge, showToast, n
       // 没记上不挡客户去看，下次还显示未读而已。
       void domains.messages.markRead({ id }).catch(() => undefined)
       if (target.kind === 'page') return navigate(target.page)
+      if (target.kind === 'group-chat') {
+        requestGroup(target.groupId)
+        return navigate('group-chat')
+      }
       if (!openConversation) return navigate('history')
       openConversation(target.kind === 'teamwork' ? `${teamworkEntryPrefix}${target.conversationId}` : target.conversationId)
     },

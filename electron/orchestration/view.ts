@@ -150,10 +150,15 @@ export interface OpenRequests {
   readonly questions: ReadonlyArray<TeamworkQuestion>
 }
 
+/** 记录里只有 running，停没停着等客户是照每一项算出来的。 */
+export function resolveTeamStatus(team: StoredTeamwork, open: OpenRequests): TeamworkSnapshot['status'] {
+  const waitsForCustomer = open.approvals.length > 0 || open.questions.length > 0 || activeTasks(team).some(({ status }) => stuckStatuses.has(status))
+  return team.status === 'running' && waitsForCustomer ? 'awaiting-customer' : team.status
+}
+
 export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): TeamworkSnapshot {
   const tasks = activeTasks(team)
   const beforeStart = team.status === 'planning' || team.status === 'plan-failed' || team.status === 'awaiting-start'
-  const waitsForCustomer = open.approvals.length > 0 || open.questions.length > 0 || tasks.some(({ status }) => stuckStatuses.has(status))
   return structuredClone({
     teamworkId: team.teamworkId,
     conversationId: team.conversationId,
@@ -162,7 +167,7 @@ export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): Teamwor
     title: team.title,
     request: team.request,
     folderName: team.folderName,
-    status: team.status === 'running' && waitsForCustomer ? 'awaiting-customer' : team.status,
+    status: resolveTeamStatus(team, open),
     coordinatorProviderId: team.coordinatorProviderId,
     permissionMode: team.permissionMode,
     reviewEnabled: team.reviewEnabled,

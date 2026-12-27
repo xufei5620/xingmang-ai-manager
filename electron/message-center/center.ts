@@ -48,6 +48,8 @@ interface SourceState {
   /** 读到一半又有新的来了，先读的那份作废。 */
   version: number
   timer: NodeJS.Timeout | null
+  /** 那个计时器什么时候到。 */
+  dueAt: number
 }
 
 interface AccountState {
@@ -74,7 +76,7 @@ export function selectMessages(items: readonly MessageCenterItem[]): readonly Me
 
 export function resolveCategories(sources: Iterable<MessageSource>): readonly MessageCenterCategory[] {
   const connected = new Set(sources)
-  const works = connected.has('automations') || connected.has('bots') || connected.has('teamwork')
+  const works = connected.has('automations') || connected.has('bots') || connected.has('teamwork') || connected.has('groupChat')
   return [
     ...(works || connected.has('chat') ? ['waiting' as const] : []),
     ...(works ? ['task' as const] : []),
@@ -125,7 +127,11 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
 
   function schedule(state: AccountState, id: MessageSource, delayMs: number): void {
     const source = state.sources.get(id)!
-    if (source.timer) return
+    const dueAt = Date.now() + delayMs
+    // 读失败后要等一分钟再试，这时有了新变化不能跟着等。
+    if (source.timer && source.dueAt <= dueAt) return
+    if (source.timer) clearTimeout(source.timer)
+    source.dueAt = dueAt
     source.timer = setTimeout(() => {
       source.timer = null
       void readSource(state, id)
@@ -201,7 +207,7 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
     const account = captureAccount()
     if (!account) return null
     reset()
-    const known = new Map([...connect().keys()].map((id): [MessageSource, SourceState] => [id, { messages: null, failed: false, attempts: 0, version: 0, timer: null }]))
+    const known = new Map([...connect().keys()].map((id): [MessageSource, SourceState] => [id, { messages: null, failed: false, attempts: 0, version: 0, timer: null, dueAt: 0 }]))
     let begin: () => void = () => undefined
     const state: AccountState = {
       account, sources: known, readIds: [], storeBroken: false, published: '',

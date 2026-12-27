@@ -4,6 +4,7 @@ import type { ChatConversationSummary, ChatInteractiveRequest } from '../ui-brid
 import type { UiResult } from '../ui-bridge/core/common'
 import type { CompanionOverview, CompanionRunRecord } from '../ui-bridge/core/companion-contract'
 import type { TeamworkListItem } from '../ui-bridge/core/teamwork-contract'
+import type { GroupChatMemberView, GroupChatView } from '../group-chat/types'
 import type { SourceMessage } from './types'
 
 const runFailures: Readonly<Record<AutomationFailureReason, string>> = {
@@ -53,13 +54,17 @@ export function buildAutomationMessages({ runs }: Pick<AutomationOverview, 'runs
 
 const botResults: ReadonlySet<CompanionRunRecord['outcome']> = new Set(['completed', 'completed-late', 'few-results', 'failed'])
 
-export function buildBotMessages({ companions, recentRuns }: Pick<CompanionOverview, 'companions' | 'recentRuns'>): readonly SourceMessage[] {
+/** `firstSeen` 给还没运行过的用：没有时间可写，就写第一次看见它的时候。 */
+export function buildBotMessages(
+  { companions, recentRuns }: Pick<CompanionOverview, 'companions' | 'recentRuns'>,
+  firstSeen: (id: string) => string,
+): readonly SourceMessage[] {
   const names = new Map(companions.map(({ companionId, name }) => [companionId, name]))
   const target = { kind: 'page', page: 'bots' } as const
-  const waiting = companions.flatMap(({ name, state, needsCustomer, attentionText, lastRun, newFiles }): SourceMessage[] => {
-    const at = lastRun?.startedAt ?? lastRun?.scheduledFor
-    if (!needsCustomer || !lastRun || !at) return []
-    return [{ key: `${lastRun.runId}:${state}:${newFiles.length}`, category: 'waiting', title: name, detail: attentionText ?? '待处理', at, target }]
+  const waiting = companions.flatMap(({ companionId, name, needsCustomer, attentionText, waiting: stopped }): SourceMessage[] => {
+    if (!needsCustomer || !stopped) return []
+    const at = stopped.since ?? firstSeen(`${companionId}:${stopped.id}`)
+    return [{ key: `${companionId}:${stopped.id}`, category: 'waiting', title: name, detail: attentionText ?? '待处理', at, target }]
   })
   // 最近那一次正等着客户处理的，上面已经有一条了。
   const waitingRunIds = new Set(companions.flatMap(({ needsCustomer, lastRun }) => needsCustomer && lastRun ? [lastRun.runId] : []))
@@ -80,10 +85,10 @@ const teamworkDetails: Readonly<Partial<Record<TeamworkListItem['status'], Pick<
 }
 
 export function buildTeamworkMessages(items: readonly TeamworkListItem[]): readonly SourceMessage[] {
-  return items.flatMap(({ teamworkId, conversationId, title, status, updatedAt }) => {
+  return items.flatMap(({ teamworkId, conversationId, title, status, updatedAt, waitingId }) => {
     const described = teamworkDetails[status]
-    // 做完以后又说一句、再做完，是新的一条；等着的时候时间也会变，只认停在哪一步。
-    const key = status === 'completed' ? `${teamworkId}:${status}:${updatedAt}` : `${teamworkId}:${status}`
+    // 做完以后又说一句、再做完，是新的一条；等着的时候时间也会变，只认是哪一次停下来。
+    const key = `${teamworkId}:${status}:${waitingId ?? updatedAt}`
     return described ? [{ key, ...described, title, at: updatedAt, target: { kind: 'teamwork' as const, conversationId } }] : []
   })
 }
@@ -93,6 +98,22 @@ export function buildAnnouncementMessages({ items }: Pick<AnnouncementsSnapshot,
   return items.flatMap(({ id, title, preview, publishedAt, unread }) => publishedAt === null ? [] : [{
     key: id, category: 'announcement' as const, title, detail: preview, at: publishedAt, read: !unread, target: { kind: 'announcement' as const, announcementId: id },
   }])
+}
+
+function describeMember({ displayName, state, pendingRequest, finishedAt }: GroupChatMemberView, updatedAt: string): Pick<SourceMessage, 'key' | 'category' | 'detail' | 'at'> | null {
+  if (pendingRequest && state === 'awaiting') {
+    return { key: pendingRequest.requestId, category: 'waiting', detail: `${displayName} ${requestDetails[pendingRequest.kind]}`, at: pendingRequest.createdAt ?? updatedAt }
+  }
+  // 客户自己停的，和重新打开以后标成中断的不算。
+  if (finishedAt === undefined || (state !== 'ready' && state !== 'failed')) return null
+  return { key: `${state}:${finishedAt}`, category: 'task', detail: state === 'ready' ? `${displayName} 已完成` : `${displayName} 未完成`, at: finishedAt }
+}
+
+export function buildGroupChatMessages(groups: readonly Pick<GroupChatView, 'groupId' | 'title' | 'members' | 'updatedAt'>[]): readonly SourceMessage[] {
+  return groups.flatMap(({ groupId, title, members, updatedAt }) => members.flatMap((member): SourceMessage[] => {
+    const described = describeMember(member, updatedAt)
+    return described ? [{ ...described, key: `${groupId}:${member.providerId}:${described.key}`, title, target: { kind: 'group-chat', groupId } }] : []
+  }))
 }
 
 const requestDetails: Readonly<Record<ChatInteractiveRequest['kind'], string>> = { permission: '待确认', question: '待回答', plan: '方案待确认' }

@@ -2,7 +2,7 @@
 import type { UiResult, UiUnsubscribe } from './common'
 
 /** 消息从哪一块来。只有真接上的才会出现。 */
-export type MessageSource = 'automations' | 'bots' | 'teamwork' | 'chat' | 'announcements'
+export type MessageSource = 'automations' | 'bots' | 'teamwork' | 'groupChat' | 'chat' | 'announcements'
 
 /** waiting 是等客户回答、确认的；处理完就从列表里消失。 */
 export type MessageCenterCategory = 'waiting' | 'task' | 'announcement'
@@ -11,6 +11,7 @@ export type MessageCenterCategory = 'waiting' | 'task' | 'announcement'
 export type MessageTarget =
   | { readonly kind: 'conversation'; readonly conversationId: string }
   | { readonly kind: 'teamwork'; readonly conversationId: string }
+  | { readonly kind: 'group-chat'; readonly groupId: string }
   | { readonly kind: 'page'; readonly page: 'automations' | 'bots' }
   | { readonly kind: 'announcement'; readonly announcementId: string }
 
