@@ -46,6 +46,13 @@ function data<TData>(result: GroupChatResult<TData>): TData {
   return result.data
 }
 
+/** 照页面上写着的那一条点「重试」「改回写入前」；没有提示时就是撤销。 */
+async function undoAsShown(groupId: string, earlier = false): ReturnType<GroupChatService['undoAdoption']> {
+  const { unrestoredNoticeId, unrestoredReason, earlierFolder } = await view(groupId)
+  const [noticeId, reason] = earlier ? [earlierFolder?.noticeId, earlierFolder?.reason] : [unrestoredNoticeId, unrestoredReason]
+  return service.undoAdoption({ groupId, ...(earlier ? { earlierFolder: true } : {}), ...(noticeId && reason ? { notice: { noticeId, reason } } : {}) })
+}
+
 function nextRequest(): string {
   return `request-${requestCount += 1}`
 }
@@ -637,11 +644,11 @@ describe('writing a version into the project', () => {
     expect(data(await adoptVersion(groupId, 'claude')).adoption?.providerId).toBe('claude')
     expect(fs.readFileSync(page, 'utf8')).toBe('claude')
     expect(fs.existsSync(path.join(project, 'photo.jpg'))).toBe(true)
-    expect(data(await service.undoAdoption({ groupId })).group.adoption?.providerId).toBe('codex')
+    expect(data(await undoAsShown(groupId)).group.adoption?.providerId).toBe('codex')
     expect(fs.readFileSync(page, 'utf8')).toBe('codex')
-    expect(data(await service.undoAdoption({ groupId })).group.adoption).toBeNull()
+    expect(data(await undoAsShown(groupId)).group.adoption).toBeNull()
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
-    expect(await service.undoAdoption({ groupId })).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
+    expect(await undoAsShown(groupId)).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
   })
 
   it('records the chosen version when the project already has the same files, and can take it back', async () => {
@@ -650,7 +657,7 @@ describe('writing a version into the project', () => {
     const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
     expect(preview).toMatchObject({ added: [], modified: [], conflicts: [], deletions: [] })
     expect(data(await service.adopt({ previewId: preview.previewId })).adoption).toEqual({ providerId: 'codex', version: 1 })
-    expect(data(await service.undoAdoption({ groupId })).group.adoption).toBeNull()
+    expect(data(await undoAsShown(groupId)).group.adoption).toBeNull()
     expect(fs.readFileSync(page, 'utf8')).toBe('codex')
   })
 
@@ -766,7 +773,7 @@ describe('writing a version into the project', () => {
     fs.writeFileSync(file, JSON.stringify({ ...record, pendingAdoption: record.adoptions[0], adoptions: [], ledger: { written: {}, settled: {} } }))
     service = createService()
     expect((await view(groupId)).adoption?.providerId).toBe('codex')
-    data(await service.undoAdoption({ groupId }))
+    data(await undoAsShown(groupId))
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
   })
 
@@ -798,7 +805,7 @@ describe('writing a version into the project', () => {
     service = createService()
     await vi.waitFor(async () => expect((await view(groupId)).unrestoredFiles).toEqual(['extra.css', 'index.html']))
     expect((await service.deleteGroup({ groupId })).ok).toBe(false)
-    expect((await service.undoAdoption({ groupId })).ok).toBe(false)
+    expect((await undoAsShown(groupId)).ok).toBe(false)
     expect(fs.existsSync(path.join(groupRoot, 'adoptions'))).toBe(true)
     fs.renameSync(away, project)
     const real = fs.promises.rename
@@ -814,7 +821,7 @@ describe('writing a version into the project', () => {
     } finally {
       busy.mockRestore()
     }
-    expect(data(await service.undoAdoption({ groupId })).group).toMatchObject({ unrestoredFiles: [], adoption: null })
+    expect(data(await undoAsShown(groupId)).group).toMatchObject({ unrestoredFiles: [], adoption: null })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
     data(await service.deleteGroup({ groupId }))
   })
@@ -839,9 +846,9 @@ describe('writing a version into the project', () => {
       if (String(to) === page) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
       return rename(from, to)
     })
-    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ blocked: ['index.html'], group: { adoption: { providerId: 'codex' } } })
+    expect(data(await undoAsShown(groupId))).toMatchObject({ blocked: ['index.html'], group: { adoption: { providerId: 'codex' } } })
     busy.mockRestore()
-    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ blocked: [], group: { adoption: null } })
+    expect(data(await undoAsShown(groupId))).toMatchObject({ blocked: [], group: { adoption: null } })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
   })
 })
@@ -1107,9 +1114,9 @@ describe('a project folder that is gone', () => {
     const folder = folders.known.get(saved.folder.folderId ?? '')
     expect(fs.readdirSync(folder?.path ?? '').sort()).toEqual(['index.html', 'logo.svg'])
     expect(saved).toMatchObject({ folder: { missing: false }, adoption: { providerId: 'codex', version: 1 } })
-    data(await service.undoAdoption({ groupId }))
+    data(await undoAsShown(groupId))
     expect(fs.readdirSync(folder?.path ?? '')).toEqual([])
-    expect(await service.undoAdoption({ groupId })).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
+    expect(await undoAsShown(groupId)).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
     expect(data(await service.previewAdoption(version)).added).toEqual(['index.html', 'logo.svg'])
   })
 
@@ -1236,7 +1243,7 @@ describe('a project folder that is gone', () => {
     expect(fs.readFileSync(page, 'utf8')).toBe('new')
     await vi.waitFor(async () => expect((await view(groupId)).earlierFolder).toEqual({ noticeId: expect.any(String), name: 'shop', unrestoredFiles: ['index.html'], reason: 'changed' }))
     expect(fs.readFileSync(page, 'utf8')).toBe('new')
-    expect(data(await service.undoAdoption({ groupId, earlierFolder: true }))).toMatchObject({ restored: 1, kept: [], blocked: [] })
+    expect(data(await undoAsShown(groupId, true))).toMatchObject({ restored: 1, kept: [], blocked: [] })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
     expect(await view(groupId)).toMatchObject({ folder: { folderId: saved.folder.folderId }, adoption: { version: 1 } })
     expect(fs.readFileSync(path.join(folder, 'index.html'), 'utf8')).toBe('new')
@@ -1268,7 +1275,7 @@ describe('a project folder that is gone', () => {
     service = createService()
     await view(groupId)
     if (order === 'before') plugIn()
-    data(await service.undoAdoption({ groupId }))
+    data(await undoAsShown(groupId))
     expect(fs.readdirSync(folder)).toEqual([])
     if (order === 'after') {
       expect(await view(groupId)).toMatchObject({ adoption: null, folder: { missing: false } })
@@ -1276,7 +1283,7 @@ describe('a project folder that is gone', () => {
     }
     await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ adoption: { providerId: 'codex', version: 1 }, folder: { folderId: 'shop', missing: false } }))
     expect(fs.readFileSync(page, 'utf8')).toBe('new')
-    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ restored: 1, group: { adoption: null } })
+    expect(data(await undoAsShown(groupId))).toMatchObject({ restored: 1, group: { adoption: null } })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
   })
 

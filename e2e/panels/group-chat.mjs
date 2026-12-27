@@ -53,6 +53,32 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '改回写入前', exact: true }).waitFor({ state: 'detached' })
   })
 
+  check('a second quick click on trying again does not land on going back', async (page) => {
+    const retry = page.getByRole('button', { name: '重试', exact: true })
+    const goBack = page.getByRole('button', { name: '改回写入前', exact: true })
+    for (const gap of [0, 120, 250]) {
+      await openGroupChat('5已完成')
+      await page.evaluate(async () => {
+        const { groupChatFixtures, groupChatUndrawnFixtures } = await import('/xingmang/panels/fixtures/group-chat.ts')
+        groupChatFixtures.done.groups[0] = groupChatUndrawnFixtures.unrestored.groups[0]
+      })
+      await page.getByRole('button', { name: '市集海报', exact: true }).click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+      await retry.waitFor()
+      const box = await retry.boundingBox()
+      const [x, y] = [box.x + box.width / 2, box.y + box.height / 2]
+      await page.mouse.click(x, y)
+      if (gap > 0) await page.waitForTimeout(gap)
+      await page.mouse.click(x, y)
+      await goBack.waitFor()
+      await page.waitForTimeout(600)
+      assert.equal(await goBack.count(), 1, `${gap} ms`)
+    }
+    // 看清楚了再点，照样有用。
+    await goBack.click()
+    await goBack.waitFor({ state: 'detached' })
+  })
+
   check('the last of several versions can be scrolled to from the list on the left', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await openGroupChat('4进行中')

@@ -66,7 +66,7 @@ describe('GroupChatPage', () => {
 
   it('offers to finish the restore and nothing to adopt after a write broke off', () => {
     const html = draw(groupChatUndrawnFixtures.unrestored)
-    expect(html).toContain('index.html、价目表.xlsx 等 3 个文件尚未改回写入前的内容')
+    expect(html).toContain('index.html、价目表.xlsx 等 3 个文件可能正在使用，请关闭后重试')
     expect(html).toContain('重试')
     expect(html).not.toContain('采用此版本')
   })
