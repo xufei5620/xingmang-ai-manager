@@ -275,7 +275,6 @@ describe('SignedOutShell', () => {
     expect(html).toContain('class="xm-window-controls"')
     expect(html).toContain('class="xm-overlay-root" data-signed-out="true"')
     expect(html).not.toContain('data-collapsed=')
-    expect(html).toContain('class="xm-dialog-window over-hero"')
     expect(html).toContain('<div class="custom-overlay">声明弹窗</div>')
     expect(html).toContain('class="xm-toast" role="status"')
     expect(html).toContain('验证码已发送')
@@ -288,7 +287,8 @@ describe('SignedOutShell', () => {
         <div>登录</div>
       </SignedOutShell>,
     )
-    expect(linuxHtml.match(/class="xm-window-controls"/g)).toHaveLength(2)
+    // 弹窗底下那一排跟着弹窗画，没开弹窗就只有自己这一排；开着的样子在 e2e/panels/window-drag.mjs 里核对。
+    expect(linuxHtml.match(/class="xm-window-controls"/g)).toHaveLength(1)
     expect(linuxHtml).toContain('aria-label="还原"')
 
     const macHtml = renderToStaticMarkup(

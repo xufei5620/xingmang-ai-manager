@@ -1,5 +1,6 @@
 import { useCallback, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { classNames } from '../ui/class-names'
+import { DialogWindowContext } from '../ui/Dialog'
 import { OverlayRootContext } from '../ui/Popover'
 import { Toast, type ToastMessage } from '../ui/Toast'
 import type { DesktopPlatform } from './types'
@@ -33,23 +34,28 @@ export function ShellOverlayRoot(props: ShellOverlayRootProps) {
     if (overlayRef) overlayRef.current = node
   }, [overlayRef])
 
+  const dialogWindow = (
+    <div className={classNames('xm-dialog-window', props.overHero && 'over-hero')}>
+      {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
+    </div>
+  )
+
   return (
     <OverlayRootContext.Provider value={overlayRoot}>
-      <div className="xm-app" data-theme={props.theme} data-platform={props.platform} onKeyDown={props.onKeyDown}>
-        {props.children}
-        <div
-          className="xm-overlay-root"
-          ref={attachOverlayRoot}
-          data-collapsed={props.collapsed}
-          data-signed-out={props.signedOut ? 'true' : undefined}
-        >
-          <div className={classNames('xm-dialog-window', props.overHero && 'over-hero')}>
-            {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
+      <DialogWindowContext.Provider value={dialogWindow}>
+        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} onKeyDown={props.onKeyDown}>
+          {props.children}
+          <div
+            className="xm-overlay-root"
+            ref={attachOverlayRoot}
+            data-collapsed={props.collapsed}
+            data-signed-out={props.signedOut ? 'true' : undefined}
+          >
+            {props.overlays}
+            {props.toast && <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />}
           </div>
-          {props.overlays}
-          {props.toast && <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />}
         </div>
-      </div>
+      </DialogWindowContext.Provider>
     </OverlayRootContext.Provider>
   )
 }

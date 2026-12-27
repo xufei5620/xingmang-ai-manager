@@ -1,11 +1,14 @@
 /* 弹窗：变暗的整窗 + 一块卡片。窗口再矮也留得出上下边，放不下时卡片里面自己滚，下面那排按钮一直看得见 */
 .xm-dialog-layer { position: absolute; inset: 0; z-index: 45; display: flex; flex-direction: column; align-items: center; pointer-events: auto; }
 .xm-dialog-scrim { position: absolute; inset: 0; background: #16294a5c; backdrop-filter: blur(9px); animation: xm-fade .18s; }
-.xm-dialog-layer > :not(.xm-dialog-scrim, .xm-dialog-nested) { position: relative; flex: 0 1 auto; min-height: 0; margin-bottom: 24px; outline: 0; animation: xm-rise .18s ease-out; }
+.xm-dialog-layer > :not(.xm-dialog-scrim, .xm-dialog-window, .xm-dialog-nested) { position: relative; flex: 0 1 auto; min-height: 0; margin-bottom: 24px; outline: 0; animation: xm-rise .18s ease-out; }
 /* 居中用类名来选：按 style 里的字来选，页面上每动一下浏览器都要把整页核一遍。 */
 .xm-dialog-layer.centered { justify-content: center; }
-.xm-dialog-layer.centered > :not(.xm-dialog-scrim, .xm-dialog-nested) { margin-block: 24px; }
+.xm-dialog-layer.centered > :not(.xm-dialog-scrim, .xm-dialog-window, .xm-dialog-nested) { margin-block: 24px; }
 .xm-dialog-nested { position: absolute; inset: 0; pointer-events: none; }
+/* 系统不看谁盖着谁，只按页面里的先后把“能拖”和“不能拖”叠起来：盖在左侧栏、顶上那条上面的东西
+   自己不写 no-drag，点下去就成了拖窗口。变暗的那一层不写，不然弹窗开着时顶上那条拖不动。 */
+.xm-dialog-layer > :not(.xm-dialog-scrim, .xm-dialog-window, .xm-dialog-nested), .xm-popover, .xm-popover-scrim, .xm-toast { -webkit-app-region: no-drag; }
 .xm-dialog-nested > * { pointer-events: auto; }
 .xm-dialog { background: var(--card); border-radius: 26px; box-shadow: 0 0 0 1px var(--line), 0 40px 100px #0c1a3366; overflow: hidden auto; }
 /* 滚动条让开圆角 */
@@ -23,14 +26,11 @@
 .xm-link { color: var(--blue); font-size: 14px; font-weight: 500; border-radius: 6px; }
 .xm-link:hover { text-decoration: underline; text-underline-offset: 4px; }
 
-/* 弹窗开着时窗口按钮和拖动条照样能用：它们看上去是模糊的，移上去才显出来 */
-.xm-dialog-window { display: none; position: absolute; right: 8px; top: 8px; left: 0; height: 44px; z-index: 46; -webkit-app-region: drag; }
-.xm-overlay-root:has(.xm-dialog-layer) > .xm-dialog-window { display: block; }
-.xm-overlay-root[data-signed-out='true'] > .xm-dialog-window { right: 0; top: 0; }
-.xm-dialog-window .xm-window-controls { opacity: 0; transition: opacity .15s; }
+/* 弹窗开着时窗口按钮和拖动条照样能用：它们看上去是模糊的，移上去才显出来。画在卡片底下，窗口小、卡片盖到这里时让给卡片自己的关闭按钮 */
+.xm-dialog-window { position: absolute; right: 8px; top: 8px; left: 0; height: 44px; z-index: 0; pointer-events: none; -webkit-app-region: drag; }
+.xm-overlay-root[data-signed-out='true'] .xm-dialog-window { right: 0; top: 0; }
+.xm-dialog-window .xm-window-controls { opacity: 0; pointer-events: auto; transition: opacity .15s; }
 .xm-dialog-window .xm-window-controls:is(:hover, :focus-within) { opacity: 1; }
-.xm-dialog-layer:has(> .xm-announcement) { z-index: 47; }
-.xm-dialog-layer:has(> .xm-announcement) > .xm-dialog-scrim { pointer-events: none; }
 
 .xm-field-label { display: flex; align-items: center; justify-content: space-between; height: 24px; margin-bottom: 7px; font-size: 14px; }
 .xm-field-label > label { font-weight: 500; }
