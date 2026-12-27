@@ -34,13 +34,15 @@ export interface AppCenterServiceOptions {
   readonly store: AppChoiceStore
   readonly captureAccount: () => { readonly lease: UiAccountLease; isCurrent(): boolean } | null
   readonly connectedDomainIds: () => readonly string[]
-  readonly readActivity: () => AppActivityReport
+  readonly readActivity: () => AppActivityReport | Promise<AppActivityReport>
   readonly noteReadFailure: (error: unknown) => void
   readonly now?: () => Date
 }
 
 export interface AppCenterController {
   readonly service: AppCenterDomainService
+  /** 这个应用在等客户的变了：重读一遍，告诉界面。 */
+  activityChanged(appId: AppCenterAppId): Promise<void>
   /** 换了人：上一个人停在哪一页、看过哪些提醒都清掉，并让界面清草稿。 */
   resetForAccount(lease: UiAccountLease | null): void
   /** 界面关掉了，没有哪一页还开着。 */
@@ -205,13 +207,15 @@ export function createAppCenterService(options: AppCenterServiceOptions): AppCen
       const account = captureAccount()
       if (!account) return unauthenticated()
       if (!isAppCenterAppId(appId)) return appNotFound()
-      return uiOk(snapshotOf(appId, account.lease, readActivity()))
+      const report = await readActivity()
+      return account.isCurrent() ? uiOk(snapshotOf(appId, account.lease, report)) : accountSwitched()
     },
 
     async getOverviewSnapshot() {
       const account = captureAccount()
       if (!account) return unauthenticated()
-      const report = readActivity()
+      const report = await readActivity()
+      if (!account.isCurrent()) return accountSwitched()
       const snapshots = APP_CENTER_APP_IDS.map((appId) => snapshotOf(appId, account.lease, report))
       const { activeAppId: active, canvasYieldedForOverlay, updatedAt } = overlayState()
       return uiOk({
@@ -235,7 +239,9 @@ export function createAppCenterService(options: AppCenterServiceOptions): AppCen
       const others = visibleAppIds.filter((id) => id !== appId)
       visibleAppIds = visible ? [...others, appId] : others
       emit({ type: 'view-visibility-changed', sessionRevision, appId, visible, activeAppId: activeAppId() })
-      const resumeSnapshot = snapshotOf(appId, account.lease, readActivity())
+      const report = await readActivity()
+      if (!account.isCurrent()) return accountSwitched()
+      const resumeSnapshot = snapshotOf(appId, account.lease, report)
       if (visible) emit({ type: 'app-resume-updated', sessionRevision, snapshot: resumeSnapshot })
       return uiOk({ appId, visible, backgroundTasksPreserved: true, cancelledCount: 0, resumeSnapshot })
     },
@@ -253,7 +259,8 @@ export function createAppCenterService(options: AppCenterServiceOptions): AppCen
       const account = captureAccount()
       if (!account) return unauthenticated()
       if (!isAppCenterAppId(appId)) return appNotFound()
-      const report = readActivity()
+      const report = await readActivity()
+      if (!account.isCurrent()) return accountSwitched()
       const alerts = report.items.flatMap(({ alerts: reported = [] }) => reported)
       if (!alerts.some((alert) => alert.alertId === alertId && alert.appId === appId)) {
         return uiErr('ALERT_NOT_FOUND', '这条提醒已经不在了。')
@@ -281,6 +288,14 @@ export function createAppCenterService(options: AppCenterServiceOptions): AppCen
 
   return {
     service,
+    async activityChanged(appId) {
+      const account = captureAccount()
+      if (!account || listeners.size === 0) return
+      const report = await readActivity()
+      // 没读到就不说，界面上留着原来那个数。
+      if (!account.isCurrent() || report.failedDomainIds.includes(appDomainIds[appId] ?? '')) return
+      emit({ type: 'app-resume-updated', sessionRevision: account.lease.sessionRevision, snapshot: snapshotOf(appId, account.lease, report) })
+    },
     resetView,
     resetForAccount(lease) {
       resetView()

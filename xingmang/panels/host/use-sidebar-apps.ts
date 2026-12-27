@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { defaultPinnedAppIds, pinnedSidebarApps } from '../app/navigation'
 import type { SidebarApp } from '../app/types'
 import type { UiDomainApis } from './bridge'
+import type { sidebarWorks } from './works/use-works'
 import { appIdOfPage, sidebarIdsOf } from './pages/app-center-model'
 
 export interface SidebarAppsOptions {
@@ -9,10 +10,11 @@ export interface SidebarAppsOptions {
   readonly appCenter: UiDomainApis['appCenter'] | undefined
   readonly owner: string | null
   readonly activeId: string
+  readonly works?: ReturnType<typeof sidebarWorks>
 }
 
 /** 左侧栏显示客户放进来的那几个应用，并告诉主进程客户正看着哪一个。 */
-export function useSidebarApps({ appCenter, owner, activeId }: SidebarAppsOptions): ReadonlyArray<SidebarApp> {
+export function useSidebarApps({ appCenter, owner, activeId, works }: SidebarAppsOptions): ReadonlyArray<SidebarApp> {
   const [chosen, setChosen] = useState<{ readonly owner: string | null; readonly ids: readonly string[] } | null>(null)
   const activeAppId = appIdOfPage(activeId)
 
@@ -42,5 +44,6 @@ export function useSidebarApps({ appCenter, owner, activeId }: SidebarAppsOption
   }, [appCenter, activeAppId])
 
   // 上一个人选的不给下一个人看；没读到以前先用默认的。
-  return pinnedSidebarApps(chosen && chosen.owner === owner ? chosen.ids : defaultPinnedAppIds, activeId)
+  const ids = chosen && chosen.owner === owner ? chosen.ids : defaultPinnedAppIds
+  return pinnedSidebarApps([...ids, ...works?.pinnedIds ?? []], activeId, works?.apps)
 }

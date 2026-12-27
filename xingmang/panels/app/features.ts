@@ -40,7 +40,7 @@ export type SidebarPageId = 'home' | FeatureId
 export type WorkPageId = `work:${string}`
 export type SidebarAppId = SidebarPageId | WorkPageId
 
-function isWorkPage(id: SidebarAppId): id is WorkPageId {
+export function isWorkPage(id: string): id is WorkPageId {
   return id.startsWith('work:')
 }
 

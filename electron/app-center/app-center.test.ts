@@ -173,6 +173,43 @@ describe('app center state', () => {
     expect(await fixture.service.getAppResumeSnapshot({ appId: 'mail' })).toMatchObject({ ok: true })
   })
 
+  it('announces what waits for the customer when a source changes, and stays quiet when it could not be read', async () => {
+    const fixture = createFixture()
+    fixture.setReport({ items: [{ approvals: [approval] }] })
+    await fixture.activityChanged('compare')
+    expect(fixture.events.at(-1)).toMatchObject({ type: 'app-resume-updated', snapshot: { appId: 'compare', pendingApprovals: [{ approvalId: 'a1' }] } })
+    fixture.setReport({ failedDomainIds: ['groupChat'] })
+    await fixture.activityChanged('compare')
+    expect(fixture.events).toHaveLength(1)
+  })
+
+  it('drops an answer that was still being read when the account changed', async () => {
+    const directory = createDirectory()
+    let current: UiAccountLease | null = lease()
+    let answer: (report: AppActivityReport) => void = () => undefined
+    const { service, activityChanged } = createAppCenterService({
+      store: createAppChoiceStore(directory),
+      captureAccount() {
+        const captured = current
+        return captured && { lease: captured, isCurrent: () => current === captured }
+      },
+      connectedDomainIds: () => ['groupChat'],
+      readActivity: () => new Promise((resolve) => { answer = resolve }),
+      noteReadFailure: vi.fn(),
+    })
+    const listener = vi.fn()
+    service.subscribe(listener)
+    const asked = service.getAppResumeSnapshot({ appId: 'compare' })
+    current = lease(8, 2)
+    answer({ items: [{ approvals: [approval] }], failedDomainIds: [] })
+    expect(await asked).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    const changing = activityChanged('compare')
+    current = lease(9, 3)
+    answer({ items: [{ approvals: [approval] }], failedDomainIds: [] })
+    await changing
+    expect(listener).not.toHaveBeenCalled()
+  })
+
   it('leaving an app cancels nothing and falls back to the one still open', async () => {
     const fixture = createFixture()
     fixture.setReport({ items: [{ tasks: [task('canvas')] }] })

@@ -47,7 +47,7 @@ function AppCenterPreview({ attention, context }: { attention: Attention; contex
         const sample = appCenterWorks.find(({ id }) => id === workId)
         const option = appCenterRecentWorks.find(({ id }) => id === workId)
         if (!sample && !option) return { ok: false }
-        setWorks((current) => [...current, sample ?? { id: workId, title: option?.title ?? '', inSidebar: false }])
+        setWorks((current) => [...current, sample ?? { id: workId, title: option?.title ?? '', kind: 'web', icon: option?.icon ?? 'app-window', background: '#e9e8f3', inSidebar: false }])
         return { ok: true }
       }}
       onRemoveWork={(workId) => {

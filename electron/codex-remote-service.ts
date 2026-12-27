@@ -821,10 +821,19 @@ function describePermissions(requested: RequestedPermissions, options: ApprovalD
   return lines.join('\n')
 }
 
+/**
+ * 要客户点头的字能不能原样显示在手机上：不超过一屏，也没有哪一段要隐去。隐去的那一段正是他没看到的，
+ * 点「同意」就不是对着完整的内容点的。主目录写成 ~ 意思不变，不算。
+ */
+function showsInFull(text: string, options: ApprovalDisplayOptions): boolean {
+  const shown = remoteDisplayPath(text, options.homeDirectory, options.platform)
+  return shown.length <= maxSummaryLength && redactRemoteText(text, options) === shown
+}
+
 /** 这份权限申请能不能在手机上一字不落地显示出来：不能就不问人，直接拒，截断了再问等于让人签看不全的字。 */
 export function permissionsShowInFull(permissions: unknown, options: ApprovalDisplayOptions): boolean {
   const requested = readRequestedPermissions(permissions)
-  return requested !== null && redactRemoteText(describePermissions(requested, options), options).length <= maxSummaryLength
+  return requested !== null && showsInFull(describePermissions(requested, options), options)
 }
 
 export type CommandApprovalKind = Extract<RemoteApprovalKind, 'command' | 'terminal-input' | 'network'>
@@ -851,16 +860,17 @@ function commandApprovalSummary(kind: CommandApprovalKind, params: Record<string
   return (kind === 'network' ? networkApprovalHost(params) : stringField(params.command)) ?? ''
 }
 
-export type CommandDisplay = 'full' | 'too-long' | 'blank'
+export type CommandDisplay = 'full' | 'too-long' | 'hidden' | 'blank'
 
 /**
  * 命令那三种审批能不能在手机上一字不落地显示出来（#1407 P3-2）。跟权限申请一样，显示不全就不问人：
  * 截掉的尾巴可能正是要命的那一截，点「同意」的人根本没看到它。什么都显示不出来的也不问。
  */
 export function inspectCommandDisplay(kind: CommandApprovalKind, params: Record<string, unknown>, options: ApprovalDisplayOptions): CommandDisplay {
-  const summary = redactRemoteText(commandApprovalSummary(kind, params), options)
+  const summary = commandApprovalSummary(kind, params)
   if (!summary.trim()) return 'blank'
-  return summary.length <= maxSummaryLength ? 'full' : 'too-long'
+  if (remoteDisplayPath(summary, options.homeDirectory, options.platform).length > maxSummaryLength) return 'too-long'
+  return showsInFull(summary, options) ? 'full' : 'hidden'
 }
 
 /**
@@ -954,8 +964,7 @@ export function buildFileChangeSummary(params: Record<string, unknown>, changedF
     }))
     if (changedFiles.length > shown) lines.push(`另有 ${changedFiles.length - shown} 个文件`)
     const summary = [...lines, ...tail].join('\n')
-    // 量的是脱敏以后的长度：手机上显示的就是那个。
-    if (redactRemoteText(summary, options).length <= maxSummaryLength) return summary
+    if (showsInFull(summary, options)) return summary
   }
   return null
 }
@@ -2863,7 +2872,7 @@ export class CodexRemoteService {
     if (!approvalCards(adapter)) return
     void card.then(async (handle) => {
       if (!handle || this.disposed || runtime.adapter !== adapter) return
-      const text = redactRemoteText(formatApprovalBody(request), this.redaction())
+      const text = formatApprovalBody(request)
       await adapter.updateApproval(handle, { kind: 'approval', request, text }, outcome)
     }).catch(() => {
       this.options.log('warn', 'remote.approval-card-update-failed', { channel: runtime.id, outcome })
@@ -4295,8 +4304,8 @@ export class CodexRemoteService {
     if (commandDisplay !== 'full') {
       // 同上：只显示得出前一截的命令不问人。空的是 Codex 没给要跑什么，手机上没什么可解释的，只记日志。
       this.options.log('info', 'remote.command-refused', { channel: runtime.id, kind, reason: commandDisplay })
-      if (commandDisplay === 'too-long' && !this.disposed && runtime.turn === turn && !turn.stoppedByUser) {
-        void this.sendText(runtime, remoteMessages.commandRefused)
+      if (commandDisplay !== 'blank' && !this.disposed && runtime.turn === turn && !turn.stoppedByUser) {
+        void this.sendText(runtime, commandDisplay === 'hidden' ? remoteMessages.commandHidden : remoteMessages.commandRefused)
       }
       return 'decline'
     }
@@ -4350,7 +4359,8 @@ export class CodexRemoteService {
     })
     this.options.log('info', 'remote.approval-requested', { channel: runtime.id, kind })
     this.emitSoon()
-    const text = redactRemoteText(formatApprovalText(request), this.redaction())
+    // 每一段在 buildApprovalRequest 里各自遮过。拼好再整段遮一遍，前一段没收尾的会把后面的命令和「同意 N」一起遮掉。
+    const text = formatApprovalText(request)
     try {
       if (approvalCards(adapter)) {
         const sent = this.deliverApprovalCard(runtime, adapter, peer, { kind: 'approval', request, text })

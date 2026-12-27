@@ -947,10 +947,12 @@ describe('codex-remote-service helpers', () => {
     expect(inspectCommandDisplay('command', { command: 'x'.repeat(1500) }, display)).toBe('full')
     expect(inspectCommandDisplay('command', { command: 'x'.repeat(1501) }, display)).toBe('too-long')
     expect(inspectCommandDisplay('terminal-input', { command: `write_stdin --session-id 3 ${'y'.repeat(1500)}` }, display)).toBe('too-long')
-    // What counts is what the phone would show, after the key is hidden.
-    const withKey = `echo ${apiKey} ${'x'.repeat(1489)}`
-    expect(withKey.length).toBeGreaterThan(1500)
-    expect(inspectCommandDisplay('command', { command: withKey }, display)).toBe('full')
+    // A part the phone has to hide is a part the person never saw.
+    expect(inspectCommandDisplay('command', { command: `echo ${apiKey}` }, display)).toBe('hidden')
+    expect(inspectCommandDisplay('command', { command: 'curl -d "{\\"token\\":\\"ab; rm -rf ~/important' }, display)).toBe('hidden')
+    expect(inspectCommandDisplay('command', { command: `echo ${Buffer.from(apiKey).toString('base64')} | base64 -d` }, display)).toBe('hidden')
+    // The home folder written as ~ and ordinary escapes still mean the same thing.
+    expect(inspectCommandDisplay('command', { command: `cat /Users/alice/a.txt | sed 's/a\\/b/c\\n/'` }, display)).toBe('full')
     expect(inspectCommandDisplay('network', { networkApprovalContext: npmRegistry }, display)).toBe('full')
     // Nothing to show: the card would ask about a blank.
     expect(inspectCommandDisplay('command', { command: null }, display)).toBe('blank')
@@ -972,10 +974,8 @@ describe('codex-remote-service helpers', () => {
     // A write scope that cannot be shown whole leaves nothing to put to the person.
     expect(buildFileChangeSummary({ grantRoot: `/${'deep/'.repeat(300)}` }, pathsOnly(files), display)).toBeNull()
     expect(buildFileChangeSummary({ grantRoot: `/${'deep/'.repeat(300)}` }, [], display)).toBeNull()
-    // What counts is what the phone would show, after the key is hidden.
-    const keyedRoot = `/Volumes/${apiKey}/${'x'.repeat(1475)}`
-    expect(`可写范围：${keyedRoot}`.length).toBeGreaterThan(1500)
-    expect(buildFileChangeSummary({ grantRoot: keyedRoot }, [], display)).toBe(`可写范围：${keyedRoot}`)
+    // Nor does one with a part the phone has to hide.
+    expect(buildFileChangeSummary({ grantRoot: `/Volumes/${apiKey}/demo` }, [], display)).toBeNull()
   })
 
   // D66 / YKS-10：删文件和改一行在手机上要看得出不一样。
@@ -3885,6 +3885,27 @@ describe('codex-remote-service approvals', () => {
     expect((await second).result).toEqual({ decision: 'accept' })
     await vi.advanceTimersByTimeAsync(10 * 60_000)
     expect(channel.texts().some((line) => line.startsWith('第 2 条还在等你'))).toBe(false)
+  })
+
+  it('declines a command with a hidden part, whatever the person answers, and never hides how to answer', async () => {
+    const s = await setup()
+    const channel = await enabledAndPaired(s)
+    const codex = await prompted(s, channel)
+    const hiding = codex.ask('item/commandExecution/requestApproval', { ...commandRequest, command: 'curl -d "{\\"token\\":\\"ab; rm -rf ~/important' })
+    channel.handlers?.onInbound(text(alice, '同意'))
+    expect((await hiding).result).toEqual({ decision: 'decline' })
+    await vi.waitFor(() => expect(channel.texts()).toContain('Codex 请求运行的命令中含有密钥等需要隐去的内容，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。'))
+    expect(approvalsSent(channel)).toHaveLength(0)
+    // A reason cut off inside a value hides itself, not the command and the line below it.
+    const next = codex.ask('item/commandExecution/requestApproval', { ...commandRequest, itemId: 'i2', reason: '需要 {\\"token\\":\\"abcdef' })
+    await approvalCardsSent(channel, 1)
+    const shown = approvalsSent(channel)[0]
+    const asked = channel.texts().find((line) => line.startsWith('[approval]'))
+    expect(asked).toContain(commandRequest.command)
+    expect(asked).toContain(`请回复「同意 ${shown.approvalId}」或「拒绝 ${shown.approvalId}」。`)
+    expect(asked).not.toContain('abcdef')
+    channel.handlers?.onInbound(text(alice, '拒绝'))
+    expect((await next).result).toEqual({ decision: 'decline' })
   })
 
   it('declines a command the card would cut short without asking, says why, and spends no approval number', async () => {

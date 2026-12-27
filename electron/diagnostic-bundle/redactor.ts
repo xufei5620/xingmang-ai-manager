@@ -1,12 +1,12 @@
 import { redactDiagnosticText } from '../diagnostics-redaction'
 import { maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
-import { decodePercent, redactWrappedSecrets } from '../wrapped-secrets'
+import { cutAtBreak, decodePercent, redactWrappedSecrets, unescapeOnce } from '../wrapped-secrets'
 
 // 诊断包、运行日志页、联系客服那份报告共用的一道。先走全仓那张密钥样式表和目录替换
 // （redaction-patterns.ts、diagnostics-redaction.ts），再补只有这里才要管的几样：
 // 别人目录下的绝对路径、单独出现的本机用户名和电脑名、对象存储签名、机器人凭据。
 
-export const bundleRedactorVersion = 3
+export const bundleRedactorVersion = 4
 
 export interface BundleRedactionContext {
   readonly userHome: string
@@ -26,6 +26,8 @@ export interface BundleRedactor {
 }
 
 const redacted = '[REDACTED]'
+// 一条日志没有这么长。再长的只留前面：几兆的内容要处理好几秒，这段时间软件是卡住的。
+const maximumValue = 200_000
 const userLabel = '[USER]'
 
 // 对象存储的临时签名（COS 的 q-*、S3 / R2 的 X-Amz-*）。整段网址的查询参数前面已经整个拿掉，
@@ -202,12 +204,21 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
   })
   const secretForms = secrets.flatMap((entry) => [entry, encodeURIComponent(entry)])
 
+  function hideKnownSecrets(value: string): string {
+    return secretForms.reduce((rest, secret) => rest.replaceAll(secret, redacted), value)
+  }
+
   function text(value: string): string {
-    let result = value.replace(embeddedMedia, '[MEDIA]')
+    let result = cutAtBreak(value, maximumValue).replace(embeddedMedia, '[MEDIA]')
+    if (value.length > maximumValue) result += ' [TRUNCATED]'
     // 先去密钥：密钥里带斜杠时，后面换路径会把它拆开，就认不出来了。
-    for (const secret of secretForms) result = result.replaceAll(secret, redacted)
+    result = hideKnownSecrets(result)
     // 编码过的要在还原分隔符之前看：还原了一半就解不开了。
-    result = redactWrappedSecrets(result, { redactPlain: redactPlainSecrets, hideAllPacked: true })
+    result = redactWrappedSecrets(result, {
+      redactPlain: (plain) => redactPlainSecrets(hideKnownSecrets(plain)),
+      hideAllPacked: true,
+      mentions: (decoded) => homes.some(({ pattern }) => decoded.search(pattern) !== -1) || patterns.some((pattern) => decoded.search(pattern) !== -1),
+    })
     result = restoreSeparators(result)
     for (const { label, pattern, neighbour } of homes) {
       result = replacePaths(result, neighbour, neighbourLabel)
@@ -241,7 +252,10 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
 
   function isClean(value: string): boolean {
     const unescaped = value.replaceAll('\\\\', '\\')
-    const forms = [value, unescaped, restoreSeparators(unescaped), decodePercent(unescaped)]
+    const decoded = [unescapeOnce(value)]
+    // 写进包里时又包了一层 JSON，里面原来就可能有两层。
+    while (decoded.length < 4) decoded.push(unescapeOnce(decoded[decoded.length - 1]))
+    const forms = [value, unescaped, restoreSeparators(unescaped), decodePercent(unescaped), ...decoded]
     return !gluedLabelLeft.test(value) && forms.every((form) => (
       !secrets.some((secret) => form.includes(secret)) && !homes.some(({ pattern }) => form.search(pattern) !== -1)
     ))

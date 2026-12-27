@@ -2,7 +2,8 @@ import { useRef, useState, type ReactNode } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import { AppTile } from '../../ui/AppTile'
 import { classNames } from '../../ui/class-names'
-import { IconButton } from '../../ui/controls'
+import { Button, IconButton } from '../../ui/controls'
+import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
@@ -62,12 +63,34 @@ function ApplicationCard({ card, attention, onOpen, pin }: { readonly card: AppC
   )
 }
 
+function describeRemoval(kind: AppCenterWork['kind']): string {
+  if (kind === 'web') return '在其中填写的内容将一起删除，无法恢复。导入时选择的原文件不受影响。'
+  return `仅从应用中心移除，${kind === 'image' ? '图片' : '视频'}本身不会删除。`
+}
+
+function RemoveWorkDialog({ work, onCancel, onConfirm }: { readonly work: AppCenterWork; onCancel(): void; onConfirm(): void }) {
+  return (
+    <Dialog label="从应用中心移除" width={420} className="app-work-dialog" onClose={onCancel}>
+      <h2>移除“{work.title}”？</h2>
+      <p>{describeRemoval(work.kind)}</p>
+      <div className="xm-dialog-actions">
+        <Button data-autofocus onClick={onCancel}>取消</Button>
+        <Button variant="danger" onClick={onConfirm}>移除</Button>
+      </div>
+    </Dialog>
+  )
+}
+
 function WorkCard({ work, onOpen, children }: { readonly work: AppCenterWork; onOpen(): void; readonly children: ReactNode }) {
   return (
     <li className="page-card app-work">
       <button type="button" className="app-work-open" aria-label={`打开${work.title}`} onClick={onOpen}>
         <span className="app-work-preview">
-          {work.previewUrl ? <img src={work.previewUrl} alt="" /> : work.previewContent && <span>{work.previewContent}</span>}
+          {work.previewUrl
+            ? <img src={work.previewUrl} alt="" />
+            : work.previewContent
+              ? <span>{work.previewContent}</span>
+              : <AppTile icon={work.icon} background={work.background} size={44} />}
         </span>
         <b className="xm-nowrap">{work.title}</b>
       </button>
@@ -81,6 +104,7 @@ export function AppCenterPage(props: AppCenterPageProps) {
   const actions = useHostActions(props.sessionRevision)
   const addButton = useRef<HTMLButtonElement>(null)
   const [choosingWork, setChoosingWork] = useState(false)
+  const [removing, setRemoving] = useState<AppCenterWork | null>(null)
   const cards = apps.status === 'ready' ? buildAppCards(apps.data) : []
 
   async function act(key: string, action: () => MaybePromise<HostActionResult>, failure: string, onDone: () => void) {
@@ -109,20 +133,23 @@ export function AppCenterPage(props: AppCenterPageProps) {
     }))
   }
 
-  async function restoreWork(work: AppCenterWork): Promise<HostActionResult> {
-    const added = await props.onAddWork(work.id)
-    return added.ok && work.inSidebar ? props.onSetWorkInSidebar(work.id, true) : added
+  async function importPage(from: 'file' | 'folder') {
+    const { onImportPage } = props
+    if (!onImportPage) return
+    setChoosingWork(false)
+    const result = await actions.run('add-work', () => onImportPage(from), '网页没能导入，请重试')
+    if (!result) return
+    if (!result.ok) return onNotify({ text: result.message })
+    onNotify({ text: '网页已添加到应用中心', actionLabel: '打开', onAction: () => props.onOpenWork(result.workId) })
   }
 
   function removeWork(work: AppCenterWork) {
-    void act(`work:${work.id}`, () => props.onRemoveWork(work.id), `${work.title}没能移除，请重试`, () => onNotify({
-      text: `${work.title}已从应用中心移除`,
-      actionLabel: '撤销',
-      onAction: () => void act(`work:${work.id}`, () => restoreWork(work), '没能撤销，请重试', () => onNotify({ text: '已撤销' })),
-    }))
+    setRemoving(null)
+    void act(`work:${work.id}`, () => props.onRemoveWork(work.id), `${work.title}没能移除，请重试`, () => onNotify({ text: `${work.title}已从应用中心移除` }))
   }
 
   function renderWorks() {
+    if (!works) return null
     if (works.status !== 'ready') {
       return (
         <section aria-label="我的作品">
@@ -131,8 +158,9 @@ export function AppCenterPage(props: AppCenterPageProps) {
         </section>
       )
     }
-    const { added, recent } = works.data
-    if (added.length === 0 && recent.length === 0) return null
+    const { added, recent, recentUnavailable } = works.data
+    const canImport = props.onImportPage !== undefined
+    if (added.length === 0 && recent.length === 0 && !canImport) return null
     const adding = actions.isBusy('add-work')
     return (
       <section aria-label="我的作品">
@@ -143,11 +171,11 @@ export function AppCenterPage(props: AppCenterPageProps) {
             return (
               <WorkCard key={work.id} work={work} onOpen={() => props.onOpenWork(work.id)}>
                 <PinButton name={work.title} pinned={work.inSidebar} busy={busy} onToggle={() => togglePin(`work:${work.id}`, work.title, work.inSidebar, (pinned) => props.onSetWorkInSidebar(work.id, pinned))} />
-                {!busy && <IconButton icon="trash-2" iconSize={16} label={`从应用中心移除 ${work.title}`} title="从应用中心移除" className="app-work-remove" onClick={() => removeWork(work)} />}
+                {!busy && <IconButton icon="trash-2" iconSize={16} label={`从应用中心移除 ${work.title}`} title="从应用中心移除" className="app-work-remove" onClick={() => setRemoving(work)} />}
               </WorkCard>
             )
           })}
-          {recent.length > 0 && (
+          {(recent.length > 0 || canImport) && (
             <li>
               <button ref={addButton} type="button" className="app-work-add" aria-haspopup="menu" aria-expanded={choosingWork} aria-busy={adding || undefined} disabled={adding} onClick={() => setChoosingWork(true)}>
                 {adding ? <WorkingLabel>正在添加</WorkingLabel> : <><Icon name="plus" size={22} /><b>添加作品</b></>}
@@ -156,10 +184,10 @@ export function AppCenterPage(props: AppCenterPageProps) {
           )}
         </ul>
         {choosingWork && (
-          <Popover anchor={addButton} width={300} label="最近作品" compact onClose={() => setChoosingWork(false)}>
+          <Popover anchor={addButton} width={300} label={canImport ? '添加作品' : '最近作品'} compact onClose={() => setChoosingWork(false)}>
             <PopoverCard>
-              <div className="app-work-options-title">最近作品</div>
-              <div className="app-work-options">
+              {(recent.length > 0 || recentUnavailable) && <div className="app-work-options-title">{recentUnavailable ? '最近作品暂时无法读取' : '最近作品'}</div>}
+              {recent.length > 0 && <div className="app-work-options">
                 {recent.map((work) => (
                   <button key={work.id} type="button" role="menuitem" className="xm-choice" disabled={!work.finished} onClick={() => addWork(work)}>
                     <Icon name={work.icon} size={15} />
@@ -167,7 +195,14 @@ export function AppCenterPage(props: AppCenterPageProps) {
                     {!work.finished && <span className="xm-choice-state">未完成</span>}
                   </button>
                 ))}
-              </div>
+              </div>}
+              {canImport && (
+                <>
+                  {(recent.length > 0 || recentUnavailable) && <div className="xm-menu-rule" />}
+                  <button type="button" role="menuitem" className="xm-choice" onClick={() => void importPage('file')}><Icon name="file-plus" size={15} /><span className="xm-spacer">导入网页文件</span></button>
+                  <button type="button" role="menuitem" className="xm-choice" onClick={() => void importPage('folder')}><Icon name="folder-plus" size={15} /><span className="xm-spacer">导入网页文件夹</span></button>
+                </>
+              )}
             </PopoverCard>
           </Popover>
         )}
@@ -201,6 +236,7 @@ export function AppCenterPage(props: AppCenterPageProps) {
           </div>
         </ScrollArea>
       </div>
+      {removing && <RemoveWorkDialog work={removing} onCancel={() => setRemoving(null)} onConfirm={() => removeWork(removing)} />}
     </div>
   )
 }
