@@ -44,6 +44,7 @@ interface Session {
   readonly lease: UiAccountLease
   state: StorageFolderState
   displayLocation: string | null
+  currentDirectory: string | null
   progress: StorageMoveProgress | null
   lastMove: StorageMoveOutcome | null
   waiting: number
@@ -198,6 +199,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     session.state = report.mediaRoot === 'moving' ? 'move-paused' : report.mediaRoot
     session.missingWorks = session.state === 'unavailable' ? place?.missingWorks ?? 0 : 0
     session.displayLocation = place?.directory ? display(place.directory) : place?.name ?? null
+    session.currentDirectory = session.state === 'ready' ? place?.directory ?? null : null
     changed(session)
     if (session.state === 'ready') options.onFolderReady(userId)
     if (session.state === 'unavailable') searchAgain(session)
@@ -260,7 +262,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     emit({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease })
     if (!lease) return
     const session: Session = {
-      lease, state: 'checking', displayLocation: null, progress: null, lastMove: null, waiting: 0, needsReview: 0, missingWorks: 0,
+      lease, state: 'checking', displayLocation: null, currentDirectory: null, progress: null, lastMove: null, waiting: 0, needsReview: 0, missingWorks: 0,
       createdByDefault: false, defaultTried: false, earlier: null, places: new Map(), found: new Map(), move: null, stale: false, busy: false, retry: null, searches: 0,
     }
     current = session
@@ -289,12 +291,18 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     })
   }
 
+  function isCurrentPlace(session: Session, place: MediaRootPlace): boolean {
+    const paths = choice.platform === 'win32' ? path.win32 : path.posix
+    return session.state === 'ready' && session.currentDirectory !== null
+      && paths.relative(session.currentDirectory, place.directory) === ''
+  }
+
   function remember(session: Session, place: MediaRootPlace): StoragePlace {
     const placeId = randomUUID()
     session.places.set(placeId, place)
     return {
       placeId, displayLocation: display(place.directory), availableBytes: place.availableBytes,
-      onSystemDisk: place.onSystemDisk, syncedBy: place.syncedBy,
+      onSystemDisk: place.onSystemDisk, syncedBy: place.syncedBy, current: isCurrentPlace(session, place),
     }
   }
 
@@ -350,7 +358,17 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     }),
     listPlaces: () => run(async (session) => {
       const places = await suggestMediaRootFolders(choice)
-      return { ok: true, data: places.map((place) => remember(session, place)) }
+      const data = places.map((place) => remember(session, place))
+      // 自选目录可能不在推荐列表中。只供显示，不凭已存的路径给出移动权限。
+      if (session.state === 'ready' && session.currentDirectory && !data.some((place) => place.current)) {
+        const directory = session.currentDirectory
+        const place = await describeMediaRootFolder(directory, choice)
+        if (isCurrentPlace(session, place)) data.unshift({
+          placeId: randomUUID(), displayLocation: display(directory), current: true,
+          availableBytes: place.availableBytes, onSystemDisk: place.onSystemDisk, syncedBy: place.syncedBy,
+        })
+      }
+      return { ok: true, data }
     }),
     browseForPlace: () => run<StoragePlace | null>(async (session) => {
       const directory = await options.pickFolder('选择素材文件夹')
@@ -362,6 +380,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       if (!parsed) return fail('INVALID_INPUT', '请重新选择素材文件夹。')
       const place = session.places.get(parsed.placeId)
       if (!place) return fail('PLACE_NOT_FOUND', '请重新选择素材文件夹。')
+      if (isCurrentPlace(session, place)) return fail('INVALID_INPUT', '现在用的就是这个文件夹。')
       if (place.syncedBy && !parsed.syncedConfirmed) {
         return fail('SYNC_CONFIRMATION_REQUIRED', '这个位置会被「' + place.syncedBy + '」同步，作品可能被上传、移走或占用。确认后仍可使用。')
       }

@@ -177,7 +177,10 @@ function installFakeBridge() {
         },
         storage: {
           getState: async () => ok(folder),
-          listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
+          listPlaces: async () => ok([
+            { placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null },
+            { placeId: 'place-c', displayLocation: 'C 盘 · 个人文件夹 · 星芒AI素材', availableBytes: 38 * 1024 ** 3, onSystemDisk: true, syncedBy: null, current: folder.state === 'ready' },
+          ]),
           browseForExistingFolder: record('findStorage', async () => ok(null)),
           chooseFolder: record('chooseStorage', async () => { setFolder({ state: 'moving', progress: { files: 3, totalFiles: 12, bytes: 25, totalBytes: 100 } }); return ok(folder) }),
           measureOlderCopies: async () => ok({ bytes: olderBytes }),
@@ -592,6 +595,19 @@ export default function register({ check, open }) {
     assert.equal(await settings(page).getByRole('button', { name: '查看用量' }).count(), 0)
     await settings(page).getByRole('button', { name: '更换素材文件夹' }).click()
     const dialog = page.getByRole('dialog', { name: '选择素材文件夹' })
+    const current = dialog.getByRole('radio', { name: /C 盘/ })
+    await current.waitFor()
+    assert.equal(await current.isChecked(), true)
+    const change = dialog.getByRole('button', { name: '更换', exact: true })
+    assert.equal(await change.isEnabled(), false)
+    await page.evaluate(() => window.fakeHost.setFolder({ waitingWorks: 1 }))
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    assert.equal(await dialog.getByRole('radio').count(), 2)
+    assert.equal(await current.isChecked(), true)
+    await dialog.getByRole('radio', { name: /D 盘/ }).click()
+    assert.equal(await change.isEnabled(), true)
+    await current.click()
+    assert.equal(await change.isEnabled(), false)
     await dialog.getByRole('radio', { name: /D 盘/ }).click()
     await dialog.getByRole('button', { name: '更换', exact: true }).click()
     await settings(page).getByText('已复制 3/12 个文件').waitFor()
