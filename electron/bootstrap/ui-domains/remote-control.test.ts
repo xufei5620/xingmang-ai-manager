@@ -339,7 +339,7 @@ describe('remote control in the 1.0 host', () => {
     expect(fixture.featureListeners.size).toBe(0)
   })
 
-  it('says goodbye when quitting, and comes back when the app did not quit after all', async () => {
+  it('says goodbye when quitting, and comes back once it is known that the app did not quit after all', async () => {
     const feishu = createFakeChannel('feishu')
     channels.fake = feishu
     const fixture = createFixture()
@@ -352,19 +352,49 @@ describe('remote control in the 1.0 host', () => {
       await vi.waitFor(() => expect(feishu.said().at(-1)).toBe('电脑上的星芒已退出，遥控已停止。'))
       await quitting
       expect(feishu.isRunning()).toBe(false)
-      await vi.advanceTimersByTimeAsync(9_999)
+      // 安装程序最多等 20 秒才有结果。这段时间里重新登录了也不连，手机上说什么都不算。
+      fixture.beginSwitch()
+      fixture.finishSwitch({ ...xiaoming, sessionRevision: 9 })
+      await vi.advanceTimersByTimeAsync(19_000)
+      expect(await fixture.state()).toBe('UNAUTHENTICATED')
       expect(feishu.starts).toBe(1)
-      await vi.advanceTimersByTimeAsync(1)
+      feishu.say('帮我看看今天的邮件')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fixture.chats.turns).toHaveLength(0)
+      fixture.host.resumeAfterAbortedQuit(async () => undefined)
       await vi.waitFor(() => expect(feishu.said().at(-1)).toBe('遥控已开启，现在可以发送消息。'))
       expect(feishu.starts).toBe(2)
       // 真退出了就不再接回来。
       await fixture.host.prepareToQuit()
       fixture.host.dispose()
+      fixture.host.resumeAfterAbortedQuit(async () => undefined)
       await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0))
       expect(feishu.starts).toBe(2)
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('opens nothing by itself after the customer signed out while the installer was being waited for', async () => {
+    const feishu = createFakeChannel('feishu')
+    channels.fake = feishu
+    const fixture = createFixture()
+    const connected = await fixture.connect()
+    feishu.say(connected.ok ? connected.data.channels[0].pairing?.code ?? '' : '')
+    await vi.waitFor(async () => expect(await fixture.state()).toBe('connected'))
+    await fixture.host.prepareToQuit()
+    fixture.beginSwitch()
+    await fixture.host.quiesced()
+    fixture.finishSwitch(null)
+    fixture.host.resumeAfterAbortedQuit(async () => undefined)
+    await vi.waitFor(async () => expect(await fixture.state()).toBe('UNAUTHENTICATED'))
+    // 退出过登录，回来的哪怕是同一个人，也从关着开始，跟平时一样。
+    fixture.beginSwitch()
+    await fixture.host.quiesced()
+    fixture.finishSwitch({ ...xiaoming, sessionRevision: 9 })
+    await vi.waitFor(async () => expect(await fixture.state()).not.toBe('UNAUTHENTICATED'))
+    expect(feishu.isRunning()).toBe(false)
+    expect(feishu.starts).toBe(1)
   })
 
   it.each<[string, Parameters<typeof createFixture>[0], 'directly' | 'through the shell of the customer']>([
