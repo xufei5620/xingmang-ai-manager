@@ -7,7 +7,8 @@
 // 账号站和模型都是假的（verify-app-fixture.cjs）。只有「装工具」那一段真连 npm 官方源和几个下载地址，
 // 所以那一段不放进随合并必过的检查里，只在手动点的那一次跑。
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import http from 'node:http'
@@ -460,6 +461,17 @@ async function findMediaFolder(profile) {
   return found.sort((left, right) => right.made - left.made)[0].folder
 }
 
+/** 素材文件夹里每张图的内容，换来换去以后一张都不能少、不能变。 */
+async function listPictures(folder) {
+  const names = await fs.readdir(folder, { recursive: true })
+  const hashes = []
+  for (const name of names.filter((entry) => /\.(png|jpe?g|webp)$/i.test(entry))) hashes.push(createHash('sha256').update(await fs.readFile(path.join(folder, name))).digest('hex'))
+  return hashes.sort()
+}
+
+/** 这张画布上真画得出来的图有几张：只有框、读不出图的不算。 */
+const countShownPictures = (page) => page.locator('[data-node] img').evaluateAll((images) => images.filter((image) => image.complete && image.naturalWidth > 0).length)
+
 const countImageCalls = async (session) => (await session.calls()).filter(({ route }) => route.startsWith('/v1/images/')).length
 
 async function canvasSection() {
@@ -495,10 +507,21 @@ async function canvasSection() {
     })
     await check('画布：换回备份的素材文件夹，两份都在', async () => {
       const { page, profile, session } = computer
+      await openPage(page, '无限画布')
+      await page.getByRole('button', { name: '全部画布' }).first().click()
+      assert.ok(await waitVisible(boards(page), 60_000), '等了一分钟，一张画布都没列出来')
+      const existing = await boards(page).count()
       await newBoard(page)
+      const picture = path.join(profile.userHome, 'Pictures', '小鸟.png')
+      await fs.writeFile(picture, Buffer.from(buildImageAnswer('/v1/images/generations').payload.data[0].b64_json, 'base64'))
+      await session.setFixture({ chooseFile: picture })
+      await page.locator('main').last().getByRole('button', { name: /添加|参考/ }).last().click()
+      assert.ok(await waitVisible(page.locator('[data-node] img'), 30_000), '图片没放上画布')
       await writeOnBoard(page, '备份那天写的')
       await page.waitForTimeout(4_000)
       const folder = await findMediaFolder(profile)
+      const pictures = await listPictures(folder)
+      assert.ok(pictures.length > 0, '素材文件夹里没有刚放的图')
       const backup = path.join(profile.userHome, '备份的素材')
       await fs.cp(folder, backup, { recursive: true })
       await writeOnBoard(page, '备份以后写的')
@@ -544,7 +567,7 @@ async function canvasSection() {
         const name = oneLine(await boards(after).nth(index).innerText())
         await boards(after).nth(index).click()
         await after.waitForTimeout(1_500)
-        kept.push(`${name}：${(await readBoard(after)).join('、')}`)
+        kept.push(`${name}：${(await readBoard(after)).join('、')}（图 ${await countShownPictures(after)} 张）`)
         await after.getByRole('button', { name: '全部画布' }).first().click()
         await after.waitForTimeout(700)
       }
@@ -552,6 +575,12 @@ async function canvasSection() {
       const all = kept.join('；')
       assert.ok(kept.some((text) => ['备份那天写的', '备份以后写的', '拿走以后写的', '换好以后接着写'].every((words) => text.includes(words))), `手上那份没存全：${all}`)
       assert.ok(kept.some((text) => text.includes('备份那天写的') && !text.includes('备份以后写的')), `备份里那份不见了：${all}`)
+      assert.ok(total >= existing + 2, `原来 ${existing} 张画布，加上两份应有 ${existing + 2} 张，只剩 ${total} 张：${all}`)
+      for (const text of kept.filter((entry) => entry.includes('备份那天写的'))) assert.match(text, /图 1 张/, `画布上的图没了：${all}`)
+      for (const [name, place] of [['拿走的那份', `${folder}-拿走了`], ['备份', backup]]) {
+        const left = await listPictures(place)
+        for (const hash of pictures) assert.ok(left.includes(hash), `${name}里少了原来的图`)
+      }
       return `先写“${firstWords}”，${direct ? '直接能找回' : '「找回原文件夹」要先点「更换」才看得到'}，换好以后写“${secondWords}”；强行结束再打开：${all}。那一页写的是：${lost}`
     })
   })
@@ -602,7 +631,9 @@ async function filesSection() {
           const words = (await collectToasts(page)).join('；')
           const taken = await added() > before
           said.push(`${name}：${taken ? '加进去了' : words || '什么都没说'}`)
-          if (taken ? name !== '太大.png' : !words.includes(name)) problems.push(name)
+          // 画布收 64 MB 以内的图，这张 21 MB 的加得上才对；首页和群聊最多 20 MB。
+          const fits = place === '画布' && name === '太大.png'
+          if (fits ? !taken : taken || !words.includes(name)) problems.push(name)
         }
         await capture(page, `坏图片-${place}`)
         const before = await added()
@@ -692,27 +723,13 @@ async function promptsSection() {
   })
 }
 
-/** 上一步装过、跑过的星芒留在公共位置的东西：写下归谁，再清掉，这样才是没装过的新电脑。 */
-async function resetSharedFolder(when, remove) {
-  if (process.platform !== 'win32' || process.env.CI !== 'true') return
-  const folder = path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'XingMangAI')
-  const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const list = `Get-Item -LiteralPath '${folder}' -ErrorAction SilentlyContinue; Get-ChildItem -LiteralPath '${folder}' -Recurse -Depth 4 -Force -ErrorAction SilentlyContinue | Select-Object -First 40`
-  const { stdout } = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `& { ${list} } | ForEach-Object { (Get-Acl -LiteralPath $_.FullName).Owner + '  ' + $_.CreationTime.ToString('HH:mm:ss') + '  ' + $_.FullName }`], { encoding: 'utf8', timeout: 60_000 })
-  process.stderr.write(`公共位置（${when}）：\n${stdout || '没有'}\n`)
-  if (remove) await fs.rm(folder, { recursive: true, force: true, maxRetries: 3 })
-}
-
 async function main() {
   await fs.mkdir(out, { recursive: true })
-  await resetSharedFolder('开始之前', true)
   if (!only || only.includes('install')) await installSection()
-  await resetSharedFolder('装完工具以后', false)
   await draftsSection()
   await canvasSection()
   await filesSection()
   if (!only || only.includes('prompts')) await promptsSection()
-  await resetSharedFolder('走完以后', false)
   const lines = results.map(({ name, passed, note }) => `- ${passed ? '过了' : '**没过**'}　${name}\n  ${note}`)
   const report = `# 照单子走一遍（${process.platform}）\n\n${lines.join('\n')}\n`
   await fs.writeFile(path.join(out, 'report.md'), report)

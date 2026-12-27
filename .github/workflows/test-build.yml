@@ -21,6 +21,10 @@ on:
         description: 从 0.2.27、0.2.19 升上来再退回去
         type: boolean
         default: true
+      only_windows:
+        description: 只跑 Windows，不占 Mac 机器
+        type: boolean
+        default: false
   push:
     branches: [v1-orca]
 
@@ -138,38 +142,40 @@ jobs:
       - name: Keep the launched client off the production servers
         id: offline
         run: node scripts/ci-block-production-hosts.cjs
+      # 下面真开星芒的几步都用 PowerShell，不用 Git Bash：从管理员的 Git Bash 里打开的程序，新建的文件归用户账号、
+      # 不归管理员组，星芒重开后就不认自己上次放在 ProgramData 里的工具。客户从桌面、开始菜单打开不会这样。
       # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、素材文件夹、对话走一遍 → 卸载。
       - name: Install, open and walk the package the way a customer does
         timeout-minutes: 25
-        shell: bash
-        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require login,storage,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
+        shell: powershell
+        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$env:VERSION-Setup.exe" --version "$env:VERSION" --expected-ui 1.0 --require login,storage,chat,reopen,classic --tools "$env:RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
       - name: Click through the risky parts of the hand-test list
         if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
         timeout-minutes: 32
-        shell: bash
+        shell: powershell
         # runner 是管理员，星芒这时只认放在受保护位置的程序，所以照安装包那样放进 Program Files。
         run: |
-          cp -r release/win-unpacked "$PROGRAMFILES/xingmang-checklist"
-          node e2e/installed-app-checklist.mjs --resources "$PROGRAMFILES/xingmang-checklist/resources" --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/checklist
+          Copy-Item -Recurse release/win-unpacked "$env:PROGRAMFILES/xingmang-checklist"
+          node e2e/installed-app-checklist.mjs --resources "$env:PROGRAMFILES/xingmang-checklist/resources" --tools "$env:RUNNER_TEMP/walk-tools" --out output/installed-app/checklist
       # 出包核对只看得见识别库齐不齐、签没签。这里拿刚打的包真加载一次：只初始化，不下模型、不碰麦克风。
       # 上一遍没过也照样跑，一次就能看全。
       - name: Load the speech recognizer inside the packaged app
         if: ${{ !cancelled() && steps.offline.outcome == 'success' }}
         timeout-minutes: 8
-        shell: bash
+        shell: powershell
         run: node e2e/packaged-speech-engine-smoke.mjs release/win-unpacked
       # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
       # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
       - name: Upgrade from 0.2.27, go back and upgrade again
         if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.upgrade }}
         timeout-minutes: 20
-        shell: bash
-        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.27-Setup.exe" --old-version 0.2.27 --out output/installed-app/from-0.2.27
+        shell: powershell
+        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$env:VERSION-Setup.exe" --version "$env:VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.27-Setup.exe" --old-version 0.2.27 --out output/installed-app/from-0.2.27
       - name: Upgrade from 0.2.19, go back and upgrade again
         if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.upgrade }}
         timeout-minutes: 20
-        shell: bash
-        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.19-Setup.exe" --old-version 0.2.19 --out output/installed-app/from-0.2.19
+        shell: powershell
+        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$env:VERSION-Setup.exe" --version "$env:VERSION" --expected-ui 1.0 --old-installer "old-release/XingMang-AI-Manager-0.2.19-Setup.exe" --old-version 0.2.19 --out output/installed-app/from-0.2.19
       - name: Keep the screenshots and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -180,6 +186,7 @@ jobs:
           if-no-files-found: ignore
 
   macos:
+    if: ${{ !inputs.only_windows }}
     needs: vendor-orca-build
     runs-on: macos-15
     timeout-minutes: 150
