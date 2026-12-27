@@ -24,6 +24,9 @@ interface MailSetupProps {
   /** “暂不使用”和第一步没有上一页时的返回。 */
   onLeave(): void
   notify(message: ToastMessage): void
+  /** 刚才填错了家的地址。换到正好是这一家的就接着用，不用重打。 */
+  misplacedAddress: string
+  onMisplacedAddress(address: string): void
 }
 
 const steps: ReadonlyArray<{ id: MailSetupStep; label: string }> = [
@@ -95,13 +98,7 @@ function describeConnectCharge(isRenewal: boolean, sessionOnly: boolean): string
   return `连接后将整理最近 24 小时的邮件，按实际用量扣费。断开${sessionOnly ? '、退出登录或退出软件' : ''}后重新连接，会重新整理并再次扣费。`
 }
 
-interface CredentialStepProps extends Omit<MailSetupProps, 'onLeave'> {
-  /** 刚才填错了家的地址。正好是这一家的就接着用，不用重打。 */
-  misplacedAddress: string
-  onMisplacedAddress(address: string): void
-}
-
-function CredentialStep({ data, view, actions, onView, notify, misplacedAddress, onMisplacedAddress }: CredentialStepProps) {
+function CredentialStep({ data, view, actions, onView, notify, misplacedAddress, onMisplacedAddress }: Omit<MailSetupProps, 'onLeave'>) {
   const { providerId, mailboxId } = view
   const guide = credentialGuides[providerId]
   const name = mailProviderNames[providerId]
@@ -122,8 +119,10 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
   async function connect(event: FormEvent) {
     event.preventDefault()
     if (connecting) return
-    // 左侧那四家只在第一次设置时有，见 MailColumn。
-    const problem = checkCredential(providerId, address, credential, !data.state.enabled)
+    // 左侧那四家只在第一次设置时有，见 MailColumn。从设置里添加的，返回后能选的是还没连上的那几家。
+    const { enabled, mailboxes } = data.state
+    const canGoBack = view.from === 'settings' && mailboxId === undefined && !mailboxes.some((mailbox) => mailbox.providerId === findMailOwner(address))
+    const problem = checkCredential(providerId, address, credential, !enabled ? 'left' : canGoBack ? 'back' : null)
     setError(problem ?? undefined)
     if (problem) {
       if (findMailOwner(address) !== providerId) onMisplacedAddress(address.trim())
@@ -138,6 +137,7 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
       return
     }
     setCredential('')
+    onMisplacedAddress('')
     notify({ text: mailboxId ? '已重新连接' : `已连接${/^[A-Za-z]/.test(name) ? ' ' : ''}${name}` })
     if (view.from === 'settings') onView({ screen: 'settings' })
     else if (view.from === 'report') onView({ screen: 'report', reportId: null, mailId: null })
@@ -257,7 +257,6 @@ function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
 export function MailSetup(props: MailSetupProps) {
   const { view, data, onView, onLeave } = props
   const canGoBack = view.step !== 'choose' || data.state.enabled
-  const [misplacedAddress, setMisplacedAddress] = useState('')
   function goBack() {
     if (view.from === 'settings') onView({ screen: 'settings' })
     else if (view.from === 'report') onView({ screen: 'report', reportId: null, mailId: null })
@@ -270,7 +269,7 @@ export function MailSetup(props: MailSetupProps) {
         <div className="mail-setup-back">{canGoBack && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
         <Steps current={view.step} />
         {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
-        {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} misplacedAddress={misplacedAddress} onMisplacedAddress={setMisplacedAddress} />}
+        {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} />}
         {view.step === 'privacy' && <PrivacyStep {...props} />}
       </div>
     </ScrollArea>

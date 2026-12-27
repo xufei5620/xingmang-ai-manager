@@ -344,7 +344,7 @@ export default function register({ check, open }) {
         const alert = page.getByRole('alert')
         const connections = () => page.evaluate(() => window.mailConnections)
 
-        for (const [typed, message] of [['abc@163.com', '这是 163 邮箱的地址，请在左侧选择 163 邮箱'], ['abc@126.com', '这是 126 邮箱的地址，请在左侧选择 163 邮箱'], ['abc@outlook.com', '暂不支持 Outlook 邮箱'], ['abc@163.com', '这是 163 邮箱的地址，请在左侧选择 163 邮箱']]) {
+        for (const [typed, message] of [['abc@163.com', '这是 163 邮箱的地址，请在左侧选择 163 邮箱'], ['abc@126.com', '这是 126 邮箱的地址，请在左侧选择 163 邮箱'], ['abc@outlook.com', '暂不支持 Outlook 邮箱'], ['abc@sina.com', '暂不支持新浪邮箱'], ['abc@hotmail.co.uk', '暂不支持 Outlook 邮箱'], ['abc@163.com', '这是 163 邮箱的地址，请在左侧选择 163 邮箱']]) {
           await address.fill(typed)
           await credential.fill('abcdefghijklmnop')
           await connect.click()
@@ -380,6 +380,24 @@ export default function register({ check, open }) {
         await page.close()
       }
     }
+  })
+
+  check('adding a mailbox from the settings sends an address of another provider back there, and it is filled in', async (page) => {
+    await openMail('应用4_邮件汇报_8设置')
+    const add = (name) => page.locator('.mail-add').getByRole('button', { name }).click()
+    const address = page.getByLabel('邮箱地址')
+    await add('iCloud')
+    for (const [typed, message] of [['abc@163.com', '这是 163 邮箱的地址，请返回后选择 163 邮箱'], ['abc@qq.com', '这是 QQ 邮箱的地址，请输入 iCloud 的地址'], ['abc@163.com', '这是 163 邮箱的地址，请返回后选择 163 邮箱']]) {
+      await address.fill(typed)
+      await page.locator('.mail-connect input[type=password]').fill('abcdefghijklmnop')
+      await page.getByRole('button', { name: '连接', exact: true }).click()
+      await page.getByRole('alert').getByText(message, { exact: true }).waitFor()
+    }
+    await page.locator('.mail-setup-back').getByRole('button', { name: '返回' }).click()
+    await add('163 邮箱')
+    await page.getByRole('heading', { name: '获取 163 邮箱授权码' }).waitFor()
+    assert.equal(await address.inputValue(), 'abc@163.com')
+    assert.equal(await page.locator('.mail-connect input[type=password]').inputValue(), '')
   })
 
   check('leaving the mail setup without agreeing starts nothing, and it still waits there', async (shared) => {
