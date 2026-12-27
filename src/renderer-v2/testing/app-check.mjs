@@ -1038,6 +1038,39 @@ test('the Claude Code commit attribution switch starts off and goes through its 
 })
 
 // 总单 Q4 C5：「给 AI 的长期嘱咐」在工具管理里，走自己那条通道，不走 saveSettings。
+// 0.2.28：红字插在页头下面把整页往下推，鼠标底下就换成了别的开关。
+test('a setting that could not be saved is named without moving the page, and the notice goes with its group', async () => {
+  const page = await open()
+  try {
+    const settings = await openSettingsGroup(page, '外观显示')
+    const row = settings.getByRole('switch', { name: '减少动画' })
+    await row.scrollIntoViewIfNeeded()
+    const was = await row.isChecked()
+    const failing = (method) => page.evaluate((name) => { window.v2Test.fail = name; window.v2Test.failMessage = '配置文件被其他程序占用，请稍后重试。' }, method)
+    await failing('saveSettings')
+    const top = (await row.boundingBox()).y
+    await row.click()
+    const failure = settings.getByRole('alert')
+    await expect(failure).toContainText('「减少动画」未保存：')
+    assert.equal((await row.boundingBox()).y, top)
+    assert.equal(await row.isChecked(), was)
+    // 窗口小、往下翻了也看得到。
+    await page.setViewportSize({ width: 960, height: 560 })
+    await row.scrollIntoViewIfNeeded()
+    await expect(failure).toBeInViewport({ ratio: 1 })
+    // 这一项后来存上了，红字收掉。
+    await failing('')
+    await row.click()
+    await failure.waitFor({ state: 'detached' })
+    await expect(row).toBeChecked({ checked: !was })
+    await failing('saveSettings')
+    await row.click()
+    await failure.waitFor()
+    await settings.getByRole('tab', { name: '启动关闭', exact: true }).click()
+    await failure.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
 test('the standing instructions for the AI save through their own channel and clear again', async () => {
   const page = await open()
   try {

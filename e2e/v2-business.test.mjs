@@ -1788,7 +1788,7 @@ test('settings failure restores the persisted control and never announces succes
   try {
     const control = page.getByRole('switch', { name: '减少动画', exact: true })
     await control.click()
-    await page.getByText('设置写入失败', { exact: true }).waitFor()
+    await page.getByText('「减少动画」未保存：设置写入失败', { exact: true }).waitFor()
     assert.equal(await control.getAttribute('aria-checked'), 'false')
     assert.equal(await page.getByText('已保存', { exact: true }).count(), 0)
     assert.deepEqual(
@@ -5205,7 +5205,7 @@ test('native preference errors retain the saved switch state', async () => {
   try {
     const control = page.getByRole('switch', { name: '高对比度', exact: true })
     await control.click()
-    await page.getByText('平台设置写入失败', { exact: true }).waitFor()
+    await page.getByText('「高对比度」未保存：平台设置写入失败', { exact: true }).waitFor()
     assert.equal(await control.getAttribute('aria-checked'), 'false')
   } finally {
     await page.close()
@@ -5327,7 +5327,7 @@ test('appearance offers only the light and dark palettes and leaves the saved sk
       const theme = page.getByTestId('settings-theme')
       assert.deepEqual(await theme.getByRole('button').allInnerTexts(), ['浅色', '深色'])
       await theme.getByRole('button', { name: '深色', exact: true }).click()
-      if (failed) await page.getByText('设置写入失败', { exact: true }).waitFor()
+      if (failed) await page.getByText('「主题」未保存：设置写入失败', { exact: true }).waitFor()
       else
         await page.waitForFunction(
           () => document.documentElement.dataset.theme === 'dark',
