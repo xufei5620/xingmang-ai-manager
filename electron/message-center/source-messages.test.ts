@@ -57,7 +57,7 @@ describe('bot messages', () => {
     const waiting = bot({ state: 'awaiting-confirmation', needsCustomer: true, waiting: { id: 'p1', since: at }, attentionText: '将 3 个文件整理到 2 个文件夹', lastRun })
     expect(buildBotMessages({ companions: [waiting], recentRuns: [lastRun, record({ runId: 'r0' })] }, () => 'unused')).toMatchObject([
       { category: 'waiting', title: '文件整理', detail: '将 3 个文件整理到 2 个文件夹', at },
-      { category: 'task', key: 'r0:completed', detail: '已整理 3 个文件' },
+      { category: 'task', key: `b1:r0:completed:${at}`, detail: '已整理 3 个文件' },
     ])
   })
 
@@ -76,7 +76,7 @@ describe('teamwork messages', () => {
   const item: TeamworkListItem = { teamworkId: 'w1', conversationId: 'c1', title: '改官网', status: 'completed', coordinatorProviderId: 'claude', folderName: 'site', updatedAt: at }
   it('keeps the same waiting message while time moves on, and makes a new one for each completion', () => {
     const keyOf = (change: Partial<TeamworkListItem>) => buildTeamworkMessages([{ ...item, ...change }])[0]!.key
-    expect(keyOf({ status: 'awaiting-customer', waitingId: 'a', updatedAt: 'x' })).toBe(keyOf({ status: 'awaiting-customer', waitingId: 'a' }))
+    expect(keyOf({ status: 'awaiting-customer', stopId: 'a', updatedAt: 'x' })).toBe(keyOf({ status: 'awaiting-customer', stopId: 'a' }))
     expect(keyOf({ updatedAt: '2026-12-27T02:00:00.000Z' })).not.toBe(keyOf({}))
   })
 
@@ -108,6 +108,8 @@ describe('group chat messages', () => {
   it('leaves out what is still going on, was stopped, or was cut off by closing the app', () => {
     for (const state of ['preparing', 'running', 'stopping', 'stopped', 'interrupted'] as const) expect(build({ state })).toEqual([])
     expect(build({ finishedAt: undefined })).toEqual([])
+    const failure = { code: 'SEND_UNCONFIRMED', customerMessage: '没有确认送到', retryable: true }
+    expect(build({ state: 'interrupted', failure })).toMatchObject([{ category: 'task', detail: 'Codex 未完成' }])
   })
 })
 

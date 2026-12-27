@@ -147,6 +147,7 @@ const staleNoticeQuietMs = 60_000
 const clockAheadToleranceMs = staleBeforeStartMs
 const maxReplyChunks = 5
 const maxSummaryLength = 1500
+const maxFolderLength = 300
 const maxReasonLength = 500
 const maxFileLines = 20
 const seenMessageLimit = 512
@@ -870,7 +871,11 @@ export function inspectCommandDisplay(kind: CommandApprovalKind, params: Record<
   const summary = commandApprovalSummary(kind, params)
   if (!summary.trim()) return 'blank'
   if (remoteDisplayPath(summary, options.homeDirectory, options.platform).length > maxSummaryLength) return 'too-long'
-  return showsInFull(summary, options) ? 'full' : 'hidden'
+  if (!showsInFull(summary, options)) return 'hidden'
+  // 同一条命令在哪个文件夹里跑，结果可以完全不同，所以文件夹也要看得全。
+  const cwd = stringField(params.cwd) ?? ''
+  if (remoteDisplayPath(cwd, options.homeDirectory, options.platform).length > maxFolderLength) return 'too-long'
+  return showsInFull(cwd, options) ? 'full' : 'hidden'
 }
 
 /**
@@ -997,7 +1002,7 @@ export function buildApprovalRequest(
     nonce,
     kind,
     summary: truncateRemoteText(redact(summary), maxSummaryLength),
-    ...(cwd ? { cwd: truncateRemoteText(redact(displayPath(cwd, options)), 300) } : {}),
+    ...(cwd ? { cwd: truncateRemoteText(redact(displayPath(cwd, options)), maxFolderLength) } : {}),
     ...(reason ? { reason: truncateRemoteText(redact(reason), maxReasonLength) } : {}),
   }
 }

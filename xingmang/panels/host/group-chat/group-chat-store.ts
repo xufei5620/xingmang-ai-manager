@@ -79,7 +79,8 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   previewAdoption(groupId: string, version: GroupChatVersionRef, destination?: Destination): Promise<void>
   browseDestination(groupId: string, version: GroupChatVersionRef): Promise<void>
   adopt(input: GroupChatAdoptInput): Promise<void>
-  undo(groupId: string): Promise<void>
+  /** earlierFolder：恢复另存以前那个文件夹，不撤销现在这个。 */
+  undo(groupId: string, earlierFolder?: boolean): Promise<void>
   requestDelete(groupId: string): Promise<void>
   deleteGroup(groupId: string): Promise<void>
   closeDialog(): void
@@ -446,15 +447,15 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       void readProjects()
     }),
 
-    undo: (groupId) => once('undo', async () => {
-      const result = await ask(() => domain.undoAdoption({ groupId }), '撤销失败，请重试')
+    undo: (groupId, earlierFolder = false) => once('undo', async () => {
+      const result = await ask(() => domain.undoAdoption({ groupId, ...(earlierFolder ? { earlierFolder } : {}) }), earlierFolder ? '恢复失败，请重试' : '撤销失败，请重试')
       if (!result) return
       place(result.data.group)
       const { restored, kept, blocked } = result.data
       // 全都恢复了就说一声，有没动的才摆出来给客户看是哪几个。
       const clean = kept.length === 0 && blocked.length === 0
-      set({ dialog: clean ? null : { kind: 'undo', groupId, restored, kept, blocked } })
-      if (clean) notify({ text: `已撤销，恢复了 ${restored} 个文件` })
+      set({ dialog: clean ? null : { kind: 'undo', groupId, earlierFolder, restored, kept, blocked } })
+      if (clean) notify({ text: `${earlierFolder ? '已恢复' : '已撤销，恢复了'} ${restored} 个文件` })
     }),
 
     requestDelete: (groupId) => once(`delete/${groupId}`, async () => {

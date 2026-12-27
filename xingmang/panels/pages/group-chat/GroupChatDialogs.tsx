@@ -181,6 +181,7 @@ export function DeleteDialog({ title, preview, members, busy, onDelete, onClose 
       <h2>删除“{title}”？</h2>
       <p>将删除对话和全部版本，释放 {formatFileSize(preview.totalBytes)}。已采用到项目的文件不受影响。</p>
       {unused.length > 0 && <div className="group-chat-dialog-paths" tabIndex={0} role="group" aria-label="还没采用的版本"><b>尚未采用，将一并删除</b>{unused.map((name) => <span key={name}>{name}</span>)}</div>}
+      {preview.unrestoredFiles.length > 0 && <div className="group-chat-dialog-paths" tabIndex={0} role="group" aria-label="还没恢复的文件"><b>原文件夹找不到或无法确认，以下文件尚未恢复，备份将一并删除</b>{preview.unrestoredFiles.map((name) => <span key={name}>{revealHidden(name)}</span>)}</div>}
       <div className="group-chat-dialog-actions">
         <Button data-autofocus onClick={onClose}>取消</Button>
         <Button variant="danger" disabled={busy} onClick={onDelete}>删除</Button>

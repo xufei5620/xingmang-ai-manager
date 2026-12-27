@@ -19,6 +19,33 @@ export default function register({ check, open }) {
     }
   })
 
+  check('the folder left behind can be restored, and what a deletion would lose is listed, in the smallest window', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openGroupChat('5已完成')
+    await page.evaluate(async () => {
+      const { groupChatFixtures, groupChatUndrawnFixtures } = await import('/xingmang/panels/fixtures/group-chat.ts')
+      const [group] = groupChatUndrawnFixtures.earlierFolder.groups
+      const unrestoredFiles = Array.from({ length: 40 }, (_, index) => `页面/第 ${index + 1} 页.html`)
+      groupChatFixtures.done.groups[0] = { ...group, earlierFolder: { ...group.earlierFolder, unrestoredFiles } }
+    })
+    await page.getByRole('button', { name: '市集海报', exact: true }).click()
+    await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+    await page.getByRole('button', { name: '恢复', exact: true }).waitFor()
+    await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()
+    await page.getByRole('button', { name: '更多，花店官网', exact: true }).click()
+    await page.getByRole('menuitem', { name: '删除' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('group', { name: '还没恢复的文件' }).waitFor()
+    if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-delete.png` })
+    const box = await dialog.getByRole('button', { name: '删除', exact: true }).boundingBox()
+    assert.ok(box.y + box.height <= 560)
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-notice.png` })
+    await page.getByRole('button', { name: '恢复', exact: true }).click()
+    await page.getByRole('button', { name: '恢复', exact: true }).waitFor({ state: 'detached' })
+  })
+
   check('the last of several versions can be scrolled to from the list on the left', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await openGroupChat('4进行中')
