@@ -38,7 +38,7 @@ export interface WorkViewBounds {
 
 export type WorksErrorCode = 'NOT_FOUND' | 'BUSY' | 'TOO_MANY' | 'NOT_A_PAGE' | 'FAILED'
 
-/** 光标在作品里时也管用的几个星芒快捷键，别的按键归作品自己。只说按了哪一个，网页里的东西一概不带。 */
+/** 光标在作品里时也管用的几个星芒快捷键，别的按键归作品自己；help、back 只有图片、视频作品才发。只说按了哪一个，网页里的东西一概不带。 */
 export type WorkShortcut = 'settings' | 'search' | 'help' | 'back'
 
 export type WorksDomainEvent = { readonly sessionRevision: number } & (

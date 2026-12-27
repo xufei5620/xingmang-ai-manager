@@ -37,6 +37,8 @@ export function formatShortcut(keys: ReadonlyArray<string>, platform: DesktopPla
 
 export interface ReservedShortcut {
   label: string
+  /** 什么时候按了不管用。 */
+  note?: string
   keys: ReadonlyArray<string>
 }
 

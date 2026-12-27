@@ -151,6 +151,34 @@ export default function register({ check, open }) {
     await page.locator('.xm-main').getByText('帮助与客服').first().waitFor()
   })
 
+  // 填了一半的字在网页那一层里，那一层不关、不重开，字就在。真的 Electron 里字还在不在另外核对。
+  check('works: no shortcut closes a web work that may be half filled in', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.getByRole('button', { name: '添加作品' }).click()
+    await page.getByRole('menuitem', { name: '导入网页文件', exact: true }).click()
+    await page.getByRole('button', { name: '打开记账小工具' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    const lastPlace = (visible) => page.waitForFunction((shown) => window.appsHost.calls.at(-1)[0] === 'place' && window.appsHost.calls.at(-1)[1] === shown, visible)
+    const stillOpen = async () => {
+      assert.equal(await page.locator('.works-slot').count(), 1)
+      const names = (await calls(page)).map(([name]) => name)
+      assert.deepEqual([names.filter((name) => name === 'open').length, names.filter((name) => name === 'close').length], [1, 0])
+    }
+
+    await page.keyboard.press('F1')
+    await page.waitForTimeout(300)
+    await stillOpen()
+    for (const [shortcut, opened] of [['settings', page.getByRole('dialog', { name: '设置' })], ['search', page.getByRole('combobox')]]) {
+      await page.evaluate((name) => window.appsHost.pressInWork(name), shortcut)
+      await opened.waitFor()
+      await lastPlace(false)
+      await page.keyboard.press('Escape')
+      await lastPlace(true)
+      await stillOpen()
+    }
+  })
+
   async function openPoster(page) {
     await openPage('应用中心')
     await openHost(page)

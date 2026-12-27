@@ -38,10 +38,10 @@ interface KeyboardPageProps {
 }
 
 export const appShortcuts: ReadonlyArray<ReservedShortcut> = [
-  { label: '新建对话', keys: ['CommandOrControl', 'N'] },
+  { label: '新建对话', note: '光标在作品里时除外', keys: ['CommandOrControl', 'N'] },
   { label: '搜索页面、设置和对话', keys: ['CommandOrControl', 'K'] },
   { label: '打开设置', keys: ['CommandOrControl', ','] },
-  { label: '帮助与客服', keys: ['F1'] },
+  { label: '帮助与客服', note: '打开网页作品时除外', keys: ['F1'] },
   { label: '关闭弹窗', keys: ['Esc'] },
 ]
 
@@ -60,7 +60,7 @@ export function KeyboardPage({ platform, voice }: KeyboardPageProps) {
   return (
     <SettingsPage section="shortcuts">
       <SettingsHeading>快捷键</SettingsHeading>
-      <SettingsCard>{appShortcuts.map(({ label, keys }) => <SettingsRow key={label} title={label}><KeyCaps keys={formatShortcut(keys, platform)} /></SettingsRow>)}</SettingsCard>
+      <SettingsCard>{appShortcuts.map(({ label, note, keys }) => <SettingsRow key={label} title={label} description={note}><KeyCaps keys={formatShortcut(keys, platform)} /></SettingsRow>)}</SettingsCard>
       {voice && (
         <>
           <SettingsHeading>语音输入</SettingsHeading>

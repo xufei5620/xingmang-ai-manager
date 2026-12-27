@@ -234,13 +234,16 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
     const zoom = window.webContents.getZoomFactor()
     const { x, y, width, height } = place.bounds
     view.setBounds({ x: Math.round(x * zoom), y: Math.round(y * zoom), width: Math.round(width * zoom), height: Math.round(height * zoom) })
-    view.setVisible(ready && place.visible && width > 0 && height > 0)
+    const uncovered = place.visible && width > 0 && height > 0
+    view.setVisible(ready && uncovered)
+    // 还没打开完也算：网页一打开就弹框、等着回答的，答了才打开得完。
+    dialogs?.setShowing(uncovered)
   }
 
   function close(): void {
     if (closed) return
     closed = true
-    closeDialogs?.()
+    dialogs?.close()
     window.removeListener('closed', close)
     if (!window.isDestroyed()) {
       window.webContents.removeListener('did-start-navigation', closeWhenPageLeaves)
@@ -271,9 +274,9 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
 
   const takeOut = putInSession(session, { host, respondTo: createWorkResponder(host, content) })
   lockContents(contents, host)
-  const closeDialogs = takeOverWorkDialogs(contents, window)
+  const dialogs = takeOverWorkDialogs(contents, window)
   contents.on('before-input-event', (event, input) => {
-    const shortcut = closed || !ready || !place.visible || window.isDestroyed() ? null : readWorkShortcut(input, process.platform)
+    const shortcut = closed || !ready || !place.visible || window.isDestroyed() ? null : readWorkShortcut(input, process.platform, content.kind)
     if (!shortcut) return
     event.preventDefault()
     if (input.isAutoRepeat) return
