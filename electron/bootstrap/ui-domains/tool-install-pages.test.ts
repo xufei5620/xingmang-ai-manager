@@ -394,6 +394,40 @@ describe('installing a tool while two pages show it', () => {
     await app.quit()
   })
 
+  // 首页装的快装完了，在这一页点「取消」：停不下来就照实说，不能回「好的」。
+  it('says so on the tools page when an install from the home page can no longer be stopped', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].target.send('cli:install-progress', { provider: 'codex', stage: 'install' })
+    app.systemService.cancelCliInstall.mockReturnValueOnce({ cancelled: false, reason: '正在写入程序文件，无法取消。' })
+    expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toMatchObject({
+      ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '正在写入程序文件，无法取消。' },
+    })
+    expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'installing-tool', step: 'install' })
+    app.installs[0].finish()
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'ready' }))
+    await app.quit()
+  })
+
+  it('stops a command line install from the home page when the tools page cancels it in time', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toEqual({ ok: true, data: { accepted: true } })
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'idle', failureKind: null }))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' }))
+    await app.quit()
+  })
+
   it('lets the tools page cancel an install the home page started', async () => {
     const app = openApp(createComputer())
     await app.onHome()

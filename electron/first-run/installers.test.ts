@@ -56,7 +56,7 @@ describe('first run installers', () => {
 
   it('translates command line tool progress and ignores other tools', async () => {
     const progress: FirstRunInstallProgress[] = []
-    const cancel = vi.fn()
+    const cancel = vi.fn(() => ({ cancelled: true, reason: null }))
     const controller = new AbortController()
     const installer = createCliInstaller({
       provider: 'codex', needsElevation: async () => false, cancel,
