@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { switchAccountSource } from './account-source-switch'
 import { customerSentence } from './agents/install-progress'
 import { describeBrokenConfig, describeConfigReset } from './broken-config-advice'
+import { activeProviderIds } from './catalog'
 import { cliExitHintLines, macosFolderAccessHintLines } from './cli-exit-hint'
 import { installGitAlongsideClaude } from './cli-install-service'
 import { buildConnectionProbe, classifyConnectionResponse, type ConnectionCheckResult } from './connection-check'
@@ -155,9 +156,32 @@ async function keySentences(ui: PackageUi): Promise<string[]> {
   return [
     quota.managedKeyQuotaExhaustedMessage, quota.managedKeyStoppedMessage, quota.sub2ApiManagedKeyStoppedMessage, quota.inheritedKeyExpiredMessage,
     relayQuotaFailureMessages.keyLimit, managedKeyReplacementUnreadableRevokeMessage, linuxFolderAccessHintLines[1],
-    describeToolSetupFailure(quota.inheritedKeyExpiredMessage).reason,
+    ...activeProviderIds.map((provider) => describeToolSetupFailure(quota.inheritedKeyExpiredMessage, provider).reason),
     ...Object.values(linuxTerminalFailureMessages), macosTerminalNotStartedMessage, macosWorkspaceAccessDeniedMessage,
   ]
+}
+
+/** 登录、装好以后自动写密钥，停下来时会原样交给客户的那几句。 */
+async function setupStops(ui: PackageUi) {
+  vi.resetModules()
+  const names = await import('./ui-page-names')
+  names.setPageNamesUi(ui)
+  const quota = await import('./account-key-quota')
+  const { describeToolSetupFailure } = await import('./account-tool-setup-plan')
+  const advice = await import('./broken-config-advice')
+  return {
+    describeToolSetupFailure,
+    expired: quota.inheritedKeyExpiredMessage,
+    messages: [
+      quota.managedKeyStoppedMessage, quota.sub2ApiManagedKeyStoppedMessage, quota.managedKeyQuotaExhaustedMessage,
+      `未能读取该工具原有的额度设置，本次未自动签发新密钥。${names.uiPageNames().keys.resetUnreadableLimit}。`,
+      advice.describeBrokenConfig('Claude Code'),
+      advice.describeBrokenConfig('Codex', '（第 120 行附近）'),
+      advice.describeBrokenConfig('Grok CLI', '（第 120 行附近）'),
+      advice.describeConfigReset('Codex', '星芒为 Codex 保存的配置无法读取'),
+      advice.describeConfigReset('Grok CLI', 'Grok CLI 配置文件中的默认模型部分有误'),
+    ],
+  }
 }
 
 /** 只有经典界面才有的页和按钮。1.0 也有首页，但工具、余额、检查都不在那里；工具那边也没有光叫“打开”的按钮。 */
@@ -184,9 +208,6 @@ describe('page names in what the main process says', () => {
     expect(said.filter((sentence) => classicPlaces.test(sentence))).toEqual([])
     // 这一页不会拿密钥试连，话里不能让人以为会。
     expect(said.filter((sentence) => sentence.includes('自检未完成'))).toEqual([expect.stringContaining('检查网络和配置')])
-    // Codex、Claude Code 的“开始使用”是去首页对话，只有“在终端中打开”会问要不要换密钥；别的工具没有这颗按钮。
-    const [expired] = said.filter((sentence) => sentence.startsWith('原密钥已到期'))
-    expect(expired).toMatch(/点击「在终端中打开」（没有此按钮时点击「开始使用」），确认更换新密钥。$/)
     // 先去系统设置放行，再回来打开。
     const [denied] = said.filter((sentence) => sentence.startsWith('Mac 未允许星芒访问'))
     expect(denied).toMatch(/请打开「系统设置 .+然后再次点击「在终端中打开」或「开始使用」。$/)
@@ -195,6 +216,29 @@ describe('page names in what the main process says', () => {
       ...namesIn(sentence).filter((name) => !namesElsewhere.includes(name) && !newInterface.includes(name)),
     ])
     expect(missing).toEqual([])
+  })
+
+  it('passes on the next step when a key or a config stops the automatic setup', async () => {
+    const { describeToolSetupFailure, messages } = await setupStops('1.0')
+    expect(messages[0]).toContain('「设置 › API Key」')
+    for (const message of messages) expect(describeToolSetupFailure(message, 'codex')).toEqual({ reason: message, action: 'retry' })
+  })
+
+  it('names the button that really asks about replacing an expired key, tool by tool', async () => {
+    const { describeToolSetupFailure, expired } = await setupStops('1.0')
+    // Codex、Claude Code 的“开始使用”是去首页对话，不会问；Grok 和 Codex 桌面端没有“在终端中打开”。
+    const buttons = Object.fromEntries(activeProviderIds.map((provider) => {
+      const { reason, action } = describeToolSetupFailure(`同步失败：${expired}`, provider)
+      expect(action).toBe('confirm-key')
+      return [provider, namesIn(reason)]
+    }))
+    expect(buttons).toEqual({
+      claude: ['AI 智能体', '管理', '在终端中打开'],
+      codex: ['AI 智能体', '管理', '在终端中打开', '开始使用'],
+      grok: ['AI 智能体', '开始使用'],
+    })
+    // 换账号来源没成时直接说的是这句，那时已经退回原来的来源，没有东西可以确认。
+    expect(expired).toBe('原密钥已过有效期，本次未自动更换。如需继续使用，请联系客服。')
   })
 
   it('keeps the classic names while the classic interface is the one in use', async () => {

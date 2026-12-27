@@ -121,16 +121,19 @@ export interface ToolSetupAttention {
 const genericFailure = '密钥没有写入，请重试。'
 const expiredText = inheritedKeyExpiredMessage.replace(/[。.\s]+$/, '')
 const productNames = [...Object.values(cliCatalog).map((entry) => entry.name), 'Claude Code', 'Codex CLI', 'Codex', 'Grok CLI', 'Grok', 'Node.js', 'Git', 'CLI']
+// 1.0 的页名和按钮名里本来就有的英文。认不出来，「密钥已停用，请到……启用」会被换成“请重试”，客户照着重试永远不会好。
+const pageNamesWithLetters = ['「设置 › API Key」', '「API 密钥」', '「AI 智能体」']
 
 function readableReason(message: string): boolean {
-  let rest = message
-  for (const name of productNames) rest = rest.split(name).join('')
+  // 配置写错的那一行只报行号，三位数的行号不是错误码。
+  let rest = message.replace(/（第 \d+ 行附近）/g, '')
+  for (const name of [...pageNamesWithLetters, ...productNames]) rest = rest.split(name).join('')
   // 路径、网址、错误码、英文原话都不上屏；完整原因在运行日志里。
   return /[\u4e00-\u9fff]/.test(rest) && !/[A-Za-z]{2,}|[\\/]|\d{3,}/.test(rest) && message.length <= 120
 }
 
-export function describeToolSetupFailure(message: string): ToolSetupAttention {
-  if (message.includes(expiredText)) return { reason: `原密钥已到期，${uiPageNames().keys.replaceExpired}。`, action: 'confirm-key' }
+export function describeToolSetupFailure(message: string, provider: ActiveProviderId): ToolSetupAttention {
+  if (message.includes(expiredText)) return { reason: `原密钥已到期，${uiPageNames().keys.replaceExpired[provider]}。`, action: 'confirm-key' }
   if (/分组不存在、不可用或名称重复|不可使用分组/.test(message)) return { reason: '当前账号尚未开通此工具，请联系客服。', action: 'none' }
   const network = classifyNetworkFailure(message)
   if (network === 'tls') return { reason: '网络连接被拦截，密钥没有写入。请更换网络后重试。', action: 'retry' }
