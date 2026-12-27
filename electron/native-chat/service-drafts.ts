@@ -1,9 +1,10 @@
 import path from 'node:path'
 import { isRecord } from '../input-guards'
+import { redactSecretPatterns } from '../redaction-patterns'
 import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import type { ChatDomainService, ChatDraft, ChatDraftOwner } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainService, ChatDraft, ChatDraftExtra, ChatDraftOwner } from '../ui-bridge/core/chat-contract'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
 
 // What the customer typed and has not sent, one small file for each account.
@@ -13,6 +14,7 @@ import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } f
 const label = '未发送的文字'
 const maximumTextLength = 200_000
 const maximumDrafts = 500
+const maximumExtras = 64
 const maximumBytes = 8 * 1024 * 1024
 /** While somebody types, once a second is enough. */
 const typingDelay = 1_000
@@ -44,8 +46,17 @@ interface Shelf {
   writing: Promise<void>
 }
 
-function pack({ conversationId, text, unconfirmedText }: ChatDraft): Entry {
-  const draft = { conversationId, text, ...(unconfirmedText ? { unconfirmedText } : {}) }
+/** What it was and what the customer calls it. Where it is must not be in here. */
+function toExtra({ kind, name }: ChatDraftExtra): ChatDraftExtra {
+  const own = name.split(/[\\/]/).at(-1) ?? ''
+  return { kind, name: redactSecretPatterns(own).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ').trim().slice(0, 120) }
+}
+
+function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras }: ChatDraft): Entry {
+  const draft = {
+    conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
+    ...(unconfirmedText ? { unconfirmedText, ...(unconfirmedExtras?.length ? { unconfirmedExtras: unconfirmedExtras.map(toExtra) } : {}) } : {}),
+  }
   const json = JSON.stringify(draft)
   return { draft, json, bytes: Buffer.byteLength(json) + 1 }
 }
@@ -54,11 +65,17 @@ function isText(value: unknown): value is string {
   return typeof value === 'string' && value.length <= maximumTextLength
 }
 
+function isExtras(value: unknown): value is ChatDraftExtra[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.length <= maximumExtras && value.every(item => isRecord(item)
+    && (item.kind === 'attachment' || item.kind === 'skill' || item.kind === 'folder') && typeof item.name === 'string' && item.name.length <= 1_024))
+}
+
 function parseDraft(value: unknown): ChatDraft | null {
-  if (!isRecord(value) || (value.conversationId !== null && !validId(value.conversationId)) || !isText(value.text)
-    || (value.unconfirmedText !== undefined && !isText(value.unconfirmedText))) return null
-  const { conversationId, text, unconfirmedText } = value
-  return { conversationId, text, ...(unconfirmedText ? { unconfirmedText } : {}) }
+  if (!isRecord(value)) return null
+  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras } = value
+  if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
+    || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras)) return null
+  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras }
 }
 
 function parse(content: string | null): ChatDraft[] {
@@ -164,7 +181,7 @@ export function createDraftMethods(scope: ChatScope, drafts?: NativeChatDrafts):
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'unconfirmedText'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')

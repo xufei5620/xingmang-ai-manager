@@ -182,6 +182,7 @@ export {
   type ChatDownloadVoiceModelResult,
   type ChatErrorCode,
   type ChatDraft,
+  type ChatDraftExtra,
   type ChatDraftOwner,
   type ChatDraftsSnapshot,
   type ChatExportConversationResult,

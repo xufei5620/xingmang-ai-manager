@@ -158,12 +158,29 @@ describe('unsent words in the chat service', () => {
     expect(take(await chat.listDrafts()).drafts.map(({ conversationId }) => conversationId)).toEqual([null, second])
   })
 
+  it('keeps what else was chosen by kind and name, and never where it is', async () => {
+    const { chat, root: base } = fixture()
+    const extras = [
+      { kind: 'attachment', name: 'D:\\客户\\王先生\\报价\n单.xlsx' }, { kind: 'skill', name: 'PDF 处理' }, { kind: 'folder', name: '/home/wang/网店' }, { kind: 'folder', name: 'D:\\' },
+    ] as const
+    await chat.saveDraft({ owner, conversationId: null, text: '整理', extras, unconfirmedText: '上一句', unconfirmedExtras: [extras[1]] })
+    await chat.saveDraft({ owner, conversationId: 'talk-1', text: '', extras })
+    await chat.quiesce()
+    const kept = [{
+      conversationId: null, text: '整理', unconfirmedText: '上一句', unconfirmedExtras: [extras[1]],
+      extras: [{ kind: 'attachment', name: '报价 单.xlsx' }, { kind: 'skill', name: 'PDF 处理' }, { kind: 'folder', name: '网店' }, { kind: 'folder', name: '' }],
+    }]
+    expect(readSaved(owner, base)).toEqual(kept)
+    expect(await createNativeChatDrafts(base).read(owner)).toEqual(kept)
+  })
+
   it('takes nothing but words, a conversation and a person', async () => {
     const { chat } = fixture()
     const good = { owner, conversationId: null, text: '好' }
     const wrong: unknown[] = [
       null, {}, { ...good, owner: null }, { ...good, owner: { ...owner, sessionRevision: 6 } }, { ...good, conversationId: '../x' }, { ...good, conversationId: undefined },
       { ...good, text: 7 }, { ...good, text: '长'.repeat(200_001) }, { ...good, unconfirmedText: 7 }, { ...good, path: 'C:\\' },
+      { ...good, extras: 'skill' }, { ...good, extras: [{ kind: 'path', name: 'a' }] }, { ...good, extras: [{ kind: 'skill' }] }, { ...good, extras: Array(65).fill({ kind: 'skill', name: 'a' }) },
     ]
     for (const input of wrong) expect(await chat.saveDraft(input as typeof good)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
     expect(await chat.saveDraft({ ...good, owner: colleague })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })

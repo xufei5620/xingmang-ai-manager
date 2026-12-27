@@ -571,10 +571,14 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
     await expect(run(good)).resolves.toMatchObject({ ok: true })
     expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith(good)
-    await expect(run({ ...good, conversationId: 'conv-1', text: '', unconfirmedText: '说不准的一句' })).resolves.toMatchObject({ ok: true })
+    const extras = [{ kind: 'skill', name: '周报整理' }, { kind: 'folder', name: '网店' }]
+    const full = { ...good, conversationId: 'conv-1', extras, unconfirmedText: '说不准的一句', unconfirmedExtras: extras }
+    await expect(run(full)).resolves.toMatchObject({ ok: true })
+    expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith(full)
     for (const wrong of [
       { ...good, owner: { siteId: 'elsewhere', userId: 314 } }, { ...good, owner: { siteId: 'xm', userId: 0 } }, { ...good, owner: { ...good.owner, folder: 'C:' } },
       { ...good, conversationId: '../index' }, { owner: good.owner, text: '字' }, { ...good, text: null }, { ...good, text: '长'.repeat(200_001) }, { ...good, file: 'x' },
+      { ...good, extras: {} }, { ...good, extras: [{ kind: 'path', name: 'a' }] }, { ...good, extras: [{ kind: 'skill', name: 'a', path: 'C:' }] }, { ...good, unconfirmedExtras: [{ kind: 'skill', name: 7 }] },
     ]) await expect(run(wrong)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
     expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(2)
     fixture.dispose()

@@ -202,6 +202,135 @@ describe('words that were not sent', () => {
     expect(session.hasUnsentWords()).toBe(true)
     expect(view('talk-1')).toBeUndefined()
   })
+
+  describe('and what was chosen for them', () => {
+    const skill = { kind: 'skill', name: '周报整理' } as const
+    const folder = { kind: 'folder', name: '网店' } as const
+    const file = { kind: 'attachment', name: '表.csv' } as const
+
+    async function openWithChoices(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {}) {
+      const opened = await openWithDrafts(saved, {
+        listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', { skillSupport: { triggerSymbol: '$', supportsMultiSelect: true, maxSelectedSkills: 10 } })])),
+        selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } as never),
+        selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'f1', displayName: '网店', isDefaultWorkspace: false } } as never),
+        ...chat,
+      })
+      const { session } = opened
+      session.connectSkills({ listForChat: async () => uiOk({ skills: [{ id: '周报整理', name: '周报整理', summary: '' }] }) as never })
+      await session.loadSkills('codex')
+      return opened
+    }
+
+    it('hold the window open like a file does, with or without words', async () => {
+      const { session, stored } = await openWithChoices()
+      session.toggleSkill(null, '周报整理')
+      expect(session.hasUnsentWords()).toBe(true)
+      session.toggleSkill(null, '周报整理')
+      expect(session.hasUnsentWords()).toBe(false)
+      await session.browseFolder()
+      expect(session.hasUnsentWords()).toBe(true)
+      session.selectFolder(null)
+      expect(session.hasUnsentWords()).toBe(false)
+      stored.set('talk-2', createFakeConversation('talk-2'))
+      session.open('talk-2')
+      await settle()
+      session.toggleSkill('talk-2', '周报整理')
+      expect(session.hasUnsentWords()).toBe(true)
+    })
+
+    it('are written down by kind and name only, and only as long as there are words', async () => {
+      const { session, handed } = await openWithChoices()
+      session.toggleSkill(null, '周报整理')
+      await session.browseFolder()
+      await session.addAttachments(null, 'dialog')
+      expect(handed).toEqual([])
+      session.setHomeText('整理')
+      session.selectFolder(null)
+      session.setHomeText('')
+      expect(handed).toEqual([
+        { conversationId: null, text: '整理', extras: [file, skill, folder] },
+        { conversationId: null, text: '整理', extras: [file, skill] },
+        { conversationId: null, text: '' },
+      ])
+    })
+
+    it('are named when the words come back without them, until they are chosen again or waved away', async () => {
+      const { session, handed, view, stored } = await openWithChoices([
+        { conversationId: null, text: '上次写的', extras: [file, skill, folder] }, { conversationId: 'talk-2', text: '接着问', extras: [skill] },
+      ])
+      const missing = () => session.getState().homeMissing
+      expect(missing()).toEqual([file, skill, folder])
+      expect(session.getState()).toMatchObject({ homeSkills: [], homeAttachments: [], folderId: null })
+      expect(session.hasUnsentWords()).toBe(false)
+      expect(handed).toEqual([])
+      session.setHomeText('上次写的，接着写')
+      expect(handed, 'another restart must say it again').toEqual([{ conversationId: null, text: '上次写的，接着写', extras: [file, skill, folder] }])
+      session.toggleSkill(null, '周报整理')
+      expect(missing()).toEqual([file, folder])
+      await session.browseFolder()
+      expect(missing()).toEqual([file])
+      await session.addAttachments(null, 'dialog')
+      expect(missing()).toEqual([])
+
+      stored.set('talk-2', createFakeConversation('talk-2'))
+      session.open('talk-2')
+      await settle()
+      expect(view('talk-2')).toMatchObject({ text: '接着问', skills: [], missing: [skill] })
+      handed.length = 0
+      session.dismissMissing('talk-2')
+      expect(view('talk-2')?.missing ?? []).toEqual([])
+      expect(handed).toEqual([{ conversationId: 'talk-2', text: '接着问' }])
+    })
+
+    it('are of no interest once the words are sent or deleted', async () => {
+      const { session } = await openWithChoices([{ conversationId: null, text: '上次写的', extras: [skill] }])
+      session.setHomeText('  ')
+      expect(session.getState().homeMissing).toEqual([])
+      const again = await openWithChoices([{ conversationId: null, text: '上次写的', extras: [skill] }])
+      expect(await again.session.sendFromHome()).toBe('talk-1')
+      expect(again.session.getState().homeMissing).toEqual([])
+    })
+
+    it('go along with a message that stopped for lack of money, and with one that may have arrived', async () => {
+      const { session, handed, view, stored, sendMessage } = await openWithChoices([
+        { conversationId: 'talk-3', text: '', unconfirmedText: '其实到了', unconfirmedExtras: [skill] },
+        { conversationId: 'talk-4', text: '', unconfirmedText: '真的没到', unconfirmedExtras: [skill] },
+      ])
+      stored.set('talk-2', createFakeConversation('talk-2'))
+      session.open('talk-2')
+      await settle()
+      sendMessage.mockResolvedValueOnce(uiErr('INSUFFICIENT_BALANCE', '余额不足'))
+      session.toggleSkill('talk-2', '周报整理')
+      session.setText('talk-2', '整理')
+      session.send('talk-2')
+      expect(handed.at(-1)).toEqual({ conversationId: 'talk-2', text: '', unconfirmedText: '整理', unconfirmedExtras: [skill] })
+      await settle()
+      expect(handed.at(-1)).toEqual({ conversationId: 'talk-2', text: '整理', extras: [skill] })
+
+      stored.set('talk-3', { ...createFakeConversation('talk-3'), messages: [createFakeMessage('m1', 'turn-1', 'user', '其实到了')] })
+      stored.set('talk-4', createFakeConversation('talk-4'))
+      session.open('talk-3')
+      session.open('talk-4')
+      await settle()
+      expect(view('talk-3')).toMatchObject({ outgoing: undefined, text: '' })
+      session.setText('talk-3', '下一句')
+      expect(handed.at(-1)).toEqual({ conversationId: 'talk-3', text: '下一句' })
+      // 客户另发一句，没到的那句退回输入框，当时带着什么也要说。
+      session.setText('talk-4', '另一句')
+      session.send('talk-4')
+      expect(view('talk-4')).toMatchObject({ text: '真的没到', missing: [skill] })
+    })
+
+    it('say so when a new login of the same person, or a returned message, has no folder any more', async () => {
+      const { session } = await openWithChoices()
+      await session.browseFolder()
+      session.signIn('xm:7')
+      expect(session.getState()).toMatchObject({ folderId: null, homeMissing: [folder] })
+      session.dismissMissing(null)
+      session.returnToHome('做周报', 'f1', [])
+      expect(session.getState()).toMatchObject({ homeText: '做周报', folderId: null, homeMissing: [{ kind: 'folder', name: '' }] })
+    })
+  })
 })
 
 describe('skills that go with one message', () => {

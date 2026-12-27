@@ -218,6 +218,54 @@ export default function register({ check, open }) {
     assert.equal((await calls(page, 'send')).length, 0, 'nothing is sent by itself')
   })
 
+  check('home: words that come back without the skill and folder chosen for them say so until they are chosen again', async (page) => {
+    await enter(page)
+    async function chooseSkill() {
+      await openSkills(page)
+      await page.getByRole('menuitemcheckbox', { name: '周报整理' }).click({ timeout: 5000 })
+      await page.keyboard.press('Escape')
+      await chip(page, '周报整理').waitFor()
+    }
+    async function chooseFolder() {
+      await page.getByRole('button', { name: '添加内容' }).click()
+      await page.getByRole('menuitem', { name: '工作文件夹' }).click()
+      await page.getByRole('menuitem', { name: '选择其他文件夹' }).click()
+      await chip(page, '网店').waitFor()
+    }
+    const reminder = composer(page).locator('.composer-notice.missing')
+    await chooseSkill()
+    await chooseFolder()
+    await box(page).fill('整理这一周')
+    await reopen(page)
+    assert.equal(await box(page).inputValue(), '整理这一周')
+    await reminder.getByText('技能“周报整理”、工作文件夹“网店”没有保留，请重新选择').waitFor({ timeout: 5000 })
+    // 改了字、又关了一次，还是要说。
+    await box(page).fill('整理这一周，按天')
+    await signOut(page)
+    await signIn(page, 7)
+    await chooseFolder()
+    await reminder.getByText('技能“周报整理”没有保留，请重新选择').waitFor({ timeout: 5000 })
+    await chooseSkill()
+    await reminder.waitFor({ state: 'detached' })
+    await sendButton(page).click()
+    await page.locator('.conversation-turn').first().waitFor()
+    assert.deepEqual((await calls(page, 'send')).map(({ text, skillIds }) => ({ text, skillIds })), [{ text: '整理这一周，按天', skillIds: ['周报整理'] }])
+
+    // 已有的对话里也一样；看过了可以收起来，收起来以后不再说。
+    await chooseSkill()
+    await box(page).fill('再整理一份')
+    await reopen(page)
+    await openConversation(page)
+    assert.equal(await box(page).inputValue(), '再整理一份')
+    await reminder.getByText('技能“周报整理”没有保留，请重新选择').waitFor({ timeout: 5000 })
+    await reminder.getByRole('button', { name: '知道了' }).click()
+    await reminder.waitFor({ state: 'detached' })
+    await reopen(page)
+    await openConversation(page)
+    assert.equal(await box(page).inputValue(), '再整理一份')
+    assert.equal(await reminder.count(), 0)
+  })
+
   check('home: words that failed to go out come back once, and a message still on its way is not taken for unsent', async (page) => {
     await enter(page)
     await page.evaluate(() => { window.homeHost.refuseSend = true })
