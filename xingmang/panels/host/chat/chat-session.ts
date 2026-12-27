@@ -51,6 +51,8 @@ export interface OpenConversation {
   outgoingSkills?: ReadonlyArray<SkillForChat>
   /** 上次交出去、没等到回话的那一句当时带着的。 */
   outgoingMissing?: DraftExtras
+  /** 交出去之前，客户最后连着说过几遍一样的话。关掉再打开，消息的编号会变，只能靠它认出这一句到没到。 */
+  outgoingRepeats?: number
   earlier: 'idle' | 'loading' | 'failed'
   answeringRequestId?: string
   diffs: Readonly<Record<string, FileDiff>>
@@ -167,6 +169,14 @@ export function toComposerAttachment({ attachmentId, name, kind }: ChatMessageAt
 /** 上次交出去、没等到回话的那一句。读到对话以后跟记录对一遍，在里面就收掉。 */
 function toUnconfirmed({ unconfirmedText }: ChatDraft): OutgoingMessage | undefined {
   return unconfirmedText ? { text: unconfirmedText, attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } } : undefined
+}
+
+/** 客户最后连着说了几遍这句话。“继续”这样的短句常常会连着说。 */
+function countRepeats({ messages }: ChatConversationDetail, text: string): number {
+  const asked = messages.filter(({ role }) => role === 'user')
+  let count = 0
+  while (asked.at(-1 - count)?.content === text) count += 1
+  return count
 }
 
 /** 只剩编号的技能。编号就是名字。 */
@@ -442,7 +452,7 @@ export function createChatSession(options: ChatSessionOptions) {
     }
     const detail = replayEvents(result.data, load.events, now, shown)
     patch(id, (current) => {
-      const outgoing = settleOutgoing(current.outgoing, detail, id)
+      const outgoing = settleOutgoing(current, detail, id)
       const questions = load.events.reduce<OpenConversation>((view, event) => view.detail
         ? { ...view, ...followQuestion(view, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
         : view, current)
@@ -455,10 +465,12 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 重新读到对话以后：那一句已经在里面了就收掉；不在，就写“未发送”，再点还用原来的编号。 */
-  function settleOutgoing(outgoing: OutgoingMessage | undefined, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
+  function settleOutgoing({ outgoing, outgoingRepeats = 0 }: Pick<OpenConversation, 'outgoing' | 'outgoingRepeats'>, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
     if (!outgoing || inFlight.has(id)) return outgoing
     const last = lastAsked(detail)
-    if (last && last.content === outgoing.text && last.messageId !== askedBefore.get(id)) {
+    // 上次打开时交出去的，那时候的编号现在对不上了。
+    const arrived = askedBefore.has(id) ? last?.content === outgoing.text && last.messageId !== askedBefore.get(id) : countRepeats(detail, outgoing.text) > outgoingRepeats
+    if (arrived) {
       ledgers.delete(id)
       return undefined
     }
@@ -472,7 +484,7 @@ export function createChatSession(options: ChatSessionOptions) {
   function show(id: string, detail?: ChatConversationDetail) {
     if (conversation(id)) return
     const draft = drafts.take(id)
-    const view: OpenConversation = draft ? { ...emptyConversation, text: draft.text, missing: draft.extras, outgoing: toUnconfirmed(draft), outgoingMissing: draft.unconfirmedExtras } : emptyConversation
+    const view: OpenConversation = draft ? { ...emptyConversation, text: draft.text, missing: draft.extras, outgoing: toUnconfirmed(draft), outgoingMissing: draft.unconfirmedExtras, outgoingRepeats: draft.unconfirmedRepeats } : emptyConversation
     store.setState((current) => ({
       ...current,
       conversations: {
@@ -490,13 +502,14 @@ export function createChatSession(options: ChatSessionOptions) {
       const draft = drafts.take(id)
       if (!draft) continue
       patch(id, (current) => {
-        const outgoing = current.outgoing ?? toUnconfirmed(draft)
+        const { outgoing, outgoingMissing, outgoingRepeats } = current.outgoing ? current : { outgoing: toUnconfirmed(draft), outgoingMissing: draft.unconfirmedExtras, outgoingRepeats: draft.unconfirmedRepeats }
         return {
           ...current,
           text: joinWords(draft.text, current.text),
           missing: joinExtras(draft.extras ?? noExtras, current.missing ?? noExtras),
-          outgoing: current.detail ? settleOutgoing(outgoing, current.detail, id) : outgoing,
-          outgoingMissing: current.outgoing ? current.outgoingMissing : draft.unconfirmedExtras,
+          outgoing: current.detail ? settleOutgoing({ outgoing, outgoingRepeats }, current.detail, id) : outgoing,
+          outgoingMissing,
+          outgoingRepeats,
         }
       })
     }
@@ -537,7 +550,9 @@ export function createChatSession(options: ChatSessionOptions) {
       planMode: choice.interactionMode === 'plan',
     }, options.createId)
     // 同一个编号再发一次时，记着的还是头一次发之前那一条。
-    if (ledgers.get(id)?.clientRequestId !== ledger.clientRequestId) askedBefore.set(id, lastAsked(view.detail)?.messageId)
+    const sameNumber = ledgers.get(id)?.clientRequestId === ledger.clientRequestId
+    if (!sameNumber) askedBefore.set(id, lastAsked(view.detail)?.messageId)
+    const outgoingRepeats = sameNumber ? view.outgoingRepeats : countRepeats(view.detail, text)
     ledgers.set(id, ledger)
     inFlight.add(id)
     if (keepUnsent(view, text, attachments, skills)) {
@@ -545,7 +560,7 @@ export function createChatSession(options: ChatSessionOptions) {
       const uncertain = view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'SEND_UNCONFIRMED'
       notify(uncertain ? '上一句未能确认是否已发送，已放回输入框，请先查看对话再发送' : '上一句未发送，已放回输入框')
     }
-    patch(id, (current) => ({ ...current, ...keepUnsent(current, text, attachments, skills), outgoing: { text, attachments: toBubbles(attachments, skills), status: { kind: 'sending' } }, outgoingAttachments: attachments, outgoingSkills: skills, outgoingMissing: undefined, rechargedBalanceLabel: undefined }))
+    patch(id, (current) => ({ ...current, ...keepUnsent(current, text, attachments, skills), outgoing: { text, attachments: toBubbles(attachments, skills), status: { kind: 'sending' } }, outgoingAttachments: attachments, outgoingSkills: skills, outgoingMissing: undefined, outgoingRepeats, rechargedBalanceLabel: undefined }))
     const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice), ...(attachments.length > 0 ? { attachments } : {}), ...(skillIds.length > 0 ? { skillIds } : {}) }))
     if (started !== generation) return
     inFlight.delete(id)

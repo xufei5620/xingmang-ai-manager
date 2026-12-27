@@ -67,10 +67,12 @@ function toExtra({ kind, name }: ChatDraftExtra): ChatDraftExtra {
   return { kind, name: redactSecretPatterns(own).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ').trim().slice(0, 120) }
 }
 
-function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras }: ChatDraft): Entry {
+function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats }: ChatDraft): Entry {
   const draft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
-    ...(unconfirmedText ? { unconfirmedText, ...(unconfirmedExtras?.length ? { unconfirmedExtras: unconfirmedExtras.map(toExtra) } : {}) } : {}),
+    ...(unconfirmedText ? {
+      unconfirmedText, ...(unconfirmedExtras?.length ? { unconfirmedExtras: unconfirmedExtras.map(toExtra) } : {}), ...(unconfirmedRepeats ? { unconfirmedRepeats } : {}),
+    } : {}),
   }
   const json = JSON.stringify(draft)
   return { draft, json, bytes: Buffer.byteLength(json) + 1 }
@@ -85,12 +87,16 @@ function isExtras(value: unknown): value is ChatDraftExtra[] | undefined {
     && (item.kind === 'attachment' || item.kind === 'skill' || item.kind === 'folder') && typeof item.name === 'string' && item.name.length <= 1_024))
 }
 
+function isCount(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+}
+
 function parseDraft(value: unknown): ChatDraft | null {
   if (!isRecord(value)) return null
-  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras } = value
+  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats } = value
   if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
-    || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras)) return null
-  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras }
+    || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras) || !isCount(unconfirmedRepeats)) return null
+  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats }
 }
 
 function parse(content: string | null): ChatDraft[] {
@@ -235,7 +241,7 @@ export function createDraftMethods(scope: ChatScope, drafts?: NativeChatDrafts):
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')
