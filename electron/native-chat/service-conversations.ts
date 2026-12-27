@@ -189,7 +189,7 @@ export function createConversations({
           const createdAt = scope.now()
           record = {
             ...preferences(options, createdAt), ...project, createdAt, conversationId, providerId: id,
-            title, titleSource: input.title === undefined ? 'default' : 'customer', pinned: false, preview: null, projectLabel, billingSourceKind: 'xingmang-account', receipts: [], retiredRequests: '',
+            title, titleSource: input.title === undefined ? 'default' : 'customer', pinned: false, preview: null, projectLabel, billingSourceKind: 'xingmang-account', receipts: [], retiredRequests: '', skillTurns: [],
             nativeSessionId: null, activeTurnId: null, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
           }
           dropped = await store.update(lease, draft => {

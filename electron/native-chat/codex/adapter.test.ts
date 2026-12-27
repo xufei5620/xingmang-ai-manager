@@ -364,17 +364,18 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
   describe('skills chosen for a message', () => {
     const report = { name: '周报整理', description: '', path: '/skills/weekly/SKILL.md', scope: 'user', enabled: true }
 
-    async function openWith(skills: ReadonlyArray<Record<string, unknown>> | null) {
+    async function openWith(skills: ReadonlyArray<Record<string, unknown>> | null, more: { readonly holdSkills?: boolean } = {}) {
       const projectDir = trackTempDir('xm-codex-skills-')
       const { adapter, logFile } = makeAdapterForScenario({
-        scenario: { skills, streamDeltas: [{ channel: 'text', delta: 'done' }] },
+        scenario: { skills, ...more, streamDeltas: [{ channel: 'text', delta: 'done' }] },
       })
       const guard = createNativeChatGuard(adapter)
       const opened = await guard.openOrResumeSession({ projectFolder: projectDir, modelId: 'gpt-5', permissionMode: 'ask' })
       if (!opened.ok) throw new Error('not opened')
       return {
-        guard, projectDir,
-        send: (requestId: string, skillIds: readonly string[]) => guard.sendMessage({ requestId, nativeSessionId: opened.data.nativeSessionId, text: '整理这一周', skillIds }),
+        guard, projectDir, nativeSessionId: opened.data.nativeSessionId,
+        send: (requestId: string, skillIds: readonly string[], text = '整理这一周', signal?: AbortSignal) =>
+          guard.sendMessage({ requestId, nativeSessionId: opened.data.nativeSessionId, text, skillIds, ...(signal ? { signal } : {}) }),
         logged: (type: string) => readJsonLines(logFile).filter((line) => line.type === type).map((line) => line.params as Record<string, unknown>),
       }
     }
@@ -390,6 +391,26 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
         { type: 'skill', name: '周报整理', path: '/skills/weekly/SKILL.md' },
         { type: 'skill', name: 'PDF 处理', path: '/skills/pdf/SKILL.md' },
       ])
+      await guard.close()
+    })
+
+    it('writes its line in front of the words, whatever the customer wrote, so that it can be taken off again', async () => {
+      const { guard, send, logged } = await openWith([report])
+      const own = '$周报整理\n\n整理这一周'
+      expect(await send('first', ['周报整理'], own)).toMatchObject({ ok: true })
+      expect(logged('turn/start')[0]?.input).toMatchObject([{ type: 'text', text: `$周报整理\n\n${own}` }, { type: 'skill' }])
+      await guard.close()
+    })
+
+    it('says that nothing is running, not that the answer broke off, when it is stopped while it looks the skills up', async () => {
+      const { guard, nativeSessionId, send, logged } = await openWith([report], { holdSkills: true })
+      const controller = new AbortController()
+      const sent = send('first', ['周报整理'], undefined, controller.signal)
+      await vi.waitFor(() => expect(logged('skills/list')).toHaveLength(1), { timeout: 5000, interval: 10 })
+      void guard.stopTurn({ nativeSessionId, requestId: 'first' })
+      controller.abort()
+      expect(await sent).toMatchObject({ ok: false, error: { code: 'TURN_NOT_RUNNING' } })
+      expect(logged('turn/start')).toEqual([])
       await guard.close()
     })
 

@@ -256,7 +256,7 @@ function begin(
           const reason = result && result.status !== 'completed' ? result.reason : null
           try {
             await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
-              reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: openRefused && result?.status === 'failed',
+              nativeTurnId, reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: openRefused && result?.status === 'failed',
             })
           } catch (error) {
             // The number is still taken on disk, whatever happened to the message.
@@ -443,7 +443,7 @@ function begin(
           (nativeTurnId && result.turnId !== nativeTurnId)) reject('TURN_MISMATCH')
       nativeTurnId = result.turnId
     }
-    await log.write('accepted')
+    await log.write('accepted', { nativeTurnId })
     acknowledged = true
     if (current()) {
       stream.start()

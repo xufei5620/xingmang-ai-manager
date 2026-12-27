@@ -11,18 +11,26 @@ export function isPlainSkillName(value: unknown): value is string {
     && !/[\p{C}\p{Zl}\p{Zp}\\/]|\.\./u.test(value) && !/^[$.-]/.test(value)
 }
 
-// An amount such as `$100` on a line of its own is the customer's own text.
-const mention = String.raw`\$\p{L}[\p{L}\p{N}._:-]*`
-const onlyMention = new RegExp(`^${mention}$`, 'u')
-const mentionsFirst = new RegExp(`^(${mention}(?: ${mention})*)\\n\\n`, 'u')
+const mentionable = /^\p{L}[\p{L}\p{N}._:-]*$/u
 
 /** Codex reads `$name` in the text. A name with a space or an unusual character in it cannot be written that way, and goes without. */
-export function toSkillMention(name: string): string | null {
-  return onlyMention.test(`$${name}`) ? `$${name}` : null
+function skillLine(skillIds: readonly string[]): string {
+  return skillIds.filter((name) => mentionable.test(name)).map((name) => `$${name}`).join(' ')
 }
 
-/** The other way round, for a message read back from Codex: the customer never typed that first line. */
-export function splitSkillMentions(text: string): { readonly text: string; readonly skillIds: readonly string[] } {
-  const found = mentionsFirst.exec(text)
-  return found ? { text: text.slice(found[0].length), skillIds: found[1]!.split(' ').map((part) => part.slice(1)) } : { text, skillIds: [] }
+/** The line is written whatever the words already say: only then is it certain what to take off again. */
+export function addSkillLine(text: string, skillIds: readonly string[]): string {
+  const line = skillLine(skillIds)
+  if (!line) return text
+  return text.trim() ? `${line}\n\n${text}` : line
+}
+
+/**
+ * The other way round, for a message read back from Codex. Customers begin
+ * messages of their own with `$PATH`, so this is only for one we know to have
+ * been sent with exactly these skills.
+ */
+export function removeSkillLine(text: string, skillIds: readonly string[]): string {
+  const start = skillLine(skillIds) + '\n\n'
+  return start.length > 2 && text.startsWith(start) ? text.slice(start.length) : text
 }

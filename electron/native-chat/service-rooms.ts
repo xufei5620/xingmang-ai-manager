@@ -3,11 +3,12 @@ import type {
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './history'
-import type { IndexedConversation, NativeChatIndexStore } from './service-model'
+import type { ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { settleStaleTurn } from './service-receipts'
 import { reject, ServiceFault, type ChatScope } from './service-scope'
 import type { NativeChatStream } from './service-stream'
+import { removeSkillLine } from './skill-names'
 import { toChatUiError, type NativeChatResult } from './types'
 
 /** Reads the tool's own record of a conversation. Nothing it returns is ever stored. */
@@ -51,6 +52,18 @@ interface RoomDependencies {
   history?: NativeChatHistory
   questions?: NativeChatQuestionLog
   busy(id: string): boolean
+}
+
+/** The tool keeps the words it was given. Which of them we put there, and for which skills, is in our own record. */
+function withSkills(messages: readonly ChatMessageRecord[], turns: readonly ChatSkillTurn[]): readonly ChatMessageRecord[] {
+  if (!turns.length) return messages
+  const left = new Map(turns.map(({ turnId, skillIds }) => [turnId, skillIds]))
+  return messages.map(message => {
+    const skillIds = message.role === 'user' ? left.get(message.turnId) : undefined
+    if (!skillIds) return message
+    left.delete(message.turnId)
+    return { ...message, content: removeSkillLine(message.content, skillIds), skillIds: [...skillIds] }
+  })
 }
 
 /** The order the tool gives stays as it is. A note goes behind everything that was said before it. */
@@ -138,7 +151,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     if (!current || rooms.get(record.conversationId) !== room) reject('CONVERSATION_NOT_FOUND')
     if (current.nativeSessionId !== record.nativeSessionId || current.projectPath !== record.projectPath) reject('CONVERSATION_READ_FAILED')
     if (!result.ok) throw new ServiceFault(toChatUiError(result.error))
-    const page = result.data
+    const page = { ...result.data, messages: withSkills(result.data.messages, current.skillTurns) }
     // What was said since the app started is already here, more completely
     // than the tool tells it, and must not show up a second time. It may take
     // more than one page to get past it.

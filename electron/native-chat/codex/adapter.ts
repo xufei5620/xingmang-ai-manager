@@ -33,7 +33,7 @@ import {
 } from '../events'
 import { createLoopbackTurnGate, type LoopbackTurnGate } from '../loopback-turn-gate'
 import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../options'
-import { isPlainSkillName, toSkillMention } from '../skill-names'
+import { addSkillLine, isPlainSkillName } from '../skill-names'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
   conversationTooLargeMessage,
@@ -670,16 +670,9 @@ function readSkillNames(skillIds: readonly string[] | undefined): readonly strin
   return [...new Set(skillIds)]
 }
 
-function injectSkillMentions(text: string, skillNames: readonly string[]): string {
-  const missingMentions = skillNames.flatMap((name) => {
-    const mention = toSkillMention(name)
-    if (mention === null) return []
-    const escaped = mention.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    return new RegExp(`(?:^|\\s)${escaped}(?=\\s|$|[.,;:!?)\\]}])`).test(text) ? [] : [mention]
-  })
-  if (missingMentions.length === 0) return text
-  const prefix = missingMentions.join(' ')
-  return text.trim() ? `${prefix}\n\n${text}` : prefix
+/** Stopped by the customer while nothing had left yet. The words are not an answer that broke off. */
+function stoppedBeforeSending(): NativeChatAdapterError {
+  return new NativeChatAdapterError('TURN_NOT_RUNNING', NATIVE_CHAT_GUARD_MESSAGES.stoppedBeforeUpstream, { retryable: false })
 }
 
 function skillUnavailable(customerMessage?: string): NativeChatAdapterError {
@@ -700,7 +693,7 @@ async function buildCodexSkillItems(
   try {
     reply = await client.request('skills/list', { cwds: [cwd], forceReload: true }, request)
   } catch (error) {
-    if (request.signal?.aborted) throw error
+    if (request.signal?.aborted) throw stoppedBeforeSending()
     throw skillUnavailable('没有读到 Codex 的技能，这条消息没有发出去。请重试，或更新 Codex。')
   }
   const listed = isRecord(reply) && Array.isArray(reply.data) ? reply.data.flatMap((entry) => (isRecord(entry) && Array.isArray(entry.skills) ? entry.skills : [])) : []
@@ -2540,7 +2533,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     const skillNames = readSkillNames(input.skillIds)
     const skillItems = await buildCodexSkillItems(session.client, session.projectFolder, skillNames, { timeoutMs: requestTimeoutMs, signal: input.signal })
     const turnInputItems = await buildCodexTurnInputItems(
-      injectSkillMentions(input.text, skillNames),
+      addSkillLine(input.text, skillNames),
       skillItems,
       input.attachments,
       options.resolveAttachment,
@@ -2552,6 +2545,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (session.activeTurn && !session.activeTurn.settled) {
       throw new NativeChatAdapterError('TURN_ALREADY_RUNNING', NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING)
     }
+    if (input.signal?.aborted) throw stoppedBeforeSending()
 
     session.gateway.resetObservedTurnState()
 

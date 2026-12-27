@@ -51,11 +51,13 @@ export interface PendingAttachment {
 }
 
 /** `model`、`permission` 是还差一样没选，选好才能发。`unconfirmed` 是交出去以后没等到回音：可能已经发了、也扣了钱，不给改，只能去核对。 */
-export type SendFailure = 'balance' | 'model' | 'permission' | 'service' | 'network' | 'unconfirmed'
+export type SendFailure = 'balance' | 'model' | 'permission' | 'skill' | 'service' | 'network' | 'unconfirmed'
 
 export interface PendingMessageView {
   text: string
   attachments: ReadonlyArray<PendingAttachment>
+  /** 跟着这一条一起交出去的技能。 */
+  skillNames?: ReadonlyArray<string>
   /** 用示例数据时的一句，例如“示例数据，3 个文件”。 */
   sampleLabel?: string
   failure?: SendFailure

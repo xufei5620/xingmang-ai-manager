@@ -14,6 +14,7 @@ import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
 import { buildSkillProps } from './skill-props'
+import { useFreshSkills } from './use-fresh-skills'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
 
 export interface HostHomeProps {
@@ -62,6 +63,7 @@ function readImage(file: File): Promise<string | undefined> {
 
 export function HostHome({ chat, state, firstRun, platform, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
+  useFreshSkills(chat, null)
   const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 

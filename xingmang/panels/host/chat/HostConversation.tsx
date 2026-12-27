@@ -6,6 +6,7 @@ import { toComposerAttachment, type ChatSession, type ChatSessionState } from '.
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissingProvider, toSelection } from './provider-options'
 import { buildSkillProps } from './skill-props'
+import { useFreshSkills } from './use-fresh-skills'
 
 export interface HostConversationProps {
   readonly chat: ChatSession
@@ -37,6 +38,7 @@ export function HostConversation(props: HostConversationProps) {
   useEffect(() => {
     chat.open(id)
   }, [chat, id])
+  useFreshSkills(chat, id)
 
   const providerId = detail?.providerId ?? state.list.items.find(({ conversationId }) => conversationId === id)?.providerId ?? state.providerId
   const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)

@@ -29,6 +29,12 @@ export interface ChatSendReceipt {
   status: 'pending' | 'accepted' | 'interrupted'
 }
 
+/** The tool keeps this nowhere, or as words the customer never wrote. `turnId` is the tool's own number. */
+export interface ChatSkillTurn {
+  turnId: string
+  skillIds: string[]
+}
+
 export interface IndexedConversation extends ServicePreferences {
   conversationId: string
   nativeSessionId: string | null
@@ -54,6 +60,8 @@ export interface IndexedConversation extends ServicePreferences {
   receipts: ChatSendReceipt[]
   /** Short fingerprints of accepted numbers whose receipts are gone, oldest first and run together. */
   retiredRequests: string
+  /** The messages that went out with skills, oldest first. */
+  skillTurns: ChatSkillTurn[]
 }
 
 export interface NativeChatIndex {

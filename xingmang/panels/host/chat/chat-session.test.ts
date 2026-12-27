@@ -300,6 +300,42 @@ describe('skills that go with one message', () => {
     expect(session.getState()).toMatchObject({ homeSkills: [], skillLists: {} })
   })
 
+  it('looks again for a chosen skill when the page or the window comes back, and only then', async () => {
+    const { session, listForChat, stored } = await openWithSkills()
+    listForChat.mockClear()
+    session.refreshSkills(null)
+    expect(listForChat).not.toHaveBeenCalled()
+    session.toggleSkill(null, report.id)
+    listForChat.mockResolvedValueOnce(uiOk({ skills: [table] }))
+    session.refreshSkills(null)
+    await settle()
+    expect(session.getState().skillLists.codex.items).toEqual([table])
+    session.refreshSkills(null)
+    await settle()
+    expect(session.getState().skillLists.codex.items).toEqual([report, table])
+    stored.set('talk-2', createFakeConversation('talk-2'))
+    session.open('talk-2')
+    await settle()
+    session.toggleSkill('talk-2', table.id)
+    listForChat.mockClear()
+    session.refreshSkills('talk-2')
+    expect(listForChat.mock.calls).toEqual([[{ providerId: 'codex' }]])
+    // 换成用不了技能的那一家，读了也没有用。
+    session.selectProvider('claude')
+    session.refreshSkills(null)
+    expect(listForChat).toHaveBeenCalledTimes(1)
+  })
+
+  it('gives the words and the skills back when the customer stops before anything was sent', async () => {
+    const { session, sendMessage, view } = await openWithSkills()
+    session.toggleSkill(null, report.id)
+    session.setHomeText('整理这一周')
+    sendMessage.mockResolvedValueOnce(uiErr('TURN_NOT_RUNNING', '当前没有正在回答的内容。'))
+    const id = await session.sendFromHome() as string
+    await settle()
+    expect(view(id)).toMatchObject({ text: '整理这一周', skills: [report], outgoing: undefined })
+  })
+
   it('shows the newest list when an older read comes back later', async () => {
     const { session, listForChat } = await openWithSkills()
     let finish: (value: UiResult<{ readonly skills: readonly SkillForChat[] }, SkillsErrorCode>) => void = () => undefined
@@ -754,6 +790,18 @@ describe('the home page while the default tool is being prepared', () => {
     session.setHomeText('再画张图')
     session.returnToHome('做周报', null)
     expect(session.getState().homeText).toBe('做周报\n再画张图')
+  })
+
+  it('keeps the skills with a message that was queued and returned', async () => {
+    const { session } = await open()
+    const [report, table] = ['周报整理', 'table'].map((id) => ({ id, name: id, summary: '' }))
+    session.returnToHome('做周报', null, [report.id])
+    expect(session.getState().homeSkills).toEqual([report])
+    session.clearHome('做周报', session.getState().homeSkills)
+    expect(session.getState()).toMatchObject({ homeText: '', homeSkills: [] })
+    session.returnToHome('做周报', null, [report.id, table.id])
+    session.returnToHome('', null, [report.id])
+    expect(session.getState().homeSkills).toEqual([report, table])
   })
 })
 

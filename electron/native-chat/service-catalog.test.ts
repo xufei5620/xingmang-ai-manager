@@ -157,7 +157,7 @@ describe('native chat catalog', () => {
       ...preferences, conversationId: 'conversation', nativeSessionId: null, providerId: 'codex',
       billingSourceKind: 'xingmang-account', title: '测试', projectLabel: null, projectFolder: folder,
       projectPath: '/private/example', createdAt: now, activeTurnId: null, lastStopReason: null,
-      titleSource: 'default', pinned: false, preview: null, folderIdentity: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [], retiredRequests: '',
+      titleSource: 'default', pinned: false, preview: null, folderIdentity: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [], retiredRequests: '', skillTurns: [],
     })
     const input = { ...codex, conversationId: 'conversation' }
     const verifyProject = vi.spyOn(deps, 'verifyProject')

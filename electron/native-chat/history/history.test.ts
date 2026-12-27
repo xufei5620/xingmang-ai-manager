@@ -629,13 +629,13 @@ function fakeCodex(turns: unknown[], thread: Record<string, unknown> = {}): Fake
 }
 
 describe('codex history', () => {
-  it('shows the skills a message was sent with as skills, not as words of the customer', async () => {
+  it('changes no word of a message that starts with a dollar sign: only our own records know who wrote it', async () => {
     const codex = fakeCodex([codexTurn('u1', [
       codexSaid('$周报整理\n\n整理这一周', { type: 'skill', name: 'PDF 处理', path: path.join(home, 'skills', 'SKILL.md') }),
       codexItem('agentMessage', { text: '好了。' }),
     ])])
     const { data } = await codex.read() as { ok: true; data: NativeChatHistoryPage }
-    expect(data.messages[0]).toMatchObject({ content: '整理这一周', skillIds: ['PDF 处理', '周报整理'] })
+    expect(data.messages[0]).toMatchObject({ content: '$周报整理\n\n整理这一周', skillIds: ['PDF 处理'] })
     expect(JSON.stringify(data)).not.toContain('SKILL.md')
   })
 

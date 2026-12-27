@@ -27,7 +27,7 @@ function homeOf(install: InstallView, pendingSend: object = { phase: 'none', dra
 
 const waiting = {
   pendingSendId: 'p1', phase: 'queued-for-install', canEdit: true, dispatchedConversationId: null, failureCode: null, actionHint: 'none',
-  draft: { providerId: 'codex', text: '做周报', attachmentIds: [], folderId: null },
+  draft: { providerId: 'codex', text: '做周报', attachmentIds: [], skillIds: [], folderId: null },
 }
 
 function drawHome(firstRun: FirstRunHome | null): string {
@@ -75,8 +75,9 @@ describe('the home page during the first run', () => {
     const draw = (home: FirstRunHome) => renderToStaticMarkup(
       <HostPendingMessage home={home} chat={chat} state={state} platform="windows" openFeatures={new Set()} back={{ label: '首页', shortcut: 'Alt ←', onBack: () => undefined }} onRecharge={() => undefined} onOpenConversation={() => undefined} />,
     )
-    const html = draw(homeOf({ status: 'installing', stage: 'download', percent: 36 }, waiting))
+    const html = draw(homeOf({ status: 'installing', stage: 'download', percent: 36 }, { ...waiting, draft: { ...waiting.draft, skillIds: ['PDF 处理'] } }))
     expect(html).toContain('做周报')
+    expect(html).toContain('PDF 处理')
     expect(html).toContain('撤回')
     expect(html).toContain('补充要求')
     expect(draw(homeOf({ status: 'ready' }, { ...waiting, phase: 'dispatched' }))).toBe('')

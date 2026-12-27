@@ -97,6 +97,8 @@ export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): {
       return { title: '请选择模型', detail: '选择后可重新发送。' }
     case 'permission':
       return { title: '请选择权限', detail: '选择后可重新发送。' }
+    case 'skill':
+      return { title: '没有找到所选的技能', detail: '消息没有发送，请撤回后重新选择技能。' }
     case 'service':
       return { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
     case 'unconfirmed':
