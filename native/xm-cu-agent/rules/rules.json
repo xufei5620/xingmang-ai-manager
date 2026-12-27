@@ -2,7 +2,7 @@
   "protocol": {
     "version": 1,
     "line": {"requestBytes":65536,"responseBytes":8388608},
-    "limits": {"windows":200,"nodes":800,"depth":40,"nameLength":200,"titleLength":300,"pathLength":1024,"imageBase64":4194304,"imageEdge":1600},
+    "limits": {"windows":200,"nodes":800,"depth":40,"nameLength":200,"rowLength":1000,"dialogLength":1000,"titleLength":300,"pathLength":1024,"imageBase64":4194304,"imageEdge":1600},
     "roles": ["button","split-button","menu-item","link","check-box","radio-button","combo-box","edit","password","document","list-item","data-item","cell","tab","tree-item","header","spinner","slider","scroll-bar","text","image","container","custom"],
     "failures": ["bad_request","busy","aborted","target_gone","target_changed","target_not_foreground","target_covered","outside_window","snapshot_stale","control_gone","control_changed","control_disabled","needs_confirmation","line_break","blocked_app","blocked_title","blocked_payment","blocked_password","blocked_session","blocked_elevated","blocked_key","file_dialog","customer_input","limit_reached","permission_missing","capture_failed","input_rejected","internal"],
     "operations": ["hello","list_windows","check_window","begin","observe","inspect_tree","capture_region","click","type_text","hotkey","scroll","abort"]

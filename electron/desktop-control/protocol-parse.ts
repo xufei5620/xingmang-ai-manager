@@ -155,6 +155,9 @@ function isSession(value: unknown): value is AgentSession {
 
 function observation(found: Record<string, unknown>): AgentObservation {
   if (!isSession(found.session)) reject('锁屏状态')
+  const row = optionalText(found.row, agentPayloadLimits.rowLength, '那一行的字')
+  const rowMark = optionalText(found.rowMark, 64, '那一行的记号')
+  if (Boolean(row) !== Boolean(rowMark) || rowMark === '') reject('那一行的记号')
   return {
     kind: 'observation',
     window: windowFacts(found.window),
@@ -168,9 +171,10 @@ function observation(found: Record<string, unknown>): AgentObservation {
     webAddress: optionalText(found.webAddress, 4_096, '网址'),
     control: found.control === null ? null : control(found.control),
     around: found.around === null ? null : control(found.around),
-    row: optionalText(found.row, agentPayloadLimits.nameLength, '那一行的字'),
+    row,
+    rowMark,
     focused: found.focused === null ? null : control(found.focused),
-    dialogText: optionalText(found.dialogText, 1_000, '弹窗里的字'),
+    dialogText: optionalText(found.dialogText, agentPayloadLimits.dialogLength, '弹窗里的字'),
   }
 }
 

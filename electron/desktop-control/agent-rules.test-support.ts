@@ -121,10 +121,13 @@ function actions(): readonly RiskyAction[] {
   const presses = agentControlRoles.flatMap((role) => names.map((name) => control({ role, name })))
   const inside = (['text', 'image', 'custom', 'container', 'edit', 'list-item', 'cell'] as const).flatMap((role) => ['提交', '删除', '新增', '取消', '保存', '待审核', ''].map((name) => control({ role, name })))
   const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '否', ''].map((name) => control({ role, name })))
+  // 一段字里又套着别的：外面那段说的是办到哪一步，里面那个不认得，也要问。
+  const written = ['待审核', '已删除', '已付款', '张三', '提交', ''].map((name) => control({ role: 'text', name }))
   return [
     ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, dialogText }))),
     ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, dialogText: null })),
     ...inside.flatMap((shown) => outside.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: dialogText ? 1 : 2, control: shown, around, dialogText })))),
+    ...inside.flatMap((shown) => written.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around, dialogText })))),
     ...(['move', 'edit', 'press', 'submit', 'delete'] as const).flatMap((effect) => [...presses.filter(({ name }) => name === '保存' || name === '付款' || name === ''), null]
       .flatMap((focused) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'key', effect, focused, dialogText })))),
     ...agentControlRoles.flatMap((role) => ['12', '=NOPE(1)'].flatMap((text) => [true, false].map((replace): RiskyAction => ({ type: 'type', control: control({ role, name: '备注', value: '' }), text, replace })))),

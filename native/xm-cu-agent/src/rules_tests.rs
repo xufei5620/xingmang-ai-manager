@@ -32,6 +32,8 @@ fn speaks_the_same_protocol() {
         ("nodes", protocol::MAX_NODES),
         ("depth", protocol::MAX_DEPTH as usize),
         ("nameLength", protocol::NAME_LENGTH),
+        ("rowLength", protocol::ROW_LENGTH),
+        ("dialogLength", protocol::DIALOG_LENGTH),
         ("titleLength", protocol::TITLE_LENGTH),
         ("pathLength", protocol::PATH_LENGTH),
         ("imageBase64", protocol::IMAGE_BASE64),

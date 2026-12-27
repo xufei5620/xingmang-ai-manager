@@ -61,8 +61,12 @@ describe('desktop agent answers', () => {
     const missing: Record<string, unknown> = { ...observation() }
     delete missing.passwordVisible
     expect(answer('observe', missing)).toBeNull()
-    for (const row of [null, '', '张三\n816.00', '长'.repeat(200)]) expect(answer('observe', observation({ row })), String(row)).toMatchObject({ payload: { row } })
-    for (const row of [undefined, 7, ['张三'], '长'.repeat(201)]) expect(answer('observe', { ...observation(), row }), String(row)).toBeNull()
+    for (const row of [null, '', '张三\n816.00', '长'.repeat(1_000)]) expect(answer('observe', observation({ row, rowMark: row ? '0f'.repeat(16) : null })), String(row)).toMatchObject({ payload: { row } })
+    for (const row of [undefined, 7, ['张三'], '长'.repeat(1_001)]) expect(answer('observe', { ...observation(), row, rowMark: 'ab' }), String(row)).toBeNull()
+    // A row either was read as a whole, and then there is a mark of all of it, or there is neither.
+    for (const [row, rowMark] of [['张三', null], ['张三', ''], ['张三', undefined], ['张三', 7], ['张三', 'a'.repeat(65)], ['', 'ab'], [null, 'ab']]) {
+      expect(answer('observe', { ...observation(), row, rowMark }), `${row} ${rowMark}`).toBeNull()
+    }
     expect(answer('observe', { ...observation(), session: 'fine' })).toBeNull()
     expect(answer('observe', { ...observation(), control: { ...control(), role: 'secret-box' } })).toBeNull()
     expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), windowId: '-1' } })).toBeNull()

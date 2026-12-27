@@ -730,8 +730,8 @@ pub fn classify_inside(control: &Control) -> Risk {
 }
 
 /// 付款最重，其次删除、提交。说不准的不算。
-pub fn weigh(control: Option<&Control>, dialog: Option<&str>) -> u8 {
-    match classify_press(control, dialog) {
+fn weigh(risk: Risk) -> u8 {
+    match risk {
         Risk::Payment | Risk::Password => 3,
         Risk::Confirm(Confirmation::Delete) => 2,
         Risk::Confirm(Confirmation::Submit) => 1,
@@ -741,25 +741,37 @@ pub fn weigh(control: Option<&Control>, dialog: Option<&str>) -> u8 {
 
 /// 外面的框框、自己画的块，名字没说办什么事（“Panel1”）的，不拿弹窗的话去判它：里面写着“取消”的那段字才是按钮，
 /// 已经连着弹窗判过了。里面那个读不出名字的，没有别的可看，还是照弹窗判。图也一样：图标的名字客户看不见。
-pub fn weigh_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> u8 {
+///
+/// 外面那段字写着“待审核”，自己被点到时说不上是去审核；里面画着别的（“新增”“×”），点到那个时要照审核算，每次都问。
+fn classify_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> Risk {
     let opaque = &RULES.source.risks.opaque_roles;
     let spoken = control.is_some_and(|control| (control.role == Role::Text || opaque.contains(&control.role)) && !compact(&control.name).is_empty());
     if spoken && opaque.contains(&around.role) && find_risk_word(&around.name).is_none() && read_retreat(&around.name, dialog, None).is_none() {
-        return 0;
+        return Risk::Plain;
     }
-    weigh(Some(around), dialog)
+    let risk = classify_press(Some(around), dialog);
+    // 一段“待审核”外面再包着一段同样的字，还是同一个，照它自己判过的算。
+    let is_same = control.is_some_and(|control| tells_how_it_stands(control) && compact(&control.name) == compact(&around.name));
+    let told = find_risk_word(&around.name).filter(|_| risk == UNRECOGNIZED && !is_same);
+    told.map_or(risk, risk_of)
 }
 
-/// 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就算点了它。
-fn pick_pressed<'a>(control: Option<&'a Control>, around: Option<&'a Control>, dialog: Option<&str>) -> Option<&'a Control> {
-    if around.is_some_and(|around| weigh_around(around, control, dialog) > weigh(control, dialog)) { around } else { control }
+pub fn weigh_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> u8 {
+    weigh(classify_around(around, control, dialog))
+}
+
+/// 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就照它算。
+fn classify_both(control: Option<&Control>, around: Option<&Control>, dialog: Option<&str>) -> Risk {
+    let own = classify_press(control, dialog);
+    let outer = around.map_or(Risk::Plain, |around| classify_around(around, control, dialog));
+    if weigh(outer) > weigh(own) { outer } else { own }
 }
 
 pub fn classify(act: &Act) -> Risk {
     let roles = &RULES.source.risks;
     match act {
         Act::Click { control, around, count, dialog } => {
-            let risk = classify_press(pick_pressed(*control, *around, *dialog), *dialog);
+            let risk = classify_both(*control, *around, *dialog);
             let selects_only = control.is_some_and(|control| roles.double_click_roles.contains(&control.role));
             if risk == Risk::Plain && *count == 2 && !selects_only { UNRECOGNIZED } else { risk }
         }

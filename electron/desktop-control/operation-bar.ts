@@ -97,6 +97,9 @@ export function parseOperationBarAction(value: unknown): OperationBarAction | nu
   return count === 2 && (type === 'pause' || type === 'resume' || type === 'stop') ? { type, operationId } : null
 }
 
+/** 问句和下面那一行小字各放得下几个最宽的字，字号不一样。真量过，见 operation-bar.browser.test.ts。 */
+export const operationBarLine = { title: 25, detail: 29 } as const
+
 export const operationBarSize = { width: 620, height: 60, fullTextHeight: 200, top: 14 } as const
 
 /** 摆在那块屏幕上边的正中间。屏幕比它窄就跟着窄。 */

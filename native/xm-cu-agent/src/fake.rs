@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::Deserialize;
 
-use crate::desktop::{Desktop, Element, Event, Hands, Inserted, Picture};
+use crate::desktop::{Desktop, Element, Event, Hands, Inserted, Picture, Unanswered};
 use crate::keys::Key;
 use crate::protocol::{Owner, Rect, Role, Session, Window};
 use crate::server::Watcher;
@@ -325,10 +325,12 @@ impl Desktop for FakeDesktop {
         Some(world.controls.iter().filter(|control| control.parent == Some(*node)).map(|control| world.element(control)).collect())
     }
 
-    fn parent(&mut self, node: &u32) -> Option<Element<u32>> {
+    /// 装着它的那个编号不存在的，就当对方没有回话。
+    fn parent(&mut self, node: &u32) -> Result<Option<Element<u32>>, Unanswered> {
         let world = self.0.enter("parent");
-        let parent = world.controls.iter().find(|control| control.id == *node)?.parent?;
-        world.controls.iter().find(|control| control.id == parent).map(|control| world.element(control))
+        let control = world.controls.iter().find(|control| control.id == *node).ok_or(Unanswered)?;
+        let Some(parent) = control.parent else { return Ok(None) };
+        world.controls.iter().find(|control| control.id == parent).map(|control| Some(world.element(control))).ok_or(Unanswered)
     }
 
     fn wheel_follows_pointer(&mut self) -> bool {

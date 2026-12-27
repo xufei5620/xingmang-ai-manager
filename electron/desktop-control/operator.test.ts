@@ -157,38 +157,80 @@ describe('what is asked before a step', () => {
     // A whole line of data is only picked, whatever is in it.
     for (const ref of ['e22', 'e23', 'e24']) latest = await tools.call('click', at(latest, ref))
     expect(session.world.actions).toHaveLength(4)
+    // On its own there is no telling one from the next, so it is asked about each time. In a row that can be told, once.
     for (const [ref, name] of [['e25', '待审核'], ['e26', '待发货']] as const) {
-      const clicking = tools.call('click', at(latest, ref))
-      expect(await settle(clicking), name).toMatchObject({ status: 'confirming', question: `替您点“${name}”吗？`, accept: '点', refuse: '不点' })
-      await session.agree()
-      latest = await clicking
+      for (const [row, where] of [[null, ''], [null, ''], [`张三\n${name}`, '“张三”这一行的']] as const) {
+        session.world.seen = { row }
+        const clicking = tools.call('click', at(latest, ref))
+        expect(await settle(clicking), name).toMatchObject({ status: 'confirming', question: `替您点${where}“${name}”吗？`, accept: '点', refuse: '不点' })
+        await session.agree()
+        latest = await clicking
+      }
       latest = await tools.call('click', at(latest, ref))
     }
-    expect(session.world.actions).toHaveLength(8)
+    expect(session.world.actions).toHaveLength(12)
+  })
+
+  it('asks about every card that says the same, wherever there is no telling which one it is', async () => {
+    const names = ['已收货', '已同意', '已删除']
+    const cards = names.flatMap((name, index) => [1, 2].map((card) => control({ ref: `e${index * 2 + card}`, role: 'text', name })))
+    const session = createSession({ controls: cards })
+    const { tools, reply } = await session.begin()
+    let latest = reply
+    let done = 0
+    const asks = async (ref: string, seen: Record<string, unknown>, asked = true) => {
+      session.world.seen = seen
+      const clicking = tools.call('click', at(latest, ref))
+      const shown = await Promise.race([clicking.then(() => 'clicked'), session.shows('confirming').then(() => 'asked')])
+      expect(shown, `${ref} ${JSON.stringify(seen)}`).toBe(asked ? 'asked' : 'clicked')
+      if (asked) await session.agree()
+      latest = await clicking
+      expect(session.world.actions).toHaveLength(done += 1)
+    }
+    const around = control({ ref: 'a1', name: '一键处理' })
+    for (const index of names.keys()) {
+      const [first, second] = [`e${index * 2 + 1}`, `e${index * 2 + 2}`]
+      for (const ref of [first, second, first]) await asks(ref, {})
+      for (const ref of [first, second, first]) await asks(ref, { around })
+    }
+    // Another page in the same window.
+    session.world.controls = cards.map((card) => ({ ...card }))
+    latest = await tools.call('look', {})
+    await asks('e1', {})
+    // A row that says nothing but these words is as good as no row.
+    for (const ref of ['e1', 'e2']) await asks(ref, { row: '已收货' })
+    // In a row that can be told: once, and again for another row or with another button around it.
+    await asks('e1', { row: '张三\n已收货' })
+    await asks('e1', { row: '张三\n已收货' }, false)
+    await asks('e2', { row: '李四\n已收货' })
+    await asks('e1', { row: '张三\n已收货', around })
+    await asks('e1', { row: '张三\n已收货', around: { ...around, name: '全部处理' } })
+    await asks('e1', { row: '张三\n已收货', around: { ...around, name: '全部处理' } }, false)
   })
 
   it('says which row it is, and takes a nod for that row only', async () => {
     const session = createSession({ controls: [control({ ref: 'e1', name: '删除' }), control({ ref: 'e2', name: '归档' }), control({ ref: 'e3', role: 'text', name: '删除' }), control({ ref: 'e4', role: 'text', name: '张三' }), control({ ref: 'e5', role: 'image', name: '' })] })
     const { tools, reply } = await session.begin()
     let latest = reply
-    const asks = async (row: string | null, ref: string, question: string, detail = '窗口“出库单 - 进销存”', more: Record<string, unknown> = {}) => {
+    const asks = async (row: string | null, ref: string, question: string, detail = '窗口“出库单 - 进销存”', more: Record<string, unknown> = {}, fullText: string | null = null) => {
       session.world.seen = { row }
       const acting = tools.call('click', at(latest, ref, more))
-      expect(await session.shows('confirming')).toMatchObject({ question, detail })
+      expect(await session.shows('confirming')).toMatchObject({ question, detail, fullText })
       await session.agree()
       latest = await acting
       expect(latest, question).not.toHaveProperty('failed')
     }
     await asks('张三\n816.00', 'e1', '替您点“张三 816.00”这一行的“删除”吗？')
     await asks('张三\n816.00\n删除', 'e3', '替您点“张三 816.00”这一行的“删除”吗？')
-    await asks('张\u200b三\n 816.00\t元\n', 'e1', '替您点“张三 816.00 元”这一行的“删除”吗？')
-    // What does not fit goes below, so that the name of the button is never cut off.
-    await asks('20261227-0001\n张三\n816.00\n删除', 'e1', '替您点这一行的“删除”吗？', '这一行写着“20261227-0001 张三 816.00” · 窗口“出库单 - 进销存”')
-    await asks(`张三\n${'很长的备注'.repeat(20)}`, 'e1', '替您点这一行的“删除”吗？', `这一行写着“张三 ${'很长的备注'.repeat(7)}很…” · 窗口“出库单 - 进销存”`)
+    await asks('张\u200b三\n 81.00\t元\n', 'e1', '替您点“张三 81.00 元”这一行的“删除”吗？')
+    // What does not fit goes below, so that the name of the button is never cut off, and all of it can be read there.
+    await asks('张三\n816.00 元\n12-27\n删除', 'e1', '替您点这一行的“删除”吗？', '这一行写着“张三 816.00 元 12-27” · 窗口“出库单 - 进销存”')
+    await asks(`张三\n${'很长的备注'.repeat(20)}`, 'e1', '替您点这一行的“删除”吗？', `这一行写着“张三 ${'很长的备注'.repeat(3)}很长的…” · 窗口“出库单 - 进销存”`, {}, `这一行写着：张三 ${'很长的备注'.repeat(20)}\n窗口：出库单 - 进销存`)
     await asks('816.00\n张三', 'e4', '替您双击“816.00”这一行的“张三”吗？', undefined, { double: true })
     await asks('张三\n816.00', 'e5', '认不出这一行里要点的是什么，替您点吗？', '这一行写着“张三 816.00” · 窗口“出库单 - 进销存”')
-    // Nothing but its own words, not in a row, or a row that cannot be read: as before.
-    for (const row of ['删除', null, '', ' ']) await asks(row, 'e1', '替您点“删除”吗？')
+    // Not in a row; nothing but its own words, or a row that cannot be read: it says so.
+    await asks(null, 'e1', '替您点“删除”吗？')
+    for (const row of ['删除', '', ' ']) await asks(row, 'e1', '读不出是哪一行，替您点“删除”吗？')
 
     // One nod to a button nobody knows counts for its row, and for nothing when the row cannot be read.
     await asks('张三', 'e2', '替您点“张三”这一行的“归档”吗？')
@@ -197,7 +239,25 @@ describe('what is asked before a step', () => {
     latest = await tools.call('click', at(latest, 'e2'))
     expect(session.world.actions).toHaveLength(before + 1)
     await asks('李四', 'e2', '替您点“李四”这一行的“归档”吗？')
-    for (let round = 0; round < 2; round += 1) await asks('', 'e2', '替您点“归档”吗？')
+    for (let round = 0; round < 2; round += 1) await asks('', 'e2', '读不出是哪一行，替您点“归档”吗？')
+    // Two rows that say the same as far as it is sent over, and are not the same.
+    const long = `张三\n${'长'.repeat(197)}`
+    for (const mark of ['one', 'other']) {
+      session.world.seen = { row: long, rowMark: mark }
+      const archiving = tools.call('click', at(latest, 'e2'))
+      expect(await Promise.race([archiving.then(() => 'clicked'), session.shows('confirming').then(() => 'asked')]), mark).toBe('asked')
+      await session.agree()
+      latest = await archiving
+    }
+    session.world.seen = { row: long, rowMark: 'one' }
+    const swapped = tools.call('click', at(latest, 'e1'))
+    await session.shows('confirming')
+    session.world.seen = { row: long, rowMark: 'other' }
+    const before2 = session.world.actions.length
+    await session.agree()
+    expect(await swapped).toMatchObject({ failed: true, text: expect.stringContaining('不一样') })
+    expect(session.world.actions).toHaveLength(before2)
+    latest = await tools.call('look', {})
 
     // Another row at that spot after the nod.
     session.world.seen = { row: '张三' }
@@ -238,7 +298,7 @@ describe('what is asked before a step', () => {
     const session = createSession({ controls: [control({ ref: 'e1', role: 'edit', name: '备注', value: '' })], seen: { focused: null, dialogText: '确定要删除这 3 条记录吗？' } })
     const { tools } = await session.begin()
     const entering = tools.call('key', { key: 'enter' })
-    expect(await session.shows('confirming')).toMatchObject({ question: '弹窗写着“确定要删除这 3 条记录吗？”，替您按回车吗？' })
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您按回车吗？', detail: '弹窗写着“确定要删除这 3 条记录吗？” · 窗口“出库单 - 进销存”' })
     session.world.seen = { focused: null }
     await session.agree()
     // The window asked something else by the time the customer nodded.

@@ -13,6 +13,8 @@ pub const NAME_LENGTH: usize = 200;
 pub const TITLE_LENGTH: usize = 300;
 pub const PATH_LENGTH: usize = 1_024;
 pub const DIALOG_LENGTH: usize = 1_000;
+/// 一行里每一格写着的字，连在一起。客户点头之前要看得全。
+pub const ROW_LENGTH: usize = 1_000;
 pub const IMAGE_BASE64: usize = 4 * 1024 * 1024;
 pub const IMAGE_EDGE: u32 = 1_600;
 pub const TYPED_LENGTH: usize = 2_000;
@@ -336,6 +338,7 @@ pub struct Observation {
     pub control: Option<Control>,
     pub around: Option<Control>,
     pub row: Option<String>,
+    pub row_mark: Option<String>,
     pub focused: Option<Control>,
     pub dialog_text: Option<String>,
 }

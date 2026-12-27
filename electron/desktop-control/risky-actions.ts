@@ -1,8 +1,9 @@
 import { findRiskWord, isHarmlessCommand, isStatusText, readRetreat, type RiskWord } from './command-words'
 import { mayReachOutside } from './formulas'
 import type { DesktopKeyEffect } from './keys'
-import type { AgentConfirmation, AgentControl, AgentObservation } from './protocol'
-import { compactScreenText, displayFullText, displayScreenText } from './screen-text'
+import { operationBarLine } from './operation-bar'
+import { agentPayloadLimits, type AgentConfirmation, type AgentControl, type AgentObservation } from './protocol'
+import { compactScreenText, displayFullText, displayScreenText, measureScreenText } from './screen-text'
 
 /**
  * 点之前先认一认这是什么按钮。判断只看从窗口里读到的名字，不看 AI 说它要点什么。
@@ -100,16 +101,29 @@ function weigh(risk: ActionRisk): number {
  * 弹窗问着删除，里面的字不管叫什么都当成同意。外面的框框（“Panel1”）不能这么算：它的名字没说办什么事，
  * 里面写着“取消”的那段字才是按钮，已经连着弹窗判过了。里面那个读不出名字的，没有别的可看，还是照弹窗判。
  * 图也一样：图标的名字客户看不见，叫“保存”“关闭”的都可能画在“就这么办”上面。
+ *
+ * 外面那段字写着“待审核”，自己被点到时说不上是去审核；里面画着别的（“新增”“×”），点到那个时要照审核算，每次都问。
  */
-function weighAround(around: AgentControl, control: AgentControl | null, dialogText: string | null): number {
+function classifyAround(around: AgentControl, control: AgentControl | null, dialogText: string | null): ActionRisk {
   const spoken = control !== null && (opaqueRoles.has(control.role) || control.role === 'text') && compactScreenText(control.name) !== ''
-  if (spoken && opaqueRoles.has(around.role) && findRiskWord(around.name) === null && readRetreat(around.name, dialogText, null) === null) return 0
-  return weigh(classifyPress(around, dialogText))
+  if (spoken && opaqueRoles.has(around.role) && findRiskWord(around.name) === null && readRetreat(around.name, dialogText, null) === null) return plain
+  const risk = classifyPress(around, dialogText)
+  const word = findRiskWord(around.name)
+  // 一段“待审核”外面再包着一段同样的字，还是同一个，照它自己判过的算。
+  const isSame = control !== null && tellsHowItStands(control) && compactScreenText(around.name) === compactScreenText(control.name)
+  return risk.level === 'confirm' && risk.kind === 'unrecognized' && word && !isSame ? riskOf(word) : risk
+}
+
+/** 外面那个更重就照外面那个算。 */
+function classifyBoth({ control, around, dialogText }: Pick<Extract<RiskyAction, { readonly type: 'click' }>, 'control' | 'around' | 'dialogText'>): { readonly risk: ActionRisk, readonly pressed: AgentControl | null } {
+  const own = classifyPress(control, dialogText)
+  const outer = around ? classifyAround(around, control, dialogText) : plain
+  return weigh(outer) > weigh(own) ? { risk: outer, pressed: around } : { risk: own, pressed: control }
 }
 
 /** 点在按钮上的字、图上，办的是外面那个按钮的事：外面那个更重，就算点了它。判断照它来，问客户时说的也是它的名字。 */
-export function pickPressed({ control, around, dialogText }: Pick<Extract<RiskyAction, { readonly type: 'click' }>, 'control' | 'around' | 'dialogText'>): AgentControl | null {
-  return around && weighAround(around, control, dialogText) > weigh(classifyPress(control, dialogText)) ? around : control
+export function pickPressed(action: Parameters<typeof classifyBoth>[0]): AgentControl | null {
+  return classifyBoth(action).pressed
 }
 
 /** 一格里写着“已付款”“待付款”。点它付不了钱，不该停下来请客户付款：退回去让 AI 点别的格，非点它不可就请客户自己点。 */
@@ -124,7 +138,7 @@ export function isOpaque(control: AgentControl | null): boolean {
 
 export function classifyActionRisk(action: RiskyAction): ActionRisk {
   if (action.type === 'click') {
-    const risk = classifyPress(pickPressed(action), action.dialogText)
+    const { risk } = classifyBoth(action)
     return risk.level === 'plain' && action.count === 2 && !(action.control && doubleClickRoles.has(action.control.role)) ? unrecognized : risk
   }
   if (action.type === 'type') {
@@ -149,14 +163,19 @@ export function classifyActionRisk(action: RiskyAction): ActionRisk {
 }
 
 /**
- * 认不出名字的按钮，客户点过一次头，同一次操作里再点它就不再问：同一个窗口、同一个弹窗、同一行、同一个名字和种类、同样的点法。
+ * 认不出名字的按钮，客户点过一次头，同一次操作里再点它就不再问：同一个窗口、同一个弹窗、同一行、同一个名字和种类、外面同一个按钮、同样的点法。
  * 付款、删除、提交每次都问，按键、画出来的一整块、读不出那一行写着什么的也每次都问，都给 null。
+ *
+ * 名字或者外面那个按钮带着删除、提交这些词的（“已收货”“待审核”），还要说得出是哪一行才行：订单是一张张卡片的，
+ * 每张上都有一段一样的字，点头是给第一张的，不能连第二张也算上。那一行除了这几个字什么都没写，也说不出是哪一行。
  */
-export function buildRepeatKey(action: Extract<RiskyAction, { readonly type: 'click' }>, risk: ActionRisk, seen: Pick<AgentObservation, 'window' | 'popup' | 'row'>): string | null {
-  const { control, count, dialogText } = action
+export function buildRepeatKey(action: Extract<RiskyAction, { readonly type: 'click' }>, risk: ActionRisk, seen: Pick<AgentObservation, 'window' | 'popup' | 'row' | 'rowMark'>): string | null {
+  const { control, around, count, dialogText } = action
   if (risk.level !== 'confirm' || risk.kind !== 'unrecognized' || !control || opaqueRoles.has(control.role) || !compactScreenText(control.name)) return null
-  if (seen.row !== null && !compactScreenText(seen.row)) return null
-  return JSON.stringify([seen.window.windowId, seen.popup?.windowId ?? null, seen.row, control.role, control.name, count, dialogText])
+  const names = [control.name, around?.name]
+  if (isRowUnknown(seen.row, names) || (seen.row !== null && seen.rowMark === null)) return null
+  if (seen.row === null && names.some((name) => name && findRiskWord(name))) return null
+  return JSON.stringify([seen.window.windowId, seen.popup?.windowId ?? null, seen.rowMark, control.role, control.name, around && [around.role, around.name], count, dialogText])
 }
 
 /** 填进去的一段字，记着给客户看。同一个框接着填的已经合在一起。 */
@@ -173,9 +192,9 @@ export type ConfirmedGesture =
 
 export interface ConfirmationText {
   readonly question: string
-  /** 在哪个窗口、一共填了多少字、弹窗里写着什么。 */
+  /** 弹窗里、那一行里写着什么，在哪个窗口，一共填了多少字。一行，长的后面看不到。 */
   readonly detail: string
-  /** 一行写不下时，填的字的全文，客户能往下翻着看完。 */
+  /** 上面两行放不下时的全文：弹窗、那一行、按钮的名字、填的字。客户能往下翻着看完。 */
   readonly fullText: string | null
   readonly accept: string
   readonly refuse: string
@@ -187,22 +206,33 @@ const clickAnswers: Readonly<Record<AgentConfirmation, readonly [accept: string,
   unrecognized: ['点', '不点'],
 }
 
-/** 操作条上那句话放得下多少个汉字。字母、数字、引号算半个多一点。再长就看不到后面的按钮名字了。 */
-const questionWidth = 24
+const separator = ' · '
 
-function measure(value: string): number {
-  return [...value].reduce((sum, character) => sum + (character < '\u2e80' ? 0.55 : 1), 0)
+function fits(text: string, room: number): boolean {
+  return measureScreenText(text) <= room
 }
 
 /** 要点的那一行写着什么。要点的这个自己的名字不重复说。 */
 function describeRow(row: string | null, names: ReadonlyArray<string | undefined>): string {
   const own = new Set(names.map((name) => compactScreenText(name ?? '')))
-  return displayScreenText((row ?? '').split('\n').filter((cell) => !own.has(compactScreenText(cell))).join(' '), 40)
+  return displayScreenText((row ?? '').split('\n').filter((cell) => !own.has(compactScreenText(cell))).join(' '), Infinity)
+}
+
+/** 在一行里，可是说不出是哪一行：没读全，或者除了“删除”这几个字自己，什么都没写。 */
+function isRowUnknown(row: string | null, names: ReadonlyArray<string | undefined>): boolean {
+  return row !== null && (!compactScreenText(row) || (names.some((name) => name && findRiskWord(name)) && !describeRow(row, names)))
+}
+
+/** 助手最多读这么多，正好这么长的后面多半还有。 */
+function describeWhole(text: string, source: string | null, limit: number): string {
+  return source !== null && source.length >= limit - 1 ? `${text}……后面还有，太长没有读` : text
 }
 
 /**
  * 问客户的那句话。按钮名字、窗口标题、弹窗里的字是从窗口里读的，填的字是主进程自己记的；
  * AI 的说法只能放在后面，还要写明是谁说的，不然它能把“删除全部”说成“保存”。
+ *
+ * 操作条上只有两行，长的后面客户看不到。弹窗问的、那一行写着的、填的字，不是一定放得下的，全文都放到下面能往下翻的那一块。
  */
 export function describeConfirmation(input: {
   readonly kind: AgentConfirmation
@@ -220,52 +250,69 @@ export function describeConfirmation(input: {
   readonly note: string | null
 }): ConfirmationText {
   const { kind, gesture, control, inside } = input
+  const names = [control?.name, inside?.name]
   // 画出来的一整块，因为它写着什么才问的，就说出来；写着别的，说出来反而让人以为点的就是那个。
-  const name = control && (kind !== 'unrecognized' || !opaqueRoles.has(control.role)) ? displayScreenText(control.name, 20) : ''
+  const name = control && (kind !== 'unrecognized' || !opaqueRoles.has(control.role)) ? displayScreenText(control.name, Infinity) : ''
   // “提交申请”可能是一整页，里面点的是“新增”，两个都要说，不然客户不知道点的是哪里。
-  const part = inside && inside.name !== control?.name ? displayScreenText(inside.name, 20) : ''
-  const dialog = input.dialogText ? displayScreenText(input.dialogText, 24) : ''
-  const row = describeRow(input.row, [control?.name, inside?.name])
-  const details = [`窗口“${displayScreenText(input.windowTitle, 24) || '没有标题'}”`]
+  const part = inside && inside.name !== control?.name ? displayScreenText(inside.name, Infinity) : ''
+  const dialog = displayScreenText(input.dialogText ?? '', Infinity)
+  const row = describeRow(input.row, names)
+  const rowUnknown = isRowUnknown(input.row, names)
 
-  /** `where` 是“‘张三 816.00’这一行”。每一行都有一个“删除”，不说是哪一行，客户点的头就不知道是给谁的。 */
-  function ask(where: string): string {
+  /** `where` 是“‘张三 816.00’这一行”。每一行都有一个“删除”，不说是哪一行，客户点的头就不知道是给谁的。`longest` 是名字最多几个字，0 是名字放到下面去说。 */
+  function ask(where: string, longest: number): string {
+    const [shown, shownPart] = [name, part].map((text) => displayScreenText(text, longest))
+    // 回车会办成什么，看弹窗写着什么，那句话就在下面一行。
+    if (gesture.type === 'key') return shown && longest ? `替您在“${shown}”上按${gesture.label}吗？` : `替您按${gesture.label}吗？`
     if (gesture.type === 'type') {
       if (kind === 'submit') return `${where ? `要在${where}填` : '要填'}的是公式，可能会连到外面，替您填吗？`
       return `认不出${where ? `${where}里的` : '这'}是不是能填字的地方，替您填吗？`
     }
     if (!name) return kind === 'delete' ? `替您删除${where}吗？` : kind === 'submit' ? `替您提交${where}吗？` : `认不出${where && `${where}里`}要点的是什么，替您点吗？`
-    return `替您${gesture.type === 'click' && gesture.count === 2 ? '双击' : '点'}${where && `${where}的`}“${name}”${part && `里的“${part}”`}吗？`
+    const press = gesture.count === 2 ? '双击' : '点'
+    return longest ? `替您${press}${where && `${where}的`}“${shown}”${shownPart && `里的“${shownPart}”`}吗？` : `替您${press}${where && `${where}里`}下面写着的这个吗？`
   }
 
-  let question: string
-  let rowApart = false
-  if (gesture.type === 'key') {
-    // 回车会办成什么，客户只看“回车”两个字不知道。
-    question = dialog ? `弹窗写着“${dialog}”，替您按${gesture.label}吗？` : name ? `替您在“${name}”上按${gesture.label}吗？` : `替您按${gesture.label}吗？`
-  } else {
-    if (dialog) details.push(`弹窗写着“${dialog}”`)
-    question = ask(row && `“${row}”这一行`)
-    rowApart = row !== '' && measure(question) > questionWidth
-    if (rowApart) {
-      question = ask('这一行')
-      details.unshift(`这一行写着“${row}”`)
+  /** 说得出是哪一行的，能写进问句就写进问句。写不下的说“这一行”，写着什么另说。 */
+  let question = `${rowUnknown ? '读不出是哪一行，' : ''}${ask(row && `“${row}”这一行`, Infinity)}`
+  const isAskedWhole = fits(question, operationBarLine.title)
+  let isNameCut = false
+  if (!isAskedWhole) {
+    question = ask(row && '这一行', Infinity)
+    // 名字放不下就少写几个字，全名写到下面去。再短就看不出是什么了，不如不写。
+    for (let longest: number = operationBarLine.title; longest > 2 && !fits(question, operationBarLine.title); longest -= 1) {
+      question = ask(row && '这一行', longest > 3 ? longest : 0)
+      isNameCut = true
     }
   }
 
+  const facts: Array<readonly [lead: string, text: string]> = []
+  if (rowUnknown && !isAskedWhole) facts.push(['读不出是哪一行', ''])
+  if (dialog) facts.push(['弹窗写着', describeWhole(dialog, input.dialogText, agentPayloadLimits.dialogLength)])
+  if (row && !isAskedWhole) facts.push(['这一行写着', describeWhole(row, input.row, agentPayloadLimits.rowLength)])
+  function sayFacts(longest: number): string[] {
+    return facts.map(([lead, text]) => text ? `${lead}“${displayScreenText(text, longest)}”` : lead)
+  }
+
   const total = input.typed.reduce((sum, { text }) => sum + [...text].length, 0)
-  const [only] = input.typed
-  // 那一行写着什么已经占掉大半行，填的字就放到下面去，别挤得看不见。
-  const short = input.typed.length === 1 && total <= 30 && !only.text.includes('\n') && !rowApart
-  if (short) details.push(`填的字：${displayScreenText(only.text, 40)}`)
-  else if (total > 0) details.push(`填了 ${input.typed.length} 处，一共 ${total} 字`)
-  else if (input.note) details.push(`${input.providerName} 的说明：${displayScreenText(input.note, 40)}`)
+  const typed = total === 0 ? [] : input.typed.map(({ text }) => `填的字：${displayFullText(text)}`)
+  const all = [...sayFacts(Infinity), ...typed].join(separator)
+  const isAllSaid = !isNameCut && typed.length <= 1 && fits(all, operationBarLine.detail)
+  const windowTitle = displayScreenText(input.windowTitle, Infinity) || '没有标题'
+  const note = input.note && total === 0 ? [`${input.providerName} 的说明：${displayScreenText(input.note, 40)}`] : []
+  const inWindow = `窗口“${displayScreenText(windowTitle, 24)}”`
+
+  const below = facts.filter(([, text]) => text).map(([lead, text]) => `${lead}：${text}`)
+  if (isNameCut) below.push(`${gesture.type === 'key' ? '光标停在' : '要点的是'}：${name}${part && `，里面的${part}`}`)
+  if (below.length > 0) below.push(`窗口：${windowTitle}`)
+  // 填的字里可以有换行，排在最后：前面的几行一定是从窗口里读的，填的字冒充不了弹窗。
+  if (total > 0) below.push(...input.typed.map(({ field, text }) => `${displayScreenText(field, 20) || '没有名字的框'}：${displayFullText(text)}`))
 
   const [accept, refuse] = gesture.type === 'click' ? clickAnswers[kind] : gesture.type === 'type' ? ['填', '不填'] : ['按', '不按']
   return {
     question, accept, refuse,
-    detail: details.join(' · '),
-    fullText: total === 0 || short ? null : input.typed.map(({ field, text }) => `${displayScreenText(field, 20) || '没有名字的框'}：${displayFullText(text)}`).join('\n'),
+    detail: (isAllSaid ? [...all ? [all] : [], inWindow, ...note] : [...sayFacts(22), inWindow, ...total > 0 ? [`填了 ${input.typed.length} 处，一共 ${total} 字`] : note]).join(separator),
+    fullText: isAllSaid ? null : below.join('\n'),
   }
 }
 

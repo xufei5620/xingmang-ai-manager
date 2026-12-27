@@ -17,6 +17,10 @@ pub struct Element<Node> {
     pub bounds: Option<Rect>,
 }
 
+/// 问了，对方没有回话，或者回的读不出来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unanswered;
+
 /// 一次写进好几行字，成没成。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Inserted {
@@ -67,8 +71,8 @@ pub trait Desktop {
 
     fn root(&mut self, id: &str) -> Option<Element<Self::Node>>;
     fn children(&mut self, node: &Self::Node) -> Option<Vec<Element<Self::Node>>>;
-    /// 装着它的那一个。到头了、读不出来都给 `None`。
-    fn parent(&mut self, node: &Self::Node) -> Option<Element<Self::Node>>;
+    /// 装着它的那一个。到头了给 `Ok(None)`，对方没有回话、读不出来是 `Err`：外面有没有东西就不知道了。
+    fn parent(&mut self, node: &Self::Node) -> Result<Option<Element<Self::Node>>, Unanswered>;
     /// 重新读一遍。没了给 `None`。
     fn refresh(&mut self, node: &Self::Node) -> Option<Element<Self::Node>>;
     fn element_at(&mut self, x: i32, y: i32) -> Option<Element<Self::Node>>;

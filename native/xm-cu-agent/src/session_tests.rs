@@ -912,6 +912,16 @@ fn tells_of_the_button_around_what_is_pointed_at() {
     // A real button rather than what it is made of.
     assert_eq!(shown(nested(&[("button", "导出", BUTTON), ("container", "", BUTTON), ("image", "", ON_IT)]), "unrecognized"), button("导出"));
     assert_eq!(shown(nested(&[("button", "导出", PAGE), ("custom", "删除", BUTTON), ("image", "", ON_IT)]), "delete"), Some((Role::Custom, "删除".to_string())));
+    // In a dialog, what it asks counts as well: whatever is not a way back says yes to it.
+    let mut desk = asking("确定要删除这 3 条记录吗？");
+    for (id, parent, role, name, [x, y, width, height]) in
+        [(95, 90, "custom", "提交", [410, 396, 110, 40]), (96, 95, "custom", "就这么办", [420, 400, 90, 32]), (97, 96, "image", "", [446, 406, 40, 20])]
+    {
+        desk.controls.push(extra(json!({ "id": id, "parent": parent, "window": "1009", "role": role, "name": name, "bounds": { "x": x, "y": y, "width": width, "height": height } })));
+    }
+    let mut bench = Bench::begun(desk);
+    let at = json!({ "snapshotId": take_picture(&mut bench), "x": (466 - 100) / 2, "y": (416 - 80) / 2 });
+    assert_eq!(bench.observe(at).around.map(|around| around.name).as_deref(), Some("就这么办"));
 }
 
 #[test]
@@ -1116,11 +1126,38 @@ fn looks_once_more_at_what_it_presses_when_it_has_asked_everything_else() {
     };
     let fill = |bench: &mut Bench, at: Value| bench.run("type_text", true, json!({ "at": at, "text": "12", "replace": true, "expect": { "role": "cell", "name": "单价" }, "confirmed": null }));
     let (deleting, picking) = (click("text", "删除", json!({ "role": "custom", "name": "" }), json!("delete")), click("list-item", ROW, json!(null), json!(null)));
-    let orders = orders("list-item", "text", &["张三", "816.00"]);
+    let order = orders("list-item", "text", &["张三", "816.00"]);
     let delete = |bench: &mut Bench, at: Value| delete_order(bench, &at);
     // What changes, and how many of the last questions come too late to notice: nothing for what it is and what it is called.
     type Case<'a> = (&'a World, bool, Action<'a>, (i32, i32), &'a str, fn(&mut World), usize);
-    let cases: [Case; 11] = [
+    // Words on a button nobody knows, and on a drawn one with more drawn around it.
+    let on_button = nested(&[("custom", "", PAGE), ("button", "一键处理", BUTTON), ("text", "刷新", ON_IT)]);
+    let on_drawn = nested(&[("custom", "", PAGE), ("custom", "", PAGE), ("custom", "提交申请", BUTTON), ("text", "刷新", ON_IT)]);
+    let mut in_row = orders("list-item", "text", &["张三", "816.00"]);
+    in_row.controls.push(extra(json!({ "id": 72, "parent": 71, "role": "text", "name": "刷新", "bounds": { "x": 725, "y": 704, "width": 30, "height": 16 } })));
+    in_row.control(71).name = "一键处理".into();
+    let on_unknown = click("text", "刷新", json!({ "role": "button", "name": "一键处理" }), json!(null));
+    let applying = click("text", "刷新", json!({ "role": "custom", "name": "提交申请" }), json!("submit"));
+    // Another one that was not there at all, until it has looked at what is around for the last time.
+    let alone = nested(&[("custom", "", PAGE), ("image", "", ON_IT)]);
+    let picture = click("image", "", json!({ "role": "custom", "name": "" }), json!("unrecognized"));
+    let on_nothing = nested(&[("container", "", PAGE), ("image", "", ON_IT)]);
+    let on_blank = click("image", "", json!(null), json!("unrecognized"));
+    let wrapped: fn(&mut World) = |world| {
+        world.controls.push(extra(json!({ "id": 50, "parent": 40, "role": "button", "name": "付款" })));
+        world.control(41).parent = Some(50);
+    };
+    let cases: [Case; 20] = [
+        (&alone, true, &picture, (350, 760), "", wrapped, 4),
+        (&on_nothing, true, &on_blank, (350, 760), "", wrapped, 4),
+        // The button around it, up to the very last question.
+        (&on_button, true, &on_unknown, (350, 760), "刷新", |world| world.control(41).name = "付款".into(), 1),
+        (&on_button, false, &on_unknown, (350, 760), "刷新", |world| world.control(41).name = "付款".into(), 1),
+        (&on_button, false, &on_unknown, (350, 760), "刷新", |world| world.control(41).role = Role::Link, 1),
+        (&on_drawn, true, &applying, (350, 760), "刷新", |world| world.control(42).name = "付款".into(), 1),
+        (&on_drawn, false, &applying, (350, 760), "刷新", |world| world.control(42).name = "付款".into(), 1),
+        (&in_row, true, &on_unknown, DELETE_ORDER, "刷新", |world| world.control(71).name = "付款".into(), 1),
+        (&in_row, false, &on_unknown, DELETE_ORDER, "刷新", |world| world.control(71).name = "付款".into(), 1),
         (&deep, true, &deleting, (350, 760), "删除", |world| world.control(43).name = "付款".into(), 0),
         (&deep, false, &deleting, (350, 760), "删除", |world| world.control(43).name = "付款".into(), 0),
         (&deep, false, &deleting, (350, 760), "删除", |world| world.control(43).role = Role::Link, 0),
@@ -1129,13 +1166,13 @@ fn looks_once_more_at_what_it_presses_when_it_has_asked_everything_else() {
         (&row, false, &picking, (400, 720), ROW, |world| world.control(41).role = Role::Button, 0),
         (&cell, false, &fill, (640, 312), "单价", |world| world.control(45).name = "付款".into(), 0),
         // Another one of the same kind and name, which only the program can tell apart.
-        (&deep, true, &deleting, (350, 760), "删除", |world| world.control(43).id = 53, 1),
-        (&deep, false, &deleting, (350, 760), "删除", |world| world.control(43).id = 53, 1),
+        (&deep, true, &deleting, (350, 760), "删除", |world| world.control(43).id = 53, 2),
+        (&deep, false, &deleting, (350, 760), "删除", |world| world.control(43).id = 53, 2),
         // The row itself, while the words on it stay the same.
         (&row, false, &picking, (400, 720), ROW, |world| world.control(40).name = "付款".into(), 2),
         // What else is written in the row.
-        (&orders, true, &delete, DELETE_ORDER, "删除", |world| world.control(61).name = "李四".into(), 2),
-        (&orders, false, &delete, DELETE_ORDER, "删除", |world| world.control(61).name = "李四".into(), 3),
+        (&order, true, &delete, DELETE_ORDER, "删除", |world| world.control(61).name = "李四".into(), 2),
+        (&order, false, &delete, DELETE_ORDER, "删除", |world| world.control(61).name = "李四".into(), 3),
     ];
     for (index, (desk, by_picture, action, place, name, change, late)) in cases.into_iter().enumerate() {
         let (answer, pressed, asked) = change_before(desk, by_picture, action, place, name, change, 0);
@@ -1246,6 +1283,35 @@ fn does_not_click_in_a_row_that_says_something_else_by_now() {
                 assert_eq!(bench.run("observe", true, json!({ "at": at })), Err(Failure::ControlChanged), "{row} {cell} {by_picture}");
                 assert!(bench.journal().is_empty());
             }
+            // A cell with a name as well as something in it is held by both.
+            let mut desk = orders(row, cell, &["张三", "816.00"]);
+            desk.control(61).value = Some("一级客户".into());
+            let mut bench = Bench::begun(desk);
+            let at = place_of_order(&mut bench, by_picture);
+            assert_eq!(bench.observe(at.clone()).row.as_deref(), Some("一级客户\n816.00"));
+            bench.change(|world| world.control(61).name = "李四".into());
+            assert_eq!(delete_order(&mut bench, &at), Err(Failure::ControlChanged), "{row} {cell} {by_picture}");
+            assert!(bench.journal().is_empty());
+            // Not in a row when it was looked at, and now it is said to be in one.
+            let mut desk = orders(row, cell, &["张三", "816.00"]);
+            for control in desk.controls.iter_mut().filter(|control| matches!(control.id, 60 | 70)) {
+                control.role = Role::Custom;
+            }
+            let mut bench = Bench::begun(desk);
+            let at = place_of_order(&mut bench, by_picture);
+            assert_eq!(bench.observe(at.clone()).row, None, "{row} {cell} {by_picture}");
+            bench.change(|world| world.control(60).role = Role::ListItem);
+            assert_eq!(delete_order(&mut bench, &at), Err(Failure::ControlChanged), "{row} {cell} {by_picture}");
+            assert!(bench.journal().is_empty());
+            // More in it than is read: what was read has to be there still.
+            let mut desk = orders(row, cell, &["张三", "816.00"]);
+            desk.controls.extend((100..300).map(|id| extra(json!({ "id": id, "parent": 60, "role": "container", "name": "" }))));
+            let mut bench = Bench::begun(desk);
+            let at = place_of_order(&mut bench, by_picture);
+            assert_eq!(bench.observe(at.clone()).row.as_deref(), Some(""));
+            bench.change(|world| world.control(61).name = "李四".into());
+            assert_eq!(delete_order(&mut bench, &at), Err(Failure::ControlChanged), "{row} {cell} {by_picture}");
+            assert!(bench.journal().is_empty());
             let mut bench = Bench::begun(orders(row, cell, &["张三", "816.00"]));
             let at = place_of_order(&mut bench, by_picture);
             bench.observe(at.clone());
@@ -1261,7 +1327,7 @@ fn tells_what_is_written_in_the_row() {
     type Change = fn(&mut World);
     let two = || orders("list-item", "text", &["张三", "816.00"]);
     let cells = || orders("data-item", "cell", &["客户", "第 2 列"]);
-    let cases: [(World, Change, Option<&str>); 17] = [
+    let cases: [(World, Change, Option<&str>); 22] = [
         (two(), |_| {}, Some("张三\n816.00")),
         // Some tables say no more about a row than which one it is. A cell that says what is in it needs no closer look.
         (cells(), |world| world.control(60).value = Some("第 3 行".into()), Some("客户\n第 2 列")),
@@ -1300,6 +1366,8 @@ fn tells_what_is_written_in_the_row() {
         (two(), |world| world.controls.retain(|control| !matches!(control.id, 61 | 62)), Some("Order")),
         // A branch of a tree is called what it says. What it holds is not counted.
         (orders("tree-item", "text", &["张三"]), |world| world.control(60).silent = true, Some("Order")),
+        // Nothing in it, and no name of its own.
+        (orders("list-item", "text", &["", ""]), |world| world.control(60).name = String::new(), Some("")),
         // Not all of it can be read.
         (two(), |world| world.control(60).silent = true, Some("")),
         (cells(), |world| world.control(62).silent = true, Some("")),
@@ -1320,8 +1388,20 @@ fn tells_what_is_written_in_the_row() {
             },
             Some(""),
         ),
+        // Whether it is in a row, or whether the cell is all of the row, got no answer.
+        (two(), |world| world.control(71).parent = Some(999), Some("")),
+        (two(), |world| world.control(70).parent = Some(999), Some("")),
+        (
+            orders("container", "data-item", &["张三", "816.00"]),
+            |world| {
+                world.control(70).parent = Some(999);
+                world.control(70).name = "操作".into();
+            },
+            Some(""),
+        ),
         // Not in a row at all.
         (two(), |world| world.control(60).role = Role::Custom, None),
+        (two(), |world| world.control(71).parent = None, None),
         (
             nested(&[("custom", "", PAGE)]),
             |world| world.controls.push(extra(json!({ "id": 71, "parent": 40, "role": "button", "name": "删除", "bounds": { "x": 710, "y": 702, "width": 60, "height": 20 } }))),
@@ -1334,14 +1414,45 @@ fn tells_what_is_written_in_the_row() {
         change(&mut desk);
         let mut bench = Bench::begun(desk);
         let at = place_of_order(&mut bench, true);
-        assert_eq!(bench.observe(at).row.as_deref(), expected, "{index}");
+        let seen = bench.observe(at);
+        assert_eq!(seen.row.as_deref(), expected, "{index}");
+        assert_eq!(seen.row_mark.is_some(), expected.is_some_and(|row| !row.is_empty()), "{index}");
     }
-    // Only as much of it as may be sent over.
-    let mut bench = Bench::begun(orders("list-item", "text", &["长".repeat(150).as_str(), "816.00".repeat(20).as_str()]));
-    let at = place_of_order(&mut bench, true);
-    assert_eq!(bench.observe(at).row.unwrap().encode_utf16().count(), crate::protocol::NAME_LENGTH);
-    // Nothing to say about a place nobody asked for.
+    // Only as much of it as may be sent over, with a mark of all of it: of names, of what is in them, and of which cell is empty.
+    let long = "长".repeat(crate::protocol::ROW_LENGTH);
+    let look = |words: &[&str], change: Change| {
+        let mut desk = orders("data-item", "cell", words);
+        change(&mut desk);
+        let mut bench = Bench::begun(desk);
+        let at = place_of_order(&mut bench, true);
+        let seen = bench.observe(at);
+        (seen.row.unwrap(), seen.row_mark.unwrap())
+    };
+    let same: Change = |_| {};
+    let filled: Change = |world| world.control(61).value = Some("816.00".into());
+    assert_eq!(look(&[&long, "816.00"], same).0.encode_utf16().count(), crate::protocol::ROW_LENGTH);
+    for ((one, change), (other, changed)) in [
+        ((vec![long.as_str(), "816.00"], same), (vec![long.as_str(), "9.00"], same)),
+        ((vec!["张三"], filled), (vec!["李四"], filled)),
+        ((vec!["", "816.00", ""], same), (vec!["", "", "816.00"], same)),
+    ] {
+        let (one, other) = (look(&one, change), look(&other, changed));
+        assert!(one.0 == other.0 && one.1 != other.1, "{one:?} {other:?}");
+    }
+    let numbered: Change = |world| world.control(61).value = Some("6.00".into());
+    for ((one, change), (other, changed)) in [(("客户", filled), ("客户", numbered)), (("1", filled), ("181", numbered))] {
+        assert_ne!(look(&[one], change).1, look(&[other], changed).1, "{one} {other}");
+    }
+    assert_eq!(look(&["张三", "816.00"], same), look(&["张三", "816.00"], same));
+    // Nothing to say about a place nobody asked for, and none in a popup that has no rows.
+    let mut desk = world();
+    desk.popup = Some(popup(&desk));
+    desk.controls.extend(popup_controls("要保存吗？"));
+    desk.control(1).enabled = false;
+    let mut bench = Bench::begun(desk);
     assert_eq!(bench.observe(Value::Null).row, None);
+    let at = bench.find("确定");
+    assert_eq!(bench.observe(at).row, None);
 }
 
 #[test]
@@ -1361,7 +1472,7 @@ fn does_not_read_a_row_for_ever() {
                 time.fetch_add(if slow { 400 } else { 0 }, Ordering::SeqCst);
             }
         });
-        assert_eq!(bench.observe(at.clone()).row.as_deref(), Some(if slow { "" } else { "张三" }));
+        assert_eq!(bench.observe(at.clone()).row.as_deref(), Some(""), "not all of it was read");
         assert!(asked.load(Ordering::SeqCst) <= if slow { 5 } else { 100 }, "{slow} {asked:?}");
     }
 }
@@ -1838,6 +1949,84 @@ fn selects_a_cell_by_clicking_it() {
     assert_eq!(bench.fill("cell", "单价", "9.9", true), Ok(Payload::Ack));
     assert_eq!(bench.journal(), ["click 单价", "type 9.9"]);
     assert_eq!(bench.value(7).as_deref(), Some("9.9"));
+}
+
+#[test]
+fn stops_typing_into_a_cell_when_the_cursor_goes_to_another_one() {
+    type Change = fn(&mut World);
+    // The next cell, a small box of its own opened in the cell, and the same kind of box belonging to the table instead.
+    let next: Change = |world| world.focused = Some(80);
+    let opened: Change = |world| world.focused = Some(81);
+    let floating: Change = |world| {
+        world.control(82).bounds = Some(Rect { x: 602, y: 302, width: 76, height: 20 });
+        world.focused = Some(82);
+    };
+    let moved: Change = |world| world.control(82).bounds.as_mut().unwrap().x = 682;
+    let table: Change = |world| world.focused = Some(1);
+    let nowhere: Change = |world| world.focused = None;
+    // Something else that opens right there: a list to pick from, and a box for a password.
+    let listed: Change = |world| {
+        world.control(83).bounds = Some(Rect { x: 600, y: 300, width: 80, height: 90 });
+        world.focused = Some(83);
+    };
+    let secret: Change = |world| {
+        world.control(81).role = Role::Password;
+        world.focused = Some(81);
+    };
+    let stays = Ok(Payload::Ack);
+    let stops = Err(Failure::InputRejected);
+    let long = "0123456789".repeat(4);
+    // What happens right before the n-th letter, what is typed, and how many letters may be out by the time it stops.
+    type Case<'a> = (&'a [(usize, Change)], &'a str, &'a Result<Payload, Failure>, usize);
+    let cases: [Case; 17] = [
+        (&[], &long, &stays, 40),
+        (&[(2, opened)], &long, &stays, 40),
+        (&[(2, floating)], &long, &stays, 40),
+        // It takes its time to open.
+        (&[(20, opened)], &long, &stays, 40),
+        (&[(0, table), (18, floating)], &long, &stays, 40),
+        (&[(0, table)], &long, &stays, 40),
+        // On to the next one: at once, later on, and back to the table after the box was closed.
+        (&[(11, next)], &long, &stops, 16),
+        (&[(20, next)], &long, &stops, 32),
+        (&[(2, opened), (11, next)], &long, &stops, 16),
+        (&[(2, opened), (20, next)], &long, &stops, 32),
+        (&[(2, opened), (20, table)], &long, &stops, 32),
+        (&[(2, floating), (20, moved)], &long, &stops, 32),
+        (&[(2, opened), (20, nowhere)], &long, &stops, 32),
+        (&[(2, listed)], &long, &stops, 16),
+        (&[(2, secret)], &long, &stops, 16),
+        // Within the last letters, too: some of them are somewhere else.
+        (&[(5, next)], "01234567", &stops, 8),
+        (&[(2, opened), (39, next)], &long, &stops, 40),
+    ];
+    for (index, (changes, text, expected, out)) in cases.into_iter().enumerate() {
+        let mut desk = world();
+        desk.controls.push(extra(json!({ "id": 80, "parent": 1, "role": "cell", "name": "金额", "value": "", "bounds": { "x": 680, "y": 300, "width": 80, "height": 24 } })));
+        desk.controls.push(extra(json!({ "id": 81, "parent": 7, "role": "edit", "name": "", "value": "" })));
+        desk.controls.push(extra(json!({ "id": 82, "parent": 1, "role": "edit", "name": "", "value": "" })));
+        desk.controls.push(extra(json!({ "id": 83, "parent": 1, "role": "list-item", "name": "" })));
+        let mut bench = Bench::begun(desk);
+        let at = bench.find("单价");
+        let changes = changes.to_vec();
+        let letters = Arc::new(AtomicU64::new(0));
+        let typed = letters.clone();
+        bench.shared.before(move |what, world| {
+            // The click that selects the cell comes first. Moment 0 is right after it.
+            let letter = match what {
+                _ if world.journal.is_empty() => return,
+                "press" => typed.fetch_add(1, Ordering::SeqCst) as usize + 1,
+                "focused" if typed.load(Ordering::SeqCst) == 0 => 0,
+                _ => return,
+            };
+            for (_, change) in changes.iter().filter(|(moment, _)| *moment == letter) {
+                change(world);
+            }
+        });
+        let answer = bench.run("type_text", true, json!({ "at": at, "text": text, "replace": true, "expect": { "role": "cell", "name": "单价" }, "confirmed": null }));
+        assert_eq!(&answer, expected, "number {index}");
+        assert_eq!(letters.load(Ordering::SeqCst) as usize, out, "number {index}");
+    }
 }
 
 #[test]

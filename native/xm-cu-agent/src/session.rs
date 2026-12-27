@@ -1,12 +1,14 @@
 //! 一条请求怎么做。主进程核过的，这里从头再核一遍：核不出来就回“不能操作”，不猜。
 
+use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
 use crate::base64;
-use crate::desktop::{Desktop, Element, Event, Inserted};
+use crate::desktop::{Desktop, Element, Event, Inserted, Unanswered};
 use crate::gate::Gate;
 use crate::keys::{Key, press, read_keys};
 use crate::protocol::{
@@ -100,19 +102,41 @@ impl<Node> Look<Node> {
     }
 }
 
-/// 要点的那个在表格、列表的一行里时，那一行每一格写着什么，一格一行。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 要点的那个在表格、列表的一行里时，那一行写着什么。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Row {
-    text: String,
-    /// 有一格问不出来的、说不准是不是一整行的，不算读全。
+    /// 给客户看的，一格一行：有内容的用内容，没有才用名字。
+    shown: String,
+    /// 拿来比的，没有截短：每一格的名字和内容都带上，空着的格子也占一个位置。
+    all: Vec<String>,
+    /// 有一格问不出来的、太多没看完的、说不准是不是一整行的，不算读全。
     whole: bool,
 }
 
+impl Row {
+    /// 报给主进程认是不是同一行用的记号。没读全的、什么都没写的认不出来，给 `None`。
+    fn mark(&self) -> Option<String> {
+        let half = |part: u8| {
+            let mut hasher = DefaultHasher::new();
+            (part, &self.all).hash(&mut hasher);
+            hasher.finish()
+        };
+        (self.whole && !self.shown.is_empty()).then(|| format!("{:016x}{:016x}", half(0), half(1)))
+    }
+
+    /// 是不是还写着原来那些。那时候读全了的，现在也要读全、一样都不差；没读全的，比两次都读到了的那一段。
+    fn keeps(&self, before: &Row) -> bool {
+        if before.whole { self == before } else { self.all.iter().zip(&before.all).all(|(now, before)| now == before) }
+    }
+}
+
 struct Reading {
-    cells: Vec<String>,
+    shown: Vec<String>,
+    all: Vec<String>,
     visited: usize,
     deadline: u64,
-    whole: bool,
+    /// 读到这里读不下去了，后面的都不读：两次读到的长短不一样，前面那一段还是对得上。
+    stopped: bool,
 }
 
 /// 一个位置第一次看的时候是什么。客户点头点的就是那一个，后来换成种类、名字都一样的另一个也不算。
@@ -140,12 +164,30 @@ struct Last<'a, Node> {
 }
 
 enum Cursor<'a, Node> {
-    /// 光标在哪都行：点的，或者表格会自己另开一个小输入框的。
+    /// 光标在哪都行：点的。
     Anywhere,
     /// 还在这个框里。字是我们打的，框里的内容本来就在变。
     Within(&'a Node),
+    /// 还在表格的这一格里，见 `Spot`。
+    InCell(&'a Spot<'a, Node>),
     /// 跟核的时候一模一样。那时候读不到的，现在也得读不到。
     Still(Option<&'a Element<Node>>),
+}
+
+/// 往表格的一格里打字，光标上一次看的时候在哪。
+///
+/// 打第一个字，表格会另开一个小输入框，光标跟着过去，那是正常的；打到一半自己跳到下一格，剩下的字就填进别的格了。
+struct Spot<'a, Node> {
+    cell: &'a Element<Node>,
+    at: RefCell<(Stage, Node)>,
+}
+
+/// 只会往后走：整张表拿着光标，选中这一格，这一格的小输入框开了。往回走就是输入框关了，再打就不知道打到哪。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Table,
+    Selected,
+    Writing,
 }
 
 pub struct Operator<D: Desktop> {
@@ -164,6 +206,11 @@ pub struct Operator<D: Desktop> {
 
 fn read<T: DeserializeOwned>(request: &Request) -> Result<T, Failure> {
     serde_json::from_value(request.params.clone()).map_err(|_| Failure::BadRequest)
+}
+
+/// 外面那个按钮报出去的样子。
+fn describe_around<Node>(around: &Element<Node>) -> Control {
+    describe(around, "a1".into(), 0)
 }
 
 fn describe<Node>(element: &Element<Node>, reference: String, depth: u32) -> Control {
@@ -327,6 +374,7 @@ fn last_look<D: Desktop>(desktop: &mut D, target: &Target, last: &Last<D::Node>)
         Cursor::Anywhere => return Ok(()),
         // 打字打到一半，光标跑到别的框里去了。
         Cursor::Within(holder) => (desktop.focused(target.process_id).is_some_and(|focused| desktop.same(&focused.node, holder)), Failure::InputRejected),
+        Cursor::InCell(spot) => (still_in_cell(desktop, target, spot), Failure::InputRejected),
         Cursor::Still(before) => {
             let kept = match (desktop.focused(target.process_id), before) {
                 (None, None) => true,
@@ -337,6 +385,39 @@ fn last_look<D: Desktop>(desktop: &mut D, target: &Target, last: &Last<D::Node>)
         }
     };
     if kept { Ok(()) } else { Err(failure) }
+}
+
+/// 光标还在这一格里。换了地方、看不出在哪的都不算。
+fn still_in_cell<D: Desktop>(desktop: &mut D, target: &Target, spot: &Spot<D::Node>) -> bool {
+    let Some(now) = desktop.focused(target.process_id) else { return false };
+    let Some(stage) = stage_of(desktop, &now, spot.cell) else { return false };
+    let mut before = spot.at.borrow_mut();
+    let kept = stage > before.0 || (stage == before.0 && desktop.same(&now.node, &before.1));
+    if kept {
+        *before = (stage, now.node);
+    }
+    kept
+}
+
+/// 拿着光标的这个跟要填的那一格是什么关系。不是这一格的给 `None`。
+fn stage_of<D: Desktop>(desktop: &mut D, focused: &Element<D::Node>, cell: &Element<D::Node>) -> Option<Stage> {
+    if focused.role == Role::Password {
+        return None;
+    }
+    if desktop.same(&focused.node, &cell.node) {
+        return Some(Stage::Selected);
+    }
+    if desktop.within(&focused.node, &cell.node) {
+        return Some(Stage::Writing);
+    }
+    if desktop.within(&cell.node, &focused.node) {
+        return Some(Stage::Table);
+    }
+    // 有的表格只有一个小输入框，挂在表上，写哪一格就挪到哪一格上面，所以每次都要看它现在盖着的是不是这一格。
+    let writes = matches!(focused.role, Role::Edit | Role::Document | Role::ComboBox | Role::Spinner);
+    let bounds = desktop.refresh(&cell.node).filter(|_| writes)?.bounds?;
+    let (x, y) = bounds.center();
+    focused.bounds.is_some_and(|over| over.contains(x, y)).then_some(Stage::Writing)
 }
 
 impl<D: Desktop> Operator<D> {
@@ -511,9 +592,13 @@ impl<D: Desktop> Operator<D> {
             (Some(control), Some(node)) => self.desktop.same(&control.node, node),
             _ => false,
         };
-        // 那时候就读不出来的没法比，主进程那边每次都会问。
-        let told = first.row.as_ref().map(|row| &row.text).filter(|text| !text.is_empty());
-        if same && told.is_none_or(|told| row.is_some_and(|row| row.text == *told)) { Ok(()) } else { Err(Failure::ControlChanged) }
+        // 原来不在一行里、现在说在的，也不是客户看到的那个样子了。
+        let kept = match (row, &first.row) {
+            (None, None) => true,
+            (Some(row), Some(told)) => row.keeps(told),
+            _ => false,
+        };
+        if same && kept { Ok(()) } else { Err(Failure::ControlChanged) }
     }
 
     fn look(&mut self, target: &Target, aimed: Option<&Aimed<D::Node>>) -> Result<Look<D::Node>, Failure> {
@@ -536,6 +621,7 @@ impl<D: Desktop> Operator<D> {
             control: None,
             around: None,
             row: None,
+            row_mark: None,
             focused: None,
             dialog_text: None,
         };
@@ -574,12 +660,14 @@ impl<D: Desktop> Operator<D> {
         let focused = self.desktop.focused(target.process_id);
         let itself = self.window_itself(&seen.window);
         let row = control.as_ref().and_then(|control| self.read_row(control, itself.as_ref()));
-        seen.row = row.as_ref().map(|row| if row.whole { clip(&row.text, protocol::NAME_LENGTH) } else { String::new() });
+        seen.row = row.as_ref().map(|row| if row.whole { clip(&row.shown, protocol::ROW_LENGTH) } else { String::new() });
+        seen.row_mark = row.as_ref().and_then(Row::mark);
         seen.control = aimed.and_then(|aimed| control.as_ref().map(|control| self.describe_shown(control, aimed.reference.clone(), itself.as_ref())));
         seen.focused = focused.as_ref().map(|focused| self.describe_shown(focused, "f1".into(), itself.as_ref()));
         // 读弹窗里的字可能要一两秒。这之后控件都要再读一遍才能动。
         seen.dialog_text = self.read_dialog(&seen);
-        seen.around = control.as_ref().and_then(|control| self.look_around(control, itself.as_ref(), seen.dialog_text.as_deref()));
+        let around = control.as_ref().and_then(|control| self.look_around(control, itself.as_ref(), seen.dialog_text.as_deref()));
+        seen.around = around.as_ref().map(describe_around);
         Ok(Look { seen, control, focused, itself, row })
     }
 
@@ -603,17 +691,18 @@ impl<D: Desktop> Operator<D> {
     ///
     /// 自己画的一整块、跟按钮差不多大的框框也算按钮，不过只在要点的本来就说不清是什么的时候才算，隔着别的东西的也不算：
     /// 整页都是画出来的软件，页面叫“付款单”，里面的输入框、列表照样要能点。隔了一层框框的，再往外也只认跟按钮差不多大的。
-    fn look_around(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>, dialog: Option<&str>) -> Option<Control> {
+    fn look_around(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>, dialog: Option<&str>) -> Option<Element<D::Node>> {
         if check_inside(control.role).is_err() {
             return None;
         }
         let inside = describe(control, String::new(), 0);
         let mut drawn = is_drawn(control.role) || matches!(control.role, Role::Text | Role::Image);
         let mut boxed = false;
-        let mut gravest: Option<Control> = None;
+        let weigh = |around: &Element<D::Node>| rules::weigh_around(&describe_around(around), Some(&inside), dialog);
+        let mut gravest: Option<Element<D::Node>> = None;
         let mut at = self.desktop.parent(&control.node);
         for _ in 0..MAX_LAYERS {
-            let Some(around) = at else { break };
+            let Ok(Some(around)) = at else { break };
             // 主窗口外面就是桌面了。
             if itself.is_some_and(|itself| self.desktop.same(itself, &around.node)) {
                 break;
@@ -621,12 +710,8 @@ impl<D: Desktop> Operator<D> {
             let button = matches!(around.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Link);
             boxed |= around.role == Role::Container;
             drawn = drawn && matches!(around.role, Role::Custom | Role::Image | Role::Text | Role::Container) && (!boxed || is_button_around(&around, control));
-            if button || drawn {
-                let shown = describe(&around, "a1".into(), 0);
-                let weigh = |around: &Control| rules::weigh_around(around, Some(&inside), dialog);
-                if gravest.as_ref().is_none_or(|gravest| weigh(&shown) > weigh(gravest) || (button && weigh(gravest) == 0)) {
-                    gravest = Some(shown);
-                }
+            if (button || drawn) && gravest.as_ref().is_none_or(|gravest| weigh(&around) > weigh(gravest) || (button && weigh(gravest) == 0)) {
+                gravest = Some(around.clone());
             }
             if button {
                 break;
@@ -636,7 +721,7 @@ impl<D: Desktop> Operator<D> {
         gravest
     }
 
-    /// 要点的那个在哪一行里，那一行写着什么。不在一行里的给 `None`。
+    /// 要点的那个在哪一行里，那一行写着什么。不在一行里的给 `None`，说不准在不在的算没读全。
     fn read_row(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>) -> Option<Row> {
         let mut at = control.clone();
         for _ in 0..MAX_LAYERS {
@@ -645,20 +730,26 @@ impl<D: Desktop> Operator<D> {
             }
             if is_row(at.role) {
                 // 一格外面跟它差不多高的，就是装着这一格的那一行。有的软件一行也写成一格的样子，所以都往外看一眼。
-                let line = if is_grid(at.role) { self.desktop.parent(&at.node).filter(|around| is_line_around(around, &at)) } else { None };
+                let around = if is_grid(at.role) { self.desktop.parent(&at.node) } else { Ok(None) };
+                let sure = around.is_ok();
+                let line = around.ok().flatten().filter(|around| is_line_around(around, &at));
                 // 有的表格没有“行”这一层，一格一格直接放在表里：只读得到这一格，不能说成是一行。
                 let alone = at.role == Role::Cell && line.is_none();
-                let mut reading = Reading { cells: Vec::new(), visited: 0, deadline: self.gate.now() + MAX_ROW_MS, whole: !alone };
+                let mut reading = Reading { shown: Vec::new(), all: Vec::new(), visited: 0, deadline: self.gate.now() + MAX_ROW_MS, stopped: false };
                 self.read_cells(line.as_ref().unwrap_or(&at), 0, &mut reading);
-                return Some(Row { text: reading.cells.join("\n"), whole: reading.whole });
+                return Some(Row { shown: reading.shown.join("\n"), all: reading.all, whole: sure && !alone && !reading.stopped });
             }
-            at = self.desktop.parent(&at.node)?;
+            at = match self.desktop.parent(&at.node) {
+                Ok(Some(around)) => around,
+                Ok(None) => return None,
+                Err(Unanswered) => return Some(Row::default()),
+            };
         }
         // 找了这么多层还没有到头，说不准在不在一行里。
-        Some(Row { text: String::new(), whole: false })
+        Some(Row::default())
     }
 
-    /// 里面有字就读里面的，没有才用它自己的：有的软件一格的名字写成“第 2 列”，真正的字在里面。
+    /// 给客户看的，里面有字就用里面的，没有才用它自己的：有的软件一格的名字写成“第 2 列”，真正的字在里面。拿来比的，看过的都算。
     fn read_cells(&mut self, element: &Element<D::Node>, depth: u32, reading: &mut Reading) {
         // 按钮、勾选框、图标是给这一行用的，不是这一行写着什么。
         if matches!(
@@ -667,13 +758,18 @@ impl<D: Desktop> Operator<D> {
         ) {
             return;
         }
-        reading.visited += 1;
-        if reading.visited > MAX_ROW_ELEMENTS {
+        reading.stopped |= reading.visited == MAX_ROW_ELEMENTS;
+        if reading.stopped {
             return;
         }
+        reading.visited += 1;
         let value = element.value.as_deref().filter(|value| !value.trim().is_empty());
         let name = Some(element.name.as_str()).filter(|name| !name.trim().is_empty());
-        let before = reading.cells.len();
+        // 同一个数写在“借方”还是“贷方”那一格，差别就在空着的是哪一格。
+        if value.is_some() || name.is_some() || is_grid(element.role) {
+            reading.all.push(format!("{}\u{1f}{}", name.unwrap_or_default(), value.unwrap_or_default()));
+        }
+        let before = reading.shown.len();
         // 树上的一级，名字就是它写着的字；里面可能装着成千上万个下一级，不去数。
         let holds = matches!(element.role, Role::Container | Role::Custom | Role::Cell | Role::ListItem | Role::DataItem) || (element.role == Role::TreeItem && name.is_none());
         // 一格自己有值的，就是它写着的字，不用再往里问。一行自己的值靠不住，有的只写着第几行。
@@ -686,11 +782,11 @@ impl<D: Desktop> Operator<D> {
                         self.read_cells(child, depth + 1, reading);
                     }
                 }
-                None => reading.whole = false,
+                None => reading.stopped = true,
             }
         }
-        if reading.cells.len() == before {
-            reading.cells.extend(value.or(name).map(|text| text.trim().to_string()));
+        if reading.shown.len() == before {
+            reading.shown.extend(value.or(name).map(|text| text.trim().to_string()));
         }
     }
 
@@ -817,17 +913,22 @@ impl<D: Desktop> Operator<D> {
     /// 核完了，弹窗里的字也读完了，再读一遍那个位置上现在是什么。跟核的不一样就不动，一样就给回要点哪。
     ///
     /// 往外一层层看、把那一行再读一遍，每一步都要等对方软件回话，慢的要好几秒，那个位置上又可能换了别的。
-    /// 所以这些都做完以后，最后再读一次落点，比种类和名字。那以后到按下去，不许再有问对方软件的事。
+    /// 所以越要紧的越放在后面：先读那一行、认是哪一个，再看外面的按钮，最后读一次落点，比种类和名字。
+    /// 外面的按钮比完以后只剩读落点这一次；读完落点到按下去，不许再有问对方软件的事。
     fn check_landing(&mut self, held: &Held<D::Node>, purpose: Purpose<'_>) -> Result<(i32, i32), Failure> {
         let (x, y) = held.aimed.point.ok_or(Failure::OutsideWindow)?;
         let landed = self.desktop.element_at(x, y);
         let now = self.check_landed(held, landed.as_ref(), purpose)?;
-        if let Purpose::Press { around, dialog, .. } = purpose {
-            let found = now.as_ref().and_then(|now| self.look_around(now, held.itself, dialog));
-            check_around(around, found.as_ref())?;
-        }
         let row = now.as_ref().and_then(|now| self.read_row(now, held.itself));
         self.check_first(held.place, now.as_ref(), row.as_ref())?;
+        let around = match purpose {
+            Purpose::Press { around: expected, dialog, .. } => {
+                let found = now.as_ref().and_then(|now| self.look_around(now, held.itself, dialog));
+                check_around(expected, found.as_ref().map(describe_around).as_ref())?;
+                expected.zip(found)
+            }
+            Purpose::Write => None,
+        };
         // 落在要点的那个里面的字上时，它自己也再读一遍。
         if held.aimed.named
             && let Some(now) = &now
@@ -840,6 +941,10 @@ impl<D: Desktop> Operator<D> {
             (Some(again), Some(landed)) => self.desktop.same(&again.node, &landed.node),
             _ => false,
         };
+        // 看到外面那个按钮以后，可能还往外看了几层，又认了一遍，所以它也再读一遍。
+        if let Some((expected, around)) = around {
+            check_around(Some(expected), self.desktop.refresh(&around.node).as_ref().map(describe_around).as_ref())?;
+        }
         let still = match (self.desktop.element_at(x, y), &landed) {
             (None, None) => true,
             (Some(last), Some(landed)) => is_alike(&last, landed) && (last.enabled || !landed.enabled),
@@ -876,7 +981,7 @@ impl<D: Desktop> Operator<D> {
     fn layers_up_to(&mut self, landed: Element<D::Node>, target: &Element<D::Node>) -> Option<Vec<Element<D::Node>>> {
         let mut layers = vec![landed];
         while layers.len() <= MAX_LAYERS {
-            let around = self.desktop.parent(&layers.last()?.node)?;
+            let around = self.desktop.parent(&layers.last()?.node).ok()??;
             if self.desktop.same(&around.node, &target.node) {
                 return Some(layers);
             }
@@ -975,7 +1080,7 @@ impl<D: Desktop> Operator<D> {
         for _ in 0..MAX_AROUND {
             match at {
                 Some(Element { role: Role::ComboBox | Role::Spinner | Role::Slider | Role::Edit, .. }) => return true,
-                Some(Element { role: Role::Text | Role::Image | Role::Button | Role::Custom, node, .. }) => at = self.desktop.parent(&node),
+                Some(Element { role: Role::Text | Role::Image | Role::Button | Role::Custom, node, .. }) => at = self.desktop.parent(&node).ok().flatten(),
                 _ => return false,
             }
         }
@@ -1027,8 +1132,13 @@ impl<D: Desktop> Operator<D> {
             return Err(Failure::LineBreak);
         }
         let holder = self.take_focus(seq, target, &held, &element, point)?;
-        // 在格子里打第一个字，表格会另开一个小输入框，光标跟着过去，那是正常的。
-        let last = Last { layout: &layout, point: None, cursor: if is_grid(control.role) { Cursor::Anywhere } else { Cursor::Within(&holder.node) } };
+        let spot = if is_grid(control.role) {
+            let stage = stage_of(&mut self.desktop, &holder, &element).ok_or(Failure::InputRejected)?;
+            Some(Spot { cell: &element, at: RefCell::new((stage, holder.node.clone())) })
+        } else {
+            None
+        };
+        let last = Last { layout: &layout, point: None, cursor: spot.as_ref().map_or(Cursor::Within(&holder.node), Cursor::InCell) };
         for keys in caret_keys(control.role, holder.role, text.is_empty(), params.replace) {
             self.send(seq, target, &last, &press(keys))?;
         }
@@ -1037,7 +1147,8 @@ impl<D: Desktop> Operator<D> {
             self.send(seq, target, &last, &events)?;
             (self.pause)(BETWEEN_CHUNKS);
         }
-        Ok(Payload::Ack)
+        // 最后那一段打到一半也可能跳走，再看一眼。
+        if spot.is_some_and(|spot| !still_in_cell(&mut self.desktop, target, &spot)) { Err(Failure::InputRejected) } else { Ok(Payload::Ack) }
     }
 
     /// 把光标放进去，给回真正拿着光标的那个控件。放不进去就不打：打到哪里去了都不知道。

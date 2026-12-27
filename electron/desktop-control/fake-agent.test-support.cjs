@@ -9,6 +9,7 @@
  * 真助手动手前会自己再核一遍，它故意不核：主进程漏核了什么，用例里就真的“点”了出去，看得见。
  */
 
+const { createHash } = require('node:crypto')
 const { EventEmitter } = require('node:events')
 const { PassThrough } = require('node:stream')
 
@@ -83,6 +84,7 @@ function runFakeAgent({ input, output, world, exit, beatMs = 1_000 }) {
     return {
       kind: 'observation', window, popup: null, foreground: owner, owner: at ? owner : null, session: 'unlocked', passwordVisible: false, fileDialog: false,
       minimized: false, webAddress: null, control: at && at.ref ? world.controls.find(({ ref }) => ref === at.ref) ?? null : null, around: null, row: null,
+      rowMark: world.seen.row ? createHash('sha256').update(world.seen.row).digest('hex').slice(0, 32) : null,
       focused: world.controls.find(({ focused }) => focused) ?? null, dialogText: null, ...world.seen,
     }
   }

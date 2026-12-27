@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
-use xm_cu_agent::desktop::{Desktop, Element, Inserted, Picture};
+use xm_cu_agent::desktop::{Desktop, Element, Inserted, Picture, Unanswered};
 use xm_cu_agent::files::in_time;
 use xm_cu_agent::protocol::{Owner, Rect, Session, Window};
 use xm_cu_agent::rules::blocked_program;
@@ -157,8 +157,8 @@ impl Desktop for SystemDesktop {
         self.controls.as_ref()?.children(node)
     }
 
-    fn parent(&mut self, node: &Node) -> Option<Element<Node>> {
-        self.controls.as_ref()?.parent(node)
+    fn parent(&mut self, node: &Node) -> Result<Option<Element<Node>>, Unanswered> {
+        self.controls.as_ref().ok_or(Unanswered)?.parent(node)
     }
 
     fn wheel_follows_pointer(&mut self) -> bool {

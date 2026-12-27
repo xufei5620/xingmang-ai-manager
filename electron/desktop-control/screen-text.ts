@@ -23,6 +23,19 @@ export function displayFullText(value: string): string {
   return value.replace(/\u200d/g, '').replace(invisible, '□').replace(/[^\P{Cc}\n]|[\u2028\u2029]/gu, ' ')
 }
 
+/** 汉字、字母、常用标点：最宽一个字号。 */
+const plainWidth = /[\u0020-\u017f\u2010-\u2027\u3000-\u3029\u3030-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uffe6]/u
+/** 箭头、对勾、单位、表情：最宽两个字号。 */
+const doubleWidth = /[\u2030-\u205e\u2100-\u27bf\u3200-\u33ff\p{Extended_Pictographic}]/u
+
+/**
+ * 这段字最宽能占几个字号。一个一个都按最宽的算，算得下就一定看得全；没量过的文字当作放不下。
+ * 这几段范围在 operation-bar.browser.test.ts 里一个字一个字真量过。
+ */
+export function measureScreenText(value: string): number {
+  return [...value].reduce((sum, character) => sum + (plainWidth.test(character) ? 1 : doubleWidth.test(character) ? 2 : Infinity), 0)
+}
+
 /** 给客户看的一小段：一行、没有看不见的字符、太长就截。 */
 export function displayScreenText(value: string, maximum: number): string {
   const clean = value.replace(invisible, '').replace(controlCharacters, ' ').replace(/\s+/g, ' ').trim()

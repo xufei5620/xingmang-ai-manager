@@ -10,7 +10,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_ValueIsReadOnlyPropertyId, UIA_ValueValuePropertyId,
 };
 use windows::core::{BSTR, Interface, Result};
-use xm_cu_agent::desktop::{Element, Inserted};
+use xm_cu_agent::desktop::{Element, Inserted, Unanswered};
 use xm_cu_agent::protocol::{Rect, Role};
 use xm_cu_agent::roles::{Facts, role_of};
 
@@ -139,9 +139,14 @@ impl Controls {
         self.describe(unsafe { node.BuildUpdatedCache(&self.cache) }.ok()?)
     }
 
-    pub fn parent(&self, node: &Node) -> Option<Element<Node>> {
-        // SAFETY: 只读，有时限；到头了就是错。
-        self.describe(unsafe { self.parents.GetParentElementBuildCache(node, &self.cache) }.ok()?)
+    pub fn parent(&self, node: &Node) -> std::result::Result<Option<Element<Node>>, Unanswered> {
+        // SAFETY: 只读，有时限。
+        match unsafe { self.parents.GetParentElementBuildCache(node, &self.cache) } {
+            Ok(found) => self.describe(found).map(Some).ok_or(Unanswered),
+            // 没有出错、也没有东西，就是到头了。
+            Err(error) if error.code().is_ok() => Ok(None),
+            Err(_) => Err(Unanswered),
+        }
     }
 
     pub fn at(&self, x: i32, y: i32) -> Option<Element<Node>> {

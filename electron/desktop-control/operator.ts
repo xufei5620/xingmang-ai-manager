@@ -556,7 +556,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         const second = await inspect(aim, at)
         const again = assess(action, second.seen)
         if (second.waited) return look(providerCopy.notDone)
-        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || popupOf(second.seen) !== shown.popup
+        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || second.seen.rowMark !== seen.rowMark || popupOf(second.seen) !== shown.popup
           || !sameControl(seen.control, second.seen.control) || !sameControl(seen.around, second.seen.around) || !sameControl(seen.focused, second.seen.focused)) throw new AgentError('control_changed')
         seen = second.seen
         confirmed = risk.kind
