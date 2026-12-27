@@ -346,7 +346,7 @@ pub struct Observation {
     pub row_digest: Option<String>,
     pub focused: Option<Control>,
     pub dialog_text: Option<String>,
-    /// 要点的那个就在弹窗里，不是弹窗后面主窗口上的，也不在弹窗里哪张单子的一行里。说不准的给 `false`。
+    /// 要点的那个就在弹窗里，不是弹窗后面主窗口上的，也不在弹窗里哪张单子的一行里、哪张有名字的卡片上。主窗口自己是系统对话框的也不算。说不准的给 `false`。
     pub control_in_dialog: bool,
     /// 光标停着的那个也一样。
     pub focused_in_dialog: bool,
