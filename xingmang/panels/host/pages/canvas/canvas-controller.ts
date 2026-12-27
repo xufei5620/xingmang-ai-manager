@@ -249,7 +249,12 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   async function checkFolder(): Promise<void> {
     if (!state.overview) return
     pictures.retryMissing()
-    await start(true)
+    await start(false)
+    if (!state.overview.folderReady) return
+    // 换了文件夹以后，开着的这些不一定在里面：不对一遍，画面还在、关掉就没了。先对过再存，不盖掉里面别的一份。
+    await Promise.all([...openBoards()].map((board) => board.recheck()))
+    void loadProjects()
+    await refreshTurns()
   }
 
   /** 一次都没存成过的还不在 `sessions` 里，要存的时候不能漏了它们。 */

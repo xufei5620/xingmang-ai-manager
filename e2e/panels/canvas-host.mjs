@@ -299,6 +299,21 @@ export default function register({ check, open }) {
     assert.deepEqual(await savedWords(page), ['还没存'])
   })
 
+  check('a finished board on the screen is written into the new folder too', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await draw(page, '画好了')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '画好了')
+    await page.evaluate(() => window.fakeHost.setFolder({ place: 'D 盘 · 星芒AI素材' }))
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[1]?.document.nodes[0]?.text === '画好了')
+    const [first, copy] = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects)
+    assert.deepEqual([first.place, copy.place, copy.name], ['C 盘 · 星芒AI素材', 'D 盘 · 星芒AI素材', first.name])
+    await words(page).getByText('画好了').waitFor()
+    await reopen(page)
+    await cards(page).first().click()
+    await words(page).getByText('画好了').waitFor()
+  })
+
   check('an older copy in the folder that was found again never takes away what is at hand', async (page) => {
     for (const click of [
       () => page.locator('.canvas-save-failed').click(),

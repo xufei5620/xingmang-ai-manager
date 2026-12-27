@@ -82,7 +82,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   }
   let revision = opened?.revision ?? 0
   /** 盘上那份应该是什么样：上次读到、或者上次存成的。 */
-  let stored = opened?.document
+  let lastStored = opened?.document
   let dirty = false
   let writing = false
   let failure: string | undefined
@@ -118,18 +118,26 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     return null
   }
 
+  /** 刚新建的那一张是空的，接下来往里存；以后对的也是它，不是换编号以前那一份。 */
+  function startFrom(created: CanvasProjectSnapshot): void {
+    revision = created.revision
+    lastStored = created.document
+  }
+
   /** `turnsFrom` 是换编号以前那一张：没查清的生成跟着走，再做之前才认得出来、先问客户。 */
   async function writeOnce(again = false, turnsFrom?: string): Promise<string | null> {
     if (closed) return null
     if (!snapshot.projectId) {
       const created = await ask(() => options.api().createProject({ ...(snapshot.name === unnamed ? {} : { name: snapshot.name }), ...(turnsFrom ? { turnsFrom } : {}) }))
       if (!created.ok) return noteFailure(created.error)
-      revision = created.data.revision
+      startFrom(created.data)
       set({ projectId: created.data.projectId, name: created.data.name })
     }
     const { projectId } = snapshot
     if (!projectId) return null
     if (!dirty) return projectId
+    // 两份改过的次数可能正好一样，光凭次数会盖掉盘上那份：对不上以后，每次先看盘上是哪一份再存。
+    if (snapshot.saveProblem === 'changed-elsewhere' && !['same', 'missing'].includes(await compare(projectId))) return noteFailure(changedElsewhere)
     dirty = false
     writing = true
     const document = savedDocument(snapshot.history.present)
@@ -137,7 +145,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     writing = false
     if (saved.ok) {
       revision = saved.data.revision
-      stored = document
+      lastStored = document
       failure = undefined
       // 没有要改的也说一声：外面数着还有几个没存上的。
       set({ saveProblem: undefined })
@@ -159,7 +167,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   async function compare(projectId: string): Promise<'same' | 'other' | 'missing' | 'unreadable'> {
     const read = await ask(() => options.api().openProject({ projectId }))
     if (!read.ok) return read.error.code === 'NOT_FOUND' ? 'missing' : 'unreadable'
-    if (!isSameDocument(read.data.document, stored)) return 'other'
+    if (!isSameDocument(read.data.document, lastStored)) return 'other'
     // 只改过名字、删了又拿回来的，内容没变，接着它的次数往下存。
     revision = read.data.revision
     return 'same'
@@ -188,7 +196,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       if (created.error.code === 'FOLDER_NOT_READY') options.folderLost()
       return null
     }
-    revision = created.data.revision
+    startFrom(created.data)
     dirty = true
     set({ projectId: created.data.projectId, name: created.data.name, saveProblem: undefined })
     return writeOnce()

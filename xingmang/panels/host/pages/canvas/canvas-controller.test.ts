@@ -299,10 +299,11 @@ describe('canvas controller, an older copy of the same board in the folder that 
     const backup = structuredClone(fake.projects.get(projectId)!)
     await draw('b')
     await draw('c')
+    const latest = fake.projects.get(projectId)!
     fake.projects.set(projectId, backup)
     await draw('d')
     expect(controller.getState().board!.saveProblem).toBe('changed-elsewhere')
-    return { ...opened, projectId, backup, draw }
+    return { ...opened, projectId, backup, latest, draw }
   }
   const idsOf = (document: CanvasBoardDocument) => document.nodes.map(({ id }) => id)
 
@@ -357,8 +358,8 @@ describe('canvas controller, an older copy of the same board in the folder that 
   })
 
   it('just stores it when the right folder is back by then', async () => {
-    const { fake, controller, projectId, texts } = await openConflict()
-    fake.projects.set(projectId, { ...fake.projects.get(projectId)!, revision: 4 })
+    const { fake, controller, projectId, texts, latest } = await openConflict()
+    fake.projects.set(projectId, latest)
     await controller.board.retrySave()
     expect([...fake.projects.values()].map(({ name, document }) => [name, document.nodes.length])).toEqual([['海报', 4]])
     expect(texts()).toEqual([])
@@ -406,7 +407,7 @@ describe('canvas controller, an older copy of the same board in the folder that 
     await controller.board.retrySave()
     expect(controller.getState().board!.name).toBe('海报（刚才画的 2）')
     const again = controller.getState().board!.projectId!
-    fake.projects.set(again, { ...fake.projects.get(again)!, revision: 9 })
+    fake.projects.set(again, { ...fake.projects.get(again)!, revision: 9, document: { nodes: [], edges: [] } })
     await draw('e')
     await controller.board.retrySave()
     expect(controller.getState().board!.name).toBe('海报（刚才画的 3）')
@@ -414,10 +415,10 @@ describe('canvas controller, an older copy of the same board in the folder that 
   })
 
   it('still receives the pictures that were being made before it got a file of its own', async () => {
-    const { fake, controller, nodes, projectId } = await openConflict()
+    const { fake, controller, nodes, projectId, latest } = await openConflict()
     const { document, revision } = fake.projects.get(projectId)!
     // 先把硬盘上的换回能存的，登记好一轮，再换成旧的那一份。
-    fake.projects.set(projectId, { ...fake.projects.get(projectId)!, revision: 4 })
+    fake.projects.set(projectId, latest)
     await controller.board.generate(draw)
     await settleWork()
     const [turn] = fake.turns
@@ -459,6 +460,105 @@ describe('canvas controller, an older copy of the same board in the folder that 
     // 其实还在做的，做好了照样收。
     fake.emit({ type: 'turn-changed', sessionRevision: 1, turn: { turnId, place: 'board', projectId, createdAt: '2026-12-26T02:00:00.000Z', prompt: '', modelId: 'gpt-image-2', modelName: 'GPT Image 2', referenceAssetIds: [], outputs: [{ outputId: nodes()[0].operationId!, status: 'done', assetId: 'late' }] } })
     expect(nodes()).toEqual([expect.objectContaining({ state: undefined, assetId: 'late' })])
+  })
+})
+
+describe('canvas controller, stored boards when the folder changes', () => {
+  /** 两张都画好、都存好了，手上开着第二张。 */
+  async function openStored() {
+    const opened = await open()
+    const { fake, controller } = opened
+    const save = fake.service.saveProject.getMockImplementation()!
+    fake.service.saveProject.mockImplementation(async (input) => fake.projects.has(input.projectId) ? save(input) : uiErr('NOT_FOUND', '没有找到这个画布，可能已经删掉了。'))
+    const ids = []
+    for (const name of ['海报', '菜单']) {
+      const projectId = fake.addProject(name)
+      ids.push(projectId)
+      controller.board.open(projectId)
+      await settleWork()
+      controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', name, { x: 0, y: 0 }, { text: name })], []) }))
+      await settleWork()
+    }
+    expect(controller.countUnsaved()).toBe(0)
+    fake.service.saveProject.mockClear()
+    return { ...opened, ids }
+  }
+  const stored = (projects: ReturnType<typeof createFakeCanvas>['projects']) => [...projects.values()].map(({ name, document }) => [name, document.nodes.map(({ text }) => text)])
+
+  it('are written into an empty folder right away, once', async () => {
+    const { fake, controller, nodes } = await openStored()
+    fake.projects.clear()
+    await controller.checkFolder()
+    await settleWork()
+    expect(stored(fake.projects)).toEqual([['海报', ['海报']], ['菜单', ['菜单']]])
+    expect(controller.getState().projects).toHaveLength(2)
+    expect(nodes()).toHaveLength(1)
+    expect(controller.countUnsaved()).toBe(0)
+    await controller.checkFolder()
+    await settleWork()
+    expect(fake.projects.size).toBe(2)
+  })
+
+  it('count as unsaved when the folder has no room for them', async () => {
+    const { fake, controller } = await openStored()
+    fake.projects.clear()
+    fake.service.createProject.mockImplementation(async () => uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。'))
+    await controller.checkFolder()
+    expect(controller.countUnsaved()).toBe(2)
+    expect(controller.getState().unsaved.map(({ name, saveProblem }) => [name, saveProblem])).toEqual([['海报', 'failed'], ['菜单', 'failed']])
+  })
+
+  it.each([['older', 1], ['the same number of changes', 2]])('count as unsaved when the folder has another copy, %s, which is left alone', async (_name, revision) => {
+    const { fake, controller, ids: [first, second] } = await openStored()
+    const backup = { ...fake.projects.get(second)!, revision, document: { nodes: [], edges: [] } }
+    fake.projects.set(second, backup)
+    await controller.checkFolder()
+    await settleWork()
+    expect(controller.getState().unsaved.map(({ projectId, saveProblem }) => [projectId, saveProblem])).toEqual([[second, 'changed-elsewhere']])
+    expect(fake.projects.get(second)).toBe(backup)
+    expect(fake.projects.get(first)!.document.nodes).toHaveLength(1)
+    await controller.board.retrySave()
+    expect(stored(fake.projects)).toEqual([['海报', ['海报']], ['菜单', []], ['菜单（刚才画的）', ['菜单']]])
+    expect(controller.countUnsaved()).toBe(0)
+  })
+
+  it('are not written over another copy when something new was drawn in between', async () => {
+    const { fake, controller, ids: [, second] } = await openStored()
+    const backup = { ...fake.projects.get(second)!, document: { nodes: [], edges: [] } }
+    fake.projects.set(second, backup)
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'later', { x: 0, y: 0 })], []) }))
+    await controller.checkFolder()
+    // 到了自动存的时候也不盖。
+    await settleWork()
+    await controller.saveAll()
+    expect(fake.projects.get(second)).toBe(backup)
+    expect(controller.getState().board!.saveProblem).toBe('changed-elsewhere')
+  })
+
+  it('do not mistake their own half-written new file for another copy', async () => {
+    const { fake, controller } = await openStored()
+    fake.projects.clear()
+    const save = fake.service.saveProject.getMockImplementation()!
+    fake.service.saveProject.mockImplementation(async (input) => fake.projects.has(input.projectId) ? uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。') : save(input))
+    await controller.checkFolder()
+    expect(controller.getState().unsaved.map(({ saveProblem }) => saveProblem)).toEqual(['failed', 'failed'])
+    fake.service.saveProject.mockImplementation(save)
+    await controller.checkFolder()
+    expect(controller.countUnsaved()).toBe(0)
+    expect(stored(fake.projects)).toEqual([['海报', ['海报']], ['菜单', ['菜单']]])
+  })
+
+  it('are left as they are when it is still the same folder, or it cannot be read for a moment', async () => {
+    const { fake, controller, ids } = await openStored()
+    // 只是改过名字、删了又拿回来，内容还是手上这一份。
+    fake.projects.set(ids[0], { ...fake.projects.get(ids[0])!, revision: 9 })
+    await controller.checkFolder()
+    fake.service.openProject.mockImplementation(async () => uiErr('DAMAGED', '读不出来'))
+    await controller.checkFolder()
+    await settleWork()
+    expect(fake.service.saveProject).not.toHaveBeenCalled()
+    expect(fake.service.createProject).not.toHaveBeenCalled()
+    expect(controller.countUnsaved()).toBe(0)
   })
 })
 
