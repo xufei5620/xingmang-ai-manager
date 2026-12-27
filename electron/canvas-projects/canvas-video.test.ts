@@ -9,6 +9,7 @@ import { until } from '../until.test-support'
 import { plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { canvasServiceFixture, dataOf, hold, relayAnswer } from './canvas-service.test-support'
 import type { CanvasServiceOptions } from './canvas-service'
+import { outputMessages } from './canvas-turns'
 
 afterEach(async () => {
   vi.restoreAllMocks()
@@ -605,6 +606,56 @@ describe('canvas video', () => {
       expect(spares(f)).toEqual([])
     })
 
+    describe.each([
+      ['is gone', (file: string) => fs.rmSync(file)],
+      ['cannot be read', (file: string) => fs.writeFileSync(file, '{"version":1,')],
+    ])('and its entry in the ledger %s', (_label, spoil) => {
+      const entryOf = (f: Fixture): string => {
+        const ledger = path.join(f.userData, 'budget', 'v1')
+        const [entry, ...others] = fs.readdirSync(ledger, { recursive: true, encoding: 'utf8' }).filter((file) => file.includes('entries') && file.endsWith('.json'))
+        expect(others).toEqual([])
+        return path.join(ledger, entry)
+      }
+
+      it.each(['before', 'after'])('never calls the accepted clip unsent, and asks before paying again: folder chosen %s the restart', async (when) => {
+        const { f, opened, turn, other, pull } = await lost()
+        const { outputId } = turn.outputs[0]
+        await pull()
+        opened.host.dispose()
+        await f.idle(opened.host)
+        spoil(entryOf(f))
+        if (when === 'before') await f.inbox.mediaRoots.replaceLost(7, other)
+        let page = await startAgain(f, opened)
+        if (when === 'after') await f.inbox.mediaRoots.replaceLost(7, other)
+        f.answers.poll = completed
+        await f.idle(page.host)
+        const accepted = { outputId, status: 'unconfirmed', customerMessage: outputMessages.unconfirmedVideo }
+        expect(await listed(page)).toMatchObject([accepted])
+        page = await startAgain(f, page)
+        await f.idle(page.host)
+        expect(await listed(page)).toMatchObject([accepted])
+        expect(await listed(page)).toMatchObject([accepted])
+
+        // Looked up: without its entry nothing can be stored, so nothing is downloaded either.
+        dataOf(await page.service.checkOutput({ turnId: turn.turnId, outputId }))
+        await f.idle(page.host)
+        expect(await listed(page)).toMatchObject([accepted])
+        expect(f.asked.downloads).toBe(0)
+
+        const retry = f.input({ retryOutputId: outputId })
+        expect(await page.service.generateVideo(retry)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+        expect(f.sent).toHaveLength(1)
+        expect(spares(f)).toEqual([`${outputId}.json`])
+
+        f.answers.submit = () => relayAnswer({ id: 'task-unit-2', status: 'queued' })
+        dataOf(await page.service.generateVideo({ ...retry, startNew: true }))
+        await f.idle(page.host)
+        expect(f.sent).toHaveLength(2)
+        expect((await listed(page)).map(({ status }) => status).sort()).toEqual(['done', 'unconfirmed'])
+        expect(spares(f)).toEqual([`${outputId}.json`])
+      })
+    })
+
     it('shows it to nobody else and asks nothing for them', async () => {
       const { f, opened, other, pull } = await lost()
       await pull()
@@ -656,9 +707,12 @@ describe('canvas video', () => {
       const { f, opened, other, pull } = await lost()
       const folder = path.join(f.userData, 'canvas-videos', 'v1')
       const [file] = fs.readdirSync(folder, { recursive: true, encoding: 'utf8' }).filter((entry) => entry.endsWith('.json')).map((entry) => path.join(folder, entry))
+      await pull()
+      // The run that is over looks at it too, and would note it as well.
+      opened.host.dispose()
+      await f.idle(opened.host)
       const text = change(fs.readFileSync(file, 'utf8'))
       fs.writeFileSync(file, text)
-      await pull()
       const page = await startAgain(f, opened)
       await f.inbox.mediaRoots.replaceLost(7, other)
       expect(await listed(page)).toEqual([])
