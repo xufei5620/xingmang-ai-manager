@@ -101,7 +101,10 @@ function installFakeBridge() {
           listProjects: onDisk(async () => ok(disk.projects.filter(({ place }) => place === disk.place).map(summary).reverse())),
           listClassicProjects: async () => ok([]),
           listTurns: async ({ place }) => ok(place === 'video' ? disk.video?.turns ?? [] : []),
-          generateVideo: record('generateVideo', async ({ clientRequestId, prompt, ratio, seconds, resolution, firstFrameAssetId }) => {
+          generateVideo: record('generateVideo', async ({ clientRequestId, prompt, ratio, seconds, resolution, firstFrameAssetId, retryOutputId, startNew }) => {
+            // 跟主进程一样：扣没扣还说不准的那一段，没说「重新生成」不收。
+            const earlier = disk.video.turns.flatMap(({ outputs }) => outputs).find(({ outputId }) => outputId === retryOutputId)
+            if (earlier?.charge === 'unknown' && !startNew) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
             const turn = {
               turnId: clientRequestId, place: 'video', createdAt: new Date().toISOString(), prompt, modelId: 'h3', modelName: 'MiniMax H3 Base', ratio, resolution, referenceAssetIds: [],
               video: { seconds, ...(firstFrameAssetId ? { firstFrameAssetId } : {}) }, outputs: [{ outputId: crypto.randomUUID(), status: 'running' }],
@@ -905,6 +908,34 @@ export default function register({ check, open }) {
       await page.getByText('视频打不开，可能已经移走了').waitFor()
       await page.getByRole('button', { name: '截取画面' }).click()
       await page.getByText('没有截到画面，请看看这段视频能不能播放，再试一次。').waitFor()
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('double clicking a retry on the video page asks, and only a click on what was asked pays', async (page) => {
+    try {
+      await withinOneSecond(async () => {
+        await openVideoHost(page)
+        await videoSection(page).click()
+        await page.getByRole('textbox', { name: '描述你想生成的视频' }).fill('跑鞋')
+        await page.locator('.canvas-prompt-tools > .xm-button').click()
+        await page.locator('.canvas-video').getByText('正在生成').waitFor()
+        await settleVideo(page, { status: 'failed', charge: 'unknown' })
+        await page.locator('.canvas-video').getByRole('button', { name: '重试' }).waitFor()
+        await stopClicking(page)
+      }, async () => {
+        await page.locator('.canvas-video').getByRole('button', { name: '重试' }).click()
+        await startNew(page).click()
+      })
+      await unclear(page).getByRole('heading', { name: '上一次没有做成，可能已扣费' }).waitFor()
+      const asked = async () => (await called(page, 'generateVideo')).map(([input]) => input.startNew)
+      assert.deepEqual(await asked(), [undefined, undefined])
+      await stopClicking(page)
+      await startNew(page).dblclick()
+      await unclear(page).waitFor({ state: 'detached' })
+      await page.locator('.canvas-video').getByText('正在生成').waitFor()
+      assert.deepEqual(await asked(), [undefined, undefined, true])
     } finally {
       await closeVideoHost(page)
     }

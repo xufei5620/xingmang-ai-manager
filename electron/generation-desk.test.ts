@@ -617,13 +617,13 @@ describe('results that could not be saved', () => {
     const value = f.input()
     let answer = () => {}
     const arrived = new Promise<void>((resolve) => { answer = resolve })
-    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+    const { run: send, called } = watched(async (context: GenerationSendContext): Promise<GenerationReply> => {
       await arrived
       await context.note({ taskId: 'task-1' })
       return { kind: 'task' }
     })
     const running = f.desk.generate(7, value, send)
-    await vi.waitFor(() => expect(send).toHaveBeenCalled())
+    await Promise.race([called, running])
     f.relogin()
     f.state.userId = 8
     expect((await f.desk.list(8, f.projectId)).requests).toEqual([])
