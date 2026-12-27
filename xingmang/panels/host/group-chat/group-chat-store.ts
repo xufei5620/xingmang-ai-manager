@@ -81,6 +81,9 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   adopt(input: GroupChatAdoptInput): Promise<void>
   /** earlierFolder：恢复另存以前那个文件夹，不撤销现在这个。 */
   undo(groupId: string, earlierFolder?: boolean): Promise<void>
+  keepAsIs(groupId: string, noticeId: string): Promise<void>
+  /** 撤销结果窗口里，留着没动的那个文件。 */
+  showKept(groupId: string, relativePath: string): Promise<void>
   requestDelete(groupId: string): Promise<void>
   deleteGroup(groupId: string): Promise<void>
   closeDialog(): void
@@ -455,7 +458,18 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       // 全都恢复了就说一声，有没动的才摆出来给客户看是哪几个。
       const clean = kept.length === 0 && blocked.length === 0
       set({ dialog: clean ? null : { kind: 'undo', groupId, earlierFolder, restored, kept, blocked } })
-      if (clean) notify({ text: earlierFolder ? `已将 ${restored} 个文件改回写入前的内容` : `已撤销，恢复了 ${restored} 个文件` })
+      // 刚才读不了的重看了一遍，还要客户定：横条已经换了说法。
+      const { unrestoredFiles, earlierFolder: waiting } = result.data.group
+      if (clean && restored === 0 && (earlierFolder ? waiting !== null : unrestoredFiles.length > 0)) return
+      if (clean && restored === 0) notify({ text: '没有需要改回的文件' })
+      else if (clean) notify({ text: earlierFolder ? `已将 ${restored} 个文件改回写入前的内容` : `已撤销，恢复了 ${restored} 个文件` })
+    }),
+
+    keepAsIs: (groupId, keepNoticeId) => once('undo', async () => {
+      const result = await ask(() => domain.undoAdoption({ groupId, keepNoticeId }), '保存失败，请重试')
+      if (!result) return
+      place(result.data.group)
+      notify({ text: '已保留现状' })
     }),
 
     requestDelete: (groupId) => once(`delete/${groupId}`, async () => {
@@ -471,6 +485,10 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     show: (groupId, relativePath, version) => once('show', async () => {
       await ask(() => domain.showInFolder({ groupId, ...(relativePath === undefined ? {} : { relativePath }), ...(version ? { version } : {}) }), '文件夹打开失败，请重试')
+    }, false),
+
+    showKept: (groupId, relativePath) => once('show', async () => {
+      await ask(() => domain.showInFolder({ groupId, relativePath, kept: true }), '文件夹打开失败，请重试')
     }, false),
 
     pictureOf(groupId, version, device) {

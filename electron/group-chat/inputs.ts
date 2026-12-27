@@ -110,9 +110,10 @@ export function parseGroupInput(value: unknown): GroupChatGroupInput {
 }
 
 export function parseUndoInput(value: unknown): GroupChatUndoInput {
-  const { earlierFolder } = record(value)
+  const { earlierFolder, keepNoticeId } = record(value)
   if (earlierFolder !== undefined && earlierFolder !== true) return fail()
-  return { ...parseGroupInput(value), ...(earlierFolder ? { earlierFolder } : {}) }
+  if (keepNoticeId !== undefined && !isGroupId(keepNoticeId)) return fail()
+  return { ...parseGroupInput(value), ...(earlierFolder ? { earlierFolder } : {}), ...(keepNoticeId === undefined ? {} : { keepNoticeId }) }
 }
 
 export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInput {
@@ -122,13 +123,15 @@ export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInp
 
 export function parseShowInFolderInput(value: unknown): GroupChatShowInFolderInput {
   const input = record(value)
-  const { relativePath } = input
+  const { relativePath, kept } = input
   if (relativePath !== undefined && !isSafeRelativePath(relativePath)) return fail()
   if (input.version !== undefined && relativePath === undefined) return fail()
+  if (kept !== undefined && (kept !== true || relativePath === undefined || input.version !== undefined)) return fail()
   return {
     groupId: parseGroupId(input.groupId),
     ...(relativePath === undefined ? {} : { relativePath }),
     ...(input.version === undefined ? {} : { version: references([input.version])[0] }),
+    ...(kept ? { kept } : {}),
   }
 }
 

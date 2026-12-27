@@ -224,9 +224,13 @@ describe('adopting a version', () => {
     // 断电那一刻的样子：账本还是 applying，b 没换上，旁边留着半份。
     fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, phase: 'applying' }))
     fs.writeFileSync(path.join(target, 'b'), 'old')
-    fs.writeFileSync(path.join(target, '.0f8fad5b-d9cb-469f-a165-70867728950e.xingmang.tmp'), 'ha')
+    const { temporary = '' } = journal.operations.find((operation) => operation.path === 'b') ?? {}
+    fs.writeFileSync(path.join(target, temporary), 'ha')
+    // 名字一个样、账上没有的，可能是另一个群聊正在写的。
+    const other = '.0f8fad5b-d9cb-469f-a165-70867728950e.xingmang.tmp'
+    fs.writeFileSync(path.join(target, other), 'other')
     expect((await recoverAdoption(adoptionRoot)).journal?.phase).toBe('reverted')
-    expect(listTarget()).toEqual(['a', 'b'])
+    expect(listTarget()).toEqual([other, 'a', 'b'])
     expect([read('a'), read('b')]).toEqual(['old', 'old'])
     expect((await readJournal(adoptionRoot))?.phase).toBe('reverted')
   })

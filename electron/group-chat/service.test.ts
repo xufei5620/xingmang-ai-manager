@@ -1234,7 +1234,7 @@ describe('a project folder that is gone', () => {
     await view(groupId)
     plugIn()
     expect(fs.readFileSync(page, 'utf8')).toBe('new')
-    await vi.waitFor(async () => expect((await view(groupId)).earlierFolder).toEqual({ name: 'shop', unrestoredFiles: ['index.html'], reason: 'changed' }))
+    await vi.waitFor(async () => expect((await view(groupId)).earlierFolder).toEqual({ noticeId: expect.any(String), name: 'shop', unrestoredFiles: ['index.html'], reason: 'changed' }))
     expect(fs.readFileSync(page, 'utf8')).toBe('new')
     expect(data(await service.undoAdoption({ groupId, earlierFolder: true }))).toMatchObject({ restored: 1, kept: [], blocked: [] })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')

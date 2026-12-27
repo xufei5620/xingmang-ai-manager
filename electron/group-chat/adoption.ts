@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
+import { removeTree } from '../remove-tree'
 import {
   assertNoReparseComponents,
   assertSafeDataFile,
@@ -96,13 +97,17 @@ function assertWritableName(root: string, relativePath: string): void {
   }
 }
 
+function isLockedError(error: unknown): boolean {
+  return ['EBUSY', 'EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')
+}
+
 /** 出错时说出是哪个位置。只说「保存失败」，客户不知道该动哪个文件。 */
 async function locate<TResult>(root: string, relativePath: string, work: () => Promise<TResult>): Promise<TResult> {
   try {
     return await work()
   } catch (error) {
     if (error instanceof GroupChatError || isOutOfSpaceError(error)) throw error
-    if (['EBUSY', 'EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+    if (isLockedError(error)) {
       throw new GroupChatError('FILE_IN_USE', `“${relativePath}”正被其他软件占用，或没有读写权限，请处理后重试`)
     }
     const stats = fs.lstatSync(resolveInside(root, relativePath), { throwIfNoEntry: false })
@@ -282,6 +287,8 @@ interface JournalOperation {
   readonly backup: string | null
   /** 原来那份的权限。备份放开过只读，退回去时照这个恢复。以前记的没有这一项。 */
   readonly mode?: number
+  /** 写和退这个文件时用的临时文件叫什么，跟它在同一个文件夹里。断电留下的照这个名字清，别的一个不碰。 */
+  readonly temporary?: string
 }
 
 export interface AdoptionJournal {
@@ -317,6 +324,7 @@ function isOperation(value: unknown): value is JournalOperation {
   const operation = value as Record<string, unknown>
   return isSafeRelativePath(operation.path) && isFingerprint(operation.before) && isFingerprint(operation.after)
     && (operation.backup === null ? operation.before === null : typeof operation.backup === 'string' && /^\d+$/.test(operation.backup))
+    && (operation.temporary === undefined || (typeof operation.temporary === 'string' && temporaryName.test(operation.temporary)))
     && (operation.mode === undefined || (Number.isInteger(operation.mode) && Number(operation.mode) >= 0 && Number(operation.mode) <= 0o777))
 }
 
@@ -327,13 +335,17 @@ function isFolderIdentity(value: unknown): value is FolderIdentity {
 }
 
 /** 写入记录读得到、内容却坏了，再读多少次也一样。被占用读不了的不算。 */
-export class DamagedJournalError extends Error {}
+export class DamagedJournalError extends GroupChatError {
+  constructor() {
+    super('STORAGE_FAILED', '写入记录已损坏，无法继续写入或撤销。请删除该群聊后重新开始')
+  }
+}
 
 function parseJournal(text: string): Partial<AdoptionJournal> | null {
   try {
     return JSON.parse(text) as Partial<AdoptionJournal> | null
   } catch {
-    throw new DamagedJournalError('写入记录无效')
+    throw new DamagedJournalError()
   }
 }
 
@@ -348,7 +360,7 @@ export async function readJournal(adoptionRoot: string): Promise<AdoptionJournal
     || !Array.isArray(value.operations) || !value.operations.every(isOperation)
     || !Array.isArray(value.createdDirectories) || !value.createdDirectories.every((name) => isSafeRelativePath(name))
     || !isLedger(value.ledgerBefore) || !isLedger(value.ledgerAfter)
-  ) throw new DamagedJournalError('写入记录无效')
+  ) throw new DamagedJournalError()
   return value as AdoptionJournal
 }
 
@@ -427,11 +439,15 @@ async function flushTouchedDirectories(root: string, operations: readonly Journa
   }
 }
 
+function createTemporaryName(): string {
+  return `.${randomUUID()}${temporarySuffix}`
+}
+
 /** 把 source 放到项目里的 relativePath 上，那里必须还是 expected 的样子。 */
-async function placeFile(root: string, relativePath: string, source: string, digest: string, expected: Fingerprint, restoredMode?: number): Promise<void> {
+async function placeFile(root: string, { path: relativePath, temporary: temporaryFile = createTemporaryName() }: JournalOperation, source: string, digest: string, expected: Fingerprint, restoredMode?: number): Promise<void> {
   const target = resolveInside(root, relativePath)
   const before = await assertUnchanged(root, relativePath, expected)
-  const temporary = path.join(path.dirname(target), `.${randomUUID()}${temporarySuffix}`)
+  const temporary = path.join(path.dirname(target), temporaryFile)
   const mode = before ? Number(before.mode & 0o777n) : restoredMode
   const readOnly = mode !== undefined && (mode & 0o200) === 0
   let current = before
@@ -489,7 +505,8 @@ export async function inspectTarget(journal: AdoptionJournal): Promise<FolderVer
   const verdict = compareFolders(journal.targetFolder, found)
   if (verdict !== 'unsure') return verdict
   for (const { path: name, before, after } of journal.operations) {
-    const digest = await fingerprint(journal.targetRoot, name).then((file) => file.digest, () => null)
+    // 正被占用、读不了的说不准，不能当成对不上。
+    const digest = await fingerprint(journal.targetRoot, name).then((file) => file.digest, (error: unknown) => isLockedError(error) ? before ?? after : null)
     if (digest !== null && (digest === before || digest === after)) return 'unsure'
   }
   return 'other'
@@ -517,7 +534,7 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, 
       if (operation.before === null) await deleteFile(targetRoot, operation.path, now)
       else if (operation.backup !== null) {
         ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
-        await placeFile(targetRoot, operation.path, backupPath(adoptionRoot, operation.backup), operation.before, now, operation.mode)
+        await placeFile(targetRoot, operation, backupPath(adoptionRoot, operation.backup), operation.before, now, operation.mode)
       }
       restored += 1
     } catch {
@@ -626,7 +643,7 @@ export async function applyAdoption(input: {
       return found
     })
     input.onProgress?.((index + 1) / resolved.operations.length / 2)
-    operations.push({ path: operation.path, before: operation.before, after: operation.file?.sha256 ?? null, backup, ...(before ? { mode: Number(before.mode & 0o777n) } : {}) })
+    operations.push({ path: operation.path, before: operation.before, after: operation.file?.sha256 ?? null, backup, temporary: createTemporaryName(), ...(before ? { mode: Number(before.mode & 0o777n) } : {}) })
     if (operation.file) for (const directory of missingDirectories(targetRoot, operation.path)) createdDirectories.add(directory)
   }
   // 备份真的落了盘才记账、才动客户的文件，不然断电以后两边都没有。
@@ -644,12 +661,12 @@ export async function applyAdoption(input: {
   await writeJournal(adoptionRoot, journal)
   let started = 0
   try {
-    for (const operation of resolved.operations) {
+    for (const [index, operation] of resolved.operations.entries()) {
       if (!isStillThere(targetRoot, targetFolder)) throw new GroupChatError('FOLDER_UNAVAILABLE')
       started += 1
       if (operation.file) {
         ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
-        await placeFile(targetRoot, operation.path, input.resolveSource(operation.file), operation.file.sha256, operation.before)
+        await placeFile(targetRoot, operations[index], input.resolveSource(operation.file), operation.file.sha256, operation.before)
       } else await deleteFile(targetRoot, operation.path, operation.before)
       input.onProgress?.(0.5 + started / operations.length / 2)
     }
@@ -694,23 +711,22 @@ export async function undoAdoption(adoptionRoot: string): Promise<RevertResult &
   return { ...result, journal: undone }
 }
 
-/** 断电时正在写的那一份半成品，留在客户的项目里就成了莫名其妙的文件。 */
-async function removeLeftoverTemporaries(journal: AdoptionJournal): Promise<void> {
-  const directories = new Set(journal.operations.map((operation) => path.dirname(resolveInside(journal.targetRoot, operation.path))))
-  for (const directory of directories) {
+/** 断电时正在写的那一份半成品，留在客户的项目里就成了莫名其妙的文件。只清账上记着名字的。 */
+async function removeLeftoverTemporaries({ targetRoot, operations }: AdoptionJournal): Promise<void> {
+  for (const { path: name, temporary } of operations) {
+    if (temporary === undefined) continue
+    const leftover = path.join(path.dirname(resolveInside(targetRoot, name)), temporary)
     try {
-      assertNoReparseComponents(directory, '项目文件')
-      for (const name of await fs.promises.readdir(directory)) {
-        if (temporaryName.test(name)) await fs.promises.rm(path.join(directory, name), { force: true })
-      }
+      assertNoReparseComponents(path.dirname(leftover), '项目文件')
+      if (assertSafeDataFile(leftover, '项目文件')) await fs.promises.rm(leftover, { force: true })
     } catch {
       // 文件夹可能已经被客户删了或挪走，那里也就没有要收拾的。
     }
   }
 }
 
-/** 没退的原因。missing：文件夹不在或换了别的；unsure：认不准；changed：客户可能动过，等客户点；busy：动手了但没弄成。 */
-export type HoldReason = 'missing' | 'unsure' | 'changed' | 'busy'
+/** 没退的原因。missing：文件夹不在或换了别的；unsure：认不准；changed：客户可能动过，等客户点；locked：读不了，还没动手；busy：动手了但没弄成。 */
+export type HoldReason = 'missing' | 'unsure' | 'changed' | 'locked' | 'busy'
 
 export interface RecoverResult extends RevertResult {
   readonly journal: AdoptionJournal | null
@@ -718,12 +734,14 @@ export interface RecoverResult extends RevertResult {
   readonly reason: HoldReason | null
 }
 
-/** 账上每个文件现在是什么样：写入前的、写入后的，还是两样都不是。读不了的也算不是。 */
-async function readProgress(journal: AdoptionJournal): Promise<ReadonlyArray<{ readonly path: string; readonly state: 'before' | 'after' | 'neither' }>> {
-  const progress: Array<{ path: string; state: 'before' | 'after' | 'neither' }> = []
+type FileState = 'before' | 'after' | 'neither' | 'locked'
+
+/** 账上每个文件现在是什么样：写入前的、写入后的，还是两样都不是。locked 是正被占用、读不了。 */
+async function readProgress(journal: AdoptionJournal): Promise<ReadonlyArray<{ readonly path: string; readonly state: FileState }>> {
+  const progress: Array<{ path: string; state: FileState }> = []
   for (const { path: name, before, after } of journal.operations) {
-    const digest = await fingerprint(journal.targetRoot, name).then((file) => file.digest, () => undefined)
-    progress.push({ path: name, state: digest === before ? 'before' : digest === after ? 'after' : 'neither' })
+    const digest = await fingerprint(journal.targetRoot, name).then((file) => file.digest, (error: unknown) => isLockedError(error) ? 'locked' as const : undefined)
+    progress.push({ path: name, state: digest === 'locked' ? 'locked' : digest === before ? 'before' : digest === after ? 'after' : 'neither' })
   }
   return progress
 }
@@ -747,11 +765,13 @@ export async function recoverAdoption(adoptionRoot: string, options: { readonly 
   if (!confirmed) {
     const progress = await readProgress(journal)
     const remaining = progress.filter(({ state }) => state !== 'before').map((file) => file.path)
+    if (progress.some(({ state }) => state === 'locked')) return hold('locked', remaining)
     if (verdict === 'unsure') return hold('unsure', remaining)
     // 全写完了，只差记一笔：断电正好落在那一刻，或者客户自己补齐了。记成写完，要退客户可以点撤销。
     if (progress.length > 0 && progress.every(({ state }) => state === 'after')) {
       const applied: AdoptionJournal = { ...journal, phase: 'applied' }
       await writeJournal(adoptionRoot, applied)
+      await removeLeftoverTemporaries(journal)
       return { journal: applied, restored: 0, changed: [], blocked: [], reason: null }
     }
     if (progress.some(({ state }) => state === 'neither') || (savedElsewhere && remaining.length > 0)) return hold('changed', remaining)
@@ -762,4 +782,21 @@ export async function recoverAdoption(adoptionRoot: string, options: { readonly 
   const reverted: AdoptionJournal = { ...journal, phase: journal.phase === 'undoing' ? 'undone' : 'reverted' }
   await writeJournal(adoptionRoot, reverted)
   return { ...result, journal: reverted, reason: null }
+}
+
+/**
+ * 客户说就这样留着：先销账，再删写入前的备份，项目里的文件一个都不碰，只清掉断电留下的临时文件。
+ * 文件夹又不在了、换了别的，客户看到的已经不是现在的样子，不销。
+ */
+export async function keepAdoptionAsIs(adoptionRoot: string): Promise<void> {
+  const journal = await readJournal(adoptionRoot)
+  if (journal?.phase !== 'applying' && journal?.phase !== 'undoing') throw new GroupChatError('ADOPTION_NOT_FOUND')
+  const verdict = await inspectTarget(journal)
+  if (verdict === 'gone' || verdict === 'other') throw new GroupChatError('FOLDER_UNAVAILABLE')
+  await writeJournal(adoptionRoot, { ...journal, phase: journal.phase === 'undoing' ? 'undone' : 'reverted' })
+  await removeLeftoverTemporaries(journal)
+  const backup = path.join(adoptionRoot, 'backup')
+  assertNoReparseComponents(backup, '写入记录')
+  // 账已经销了，没删干净的跟着群聊一起删。
+  await removeTree(backup).catch(() => undefined)
 }

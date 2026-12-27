@@ -232,13 +232,35 @@ function describeHold(reason: NonNullable<GroupChatView['unrestoredReason']>): s
   return '文件可能正在使用，请关闭后重试'
 }
 
+/** 正在使用的关掉软件就能改回，文件夹找不到的看不到现在什么样，都不给「保留现状」。 */
+export function canKeepAsIs(reason: GroupChatView['unrestoredReason']): boolean {
+  return reason === 'unsure' || reason === 'changed'
+}
+
 /** 说清楚是改回去，不是接着写完。 */
 export function restoreLabel(reason: GroupChatView['unrestoredReason']): string {
-  return reason === 'unsure' || reason === 'changed' ? '改回写入前' : '重试'
+  return canKeepAsIs(reason) ? '改回写入前' : '重试'
 }
 
 export function describeEarlierFolder({ name, unrestoredFiles, reason }: NonNullable<GroupChatView['earlierFolder']>): string {
   return `“${name}”上次写入未完成，${unrestoredFiles.length} 个文件尚未改回写入前的内容。${describeHold(reason)}`
+}
+
+export interface UnrestoredNotice {
+  readonly noticeId: string | null
+  readonly text: string
+  readonly files: ReadonlyArray<string>
+  readonly reason: GroupChatView['unrestoredReason']
+  readonly earlierFolder: boolean
+}
+
+/** 现在用着的文件夹在前，另存以前的那个在后。 */
+export function listUnrestored(group: GroupChatView): ReadonlyArray<UnrestoredNotice> {
+  const { unrestoredFiles, unrestoredNoticeId, unrestoredReason, earlierFolder } = group
+  return [
+    ...(unrestoredFiles.length > 0 ? [{ noticeId: unrestoredNoticeId, text: describeUnrestored(group), files: unrestoredFiles, reason: group.folder.missing ? 'missing' as const : unrestoredReason, earlierFolder: false }] : []),
+    ...(earlierFolder ? [{ noticeId: earlierFolder.noticeId, text: describeEarlierFolder(earlierFolder), files: earlierFolder.unrestoredFiles, reason: earlierFolder.reason, earlierFolder: true }] : []),
+  ]
 }
 
 export function describeAttachments(attachments: GroupChatView['attachments']): string | undefined {
