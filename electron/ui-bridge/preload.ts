@@ -227,7 +227,7 @@ const uiDomainMethods = {
   avatars: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars'],
 
   // API Key（access）
-  access: ['list', 'listModelScopes', 'create', 'enable', 'remove', 'copyContent', 'copyAddress', 'test'],
+  access: ['list', 'listModelScopes', 'create', 'changeQuota', 'enable', 'remove', 'copyContent', 'copyAddress', 'test'],
 
   // 占用空间、工具配置备份、运行日志（deviceData）
   deviceData: ['getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs', 'readLicenses'],

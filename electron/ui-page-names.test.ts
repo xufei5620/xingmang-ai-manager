@@ -322,6 +322,16 @@ function fileMatches(pattern: string, file: string): boolean {
 
 afterEach(() => setPageNamesUi('classic'))
 
+it('points exhausted keys to the 1.0 allowance editor only in the new interface', () => {
+  setPageNamesUi('1.0')
+  for (const text of [uiPageNames().keys.raiseLimit, uiPageNames().keys.raiseToolLimit]) {
+    expect(text).toContain('设置 › API Key')
+    expect(text).toContain('改额度')
+  }
+  setPageNamesUi('classic')
+  expect(uiPageNames().keys.raiseToolLimit).toContain('每个工具的额度上限')
+})
+
 describe('page names in what the main process says', () => {
   it('sends a customer of the new interface only to pages and buttons it really has', async () => {
     const said = await sentences('1.0')

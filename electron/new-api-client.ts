@@ -7,7 +7,7 @@ import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, managedK
 import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, buildAccountKeyName, utf8Length } from './catalog'
 import { resolveChineseServerMessage } from './new-api-messages'
 import { classifyNetworkFailure, isProxyAuthFailure, isServiceUnavailableResponse, networkFailureCode, networkFailureMessages, proxyAuthRequiredMessage, proxyAuthRequiredStatus, type NetworkFailureReason } from './network-failure'
-import type { RelayBackendCapabilities, RelayBackendClient, RelayNotice, RelayNoticeBulletin, RelayNoticeBulletinType, RelayNoticeReadMode } from './relay-backend'
+import type { KeyQuotaChangeInput, KeyQuotaChangeResult, RelayBackendCapabilities, RelayBackendClient, RelayNotice, RelayNoticeBulletin, RelayNoticeBulletinType, RelayNoticeReadMode } from './relay-backend'
 import { relaySites } from './relay-sites'
 import { carryRequestDiagnostics, noteRequestDiagnostics, requestDiagnosticsOf, responseDiagnostics, type RequestDiagnostics } from './request-diagnostics'
 import { parseNewApiUsagePricing, parseUsageBillingSource } from './usage-pricing-parser'
@@ -2479,6 +2479,25 @@ function parseMaskedTokenKey(value: unknown): string {
     : ''
 }
 
+// 编辑不能用列表的展示默认值。只取 UpdateToken 会覆盖的字段和恢复判断用的状态，不复制 key。
+function quotaChangeRecord(data: unknown, id: number, owner: number) {
+  if (!isRecord(data) || data.id !== id || (data.user_id !== undefined && data.user_id !== owner)
+    || typeof data.status !== 'number' || ![1, 2, 3, 4].includes(data.status)
+    || typeof data.name !== 'string' || typeof data.group !== 'string'
+    || typeof data.expired_time !== 'number' || !Number.isSafeInteger(data.expired_time)
+    || (data.expired_time !== -1 && data.expired_time <= 0)
+    || typeof data.remain_quota !== 'number' || !Number.isSafeInteger(data.remain_quota)
+    || typeof data.unlimited_quota !== 'boolean' || typeof data.model_limits_enabled !== 'boolean'
+    || typeof data.model_limits !== 'string' || (typeof data.allow_ips !== 'string' && data.allow_ips !== null)
+    || typeof data.cross_group_retry !== 'boolean') return null
+  return {
+    id, status: data.status, name: data.name, group: data.group, expired_time: data.expired_time,
+    remain_quota: data.remain_quota, unlimited_quota: data.unlimited_quota,
+    model_limits_enabled: data.model_limits_enabled, model_limits: data.model_limits,
+    allow_ips: data.allow_ips, cross_group_retry: data.cross_group_retry,
+  }
+}
+
 export function parseAccountKey(payload: unknown): NewApiAccountKey | null {
   if (!isRecord(payload)) return null
   const id = asFiniteNumber(payload.id, Number.NaN)
@@ -4314,6 +4333,48 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     })
   )
 
+  const changeKeyQuota = async (input: KeyQuotaChangeInput, assertCurrent: () => void): Promise<KeyQuotaChangeResult> => {
+    if (!input || !Number.isSafeInteger(input.id) || input.id <= 0 || typeof input.unlimitedQuota !== 'boolean'
+      || !Number.isSafeInteger(input.remainQuota) || (input.unlimitedQuota ? input.remainQuota !== 0 : input.remainQuota <= 0)) return 'refused'
+    const { id, remainQuota, unlimitedQuota } = input
+    return withReadSession(async (current): Promise<KeyQuotaChangeResult> => {
+      const read = async () => {
+        const raw = await performRequest(ctx, tokenIdPath(id), { method: 'GET', headers: authHeaders(current) }, '密钥读取')
+        return quotaChangeRecord(unwrapEnvelope(raw, '密钥读取', [current.accessToken]), id, current.userId)
+      }
+      // 只有写入前的读取能走登录续期重试。写入和后续确认都必须就地收口，不能让一次 401 重跑整个操作。
+      const write = async (path: string, body: object): Promise<'saved' | 'refused' | 'unconfirmed'> => {
+        assertCurrent()
+        const raw = await performRequestOnce(ctx, path, { method: 'PUT', body, headers: authHeaders(current) }, '密钥更新').catch(() => null)
+        assertCurrent()
+        if (!raw || !raw.ok || !isRecord(raw.payload)) return 'unconfirmed'
+        if (raw.payload.success === false) return 'refused'
+        return raw.payload.success === true ? 'saved' : 'unconfirmed'
+      }
+      assertCurrent()
+      const before = await read()
+      assertCurrent()
+      if (!before) return 'refused'
+      const { status, ...fields } = before
+      const result = await write(tokenCollectionPath, {
+        ...fields, remain_quota: unlimitedQuota ? fields.remain_quota : remainQuota, unlimited_quota: unlimitedQuota,
+      })
+      if (result !== 'saved') return result
+      const after = await read().catch(() => null)
+      assertCurrent()
+      if (!after || after.unlimited_quota !== unlimitedQuota || (!unlimitedQuota && after.remain_quota !== remainQuota)) return 'unconfirmed'
+      const expired = (seconds: number) => seconds !== -1 && seconds <= Math.floor(Date.now() / 1000)
+      if (status !== 4 || after.status === 2 || after.status === 3 || expired(fields.expired_time) || expired(after.expired_time)) return 'saved'
+      if (after.status === 1) return 'enabled'
+      // 通用 enableKey 也能开启用户手动停用的密钥。这里只接受两次读取都仍为额度用完。
+      if (await write(`${tokenCollectionPath}?status_only=true`, { id, status: 1 }) !== 'saved') return 'needs-enable'
+      const final = await read().catch(() => null)
+      assertCurrent()
+      return final?.status === 1 && !expired(final.expired_time) && (final.unlimited_quota || final.remain_quota > 0)
+        ? 'enabled' : 'needs-enable'
+    })
+  }
+
   // The server refuses an enable only while the key is still marked expired
   // (status 3) or used up (status 4) AND is still past its expiry / out of
   // quota. A key someone disabled (status 2) after its expiry or quota had
@@ -4748,6 +4809,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     revokeKey,
     createKey,
     updateKey,
+    changeKeyQuota,
     enableKey,
     changePassword,
     listLoginSessions,

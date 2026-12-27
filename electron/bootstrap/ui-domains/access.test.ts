@@ -55,15 +55,91 @@ function createFixture({ keys = [accountKey()], cached = [] as unknown[], backen
 }
 
 describe('access domain', () => {
+  const change = { entryId: '11', sessionRevision: 3, remainingAmount: 2.25, unlimited: false }
+
+  it('lists remaining dollars separately from spending, unlimited and unknown amounts', async () => {
+    const keys = [
+      accountKey({ name: 'xingmang-desktop-codex', status: 4, remainQuota: 0, unlimitedQuota: false }),
+      accountKey({ id: 12, remainQuota: 625_000, unlimitedQuota: false }),
+      accountKey({ id: 13 }),
+    ]
+    const f = createFixture({ keys })
+    await expect(f.service.list()).resolves.toMatchObject({ ok: true, data: { sessionRevision: 3, entries: [
+      { remainingAmount: 0, unlimited: false, status: 'exhausted' },
+      { remainingAmount: 1.25, unlimited: false },
+      { remainingAmount: null, unlimited: true },
+    ] } })
+    f.client.getBalance.mockRejectedValueOnce(new Error('offline'))
+    await expect(f.service.list()).resolves.toMatchObject({ ok: true, data: { entries: [
+      { remainingAmount: null, unlimited: false }, { remainingAmount: null, unlimited: false }, { unlimited: true },
+    ] } })
+  })
+
+  it('changes the remaining allowance of an automatic key with the fresh site ratio and keeps the enable result', async () => {
+    const changeKeyQuota = vi.fn(async () => 'enabled')
+    const f = createFixture({ keys: [accountKey({ name: 'xingmang-desktop-codex', status: 4 })], backend: { changeKeyQuota } })
+    await f.service.list()
+    f.client.getBalance.mockResolvedValueOnce({ quotaPerUnit: 1_000 })
+    await expect(f.service.changeQuota(change)).resolves.toEqual({ ok: true, data: { outcome: 'enabled' } })
+    expect(changeKeyQuota).toHaveBeenCalledExactlyOnceWith({ id: 11, remainQuota: 2250, unlimitedQuota: false }, expect.any(Function))
+    expect(f.client.enableKey).not.toHaveBeenCalled()
+    expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'access-changed', sessionRevision: 3 })
+    changeKeyQuota.mockResolvedValueOnce('needs-enable')
+    await expect(f.service.changeQuota({ ...change, unlimited: true, remainingAmount: null })).resolves.toEqual({ ok: true, data: { outcome: 'needs-enable' } })
+    expect(changeKeyQuota).toHaveBeenLastCalledWith({ id: 11, remainQuota: 0, unlimitedQuota: true }, expect.any(Function))
+  })
+
+  it('leaves dollar amounts as entered on the historical site and never retries an uncertain write', async () => {
+    const changeKeyQuota = vi.fn(async () => 'saved')
+    const f = createFixture({ backend: { getActiveSiteId: () => 'solov-api', changeKeyQuota } })
+    await expect(f.service.changeQuota(change)).resolves.toEqual({ ok: true, data: { outcome: 'saved' } })
+    expect(changeKeyQuota).toHaveBeenCalledExactlyOnceWith({ id: 11, remainQuota: 2.25, unlimitedQuota: false }, expect.any(Function))
+    changeKeyQuota.mockResolvedValueOnce('unconfirmed').mockRejectedValueOnce(new Error('timeout'))
+    for (const expectedCalls of [2, 3]) {
+      await expect(f.service.changeQuota(change)).resolves.toMatchObject({ ok: false, error: { code: 'UNCONFIRMED', retryable: false } })
+      expect(changeKeyQuota).toHaveBeenCalledTimes(expectedCalls)
+      expect(f.events).toHaveBeenCalledTimes(expectedCalls)
+    }
+  })
+
+  it('rejects malformed inputs and refuses missing conversion data, stale sessions and late writes', async () => {
+    const parse = accessDomain.methods.changeQuota.input
+    expect(parse(change)).toEqual(change)
+    for (const remainingAmount of [0, -1, null, NaN, Infinity, '', '2', {}, undefined]) {
+      expect(() => parse({ ...change, remainingAmount })).toThrow()
+    }
+    for (const invalid of [{ entryId: '01' }, { unlimited: true }, { unlimited: 'false' }, { sessionRevision: -1 }, { status: 1 }]) {
+      expect(() => parse({ ...change, ...invalid })).toThrow()
+    }
+    const changeKeyQuota = vi.fn(async () => 'saved')
+    const f = createFixture({ backend: { changeKeyQuota } })
+    await expect(f.service.changeQuota({ ...change, sessionRevision: 2 })).resolves.toMatchObject({ ok: false })
+    f.client.getBalance.mockRejectedValueOnce(new Error('offline'))
+    await expect(f.service.changeQuota(change)).resolves.toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    await expect(f.service.changeQuota({ ...change, remainingAmount: 1e-20 })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED' } })
+    f.client.getBalance.mockImplementationOnce(async () => { f.switchAway(); return { quotaPerUnit: 10 } })
+    await expect(f.service.changeQuota(change)).resolves.toMatchObject({ ok: false })
+    expect(changeKeyQuota).not.toHaveBeenCalled()
+    expect(f.events).not.toHaveBeenCalled()
+  })
+
+  it('discards a late response and never enables through the generic action', async () => {
+    const f = createFixture({ backend: { changeKeyQuota: async () => { f.switchAway(); return 'needs-enable' } } })
+    await expect(f.service.changeQuota(change)).resolves.toMatchObject({ ok: false })
+    expect(f.events).not.toHaveBeenCalled()
+    expect(f.client.enableKey).not.toHaveBeenCalled()
+  })
+
   it('lists the last characters and the amount, never the content or the masked value', async () => {
     const f = createFixture({ keys: [accountKey(), accountKey({ id: 12, status: 3, expiredAt: '2026-12-20T00:00:00.000Z' })] })
     const result = await f.service.list()
     expect(result).toEqual({ ok: true, data: {
       entries: [
-        { entryId: '11', name: '编辑器', tail: '7f2a', usedAmount: 3.2, status: 'enabled', expiresAt: null },
-        { entryId: '12', name: '编辑器', tail: '7f2a', usedAmount: 3.2, status: 'expired', expiresAt: '2026-12-20T00:00:00.000Z' },
+        { entryId: '11', name: '编辑器', tail: '7f2a', usedAmount: 3.2, remainingAmount: null, unlimited: true, status: 'enabled', expiresAt: null },
+        { entryId: '12', name: '编辑器', tail: '7f2a', usedAmount: 3.2, remainingAmount: null, unlimited: true, status: 'expired', expiresAt: '2026-12-20T00:00:00.000Z' },
       ],
       incomplete: false,
+      sessionRevision: 3,
       canEnable: true,
     } })
     expect(JSON.stringify(result)).not.toContain('sk-')

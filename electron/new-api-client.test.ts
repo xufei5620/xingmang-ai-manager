@@ -3276,6 +3276,101 @@ describe('createKey', () => {
   })
 })
 
+describe('changeKeyQuota', () => {
+  const input = { id: 42, remainQuota: 125, unlimitedQuota: false }
+  const fields = { name: ' 现在的名字 ', expired_time: -1, model_limits_enabled: true,
+    model_limits: 'model-1', allow_ips: '192.0.2.1', group: 'other', cross_group_retry: true }
+  const record = { ...fields, id: 42, status: 4, remain_quota: 0, unlimited_quota: false, key: 'masked' }
+  const reply = (data: unknown) => jsonResponse({ success: true, data })
+  const updated = { ...record, remain_quota: input.remainQuota }
+  async function prepare() {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    const writes = () => fetchImpl.mock.calls.filter(([, init]) => init?.method === 'PUT')
+      .map(([url, init]) => [new URL(String(url)).search, JSON.parse(String(init?.body))])
+    return { fetchImpl, change: client.changeKeyQuota!, writes }
+  }
+
+  it('preserves the latest overwrite fields verbatim and verifies each write before reporting recovery', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    for (const data of [record, {}, updated, {}, { ...updated, status: 1 }]) fetchImpl.mockResolvedValueOnce(reply(data))
+    await expect(change(input, vi.fn())).resolves.toBe('enabled')
+    expect(fetchImpl.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname])).toEqual([
+      ['GET', '/api/token/42'], ['PUT', '/api/token/'], ['GET', '/api/token/42'],
+      ['PUT', '/api/token/'], ['GET', '/api/token/42'],
+    ])
+    expect(writes()).toEqual([
+      ['', { ...fields, id: 42, remain_quota: 125, unlimited_quota: false }],
+      ['?status_only=true', { id: 42, status: 1 }],
+    ])
+  })
+
+  it('changes to explicit unlimited without erasing units, an empty group or nullable IP settings', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    const before = { ...record, status: 2, remain_quota: 17, group: '', allow_ips: null }
+    for (const data of [before, {}, { ...before, unlimited_quota: true }]) fetchImpl.mockResolvedValueOnce(reply(data))
+    await expect(change({ id: 42, remainQuota: 0, unlimitedQuota: true }, vi.fn())).resolves.toBe('saved')
+    expect(writes()).toEqual([['', { ...fields, id: 42, group: '', allow_ips: null, remain_quota: 17, unlimited_quota: true }]])
+  })
+
+  it.each([[1, 1, -1], [2, 2, -1], [3, 3, -1], [4, 2, -1], [4, 3, -1], [4, 4, 1]])(
+    'never enables on status %i → %i with expiry %i when not eligible', async (from, to, expiry) => {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, status: from, expired_time: expiry }, {}, { ...updated, status: to, expired_time: expiry }]) {
+        fetchImpl.mockResolvedValueOnce(reply(data))
+      }
+      await expect(change(input, vi.fn())).resolves.toBe('saved')
+      expect(writes()).toHaveLength(1)
+    },
+  )
+
+  it('requires the right record, complete preservation fields and integral, positive finite units', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    for (const patch of [{ id: 0 }, { remainQuota: 1.5 }, { remainQuota: 0 }, { remainQuota: Infinity }, { unlimitedQuota: true }]) {
+      await expect(change({ ...input, ...patch }, vi.fn())).resolves.toBe('refused')
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+    for (const patch of [{ id: 9 }, { name: null }, { status: 0 }, { allow_ips: undefined }, { expired_time: null },
+      { group: null }, { model_limits: null }, { cross_group_retry: undefined }, { unlimited_quota: null }]) {
+      fetchImpl.mockResolvedValueOnce(reply({ ...record, ...patch }))
+      await expect(change(input, vi.fn())).resolves.toBe('refused')
+    }
+    expect(writes()).toEqual([])
+  })
+
+  it('does not repeat the write or enable on a lost reply, a mismatched readback or a late 401', async () => {
+    for (const after of [[], [reply({}), reply(record)], [reply({}), new Response('', { status: 401 })]]) {
+      const { fetchImpl, change, writes } = await prepare()
+      fetchImpl.mockResolvedValueOnce(reply(record))
+      for (const response of after) fetchImpl.mockResolvedValueOnce(response)
+      fetchImpl.mockRejectedValue(new Error('lost'))
+      await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+      expect(writes()).toHaveLength(1)
+    }
+  })
+
+  it('distinguishes a refused edit from a confirmed edit with recovery still pending', async () => {
+    for (const edit of [true, false]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of edit ? [record, {}, updated] : [record]) fetchImpl.mockResolvedValueOnce(reply(data))
+      fetchImpl.mockResolvedValueOnce(jsonResponse({ success: false, message: 'refused' }))
+      await expect(change(input, vi.fn())).resolves.toBe(edit ? 'needs-enable' : 'refused')
+      expect(writes()).toHaveLength(edit ? 2 : 1)
+    }
+  })
+
+  it('checks the caller’s account again before the quota write and before enabling', async () => {
+    for (const afterEdit of [false, true]) {
+      const { fetchImpl, change, writes } = await prepare()
+      let current = true
+      if (afterEdit) fetchImpl.mockResolvedValueOnce(reply(record)).mockResolvedValueOnce(reply({}))
+      fetchImpl.mockImplementationOnce(async () => { current = false; return reply(afterEdit ? updated : record) })
+      await expect(change(input, () => { if (!current) throw new Error('stale') })).rejects.toThrow('stale')
+      expect(writes()).toHaveLength(afterEdit ? 1 : 0)
+    }
+  })
+})
+
 describe('updateKey', () => {
   it('reads the current record first and sends back every overwrite-list field it does not edit', async () => {
     // rc.24's UpdateToken overwrites model_limits/allow_ips/group/... wholesale

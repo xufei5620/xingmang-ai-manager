@@ -553,6 +553,43 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       await call(scope, (saved, abort) => native.updateKey(saved, id, { name: settings.name, groupId: group.id,
         quota: input.unlimitedQuota ? 0 : settings.quota + existing.quotaUsed!, expiresAt: settings.expiresAt }, abort), true)
     },
+    changeKeyQuota: async (input, assertAccount) => {
+      if (!input || !Number.isSafeInteger(input.id) || input.id <= 0 || typeof input.unlimitedQuota !== 'boolean'
+        || !Number.isFinite(input.remainQuota) || (input.unlimitedQuota ? input.remainQuota !== 0 : input.remainQuota <= 0)) return 'refused'
+      const { remainQuota, unlimitedQuota } = input
+      const id = String(input.id)
+      const scope = capture()
+      const read = () => call(scope, (saved, abort) => native.getKey(saved, id, abort, 'require-quota')).catch(() => null)
+      assertAccount()
+      const before = await read()
+      assertAccount()
+      if (!before || before.quotaUsed === undefined) return 'refused'
+      // quota 和 quota_used 都是 decimal(20,8)。有限额舍入到 0 在本站会变成不限。
+      const quota = unlimitedQuota ? 0 : Number((before.quotaUsed + remainQuota).toFixed(8))
+      if (quota >= 1e12 || (!unlimitedQuota && Number((quota - before.quotaUsed).toFixed(8)) !== remainQuota)) return 'refused'
+      const exhausted = before.status === 'quota_exhausted'
+      let submitted = false
+      try {
+        await call(scope, (saved, abort) => {
+          assertAccount()
+          // 服务端扩容时自动解除 quota_exhausted，不检查日期。已经过期的这类记录不能安全地只改额度。
+          if (exhausted && before.expiresAt && Date.parse(before.expiresAt) <= now()) return Promise.resolve()
+          submitted = true
+          return native.updateKeyQuota(saved, id, quota, abort)
+        }, true)
+      } catch (error) {
+        if (!submitted) throw error
+        assertAccount()
+        return 'unconfirmed'
+      }
+      assertAccount()
+      if (!submitted) return 'refused'
+      const after = await read()
+      assertAccount()
+      if (!after || after.quota !== quota) return 'unconfirmed'
+      if (!exhausted || after.status === 'inactive' || after.status === 'expired') return 'saved'
+      return usable(after) ? 'enabled' : 'needs-enable'
+    },
     changePassword: async (input) => {
       const scope = capture()
       await call(scope, (saved, abort) => native.changePassword(saved, { oldPassword: input.originalPassword, newPassword: input.newPassword }, abort), true)
