@@ -69,6 +69,31 @@ describe('speech phrase cutter', () => {
     expect(target.flush()).toBeNull()
   })
 
+  it.each([[4, 1], [7, 2], [10, 3]])('does not add scattered clicks up to a word: every %d seconds %d frames', (every, frames) => {
+    const target = cutter()
+    for (let elapsed = 0; elapsed < 300; elapsed += every) {
+      const click = Array.from({ length: frames }, () => target.push(new Float32Array(frameSamples).fill(0.9), 0.7)).flat()
+      expect([...click, ...push(target, every - frames * frameSeconds, 0.05, 0.001)]).toEqual([])
+    }
+    // 最后那一下以后又静了 20 秒，手里什么也没留。
+    expect(push(target, 21, 0.05, 0.001)).toEqual([])
+    expect(target.flush()).toBeNull()
+  })
+
+  it('keeps the word and not the scattered clicks around it', () => {
+    const target = cutter()
+    const click = () => target.push(new Float32Array(frameSamples).fill(0.9), 0.7)
+    click()
+    push(target, 5, 0.05, 0.001)
+    push(target, 0.16, 0.9, 0.3)
+    push(target, 5, 0.05, 0.001)
+    click()
+    expect(push(target, 25, 0.05, 0.001)).toEqual([])
+    const rest = target.flush()
+    expect(rest?.filter((sample) => sample > 0.2 && sample < 0.4)).toHaveLength(5 * frameSamples)
+    expect(rest?.some((sample) => sample > 0.8)).toBe(false)
+  })
+
   it('keeps a single short word however long nobody says anything after it, without the silence', () => {
     for (const wait of [1, 19, 25, 65]) {
       const target = cutter()

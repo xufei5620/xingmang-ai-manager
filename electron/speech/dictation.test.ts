@@ -130,6 +130,15 @@ describe('dictation', () => {
     await expect(f.dictation.finish()).resolves.toBe('你好星芒')
   })
 
+  it('does not take words off the screen for a moment when a long phrase is cut and ends in a full stop', async () => {
+    const f = setup({ openDetector: hearsEverything, transcribe: (audio) => {
+      const text = toneText(audio)
+      return text && `${text}。`
+    } })
+    await speak(f.dictation, silence(0.5), tone(200, 17), silence(0.3), tone(400, 8))
+    expect(f.texts).toEqual(['你好。', '你好星芒。', '你好。星芒。'])
+  })
+
   it('keeps the words before a cut and does not repeat the ones after it when the first half comes back empty', async () => {
     // 只有前半句时，一长就识别不出来。
     const f = setup({ openDetector: hearsEverything, transcribe: (audio) => {
