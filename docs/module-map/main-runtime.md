@@ -58,7 +58,7 @@
 - `diagnostics-override-checks.ts` — 一键检测里「电脑里另外设过的设置」那几项（#1070 第 9 步从 `runDiagnostics` 原样搬出，`buildOverrideChecks`）：环境变量里另外设的工具地址和密钥（哪些会盖过当前账号、哪些指的就是当前账号用 `environmentAccountBaseUrls` 判；Mac 上连终端设置文件一起看，Windows 上用户级的能一键清掉，名单 `environmentOverrideNames` / `clearableEnvironmentOverrides` 给 `diagnostic-fixes.ts` 对照；写错被忽略的 `CODEX_HOME` 单独说）、项目文件夹中的设置（`workspace-config-overrides.ts`）、Codex 文件夹里的 `.env`、Claude Code 跑命令前问不问、个人文件夹里早先留下的项目说明和信任设置
 - `runtime-log.ts` — 运行日志 `RuntimeLogStore`：`logs/runtime.jsonl` 带归档轮转、写入排队、写失败先缓存；每条按 key 名脱敏（apiKey/token/cookie…）+ `redactCommandText` + 截长（I13）；反馈报告头部的环境、自检、主机、账号几段由宿主注入描述函数拼进来；启动时把 `startup-log.ts` 攒下的失败并进来
 - `redaction-patterns.ts` — **全仓唯一的密钥样式表**（Bearer、sk-、AIza、xai-、GitHub/GitLab 令牌、URL userinfo、带凭据的命令行参数与查询参数），日志、诊断、崩溃、反馈的脱敏都用它；故意零 import（startup-log、crash-report 记录别的模块失败时也要能用），渲染层也值引用（I13、I6）
-- `wrapped-secrets.ts` — **包了一层的密钥**：转义过的 JSON、百分号、base64、十六进制，解开以后照上面那张表能认出来的就整段遮掉。诊断包、导出的日志、客服报告（`diagnostic-bundle/redactor.ts`）和发到手机上的字（`codex-remote-text.ts`）用它。
+- `wrapped-secrets.ts` — **包了一层的密钥**：转义过的 JSON、百分号、base64、十六进制，解开以后照上面那张表能认出来的就整段遮掉。诊断包、导出的日志、客服报告（`diagnostic-bundle/redactor.ts`）用它。
 - `request-diagnostics.ts` — 给一次账号请求的回应 / 错误挂上走的线路、HTTP 状态码、new-api 请求编号和 cf-ray，`ipc.ts` 记日志时取出来，给客服和服务端查单；挂在 WeakMap 上不改错误对象的样子，编号按白名单正则过滤（回应头外部可控），不带地址、令牌、Key（I13）
 - `diagnostic-fixes.ts` — 「检查」页「点这里就好」的三个修复：把 Codex 文件夹里的 `.env` 改名留在原处、把主目录里星芒生成且没动过的 AGENTS.md 挪开、用 PowerShell 清掉用户级的工具环境变量覆盖（名单来自 `diagnostics-override-checks.ts`，整台电脑那份只报不改）；改名前过 I8 检查
 - `feedback-message.ts` — 「复制给客服」那一段的格式和三种留言类型（J1）：主进程 `ipc/handlers/runtime-logs.ts` 拼好、现取报告、自己写剪贴板（页面写剪贴板要窗口在前台，客户等报告时切去微信就被拒）；留言框那一排选项也读这一份，渲染层值引用（I6），只 import 打码表

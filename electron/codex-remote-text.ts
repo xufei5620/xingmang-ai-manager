@@ -1,9 +1,9 @@
+import { redactSecretPatterns } from './redaction-patterns'
 import { redactHomeDirectory } from './startup-log'
 import { isRecord } from './input-guards'
 import { isServiceUnavailableResponse } from './network-failure'
 import { classifyRelayQuotaFailure, relayQuotaFailureMessages } from './relay-quota-failure'
 import { remoteConversationTime, type RemoteApprovalKind, type RemoteApprovalOutcome, type RemoteApprovalRequest } from './codex-remote-channel'
-import { redactWrappedSecrets } from './wrapped-secrets'
 
 // 手机遥控发到聊天里的字、从聊天里认的指令，飞书、微信共用。字都在这一张表里，改字只改这里。
 
@@ -546,7 +546,7 @@ export function redactRemoteText(text: string, options: RemoteRedactionOptions):
   const secrets = [...new Set(options.secrets.filter((secret) => secret.length >= 6))]
     .sort((left, right) => right.length - left.length)
   for (const secret of secrets) result = result.split(secret).join('[已隐去]')
-  result = redactWrappedSecrets(result).split('[REDACTED]').join('[已隐去]')
+  result = redactSecretPatterns(result).split('[REDACTED]').join('[已隐去]')
   return remoteDisplayPath(result, options.homeDirectory, options.platform)
 }
 
