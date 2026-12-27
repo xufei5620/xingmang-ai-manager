@@ -460,6 +460,32 @@ describe('changeKeyQuota', () => {
     expect(writes()).toEqual([])
   })
 
+  it.each(['quota', 'whole key'])('keeps the IP lists on a backend that clears the ones a %s write leaves out', async (edit) => {
+    const lists = { ip_whitelist: ['203.0.113.7', '198.51.100.0/24'], ip_blacklist: ['192.0.2.1'] }
+    const { client, record, state, change, writes } = await prepare({ status: 'active', quota_used: 1, ...lists })
+    // sub2api 0.1.161 and older: both lists are overwritten with whatever the body has, present or not.
+    state.override = ({ init, body }) => {
+      if (init.method !== 'PUT') return
+      Object.assign(record, { ip_whitelist: [], ip_blacklist: [] }, body, body.expires_at === '' ? { expires_at: null } : {})
+      return json(record)
+    }
+    if (edit === 'quota') await expect(change(input, vi.fn())).resolves.toBe('saved')
+    else await client.updateKey({ id: 42, name: 'renamed', group: 'Codex_pro', remainQuota: 2.25, unlimitedQuota: false, expiredTime: -1 })
+    expect(record).toMatchObject({ quota: 3.25, ...lists })
+    expect(writes()).toHaveLength(1)
+  })
+
+  it('sends an empty IP list back as empty, leaves out the ones it was not told about, and stops at anything else', async () => {
+    const empty = await prepare({ status: 'active', ip_whitelist: [], ip_blacklist: null })
+    await expect(empty.change(input, vi.fn())).resolves.toBe('saved')
+    expect(empty.writes()).toEqual([{ quota: 5.75, ip_whitelist: [] }])
+    for (const ip_whitelist of ['203.0.113.7', [7], [null]]) {
+      const odd = await prepare({ status: 'active', ip_whitelist })
+      await expect(odd.change(input, vi.fn())).resolves.toBe('refused')
+      expect(odd.writes()).toEqual([])
+    }
+  })
+
   it('refuses missing raw quota or expiry and invalid, unrepresentable or overflowing USD amounts', async () => {
     for (const patch of [{ quota: undefined }, { quota_used: undefined }, { expires_at: undefined }, { quota_used: 999_999_999_999 }]) {
       const { change, writes } = await prepare(patch)

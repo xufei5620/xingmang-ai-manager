@@ -551,7 +551,7 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       const existing = await call(scope, (saved, abort) => native.getKey(saved, id, abort))
       if (existing.quotaUsed === undefined && !input.unlimitedQuota) throw new RealmAccountError('PROTOCOL')
       await call(scope, (saved, abort) => native.updateKey(saved, id, { name: settings.name, groupId: group.id,
-        quota: input.unlimitedQuota ? 0 : settings.quota + existing.quotaUsed!, expiresAt: settings.expiresAt }, abort), true)
+        quota: input.unlimitedQuota ? 0 : settings.quota + existing.quotaUsed!, expiresAt: settings.expiresAt, ipRules: existing.ipRules }, abort), true)
     },
     changeKeyQuota: async (input, assertAccount) => {
       if (!input || !Number.isSafeInteger(input.id) || input.id <= 0 || typeof input.unlimitedQuota !== 'boolean'
@@ -575,7 +575,7 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
           // 服务端扩容时自动解除 quota_exhausted，不检查日期。已经过期的这类记录不能安全地只改额度。
           if (exhausted && before.expiresAt && Date.parse(before.expiresAt) <= now()) return Promise.resolve()
           submitted = true
-          return native.updateKeyQuota(saved, id, quota, abort)
+          return native.updateKeyQuota(saved, id, { quota, ipRules: before.ipRules }, abort)
         }, true)
       } catch (error) {
         if (!submitted) throw error
