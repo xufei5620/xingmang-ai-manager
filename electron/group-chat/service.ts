@@ -26,6 +26,7 @@ import { deriveGroupTitle, referenceDirectoryName, resolveInside } from './file-
 import { scanFolder, throwIfCancelled, type FolderScan } from './folder-scan'
 import {
   parseAdoptInput,
+  assertImageBytes,
   parseFollowUpInput,
   parseGroupInput,
   parseInspectFolderInput,
@@ -46,6 +47,7 @@ import { GroupChatStore, maximumGroups, type StoredAdoption, type StoredEarlierF
 import {
   GroupChatError,
   groupChatFailure,
+  groupChatLimits,
   toGroupChatError,
   type GroupChatAdoptionPreview,
   type GroupChatDeletionPreview,
@@ -265,6 +267,11 @@ function digestOf(value: unknown): string {
 /** 每家的发送编号从客户那次点击的编号算出来：同一次点击不管走到这里几遍，编号都一样。 */
 export function memberRequestId(clientRequestId: string, providerId: string): string {
   return createHash('sha256').update(`${clientRequestId}\0${providerId}`).digest('hex').slice(0, 32)
+}
+
+/** 内容一样的图片编号也一样，只算一张。 */
+function combineAttachments(first: readonly ChatMessageAttachmentInput[], added: readonly ChatMessageAttachmentInput[]): ChatMessageAttachmentInput[] {
+  return [...first, ...added.filter((item) => first.every(({ attachmentId }) => attachmentId !== item.attachmentId))]
 }
 
 function createLiveMember(): LiveMember {
@@ -1535,6 +1542,15 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     findGroup(scope, group.record.groupId)
     assertIdle(group, input.providerIds)
     const { record } = group
+    // 还没看过第一句话的，两次的图片一起发给它，合起来也不能超过一次能发的。发之前就说，不然只有它一家失败。
+    for (const [providerId, option] of optionsById) {
+      if (record.members.find((candidate) => candidate.providerId === providerId)?.sent) continue
+      const images = combineAttachments(record.attachments, input.attachments)
+      if (images.length > groupChatLimits.images) {
+        throw new GroupChatError('INVALID_INPUT', `${option.displayName} 还会收到最初的图片，合计最多 ${groupChatLimits.images} 张，请减少图片`)
+      }
+      assertImageBytes(images.map(({ sizeBytes }) => sizeBytes), option.displayName)
+    }
     record.requests.push({ id: input.clientRequestId, digest })
     for (const [providerId, option] of optionsById) {
       let member = record.members.find((candidate) => candidate.providerId === providerId)
@@ -1556,7 +1572,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           restoredVersion: member.restoreVersion,
           referencePaths: references.map((reference) => `${referenceDirectoryName}/${referenceName(reference)}`),
         }),
-        attachments: needsFirst ? [...record.attachments, ...input.attachments] : input.attachments,
+        attachments: needsFirst ? combineAttachments(record.attachments, input.attachments) : input.attachments,
         references,
       })
     }

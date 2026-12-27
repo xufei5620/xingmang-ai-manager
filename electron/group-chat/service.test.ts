@@ -556,6 +556,38 @@ describe('versions', () => {
     expect(fs.readFileSync(path.join(port.workFolder('grok'), 'index.html'), 'utf8')).toBe('old')
   })
 
+  it('says before sending that a new AI would get more pictures than one message can carry', async () => {
+    const photos = Array.from({ length: 9 }, (_, index) => ({ attachmentId: `photo-${index + 1}`, name: `${index + 1}.jpg`, kind: 'image' as const, sizeBytes: 9 }))
+    const { groupId } = await startRunning({ providerIds: ['codex'], attachments: photos.slice(0, 5) })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const followUp = (providerIds: string[], attachments: typeof photos) => service.followUp({ groupId, clientRequestId: nextRequest(), text: '更简洁', providerIds, attachments })
+    expect(await followUp(['codex', 'grok'], photos.slice(5))).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('合计最多 8 张') } })
+    expect(port.sends).toHaveLength(1)
+    // 同一张又加了一次的只算一张。
+    data(await followUp(['grok'], photos.slice(3, 8)))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('grok').attachments.map(({ attachmentId }) => attachmentId)).toEqual(photos.slice(0, 8).map(({ attachmentId }) => attachmentId))
+    port.finish('grok', { 'index.html': 'new' })
+    await untilStates(groupId, { grok: 'ready' })
+    data(await followUp(['codex'], photos.slice(1)))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(3))
+  })
+
+  it('says before sending that the pictures are too big together, counting the first ones for a new AI', async () => {
+    const photos = Array.from({ length: 5 }, (_, index) => ({ attachmentId: `photo-${index + 1}`, name: `${index + 1}.jpg`, kind: 'image' as const, sizeBytes: 2 * 1024 ** 2 }))
+    expect(await service.start(startInput({ providerIds: ['codex'], attachments: photos.slice(0, 4) }))).toMatchObject({ ok: false, error: { customerMessage: '图片合计不能超过 6 MB，请减少图片' } })
+    const { groupId } = await startRunning({ providerIds: ['codex'], attachments: photos.slice(0, 2) })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const followUp = (providerIds: string[], attachments: typeof photos) => service.followUp({ groupId, clientRequestId: nextRequest(), text: '更简洁', providerIds, attachments })
+    expect(await followUp(['codex', 'grok'], photos.slice(2, 4))).toMatchObject({ ok: false, error: { customerMessage: expect.stringMatching(/还会收到最初的图片，合计不能超过 6 MB/) } })
+    expect(port.sends).toHaveLength(1)
+    // 原来就在的只收这一次的，不受影响。
+    data(await followUp(['codex'], photos.slice(2, 4)))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+  })
+
   it('does not take the project as it is now for the original when the list cannot be read', async () => {
     const project = folders.add('shop', { 'index.html': 'old' })
     const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })

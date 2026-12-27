@@ -9,6 +9,7 @@ import type {
   GroupChatVersionRef,
   GroupChatView,
 } from '../../../core/group-chat-contract'
+import { GROUP_CHAT_LIMITS } from '../../../core/group-chat-contract'
 import type { ChatInteractiveResponseInput, ChatMessageAttachmentInput } from '../../../core/chat-contract'
 import type { UiAccountLease, UiResult } from '../../../core/common'
 import type { ComposerAttachment } from '../../pages/home/types'
@@ -342,6 +343,11 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       const images = result.data.filter(({ attachmentId }) => !known.has(attachmentId))
       if (images.length === 0) {
         notify({ text: '该图片已添加' })
+        return
+      }
+      const total = [...attachments().map(({ id }) => keeper.images.get(id)), ...images].reduce((sum, image) => sum + (image?.sizeBytes ?? 0), 0)
+      if (total > GROUP_CHAT_LIMITS.imageBytes) {
+        notify({ text: `图片合计不能超过 ${GROUP_CHAT_LIMITS.imageBytes / 1024 ** 2} MB，请减少图片` })
         return
       }
       for (const image of images) keeper.images.set(image.attachmentId, image)

@@ -63,6 +63,14 @@ describe('group chat on top of the hosted chats', () => {
     expect(chats.turns).toHaveLength(0)
   })
 
+  it('counts the pictures by what was read, not by what the interface said', async () => {
+    const { chats, readImage, send } = await setUp()
+    readImage.mockResolvedValue({ bytes: new Uint8Array(2 * 1024 ** 2) })
+    expect(await send({ attachments: [photo, photo, photo, photo] })).toMatchObject({ status: 'rejected', failure: { customerMessage: '图片合计不能超过 6 MB，请减少图片' } })
+    expect(chats.turns).toHaveLength(0)
+    expect(await send({ attachments: [photo, photo, photo] })).toMatchObject({ status: 'accepted' })
+  })
+
   it('picks a conversation up again after a restart, and knows that nothing was running', async () => {
     const { chats, target } = await setUp()
     chats.restart()

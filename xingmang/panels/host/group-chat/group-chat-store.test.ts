@@ -293,6 +293,23 @@ describe('the group chat page on real data', () => {
     expect(live.getState().draft?.attachments.map(({ id }) => id)).toEqual(['asset-1', 'asset-2'])
   })
 
+  it('adds no more pictures than can go out together, and says so', async () => {
+    const megabyte = 1024 ** 2
+    const picture = (attachmentId: string, sizeBytes: number) => ({ attachmentId, name: attachmentId, kind: 'image' as const, mimeType: 'image/png', sizeBytes })
+    const chooseImages = vi.fn(async () => ok([picture('asset-1', 2 * megabyte), picture('asset-2', 2 * megabyte)]))
+    const live = await open(createDomain({ chooseImages }).domain)
+    await live.addImages(null)
+    chooseImages.mockResolvedValueOnce(ok([picture('asset-3', 2 * megabyte), picture('asset-4', 1)]))
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments.map(({ id }) => id)).toEqual(['asset-1', 'asset-2'])
+    expect(toasts).toEqual([{ text: '图片合计不能超过 6 MB，请减少图片' }])
+    // 正好 6 MB 的加得进来，已经加过的那张不算两遍。
+    chooseImages.mockResolvedValueOnce(ok([picture('asset-1', 2 * megabyte), picture('asset-3', 2 * megabyte)]))
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments).toHaveLength(3)
+    expect(toasts).toHaveLength(1)
+  })
+
   it('takes pasted pictures from the clipboard, and says so when there is none', async () => {
     const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
     const chooseImages = vi.fn(async () => ok([image]))
