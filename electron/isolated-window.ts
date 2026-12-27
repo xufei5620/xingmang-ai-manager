@@ -1,3 +1,4 @@
+import path from 'node:path'
 import type { WebContents } from 'electron'
 
 /**
@@ -5,6 +6,15 @@ import type { WebContents } from 'electron'
  * 大小写要一字不差，改动会被 isolated-window.test.ts 拦下。
  */
 export const isolatedWindowArguments: readonly string[] = Object.freeze(['--blink-settings=dnsPrefetchingEnabled=false'])
+
+/**
+ * 每个小框里先跑的那一段，只拿走接口、什么都不给网页。浏览器会把带 sandbox 的小框放进单独的进程，
+ * removeRealtimeCalls 管不到那里，靠它；反过来它管不到还没打开内容的空白小框，那些靠 removeRealtimeCalls。
+ */
+export const isolatedWindowPreload = Object.freeze({
+  preload: path.join(__dirname, 'isolated-window-preload.js'),
+  nodeIntegrationInSubFrames: true,
+})
 
 const removePeerConnections = 'delete globalThis.RTCPeerConnection; delete globalThis.webkitRTCPeerConnection'
 

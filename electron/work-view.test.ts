@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import type { WebContentsViewConstructorOptions } from 'electron'
-import { isolatedWindowArguments } from './isolated-window'
+import { isolatedWindowArguments, isolatedWindowPreload } from './isolated-window'
 import { buildWorkStorageKey } from './work-storage'
 import { createWorkResponder, isWorkAddress, openWorkView, type MediaWorkContent, type WorkContent, type WorkViewOptions } from './work-view'
 
@@ -99,14 +99,15 @@ function createFakes(load: () => Promise<void> = async () => undefined, content:
 }
 
 describe('isolated work view', () => {
-  it('has no preload and keeps what was typed in one local place per work', async () => {
+  it('gives the page nothing and keeps what was typed in one local place per work', async () => {
     const { created, contents, session, open } = createFakes()
     const work = open()
     work.close()
     open()
     const [first, second] = created.map(({ webPreferences }) => webPreferences!)
     expect(first).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, devTools: false, webSecurity: true })
-    expect(first).not.toHaveProperty('preload')
+    // 这一段只拿走接口，见 isolated-window-preload.test.ts。
+    expect(first).toMatchObject(isolatedWindowPreload)
     expect(first.additionalArguments).toEqual(isolatedWindowArguments)
     expect(first.partition).toMatch(/^persist:work-[0-9a-f]{32}$/)
     expect(second.partition).toBe(first.partition)
@@ -170,6 +171,7 @@ describe('isolated work view', () => {
       const work = open()
       await new Promise((resolve) => { setImmediate(resolve) })
       const address = (contents.loadURL.mock.calls as unknown as string[][])[0][0]
+      expect(created[0].webPreferences).not.toHaveProperty('preload')
       partitions.add(created[0].webPreferences!.partition)
       addresses.add(address)
       expect([cancelled(address), await (await respond(`${address}media`)).text()]).toEqual([false, `content ${index}`])
