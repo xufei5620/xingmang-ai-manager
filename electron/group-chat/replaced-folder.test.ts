@@ -81,6 +81,8 @@ function readFiles(folder: string): Record<string, string> {
 
 const finished = { 'extra.css': 'new', 'index.html': 'new' }
 const original = { 'index.html': 'old' }
+/** 两个文件只写了一个。 */
+const halfway = { 'index.html': 'new' }
 
 /** 做好一版并写进项目。folder 不给就是「新建文件夹」。 */
 async function adoptOnce(useProject: boolean): Promise<{ groupId: string; folder: string }> {
@@ -113,8 +115,9 @@ function journalOf(groupId: string): string {
 }
 
 /** 断电那一刻的样子：文件写了，账还没记成写完。 */
-async function losePower(groupId: string, forgetFolder = false): Promise<void> {
+async function losePower(groupId: string, folder: string, { forgetFolder = false, finished: complete = false } = {}): Promise<void> {
   await service.prepareToQuit()
+  if (!complete) fs.rmSync(path.join(folder, 'extra.css'))
   const recordFile = path.join(root, 'data', 'xm-7', groupId, 'group.json')
   const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'))
   const [adoption] = record.adoptions
@@ -130,9 +133,9 @@ async function saveElsewhere(groupId: string): Promise<GroupChatView> {
 }
 
 /** 写到一半时拔掉、另存到了新文件夹。原来那个放在 away。 */
-async function savedElsewhere(forgetFolder = false): Promise<{ groupId: string; away: string; saved: string }> {
+async function savedElsewhere({ forgetFolder = false } = {}): Promise<{ groupId: string; away: string; saved: string }> {
   const { groupId } = await adoptOnce(true)
-  await losePower(groupId, forgetFolder)
+  await losePower(groupId, project, { forgetFolder })
   const away = `${project}-away`
   fs.renameSync(project, away)
   restart()
@@ -146,7 +149,7 @@ async function savedElsewhere(forgetFolder = false): Promise<{ groupId: string; 
 describe('a folder that is no longer the one that was written to', () => {
   it('never takes a new folder in the same place for the old one, and keeps what was just saved there', async () => {
     const { groupId, folder } = await adoptOnce(false)
-    await losePower(groupId)
+    await losePower(groupId, folder)
     fs.rmSync(folder, { recursive: true })
     restart()
     await vi.waitFor(async () => expect((await view(groupId)).folder.missing).toBe(true))
@@ -174,7 +177,7 @@ describe('a folder that is no longer the one that was written to', () => {
     expect(await lookAgain(groupId)).toMatchObject({ adoption: { version: 1 }, folder: { missing: false } })
     expect(readFiles(project)).toEqual(finished)
     expect((await service.deleteGroup({ groupId })).ok).toBe(false)
-    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['extra.css', 'index.html'])
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
     data(await service.deleteGroup({ groupId }))
     expect(readFiles(project)).toEqual(finished)
   })
@@ -184,10 +187,12 @@ describe('a folder that is no longer the one that was written to', () => {
     fs.mkdirSync(project)
     await lookAgain(groupId)
     expect(readFiles(project)).toEqual({})
-    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['extra.css', 'index.html'])
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
     fs.rmdirSync(project)
     fs.renameSync(away, project)
-    await lookAgain(groupId)
+    expect((await lookAgain(groupId)).earlierFolder).toEqual({ name: 'shop', unrestoredFiles: ['index.html'], reason: 'changed' })
+    expect(readFiles(project)).toEqual(halfway)
+    data(await service.undoAdoption({ groupId, earlierFolder: true }))
     expect(readFiles(project)).toEqual(original)
     expect(readFiles(saved)).toEqual(finished)
     expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual([])
@@ -195,7 +200,7 @@ describe('a folder that is no longer the one that was written to', () => {
 
   it.each(['an empty folder', 'a folder with other files'])('restores nothing on retry and offers a new folder when %s took the place', async (kind) => {
     const { groupId } = await adoptOnce(true)
-    await losePower(groupId)
+    await losePower(groupId, project)
     fs.renameSync(project, `${project}-away`)
     fs.mkdirSync(project)
     const mine = kind === 'an empty folder' ? {} : { 'index.html': 'mine' }
@@ -221,23 +226,23 @@ describe('a folder that is no longer the one that was written to', () => {
 
 describe('a folder that cannot be told apart', () => {
   it('waits for the customer before touching a folder that was left behind', async () => {
-    const { groupId, away, saved } = await savedElsewhere(true)
+    const { groupId, away, saved } = await savedElsewhere({ forgetFolder: true })
     fs.renameSync(away, project)
-    expect((await lookAgain(groupId)).earlierFolder).toEqual({ name: 'shop', unrestoredFiles: ['extra.css', 'index.html'] })
-    expect(readFiles(project)).toEqual(finished)
-    expect(data(await service.undoAdoption({ groupId, earlierFolder: true }))).toMatchObject({ restored: 2, kept: [], blocked: [], group: { earlierFolder: null, adoption: { version: 1 } } })
+    expect((await lookAgain(groupId)).earlierFolder).toEqual({ name: 'shop', unrestoredFiles: ['index.html'], reason: 'unsure' })
+    expect(readFiles(project)).toEqual(halfway)
+    expect(data(await service.undoAdoption({ groupId, earlierFolder: true }))).toMatchObject({ restored: 1, kept: [], blocked: [], group: { earlierFolder: null, adoption: { version: 1 } } })
     expect(readFiles(project)).toEqual(original)
     expect(readFiles(saved)).toEqual(finished)
   })
 
   it('waits for the customer before finishing a write that broke off', async () => {
     const { groupId } = await adoptOnce(true)
-    await losePower(groupId, true)
+    await losePower(groupId, project, { forgetFolder: true })
     restart()
-    await vi.waitFor(async () => expect((await view(groupId)).unrestoredFiles).toEqual(['extra.css', 'index.html']))
+    await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ unrestoredFiles: ['index.html'], unrestoredReason: 'unsure' }))
     expect((await lookAgain(groupId)).folder.missing).toBe(false)
-    expect(readFiles(project)).toEqual(finished)
-    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ restored: 2, group: { unrestoredFiles: [] } })
+    expect(readFiles(project)).toEqual(halfway)
+    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ restored: 1, group: { unrestoredFiles: [] } })
     expect(readFiles(project)).toEqual(original)
   })
 
@@ -252,23 +257,102 @@ describe('a folder that cannot be told apart', () => {
   })
 })
 
-describe('trouble while putting an old folder right', () => {
-  it('names only the file that is in use, on the page and when deleting', async () => {
+describe('a write that broke off, by what the files look like now', () => {
+  /** 真断电以后重开，看完一遍。 */
+  async function reopenAfter(change: () => void, complete = false): Promise<string> {
+    const { groupId } = await adoptOnce(true)
+    await losePower(groupId, project, { finished: complete })
+    change()
+    restart()
+    await lookAgain(groupId)
+    return groupId
+  }
+
+  it('goes back by itself when only part was written and nobody touched it', async () => {
+    const groupId = await reopenAfter(() => undefined)
+    expect(readFiles(project)).toEqual(original)
+    expect(await view(groupId)).toMatchObject({ adoption: null, unrestoredFiles: [], unrestoredReason: null })
+  })
+
+  it.each(['the power went after the last file', 'the customer filled in the rest'])('counts it as written when %s, and it can still be undone', async (how) => {
+    const groupId = how.startsWith('the power') ? await reopenAfter(() => undefined, true) : await reopenAfter(() => fs.writeFileSync(path.join(project, 'extra.css'), 'new'))
+    expect(readFiles(project)).toEqual(finished)
+    expect(await view(groupId)).toMatchObject({ adoption: { version: 1 }, unrestoredFiles: [] })
+    data(await service.undoAdoption({ groupId }))
+    expect(readFiles(project)).toEqual(original)
+  })
+
+  it('asks first when a file was changed since, and keeps that file when told to go back', async () => {
+    const groupId = await reopenAfter(() => fs.writeFileSync(path.join(project, 'extra.css'), 'mine'))
+    expect(await view(groupId)).toMatchObject({ unrestoredFiles: ['extra.css', 'index.html'], unrestoredReason: 'changed', folder: { missing: false } })
+    expect(readFiles(project)).toEqual({ 'extra.css': 'mine', 'index.html': 'new' })
+    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ restored: 1, kept: ['extra.css'], blocked: [] })
+    expect(readFiles(project)).toEqual({ 'extra.css': 'mine', 'index.html': 'old' })
+  })
+
+  it.each(['open', 'closed'])('leaves the old folder as the customer completed it from the saved copy, with the app %s', async (app) => {
+    const { groupId, away, saved } = await savedElsewhere()
+    if (app === 'closed') await service.prepareToQuit()
+    fs.renameSync(away, project)
+    fs.cpSync(saved, project, { recursive: true })
+    if (app === 'closed') restart()
+    expect(await lookAgain(groupId)).toMatchObject({ adoption: { version: 1 }, earlierFolder: null })
+    expect(readFiles(project)).toEqual(finished)
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual([])
+    // 新的撤销完，才轮到原来那个；每一步都是客户点的。
+    data(await service.undoAdoption({ groupId }))
+    expect(readFiles(saved)).toEqual({})
+    expect(readFiles(project)).toEqual(finished)
+    expect(await lookAgain(groupId)).toMatchObject({ adoption: { version: 1 }, folder: { name: 'shop' } })
+    data(await service.undoAdoption({ groupId }))
+    expect(readFiles(project)).toEqual(original)
+  })
+
+  it('asks before going back in a folder that was left behind half written', async () => {
     const { groupId, away } = await savedElsewhere()
+    fs.renameSync(away, project)
+    expect((await lookAgain(groupId)).earlierFolder?.reason).toBe('changed')
+    expect(readFiles(project)).toEqual(halfway)
+    // 不想改回去的，也删得掉这个群聊，文件不动。
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
+    data(await service.deleteGroup({ groupId }))
+    expect(readFiles(project)).toEqual(halfway)
+  })
+})
+
+describe('trouble while putting an old folder right', () => {
+  it('names only the file that is in use, and refuses to delete its backup', async () => {
+    const { groupId } = await adoptOnce(true)
+    await losePower(groupId, project)
     const rename = fs.promises.rename
     const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
       if (String(to) === path.join(project, 'index.html')) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
       return rename(from, to)
     })
-    fs.renameSync(away, project)
-    await view(groupId)
-    await vi.waitFor(async () => expect((await view(groupId)).earlierFolder).toEqual({ name: 'shop', unrestoredFiles: ['index.html'] }), { timeout: 8000 })
+    restart()
+    await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ unrestoredFiles: ['index.html'], unrestoredReason: 'busy' }), { timeout: 8000 })
+    data(await service.previewDeletion({ groupId }))
     const refused = await service.deleteGroup({ groupId })
     expect(refused.ok ? '' : refused.error.customerMessage).toContain('“index.html”未能恢复')
     busy.mockRestore()
-    expect(data(await service.undoAdoption({ groupId, earlierFolder: true })).group.earlierFolder).toBeNull()
+    expect(data(await service.undoAdoption({ groupId })).group).toMatchObject({ unrestoredFiles: [], unrestoredReason: null })
     expect(readFiles(project)).toEqual(original)
   }, 20_000)
+
+  it.each(['a finished write', 'a write that broke off'])('can delete a group whose record of %s is damaged, after saying what is lost', async (kind) => {
+    const { groupId } = await adoptOnce(true)
+    const broken = kind === 'a write that broke off'
+    if (broken) await losePower(groupId, project)
+    fs.writeFileSync(journalOf(groupId), '{"adoptionId":')
+    if (broken) {
+      restart()
+      await lookAgain(groupId)
+      expect((await service.deleteGroup({ groupId })).ok).toBe(false)
+    }
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(broken ? ['extra.css', 'index.html'] : [])
+    data(await service.deleteGroup({ groupId }))
+    expect(readFiles(project)).toEqual(broken ? halfway : finished)
+  })
 
   it('does not make another empty folder on every attempt when the record cannot be read', async () => {
     const { groupId } = await adoptOnce(true)
