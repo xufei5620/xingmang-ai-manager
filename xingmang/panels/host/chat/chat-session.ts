@@ -893,19 +893,21 @@ export function createChatSession(options: ChatSessionOptions) {
 
     hasUnsentWords: () => hasUnsentWords(store.getState()),
 
-    /** 这个对话再也发不出去时，没发成的那一句连附件和技能带到首页，新对话里不用重打、重新加。 */
+    /** 这个对话再也发不出去时，没发成的那一句连附件和技能带到首页，新对话里不用重打、重新加。工作文件夹带不过去，写明少了它。 */
     carryUnsentHome(id: string) {
       const view = conversation(id)
       const status = view?.outgoing?.status
       if (!view?.outgoing || status?.kind !== 'blocked' || status.code !== 'ATTACHMENT_LIMIT_EXCEEDED') return
-      const { text, attachments, skills, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
+      const { text, attachments, skills, detail, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
+      const folder = detail && !detail.projectFolder.isDefaultWorkspace ? toExtras([], [], detail.projectFolder.displayName) : noExtras
       store.setState((current) => ({
         ...current,
         homeText: joinWords(text, current.homeText),
         homeAttachments: [...attachments, ...current.homeAttachments],
         homeSkills: joinSkills(skills, current.homeSkills),
-        homeMissing: joinExtras(missing, current.homeMissing),
+        homeMissing: joinExtras(joinExtras(missing, folder), current.homeMissing),
       }))
+      forgetChosen(null)
       patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, text: '', attachments: [], skills: [], missing: undefined }))
     },
 

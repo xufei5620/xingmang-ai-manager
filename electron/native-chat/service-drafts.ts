@@ -66,7 +66,10 @@ interface Slot {
   entry: Entry | null
   /** What is in the file, null without one. Undefined when that is not known, or nothing this version can read. */
   written: string | null | undefined
-  /** What was put down beside a file that would neither change nor go away, and counts instead of it. Undefined without. */
+  /**
+   * What was put down beside a file that would neither change nor go away, and counts instead of it. Undefined without
+   * such a second file, null as well for one that has yet to be read.
+   */
   aside: string | null | undefined
   /** What is in the file was sent or deleted since, and must not be offered to be paid for again. */
   settled: boolean
@@ -164,10 +167,12 @@ function isKept(slot: Slot): boolean {
   return (slot.aside === undefined ? slot.written : slot.aside) === contentOf(slot)
 }
 
-function createSlot(folder: string, conversationId: string | null, hasFile: boolean): Slot {
+/** With the names of all files for one that has yet to be read. */
+function createSlot(folder: string, conversationId: string | null, files?: ReadonlySet<string>): Slot {
+  const fileName = fileNameOf(conversationId)
   return {
-    conversationId, file: path.join(folder, fileNameOf(conversationId)), entry: null, written: hasFile ? undefined : null, aside: undefined, settled: false,
-    filling: hasFile ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
+    conversationId, file: path.join(folder, fileName), entry: null, written: files ? undefined : null, aside: files?.has(asidePrefix + fileName) ? null : undefined,
+    settled: false, filling: files ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
   }
 }
 
@@ -222,6 +227,8 @@ async function store(file: string, content: string | null): Promise<void> {
 /** True once the file says this, and nothing beside it says otherwise. */
 async function put(slot: Slot, content: string | null): Promise<boolean> {
   try {
+    // Killed in between, only the second file would be left, and must not say what has been sent since.
+    if (content === null && slot.aside) await putAside(slot, slot.entry)
     if (content !== slot.written) await store(slot.file, content)
     slot.written = content
     if (slot.aside !== undefined) await store(asideOf(slot.file), null)
@@ -247,7 +254,7 @@ async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
 /** Throws while one of the two files cannot be read. */
 async function fill(slot: Slot, limit: number): Promise<void> {
   const content = await readFile(slot.file, limit)
-  const beside = parseFile(await readFile(asideOf(slot.file), limit))
+  const beside = slot.aside === undefined ? null : parseFile(await readFile(asideOf(slot.file), limit))
   const unpack = (value: unknown) => {
     const draft = parseDraft(value)
     return draft?.conversationId === slot.conversationId ? pack(draft) : null
@@ -263,6 +270,18 @@ async function fill(slot: Slot, limit: number): Promise<void> {
   }
   slot.entry = unpack(parseFile(content)?.draft)
   slot.written = slot.entry ? content : undefined
+  // It speaks of something the file no longer says. Left there, it would count again as soon as the file is gone or says the same once more.
+  if (slot.aside !== undefined) slot.aside = contentOf(slot)
+}
+
+/** False as well when nobody can tell. */
+async function isOlder(file: string, than: string): Promise<boolean> {
+  try {
+    const [first, second] = await Promise.all([file, than].map(name => fs.promises.lstat(name)))
+    return first.mtimeMs <= second.mtimeMs
+  } catch {
+    return false
+  }
 }
 
 export function createNativeChatDrafts(root: string): NativeChatDrafts {
@@ -272,7 +291,8 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     const names = await listFiles(folder)
     for (const name of names.filter(isLeftover)) await store(path.join(folder, name), null).catch(() => undefined)
     const ids = new Set(names.map(conversationOf).filter(id => id !== undefined))
-    return new Map([...ids].slice(0, maximumDrafts).map(id => [id, createSlot(folder, id, true)]))
+    const files = new Set(names)
+    return new Map([...ids].slice(0, maximumDrafts).map(id => [id, createSlot(folder, id, files)]))
   }
 
   function folderOf({ siteId, userId }: ChatDraftOwner): string {
@@ -357,8 +377,13 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       for (const slot of shelf.values()) if (!await ready(shelf, slot)) unread.push(slot.conversationId)
       const drafts = [...shelf.values()].flatMap(({ entry }) => entry ? [entry.draft] : [])
       // The app was killed after the words had arrived in a conversation and before they left the home page.
-      const moved = isFirstLook && drafts.some(({ unconfirmedText }) => unconfirmedText !== undefined && unconfirmedText === home.entry?.draft.text)
-      if (moved) clear(shelf, home)
+      // The same words written later were typed once more.
+      let moved = false
+      if (isFirstLook && home.entry) {
+        const { text } = home.entry.draft
+        for (const { entry, file } of shelf.values()) moved ||= entry?.draft.unconfirmedText === text && await isOlder(home.file, file)
+      }
+      if (moved && home) clear(shelf, home)
       return {
         drafts: moved ? drafts.filter(({ conversationId }) => conversationId !== null) : drafts,
         ...(unread.length ? { unread } : {}),
@@ -367,7 +392,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     },
     async save(owner, draft) {
       const shelf = await open(owner)
-      const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId, false)
+      const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId)
       shelf.set(draft.conversationId, slot)
       if (!await ready(shelf, slot)) throw new Error('unread')
       const next = draft.text.trim() || draft.unconfirmedText ? pack(draft) : null

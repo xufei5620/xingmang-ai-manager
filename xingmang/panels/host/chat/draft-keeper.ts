@@ -24,7 +24,7 @@ export interface DraftKeeperOptions {
 const tooLongMessage = '这段文字太长，退出账号或关闭星芒后不会保留'
 const noRoomMessage = '没发出去的文字太多，这一段在退出账号或关闭星芒后不会保留'
 const notReadMessage = '上次没发出去的文字暂时读不出来，现在写的在退出账号或关闭星芒后不会保留'
-const partNotReadMessage = '有一段上次没发出去的文字暂时读不出来，读到后会放回输入框'
+const partNotReadMessage = '有一段上次没发出去的文字暂时读不出来，读到以前，在那里新写的内容退出账号或关闭星芒后不会保留'
 const notWrittenMessage = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'
 
 /** 上次的字正被别的程序占着，隔多久再读一次，用完了就一直按最后一个。读到第几次还不行就说一声。 */
