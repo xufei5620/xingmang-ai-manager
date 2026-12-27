@@ -1738,7 +1738,7 @@ fn reads_what_is_there_again_after_the_long_look() {
     type Change = fn(&mut World);
     let changes: [(Change, Failure); 4] = [
         (|world| world.control(93).name = "付款".into(), Failure::ControlChanged),
-        (|world| world.control(93).role = Role::Link, Failure::ControlChanged),
+        (|world| world.control(93).role = Role::MenuItem, Failure::ControlChanged),
         (|world| world.control(93).enabled = false, Failure::ControlDisabled),
         // Gone, so that there is no telling any more whether it was in the dialog.
         (|world| world.controls.retain(|control| control.id != 93), Failure::NeedsConfirmation),
@@ -1972,6 +1972,123 @@ fn says_when_it_did_not_read_all_of_a_dialog() {
         assert!(seen.dialog_text.is_some_and(|text| text.starts_with("提示")), "{index}");
     }
     assert!(!Bench::begun(world()).observe(Value::Null).dialog_unread, "there is no dialog");
+}
+
+/// A dialog called 提示 with a button, and whatever else is told.
+fn asking_with(button: &str, others: &[Value]) -> World {
+    let mut desk = asking("换个颜色");
+    desk.controls.retain(|control| control.id != 91);
+    desk.control(93).name = button.into();
+    desk.controls.extend(others.iter().enumerate().map(|(index, other)| {
+        let mut other = other.clone();
+        let known = other.as_object_mut().unwrap();
+        known.insert("id".into(), json!(100 + index));
+        known.insert("window".into(), json!("1009"));
+        known.entry("parent").or_insert(json!(90));
+        known.entry("name").or_insert(json!(""));
+        known.entry("bounds").or_insert(json!({ "x": 420, "y": 340, "width": 300, "height": 20 }));
+        extra(other)
+    }));
+    desk
+}
+
+fn press_either_way(desk: &World, op: &str, name: &str, confirmed: &Value) -> Result<Payload, Failure> {
+    let mut bench = Bench::begun(desk.clone());
+    let at = bench.find(name);
+    let expect = json!({ "role": "button", "name": name });
+    match op {
+        "click" => bench.click_as_seen(at, expect, confirmed.clone()),
+        _ => bench.run(op, true, json!({ "keys": "space", "expect": expect, "confirmed": confirmed })),
+    }
+}
+
+#[test]
+fn reads_what_a_dialog_says_wherever_it_is_written() {
+    let asked = "保存后立即付款，确定吗";
+    for other in [
+        json!({ "role": "text", "name": asked }),
+        json!({ "role": "container", "value": asked }),
+        json!({ "role": "container", "name": asked }),
+        json!({ "role": "custom", "name": asked }),
+        json!({ "role": "edit", "value": asked }),
+        json!({ "role": "edit", "name": asked, "value": "" }),
+        json!({ "role": "document", "value": asked }),
+        json!({ "role": "list-item", "name": asked }),
+        json!({ "role": "data-item", "name": asked }),
+        json!({ "role": "tree-item", "name": asked }),
+        json!({ "role": "cell", "name": "说明 行 0", "value": asked }),
+        json!({ "role": "cell", "name": asked }),
+        json!({ "role": "link", "name": asked }),
+        json!({ "role": "image", "name": asked }),
+        json!({ "role": "check-box", "name": asked }),
+        json!({ "role": "radio-button", "name": asked }),
+    ] {
+        // Something else is written there as well, so that it is not only the title that was read.
+        for others in [vec![other.clone()], vec![json!({ "role": "text", "name": "换个颜色" }), other.clone()]] {
+            let desk = asking_with("保存", &others);
+            let seen = Bench::begun(desk.clone()).observe(Value::Null);
+            assert!(seen.dialog_text.is_some_and(|text| text.contains(asked)), "{other}");
+            assert!(others.len() == 1 || !seen.dialog_unread, "{other}");
+            for op in ["click", "hotkey"] {
+                for confirmed in [json!(null), json!("submit"), json!("unrecognized")] {
+                    assert_eq!(press_either_way(&desk, op, "保存", &confirmed), PAYS, "{op} {other} {confirmed}");
+                }
+            }
+        }
+    }
+    // The same words are not told twice, and what is written on a button is not what the dialog says.
+    let desk = asking_with(
+        "保存",
+        &[json!({ "role": "text", "name": "单价" }), json!({ "role": "edit", "name": "单价", "value": "8" }), json!({ "role": "tab", "name": "付款" }), json!({ "role": "header", "name": "付款" })],
+    );
+    assert_eq!(Bench::begun(desk).observe(Value::Null).dialog_text.as_deref(), Some("提示 单价 8"));
+}
+
+#[test]
+fn takes_a_dialog_for_unread_when_nothing_but_its_title_was_read() {
+    let calm = json!({ "role": "text", "name": "换个颜色" });
+    let cases = [
+        vec![],
+        vec![json!({ "role": "text", "name": " 提 示 " })],
+        vec![json!({ "role": "text", "name": "换个颜色", "bounds": null })],
+        vec![
+            json!({ "role": "text", "name": "取消" }),
+            json!({ "role": "text", "name": "确 定" }),
+            json!({ "role": "text", "name": "刷新(R)" }),
+            json!({ "role": "text", "name": "×" }),
+            json!({ "role": "text", "name": "OK" }),
+        ],
+        vec![json!({ "role": "image", "name": "message.png" })],
+        vec![json!({ "role": "container", "name": "Panel1" }), json!({ "role": "custom", "name": "主面板" })],
+        vec![json!({ "role": "edit", "name": "备注", "value": "张三" })],
+        vec![json!({ "role": "link", "name": "怎么用" })],
+        vec![json!({ "role": "check-box", "name": "下次别再提示" }), json!({ "role": "radio-button", "name": "甲" })],
+        vec![json!({ "role": "tab", "name": "明细" }), json!({ "role": "header", "name": "单价" }), json!({ "role": "combo-box", "name": "仓库", "value": "一号仓" })],
+        // What a box says is not known, whatever else there is.
+        vec![calm.clone(), json!({ "role": "edit", "name": "备注" })],
+        vec![calm.clone(), json!({ "role": "document" })],
+        vec![calm.clone(), json!({ "role": "container", "unreadable": true })],
+    ];
+    for others in cases {
+        for name in ["保存", "取消", "关闭", "返回", "刷新", "下一张", "×"] {
+            let desk = asking_with(name, &others);
+            assert!(Bench::begun(desk.clone()).observe(Value::Null).dialog_unread, "{name} {others:?}");
+            for op in ["click", "hotkey"] {
+                assert_eq!(press_either_way(&desk, op, name, &Value::Null), ASKS, "{op} {name} {others:?}");
+                assert_eq!(press_either_way(&desk, op, name, &json!("unrecognized")), Ok(Payload::Ack), "{op} {name} {others:?}");
+            }
+        }
+    }
+    // Something was read, wherever it is: a list, a cell, a box that only shows.
+    for other in [calm, json!({ "role": "list-item", "name": "张三" }), json!({ "role": "cell", "name": "", "value": "8" }), json!({ "role": "container", "value": "处理好了" })] {
+        for name in ["保存", "取消", "刷新", "×"] {
+            let desk = asking_with(name, std::slice::from_ref(&other));
+            assert!(!Bench::begun(desk.clone()).observe(Value::Null).dialog_unread, "{other}");
+            for op in ["click", "hotkey"] {
+                assert_eq!(press_either_way(&desk, op, name, &Value::Null), Ok(Payload::Ack), "{op} {name} {other}");
+            }
+        }
+    }
 }
 
 #[test]

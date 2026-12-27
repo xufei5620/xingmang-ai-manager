@@ -548,6 +548,16 @@ fn split_lead(text: &str) -> Option<(String, String)> {
     Some((characters[..start].iter().collect(), characters[start..end].iter().collect()))
 }
 
+/// 整个就是一个按钮上常写的词，“取消”“确定”“保存”。软件拿一段字当按钮时，读到这几个字不算读到了弹窗在说什么。
+pub fn is_button_word(value: &str) -> bool {
+    let name: Vec<char> = command_name(value).chars().collect();
+    let text = compact(value);
+    is_harmless_command(value)
+        || read_retreat(value, None, None, false).is_some()
+        || RULES.source.commands.chinese.iter().any(|entry| entry.words.contains(&text))
+        || RULES.commands.iter().any(|(_, words)| words.find(&name, 0).and_then(|found| found[0]) == Some((0, name.len())))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Retreat {
