@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { uiOk } from '../result'
+import type { TopupOrder } from '../../../../core/billing-contract'
 import type { InvoiceOverview } from '../../../../core/invoice-contract'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import { OrdersPage, type OrdersData } from '../../../pages/settings/orders/OrdersPage'
@@ -12,7 +13,7 @@ import { settle, useLoaded } from '../use-loaded'
 import { copyText } from './copy'
 import type {} from './domains'
 import { InvoicesTab } from './InvoicesTab'
-import { findInvoiceOrder } from './mapping'
+import { findInvoiceOrder, withholdRefundedOrders } from './mapping'
 import { readAllOrders, toOrderRecords } from './orders-source'
 import { useToday } from './today'
 import { useOlderOrders } from './use-older-orders'
@@ -65,6 +66,10 @@ function OrdersSettings(props: HostSettingsProps) {
   }, [billing])
   const { data: loaded, refresh: refreshOrders, retry } = useLoaded(load)
 
+  const value = loaded.status === 'ready' ? loaded.value : null
+  const knownOrders = useRef<readonly TopupOrder[]>([])
+  knownOrders.current = value?.orders ?? knownOrders.current
+
   const [fresh, setFresh] = useState<InvoiceOverview | null>(null)
   /** 第一次读和后台重读共用一个号，晚回来的旧结果不能盖掉新的。 */
   const latestOverview = useLatestRequest()
@@ -82,7 +87,7 @@ function OrdersSettings(props: HostSettingsProps) {
     const result = await settle(() => invoice.getOverview())
     if (!result.ok || !current()) return null
     setFresh(result.data)
-    return result.data
+    return withholdRefundedOrders(result.data, knownOrders.current)
   }, [invoice, latestOverview])
   const onSettled = useCallback(() => {
     refreshOrders()
@@ -92,14 +97,14 @@ function OrdersSettings(props: HostSettingsProps) {
   // 客户又下了一单以后，前一单在后台到账不会再报付款变动，只有余额会变。
   useEffect(() => billing.subscribe((event) => { if (event.type === 'balance-changed') onSettled() }), [billing, onSettled])
   // 第一次没读到，后来付完款重读到了，也用读到的。
-  const overview = fresh ?? (readOverview.status === 'ready' ? readOverview.value : null)
+  const reported = fresh ?? (readOverview.status === 'ready' ? readOverview.value : null)
+  const overview = useMemo(() => reported && withholdRefundedOrders(reported, value?.orders ?? []), [reported, value])
 
   const [tab, setTab] = useState<'orders' | 'invoices'>(invoice && (intent?.kind === 'invoice-order' || intent?.kind === 'show-invoices') ? 'invoices' : 'orders')
   const [target, setTarget] = useState(noTarget)
   const [filter, setFilter] = useState(intent?.kind === 'show-order' ? { ...defaultOrdersFilter, search: intent.tradeNo } : defaultOrdersFilter)
   const [expandedId, setExpandedId] = useState(intent?.kind === 'show-order' ? intent.tradeNo : null)
 
-  const value = loaded.status === 'ready' ? loaded.value : null
   const orders = useMemo(() => (value ? toOrderRecords(value.orders, value.siteId, openTradeNo, overview?.orders) : []), [value, overview, openTradeNo])
   const nearby = filterOrders(orders, filter, today)
   const search = filter.search.trim()
@@ -116,6 +121,8 @@ function OrdersSettings(props: HostSettingsProps) {
   // 付完款直接点“开发票”过来的，要等能开的订单读到了才知道是哪一笔。
   const paidTradeNo = intent?.kind === 'invoice-order' ? intent.tradeNo : null
   const paidOrder = paidTradeNo === null ? undefined : overview?.orders.find(({ tradeNo }) => tradeNo === paidTradeNo)
+  // 订单还没读到就不知道哪几笔退过款，等一等再列。订单读不到的，照开票服务说的来。
+  const invoicesReady = overview !== null && loaded.status !== 'loading'
   const startOrderRef = target.startOrderRef ?? (paidOrder?.state === 'available' ? paidOrder.orderRef : null)
 
   function showInvoices(next: InvoiceTarget) {
@@ -146,7 +153,7 @@ function OrdersSettings(props: HostSettingsProps) {
     return (
       <InvoicesTab
         invoice={invoice}
-        overview={overview ? { status: 'ready', value: overview } : readOverview.status === 'failed' ? readOverview : { status: 'loading' }}
+        overview={invoicesReady ? { status: 'ready', value: overview } : readOverview.status === 'failed' ? readOverview : { status: 'loading' }}
         today={today}
         startOrderRef={startOrderRef}
         showOrderRef={target.showOrderRef}
