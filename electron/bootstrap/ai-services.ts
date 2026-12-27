@@ -12,7 +12,8 @@ import type { AccountWorkGate } from '../account-work-gate'
 import { createHarnessAccountStore } from '../harness-account-store'
 import { createHarnessService } from '../harness-service'
 import { createUnattendedRateLimiter } from '../automations/unattended-rate-limiter'
-import { createSessionCache } from '../canvas-projects/canvas-folder'
+import { createCanvasFolders, createSessionCache } from '../canvas-projects/canvas-folder'
+import { createCanvasLibrary } from '../canvas-projects/canvas-library'
 import { createCanvasPictureSender } from '../canvas-projects/canvas-picture-sender'
 import { createCanvasVideoSender } from '../canvas-projects/canvas-video-sender'
 import { createGenerationDesk, type GenerationDesk } from '../generation-desk'
@@ -532,8 +533,12 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       },
       readClipboardFiles: () => readClipboardFilePaths(clipboard, process.platform),
     })
+    // 只读，不排画布存盘那条队。
+    const openCanvasFolder = createCanvasFolders(captureRecovery)
+    const canvasLibrary = createCanvasLibrary()
     const assetProtocol = createAiAssetProtocolHandler({
       assets: canvasProjectAssets,
+      canvasVideos: { readOwnedRange: async (userId, assetId, select) => canvasLibrary.readVideoRange(openCanvasFolder(userId), assetId, select) },
       identities: createActiveIdentityReader(definition, { getSessionState: () => accountService.getSessionState(),
         getSessionRevision: () => accountService.getSessionRevision!() }),
       thumbnails: assetThumbnails,
