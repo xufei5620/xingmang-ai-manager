@@ -93,6 +93,8 @@ export interface GroupChatActions {
   /** 撤销刚才的写入。写到一半没成的，也用它把剩下的恢复完。 */
   /** earlierFolder：恢复另存以前那个文件夹。 */
   onUndo(groupId: string, earlierFolder?: boolean): void
+  /** 「保留现状」，点过确认才来。 */
+  onKeepAsIs(groupId: string, noticeId: string): void
   onRequestDelete(groupId: string): void
   onDelete(groupId: string): void
   onDialogClose(): void

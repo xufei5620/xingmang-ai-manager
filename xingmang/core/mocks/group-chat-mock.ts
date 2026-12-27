@@ -49,6 +49,7 @@ export function createMockGroupChatView(overrides: Partial<GroupChatView> = {}):
     adoption: null,
     unrestoredFiles: [],
     unrestoredReason: null,
+    unrestoredNoticeId: null,
     earlierFolder: null,
     writePercent: null,
     createdAt,

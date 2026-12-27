@@ -81,6 +81,7 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   adopt(input: GroupChatAdoptInput): Promise<void>
   /** earlierFolder：恢复另存以前那个文件夹，不撤销现在这个。 */
   undo(groupId: string, earlierFolder?: boolean): Promise<void>
+  keepAsIs(groupId: string, noticeId: string): Promise<void>
   requestDelete(groupId: string): Promise<void>
   deleteGroup(groupId: string): Promise<void>
   closeDialog(): void
@@ -456,6 +457,13 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       const clean = kept.length === 0 && blocked.length === 0
       set({ dialog: clean ? null : { kind: 'undo', groupId, earlierFolder, restored, kept, blocked } })
       if (clean) notify({ text: earlierFolder ? `已将 ${restored} 个文件改回写入前的内容` : `已撤销，恢复了 ${restored} 个文件` })
+    }),
+
+    keepAsIs: (groupId, keepNoticeId) => once('undo', async () => {
+      const result = await ask(() => domain.undoAdoption({ groupId, keepNoticeId }), '保存失败，请重试')
+      if (!result) return
+      place(result.data.group)
+      notify({ text: '已保留现状' })
     }),
 
     requestDelete: (groupId) => once(`delete/${groupId}`, async () => {

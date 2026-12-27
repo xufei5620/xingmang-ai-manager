@@ -11,7 +11,7 @@ function doNothing() {}
 const actions: GroupChatActions = {
   onNew: doNothing, onOpenGroup: doNothing, onDraftChange: doNothing, onBrowseFolder: doNothing, onUpload: doNothing, onStart: doNothing,
   onCancelStart: doNothing, onFollowUpDraftChange: doNothing, onFollowUp: doNothing, onResume: doNothing, onStop: doNothing, onRespond: doNothing, onSelectVersion: doNothing,
-  onPreviewAdoption: doNothing, onBrowseDestination: doNothing, onAdopt: doNothing, onUndo: doNothing, onRequestDelete: doNothing, onDelete: doNothing,
+  onPreviewAdoption: doNothing, onBrowseDestination: doNothing, onAdopt: doNothing, onUndo: doNothing, onKeepAsIs: doNothing, onRequestDelete: doNothing, onDelete: doNothing,
   onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,
 }
 
@@ -75,7 +75,9 @@ describe('GroupChatPage', () => {
     const html = draw(groupChatUndrawnFixtures.earlierFolder)
     expect(html).toContain('“花店素材”上次写入未完成，2 个文件尚未改回写入前的内容')
     expect(html).toContain('改回写入前</button>')
+    expect(html).toContain('保留现状</button>')
     expect(html).not.toContain('重试')
+    expect(draw(groupChatUndrawnFixtures.unrestored)).not.toContain('保留现状')
   })
 
   it('lets a version that was already adopted be saved again once its folder is gone', () => {

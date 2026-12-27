@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
+import { removeTree } from '../remove-tree'
 import {
   assertNoReparseComponents,
   assertSafeDataFile,
@@ -762,4 +763,20 @@ export async function recoverAdoption(adoptionRoot: string, options: { readonly 
   const reverted: AdoptionJournal = { ...journal, phase: journal.phase === 'undoing' ? 'undone' : 'reverted' }
   await writeJournal(adoptionRoot, reverted)
   return { ...result, journal: reverted, reason: null }
+}
+
+/**
+ * 客户说就这样留着：先销账，再删写入前的备份，项目里的文件一个都不碰。
+ * 文件夹又不在了、换了别的，客户看到的已经不是现在的样子，不销。
+ */
+export async function keepAdoptionAsIs(adoptionRoot: string): Promise<void> {
+  const journal = await readJournal(adoptionRoot)
+  if (journal?.phase !== 'applying' && journal?.phase !== 'undoing') throw new GroupChatError('ADOPTION_NOT_FOUND')
+  const verdict = await inspectTarget(journal)
+  if (verdict === 'gone' || verdict === 'other') throw new GroupChatError('FOLDER_UNAVAILABLE')
+  await writeJournal(adoptionRoot, { ...journal, phase: journal.phase === 'undoing' ? 'undone' : 'reverted' })
+  const backup = path.join(adoptionRoot, 'backup')
+  assertNoReparseComponents(backup, '写入记录')
+  // 账已经销了，没删干净的跟着群聊一起删。
+  await removeTree(backup).catch(() => undefined)
 }

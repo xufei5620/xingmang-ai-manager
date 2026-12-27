@@ -10,7 +10,8 @@ import type { GroupChatLease, GroupChatResult, GroupChatView } from './types'
 
 // 文件夹名单、写入记录、磁盘都用真的：问题全出在「那个位置上的是不是原来那一个」，假的名单试不出来。
 
-const lease: GroupChatLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+let lease: GroupChatLease
+const owner: GroupChatLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 let root: string
 let projects: string
 let project: string
@@ -26,6 +27,7 @@ beforeEach(() => {
   fs.mkdirSync(projects)
   port = new FakeGroupChatPort()
   requestCount = 0
+  lease = owner
   restart()
 })
 
@@ -190,7 +192,7 @@ describe('a folder that is no longer the one that was written to', () => {
     expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
     fs.rmdirSync(project)
     fs.renameSync(away, project)
-    expect((await lookAgain(groupId)).earlierFolder).toEqual({ name: 'shop', unrestoredFiles: ['index.html'], reason: 'changed' })
+    expect((await lookAgain(groupId)).earlierFolder).toEqual({ noticeId: expect.any(String), name: 'shop', unrestoredFiles: ['index.html'], reason: 'changed' })
     expect(readFiles(project)).toEqual(halfway)
     data(await service.undoAdoption({ groupId, earlierFolder: true }))
     expect(readFiles(project)).toEqual(original)
@@ -228,7 +230,7 @@ describe('a folder that cannot be told apart', () => {
   it('waits for the customer before touching a folder that was left behind', async () => {
     const { groupId, away, saved } = await savedElsewhere({ forgetFolder: true })
     fs.renameSync(away, project)
-    expect((await lookAgain(groupId)).earlierFolder).toEqual({ name: 'shop', unrestoredFiles: ['index.html'], reason: 'unsure' })
+    expect((await lookAgain(groupId)).earlierFolder).toEqual({ noticeId: expect.any(String), name: 'shop', unrestoredFiles: ['index.html'], reason: 'unsure' })
     expect(readFiles(project)).toEqual(halfway)
     expect(data(await service.undoAdoption({ groupId, earlierFolder: true }))).toMatchObject({ restored: 1, kept: [], blocked: [], group: { earlierFolder: null, adoption: { version: 1 } } })
     expect(readFiles(project)).toEqual(original)
@@ -317,6 +319,87 @@ describe('a write that broke off, by what the files look like now', () => {
     expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
     data(await service.deleteGroup({ groupId }))
     expect(readFiles(project)).toEqual(halfway)
+  })
+})
+
+describe('keeping things as they are', () => {
+  /** 横条上写着的那一条。 */
+  function noticeOf(group: GroupChatView): string {
+    return group.unrestoredNoticeId ?? group.earlierFolder?.noticeId ?? ''
+  }
+
+  function listStats(folder: string): unknown {
+    return fs.readdirSync(folder).sort().map((name) => {
+      const { ino, size, mtimeMs, ctimeMs, mode } = fs.lstatSync(path.join(folder, name))
+      return { name, ino, size, mtimeMs, ctimeMs, mode }
+    })
+  }
+
+  it.each(['the folder in use, changed by the customer', 'the folder in use, not certain', 'the folder left behind'])('settles the debt for %s without touching a byte, and never asks again', async (kind) => {
+    let groupId: string
+    if (kind === 'the folder left behind') {
+      const left = await savedElsewhere()
+      groupId = left.groupId
+      fs.renameSync(left.away, project)
+    } else {
+      groupId = (await adoptOnce(true)).groupId
+      const unsure = kind.endsWith('not certain')
+      await losePower(groupId, project, { forgetFolder: unsure })
+      if (!unsure) fs.writeFileSync(path.join(project, 'extra.css'), 'mine')
+      restart()
+    }
+    const asked = await lookAgain(groupId)
+    const backup = path.join(path.dirname(journalOf(groupId)), 'backup')
+    const [files, stats] = [readFiles(project), listStats(project)]
+    data(await service.undoAdoption({ groupId, keepNoticeId: noticeOf(asked) }))
+    for (const again of [false, true]) {
+      if (again) {
+        await service.prepareToQuit()
+        restart()
+      }
+      expect(await lookAgain(groupId)).toMatchObject({ unrestoredFiles: [], unrestoredNoticeId: null, earlierFolder: null })
+      expect(readFiles(project)).toEqual(files)
+      expect(listStats(project)).toEqual(stats)
+    }
+    if (kind !== 'the folder left behind') expect(fs.existsSync(backup)).toBe(false)
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual([])
+    // 同一条再点一次，已经没有这回事了。
+    expect((await service.undoAdoption({ groupId, keepNoticeId: noticeOf(asked) })).ok).toBe(false)
+  })
+
+  it('is refused while the folder is away, for another notice, and once the folder was swapped', async () => {
+    const { groupId } = await adoptOnce(true)
+    await losePower(groupId, project)
+    fs.writeFileSync(path.join(project, 'extra.css'), 'mine')
+    restart()
+    const keepNoticeId = noticeOf(await lookAgain(groupId))
+    expect((await service.undoAdoption({ groupId, keepNoticeId: '0123456789ab' })).ok).toBe(false)
+    fs.renameSync(project, `${project}-away`)
+    expect((await service.undoAdoption({ groupId, keepNoticeId })).ok).toBe(false)
+    fs.mkdirSync(project)
+    expect((await service.undoAdoption({ groupId, keepNoticeId })).ok).toBe(false)
+    fs.rmdirSync(project)
+    fs.renameSync(`${project}-away`, project)
+    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ restored: 1, kept: ['extra.css'] })
+  })
+
+  it('cannot be reached by the next account', async () => {
+    const { groupId } = await adoptOnce(true)
+    await losePower(groupId, project)
+    fs.writeFileSync(path.join(project, 'extra.css'), 'mine')
+    restart()
+    const keepNoticeId = noticeOf(await lookAgain(groupId))
+    const before = fs.readFileSync(journalOf(groupId), 'utf8')
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    await service.handleAccountChange()
+    expect(await service.undoAdoption({ groupId, keepNoticeId })).toMatchObject({ ok: false, error: { code: 'GROUP_NOT_FOUND' } })
+    // 点下去那一刻换的，也不算。
+    lease = owner
+    const clicked = service.undoAdoption({ groupId, keepNoticeId })
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 3 }
+    expect((await clicked).ok).toBe(false)
+    expect(fs.readFileSync(journalOf(groupId), 'utf8')).toBe(before)
+    expect(readFiles(project)).toEqual({ 'extra.css': 'mine', 'index.html': 'new' })
   })
 })
 

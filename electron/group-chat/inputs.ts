@@ -110,9 +110,10 @@ export function parseGroupInput(value: unknown): GroupChatGroupInput {
 }
 
 export function parseUndoInput(value: unknown): GroupChatUndoInput {
-  const { earlierFolder } = record(value)
+  const { earlierFolder, keepNoticeId } = record(value)
   if (earlierFolder !== undefined && earlierFolder !== true) return fail()
-  return { ...parseGroupInput(value), ...(earlierFolder ? { earlierFolder } : {}) }
+  if (keepNoticeId !== undefined && !isGroupId(keepNoticeId)) return fail()
+  return { ...parseGroupInput(value), ...(earlierFolder ? { earlierFolder } : {}), ...(keepNoticeId === undefined ? {} : { keepNoticeId }) }
 }
 
 export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInput {
