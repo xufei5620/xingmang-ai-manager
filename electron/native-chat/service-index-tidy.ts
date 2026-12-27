@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { nativeChatIndexLimits } from './service-index-codec'
-import type { IndexedConversation, NativeChatIndex } from './service-model'
+import type { ChatSkillTurn, IndexedConversation, NativeChatIndex } from './service-model'
 
 const recentConversations = 100
 const recentReceipts = 20
@@ -8,6 +8,21 @@ const olderReceipts = 2
 const fingerprintLength = 12
 /** About 80,000 messages. They share one file, and that must not get too big to send anything. */
 const maximumRetired = 80_000 * fingerprintLength
+
+/** In characters, for the whole file. A message that falls out shows its skills as plain words again. */
+const maximumSkills = 300_000
+
+function newestThatFit(turns: readonly ChatSkillTurn[], room: number): { readonly kept: ChatSkillTurn[]; readonly size: number } {
+  let from = turns.length
+  let size = 0
+  while (from > 0) {
+    const next = JSON.stringify(turns[from - 1]).length
+    if (size + next > room) break
+    size += next
+    from -= 1
+  }
+  return { kept: turns.slice(from), size }
+}
 
 function fingerprint(requestId: string): string {
   return createHash('sha256').update(requestId).digest('hex').slice(0, fingerprintLength)
@@ -38,6 +53,7 @@ export function tidyNativeChatIndex(index: NativeChatIndex): void {
   // Too much, or not even a list of conversations: that is for the check that follows.
   if (index.conversations.length > nativeChatIndexLimits.conversations) return
   let left = maximumRetired
+  let skillsLeft = maximumSkills
   for (const [position, item] of [...index.conversations].sort(newestFirst).entries()) {
     const keep = position < recentConversations ? recentReceipts : olderReceipts
     let spare = item.receipts.filter(receipt => receipt.status === 'accepted').length - keep
@@ -49,6 +65,11 @@ export function tidyNativeChatIndex(index: NativeChatIndex): void {
         return false
       })
       item.retiredRequests += retired.join('')
+    }
+    if (Array.isArray(item.skillTurns) && item.skillTurns.length) {
+      const { kept, size } = newestThatFit(item.skillTurns, skillsLeft)
+      item.skillTurns = kept
+      skillsLeft -= size
     }
     if (typeof item.retiredRequests !== 'string') continue
     if (item.retiredRequests.length > left) item.retiredRequests = left ? item.retiredRequests.slice(-left) : ''

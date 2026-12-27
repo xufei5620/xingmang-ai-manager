@@ -161,6 +161,11 @@ function toUnconfirmed({ unconfirmedText }: ChatDraft): OutgoingMessage | undefi
   return unconfirmedText ? { text: unconfirmedText, attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } } : undefined
 }
 
+/** 只剩编号的技能。编号就是名字。 */
+function toChosenSkill(id: string): SkillForChat {
+  return { id, name: id, summary: '' }
+}
+
 function joinSkills(returned: ReadonlyArray<SkillForChat>, chosen: ReadonlyArray<SkillForChat>): ReadonlyArray<SkillForChat> {
   return [...returned.filter(({ id }) => !chosen.some((skill) => skill.id === id)), ...chosen]
 }
@@ -666,16 +671,22 @@ export function createChatSession(options: ChatSessionOptions) {
       void loadDefaults(providerId)
     },
 
-    /** 主程序先收下了这一句：清掉输入框。这时候又接着打了字的，留着。 */
-    clearHome(sentText: string) {
-      store.setState((current) => ({ ...current, homeText: current.homeText === sentText ? '' : current.homeText, folderId: null }))
+    /** 主程序先收下了这一句，连同选好的技能：清掉输入框。这时候又接着打了字、另选了技能的，留着。 */
+    clearHome(sentText: string, sentSkills: ReadonlyArray<SkillForChat> = []) {
+      store.setState((current) => ({
+        ...current,
+        homeText: current.homeText === sentText ? '' : current.homeText,
+        homeSkills: current.homeSkills.filter((skill) => !sentSkills.includes(skill)),
+        folderId: null,
+      }))
     },
 
     /** 没发出去的一句退回输入框。这期间另外写了字的，接在后面，两边都不丢。 */
-    returnToHome(text: string, folderId: string | null) {
+    returnToHome(text: string, folderId: string | null, skillIds: ReadonlyArray<string> = []) {
       store.setState((current) => ({
         ...current,
         homeText: joinWords(text, current.homeText),
+        homeSkills: joinSkills(skillIds.map(toChosenSkill), current.homeSkills),
         folderId: current.folderId ?? (current.folders.some(({ id }) => id === folderId) ? folderId : null),
       }))
     },
@@ -688,6 +699,17 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     loadSkills,
+
+    /** 带着技能的输入框又露面了：技能停用以后再打开的，不重读就一直被“没有找到技能”挡着。null 是首页。 */
+    refreshSkills(id: string | null) {
+      const { homeSkills, providerId: homeProvider, conversations } = store.getState()
+      const view = id === null ? undefined : conversations[id]
+      const providerId = id === null ? homeProvider : view?.detail?.providerId
+      const chosen = id === null ? homeSkills : view?.skills ?? []
+      if (chosen.length === 0 || providerId === undefined) return
+      const provider = providerOf(providerId)
+      if (provider.usesSkills && !provider.unavailable) void loadSkills(providerId)
+    },
 
     /** `id` 是 null 时是首页的输入框。 */
     toggleSkill(id: string | null, skillId: string) {
@@ -891,7 +913,7 @@ export function createChatSession(options: ChatSessionOptions) {
     retry(id: string, turnId: string) {
       const asked = conversation(id)?.detail?.messages.find((message) => message.turnId === turnId && message.role === 'user')
       if (!asked) return
-      const skills = (asked.skillIds ?? []).map((skillId) => ({ id: skillId, name: skillId, summary: '' }))
+      const skills = (asked.skillIds ?? []).map(toChosenSkill)
       if (!asked.attachments?.length) return void submit(id, asked.content, false, [], skills)
       // 附件交出去以后主程序就不留了。少带附件重发，等于花钱问另一句话。
       patch(id, (current) => ({ ...current, text: current.text === '' ? asked.content : current.text, skills: joinSkills(skills, current.skills) }))

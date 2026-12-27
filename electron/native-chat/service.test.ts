@@ -114,6 +114,21 @@ describe('M1-27 native chat service', () => {
     expect(f.operations).toHaveLength(0)
   })
 
+  it('sends nothing and says so when it is stopped before the tool has begun', async () => {
+    const f = fixture({
+      onSendMessage: ({ signal }) => new Promise((_, refuse) => {
+        signal?.addEventListener('abort', () => refuse(new NativeChatAdapterError('TURN_NOT_RUNNING', 'private-raw')), { once: true })
+      }),
+    })
+    f.hasForwarded.mockReturnValue(false)
+    const id = await f.create()
+    const sent = f.chat.sendMessage({ ...f.input(id), skillIds: ['周报整理'] })
+    await vi.waitFor(() => expect(f.operations[0]?.getCalls().sendMessage).toHaveLength(1), { timeout: 5000, interval: 10 })
+    take(await f.chat.stopTurn({ conversationId: id }))
+    expect(await sent).toMatchObject({ ok: false, error: { code: 'TURN_NOT_RUNNING' } })
+    expect((await f.store.read(account)).conversations[0]).toMatchObject({ receipts: [], activeTurnId: null, skillTurns: [] })
+  })
+
   it('can send the same words again after a skill was not found any more', async () => {
     let missing = true
     const f = fixture({ async onSendMessage() { if (missing) throw new NativeChatAdapterError('SKILL_UNAVAILABLE', 'private-raw') } })

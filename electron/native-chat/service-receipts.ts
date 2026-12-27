@@ -86,6 +86,12 @@ export function replay(previous: ChatSendReceipt, request: Submission): Accepted
   return { accepted: true, conversationId: request.input.conversationId, turnId: previous.turnId, userMessageId: previous.userMessageId }
 }
 
+/** Without a number of the tool's own nothing is noted: rather a line too many on the screen than words of the customer missing. */
+function noteSkills(item: IndexedConversation, turnId: string | undefined, skillIds: readonly string[] | undefined): void {
+  if (!skillIds || !turnId || !validId(turnId) || item.skillTurns.some(turn => turn.turnId === turnId)) return
+  item.skillTurns.push({ turnId, skillIds: [...skillIds] })
+}
+
 export function journal(
   store: NativeChatIndexStore, scope: ChatScope, lease: UiAccountLease, room: ChatRoom,
   request: Submission, selection: ServicePreferences, keepPermission = false,
@@ -121,7 +127,7 @@ export function journal(
   // As soon as dispatch becomes ambiguous, the pending receipt must survive.
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
-    details: { nativeSessionId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
+    details: { nativeSessionId?: string; nativeTurnId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
       if (status === 'opened') scope.check(lease)
@@ -130,6 +136,7 @@ export function journal(
       if (item.activeTurnId !== receipt.turnId || !pending || pending.turnId !== receipt.turnId ||
           pending.digest !== receipt.digest) reject('BACKEND_GUARD_BLOCKED')
       checkRoom(item, room)
+      noteSkills(item, details.nativeTurnId, request.input.skillIds)
       if (status === 'opened') {
         if (!details.nativeSessionId || (item.nativeSessionId && item.nativeSessionId !== details.nativeSessionId)) reject('BACKEND_GUARD_BLOCKED')
         item.nativeSessionId = details.nativeSessionId

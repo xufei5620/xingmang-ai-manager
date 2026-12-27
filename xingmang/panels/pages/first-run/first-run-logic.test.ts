@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { FirstRunInstallState, FirstRunPendingSendSnapshot } from '../../../core/first-run-contract'
 import { advanceBird, aimBird, hiddenBird, jumpHeight, resolveBirdMood, resolveBirdOffset } from './bird-motion'
-import { countBirds, describeInstall, formatGigabytes, readInstallView } from './install-copy'
-import { mergePendingAttachments, mergePendingText, readPendingMessage } from './pending-send'
+import { countBirds, describeInstall, describeSendFailure, formatGigabytes, readInstallView } from './install-copy'
+import { mergePendingAttachments, mergePendingText, readPendingMessage, readSendFailure } from './pending-send'
 import type { InstallFailure, InstallView } from './types'
 
 function installState(patch: Partial<FirstRunInstallState>): FirstRunInstallState {
@@ -71,6 +71,8 @@ describe('install wording', () => {
   it('names what is still missing instead of blaming the service', () => {
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'MODEL_UNAVAILABLE' }), [])?.failure).toBe('model')
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'PERMISSION_MODE_REQUIRED' }), [])?.failure).toBe('permission')
+    for (const failureCode of ['SKILL_UNAVAILABLE', 'SKILL_UNSUPPORTED']) expect(readSendFailure({ phase: 'dispatch-failed', failureCode, actionHint: 'none' })).toBe('skill')
+    expect(describeSendFailure('skill')).toEqual({ title: '没有找到所选的技能', detail: '消息没有发送，请撤回后重新选择技能。' })
   })
 
   it('sends an account without administrator rights to one that has them', () => {
@@ -127,6 +129,11 @@ describe('the one waiting message', () => {
 
   it('stops showing once it was sent, withdrawn, or belongs to another account', () => {
     for (const phase of ['none', 'dispatched', 'withdrawn', 'discarded-on-account-change'] as const) expect(readPendingMessage(pendingSend({ phase }), [])).toBeUndefined()
+  })
+
+  it('says which skills go with it', () => {
+    const { draft } = pendingSend({})
+    expect(readPendingMessage(pendingSend({ draft: { ...draft!, skillIds: ['周报整理', 'PDF 处理'] } }), [])).toMatchObject({ text: '生成周报', skillNames: ['周报整理', 'PDF 处理'] })
   })
 
   it('asks for a recharge only when the site said the balance ran out', () => {

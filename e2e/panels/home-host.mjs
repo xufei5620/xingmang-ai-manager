@@ -129,6 +129,42 @@ export default function register({ check, open }) {
     assert.equal(await sendButton(page).isDisabled(), false)
   })
 
+  check('home: a skill that was turned off and on again stops blocking as soon as the customer is back', async (page) => {
+    await enter(page)
+    await openSkills(page)
+    await page.getByRole('menuitemcheckbox', { name: '周报整理' }).click({ timeout: 5000 })
+    await page.keyboard.press('Escape')
+    await composer(page).locator('textarea').fill('整理这一周')
+    const turn = (on) => page.evaluate((enabled) => {
+      const { homeHost } = window
+      homeHost.allSkills ??= homeHost.skills
+      homeHost.skills = enabled ? homeHost.allSkills : homeHost.allSkills.slice(1)
+    }, on)
+    const block = notice(page).getByText('没有找到技能“周报整理”')
+    await turn(false)
+    await sendButton(page).click()
+    await block.waitFor()
+    // 去别的窗口里打开了，再回来。
+    await turn(true)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await block.waitFor({ state: 'detached', timeout: 5000 })
+    assert.equal(await sendButton(page).isDisabled(), false)
+    // 在软件里那一页停用、打开的，窗口一直在前面。
+    await turn(false)
+    await sendButton(page).click()
+    await block.waitFor()
+    const pages = page.getByRole('navigation', { name: '页面' })
+    await pages.getByRole('button', { name: '技能插件' }).click()
+    await page.getByRole('heading', { name: '技能插件页' }).waitFor()
+    await turn(true)
+    await pages.getByRole('button', { name: '首页', exact: true }).click()
+    await chip(page, '周报整理').waitFor()
+    await block.waitFor({ state: 'detached', timeout: 5000 })
+    await sendButton(page).click()
+    await page.waitForFunction(() => window.homeHost.calls.some(([name]) => name === 'send'))
+    assert.deepEqual((await calls(page, 'send')).map(({ text, skillIds }) => ({ text, skillIds })), [{ text: '整理这一周', skillIds: ['周报整理'] }])
+  })
+
   const box = (page) => composer(page).locator('textarea')
 
   async function signOut(page) {

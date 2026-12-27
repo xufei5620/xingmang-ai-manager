@@ -13,7 +13,7 @@ import {
   resolveCodexLaunchHome,
 } from '../codex/launch-config'
 import { startCodexLoopbackGateway } from '../codex/loopback-gateway'
-import { isPlainSkillName, splitSkillMentions } from '../skill-names'
+import { isPlainSkillName } from '../skill-names'
 import {
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NativeChatAdapterError,
@@ -94,10 +94,8 @@ function readUserInput(item: Record<string, unknown>, messageId: string): {
       attach(part.type === 'localImage' ? path.basename(text(part.path)) || '图片' : '图片', 'image', 0)
     } else if (part.type === 'skill' && isPlainSkillName(part.name)) skills.add(part.name)
   }
-  // 发送时把技能名写在了最前面，那一行不是客户自己打的。
-  const said = splitSkillMentions(texts.join('\n'))
-  for (const name of said.skillIds) skills.add(name)
-  return { text: said.text, attachments, skillIds: [...skills] }
+  // 最前面的 “$名字” 可能是发送时加的，也可能是客户自己写的，这里分不出来，原样交出去：哪几条是我们加的，对话服务有记录。
+  return { text: texts.join('\n'), attachments, skillIds: [...skills] }
 }
 
 function stepStatus(status: unknown): HistoryStepResult['status'] | null {

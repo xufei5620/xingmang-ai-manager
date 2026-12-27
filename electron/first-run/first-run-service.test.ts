@@ -8,7 +8,7 @@ import type { FirstRunDomainEvent, FirstRunEnqueuePendingSendInput } from '../ui
 
 const gib = 1024 ** 3
 const message: FirstRunEnqueuePendingSendInput = {
-  text: '帮我整理这份会议记录', attachmentIds: ['att-1'], skillIds: ['skill-1'], folderId: 'folder-1',
+  text: '帮我整理这份会议记录', attachmentIds: ['att-1'], skillIds: ['周报整理', 'PDF 处理'], folderId: 'folder-1',
   modelId: 'model-1', reasoningEffort: 'high', permissionMode: 'ask', interactionMode: null, fastMode: false,
 }
 
@@ -142,7 +142,7 @@ describe('first run journey', () => {
     let pending = (await state()).pendingSend
     expect(pending).toMatchObject({
       phase: 'dispatch-failed', failureCode: 'INSUFFICIENT_BALANCE', actionHint: 'topup', canRetryDispatch: true,
-      draft: { text: message.text, attachmentIds: ['att-1'], skillIds: ['skill-1'], folderId: 'folder-1' },
+      draft: { text: message.text, attachmentIds: ['att-1'], skillIds: ['周报整理', 'PDF 处理'], folderId: 'folder-1' },
     })
     expect(world.paid).toEqual([])
 
