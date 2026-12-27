@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { WebContentsView, type BrowserWindow, type Session, type WebContents, type WebContentsViewConstructorOptions } from 'electron'
 import { parseSingleByteRange, type ByteRange } from './byte-range'
-import { isolatedWindowArguments, removeRealtimeCalls } from './isolated-window'
+import { isolatedWindowArguments, isolatedWindowPreload, removeRealtimeCalls } from './isolated-window'
 import { workContentType, type WorkPackage } from './work-package'
 import { watchWorkStorage, workHost, workPartition } from './work-storage'
 
-// 作品是 AI 写的、或者客户从别处拿来的网页，跟画布一样当成不可信的代码（I15）。它单独一层：没有 preload，
+// 作品是 AI 写的、或者客户从别处拿来的网页，跟画布一样当成不可信的代码（I15）。它单独一层：preload 只拿走接口、什么都不给，
 // 主窗口和主程序的东西一样都摸不到；存东西的地方一个账号的一个作品一份，看不到登录状态和别的作品；上不了网，
 // 跳不走，开不了新窗口，下载和权限全部拒绝。就算整页被换掉，它也只能画自己这一块、骗不出任何东西去。
 
@@ -214,6 +214,7 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
       spellcheck: false,
       autoplayPolicy: 'user-gesture-required',
       additionalArguments: [...isolatedWindowArguments],
+      ...(content.kind === 'web' ? isolatedWindowPreload : {}),
     },
   })
   const contents = view.webContents
