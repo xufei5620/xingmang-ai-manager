@@ -9,7 +9,6 @@ import type {
   GroupChatVersionRef,
   GroupChatView,
 } from '../../../core/group-chat-contract'
-import { GROUP_CHAT_LIMITS } from '../../../core/group-chat-contract'
 import type { ChatInteractiveResponseInput, ChatMessageAttachmentInput } from '../../../core/chat-contract'
 import type { UiAccountLease, UiResult } from '../../../core/common'
 import type { ComposerAttachment } from '../../pages/home/types'
@@ -18,6 +17,9 @@ import { listUnrestored, toUndoNotice } from '../../pages/group-chat/group-chat-
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
 import { createObservable, type Observable } from '../observable'
+
+/** 契约里的 `GROUP_CHAT_LIMITS.imageBytes`。这一层只能从契约引入类型，两个数由用例核对。 */
+export const maximumImageBytes = 6 * 1024 ** 2
 
 export type GroupChatDomain = UiDomainApi<GroupChatDomainService>
 type GroupChatOutcome<TData> = UiResult<TData, GroupChatErrorCode | UiDomainBaseErrorCode>
@@ -346,8 +348,8 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
         return
       }
       const total = [...attachments().map(({ id }) => keeper.images.get(id)), ...images].reduce((sum, image) => sum + (image?.sizeBytes ?? 0), 0)
-      if (total > GROUP_CHAT_LIMITS.imageBytes) {
-        notify({ text: `图片合计不能超过 ${GROUP_CHAT_LIMITS.imageBytes / 1024 ** 2} MB，请减少图片` })
+      if (total > maximumImageBytes) {
+        notify({ text: `图片合计不能超过 ${maximumImageBytes / 1024 ** 2} MB，请减少图片` })
         return
       }
       for (const image of images) keeper.images.set(image.attachmentId, image)

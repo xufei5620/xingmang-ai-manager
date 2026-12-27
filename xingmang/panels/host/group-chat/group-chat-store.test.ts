@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { GroupChatEvent, GroupChatView } from '../../../core/group-chat-contract'
+import { GROUP_CHAT_LIMITS, type GroupChatEvent, type GroupChatView } from '../../../core/group-chat-contract'
 import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatAdoptionPreview, mockGroupChatInspection, mockGroupChatMembers } from '../../../core/mocks/group-chat-mock'
 import type { ToastMessage } from '../../ui/Toast'
-import { createGroupChatKeeper, createGroupChatStore, placeGroup, type GroupChatDomain, type GroupChatKeeper, type GroupChatStore } from './group-chat-store'
+import { createGroupChatKeeper, createGroupChatStore, maximumImageBytes, placeGroup, type GroupChatDomain, type GroupChatKeeper, type GroupChatStore } from './group-chat-store'
 
 const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
 const group = createMockGroupChatView()
@@ -294,6 +294,7 @@ describe('the group chat page on real data', () => {
   })
 
   it('adds no more pictures than can go out together, and says so', async () => {
+    expect(maximumImageBytes).toBe(GROUP_CHAT_LIMITS.imageBytes)
     const megabyte = 1024 ** 2
     const picture = (attachmentId: string, sizeBytes: number) => ({ attachmentId, name: attachmentId, kind: 'image' as const, mimeType: 'image/png', sizeBytes })
     const chooseImages = vi.fn(async () => ok([picture('asset-1', 2 * megabyte), picture('asset-2', 2 * megabyte)]))
