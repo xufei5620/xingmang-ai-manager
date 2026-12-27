@@ -21,6 +21,13 @@ export async function prepareSandbox() {
   const workspace = path.join(userHome, 'projects')
   await fs.mkdir(workspace, { recursive: true })
   await fs.mkdir(userData)
+  await fs.mkdir(path.join(userHome, 'Desktop'))
+  // 「新电脑」的 PowerShell 没有模块清单缓存，GitHub 的机器装了几百个模块，每次重扫要十几秒，
+  // 星芒查「是不是管理员」会等到超时。把机器原有的缓存带过来，跟客户的电脑一样快。
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    const cache = path.join('Microsoft', 'Windows', 'PowerShell')
+    await fs.cp(path.join(process.env.LOCALAPPDATA, cache), path.join(sandbox, 'local-appdata', cache), { recursive: true }).catch(() => undefined)
+  }
   await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({
     version: 2, workspace, theme: 'light', closeBehavior: 'tray', checkUpdatesOnStartup: false,
     runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true,
@@ -75,6 +82,7 @@ export async function openApplication(profile, launch, { stepBudgetMs, withDeadl
     /** 开着的时候改假账号站那一边：断网、下次选哪个文件、出图要多久。 */
     setFixture: (changes) => withDeadline('fixture', stepBudgetMs, () => application.evaluate((_electron, next) => { globalThis.__verifyApp.set(next) }, changes)),
     calls: () => withDeadline('calls', stepBudgetMs, () => application.evaluate(() => globalThis.__verifyApp.calls())),
+    dialogs: () => withDeadline('dialogs', stepBudgetMs, () => application.evaluate(() => globalThis.__verifyApp.dialogs())),
     // app.quit runs the application's own shutdown, which is what writes the
     // session a reopen depends on; app.exit would skip it.
     async close() {

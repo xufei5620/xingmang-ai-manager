@@ -145,9 +145,12 @@ jobs:
         run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require login,storage,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
       - name: Click through the risky parts of the hand-test list
         if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
-        timeout-minutes: 25
+        timeout-minutes: 32
         shell: bash
-        run: node e2e/installed-app-checklist.mjs --resources release/win-unpacked/resources --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/checklist
+        # runner 是管理员，星芒这时只认放在受保护位置的程序，所以照安装包那样放进 Program Files。
+        run: |
+          cp -r release/win-unpacked "$PROGRAMFILES/xingmang-checklist"
+          node e2e/installed-app-checklist.mjs --resources "$PROGRAMFILES/xingmang-checklist/resources" --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/checklist
       # 出包核对只看得见识别库齐不齐、签没签。这里拿刚打的包真加载一次：只初始化，不下模型、不碰麦克风。
       # 上一遍没过也照样跑，一次就能看全。
       - name: Load the speech recognizer inside the packaged app
@@ -250,7 +253,7 @@ jobs:
         run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --require login,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
       - name: Click through the risky parts of the hand-test list
         if: ${{ !cancelled() && steps.offline.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
-        timeout-minutes: 25
+        timeout-minutes: 32
         shell: bash
         run: |
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/checklist-disk" "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg"

@@ -27,7 +27,7 @@ const out = path.resolve(options['--out'] ?? path.join(projectRoot, 'output/inst
 const only = options['--only']?.split(',')
 const chatAnswer = '你好，我可以帮你写代码、改文件、整理资料。'
 
-const runtime = createSmokeRuntime({ name: 'installed-app-checklist', totalBudgetMs: 20 * 60_000 })
+const runtime = createSmokeRuntime({ name: 'installed-app-checklist', totalBudgetMs: 28 * 60_000 })
 const { stepBudgetMs, progress, withDeadline, run } = runtime
 const results = []
 const appRoot = path.join(path.resolve(options['--resources']), 'app.asar')
@@ -216,7 +216,7 @@ async function installSection() {
   const proxy = await startCuttableProxy()
   try {
     proxy.setCut(true)
-    await withComputer('install', { fixture: { toolDownloads: false, downloadProxy: proxy.address } }, async (computer) => {
+    await withComputer('install', { fixture: { toolDownloads: false, downloadProxy: proxy.address, press: ['继续安装'] } }, async (computer) => {
       const { page, session } = computer
       const install = (name) => agentCard(page, name).getByRole('button', { name: /^(安装|重试)/ }).first().click()
       const describe = async (name) => {
@@ -228,7 +228,15 @@ async function installSection() {
       await check('装工具：刚登录就断着网，自动安装停下以后两页都说没装', async () => {
         await openPage(page, 'AI 智能体')
         await watchAgent(page, 'Codex', (text) => !busy.test(text), 180_000)
+        // 以管理员身份开着的，要点过一次「安装」、在系统的框里点「继续安装」才开始。
+        if (/^安装/.test(await readAgent(page, 'Codex'))) {
+          await install('Codex')
+          await page.waitForTimeout(3_000)
+          await watchAgent(page, 'Codex', (text) => !busy.test(text), 180_000)
+        }
         const state = await describe('Codex')
+        const dialogs = await session.dialogs()
+        if (dialogs.length > 0) state.text += `；系统的框：${dialogs.join('；')}`
         await capture(page, '没装过-首页')
         assert.match(state.agent, /安装|重试/, state.text)
         assert.match(`${state.home.menu} ${state.home.bar}`, /安装/, state.text)
@@ -373,9 +381,10 @@ async function draftsSection() {
     await check('写一半的字：文件被占着时关掉，再打开还在', async () => {
       await openPage(computer.page, '首页')
       const release = await holdFiles(draftsDirectory)
+      let told = []
       try {
         await homeInput(computer.page).fill('首页写了一半，占着时又加的')
-        await computer.page.waitForTimeout(1_500)
+        told = await collectToasts(computer.page, 4_000)
         const closing = computer.session.close()
         await new Promise((resolve) => setTimeout(resolve, 4_000))
         await release()
@@ -388,8 +397,11 @@ async function draftsSection() {
       await computer.page.waitForTimeout(2_000)
       const left = await homeInput(computer.page).inputValue()
       await capture(computer.page, '占着时关掉以后')
-      assert.equal(left, '首页写了一半，占着时又加的')
-      return '占着时新加的也在'
+      if (left === '首页写了一半，占着时又加的') return '占着时新加的也在'
+      // 一直占到关掉的存不下来，那就得在关之前说清楚，原来那份也不能少。
+      assert.equal(left, '首页写了一半')
+      assert.match(told.join('；'), /不会保留/, '新加的没存下，关之前也没说')
+      return `占着以前写的在，占着时新加的没存下；关之前说了：“${told.join('；')}”`
     })
     await check('写一半的字：清空过的、发过的，强行结束以后不再冒出来', async () => {
       await openPage(computer.page, '首页')

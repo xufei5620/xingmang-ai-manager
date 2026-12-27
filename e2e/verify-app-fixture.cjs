@@ -198,6 +198,7 @@ function boot(config) {
   const groups = [...new Set([...Object.values(managedCliKeyProfiles), ...Object.values(sub2ApiManagedCliKeyProfiles)].map((entry) => entry.group))]
   const state = createFixtureState({ balance: config.balance, groups })
   const calls = []
+  const dialogs = []
   const openedExternally = []
   const refused = 'Network unavailable in the verify:app fixture'
 
@@ -391,6 +392,15 @@ function boot(config) {
       return { canceled: false, filePaths: [picksFile ? config.chooseFile : config.chooseFolder] }
     }
   }
+  // 系统的提问框也没法从外面点。config.press 写着要按哪几个字的按钮，没写到的按「取消」那个。
+  if (config.press) {
+    electron.dialog.showMessageBox = async (...args) => {
+      const box = args.at(-1)
+      const pressed = box.buttons.findIndex((label) => config.press.includes(label))
+      dialogs.push([box.message, box.detail, `[${box.buttons.join('][')}]`].filter(Boolean).join(' '))
+      return { response: pressed === -1 ? box.cancelId ?? 0 : pressed, checkboxChecked: false }
+    }
+  }
   if (config.saveFile) electron.dialog.showSaveDialog = async () => ({ canceled: false, filePath: config.saveFile })
 
   function guardSession(target) {
@@ -419,6 +429,7 @@ function boot(config) {
       cutOff.clear()
       for (const cut of downloads) cut()
     },
+    dialogs: () => [...dialogs],
     calls: () => calls.map((call) => ({ ...call })),
     openedExternally: () => [...openedExternally],
     keyGroups: () => ({ xm: state.keys.xm.map((key) => key.group), api: state.keys.api.length }),
