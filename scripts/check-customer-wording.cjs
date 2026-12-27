@@ -2,7 +2,7 @@
 // 客户看得到的字里有没有不该出现的词（2026-11-17，对照官方「验证」文章的建议第 8 条）。
 //
 // yoyo 定过的口径：界面文案不出现技术词（PATH、npm、TOML、环境变量这类）；界面上不出现站点名和
-// Sub2API，用「当前账号」当主语；「Key」叫「密钥」。这些以前只靠各页面测试里零散的
+// Sub2API，用「当前账号」当主语；「API Key」是正式名称，单独的「Key」叫「密钥」。这些以前只靠各页面测试里零散的
 // `not.toMatch(...)` 各管各的，没有一道全局的检查，新页面、新报错里漏进去没人发现。
 //
 // **先只报不拦**：这条命令永远以 0 退出，CI 里把结果写进作业摘要。误报调干净了，再另写一道
@@ -33,11 +33,13 @@ const bannedWords = [
   { word: '站点域名', pattern: /solov/i, rule: siteRule },
   { word: '站点', pattern: /站点/, rule: siteRule },
   // 前后不能紧挨英文字母：apiKey、Keychain、hotkey 这类标识符和别的词不算。
-  { word: 'Key', pattern: /(?<![A-Za-z])key(?![A-Za-z])/i, rule: '「Key」叫「密钥」' },
+  // 只放过大小写也相符的「API Key」，同一句里另一个单独的 Key 仍要报。
+  { word: 'Key', pattern: /(?<![A-Za-z])[Kk][Ee][Yy](?![A-Za-z])(?<!\bAPI Key)/, rule: '单独的「Key」叫「密钥」' },
 ]
 
 const scannedAreas = [
   { area: '界面', root: 'src/renderer-v2' },
+  { area: '新界面', root: 'xingmang/panels' },
   // 主进程的中文提示大多会经出错提示传到界面，但有的只在被攻击、文件损坏时才出现，
   // 静态看不出会不会上屏，所以单列一段。
   { area: '主进程', root: 'electron' },
@@ -45,6 +47,12 @@ const scannedAreas = [
 
 // 名单上的每一条都写明为什么放过；文字改了对不上时测试会红，提醒把这条删掉。
 const allowlist = [
+  {
+    file: 'xingmang/panels/pages/phone/PhoneIllustration.tsx',
+    text: 'npm install sms-kit',
+    exact: true,
+    reason: '手机示意图里模拟工具请求运行的命令，不是请客户照做的提示',
+  },
   {
     file: 'src/renderer-v2/registry/tutorials.ts',
     text: '「token quota is not enough」「API key 额度已用完」',
@@ -85,10 +93,12 @@ const regexSource = /\(\?[:=!<]|\\[sdwSDW][*+?{]/
 
 function isScannedFile(relativePath) {
   if (!/\.tsx?$/.test(relativePath) || /\.d\.ts$/.test(relativePath)) return false
-  if (/\.test\.tsx?$/.test(relativePath)) return false
+  if (/\.(?:test|spec)\.tsx?$/.test(relativePath)) return false
+  // 预览入口、构建脚本不上屏。正式页面也有 WorkPreview 这类组件，不能按文件名里的 preview 排除。
+  if (/^xingmang\/panels\/(?:(?:preview|scripts)\/|vite\..*config\.ts$)/.test(relativePath)) return false
   const parts = relativePath.split('/')
   const base = parts[parts.length - 1]
-  if (parts.includes('testing') || parts.includes('fixtures')) return false
+  if (parts.includes('testing') || parts.includes('fixtures') || parts.includes('__tests__')) return false
   return !/fixture|test-support|^gallery/i.test(base)
 }
 
@@ -238,7 +248,9 @@ function customerTextIn(sourceText, fileName) {
 }
 
 function allowedBy(entry, file, text) {
-  return entry.file === file && (entry.text === undefined || text.includes(entry.text))
+  if (entry.file !== file) return false
+  if (entry.exact) return text === entry.text
+  return entry.text === undefined || text.includes(entry.text)
 }
 
 function excerpt(text, pattern, width = 36) {
@@ -319,7 +331,7 @@ function formatMarkdown(result, areas = scannedAreas) {
   for (const group of groupedHits(result.hits, areas)) {
     if (!group.total) continue
     const summary = group.words.map(({ word, hits }) => `${word} ${hits.length}`).join('，')
-    lines.push(`<details${group.area === '界面' ? ' open' : ''}><summary>${group.area} ${group.total} 处（${summary}）</summary>`, '')
+    lines.push(`<details${group.area === '界面' || group.area === '新界面' ? ' open' : ''}><summary>${group.area} ${group.total} 处（${summary}）</summary>`, '')
     lines.push('| 词 | 位置 | 字 |', '|---|---|---|')
     for (const { word, hits } of group.words) {
       for (const hit of hits) lines.push(`| ${markdownCell(word)} | \`${hit.file}:${hit.line}\` | ${markdownCell(hit.text)} |`)
