@@ -23,9 +23,8 @@ import {
   type LoopbackTurnGateAcquireAllowed,
 } from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
-import { conversationTooLargeMessage, type NativeChatTokenUsage } from '../types'
+import { conversationTooLargeMessage, nativeChatRequestLimitBytes, type NativeChatTokenUsage } from '../types'
 
-const DEFAULT_MAX_REQUEST_BYTES = 16 * 1024 * 1024
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 const DEFAULT_MAX_ERROR_BODY_BYTES = 64 * 1024
 const DEFAULT_MAX_SSE_LINE_BYTES = 2 * 1024 * 1024
@@ -429,7 +428,7 @@ export async function startCodexLoopbackGateway(
 ): Promise<CodexLoopbackGateway> {
   const token = `xm-lb-${randomBytes(24).toString('hex')}`
   const tokenHash = sha256(token)
-  const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES
+  const maxRequestBytes = options.maxRequestBytes ?? nativeChatRequestLimitBytes
   const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
   const maxErrorBodyBytes = options.maxErrorBodyBytes ?? DEFAULT_MAX_ERROR_BODY_BYTES
   const maxSseLineBytes = options.maxSseLineBytes ?? DEFAULT_MAX_SSE_LINE_BYTES

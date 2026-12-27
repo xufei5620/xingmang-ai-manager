@@ -83,6 +83,8 @@ export interface NativeChatRuntime {
   endTurn(requestId: string): void
   /** Whether anything of this turn has been handed to the site. Never reset. */
   hasForwarded(): boolean
+  /** Size of the last request handed to the site, 0 for none. */
+  lastRequestBytes?(): number
   getSensitiveValues(): readonly string[]
 }
 

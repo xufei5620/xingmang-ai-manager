@@ -128,6 +128,7 @@ describe('native chat runtime', () => {
       expect(new URL(String(url)).pathname).toBe(provider === 'claude' ? suffix : '/v1' + suffix)
       expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + secret)
       expect(JSON.stringify(init?.body)).not.toContain(secret)
+      expect(f.runtime.lastRequestBytes?.()).toBe(Buffer.from(init?.body as string).byteLength)
       if (provider === 'claude') {
         await localFetch(gateway.baseUrl + '/v1/models', { headers, redirect: 'error', signal: AbortSignal.timeout(5000) })
       }

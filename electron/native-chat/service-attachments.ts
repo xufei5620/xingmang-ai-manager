@@ -30,7 +30,7 @@ export interface NativeChatAttachmentHost {
 const megabyte = 1024 * 1024
 const maximumText = 256 * 1024
 // The whole conversation travels with every request, pictures included, and
-// the local gateway takes 16 MB.
+// the local gateway takes 32 MB (nativeChatRequestLimitBytes).
 const limits: ChatAttachmentLimits = Object.freeze({
   maxCount: 5, maxSingleFileBytes: CHAT_ATTACHMENT_LIMITS.sourceBytes, maxTotalBytes: 6 * megabyte,
   allowedKinds: Object.freeze(['image', 'text'] as const),
@@ -217,9 +217,13 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
     /** What goes out with a message. The renderer's own idea of names and sizes is not used. */
     collect(lease: UiAccountLease, ids: readonly string[]): readonly Held[] {
       const items = ids.map(id => find(lease, id) ?? reject('ATTACHMENT_NOT_FOUND', '附件已失效，请重新添加。'))
-      if (items.length > limits.maxCount || size(items) > limits.maxTotalBytes) reject('ATTACHMENT_LIMIT_EXCEEDED')
+      if (items.length > limits.maxCount || size(items) > limits.maxTotalBytes) {
+        // Not ATTACHMENT_LIMIT_EXCEEDED: a refused message with that code offers a new conversation, which would not help.
+        reject('INVALID_INPUT', `每条消息最多添加 ${limits.maxCount} 个附件，合计不能超过 ${limits.maxTotalBytes / megabyte} MB。`)
+      }
       return items
     },
+    sizeOf: (lease: UiAccountLease, ids: readonly string[]) => size(ids.map(id => find(lease, id)).filter(item => item !== undefined)),
     forget(ids: readonly string[]): void {
       for (const id of ids) held.delete(id)
     },

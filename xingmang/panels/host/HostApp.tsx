@@ -518,7 +518,10 @@ export function HostApp(props: HostAppProps) {
           conversationId={conversationId}
           openFeatures={openFeatures}
           back={back}
-          onNewConversation={() => openPage('home', 'sidebar')}
+          onNewConversation={() => {
+            chat.carryUnsentHome(conversationId)
+            openPage('home', 'sidebar')
+          }}
           onRecharge={() => openPage('recharge', 'page')}
           // 过期时“登录已过期”的卡片已经在上面了；软件还没发现过期的，请客户自己退出再登。
           onSignIn={() => hostState.phase !== 'expired' && notify('请在账号菜单中退出登录，然后重新登录')}

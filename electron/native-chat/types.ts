@@ -848,6 +848,15 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
  */
 export const conversationTooLargeMessage = '这个对话里的图片或内容太多，已经无法继续发送。请新建对话继续。'
 
+/**
+ * The most our local gateways take in one request. The whole conversation,
+ * pictures included, goes out again with every request, tool steps too.
+ * Public limits in December 2026: Claude 128 MB (32 MB on Microsoft Foundry),
+ * DeepSeek 48 MB, OpenAI 512 MB, new-api 128 MB unless configured otherwise.
+ * Stay at the smallest; whoever takes less answers 413, which is handled.
+ */
+export const nativeChatRequestLimitBytes = 32 * 1024 * 1024
+
 export const NATIVE_CHAT_GUARD_MESSAGES = {
   operationFailedRetry: '操作未完成，请重试。',
   serviceClosed: '当前对话服务已关闭，无法继续操作。',

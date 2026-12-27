@@ -962,10 +962,38 @@ describe('attachments', () => {
   const picture = { attachmentId: 'file-1', name: '截图', kind: 'image', mimeType: 'image/png', sizeBytes: 10 } as const
   const limits = { maxCount: 5, maxSingleFileBytes: 1024, maxTotalBytes: 4096, allowedKinds: ['image'] } as const
 
+  const report = { id: '周报整理', name: '周报整理', summary: '' }
+
   async function openWithPicture(change: Partial<ChatDomainService> = {}) {
     const selectAttachments = vi.fn(async () => uiOk({ canceled: false, added: [picture], limits }))
     return { selectAttachments, ...await open({ selectAttachments, removeAttachment: async ({ attachmentId }) => uiOk({ attachmentId, removed: true as const }), ...change }) }
   }
+
+  it('takes the unsent message home when its conversation can take no more, and leaves any other unsent one where it is', async () => {
+    const canUseSkills = { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 2 } } as const
+    const { session, sendMessage, stored, view } = await openWithPicture({ listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', canUseSkills)])) })
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.open('talk-1')
+    await settle()
+    session.setHomeText('首页原来的字')
+    sendMessage.mockResolvedValue(uiErr('NETWORK_ERROR', '网络连接失败'))
+    session.connectSkills({ listForChat: async () => uiOk({ skills: [report] }) as never })
+    await session.loadSkills('codex')
+    session.toggleSkill('talk-1', report.id)
+    session.setText('talk-1', '看图')
+    await session.addAttachments('talk-1', 'dialog')
+    session.send('talk-1')
+    await settle()
+    session.carryUnsentHome('talk-1')
+    expect(session.getState().homeText).toBe('首页原来的字')
+    sendMessage.mockResolvedValue(uiErr('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多'))
+    session.resend('talk-1')
+    await settle()
+    expect(view('talk-1')?.outgoing).toMatchObject({ text: '看图', status: { kind: 'blocked', code: 'ATTACHMENT_LIMIT_EXCEEDED' } })
+    session.carryUnsentHome('talk-1')
+    expect(session.getState()).toMatchObject({ homeText: '看图\n首页原来的字', homeAttachments: [{ attachmentId: 'file-1' }], homeSkills: [report] })
+    expect(view('talk-1')).toMatchObject({ text: '', attachments: [], skills: [], outgoing: undefined })
+  })
 
   it('sends what was added on the home page along with the words and then lets go of it', async () => {
     const { session, sent, selectAttachments, view } = await openWithPicture()

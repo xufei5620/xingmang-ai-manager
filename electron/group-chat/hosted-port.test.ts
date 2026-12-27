@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import { conversationTooLargeMessage } from '../native-chat/types'
 import { createHostedGroupChatPort } from './hosted-port'
 import type { GroupChatTurnEvent } from './port'
 
@@ -52,6 +53,14 @@ describe('group chat on top of the hosted chats', () => {
     chats.failNextSend('unknown')
     expect(await send()).toEqual({ status: 'unknown' })
     expect(chats.turns).toHaveLength(0)
+  })
+
+  it('says to start a new group chat, not a new conversation, once the pictures no longer fit', async () => {
+    const { chats, send } = await setUp()
+    vi.spyOn(chats.port, 'send').mockResolvedValue({
+      outcome: 'not-sent', error: { code: 'ATTACHMENT_LIMIT_EXCEEDED', customerMessage: conversationTooLargeMessage, retryable: false },
+    })
+    expect(await send()).toMatchObject({ status: 'rejected', failure: { customerMessage: expect.stringContaining('请新建群聊') } })
   })
 
   it('sends nothing when an attachment cannot be read', async () => {

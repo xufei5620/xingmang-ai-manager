@@ -26,11 +26,11 @@ import {
   type LoopbackTurnGate,
 } from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
-import type { NativeChatErrorCode, NativeChatTokenUsage } from '../types'
+import { nativeChatRequestLimitBytes, type NativeChatErrorCode, type NativeChatTokenUsage } from '../types'
 
 export const CLAUDE_LOOPBACK_DEFAULT_CONNECT_TIMEOUT_MS = DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS
 export const CLAUDE_LOOPBACK_DEFAULT_IDLE_TIMEOUT_MS = DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
-export const CLAUDE_LOOPBACK_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+export const CLAUDE_LOOPBACK_MAX_REQUEST_BODY_BYTES = nativeChatRequestLimitBytes
 export const CLAUDE_LOOPBACK_MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024
 export const CLAUDE_LOOPBACK_MAX_ERROR_BODY_BYTES = 64 * 1024
 export const CLAUDE_LOOPBACK_MAX_SSE_LINE_BYTES = 2 * 1024 * 1024
