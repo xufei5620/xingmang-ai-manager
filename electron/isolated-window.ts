@@ -1,5 +1,22 @@
+import type { WebContents } from 'electron'
+
 /**
  * 显示外面内容、或者跑第三方前端代码的隔离窗口，`webPreferences` 里都带上这一份。
  * 大小写要一字不差，改动会被 isolated-window.test.ts 拦下。
  */
 export const isolatedWindowArguments: readonly string[] = Object.freeze(['--blink-settings=dnsPrefetchingEnabled=false'])
+
+const removePeerConnections = 'delete globalThis.RTCPeerConnection; delete globalThis.webkitRTCPeerConnection'
+
+/**
+ * 作品、网页预览都用不到实时通话，在网页自己的脚本开始跑以前先拿掉。打开网页以前调用，等它做完再打开。
+ * 不改网页别的行为，也不给网页任何东西。
+ */
+export async function removeRealtimeCalls(contents: Pick<WebContents, 'debugger' | 'loadURL'>): Promise<void> {
+  const { debugger: inspector } = contents
+  // 还没打开过任何东西的窗口没有网页进程，下面的设置会一直等不到回答。
+  await contents.loadURL('about:blank')
+  if (!inspector.isAttached()) inspector.attach('1.3')
+  await inspector.sendCommand('Page.enable')
+  await inspector.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: removePeerConnections })
+}

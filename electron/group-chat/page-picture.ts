@@ -8,7 +8,7 @@
 // - 不能跳走、不能开新窗口、不能下载、不能要权限；画完、超时、出错都立刻销毁窗口。
 import { BrowserWindow, session as electronSession, type BrowserWindowConstructorOptions, type Session } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { isolatedWindowArguments } from '../isolated-window'
+import { isolatedWindowArguments, removeRealtimeCalls } from '../isolated-window'
 import { isSafeRelativePath } from './file-rules'
 
 export type PageDevice = 'desktop' | 'phone'
@@ -178,8 +178,6 @@ const settlePage = `(async () => {
   await wait(350)
   return height()
 })()`
-/** 画静态图片用不到实时通话，网页的脚本开始跑以前先拿掉。 */
-const removePeerConnections = 'delete globalThis.RTCPeerConnection; delete globalThis.webkitRTCPeerConnection'
 /** 星芒自己的脚本在单独的环境里跑，网页改不了它用的函数。 */
 const isolatedWorldId = 1001
 
@@ -189,15 +187,11 @@ async function drawPage(window: BrowserWindow, request: PagePictureRequest): Pro
   const { webContents } = window
   const { width, height: viewportHeight, scale } = pageSizes[request.device]
   const { debugger: inspector } = webContents
-  // 还没打开过任何东西的窗口没有网页进程，下面的设置会一直等不到回答。
-  await window.loadURL('about:blank')
-  inspector.attach('1.3')
+  await removeRealtimeCalls(webContents)
   // 手机也按电脑的排法给 390 宽：网页没写 viewport 时，真手机会按 980 宽缩小，看着全是小字。
   await inspector.sendCommand('Emulation.setDeviceMetricsOverride', { width, height: viewportHeight, deviceScaleFactor: scale, mobile: false })
   await inspector.sendCommand('Emulation.setScrollbarsHidden', { hidden: true })
   await inspector.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }, { name: 'prefers-color-scheme', value: 'light' }] })
-  await inspector.sendCommand('Page.enable')
-  await inspector.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: removePeerConnections })
   await window.loadURL(buildPageAddress(request.page))
   const height = clampPageHeight(await webContents.executeJavaScriptInIsolatedWorld(isolatedWorldId, [{ code: settlePage }]), viewportHeight)
   const { data } = await inspector.sendCommand('Page.captureScreenshot', {

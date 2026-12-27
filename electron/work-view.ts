@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { WebContentsView, type BrowserWindow, type Session, type WebContents, type WebContentsViewConstructorOptions } from 'electron'
 import { parseSingleByteRange, type ByteRange } from './byte-range'
-import { isolatedWindowArguments } from './isolated-window'
+import { isolatedWindowArguments, removeRealtimeCalls } from './isolated-window'
 import { workContentType, type WorkPackage } from './work-package'
 import { watchWorkStorage, workHost, workPartition } from './work-storage'
 
@@ -277,9 +277,12 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
   apply()
 
   void session.setProxy({ mode: 'fixed_servers', proxyRules: deadProxy, proxyBypassRules: '<-loopback>' })
+    .then(() => (closed || content.kind !== 'web' ? undefined : removeRealtimeCalls(contents)))
     .then(() => (closed ? undefined : contents.loadURL(`https://${host}/`)))
     .then(() => {
       if (closed) return
+      // 前面垫的那张空白页不留在来路里，网页自己后退不会退到它。
+      if (content.kind === 'web') contents.navigationHistory.clear()
       ready = true
       contents.setZoomFactor(window.webContents.getZoomFactor())
       apply()

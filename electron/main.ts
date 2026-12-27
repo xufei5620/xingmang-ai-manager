@@ -967,6 +967,9 @@ for (const imeSwitch of linuxImeSwitches) app.commandLine.appendSwitch(imeSwitch
 // 各的会话，不占这六条。
 app.commandLine.appendSwitch('disable-quic')
 app.commandLine.appendSwitch('disable-http2')
+// 只准连自己那几个地方的窗口，网页里写的外面的地址也不许提前去查。每个窗口各自带的那一份（isolated-window.ts）
+// 管不到浏览器另开进程的小框，这里整个软件都关掉。星芒自己的页面用不到。
+app.commandLine.appendSwitch('blink-settings', 'dnsPrefetchingEnabled=false')
 // 窗口没响应时要问得出界面卡在哪（collectJavaScriptCallStack）：Chromium 这项要在 ready 之前打开，页面还要
 // 带 Document-Policy 头（app-protocol.ts）。只是让这一个接口能用，页面能做的事不变。已经有人给了
 // --enable-features 就接在后面，不把人家的冲掉。

@@ -653,6 +653,10 @@ describe('main process hang reports', () => {
     expect(sourceText).toContain('if (update.crashReporting === false) mainHangWatchdog.stop()')
   })
 
+  it('keeps every page, also a frame in a process of its own, from looking up outside addresses early', () => {
+    expect(readMainWiringSource()).toContain("app.commandLine.appendSwitch('blink-settings', 'dnsPrefetchingEnabled=false')")
+  })
+
   it('switches the call stack feature on without dropping an --enable-features someone else passed', () => {
     expect(readMainWiringSource()).toContain("app.commandLine.appendSwitch('enable-features', [app.commandLine.getSwitchValue('enable-features'), rendererCallStackFeature].filter(Boolean).join(','))")
   })
