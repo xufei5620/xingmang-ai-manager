@@ -972,7 +972,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   async function connect(session: Session, providerId: MailProviderId, typedAddress: string, typedCredential: string, mailboxId: string | undefined): Promise<MailboxSummary> {
     await requireFeature(session)
     const address = normalizeMailAddress(typedAddress)
-    const credential = normalizeMailCredential(providerId, typedCredential)
+    const credential = normalizeMailCredential(typedCredential)
     const { name, credentialName } = mailProviders[providerId]
     if (address === null) throw new MailFailure('INVALID_INPUT', '请输入完整的邮箱地址')
     const problem = describeAddressProblem(providerId, address)

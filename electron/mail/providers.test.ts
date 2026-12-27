@@ -52,10 +52,19 @@ describe('what the customer typed', () => {
   })
 
   it('takes app passwords the way the providers show them', () => {
-    expect(normalizeMailCredential('gmail', 'abcd efgh ijkl mnop')).toBe('abcdefghijklmnop')
-    expect(normalizeMailCredential('icloud', ' abcd-efgh-ijkl-mnop ')).toBe('abcd-efgh-ijkl-mnop')
-    for (const value of ['', 'abc', 'abc def ghi', '授权码授权码', 'abcdef\r\n', 'a'.repeat(65)].slice(0, 4)) expect(normalizeMailCredential('qq', value)).toBeNull()
-    expect(normalizeMailCredential('qq', 'a'.repeat(65))).toBeNull()
+    expect(normalizeMailCredential('abcd efgh ijkl mnop')).toBe('abcdefghijklmnop')
+    expect(normalizeMailCredential(' abcd-efgh-ijkl-mnop ')).toBe('abcd-efgh-ijkl-mnop')
+    for (const value of ['', 'abc', 'abc de', '授权码授权码', 'abcdef\r\n', 'a'.repeat(65)].slice(0, 4)) expect(normalizeMailCredential(value)).toBeNull()
+    expect(normalizeMailCredential('a'.repeat(65))).toBeNull()
+  })
+
+  it('drops the spaces and unseen characters that come along when a code is copied', () => {
+    // 空格、全角空格、不换行空格、换行、零宽空格、零宽连接符、软连字符、方向标记、文件头标记。
+    for (const extra of [' ', '\u3000', '\u00a0', '\r\n', '\t', '\u200b', '\u200d', '\u2060', '\u00ad', '\u202c', '\ufeff']) {
+      const copied = `${extra}abcd${extra}efgh${extra}ijkl${extra}mnop${extra}`
+      expect(normalizeMailCredential(copied), JSON.stringify(extra)).toBe('abcdefghijklmnop')
+    }
+    expect(normalizeMailCredential('abcd-efgh\u3000-ijkl -mnop\n')).toBe('abcd-efgh-ijkl-mnop')
   })
 
   it('tries the short iCloud name first', () => {

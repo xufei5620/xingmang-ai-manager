@@ -97,9 +97,9 @@ export function mailLoginNames(providerId: MailProviderId, address: string): rea
   return providerId === 'icloud' ? [address.slice(0, address.lastIndexOf('@')), address] : [address]
 }
 
-/** 谷歌、苹果显示时带空格或横线，粘贴进来照样能用。 */
-export function normalizeMailCredential(providerId: MailProviderId, value: string): string | null {
-  const credential = providerId === 'gmail' ? value.replace(/\s/g, '') : value.trim()
+/** 复制时夹进来的空格（全角的也算）、换行和看不见的字符都去掉，四家的授权码里都没有这些。苹果显示的横线留着。 */
+export function normalizeMailCredential(value: string): string | null {
+  const credential = value.replace(/[\s\p{Cc}\p{Cf}]/gu, '')
   return /^[\x21-\x7e]{6,64}$/.test(credential) ? credential : null
 }
 

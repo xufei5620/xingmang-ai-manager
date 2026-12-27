@@ -160,6 +160,18 @@ describe('connecting a mailbox', () => {
     }
   })
 
+  it('connects with a code copied with spaces in it, and never repeats a refused one', async () => {
+    for (const providerId of ['qq', 'netease', 'icloud', 'gmail'] as const) {
+      const bench = await createMailBench()
+      unwrap(await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: ' abcd efgh\u3000ijkl\u200b mnop\r\n' }))
+      const refused = await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'wron gcod ewro ngco', mailboxId: unwrap(await bench.service.getState()).mailboxes[0]!.mailboxId })
+      expect(codeOf(refused)).toBe('CREDENTIAL_REJECTED')
+      const malformed = await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'wr on\u3000g' })
+      const told = [JSON.stringify([refused, malformed]), ...bench.errors.map(String)].join()
+      for (const secret of [credential, 'wrongcodewrongco', 'wron gcod', 'wrong', 'wr on']) expect(told).not.toContain(secret)
+    }
+  })
+
   it('says what to do next when it cannot connect', async () => {
     const bench = await createMailBench()
     async function sayFor(providerId: 'qq' | 'netease' | 'icloud' | 'gmail', change: { greeting?: string; login?: string }) {
