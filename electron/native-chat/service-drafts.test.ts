@@ -643,6 +643,28 @@ describe('the files with unsent words', () => {
     await vi.waitFor(async () => expect(await restart()).toEqual([{ ...moved, text: '接着写' }]), 2_000)
   })
 
+  it('leave the home page for the second file of the conversation when only the first one cannot be written', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const typed = { conversationId: null, text: '发出去的一句' }
+    const moved = { conversationId: 'talk-1', text: '', unconfirmedText: '发出去的一句' }
+    await drafts.save(owner, typed)
+    const write = vi.mocked(safeLocalData.writeAtomicSafeUtf8File)
+    const real = write.getMockImplementation()!
+    onTestFinished(() => { write.mockImplementation(real) })
+    write.mockImplementation(async (...input) => {
+      if (path.basename(input[0]) === 'talk-talk-1.json') throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+      return real(...input)
+    })
+    const answers = await Promise.all([drafts.save(owner, { conversationId: null, text: '' }), drafts.save(owner, moved)])
+    expect(answers).toEqual([{ kept: true }, { kept: true }])
+    // They come back in the conversation, and as words that may have been sent.
+    expect(await restart()).toEqual([moved])
+    write.mockImplementation(real)
+    await drafts.flush()
+    expect(readdirSync(folderOf(owner))).toEqual(['talk-talk-1.json'])
+    expect(readSaved()).toEqual([moved])
+  })
+
   it('stay on the home page when the same words there have something else to go along', async () => {
     const drafts = createNativeChatDrafts(root)
     const doubtful = { conversationId: 'talk-1', text: '', unconfirmedText: '看看这份', unconfirmedExtras: [{ kind: 'attachment' as const, name: '报价.xlsx' }] }
