@@ -995,13 +995,13 @@ fn asks_when_there_is_no_answer_about_what_is_around() {
     // Up to the end of a dialog, and nothing around it.
     let mut dialog = world();
     dialog.popup = Some(popup(&dialog));
-    dialog.controls.extend(popup_controls("要保存吗？"));
-    dialog.controls.push(extra(json!({ "id": 93, "parent": 90, "window": "1009", "role": "text", "name": "刷新", "bounds": { "x": 420, "y": 450, "width": 80, "height": 30 } })));
+    dialog.controls.extend(popup_controls("换个颜色"));
+    dialog.controls.push(extra(json!({ "id": 93, "parent": 90, "window": "1009", "role": "text", "name": "×", "bounds": { "x": 420, "y": 450, "width": 80, "height": 30 } })));
     dialog.control(1).enabled = false;
     let mut bench = Bench::begun(dialog);
-    let at = bench.find("刷新");
+    let at = bench.find("×");
     assert!(!bench.observe(at.clone()).around_unread);
-    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "text", "name": "刷新" }, "confirmed": null })), Ok(Payload::Ack));
+    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "text", "name": "×" }, "confirmed": null })), Ok(Payload::Ack));
     // Nothing around it in the window either, and that is known.
     let desk = || nested(&[("custom", "", PAGE), ("text", "刷新", ON_IT)]);
     let click = |bench: &mut Bench, at: &Value, around: Value, confirmed: Value| {
@@ -2077,6 +2077,35 @@ fn asks_about_every_button_of_a_dialog_it_did_not_read_in_full() {
                 _ => bench.run(op, true, json!({ "keys": "space", "expect": expect, "confirmed": confirmed })),
             };
             assert_eq!(answer, expected, "{op} {unread} {name} {confirmed}");
+        }
+    }
+}
+
+#[test]
+fn does_not_answer_what_a_dialog_asks_without_a_nod() {
+    for (asked, name, kind, pays) in [
+        ("要修改这张单子吗", "修改", "unrecognized", false),
+        ("修改后不能恢复，请核对", "修改", "unrecognized", false),
+        ("是否新增采购单？", "新增", "unrecognized", false),
+        ("未保存的内容会丢失，要刷新吗", "刷新", "unrecognized", false),
+        ("返回后已填的内容将清空，要返回吗", "返回", "unrecognized", false),
+        ("保存后将自动提交审核，是否继续？", "保存", "submit", false),
+        ("保存后立即付款，确定吗", "保存", "submit", true),
+    ] {
+        for op in ["click", "hotkey"] {
+            for (confirmed, expected) in [(json!(null), ASKS), (json!("delete"), Err(Failure::ControlChanged)), (json!(kind), Ok(Payload::Ack))] {
+                let mut desk = asking(asked);
+                desk.control(93).name = name.into();
+                let mut bench = Bench::begun(desk);
+                let at = bench.find(name);
+                let expect = json!({ "role": "button", "name": name });
+                let answer = match op {
+                    "click" => bench.click_as_seen(at, expect, confirmed.clone()),
+                    _ => bench.run(op, true, json!({ "keys": "space", "expect": expect, "confirmed": confirmed })),
+                };
+                assert_eq!(answer, if pays { PAYS } else { expected }, "{op} {asked} {name} {confirmed}");
+                assert_eq!(bench.journal().is_empty(), answer.is_err(), "{op} {asked} {name} {confirmed}");
+            }
         }
     }
 }

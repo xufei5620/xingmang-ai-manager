@@ -51,6 +51,17 @@ describe('readRetreat', () => {
     expect(readRetreat('否', '不保留的记录会被删除，保留吗？', 'delete', true)).toBe('loses-work')
     expect(readRetreat('取消', '要取消预约吗？', null, true)).toBe('unclear')
     expect(readRetreat('保存', '已经有同名文件，要覆盖吗？', 'delete', true)).toBe('loses-work')
+    // It need not ask, nor say what Save would do.
+    for (const dialog of ['已经有同名文件', '同名的会被替换', 'The file already exists']) expect(readRetreat('保存', dialog, null, true), dialog).toBe('loses-work')
+  })
+
+  it('takes Save for what the dialog says comes with it, and never for what not saving does', () => {
+    for (const inDialog of [true, false]) {
+      expect(readRetreat('保存', '保存后立即付款，确定吗', 'payment', inDialog)).toBe('pays')
+      expect(readRetreat('保存', '保存后将自动提交审核，是否继续？', null, inDialog)).toBe('submits')
+      expect(readRetreat('保存', '保存后将删除原来的单子', 'delete', inDialog)).toBe('loses-work')
+      for (const dialog of ['付款方式 月结', '要保存更改吗', '要保存吗？不保存的会丢失', '要保存吗？不 保 存 的会丢失', "Save it? If you don't save, it is lost"]) expect(readRetreat('保存', dialog, null, inDialog), dialog).toBe('safe')
+    }
   })
 
   it('keeps Back, × and Save plain in ordinary windows', () => {
