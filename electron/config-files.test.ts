@@ -222,7 +222,7 @@ describe('native CLI configuration files', () => {
     expect(fs.readFileSync(configPath, 'utf8')).toBe(before)
   })
 
-  it('tells the home page when Codex itself cannot read config.toml', () => {
+  it('tells the home page when Codex or Grok cannot read config.toml', () => {
     const userHome = temporaryHome()
     const roots = providerRoots(userHome)
     const configPath = providerConfigPaths('codex', roots)[0]
@@ -243,7 +243,7 @@ describe('native CLI configuration files', () => {
     const grokPath = providerConfigPaths('grok', roots)[0]
     fs.mkdirSync(path.dirname(grokPath), { recursive: true })
     fs.writeFileSync(grokPath, 'model = "a"\nmodel = "b"\n', 'utf8')
-    expect(inspectProviderConfig('grok', roots)).not.toHaveProperty('configBroken')
+    expect(inspectProviderConfig('grok', roots).configBroken).toBe(true)
   })
 
   it('opens each Codex config file once per inspection and reads it afresh on the next one', () => {

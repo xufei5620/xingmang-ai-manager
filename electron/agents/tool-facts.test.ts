@@ -60,6 +60,17 @@ describe('agent tool facts', () => {
     expect(tool('codex', facts({ providers: { codex: provider({ codexAuthMode: 'chatgpt' }) } }))?.source).toBe('official')
   })
 
+  it('lets the customer choose the same source again only when Grok needs a rebuild', () => {
+    const grok = (configBroken: boolean, officialProviders: string[]) => tool('grok', facts({
+      clis: { grok: cli() }, providers: { grok: provider({ configBroken }) }, rest: { officialProviders },
+    }))
+    expect(grok(true, ['grok'])?.source).toBeNull()
+    expect(grok(true, [])?.source).toBeNull()
+    expect(grok(false, ['grok'])?.source).toBe('official')
+    expect(grok(false, [])?.source).toBe('account')
+    expect(tool('claude', facts({ providers: { claude: provider({ configBroken: true }) }, rest: { officialProviders: ['claude'] } }))?.source).toBe('official')
+  })
+
   it('offers no update or reinstall for a copy the customer installed another way', () => {
     const outside = cli({ installSource: 'path', updateAvailable: true, latestVersion: '2.0.0' })
     const view = tool('codex', facts({ clis: { codex: outside } }))

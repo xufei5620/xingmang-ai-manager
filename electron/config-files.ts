@@ -416,16 +416,24 @@ function parseJsonRecordOrNull(content: string): Record<string, unknown> | null 
   }
 }
 
-function isCodexConfigFileBroken(content: Buffer): boolean {
+// 两家都只看 TOML 本身确定有错的情形。星芒的解析器不懂部分新版语法，解析失败本身不足以重建。
+function isTomlConfigFileBroken(content: Buffer): boolean {
   return isCodexConfigBroken(content, parseToml)
 }
 
-// 每个工具的主配置（providerConfigPaths 的第一份）它自己读不读得了；null = 不判。
-const mainConfigBrokenChecks: Record<ProviderId, ((content: Buffer) => boolean) | null> = {
-  codex: isCodexConfigFileBroken,
+// 每个工具的主配置（providerConfigPaths 的第一份）它自己读不读得了。
+const mainConfigBrokenChecks: Record<ProviderId, (content: Buffer) => boolean> = {
+  codex: isTomlConfigFileBroken,
   claude: isClaudeSettingsBroken,
   gemini: isGeminiSettingsBroken,
-  grok: null,
+  grok: isTomlConfigFileBroken,
+}
+
+// 切换账号时从检测到真正落盘可能隔着一次取密钥、查型号。读不到就停，已经修好就照合并保留客户的设置。
+function grokWriteMode(filePath: string, requested: NativeConfigWriteMode): NativeConfigWriteMode {
+  if (requested !== 'repair') return requested
+  const content = requireRawConfigBytes(filePath, '现有 Grok config.toml')
+  return content !== null && isTomlConfigFileBroken(content) ? 'repair' : 'merge'
 }
 
 function readFileNotUtf8(filePath: string): boolean {
@@ -446,7 +454,7 @@ function readFileBroken(filePath: string, broken: (content: Buffer) => boolean):
 function readConfigFilesBroken(provider: ProviderId, paths: string[]): Pick<NativeConfigInspection, 'configBroken' | 'codexAuthBroken'> {
   const check = mainConfigBrokenChecks[provider]
   return {
-    ...(check && readFileBroken(paths[0], check) ? { configBroken: true } : {}),
+    ...(readFileBroken(paths[0], check) ? { configBroken: true } : {}),
     ...(provider === 'codex' && readFileBroken(paths[1], isCodexAuthBroken) ? { codexAuthBroken: true } : {}),
   }
 }
@@ -510,8 +518,9 @@ function requireToml(filePath: string, label: string, brokenTool?: string): Reco
   try {
     return TOML.parse(content)
   } catch (error) {
+    const confirmed = brokenTool !== 'Grok CLI' || isTomlConfigFileBroken(Buffer.from(content))
     throw new Error(brokenTool
-      ? describeBrokenConfig(brokenTool, tomlErrorLocation(error))
+      ? describeBrokenConfig(brokenTool, tomlErrorLocation(error), confirmed)
       : `${label} 无法解析，未执行修改${tomlErrorLocation(error)}`)
   }
 }
@@ -2280,7 +2289,7 @@ function createCodexOfficialConfigPlans(
  */
 function codexConfigRepairMode(roots: ProviderConfigRoots): NativeConfigSaveMode {
   const configPath = codexConfigSnapshotPaths(roots).active
-  if (readFileBroken(configPath, isCodexConfigFileBroken)) return 'reset'
+  if (readFileBroken(configPath, isTomlConfigFileBroken)) return 'reset'
   const text = readConfigText(configPath)
   return text && parseTomlOrNull(text) === null ? 'reset' : 'merge'
 }
@@ -4104,7 +4113,7 @@ function workbenchCodexInputs(
   const auth = authText === null ? {} : workbenchJson(authText, 'codex')
   if (authText !== null && isCodexAuthBroken(Buffer.from(authText))) workbenchConflict('codex')
   assertWorkbenchCodexAuth(auth, kind)
-  if (isCodexConfigFileBroken(Buffer.from(source)) || !canUseWorkbenchCodexAuthFile(parsed)
+  if (isTomlConfigFileBroken(Buffer.from(source)) || !canUseWorkbenchCodexAuthFile(parsed)
     || codexOwnModelCatalogUnusable(parsed, roots.codexHome, roots.userHome)
     || nestedString(parsed, ['desktop', 'conversationDetailMode']) === 'STEPS_PROSE') workbenchConflict('codex')
   const providers = fillableRecord(parsed, 'model_providers')
@@ -4305,6 +4314,7 @@ export function saveProviderConfig(
 
   const statusLineCommand = claudeStatusLineCommand?.trim() || undefined
   if (statusLineCommand && /\r|\n/.test(statusLineCommand)) throw new Error('状态行命令不能包含换行符')
+  if (provider === 'grok') mode = grokWriteMode(configuredPaths[0], mode)
   // 客户自己的设置跟当前账号冲突时一个字不写（#2375 C3、G1）：那几项是客户设的，不替他改；写了也不走当前账号。
   // 只拦合并：重置、立即修复是客户点了按模板重建，原来那几项不会留下。
   if (mode === 'merge' && readConfigurationConflict(provider, configuredPaths, roots.userHome)) {
@@ -5459,6 +5469,7 @@ export function switchProviderToOfficialAccount(
 
   // 「立即修复」照重置的口子过（它本来就是给坏文件用的），只在 Codex 的 config.toml 读得懂、坏的只有 auth.json 时
   // 换一份计划（X-1）。
+  if (provider === 'grok') writeMode = grokWriteMode(configuredPaths[0], writeMode)
   const saveMode: NativeConfigSaveMode = writeMode === 'merge' ? 'merge' : 'reset'
   const codexAuthOnlyRepair = writeMode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'
   const codexSalvaged = writeMode === 'repair' && provider === 'codex' && !codexAuthOnlyRepair ? salvagedCodexConfigForRepair(roots) : null

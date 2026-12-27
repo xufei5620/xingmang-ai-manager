@@ -271,7 +271,10 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
         if (outcome.failed.length) throw new Error(outcome.failed.map((item) => item.message).join('；'))
         if (!outcome.configured.includes(id)) throw new Error('工具没有返回配置写入结果')
       },
-      writeOfficialConfig: async (id) => { await service.switchToOfficialAccount(id, 'merge') },
+      writeOfficialConfig: async (id) => {
+        const repairGrok = id === 'grok' && service.getConfig(options.previewOnboarding).providers.grok?.configBroken === true
+        await service.switchToOfficialAccount(id, repairGrok ? 'repair' : 'merge')
+      },
       setOfficialPreference: async (id, official) => { await service.setOfficialSourcePreference?.(id, official) },
       restoreOfficialCredentials: async (id) => { await service.restoreOfficialCredentials?.(id) },
       checkConnection: (id) => options.diagnosticsService.checkConnection(id),
