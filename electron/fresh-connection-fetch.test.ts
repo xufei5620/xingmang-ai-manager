@@ -52,6 +52,39 @@ describe('createFreshConnectionFetch', () => {
     expect(lanes).toHaveLength(0)
   })
 
+  it('uses the new proxy for the first read even if the first network operation still sees the old route', async () => {
+    let route = 'DIRECT'
+    const { call, sent, answerWith } = setup({ base: async () => {
+      const previous = route
+      route = 'PROXY new:8080'
+      return previous
+    } })
+    answerWith(async () => new Response(route))
+    expect(await (await call(url)).text()).toBe('PROXY new:8080')
+    expect(sent).toEqual([{ lane: -1, url }])
+  })
+
+  it('sends the first paid POST once via the new route when the first proxy lookup is stale', async () => {
+    const base = vi.fn(async () => 'DIRECT').mockResolvedValueOnce('PROXY old:8080')
+    const { call, sent, lanes } = setup({ base, lane: 'PROXY old:8080' })
+    await call(url, post)
+    expect(lanes[0].session.setProxy).toHaveBeenLastCalledWith({ mode: 'direct' })
+    expect(sent).toEqual([{ lane: 0, url }])
+  })
+
+  it('cancels a read during proxy resolution without sending it later', async () => {
+    let release!: (route: string) => void
+    const pending = new Promise<string>((resolve) => { release = resolve })
+    const { call, sent } = setup({ base: () => pending })
+    const controller = new AbortController()
+    const reading = call(new Request(url, { method: 'HEAD', signal: controller.signal }))
+    controller.abort()
+    await expect(reading).rejects.toMatchObject({ name: 'AbortError' })
+    release('DIRECT')
+    await pending
+    expect(sent).toHaveLength(0)
+  })
+
   it('closes old connections before every write, whatever case the method is in', async () => {
     const { call, sent, lanes } = setup()
     await call(url, { method: 'post' })

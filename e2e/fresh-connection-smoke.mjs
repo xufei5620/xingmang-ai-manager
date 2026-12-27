@@ -17,6 +17,8 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const electron = require(path.join(repo, 'node_modules/electron'))
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-fresh-connection-')))
 const totalBudgetMs = 90_000
+// 在 Windows 上可单跑代理切换 50 遍，只用本机 HTTP，不需 OpenSSL。
+const proxyOnly = process.argv.includes('--proxy-only')
 
 function transpile(name) {
   const source = fs.readFileSync(path.join(repo, 'electron', `${name}.ts`), 'utf8')
@@ -86,6 +88,7 @@ async function check(name, run) {
 
 async function main() {
   const plain = 'http://127.0.0.1:' + await listen(http.createServer(handle))
+  if (process.env.XM_SMOKE_PROXY_ONLY === '1') return checkProxyChanges(plain, 50)
   const secure = 'https://127.0.0.1:' + await listen(http2.createSecureServer({ key: fs.readFileSync(path.join(__dirname, 'key.pem')), cert: fs.readFileSync(path.join(__dirname, 'cert.pem')) }, handle))
   const post = (body) => ({ method: 'POST', body, redirect: 'manual' })
   const warmUp = async (call, origin) => { await (await call(origin + '/models')).text() }
@@ -148,10 +151,18 @@ async function main() {
     assert.ok(lanes - before <= 2, 'opened ' + (lanes - before) + ' sessions for requests made one after another')
   })
 
-  await check('a POST leaves through the same proxy as the caller, and follows when that changes', async () => {
-    let proxied = 0
+  await checkProxyChanges(plain, 1)
+}
+
+async function checkProxyChanges(plain, rounds) {
+  const target = freshSession()
+  const call = chromiumSessionFetch(target)
+  const post = { method: 'POST', body: 'paid', redirect: 'manual' }
+  const proxied = []
+  async function makeProxy(name, fallback) {
     const proxy = http.createServer((request, response) => {
-      proxied += 1
+      assert.equal(new URL(request.url).origin, plain)
+      proxied.push(name + ' ' + request.method)
       const forwarded = http.request(request.url, { method: request.method, headers: request.headers }, (answer) => {
         response.writeHead(answer.statusCode, answer.headers)
         answer.pipe(response)
@@ -160,29 +171,45 @@ async function main() {
       request.pipe(forwarded)
     })
     const proxyPort = await listen(proxy)
-    const target = freshSession()
-    const call = chromiumSessionFetch(target)
-    // setProxy 答应得比真正生效早：机器忙的时候，紧跟着的第一件事还照旧设置办，发请求、问代理都一样（本机约一成）。
-    // 关一次这个会话的连接，后面的才都照新设置办。扣费请求自己那条连接换了代理以后本来就关一次再发。
-    async function useProxy(config) {
-      await target.setProxy(config)
-      await target.closeAllConnections()
-    }
-    await useProxy({ proxyRules: '127.0.0.1:' + proxyPort + ',direct://', proxyBypassRules: '<-loopback>' })
-    assert.equal(await target.resolveProxy(plain), 'PROXY 127.0.0.1:' + proxyPort + ';DIRECT')
-    await warmUp(call, plain)
-    assert.equal(proxied, 1)
-    await (await call(plain + '/chat', post('paid'))).text()
-    assert.equal(proxied, 2)
-    await assert.rejects(call(plain + '/drop', post('paid')))
-    assert.deepEqual([proxied, count('/drop')], [3, 1])
-    await useProxy({ mode: 'direct' })
-    await (await call(plain + '/chat', post('paid'))).text()
-    assert.equal(proxied, 3)
-    await useProxy({ proxyRules: '127.0.0.1:' + proxyPort, proxyBypassRules: '<-loopback>' })
-    await (await call(plain + '/chat', post('paid'))).text()
-    assert.equal(proxied, 4)
-  })
+    return { proxyRules: '127.0.0.1:' + proxyPort + fallback, proxyBypassRules: '<-loopback>' }
+  }
+  const first = await makeProxy('A', ',direct://')
+  const second = await makeProxy('B', '')
+  // setProxy 后直接发业务请求。测试先问代理、关连接或等待都会遮住产品里的竞态。
+  for (let round = 0; round < rounds; round++) {
+    await check('the first read follows a proxy switch without cutting an open response', async () => {
+      proxied.length = 0
+      const streaming = await call(plain + '/stream')
+      await target.setProxy(first)
+      await (await call(plain + '/models')).text()
+      assert.deepEqual(proxied, ['A GET'])
+      assert.equal(await target.resolveProxy(plain), 'PROXY ' + first.proxyRules.split(',')[0] + ';DIRECT')
+      await target.setProxy(second)
+      await (await call(plain + '/models')).text()
+      assert.deepEqual(proxied, ['A GET', 'B GET'])
+      await target.setProxy({ mode: 'direct' })
+      await (await call(plain + '/models')).text()
+      streamGate()
+      assert.equal(await streaming.text(), 'first last')
+      assert.deepEqual(proxied, ['A GET', 'B GET'])
+      assert.equal(count('/models'), 3)
+    })
+    await check('a POST leaves through the same proxy as the caller, and follows when that changes', async () => {
+      proxied.length = 0
+      await target.setProxy(first)
+      await (await call(plain + '/chat', post)).text()
+      await assert.rejects(call(plain + '/drop', post))
+      assert.deepEqual(proxied, ['A POST', 'A POST'])
+      assert.equal(count('/drop'), 1)
+      await target.setProxy(second)
+      await (await call(plain + '/chat', post)).text()
+      assert.deepEqual(proxied, ['A POST', 'A POST', 'B POST'])
+      await target.setProxy({ mode: 'direct' })
+      await (await call(plain + '/chat', post)).text()
+      assert.deepEqual(proxied, ['A POST', 'A POST', 'B POST'])
+      assert.equal(count('/chat'), 3)
+    })
+  }
 }
 
 // 上传很慢、这段时间服务器一个字没回：HTTP/2 上 Chromium 会先问一声对方还在不在（PING），没等到回应就换一条
@@ -234,7 +261,7 @@ app.whenReady().then(process.env.XM_SMOKE_HTTP2 ? slowUpload : main).then(() => 
 
 try {
   for (const name of ['chromium-session-fetch', 'fresh-connection-fetch', 'manual-redirect-fetch', 'bounded-response']) transpile(name)
-  createCertificate()
+  if (!proxyOnly) createCertificate()
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'fresh-connection-smoke', main: 'main.js' }))
   fs.writeFileSync(path.join(root, 'main.js'), mainScript)
   const environment = { ...process.env }
@@ -251,14 +278,18 @@ try {
     })
     assert.equal(code, 0, `the Electron half of this smoke failed (${name})`)
   }
-  await run('main', {})
-  // 开关是整个进程的，所以分两个进程；各要二十几秒，一起跑。开着的那个要求真的收到两次，道理同第一项。
-  const slow = await Promise.allSettled([
-    run('http2-on', { XM_SMOKE_HTTP2: 'on', XM_SMOKE_EXPECTED: '2' }),
-    run('http2-off', { XM_SMOKE_HTTP2: 'off', XM_SMOKE_EXPECTED: '1' }),
-  ])
-  for (const result of slow) if (result.status === 'rejected') throw result.reason
-  console.log('PASS: requests that change something on the server arrive once')
+  await run('main', { XM_SMOKE_PROXY_ONLY: proxyOnly ? '1' : '0' })
+  if (proxyOnly) {
+    console.log('PASS: first reads and writes followed all proxy changes in 50 consecutive rounds')
+  } else {
+    // 开关是整个进程的，所以分两个进程；各要二十几秒，一起跑。开着的那个要求真的收到两次，道理同第一项。
+    const slow = await Promise.allSettled([
+      run('http2-on', { XM_SMOKE_HTTP2: 'on', XM_SMOKE_EXPECTED: '2' }),
+      run('http2-off', { XM_SMOKE_HTTP2: 'off', XM_SMOKE_EXPECTED: '1' }),
+    ])
+    for (const result of slow) if (result.status === 'rejected') throw result.reason
+    console.log('PASS: requests that change something on the server arrive once')
+  }
 } finally {
   // 子进程可能还占着文件；临时目录删不掉不该盖住上面真正的结果。
   try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch (error) { console.warn(`could not remove ${root}: ${error.message}`) }

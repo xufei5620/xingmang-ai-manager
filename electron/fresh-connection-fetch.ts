@@ -83,7 +83,11 @@ export function proxyRulesFromResolution(resolution: string): string | null {
  * proxy and direct in more than one place, and a place that forgot the lanes would send
  * charged requests down a dead proxy. Most customers match on the first comparison.
  */
-async function followProxy(lane: ConnectionLaneSession, base: Pick<ConnectionLaneSession, 'resolveProxy'>, url: string): Promise<void> {
+async function prepareLane(lane: ConnectionLaneSession, base: Pick<ConnectionLaneSession, 'resolveProxy'>, url: string, signal: AbortSignal | null): Promise<void> {
+  await waitForProxyChange(base, url)
+  // The idle lane may itself follow a changed system proxy. Drain it before comparing routes.
+  await lane.closeAllConnections()
+  signal?.throwIfAborted()
   const wanted = await base.resolveProxy(url)
   async function matches(): Promise<boolean> {
     return await lane.resolveProxy(url) === wanted
@@ -91,11 +95,21 @@ async function followProxy(lane: ConnectionLaneSession, base: Pick<ConnectionLan
   if (await matches()) return
   // Following the system again first: it keeps later changes to the system proxy without another round.
   await lane.setProxy({ mode: 'system' })
+  await lane.closeAllConnections()
   if (await matches()) return
   const proxyRules = proxyRulesFromResolution(wanted)
   if (proxyRules === null) throw new Error(`Unsupported proxy for a new connection: ${wanted.split(/\s/, 1)[0]}`)
   // Chromium skips the proxy for loopback addresses unless told not to; the base session already decided that.
   await lane.setProxy(proxyRules === 'direct://' ? { mode: 'direct' } : { proxyRules, proxyBypassRules: '<-loopback>' })
+  await lane.closeAllConnections()
+}
+
+// Electron can acknowledge setProxy before the network service applies it (CI #2726, #2736).
+// Even the first lookup can still report the previous route. Use it only as a round trip:
+// reads then let Chromium pick the route, writes ask again before configuring their lane.
+// Never close the shared session's connections: that would cut unrelated streams and downloads.
+async function waitForProxyChange(base: Pick<ConnectionLaneSession, 'resolveProxy'>, url: string): Promise<void> {
+  await base.resolveProxy(url)
 }
 
 export function createFreshConnectionFetch<S extends ConnectionLaneSession>(dependencies: FreshConnectionFetchDependencies<S>): typeof fetch {
@@ -126,10 +140,11 @@ export function createFreshConnectionFetch<S extends ConnectionLaneSession>(depe
       lane.requestId = null
       idle.push(lane)
     }
-    const prepared = followProxy(lane.session, dependencies.base, url).then(() => lane.session.closeAllConnections())
+    const prepared = prepareLane(lane.session, dependencies.base, url, signal)
     try {
       // Working out the proxy can take a while (WPAD, a slow PAC script); a stop must not wait for it.
       await (signal ? raceAbort(prepared, signal) : prepared)
+      signal?.throwIfAborted()
     } catch (error) {
       // Stopped halfway: the lane may still be changing its proxy, so nobody else gets it before that ends.
       void prepared.then(release, release)
@@ -146,10 +161,16 @@ export function createFreshConnectionFetch<S extends ConnectionLaneSession>(depe
     }
   }
 
-  return (input, init) => {
+  return async (input, init) => {
     const request = input instanceof Request ? input : null
     const method = (init?.method ?? request?.method ?? 'GET').toUpperCase()
-    if (readMethods.has(method)) return readFetch(input, init)
-    return write(request ? request.url : String(input), input, init, init?.signal ?? request?.signal ?? null)
+    const url = request ? request.url : String(input)
+    const signal = init?.signal ?? request?.signal ?? null
+    if (!readMethods.has(method)) return write(url, input, init, signal)
+    signal?.throwIfAborted()
+    const ready = waitForProxyChange(dependencies.base, url)
+    await (signal ? raceAbort(ready, signal) : ready)
+    signal?.throwIfAborted()
+    return readFetch(input, init)
   }
 }
