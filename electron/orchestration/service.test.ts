@@ -80,7 +80,7 @@ function create(behave: FakeBehavior, options: Partial<TeamworkServiceOptions> &
     now: () => new Date(clock += 1_000),
     limits: { maxSingleFileBytes: 1_000, maxTotalBackupBytes: 1_000_000, retentionDays: 30 },
   })
-  const service = createTeamworkService({
+  const settings: { -readonly [Key in keyof TeamworkServiceOptions]: TeamworkServiceOptions[Key] } = {
     rootDirectory: path.join(base, 'data', 'teamwork'),
     getLease: () => lease,
     agents: agents.port,
@@ -89,9 +89,10 @@ function create(behave: FakeBehavior, options: Partial<TeamworkServiceOptions> &
     now: () => new Date(clock += 1_000),
     onError: (event, error) => errors.push([event, error]),
     ...options,
-  })
+  }
+  const service = createTeamworkService(settings)
   running.push(service)
-  return { ...agents, service, domain: service.domain, rollback, errors }
+  return { ...agents, settings, service, domain: service.domain, rollback, errors }
 }
 
 type World = ReturnType<typeof create>
@@ -609,7 +610,7 @@ describe('teamwork file queueing', () => {
   })
 
   /** 第一组写到一半停下，工具说没关掉；第二组要写同一个文件。 */
-  async function stopWithoutClosing(options: Partial<TeamworkServiceOptions>) {
+  async function stopWithoutClosing({ fileWaitTimeoutMs, ...options }: Partial<TeamworkServiceOptions>) {
     const allowed: string[] = []
     const world = create(async (turn) => {
       const first = turn.purpose === 'plan' ? rounds(world, 'plan').length === 1 : turn.providerId === 'claude'
@@ -636,6 +637,8 @@ describe('teamwork file queueing', () => {
     await settle()
     expect(allowed).toEqual(['第一组'])
     world.control.toolCloses = false
+    // 停下以后等待会重新计时。早早就设短的话，慢的电脑上第一组还没停，第二组就先等够了，说的是另一句话。
+    if (fileWaitTimeoutMs !== undefined) world.settings.fileWaitTimeoutMs = fileWaitTimeoutMs
     unwrap(await world.domain.stop({ teamworkId: one.teamworkId }))
     await settle()
     expect(allowed).toEqual(['第一组'])
