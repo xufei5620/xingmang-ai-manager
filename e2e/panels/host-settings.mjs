@@ -109,7 +109,7 @@ function installFakeBridge() {
         },
         access: {
           list: async () => ok({ entries, incomplete: false, canEnable: true }),
-          listModelScopes: async () => ok([{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
+          listModelScopes: async () => ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
           create: record('createAccess', async ({ name }) => { const created = entry('9', name); setEntries([created, ...entries]); return ok({ entry: created }) }),
           enable: record('enableAccess', async ({ entryId }) => { setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'enabled' } : item)); return ok({ enabled: true }) }),
           remove: record('removeAccess', async ({ entryId }) => {
@@ -425,6 +425,17 @@ export default function register({ check, open }) {
     await settings(page).getByText('翻译软件').waitFor()
     assert.deepEqual(await called(page, 'createAccess'), [[{ name: '翻译软件', scopeId: 'media', validDays: 90 }]])
     assert.deepEqual(await called(page, 'copyAccess'), [[{ entryId: '9' }]])
+  })
+
+  check('every choice of a new API key is on screen in a short window, however many models there are', async (page) => {
+    await openSettings(page, { scopes: ['默认模型', 'Claude 模型', 'GPT 模型', 'Grok 模型', 'Gemini 模型', '图片模型', '视频模型', '语音模型', '向量模型', '其他模型'].map((label, index) => ({ scopeId: String(index), label })) }, 'API Key')
+    await page.setViewportSize({ width: 960, height: 560 })
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    await dialog.getByRole('radio', { name: 'Claude 模型' }).waitFor()
+    assert.ok(await dialog.locator('.settings-sub-body').evaluate((body) => body.scrollHeight - body.clientHeight) <= 1)
+    await dialog.getByRole('radio', { name: '其他模型' }).check()
+    await dialog.getByRole('radio', { name: '90 天' }).click()
   })
 
   check('a stopped API key is enabled and a refused delete keeps it in the list', async (page) => {
