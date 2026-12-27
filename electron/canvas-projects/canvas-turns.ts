@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto'
 import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique } from '../cloud-config/shape'
 import type { GenerationRequest } from '../generation-records'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
-import type { CanvasKitItemId, CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
+import type { CanvasKitItemId, CanvasOutput, CanvasTurn, CanvasTurnPlace, CanvasTurnVideo } from '../ui-bridge/core/canvas-contract'
 import { isCanvasTimestamp } from './canvas-document'
 import type { KeptJsonFormat } from './kept-json-file'
 
 export const maximumPromptLength = 8_000
-export const canvasPlaces = ['image', 'edit', 'kit', 'board'] as const
+export const canvasPlaces = ['image', 'edit', 'kit', 'video', 'board'] as const
 export const canvasKitItems = ['main', 'poster', 'banner', 'detail'] as const
 const endings = ['stopped', 'not-sent', 'rejected', 'insufficient-balance', 'failed'] as const
 /** 一页留最近这么多轮。没查清的不会被挤掉。 */
@@ -41,6 +41,8 @@ export interface StoredTurn {
   readonly ratio: string | null
   readonly resolution: string | null
   readonly referenceAssetIds: readonly string[]
+  /** 只有视频写。重开以后查进度、取回来要用这个分组的密钥。 */
+  readonly video?: CanvasTurnVideo & { readonly group: string }
   readonly outputs: readonly StoredOutput[]
 }
 
@@ -59,11 +61,19 @@ function isOutput(value: unknown): value is StoredOutput {
     && (value.message === null || isBoundedText(value.message, 1, 300))
 }
 
+function isVideo(value: unknown): value is StoredTurn['video'] {
+  return hasExactKeys(value, ['seconds', 'group'], ['firstFrameAssetId', 'lastFrameAssetId'])
+    && isIntegerBetween(value.seconds, 1, 60) && isBoundedText(value.group, 1, 256)
+    && (value.firstFrameAssetId === undefined || isRecoveryUuid(value.firstFrameAssetId))
+    && (value.lastFrameAssetId === undefined || isRecoveryUuid(value.lastFrameAssetId))
+}
+
 function isTurn(value: unknown): value is StoredTurn {
   return hasExactKeys(value, [
     'turnId', 'place', 'deskProjectId', 'projectId', 'createdAt', 'prompt', 'modelId', 'modelName', 'ratio', 'resolution',
     'referenceAssetIds', 'outputs',
-  ])
+  ], ['video'])
+    && (value.place === 'video') === (value.video !== undefined) && (value.video === undefined || isVideo(value.video))
     && isRecoveryUuid(value.turnId) && isOneOf(value.place, canvasPlaces) && isRecoveryUuid(value.deskProjectId)
     && (value.projectId === null || isRecoveryUuid(value.projectId))
     && isCanvasTimestamp(value.createdAt) && isBoundedText(value.prompt, 0, maximumPromptLength)
@@ -121,7 +131,11 @@ export const outputMessages = {
   neverSent: '这次没有发出去。',
   unconfirmed: '发出去了，但没有拿到结果，可能已扣费。请先核对，不要急着重做。',
   unsaved: '图已经做好，还没有存进素材文件夹。点「核对」再存一次，不会再扣费。',
+  unsavedVideo: '视频已经做好，还没有存进素材文件夹。点「核对」再取一次，不会再扣费。',
+  unconfirmedVideo: '发出去了，但还没有拿到视频，可能已扣费。请先核对，不要急着重做。',
   failed: '没有做出来，请稍后再试。',
+  videoNotReady: '还没有取到视频，服务端可能还在做。请稍后点「核对」，不要重做。',
+  nothingFound: '还没有查到结果，请到用量明细里看这一次有没有扣费。',
   recordMissing: '这一次的记录没有读出来。',
 } as const
 
@@ -134,14 +148,15 @@ function isProvenFree({ phase }: GenerationRequest): boolean {
 
 /** 一张图现在什么样：先看手上正在做的，再看 generation-desk 记的，最后才是自己记的那句话。 */
 export function describeOutput(
-  stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean,
+  stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean, video = false,
 ): CanvasOutput {
+  const unconfirmed = video ? outputMessages.unconfirmedVideo : outputMessages.unconfirmed
   const base = { outputId: stored.outputId, ...(stored.kitItem ? { kitItem: stored.kitItem } : {}) }
   if (live) return { ...base, ...live }
   if (stored.ending === 'insufficient-balance') return { ...base, status: 'insufficient-balance', charge: request && isProvenFree(request) ? 'not-charged' : 'unknown' }
   if (!request) {
     // 记录里本来该有、却没读出来：不敢说没扣费。
-    if (uncertain && !stored.settled) return { ...base, status: 'unconfirmed', customerMessage: outputMessages.unconfirmed }
+    if (uncertain && !stored.settled) return { ...base, status: 'unconfirmed', customerMessage: unconfirmed }
     // 早就有过结果、现在记录不见了（文件夹被清过）：同样不敢说没扣费。
     if (stored.settled && !stored.ending) return { ...base, status: 'failed', charge: 'unknown', customerMessage: outputMessages.recordMissing }
     return {
@@ -153,15 +168,18 @@ export function describeOutput(
     case 'saved': return { ...base, status: 'done', assetId: request.assets[0]?.objectId }
     case 'not_submitted':
       return { ...base, status: 'failed', charge: 'not-charged', customerMessage: stored.message ?? outputMessages.neverSent }
-    case 'save_failed_after_charge': return { ...base, status: 'unsaved', customerMessage: outputMessages.unsaved }
+    case 'save_failed_after_charge': return { ...base, status: 'unsaved', customerMessage: video ? outputMessages.unsavedVideo : outputMessages.unsaved }
     case 'unconfirmed':
-    case 'pending_reconcile': return { ...base, status: 'unconfirmed', customerMessage: outputMessages.unconfirmed }
+    case 'pending_reconcile': return { ...base, status: 'unconfirmed', customerMessage: unconfirmed }
     case 'failed_unverified':
     case 'failed_confirmed_zero':
-    case 'failed_refunded_zero': return {
-      ...base, status: stored.ending === 'rejected' ? 'rejected' : 'failed',
-      charge: isProvenFree(request) ? 'not-charged' : 'unknown',
-      customerMessage: stored.message ?? outputMessages.failed,
+    case 'failed_refunded_zero': {
+      // 收下以后没做成的视频，标题写着「生成失败」，后面接扣费那一句就够了。
+      const message = stored.message ?? (video && request.taskId ? null : outputMessages.failed)
+      return {
+        ...base, status: stored.ending === 'rejected' ? 'rejected' : 'failed',
+        charge: isProvenFree(request) ? 'not-charged' : 'unknown', ...(message ? { customerMessage: message } : {}),
+      }
     }
   }
 }
@@ -170,11 +188,18 @@ export function isOpenStatus({ status }: CanvasOutput): boolean {
   return status === 'queued' || status === 'running' || status === 'unconfirmed' || status === 'unsaved'
 }
 
+/** 分组是主进程自己取回用的，不交给界面。 */
+function describeVideo({ seconds, firstFrameAssetId, lastFrameAssetId }: CanvasTurnVideo): CanvasTurnVideo {
+  return { seconds, ...(firstFrameAssetId ? { firstFrameAssetId } : {}), ...(lastFrameAssetId ? { lastFrameAssetId } : {}) }
+}
+
 export function buildTurnView(turn: StoredTurn, outputs: readonly CanvasOutput[]): CanvasTurn {
+  const { video } = turn
   return {
     turnId: turn.turnId, place: turn.place, ...(turn.projectId ? { projectId: turn.projectId } : {}), createdAt: turn.createdAt,
     prompt: turn.prompt, modelId: turn.modelId, modelName: turn.modelName, ...(turn.ratio ? { ratio: turn.ratio } : {}),
-    ...(turn.resolution ? { resolution: turn.resolution } : {}), referenceAssetIds: turn.referenceAssetIds, outputs,
+    ...(turn.resolution ? { resolution: turn.resolution } : {}), referenceAssetIds: turn.referenceAssetIds,
+    ...(video ? { video: describeVideo(video) } : {}), outputs,
   }
 }
 

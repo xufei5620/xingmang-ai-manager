@@ -135,18 +135,40 @@ export function ensureRecoveryDirectory(dir: string): void {
   syncDirectory(parent, before)
 }
 
-async function readChecked<T>(file: string, maxBytes: number, read: () => Promise<T>): Promise<T | null> {
+async function readChecked<T>(file: string, maxBytes: number, read: (expected: fs.BigIntStats) => Promise<T>): Promise<T | null> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('找回文件读取上限无效。')
   const before = inspectPath(file)
   if (!before) return null
   if (!before.isFile()) throw new Error('找回文件必须是单链接普通文件。')
-  const result = await read()
+  const result = await read(before)
   assertSnapshot(inspectPath(file), before)
   return result
 }
 
 export function readRecoveryFile(file: string, maxBytes: number): Promise<Buffer | null> {
   return readChecked(file, maxBytes, () => readBoundedFile(file, maxBytes, label))
+}
+
+/**
+ * For a file too large to hold in memory. The opened handle is proven to be the
+ * file that passed the path checks, and what was read is refused when the file
+ * was changed or exchanged meanwhile.
+ */
+export function withRecoveryFile<T>(
+  file: string, maxBytes: number, use: (handle: fs.promises.FileHandle, bytes: number) => Promise<T>,
+): Promise<T | null> {
+  return readChecked(file, maxBytes, async (expected) => {
+    if (expected.size <= 0n || expected.size > BigInt(maxBytes)) throw new Error('找回文件大小无效。')
+    const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (windows ? 0 : fs.constants.O_NOFOLLOW))
+    try {
+      assertSnapshot(await handle.stat({ bigint: true }), expected)
+      const result = await use(handle, Number(expected.size))
+      assertSnapshot(await handle.stat({ bigint: true }), expected)
+      return result
+    } finally {
+      await handle.close()
+    }
+  })
 }
 
 export function hashRecoveryFile(file: string, maxBytes: number): Promise<{ bytes: number; sha256: string; prefix: Buffer } | null> {

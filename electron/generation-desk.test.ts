@@ -8,7 +8,7 @@ import { createActiveIdentityReader } from './active-identity'
 import * as recoveryFiles from './recovery-files'
 import { createRecoveryInbox } from './recovery-inbox'
 import {
-  createGenerationDesk, GenerationNotSubmitted, GenerationPaused, type GenerationDesk, type GenerationInput, type GenerationReply,
+  createGenerationDesk, GenerationNotSubmitted, GenerationPaused, GenerationTaskFailed, type GenerationDesk, type GenerationInput, type GenerationReply,
   type GenerationSendContext, type UnattendedLimiter,
 } from './generation-desk'
 import { parseGenerationLedgerEntry, parseGenerationRequest } from './generation-records'
@@ -555,6 +555,41 @@ describe('results that could not be saved', () => {
     expect(await desk.recover(7, f.key(value), { task })).toMatchObject({ phase: 'saved' })
     expect(task).toHaveBeenCalledWith('task-1', expect.any(AbortSignal))
     expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes an accepted task only when the server itself says it failed, and never as free', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    await f.desk.generate(7, value, send)
+    expect(await f.desk.recover(7, f.key(value), { task: async () => { throw new GenerationTaskFailed('failed') } }))
+      .toMatchObject({ phase: 'failed_unverified', recovery: null, taskId: 'task-1' })
+    expect(f.request(value)).toMatchObject({ phase: 'failed_unverified', recovery: null, taskId: 'task-1', settlement: null })
+    // It is over: after a restart nothing is asked again, and a new order needs no extra confirmation.
+    f.relogin()
+    const desk = f.open()
+    const task = vi.fn(async (): Promise<Buffer[]> => [mp4])
+    await expect(desk.recover(7, f.key(value), { task })).rejects.toThrow()
+    expect(task).not.toHaveBeenCalled()
+    await desk.generate(7, { ...value, requestId: randomUUID() }, picture)
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not let a failed check of a task that had been finished take its result away', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await f.desk.generate(7, value, async (context) => {
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    const broken = { stream: async (): Promise<Buffer> => { throw new Error('line dropped') } }
+    expect(await f.desk.recover(7, f.key(value), { task: async () => [broken] })).toMatchObject({ phase: 'save_failed_after_charge', recovery: 'task' })
+    await expect(f.desk.recover(7, f.key(value), { task: async () => { throw new GenerationTaskFailed('expired') } })).rejects.toThrow('expired')
+    expect(f.request(value)).toMatchObject({ phase: 'save_failed_after_charge', recovery: 'task' })
+    expect(await f.desk.recover(7, f.key(value), { task: async () => [mp4] })).toMatchObject({ phase: 'saved' })
   })
 
   it('shows and stores nothing once another person signed in', async () => {

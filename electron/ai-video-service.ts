@@ -258,6 +258,9 @@ class VideoPollRejected extends Error {}
 /** 不再等这一单了，但跟客户说好了「下次启动时将继续查询」：这句话靠本机那条任务记录兑现。 */
 class VideoPollStopped extends Error {}
 
+/** 服务端把这一单标成 failed 或 cancelled，不会再有片段了。钱扣没扣、退没退，这里都不知道。 */
+export class AiVideoTaskFailed extends Error {}
+
 function boundedReadOptions(label: string, guard?: ResponseBodyGuard) {
   return {
     oversizeMessage: `${label}超过安全上限`,
@@ -404,9 +407,13 @@ export function delayVideoPoll(milliseconds: number, signal: AbortSignal): Promi
 }
 
 type RecoveryVideoWriter = (chunk: Buffer) => Promise<void>
-/** 只供主进程已登记的找回尝试使用。分块取件只返回已校验的 16 字节文件头，兼容调用返回全片。 */
+/**
+ * 只供主进程已登记的找回尝试使用。分块取件只返回已校验的 16 字节文件头，兼容调用返回全片。
+ * `beforeDownload` 在服务端说做好了、还没开始下载时叫，等它回来才下：等的那几分钟里不用先占着写盘的文件。
+ */
 export type RecoveryVideoFetch = (
   task: StoredAiVideoTask, signal: AbortSignal, assertCurrent: () => void, writeChunk?: RecoveryVideoWriter,
+  beforeDownload?: () => Promise<void>,
 ) => Promise<Buffer>
 
 function createRecoveryVideoStream(writeChunk: RecoveryVideoWriter, assertCurrent: () => void) {
@@ -754,7 +761,7 @@ function createVideoQueue(options: AiVideoServiceOptions) {
           payload.error && typeof payload.error === 'object' ? (payload.error as Record<string, unknown>).message : undefined,
         ) || (status === 'cancelled' ? '视频任务已取消' : '视频生成失败')
         if (!access?.readOnly) await options.tasks.remove(task.userId, task.taskId).catch(() => undefined)
-        throw new Error(message)
+        throw new AiVideoTaskFailed(message)
       }
       if (!['queued', 'in_progress', 'processing', 'submitted'].includes(status)) throw new Error('视频接口返回了未知任务状态')
       // 本地任务记录留着，下次启动还会续查；页面上那一镜记着请求号，「重新生成」也是先接回。
@@ -913,7 +920,7 @@ function createVideoQueue(options: AiVideoServiceOptions) {
   // clip can be saved without waiting for an entire polling timeout.
   const paidQueue = options.registerRecoveryFetch
     ? new BoundedOperationQueue({ maxActive: 2, maxQueued: MAXIMUM_VIDEO_TASKS }) : undefined
-  options.registerRecoveryFetch?.(async ({ userId, taskId, group }, signal, checkSession, writeChunk) => {
+  options.registerRecoveryFetch?.(async ({ userId, taskId, group }, signal, checkSession, writeChunk, beforeDownload) => {
     function assertCurrent(): void {
       signal.throwIfAborted()
       checkSession()
@@ -938,6 +945,7 @@ function createVideoQueue(options: AiVideoServiceOptions) {
       || (completed.size_bytes != null && (!descriptor.sizeBytes || descriptor.sizeBytes > MAXIMUM_VIDEO_BYTES))) {
       throw new Error('视频文件校验信息无效')
     }
+    if (beforeDownload) await raceAbort(beforeDownload(), signal)
     const bytes = await recoveryStep(paidQueue, signal, () => {
       assertCurrent()
       return fetchVideo(taskId, apiKey, signal, descriptor, { readOnly: true, assertCurrent, writeChunk })

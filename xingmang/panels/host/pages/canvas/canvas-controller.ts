@@ -19,7 +19,7 @@ const maximumReferences = 4
 const maximumPictureBytes = 64 * 1024 * 1024
 const keptSessions = 12
 
-type TurnPlace = Exclude<CanvasTurnPlace, 'board'>
+type TurnPlace = Exclude<CanvasTurnPlace, 'board' | 'video'>
 type PaidResult = Promise<UiResult<CanvasTurn, string>>
 interface PaidTicket { readonly clientRequestId: string; readonly startNew?: true }
 
@@ -957,6 +957,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
           }
           return
         }
+        if (turn.place === 'video') return
         set({ turns: { ...state.turns, [turn.place]: putTurn(state.turns[turn.place], turn) } })
         if (turn.place === 'edit') followEdit(turn)
         return
