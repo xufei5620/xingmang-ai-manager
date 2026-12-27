@@ -108,6 +108,11 @@ export function activeTasks(team: StoredTeamwork): ReadonlyArray<StoredTask> {
   return team.tasks.filter(({ removed }) => !removed)
 }
 
+/** 主 AI 正在列清单、写总结，或者正在回客户的话。 */
+export function isCoordinatorBusy(team: StoredTeamwork): boolean {
+  return team.rounds.some(({ taskId, purpose, state }) => taskId === null && purpose !== 'extra-review' && (state === 'prepared' || state === 'sending' || state === 'accepted'))
+}
+
 /** 重开软件时没做完的一律停着等客户点，不发任何请求；发到一半的那一轮记成说不准。 */
 export function settleAfterRestart(team: StoredTeamwork): boolean {
   let changed = false

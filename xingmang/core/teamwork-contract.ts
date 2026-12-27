@@ -190,6 +190,8 @@ export interface TeamworkSnapshot {
   readonly request: string
   readonly folderName: string
   readonly status: TeamworkStatus
+  /** 主 AI 正在处理或回话：先不能再发，能停。都做完以后又问一句时，status 还是 completed，只能看这里。 */
+  readonly coordinatorBusy?: boolean
   readonly coordinatorProviderId: string
   readonly permissionMode: ChatPermissionMode
   readonly reviewEnabled: boolean
@@ -293,6 +295,7 @@ export interface TeamworkDomainService {
     readonly skipped?: boolean
   }): TeamworkReply
   actOnTask(input: TeamworkTaskTarget & { readonly action: TeamworkTaskAction }): TeamworkReply
+  /** 都做完以后又问的那一句，只停那一句，status 仍是 completed；其余时候整组停下。 */
   stop(input: { readonly teamworkId: string }): TeamworkReply
   /** 在电脑自己的文件夹窗口里指给客户看，不替客户打开。location 是文件在文件夹里的位置，null 就打开整个文件夹。 */
   showInFolder(input: { readonly teamworkId: string; readonly location: string | null }): Promise<UiResult<null, TeamworkErrorCode>>

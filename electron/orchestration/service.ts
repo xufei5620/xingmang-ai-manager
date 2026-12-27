@@ -37,6 +37,7 @@ import {
 import {
   activeTasks,
   finishedStatuses,
+  isCoordinatorBusy,
   settleAfterRestart,
   stuckStatuses,
   type RoundPurpose,
@@ -706,7 +707,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       team.planProblem = kind === 'insufficient-balance' ? '余额不足，请充值后重新生成任务清单。'
         : kind === 'local-network-offline' ? '网络已断开，请检查网络后重新生成任务清单。' : '任务清单未能生成，请重新生成。'
     } else if (round.purpose === 'message') {
-      addEntry(team, { kind: 'notice', icon: 'kept', text: '主 AI 未能回复，请重新发送。' })
+      addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? '余额不足，主 AI 未能回复。请充值后重新发送。'
+        : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : '主 AI 未能回复，请重新发送。' })
       await commit(team)
       await pump(team)
       return
@@ -812,10 +814,6 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     void recorder.updateProgress(team.teamworkId, activeTasks(team).filter(({ status }) => status === 'completed').length).catch((error) => report('teamwork-progress-failed', error))
     retryWaitingWrites()
     await pump(team)
-  }
-
-  function isCoordinatorBusy(team: StoredTeamwork): boolean {
-    return team.rounds.some(({ taskId, purpose, state }) => taskId === null && purpose !== 'extra-review' && (state === 'prepared' || state === 'sending' || state === 'accepted'))
   }
 
   /** 前面几项都结束了的就开工；全部结束就写总结。 */
@@ -1434,6 +1432,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     retryWaitingWrites()
   }
 
+  /** 都做完以后客户又问了一句：只停这一句，做完的不动，客户另外要的检查也不停。 */
+  async function stopReply(team: StoredTeamwork): Promise<void> {
+    for (const round of team.rounds) if (round.purpose === 'message' && round.state === 'prepared') round.state = 'stopped'
+    for (const live of liveRoundsOf(team)) if (live.round.purpose === 'message') await stopLive(team, live)
+    addEntry(team, { kind: 'notice', icon: 'kept', text: '已停止回复。' })
+    await commit(team)
+  }
+
   async function stopTeam(team: StoredTeamwork, reason: StopReason = 'stopped-by-customer'): Promise<void> {
     const unsentReviews = team.rounds.filter(({ state, purpose }) => state === 'prepared' && purpose === 'extra-review')
     cancelPrepared(team)
@@ -1754,7 +1760,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         return
       }
       allowMore(team)
-      if (team.hold === 'local-network-offline') team.hold = null
+      // 挡着这一句的先放开：客户又发一次，就是要重新试。确实还不行，会再停下来说明原因。
+      // 都做完了的也放开，没有别的任务在等它。结果不明的不会记成断网或余额不足，不走这里。
+      if (team.status === 'completed' || isHeld(team, team.coordinatorProviderId)) team.hold = null
       await launch(team, {
         purpose: 'message',
         task: null,
@@ -1878,6 +1886,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }),
 
     stop: (input) => withTeam(input.teamworkId, async (team) => {
+      if (team.status === 'completed' && isCoordinatorBusy(team)) {
+        await stopReply(team)
+        return
+      }
       if (team.status !== 'running' && team.status !== 'planning' && team.status !== 'summarizing') return notNow()
       await stopTeam(team)
     }),
