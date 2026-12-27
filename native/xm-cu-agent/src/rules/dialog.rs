@@ -206,6 +206,23 @@ pub fn is_section_name(text: &str) -> bool {
     is_field_name(text) && !text.chars().any(char::is_numeric) && SECTION_ENDINGS.iter().any(|ending| name.ends_with(ending))
 }
 
+/// 名字里说到一张单子：“订单信息”“发票明细”。
+pub fn names_a_paper(text: &str) -> bool {
+    let name = compact(text);
+    let letters: Vec<char> = name.chars().collect();
+    let is_paper = |at: usize| match (at.checked_sub(1).map(|before| letters[before]), letters.get(at + 1), letters.get(at + 2)) {
+        // “单位”“单价”不是单子，“订单位置”“订单价格”是。
+        (Some(_), Some('位'), after) => after == Some(&'置'),
+        (Some(_), Some('价'), after) => after == Some(&'格'),
+        (Some(before), ..) => !"菜表简".contains(before),
+        // “单元格”“单选”“单独”也不是。
+        (None, next, _) => next.is_some_and(|next| "据子号证".contains(*next)),
+    };
+    letters.iter().enumerate().any(|(at, letter)| *letter == '单' && is_paper(at))
+        || ["合同", "发票", "票据", "凭证"].iter().any(|paper| name.contains(paper))
+        || normalize(text).split(|letter: char| !letter.is_ascii_alphabetic()).any(|word| ["order", "invoice", "bill", "receipt", "contract", "voucher"].contains(&word.trim_end_matches('s')))
+}
+
 /// “付款方式：月结”这样名字跟填着的写在一起的，拆成两样。名字怎么看都是一格的、后面填着的也没在说话，才拆：“付款金额：816.00”多半就是要付的那一笔。
 fn split_filled(line: &DialogLine) -> Vec<DialogLine> {
     let text: Vec<char> = normalize(&line.text).chars().collect();

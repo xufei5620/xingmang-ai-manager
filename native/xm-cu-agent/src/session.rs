@@ -891,7 +891,7 @@ impl<D: Desktop> Operator<D> {
     /// 一层层往外，外面是这个弹窗的才算在里面。不能看位置：弹窗后面、主窗口上的按钮也在那一块。
     ///
     /// 中间隔着有名字的框框的不算：弹窗里也会摆着一张张卡片，卡片上的“取消”取消的是那一张。跟它自己同名的那一层还是它，画出来的按钮就这样包着。
-    /// “基本资料”这样的分组框只是把一张表单分成几块，里面的还是弹窗上的。
+    /// “基本资料”这样的分组框只是把一张表单分成几块，里面的还是弹窗上的。“订单信息”说的是一张单子，里面的“取消”可能是把那一张取消，跟卡片一样不算。
     /// 主窗口自己是系统对话框的也不算：整个软件都在里面，不是在问一件事。
     fn is_in_dialog(&mut self, seen: &Observation, element: &Element<D::Node>) -> bool {
         let Some(root) = seen.popup.as_ref().and_then(|popup| self.desktop.root(&popup.window_id)) else { return false };
@@ -903,7 +903,7 @@ impl<D: Desktop> Operator<D> {
             }
             let Ok(Some(around)) = self.desktop.parent(&at) else { return false };
             let name = rules::compact(&around.name);
-            let section = around.holder == Holder::Section && rules::dialog::is_section_name(&around.name);
+            let section = around.holder == Holder::Section && rules::dialog::is_section_name(&around.name) && !rules::dialog::names_a_paper(&around.name);
             if !name.is_empty() && name != own && !section && !rules::is_button(around.role) && !self.desktop.same(&around.node, &root.node) {
                 return false;
             }

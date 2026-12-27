@@ -404,6 +404,15 @@ fn takes_a_button_in_a_group_box_for_one_of_the_dialog() {
         for name in ["基本资料", "付款方式", "付款信息", "收货信息(I)", "查找方向：", "其他", "Page range"] {
             assert_eq!(boxed(name, "section", button), "plain", "{button} in {name}");
         }
+        // Not every 单 is a paper, nor every "order" a word of its own.
+        for name in ["单位信息", "收货单位信息", "单价设置", "采购单价范围", "单元格格式", "菜单选项", "表单设置", "Border options"] {
+            assert_eq!(boxed(name, "section", button), "plain", "{button} in {name}");
+        }
+        // A paper may be called off by itself, just like a card.
+        for name in ["订单信息", "采购单明细", "单 据 资 料", "訂單資料", "订单价格", "订单位置信息", "订单选项", "发票信息(I)", "合同详情", "Order details", "Invoices: other"]
+        {
+            assert_eq!(boxed(name, "section", button), "unrecognized", "{button} in {name}");
+        }
         // A card says whose it is, and nobody tells what a pane is.
         for (name, holder) in [
             ("张三", "section"),
