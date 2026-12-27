@@ -70,6 +70,8 @@ export interface TopupInfo {
   readonly amountOptions: readonly number[]
   readonly discounts: Readonly<Record<string, number>>
   readonly creditMultiplier?: number
+  /** 从这个金额起，按倍数算不出准确的实付或到账（有赠送、打折的档位，或者没说清倍数和币种）。没有就不带。 */
+  readonly creditUnknownFrom?: number
 }
 
 export interface TopupQuoteInput {

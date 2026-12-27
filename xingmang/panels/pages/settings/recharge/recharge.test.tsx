@@ -74,6 +74,18 @@ describe('recharge page', () => {
     expect(html).not.toContain('充值记录')
   })
 
+  it('says what is paid in yuan and what arrives in dollars, and nothing when that is not certain', () => {
+    const dollars = { balance: 10, balanceCurrency: 'USD' } as const
+    expect(draw({ ...dollars, quote: { status: 'ready', payable: 50, credited: 50 } })).toContain('支付 ¥50，到账 $50')
+    expect(draw({ ...dollars, balance: null, quote: { status: 'ready', payable: 71.5, credited: 7.15 } })).toContain('支付 ¥71.50，到账 $7.15')
+    const unsure = draw({ ...dollars, quote: { status: 'ready', payable: 50, credited: null } })
+    expect(unsure).not.toContain('到账')
+    expect(unsure).toContain('立即支付 ¥50')
+    expect(unsure).not.toContain('$60')
+    for (const quote of [{ status: 'loading' }, { status: 'failed' }] as const) expect(draw({ ...dollars, quote })).not.toContain('到账')
+    expect(draw({ ...dollars, choice: null })).not.toContain('到账')
+  })
+
   it('does not invent numbers when the balance or the price is unknown', () => {
     expect(draw({ balance: null })).not.toContain('¥128.50')
     expect(draw({ quote: { status: 'loading' } })).not.toContain('¥228.50')

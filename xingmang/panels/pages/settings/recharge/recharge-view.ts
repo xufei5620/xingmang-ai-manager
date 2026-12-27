@@ -10,11 +10,11 @@ export interface TopupMethod {
   minimum: number
 }
 
-/** 站点按这个金额算出来的实付和到账。金额一改就要重新问，不沿用上一次的。 */
+/** 站点按这个金额算出来的实付和到账。到账算不准是 null。金额一改就要重新问，不沿用上一次的。 */
 export type TopupQuote =
   | { status: 'loading' }
   | { status: 'failed' }
-  | { status: 'ready'; payable: number; credited: number }
+  | { status: 'ready'; payable: number; credited: number | null }
 
 const mostCustomDigits = 5
 
@@ -39,6 +39,12 @@ export function resolveTopupAmount(choice: AmountChoice | null, customText: stri
 
 export function formatTidyMoney(value: number, currency: Currency): string {
   return formatMoney(value, currency, Number.isInteger(value) ? 0 : 2)
+}
+
+/** 付多少、到账多少。到账算不准就不写，不拿估的数给客户看。 */
+export function describeTopupResult(quote: TopupQuote, creditedCurrency: Currency): string | null {
+  if (quote.status !== 'ready' || quote.credited === null) return null
+  return `支付 ${formatTidyMoney(quote.payable, 'CNY')}，到账 ${formatTidyMoney(quote.credited, creditedCurrency)}`
 }
 
 export type TopupStep =

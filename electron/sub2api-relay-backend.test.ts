@@ -767,6 +767,22 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(f.calls.filter(({ url, init }) => url.pathname.endsWith('/payment/orders') && init.method === 'POST').map(({ body }) => body))
       .toEqual([{ plan_id: 5, payment_type: 'alipay', order_type: 'subscription', is_mobile: false }])
   })
+  it.each([
+    [{}, undefined],
+    [{ recharge_bonus_tiers: [] }, undefined],
+    [{ recharge_bonus_tiers: [{ min_amount: 100, bonus_percent: 10 }, { min_amount: 50, bonus_percent: 5 }, { min_amount: 10, bonus_percent: 0 }] }, 50],
+    [{ recharge_bonus_tiers: [{ bonus_percent: 5 }] }, 0],
+    [{ recharge_bonus_tiers: 'later' }, 0],
+    [{ balance_recharge_multiplier: undefined }, 0],
+    [{ methods: { stripe: { currency: 'USD' } } }, 0],
+    [{ methods: { alipay: { currency: 'CNY' } } }, undefined],
+  ])('says from which amount the credited balance cannot be worked out: %j', async (change, from) => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/checkout-info')
+      ? json({ balance_recharge_multiplier: 2, methods: { alipay: {} }, ...change }) : undefined
+    await f.client.login(loginInput)
+    expect((await f.client.getTopupInfo()).creditUnknownFrom).toBe(from)
+  })
   it('passes a scan-to-pay subscription checkout through as a QR code', async () => {
     const f = fixture()
     f.state.override = ({ url, init }) => url.pathname.endsWith('/payment/orders') && init.method === 'POST'

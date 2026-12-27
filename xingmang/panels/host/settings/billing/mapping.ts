@@ -49,7 +49,9 @@ export function resolveTopupCurrency(info: Pick<TopupInfo, 'creditMultiplier'>):
   return info.creditMultiplier === undefined ? accountCurrency : 'CNY'
 }
 
-export function resolveCreditedUsd(amount: number, creditMultiplier: number | undefined): number {
+/** 算不准的给 null，不拿估的数当承诺。 */
+export function resolveCreditedUsd(amount: number, { creditMultiplier, creditUnknownFrom }: Pick<TopupInfo, 'creditMultiplier' | 'creditUnknownFrom'>): number | null {
+  if (creditUnknownFrom !== undefined && amount >= creditUnknownFrom) return null
   return creditMultiplier === undefined ? amount : Math.round(amount * creditMultiplier * 100) / 100
 }
 

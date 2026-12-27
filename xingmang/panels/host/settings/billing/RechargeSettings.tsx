@@ -48,7 +48,6 @@ function useQuote(billing: HostSettingsProps['billing'], info: TopupInfo | null,
   const [answer, setAnswer] = useState<{ readonly amount: number; readonly quote: TopupQuote } | null>(null)
   const [attempt, setAttempt] = useState(0)
   const minimum = info?.minTopup ?? 0
-  const creditMultiplier = info?.creditMultiplier
   useEffect(() => {
     if (amount === null || amount < minimum || info === null) return undefined
     let current = true
@@ -59,7 +58,7 @@ function useQuote(billing: HostSettingsProps['billing'], info: TopupInfo | null,
         setAnswer({
           amount,
           quote: result.ok && result.data.amount === amount
-            ? { status: 'ready', payable: result.data.payableAmount, credited: resolveCreditedUsd(amount, creditMultiplier) }
+            ? { status: 'ready', payable: result.data.payableAmount, credited: resolveCreditedUsd(amount, info) }
             : { status: 'failed' },
         })
       })
@@ -68,7 +67,7 @@ function useQuote(billing: HostSettingsProps['billing'], info: TopupInfo | null,
       current = false
       clearTimeout(timer)
     }
-  }, [billing, info, amount, minimum, creditMultiplier, attempt])
+  }, [billing, info, amount, minimum, attempt])
   const retry = useCallback(() => setAttempt((current) => current + 1), [])
   // 金额刚改、上一次的报价还没清掉的那一下，也不拿旧的数给客户看。
   return { quote: answer?.amount === amount && answer ? answer.quote : { status: 'loading' }, retry }

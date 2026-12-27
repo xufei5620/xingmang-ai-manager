@@ -82,6 +82,7 @@ function topupInfo(info: NewApiTopupInfo) {
     paymentComplianceTermsVersion: info.paymentComplianceTermsVersion, minTopup: info.minTopup,
     amountOptions: [...info.amountOptions], discounts: { ...info.discounts },
     ...(info.creditMultiplier !== undefined ? { creditMultiplier: info.creditMultiplier } : {}),
+    ...(info.creditUnknownFrom !== undefined ? { creditUnknownFrom: info.creditUnknownFrom } : {}),
     paymentMethods: info.paymentMethods.map(({ type, name, provider, minTopup }) => ({
       type, displayName: name, provider, minTopup,
     })),
@@ -355,7 +356,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         kind: 'topup', methodType: method.type, methodName: method.name,
         payable: checkoutPayable(checkout),
         topupAmount: parsed.amount,
-        creditedUsd: info.creditMultiplier === undefined ? parsed.amount : Math.round(parsed.amount * info.creditMultiplier * 100) / 100,
+        creditedUsd: parsed.amount >= (info.creditUnknownFrom ?? Infinity) ? null : info.creditMultiplier === undefined ? parsed.amount : Math.round(parsed.amount * info.creditMultiplier * 100) / 100,
         planId: null, planTitle: null,
       }, open)
       return presentTracked(lease, tradeNo, open)

@@ -39,6 +39,8 @@ interface PayPanelProps {
   value: string
   resultLabel: string
   result: string
+  /** 按钮上面的一句说明，没有就不画。 */
+  note?: string | null
   disabled: boolean
   onPay(): void
   /** 按钮上的字。 */
@@ -46,12 +48,13 @@ interface PayPanelProps {
 }
 
 /** 右边那块：付之前是多少、付完是多少，下面一个按钮。 */
-export function PayPanel({ title, value, resultLabel, result, disabled, onPay, children }: PayPanelProps) {
+export function PayPanel({ title, value, resultLabel, result, note, disabled, onPay, children }: PayPanelProps) {
   return (
     <div className="purchase-pay" style={{ backgroundImage: `url("${wave}")` }}>
       <span>{title}</span>
       <strong>{value}</strong>
       <div><span>{resultLabel}</span><b>{result}</b></div>
+      {note && <p>{note}</p>}
       <button type="button" disabled={disabled} onClick={onPay}>{children}</button>
     </div>
   )
