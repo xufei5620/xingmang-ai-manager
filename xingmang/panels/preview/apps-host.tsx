@@ -18,6 +18,10 @@ declare global {
       setWaiting(bots: number): void
       failView(message: string): void
       switchAccount(): void
+      /** 在账号菜单里点另一个账号，断网没切成：主程序那边图片已经收掉了，还是同一个人，登录代次变了。 */
+      switchFails: boolean
+      /** 打开的网页里引用了网上的东西。 */
+      wantsInternet: boolean
     }
   }
 }
@@ -30,12 +34,13 @@ const calls: Window['appsHost']['calls'] = []
 let added: readonly AddedWork[] = [{ id: 'image-1', title: '新品海报', kind: 'image', inSidebar: false }]
 let recent: readonly RecentWork[] = [{ id: 'video-1', title: '开店短片', kind: 'video' }]
 let opened: string | null = null
+let revision = 1
 let waiting = 0
 const workListeners = new Set<(event: WorksDomainEvent) => void>()
 const messageListeners = new Set<(event: MessageCenterEvent) => void>()
 
-function emit(event: { type: 'changed' } | { type: 'view'; workId: string; state: 'open' } | { type: 'view'; workId: string; state: 'failed'; message: string }) {
-  for (const listener of workListeners) listener({ ...event, sessionRevision: 1 })
+function emit(event: { type: 'changed' } | { type: 'view'; workId: string; state: 'open'; wantsInternet?: true } | { type: 'view'; workId: string; state: 'failed'; message: string }) {
+  for (const listener of workListeners) listener({ ...event, sessionRevision: revision })
 }
 
 function setAdded(next: readonly AddedWork[]) {
@@ -71,12 +76,12 @@ const works = {
   async openWork({ workId, visible }: { workId: string; visible: boolean }) {
     calls.push(['open', { workId, visible }])
     opened = workId
-    setTimeout(() => emit({ type: 'view', workId, state: 'open' }), 0)
+    setTimeout(() => emit({ type: 'view', workId, state: 'open', ...(window.appsHost.wantsInternet ? { wantsInternet: true } : {}) }), 0)
     return ok({ opening: true })
   },
   async placeWork({ visible }: { visible: boolean }) {
     calls.push(['place', visible])
-    return ok({ placed: true })
+    return ok({ placed: opened !== null })
   },
   async closeWork() {
     calls.push(['close', opened])
@@ -119,10 +124,40 @@ const messages = {
 
 const companion = { getOverview: () => new Promise(() => undefined), subscribe: () => () => undefined }
 
-const fake = createFakeBridge()
+function sessionOf(userId: number) {
+  const session = createFakeSession({ userId, revision })
+  return { ...session, capabilities: { ...session.capabilities, supportsSavedAccountSwitch: true } }
+}
+
+const fake = createFakeBridge({
+  account: {
+    getSession: async () => ok(sessionOf(7)),
+    listSavedAccounts: async () => ok([
+      { savedAccountId: 's7', userId: 7, updatedAt: '2026-12-27T00:00:00.000Z', username: 'member-7', displayName: '客户甲', isCurrent: true, sessionExpired: false },
+      { savedAccountId: 's8', userId: 8, updatedAt: '2026-12-27T00:00:00.000Z', username: 'member-8', displayName: '客户乙', isCurrent: false, sessionExpired: false },
+    ]),
+    async switchSavedAccount() {
+      opened = null
+      revision += 1
+      const session = sessionOf(window.appsHost.switchFails ? 7 : 8)
+      fake.emit.account({ type: 'session-changed', sessionRevision: revision, session })
+      return window.appsHost.switchFails ? { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '网络连接失败，请检查网络', retryable: true } } : ok(session)
+    },
+  },
+})
+
+/** 跟正式的一样：每次登录换一份接口，只收得到这一次登录的事。 */
+function worksForSession(session: number | null) {
+  return {
+    ...works,
+    subscribe: (listener: (event: WorksDomainEvent) => void) => works.subscribe((event) => { if (event.sessionRevision === session) listener(event) }),
+  }
+}
 window.appsHost = {
   calls,
   chosen: '记账小工具',
+  switchFails: true,
+  wantsInternet: false,
   setWaiting(bots) {
     waiting = bots
     for (const listener of messageListeners) listener({ type: 'changed', sessionRevision: 1, snapshot: messagesNow() })
@@ -131,13 +166,14 @@ window.appsHost = {
   switchAccount() {
     added = []
     recent = []
-    fake.emit.account({ type: 'session-changed', sessionRevision: 2, session: createFakeSession({ userId: 8, revision: 2 }) })
+    revision += 1
+    fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: sessionOf(8) })
   },
 }
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok(['appCenter', 'works', 'messages', 'announcements', 'bots']), forSession: () => ({ appCenter, works, messages, bots: companion, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
+  domains: { list: async () => ok(['appCenter', 'works', 'messages', 'announcements', 'bots']), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)

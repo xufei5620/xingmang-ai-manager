@@ -56,7 +56,8 @@ export function watchWorkView(api: Pick<WorksApi, 'subscribe'>, workId: string, 
   let current = true
   const unsubscribe = api.subscribe((event) => {
     if (!current || event.type !== 'view' || event.workId !== workId) return
-    onState(event.state === 'open' ? { status: 'open' } : { status: 'failed', message: event.message })
+    if (event.state === 'failed') onState({ status: 'failed', message: event.message })
+    else onState(event.wantsInternet ? { status: 'open', wantsInternet: true } : { status: 'open' })
   })
   return () => {
     current = false
@@ -64,11 +65,17 @@ export function watchWorkView(api: Pick<WorksApi, 'subscribe'>, workId: string, 
   }
 }
 
+export interface WorkRun {
+  /** 问一声作品还开着没有，没有了就叫 onGone。问不到的当作还在，不能把开着的关掉重开。 */
+  check(onGone: () => void): Promise<void>
+  leave(): void
+}
+
 /**
  * 从打开到离开这一页：只在位置真的变了时才告诉主程序。
  * 接口每次现取：同一个人续期会换一份接口，为这个关掉重开，客户在作品里填的就没了。
  */
-export function runWork(readApi: () => ViewApi, workId: string, slot: WorkSlot, onState: (state: WorkViewState) => void): () => void {
+export function runWork(readApi: () => ViewApi, workId: string, slot: WorkSlot, onState: (state: WorkViewState) => void): WorkRun {
   let current = true
   const first = slot.measure()
   let sent = JSON.stringify(first)
@@ -83,20 +90,35 @@ export function runWork(readApi: () => ViewApi, workId: string, slot: WorkSlot, 
     sent = key
     void readApi().placeWork(next).catch(() => undefined)
   })
-  return () => {
-    current = false
-    unwatch()
-    void readApi().closeWork().catch(() => undefined)
+  return {
+    async check(onGone) {
+      const place = slot.measure()
+      sent = JSON.stringify(place)
+      const result = await readApi().placeWork(place).catch(() => undefined)
+      if (current && result?.ok && !result.data.placed) onGone()
+    },
+    leave() {
+      current = false
+      unwatch()
+      void readApi().closeWork().catch(() => undefined)
+    },
   }
 }
 
 const told = new Set<string>()
 
-/** 每个作品在软件开着的时候只说一次，天天记账的人不用每次打开都看。 */
-export function tellOnce(workId: string, tell: () => void): void {
-  if (told.has(workId)) return
-  told.add(workId)
+/** 每句话在软件开着的时候只说一次，天天记账的人不用每次打开都看。这次说了没有。 */
+export function tellOnce(key: string, tell: () => void): boolean {
+  if (told.has(key)) return false
+  told.add(key)
   tell()
+  return true
+}
+
+/** 网页作品打开时要说的话，一次只说得了一句：眼前缺了东西先说为什么，存在哪里下次打开再说。 */
+export function tellAboutPage(workId: string, wantsInternet: boolean, showToast: (message: ToastMessage) => void): void {
+  if (wantsInternet && tellOnce(`internet:${workId}`, () => showToast({ text: '网页里引用了网上的内容，在这里不会显示' }))) return
+  tellOnce(workId, () => showToast({ text: '填写的内容只保存在这台电脑上，移除作品时一起删除' }))
 }
 
 export interface HostWorkProps extends Pick<WorkPageProps, 'back' | 'title' | 'onContinue'> {
@@ -113,14 +135,25 @@ export function HostWork({ api, workId, kind, showToast, ...page }: HostWorkProp
   const [attempt, setAttempt] = useState(0)
 
   const latestApi = useRef(api)
+  const run = useRef<WorkRun>(undefined)
 
   useEffect(() => {
+    const renewed = latestApi.current !== api
     latestApi.current = api
-    return watchWorkView(api, workId, setState)
+    const unsubscribe = watchWorkView(api, workId, setState)
+    // 切换账号没切成、续上登录以后接口都会换一份，换的那一会儿主程序说的话这边收不到：作品已经收掉的，重新打开。
+    if (renewed && state.status !== 'failed') void run.current?.check(reopen)
+    return unsubscribe
   }, [api, workId])
-  useEffect(() => (
-    slot.current ? runWork(() => latestApi.current, workId, createWorkSlot(slot.current), setState) : undefined
-  ), [workId, attempt])
+  useEffect(() => {
+    if (!slot.current) return undefined
+    const mine = runWork(() => latestApi.current, workId, createWorkSlot(slot.current), setState)
+    run.current = mine
+    return () => {
+      run.current = undefined
+      mine.leave()
+    }
+  }, [workId, attempt])
 
   function reopen() {
     // 打不开时那块空地不在页面上，先放回来，下面那次打开才量得到。
@@ -129,9 +162,10 @@ export function HostWork({ api, workId, kind, showToast, ...page }: HostWorkProp
   }
 
   const interactive = kind === 'web' && state.status === 'open'
+  const wantsInternet = state.status === 'open' && state.wantsInternet === true
   useEffect(() => {
-    if (interactive) tellOnce(workId, () => showToast({ text: '填写的内容只保存在这台电脑上，移除作品时一起删除' }))
-  }, [interactive, showToast, workId])
+    if (interactive) tellAboutPage(workId, wantsInternet, showToast)
+  }, [interactive, wantsInternet, showToast, workId])
 
   return (
     <WorkPage {...page} {...workLooks[kind]} state={state} onReload={reopen}>
