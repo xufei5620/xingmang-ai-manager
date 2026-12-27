@@ -167,6 +167,9 @@ const placeNames = { downloads: '下载', desktop: '桌面' } as const
 export function TidyStart({ bot, notice, history, actions }: { bot: CompanionDetail; notice?: ReactNode; history?: ReactNode; actions: BotsActions }) {
   const [pending, run] = usePending()
   const listing = bot.state === 'running' || bot.state === 'queued'
+  const choiceHint = bot.state === 'idle' && bot.currentRun?.outcome === 'completed' && bot.currentRun.scheduledFor === null && bot.tidyPlaces.length > 0
+    ? bot.currentRun.summary
+    : null
   const ai = bot.aiOptions.find(({ family }) => family === bot.ai)?.displayName ?? '所选 AI'
   return (
     <ScrollArea>
@@ -174,7 +177,7 @@ export function TidyStart({ bot, notice, history, actions }: { bot: CompanionDet
         {notice && <div className="bots-tidy-extra">{notice}</div>}
         <div className="bots-scene rounded"><Bird avatar={bot.avatar} pose={listing ? 'fly' : 'rest'} scale={1.9} /></div>
         <h1>{listing ? '分析文件中' : '选择要整理的文件夹'}</h1>
-        <p>{listing ? '仅读取文件名称、大小和日期' : '执行前先确认整理方案，完成后可一键还原'}</p>
+        <p role="status">{listing ? '仅读取文件名称、大小和日期' : choiceHint ?? '执行前先确认整理方案，完成后可一键还原'}</p>
         {!listing && (
           <>
             <div className="bots-places">

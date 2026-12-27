@@ -37,6 +37,19 @@ describe('BotsPage', () => {
     expect(render('应用7_Bot_整理1选择文件夹')).toContain('文件名、大小和日期会发送给 DeepSeek')
   })
 
+  it('explains an empty choice beside the folder shortcuts only while waiting for a new choice', () => {
+    const message = '这个文件夹里没有可整理的文件，请选择其他文件夹'
+    const currentRun = { runId: 'empty', companionId: 'tidy', outcome: 'completed', scheduledFor: null, startedAt: '2026-12-24T09:00:00', summary: message } as const
+    const bot = { ...tidySetupBot, state: 'idle', currentRun, folder: { folderId: 'empty', displayName: '资料', allowed: true } } as const
+    const html = renderBot(bot)
+    expect(html).toContain(message)
+    for (const label of ['下载', '桌面', '选择其他文件夹']) expect(html).toContain(`<b>${label}</b>`)
+    expect(renderBot(tidySetupBot)).not.toContain(message)
+    expect(renderBot({ ...bot, state: 'running' })).not.toContain(message)
+    expect(renderBot({ ...bot, currentRun: { ...currentRun, scheduledFor: currentRun.startedAt, summary: '没有需要整理的文件' } })).not.toContain(message)
+    expect(render('应用7_Bot_整理2确认清单')).not.toContain(message)
+  })
+
   it('offers to confirm only while a plan is waiting', () => {
     expect(render('应用7_Bot_整理2确认清单')).toContain('确认整理')
     expect(render('应用7_Bot_整理3移动中')).not.toContain('确认整理')
