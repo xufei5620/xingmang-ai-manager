@@ -13,6 +13,8 @@ describe('first run installers', () => {
           target.send('runtime:node-install-progress', { phase: 'downloading', percent: 41.6 })
           target.send('runtime:node-install-progress', { phase: 'installing', percent: 90 })
           target.send('runtime:node-install-progress', { phase: 'complete', percent: 100 })
+          target.send('harness:install-progress', { phase: 'downloading', percent: 63 })
+          target.send('harness:install-progress', { phase: 'verifying', percent: null })
           return { installedVersion: '1', nodeVersion: 'v24.22.3', ready: true }
         },
       },
@@ -20,7 +22,12 @@ describe('first run installers', () => {
     expect(await installer.needsElevation()).toBe(true)
     await installer.install({ signal: new AbortController().signal, onProgress: (value) => progress.push(value) })
     expect(progress).toEqual([
-      { phase: 'checking' }, { phase: 'installing-runtime', percent: 42 }, { phase: 'installing-runtime', percent: null }, { phase: 'installing-tool' },
+      { phase: 'checking', step: 'runtime' },
+      { phase: 'installing-runtime', step: 'runtime', percent: 42 },
+      { phase: 'installing-runtime', step: 'runtime', percent: null },
+      { phase: 'installing-tool', step: 'download', percent: null },
+      { phase: 'installing-tool', step: 'download', percent: 63 },
+      { phase: 'installing-tool', step: 'install', percent: null },
     ])
   })
 
@@ -62,7 +69,12 @@ describe('first run installers', () => {
       },
     })
     await installer.install({ signal: controller.signal, onProgress: (value) => progress.push(value) })
-    expect(progress).toEqual([{ phase: 'checking' }, { phase: 'queued' }, { phase: 'installing-tool', percent: 12 }, { phase: 'verifying' }])
+    expect(progress).toEqual([
+      { phase: 'checking', step: 'runtime' },
+      { phase: 'queued', step: 'runtime', percent: null },
+      { phase: 'installing-tool', step: 'download', percent: 12 },
+      { phase: 'installing-tool', step: 'install', percent: null },
+    ])
     expect(cancel).toHaveBeenCalledWith('codex')
   })
 })

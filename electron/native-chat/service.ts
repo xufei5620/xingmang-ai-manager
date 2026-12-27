@@ -53,6 +53,9 @@ export interface NativeChatHostedAccess {
   latestAnswer(conversationId: string): Promise<ChatResult<{ text: string; turnId: string } | 'none' | 'unreadable'>>
 }
 
+/** The home page has no button for reading the list again, so a list that was read offline must not wait much longer than this. */
+export const providerFillGapMs = 2 * 60_000
+
 export interface NativeChatService extends ChatDomainService {
   readonly hosted: NativeChatHostedAccess
   getActiveTurnCount(): number
@@ -73,6 +76,11 @@ export interface NativeChatService extends ChatDomainService {
   toolsChanged(): Promise<void>
   /** Call when the site can be reached again. Reads the list once more; tools that did answer are not started again. */
   refreshProviders(): Promise<void>
+  /**
+   * Call whenever the site has just answered something else. Does nothing unless the list
+   * lacks the models of the account, and then only once in `providerFillGapMs`.
+   */
+  fillProviders(): Promise<void>
   /**
    * Take no new message while something else is still being stopped, or it would
    * be stopped, and paid for, right after. Running answers go on. Call the result
@@ -274,6 +282,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     return Promise.all([draining, drafts?.flush()]).then(() => undefined)
   }
 
+  let filledAt: number | null = null
   let listings = 0
   /** Only the newest read speaks: an older one may have set out before the site could be reached. */
   async function announceProviders(): Promise<void> {
@@ -334,6 +343,18 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       await announceProviders()
     },
     async refreshProviders() {
+      catalog.forgetUnanswered()
+      await announceProviders()
+    },
+    async fillProviders() {
+      const lease = scope.getLease()
+      if (!lease || !catalog.lacksAccountModels()) return
+      const elapsed = filledAt === null ? providerFillGapMs : Date.now() - filledAt
+      // A clock that was set back counts as time gone by, or the list would stay as it is until then.
+      if (elapsed >= 0 && elapsed < providerFillGapMs) return
+      filledAt = Date.now()
+      // Asking a tool means starting it, so ask the account first whether that is of any use yet.
+      if (!await catalog.accountAnswers(lease) || !scope.isCurrent(lease)) return
       catalog.forgetUnanswered()
       await announceProviders()
     },

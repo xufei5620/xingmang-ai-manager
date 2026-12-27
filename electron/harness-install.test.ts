@@ -12,6 +12,8 @@ import * as trustedTemp from './trusted-temp'
 import * as elevation from './windows-elevation'
 import {
   assertOfficialHarnessLock,
+  countHarnessDownloads,
+  createHarnessDownloadMeter,
   ensureHarnessInstallation,
   inspectHarnessInstallation,
   resolveHarnessNpmCli,
@@ -171,6 +173,65 @@ describe('official DeepSeek Harness installation', () => {
     ])
     expect(downloads.every((argv) => argv.includes('--replace-registry-host=always'))).toBe(true)
     expect(locks[0]).toBe(locks[1])
+  })
+
+  it('reports how many of the listed packages npm really finished downloading', async () => {
+    const { options, execute, packages } = await fixture()
+    const original = execute.getMockImplementation()!
+    const tarballs = Object.values(packages).flatMap((pkg) => (pkg as { resolved?: string }).resolved ?? [])
+    execute.mockImplementation(async (spec, run) => {
+      if (spec.argv[1] === 'ci') {
+        for (const url of [tarballs[0], tarballs[0], tarballs[1]]) run!.onOutput!({ stream: 'stderr', text: `npm http fetch GET 200 ${url} 12ms (cache miss)\n` })
+      }
+      return original(spec, run)
+    })
+    const progress: unknown[] = []
+    await ensureHarnessInstallation({ ...options, onProgress: (value) => progress.push(value) })
+    expect(progress).toEqual([
+      { phase: 'downloading', percent: null }, { phase: 'downloading', percent: 25 }, { phase: 'downloading', percent: 50 }, { phase: 'verifying', percent: null },
+    ])
+  })
+
+  it('keeps the reason of a failed download readable instead of burying it under the download log', async () => {
+    const { options, execute } = await fixture()
+    const original = execute.getMockImplementation()!
+    execute.mockImplementation(async (spec, run) => {
+      if (spec.argv[1] !== 'ci') return original(spec, run)
+      throw new commands.CommandRunnerError('failed', {
+        code: 'EXIT_NON_ZERO', executable: 'node', argv: [], exitCode: 1, signal: null, stdout: '', outputBytes: 0, maxOutputBytes: 0, durationMs: 0,
+        stderr: `${'npm http fetch GET 200 https://registry.npmjs.org/a/-/a-1.0.0.tgz 1ms (cache miss)\n'.repeat(200)}npm error code ENOSPC\n`,
+      })
+    })
+    await expect(ensureHarnessInstallation(options)).rejects.toMatchObject({ code: 'EXIT_NON_ZERO', stderr: 'npm error code ENOSPC\n' })
+  })
+
+  it('counts each package once, across split lines and a second source, and never goes back', () => {
+    const shown: number[] = []
+    const startAttempt = createHarnessDownloadMeter(4, (percent) => shown.push(percent))
+    const line = (id: number) => `npm http fetch GET 200 https://cdn.example/p${id}/p${id}-1.0.0.tgz 5ms (cache miss)\n`
+    const first = startAttempt()
+    first(line(1).slice(0, 30))
+    first(line(1).slice(30) + line(1) + 'npm http fetch GET 503 https://cdn.example/p2/p2-1.0.0.tgz 5ms\nnpm http fetch GET 200 https://cdn.example/p2 5ms\n')
+    first(line(2))
+    const second = startAttempt()
+    second(line(1))
+    second(line(2) + line(3) + line(4) + line(5))
+    expect(shown).toEqual([25, 50, 100])
+    createHarnessDownloadMeter(0, () => { throw new Error('nothing to count') })()(line(1))
+  })
+
+  it('leaves out packages npm skips on this system', () => {
+    const lock = JSON.stringify({ packages: {
+      '': {},
+      a: { resolved: 'https://registry.npmjs.org/a.tgz' },
+      'nested/a': { resolved: 'https://registry.npmjs.org/a.tgz' },
+      windows: { resolved: 'https://registry.npmjs.org/w.tgz', os: ['win32'], cpu: ['x64', 'arm64'] },
+      mac: { resolved: 'https://registry.npmjs.org/m.tgz', os: ['darwin'] },
+      'not-windows': { resolved: 'https://registry.npmjs.org/n.tgz', os: ['!win32'] },
+    } })
+    expect(countHarnessDownloads(lock, 'win32', 'x64')).toBe(2)
+    expect(countHarnessDownloads(lock, 'win32', 'ia32')).toBe(1)
+    expect(countHarnessDownloads(lock, 'darwin', 'arm64')).toBe(3)
   })
 
   it('uses the official registry first outside mainland China and stops on integrity failure', async () => {

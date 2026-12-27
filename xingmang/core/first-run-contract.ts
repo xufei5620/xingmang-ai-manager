@@ -1,3 +1,4 @@
+import type { AgentInstallStep } from './agents-contract'
 import type { ChatBillingSourceKind, ChatInteractionMode, ChatPermissionMode } from './chat-contract'
 import type { UiAccountLease, UiActionHint, UiResult, UiUnsubscribe } from './common'
 
@@ -90,7 +91,11 @@ export interface FirstRunInstallState {
   readonly retryable: boolean
   readonly actionHint: UiActionHint
   readonly customerMessage: string
-  /** 0 到 100 的整数，只在真的知道总大小时给；没有就不写数字，也不估剩余时间。 */
+  /** 正在装的时候走到哪一步，跟「AI 智能体」那一页是同一份。 */
+  readonly step?: AgentInstallStep
+  /** 上次退出软件时还没装完，这次还没再装过。不自动接着装，等客户点「继续安装」。 */
+  readonly interrupted?: true
+  /** 0 到 100 的整数，这一步真的做了多少；报不出来就不写数字，也不估剩余时间。 */
   readonly progressPercent?: number | null
   /** 只在空间不足时给。 */
   readonly diskSpace?: FirstRunDiskSpace
@@ -238,6 +243,8 @@ export interface FirstRunSnapshot {
   readonly homeInputReady: true
   readonly defaultTool: FirstRunDefaultToolResolution
   readonly installState: FirstRunInstallState
+  /** 默认那一家以外，正在装的和上次没装完的。都没有就是空的。 */
+  readonly otherInstalls?: readonly FirstRunInstallState[]
   readonly pendingSend: FirstRunPendingSendSnapshot
   readonly upgradeNotice: FirstRunUpgradeNoticeSnapshot
   readonly artifacts: readonly FirstRunArtifactRef[]
@@ -248,6 +255,11 @@ export type FirstRunDomainEvent =
       readonly type: 'install-state-changed'
       readonly sessionRevision: number
       readonly installState: FirstRunInstallState
+    }
+  | {
+      readonly type: 'other-installs-changed'
+      readonly sessionRevision: number
+      readonly otherInstalls: readonly FirstRunInstallState[]
     }
   | {
       readonly type: 'pending-send-changed'

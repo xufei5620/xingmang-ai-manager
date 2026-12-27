@@ -7,7 +7,7 @@ import { classifyNetworkFailure } from '../network-failure'
 import type { AgentToolFailure, AgentToolProgress } from '../ui-bridge/core/agents-contract'
 import type { AgentToolTarget } from './tool-facts'
 
-type ProgressChange = Partial<Pick<AgentToolProgress, 'kind' | 'step' | 'percent' | 'cancellable'>>
+export type ProgressChange = Partial<Pick<AgentToolProgress, 'kind' | 'step' | 'percent' | 'cancellable'>>
 
 function percentOf(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? Math.round(Math.min(100, Math.max(0, value))) : null
@@ -52,6 +52,7 @@ export function progressChange(target: AgentToolTarget, channel: string, payload
       default: return null
     }
   }
+  if (channel === 'harness:install-progress') return target.kind === 'deepseek' ? phaseChange(payload.phase, payload.percent) : null
   if (channel === 'desktop:codex-install-progress') return target.kind === 'codex-desktop' ? phaseChange(payload.phase, payload.percent) : null
   if (channel === 'external-clients:install-progress') {
     return target.kind === 'external' && payload.tool === target.tool ? phaseChange(payload.phase, payload.percent) : null

@@ -43,7 +43,8 @@ export type AgentToolStatus =
   | { readonly kind: 'checking' }
   /** 没检测出来，不等于没装。 */
   | { readonly kind: 'unknown' }
-  | { readonly kind: 'not-installed' }
+  /** interrupted：上次退出软件时还没装完，这次还没再装过。 */
+  | { readonly kind: 'not-installed'; readonly interrupted?: true }
   | AgentToolProgress
   | AgentToolFailure
   | {

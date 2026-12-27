@@ -143,6 +143,20 @@ describe('npm for a fresh Harness install', () => {
     expect(ensureHarnessInstallation).toHaveBeenCalledWith(expect.objectContaining({ networkRegion: 'mainland-china' }))
   })
 
+  it('passes the download progress on to whoever asked for the install', async () => {
+    const { service, gate } = fixture()
+    vi.mocked(ensureHarnessInstallation).mockImplementation(async ({ onProgress }) => {
+      onProgress?.({ phase: 'downloading', percent: 37 })
+      return installed
+    })
+    const send = vi.fn()
+    await service.install(gate.queue(), { isDestroyed: () => false, send })
+    expect(send).toHaveBeenCalledWith('harness:install-progress', { phase: 'downloading', percent: 37 })
+    send.mockClear()
+    await service.install(gate.queue(), { isDestroyed: () => true, send })
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it('does not start the package download after an account change during region detection', async () => {
     const { service, gate, changeAccount, inspectNetworkRegion } = fixture()
     inspectNetworkRegion.mockImplementation(async () => {

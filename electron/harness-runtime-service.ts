@@ -135,6 +135,9 @@ export function createHarnessRuntimeService(context: RuntimeContext, deps: Depen
         return ensureHarnessInstallation({
           ...location(), nodeExecutable, npmExecutable, networkRegion, signal: work.signal,
           registryMetadataFetch: context.registryMetadataFetch, executeCommand: context.executeCommand,
+          onProgress: (progress) => {
+            if (!target.isDestroyed()) target.send('harness:install-progress', progress)
+          },
         })
       })
       assertCurrent(work)

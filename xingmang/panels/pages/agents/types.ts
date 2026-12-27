@@ -42,7 +42,8 @@ export type AgentStatus =
   | { kind: 'checking' }
   /** 没检测出来，不等于没装，所以不给安装按钮。 */
   | { kind: 'unknown' }
-  | { kind: 'not-installed' }
+  /** interrupted：上次退出软件时还没装完。 */
+  | { kind: 'not-installed'; interrupted?: boolean }
   | AgentProgress
   | AgentFailure
   | AgentInstalled
@@ -84,6 +85,8 @@ export interface AgentTool {
   canOpenLocation?: boolean
   /** 例如“最近备份：今天 18:05”。没有备份就不给，不显示这一行。 */
   backupLabel?: string
+  /** 「开始使用」是回首页对话的那几个命令行工具，详情里另给「在终端中打开」。 */
+  canOpenInTerminal?: boolean
   canReinstall?: boolean
   canUninstall?: boolean
 }
@@ -113,6 +116,7 @@ export interface AgentsPageProps {
   onReinstall(id: string): void
   onUninstall(id: string): void
   onLaunch(id: string): void
+  onOpenInTerminal(id: string): void
   onRestart(id: string): void
   onRecheck(id: string): void
   onSourceChange(id: string, source: Exclude<AgentSourceId, 'own-key'>): void

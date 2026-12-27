@@ -48,10 +48,10 @@ describe('installing DeepSeek', () => {
     expect(changed).toHaveBeenCalledTimes(1)
   })
 
-  it('says nothing when it did not finish', async () => {
+  it('tells them after a failure too, because the runtime may be in place by then', async () => {
     const { service, changed, work, target } = createFixture()
     vi.mocked(inspectHarnessInstallation).mockRejectedValue(new Error('disk is gone'))
     await expect(service.harnessRuntime.install(work, target)).rejects.toThrow('disk is gone')
-    expect(changed).not.toHaveBeenCalled()
+    expect(changed).toHaveBeenCalledTimes(1)
   })
 })
