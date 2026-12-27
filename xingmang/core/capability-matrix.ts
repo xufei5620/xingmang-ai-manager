@@ -964,7 +964,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     ],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '作品在单独隔离的窗口里打开，不联网，碰不到账号和别的文件。',
+    note: '作品在单独隔离的窗口里打开，碰不到账号和别的文件。',
   },
   skills: {
     methods: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer', 'subscribe'],
