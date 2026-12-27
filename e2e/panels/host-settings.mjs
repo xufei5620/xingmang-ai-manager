@@ -27,7 +27,8 @@ function installFakeBridge() {
   let pendingNewPasswordSetup = setup.pendingNewPasswordSetup ?? false
   let offline = setup.offline ?? false
   const restoring = () => ({ authenticated: false, sessionRevision: 0, account: null, restoring: { siteId: 'xm', accountUserId: 7, retrying: true, customerMessage: '暂时连不上账号服务' }, pendingTwoFactor: null, expiredNotice: null, capabilities })
-  const session = () => offline ? restoring() : ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
+  let signedOut = setup.signedOut ?? false
+  const session = () => signedOut ? { ...restoring(), restoring: null } : offline ? restoring() : ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
   let snapshot = {
@@ -70,13 +71,19 @@ function installFakeBridge() {
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
       getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: true }),
-      listSavedAccounts: async () => ok([
+      listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok([
         { savedAccountId: 's7', username: 'demo', displayName: '示例', isCurrent: true, sessionExpired: false },
         { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
         { savedAccountId: 's9', username: 'old', displayName: null, isCurrent: false, sessionExpired: true },
       ]),
       switchSavedAccount: record('switchAccount', async () => setup.keychainRefused ? keychainRefused : ok({ switched: true })),
-      login: record('login', async () => setup.keychainRefused ? keychainRefused : ok({ status: 'needs-two-factor' })),
+      login: record('login', async () => {
+        if (setup.keychainRefused) return keychainRefused
+        if (!signedOut) return ok({ status: 'needs-two-factor' })
+        signedOut = false
+        emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
+        return ok({ status: 'authenticated', session: session() })
+      }),
       listLoginDevices: async () => ok(devices),
       revokeLoginDevice: record('revoke', async ({ deviceSessionId }) => { devices = devices.filter((device) => device.deviceSessionId !== deviceSessionId); return ok({ revokedDeviceSessionId: deviceSessionId, current: false, sessionRevision: 1 }) }),
       logout: record('logout', async () => {
@@ -188,7 +195,7 @@ export default function register({ check, open }) {
     await open('首页5_消息')
     await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
     await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
-    await page.locator('.composer').waitFor()
+    await page.locator(setup.signedOut ? '.login-form' : '.composer').waitFor()
   }
   async function openSettings(page, setup = {}, section) {
     await openHost(page, setup)
@@ -630,6 +637,14 @@ export default function register({ check, open }) {
     await settings(page).getByRole('heading', { name: '网络设置' }).waitFor()
     await settings(page).getByRole('button', { name: '关闭' }).click()
     assert.equal(await page.getByText('暂时无法连接').count(), 0)
+  })
+
+  check('a refused keychain is explained as soon as the sign-in page opens', async (page) => {
+    await openHost(page, { signedOut: true, keychainRefused: true })
+    await page.getByText('Mac 钥匙串未授权').waitFor()
+    assert.deepEqual(await called(page, 'login'), [])
+    await page.getByRole('button', { name: '重新打开星芒' }).click()
+    assert.equal((await called(page, 'restartApp')).length, 1)
   })
 
   check('switching accounts asks first while a conversation is being answered', async (page) => {
