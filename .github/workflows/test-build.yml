@@ -3,6 +3,8 @@
 # v1-orca 每合进一批就跑；也可以手动点（选分支），手动点的再多跑「从 0.2.27、0.2.19 升上来 → 退回去
 # → 再升上来」。打包和安装放在同一台机器上做，包不离开那台机器，用完跟机器一起没了：不上传、不发布、
 # 不进更新目录、不用正式证书。留下来的只有截图和日志。要在真电脑上装，从写明的提交自己打一份。
+# 只有一处例外：Alex 自己要在 Mac 上试、手边又没有能打包的 Mac 时，手动点并填上收件人的公钥，Mac 包就锁进
+# 加了密的磁盘映像再放上来，三天后自动删。没有密码打不开，密码怎么交见 scripts/lock-test-package.cjs。
 #   - Windows 不签名，跟客户拿到的一样是无签名模式。
 #   - Mac 用 runner 现场生成的一次性身份签名，绝不能发给客户。
 # 版本号是 0.9.<第几次运行>：比客户手上的 0.2.x 高、比正式的 1.0 低，装过测试包也升得上 1.0。
@@ -14,6 +16,12 @@ name: test-build
 
 on:
   workflow_dispatch:
+    inputs:
+      handover_key:
+        description: '只在 Alex 要自己装 Mac 测试包时填：收件人的公钥（整份转成一行 base64）。留空就不放任何安装包'
+        type: string
+        default: ''
+        required: false
   push:
     branches: [v1-orca]
 
@@ -263,3 +271,19 @@ jobs:
           path: output/installed-app
           retention-days: 7
           if-no-files-found: ignore
+      # 前面每一遍都过了才锁、才放。没填公钥就整段跳过。
+      - name: Lock the Mac packages for the one person who asked for them
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.handover_key != '' }}
+        timeout-minutes: 15
+        env:
+          HANDOVER_KEY: ${{ inputs.handover_key }}
+        run: node scripts/lock-test-package.cjs "release-free-ci-$VERSION" output/locked
+      - name: Hand over the locked Mac packages
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.handover_key != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: locked-mac-test-packages
+          path: output/locked/*-locked.dmg
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
