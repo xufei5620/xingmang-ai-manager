@@ -51,7 +51,7 @@ function LedgerPreview() {
 }
 
 export const appCenterWorks: ReadonlyArray<AppCenterWork> = [
-  { id: 'ledger', title: '记账小工具', inSidebar: false, previewContent: <LedgerPreview /> },
+  { id: 'ledger', title: '记账小工具', kind: 'web', icon: 'wallet', background: '#f3ebdd', inSidebar: false, previewContent: <LedgerPreview /> },
 ]
 
 export const appCenterRecentWorks: ReadonlyArray<AppCenterWorkOption> = [
