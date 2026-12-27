@@ -14,6 +14,11 @@ export interface AutomationMainService extends AutomationDomainService {
   wake(): void
   /** 电脑刚醒来时叫。错过的等半分钟再补，那时网多半连上了。 */
   resumed(): void
+  /**
+   * 准备退出，还不一定退得成：在跑的停下、记好，定时器也停，听消息的先留着。
+   * 没退成时叫 `switchAccount` 就接着干活；真的退出再叫 `dispose`。可以连着叫。
+   */
+  suspend(): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -158,6 +163,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     countRunning: () => (session ? countBusy(session.getState()) : 0),
     wake: () => session?.wake(),
     resumed: () => session?.resumed(),
+    suspend: () => replaceSession(null, 'app-restarted'),
     dispose() {
       disposed = true
       listeners.clear()

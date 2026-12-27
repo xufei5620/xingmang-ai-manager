@@ -27,6 +27,7 @@ export function createFakeClock(start: string) {
   let timers: { at: number; callback: () => void }[] = []
   return {
     now: () => new Date(time),
+    timerCount: () => timers.length,
     /** 读写硬盘要真的花时间，拨钟的时候等它做完，不然一天过完了第一笔还没写上。 */
     async track<TResult>(work: Promise<TResult>): Promise<TResult> {
       working.add(work)
@@ -88,6 +89,8 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
   let revision = 0
   const kit = {
     home: customerHome, downloads, clock, storage, requests, logs, opened, printed,
+    /** 还有几份在听账号变化。 */
+    watcherCount: () => accountListeners.size,
     userData: path.join(home, 'data'),
     elevated: false,
     chosen: null as string | null,
