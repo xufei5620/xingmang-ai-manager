@@ -96,6 +96,11 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
     /** 接下来几次从盘上读都读不出来。 */
     failingLoads: 0,
     chosen: null as string | null,
+    /** 系统说不出在哪里时是 null，例如搬去的那个盘没接上。 */
+    desktop: path.join(customerHome, 'Desktop') as string | null,
+    documents: path.join(customerHome, 'Documents') as string | null,
+    /** 弹选文件夹的窗口时，跟客户说的为什么要选。 */
+    reasons: [] as string[],
     /** 每一次请求怎么回。默认先交出，再回一份什么都不整理的方案。 */
     answer: (async () => '{"folders":[]}') as (request: UnattendedModelRequest) => Promise<string>,
     signIn(userId: string) {
@@ -135,13 +140,16 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
           return () => { accountListeners.delete(listener) }
         },
         folders: { platform: 'linux', home: customerHome, ownFolders: [kit.userData], ...(process.platform === 'win32' ? { platform: 'win32' } : {}) },
-        places: { downloads, desktop: path.join(customerHome, 'Desktop') },
+        findPlace: (place) => place === 'downloads' ? downloads : kit.desktop,
         isElevated: () => kit.elevated,
-        chooseFolder: async () => kit.chosen,
+        chooseFolder: async (reason) => {
+          if (reason !== undefined) kit.reasons.push(reason)
+          return kit.chosen
+        },
         openPath: async (target) => { opened.push(target) },
         openExternal: async (url) => { opened.push(url) },
         printHtml: async (html) => { printed.push(html) },
-        documents: path.join(customerHome, 'Documents'),
+        findDocuments: () => kit.documents,
         web: { collect: async () => [], readPage: async () => { throw new Error('没有网') } },
         startsWithComputer: () => true,
         now: clock.now,

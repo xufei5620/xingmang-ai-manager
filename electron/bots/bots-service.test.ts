@@ -61,6 +61,51 @@ async function planned(): Promise<CompanionDetail> {
   return until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
 }
 
+describe('when the desktop cannot be found', () => {
+  const desktop = (companionId: string) => service.chooseTidyFolder({ companionId, place: 'desktop', clientRequestId: requestId() })
+  const missing = { ok: false, error: { code: 'FOLDER_UNAVAILABLE', customerMessage: '没有找到“桌面”文件夹，请检查所在的硬盘是否接好，或选择其他文件夹' } }
+
+  it('says so when it is chosen, offers another folder, and uses it again once the disk is back', async () => {
+    const place = kit.desktop!
+    kit.desktop = null
+    const added = unwrap(await service.addPreset({ kind: 'tidy' }))
+    expect(added.tidyPlaces).toEqual([{ place: 'downloads', fileCount: 0 }, { place: 'desktop', fileCount: null }])
+    const { companionId } = added
+    expect(await desktop(companionId)).toMatchObject(missing)
+    // 系统说得出位置，但那个盘不在，也是一样。
+    kit.desktop = path.join(kit.home, 'gone', 'Desktop')
+    expect(await desktop(companionId)).toMatchObject(missing)
+    expect(kit.requests).toHaveLength(0)
+    kit.desktop = place
+    expect(unwrap(await service.getCompanion({ companionId })).tidyPlaces[1]).toEqual({ place: 'desktop', fileCount: 0 })
+    unwrap(await desktop(companionId))
+  })
+
+  it('lets another folder be chosen instead', async () => {
+    kit.desktop = null
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    kit.chosen = path.join(kit.home, '资料')
+    fs.mkdirSync(kit.chosen)
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'other', clientRequestId: requestId() }))
+    expect(unwrap(await service.getCompanion({ companionId })).folder?.displayName).toBe('资料')
+  })
+
+  it('goes back to choosing a folder when the one in use is gone, and works with another', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await desktop(companionId))
+    const detail = () => service.getCompanion({ companionId })
+    await until(detail, ({ state }) => state !== 'running' && state !== 'queued')
+    await fs.promises.rm(kit.desktop!, { recursive: true })
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    // 没有整理方案时，页面上就是选文件夹的那几张卡片。
+    expect(await until(detail, ({ stopReason }) => stopReason === 'folder-unavailable')).toMatchObject({ state: 'stopped', result: null })
+    kit.chosen = path.join(kit.home, '资料')
+    fs.mkdirSync(kit.chosen)
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'other', clientRequestId: requestId() }))
+    expect(await until(detail, ({ state }) => state !== 'running' && state !== 'queued')).toMatchObject({ stopReason: null, folder: { displayName: '资料' } })
+  })
+})
+
 describe('requests to the model', () => {
   it('sends nothing for a whole day when nothing is scheduled or clicked', async () => {
     kit.write('a.pdf')
