@@ -150,6 +150,8 @@ describe('board editing', () => {
     expect(textHeight('一行', 200)).toBe(43)
     expect(textHeight('字'.repeat(60), 200)).toBeGreaterThan(43 * 2)
     expect(textHeight('a\nb\nc', 200)).toBe(89)
+    // 16 whole letters fit in a row of 236, so 50 of them need a fourth one.
+    expect(textHeight('字'.repeat(50), 260)).toBe(4 * 23 + 20)
   })
 })
 

@@ -492,6 +492,7 @@ export default function register({ check, open }) {
     await assistant.getByRole('button', { name: '添加到画布，水中场景' }).dblclick()
     assert.equal(await nodeCount(page), before + 1)
     assert.equal(await page.locator('[data-node].selected .canvas-node-text').innerText(), '透明水面，水花飞溅，蓝绿色调')
+    assert.equal(await page.evaluate(() => String(window.getSelection())), '', 'the second click selects no words')
     // 另一条马上接着点也要收，两格不叠在一起。
     await assistant.getByRole('button', { name: '添加到画布，奶油蛋糕' }).click()
     assert.equal(await nodeCount(page), before + 2)

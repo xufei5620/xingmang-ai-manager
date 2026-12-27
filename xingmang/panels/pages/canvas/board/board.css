@@ -91,7 +91,7 @@ textarea.canvas-node-text { resize: none; user-select: text; cursor: text; }
 .canvas-assistant-list .xm-scroll-view > div { padding: 6px 8px 14px; }
 .canvas-assistant-list .canvas-nothing-found { padding: 48px 20px; }
 .canvas-assistant-prompt { position: relative; }
-.canvas-assistant-prompt > button:first-child { display: block; width: 100%; padding: 10px 44px 10px 10px; border-radius: 12px; text-align: left; }
+.canvas-assistant-prompt > button:first-child { user-select: none; display: block; width: 100%; padding: 10px 44px 10px 10px; border-radius: 12px; text-align: left; }
 .canvas-assistant-prompt > button:first-child:hover { background: var(--fill); }
 .canvas-assistant-prompt b { display: block; font-size: 15px; line-height: 22px; overflow-wrap: anywhere; }
 .canvas-assistant-prompt small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 2px; font-size: 13px; line-height: 19px; color: var(--ink-2); overflow-wrap: anywhere; }
