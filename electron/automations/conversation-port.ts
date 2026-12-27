@@ -12,7 +12,9 @@ export interface AutomationConversationPort {
   listAiOptions(lease: UiAccountLease): Promise<readonly AutomationAiOption[]>
   /** 新开对话，不发消息，不产生费用。 */
   open(input: AutomationOpenInput): Promise<AutomationOpenResult>
-  /** 同一个 clientRequestId 只会送到 AI 一次。 */
+  /** 把以前的对话接上，不发消息，不产生费用。重新打开软件、重新登录以后，要先接上才能发；已经接着的马上返回。 */
+  reconnect(input: AutomationReconnectInput): Promise<AutomationReconnectResult>
+  /** 同一个 clientRequestId 只会送到 AI 一次。叫它的时候就交出去了，要等的都放在 reconnect 里。 */
   send(input: AutomationSendInput): Promise<AutomationSendResult>
   /** 返回时已经停下，不会再继续扣费。登录换了人的，对话服务自己已经全部停下，也算停下。 */
   stop(input: AutomationConversationRef): Promise<void>
@@ -39,9 +41,16 @@ export type AutomationOpenResult =
   | { readonly ok: true; readonly conversationId: string; readonly folderName: string | null }
   | { readonly ok: false; readonly reason: AutomationFailureReason }
 
-export interface AutomationSendInput extends AutomationConversationRef {
+export interface AutomationReconnectInput extends AutomationConversationRef {
   /** 开对话时用的那个：重新打开软件以后，要拿它把对话接回来。 */
   readonly folderId: string | null
+}
+
+export type AutomationReconnectResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: AutomationFailureReason }
+
+export interface AutomationSendInput extends AutomationConversationRef {
   readonly clientRequestId: string
   readonly text: string
 }
