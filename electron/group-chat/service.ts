@@ -9,11 +9,15 @@ import {
   applyAdoption,
   emptyLedger,
   planAdoption,
+  inspectTarget,
   readJournal,
   recoverAdoption,
   UnrestoredError,
   undoAdoption,
+  type AdoptionJournal,
   type AdoptionPlan,
+  type FolderVerdict,
+  type RevertResult,
 } from './adoption'
 import { deriveGroupTitle, referenceDirectoryName, resolveInside } from './file-rules'
 import { scanFolder, throwIfCancelled, type FolderScan } from './folder-scan'
@@ -29,6 +33,7 @@ import {
   parseResumeInput,
   parseStartInput,
   parseStopInput,
+  parseUndoInput,
   parseVersionInput,
 } from './inputs'
 import type { PagePictureMaker } from './page-picture'
@@ -41,6 +46,7 @@ import {
   toGroupChatError,
   type GroupChatAdoptionPreview,
   type GroupChatDeletionPreview,
+  type GroupChatEarlierFolderView,
   type GroupChatEvent,
   type GroupChatFolderInput,
   type GroupChatFolderInspection,
@@ -181,6 +187,8 @@ interface LiveGroup {
   unrestored: readonly string[]
   /** 删除窗口里给客户看过的：这些文件没恢复，删了群聊备份也没了。没看过的不许跟着删。 */
   lossShown: ReadonlySet<string>
+  /** 离开过的文件夹里还没恢复的，按写入编号记。只记那个位置上有文件夹、要客户处理的。 */
+  earlierBlocked: ReadonlyMap<string, GroupChatEarlierFolderView>
   /** 正在删，新的一轮一律不接。 */
   removing: boolean
   removed: boolean
@@ -421,7 +429,11 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       if (changed) await save(scope, group).catch((error: unknown) => log('save', error))
       // 退回去要等别的 AI 让出这个文件夹，不能让客户等着它才看见群聊。写入、撤销、删除都排在它后面。
       if (unfinished) {
-        track(group, exclusively(group, () => settlePending(scope, group)).then(() => undefined, (error: unknown) => log('recover-adoption', error)))
+        track(group, exclusively(group, () => settlePending(scope, group)).then(() => undefined, (error: unknown) => {
+          log('recover-adoption', error)
+          // 欠着没退的，才看得出原位那个还是不是原来的。
+          void refreshFolder(scope, group)
+        }))
       }
       void refreshFolder(scope, group)
     }
@@ -452,17 +464,19 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
   /**
    * 上次写入没成、撤销到一半断了，还没退干净的，先退干净。退不干净就到此为止：接着写会把这一笔盖掉，
-   * 删群聊会把客户原来那份文件唯一的备份删掉。返回这次恢复了没有。
+   * 删群聊会把客户原来那份文件唯一的备份删掉。没有要恢复的给 null。confirmed 是客户点了「重试」。
    */
-  async function settlePending(scope: Scope, group: LiveGroup): Promise<boolean> {
+  async function settlePending(scope: Scope, group: LiveGroup, confirmed = false): Promise<Pick<RevertResult, 'restored' | 'changed'> | null> {
     const { record } = group
     const pending = record.pendingAdoption ?? record.adoptions.at(-1)
-    if (!pending) return false
+    if (!pending) return null
+    let reverted: Pick<RevertResult, 'restored' | 'changed'> = { restored: 0, changed: [] }
     const adoptionRoot = scope.store.adoptionRoot(record.groupId, pending.adoptionId)
     const journal = await readJournal(adoptionRoot)
-    if (!record.pendingAdoption && journal?.phase !== 'undoing') return false
+    if (!record.pendingAdoption && journal?.phase !== 'undoing') return null
     if (journal?.phase === 'applying' || journal?.phase === 'undoing') {
-      const { blocked } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot))
+      const { blocked, ...result } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, confirmed))
+      reverted = result
       group.unrestored = blocked
       if (blocked.length > 0) {
         emit(scope, group)
@@ -473,7 +487,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     group.unrestored = []
     await save(scope, group)
     emit(scope, group)
-    return true
+    return reverted
   }
 
   // ---- 找不到了的文件夹 ----
@@ -483,32 +497,57 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     return pendingAdoption?.folder?.folderId ?? folderId
   }
 
-  async function isGone(scope: Scope, folderId: string | null): Promise<boolean> {
-    return folderId !== null && await folders.resolve(folderId, scope.owner) === null
-  }
-
-  /** 另存到新文件夹以前，把原来那边写过几次、欠着什么先记到一旁。移动硬盘接回来以后还要用。 */
-  async function leaveFolder(scope: Scope, { record }: LiveGroup): Promise<void> {
-    const owed = await settleRecords(scope, record.groupId, record) === 'unfinished'
-    if (!owed && record.adoptions.length === 0) return
-    const { folderKind, folderName, wholeVersions, adoptions, pendingAdoption } = record
-    const earlier: StoredEarlierFolder = { folderKind, folderId: homeOf(record), folderName, wholeVersions: wholeVersions === true, adoptions, pendingAdoption, owed }
-    record.earlierFolders = [...record.earlierFolders ?? [], earlier]
-  }
-
-  function latestJournal(scope: Scope, groupId: string, { pendingAdoption, adoptions }: StoredEarlierFolder): ReturnType<typeof readJournal> {
+  function latestJournal(scope: Scope, groupId: string, { pendingAdoption, adoptions }: Pick<StoredPlacement, 'pendingAdoption' | 'adoptions'>): ReturnType<typeof readJournal> {
     const latest = pendingAdoption ?? adoptions.at(-1)
     return latest ? readJournal(scope.store.adoptionRoot(groupId, latest.adoptionId)) : Promise.resolve(null)
   }
 
-  /** 接回来的文件夹：欠着没退回去的先退。还没退干净的给 null，下次再来。 */
-  async function settleEarlier(scope: Scope, groupId: string, earlier: StoredEarlierFolder): Promise<StoredEarlierFolder | null> {
-    if (!earlier.owed) return earlier
-    const journal = await latestJournal(scope, groupId, earlier)
-    if (!journal) return null
-    const adoptionRoot = scope.store.adoptionRoot(groupId, journal.adoptionId)
-    const { blocked } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot))
-    if (blocked.length > 0) return null
+  /** 现在用着的那个文件夹里还欠着没退回去的，那个位置上的还是不是它。没有欠着的给 null。 */
+  async function inspectHome(scope: Scope, { record, unrestored }: LiveGroup): Promise<FolderVerdict | null> {
+    if (record.pendingAdoption === null && unrestored.length === 0) return null
+    const journal = await latestJournal(scope, record.groupId, record)
+    if (journal?.phase !== 'applying' && journal?.phase !== 'undoing') return null
+    const folderId = homeOf(record)
+    if (folderId !== null && await folders.resolve(folderId, scope.owner) === null) return 'gone'
+    return inspectTarget(journal)
+  }
+
+  async function isHomeGone(scope: Scope, group: LiveGroup): Promise<boolean> {
+    const folderId = homeOf(group.record)
+    if (folderId === null) return false
+    if (await folders.resolve(folderId, scope.owner) === null) return true
+    // 原来的位置上换了别的文件夹，也算原来的不在了。
+    return ['gone', 'other'].includes(await inspectHome(scope, group) ?? '')
+  }
+
+  /** 另存到新文件夹以前，把原来那边写过几次、欠着什么先记到一旁。移动硬盘接回来以后还要用。 */
+  async function describeLeaving(scope: Scope, { record }: LiveGroup): Promise<StoredEarlierFolder | null> {
+    const owed = await settleRecords(scope, record.groupId, record) === 'unfinished'
+    if (!owed && record.adoptions.length === 0) return null
+    const { folderKind, wholeVersions, adoptions, pendingAdoption } = record
+    return {
+      folderKind,
+      folderId: homeOf(record),
+      folderName: pendingAdoption?.folder?.name ?? record.folderName,
+      wholeVersions: wholeVersions === true,
+      adoptions,
+      pendingAdoption,
+      owed,
+    }
+  }
+
+  /** 离开过的那个文件夹现在怎么样，连同当时的账。同一个位置后来又建过新的，原来的就是不在了。 */
+  async function inspectEarlier(scope: Scope, record: StoredGroup, earlier: StoredEarlierFolder): Promise<{ readonly verdict: FolderVerdict; readonly journal: AdoptionJournal | null }> {
+    const journal = await latestJournal(scope, record.groupId, earlier)
+    const { folderId } = earlier
+    const list = record.earlierFolders ?? []
+    const replaced = [record, ...list.slice(list.indexOf(earlier) + 1)].some((later) => homeOf(later) === folderId)
+    if (!journal || folderId === null || replaced || await folders.resolve(folderId, scope.owner) === null) return { verdict: 'gone', journal }
+    return { verdict: await inspectTarget(journal), journal }
+  }
+
+  /** 欠着的退干净以后，把那一份账也跟着改好。 */
+  async function settleEarlier(scope: Scope, groupId: string, earlier: StoredEarlierFolder, journal: AdoptionJournal): Promise<StoredEarlierFolder> {
     const { owed: _owed, ...placement } = earlier
     const settled = { ...placement, adoptions: [...earlier.adoptions], ledger: journal.ledgerBefore }
     await settleRecords(scope, groupId, settled)
@@ -516,68 +555,104 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     return { ...rest, owed: false }
   }
 
-  /** 新文件夹里的都撤销了、原来的又接回来了，就回到原来那个，以前写进去的才接着撤销得了。 */
+  /**
+   * 新文件夹里的都撤销了、原来的又接回来了，就回到原来那个，以前写进去的才接着撤销得了。
+   * 只改群聊的记录，不碰文件；撤销要客户自己再点。
+   */
   async function returnToEarlier(scope: Scope, group: LiveGroup, earlier: StoredEarlierFolder): Promise<boolean> {
     const { record } = group
-    const journal = await latestJournal(scope, record.groupId, earlier)
-    if (!journal) return false
+    if (record.adoptions.length > 0 || record.pendingAdoption !== null || earlier.adoptions.length === 0) return false
+    const { verdict, journal } = await inspectEarlier(scope, record, earlier)
+    if (!journal || verdict === 'gone' || verdict === 'other') return false
     const { owed: _owed, ...placement } = earlier
     Object.assign(record, placement, { ledger: journal.ledgerAfter })
     group.folderMissing = false
     return true
   }
 
-  /** 要排在写入、撤销、删除后面做，所以只在真有事可做时才排队。 */
-  async function visitEarlier(scope: Scope, group: LiveGroup): Promise<void> {
+  /**
+   * 看一遍离开过的文件夹。自己动手退回去的只有一种：认得准就是当时写进去的那个，而且那一笔只写到一半。
+   * 认不准的记下来给客户看，客户点了（confirmedId）才退。要排在写入、撤销、删除后面做。
+   */
+  async function visitEarlier(scope: Scope, group: LiveGroup, confirmedId: string | null = null): Promise<RevertResult> {
     const { record } = group
+    const blockedFolders = new Map<string, GroupChatEarlierFolderView>()
+    let confirmed: RevertResult = { restored: 0, changed: [], blocked: [] }
     let changed = false
     for (const earlier of [...record.earlierFolders ?? []].reverse()) {
-      if (await isGone(scope, earlier.folderId)) continue
-      const settled = await settleEarlier(scope, record.groupId, earlier)
-      if (!settled) continue
-      const idle = record.adoptions.length === 0 && record.pendingAdoption === null
-      const returned = settled.adoptions.length > 0 && idle && await returnToEarlier(scope, group, settled)
-      if (settled === earlier && !returned) continue
-      const keep = settled.adoptions.length > 0 && !returned
-      record.earlierFolders = record.earlierFolders?.flatMap((folder) => folder !== earlier ? [folder] : keep ? [settled] : [])
-      changed = true
+      try {
+        let current = earlier
+        if (earlier.owed) {
+          const { verdict, journal } = await inspectEarlier(scope, record, earlier)
+          if (!journal || verdict === 'gone' || verdict === 'other') continue
+          const { adoptionId } = journal
+          const adoptionRoot = scope.store.adoptionRoot(record.groupId, adoptionId)
+          const result = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, adoptionId === confirmedId))
+          if (adoptionId === confirmedId) confirmed = result
+          if (result.blocked.length > 0) {
+            blockedFolders.set(adoptionId, { name: earlier.folderName ?? record.title, unrestoredFiles: result.blocked })
+            continue
+          }
+          current = await settleEarlier(scope, record.groupId, earlier, journal)
+          record.earlierFolders = record.earlierFolders?.flatMap((folder) => folder !== earlier ? [folder] : current.adoptions.length > 0 ? [current] : [])
+          changed = true
+        }
+        if (!await returnToEarlier(scope, group, current)) continue
+        record.earlierFolders = record.earlierFolders?.filter((folder) => folder !== current)
+        changed = true
+      } catch (error) {
+        // 一个读不出来不耽误别的。
+        log('earlier-folder', error)
+      }
     }
-    if (!changed) return
-    await save(scope, group)
-    emit(scope, group)
+    const noticeChanged = JSON.stringify([...blockedFolders]) !== JSON.stringify([...group.earlierBlocked])
+    group.earlierBlocked = blockedFolders
+    if (changed) await save(scope, group)
+    if (changed || noticeChanged) emit(scope, group)
+    return confirmed
   }
 
-  async function hasEarlierWork(scope: Scope, { record }: LiveGroup): Promise<boolean> {
+  /** 客户点了页面上写着的那个文件夹的「恢复」。只退那一个。 */
+  async function restoreEarlier(scope: Scope, group: LiveGroup): Promise<RevertResult> {
+    const [shown] = group.earlierBlocked
+    if (!shown) throw new GroupChatError('ADOPTION_NOT_FOUND')
+    const [adoptionId, { unrestoredFiles }] = shown
+    const result = await visitEarlier(scope, group, adoptionId)
+    // 刚好又拔掉了的，这次什么都没做。
+    const owing = group.record.earlierFolders?.some(({ owed, pendingAdoption, adoptions }) => owed && (pendingAdoption ?? adoptions.at(-1))?.adoptionId === adoptionId)
+    return owing && result.blocked.length === 0 ? { ...result, blocked: unrestoredFiles } : result
+  }
+
+  function hasEarlierWork({ record, earlierBlocked }: LiveGroup): boolean {
     const idle = record.adoptions.length === 0 && record.pendingAdoption === null
-    for (const { owed, folderId } of record.earlierFolders ?? []) {
-      if ((owed || idle) && !await isGone(scope, folderId)) return true
-    }
-    return false
+    return earlierBlocked.size > 0 || (record.earlierFolders ?? []).some(({ owed }) => owed || idle)
   }
 
-  /** 删掉这个群聊就再也恢复不了的文件：它们所在的文件夹找不到了，只剩这里的备份。 */
+  /** 删掉这个群聊就再也恢复不了的文件：原来的文件夹找不到了、认不准了，只剩这里的备份。 */
   async function listLoss(scope: Scope, group: LiveGroup): Promise<string[]> {
     const { record } = group
-    const lost = group.unrestored.length > 0 && await isGone(scope, homeOf(record)) ? [...group.unrestored] : []
+    const home = await inspectHome(scope, group)
+    const lost = home === null || home === 'same' ? [] : [...group.unrestored]
     for (const earlier of record.earlierFolders ?? []) {
-      if (!earlier.owed || !await isGone(scope, earlier.folderId)) continue
-      const journal = await latestJournal(scope, record.groupId, earlier)
-      lost.push(...journal?.operations.map((operation) => operation.path) ?? [])
+      if (!earlier.owed) continue
+      const { verdict, journal } = await inspectEarlier(scope, record, earlier)
+      if (verdict !== 'same') lost.push(...journal?.operations.map((operation) => operation.path) ?? [])
     }
     return [...new Set(lost)]
   }
 
-  /** 能恢复的先恢复。文件夹永久找不到的，客户在删除窗口里看过是哪几个才跟着删。 */
+  /** 能恢复的先恢复。找不到、认不准的，客户在删除窗口里看过是哪几个才跟着删；文件被占用的要先关掉软件。 */
   async function settleBeforeRemoval(scope: Scope, group: LiveGroup): Promise<void> {
     const { record } = group
     await visitEarlier(scope, group)
     await settlePending(scope, group).catch(async (error: unknown) => {
-      if (!(error instanceof UnrestoredError) || !await isGone(scope, homeOf(record))) throw error
+      if (!(error instanceof UnrestoredError) || await inspectHome(scope, group) === 'same') throw error
     })
     for (const earlier of record.earlierFolders ?? []) {
-      if (!earlier.owed || await isGone(scope, earlier.folderId)) continue
-      const journal = await latestJournal(scope, record.groupId, earlier)
-      throw new UnrestoredError(journal?.operations.map((operation) => operation.path) ?? [])
+      if (!earlier.owed) continue
+      const { verdict, journal } = await inspectEarlier(scope, record, earlier)
+      if (verdict !== 'same' || !journal) continue
+      throw new UnrestoredError(group.earlierBlocked.get(journal.adoptionId)?.unrestoredFiles ?? journal.operations.map((operation) => operation.path))
     }
     const unseen = (await listLoss(scope, group)).filter((file) => !group.lossShown.has(file))
     if (unseen.length > 0) throw new UnrestoredError(unseen)
@@ -593,6 +668,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       folderMissing: false,
       unrestored: [],
       lossShown: new Set(),
+      earlierBlocked: new Map(),
       removing: false,
       removed: false,
       writePercent: null,
@@ -648,6 +724,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       members: record.members.map((member) => viewMember(member, liveOf(group, member))),
       adoption: adoption ? { providerId: adoption.providerId, version: adoption.version } : null,
       unrestoredFiles: group.unrestored,
+      earlierFolder: [...group.earlierBlocked.values()][0] ?? null,
       writePercent: group.writePercent,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
@@ -736,15 +813,19 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
   async function refreshFolder(scope: Scope, group: LiveGroup): Promise<void> {
     const folderId = homeOf(group.record)
-    const missing = await isGone(scope, folderId).catch(() => true)
+    const { adoptions } = group.record
+    const missing = await isHomeGone(scope, group).catch(() => true)
     // 等的时候可能刚存到了新的文件夹，旧的在不在不算数。
-    if (homeOf(group.record) === folderId && missing !== group.folderMissing) {
+    // 新的可能就建在旧的位置上，编号一样，所以还要看换没换过。
+    if (homeOf(group.record) === folderId && group.record.adoptions === adoptions && missing !== group.folderMissing) {
       group.folderMissing = missing
       emit(scope, group)
     }
     try {
-      if (!await hasEarlierWork(scope, group)) return
-      await exclusively(group, async () => { if (!closed && !group.removed) await visitEarlier(scope, group) })
+      if (!hasEarlierWork(group)) return
+      await exclusively(group, async () => {
+        if (!closed && !group.removed) await visitEarlier(scope, group)
+      })
     } catch (error) {
       log('earlier-folder', error)
     }
@@ -1423,7 +1504,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function chooseDestination(scope: Scope, group: LiveGroup, requested: GroupChatFolderInput | undefined): Promise<Destination> {
     const { record } = group
     // 原来的文件夹确实不在了，客户点头以后另建一个，不然做好的这一版永远拿不出来。
-    if (requested?.kind === 'new' && await isGone(scope, homeOf(record))) return { kind: 'create' }
+    if (requested?.kind === 'new' && await isHomeGone(scope, group)) return { kind: 'create' }
     if (record.folderId !== null) return { kind: 'folder', folderId: record.folderId }
     if (record.folderKind === 'new' || requested?.kind === 'new') return { kind: 'create' }
     // 「不使用文件夹」的群聊，放到哪里要客户说。
@@ -1468,7 +1549,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const { record } = group
     const { ref } = preview
     // 要另存到新文件夹、原来的又确实不在了：那边欠着的退不了，先记到一旁，不能挡着客户把这一版拿出来。
-    const moving = preview.destination.kind === 'create' && await isGone(scope, homeOf(record))
+    const moving = preview.destination.kind === 'create' && await isHomeGone(scope, group)
     if (!moving) await settlePending(scope, group)
     // 看过以后，另一次写入已经定下了文件夹。照旧的预览写会建出第二个，或者写到别处去。
     const decided = record.folderId
@@ -1479,8 +1560,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const { folderId } = preview.destination
       target = { folderId, ...await resolveFolder(folderId, scope.owner) }
     } else {
+      // 先把旧账记好再建，旧账读不出来就到此为止，不会每点一次多出一个空文件夹。
+      const earlier = moving ? await describeLeaving(scope, group) : null
       target = await folders.create(record.folderName ?? record.title, scope.owner)
-      if (moving) await leaveFolder(scope, group)
+      if (earlier) record.earlierFolders = [...record.earlierFolders ?? [], earlier]
       // 建好就记下：后面写入不成，再来一次还是写进这一个，不会越建越多。
       Object.assign(record, { folderKind: 'new', folderId: target.folderId, folderName: target.name })
       // 以前写进旧文件夹的不能拿来判断新文件夹里的文件。
@@ -1822,15 +1905,16 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     undoAdoption: (value) => answer('undo-adoption', async () => {
-      const { groupId } = parseGroupInput(value)
+      const { groupId, earlierFolder } = parseUndoInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       const { restored, changed, blocked } = await exclusively(group, async () => {
         findGroup(scope, groupId)
         const { record } = group
+        if (earlierFolder) return restoreEarlier(scope, group)
         // 欠着没退干净的，客户点「重试」就走到这里：这次只退那一笔，不连着撤销更早的。
-        const unrestored = group.unrestored.length
-        if (await settlePending(scope, group)) return { restored: unrestored, changed: [], blocked: [] }
+        const reverted = await settlePending(scope, group, true)
+        if (reverted) return { ...reverted, blocked: [] }
         const latest = record.adoptions.at(-1)
         if (!latest) throw new GroupChatError('ADOPTION_NOT_FOUND')
         const adoptionRoot = scope.store.adoptionRoot(groupId, latest.adoptionId)

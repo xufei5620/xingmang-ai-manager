@@ -192,7 +192,7 @@ describe('what the interface may send', () => {
     getPagePicture: { ...version, device: 'phone' },
     previewAdoption: version,
     adopt: { previewId: groupId },
-    undoAdoption: { groupId },
+    undoAdoption: { groupId, earlierFolder: true },
     previewDeletion: { groupId },
     deleteGroup: { groupId },
   }

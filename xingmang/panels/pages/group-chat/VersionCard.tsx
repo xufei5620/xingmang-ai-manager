@@ -7,7 +7,7 @@ import { ProviderBadge, ProviderLogo } from '../../ui/ProviderLogo'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { FileRow } from '../conversation/FileChanges'
 import { Icon } from '../../ui/Icon'
-import { canAdopt, describeUnfinished, isAdopted, isBusy, logoOf } from './group-chat-state'
+import { adoptLabel, canAdopt, describeUnfinished, isAdopted, isBusy, logoOf } from './group-chat-state'
 import type { GroupChatDevice, GroupChatPicture } from './types'
 
 /** plain 并排挑；featured 已采用、放大看；aside 缩在右边；zoomed 铺满。 */
@@ -72,7 +72,7 @@ export function VersionCard(props: VersionCardProps) {
   const zoomed = layout === 'zoomed'
   const answerOnly = !hasVersion && member.state === 'ready'
   const resume = member.stopUnconfirmed ? props.onStop : props.onResume
-  const newer = !adopted && group.adoption?.providerId === member.providerId
+  const own = group.adoption?.providerId === member.providerId
   const adoptable = canAdopt(group, member)
   // 内容里已经写着的，标题下面不再写一遍。
   const note = member.stopUnconfirmed || (member.state === 'stopping' && !hasVersion) ? '' : member.state === 'stopping' ? '停止中' : busy && hasVersion ? '修改中' : adopted && group.adoption && layout === 'plain' ? '已采用' : versions.find(({ number }) => number === currentVersion)?.request ?? ''
@@ -108,7 +108,7 @@ export function VersionCard(props: VersionCardProps) {
           </span>
         )}
         {zoomed && <span className="group-chat-devices"><Segmented label="预览设备" options={deviceIcons} value={device} onChange={props.onDeviceChange} /></span>}
-        {zoomed && adoptable && <Button variant="primary" onClick={(event) => props.onAdopt(event.currentTarget)}>{newer ? '采用新版本' : '采用此版本'}</Button>}
+        {zoomed && adoptable && <Button variant="primary" onClick={(event) => props.onAdopt(event.currentTarget)}>{adoptLabel(group, member)}</Button>}
         {layout === 'featured' && versions.length > 1 && (
           <span className="xm-segmented group-chat-versions" role="radiogroup" aria-label="版本">
             {versions.map(({ number }) => <button key={number} type="button" role="radio" aria-checked={number === currentVersion} aria-label={`版本 ${number}`} onClick={() => props.onSelectVersion(number)}><span>版本</span>{number}</button>)}
@@ -117,16 +117,16 @@ export function VersionCard(props: VersionCardProps) {
         {busy && member.state !== 'stopping' && <IconButton icon="square" iconSize={14} label={`停止 ${name}`} title="停止" onClick={props.onStop} />}
         {layout === 'featured' && <IconButton icon="folder-open" label="打开文件夹" onClick={props.onOpenFolder} />}
         {!zoomed && hasVersion && picture.status !== 'none' && !busy && <IconButton icon="maximize-2" iconSize={layout === 'featured' ? 17 : 16} label={layout === 'featured' ? '全屏预览' : `全屏预览 ${name}`} title="全屏预览" onClick={() => props.onZoom(member.providerId)} />}
-        {layout === 'featured' && (newer && adoptable
-          ? <Button variant="primary" className="group-chat-reselect" onClick={(event) => props.onAdopt(event.currentTarget)}>采用新版本</Button>
+        {layout === 'featured' && (own && adoptable
+          ? <Button variant="primary" className="group-chat-reselect" onClick={(event) => props.onAdopt(event.currentTarget)}>{adoptLabel(group, member)}</Button>
           : <Button className="group-chat-reselect" onClick={props.onReselect}>重新选择</Button>)}
         {zoomed && <IconButton icon="minimize-2" label="退出全屏" title="退出全屏 Esc" onClick={() => props.onZoom(null)} />}
       </header>
       {body}
       {layout === 'plain' && hasVersion && (adoptable || adopted) && !unfinished && (
-        <footer>{adopted
+        <footer>{adopted && !adoptable
           ? <Button title="保留此版本" onClick={props.onKeepAdopted}><Icon name="check" size={16} />已采用</Button>
-          : <Button onClick={(event) => props.onAdopt(event.currentTarget)}>{newer ? '采用新版本' : '采用此版本'}</Button>}</footer>
+          : <Button onClick={(event) => props.onAdopt(event.currentTarget)}>{adoptLabel(group, member)}</Button>}</footer>
       )}
       {layout === 'aside' && adoptable && !unfinished && <footer><Button variant="quiet" onClick={props.onUseColors}>使用此配色</Button><Button variant="quiet" onClick={(event) => props.onAdopt(event.currentTarget)}>改用此版本</Button></footer>}
       {answerOnly && member.answer !== null && <footer><Button onClick={() => props.onCopy(member.answer ?? '')}><Icon name="copy" size={16} />复制</Button></footer>}

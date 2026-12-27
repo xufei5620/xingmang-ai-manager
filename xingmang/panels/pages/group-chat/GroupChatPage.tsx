@@ -20,6 +20,7 @@ import {
   describeAttachments,
   describeOmitted,
   describeUnfinished,
+  describeEarlierFolder,
   describeUnrestored,
   formatCount,
   isBusy,
@@ -208,6 +209,13 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
                 <Button disabled={props.busy} onClick={() => props.onUndo(groupId)}>重试</Button>
               </div>
             )}
+            {group.earlierFolder && (
+              <div className="group-chat-folder-notice group-chat-unrestored" role="alert">
+                <Icon name="triangle-alert" size={17} />
+                <span title={group.earlierFolder.unrestoredFiles.join('\n')}>{describeEarlierFolder(group.earlierFolder)}</span>
+                <Button disabled={props.busy} onClick={() => props.onUndo(groupId, true)}>恢复</Button>
+              </div>
+            )}
             {featured
               ? <div className="group-chat-chosen" inert={covered}>{drawCard(featured, 'featured')}{group.members.length > 1 && <div className="group-chat-aside">{group.members.filter((member) => member !== featured).map((member) => drawCard(member, 'aside'))}</div>}</div>
               : <div className="group-chat-cards" inert={covered}>{group.members.map((member) => drawCard(member, 'plain'))}</div>}
@@ -287,7 +295,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
           : <NewGroupChat openFeatures={props.openFeatures} members={props.members} projects={projects} draft={props.draft} inspection={props.inspection} busy={props.busy} onDraftChange={props.onDraftChange} onBrowseFolder={props.onBrowseFolder} onUpload={props.onUpload} onStart={props.onStart} onVoice={props.onVoice} />}
       </div>
       {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} writePercent={groups.find(({ groupId }) => groupId === dialog.preview.groupId)?.writePercent} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
-      {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
+      {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.earlierFolder)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
       {dialog?.kind === 'delete' && <DeleteDialog title={dialog.title} preview={dialog.preview} members={props.members} busy={props.busy} onDelete={() => props.onDelete(dialog.preview.groupId)} onClose={props.onDialogClose} />}
     </AppLayout>
   )

@@ -260,6 +260,24 @@ describe('adopting a version', () => {
     expect([read('a'), read('b')]).toEqual(['old', 'old'])
   })
 
+  it('does not build an empty project in the old place when the folder is renamed halfway through a write', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const version = put(versionFiles, { a: 'new', b: 'new' })
+    const away = path.join(root, 'renamed')
+    const { rename } = fs.promises
+    const renamed = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to)
+      if (String(to) === path.join(target, 'a')) fs.renameSync(target, away)
+    })
+    await expect(adopt(base, version)).rejects.toMatchObject({ files: ['a'] })
+    renamed.mockRestore()
+    expect(fs.existsSync(target)).toBe(false)
+    expect(fs.readFileSync(path.join(away, 'a'), 'utf8')).toBe('new')
+    fs.renameSync(away, target)
+    expect(await recoverAdoption(path.join(root, 'adoptions', String(round)))).toMatchObject({ blocked: [], restored: 1 })
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
+  })
+
   it('stays unfinished while one file cannot be put back', async () => {
     const adoptionRoot = await powerCut()
     const lock = lockFile('a')

@@ -218,11 +218,15 @@ export function describeUnfinished(member: GroupChatMemberView): FailureView | u
   return { title: member.versions.length > 0 ? '修改失败' : '生成失败', detail: member.failure?.customerMessage, actionLabel }
 }
 
-/** 写到一半没成、又没能全部恢复。恢复完之前不能写入，也不能删除。 */
+/** 写到一半没成、又没能全部恢复。恢复完之前不能写入；原来的文件夹找不到了，可以另存。 */
 export function describeUnrestored({ unrestoredFiles: files, folder }: Pick<GroupChatView, 'unrestoredFiles' | 'folder'>): string {
   const names = files.slice(0, 2).join('、')
   const reason = folder.missing ? '找不到原文件夹。可以重新连接后重试，也可以采用版本保存到新文件夹' : '可能正在使用，请关闭后重试'
   return `上次写入未完成，${names}${files.length > 2 ? ` 等 ${files.length} 个文件` : ''}未能恢复，${reason}`
+}
+
+export function describeEarlierFolder({ name, unrestoredFiles }: NonNullable<GroupChatView['earlierFolder']>): string {
+  return `“${name}”中有 ${unrestoredFiles.length} 个文件上次写入未完成，尚未恢复。请确认是原来的文件夹，并关闭正在使用这些文件的软件`
 }
 
 export function describeAttachments(attachments: GroupChatView['attachments']): string | undefined {
@@ -238,7 +242,13 @@ export function currentVersionOf({ providerId, currentVersion }: GroupChatMember
 
 /** 正在做、没停稳的那一家不能采用，采用了可能还会变。 */
 export function canAdopt(group: GroupChatView, member: GroupChatMemberView): boolean {
-  return (group.unrestoredFiles.length === 0 || group.folder.missing) && currentVersionOf(member) !== undefined && !isBusy(member) && !member.stopUnconfirmed && !isAdopted(group, member)
+  return (group.unrestoredFiles.length === 0 || group.folder.missing) && currentVersionOf(member) !== undefined && !isBusy(member) && !member.stopUnconfirmed && (!isAdopted(group, member) || group.folder.missing)
+}
+
+export function adoptLabel(group: GroupChatView, member: GroupChatMemberView): string {
+  // 采用过的那个文件夹找不到了，这一版还拿得出来。
+  if (isAdopted(group, member)) return '保存到新文件夹'
+  return group.adoption?.providerId === member.providerId ? '采用新版本' : '采用此版本'
 }
 
 export function isAdopted({ adoption }: GroupChatView, { providerId, currentVersion }: GroupChatMemberView): boolean {

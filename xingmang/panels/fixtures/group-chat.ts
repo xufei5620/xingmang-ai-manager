@@ -162,6 +162,8 @@ export const groupChatUndrawnFixtures = {
   /** 已经有一版，又在等客户看计划。 */
   planned: showing(flowerShop([createMockGroupChatMember('codex', { state: 'awaiting', answer: null, pendingRequest: planRequest }), ...ready('dsh', 'claude')])),
   unrestored: showing(flowerShop(doneMembers, { unrestoredFiles: ['index.html', '价目表.xlsx', '门头.jpg'] })),
+  /** 另存过以后，原来的文件夹又接上了，认不准或者有文件被占用。 */
+  earlierFolder: showing(flowerShop(doneMembers, { adoption: adopted('codex'), earlierFolder: { name: '花店素材', unrestoredFiles: ['index.html', '价目表.xlsx'] } })),
   undoBlocked: showing(chosen, { dialog: { kind: 'undo', groupId: flowerId, restored: 5, kept: ['订花.html'], blocked: ['价目表.xlsx'] } }),
   newVersion: showing(flowerShop([createMockGroupChatMember('codex', { versions: [version(1), version(2, '标题换成深红')], currentVersion: 2, answer: '已将标题换成深红色。' }), ...ready('dsh', 'claude')], { adoption: adopted('codex') })),
   stopped: showing(flowerShop([

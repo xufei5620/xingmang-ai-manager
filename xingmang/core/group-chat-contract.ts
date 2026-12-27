@@ -136,6 +136,12 @@ export interface GroupChatAttachmentView {
   readonly kind: ChatMessageAttachmentInput['kind']
 }
 
+/** 另存以前用的那个文件夹又接上了，里面还有写到一半没恢复的文件。认不准是不是原来那个，或者文件被占用。 */
+export interface GroupChatEarlierFolderView {
+  readonly name: string
+  readonly unrestoredFiles: readonly string[]
+}
+
 export interface GroupChatView {
   readonly groupId: string
   readonly title: string
@@ -153,6 +159,8 @@ export interface GroupChatView {
   readonly adoption: GroupChatAdoptionView | null
   /** 写入到一半没成、还没能恢复原样的文件。不空时界面给「重试」，调 undoAdoption；文件夹找不到了可以另存到新文件夹，别的情况不能写入。 */
   readonly unrestoredFiles: readonly string[]
+  /** 不空时界面给「恢复」，调 undoAdoption 并带上 earlierFolder。不影响继续用现在的文件夹。 */
+  readonly earlierFolder: GroupChatEarlierFolderView | null
   /** 正在写进项目，0 到 100；没在写是 null。文件多的要几十秒。 */
   readonly writePercent: number | null
   readonly createdAt: string
@@ -317,6 +325,11 @@ export interface GroupChatAdoptInput {
   readonly deletePaths?: readonly string[]
 }
 
+export interface GroupChatUndoInput extends GroupChatGroupInput {
+  /** 恢复 GroupChatView.earlierFolder 写着的那个文件夹，不撤销现在这个。 */
+  readonly earlierFolder?: true
+}
+
 export interface GroupChatUndoResult {
   readonly restored: number
   /** 写入以后又被改过，没动。 */
@@ -370,7 +383,7 @@ export interface GroupChatDomainService {
   getPagePicture(input: GroupChatPagePictureInput): Promise<UiResult<GroupChatPagePicture | null, GroupChatErrorCode>>
   previewAdoption(input: GroupChatPreviewAdoptionInput): Promise<UiResult<GroupChatAdoptionPreview, GroupChatErrorCode>>
   adopt(input: GroupChatAdoptInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
-  undoAdoption(input: GroupChatGroupInput): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
+  undoAdoption(input: GroupChatUndoInput): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
   previewDeletion(input: GroupChatGroupInput): Promise<UiResult<GroupChatDeletionPreview, GroupChatErrorCode>>
   deleteGroup(input: GroupChatGroupInput): Promise<UiResult<{ readonly groupId: string }, GroupChatErrorCode>>
   subscribe(listener: (event: GroupChatEvent) => void): UiUnsubscribe
