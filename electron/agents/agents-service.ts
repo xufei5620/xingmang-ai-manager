@@ -186,7 +186,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     // 历史账号的安装包里不提星芒账号，两种账号互相不提。
     const accountLabel = deps.captureAccount()?.lease.siteId === 'xm' ? '星芒账号' : '当前账号'
     const interrupted = new Set(AGENT_TOOL_IDS.filter((id) => deps.installs?.interrupted(id)))
-    return buildAgentsSnapshot(facts, { operations: operations(), interrupted, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
+    const preparing = new Map(AGENT_TOOL_IDS.flatMap((id) => {
+      const state = deps.installs?.preparing(id)
+      return state ? [[id, state] as const] : []
+    }))
+    return buildAgentsSnapshot(facts, { operations: operations(), interrupted, preparing, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
   }
 
   function emit(build: (sessionRevision: number) => AgentsDomainEvent): void {

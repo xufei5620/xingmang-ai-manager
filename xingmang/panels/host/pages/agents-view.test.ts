@@ -33,6 +33,7 @@ describe('agents page view', () => {
   it('hands on that an install was cut off by quitting', () => {
     expect(toAgentStatus({ kind: 'not-installed', interrupted: true })).toEqual({ kind: 'not-installed', interrupted: true })
     expect(toAgentStatus({ kind: 'not-installed' })).toEqual({ kind: 'not-installed' })
+    expect(toAgentStatus({ kind: 'not-installed', needsAuthorization: true })).toEqual({ kind: 'not-installed', needsAuthorization: true })
   })
 
   it('offers the terminal only for tools that start on the home page and have one', () => {
