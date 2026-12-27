@@ -7,6 +7,7 @@ import { PasswordDialog } from '../../../pages/account/PasswordDialog'
 import { ResetCodeDialog } from '../../../pages/account/ResetCodeDialog'
 import { SignOutDialog } from '../../../pages/account/SignOutDialog'
 import type { AccountDevices } from '../../../pages/account/types'
+import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { saveBeforeLeaving } from '../../unsaved-work'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
@@ -65,6 +66,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
   const [unsavedBoardCount, setUnsavedBoardCount] = useState(0)
   const [codeNote, setCodeNote] = useState('')
+  const leave = useLeaveGuard()
   const [photo, setPhoto] = useState<{ file: File }>()
   const [mailSentAt, setMailSentAt] = useState<number | null>(null)
   const capabilities = data.status === 'ready' ? data.value.session.capabilities : null
@@ -140,7 +142,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
         }}
         onSignOut={() => void saveBeforeLeaving(unsaved).then((count) => {
           setUnsavedBoardCount(count)
-          setDialog('sign-out')
+          leave(() => setDialog('sign-out'))
         })}
       />
       {dialog === 'avatar' && (

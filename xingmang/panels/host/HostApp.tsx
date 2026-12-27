@@ -16,6 +16,7 @@ import type { MessageTarget } from '../../core/messages-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
+import { UnsavedTextProvider, useUnsavedTextGuard } from '../pages/shared/unsaved-text'
 import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
 import { PageError } from '../pages/error/PageError'
 import type { HeroPreferences } from '../pages/home/types'
@@ -139,6 +140,9 @@ export function HostApp(props: HostAppProps) {
   const [leftRelogin, setLeftRelogin] = useState<LeftRelogin | null>(null)
   /** 走之前问一声：手上有几个画布存不上，走了就没了。 */
   const [leaving, setLeaving] = useState<Leaving | null>(null)
+  /** 写了一半的字：页面上的和设置里的分开问。 */
+  const pageText = useUnsavedTextGuard()
+  const settingsText = useUnsavedTextGuard()
   const accountRef = useRef<HTMLButtonElement>(null)
   const agentsRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
@@ -283,7 +287,6 @@ export function HostApp(props: HostAppProps) {
   }
 
   async function signOutOfAccount(): Promise<void> {
-    setPanel(null)
     const unsavedBoardCount = await saveBeforeLeaving(unsaved)
     if (unsavedBoardCount > 0) return setLeaving({ by: 'sign-out', unsavedBoardCount })
     const result = await signOut()
@@ -302,6 +305,13 @@ export function HostApp(props: HostAppProps) {
 
   /** 不说哪一条就还是原来那条；给 null 是一条都不开。 */
   function moveTo(next: (trail: PageTrail) => PageTrail, conversationId?: string | null): void {
+    const target = visitKeyOf(next(place.trail), conversationId === undefined ? place.conversationId : conversationId)
+    // 还是这一页的不会重来，写了一半的字还在。
+    if (target === visitKeyOf(place.trail, place.conversationId)) enter(next, conversationId)
+    else pageText.tracker.guard(() => enter(next, conversationId))
+  }
+
+  function enter(next: (trail: PageTrail) => PageTrail, conversationId: string | null | undefined): void {
     setPlace((saved) => {
       const current = saved.owner === owner ? saved : startAt(owner)
       const trail = next(current.trail)
@@ -319,6 +329,14 @@ export function HostApp(props: HostAppProps) {
     if (hostState.phase === 'expired' || !findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), section)) return notify(hostState.phase === 'restoring' ? '正在恢复登录，请稍后再试' : '请先登录')
     settingsKey.current += 1
     setOpenSettings({ section, intent, key: settingsKey.current })
+  }
+
+  /** 自定义指令写了一半的，关设置前先问一句。 */
+  function leaveSettings(then?: () => void): void {
+    settingsText.tracker.guard(() => {
+      setOpenSettings(null)
+      then?.()
+    })
   }
 
   function findRequestedSettings() {
@@ -343,8 +361,7 @@ export function HostApp(props: HostAppProps) {
     requestMessage.current = (target) => {
       if (target.kind === 'announcement') return
       setPanel(null)
-      setOpenSettings(null)
-      openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation })
+      leaveSettings(() => openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation }))
     }
   })
 
@@ -406,7 +423,7 @@ export function HostApp(props: HostAppProps) {
   }
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
-    <HostSettingsDialog
+    <UnsavedTextProvider tracker={settingsText.tracker}><HostSettingsDialog
       pages={settingsPages}
       open={openSettings}
       authenticated={hostState.authenticated}
@@ -423,13 +440,10 @@ export function HostApp(props: HostAppProps) {
       runningTaskCount={countRunningConversations(chatState)}
       unsaved={unsaved}
       showToast={showToast}
-      navigate={(id) => {
-        setOpenSettings(null)
-        openPage(id, 'page')
-      }}
+      navigate={(id) => leaveSettings(() => openPage(id, 'page'))}
       openSection={openSection}
-      onClose={() => setOpenSettings(null)}
-    />
+      onClose={() => leaveSettings()}
+    /></UnsavedTextProvider>
   )
 
   // 没登录时一样能关窗口，三种样子都要放。
@@ -439,7 +453,7 @@ export function HostApp(props: HostAppProps) {
   if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={closePrompt}>{null}</SignedOutShell>
   if (hostState.phase === 'signed-out' || (hostState.phase === 'expired' && leftRelogin !== null)) {
     return (
-      <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{closePrompt}</>}>
+      <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && <>{settingsDialog}{settingsText.question}</>}{closePrompt}</>}>
         {activeBridge && (
           <HostLogin
             bridge={activeBridge}
@@ -653,8 +667,14 @@ export function HostApp(props: HostAppProps) {
                   setPanel(null)
                   openPage(target, 'sidebar')
                 }}
-                onSwitchAccount={() => setPanel('switch-account')}
-                onSignOut={() => void signOutOfAccount()}
+                onSwitchAccount={() => {
+                  setPanel(null)
+                  pageText.tracker.guard(() => setPanel('switch-account'))
+                }}
+                onSignOut={() => {
+                  setPanel(null)
+                  pageText.tracker.guard(() => void signOutOfAccount())
+                }}
               />
             </Popover>
           )}
@@ -757,6 +777,8 @@ export function HostApp(props: HostAppProps) {
               onOpen={() => openSection('privacy')}
             />
           )}
+          {pageText.question}
+          {settingsText.question}
           {closePrompt}
         </>
       )}
@@ -774,7 +796,7 @@ export function HostApp(props: HostAppProps) {
             />
           )}
         >
-          <PageContent draw={drawPage} />
+          <UnsavedTextProvider tracker={pageText.tracker}><PageContent draw={drawPage} /></UnsavedTextProvider>
         </PageBoundary>
       </Fragment>
     </AppShell>

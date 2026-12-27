@@ -5,6 +5,8 @@ import { Button } from '../../ui/controls'
 import { createBotsController } from '../../pages/bots/bots-controller'
 import { BotsPage } from '../../pages/bots/BotsPage'
 import { resolveMailEntry } from '../../pages/bots/mail-bot'
+import type { BotsActions, BotsPageProps } from '../../pages/bots/types'
+import { useLeaveGuard } from '../../pages/shared/unsaved-text'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
 import { useMailReading } from './use-mail-reading'
@@ -15,6 +17,18 @@ declare module '../bridge' {
 
 /** 跨过半夜，“昨天”“今天”要跟着变。 */
 const clockMilliseconds = 60_000
+
+/** 描述、记忆写了一半时去看别的，先问一句；还是这一页的不问。 */
+function askBeforeLeaving(actions: BotsActions, view: BotsPageProps['view'], leave: ReturnType<typeof useLeaveGuard>): BotsActions {
+  const openedId = view.page === 'detail' ? view.bot.companionId : null
+  return {
+    ...actions,
+    onOpenOverview: () => view.page === 'overview' ? actions.onOpenOverview() : leave(actions.onOpenOverview),
+    onOpenBot: (companionId) => companionId === openedId ? actions.onOpenBot(companionId) : leave(() => actions.onOpenBot(companionId)),
+    onCreate: () => view.page === 'create' ? actions.onCreate() : leave(actions.onCreate),
+    onAddSuggested: (kind) => leave(() => actions.onAddSuggested(kind)),
+  }
+}
 
 function BotsHostPage(props: HostPageProps<'bots'>) {
   const { domains, openFeatures, accountScope, signedIn } = props
@@ -36,6 +50,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
     })
   })
   const { view, overview, loadFailed, newCompanionId } = useSyncExternalStore(controller.subscribe, controller.getState)
+  const leave = useLeaveGuard()
   const [now, setNow] = useState(() => new Date())
   // 邮件是另一个应用，没接通时 Bot 照样能用，所以不写进 requires。
   const { mail: mailService }: Partial<UiDomainApis> = domains
@@ -61,7 +76,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
       now={now}
       newCompanionId={newCompanionId ?? undefined}
       back={{ label: '首页', onBack: () => latest.current.navigate('home') }}
-      actions={controller.actions}
+      actions={askBeforeLeaving(controller.actions, view, leave)}
     />
   )
 }
