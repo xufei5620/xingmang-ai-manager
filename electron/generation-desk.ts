@@ -805,7 +805,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     /** Before an exit, and as RecoveryTakeoverOptions.hasActiveGeneration before a change of media folder. */
     hasActiveRequests: () => [...desks.values()].some((desk) => desk.active.size > 0 || desk.recovering.size > 0),
     /** Works, or the task numbers needed to fetch them, that would be gone for good after quitting. */
-    hasUnsavedResults: () => [...desks.values()].some((desk) => desk.volatile.size > 0),
+    countUnsavedResults: () => [...desks.values()].reduce((total, desk) => total + desk.volatile.size, 0),
   }
 }
 
