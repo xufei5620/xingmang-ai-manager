@@ -24,8 +24,8 @@ export interface AgentFailure {
   shortLabel: string
   title: string
   detail: string
-  /** 再点一次会做什么，例如“重试”“安装到 D 盘”。 */
-  retryLabel: string
+  /** 再点一次会做什么，例如“重试”“安装到 D 盘”。再点也没用的（要先重启电脑）不给，不摆按钮。 */
+  retryLabel?: string
   /** 更新或重新安装没成，原来那份还在，照样能打开。不给就是没装上。 */
   installed?: boolean
 }

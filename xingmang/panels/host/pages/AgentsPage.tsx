@@ -13,7 +13,7 @@ declare module '../bridge' {
 
 function doNothing() {}
 
-function AgentsHostPage({ domains, chat, chatState, showToast, navigate }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, platform, chat, chatState, showToast, navigate }: HostPageProps<'agents'>) {
   const { agents } = domains
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const [openToolId, setOpenToolId] = useState<string>()
@@ -97,7 +97,7 @@ function AgentsHostPage({ domains, chat, chatState, showToast, navigate }: HostP
   return (
     <>
       <AgentsPage
-        tools={toAgentTools(snapshot, models)}
+        tools={toAgentTools(snapshot, models, platform)}
         moreTools={[]}
         openToolId={openToolId}
         onOpenTool={setOpenToolId}

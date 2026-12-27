@@ -1,4 +1,4 @@
-import type { DiskSpaceReading } from '../disk-space'
+import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
 import { classifyNetworkFailure } from '../network-failure'
 import { npmFailureReasonFor } from '../npm-failure-reasons'
 import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from '../ui-bridge/core/first-run-contract'
@@ -21,6 +21,8 @@ export const installFailureMessages: Readonly<Record<FirstRunInstallFailureKind,
   'integrity-or-trust': '安装文件不完整，已清理，请重试。',
   unknown: '安装未完成，请重试。',
 }
+
+export const restartMessage = '运行环境需要重启电脑后生效。'
 
 export const administratorRequiredMessage = '此 Windows 账号没有管理员权限，请使用管理员账号登录 Windows 安装一次。公司电脑请联系 IT。'
 
@@ -78,6 +80,12 @@ function classifyFailureText(text: string, error: unknown): FirstRunInstallFailu
     return { restart: false, kind: 'network' }
   }
   return { restart: false, kind: 'unknown' }
+}
+
+/** 现在确实不够才给数字：装到一半没了空间、清掉临时文件又有了的，写「剩余」反而对不上。 */
+export async function measureDiskShortage(read: () => Promise<DiskSpaceReading | null>): Promise<FirstRunDiskSpace | null> {
+  const reading = await read().catch(() => null)
+  return reading && reading.availableBytes < installMinimumFreeBytes ? describeDiskSpace(reading, installMinimumFreeBytes) : null
 }
 
 /** 只给盘符，不给路径。Mac 和 Linux 上认不出磁盘名就给 null，界面说「磁盘空间不足」。 */

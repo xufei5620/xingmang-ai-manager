@@ -6,7 +6,9 @@ import type { AccountToolSetup } from '../account-tool-setup-service'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
+import type { DiskSpaceReading } from '../disk-space'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
+import { measureDiskShortage } from '../first-run/install-failure'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
 import { isInstallCancelledError, type InstallCancellationOutcome } from '../install-cancellation'
 import type { AccountKeyOptions, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
@@ -59,6 +61,8 @@ export interface AgentsServiceDependencies {
     readonly harness: Pick<HarnessRuntimeService, 'inspect' | 'install'>
     readonly toolSetup?: Pick<AccountToolSetup, 'whenReady' | 'retry' | 'confirmReplacement' | 'states'>
   }
+  /** 装工具要用的那块盘还剩多少。空间不足时写出来，跟首页一样。 */
+  readonly readInstallDiskSpace?: () => Promise<DiskSpaceReading | null>
   /** 跟首页合用的那份安装进度。不给就只认这一页自己装的。 */
   readonly installs?: ToolInstallBoard
   /** 点的那一刻是哪个账号；没登录、正在换时是 null。 */
@@ -302,6 +306,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
+  async function describeFailure(error: unknown, task: 'install' | 'update', id: AgentToolId): Promise<AgentToolFailure> {
+    const failure = describeInstallFailure(error, task, agentTools[id].target)
+    const diskSpace = failure.reason === 'disk-space' && deps.readInstallDiskSpace ? await measureDiskShortage(deps.readInstallDiskSpace) : null
+    return diskSpace ? { ...failure, diskSpace } : failure
+  }
+
   function begin(id: AgentToolId, task: AgentToolProgress['task'], work: () => Promise<void>): void {
     const { target } = agentTools[id]
     const cancellable = task !== 'uninstall' && target.kind !== 'antigravity'
@@ -324,7 +334,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         else if (task === 'uninstall') {
           tasks.delete(id)
           notify(id, 'problem', customerSentence(error, `${spaced(id)}未能卸载，请重试或联系客服。`))
-        } else tasks.set(id, describeInstallFailure(error, task))
+        } else tasks.set(id, await describeFailure(error, task, id))
         deps.runtimeLog.log('info', 'maintenance', 'agents.task.stopped', '智能体页的这次操作没有做完', { tool: id, task })
       } finally {
         aborts.delete(id)
