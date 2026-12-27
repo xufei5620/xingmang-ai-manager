@@ -518,6 +518,19 @@ export function createAutomationSession(
         return
       }
     }
+    // 重新打开软件、重新登录以后，要先把原来的对话接上，可能要等一会儿。这时还没记成「已经交出去」：
+    // 客户点停止、停用、删除，换账号、准备退出，都停在这里，接上了也不发。
+    const reconnecting = conversations.reconnect({ lease, conversationId, folderId: queued.folderId })
+    const reconnected = await withDeadline(reconnecting, OPEN_TIMEOUT_MS, { ok: false as const, reason: 'other' as const })
+      .catch((error: unknown) => {
+        environment.onError(error)
+        return { ok: false as const, reason: 'other' as const }
+      })
+    if (!reconnected.ok) {
+      return enqueue(async () => {
+        if (!closed && !signal.aborted) await finishFailed(runId, reconnected.reason)
+      })
+    }
     // 先记下编号、写进硬盘，再交出去。写不进去就不发。
     const requestId = await enqueue(async () => {
       if (closed || signal.aborted || findRun(runId).status !== 'queued') return null
@@ -530,13 +543,18 @@ export function createAutomationSession(
         await finishFailed(runId, 'other')
         return null
       }
+      if (signal.aborted) {
+        // 写盘这会儿开始退出或换账号的：确定没交出去，改回来，不然会记成「结果未确认」。
+        state = replaceRun(state, runId, (run) => ({ ...run, status: 'queued', sentCount: run.sentCount - 1 }))
+        return null
+      }
       return findRun(runId).requestIds.at(-1) ?? null
     })
     if (!requestId) return
     // 关掉以后就不再写盘，也不能再发。
     if (closed || signal.aborted) return
     const sending = conversations.send({
-      lease, conversationId, folderId: queued.folderId, clientRequestId: requestId, text: queued.hasProgress ? CONTINUE_TEXT : queued.content,
+      lease, conversationId, clientRequestId: requestId, text: queued.hasProgress ? CONTINUE_TEXT : queued.content,
     }).catch((error: unknown) => {
       environment.onError(error)
       return { outcome: 'unknown' as const }

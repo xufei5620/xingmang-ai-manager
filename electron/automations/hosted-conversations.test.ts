@@ -22,9 +22,7 @@ function createFixture() {
     if (!opened.ok) throw new Error(opened.reason)
     return opened.conversationId
   }
-  const send = (conversationId: string, lease = alice, folderId: string | null = 'shop') => (
-    port.send({ lease, conversationId, folderId, clientRequestId: number, text: '做日报' })
-  )
+  const send = (conversationId: string, lease = alice) => port.send({ lease, conversationId, clientRequestId: number, text: '做日报' })
   return { chats, port, paths, events, open, send }
 }
 
@@ -110,9 +108,12 @@ describe('hosted conversations for scheduled tasks', () => {
     const conversationId = await open()
     chats.restart()
     const later = createHostedConversations(() => chats.port, { pathOf: async (_owner, folderId) => paths.get(folderId) ?? null })
-    const again = { lease: alice, conversationId, clientRequestId: number, text: '继续' }
-    expect(await later.send({ ...again, folderId: 'gone' })).toEqual({ outcome: 'not-sent', reason: 'folder-unavailable' })
-    expect(await later.send({ ...again, folderId: 'shop' })).toEqual({ outcome: 'accepted' })
+    const again = { lease: alice, conversationId }
+    expect(await later.reconnect({ ...again, folderId: 'gone' })).toEqual({ ok: false, reason: 'folder-unavailable' })
+    expect(await later.reconnect({ ...again, conversationId: 'missing', folderId: null })).toMatchObject({ ok: false })
+    expect(await later.reconnect({ ...again, folderId: 'shop' })).toEqual({ ok: true })
+    expect(chats.turns).toHaveLength(0)
+    expect(await later.send({ ...again, clientRequestId: number, text: '继续' })).toEqual({ outcome: 'accepted' })
     expect(await send('missing')).toMatchObject({ outcome: 'not-sent' })
     expect(chats.turns).toHaveLength(1)
   })
@@ -161,8 +162,9 @@ describe('hosted conversations for scheduled tasks', () => {
     const events: AutomationConversationEvent[] = []
     const unsubscribe = port.subscribe((event) => events.push(event))
     const input = { lease: alice, title: '日报', providerId: 'codex', folderId: null }
-    const message = { lease: alice, conversationId: 'any', folderId: null, clientRequestId: number, text: '做日报' }
+    const message = { lease: alice, conversationId: 'any', clientRequestId: number, text: '做日报' }
     expect(await port.open(input)).toEqual({ ok: false, reason: 'ai-unavailable' })
+    expect(await port.reconnect({ ...message, folderId: null })).toEqual({ ok: false, reason: 'ai-unavailable' })
     expect(await port.send(message)).toEqual({ outcome: 'not-sent', reason: 'ai-unavailable' })
     await expect(port.stop(message)).rejects.toThrow('没有确认停下')
     for (const chats of [first, second]) {
