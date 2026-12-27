@@ -132,7 +132,7 @@ function createFakeCanvas() {
     for (const listener of listeners) listener(event)
   }
   return {
-    service, projects, turns, assets, listeners, addProject, emit,
+    service, projects, deleted, turns, assets, listeners, addProject, emit,
     /** 一轮里的第几张变成什么样，跟主进程一样整轮发一次。 */
     settle(turnId: string, change: Partial<CanvasOutput>, index = 0): CanvasTurn {
       const at = turns.findIndex((turn) => turn.turnId === turnId)
@@ -375,6 +375,29 @@ describe('canvas controller, an older copy of the same board in the folder that 
     expect(controller.getState().projects.map(({ name, nodeCount }) => [name, nodeCount])).toEqual([['海报', 1], ['海报（刚才画的）', 4]])
   })
 
+  it('is never deleted while its new file is still empty, however often delete is pressed', async () => {
+    const { fake, controller, toasts, texts, nodes, projectId, backup } = await openConflict()
+    const save = fake.service.saveProject.getMockImplementation()!
+    fake.service.saveProject.mockImplementation(async (input) => input.projectId === projectId ? save(input) : uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。'))
+    for (let press = 0; press < 3; press += 1) {
+      await controller.board.remove()
+      await settleWork()
+    }
+    expect(fake.service.deleteProject).not.toHaveBeenCalled()
+    expect(controller.getState()).toMatchObject({ section: 'board', unsaved: [{ name: '海报（刚才画的）' }] })
+    expect(nodes().map(({ id }) => id)).toEqual(['a', 'b', 'c', 'd'])
+    expect(texts()).toEqual(Array.from({ length: 3 }, () => '没有存上，请看看硬盘空间，再试一次。'))
+    // 有地方了再删，撤销拿回来的是手上那四格。
+    fake.service.saveProject.mockImplementation(save)
+    await controller.board.remove()
+    expect(fake.projects.get(projectId)).toEqual(backup)
+    toasts.at(-1)!.onAction!()
+    await settleWork()
+    expect(controller.getState().section).toBe('board')
+    expect(nodes().map(({ id }) => id)).toEqual(['a', 'b', 'c', 'd'])
+    expect(controller.countUnsaved()).toBe(0)
+  })
+
   it('gives every one of them a name of its own', async () => {
     const { fake, controller, projectId, draw } = await openConflict()
     fake.addProject('海报（刚才画的）')
@@ -408,6 +431,60 @@ describe('canvas controller, an older copy of the same board in the folder that 
     expect(fake.service.checkOutput).toHaveBeenCalledWith(expect.objectContaining({ turnId: turn.turnId, projectId }))
     fake.settle(turn.turnId, { status: 'done', assetId: 'asset-late' })
     expect(nodes().map(({ assetId }) => assetId)).toContain('asset-late')
+  })
+})
+
+describe('canvas controller, taking back a deleted board', () => {
+  async function openDrawn() {
+    const opened = await open()
+    const { fake, controller } = opened
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    const add = (id: string) => controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', id, { x: 0, y: 0 }, { text: id })], []) }))
+    add('a')
+    await settleWork()
+    // 真的那一头删掉、拿回来各算改一次，删掉的不能存也读不出来。
+    const save = fake.service.saveProject.getMockImplementation()!
+    const read = fake.service.openProject.getMockImplementation()!
+    const change = (id: string) => fake.projects.set(id, { ...fake.projects.get(id)!, revision: fake.projects.get(id)!.revision + 1 })
+    const gone = () => uiErr('NOT_FOUND', '没有找到这个画布，可能已经删掉了。')
+    fake.service.deleteProject.mockImplementation(async (input) => { change(input.projectId); fake.deleted.add(input.projectId); return uiOk(null) })
+    fake.service.saveProject.mockImplementation(async (input) => fake.deleted.has(input.projectId) ? gone() : save(input))
+    fake.service.openProject.mockImplementation(async (input) => fake.deleted.has(input.projectId) ? gone() : read(input))
+    const restore = fake.service.restoreProject.getMockImplementation()!
+    fake.service.restoreProject.mockImplementation(async (input) => { change(input.projectId); return restore(input) })
+    return { ...opened, projectId, add }
+  }
+
+  it('opens what was at hand again, and goes on storing it in the same file', async () => {
+    const { fake, controller, toasts, texts, nodes, projectId, add } = await openDrawn()
+    const removing = controller.board.remove()
+    // 正在删的时候又落下一笔，也不能丢。
+    await Promise.resolve()
+    add('b')
+    await removing
+    toasts.at(-1)!.onAction!()
+    await settleWork()
+    expect(nodes().map(({ id }) => id)).toEqual(['a', 'b'])
+    add('c')
+    await settleWork()
+    expect(controller.getState()).toMatchObject({ section: 'board', unsaved: [], board: { projectId, saveProblem: undefined } })
+    expect([...fake.projects.values()].map(({ name, document }) => [name, document.nodes.length])).toEqual([['海报', 3]])
+    expect(texts()).toEqual(['画布已删除'])
+  })
+
+  it('still has it when the file cannot be brought back', async () => {
+    const { fake, controller, toasts, nodes, add } = await openDrawn()
+    await controller.board.remove()
+    fake.service.restoreProject.mockImplementation(async () => uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。'))
+    toasts.at(-1)!.onAction!()
+    await settleWork()
+    add('b')
+    await settleWork()
+    expect(nodes().map(({ id }) => id)).toEqual(['a', 'b'])
+    expect(controller.countUnsaved()).toBe(0)
+    expect([...fake.projects.values()].map(({ document }) => document.nodes.length)).toEqual([1, 2])
   })
 })
 
