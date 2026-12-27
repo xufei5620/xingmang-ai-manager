@@ -1,8 +1,14 @@
+import { namePicture } from '../picked-file'
 import type { CanvasErrorCode } from '../ui-bridge/core/canvas-contract'
 
 /** 能直接给客户看的失败。没包成这个的，一律按「没读到」「没存上」说，不把系统原话交出去。 */
 export class CanvasFailure extends Error {
   constructor(readonly code: CanvasErrorCode, message: string) { super(message) }
+}
+
+/** 图片自己有问题的写出是哪一张；文件夹、硬盘的问题跟哪一张没关系，照原话说。 */
+export function nameFailure(failure: CanvasFailure, name: string): CanvasFailure {
+  return failure.code === 'PICTURE_UNSUPPORTED' ? new CanvasFailure(failure.code, namePicture(failure.message, name)) : failure
 }
 
 export const canvasMessages = {

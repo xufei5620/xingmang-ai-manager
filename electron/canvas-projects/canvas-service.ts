@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { buildCanvasVideoUrl } from '../ai-asset-protocol'
 import type { ImageResolution, MiniMaxVideoResolution } from '../ai-chat-protocol'
+import { attachmentName, describeRefusedFiles, type RefusedFile } from '../picked-file'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type {
   CanvasAssetImage, CanvasAssetSummary, CanvasClassicImportResult, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasFeatures,
@@ -10,7 +11,7 @@ import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createCanvasBoardStore, withoutRunning, type ListedBoard } from './canvas-board-store'
 import { attachClassicPictures, classicCanvasName, convertClassicCanvas, type ClassicCanvasProject } from './canvas-classic-import'
 import { canvasRevision, findCanvasCover, maximumCanvasNameLength, maximumCanvasNodes, type StoredCanvasProject } from './canvas-document'
-import { CanvasFailure, canvasMessages } from './canvas-failure'
+import { CanvasFailure, canvasMessages, nameFailure } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
 import { createCanvasGeneration, type CanvasAccount, type NewOutput, type NewTurn } from './canvas-generation'
 import { createCanvasLibrary, maximumPictureBytes, type CanvasPicture } from './canvas-library'
@@ -533,25 +534,29 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (paths.length > 50) throw new CanvasFailure('LIMIT_REACHED', '一次最多选 50 张。')
       if (!account.isCurrent()) throw new Error('账号正在切换')
       const assets: CanvasAssetSummary[] = []
-      let refused: CanvasFailure | null = null
-      const reasons = new Set<string>()
+      const refused: RefusedFile[] = []
+      const failures: CanvasFailure[] = []
       for (const filePath of paths) {
+        const shown = attachmentName(filePath)
         try {
           const { name, bytes } = await options.dialogs.readPicture(filePath)
           assets.push(await addPicture(account, bytes, readPictureTitle(name), 'imported'))
         } catch (error) {
           if (!(error instanceof CanvasFailure)) throw error
-          refused = error
-          reasons.add(error.message)
+          failures.push(error)
+          refused.push({ name: shown, reason: nameFailure(error, shown).message })
         }
       }
       // 选了一大堆都不行时，全念出来一条提示放不下。
-      const reason = [...reasons].slice(0, 2).join('')
-      if (!assets.length && refused) throw new CanvasFailure(refused.code, reason)
+      if (!assets.length && failures.length) throw new CanvasFailure(failures[failures.length - 1].code, [...new Set(refused.map(({ reason }) => reason))].slice(0, 2).join(''))
+      // 文件夹、硬盘出了问题的不能说成图片打不开。
+      const reason = failures.find(({ code }) => code !== 'PICTURE_UNSUPPORTED')?.message ?? describeRefusedFiles(refused)
       return { assets, skipped: paths.length - assets.length, ...(reason && { skippedReason: reason }) }
     }),
     importPictureBytes: ({ name, bytes }) => write('import-bytes', (account) => (
-      addPicture(account, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), readPictureTitle(name), 'imported')
+      addPicture(account, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), readPictureTitle(name), 'imported').catch((error: unknown) => {
+        throw error instanceof CanvasFailure ? nameFailure(error, attachmentName(name)) : error
+      })
     )),
     exportPictures: ({ assetIds }) => write('export', async (account) => {
       if (assetIds.length === 1) {

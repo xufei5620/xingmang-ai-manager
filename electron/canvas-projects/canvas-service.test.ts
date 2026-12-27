@@ -646,10 +646,14 @@ describe('canvas service: pictures in and out', () => {
     fixture.dialogs.readPicture.mockImplementation(async (filePath) => ({ name: filePath, bytes: filePath === 'b.png' ? await solidPng(6, 4) : Buffer.from('not a picture') }))
     fixture.dialogs.pickPictures.mockResolvedValue(['a.gif', 'b.png', 'c.txt'])
     expect(dataOf(await service.importPictures({ source: 'files', multiple: true }))).toMatchObject({
-      assets: [{ title: 'b' }], skipped: 2, skippedReason: '这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
+      assets: [{ title: 'b' }], skipped: 2, skippedReason: '“a.gif”等 2 张打不开。',
     })
+    fixture.dialogs.pickPictures.mockResolvedValue(['b.png', 'c.txt'])
+    expect(dataOf(await service.importPictures({ source: 'files', multiple: true })).skippedReason).toBe('“c.txt”打不开，请换成 PNG、JPG 或 WebP 再试。')
     fixture.dialogs.pickPictures.mockResolvedValue(['a.gif'])
-    expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
+    const customerMessage = '“a.gif”打不开，请换成 PNG、JPG 或 WebP 再试。'
+    expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED', customerMessage } })
+    expect(await service.importPictureBytes({ name: 'a.gif', bytes: Buffer.from('not a picture') })).toMatchObject({ ok: false, error: { customerMessage } })
   })
 
   it('goes on after a picture that could not be stored and says how many are there', async () => {

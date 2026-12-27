@@ -1404,6 +1404,15 @@ describe('attachments', () => {
     expect(view('talk-1')?.attachments).toEqual([])
   })
 
+  it('adds the good files and says which one was left out', async () => {
+    const { session, selectAttachments, notes } = await openWithPicture()
+    const { data } = await selectAttachments() as { data: object }
+    selectAttachments.mockResolvedValueOnce(uiOk({ ...data, skippedReason: '“b.png”是空文件，没有内容。' }) as never)
+    await session.addAttachments(null, 'dialog')
+    expect(session.getState().homeAttachments).toEqual([picture])
+    expect(notes).toEqual(['“b.png”是空文件，没有内容。'])
+  })
+
   it('asks for text only when the model cannot look at pictures', async () => {
     const { session, selectAttachments } = await openWithPicture()
     session.changeHomeSelection({ modelId: 'codex-small' })

@@ -1640,10 +1640,10 @@ describe('canvas controller, single pages', () => {
     fake.service.importPictures.mockResolvedValueOnce(uiOk({ assets: [sampleAsset('a')], skipped: 2 }))
     await controller.assets.upload()
     controller.board.create()
-    fake.service.importPictureBytes.mockResolvedValueOnce(uiErr('PICTURE_UNSUPPORTED', '这张图片打不开，请换成 PNG、JPG 或 WebP 再试。'))
+    fake.service.importPictureBytes.mockResolvedValueOnce(uiErr('PICTURE_UNSUPPORTED', '“a.gif”打不开，请换成 PNG、JPG 或 WebP 再试。'))
     await controller.board.importPictures([new File(['x'], 'a.gif', { type: 'image/gif' }), new File(['x'], 'b.png', { type: 'image/png' })], { x: 0, y: 0 })
     expect(texts()).toEqual([
-      '已保存 3 张，还有 2 张没有存成', '有 2 张没有加进来。只能放 PNG、JPG 或 WebP，每张 64 MB 以内。', '有 1 张没有加进来。这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
+      '已保存 3 张，还有 2 张没有存成', '有 2 张没有加进来。只能放 PNG、JPG 或 WebP，每张 64 MB 以内。', '“a.gif”打不开，请换成 PNG、JPG 或 WebP 再试。',
     ])
   })
 
@@ -1679,22 +1679,23 @@ describe('canvas controller, single pages', () => {
     Object.defineProperty(large, 'size', { value: 64 * 1024 * 1024 + 1 })
     const locked = new File(['x'], 'locked.png', { type: 'image/png' })
     Object.defineProperty(locked, 'arrayBuffer', { value: async () => { throw new Error('locked') } })
-    for (const files of [[empty], [large], [locked], [good, empty], [empty, large, locked]]) await controller.board.importPictures(files, at)
+    for (const files of [[empty], [large], [locked], [good, empty], [empty, good, large, locked], [empty, large, locked]]) await controller.board.importPictures(files, at)
     expect(texts()).toEqual([
       '“empty.png”是空文件，没有内容。',
       '“large.png”超过 64 MB，请更换较小的图片。',
       '“locked.png”无法读取，可能已被移走、正被其他程序使用，或没有权限。',
-      '有 1 张没有加进来。“empty.png”是空文件，没有内容。',
+      '“empty.png”是空文件，没有内容。',
+      '“empty.png”等 3 张打不开。',
       '“empty.png”是空文件，没有内容。“large.png”超过 64 MB，请更换较小的图片。',
     ])
-    expect(fake.service.importPictureBytes).toHaveBeenCalledTimes(1)
+    expect(fake.service.importPictureBytes).toHaveBeenCalledTimes(2)
   })
 
   it('passes on why a picked picture was left out', async () => {
     const { fake, texts, controller } = await open()
     fake.service.importPictures.mockResolvedValueOnce(uiOk({ assets: [sampleAsset('a')], skipped: 1, skippedReason: '“b.png”是空文件，没有内容。' }))
     await controller.assets.upload()
-    expect(texts()).toEqual(['有 1 张没有加进来。“b.png”是空文件，没有内容。'])
+    expect(texts()).toEqual(['“b.png”是空文件，没有内容。'])
   })
 
   describe('a board that is full', () => {

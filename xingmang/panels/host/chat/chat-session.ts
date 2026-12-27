@@ -834,8 +834,9 @@ export function createChatSession(options: ChatSessionOptions) {
       if (started !== generation) return
       picking.delete(id)
       if (!result.ok) return notify(result.error.customerMessage)
-      const { added } = result.data
+      const { added, skippedReason } = result.data
       if (added.length > 0) changeAttachments(id, (current) => [...current, ...added])
+      if (skippedReason) notify(skippedReason)
     },
 
     removeAttachment(id: string | null, attachmentId: string) {

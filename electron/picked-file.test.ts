@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { describePickedPicture, inspectPickedFile, PickedPictureError } from './picked-file'
+import { describePickedPicture, describeRefusedFiles, inspectPickedFile, namePicture, PickedPictureError } from './picked-file'
 import { RuntimeLogStore } from './runtime-log'
 
 const limit = 20 * 1024 * 1024
@@ -38,6 +38,19 @@ describe('a picked file that cannot be used', () => {
   it('names the file to the customer only, without its folder', () => {
     const error = new PickedPictureError('empty', path.join(folder, 'a.png'), limit)
     expect(error).toMatchObject({ message: '有图片是空文件，没有内容。', customerMessage: '“a.png”是空文件，没有内容。' })
+  })
+
+  it('puts the name where a sentence only spoke of a picture', () => {
+    expect(['该文件不是可用的图片。', '这张图片打不开。', '图片太大了。', '硬盘空间不足。'].map((message) => namePicture(message, '$&.png')))
+      .toEqual(['“$&.png”不是可用的图片。', '“$&.png”打不开。', '“$&.png”太大了。', '硬盘空间不足。'])
+  })
+
+  it('says why for one file, and only how many for more', () => {
+    const refused = (name: string) => ({ name, reason: `“${name}”是空文件，没有内容。` })
+    expect(describeRefusedFiles([])).toBeUndefined()
+    expect(describeRefusedFiles([refused('a.png')])).toBe('“a.png”是空文件，没有内容。')
+    expect(describeRefusedFiles([refused('a.png'), refused('b.png'), refused('c.png')])).toBe('“a.png”等 3 张打不开。')
+    expect(describeRefusedFiles([refused('a.zip'), refused('b.png')], '个文件')).toBe('“a.zip”等 2 个文件打不开。')
   })
 
   it('leaves the file name out of the log and out of the exported feedback', async () => {

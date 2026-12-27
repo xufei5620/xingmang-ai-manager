@@ -8,7 +8,7 @@ import { createGroupChatService } from '../../group-chat/service'
 import { GroupChatError, groupChatFailure, groupChatLimits, toGroupChatError, type GroupChatResult } from '../../group-chat/types'
 import type { GroupChatDomainService } from '../../ui-bridge/core/group-chat-contract'
 import { buildGroupChatMessages, unwrapMessages } from '../../message-center/source-messages'
-import { PickedPictureError } from '../../picked-file'
+import { describeRefusedFiles, PickedPictureError, type RefusedFile } from '../../picked-file'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 用例里换成假的：不开窗口，不碰系统的选择框。 */
@@ -119,17 +119,20 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
         if (!lease) throw new GroupChatError('UNAUTHENTICATED')
         const remaining = groupChatLimits.images - attached
         if (remaining <= 0) throw new GroupChatError('INVALID_INPUT', `最多附加 ${groupChatLimits.images} 张图片`)
-        const images = await (source === 'paste'
-          ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images)
-          : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images)
+        const refused: RefusedFile[] = []
+        const stored = await (source === 'paste'
+          ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images, (file) => refused.push(file))
+          : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images, (file) => refused.push(file))
         ).catch((error: unknown) => {
           if (error instanceof PickedPictureError) throw new GroupChatError('INVALID_INPUT', error.customerMessage)
           throw new GroupChatError('INVALID_INPUT', error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '图片无法读取，请重新选择')
         })
-        return Promise.all(images.map(async ({ assetId, mimeType }, index) => {
+        const images = await Promise.all(stored.map(async ({ assetId, mimeType }, index) => {
           const uri = await chatAttachments.readDataUri(lease.userId, assetId)
           return { attachmentId: assetId, name: `图片 ${attached + index + 1}`, kind: 'image' as const, mimeType, sizeBytes: Math.floor((uri.length - uri.indexOf(',') - 1) * 3 / 4) }
         }))
+        const skippedReason = describeRefusedFiles(refused)
+        return { images, ...(skippedReason ? { skippedReason } : {}) }
       }),
       async showInFolder(input) {
         const found = await service.locate(input)
