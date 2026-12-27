@@ -19,7 +19,15 @@ describe('wrapped secrets', () => {
     expect(redactWrappedSecrets(`{\\"token\\":\\"${value}`)).not.toContain(value)
   })
 
+  it('hides a value with real line breaks in it up to its closing quote', () => {
+    for (const quote of ['\\"', '\\u0022', '&quot;']) {
+      const text = `{${quote}password${quote}:${quote}first\n${value}\r\nlast${quote},${quote}port${quote}:1}\nafter`
+      expect(redactWrappedSecrets(text), quote).toBe(`{${quote}password${quote}:${quote}[REDACTED]${quote},${quote}port${quote}:1}\nafter`)
+    }
+  })
+
   it('stops a cut-off value at the end of its line', () => {
+    expect(redactWrappedSecrets(`{\\"token\\":\\"${value}\n请回复「同意 3」或「拒绝 3」。`)).toBe('{\\"token\\":\\"[REDACTED]\n请回复「同意 3」或「拒绝 3」。')
     expect(redactWrappedSecrets(`{\\"token\\":\\"${value}\n后面的讲解`)).toBe('{\\"token\\":\\"[REDACTED]\n后面的讲解')
   })
 
@@ -40,6 +48,8 @@ describe('wrapped secrets', () => {
     const started = Date.now()
     expect(redactWrappedSecrets(encodeURIComponent('密').repeat(600_000))).toBe('[REDACTED]')
     expect(redactWrappedSecrets('A'.repeat(6_000_000))).toBe('[REDACTED]')
+    redactWrappedSecrets('{\\"token\\":\\\\"a\n'.repeat(50_000))
+    redactWrappedSecrets('token&quot;:&quot;\\'.repeat(50_000))
     expect(redactWrappedSecrets('\\u0061'.repeat(200_000))).not.toContain('aaaa')
     expect(Date.now() - started).toBeLessThan(5_000)
     expect(cutAtBreak(`one two ${value}`, 12)).toBe('one two')

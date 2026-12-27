@@ -951,6 +951,10 @@ describe('codex-remote-service helpers', () => {
     expect(inspectCommandDisplay('command', { command: `echo ${apiKey}` }, display)).toBe('hidden')
     expect(inspectCommandDisplay('command', { command: 'curl -d "{\\"token\\":\\"ab; rm -rf ~/important' }, display)).toBe('hidden')
     expect(inspectCommandDisplay('command', { command: `echo ${Buffer.from(apiKey).toString('base64')} | base64 -d` }, display)).toBe('hidden')
+    // Where a command runs decides what it does, so the folder has to be readable too.
+    expect(inspectCommandDisplay('command', { command: 'npm test', cwd: '/Users/alice/projects/demo' }, display)).toBe('full')
+    expect(inspectCommandDisplay('command', { command: 'npm test', cwd: `/tmp/${apiKey}` }, display)).toBe('hidden')
+    expect(inspectCommandDisplay('command', { command: 'npm test', cwd: `/tmp/${'d'.repeat(300)}` }, display)).toBe('too-long')
     // The home folder written as ~ and ordinary escapes still mean the same thing.
     expect(inspectCommandDisplay('command', { command: `cat /Users/alice/a.txt | sed 's/a\\/b/c\\n/'` }, display)).toBe('full')
     expect(inspectCommandDisplay('network', { networkApprovalContext: npmRegistry }, display)).toBe('full')
@@ -3895,6 +3899,9 @@ describe('codex-remote-service approvals', () => {
     channel.handlers?.onInbound(text(alice, '同意'))
     expect((await hiding).result).toEqual({ decision: 'decline' })
     await vi.waitFor(() => expect(channel.texts()).toContain('Codex 请求运行的命令中含有密钥等需要隐去的内容，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。'))
+    expect(approvalsSent(channel)).toHaveLength(0)
+    const elsewhere = codex.ask('item/commandExecution/requestApproval', { ...commandRequest, itemId: 'i1b', cwd: '/tmp/token=Zq8xW2mN4pR7tY1u' })
+    expect((await elsewhere).result).toEqual({ decision: 'decline' })
     expect(approvalsSent(channel)).toHaveLength(0)
     // A reason cut off inside a value hides itself, not the command and the line below it.
     const next = codex.ask('item/commandExecution/requestApproval', { ...commandRequest, itemId: 'i2', reason: '需要 {\\"token\\":\\"abcdef' })
