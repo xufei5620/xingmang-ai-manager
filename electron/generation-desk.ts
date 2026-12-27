@@ -805,7 +805,11 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     /** Before an exit, and as RecoveryTakeoverOptions.hasActiveGeneration before a change of media folder. */
     hasActiveRequests: () => [...desks.values()].some((desk) => desk.active.size > 0 || desk.recovering.size > 0),
     /** Works, or the task numbers needed to fetch them, that would be gone for good after quitting. */
-    countUnsavedResults: () => [...desks.values()].reduce((total, desk) => total + desk.volatile.size, 0),
+    countUnsavedResults: () => {
+      // An earlier login of the same person that still has something on its way shares this list with the current one.
+      const lists = new Set([...desks.values()].map((desk) => desk.volatile))
+      return [...lists].reduce((total, list) => total + list.size, 0)
+    },
   }
 }
 
