@@ -1,6 +1,7 @@
 import { activeProviderIds, cliCatalog, type ProviderId } from './catalog'
 import { connectionCheckLayerLabels, type ConnectionCheckLayer } from './connection-check'
 import type { DiagnosticState, DiagnosticsReport } from './diagnostics'
+import { uiPageNames } from './ui-page-names'
 
 /**
  * 反馈报告里「最近一次自检」那段的纯函数构造器。客服拿到报告之后要回答的第二
@@ -44,7 +45,9 @@ const stateLabels: Readonly<Record<DiagnosticState, string>> = {
 
 // 新界面的「检查」页一打开就自动查，页上叫「开始检查」的只有要花额度的「Codex 干活检查」，
 // 所以不写按钮名，只说打开、等它查完（第二十六批 C）。
-const NOT_CHECKED = '还没做过自检，可以在软件里打开「检查」页，等它查完再导出一份报告。'
+function notChecked(): string {
+  return `还没做过自检，可以在软件里打开${uiPageNames().checks}，等它查完再导出一份报告。`
+}
 
 /**
  * 隔夜的结果照发无妨——用户往往是先检查、隔天才想起来找客服；但客服得知道这
@@ -116,7 +119,7 @@ export function buildFeedbackSelfCheckLines(input: FeedbackSelfCheckInput): stri
     record: readConnectionQuietly(provider, input.readConnection),
   }))
   const checked = connections.filter((entry) => entry.record)
-  if (!input.report && !checked.length) return [NOT_CHECKED]
+  if (!input.report && !checked.length) return [notChecked()]
 
   const lines: string[] = []
   if (input.report) {
@@ -124,7 +127,7 @@ export function buildFeedbackSelfCheckLines(input: FeedbackSelfCheckInput): stri
     lines.push(`检查时间: ${generatedAt}${ageSuffix(generatedAt, input.now)}`)
     for (const item of input.report.items) lines.push(diagnosticLine(item, redact))
   } else {
-    lines.push('检查时间: 还没在「检查」页做过检查')
+    lines.push(`检查时间: 还没在${uiPageNames().checks}做过检查`)
   }
   // 一个都没自检过时不铺四行「未自检」：那只会让报告显得更长而不是更清楚。
   if (checked.length) {

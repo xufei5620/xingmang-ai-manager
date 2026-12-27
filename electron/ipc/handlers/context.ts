@@ -24,6 +24,7 @@ import type { IpcInvokeChannel } from '../../ipc-channel-policy'
 import { createExternalShellLauncher, type ExternalShellLauncher } from '../../system-shell'
 import type { AccountStartupGate } from '../../account-startup-gate'
 import { createSensitiveClipboard, type SensitiveClipboard } from '../../sensitive-clipboard'
+import { uiPageNames } from '../../ui-page-names'
 import { parseAccountRevokeKeyId } from '../parsers/account-keys'
 import type { IpcRegistrationOptions } from '../../ipc'
 import type { DetectionFailureLogLine } from './detection-failures'
@@ -228,7 +229,7 @@ export function createIpcHandlerContext(
         // 才清掉坏记录照常签，免得以后每次都卡在这里。
         selection?.assertSession()
         if (!explicit || confirmation) {
-          throw new Error('未能读取该工具原有的额度设置，本次未自动签发新密钥。请前往「个人中心 › 密钥管理」确认其额度，再点击「重新写入密钥」完成更换。')
+          throw new Error(`未能读取该工具原有的额度设置，本次未自动签发新密钥。${uiPageNames().keys.resetUnreadableLimit}。`)
         }
         await keyReplacements.reset().catch(() => undefined)
         pending = null

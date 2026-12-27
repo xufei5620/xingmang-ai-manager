@@ -1,8 +1,10 @@
+import { uiPageNames } from './ui-page-names'
+
 // 终端里的 AI 工具退出后打给用户看的两行中文（Windows、macOS 与 Linux 共用一份）。
 // 各家 CLI 的退出码含义不一，非零只说「可能是意外退出」，不下结论。
 export const cliExitHintLines = {
-  normal: ['AI 工具已退出。', '如需继续对话，请返回星芒点击「继续对话」；此窗口可直接关闭。'],
-  unexpected: ['AI 工具可能已意外退出。', '请返回星芒点击「检查」；如需联系客服，请暂时保留此窗口。'],
+  get normal() { return ['AI 工具已退出。', `${uiPageNames().resume}；此窗口可直接关闭。`] },
+  get unexpected() { return ['AI 工具可能已意外退出。', `请返回星芒${uiPageNames().openChecks}；如需联系客服，请暂时保留此窗口。`] },
 } as const
 
 // macOS 上终端进不去或读不出项目文件夹时，替掉系统那句英文「Operation not permitted」。

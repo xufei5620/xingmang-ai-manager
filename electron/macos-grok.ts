@@ -10,6 +10,7 @@ import type {
   NativeCliResolvedSymbolicLinkTarget,
   NativeCliSymbolicLinkIdentity,
 } from './native-cli-uninstall'
+import { uiPageNames } from './ui-page-names'
 
 const xaiTeamId = '5Y6N3AJ54S'
 const grokReleaseVersionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,126})?(?:\+[0-9A-Za-z][0-9A-Za-z.-]{0,126})?$/
@@ -644,7 +645,7 @@ export async function runDarwinGrokPostInstallTransaction<T>(
       const rollbackError: unknown = failed.reason
       const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
       throw new GrokLinkRollbackError(
-        'Grok CLI 旧版本回滚失败，工具当前可能无法打开。请在首页重新安装；如仍失败，请联系客服。',
+        `Grok CLI 旧版本回滚失败，工具当前可能无法打开。请${uiPageNames().tools}重新安装；如仍失败，请联系客服。`,
         { cause: new Error(detail, { cause: error }) },
       )
     }

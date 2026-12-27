@@ -103,6 +103,8 @@ const valueImportable = [
   'electron/subscription-summary',
   // 「换成新版 Node.js」要和主进程用同一把尺子判断 Node.js 认不认证书（第十八批 4）。
   'electron/system-certificate-trust',
+  // 提示里的页名和按钮名，1.0 和经典界面各一套；渲染层里一直是经典那套。只 import 类型。
+  'electron/ui-page-names',
   'electron/usage-date-range',
   'electron/versions',
   // 视频剪辑「一句话出片」的分镜上限和读回答，主进程和剪辑页共用一份；文件本身什么都不 import。

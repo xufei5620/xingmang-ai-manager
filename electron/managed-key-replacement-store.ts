@@ -17,6 +17,7 @@
 import path from 'node:path'
 import { isRecord } from './input-guards'
 import { ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
+import { uiPageNames } from './ui-page-names'
 
 const storeLabel = '密钥换新记录'
 const MAX_BYTES = 64 * 1024
@@ -47,7 +48,7 @@ export class ManagedKeyReplacementUnreadableError extends Error {
 }
 
 /** 撤销时记录读坏了：「稍后再试」没用，得先让用户亲手重新写入一次 Key 把坏记录清掉。 */
-export const managedKeyReplacementUnreadableRevokeMessage = '无法读取此前记录的密钥额度设置，本次未撤销。请前往「个人中心 › 密钥管理」确认各工具的额度，点击「重新写入密钥」后再返回撤销。'
+export const managedKeyReplacementUnreadableRevokeMessage = `无法读取此前记录的密钥额度设置，本次未撤销。${uiPageNames().keys.resetBeforeRevoke}。`
 
 interface StoredReplacements {
   version: 1

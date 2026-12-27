@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { commandEnvironment, runCommand } from './command-runner'
 import { platformCapabilitiesFor } from './platform-capabilities'
+import { uiPageNames } from './ui-page-names'
 
 /**
  * macOS ships `/usr/bin/git` and `/usr/bin/python3` on every machine, but they
@@ -141,7 +142,7 @@ export function commandLineToolsShimNotice(command: 'git' | 'python3'): string {
   // git 那一句指向首页的「安装 Git」按钮：点了由本软件弹出苹果的安装窗口（第十六批 2），
   // 不用再叫客户开终端。python3 没有按钮，装法照旧。
   if (command === 'git') {
-    return 'macOS 自带的 git 需先安装苹果的「命令行开发者工具」才能使用：请点击首页「运行环境」中的「安装 Git」，Mac 将弹出苹果的安装窗口'
+    return `macOS 自带的 git 需先安装苹果的「命令行开发者工具」才能使用：${uiPageNames().installGit}，Mac 将弹出苹果的安装窗口`
   }
   return `macOS 自带的 ${command} 需先安装「命令行开发者工具」才能使用：请在「终端」中运行 xcode-select --install，或通过 Homebrew 另行安装`
 }
