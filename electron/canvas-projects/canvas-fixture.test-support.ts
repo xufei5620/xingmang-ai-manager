@@ -5,7 +5,7 @@ import { deflateSync } from 'node:zlib'
 import { vi } from 'vitest'
 import { createActiveIdentityReader } from '../active-identity'
 import { readDiskSpace } from '../disk-space'
-import { createGenerationDesk } from '../generation-desk'
+import { createGenerationDesk, type GenerationDesk } from '../generation-desk'
 import { createRecoveryInbox } from '../recovery-inbox'
 import { createCanvasFolders, createSessionCache } from './canvas-folder'
 import { encodePng } from './canvas-pixels'
@@ -63,10 +63,11 @@ export async function canvasFixture(options: { readonly siteId?: 'solov' | 'solo
     getSessionRevision: () => state.revision,
     getSessionState: () => ({ authenticated: true, account: { userId: state.userId } }),
   })
+  const desks: GenerationDesk[] = []
   const inbox = createRecoveryInbox({
     userData, identities, assertReady() {}, resolveLegacyVideo: async (): Promise<string> => { throw new Error('none') },
     media: { localVolumes: async () => [path.parse(base).root] },
-    takeover: { hasClassicWork: () => false, hasActiveGeneration: () => false, mayAlreadyBeStored: async () => false },
+    takeover: { hasClassicWork: () => false, hasActiveGeneration: () => desks.some((desk) => desk.hasActiveRequests()), mayAlreadyBeStored: async () => false },
   })
   const mediaRoot = path.join(base, '素材')
   await inbox.takeOver(state.userId)
@@ -77,11 +78,15 @@ export async function canvasFixture(options: { readonly siteId?: 'solov' | 'solo
   /** 没人看着时才排的队。画布全是客户自己点的，叫到它就是错了。 */
   const limiter = { acquire: vi.fn(async () => undefined) }
   const readSpace = vi.fn(readDiskSpace)
-  const openDesk = () => createGenerationDesk({ capture, now, limiter, readSpace })
+  const openDesk = () => {
+    const desk = createGenerationDesk({ capture, now, limiter, readSpace })
+    desks.push(desk)
+    return desk
+  }
   return {
-    base, userData, state, inbox, capture, openFolder, now, limiter, readSpace, openDesk,
+    base, userData, mediaRoot, state, inbox, capture, openFolder, now, limiter, readSpace, openDesk,
     folder: () => openFolder(state.userId),
-    account: () => path.join(mediaRoot, realmId, 'user-' + state.userId),
+    account: (root = mediaRoot) => path.join(root, realmId, 'user-' + state.userId),
     /** 同一个人退出又登录，或者换成别人。以前拿到的都作废。 */
     async switchAccount(userId = state.userId) {
       state.revision += 1
