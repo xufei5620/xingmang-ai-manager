@@ -99,6 +99,40 @@ describe('connecting a mailbox', () => {
     expect(bench.disk.files.size).toBe(0)
   })
 
+  it('never contacts anybody with an address that belongs to another provider, and says which one', async () => {
+    const bench = await createMailBench()
+    const refused = {
+      gmail: {
+        'abc@163.com': '这是 163 邮箱的地址，请选择 163 邮箱', ' ABC@126.com ': '这是 126 邮箱的地址，请选择 163 邮箱', 'abc@foxmail.com': '这是 Foxmail 邮箱的地址，请选择 QQ 邮箱', 'abc@me.com': '这是 iCloud 的地址，请选择 iCloud',
+        'abc@outlook.com': '暂不支持 Outlook 邮箱', 'abc@Hotmail.com': '暂不支持 Outlook 邮箱', 'abc@live.com': '暂不支持 Outlook 邮箱', 'abc@msn.com': '暂不支持 Outlook 邮箱', 'abc@vip.163.com': '暂不支持 163 VIP 邮箱',
+      },
+      qq: { 'abc@163.com': '这是 163 邮箱的地址，请选择 163 邮箱', 'abc@gmail.com': '这是 Gmail 的地址，请选择 Gmail', 'abc@company.example': '请输入 QQ 邮箱的地址', 'abc': '请输入完整的邮箱地址' },
+      netease: { 'abc@qq.com': '这是 QQ 邮箱的地址，请选择 QQ 邮箱', 'abc@company.example': '请输入 163 邮箱的地址' },
+      icloud: { 'abc@163.com': '这是 163 邮箱的地址，请选择 163 邮箱', 'abc@company.example': '请输入 iCloud 的地址' },
+    } as const
+    for (const providerId of ['gmail', 'qq', 'netease', 'icloud'] as const) {
+      for (const [address, message] of Object.entries(refused[providerId])) {
+        expect(await bench.service.connectMailbox({ providerId, address, credential }), address).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', customerMessage: message } })
+      }
+    }
+    for (const server of Object.values(bench.servers)) expect([server.hosts, server.commands]).toEqual([[], []])
+    expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
+    expect(bench.disk.files.size).toBe(0)
+  })
+
+  it('still connects a company address that lives at Google', async () => {
+    const bench = await createMailBench()
+    unwrap(await bench.service.connectMailbox({ providerId: 'gmail', address: 'lin@company.example', credential }))
+    expect(bench.servers.gmail.hosts).toEqual(['imap.gmail.com'])
+  })
+
+  it('calls the code what the page calls it when its format is wrong', async () => {
+    const bench = await createMailBench()
+    for (const [providerId, name] of [['qq', '授权码'], ['netease', '授权码'], ['icloud', 'App 专用密码'], ['gmail', '应用专用密码']] as const) {
+      expect(await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'abc' })).toMatchObject({ ok: false, error: { customerMessage: `${name}格式不正确，请重新复制` } })
+    }
+  })
+
   it('says what to do next when it cannot connect', async () => {
     const bench = await createMailBench()
     async function sayFor(providerId: 'qq' | 'netease' | 'icloud' | 'gmail', change: { greeting?: string; login?: string }) {

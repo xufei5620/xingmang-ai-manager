@@ -1,14 +1,14 @@
 import type { ConnectionOptions } from 'node:tls'
-import type { MailProviderId } from '../ui-bridge/core/mail-contract'
+import { MAIL_DOMAINS, type MailProviderId } from '../ui-bridge/core/mail-contract'
 
 interface MailProvider {
   readonly name: string
   /** 地址写死，客户和信里的内容都改不了（I10、I12）。 */
   readonly inboxUrl: string
   readonly credentialUrl: string
-  /** 只认这几个域名；null 是不限，公司用自己域名的 Gmail 也能接。 */
-  readonly hosts: Readonly<Record<string, string>> | null
   readonly defaultHost: string
+  /** 同一家里不走 `defaultHost` 的后缀。哪些后缀归哪一家只看契约里的 `MAIL_DOMAINS`。 */
+  readonly otherHosts?: Readonly<Record<string, string>>
   /** 那家网页上管它叫什么，跟引导页写的一样（mail-view.ts）。 */
   readonly credentialName: string
   /** 要客户先打开才能收信的那个开关，网页上的名字；没有这个开关的是 null。 */
@@ -20,18 +20,16 @@ interface MailProvider {
 export const mailProviders: Readonly<Record<MailProviderId, MailProvider>> = {
   qq: {
     name: 'QQ 邮箱', inboxUrl: 'https://mail.qq.com/', credentialUrl: 'https://mail.qq.com/', defaultHost: 'imap.qq.com', needsClientId: false, credentialName: '授权码', serviceName: 'IMAP/SMTP',
-    hosts: { 'qq.com': 'imap.qq.com', 'vip.qq.com': 'imap.qq.com', 'foxmail.com': 'imap.qq.com' },
   },
   netease: {
     name: '163 邮箱', inboxUrl: 'https://mail.163.com/', credentialUrl: 'https://mail.163.com/', defaultHost: 'imap.163.com', needsClientId: true, credentialName: '授权码', serviceName: 'IMAP/SMTP',
-    hosts: { '163.com': 'imap.163.com', '126.com': 'imap.126.com', 'yeah.net': 'imap.yeah.net' },
+    otherHosts: { '126.com': 'imap.126.com', 'yeah.net': 'imap.yeah.net' },
   },
   icloud: {
     name: 'iCloud', inboxUrl: 'https://www.icloud.com/mail/', credentialUrl: 'https://account.apple.com/', defaultHost: 'imap.mail.me.com', needsClientId: false, credentialName: 'App 专用密码', serviceName: null,
-    hosts: { 'icloud.com': 'imap.mail.me.com', 'me.com': 'imap.mail.me.com', 'mac.com': 'imap.mail.me.com' },
   },
   gmail: {
-    name: 'Gmail', inboxUrl: 'https://mail.google.com/', credentialUrl: 'https://myaccount.google.com/apppasswords', defaultHost: 'imap.gmail.com', needsClientId: false, credentialName: '应用专用密码', serviceName: null, hosts: null,
+    name: 'Gmail', inboxUrl: 'https://mail.google.com/', credentialUrl: 'https://myaccount.google.com/apppasswords', defaultHost: 'imap.gmail.com', needsClientId: false, credentialName: '应用专用密码', serviceName: null,
   },
 }
 
@@ -55,11 +53,36 @@ export function normalizeMailAddress(value: string): string | null {
   return address.length <= 254 && /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(address) ? address : null
 }
 
+function readDomain(address: string): string {
+  return address.slice(address.lastIndexOf('@') + 1).toLowerCase()
+}
+
+function isKnownDomain(domain: string): domain is keyof typeof MAIL_DOMAINS {
+  return Object.hasOwn(MAIL_DOMAINS, domain)
+}
+
+function nameAddress(name: string): string {
+  return `${name}${name.endsWith('箱') ? '' : ' '}的地址`
+}
+
+/**
+ * 地址不是选的这一家的，怎么说；是就回 null。页面在连接之前已经拦过一次（mail-view.ts），没拦住的这里照样拦。
+ * Gmail 认不出的后缀放行：公司可以把自己的域名放在谷歌那里。
+ */
+export function describeAddressProblem(providerId: MailProviderId, address: string): string | null {
+  const domain = readDomain(address)
+  if (!isKnownDomain(domain)) return providerId === 'gmail' ? null : `请输入 ${nameAddress(mailProviders[providerId].name)}`
+  const { providerId: owner, name } = MAIL_DOMAINS[domain]
+  if (owner === null) return `暂不支持 ${name}`
+  return owner === providerId ? null : `这是 ${nameAddress(name)}，请选择 ${mailProviders[owner].name}`
+}
+
+/** 地址不是这一家的就没有服务器可连，授权码也就不会交给别家。 */
 export function resolveMailHost(providerId: MailProviderId, address: string): string | null {
-  const { hosts, defaultHost } = mailProviders[providerId]
-  const domain = address.slice(address.lastIndexOf('@') + 1)
-  if (!hosts) return defaultHost
-  return Object.hasOwn(hosts, domain) ? hosts[domain] : null
+  if (describeAddressProblem(providerId, address) !== null) return null
+  const { defaultHost, otherHosts = {} } = mailProviders[providerId]
+  const domain = readDomain(address)
+  return Object.hasOwn(otherHosts, domain) ? otherHosts[domain] : defaultHost
 }
 
 /** 苹果写的是用 @ 前面那段登录，不行再用整个地址；别家都用整个地址。 */

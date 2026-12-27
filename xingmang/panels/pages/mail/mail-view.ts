@@ -1,4 +1,4 @@
-import type { MailBucket, MailItem, MailProviderId, MailReport, MailReportSummary } from '../../../core/mail-contract'
+import type { MAIL_DOMAINS, MailBucket, MailItem, MailProviderId, MailReport, MailReportSummary } from '../../../core/mail-contract'
 
 export const mailProviderIds: ReadonlyArray<MailProviderId> = ['qq', 'netease', 'icloud', 'gmail']
 
@@ -36,11 +36,67 @@ export const credentialGuides: Readonly<Record<MailProviderId, CredentialGuide>>
   },
 }
 
-/** 填的像不像授权码，先在本机看一眼。最常见的错是填成了登录密码。 */
-export function checkCredential(providerId: MailProviderId, address: string, credential: string): string | null {
+/** 跟契约里的 `MAIL_DOMAINS` 是同一份：页面只能引契约的类型，抄在这里，差一个字就编译不过。 */
+export const mailDomains: typeof MAIL_DOMAINS = {
+  'qq.com': { providerId: 'qq', name: 'QQ 邮箱' },
+  'vip.qq.com': { providerId: 'qq', name: 'QQ 邮箱' },
+  'foxmail.com': { providerId: 'qq', name: 'Foxmail 邮箱' },
+  '163.com': { providerId: 'netease', name: '163 邮箱' },
+  '126.com': { providerId: 'netease', name: '126 邮箱' },
+  'yeah.net': { providerId: 'netease', name: 'yeah.net 邮箱' },
+  'icloud.com': { providerId: 'icloud', name: 'iCloud' },
+  'me.com': { providerId: 'icloud', name: 'iCloud' },
+  'mac.com': { providerId: 'icloud', name: 'iCloud' },
+  'gmail.com': { providerId: 'gmail', name: 'Gmail' },
+  'googlemail.com': { providerId: 'gmail', name: 'Gmail' },
+  'outlook.com': { providerId: null, name: 'Outlook 邮箱' },
+  'hotmail.com': { providerId: null, name: 'Outlook 邮箱' },
+  'live.com': { providerId: null, name: 'Outlook 邮箱' },
+  'msn.com': { providerId: null, name: 'Outlook 邮箱' },
+  'vip.163.com': { providerId: null, name: '163 VIP 邮箱' },
+  'vip.126.com': { providerId: null, name: '126 VIP 邮箱' },
+  '188.com': { providerId: null, name: '188 邮箱' },
+}
+
+function isKnownDomain(domain: string): domain is keyof typeof mailDomains {
+  return Object.hasOwn(mailDomains, domain)
+}
+
+function readDomain(address: string): string {
+  return address.slice(address.lastIndexOf('@') + 1).trim().toLowerCase()
+}
+
+/** 看后缀认得出是哪一家的；认不出、现在接不了的是 null。 */
+export function findMailOwner(address: string): MailProviderId | null {
+  const domain = readDomain(address)
+  return isKnownDomain(domain) ? mailDomains[domain].providerId : null
+}
+
+function nameAddress(name: string): string {
+  return `${name}${name.endsWith('箱') ? '' : ' '}的地址`
+}
+
+/** 地址不是选的这一家的，怎么说；是就回 null。Gmail 认不出的后缀放行：公司可以把自己的域名放在谷歌那里。 */
+function describeAddressProblem(providerId: MailProviderId, address: string, canSwitch: boolean): string | null {
+  const domain = readDomain(address)
+  const wanted = nameAddress(mailProviderNames[providerId])
+  if (!isKnownDomain(domain)) return providerId === 'gmail' ? null : `请输入 ${wanted}，例如 ${credentialGuides[providerId].addressPlaceholder}`
+  const { providerId: owner, name } = mailDomains[domain]
+  if (owner === null) return `暂不支持 ${name}`
+  if (owner === providerId) return null
+  return `这是 ${nameAddress(name)}，${canSwitch ? `请在左侧选择 ${mailProviderNames[owner]}` : `请输入 ${wanted}`}`
+}
+
+/**
+ * 按“连接”时先在本机看一眼：地址是不是这一家的，填的像不像授权码（最常见的错是填成了登录密码）。
+ * 有一样不对就不连。`canSwitch` 是左侧摆着那四家，点一下就能换。
+ */
+export function checkCredential(providerId: MailProviderId, address: string, credential: string, canSwitch = true): string | null {
   const { credentialName } = credentialGuides[providerId]
   const compact = credential.replace(/[\s-]/g, '')
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())) return '请输入完整的邮箱地址'
+  const problem = describeAddressProblem(providerId, address, canSwitch)
+  if (problem !== null) return problem
   if (compact === '') return `请输入${credentialName}`
   if (providerId !== 'netease' && /[^a-z]/i.test(compact)) return `这可能是登录密码，请输入 16 位${credentialName}`
   if (compact.length !== 16) return `${credentialName}应为 16 位，当前 ${compact.length} 位`

@@ -16,13 +16,19 @@ function installFakeHost({ agreed = true, refusal = null } = {}) {
   })
   const mailCalls = []
   window.mailCalls = mailCalls
+  /** 交给主程序去连的，不记授权码。 */
+  const mailConnections = []
+  window.mailConnections = mailConnections
   const mail = new Proxy(service({
     subscribe: quiet,
     getState: async () => {
       const { mailState } = await fixtures()
       return ok(agreed && refusal === null ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null, ...(refusal === null ? {} : { mailboxes: [], aiOptions: [] }) })
     },
-    connectMailbox: async () => ({ ok: false, error: { code: 'CREDENTIAL_REJECTED', customerMessage: refusal, retryable: false } }),
+    connectMailbox: async ({ providerId, address }) => {
+      mailConnections.push(`${providerId} ${address}`)
+      return { ok: false, error: { code: 'CREDENTIAL_REJECTED', customerMessage: refusal, retryable: false } }
+    },
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => ok((await fixtures()).mailBodies[mailId]),
   }), {
@@ -316,6 +322,60 @@ export default function register({ check, open }) {
         await credential.waitFor()
         assert.equal(await credential.inputValue(), '')
         assert.deepEqual(await calls(), ['connectMailbox', 'getState', 'subscribe'])
+      } finally {
+        await page.close()
+      }
+    }
+  })
+
+  check('an address of another provider is stopped before anything is sent, and goes along to the right one without the code', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    for (const viewport of [{ width: 1067, height: 622 }, { width: 1440, height: 900 }]) {
+      const page = await shared.context().browser().newPage({ viewport })
+      try {
+        await page.addInitScript(installFakeHost, { refusal: '授权码不正确' })
+        await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+        await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+        await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
+        const inColumn = (name) => page.locator('.xm-column').getByRole('button', { name })
+        const address = page.getByLabel('邮箱地址')
+        const credential = page.locator('.mail-connect input[type=password]')
+        const connect = page.getByRole('button', { name: '连接', exact: true })
+        const alert = page.getByRole('alert')
+        const connections = () => page.evaluate(() => window.mailConnections)
+
+        for (const [typed, message] of [['abc@163.com', '这是 163 邮箱的地址，请在左侧选择 163 邮箱'], ['abc@126.com', '这是 126 邮箱的地址，请在左侧选择 163 邮箱'], ['abc@outlook.com', '暂不支持 Outlook 邮箱'], ['abc@163.com', '这是 163 邮箱的地址，请在左侧选择 163 邮箱']]) {
+          await address.fill(typed)
+          await credential.fill('abcdefghijklmnop')
+          await connect.click()
+          await alert.getByText(message, { exact: true }).waitFor()
+          assert.deepEqual(await connections(), [])
+        }
+
+        // 换到对的那一家：地址不用重打，授权码清掉，光标直接在授权码格里。
+        await inColumn('163 邮箱').click()
+        await page.getByRole('heading', { name: '获取 163 邮箱授权码' }).waitFor()
+        assert.equal(await address.inputValue(), 'abc@163.com')
+        assert.equal(await credential.inputValue(), '')
+        assert.equal(await credential.evaluate((element) => element === document.activeElement), true)
+        assert.equal(await alert.count(), 0)
+        // 不是它家的，不带过去。
+        await inColumn('iCloud').click()
+        await page.getByRole('heading', { name: '获取 iCloud App 专用密码' }).waitFor()
+        assert.equal(await address.inputValue(), '')
+        await inColumn('163 邮箱').click()
+        await credential.fill('abcdefghijklmnop')
+        await connect.click()
+        await alert.getByText('授权码不正确', { exact: true }).waitFor()
+        assert.deepEqual(await connections(), ['netease abc@163.com'])
+
+        // 自己域名的谷歌邮箱照样能连。
+        await inColumn('Gmail').click()
+        await address.fill('lin@company.example')
+        await credential.fill('abcdefghijklmnop')
+        await connect.click()
+        await alert.waitFor()
+        assert.deepEqual(await connections(), ['netease abc@163.com', 'gmail lin@company.example'])
       } finally {
         await page.close()
       }

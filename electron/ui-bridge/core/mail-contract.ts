@@ -17,6 +17,31 @@ export const MAIL_LIMITS = {
 
 export type MailProviderId = 'qq' | 'netease' | 'icloud' | 'gmail'
 
+/**
+ * 认得出的邮箱后缀：归哪一家、客户平常怎么叫它。`providerId` 是 null 的现在还接不了。
+ * 只写有把握的：漏一个，客户多填一次；写错一个，客户就连不上了。
+ */
+export const MAIL_DOMAINS = {
+  'qq.com': { providerId: 'qq', name: 'QQ 邮箱' },
+  'vip.qq.com': { providerId: 'qq', name: 'QQ 邮箱' },
+  'foxmail.com': { providerId: 'qq', name: 'Foxmail 邮箱' },
+  '163.com': { providerId: 'netease', name: '163 邮箱' },
+  '126.com': { providerId: 'netease', name: '126 邮箱' },
+  'yeah.net': { providerId: 'netease', name: 'yeah.net 邮箱' },
+  'icloud.com': { providerId: 'icloud', name: 'iCloud' },
+  'me.com': { providerId: 'icloud', name: 'iCloud' },
+  'mac.com': { providerId: 'icloud', name: 'iCloud' },
+  'gmail.com': { providerId: 'gmail', name: 'Gmail' },
+  'googlemail.com': { providerId: 'gmail', name: 'Gmail' },
+  'outlook.com': { providerId: null, name: 'Outlook 邮箱' },
+  'hotmail.com': { providerId: null, name: 'Outlook 邮箱' },
+  'live.com': { providerId: null, name: 'Outlook 邮箱' },
+  'msn.com': { providerId: null, name: 'Outlook 邮箱' },
+  'vip.163.com': { providerId: null, name: '163 VIP 邮箱' },
+  'vip.126.com': { providerId: null, name: '126 VIP 邮箱' },
+  '188.com': { providerId: null, name: '188 邮箱' },
+} as const satisfies Readonly<Record<string, { readonly providerId: MailProviderId | null; readonly name: string }>>
+
 /** 读信是主进程直接请求模型，不启动各家的命令行工具，所以写型号系列，没装工具也能用。 */
 export type MailAiFamily = 'deepseek' | 'gpt' | 'claude' | 'grok' | 'gemini'
 
