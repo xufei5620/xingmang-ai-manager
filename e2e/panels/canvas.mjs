@@ -603,8 +603,9 @@ export default function register({ check, open }) {
     await page.waitForFunction((count) => document.querySelectorAll('[data-node]').length > count, before)
   })
 
-  check('canvas pages fit 960x560, 1100x700 and 1920x1080 without sideways scrolling or lost buttons', async (page) => {
-    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
+  // 一种窗口一条：合在一条里最长，慢机器上能占掉一整份十分钟里的两分钟。
+  for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
+    check(`canvas pages fit ${viewport.width}x${viewport.height} without sideways scrolling or lost buttons`, async (page) => {
       await page.setViewportSize(viewport)
       for (const scenario of [...sections, boardScreen, '应用2_创作助手1_打开']) {
         await open(scenario, '.canvas-section, .canvas-board')
@@ -625,8 +626,8 @@ export default function register({ check, open }) {
         })
         assert.deepEqual(lost, { wide: false, scrolled: 0, sideways: 0, primary: [], outside: [] }, `${scenario} ${viewport.width}x${viewport.height}`)
       }
-    }
-  })
+    })
+  }
 
   check('five hundred canvas nodes still follow the mouse', async (page) => {
     await openExtra(page, 'crowded')
