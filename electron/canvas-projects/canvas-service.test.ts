@@ -143,12 +143,12 @@ describe('canvas service: generating pictures', () => {
     fixture.relay.mockImplementation(async () => (await gate.promise).clone())
     await service.generateImages(draw({ count: 4 }))
     const queued = dataOf(await service.generateImages(draw()))
-    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
     for (const again of [{}, { startNew: true as const }]) {
       expect(await service.generateImages(draw({ retryOutputId: queued.outputs[0].outputId, ...again }))).toMatchObject({ ok: false, error: { code: 'STILL_RUNNING' } })
     }
     expect(dataOf(await service.stopTurn({ turnId: queued.turnId })).outputs[0].outputId).toBe(queued.outputs[0].outputId)
-    await vi.waitFor(() => expect(lastTurn(events)).toMatchObject({ turnId: queued.turnId, outputs: [{ status: 'failed', charge: 'not-charged' }] }))
+    await fixture.seen(() => expect(lastTurn(events)).toMatchObject({ turnId: queued.turnId, outputs: [{ status: 'failed', charge: 'not-charged' }] }))
     gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
     await fixture.idle(host)
     expect(fixture.relay).toHaveBeenCalledTimes(4)
@@ -161,8 +161,8 @@ describe('canvas service: generating pictures', () => {
     const gate = hold<Response>()
     fixture.relay.mockImplementationOnce(() => gate.promise)
     await service.generateImages(draw())
-    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
-    await vi.waitFor(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
+    await fixture.seen(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
     await fixture.switchAccount(8)
     const before = events.length
     gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
@@ -179,7 +179,7 @@ describe('canvas service: generating pictures', () => {
     const gate = hold<Response>()
     fixture.relay.mockImplementationOnce(() => gate.promise)
     await service.generateImages(draw())
-    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
     await fixture.switchAccount()
     gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
     await fixture.idle(host)
@@ -197,7 +197,7 @@ describe('canvas service: generating pictures', () => {
     const gate = hold<Response>()
     fixture.relay.mockImplementationOnce(() => gate.promise)
     await service.generateImages(draw())
-    await vi.waitFor(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
+    await fixture.seen(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
     const before = events.length
     fixture.login.switching = true
     host.stop()
@@ -235,7 +235,7 @@ describe('canvas service: generating pictures', () => {
     fixture.relay.mockImplementation(async () => (await gate.promise).clone())
     await service.generateImages(draw({ count: 4 }))
     await service.generateImages(draw())
-    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
     await fixture.switchAccount(8)
     gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
     await fixture.idle(host)
@@ -301,8 +301,8 @@ describe('canvas service: generating pictures', () => {
     const gate = hold<Response>()
     fixture.relay.mockImplementationOnce(() => gate.promise)
     const turn = dataOf(await service.generateImages(draw()))
-    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
-    await vi.waitFor(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(1))
+    await fixture.seen(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
     const away = `${fixture.account()}-away`
     fs.renameSync(fixture.account(), away)
     gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
@@ -367,7 +367,7 @@ describe('canvas service: editing and kits', () => {
       .toMatchObject(refused)
     expect(await service.cropPicture({ assetId, box: { x: 0, y: 0, width: 10, height: 10 } })).toMatchObject(refused)
     const { workId } = dataOf(await service.cutoutPicture({ assetId }))
-    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: 'local-work-finished', workId, customerMessage })))
+    await fixture.seen(() => expect(events).toContainEqual(expect.objectContaining({ type: 'local-work-finished', workId, customerMessage })))
     expect(fixture.relay).not.toHaveBeenCalled()
   })
 

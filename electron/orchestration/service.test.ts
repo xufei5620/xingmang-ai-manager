@@ -626,12 +626,13 @@ describe('teamwork file queueing', () => {
     const one = await start(world)
     await until(world, () => allowed.length === 1)
     const two = unwrap(await world.domain.create({ clientRequestId: 'second', conversationId: 'other', projectId: 'project', coordinatorProviderId: 'claude', permissionMode: 'auto', text: '写周报' }))
-    await settle()
     const other = async (): Promise<TeamworkSnapshot> => {
       const snapshot = unwrap(await world.domain.getByConversation({ conversationId: 'other' }))
       if (!snapshot) throw new Error('no teamwork')
       return snapshot
     }
+    // 清单列好了才点得了开始。固定等一小会儿的话，慢的电脑上清单还没好。
+    await vi.waitFor(async () => expect((await other()).status).toBe('awaiting-start'), { timeout: 5_000 })
     unwrap(await world.domain.start({ teamworkId: two.teamworkId, revision: (await other()).revision }))
     await until(world, () => rounds(world, 'work').length === 2)
     await settle()

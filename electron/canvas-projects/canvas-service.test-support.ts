@@ -55,7 +55,13 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
   const decoded = new Map<string, CanvasPixels>()
   const log = vi.fn()
   const sender = createCanvasPictureSender({
-    baseUrl: 'https://relay.test', fetchImpl: relay, download,
+    baseUrl: 'https://relay.test',
+    fetchImpl: (...request) => {
+      const answer = relay(...request)
+      wake()
+      return answer
+    },
+    download,
     credentials: {
       resolveCredential: async (group) => ({
         userId: state.userId, group, models: ['gpt-image-2', 'gemini-3.1-flash-image'], keyCreated: false, apiKey: 'sk-unit-test', keyId: 1, keyName: 'image',
@@ -64,6 +70,8 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
   })
   /** 跟 bootstrap/ui-domains/host.ts 的凭证一个脾气：正在换的那几秒谁都不算，同一个人重新登录以后照样算他的。 */
   const login = { switching: false }
+  const watchers = new Set<() => void>()
+  const wake = (): void => { for (const watcher of [...watchers]) watcher() }
   const captureAccount = (): CanvasAccountTicket | null => {
     if (login.switching) return null
     const { userId, revision } = state
@@ -85,7 +93,7 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
       ...options,
     })
     const events: CanvasDomainEvent[] = []
-    host.service.subscribe((event) => { events.push(event) })
+    host.service.subscribe((event) => { events.push(event); wake() })
     return { host, service: host.service, events, desk }
   }
   return {
@@ -97,6 +105,21 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
       for (let index = 0; index < width * height; index += 1) rgba.set(color, index * 4)
       decoded.set(bytes.toString('base64'), { width, height, rgba })
       return bytes
+    },
+    /**
+     * 等到 `check` 不再抛错。每发出一次请求、每来一条消息就看一眼，不按钟点猜：
+     * 发请求之前每一步都真的写盘，慢的机器上要好几秒。
+     */
+    seen(check: () => void): Promise<void> {
+      return new Promise((resolve) => {
+        const look = (): void => {
+          try { check() } catch { return }
+          watchers.delete(look)
+          resolve()
+        }
+        watchers.add(look)
+        look()
+      })
     },
     /** 没有在做的了。每一步都真的写盘，慢的机器上几轮下来要十几秒。 */
     async idle(host: { activeCount(): number }) {
