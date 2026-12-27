@@ -15,7 +15,7 @@ import { classifyInstallFailure, describeDiskSpace, installFailureMessages } fro
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { UpgradeNoticeController } from './upgrade-notice'
-import type { ToolInstallCancel, ToolInstallEntry, ToolInstallRun } from '../tool-install-board'
+import type { ToolInstallCancel, ToolInstallEntry, ToolInstallPreparation, ToolInstallRun } from '../tool-install-board'
 import type { ChatBillingSourceKind } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
 import type {
@@ -45,6 +45,8 @@ export interface FirstRunSharedInstalls {
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(providerId: string): void
   start(providerId: string, cancel: ToolInstallCancel): ToolInstallRun | null
+  /** 告诉「AI 智能体」首页还在准备什么；没有就给 null。 */
+  prepare(providerId: string, state: ToolInstallPreparation | null): void
   subscribe(listener: (providerId: string) => void): () => void
 }
 
@@ -238,6 +240,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   let loading: { lease: UiAccountLease; promise: Promise<Session | null> } | null = null
   // 整机的事，换账号不清；下次启动自动归零。
   let restartRequired = false
+  /** 正在替哪一家跟「AI 智能体」说「还在准备」。 */
+  let preparedProviderId: string | null = null
   let disposed = false
   // 换账号从开始到做完的这一段：不读工具列表，不开始新的安装。
   let transitioning = false
@@ -359,8 +363,18 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     return buildInstallState(provider?.id ?? null, 'idle', provider ? `${provider.displayName} 尚未安装。` : resolution.notice ?? '')
   }
 
+  /** 首页在核对、在等授权时，「AI 智能体」那一页也要这么写。 */
+  function sharePreparation(install: FirstRunInstallState | null): void {
+    const providerId = install?.providerId ?? null
+    const state = install?.phase === 'waiting-elevation' ? 'authorization' : install?.phase === 'checking' ? 'checking' : null
+    if (preparedProviderId !== null && preparedProviderId !== providerId) options.installs?.prepare(preparedProviderId, null)
+    preparedProviderId = state && providerId
+    if (providerId !== null) options.installs?.prepare(providerId, state)
+  }
+
   function setInstall(target: Session, install: FirstRunInstallState): void {
     target.install = install
+    sharePreparation(install)
     if (install.phase === 'ready') options.metrics?.mark('default_tool_ready')
     emit({ type: 'install-state-changed', sessionRevision: target.lease.sessionRevision, installState: install })
   }
@@ -1106,6 +1120,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       }
       const previous = session
       session = null
+      sharePreparation(null)
       loading = null
       loadEpoch += 1
       previous?.run?.controller.abort(new Error('账号已切换'))

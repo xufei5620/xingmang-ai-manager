@@ -71,6 +71,16 @@ describe('AgentsPage', () => {
     }
   })
 
+  it('says that a tool waits for permission, on both kinds of cards', () => {
+    for (const [id, name] of [['grok', 'Grok'], ['codex-desktop', 'Codex 桌面端']] as const) {
+      const html = card(renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, id, { status: { kind: 'not-installed', needsAuthorization: true } })} />), name)
+      expect(html).toContain('需要 Windows 授权')
+      expect(html).toContain('继续安装</button>')
+      // 窄卡片放不下「…」，点那句话一样能打开详情。
+      expect(html).not.toContain('aria-label="管理')
+    }
+  })
+
   it('still opens a tool whose update failed, and installs nothing when nothing is missing', () => {
     const failed = { kind: 'failed', installed: true, shortLabel: '下载失败', title: '更新未完成', detail: '原来的版本仍可使用', retryLabel: '重试' } as const
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(withStatus(agentTools, 'codex', { status: failed }), 'antigravity', { status: { kind: 'installed' } })} />)

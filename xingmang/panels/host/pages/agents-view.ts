@@ -34,7 +34,7 @@ export function toAgentStatus(status: AgentToolStatus): AgentStatus {
   switch (status.kind) {
     case 'checking':
     case 'unknown': return { kind: status.kind }
-    case 'not-installed': return { kind: 'not-installed', ...(status.interrupted ? { interrupted: true } : {}) }
+    case 'not-installed': return { kind: 'not-installed', ...(status.interrupted ? { interrupted: true } : {}), ...(status.needsAuthorization ? { needsAuthorization: true } : {}) }
     case 'waiting':
     case 'running': return {
       kind: status.kind,

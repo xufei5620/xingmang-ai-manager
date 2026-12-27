@@ -25,6 +25,9 @@ export interface ToolInstallProgress {
   readonly cancellable: boolean
 }
 
+/** 首页想装、还没真的开始装：正在核对磁盘和要不要授权，或者等客户同意授权。 */
+export type ToolInstallPreparation = 'checking' | 'authorization'
+
 export interface ToolInstallEntry extends ToolInstallProgress {
   /** 在哪一页点的。 */
   readonly page: ToolInstallPage
@@ -45,6 +48,9 @@ export interface ToolInstallBoard {
   start(id: AgentToolId, page: ToolInstallPage, cancel: ToolInstallCancel): ToolInstallRun
   /** 没在装、或者说好了停不下来的，不去问那一页，原因是 null。 */
   cancel(id: AgentToolId): Promise<InstallCancellationOutcome>
+  /** 不在准备时给 null。不进记录：没开始装的，退出就算了。 */
+  preparing(id: AgentToolId): ToolInstallPreparation | null
+  prepare(id: AgentToolId, state: ToolInstallPreparation | null): void
   /** 上次退出软件时还没装完，这次也还没再装过。 */
   interrupted(id: AgentToolId): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
@@ -79,6 +85,7 @@ function readUnfinished(filePath: string): AgentToolId[] {
 export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolInstallBoard {
   if (!path.isAbsolute(options.filePath)) throw new Error('工具安装记录必须使用绝对路径。')
   const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: ToolInstallCancel }>()
+  const preparations = new Map<AgentToolId, ToolInstallPreparation>()
   const leftovers = new Set(readUnfinished(options.filePath))
   const listeners = new Set<(id: AgentToolId) => void>()
   const missed = new Set<AgentToolId>()
@@ -139,6 +146,13 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
     async cancel(id) {
       const held = running.get(id)
       return held?.entry.cancellable ? held.cancel() : { cancelled: false, reason: null }
+    },
+    preparing: (id) => preparations.get(id) ?? null,
+    prepare(id, state) {
+      if ((preparations.get(id) ?? null) === state) return
+      if (state) preparations.set(id, state)
+      else preparations.delete(id)
+      announce(id)
     },
     interrupted: (id) => leftovers.has(id) && !running.has(id),
     forget(id) {

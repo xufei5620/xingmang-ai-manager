@@ -43,12 +43,23 @@ function createSharedInstalls(board: ToolInstallBoard): FirstRunSharedInstalls {
     const id = installToolIds.get(providerId)
     return id && read(id)
   }
+  let telling = false
   return {
     current: (providerId) => find(providerId, board.current) ?? null,
     interrupted: (providerId) => find(providerId, board.interrupted) ?? false,
     forget: (providerId) => { find(providerId, board.forget) },
     start: (providerId, cancel) => find(providerId, (id) => board.start(id, 'home', cancel)) ?? null,
+    prepare(providerId, state) {
+      // 首页自己说的，不用再告诉首页一遍。
+      telling = true
+      try {
+        find(providerId, (id) => board.prepare(id, state))
+      } finally {
+        telling = false
+      }
+    },
     subscribe: (listener) => board.subscribe((id) => {
+      if (telling) return
       for (const [providerId, toolId] of installToolIds) if (toolId === id) listener(providerId)
     }),
   }
