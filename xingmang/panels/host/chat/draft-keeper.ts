@@ -23,6 +23,7 @@ export interface DraftKeeperOptions {
 
 const tooLongMessage = '这段文字太长，退出账号或关闭星芒后不会保留'
 const noRoomMessage = '没发出去的文字太多，这一段在退出账号或关闭星芒后不会保留'
+const notWrittenMessage = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'
 
 /** 没发出去的字放回输入框。里面已经有字的接在前面，两边都不丢。 */
 export function joinWords(returned: string, draft: string): string {
@@ -69,6 +70,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   /** 读回来以前是 null。这之前一个字都不交，不然会盖掉上次存的。 */
   let kept: Pick<ChatDraftsSnapshot, 'owner' | 'maxTextLength'> | null = null
   let round = 0
+  /** 写不进电脑这件事说过了，写得进去以后再出事才再说。 */
+  let toldNotWritten = false
   /** 已经交给主程序的，null 是首页。 */
   const handed = new Map<string | null, Handed>()
   /** 读回来了、那条对话还没打开。 */
@@ -93,7 +96,12 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     if (tooLong || handed.get(id) !== entry) return
     const lost = !saved?.ok || !saved.data.kept
     handed.set(id, { ...entry, lost })
-    if (saved?.ok && lost && !entry.lost) notify(noRoomMessage)
+    if (saved?.ok) {
+      const notWritten = saved.data.problem === 'not-written'
+      if (notWritten && !toldNotWritten) notify(notWrittenMessage)
+      if (lost && !notWritten && !entry.lost) notify(noRoomMessage)
+      toldNotWritten = notWritten
+    }
     reportRisk()
   }
 
@@ -148,6 +156,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     stop() {
       round += 1
       kept = null
+      toldNotWritten = false
       handed.clear()
       waiting.clear()
     },

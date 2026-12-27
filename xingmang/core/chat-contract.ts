@@ -1176,6 +1176,12 @@ export interface ChatSaveDraftInput extends ChatDraft {
   readonly owner: ChatDraftOwner
 }
 
+export interface ChatSaveDraftResult {
+  readonly kept: boolean
+  /** 没留住的原因：存满了，或者写不进这台电脑。 */
+  readonly problem?: 'no-room' | 'not-written'
+}
+
 export interface ChatDomainService {
   listProviders(input?: { readonly includeUnverified?: boolean }): Promise<UiResult<ChatProviderCatalogSnapshot, ChatErrorCode>>
   /**
@@ -1205,8 +1211,8 @@ export interface ChatDomainService {
   openProjectFolder(input: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
   /** 这个账号上次没发出去的字。只存在这台电脑上，每个账号各存各的。 */
   listDrafts(): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>>
-  /** 每改一次叫一次，由主程序攒着写盘。两段都是空的就清掉。`kept` 是 false 时没有存，以前存的那一份也不留，免得回来时少了半截。 */
-  saveDraft(input: ChatSaveDraftInput): Promise<UiResult<{ readonly kept: boolean }, ChatErrorCode>>
+  /** 每改一次叫一次，由主程序攒着写盘，写过了才回话。两段都是空的就清掉。`no-room` 时以前存的那一份也不留，免得回来时少了半截。 */
+  saveDraft(input: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>>
   listConversations(input?: {
     readonly providerId?: string
     readonly cursor?: string

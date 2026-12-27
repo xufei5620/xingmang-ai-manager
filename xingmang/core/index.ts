@@ -234,6 +234,7 @@ export {
   type ChatRemoveConversationResult,
   type ChatResetConversationRecordsResult,
   type ChatSaveDraftInput,
+  type ChatSaveDraftResult,
   type ChatRevealFileChangeResult,
   type ChatSelectAttachmentsInput,
   type ChatSelectAttachmentsResult,

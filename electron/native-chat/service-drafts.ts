@@ -4,7 +4,7 @@ import { redactSecretPatterns } from '../redaction-patterns'
 import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import type { ChatDomainService, ChatDraft, ChatDraftExtra, ChatDraftOwner } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainService, ChatDraft, ChatDraftExtra, ChatDraftOwner, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
 
 // What the customer typed and has not sent, one small file for each account.
@@ -20,11 +20,16 @@ const maximumBytes = 8 * 1024 * 1024
 const typingDelay = 1_000
 /** Words that were sent or deleted must not come back after a crash. Long enough for a move from one box to another to be one write. */
 const settledDelay = 50
+/** A full disk may get room again without another word being typed. */
+const retryDelay = 10_000
 
 export interface NativeChatDrafts {
   read(owner: ChatDraftOwner): Promise<ChatDraft[]>
-  /** False when there is no room for it. Nothing of it is kept then: half of a text is worse than being told. */
-  save(owner: ChatDraftOwner, draft: ChatDraft): Promise<boolean>
+  /**
+   * Answers once it has been written, or could not be. Without room nothing of
+   * it is kept: half of a text is worse than being told.
+   */
+  save(owner: ChatDraftOwner, draft: ChatDraft): Promise<ChatSaveDraftResult>
   /** Without numbers, those of every conversation. The home page keeps its words. */
   forget(owner: ChatDraftOwner, conversationIds?: readonly string[]): Promise<void>
   /** Resolves once everything is on the disk, or cannot be put there. */
@@ -41,9 +46,14 @@ interface Shelf {
   readonly file: string
   readonly entries: Map<string | null, Entry>
   written: string
+  /** Counts the times words were sent or deleted, and how far the file has followed. */
+  settled: number
+  writtenSettled: number
   timer: NodeJS.Timeout | null
   due: number
   writing: Promise<void>
+  /** Those who want to know how the next write ends. */
+  waiting: ((written: boolean) => void)[]
 }
 
 /** What it was and what the customer calls it. Where it is must not be in here. */
@@ -99,7 +109,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
   async function load(file: string): Promise<Shelf> {
     const content = await (async () => findReparseComponent(file) ? null : readSafeUtf8File(file, label, maximumBytes))().catch(() => null)
     const entries = new Map(parse(content).map(draft => [draft.conversationId, pack(draft)]))
-    return { file, entries, written: encode({ entries }), timer: null, due: 0, writing: Promise.resolve() }
+    return { file, entries, written: encode({ entries }), settled: 0, writtenSettled: 0, timer: null, due: 0, writing: Promise.resolve(), waiting: [] }
   }
 
   function open({ siteId, userId }: ChatDraftOwner): Promise<Shelf> {
@@ -119,18 +129,32 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     } else if (assertSafeDataFile(file, label)) await removeSafeDataFile(file, label)
   }
 
+  async function put(shelf: Shelf, content: string, settled: number): Promise<boolean> {
+    try {
+      if (content !== shelf.written) await store(shelf, content)
+      shelf.written = content
+      shelf.writtenSettled = settled
+      return true
+    } catch {
+      return false
+    }
+  }
+
   function write(shelf: Shelf): Promise<void> {
     if (shelf.timer) clearTimeout(shelf.timer)
     shelf.timer = null
     shelf.writing = shelf.writing.then(async () => {
-      const content = encode(shelf)
-      if (content === shelf.written) return
-      try {
-        await store(shelf, content)
-        shelf.written = content
-      } catch {
+      const waiting = shelf.waiting.splice(0)
+      const { settled } = shelf
+      const written = await put(shelf, encode(shelf), settled)
+      if (!written) {
         // The words are still held here. The next change tries again, and so does leaving.
+        // What is in the file may have been sent, and would be offered to be paid for
+        // again after a restart. Taking a file away needs no room on the disk.
+        if (settled !== shelf.writtenSettled) await put(shelf, '', settled)
+        schedule(shelf, retryDelay)
       }
+      for (const tell of waiting) tell(written)
     })
     return shelf.writing
   }
@@ -153,14 +177,19 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const next = draft.text.trim() || draft.unconfirmedText ? pack(draft) : null
       entries.delete(draft.conversationId)
       const used = [...entries.values()].reduce((sum, { bytes }) => sum + bytes, 64)
-      const kept = !next || (entries.size < maximumDrafts && used + next.bytes <= maximumBytes)
-      if (next && kept) entries.set(draft.conversationId, next)
-      schedule(shelf, next && !draft.unconfirmedText ? typingDelay : settledDelay)
-      return kept
+      const fits = !next || (entries.size < maximumDrafts && used + next.bytes <= maximumBytes)
+      if (next && fits) entries.set(draft.conversationId, next)
+      const typing = next && fits && !draft.unconfirmedText
+      if (!typing) shelf.settled += 1
+      const written = new Promise<boolean>(resolve => { shelf.waiting.push(resolve) })
+      schedule(shelf, typing ? typingDelay : settledDelay)
+      if (!fits) return { kept: false, problem: 'no-room' }
+      return await written ? { kept: true } : { kept: false, problem: 'not-written' }
     },
     async forget(owner, conversationIds) {
       const shelf = await open(owner)
       for (const id of conversationIds ?? [...shelf.entries.keys()]) if (id !== null) shelf.entries.delete(id)
+      shelf.settled += 1
       schedule(shelf, settledDelay)
     },
     async flush() {
@@ -187,7 +216,7 @@ export function createDraftMethods(scope: ChatScope, drafts?: NativeChatDrafts):
         if (!drafts) reject('UNSUPPORTED')
         const owner = scope.getOwner()
         if (!owner || owner.siteId !== input.owner.siteId || owner.userId !== input.owner.userId) reject('ACCOUNT_SWITCHED')
-        return { ok: true, data: { kept: await drafts.save(owner, draft) } }
+        return { ok: true, data: await drafts.save(owner, draft) }
       } catch (error) {
         return { ok: false, error: error instanceof ServiceFault ? error.detail : failure('BACKEND_GUARD_BLOCKED') }
       }

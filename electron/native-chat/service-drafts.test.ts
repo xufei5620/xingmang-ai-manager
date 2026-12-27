@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -50,7 +50,7 @@ describe('the file with unsent words', () => {
     const started = Date.now()
     while (Date.now() - started < 1_600) {
       text += '字'
-      await drafts.save(owner, { conversationId: null, text })
+      void drafts.save(owner, { conversationId: null, text })
       await wait(20)
     }
     const writes = vi.mocked(safeLocalData.writeAtomicSafeUtf8File).mock.calls.length
@@ -91,17 +91,50 @@ describe('the file with unsent words', () => {
   it('says when there is no room and never keeps half of a text', async () => {
     const drafts = createNativeChatDrafts(root)
     const long = '长'.repeat(200_000)
-    const kept: boolean[] = []
-    for (let index = 0; index < 20; index += 1) kept.push(await drafts.save(owner, { conversationId: `talk-${index}`, text: long }))
-    const taken = kept.filter(Boolean).length
+    const answers = await Promise.all(Array.from({ length: 20 }, (_, index) => drafts.save(owner, { conversationId: `talk-${index}`, text: long })))
+    const taken = answers.filter(({ kept }) => kept).length
     expect(taken).toBeGreaterThan(5)
-    expect(kept).toEqual([...kept.slice(0, taken).map(() => true), ...kept.slice(taken).map(() => false)])
     expect(taken).toBeLessThan(20)
-    expect(await drafts.save(owner, { conversationId: null, text: '短的' })).toBe(true)
+    expect(answers).toEqual(answers.map((_, index) => index < taken ? { kept: true } : { kept: false, problem: 'no-room' }))
+    expect(await drafts.save(owner, { conversationId: null, text: '短的' })).toEqual({ kept: true })
     await drafts.flush()
     const saved = await createNativeChatDrafts(root).read(owner)
     expect(saved).toHaveLength(taken + 1)
     expect(saved.every(({ text }) => text === long || text === '短的')).toBe(true)
+  })
+
+  describe('while the disk takes nothing', () => {
+    function fillDisk() {
+      const write = vi.mocked(safeLocalData.writeAtomicSafeUtf8File)
+      const real = write.getMockImplementation()!
+      write.mockImplementation(async () => { throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' }) })
+      return () => { write.mockImplementation(real) }
+    }
+
+    it('answers that the words are not kept, and that they are as soon as it works again', async () => {
+      const drafts = createNativeChatDrafts(root)
+      expect(await drafts.save(owner, { conversationId: null, text: '一' })).toEqual({ kept: true })
+      expect(readSaved()).toEqual([{ conversationId: null, text: '一' }])
+      const makeRoom = fillDisk()
+      expect(await drafts.save(owner, { conversationId: null, text: '一二' })).toEqual({ kept: false, problem: 'not-written' })
+      // Nothing was sent or deleted: the older half is better than nothing.
+      expect(readSaved()).toEqual([{ conversationId: null, text: '一' }])
+      makeRoom()
+      expect(await drafts.save(owner, { conversationId: null, text: '一二三' })).toEqual({ kept: true })
+      expect(readSaved()).toEqual([{ conversationId: null, text: '一二三' }])
+    })
+
+    it('gives up the file rather than bring back words that were sent', async () => {
+      const drafts = createNativeChatDrafts(root)
+      await Promise.all([drafts.save(owner, { conversationId: null, text: '发出去的一句' }), drafts.save(owner, { conversationId: 'talk-1', text: '还没写完' })])
+      expect(readSaved()).toHaveLength(2)
+      const makeRoom = fillDisk()
+      await drafts.save(owner, { conversationId: null, text: '' })
+      expect(await createNativeChatDrafts(root).read(owner)).toEqual([])
+      makeRoom()
+      await drafts.flush()
+      expect(readSaved()).toEqual([{ conversationId: 'talk-1', text: '还没写完' }])
+    })
   })
 
   it('does not follow a folder that leads to somebody else', async () => {
@@ -109,13 +142,14 @@ describe('the file with unsent words', () => {
     await drafts.save(colleague, { conversationId: null, text: '同事写的' })
     await drafts.flush()
     const link = path.dirname(fileOf(owner))
-    const { symlinkSync } = await import('node:fs')
     symlinkSync(path.dirname(fileOf(colleague)), link, 'junction')
     const again = createNativeChatDrafts(root)
     expect(await again.read(owner)).toEqual([])
-    await again.save(owner, { conversationId: null, text: '自己写的' })
-    await again.flush()
+    expect(await again.save(owner, { conversationId: null, text: '自己写的' })).toEqual({ kept: false, problem: 'not-written' })
     expect(readSaved(colleague)).toEqual([{ conversationId: null, text: '同事写的' }])
+    unlinkSync(link)
+    await again.flush()
+    expect(readSaved()).toEqual([{ conversationId: null, text: '自己写的' }])
   })
 })
 
