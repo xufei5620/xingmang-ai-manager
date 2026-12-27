@@ -707,7 +707,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       team.planProblem = kind === 'insufficient-balance' ? '余额不足，请充值后重新生成任务清单。'
         : kind === 'local-network-offline' ? '网络已断开，请检查网络后重新生成任务清单。' : '任务清单未能生成，请重新生成。'
     } else if (round.purpose === 'message') {
-      addEntry(team, { kind: 'notice', icon: 'kept', text: '主 AI 未能回复，请重新发送。' })
+      addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? '余额不足，主 AI 未能回复。请充值后重新发送。'
+        : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : '主 AI 未能回复，请重新发送。' })
       await commit(team)
       await pump(team)
       return
@@ -1759,7 +1760,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         return
       }
       allowMore(team)
-      if (team.hold === 'local-network-offline') team.hold = null
+      // 挡着这一句的先放开：客户又发一次，就是要重新试。确实还不行，会再停下来说明原因。
+      // 都做完了的也放开，没有别的任务在等它。结果不明的不会记成断网或余额不足，不走这里。
+      if (team.status === 'completed' || isHeld(team, team.coordinatorProviderId)) team.hold = null
       await launch(team, {
         purpose: 'message',
         task: null,
