@@ -56,6 +56,7 @@ import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
 import { useLeftoverClicks } from './use-leftover-clicks'
+import { useSwappedClicks } from './use-swapped-clicks'
 import { useSignInRetry } from './use-sign-in-retry'
 import { runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
 import { saveBeforeLeaving } from './unsaved-work'
@@ -158,6 +159,7 @@ export function HostApp(props: HostAppProps) {
 
   const signInRetry = useSignInRetry(activeBridge?.window ?? null, hostState.phase === 'restoring', notify)
 
+  useSwappedClicks()
   useLeftoverClicks(hostState.phase === 'signed-out' || hostState.phase === 'expired' || signingInTo !== null)
 
   const owner = ownerOf(hostState)
