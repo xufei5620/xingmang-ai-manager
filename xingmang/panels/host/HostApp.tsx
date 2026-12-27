@@ -264,7 +264,7 @@ export function HostApp(props: HostAppProps) {
 
   function openSection(section: SettingsSectionId, intent: SettingsIntent | null = null): void {
     if (!findSettingsPage(settingsPages, section)) return notify(pendingFeatureText)
-    if (!findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), section)) return notify(hostState.phase === 'restoring' ? '正在恢复登录，请稍后再试' : '请先登录')
+    if (hostState.phase === 'expired' || !findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), section)) return notify(hostState.phase === 'restoring' ? '正在恢复登录，请稍后再试' : '请先登录')
     settingsKey.current += 1
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
@@ -280,7 +280,7 @@ export function HostApp(props: HostAppProps) {
 
   useEffect(() => {
     requestPage.current = (page) => {
-      if (hostState.phase === 'signed-in' || hostState.phase === 'restoring') openPage(page, 'page')
+      if (hostState.phase !== 'starting') openPage(page, 'page')
     }
   })
 
@@ -332,6 +332,32 @@ export function HostApp(props: HostAppProps) {
     onToastDismiss: dismissToast,
   }
 
+  const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
+    <HostSettingsDialog
+      pages={settingsPages}
+      open={openSettings}
+      authenticated={hostState.authenticated}
+      accountName={hostState.accountName}
+      accountAvatarUrl={avatarUrl}
+      accountKey={owner ?? 'signed-out'}
+      domains={domains}
+      billing={activeBridge.billing}
+      account={activeBridge.account}
+      readyDomains={readyDomains}
+      dark={hostState.theme === 'dark'}
+      platform={hostState.platform}
+      openFeatures={openFeatures}
+      runningTaskCount={countRunningConversations(chatState)}
+      showToast={showToast}
+      navigate={(id) => {
+        setOpenSettings(null)
+        openPage(id, 'page')
+      }}
+      openSection={openSection}
+      onClose={() => setOpenSettings(null)}
+    />
+  )
+
   // 没登录时一样能关窗口，三种样子都要放。
   const closePrompt = domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />
 
@@ -339,7 +365,7 @@ export function HostApp(props: HostAppProps) {
   if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={closePrompt}>{null}</SignedOutShell>
   if (hostState.phase === 'signed-out' || (hostState.phase === 'expired' && leftRelogin !== null)) {
     return (
-      <SignedOutShell {...shell} overHero overlays={closePrompt}>
+      <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{closePrompt}</>}>
         {activeBridge && (
           <HostLogin
             bridge={activeBridge}
@@ -586,31 +612,7 @@ export function HostApp(props: HostAppProps) {
               onClose={() => setPanel(null)}
             />
           )}
-          {openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring') && (
-            <HostSettingsDialog
-              pages={settingsPages}
-              open={openSettings}
-              authenticated={hostState.authenticated}
-              accountName={hostState.accountName}
-              accountAvatarUrl={avatarUrl}
-              accountKey={owner ?? 'signed-out'}
-              domains={domains}
-              billing={activeBridge.billing}
-              account={activeBridge.account}
-              readyDomains={readyDomains}
-              dark={hostState.theme === 'dark'}
-              platform={hostState.platform}
-              openFeatures={openFeatures}
-              runningTaskCount={countRunningConversations(chatState)}
-              showToast={showToast}
-              navigate={(id) => {
-                setOpenSettings(null)
-                openPage(id, 'page')
-              }}
-              openSection={openSection}
-              onClose={() => setOpenSettings(null)}
-            />
-          )}
+          {settingsDialog}
           {hostState.phase === 'expired' && activeBridge && (
             <HostRelogin
               account={activeBridge.account}

@@ -666,6 +666,20 @@ export default function register({ check, open }) {
     await page.waitForFunction(() => { const element = document.querySelector('.composer textarea, .composer [contenteditable]'); return (element.value ?? element.textContent) !== '' })
   })
 
+  check('the tray opens the settings of this computer before anyone signs in', async (page) => {
+    await openHost(page, { signedOut: true })
+    const request = (wanted) => page.evaluate((target) => window.fakeHost.emit('window', { type: 'page-requested', page: target }), wanted)
+    await request('settings')
+    await settings(page).getByRole('heading', { name: '通用设置' }).waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: 'API Key' }).count(), 0)
+    await settings(page).getByRole('button', { name: '关闭', exact: true }).click()
+    await request('updates')
+    await settings(page).getByRole('heading', { name: '版本更新' }).waitFor()
+    await settings(page).getByRole('button', { name: '关闭', exact: true }).click()
+    await page.locator('.login-form').waitFor()
+    assert.equal(await page.locator('.login-form input').first().inputValue(), 'demo')
+  })
+
   check('switching accounts asks first while a conversation is being answered', async (page) => {
     await openSettings(page, { answering: true })
     await page.keyboard.press('Escape')
