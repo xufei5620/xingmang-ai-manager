@@ -10,7 +10,7 @@ import { copyBoundedFileExclusive } from './bounded-file'
 import { requireEvidence, type RecoverySession } from './recovery-account'
 import {
   assertRecoveryPath, createRecoveryPart, ensureRecoveryDirectory, hashRecoveryFile, publishRecoveryFile, readRecoveryFile,
-  recoveryDirectoryExists, streamRecoveryVideoPart, writeRecoveryJson,
+  recoveryDirectoryExists, resumeGenerationPublication, streamRecoveryVideoPart, writeRecoveryJson,
 } from './recovery-files'
 import { isRecoveryUuid, parseStrictJson } from './recovery-inbox-v1'
 import { objectIndex, type RecoveryRoot } from './recovery-media-root'
@@ -95,10 +95,13 @@ export async function findStashedResults(
     if (more !== undefined || !isRecoveryUuid(objectId) || known.some((asset) => asset.objectId === objectId)) continue
     try {
       const relativePath = stashRelativePath(key, objectId, extension)
-      const file = await hashRecoveryFile(path.join(root.directory, relativePath), MAXIMUM_ASSET_BYTES)
+      if (!['png', 'jpg', 'webp', 'mp4'].includes(extension)) continue
+      const candidate = path.join(root.directory, relativePath)
+      resumeGenerationPublication(candidate, session.assertCurrent)
+      const file = await hashRecoveryFile(candidate, MAXIMUM_ASSET_BYTES)
       if (!file) continue
       // A picture needs more than its first bytes to be recognised.
-      const head = extension === 'mp4' ? file.prefix : await readRecoveryFile(path.join(root.directory, relativePath), MAXIMUM_IMAGE_BYTES)
+      const head = extension === 'mp4' ? file.prefix : await readRecoveryFile(candidate, MAXIMUM_IMAGE_BYTES)
       if (!head || inspect(head) !== extension) continue
       if ([...known, ...found].some((asset) => asset.sha256 === file.sha256)) continue
       found.push({ objectId, rootId: root.rootId, relativePath, bytes: file.bytes, sha256: file.sha256 })
@@ -125,8 +128,10 @@ export async function publishGenerationResult(
     assertCurrent()
     return found && found.bytes === asset.bytes && found.sha256 === asset.sha256
   }
-  if (localPathPresentSync(file)) requireEvidence(await matches(file))
-  else {
+  if (localPathPresentSync(file)) {
+    resumeGenerationPublication(file, assertCurrent)
+    requireEvidence(await matches(file))
+  } else {
     const stashed = path.join(root.directory, asset.relativePath)
     requireEvidence(await matches(stashed))
     ensureRecoveryDirectory(path.dirname(file))
@@ -142,6 +147,7 @@ export async function publishGenerationResult(
     relativePath, bytes: asset.bytes, sha256: asset.sha256, deleted: false, source: null,
   }
   ensureRecoveryDirectory(path.dirname(row))
+  resumeGenerationPublication(row, assertCurrent)
   const saved = await readRecoveryFile(row, 64 * 1024)
   assertCurrent()
   if (saved === null) {
