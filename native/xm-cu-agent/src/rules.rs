@@ -553,7 +553,7 @@ pub fn is_button_word(value: &str) -> bool {
     let name: Vec<char> = command_name(value).chars().collect();
     let text = compact(value);
     is_harmless_command(value)
-        || read_retreat(value, None, None, false).is_some()
+        || read_retreat(value, None, None, false, false).is_some()
         || RULES.source.commands.chinese.iter().any(|entry| entry.words.contains(&text))
         || RULES.commands.iter().any(|(_, words)| words.find(&name, 0).and_then(|found| found[0]) == Some((0, name.len())))
 }
@@ -584,11 +584,13 @@ pub fn is_named_close(value: &str) -> bool {
     RULES.close_names.is_match(&name) || RULES.close_names.is_match(&compact(&name))
 }
 
-/// `in_dialog` 是它就在这个弹窗里。“取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。
+/// `in_dialog` 是它就在这个弹窗里，`title_bar` 是它就是标题栏上系统自己的那个关闭按钮。“取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。
 /// “返回”“稍后”一样，只是没有弹窗的时候不算：主窗口上的“返回”是回到上一页。
 ///
+/// “×”单子的一行里、卡片上也有，只有在弹窗里的，和标题栏上系统自己的那个，才是退一步。
+///
 /// “保存”以后会怎样，弹窗里可能写着。弹窗没有问话、也没提到保存的不算，表单里本来就有“付款方式”这一格。
-pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>, in_dialog: bool) -> Option<Retreat> {
+pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>, in_dialog: bool, title_bar: bool) -> Option<Retreat> {
     let name = command_name(value);
     let text = compact(&name);
     let asked = [dialog.map(compact).unwrap_or_default(), dialog.map(normalize).unwrap_or_default()];
@@ -612,7 +614,8 @@ pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>
         });
     }
     if named(&RULES.cross_names) {
-        return either(mentions(&RULES.keep_words), Retreat::Safe, Retreat::LosesWork);
+        let safe = if in_dialog || title_bar { Retreat::Safe } else { Retreat::Unclear };
+        return either(mentions(&RULES.keep_words), safe, Retreat::LosesWork);
     }
     if let Some((_, words)) = RULES.leave_ways.iter().find(|(names, _)| named(names)) {
         if mentions(&RULES.keep_words) {
@@ -726,6 +729,8 @@ pub struct Dialog<'a> {
     pub unread: bool,
     /// 要按的那个就在这个弹窗里，见 `Observation`。
     pub inside: bool,
+    /// 要按的是窗口标题栏上系统自己的那个关闭按钮，见 `Observation`。
+    pub title_bar: bool,
 }
 
 pub enum Act<'a> {
@@ -796,7 +801,7 @@ fn classify_named(control: &Control, dialog: Dialog) -> Risk {
         return risk_of(word);
     }
     let asked = gravest(dialog.text);
-    match read_retreat(&control.name, dialog.text, asked, dialog.inside) {
+    match read_retreat(&control.name, dialog.text, asked, dialog.inside, dialog.title_bar) {
         Some(Retreat::Safe) => return Risk::Plain,
         Some(Retreat::LosesWork) => return risk_of(Word::Delete),
         Some(Retreat::Submits) => return risk_of(Word::Submit),
@@ -856,7 +861,9 @@ pub fn is_named_button(role: Role, name: &str) -> bool {
 /// 外面是真的按钮、又不认得要办什么事的（“取消订单”），点它自己要问，点它上面的“取消”“刷新”也一样要问。
 /// 没名字的按钮、不认得的框框没有什么可说的，不算，不然每一段字都要问。框框自己写着“取消”“关闭”、又说不清是不是退一步的，也要问。
 fn classify_around(around: &Control, control: Option<&Control>, dialog: Dialog) -> Risk {
-    let retreat = read_retreat(&around.name, dialog.text, None, dialog.inside);
+    // 在标题栏上的只是要点的那一个。
+    let dialog = Dialog { title_bar: false, ..dialog };
+    let retreat = read_retreat(&around.name, dialog.text, None, dialog.inside, dialog.title_bar);
     let opaque = &RULES.source.risks.opaque_roles;
     let spoken = control.is_some_and(|control| (control.role == Role::Text || opaque.contains(&control.role)) && !compact(&control.name).is_empty());
     if spoken && opaque.contains(&around.role) && find_risk_word(&around.name).is_none() && retreat.is_none() {

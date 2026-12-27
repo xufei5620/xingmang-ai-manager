@@ -173,6 +173,7 @@ const leaveWays = [
   { names: /^(?:返回|back)$/, words: /返回|\bback\b/ },
   { names: /^(?:稍后|稍后再说|稍后提醒|以后再说|下次再说|暂不|later|not now|maybe later)$/, words: /稍后|以后|下次|暂不|\b(?:later|not now)\b/ },
 ]
+/** 单子的一行里、卡片上也有，点下去是删掉那一行。只有在弹窗里的，和窗口标题栏上系统自己的那个，才是退一步。 */
 const crossNames = /^(?:x|×|✕|✖)$/
 const declineNames = /^(?:否|不|不了|不用|不用了|不要|no|no thanks)$/
 const saveNames = /^(?:保存|save)$/
@@ -187,14 +188,14 @@ const overwriteWords = /覆盖|替换|取代|同名|\b(?:overwrite|replace|alrea
 
 /**
  * 弹窗里退一步的那几个按钮。是不是真的退一步，要看弹窗问的是什么：问“要不要保存”，“否”就是把客户的东西丢了。
- * 给 null 是它不是这一类按钮。`dialogRisk` 是弹窗问的是删除还是付款，`inDialog` 是它就在这个弹窗里。
+ * 给 null 是它不是这一类按钮。`dialogRisk` 是弹窗问的是删除还是付款，`inDialog` 是它就在这个弹窗里，`inTitleBar` 是它就是标题栏上系统自己的那个关闭按钮。
  *
  * “取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。别的都说不清：是不办了，还是取消那张单子。
  * “返回”“稍后”一样，只是没有弹窗的时候不算：主窗口上的“返回”是回到上一页。
  *
  * “保存”以后会怎样，弹窗里可能写着：“保存后立即付款”“保存后将自动提交审核，是否继续？”。弹窗没有问话、也没提到保存的不算，表单里本来就有“付款方式”这一格。
  */
-export function readRetreat(value: string, dialogText: string | null, dialogRisk: 'payment' | 'delete' | null, inDialog: boolean): 'safe' | 'loses-work' | 'submits' | 'pays' | 'unclear' | null {
+export function readRetreat(value: string, dialogText: string | null, dialogRisk: 'payment' | 'delete' | null, inDialog: boolean, inTitleBar = false): 'safe' | 'loses-work' | 'submits' | 'pays' | 'unclear' | null {
   const name = commandName(value)
   const compact = compactScreenText(name)
   const asked = dialogText ? compactScreenText(dialogText) : ''
@@ -207,7 +208,7 @@ export function readRetreat(value: string, dialogText: string | null, dialogRisk
     if (follows === 'payment') return 'pays'
     return follows === 'delete' || mentions(overwriteWords) ? 'loses-work' : follows ? 'submits' : 'safe'
   }
-  if (crossNames.test(name)) return mentions(keepWords) ? 'loses-work' : 'safe'
+  if (crossNames.test(name)) return mentions(keepWords) ? 'loses-work' : inDialog || inTitleBar ? 'safe' : 'unclear'
   const leaving = leaveWays.find(({ names }) => names.test(name) || names.test(compact))
   if (leaving) {
     if (mentions(keepWords)) return 'loses-work'

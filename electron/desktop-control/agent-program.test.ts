@@ -287,8 +287,8 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
               await request('begin', { pauseOnInput: true })
               const { snapshotId } = await request('capture_region', { maxEdge: 1_600 })
               const at = { snapshotId, x: 125, y: 340 }
-              const { control, around: outer, aroundUnread, dialogText, dialogUnread, controlInDialog }: AgentObservation = await request('observe', { at })
-              const risk = classifyActionRisk({ type: 'click', count: 1, control, around: outer, aroundUnread, dialogText, dialogUnread, inDialog: controlInDialog })
+              const { control, around: outer, aroundUnread, dialogText, dialogUnread, controlInDialog, controlInTitleBar }: AgentObservation = await request('observe', { at })
+              const risk = classifyActionRisk({ type: 'click', count: 1, control, around: outer, aroundUnread, dialogText, dialogUnread, inDialog: controlInDialog, inTitleBar: controlInTitleBar })
               const button = outer && { role: outer.role, name: outer.name }
               const click = (confirmed: AgentConfirmation | null, expected = button): Promise<string> => request('click', { at, count: 1, expect: control && { role: control.role, name: control.name }, around: expected, confirmed }).then(() => 'done', codeOf)
               const expected = risk.level === 'plain' ? ['done'] : risk.level === 'confirm' ? ['needs_confirmation', 'done'] : ['blocked_payment']

@@ -38,6 +38,9 @@ pub struct FakeControl {
     /// 装字的框，里面写着什么问不出来。输入框、正文没写内容的也一样。
     #[serde(default)]
     pub unreadable: bool,
+    /// 窗口标题栏上系统自己的那个关闭按钮。
+    #[serde(default)]
+    pub title_bar: bool,
     /// 问它里面有什么，不回话。
     #[serde(default)]
     pub silent: bool,
@@ -177,6 +180,7 @@ impl World {
             name: control.name.clone(),
             value: control.value.clone(),
             unreadable: control.unreadable || (matches!(control.role, Role::Edit | Role::Document) && control.value.is_none()),
+            title_bar: control.title_bar,
             enabled: control.enabled,
             focused: self.focused == Some(control.id),
             bounds: control.bounds,
