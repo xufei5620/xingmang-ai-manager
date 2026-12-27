@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { classNames } from '../../../ui/class-names'
 import { Button } from '../../../ui/controls'
 import { Icon, type IconName } from '../../../ui/Icon'
+import { isImeComposing } from '../../../ui/ime'
 import { chargeLabel, spendTitle } from '../generation-options'
 import { Picture } from '../Picture'
 import { useSubmitOnce } from '../../../ui/use-submit-once'
@@ -77,7 +78,7 @@ function TextBody({ node, editing, onText, onEditEnd }: TextBodyProps) {
       onBlur={onEditEnd}
       onKeyDown={(event) => {
         event.stopPropagation()
-        if (event.key === 'Escape') onEditEnd()
+        if (event.key === 'Escape' && !isImeComposing(event.nativeEvent)) onEditEnd()
       }}
     />
   )

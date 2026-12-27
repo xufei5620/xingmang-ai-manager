@@ -47,20 +47,7 @@ function observe(field) {
   }
 }
 
-// X-14 只交排查结果。a4cf5ac2a 上已单独复现的 Esc 现象逐项报出，方便修复后移除。
-// 只登记具体编辑框的这一种变化，发送、点击、弹窗、画布和其他键一律照常断言。
-const escapeFindings = new Map([
-  ['board rename', 'BoardHeader.tsx — rename cancelled'],
-  ['board text node', 'BoardNodeView.tsx — text editing ended'],
-  ['new Bot memory', 'BotSettingsCard.tsx — new memory editor closed'],
-  ['existing Bot memory', 'BotSettingsCard.tsx — memory editor closed'],
-  ['custom reply', 'MailReportPage.tsx — reader closed while typing instructions'],
-  ['editable draft', 'MailReportPage.tsx — reader closed while editing a draft'],
-  ['quote price', 'MailReportPage.tsx — reader closed while editing the price'],
-  ['quote date', 'MailReportPage.tsx — reader closed while editing the date'],
-])
-
-async function compose(page, field, { text = '中', extraKeys = [], name, append = false } = {}) {
+async function compose(page, field, { text = '中', extraKeys = [], append = false } = {}) {
   await field.waitFor({ state: 'visible' })
   assert.ok(await field.isEditable(), String(field))
   await field.focus()
@@ -93,20 +80,6 @@ async function compose(page, field, { text = '中', extraKeys = [], name, append
         keys: [[key.key, key.code, Boolean(key.modifiers & 2), Boolean(key.modifiers & 4), true, true]],
         actions: [], notified: false,
       }, message)
-      if (key.code === 'Escape' && changed.length > 0) {
-        if (escapeFindings.has(name)) {
-          assert.deepEqual(changed, ['focused', 'attached'], message)
-          console.warn('X-14: ' + escapeFindings.get(name))
-          return
-        }
-        // Chromium 自己也会在 type=search 上清空搜索字；单独反馈，不归为弹窗关闭。
-        if (name === 'history search') {
-          assert.deepEqual(changed, ['draft'], message)
-          assert.equal(await field.inputValue(), '')
-          console.warn('X-14: HistoryPage.tsx — native search cleared on Escape')
-          return
-        }
-      }
       assert.deepEqual(changed, [], message)
     }
     await cdp.send('Input.insertText', { text })
@@ -133,7 +106,7 @@ export default function register({ check, open }) {
         const [label, text] = Array.isArray(item) ? item : [item]
         const targets = typeof label === 'function' ? label(page) : page.getByLabel(label, { exact: true })
         await targets.first().waitFor({ state: 'visible', timeout: 5000 })
-        for (const field of await targets.all()) await compose(page, field, { name, text })
+        for (const field of await targets.all()) await compose(page, field, { text })
       }
       await verify?.(page)
     })
@@ -141,6 +114,13 @@ export default function register({ check, open }) {
   const css = (selector) => (page) => page.locator(selector)
   const click = (name) => (page) => button(page, name).click()
   const login = (name) => css('[data-login-field="' + name + '"]')
+  // compose 最后已让候选字上屏。下一次普通 Esc 仍然得交给页面。
+  const escapeCloses = (selector) => async (page) => {
+    const editor = page.locator(selector)
+    assert.equal(await editor.count(), 1)
+    await page.keyboard.press('Escape')
+    await editor.waitFor({ state: 'detached' })
+  }
 
   // 真的首页和对话接本地假宿主。选完字再按普通回车，证明刚才确实可以发送。
   check('IME: home and conversation only send on Enter after committing the candidate', async (page) => {
@@ -198,8 +178,8 @@ export default function register({ check, open }) {
   preview('board rename', board, ['画布名称'], async (page) => {
     await page.locator('.canvas-board-name').click()
     await page.getByRole('menuitem', { name: '重命名' }).click()
-  })
-  preview('board text node', board, ['文字内容'], (page) => page.locator('[data-node="text"]').dblclick())
+  }, escapeCloses('.canvas-rename'))
+  preview('board text node', board, ['文字内容'], (page) => page.locator('[data-node="text"]').dblclick(), escapeCloses('textarea.canvas-node-text'))
   check('IME: board generation shortcuts leave the board unchanged', async (page) => {
     await open(board, '.canvas-board-prompt textarea')
     const bar = page.locator('.canvas-board-prompt')
@@ -222,9 +202,9 @@ export default function register({ check, open }) {
   preview('new Bot request', '应用7_Bot_新建1描述需求', ['描述 Bot 的任务'])
   preview('Bot name and description', '应用7_Bot_新建2配置', ['名称', '任务描述'])
   preview('Bot trial feedback', '应用7_Bot_新建3试运行', ['修改意见'])
-  preview('new Bot memory', '应用7_Bot_对账1已完成', ['添加记忆'], click('添加记忆'))
+  preview('new Bot memory', '应用7_Bot_对账1已完成', ['添加记忆'], click('添加记忆'), escapeCloses('.bots-memory-editor'))
   preview('existing Bot memory', '应用7_Bot_对账1已完成', ['编辑记忆'],
-    (page) => page.locator('.bots-memories [aria-label="编辑"]').first().click())
+    (page) => page.locator('.bots-memories [aria-label="编辑"]').first().click(), escapeCloses('.bots-memory-editor'))
   preview('Bot topics and sites', '应用7_Bot_资讯1设置主题', ['添加网站', '添加主题'])
   preview('folder name', '应用7_Bot_整理2确认清单', ['文件夹名称'])
   preview('Bot answer', '应用7_Bot_对账2待回答', ['其他答案'])
@@ -238,7 +218,12 @@ export default function register({ check, open }) {
   })
   preview('settings search', '设置_通用设置', [css('.xm-settings-search input')])
   preview('session expired', '状况4_登录过期', [css('.xm-relogin input')])
-  preview('history search', '历史对话', [['搜索对话', '订单']])
+  preview('history search', '历史对话', [['搜索对话', '订单']], null, async (page) => {
+    const search = page.getByLabel('搜索对话')
+    assert.equal(await search.inputValue(), '订单')
+    await page.keyboard.press('Escape')
+    assert.equal(await search.inputValue(), '')
+  })
   preview('conversation rename', '历史对话', ['对话名称'], async (page) => {
     await page.locator('li.history-row', { hasText: '订单表格' }).hover()
     await button(page, '订单表格，更多').click()
@@ -291,10 +276,11 @@ export default function register({ check, open }) {
   preview('mailbox setup', '应用4_邮件汇报_2获取授权码', [css('.mail-connect input[type=email]'), css('.mail-connect input[type=password]')])
   preview('mail privacy filter', '应用4_邮件汇报_8设置', ['添加关键词'])
   const reader = '应用4_邮件汇报_5查看原文与回复'
-  preview('custom reply', reader, ['自定义回复要求'])
-  preview('editable draft', reader, ['回复草稿，可编辑'], click('接受并报价'))
-  preview('quote price', reader, ['填写价格'], click('接受并报价'))
-  preview('quote date', reader, ['填写日期'], click('接受并报价'))
+  const closeReader = escapeCloses('.mail-reader-body')
+  preview('custom reply', reader, ['自定义回复要求'], null, closeReader)
+  preview('editable draft', reader, ['回复草稿，可编辑'], click('接受并报价'), closeReader)
+  preview('quote price', reader, ['填写价格'], click('接受并报价'), closeReader)
+  preview('quote date', reader, ['填写日期'], click('接受并报价'), closeReader)
   preview('phone credentials', '应用5_手机遥控', ['App ID', 'App Secret'], async (page) => {
     await page.locator('.phone-channel').first().waitFor()
     await page.evaluate(() => window.phonePreview.change('feishu', { state: 'not-connected', boundPerson: null }))
@@ -318,6 +304,7 @@ export default function register({ check, open }) {
     ['account reset code', 'input', '2'],
     ['quota', 'input', '6'],
     ['profile without a saved email', '[aria-label="接收邮箱"]', '中'],
+    ['Bot memory with unsaved changes', '.bots-memory-editor input', '中'],
     ['Bot free text', 'input[type=text]', '中'],
     ['Bot private answer', 'input[type=password]', '中'],
   ]) {
@@ -362,6 +349,16 @@ export default function register({ check, open }) {
             return React.createElement(InvoiceProfileDialog, { draft, onChange, canRemove: false, saving: false, error: null,
               onSave: record, onCancel: record, onRemove: record })
           })
+        } else if (example === 'Bot memory with unsaved changes') {
+          // 普通预览没挂离开确认。这里挂上正式的保护，区别选字时的 Esc 和放弃草稿。
+          const { BotSettingsCard } = await import('/xingmang/panels/pages/bots/BotSettingsCard.tsx')
+          const { salesDoneBot } = await import('/xingmang/panels/fixtures/bots.ts')
+          const { UnsavedTextProvider, useUnsavedTextGuard } = await import('/xingmang/panels/pages/shared/unsaved-text.tsx')
+          render(function GuardedMemory() {
+            const { tracker, question } = useUnsavedTextGuard()
+            return React.createElement(UnsavedTextProvider, { tracker },
+              React.createElement(BotSettingsCard, { bot: salesDoneBot, actions: { onSaveMemory: record }, startsAtLogin: true }), question)
+          })
         } else {
           const { QuestionCard } = await import('/xingmang/panels/pages/bots/QuestionCard.tsx')
           const question = { id: 'q', question: '补充内容', required: true, options: [], secretInput: example === 'Bot private answer' }
@@ -369,6 +366,19 @@ export default function register({ check, open }) {
         }
       }, name)
       const field = page.locator('#ime-example ' + selector)
+      if (name === 'Bot memory with unsaved changes') {
+        const add = button(page.locator('#ime-example'), '添加记忆')
+        await add.press('Enter')
+        await field.press('Escape')
+        await field.waitFor({ state: 'detached' })
+        await add.press('Enter')
+        await field.fill('写了一半')
+        await field.press('Escape')
+        const question = page.getByRole('dialog', { name: '有没保存的内容' })
+        await question.getByText('Bot 的记忆还没保存').waitFor()
+        await button(question, '继续编辑').press('Enter')
+        assert.equal(await field.inputValue(), '写了一半')
+      }
       await compose(page, field, { text: candidate })
       assert.equal(await page.evaluate(() => window.imeActions), 0)
       if (name === 'teamwork host') {

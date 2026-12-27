@@ -5,6 +5,7 @@ import { classNames } from '../../ui/class-names'
 import { Button, IconButton, MenuRow, Segmented, type SegmentedOption } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon, type IconName } from '../../ui/Icon'
+import { isImeComposing } from '../../ui/ime'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ScrollArea } from '../../ui/ScrollArea'
@@ -251,10 +252,15 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
   useLoadMore(end, hasMore && !loadingMore, actions.onLoadMore)
   const current = now()
 
+  function onSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    // Chromium 会用 Esc 清空整个搜索框。选字时需要保留之前已经输入的字。
+    if (event.key === 'Escape' && isImeComposing(event.nativeEvent)) event.preventDefault()
+  }
+
   return (
     <div className="history">
       <PageHeader title="历史对话">
-        <label className="history-search" htmlFor={searchId}><Icon name="search" size={17} /><input id={searchId} type="search" autoComplete="off" placeholder="搜索对话" aria-label="搜索对话" value={text} onChange={(event) => setText(event.target.value)} /></label>
+        <label className="history-search" htmlFor={searchId}><Icon name="search" size={17} /><input id={searchId} type="search" autoComplete="off" placeholder="搜索对话" aria-label="搜索对话" value={text} onChange={(event) => setText(event.target.value)} onKeyDown={onSearchKeyDown} /></label>
         <Button variant="primary" onClick={actions.onNewConversation}><Icon name="plus" size={16} />新建对话</Button>
       </PageHeader>
       <div className="history-filters">
