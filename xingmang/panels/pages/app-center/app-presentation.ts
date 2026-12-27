@@ -5,6 +5,7 @@ import companionPicture from '../../assets/apps/companion.webp'
 import comparePicture from '../../assets/apps/compare.webp'
 import mailPicture from '../../assets/apps/mail.webp'
 import remotePicture from '../../assets/apps/remote.webp'
+import teamworkPicture from '../../assets/apps/teamwork.webp'
 import workbenchPicture from '../../assets/apps/workbench.webp'
 import type { IconName } from '../../ui/Icon'
 import type { AppAttention, AppCenterItem } from './types'
@@ -32,6 +33,17 @@ export const appPresentations: ReadonlyArray<AppPresentation> = [
   { appId: 'mail', summary: '每日汇总重要邮件与待办', icon: 'mail-open', background: 'linear-gradient(150deg, #86bdf0, #2f6fce)', pictureUrl: mailPicture, waitingUnit: '封待回复' },
   { appId: 'remote', summary: '通过飞书或微信远程管理任务', icon: 'smartphone', background: 'linear-gradient(150deg, #b6a0ee, #6a50bd)', pictureUrl: remotePicture, waitingUnit: '项待处理' },
 ]
+
+/**
+ * 分工不是接口里的应用，只借这里一张卡片：它的消息和旧任务都归“历史对话”，不放进左侧栏，也不标件数。
+ */
+export const teamworkCard = {
+  name: '多 AI 分工',
+  summary: '一项任务，由多个 AI 分头完成',
+  icon: 'workflow',
+  background: 'linear-gradient(150deg, #4fb9c6, #0d6a78)',
+  pictureUrl: teamworkPicture,
+} as const
 
 export interface AppCard extends AppPresentation {
   readonly item: AppCenterItem

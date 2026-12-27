@@ -48,6 +48,13 @@ describe('AppCenterPage', () => {
     expect(html).toContain('aria-label="添加到侧边栏：手机遥控"')
   })
 
+  it('gives teamwork a card without a pin, and only when it is connected', () => {
+    const html = render({ onOpenTeamwork: doNothing })
+    expect(html).toContain('aria-label="打开多 AI 分工"')
+    expect(html).not.toContain('侧边栏：多 AI 分工')
+    expect(render()).not.toContain('多 AI 分工')
+  })
+
   it('never nests one button inside another', () => {
     const depth = [...render().matchAll(/<(\/?)button\b/g)].reduce((state, [, close]) => {
       const now = state.now + (close ? -1 : 1)

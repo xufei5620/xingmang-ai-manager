@@ -7,6 +7,7 @@ import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
 import type { WorksView } from '../works/use-works'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
+import type { TeamworkEntrance } from './teamwork/TeamworkStart'
 
 export type UiDomainId = Extract<keyof UiDomainApis, string>
 
@@ -39,6 +40,8 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   readonly chatState?: ChatSessionState
   /** 客户自己的作品，跟左侧栏用同一份。这一块没接通时是 null。 */
   readonly works?: WorksView | null
+  /** 开一组新的分工、打开做过的。分工没接通时没有。 */
+  readonly teamworkEntrance?: TeamworkEntrance
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {

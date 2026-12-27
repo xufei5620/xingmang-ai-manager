@@ -1,0 +1,114 @@
+import { useEffect, useRef, useState } from 'react'
+import type { TeamworkListItem } from '../../../../core/teamwork-contract'
+import type { OpenFeatures } from '../../../app/features'
+import { PageHeader } from '../../../app/PageHeader'
+import { Composer } from '../../../pages/home/Composer'
+import '../../../pages/home/home.css'
+import { formatUpdatedAt } from '../../../pages/history/history-list'
+import type { BackTarget } from '../../../ui/BackButton'
+import { Button } from '../../../ui/controls'
+import { Icon } from '../../../ui/Icon'
+import { ScrollArea } from '../../../ui/ScrollArea'
+import { toComposerAttachment, type ChatSession, type ChatSessionState } from '../../chat/chat-session'
+import { unfinishedComposerProps } from '../../chat/composer-props'
+import { describeMissingProvider, emptyChoice, toSelection } from '../../chat/provider-options'
+import './teamwork-start.css'
+
+export interface TeamworkEntrance {
+  readonly items: ReadonlyArray<TeamworkListItem>
+  /** 用输入框里写的开一组，回它的编号；没开成是 undefined，原因已经告诉客户了。 */
+  start(): Promise<string | undefined>
+  open(conversationId: string): void
+}
+
+export interface TeamworkStartProps {
+  readonly chat: ChatSession
+  readonly state: ChatSessionState
+  readonly entrance: TeamworkEntrance
+  readonly back: BackTarget
+}
+
+/** 分工总是开着的，“切换 AI”里不用再放那个开关；技能、语音这些首页也还没接。 */
+const noOptionalEntries: OpenFeatures = new Set()
+const catalogBlocks: Readonly<Record<ChatSessionState['catalog'], string | undefined>> = {
+  loading: '正在读取可用的 AI',
+  failed: 'AI 列表读取失败',
+  ready: undefined,
+}
+const shownItems = 5
+
+/** 输入框里的字、选的 AI 和文件夹跟首页是同一份：在哪边写了一半，到另一边接着写。 */
+export function TeamworkStart({ chat, state, entrance, back }: TeamworkStartProps) {
+  const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, folders, folderId } = state
+  const [starting, setStarting] = useState(false)
+  const shown = useRef(true)
+  const [now] = useState(() => new Date())
+  const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
+  const recent = [...entrance.items].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)).slice(0, shownItems)
+
+  useEffect(() => {
+    shown.current = true
+    return () => { shown.current = false }
+  }, [])
+
+  async function start() {
+    if (starting) return
+    setStarting(true)
+    const conversationId = await entrance.start()
+    setStarting(false)
+    // 等的这一会儿客户去了别的页面，不把他拉过来；历史对话里找得到。
+    if (conversationId !== undefined && shown.current) entrance.open(conversationId)
+  }
+
+  return (
+    <div className="page-surface teamwork-start">
+      <PageHeader title="多 AI 分工" back={back} />
+      <div className="teamwork-start-body">
+        <ScrollArea>
+          <div className="teamwork-start-content">
+            <h2>一项任务，由多个 AI 分头完成</h2>
+            <p>先列出任务清单，确认后开始</p>
+            <Composer
+              {...unfinishedComposerProps}
+              openFeatures={noOptionalEntries}
+              teamworkEnabled
+              text={homeText}
+              attachments={homeAttachments.map(toComposerAttachment)}
+              onRemoveAttachment={(attachmentId) => chat.removeAttachment(null, attachmentId)}
+              providers={providers}
+              providerId={providerId}
+              selection={toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId])}
+              folders={folders}
+              folderId={folderId}
+              sendBlockedBy={starting ? '正在新建任务' : catalogBlocks[catalog] ?? (homeAttachments.length > 0 ? '多 AI 分工暂不支持附件' : undefined)}
+              footer={catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
+              onTextChange={chat.setHomeText}
+              onProviderChange={chat.selectProvider}
+              onSelectionChange={chat.changeHomeSelection}
+              onSend={() => void start()}
+              onFolderChange={chat.selectFolder}
+              onBrowseFolder={() => void chat.browseFolder()}
+            />
+            {recent.length > 0 && (
+              <section aria-labelledby="teamwork-start-recent">
+                <h3 id="teamwork-start-recent">最近的任务</h3>
+                <ul className="page-card">
+                  {recent.map(({ conversationId, title, folderName, updatedAt }) => (
+                    <li key={conversationId}>
+                      <button type="button" onClick={() => entrance.open(conversationId)}>
+                        <Icon name="workflow" size={18} />
+                        <b className="xm-nowrap">{title}</b>
+                        <span className="xm-nowrap">{folderName}</span>
+                        <time dateTime={updatedAt}>{formatUpdatedAt(updatedAt, now)}</time>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+          </div>
+        </ScrollArea>
+      </div>
+    </div>
+  )
+}

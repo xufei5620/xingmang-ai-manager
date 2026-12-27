@@ -4,7 +4,8 @@ import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot } from '../../core/messages-contract'
 import type { AddedWork, RecentWork, WorksDomainEvent } from '../../core/works-contract'
-import { createFakeBridge, createFakeSession } from '../host/fake-bridge'
+import type { TeamworkListItem } from '../../core/teamwork-contract'
+import { createFakeBridge, createFakeCatalog, createFakeProvider, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
 import type { XingmangUiBridgeApi } from '../host/bridge'
 
@@ -122,6 +123,20 @@ const messages = {
   },
 }
 
+const oldTeamwork: TeamworkListItem = {
+  teamworkId: 'team-old', conversationId: 'old', title: '整理旅行照片', status: 'completed', coordinatorProviderId: 'codex', folderName: '照片', updatedAt: '2026-12-26T00:00:00.000Z',
+}
+const teamwork = {
+  list: async () => ok([oldTeamwork]),
+  async create(input: { conversationId: string; text: string }) {
+    calls.push(['teamwork', input.text])
+    return ok({ teamworkId: 'team-new', conversationId: input.conversationId })
+  },
+  getSnapshot: () => new Promise(() => undefined),
+  subscribe: () => () => undefined,
+}
+const taskRollback = { subscribe: () => () => undefined }
+
 const companion = { getOverview: () => new Promise(() => undefined), subscribe: () => () => undefined }
 
 function sessionOf(userId: number) {
@@ -130,6 +145,7 @@ function sessionOf(userId: number) {
 }
 
 const fake = createFakeBridge({
+  chat: { listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex')])) },
   account: {
     getSession: async () => ok(sessionOf(7)),
     listSavedAccounts: async () => ok([
@@ -173,7 +189,7 @@ window.appsHost = {
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok(['appCenter', 'works', 'messages', 'announcements', 'bots']), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
+  domains: { list: async () => ok(['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback']), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)

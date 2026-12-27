@@ -10,7 +10,7 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import type { HostActionResult, MaybePromise } from '../shared/host-action'
 import { PageStatus, WorkingLabel } from '../shared/PageStatus'
 import { useHostActions } from '../shared/use-host-actions'
-import { buildAppCards, describeAttention, type AppCard } from './app-presentation'
+import { buildAppCards, describeAttention, teamworkCard, type AppCard, type AppPresentation } from './app-presentation'
 import type { AppAttention, AppCenterPageProps, AppCenterWork, AppCenterWorkOption } from './types'
 import './app-center.css'
 
@@ -36,9 +36,17 @@ function PinButton({ name, pinned, busy, onToggle }: PinButtonProps) {
   )
 }
 
-function ApplicationCard({ card, attention, onOpen, pin }: { readonly card: AppCard; readonly attention?: AppAttention; onOpen(): void; readonly pin: ReactNode }) {
-  const notice = describeAttention(card, attention)
-  const { displayName } = card.item
+interface ApplicationCardProps {
+  readonly name: string
+  readonly card: Pick<AppPresentation, 'summary' | 'icon' | 'background' | 'pictureUrl'> & Pick<AppCard, 'unavailableReason'>
+  readonly attention?: AppAttention
+  /** 等客户处理的几项，或者出了什么错。没有就是 null。 */
+  readonly notice?: string | null
+  onOpen(): void
+  readonly pin?: ReactNode
+}
+
+function ApplicationCard({ name, card, attention, notice, onOpen, pin }: ApplicationCardProps) {
   const content = (
     <>
       <span className="app-card-picture" style={{ backgroundImage: `url("${card.pictureUrl}")` }}>
@@ -50,14 +58,14 @@ function ApplicationCard({ card, attention, onOpen, pin }: { readonly card: AppC
       </span>
       <span className="app-card-text">
         <AppTile icon={card.icon} background={card.background} size={44} />
-        <span><b>{displayName}</b><small>{card.unavailableReason ?? card.summary}</small></span>
+        <span><b>{name}</b><small>{card.unavailableReason ?? card.summary}</small></span>
       </span>
     </>
   )
   if (card.unavailableReason) return <li className="page-card app-card unavailable"><div className="app-card-open">{content}</div></li>
   return (
     <li className="page-card app-card">
-      <button type="button" className="app-card-open" aria-label={notice ? `打开${displayName}，${notice}` : `打开${displayName}`} onClick={onOpen}>{content}</button>
+      <button type="button" className="app-card-open" aria-label={notice ? `打开${name}，${notice}` : `打开${name}`} onClick={onOpen}>{content}</button>
       {pin}
     </li>
   )
@@ -223,13 +231,16 @@ export function AppCenterPage(props: AppCenterPageProps) {
                   return (
                     <ApplicationCard
                       key={appId}
+                      name={displayName}
                       card={card}
                       attention={props.attention?.[appId]}
+                      notice={describeAttention(card, props.attention?.[appId])}
                       onOpen={() => props.onOpenApp(appId)}
                       pin={<PinButton name={displayName} pinned={inMyApps} busy={actions.isBusy(`app:${appId}`)} onToggle={() => togglePin(`app:${appId}`, displayName, inMyApps, (pinned) => props.onSetInMyApps(appId, pinned))} />}
                     />
                   )
                 })}
+                {props.onOpenTeamwork && <ApplicationCard name={teamworkCard.name} card={teamworkCard} onOpen={props.onOpenTeamwork} />}
               </ul>
             ) : <PageStatus loading="正在读取应用" failure={apps.status === 'failed' ? apps.message ?? '应用读取失败' : undefined} onRetry={props.onReloadApps} />}
             {renderWorks()}
