@@ -178,6 +178,8 @@ export interface UiDomainRuntime<TService> {
   readonly messages?: SourceMessages
   /** 客户已经确定退出：把还没写完的写完，最多等 2 秒。 */
   prepareToQuit?(): void | Promise<void>
+  /** 准备退出以后又没退成（更新没装上）：接着干活。停着的那段不发请求，被停下的也不自动再发。 */
+  quitAborted?(): void | Promise<void>
   dispose?(): void
 }
 

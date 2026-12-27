@@ -365,4 +365,39 @@ describe('installing a tool while two pages show it', () => {
     expect(await app.onHome()).toMatchObject({ phase: 'idle', failureKind: null })
     await app.quit()
   })
+
+  // 点「重启并安装」，在 Windows 授权框点了「否」：星芒还开着，两页却不再同步。
+  it('keeps both pages in step after a restart for an update was called off', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    computer.openedBefore = true
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.agents.service.install({ toolIds: ['claude'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    await Promise.all([app.home.prepareToQuit?.(), app.agents.prepareToQuit?.()])
+    // 等着重启的那一会儿正好装完了。
+    app.installs[0].finish()
+    await new Promise((resolve) => { setTimeout(resolve, 20) })
+    app.home.quitAborted?.()
+    app.agents.quitAborted?.()
+
+    const told = new Set<string | undefined>()
+    app.agents.service.subscribe((event) => {
+      if (event.type === 'snapshot-changed') told.add(event.snapshot.tools.find(({ id }) => id === 'codex')?.status.kind)
+    })
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(2))
+    app.installs[1].target.send('cli:install-progress', { provider: 'codex', stage: 'download', percent: 30 })
+    await vi.waitFor(() => expect([...told]).toContain('running'))
+    await app.quit()
+
+    // 装到一半退出，也照旧记得；等着重启时就装完的不算。
+    const next = openApp(computer)
+    await next.onHome()
+    await vi.waitFor(async () => expect(await next.onAgents('claude')).toMatchObject({ kind: 'installed' }))
+    expect(await next.onAgents('codex')).toEqual({ kind: 'not-installed', interrupted: true })
+    await next.quit()
+  })
 })

@@ -100,7 +100,8 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
       const { asking, moving } = service.activeWork()
       return [{ label: 'Bot', count: asking, mayCost: true }, { label: '文件整理', count: moving, mayCost: false }]
     },
-    prepareToQuit: () => service.dispose(),
+    prepareToQuit: () => service.suspend(),
+    quitAborted: () => service.reopen(),
     dispose: () => { void service.dispose() },
   }
 }

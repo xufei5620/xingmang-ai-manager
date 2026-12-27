@@ -128,6 +128,26 @@ describe('coding domain runtime', () => {
     runtime.dispose?.()
   })
 
+  // 点「重启并安装」没装成：对话停了，又不发事件，正在写的那条不能一直显示进行中。
+  it('shows what was stopped by a quit that was called off as interrupted, and takes the next job', async () => {
+    const { chat, controls } = createFakeChat()
+    const { runtime } = createFixture(chat)
+    const { projectId } = take(await runtime.service.addProject()).project!
+    const { conversationId } = take(await runtime.service.createConversation({ projectId, providerId: 'codex' }))
+    const states = async () => take(await runtime.service.getWorkspace()).projects[0].conversations.map(({ state, detail }) => [state, detail])
+    controls.start(conversationId, '做个首页')
+    expect(await states()).toEqual([['running', undefined]])
+    await runtime.prepareToQuit?.()
+    controls.active.clear()
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect(await states()).toEqual([['failed', '已中断']]))
+    controls.start(conversationId, '接着做')
+    expect(await states()).toEqual([['running', undefined]])
+    controls.finish('turn-completed', conversationId, { message: { content: '好了' } })
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+  })
+
   it('forgets the projects of the person who left', async () => {
     const { runtime, setLease } = createFixture()
     take(await runtime.service.addProject())

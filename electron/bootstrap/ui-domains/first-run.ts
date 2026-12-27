@@ -151,6 +151,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     async prepareToQuit() {
       await Promise.all([upgradeNotice.whenSaved(), closeToolInstalls(installs)])
     },
+    quitAborted: () => installs.reopen(),
     dispose() {
       installs.close()
       unsubscribe()

@@ -84,6 +84,8 @@ export function createCodingRuntime(environment: CodingEnvironment): UiDomainRun
     },
     transitionSettled: follow,
     prepareToQuit: workbench.prepareToQuit,
+    // 准备退出时对话停了不发事件，正在写的那条要对一遍，不然一直显示进行中。
+    quitAborted: follow,
     dispose() {
       disposed = true
       workbench.dispose()

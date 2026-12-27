@@ -48,6 +48,8 @@ export interface ToolInstallBoard {
   subscribe(listener: (id: AgentToolId) => void): () => void
   /** 软件要退出了：之后停下来的都算没装完，记录不再改。 */
   close(): void
+  /** 没退成（装更新时没给授权）：接着记、接着说，中间变过的补说一次。 */
+  reopen(): void
   whenSaved(): Promise<void>
 }
 
@@ -75,6 +77,7 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
   const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: () => void }>()
   const leftovers = new Set(readUnfinished(options.filePath))
   const listeners = new Set<(id: AgentToolId) => void>()
+  const missed = new Set<AgentToolId>()
   let saved = JSON.stringify([...leftovers])
   let writing: Promise<void> = Promise.resolve()
   let closed = false
@@ -97,7 +100,10 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
   }
 
   function announce(id: AgentToolId): void {
-    if (closed) return
+    if (closed) {
+      missed.add(id)
+      return
+    }
     for (const listener of [...listeners]) listener(id)
   }
 
@@ -144,6 +150,14 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
     },
     close() {
       closed = true
+    },
+    reopen() {
+      if (!closed) return
+      closed = false
+      save()
+      const changed = [...missed]
+      missed.clear()
+      for (const id of changed) announce(id)
     },
     whenSaved: () => writing,
   }

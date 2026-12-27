@@ -95,6 +95,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     online: () => setup?.networkRecovered(),
     activeWork: () => [{ label: toolInstallWorkLabel, count: agents.activeCount(), mayCost: false }],
     prepareToQuit: () => closeToolInstalls(installs),
+    quitAborted: () => installs.reopen(),
     dispose() {
       installs.close()
       disposed = true

@@ -24,9 +24,6 @@ import type { RemoteControlDomainService } from '../../ui-bridge/core/remote-con
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveUnattendedParts } from './unattended'
 
-/** 退出最多等 2 秒。过了这么久软件还在，就是没退成（安装程序没起来），把刚关掉的遥控接回来。 */
-const quitAbandonedMs = 10_000
-
 const elevationUnknownMessage = '无法确认星芒是否以管理员身份运行，为保障安全，此时无法开启遥控。请重新打开星芒后重试。'
 
 function setTimer(callback: () => void, delayMs: number): () => void {
@@ -57,7 +54,7 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment): Ui
   let sleepBlocker: number | null = null
   let transitioning = false
   let disposed = false
-  let cancelComeback: (() => void) | null = null
+  let quitting = false
 
   function log(level: RemoteChannelLogLevel, event: string, detail?: RemoteChannelLogDetail): void {
     runtimeLog.log(level, 'main', event, `手机遥控：${event}`, detail)
@@ -125,7 +122,10 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment): Ui
 
   function followAccount(): void {
     if (disposed || transitioning) return
-    remote.follow(environment.captureAccount()?.lease ?? null).catch(noteFailure('follow-account'))
+    const lease = environment.captureAccount()?.lease ?? null
+    // 准备退出以后先不连，等知道没退成再连；中间退出了登录的要告诉它，刚才开着哪些就不算数了。
+    if (quitting && lease) return
+    remote.follow(lease).catch(noteFailure('follow-account'))
   }
 
   const unsubscribeFeatures = remoteFeatures.subscribe(() => {
@@ -150,14 +150,16 @@ export function createRemoteControlRuntime(environment: UiDomainEnvironment): Ui
     resumed: () => remote.woke(),
     activeWork: () => [{ label: '手机遥控任务', count: remote.runningCount(), mayCost: true }],
     prepareToQuit() {
-      cancelComeback?.()
-      cancelComeback = disposed ? null : setTimer(followAccount, quitAbandonedMs)
+      quitting = true
       return remote.quit()
+    },
+    quitAborted() {
+      quitting = false
+      followAccount()
     },
     dispose() {
       if (disposed) return
       disposed = true
-      cancelComeback?.()
       unsubscribeFeatures()
       keepAwake(false)
       remote.dispose().catch(noteFailure('dispose'))
