@@ -292,6 +292,69 @@ describe('installing a tool while two pages show it', () => {
     await app.quit()
   })
 
+  // 在「AI 智能体」断网没装成，回首页装好了，那一页还写着「网络连接失败」和「重试」。
+  it('drops the failure on the tools page once the home page has installed the same tool', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.agents.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].fail(new Error('fetch failed: ECONNRESET'))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', title: '网络连接失败' }))
+
+    const seen: string[] = []
+    const unsubscribe = app.agents.service.subscribe((event) => {
+      if (event.type === 'snapshot-changed') seen.push(event.snapshot.tools.find(({ id }) => id === 'codex')!.status.kind)
+    })
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(2))
+    app.installs[1].finish()
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'ready' }))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
+    // 从装的那一刻起只有「正在装」和「已安装」，中间不闪旧的失败。
+    expect(seen.slice(seen.indexOf('running')).filter((kind) => kind !== 'running')).toEqual(['installed'])
+    unsubscribe()
+    await app.quit()
+  })
+
+  it('keeps the failure on the tools page while the home page could not install it either', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.agents.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].fail(new Error('fetch failed: ECONNRESET'))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed' }))
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(2))
+    app.installs[1].fail(new Error('fetch failed: ECONNRESET'))
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'failed', failureKind: 'network' }))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed' }))
+    await app.quit()
+  })
+
+  it('drops the failure on the home page once the tools page has installed the same tool', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].fail(new Error('fetch failed: ECONNRESET'))
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'failed', failureKind: 'network' }))
+    await app.agents.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(2))
+    app.installs[1].finish()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'ready', failureKind: null }))
+    await app.quit()
+  })
+
   it('lets the tools page cancel an install the home page started', async () => {
     const app = openApp(createComputer())
     await app.onHome()

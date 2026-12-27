@@ -241,6 +241,7 @@ import {
   v1WindowChrome,
   windowIconFileName,
 } from './window-presentation'
+import { uiPageNames } from './ui-page-names'
 import { createUiSupportHost } from './bootstrap/ui-support-host'
 import type { UiRequestedPage } from './ui-bridge/contract'
 import { toolInstallWorkLabel } from './bootstrap/ui-domains/types'
@@ -3968,7 +3969,7 @@ if (!hasSingleInstanceLock) {
           detail, buttons,
           defaultId: trayReady ? 0 : 1, cancelId: trayReady ? 2 : 1,
           // 默认不勾：不勾就和以前一样每次都问。选「返回」时勾了也不记。
-          checkboxLabel: '记住我的选择，以后不再询问（可在「设置 › 启动关闭」中修改）',
+          checkboxLabel: `记住我的选择，以后不再询问（可在${uiPageNames().closeBehavior}中修改）`,
           checkboxChecked: false,
         })
         const decision = trayReady ? result.response === 0 ? 'hide' : result.response === 1 ? 'quit' : 'cancel' : result.response === 0 ? 'quit' : 'cancel'

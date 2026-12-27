@@ -234,7 +234,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       // 配置、来源跟着账号走，看的时候换了人就不要了。装没装跟账号没关系。
       if (disposed || (accountParts.includes(part) && !account?.isCurrent())) return
       facts = { ...facts, ...loaded, officialProviders: deps.system.officialProviders() }
-      for (const id of AGENT_TOOL_IDS) if (detectedStatus(id, facts).kind === 'installed') deps.installs?.forget(id)
+      for (const id of AGENT_TOOL_IDS) {
+        if (detectedStatus(id, facts).kind !== 'installed') continue
+        deps.installs?.forget(id)
+        // 这一页以前没装成、后来在首页装好了：那句失败已经不对，「重试」还会再装一遍。重新安装没做完的不算，原来那份本来就在。
+        if (installingAtHome.has(id) && tasks.get(id)?.kind === 'failed') tasks.delete(id)
+      }
       publishChange()
     }))
     if (parts.includes('externals')) void connectExternals()
@@ -637,9 +642,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   const unsubscribeInstalls = deps.installs?.subscribe((id) => {
     if (deps.installs?.current(id)?.page === 'home') installingAtHome.add(id)
-    else if (installingAtHome.delete(id)) {
+    else if (installingAtHome.has(id)) {
       // 首页那次有结果了，先看清楚装没装上再换掉，免得装好的又闪一下「安装」。
-      void refresh(partsFor(id)).then(publishChange)
+      void refresh(partsFor(id)).then(() => {
+        if (deps.installs?.current(id)?.page !== 'home') installingAtHome.delete(id)
+        publishChange()
+      })
       return
     }
     publishChange()

@@ -7,13 +7,15 @@ export const noExtras: DraftExtras = []
 
 const kindLabels: ReadonlyArray<readonly [ChatDraftExtra['kind'], string]> = [['attachment', '附件'], ['skill', '技能'], ['folder', '工作文件夹']]
 const namesShown = 3
+/** 主程序只留名字的前这么多个字，回来以后要跟新选的对得上。 */
+const maxNameLength = 120
 
 export function toExtras(attachments: ReadonlyArray<ChatMessageAttachmentInput>, skills: ReadonlyArray<SkillForChat>, folderName?: string): DraftExtras {
   return [
     ...attachments.map(({ name }) => ({ kind: 'attachment', name }) as const),
     ...skills.map(({ name }) => ({ kind: 'skill', name }) as const),
     ...(folderName === undefined ? [] : [{ kind: 'folder', name: folderName } as const]),
-  ]
+  ].map(({ kind, name }) => ({ kind, name: name.trim().slice(0, maxNameLength) }))
 }
 
 function has(extras: DraftExtras, { kind, name }: ChatDraftExtra): boolean {

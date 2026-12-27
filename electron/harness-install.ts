@@ -3,8 +3,10 @@ import path from 'node:path'
 import { readBoundedFileDigest } from './bounded-file'
 import {
   assertNpmReleaseMatchesOfficialLock,
+  createNpmDownloadStallWatch,
   fetchNpmPackageReleaseMetadata,
   ManagedNpmRollbackError,
+  measureDirectoryBytes,
   npmDownloadCeilingMs,
   npmResolutionTimeoutMs,
   replaceManagedNpmPrefixAtomically,
@@ -13,15 +15,18 @@ import {
   CommandRunnerError,
   isTrustedHighIntegrityExecutable,
   primeTrustedHighIntegrityExecutable,
+  redactCommandText,
   runCommand,
   trustedCommandEnvironment,
 } from './command-runner'
+import { npmFailureSentence, npmSourceFailure, type NpmFailurePart } from './failure-wording'
 import { supportsHarnessNode } from './harness-node-version'
 import { buildHarnessAclProbeScript } from './harness-windows-acl'
 import { isRecord } from './input-guards'
 import { managedCliRoot, managedProductRoot } from './managed-cli-paths'
 import { registerTrustedManagedWindowsRoot } from './managed-path-trust'
-import { npmInstallRegistries, npmOfficialRegistry } from './npm-registry'
+import { describeNpmCommandFailure, isNpmExitFailure, isNpmSourceFailure } from './npm-command-failure'
+import { npmInstallRegistries, npmOfficialRegistry, npmRegistryLabel } from './npm-registry'
 import type { NetworkRegion } from './system-service'
 import { resolveRelocatedPath } from './relocated-folders'
 import {
@@ -256,11 +261,11 @@ export function countHarnessDownloads(lock: string, platform: string = process.p
   return downloads.size
 }
 
-/** npm 每下好一个组件报一行。按个数算，同一个只算一次；换了下载源会从头报一遍，数字不往回走。 */
+/** npm 每下好一个组件报一行。按个数算，同一个只算一次；换了下载源，前面下好的用的是缓存、不再报，所以几次合着数。 */
 export function createHarnessDownloadMeter(total: number, onPercent: (percent: number) => void) {
   let shown = 0
+  const finished = new Set<string>()
   return function startAttempt(): (text: string) => void {
-    const finished = new Set<string>()
     let rest = ''
     return (text) => {
       const lines = (rest + text).split(/\r?\n/)
@@ -283,6 +288,20 @@ function withoutFetchLog(error: unknown): unknown {
   return new CommandRunnerError(error.message, { ...error.toJSON(), stderr: error.stderr.replace(/^npm http .*(?:\r?\n|$)/gm, '') })
 }
 
+/** npm 自己没做成的，换成说得清是哪个源、什么原因的一句，原话挂在 cause 上进日志。别的（取消、被安全检查拦下）原样交出去。 */
+function describeNpmFailures(failures: readonly { registry: string; error: unknown }[]): unknown {
+  const last = failures.at(-1)?.error
+  const known = (error: unknown) => isNpmExitFailure(error) || (error instanceof CommandRunnerError && error.code === 'TIMED_OUT')
+  if (!known(last)) return last
+  const details = failures.map(({ registry, error }) => ({
+    label: npmRegistryLabel(registry), raw: redactCommandText(describeNpmCommandFailure(error)), commandFailed: isNpmExitFailure(error),
+  }))
+  const parts = details.map(({ label, raw, commandFailed }): NpmFailurePart => ({ label, reason: npmSourceFailure(raw, { commandFailed }) }))
+  return new Error(npmFailureSentence('DeepSeek Harness 安装失败：', parts), {
+    cause: new Error(details.map(({ label, raw }) => `${label}：${raw}`).join('；'), { cause: last }),
+  })
+}
+
 async function installInto(
   stage: string, transaction: string, node: string, env: NodeJS.ProcessEnv, options: HarnessInstallOptions,
 ): Promise<void> {
@@ -303,7 +322,9 @@ async function installInto(
   await writeAtomicSafeUtf8File(userConfig, '', label)
   await writeAtomicSafeUtf8File(globalConfig, '', label)
   await writeAtomicSafeUtf8File(path.join(stage, 'package.json'), JSON.stringify(project), label)
-  const runNpm = async (argv: string[], timeoutMs: number, registry = npmOfficialRegistry, onStderr?: (text: string) => void) => {
+  const runNpm = async (
+    argv: string[], timeoutMs: number, registry = npmOfficialRegistry, signal = options.signal, onStderr?: (text: string) => void,
+  ) => {
     options.signal?.throwIfAborted()
     await options.executeCommand({
       executable: node,
@@ -314,36 +335,54 @@ async function installInto(
         `--prefix=${stage}`, `--cache=${cache}`, `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`,
       ],
     }, {
-      cwd: stage, env, timeoutMs, timeoutExcludesSleep: true, signal: options.signal,
+      cwd: stage, env, timeoutMs, timeoutExcludesSleep: true, signal,
       trustedOnly: protectedWindows(options), trustedPaths: [transaction, stage, npm],
       ...(onStderr ? { onOutput: ({ stream, text }) => { if (stream === 'stderr') onStderr(text) } } : {}),
     })
   }
   options.onProgress?.({ phase: 'downloading', percent: null })
-  await runNpm(['install', '--package-lock-only'], npmResolutionTimeoutMs)
+  try {
+    await runNpm(['install', '--package-lock-only'], npmResolutionTimeoutMs)
+  } catch (error) {
+    options.signal?.throwIfAborted()
+    throw describeNpmFailures([{ registry: npmOfficialRegistry, error }])
+  }
   const readLock = () => readSafeUtf8File(path.join(stage, 'package-lock.json'), label, 16 * 1024 * 1024)
   const officialLock = await readLock()
   assertOfficialHarnessLock(officialLock ?? '')
   // 只让镜像传输官方清单已列出的压缩包。npm ci 逐个验证 SHA-512，切源也不重新解析版本。
-  const [first, fallback] = npmInstallRegistries(options.networkRegion ?? 'unknown')
   const startAttempt = createHarnessDownloadMeter(countHarnessDownloads(officialLock ?? '{}'), (percent) => {
     options.onProgress?.({ phase: 'downloading', percent })
   })
   const download = async (registry: string) => {
+    // 源一直不给数据时 npm 自己要等很久，装命令行工具也是这样看着目录：几分钟一点没变就算超时。
+    const stallWatch = createNpmDownloadStallWatch(() => measureDirectoryBytes(transaction))
+    const signal = options.signal ? AbortSignal.any([options.signal, stallWatch.signal]) : stallWatch.signal
     try {
-      await runNpm(['ci', '--replace-registry-host=always', '--loglevel=http'], npmDownloadCeilingMs, registry, startAttempt())
+      await runNpm(['ci', '--replace-registry-host=always', '--loglevel=http'], npmDownloadCeilingMs, registry, signal, startAttempt())
     } catch (error) {
+      if (stallWatch.stalled && error instanceof CommandRunnerError) {
+        throw withoutFetchLog(new CommandRunnerError(error.message, { ...error.toJSON(), code: 'TIMED_OUT' }))
+      }
       throw withoutFetchLog(error)
+    } finally {
+      stallWatch.stop()
     }
   }
-  try {
-    await download(first)
-  } catch (error) {
-    options.signal?.throwIfAborted()
-    if (!(error instanceof Error) || !/\b(?:EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ESOCKETTIMEDOUT|E404|E429|E5\d\d)\b/i.test(error.message)
-      || /EINTEGRITY/i.test(error.message) || await readLock() !== officialLock) throw error
-    await download(fallback)
+  const failures: { registry: string; error: unknown }[] = []
+  for (const registry of npmInstallRegistries(options.networkRegion ?? 'unknown')) {
+    try {
+      await download(registry)
+      failures.length = 0
+      break
+    } catch (error) {
+      options.signal?.throwIfAborted()
+      if (await readLock() !== officialLock) throw new Error('DeepSeek Harness 安装清单发生变化，已停止安装', { cause: error })
+      failures.push({ registry, error })
+      if (!isNpmSourceFailure(error)) break
+    }
   }
+  if (failures.length > 0) throw describeNpmFailures(failures)
   if (await readLock() !== officialLock) throw new Error('DeepSeek Harness 安装清单发生变化，已停止安装')
   options.signal?.throwIfAborted()
   options.onProgress?.({ phase: 'verifying', percent: null })
