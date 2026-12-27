@@ -1,7 +1,7 @@
-// 拿装好的那份程序代码走一遍客户的路：打开 → 登录 → 在首页发一句、收到回答 → 关掉再开还登录着 → 退回经典界面。
+// 拿装好的那份程序代码走一遍客户的路：打开 → 登录 → 素材文件夹设得上 → 在首页发一句、收到回答 → 关掉再开还登录着 → 退回经典界面。
 //
 //   node e2e/installed-app-walk.mjs --resources <装好的 resources 目录> --expected-ui 1.0 \
-//     [--require login,chat,reopen,classic] [--tools <装着真 codex、claude 的目录>] [--out output/installed-app-walk]
+//     [--require login,storage,chat,reopen,classic] [--tools <装着真 codex、claude 的目录>] [--out output/installed-app-walk]
 //
 // 对话那一步用真的 codex、claude 去问假账号站，收到写死的一句回答；不给 --tools 就记成没测。
 //
@@ -43,7 +43,7 @@ const visibleAnswer = '写代码、改文件、整理资料'
 
 const { stepBudgetMs, progress, withDeadline, trackProcessIds, releaseProcessIds, run } = createSmokeRuntime({
   name: 'installed-app-walk',
-  totalBudgetMs: 420_000,
+  totalBudgetMs: 480_000,
 })
 const results = []
 
@@ -148,6 +148,28 @@ async function chatFromHome(page, providerName) {
   assert.ok(await conversation.getByText(chatQuestion).first().isVisible(), `${providerName} 的对话里看不到问的那一句`)
 }
 
+// 登录以后软件会自己建好素材文件夹；没建成就照客户那样选推荐的第一个位置。
+// 这台机器的硬盘认不出来的话，这里会停在「没有认出这块硬盘」那一句上。
+async function setMediaFolder(page) {
+  await page.getByRole('button', { name: /的账号$/ }).click()
+  await page.locator('.xm-menu-row').filter({ hasText: '设置' }).click()
+  await page.getByRole('dialog', { name: '设置' }).getByRole('button', { name: '数据隐私' }).click()
+  const ready = page.getByRole('button', { name: '打开素材文件夹' })
+  const choose = page.getByRole('button', { name: '选择位置' })
+  assert.ok(await waitVisible(ready.or(choose), 60_000), '设置里一直没显示素材文件夹的状态')
+  const automatic = await ready.isVisible()
+  if (!automatic) {
+    await choose.click()
+    const dialog = page.getByRole('dialog', { name: '选择素材文件夹' })
+    if (!await waitVisible(dialog.getByRole('radio'))) throw new Error(`没有可选的位置：${await dialog.innerText()}`)
+    await dialog.getByRole('button', { name: '使用此位置' }).click()
+    if (!await waitVisible(ready, 60_000)) throw new Error(`选了位置，没设上：${await dialog.innerText().catch(() => '')}`)
+  }
+  await capture(page, '2-素材文件夹')
+  await page.keyboard.press('Escape')
+  return automatic ? '登录以后自动建好了' : '选了推荐的位置，设上了'
+}
+
 // 没过的时候把几家工具当时的状态写进日志：选不上是没找到、没起来，还是只是太慢，光看截图分不出来。
 async function describeProviders(page) {
   for (const attempt of [1, 2]) {
@@ -203,6 +225,21 @@ async function main() {
       return '假账号登录成功，到了首页'
     })
     const signedIn = results.at(-1).status === 'passed'
+
+    await step('storage', async () => {
+      if (!signedIn) throw new NotWiredError('登录还没接上')
+      try {
+        return await setMediaFolder(session.page)
+      } catch (error) {
+        await capture(session.page, '2-素材文件夹-没过').catch(() => undefined)
+        // A later step starts from the home page, not from under an open dialog.
+        await session.page.reload().catch(() => undefined)
+        await waitVisible(session.page.getByText(greeting), fixtureReadyTimeoutMs)
+        // 没点名要过的平台只记下来：借来的 Mac 是虚拟机，它的硬盘不一定报成内置的。
+        if (required.includes('storage')) throw error
+        throw new NotWiredError(`没设上，这个平台先不挡：${error.message}`)
+      }
+    })
 
     await step('chat', async () => {
       if (!signedIn) throw new NotWiredError('登录还没接上')

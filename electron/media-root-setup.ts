@@ -69,7 +69,7 @@ export async function locateMediaRoot(
     refuse('请选择本机上的文件夹。')
   }
   if (mediaRootTooDeep(directory, process.platform)) refuse('这个位置太深，请选短一点的。')
-  const volumes = await localVolumes(options)
+  const volumes = await localVolumes(options, userData)
   options.assertCurrent?.()
   const byId = mapVolumes(volumes, userData)
   const mount = volumes.mounts.find((entry) => contains(entry, directory))
