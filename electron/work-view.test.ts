@@ -79,7 +79,7 @@ function createFakes(load: () => Promise<void> = async () => undefined, content:
   const { requests, session } = shared
   const contents = Object.assign(new EventEmitter(), {
     session, isDestroyed: () => false, close: vi.fn(), loadURL: vi.fn(load), setZoomFactor: vi.fn(),
-    setWindowOpenHandler: vi.fn(), setWebRTCIPHandlingPolicy: vi.fn(),
+    setWindowOpenHandler: vi.fn(), setWebRTCIPHandlingPolicy: vi.fn(), capturePage: vi.fn(async (): Promise<unknown> => null),
     debugger: { isAttached: () => false, attach: vi.fn(), sendCommand: vi.fn(async () => ({})) }, navigationHistory: { clear: vi.fn() },
   })
   const view = { webContents: contents, setBounds: vi.fn(), setVisible: vi.fn(), setBorderRadius: vi.fn(), setBackgroundColor: vi.fn() }
@@ -289,6 +289,34 @@ describe('isolated work view', () => {
     work.close()
     expect(press({ key: 'F1' })).toBe(false)
     expect(onShortcut).toHaveBeenCalledOnce()
+  })
+
+  it('gives a picture of what is showing, and none when nothing is or the system has none', async () => {
+    const { contents, onOpen, open } = createFakes()
+    const pictureOf = (width: number, empty = false) => {
+      const image = { isEmpty: () => empty, getSize: () => ({ width, height: 100 }), toJPEG: () => Buffer.from(`w${width}`), resize: vi.fn(({ width: next }: { width: number }) => pictureOf(next)) }
+      return image as { isEmpty(): boolean; getSize(): { width: number; height: number }; toJPEG(): Buffer; resize(size: { width: number }): unknown }
+    }
+    contents.capturePage.mockImplementation(async () => pictureOf(1_800))
+    const work = open()
+    expect(await work.capture()).toBeNull()
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
+    expect(await work.capture()).toBe(`data:image/jpeg;base64,${Buffer.from('w1800').toString('base64')}`)
+    contents.capturePage.mockResolvedValueOnce(pictureOf(5_000))
+    expect(await work.capture()).toBe(`data:image/jpeg;base64,${Buffer.from('w2560').toString('base64')}`)
+    contents.capturePage.mockResolvedValueOnce(pictureOf(0, true))
+    expect(await work.capture()).toBeNull()
+    contents.capturePage.mockRejectedValueOnce(new Error('Current display surface not available for capture'))
+    expect(await work.capture()).toBeNull()
+    // 藏着的不截：这会儿露出来的是弹窗，或者登录页。
+    const taken = contents.capturePage.mock.calls.length
+    work.place({ bounds: { x: 0, y: 0, width: 400, height: 200 }, visible: false })
+    expect(await work.capture()).toBeNull()
+    expect(contents.capturePage).toHaveBeenCalledTimes(taken)
+    work.place({ bounds: { x: 0, y: 0, width: 400, height: 200 }, visible: true })
+    const late = work.capture()
+    work.close()
+    expect(await late).toBeNull()
   })
 
   it('shows itself only once loaded, follows the zoomed page, and steps aside for dialogs', async () => {

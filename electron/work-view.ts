@@ -35,6 +35,8 @@ export interface WorkViewPlace {
 
 export interface WorkView {
   place(place: WorkViewPlace): void
+  /** 这会儿露着的画面，只在内存里。没露着、截不到是 null。 */
+  capture(): Promise<string | null>
   close(): void
 }
 
@@ -62,6 +64,8 @@ const mediaPartition = `work-media-${randomUUID()}`
 
 const cornerRadius = 18
 const closeWaitMs = 1_000
+/** 4K 屏上整块截下来有好几兆，缩到这么宽就够垫着看了。 */
+const maximumPictureWidth = 2_560
 /** 连不上任何地方的代理。请求本来就在下面几道被拦掉了，漏过去的也走不出这台电脑。 */
 const deadProxy = 'socks5://127.0.0.1:9'
 
@@ -310,6 +314,14 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
     place(next) {
       place = next
       apply()
+    },
+    async capture() {
+      if (closed || !ready || !place.visible) return null
+      // 窗口最小化时系统那边没有画面，会直接报错。
+      const image = await contents.capturePage().catch(() => null)
+      if (closed || !image || image.isEmpty()) return null
+      const fitted = image.getSize().width > maximumPictureWidth ? image.resize({ width: maximumPictureWidth }) : image
+      return `data:image/jpeg;base64,${fitted.toJPEG(88).toString('base64')}`
     },
     close,
   }

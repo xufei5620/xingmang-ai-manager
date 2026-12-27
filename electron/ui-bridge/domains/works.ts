@@ -52,6 +52,7 @@ export const worksDomain = defineUiDomain<WorksDomainService>()({
         return { bounds: parseBounds(input.bounds), visible: requireBoolean(input.visible, '显示作品') }
       },
     },
+    captureWork: { log: 'quiet-success', input: 'none' },
     closeWork: { log: 'quiet-success', login: 'optional', input: 'none' },
   },
 })

@@ -191,7 +191,7 @@ const uiDomainMethods = {
   invites: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage'],
 
   // 灵感和作品（inspiration）
-  works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'closeWork'],
+  works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'captureWork', 'closeWork'],
 
   // 插件和技能（skills）
   skills: ['getOverview', 'listForChat', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],

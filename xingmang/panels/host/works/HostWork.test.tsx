@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { WorksDomainEvent } from '../../../core/works-contract'
-import { runWork, tellAboutPage, tellOnce, watchWorkView, type WorkSlot } from './HostWork'
+import { runWork, tellAboutPage, tellOnce, watchWorkView, type WorkPicture, type WorkSlot } from './HostWork'
 
 const place = { bounds: { x: 88, y: 66, width: 900, height: 600 }, visible: true }
 
@@ -16,21 +16,22 @@ function createApi() {
   return {
     openWork: vi.fn(async () => ({ ok: true as const, data: { opening: true as const } })),
     placeWork: vi.fn(async () => ({ ok: true as const, data: { placed: true } })),
+    captureWork: vi.fn(async (): Promise<{ ok: true; data: { picture: string | null } }> => ({ ok: true, data: { picture: null } })),
     closeWork: vi.fn(async () => ({ ok: true as const, data: { closed: true as const } })),
   }
 }
 
 describe('host work', () => {
-  it('opens at the measured place and reports only real moves', () => {
+  it('opens at the measured place and reports only real moves', async () => {
     const api = createApi()
     const { slot, move, nudge, stop } = createSlot()
     const states = vi.fn()
-    const { leave } = runWork(() => api, 'page-1', slot, states)
+    const { leave } = runWork(() => api, 'page-1', slot, states, vi.fn())
     expect(api.openWork).toHaveBeenCalledExactlyOnceWith({ workId: 'page-1', ...place })
     nudge()
     expect(api.placeWork).not.toHaveBeenCalled()
     move({ ...place, visible: false })
-    expect(api.placeWork).toHaveBeenCalledExactlyOnceWith({ ...place, visible: false })
+    await vi.waitFor(() => expect(api.placeWork).toHaveBeenCalledExactlyOnceWith({ ...place, visible: false }))
     leave()
     expect(stop).toHaveBeenCalledOnce()
     expect(api.closeWork).toHaveBeenCalledOnce()
@@ -39,25 +40,25 @@ describe('host work', () => {
     expect(states.mock.calls).toEqual([[{ status: 'opening' }]])
   })
 
-  it('uses the newest session without reopening the work', () => {
+  it('uses the newest session without reopening the work', async () => {
     const before = createApi()
     const after = createApi()
     let api = before
     const { slot, move } = createSlot()
-    const { leave } = runWork(() => api, 'page-1', slot, vi.fn())
+    const { leave } = runWork(() => api, 'page-1', slot, vi.fn(), vi.fn())
     api = after
     move({ ...place, visible: false })
+    await vi.waitFor(() => expect(after.placeWork).toHaveBeenCalledOnce())
     leave()
     expect(before.placeWork).not.toHaveBeenCalled()
     expect(before.closeWork).not.toHaveBeenCalled()
-    expect(after.placeWork).toHaveBeenCalledOnce()
     expect(after.closeWork).toHaveBeenCalledOnce()
   })
 
   it('asks whether the work is still there after the session was renewed, and opens it again when it is not', async () => {
     const api = createApi()
     const { slot, move } = createSlot()
-    const run = runWork(() => api, 'page-1', slot, vi.fn())
+    const run = runWork(() => api, 'page-1', slot, vi.fn(), vi.fn())
     const gone = vi.fn()
     await run.check(gone)
     expect(api.placeWork).toHaveBeenLastCalledWith(place)
@@ -80,17 +81,114 @@ describe('host work', () => {
     expect(gone).toHaveBeenCalledOnce()
   })
 
+  describe('stepping aside for a menu', () => {
+    const picture = 'data:image/jpeg;base64,AA=='
+    const covered = { ...place, visible: false }
+
+    function start() {
+      const did: string[] = []
+      const api = createApi()
+      api.placeWork.mockImplementation((async ({ visible }: typeof place) => { did.push(visible ? '回来' : '让开'); return { ok: true, data: { placed: true } } }) as never)
+      let answer: (value: string | null) => void = () => undefined
+      api.captureWork.mockImplementation(() => new Promise((resolve) => { did.push('截'); answer = (value) => resolve({ ok: true, data: { picture: value } }) }))
+      const slot = createSlot()
+      const showPicture = vi.fn(async (next: WorkPicture | null) => { did.push(next ? '垫上' : '收掉') })
+      const session = { api }
+      const run = runWork(() => session.api, 'page-1', slot.slot, vi.fn(), showPicture)
+      return { ...slot, api, did, run, session, showPicture, answer: (value: string | null) => answer(value) }
+    }
+    const settled = () => new Promise((resolve) => { setTimeout(resolve, 5) })
+
+    it('puts the picture down first, at the size it was taken, and takes it away once the work is back', async () => {
+      const { move, answer, did, showPicture } = start()
+      move(covered)
+      // 菜单里换一层、截的时候窗口变了大小，都不重新截。
+      move({ ...covered, bounds: { ...place.bounds, width: 700 } })
+      answer(picture)
+      await settled()
+      expect(did).toEqual(['截', '垫上', '让开'])
+      expect(showPicture).toHaveBeenCalledExactlyOnceWith({ src: picture, width: 900, height: 600 })
+      // 让开以后窗口变大小只挪位置，不再截：这会儿截不到它。
+      move({ ...covered, bounds: { ...place.bounds, width: 500 } })
+      move(place)
+      await settled()
+      expect(did).toEqual(['截', '垫上', '让开', '让开', '回来', '收掉'])
+    })
+
+    it('steps aside all the same when there is no picture, or it takes too long', async () => {
+      const without = start()
+      without.move(covered)
+      without.answer(null)
+      await settled()
+      expect(without.did).toEqual(['截', '让开'])
+
+      const refused = start()
+      refused.api.captureWork.mockRejectedValueOnce(new Error('EPIPE'))
+      refused.move(covered)
+      await settled()
+      expect(refused.did).toEqual(['让开'])
+
+      vi.useFakeTimers()
+      try {
+        const slow = start()
+        slow.move(covered)
+        await vi.advanceTimersByTimeAsync(199)
+        expect(slow.did).toEqual(['截'])
+        await vi.advanceTimersByTimeAsync(1)
+        expect(slow.did).toEqual(['截', '让开'])
+        slow.answer(picture)
+        await vi.advanceTimersByTimeAsync(10)
+        expect(slow.did).toEqual(['截', '让开'])
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('does nothing with a picture that comes after the menu closed, the page was left, or the sign-in changed', async () => {
+      const closed = start()
+      closed.move(covered)
+      closed.move(place)
+      closed.answer(picture)
+      await settled()
+      expect(closed.did).toEqual(['截', '收掉'])
+
+      const left = start()
+      left.move(covered)
+      left.run.leave()
+      left.answer(picture)
+      await settled()
+      expect(left.did).toEqual(['截'])
+
+      // 换了一份登录：之前那一次截到的可能是上一个人的。
+      const renewed = start()
+      renewed.move(covered)
+      renewed.session.api = createApi()
+      renewed.answer(picture)
+      await settled()
+      expect(renewed.showPicture).not.toHaveBeenCalled()
+    })
+
+    it('throws the picture away when the session was renewed', async () => {
+      const { move, answer, did, run } = start()
+      move(covered)
+      answer(picture)
+      await settled()
+      await run.check(vi.fn())
+      expect(did).toEqual(['截', '垫上', '让开', '收掉', '让开'])
+    })
+  })
+
   it('says why it did not open, never the raw error, and nothing after leaving', async () => {
     const api = createApi()
     api.openWork.mockResolvedValueOnce({ ok: false, error: { customerMessage: '这个作品已经不在了' } } as never)
     const states = vi.fn()
-    runWork(() => api, 'page-1', createSlot().slot, states)
+    runWork(() => api, 'page-1', createSlot().slot, states, vi.fn())
     await vi.waitFor(() => expect(states).toHaveBeenLastCalledWith({ status: 'failed', message: '这个作品已经不在了' }))
     api.openWork.mockRejectedValue(new Error('EPERM'))
-    runWork(() => api, 'page-1', createSlot().slot, states)
+    runWork(() => api, 'page-1', createSlot().slot, states, vi.fn())
     await vi.waitFor(() => expect(states).toHaveBeenLastCalledWith({ status: 'failed', message: '作品没有打开，请重新打开' }))
     states.mockClear()
-    runWork(() => api, 'page-1', createSlot().slot, states).leave()
+    runWork(() => api, 'page-1', createSlot().slot, states, vi.fn()).leave()
     await Promise.resolve()
     await Promise.resolve()
     expect(states.mock.calls).toEqual([[{ status: 'opening' }]])
