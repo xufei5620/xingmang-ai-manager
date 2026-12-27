@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { emptyFollowUpDraft, groupChatFixtures, groupChatMembers, groupChatProjects, groupChatUndrawnFixtures, samplePicture, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
+import { emptyFollowUpDraft, groupChatFixtures, groupChatMembers, groupChatProjects, groupChatUndrawnFixtures, samplePicture, sampleRoundTexts, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
 import { allFeatures } from '../../fixtures/open-features'
 import { UndoReport } from './GroupChatDialogs'
 import { GroupChatPage } from './GroupChatPage'
@@ -17,7 +17,7 @@ const actions: GroupChatActions = {
 
 function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0): string {
   return renderToStaticMarkup(
-    <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} />,
+    <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} answersOf={(_groupId, round) => sampleRoundTexts[round]} />,
   )
 }
 
@@ -33,6 +33,25 @@ describe('GroupChatPage', () => {
     expect(html).toContain('未确认停止')
     expect(html).toContain('再次停止')
     expect(html).not.toContain('正在停止')
+  })
+
+  it('keeps every question with its own answers, and says which earlier one was not finished', () => {
+    const rounds = draw(groupChatUndrawnFixtures.rounds).split('class="group-chat-round"').slice(1)
+    expect(rounds).toHaveLength(3)
+    expect(rounds[0]).toMatch(/撰写母亲节贺卡文案.*妈，花会谢，我会常回来。.*晚餐由我来准备/s)
+    expect(rounds[1]).toMatch(/改短一些，不超过 20 个字.*妈，花会谢，我常回来。.*已停止/s)
+    expect(rounds[1]).not.toContain('Claude Code')
+    expect(rounds[2]).toMatch(/再写一句适合发朋友圈的.*DeepSeek 的第三轮回复.*Claude Code 的第三轮回复/s)
+  })
+
+  it('writes the question that the versions shown were made for, and offers the earlier ones', () => {
+    const html = draw(groupChatUndrawnFixtures.versionRounds)
+    expect(html).toContain('<span class="group-chat-request" title="再写一句适合发朋友圈的">')
+    expect(html).toContain('全部问答')
+    // 这次没问到它，摆着的还是第一句做的那一版，写明是哪一句。
+    expect(card(html, 'Claude Code')).toContain('<small title="撰写母亲节贺卡文案">')
+    expect(card(html, 'Codex')).toContain('<small title="再写一句适合发朋友圈的">')
+    expect(draw(groupChatFixtures.done)).not.toContain('全部问答')
   })
 
   it('says a secret file was left out only when it really was', () => {

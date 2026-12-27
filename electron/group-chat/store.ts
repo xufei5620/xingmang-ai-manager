@@ -39,6 +39,17 @@ export interface StoredMember {
   finishedAt?: string
   /** 这一轮照哪句话改的，做完记进版本。 */
   lastRequest: string | null
+  /** 做到第几轮，从 1 开始。以前的记录没有，打开时补。 */
+  round?: number
+}
+
+/** 客户说的一句话。回复可能很长，每家每轮单独一个文件，见 answerPath。 */
+export interface StoredRound {
+  readonly text: string
+  readonly attachments: ReadonlyArray<Pick<ChatMessageAttachmentInput, 'name' | 'kind'>>
+  readonly askedAt: string
+  /** end 是问下一句以前停在哪，还停在这一轮的没有。 */
+  readonly members: Array<{ readonly providerId: string; end?: GroupChatMemberState }>
 }
 
 export interface StoredAdoption {
@@ -79,6 +90,8 @@ export interface StoredGroup extends StoredPlacement {
   readonly requestText: string
   /** 第一句话带的附件。后来加入的、第一句没送到的，要一起补给它。 */
   readonly attachments: readonly ChatMessageAttachmentInput[]
+  /** 每一轮问的话，第一轮就是 requestText。以前的记录没有，打开时补。 */
+  rounds?: StoredRound[]
   /** 最近离开的在最后。 */
   earlierFolders?: StoredEarlierFolder[]
   readonly includeSecretFiles: boolean
@@ -93,6 +106,8 @@ export interface StoredGroup extends StoredPlacement {
 const label = '群聊记录'
 /** 账本里每个写过的文件一行，两万个文件的一版就有好几 MB。 */
 const maximumRecordBytes = 32 * 1024 ** 2
+/** 一份回复最多两百万个字，见 service.ts 的 maximumAnswerLength。 */
+const maximumAnswerBytes = 8 * 1024 ** 2
 export const maximumGroups = 2_000
 /** 正在删的、别的软件放进来的也占名额，读的时候放宽，免得一个都看不到。 */
 const maximumEntries = 20_000
@@ -130,12 +145,27 @@ function isStoredMember(value: unknown): value is StoredMember {
     && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number))
     && isNullableVersion(value.currentVersion) && isNullableVersion(value.workVersion) && isNullableVersion(value.restoreVersion)
     && [value.workReady, value.sent, value.hasProgress, value.resultUnsaved].every((flag) => typeof flag === 'boolean')
+    && (value.round === undefined || (value.round !== null && isNullableVersion(value.round)))
     && (value.finishedAt === undefined || typeof value.finishedAt === 'string')
     && (value.sendUnsettled === undefined || value.sendUnsettled === true)
     && (value.failure === null || (isRecord(value.failure) && typeof value.failure.customerMessage === 'string'))
     && Array.isArray(value.lastReferences) && value.lastReferences.every((reference) => isRecord(reference)
       && isProviderId(reference.providerId) && reference.version !== null && isNullableVersion(reference.version))
     && typeof value.lastPrompt === 'string' && Array.isArray(value.lastAttachments) && isNullableString(value.lastRequest)
+}
+
+function isStoredRound(value: unknown): value is StoredRound {
+  return isRecord(value) && typeof value.text === 'string' && typeof value.askedAt === 'string'
+    && Array.isArray(value.attachments) && value.attachments.every((file) => isRecord(file) && typeof file.name === 'string' && typeof file.kind === 'string')
+    && Array.isArray(value.members) && value.members.every((member) => isRecord(member) && isProviderId(member.providerId)
+      && (member.end === undefined || memberStates.includes(String(member.end))))
+}
+
+/** 几家的 round 都要指得到。 */
+function hasEveryRound(rounds: unknown, members: readonly StoredMember[]): boolean {
+  if (rounds === undefined) return members.every(({ round }) => round === undefined)
+  return Array.isArray(rounds) && rounds.length > 0 && rounds.every(isStoredRound)
+    && members.every(({ round }) => round !== undefined && round <= rounds.length)
 }
 
 function isStoredAdoption(value: unknown): value is StoredAdoption {
@@ -166,7 +196,7 @@ function parseGroup(text: string, groupId: string): StoredGroup {
     || !(value.earlierFolders === undefined || (Array.isArray(value.earlierFolders)
       && value.earlierFolders.every((folder) => isRecord(folder) && isPlacement(folder) && typeof folder.owed === 'boolean')))
     || typeof value.includeSecretFiles !== 'boolean' || !Array.isArray(value.omitted)
-    || !Array.isArray(value.members) || !value.members.every(isStoredMember)
+    || !Array.isArray(value.members) || !value.members.every(isStoredMember) || !hasEveryRound(value.rounds, value.members)
     || !isLedger(value.ledger)
     || !Array.isArray(value.requests) || !value.requests.every((request) => isRecord(request) && typeof request.id === 'string' && typeof request.digest === 'string')
     || typeof value.createdAt !== 'string' || typeof value.updatedAt !== 'string'
@@ -175,10 +205,10 @@ function parseGroup(text: string, groupId: string): StoredGroup {
 }
 
 /** 杀毒、备份软件常会占住文件一小会儿，等一下再读，不然这个群聊整次都看不到。 */
-async function readWithRetry(filePath: string): Promise<string | null> {
+async function readWithRetry(filePath: string, maximumBytes = maximumRecordBytes): Promise<string | null> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await readSafeUtf8File(filePath, label, maximumRecordBytes)
+      return await readSafeUtf8File(filePath, label, maximumBytes)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? ''
       if (attempt >= 4 || !['EBUSY', 'EPERM', 'EACCES'].includes(code)) throw error
@@ -218,6 +248,22 @@ export class GroupChatStore {
   adoptionRoot(groupId: string, adoptionId: string): string {
     if (!isGroupId(adoptionId)) throw new Error('写入编号无效')
     return path.join(this.groupRoot(groupId), 'adoptions', adoptionId)
+  }
+
+  private answerPath(groupId: string, providerId: string, round: number): string {
+    if (!isProviderId(providerId) || !Number.isSafeInteger(round) || round < 1) throw new Error('轮次编号无效')
+    return path.join(this.groupRoot(groupId), 'answers', providerId, `${round}.txt`)
+  }
+
+  /** 没有存过是 null。 */
+  readAnswer(groupId: string, providerId: string, round: number): Promise<string | null> {
+    return readWithRetry(this.answerPath(groupId, providerId, round), maximumAnswerBytes)
+  }
+
+  async writeAnswer(groupId: string, providerId: string, round: number, text: string): Promise<void> {
+    const filePath = this.answerPath(groupId, providerId, round)
+    ensureSafeDataDirectory(path.dirname(filePath), label)
+    await writeAtomicSafeUtf8File(filePath, text, label)
   }
 
   async create(group: StoredGroup): Promise<void> {

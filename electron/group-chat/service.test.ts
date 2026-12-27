@@ -547,6 +547,98 @@ describe('versions', () => {
     expect((await untilStates(groupId, { codex: 'ready' })).members[0].versions).toHaveLength(3)
   })
 
+  async function followUp(groupId: string, text: string, providerIds: string[]): Promise<void> {
+    const sent = port.sends.length
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), text, providerIds }))
+    await until(() => expect(port.sends).toHaveLength(sent + providerIds.length))
+  }
+
+  async function answersOf(groupId: string, round: number) {
+    return Object.fromEntries(data(await service.readRound({ groupId, round })).answers.map(({ providerId, text }) => [providerId, text]))
+  }
+
+  it('keeps every question with the answers it got, also after a restart', async () => {
+    const { groupId } = await startRunning({ providerIds: ['dsh', 'codex'], folder: { kind: 'none' } })
+    port.finish('dsh', {}, '一甲')
+    port.finish('codex', {}, '一乙')
+    await untilStates(groupId, { dsh: 'ready', codex: 'ready' })
+    await followUp(groupId, '第二句', ['codex'])
+    // 已经是聊天的，接着问的时候不换成空卡片。
+    expect((await view(groupId)).presentation).toBe('answers')
+    port.finish('codex', {}, '二乙')
+    await untilStates(groupId, { codex: 'ready' })
+    await followUp(groupId, '第三句', ['dsh', 'codex'])
+    port.finish('dsh', {}, '三甲')
+    port.finish('codex', {}, '三乙')
+    await untilStates(groupId, { dsh: 'ready', codex: 'ready' })
+    for (const restarted of [false, true]) {
+      // 工具那边只记得最近一次的，还可能已经读不出来。
+      if (restarted) await reopen(groupId)
+      const group = data(await service.readAnswers({ groupId }))
+      expect(group.rounds.map(({ number, text, members }) => [number, text, members])).toEqual([
+        [1, '为花店制作官网', [{ providerId: 'dsh', end: 'ready' }, { providerId: 'codex', end: 'ready' }]],
+        [2, '第二句', [{ providerId: 'codex', end: 'ready' }]],
+        [3, '第三句', [{ providerId: 'dsh', end: null }, { providerId: 'codex', end: null }]],
+      ])
+      expect(await answersOf(groupId, 1)).toEqual({ dsh: '一甲', codex: '一乙' })
+      expect(await answersOf(groupId, 2)).toEqual({ codex: '二乙' })
+      expect(group.members.map(({ round, answer }) => [round, answer])).toEqual([[3, '三甲'], [3, '三乙']])
+    }
+    expect(await service.readRound({ groupId, round: 4 })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    data(await service.deleteGroup({ groupId }))
+    expect(fs.existsSync(path.join(root, 'data', 'xm-7', groupId))).toBe(false)
+  })
+
+  it('keeps what was said before a stop, and joins what came after going on', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
+    port.emit(port.last('codex'), { type: 'text', delta: '前一半' })
+    data(await service.stop({ groupId }))
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(2))
+    port.finish('codex', {}, '后一半')
+    await untilStates(groupId, { codex: 'ready' })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '前一半\n\n后一半' })
+    expect((await view(groupId)).members[0].answer).toBe('前一半\n\n后一半')
+  })
+
+  it('does not take the answer before for the one to a question that never left', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
+    port.storedAnswers.set(port.last('codex').conversationId, '第一份')
+    port.finish('codex', {}, '第一份')
+    await untilStates(groupId, { codex: 'ready' })
+    port.outcome = () => ({ status: 'rejected', failure: { code: 'NETWORK_ERROR', customerMessage: '网络连接失败', retryable: true } })
+    await followUp(groupId, '第二句', ['codex'])
+    await untilStates(groupId, { codex: 'failed' })
+    await reopen(groupId)
+    expect(data(await service.readAnswers({ groupId })).members[0]).toMatchObject({ round: 2, answer: null })
+    expect(await answersOf(groupId, 2)).toEqual({ codex: null })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '第一份' })
+  })
+
+  it('opens a group from before the rounds were kept, and keeps the rounds from there on', async () => {
+    const { groupId } = await startRunning({ providerIds: ['dsh', 'codex'], folder: { kind: 'none' } })
+    port.finish('dsh', {}, '一甲')
+    port.finish('codex', {}, '一乙')
+    await untilStates(groupId, { dsh: 'ready', codex: 'ready' })
+    await followUp(groupId, '第二句', ['codex'])
+    port.finish('codex', {}, '二乙')
+    await untilStates(groupId, { codex: 'ready' })
+    port.storedAnswers.set(port.last('codex').conversationId, '二乙')
+    await service.prepareToQuit()
+    service.dispose()
+    const groupRoot = path.join(root, 'data', 'xm-7', groupId)
+    const file = path.join(groupRoot, 'group.json')
+    const { rounds: _rounds, ...old } = JSON.parse(fs.readFileSync(file, 'utf8')) as StoredGroup
+    fs.writeFileSync(file, JSON.stringify({ ...old, members: old.members.map(({ round: _round, ...member }) => member) }))
+    fs.rmSync(path.join(groupRoot, 'answers'), { recursive: true })
+    service = createService()
+    const group = data(await service.readAnswers({ groupId }))
+    expect(group.rounds.map(({ text, members }) => [text, members.map(({ providerId }) => providerId)])).toEqual([['为花店制作官网', ['dsh']], ['第二句', ['codex']]])
+    expect(group.members.map(({ round, answer }) => [round, answer])).toEqual([[1, null], [2, '二乙']])
+    await followUp(groupId, '第三句', ['codex'])
+    expect(await answersOf(groupId, 2)).toEqual({ codex: '二乙' })
+  })
+
   it('lets a new AI join from the original files and tells it the first request', async () => {
     folders.add('shop', { 'index.html': 'old' })
     const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })

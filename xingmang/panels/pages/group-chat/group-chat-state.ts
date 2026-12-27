@@ -3,6 +3,7 @@ import type {
   GroupChatMemberOption,
   GroupChatMemberState,
   GroupChatMemberView,
+  GroupChatRoundView,
   GroupChatOmission,
   GroupChatVersionRef,
   GroupChatView,
@@ -61,7 +62,7 @@ export function summarizeGroup(group: GroupChatView): string {
 
 /** 第一次发送前每家各复制一份项目，这时整页显示进度。没有文件要复制的不显示。 */
 export function isPreparing(group: GroupChatView): boolean {
-  return group.folder.kind === 'project' && group.members.every(({ state, versions }) => state === 'preparing' && versions.length === 0)
+  return group.rounds.length === 1 && group.folder.kind === 'project' && group.members.every(({ state, versions }) => state === 'preparing' && versions.length === 0)
 }
 
 export interface PendingPrompt {
@@ -209,6 +210,19 @@ export interface FailureView {
 }
 
 /** 没做完的那一家要写什么。正常的返回 undefined。 */
+export function latestRoundOf(group: GroupChatView): GroupChatRoundView {
+  return group.rounds[group.rounds.length - 1]
+}
+
+/** 卡片上那一版、那段回复是照哪句话做的。只问过一句的，页面上已经写着，不再写一遍。 */
+export function requestOf(group: GroupChatView, member: GroupChatMemberView): string {
+  const { rounds } = group
+  if (rounds.length < 2) return ''
+  if (member.currentVersion === null) return rounds[member.round - 1]?.text ?? ''
+  const version = member.versions.find(({ number }) => number === member.currentVersion)
+  return version?.request ?? rounds.find((round) => round.members.some(({ providerId }) => providerId === member.providerId))?.text ?? ''
+}
+
 export function describeUnfinished(member: GroupChatMemberView): FailureView | undefined {
   if (member.stopUnconfirmed) return { title: '未确认停止', detail: `${member.displayName} 可能仍在运行`, actionLabel: '再次停止' }
   const actionLabel = member.hasProgress ? '继续' : '重试'

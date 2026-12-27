@@ -33,6 +33,7 @@ import {
   parsePagePictureInput,
   parsePreviewAdoptionInput,
   parseRespondInput,
+  parseRoundInput,
   parseShowInFolderInput,
   parseResumeInput,
   parseStartInput,
@@ -43,7 +44,7 @@ import {
 import type { PagePictureMaker } from './page-picture'
 import type { GroupChatConversationInput, GroupChatFolderOwner, GroupChatFolderPort, GroupChatPort, GroupChatTurnEvent } from './port'
 import { buildFollowUpPrompt, buildUnconfirmedPrompt, continuePrompt } from './prompts'
-import { GroupChatStore, maximumGroups, type StoredAdoption, type StoredEarlierFolder, type StoredGroup, type StoredMember, type StoredPlacement } from './store'
+import { GroupChatStore, maximumGroups, type StoredAdoption, type StoredEarlierFolder, type StoredGroup, type StoredMember, type StoredPlacement, type StoredRound } from './store'
 import {
   GroupChatError,
   groupChatFailure,
@@ -64,6 +65,7 @@ import {
   type GroupChatPagePictureInput,
   type GroupChatPendingRequest,
   type GroupChatResult,
+  type GroupChatRoundAnswers,
   type GroupChatStopResult,
   type GroupChatUndoResult,
   type GroupChatVersionDetail,
@@ -131,6 +133,7 @@ export interface GroupChatService {
   stop(input: unknown): Promise<GroupChatResult<GroupChatStopResult>>
   respond(input: unknown): Promise<GroupChatResult<GroupChatView>>
   readAnswers(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  readRound(input: unknown): Promise<GroupChatResult<GroupChatRoundAnswers>>
   selectVersion(input: unknown): Promise<GroupChatResult<GroupChatView>>
   describeVersion(input: unknown): Promise<GroupChatResult<GroupChatVersionDetail>>
   getPagePicture(input: unknown): Promise<GroupChatResult<GroupChatPagePicture | null>>
@@ -169,6 +172,10 @@ interface LiveMember {
   preparePercent: number
   activity: string | null
   answer: string | null
+  /** answer 里有还没存进文件的。 */
+  answerUnsaved: boolean
+  /** 正在存回复。读以前几轮的要等它。 */
+  keeping: Promise<void>
   /** 这一轮已经来过它做事的消息，能确定它收到了。 */
   answering: boolean
   requests: GroupChatPendingRequest[]
@@ -278,11 +285,31 @@ function combineAttachments(first: readonly ChatMessageAttachmentInput[], added:
   return [...first, ...added.filter((item) => first.every(({ attachmentId }) => attachmentId !== item.attachmentId))]
 }
 
+function describeFiles(attachments: readonly ChatMessageAttachmentInput[]): StoredRound['attachments'] {
+  return attachments.map(({ name, kind }) => ({ name, kind }))
+}
+
+/** 以前的记录只有第一句，和各家最近照着做的那一句（最多 200 个字）。中间几轮说过什么没有记下，补不回来。 */
+export function fillRounds(record: StoredGroup): StoredRound[] {
+  if (record.rounds) return record.rounds
+  const rounds: StoredRound[] = [{ text: record.requestText, attachments: describeFiles(record.attachments), askedAt: record.createdAt, members: [] }]
+  for (const member of record.members) {
+    const text = member.lastRequest ?? record.requestText
+    if (!rounds.some((round) => round.text === text)) rounds.push({ text, attachments: [], askedAt: record.updatedAt, members: [] })
+    member.round = rounds.findIndex((round) => round.text === text) + 1
+    rounds[member.round - 1].members.push({ providerId: member.providerId })
+  }
+  record.rounds = rounds
+  return rounds
+}
+
 function createLiveMember(): LiveMember {
   return {
     preparePercent: 0,
     activity: null,
     answer: null,
+    answerUnsaved: false,
+    keeping: Promise.resolve(),
     requests: [],
     stopUnconfirmed: false,
     turnId: null,
@@ -314,6 +341,7 @@ function createStoredMember(option: GroupChatMemberOption, prompt: string, attac
     hasProgress: false,
     resultUnsaved: false,
     lastPrompt: prompt,
+    round: 1,
     lastAttachments: attachments,
     lastReferences: [],
     lastRequest: null,
@@ -777,6 +805,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   // ---- 记录和通知 ----
 
   function createLiveGroup(record: StoredGroup): LiveGroup {
+    fillRounds(record)
     return {
       record,
       live: new Map(),
@@ -812,6 +841,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     return {
       providerId: member.providerId,
       displayName: member.displayName,
+      round: member.round ?? 1,
       state: member.state,
       preparePercent: live.preparePercent,
       activity: live.activity,
@@ -830,14 +860,20 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const { record } = group
     const adoption = record.adoptions.at(-1)
     const notice = findNotice(group, false)
+    const rounds = fillRounds(record)
     const working = record.members.some((member) => busyStates.has(member.state))
+    // 前几轮就只回了话的，接着问的时候还按聊天排，不先换成空卡片。
+    const answered = rounds.some(({ members }) => members.some(({ end }) => end === 'ready'))
     const answersOnly = record.members.every((member) => member.versions.length === 0)
-      && (record.folderKind === 'none' || (!working && record.members.some((member) => member.state === 'ready')))
+      && (record.folderKind === 'none' || answered || (!working && record.members.some((member) => member.state === 'ready')))
     return {
       groupId: record.groupId,
       title: record.title,
       requestText: record.requestText,
-      attachments: record.attachments.map(({ name, kind }) => ({ name, kind })),
+      attachments: describeFiles(record.attachments),
+      rounds: rounds.map(({ text, attachments, askedAt, members }, index) => ({
+        number: index + 1, text, attachments, askedAt, members: members.map(({ providerId, end }) => ({ providerId, end: end ?? null })),
+      })),
       folder: { kind: record.folderKind, folderId: record.folderId, name: record.folderName, missing: group.folderMissing },
       omitted: record.omitted,
       secretFilesIncluded: record.includeSecretFiles,
@@ -1096,6 +1132,29 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     return `${reference.providerId}-${reference.version}`
   }
 
+  /**
+   * 把这一轮的回复存下来：工具那边只读得到最近一次的，问了下一句，付过钱的上一份就再也看不到。
+   * 停下以后又继续的，接在这一轮已经说过的后面。存不下来不影响这一轮算不算做完。
+   */
+  function keepAnswer(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
+    const { groupId } = group.record
+    const { providerId, round = 1 } = member
+    const { answer: added } = live
+    if (!live.answerUnsaved || !added) return live.keeping
+    live.answerUnsaved = false
+    live.keeping = live.keeping.then(async () => {
+      try {
+        const said = await scope.store.readAnswer(groupId, providerId, round)
+        const text = (said === null ? added : `${said}\n\n${added}`).slice(0, maximumAnswerLength)
+        await scope.store.writeAnswer(groupId, providerId, round, text)
+        if (live.answer === added && member.round === round) live.answer = text
+      } catch (error) {
+        log('save-answer', error)
+      }
+    })
+    return live.keeping
+  }
+
   /** 这一轮到此为止。钱花没花、事做没做，都落在记录里。 */
   function settle(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, outcome: {
     readonly state: 'ready' | 'failed' | 'stopped' | 'interrupted'
@@ -1112,6 +1171,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     live.stopUnconfirmed = false
     live.controller = null
     for (const waiter of [...live.waiters]) waiter()
+    track(group, keepAnswer(scope, group, member, live))
     void save(scope, group).catch((error: unknown) => log('save', error))
     emit(scope, group)
   }
@@ -1178,6 +1238,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       return
     }
     live.answer = null
+    live.answerUnsaved = true
     live.answering = false
     live.earlyEvents = []
     live.listening = true
@@ -1294,6 +1355,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function finishTurn(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
     // 先记下已经做完了。存到一半退出的话，「继续」只重新存，不再发一轮。
     member.resultUnsaved = true
+    await keepAnswer(scope, group, member, live)
     try {
       await save(scope, group)
       await saveVersion(scope, group, member, live)
@@ -1329,6 +1391,15 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       log('respond', error)
       // 没答成，工具还在等。换成客户来答，别让它一直挂着。
       if (live.listening && live.turnId === turnId) askCustomer()
+    })
+  }
+
+  /** 存下来的那一份。没有，或者读不出来，是 null。 */
+  async function findAnswer(scope: Scope, group: LiveGroup, providerId: string, round: number): Promise<string | null> {
+    await group.live.get(providerId)?.keeping
+    return scope.store.readAnswer(group.record.groupId, providerId, round).catch((error: unknown) => {
+      log('read-round', error)
+      return null
     })
   }
 
@@ -1501,6 +1572,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       includeSecretFiles: input.includeSecretFiles,
       omitted: scan?.omitted ?? [],
       members: members.map((member) => createStoredMember(member, input.text, input.attachments)),
+      rounds: [{ text: input.text, attachments: describeFiles(input.attachments), askedAt: createdAt, members: members.map(({ providerId }) => ({ providerId })) }],
       adoptions: [],
       pendingAdoption: null,
       ledger: emptyLedger,
@@ -1559,13 +1631,21 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       assertImageBytes(images.map(({ sizeBytes }) => sizeBytes), option.displayName)
     }
     record.requests.push({ id: input.clientRequestId, digest })
+    const rounds = fillRounds(record)
+    rounds.push({ text: input.text, attachments: describeFiles(input.attachments), askedAt: now().toISOString(), members: input.providerIds.map((providerId) => ({ providerId })) })
     for (const [providerId, option] of optionsById) {
       let member = record.members.find((candidate) => candidate.providerId === providerId)
       const joined = member === undefined
       if (!member) {
         member = createStoredMember(option, input.text, input.attachments)
         record.members.push(member)
+      } else {
+        const left = rounds[(member.round ?? 1) - 1].members.find((entry) => entry.providerId === providerId)
+        if (left) left.end = member.state
       }
+      member.round = rounds.length
+      // 上一轮的已经存好了。这一轮还没发出去就停下的话，不能把上一轮的回复当成它的。
+      liveOf(group, member).answer = null
       const references = input.references.filter((reference) => reference.providerId !== providerId)
       // 第一句话还没送到过的，也得让它看到，连同那时候的附件。
       const needsFirst = joined || !member.sent
@@ -1956,14 +2036,30 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       await refreshFolder(scope, group)
       await Promise.all(group.record.members.map(async (member) => {
         const live = liveOf(group, member)
-        if (member.conversationId === null || live.answer !== null || busyStates.has(member.state)) return
-        const text = await port.readAnswer(conversationInput(scope, group, member, member.conversationId, lease)).catch((error: unknown) => {
+        const { conversationId, providerId, round = 1 } = member
+        if (conversationId === null || live.answer !== null || busyStates.has(member.state)) return
+        const kept = await findAnswer(scope, group, providerId, round)
+        // 没存过的才去问工具：它只记得最近一次，没做完的那一轮问到的可能是上一轮的。
+        const text = kept ?? (member.state !== 'ready' ? null : await port.readAnswer(conversationInput(scope, group, member, conversationId, lease)).catch((error: unknown) => {
           log('read-answer', error)
           return null
-        })
-        if (!busyStates.has(member.state)) live.answer ??= text?.slice(0, maximumAnswerLength) ?? null
+        }))
+        if (busyStates.has(member.state) || member.round !== round || live.answer !== null || text === null) return
+        live.answer = text.slice(0, maximumAnswerLength)
+        live.answerUnsaved = kept === null
+        await keepAnswer(scope, group, member, live)
       }))
       return viewGroup(group)
+    }),
+
+    readRound: (value) => answer('read-round', async () => {
+      const { groupId, round } = parseRoundInput(value)
+      const scope = await openScope()
+      const group = findGroup(scope, groupId)
+      const asked = fillRounds(group.record).at(round - 1)
+      if (!asked) throw new GroupChatError('INVALID_INPUT')
+      const answers = await Promise.all(asked.members.map(async ({ providerId }) => ({ providerId, text: await findAnswer(scope, group, providerId, round) })))
+      return { answers }
     }),
 
     selectVersion: (value) => answer('select-version', async () => {

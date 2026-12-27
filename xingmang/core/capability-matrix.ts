@@ -907,7 +907,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   groupChat: {
     methods: [
       'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers',
-      'inspectFolder', 'start', 'cancelStart', 'followUp', 'resume', 'stop', 'respond', 'readAnswers',
+      'inspectFolder', 'start', 'cancelStart', 'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'readRound',
       'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt', 'undoAdoption',
       'previewDeletion', 'deleteGroup', 'subscribe',
     ],

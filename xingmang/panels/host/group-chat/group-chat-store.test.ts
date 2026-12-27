@@ -24,6 +24,7 @@ function createDomain(known: Partial<Record<keyof GroupChatDomain, unknown>> = {
     listMembers: vi.fn(async () => ok(members)),
     listFolders: vi.fn(async () => ok([{ folderId: 'flower-shop', name: '花店' }])),
     readAnswers: vi.fn(async () => ok(group)),
+    readRound: vi.fn(async () => ok({ answers: [] })),
     subscribe: (listener: (event: GroupChatEvent) => void) => {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -309,6 +310,25 @@ describe('the group chat page on real data', () => {
     await live.addImages(null)
     expect(live.getState().draft?.attachments).toHaveLength(3)
     expect(toasts).toHaveLength(1)
+  })
+
+  it('reads the answers of an earlier round once, and again when another AI has moved on', async () => {
+    const members = ['dsh', 'codex'].map((providerId) => ({ ...group.members[0], providerId, round: 1 }))
+    const rounds = [1, 2].map((number) => ({ number, text: `${number}`, attachments: [], askedAt: group.createdAt, members: members.map(({ providerId }) => ({ providerId, end: null })) }))
+    const asked = { ...group, rounds, members: [{ ...members[0], round: 2 }, members[1]] }
+    const readRound = vi.fn(async () => ok({ answers: [{ providerId: 'dsh', text: '一甲' }, { providerId: 'codex', text: null }] as { providerId: string; text: string | null }[] }))
+    const events = createDomain({ readRound, readAnswers: async () => ok(asked), getSnapshot: async () => ok({ lease, groups: [asked], unreadable: 0 }) })
+    const live = await open(events.domain)
+    live.openGroup(group.groupId)
+    expect(live.answersOf(group.groupId, 1)).toBeUndefined()
+    await vi.waitFor(() => expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '一甲', codex: null }))
+    expect(readRound).toHaveBeenCalledTimes(1)
+    readRound.mockResolvedValueOnce(ok({ answers: [{ providerId: 'dsh', text: '一甲' }, { providerId: 'codex', text: '一乙' }] }))
+    events.emit({ type: 'group-updated', sessionRevision: 1, group: { ...asked, updatedAt: '2099-01-01T00:00:00.000Z', members: members.map((member) => ({ ...member, round: 2 })) } })
+    // 没读回来以前还显示上一次读到的，不闪成空的。
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '一甲', codex: null })
+    await vi.waitFor(() => expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '一甲', codex: '一乙' }))
+    expect(readRound).toHaveBeenCalledTimes(2)
   })
 
   it('takes pasted pictures from the clipboard, and says so when there is none', async () => {

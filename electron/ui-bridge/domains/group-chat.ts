@@ -1,6 +1,6 @@
 import {
   parseAdoptInput, parseChooseImagesInput, parseFollowUpInput, parseGroupInput, parseInspectFolderInput, parsePagePictureInput,
-  parsePreviewAdoptionInput, parseRespondInput, parseResumeInput, parseShowInFolderInput, parseStartInput, parseStopInput, parseUndoInput, parseVersionInput,
+  parsePreviewAdoptionInput, parseRespondInput, parseRoundInput, parseResumeInput, parseShowInFolderInput, parseStartInput, parseStopInput, parseUndoInput, parseVersionInput,
 } from '../../group-chat/inputs'
 import type { GroupChatDomainService, GroupChatRespondInput } from '../core/group-chat-contract'
 import { UiBridgeValidationError, requirePlainObject } from '../validators'
@@ -43,6 +43,7 @@ export const groupChatDomain = defineUiDomain<GroupChatDomainService>()({
     // 核对时已经照契约的样子重新拼过，这里只是把类型写回来。
     respond: { log: 'secret', input: checked(['groupId', 'providerId', 'response'], (value) => parseRespondInput(value) as GroupChatRespondInput) },
     readAnswers: { log: 'quiet-success', input: group },
+    readRound: { log: 'quiet-success', input: checked(['groupId', 'round'], parseRoundInput) },
     selectVersion: { log: 'normal', input: version },
     describeVersion: { log: 'quiet-success', input: version },
     getPagePicture: { log: 'quiet-success', input: checked(['groupId', 'providerId', 'version', 'device'], parsePagePictureInput) },

@@ -132,9 +132,12 @@
 .group-chat-strip b { display: block; }
 .group-chat-reply > span { max-height: 88px; overflow: hidden auto; scrollbar-width: thin; }
 
-/* 仅提问 */
+.group-chat-content { flex: none; }
+
+/* 仅提问，和有成品时的「全部问答」 */
 .group-chat-answers { position: relative; flex: 1; min-height: 0; width: min(810px, 100% - 48px); margin: 8px auto -14px; left: 5px; }
-.group-chat-answers .xm-scroll-view > div { display: flex; flex-direction: column; gap: 22px; padding: 22px 10px 18px 4px; }
+.group-chat-answers .xm-scroll-view > div { display: flex; flex-direction: column; gap: 34px; padding: 22px 10px 18px 4px; }
+.group-chat-round { display: flex; flex-direction: column; gap: 22px; }
 .group-chat-answers .conversation-user-text { line-height: 1.5; }
 .group-chat-answer { display: flex; align-items: flex-start; gap: 12px; animation: xm-rise .2s ease-out; }
 .group-chat-answer > .xm-spacer { min-width: 0; }

@@ -19,6 +19,49 @@ export default function register({ check, open }) {
     }
   })
 
+  check('every question asked so far can be scrolled back to, in a plain chat and beside the versions', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    async function show(name) {
+      await openGroupChat('5已完成')
+      await page.evaluate(async (fixtureName) => {
+        const { groupChatFixtures, groupChatUndrawnFixtures } = await import('/xingmang/panels/fixtures/group-chat.ts')
+        const [group] = groupChatUndrawnFixtures.versionRounds.groups
+        const plain = groupChatUndrawnFixtures.rounds.groups[0]
+        groupChatFixtures.done.groups[0] = { ...(fixtureName === 'versionRounds' ? group : { ...group, ...plain }), groupId: group.groupId, title: '花店官网' }
+      }, name)
+      await page.getByRole('button', { name: '市集海报', exact: true }).click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+    }
+    const view = page.locator('.group-chat-answers .xm-scroll-view')
+    const seen = (text) => page.locator('.group-chat-round').getByText(text, { exact: true }).evaluate((element) => {
+      const box = element.getBoundingClientRect()
+      const area = element.closest('.xm-scroll-view').getBoundingClientRect()
+      return box.top >= area.top - 1 && box.bottom <= area.bottom + 1
+    })
+    for (const name of ['rounds', 'versionRounds']) {
+      await show(name)
+      if (name === 'versionRounds') {
+        assert.equal(await page.locator('.group-chat-request').innerText(), '再写一句适合发朋友圈的')
+        if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-${name}-cards.png` })
+        await page.getByRole('radio', { name: '全部问答' }).click()
+      }
+      await view.waitFor()
+      if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-${name}.png` })
+      assert.equal(await seen('再写一句适合发朋友圈的'), true, `${name}: opens at the last question`)
+      await view.evaluate((element) => { element.scrollTop = 0 })
+      assert.equal(await seen('撰写母亲节贺卡文案'), true, `${name}: the first question is at the top`)
+      assert.equal(await page.locator('.group-chat-round').nth(1).getByText('已停止').count(), 1)
+      if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-${name}-top.png` })
+    }
+    await page.getByRole('radio', { name: '成品' }).click()
+    await page.locator('.group-chat-cards').waitFor()
+    if (process.env.SHOT) {
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await page.getByRole('radio', { name: '全部问答' }).click()
+      await page.screenshot({ path: `${process.env.SHOT}-wide.png` })
+    }
+  })
+
   check('the folder left behind can be restored, and what a deletion would lose is listed, in the smallest window', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await openGroupChat('5已完成')

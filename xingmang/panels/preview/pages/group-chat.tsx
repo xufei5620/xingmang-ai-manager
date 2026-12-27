@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { GroupChatView } from '../../../core/group-chat-contract'
 import { mockGroupChatAdoptionPreview } from '../../../core/mocks/group-chat-mock'
-import { emptyFollowUpDraft, emptyGroupChatDraft, groupChatFixtures, groupChatInspections, groupChatMembers, groupChatProjects, samplePicture, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
+import { emptyFollowUpDraft, emptyGroupChatDraft, groupChatFixtures, groupChatInspections, groupChatMembers, groupChatProjects, samplePicture, sampleRoundTexts, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
 import { composerProviders, composerSelections } from '../../fixtures/home'
 import { GroupChatPage } from '../../pages/group-chat/GroupChatPage'
 import type { GroupChatDraft, GroupChatFollowUpDraft } from '../../pages/group-chat/types'
@@ -39,6 +39,7 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
       tuning={codex && { provider: codex, selection, onChange: (next) => setSelection((current) => ({ ...current, ...settleSelection(codex, { ...current, ...next }) })) }}
       pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)}
       filesOf={() => sampleVersionFiles}
+      answersOf={(_groupId, round) => sampleRoundTexts[round]}
       onNew={() => change({ currentGroupId: null, draft: emptyGroupChatDraft, inspection: null })}
       onOpenGroup={(groupId) => change({ currentGroupId: groupId })}
       onDraftChange={changeDraft}

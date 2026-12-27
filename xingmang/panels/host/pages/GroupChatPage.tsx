@@ -60,6 +60,7 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
       dialog={dialog}
       pictureOf={store.pictureOf}
       filesOf={store.filesOf}
+      answersOf={store.answersOf}
       onNew={store.openNew}
       onOpenGroup={store.openGroup}
       onDraftChange={store.changeDraft}
