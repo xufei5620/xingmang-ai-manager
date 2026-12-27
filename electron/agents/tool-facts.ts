@@ -151,6 +151,8 @@ export function detectedStatus(id: AgentToolId, facts: AgentToolFacts): AgentToo
 function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): AgentSourceId | null {
   const config = facts.config?.providers[provider]
   if (!config || facts.config?.ownershipPending) return null
+  // 已选中的来源不能再点。Grok 主配置确实坏了时，允许重新选同一来源来修复。
+  if (provider === 'grok' && config.configBroken) return null
   if (facts.officialProviders.includes(provider) || (provider === 'codex' && config.codexAuthMode === 'chatgpt')) return 'official'
   if (!config.hasApiKey || !config.matchesRelay) return null
   if (config.configurationOwnership === 'manual') return 'customer-own-credential'
