@@ -21,6 +21,7 @@ import {
   type NativeCliSymbolicLinkIdentity,
 } from './native-cli-uninstall'
 import { sameLocalPathIdentity } from './path-identity'
+import { uiPageNames } from './ui-page-names'
 
 /**
  * Grok CLI on Linux (Linux 版拆分 ③).
@@ -118,7 +119,7 @@ export function runLinuxGrokPostInstallTransaction<T>(options: DarwinGrokPostIns
     captureDarwinGrokCanonicalLink(options.homeDirectory)
   } catch (error) {
     return Promise.reject(new Error(
-      '本机已存在一份并非由星芒安装的 Grok CLI。为避免损坏该程序，已停止安装。请先按原安装方式将其卸载，再返回点击「安装」。',
+      `本机已存在一份并非由星芒安装的 Grok CLI。为避免损坏该程序，已停止安装。请先按原安装方式将其卸载，再返回${uiPageNames().installAgain}。`,
       { cause: error },
     ))
   }

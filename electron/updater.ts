@@ -2265,7 +2265,7 @@ export function createUpdaterService(
             phase: 'error',
             error: {
               code: 'UPDATE_INACTIVE',
-              message: '本机的星芒无法自动更新。请前往下载页下载新版本安装包，安装后打开即可；如需协助，请联系客服。',
+              message: `本机的星芒无法自动更新。${uiPageNames().updateUnavailable}。`,
             },
             failedStep: 'check',
             progress: null,

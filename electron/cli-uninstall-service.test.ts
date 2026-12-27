@@ -9,7 +9,8 @@ import * as nativeUninstall from './native-cli-uninstall'
 import * as toolInstallation from './tool-installation'
 import { createServiceContext } from './system-service-context'
 import type { SystemServiceOptions } from './system-service'
-import type { UnelevatedCommandWindowRequest } from './windows-elevation'
+import { setPageNamesUi } from './ui-page-names'
+import { buildUnelevatedCommandScript, type UnelevatedCommandWindowRequest } from './windows-elevation'
 
 // #1070 第 3 步把卸载那一段搬成了 createCliUninstallService。卸的全过程仍由 system-service 的测试经
 // createSystemService 覆盖；这里钉住搬家新接上的那几处：传进来的读工具状态、装着的时候不让卸、
@@ -18,6 +19,7 @@ import type { UnelevatedCommandWindowRequest } from './windows-elevation'
 const temporaryDirectories: string[] = []
 
 afterEach(() => {
+  setPageNamesUi('classic')
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -198,5 +200,32 @@ describe('cli uninstall service', () => {
     expect(request.env?.SystemRoot).toBe('D:\\Windows')
     expect(request.env?.PATH).toContain('D:\\Windows\\System32')
     expect(request.env?.PATH).not.toContain('Users\\alice')
+  })
+
+  // 1.0 的「AI 智能体」页平时没有「重新检测」，在窗口里卸完也不会自己变：没卸成就再点一次「卸载」，那时会重新看一遍。
+  it.each([
+    ['classic', '卸载完成。现在可以关闭此窗口，返回星芒点击「重新检测」。', '卸载未完成（错误代码 {code}）。请关闭此窗口，返回星芒点击「重新检测」；如仍未卸载，请联系客服。'],
+    ['1.0', '卸载完成。现在可以关闭此窗口，退出并重新打开星芒后，工具状态会更新。', '卸载未完成（错误代码 {code}）。请关闭此窗口，返回星芒再次点击「卸载」；如仍未卸载，请联系客服。'],
+  ] as const)('says in the uninstall window what a customer of the %s interface can do next', async (ui, succeeded, failed) => {
+    setPageNamesUi(ui)
+    const installDirectory = 'D:\\npm\\node_modules\\@anthropic-ai\\claude-code'
+    const requests: UnelevatedCommandWindowRequest[] = []
+    const { service } = createService({
+      inspectCliTool: async () => ({
+        status: { installed: true, version: '2.1.300', path: 'D:\\npm\\claude.cmd', installDirectory },
+        installation: { commandPath: 'D:\\npm\\claude.cmd', installDirectory, packageRoot: installDirectory, npmPrefix: 'D:\\npm', source: 'npm' as const },
+      }),
+      launchUnelevatedWindow: async (request) => { requests.push(request) },
+      resolveMachinePaths: () => ({
+        systemRoot: 'D:\\Windows', system32: 'D:\\Windows\\System32', programFiles: 'D:\\Program Files', programFilesX86: 'D:\\Program Files (x86)', programData: 'D:\\ProgramData',
+      }),
+      readProcessEnvironment: () => ({}),
+    }, { platform: 'win32', windowsExecutionMode: 'trusted-only' })
+
+    await expect(service.uninstallCli('claude')).resolves.toMatchObject({ outcome: 'delegated' })
+    const { commandLine, text } = requests[0]!
+    expect(text).toEqual({ title: '星芒：卸载 Claude Code', running: '正在卸载 Claude Code，请稍候，请勿关闭此窗口。', succeeded, failed })
+    // 带命令符号的说明文字会被拒掉，窗口就打不开。
+    expect(() => buildUnelevatedCommandScript(commandLine, text, 'D:\\Windows\\System32\\chcp.com')).not.toThrow()
   })
 })

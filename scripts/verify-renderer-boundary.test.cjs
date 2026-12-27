@@ -59,7 +59,7 @@ const valueImportable = [
   // 写工具配置没权限时主进程查出来的两种情况（设置文件夹归管理员、文件被设成只读），主进程拼、错误框照它认出来配整句（D15）；文件本身什么都不 import。
   'electron/config-write-blocker',
   // Codex「DeepSeek 开放平台」来源的地址、两个型号、创建密钥那一页、密钥格式和五句报错，主进程和配置框共用一份；
-  // 只 import 零依赖的 pasted-api-key。
+  // 只 import pasted-api-key。
   'electron/deepseek-platform',
   // 更新因磁盘空间不够没下时那句话，系统通知与首页气泡、更新页共用一份（第二十二批 2）。
   'electron/disk-space-copy',
@@ -89,7 +89,7 @@ const valueImportable = [
   'electron/npm-failure-reasons',
   // 这一包是哪个站的（yoyo 2026-12-03「两包」）：登录框默认的账号来源按它定，主进程读包里那一项也用它；文件本身什么都不 import。
   'electron/package-site',
-  // 粘贴的密钥去掉夹着的空格和零宽字符，页面查格式与主进程检测、保存共用一份（J7）；文件本身什么都不 import。
+  // 粘贴的密钥去掉夹着的空格和零宽字符，页面查格式与主进程检测、保存共用一份（J7）；只 import ui-page-names（去哪里复制完整的那串）。
   'electron/pasted-api-key',
   // 改密码发出去却没等到准话时那句话，主进程报错、改密码框照它认出「可能已经改好了」（N6）；文件本身什么都不 import。
   'electron/password-change-unconfirmed',

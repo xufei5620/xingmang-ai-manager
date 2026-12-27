@@ -460,6 +460,24 @@ describe('agents service', () => {
     await vi.waitFor(() => expect(manual.notices()).toEqual(['Claude Code 未能自动卸载：请联系客服协助处理。']))
   })
 
+  it('says how the page catches up when the uninstall goes on in a window of its own', async () => {
+    let removed = false
+    const fixture = createFixture({ 'cli:uninstall': () => removed ? { outcome: 'not-installed', previousVersion: null } : { outcome: 'delegated', previousVersion: '1.0.0' } })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()).toEqual(['请在打开的窗口中完成卸载。退出并重新打开星芒后，工具状态会更新。']))
+    await vi.waitFor(() => expect(fixture.service.activeCount()).toBe(0))
+    await new Promise(setImmediate)
+    // 窗口里卸完了，这一页不知道，再进来看还是装着的。
+    removed = true
+    fixture.installed.delete('claude')
+    expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' })
+    // 窗口里说没卸成时叫客户再点一次「卸载」：真卸掉了的话，这一次就看出来了。
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toEqual({ kind: 'not-installed' }))
+    expect(fixture.notices().at(-1)).toBe('Claude Code 已卸载')
+  })
+
   it('goes quiet after dispose', async () => {
     const gate = deferred<void>()
     const fixture = createFixture({ 'cli:install': () => gate.promise })

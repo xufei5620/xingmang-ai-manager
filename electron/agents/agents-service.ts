@@ -730,7 +730,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         needsRestart.delete(toolId)
         if (result.outcome === 'manual-required') {
           notify(toolId, 'problem', `${spaced(toolId)}未能自动卸载：${customerSentence(result.manualHelp.reason, '请联系客服协助处理。')}`)
-        } else if (result.outcome === 'delegated') notify(toolId, 'success', '请在打开的窗口中完成卸载，然后重新检测')
+        } else if (result.outcome === 'delegated') notify(toolId, 'success', '请在打开的窗口中完成卸载。退出并重新打开星芒后，工具状态会更新。')
         else notify(toolId, 'success', `${spaced(toolId)}已卸载`)
       })
       return accepted
