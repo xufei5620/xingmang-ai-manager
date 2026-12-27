@@ -138,6 +138,19 @@ export interface GroupChatAttachmentView {
   readonly kind: ChatMessageAttachmentInput['kind']
 }
 
+/**
+ * 写到一半的为什么还没改回写入前的内容。missing：文件夹不在，或者换了别的；unsure：认不准是不是原来那个；
+ * changed：文件后来改过，或者已经另存过，要客户自己定；busy：文件正被占用。
+ */
+export type GroupChatUnrestoredReason = 'missing' | 'unsure' | 'changed' | 'busy'
+
+/** 另存以前用的那个文件夹又接上了，里面还有写到一半的文件，要客户点了才改回写入前的内容。 */
+export interface GroupChatEarlierFolderView {
+  readonly name: string
+  readonly unrestoredFiles: readonly string[]
+  readonly reason: GroupChatUnrestoredReason
+}
+
 export interface GroupChatView {
   readonly groupId: string
   readonly title: string
@@ -153,8 +166,12 @@ export interface GroupChatView {
   readonly members: readonly GroupChatMemberView[]
   /** 现在写在项目里的是哪一版。撤销以后回到再上一次写入的，没有就是 null。 */
   readonly adoption: GroupChatAdoptionView | null
-  /** 写入到一半没成、还没能恢复原样的文件。不空时不能写入和删除，界面给「重试」，调 undoAdoption。 */
+  /** 写入到一半没成、还没能恢复原样的文件。不空时界面给「重试」，调 undoAdoption；文件夹找不到了可以另存到新文件夹，别的情况不能写入。 */
   readonly unrestoredFiles: readonly string[]
+  /** unrestoredFiles 不空时才有。 */
+  readonly unrestoredReason: GroupChatUnrestoredReason | null
+  /** 不空时界面给「改回写入前」，调 undoAdoption 并带上 earlierFolder。不影响继续用现在的文件夹。 */
+  readonly earlierFolder: GroupChatEarlierFolderView | null
   /** 正在写进项目，0 到 100；没在写是 null。文件多的要几十秒。 */
   readonly writePercent: number | null
   readonly createdAt: string
@@ -319,6 +336,11 @@ export interface GroupChatAdoptInput {
   readonly deletePaths?: readonly string[]
 }
 
+export interface GroupChatUndoInput extends GroupChatGroupInput {
+  /** 恢复 GroupChatView.earlierFolder 写着的那个文件夹，不撤销现在这个。 */
+  readonly earlierFolder?: true
+}
+
 export interface GroupChatUndoResult {
   readonly restored: number
   /** 写入以后又被改过，没动。 */
@@ -333,6 +355,8 @@ export interface GroupChatDeletionPreview {
   readonly totalBytes: number
   /** 没写进项目的版本，删了就找不回来。 */
   readonly unusedVersions: readonly GroupChatVersionRef[]
+  /** 写到一半、还没改回去的文件。删了群聊，写入前的备份也没了。 */
+  readonly unrestoredFiles: readonly string[]
 }
 
 /** 带着是哪一次登录的，换了账号以后晚到的由公用部分丢掉。 */
@@ -370,7 +394,7 @@ export interface GroupChatDomainService {
   getPagePicture(input: GroupChatPagePictureInput): Promise<UiResult<GroupChatPagePicture | null, GroupChatErrorCode>>
   previewAdoption(input: GroupChatPreviewAdoptionInput): Promise<UiResult<GroupChatAdoptionPreview, GroupChatErrorCode>>
   adopt(input: GroupChatAdoptInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
-  undoAdoption(input: GroupChatGroupInput): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
+  undoAdoption(input: GroupChatUndoInput): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
   previewDeletion(input: GroupChatGroupInput): Promise<UiResult<GroupChatDeletionPreview, GroupChatErrorCode>>
   deleteGroup(input: GroupChatGroupInput): Promise<UiResult<{ readonly groupId: string }, GroupChatErrorCode>>
   subscribe(listener: (event: GroupChatEvent) => void): UiUnsubscribe

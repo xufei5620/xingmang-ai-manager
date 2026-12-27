@@ -130,7 +130,7 @@ export function HostWork({ api, workId, kind, showToast, ...page }: HostWorkProp
 
   const interactive = kind === 'web' && state.status === 'open'
   useEffect(() => {
-    if (interactive) tellOnce(workId, () => showToast({ text: '填写的内容只保存在这台电脑上，删除作品时一起删除' }))
+    if (interactive) tellOnce(workId, () => showToast({ text: '填写的内容只保存在这台电脑上，移除作品时一起删除' }))
   }, [interactive, showToast, workId])
 
   return (

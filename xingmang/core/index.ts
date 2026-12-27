@@ -28,7 +28,10 @@ export {
 export {
   UI_BACKEND_CAPABILITY_MATRIX,
   UI_BACKEND_METHOD_IDS,
+  UI_DOMAIN_CAPABILITY_MATRIX,
   type UiBackendMethodId,
+  type UiCapabilityDomainId,
+  type UiDomainCapabilityEntry,
 } from './capability-matrix'
 
 export {
@@ -134,11 +137,14 @@ export {
   CHAT_ACTIVITY_STATUSES,
   CHAT_APPROVAL_KINDS,
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
+  CHAT_CONVERSATION_TITLE_MAX_LENGTH,
   CHAT_FILE_CHANGE_KINDS,
   CHAT_FILE_CHANGE_SCAN_LIMITS,
   CHAT_INTERACTION_MODES,
   CHAT_PERMISSION_MODES,
   CHAT_PLAN_DECISIONS,
+  CHAT_QUESTION_LIMITS,
+  CHAT_QUESTION_RECORD_STATES,
   CHAT_SYSTEM_OPEN_ALLOWED_EXTENSIONS,
   CHAT_TRASH_DISPOSITIONS,
   CHAT_TURN_STOP_REASONS,
@@ -175,6 +181,7 @@ export {
   type ChatDomainService,
   type ChatDownloadVoiceModelResult,
   type ChatErrorCode,
+  type ChatExportConversationResult,
   type ChatFastModeState,
   type ChatFastModeSupport,
   type ChatFileChangeDiffResult,
@@ -214,9 +221,14 @@ export {
   type ChatQuestionItem,
   type ChatQuestionOption,
   type ChatQuestionPromptRequest,
+  type ChatQuestionRecord,
+  type ChatQuestionRecordItem,
+  type ChatQuestionRecordState,
   type ChatReasoningEffortOption,
   type ChatRemoveAttachmentInput,
   type ChatRemoveAttachmentResult,
+  type ChatRemoveConversationResult,
+  type ChatResetConversationRecordsResult,
   type ChatRevealFileChangeResult,
   type ChatSelectAttachmentsInput,
   type ChatSelectAttachmentsResult,
@@ -235,6 +247,7 @@ export {
   type ChatTrashDisposition,
   type ChatTurnFileChanges,
   type ChatTurnStopReason,
+  type ChatUpdateConversationInput,
   type ChatUpdateConversationOptionsInput,
   type ChatUpdateDefaultsInput,
   type ChatVoiceInputSnapshot,
@@ -295,6 +308,7 @@ export {
   type FirstRunEnqueuePendingSendInput,
   type FirstRunErrorCode,
   type FirstRunInstallFailureKind,
+  type FirstRunInstallPhase,
   type FirstRunInstallState,
   type FirstRunOpenArtifactAction,
   type FirstRunOpenArtifactInput,
@@ -332,6 +346,7 @@ export {
   type TopupDomainService,
   type TopupInfo,
   type TopupOrder,
+  type TopupOrderKind,
   type TopupOrdersPage,
   type TopupOrdersQuery,
   type TopupOrderStatus,
@@ -389,7 +404,36 @@ export {
   type TaskUndoRollbackResult,
 } from './task-rollback-contract'
 
+export * from './access-contract'
+export * from './agents-contract'
+export * from './announcements-contract'
+export * from './automation-contract'
+export * from './avatar-contract'
+export * from './canvas-contract'
+export * from './close-window-contract'
 export * from './code-workbench-contract'
+export * from './companion-contract'
+export * from './device-data-contract'
+export * from './device-notices-contract'
+export * from './diagnostics-contract'
+export * from './group-chat-contract'
+export * from './inspiration-contract'
+export * from './invites-contract'
+export * from './invoice-contract'
+export * from './mail-contract'
+export * from './messages-contract'
+export * from './payment-contract'
+export * from './remote-control-contract'
+export * from './settings-contract'
+export * from './skills-contract'
+export * from './storage-contract'
+export * from './teamwork-contract'
+export * from './updates-contract'
+export * from './usage-contract'
+export * from './works-contract'
+// 两份契约各有一个同名、取值不同的类型，这里分开起名。
+export type { UiCloseBehavior } from './settings-contract'
+export type { UiCloseBehavior as UiCloseWindowBehavior } from './device-notices-contract'
 
 export {
   MOCK_UI_SCENARIOS,

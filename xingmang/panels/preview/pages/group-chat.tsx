@@ -62,10 +62,10 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
         change({ dialog: null })
         context.notify({ text: `已将 ${groupChatMembers.find((member) => member.providerId === providerId)?.displayName} 的版本保存到“${dialog.preview.folderName}”` })
       }}
-      onUndo={(groupId) => { updateGroup(groupId, (group) => ({ ...group, unrestoredFiles: [] })); change({ dialog: null }) }}
+      onUndo={(groupId, earlierFolder) => { updateGroup(groupId, (group) => earlierFolder ? { ...group, earlierFolder: null } : { ...group, unrestoredFiles: [], unrestoredReason: null }); change({ dialog: null }) }}
       onRequestDelete={(groupId) => {
         const group = groups.find((item) => item.groupId === groupId)
-        if (group) change({ dialog: { kind: 'delete', title: group.title, preview: { groupId, totalBytes: 640 * 1024 ** 2, unusedVersions: group.members.filter(({ versions, providerId }) => versions.length > 0 && providerId !== group.adoption?.providerId).map(({ providerId }) => ({ providerId, version: 1 })) } } })
+        if (group) change({ dialog: { kind: 'delete', title: group.title, preview: { groupId, totalBytes: 640 * 1024 ** 2, unrestoredFiles: group.earlierFolder?.unrestoredFiles ?? [], unusedVersions: group.members.filter(({ versions, providerId }) => versions.length > 0 && providerId !== group.adoption?.providerId).map(({ providerId }) => ({ providerId, version: 1 })) } } })
       }}
       onDelete={(groupId) => change({ groups: groups.filter((group) => group.groupId !== groupId), currentGroupId: currentGroupId === groupId ? null : currentGroupId, dialog: null })}
       onDialogClose={() => change({ dialog: null })}

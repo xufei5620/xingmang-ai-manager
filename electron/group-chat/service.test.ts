@@ -621,10 +621,10 @@ describe('versions', () => {
 })
 
 describe('writing a version into the project', () => {
-  async function twoVersions() {
+  async function twoVersions(extra: Record<string, string> = {}) {
     const project = folders.add('shop', { 'index.html': 'old', 'photo.jpg': 'p' })
     const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex', 'claude'] })
-    port.finish('codex', { 'index.html': 'codex' })
+    port.finish('codex', { 'index.html': 'codex', ...extra })
     port.finish('claude', { 'index.html': 'claude', 'photo.jpg': null })
     await untilStates(groupId, { codex: 'ready', claude: 'ready' })
     return { project, groupId, page: path.join(project, 'index.html') }
@@ -770,9 +770,11 @@ describe('writing a version into the project', () => {
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
   })
 
+  /** 两个文件只写了一个。全写完的不算写到一半。 */
   async function powerCut() {
-    const { project, groupId, page } = await twoVersions()
+    const { project, groupId, page } = await twoVersions({ 'extra.css': 'new' })
     data(await adoptVersion(groupId, 'codex'))
+    fs.rmSync(path.join(project, 'extra.css'))
     const groupRoot = path.join(root, 'data', 'xm-7', groupId)
     const record = JSON.parse(fs.readFileSync(path.join(groupRoot, 'group.json'), 'utf8'))
     const [adoption] = record.adoptions
@@ -794,7 +796,7 @@ describe('writing a version into the project', () => {
     const away = `${project}-unplugged`
     fs.renameSync(project, away)
     service = createService()
-    await vi.waitFor(async () => expect((await view(groupId)).unrestoredFiles).toEqual(['index.html']))
+    await vi.waitFor(async () => expect((await view(groupId)).unrestoredFiles).toEqual(['extra.css', 'index.html']))
     expect((await service.deleteGroup({ groupId })).ok).toBe(false)
     expect((await service.undoAdoption({ groupId })).ok).toBe(false)
     expect(fs.existsSync(path.join(groupRoot, 'adoptions'))).toBe(true)
@@ -818,8 +820,9 @@ describe('writing a version into the project', () => {
   })
 
   it('finishes an undo that lost power halfway', async () => {
-    const { groupId, page } = await twoVersions()
+    const { project, groupId, page } = await twoVersions({ 'extra.css': 'new' })
     data(await adoptVersion(groupId, 'codex'))
+    fs.rmSync(path.join(project, 'extra.css'))
     const adoptions = path.join(root, 'data', 'xm-7', groupId, 'adoptions')
     const file = path.join(adoptions, fs.readdirSync(adoptions)[0], 'journal.json')
     fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), phase: 'undoing' }))
@@ -1173,5 +1176,121 @@ describe('a project folder that is gone', () => {
     if (known) folders.known.set('shop', known)
     expect(await service.adopt({ previewId: preview.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
     expect([...folders.known.keys()]).toEqual(['shop'])
+  })
+
+  /** 项目在一块移动硬盘上，拔下来以后名单里和磁盘上都没有了。 */
+  async function onRemovableDrive(extra: Record<string, string> = {}) {
+    const project = folders.add('shop', { 'index.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new', ...extra })
+    await untilStates(groupId, { codex: 'ready' })
+    data(await adoptVersion(groupId, 'codex'))
+    const known = { name: 'shop', path: project }
+    return {
+      groupId,
+      page: path.join(project, 'index.html'),
+      groupRoot: path.join(root, 'data', 'xm-7', groupId),
+      unplug: () => {
+        fs.renameSync(project, `${project}-away`)
+        folders.known.delete('shop')
+      },
+      plugIn: () => {
+        fs.renameSync(`${project}-away`, project)
+        folders.known.set('shop', known)
+      },
+    }
+  }
+
+  /** 写到一半时拔掉的：写进去的文件没退回去。 */
+  async function unpluggedHalfway() {
+    const drive = await onRemovableDrive({ 'extra.css': 'new' })
+    const { groupId, groupRoot, page } = drive
+    fs.rmSync(path.join(path.dirname(page), 'extra.css'))
+    const recordFile = path.join(groupRoot, 'group.json')
+    const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'))
+    const [adoption] = record.adoptions
+    fs.writeFileSync(recordFile, JSON.stringify({ ...record, pendingAdoption: { ...adoption, folder: { folderId: 'shop', name: 'shop' } }, adoptions: [] }))
+    const journalFile = path.join(groupRoot, 'adoptions', adoption.adoptionId, 'journal.json')
+    fs.writeFileSync(journalFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(journalFile, 'utf8')), phase: 'applying' }))
+    drive.unplug()
+    service = createService()
+    await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ unrestoredFiles: ['extra.css', 'index.html'], folder: { missing: true } }))
+    return drive
+  }
+
+  async function saveElsewhere(groupId: string) {
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1, destination: { kind: 'new' } }))
+    const saved = data(await service.adopt({ previewId: preview.previewId }))
+    return { saved, folder: folders.known.get(saved.folder.folderId ?? '')?.path ?? '' }
+  }
+
+  it('can still be saved elsewhere when it vanished halfway through a write, and is put right once it is back and the customer says so', async () => {
+    const { groupId, page, plugIn } = await unpluggedHalfway()
+    const { saved, folder } = await saveElsewhere(groupId)
+    expect(saved).toMatchObject({ unrestoredFiles: [], folder: { missing: false }, adoption: { providerId: 'codex', version: 1 } })
+    expect(fs.readFileSync(path.join(folder, 'index.html'), 'utf8')).toBe('new')
+
+    service = createService()
+    await view(groupId)
+    plugIn()
+    expect(fs.readFileSync(page, 'utf8')).toBe('new')
+    await vi.waitFor(async () => expect((await view(groupId)).earlierFolder).toEqual({ name: 'shop', unrestoredFiles: ['index.html'], reason: 'changed' }))
+    expect(fs.readFileSync(page, 'utf8')).toBe('new')
+    expect(data(await service.undoAdoption({ groupId, earlierFolder: true }))).toMatchObject({ restored: 1, kept: [], blocked: [] })
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    expect(await view(groupId)).toMatchObject({ folder: { folderId: saved.folder.folderId }, adoption: { version: 1 } })
+    expect(fs.readFileSync(path.join(folder, 'index.html'), 'utf8')).toBe('new')
+  })
+
+  it('can be deleted after vanishing halfway through a write, once the customer saw what is lost', async () => {
+    const { groupId, groupRoot } = await unpluggedHalfway()
+    expect((await service.deleteGroup({ groupId })).ok).toBe(false)
+    expect(fs.existsSync(groupRoot)).toBe(true)
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
+    data(await service.deleteGroup({ groupId }))
+    expect(fs.existsSync(groupRoot)).toBe(false)
+  })
+
+  it('asks before deleting the backup of a folder that was left behind, and touches nothing there when it is back', async () => {
+    const { groupId, page, plugIn } = await unpluggedHalfway()
+    await saveElsewhere(groupId)
+    expect((await service.deleteGroup({ groupId })).ok).toBe(false)
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
+    plugIn()
+    data(await service.deleteGroup({ groupId }))
+    expect(fs.readFileSync(page, 'utf8')).toBe('new')
+  })
+
+  it.each(['before', 'after'])('undoes what was written to the old folder when it is back %s undoing the new one', async (order) => {
+    const { groupId, page, unplug, plugIn } = await onRemovableDrive()
+    unplug()
+    const { folder } = await saveElsewhere(groupId)
+    service = createService()
+    await view(groupId)
+    if (order === 'before') plugIn()
+    data(await service.undoAdoption({ groupId }))
+    expect(fs.readdirSync(folder)).toEqual([])
+    if (order === 'after') {
+      expect(await view(groupId)).toMatchObject({ adoption: null, folder: { missing: false } })
+      plugIn()
+    }
+    await vi.waitFor(async () => expect(await view(groupId)).toMatchObject({ adoption: { providerId: 'codex', version: 1 }, folder: { folderId: 'shop', missing: false } }))
+    expect(fs.readFileSync(page, 'utf8')).toBe('new')
+    expect(data(await service.undoAdoption({ groupId }))).toMatchObject({ restored: 1, group: { adoption: null } })
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+  })
+
+  it('files a new folder under the account that asked for it, even when someone else signs in meanwhile', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
+    const create = folders.create.bind(folders)
+    vi.spyOn(folders, 'create').mockImplementation((...input) => {
+      lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+      return create(...input)
+    })
+    await service.adopt({ previewId: preview.previewId })
+    expect(folders.makers).toEqual([{ siteId: 'xm', userId: 7 }])
   })
 })

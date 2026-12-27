@@ -158,6 +158,41 @@ describe('codex-remote-text', () => {
     expect(redactRemoteText('a b c', { secrets: ['a'], homeDirectory: '' })).toBe('a b c')
   })
 
+  it('hides a secret inside escaped or encoded output', () => {
+    const json = JSON.stringify({ token: 'Zq8xW2mN4pR7tY1u' })
+    const options = { secrets: [], homeDirectory: '/home/alice', platform: 'linux' as const }
+    expect(redactRemoteText(JSON.stringify(json), options)).toBe(JSON.stringify('{"token":"[已隐去]"}'))
+    expect(redactRemoteText(`data=${encodeURIComponent(json)} 完成`, options)).toBe('data=[已隐去] 完成')
+    expect(redactRemoteText('https://example.com/a?b=1&c=%20', options)).toBe('https://example.com/a?b=1&c=%20')
+  })
+
+  it('cuts a huge answer before hiding, and says so', () => {
+    const options = { secrets: [], homeDirectory: '/home/alice', platform: 'linux' as const }
+    const started = Date.now()
+    const shown = redactRemoteText(`开头 ${'%E4%BD%A0 '.repeat(500_000)}`, options)
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect(shown.startsWith('开头 ')).toBe(true)
+    expect(shown.length).toBeLessThan(110_000)
+    expect(shown.endsWith('…（内容过长，其余部分未发送，请在电脑端查看）')).toBe(true)
+  })
+
+  it('hides a known secret or the home folder spelled with escapes', () => {
+    const options = { secrets: ['purple/otter-climbs'], homeDirectory: '/home/alice', platform: 'linux' as const }
+    expect(redactRemoteText('值 purple\\/otter-climbs 完', options)).toBe('值 [已隐去] 完')
+    expect(redactRemoteText('在 /home/\\u0061lice/notes.txt', options)).toBe('在 ~/notes.txt')
+  })
+
+  it('hides a known secret inside packed text even when it looks like nothing special', () => {
+    const secret = 'purple-otter-climbs-hill'
+    const options = { secrets: [secret], homeDirectory: '/home/alice', platform: 'linux' as const }
+    for (const packed of [Buffer.from(secret).toString('base64'), Buffer.from(`note ${secret} end`).toString('base64url'), Buffer.from(secret).toString('hex')]) {
+      expect(redactRemoteText(`输出 ${packed} 完成`, options)).toBe('输出 [已隐去] 完成')
+    }
+    expect(redactRemoteText(`a=${[...secret].map((letter) => `%${letter.charCodeAt(0).toString(16)}`).join('')}`, options)).toBe('a=[已隐去]')
+    const harmless = Buffer.from('nothing secret in this one').toString('base64')
+    expect(redactRemoteText(harmless, options)).toBe(harmless)
+  })
+
   it('splits long text at line breaks and caps the number of messages', () => {
     const text = Array.from({ length: 40 }, (_, index) => `line ${index} ${'x'.repeat(20)}`).join('\n')
     const chunks = splitRemoteText(text, 200, 3)

@@ -66,9 +66,23 @@ describe('GroupChatPage', () => {
 
   it('offers to finish the restore and nothing to adopt after a write broke off', () => {
     const html = draw(groupChatUndrawnFixtures.unrestored)
-    expect(html).toContain('index.html、价目表.xlsx 等 3 个文件未能恢复')
+    expect(html).toContain('index.html、价目表.xlsx 等 3 个文件尚未改回写入前的内容')
     expect(html).toContain('重试')
     expect(html).not.toContain('采用此版本')
+  })
+
+  it('offers to restore the folder left behind without blocking the one in use now', () => {
+    const html = draw(groupChatUndrawnFixtures.earlierFolder)
+    expect(html).toContain('“花店素材”上次写入未完成，2 个文件尚未改回写入前的内容')
+    expect(html).toContain('改回写入前</button>')
+    expect(html).not.toContain('重试')
+  })
+
+  it('lets a version that was already adopted be saved again once its folder is gone', () => {
+    const { groups: [group], ...rest } = groupChatFixtures.adopted
+    const shown = (missing: boolean) => draw({ ...rest, groups: [{ ...group, folder: { ...group.folder, missing } }] })
+    expect(shown(true)).toContain('保存到新文件夹')
+    expect(shown(false)).not.toContain('保存到新文件夹')
   })
 
   it('neither adopts nor resends a member that may still be running', () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatInspection } from '../../../core/mocks/group-chat-mock'
 import { emptyGroupChatDraft, groupChatMembers, groupChatProjects, groupChatUndrawnFixtures } from '../../fixtures/group-chat'
-import { appendColorRequest, arrangeGroups, canAdopt, colorRequest, describeBilling, describeFolder, describeUnfinished, describeUnrestored, findStartBlock, pickPrompt, referencesIn, resolveFollowUp } from './group-chat-state'
+import { appendColorRequest, arrangeGroups, canAdopt, colorRequest, describeBilling, describeFolder, describeUnfinished, describeUnrestored, findStartBlock, pickPrompt, referencesIn, resolveFollowUp, restoreLabel } from './group-chat-state'
 
 const draft = { ...emptyGroupChatDraft, text: '做一张海报' }
 const folderDraft = { ...draft, folder: { kind: 'project', folderId: mockGroupChatInspection.folderId } as const }
@@ -45,11 +45,18 @@ describe('group chat state', () => {
     expect(canAdopt(group, { ...member, stopUnconfirmed: true })).toBe(false)
     expect(canAdopt({ ...group, adoption: { providerId: 'codex', version: 1 } }, member)).toBe(false)
     expect(canAdopt({ ...group, unrestoredFiles: ['index.html'] }, member)).toBe(false)
+    // 原来的文件夹找不到了，等不到它恢复，要能另存出来。
+    expect(canAdopt({ ...group, unrestoredFiles: ['index.html'], folder: { ...group.folder, missing: true } }, member)).toBe(true)
   })
 
   it('names the files a broken write left behind', () => {
-    expect(describeUnrestored(['a.html'])).toContain('a.html未能恢复')
-    expect(describeUnrestored(['a.html', 'b.css', 'c.js'])).toContain('a.html、b.css 等 3 个文件未能恢复')
+    const { folder } = createMockGroupChatView()
+    expect(describeUnrestored({ unrestoredFiles: ['a.html'], unrestoredReason: 'busy', folder })).toContain('可能正在使用')
+    expect(describeUnrestored({ unrestoredFiles: ['a.html'], unrestoredReason: 'unsure', folder })).toContain('无法确认是否为原来的文件夹')
+    expect(describeUnrestored({ unrestoredFiles: ['a.html'], unrestoredReason: 'changed', folder })).not.toContain('正在使用')
+    expect([restoreLabel('busy'), restoreLabel('unsure'), restoreLabel('changed')]).toEqual(['重试', '改回写入前', '改回写入前'])
+    expect(describeUnrestored({ unrestoredFiles: ['a.html', 'b.css', 'c.js'], unrestoredReason: 'busy', folder })).toContain('a.html、b.css 等 3 个文件尚未改回写入前的内容')
+    expect(describeUnrestored({ unrestoredFiles: ['a.html'], unrestoredReason: 'missing', folder: { ...folder, missing: true } })).toContain('保存到新文件夹')
   })
 
   it('shows one request at a time, oldest first, unless a member is picked', () => {

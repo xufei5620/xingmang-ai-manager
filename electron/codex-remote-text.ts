@@ -1,9 +1,10 @@
-import { redactSecretPatterns } from './redaction-patterns'
 import { redactHomeDirectory } from './startup-log'
 import { isRecord } from './input-guards'
 import { isServiceUnavailableResponse } from './network-failure'
 import { classifyRelayQuotaFailure, relayQuotaFailureMessages } from './relay-quota-failure'
 import { remoteConversationTime, type RemoteApprovalKind, type RemoteApprovalOutcome, type RemoteApprovalRequest } from './codex-remote-channel'
+import { redactSecretPatterns } from './redaction-patterns'
+import { cutAtBreak, redactWrappedSecrets } from './wrapped-secrets'
 
 // 手机遥控发到聊天里的字、从聊天里认的指令，飞书、微信共用。字都在这一张表里，改字只改这里。
 
@@ -32,6 +33,8 @@ export const remoteMessages = {
   stalled: '该任务 1 小时内无任何进展，已停止。请重新描述需要执行的任务。',
   codexUnavailable: '电脑端的 Codex 启动失败，请在电脑端的星芒中查看。',
   commandRefused: 'Codex 请求运行的命令过长，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。',
+  commandHidden: 'Codex 请求运行的命令中含有密钥等需要隐去的内容，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。',
+  fileNameHidden: 'Codex 请求修改的文件中，有文件名含密钥等需要隐去的内容，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。',
   permissionsRefused: 'Codex 请求了额外权限，但请求范围无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。',
   staleApprovalCard: '此卡片已失效（已处理、已超时，或电脑端的星芒已重启），本次操作未生效。如有需要您确认的操作，将另发新卡片。',
   clockAhead: '电脑与手机的时间相差过大，此消息未执行。请校准电脑时间后重新发送。',
@@ -540,14 +543,28 @@ export function remoteDisplayPath(text: string, homeDirectory: string, platform?
   return redactHomeDirectory(text, homeDirectory, platform).split('%USERPROFILE%').join('~')
 }
 
+const remoteTextCutNotice = '\n…（内容过长，其余部分未发送，请在电脑端查看）'
+/** 手机上最多发几条，原文再长也看不到后面。先截短再遮：几兆的原文要遮好几秒，这段时间软件是卡住的。 */
+const maximumRemoteSource = 100_000
+
 /** 发出电脑的每一段字都过这里（I13）：认得出形状的密钥、点名的原值、主目录路径。 */
 export function redactRemoteText(text: string, options: RemoteRedactionOptions): string {
-  let result = text
   const secrets = [...new Set(options.secrets.filter((secret) => secret.length >= 6))]
     .sort((left, right) => right.length - left.length)
-  for (const secret of secrets) result = result.split(secret).join('[已隐去]')
-  result = redactSecretPatterns(result).split('[REDACTED]').join('[已隐去]')
-  return remoteDisplayPath(result, options.homeDirectory, options.platform)
+  // 编码过的内容解开以后也按这一份再看一遍：已知的密钥不一定长得像公用表里的样子。
+  function redactPlain(value: string): string {
+    return redactSecretPatterns(secrets.reduce((rest, secret) => rest.split(secret).join('[已隐去]'), value))
+  }
+  function plainPath(value: string): string {
+    return value.replace(/[\\/]+/g, '/').toLowerCase()
+  }
+  const home = plainPath(options.homeDirectory)
+  const result = redactWrappedSecrets(cutAtBreak(text, maximumRemoteSource), {
+    redactPlain,
+    mentions: (decoded) => home.length > 3 && plainPath(decoded).includes(home),
+  }).split('[REDACTED]').join('[已隐去]')
+  const shown = remoteDisplayPath(result, options.homeDirectory, options.platform)
+  return text.length > maximumRemoteSource ? `${shown}${remoteTextCutNotice}` : shown
 }
 
 export function truncateRemoteText(text: string, maxLength: number): string {
@@ -562,7 +579,7 @@ export function truncateRemoteText(text: string, maxLength: number): string {
 export function splitRemoteText(text: string, maxLength: number, maxChunks: number): string[] {
   const chunks: string[] = []
   let rest = text.trim()
-  const notice = '\n…（内容过长，其余部分未发送，请在电脑端查看）'
+  const notice = remoteTextCutNotice
   while (rest && chunks.length < maxChunks) {
     if (rest.length <= maxLength) {
       chunks.push(rest)

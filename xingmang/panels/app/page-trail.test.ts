@@ -10,6 +10,7 @@ describe('page trail', () => {
 
   it('falls back to the page above when there is no way back', () => {
     expect(pageBehind(switchPage('bots'))).toBe('apps')
+    expect(pageBehind(switchPage('work:page-1'))).toBe('apps')
     expect(pageBehind(switchPage('conversation'))).toBe('history')
     expect(['diagnosis', 'logs', 'help-article'].map((id) => pageBehind(switchPage(id)))).toEqual(['help', 'help', 'help'])
     expect(leavePage(switchPage('agents'))).toEqual({ current: 'home', behind: [] })

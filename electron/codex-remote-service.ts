@@ -147,6 +147,7 @@ const staleNoticeQuietMs = 60_000
 const clockAheadToleranceMs = staleBeforeStartMs
 const maxReplyChunks = 5
 const maxSummaryLength = 1500
+const maxFolderLength = 300
 const maxReasonLength = 500
 const maxFileLines = 20
 const seenMessageLimit = 512
@@ -821,10 +822,19 @@ function describePermissions(requested: RequestedPermissions, options: ApprovalD
   return lines.join('\n')
 }
 
+/**
+ * 要客户点头的字能不能原样显示在手机上：不超过一屏，也没有哪一段要隐去。隐去的那一段正是他没看到的，
+ * 点「同意」就不是对着完整的内容点的。主目录写成 ~ 意思不变，不算。
+ */
+function showsInFull(text: string, options: ApprovalDisplayOptions): boolean {
+  const shown = remoteDisplayPath(text, options.homeDirectory, options.platform)
+  return shown.length <= maxSummaryLength && redactRemoteText(text, options) === shown
+}
+
 /** 这份权限申请能不能在手机上一字不落地显示出来：不能就不问人，直接拒，截断了再问等于让人签看不全的字。 */
 export function permissionsShowInFull(permissions: unknown, options: ApprovalDisplayOptions): boolean {
   const requested = readRequestedPermissions(permissions)
-  return requested !== null && redactRemoteText(describePermissions(requested, options), options).length <= maxSummaryLength
+  return requested !== null && showsInFull(describePermissions(requested, options), options)
 }
 
 export type CommandApprovalKind = Extract<RemoteApprovalKind, 'command' | 'terminal-input' | 'network'>
@@ -851,16 +861,21 @@ function commandApprovalSummary(kind: CommandApprovalKind, params: Record<string
   return (kind === 'network' ? networkApprovalHost(params) : stringField(params.command)) ?? ''
 }
 
-export type CommandDisplay = 'full' | 'too-long' | 'blank'
+export type CommandDisplay = 'full' | 'too-long' | 'hidden' | 'blank'
 
 /**
  * 命令那三种审批能不能在手机上一字不落地显示出来（#1407 P3-2）。跟权限申请一样，显示不全就不问人：
  * 截掉的尾巴可能正是要命的那一截，点「同意」的人根本没看到它。什么都显示不出来的也不问。
  */
 export function inspectCommandDisplay(kind: CommandApprovalKind, params: Record<string, unknown>, options: ApprovalDisplayOptions): CommandDisplay {
-  const summary = redactRemoteText(commandApprovalSummary(kind, params), options)
+  const summary = commandApprovalSummary(kind, params)
   if (!summary.trim()) return 'blank'
-  return summary.length <= maxSummaryLength ? 'full' : 'too-long'
+  if (remoteDisplayPath(summary, options.homeDirectory, options.platform).length > maxSummaryLength) return 'too-long'
+  if (!showsInFull(summary, options)) return 'hidden'
+  // 同一条命令在哪个文件夹里跑，结果可以完全不同，所以文件夹也要看得全。
+  const cwd = stringField(params.cwd) ?? ''
+  if (remoteDisplayPath(cwd, options.homeDirectory, options.platform).length > maxFolderLength) return 'too-long'
+  return showsInFull(cwd, options) ? 'full' : 'hidden'
 }
 
 /**
@@ -942,6 +957,7 @@ export function remoteFileName(path: string): string {
  * 改文件卡片的正文（#1407）。以前整段拼好再截到上限，路径一长，截掉的正是最后的「另外还有」和「可写范围」，
  * 客户看到半截路径，以为要改的就这些。现在只列整条放得下的文件，其余都算进「另外还有」，「可写范围」整行留在最后。
  * 「可写范围」那一行自己都放不下就返回 null，由调用方不问直接拒，跟显示不全的权限申请一样。
+ * 要遮的文件名不并进“另有 N 个文件”：客户不知道还有它。这种也返回 null，说明见 fileChangeHidesName。
  */
 export function buildFileChangeSummary(params: Record<string, unknown>, changedFiles: readonly RemoteFileChangeLine[], options: ApprovalDisplayOptions): string | null {
   const grantRoot = stringField(params.grantRoot)
@@ -954,10 +970,14 @@ export function buildFileChangeSummary(params: Record<string, unknown>, changedF
     }))
     if (changedFiles.length > shown) lines.push(`另有 ${changedFiles.length - shown} 个文件`)
     const summary = [...lines, ...tail].join('\n')
-    // 量的是脱敏以后的长度：手机上显示的就是那个。
-    if (redactRemoteText(summary, options).length <= maxSummaryLength) return summary
+    if (summary.length <= maxSummaryLength) return showsInFull(summary, options) && !fileChangeHidesName(changedFiles, options) ? summary : null
   }
   return null
+}
+
+/** 要改的文件里有没有名字要遮的：没列出来的也算。 */
+export function fileChangeHidesName(changedFiles: readonly RemoteFileChangeLine[], options: ApprovalDisplayOptions): boolean {
+  return changedFiles.some((change) => [change.path, change.movePath ?? ''].some((name) => redactRemoteText(name, options) !== displayPath(name, options)))
 }
 
 /** Codex 发来的审批请求翻成渠道无关、已脱敏截断的样子。 */
@@ -988,7 +1008,7 @@ export function buildApprovalRequest(
     nonce,
     kind,
     summary: truncateRemoteText(redact(summary), maxSummaryLength),
-    ...(cwd ? { cwd: truncateRemoteText(redact(displayPath(cwd, options)), 300) } : {}),
+    ...(cwd ? { cwd: truncateRemoteText(redact(displayPath(cwd, options)), maxFolderLength) } : {}),
     ...(reason ? { reason: truncateRemoteText(redact(reason), maxReasonLength) } : {}),
   }
 }
@@ -2863,7 +2883,7 @@ export class CodexRemoteService {
     if (!approvalCards(adapter)) return
     void card.then(async (handle) => {
       if (!handle || this.disposed || runtime.adapter !== adapter) return
-      const text = redactRemoteText(formatApprovalBody(request), this.redaction())
+      const text = formatApprovalBody(request)
       await adapter.updateApproval(handle, { kind: 'approval', request, text }, outcome)
     }).catch(() => {
       this.options.log('warn', 'remote.approval-card-update-failed', { channel: runtime.id, outcome })
@@ -4295,8 +4315,8 @@ export class CodexRemoteService {
     if (commandDisplay !== 'full') {
       // 同上：只显示得出前一截的命令不问人。空的是 Codex 没给要跑什么，手机上没什么可解释的，只记日志。
       this.options.log('info', 'remote.command-refused', { channel: runtime.id, kind, reason: commandDisplay })
-      if (commandDisplay === 'too-long' && !this.disposed && runtime.turn === turn && !turn.stoppedByUser) {
-        void this.sendText(runtime, remoteMessages.commandRefused)
+      if (commandDisplay !== 'blank' && !this.disposed && runtime.turn === turn && !turn.stoppedByUser) {
+        void this.sendText(runtime, commandDisplay === 'hidden' ? remoteMessages.commandHidden : remoteMessages.commandRefused)
       }
       return 'decline'
     }
@@ -4304,9 +4324,12 @@ export class CodexRemoteService {
     const itemId = stringField(params.itemId)
     const changedFiles = itemId ? this.fileChanges.get(itemId) ?? [] : []
     if (kind === 'file-change' && buildFileChangeSummary(params, changedFiles, display) === null) {
-      // 同上：「可写范围」整行放不下，客户点「同意」时看不全要放开写的地方。
-      this.options.log('info', 'remote.file-change-refused', { channel: runtime.id })
-      if (!this.disposed && runtime.turn === turn && !turn.stoppedByUser) void this.sendText(runtime, remoteMessages.permissionsRefused)
+      // 同上：「可写范围」整行放不下、有要遮的文件名，客户点「同意」时都看不全要改的地方。
+      const hidesName = fileChangeHidesName(changedFiles, display)
+      this.options.log('info', 'remote.file-change-refused', { channel: runtime.id, reason: hidesName ? 'hidden-name' : 'scope' })
+      if (!this.disposed && runtime.turn === turn && !turn.stoppedByUser) {
+        void this.sendText(runtime, hidesName ? remoteMessages.fileNameHidden : remoteMessages.permissionsRefused)
+      }
       return 'decline'
     }
     const id = await this.allocateApprovalId()
@@ -4350,7 +4373,8 @@ export class CodexRemoteService {
     })
     this.options.log('info', 'remote.approval-requested', { channel: runtime.id, kind })
     this.emitSoon()
-    const text = redactRemoteText(formatApprovalText(request), this.redaction())
+    // 每一段在 buildApprovalRequest 里各自遮过。拼好再整段遮一遍，前一段没收尾的会把后面的命令和「同意 N」一起遮掉。
+    const text = formatApprovalText(request)
     try {
       if (approvalCards(adapter)) {
         const sent = this.deliverApprovalCard(runtime, adapter, peer, { kind: 'approval', request, text })

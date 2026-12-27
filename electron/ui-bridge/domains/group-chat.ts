@@ -1,6 +1,6 @@
 import {
   parseAdoptInput, parseChooseImagesInput, parseFollowUpInput, parseGroupInput, parseInspectFolderInput, parsePagePictureInput,
-  parsePreviewAdoptionInput, parseRespondInput, parseResumeInput, parseShowInFolderInput, parseStartInput, parseStopInput, parseVersionInput,
+  parsePreviewAdoptionInput, parseRespondInput, parseResumeInput, parseShowInFolderInput, parseStartInput, parseStopInput, parseUndoInput, parseVersionInput,
 } from '../../group-chat/inputs'
 import type { GroupChatDomainService, GroupChatRespondInput } from '../core/group-chat-contract'
 import { UiBridgeValidationError, requirePlainObject } from '../validators'
@@ -48,7 +48,7 @@ export const groupChatDomain = defineUiDomain<GroupChatDomainService>()({
     getPagePicture: { log: 'quiet-success', input: checked(['groupId', 'providerId', 'version', 'device'], parsePagePictureInput) },
     previewAdoption: { log: 'quiet-success', input: checked(['groupId', 'providerId', 'version', 'destination'], parsePreviewAdoptionInput) },
     adopt: { log: 'secret', input: checked(['previewId', 'conflictChoices', 'deletePaths'], parseAdoptInput) },
-    undoAdoption: { log: 'normal', input: group },
+    undoAdoption: { log: 'normal', input: checked(['groupId', 'earlierFolder'], parseUndoInput) },
     previewDeletion: { log: 'quiet-success', input: group },
     deleteGroup: { log: 'normal', input: group },
   },

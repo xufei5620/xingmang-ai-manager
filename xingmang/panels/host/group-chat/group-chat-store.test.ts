@@ -187,6 +187,17 @@ describe('the group chat page on real data', () => {
     expect(toasts).toEqual([{ text: '已撤销，恢复了 3 个文件' }])
   })
 
+  it('restores the folder left behind instead of undoing the current one, also on retry', async () => {
+    const undoAdoption = vi.fn(async () => ok({ restored: 1, kept: [] as string[], blocked: ['价目表.csv'], group }))
+    const live = await open(createDomain({ undoAdoption }).domain)
+    await live.undo(group.groupId, true)
+    expect(undoAdoption).toHaveBeenLastCalledWith({ groupId: group.groupId, earlierFolder: true })
+    expect(live.getState().dialog).toMatchObject({ kind: 'undo', earlierFolder: true, blocked: ['价目表.csv'] })
+    undoAdoption.mockResolvedValueOnce(ok({ restored: 2, kept: [], blocked: [], group }))
+    await live.undo(group.groupId, true)
+    expect(toasts).toEqual([{ text: '已将 2 个文件改回写入前的内容' }])
+  })
+
   it('can stop while something else is being submitted', async () => {
     const stop = vi.fn(async () => ok({ stopped: ['codex'], unconfirmed: [], group }))
     const live = await open(createDomain({ stop, followUp: () => new Promise(() => undefined) }).domain)

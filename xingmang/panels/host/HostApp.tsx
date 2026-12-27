@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { AccountMenu } from '../app/AccountMenu'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
-import type { SidebarAppId, SidebarPageId } from '../app/features'
+import { isWorkPage, type SidebarAppId, type SidebarPageId } from '../app/features'
 import { pageSearchEntries, sidebarApps, sidebarEntries } from '../app/navigation'
 import { PageBoundary } from '../app/PageBoundary'
 import { describePage, enterPage, leavePage, pageBehind, switchPage, type PageTrail } from '../app/page-trail'
@@ -32,6 +32,7 @@ import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
+import { countWaiting } from './messages/count-waiting'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { useMessages } from './messages/use-messages'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
@@ -50,6 +51,8 @@ import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
 import { useSidebarApps } from './use-sidebar-apps'
+import { HostWork } from './works/HostWork'
+import { findOpenWork, sidebarWorks, useWorks } from './works/use-works'
 
 export interface HostAppProps {
   readonly bridge?: XingmangUiBridgeApi | null
@@ -151,10 +154,12 @@ export function HostApp(props: HostAppProps) {
     [activeBridge, hostState.sessionRevision],
   )
   const appCenterReady = readyDomains.includes('appCenter')
+  const works = useWorks(domains && appCenterReady && hostState.authenticated && readyDomains.includes('works') ? domains.works : null, owner, place.trail.current === 'apps')
   const pinnedApps = useSidebarApps({
     appCenter: appCenterReady && hostState.authenticated ? domains?.appCenter : undefined,
     owner,
     activeId: place.trail.current,
+    works: sidebarWorks(works),
   })
   const teamwork = openFeatures.has('teamwork') ? domains?.teamwork : undefined
   const teamworks = useTeamworkList(teamwork)
@@ -247,7 +252,7 @@ export function HostApp(props: HostAppProps) {
   }
 
   function isReady(id: string): boolean {
-    return id === 'home' || id === 'history' || pages.some((page) => page.id === id)
+    return id === 'home' || id === 'history' || pages.some((page) => page.id === id) || findOpenWork(works, id) !== undefined
   }
 
   function openSection(section: SettingsSectionId, intent: SettingsIntent | null = null): void {
@@ -263,7 +268,7 @@ export function HostApp(props: HostAppProps) {
     if (settingsPage) return openSection(settingsPage.section)
     // 软件里的充值页还没接上时，先去官网充，不能让客户付不了钱。
     if (id === 'recharge') openLink('account-website')
-    else notify(pendingFeatureText)
+    else notify(isWorkPage(id) ? '这个作品已经不在了' : pendingFeatureText)
   }
 
   useEffect(() => {
@@ -297,6 +302,12 @@ export function HostApp(props: HostAppProps) {
     onLeavePending: () => { if (showingPending) openPage('home', 'sidebar') },
   })
   const pendingSend = firstRun?.snapshot.pendingSend
+
+  // 正开着的作品没了（在别处移除、换了一份名单），回应用中心，不留一页空白。
+  const workGone = isWorkPage(place.trail.current) && works?.overview.status === 'ready' && !findOpenWork(works, place.trail.current)
+  useEffect(() => {
+    if (workGone) openPage(isReady('apps') ? 'apps' : 'home', 'sidebar')
+  }, [workGone])
 
   useEffect(() => {
     if (!showingPending || !pendingSend || hasWaitingMessage(pendingSend)) return
@@ -356,6 +367,8 @@ export function HostApp(props: HostAppProps) {
 
   const { trail, conversationId, visit } = place
   const activePage = pages.find(({ id }) => id === trail.current)
+  const openWork = findOpenWork(works, trail.current)
+  const insideApp = activePage?.insideApp || isWorkPage(trail.current)
   const atHome = !activePage && trail.current === 'home'
   const macos = hostState.platform === 'macos'
   const back = { label: describePage(pageBehind(trail)), shortcut: macos ? '⌘ [' : 'Alt ←', onBack: goBack }
@@ -393,7 +406,11 @@ export function HostApp(props: HostAppProps) {
         openConversation,
         chat,
         chatState,
+        works,
       })
+    }
+    if (isWorkPage(trail.current)) {
+      return works && openWork && <HostWork api={works.api} workId={openWork.id} kind={openWork.kind} title={openWork.title} back={back} showToast={showToast} />
     }
     if (!chat) return null
     if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} others={teamworks.map(toTeamworkHistoryEntry)} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />
@@ -462,16 +479,16 @@ export function HostApp(props: HostAppProps) {
     <AppShell
       {...shell}
       overHero={atHome || activePage?.overHero}
-      insideApp={activePage?.insideApp}
+      insideApp={insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
       messagesRef={messagesRef}
-      onBack={trail.current === 'conversation' || trail.current === 'teamwork' || activePage?.insideApp ? goBack : undefined}
+      onBack={trail.current === 'conversation' || trail.current === 'teamwork' || insideApp ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),
         openFeatures,
-        counts: { automations: automationCount },
+        counts: { ...countWaiting(messages.snapshot), automations: automationCount },
         account,
         activeId: trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
@@ -500,7 +517,7 @@ export function HostApp(props: HostAppProps) {
             />
           )}
           {panel === 'account' && (
-            <Popover anchor={accountRef} width={288} label="账号" fromSidebar={narrow || activePage?.insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
+            <Popover anchor={accountRef} width={288} label="账号" fromSidebar={narrow || insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
               <AccountMenu
                 openFeatures={openFeatures}
                 account={account}
@@ -517,7 +534,7 @@ export function HostApp(props: HostAppProps) {
             </Popover>
           )}
           {panel === 'switch-account' && activeBridge && (
-            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={activePage?.insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
+            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
               <HostAccountSwitcher
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
@@ -538,7 +555,7 @@ export function HostApp(props: HostAppProps) {
           {panel === 'messages' && domains && (
             <MessagesPopover
               anchor={messagesRef}
-              fromSidebar={activePage?.insideApp || readNarrow() ? 'collapsed' : 'expanded'}
+              fromSidebar={insideApp || readNarrow() ? 'collapsed' : 'expanded'}
               domains={domains}
               snapshot={messages.snapshot}
               canRecharge={openFeatures.has('recharge')}

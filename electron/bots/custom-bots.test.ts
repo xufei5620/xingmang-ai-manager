@@ -299,12 +299,43 @@ describe('asking the customer', () => {
     const { companionId, question: first } = await asked()
     const summary = async () => unwrap(await service.getOverview()).companions[0]!
     const before = await summary()
-    expect(before.waiting).toEqual({ id: first!.requestId, since: first!.createdAt })
+    expect(before.waiting).toEqual({ id: expect.stringContaining(first!.requestId), since: first!.createdAt })
     unwrap(await service.answerQuestion({ companionId, requestId: first!.requestId, answers: { question: ['计入'] }, clientRequestId: requestId() }))
     const { question: second } = await until(read(companionId), ({ question: next }) => next !== null && next.requestId !== first!.requestId)
     const after = await summary()
     expect(after.lastRun!.runId).toBe(before.lastRun!.runId)
-    expect(after.waiting!.id).toBe(second!.requestId)
+    expect(after.waiting!.id).toContain(second!.requestId)
+  })
+
+  it('counts the same question as a new stop when the answer could not be sent', async () => {
+    const { companionId, question: prompt } = await asked()
+    const waiting = async () => unwrap(await service.getOverview()).companions[0]!.waiting!.id
+    const before = await waiting()
+    await kit.clock.advance(1_000)
+    kit.answer = () => Promise.reject(new UnattendedModelError('not-sent', 'other', '没有网'))
+    unwrap(await service.answerQuestion({ companionId, requestId: prompt!.requestId, answers: { question: ['计入'] }, clientRequestId: requestId() }))
+    const again = await until(read(companionId), ({ state, currentRun }) => state === 'awaiting-answer' && currentRun?.outcome === 'failed')
+    expect(again.question!.requestId).toBe(prompt!.requestId)
+    const after = await waiting()
+    expect(after).not.toBe(before)
+    await service.dispose()
+    service = start()
+    await service.start()
+    expect(await waiting()).toBe(after)
+  })
+
+  it('keeps asking about the same new file under one number, however often the bot runs', async () => {
+    const { companionId } = await enabled()
+    fs.writeFileSync(path.join(shop, 'b.csv'), '商品,金额\n碗,1\n')
+    const seen = new Set<string>()
+    for (let run = 0; run < 3; run += 1) {
+      await kit.clock.advance(day)
+      await until(read(companionId), ({ state }) => state === 'idle')
+      const { waiting, newFiles } = unwrap(await service.getOverview()).companions[0]!
+      expect(newFiles).toHaveLength(1)
+      seen.add(waiting!.id)
+    }
+    expect(seen.size).toBe(1)
   })
 
   it('does not choose for the customer', async () => {

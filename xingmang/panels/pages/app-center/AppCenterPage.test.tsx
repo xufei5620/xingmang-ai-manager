@@ -9,6 +9,10 @@ function succeed() {
   return { ok: true } as const
 }
 
+function succeedImport() {
+  return { ok: true, workId: 'page-1' } as const
+}
+
 function render(change: Partial<AppCenterPageProps> = {}): string {
   return renderToStaticMarkup(
     <AppCenterPage
@@ -70,6 +74,12 @@ describe('AppCenterPage', () => {
     expect(failed).toContain('应用读取失败')
     expect(failed).toContain('作品文件夹打不开')
     expect(failed).toContain('重新读取')
+  })
+
+  it('offers to import a page even when there is no work yet, and only when that is connected', () => {
+    const empty = { status: 'ready', data: { added: [], recent: [] } } as const
+    expect(render({ works: empty, onImportPage: succeedImport })).toContain('添加作品')
+    expect(render({ works: undefined, onImportPage: succeedImport })).not.toContain('我的作品')
   })
 
   it('hides the works section when there is nothing to show or add', () => {

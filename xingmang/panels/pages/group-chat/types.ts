@@ -52,7 +52,7 @@ export type GroupChatPicture =
 
 export type GroupChatDialog =
   | { kind: 'adopt'; preview: GroupChatAdoptionPreview }
-  | { kind: 'undo'; groupId: string; restored: number; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
+  | { kind: 'undo'; groupId: string; earlierFolder?: boolean; restored: number; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
   | { kind: 'delete'; title: string; preview: GroupChatDeletionPreview }
 
 /** 已采用以后，输入框里能换的权限、模型、思考强度。主程序给不出就不传，不显示。 */
@@ -91,7 +91,8 @@ export interface GroupChatActions {
   onBrowseDestination(groupId: string, version: GroupChatVersionRef): void
   onAdopt(input: GroupChatAdoptInput): void
   /** 撤销刚才的写入。写到一半没成的，也用它把剩下的恢复完。 */
-  onUndo(groupId: string): void
+  /** earlierFolder：恢复另存以前那个文件夹。 */
+  onUndo(groupId: string, earlierFolder?: boolean): void
   onRequestDelete(groupId: string): void
   onDelete(groupId: string): void
   onDialogClose(): void

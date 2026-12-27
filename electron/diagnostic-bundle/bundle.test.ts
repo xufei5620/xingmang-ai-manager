@@ -278,6 +278,23 @@ describe('bundle redactor', () => {
     }
   })
 
+  it('recognises a known secret or the customer\'s folder spelled with escapes, once and twice, in the text and in the last check', () => {
+    const secret = 'customer/key&99-77'
+    const escaped = 'customer\\/key\\u002699-77'
+    const redactor = createBundleRedactor({ userHome: 'C:\\Users\\李小明', codexHome: 'C:\\Users\\李小明\\.codex', identityNames: ['李小明'], secrets: [secret] })
+    for (const spelled of [escaped, 'C:\\\\Users\\\\\\u674e\\u5c0f\\u660e\\\\a.txt', '用户 \\u674e\\u5c0f\\u660e 登录']) {
+      for (const text of [spelled, JSON.stringify(spelled)]) {
+        const shown = redactor.text(`前面 ${text} 后面`)
+        expect(shown, text).not.toMatch(/99-77|u674e|李小明/)
+        expect(shown, text).toContain('前面')
+        expect(redactor.isClean(JSON.stringify({ shown })), text).toBe(true)
+      }
+    }
+    expect(redactor.isClean(escaped)).toBe(false)
+    expect(redactor.isClean(JSON.stringify({ line: escaped }))).toBe(false)
+    expect(redactor.isClean(JSON.stringify({ line: JSON.stringify(escaped) }))).toBe(false)
+  })
+
   it('withholds a file that still carries a known secret percent-encoded', () => {
     const secret = 'customer key/99+77'
     const redactor = createBundleRedactor({ ...windowsContext, secrets: [secret] })

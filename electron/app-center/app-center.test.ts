@@ -173,6 +173,71 @@ describe('app center state', () => {
     expect(await fixture.service.getAppResumeSnapshot({ appId: 'mail' })).toMatchObject({ ok: true })
   })
 
+  it('announces what waits for the customer when a source changes, and stays quiet when it could not be read', async () => {
+    const fixture = createFixture()
+    fixture.setReport({ items: [{ approvals: [approval] }] })
+    await fixture.activityChanged('compare')
+    expect(fixture.events.at(-1)).toMatchObject({ type: 'app-resume-updated', snapshot: { appId: 'compare', pendingApprovals: [{ approvalId: 'a1' }] } })
+    fixture.setReport({ failedDomainIds: ['groupChat'] })
+    await fixture.activityChanged('compare')
+    expect(fixture.events).toHaveLength(1)
+  })
+
+  it('drops an answer that was still being read when the account changed', async () => {
+    const directory = createDirectory()
+    let current: UiAccountLease | null = lease()
+    let answer: (report: AppActivityReport) => void = () => undefined
+    const { service, activityChanged } = createAppCenterService({
+      store: createAppChoiceStore(directory),
+      captureAccount() {
+        const captured = current
+        return captured && { lease: captured, isCurrent: () => current === captured }
+      },
+      connectedDomainIds: () => ['groupChat'],
+      readActivity: () => new Promise((resolve) => { answer = resolve }),
+      noteReadFailure: vi.fn(),
+    })
+    const listener = vi.fn()
+    service.subscribe(listener)
+    const asked = service.getAppResumeSnapshot({ appId: 'compare' })
+    current = lease(8, 2)
+    answer({ items: [{ approvals: [approval] }], failedDomainIds: [] })
+    expect(await asked).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    const changing = activityChanged('compare')
+    current = lease(9, 3)
+    answer({ items: [{ approvals: [approval] }], failedDomainIds: [] })
+    await changing
+    expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('keeps the newer count when two reads come back in the wrong order', async () => {
+    const answers: ((report: AppActivityReport) => void)[] = []
+    const { service, activityChanged } = createAppCenterService({
+      store: createAppChoiceStore(createDirectory()),
+      captureAccount: () => ({ lease: lease(), isCurrent: () => true }),
+      connectedDomainIds: () => ['groupChat'],
+      readActivity: () => new Promise((resolve) => { answers.push(resolve) }),
+      noteReadFailure: vi.fn(),
+    })
+    const counts: number[] = []
+    service.subscribe((event) => { if (event.type === 'app-resume-updated') counts.push(event.snapshot.pendingApprovals.length) })
+    const alert = { alertId: 'w1', appId: 'compare' as const, title: '提醒', customerMessage: '提醒', severity: 'warning' as const, createdAt: '2026-12-26T00:00:00.000Z' }
+    const older = { items: [{ approvals: [approval], alerts: [alert] }], failedDomainIds: [] }
+    const newer = { items: [{ alerts: [alert] }], failedDomainIds: [] }
+    const first = activityChanged('compare')
+    const acknowledged = service.acknowledgeAlert({ appId: 'compare', alertId: 'w1' })
+    const overview = service.getOverviewSnapshot()
+    const second = activityChanged('compare')
+    answers[3](newer)
+    await second
+    for (const answer of answers.slice(0, 3)) answer(older)
+    await first
+    expect(await acknowledged).toMatchObject({ ok: true, data: { pendingApprovals: [] } })
+    expect(await overview).toMatchObject({ ok: true, data: { totalPendingApprovalCount: 0 } })
+    expect(counts.length).toBeGreaterThan(1)
+    expect(new Set(counts)).toEqual(new Set([0]))
+  })
+
   it('leaving an app cancels nothing and falls back to the one still open', async () => {
     const fixture = createFixture()
     fixture.setReport({ items: [{ tasks: [task('canvas')] }] })
