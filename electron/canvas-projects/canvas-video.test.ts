@@ -796,6 +796,66 @@ describe('canvas video', () => {
     expect(options).not.toHaveProperty('videoUnavailable')
   })
 
+  it.each([
+    ['a refused description', 400, '内容未通过安全审核', 'rejected'],
+    ['a refused order', 400, '首帧图片数量超出限制', 'failed'],
+    ['too many at once', 429, '视频并发已满', 'failed'],
+  ])('asks before paying again after %s: nothing goes out until the answer, and then one order', async (_label, code, message, status) => {
+    const f = await videoFixture()
+    f.answers.submit = () => relayAnswer({ error: { message } }, code)
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    const [output] = await listed(opened)
+    expect(output).toMatchObject({ status, charge: 'unknown' })
+    f.answers.submit = () => relayAnswer({ id: task, status: 'queued' })
+    // The same after a restart: the page still says that it may have been charged.
+    const again = f.open()
+    for (const page of [opened, again]) {
+      expect(await page.service.generateVideo(f.input({ retryOutputId: output.outputId }))).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    }
+    expect(f.sent).toHaveLength(1)
+    dataOf(await again.service.generateVideo(f.input({ retryOutputId: output.outputId, startNew: true })))
+    await f.idle(again.host)
+    expect(f.sent).toHaveLength(2)
+    expect(await listed(again)).toMatchObject([{ status, charge: 'unknown' }, { status: 'done' }])
+  })
+
+  it('does not ask about a refused clip that is proven to have cost nothing, nor about one that never went out', async () => {
+    const f = await videoFixture()
+    f.answers.submit = () => relayAnswer({ error: { message: '首帧图片数量超出限制' } }, 400)
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    const [{ outputId }] = await listed(opened)
+    await opened.desk.settle(7, { projectId: await opened.desk.standaloneProject(7), requestId: outputId }, { checkedAt: '2026-12-26T00:10:00.000Z', debitQuota: 0, refundQuota: 0 }, { source: 'wallet', micros: 0, ended: true })
+    expect(await listed(opened)).toMatchObject([{ status: 'failed', charge: 'not-charged' }])
+    f.answers.submit = () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('no such host'), { code: 'ENOTFOUND' }) }) }
+    dataOf(await opened.service.generateVideo(f.input({ retryOutputId: outputId })))
+    await f.idle(opened.host)
+    const unsent = (await listed(opened)).at(-1)!
+    expect(unsent).toMatchObject({ status: 'failed', charge: 'not-charged' })
+    f.answers.submit = () => relayAnswer({ id: task, status: 'queued' })
+    dataOf(await opened.service.generateVideo(f.input({ retryOutputId: unsent.outputId })))
+    await f.idle(opened.host)
+    expect((await listed(opened)).at(-1)).toMatchObject({ status: 'done' })
+  })
+
+  it('calls a clip that is gone from the folder a video, not a picture', async () => {
+    const f = await videoFixture()
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    const [{ assetId }] = dataOf(await opened.service.listAssets({ limit: 9 })).assets
+    const picture = dataOf(await opened.service.importPictureBytes({ name: '杯子.png', bytes: await solidPng(4, 4) }))
+    const folder = path.join(f.account(), 'assets', 'v1')
+    for (const name of fs.readdirSync(folder, { recursive: true, encoding: 'utf8' })) if (/\.(mp4|png)$/.test(name)) fs.rmSync(path.join(folder, name))
+    for (const size of ['thumbnail', 'preview'] as const) {
+      expect(await opened.service.getAssetImage({ assetId, size })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', customerMessage: '没有找到这段视频，可能已经移走了。' } })
+      expect(await opened.service.getAssetImage({ assetId: picture.assetId, size })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', customerMessage: '没有找到这张图片，可能已经移走了。' } })
+    }
+  })
+
   it('puts a refusal in words of this page and leaves what was charged as it was', async () => {
     const f = await videoFixture()
     const opened = f.open()

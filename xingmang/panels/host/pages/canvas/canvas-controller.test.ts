@@ -119,8 +119,11 @@ function createFakeCanvas() {
       turns.splice(turns.indexOf(turn), 1, made)
       return uiOk(made)
     }),
-    generateVideo: vi.fn<CanvasDomainService['generateVideo']>(async ({ clientRequestId, prompt, ratio, seconds }) => uiOk(
-      register('video', clientRequestId, 1, { prompt, ratio, video: { seconds } }),
+    generateVideo: vi.fn<CanvasDomainService['generateVideo']>(async ({ clientRequestId, prompt, modelId, ratio, resolution, seconds, firstFrameAssetId, lastFrameAssetId }) => uiOk(
+      register('video', clientRequestId, 1, {
+        prompt, modelId, ratio, ...(resolution ? { resolution } : {}),
+        video: { seconds, ...(firstFrameAssetId ? { firstFrameAssetId } : {}), ...(lastFrameAssetId ? { lastFrameAssetId } : {}) },
+      }),
     )),
     stopTurn: vi.fn<CanvasDomainService['stopTurn']>(async ({ turnId }) => uiOk(turns.find((turn) => turn.turnId === turnId)!)),
     checkOutput: vi.fn<CanvasDomainService['checkOutput']>(async ({ turnId }) => uiOk(turns.find((turn) => turn.turnId === turnId)!)),
@@ -2121,6 +2124,139 @@ describe('canvas controller, video', () => {
     await controller.video.grabFrame(outputId, 1)
     expect(texts().at(-1)).toContain('没有截到画面')
     expect(fake.service.importPictureBytes).toHaveBeenCalledOnce()
+  })
+
+  it('takes one frame however often it is clicked until that one is stored', async () => {
+    const { fake, controller, capture, made } = await openVideo()
+    const { outputId } = await made()
+    let stored = () => {}
+    const importing = fake.service.importPictureBytes.getMockImplementation()!
+    fake.service.importPictureBytes.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { stored = resolve })
+      return importing(input)
+    })
+    const first = controller.video.grabFrame(outputId, 1)
+    await settleWork()
+    // The picture is taken, but not in the folder yet.
+    await controller.video.grabFrame(outputId, 1.2)
+    stored()
+    await first
+    expect(capture).toHaveBeenCalledOnce()
+    expect(fake.service.importPictureBytes).toHaveBeenCalledOnce()
+    await controller.video.grabFrame(outputId, 3)
+    expect(fake.service.importPictureBytes).toHaveBeenCalledTimes(2)
+  })
+
+  it('says that a clip is gone wherever it is played or taken a frame from', async () => {
+    const gone = uiErr('NOT_FOUND', '没有找到这段视频，可能已经移走了。')
+    const { fake, controller, texts, capture } = await openVideo()
+    const pictureOf = fake.service.getAssetImage.getMockImplementation()!
+    fake.service.getAssetImage.mockImplementation(async (input) => input.assetId === 'film' ? gone : pictureOf(input))
+    controller.video.setPrompt('跑鞋')
+    await controller.video.submit()
+    const [turn] = fake.turns
+    const { outputId } = turn.outputs[0]
+    fake.settle(turn.turnId, { status: 'done', assetId: 'film' })
+    controller.clip('film')
+    await settleWork()
+    expect(texts()).toEqual([])
+    await controller.video.find(outputId)
+    expect(texts()).toEqual(['没有找到这段视频，可能已经移走了。'])
+    await controller.video.grabFrame(outputId, 1)
+    await controller.assets.find('film')
+    expect(texts()).toEqual(Array(3).fill('没有找到这段视频，可能已经移走了。'))
+    expect(capture).not.toHaveBeenCalled()
+    // It is back: found with the next click, and there to be played.
+    fake.service.getAssetImage.mockImplementation(pictureOf)
+    await controller.video.find(outputId)
+    await settleWork()
+    expect(controller.clip('film')).toMatchObject({ mediaUrl })
+    // Gone after its address was read: the frame could not be taken, and that is why.
+    fake.service.getAssetImage.mockImplementation(async () => gone)
+    capture.mockRejectedValueOnce(new Error('cannot open'))
+    await controller.video.grabFrame(outputId, 1)
+    expect(texts()).toHaveLength(4)
+    expect(new Set(texts()).size).toBe(1)
+  })
+
+  describe('a clip that was refused, to be described anew', () => {
+    async function refused(count: 1 | 2) {
+      const opened = await openVideo()
+      const { controller, fake } = opened
+      controller.select('video', { ...controller.getState().selections.video, ratio: '9:16', amount: 10, resolution: '720p' })
+      await controller.video.addFrame()
+      if (count === 2) await controller.video.addFrame()
+      const frames = controller.getState().frames.map(({ assetId }) => assetId)
+      controller.video.setPrompt('模特穿跑鞋走路')
+      await controller.video.submit()
+      const [turn] = fake.turns
+      fake.settle(turn.turnId, { status: 'rejected', charge: 'unknown' })
+      // Something else was chosen since.
+      controller.select('video', { providerId: 'grok', modelIds: {}, ratio: '1:1', amount: 5 })
+      expect(controller.getState().frames).toEqual([])
+      const pictureOf = fake.service.getAssetImage.getMockImplementation()!
+      const lose = (...lost: string[]) => fake.service.getAssetImage.mockImplementation(async (input) => lost.includes(input.assetId) ? uiErr('NOT_FOUND', '没有找到这张图片，可能已经移走了。') : pictureOf(input))
+      return { ...opened, turn, frames, lose, placed: () => controller.getState().frames.map(({ assetId }) => assetId) }
+    }
+
+    it('brings back the pictures, the shape and the model together with the words', async () => {
+      const { controller, turn, frames, placed, fake, texts } = await refused(2)
+      const back = controller.video.editAgain(turn.turnId)
+      // At once: a quick click on the button must not send it without them.
+      expect(controller.getState().videoPrompt).toBe('模特穿跑鞋走路')
+      expect(placed()).toEqual(frames)
+      await back
+      expect(placed()).toEqual(frames)
+      expect(texts()).toEqual([])
+      expect(controller.getState().selections.video).toMatchObject({ providerId: 'minimax', ratio: '9:16', amount: 10, resolution: '720p' })
+      controller.video.setPrompt('跑鞋走路')
+      await controller.video.submit()
+      const [first, second] = fake.service.generateVideo.mock.calls.map(([input]) => input)
+      expect(second).toEqual({ ...first, clientRequestId: expect.any(String), prompt: '跑鞋走路' })
+    })
+
+    it.each([
+      ['the last one', 2, [1], [0], '尾帧的图片已经不在了，没有放回来。'],
+      ['the first of two', 2, [0], [], '首帧的图片已经不在了，首帧和尾帧都没有放回来，请重新添加。'],
+      ['the only one', 1, [0], [], '首帧的图片已经不在了，没有放回来。'],
+    ] as const)('says which picture is no longer there: %s', async (_label, count, lost, left, text) => {
+      const { controller, turn, frames, lose, placed, texts } = await refused(count)
+      lose(...lost.map((index) => frames[index]))
+      await controller.video.editAgain(turn.turnId)
+      expect(placed()).toEqual(left.map((index) => frames[index]))
+      expect(texts()).toEqual([text])
+    })
+
+    it('leaves alone what the customer changed while that was looked up', async () => {
+      const { controller, turn, frames, lose, placed } = await refused(2)
+      lose(frames[1])
+      const back = controller.video.editAgain(turn.turnId)
+      controller.video.removeFrame(frames[1])
+      controller.video.removeFrame(frames[0])
+      await back
+      expect(placed()).toEqual([])
+    })
+
+    it('says so when the model of that time is gone', async () => {
+      const { controller, fake, turn, texts } = await refused(1)
+      fake.emit({ type: 'turn-changed', sessionRevision: 1, turn: { ...fake.turns[0], modelId: 'sold-out' } })
+      await controller.video.editAgain(turn.turnId)
+      expect(controller.getState().selections.video).toMatchObject({ providerId: 'grok', ratio: '9:16', amount: 10 })
+      expect(texts()).toEqual(['原来的模型现在用不了，请看看下面选的是哪一个。'])
+    })
+  })
+
+  it('knows whether the models are still being read', async () => {
+    let answer = () => {}
+    const opened = await open((fake) => {
+      fake.service.getGenerationOptions.mockImplementationOnce(() => new Promise((resolve) => {
+        answer = () => resolve(uiErr('READ_FAILED', '没有读到能用的模型，请检查网络后再试。'))
+      }))
+    })
+    expect(opened.controller.getState().readingOptions).toBe(true)
+    answer()
+    await settleWork()
+    expect(opened.controller.getState().readingOptions).toBe(false)
   })
 
   it('puts a clip on a board as a video that plays, and stores neither its cover nor its address', async () => {

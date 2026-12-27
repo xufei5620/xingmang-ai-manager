@@ -82,6 +82,8 @@ export interface GenerationOptions {
   onRecharge(): void
   /** 去设置里选素材文件夹。 */
   onChooseFolder(): void
+  /** 还在读有哪些型号，这时不能说“没有”。 */
+  loading?: boolean
   image: ReadonlyArray<GenerationProvider>
   video: ReadonlyArray<GenerationProvider>
   selections: Readonly<Record<GenerationTask, GenerationSelection>>

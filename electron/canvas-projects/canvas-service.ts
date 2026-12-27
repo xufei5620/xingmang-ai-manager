@@ -366,10 +366,12 @@ export function createCanvasService(options: CanvasServiceOptions) {
     try {
       return render(await library.read(account.folder, assetId), edge)
     } catch (error) {
-      // 不是图片，就看看是不是视频；两样都不是，按图片没找到说。
+      // 不是图片，就看看是不是视频。两样都不是（文件不见了），清单上记着是哪一样就按哪一样说。
       if (!(error instanceof CanvasFailure) || error.code !== 'NOT_FOUND') throw error
-      return renderVideoCover(account, assetId).catch((problem: unknown) => {
-        throw problem instanceof CanvasFailure && problem.code === 'NOT_FOUND' ? error : problem
+      return renderVideoCover(account, assetId).catch(async (problem: unknown) => {
+        if (!(problem instanceof CanvasFailure) || problem.code !== 'NOT_FOUND') throw problem
+        const known = await library.describe(account.folder, assetId).catch(() => null)
+        throw known?.kind === 'video' ? problem : error
       })
     }
   }

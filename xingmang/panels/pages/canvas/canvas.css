@@ -73,6 +73,8 @@
 .canvas-prompt-line input { width: 100%; font-size: 16px; }
 .canvas-prompt-tools { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .canvas-prompt.multiline .canvas-prompt-tools { margin-left: -4px; }
+/* 视频那一条最长，窗口最小又放大了界面时放不下：换到下一行，不让「生成」顶到框外面、压在滚动条底下。 */
+.canvas-floating-prompt .canvas-prompt-tools { flex-wrap: wrap; justify-content: flex-end; }
 .canvas-prompt-tools > .xm-button { margin-left: 6px; padding: 0 18px; }
 .canvas-prompt.multiline .canvas-prompt-tools > .xm-button { margin-left: 2px; padding: 0 14px; }
 .canvas-prompt-tools > .canvas-add { width: 36px; height: 36px; border-radius: 50%; background: var(--fill); }

@@ -480,13 +480,13 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }
   }
 
-  async function isUnresolved(account: CanvasAccount, deskProjectId: string, outputs: readonly NewOutput[]): Promise<boolean> {
+  async function isUnresolved(account: CanvasAccount, place: CanvasTurnPlace, deskProjectId: string, outputs: readonly NewOutput[]): Promise<boolean> {
     const operations = new Set(outputs.map(({ operationId }) => operationId))
     const { requests, uncertain } = await known(account, deskProjectId)
     return uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
       && (['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase)
-        // 服务端收下以后又说没做成的，扣没扣费没有查实，再做一次也先问。
-        || (request.phase === 'failed_unverified' && request.taskId !== null)))
+        // 没做成、扣没扣费又没有查实的视频，页面上写着“可能已扣费”，再做一次也先问：当场没收下的一样。图片没有任务号，不问。
+        || (request.phase === 'failed_unverified' && (place === 'video' || request.taskId !== null))))
   }
 
   /**
@@ -496,7 +496,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function isKitUnresolvedElsewhere(account: CanvasAccount, { place, projectId }: NewTurn, deskProjectId: string, build: BuildOutputs): Promise<boolean> {
     const turns = await account.folder.read((root) => readTurns(root, place, projectId))
     for (const earlier of new Set(turns.map((turn) => turn.deskProjectId))) {
-      if (earlier !== deskProjectId && await isUnresolved(account, earlier, await build(earlier))) return true
+      if (earlier !== deskProjectId && await isUnresolved(account, place, earlier, await build(earlier))) return true
     }
     return false
   }
@@ -505,7 +505,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function register(
     account: CanvasAccount, turn: NewTurn, startNew: boolean, deskProjectId: string, outputs: readonly NewOutput[], build: BuildOutputs,
   ): Promise<CanvasTurn> {
-    const unresolved = !startNew && (await isUnresolved(account, deskProjectId, outputs)
+    const unresolved = !startNew && (await isUnresolved(account, turn.place, deskProjectId, outputs)
       || (outputs.some(({ kitItem }) => kitItem) && await isKitUnresolvedElsewhere(account, turn, deskProjectId, build)))
     if (unresolved) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
     const stored: StoredTurn = {
