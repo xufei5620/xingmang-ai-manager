@@ -320,7 +320,7 @@ describe('1.0 UI domains host', () => {
   it('isolates a throwing domain from the rest of the host lifecycle', async () => {
     const fail = () => { throw new Error('boom') }
     const fixture = createFixture({
-      extra: (runtime) => ({ ...runtime, quiesce: fail, accountChanged: fail, transitionSettled: fail, online: fail, rendererReleased: fail, activeWork: fail, prepareToQuit: fail, dispose: fail }),
+      extra: (runtime) => ({ ...runtime, quiesce: fail, accountChanged: fail, transitionSettled: fail, online: fail, rendererReleased: fail, activeWork: fail, prepareToQuit: fail, quitAborted: fail, dispose: fail }),
     })
     fixture.beginSwitch()
     await fixture.host.quiesced()
@@ -329,9 +329,11 @@ describe('1.0 UI domains host', () => {
     fixture.host.onRendererReleased()
     expect(fixture.host.activeWork()).toEqual([])
     await fixture.host.prepareToQuit()
+    fixture.host.resumeAfterAbortedQuit(async () => undefined)
+    await vi.waitFor(() => expect(fixture.runtimeLog.exception.mock.lastCall?.[3]).toMatchObject({ step: 'quit-aborted' }))
     fixture.host.dispose()
     expect(fixture.runtimeLog.exception.mock.calls.map(([, , , detail]) => detail.step)).toEqual([
-      'quiesce', 'account-changed', 'transition-settled', 'online', 'renderer-released', 'active-work', 'prepare-to-quit', 'dispose',
+      'quiesce', 'account-changed', 'transition-settled', 'online', 'renderer-released', 'active-work', 'prepare-to-quit', 'quit-aborted', 'dispose',
     ])
   })
 

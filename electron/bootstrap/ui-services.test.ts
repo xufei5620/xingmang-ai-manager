@@ -13,9 +13,12 @@ import type { PaymentWindowTerminalEvent } from '../payment-window'
 import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
 import { installPlatformSystemApi } from '../platform/install-system-api'
 import { uiBridgeEventChannels, uiBridgeInvokeChannels, type UiWindowEvent } from '../ui-bridge/contract'
+import { exampleDomain } from '../ui-bridge/domains/example.test-support'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
 import { createUiChatHost } from './ui-chat'
+import { createUiDomainsHost } from './ui-domains/host'
+import type { UiDomainEnvironment, UiDomainRuntime } from './ui-domains/types'
 import {
   createUnsupportedAccountService,
   createUnsupportedChatService,
@@ -769,6 +772,7 @@ describe('ui-services bootstrap host', () => {
       onRendererReleased: () => { calls.push('released') },
       activeWork: () => [{ label: '自动任务', count: 2, mayCost: true }],
       prepareToQuit: async () => { calls.push('prepare-to-quit') },
+      resumeAfterAbortedQuit: () => { calls.push('quit-aborted') },
       dispose: () => { calls.push('dispose') },
     }))
     const overrides = {
@@ -805,9 +809,10 @@ describe('ui-services bootstrap host', () => {
     host.onResumed()
     host.onRendererReleased()
     await host.prepareToQuit()
+    host.resumeAfterAbortedQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'quiesce-chat', 'quit-aborted', 'dispose'])
   })
 
   it('gives the home page a fresh list of tools when the network is back, not only a fresh balance', async () => {
@@ -879,7 +884,7 @@ describe('ui-services bootstrap host', () => {
       domains: {} as NonNullable<UiServicesHostOptions['domains']>,
       createDomains: vi.fn(() => ({
         beginQuiesce() {}, quiesced: () => slow, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onResumed() {}, onRendererReleased() {},
-        activeWork: () => [], prepareToQuit: async () => undefined, dispose() {},
+        activeWork: () => [], prepareToQuit: async () => undefined, resumeAfterAbortedQuit() {}, dispose() {},
       })),
       accountSessionReady: new Promise<void>(() => undefined),
       chat: {
@@ -926,5 +931,190 @@ describe('ui-services bootstrap host', () => {
     host.resumeAfterAbortedQuit()
     expect(calls.filter((call) => call === 'let-go')).toHaveLength(1)
     host.dispose()
+  })
+})
+
+// 点「重启并安装」，在 Windows 授权框点了「否」：星芒没退，停下的都要接着干活。各领域那一层是真的，只有对话和领域自己是假的。
+describe('quitting for an update that is called off', () => {
+  type Person = { readonly siteId: 'xm'; readonly userId: number; readonly sessionRevision: number }
+
+  async function openApp(overrides: Partial<UiDomainRuntime<object>> = {}) {
+    let person: Person | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+    let letChatGo = (): void => undefined
+    let holdChat = false
+    const calls: string[] = []
+    let environment!: UiDomainEnvironment
+    const who = (): string => String(environment.captureAccount()?.lease.userId ?? '没有人')
+    const createDomains: typeof createUiDomainsHost = (given) => createUiDomainsHost({
+      ...given,
+      ipcMain: { handle: () => undefined, removeHandler: () => undefined },
+      definitions: { example: exampleDomain },
+      factories: {
+        example(own) {
+          environment = own
+          const service = { listItems: vi.fn(), addItem: vi.fn(), startImport: vi.fn(), getHelpText: vi.fn(), subscribe: () => () => undefined }
+          return {
+            service,
+            prepareToQuit() { calls.push('领域停下') },
+            quitAborted() { calls.push(`领域接着干活:${who()}`) },
+            dispose() { calls.push('领域关掉') },
+            ...overrides,
+          }
+        },
+      },
+    })
+    const runtimeLog = { log: vi.fn(), exception: vi.fn() }
+    const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, {
+      runtimeLog,
+      accountClient: {
+        ...createFakeAccountClient(),
+        getSessionRevision: () => person?.sessionRevision ?? 0,
+        getSessionState: () => ({ authenticated: person !== null, account: person && { userId: person.userId } }) as never,
+      },
+      createDomains,
+      domains: { runtimeLog, readAccountLease: () => person, accountSessionReady: new Promise<void>(() => undefined) } as unknown as NonNullable<UiServicesHostOptions['domains']>,
+      accountSessionReady: new Promise<void>(() => undefined),
+      chat: {
+        service: createUnsupportedChatService(),
+        getActiveTurnCount: () => 0,
+        holdNewTurns: (until) => { calls.push('对话不收新的'); return () => { calls.push(`对话可以收了:${until}`) } },
+        quiesce: async () => { calls.push('对话停下') },
+        accountSwitched: async () => {
+          if (holdChat) await new Promise<void>((resolve) => { letChatGo = resolve })
+          calls.push('对话放开')
+        },
+        onOnline: () => undefined,
+        onSiteAnswered: () => undefined,
+        dispose: async () => undefined,
+      },
+    })
+    return {
+      host, calls, runtimeLog,
+      back: () => calls.filter((call) => call.startsWith('领域接着干活')),
+      settle: () => new Promise((resolve) => { setTimeout(resolve, 20) }),
+      slowChat() { holdChat = true },
+      letChatGo: () => letChatGo(),
+      beginSwitch() {
+        host.onQuiesceBeforePaymentSuspend()
+      },
+      finishSwitch(next: Person | null) {
+        person = next
+        host.onAccountChanged()
+        host.onTransitionSettledBeforePaymentResume()
+      },
+    }
+  }
+
+  it('tells every domain to go on, once, and only after the chat takes messages again', async () => {
+    const app = await openApp()
+    app.slowChat()
+    await app.host.prepareToQuit()
+    expect(app.calls).toEqual(['对话不收新的', '对话停下', '领域停下'])
+    app.host.resumeAfterAbortedQuit()
+    app.host.resumeAfterAbortedQuit()
+    await app.settle()
+    expect(app.back()).toEqual([])
+    app.letChatGo()
+    await vi.waitFor(() => expect(app.calls.slice(3)).toEqual(['对话可以收了:released', '对话放开', '领域接着干活:7']))
+    await app.settle()
+    expect(app.back()).toHaveLength(1)
+    app.host.dispose()
+  })
+
+  it('waits for a domain that was still stopping when the two seconds were over', async () => {
+    let finish = (): void => undefined
+    const app = await openApp({ prepareToQuit: () => new Promise<void>((resolve) => { finish = resolve }) })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const quitting = app.host.prepareToQuit()
+      await vi.advanceTimersByTimeAsync(2_000)
+      await quitting
+      app.host.resumeAfterAbortedQuit()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(app.back()).toEqual([])
+      finish()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(app.back()).toEqual(['领域接着干活:7'])
+    } finally {
+      vi.useRealTimers()
+    }
+    app.host.dispose()
+  })
+
+  it('goes on once after quitting twice in a row, and not at all while the second try is still under way', async () => {
+    const finishes: Array<() => void> = []
+    const app = await openApp({ prepareToQuit: () => new Promise<void>((resolve) => { finishes.push(resolve) }) })
+    const first = app.host.prepareToQuit()
+    app.host.resumeAfterAbortedQuit()
+    // 第一次还没停完，客户又点了一次「重启并安装」。
+    const second = app.host.prepareToQuit()
+    finishes[0]()
+    await first
+    await app.settle()
+    expect(app.back()).toEqual([])
+    app.host.resumeAfterAbortedQuit()
+    await app.settle()
+    expect(app.back()).toEqual([])
+    finishes[1]()
+    await second
+    await vi.waitFor(() => expect(app.back()).toEqual(['领域接着干活:7']))
+
+    // 连着准备两次，只撤回一次也够。
+    app.calls.length = 0
+    const both = [app.host.prepareToQuit(), app.host.prepareToQuit()]
+    app.host.resumeAfterAbortedQuit()
+    finishes[2]()
+    await app.settle()
+    expect(app.back()).toEqual([])
+    finishes[3]()
+    await Promise.all(both)
+    await vi.waitFor(() => expect(app.back()).toEqual(['领域接着干活:7']))
+    app.host.dispose()
+  })
+
+  it('goes on for whoever is signed in by then, and opens nothing in the middle of an account change', async () => {
+    const app = await openApp()
+    await app.host.prepareToQuit()
+    app.beginSwitch()
+    app.host.resumeAfterAbortedQuit()
+    await app.settle()
+    // 换到一半：对话不放开，领域也不接着干活。
+    expect(app.calls).not.toContain('对话放开')
+    expect(app.back()).toEqual([])
+    app.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    await vi.waitFor(() => expect(app.calls.slice(-2)).toEqual(['对话放开', '领域接着干活:8']))
+
+    // 等的时候退出了登录：照样说一声，领域看到没有人就停着。
+    app.calls.length = 0
+    await app.host.prepareToQuit()
+    app.beginSwitch()
+    app.finishSwitch(null)
+    app.host.resumeAfterAbortedQuit()
+    await vi.waitFor(() => expect(app.back()).toEqual(['领域接着干活:没有人']))
+    expect(app.calls).not.toContain('对话放开')
+    app.host.dispose()
+  })
+
+  it('stops everything again when the app really quits later, and tells nobody to go on once it is closed', async () => {
+    const app = await openApp()
+    await app.host.prepareToQuit()
+    app.host.resumeAfterAbortedQuit()
+    await vi.waitFor(() => expect(app.back()).toHaveLength(1))
+    app.calls.length = 0
+    await app.host.prepareToQuit()
+    app.host.dispose()
+    app.host.resumeAfterAbortedQuit()
+    await app.settle()
+    expect(app.calls).toEqual(['对话不收新的', '对话停下', '领域停下', '领域关掉', '对话可以收了:released'])
+
+    // 撤回以后对话还没放开，软件就关了。
+    const closing = await openApp()
+    closing.slowChat()
+    await closing.host.prepareToQuit()
+    closing.host.resumeAfterAbortedQuit()
+    closing.host.dispose()
+    closing.letChatGo()
+    await closing.settle()
+    expect(closing.back()).toEqual([])
   })
 })

@@ -163,7 +163,7 @@ export interface UiServicesHost {
   /** 各领域还有什么在做，退出、重启之前告诉客户。 */
   activeWork(): readonly UiDomainActiveWork[]
   prepareToQuit(): Promise<void>
-  /** 说好要退、又没退成（例如安装器没起来）：停掉的对话放开。 */
+  /** 说好要退、又没退成（例如安装器没起来）：停掉的对话放开，各领域接着干活。 */
   resumeAfterAbortedQuit(): void
   dispose(): void
 }
@@ -587,6 +587,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   let releaseQuitHold: (() => void) | null = null
   let chatOwner = readChatOwner()
   let chatStopped: Promise<void> = Promise.resolve()
+  /** 最近一次放开做完没有。没有人登录时只是停着，停完也算。 */
+  let chatReleased: Promise<void> = Promise.resolve()
+  let switchingAccount = false
 
   function readChatOwner(): string {
     const state = options.accountClient.getSessionState()
@@ -609,9 +612,10 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       chatStopped = chat.quiesce().catch((error) => {
         options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
       })
+      chatReleased = chatStopped
       return
     }
-    void chat.accountSwitched().catch((error) => {
+    chatReleased = chat.accountSwitched().catch((error) => {
       options.runtimeLog.exception('ipc', 'ui-chat.account-switched.failed', error)
     })
   }
@@ -712,6 +716,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     onQuiesceBeforePaymentSuspend() {
       if (disposed) return
+      switchingAccount = true
       billingAdapter.suspendPayment()
       domains?.beginQuiesce()
       pauseChatAfterDomains()
@@ -733,7 +738,10 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     resumeAfterAbortedQuit() {
       releaseQuitHold?.()
       releaseQuitHold = null
-      if (!disposed && chatPaused) settleChat()
+      if (disposed) return
+      // 正赶上换账号的，对话由换完的那一下放开；这时放开，会在换到一半时收新消息。
+      if (chatPaused && !switchingAccount) settleChat()
+      domains?.resumeAfterAbortedQuit(() => chatReleased)
     },
     onAccountChanged() {
       if (disposed) return
@@ -746,6 +754,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     onTransitionSettledBeforePaymentResume() {
       if (disposed) return
       account?.onSessionChanged()
+      switchingAccount = false
       billingAdapter.resumePayment()
       settleChat()
       domains?.onTransitionSettled()

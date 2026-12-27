@@ -47,6 +47,11 @@ export interface UiDomainsHost {
   onRendererReleased(): void
   activeWork(): readonly UiDomainActiveWork[]
   prepareToQuit(): Promise<void>
+  /**
+   * 准备退出以后又没退成。每个领域等自己停完、账号换完、对话也放开了才接着干活，
+   * 这中间又准备退出、真的关了，就不作数。
+   */
+  resumeAfterAbortedQuit(whenChatReleased: () => Promise<void>): void
   dispose(): void
 }
 
@@ -69,6 +74,12 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
   // 换没换人看这个，不看登录代次：密码输错、同一个人重新登录也会让代次加一，那时做完的活还是他的。
   let personEpoch = 0
   let quiescing: Promise<void> = Promise.resolve()
+  /** 正在换账号的那一次什么时候有结果。没在换就是已经好了的。 */
+  let transition = { settled: Promise.resolve(), settle: () => undefined as void }
+  let quitting = false
+  let quitAttempt = 0
+  /** 每个领域准备退出时停到哪了。过了 2 秒只是不等，它其实还在停，这时让它接着干活会停一半又开起来。 */
+  const quitStops = new Map<string, Promise<unknown>>()
 
   const environment: UiDomainEnvironment = {
     userDataDirectory: options.userDataDirectory,
@@ -170,12 +181,12 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
   async function settleAll(
     step: string,
     timeoutMs: number,
-    run: (runtime: AnyRuntime) => void | Promise<void>,
+    run: (runtime: AnyRuntime, id: string) => void | Promise<void>,
   ): Promise<void> {
     const waiting = new Set(runtimes.keys())
     const all = Promise.all([...runtimes].map(async ([id, runtime]) => {
       try {
-        await run(runtime)
+        await run(runtime, id)
       } catch (error) {
         noteFailure(id, step, error)
       } finally {
@@ -188,6 +199,24 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     if (waiting.size > 0) {
       runtimeLog.log('warn', 'main', 'ui-domain.slow', '有领域没在期限内停下，不再等', { step, domains: [...waiting].join(', ') })
     }
+  }
+
+  async function stopForQuit(runtime: AnyRuntime, id: string): Promise<void> {
+    const stopping = (async () => { await runtime.prepareToQuit?.() })()
+    quitStops.set(id, Promise.allSettled([quitStops.get(id), stopping]))
+    await stopping
+  }
+
+  async function resumeAfterQuit(runtime: AnyRuntime, id: string, whenChatReleased: () => Promise<void>): Promise<void> {
+    const own = quitAttempt
+    await quitStops.get(id)
+    // 等对话放开的时候又开始换账号，就再等那一次。
+    do {
+      await transition.settled
+      await whenChatReleased()
+    } while (transitioning)
+    if (disposed || quitting || own !== quitAttempt) return
+    await runtime.quitAborted?.()
   }
 
   const unregister = registerUiDomainHandlers({
@@ -215,6 +244,10 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
   return {
     beginQuiesce() {
       if (disposed) return
+      if (!transitioning) {
+        let settle!: () => void
+        transition = { settled: new Promise((resolve) => { settle = resolve }), settle }
+      }
       transitioning = true
       quiescing = settleAll('quiesce', options.quiesceTimeoutMs ?? QUIESCE_TIMEOUT_MS, (runtime) => runtime.quiesce?.())
     },
@@ -232,6 +265,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       if (disposed) return
       transitioning = false
       forEachRuntime('transition-settled', (runtime) => runtime.transitionSettled?.())
+      transition.settle()
     },
     onOnline() {
       if (!disposed) forEachRuntime('online', (runtime) => runtime.online?.())
@@ -249,7 +283,19 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       })
       return work
     },
-    prepareToQuit: () => (disposed ? Promise.resolve() : settleAll('prepare-to-quit', QUIT_TIMEOUT_MS, (runtime) => runtime.prepareToQuit?.())),
+    async prepareToQuit() {
+      if (disposed) return
+      quitting = true
+      quitAttempt += 1
+      await settleAll('prepare-to-quit', QUIT_TIMEOUT_MS, stopForQuit)
+    },
+    resumeAfterAbortedQuit(whenChatReleased) {
+      if (disposed || !quitting) return
+      quitting = false
+      for (const [id, runtime] of runtimes) {
+        resumeAfterQuit(runtime, id, whenChatReleased).catch((error: unknown) => noteFailure(id, 'quit-aborted', error))
+      }
+    },
     dispose() {
       if (disposed) return
       disposed = true
