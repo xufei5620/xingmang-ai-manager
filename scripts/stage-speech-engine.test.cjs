@@ -16,6 +16,7 @@ const {
   speechEnginePackages,
   stageSpeechEngine,
 } = require('./stage-speech-engine.cjs')
+const { resolvePackageUi } = require('./package-ui-utils.cjs')
 const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
 const { fakeNativeBinary, speechEnginePackageFiles, writeFiles, writePackagedSpeechEngine } = require('./speech-engine-fixture.test-support.cjs')
 
@@ -297,8 +298,11 @@ test('electron-builder stages the recognizer first thing after packing, for the 
         .catch((error) => { process.stderr.write(String(error && error.message)); process.exit(3) })
     `], { cwd: projectRoot, encoding: 'utf8', env: environment })
   }
-  const classic = runAfterPack(null)
-  assert.equal(classic.stdout, 'packed', classic.stderr)
+  // From 1.0.0 on there is no classic package left to check.
+  if (resolvePackageUi({}) === 'classic') {
+    const classic = runAfterPack(null)
+    assert.equal(classic.stdout, 'packed', classic.stderr)
+  }
   const next = runAfterPack('1.0')
   assert.equal(next.status, 3)
   assert.match(next.stderr, /语音识别库没有 darwin-universal 的版本/)

@@ -5,6 +5,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const test = require('node:test')
+const { resolvePackageUi } = require('./package-ui-utils.cjs')
 const { API_SITE_UPDATE_URL, NEW_UPDATE_URL } = require('./update-release-utils.cjs')
 const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
 const { MICROPHONE_USAGE_DESCRIPTION, UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS } = require('./verify-macos-free-artifacts.cjs')
@@ -382,7 +383,7 @@ test('the history-site package differs from the main one only in its update dire
     const [unmarked, mainSite, historySite] = loaded
     assert.deepEqual(mainSite, unmarked)
     assert.equal('xingmangPackageSite' in unmarked.extraMetadata, false)
-    assert.equal('xingmangUi' in unmarked.extraMetadata, false)
+    assert.equal('xingmangUi' in unmarked.extraMetadata, resolvePackageUi({}) === '1.0')
     assert.equal(unmarked.publish.url, NEW_UPDATE_URL)
     assert.equal(historySite.extraMetadata.xingmangPackageSite, 'api')
     assert.equal(historySite.publish.url, API_SITE_UPDATE_URL)
@@ -397,13 +398,10 @@ test('the history-site package differs from the main one only in its update dire
 test('XINGMANG_UI=1.0 only adds xingmangUi metadata without changing product identity or update feed', () => {
   const unmarked = JSON.parse(loadSiteConfig({ XINGMANG_UNSIGNED_RELEASE: '1' }).stdout)
   const uiNext = JSON.parse(loadSiteConfig({ XINGMANG_UNSIGNED_RELEASE: '1', XINGMANG_UI: '1.0' }).stdout)
-  assert.equal('xingmangUi' in unmarked.extraMetadata, false)
+  assert.equal('xingmangUi' in unmarked.extraMetadata, resolvePackageUi({}) === '1.0')
   assert.equal(uiNext.extraMetadata.xingmangUi, '1.0')
-  const { xingmangUi, ...nextMetadata } = uiNext.extraMetadata
-  assert.deepEqual(
-    { ...uiNext, extraMetadata: nextMetadata },
-    unmarked,
-  )
+  const withoutUi = ({ extraMetadata: { xingmangUi, ...extraMetadata }, ...config }) => ({ ...config, extraMetadata })
+  assert.deepEqual(withoutUi(uiNext), withoutUi(unmarked))
 })
 
 test('a garbled package site or the other site\'s update directory stops the build before anything is produced', () => {

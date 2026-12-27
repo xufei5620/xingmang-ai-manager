@@ -18,6 +18,7 @@ const {
 
 const root = path.resolve(__dirname, '..')
 const configPath = path.join(root, 'electron-builder.config.cjs')
+const speechEnginePath = path.join(root, 'scripts', 'stage-speech-engine.cjs')
 const executableName = '星芒AI管理工具.exe'
 
 function makeTemporaryDirectory(t) {
@@ -83,9 +84,14 @@ test('writing lists the unpacked folder into the build resources folder and join
 function runAfterPack(context) {
   const environment = { ...process.env }
   for (const name of BUILD_MODE_ENVIRONMENT_NAMES) delete environment[name]
+  // A 1.0 package stages the speech engine first, which fetches it from npm;
+  // stage-speech-engine.test.cjs checks that step.
   const result = spawnSync(process.execPath, ['-e', `
+    require(${JSON.stringify(speechEnginePath)}).stageSpeechEngine = async () => ({ packages: [], files: 0, bytes: 0 })
     const config = require(${JSON.stringify(configPath)})
-    config.afterPack(${JSON.stringify(context)}).then(
+    const context = ${JSON.stringify(context)}
+    context.packager.getResourcesDir = (directory) => directory
+    config.afterPack(context).then(
       () => process.stdout.write('done'),
       (error) => { process.stderr.write(String(error && error.message)); process.exit(1) },
     )
