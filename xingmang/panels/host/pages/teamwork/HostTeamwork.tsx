@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useReducer, useState, useSyncExternalStore } from 'react'
-import type { TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
 import type { QuestionResponse } from '../../../pages/conversation/question-draft'
@@ -9,20 +8,11 @@ import type { TeamworkTab } from '../../../pages/teamwork/types'
 import { Button } from '../../../ui/controls'
 import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
 import type { HostPageProps } from '../define'
+import { describeComposer } from './composer-state'
 import { teamworkDraftsOf } from './drafts'
 import { TeamworkComposer } from './TeamworkComposer'
 import { createTeamworkSession } from './teamwork-session'
 import { findArtifactLocation, findRestorable, listRequests, toFileChange, toTeamwork } from './to-teamwork'
-
-function describeComposer({ status, coordinatorProviderId, providers }: TeamworkSnapshot): { readonly prompt: string; readonly blockedBy?: string } {
-  const name = providers.find(({ providerId }) => providerId === coordinatorProviderId)?.displayName ?? describeMissingProvider(coordinatorProviderId).name
-  const prompt = status === 'awaiting-start' ? '调整清单' : `向 ${name} 发送消息`
-  if (status === 'stopped') return { prompt, blockedBy: '任务已停止，请先继续任务' }
-  if (status === 'planning' || status === 'summarizing') return { prompt, blockedBy: `${name} 正在处理，请稍后发送` }
-  return { prompt }
-}
-
-const stoppableStatuses: ReadonlySet<TeamworkSnapshot['status']> = new Set(['planning', 'running', 'awaiting-customer', 'summarizing'])
 
 export function HostTeamwork({ domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
   const session = useMemo(
@@ -105,7 +95,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
-          : <TeamworkComposer {...composer} text={draft.text} canStop={stoppableStatuses.has(snapshot.status)} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
+          : <TeamworkComposer {...composer} text={draft.text} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
         back={back}
         onNewConversation={startOver}
         onTabChange={setTab}

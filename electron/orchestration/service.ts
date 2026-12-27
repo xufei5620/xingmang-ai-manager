@@ -37,6 +37,7 @@ import {
 import {
   activeTasks,
   finishedStatuses,
+  isCoordinatorBusy,
   settleAfterRestart,
   stuckStatuses,
   type RoundPurpose,
@@ -814,10 +815,6 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     await pump(team)
   }
 
-  function isCoordinatorBusy(team: StoredTeamwork): boolean {
-    return team.rounds.some(({ taskId, purpose, state }) => taskId === null && purpose !== 'extra-review' && (state === 'prepared' || state === 'sending' || state === 'accepted'))
-  }
-
   /** 前面几项都结束了的就开工；全部结束就写总结。 */
   async function beginRecord(team: StoredTeamwork): Promise<void> {
     await recorder.beginTask({
@@ -1434,6 +1431,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     retryWaitingWrites()
   }
 
+  /** 都做完以后客户又问了一句：只停这一句，做完的不动，客户另外要的检查也不停。 */
+  async function stopReply(team: StoredTeamwork): Promise<void> {
+    for (const round of team.rounds) if (round.purpose === 'message' && round.state === 'prepared') round.state = 'stopped'
+    for (const live of liveRoundsOf(team)) if (live.round.purpose === 'message') await stopLive(team, live)
+    addEntry(team, { kind: 'notice', icon: 'kept', text: '已停止回复。' })
+    await commit(team)
+  }
+
   async function stopTeam(team: StoredTeamwork, reason: StopReason = 'stopped-by-customer'): Promise<void> {
     const unsentReviews = team.rounds.filter(({ state, purpose }) => state === 'prepared' && purpose === 'extra-review')
     cancelPrepared(team)
@@ -1878,6 +1883,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }),
 
     stop: (input) => withTeam(input.teamworkId, async (team) => {
+      if (team.status === 'completed' && isCoordinatorBusy(team)) {
+        await stopReply(team)
+        return
+      }
       if (team.status !== 'running' && team.status !== 'planning' && team.status !== 'summarizing') return notNow()
       await stopTeam(team)
     }),

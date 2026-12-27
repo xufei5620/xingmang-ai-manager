@@ -11,7 +11,7 @@ import type {
   TeamworkTaskStatus,
   TeamworkTaskStep,
 } from '../ui-bridge/core/teamwork-contract'
-import { activeTasks, finishedStatuses, stuckStatuses, type StoredTask, type StoredTeamwork } from './state'
+import { activeTasks, finishedStatuses, isCoordinatorBusy, stuckStatuses, type StoredTask, type StoredTeamwork } from './state'
 
 const statusLabels: Readonly<Record<TeamworkTaskStatus, string>> = {
   waiting: '等待中',
@@ -168,6 +168,7 @@ export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): Teamwor
     request: team.request,
     folderName: team.folderName,
     status: resolveTeamStatus(team, open),
+    coordinatorBusy: isCoordinatorBusy(team),
     coordinatorProviderId: team.coordinatorProviderId,
     permissionMode: team.permissionMode,
     reviewEnabled: team.reviewEnabled,

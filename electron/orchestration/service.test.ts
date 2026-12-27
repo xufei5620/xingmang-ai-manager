@@ -1158,6 +1158,54 @@ describe('teamwork conversation with the customer', () => {
     expect(rounds(world, 'summary')).toHaveLength(2)
   })
 
+  it('stops only the reply when the customer asks something after everything was done', async () => {
+    let late: FakeTurn | null = null
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+      message: (turn) => {
+        if (rounds(world, 'message').length === 1) late = turn
+        else turn.finish({ reply: '好的', tasks: [] })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.coordinatorBusy).toBe(false)
+    expect(unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再加一列' })).coordinatorBusy).toBe(true)
+    await until(world, () => late !== null)
+    expect(await current(world)).toMatchObject({ status: 'completed', coordinatorBusy: true })
+
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    expect(world.stops).toEqual([late!.sessionId])
+    expect(stopped).toMatchObject({ status: 'completed', coordinatorBusy: false, summary: done.summary })
+    expect(stopped.entries.at(-1)).toMatchObject({ kind: 'notice', text: '已停止回复。' })
+    // 停下以后才到的回答不算，不会又把做完的重做一遍。
+    late!.finish({ reply: '马上改', tasks: [1] })
+    await settle()
+    expect((await current(world)).entries).toEqual(stopped.entries)
+    expect(rounds(world, 'work')).toHaveLength(1)
+    expect((await world.domain.stop({ teamworkId })).ok).toBe(false)
+
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'third', text: '谢谢' }))
+    await until(world, ({ entries }) => entries.at(-1)?.kind === 'coordinator-message')
+    expect(rounds(world, 'message')).toHaveLength(2)
+  })
+
+  it('sends nothing when the reply is stopped while the tool is still opening', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] })))
+    const { teamworkId } = await start(world)
+    await until(world, ({ status }) => status === 'completed')
+    let open = (): void => undefined
+    const { openSession } = world.port
+    world.port.openSession = async (input) => {
+      await new Promise<void>((resolve) => { open = resolve })
+      return openSession(input)
+    }
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再加一列' }))
+    expect(unwrap(await world.domain.stop({ teamworkId }))).toMatchObject({ status: 'completed', coordinatorBusy: false })
+    open()
+    await settle()
+    expect(rounds(world, 'message')).toEqual([])
+  })
+
   it('hands a question to the customer and never keeps a secret answer', async () => {
     const answers: unknown[] = []
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
