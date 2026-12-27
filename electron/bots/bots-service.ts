@@ -62,6 +62,10 @@ export interface BotsService extends CompanionDomainService {
   wake(): void
   /** 正在用 AI 的、正在搬动文件的各几个，退出前告诉客户。 */
   activeWork(): { readonly asking: number; readonly moving: number }
+  /** 准备退出，还不一定退得成：在做的停下、放好，谁来叫都不重新打开。听账号和消息的先留着。可以连着叫。 */
+  suspend(): Promise<void>
+  /** 没退成：按现在登录的是谁重新读出来，告诉页面一声。停下的那次不自动再问 AI。 */
+  reopen(): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -109,6 +113,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   let aiOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
   let tidyPlaces: CompanionDetail['tidyPlaces'] = []
   let disposed = false
+  let suspended = false
+  /** 前面几次收尾都做完了才算完。整理文件要等手上这一个搬好，不能两份一起动。 */
+  let closing: Promise<unknown> = Promise.resolve()
 
   function emit(event: CompanionDomainEvent): void {
     for (const listener of listeners) {
@@ -126,7 +133,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
   /** 人换了就换一套，换之前那一套马上停。同一个人重新登录、续期只更新代次，正在等的回答照样等。 */
   function sync(): typeof current {
-    const account = disposed ? null : options.currentAccount()
+    const account = disposed || suspended ? null : options.currentAccount()
     const key = account && accountKey(account)
     if (current && account && current.key === key) {
       current.lease = account.lease
@@ -220,6 +227,14 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     if (live && live.bot.removedAt === null) emit({ type: 'companion-changed', sessionRevision, detail: detailOf(live) })
     // 搬动的进度一秒好几次，总览不用跟着变。
     if (!live?.activity?.processed) emit({ type: 'overview-changed', sessionRevision, overview: overviewOf(session, current.lease) })
+  }
+
+  async function close(): Promise<void> {
+    const session = current?.session
+    current = null
+    session?.dispose()
+    closing = Promise.all([closing, session?.idle()])
+    await closing
   }
 
   async function reply<TData>(work: () => Promise<TData>): Promise<UiResult<TData, CompanionErrorCode>> {
@@ -374,6 +389,14 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }
   }
 
+  function getOverview(): Promise<UiResult<CompanionOverview, CompanionErrorCode>> {
+    return reply(async () => {
+      const { session, lease } = await open()
+      await Promise.all(session.list().map(({ bot }) => scan(bot)))
+      return overviewOf(session, lease)
+    })
+  }
+
   const stopWatching = options.onAccountChanged(() => {
     const before = current
     const after = sync()
@@ -393,21 +416,23 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     async start() {
       await sync()?.ready.catch(() => undefined)
     },
-    async dispose() {
-      if (disposed) return
+    suspend() {
+      suspended = true
+      return close()
+    },
+    async reopen() {
+      suspended = false
+      const overview = await getOverview()
+      // 没登录的、没读出来的不说：页面还照原来的样子，下次点开再读。
+      if (overview.ok) emit({ type: 'overview-changed', sessionRevision: overview.data.sessionRevision, overview: overview.data })
+    },
+    dispose() {
       disposed = true
       stopWatching()
-      const closing = current
-      current = null
-      closing?.session.dispose()
-      await closing?.session.idle()
+      return close()
     },
 
-    getOverview: () => reply(async () => {
-      const { session, lease } = await open()
-      await Promise.all(session.list().map(({ bot }) => scan(bot)))
-      return overviewOf(session, lease)
-    }),
+    getOverview,
     getCompanion: (input) => act(input, async (session, botId) => {
       const { bot } = session.find(botId)
       await Promise.all([refreshOptions(), bot.kind === 'tidy' && bot.folder === null ? refreshPlaces() : null, scan(bot)])

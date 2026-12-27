@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import tls from 'node:tls'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UI_DOMAIN_CAPABILITY_MATRIX } from '../../../xingmang/core/capability-matrix'
 import { createFakeMailbox } from '../../mail/mailbox-server.test-support'
 import { createFakeModel, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
@@ -37,6 +37,7 @@ async function createFixture() {
   const userDataDirectory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
   directories.push(userDataDirectory)
   let lease: UiAccountLease | null = alice
+  let isSwitching = false
   let isOff = false
   const mailbox = createFakeMailbox({ credential, mails: [mailFrom(1, new Date(Date.now() - 3_600_000)), mailFrom(2, new Date(Date.now() - 7_200_000))] })
   const sockets: Duplex[] = []
@@ -48,7 +49,7 @@ async function createFixture() {
     userDataDirectory,
     runtimeLog: { log, exception: vi.fn() },
     accountSessionReady: Promise.resolve(),
-    captureAccount: () => (lease ? { lease, isCurrent: () => true } : null),
+    captureAccount: () => (lease && !isSwitching ? { lease, isCurrent: () => true } : null),
     notifyCustomer,
     hostOptions: {
       externalShell: { openExternal, openPath: vi.fn() },
@@ -64,16 +65,36 @@ async function createFixture() {
   const events: MailEvent[] = []
   runtime.service.subscribe((event) => { events.push(event) })
   await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
+  async function beginSwitch(): Promise<void> {
+    isSwitching = true
+    await runtime.quiesce?.()
+  }
+  function finishSwitch(next: UiAccountLease | null): void {
+    const previous = lease
+    lease = next
+    isSwitching = false
+    if (next !== previous) runtime.accountChanged?.({ lease: next, previous, userChanged: true })
+    runtime.transitionSettled?.()
+  }
   return {
-    runtime, mailbox, sockets, model, log, notifyCustomer, openExternal, events, userDataDirectory,
+    runtime, mailbox, sockets, model, log, notifyCustomer, openExternal, events, userDataDirectory, beginSwitch, finishSwitch,
+    /** 停着的时候会叫到它的都来一遍：联网、睡醒、密码输错没换成、续期。哪一样都不该把它叫起来。 */
+    async knock() {
+      runtime.online?.()
+      runtime.resumed?.()
+      await beginSwitch()
+      finishSwitch(lease)
+      await waitForDisk()
+      expect((await runtime.service.getState()).ok).toBe(false)
+      runtime.accountChanged?.({ lease, previous: lease, userChanged: false })
+      await waitForDisk()
+      expect((await runtime.service.getState()).ok).toBe(false)
+    },
     switchOff() { isOff = true },
     connect: async () => unwrap(await runtime.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential })),
     async switchTo(next: UiAccountLease | null) {
-      await runtime.quiesce?.()
-      const previous = lease
-      lease = next
-      runtime.accountChanged?.({ lease: next, previous, userChanged: true })
-      runtime.transitionSettled?.()
+      await beginSwitch()
+      finishSwitch(next)
       if (next) await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
     },
     renew(next: UiAccountLease) {
@@ -275,6 +296,133 @@ describe('mail runtime', () => {
   it('says in a system notification only that something is due', () => {
     expect(describeReminder('2027-01-02')).toBe('有一封邮件将于 1 月 2 日到期')
     expect(describeReminder('x')).toBe('有一封邮件即将到期')
+  })
+})
+
+/** 点了「重启并安装」，新版本没装上，星芒还开着。 */
+describe('mail after a quit that was called off', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 27, 7, 0) }) })
+  afterEach(() => { vi.useRealTimers() })
+
+  /** 连好邮箱，早上 7 点整理过一次。往后每天 8 点自己来。 */
+  async function openConnected() {
+    const fixture = await createFixture()
+    await fixture.connect()
+    unwrap(await fixture.runtime.service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
+    return fixture
+  }
+
+  /** 走到下一个早上 8 点，自己开始整理了就停手：假时间走得比真的收信快，再走下去会被当成连不上。 */
+  async function waitForMorningRun({ runtime }: Awaited<ReturnType<typeof createFixture>>): Promise<void> {
+    const morning = new Date()
+    if (morning.getHours() >= 8) morning.setDate(morning.getDate() + 1)
+    await vi.advanceTimersByTimeAsync(morning.setHours(8, 0, 0, 0) - Date.now())
+    for (let second = 0; second < 300 && runtime.activeWork!()[0]!.count === 0; second += 1) {
+      await vi.advanceTimersByTimeAsync(1_000)
+      await waitForDisk()
+    }
+  }
+
+  it('collects the mail every morning again, asked nobody in between, and makes up once what came due in between', async () => {
+    const fixture = await openConnected()
+    const { runtime, mailbox, model, events } = fixture
+    await fixture.finish()
+    const visits = mailbox.hosts.length
+    await runtime.prepareToQuit?.()
+    await fixture.knock()
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    await fixture.knock()
+    expect(model.calls).toHaveLength(1)
+    expect(mailbox.hosts).toHaveLength(visits)
+    expect(vi.getTimerCount()).toBe(0)
+
+    mailbox.options.mails.push(mailFrom(3, new Date()))
+    events.length = 0
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { enabled: true, mailboxes: [{ health: 'ok' }] } }))
+    // 页面不用重新打开也会跟上。
+    expect(events).toContainEqual(expect.objectContaining({ type: 'state', sessionRevision: alice.sessionRevision }))
+    await vi.waitFor(() => expect(model.calls).toHaveLength(2), { timeout: 5_000 })
+    await fixture.finish()
+    expect(model.calls[1]!.mails).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(mailbox.hosts).toHaveLength(visits + 1)
+    mailbox.options.mails.push(mailFrom(4, new Date()))
+    await waitForMorningRun(fixture)
+    await vi.waitFor(() => expect(model.calls).toHaveLength(3), { timeout: 5_000 })
+    await fixture.finish()
+    expect(mailbox.hosts).toHaveLength(visits + 2)
+    runtime.dispose?.()
+  })
+
+  it('does not ask the model a second time for the report it stopped', async () => {
+    const fixture = await openConnected()
+    const { runtime, mailbox, model } = fixture
+    await fixture.finish()
+    model.answer = () => 'hang'
+    mailbox.options.mails.push(mailFrom(3, new Date()))
+    await waitForMorningRun(fixture)
+    await vi.waitFor(() => expect(model.calls).toHaveLength(2), { timeout: 5_000 })
+    await Promise.all([runtime.prepareToQuit?.(), runtime.prepareToQuit?.()])
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { runningReportId: null } }))
+    expect(unwrap(await runtime.service.getState()).reports[0]).toMatchObject({ status: 'result-unknown' })
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(model.calls).toHaveLength(2)
+    runtime.dispose?.()
+  })
+
+  it('keeps the mailbox on a computer that cannot encrypt, but only for the same customer', async () => {
+    system.canEncrypt = false
+    const fixture = await createFixture()
+    const { runtime } = fixture
+    await fixture.connect()
+    await runtime.prepareToQuit?.()
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { sessionOnly: true, mailboxes: [{ health: 'ok' }] } }))
+
+    // 没退成的那一刻正在换账号，后来又没换成。
+    await runtime.prepareToQuit?.()
+    await fixture.beginSwitch()
+    await runtime.quitAborted?.()
+    expect((await runtime.service.getState()).ok).toBe(false)
+    fixture.finishSwitch(alice)
+    await vi.waitFor(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { mailboxes: [{ health: 'ok' }] } }))
+
+    await runtime.prepareToQuit?.()
+    await fixture.switchTo(null)
+    await runtime.quitAborted?.()
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(await runtime.service.getState()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    expect(vi.getTimerCount()).toBe(0)
+    await fixture.switchTo(alice)
+    expect(unwrap(await runtime.service.getState()).mailboxes).toEqual([])
+    runtime.dispose?.()
+  })
+
+  it('stops for good when the customer really quits afterwards', async () => {
+    const fixture = await openConnected()
+    const { runtime, mailbox, model, events } = fixture
+    await fixture.finish()
+    await runtime.prepareToQuit?.()
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+    await runtime.prepareToQuit?.()
+    runtime.dispose?.()
+    await waitForDisk()
+    events.length = 0
+    const visits = mailbox.hosts.length
+    await fixture.knock()
+    await runtime.quitAborted?.()
+    await vi.advanceTimersByTimeAsync(2 * 86_400_000)
+    expect((await runtime.service.getState()).ok).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(events).toEqual([])
+    expect(mailbox.hosts).toHaveLength(visits)
+    expect(model.calls).toHaveLength(1)
   })
 })
 

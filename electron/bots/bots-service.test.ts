@@ -1,10 +1,23 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createBotsRuntime } from '../bootstrap/ui-domains/bots'
+import type { UiDomainEnvironment } from '../bootstrap/ui-domains/types'
 import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
-import type { CompanionDetail, CompanionTidyPlan } from './contract'
+import type { CompanionDetail, CompanionDomainEvent, CompanionTidyPlan, UiAccountLease } from './contract'
+
+const system = vi.hoisted(() => ({ folder: '' }))
+vi.mock('electron', () => ({
+  app: { getPath: () => system.folder }, dialog: {}, shell: {},
+  safeStorage: {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
+    encryptString: (text: string) => Buffer.from(Buffer.from(text).toString('hex')),
+    decryptString: (data: Buffer) => Buffer.from(data.toString(), 'hex').toString(),
+  },
+}))
 
 const day = 86_400_000
 let kit: ReturnType<typeof createBotsKit>
@@ -226,21 +239,146 @@ describe('schedule', () => {
   })
 })
 
-describe('stopping', () => {
-  /** 请求已经交出去，等客户那边动作。 */
-  async function waiting(): Promise<{ companionId: string; release: (answer: string) => void }> {
-    kit.write('a.pdf')
-    let release!: (answer: string) => void
-    kit.answer = async (request) => {
-      await request.onHandedOver({ group: 'g', model: 'm' })
-      return new Promise((resolve) => { release = resolve })
+/** 请求已经交出去，等客户那边动作。 */
+async function waiting(): Promise<{ companionId: string; release: (answer: string) => void }> {
+  kit.write('a.pdf')
+  let release!: (answer: string) => void
+  kit.answer = async (request) => {
+    await request.onHandedOver({ group: 'g', model: 'm' })
+    return new Promise((resolve) => { release = resolve })
+  }
+  const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+  unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+  await until(read(companionId), () => release !== undefined)
+  return { companionId, release: (answer) => release(answer) }
+}
+
+/** 点了「重启并安装」，新版本没装上，星芒还开着。 */
+describe('a quit that was called off', () => {
+  const unauthenticated = { ok: false, error: { code: 'UNAUTHENTICATED' } }
+
+  it('goes on as if nothing had happened, the way the app connects it', async () => {
+    system.folder = kit.downloads
+    const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+    const completeOnce = vi.fn(async () => { throw new Error('用例里不许问模型') })
+    const runtime = createBotsRuntime({
+      platform: 'linux', userDataDirectory: kit.userData, accountSessionReady: Promise.resolve(), mainWindow: () => null,
+      runtimeLog: { log: vi.fn(), exception: vi.fn() }, hostOptions: {},
+      readAccountLease: () => lease, captureAccount: () => ({ lease, isCurrent: () => true }),
+      currentBusiness: () => ({
+        aiOutputPlacement: { root: kit.userData },
+        chatCredentials: { listGroups: async () => [{ name: 'default' }], prepareGroup: async () => ({ models: ['deepseek-v3'] }) },
+        chatService: { completeOnce },
+      }),
+    } as unknown as UiDomainEnvironment)
+    try {
+      const { companionId } = unwrap(await runtime.service.addPreset({ kind: 'tidy' }))
+      const events: CompanionDomainEvent[] = []
+      runtime.service.subscribe((event) => { events.push(event) })
+      const told = vi.fn()
+      runtime.messages!.subscribe(told)
+
+      await runtime.prepareToQuit?.()
+      runtime.resumed?.()
+      runtime.transitionSettled?.()
+      expect(await runtime.service.getOverview()).toMatchObject(unauthenticated)
+      expect(completeOnce).not.toHaveBeenCalled()
+
+      await runtime.quitAborted?.()
+      expect(await runtime.service.getOverview()).toMatchObject({ ok: true, data: { companions: [{ companionId }] } })
+      // 页面和消息中心只听这一声，不用重新打开。
+      expect(events).toMatchObject([{ type: 'overview-changed', sessionRevision: 1, overview: { companions: [{ companionId }] } }])
+      expect(told).toHaveBeenCalledOnce()
+      expect(completeOnce).not.toHaveBeenCalled()
+    } finally {
+      runtime.dispose?.()
     }
+    expect(await runtime.service.getOverview()).toMatchObject(unauthenticated)
+  })
+
+  it('does not ask the model again for the run it stopped', async () => {
+    const { companionId, release } = await waiting()
+    await Promise.all([service.suspend(), service.suspend()])
+    expect(kit.requests[0]?.signal.aborted).toBe(true)
+    release(planFor(['合同', [1]]))
+    await settle()
+    expect(kit.clock.timerCount()).toBe(0)
+    await service.reopen()
+    await kit.clock.advance(day / 24)
+    expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject({ state: 'stopped', stopReason: 'result-unknown', result: null })
+    expect(kit.requests).toHaveLength(1)
+    kit.answer = (request) => handOver(request, planFor(['合同', [1]]))
+    unwrap(await service.continueRun({ companionId, clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('runs nothing that comes due in between, whatever calls on it, and makes it up once', async () => {
+    kit.write('a.pdf')
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
-    await until(read(companionId), () => release !== undefined)
-    return { companionId, release: (answer) => release(answer) }
-  }
+    await until(read(companionId), ({ state }) => state === 'idle')
+    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    expect(kit.requests).toHaveLength(1)
 
+    await service.suspend()
+    kit.clock.jump('2026-12-24T12:01:00')
+    service.wake()
+    await service.start()
+    kit.signIn('7')
+    await kit.clock.advance(day / 24)
+    expect(kit.clock.timerCount()).toBe(0)
+    expect(kit.requests).toHaveLength(1)
+
+    await service.reopen()
+    await kit.clock.advance(120_000)
+    await until(read(companionId), ({ state }) => state === 'idle')
+    expect(kit.requests).toHaveLength(2)
+    await kit.clock.advance(day / 2)
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('opens nothing when nobody is signed in by then, and the next customer sees only their own', async () => {
+    unwrap(await service.addPreset({ kind: 'tidy' }))
+    const events: CompanionDomainEvent[] = []
+    service.subscribe((event) => { events.push(event) })
+    await service.suspend()
+    kit.signOut()
+    await service.reopen()
+    expect(events).toEqual([])
+    expect(await service.getOverview()).toMatchObject(unauthenticated)
+    expect(kit.clock.timerCount()).toBe(0)
+
+    await service.suspend()
+    kit.signIn('8')
+    expect(await service.getOverview()).toMatchObject(unauthenticated)
+    await service.reopen()
+    expect(events).toMatchObject([{ type: 'overview-changed', overview: { companions: [] } }])
+    kit.signIn('7')
+    expect(unwrap(await service.getOverview()).companions).toHaveLength(1)
+  })
+
+  it('stops for good when the customer really quits afterwards', async () => {
+    const { companionId } = await planned()
+    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    await service.suspend()
+    await service.reopen()
+    expect(kit.clock.timerCount()).toBe(1)
+    expect(kit.watcherCount()).toBe(1)
+
+    await service.suspend()
+    await service.dispose()
+    await service.reopen()
+    await service.start()
+    await kit.clock.advance(3 * day)
+    expect(await service.getOverview()).toMatchObject(unauthenticated)
+    expect(kit.clock.timerCount()).toBe(0)
+    expect(kit.watcherCount()).toBe(0)
+    expect(kit.requests).toHaveLength(1)
+  })
+})
+
+describe('stopping', () => {
   it('pauses at once and drops the late answer', async () => {
     const { companionId, release } = await waiting()
     expect(unwrap(await service.pause({ companionId })).state).toBe('paused')

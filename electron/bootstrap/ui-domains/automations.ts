@@ -19,6 +19,8 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
   const files = { userDataPath: environment.userDataDirectory, storage: safeStorage }
   const folders = createFolderBook(files)
   let disposed = false
+  /** 准备退出以后，到退出、或者没退成为止：谁来叫都不重新打开。 */
+  let suspended = false
 
   async function chooseFolder(): Promise<string | null> {
     const window = environment.mainWindow()
@@ -52,7 +54,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
 
   /** 打开软件、换好账号、没换成都叫它：按现在登录的是谁来。同一个人续期只换登录代次，在跑的不停。 */
   function followAccount(): void {
-    if (disposed) return
+    if (disposed || suspended) return
     const account = environment.captureAccount()
     // 正在换的时候也是 null，那时 quiesce 已经停好了。
     void service.switchAccount(account?.lease ?? null)
@@ -65,7 +67,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
     quiesce: () => service.switchAccount(null),
     accountChanged({ lease, userChanged }) {
       // 续期不停正在跑的，马上换成新的代次，不然接下来几步会被当成旧账号拒绝。
-      if (!disposed && !userChanged && lease) void service.switchAccount(lease)
+      if (!disposed && !suspended && !userChanged && lease) void service.switchAccount(lease)
     },
     transitionSettled: followAccount,
     online: () => service.wake(),
@@ -75,7 +77,14 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
       subscribe: (listener) => service.subscribe(({ overview }) => listener(buildAutomationMessages(overview))),
     },
     activeWork: () => [{ label: '自动任务', count: service.countRunning(), mayCost: true }],
-    prepareToQuit: () => service.dispose(),
+    prepareToQuit() {
+      suspended = true
+      return service.suspend()
+    },
+    quitAborted() {
+      suspended = false
+      followAccount()
+    },
     dispose() {
       disposed = true
       void service.dispose()
