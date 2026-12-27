@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AnnouncementDetail } from '../../../core/announcements-contract'
 import type { MessageCenterEvent, MessageCenterSnapshot, MessageTarget } from '../../../core/messages-contract'
 import { createLatestRequest } from '../latest-request'
-import { diagnosisRequest, groupRequest } from '../page-request'
+import { diagnosisRequest, groupRequest, settingsRequest } from '../page-request'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 import { toMessageEntry } from './message-view'
 import { openMessageTarget, readAnnouncement, watchMessages, watchRequestedMessage } from './use-messages'
@@ -112,8 +112,9 @@ describe('opening what a notice leads to', () => {
     openMessageTarget({ kind: 'teamwork', conversationId: 'c2' }, routes)
     openMessageTarget({ kind: 'conversation', conversationId: 'c1' }, routes)
     openMessageTarget({ kind: 'diagnosis' }, routes)
-    expect(navigate.mock.calls).toEqual([['bots'], ['group-chat'], ['help']])
-    expect([groupRequest.take(), diagnosisRequest.take()]).toEqual(['g1', true])
+    openMessageTarget({ kind: 'settings', section: 'privacy' }, routes)
+    expect(navigate.mock.calls).toEqual([['bots'], ['group-chat'], ['help'], ['settings']])
+    expect([groupRequest.take(), diagnosisRequest.take(), settingsRequest.take()]).toEqual(['g1', true, 'privacy'])
     expect(openConversation.mock.calls).toEqual([[`${teamworkEntryPrefix}c2`], ['c1']])
     openMessageTarget({ kind: 'conversation', conversationId: 'c1' }, { navigate })
     expect(navigate).toHaveBeenLastCalledWith('history')

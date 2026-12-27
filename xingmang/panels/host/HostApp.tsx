@@ -39,6 +39,7 @@ import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, o
 import { countWaiting } from './messages/count-waiting'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
+import { settingsRequest } from './page-request'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
@@ -320,10 +321,15 @@ export function HostApp(props: HostAppProps) {
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
 
+  function findRequestedSettings() {
+    const available = availableSettingsPages(settingsPages, hostState.authenticated)
+    return findSettingsPage(available, settingsRequest.take() ?? '') ?? firstSettingsPage(available) ?? firstSettingsPage(settingsPages)
+  }
+
   function openPage(id: SidebarAppId, from: 'sidebar' | 'page'): void {
     // 直接打开分工是要开一组新的，不能带着刚才看的那一条。
     if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id), id === 'teamwork' ? null : undefined)
-    const settingsPage = id === 'settings' ? firstSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated)) ?? firstSettingsPage(settingsPages) : findSettingsPage(settingsPages, id)
+    const settingsPage = id === 'settings' ? findRequestedSettings() : findSettingsPage(settingsPages, id)
     if (settingsPage) return openSection(settingsPage.section)
     // 软件里的充值页还没接上时，先去官网充，不能让客户付不了钱。
     if (id === 'recharge') openLink('account-website')

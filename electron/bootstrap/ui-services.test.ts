@@ -787,6 +787,7 @@ describe('ui-services bootstrap host', () => {
       onAccountChanged: () => { calls.push('account-changed') },
       onTransitionSettled: () => { calls.push('settled') },
       onOnline: () => { calls.push('online') },
+      onToolNotice: () => { calls.push('tool-notice') },
       onResumed: () => { calls.push('resumed') },
       onRendererReleased: () => { calls.push('released') },
       activeWork: () => [{ label: '自动任务', count: 2, mayCost: true }],
@@ -825,13 +826,14 @@ describe('ui-services bootstrap host', () => {
     host.onAccountChanged()
     host.onTransitionSettledBeforePaymentResume()
     host.onOnline()
+    host.onToolNotice()
     host.onResumed()
     host.onRendererReleased()
     await host.prepareToQuit()
     host.resumeAfterAbortedQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'quiesce-chat', 'quit-aborted', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'tool-notice', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'quiesce-chat', 'quit-aborted', 'dispose'])
   })
 
   it('gives the home page a fresh list of tools when the network is back, not only a fresh balance', async () => {
@@ -902,7 +904,7 @@ describe('ui-services bootstrap host', () => {
     const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, {
       domains: {} as NonNullable<UiServicesHostOptions['domains']>,
       createDomains: vi.fn(() => ({
-        beginQuiesce() {}, quiesced: () => slow, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onResumed() {}, onRendererReleased() {},
+        beginQuiesce() {}, quiesced: () => slow, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onToolNotice() {}, onResumed() {}, onRendererReleased() {},
         activeWork: () => [], prepareToQuit: async () => undefined, resumeAfterAbortedQuit() {}, dispose() {},
       })),
       accountSessionReady: new Promise<void>(() => undefined),

@@ -46,6 +46,8 @@ describe('desktop notices from the message centre', () => {
     }
     // The customer named the Bot; what it wrote stays out.
     expect(buildArrivalNotice('bots', message({ title: '早报' }))).toMatchObject({ title: '早报', body: '已完成，请返回星芒查看结果。' })
+    // Which tools to open again is our own wording.
+    expect(buildArrivalNotice('settings', message({ category: 'waiting', title: '已切换到另一条', detail: '请退出 Codex' }))).toMatchObject({ title: '已切换到另一条', body: '请退出 Codex' })
   })
 
   it('goes by the switch for interrupted work only when the work did not finish', () => {

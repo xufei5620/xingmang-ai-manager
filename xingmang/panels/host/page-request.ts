@@ -1,3 +1,5 @@
+import type { SettingsSectionId } from '../app/settings'
+
 export interface PageRequest<T> {
   ask(value: T): void
   /** 取一次就没了，下次自己打开那一页照旧停在上次看的地方。 */
@@ -28,5 +30,7 @@ export function createPageRequest<T>(): PageRequest<T> {
 
 /** 群聊那一页：看哪一个群聊。 */
 export const groupRequest = createPageRequest<string>()
+/** 设置：打开哪一页。 */
+export const settingsRequest = createPageRequest<SettingsSectionId>()
 /** 帮助那一页：直接打开「检测修复」。 */
 export const diagnosisRequest = createPageRequest<true>()

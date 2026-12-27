@@ -21,9 +21,8 @@ const QUIESCE_TIMEOUT_MS = 10_000
 /** 跟退出前其余收尾用的是同一段时间。 */
 const QUIT_TIMEOUT_MS = 2_000
 
-/** 对话不是领域，由消息中心自己接。 */
 /** 漏写一个就编译不过：少了它，那一块的消息谁也收不到，也不报错。对话不是领域，消息中心自己接。 */
-const messageSources: Readonly<Record<Exclude<MessageSource, 'chat'>, true>> = { automations: true, bots: true, teamwork: true, groupChat: true, mail: true, announcements: true, diagnostics: true }
+const messageSources: Readonly<Record<Exclude<MessageSource, 'chat'>, true>> = { automations: true, bots: true, teamwork: true, groupChat: true, mail: true, announcements: true, diagnostics: true, settings: true }
 const messageSourceIds = Object.keys(messageSources) as (keyof typeof messageSources)[]
 
 type AnyRuntime = UiDomainRuntime<object>
@@ -44,6 +43,7 @@ export interface UiDomainsHost {
   onAccountChanged(): void
   onTransitionSettled(): void
   onOnline(): void
+  onToolNotice(): void
   onResumed(): void
   onRendererReleased(): void
   activeWork(): readonly UiDomainActiveWork[]
@@ -286,6 +286,9 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     },
     onOnline() {
       if (!disposed) forEachRuntime('online', (runtime) => runtime.online?.())
+    },
+    onToolNotice() {
+      if (!disposed) forEachRuntime('tool-notice', (runtime) => runtime.toolNoticed?.())
     },
     onResumed() {
       if (!disposed) forEachRuntime('resumed', (runtime) => runtime.resumed?.())

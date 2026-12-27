@@ -22,7 +22,7 @@ const stopTexts: Readonly<Partial<Record<ChatTurnStopReason, string>>> = {
 }
 
 /** 消息中心新来的一条要不要弹。自动任务、邮件、公告各自弹过了；对话的做完、没做完不进消息中心，在下面另外听。 */
-export function buildArrivalNotice(source: MessageSource, { key, category, title, interrupted, quiet, target }: SourceMessage): DesktopNotice | null {
+export function buildArrivalNotice(source: MessageSource, { key, category, title, detail, interrupted, quiet, target }: SourceMessage): DesktopNotice | null {
   if (quiet || category === 'announcement') return null
   const kind = interrupted ? 'cliTrouble' as const : 'task' as const
   const body = category === 'waiting' ? '待处理，请返回星芒查看。' : interrupted ? '未完成，请返回星芒查看原因。' : '已完成，请返回星芒查看结果。'
@@ -32,6 +32,8 @@ export function buildArrivalNotice(source: MessageSource, { key, category, title
     case 'bots': return { ...notice, title }
     case 'teamwork': return { ...notice, title: '多 AI 分工' }
     case 'groupChat': return { ...notice, title: 'AI 群聊' }
+    // 要重开哪几样工具，都是写死的字。
+    case 'settings': return { ...notice, title, body: detail }
     default: return null
   }
 }

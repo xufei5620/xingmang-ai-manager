@@ -1,7 +1,7 @@
 import type { UiResult, UiUnsubscribe } from './common'
 
 /** 消息从哪一块来。只有真接上的才会出现。 */
-export type MessageSource = 'automations' | 'bots' | 'teamwork' | 'groupChat' | 'chat' | 'mail' | 'announcements' | 'diagnostics'
+export type MessageSource = 'automations' | 'bots' | 'teamwork' | 'groupChat' | 'chat' | 'mail' | 'announcements' | 'diagnostics' | 'settings'
 
 /** waiting 是等客户回答、确认的；处理完就从列表里消失。 */
 export type MessageCenterCategory = 'waiting' | 'task' | 'announcement'
@@ -11,10 +11,12 @@ export type MessageTarget =
   | { readonly kind: 'conversation'; readonly conversationId: string }
   | { readonly kind: 'teamwork'; readonly conversationId: string }
   | { readonly kind: 'group-chat'; readonly groupId: string }
-  | { readonly kind: 'page'; readonly page: 'automations' | 'bots' | 'mail' }
+  | { readonly kind: 'page'; readonly page: 'automations' | 'bots' | 'mail' | 'agents' }
   | { readonly kind: 'announcement'; readonly announcementId: string }
   /** 帮助里的「检测修复」。 */
   | { readonly kind: 'diagnosis' }
+  /** 设置里的哪一页。 */
+  | { readonly kind: 'settings'; readonly section: 'privacy' | 'network' }
 
 export interface MessageCenterItem {
   readonly id: string

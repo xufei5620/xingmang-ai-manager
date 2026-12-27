@@ -98,7 +98,7 @@ export { createMailRuntime as mail } from './mail'
 - **没接通之前不要登记这一行。** 没登记就不建服务，界面上也没有入口，不会让客户点了才看到“暂时用不了”。这台电脑用不了的，返回 `null`，效果一样。
 - 要用的东西都从 `environment` 拿，有哪些看 `types.ts`。设置、更新、备份、诊断、剪贴板这些经典界面已经在用的，在 `environment.hostOptions` 里；它只在主进程里用，不要整个交给界面。不够用先找主线程，不要自己去改 `main.ts`。
 - 建的时候不要联网、不要读大文件，等 `accountSessionReady` 或者第一次用到再做。
-- 除了 `service` 都是可选的：`quiesce`、`accountChanged`、`transitionSettled`、`online`、`resumed`、`rendererReleased`、`activeWork`、`prepareToQuit`、`quitAborted`、`dispose`，各自什么时候叫写在 `types.ts` 里。
+- 除了 `service` 都是可选的：`quiesce`、`accountChanged`、`transitionSettled`、`online`、`toolNoticed`、`resumed`、`rendererReleased`、`activeWork`、`prepareToQuit`、`quitAborted`、`dispose`，各自什么时候叫写在 `types.ts` 里。
 - 退出分两步：`prepareToQuit` 只停下，`dispose` 才关死。点「重启并安装」没装成时软件还开着，会叫 `quitAborted`。所以 `prepareToQuit` 里不要清订阅、不要设关了就回不来的标记；`quitAborted` 之前不发请求，也不跟着账号变化重新打开；叫到了再按现在登录的是谁接着干活，被停下的不自动再发。
 - `activeWork` 只报真在做的，`mayCost` 必须写：停下来钱可能已经扣了的写 `true`，下载、整理文件这类写 `false`。客户退出、重启更新时会看到“自动任务还有 2 项未完成”，电脑闲着时也不会自己重启。
 - 要在后台替客户跟 AI 对话的（分工、群聊、自动任务、遥控），从 `environment.hostedChats()` 拿自己那一个 `port`，不要用 `nativeChat`。它跟首页的对话一起停、一起换账号，领域里不用叫；在跑几个要用 `activeWork` 报，首页只数客户自己发的。

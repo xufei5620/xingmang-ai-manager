@@ -171,6 +171,8 @@ export interface UiDomainRuntime<TService> {
   online?(): void
   /** 电脑从睡眠里醒来，这时不一定已经联网。到点该做、睡过去了的在这里补。 */
   resumed?(): void
+  /** 换了线路要客户重开工具、Codex 的对话太大这类话，可能有新的了（设置快照里的 toolRouteRestartHint、codexPayloadNotice）。 */
+  toolNoticed?(): void
   /** 缩到托盘久了，界面进程关掉了。主进程的活照常做。 */
   rendererReleased?(): void
   activeWork?(): readonly UiDomainActiveWork[]

@@ -8,7 +8,7 @@ import type { ToastMessage } from '../../ui/Toast'
 import { buildAnnouncementView, type AnnouncementView } from '../announcements/announcement-view'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
 import { useLatestRequest, type LatestRequest } from '../latest-request'
-import { diagnosisRequest, groupRequest } from '../page-request'
+import { diagnosisRequest, groupRequest, settingsRequest } from '../page-request'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 
 declare module '../bridge' {
@@ -119,6 +119,10 @@ export function openMessageTarget(target: Exclude<MessageTarget, { kind: 'announ
   if (target.kind === 'diagnosis') {
     diagnosisRequest.ask(true)
     return navigate('help')
+  }
+  if (target.kind === 'settings') {
+    settingsRequest.ask(target.section)
+    return navigate('settings')
   }
   if (!openConversation) return navigate('history')
   openConversation(target.kind === 'teamwork' ? `${teamworkEntryPrefix}${target.conversationId}` : target.conversationId)
