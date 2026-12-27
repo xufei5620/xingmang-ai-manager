@@ -211,6 +211,8 @@ export default function register({ check, open }) {
 
     await allBoards(page).click()
     assert.deepEqual(await cards(page).locator('small').allTextContents(), ['还没存上', '还没存上'])
+    assert.deepEqual(await cards(page).locator('b').allTextContents(), ['新画布', '新画布 2'])
+    await page.locator('.xm-column').getByRole('button', { name: '新画布 2' }).waitFor()
     await cards(page).first().click()
     await words(page).getByText('第一块').waitFor()
 
