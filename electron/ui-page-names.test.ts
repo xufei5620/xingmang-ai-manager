@@ -200,10 +200,10 @@ async function troubleSentences(ui: PackageUi) {
 
 /** 一个界面的所有叫法，要填空的各填一次。 */
 function everyWording(names: UiPageNames): string[] {
-  const { keys: { replaceExpired, ...keys }, checkItems: { fixedLine, ...checkItems }, resetConfig, connectionStep, ...plain } = names
+  const { keys: { replaceExpired, ...keys }, checkItems: { fixedLine, ...checkItems }, resetConfig, connectionStep, codexDesktopLaunchHelp, ...plain } = names
   return [
     ...Object.values(plain), ...Object.values(keys), ...Object.values(replaceExpired), ...Object.values(checkItems), fixedLine('线路1'), fixedLine('线路2'),
-    resetConfig('Codex', true), resetConfig('Grok CLI', false),
+    resetConfig('Codex', true), resetConfig('Grok CLI', false), codexDesktopLaunchHelp('Codex'),
     ...(['retry', 'login', 'plan', 'limit', 'topup'] as const).map((remedy) => connectionStep(remedy, '')),
   ]
 }

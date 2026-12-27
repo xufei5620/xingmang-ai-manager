@@ -270,10 +270,7 @@ export function describeCodexDesktopLaunchFailure(
     ? 'Codex 启动后随即退出，未出现窗口'
     : 'Codex 未能启动'
   return `${codexDesktopNotStartedPrefix}：等待 ${outcome.waitedSeconds} 秒，${what}。`
-    + '请关闭所有 Codex 窗口后点击「重试」。'
-    + `如需确认是否为 Codex 自身问题，可在开始菜单中搜索「${resolveCodexDesktopStartMenuName(startMenuName)}」并直接打开：`
-    + '如同样无法打开，则为 Codex 当前版本的问题，可等待微软商店更新，或先使用 Codex CLI；'
-    + '如开始菜单中可以打开而星芒中无法打开，请联系客服。'
+    + uiPageNames().codexDesktopLaunchHelp(resolveCodexDesktopStartMenuName(startMenuName))
 }
 
 export interface CodexDesktopActivationFailureSummary {
