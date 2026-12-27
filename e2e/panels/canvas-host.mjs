@@ -55,7 +55,7 @@ function installFakeBridge() {
       }),
       subscribe: listen('account'),
     },
-    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), listConversations: async () => ok({ items: [], nextCursor: null }), subscribe: quiet },
+    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), listDrafts: async () => fail('UNSUPPORTED', '没有'), listConversations: async () => ok({ items: [], nextCursor: null }), subscribe: quiet },
     window: {
       getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }),
       reportReady: async () => ok({ recorded: true }),

@@ -97,6 +97,7 @@ function installFakeBridge() {
     },
     chat: {
       listProviders: async () => fail('UNSUPPORTED', '没有'),
+      listDrafts: async () => fail('UNSUPPORTED', '没有'),
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },

@@ -4,6 +4,7 @@ import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
+import { describeMissing } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
@@ -43,6 +44,8 @@ export function HostConversation(props: HostConversationProps) {
   const providerId = detail?.providerId ?? state.list.items.find(({ conversationId }) => conversationId === id)?.providerId ?? state.providerId
   const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
 
+  const missing = describeMissing(view?.missing ?? [])
+
   const { onUseProvider } = props
   const { block: skillBlock, ...skillProps } = buildSkillProps({
     chat, state, provider, conversationId: id, onOpenAgents: props.onOpenAgents, onOpenSkills: props.onOpenSkills,
@@ -76,6 +79,7 @@ export function HostConversation(props: HostConversationProps) {
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',
+        missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(id) },
         attachments: (view?.attachments ?? []).map(toComposerAttachment),
         ...(state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(id, 'dialog'), onPasteFiles: () => void chat.addAttachments(id, 'paste') } : {}),
         onRemoveAttachment: (attachmentId) => chat.removeAttachment(id, attachmentId),

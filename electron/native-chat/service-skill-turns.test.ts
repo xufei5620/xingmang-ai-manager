@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -56,7 +57,7 @@ async function retry(chat: ChatDomainService, id: string, turnId: string): Promi
   // The window's code has its own type check, which knows about JSX. Here only its behaviour matters.
   const file = path.join(__dirname, '../../xingmang/panels/host/chat/chat-session.ts')
   const { createChatSession }: { createChatSession(options: object): Screen } = await import(/* @vite-ignore */ pathToFileURL(file).href)
-  const screen = createChatSession({ chat, createId: () => 'retried', now: () => new Date(), notify: () => undefined })
+  const screen = createChatSession({ chat, createId: randomUUID, now: () => new Date(), notify: () => undefined })
   screen.connect()
   screen.signIn('xm:314')
   screen.open(id)
