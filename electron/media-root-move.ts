@@ -294,6 +294,16 @@ async function readLostRoots(session: RecoverySession, accountDirectory: string,
   return []
 }
 
+/**
+ * Whether a file is the version before (`name.bak` or `.name.bak`) of a record that is there already. It belongs
+ * to the record beside it. Next to one from another folder it does not fit, and every later write would be refused.
+ */
+function isBackupOfPresent(file: string, present: ReadonlySet<string>): boolean {
+  if (!file.endsWith('.bak')) return false
+  const main = file.slice(0, -'.bak'.length)
+  return present.has(main) || present.has(main.replace(/(^|\/)\.([^/]+)$/, '$1$2'))
+}
+
 /** What the folder being returned to still has, and the one in use never got. */
 async function listReturning(
   session: RecoverySession, context: Pick<MoveContext, 'transaction' | 'custom'>, to: MediaRootManifest,
@@ -318,7 +328,7 @@ async function listReturning(
   const files: SourceListing['files'] = []
   let differing = 0
   for (const file of older.files) {
-    if (present.has(file.path)) continue
+    if (present.has(file.path) || isBackupOfPresent(file.path, present)) continue
     const row = known.get(file.path)
     if (row ? !row.deleted && (whole || row.bytes === file.bytes) : whole) files.push(file)
     else if (row && !row.deleted) differing++
@@ -800,7 +810,7 @@ async function carry(session: RecoverySession, from: string, target: string, to:
   const present = new Set((await listSource(target, session.assertCurrent)).files.map((file) => file.path))
   for (const file of (await listSource(from, session.assertCurrent)).files) {
     const source = path.join(from, file.path)
-    if (present.has(file.path) || fs.lstatSync(source).mtimeMs <= since) continue
+    if (present.has(file.path) || isBackupOfPresent(file.path, present) || fs.lstatSync(source).mtimeMs <= since) continue
     const destination = path.join(target, file.path)
     const part = path.join(path.dirname(destination), randomUUID() + '.part')
     await copyVerified(source, file.path, part, file.bytes, session.assertCurrent)
