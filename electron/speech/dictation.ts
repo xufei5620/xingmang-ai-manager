@@ -12,7 +12,7 @@
 import { createEnergyDetector } from './energy-detector'
 import { joinAudio, speechSampleRate, type SpeechDetector, type SpeechEngine } from './engine'
 import { createPhraseCutter } from './phrase-cutter'
-import { cleanRecognizedText, joinSpokenText, limitTranscript } from './spoken-text'
+import { cleanRecognizedText, joinSpokenText, limitTranscript, textAfter } from './spoken-text'
 
 /** 正在说的那半句，至少多出这么多声音才再识别一遍。 */
 const previewSeconds = 0.8
@@ -169,7 +169,7 @@ export function createDictation(options: DictationOptions): Dictation {
     const text = decoded || seen
     span.push({ audio, text, settled: true })
     spanSamples += audio.length
-    const later = continues && shown.startsWith(text) ? shown.slice(text.length) : ''
+    const later = continues ? textAfter(shown, text) : ''
     previews = later ? [{ text: later, samples: previewedSamples - audio.length }] : []
     previewedSamples = 0
     report()

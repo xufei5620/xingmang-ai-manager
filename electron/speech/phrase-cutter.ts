@@ -19,7 +19,7 @@ const pauseSeconds = 0.6
 const leadInSeconds = 0.35
 /** 人声不到这么多，先不单独识别，等后面真说话了一起算。 */
 const minimumSpeechSeconds = 0.25
-/** 一直没等到后面的话时：到这么多的是单说了一个字，留着；再短的是碰桌子，丢掉。 */
+/** 一直没等到后面的话时：连着响够这么久的是单说了一个字，留着；隔几秒响一下、凑起来才够的是碰桌子，丢掉。 */
 const shortestWordSeconds = 0.16
 /** 留着的只要人声前后各这么多。中间那一大段安静一起送去识别，会凭空冒出字来。 */
 const aroundWordSeconds = 0.5
@@ -109,6 +109,19 @@ export function createPhraseCutter({ sampleRate, frameSamples }: PhraseCutterOpt
     return continued || frames.filter((frame) => frame.speech).length >= minimumSpeechFrames
   }
 
+  /** 只要连着响够一个字的那几段。 */
+  function wordsIn(frames: readonly HeardFrame[]): HeardFrame[] {
+    const words: HeardFrame[] = []
+    let run: HeardFrame[] = []
+    for (const [index, frame] of frames.entries()) {
+      run.push(frame)
+      if (frames[index + 1]?.end === frame.end + frameSamples) continue
+      if (run.length >= shortestWordFrames) words.push(...run)
+      run = []
+    }
+    return words
+  }
+
   /** 从头开始一句。手里留着的那个字放在最前面，跟这一句一起算。 */
   function startPhrase(): void {
     heard = []
@@ -142,7 +155,8 @@ export function createPhraseCutter({ sampleRate, frameSamples }: PhraseCutterOpt
     const earlier = heard.filter((frame) => frame.end <= cut)
     const later = heard.filter((frame) => frame.end > cut)
     const spoken = isSpeech(earlier)
-    if (!spoken && earlier.length >= shortestWordFrames) waitingWord = keepWords(audio.subarray(0, cut), earlier)
+    const words = spoken ? [] : wordsIn(earlier)
+    if (words.length > 0) waitingWord = keepWords(audio.subarray(0, cut), words)
     continued = spoken
     if (later.some((frame) => frame.speech)) {
       startPhrase()
