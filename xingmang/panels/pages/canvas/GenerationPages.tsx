@@ -60,7 +60,7 @@ function TurnHeader({ turn, outputs, options, actions, video, blocked }: TurnHea
   return (
     <div className="canvas-turn-header">
       {turn.referenceUrl && <Picture src={turn.referenceUrl} />}
-      <b title={turn.detail}>{turn.prompt}</b>
+      <b title={turn.detail}>{turn.prompt || '描述没有留下来'}</b>
       {waiting
         ? <Button variant="quiet" onClick={() => actions.onStop(turn.id)}><Icon name="square" size={13} />停止</Button>
         : outputs.every(({ status }) => status === 'done') && <RegenerateButton replacesStop={hadStop} disabled={blocked || options.block !== undefined} onRegenerate={() => actions.onRegenerate(turn.id)} />}
@@ -201,7 +201,7 @@ function VideoTurnView({ turn, unavailable, options, actions, onEditPrompt, ...h
                 : <><button type="button" className="canvas-play large" aria-label="播放视频" onClick={() => setPlaying(true)}><Icon name="play" size={29} /></button><span className="canvas-duration">{turn.durationLabel}</span></>}
             </Picture>
           )
-          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt} video actions={[]} blocked={options.block !== undefined || unavailable !== undefined} onRetry={() => actions.onRetry(turn.id, output.id)} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
+          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt || turn.detail} video actions={[]} blocked={options.block !== undefined || unavailable !== undefined} onRetry={() => actions.onRetry(turn.id, output.id)} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
         {(turn.firstFrameUrl || turn.lastFrameUrl) && (
           <div className="canvas-frames">
             {turn.firstFrameUrl && <Picture src={turn.firstFrameUrl} alt="首帧"><span>首帧</span></Picture>}

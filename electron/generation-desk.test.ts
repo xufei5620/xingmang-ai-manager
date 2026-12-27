@@ -579,6 +579,38 @@ describe('results that could not be saved', () => {
     expect(task).toHaveBeenCalledWith('task-1', expect.any(AbortSignal))
   })
 
+  it('puts an order back into the folder without asking anyone, and gives a number only to a record that has none', async () => {
+    const f = await fixture()
+    const value = f.input()
+    let free = () => {}
+    const { request: remembered } = await f.desk.generate(7, value, async (context) => {
+      free = fillDisk()
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    free()
+    expect(f.request(value)).toMatchObject({ phase: 'unconfirmed', taskId: null })
+    f.relogin()
+    const desk = f.open()
+    // Without what the caller still knows the clip is lost: nobody can ask for it.
+    expect((await desk.list(7, f.projectId)).requests).toMatchObject([{ recovery: null, taskId: null }])
+    expect(await desk.restore(7, f.key(value), remembered)).toMatchObject({ phase: 'pending_reconcile', recovery: 'task', taskId: 'task-1' })
+    expect(f.request(value).taskId).toBe('task-1')
+    // A number that is there stays, and somebody else's order goes nowhere.
+    expect(await desk.restore(7, f.key(value), { ...remembered, taskId: 'task-2' })).toMatchObject({ taskId: 'task-1' })
+    const stranger = { ...remembered, requestId: randomUUID() }
+    await expect(desk.restore(7, { projectId: stranger.projectId, requestId: stranger.requestId }, stranger)).rejects.toThrow()
+
+    const target = path.join(f.base, '新硬盘')
+    await fs.promises.rm(f.custom, { recursive: true })
+    await f.inbox.mediaRoots.replaceLost(7, target)
+    expect(await desk.restore(7, f.key(value), remembered)).toMatchObject({ phase: 'pending_reconcile', recovery: 'task', taskId: 'task-1' })
+    expect(await desk.list(7, f.projectId)).toMatchObject({ requests: [{ recovery: 'task' }], damaged: 0 })
+    expect(await desk.recover(7, f.key(value), { task: async () => [mp4] })).toMatchObject({ phase: 'saved' })
+    // Finished is finished, whatever the caller remembers.
+    expect(await desk.restore(7, f.key(value), remembered)).toMatchObject({ phase: 'saved' })
+  })
+
   it('keeps only the number of an order whose answer came while someone else was signed in, and only for its owner', async () => {
     const f = await fixture()
     const second = await fixture({ base: f.base, userId: 8 })
