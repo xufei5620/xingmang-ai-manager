@@ -126,8 +126,10 @@ function parseNoticeRef(value: unknown): GroupChatNoticeRef {
 }
 
 export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInput {
-  const { attached } = record(value)
-  return Number.isSafeInteger(attached) && Number(attached) >= 0 && Number(attached) <= maximumAttachments ? { attached: Number(attached) } : fail()
+  const { attached, source } = record(value)
+  if (source !== undefined && source !== 'paste') return fail()
+  if (!Number.isSafeInteger(attached) || Number(attached) < 0 || Number(attached) > maximumAttachments) return fail()
+  return { attached: Number(attached), ...(source ? { source } : {}) }
 }
 
 export function parseShowInFolderInput(value: unknown): GroupChatShowInFolderInput {

@@ -44,6 +44,7 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
       onDraftChange={changeDraft}
       onBrowseFolder={() => changeDraft({ folder: { kind: 'project', folderId: 'workshop-photos' } })}
       onUpload={context.notYet}
+      onPasteFiles={context.notYet}
       onStart={() => setState(groupChatFixtures.running)}
       onCancelStart={() => setState({ ...groupChatFixtures.drafting, draft })}
       followUpDraftOf={followUpDraftOf}

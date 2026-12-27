@@ -9,7 +9,7 @@ import type { GroupChatActions, GroupChatFollowUpDraft } from './types'
 function doNothing() {}
 
 const actions: GroupChatActions = {
-  onNew: doNothing, onOpenGroup: doNothing, onDraftChange: doNothing, onBrowseFolder: doNothing, onUpload: doNothing, onStart: doNothing,
+  onNew: doNothing, onOpenGroup: doNothing, onDraftChange: doNothing, onBrowseFolder: doNothing, onUpload: doNothing, onPasteFiles: doNothing, onStart: doNothing,
   onCancelStart: doNothing, onFollowUpDraftChange: doNothing, onFollowUp: doNothing, onResume: doNothing, onStop: doNothing, onRespond: doNothing, onSelectVersion: doNothing,
   onPreviewAdoption: doNothing, onBrowseDestination: doNothing, onAdopt: doNothing, onUndo: doNothing, onKeepAsIs: doNothing, onRequestDelete: doNothing, onDelete: doNothing,
   onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,

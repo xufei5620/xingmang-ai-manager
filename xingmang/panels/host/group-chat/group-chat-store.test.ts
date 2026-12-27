@@ -279,4 +279,16 @@ describe('the group chat page on real data', () => {
     await live.start()
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ attachments: [image] }))
   })
+
+  it('takes pasted pictures from the clipboard, and says so when there is none', async () => {
+    const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
+    const chooseImages = vi.fn(async () => ok([image]))
+    const live = await open(createDomain({ chooseImages }).domain)
+    await live.addImages(group.groupId, 'paste')
+    expect(chooseImages).toHaveBeenCalledWith({ attached: 0, source: 'paste' })
+    expect(live.getState().followUps[group.groupId]?.attachments).toHaveLength(1)
+    chooseImages.mockResolvedValueOnce(ok([]))
+    await live.addImages(group.groupId, 'paste')
+    expect(toasts).toEqual([{ text: '仅支持粘贴 PNG、JPG 和 WebP 图片' }])
+  })
 })

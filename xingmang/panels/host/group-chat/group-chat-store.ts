@@ -68,7 +68,7 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   openGroup(groupId: string): void
   changeDraft(change: Partial<GroupChatDraft>): void
   browseFolder(): Promise<void>
-  addImages(groupId: string | null): Promise<void>
+  addImages(groupId: string | null, source?: 'paste'): Promise<void>
   start(): Promise<void>
   cancelStart(groupId: string): Promise<void>
   changeFollowUp(groupId: string, change: Partial<GroupChatFollowUpDraft>): void
@@ -329,10 +329,14 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (folderId) changeDraft({ folder: { kind: 'project', folderId } })
     }),
 
-    addImages: (groupId) => once('choose-images', async () => {
+    addImages: (groupId, source) => once('choose-images', async () => {
       const attachments = () => (groupId === null ? store.getState().draft?.attachments : store.getState().followUps[groupId]?.attachments) ?? []
-      const result = await ask(() => domain.chooseImages({ attached: attachments().length }), '图片添加失败，请重试')
-      if (!result || result.data.length === 0) return
+      const result = await ask(() => domain.chooseImages({ attached: attachments().length, ...(source ? { source } : {}) }), '图片添加失败，请重试')
+      if (!result) return
+      if (result.data.length === 0) {
+        if (source === 'paste') notify({ text: '仅支持粘贴 PNG、JPG 和 WebP 图片' })
+        return
+      }
       for (const image of result.data) keeper.images.set(image.attachmentId, image)
       const added = result.data.map(({ attachmentId, name }): ComposerAttachment => ({ id: attachmentId, name, icon: 'image', image: true }))
       const next = { attachments: [...attachments(), ...added] }

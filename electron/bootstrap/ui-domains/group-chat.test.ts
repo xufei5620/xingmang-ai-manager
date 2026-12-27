@@ -11,12 +11,15 @@ import { groupChatDomain } from '../../ui-bridge/domains/group-chat'
 import { createGroupChatRuntime } from './group-chat'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
-vi.mock('electron', () => ({ dialog: {}, shell: {} }))
+const { showOpenDialog } = vi.hoisted(() => ({ showOpenDialog: vi.fn(async () => ({ canceled: false, filePaths: ['a.png'] })) }))
+vi.mock('electron', () => ({ dialog: { showOpenDialog }, shell: {} }))
 
 let root: string
 let lease: UiAccountLease | null
 let switching: boolean
 let chats: FakeHostedChatPort
+// 只用来认是不是交给了系统的选择窗口。
+const mainWindow = {} as Electron.BrowserWindow
 let runtime: UiDomainRuntime<GroupChatDomainService>
 let events: GroupChatEvent[]
 let picked: string | null
@@ -33,11 +36,12 @@ function createEnvironment(hostedChats: HostedChats | null): UiDomainEnvironment
     readAccountLease: () => lease,
     captureAccount: () => lease && !switching ? { lease, isCurrent: () => true } : null,
     hostedChats: () => hostedChats,
-    mainWindow: () => null,
+    mainWindow: () => mainWindow,
     hostOptions: {
       documentsDirectory: () => path.join(root, 'documents'),
       chatAttachments: {
-        pick: async () => [{ assetId: 'asset-1', localUrl: '', mimeType: 'image/png', fileName: 'asset-1.png' }],
+        pick: async (_userId: number, _remaining: number, pickFiles: () => Promise<string[]>) => (await pickFiles()).map(() => ({ assetId: 'asset-1', localUrl: '', mimeType: 'image/png', fileName: 'asset-1.png' })),
+        paste: async () => [{ assetId: 'asset-2', localUrl: '', mimeType: 'image/png', fileName: 'asset-2.png' }],
         readDataUri: async () => 'data:image/png;base64,AQID',
       },
     } as never,
@@ -159,6 +163,15 @@ describe('the group chat domain', () => {
     expect(events).toEqual([])
   })
 
+  it('opens the picture picker on the main window, and takes a pasted picture without opening it', async () => {
+    showOpenDialog.mockClear()
+    expect(data(await runtime.service.chooseImages({ attached: 0 }))).toMatchObject([{ attachmentId: 'asset-1' }])
+    expect(showOpenDialog).toHaveBeenCalledWith(mainWindow, expect.objectContaining({ properties: ['openFile', 'multiSelections'] }))
+    showOpenDialog.mockClear()
+    expect(data(await runtime.service.chooseImages({ attached: 1, source: 'paste' }))).toMatchObject([{ attachmentId: 'asset-2', name: '图片 2' }])
+    expect(showOpenDialog).not.toHaveBeenCalled()
+  })
+
   it('refuses a whole desktop, home or disk as a project folder', async () => {
     for (const folder of [root, path.join(root, 'Desktop'), path.parse(root).root]) {
       // Windows 上对磁盘根目录建文件夹会报没有权限。
@@ -179,7 +192,7 @@ describe('what the interface may send', () => {
   const groupId = '0123456789ab'
   const version = { groupId, providerId: 'codex', version: 1 }
   const inputs: Record<string, Record<string, unknown>> = {
-    chooseImages: { attached: 0 },
+    chooseImages: { attached: 0, source: 'paste' },
     showInFolder: { groupId },
     inspectFolder: { folderId: 'folder-1' },
     start: { clientRequestId: 'request-1', text: '做网页', providerIds: ['codex'], folder: { kind: 'new' } },

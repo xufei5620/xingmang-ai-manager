@@ -63,12 +63,35 @@ export function resolveInside(root: string, relativePath: string): string {
   return path.join(root, ...relativePath.split('/'))
 }
 
-/** 「保留两份」时这一版用的名字：价目表（Codex）.xlsx。第二次起再带序号。 */
-export function buildCopyPath(relativePath: string, displayName: string, index: number): string {
+const longestNameSize = 255
+/** 点后面这么长的不是后缀名，是名字的一部分。 */
+const longestExtensionSize = 32
+const longestLabelSize = 60
+
+/** Windows 按 UTF-16 数，Linux 按字节数。Mac 的说法不一，照更严的字节数。 */
+function measureName(name: string, platform: NodeJS.Platform): number {
+  return platform === 'win32' ? name.length : Buffer.byteLength(name)
+}
+
+/** 截到放得下为止，只在整个字的边上断开，表情和带声调的字不会剩半个。 */
+function shortenName(name: string, size: number, platform: NodeJS.Platform): string {
+  if (measureName(name, platform) <= size) return name
+  let kept = ''
+  for (const { segment } of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(name)) {
+    if (measureName(kept + segment, platform) > size) break
+    kept += segment
+  }
+  return kept
+}
+
+/** 「保留两份」时这一版用的名字：价目表（Codex）.xlsx。第二次起再带序号。原来的名字太长就截短，不然系统不让建。 */
+export function buildCopyPath(relativePath: string, displayName: string, index: number, platform: NodeJS.Platform = process.platform): string {
   const directory = path.posix.dirname(relativePath)
-  const { name, ext } = path.posix.parse(relativePath)
-  const label = displayName.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim() || 'AI'
-  const copy = `${name}（${index === 1 ? label : `${label} ${index}`}）${ext}`
+  const parsed = path.posix.parse(relativePath)
+  const { name, ext } = measureName(parsed.ext, platform) > longestExtensionSize ? { name: parsed.base, ext: '' } : parsed
+  const label = shortenName(displayName.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim(), longestLabelSize, platform) || 'AI'
+  const suffix = `（${index === 1 ? label : `${label} ${index}`}）${ext}`
+  const copy = `${shortenName(name, longestNameSize - measureName(suffix, platform), platform)}${suffix}`
   return directory === '.' ? copy : `${directory}/${copy}`
 }
 
