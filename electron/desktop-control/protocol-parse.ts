@@ -1,10 +1,12 @@
 import { isRecord } from '../input-guards'
+import { joinDialogText } from './dialog-words'
 import {
   agentControlRoles,
   agentFailureCodes,
   agentLineLimits,
   agentPayloadKinds,
   agentPayloadLimits,
+  dialogLineSources,
   type AgentControl,
   type AgentControlRole,
   type AgentFailureCode,
@@ -17,6 +19,7 @@ import {
   type AgentSession,
   type AgentWindow,
   type AgentWindowOwner,
+  type DialogLine,
 } from './protocol'
 
 /**
@@ -153,6 +156,19 @@ function isSession(value: unknown): value is AgentSession {
   return typeof value === 'string' && sessions.has(value)
 }
 
+function dialogLine(value: unknown): DialogLine {
+  const found = record(value, '弹窗里的字')
+  const from = dialogLineSources.find((source) => source === found.from) ?? reject('弹窗里的字写在哪')
+  return { from, text: requiredText(found.text, agentPayloadLimits.dialogLength, '弹窗里的字') }
+}
+
+function dialog(value: unknown): readonly DialogLine[] | null {
+  if (value === null) return null
+  const lines = list(value, agentPayloadLimits.dialogLines, '弹窗里的字', dialogLine)
+  if (joinDialogText(lines).length > agentPayloadLimits.dialogLength) reject('弹窗里的字')
+  return lines
+}
+
 function observation(found: Record<string, unknown>): AgentObservation {
   if (!isSession(found.session)) reject('锁屏状态')
   const row = optionalText(found.row, agentPayloadLimits.rowLength, '那一行的字')
@@ -176,7 +192,7 @@ function observation(found: Record<string, unknown>): AgentObservation {
     row,
     rowDigest,
     focused: found.focused === null ? null : control(found.focused),
-    dialogText: optionalText(found.dialogText, agentPayloadLimits.dialogLength, '弹窗里的字'),
+    dialog: dialog(found.dialog),
     dialogUnread: flag(found.dialogUnread, '弹窗里的字'),
     controlInDialog: flag(found.controlInDialog, '在不在弹窗里'),
     focusedInDialog: flag(found.focusedInDialog, '在不在弹窗里'),

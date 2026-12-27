@@ -1,11 +1,12 @@
 import { blockedProgramRules, classifyBlockedProgram, type BlockedProgramFacts } from './blocked-programs'
 import { commandRules, commandWords, findRiskWord, isHarmlessCommand, isStatusText, readRetreat } from './command-words'
-import { control, inventoryWindow, observation, ownProgram } from './fixtures.test-support'
+import { dialogRules, sortDialogWords } from './dialog-words'
+import { control, inventoryWindow, observation, ownProgram, says } from './fixtures.test-support'
 import { formulaRules, mayReachOutside } from './formulas'
 import { listDesktopKeys, resolveDesktopKey } from './keys'
 import { buildProgramIdentity, type ProgramFacts } from './program-identity'
 import {
-  agentControlRoles, agentFailureCodes, agentLineLimits, agentPayloadLimits, agentProtocolVersion, agentTimeoutMs, type AgentControl, type AgentObservation, type AgentTarget,
+  agentControlRoles, agentFailureCodes, agentLineLimits, agentPayloadLimits, agentProtocolVersion, agentTimeoutMs, dialogLineSources, type AgentControl, type AgentObservation, type AgentTarget, type DialogLine,
 } from './protocol'
 import { actionRiskRules, classifyActionRisk, type RiskyAction } from './risky-actions'
 import { compactScreenText, normalizeScreenText } from './screen-text'
@@ -42,6 +43,7 @@ export function buildAgentRules(): unknown {
     programs: blockedProgramRules,
     screens: sensitiveScreenRules,
     commands: commandRules,
+    dialogs: dialogRules,
     risks: actionRiskRules,
     formulas: formulaRules,
     keys: Object.fromEntries(listDesktopKeys('win32').map((name) => [name, resolveDesktopKey(name, 'win32')?.effect])),
@@ -49,11 +51,38 @@ export function buildAgentRules(): unknown {
   }
 }
 
-const dialogs = [
+const spoken = [
   null, '是否保存对“出库单”的更改？', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？', '文件已存在，要替换它吗？', '有未保存的修改，要丢弃吗？', '是否取消这张订单？', '不要删除最后一行', 'Do you want to save changes?',
   'Delete this item?', "Don't save?", '提交后不能修改', '处理完成', '换个颜色', '要关闭这张单子吗？', 'Close it?',
   '', '已经有同名文件', '付款方式 月结', '保存后立即付款，确定吗', '保 存 后付款，并覆盖原来的', '保存后将自动提交审核，是否继续？', '保存后将删除原来的单子', '要保存吗？不 保 存 的会丢失', "Save it? If you don't save, it is lost", 'Save and pay now', '返回后已填的内容将清空，要返回吗', '要返回首页吗', '请稍后再试', '以后不再提醒',
 ]
+
+/** 一个弹窗一行，每个字写在哪里：`=` 标题，`-` 一格的名字，`+` 勾选框，`*` 框框，`|` 列表里的、填着的，别的是弹窗说的话。 */
+function parseForm(form: string): readonly DialogLine[] {
+  const sources = { '=': 'title', '-': 'field', '*': 'shown', '+': 'choice', '|': 'data' } as const
+  return form.split(' / ').map((line) => {
+    const from = Object.entries(sources).find(([mark]) => line.startsWith(mark))?.[1]
+    return from ? { from, text: line.slice(1) } : { from: 'said', text: line }
+  })
+}
+
+const forms = [
+  '=选择订单 / |20261227-0001 / |已付款 / |816.00', '=选择订单 / |客户说删掉一件', '=提示 / 处理完成 / |已付款 / |Delete it?', '=出库单 / -客户 / |张三 / -备注 / |客户说后天付款', '=导出 / -保存到 / |D:\\付款明细.xlsx', '=导出 / -文件名 / |付款明细.xlsx',
+  '=采购单 / -供应商 / |华为 / -结算方式 / -是否含税 / -备注', '=采购单 / -结算方式： / *是否含税 / *转账', '=商品资料 / -名称 / |苹果 / -是否启用', '=库存查询 / -商品名称', '=查找 / -查找内容(N): / |苹果 / *区分大小写(C) / *方向', '=新增采购单 / -供应商', '=新增采购单 / 新增采购单 / -供应商',
+  '=付款单录入 / -收款人 / |张三 / -付款金额 / |816.00 / -付款方式', '=付款单录入 / |张三', '=付款单录入 / 张三', '=付款记录 / |张三', '=支付订单 / |张三', '=确认付款 / |张三', '=确认付款单 / |张三', '=审核付款单 / |张三', '=付款单位 / |张三', '=删除记录 / |张三', '=Payment history / |张三', '=付款确认 / ¥816.00 / 张三', '=付款确认 / *我已核对', '=要付款吗？ / -收款人', '=提示 / 这张单子还没有付款。 / 要保存更改吗？', '=提示 / 这张单子还没有付款。要保存更改吗？', '=提示 / 要保存更改吗？ / |已付款',
+  '=提示 / 要保存更改吗？ / -付款方式', '=提示 / 要保存更改吗？ / *立即付款', '=提示 / 要保存更改吗？ / +立即付款', '=提示 / +保存后立即付款', '=提示 / +保存并付款', '=提示 / +删除原文件', '=提示 / +转账 / +现金', '=提示 / +修改后立即付款', '=提示 / +自动提交审核 / 换个颜色', '=提示 / +是否付款', '=提示 / +覆盖同名文件', '=商品资料 / +是否含税 / +已付款', '=提示 / 要保存更改吗？ / |待审核', '=提示 / *保存并付款', '=提示 / *保存后立即付款', '=提示 / *修改后立即付款', '=提示 / *修改并付款', '=提示 / |保存后立即付款', '=提示 / |要修改这张单子吗', '=提示 / |要修改这张单子吗 / -备注',
+  '=提示 / |要取消这张单子吗', '=提示 / |已取消', '=提示 / -取消原因', '=提示 / |还没有保存', '=提示 / -保存到', '=提示 / *自动保存', '=提示 / 是否保存对“付款明细.xlsx”的更改？', '=提示 / 是否保存对“付款明细”的更改？', '=提示 / 确定要删除“付款明细.xlsx”吗？', '=提示 / 是否将更改保存到 D:\\付款\\明细.txt?',
+  '=提示 / 是否要保存对 付款明细.txt 的更改?', '=提示 / 付款后生成回单.pdf，是否保存？', "=提示 / Do you want to save changes to 'Payment.xlsx'?", '=提示 / Save changes to payment.docx and pay now?', '=付款明细.xlsx / 换个颜色', '=提示 / 已付款 / 换个颜色', '=提示 / 付款方式 / 换个颜色', '=提示 / 付款金额 / ¥816.00', '=提示 / 付款方式：月结', '=提示 / *是否含税：是 / 付款状态：已付款', '=提示 / 付款金额：816.00', '=提示 / 付款方式：立即付款', '=提示 / 付款期限：请现在付款', '=付款明细 / 付款日期：2026-12-28 10:30',
+  '=提示 / -是否付款', '=提示 / -是否已付款', '=提示 / -是否保存', '=提示 / -是否启用该付款账户', '=提示 / -是否启用？', '=提示 / -请先付款', '=提示 / -付款方式（必填） *', '=提示 / -删除原因', '=提示 / *删除原文件', '=提示 / *张三', '=提示 / -Payment method:', '=提示 / -Pay now', '=提示 / -Save to', '=提示 / -Do you agree', '=', '=提示',
+  '=提示 / *基本资料', '=提示 / *付款信息', '=提示 / -这个名字实在是太长了一眼看不完', '=提示 / 第一句。第二句！第三句?第四句;第五句', '=提示 / 保存后付款 / 确定吗？', '=提示 / 覆盖同名文件 / -替换为', '=提示 / |report.xlsx already exists', '=保存付款单 / -名称',
+].map(parseForm)
+
+/** 每个词都写在每一处看一遍。 */
+function writtenDialogs(): ReadonlyArray<readonly DialogLine[]> {
+  const texts = [...new Set([...spoken.filter((text) => text !== null), ...forms.flatMap((lines) => lines.map(({ text }) => text)), ...stands, ...extraNames, ...retreatNames, '供应商', '审核人', '登录名', '付款人', '付款单', '购买数量', '确认付款金额', '是否开票', '是否打印', '是否需要发票', '是否退款', '覆盖到', '备份位置', '未存内容'])]
+  return [...forms, ...texts.flatMap((text) => dialogLineSources.map((from) => [{ from, text }]))]
+}
+
 const retreatNames = ['取消', '关闭', '返回', '稍后', '否', '不', '不用了', '保存', '确定', '是', 'Cancel', 'Close', 'No', 'Save', 'OK', '×', '取 消', '否(N)', '保存(S)', '取消(&C)', '不保存(N)', '返 回', 'Back', '稍后提醒', '以后再说', '暂不', 'Later', 'Maybe later', 'Not now', 'x']
 const extraNames = [
   '付 ¥816', '付款并打印', '新增并提交', '新增客户', '查询库存', '新增付款单', '查看后删除', '刪除', '結帳', '確定', '確 定(O)', '删\u200b除', '支\u2060付', '提　交', '＋ 新增', '+ 新增', 'Delete…', 'Send\tCtrl+Enter', 'next page', 'Next',
@@ -124,16 +153,22 @@ function actions(): readonly RiskyAction[] {
   const outside = (['button', 'split-button', 'menu-item', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '取消订单', '刷新', '否', ''].map((name) => control({ role, name })))
   // 一段字里又套着别的：外面那段说的是办到哪一步，里面那个不认得，也要问。
   const written = ['待审核', '已删除', '已付款', '张三', '提交', ''].map((name) => control({ role: 'text', name }))
-  const none = { dialogText: null, dialogUnread: false, inDialog: false, inTitleBar: false } as const
-  const [calm, deleting, paying] = ['换个颜色', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText) => ({ dialogText, dialogUnread: false, inDialog: true, inTitleBar: false }))
+  const none = { dialog: null, dialogUnread: false, inDialog: false, inTitleBar: false } as const
+  const [calm, deleting, paying] = ['换个颜色', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((text) => ({ dialog: says(text), dialogUnread: false, inDialog: true, inTitleBar: false }))
   const dialogs = [none, deleting, paying, calm, { ...calm, inDialog: false }, { ...calm, dialogUnread: true }, { ...deleting, dialogUnread: true }]
   // 翻看用的，弹窗里问着话就不是翻看。
-  const turning = [none, calm, ...['打印下一张吗', '结转到下一年吗', '出库单\n审核人', '是否打印', 'Print the next one?', '要 不 要看', 'Do you want to print it'].flatMap((dialogText) => [true, false].map((inDialog) => ({ dialogText, dialogUnread: false, inDialog, inTitleBar: false })))]
+  const turning = [none, calm, ...['打印下一张吗', '结转到下一年吗', '出库单\n审核人', '是否打印', 'Print the next one?', '要 不 要看', 'Do you want to print it'].flatMap((text) => [true, false].map((inDialog) => ({ dialog: says(text), dialogUnread: false, inDialog, inTitleBar: false })))]
   // 不用问的那些，弹窗里问着话、说的就是它办的事，按下去就是答应。
-  const answered = ['要修改这张单子吗', '修 改 后不能恢复', '是否新增采购单？', '新增后不能改', '未保存的内容会丢失，要刷新吗', '保存后将自动提交审核，是否继续？', '保存后立即付款，确定吗', '保存后将删除原来的单子', '返回后已填的内容将清空，要返回吗', '付款方式 月结', 'Editing cannot be undone', ''].flatMap((dialogText) => [true, false].map((inDialog) => ({ dialogText, dialogUnread: false, inDialog, inTitleBar: false })))
+  const answered = ['要修改这张单子吗', '修 改 后不能恢复', '是否新增采购单？', '新增后不能改', '未保存的内容会丢失，要刷新吗', '保存后将自动提交审核，是否继续？', '保存后立即付款，确定吗', '保存后将删除原来的单子', '返回后已填的内容将清空，要返回吗', '付款方式 月结', 'Editing cannot be undone', ''].flatMap((text) => [true, false].map((inDialog) => ({ dialog: says(text), dialogUnread: false, inDialog, inTitleBar: false })))
   // “×”在弹窗里、在标题栏上，还是在别的什么上面。
-  const crossed = [null, '', '换个颜色', '确定要删除这 3 条记录吗？', '还没有保存'].flatMap((dialogText) => [[true, false], [false, false], [false, true]].map(([inDialog, inTitleBar]) => ({ dialogText, dialogUnread: false, inDialog, inTitleBar })))
+  const crossed = [null, '', '换个颜色', '确定要删除这 3 条记录吗？', '还没有保存'].flatMap((text) => [[true, false], [false, false], [false, true]].map(([inDialog, inTitleBar]) => ({ dialog: says(text), dialogUnread: false, inDialog, inTitleBar })))
+  // 每一种弹窗、每一样按钮。
+  const answering = ['查询', '刷新', '下一页', '全选', '新增行', '修改', '保存', '取消', '关闭', '返回', '否', '×', '确定', '提交', '就这么办', '删除']
+  const filled = forms.map((dialog) => ({ dialog, dialogUnread: false, inDialog: true, inTitleBar: false }))
   return [
+    ...filled.flatMap((dialog) => [...answering.map((name) => control({ role: 'button', name })), control({ role: 'check-box', name: '张三' }), control({ role: 'list-item', name: '张三' }), control({ role: 'custom', name: '刷新' })].flatMap((shown): RiskyAction[] => [
+      { type: 'click', count: 1, control: shown, around: null, aroundUnread: false, ...dialog }, ...(shown.name === '张三' ? [{ type: 'key', effect: 'submit', focused: shown, ...dialog } as const] : []),
+    ])),
     ...crossed.flatMap((dialog) => ['×', 'X', '关闭', '保存'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'custom'] as const).flatMap((role): RiskyAction[] => [
       { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog, inTitleBar: false },
       { type: 'click', count: 1, control: control({ role: 'text', name: '刷新' }), around: control({ role, name }), aroundUnread: false, ...dialog },
@@ -146,7 +181,7 @@ function actions(): readonly RiskyAction[] {
     ]))),
     ...[...presses, null].flatMap((shown) => dialogs.map((dialog): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, aroundUnread: false, ...dialog }))),
     ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, aroundUnread: false, ...none })),
-    ...inside.flatMap((shown) => outside.flatMap((around) => [none, deleting, { ...calm, dialogUnread: true }].map((dialog): RiskyAction => ({ type: 'click', count: dialog.dialogText ? 1 : 2, control: shown, around, aroundUnread: false, ...dialog })))),
+    ...inside.flatMap((shown) => outside.flatMap((around) => [none, deleting, { ...calm, dialogUnread: true }].map((dialog): RiskyAction => ({ type: 'click', count: dialog.dialog ? 1 : 2, control: shown, around, aroundUnread: false, ...dialog })))),
     ...inside.flatMap((shown) => ['取消', '关闭'].flatMap((name) => (['button', 'custom', 'container'] as const).flatMap((role) => [none, calm, { ...calm, inDialog: false }].map((dialog): RiskyAction => ({ type: 'click', count: 1, control: shown, around: control({ role, name }), aroundUnread: false, ...dialog }))))),
     ...inside.flatMap((shown) => [null, control({ role: 'custom', name: 'Panel1' }), control({ role: 'custom', name: '删除' })].map((around): RiskyAction => ({ type: 'click', count: 1, control: shown, around, aroundUnread: true, ...none }))),
     ...inside.flatMap((shown) => written.flatMap((around) => [none, deleting].map((dialog): RiskyAction => ({ type: 'click', count: 1, control: shown, around, aroundUnread: false, ...dialog })))),
@@ -200,7 +235,11 @@ export function buildAgentExamples(): unknown {
     text: [...new Set(texts)].filter((value) => /[^\u4e00-\u9fff]/.test(value)).map((value) => [value, normalizeScreenText(value), compactScreenText(value)]),
     commands: commandNames().map((value) => [value, findRiskWord(value), isHarmlessCommand(value)]),
     statuses: [...stands, ...commandWords.chinese.flatMap((word) => [`已${word}`, `${word}状态`, `已${word}${word}`])].map((value) => [value, isStatusText(value)]),
-    retreats: retreatNames.flatMap((name) => dialogs.flatMap((dialog) => ([null, 'payment', 'delete'] as const).flatMap((risk) => ([[true, false], [false, false], [false, true]] as const).filter(([, inTitleBar]) => !inTitleBar || risk === null).map(([inDialog, inTitleBar]) => [name, dialog, risk, inDialog, inTitleBar, readRetreat(name, dialog, risk, inDialog, inTitleBar)])))),
+    retreats: retreatNames.flatMap((name) => [
+      ...spoken.flatMap((text) => ([null, 'payment', 'delete'] as const).flatMap((risk) => ([[true, false], [false, false], [false, true]] as const).filter(([, inTitleBar]) => !inTitleBar || risk === null).map(([inDialog, inTitleBar]) => ({ dialog: says(text), risk, inDialog, inTitleBar })))),
+      ...forms.flatMap((dialog) => ([null, 'payment'] as const).map((risk) => ({ dialog, risk, inDialog: true, inTitleBar: false }))),
+    ].map(({ dialog, risk, inDialog, inTitleBar }) => [name, dialog, risk, inDialog, inTitleBar, readRetreat(name, dialog && sortDialogWords(dialog), risk, inDialog, inTitleBar)])),
+    dialogs: writtenDialogs().map((lines) => [lines, sortDialogWords(lines)]),
     screens: titles.map((value) => [value, findSensitiveScreenText(value)]),
     ownDirectory: ownProgram.installDirectory,
     programs: programs().map((facts) => {

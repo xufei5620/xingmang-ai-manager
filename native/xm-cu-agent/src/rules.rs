@@ -7,6 +7,10 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 
 use crate::pattern::Pattern;
+use dialog::{Words, matches, risk_of_all};
+
+pub mod dialog;
+
 use crate::protocol::{Confirmation, Control, Failure, Observation, Role, Session, Target, Window};
 
 #[derive(Deserialize)]
@@ -14,6 +18,7 @@ struct Source {
     programs: Programs,
     screens: Screens,
     commands: Commands,
+    dialogs: dialog::Source,
     risks: Risks,
     formulas: Formulas,
     keys: HashMap<String, KeyEffect>,
@@ -200,6 +205,7 @@ struct Rules {
     refusing_save: Pattern,
     question_words: Pattern,
     overwrite_words: Pattern,
+    dialogs: dialog::Patterns,
     tokens: Vec<(String, Pattern)>,
     numbers_only: Pattern,
     divider: Pattern,
@@ -247,6 +253,7 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         refusing_save: pattern(&commands.refusing_save),
         question_words: pattern(&commands.question_words),
         overwrite_words: pattern(&commands.overwrite_words),
+        dialogs: dialog::Patterns::of(&source.dialogs),
         tokens: formulas.tokens.iter().map(|(kind, source)| (kind.clone(), pattern(source))).collect(),
         numbers_only: pattern(&formulas.numbers_only),
         divider: pattern(&formulas.divider),
@@ -548,7 +555,15 @@ fn split_lead(text: &str) -> Option<(String, String)> {
     Some((characters[..start].iter().collect(), characters[start..end].iter().collect()))
 }
 
-/// 整个就是一个按钮上常写的词，“取消”“确定”“保存”。软件拿一段字当按钮时，读到这几个字不算读到了弹窗在说什么。
+/// 一段字只写着“取消”“刷新”“确定”，那是拿它当按钮，不是弹窗在说话。写着付款、删除的不算：宁可当成在说。
+pub fn is_only_a_button(value: &str) -> bool {
+    let name = command_name(value);
+    let known = RULES.source.commands.harmless.contains(&name) || RULES.source.commands.harmless.contains(&compact(&name));
+    let submits = is_button_word(value) && find_risk_word(value) == Some(Word::Submit);
+    !compact(value).contains(['?', '!']) && (known || submits || read_retreat(value, None, None, false, false).is_some())
+}
+
+/// 整个就是一个按钮上常写的词，“取消”“确定”“保存”“新增客户”。软件拿一段字当按钮时，读到这几个字不算读到了弹窗在说什么。
 pub fn is_button_word(value: &str) -> bool {
     let name: Vec<char> = command_name(value).chars().collect();
     let text = compact(value);
@@ -570,12 +585,22 @@ pub enum Retreat {
 
 /// 不用问的那些，弹窗里问着话，或者说的就是它办的这件事（“修改后不能恢复”），按下去就是答应，照样要问。
 /// “新增客户”这样后面带着东西的，弹窗里只提到“新增”也算。
-pub fn may_answer_dialog(value: &str, dialog: Option<&str>) -> bool {
-    let Some(dialog) = dialog.filter(|dialog| !dialog.is_empty() && is_harmless_command(value)) else { return false };
-    let told = compact(dialog);
+///
+/// 要弹窗自己说的才算。“库存查询”是这个窗口的名字，不是在问要不要“查询”；表单里的一格、列表里的一行也不是在问。
+/// 弹窗自己一句话都没说、连一格的名字都没有的，问话可能就写在列表的一行里，那一行在问也算。
+pub fn may_answer_dialog(value: &str, words: Option<&Words>) -> bool {
+    let Some(words) = words.filter(|_| is_harmless_command(value)) else { return false };
     let name = compact(&command_name(value));
     let lead = if RULES.source.commands.harmless.contains(&name) { None } else { split_lead(&name) };
-    RULES.question_words.is_match(&told) || RULES.question_words.is_match(&normalize(dialog)) || told.contains(&name) || lead.is_some_and(|(lead, _)| told.contains(&lead))
+    let verb = lead.map_or(name, |(lead, _)| lead);
+    let asks = |mut texts: Box<dyn Iterator<Item = &String> + '_>| texts.any(|text| asks_something(text));
+    asks(Box::new(words.own()))
+        || words.said.iter().chain(&words.shown).chain(&words.choices).any(|sentence| compact(sentence).contains(&verb))
+        || (words.said.is_empty() && words.fields.is_empty() && asks(Box::new(words.choices.iter().chain(&words.data))))
+}
+
+fn asks_something(text: &str) -> bool {
+    matches(&RULES.question_words, text)
 }
 
 /// 是不是就叫“关闭”。
@@ -589,42 +614,35 @@ pub fn is_named_close(value: &str) -> bool {
 ///
 /// “×”单子的一行里、卡片上也有，只有在弹窗里的，和标题栏上系统自己的那个，才是退一步。
 ///
-/// “保存”以后会怎样，弹窗里可能写着。弹窗没有问话、也没提到保存的不算，表单里本来就有“付款方式”这一格。
-pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>, in_dialog: bool, title_bar: bool) -> Option<Retreat> {
+/// `dialog_risk` 是弹窗自己问的是删除还是付款，列表里有“已付款”的不算，不然“否”就当成退一步了。
+pub fn read_retreat(value: &str, dialog: Option<&Words>, dialog_risk: Option<Word>, in_dialog: bool, title_bar: bool) -> Option<Retreat> {
     let name = command_name(value);
     let text = compact(&name);
-    let asked = [dialog.map(compact).unwrap_or_default(), dialog.map(normalize).unwrap_or_default()];
-    let mentions = |words: &Pattern| asked.iter().any(|asked| words.is_match(asked));
+    let mentions = |words: &Pattern| dialog.is_some_and(|dialog| matches(words, &dialog.whole));
+    let asks_for = |words: &Pattern| dialog.is_some_and(|dialog| matches(words, &dialog.unsettled));
+    let keeps = || dialog.is_some_and(|dialog| matches(&RULES.keep_words, &dialog.unlabelled));
     let named = |names: &Pattern| names.is_match(&name) || names.is_match(&text);
     let either = |risky: bool, otherwise: Retreat, when: Retreat| Some(if risky { when } else { otherwise });
-    let calm = in_dialog && !asked[0].is_empty() && find_risk_word(&asked[1]).is_none();
+    // 列表里、表单里有“已付款”“付款方式”的，不算弹窗说到了要先问的事。
+    let calm = in_dialog && dialog.is_some_and(|dialog| !dialog.whole.is_empty() && risk_of_all(dialog.own().chain(&dialog.shown)).is_none());
     if named(&RULES.cancel_names) {
-        return either(!calm || mentions(&RULES.cancel_words), Retreat::Safe, Retreat::Unclear);
+        return either(!calm || asks_for(&RULES.cancel_words), Retreat::Safe, Retreat::Unclear);
     }
     if named(&RULES.save_names) {
-        let speaks = mentions(&RULES.question_words) || mentions(&RULES.save_words);
-        // “不保存会丢失”说的是不按它会怎样。
-        let follows = if speaks { find_risk_word(&RULES.refusing_save.replace_all(&asked[1], " | ")) } else { None };
-        return Some(match follows {
-            Some(Word::Payment) => Retreat::Pays,
-            Some(Word::Delete) => Retreat::LosesWork,
-            _ if mentions(&RULES.overwrite_words) => Retreat::LosesWork,
-            Some(Word::Submit) => Retreat::Submits,
-            None => Retreat::Safe,
-        });
+        return Some(dialog.map_or(Retreat::Safe, |dialog| read_saving(dialog, mentions(&RULES.overwrite_words))));
     }
     if named(&RULES.cross_names) {
         let safe = if in_dialog || title_bar { Retreat::Safe } else { Retreat::Unclear };
-        return either(mentions(&RULES.keep_words), safe, Retreat::LosesWork);
+        return either(keeps(), safe, Retreat::LosesWork);
     }
     if let Some((_, words)) = RULES.leave_ways.iter().find(|(names, _)| named(names)) {
-        if mentions(&RULES.keep_words) {
+        if keeps() {
             return Some(Retreat::LosesWork);
         }
         if dialog.is_none() && !named(&RULES.close_names) {
             return Some(Retreat::Safe);
         }
-        return either(!calm || mentions(words), Retreat::Safe, Retreat::Unclear);
+        return either(!calm || asks_for(words), Retreat::Safe, Retreat::Unclear);
     }
     if !named(&RULES.decline_names) {
         return None;
@@ -633,6 +651,32 @@ pub fn read_retreat(value: &str, dialog: Option<&str>, dialog_risk: Option<Word>
         return Some(Retreat::LosesWork);
     }
     either(dialog_risk.is_some() && !mentions(&RULES.reversed_words), Retreat::Unclear, Retreat::Safe)
+}
+
+/// “保存”以后会怎样，弹窗里可能写着。表单里本来就有“付款方式”这一格，不算。
+///
+/// 要跟问话、跟“保存”写在同一句里，才说得上按下去就是付款。写在别的一句里的、在列表里的，说不清，先问；没有问话，弹窗自己却在说付款、删除的，也先问。
+fn read_saving(dialog: &Words, overwrites: bool) -> Retreat {
+    let speaks = |text: &String| asks_something(text) || matches(&RULES.save_words, text);
+    // “不保存会丢失”说的是不按它会怎样。
+    let follows = |texts: &[&String]| {
+        let kept: Vec<String> = texts.iter().map(|text| RULES.refusing_save.replace_all(text, " | ")).collect();
+        risk_of_all(kept.iter())
+    };
+    if dialog.own().chain(&dialog.shown).any(|sentence| speaks(sentence) && follows(&[sentence]) == Some(Word::Payment)) {
+        return Retreat::Pays;
+    }
+    let told: Vec<&String> = dialog.own().chain(&dialog.shown).chain(&dialog.choices).collect();
+    let speaking = told.iter().any(|text| speaks(text));
+    match if speaking { follows(&told) } else { None } {
+        Some(Word::Delete) => Retreat::LosesWork,
+        _ if overwrites => Retreat::LosesWork,
+        Some(Word::Payment) => Retreat::Unclear,
+        Some(Word::Submit) => Retreat::Submits,
+        None if !speaking && dialog.spoken_risk().is_some() => Retreat::Unclear,
+        None if dialog.data.iter().any(|line| (speaking || speaks(line)) && matches!(follows(&[line]), Some(Word::Payment | Word::Delete))) => Retreat::Unclear,
+        None => Retreat::Safe,
+    }
 }
 
 // ---- 公式（formulas.ts） ----
@@ -723,8 +767,8 @@ pub enum Risk {
 /// 读到的弹窗。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dialog<'a> {
-    /// 写着什么。没有弹窗给 `None`。
-    pub text: Option<&'a str>,
+    /// 写着什么，按谁说的分开了。没有弹窗给 `None`。
+    pub words: Option<&'a Words>,
     /// 没读全，见 `Observation`。
     pub unread: bool,
     /// 要按的那个就在这个弹窗里，见 `Observation`。
@@ -764,10 +808,6 @@ fn risk_of(word: Word) -> Risk {
     }
 }
 
-fn gravest(dialog: Option<&str>) -> Option<Word> {
-    dialog.and_then(find_risk_word).filter(|word| *word != Word::Submit)
-}
-
 /// 弹窗没读全的，不知道它在问什么，上面平常不用问的按钮也照认不出的问。本来就要问的照旧。
 fn classify_press(control: Option<&Control>, dialog: Dialog) -> Risk {
     let roles = &RULES.source.risks;
@@ -800,8 +840,7 @@ fn classify_named(control: &Control, dialog: Dialog) -> Risk {
     if let Some(word) = own.filter(|word| *word == Word::Payment || (*word == Word::Delete && !stands)) {
         return risk_of(word);
     }
-    let asked = gravest(dialog.text);
-    match read_retreat(&control.name, dialog.text, asked, dialog.inside, dialog.title_bar) {
+    match read_retreat(&control.name, dialog.words, dialog.words.and_then(Words::asked_risk), dialog.inside, dialog.title_bar) {
         Some(Retreat::Safe) => return Risk::Plain,
         Some(Retreat::LosesWork) => return risk_of(Word::Delete),
         Some(Retreat::Submits) => return risk_of(Word::Submit),
@@ -809,13 +848,16 @@ fn classify_named(control: &Control, dialog: Dialog) -> Risk {
         Some(Retreat::Unclear) => return UNRECOGNIZED,
         None => {}
     }
+    let harmless = is_harmless_command(&control.name) && !may_answer_dialog(&control.name, dialog.words);
+    // 勾一下、选一行，跟查询、翻页一样，不会答应什么。
+    let selects = !roles.command_roles.contains(&control.role) && !roles.opaque_roles.contains(&control.role);
+    let asked = dialog.words.and_then(|words| if harmless || selects { words.spoken_risk() } else { words.agreed_risk() });
     if let Some(word) = asked.or(own.filter(|_| !stands)) {
         return risk_of(word);
     }
     if stands {
         return UNRECOGNIZED;
     }
-    let harmless = is_harmless_command(&control.name) && !may_answer_dialog(&control.name, dialog.text);
     if roles.command_roles.contains(&control.role) && !harmless { UNRECOGNIZED } else { Risk::Plain }
 }
 
@@ -863,7 +905,7 @@ pub fn is_named_button(role: Role, name: &str) -> bool {
 fn classify_around(around: &Control, control: Option<&Control>, dialog: Dialog) -> Risk {
     // 在标题栏上的只是要点的那一个。
     let dialog = Dialog { title_bar: false, ..dialog };
-    let retreat = read_retreat(&around.name, dialog.text, None, dialog.inside, dialog.title_bar);
+    let retreat = read_retreat(&around.name, dialog.words, None, dialog.inside, dialog.title_bar);
     let opaque = &RULES.source.risks.opaque_roles;
     let spoken = control.is_some_and(|control| (control.role == Role::Text || opaque.contains(&control.role)) && !compact(&control.name).is_empty());
     if spoken && opaque.contains(&around.role) && find_risk_word(&around.name).is_none() && retreat.is_none() {
@@ -941,7 +983,7 @@ pub fn classify(act: &Act) -> Risk {
                     }
                 }
                 KeyEffect::Submit => {
-                    if let Some(word) = gravest(dialog.text) {
+                    if let Some(word) = dialog.words.and_then(Words::agreed_risk) {
                         return risk_of(word);
                     }
                     let pressed = if writing { Risk::Plain } else { focused.map_or(Risk::Plain, |control| classify_press(Some(control), Dialog::default())) };

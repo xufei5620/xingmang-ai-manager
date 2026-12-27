@@ -1,8 +1,9 @@
-import { findRiskWord, isHarmlessCommand, isStatusText, mayAnswerDialog, readRetreat, type RiskWord } from './command-words'
+import { findRiskWord, isHarmlessCommand, isStatusText, mayAnswerDialog, readRetreat, type Retreat, type RiskWord } from './command-words'
+import { findAgreedRisk, findAskedRisk, sortDialogWords, type DialogWords } from './dialog-words'
 import { mayReachOutside } from './formulas'
 import type { DesktopKeyEffect } from './keys'
 import { operationBarLine } from './operation-bar'
-import { agentPayloadLimits, type AgentConfirmation, type AgentControl } from './protocol'
+import { agentPayloadLimits, type AgentConfirmation, type AgentControl, type DialogLine } from './protocol'
 import { compactScreenText, displayFullText, displayScreenText, displayWindowText, measureScreenText, replaceBarMarks } from './screen-text'
 
 /**
@@ -19,8 +20,8 @@ export type ActionRisk =
 
 /** 读到的弹窗。 */
 interface DialogFacts {
-  /** 写着什么。没有弹窗给 null。 */
-  readonly dialogText: string | null
+  /** 写着什么，写在哪。没有弹窗给 null。 */
+  readonly dialog: readonly DialogLine[] | null
   /** 没读全，见 `AgentObservation`。 */
   readonly dialogUnread: boolean
   /** 要按的那个就在这个弹窗里，见 `AgentObservation`。 */
@@ -59,18 +60,16 @@ const doubleClickRoles: ControlRoles = new Set(['edit', 'document', 'cell'])
 const plain: ActionRisk = { level: 'plain' }
 const unrecognized: ActionRisk = { level: 'confirm', kind: 'unrecognized' }
 const passwordBox: ActionRisk = { level: 'hand-over', reason: 'password' }
-const noDialog: DialogFacts = { dialogText: null, dialogUnread: false, inDialog: false, inTitleBar: false }
+const noDialog: DialogFacts = { dialog: null, dialogUnread: false, inDialog: false, inTitleBar: false }
 
 function riskOf(word: RiskWord): ActionRisk {
   return word === 'payment' ? { level: 'hand-over', reason: 'payment' } : { level: 'confirm', kind: word }
 }
 
-const retreatRisks: Readonly<Record<NonNullable<ReturnType<typeof readRetreat>>, ActionRisk>> = { 'safe': plain, 'loses-work': riskOf('delete'), 'submits': riskOf('submit'), 'pays': riskOf('payment'), 'unclear': unrecognized }
+const retreatRisks: Readonly<Record<Retreat, ActionRisk>> = { 'safe': plain, 'loses-work': riskOf('delete'), 'submits': riskOf('submit'), 'pays': riskOf('payment'), 'unclear': unrecognized }
 
-/** 弹窗里问的是付款或者删除，才值得拿来改判。 */
-function gravestDialogRisk(dialogText: string | null): 'payment' | 'delete' | null {
-  const asked = dialogText ? findRiskWord(dialogText) : null
-  return asked === 'payment' || asked === 'delete' ? asked : null
+function readDialog({ dialog }: DialogFacts): DialogWords | null {
+  return dialog && sortDialogWords(dialog)
 }
 
 /** 弹窗没读全的，不知道它在问什么，上面平常不用问的按钮也照认不出的问：“保存”可能是盖掉原来的。本来就要问的照旧，“确定”还是提交，不说轻了。 */
@@ -83,7 +82,7 @@ function classifyPress(control: AgentControl | null, dialog: DialogFacts): Actio
   return risk.level === 'plain' && opaqueRoles.has(role) ? unrecognized : risk
 }
 
-function classifyNamed(control: AgentControl, { dialogText, inDialog, inTitleBar }: DialogFacts): ActionRisk {
+function classifyNamed(control: AgentControl, dialog: DialogFacts): ActionRisk {
   const { role } = control
   const name = compactScreenText(control.name)
   if (!name) return namelessRoles.has(role) ? plain : unrecognized
@@ -93,15 +92,18 @@ function classifyNamed(control: AgentControl, { dialogText, inDialog, inTitleBar
   // “待审核”“待发货”多半是左边的分类、一格里的字，说不上点它就是去审核。弹窗里问着什么照样算；付款的不管怎么写都不替客户点。
   const stands = own !== null && tellsHowItStands(control)
   if (own === 'payment' || (own === 'delete' && !stands)) return riskOf(own)
-  const asked = gravestDialogRisk(dialogText)
-  const retreat = readRetreat(control.name, dialogText, asked, inDialog, inTitleBar)
+  const words = readDialog(dialog)
+  const retreat = readRetreat(control.name, words, words && findAskedRisk(words), dialog.inDialog, dialog.inTitleBar)
   if (retreat) return retreatRisks[retreat]
+  const isHarmless = isHarmlessCommand(control.name) && !mayAnswerDialog(control.name, words)
+  // 勾一下、选一行，跟查询、翻页一样，不会答应什么。
+  const selects = !commandRoles.has(role) && !opaqueRoles.has(role)
   // “确定”本身说明不了什么，要看弹窗里问的是什么：问的是删除，这个“确定”就是删除。
   // 别的不认得的名字也一样，只要不是退一步的那几个，就当它是同意。
+  const asked = words && (isHarmless || selects ? words.spoken : findAgreedRisk(words))
   if (asked) return riskOf(asked)
   if (stands) return unrecognized
   if (own) return riskOf(own)
-  const isHarmless = isHarmlessCommand(control.name) && !mayAnswerDialog(control.name, dialogText)
   return commandRoles.has(role) && !isHarmless ? unrecognized : plain
 }
 
@@ -132,7 +134,7 @@ function isNamedButton(control: AgentControl): boolean {
  * 没名字的按钮、不认得的框框没有什么可说的，不算，不然每一段字都要问。框框自己写着“取消”“关闭”、又说不清是不是退一步的，不是没什么可说，也要问。
  */
 function classifyAround(around: AgentControl, control: AgentControl | null, dialog: DialogFacts): ActionRisk {
-  const retreat = readRetreat(around.name, dialog.dialogText, null, dialog.inDialog)
+  const retreat = readRetreat(around.name, readDialog(dialog), null, dialog.inDialog)
   const spoken = control !== null && (opaqueRoles.has(control.role) || control.role === 'text') && compactScreenText(control.name) !== ''
   if (spoken && opaqueRoles.has(around.role) && findRiskWord(around.name) === null && retreat === null) return plain
   const risk = classifyPress(around, dialog)
@@ -181,7 +183,7 @@ export function classifyActionRisk(action: RiskyAction): ActionRisk {
     if (!control || !typableRoles.has(control.role)) return unrecognized
     return mayReachOutside(text, control.value, replace) ? { level: 'confirm', kind: 'submit' } : plain
   }
-  const { effect, focused, dialogText } = action
+  const { effect, focused } = action
   if (focused?.role === 'password') return passwordBox
   if (effect === 'move') return plain
   // 读不到光标在哪，就不知道这一下会改到什么。
@@ -190,7 +192,8 @@ export function classifyActionRisk(action: RiskyAction): ActionRisk {
   if (effect === 'delete') return writing ? plain : { level: 'confirm', kind: 'delete' }
   if (effect === 'press') return writing ? plain : classifyPress(focused, action)
   // 回车一律先问：光标停在勾选框上，按下去也可能是弹窗的“确定”。填表换下一格用 Tab。
-  const asked = gravestDialogRisk(dialogText)
+  const words = readDialog(action)
+  const asked = words && findAgreedRisk(words)
   if (asked) return riskOf(asked)
   const pressed = focused && !writing ? classifyPress(focused, noDialog) : plain
   return pressed.level === 'plain' ? riskOf('submit') : pressed

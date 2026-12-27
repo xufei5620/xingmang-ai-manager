@@ -13,6 +13,7 @@ pub const NAME_LENGTH: usize = 200;
 pub const TITLE_LENGTH: usize = 300;
 pub const PATH_LENGTH: usize = 1_024;
 pub const DIALOG_LENGTH: usize = 1_000;
+pub const DIALOG_LINES: usize = 400;
 /// 一行里每一格写着的字，连在一起。客户点头之前要看得全。
 pub const ROW_LENGTH: usize = 1_000;
 pub const IMAGE_BASE64: usize = 4 * 1024 * 1024;
@@ -323,6 +324,29 @@ pub struct Owner {
     pub process_id: u32,
 }
 
+/// 弹窗里的一行字写在哪里。拿来判的只有弹窗自己说的话，所以要分清。拿不准的写 `Said`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineSource {
+    Title,
+    /// 写着的一段字、一个链接。
+    Said,
+    /// 输入框前面那几个字、输入框自己的名字。
+    Field,
+    /// 框框、认不出的控件上写着的。
+    Shown,
+    /// 勾选框、单选上写着的。
+    Choice,
+    /// 列表、表格的一行里的，输入框里填着的。
+    Data,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DialogLine {
+    pub from: LineSource,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Observation {
@@ -345,7 +369,7 @@ pub struct Observation {
     /// 没有截短的整行的摘要，客户点头以后主进程照它核还是不是刚才那一行。
     pub row_digest: Option<String>,
     pub focused: Option<Control>,
-    pub dialog_text: Option<String>,
+    pub dialog: Option<Vec<DialogLine>>,
     /// 要点的那个就在弹窗里，不是弹窗后面主窗口上的，也不在弹窗里哪张单子的一行里、哪张有名字的卡片上。主窗口自己是系统对话框的也不算。说不准的给 `false`。
     pub control_in_dialog: bool,
     /// 光标停着的那个也一样。

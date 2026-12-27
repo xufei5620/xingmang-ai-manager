@@ -1,7 +1,21 @@
 //! 助手要用到的系统能力，收成两个接口。真的那一份在 `src/win/`，只编译进可执行文件；用例接 `fake.rs`。
 
+use serde::Deserialize;
+
 use crate::keys::Key;
 use crate::protocol::{Owner, Rect, Role, Session, Window};
+
+/// 装东西的那些里，看得出里面装的是什么的两种。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Holder {
+    #[default]
+    Unknown,
+    /// 分组框：里面的还是外面这个窗口的，只是归在一起。
+    Section,
+    /// 列表、表格、树：里面的都是数据。
+    List,
+}
 
 /// 读出来的一个控件。`node` 是桌面那一边认它用的，拿它可以再读一遍同一个控件。
 #[derive(Debug, Clone)]
@@ -13,6 +27,8 @@ pub struct Element<Node> {
     pub value: Option<String>,
     /// 装字的框，里面写着什么却问不出来，见 `roles::is_unreadable`。
     pub unreadable: bool,
+    /// 见 `roles::holder_of`。
+    pub holder: Holder,
     /// 窗口标题栏上系统自己的那个关闭按钮，见 `roles::is_system_close`。
     pub title_bar: bool,
     pub enabled: bool,

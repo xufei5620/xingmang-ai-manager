@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { AgentError } from './agent-process'
-import { control, inventoryWindow } from './fixtures.test-support'
+import { control, inventoryWindow, says } from './fixtures.test-support'
 import type { AgentOperation, AgentRequest } from './protocol'
 import { at, createSession, findAppId, openApp, snapshotOf, until, type Session } from './session.test-support'
 
@@ -284,7 +284,7 @@ describe('what changed between looking and doing', () => {
       ['another title', ({ world }) => { world.windows = [inventoryWindow({ title: '退货单 - 进销存' })] }],
       ['another name', ({ world }) => { world.controls = world.controls.map((shown) => shown.ref === 'e3' ? { ...shown, name: '提交并打印' } : shown) }],
       ['another place', ({ world }) => { world.controls = world.controls.map((shown) => shown.ref === 'e3' ? { ...shown, bounds: { x: 1, y: 1, width: 9, height: 9 } } : shown) }],
-      ['another question', ({ world }) => { world.seen = { dialogText: '提交后不能修改' } }],
+      ['another question', ({ world }) => { world.seen = { dialog: says('提交后不能修改') } }],
       ['a small window', ({ world }) => { world.seen = { popup: inventoryWindow({ windowId: '1009', title: '提示' }) } }],
       ['a covered button', ({ world }) => { world.seen = { owner: { windowId: '7', processId: 7 } } }],
     ]

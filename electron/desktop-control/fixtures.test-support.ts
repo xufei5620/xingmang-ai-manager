@@ -1,5 +1,5 @@
 import type { OwnProgram } from './blocked-programs'
-import type { AgentControl, AgentObservation, AgentWindow } from './protocol'
+import type { AgentControl, AgentObservation, AgentWindow, DialogLine } from './protocol'
 
 export const ownProgram: OwnProgram = { installDirectory: 'D:\\Apps\\XingMang', bundleIdPrefix: 'com.xingmang.' }
 
@@ -17,12 +17,19 @@ export function control(change: Partial<AgentControl> = {}): AgentControl {
   return { ref: 'e12', depth: 2, role: 'button', name: '保存', value: null, enabled: true, focused: false, bounds: { x: 900, y: 700, width: 80, height: 32 }, ...change }
 }
 
+/** What a dialog says in so many words, on nothing but a piece of text. */
+export function says(text: string): readonly DialogLine[]
+export function says(text: string | null): readonly DialogLine[] | null
+export function says(text: string | null): readonly DialogLine[] | null {
+  return text === null ? null : text ? [{ from: 'said', text }] : []
+}
+
 export function observation(change: Partial<AgentObservation> = {}): AgentObservation {
   return {
     kind: 'observation', window: inventoryWindow(), popup: null,
     foreground: { windowId: '1001', processId: 4200 }, owner: { windowId: '1001', processId: 4200 },
     session: 'unlocked', passwordVisible: false, fileDialog: false, minimized: false, webAddress: null,
-    control: control(), around: null, unnamedBetween: false, aroundUnread: false, row: null, rowDigest: null, focused: null, dialogText: null, dialogUnread: false, controlInDialog: false, controlInTitleBar: false, focusedInDialog: false,
+    control: control(), around: null, unnamedBetween: false, aroundUnread: false, row: null, rowDigest: null, focused: null, dialog: null, dialogUnread: false, controlInDialog: false, controlInTitleBar: false, focusedInDialog: false,
     ...change,
   }
 }

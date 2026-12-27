@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { control, inventoryWindow } from './fixtures.test-support'
+import { control, inventoryWindow, says } from './fixtures.test-support'
 import type { DesktopToolReply } from './operator'
 import type { AgentObservation } from './protocol'
 import { at, createSession, findAppId, until } from './session.test-support'
@@ -236,7 +236,7 @@ describe('what is asked before a step', () => {
     const session = createSession({ controls: [control({ ref: 'e1', name: '取消订单' }), control({ ref: 'e2', name: '保存' }), control({ ref: 'e3', name: '取消' })] })
     const { tools, reply } = await session.begin()
     let latest = reply
-    session.world.seen = { row: '张三', dialogText: '换个颜色', dialogUnread: true, controlInDialog: true }
+    session.world.seen = { row: '张三', dialog: says('换个颜色'), dialogUnread: true, controlInDialog: true }
     for (const [ref, name] of [['e1', '取消订单'], ['e2', '保存'], ['e2', '保存'], ['e3', '取消']]) {
       const clicking = tools.call('click', at(latest, ref))
       expect(await session.shows('confirming')).toMatchObject({ question: `替您点“张三”这一行的“${name}”吗？`, detail: '弹窗没有读全，读到的写着“换个颜色” · 窗口“出库单 - 进销存”', accept: '点' })
@@ -263,8 +263,8 @@ describe('what is asked before a step', () => {
     const { tools, reply } = await session.begin()
     let latest = reply
     const cases = [
-      [{ row: '张三\n816.00' }, '替您点“张三 816.00”这一行的“×”吗？'], [{}, '替您点“×”吗？'], [{}, '替您点“×”吗？'], [{ dialogText: '换个颜色' }, '替您点“×”吗？'],
-      [{ controlInTitleBar: true }, null], [{ dialogText: '换个颜色', controlInDialog: true }, null], [{ dialogText: '换个颜色', controlInTitleBar: true }, null],
+      [{ row: '张三\n816.00' }, '替您点“张三 816.00”这一行的“×”吗？'], [{}, '替您点“×”吗？'], [{}, '替您点“×”吗？'], [{ dialog: says('换个颜色') }, '替您点“×”吗？'],
+      [{ controlInTitleBar: true }, null], [{ dialog: says('换个颜色'), controlInDialog: true }, null], [{ dialog: says('换个颜色'), controlInTitleBar: true }, null],
     ] as const
     for (const [seen, question] of cases) {
       session.world.seen = seen
@@ -284,7 +284,7 @@ describe('what is asked before a step', () => {
     const { tools, reply } = await session.begin()
     let latest = reply
     for (const [index, [name, dialogText, accept]] of answers.entries()) {
-      session.world.seen = { dialogText, controlInDialog: true, focusedInDialog: true, focused: control({ ref: 'f1', name }) }
+      session.world.seen = { dialog: says(dialogText), controlInDialog: true, focusedInDialog: true, focused: control({ ref: 'f1', name }) }
       for (const way of ['click', 'space'] as const) {
         const done = session.world.actions.length
         const acting = way === 'click' ? tools.call('click', at(latest, `e${index + 1}`)) : tools.call('key', { key: 'space' })
@@ -325,10 +325,10 @@ describe('what is asked before a step', () => {
       await click(ref, zhang, `替您点“张三 816.00”这一行的“${name}”吗？`)
       await click(ref, li, `替您点“李四 816.00”这一行的“${name}”吗？`)
       for (let round = 0; round < 2; round += 1) await click(ref, {}, `替您点“${name}”吗？`)
-      const dialog = { dialogText: '新增客户 名称 电话' }
+      const dialog = { dialog: says('新增客户 名称 电话') }
       await click(ref, { ...dialog, controlInDialog: true }, null)
       await click(ref, dialog, `替您点“${name}”吗？`)
-      await click(ref, { dialogText: '确定要退出吗？', controlInDialog: true }, `替您点“${name}”吗？`)
+      await click(ref, { dialog: says('确定要退出吗？'), controlInDialog: true }, `替您点“${name}”吗？`)
       // Space on it is the same, for whatever the cursor is on.
       const focused = control({ ref: 'f1', name })
       for (const [seen, asks] of [[{ focused, ...dialog, focusedInDialog: true }, false], [{ focused, ...dialog, controlInDialog: true }, true], [{ focused }, true]] as const) {
@@ -357,7 +357,7 @@ describe('what is asked before a step', () => {
     const { tools, reply } = await session.begin()
     let latest = reply
     let done = 0
-    for (const [seen, asked] of [[{}, false], [{ dialogText: '日历', controlInDialog: true }, false], [{ dialogText: '结转到下一年吗', controlInDialog: true }, true], [{ dialogText: '要不要看别的' }, true], [{}, false]] as const) {
+    for (const [seen, asked] of [[{}, false], [{ dialog: says('日历'), controlInDialog: true }, false], [{ dialog: says('结转到下一年吗'), controlInDialog: true }, true], [{ dialog: says('要不要看别的') }, true], [{}, false]] as const) {
       session.world.seen = seen
       const clicking = tools.call('click', at(latest, 'e1'))
       const shown = await Promise.race([clicking.then(() => null), session.shows('confirming')])
@@ -467,7 +467,7 @@ describe('what is asked before a step', () => {
   })
 
   it('says what Enter answers, and asks about keys when the focus is unknown', async () => {
-    const session = createSession({ controls: [control({ ref: 'e1', role: 'edit', name: '备注', value: '' })], seen: { focused: null, dialogText: '确定要删除这 3 条记录吗？' } })
+    const session = createSession({ controls: [control({ ref: 'e1', role: 'edit', name: '备注', value: '' })], seen: { focused: null, dialog: says('确定要删除这 3 条记录吗？') } })
     const { tools } = await session.begin()
     const entering = tools.call('key', { key: 'enter' })
     expect(await session.shows('confirming')).toMatchObject({ question: '替您按回车吗？', detail: '弹窗写着“确定要删除这 3 条记录吗？” · 窗口“出库单 - 进销存”' })

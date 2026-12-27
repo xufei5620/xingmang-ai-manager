@@ -1,3 +1,4 @@
+import type { DialogWords } from './dialog-words'
 import { compactScreenText, normalizeScreenText } from './screen-text'
 
 /**
@@ -59,7 +60,7 @@ const shortcutHint = /\(&?[a-z0-9]\)/g
 const leadingMarks = /^[+✚\s]+/
 const trailingMarks = /[.。…!！?？:：,，▼▾▸›»>\s]+$/
 
-function commandName(value: string): string {
+export function commandName(value: string): string {
   return normalizeScreenText(value).replace(shortcutHint, ' ').replace(/&/g, '').replace(leadingMarks, '').replace(trailingMarks, '')
 }
 
@@ -145,23 +146,27 @@ export function isHarmlessCommand(value: string): boolean {
   return thing !== undefined && !joinedCommand.test(thing) && findRiskWord(value) === null
 }
 
-/** 弹窗里有一样，就当它在问话。宁可把“是否含税”这样的一格也当成在问。 */
+/** 有一样，就当这句在问话。 */
 const questionWords = /[?吗呢么哪]|是否|要不要|是不是|能不能|可不可以|有没有|还是|\b(?:are you sure|whether|(?:do|would|will|shall|should|can|may) (?:you|we|i))\b/
 
-function asksSomething(dialogText: string): boolean {
-  return questionWords.test(compactScreenText(dialogText)) || questionWords.test(normalizeScreenText(dialogText))
+export function asksSomething(text: string): boolean {
+  return questionWords.test(compactScreenText(text)) || questionWords.test(normalizeScreenText(text))
 }
 
 /**
  * 不用问的那些，弹窗里问着话（“要修改这张单子吗”），或者说的就是它办的这件事（“修改后不能恢复”），按下去就是答应，照样要问。
  * “新增客户”这样后面带着东西的，弹窗里只提到“新增”也算。
+ *
+ * 要弹窗自己说的才算。“库存查询”是这个窗口的名字，不是在问要不要“查询”；表单里的一格、列表里的一行也不是在问。
+ * 弹窗自己一句话都没说、连一格的名字都没有的，问话可能就写在列表的一行里、勾选框上，那一行在问也算。
  */
-export function mayAnswerDialog(value: string, dialogText: string | null): boolean {
-  if (!dialogText || !isHarmlessCommand(value)) return false
-  const told = compactScreenText(dialogText)
+export function mayAnswerDialog(value: string, words: DialogWords | null): boolean {
+  if (!words || !isHarmlessCommand(value)) return false
   const name = compactScreenText(commandName(value))
   const thing = harmlessCommands.has(name) ? undefined : harmlessLeads.exec(name)?.[1]
-  return asksSomething(dialogText) || told.includes(name) || (thing !== undefined && told.includes(name.slice(0, -thing.length)))
+  const verb = thing === undefined ? name : name.slice(0, -thing.length)
+  const speaks = [words.title, ...words.said].some(asksSomething) || [...words.said, ...words.shown, ...words.choices].some((sentence) => compactScreenText(sentence).includes(verb))
+  return speaks || (words.said.length === 0 && words.fields.length === 0 && [...words.choices, ...words.data].some(asksSomething))
 }
 
 const cancelNames = /^(?:取消|cancel)$/
@@ -178,42 +183,56 @@ const crossNames = /^(?:x|×|✕|✖)$/
 const declineNames = /^(?:否|不|不了|不用|不用了|不要|no|no thanks)$/
 const saveNames = /^(?:保存|save)$/
 
-const keepWords = /保存|保留|留存|留着|备份|未存|丢失|丢弃|放弃|\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\b/
+export const keepWords = /保存|保留|留存|留着|备份|未存|丢失|丢弃|放弃|\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\b/
 const reversedWords = /取消|停止|中止|终止|撤销|不(?:删|要|再|付|用)|别|\b(?:cancel|abort|stop|don'?t|undo)\b/
 const cancelWords = /取消|\bcancel\b/
 const saveWords = /保存|\bsav(?:e|ed|ing)\b/
 /** 说的是不按“保存”会怎样，不是按了会怎样。 */
 const refusingSave = /不\s*保\s*存|\bdon'?t save\b/g
-const overwriteWords = /覆盖|替换|取代|同名|\b(?:overwrite|replace|already exists)\b/
+export const overwriteWords = /覆盖|替换|取代|同名|\b(?:overwrite|replace|already exists)\b/
+
+export type Retreat = 'safe' | 'loses-work' | 'submits' | 'pays' | 'unclear'
+
+/**
+ * “保存”以后会怎样，弹窗里可能写着：“保存后立即付款”“保存后将自动提交审核，是否继续？”。表单里本来就有“付款方式”这一格，不算。
+ *
+ * 要跟问话、跟“保存”写在同一句里，才说得上按下去就是付款。写在别的一句里的、在列表里的、在勾选框上的，说不清，先问；没有问话，弹窗自己却在说付款、删除的，也先问。
+ */
+function readSaving({ title, said, shown, choices, data, spoken }: DialogWords, overwrites: boolean): Retreat {
+  const speaks = (text: string): boolean => asksSomething(text) || saveWords.test(compactScreenText(text)) || saveWords.test(text)
+  const follows = (texts: readonly string[]): RiskWord | null => findRiskWord(texts.map((text) => text.replace(refusingSave, ' | ')).join(' '))
+  const own = [title, ...said, ...shown]
+  if (own.some((sentence) => speaks(sentence) && follows([sentence]) === 'payment')) return 'pays'
+  const told = [...own, ...choices]
+  const isSpeaking = told.some(speaks)
+  const risk = isSpeaking ? follows(told) : null
+  if (risk === 'delete' || overwrites) return 'loses-work'
+  if (risk) return risk === 'submit' ? 'submits' : 'unclear'
+  if (!isSpeaking && spoken) return 'unclear'
+  return data.some((line) => (isSpeaking || speaks(line)) && ['payment', 'delete'].includes(follows([line]) ?? '')) ? 'unclear' : 'safe'
+}
 
 /**
  * 弹窗里退一步的那几个按钮。是不是真的退一步，要看弹窗问的是什么：问“要不要保存”，“否”就是把客户的东西丢了。
- * 给 null 是它不是这一类按钮。`dialogRisk` 是弹窗问的是删除还是付款，`inDialog` 是它就在这个弹窗里，`inTitleBar` 是它就是标题栏上系统自己的那个关闭按钮。
+ * 给 null 是它不是这一类按钮。`words` 是弹窗写着的，没有弹窗给 null；`dialogRisk` 是弹窗自己问的是删除还是付款（列表里有“已付款”不算，不然“否”就当成退一步了）；
+ * `inDialog` 是它就在这个弹窗里，`inTitleBar` 是它就是标题栏上系统自己的那个关闭按钮。
  *
- * “取消”“关闭”只有在弹窗里、弹窗写着的话里又没有要先问的词，才算退一步。别的都说不清：是不办了，还是取消那张单子。
+ * “取消”“关闭”只有在弹窗里、弹窗自己又没有说到要先问的事，才算退一步。别的都说不清：是不办了，还是取消那张单子。列表里、表单里有“已付款”“付款方式”的不算说到。
  * “返回”“稍后”一样，只是没有弹窗的时候不算：主窗口上的“返回”是回到上一页。
- *
- * “保存”以后会怎样，弹窗里可能写着：“保存后立即付款”“保存后将自动提交审核，是否继续？”。弹窗没有问话、也没提到保存的不算，表单里本来就有“付款方式”这一格。
  */
-export function readRetreat(value: string, dialogText: string | null, dialogRisk: 'payment' | 'delete' | null, inDialog: boolean, inTitleBar = false): 'safe' | 'loses-work' | 'submits' | 'pays' | 'unclear' | null {
+export function readRetreat(value: string, words: DialogWords | null, dialogRisk: 'payment' | 'delete' | null, inDialog: boolean, inTitleBar = false): Retreat | null {
   const name = commandName(value)
   const compact = compactScreenText(name)
-  const asked = dialogText ? compactScreenText(dialogText) : ''
-  const askedWords = dialogText ? normalizeScreenText(dialogText) : ''
-  const mentions = (words: RegExp): boolean => words.test(asked) || words.test(askedWords)
-  const isCalm = inDialog && asked !== '' && findRiskWord(askedWords) === null
-  if (cancelNames.test(name) || cancelNames.test(compact)) return isCalm && !mentions(cancelWords) ? 'safe' : 'unclear'
-  if (saveNames.test(name) || saveNames.test(compact)) {
-    const follows = mentions(questionWords) || mentions(saveWords) ? findRiskWord(askedWords.replace(refusingSave, ' | ')) : null
-    if (follows === 'payment') return 'pays'
-    return follows === 'delete' || mentions(overwriteWords) ? 'loses-work' : follows ? 'submits' : 'safe'
-  }
-  if (crossNames.test(name)) return mentions(keepWords) ? 'loses-work' : inDialog || inTitleBar ? 'safe' : 'unclear'
+  const mentions = (pattern: RegExp, text = words?.whole ?? ''): boolean => pattern.test(compactScreenText(text)) || pattern.test(text)
+  const isCalm = inDialog && words !== null && words.whole !== '' && findRiskWord([words.title, ...words.said, ...words.shown].join(' ')) === null
+  if (cancelNames.test(name) || cancelNames.test(compact)) return isCalm && !mentions(cancelWords, words.unsettled) ? 'safe' : 'unclear'
+  if (saveNames.test(name) || saveNames.test(compact)) return words ? readSaving(words, mentions(overwriteWords)) : 'safe'
+  if (crossNames.test(name)) return mentions(keepWords, words?.unlabelled) ? 'loses-work' : inDialog || inTitleBar ? 'safe' : 'unclear'
   const leaving = leaveWays.find(({ names }) => names.test(name) || names.test(compact))
   if (leaving) {
-    if (mentions(keepWords)) return 'loses-work'
-    if (dialogText === null && leaving.names !== closeNames) return 'safe'
-    return isCalm && !mentions(leaving.words) ? 'safe' : 'unclear'
+    if (mentions(keepWords, words?.unlabelled)) return 'loses-work'
+    if (words === null && leaving.names !== closeNames) return 'safe'
+    return isCalm && !mentions(leaving.words, words.unsettled) ? 'safe' : 'unclear'
   }
   if (!declineNames.test(name) && !declineNames.test(compact)) return null
   if (mentions(keepWords)) return 'loses-work'

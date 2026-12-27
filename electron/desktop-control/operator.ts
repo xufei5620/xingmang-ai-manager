@@ -5,6 +5,7 @@ import type {
 import { DesktopToolInputError, parseDesktopToolInput, type DesktopProgressInput, type DesktopToolAction, type DesktopToolName } from './action-input'
 import { AgentError, type AgentLoss, type AgentMode, type AgentProcess } from './agent-process'
 import { customerCopy, describeBlocked, describeRecoverable, providerCopy, screenContentNotice } from './copy'
+import { joinDialogText } from './dialog-words'
 import type { OperationBarAction, OperationBarView } from './operation-bar'
 import { describeDesktopKey } from './keys'
 import { acceptsAnswer, evaluateOperationBudget, operationLimits, type OperationUsage } from './operation-limits'
@@ -471,12 +472,12 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       if (action.type === 'scroll') return { level: 'plain' }
       const risky: RiskyAction = action.type === 'click' ? describeClick(action, seen)
         : action.type === 'type' ? { type: 'type', control: seen.control, text: action.text, replace: action.replace }
-          : { type: 'key', effect: action.key.effect, focused: seen.focused, dialogText: seen.dialogText, dialogUnread: seen.dialogUnread, inDialog: seen.focusedInDialog, inTitleBar: false }
+          : { type: 'key', effect: action.key.effect, focused: seen.focused, dialog: seen.dialog, dialogUnread: seen.dialogUnread, inDialog: seen.focusedInDialog, inTitleBar: false }
       return classifyActionRisk(risky)
     }
 
-    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, aroundUnread, dialogText, dialogUnread, controlInDialog, controlInTitleBar }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
-      return { type: 'click', count, control, around, aroundUnread, dialogText, dialogUnread, inDialog: controlInDialog, inTitleBar: controlInTitleBar }
+    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, aroundUnread, dialog, dialogUnread, controlInDialog, controlInTitleBar }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
+      return { type: 'click', count, control, around, aroundUnread, dialog, dialogUnread, inDialog: controlInDialog, inTitleBar: controlInTitleBar }
     }
 
     function boxOf(control: AgentControl | null): string {
@@ -497,7 +498,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       await ready()
       const gesture: ConfirmedGesture = action.type === 'key' ? { type: 'key', label: describeDesktopKey(action.key) } : action.type === 'click' ? { type: 'click', count: action.count } : { type: 'type' }
       const text = describeConfirmation({
-        kind, gesture, control, inside, unnamedBetween: seen.unnamedBetween, aroundUnread: action.type === 'click' && seen.aroundUnread, row: seen.row, dialogText: seen.dialogText, dialogUnread: seen.dialogUnread, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
+        kind, gesture, control, inside, unnamedBetween: seen.unnamedBetween, aroundUnread: action.type === 'click' && seen.aroundUnread, row: seen.row, dialogText: seen.dialog && joinDialogText(seen.dialog), dialogUnread: seen.dialogUnread, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
         typed: action.type === 'type' ? withTyped(action, control) : typed, providerName: turn.providerName, note,
       })
       const confirmationId = randomUUID()
@@ -552,7 +553,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         const second = await inspect(aim, at)
         const again = assess(action, second.seen)
         if (second.waited) return look(providerCopy.notDone)
-        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || second.seen.rowDigest !== seen.rowDigest || second.seen.aroundUnread !== seen.aroundUnread || second.seen.unnamedBetween !== seen.unnamedBetween || second.seen.dialogUnread !== seen.dialogUnread || popupOf(second.seen) !== shown.popup
+        if (JSON.stringify(again) !== JSON.stringify(risk) || JSON.stringify(second.seen.dialog) !== JSON.stringify(seen.dialog) || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || second.seen.rowDigest !== seen.rowDigest || second.seen.aroundUnread !== seen.aroundUnread || second.seen.unnamedBetween !== seen.unnamedBetween || second.seen.dialogUnread !== seen.dialogUnread || popupOf(second.seen) !== shown.popup
           || !sameControl(seen.control, second.seen.control) || !sameControl(seen.around, second.seen.around) || !sameControl(seen.focused, second.seen.focused)) throw new AgentError('control_changed')
         seen = second.seen
         confirmed = risk.kind

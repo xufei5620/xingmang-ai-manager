@@ -73,6 +73,18 @@ describe('desktop agent answers', () => {
     expect(answer('observe', observation({ unnamedBetween: true }))).toMatchObject({ payload: { unnamedBetween: true } })
     for (const dialogUnread of [undefined, null, 1, 'true']) expect(answer('observe', { ...observation(), dialogUnread }), String(dialogUnread)).toBeNull()
     expect(answer('observe', observation({ dialogUnread: true }))).toMatchObject({ payload: { dialogUnread: true } })
+    // Every line of a dialog says where it is written.
+    const lines = [{ from: 'title', text: '提示' }, { from: 'said', text: '要保存吗？' }, { from: 'field', text: '备注' }, { from: 'shown', text: '说明' }, { from: 'choice', text: '不再提示' }, { from: 'data', text: '张三' }]
+    for (const dialog of [null, [], lines, [{ from: 'said', text: '长'.repeat(1_000) }], Array.from({ length: 400 }, () => ({ from: 'data', text: '长'.repeat(900) }))]) {
+      expect(answer('observe', { ...observation(), dialog })).toMatchObject({ payload: { dialog } })
+    }
+    for (const dialog of [
+      undefined, '提示', {}, ['提示'], [{ text: '提示' }], [{ from: 'said' }], [{ from: 'said', text: '' }], [{ from: 'said', text: 7 }], [{ from: 'button', text: '提示' }], [{ from: 'said', text: '长'.repeat(1_001) }],
+      [{ from: 'said', text: '长'.repeat(600) }, { from: 'data', text: '短'.repeat(600) }], Array.from({ length: 401 }, () => ({ from: 'data', text: '张三' })),
+    ]) {
+      expect(answer('observe', { ...observation(), dialog }), JSON.stringify(dialog)?.slice(0, 80)).toBeNull()
+    }
+    expect(answer('observe', { ...observation(), dialog: [{ from: 'said', text: '提示', more: 1 }] })).toMatchObject({ payload: { dialog: [{ from: 'said', text: '提示' }] } })
     for (const field of ['controlInDialog', 'focusedInDialog', 'controlInTitleBar']) {
       for (const value of [undefined, null, 1, 'true']) expect(answer('observe', { ...observation(), [field]: value }), `${field} ${value}`).toBeNull()
       expect(answer('observe', observation({ [field]: true }))).toMatchObject({ payload: { [field]: true } })

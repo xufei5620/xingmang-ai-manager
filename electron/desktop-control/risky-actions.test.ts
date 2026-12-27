@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { control, inventoryWindow } from './fixtures.test-support'
+import { control, inventoryWindow, says } from './fixtures.test-support'
 import type { DesktopKeyEffect } from './keys'
 import type { AgentControlRole } from './protocol'
 import { classifyActionRisk, describeConfirmation, pickPressed, tellsPaymentStatus, type ActionRisk } from './risky-actions'
@@ -8,11 +8,11 @@ import { classifyActionRisk, describeConfirmation, pickPressed, tellsPaymentStat
 interface DialogChange { readonly inDialog?: boolean, readonly dialogUnread?: boolean, readonly inTitleBar?: boolean }
 
 function click(name: string, role: AgentControlRole = 'button', dialogText: string | null = null, count: 1 | 2 = 1, change: DialogChange = {}): ActionRisk {
-  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, aroundUnread: false, dialogText, dialogUnread: false, inDialog: dialogText !== null, inTitleBar: false, count, ...change })
+  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, aroundUnread: false, dialog: says(dialogText), dialogUnread: false, inDialog: dialogText !== null, inTitleBar: false, count, ...change })
 }
 
 function press(effect: DesktopKeyEffect, role: AgentControlRole | null, dialogText: string | null = null, name = '', change: DialogChange = {}): ActionRisk {
-  return classifyActionRisk({ type: 'key', effect, focused: role ? control({ role, name }) : null, dialogText, dialogUnread: false, inDialog: dialogText !== null, inTitleBar: false, ...change })
+  return classifyActionRisk({ type: 'key', effect, focused: role ? control({ role, name }) : null, dialog: says(dialogText), dialogUnread: false, inDialog: dialogText !== null, inTitleBar: false, ...change })
 }
 
 const plain = { level: 'plain' }
@@ -92,6 +92,11 @@ describe('classifyActionRisk for clicks', () => {
       expect(click(name, 'button', '还没有保存', 1, { inDialog: false, inTitleBar: true }), name).toEqual(deletes)
       expect(click(name, 'button', '换个颜色', 1, { inDialog: false, inTitleBar: true, dialogUnread: true }), name).toEqual(unsure)
     }
+    // What is around it is not on the title bar, even if it goes by the same name.
+    for (const name of ['×', '刷新']) {
+      const around = (outer: string) => classifyActionRisk({ type: 'click', count: 1, control: control({ role: 'text', name }), around: control({ role: 'button', name: outer }), aroundUnread: false, dialog: null, dialogUnread: false, inDialog: false, inTitleBar: true })
+      expect([around('×'), around('刷新')], name).toEqual([unsure, plain])
+    }
     // It is only that one button that is on the title bar, and only × that is so well known.
     expect(click('关闭', 'button', null, 1, { inTitleBar: true })).toEqual(unsure)
     expect(on('', '×', { outer: 'button', role: 'image' })).toEqual([unsure, '×'])
@@ -130,7 +135,7 @@ describe('classifyActionRisk for clicks', () => {
           for (const dialogText of ['保存后将自动提交审核，是否继续？', '保存后自动发货', '要一起打印吗', 'Saving will send it to the customer']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(submits)
           for (const dialogText of ['保存后将删除原来的单子', '原来的单子要作废吗', '已经有同名文件，要覆盖吗？', '已经有同名文件', '这个文件已存在，是否取代？', 'report.xlsx already exists']) expect(asked(dialogText, inDialog), `${name} ${dialogText}`).toEqual(deletes)
         }
-        for (const dialogText of ['', '要保存更改吗', '文档还没有保存，要保存吗？', '要保存吗？不保存的会丢失', '是否保留这些记录？', '付款方式 月结', '收货地址 发货日期', '新增客户 名称 电话', '要看别的吗？', 'Save changes to orders.xlsx?', "Save changes? If you don't save, they are lost"]) expect(asked(dialogText), `${name} ${dialogText}`).toEqual(plain)
+        for (const dialogText of ['', '要保存更改吗', '文档还没有保存，要保存吗？', '要保存吗？不保存的会丢失', '是否保留这些记录？', '付款方式：月结', '收货地址 发货日期', '新增客户 名称 电话', '要看别的吗？', 'Save changes to orders.xlsx?', "Save changes? If you don't save, they are lost"]) expect(asked(dialogText), `${name} ${dialogText}`).toEqual(plain)
       }
     }
     // What is painted around it counts the same.
@@ -178,7 +183,7 @@ describe('classifyActionRisk for clicks', () => {
     }
     // Words on a button of it, and the button around them.
     const onButton = (name: string, around: string) => {
-      const action = { type: 'click', count: 1, control: control({ role: 'text', name }), around: control({ name: around }), aroundUnread: false, dialogText: '换个颜色', dialogUnread: true, inDialog: true, inTitleBar: false } as const
+      const action = { type: 'click', count: 1, control: control({ role: 'text', name }), around: control({ name: around }), aroundUnread: false, dialog: says('换个颜色'), dialogUnread: true, inDialog: true, inTitleBar: false } as const
       return [classifyActionRisk(action), pickPressed(action)?.name]
     }
     expect(onButton('刷新', '刷新')).toEqual([unsure, '刷新'])
@@ -228,7 +233,8 @@ describe('classifyActionRisk for clicks', () => {
   it('takes a button it does not know for a yes when the window is about paying or deleting', () => {
     expect(click('就这么办', 'button', '将删除全部订单')).toEqual({ level: 'confirm', kind: 'delete' })
     expect(click('就这么办', 'button', '余额不足，请充值')).toEqual(handOver)
-    expect(click('保存', 'button', '付款方式 月结')).toEqual(plain)
+    expect(click('保存', 'button', '付款方式：月结')).toEqual(plain)
+    expect(click('保存', 'button', '这张单子还没有付款。')).toEqual(unsure)
     expect(click('保存', 'button', '已经有同名文件，要覆盖吗？')).toEqual(deletes)
   })
 
@@ -240,7 +246,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   it('asks when it cannot tell what is there', () => {
-    expect(classifyActionRisk({ type: 'click', control: null, around: null, aroundUnread: false, dialogText: null, dialogUnread: false, inDialog: false, inTitleBar: false, count: 1 })).toEqual(unsure)
+    expect(classifyActionRisk({ type: 'click', control: null, around: null, aroundUnread: false, dialog: null, dialogUnread: false, inDialog: false, inTitleBar: false, count: 1 })).toEqual(unsure)
     expect(click('', 'button')).toEqual(unsure)
     expect(click('\u200b ', 'link')).toEqual(unsure)
     // A drawn surface says nothing about what is painted on that spot, however harmless it calls itself.
@@ -268,7 +274,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   function on(name: string, around: string, change: { readonly role?: AgentControlRole, readonly outer?: AgentControlRole, readonly dialogText?: string, readonly inDialog?: boolean, readonly count?: 1 | 2 } = {}): [ActionRisk, string | undefined] {
-    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), aroundUnread: false, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.inDialog ?? change.dialogText !== undefined, inTitleBar: false } as const
+    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), aroundUnread: false, dialog: says(change.dialogText ?? null), dialogUnread: false, inDialog: change.inDialog ?? change.dialogText !== undefined, inTitleBar: false } as const
     return [classifyActionRisk(action), pickPressed(action)?.name]
   }
 
@@ -325,7 +331,7 @@ describe('classifyActionRisk for clicks', () => {
 
   it('asks when there was no answer about what is around it', () => {
     const unread = (name: string, around: string | null, change: { readonly role?: AgentControlRole, readonly dialogText?: string } = {}): [ActionRisk, string | undefined] => {
-      const action = { type: 'click', count: 1, control: control({ role: change.role ?? 'text', name }), around: around === null ? null : control({ role: 'custom', name: around }), aroundUnread: true, dialogText: change.dialogText ?? null, dialogUnread: false, inDialog: change.dialogText !== undefined, inTitleBar: false } as const
+      const action = { type: 'click', count: 1, control: control({ role: change.role ?? 'text', name }), around: around === null ? null : control({ role: 'custom', name: around }), aroundUnread: true, dialog: says(change.dialogText ?? null), dialogUnread: false, inDialog: change.dialogText !== undefined, inTitleBar: false } as const
       return [classifyActionRisk(action), pickPressed(action)?.name]
     }
     for (const around of [null, '', 'Panel1']) {

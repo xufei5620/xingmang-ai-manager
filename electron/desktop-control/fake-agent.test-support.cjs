@@ -86,7 +86,7 @@ function runFakeAgent({ input, output, world, exit, onAnswered, beatMs = 1_000 }
       kind: 'observation', window, popup: null, foreground: owner, owner: at ? owner : null, session: 'unlocked', passwordVisible: false, fileDialog: false,
       minimized: false, webAddress: null, control: at && at.ref ? world.controls.find(({ ref }) => ref === at.ref) ?? null : null, around: null, unnamedBetween: false, aroundUnread: false, row: null,
       rowDigest: world.seen.row ? createHash('sha256').update(world.seen.row).digest('hex').slice(0, 32) : null,
-      focused: world.controls.find(({ focused }) => focused) ?? null, dialogText: null, dialogUnread: false, controlInDialog: false, focusedInDialog: false, controlInTitleBar: false, ...world.seen,
+      focused: world.controls.find(({ focused }) => focused) ?? null, dialog: null, dialogUnread: false, controlInDialog: false, focusedInDialog: false, controlInTitleBar: false, ...world.seen,
     }
   }
 

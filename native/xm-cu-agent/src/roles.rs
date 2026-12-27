@@ -1,5 +1,6 @@
 //! 控件归成哪一种。系统报的种类很粗，归错了后面全错，所以拿不准的往“什么都点不了、写不了”那边归。
 
+use crate::desktop::Holder;
 use crate::protocol::Role;
 use crate::rules::is_named_close;
 
@@ -79,6 +80,15 @@ pub fn is_unreadable(control_type: i32, role: Role, value: Option<&str>) -> bool
     matches!(control_type, 50_004 | 50_030) && role != Role::Password && value.is_none()
 }
 
+/// 装的是一组东西，还是一行行的数据。窗格（50_033）说明不了：整个窗口、一张卡片都这么报。
+pub fn holder_of(control_type: i32) -> Holder {
+    match control_type {
+        50_026 => Holder::Section,
+        50_008 | 50_023 | 50_028 | 50_036 => Holder::List,
+        _ => Holder::Unknown,
+    }
+}
+
 /// 系统的标题栏。
 const TITLE_BAR: i32 = 50_037;
 
@@ -132,6 +142,17 @@ mod tests {
         assert!(!is_unreadable(50_004, Role::Password, None));
         for (control_type, role) in [(50_000, Role::Button), (50_020, Role::Text), (50_033, Role::Container), (50_007, Role::ListItem)] {
             assert!(!is_unreadable(control_type, role, None), "{control_type}");
+        }
+    }
+
+    #[test]
+    fn tells_a_group_box_and_a_list_from_a_pane() {
+        assert_eq!(holder_of(50_026), Holder::Section);
+        for list in [50_008, 50_023, 50_028, 50_036] {
+            assert_eq!(holder_of(list), Holder::List, "{list}");
+        }
+        for other in [50_000, 50_007, 50_018, 50_020, 50_032, 50_033, 50_037, 0] {
+            assert_eq!(holder_of(other), Holder::Unknown, "{other}");
         }
     }
 

@@ -4,8 +4,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::protocol::{self, Confirmation, Control, Failure, Observation, Operation, Role, Target, Window};
-use crate::rules::{self, Act, Aim, Dialog, KeyEffect, Retreat, Risk, Word};
+use crate::protocol::{self, Confirmation, Control, DialogLine, Failure, Observation, Operation, Role, Target, Window};
+use crate::rules::{self, Act, Aim, Dialog, KeyEffect, Retreat, Risk, Word, dialog::Words};
 
 fn read(source: &str) -> Value {
     serde_json::from_str(source).unwrap()
@@ -34,6 +34,7 @@ fn speaks_the_same_protocol() {
         ("nameLength", protocol::NAME_LENGTH),
         ("rowLength", protocol::ROW_LENGTH),
         ("dialogLength", protocol::DIALOG_LENGTH),
+        ("dialogLines", protocol::DIALOG_LINES),
         ("titleLength", protocol::TITLE_LENGTH),
         ("pathLength", protocol::PATH_LENGTH),
         ("imageBase64", protocol::IMAGE_BASE64),
@@ -84,15 +85,22 @@ fn reads_buttons_the_same_way() {
     let rows: Vec<(String, bool)> = examples("statuses");
     assert!(rows.len() > 500);
     expect_none("statuses", rows.iter().filter(|(value, status)| rules::is_status_text(value) != *status).map(|row| format!("{row:?}")).collect());
-    type Row = (String, Option<String>, Option<Word>, bool, bool, Option<Retreat>);
+    type Row = (String, Option<Vec<DialogLine>>, Option<Word>, bool, bool, Option<Retreat>);
     let rows: Vec<Row> = examples("retreats");
     expect_none(
         "retreats",
         rows.iter()
-            .filter(|(name, dialog, risk, inside, title_bar, expected)| rules::read_retreat(name, dialog.as_deref(), *risk, *inside, *title_bar) != *expected)
+            .filter(|(name, dialog, risk, inside, title_bar, expected)| rules::read_retreat(name, dialog.as_deref().map(Words::of).as_ref(), *risk, *inside, *title_bar) != *expected)
             .map(|row| format!("{row:?}"))
             .collect(),
     );
+}
+
+#[test]
+fn sorts_what_a_dialog_says_the_same_way() {
+    let rows: Vec<(Vec<DialogLine>, Words)> = examples("dialogs");
+    assert!(rows.len() > 300);
+    expect_none("dialogs", rows.iter().filter(|(lines, words)| Words::of(lines) != *words).map(|(lines, words)| format!("{lines:?}\n  {:?}\n  expected {words:?}", Words::of(lines))).collect());
 }
 
 #[test]
@@ -190,7 +198,7 @@ struct Shown {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Asked {
-    dialog_text: Option<String>,
+    dialog: Option<Vec<DialogLine>>,
     #[serde(default)]
     dialog_unread: bool,
     #[serde(default)]
@@ -200,8 +208,12 @@ struct Asked {
 }
 
 impl Asked {
-    fn dialog(&self) -> Dialog<'_> {
-        Dialog { text: self.dialog_text.as_deref(), unread: self.dialog_unread, inside: self.in_dialog, title_bar: self.in_title_bar }
+    fn words(&self) -> Option<Words> {
+        self.dialog.as_deref().map(Words::of)
+    }
+
+    fn dialog<'a>(&self, words: Option<&'a Words>) -> Dialog<'a> {
+        Dialog { words, unread: self.dialog_unread, inside: self.in_dialog, title_bar: self.in_title_bar }
     }
 }
 
@@ -241,9 +253,10 @@ fn judges_every_action_the_same_way() {
     let judge = |action: &Action| {
         let risk = match action {
             Action::Click { count, control: shown, around, around_unread, dialog } => {
-                rules::classify(&Act::Click { control: control(shown).as_ref(), around: control(around).as_ref(), around_unread: *around_unread, count: *count, dialog: dialog.dialog() })
+                let words = dialog.words();
+                rules::classify(&Act::Click { control: control(shown).as_ref(), around: control(around).as_ref(), around_unread: *around_unread, count: *count, dialog: dialog.dialog(words.as_ref()) })
             }
-            Action::Key { effect, focused, dialog } => rules::classify(&Act::Key { effect: *effect, focused: control(focused).as_ref(), dialog: dialog.dialog() }),
+            Action::Key { effect, focused, dialog } => rules::classify(&Act::Key { effect: *effect, focused: control(focused).as_ref(), dialog: dialog.dialog(dialog.words().as_ref()) }),
             Action::Type { control: shown, text, replace } => rules::classify(&Act::Type { control: control(shown).as_ref(), text, replace: *replace }),
         };
         match risk {

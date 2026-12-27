@@ -12,6 +12,8 @@ use crate::rules;
 use crate::server::Watcher;
 use crate::session::Operator;
 
+mod dialogs;
+
 fn world() -> World {
     serde_json::from_value(json!({
         "windows": [{
@@ -138,6 +140,17 @@ impl Bench {
 
 fn popup(world: &World) -> crate::protocol::Window {
     crate::protocol::Window { window_id: "1009".into(), title: "提示".into(), window_class: "#32770".into(), bounds: Rect { x: 400, y: 300, width: 400, height: 200 }, ..world.windows[0].clone() }
+}
+
+/// All that is written on the dialog, the way the customer is shown it.
+fn told(seen: &Observation) -> Option<String> {
+    let mut texts: Vec<&str> = Vec::new();
+    for line in seen.dialog.as_ref()? {
+        if !texts.contains(&line.text.as_str()) {
+            texts.push(&line.text);
+        }
+    }
+    Some(texts.join(" "))
 }
 
 fn popup_controls(text: &str) -> Vec<FakeControl> {
@@ -888,12 +901,13 @@ fn tells_of_the_button_around_what_is_pointed_at() {
         let mut bench = Bench::begun(desk);
         let at = json!({ "snapshotId": take_picture(&mut bench), "x": 125, "y": 340 });
         let seen = bench.observe(at.clone());
+        let words = seen.dialog.as_deref().map(rules::dialog::Words::of);
         let act = rules::Act::Click {
             control: seen.control.as_ref(),
             around: seen.around.as_ref(),
             around_unread: seen.around_unread,
             count: 1,
-            dialog: rules::Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog, title_bar: seen.control_in_title_bar },
+            dialog: rules::Dialog { words: words.as_ref(), unread: seen.dialog_unread, inside: seen.control_in_dialog, title_bar: seen.control_in_title_bar },
         };
         let judged = rules::check_confirmation(rules::classify(&act), None).err();
         // What is judged there is what is judged here, and the nod it asks for is the one that opens it.
@@ -1908,7 +1922,7 @@ fn tells_nothing_of_what_is_inside_a_window_it_may_not_touch() {
         let at = bench.find("数量");
         bench.change(change);
         let seen = bench.observe(at);
-        assert!(seen.control.is_none() && seen.focused.is_none() && seen.dialog_text.is_none());
+        assert!(seen.control.is_none() && seen.focused.is_none() && seen.dialog.is_none());
         assert!(seen.password_visible != Some(false));
     }
 }
@@ -1924,7 +1938,7 @@ fn takes_a_popup_as_a_part_of_the_window() {
     assert!(nodes.iter().any(|node| node.name == "确定") && !nodes.iter().any(|node| node.name == "新增"), "a window that cannot be clicked now is left out");
     let at = bench.find("确定");
     let seen = bench.observe(at);
-    assert_eq!(seen.dialog_text.as_deref(), Some("提示 确定要删除这 3 条记录吗？"));
+    assert_eq!(told(&seen).as_deref(), Some("提示 确定要删除这 3 条记录吗？"));
     assert_eq!(bench.click("确定", Value::Null), Err(Failure::NeedsConfirmation));
     assert_eq!(bench.click("确定", json!("delete")), Ok(Payload::Ack));
     assert_eq!(bench.journal(), ["click 确定"]);
@@ -1969,7 +1983,7 @@ fn says_when_it_did_not_read_all_of_a_dialog() {
         change(&mut shown);
         let seen = Bench::begun(shown).observe(Value::Null);
         assert_eq!(seen.dialog_unread, expected, "{index}");
-        assert!(seen.dialog_text.is_some_and(|text| text.starts_with("提示")), "{index}");
+        assert!(told(&seen).is_some_and(|text| text.starts_with("提示")), "{index}");
     }
     assert!(!Bench::begun(world()).observe(Value::Null).dialog_unread, "there is no dialog");
 }
@@ -2023,15 +2037,23 @@ fn reads_what_a_dialog_says_wherever_it_is_written() {
         json!({ "role": "check-box", "name": asked }),
         json!({ "role": "radio-button", "name": asked }),
     ] {
+        // A line of a list, what is filled in and a box to tick are not the dialog speaking: they are asked about, not left to the customer.
+        let data = ["list-item", "data-item", "tree-item", "cell", "check-box", "radio-button"].contains(&other["role"].as_str().unwrap()) || (other["role"] != "container" && other["value"] == asked);
         // Something else is written there as well, so that it is not only the title that was read.
         for others in [vec![other.clone()], vec![json!({ "role": "text", "name": "换个颜色" }), other.clone()]] {
             let desk = asking_with("保存", &others);
             let seen = Bench::begun(desk.clone()).observe(Value::Null);
-            assert!(seen.dialog_text.is_some_and(|text| text.contains(asked)), "{other}");
+            assert!(told(&seen).is_some_and(|text| text.contains(asked)), "{other}");
             assert!(others.len() == 1 || !seen.dialog_unread, "{other}");
             for op in ["click", "hotkey"] {
                 for confirmed in [json!(null), json!("submit"), json!("unrecognized")] {
-                    assert_eq!(press_either_way(&desk, op, "保存", &confirmed), PAYS, "{op} {other} {confirmed}");
+                    let expected = match confirmed.as_str() {
+                        _ if !data => PAYS,
+                        None => ASKS,
+                        Some("unrecognized") => Ok(Payload::Ack),
+                        Some(_) => Err(Failure::ControlChanged),
+                    };
+                    assert_eq!(press_either_way(&desk, op, "保存", &confirmed), expected, "{op} {other} {confirmed}");
                 }
             }
         }
@@ -2041,7 +2063,7 @@ fn reads_what_a_dialog_says_wherever_it_is_written() {
         "保存",
         &[json!({ "role": "text", "name": "单价" }), json!({ "role": "edit", "name": "单价", "value": "8" }), json!({ "role": "tab", "name": "付款" }), json!({ "role": "header", "name": "付款" })],
     );
-    assert_eq!(Bench::begun(desk).observe(Value::Null).dialog_text.as_deref(), Some("提示 单价 8"));
+    assert_eq!(told(&Bench::begun(desk).observe(Value::Null)).as_deref(), Some("提示 单价 8"));
 }
 
 #[test]
@@ -2204,8 +2226,8 @@ fn does_not_take_a_card_or_a_whole_program_for_the_dialog() {
             }
         }
     }
-    // A block with the same name around it is how a button is drawn. The dialog then says that word as well, and that is asked about for words like Cancel.
-    for (name, drawn, expected) in [("取消", "取 消", ASKS), ("关闭", "关闭", ASKS), ("×", "×", Ok(Payload::Ack))] {
+    // A block with the same name around it is how a button is drawn. It is not what the dialog says either.
+    for (name, drawn, expected) in [("取消", "取 消", Ok(Payload::Ack)), ("关闭", "关闭", Ok(Payload::Ack)), ("×", "×", Ok(Payload::Ack))] {
         let mut desk = asking("换个颜色");
         desk.control(93).name = name.into();
         desk.control(93).parent = Some(80);
@@ -2237,7 +2259,7 @@ fn does_not_take_a_card_or_a_whole_program_for_the_dialog() {
         let mut bench = Bench::begun(desk.clone());
         let at = bench.find(name);
         let seen = bench.observe(at);
-        assert!(seen.dialog_text.is_some() && !seen.dialog_unread && !seen.control_in_dialog && !seen.focused_in_dialog, "{name}");
+        assert!(seen.dialog.is_some() && !seen.dialog_unread && !seen.control_in_dialog && !seen.focused_in_dialog, "{name}");
         for op in ["click", "hotkey"] {
             assert_eq!(press_either_way(&desk, op, name, &Value::Null), ASKS, "{op} {name}");
             assert_eq!(press_either_way(&desk, op, name, &json!("unrecognized")), Ok(Payload::Ack), "{op} {name}");
@@ -2533,6 +2555,7 @@ fn stops_typing_into_a_cell_when_the_cursor_goes_to_another_one() {
     // The box was closed and the cell itself is only selected again: the next letters would start all over in it.
     let closed: Change = |world| world.focused = Some(7);
     let nowhere: Change = |world| world.focused = None;
+    let second: Change = |world| world.focused = Some(84);
     // Something else that opens right there: a list to pick from, and a box for a password.
     let listed: Change = |world| {
         world.control(83).bounds = Some(Rect { x: 600, y: 300, width: 80, height: 90 });
@@ -2547,7 +2570,7 @@ fn stops_typing_into_a_cell_when_the_cursor_goes_to_another_one() {
     let long = "0123456789".repeat(4);
     // What happens right before the n-th letter, what is typed, and how many letters may be out by the time it stops.
     type Case<'a> = (&'a [(usize, Change)], &'a str, &'a Result<Payload, Failure>, usize);
-    let cases: [Case; 19] = [
+    let cases: [Case; 21] = [
         (&[], &long, &stays, 40),
         (&[(2, opened)], &long, &stays, 40),
         (&[(2, floating)], &long, &stays, 40),
@@ -2565,6 +2588,9 @@ fn stops_typing_into_a_cell_when_the_cursor_goes_to_another_one() {
         (&[(0, table), (2, floating), (20, closed)], &long, &stops, 32),
         (&[(2, floating), (20, moved)], &long, &stops, 32),
         (&[(2, opened), (20, nowhere)], &long, &stops, 32),
+        // Another small box in the very same cell is another place all the same.
+        (&[(2, opened), (20, second)], &long, &stops, 32),
+        (&[(2, opened), (39, second)], &long, &stops, 40),
         (&[(2, listed)], &long, &stops, 16),
         (&[(2, secret)], &long, &stops, 16),
         // Within the last letters, too: some of them are somewhere else.
@@ -2577,6 +2603,7 @@ fn stops_typing_into_a_cell_when_the_cursor_goes_to_another_one() {
         desk.controls.push(extra(json!({ "id": 81, "parent": 7, "role": "edit", "name": "", "value": "" })));
         desk.controls.push(extra(json!({ "id": 82, "parent": 1, "role": "edit", "name": "", "value": "" })));
         desk.controls.push(extra(json!({ "id": 83, "parent": 1, "role": "list-item", "name": "" })));
+        desk.controls.push(extra(json!({ "id": 84, "parent": 7, "role": "edit", "name": "", "value": "" })));
         let mut bench = Bench::begun(desk);
         let at = bench.find("单价");
         let changes = changes.to_vec();

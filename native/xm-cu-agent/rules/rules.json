@@ -2,7 +2,7 @@
   "protocol": {
     "version": 1,
     "line": {"requestBytes":65536,"responseBytes":8388608},
-    "limits": {"windows":200,"nodes":800,"depth":40,"nameLength":200,"rowLength":1000,"dialogLength":1000,"titleLength":300,"pathLength":1024,"imageBase64":4194304,"imageEdge":1600},
+    "limits": {"windows":200,"nodes":800,"depth":40,"nameLength":200,"rowLength":1000,"dialogLength":1000,"dialogLines":400,"titleLength":300,"pathLength":1024,"imageBase64":4194304,"imageEdge":1600},
     "roles": ["button","split-button","menu-item","link","check-box","radio-button","combo-box","edit","password","document","list-item","data-item","cell","tab","tree-item","header","spinner","slider","scroll-bar","text","image","container","custom"],
     "failures": ["bad_request","busy","aborted","target_gone","target_changed","target_not_foreground","target_covered","outside_window","snapshot_stale","control_gone","control_changed","control_disabled","needs_confirmation","line_break","blocked_app","blocked_title","blocked_payment","blocked_password","blocked_session","blocked_elevated","blocked_key","file_dialog","customer_input","limit_reached","permission_missing","capture_failed","input_rejected","internal"],
     "operations": ["hello","list_windows","check_window","begin","observe","inspect_tree","capture_region","click","type_text","hotkey","scroll","abort"]
@@ -52,6 +52,19 @@
     "refusingSave": "不\\s*保\\s*存|\\bdon'?t save\\b",
     "questionWords": "[?吗呢么哪]|是否|要不要|是不是|能不能|可不可以|有没有|还是|\\b(?:are you sure|whether|(?:do|would|will|shall|should|can|may) (?:you|we|i))\\b",
     "overwriteWords": "覆盖|替换|取代|同名|\\b(?:overwrite|replace|already exists)\\b"
+  },
+  "dialogs": {
+    "fileNames": "[\"“「『《‘'][^\"“”「」『』《》‘’']{1,120}(?:\\.(?:docx?|xlsx?|xlsm|csv|pptx?|pdf|txt|rtf|wps|et|dps|ofd|md|xml|json|html?|jpe?g|png|gif|bmp|zip|rar|7z|bak)[\"”」』》’']|[\"”」』》’'] ?的(?:更改|修改|改动))|\\b[a-z]:[\\\\/][^\"“”<>|*?!。,;]{1,240}\\.(?:docx?|xlsx?|xlsm|csv|pptx?|pdf|txt|rtf|wps|et|dps|ofd|md|xml|json|html?|jpe?g|png|gif|bmp|zip|rar|7z|bak)\\b|对 ?[^\\s\"“”?!。,;:]{1,80}\\.(?:docx?|xlsx?|xlsm|csv|pptx?|pdf|txt|rtf|wps|et|dps|ofd|md|xml|json|html?|jpe?g|png|gif|bmp|zip|rar|7z|bak) ?的(?:更改|修改|改动)|\\bchanges (?:you made )?(?:to|in) (?:[\"“‘'][^\"“”‘’']{1,120}[\"”’']|[^\"“”?!,;]{1,120}\\.(?:docx?|xlsx?|xlsm|csv|pptx?|pdf|txt|rtf|wps|et|dps|ofd|md|xml|json|html?|jpe?g|png|gif|bmp|zip|rar|7z|bak)\\b)|^[^\\s\"“”?!。,;:]{1,120}\\.(?:docx?|xlsx?|xlsm|csv|pptx?|pdf|txt|rtf|wps|et|dps|ofd|md|xml|json|html?|jpe?g|png|gif|bmp|zip|rar|7z|bak)$",
+    "speechWords": "[?!。,;]|[吗呢么哪]|请|确认|确定|立即|现在|继续|不能|不可|不会|不要|不再|无法|将|后|未存|未保存|丢|是否|要不要|是不是|有没有|还是|能不能|\\b(?:you|your|will|are|is|was|do|does|did|this|these|can'?t|cannot|won'?t|please|now|after|before|and|then)\\b",
+    "nounEndings": "(?:方式|条件|状态|日期|时间|期限|周期|类型|种类|类别|分类|科目|金额|总额|余额|账号|帐号|账户|户名|卡号|银行|人|员|方|单位|部门|对象|单|单号|编号|号码|号|名称|名|备注|说明|意见|原因|事由|内容|信息|明细|记录|项目|比例|税率|币种|数量|次数|数|凭证|附件|地址|位置|路径|目录|文件夹|文件|格式|范围|选项|设置|为|到|至|\\b(?:method|status|terms|date|time|type|amount|account|name|number|no|reason|location|path|folder|currency|to|as|with|by|what))$",
+    "settledEndings": "(?:方式|条件|状态|日期|时间|期限|周期|类型|科目|\\b(?:method|status|terms|date|time|type))$",
+    "yesNoField": "^是否(.{1,8})$",
+    "fieldTail": "(?:\\s*\\([^()]{1,8}\\)|[\\s*:]+)+$",
+    "actingWords": "保存|覆盖|替换|继续|退出|关闭|取消|返回|放弃|修改|更改|新增|新建|重试|重启|打开|提交|发送|发布|发货|出库|入库|审核|打印|登录|安装|执行|同步|上传|导入|导出|更新|升级|过账|记账",
+    "paperNames": "(?:付款|支付|收款|退款|转账|汇款|充值|购买)(?:申请)?(?:单据?|记录|明细|清单|列表|报表|查询|统计|台账|管理)(?![位笔价号个独])|\\bpayment (?:list|records?|history|slip|voucher)\\b",
+    "settledLine": "^已经?(?:取消|关闭|返回)$",
+    "filledField": "^([^:]{1,24}): *(.{1,40})$",
+    "longestField": 24
   },
   "risks": {
     "passiveRoles": ["edit","document","combo-box","tab","tree-item","header","spinner","slider","scroll-bar"],

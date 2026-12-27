@@ -21,6 +21,7 @@ export const agentPayloadLimits = {
   /** 一行里每一格写着的字，连在一起。客户点头之前要看得全。 */
   rowLength: 1_000,
   dialogLength: 1_000,
+  dialogLines: 400,
   titleLength: 300,
   pathLength: 1_024,
   imageBase64: 4 * 1024 * 1024,
@@ -247,6 +248,19 @@ export interface AgentWindowOwner {
   readonly processId: number
 }
 
+/**
+ * 弹窗里的一行字写在哪里。拿来判的只有弹窗自己说的话，所以要分清，见 dialog-words.ts。
+ *
+ * `title` 标题；`said` 写着的一段字、一个链接；`field` 输入框前面那几个字、输入框自己的名字；`shown` 框框、认不出的控件上写着的；`choice` 勾选框、单选上写着的；
+ * `data` 列表、表格的一行里的，输入框里填着的。拿不准的写 `said`。
+ */
+export const dialogLineSources = ['title', 'said', 'field', 'shown', 'choice', 'data'] as const
+
+export interface DialogLine {
+  readonly from: (typeof dialogLineSources)[number]
+  readonly text: string
+}
+
 /** 动手之前的那一眼。主进程据此判断，助手动手前自己还会再看一次。 */
 export interface AgentObservation {
   readonly kind: 'observation'
@@ -279,8 +293,8 @@ export interface AgentObservation {
   /** 没有截短的整行的摘要，每一格的名字和内容都算进去。客户点头以后，照它核还是不是刚才那一行。`row` 是 null 或者空的，这里给 null。 */
   readonly rowDigest: string | null
   readonly focused: AgentControl | null
-  /** 跟要点的控件同一个弹窗里的说明文字，用来分清“确定”是确定什么。不带按钮自己的名字。 */
-  readonly dialogText: string | null
+  /** 跟要点的控件同一个弹窗里写着的字，用来分清“确定”是确定什么。不带按钮自己的名字，一段字当按钮用、只写着“取消”的也不带。没有弹窗给 null。 */
+  readonly dialog: readonly DialogLine[] | null
   /**
    * 要点的那个就在弹窗里：不是弹窗后面主窗口上的，不在弹窗里哪张单子的一行里、哪张有名字的卡片上；主窗口自己是系统对话框的也不算。说不准的给 false。
    * “取消”“关闭”要靠它分：弹窗上的是不办了，单子上、卡片上的是取消那张单子。
@@ -290,7 +304,7 @@ export interface AgentObservation {
   readonly focusedInDialog: boolean
   /** 要点的是窗口标题栏上系统自己的那个关闭按钮。报上来的名字也是“×”，单子、卡片上自己画的“×”不算。 */
   readonly controlInTitleBar: boolean
-  /** 弹窗里的字没读全：控件太多、有一块对方软件不回话、有个框问不出写着什么、字太多，或者除了标题一句都没读到。`dialogText` 是读到了的那些。 */
+  /** 弹窗里的字没读全：控件太多、有一块对方软件不回话、有个框问不出写着什么、字太多，或者除了标题一句都没读到。`dialog` 是读到了的那些。 */
   readonly dialogUnread: boolean
 }
 
