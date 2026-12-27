@@ -15,6 +15,7 @@ import { createCanvasGeneration, type CanvasAccount, type NewOutput, type NewTur
 import { createCanvasLibrary, maximumPictureBytes, type CanvasPicture } from './canvas-library'
 import { buildGenerationOptions, createCanvasModels, resolveCanvasSize, resolveMatchingSize, type CanvasImageModel, type CanvasModelSource } from './canvas-models'
 import type { CanvasPictureSender } from './canvas-picture-sender'
+import { createCanvasPrompts } from './canvas-prompts'
 import { assertWorkingSize, cropPixels, encodePng, normalizeCrop, removePlainBackground } from './canvas-pixels'
 import { buildEditPlan, buildKitPlan, describeRecipe, requiredTask, type CanvasPictureDecoder, type PicturePlan } from './canvas-recipes'
 import type { CanvasTemplates } from './canvas-templates'
@@ -96,6 +97,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   const boards = createCanvasBoardStore({ shelf: 'projects/v1', now })
   const myTemplates = createCanvasBoardStore({ shelf: 'projects/templates-v1', now })
   const library = createCanvasLibrary({ now })
+  const prompts = createCanvasPrompts({ now })
   const models = createCanvasModels(now)
   const listeners = new Set<(event: CanvasDomainEvent) => void>()
   const thumbnails = new Map<string, CanvasAssetImage>()
@@ -345,7 +347,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   }
 
   const features: CanvasFeatures = {
-    image: true, video: false, kit: true, upscale: options.upscale !== null, cutout: true, prompts: false, templates: true, assistant: false,
+    image: true, video: false, kit: true, upscale: options.upscale !== null, cutout: true, prompts: true, templates: true, assistant: true,
     classicImport: true,
   }
 
@@ -618,12 +620,12 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return null
     }),
 
-    // 提示词库和创作助手还没有接，features 里写着 false，界面没有入口。
-    listPrompts: async () => ({ ok: true, data: [] }),
-    savePrompt: async () => failure('WRITE_FAILED', '提示词库还不能用。'),
-    setPromptFavorite: async () => failure('WRITE_FAILED', '提示词库还不能用。'),
-    deletePrompt: async () => failure('WRITE_FAILED', '提示词库还不能用。'),
-    planPictures: async () => failure('MODEL_UNAVAILABLE', '创作助手还不能用。'),
+    listPrompts: () => read('prompts', ({ folder }) => prompts.list(folder)),
+    savePrompt: (input) => write('prompt-save', ({ folder }) => prompts.save(folder, input)),
+    setPromptFavorite: ({ promptId, favorite }) => write('prompt-favorite', ({ folder }) => prompts.setFavorite(folder, promptId, favorite)),
+    deletePrompt: ({ promptId }) => write('prompt-delete', ({ folder }) => prompts.remove(folder, promptId)),
+    // 1.0 的创作助手就是提示词库，不替客户规划图片，界面没有地方叫它。
+    planPictures: async () => failure('MODEL_UNAVAILABLE', '这个功能还不能用。'),
 
     subscribe(listener) {
       listeners.add(listener)

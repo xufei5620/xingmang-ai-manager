@@ -1,5 +1,6 @@
 import { maximumPictureBytes } from '../../canvas-projects/canvas-library'
 import { isCanvasBoardDocument, isCanvasProjectName } from '../../canvas-projects/canvas-document'
+import { officialPromptId } from '../../canvas-projects/canvas-prompts'
 import { canvasKitItems, canvasPlaces, maximumPromptLength } from '../../canvas-projects/canvas-turns'
 import { isRecoveryUuid } from '../../recovery-inbox-v1'
 import type {
@@ -60,6 +61,11 @@ function readTemplateId(value: unknown): { readonly templateId: string } {
   const { templateId } = requirePlainObject(value, ['templateId'], '模板')
   if (typeof templateId !== 'string' || !/^[a-z0-9._-]{4,80}$/.test(templateId)) fail('模板格式无效')
   return { templateId }
+}
+
+/** 收藏的只会是现成的那些，编号是我们起的；自己存的是一串随机编号，只能删。 */
+function requireOfficialPrompt(value: unknown): string {
+  return typeof value === 'string' && officialPromptId.test(value) ? value : fail('提示词格式无效')
 }
 
 function requireDocument(value: unknown): CanvasBoardDocument {
@@ -333,7 +339,7 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
       log: 'normal',
       input(value) {
         const input = requirePlainObject(value, ['promptId', 'favorite'], '提示词')
-        return { promptId: requireUuid(input.promptId, '提示词'), favorite: requireBoolean(input.favorite, '收藏') }
+        return { promptId: requireOfficialPrompt(input.promptId), favorite: requireBoolean(input.favorite, '收藏') }
       },
     },
     deletePrompt: { log: 'normal', input: (value) => ({ promptId: requireUuid(requirePlainObject(value, ['promptId'], '提示词').promptId, '提示词') }) },

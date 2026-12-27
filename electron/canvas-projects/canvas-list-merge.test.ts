@@ -164,6 +164,20 @@ describe('the two files of a list', () => {
     expect(await combine([listed(two)], ['x'.repeat(8 * 1024 * 1024 + 1)])).toEqual({ aside: { side: 'other', file: main } })
   })
 
+  it('keeps the prompts kept on either side, and the same words only once', async () => {
+    const file = 'projects/v1/prompts.json'
+    const own = (text: string) => ({ promptId: randomUUID(), title: text, text, category: '我的', createdAt: at(1) })
+    const [here, twin, there] = [own('这边'), own('两边'), own('那边')]
+    const kept = JSON.stringify({ version: 1, favorites: ['food-cream-cake'], own: [here, twin] })
+    const other = JSON.stringify({ version: 1, favorites: ['food-hot-noodles', 'food-cream-cake'], own: [{ ...twin, promptId: randomUUID() }, there] })
+    expect(findSharedLists([file, file + '.bak'], [file])).toEqual([file])
+    const merged = await combine([kept], [other], file)
+    expect(JSON.parse(merged!.text!)).toEqual({ version: 1, favorites: ['food-cream-cake', 'food-hot-noodles'], own: [here, twin, there] })
+    expect(merged!.previous).toBe(kept)
+    // Once more, as after a power cut: nothing left to do.
+    expect(await combine([merged!.text], [other], file)).toBeNull()
+  })
+
   it('stops when the disk cannot be read instead of taking the list for damaged', async () => {
     const files: ListFiles = { size: () => 10, read: async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }) } }
     await expect(combineCanvasList(main, files, parted)).rejects.toMatchObject({ code: 'EIO' })

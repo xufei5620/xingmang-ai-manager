@@ -8,16 +8,17 @@ import { Popover, PopoverCard } from '../../../ui/Popover'
 import type { ToastMessage } from '../../../ui/Toast'
 import { nodeKindAvailable } from '../features'
 import { PromptBar } from '../GenerationControls'
-import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask } from '../types'
+import type { PromptListProps } from '../prompt-list'
+import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask, PromptSample } from '../types'
 import { endGesture, record, redo, restoreRemoved, undo, type BoardHistory } from './board-history'
 import {
-  addNodes, boardFullText, bringNodes, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps,
+  addNodes, boardFullText, bringNodes, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps, placeText,
   pasteNodes, pickNodes, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
   type BoardDocument, type BoardNode, type BoardNodeKind, type BoardView, type Insets, type Point,
 } from './board-model'
 import { BoardHeader, type SaveProblem } from './BoardHeader'
 import { BoardScene } from './BoardScene'
-import { CreationAssistant, type CreationAssistantProps } from './CreationAssistant'
+import { CreationAssistant } from './CreationAssistant'
 import { useBoardView } from './use-board-view'
 import './board.css'
 
@@ -65,7 +66,9 @@ export interface CanvasBoardProps {
   /** 没存进去时告诉客户，不能让人以为已经存好了。 */
   saveProblem?: SaveProblem
   assistantOpen: boolean
-  assistant: Omit<CreationAssistantProps, 'onClose' | 'options' | 'features'>
+  assistant: PromptListProps
+  /** 把画布上的一段文字存进提示词收藏。 */
+  onSavePrompt(text: string): void
   onAssistantToggle(open: boolean): void
   onRetrySave(): void
   onRename(name: string): void
@@ -110,6 +113,7 @@ const steps: Readonly<Record<string, Point>> = { arrowleft: { x: -1, y: 0 }, arr
 const promptHeight = 122
 const blockedPromptHeight = 166
 const assistantWidth = 340
+const narrowestPrompt = 560
 const nodeToolsWidth = 368
 const compactToolsWidth = 184
 const clipType = 'application/x-xingmang-board'
@@ -149,7 +153,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const board = history.present
   const { nodes } = board
   const empty = nodes.length === 0
-  const assistantOpen = props.assistantOpen && features.assistant && !empty
+  const assistantOpen = props.assistantOpen && features.assistant
   const root = useRef<HTMLDivElement>(null)
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(props.initialSelection))
   const [focusedId, setFocusedId] = useState<string>()
@@ -163,11 +167,19 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const hadFocus = useRef(false)
   const ownChange = useRef(false)
   const [boardToken] = useState(newId)
+  const [justOpened, setJustOpened] = useState(true)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setJustOpened(false), 1_000)
+    return () => window.clearTimeout(timer)
+  }, [])
 
   function insets(withAssistant: boolean): Insets {
     return { left: 92, top: 70, right: withAssistant ? assistantWidth + 24 : 40, bottom: withAssistant ? 40 : 80 }
   }
   const { size, view, grid, motion, pan, settle, stopSettling } = useBoardView({ root, nodes, insets: insets(assistantOpen), initial: props.initialView })
+  const covered = assistantOpen ? assistantWidth : 0
+  // 窗口小、助手又开着时，描述框放不下就不出来。
+  const roomForPrompt = size.width - covered >= narrowestPrompt
   const existing = nodes.filter(({ id }) => selected.has(id))
   const single = existing.length === 1 ? existing[0] : undefined
 
@@ -229,6 +241,13 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const area = insets(assistantOpen)
     return toBoard(view, { x: area.left + (size.width - area.left - area.right) / 2, y: area.top + (size.height - area.top - area.bottom) / 2 })
   }
+  function isInView(node: BoardNode): boolean {
+    const area = insets(assistantOpen)
+    const { x, y, width, height } = nodeRect(node)
+    const left = x * view.scale + view.x
+    const top = y * view.scale + view.y
+    return left >= area.left && top >= area.top && left + width * view.scale <= size.width - area.right && top + height * view.scale <= size.height - area.bottom
+  }
   function hasRoom(count: number): boolean {
     if (nodes.length + count <= maximumNodes) return true
     onNotify({ text: boardFullText })
@@ -246,6 +265,21 @@ export function CanvasBoard(props: CanvasBoardProps) {
     }
     select(new Set([id]))
     setTool('select')
+  }
+
+  /** 创作助手里点的提示词：放一格文字、选中它，描述框就跟过来，生成要客户自己再点。 */
+  function addPrompt({ text }: PromptSample) {
+    if (!hasRoom(1)) return
+    const id = newId()
+    const next = placeText(board, id, text, centerPoint())
+    edit(() => next)
+    // 画布上已经有东西时会往下挪，挪出了看得见的地方就跟过去。
+    const placed = next.nodes.find((node) => node.id === id)
+    if (placed && !isInView(placed)) settle(fitView(next.nodes, size, insets(assistantOpen)))
+    select(new Set([id]))
+    setEditingId(undefined)
+    setTool('select')
+    onNotify({ text: roomForPrompt ? '已添加到画布' : '已添加到画布，关闭创作助手后可以生成', actionLabel: '撤销', onAction: () => onHistoryChange((current) => record(current, removeNodes(current.present, new Set([id])))) })
   }
 
   function removeSelected() {
@@ -463,7 +497,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const words = target ? linkedTexts(board, target.id) : single?.text?.trim() ? [single.text.trim()] : []
   const task = references.length > 0 ? 'edit' : 'image'
   const busy = gesture !== null && gesture.kind !== 'marquee'
-  const prompting = features.image && !assistantOpen && !busy && existing.length < 2 && (!single || single.kind === 'image' || single.kind === 'text')
+  const savable = single?.kind === 'text' ? single.text?.trim() || undefined : undefined
+  const prompting = features.image && roomForPrompt && !busy && existing.length < 2 && (!single || single.kind === 'image' || single.kind === 'text')
 
   function generate() {
     if (!hasRoom(options.selections[task].amount)) return
@@ -577,13 +612,13 @@ export function CanvasBoard(props: CanvasBoardProps) {
         {connecting}
         {marquee && <i className="canvas-marquee" style={{ left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height }} />}
         {shownSingle?.kind === 'image' && !shownSingle.state && shownSingle.assetId !== undefined && !busy && (
-          <NodeTools node={shownSingle} assetId={shownSingle.assetId} view={view} size={size} coveredRight={assistantOpen ? assistantWidth : 0} features={features} onEditImage={props.onEditImage} onUpscaleImage={props.onUpscaleImage} />
+          <NodeTools node={shownSingle} assetId={shownSingle.assetId} view={view} size={size} coveredRight={covered} features={features} onEditImage={props.onEditImage} onUpscaleImage={props.onUpscaleImage} />
         )}
       </div>
 
       {underHeader && <i className="canvas-header-fade" />}
       {prompting && (
-        <div className="canvas-board-prompt" data-board-control style={placePrompt(single, view, size, options.block ? blockedPromptHeight : promptHeight, empty)}>
+        <div className="canvas-board-prompt" data-board-control style={placePrompt(single, view, { ...size, width: size.width - covered }, options.block ? blockedPromptHeight : promptHeight, empty)}>
           <PromptBar
             task={task}
             options={options}
@@ -591,6 +626,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
             hasLinkedText={words.length > 0}
             multiline
             submitting={props.submitting}
+            justOpened={justOpened}
             onTextChange={props.onPromptChange}
             onAddReference={() => props.onImport(undefined, centerPoint())}
             onVoice={props.onVoice}
@@ -598,8 +634,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
           />
         </div>
       )}
-      {empty && <EmptyBoard birdTop={Math.min(520, size.height - promptHeight - 66) - 300} drawing={features.image} />}
-      {assistantOpen && <CreationAssistant {...props.assistant} options={options} features={features} onClose={() => toggleAssistant(false)} />}
+      {empty && <EmptyBoard right={covered} birdTop={Math.min(520, size.height - promptHeight - 66) - 300} drawing={features.image} />}
+      {assistantOpen && <CreationAssistant {...props.assistant} onAdd={addPrompt} onSaveSelected={savable === undefined ? undefined : () => props.onSavePrompt(savable)} onClose={() => toggleAssistant(false)} />}
 
       <div className="canvas-zoom" data-board-control style={{ right: assistantOpen ? 354 : 18 }}>
         <IconButton icon="minus" iconSize={16} label="缩小" disabled={view.scale === clampScale(0)} onClick={() => zoom(.8)} />
@@ -646,9 +682,9 @@ function placePrompt(single: BoardNode | undefined, view: BoardView, size: Board
   }
 }
 
-function EmptyBoard({ birdTop, drawing }: { birdTop: number; drawing: boolean }) {
+function EmptyBoard({ birdTop, right, drawing }: { birdTop: number; right: number; drawing: boolean }) {
   return (
-    <div className="canvas-empty" style={{ top: Math.max(76, birdTop) }}>
+    <div className="canvas-empty" style={{ top: Math.max(76, birdTop), right }}>
       {birdTop > 60 && <img src={emptyBird} height={170} alt="" />}
       <b>空白画布</b><span>{drawing ? '拖入图片，或输入描述开始创作' : '拖入图片，或从左边添加内容'}</span>
     </div>

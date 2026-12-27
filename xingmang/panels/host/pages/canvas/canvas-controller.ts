@@ -3,7 +3,8 @@ import type {
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
-import { boardFullText, maximumNodes, type Point } from '../../../pages/canvas/board/board-model'
+import { record } from '../../../pages/canvas/board/board-history'
+import { boardFullText, maximumNodes, placeText, type Point } from '../../../pages/canvas/board/board-model'
 import { maximumPrompt } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
@@ -13,6 +14,7 @@ import {
   ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, saveApartFirst, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
+import { createPromptShelf, type PromptShelfState } from './prompt-shelf'
 
 const pageSize = 60
 const maximumListed = 1_000
@@ -75,6 +77,10 @@ export interface CanvasViewState {
   readonly kit: KitPictures
   readonly upscale: UpscaleState
   readonly templates: readonly CanvasTemplateSummary[]
+  readonly prompts: PromptShelfState
+  readonly assistantOpen: boolean
+  /** 从提示词库放上来的那一格，打开画布时就选中它。 */
+  readonly arrivedNodeId?: string
 }
 
 export interface CanvasControllerOptions {
@@ -87,7 +93,7 @@ const idleEdit: EditState = { tool: 'mask', local: [], cutout: { running: false 
 function startState(): CanvasViewState {
   return {
     section: 'all', entered: false, choosingFolder: false, unsaved: [], online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, selections: settleSelections(noOptions), submitting: false, unresolved: false,
-    turns: { image: [], edit: [], kit: [] }, prompt: '', references: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [],
+    turns: { image: [], edit: [], kit: [] }, prompt: '', references: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [], prompts: { prompts: [], status: 'loading' }, assistantOpen: false,
   }
 }
 
@@ -253,6 +259,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     // 对的时候可能另存出一张，列表等对完再读。
     const checked = Promise.all(fresh ? [...openBoards()].map((board) => board.recheck()) : [])
     await Promise.all([checked.then(loadProjects), loadClassic(), result.data.features.image ? loadOptions() : undefined])
+    if (state.prompts.status === undefined) void promptShelf.load()
     if (fresh) await refreshTurns()
   }
 
@@ -357,10 +364,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     return () => ticket === opening && state.section === section
   }
 
-  function openSession(next: BoardSession): void {
+  function openSession(next: BoardSession, arrivedNodeId?: string): void {
     opening += 1
     session = next
-    set({ section: 'board', board: next.read(), choosingFolder: false, unsaved: listUnsaved() })
+    set({ section: 'board', board: next.read(), choosingFolder: false, unsaved: listUnsaved(), arrivedNodeId })
   }
 
   /** 好几张都没存成时，左栏里要分得出是哪一张。 */
@@ -468,15 +475,19 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     if (state.section === 'all') await openBoard(projectId)
   }
 
-  /** 从别的页面送图过来：放到正开着的、或者最近一张画布上，都没有就新建。 */
-  async function addToBoard(assetIds: readonly string[]): Promise<void> {
-    if (assetIds.length === 0) return
+  async function findRoom(): Promise<boolean> {
     if (!session) {
       const recent = state.projects.find(({ problem }) => problem === undefined)
       if (!recent || await openBoard(recent.projectId) === 'failed') newBoard()
     }
-    if (!session) return notify({ text: '还没有放到画布上，请再点一次。' })
-    if (isFull(session)) return notify({ text: boardFullText })
+    const problem = !session ? '还没有放到画布上，请再点一次。' : isFull(session) ? boardFullText : undefined
+    if (problem) notify({ text: problem })
+    return problem === undefined
+  }
+
+  /** 从别的页面送图过来：放到正开着的、或者最近一张画布上，都没有就新建。 */
+  async function addToBoard(assetIds: readonly string[]): Promise<void> {
+    if (assetIds.length === 0 || !await findRoom() || !session) return
     const left = session.place({
       pictures: assetIds.map((assetId) => ({ id: crypto.randomUUID(), title: titleOf(assetId), assetId })), center: besideContent(session.read().history.present, assetIds.length),
     })
@@ -990,6 +1001,25 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     saveCurrent: board.saveTemplate,
   }
 
+  const promptShelf = createPromptShelf({ api: () => api, changed: (shelf) => set({ prompts: shelf }), notify })
+  const prompts = {
+    reload: () => void promptShelf.load(),
+    setFavorite: (id: string, favorite: boolean) => void promptShelf.setFavorite(id, favorite),
+    save: (text: string) => void promptShelf.save(text),
+    /** 放到正开着的、或者最近一张画布上。只放文字，不生成。 */
+    async use(text: string) {
+      if (!await findRoom() || !session) return
+      const id = crypto.randomUUID()
+      session.update((history) => record(history, placeText(history.present, id, text, besideContent(history.present, 1))))
+      openSession(session, id)
+      notify({ text: '已添加到画布，点「生成」才会出图' })
+    },
+    toggleAssistant(assistantOpen: boolean) {
+      set({ assistantOpen })
+      if (assistantOpen) void promptShelf.load()
+    },
+  }
+
   // ---- 事件 ----
 
   function handle(event: CanvasDomainEvent): void {
@@ -1019,7 +1049,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   function open(section: CanvasSection): void {
     // 点左栏的「新画布」会回到没存过的那一张。
     if (section === 'board' && !session) return newBoard()
-    set({ section, choosingFolder: false })
+    set({ section, choosingFolder: false, arrivedNodeId: undefined })
     if (section === 'all') {
       void loadProjects()
       void loadClassic()
@@ -1027,6 +1057,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     if (section === 'image' || section === 'edit' || section === 'kit') void loadTurns(section)
     if (section === 'assets' || section === 'upscale') void loadAssets()
     if (section === 'templates') void loadTemplates()
+    if (section === 'prompts') void promptShelf.load()
   }
 
   /** 有没存的马上存，等都存过一遍。存没存上看 `countUnsaved`。 */
@@ -1077,6 +1108,6 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     select: (task: GenerationTask, selection: GenerationSelection) => set({
       selections: { ...state.selections, [task]: settleSelections(state.options, { ...state.selections, [task]: selection })[task] },
     }),
-    clipboard, board, image, edit, kit, upscale, assets, templates,
+    clipboard, board, image, edit, kit, upscale, assets, templates, prompts,
   }
 }

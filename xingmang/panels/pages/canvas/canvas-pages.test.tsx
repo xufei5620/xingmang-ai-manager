@@ -1,7 +1,7 @@
 import type { ComponentProps, ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { idleAssistant, sampleAssistant, sampleAssets, sampleBoards, sampleEditable, sampleImageProviders, sampleKit, samplePrompts, sampleSelections, sampleTurns, sampleVersions, sampleVideoProviders } from '../../fixtures/canvas'
+import { sampleAssets, sampleBoards, sampleEditable, sampleImageProviders, sampleKit, samplePrompts, sampleSelections, sampleTurns, sampleVersions, sampleVideoProviders } from '../../fixtures/canvas'
 import { CanvasBoard, type CanvasBoardProps } from './board/CanvasBoard'
 import { startHistory } from './board/board-history'
 import type { BoardNode } from './board/board-model'
@@ -10,6 +10,7 @@ import { CanvasColumn } from './CanvasColumn'
 import { EditImagePage, type EditImagePageProps } from './EditImagePage'
 import { ImageGenerationPage } from './GenerationPages'
 import { AllBoardsPage, AssetsPage, PromptLibraryPage } from './LibraryPages'
+import { listCategories, matchesPrompt } from './prompt-list'
 import { ProductKitPage } from './ProductKitPage'
 import type { CanvasFeatures, GenerationOptions, GenerationOutput } from './types'
 import { UnresolvedDialog } from './UnresolvedDialog'
@@ -30,7 +31,7 @@ function button(html: string, label: string): string {
 function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<BoardNode> = [picture]): string {
   const props: CanvasBoardProps = {
     platform: 'windows', clipboard: { current: null }, name: '香水新品', features: everything, history: startHistory({ nodes, edges: [] }), onHistoryChange: nothing, prompt: '改成傍晚', onPromptChange: nothing, options, initialSelection: ['a'], assistantOpen: false,
-    assistant: { state: idleAssistant, provider: { name: 'DeepSeek', logo: 'deepseek' }, onAsk: nothing, onAdd: nothing, onGenerate: nothing },
+    assistant: { prompts: samplePrompts, onFavorite: nothing }, onSavePrompt: nothing,
     onAssistantToggle: nothing, onRetrySave: nothing, onRename: nothing, onDuplicate: nothing, onSaveTemplate: nothing, onDelete: nothing, onGenerate: nothing, onRetryNode: nothing, onCheckNode: nothing, onImport: nothing,
     onEditImage: nothing, onUpscaleImage: nothing, onExport: nothing, onNotify: nothing, ...change,
   }
@@ -73,15 +74,15 @@ function drawTurn(output: GenerationOutput, change: Partial<GenerationOptions> =
 
 describe('generating from words that are already on the board', () => {
   it('needs no typing when the selected picture or text already has words, and still needs some otherwise', () => {
-    expect(button(drawLinked('橙香，傍晚的水面', ''), '生成')).not.toContain('disabled')
-    expect(button(drawLinked('  ', ''), '生成')).toContain('disabled')
-    expect(button(drawLinked('  ', '改成傍晚'), '生成')).not.toContain('disabled')
+    expect(button(drawLinked('橙香，傍晚的水面', ''), '生成')).not.toContain('disabled=""')
+    expect(button(drawLinked('  ', ''), '生成')).toContain('disabled=""')
+    expect(button(drawLinked('  ', '改成傍晚'), '生成')).not.toContain('disabled=""')
     const note: BoardNode = { id: 'note', kind: 'text', title: '文字', x: 0, y: 0, width: 200, height: 88, text: '橙香' }
-    expect(button(drawBoard({ prompt: '', initialSelection: ['note'] }, [note]), '生成')).not.toContain('disabled')
-    expect(button(drawBoard({ prompt: '' }), '生成')).toContain('disabled')
-    expect(button(drawBoard({ prompt: '', initialSelection: [] }, [picture, note]), '生成')).toContain('disabled')
+    expect(button(drawBoard({ prompt: '', initialSelection: ['note'] }, [note]), '生成')).not.toContain('disabled=""')
+    expect(button(drawBoard({ prompt: '' }), '生成')).toContain('disabled=""')
+    expect(button(drawBoard({ prompt: '', initialSelection: [] }, [picture, note]), '生成')).toContain('disabled=""')
     const standalone = drawTurn({ id: 'o', status: 'done', url: 'a.webp' })
-    expect(button(standalone.slice(standalone.indexOf('canvas-floating-prompt')), '生成')).toContain('disabled')
+    expect(button(standalone.slice(standalone.indexOf('canvas-floating-prompt')), '生成')).toContain('disabled=""')
   })
 })
 
@@ -122,8 +123,7 @@ describe('canvas money wording', () => {
     for (const [block, reason] of [['offline', '网络已断开'], ['insufficient-balance', '余额不足'], ['folder-not-ready', '素材文件夹']] as const) {
       const stopped = { ...options, block }
       const kit = draw(<ProductKitPage {...sampleKit} items={[]} options={stopped} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
-      const assistant = draw(<CreationAssistant state={sampleAssistant('added')} provider={{ name: 'DeepSeek', logo: 'deepseek' }} options={stopped} features={everything} onAsk={nothing} onAdd={nothing} onGenerate={nothing} onClose={nothing} />)
-      for (const [html, label] of [[drawBoard({ options: stopped }), '生成'], [drawEdit({ options: stopped, start: { tool: 'angle' } }), '生成'], [kit, '生成套图'], [assistant, '生成 3 张'], [drawTurn({ id: '1', status: 'failed', charge: 'unknown' }, { block }), '重试']] as const) {
+      for (const [html, label] of [[drawBoard({ options: stopped }), '生成'], [drawEdit({ options: stopped, start: { tool: 'angle' } }), '生成'], [kit, '生成套图'], [drawTurn({ id: '1', status: 'failed', charge: 'unknown' }, { block }), '重试']] as const) {
         expect(html).toContain(reason)
         expect(button(html, label)).toContain('disabled=""')
       }
@@ -249,5 +249,47 @@ describe('canvas board', () => {
     const html = draw(<PromptLibraryPage prompts={samplePrompts.map((prompt, index) => ({ ...prompt, favorite: index === 0 }))} onUse={nothing} onCopy={nothing} onFavorite={nothing} />)
     expect(html.match(/aria-label="取消收藏"/g)).toHaveLength(1)
     expect(sampleTurns().length).toBeGreaterThan(0)
+  })
+})
+
+describe('canvas prompts', () => {
+  const assistant = (change: Partial<ComponentProps<typeof CreationAssistant>> = {}) => draw(<CreationAssistant prompts={samplePrompts} onFavorite={nothing} onAdd={nothing} onClose={nothing} {...change} />)
+
+  it('offers the prompts beside the board without any button that pays', () => {
+    const html = assistant()
+    expect(html.match(/aria-label="添加到画布，/g)).toHaveLength(samplePrompts.length)
+    expect(html).not.toMatch(/生成 \d 张|扣费|发送/)
+  })
+
+  it('can be opened on an empty board', () => {
+    const html = drawBoard({ assistantOpen: true }, [])
+    expect(html).toContain('搜索提示词')
+    expect(button(html, '创作助手')).not.toContain('disabled')
+  })
+
+  it('offers to keep the selected text only when a text with words is selected', () => {
+    const text = { ...picture, kind: 'text' as const, assetId: undefined, previewUrl: undefined }
+    expect(drawBoard({ assistantOpen: true }, [{ ...text, text: '暖橙背景' }])).toContain('收藏选中的文字')
+    expect(drawBoard({ assistantOpen: true }, [{ ...text, text: '  ' }])).not.toContain('收藏选中的文字')
+    expect(drawBoard({ assistantOpen: true })).not.toContain('收藏选中的文字')
+  })
+
+  it('writes the words on a card that has no picture', () => {
+    const html = draw(<PromptLibraryPage prompts={[{ id: 'a', category: '插画', title: '水彩小镇', text: '水彩插画，依山而建' }]} onUse={nothing} onCopy={nothing} onFavorite={nothing} />)
+    expect(html).toContain('class="words"')
+    expect(html).not.toContain('<img')
+  })
+
+  it('finds a prompt by several words in any order, and lists only categories that have something', () => {
+    const find = (search: string) => samplePrompts.filter((prompt) => matchesPrompt(prompt, search)).map(({ title }) => title)
+    expect(find('草莓 食物')).toEqual(['奶油蛋糕'])
+    expect(find('  ')).toHaveLength(samplePrompts.length)
+    expect(find('没有这个词')).toEqual([])
+    expect(listCategories(samplePrompts)).toEqual(['全部', '商品图', '海报', '场景', '食物', '我的收藏'])
+  })
+
+  it('says when the prompts could not be read and lets the customer try again', () => {
+    expect(button(assistant({ prompts: [], status: 'failed', onReload: nothing }), '重试')).not.toBe('')
+    expect(assistant({ prompts: [], status: 'loading' })).toContain('正在读取')
   })
 })
