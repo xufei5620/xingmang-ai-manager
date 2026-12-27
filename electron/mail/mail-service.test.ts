@@ -1381,6 +1381,21 @@ describe('switched off by the server', () => {
     expect(bench.model.calls).toHaveLength(2)
   })
 
+  it('tells the page when it is switched off and when it is back, and keeps old reports readable', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    expect(unwrap(await bench.service.getState())).toMatchObject({ switchedOff: false, reports: [{ startedAt: expect.any(String), analyzedCount: expect.any(Number) }] })
+    const heard: unknown[] = []
+    bench.service.subscribe((event) => { if (event.type === 'state') heard.push(event.state.switchedOff) })
+    bench.featureOff = '功能暂不可用'
+    await bench.advance(10 * 60_000)
+    expect(heard).toEqual([true])
+    const { switchedOff, mailboxes, reports } = unwrap(await bench.service.getState())
+    expect({ switchedOff, mailboxes: mailboxes.length, reports: reports.length }).toEqual({ switchedOff: true, mailboxes: 1, reports: 1 })
+    bench.featureOff = null
+    expect(unwrap(await bench.service.getState()).switchedOff).toBe(false)
+  })
+
   it('stops a run that is waiting for the model', async () => {
     const bench = await createConnected()
     bench.model.answer = () => 'hang'

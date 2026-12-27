@@ -116,7 +116,7 @@ export interface BotsPageProps {
   readonly view: BotsView
   readonly overview: CompanionOverview
   readonly mail: MailBot | null
-  /** 邮件还没开放时写 false，介绍里不出现邮件助手。 */
+  /** 邮件还没开放、停用了、不知道连没连时写 false，不请客户去连邮箱。 */
   readonly mailOpen?: boolean
   readonly now: Date
   /** 刚建好的那一个，第一次出现时飞到树枝上。 */

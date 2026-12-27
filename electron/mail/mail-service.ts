@@ -84,8 +84,6 @@ interface Session {
   loading: Promise<void> | null
   isLoaded: boolean
   isClosing: boolean
-  /** 上一次问的时候，这个功能是不是被远程停用了。 */
-  isOff: boolean
   /** 写盘排成一队：先写成功，再换内存里的。 */
   queue: Promise<void>
   /** 过滤规则改一次加一，发出去之前拿它看有没有变过。 */
@@ -101,6 +99,8 @@ interface Session {
   aiOptionsReadAt: number | null
   readingOptions: Promise<void> | null
   lastAttemptAt: number
+  /** 上次问的时候，邮件汇报是不是被远程停用了。 */
+  isSwitchedOff: boolean
 }
 
 class MailFailure extends Error {
@@ -236,6 +236,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       sessionOnly: session.store.sessionOnly,
       settingsLost: session.isProfileLost || (!profile.enabled && profile.former !== undefined),
       reminders: session.reminded,
+      switchedOff: session.isSwitchedOff,
     }
   }
 
@@ -386,8 +387,8 @@ export function createMailService(options: MailServiceOptions): MailService {
     const restored = kept?.ownerKey === ownerKey ? kept.data : null
     const session: Session = {
       lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session), kept: restored, isProfileLost: false,
-      profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, isOff: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
-      mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY,
+      profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
+      mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY, isSwitchedOff: false,
     }
     current = session
     load(session).catch(onError)
@@ -460,17 +461,27 @@ export function createMailService(options: MailServiceOptions): MailService {
     return session.profile.mailboxes.length > 0 || buildState(session).settingsLost
   }
 
+  /** 停用、恢复都要告诉画面和消息中心，不然还请客户去连一个连不上的邮箱。 */
+  async function checkFeature(session: Session): Promise<string | null> {
+    const off = await options.readFeatureOff()
+    if (session.isSwitchedOff !== (off !== null)) {
+      session.isSwitchedOff = off !== null
+      if (session.isLoaded) emitState(session)
+    }
+    return off
+  }
+
   async function readNotices(): Promise<MailNotices> {
     const session = current
     if (!session || session.isClosing) throw new MailStoreError('账号还没有准备好')
     await load(session)
-    if (needsNotices(session)) session.isOff = await options.readFeatureOff() !== null
+    if (needsNotices(session)) await checkFeature(session)
     requireCurrent(session)
-    return buildNotices(session.profile, buildState(session).settingsLost, [...session.reports.values()], session.isOff)
+    return buildNotices(session.profile, buildState(session).settingsLost, [...session.reports.values()], session.isSwitchedOff)
   }
 
   async function requireFeature(session: Session): Promise<void> {
-    const off = await options.readFeatureOff()
+    const off = await checkFeature(session)
     requireCurrent(session)
     if (off !== null) throw new MailFailure('FEATURE_OFF', off)
   }
@@ -804,13 +815,9 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   async function stopWhenOff(session: Session): Promise<void> {
+    // 没连过邮箱的客户什么都不动。打开页面时会再问一次。
     if (!session.run && !needsNotices(session)) return
-    const isOff = await options.readFeatureOff() !== null
-    if (isOff) session.run?.controller.abort()
-    if (isOff === session.isOff || current !== session) return
-    session.isOff = isOff
-    // 开关变了，消息中心里等客户处理的那几条要跟着收起、放出来。
-    emitState(session)
+    if (await checkFeature(session) !== null) session.run?.controller.abort()
   }
 
   async function pruneReports(session: Session): Promise<void> {
@@ -1102,6 +1109,7 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   return {
     getState: () => answer(async (session) => {
+      await checkFeature(session)
       const { aiOptionsReadAt } = session
       if (!needsOptions(session)) return buildState(session)
       if (aiOptionsReadAt === null) await waitAtMost(refreshOptions(session), OPTIONS_WAIT_MS)

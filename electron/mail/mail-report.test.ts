@@ -52,7 +52,7 @@ describe('what leaves the main process', () => {
     expect(view).toMatchObject({ receivedCount: 4, skippedCount: 10, filtered: { bank: 1, verification: 1, custom: 0 }, rerun: { kind: 'none' } })
     expect(view.items.map(({ reminder }) => reminder)).toEqual(['on', 'unavailable'])
     expect(JSON.stringify([view, buildReportSummary(report), buildMailBody(report.mails[0]!)])).not.toMatch(/chen@example|mail-000009|matched|checkedKeywords/)
-    expect(buildReportSummary(report)).toEqual({ reportId: 'report-0001', date: '2026-12-23', status: 'ready', pendingReplyCount: 1 })
+    expect(buildReportSummary(report)).toEqual({ reportId: 'report-0001', date: '2026-12-23', status: 'ready', pendingReplyCount: 1, startedAt: report.createdAt, analyzedCount: report.mails.filter(({ conclusion }) => conclusion !== null).length })
   })
 
   it('allows doing it again only where that makes sense', () => {

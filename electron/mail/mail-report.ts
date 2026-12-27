@@ -94,6 +94,8 @@ export function buildReportSummary(report: StoredReport): MailReportSummary {
   return {
     reportId: report.reportId, date: report.date, status: report.status,
     pendingReplyCount: report.mails.filter((mail) => !mail.done && resolveBucket(mail) === 'reply').length,
+    startedAt: report.createdAt,
+    analyzedCount: report.mails.filter(({ conclusion }) => conclusion !== null).length,
   }
 }
 
