@@ -352,15 +352,17 @@ export default function register({ check, open }) {
 
   check('changing an appearance setting applies it to the window', async (page) => {
     await openSettings(page, {}, '外观设置')
-    // 样式还没做的两项，点了没有变化，先不显示。
-    assert.equal(await settings(page).getByRole('switch', { name: /大字模式|增强对比度/ }).count(), 0)
+    await settings(page).getByRole('switch', { name: '大字模式' }).click()
+    await page.waitForFunction(() => document.documentElement.getAttribute('data-large-text') === 'true')
+    await settings(page).getByRole('switch', { name: '增强对比度' }).click()
+    await page.waitForFunction(() => document.documentElement.getAttribute('data-high-contrast') === 'true')
     await settings(page).getByRole('switch', { name: '减少动画' }).click()
     await page.waitForFunction(() => document.documentElement.getAttribute('data-reduced-motion') === 'true')
     await settings(page).getByRole('switch', { name: '硬件加速' }).click()
     await settings(page).getByText('重启星芒后生效').waitFor()
     await settings(page).getByRole('button', { name: '恢复默认' }).click()
-    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-reduced-motion'))
-    assert.deepEqual((await called(page, 'updateSettings')).slice(0, 2), [[{ reduceMotion: true }], [{ hardwareAcceleration: false }]])
+    await page.waitForFunction(() => !['data-large-text', 'data-high-contrast', 'data-reduced-motion'].some((name) => document.documentElement.hasAttribute(name)))
+    assert.deepEqual((await called(page, 'updateSettings')).slice(0, 4), [[{ largeText: true }], [{ highContrast: true }], [{ reduceMotion: true }], [{ hardwareAcceleration: false }]])
   })
 
   check('a setting that was not saved goes back and says so', async (page) => {

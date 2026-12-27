@@ -1,8 +1,11 @@
-import { useContext, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
+import { createContext, useContext, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
 import { OverlayRootContext } from './Popover'
 import { useTopLayerKeys } from './use-top-layer-keys'
+
+/** 弹窗开着时顶上那条拖动条和窗口按钮，由外壳给。画在变暗的底和卡片中间：点得到，又不会盖住卡片自己的按钮。 */
+export const DialogWindowContext = createContext<ReactNode>(null)
 
 interface DialogProps {
   label: string
@@ -30,6 +33,7 @@ function silenceBackground(root: HTMLElement): () => void {
 
 export function Dialog({ label, width, topPercent, className, bare, closeOnScrim, onClose, children }: DialogProps) {
   const overlayRoot = useContext(OverlayRootContext)
+  const windowStrip = useContext(DialogWindowContext)
   const layer = useRef<HTMLDivElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   /** 从弹窗里再打开的弹窗和菜单画在这一层里：一定盖得住这个弹窗，也只让这个弹窗点不到。 */
@@ -63,6 +67,7 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
     <div ref={layer} className={classNames('xm-dialog-layer', topPercent === undefined && 'centered')} style={style} onKeyDown={closeOnEscape}>
       {/* 点空白处不把焦点带走，正在填的输入框接着能打字。 */}
       <div className="xm-dialog-scrim" onMouseDown={(event) => event.preventDefault()} onClick={closeOnScrim ? onClose : undefined} />
+      {windowStrip}
       <div ref={panel} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={classNames(!bare && 'xm-dialog', className)} style={{ width: `min(${width}px, 100% - 48px)` }}>
         <OverlayRootContext.Provider value={nestedRoot}>{children}</OverlayRootContext.Provider>
       </div>

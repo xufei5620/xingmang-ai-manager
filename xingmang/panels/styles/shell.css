@@ -125,6 +125,8 @@
 }
 
 .xm-drag-strip { position: absolute; left: 0; right: 0; top: 0; height: 56px; -webkit-app-region: drag; }
+/* 弹窗开着时后面这两块不再拖窗口，点变暗的地方才能关掉弹窗；窗口由弹窗顶上那一条拖。 */
+.xm-sidebar[inert], [inert] > .xm-drag-strip { -webkit-app-region: no-drag; }
 .xm-main :is(button, input, textarea, label, a), .xm-signed-out :is(button, input, textarea, label, a), .xm-window-controls button { -webkit-app-region: no-drag; }
 
 .xm-window-controls { position: absolute; right: 10px; top: 17px; z-index: 9; display: flex; transition: .15s; border-radius: 12px; }
