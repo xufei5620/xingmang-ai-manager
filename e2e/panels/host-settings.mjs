@@ -141,6 +141,11 @@ function installFakeBridge() {
           setAvatar: record('setAvatar', async (next) => { avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
           subscribe: listen('avatars'),
         },
+        messages: { getMessages: async () => fail('UNAUTHENTICATED', '请先登录。'), subscribe: quiet },
+        automations: {
+          getOverview: record('readAutomations', async () => fail(offline ? 'UNAUTHENTICATED' : 'UNAVAILABLE', offline ? '请先登录。' : '自动任务读取失败')),
+          subscribe: quiet,
+        },
         closeWindow: {
           confirmShown: record('confirmShown', async () => ok({ shown: true })),
           answer: record('answerClose', async () => ok({ accepted: true })),
@@ -637,6 +642,26 @@ export default function register({ check, open }) {
     await settings(page).getByRole('heading', { name: '网络设置' }).waitFor()
     await settings(page).getByRole('button', { name: '关闭' }).click()
     assert.equal(await page.getByText('暂时无法连接').count(), 0)
+  })
+
+  check('a page opened before the sign-in is back never asks to sign in, and reads itself once it is', async (page) => {
+    await openHost(page, { offline: true, domains: ['settings', 'automations'] })
+    await page.getByRole('button', { name: '自动任务' }).click()
+    await page.getByRole('heading', { name: '暂时无法连接' }).waitFor()
+    const main = page.locator('.xm-page-error')
+    await main.getByRole('button', { name: '重试' }).click()
+    await page.getByText('仍无法连接，请检查网络后重试').waitFor()
+    assert.equal(await page.getByText('请先登录').count(), 0)
+    assert.deepEqual(await called(page, 'readAutomations'), [])
+    await page.getByRole('button', { name: '历史对话' }).click()
+    await page.getByRole('heading', { name: '暂时无法连接' }).waitFor()
+    await page.getByRole('button', { name: '自动任务' }).click()
+
+    await page.evaluate(() => window.fakeHost.networkBack())
+    await main.getByRole('button', { name: '重试' }).click()
+    // 留在这一页，自己去读。
+    await page.locator('.xm-main, main').first().getByText('自动任务读取失败').waitFor()
+    assert.equal(await page.getByRole('heading', { name: '暂时无法连接' }).count(), 0)
   })
 
   check('a refused keychain is explained as soon as the sign-in page opens', async (page) => {

@@ -51,11 +51,13 @@ export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {
   readonly insideApp?: boolean
   /** 顶上铺着大图的页面写 true，窗口按钮换成浅色。 */
   readonly overHero?: boolean
+  /** 跟账号没关系、没登录也用得了的写 true：登录还没恢复时照样打得开。用到的方法在主进程那边都要是 `login: 'optional'`。 */
+  readonly worksSignedOut?: boolean
   readonly Page: ComponentType<HostPageProps<TDomain>>
 }
 
 /** 登记以后的样子：公用部分只管把当前登录的领域接口交进来，页面用哪几个领域已经核对过了。 */
-export interface HostPage extends Pick<HostPageDefinition, 'id' | 'entry' | 'insideApp' | 'overHero'> {
+export interface HostPage extends Pick<HostPageDefinition, 'id' | 'entry' | 'insideApp' | 'overHero' | 'worksSignedOut'> {
   readonly requires: readonly string[]
   render(props: HostPageProps): ReactElement
 }

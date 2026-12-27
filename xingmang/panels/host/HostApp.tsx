@@ -53,6 +53,7 @@ import { countRunningConversations } from './settings/running-tasks'
 import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSignInRetry } from './use-sign-in-retry'
 import { useSidebarApps } from './use-sidebar-apps'
+import { WaitingForSignIn } from './WaitingForSignIn'
 import { HostWork } from './works/HostWork'
 import { findOpenWork, sidebarWorks, useWorks } from './works/use-works'
 
@@ -79,6 +80,13 @@ interface Place {
 
 function startAt(owner: string | null, pageId: string = 'home'): Place {
   return { owner, scope: {}, trail: switchPage(pageId), conversationId: null, visit: firstVisit(pageId) }
+}
+
+/** 换了人回首页；断网时先打开的那一页，登录恢复以后留在那里，让它自己读出来。 */
+function resolvePlace(saved: Place, owner: string | null, phase: HostUiState['phase']): Place {
+  if (saved.owner !== owner) return saved.owner === null ? { ...startAt(owner), trail: saved.trail, visit: saved.visit } : startAt(owner)
+  // 登录没恢复成，要重新登的，登进去从首页开始。
+  return phase === 'signed-out' && saved.trail.current !== 'home' ? startAt(owner) : saved
 }
 
 function visitKeyOf(trail: PageTrail, conversationId: string | null): string {
@@ -139,7 +147,7 @@ export function HostApp(props: HostAppProps) {
 
   const owner = ownerOf(hostState)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
-  const place = savedPlace.owner === owner ? savedPlace : startAt(owner)
+  const place = resolvePlace(savedPlace, owner, hostState.phase)
   if (place !== savedPlace) {
     setPlace(place)
     setPanel(null)
@@ -402,6 +410,8 @@ export function HostApp(props: HostAppProps) {
   const activePage = pages.find(({ id }) => id === trail.current)
   const openWork = findOpenWork(works, trail.current)
   const insideApp = activePage?.insideApp || isWorkPage(trail.current)
+  // 首页自己写了断网和「重试」，这里管别的页。
+  const waitingForSignIn = hostState.phase === 'restoring' && trail.current !== 'home' && !activePage?.worksSignedOut
   const atHome = !activePage && trail.current === 'home'
   const macos = hostState.platform === 'macos'
   const back = { label: describePage(pageBehind(trail)), shortcut: macos ? '⌘ [' : 'Alt ←', onBack: goBack }
@@ -420,6 +430,7 @@ export function HostApp(props: HostAppProps) {
   const narrow = panel === 'account' && readNarrow()
 
   function drawPage(): ReactNode {
+    if (waitingForSignIn) return <WaitingForSignIn offline={notice && signInRetry} />
     if (activePage) {
       return domains && activePage.render({
         domains,
@@ -512,7 +523,7 @@ export function HostApp(props: HostAppProps) {
   return (
     <AppShell
       {...shell}
-      overHero={atHome || activePage?.overHero}
+      overHero={atHome || (activePage?.overHero && !waitingForSignIn)}
       insideApp={insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}

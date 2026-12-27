@@ -145,5 +145,6 @@ export const skillsPage = defineHostPage({
   id: 'skills',
   requires: ['skills'],
   entry: { label: '技能插件', icon: 'puzzle' },
+  worksSignedOut: true,
   Page: SkillsHostPage,
 })
