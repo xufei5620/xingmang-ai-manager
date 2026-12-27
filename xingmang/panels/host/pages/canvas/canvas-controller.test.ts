@@ -200,6 +200,27 @@ describe('canvas controller, boards that could not be stored', () => {
     expect([...fake.projects.values()].map(({ document }) => document.nodes[0]?.id).sort()).toEqual(Array.from({ length: 15 }, (_, index) => `note-${index}`).sort())
   })
 
+  it('tells new boards that have no file yet apart by number, and still lets the disk name them', async () => {
+    const { fake, controller } = await open()
+    const create = fake.service.createProject.getMockImplementation()!
+    fake.service.createProject.mockImplementation(async () => full())
+    for (const id of ['first', 'second', 'third']) {
+      // 空着就换掉的不占号。
+      controller.board.create()
+      controller.board.create()
+      write(controller, id)
+      await settleWork()
+    }
+    expect(controller.getState().board!.name).toBe('新画布 3')
+    expect(controller.getState().unsaved.map(({ name }) => name)).toEqual(['新画布', '新画布 2', '新画布 3'])
+    fake.service.createProject.mockClear()
+    fake.service.createProject.mockImplementation(create)
+    await controller.saveAll()
+    expect(fake.service.createProject.mock.calls).toEqual([[{}], [{}], [{}]])
+    controller.board.create()
+    expect(controller.getState().board!.name).toBe('新画布')
+  })
+
   it('counts a change as unsaved until it is on the disk, and never an empty new board', async () => {
     const { fake, controller } = await open()
     controller.board.create()

@@ -1,5 +1,5 @@
 import type {
-  CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerationOptions, CanvasOverview, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
+  CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerationOptions, CanvasOverview, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
@@ -350,7 +350,16 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     set({ section: 'board', board: next.read(), choosingFolder: false, unsaved: listUnsaved() })
   }
 
-  function createSession(opened?: Parameters<typeof createBoardSession>[1]): BoardSession {
+  /** 好几张都没存成时，左栏里要分得出是哪一张。 */
+  function nameDraft(): string {
+    const taken = new Set([...openBoards()].filter((board) => !board.isEmpty()).map((board) => board.read().name))
+    for (let index = 1; ; index += 1) {
+      const name = index === 1 ? '新画布' : `新画布 ${index}`
+      if (!taken.has(name)) return name
+    }
+  }
+
+  function createSession(opened?: CanvasProjectSnapshot): BoardSession {
     const created: BoardSession = createBoardSession({
       api: requireApi,
       changed() {
@@ -367,7 +376,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       full: () => notify({ text: boardFullText }),
       folderLost,
       pictureSize: (assetId) => pictures.load(assetId, 'thumbnail'),
-    }, opened)
+    }, nameDraft(), opened)
     if (opened) remember(opened.projectId, created)
     return created
   }

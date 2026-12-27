@@ -294,6 +294,7 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       section={state.section}
       features={state.overview?.features ?? nothingReady}
       boardId={state.board?.projectId ?? state.board?.key}
+      boardName={state.board?.name}
       boards={toCanvasEntries(state.projects, controller.picture, new Date(), state.section === 'all' ? undefined : 3, state.unsaved)}
       onOpen={controller.open}
       onOpenBoard={controller.board.open}

@@ -7,9 +7,6 @@ import { ask, findOperationNode, findOutput, isSameDocument, putTurn, toBoardDoc
 const saveDelay = 800
 const changedElsewhere = { code: 'CHANGED_ELSEWHERE', customerMessage: '文件夹里已经有另一份，这次没有存。' }
 
-/** 还没存过的叫这个，存的时候由主进程取一个不重的名字。 */
-const unnamed = '新画布'
-
 function isWaiting({ status }: CanvasOutput): boolean {
   return status === 'running' || status === 'queued'
 }
@@ -74,10 +71,11 @@ export interface BoardSession {
 /**
  * 打开着的一张画布。改动攒一小会儿存一次，一次一次排队存，后面的不会比前面的先落盘。
  * 切到别的页面、别的画布它都还在，晚到的图照样写进自己这一张。
+ * 还没存过的先叫 `draftName`，存的时候由主进程取一个不重的名字。
  */
-export function createBoardSession(options: BoardSessionOptions, opened?: CanvasProjectSnapshot): BoardSession {
+export function createBoardSession(options: BoardSessionOptions, draftName: string, opened?: CanvasProjectSnapshot): BoardSession {
   let snapshot: BoardSnapshot = {
-    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? unnamed, prompt: '',
+    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? draftName, prompt: '',
     history: startHistory(opened ? toBoardDocument(opened.document) : emptyBoard),
   }
   let revision = opened?.revision ?? 0
@@ -131,7 +129,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
   async function writeOnce(again = false, turnsFrom?: string): Promise<string | null> {
     if (closed) return null
     if (!snapshot.projectId) {
-      const created = await ask(() => options.api().createProject({ ...(snapshot.name === unnamed ? {} : { name: snapshot.name }), ...(turnsFrom ? { turnsFrom } : {}) }))
+      const created = await ask(() => options.api().createProject({ ...(snapshot.name === draftName ? {} : { name: snapshot.name }), ...(turnsFrom ? { turnsFrom } : {}) }))
       if (!created.ok) return noteFailure(created.error)
       startFrom(created.data)
       set({ projectId: created.data.projectId, name: created.data.name })
