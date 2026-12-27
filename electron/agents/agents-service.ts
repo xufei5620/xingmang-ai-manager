@@ -10,7 +10,7 @@ import type { DiskSpaceReading } from '../disk-space'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
 import { measureDiskShortage } from '../first-run/install-failure'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
-import { isInstallCancelledError, type InstallCancellationOutcome } from '../install-cancellation'
+import { InstallCancelledError, isInstallCancelledError, onInstallReady, type InstallCancellationOutcome } from '../install-cancellation'
 import type { AccountKeyOptions, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
 import { classifyNetworkFailure } from '../network-failure'
 import { isMaskedApiKey, maskedApiKeyMessage, normalizePastedApiKey, pastedApiKeyFormatMessage } from '../pasted-api-key'
@@ -390,6 +390,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   async function runInstaller(id: AgentToolId, task: 'install' | 'update'): Promise<string | undefined> {
     const { target } = agentTools[id]
     const progress = progressTarget(id)
+    // 点击安装时已经显示可取消。远程开关、账号检查通过之前，取消只属于本次任务。
+    // 更新可能要先卸后装，沿用安装器原有的取消边界。
+    if (task === 'install' && target.kind !== 'deepseek' && target.kind !== 'antigravity') {
+      const controller = aborts.get(id)
+      onInstallReady(progress, () => {
+        if (!controller || controller.signal.aborted || aborts.get(id) !== controller) throw new InstallCancelledError()
+        aborts.delete(id)
+      })
+    }
     // Mac 上换掉装着的那一份要说明是更新；Windows 上装和更新是同一件事。
     const desktopRequest = task === 'update' && deps.platform === 'darwin' ? [{ update: true, closeRunning: false }] : []
     switch (target.kind) {
@@ -680,7 +689,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]
     if (!task.cancellable) return { cancelled: false, reason: null }
-    if (target.kind === 'deepseek') {
+    if (target.kind === 'deepseek' || (task.task === 'install' && aborts.has(toolId))) {
       aborts.get(toolId)?.abort()
       return stopped
     }

@@ -2,7 +2,10 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
 import type { ActiveProviderId } from '../catalog'
-import { InstallCancelledError } from '../install-cancellation'
+import { InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
+import type { IpcHandlerContext } from '../ipc/handlers/context'
+import { registerExternalClientHandlers } from '../ipc/handlers/external-clients'
+import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { RendererMessageTarget } from '../system-service'
 import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
@@ -159,6 +162,65 @@ describe('agents service', () => {
     await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject(task === 'uninstall' ? { kind: 'not-installed' } : { kind: 'installed', version: '1.1.0' }))
     for (const finish of looks) finish()
   })
+
+  it.each(['claude', 'codex', 'grok', 'codex-desktop', 'claude-desktop', 'workbuddy'] as const)(
+    'honours immediate cancellation during the account check for %s and keeps the next install independent',
+    async (toolId) => {
+      const checking = deferred<void>()
+      const writing = deferred<void>()
+      const registry = new InstallCancellationRegistry()
+      const install = vi.fn(async () => {
+        const handle = registry.begin(toolId)
+        handle.seal('正在写入程序文件，无法取消。')
+        try { await writing.promise } finally { handle.release() }
+      })
+      const cancel = vi.fn(() => registry.cancel(toolId))
+      const operations: Record<string, Handler> = {
+        'external-clients:scan': () => ['claudeDesktop', 'workbuddy'].map((tool) => ({ tool, installed: false })),
+      }
+      const registerTrustedHandler: IpcHandlerContext['registerTrustedHandler'] = (channel, handler) => {
+        if (channel.includes('install') && !channel.includes('uninstall')) {
+          operations[channel] = (args, target) => handler({ sender: target } as Parameters<typeof handler>[0], ...args)
+        }
+      }
+      const ctx = {
+        registerTrustedHandler, assertInstallAccount: () => checking.promise,
+        options: { runtimeLog: { log: vi.fn(), exception: vi.fn() } },
+        service: {
+          installCli: install, installCodexDesktop: install, installExternalClient: install,
+          cancelCliInstall: cancel, cancelCodexDesktopInstall: cancel, cancelExternalClientInstall: cancel,
+        },
+      } as unknown as IpcHandlerContext
+      registerToolHandlers(ctx)
+      registerExternalClientHandlers(ctx)
+      const app = createFixture(operations)
+      app.installed.delete('claude')
+      await app.service.getSnapshot()
+      await vi.waitFor(async () => expect(await app.statusOf(toolId)).toMatchObject({ kind: 'not-installed' }))
+      try {
+        expect(await app.service.install({ toolIds: [toolId] })).toMatchObject({ ok: true })
+        const result = await app.service.cancelInstall({ toolId })
+        checking.resolve()
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(install).not.toHaveBeenCalled()
+        expect(cancel).not.toHaveBeenCalled()
+        expect(result).toMatchObject({ ok: true })
+        expect(await app.statusOf(toolId)).toMatchObject({ kind: 'not-installed' })
+        expect(app.whenReady).not.toHaveBeenCalled()
+        expect(app.notices()).toEqual([])
+
+        await app.service.install({ toolIds: [toolId] })
+        await vi.waitFor(() => expect(install).toHaveBeenCalledTimes(1))
+        expect(await app.service.cancelInstall({ toolId })).toMatchObject({
+          ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '正在写入程序文件，无法取消。' },
+        })
+      } finally {
+        checking.resolve()
+        writing.resolve()
+        await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+      }
+    },
+  )
 
   it('installs only what is missing, and never starts the same tool twice', async () => {
     const gate = deferred<void>()
