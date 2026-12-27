@@ -3526,6 +3526,7 @@ if (!hasSingleInstanceLock) {
       retrySignIn: () => accountRestoreRetry.retryNow(),
       account: {
         realmAccounts: accounts,
+        startup: { gate: accountStartupGate, settled: accountSessionReady },
         credentialsStore: (siteId) => ensureBusiness(siteId).accountCredentialStore,
         supportsRememberLogin: () => credentialPersistence === 'durable',
         writeSensitiveClipboard: (text) => sensitiveClipboard.write(text),
@@ -3778,11 +3779,12 @@ if (!hasSingleInstanceLock) {
     // 不叫出主窗口、界面没开着也不存着补发：缩放只对眼前这一下有意义。
     uiScaleFromAppMenu = (shortcut, focusedWindow) => { if (focusedWindow === mainWindow) sendToMainWindow('onUiScaleShortcut', shortcut) }
     // 退出、重启安装更新都会把正在装的工具打断，两处问同一句（已知31）。true = 点了「仍然退出」。
+    const closeTitle = uiShell.activeUi === '1.0' ? '关闭星芒 AI' : '关闭星芒AI管理工具'
     const confirmInterruptingInstall = async (task: InterruptibleInstallTask): Promise<boolean> => {
       // 托盘「退出」「重启并安装」时主窗口通常是隐藏的，挂在隐藏窗口上的模态框用户看不见。
       if (!mainWindow.isVisible()) showMainWindow()
       const result = await dialog.showMessageBox(mainWindow, {
-        type: 'question', title: '关闭星芒AI管理工具', message: '安装仍在进行，现在退出将中断安装，确定退出？',
+        type: 'question', title: closeTitle, message: '安装仍在进行，现在退出将中断安装，确定退出？',
         detail: task.count > 1
           ? `${task.description}，另有 ${task.count - 1} 项安装正在排队。现在退出将中断这些任务，已下载的部分下次需重新下载。`
           : `${task.description}。现在退出将中断该任务，已下载的部分下次需重新下载。`,
@@ -3816,7 +3818,7 @@ if (!hasSingleInstanceLock) {
       // 托盘「退出」时主窗口通常是隐藏的，挂在隐藏窗口上的模态框用户看不见。
       if (!mainWindow.isVisible()) showMainWindow()
       const result = await dialog.showMessageBox(mainWindow, {
-        type: 'question', title: '关闭星芒AI管理工具', message: prompt.message,
+        type: 'question', title: closeTitle, message: prompt.message,
         buttons: prompt.buttons,
         // 回车、Esc 都落在「等待完成」上：手滑不会把已经扣了费的回复停在半截。
         defaultId: 0, cancelId: 0, noLink: true,
@@ -3969,7 +3971,7 @@ if (!hasSingleInstanceLock) {
         }
         const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady, describeNotKept(uiServices?.activeWork() ?? [], '退出'))
         const result = await dialog.showMessageBox(mainWindow, {
-          type: 'question', title: '关闭星芒AI管理工具', message: '关闭窗口后如何处理？',
+          type: 'question', title: closeTitle, message: '关闭窗口后如何处理？',
           detail, buttons,
           defaultId: trayReady ? 0 : 1, cancelId: trayReady ? 2 : 1,
           // 默认不勾：不勾就和以前一样每次都问。选「返回」时勾了也不记。
@@ -4066,7 +4068,7 @@ if (!hasSingleInstanceLock) {
         if (!mainWindow.isVisible()) showMainWindow()
         const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback)
         const result = await dialog.showMessageBox(mainWindow, {
-          type: 'question', title: '关闭星芒AI管理工具',
+          type: 'question', title: closeTitle,
           message: prompt.message,
           detail: prompt.detail,
           buttons: prompt.buttons,

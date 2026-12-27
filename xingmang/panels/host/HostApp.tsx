@@ -20,7 +20,7 @@ import { PageError } from '../pages/error/PageError'
 import type { HeroPreferences } from '../pages/home/types'
 import type { SettingsActionResult } from '../pages/settings/use-settings-action'
 import { Popover } from '../ui/Popover'
-import { useToast } from '../ui/Toast'
+import { useToast, type ToastMessage } from '../ui/Toast'
 import { AnnouncementPopup } from './announcements/AnnouncementPopup'
 import { HostAccountSwitcher, type SignInRequest } from './account/HostAccountSwitcher'
 import { HostLogin } from './account/HostLogin'
@@ -333,6 +333,14 @@ export function HostApp(props: HostAppProps) {
   })
 
   const webWorkOpen = findOpenWork(works, place.trail.current)?.kind === 'web'
+  const showWorkToast = useCallback((message: ToastMessage) => {
+    const notice = { ...message, workVisit: place.visit }
+    showToast(notice)
+  }, [place.visit, showToast])
+  // 作品提示可能排在“撤销”后面。轮到它时再认这一次打开，不能在切页时把别的提示也关掉。
+  const expiredWorkToast = toast && 'workVisit' in toast && (toast.workVisit !== place.visit || !webWorkOpen || signingInTo !== null)
+  if (expiredWorkToast) dismissToast()
+
   useHostShortcuts({ platform: hostState.platform, phase: hostState.phase, signingIn: signingInTo !== null, webWorkOpen }, openFromKeyboard)
   function openFromKeyboard(id: ShortcutPage): void {
     setPanel(null)
@@ -383,7 +391,7 @@ export function HostApp(props: HostAppProps) {
     theme: hostState.theme,
     windowActions,
     maximized: hostState.maximized,
-    toast,
+    toast: expiredWorkToast ? undefined : toast,
     onToastDismiss: dismissToast,
   }
 
@@ -504,7 +512,7 @@ export function HostApp(props: HostAppProps) {
       })
     }
     if (isWorkPage(trail.current)) {
-      return works && openWork && <HostWork api={works.api} workId={openWork.id} kind={openWork.kind} title={openWork.title} back={back} showToast={showToast} leavingAccount={switchingAccount} onShortcut={(shortcut) => runWorkShortcut(shortcut, { openPage: openFromKeyboard, onSearch: () => setPanel('search'), onBack: goBack })} />
+      return works && openWork && <HostWork api={works.api} workId={openWork.id} kind={openWork.kind} title={openWork.title} back={back} showToast={showWorkToast} leavingAccount={switchingAccount} onShortcut={(shortcut) => runWorkShortcut(shortcut, { openPage: openFromKeyboard, onSearch: () => setPanel('search'), onBack: goBack })} />
     }
     if (!chat) return null
     if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} others={teamworks.map(toTeamworkHistoryEntry)} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />

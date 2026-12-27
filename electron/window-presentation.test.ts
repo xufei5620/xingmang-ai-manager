@@ -245,6 +245,12 @@ describe('macOS application menu', () => {
 })
 
 describe('close decision dialog', () => {
+  it('uses the 1.0 close title for all four close prompts and keeps the classic name', () => {
+    const main = readMainWiringSource()
+    expect(main).toContain("const closeTitle = uiShell.activeUi === '1.0' ? '关闭星芒 AI' : '关闭星芒AI管理工具'")
+    expect(main.match(/title: closeTitle,/g)).toHaveLength(4)
+  })
+
   // 决定单 D30：Mac 上把「托盘」说成菜单栏，Windows、Linux 不变。
   it('calls hiding the window "收到菜单栏" on macOS and keeps the tray wording elsewhere', () => {
     expect(closeDecisionDialogText('darwin', true)).toEqual({
