@@ -108,6 +108,13 @@ function countControls(text: string): number {
   return text.match(/[\0-\x08\x0b\x0e-\x1a\x1c-\x1f]/g)?.length ?? 0
 }
 
+/** 老软件会在结尾补一大串零或者结束记号，浏览器不理它们。 */
+function dropPadding(text: string): string {
+  let end = text.length
+  while (end > 0 && (text[end - 1] === '\0' || text[end - 1] === '\x1a')) end -= 1
+  return text.slice(0, end)
+}
+
 /** 老软件写的网页会夹一两个，不能当成别的文件。 */
 function hasTooManyControls(text: string): boolean {
   const controls = countControls(text)
@@ -121,9 +128,13 @@ function hasTooManyControls(text: string): boolean {
 export function whyNotAPage(bytes: Buffer): '是空的' | '不是网页' | null {
   const wide = findUtf16(bytes)
   const head = bytes.subarray(0, 64 * 1024)
-  // 老软件会在结尾补几个记号。
-  const text = (wide ? decodeUtf16(head, wide) : head.toString('latin1').replace(/^\xef\xbb\xbf/, '')).replace(/[\0\x1a]{1,512}$/, '')
-  if (text.trim() === '') return bytes.byteLength <= head.byteLength ? '是空的' : null
+  const whole = wide ? decodeUtf16(head, wide) : head.toString('latin1').replace(/^\xef\xbb\xbf/, '')
+  const text = dropPadding(whole)
+  if (text.trim() === '') {
+    if (bytes.byteLength <= head.byteLength) return '是空的'
+    // 开头一大段都是空行的照样收，一大段都是零的不是网页。
+    return text === whole ? null : '不是网页'
+  }
   if (!wide && otherFileStarts.test(text)) return '不是网页'
   // 图片这类文件不带文字的多半在开头，后面大片一样的颜色会把比例冲淡，所以开头单独数一次。
   return hasTooManyControls(text) || hasTooManyControls(text.slice(0, 512)) ? '不是网页' : null

@@ -11,6 +11,8 @@ export interface ShortcutState {
   readonly phase: HostAccountPhase
   /** 登录着又去登录页加一个账号，这时左侧栏和菜单都不在。 */
   readonly signingIn: boolean
+  /** 打开着网页作品：去帮助会把它关掉，填了一半的字就没了。 */
+  readonly webWorkOpen: boolean
 }
 
 type KeyPress = Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'defaultPrevented' | 'isComposing' | 'key' | 'metaKey' | 'preventDefault' | 'repeat' | 'shiftKey'>
@@ -31,7 +33,7 @@ export function readPageShortcut(event: KeyPress, platform: DesktopPlatform): Sh
 /** 跟点菜单同一个规矩：没登录、登录过期时没有菜单可点，按键也不开；登录还在恢复时照样去问，该说什么由打开的那一步说。 */
 export function runPageShortcut(event: KeyPress, state: ShortcutState, dialogOpen: boolean, open: (page: ShortcutPage) => void): void {
   const page = readPageShortcut(event, state.platform)
-  if (page === null || event.defaultPrevented || state.signingIn || (state.phase !== 'signed-in' && state.phase !== 'restoring')) return
+  if (page === null || (page === 'help' && state.webWorkOpen) || event.defaultPrevented || state.signingIn || (state.phase !== 'signed-in' && state.phase !== 'restoring')) return
   event.preventDefault()
   // 按住不放只算一次；弹窗开着时不把底下的页面换掉。
   if (!event.repeat && !dialogOpen) open(page)

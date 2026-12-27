@@ -5,7 +5,8 @@ import { isolatedWindowArguments } from './isolated-window'
 import { buildWorkStorageKey } from './work-storage'
 import { createWorkResponder, isWorkAddress, openWorkView, type MediaWorkContent, type WorkContent, type WorkViewOptions } from './work-view'
 
-vi.mock('electron', () => ({ WebContentsView: class {} }))
+const showMessageBox = vi.hoisted(() => vi.fn(() => new Promise<never>(() => undefined)))
+vi.mock('electron', () => ({ WebContentsView: class {}, dialog: { showMessageBox } }))
 
 const host = 'work-1.invalid'
 const page: WorkContent = {
@@ -262,16 +263,19 @@ describe('isolated work view', () => {
     expect(isWorkAddress(`https://${host}/a.html`, host)).toBe(true)
   })
 
+  function pressIn(contents: EventEmitter, input: Record<string, unknown>): boolean {
+    const preventDefault = vi.fn()
+    contents.emit('before-input-event', { preventDefault }, { type: 'keyDown', control: false, meta: false, alt: false, shift: false, isAutoRepeat: false, isComposing: false, ...input })
+    return preventDefault.mock.calls.length === 1
+  }
+
   it('hands over the shortcuts of the app, and takes the cursor back first', async () => {
-    const { contents, window, onOpen, onShortcut, open } = createFakes()
+    const image: WorkContent = { kind: 'image', title: '海报', read: async () => ({ bytes: Buffer.alloc(0), totalBytes: 0, mimeType: 'image/png' }) }
+    const { contents, window, onOpen, onShortcut, open } = createFakes(undefined, image)
     const order: string[] = []
     window.webContents.focus.mockImplementation(() => { order.push('focus') })
     onShortcut.mockImplementation((shortcut: string) => { order.push(shortcut) })
-    const press = (input: Record<string, unknown>) => {
-      const preventDefault = vi.fn()
-      contents.emit('before-input-event', { preventDefault }, { type: 'keyDown', control: false, meta: false, alt: false, shift: false, isAutoRepeat: false, isComposing: false, ...input })
-      return preventDefault.mock.calls.length === 1
-    }
+    const press = (input: Record<string, unknown>) => pressIn(contents, input)
     const work = open()
     // 还没打开时这一层没有露出来。
     expect(press({ key: 'F1' })).toBe(false)
@@ -289,6 +293,45 @@ describe('isolated work view', () => {
     work.close()
     expect(press({ key: 'F1' })).toBe(false)
     expect(onShortcut).toHaveBeenCalledOnce()
+  })
+
+  it('leaves the keys that would close a web work to the page', async () => {
+    const { contents, window, onOpen, onShortcut, open } = createFakes()
+    open()
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
+    expect([{ key: 'F1' }, { key: 'ArrowLeft', alt: true }, { key: '[', meta: true }].map((input) => pressIn(contents, input))).toEqual([false, false, false])
+    expect([onShortcut.mock.calls.length, window.webContents.focus.mock.calls.length]).toEqual([0, 0])
+    const held = process.platform === 'darwin' ? { meta: true } : { control: true }
+    expect([{ key: ',', ...held }, { key: 'k', ...held }].map((input) => pressIn(contents, input))).toEqual([true, true])
+    expect(onShortcut.mock.calls).toEqual([['settings'], ['search']])
+  })
+
+  it('shows what a page asks only while the work is in sight, and answers no when it is closed', async () => {
+    showMessageBox.mockClear()
+    const { contents, onOpen, open } = createFakes()
+    contents.on('-run-dialog', vi.fn())
+    const work = open()
+    const ask = () => {
+      const answer = vi.fn()
+      contents.emit('-run-dialog', { dialogType: 'confirm', messageText: '要清空吗' }, answer)
+      return answer
+    }
+    // 还没打开完就问的也要弹：不答，网页就打开不完。
+    ask()
+    expect(showMessageBox).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
+    contents.emit('-cancel-dialogs')
+    const bounds = { x: 0, y: 0, width: 400, height: 200 }
+    work.place({ bounds, visible: false })
+    const later = ask()
+    expect(showMessageBox).toHaveBeenCalledOnce()
+    work.place({ bounds, visible: true })
+    expect(showMessageBox).toHaveBeenCalledTimes(2)
+    work.place({ bounds, visible: false })
+    expect(later).not.toHaveBeenCalled()
+    work.close()
+    expect(later.mock.calls).toEqual([[false, '']])
+    expect(showMessageBox).toHaveBeenCalledTimes(2)
   })
 
   it('gives a picture of what is showing, and none when nothing is or the system has none', async () => {

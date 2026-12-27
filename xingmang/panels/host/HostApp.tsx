@@ -279,7 +279,7 @@ export function HostApp(props: HostAppProps) {
     }
   })
 
-  useHostShortcuts({ platform: hostState.platform, phase: hostState.phase, signingIn: signingInTo !== null }, openFromKeyboard)
+  useHostShortcuts({ platform: hostState.platform, phase: hostState.phase, signingIn: signingInTo !== null, webWorkOpen: findOpenWork(works, place.trail.current)?.kind === 'web' }, openFromKeyboard)
   function openFromKeyboard(id: ShortcutPage): void {
     setPanel(null)
     openPage(id, 'sidebar')

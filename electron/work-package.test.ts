@@ -105,7 +105,7 @@ describe('work package', () => {
     }
 
     it('says an empty file is empty', async () => {
-      for (const content of ['', '\r\n  \r\n', '\ufeff', '\ufeff\r\n', '\x1a', utf16('', 'le'), utf16(' \r\n', 'le'), utf16('', 'be')]) {
+      for (const content of ['', '\r\n  \r\n', '\ufeff', '\ufeff\r\n', '\x1a', utf16('', 'le'), utf16(' \r\n', 'le'), utf16('', 'be'), '\0'.repeat(4_096)]) {
         expect(await pick('空.html', content), JSON.stringify(content)).toBe('这个文件是空的，打不开')
       }
     })
@@ -119,6 +119,7 @@ describe('work package', () => {
         // 一张白色的位图：除了开头，全是一样的字节。
         bmp: Buffer.concat([Buffer.from('BM'), Buffer.from([0x36, 0x10, 0x0e, 0, 0, 0, 0, 0, 0x36, 0, 0, 0, 0x28, 0, 0, 0, 0x80, 2, 0, 0, 0xe0, 1, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Buffer.alloc(100_000, 0xff)]),
       }
+      expect(await pick('零.html', Buffer.alloc(200_000))).toBe('这个文件不是网页，打不开')
       for (const [name, content] of Object.entries(others)) expect(await pick(`${name}.html`, content), name).toBe('这个文件不是网页，打不开')
     })
 
@@ -127,7 +128,7 @@ describe('work package', () => {
         gbk: Buffer.concat([Buffer.from('<meta charset="gb2312"><title>'), gbkTitle, Buffer.from('</title>')]), 'gbk words': gbkTitle, big5: Buffer.from([0xb0, 0x4f, 0xb1, 0x62]),
         'utf-8 with a mark': '\ufeff<p>记账</p>', 'utf-16 little': utf16('<p>记账</p>', 'le'), 'utf-16 big': utf16('<p>记账</p>', 'be'), 'utf-16 words': utf16('记账', 'le'), 'utf-16 words, big': utf16('记账', 'be'),
         'utf-16 without a mark': utf16('\r\n<!DOCTYPE html><p>记账</p>', 'le', false), 'utf-16 big without a mark': utf16('<html><p>记账</p>', 'be', false),
-        words: '记账', letter: 'a', 'words that look like a picture': 'BMW 汽车保养记录', 'marks at the end': '<p>记账</p>\x1a\0\0', 'a stray mark': '记\0账', japanese: Buffer.from([0x1b, 0x24, 0x42, 0x24, 0x22, 0x1b, 0x28, 0x42]),
+        words: '记账', letter: 'a', 'words that look like a picture': 'BMW 汽车保养记录', 'marks at the end': '<p>记账</p>\x1a\0\0', '600 zeros at the end': `<p>记账</p>${'\0'.repeat(600)}`, '4096 zeros at the end': `<p>记账</p>${'\0'.repeat(4_096)}`, 'more zeros than we look at': `<p>记账</p>${'\0'.repeat(200_000)}`, 'utf-16 with zeros at the end': utf16(`<p>记账</p>${'\0'.repeat(4_096)}`, 'le'), 'a stray mark': '记\0账', japanese: Buffer.from([0x1b, 0x24, 0x42, 0x24, 0x22, 0x1b, 0x28, 0x42]),
         svg: '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'starts with many blank lines': `${'\n'.repeat(70_000)}<p>记账</p>`, 'picture inside': `<img src="data:image/png;base64,${'iVBORw0KGgo'.repeat(200)}">`,
       }
       for (const [name, content] of Object.entries(pages)) expect(await pick('page.html', content), name).toBeNull()
