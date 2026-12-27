@@ -6,6 +6,7 @@ import { inheritedKeyExpiredMessage } from './account-key-quota'
 import { classifyNetworkFailure } from './network-failure'
 import { redactSecretPatterns } from './redaction-patterns'
 import { relayProviderBaseUrlMatches } from './relay-sites'
+import { uiPageNames } from './ui-page-names'
 
 export type ToolKeySource = 'account' | 'manual' | 'deepseek' | 'official' | 'unknown' | 'changed' | 'missing'
 
@@ -129,7 +130,7 @@ function readableReason(message: string): boolean {
 }
 
 export function describeToolSetupFailure(message: string): ToolSetupAttention {
-  if (message.includes(expiredText)) return { reason: '原密钥已到期，请点击「打开」，确认更换新密钥。', action: 'confirm-key' }
+  if (message.includes(expiredText)) return { reason: `原密钥已到期，${uiPageNames().keys.replaceExpired}。`, action: 'confirm-key' }
   if (/分组不存在、不可用或名称重复|不可使用分组/.test(message)) return { reason: '当前账号尚未开通此工具，请联系客服。', action: 'none' }
   const network = classifyNetworkFailure(message)
   if (network === 'tls') return { reason: '网络连接被拦截，密钥没有写入。请更换网络后重试。', action: 'retry' }

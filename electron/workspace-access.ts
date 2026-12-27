@@ -1,10 +1,11 @@
 import fs from 'node:fs'
+import { uiPageNames } from './ui-page-names'
 
 // D29（推测，没在真机上核）：Mac 上「桌面」「文稿」「下载」受系统保护，星芒自己查里面的
 // 文件夹在不在也要过「文件和文件夹」授权。客户点过「不允许」以后，stat 拿到的是 EPERM /
 // EACCES，文件夹其实还在；以前 existsSync 把它当成「不存在」，客户重新选同一个文件夹，
 // 下次重开星芒又报。终端那边的授权另算（cli-exit-hint.ts），所以这句让客户两项都打开。
-export const macosWorkspaceAccessDeniedMessage = 'Mac 未允许星芒访问该文件夹。请打开「系统设置 › 隐私与安全性 › 文件和文件夹」，开启「星芒AI管理工具」和「终端」两项，然后再次点击「打开」。'
+export const macosWorkspaceAccessDeniedMessage = `Mac 未允许星芒访问该文件夹。请打开「系统设置 › 隐私与安全性 › 文件和文件夹」，开启「星芒AI管理工具」和「终端」两项，然后再次${uiPageNames().openAgain}。`
 
 function isAccessDenied(error: unknown): boolean {
   if (!(error instanceof Error)) return false
