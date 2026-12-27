@@ -5,7 +5,17 @@ import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, s
 import { ask, findOperationNode, findOutput, isSameDocument, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
-const changedElsewhere = { code: 'CHANGED_ELSEWHERE', customerMessage: '文件夹里已经有另一份，这次没有存。' }
+
+interface Problem {
+  readonly code: string
+  readonly customerMessage: string
+}
+const changedElsewhere: Problem = { code: 'CHANGED_ELSEWHERE', customerMessage: '文件夹里已经有另一份，这次没有存。' }
+
+/** 盘上有一份，手上的不能存进去。坏了的、更新版本存的也算：原文件要留着，手上的只能另存。 */
+function isAnotherCopy({ code }: Problem): boolean {
+  return code === 'CHANGED_ELSEWHERE' || code === 'DAMAGED' || code === 'NEWER_VERSION'
+}
 
 function isWaiting({ status }: CanvasOutput): boolean {
   return status === 'running' || status === 'queued'
@@ -49,7 +59,7 @@ export interface BoardSession {
   saveApart(name: string): Promise<string | null>
   /** 有没存的才存。空的新画布不会因为它建出文件来。 */
   flush(): Promise<void>
-  /** 跟盘上那份对一遍再接着存：没有它就另建一份；是别的样子就不盖，算没存上。 */
+  /** 跟盘上那份对一遍再接着存：没有它就另建一份；是别的样子、或者打不开，就不盖，算没存上。 */
   recheck(): Promise<void>
   /** 交回有几张放不下。 */
   place(placement: Omit<PicturePlacement, 'pictures'> & { readonly pictures: readonly NewPicture[] }): number
@@ -111,10 +121,10 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     return next
   }
 
-  function noteFailure({ code, customerMessage }: { readonly code: string; readonly customerMessage: string }): null {
-    failure = customerMessage
-    set({ saveProblem: code === 'CHANGED_ELSEWHERE' ? 'changed-elsewhere' : 'failed' })
-    if (code === 'FOLDER_NOT_READY') options.folderLost()
+  function noteFailure(problem: Problem): null {
+    failure = problem.customerMessage
+    set({ saveProblem: isAnotherCopy(problem) ? 'changed-elsewhere' : 'failed' })
+    if (problem.code === 'FOLDER_NOT_READY') options.folderLost()
     return null
   }
 
@@ -137,8 +147,11 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     const { projectId } = snapshot
     if (!projectId) return null
     if (!dirty) return projectId
-    // 两份改过的次数可能正好一样，光凭次数会盖掉盘上那份：对不上以后，每次先看盘上是哪一份再存。
-    if (snapshot.saveProblem === 'changed-elsewhere' && !['same', 'missing'].includes(await compare(projectId))) return noteFailure(changedElsewhere)
+    // 两份改过的次数可能正好一样，光凭次数会盖掉盘上那份。文件夹什么时候换的这里不一定知道（客户不在画布页、
+    // 消息还没到），所以每次存之前都先看盘上是哪一份。
+    const found = await compare(projectId)
+    if (closed) return null
+    if (found !== 'same' && found !== 'missing') return noteFailure(found)
     dirty = false
     writing = true
     const document = savedDocument(snapshot.history.present)
@@ -167,12 +180,12 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
 
   /**
    * 盘上那份还是不是上次存的那一份。编号一样、内容不一样的是以前的备份，或者别处改过的。
-   * 一时读不出来跟没有它是两回事，不能因为这个多建一份。
+   * 不是、或者读不出来，交回为什么不能存。一时读不出来跟没有它是两回事，不能因为这个多建一份。
    */
-  async function compare(projectId: string): Promise<'same' | 'other' | 'missing' | 'unreadable'> {
+  async function compare(projectId: string): Promise<'same' | 'missing' | Problem> {
     const read = await ask(() => options.api().openProject({ projectId }))
-    if (!read.ok) return read.error.code === 'NOT_FOUND' ? 'missing' : 'unreadable'
-    if (!isSameDocument(read.data.document, lastStored) && !isSameDocument(read.data.document, unanswered)) return 'other'
+    if (!read.ok) return read.error.code === 'NOT_FOUND' ? 'missing' : read.error
+    if (!isSameDocument(read.data.document, lastStored) && !isSameDocument(read.data.document, unanswered)) return changedElsewhere
     // 只改过名字、删了又拿回来的，内容没变，接着它的次数往下存。
     revision = read.data.revision
     return 'same'
@@ -182,9 +195,9 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     const { projectId } = snapshot
     if (closed || !projectId) return
     const found = await compare(projectId)
-    if (found === 'other') {
+    if (found !== 'same' && found !== 'missing' && isAnotherCopy(found)) {
       dirty = true
-      noteFailure(changedElsewhere)
+      noteFailure(found)
       return
     }
     if (found === 'missing' && snapshot.history.present.nodes.length > 0) dirty = true
@@ -195,7 +208,9 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   async function writeApart(name: string): Promise<string | null> {
     if (closed || snapshot.saveProblem !== 'changed-elsewhere') return writeOnce()
     const { projectId: turnsFrom } = snapshot
-    const created = await ask(() => options.api().createProject({ name, ...(turnsFrom ? { turnsFrom } : {}) }))
+    let created = await ask(() => options.api().createProject({ name, ...(turnsFrom ? { turnsFrom } : {}) }))
+    // 原来那份的生成记录也是更新版本存的，抄不过来：先把画的存下来。没查清的几格找不到记录，再做之前照样先问。
+    if (!created.ok && turnsFrom && isAnotherCopy(created.error)) created = await ask(() => options.api().createProject({ name }))
     if (!created.ok) {
       failure = created.error.customerMessage
       if (created.error.code === 'FOLDER_NOT_READY') options.folderLost()
