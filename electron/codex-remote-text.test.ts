@@ -166,6 +166,17 @@ describe('codex-remote-text', () => {
     expect(redactRemoteText('https://example.com/a?b=1&c=%20', options)).toBe('https://example.com/a?b=1&c=%20')
   })
 
+  it('hides a known secret inside packed text even when it looks like nothing special', () => {
+    const secret = 'purple-otter-climbs-hill'
+    const options = { secrets: [secret], homeDirectory: '/home/alice', platform: 'linux' as const }
+    for (const packed of [Buffer.from(secret).toString('base64'), Buffer.from(`note ${secret} end`).toString('base64url'), Buffer.from(secret).toString('hex')]) {
+      expect(redactRemoteText(`输出 ${packed} 完成`, options)).toBe('输出 [已隐去] 完成')
+    }
+    expect(redactRemoteText(`a=${[...secret].map((letter) => `%${letter.charCodeAt(0).toString(16)}`).join('')}`, options)).toBe('a=[已隐去]')
+    const harmless = Buffer.from('nothing secret in this one').toString('base64')
+    expect(redactRemoteText(harmless, options)).toBe(harmless)
+  })
+
   it('splits long text at line breaks and caps the number of messages', () => {
     const text = Array.from({ length: 40 }, (_, index) => `line ${index} ${'x'.repeat(20)}`).join('\n')
     const chunks = splitRemoteText(text, 200, 3)

@@ -3,6 +3,7 @@ import { isRecord } from './input-guards'
 import { isServiceUnavailableResponse } from './network-failure'
 import { classifyRelayQuotaFailure, relayQuotaFailureMessages } from './relay-quota-failure'
 import { remoteConversationTime, type RemoteApprovalKind, type RemoteApprovalOutcome, type RemoteApprovalRequest } from './codex-remote-channel'
+import { redactSecretPatterns } from './redaction-patterns'
 import { redactWrappedSecrets } from './wrapped-secrets'
 
 // 手机遥控发到聊天里的字、从聊天里认的指令，飞书、微信共用。字都在这一张表里，改字只改这里。
@@ -542,11 +543,13 @@ export function remoteDisplayPath(text: string, homeDirectory: string, platform?
 
 /** 发出电脑的每一段字都过这里（I13）：认得出形状的密钥、点名的原值、主目录路径。 */
 export function redactRemoteText(text: string, options: RemoteRedactionOptions): string {
-  let result = text
   const secrets = [...new Set(options.secrets.filter((secret) => secret.length >= 6))]
     .sort((left, right) => right.length - left.length)
-  for (const secret of secrets) result = result.split(secret).join('[已隐去]')
-  result = redactWrappedSecrets(result).split('[REDACTED]').join('[已隐去]')
+  // 编码过的内容解开以后也按这一份再看一遍：已知的密钥不一定长得像公用表里的样子。
+  function redactPlain(value: string): string {
+    return redactSecretPatterns(secrets.reduce((rest, secret) => rest.split(secret).join('[已隐去]'), value))
+  }
+  const result = redactWrappedSecrets(text, { redactPlain }).split('[REDACTED]').join('[已隐去]')
   return remoteDisplayPath(result, options.homeDirectory, options.platform)
 }
 
