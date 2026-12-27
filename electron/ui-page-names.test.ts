@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { switchAccountSource } from './account-source-switch'
 import { customerSentence } from './agents/install-progress'
 import { describeBrokenConfig, describeConfigReset } from './broken-config-advice'
-import { cliExitHintLines } from './cli-exit-hint'
+import { cliExitHintLines, macosFolderAccessHintLines } from './cli-exit-hint'
 import { installGitAlongsideClaude } from './cli-install-service'
 import { buildConnectionProbe, classifyConnectionResponse, type ConnectionCheckResult } from './connection-check'
 import { updateDesktopNotification } from './desktop-notifications'
@@ -131,6 +131,7 @@ async function otherSentences(ui: PackageUi): Promise<string[]> {
     gitNote,
     cliExitHintLines.normal[1]!,
     cliExitHintLines.unexpected[1]!,
+    macosFolderAccessHintLines.unreadable[1]!,
     ...buildFeedbackSelfCheckLines({ ...feedback, readConnection: () => null }),
     buildFeedbackSelfCheckLines({ ...feedback, readConnection: () => ({ ok: true, layer: 'network', summary: '连接正常', checkedAt: '2026-12-26T00:00:00.000Z' }) })[0]!,
     buildXingmangAiSkillLauncher(null).split('\n').find((line) => line.startsWith('echo'))!,
@@ -146,9 +147,10 @@ async function keySentences(ui: PackageUi): Promise<string[]> {
   const quota = await import('./account-key-quota')
   const { relayQuotaFailureMessages } = await import('./relay-quota-failure')
   const { managedKeyReplacementUnreadableRevokeMessage } = await import('./managed-key-replacement-store')
+  const { linuxFolderAccessHintLines } = await import('./cli-exit-hint')
   return [
     quota.managedKeyQuotaExhaustedMessage, quota.managedKeyStoppedMessage, quota.sub2ApiManagedKeyStoppedMessage, quota.inheritedKeyExpiredMessage,
-    relayQuotaFailureMessages.keyLimit, managedKeyReplacementUnreadableRevokeMessage,
+    relayQuotaFailureMessages.keyLimit, managedKeyReplacementUnreadableRevokeMessage, linuxFolderAccessHintLines[1],
   ]
 }
 
@@ -156,7 +158,7 @@ async function keySentences(ui: PackageUi): Promise<string[]> {
 const classicPlaces = /首页|检查页|「检查」|工具卡片|个人中心|「运行环境」/
 
 /** 不是星芒里的名字：历史账号官网和 Mac 自带的。 */
-const namesElsewhere = ['API 密钥', '编辑', '命令行开发者工具']
+const namesElsewhere = ['API 密钥', '编辑', '命令行开发者工具', '系统设置 → 隐私与安全性 → 文件和文件夹', '终端', '文稿', '桌面', '下载']
 
 afterEach(() => setPageNamesUi('classic'))
 
@@ -174,6 +176,9 @@ describe('page names in what the main process says', () => {
   it('sends a customer of the new interface to no page only the classic one has', async () => {
     const said = [...await otherSentences('1.0'), ...await keySentences('1.0')]
     expect(said.filter((sentence) => classicPlaces.test(sentence))).toEqual([])
+    // 这一页不会拿密钥试连，话里不能让人以为会；工具那边的按钮也没有光叫“打开”的。
+    expect(said.filter((sentence) => sentence.includes('自检未完成'))).toEqual([expect.stringContaining('检查网络和配置')])
+    expect(said.filter((sentence) => sentence.includes('「打开」'))).toEqual([])
     const missing = said.flatMap((sentence) => [
       ...settingsPagesIn(sentence).filter((page) => !newSettings.includes(`label: '${page}'`)),
       ...namesIn(sentence).filter((name) => !namesElsewhere.includes(name) && !newInterface.includes(name)),

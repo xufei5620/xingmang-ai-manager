@@ -32,9 +32,13 @@ export interface UiPageNames {
   /** 查这台电脑哪里不对的地方。 */
   readonly checks: string
   readonly openChecks: string
+  /** 换账号来源以后自检没做完时。1.0 那一页查网络和配置，不会拿密钥试连。 */
   readonly checkAgain: string
   /** 命令窗口里的工具退出以后，想接着用怎么办。 */
   readonly resume: string
+  /** 命令窗口进不去项目文件夹时，换一个文件夹、再打开一次。1.0 里 Codex、Claude Code 是前一颗按钮，别的工具是后一颗。 */
+  readonly changeFolder: string
+  readonly openAgain: string
   readonly joinPromo: string
   readonly viewPromo: string
   /** 密钥有额度上限、停用、到期时的下一步。1.0 能启用密钥，改不了上限。 */
@@ -83,6 +87,8 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     openChecks: '点击「检查」',
     checkAgain: '在检查页重新检测',
     resume: '如需继续对话，请返回星芒点击「继续对话」',
+    changeFolder: '请返回星芒重新选择文件夹',
+    openAgain: '点击「打开」',
     joinPromo: '请返回星芒首页，点击「前往充值」参与',
     viewPromo: '请返回星芒首页查看',
     keys: {
@@ -114,8 +120,10 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     installNode: `在星芒${newChecks}中安装 Node.js 后`,
     checks: newChecks,
     openChecks: `打开${newChecks}`,
-    checkAgain: `在${newChecks}中重新检测`,
+    checkAgain: `到${newChecks}中检查网络和配置`,
     resume: '如需继续使用，请返回星芒重新打开',
+    changeFolder: '请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」',
+    openAgain: '点击「在终端中打开」或「开始使用」',
     joinPromo: '请返回星芒查看',
     viewPromo: '请返回星芒查看',
     keys: {
