@@ -306,7 +306,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  async function runInstaller(id: AgentToolId, task: 'install' | 'update'): Promise<void> {
+  /** 装好了、还有一件没做完的事要说，就把那句话交回去。 */
+  async function runInstaller(id: AgentToolId, task: 'install' | 'update'): Promise<string | undefined> {
     const { target } = agentTools[id]
     const progress = progressTarget(id)
     // Mac 上换掉装着的那一份要说明是更新；Windows 上装和更新是同一件事。
@@ -331,8 +332,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return
       case 'antigravity': {
         const result = await deps.operations.run('antigravity:install', [target.target], progress) as AntigravityInstallResult
-        if (result.configureError) notify(id, 'problem', `${spaced(id)}已安装，打开时会再次配置账号。`)
-        return
+        return result.configureError ? `${spaced(id)}已安装，打开时会再次配置账号。` : undefined
       }
       case 'deepseek':
         await installHarness(id, progress)
@@ -341,7 +341,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   function startInstall(id: AgentToolId, task: 'install' | 'update'): void {
     begin(id, task, async () => {
-      await runInstaller(id, task)
+      const unfinished = await runInstaller(id, task)
+      if (unfinished) {
+        notify(id, 'problem', unfinished)
+        return
+      }
       const provider = configProvider(id)
       if (provider && deps.system.toolSetup) {
         updateTask(id, { kind: 'running', step: 'configure', percent: null, cancellable: false })
@@ -353,7 +357,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       const { target } = agentTools[id]
       if (target.kind === 'external') connectAfterLogin.add(target.tool)
-      notify(id, 'success', `${spaced(id)}${task === 'update' ? '已更新' : '已安装'}`)
+      // 外部桌面应用这时候账号还没接好，不说已经能对话。
+      notify(id, 'success', `${spaced(id)}${task === 'update' ? '已更新' : `已装好，可以开始${target.kind === 'external' ? '使用' : '对话'}`}`)
     })
   }
 
@@ -583,7 +588,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  const unsubscribeTools = deps.system.subscribeToolsChanged?.(() => { void refresh(['system', 'config']) })
+  const unsubscribeTools = deps.system.subscribeToolsChanged?.(() => { void refresh(['system', 'harness', 'config']) })
 
   return {
     async getSnapshot() {

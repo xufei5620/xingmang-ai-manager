@@ -40,6 +40,8 @@ export interface ComposerProvider {
   /** 名字右边的状态，例如“未安装”“暂不可用”。 */
   stateLabel?: string
   unavailable?: boolean
+  /** 只是还没装：选得了，选了在输入框底边给“安装”。 */
+  installable?: boolean
   /** 模型菜单最下面的速度开关，只有 Codex 和 Claude Code 有。 */
   fastMode?: { label: string; style: 'segmented' | 'switch' }
   extraEffort?: { id: string; label: string }

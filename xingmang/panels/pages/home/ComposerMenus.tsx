@@ -48,7 +48,7 @@ export function ProviderMenu({ providers, selectedId, teamwork, onSelect }: Prov
           selected={provider.id === selectedId}
           highlight={false}
           title={provider.name}
-          disabled={provider.unavailable}
+          disabled={provider.unavailable && !provider.installable}
           leading={<ProviderBadge name={provider.logo} />}
           trailing={provider.stateLabel && <span className="xm-choice-state">{provider.stateLabel}</span>}
           onSelect={() => onSelect(provider.id)}

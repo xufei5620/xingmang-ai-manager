@@ -143,6 +143,21 @@ describe('chat session on the home page', () => {
     expect(session.getState().choices.codex).toMatchObject({ modelId: 'codex-small', reasoningEffort: null })
   })
 
+  it('shows a tool that is not installed when it is picked, without remembering it as the default', async () => {
+    const setDefaultProvider = vi.fn(async () => uiOk({}) as never)
+    const missing = createFakeProvider('claude', { availability: 'not-installed', models: [], permissionSupport: { supported: false } })
+    const { session, emit } = await open({ setDefaultProvider, listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex'), missing])) })
+    session.selectProvider('claude')
+    await settle()
+    expect(session.getState().providerId).toBe('claude')
+    // 记成默认的话，新客户下次打开软件，它会自己装起来。
+    expect(setDefaultProvider).not.toHaveBeenCalled()
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude')]) })
+    await settle()
+    expect(session.getState()).toMatchObject({ providerId: 'claude' })
+    expect(session.getState().choices.claude?.modelId).toBe('claude-large')
+  })
+
   it('reports an unreadable AI list and recovers when it is read again', async () => {
     const listProviders = vi.fn(async () => uiErr('NETWORK_ERROR' as const, '') as never)
     const { session } = await open({ listProviders })

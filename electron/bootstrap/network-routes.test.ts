@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { net, powerMonitor, session } from 'electron'
+import { createRelayReconnectWatch } from '../relay-reconnect-watch'
 import { createToolRouteRoutingSnapshot, relayEndpointForUrl, type RelayEndpointId } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { ToolRouteFollowRequest } from '../system-service'
@@ -147,6 +148,79 @@ describe('network routes', () => {
   })
 })
 
+describe('coming back to the relay', () => {
+  const accountUrl = 'https://xm.solov.cc/api/user/self'
+
+  function connect(siteId = 'solov') {
+    const network = { up: true }
+    const answer: typeof fetch = async () => {
+      if (!network.up) throw new TypeError('net::ERR_NAME_NOT_RESOLVED')
+      return new Response('{"success":true}', { headers: { 'content-type': 'application/json' } })
+    }
+    const { routes } = create({ readAccountSiteId: () => siteId }, answer)
+    // 工具线路那一套探测自己建连接，不经过上面那个假的。
+    vi.spyOn(routes.toolRouteController, 'start').mockImplementation(() => undefined)
+    vi.spyOn(routes.toolRouteController, 'recheck').mockImplementation(() => undefined)
+    const onOnline = vi.fn()
+    const handles = startToolRouteFollowing(routes, {
+      systemService: { antigravity: { follow: vi.fn(async () => undefined) } } as never,
+      readAccountSiteId: () => siteId, readAccountOwner: () => null, runAccountWork: (task) => task(), onFollowError: vi.fn(), onOnline,
+    })
+    disposers.push(() => { clearInterval(handles.routeOnlineTimer); handles.unsubscribeToolRoutes() })
+    return { routes, network, onOnline, handles }
+  }
+
+  // 断得短，或者只是路由器往外那一段断了：电脑从头到尾都说自己在线。
+  it('asks the pages to read again once requests go through after failing, although the computer never said it was offline', async () => {
+    const { routes, network, onOnline } = connect()
+    expect((await routes.routedAccountFetch(accountUrl)).ok).toBe(true)
+    network.up = false
+    await expect(routes.routedAccountFetch(accountUrl)).rejects.toThrow()
+    expect(onOnline).not.toHaveBeenCalled()
+    network.up = true
+    await routes.routedAccountFetch(accountUrl)
+    expect(onOnline).toHaveBeenCalledTimes(1)
+    for (let turn = 0; turn < 3; turn++) await routes.routedAccountFetch(accountUrl)
+    expect(onOnline).toHaveBeenCalledTimes(1)
+  })
+
+  it('counts the health check that was running anyway, even while no page is asking for anything', async () => {
+    const { routes, network, onOnline } = connect()
+    network.up = false
+    await expect(routes.routedRelayFetch('https://xm.solov.cc/v1/models')).rejects.toThrow()
+    network.up = true
+    routes.relayRouteController.recheck('manual')
+    await vi.waitFor(() => expect(onOnline).toHaveBeenCalledTimes(1))
+  })
+
+  it('ignores the site nobody is signed in to, and stops after shutdown', async () => {
+    const other = connect('solov-api')
+    other.network.up = false
+    await expect(other.routes.routedAccountFetch(accountUrl)).rejects.toThrow()
+    other.network.up = true
+    await other.routes.routedAccountFetch(accountUrl)
+    expect(other.onOnline).not.toHaveBeenCalled()
+
+    const closed = connect()
+    closed.network.up = false
+    await expect(closed.routes.routedAccountFetch(accountUrl)).rejects.toThrow()
+    closed.handles.unsubscribeToolRoutes()
+    closed.network.up = true
+    await closed.routes.routedAccountFetch(accountUrl)
+    expect(closed.onOnline).not.toHaveBeenCalled()
+  })
+
+  it('reads again only once when the computer itself also noticed it was offline', async () => {
+    const { routes, network, onOnline, handles } = connect()
+    network.up = false
+    await expect(routes.routedAccountFetch(accountUrl)).rejects.toThrow()
+    network.up = true
+    handles.onRouteResume()
+    await routes.routedAccountFetch(accountUrl)
+    expect(onOnline).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('tool route following', () => {
   function follow(siteId = 'solov', settled = true) {
     let owner: string | null = 'owner'
@@ -171,6 +245,7 @@ describe('tool route following', () => {
       toolRouting: createToolRouteRoutingSnapshot({}, () => ({ 'solov-api': historical }), () => tool),
       notifyRelayRouteChanged: vi.fn(),
       recheckRoutes: vi.fn(),
+      relayReconnect: createRelayReconnectWatch(),
     }
     const followToolRoutes = vi.fn(async (_request: ToolRouteFollowRequest): Promise<void> => undefined)
     const followExternalClientRoutesNow = vi.fn(async (_isCurrent: () => boolean): Promise<void> => undefined)
