@@ -84,6 +84,25 @@ describe('works domain', () => {
     expect(await fixture.call('addWork', { workId: `image-${'Z'.repeat(43)}` })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
   })
 
+  it('says a work could not be removed in those words, not that it was not saved', async () => {
+    const fixture = createFixture()
+    await fixture.call('addWork', { workId: imageId })
+    const list = path.join(fixture.data, 'ui-works', 'xm-7', 'works.json')
+    await fs.promises.rm(list, { force: true })
+    fs.mkdirSync(list)
+    expect(await fixture.call('removeWork', { workId: imageId })).toMatchObject({ ok: false, error: { customerMessage: '没能移除，请重试' } })
+    expect(await fixture.call('setInSidebar', { workId: imageId, inSidebar: true })).toMatchObject({ ok: false, error: { customerMessage: '没有保存成功，请稍后再试' } })
+  })
+
+  it('tells the page when a work asks for things from the internet', async () => {
+    const fixture = createFixture({ choose: async () => writePage('<script src="https://cdn.example.test/vue.js"></script>') })
+    const online = await importPage(fixture)
+    await fixture.call('openWork', { workId: online, ...place })
+    await vi.waitFor(() => expect(fixture.views).toHaveLength(1))
+    fixture.views[0].options.onOpen()
+    expect(fixture.viewEvents()).toEqual([{ type: 'view', workId: online, state: 'open', wantsInternet: true, sessionRevision: 1 }])
+  })
+
   it('keeps added works usable when the library cannot be read', async () => {
     const fixture = createFixture()
     await fixture.call('addWork', { workId: videoId })
@@ -263,6 +282,80 @@ describe('works domain', () => {
     fixture.views[0].options.onOpen()
     expect(fixture.viewEvents()).toEqual([])
     expect((await fixture.overview()).added).toEqual([])
+  })
+
+  describe('while the account is being switched', () => {
+    async function openPage(fixture: ReturnType<typeof createFixture>, shown = true) {
+      const workId = await importPage(fixture)
+      await fixture.call('openWork', { workId, ...place })
+      await vi.waitFor(() => expect(fixture.views).toHaveLength(1))
+      if (shown) fixture.views[0].options.onOpen()
+      return { workId, view: fixture.views[0] }
+    }
+
+    it('hides a page the whole time and brings it back as it was when nobody else signed in', async () => {
+      const folder = writePage()
+      const fixture = createFixture({ choose: async () => folder })
+      const { view } = await openPage(fixture)
+      fixture.beginSwitch()
+      expect(view.place.mock.lastCall).toEqual([{ ...place, visible: false }])
+      // 菜单关掉了、窗口变了大小，界面照常来说一声，这时也不能露出来。
+      const moved = { bounds: { ...place.bounds, width: 500 }, visible: true }
+      expect(await fixture.call('placeWork', moved)).toEqual({ ok: true, data: { placed: true } })
+      expect(view.place.mock.lastCall).toEqual([{ ...moved, visible: false }])
+
+      fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 2 })
+      expect(view.close).not.toHaveBeenCalled()
+      expect(view.place.mock.lastCall).toEqual([moved])
+      expect(await fixture.call('placeWork', place)).toEqual({ ok: true, data: { placed: true } })
+      expect(fixture.views).toHaveLength(1)
+    })
+
+    it('takes the page down for good, without ever showing it again, once somebody else is in or nobody is', async () => {
+      const folder = writePage()
+      for (const [next, starts] of [
+        [{ siteId: 'xm', userId: 8, sessionRevision: 3 }, true],
+        [null, true],
+        // 登录过期没有“正在切换”那一段，直接就没有人了。
+        [null, false],
+      ] as const) {
+        const fixture = createFixture({ choose: async () => folder })
+        const { workId, view } = await openPage(fixture)
+        view.place.mockClear()
+        if (starts) fixture.beginSwitch()
+        fixture.finishSwitch(next)
+        expect(view.close).toHaveBeenCalledOnce()
+        await fixture.call('placeWork', place)
+        expect(view.place.mock.calls.every(([given]) => given.visible === false)).toBe(true)
+        expect(await fixture.call('placeWork', place)).toEqual({ ok: true, data: { placed: false } })
+        expect(await fixture.call('openWork', { workId, ...place })).toMatchObject({ ok: false })
+        expect(fixture.views).toHaveLength(1)
+      }
+    })
+
+    it('says a picture, a page still loading, and a page that broke meanwhile are gone, so they can be opened again', async () => {
+      const folder = writePage()
+      const picture = createFixture()
+      await picture.call('addWork', { workId: imageId })
+      await picture.call('openWork', { workId: imageId, ...place })
+      await vi.waitFor(() => expect(picture.views).toHaveLength(1))
+      picture.views[0].options.onOpen()
+      const loading = createFixture({ choose: async () => folder })
+      const loadingId = (await openPage(loading, false)).workId
+      const broken = createFixture({ choose: async () => folder })
+      const brokenId = (await openPage(broken)).workId
+      for (const [fixture, workId] of [[picture, imageId], [loading, loadingId], [broken, brokenId]] as const) {
+        const before = fixture.viewEvents().length
+        fixture.beginSwitch()
+        if (fixture === broken) fixture.views[0].options.onFailed('crashed')
+        else expect(fixture.views[0].close).toHaveBeenCalledOnce()
+        fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 2 })
+        expect(fixture.viewEvents()).toHaveLength(before)
+        expect(await fixture.call('placeWork', place)).toEqual({ ok: true, data: { placed: false } })
+        expect(await fixture.call('openWork', { workId, ...place })).toEqual({ ok: true, data: { opening: true } })
+        await vi.waitFor(() => expect(fixture.views).toHaveLength(2))
+      }
+    })
   })
 
   it('does not keep a page picked for the previous account', async () => {

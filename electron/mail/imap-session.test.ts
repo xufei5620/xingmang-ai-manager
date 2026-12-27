@@ -86,6 +86,15 @@ describe('login', () => {
     expect(await failureOf(open(createMailbox({ greeting: '* BYE busy' })))).toBe('unreachable')
   })
 
+  it('tells "the service is off" only when the server says nothing else', async () => {
+    const refused = (text: string) => failureOf(open(createMailbox({ answer: (command) => command === 'LOGIN' ? text : undefined })))
+    for (const text of ['NO [ALERT] Your account is not enabled for IMAP use.', 'NO IMAP service is not open', 'NO IMAP access is disabled for your domain', "NO User doesn't open IMAP"]) expect(await refused(text), text).toBe('service-off')
+    for (const text of ['NO service is not open, password is incorrect, or system is busy', 'NO [AUTHENTICATIONFAILED] Invalid credentials', 'NO [ALERT] Application-specific password required', 'NO account disabled', 'NO']) expect(await refused(text), text).toBe('credential')
+    await fc.assert(fc.asyncProperty(fc.string({ maxLength: 60 }), async (text) => {
+      expect(['credential', 'service-off', 'unreachable']).toContain(await refused(`NO ${text.replace(/[^\x20-\x7e]|[{}]/g, '')}`))
+    }), { numRuns: 50 })
+  })
+
   it('tries the next login name only after the first was refused', async () => {
     const mailbox = createMailbox({ loginName: 'lin@icloud.com' })
     const session = await open(mailbox, { loginNames: ['lin', 'lin@icloud.com'] })

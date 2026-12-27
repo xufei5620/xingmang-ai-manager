@@ -5,6 +5,7 @@ import type {
   GroupChatFolderInput,
   GroupChatFolderInspection,
   GroupChatMemberOption,
+  GroupChatNoticeRef,
   GroupChatVersionFile,
   GroupChatVersionRef,
   GroupChatView,
@@ -50,9 +51,14 @@ export type GroupChatPicture =
   | { status: 'none' }
   | { status: 'ready'; url: string; width: number; height: number }
 
+/** 客户点的那一条横条。earlierFolder 是另存以前用的那个文件夹。 */
+export interface UndoNotice extends GroupChatNoticeRef {
+  readonly earlierFolder: boolean
+}
+
 export type GroupChatDialog =
   | { kind: 'adopt'; preview: GroupChatAdoptionPreview }
-  | { kind: 'undo'; groupId: string; earlierFolder?: boolean; restored: number; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
+  | { kind: 'undo'; groupId: string; notice?: UndoNotice; restored: number; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
   | { kind: 'delete'; title: string; preview: GroupChatDeletionPreview }
 
 /** 已采用以后，输入框里能换的权限、模型、思考强度。主程序给不出就不传，不显示。 */
@@ -92,7 +98,10 @@ export interface GroupChatActions {
   onAdopt(input: GroupChatAdoptInput): void
   /** 撤销刚才的写入。写到一半没成的，也用它把剩下的恢复完。 */
   /** earlierFolder：恢复另存以前那个文件夹。 */
-  onUndo(groupId: string, earlierFolder?: boolean): void
+  /** notice 是横条上客户看到的那一条；从菜单撤销的没有。 */
+  onUndo(groupId: string, notice?: UndoNotice): void
+  /** 「保留现状」，点过确认才来。 */
+  onKeepAsIs(groupId: string, noticeId: string): void
   onRequestDelete(groupId: string): void
   onDelete(groupId: string): void
   onDialogClose(): void

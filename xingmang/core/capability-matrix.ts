@@ -863,7 +863,8 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
       'runNow', 'rerun', 'getReport', 'readMail', 'changeMail', 'draftReply', 'translateMail', 'openWebmail',
       'subscribe',
     ],
-    sites: { xm: 'supported', api: 'supported' },
+    // 代码接好了，但还没用真邮箱走过一遍，两站都先不写接通。
+    sites: { xm: 'unverified', api: 'unverified' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '只读收信，授权码填完只能换、不能再看；远端开关关掉时回不可用。',
   },

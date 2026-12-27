@@ -14,6 +14,8 @@ export type {
   GroupChatDeletion,
   GroupChatDeletionPreview,
   GroupChatEarlierFolderView,
+  GroupChatNoticeRef,
+  GroupChatUnrestoredReason,
   GroupChatErrorCode,
   GroupChatFolder,
   GroupChatFolderInput,

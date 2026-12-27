@@ -76,12 +76,13 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
       onPreviewAdoption={(groupId, version, destination) => void store.previewAdoption(groupId, version, destination)}
       onBrowseDestination={(groupId, version) => void store.browseDestination(groupId, version)}
       onAdopt={(input) => void store.adopt(input)}
-      onUndo={(groupId, earlierFolder) => void store.undo(groupId, earlierFolder)}
+      onUndo={(groupId, notice) => void store.undo(groupId, notice)}
+      onKeepAsIs={(groupId, noticeId) => void store.keepAsIs(groupId, noticeId)}
       onRequestDelete={(groupId) => void store.requestDelete(groupId)}
       onDelete={(groupId) => void store.deleteGroup(groupId)}
       onDialogClose={store.closeDialog}
       onOpenFolder={(groupId) => void store.show(groupId)}
-      onOpenProjectFile={(relativePath) => dialog?.kind === 'undo' && void store.show(dialog.groupId, relativePath)}
+      onOpenProjectFile={(relativePath) => dialog?.kind === 'undo' && void store.showKept(dialog.groupId, relativePath)}
       onOpenVersionFile={(groupId, version, relativePath) => void store.show(groupId, relativePath, version)}
       onCopy={(text) => void copy(text)}
       // 跟对话页一样，AI 写的网址不替客户打开。

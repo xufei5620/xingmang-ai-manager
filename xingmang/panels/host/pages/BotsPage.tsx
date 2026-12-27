@@ -4,8 +4,10 @@ import { isPageOpen, type SidebarPageId } from '../../app/features'
 import { Button } from '../../ui/controls'
 import { createBotsController } from '../../pages/bots/bots-controller'
 import { BotsPage } from '../../pages/bots/BotsPage'
-import type { UiDomainApi } from '../bridge'
+import { resolveMailEntry } from '../../pages/bots/mail-bot'
+import type { UiDomainApi, UiDomainApis } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
+import { useMailReading } from './use-mail-reading'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly bots: UiDomainApi<CompanionDomainService> }
@@ -15,7 +17,7 @@ declare module '../bridge' {
 const clockMilliseconds = 60_000
 
 function BotsHostPage(props: HostPageProps<'bots'>) {
-  const { domains, openFeatures } = props
+  const { domains, openFeatures, accountScope, signedIn } = props
   const latest = useRef(props)
   latest.current = props
   const [controller] = useState(() => {
@@ -28,13 +30,16 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
       service: () => latest.current.domains.bots,
       newId: () => crypto.randomUUID(),
       showToast: (message) => latest.current.showToast(message),
-      onOpenMail: () => open('mail', '每日邮件暂未开放'),
+      onOpenMail: () => open('mail', '邮件汇报暂未开放'),
       onRecharge: () => open('recharge', '暂时无法充值'),
       onChangeStartAtLogin: () => open('settings', '请在设置中更改开机自动启动'),
     })
   })
   const { view, overview, loadFailed, newCompanionId } = useSyncExternalStore(controller.subscribe, controller.getState)
   const [now, setNow] = useState(() => new Date())
+  // 邮件是另一个应用，没接通时 Bot 照样能用，所以不写进 requires。
+  const { mail: mailService }: Partial<UiDomainApis> = domains
+  const mailReading = useMailReading(signedIn && isPageOpen('mail', openFeatures) ? mailService ?? null : null, accountScope)
   useEffect(() => controller.connect(), [controller, domains])
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), clockMilliseconds)
@@ -46,13 +51,13 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
       ? <div className="bots-page" aria-busy="true" />
       : <div className="bots-page"><div className="bots-load-failed" role="alert"><p>{loadFailed}</p><Button onClick={controller.reload}>重试</Button></div></div>
   }
-  const mailOpen = isPageOpen('mail', openFeatures)
+  const { mail, offersMail } = resolveMailEntry(mailReading, now)
   return (
     <BotsPage
       view={view}
-      overview={mailOpen ? overview : { ...overview, suggestedKinds: overview.suggestedKinds.filter((kind) => kind !== 'mail') }}
-      mail={null}
-      mailOpen={mailOpen}
+      overview={offersMail ? overview : { ...overview, suggestedKinds: overview.suggestedKinds.filter((kind) => kind !== 'mail') }}
+      mail={mail}
+      mailOpen={offersMail}
       now={now}
       newCompanionId={newCompanionId ?? undefined}
       back={{ label: '首页', onBack: () => latest.current.navigate('home') }}

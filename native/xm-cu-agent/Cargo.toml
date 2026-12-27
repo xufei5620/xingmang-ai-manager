@@ -1,0 +1,74 @@
+[package]
+name = "xm-cu-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+description = "电脑操控助手：做法见 docs/1.0/20-desktop-control.md"
+
+[features]
+# 编出来的假桌面，只给用例和 examples/dry.rs 用，正式的不带。
+fake = []
+
+[lib]
+name = "xm_cu_agent"
+
+[[bin]]
+name = "xm-cu-agent"
+path = "src/main.rs"
+# 真的那一份只编译。它自己没有用例，免得哪天有人在用例里动到真的鼠标。
+test = false
+
+[[example]]
+name = "dry"
+required-features = ["fake"]
+
+[dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.149"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "=0.61.3"
+features = [
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Xps",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_ErrorReporting",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Ole",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "allow"

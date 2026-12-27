@@ -40,7 +40,8 @@ export type WorksErrorCode = 'NOT_FOUND' | 'BUSY' | 'TOO_MANY' | 'NOT_A_PAGE' | 
 
 export type WorksDomainEvent = { readonly sessionRevision: number } & (
   | { readonly type: 'changed' }
-  | { readonly type: 'view'; readonly workId: string; readonly state: 'open' }
+  /** wantsInternet：网页里引用了网上的内容，在这里显示不出来，要告诉客户。 */
+  | { readonly type: 'view'; readonly workId: string; readonly state: 'open'; readonly wantsInternet?: true }
   | { readonly type: 'view'; readonly workId: string; readonly state: 'failed'; readonly message: string }
 )
 
@@ -54,7 +55,7 @@ export interface WorksDomainService {
   setInSidebar(input: { readonly workId: string; readonly inSidebar: boolean }): Promise<UiResult<{ readonly inSidebar: boolean }, WorksErrorCode>>
   /** 在隔离、断网的一层里打开。登记好就回，打开了没有走 view 事件。同一时间只开一个。 */
   openWork(input: { readonly workId: string; readonly bounds: WorkViewBounds; readonly visible: boolean }): Promise<UiResult<{ readonly opening: true }, WorksErrorCode>>
-  /** 窗口大小变了、弹窗出来了：挪位置，或者先藏起来。 */
+  /** 窗口大小变了、弹窗出来了：挪位置，或者先藏起来。placed 是 false 说明没有开着的作品了，要重新打开。 */
   placeWork(input: { readonly bounds: WorkViewBounds; readonly visible: boolean }): Promise<UiResult<{ readonly placed: boolean }, WorksErrorCode>>
   closeWork(): Promise<UiResult<{ readonly closed: true }, WorksErrorCode>>
   subscribe(listener: (event: WorksDomainEvent) => void): UiUnsubscribe

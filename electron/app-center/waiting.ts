@@ -8,6 +8,7 @@ const waitingApps: Readonly<Partial<Record<MessageSource, AppCenterAppId>>> = {
   bots: 'companion',
   groupChat: 'compare',
   automations: 'automation',
+  mail: 'mail',
 }
 
 const readTimeoutMs = 3_000
@@ -75,7 +76,7 @@ export function createAppWaiting({ sources, onReadFailed, onChange }: AppWaiting
             title: message.title,
             summary: message.detail,
             stepLabel: message.detail,
-            createdAt: message.at,
+            createdAt: message.at ?? new Date().toISOString(),
           }))
           return { approvals }
         } catch (error) {

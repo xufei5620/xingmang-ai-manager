@@ -50,6 +50,8 @@ function later(change: Partial<GroupChatView>, updatedAt = '2030-01-01T00:00:00.
 
 afterEach(() => store?.dispose())
 
+const notice = { noticeId: 'e1e1e1e1e1e1', reason: 'busy' as const, earlierFolder: true }
+
 describe('the group chat page on real data', () => {
   it('says that reading failed instead of showing an empty list', async () => {
     const { domain } = createDomain({ getSnapshot: async () => failed('STORAGE_FAILED', '群聊读取失败') })
@@ -190,12 +192,32 @@ describe('the group chat page on real data', () => {
   it('restores the folder left behind instead of undoing the current one, also on retry', async () => {
     const undoAdoption = vi.fn(async () => ok({ restored: 1, kept: [] as string[], blocked: ['价目表.csv'], group }))
     const live = await open(createDomain({ undoAdoption }).domain)
-    await live.undo(group.groupId, true)
-    expect(undoAdoption).toHaveBeenLastCalledWith({ groupId: group.groupId, earlierFolder: true })
-    expect(live.getState().dialog).toMatchObject({ kind: 'undo', earlierFolder: true, blocked: ['价目表.csv'] })
+    await live.undo(group.groupId, notice)
+    expect(undoAdoption).toHaveBeenLastCalledWith({ groupId: group.groupId, earlierFolder: true, notice: { noticeId: 'e1e1e1e1e1e1', reason: 'busy' } })
+    expect(live.getState().dialog).toMatchObject({ kind: 'undo', blocked: ['价目表.csv'] })
     undoAdoption.mockResolvedValueOnce(ok({ restored: 2, kept: [], blocked: [], group }))
-    await live.undo(group.groupId, true)
+    await live.undo(group.groupId, notice)
     expect(toasts).toEqual([{ text: '已将 2 个文件改回写入前的内容' }])
+  })
+
+  it('keeps things as they are only for the notice the customer saw', async () => {
+    const undoAdoption = vi.fn(async () => ok({ restored: 0, kept: [] as string[], blocked: [] as string[], group }))
+    const live = await open(createDomain({ undoAdoption }).domain)
+    await live.keepAsIs(group.groupId, 'e1e1e1e1e1e1')
+    expect(undoAdoption).toHaveBeenCalledWith({ groupId: group.groupId, keepNoticeId: 'e1e1e1e1e1e1' })
+    expect(toasts).toEqual([{ text: '已保留现状' }])
+  })
+
+  it('opens a kept file as one left by the last undo, and stays quiet when the customer still has to decide', async () => {
+    const waiting = { ...group, unrestoredFiles: ['a.css'], unrestoredReason: 'changed' as const, unrestoredNoticeId: 'e1e1e1e1e1e1' }
+    const undoAdoption = vi.fn(async () => ok({ restored: 0, kept: [] as string[], blocked: [] as string[], group: waiting }))
+    const showInFolder = vi.fn(async () => ok({ shown: true as const }))
+    const live = await open(createDomain({ undoAdoption, showInFolder }).domain)
+    await live.undo(group.groupId, { ...notice, earlierFolder: false })
+    expect(undoAdoption).toHaveBeenCalledWith({ groupId: group.groupId, notice: { noticeId: 'e1e1e1e1e1e1', reason: 'busy' } })
+    expect(toasts).toEqual([])
+    await live.showKept(group.groupId, 'a.css')
+    expect(showInFolder).toHaveBeenCalledWith({ groupId: group.groupId, relativePath: 'a.css', kept: true })
   })
 
   it('can stop while something else is being submitted', async () => {

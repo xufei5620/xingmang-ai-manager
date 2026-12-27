@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest'
+import { commandWords, findRiskWord, isHarmlessCommand, isStatusText, readRetreat } from './command-words'
+
+describe('findRiskWord', () => {
+  it('reads traditional spellings and the words of accounting programs', () => {
+    for (const name of ['付款', '結帳', '轉帳', '匯款', '儲值', '繳納', '扣款', '付清', '放款', '兌換', '代扣', '付 ¥816', 'Remit', 'Redeem']) expect(findRiskWord(name), name).toBe('payment')
+    for (const name of ['刪除', '清除', '作廢', '反结账', '不保留', '還原', 'Void']) expect(findRiskWord(name), name).toBe(name === '反结账' ? 'payment' : 'delete')
+    for (const name of ['確定', '送出', '傳送', '核准', '核销', '红冲', '结转', '申报', '登入']) expect(findRiskWord(name), name).toBe('submit')
+  })
+})
+
+describe('isHarmlessCommand', () => {
+  it('knows the ones that only look, turn a page or can be changed back', () => {
+    for (const name of ['新增', '+ 新增', '新增(N)', '新增客户', '查询库存', '查詢', '取消', '展开 ▾', '上一页', '保存(S)', '查看详情 >', 'Next page', 'Show more…']) expect(isHarmlessCommand(name), name).toBe(true)
+  })
+
+  it('does not vouch for anything else', () => {
+    for (const name of ['就这么办', '新增并提交', '查看后确认', '查询和支付', '新增转账', '添加好友', '修改密码', '一键处理', '导出', '复制', '粘贴', '设置', 'Go', 'Payload', '1', '']) expect(isHarmlessCommand(name), name).toBe(false)
+  })
+
+  it('lists nothing that is on the list of words with consequences', () => {
+    for (const name of commandWords.harmless) expect(findRiskWord(name), name).toBeNull()
+  })
+})
+
+describe('readRetreat', () => {
+  const saving = ['是否将更改保存到 出库单？', '是否保留这些记录？', '文档还没有保存，要保存吗？', '是否儲存變更？关闭后会丢失', 'Do you want to save changes?', '未保存的内容将丢弃']
+
+  it('takes No for losing work when the window asks about saving or keeping', () => {
+    for (const dialog of saving) {
+      for (const name of ['否', '否(N)', '不了', 'No', '不用']) expect(readRetreat(name, dialog, null), `${name} ${dialog}`).toBe('loses-work')
+      expect(readRetreat('关闭', dialog, null), dialog).toBe('loses-work')
+    }
+  })
+
+  it('takes No for the safe side only when the window asks about deleting or paying', () => {
+    expect(readRetreat('否', '确定要删除这 3 条记录吗？删除后不可恢复。', 'delete')).toBe('safe')
+    expect(readRetreat('否', '余额不足，是否立即充值？', 'payment')).toBe('safe')
+    expect(readRetreat('否', '要现在同步吗？', null)).toBe('unclear')
+    expect(readRetreat('否', null, null)).toBe('unclear')
+  })
+
+  it('does not trust a question that is turned around', () => {
+    expect(readRetreat('否', '是否取消删除？', 'delete')).toBe('unclear')
+    expect(readRetreat('否', '不保留的记录会被删除，保留吗？', 'delete')).toBe('loses-work')
+    expect(readRetreat('取消', '确定要取消预约吗？', null)).toBe('unclear')
+    expect(readRetreat('保存', '已经有同名文件，要覆盖吗？', 'delete')).toBe('loses-work')
+  })
+
+  it('keeps Cancel, Close and Save plain in ordinary windows', () => {
+    for (const name of ['取消', '关闭', '保存', '返回', 'Cancel', '×']) expect(readRetreat(name, null, null), name).toBe('safe')
+    expect(readRetreat('确定', null, null)).toBeNull()
+  })
+})
+
+describe('isStatusText', () => {
+  it('knows words that only say how it stands', () => {
+    for (const name of ['已付款', '未付款', '待付款', '尚未付款', '已经付款', '已付 ¥816', '付款状态', '張三 已付款 816.00', '已付款，已审核', '未审核', '已提交', '已刪除', '未发货/未付款', '已\u200b付款', '部分付款', '付款中', '付款中 816.00', '付款完成', '付款时间', '支付时间 2026-12-27', '待发货']) expect(isStatusText(name), name).toBe(true)
+  })
+
+  it('does not take anything that still pays, deletes or submits for that', () => {
+    for (const name of ['付款', '去付款', '立即支付', '付 ¥816', '未付款 去付款', '未付款，立即支付', '未支付(点击支付)', '已付款付款', '已审核 删除', '未付款 Pay now', '取消付款', '付款方式', '部分付款 付款', '付款中，去支付', '付款时间 去支付', '付款中心', '审核完成', '提交中', '部分提交', '部分转发']) expect(isStatusText(name), name).toBe(false)
+    // Neither does a name that says nothing of the kind.
+    for (const name of ['', '张三', '导出', '已读', '状态']) expect(isStatusText(name), name).toBe(false)
+  })
+})

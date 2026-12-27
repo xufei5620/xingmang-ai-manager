@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { WebContentsView, type BrowserWindow, type Session, type WebContents, type WebContentsViewConstructorOptions } from 'electron'
 import { parseSingleByteRange, type ByteRange } from './byte-range'
 import { isolatedWindowArguments, removeRealtimeCalls } from './isolated-window'
-import { workContentType, type WorkPackage } from './work-package'
+import { describeWorkFile, type WorkPackage } from './work-package'
 import { watchWorkStorage, workHost, workPartition } from './work-storage'
 
 // 作品是 AI 写的、或者客户从别处拿来的网页，跟画布一样当成不可信的代码（I15）。它单独一层：没有 preload，
@@ -103,7 +103,7 @@ export function createWorkResponder(host: string, content: WorkContent): (reques
       }
       const found = name === '' ? content.work.entry : name.endsWith('/') ? `${name}index.html` : name
       const bytes = content.work.files.get(found)
-      const type = workContentType(found)
+      const type = bytes && describeWorkFile(found, bytes)
       return bytes && type ? respond(200, bytes, { 'Content-Type': type, 'Content-Security-Policy': webPolicy }) : respond(404, null)
     }
     if (url.pathname === '/') return respond(200, mediaPage(content.kind, content.title), { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': mediaPolicy })

@@ -42,8 +42,41 @@ export default function register({ check, open }) {
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'detached' })
     if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-notice.png` })
-    await page.getByRole('button', { name: '改回写入前', exact: true }).click()
+    await page.getByRole('button', { name: '保留现状', exact: true }).click()
+    await dialog.getByText('现在的文件保持不变。写入前的备份将一并删除，以后不能再改回。').waitFor()
+    if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-keep.png` })
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), '取消')
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '改回写入前', exact: true }).waitFor()
+    await page.getByRole('button', { name: '保留现状', exact: true }).click()
+    await dialog.getByRole('button', { name: '保留现状', exact: true }).click()
     await page.getByRole('button', { name: '改回写入前', exact: true }).waitFor({ state: 'detached' })
+  })
+
+  check('a second quick click on trying again does not land on going back', async (page) => {
+    const retry = page.getByRole('button', { name: '重试', exact: true })
+    const goBack = page.getByRole('button', { name: '改回写入前', exact: true })
+    for (const gap of [0, 120, 250]) {
+      await openGroupChat('5已完成')
+      await page.evaluate(async () => {
+        const { groupChatFixtures, groupChatUndrawnFixtures } = await import('/xingmang/panels/fixtures/group-chat.ts')
+        groupChatFixtures.done.groups[0] = groupChatUndrawnFixtures.unrestored.groups[0]
+      })
+      await page.getByRole('button', { name: '市集海报', exact: true }).click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+      await retry.waitFor()
+      const box = await retry.boundingBox()
+      const [x, y] = [box.x + box.width / 2, box.y + box.height / 2]
+      await page.mouse.click(x, y)
+      if (gap > 0) await page.waitForTimeout(gap)
+      await page.mouse.click(x, y)
+      await goBack.waitFor()
+      await page.waitForTimeout(600)
+      assert.equal(await goBack.count(), 1, `${gap} ms`)
+    }
+    // 看清楚了再点，照样有用。
+    await goBack.click()
+    await goBack.waitFor({ state: 'detached' })
   })
 
   check('the last of several versions can be scrolled to from the list on the left', async (page) => {

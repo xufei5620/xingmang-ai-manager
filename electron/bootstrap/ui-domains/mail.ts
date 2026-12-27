@@ -1,6 +1,7 @@
 import { safeStorage } from 'electron'
 import { parseDayText } from '../../mail/mail-dates'
 import { createMailService, type MailService, type MailServiceOptions } from '../../mail/mail-service'
+import { buildMailMessages } from '../../mail/mail-notices'
 import { createMailStore } from '../../mail/mail-store'
 import { mailWebUrls } from '../../mail/providers'
 import type { OpenMailSocket } from '../../mail/imap-session'
@@ -91,7 +92,11 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
     transitionSettled: followAccount,
     online: () => { service.wake() },
     resumed: () => { service.wake() },
-    activeWork: () => [{ label: '每日邮件', count: service.countRunning(), mayCost: service.mayHaveCharged() }],
+    messages: {
+      read: async () => buildMailMessages(await service.readNotices()),
+      subscribe: (listener) => service.subscribe((event) => { if (event.type === 'state') listener(null) }),
+    },
+    activeWork: () => [{ label: '邮件汇报', count: service.countRunning(), mayCost: service.mayHaveCharged() }],
     prepareToQuit: () => service.dispose(),
     dispose() {
       disposed = true

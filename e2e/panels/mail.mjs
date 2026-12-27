@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
-/** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。 */
-function installFakeHost({ agreed = true } = {}) {
+/** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回。 */
+function installFakeHost({ agreed = true, refusal = null } = {}) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
@@ -20,14 +20,32 @@ function installFakeHost({ agreed = true } = {}) {
     subscribe: quiet,
     getState: async () => {
       const { mailState } = await fixtures()
-      return ok(agreed ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null })
+      return ok(agreed && refusal === null ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null, ...(refusal === null ? {} : { mailboxes: [], aiOptions: [] }) })
     },
+    connectMailbox: async () => ({ ok: false, error: { code: 'CREDENTIAL_REJECTED', customerMessage: refusal, retryable: false } }),
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => ok((await fixtures()).mailBodies[mailId]),
   }), {
     get: (target, name) => (...values) => {
       mailCalls.push(name)
       return target[name](...values)
+    },
+  })
+  /** 应用中心：客户没改过左侧栏。 */
+  let myAppIds = ['workbench', 'canvas', 'companion', 'compare', 'mail']
+  const appListeners = new Set()
+  const listApps = async () => {
+    const { APP_CENTER_APP_IDS, APP_CENTER_DISPLAY_NAMES } = await import('/xingmang/core/app-center-contract.ts')
+    return ok(APP_CENTER_APP_IDS.map((appId) => ({ appId, displayName: APP_CENTER_DISPLAY_NAMES[appId], availability: { status: 'available', reason: null }, inMyApps: myAppIds.includes(appId) })))
+  }
+  const appCenter = service({
+    subscribe: (listener) => { appListeners.add(listener); return () => appListeners.delete(listener) },
+    listApps,
+    setMyApps: async ({ appIds }) => {
+      myAppIds = appIds
+      const saved = await listApps()
+      for (const listener of [...appListeners]) listener({ type: 'my-apps-changed', sessionRevision: 1, apps: saved.data })
+      return saved
     },
   })
   window.signInAs = (userId, sessionRevision) => {
@@ -38,7 +56,7 @@ function installFakeHost({ agreed = true } = {}) {
     account: service({ getSession: async () => ok(sessionOf(7, 1)), subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) } }),
     billing: service({ subscribe: quiet }), chat: service({ subscribe: quiet }), recovery: service({}),
     // 续上登录会换成新的一份，跟真的一样。
-    domains: { list: async () => ok(['mail']), forSession: () => ({ mail }) },
+    domains: { list: async () => ok(refusal === null ? ['mail'] : ['mail', 'appCenter']), forSession: () => ({ mail, appCenter }) },
   }
 }
 
@@ -223,7 +241,7 @@ export default function register({ check, open }) {
     try {
       await page.addInitScript(installFakeHost)
       await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
-      const entry = page.getByRole('button', { name: '每日邮件' })
+      const entry = page.getByRole('button', { name: '邮件汇报' })
       const instruction = page.getByLabel('自定义回复要求')
       const openReply = async () => {
         await entry.click()
@@ -257,13 +275,60 @@ export default function register({ check, open }) {
     }
   })
 
+  check('mail waits in the sidebar and in the app center: a look asks for nothing, a refused mailbox says what to do, and it can be taken out', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    const refusal = '授权码不正确，或邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。'
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1440, height: 900 }]) {
+      const page = await shared.context().browser().newPage({ viewport })
+      try {
+        await page.addInitScript(installFakeHost, { refusal })
+        await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+        const inSidebar = (name) => page.locator('.xm-sidebar').getByRole('button', { name })
+        // 从没连过邮箱的客户，点进左侧栏那一项看一眼就走：只问一次现状，别的都不做。
+        const calls = async () => [...new Set(await page.evaluate(() => window.mailCalls))].sort()
+        const intro = page.getByRole('heading', { name: '每天一份邮件汇报' })
+        await inSidebar('邮件汇报').click()
+        await intro.waitFor()
+        await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+        await intro.waitFor({ state: 'detached' })
+        assert.deepEqual(await calls(), ['getState', 'subscribe'])
+
+        await inSidebar('应用中心').click()
+        await page.getByRole('button', { name: '打开邮件汇报' }).click()
+        await intro.waitFor()
+        await page.getByRole('button', { name: 'QQ 邮箱' }).click()
+        await page.getByLabel('邮箱地址').fill('12345@qq.com')
+        await page.getByPlaceholder('16 位授权码').fill('abcdefghijklmnop')
+        await page.getByRole('button', { name: '连接', exact: true }).click()
+        const alert = page.getByRole('alert')
+        await alert.waitFor()
+        assert.equal(await alert.textContent(), refusal)
+        await alert.scrollIntoViewIfNeeded()
+        assert.equal(await alert.evaluate((element) => element.scrollHeight <= element.clientHeight + 1 && element.scrollWidth <= element.clientWidth + 1), true)
+
+        await page.getByRole('button', { name: '返回应用中心' }).click()
+        await page.getByRole('button', { name: '从侧边栏移除：邮件汇报' }).click()
+        await inSidebar('邮件汇报').waitFor({ state: 'detached' })
+        await page.getByRole('button', { name: '添加到侧边栏：邮件汇报' }).click()
+        // 去找授权码再回来，还停在这一步；没连上的授权码不留着。
+        await inSidebar('邮件汇报').click()
+        const credential = page.getByPlaceholder('16 位授权码')
+        await credential.waitFor()
+        assert.equal(await credential.inputValue(), '')
+        assert.deepEqual(await calls(), ['connectMailbox', 'getState', 'subscribe'])
+      } finally {
+        await page.close()
+      }
+    }
+  })
+
   check('leaving the mail setup without agreeing starts nothing, and it still waits there', async (shared) => {
     await openMail('应用4_邮件汇报_4今日汇报')
     const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
     try {
       await page.addInitScript(installFakeHost, { agreed: false })
       await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
-      const entry = page.getByRole('button', { name: '每日邮件' })
+      const entry = page.getByRole('button', { name: '邮件汇报' })
       const agree = page.getByRole('button', { name: '同意并开始' })
       await entry.click()
       await agree.waitFor()

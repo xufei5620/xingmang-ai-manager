@@ -360,6 +360,11 @@ export function createBotSession(options: BotSessionOptions) {
     return bot.run ? { ...bot, run: null, last: describeRun(bot, bot.run, 'stopped', summary) } : bot
   }
 
+  /** 已经停在那里等客户的，不改停下的原因：恢复以后还能接着做，也不会当成又停了一次。 */
+  function endUnlessStopped(bot: StoredBot): StoredBot {
+    return bot.stopReason === null || bot.stopReason === 'customer' ? endRun(bot, '已停止') : bot
+  }
+
   async function claimDue(due: DueTask): Promise<DueTaskOutcome> {
     const entry = entries.get(due.taskId)
     if (!entry || !isCurrent()) return 'retry'
@@ -557,7 +562,7 @@ export function createBotSession(options: BotSessionOptions) {
     async pause(botId: string): Promise<void> {
       const entry = find(botId)
       await halt(entry)
-      await update(entry, (bot) => ({ ...endRun(bot, '已停止'), paused: true }))
+      await update(entry, (bot) => ({ ...endUnlessStopped(bot), paused: true }))
     },
     resume: (botId: string) => update(find(botId), (bot) => ({ ...bot, paused: false, ...rearmed(bot) })),
     /** 停在问题上的，把问题重新摆出来，不请求模型。 */
@@ -578,7 +583,7 @@ export function createBotSession(options: BotSessionOptions) {
     async remove(botId: string): Promise<void> {
       const entry = find(botId)
       await halt(entry)
-      await update(entry, (bot) => ({ ...endRun(bot, '已停止'), removedAt: now().toISOString() }))
+      await update(entry, (bot) => ({ ...endUnlessStopped(bot), removedAt: now().toISOString() }))
       const cancel = setTimer(() => {
         cleanups.delete(cancel)
         if (entry.bot.removedAt === null || !isCurrent()) return

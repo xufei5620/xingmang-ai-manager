@@ -19,6 +19,8 @@ export interface StoredMailbox {
   readonly receivedUntil: string | null
   /** 上一次没连上，或者没收完：从什么时候起的信还没收到。下次从这里接着看，全收完了才去掉。 */
   readonly missedSince?: string
+  /** 从什么时候起要客户处理的。同一次连不上只算一次，连上了就去掉。 */
+  readonly failingSince?: string
   /** 最近 30 天来信的人，只在本机数，不发给 AI。 */
   readonly senders: readonly StoredSender[]
 }
@@ -120,6 +122,8 @@ export interface StoredReport {
   readonly reportId: string
   readonly date: string
   readonly createdAt: string
+  /** 客户点「重新分析」的时间，点一次换一次。 */
+  readonly rerunAt?: string
   readonly status: MailReportStatus
   readonly mails: readonly StoredMail[]
   readonly filtered: readonly StoredFilteredMail[]
@@ -223,7 +227,7 @@ function parse<T>(read: () => T): T | null {
 }
 
 function readMailbox(value: unknown): StoredMailbox {
-  const { mailboxId, providerId, address, credential, health, receivedUntil, missedSince, senders } = record(value)
+  const { mailboxId, providerId, address, credential, health, receivedUntil, missedSince, failingSince, senders } = record(value)
   return {
     mailboxId: identifier(mailboxId),
     providerId: isMailProviderId(providerId) ? providerId : fail(),
@@ -232,6 +236,7 @@ function readMailbox(value: unknown): StoredMailbox {
     health: oneOf(health, healths),
     receivedUntil: optional(receivedUntil, moment),
     ...(missedSince === undefined ? {} : { missedSince: moment(missedSince) }),
+    ...(failingSince === undefined ? {} : { failingSince: moment(failingSince) }),
     senders: list(senders, 500, (item) => {
       const sender = record(item)
       return {
@@ -355,6 +360,7 @@ export function parseMailReport(value: unknown): StoredReport | null {
       reportId: identifier(report.reportId),
       date: day(report.date),
       createdAt: moment(report.createdAt),
+      ...(report.rerunAt === undefined ? {} : { rerunAt: moment(report.rerunAt) }),
       status: oneOf(report.status, statuses),
       mails: list(report.mails, 5_000, readMail),
       filtered: list(report.filtered, 20_000, (item) => {

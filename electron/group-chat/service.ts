@@ -11,6 +11,7 @@ import {
   emptyLedger,
   planAdoption,
   inspectTarget,
+  keepAdoptionAsIs,
   readJournal,
   recoverAdoption,
   UnrestoredError,
@@ -49,6 +50,8 @@ import {
   type GroupChatAdoptionPreview,
   type GroupChatDeletionPreview,
   type GroupChatEarlierFolderView,
+  type GroupChatNoticeRef,
+  type GroupChatUnrestoredReason,
   type GroupChatEvent,
   type GroupChatFolderInput,
   type GroupChatFolderInspection,
@@ -188,7 +191,11 @@ interface LiveGroup {
   /** 写入没成、还欠着没退回去的文件。 */
   unrestored: readonly string[]
   /** 为什么还没退，unrestored 不空时才有。 */
-  holdReason: HoldReason | null
+  holdReason: GroupChatUnrestoredReason | null
+  /** 读不了、文件夹不在，还没看清楚的那几笔，按写入编号记。客户点「重试」只是再看一遍，不算同意改回。 */
+  readonly unseen: Set<string>
+  /** 最近一次撤销、改回时留着没动的文件，和它们所在的文件夹。那以后群聊可能已经换到别的文件夹了。 */
+  lastUndo: { readonly kept: readonly string[]; readonly folderId: string; readonly journal: AdoptionJournal } | null
   /** 删除窗口里给客户看过的：这些文件没恢复，删了群聊备份也没了。没看过的不许跟着删。 */
   lossShown: ReadonlySet<string>
   /** 离开过的文件夹里还没恢复的，按写入编号记。只记那个位置上有文件夹、要客户处理的。 */
@@ -424,10 +431,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         // 上次没做完就退出了。只标出来，等客户决定要不要接着做。
         member.hasProgress = member.state !== 'preparing'
         member.state = 'interrupted'
-        if (member.sendUnsettled) {
-          member.failure = groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
-          member.finishedAt = now().toISOString()
-        }
+        // 什么时候断的不知道，写重新打开的时候，消息中心靠它报「未完成」。
+        member.finishedAt = now().toISOString()
+        if (member.sendUnsettled) member.failure = groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
         delete member.sendUnsettled
         changed = true
       }
@@ -482,12 +488,14 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const journal = await readJournal(adoptionRoot)
     if (!record.pendingAdoption && journal?.phase !== 'undoing') return null
     if (journal?.phase === 'applying' || journal?.phase === 'undoing') {
-      const { blocked, restored, changed, reason } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, { confirmed }))
+      const { blocked, restored, changed, reason } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, { confirmed: confirmed && !group.unseen.has(pending.adoptionId) }))
       reverted = { restored, changed }
-      group.holdReason = reason
+      group.holdReason = noteHold(group, pending.adoptionId, reason)
       group.unrestored = blocked
       if (blocked.length > 0) {
         emit(scope, group)
+        // 刚才读不了、现在读得了，才看出要客户定：横条已经换了说法，不算失败。
+        if (confirmed && restored === 0 && (reason === 'changed' || reason === 'unsure')) return reverted
         throw new UnrestoredError(blocked)
       }
     }
@@ -496,6 +504,24 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     await save(scope, group)
     emit(scope, group)
     return reverted
+  }
+
+  /** 读不了的给客户看时也是「可能正在使用」。 */
+  function noteHold(group: LiveGroup, adoptionId: string, reason: HoldReason | null): GroupChatUnrestoredReason | null {
+    if (reason === 'locked' || reason === 'missing') group.unseen.add(adoptionId)
+    else group.unseen.delete(adoptionId)
+    return reason === 'locked' ? 'busy' : reason
+  }
+
+  /** 页面上写着的那一条。earlier 是离开过的文件夹那一条。 */
+  function findNotice({ record, unrestored, holdReason, folderMissing, earlierBlocked }: LiveGroup, earlier: boolean): GroupChatNoticeRef | null {
+    if (earlier) {
+      const [shown] = earlierBlocked.values()
+      return shown ? { noticeId: shown.noticeId, reason: shown.reason } : null
+    }
+    const adoptionId = (record.pendingAdoption ?? record.adoptions.at(-1))?.adoptionId
+    if (unrestored.length === 0 || adoptionId === undefined) return null
+    return { noticeId: adoptionId, reason: folderMissing ? 'missing' : holdReason ?? 'busy' }
   }
 
   // ---- 找不到了的文件夹 ----
@@ -513,7 +539,11 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   /** 现在用着的那个文件夹里还欠着没退回去的，那个位置上的还是不是它。没有欠着的给 null。 */
   async function inspectHome(scope: Scope, { record, unrestored }: LiveGroup): Promise<FolderVerdict | null> {
     if (record.pendingAdoption === null && unrestored.length === 0) return null
-    const journal = await latestJournal(scope, record.groupId, record)
+    const journal = await latestJournal(scope, record.groupId, record).catch((error: unknown) => {
+      // 记录坏了看不出是哪一个，不等于文件夹不在。
+      if (error instanceof DamagedJournalError) return null
+      throw error
+    })
     if (journal?.phase !== 'applying' && journal?.phase !== 'undoing') return null
     const folderId = homeOf(record)
     if (folderId !== null && await folders.resolve(folderId, scope.owner) === null) return 'gone'
@@ -595,10 +625,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           if (!journal || verdict === 'gone' || verdict === 'other') continue
           const { adoptionId } = journal
           const adoptionRoot = scope.store.adoptionRoot(record.groupId, adoptionId)
-          const result = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, { confirmed: adoptionId === confirmedId, savedElsewhere: true }))
-          if (adoptionId === confirmedId) confirmed = result
+          const result = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, { confirmed: adoptionId === confirmedId && !group.unseen.has(adoptionId), savedElsewhere: true }))
+          const reason = noteHold(group, adoptionId, result.reason)
+          // 再看一遍才看出要客户定的，横条已经换了说法，不算没弄成。
+          if (adoptionId === confirmedId) confirmed = result.restored === 0 && (reason === 'changed' || reason === 'unsure') ? { ...result, blocked: [] } : result
           if (result.blocked.length > 0) {
-            blockedFolders.set(adoptionId, { name: earlier.folderName ?? record.title, unrestoredFiles: result.blocked, reason: result.reason ?? 'busy' })
+            blockedFolders.set(adoptionId, { noticeId: adoptionId, name: earlier.folderName ?? record.title, unrestoredFiles: result.blocked, reason: reason ?? 'busy' })
             continue
           }
           current = await settleEarlier(scope, record.groupId, earlier, journal)
@@ -628,7 +660,45 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const result = await visitEarlier(scope, group, adoptionId)
     // 刚好又拔掉了的，这次什么都没做。
     const owing = group.record.earlierFolders?.some(({ owed, pendingAdoption, adoptions }) => owed && (pendingAdoption ?? adoptions.at(-1))?.adoptionId === adoptionId)
-    return owing && result.blocked.length === 0 ? { ...result, blocked: unrestoredFiles } : result
+    return owing && result.blocked.length === 0 && !group.earlierBlocked.has(adoptionId) ? { ...result, blocked: unrestoredFiles } : result
+  }
+
+  /** 这次要退的是哪个文件夹里的哪一笔。退完以后群聊可能就换到别的文件夹了，要在退以前记。 */
+  async function describeUndoSource(scope: Scope, group: LiveGroup, earlierFolder: boolean): Promise<Pick<NonNullable<LiveGroup['lastUndo']>, 'folderId' | 'journal'> | null> {
+    const { record, earlierBlocked } = group
+    const [shownId] = earlierBlocked.keys()
+    const placement = earlierFolder
+      ? record.earlierFolders?.find(({ pendingAdoption, adoptions }) => (pendingAdoption ?? adoptions.at(-1))?.adoptionId === shownId)
+      : record
+    if (!placement) return null
+    const folderId = homeOf(placement)
+    const journal = await latestJournal(scope, record.groupId, placement)
+    return folderId !== null && journal ? { folderId, journal } : null
+  }
+
+  function rememberKept<TResult extends Pick<RevertResult, 'changed'>>(group: LiveGroup, source: Awaited<ReturnType<typeof describeUndoSource>>, result: TResult): TResult {
+    group.lastUndo = source && result.changed.length > 0 ? { ...source, kept: result.changed } : null
+    return result
+  }
+
+  /** 客户点了「保留现状」。noticeId 是他看到的那一条；在那以后变了的不算数，要重新看过。 */
+  async function keepAsIs(scope: Scope, group: LiveGroup, noticeId: string): Promise<void> {
+    assertCurrent(scope)
+    const { record } = group
+    const pending = record.pendingAdoption ?? record.adoptions.at(-1)
+    const isHome = group.unrestored.length > 0 && pending?.adoptionId === noticeId
+    const reason = isHome ? group.holdReason : group.earlierBlocked.get(noticeId)?.reason
+    // 正被占用的关掉软件就能退，文件夹不在的看不到现在什么样，都不给这样销账。
+    if (reason !== 'unsure' && reason !== 'changed') throw new GroupChatError('ADOPTION_NOT_FOUND', '文件状态已变化，请重新确认')
+    await keepAdoptionAsIs(scope.store.adoptionRoot(record.groupId, noticeId))
+    if (!isHome) {
+      await visitEarlier(scope, group)
+      return
+    }
+    await settleRecords(scope, record.groupId, record)
+    group.unrestored = []
+    group.holdReason = null
+    await save(scope, group)
   }
 
   function hasEarlierWork({ record, earlierBlocked }: LiveGroup): boolean {
@@ -661,12 +731,14 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function listLoss(scope: Scope, group: LiveGroup): Promise<string[]> {
     const { record } = group
     const lost: string[] = []
-    if (group.unrestored.length > 0) lost.push(...await listBackups(scope, record.groupId, record, group.unrestored))
+    // 没看清楚的只列了读不了的那几个，删掉会丢的是全部。
+    const isUnseen = ({ pendingAdoption, adoptions }: Pick<StoredPlacement, 'pendingAdoption' | 'adoptions'>) => group.unseen.has((pendingAdoption ?? adoptions.at(-1))?.adoptionId ?? '')
+    if (group.unrestored.length > 0) lost.push(...await listBackups(scope, record.groupId, record, isUnseen(record) ? undefined : group.unrestored))
     else if (record.pendingAdoption !== null && group.writePercent === null && await isDamaged(scope, group)) lost.push(...await listBackups(scope, record.groupId, record))
     for (const earlier of record.earlierFolders ?? []) {
       if (!earlier.owed) continue
       const adoptionId = (earlier.pendingAdoption ?? earlier.adoptions.at(-1))?.adoptionId ?? ''
-      lost.push(...await listBackups(scope, record.groupId, earlier, group.earlierBlocked.get(adoptionId)?.unrestoredFiles))
+      lost.push(...await listBackups(scope, record.groupId, earlier, isUnseen(earlier) ? undefined : group.earlierBlocked.get(adoptionId)?.unrestoredFiles))
     }
     return [...new Set(lost)]
   }
@@ -701,6 +773,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       folderMissing: false,
       unrestored: [],
       holdReason: null,
+      unseen: new Set(),
+      lastUndo: null,
       lossShown: new Set(),
       earlierBlocked: new Map(),
       removing: false,
@@ -744,6 +818,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   function viewGroup(group: LiveGroup): GroupChatView {
     const { record } = group
     const adoption = record.adoptions.at(-1)
+    const notice = findNotice(group, false)
     const working = record.members.some((member) => busyStates.has(member.state))
     const answersOnly = record.members.every((member) => member.versions.length === 0)
       && (record.folderKind === 'none' || (!working && record.members.some((member) => member.state === 'ready')))
@@ -759,7 +834,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       members: record.members.map((member) => viewMember(member, liveOf(group, member))),
       adoption: adoption ? { providerId: adoption.providerId, version: adoption.version } : null,
       unrestoredFiles: group.unrestored,
-      unrestoredReason: group.unrestored.length > 0 ? group.holdReason : null,
+      unrestoredReason: notice?.reason ?? null,
+      unrestoredNoticeId: notice?.noticeId ?? null,
       earlierFolder: [...group.earlierBlocked.values()][0] ?? null,
       writePercent: group.writePercent,
       createdAt: record.createdAt,
@@ -1886,7 +1962,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     locate: (value) => answer('locate', async () => {
-      const { groupId, relativePath, version } = parseShowInFolderInput(value)
+      const { groupId, relativePath, version, kept } = parseShowInFolderInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       if (relativePath !== undefined && version) {
@@ -1895,6 +1971,14 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         const file = files.get(relativePath)
         if (!file) throw new GroupChatError('VERSION_NOT_FOUND', '未找到该文件')
         return { path: resolveSource(file), kind: 'file' }
+      }
+      if (relativePath !== undefined && kept) {
+        const { lastUndo } = group
+        if (!lastUndo?.kept.includes(relativePath)) throw new GroupChatError('FOLDER_UNAVAILABLE', '未找到该文件')
+        const { path: folderPath } = await resolveFolder(lastUndo.folderId, scope.owner)
+        // 原来的位置上换了别的文件夹，里面同名的不是客户要看的那个。
+        if (['gone', 'other'].includes(await inspectTarget(lastUndo.journal))) throw new GroupChatError('FOLDER_UNAVAILABLE')
+        return { path: resolveInside(folderPath, relativePath), kind: 'file' }
       }
       if (group.record.folderId === null) throw new GroupChatError('FOLDER_UNAVAILABLE', '该群聊尚未保存到文件夹')
       const folder = await resolveFolder(group.record.folderId, scope.owner)
@@ -1946,22 +2030,31 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }),
 
     undoAdoption: (value) => answer('undo-adoption', async () => {
-      const { groupId, earlierFolder } = parseUndoInput(value)
+      const { groupId, earlierFolder, keepNoticeId, notice } = parseUndoInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       const { restored, changed, blocked } = await exclusively(group, async () => {
         findGroup(scope, groupId)
         const { record } = group
-        if (earlierFolder) return restoreEarlier(scope, group)
+        // 客户点的是他看到的那一条。连点两下时第二下到这里，情况已经换了，什么都不做，把最新的还给他看。
+        const shown = findNotice(group, earlierFolder === true)
+        if (keepNoticeId === undefined && (shown || notice) && (shown?.noticeId !== notice?.noticeId || shown?.reason !== notice?.reason)) return { restored: 0, changed: [], blocked: [] }
+        const source = await describeUndoSource(scope, group, earlierFolder === true)
+        if (keepNoticeId !== undefined) {
+          await keepAsIs(scope, group, keepNoticeId)
+          return { restored: 0, changed: [], blocked: [] }
+        }
+        if (earlierFolder) return rememberKept(group, source, await restoreEarlier(scope, group))
         // 欠着没退干净的，客户点「重试」就走到这里：这次只退那一笔，不连着撤销更早的。
         const reverted = await settlePending(scope, group, true)
-        if (reverted) return { ...reverted, blocked: [] }
+        if (reverted) return rememberKept(group, source, { ...reverted, blocked: [] })
         const latest = record.adoptions.at(-1)
         if (!latest) throw new GroupChatError('ADOPTION_NOT_FOUND')
         const adoptionRoot = scope.store.adoptionRoot(groupId, latest.adoptionId)
         const journal = await readJournal(adoptionRoot)
         if (!journal) throw new GroupChatError('ADOPTION_NOT_FOUND')
         const result = await folders.withExclusiveWrite(journal.targetRoot, () => undoAdoption(adoptionRoot))
+        rememberKept(group, source, result)
         if (result.blocked.length > 0) return result
         record.adoptions.pop()
         record.ledger = journal.ledgerBefore

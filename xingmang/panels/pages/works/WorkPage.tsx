@@ -9,7 +9,8 @@ import './works.css'
 
 export type WorkViewState =
   | { status: 'opening' }
-  | { status: 'open' }
+  /** wantsInternet：网页里引用了网上的内容，在这里不会显示。 */
+  | { status: 'open'; wantsInternet?: true }
   | { status: 'failed'; message: string }
 
 export interface WorkPageProps {

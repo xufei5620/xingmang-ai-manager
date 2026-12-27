@@ -174,6 +174,19 @@ export function UndoReport({ restored, kept, blocked, busy, onOpenFile, onRetry,
   )
 }
 
+export function KeepDialog({ fileCount, busy, onKeep, onClose }: { fileCount: number; busy?: boolean; onKeep(): void; onClose(): void }) {
+  return (
+    <Dialog label="保留现状" width={480} className="group-chat-dialog" onClose={onClose}>
+      <h2>保留这 {fileCount} 个文件的现状？</h2>
+      <p>现在的文件保持不变。写入前的备份将一并删除，以后不能再改回。</p>
+      <div className="group-chat-dialog-actions">
+        <Button data-autofocus onClick={onClose}>取消</Button>
+        <Button variant="primary" disabled={busy} onClick={onKeep}>保留现状</Button>
+      </div>
+    </Dialog>
+  )
+}
+
 export function DeleteDialog({ title, preview, members, busy, onDelete, onClose }: { title: string; preview: GroupChatDeletionPreview; members: ReadonlyArray<GroupChatMemberOption>; busy?: boolean; onDelete(): void; onClose(): void }) {
   const unused = preview.unusedVersions.map(({ providerId, version }) => `${members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'} 版本 ${version}`)
   return (

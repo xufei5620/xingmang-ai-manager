@@ -3,6 +3,8 @@
 /* 作品的图标底色浅，线条用深色，深色界面里底色不变，线条也不变 */
 .works-page .xm-app-tile { color: #22375a; }
 .works-frame { position: absolute; left: 20px; right: 20px; top: 66px; bottom: 18px; border-radius: 18px; overflow: hidden; background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 10px 30px #12294d14; }
+/* 作品那一层是系统画的，永远在网页上面，左侧栏的名字提示伸过去就被它盖住：开着作品时写在图标上方，不出左侧栏。 */
+.xm-app:has(.works-page) .xm-tooltip { left: 2px !important; box-sizing: border-box; max-width: 84px; height: auto; max-height: 60px; padding: 0 5px; border-block: 4px solid transparent; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; white-space: normal; text-align: center; font-size: 12px; line-height: 17px; transform: translateY(calc(-100% - 9px)); }
 /* 主程序照着它的大小摆作品那一层 */
 .works-slot { position: absolute; inset: 0; }
 .works-message { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; background: var(--card); }

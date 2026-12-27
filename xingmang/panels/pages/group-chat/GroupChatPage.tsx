@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { GroupChatFolderInput, GroupChatMemberView, GroupChatVersionRef, GroupChatView } from '../../../core/group-chat-contract'
 import { AppLayout } from '../../app/AppLayout'
 import { PageHeader } from '../../app/PageHeader'
@@ -20,8 +20,11 @@ import {
   describeAttachments,
   describeOmitted,
   describeUnfinished,
-  describeEarlierFolder,
-  describeUnrestored,
+  canKeepAsIs,
+  isClickTooSoon,
+  listUnrestored,
+  toUndoNotice,
+  type UnrestoredNotice,
   restoreLabel,
   formatCount,
   isBusy,
@@ -30,7 +33,7 @@ import {
   pickPrompt,
 } from './group-chat-state'
 import { GroupChatColumn } from './GroupChatColumn'
-import { AdoptDialog, DeleteDialog, UndoDialog } from './GroupChatDialogs'
+import { AdoptDialog, DeleteDialog, KeepDialog, UndoDialog } from './GroupChatDialogs'
 import { MemberPrompt } from './MemberPrompt'
 import { NewGroupChat } from './NewGroupChat'
 import type { GroupChatDevice, GroupChatPageProps, GroupChatPicture } from './types'
@@ -115,11 +118,26 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
   const [promptId, setPromptId] = useState<string | null>(null)
   const [closedReply, setClosedReply] = useState<string | null>(null)
   const [destination, setDestination] = useState<GroupChatVersionRef | null>(null)
+  const [keepingId, setKeepingId] = useState<string | null>(null)
   const adoptButton = useRef<HTMLButtonElement | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const featured = reselecting ? undefined : group.members.find(({ providerId }) => providerId === group.adoption?.providerId)
   const zoomed = group.members.find(({ providerId, currentVersion }) => providerId === zoomedId && currentVersion !== null)
   const covered = zoomed !== undefined
+  const notices = listUnrestored(group)
+  const noticeKey = notices.map(({ noticeId, reason }) => `${noticeId}/${reason}`).join(' ')
+  const noticeChange = useRef({ key: noticeKey, at: -Infinity })
+  useLayoutEffect(() => {
+    if (noticeChange.current.key !== noticeKey) noticeChange.current = { key: noticeKey, at: performance.now() }
+  }, [noticeKey])
+
+  function restore(notice: UnrestoredNotice, clickedAt: number): void {
+    if (canKeepAsIs(notice.reason) && isClickTooSoon(clickedAt, noticeChange.current.at)) return
+    props.onUndo(groupId, toUndoNotice(notice))
+  }
+
+  // 弹窗开着时情况变了，那一条不在了、不能这样留了，弹窗也收掉。
+  const keeping = notices.find(({ noticeId, reason }) => noticeId === keepingId && canKeepAsIs(reason))
   const prompt = pickPrompt(group, promptId)
   const adoption = group.adoption && `${group.adoption.providerId}/${group.adoption.version}`
 
@@ -203,20 +221,14 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
         : (
           <>
             <div className="group-chat-bar" inert={covered}><RequestChip group={group} /><span className="xm-spacer" /><DeviceSwitch device={device} onChange={setDevice} /></div>
-            {group.unrestoredFiles.length > 0 && (
-              <div className="group-chat-folder-notice group-chat-unrestored" role="alert">
+            {notices.map((notice) => (
+              <div key={notice.earlierFolder ? 'earlier' : 'current'} className="group-chat-folder-notice group-chat-unrestored" role="alert">
                 <Icon name="triangle-alert" size={17} />
-                <span title={group.unrestoredFiles.join('\n')}>{describeUnrestored(group)}</span>
-                <Button disabled={props.busy} onClick={() => props.onUndo(groupId)}>{restoreLabel(group.unrestoredReason)}</Button>
+                <span title={notice.files.join('\n')}>{notice.text}</span>
+                {canKeepAsIs(notice.reason) && notice.noticeId !== null && <Button variant="quiet" disabled={props.busy} onClick={() => setKeepingId(notice.noticeId)}>保留现状</Button>}
+                <Button disabled={props.busy} onClick={(event) => restore(notice, event.timeStamp)}>{restoreLabel(notice.reason)}</Button>
               </div>
-            )}
-            {group.earlierFolder && (
-              <div className="group-chat-folder-notice group-chat-unrestored" role="alert">
-                <Icon name="triangle-alert" size={17} />
-                <span title={group.earlierFolder.unrestoredFiles.join('\n')}>{describeEarlierFolder(group.earlierFolder)}</span>
-                <Button disabled={props.busy} onClick={() => props.onUndo(groupId, true)}>{restoreLabel(group.earlierFolder.reason)}</Button>
-              </div>
-            )}
+            ))}
             {featured
               ? <div className="group-chat-chosen" inert={covered}>{drawCard(featured, 'featured')}{group.members.length > 1 && <div className="group-chat-aside">{group.members.filter((member) => member !== featured).map((member) => drawCard(member, 'aside'))}</div>}</div>
               : <div className="group-chat-cards" inert={covered}>{group.members.map((member) => drawCard(member, 'plain'))}</div>}
@@ -246,6 +258,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
           )}
       </div>
       {zoomed && drawCard(zoomed, 'zoomed')}
+      {keeping && keepingId !== null && <KeepDialog fileCount={keeping.files.length} busy={props.busy} onKeep={() => { setKeepingId(null); props.onKeepAsIs(groupId, keepingId) }} onClose={() => setKeepingId(null)} />}
       {destination && (
         <Popover compact anchor={adoptButton} width={316} label="保存到" onClose={() => setDestination(null)}>
           <PopoverCard><FolderMenu projects={props.projects} onSelect={chooseDestination} onBrowse={() => { props.onBrowseDestination(groupId, destination); setDestination(null) }} /></PopoverCard>
@@ -296,7 +309,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
           : <NewGroupChat openFeatures={props.openFeatures} members={props.members} projects={projects} draft={props.draft} inspection={props.inspection} busy={props.busy} onDraftChange={props.onDraftChange} onBrowseFolder={props.onBrowseFolder} onUpload={props.onUpload} onStart={props.onStart} onVoice={props.onVoice} />}
       </div>
       {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} writePercent={groups.find(({ groupId }) => groupId === dialog.preview.groupId)?.writePercent} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
-      {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.earlierFolder)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
+      {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.notice)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
       {dialog?.kind === 'delete' && <DeleteDialog title={dialog.title} preview={dialog.preview} members={props.members} busy={props.busy} onDelete={() => props.onDelete(dialog.preview.groupId)} onClose={props.onDialogClose} />}
     </AppLayout>
   )
