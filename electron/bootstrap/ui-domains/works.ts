@@ -6,7 +6,7 @@ import { assetThumbnailUrl } from '../../asset-thumbnail'
 import type { ByteRange } from '../../byte-range'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { RecentWork, WorksDomainEvent, WorksDomainService, WorksErrorCode } from '../../ui-bridge/core/works-contract'
-import { cleanWorkTitle, collectWorkFile, collectWorkFolder, readPageTitle, WorkPackageRejected } from '../../work-package'
+import { cleanWorkTitle, collectWorkFile, collectWorkFolder, readPageTitle, usesOnlineContent, WorkPackageRejected } from '../../work-package'
 import { buildWorkStorageKey, clearWorkStorage, deleteWorkStorage } from '../../work-storage'
 import { openWorkView, type WorkContent, type WorkView, type WorkViewOptions } from '../../work-view'
 import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './types'
@@ -81,13 +81,22 @@ function assetIdOf(work: Pick<SavedWork, 'id'>): string {
   return work.id.slice('image-'.length)
 }
 
+interface OpenedWork {
+  readonly workId: string
+  readonly account: UiAccountTicket
+  view: WorkView | null
+  place: WorkViewOptions['place']
+  /** 网页已经打开了，里面可能有客户填了一半的内容。 */
+  mayHoldTyping: boolean
+}
+
 export function createWorksRuntime(
   environment: UiDomainEnvironment,
   dependencies: WorksDependencies = createDependencies(environment),
 ): UiDomainRuntime<WorksDomainService> {
   const { runtimeLog } = environment
   const listeners = new Set<(event: WorksDomainEvent) => void>()
-  let opened: { readonly workId: string; view: WorkView | null; place: WorkViewOptions['place'] } | null = null
+  let opened: OpenedWork | null = null
   let choosing = false
   // 名单改一次写一次，排着队来：同时改两样时后写的不能盖掉先写的。
   let tail: Promise<unknown> = Promise.resolve()
@@ -106,6 +115,7 @@ export function createWorksRuntime(
   function change<T>(
     account: UiAccountTicket,
     run: (works: readonly SavedWork[], save: (works: readonly SavedWork[], removed?: string) => Promise<void>, store: WorksStore) => Promise<UiResult<T, WorksErrorCode>>,
+    failedMessage = '没有保存成功，请稍后再试',
   ): Promise<UiResult<T, WorksErrorCode>> {
     const work = tail.then(async () => {
       const store = dependencies.store(account.lease)
@@ -116,7 +126,7 @@ export function createWorksRuntime(
         return result
       } catch (error) {
         runtimeLog.exception('main', 'works.save-failed', error)
-        return failure('FAILED', '没有保存成功，请稍后再试', true)
+        return failure('FAILED', failedMessage, true)
       }
     })
     tail = work
@@ -154,6 +164,22 @@ export function createWorksRuntime(
     closing?.view?.close()
   }
 
+  /** 换账号的这段时间一直藏着，界面说要显示也不露出来：上一个人的作品不能盖在登录页上。 */
+  function applyPlace(): void {
+    if (!opened) return
+    const { view, place, account } = opened
+    view?.place({ ...place, visible: place.visible && account.isCurrent() })
+  }
+
+  /**
+   * 要换账号了，这时还不知道换不换得成。填了一半的网页先藏着，真换了人再收，没换成接着用。
+   * 图片、视频这段时间读不到，里面也没有会丢的内容；还没打开的也一样。都收掉，没换成时界面会来重新打开。
+   */
+  function hideOrClose(): void {
+    if (opened?.mayHoldTyping) applyPlace()
+    else closeView()
+  }
+
   async function loadContent(account: UiAccountTicket, work: SavedWork): Promise<WorkContent> {
     const { kind } = work
     if (kind === 'web') return { kind, storageKey: buildWorkStorageKey(account.lease, work.id), work: await dependencies.store(account.lease).readPage(work.id) }
@@ -170,13 +196,15 @@ export function createWorksRuntime(
     }
   }
 
-  async function show(account: UiAccountTicket, work: SavedWork, mine: NonNullable<typeof opened>): Promise<void> {
+  async function show(work: SavedWork, mine: OpenedWork): Promise<void> {
+    const { account } = mine
     const isMine = () => opened === mine && account.isCurrent()
     const fail = (reason: unknown, message: string) => {
       runtimeLog.log('warn', 'main', 'works.open-failed', message, { reason: reason instanceof Error ? reason.message : String(reason) })
-      if (!isMine()) return
+      if (opened !== mine) return
       opened = null
-      emit({ type: 'view', workId: work.id, state: 'failed', message, sessionRevision: account.lease.sessionRevision })
+      // 正在换账号时说了界面也收不到，换完它会来问还在不在。
+      if (account.isCurrent()) emit({ type: 'view', workId: work.id, state: 'failed', message, sessionRevision: account.lease.sessionRevision })
     }
     let content: WorkContent
     try {
@@ -186,6 +214,7 @@ export function createWorksRuntime(
       return
     }
     if (!isMine()) return
+    const online = content.kind === 'web' && usesOnlineContent(content.work) ? { wantsInternet: true } as const : {}
     const window = environment.mainWindow()
     if (!window || window.isDestroyed()) return fail('no window', '作品没有打开，请重新打开')
     try {
@@ -193,7 +222,11 @@ export function createWorksRuntime(
         window,
         content,
         place: mine.place,
-        onOpen: () => { if (isMine()) emit({ type: 'view', workId: work.id, state: 'open', sessionRevision: account.lease.sessionRevision }) },
+        onOpen: () => {
+          if (!isMine()) return
+          mine.mayHoldTyping = work.kind === 'web'
+          emit({ type: 'view', workId: work.id, state: 'open', ...online, sessionRevision: account.lease.sessionRevision })
+        },
         onFailed: (reason) => fail(reason, '作品没有打开，请重新打开'),
         onStorageFull: () => fail('storage full', '这个作品存的内容太多，已关闭。填写的内容还在'),
       })
@@ -292,7 +325,7 @@ export function createWorksRuntime(
             }
           }
           return { ok: true, data: { removed: true } }
-        })
+        }, '没能移除，请重试')
       },
       setInSidebar({ workId, inSidebar }) {
         return change<{ readonly inSidebar: boolean }>(requireAccount(), async (works, save) => {
@@ -304,7 +337,7 @@ export function createWorksRuntime(
       async openWork({ workId, bounds, visible }) {
         const account = requireAccount()
         closeView()
-        const mine = { workId, view: null, place: { bounds, visible } }
+        const mine: OpenedWork = { workId, account, view: null, place: { bounds, visible }, mayHoldTyping: false }
         opened = mine
         let work: SavedWork | undefined
         try {
@@ -316,13 +349,13 @@ export function createWorksRuntime(
           if (opened === mine) opened = null
           return failure('NOT_FOUND', '这个作品已经不在了')
         }
-        void show(account, work, mine)
+        void show(work, mine)
         return { ok: true, data: { opening: true } }
       },
       async placeWork(place) {
         if (!opened) return { ok: true, data: { placed: false } }
         opened.place = place
-        opened.view?.place(place)
+        applyPlace()
         return { ok: true, data: { placed: true } }
       },
       async closeWork() {
@@ -334,8 +367,11 @@ export function createWorksRuntime(
         return () => listeners.delete(listener)
       },
     },
-    // 一开始换账号就收掉：上一个人的作品不能盖在登录页上。
-    quiesce: closeView,
+    quiesce: hideOrClose,
+    accountChanged({ userChanged }) {
+      if (userChanged) closeView()
+    },
+    transitionSettled: applyPlace,
     rendererReleased: closeView,
     dispose() {
       closeView()

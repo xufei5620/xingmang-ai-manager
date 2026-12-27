@@ -36,6 +36,15 @@ describe('work responder', () => {
     expect((await respond(get('/js/%E5%BA%94%E7%94%A8.js', { 'service-worker': 'script' }))).status).toBe(404)
   })
 
+  it('leaves the encoding of an old page to the page, byte for byte as it was picked', async () => {
+    const old = Buffer.from([0x3c, 0x70, 0x3e, 0xbc, 0xc7, 0xd5, 0xcb])
+    const respond = createWorkResponder(host, { ...page, work: { entry: 'index.html', files: new Map([['index.html', old]]) } } as WorkContent)
+    const index = await respond(get('/'))
+    expect(index.headers.get('content-type')).toBe('text/html')
+    expect(index.headers.get('content-security-policy')).toContain("connect-src 'self' data: blob:")
+    expect(Buffer.from(await index.arrayBuffer())).toEqual(old)
+  })
+
   it('plays a video piece by piece and hides why a file is gone', async () => {
     const bytes = Buffer.from('0123456789')
     const read = vi.fn<MediaWorkContent['read']>(async (select) => {

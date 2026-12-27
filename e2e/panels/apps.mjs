@@ -66,7 +66,8 @@ export default function register({ check, open }) {
     await pinned.click()
     await page.locator('.works-slot').waitFor()
     await page.waitForFunction(() => !document.querySelector('.works-message'))
-    assert.deepEqual((await calls(page)).at(-1), ['open', { workId: 'page-1', visible: true }])
+    // 左侧栏还在收起来，打开以后可能又挪过位置，所以只看打开的那一次。
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'open'), [['open', { workId: 'page-1', visible: true }]])
     // 作品那一层永远在网页上面：账号菜单打开时让开，关上再回来。
     await page.locator('.xm-sidebar').getByRole('button', { name: /客户甲/ }).click()
     await page.waitForFunction(() => window.appsHost.calls.at(-1)[1] === false)
@@ -83,6 +84,64 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '从应用中心移除 记账小工具' }).click()
     await page.getByRole('dialog', { name: '从应用中心移除' }).getByRole('button', { name: '移除', exact: true }).click()
     await pinned.waitFor({ state: 'detached' })
+  })
+
+  check('works: an open one comes back when switching to another account did not work', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    await page.locator('.xm-sidebar').getByRole('button', { name: /客户甲/ }).click()
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /客户乙/ }).click()
+    await page.getByRole('alert').getByText('网络连接失败，请检查网络').waitFor()
+    await page.keyboard.press('Escape')
+    // 收掉的那一个重新打开了，菜单关上以后露出来，中间不留一整块白。
+    await page.waitForFunction(() => window.appsHost.calls.filter(([name]) => name === 'open').length === 2, undefined, { timeout: 5_000 })
+    await page.waitForFunction(() => window.appsHost.calls.at(-1)[1] === true || window.appsHost.calls.at(-1)[1]?.visible === true)
+    await page.waitForFunction(() => !document.querySelector('.works-message'))
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'open').map(([, { workId }]) => workId), ['image-1', 'image-1'])
+  })
+
+  check('works: names of the sidebar icons stay out from under an open one', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    const tip = page.locator('.xm-tooltip')
+    const tipPlace = () => tip.evaluate((element) => { const { left, right, top, bottom } = element.getBoundingClientRect(); return { left, right, top, bottom, cut: element.scrollHeight > element.clientHeight + 1 } })
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    for (const size of [{ width: 1440, height: 900 }, { width: 1000, height: 640 }]) {
+      await page.setViewportSize(size)
+      const icons = page.locator('.xm-sidebar [data-tip]')
+      assert.ok(await icons.count() >= 4)
+      for (const icon of await icons.all()) {
+        await icon.hover()
+        await tip.waitFor()
+        const { left, right, top, bottom, cut } = await tipPlace()
+        const slotLeft = await page.locator('.works-slot').evaluate((element) => element.getBoundingClientRect().left)
+        const name = `${await icon.getAttribute('data-tip')} at ${size.width}`
+        assert.ok(left >= 0 && top >= 0 && bottom <= size.height, `${name} is inside the window`)
+        assert.ok(right <= slotLeft, `${name} ends at ${right}, the work starts at ${slotLeft}`)
+        assert.equal(cut, false, `${name} is shown whole`)
+      }
+    }
+    // 别的页面照旧写在图标右边。
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.getByRole('button', { name: /^返回/ }).click()
+    await page.getByRole('button', { name: '打开新品海报' }).waitFor()
+  })
+
+  check('works: a page that wants the internet says why part of it is missing', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.evaluate(() => { window.appsHost.wantsInternet = true })
+    await page.getByRole('button', { name: '添加作品' }).click()
+    await page.getByRole('menuitem', { name: '导入网页文件', exact: true }).click()
+    await page.getByRole('button', { name: '打开记账小工具' }).click()
+    await page.locator('.xm-toast').getByText('作品不能联网，网页里引用的网上内容不会显示').waitFor()
+    await page.getByRole('button', { name: /^返回/ }).click()
+    await page.getByRole('button', { name: '打开记账小工具' }).click()
+    await page.locator('.xm-toast').getByText('填写的内容只保存在这台电脑上，移除作品时一起删除').waitFor()
   })
 
   check('works: another account sees none of them, even with one still open', async (page) => {

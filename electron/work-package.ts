@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
 import { readBoundedFile } from './bounded-file'
@@ -19,6 +20,7 @@ const maximumFiles = 300
 const maximumListedEntries = 3_000
 const maximumDepth = 8
 const maximumPackageBytes = 20 * 1024 * 1024
+const tooLargeMessage = '内容太大，最多 20 MB'
 /** 存成文本以后大约多三分之一，再留一点给文件名。 */
 export const maximumStoredPackageBytes = 30 * 1024 * 1024
 
@@ -56,6 +58,15 @@ export function workContentType(name: string): string | null {
   return contentTypes[extensionOf(name)] ?? null
 }
 
+/**
+ * 打开时回给网页的类型。老的中文网页是 GBK 的，硬说成 UTF-8 整页都是乱码：不是 UTF-8 的就不说编码，
+ * 浏览器照网页自己写的 charset 读，没写就自己认；样式和脚本跟着网页走。客户的文件一个字节都不改。
+ */
+export function describeWorkFile(name: string, bytes: Buffer): string | null {
+  const type = workContentType(name)
+  return type?.startsWith('text/') && !isUtf8(bytes) ? type.replace('; charset=utf-8', '') : type
+}
+
 function isPage(name: string): boolean {
   return extensionOf(name) === '.html' || extensionOf(name) === '.htm'
 }
@@ -72,9 +83,16 @@ export function chooseEntryPage(names: readonly string[]): string | null {
   return top.find((name) => /^index\.html?$/i.test(name)) ?? (top.length === 1 ? top[0] : null)
 }
 
+async function readPageFile(filePath: string): Promise<Buffer> {
+  // 先看大小，好告诉客户是太大；真读的时候还会再核对一次。
+  const { size } = await fs.promises.lstat(filePath)
+  if (size > maximumPackageBytes) throw new WorkPackageRejected(tooLargeMessage)
+  return readBoundedFile(filePath, maximumPackageBytes, '网页文件')
+}
+
 export async function collectWorkFile(filePath: string): Promise<WorkPackage> {
   if (!isPage(filePath)) throw new WorkPackageRejected('请选择网页文件（.html）')
-  const bytes = await readBoundedFile(filePath, maximumPackageBytes, '网页文件')
+  const bytes = await readPageFile(filePath)
   return { entry: 'index.html', files: new Map([['index.html', bytes]]) }
 }
 
@@ -101,9 +119,9 @@ export async function collectWorkFolder(directory: string): Promise<WorkPackage>
   const files = new Map<string, Buffer>()
   let total = 0
   for (const name of names) {
-    const bytes = await readBoundedFile(path.join(directory, name), maximumPackageBytes, '网页文件')
+    const bytes = await readPageFile(path.join(directory, name))
     total += bytes.byteLength
-    if (total > maximumPackageBytes) throw new WorkPackageRejected('内容太大，最多 20 MB')
+    if (total > maximumPackageBytes) throw new WorkPackageRejected(tooLargeMessage)
     files.set(name, bytes)
   }
   return { entry, files }
@@ -132,9 +150,74 @@ export function cleanWorkTitle(value: string, fallback: string): string {
 
 const entities: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ' }
 
+/** 只为认出名字。跟打开时一样先看是不是 UTF-8，再看网页自己写的编码；没写的多半是 GBK。 */
+function decodePageHead(page: Buffer): string {
+  const head = page.subarray(0, 64 * 1024)
+  if (isUtf8(page)) return head.toString('utf8')
+  const named = /<meta[^>]{0,400}?charset\s*=\s*["']?\s*([\w-]{1,40})/i.exec(head.toString('latin1', 0, 4_096))?.[1]
+  for (const encoding of [head[0] === 0xff && head[1] === 0xfe ? 'utf-16le' : named, 'gb18030']) {
+    try {
+      if (encoding) return new TextDecoder(encoding).decode(head)
+    } catch {
+      // 网页写了个不存在的编码，换下一个。
+    }
+  }
+  return ''
+}
+
 /** 网页自己写的名字。没写就用文件名。 */
 export function readPageTitle(work: WorkPackage, fallback: string): string {
-  const html = work.files.get(work.entry)?.subarray(0, 64 * 1024).toString('utf8') ?? ''
+  const html = decodePageHead(work.files.get(work.entry) ?? Buffer.alloc(0))
   const title = /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1] ?? ''
   return cleanWorkTitle(title.replace(/&(amp|lt|gt|quot|nbsp);/g, (_match, name: string) => entities[name]), cleanWorkTitle(fallback, '网页作品'))
+}
+
+function withoutComments(html: string): string {
+  const kept: string[] = []
+  for (let from = 0; ;) {
+    const start = html.indexOf('<!--', from)
+    if (start < 0) return kept.join('') + html.slice(from)
+    kept.push(html.slice(from, start))
+    const end = html.indexOf('-->', start + 4)
+    if (end < 0) return kept.join('')
+    from = end + 3
+  }
+}
+
+/** 打开就要去网上拿东西的那几种标签。只是指过去的链接（a、rel=canonical）不算，点了才去。 */
+function tagWantsInternet(name: string, attributes: string): boolean {
+  if (name.toLowerCase() === 'link') {
+    return /\srel\s*=\s*["']?[\w\s-]{0,60}\b(?:stylesheet|icon|preload|modulepreload)\b/i.test(attributes) && /\shref\s*=\s*(?:["']\s*)?(?:https?:)?\/\//i.test(attributes)
+  }
+  return /\s(?:src|srcset|poster|data|(?:xlink:)?href)\s*=\s*(?:["']\s*)?(?:https?:)?\/\//i.test(attributes)
+}
+
+const onlineStyle = /(?:@import|\burl\()\s*(?:["']\s*)?(?:https?:)?\/\//i
+const onlineScript = new RegExp([
+  String.raw`\b(?:from|import)\s*(?:\(\s*)?["'\x60]https?:\/\/`,
+  String.raw`\b(?:fetch|WebSocket|EventSource|Worker)\s*\(\s*["'\x60](?:http|ws)s?:\/\/`,
+  String.raw`\.open\s*\(\s*["'\x60][a-z]{1,10}["'\x60]\s*,\s*["'\x60]https?:\/\/`,
+  String.raw`\.src\s*=\s*["'\x60]https?:\/\/`,
+].join('|'), 'i')
+
+/**
+ * 网页里有没有要从网上拿的东西。作品不能联网，这种打开以后会缺东西，得告诉客户为什么。只为说这一句，
+ * 认不全没关系，不能把离线的说成要联网。内容是不可信的，所以每条都只往前走一遍（两段可有可无的空白
+ * 不能挨着写），专门写来拖慢的也卡不住。
+ */
+export function usesOnlineContent(work: WorkPackage): boolean {
+  for (const [name, bytes] of work.files) {
+    const text = bytes.toString('latin1')
+    if (isPage(name)) {
+      const html = withoutComments(text)
+      if (onlineStyle.test(html) || onlineScript.test(html)) return true
+      for (const [, tag, attributes] of html.matchAll(/<(script|link|img|iframe|video|audio|source|track|embed|object|input|image|use)(\s(?:"[^"<]*"|'[^'<]*'|[^<>"'])*)>/gi)) {
+        if (tagWantsInternet(tag, attributes)) return true
+      }
+      for (const [, imports] of html.matchAll(/<script[^<>]*\btype\s*=\s*["']?importmap\b[^<>]*>([^<]*)/gi)) {
+        if (/https?:\/\//i.test(imports)) return true
+      }
+    } else if (/\.css$/i.test(name) ? onlineStyle.test(text) : /\.m?js$/i.test(name) && onlineScript.test(text)) return true
+  }
+  return false
 }
