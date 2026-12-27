@@ -8,7 +8,7 @@ function createHarness() {
   let queue: ((snapshot: InstallationQueueSnapshot) => void) | undefined
   let route: (() => void) | undefined
   const service = {
-    toolsChanged: vi.fn(async () => undefined), refreshProviders: vi.fn(async () => undefined), getActiveTurns: () => ['home', 'automation', 'home', 'remote'].map((origin) => ({ conversationId: 'c', origin })),
+    toolsChanged: vi.fn(async () => undefined), refreshProviders: vi.fn(async () => undefined), fillProviders: vi.fn(async () => undefined), getActiveTurns: () => ['home', 'automation', 'home', 'remote'].map((origin) => ({ conversationId: 'c', origin })),
     quiesce: vi.fn(async () => undefined), accountSwitched: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined),
   }
   const hosted = {
@@ -82,9 +82,13 @@ describe('ui chat host', () => {
     service.refreshProviders.mockRejectedValueOnce(new Error('gone'))
     host.onOnline()
     await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce())
+    host.onSiteAnswered()
+    expect(service.fillProviders).toHaveBeenCalledTimes(1)
     await host.dispose()
     host.onOnline()
+    host.onSiteAnswered()
     expect(service.refreshProviders).toHaveBeenCalledTimes(2)
+    expect(service.fillProviders).toHaveBeenCalledTimes(1)
   })
 
   it('reads the tools again after the line changes and reports a failure', async () => {

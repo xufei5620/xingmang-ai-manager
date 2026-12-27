@@ -18,6 +18,7 @@ const base: AgentsPageProps = {
   onReinstall: doNothing,
   onUninstall: doNothing,
   onLaunch: doNothing,
+  onOpenInTerminal: doNothing,
   onRestart: doNothing,
   onRecheck: doNothing,
   onSourceChange: doNothing,
@@ -54,6 +55,20 @@ describe('AgentsPage', () => {
     expect(card(cancellable, 'Grok')).toContain('取消安装 Grok')
     expect(card(committed, 'Grok')).not.toContain('取消安装')
     expect(card(committed, 'Grok')).not.toContain('aria-valuenow')
+  })
+
+  it('says what a desktop app is doing even when there is no number for it', () => {
+    const running = { kind: 'running', percent: null, step: 'install' } as const
+    expect(card(renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, 'codex-desktop', { status: running })} />), 'Codex 桌面端')).toContain('正在安装</span>')
+    expect(card(renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, 'codex-desktop', { status: { ...running, step: 'download', percent: 37 } })} />), 'Codex 桌面端')).toContain('正在下载 37%')
+  })
+
+  it('names an install that was cut off by quitting, on both kinds of cards', () => {
+    for (const [id, name] of [['grok', 'Grok'], ['codex-desktop', 'Codex 桌面端']] as const) {
+      const html = card(renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, id, { status: { kind: 'not-installed', interrupted: true } })} />), name)
+      expect(html).toContain('上次没装完')
+      expect(html).toContain('继续安装</button>')
+    }
   })
 
   it('still opens a tool whose update failed, and installs nothing when nothing is missing', () => {

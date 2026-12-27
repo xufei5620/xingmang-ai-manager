@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAgentsRuntime } from './agents'
 import type { UiDomainEnvironment } from './types'
@@ -33,6 +34,7 @@ function createFixture() {
   const billing = new Set<(event: unknown) => void>()
   const runtime = createAgentsRuntime({
     platform: 'win32',
+    userDataDirectory: path.resolve('fixture-user-data'),
     accountSessionReady: new Promise<void>((resolve) => { restored = resolve }),
     systemService: { accountToolSetup: setup, scanSystem: vi.fn(), readStoredConfig: () => ({}), harnessRuntime: {} },
     hostOptions: { externalShell: { openPath: vi.fn() } },

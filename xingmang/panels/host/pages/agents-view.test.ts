@@ -30,6 +30,16 @@ describe('agents page view', () => {
     expect(toAgentStatus({ ...running, task: 'update' })).toMatchObject({ uninstalling: false, updating: true })
   })
 
+  it('hands on that an install was cut off by quitting', () => {
+    expect(toAgentStatus({ kind: 'not-installed', interrupted: true })).toEqual({ kind: 'not-installed', interrupted: true })
+    expect(toAgentStatus({ kind: 'not-installed' })).toEqual({ kind: 'not-installed' })
+  })
+
+  it('offers the terminal only for tools that start on the home page and have one', () => {
+    const tools = toAgentTools(blankSnapshot('unknown'), {})
+    expect(tools.filter(({ canOpenInTerminal }) => canOpenInTerminal).map(({ id }) => id)).toEqual(['codex', 'claude'])
+  })
+
   it('only accepts tools it knows', () => {
     expect(isAgentToolId('codex')).toBe(true)
     expect(isAgentToolId('toString')).toBe(false)

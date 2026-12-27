@@ -1,6 +1,7 @@
 import type { FirstRunInstallState } from '../../../core/first-run-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
+import { describeProgress } from '../agents/agents-state'
 import type { InstallDiskSpace, InstallFailure, InstallStage, InstallView, SendFailure } from './types'
 
 export type InstallAction = 'install' | 'restart' | 'check-network' | 'show-steps'
@@ -13,10 +14,9 @@ export interface InstallCopy {
   actions: ReadonlyArray<{ id: InstallAction; label: string }>
 }
 
-const stageNames: Readonly<Record<InstallStage, string>> = { runtime: '准备运行环境', download: '下载', install: '安装', configure: '配置 API Key' }
-
+/** 字跟“AI 智能体”那一页是同一份，同一次安装两边说法一样。 */
 export function describeStage(stage: InstallStage): string {
-  return stageNames[stage]
+  return describeProgress({ kind: 'running', step: stage, percent: null })
 }
 
 /** 拉丁字母开头的名字前面空一格，中文名字不空。 */
@@ -69,9 +69,13 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
   const authorization = authorizationName(platform)
   switch (view.status) {
     case 'missing':
-      return { tone: 'plain', icon: 'provider', title: joinName('本机尚未安装', name), actions: [{ id: 'install', label: '安装' }] }
+      return view.interrupted
+        ? { tone: 'plain', icon: 'provider', title: appendToName(name, '上次没装完'), actions: [{ id: 'install', label: '继续安装' }] }
+        : { tone: 'plain', icon: 'provider', title: joinName('本机尚未安装', name), actions: [{ id: 'install', label: '安装' }] }
     case 'queued':
       return { tone: 'plain', icon: 'provider', title: joinName('等待安装', name), detail: '前一项安装完成后自动开始。', actions: [] }
+    case 'checking':
+      return { tone: 'plain', icon: 'provider', title: joinName('正在检测', name), actions: [] }
     case 'installing':
       return { tone: 'plain', icon: 'provider', title: joinName('正在安装', name), actions: [] }
     case 'needs-authorization':
@@ -104,10 +108,10 @@ export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): {
   }
 }
 
-/** 装得越多，出来的小鸟越多。报不出百分比时按走到哪一步算。 */
+/** 装得越多，出来的小鸟越多。百分比每一步都从头算，所以按走到哪一步出，不然会越装越少。 */
 export function countBirds(view: InstallView): number {
   if (view.status === 'ready') return 4
-  if (view.status === 'installing') return view.percent === null ? { runtime: 1, download: 2, install: 3, configure: 4 }[view.stage] : countByPercent(view.percent)
+  if (view.status === 'installing') return { runtime: 1, download: 2, install: 3, configure: 4 }[view.stage]
   if (view.status === 'failed') return countByPercent(view.percent ?? 0)
   if (view.status === 'missing' || view.status === 'restart' || view.status === 'unreachable') return 0
   return view.status === 'authorizing' ? 3 : 1
@@ -145,10 +149,10 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
   const percent = readPercent(state)
   switch (state.phase) {
     case 'idle':
-      if (showInstallAction) return { status: 'missing' }
+      if (showInstallAction) return { status: 'missing', ...(state.interrupted ? { interrupted: true } : {}) }
       return state.retryable ? { status: 'unreachable' } : undefined
     case 'checking':
-      return { status: 'installing', stage: 'runtime', percent }
+      return state.step ? { status: 'installing', stage: state.step, percent } : { status: 'checking' }
     case 'queued':
       return { status: 'queued' }
     case 'waiting-elevation':
@@ -156,10 +160,9 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
     case 'installing-runtime':
       return { status: 'installing', stage: 'runtime', percent }
     case 'installing-tool':
-      // 工具自己的包先下载再安装，主程序不分这两步；有百分比时照界面稿在 70 分开。
-      return { status: 'installing', stage: percent !== null && percent >= 70 ? 'install' : 'download', percent }
+      return { status: 'installing', stage: state.step ?? 'download', percent }
     case 'verifying':
-      return { status: 'installing', stage: 'configure', percent }
+      return { status: 'installing', stage: state.step ?? 'configure', percent }
     case 'needs-restart':
       return { status: 'restart' }
     case 'failed':

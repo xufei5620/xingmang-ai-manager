@@ -190,6 +190,16 @@ describe('installing from the home page', () => {
     expect(pickHomeInstall(home, toComposerProvider({ ...claude, availability: 'not-installed' }))).toMatchObject({ view: { status: 'missing' }, providerId: 'claude' })
   })
 
+  it('says how far another tool has got instead of offering to install it again', () => {
+    const { installState } = snapshotOf('installing-tool')
+    const claude = toComposerProvider({ ...createFakeProvider('claude'), availability: 'not-installed' })
+    const other = { ...installState, providerId: 'claude', step: 'download', progressPercent: 40 } as const
+    const home = { snapshot: { ...snapshotOf('ready'), otherInstalls: [other] }, target: { id: 'codex', name: 'Codex', logo: 'openai' }, notice: undefined } as const
+    expect(pickHomeInstall(home, claude)).toMatchObject({ view: { status: 'installing', stage: 'download', percent: 40 }, providerId: 'claude' })
+    const cutOff = { ...other, phase: 'idle', interrupted: true } as const
+    expect(pickHomeInstall({ ...home, snapshot: { ...home.snapshot, otherInstalls: [cutOff] } }, claude)?.view).toEqual({ status: 'missing', interrupted: true })
+  })
+
   it('stops showing a message that was sent or taken back', () => {
     expect(hasWaitingMessage(pendingOf())).toBe(true)
     expect(hasWaitingMessage(pendingOf({ phase: 'dispatched' }))).toBe(false)

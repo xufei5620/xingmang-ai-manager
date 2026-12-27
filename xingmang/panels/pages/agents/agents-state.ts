@@ -26,12 +26,12 @@ function withPercent(text: string, percent: number | null): string {
   return percent === null ? text : `${text} ${percent}%`
 }
 
-/** 卡片上进度条上面那一行。 */
+/** 进度条旁边那几个字。报不出百分比的那几步只写正在做什么。 */
 export function describeProgress(status: Extract<AgentStatus, { kind: 'waiting' | 'running' }>): string {
   if (status.uninstalling) return '正在卸载'
   if (status.kind === 'waiting') return status.updating ? '等待更新' : '等待安装'
   if (status.updating) return withPercent('正在更新', status.percent)
-  return withPercent(installSteps.find(({ id }) => id === status.step)?.label ?? '正在安装', status.percent)
+  return withPercent(`正在${installSteps.find(({ id }) => id === status.step)?.label ?? '安装'}`, status.percent)
 }
 
 /** 详情标题下面那一行。 */
@@ -39,7 +39,7 @@ export function describeStatus(status: AgentStatus): string {
   switch (status.kind) {
     case 'checking': return '正在检测'
     case 'unknown': return '未能检测安装状态'
-    case 'not-installed': return '未安装'
+    case 'not-installed': return status.interrupted ? '上次没装完' : '未安装'
     case 'failed': return status.installed ? '已安装' : '未安装'
     case 'waiting':
     case 'running': return status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
@@ -60,6 +60,10 @@ export function filterTools(tools: ReadonlyArray<AgentTool>, query: string): Rea
 
 export function filterMoreTools(tools: ReadonlyArray<MoreTool>, query: string): ReadonlyArray<MoreTool> {
   return tools.filter(({ id }) => matches(moreToolCatalog[id].name, query))
+}
+
+export function installLabel(status: AgentStatus): string {
+  return status.kind === 'not-installed' && status.interrupted ? '继续安装' : '安装'
 }
 
 /** “全部安装”只装上面两排里还没装的。没检测出来的、更新没成但原来那份还在的都不算，免得把装好的又装一遍。 */

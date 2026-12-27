@@ -1,0 +1,161 @@
+/**
+ * 首页和「AI 智能体」各装各的工具，这里是两边都看的一份：谁在装、装到哪了、上次有哪几个没装完。
+ *
+ * 只记「安装」。装完、没装成、客户取消了都算有结果，当场就告诉他了；退出软件时还没有结果的，下次打开写明
+ * 「上次没装完」，等客户点「继续安装」，不自己接着装。星芒自己给新客户装的 DeepSeek 例外：首页照旧接着装，
+ * 一开始装就不再提上次（first-run-service.ts 的 resolveTool）。
+ */
+import path from 'node:path'
+import { isRecord } from './input-guards'
+import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
+import { AGENT_TOOL_IDS, type AgentInstallStep, type AgentToolId } from './ui-bridge/core/agents-contract'
+
+const label = '工具安装记录'
+const maxBytes = 4 * 1024
+
+export type ToolInstallPage = 'home' | 'agents'
+
+export interface ToolInstallProgress {
+  /** 排着队，前面还有别的在装。 */
+  readonly kind: 'waiting' | 'running'
+  readonly step: AgentInstallStep
+  /** 报不出百分比时是 null，不编数字。 */
+  readonly percent: number | null
+  readonly cancellable: boolean
+}
+
+export interface ToolInstallEntry extends ToolInstallProgress {
+  /** 在哪一页点的。 */
+  readonly page: ToolInstallPage
+}
+
+export interface ToolInstallRun {
+  report(change: Partial<ToolInstallProgress>): void
+  /** 有结果了：装好、没装成、取消都算。叫几次都行。 */
+  finish(): void
+}
+
+export interface ToolInstallBoard {
+  current(id: AgentToolId): ToolInstallEntry | null
+  /** `cancel` 给另一页用：客户在那边点了取消。 */
+  start(id: AgentToolId, page: ToolInstallPage, cancel: () => void): ToolInstallRun
+  /** 没在装、或者停不下来时回 false。 */
+  cancel(id: AgentToolId): boolean
+  /** 上次退出软件时还没装完，这次也还没再装过。 */
+  interrupted(id: AgentToolId): boolean
+  /** 已经装着了，或者又开始装了：不用再提上次。 */
+  forget(id: AgentToolId): void
+  subscribe(listener: (id: AgentToolId) => void): () => void
+  /** 软件要退出了：之后停下来的都算没装完，记录不再改。 */
+  close(): void
+  whenSaved(): Promise<void>
+}
+
+export interface ToolInstallBoardOptions {
+  readonly filePath: string
+  readonly onWriteFailure?: (error: unknown) => void
+}
+
+function readUnfinished(filePath: string): AgentToolId[] {
+  try {
+    const content = readSafeUtf8FileSync(filePath, label, maxBytes)
+    if (content === null) return []
+    const value: unknown = JSON.parse(content)
+    if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.tools)) return []
+    const listed = value.tools
+    return AGENT_TOOL_IDS.filter((id) => listed.includes(id))
+  } catch {
+    // 读不出来就当没有这回事，客户照样能点「安装」。
+    return []
+  }
+}
+
+export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolInstallBoard {
+  if (!path.isAbsolute(options.filePath)) throw new Error('工具安装记录必须使用绝对路径。')
+  const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: () => void }>()
+  const leftovers = new Set(readUnfinished(options.filePath))
+  const listeners = new Set<(id: AgentToolId) => void>()
+  let saved = JSON.stringify([...leftovers])
+  let writing: Promise<void> = Promise.resolve()
+  let closed = false
+
+  function save(): void {
+    if (closed) return
+    const tools = AGENT_TOOL_IDS.filter((id) => running.has(id) || leftovers.has(id))
+    const next = JSON.stringify(tools)
+    if (next === saved) return
+    saved = next
+    writing = writing.then(async () => {
+      try {
+        ensureSafeDataDirectory(path.dirname(options.filePath), label)
+        await writeAtomicSafeUtf8File(options.filePath, `${JSON.stringify({ version: 1, tools })}\n`, label)
+      } catch (error) {
+        // 记不下来只是下次不提「上次没装完」，不能挡着安装。
+        options.onWriteFailure?.(error)
+      }
+    })
+  }
+
+  function announce(id: AgentToolId): void {
+    if (closed) return
+    for (const listener of [...listeners]) listener(id)
+  }
+
+  return {
+    current: (id) => running.get(id)?.entry ?? null,
+    start(id, page, cancel) {
+      const held = { entry: { page, kind: 'waiting', step: 'runtime', percent: null, cancellable: true } as ToolInstallEntry, cancel }
+      running.set(id, held)
+      leftovers.delete(id)
+      save()
+      announce(id)
+      return {
+        report(change) {
+          // 换过一次的，前一次晚到的进度不认。
+          if (running.get(id) !== held) return
+          const next = { ...held.entry, ...change }
+          if (JSON.stringify(next) === JSON.stringify(held.entry)) return
+          held.entry = next
+          announce(id)
+        },
+        finish() {
+          if (running.get(id) !== held) return
+          running.delete(id)
+          save()
+          announce(id)
+        },
+      }
+    },
+    cancel(id) {
+      const held = running.get(id)
+      if (!held?.entry.cancellable) return false
+      held.cancel()
+      return true
+    },
+    interrupted: (id) => leftovers.has(id) && !running.has(id),
+    forget(id) {
+      if (!leftovers.delete(id)) return
+      save()
+      announce(id)
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    close() {
+      closed = true
+    },
+    whenSaved: () => writing,
+  }
+}
+
+// 首页和「AI 智能体」各建各的领域，跟着系统服务共用一份。
+const sharedBoards = new WeakMap<object, ToolInstallBoard>()
+
+export function resolveSharedToolInstallBoard(owner: object, options: ToolInstallBoardOptions): ToolInstallBoard {
+  const known = sharedBoards.get(owner)
+  if (known) return known
+  const board = createToolInstallBoard(options)
+  sharedBoards.set(owner, board)
+  return board
+}

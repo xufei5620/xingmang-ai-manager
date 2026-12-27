@@ -65,6 +65,8 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
   const defaultTool = firstRun?.snapshot.defaultTool
   const defaultNotice = defaultTool?.effectiveProviderId === providerId ? defaultTool.notice ?? undefined : undefined
   const install = firstRun ? pickHomeInstall(firstRun, provider) : undefined
+  // 选着的这一家正在「AI 智能体」那边装：底边那一条说着进度，这里就不能再说它没安装。
+  const installingElsewhere = install?.providerId !== undefined && (install.view.status === 'installing' || install.view.status === 'queued')
   const pending = firstRun?.snapshot.pendingSend
   const [queueing, setQueueing] = useState(false)
 
@@ -118,7 +120,8 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId] ?? defaultNotice),
         folders,
         folderId,
-        sendBlockedBy: blockedBy,
+        // 正在「AI 智能体」那边装：底边写着装到哪了，这一句留给发送按钮的提示。
+        sendBlockedBy: blockedBy ?? (installingElsewhere ? `${provider.name} 装好后可以发送` : undefined),
         installShownBelow: blockedBy === undefined && install !== undefined && provider.installable === true,
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,

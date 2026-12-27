@@ -8,14 +8,16 @@ interface AgentLook {
   readonly group: AgentTool['group']
   readonly logo: ProviderLogoName
   readonly cover?: AgentCover
+  /** 首页对话里是哪一家。没有的，「开始使用」打开它自己的窗口或终端。 */
+  readonly chatProviderId?: string
   /** 这家自己的账号叫什么。 */
   readonly official?: string
 }
 
 export const agentLooks: Readonly<Record<AgentToolId, AgentLook>> = {
-  deepseek: { name: 'DeepSeek Harness', group: 'command-line', logo: 'deepseek', cover: 'deepseek' },
-  codex: { name: 'Codex', group: 'command-line', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
-  claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', official: 'Claude 账号' },
+  deepseek: { name: 'DeepSeek Harness', group: 'command-line', logo: 'deepseek', cover: 'deepseek', chatProviderId: 'dsh' },
+  codex: { name: 'Codex', group: 'command-line', logo: 'openai', cover: 'codex', chatProviderId: 'codex', official: 'ChatGPT 账号' },
+  claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', chatProviderId: 'claude', official: 'Claude 账号' },
   grok: { name: 'Grok', group: 'command-line', logo: 'grok', cover: 'grok', official: 'xAI 账号' },
   antigravity: { name: 'Antigravity', group: 'command-line', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
   'codex-desktop': { name: 'Codex 桌面端', shortName: 'Codex', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
@@ -31,8 +33,8 @@ export function isAgentToolId(id: string): id is AgentToolId {
 export function toAgentStatus(status: AgentToolStatus): AgentStatus {
   switch (status.kind) {
     case 'checking':
-    case 'unknown':
-    case 'not-installed': return { kind: status.kind }
+    case 'unknown': return { kind: status.kind }
+    case 'not-installed': return { kind: 'not-installed', ...(status.interrupted ? { interrupted: true } : {}) }
     case 'waiting':
     case 'running': return {
       kind: status.kind,
@@ -59,7 +61,7 @@ function toSources(tool: AgentToolSnapshot, accountLabel: string): AgentSource[]
 
 export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>): AgentTool[] {
   return snapshot.tools.map((tool) => {
-    const { official: _official, ...look } = agentLooks[tool.id]
+    const { official: _official, chatProviderId, ...look } = agentLooks[tool.id]
     // 型号还没读到时先只列现在用的这个；现在用的不在名单里也照样列出来。
     const listed = tool.modelId === null ? [] : [...new Set([tool.modelId, ...models[tool.id] ?? []])]
     return {
@@ -73,6 +75,8 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       modelId: tool.modelId ?? undefined,
       locationLabel: tool.locationLabel ?? undefined,
       canOpenLocation: tool.canOpenLocation,
+      // DeepSeek 只在对话里用，没有自己的终端界面。
+      canOpenInTerminal: chatProviderId !== undefined && tool.id !== 'deepseek',
       canReinstall: tool.canReinstall,
       canUninstall: tool.canUninstall,
     }

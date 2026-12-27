@@ -13,7 +13,7 @@ declare module '../bridge' {
 
 function doNothing() {}
 
-function AgentsHostPage({ domains, chat, showToast, navigate }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, chat, chatState, showToast, navigate }: HostPageProps<'agents'>) {
   const { agents } = domains
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const [openToolId, setOpenToolId] = useState<string>()
@@ -72,10 +72,13 @@ function AgentsHostPage({ domains, chat, showToast, navigate }: HostPageProps<'a
   }
 
   const install = forTool((toolId) => send(agents.install({ toolIds: [toolId] })))
-  const launch = forTool((toolId) => {
-    if (toolId !== 'deepseek') return send(agents.launch({ toolId }))
-    // DeepSeek 没有自己的窗口，在对话里用：首页选着别家时换成它。
-    chat?.selectProvider('dsh')
+  const openOwnWindow = forTool((toolId) => send(agents.launch({ toolId })))
+  const start = forTool((toolId) => {
+    const { chatProviderId } = agentLooks[toolId]
+    // 首页对话里有它就在对话里用，选着别家时换成它。DeepSeek 没有自己的窗口，列表还没读到也回首页。
+    const inChat = chatProviderId !== undefined && (toolId === 'deepseek' || chatState?.providers.some(({ id }) => id === chatProviderId))
+    if (!inChat) return openOwnWindow(toolId)
+    chat?.selectProvider(chatProviderId)
     navigate('home')
   })
 
@@ -113,8 +116,9 @@ function AgentsHostPage({ domains, chat, showToast, navigate }: HostPageProps<'a
         onUpdate={forTool((toolId) => send(agents.update({ toolId })))}
         onReinstall={forTool((toolId) => send(agents.reinstall({ toolId })))}
         onUninstall={forTool((toolId) => send(agents.uninstall({ toolId })))}
-        onLaunch={launch}
-        onRestart={launch}
+        onLaunch={start}
+        onOpenInTerminal={openOwnWindow}
+        onRestart={openOwnWindow}
         onRecheck={() => send(agents.recheck())}
         onSourceChange={(id, source) => { if (isAgentToolId(id)) send(agents.setSource({ toolId: id, source })) }}
         onEnterOwnKey={forTool(setOwnKeyToolId)}

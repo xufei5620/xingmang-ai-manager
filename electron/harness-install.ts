@@ -10,6 +10,7 @@ import {
   replaceManagedNpmPrefixAtomically,
 } from './cli-install-service'
 import {
+  CommandRunnerError,
   isTrustedHighIntegrityExecutable,
   primeTrustedHighIntegrityExecutable,
   runCommand,
@@ -40,6 +41,12 @@ export interface HarnessLocationOptions {
   windowsExecutionMode: WindowsCliExecutionMode
 }
 
+export interface HarnessInstallProgress {
+  readonly phase: 'downloading' | 'verifying'
+  /** 下载好的组件占清单的百分之几。还没有可数的时候是 null，不估。 */
+  readonly percent: number | null
+}
+
 export interface HarnessInstallOptions extends HarnessLocationOptions {
   networkRegion?: NetworkRegion
   nodeExecutable: string
@@ -47,6 +54,7 @@ export interface HarnessInstallOptions extends HarnessLocationOptions {
   registryMetadataFetch: typeof fetch
   executeCommand: typeof runCommand
   signal?: AbortSignal
+  onProgress?: (progress: HarnessInstallProgress) => void
 }
 
 export interface HarnessInstallation {
@@ -230,6 +238,51 @@ export async function resolveHarnessNpmCli(
   return cli
 }
 
+/** 清单里写着只给别的系统用的组件，npm 不下载，不能算进总数。 */
+function runsHere(limits: unknown, current: string): boolean {
+  if (!Array.isArray(limits) || limits.length === 0) return true
+  if (limits.includes(`!${current}`)) return false
+  const allowed = limits.filter((limit) => typeof limit === 'string' && !limit.startsWith('!'))
+  return allowed.length === 0 || allowed.includes(current)
+}
+
+export function countHarnessDownloads(lock: string, platform: string = process.platform, arch: string = process.arch): number {
+  const parsed: unknown = JSON.parse(lock)
+  if (!isRecord(parsed) || !isRecord(parsed.packages)) return 0
+  const downloads = new Set<string>()
+  for (const pkg of Object.values(parsed.packages)) {
+    if (isRecord(pkg) && typeof pkg.resolved === 'string' && runsHere(pkg.os, platform) && runsHere(pkg.cpu, arch)) downloads.add(pkg.resolved)
+  }
+  return downloads.size
+}
+
+/** npm 每下好一个组件报一行。按个数算，同一个只算一次；换了下载源会从头报一遍，数字不往回走。 */
+export function createHarnessDownloadMeter(total: number, onPercent: (percent: number) => void) {
+  let shown = 0
+  return function startAttempt(): (text: string) => void {
+    const finished = new Set<string>()
+    let rest = ''
+    return (text) => {
+      const lines = (rest + text).split(/\r?\n/)
+      rest = lines.pop() ?? ''
+      for (const line of lines) {
+        const url = /^npm http fetch GET 200 (\S+\.tgz)(?:\s|$)/.exec(line)?.[1]
+        if (url) finished.add(url)
+      }
+      const percent = total > 0 ? Math.min(100, Math.floor(finished.size / total * 100)) : 0
+      if (percent <= shown) return
+      shown = percent
+      onPercent(percent)
+    }
+  }
+}
+
+/** 下载记录只用来数进度。留在出错信息里会把真正的原因挤到后面，归类、记日志时就看不见了。 */
+function withoutFetchLog(error: unknown): unknown {
+  if (!(error instanceof CommandRunnerError)) return error
+  return new CommandRunnerError(error.message, { ...error.toJSON(), stderr: error.stderr.replace(/^npm http .*(?:\r?\n|$)/gm, '') })
+}
+
 async function installInto(
   stage: string, transaction: string, node: string, env: NodeJS.ProcessEnv, options: HarnessInstallOptions,
 ): Promise<void> {
@@ -250,7 +303,7 @@ async function installInto(
   await writeAtomicSafeUtf8File(userConfig, '', label)
   await writeAtomicSafeUtf8File(globalConfig, '', label)
   await writeAtomicSafeUtf8File(path.join(stage, 'package.json'), JSON.stringify(project), label)
-  const runNpm = async (argv: string[], timeoutMs: number, registry = npmOfficialRegistry) => {
+  const runNpm = async (argv: string[], timeoutMs: number, registry = npmOfficialRegistry, onStderr?: (text: string) => void) => {
     options.signal?.throwIfAborted()
     await options.executeCommand({
       executable: node,
@@ -263,15 +316,26 @@ async function installInto(
     }, {
       cwd: stage, env, timeoutMs, timeoutExcludesSleep: true, signal: options.signal,
       trustedOnly: protectedWindows(options), trustedPaths: [transaction, stage, npm],
+      ...(onStderr ? { onOutput: ({ stream, text }) => { if (stream === 'stderr') onStderr(text) } } : {}),
     })
   }
+  options.onProgress?.({ phase: 'downloading', percent: null })
   await runNpm(['install', '--package-lock-only'], npmResolutionTimeoutMs)
   const readLock = () => readSafeUtf8File(path.join(stage, 'package-lock.json'), label, 16 * 1024 * 1024)
   const officialLock = await readLock()
   assertOfficialHarnessLock(officialLock ?? '')
   // 只让镜像传输官方清单已列出的压缩包。npm ci 逐个验证 SHA-512，切源也不重新解析版本。
   const [first, fallback] = npmInstallRegistries(options.networkRegion ?? 'unknown')
-  const download = (registry: string) => runNpm(['ci', '--replace-registry-host=always'], npmDownloadCeilingMs, registry)
+  const startAttempt = createHarnessDownloadMeter(countHarnessDownloads(officialLock ?? '{}'), (percent) => {
+    options.onProgress?.({ phase: 'downloading', percent })
+  })
+  const download = async (registry: string) => {
+    try {
+      await runNpm(['ci', '--replace-registry-host=always', '--loglevel=http'], npmDownloadCeilingMs, registry, startAttempt())
+    } catch (error) {
+      throw withoutFetchLog(error)
+    }
+  }
   try {
     await download(first)
   } catch (error) {
@@ -282,6 +346,7 @@ async function installInto(
   }
   if (await readLock() !== officialLock) throw new Error('DeepSeek Harness 安装清单发生变化，已停止安装')
   options.signal?.throwIfAborted()
+  options.onProgress?.({ phase: 'verifying', percent: null })
   await verifyInstallation(stage, options)
 }
 

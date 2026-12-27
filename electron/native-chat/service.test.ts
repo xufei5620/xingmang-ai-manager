@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { providerFillGapMs } from './service'
 import type { ServiceProviderId } from './service-model'
 import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
@@ -454,6 +455,39 @@ describe('M1-27 native chat service', () => {
     await f.chat.refreshProviders()
     expect(f.readOptions).toHaveBeenCalledTimes(3)
     expect(f.events.at(-1)).toMatchObject({ type: 'providers-changed', snapshot: { providers: [{ availability: 'ready' }, { availability: 'ready' }, { availability: 'ready' }] } })
+  })
+
+  it('fills a list that lacks the models of the account, without starting a tool in vain or too often', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const f = fixture()
+      const told = () => f.events.filter(({ type }) => type === 'providers-changed').length
+      await f.chat.listProviders()
+      const asked = f.listAccountModels.mock.calls.length
+      await f.chat.fillProviders()
+      expect([told(), f.listAccountModels.mock.calls.length]).toEqual([0, asked])
+
+      const offered = f.listAccountModels.getMockImplementation()!
+      f.listAccountModels.mockRejectedValue(new Error('offline'))
+      await f.chat.toolsChanged()
+      f.readOptions.mockClear()
+      f.listAccountModels.mockClear()
+      // The balance can be read but the models still cannot: one question, no tool started, nothing said.
+      await f.chat.fillProviders()
+      expect([told(), f.listAccountModels.mock.calls.length, f.readOptions.mock.calls.length]).toEqual([1, 1, 0])
+      f.listAccountModels.mockImplementation(offered)
+      vi.setSystemTime(Date.now() + providerFillGapMs - 1)
+      await f.chat.fillProviders()
+      expect(told()).toBe(1)
+      vi.setSystemTime(Date.now() + 1)
+      await f.chat.fillProviders()
+      expect(f.events.at(-1)).toMatchObject({ type: 'providers-changed', snapshot: { providers: [{ availability: 'ready' }, { availability: 'ready' }, { availability: 'ready' }] } })
+      vi.setSystemTime(Date.now() + providerFillGapMs)
+      await f.chat.fillProviders()
+      expect(told()).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('does not take the answer of a read that set out before the site could be reached', async () => {

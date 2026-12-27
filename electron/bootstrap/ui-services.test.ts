@@ -383,6 +383,7 @@ describe('ui-services bootstrap host', () => {
         quiesce: async () => { running = 0; calls.push('quiesce') },
         accountSwitched: async () => { calls.push(`switched:${userId}`) },
         onOnline: () => { calls.push('chat-online') },
+        onSiteAnswered: () => undefined,
         dispose: async () => { calls.push('dispose') },
       },
     })
@@ -778,6 +779,7 @@ describe('ui-services bootstrap host', () => {
         quiesce: async () => { calls.push('quiesce-chat') },
         accountSwitched: async () => { calls.push('chat-switched') },
         onOnline: () => { calls.push('chat-online') },
+        onSiteAnswered: () => undefined,
         dispose: async () => undefined,
       },
     }
@@ -830,6 +832,42 @@ describe('ui-services bootstrap host', () => {
     host.dispose()
   })
 
+  // 一小时里反复断好几次，「重新连上」那一声隔得越来越久；首页的名单又没有「重试」，等不了那么久。
+  it('fills the list of tools within minutes after many drops, by the balance that is read anyway', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const tools = createChatFixture()
+      const offered = tools.listAccountModels.getMockImplementation()!
+      const chat = createUiChatHost({
+        service: tools.chat, hostedChats: { toolsChanged() {}, dispose: async () => undefined } as unknown as HostedChats,
+        onInstallationQueueChange: () => () => undefined, onRouteChange: () => () => undefined, onError: vi.fn(),
+      })
+      const { host, getCapturedAdapterOptions } = createHostHarness(await makeTempUserDataDir(), '1.0', true, { chat, accountSessionReady: new Promise<void>(() => undefined) })
+      const readBalance = () => getCapturedAdapterOptions()!.onBalanceRead?.({ siteId: 'xm', userId: 314, sessionRevision: 6 }, {} as never)
+      let latest: string[] = []
+      const unsubscribe = tools.chat.subscribe((event) => {
+        if (event.type === 'providers-changed') latest = event.snapshot.providers.map(({ availability }) => availability)
+      })
+      for (let drop = 0; drop < 6; drop++) {
+        tools.listAccountModels.mockRejectedValue(new NativeChatAdapterError('NETWORK_ERROR', '网络连接失败。'))
+        await tools.chat.toolsChanged()
+        expect(latest).toEqual(['unavailable', 'unavailable', 'unavailable'])
+        tools.listAccountModels.mockImplementation(offered)
+        // 首页开着时余额一分钟读一次。没有人说「重新连上了」。
+        for (let minute = 0; minute < 3; minute++) {
+          vi.setSystemTime(Date.now() + 60_000)
+          readBalance()
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        expect(latest).toEqual(['ready', 'ready', 'ready'])
+      }
+      unsubscribe()
+      host.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('does not stop the chat again when a slow domain finishes after the account change has settled', async () => {
     const calls: string[] = []
     let finish = () => undefined as void
@@ -848,6 +886,7 @@ describe('ui-services bootstrap host', () => {
         quiesce: async () => { calls.push('quiesce') },
         accountSwitched: async () => { calls.push('switched') },
         onOnline: () => undefined,
+        onSiteAnswered: () => undefined,
         dispose: async () => undefined,
       },
     })
@@ -871,6 +910,7 @@ describe('ui-services bootstrap host', () => {
         quiesce: async () => { calls.push('quiesce') },
         accountSwitched: async () => { calls.push('switched') },
         onOnline: () => undefined,
+        onSiteAnswered: () => undefined,
         dispose: async () => undefined,
       },
     })

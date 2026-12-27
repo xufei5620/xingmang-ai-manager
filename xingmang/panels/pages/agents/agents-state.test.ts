@@ -4,15 +4,17 @@ import { describeProgress, describeStatus, filterMoreTools, filterTools, install
 
 describe('agents state', () => {
   it('never invents a percentage when the main process cannot report one', () => {
-    expect(describeProgress({ kind: 'running', percent: null, step: 'download' })).toBe('下载')
-    expect(describeProgress({ kind: 'running', percent: 62, step: 'download' })).toBe('下载 62%')
+    expect(describeProgress({ kind: 'running', percent: null, step: 'download' })).toBe('正在下载')
+    expect(describeProgress({ kind: 'running', percent: 62, step: 'download' })).toBe('正在下载 62%')
     expect(describeProgress({ kind: 'running', percent: null, step: 'install', updating: true })).toBe('正在更新')
     expect(describeProgress({ kind: 'waiting', percent: 0, step: 'runtime' })).toBe('等待安装')
+    expect(describeProgress({ kind: 'running', percent: null, step: 'configure' })).toBe('正在配置 API Key')
   })
 
   it('does not call an undetected tool uninstalled', () => {
     expect(describeStatus({ kind: 'unknown' })).toBe('未能检测安装状态')
     expect(describeStatus({ kind: 'checking' })).toBe('正在检测')
+    expect(describeStatus({ kind: 'not-installed', interrupted: true })).toBe('上次没装完')
     expect(describeStatus({ kind: 'installed' })).toBe('已安装')
     expect(describeStatus({ kind: 'installed', version: '1.42.0', updateVersion: '1.43.0' })).toBe('版本 1.42.0，1.43.0 可更新')
   })

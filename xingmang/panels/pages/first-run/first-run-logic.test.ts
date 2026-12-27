@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { FirstRunInstallState, FirstRunPendingSendSnapshot } from '../../../core/first-run-contract'
 import { advanceBird, aimBird, hiddenBird, jumpHeight, resolveBirdMood, resolveBirdOffset } from './bird-motion'
-import { countBirds, describeInstall, formatGigabytes, readInstallView } from './install-copy'
+import { countBirds, describeInstall, describeStage, formatGigabytes, readInstallView } from './install-copy'
 import { mergePendingAttachments, mergePendingText, readPendingMessage } from './pending-send'
 import type { InstallFailure, InstallView } from './types'
 
@@ -26,7 +26,20 @@ describe('reading the install state', () => {
     expect(readInstallView(installState({}), false)).toEqual({ status: 'installing', stage: 'download', percent: null })
     expect(readInstallView(installState({ progressPercent: Number.NaN }), false)).toMatchObject({ percent: null })
     expect(readInstallView(installState({ progressPercent: 36 }), false)).toEqual({ status: 'installing', stage: 'download', percent: 36 })
-    expect(readInstallView(installState({ progressPercent: 180 }), false)).toEqual({ status: 'installing', stage: 'install', percent: 100 })
+    expect(readInstallView(installState({ progressPercent: 180 }), false)).toMatchObject({ percent: 100 })
+  })
+
+  it('names the step the main process reports instead of guessing it from the number', () => {
+    expect(readInstallView(installState({ step: 'download', progressPercent: 96 }), false)).toEqual({ status: 'installing', stage: 'download', percent: 96 })
+    expect(readInstallView(installState({ step: 'install' }), false)).toEqual({ status: 'installing', stage: 'install', percent: null })
+    expect(readInstallView(installState({ phase: 'checking', step: 'runtime' }), false)).toMatchObject({ stage: 'runtime' })
+    expect(describeStage('download')).toBe('正在下载')
+  })
+
+  it('says an install was cut off by quitting, and offers to go on', () => {
+    const view = readInstallView(installState({ phase: 'idle', interrupted: true }), true)
+    expect(view).toEqual({ status: 'missing', interrupted: true })
+    expect(describeInstall(view!, 'DeepSeek', 'windows')).toMatchObject({ title: 'DeepSeek 上次没装完', actions: [{ id: 'install', label: '继续安装' }] })
   })
 
   it('says nothing while idle, unless the tool the customer chose was uninstalled', () => {
@@ -105,8 +118,10 @@ describe('install wording', () => {
 })
 
 describe('birds', () => {
-  it('brings out one more bird at every quarter and all of them when ready', () => {
-    expect([0, 24, 25, 50, 75, 100].map((percent) => countBirds({ status: 'installing', stage: 'download', percent }))).toEqual([1, 1, 2, 3, 4, 4])
+  it('brings out one more bird at every step, whatever the number of that step, and all of them when ready', () => {
+    for (const percent of [null, 0, 100]) {
+      expect((['runtime', 'download', 'install', 'configure'] as const).map((stage) => countBirds({ status: 'installing', stage, percent }))).toEqual([1, 2, 3, 4])
+    }
     expect(countBirds({ status: 'ready' })).toBe(4)
     expect(countBirds({ status: 'missing' })).toBe(0)
   })

@@ -59,6 +59,8 @@ export type AgentOperations = ReadonlyMap<AgentToolId, AgentToolProgress | Agent
 
 export interface AgentToolViewOptions {
   readonly operations: AgentOperations
+  /** 上次退出软件时还没装完的。 */
+  readonly interrupted?: ReadonlySet<AgentToolId>
   readonly needsRestart: ReadonlySet<AgentToolId>
   readonly homeDirectory: string
   readonly platform: NodeJS.Platform
@@ -221,7 +223,7 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
   const operation = options.operations.get(id)
   const status: AgentToolStatus = operation?.kind === 'failed' && detected.kind === 'installed'
     ? { ...operation, installed: true }
-    : operation ?? detected
+    : operation ?? (detected.kind === 'not-installed' && options.interrupted?.has(id) ? { ...detected, interrupted: true } : detected)
   const installed = status.kind === 'installed'
   const directory = installed ? installDirectory(id, facts) : null
   const locationLabel = directory ? describeLocation(directory, options.homeDirectory, options.platform) : null
