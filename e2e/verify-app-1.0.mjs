@@ -199,6 +199,8 @@ async function signIn() {
   await mainWindow.locator('input[autocomplete="current-password"]').fill(loginPassword)
   await mainWindow.getByRole('button', { name: '登录', exact: true }).click({ timeout: stepBudgetMs })
   await mainWindow.getByText('想做什么，交给星芒').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+  // 刚从登录页换过来的一小会儿不收鼠标点击（use-leftover-clicks.ts），像客户那样看清了再点。
+  await mainWindow.waitForTimeout(1_000)
 }
 
 // 从首页发第一句，到看见回答为止。选哪一家由调用的人定，免得默认换了这里悄悄改测别家。
