@@ -21,6 +21,11 @@ const pictureFilters = [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'we
 const videoCoverEdge = 960
 const upscaleMessages: readonly string[] = Object.values(imageUpscaleMessages)
 
+/** 0.9. 开头的是自己人试用的测试包，先打开视频真做一条试试。发给客户的版本不在这里开，跟着 canvas-service.ts 的 videoGenerationReady。 */
+export function resolveCanvasVideoTrial(version: string): true | undefined {
+  return version.startsWith('0.9.') ? true : undefined
+}
+
 /** `testing` 只有测试给，用来把还没开放的视频打开。 */
 export function createCanvasRuntime(environment: UiDomainEnvironment, testing: Pick<CanvasServiceOptions, 'video'> = {}): UiDomainRuntime<CanvasDomainService> {
   const { runtimeLog, currentBusiness } = environment
@@ -111,7 +116,7 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
 
   const host = createCanvasService({
     captureAccount: () => environment.captureAccount(),
-    business, dialogs, log, ...testing,
+    business, dialogs, log, video: resolveCanvasVideoTrial(app.getVersion()), ...testing,
     codec: createCanvasCodec(nativeImage),
     async videoCover(filePath) {
       // 只有 Windows 和 macOS 的系统会给视频取封面，别的先留空底。

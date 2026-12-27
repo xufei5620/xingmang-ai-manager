@@ -6,21 +6,22 @@ import { dataOf } from '../../canvas-projects/canvas-service.test-support'
 import type { CanvasVideoSender } from '../../canvas-projects/canvas-video-sender'
 import * as safeLocalData from '../../safe-local-data'
 import { until } from '../../until.test-support'
-import { createCanvasRuntime } from './canvas'
+import { createCanvasRuntime, resolveCanvasVideoTrial } from './canvas'
 import type { UiDomainEnvironment } from './types'
 
 const electron = vi.hoisted(() => ({
-  root: '', showOpenDialog: vi.fn(), showSaveDialog: vi.fn(),
+  root: '', version: '1.0.0', showOpenDialog: vi.fn(), showSaveDialog: vi.fn(),
   image: { isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }) },
 }))
 vi.mock('electron', () => ({
-  app: { getAppPath: () => electron.root, getVersion: () => '1.0.0', isPackaged: false },
+  app: { getAppPath: () => electron.root, getVersion: () => electron.version, isPackaged: false },
   clipboard: {}, dialog: { showOpenDialog: electron.showOpenDialog, showSaveDialog: electron.showSaveDialog },
   nativeImage: { createFromBuffer: () => electron.image },
 }))
 
 beforeEach(() => {
   electron.root = path.resolve(__dirname, '../../..')
+  electron.version = '1.0.0'
   electron.showOpenDialog.mockReset()
   electron.showSaveDialog.mockReset()
 })
@@ -43,6 +44,20 @@ async function fixture(canvasVideoSender: CanvasVideoSender | null = null) {
 }
 
 describe('canvas runtime', () => {
+  it('opens video in the 0.9 test packages only, and nowhere that reaches customers', async () => {
+    for (const version of ['0.9.0', '0.9.12', '0.9.3-beta.1']) expect(resolveCanvasVideoTrial(version)).toBe(true)
+    for (const version of ['0.2.28', '0.90.0', '1.0.0', '1.0.9', '10.9.0', '1.0.0-0.9.1', '']) expect(resolveCanvasVideoTrial(version)).toBeUndefined()
+    const shown = async (version: string) => {
+      electron.version = version
+      const { runtime } = await fixture()
+      const { features } = dataOf(await runtime.service.getOverview())
+      runtime.dispose?.()
+      return features.video
+    }
+    expect(await shown('0.9.12')).toBe(true)
+    expect(await shown('1.0.0')).toBe(false)
+  })
+
   it('touches neither the account nor the disk until it is first used', async () => {
     const f = await fixture()
     expect(f.runtime.activeWork?.()).toEqual([
