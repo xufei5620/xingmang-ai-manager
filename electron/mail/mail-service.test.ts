@@ -199,6 +199,26 @@ describe('connecting a mailbox', () => {
     expect(await bench.service.acceptAndStart({ clientRequestId: nextRequestId(), aiFamily: 'deepseek' })).toMatchObject({ ok: false, error: { customerMessage: '请先连接邮箱' } })
   })
 
+  it('explains an explicit inbox refusal after login without repeating the server reply', async () => {
+    const bench = await createMailBench()
+    const address = addressOf.netease
+    async function examine(reply: string) {
+      bench.servers.netease.options.answer = (command) => command === 'EXAMINE' ? reply : undefined
+      return bench.service.connectMailbox({ providerId: 'netease', address, credential })
+    }
+    for (const reply of ['NO [ALERT] Access denied', 'NO [NOPERM] denied', 'NO EXAMINE Unsafe Login']) {
+      const result = await examine(`${reply} ${address} ${credential}`)
+      expect(result).toMatchObject({ ok: false, error: { code: 'MAILBOX_UNREACHABLE', retryable: true, customerMessage: '已登录邮箱，但邮箱拒绝了访问收件箱的请求。请登录网页版邮箱，检查安全设置后重试。' } })
+      const told = JSON.stringify([result, bench.events, bench.errors.map(String)])
+      for (const secret of [reply, address, credential]) expect(told).not.toContain(secret)
+    }
+    for (const reply of ['close', 'NO [UNAVAILABLE] busy', 'NO [ALERT] busy', 'BAD syntax', 'OK missing UIDVALIDITY']) {
+      expect(await examine(reply)).toMatchObject({ ok: false, error: { code: 'MAILBOX_UNREACHABLE', customerMessage: '暂时无法连接邮箱，请检查网络后重试' } })
+    }
+    expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
+    expect(bench.disk.files.size).toBe(0)
+  })
+
   it('stops asking, like for a wrong password, a mailbox whose service was switched off later', async () => {
     const bench = await createConnected()
     await bench.accept()
