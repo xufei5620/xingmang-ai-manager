@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, type MouseEvent } from 'react'
 import { Icon } from '../../ui/Icon'
-import { useMoved, useSubmitOnceShown } from '../canvas/use-submit-once'
+import { useSubmitOnceSettled, type SubmitOnceShown } from '../../ui/use-submit-once'
 import { isClickSettled } from '../desktop-control/operation-state'
 
 interface SendButtonProps {
@@ -21,8 +21,7 @@ interface SendOrStopButtonProps {
   stop?: StopButtonProps
 }
 
-function SendButton({ title, disabled, replaces, onSend }: SendButtonProps & { replaces: boolean }) {
-  const once = useSubmitOnceShown({ replaces })
+function SendButton({ title, disabled, once, onSend }: SendButtonProps & { once: SubmitOnceShown }) {
   return <button type="button" className="composer-send" title={title} aria-label="发送" disabled={disabled} aria-disabled={!once.ready || undefined} onClick={(event) => once.submit(event, onSend)}><Icon name="arrow-up" size={19} /></button>
 }
 
@@ -44,6 +43,6 @@ function StopButton({ label, disabled, onStop }: StopButtonProps) {
  * 按回车发送不经过这里，写好就能发。
  */
 export function SendOrStopButton({ send, stop }: SendOrStopButtonProps) {
-  const swapped = useMoved(stop ? 'stop' : 'send')
-  return stop ? <StopButton key="stop" {...stop} /> : <SendButton key="send" {...send} replaces={swapped} />
+  const once = useSubmitOnceSettled(stop ? 'stop' : 'send')
+  return stop ? <StopButton key="stop" {...stop} /> : <SendButton key="send" {...send} once={once} />
 }
