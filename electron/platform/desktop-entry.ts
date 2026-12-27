@@ -2,6 +2,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { app, ipcMain, nativeTheme } from 'electron'
 import { resolveActiveUiMode, type PackageUiMetadata } from '../package-ui'
+import { setPageNamesUi } from '../ui-page-names'
 import { readUiTrialPreferenceSync } from '../ui-trial-preference'
 import { installRendererV2Platform } from './renderer-v2'
 import { installPlatformSystemApi } from './install-system-api'
@@ -15,6 +16,7 @@ const uiMode = resolveActiveUiMode({
   env: process.env,
   trialPreference,
 })
+setPageNamesUi(uiMode.activeUi)
 const requestedRenderer = process.env.XINGMANG_RENDERER?.trim()
 const usesDevServer = Boolean(process.env.VITE_DEV_SERVER_URL)
 const builtWithV2 = !usesDevServer && fs.existsSync(path.join(__dirname, '..', '..', 'dist', 'renderer-v2.flag'))
