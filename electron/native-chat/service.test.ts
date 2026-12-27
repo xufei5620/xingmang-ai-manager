@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { providerFillGapMs } from './service'
+import { networkFailureMessages } from '../network-failure'
 import type { ServiceProviderId } from './service-model'
+import { safeAccountError } from './service-runtime-errors'
 import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
 import { conversationTooLargeMessage, mapErrorToNativeChatError, nativeChatRequestLimitBytes, NativeChatAdapterError, type NativeChatTiming } from './types'
@@ -676,6 +678,48 @@ describe('M1-27 native chat service', () => {
     take(await f.send(id))
     await f.idle()
     expect(await f.send(id, 'second')).toMatchObject({ ok: providerId === 'claude' })
+  })
+
+  describe.each(['codex', 'claude'] as const)('%s without a network', providerId => {
+    const unsent = { code: 'NETWORK_ERROR', customerMessage: '网络断了，没有发出去。连上网后再试。' }
+    const offline = () => safeAccountError(new Error('net::ERR_INTERNET_DISCONNECTED'))
+
+    it('says so when the conversation cannot be opened from the home page', async () => {
+      const f = fixture()
+      f.listAccountModels.mockRejectedValue(offline())
+      expect(await f.chat.createConversation({ providerId, permissionMode: 'ask' })).toMatchObject({ ok: false, error: unsent })
+      expect(take(await f.chat.listProviders({ includeUnverified: true })).providers.find(({ id }) => id === providerId)).toMatchObject({
+        availability: 'unavailable', unavailableReason: networkFailureMessages.offline,
+      })
+    })
+
+    it('says so when the key cannot be looked up, sends nothing again by itself, and takes the same number later', async () => {
+      const f = fixture()
+      const id = await f.create(providerId)
+      f.hasForwarded.mockReturnValue(false)
+      f.beginTurn.mockRejectedValueOnce(offline())
+      expect(await f.send(id)).toMatchObject({ ok: false, error: unsent })
+      await f.idle()
+      expect(f.operations[0].getCalls().sendMessage).toHaveLength(0)
+      expect(f.beginTurn).toHaveBeenCalledTimes(1)
+      f.hasForwarded.mockReturnValue(true)
+      take(await f.send(id))
+    })
+
+    it('does not call a message unsent that may have left', async () => {
+      const f = fixture({ async onSendMessage() { throw offline() } })
+      const id = await f.create(providerId)
+      const result = await f.send(id)
+      expect(result).toMatchObject({ ok: false, error: { code: 'SEND_UNCONFIRMED' } })
+      expect(JSON.stringify([result, f.events])).not.toContain('没有发出去')
+    })
+
+    it('leaves other failures as they were', async () => {
+      const f = fixture()
+      const id = await f.create(providerId)
+      f.beginTurn.mockRejectedValueOnce(safeAccountError(new Error('boom')))
+      expect(await f.send(id)).toMatchObject({ ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '当前对话服务暂不可用，请稍后再试。' } })
+    })
   })
 
   it('keeps the session when something else than opening it failed', async () => {

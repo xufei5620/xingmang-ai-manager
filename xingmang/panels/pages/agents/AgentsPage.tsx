@@ -85,7 +85,7 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
 
 function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
   return (
-    <article className="agents-card agents-command-line" aria-label={tool.name}>
+    <article className="agents-card agents-command-line" data-tool={tool.id} aria-label={tool.name}>
       <div className="agents-cover" style={tool.cover && { backgroundImage: `url(${agentCovers[tool.cover]})` }}><AgentTile logo={tool.logo} size={58} /></div>
       <div className="agents-command-line-body">
         <b>{tool.name}</b>
@@ -115,7 +115,7 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
 function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
   const { status } = tool
   return (
-    <article className="agents-card agents-desktop" aria-label={tool.name}>
+    <article className="agents-card agents-desktop" data-tool={tool.id} aria-label={tool.name}>
       <AgentTile logo={tool.logo} size={40} />
       <div className="agents-desktop-name">
         <b>{tool.shortName ?? tool.name}</b>
@@ -151,7 +151,7 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
 }
 
 export function AgentsPage(props: AgentsPageProps) {
-  const { tools, moreTools, openToolId, onOpenTool } = props
+  const { tools, moreTools, openToolId, arrivedToolId, onOpenTool } = props
   const [query, setQuery] = useState('')
   const [showAll, setShowAll] = useState(false)
   const [scrolled, setScrolled] = useState(false)
@@ -164,6 +164,19 @@ export function AgentsPage(props: AgentsPageProps) {
     element.addEventListener('scroll', read, { passive: true })
     return () => element.removeEventListener('scroll', read)
   }, [])
+
+  // 刚打开时还在检测，卡片上没有按钮，等它有了再停过去。只停一次，之后客户翻到哪算哪。
+  const arrived = useRef(false)
+  const arrivedKind = tools.find(({ id }) => id === arrivedToolId)?.status.kind
+  useEffect(() => {
+    if (arrived.current || arrivedToolId === undefined) return
+    const card = view.current?.querySelector(`[data-tool="${arrivedToolId}"]`)
+    const button = card?.querySelector<HTMLButtonElement>('.agents-actions button.primary')
+    if (!card || !button) return
+    arrived.current = true
+    card.scrollIntoView({ block: 'nearest' })
+    button.focus({ preventScroll: true })
+  }, [arrivedToolId, arrivedKind])
 
   const searching = query.trim() !== ''
   const found = filterTools(tools, query)

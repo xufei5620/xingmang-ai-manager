@@ -1,16 +1,20 @@
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { describeAiAssetDownloadFailure } from '../ai-asset-store'
 import {
-  GenerationNotSubmitted, generationLostMessage, generationUnresolvedMessage, type GenerationDesk, type GenerationSendContext,
+  GenerationNotSubmitted, GenerationTaskFailed, generationLostMessage, generationUnresolvedMessage, type GenerationDesk, type GenerationSendContext,
 } from '../generation-desk'
 import type { GenerationRequest } from '../generation-records'
+import type { GenerationContent } from '../generation-results'
 import type { RecoveryRoot } from '../recovery-media-root'
 import { matchRelayQuotaFailureMessage } from '../relay-quota-failure'
 import type { CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
+import { buildAcceptedOrder, createAcceptedVideos } from './canvas-accepted-videos'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
 import type { CanvasLibrary } from './canvas-library'
 import type { CanvasPictureOutcome } from './canvas-picture-sender'
+import type { CanvasVideoSender } from './canvas-video-sender'
 import {
   appendTurn, buildTurnView, customerReason, describeOutput, isOpenStatus, outputMessages, turnsFormat, updateOutput,
   type LiveState, type OutputEnding, type StoredOutput, type StoredTurn,
@@ -25,8 +29,10 @@ export interface CanvasAccount {
   readonly userId: number
   readonly folder: CanvasFolder
   /** 这个账号自己的那一份。排队、等结果的时候换了账号，也不会记到别人那边。 */
-  readonly desk: Pick<GenerationDesk, 'generate' | 'recover' | 'list' | 'standaloneProject'>
+  readonly desk: Pick<GenerationDesk, 'generate' | 'recover' | 'restore' | 'list' | 'standaloneProject'>
   readonly download: (url: string) => Promise<Buffer>
+  /** 等视频做完、取回来。这个账号的站上没有视频时是 null。 */
+  readonly collectVideo: CanvasVideoSender['collect'] | null
   isCurrent(): boolean
   /** 有一轮变了。换了账号以后不会再叫。 */
   turnChanged(turn: CanvasTurn): void
@@ -47,6 +53,8 @@ export interface CanvasGenerationOptions {
   /** 同一个人续期以后，原来那份不能再用了，换成现在这一份；换了人回 null。 */
   readonly renew?: (account: CanvasAccount) => CanvasAccount | null
   now?(): number
+  /** 素材文件夹用不了时，隔多久再看一眼。 */
+  readonly folderRetryMs?: number
   /** 存不上这种不影响结果的小事，记一行日志。 */
   log?(event: string, error: unknown): void
 }
@@ -60,6 +68,15 @@ interface Live {
 
 /** 扣费记在哪个编号下面，要发的几张就怎么编号。只算编号，不读盘、不发请求。 */
 export type BuildOutputs = (deskProjectId: string) => Promise<readonly NewOutput[]>
+/** 服务端收下了、正在等它做完取回来的一段视频。只查只取，停在哪一步都不会多扣费。 */
+interface Fetching {
+  readonly turn: StoredTurn
+  readonly operationId: string
+  readonly controller: AbortController
+  readonly done: Promise<void>
+  /** 等的时候又有人来叫过（醒来、重新连上网）：这一次没取到的话再取一次。 */
+  again: boolean
+}
 
 export function createCanvasGeneration(options: CanvasGenerationOptions) {
   const now = options.now ?? Date.now
@@ -69,6 +86,12 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   /** 正在登记的操作编号：从核对到存好要读写几次盘，这中间就得算它已经占着了。 */
   const reserved = new Set<string>()
   let running = 0
+  const fetching = new Map<string, Fetching>()
+  const accepted = createAcceptedVideos(options.log)
+  /** 交出去了、服务端还没回话的视频单子。任务号没记下之前先别换账号、别退出，不然钱花了，片子取不回来。 */
+  const ordering = new Set<Promise<void>>()
+  /** 换账号、退出叫停以后，到 `resumeVideos` 之前，谁来叫都不开始取。 */
+  let videosPaused = false
   /** 结果拿到了，正在往素材清单里记的。 */
   let finishing = 0
   /** 正在换账号的那几秒里做完的：先留着，换完再看还是不是这个人。 */
@@ -95,14 +118,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   ): Promise<void> {
     await account.folder.change(async (root) => {
       const next = change(await readTurns(root, place, projectId))
-      if (!next) throw new CanvasFailure('LIMIT_REACHED', '还没查清的生成太多了，请先把它们核对完。')
+      if (!next) throw new CanvasFailure('LIMIT_REACHED', '还没查清的生成太多了，请先点它们上面的「查询结果」。')
       await writeKeptJson(turnsPath(root, place, projectId), { version: 1, turns: next }, turnsFormat, account.folder.assertCurrent)
     })
   }
 
   function liveState(outputId: string): LiveState | undefined {
     const entry = live.get(outputId)
-    if (!entry) return undefined
+    if (!entry) return fetching.get(outputId)?.controller.signal.aborted === false ? { status: 'running' } : undefined
     return entry.state === 'running' ? { status: 'running' }
       : { status: 'queued', ahead: running + waiting.findIndex((item) => item.outputId === outputId) }
   }
@@ -114,9 +137,24 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return { requests: new Map(requests.map((request) => [request.requestId, request])), uncertain: damaged > 0 }
   }
 
+  /**
+   * 给客户看、和再做之前要不要先问，用这一份。程序资料夹里还留着任务号，就说明服务端收下过：
+   * 素材文件夹和账本里都没有它，也不能说成「没有发出去」。只查只取的地方不用它：补不进去的，取回来也存不下。
+   */
+  async function shownFacts(account: CanvasAccount, { place, deskProjectId }: Pick<StoredTurn, 'place' | 'deskProjectId'>): Promise<Known> {
+    const facts = await known(account, deskProjectId)
+    if (place !== 'video') return facts
+    const requests = new Map(facts.requests)
+    for (const video of await accepted.list(account.folder)) {
+      const order = buildAcceptedOrder(account.folder.owner, video)
+      if (order.projectId === deskProjectId && !requests.has(order.requestId)) requests.set(order.requestId, order)
+    }
+    return { ...facts, requests }
+  }
+
   function view(turn: StoredTurn, { requests, uncertain }: Known): CanvasTurn {
     return buildTurnView(turn, turn.outputs.map((output) => (
-      describeOutput(output, liveState(output.outputId), requests.get(output.outputId), uncertain)
+      describeOutput(output, liveState(output.outputId), requests.get(output.outputId), uncertain, turn.place === 'video')
     )))
   }
 
@@ -125,8 +163,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     for (const [index, output] of shown.outputs.entries()) {
       if (turn.outputs[index].settled || isOpenStatus(output)) continue
       if (output.status === 'done' && output.assetId) {
-        const picture = await options.library.read(account.folder, output.assetId)
-        await options.library.register(account.folder, picture, {
+        const asset = await (turn.video ? options.library.measureVideo : options.library.read)(account.folder, output.assetId)
+        await options.library.register(account.folder, asset, {
           title: turn.prompt, origin: turn.place === 'edit' ? 'edited' : 'generated', modelName: turn.modelName,
         })
         if (account.isCurrent()) account.assetsChanged()
@@ -136,13 +174,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         // 刚登记就断电、一次都没发出去的，把这句话记下来：以后记录不见了也还说得清。
         ...(output.charge === 'not-charged' && !turn.outputs[index].ending ? { ending: 'not-sent' as const } : {}),
       }))
+      if (turn.video) await accepted.remove(account.folder, output.outputId)
     }
   }
 
   async function refresh(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
     const turn = (await account.folder.read((root) => readTurns(root, place, projectId))).find((entry) => entry.turnId === turnId)
     if (!turn) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
-    const shown = view(turn, await known(account, turn.deskProjectId))
+    const shown = view(turn, await shownFacts(account, turn))
     await settle(account, turn, shown).catch((error: unknown) => {
       account.folder.assertCurrent()
       options.log?.('canvas.turn.settle-failed', error)
@@ -150,8 +189,19 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return shown
   }
 
+  /** 没查清的那一张，把这次为什么没查到写上去。 */
+  function explain(shown: CanvasTurn, outputId: string, message: string): CanvasTurn {
+    return {
+      ...shown, outputs: shown.outputs.map((output): CanvasOutput => {
+        if (output.outputId !== outputId || !isOpenStatus(output)) return output
+        // 已经做好、只是又没存上的，不能说成「还没有查到结果」。手上那份也没了、存不回来的才换一句。
+        return output.status === 'unsaved' && message !== generationLostMessage ? output : { ...output, customerMessage: message }
+      }),
+    }
+  }
+
   /** 交给界面了没有。中途换了账号的回 false。 */
-  async function announce(account: CanvasAccount, turn: StoredTurn): Promise<boolean> {
+  async function announce(account: CanvasAccount, turn: StoredTurn, note?: { readonly outputId: string; readonly message: string }): Promise<boolean> {
     let shown: CanvasTurn
     try {
       shown = await refresh(account, turn.turnId, turn.place, turn.projectId)
@@ -162,7 +212,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       shown = view(turn, { requests: new Map(), uncertain: true })
     }
     if (!account.isCurrent()) return false
-    account.turnChanged(shown)
+    account.turnChanged(note ? explain(shown, note.outputId, note.message) : shown)
     return true
   }
 
@@ -192,6 +242,159 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }
   }
 
+  /** 文件夹好好的就回 false。硬盘没接上、正在搬的，隔一会儿看一眼，等到能用（或者叫停、换了人）才回 true。 */
+  async function waitedForFolder(account: CanvasAccount, signal: AbortSignal): Promise<boolean> {
+    for (let waited = false; ; waited = true) {
+      if (signal.aborted || !account.isCurrent()) return true
+      try {
+        await account.folder.read(async () => undefined)
+        return waited
+      } catch { /* 还用不了，等一会儿再看。 */ }
+      await delay(options.folderRetryMs ?? 15_000, undefined, { signal }).catch(() => undefined)
+    }
+  }
+
+  /** 等的时候原来的盘没了、换成了新的空文件夹：这一轮也记到新的里面，不然片子存好了，页面上却没有它。 */
+  async function keepTurn(account: CanvasAccount, turn: StoredTurn): Promise<void> {
+    const listed = (turns: readonly StoredTurn[]): boolean => turns.some(({ turnId }) => turnId === turn.turnId)
+    if (listed(await account.folder.read((root) => readTurns(root, turn.place, turn.projectId)))) return
+    await changeTurns(account, turn.place, turn.projectId, (turns) => listed(turns) ? turns : appendTurn(turns, turn))
+  }
+
+  /** 一直取到有个说法：取到了、服务端说没做成、这次没取到。换了人、叫停了就悄悄停下，任务号都在扣费记录里，下次接着取。 */
+  async function takeVideo(started: CanvasAccount, turn: StoredTurn, outputId: string, entry: Fetching, first: GenerationRequest | undefined): Promise<void> {
+    const { signal } = entry.controller
+    const { group } = turn.video!
+    let account = started
+    let order = first
+    let message: string | null = null
+    for (;;) {
+      const { collectVideo, desk, folder, userId } = account
+      /** 这一次收尾了就放手：已经做好、却没有地方存的那一段，不能一直挂着等人来取。 */
+      const attempt = new AbortController()
+      entry.again = false
+      let asked = false
+      try {
+        signal.throwIfAborted()
+        if (!collectVideo) return
+        const facts = await known(account, turn.deskProjectId).catch((error: unknown) => {
+          // 硬盘这时没接上：问服务端用不着它，任务号手上有就先问着。
+          if (!order) throw error
+          return null
+        })
+        const listed = facts?.requests.get(outputId)
+        // 收下那一刻文件夹没写上任务号的，用手上记着的。
+        if (listed && (listed.taskId || !order?.taskId)) order = listed
+        let film: Promise<GenerationContent[]> | null = null
+        if (order?.recovery === 'task' && order.taskId) {
+          asked = true
+          film = collectVideo({ userId, group, taskId: order.taskId }, AbortSignal.any([signal, attempt.signal]), folder.assertCurrent)
+          // 服务端说没做成的也要往下记账。
+          await film.catch((error: unknown) => { if (!(error instanceof GenerationTaskFailed)) throw error })
+        }
+        // 等它做完的那几分钟不占着素材文件夹，要换、要搬都行；做好了才认现在用的是哪一个，存进那里。
+        await waitedForFolder(account, signal)
+        await keepTurn(account, turn)
+        const { phase } = await desk.recover(userId, { projectId: turn.deskProjectId, requestId: outputId }, film ? {
+          task(_taskId, expired) {
+            expired.addEventListener('abort', () => attempt.abort(expired.reason), { once: true })
+            return film
+          },
+        } : {}, order)
+        // 存到一半硬盘断开的，接上再取一次。文件夹好好的还没存下（空间满了），等客户来点。
+        if (phase === 'save_failed_after_charge' && await waitedForFolder(account, signal)) continue
+        break
+      } catch (error) {
+        if (signal.aborted) return
+        if (!account.isCurrent()) {
+          // 同一个人重新登录过：换成现在这一份接着等。换来的照样用不了（程序自己的资料夹没了），就不再试：接着换会一直空转。
+          const renewed = options.renew?.(account)
+          if (!renewed?.isCurrent()) return
+          account = renewed
+          continue
+        }
+        if (await waitedForFolder(account, signal) || entry.again) continue
+        options.log?.('canvas.video.not-fetched', error)
+        message = error instanceof CanvasFailure ? error.message : asked ? outputMessages.videoNotReady : outputMessages.nothingFound
+        break
+      } finally {
+        attempt.abort()
+      }
+    }
+    // 存好了才被叫停的也一样：结果已经在盘上，下次登录补记进素材清单。
+    if (signal.aborted) return
+    if (fetching.get(outputId) === entry) fetching.delete(outputId)
+    finishing += 1
+    try {
+      await announce(account, turn, message === null ? undefined : { outputId, message })
+    } finally {
+      finishing -= 1
+    }
+  }
+
+  /** 等它做完、取回来。同一段叫几次都是同一份。 */
+  function fetchVideo(account: CanvasAccount, turn: StoredTurn, { outputId, operationId }: StoredOutput, order?: GenerationRequest): void {
+    if (videosPaused || !turn.video || !account.collectVideo) return
+    const earlier = fetching.get(outputId)
+    if (earlier && !earlier.controller.signal.aborted) {
+      earlier.again = true
+      return
+    }
+    let finish!: () => void
+    const entry: Fetching = { turn, operationId, controller: new AbortController(), done: new Promise((resolve) => { finish = resolve }), again: false }
+    fetching.set(outputId, entry)
+    void (async () => {
+      try {
+        // 刚叫停的那一份先松手：generation-desk 里同一段只认一份在取的。
+        await earlier?.done
+        await takeVideo(account, turn, outputId, entry, order)
+      } catch (error) {
+        options.log?.('canvas.video.fetch-failed', error)
+      } finally {
+        if (fetching.get(outputId) === entry) fetching.delete(outputId)
+        finish()
+      }
+    })()
+  }
+
+  /**
+   * 程序资料夹里还留着、这个素材文件夹却不认识的视频：原来的盘没了、换了新的，中间又重开过或者重新登录过。
+   * 补记进来，接着取，只查只取。编号都是原来的，那块盘再接回来也还是同一段。
+   */
+  async function regain(account: CanvasAccount, turns: readonly StoredTurn[] | null): Promise<boolean> {
+    const { collectVideo, desk, folder, userId } = account
+    let added = false
+    for (const video of collectVideo ? await accepted.list(folder) : []) {
+      const [output] = video.turn.outputs
+      const { outputId } = output
+      const known = turns?.find(({ turnId }) => turnId === video.turn.turnId)
+      if (live.has(outputId)) continue
+      if (known?.outputs[0].settled) {
+        await accepted.remove(folder, outputId)
+        continue
+      }
+      // 正在取的那一份还记着描述，留的这份没有。
+      const turn = known ?? fetching.get(outputId)?.turn ?? video.turn
+      let order = buildAcceptedOrder(folder.owner, video)
+      try {
+        if (turns) {
+          // 先让页面上有它：单子补不进去的（账本里也没有它了）照样要看得见，见 shownFacts。
+          if (!known) {
+            await keepTurn(account, turn)
+            added = true
+          }
+          order = await desk.restore(userId, { projectId: turn.deskProjectId, requestId: outputId }, order)
+        }
+      } catch (error) {
+        if (!account.isCurrent()) return added
+        options.log?.('canvas.video.regain-failed', error)
+      }
+      // 素材文件夹这时用不了的也先问着服务端，等有地方存了再补记，见 takeVideo。
+      if (!known) fetchVideo(account, turn, output, order)
+    }
+    return added
+  }
+
   function next(): void {
     while (running < maximumAtOnce && waiting.length) {
       running += 1
@@ -214,6 +417,26 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     })
   }
 
+  function whileOrdering<T>(turn: StoredTurn, order: Promise<T>): Promise<T> {
+    if (!turn.video) return order
+    const answered = order.then(() => undefined, () => undefined).finally(() => ordering.delete(answered))
+    ordering.add(answered)
+    return order
+  }
+
+  /** 任务号只写在素材文件夹里的话，那块盘没了、星芒又重开过，付过钱的这一段就找不回来了：一收下先在程序资料夹里留一份。 */
+  function keepingTaskId(account: CanvasAccount, turn: StoredTurn, context: GenerationSendContext): GenerationSendContext {
+    let gatewayRequestId: string | null = null
+    return {
+      ...context,
+      async note(ids) {
+        gatewayRequestId ??= ids.gatewayRequestId ?? null
+        if (ids.taskId) await accepted.keep(account.folder, { turn, taskId: ids.taskId, gatewayRequestId })
+        await context.note(ids)
+      },
+    }
+  }
+
   async function run(account: CanvasAccount, turn: StoredTurn, output: NewOutput, startNew: boolean): Promise<void> {
     const entry = live.get(output.outputId)!
     let ended: { readonly ending: OutputEnding; readonly message: string } | null = null
@@ -227,13 +450,15 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       entry.state = 'running'
       void announce(account, turn)
       try {
-        await account.desk.generate(account.userId, {
+        const { request } = await whileOrdering(turn, account.desk.generate(account.userId, {
           projectId: turn.deskProjectId, requestId: output.outputId, operationId: output.operationId, trigger: 'manual', unitCount: 1, startNew,
         }, async (context) => {
-          const { reply, failure } = await output.send(context)
+          const { reply, failure } = await output.send(turn.video ? keepingTaskId(account, turn, context) : context)
           if (failure) ended = { ending: failure.kind === 'other' ? 'failed' : failure.kind, message: customerReason(failure.message) }
           return reply
-        }, { signal: entry.controller.signal })
+        }, { signal: entry.controller.signal }))
+        // 视频服务端收下就算这一步做完了，接着等它做好。先接上再告诉界面，免得中间闪一下「待核对」。
+        if (request.recovery === 'task') fetchVideo(account, turn, turn.outputs.find(({ outputId }) => outputId === output.outputId)!, request)
       } catch (error) {
         const message = error instanceof Error ? error.message : ''
         if (error instanceof GenerationNotSubmitted) {
@@ -260,8 +485,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     const outputs = await build(deskProjectId)
     const operations = new Set(outputs.map(({ operationId }) => operationId))
     // 先占住再去读盘、存盘。两次点击同时到，都先看一眼再各发各的，就扣了两次费。
-    if ([...operations].some((id) => reserved.has(id)) || [...live.values()].some(({ operationId }) => operations.has(operationId))) {
-      throw new CanvasFailure('STILL_RUNNING', '这张还在做，做完再试。')
+    if ([...operations].some((id) => reserved.has(id)) || [...live.values(), ...fetching.values()].some(({ operationId }) => operations.has(operationId))) {
+      throw new CanvasFailure('STILL_RUNNING', turn.place === 'video' ? '这段视频还在做，做完再试。' : '这张还在做，做完再试。')
     }
     for (const id of operations) reserved.add(id)
     try {
@@ -271,11 +496,13 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }
   }
 
-  async function isUnresolved(account: CanvasAccount, deskProjectId: string, outputs: readonly NewOutput[]): Promise<boolean> {
+  async function isUnresolved(account: CanvasAccount, place: CanvasTurnPlace, deskProjectId: string, outputs: readonly NewOutput[]): Promise<boolean> {
     const operations = new Set(outputs.map(({ operationId }) => operationId))
-    const { requests, uncertain } = await known(account, deskProjectId)
+    const { requests, uncertain } = await shownFacts(account, { place, deskProjectId })
     return uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
-      && ['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase))
+      && (['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase)
+        // 没做成、扣没扣费又没有查实的视频，页面上写着“可能已扣费”，再做一次也先问：当场没收下的一样。图片没有任务号，不问。
+        || (request.phase === 'failed_unverified' && (place === 'video' || request.taskId !== null))))
   }
 
   /**
@@ -285,7 +512,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function isKitUnresolvedElsewhere(account: CanvasAccount, { place, projectId }: NewTurn, deskProjectId: string, build: BuildOutputs): Promise<boolean> {
     const turns = await account.folder.read((root) => readTurns(root, place, projectId))
     for (const earlier of new Set(turns.map((turn) => turn.deskProjectId))) {
-      if (earlier !== deskProjectId && await isUnresolved(account, earlier, await build(earlier))) return true
+      if (earlier !== deskProjectId && await isUnresolved(account, place, earlier, await build(earlier))) return true
     }
     return false
   }
@@ -294,7 +521,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function register(
     account: CanvasAccount, turn: NewTurn, startNew: boolean, deskProjectId: string, outputs: readonly NewOutput[], build: BuildOutputs,
   ): Promise<CanvasTurn> {
-    const unresolved = !startNew && (await isUnresolved(account, deskProjectId, outputs)
+    const unresolved = !startNew && (await isUnresolved(account, turn.place, deskProjectId, outputs)
       || (outputs.some(({ kitItem }) => kitItem) && await isKitUnresolvedElsewhere(account, turn, deskProjectId, build)))
     if (unresolved) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
     const stored: StoredTurn = {
@@ -316,12 +543,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
 
   return {
     async list(account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null): Promise<readonly CanvasTurn[]> {
-      const turns = await account.folder.read((root) => readTurns(root, place, projectId))
+      const readAgain = () => account.folder.read((root) => readTurns(root, place, projectId))
+      const listed = await readAgain()
+      const turns = place === 'video' && await regain(account, listed) ? await readAgain() : listed
       const byProject = new Map<string, Known>()
       const shown: CanvasTurn[] = []
       for (const turn of turns) {
         let facts = byProject.get(turn.deskProjectId)
-        if (!facts) byProject.set(turn.deskProjectId, facts = await known(account, turn.deskProjectId))
+        if (!facts) byProject.set(turn.deskProjectId, facts = await shownFacts(account, turn))
         const current = view(turn, facts)
         shown.push(current)
         if (turn.outputs.some(({ settled }) => !settled)) {
@@ -368,7 +597,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     /** 界面只报轮次编号；在画布里的另外带着画布编号。 */
     async findPlace(account: CanvasAccount, turnId: string, projectId: string | null): Promise<CanvasTurnPlace> {
       if (projectId) return 'board'
-      for (const place of ['image', 'edit', 'kit'] as const) {
+      for (const place of ['image', 'edit', 'kit', 'video'] as const) {
         const turns = await account.folder.read((root) => readTurns(root, place, null))
         if (turns.some((turn) => turn.turnId === turnId)) return place
       }
@@ -386,8 +615,16 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     },
 
     async check(account: CanvasAccount, turnId: string, outputId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
-      const turn = (await account.folder.read((root) => readTurns(root, place, projectId))).find((entry) => entry.turnId === turnId)
-      if (!turn?.outputs.some((output) => output.outputId === outputId)) throw new CanvasFailure('NOT_FOUND', '没有找到这一次的记录，请到用量明细里看有没有扣费。')
+      const turns = await account.folder.read((root) => readTurns(root, place, projectId))
+      const turn = turns.find((entry) => entry.turnId === turnId)
+      const stored = turn?.outputs.find((output) => output.outputId === outputId)
+      if (!turn || !stored) throw new CanvasFailure('NOT_FOUND', '没有找到这一次的记录，请到用量明细里看有没有扣费。')
+      if (turn.video) {
+        await regain(account, turns)
+        // 服务端可能还要做几分钟，不在这里等：接着取，取到没取到都走事件。
+        if (!live.has(outputId)) fetchVideo(account, turn, stored)
+        return refresh(account, turnId, place, projectId)
+      }
       let message: string | null = null
       if (!live.has(outputId)) {
         try {
@@ -400,20 +637,48 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
           })
         } catch (error) {
           account.folder.assertCurrent()
-          message = customerReason(error instanceof Error ? error.message : '', '还没有查到结果，请到用量明细里看这一次有没有扣费。')
+          message = customerReason(error instanceof Error ? error.message : '', outputMessages.nothingFound)
         }
       }
       const shown = await refresh(account, turnId, place, projectId)
-      if (message === null) return shown
-      const reason = message
-      return {
-        ...shown, outputs: shown.outputs.map((output): CanvasOutput => {
-          if (output.outputId !== outputId || !isOpenStatus(output)) return output
-          // 已经做好、只是又没存上的，不能说成「还没有查到结果」。手上那份也没了、存不回来的才换一句。
-          return output.status === 'unsaved' && reason !== generationLostMessage ? output : { ...output, customerMessage: reason }
-        }),
+      return message === null ? shown : explain(shown, outputId, message)
+    },
+
+    /** 把还没拿到的视频重新扫一遍，接着取。登录好、换完账号、醒来、没退成都来叫，叫几次都不会开两份。 */
+    async resumeVideos(account: CanvasAccount): Promise<void> {
+      videosPaused = false
+      if (!account.collectVideo) return
+      const readVideos = () => account.folder.read((root) => readTurns(root, 'video', null))
+      await regain(account, await readVideos().catch(() => null))
+      const turns = (await readVideos()).filter(({ outputs }) => outputs.some(({ settled }) => !settled))
+      const byProject = new Map<string, Known>()
+      for (const turn of turns) {
+        let facts = byProject.get(turn.deskProjectId)
+        if (!facts) byProject.set(turn.deskProjectId, facts = await known(account, turn.deskProjectId))
+        let changed = false
+        for (const output of turn.outputs) {
+          const request = facts.requests.get(output.outputId)
+          if (output.settled || live.has(output.outputId) || !request) continue
+          if (request.phase === 'saved') changed = true
+          else if (request.recovery === 'task' || request.recovery === 'disk') {
+            changed = !fetching.has(output.outputId) || changed
+            fetchVideo(account, turn, output, request)
+          }
+        }
+        if (changed) await announce(account, turn)
       }
     },
+
+    /** 交出去的视频单子都有回话了：任务号记下了，或者没有准信。 */
+    async ordersAnswered(): Promise<void> {
+      await Promise.all(ordering)
+    },
+
+    /** 正在等着取回来的视频。停下、关掉都不丢，下次接着取。 */
+    fetchingCount: () => fetching.size,
+
+    /** 任务号还只在手上、没能在程序资料夹里留一份的视频。关掉就只剩素材文件夹里那一份了。 */
+    unwrittenCount: () => accepted.unwrittenCount(),
 
     /** 还在做的有几张。退出、换文件夹之前要问。 */
     activeCount: () => live.size + finishing,
@@ -425,14 +690,18 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
 
     /**
      * 要换账号、要退出：排队的不发了。已经发出去的不掐：钱已经花了，等到了照样存；
-     * 等不到的由 generation-desk 记着，下次登录接着查。
+     * 等不到的由 generation-desk 记着，下次登录接着查。服务端已经收下的视频停下不等，任务号都记着。
      */
     stopWaiting(): void {
+      videosPaused = true
+      for (const entry of fetching.values()) entry.controller.abort()
       for (const entry of live.values()) if (entry.state === 'queued') entry.controller.abort()
     },
 
     /** 程序要关了，一个都不留。 */
     stopAll(): void {
+      videosPaused = true
+      for (const entry of fetching.values()) entry.controller.abort()
       for (const entry of live.values()) entry.controller.abort()
     },
   }

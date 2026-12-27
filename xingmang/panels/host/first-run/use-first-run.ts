@@ -40,9 +40,18 @@ export function toTarget({ id, name, logo }: ComposerProvider): InstallTarget {
 /** 首页选着的那一家要不要在输入框底边说一句。选的是没装的别家，正在装就说装到哪了，不然给一个“安装”。 */
 export function pickHomeInstall(home: Pick<FirstRunHome, 'snapshot' | 'target' | 'notice'>, provider: ComposerProvider): { target: InstallTarget; view: InstallView; providerId?: string } | undefined {
   if (provider.id === home.snapshot.defaultTool.effectiveProviderId) return home.notice && { target: home.target, view: home.notice }
-  if (!provider.installable) return undefined
   const other = home.snapshot.otherInstalls?.find(({ providerId }) => providerId === provider.id)
+  // 断网时读不到它装没装，可「AI 智能体」那一页正装着、没装成是知道的，照着说。
+  if (!provider.installable && !(provider.unavailable && other)) return undefined
   return { target: toTarget(provider), view: (other && readInstallView(other, true)) ?? { status: 'missing' }, providerId: provider.id }
+}
+
+/** 没装成的，菜单和发送按钮的提示都写「安装未完成」。断着网时名单只会说「暂不可用」，客户不知道该怎么办。 */
+export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot'>, provider: ComposerProvider): ComposerProvider {
+  if (!provider.unavailable) return provider
+  const { installState, otherInstalls = [] } = home.snapshot
+  const failed = [installState, ...otherInstalls].some(({ providerId, phase }) => providerId === provider.id && phase === 'failed')
+  return failed ? { ...provider, stateLabel: '安装未完成', installable: true } : provider
 }
 
 interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'onOpenConversation' | 'onOpenPending' | 'onLeavePending'> {

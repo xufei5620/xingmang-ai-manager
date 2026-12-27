@@ -124,7 +124,7 @@ function Outgoing({ message, providerName, providerLogo, modelName, onResend, on
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
-            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
         </AssistantRow>
       )}
     </div>

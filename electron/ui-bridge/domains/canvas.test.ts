@@ -43,6 +43,13 @@ const samples: Partial<Record<Method, { readonly input: Record<string, unknown>;
     input: { clientRequestId: id, modelId: 'gpt-image-2', resolution: '1K', productAssetId: id, styleAssetId: other, items: ['main', 'detail'], startNew: true },
     optional: ['resolution', 'styleAssetId', 'startNew'],
   },
+  generateVideo: {
+    input: {
+      clientRequestId: id, prompt: '跑鞋慢慢旋转', modelId: 'minimax-h3-base', ratio: '16:9', resolution: '720p', seconds: 10,
+      firstFrameAssetId: id, lastFrameAssetId: other, retryOutputId: other, startNew: true,
+    },
+    optional: ['resolution', 'lastFrameAssetId', 'retryOutputId', 'startNew'],
+  },
   stopTurn: { input: { turnId: id, projectId: other }, optional: ['projectId'] },
   checkOutput: { input: { turnId: id, outputId: other, projectId: other }, optional: ['projectId'] },
   cropPicture: { input: { assetId: id, box: { x: 0, y: 0, width: 10, height: 10 } } },
@@ -111,6 +118,15 @@ describe('canvas domain input', () => {
     }
   })
 
+  it('takes one clip at a time, with a last frame only after a first one', () => {
+    const { firstFrameAssetId: _first, lastFrameAssetId: _last, ...text } = samples.generateVideo!.input
+    expect(parse('generateVideo', text)).toEqual(text)
+    for (const change of [{ seconds: 1 }, { seconds: 7 }, { seconds: '5' }, { ratio: '4:3' }, { resolution: '1K' }, { resolution: '1080p' }, { prompt: ' ' },
+      { count: 2 }, { lastFrameAssetId: other }, { firstFrameAssetId: 'C:/a.png' }, { startNew: false }]) {
+      expect(() => parse('generateVideo', { ...text, ...change }), JSON.stringify(change)).toThrow()
+    }
+  })
+
   it('reads each way of editing with its own fields only', () => {
     const base = samples.editImage!.input
     const edit = (recipe: unknown) => () => parse('editImage', { ...base, recipe })
@@ -127,6 +143,6 @@ describe('canvas domain input', () => {
   })
 
   it('never writes the description of a picture to the log', () => {
-    for (const name of ['generateImages', 'editImage', 'planPictures', 'savePrompt'] as const) expect(canvasDomain.methods[name].log).toBe('secret')
+    for (const name of ['generateImages', 'editImage', 'generateVideo', 'planPictures', 'savePrompt'] as const) expect(canvasDomain.methods[name].log).toBe('secret')
   })
 })

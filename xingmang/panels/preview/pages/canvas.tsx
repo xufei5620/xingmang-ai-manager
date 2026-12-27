@@ -17,7 +17,7 @@ import { UpscalePage } from '../../pages/canvas/UpscalePage'
 import type { CanvasFeatures, CanvasSection, CropBox, EditableImage, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 
-const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true }
+const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true, videoFiles: true }
 
 function openBoard(id: string | undefined): { history: BoardHistory; prompt: string } {
   const { document, prompt } = sampleBoard(id ?? '')
@@ -173,6 +173,8 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         options={options}
         prompt={{ text: videoPrompt, references: [], onTextChange: setVideoPrompt, onAddReference: notYet, onRemoveReference: notYet, onVoice: notYet, onSubmit: submitted }}
         actions={{ onRegenerate: submitted, onRetry: submitted, onStop: notYet, onCheck: notYet }}
+        onEditAgain={notYet}
+        onFindVideo={notYet}
         onAddToBoard={() => showBoard('perfume')}
         onGrabFrame={notYet}
         onDownload={notYet}
@@ -228,6 +230,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         assets={assets}
         openId={assetId}
         onOpen={setAssetId}
+        onFindVideo={notYet}
         onUpload={notYet}
         onReachEnd={screen.pagedAssets && assets.length < 80 ? () => setAssets([...assets, ...sampleAssets.slice(0, 5).map((asset, index) => ({ ...asset, id: `${asset.id}-${assets.length + index}` }))]) : undefined}
         onAddToBoard={() => showBoard('perfume')}

@@ -271,6 +271,47 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await calls(page), [['agents.install', { toolIds: ['codex'] }]])
   }))
 
+  check('an install that broke off with the network is unfinished on the home page as well, which leads to its card', (shared) => withHost(shared, async (page) => {
+    const bar = page.locator('.first-run-bar')
+    await page.evaluate(async () => {
+      await window.world.readListAgain(false)
+      window.world.showOther('codex', 'failed', { failureKind: 'network', retryable: true, retryPage: 'agents' })
+      window.world.showAgent('codex', { kind: 'failed', task: 'install', reason: 'network', shortLabel: '安装未完成', title: '安装未完成', detail: '' })
+    })
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).click()
+    const row = page.getByRole('menuitemradio', { name: /Codex/ })
+    await row.getByText('安装未完成').waitFor({ timeout: 3000 })
+    await row.click()
+    await bar.getByText('网络连接中断').waitFor({ timeout: 3000 })
+    await shoot(page, '10-装到一半断网-首页')
+    assert.equal(await page.getByText('Codex 暂无可用模型').count(), 0)
+    // 只是看了一眼，不记成默认。
+    assert.deepEqual(await calls(page), [])
+    await resize(page, { width: 960, height: 560 })
+    await bar.getByRole('button', { name: '去安装' }).click()
+    const card = page.getByRole('article', { name: 'Codex', exact: true })
+    await card.getByText('网络连接中断').waitFor({ timeout: 3000 })
+    const retry = card.getByRole('button', { name: '重试' })
+    await page.waitForFunction(() => document.activeElement?.textContent === '重试', null, { timeout: 3000 })
+    assert.equal(await retry.evaluate((button) => {
+      const { top, bottom } = button.getBoundingClientRect()
+      return top >= 0 && bottom <= window.innerHeight
+    }), true)
+    await shoot(page, '10-装到一半断网-智能体')
+    await retry.click()
+    assert.deepEqual(await calls(page), [['agents.install', { toolIds: ['codex'] }]])
+    // 装好以后首页自己恢复，不用重开。
+    await page.evaluate(async () => {
+      await window.world.readListAgain(true)
+      window.world.showOther('codex', 'ready')
+      await window.world.finish('codex')
+    })
+    await page.getByRole('button', { name: '首页' }).first().click()
+    await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor({ timeout: 3000 })
+    await bar.waitFor({ state: 'detached' })
+    assert.equal(await page.getByText('安装未完成').count(), 0)
+  }))
+
   check('both pages give the same reason and the same button when an install did not work', (shared) => withHost(shared, async (page) => {
     const spaceless = { requiredBytes: 1024 ** 3, availableBytes: 640 * 1024 ** 2, volumeLabel: 'C 盘' }
     const reasons = [

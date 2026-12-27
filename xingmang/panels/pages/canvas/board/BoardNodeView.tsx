@@ -5,6 +5,7 @@ import { Icon, type IconName } from '../../../ui/Icon'
 import { chargeLabel, spendTitle } from '../generation-options'
 import { Picture } from '../Picture'
 import { useSubmitOnce } from '../../../ui/use-submit-once'
+import { VideoPlayer } from '../VideoPlayer'
 import { maximumNodeText, titleHeight, type BoardNode, type BoardNodeKind } from './board-model'
 
 const nodeIcons: Readonly<Record<BoardNodeKind, IconName>> = { image: 'image', text: 'type', video: 'video', audio: 'music', group: 'frame' }
@@ -31,14 +32,14 @@ function NodeState({ node, blocked, onRetry, onCheck }: Pick<BoardNodeHandlers, 
     return <span className="canvas-node-state problem"><b>结果待核对</b><small>可能已扣费，查询不会再扣</small><Button small data-board-control onClick={() => once(() => onCheck(node.id))}>查询结果</Button></span>
   }
   if (node.previewUrl || node.kind === 'audio' || node.state === 'planned') return null
-  if (node.pictureProblem === 'elsewhere') return <span className="canvas-node-state problem"><b>图片在原来的素材文件夹里</b><small>那块硬盘接回来后自动显示</small></span>
-  if (node.pictureProblem === 'missing') return <span className="canvas-node-state problem"><b>没有找到这张图片</b></span>
+  if (node.pictureProblem === 'elsewhere') return <span className="canvas-node-state problem"><b>{node.kind === 'video' ? '视频' : '图片'}在原来的素材文件夹里</b><small>那块硬盘接回来后自动显示</small></span>
+  if (node.pictureProblem === 'missing') return <span className="canvas-node-state problem"><b>没有找到{node.kind === 'video' ? '这段视频' : '这张图片'}</b></span>
   return <span className="canvas-node-state"><Icon name={nodeIcons[node.kind]} size={22} />{node.kind === 'video' ? '拖入视频' : '拖入图片，或在下方描述'}</span>
 }
 
 function VideoBody({ node }: { node: BoardNode }) {
   const [playing, setPlaying] = useState(false)
-  if (playing && node.mediaUrl) return <video src={node.mediaUrl} controls autoPlay onEnded={() => setPlaying(false)} />
+  if (playing && node.mediaUrl) return <VideoPlayer src={node.mediaUrl} onEnded={() => setPlaying(false)} />
   return (
     <>
       {node.previewUrl && !node.state && <button type="button" className="canvas-play" aria-label={`播放${node.title}`} data-board-control onClick={() => setPlaying(true)}><Icon name="play" size={23} /></button>}

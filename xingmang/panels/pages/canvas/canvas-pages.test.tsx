@@ -8,7 +8,7 @@ import type { BoardNode } from './board/board-model'
 import { CreationAssistant } from './board/CreationAssistant'
 import { CanvasColumn } from './CanvasColumn'
 import { EditImagePage, type EditImagePageProps } from './EditImagePage'
-import { ImageGenerationPage } from './GenerationPages'
+import { ImageGenerationPage, VideoGenerationPage } from './GenerationPages'
 import { AllBoardsPage, AssetsPage, PromptLibraryPage } from './LibraryPages'
 import { listCategories, matchesPrompt } from './prompt-list'
 import { ProductKitPage } from './ProductKitPage'
@@ -17,7 +17,7 @@ import { UnresolvedDialog } from './UnresolvedDialog'
 import { UpscalePage } from './UpscalePage'
 
 const nothing = vi.fn()
-const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true }
+const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true, videoFiles: true }
 const options: GenerationOptions = { image: sampleImageProviders, video: sampleVideoProviders, selections: sampleSelections, onSelectionChange: nothing, onRecharge: nothing, onChooseFolder: nothing }
 const picture: BoardNode = { id: 'a', kind: 'image', title: '海报', x: 0, y: 0, width: 240, height: 180, assetId: 'asset-a', previewUrl: 'a.webp' }
 
@@ -100,7 +100,7 @@ describe('canvas features switched off from outside', () => {
     expect(drawBoard()).toContain('视频')
     expect(drawBoard({ features: off })).not.toMatch(/视频|声音/)
     expect(drawBoard({ features: off, assistantOpen: true })).not.toContain('视频')
-    expect(draw(<AssetsPage kinds={['image']} assets={sampleAssets.filter(({ kind }) => kind === 'image')} onOpen={nothing} onUpload={nothing} onAddToBoard={nothing} onEdit={nothing} onDownload={nothing} onDelete={nothing} />)).not.toContain('素材类型')
+    expect(draw(<AssetsPage kinds={['image']} assets={sampleAssets.filter(({ kind }) => kind === 'image')} onOpen={nothing} onFindVideo={nothing} onUpload={nothing} onAddToBoard={nothing} onEdit={nothing} onDownload={nothing} onDelete={nothing} />)).not.toContain('素材类型')
   })
 
   it('keeps cropping when nothing else works', () => {
@@ -291,5 +291,85 @@ describe('canvas prompts', () => {
   it('says when the prompts could not be read and lets the customer try again', () => {
     expect(button(assistant({ prompts: [], status: 'failed', onReload: nothing }), '重试')).not.toBe('')
     expect(assistant({ prompts: [], status: 'loading' })).toContain('正在读取')
+  })
+})
+
+describe('canvas video page', () => {
+  function drawClip(output: GenerationOutput | null, unavailable?: string, text = '跑鞋'): string {
+    return draw(
+      <VideoGenerationPage
+        turns={output ? [{ id: 'turn', prompt: text, detail: '', durationLabel: '0:05', output }] : []} unavailable={unavailable} options={options}
+        prompt={{ text: '跑鞋', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }}
+        actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }} onEditAgain={nothing} onFindVideo={nothing} onAddToBoard={nothing} onGrabFrame={nothing} onDownload={nothing}
+      />,
+    )
+  }
+
+  it('does not call it "no model" while the models are still being read', () => {
+    const bar = (loading: boolean) => draw(<VideoGenerationPage turns={[]} options={{ ...options, video: [], loading }} prompt={{ text: '', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }} actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }} onEditAgain={nothing} onFindVideo={nothing} onAddToBoard={nothing} onGrabFrame={nothing} onDownload={nothing} />)
+    expect(bar(true)).toContain('正在读取模型')
+    expect(bar(true)).not.toContain('暂无可用模型')
+    expect(bar(false)).toContain('暂无可用模型')
+  })
+
+  it('says that a failed clip may have been charged and where to check', () => {
+    const failed = drawClip({ id: 'o', status: 'failed', charge: 'unknown' })
+    expect(failed).toContain('<b>生成失败</b><span>可能已扣费，请到用量明细核对</span>')
+    expect(button(failed, '重试')).toContain('重做这一段，按用量扣费')
+    expect(drawClip({ id: 'o', status: 'failed', charge: 'not-charged', message: '没有发出去' })).toContain('没有发出去（未扣费）')
+    expect(drawClip({ id: 'o', status: 'unsaved' })).toContain('<b>视频没有存下来</b><span>已经做好，可能已扣费；重新保存不会再扣</span>')
+    expect(drawClip({ id: 'o', status: 'unconfirmed' })).toContain('可能已扣费，请到用量明细核对；查询不会再扣')
+    expect(drawClip({ id: 'o', status: 'insufficient-balance', charge: 'unknown' })).toContain('已暂停生成（可能已扣费，请到用量明细核对）')
+    expect(drawClip({ id: 'o', status: 'insufficient-balance', charge: 'not-charged' })).toContain('已暂停生成（未扣费）')
+    expect(drawClip({ id: 'o', status: 'queued', ahead: 2 })).toContain('前面还有 2 段')
+  })
+
+  it('says so when the description of a clip was not kept', () => {
+    expect(drawClip({ id: 'o', status: 'running' }, undefined, '')).toContain('描述没有留下来</b>')
+    expect(drawClip({ id: 'o', status: 'running' })).toContain('跑鞋</b>')
+  })
+
+  // The main process names these buttons in what it tells the customer, see outputMessages in canvas-turns.ts.
+  it.each([
+    ['unconfirmed', '查询结果'],
+    ['unsaved', '重新保存'],
+  ] as const)('offers one way on for a clip that is %s, and no second order', (status, label) => {
+    const html = drawClip({ id: 'o', status })
+    expect(button(html, label)).not.toBe('')
+    expect(button(html, '重试')).toBe('')
+    expect(button(html, '重新生成')).toBe('')
+  })
+
+  it('says while waiting that it takes minutes and that the app may be closed', () => {
+    const running = drawClip({ id: 'o', status: 'running' })
+    expect(running).toContain('正在生成，可能要几分钟')
+    expect(running).toContain('提交后可以关掉软件，下次打开接着取')
+    expect(drawClip({ id: 'o', status: 'queued' })).not.toContain('关掉软件')
+  })
+
+  it('offers to stop only what has not been sent yet', () => {
+    expect(button(drawClip({ id: 'o', status: 'queued' }), '停止')).not.toBe('')
+    expect(button(drawClip({ id: 'o', status: 'running' }), '停止')).toBe('')
+  })
+
+  it('gives the reason instead of a prompt when no model can be used, and keeps what was made', () => {
+    const empty = drawClip(null, '当前账号暂时不能生成视频。')
+    expect(empty).toContain('当前账号暂时不能生成视频。')
+    expect(empty).not.toContain('描述你想生成的视频')
+    expect(button(empty, '生成')).toBe('')
+    const kept = drawClip({ id: 'o', status: 'failed', charge: 'unknown' }, '当前账号没有能用的视频模型。')
+    expect(kept).toContain('当前账号没有能用的视频模型。')
+    expect(button(kept, '重试')).toContain('disabled')
+    const made = drawClip({ id: 'o', status: 'done', url: 'cover.webp' }, '当前账号没有能用的视频模型。')
+    expect(button(made, '重新生成')).toContain('disabled')
+    expect(button(made, '导出 MP4')).not.toContain('disabled')
+  })
+
+  it('offers no empty video box while files cannot be dropped in, and still shows a clip on a board', () => {
+    const film: BoardNode = { ...picture, kind: 'video', title: '短片', mediaUrl: 'film.mp4', durationLabel: '0:05' }
+    const html = drawBoard({ features: { ...everything, videoFiles: undefined } }, [film])
+    expect(html).not.toContain('title="视频"')
+    expect(html).toContain('播放短片')
+    expect(html).toContain('0:05')
   })
 })

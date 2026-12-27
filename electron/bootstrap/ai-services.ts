@@ -12,8 +12,10 @@ import type { AccountWorkGate } from '../account-work-gate'
 import { createHarnessAccountStore } from '../harness-account-store'
 import { createHarnessService } from '../harness-service'
 import { createUnattendedRateLimiter } from '../automations/unattended-rate-limiter'
-import { createSessionCache } from '../canvas-projects/canvas-folder'
+import { createCanvasFolders, createSessionCache } from '../canvas-projects/canvas-folder'
+import { createCanvasLibrary } from '../canvas-projects/canvas-library'
 import { createCanvasPictureSender } from '../canvas-projects/canvas-picture-sender'
+import { createCanvasVideoSender } from '../canvas-projects/canvas-video-sender'
 import { createGenerationDesk, type GenerationDesk } from '../generation-desk'
 import { createRecoveryInbox, type RecoveryInbox } from '../recovery-inbox'
 import { ownershipProbeRoot } from '../recovery-files'
@@ -533,8 +535,12 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       },
       readClipboardFiles: () => readClipboardFilePaths(clipboard, process.platform),
     })
+    // 只读，不排画布存盘那条队。
+    const openCanvasFolder = createCanvasFolders(captureRecovery)
+    const canvasLibrary = createCanvasLibrary()
     const assetProtocol = createAiAssetProtocolHandler({
       assets: canvasProjectAssets,
+      canvasVideos: { readOwnedRange: async (userId, assetId, select) => canvasLibrary.readVideoRange(openCanvasFolder(userId), assetId, select) },
       identities: createActiveIdentityReader(definition, { getSessionState: () => accountService.getSessionState(),
         getSessionRevision: () => accountService.getSessionRevision!() }),
       thumbnails: assetThumbnails,
@@ -638,6 +644,15 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       credentials: chatCredentials,
       prepareReference: (bytes) => prepareImageReference(bytes, nativeChatImageCodec),
       download: (url) => assetStore.downloadPaidImage(url),
+    })
+    // 1.0 画布的视频：发一次、查、取都在这一份，任务号和存盘也在 generation-desk。历史账号那个站没有视频接口。
+    const canvasVideoSender = siteId !== 'solov' ? null : createCanvasVideoSender({
+      onRequestStarted: onAiRequestStarted,
+      fetchImpl: routedRelayFetch,
+      baseUrl: definition.aiBaseUrl,
+      credentials: chatCredentials,
+      readKey: readRecoveryKey,
+      prepareReference: (bytes) => prepareImageReference(bytes, nativeChatImageCodec),
     })
     const canvasImageService = createAiImageService({
       onRequestStarted: onAiRequestStarted,
@@ -819,7 +834,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       chatService, imageService, canvasImageService, videoService, chatVideoService, canvasRuns, assetProtocol, chatAttachments, aiOutputPlacement,
       // 两个站点共用的那一层作品文件夹（设置页量占用用，A08）：用到时才算，算不出来只让那一行没算出来，不拖垮整个账号的服务。
       aiOutputSharedRoot: () => roots.sharedAssetOutputDirectory(aiOutputRoot),
-      unsavedImages, recovery, recoveryMedia, captureRecovery, generationDesk, canvasPictureSender,
+      unsavedImages, recovery, recoveryMedia, captureRecovery, generationDesk, canvasPictureSender, canvasVideoSender,
       listImageGroups: async () => markImageChatGroups(await chatCredentials.listGroups(), (await readAccountGroupHints())?.image) }
   }
   const businesses = new Map<RealmAccountSiteId, ReturnType<typeof createBusiness>>()

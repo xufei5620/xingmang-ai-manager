@@ -12,7 +12,7 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatFolders } from './service-folders'
 import type { IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import { settleStaleTurn } from './service-receipts'
-import { checkFields, reject, take, validId, type ChatScope } from './service-scope'
+import { checkFields, describeUnsent, reject, ServiceFault, take, validId, type ChatScope } from './service-scope'
 import { newRoom, type ChatRoom, type ChatRooms } from './service-rooms'
 import type { NativeChatDrafts } from './service-drafts'
 import type { NativeChatQuestionLog } from './service-question-log'
@@ -203,7 +203,7 @@ export function createConversations({
         } catch (error) {
           // The network may have been down. Nobody should have to pick the folder again for that.
           folders.release(lease, conversationId)
-          throw error
+          throw error instanceof ServiceFault ? new ServiceFault(describeUnsent(error.detail)) : error
         }
         scope.check(lease)
         await forget(lease, dropped)

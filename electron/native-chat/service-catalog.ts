@@ -21,6 +21,7 @@ import type {
   ChatProviderOptionsSnapshot,
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
+import { networkFailureMessages } from '../network-failure'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { NativeChatAttachments } from './service-attachments'
 import type { IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
@@ -244,7 +245,9 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       else unread.delete(id)
       // Also when the tool is missing: until the account answers, nobody knows whether
       // installing it would be of any use.
-      if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw new CatalogFault(error.code)
+      if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) {
+        throw new CatalogFault(error.code, error.message === networkFailureMessages.offline ? error.message : undefined)
+      }
       throw new CatalogFault('NETWORK_ERROR', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
     check(lease)

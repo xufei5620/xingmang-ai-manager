@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
+import type fs from 'node:fs'
 import path from 'node:path'
 import { inspectAiImage } from '../ai-asset-store'
+import { inspectMp4Video, inspectMp4VideoMetadataFromHandle, readVideoRange, type AiVideoOwnedRangeRead } from '../ai-video-asset-store'
+import type { ByteRange } from '../byte-range'
 import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique } from '../cloud-config/shape'
 import { assetRelativePath, type GenerationKey } from '../generation-records'
 import { discardGenerationStash, publishGenerationResult, stashGenerationResult } from '../generation-results'
-import { readRecoveryFile } from '../recovery-files'
+import { readRecoveryFile, withRecoveryFile } from '../recovery-files'
 import { isRecoveryUuid, parseStrictJson } from '../recovery-inbox-v1'
 import { objectIndex, type RecoveryRoot } from '../recovery-media-root'
 import type { CanvasAssetOrigin, CanvasAssetPage, CanvasAssetSummary } from '../ui-bridge/core/canvas-contract'
@@ -14,6 +17,7 @@ import type { CanvasFolder } from './canvas-folder'
 import { readKeptJson, writeKeptJson, type KeptJsonFormat } from './kept-json-file'
 
 export const maximumPictureBytes = 64 * 1024 * 1024
+export const maximumVideoBytes = 512 * 1024 * 1024
 /** 清单只记最近这么多张。再早的图还在文件夹里，用着它的画布照样显示。 */
 export const maximumListed = 5_000
 const origins = ['generated', 'edited', 'local', 'imported'] as const
@@ -28,10 +32,14 @@ export interface StoredAsset {
   readonly height: number
   readonly createdAt: string
   readonly removedAt: string | null
+  /** 图片不写，跟有视频以前存下的一样。 */
+  readonly kind?: 'video'
+  readonly durationSeconds?: number
 }
 
 interface StoredLibrary {
-  readonly version: 1
+  /** 里面有视频时写 2：旧版本不认得视频，会说「请先更新」，不会当成坏的挪走。 */
+  readonly version: 1 | 2
   /** 新的在前面。 */
   readonly assets: readonly StoredAsset[]
 }
@@ -46,14 +54,28 @@ export interface CanvasPicture {
   readonly height: number
 }
 
+export interface CanvasVideo {
+  readonly assetId: string
+  readonly kind: 'video'
+  readonly width: number
+  readonly height: number
+  readonly durationSeconds?: number
+}
+
 export type NewAsset = Pick<StoredAsset, 'title' | 'origin'> & { readonly modelName?: string }
 
 function isStoredAsset(value: unknown): value is StoredAsset {
-  return hasExactKeys(value, ['assetId', 'title', 'origin', 'modelName', 'width', 'height', 'createdAt', 'removedAt'])
+  return hasExactKeys(value, ['assetId', 'title', 'origin', 'modelName', 'width', 'height', 'createdAt', 'removedAt'], ['kind', 'durationSeconds'])
     && isRecoveryUuid(value.assetId) && isBoundedText(value.title, 1, 120) && isOneOf(value.origin, origins)
     && (value.modelName === null || isBoundedText(value.modelName, 1, 120))
     && isIntegerBetween(value.width, 1, 100_000) && isIntegerBetween(value.height, 1, 100_000)
     && isCanvasTimestamp(value.createdAt) && (value.removedAt === null || isCanvasTimestamp(value.removedAt))
+    && (value.kind === undefined || value.kind === 'video')
+    && (value.durationSeconds === undefined || (value.kind === 'video' && isDuration(value.durationSeconds)))
+}
+
+function isDuration(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 24 * 60 * 60
 }
 
 export const libraryFormat: KeptJsonFormat<StoredLibrary> = {
@@ -62,12 +84,12 @@ export const libraryFormat: KeptJsonFormat<StoredLibrary> = {
   read(text) {
     let value: unknown
     try { value = JSON.parse(text) } catch { return { state: 'damaged' } }
-    if (typeof value === 'object' && value !== null && 'version' in value && typeof value.version === 'number' && value.version > 1) {
+    if (typeof value === 'object' && value !== null && 'version' in value && typeof value.version === 'number' && value.version > 2) {
       return { state: 'newer-version' }
     }
-    return hasExactKeys(value, ['version', 'assets']) && value.version === 1 && isArrayOf(value.assets, 0, maximumListed, isStoredAsset)
+    return hasExactKeys(value, ['version', 'assets']) && (value.version === 1 || value.version === 2) && isArrayOf(value.assets, 0, maximumListed, isStoredAsset)
       && isUnique(value.assets.map(({ assetId }) => assetId))
-      ? { state: 'ready', value: { version: 1, assets: value.assets } } : { state: 'damaged' }
+      ? { state: 'ready', value: { version: value.version, assets: value.assets } } : { state: 'damaged' }
   },
 }
 
@@ -77,8 +99,8 @@ export function buildAssetTitle(text: string, fallback: string): string {
   return line.length ? line.slice(0, 40).join('') : fallback
 }
 
-function summarize({ assetId, title, origin, modelName, width, height, createdAt }: StoredAsset): CanvasAssetSummary {
-  return { assetId, kind: 'image', title, origin, ...(modelName ? { modelName } : {}), width, height, createdAt }
+function summarize({ assetId, kind, title, origin, modelName, width, height, createdAt, durationSeconds }: StoredAsset): CanvasAssetSummary {
+  return { assetId, kind: kind ?? 'image', title, origin, ...(modelName ? { modelName } : {}), width, height, createdAt, ...(durationSeconds ? { durationSeconds } : {}) }
 }
 
 interface LocatedObject {
@@ -87,11 +109,14 @@ interface LocatedObject {
   readonly sha256: string
 }
 
+const imageObject = { limit: maximumPictureBytes, name: /^assets\/v1\/([a-f0-9-]{36})\/[a-f0-9-]{36}\.(png|jpg|webp)$/ }
+const videoObject = { limit: maximumVideoBytes, name: /^assets\/v1\/([a-f0-9-]{36})\/[a-f0-9-]{36}\.(mp4)$/ }
+
 /**
  * 一张图放在哪、多大、指纹是什么，都记在素材文件夹自己的清单里（objects/v1）。只认画布这边的位置。
  * 这个文件夹从来没记过它的回 `unknown`；记过、但是删了或者对不上的回 null。
  */
-async function locate(root: RecoveryRoot, folder: CanvasFolder, assetId: string): Promise<LocatedObject | 'unknown' | null> {
+async function locate(root: RecoveryRoot, folder: CanvasFolder, assetId: string, kind = imageObject): Promise<LocatedObject | 'unknown' | null> {
   if (!isRecoveryUuid(assetId)) return null
   const raw = await readRecoveryFile(path.join(objectIndex(root.directory), assetId.slice(0, 2), assetId + '.json'), 64 * 1024)
   if (!raw) return 'unknown'
@@ -99,9 +124,9 @@ async function locate(root: RecoveryRoot, folder: CanvasFolder, assetId: string)
   if (typeof row !== 'object' || row === null || !('relativePath' in row) || typeof row.relativePath !== 'string'
     || !('objectId' in row) || row.objectId !== assetId || !('siteId' in row) || row.siteId !== folder.owner.siteId
     || !('userId' in row) || row.userId !== folder.owner.userId || !('deleted' in row) || row.deleted !== false
-    || !('bytes' in row) || !isIntegerBetween(row.bytes, 1, maximumPictureBytes)
+    || !('bytes' in row) || !isIntegerBetween(row.bytes, 1, kind.limit)
     || !('sha256' in row) || typeof row.sha256 !== 'string') return null
-  const parts = /^assets\/v1\/([a-f0-9-]{36})\/[a-f0-9-]{36}\.(png|jpg|webp)$/.exec(row.relativePath)
+  const parts = kind.name.exec(row.relativePath)
   if (!parts || !isRecoveryUuid(parts[1]) || assetRelativePath(parts[1], assetId, parts[2]) !== row.relativePath) return null
   return { relativePath: row.relativePath, bytes: row.bytes, sha256: row.sha256 }
 }
@@ -128,7 +153,8 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
       if (next === assets) return
       // 装不下时先丢已经移走的，再丢最早的。
       const kept = next.length <= maximumListed ? next : next.filter(({ removedAt }) => !removedAt).slice(0, maximumListed)
-      await writeKeptJson(filePath(root), { version: 1, assets: kept }, libraryFormat, folder.assertCurrent)
+      const version = kept.some(({ kind }) => kind === 'video') ? 2 : 1
+      await writeKeptJson(filePath(root), { version, assets: kept }, libraryFormat, folder.assertCurrent)
     })
   }
 
@@ -142,14 +168,16 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     return { assetId, bytes, sha256: located.sha256, mimeType, extension, width: width ?? 0, height: height ?? 0 }
   }
 
-  /** 原来的硬盘找不到、换过文件夹以后，画布还在手上，图留在原来那边。接回来了就从那边读，没接上要说清图在哪。 */
-  async function lookBack(folder: CanvasFolder, assetId: string): Promise<CanvasPicture> {
+  /** 原来的硬盘找不到、换过文件夹以后，画布还在手上，图和视频留在原来那边。接回来了就从那边读，没接上要说清在哪。 */
+  async function lookBack<T extends object>(
+    folder: CanvasFolder, look: (root: RecoveryRoot, assertCurrent: () => void) => Promise<T | 'unknown' | null>, elsewhere: string, missing: string,
+  ): Promise<T> {
     const { roots, absent } = await folder.earlier()
     let unreadable = absent
     for (const { root, assertCurrent } of roots) {
       try {
         assertCurrent()
-        const found = await readFrom(root, folder, assetId, assertCurrent)
+        const found = await look(root, assertCurrent)
         if (found !== null && found !== 'unknown') return found
       } catch {
         // 读到一半又拔了：跟没接上一样。
@@ -157,21 +185,77 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
         unreadable = true
       }
     }
-    throw unreadable ? new CanvasFailure('PICTURE_ELSEWHERE', canvasMessages.pictureElsewhere) : new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+    throw unreadable ? new CanvasFailure('PICTURE_ELSEWHERE', elsewhere) : new CanvasFailure('NOT_FOUND', missing)
   }
 
   async function read(folder: CanvasFolder, assetId: string): Promise<CanvasPicture> {
     const found = await folder.read((root) => readFrom(root, folder, assetId, folder.assertCurrent))
     // 现在的文件夹里记过、又删掉的，不去以前那边翻出来。
     if (found === null) throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
-    return found === 'unknown' ? lookBack(folder, assetId) : found
+    if (found !== 'unknown') return found
+    return lookBack(folder, (root, assertCurrent) => readFrom(root, folder, assetId, assertCurrent), canvasMessages.pictureElsewhere, canvasMessages.assetMissing)
+  }
+
+  type UseVideo<T> = (handle: fs.promises.FileHandle, bytes: number, filePath: string) => Promise<T>
+
+  async function openVideoIn<T>(root: RecoveryRoot, folder: CanvasFolder, assetId: string, use: UseVideo<T>, assertCurrent: () => void): Promise<{ readonly value: T } | 'unknown' | null> {
+    const located = await locate(root, folder, assetId, videoObject)
+    if (located === null || located === 'unknown') return located
+    const filePath = path.join(root.directory, located.relativePath)
+    const result = await withRecoveryFile(filePath, maximumVideoBytes, async (handle, bytes) => {
+      const { bytesRead, buffer } = await handle.read(Buffer.alloc(16), 0, 16, 0)
+      assertCurrent()
+      if (bytes !== located.bytes || bytesRead !== 16) return null
+      inspectMp4Video(buffer)
+      return { value: await use(handle, bytes, filePath) }
+    })
+    assertCurrent()
+    return result
+  }
+
+  /** 视频可能有几百 MB，不整段读进来：打开核对过的那个文件，要哪段读哪段。不是 MP4、不是清单上那个大小的都不给。 */
+  async function openVideo<T>(folder: CanvasFolder, assetId: string, use: UseVideo<T>): Promise<T> {
+    const found = await folder.read((root) => openVideoIn(root, folder, assetId, use, folder.assertCurrent))
+    if (found === null) throw new CanvasFailure('NOT_FOUND', canvasMessages.videoMissing)
+    if (found !== 'unknown') return found.value
+    // 片子打开以后才出的错（例如导出时那边的硬盘满了）照原样报，不说成片子在别的硬盘上。
+    const failures: unknown[] = []
+    async function guarded(...given: Parameters<UseVideo<T>>): Promise<T> {
+      try {
+        return await use(...given)
+      } catch (error) {
+        failures.push(error)
+        throw error
+      }
+    }
+    try {
+      const { value } = await lookBack(folder, (root, assertCurrent) => openVideoIn(root, folder, assetId, guarded, assertCurrent), canvasMessages.videoElsewhere, canvasMessages.videoMissing)
+      return value
+    } catch (error) {
+      throw failures.length > 0 ? failures[0] : error
+    }
+  }
+
+  /** 播放用：只读要的那一段，几百 MB 的片子也不整段读进来。 */
+  function readRange(folder: CanvasFolder, assetId: string, select: (totalBytes: number) => ByteRange | null): Promise<AiVideoOwnedRangeRead> {
+    return openVideo(folder, assetId, (handle, bytes) => readVideoRange(handle, bytes, select))
+  }
+
+  /** 量不出宽高的照样收：片子是付过钱的，只是清单上显示成方的。 */
+  function measureVideo(folder: CanvasFolder, assetId: string): Promise<CanvasVideo> {
+    return openVideo(folder, assetId, async (handle, bytes) => {
+      const { width, height, durationSeconds } = await inspectMp4VideoMetadataFromHandle(handle, bytes)
+      return { assetId, kind: 'video', width: width ?? 1, height: height ?? 1, ...(isDuration(durationSeconds) ? { durationSeconds } : {}) }
+    })
   }
 
   /** 已经在素材文件夹里的（生成好的）记进清单。重复记不会变成两条。 */
-  async function register(folder: CanvasFolder, picture: Pick<CanvasPicture, 'assetId' | 'width' | 'height'>, details: NewAsset): Promise<CanvasAssetSummary> {
+  async function register(folder: CanvasFolder, asset: Pick<CanvasPicture, 'assetId' | 'width' | 'height'> | CanvasVideo, details: NewAsset): Promise<CanvasAssetSummary> {
+    const video = 'kind' in asset ? asset : null
     const entry: StoredAsset = {
-      assetId: picture.assetId, title: buildAssetTitle(details.title, '图片'), origin: details.origin, modelName: details.modelName ?? null,
-      width: picture.width, height: picture.height, createdAt: new Date(now()).toISOString(), removedAt: null,
+      assetId: asset.assetId, title: buildAssetTitle(details.title, video ? '视频' : '图片'), origin: details.origin, modelName: details.modelName ?? null,
+      width: asset.width, height: asset.height, createdAt: new Date(now()).toISOString(), removedAt: null,
+      ...(video ? { kind: 'video', ...(video.durationSeconds ? { durationSeconds: video.durationSeconds } : {}) } : {}),
     }
     await update(folder, (assets) => assets.some(({ assetId }) => assetId === entry.assetId) ? assets : [entry, ...assets])
     return summarize(entry)
@@ -197,7 +281,7 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
   }
 
   return {
-    read, register, add,
+    read, register, add, openVideo, readVideoRange: readRange, measureVideo,
     async list(folder: CanvasFolder, cursor: string | undefined, limit: number): Promise<CanvasAssetPage> {
       const { assets } = await folder.read(load)
       // 按整份清单数位置：翻页中间刚好把上一页最后那张移走了，也接着往下，不从头再来。

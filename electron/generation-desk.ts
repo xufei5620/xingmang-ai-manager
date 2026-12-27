@@ -32,6 +32,9 @@ export class GenerationNotSubmitted extends Error {
   constructor(message = generationNotSubmittedMessage) { super(message) }
 }
 
+/** The server says that an accepted task came to nothing. Whether it charged is not known here. */
+export class GenerationTaskFailed extends Error {}
+
 /** An automatic run stands still until the customer clicks "continue". */
 export class GenerationPaused extends Error {
   constructor(readonly kind: GenerationPause, readonly reason: string | null) {
@@ -138,6 +141,17 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   /** Accounts whose automatic work from before this start is already in the shared counter. */
   const counted = new Set<string>()
   const desks = new Map<string, Desk>()
+  /**
+   * By account: task numbers that came while someone else was signed in. They are the only way to a result that is
+   * paid for, and of no use to anyone else.
+   */
+  const late = new Map<string, Map<string, Volatile>>()
+
+  function setAside(desk: Desk, id: string, { gatewayRequestId, taskId }: Volatile): void {
+    if (!taskId) return
+    const { inbox } = desk.session
+    late.set(inbox, (late.get(inbox) ?? new Map<string, Volatile>()).set(id, { gatewayRequestId, taskId }))
+  }
 
   function deskFor(userId: number): Desk {
     const session = options.capture(userId)
@@ -151,12 +165,18 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     for (const [other, desk] of desks) {
       for (const run of desk.runs.values()) run.abort()
       if (desk.session.inbox === session.inbox) same = desk
-      else desk.volatile.clear()
+      else {
+        for (const [key, held] of desk.volatile) setAside(desk, key, held)
+        desk.volatile.clear()
+      }
       if (!desk.active.size) desks.delete(other)
     }
+    const volatile = same?.volatile ?? new Map<string, Volatile>()
+    for (const [key, held] of late.get(session.inbox) ?? []) volatile.set(key, { ...held, ...volatile.get(key) })
+    late.delete(session.inbox)
     const desk: Desk = {
       session, orphans: new Map(), projects: new Map(), active: same?.active ?? new Set(), recovering: new Map(),
-      volatile: same?.volatile ?? new Map(), runs: new Map(),
+      volatile, runs: new Map(),
     }
     desks.set(id, desk)
     return desk
@@ -179,10 +199,10 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   /**
    * The answer came while nobody was signed in. It is neither shown nor written,
    * but kept in memory for the case that the same person comes back. Anyone else
-   * signing in drops it.
+   * signing in drops it, except for the number that leads to it.
    */
   function hold(desk: Desk, id: string, reply: GenerationReply, ids: { gatewayRequestId?: string; taskId?: string }): void {
-    if ([...desks.values()].some((other) => other.session.inbox !== desk.session.inbox)) return
+    if ([...desks.values()].some((other) => other.session.inbox !== desk.session.inbox)) return setAside(desk, id, ids)
     const files = reply.kind === 'content' && reply.files.every((content) => Buffer.isBuffer(content)) ? reply.files : undefined
     const url = reply.kind === 'link' ? reply.url : undefined
     if (files || url || ids.taskId) desk.volatile.set(id, { ...desk.volatile.get(id), ...ids, files, url })
@@ -682,13 +702,46 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   }
 
   /**
+   * The order as the folder has it. What the folder does not know is filled in
+   * from `remembered`: it may have taken no more records when the task number
+   * came, or the disk with the record is gone for good and a new, empty folder
+   * took its place while the task was still being waited for. The ledger stayed
+   * on this computer and proves that the order is real, so its record is made again.
+   */
+  async function reenter(desk: Desk, store: GenerationStore, key: GenerationKey, remembered: GenerationRequest | undefined): Promise<GenerationRequest> {
+    const saved = await store.readRequest(key)
+    if (saved && (saved.taskId || !remembered?.taskId || !OPEN_PHASES.has(saved.phase))) return saved
+    requireEvidence(remembered?.taskId && keyOf(remembered) === keyOf(key))
+    if (saved) {
+      return saveRequest(desk, store, saved, {
+        ...saved, taskId: remembered.taskId, gatewayRequestId: saved.gatewayRequestId ?? remembered.gatewayRequestId,
+      })
+    }
+    const entry = await store.readEntry(key)
+    requireEvidence(entry?.phase === 'armed' || entry?.phase === 'settled')
+    // It was counted as an order without a record. Count again.
+    desk.settled = undefined
+    return saveRequest(desk, store, null, { ...remembered, phase: 'pending_reconcile', recovery: 'task', assets: [] })
+  }
+
+  /** Puts an accepted order back into the folder, see reenter. Nothing is sent, asked or fetched here. */
+  async function restore(userId: number, key: GenerationKey, remembered: GenerationRequest): Promise<GenerationRequest> {
+    const desk = deskFor(userId)
+    await open(desk)
+    requireEvidence(!desk.active.has(keyOf(key)))
+    return effective(desk, await locked(desk, (store) => reenter(desk, store, key, remembered)))
+  }
+
+  /**
    * Saves or fetches a result that is already paid for. There is no way to send
-   * a generation from here. Two clicks share one attempt.
+   * a generation from here. Two clicks share one attempt. `task` throws
+   * GenerationTaskFailed only when the server itself says the task failed.
+   * `remembered` is the order as it was before its folder was lost, see reenter.
    */
   function recover(userId: number, key: GenerationKey, sources: {
     task?(taskId: string, signal: AbortSignal): Promise<GenerationContent[]>
     download?(url: string, signal: AbortSignal): Promise<{ status: number; files: GenerationContent[] }>
-  } = {}): Promise<GenerationRequest> {
+  } = {}, remembered?: GenerationRequest): Promise<GenerationRequest> {
     const desk = deskFor(userId)
     const id = keyOf(key)
     const running = desk.recovering.get(id)
@@ -696,8 +749,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     const work = (async () => {
       await open(desk)
       requireEvidence(!desk.active.has(id))
-      const saved = await locked(desk, (store) => store.readRequest(key))
-      requireEvidence(saved)
+      const saved = await locked(desk, (store) => reenter(desk, store, key, remembered))
       if (saved.phase === 'saved') return saved
       const request = effective(desk, saved)
       const held = desk.volatile.get(id)
@@ -716,11 +768,18 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         return keep(desk, request, reply.files)
       }
       if (request.recovery === 'task' && request.taskId && sources.task) {
-        const files = await sources.task(request.taskId, signal)
+        const open = request.phase === 'pending_reconcile'
+        let files: GenerationContent[]
+        try { files = await sources.task(request.taskId, signal) } catch (error) {
+          // Only the server's own word ends an open order. Anything else, a refused check included, leaves it to be asked again.
+          if (!(error instanceof GenerationTaskFailed) || !open || request.assets.length) throw error
+          desk.session.assertCurrent()
+          return record(desk, request, () => ({ phase: 'failed_unverified', recovery: null }))
+        }
         desk.session.assertCurrent()
         const result = await keep(desk, request, files)
         // Its outcome was still open when the run went on. A result that is already there was counted then.
-        if (request.phase === 'pending_reconcile' && result.phase === 'saved') await countFetchedTask(desk, key)
+        if (open && result.phase === 'saved') await countFetchedTask(desk, key)
         return result
       }
       if (request.recovery !== saved.recovery || request.phase !== saved.phase) {
@@ -769,11 +828,23 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     return update(desk, key, (request) => ({ recheckCount: request.recheckCount + 1, nextCheckAt }))
   }
 
+  /** A number that the disk would not take when it came is written with the next look at its project. Quitting must not cost it. */
+  async function writeHeldIds(desk: Desk, store: GenerationStore, requests: readonly GenerationRequest[]): Promise<void> {
+    for (const request of requests) {
+      const known = withHeldIds(desk, request)
+      if (known.taskId === request.taskId || desk.active.has(keyOf(request))) continue
+      await saveRequest(desk, store, request, known)
+      const held = desk.volatile.get(keyOf(request))
+      if (held && !held.files && !held.url) desk.volatile.delete(keyOf(request))
+    }
+  }
+
   async function list(userId: number, projectId: string): Promise<{ requests: GenerationRequest[]; damaged: number }> {
     const desk = deskFor(userId)
     await open(desk)
     return reconciled(desk, async (store) => {
       const { requests, damaged } = await project(desk, store, projectId)
+      await writeHeldIds(desk, store, [...requests.values()]).catch(() => desk.session.assertCurrent())
       return {
         requests: [...requests.values()].map((request) => effective(desk, request)), damaged: damaged + (desk.orphans.get(projectId) ?? 0),
       }
@@ -789,7 +860,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   }
 
   return {
-    generate, recover, settle, noteRecheck, list,
+    generate, recover, restore, settle, noteRecheck, list,
     /** For works made outside a canvas project, such as the image page. */
     standaloneProject: (userId: number) => locked(deskFor(userId), (store) => store.standaloneProject()),
     inspectRun: (userId: number, runId: string) => locked(deskFor(userId), (store) => store.readRun(runId)),
@@ -807,7 +878,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     /** Works, or the task numbers needed to fetch them, that would be gone for good after quitting. */
     countUnsavedResults: () => {
       // An earlier login of the same person that still has something on its way shares this list with the current one.
-      const lists = new Set([...desks.values()].map((desk) => desk.volatile))
+      const lists = new Set([...[...desks.values()].map((desk) => desk.volatile), ...late.values()])
       return [...lists].reduce((total, list) => total + list.size, 0)
     },
   }

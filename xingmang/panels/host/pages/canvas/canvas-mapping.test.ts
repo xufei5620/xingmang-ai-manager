@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CanvasGenerationOptions, CanvasOutput, CanvasTurn } from '../../../../core/canvas-contract'
 import { startHistory } from '../../../pages/canvas/board/board-history'
 import {
-  createBoardPainter, describeDay, latestKitOutputs, listVersions, pendingEdits, resolveChoice, settleSelections, toCanvasEntries, toClassicBoards, toGenerationOutput, toGenerationTurns, toKitItems, toNodeResult,
+  createBoardPainter, describeDay, describeDuration, latestKitOutputs, listVersions, pendingEdits, resolveChoice, resolveVideoShape, settleSelections, toCanvasEntries, toClassicBoards, toGenerationOutput, toGenerationTurns, toKitItems, toNodeResult,
+  toVideoTurns,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
@@ -105,7 +106,7 @@ describe('canvas mapping', () => {
 
   it('hands the board the very same nodes until something about them changes', () => {
     const urls = new Map([['x', 'one']])
-    const paint = createBoardPainter((assetId) => urls.get(assetId ?? ''), () => undefined)
+    const paint = createBoardPainter((assetId) => urls.get(assetId ?? ''), () => undefined, () => undefined)
     const node = { id: 'a', kind: 'image' as const, title: '', x: 0, y: 0, width: 1, height: 1 }
     const history = startHistory({ nodes: [{ ...node, assetId: 'x' }, { ...node, id: 'b', assetId: 'y' }], edges: [] })
     const first = paint(history)
@@ -199,5 +200,33 @@ describe('canvas pictures', () => {
     pictures.lookAgain()
     await vi.waitFor(() => expect(pictures.get('a', 'thumbnail')).toEqual(image('a')))
     expect(fetchImage).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('canvas mapping, video', () => {
+  it('writes how long a clip is the way players do', () => {
+    expect([0.2, 5.04, 9.6, 61].map(describeDuration)).toEqual(['0:01', '0:05', '0:10', '1:01'])
+  })
+
+  it('takes only a shape the main program knows, never the nearest one', () => {
+    expect(resolveVideoShape('9:16', 10)).toEqual({ ratio: '9:16', seconds: 10 })
+    expect(resolveVideoShape('4:3', 10)).toBeNull()
+    expect(resolveVideoShape('16:9', 6)).toBeNull()
+    expect(resolveVideoShape(undefined, 5)).toBeNull()
+  })
+
+  it('shows a clip with its cover and address once it is made, and what it was made from', () => {
+    const turn: CanvasTurn = {
+      turnId: 't', place: 'video', createdAt: '2026-12-26T02:00:00.000Z', prompt: '跑鞋', modelId: 'm', modelName: 'MiniMax H3 Base', ratio: '16:9', referenceAssetIds: ['first'],
+      video: { seconds: 10, firstFrameAssetId: 'first' }, outputs: [{ outputId: 'o', status: 'done', assetId: 'film' }],
+    }
+    const clip = (assetId: string | undefined) => assetId === 'film' ? { mediaUrl: 'xingmang-asset://canvas-video/film', durationSeconds: 9.6 } : undefined
+    expect(toVideoTurns([turn], (assetId) => assetId && `picture-${assetId}`, clip)).toEqual([{
+      id: 't', prompt: '跑鞋', detail: 'MiniMax H3 Base，10 秒', posterUrl: 'picture-film', videoUrl: 'xingmang-asset://canvas-video/film', durationLabel: '0:10',
+      firstFrameUrl: 'picture-first', output: { id: 'o', status: 'done', url: 'picture-film' },
+    }])
+    const [failed] = toVideoTurns([{ ...turn, outputs: [{ outputId: 'o', status: 'failed', charge: 'unknown' }] }], () => undefined, clip)
+    expect(failed.posterUrl).toBeUndefined()
+    expect(failed.output).toEqual({ id: 'o', status: 'failed', charge: 'unknown', message: undefined })
   })
 })

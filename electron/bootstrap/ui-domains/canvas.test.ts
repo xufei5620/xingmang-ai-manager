@@ -1,49 +1,168 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { canvasFixture, solidPng } from '../../canvas-projects/canvas-fixture.test-support'
 import { dataOf } from '../../canvas-projects/canvas-service.test-support'
-import { createCanvasRuntime } from './canvas'
+import type { CanvasVideoSender } from '../../canvas-projects/canvas-video-sender'
+import * as safeLocalData from '../../safe-local-data'
+import { until } from '../../until.test-support'
+import { createCanvasRuntime, resolveCanvasVideoTrial } from './canvas'
 import type { UiDomainEnvironment } from './types'
 
 const electron = vi.hoisted(() => ({
-  root: '', showOpenDialog: vi.fn(), showSaveDialog: vi.fn(),
+  root: '', version: '1.0.0', showOpenDialog: vi.fn(), showSaveDialog: vi.fn(),
   image: { isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }) },
 }))
 vi.mock('electron', () => ({
-  app: { getAppPath: () => electron.root, getVersion: () => '1.0.0', isPackaged: false },
+  app: { getAppPath: () => electron.root, getVersion: () => electron.version, isPackaged: false },
   clipboard: {}, dialog: { showOpenDialog: electron.showOpenDialog, showSaveDialog: electron.showSaveDialog },
   nativeImage: { createFromBuffer: () => electron.image },
 }))
 
 beforeEach(() => {
   electron.root = path.resolve(__dirname, '../../..')
+  electron.version = '1.0.0'
   electron.showOpenDialog.mockReset()
   electron.showSaveDialog.mockReset()
 })
 
-async function fixture() {
+async function fixture(canvasVideoSender: CanvasVideoSender | null = null) {
   const stored = await canvasFixture()
   const realm = () => ({
-    captureRecovery: stored.capture, generationDesk: stored.openDesk(), canvasPictureSender: { send: vi.fn(), download: vi.fn() },
-    listImageGroups: vi.fn(async () => []), chatCredentials: { prepareGroup: vi.fn(async () => ({ models: [] })) },
+    captureRecovery: stored.capture, generationDesk: stored.openDesk(), canvasPictureSender: { send: vi.fn(), download: vi.fn() }, canvasVideoSender,
+    listImageGroups: vi.fn(async () => [{ name: '视频', ratio: 1 }]), chatCredentials: { prepareGroup: vi.fn(async () => ({ models: ['minimax-h3-base'] })) },
     canvasProjects: { listTransferable: vi.fn(async () => []) }, canvasProjectAssets: { readImageOwned: vi.fn() },
   })
   const current = { realm: realm() }
   const currentBusiness = vi.fn(() => current.realm)
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const runtime = createCanvasRuntime({
-    platform: 'win32', runtimeLog, userDataDirectory: stored.userData, mainWindow: () => null, currentBusiness,
+    platform: 'win32', runtimeLog, accountSessionReady: Promise.resolve(), userDataDirectory: stored.userData, mainWindow: () => null, currentBusiness,
     captureAccount: () => ({ lease: { siteId: 'xm', userId: stored.state.userId, sessionRevision: stored.state.revision }, isCurrent: () => true }),
-  } as unknown as UiDomainEnvironment)
+  } as unknown as UiDomainEnvironment, canvasVideoSender ? { video: true } : undefined)
   return { stored, runtime, current, currentBusiness, runtimeLog, realm }
 }
 
 describe('canvas runtime', () => {
+  it('opens video in the 0.9 test packages only, and nowhere that reaches customers', async () => {
+    for (const version of ['0.9.0', '0.9.12', '0.9.3-beta.1']) expect(resolveCanvasVideoTrial(version)).toBe(true)
+    for (const version of ['0.2.28', '0.90.0', '1.0.0', '1.0.9', '10.9.0', '1.0.0-0.9.1', '']) expect(resolveCanvasVideoTrial(version)).toBeUndefined()
+    const shown = async (version: string) => {
+      electron.version = version
+      const { runtime } = await fixture()
+      const { features } = dataOf(await runtime.service.getOverview())
+      runtime.dispose?.()
+      return features.video
+    }
+    expect(await shown('0.9.12')).toBe(true)
+    expect(await shown('1.0.0')).toBe(false)
+  })
+
   it('touches neither the account nor the disk until it is first used', async () => {
     const f = await fixture()
+    expect(f.runtime.activeWork?.()).toEqual([
+      { label: '画布生成', count: 0, mayCost: true }, { label: '画布图片处理', count: 0, mayCost: false }, { label: '等待取回的视频', count: 0, mayCost: false },
+    ])
+    // Video is not switched on: nothing that would fetch an earlier clip may even look at the account.
+    await Promise.resolve()
+    f.runtime.online?.()
+    f.runtime.resumed?.()
+    f.runtime.prepareToQuit?.()
+    f.runtime.quitAborted?.()
     expect(f.currentBusiness).not.toHaveBeenCalled()
-    expect(f.runtime.activeWork?.()).toEqual([{ label: '画布生成', count: 0, mayCost: true }, { label: '画布图片处理', count: 0, mayCost: false }])
     f.runtime.dispose?.()
+  })
+
+  it('asks for a paid video again only once quitting is called off or the account has settled', async () => {
+    const collect = vi.fn<CanvasVideoSender['collect']>((_task, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
+    }))
+    const send = vi.fn<CanvasVideoSender['send']>(async (_request, context) => {
+      await context.note({ taskId: 'task-1' })
+      return { reply: { kind: 'task' } }
+    })
+    const { runtime } = await fixture({ send, collect })
+    const waiting = () => runtime.activeWork?.().find(({ label }) => label === '等待取回的视频')
+    const asked = (times: number) => until(() => expect(collect).toHaveBeenCalledTimes(times))
+    const still = () => until(() => expect(waiting()).toMatchObject({ count: 0 }))
+    dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
+    await asked(1)
+    // Leaving loses nothing: the server has the order and the number is on disk.
+    expect(waiting()).toEqual({ label: '等待取回的视频', count: 1, mayCost: false })
+    runtime.online?.()
+    runtime.resumed?.()
+
+    await runtime.prepareToQuit?.()
+    await still()
+    runtime.online?.()
+    runtime.resumed?.()
+    runtime.transitionSettled?.()
+    await runtime.service.listTurns({ place: 'video' })
+    expect(waiting()).toMatchObject({ count: 0 })
+    await runtime.quitAborted?.()
+    await asked(2)
+
+    await runtime.quiesce?.()
+    await still()
+    runtime.online?.()
+    await runtime.service.listTurns({ place: 'video' })
+    expect(collect).toHaveBeenCalledTimes(2)
+    runtime.transitionSettled?.()
+    await asked(3)
+
+    runtime.dispose?.()
+    await still()
+    runtime.online?.()
+    await runtime.service.listTurns({ place: 'video' })
+    expect(collect).toHaveBeenCalledTimes(3)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(collect).toHaveBeenLastCalledWith({ userId: 7, group: '视频', taskId: 'task-1' }, expect.any(AbortSignal), expect.any(Function))
+  })
+
+  it('says before quitting that a clip is paid for when its number could not be kept on this computer', async () => {
+    const real = safeLocalData.writeAtomicSafeUtf8File
+    const full = vi.spyOn(safeLocalData, 'writeAtomicSafeUtf8File').mockImplementation(async (file, ...rest) => {
+      if (file.includes('canvas-videos')) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      return real(file, ...rest)
+    })
+    const send = vi.fn<CanvasVideoSender['send']>(async (_request, context) => {
+      await context.note({ taskId: 'task-1' })
+      return { reply: { kind: 'task' } }
+    })
+    const { runtime, runtimeLog } = await fixture({ send, collect: () => Promise.reject(new Error('offline')) })
+    const waiting = () => runtime.activeWork?.().find(({ label }) => label === '等待取回的视频')
+    dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
+    // Also when nobody is fetching it at the moment.
+    await until(() => expect(runtimeLog.exception).toHaveBeenCalledWith('canvas', 'canvas.video.not-fetched', expect.any(Error)))
+    expect(waiting()).toEqual({ label: '等待取回的视频', count: 1, mayCost: true })
+    full.mockRestore()
+    await runtime.service.listTurns({ place: 'video' })
+    await until(() => expect(waiting()).toMatchObject({ mayCost: false }))
+    runtime.dispose?.()
+  })
+
+  it.each(['quiesce', 'prepareToQuit'] as const)('%s waits until a paid order has its number', async (leave) => {
+    let answer!: () => void
+    const answered = new Promise<void>((resolve) => { answer = resolve })
+    const send = vi.fn<CanvasVideoSender['send']>(async (_request, context) => {
+      await answered
+      await context.note({ taskId: 'task-1' })
+      return { reply: { kind: 'task' } }
+    })
+    const collect = vi.fn<CanvasVideoSender['collect']>()
+    const { runtime, stored } = await fixture({ send, collect })
+    dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
+    await until(() => expect(send).toHaveBeenCalledOnce())
+    let left = false
+    const leaving = Promise.resolve(runtime[leave]?.()).then(() => { left = true })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(left).toBe(false)
+    answer()
+    await leaving
+    const desk = stored.openDesk()
+    expect((await desk.list(7, await desk.standaloneProject(7))).requests).toMatchObject([{ recovery: 'task', taskId: 'task-1' }])
+    expect(collect).not.toHaveBeenCalled()
+    runtime.dispose?.()
   })
 
   it('offers the bundled template and opens it as a new board', async () => {

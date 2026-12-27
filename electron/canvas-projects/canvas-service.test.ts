@@ -137,6 +137,23 @@ describe('canvas service: generating pictures', () => {
     expect(output.customerMessage).not.toMatch(/safety|rejected/)
   })
 
+  it('makes a refused picture again without asking, as before: only clips ask about those', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    for (const code of [400, 429]) {
+      fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: '尺寸不支持' } }, code))
+      await service.generateImages(draw())
+      await fixture.idle(host)
+      const { outputs: [refused] } = lastTurn(events)
+      expect(refused).toMatchObject({ status: 'failed', charge: 'unknown' })
+      fixture.relay.mockResolvedValueOnce(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+      dataOf(await service.generateImages(draw({ retryOutputId: refused.outputId })))
+      await fixture.idle(host)
+      expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'done' })
+    }
+    expect(fixture.relay).toHaveBeenCalledTimes(4)
+  })
+
   it('stops only what is still waiting in line', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()
@@ -220,7 +237,7 @@ describe('canvas service: generating pictures', () => {
     const { service, host, events } = fixture.open()
     const { assetId } = dataOf(await service.importPictureBytes({ name: '杯子.png', bytes: await fixture.picture(20, 10) }))
     const { workId } = dataOf(await service.upscalePicture({ assetId, factor: 2 }))
-    expect(host.activeWork()).toEqual({ paid: 0, local: 1 })
+    expect(host.activeWork()).toEqual({ paid: 0, local: 1, videos: 0, unwritten: 0 })
     fixture.login.switching = true
     host.stop()
     await fixture.idle(host)

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { createAiVideoService, type RecoveryVideoFetch } from './ai-video-service'
+import { AiVideoTaskFailed, createAiVideoService, type RecoveryVideoFetch } from './ai-video-service'
 import type { StoredAiVideoTask } from './ai-video-task-store'
 
 const task: StoredAiVideoTask = Object.freeze({
@@ -63,7 +63,7 @@ function fixture(answer: (url: string) => Response | Promise<Response>) {
   }
   return {
     run: (source = task) => get(source, controller.signal, assertCurrent),
-    stream: (write: (chunk: Buffer) => Promise<void>) => get(task, controller.signal, assertCurrent, write),
+    stream: (write: (chunk: Buffer) => Promise<void>, beforeDownload?: () => Promise<void>) => get(task, controller.signal, assertCurrent, write, beforeDownload),
     switchBack: () => { revision += 2 },
     controller, urls, readRecoveryKey, dnsLookup,
   }
@@ -100,6 +100,34 @@ describe('read-only recovery video fetch', () => {
     const f = fixture(answer)
     await expect(f.run()).rejects.toThrow()
     expect(f.urls).toEqual([poll])
+  })
+
+  it('tells the server giving up from everything else that ends the wait', async () => {
+    for (const [status, over] of [['failed', true], ['cancelled', true], ['exploded', false]] as const) {
+      const f = fixture(() => completed({ status, error: { message: '内容不符合要求' } }))
+      const error: unknown = await f.run().catch((reason: unknown) => reason)
+      expect([status, error instanceof AiVideoTaskFailed]).toEqual([status, over])
+    }
+    for (const status of [401, 403, 404]) {
+      const refused: unknown = await fixture(() => Response.json({ error: { message: 'gone' } }, { status })).run().catch((reason: unknown) => reason)
+      expect([status, refused instanceof AiVideoTaskFailed]).toEqual([status, false])
+    }
+  })
+
+  it('downloads only after the caller is ready for the bytes, and stops waiting for it when cancelled', async () => {
+    const f = fixture((url) => url === content ? clip() : completed())
+    const seen: string[][] = []
+    await f.stream(async () => undefined, async () => { seen.push([...f.urls]) })
+    expect(seen).toEqual([[poll]])
+    expect(f.urls).toEqual([poll, content])
+
+    const g = fixture((url) => url === content ? clip() : completed())
+    const stopped = g.stream(async () => undefined, () => {
+      queueMicrotask(() => g.controller.abort(new Error('停下了')))
+      return new Promise<void>(() => undefined)
+    })
+    await expect(stopped).rejects.toThrow('停下了')
+    expect(g.urls).toEqual([poll])
   })
 
   it.each([

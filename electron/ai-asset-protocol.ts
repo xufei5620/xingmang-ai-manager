@@ -1,6 +1,7 @@
 import type { ActiveIdentityReader } from './active-identity'
 import { assetThumbnailVersion, parseAssetThumbnailPath, type AssetThumbnailSizeName } from './asset-thumbnail'
 import { parseSingleByteRange, type ByteRange } from './byte-range'
+import { isRecoveryUuid } from './recovery-inbox-v1'
 
 export type AiAssetProtocolMediaKind = 'image' | 'video' | 'audio'
 
@@ -24,12 +25,28 @@ export interface AiAssetProtocolOptions {
       asset: { mimeType: string }
     }>
   }
+  /**
+   * 1.0 画布的视频，存在客户选的素材文件夹里，编号是另一种写法。跟 readOwnedVideoRange 一样只读要的那一段；
+   * 是不是这个账号的、有没有被换成指向外面的、是不是 MP4 都由它查，有一样不对就抛错。
+   */
+  canvasVideos: {
+    readOwnedRange(userId: number, assetId: string, select: (totalBytes: number) => ByteRange | null): Promise<{
+      bytes: Buffer
+      totalBytes: number
+      asset: { mimeType: string }
+    }>
+  }
   thumbnails: {
     resolve(userId: number, assetId: string, kind: 'image' | 'video', size: AssetThumbnailSizeName): Promise<{
       bytes: Buffer
       mimeType: string
     } | null>
   }
+}
+
+/** 1.0 画布的视频在界面里播放用的地址，只有编号。读的时候才核对是不是当前账号的。 */
+export function buildCanvasVideoUrl(assetId: string): string {
+  return `xingmang-asset://canvas-video/${assetId}`
 }
 
 function emptyResponse(status: number, headers: Record<string, string> = {}): Response {
@@ -47,12 +64,12 @@ export function createAiAssetProtocolHandler(options: AiAssetProtocolOptions): (
     try {
       const url = new URL(request.url)
       if (url.protocol !== 'xingmang-asset:' || url.port || url.username || url.password || url.search || url.hash
-        || !['image', 'video', 'audio', 'thumb'].includes(url.hostname)) return emptyResponse(404)
+        || !['image', 'video', 'audio', 'thumb', 'canvas-video'].includes(url.hostname)) return emptyResponse(404)
       if (request.method !== 'GET' && request.method !== 'HEAD') return emptyResponse(405, { Allow: 'GET, HEAD' })
       if (request.signal.aborted) return emptyResponse(404)
       const thumbnail = url.hostname === 'thumb' ? parseAssetThumbnailPath(url.pathname) : null
       const assetId = url.hostname === 'thumb' ? thumbnail?.assetId : decodeURIComponent(url.pathname.replace(/^\//, ''))
-      if (!assetId || !/^[A-Za-z0-9_-]{43}$/.test(assetId)
+      if (!assetId || !(url.hostname === 'canvas-video' ? isRecoveryUuid(assetId) : /^[A-Za-z0-9_-]{43}$/.test(assetId))
         || (url.hostname === 'thumb' && thumbnail?.version !== assetThumbnailVersion)) return emptyResponse(404)
 
       const identity = options.identities.read()
@@ -94,8 +111,10 @@ export function createAiAssetProtocolHandler(options: AiAssetProtocolOptions): (
       let mimeType: string
       let totalBytes: number
       let body: Buffer
-      if (url.hostname === 'video') {
-        const owned = await options.assets.readOwnedVideoRange(userId, assetId, select)
+      if (url.hostname === 'video' || url.hostname === 'canvas-video') {
+        const owned = url.hostname === 'video'
+          ? await options.assets.readOwnedVideoRange(userId, assetId, select)
+          : await options.canvasVideos.readOwnedRange(userId, assetId, select)
         totalBytes = owned.totalBytes
         body = owned.bytes
         mimeType = owned.asset.mimeType

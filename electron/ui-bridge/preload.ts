@@ -202,7 +202,7 @@ const uiDomainMethods = {
     'getOverview', 'listProjects', 'createProject', 'openProject', 'saveProject', 'renameProject', 'duplicateProject',
     'deleteProject', 'restoreProject', 'listClassicProjects', 'importClassicProject', 'listAssets', 'getAssetImage',
     'importPictures', 'importPictureBytes', 'exportPictures', 'removeAsset', 'restoreAsset', 'getGenerationOptions',
-    'listTurns', 'generateImages', 'editImage', 'generateKit', 'stopTurn', 'checkOutput', 'cropPicture',
+    'listTurns', 'generateImages', 'editImage', 'generateKit', 'generateVideo', 'stopTurn', 'checkOutput', 'cropPicture',
     'cutoutPicture', 'upscalePicture', 'listTemplates', 'useTemplate', 'saveTemplate', 'deleteTemplate', 'listPrompts',
     'savePrompt', 'setPromptFavorite', 'deletePrompt', 'planPictures',
   ],

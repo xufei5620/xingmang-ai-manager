@@ -106,6 +106,8 @@ export interface AgentsPageProps {
   moreTools: ReadonlyArray<MoreTool>
   /** 开着详情的那一个，不给就是没开。 */
   openToolId?: string
+  /** 从首页点「去安装」过来的是哪一个：翻到它的卡片，停在那颗按钮上。 */
+  arrivedToolId?: string
   /** 能选装到哪个盘时才给；主程序先挑好剩余空间最大的那个。 */
   drives?: ReadonlyArray<AgentChoice>
   driveId?: string

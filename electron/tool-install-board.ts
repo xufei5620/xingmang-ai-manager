@@ -9,7 +9,7 @@ import path from 'node:path'
 import { isRecord } from './input-guards'
 import type { InstallCancellationOutcome } from './install-cancellation'
 import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
-import { AGENT_TOOL_IDS, type AgentInstallStep, type AgentToolId } from './ui-bridge/core/agents-contract'
+import { AGENT_TOOL_IDS, type AgentInstallStep, type AgentToolFailure, type AgentToolId } from './ui-bridge/core/agents-contract'
 
 const label = '工具安装记录'
 const maxBytes = 4 * 1024
@@ -36,8 +36,11 @@ export interface ToolInstallEntry extends ToolInstallProgress {
 export interface ToolInstallRun {
   report(change: Partial<ToolInstallProgress>): void
   /** 有结果了：装好、没装成、取消都算。叫几次都行。不给 `installed` 就当是装好了。 */
-  finish(installed?: boolean): void
+  finish(installed?: boolean, failure?: ToolInstallFailure): void
 }
+
+/** 「AI 智能体」那一页没装成的原因。只留在内存里：那一页的那句话也是这样，重开软件就没有了。 */
+export type ToolInstallFailure = Pick<AgentToolFailure, 'reason' | 'detail' | 'diskSpace'>
 
 /** 停没停下来照实说；停不下来时带着能给客户看的原因。 */
 export type ToolInstallCancel = () => InstallCancellationOutcome | Promise<InstallCancellationOutcome>
@@ -55,6 +58,10 @@ export interface ToolInstallBoard {
   interrupted(id: AgentToolId): boolean
   /** 客户明确点过取消。和退出时没装完分开记。 */
   deepSeekCancelled(): boolean
+  /** 上一次没装成、还没再装过，是什么原因。取消的不算。 */
+  failure(id: AgentToolId): ToolInstallFailure | null
+  /** 那一页把那句失败收掉了（客户点了「重新检测」）。 */
+  clearFailure(id: AgentToolId): void
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(id: AgentToolId): void
   /** `stopped`：刚有结果，没装成或者取消了。 */
@@ -94,6 +101,7 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
   const preparations = new Map<AgentToolId, ToolInstallPreparation>()
   const initial = readInstalls(options.filePath)
   const leftovers = new Set(initial.tools)
+  const failures = new Map<AgentToolId, ToolInstallFailure>()
   let deepSeekCancelled = initial.deepSeekCancelled
   let deepSeekRun = 0
   const listeners = new Set<(id: AgentToolId, stopped: boolean) => void>()
@@ -137,6 +145,7 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
       }
       running.set(id, held)
       leftovers.delete(id)
+      failures.delete(id)
       save()
       announce(id)
       return {
@@ -148,9 +157,10 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
           held.entry = next
           announce(id)
         },
-        finish(installed = true) {
+        finish(installed = true, failure) {
           if (running.get(id) !== held) return
           running.delete(id)
+          if (!installed && failure) failures.set(id, failure)
           if (installed && id === 'deepseek') {
             deepSeekRun += 1
             deepSeekCancelled = false
@@ -181,9 +191,14 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
     },
     interrupted: (id) => leftovers.has(id) && !running.has(id),
     deepSeekCancelled: () => deepSeekCancelled,
+    failure: (id) => failures.get(id) ?? null,
+    clearFailure(id) {
+      if (failures.delete(id)) announce(id)
+    },
     forget(id) {
       const clear = id === 'deepseek' && deepSeekCancelled
-      if (!leftovers.delete(id) && !clear) return
+      const failed = failures.delete(id)
+      if (!leftovers.delete(id) && !clear && !failed) return
       if (clear) deepSeekCancelled = false
       save()
       announce(id)

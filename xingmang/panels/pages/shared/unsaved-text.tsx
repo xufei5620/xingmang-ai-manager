@@ -63,11 +63,16 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
   }
 }
 
-/** 页面和设置各用一份：关设置时不问底下那一页，换页面时不问设置。 */
+/** 页面和设置各用一份：关设置时不问底下那一页，换页面时不问设置。退出登录、重启这类两处都要问，用 `joinLeaveGuards`。 */
 export function useUnsavedTextGuard(): { readonly tracker: UnsavedTextTracker; readonly question: ReactNode } {
   const [asking, setAsking] = useState<Asking | null>(null)
   const [tracker] = useState(() => createTracker(setAsking))
   return { tracker, question: asking && <UnsavedTextDialog label={asking.label} onLeave={asking.leave} onStay={() => setAsking(null)} /> }
+}
+
+/** 盖在页面上的那一层用：写了一半的只记自己的；要连底下那一页一起离开时，两处挨个问，都答应了才走。 */
+export function joinLeaveGuards(own: UnsavedTextTracker, underneath: UnsavedTextTracker): UnsavedTextTracker {
+  return { track: own.track, guard: (leave) => own.guard(() => underneath.guard(leave)) }
 }
 
 export function UnsavedTextProvider({ tracker, children }: { tracker: UnsavedTextTracker; children: ReactNode }) {

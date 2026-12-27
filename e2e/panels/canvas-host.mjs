@@ -16,7 +16,7 @@ function installFakeBridge() {
   const change = (next) => { Object.assign(disk, next); sessionStorage.setItem('canvas-host-disk', JSON.stringify(disk)) }
   change({})
   const calls = []
-  const listeners = { account: new Set(), closeWindow: new Set(), storage: new Set() }
+  const listeners = { account: new Set(), closeWindow: new Set(), storage: new Set(), canvas: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -43,6 +43,16 @@ function installFakeBridge() {
   const snapshotOf = (project) => ({ ...project, revision: revisionOf(project.document) })
   const find = (projectId) => disk.projects.find((project) => project.projectId === projectId && project.place === disk.place)
   const missing = () => fail('NOT_FOUND', '没有找到这个画布，可能已经删掉了。')
+  const picture = (assetId, title) => ({ assetId, kind: 'image', title, origin: 'generated', width: 320, height: 180, createdAt: new Date().toISOString() })
+  const putTurn = (turn) => change({ video: { ...disk.video, turns: [...disk.video.turns.filter(({ turnId }) => turnId !== turn.turnId), turn] } })
+  /** 最后那一段变成什么样，跟主进程一样整轮发一次。 */
+  const settleVideo = (output) => {
+    const last = disk.video.turns.at(-1)
+    const turn = { ...last, outputs: [{ ...last.outputs[0], ...output }] }
+    putTurn(turn)
+    emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn })
+  }
+  const readModels = () => { disk.video.modelsUnread = false }
   let unsavedBoardCount = 0
   let failDrafts = () => undefined
   const draftsUnreadable = new Promise((resolve) => { failDrafts = () => resolve(fail('READ_FAILED', '没有读到')) })
@@ -86,16 +96,33 @@ function installFakeBridge() {
       list: async () => ok({ ready: ['canvas', 'closeWindow', 'storage'], failed: [] }),
       forSession: () => ({
         canvas: {
-          getOverview: async () => ok({ features: { image: true, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: disk.folder === 'ready', maximumNodes: 500 }),
-          getGenerationOptions: async () => ok({ image: [], video: [] }),
+          getOverview: async () => ok({ features: { image: true, video: Boolean(disk.video), kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: disk.folder === 'ready', maximumNodes: 500 }),
+          getGenerationOptions: async () => disk.video?.modelsUnread ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。') : ok({ image: [], video: disk.video?.providers ?? [], ...(disk.video?.unavailable ? { videoUnavailable: disk.video.unavailable } : {}) }),
           listProjects: onDisk(async () => ok(disk.projects.filter(({ place }) => place === disk.place).map(summary).reverse())),
           listClassicProjects: async () => ok([]),
-          listTurns: async () => ok([]),
-          listTemplates: async () => ok([]),
-          listAssets: async () => ok({ assets: [] }),
+          listTurns: async ({ place }) => ok(place === 'video' ? disk.video?.turns ?? [] : []),
+          generateVideo: record('generateVideo', async ({ clientRequestId, prompt, ratio, seconds, resolution, firstFrameAssetId, retryOutputId, startNew }) => {
+            // 跟主进程一样：扣没扣还说不准的那一段，没说「重新生成」不收。
+            const earlier = disk.video.turns.flatMap(({ outputs }) => outputs).find(({ outputId }) => outputId === retryOutputId)
+            if (earlier?.charge === 'unknown' && !startNew) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
+            const turn = {
+              turnId: clientRequestId, place: 'video', createdAt: new Date().toISOString(), prompt, modelId: 'h3', modelName: 'MiniMax H3 Base', ratio, resolution, referenceAssetIds: [],
+              video: { seconds, ...(firstFrameAssetId ? { firstFrameAssetId } : {}) }, outputs: [{ outputId: crypto.randomUUID(), status: 'running' }],
+            }
+            putTurn(turn)
+            return ok(turn)
+          }),
+          checkOutput: record('checkOutput', async () => ok(disk.video.turns.at(-1))),
           getAssetImage: async ({ assetId }) => disk.picturesElsewhere
             ? fail('PICTURE_ELSEWHERE', '图片在原来的素材文件夹里，接上那块硬盘后再试。')
-            : ok({ assetId, dataUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=', width: 240, height: 180 }),
+            : disk.video
+              ? disk.video.gone?.includes(assetId) ? fail('NOT_FOUND', '没有找到这段视频，可能已经移走了。') : ok({ assetId, dataUrl: disk.video.cover, width: 320, height: 180, ...(assetId.startsWith('film') ? { video: { mediaUrl: disk.video.film, durationSeconds: 5 } } : {}) })
+              : ok({ assetId, dataUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=', width: 240, height: 180 }),
+          importPictures: record('importPictures', async () => ok({ assets: [picture('frame-1', '首帧图')], skipped: 0 })),
+          importPictureBytes: record('importPictureBytes', async ({ name, bytes }) => ok({ ...picture('grabbed', name), bytes: bytes.length })),
+          exportPictures: record('exportPictures', async ({ assetIds }) => ok({ saved: assetIds.length, failed: 0 })),
+          listTemplates: async () => ok([]),
+          listAssets: async () => ok({ assets: disk.video?.turns.flatMap(({ prompt, outputs }) => outputs.flatMap(({ assetId }) => assetId ? [{ ...picture(assetId, prompt), kind: 'video', durationSeconds: 5 }] : [])) ?? [] }),
           createProject: writing(async ({ name }) => {
             const project = { projectId: crypto.randomUUID(), place: disk.place, name: name ?? `画布 ${disk.projects.length + 1}`, updatedAt: new Date().toISOString(), document: { nodes: [], edges: [] } }
             change({ projects: [...disk.projects, project] })
@@ -110,7 +137,7 @@ function installFakeBridge() {
             change({ projects: disk.projects.map((other) => other.projectId === projectId ? saved : other) })
             return ok({ projectId, revision: revisionOf(document), updatedAt: saved.updatedAt })
           }),
-          subscribe: quiet,
+          subscribe: listen('canvas'),
         },
         closeWindow: {
           confirmShown: record('confirmShown', async () => ok({ shown: true })),
@@ -169,7 +196,7 @@ function installFakeBridge() {
   const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   /** 在登录页登好了，还是原来那个人。 */
   const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
-  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts }
+  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo, readModels }
 }
 
 export default function register({ check, open, visit }) {
@@ -898,5 +925,276 @@ export default function register({ check, open, visit }) {
     const [, moved] = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects)
     assert.deepEqual([moved.place, moved.name], ['D 盘 · 星芒AI素材', '画布 1'])
     await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[1].document.nodes.length === 2)
+  })
+
+  // ---- 生成视频。正式版里入口还关着，这里用假接口打开来测。 ----
+
+  const videoProviders = [
+    { id: 'minimax', name: 'MiniMax', logo: 'minimax', lastFrame: true, models: [{ id: 'h3', name: 'H3 Base', resolutions: ['480p', '720p'], tasks: ['video'] }] },
+    { id: 'grok', name: 'Grok', logo: 'grok', models: [{ id: 'imagine', name: 'Grok Imagine Video', resolutions: [], tasks: ['video'] }] },
+  ]
+  const hostPage = '**/xingmang/panels/host/index.html'
+
+  /** 现画一小段能放的片子，左边红右边蓝。测试用的浏览器放不了 MP4，这里用 WebM。 */
+  async function recordFilm(page) {
+    const encoded = await page.evaluate(async () => {
+      const canvas = Object.assign(document.createElement('canvas'), { width: 320, height: 180 })
+      const context = canvas.getContext('2d')
+      const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: 'video/webm;codecs=vp8' })
+      const parts = []
+      recorder.ondataavailable = ({ data }) => parts.push(data)
+      const stopped = new Promise((resolve) => { recorder.onstop = resolve })
+      recorder.start()
+      for (let frame = 0; frame < 20; frame += 1) {
+        context.fillStyle = '#e02020'
+        context.fillRect(0, 0, 160, 180)
+        context.fillStyle = '#2040e0'
+        context.fillRect(160, 0, 160, 180)
+        await new Promise((resolve) => { setTimeout(resolve, 33) })
+      }
+      recorder.stop()
+      await stopped
+      const bytes = new Uint8Array(await new Blob(parts).arrayBuffer())
+      return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''))
+    })
+    return Buffer.from(encoded, 'base64')
+  }
+
+  /** 页面只许放 xingmang-asset: 的片子，测试里没有那个协议，换成从本机这个网址读。 */
+  async function openVideoHost(page, video = {}) {
+    await open('首页5_消息')
+    const film = await recordFilm(page)
+    await page.route('**/sample-film.webm', (route) => route.fulfill({ body: film, contentType: 'video/webm', headers: { 'Accept-Ranges': 'none' } }))
+    await page.route(hostPage, async (route) => {
+      const response = await route.fetch()
+      const html = await response.text()
+      assert.match(html, /media-src xingmang-asset:;/)
+      await route.fulfill({ response, body: html.replace('media-src xingmang-asset:', "media-src 'self'") })
+    })
+    const cover = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#7a8"/></svg>').toString('base64')}`
+    await openHost(page, { video: { providers: videoProviders, turns: [], film: '/sample-film.webm', cover, ...video } })
+    await openCanvas(page)
+  }
+  async function closeVideoHost(page) {
+    await page.unroute(hostPage)
+    await page.unroute('**/sample-film.webm')
+  }
+  const videoSection = (page) => page.locator('.xm-column').getByRole('button', { name: '生成视频' })
+  const settleVideo = (page, output) => page.evaluate((next) => window.fakeHost.settleVideo(next), output)
+
+  check('a clip is ordered once, plays, gives a frame, goes to the disk and onto a board', async (page) => {
+    await openVideoHost(page)
+    try {
+      await videoSection(page).click()
+      const send = page.locator('.canvas-prompt-tools > .xm-button')
+      assert.equal(await send.isDisabled(), true)
+      await page.getByRole('button', { name: '首尾帧' }).click()
+      await page.locator('.canvas-references').getByText('首帧').waitFor()
+      await page.getByRole('textbox', { name: '描述你想生成的视频' }).fill('跑鞋慢慢旋转')
+      assert.equal(await send.getAttribute('title'), '生成 5 秒视频，按用量扣费')
+      await send.dblclick()
+      await page.locator('.canvas-video').getByText('正在生成').waitFor()
+      const [[order], ...others] = await called(page, 'generateVideo')
+      assert.deepEqual(others, [])
+      assert.deepEqual({ ...order, clientRequestId: undefined }, { clientRequestId: undefined, prompt: '跑鞋慢慢旋转', modelId: 'h3', ratio: '16:9', seconds: 5, resolution: '480p', firstFrameAssetId: 'frame-1' })
+      assert.equal(await page.getByRole('textbox', { name: '描述你想生成的视频' }).inputValue(), '')
+      assert.equal(await page.getByRole('button', { name: '停止' }).count(), 0)
+
+      await settleVideo(page, { status: 'unconfirmed' })
+      await page.locator('.canvas-video').getByText('结果待核对').waitFor()
+      await page.getByRole('button', { name: '查询结果' }).click()
+      await settleVideo(page, { status: 'unconfirmed', customerMessage: '还没有取到视频，服务端可能还在做。' })
+      await page.getByText('还没有取到视频，服务端可能还在做。').waitFor()
+
+      await settleVideo(page, { status: 'done', assetId: 'film-1' })
+      await page.locator('.canvas-video .canvas-duration').getByText('0:05').waitFor()
+      await page.getByRole('button', { name: '播放视频' }).click()
+      await page.waitForFunction(() => document.querySelector('.canvas-video video')?.currentTime > 0)
+      await page.getByRole('button', { name: '截取画面' }).dblclick()
+      await page.getByText('已截取画面，放进了「我的素材」').waitFor()
+      assert.equal((await called(page, 'importPictureBytes')).length, 1)
+      const colours = await page.evaluate(async () => {
+        const [, { name, bytes }] = window.fakeHost.calls.find(([call]) => call === 'importPictureBytes')
+        const picture = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
+        const canvas = Object.assign(document.createElement('canvas'), { width: picture.width, height: picture.height })
+        const context = canvas.getContext('2d')
+        context.drawImage(picture, 0, 0)
+        const at = (x) => [...context.getImageData(x, 90, 1, 1).data]
+        return { name, size: [picture.width, picture.height], left: at(40), right: at(280) }
+      })
+      assert.equal(colours.name, '跑鞋慢慢旋转 画面.png')
+      assert.deepEqual(colours.size, [320, 180])
+      assert.ok(colours.left[0] > 150 && colours.left[2] < 100, `left ${colours.left}`)
+      assert.ok(colours.right[2] > 150 && colours.right[0] < 100, `right ${colours.right}`)
+
+      await page.getByRole('button', { name: '导出 MP4' }).click()
+      await page.waitForFunction(() => window.fakeHost.calls.some(([call]) => call === 'exportPictures'))
+      assert.deepEqual(await called(page, 'exportPictures'), [[{ assetIds: ['film-1'] }]])
+
+      await page.getByRole('button', { name: '添加到画布' }).first().click()
+      const node = page.locator('[data-node].video')
+      await node.getByText('0:05').waitFor()
+      await node.locator('.canvas-play').click()
+      await page.waitForFunction(() => document.querySelector('[data-node] video')?.currentTime > 0)
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.assetId === 'film-1')
+      // 主程序还收不了电脑上的视频，不给一个拖不进去的空格子。
+      assert.equal(await page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '视频' }).count(), 0)
+
+      await page.locator('.xm-column').getByRole('button', { name: '我的素材' }).click()
+      await page.getByRole('radio', { name: '视频' }).or(page.getByRole('tab', { name: '视频' })).or(page.locator('.canvas-filters').getByText('视频', { exact: true })).first().click()
+      await page.getByRole('button', { name: '查看素材，跑鞋慢慢旋转' }).click()
+      const viewer = page.getByRole('dialog', { name: '查看素材' })
+      assert.equal(await viewer.getByRole('button', { name: '修改' }).count(), 0)
+      await viewer.getByRole('button', { name: '播放' }).click()
+      await page.waitForFunction(() => document.querySelector('.canvas-viewer video')?.currentTime > 0)
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('a clip that cannot be read says so, and a failed one never claims to be free', async (page) => {
+    await openVideoHost(page, { film: '/no-such-film.webm' })
+    try {
+      await videoSection(page).click()
+      await page.getByRole('textbox', { name: '描述你想生成的视频' }).fill('跑鞋')
+      await page.locator('.canvas-prompt-tools > .xm-button').click()
+      await page.locator('.canvas-video').getByText('正在生成').waitFor()
+      await settleVideo(page, { status: 'failed', charge: 'unknown' })
+      await page.locator('.canvas-video').getByText('可能已扣费，请到用量明细核对').waitFor()
+      await settleVideo(page, { status: 'done', assetId: 'film-1' })
+      await page.getByRole('button', { name: '播放视频' }).click()
+      await page.getByText('视频打不开，可能已经移走了').waitFor()
+      await page.getByRole('button', { name: '截取画面' }).click()
+      await page.getByText('没有截到画面，请看看这段视频能不能播放，再试一次。').waitFor()
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('double clicking a retry on the video page asks, and only a click on what was asked pays', async (page) => {
+    try {
+      await withinOneSecond(async () => {
+        await openVideoHost(page)
+        await videoSection(page).click()
+        await page.getByRole('textbox', { name: '描述你想生成的视频' }).fill('跑鞋')
+        await page.locator('.canvas-prompt-tools > .xm-button').click()
+        await page.locator('.canvas-video').getByText('正在生成').waitFor()
+        await settleVideo(page, { status: 'failed', charge: 'unknown' })
+        await page.locator('.canvas-video').getByRole('button', { name: '重试' }).waitFor()
+        await stopClicking(page)
+      }, async () => {
+        await page.locator('.canvas-video').getByRole('button', { name: '重试' }).click()
+        // 头一秒按钮是灰的，startNew(page).click() 会等它能点了才点：直接在那个位置按鼠标。
+        await page.mouse.click(...await centerOf(startNew(page)))
+      })
+      await unclear(page).getByRole('heading', { name: '上一次没有做成，可能已扣费' }).waitFor()
+      const asked = async () => (await called(page, 'generateVideo')).map(([input]) => input.startNew)
+      assert.deepEqual(await asked(), [undefined, undefined])
+      await stopClicking(page)
+      await startNew(page).dblclick()
+      await unclear(page).waitFor({ state: 'detached' })
+      await page.locator('.canvas-video').getByText('正在生成').waitFor()
+      assert.deepEqual(await asked(), [undefined, undefined, true])
+      // 新的一段在做了，旧的那一段不再给「重试」：弹窗关掉以后，连点会落在它上面，又问一遍。
+      assert.equal(await page.locator('.canvas-video').getByRole('button', { name: '重试' }).count(), 0)
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('a clip whose file is gone says so when it is played, when a frame is taken and among the own works', async (page) => {
+    const turn = {
+      turnId: 'turn-gone', place: 'video', createdAt: '2026-12-26T02:00:00.000Z', prompt: '跑鞋慢慢旋转', modelId: 'h3', modelName: 'MiniMax H3 Base', ratio: '16:9', referenceAssetIds: [],
+      video: { seconds: 5 }, outputs: [{ outputId: 'output-gone', status: 'done', assetId: 'film-1' }],
+    }
+    await openVideoHost(page, { turns: [turn], gone: ['film-1'] })
+    // 一处一处来：上一句收起来了再点下一处，不然看不出是谁说的。
+    async function says(button) {
+      await button.click()
+      const text = page.getByText('没有找到这段视频，可能已经移走了。')
+      await text.waitFor()
+      await text.waitFor({ state: 'detached', timeout: 15_000 })
+    }
+    try {
+      await videoSection(page).click()
+      await says(page.getByRole('button', { name: '播放视频' }))
+      await says(page.getByRole('button', { name: '截取画面' }))
+      await page.locator('.xm-column').getByRole('button', { name: '我的素材' }).click()
+      await page.getByRole('button', { name: '查看素材，跑鞋慢慢旋转' }).click()
+      await says(page.getByRole('dialog', { name: '查看素材' }).getByRole('button', { name: '播放' }))
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('a refused clip comes back with its frame and its shape, ready to be described anew', async (page) => {
+    await openVideoHost(page)
+    try {
+      await videoSection(page).click()
+      await page.getByRole('button', { name: '首尾帧' }).click()
+      await page.locator('.canvas-references').getByText('首帧').waitFor()
+      await page.getByRole('button', { name: '比例与时长' }).or(page.locator('.canvas-prompt .canvas-chip').first()).first().click()
+      await page.getByRole('radio', { name: '9:16' }).click()
+      await page.getByRole('radio', { name: '10 秒' }).click()
+      await page.keyboard.press('Escape')
+      const words = page.getByRole('textbox', { name: '描述你想生成的视频' })
+      const send = page.locator('.canvas-prompt-tools > .xm-button')
+      await words.fill('模特穿跑鞋走路')
+      // 853×498 是最小的窗口把界面大小调到 125%：「生成」要在框里面，不能被滚动条挡着点不到。
+      await page.setViewportSize({ width: 853, height: 498 })
+      const [bar, button] = [await page.locator('.canvas-floating-prompt').boundingBox(), await send.boundingBox()]
+      assert.ok(button.x + button.width <= bar.x + bar.width && button.y + button.height <= bar.y + bar.height, 'the button sticks out')
+      await send.click()
+      await page.locator('.canvas-video').getByText('正在生成').waitFor()
+      await settleVideo(page, { status: 'rejected', charge: 'unknown', customerMessage: '内容未通过安全审核' })
+      assert.equal(await page.locator('.canvas-references').count(), 0)
+      await page.getByRole('button', { name: '修改描述' }).click()
+      await page.locator('.canvas-references').getByText('首帧').waitFor()
+      assert.equal(await words.inputValue(), '模特穿跑鞋走路')
+      assert.equal(await words.evaluate((field) => field === document.activeElement), true)
+      await words.fill('跑鞋走路')
+      await page.waitForTimeout(1100)
+      await send.click()
+      await page.locator('.canvas-video').getByText('正在生成').waitFor()
+      const [[first], [second], ...others] = await called(page, 'generateVideo')
+      assert.deepEqual(others, [])
+      assert.deepEqual({ ...second, clientRequestId: '', prompt: '' }, { ...first, clientRequestId: '', prompt: '' })
+      assert.deepEqual([second.prompt, second.ratio, second.seconds, second.firstFrameAssetId], ['跑鞋走路', '9:16', 10, 'frame-1'])
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('the video page gives the reason and no button when the account has no model for it', async (page) => {
+    await openVideoHost(page, { providers: [], unavailable: '当前账号暂时不能生成视频。' })
+    try {
+      await videoSection(page).click()
+      await page.locator('.canvas-nothing').getByText('当前账号暂时不能生成视频。').waitFor()
+      assert.equal(await page.locator('.canvas-prompt').count(), 0)
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('the video page that could not read its models names the way back, and that way works', async (page) => {
+    await openVideoHost(page, { modelsUnread: true })
+    try {
+      await videoSection(page).click()
+      await page.locator('.canvas-nothing').getByText('没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。').waitFor()
+      assert.equal(await page.locator('.canvas-prompt').count(), 0)
+      await page.evaluate(() => window.fakeHost.readModels())
+      await videoSection(page).click()
+      await page.locator('.canvas-prompt').waitFor()
+      await page.locator('.canvas-nothing').getByText('开始生成视频').waitFor()
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('there is no way into video while it is switched off', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await newBoard(page).waitFor()
+    assert.equal(await videoSection(page).count(), 0)
   })
 }

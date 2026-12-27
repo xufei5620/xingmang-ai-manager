@@ -3,9 +3,9 @@ import path from 'node:path'
 import { app, clipboard, dialog, nativeImage } from 'electron'
 import { createCanvasClassicSource } from '../../canvas-projects/canvas-classic-source'
 import { createCanvasCodec } from '../../canvas-projects/canvas-codec'
-import { addPictureToFolder, readPickedPicture, writePickedPicture } from '../../canvas-projects/canvas-files'
+import { addPictureToFolder, addVideoToFolder, copyPickedVideo, readPickedPicture, writePickedPicture } from '../../canvas-projects/canvas-files'
 import { createCanvasFolders } from '../../canvas-projects/canvas-folder'
-import { CanvasLocalWorkFailed, createCanvasService, type CanvasBusiness, type CanvasFileDialogs } from '../../canvas-projects/canvas-service'
+import { CanvasLocalWorkFailed, createCanvasService, type CanvasBusiness, type CanvasFileDialogs, type CanvasServiceOptions } from '../../canvas-projects/canvas-service'
 import { createOfficialTemplates } from '../../canvas-projects/canvas-templates'
 import { readClipboardPng } from '../../clipboard-image'
 import { readTemplateCatalog, type CanvasTemplateCatalog } from '../../cloud-config/canvas-templates'
@@ -18,9 +18,16 @@ import type { CanvasDomainService } from '../../ui-bridge/core/canvas-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const pictureFilters = [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
+const videoCoverEdge = 960
 const upscaleMessages: readonly string[] = Object.values(imageUpscaleMessages)
 
-export function createCanvasRuntime(environment: UiDomainEnvironment): UiDomainRuntime<CanvasDomainService> {
+/** 0.9. 开头的是自己人试用的测试包，先打开视频真做一条试试。发给客户的版本不在这里开，跟着 canvas-service.ts 的 videoGenerationReady。 */
+export function resolveCanvasVideoTrial(version: string): true | undefined {
+  return version.startsWith('0.9.') ? true : undefined
+}
+
+/** `testing` 只有测试给，用来把还没开放的视频打开。 */
+export function createCanvasRuntime(environment: UiDomainEnvironment, testing: Pick<CanvasServiceOptions, 'video'> = {}): UiDomainRuntime<CanvasDomainService> {
   const { runtimeLog, currentBusiness } = environment
   function log(event: string, error: unknown): void {
     runtimeLog.exception('canvas', event, error)
@@ -34,6 +41,7 @@ export function createCanvasRuntime(environment: UiDomainEnvironment): UiDomainR
     if (!known) {
       known = {
         openFolder: createCanvasFolders(realm.captureRecovery), desk: realm.generationDesk, sender: realm.canvasPictureSender,
+        videoSender: realm.canvasVideoSender,
         models: { listGroups: () => realm.listImageGroups(), listModels: async (group) => (await realm.chatCredentials.prepareGroup(group)).models },
         classic: createCanvasClassicSource(realm.canvasProjects, realm.canvasProjectAssets),
       }
@@ -54,9 +62,9 @@ export function createCanvasRuntime(environment: UiDomainEnvironment): UiDomainR
       return result.canceled ? [] : result.filePaths
     },
     async pickSavePath(suggestedName) {
-      const options: Electron.SaveDialogOptions = {
-        title: '图片另存为', defaultPath: suggestedName, filters: [{ name: '图片', extensions: [path.extname(suggestedName).slice(1) || 'png'] }],
-      }
+      const extension = path.extname(suggestedName).slice(1) || 'png'
+      const name = extension === 'mp4' ? '视频' : '图片'
+      const options: Electron.SaveDialogOptions = { title: `${name}另存为`, defaultPath: suggestedName, filters: [{ name, extensions: [extension] }] }
       const parent = environment.mainWindow()
       const result = await (parent ? dialog.showSaveDialog(parent, options) : dialog.showSaveDialog(options))
       return result.canceled ? null : result.filePath || null
@@ -73,6 +81,8 @@ export function createCanvasRuntime(environment: UiDomainEnvironment): UiDomainR
     readPicture: readPickedPicture,
     writePicture: writePickedPicture,
     addPicture: addPictureToFolder,
+    copyVideo: copyPickedVideo,
+    addVideo: addVideoToFolder,
   }
 
   // 客户点了才在后台线程里跑随包带的模型，跑完就收；跟经典界面「变清晰」是同一套。
@@ -106,8 +116,19 @@ export function createCanvasRuntime(environment: UiDomainEnvironment): UiDomainR
 
   const host = createCanvasService({
     captureAccount: () => environment.captureAccount(),
-    business, dialogs, log,
+    business, dialogs, log, video: resolveCanvasVideoTrial(app.getVersion()), ...testing,
     codec: createCanvasCodec(nativeImage),
+    async videoCover(filePath) {
+      // 只有 Windows 和 macOS 的系统会给视频取封面，别的先留空底。
+      if (environment.platform === 'linux') return null
+      try {
+        const cover = await nativeImage.createThumbnailFromPath(filePath, { width: videoCoverEdge, height: videoCoverEdge })
+        return cover.isEmpty() ? null : { mimeType: 'image/jpeg', bytes: cover.toJPEG(86) }
+      } catch (error) {
+        log('canvas.video-cover.failed', error)
+        return null
+      }
+    },
     async upscale(bytes, { width, height }, scale, signal) {
       try {
         return (await upscaler.upscale({ bytes, width, height, scale, signal })).png
@@ -128,18 +149,52 @@ export function createCanvasRuntime(environment: UiDomainEnvironment): UiDomainR
     }),
   })
 
+  /** 准备退出以后，到退出、或者没退成为止：醒来、连上网都不接着取视频。 */
+  let suspended = false
+  let transitioning = false
+  let disposed = false
+  function resumeVideos(): void {
+    if (disposed || suspended || transitioning) return
+    host.resumeVideos().catch((error: unknown) => log('canvas.video.resume-failed', error))
+  }
+  void environment.accountSessionReady.then(resumeVideos, () => undefined)
+
   return {
     service: host.service,
-    quiesce: () => host.stop(),
+    quiesce() {
+      transitioning = true
+      host.stop()
+      return host.ordersAnswered()
+    },
     accountChanged: () => host.forget(),
     transitionSettled() {
+      transitioning = false
       host.transitionSettled().catch((error: unknown) => log('canvas.transition-settled.failed', error))
+      resumeVideos()
     },
+    online: resumeVideos,
+    resumed: resumeVideos,
     activeWork() {
-      const { paid, local } = host.activeWork()
-      return [{ label: '画布生成', count: paid, mayCost: true }, { label: '画布图片处理', count: local, mayCost: false }]
+      const { paid, local, videos, unwritten } = host.activeWork()
+      return [
+        { label: '画布生成', count: paid, mayCost: true }, { label: '画布图片处理', count: local, mayCost: false },
+        // 服务端已经收下，关掉也不丢，下次打开接着取。系统盘满了、任务号没能留一份的，要多提醒一句。
+        { label: '等待取回的视频', count: Math.max(videos, unwritten), mayCost: unwritten > 0 },
+      ]
     },
-    prepareToQuit: () => host.stop(),
-    dispose: () => host.dispose(),
+    prepareToQuit() {
+      suspended = true
+      host.stop()
+      return host.ordersAnswered()
+    },
+    // 图片那边停完不用管：没发出去的不补发。
+    quitAborted() {
+      suspended = false
+      resumeVideos()
+    },
+    dispose() {
+      disposed = true
+      host.dispose()
+    },
   }
 }

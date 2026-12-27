@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ResolvedChatCredential } from '../chat-credential-coordinator'
 import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
+import { networkFailureMessages } from '../network-failure'
+import { NewApiNetworkError } from '../new-api-client'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { requireRelaySite, type RelayEndpointId } from '../relay-sites'
 import { resolveCliCommand } from '../tool-installation'
@@ -17,6 +19,7 @@ import { createLoopbackTurnGate } from './loopback-turn-gate'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ServiceProviderId } from './service-model'
 import { createNativeChatRuntimeFactory } from './service-runtime'
+import { safeAccountError } from './service-runtime-errors'
 import { mapErrorToNativeChatError, NativeChatAdapterError } from './types'
 
 // Spy only on construction. Never start a CLI, execute a model or consult the actual account.
@@ -369,6 +372,23 @@ describe('native chat runtime', () => {
     expect(data?.code).toBe(code)
     expect(data?.actionHint).toBe(actionHint)
     expect(f.runtime.getSensitiveValues()).toEqual([])
+  })
+
+  it.each([
+    ['as Chromium says it', new Error('net::ERR_INTERNET_DISCONNECTED'), true],
+    ['as the account client says it', new NewApiNetworkError('offline', '读取分组请求失败', undefined, 'ERR_INTERNET_DISCONNECTED'), true],
+    ['switching to another network', new NewApiNetworkError('offline', '读取分组请求失败', undefined, 'ERR_NETWORK_CHANGED'), false],
+    ['refused by the other side', new NewApiNetworkError('refused', '读取分组请求失败', undefined, 'ERR_CONNECTION_REFUSED'), false],
+    ['the service is down', new NewApiNetworkError('serviceUnavailable'), false],
+  ])('says that this computer is offline only when that is certain: %s', async (_, cause, offline) => {
+    for (const lookUp of ['resolveGroup', 'resolveCredential'] as const) {
+      const f = fixture()
+      f[lookUp].mockRejectedValueOnce(cause)
+      const data = await f.runtime.beginTurn(request).catch(mapErrorToNativeChatError)
+      expect(data?.code === 'NETWORK_ERROR' && data.customerMessage === networkFailureMessages.offline).toBe(offline)
+      // Looking it up twice on the way must not lose the reason.
+      if (offline) expect(safeAccountError(safeAccountError(cause)).customerMessage).toBe(networkFailureMessages.offline)
+    }
   })
 
   it('does not expose arbitrary coordinator error details to the UI, logs or serialized history', async () => {

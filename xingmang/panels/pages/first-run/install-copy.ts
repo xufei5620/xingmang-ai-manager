@@ -98,7 +98,10 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'unreachable':
       return { tone: 'waiting', icon: 'refresh-cw', title: appendToName(name, '暂时无法连接'), detail: '请稍后重试。', actions: [{ id: 'install', label: '重试' }] }
     case 'failed':
-      return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail }) }
+      return {
+        tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail }),
+        ...(view.onAgentsPage ? { actions: [{ id: 'install', label: '去安装' }] } : {}),
+      }
     case 'ready':
       return { tone: 'ready', icon: 'circle-check', title: appendToName(name, '已就绪'), detail: '可以开始对话。', actions: [] }
   }
@@ -191,6 +194,7 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
         percent,
         ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
         ...(state.diskSpace ? { disk: toInstallDisk(state.diskSpace) } : {}),
+        ...(state.retryPage === 'agents' ? { onAgentsPage: true } : {}),
       }
     case 'ready':
       return { status: 'ready' }
