@@ -5,7 +5,7 @@ import type {
 } from './conversation-port'
 import {
   CONTINUE_TEXT, failRun, interruptRun, isActive, isAwaiting, isBusy, markUnconfirmed, needsCustomer, rememberedLine,
-  replaceRun, replaceTask, resolveResume, resolveSkipReason, settleRestored, summarizeAnswer, toRunView, toTaskView,
+  reopenRun, replaceRun, replaceTask, resolveResume, resolveSkipReason, settleRestored, summarizeAnswer, toRunView, toTaskView,
 } from './run-state'
 import { correctMark, isAutomationSchedule, localSlot, type SlotMark } from './schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskScheduler } from './scheduler'
@@ -33,6 +33,7 @@ export interface AutomationEnvironment {
   readonly now: () => Date
   readonly setTimer: (callback: () => void, delayMs: number) => () => void
   readonly startDelay?: (taskId: string) => number
+  readonly update?: { readonly currentVersion: string; installing(): boolean }
   /** 只收种类和报错，不收任务名、内容和文件夹。 */
   readonly onError: (error: unknown) => void
 }
@@ -645,7 +646,7 @@ export function createAutomationSession(
           if (flight) startClock(runId, flight)
         } else if (event.clientRequestId === null && canRejoin(run)) {
           await record(replaceTask(replaceRun(state, runId, (item) => ({
-            ...item, status: 'running', failureReason: null, pauseReason: null, pendingRequestId: null, endedAt: null,
+            ...item, status: 'running', failureReason: null, pauseReason: null, pendingRequestId: null, endedAt: null, updateInterrupted: undefined,
           })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
           resumeFlight(run, true)
         }
@@ -767,7 +768,7 @@ export function createAutomationSession(
     }
     const endedAt = isoNow()
     const { tasks, runs } = loaded.restored ? settleRestored(loaded, now()) : loaded
-    await record({ tasks, runs: runs.map((run) => interruptRun(run, 'app-restarted', endedAt)) })
+    await record({ tasks, runs: runs.map((run) => reopenRun(run, endedAt, environment.update?.currentVersion)) })
     if (loaded.restored && !restored) {
       restored = true
       announceFile('restored', '任务文件损坏，已恢复上一次保存的内容')
@@ -951,7 +952,7 @@ export function createAutomationSession(
         throw new AutomationError('ALREADY_RUNNING', '这个任务正在运行。')
       }
       await save(replaceTask(replaceRun(state, runId, (item) => ({
-        ...item, status: 'queued', failureReason: null, pauseReason: null, endedAt: null,
+        ...item, status: 'queued', failureReason: null, pauseReason: null, endedAt: null, updateInterrupted: undefined,
         requestIds: [...item.requestIds, clientRequestId],
       })), run.taskId, (task) => ({ ...task, failures: 0 })))
       launch(findRun(runId), true)
@@ -997,6 +998,7 @@ export function createAutomationSession(
     resumed: () => scheduler.resumed(),
     async close(reason) {
       if (closed) return
+      const updateFrom = reason === 'app-restarted' && environment.update?.installing() ? environment.update.currentVersion : undefined
       scheduler.dispose()
       cancelReload()
       for (const flight of flights.values()) {
@@ -1017,9 +1019,7 @@ export function createAutomationSession(
         if (active.length > 0) {
           await record({
             ...state,
-            runs: state.runs.map((run) => (run.status === 'running' && stopped.has(run.runId)
-              ? { ...run, status: 'stopped', failureReason: reason, hasProgress: true, endedAt }
-              : interruptRun(run, reason, endedAt))),
+            runs: state.runs.map((run) => interruptRun(run, reason, endedAt, { confirmed: stopped.has(run.runId), updateFrom })),
           })
         }
         flights.clear()

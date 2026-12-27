@@ -64,22 +64,46 @@ export function markUnconfirmed(state: AutomationState, runId: string, endedAt: 
     : { ...run, status: 'unconfirmed', failureReason: null, hasProgress: true }))
 }
 
-export function interruptRun(run: StoredRun, reason: 'app-restarted' | 'account-switched', endedAt: string): StoredRun {
+export function interruptRun(
+  run: StoredRun, reason: 'app-restarted' | 'account-switched', endedAt: string,
+  stop?: { confirmed: boolean; updateFrom?: string },
+): StoredRun {
+  const stopped = {
+    status: 'stopped' as const, failureReason: reason, endedAt,
+    ...(stop?.confirmed && stop.updateFrom ? { pendingUpdateFrom: stop.updateFrom } : {}),
+  }
   switch (run.status) {
     case 'queued':
-      return { ...run, status: 'stopped', failureReason: reason, endedAt }
+      return { ...run, ...stopped }
     case 'sending':
     case 'running':
+      // 发送还没回音时，即使工具关了也不知道这一单有没有交出去。
+      if (run.status === 'running' && stop?.confirmed) return { ...run, ...stopped, hasProgress: true }
       return { ...run, status: 'unconfirmed', hasProgress: true, endedAt }
     case 'awaiting-confirmation':
+      // 安装可能撤回，原工具还在时不能把同一件事再交出去。
+      if (stop?.updateFrom && !stop.confirmed) {
+        return { ...run, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt }
+      }
       // 批准跟着那一刻的工具进程走，重开以后不能再拿来点。
-      return { ...run, status: 'stopped', failureReason: reason, hasProgress: true, pendingRequestId: null, endedAt }
+      return { ...run, ...stopped, hasProgress: true, pendingRequestId: null }
     case 'awaiting-answer':
       // 一直等着，不过期。客户之后答的，对话页当一条新消息发出去。
       return { ...run, pendingRequestId: null }
     default:
       return run
   }
+}
+
+/** 撤回退出时还在原进程，安装失败后也会重开旧版。只在首次读回时判断，后续升级不改历史记录。 */
+export function reopenRun(run: StoredRun, endedAt: string, currentVersion?: string): StoredRun {
+  if (run.status === 'stopped' && run.pendingUpdateFrom !== undefined) {
+    return {
+      ...run, pendingUpdateFrom: undefined,
+      updateInterrupted: run.pendingUpdateFrom === currentVersion ? true : undefined,
+    }
+  }
+  return interruptRun(run, 'app-restarted', endedAt)
 }
 
 /**
@@ -122,6 +146,7 @@ export function toRunView(run: StoredRun): AutomationRunView {
     trigger: run.trigger,
     status: run.status === 'sending' ? 'running' : run.status,
     failureReason: run.failureReason,
+    ...(run.status === 'stopped' && run.updateInterrupted ? { updateInterrupted: true as const } : {}),
     pauseReason: run.pauseReason,
     skipReason: run.skipReason,
     summary: run.summary,

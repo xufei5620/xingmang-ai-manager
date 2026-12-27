@@ -44,6 +44,9 @@ export interface StoredRun {
   readonly trigger: AutomationRunView['trigger']
   readonly status: StoredRunStatus
   readonly failureReason: AutomationFailureReason | null
+  /** 安装前只知道从哪一版退出。再读到记录时才知道有没有装成。 */
+  readonly pendingUpdateFrom?: string
+  readonly updateInterrupted?: true
   readonly pauseReason: AutomationPauseReason | null
   readonly skipReason: AutomationSkipReason | null
   readonly summary: string
@@ -139,6 +142,8 @@ export function isStoredRun(value: unknown): value is StoredRun {
     && (value.trigger === 'schedule' || value.trigger === 'catch-up' || value.trigger === 'trial')
     && typeof value.status === 'string' && runStatuses.has(value.status)
     && (value.failureReason === null || (typeof value.failureReason === 'string' && failureReasons.has(value.failureReason)))
+    && (value.pendingUpdateFrom === undefined || isShortText(value.pendingUpdateFrom))
+    && (value.updateInterrupted === undefined || value.updateInterrupted === true)
     && (value.pauseReason === null || value.pauseReason === 'ran-too-long' || value.pauseReason === 'failed-repeatedly')
     && (value.skipReason === null || value.skipReason === 'still-running' || value.skipReason === 'awaiting-customer' || value.skipReason === 'paused')
     && isText(value.summary) && isNullable(value.scheduledFor, isIsoDate) && isIsoDate(value.startedAt)
