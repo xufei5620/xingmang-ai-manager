@@ -5,7 +5,7 @@ import { readBoundedFileDigest } from './bounded-file'
 import { requireEvidence, type RecoverySession } from './recovery-account'
 import { assertRecoveryPath, recoveryDirectoryExists } from './recovery-files'
 import { isRecoveryUuid } from './recovery-inbox-v1'
-import { isMoveOpen, withMoveLock } from './media-root-move'
+import { isMoveOpen, readAbandoned, withMoveLock } from './media-root-move'
 import { findMediaRootDirectories, readMediaRootTable } from './media-root-registry'
 import { accountScope, mediaRootTablePath } from './media-root-setup'
 import { localPathPresentSync } from './safe-local-data'
@@ -41,6 +41,7 @@ async function listDuplicates(session: RecoverySession): Promise<{ files: Duplic
   const saved = await readMediaRootTable(session, mediaRootTablePath(session))
   // While a change is unfinished, what was set aside may still have to go back.
   if (!saved || isMoveOpen(session)) return { files, folders }
+  const abandoned = (await readAbandoned(session)).ids
   let seen = 0
   async function walk(aside: string, live: string, relative: string, depth: number): Promise<void> {
     if (depth > MAXIMUM_DEPTH) return
@@ -67,7 +68,12 @@ async function listDuplicates(session: RecoverySession): Promise<{ files: Duplic
     // Without the folder itself the older contents are all there is.
     if (!recoveryDirectoryExists(live) || !localPathPresentSync(path.join(live, 'manifest.json'))) continue
     const prefix = '.' + path.basename(live) + '.'
-    for (const entry of await readDirectoryEntries(path.dirname(live), 10_000, '素材文件夹')) {
+    const beside = await readDirectoryEntries(path.dirname(live), 10_000, '素材文件夹')
+    // A change that was cancelled while this disk was away is only taken back at the next login. Until then the
+    // contents that were set aside are what goes back, and must stay whole.
+    if (beside.some(({ name }) => name.startsWith(prefix) && name.endsWith('.move'))
+      || abandoned.some((id) => localPathPresentSync(path.join(live, 'moves', 'v1', id)))) continue
+    for (const entry of beside) {
       const id = entry.name.startsWith(prefix) && entry.name.endsWith('.previous') ? entry.name.slice(prefix.length, -'.previous'.length) : null
       if (!entry.isDirectory() || !isRecoveryUuid(id)) continue
       for (const name of WORK_DIRECTORIES) await walk(path.join(path.dirname(live), entry.name), live, name, 0)

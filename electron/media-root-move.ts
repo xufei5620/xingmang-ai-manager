@@ -852,7 +852,7 @@ function abandonedPath(session: RecoverySession): string {
   return path.join(path.dirname(mediaRootTablePath(session)), 'abandoned-moves.json')
 }
 
-async function readAbandoned(session: RecoverySession): Promise<{ raw: Buffer | null; ids: string[] }> {
+export async function readAbandoned(session: RecoverySession): Promise<{ raw: Buffer | null; ids: string[] }> {
   const raw = await readRecoveryFile(abandonedPath(session), mediaRootJsonLimit)
   session.assertCurrent()
   if (!raw) return { raw, ids: [] }

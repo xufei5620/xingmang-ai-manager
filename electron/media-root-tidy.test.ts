@@ -46,6 +46,25 @@ describe('older copies in the media folders', () => {
     expect(after['projects/p1/project.json']).toBeUndefined()
   })
 
+  it('leaves the older contents whole that a cancelled change still has to put back', async () => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    const before = tree(f.a)
+    cutPower(f, 'placed')
+    await expect(f.move(f.a)).rejects.toThrow()
+    vi.restoreAllMocks()
+    await f.login()
+    fs.renameSync(f.a, f.a + '-unplugged')
+    await f.manager.mediaRoots.cancelMove(7)
+    fs.renameSync(f.a + '-unplugged', f.a)
+    // Connected again, but nobody has logged in since.
+    expect(await f.manager.mediaRoots.measureOlderCopies(7)).toBe(0)
+    expect(await f.manager.mediaRoots.removeOlderCopies(7)).toBe(0)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(tree(f.a)).toEqual(before)
+  })
+
   it('touches nothing while a change of folder is unfinished', async () => {
     const f = fixture()
     await f.deliver()
