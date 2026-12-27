@@ -13,6 +13,7 @@ import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
+import { describeMissing } from './draft-extras'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
@@ -86,6 +87,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
 
+  const missing = describeMissing(state.homeMissing)
   const { block: skillBlock, ...skillProps } = buildSkillProps({
     chat, state, provider, conversationId: null, onOpenAgents, onOpenSkills,
     // 菜单不关，换好以后直接就能选。
@@ -120,6 +122,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         teamworkEnabled,
         onTeamworkChange: setTeamworkEnabled,
         text: homeText,
+        missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) },
         attachments: homeAttachments.map(toComposerAttachment),
         // 装好之前先收着的那一条、开分工的那一条都带不了附件。
         ...(attachmentBlock === undefined && state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste') } : {}),

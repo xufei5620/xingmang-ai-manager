@@ -7,6 +7,7 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, ProviderMenu, VoiceMenu, type AddMenuActions, type AddMenuOptions } from './ComposerMenus'
+import { MissingNotice, type MissingExtras } from './MissingNotice'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip, type ResolvedComposer } from './composer-state'
 import type { ComposerAttachment, ComposerProvider, ComposerSelection, VoiceInputState } from './types'
 
@@ -41,6 +42,8 @@ export interface ComposerProps extends ComposerActions, AddMenuOptions {
   attachments: ReadonlyArray<ComposerAttachment>
   teamworkEnabled: boolean
   voice: VoiceInputState
+  /** 这段字以前带着、现在没有了的附件、技能和文件夹。 */
+  missing?: MissingExtras
   /** AI 名单还没读到、正在建对话这类，现在一律不能发送的原因。 */
   sendBlockedBy?: string
   /** 工具还在装、型号和权限都还没有：照样能发送，由主程序先收着，装好再发。 */
@@ -162,6 +165,7 @@ export function Composer(props: ComposerProps) {
           onPaste={(event) => pasteFiles(event, props.onPasteFiles)}
         />
       </div>
+      <MissingNotice missing={props.missing} />
       {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
       <div className="composer-toolbar">
         {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider?.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}

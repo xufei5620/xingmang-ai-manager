@@ -2687,14 +2687,14 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       return uiOk({ owner: { siteId, userId }, maxTextLength: 200_000, drafts: structuredClone([...drafts.get(accountSlot(lease))?.values() ?? []]) })
     },
 
-    async saveDraft({ owner, conversationId, text, unconfirmedText }) {
+    async saveDraft({ owner, ...draft }) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
       if (owner.siteId !== lease.siteId || owner.userId !== lease.userId) return uiErr('ACCOUNT_SWITCHED', '账号已切换，请重试。')
       const own = drafts.get(accountSlot(lease)) ?? new Map<string | null, ChatDraft>()
       drafts.set(accountSlot(lease), own)
-      if (text.trim() || unconfirmedText) own.set(conversationId, { conversationId, text, ...(unconfirmedText ? { unconfirmedText } : {}) })
-      else own.delete(conversationId)
+      if (draft.text.trim() || draft.unconfirmedText) own.set(draft.conversationId, structuredClone(draft))
+      else own.delete(draft.conversationId)
       return uiOk({ kept: true })
     },
 

@@ -16,6 +16,7 @@ import type {
   ChatBillingSourceKind,
   ChatCompactContextInput,
   ChatCreateConversationInput,
+  ChatDraftExtra,
   ChatFileChangeRefInput,
   ChatGetConversationInput,
   ChatInteractionMode,
@@ -553,20 +554,32 @@ function validateOpenProjectFolder(args: readonly unknown[]): { readonly folderI
   return { folderId: requireIdentifier(obj.folderId, '文件夹标识') }
 }
 
+/** 写那段字时还带着哪几样。名字里的位置由对话服务去掉。 */
+function parseDraftExtras(value: unknown): ChatDraftExtra[] {
+  if (!Array.isArray(value) || value.length > 64) fail('未发送文字附带内容格式错误')
+  return value.map((item: unknown) => {
+    const { kind, name } = requirePlainObject(item, ['kind', 'name'], '未发送文字附带内容')
+    if ((kind !== 'attachment' && kind !== 'skill' && kind !== 'folder') || typeof name !== 'string' || name.length > 1_024) fail('未发送文字附带内容格式错误')
+    return { kind, name }
+  })
+}
+
 /** 正文不修剪，客户怎么写的就怎么存回去。是谁的、哪一段对话，由对话服务对着当前账号再查一遍。 */
 function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
-  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'unconfirmedText'], '未发送文字参数')
+  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras'], '未发送文字参数')
   const owner = requirePlainObject(obj.owner, ['siteId', 'userId'], '账号参数')
   const { siteId } = owner
   if (siteId !== 'xm' && siteId !== 'api') fail('账号参数格式错误')
-  const { text, unconfirmedText } = obj
+  const { text, extras, unconfirmedText, unconfirmedExtras } = obj
   if (typeof text !== 'string' || text.length > 200_000) fail('未发送文字格式错误')
   if (unconfirmedText !== undefined && (typeof unconfirmedText !== 'string' || unconfirmedText.length > 200_000)) fail('未发送文字格式错误')
   return {
     owner: { siteId, userId: requireSafeIntInRange(owner.userId, '账号标识', 1, Number.MAX_SAFE_INTEGER) },
     conversationId: obj.conversationId === null ? null : requireIdentifier(obj.conversationId, '对话标识'),
     text,
+    ...(extras !== undefined ? { extras: parseDraftExtras(extras) } : {}),
     ...(unconfirmedText !== undefined ? { unconfirmedText } : {}),
+    ...(unconfirmedExtras !== undefined ? { unconfirmedExtras: parseDraftExtras(unconfirmedExtras) } : {}),
   }
 }
 
