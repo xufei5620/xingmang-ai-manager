@@ -234,8 +234,9 @@ describe('safe local data files', () => {
     vi.spyOn(fs.promises, 'rename').mockRejectedValue(
       Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' }),
     )
-    await expect(writeAtomicSafeUtf8File(filePath, 'second', '测试导出'))
-      .rejects.toThrow('写入被系统占用')
+    const refused = await writeAtomicSafeUtf8File(filePath, 'second', '测试导出').catch((error: unknown) => error)
+    // The words are for the customer. Whoever has to tell one failure from another goes by the code.
+    expect(refused).toMatchObject({ message: expect.stringContaining('写入被系统占用'), cause: { code: 'EPERM' } })
     expect(fs.readFileSync(filePath, 'utf8')).toBe('first')
   })
 

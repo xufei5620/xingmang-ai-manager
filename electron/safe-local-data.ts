@@ -610,7 +610,7 @@ async function replaceSafeDataFile(
   }
   const code = (lastError as NodeJS.ErrnoException | undefined)?.code
   if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
-    throw new Error(`${label}写入被系统占用，请稍后重试`)
+    throw new Error(`${label}写入被系统占用，请稍后重试`, { cause: lastError })
   }
   throw lastError
 }

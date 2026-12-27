@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -188,6 +190,137 @@ describe('the files with unsent words', () => {
     })
   })
 
+  describe('that are still being typed while something else holds their file', () => {
+    const inUse = () => Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+    const [older, newer, newest] = ['旧的一半', '改成一整段新的', '改成一整段新的，再添一句']
+
+    /** Neither changes nor goes, with what the system answers. */
+    function hold(names: readonly string[], refusal: () => Error = inUse) {
+      const files = names.map((name) => path.join(folderOf(owner), name))
+      const [write, remove] = [vi.mocked(safeLocalData.writeAtomicSafeUtf8File), vi.mocked(safeLocalData.removeSafeDataFile)]
+      const [realWrite, realRemove] = [write.getMockImplementation()!, remove.getMockImplementation()!]
+      write.mockImplementation(async (...input) => {
+        if (files.includes(input[0])) throw refusal()
+        return realWrite(...input)
+      })
+      remove.mockImplementation(async (...input) => {
+        if (files.includes(input[0])) throw inUse()
+        return realRemove(...input)
+      })
+      function release() {
+        write.mockImplementation(realWrite)
+        remove.mockImplementation(realRemove)
+      }
+      onTestFinished(release)
+      return release
+    }
+
+    it.each([['the home page', null, 'home.json'], ['a conversation', 'talk-1', 'talk-talk-1.json']])('are there after a restart, and in one file again once it lets go: %s', async (_, conversationId, name) => {
+      const drafts = createNativeChatDrafts(root)
+      const say = (text: string) => ({ conversationId, text })
+      await drafts.save(owner, say(older))
+      const release = hold([name])
+      expect(await drafts.save(owner, say(newer))).toEqual({ kept: true })
+      expect(await drafts.read(owner)).toEqual({ drafts: [say(newer)] })
+      expect(await restart()).toEqual([say(newer)])
+      // The app is opened again while it is still held, and the customer goes on.
+      const again = createNativeChatDrafts(root)
+      expect(await again.read(owner)).toEqual({ drafts: [say(newer)] })
+      expect(await again.save(owner, say(newest))).toEqual({ kept: true })
+      expect(await restart()).toEqual([say(newest)])
+      release()
+      await again.flush()
+      expect(readdirSync(folderOf(owner))).toEqual([name])
+      expect(readSaved()).toEqual([say(newest)])
+    })
+
+    it('are on the disk when the customer closes the app right away', async () => {
+      const drafts = createNativeChatDrafts(root)
+      await drafts.save(owner, { conversationId: null, text: older })
+      hold(['home.json'])
+      void drafts.save(owner, { conversationId: null, text: newer })
+      await wait(0)
+      await drafts.flush()
+      expect(await restart()).toEqual([{ conversationId: null, text: newer }])
+    })
+
+    it('are the older ones once more when the customer goes back to those, and gone when deleted', async () => {
+      const drafts = createNativeChatDrafts(root)
+      const say = (text: string) => ({ conversationId: null, text })
+      await drafts.save(owner, say(older))
+      hold(['home.json'])
+      await drafts.save(owner, say(newer))
+      expect(await drafts.save(owner, say(older))).toEqual({ kept: true })
+      expect(await restart()).toEqual([say(older)])
+      await drafts.save(owner, say(newer))
+      expect(await drafts.save(owner, say(''))).toEqual({ kept: true })
+      expect(await restart()).toEqual([])
+    })
+
+    it('are said not to be kept when the second file is held as well, and the older half stays', async () => {
+      const drafts = createNativeChatDrafts(root)
+      await drafts.save(owner, { conversationId: null, text: older })
+      const release = hold(['home.json', 'after-home.json'], () => new Error('写入被系统占用', { cause: Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' }) }))
+      expect(await drafts.save(owner, { conversationId: null, text: newer })).toEqual({ kept: false, problem: 'not-written', cause: 'in-use' })
+      expect(await restart()).toEqual([{ conversationId: null, text: older }])
+      release()
+      expect(await drafts.save(owner, { conversationId: null, text: newest })).toEqual({ kept: true })
+      expect(await restart()).toEqual([{ conversationId: null, text: newest }])
+    })
+
+    it('are said not to be kept for want of room when that is what the second file needs', async () => {
+      const drafts = createNativeChatDrafts(root)
+      await drafts.save(owner, { conversationId: null, text: older })
+      hold(['home.json'])
+      expect(await drafts.save(owner, { conversationId: null, text: newer })).toEqual({ kept: true })
+      hold(['after-home.json'], () => Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' }))
+      expect(await drafts.save(owner, { conversationId: null, text: newest })).toEqual({ kept: false, problem: 'not-written', cause: 'disk-full' })
+      // Not the newest, and not the oldest either.
+      expect(await restart()).toEqual([{ conversationId: null, text: newer }])
+    })
+
+    it('are said not to be kept without a reason when nothing at all may be put into the folder', async () => {
+      const drafts = createNativeChatDrafts(root)
+      await drafts.save(owner, { conversationId: null, text: older })
+      hold(['home.json', 'after-home.json'], () => Object.assign(new Error('EPERM: operation not permitted, open'), { code: 'EPERM' }))
+      expect(await drafts.save(owner, { conversationId: null, text: newer })).toEqual({ kept: false, problem: 'not-written' })
+    })
+
+    it('stay on the home page when the same words were sent before that, and nobody could confirm it', async () => {
+      const drafts = createNativeChatDrafts(root)
+      const unconfirmed = { conversationId: 'talk-1', text: '', unconfirmedText: newer }
+      await drafts.save(owner, { conversationId: null, text: older })
+      await wait(20)
+      await drafts.save(owner, unconfirmed)
+      await wait(20)
+      hold(['home.json'])
+      expect(await drafts.save(owner, { conversationId: null, text: newer })).toEqual({ kept: true })
+      expect(await restart()).toEqual([{ conversationId: null, text: newer }, unconfirmed])
+    })
+
+    // The real thing, as the answers above are only what this test says the system would give.
+    it.runIf(process.platform === 'win32').each([['reading it only', 'Read'], ['nothing at all', 'None']])('are there after a restart when another program allows %s', async (_, share) => {
+      const drafts = createNativeChatDrafts(root)
+      await drafts.save(owner, { conversationId: null, text: older })
+      const script = "$held = [IO.File]::Open($env:XM_TEST_HELD, 'Open', 'Read', $env:XM_TEST_SHARE); [Console]::Out.WriteLine('held'); [void][Console]::In.ReadLine(); $held.Close()"
+      const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      const other = spawn(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        env: { ...process.env, XM_TEST_HELD: path.join(folderOf(owner), 'home.json'), XM_TEST_SHARE: share }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+      })
+      onTestFinished(() => { other.kill() })
+      const gone = once(other, 'exit')
+      await Promise.race([once(other.stdout, 'data'), gone.then(() => { throw new Error('it never held the file') })])
+      const answers = [await drafts.save(owner, { conversationId: null, text: newer }), await drafts.save(owner, { conversationId: null, text: newest })]
+      other.stdin.end('\n')
+      await gone
+      expect(await restart()).toEqual([{ conversationId: null, text: newest }])
+      expect(answers).toEqual([{ kept: true }, { kept: true }])
+      await drafts.flush()
+      expect(readdirSync(folderOf(owner))).toEqual(['home.json'])
+      expect(readSaved()).toEqual([{ conversationId: null, text: newest }])
+    })
+  })
+
   describe('while something else will not let them change or go', () => {
     const sent = { conversationId: 'talk-1', text: '', unconfirmedText: '发出去的一句' }
 
@@ -330,7 +463,7 @@ describe('the files with unsent words', () => {
     describe('or the second one either', () => {
       const [first, second, none] = ['发出去的一句', '第二句', ''].map((text) => ({ conversationId: 'talk-1', text }))
 
-      /** Other programs hold what is named in here: the file, the second one, or the file for a write only. */
+      /** Other programs hold what is named in here: the file, the second one, or the file for a write only. With 'briefly' they all let go once the second one has refused. */
       function holdSome() {
         const main = path.join(folderOf(owner), 'talk-talk-1.json')
         const names = new Map([[main, 'file'], [path.join(folderOf(owner), 'after-talk-talk-1.json'), 'second']])
@@ -342,7 +475,10 @@ describe('the files with unsent words', () => {
           const name = names.get(file)
           // What a restart does to its own copy.
           if (!name) return take()
-          if (held.has(name) || (isWrite && name === 'file' && held.has('writing'))) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+          if (held.has(name) || (isWrite && name === 'file' && held.has('writing'))) {
+            if (name === 'second' && held.has('briefly')) held.clear()
+            throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+          }
           await take()
           seen.push(await restart())
         }
@@ -366,7 +502,7 @@ describe('the files with unsent words', () => {
         await drafts.save(owner, second)
         held.add('file')
         // These went as well, and neither file can say so.
-        expect(await drafts.save(owner, none)).toEqual({ kept: false, problem: 'not-written' })
+        expect(await drafts.save(owner, none)).toEqual({ kept: false, problem: 'not-written', cause: 'in-use' })
         expect(await restart()).toEqual([second])
         held.delete('second')
         expect(await drafts.save(owner, none)).toEqual({ kept: true })
@@ -393,6 +529,16 @@ describe('the files with unsent words', () => {
         expect(order).not.toContain(-1)
         expect(order).toEqual([...order].sort())
         expect(readdirSync(folderOf(owner))).toEqual(['talk-talk-1.json'])
+      })
+
+      it('are not cleared to make room when there is room and both have just been let go of', async () => {
+        const drafts = createNativeChatDrafts(root)
+        const { held, seen } = holdSome()
+        await drafts.save(owner, first)
+        for (const name of ['file', 'second', 'briefly']) held.add(name)
+        await drafts.save(owner, sent)
+        await drafts.flush()
+        expect(seen).toEqual([[first], [sent]])
       })
 
       it('are not taken for the ones of back then when they are the same once more', async () => {
@@ -533,7 +679,7 @@ describe('the files with unsent words', () => {
       expect(await drafts.save(owner, { conversationId: null, text: '一' })).toEqual({ kept: true })
       expect(readSaved()).toEqual([{ conversationId: null, text: '一' }])
       const makeRoom = fillDisk()
-      expect(await drafts.save(owner, { conversationId: null, text: '一二' })).toEqual({ kept: false, problem: 'not-written' })
+      expect(await drafts.save(owner, { conversationId: null, text: '一二' })).toEqual({ kept: false, problem: 'not-written', cause: 'disk-full' })
       expect(await drafts.read(owner)).toEqual({ drafts: [{ conversationId: null, text: '一二' }], notWritten: true })
       // Nothing was sent or deleted: the older half is better than nothing.
       expect(readSaved()).toEqual([{ conversationId: null, text: '一' }])
@@ -549,7 +695,7 @@ describe('the files with unsent words', () => {
       await Promise.all([home, other, { conversationId: 'talk-3', text: '发出去的一句' }].map((draft) => drafts.save(owner, draft)))
       const makeRoom = fillDisk()
       // On its way, which cannot be written down any more; what is on the disk still says it was never sent.
-      expect(await drafts.save(owner, { conversationId: 'talk-3', text: '', unconfirmedText: '发出去的一句' })).toEqual({ kept: false, problem: 'not-written' })
+      expect(await drafts.save(owner, { conversationId: 'talk-3', text: '', unconfirmedText: '发出去的一句' })).toEqual({ kept: false, problem: 'not-written', cause: 'disk-full' })
       expect(await restart(owner)).toEqual([home, other])
       // It arrived. Letting go of words needs no room.
       expect(await drafts.save(owner, { conversationId: 'talk-3', text: '' })).toEqual({ kept: true })
@@ -630,7 +776,7 @@ describe('the files with unsent words', () => {
     const answers = await Promise.all([drafts.save(owner, { conversationId: null, text: '' }), drafts.save(owner, moved)])
     // Killed now, they are still on the home page.
     expect(await restart()).toEqual([typed])
-    expect(answers).toEqual([{ kept: false, problem: 'not-written' }, { kept: false, problem: 'not-written' }])
+    expect(answers).toEqual([{ kept: false, problem: 'not-written' }, { kept: false, problem: 'not-written', cause: 'in-use' }])
     await drafts.flush()
     expect(await restart()).toEqual([typed])
     // They arrived: nothing is left to be waited for.

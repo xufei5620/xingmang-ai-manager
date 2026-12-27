@@ -25,7 +25,11 @@ const tooLongMessage = '这段文字太长，退出账号或关闭星芒后不�
 const noRoomMessage = '没发出去的文字太多，这一段在退出账号或关闭星芒后不会保留'
 const notReadMessage = '上次没发出去的文字暂时读不出来，现在写的在退出账号或关闭星芒后不会保留'
 const partNotReadMessage = '有一段上次没发出去的文字暂时读不出来，读到以前，在那里新写的内容退出账号或关闭星芒后不会保留'
-const notWrittenMessage = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'
+const notWrittenMessages = {
+  'disk-full': '磁盘满了，没发出去的文字存不进电脑，退出账号或关闭星芒后不会保留，请先清理磁盘',
+  'in-use': '没发出去的文字暂时存不进电脑，可能有别的程序正占着星芒的文件，退出账号或关闭星芒后不会保留',
+  unknown: '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，可能是磁盘满了，或者有别的程序正占着星芒的文件',
+}
 
 /** 上次的字正被别的程序占着，隔多久再读一次，用完了就一直按最后一个。读到第几次还不行就说一声。 */
 const readAgainDelays = [2_000, 5_000, 15_000, 30_000]
@@ -122,7 +126,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     const typed = words.text.trim() !== ''
     if (saved?.ok && saved.data.problem === 'not-written') {
       handAgain ??= setTimeout(handLost, handAgainDelay)
-      if (typed && !toldNotWritten) notify(notWrittenMessage)
+      if (typed && !toldNotWritten) notify(notWrittenMessages[saved.data.cause ?? 'unknown'])
       toldNotWritten ||= typed
     } else if (saved?.ok) {
       if (lost && !entry.lost) notify(noRoomMessage)
