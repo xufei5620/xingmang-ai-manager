@@ -34,10 +34,11 @@ describe('app waiting', () => {
       ['bots', createSource(async () => [message('a'), message('b', 'task')]).source],
       ['groupChat', createSource(async () => [message('c'), message('d')]).source],
       ['teamwork', createSource(async () => [message('e')]).source],
+      ['mail', createSource(async () => [message('f'), message('g', 'task')]).source],
     ]))
     const { items, failedDomainIds } = await waiting.read()
     expect(items.flatMap(({ approvals = [] }) => approvals.map(({ appId, approvalId }) => [appId, approvalId]))).toEqual([
-      ['companion', 'bots:a'], ['compare', 'groupChat:c'], ['compare', 'groupChat:d'],
+      ['companion', 'bots:a'], ['compare', 'groupChat:c'], ['compare', 'groupChat:d'], ['mail', 'mail:f'],
     ])
     expect(failedDomainIds).toEqual([])
   })

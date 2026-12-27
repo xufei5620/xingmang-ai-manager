@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MessageCenterItem, MessageSource } from '../ui-bridge/core/messages-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createMessageCenter, resolveCategories, selectMessages } from './center'
-import { createMessageReadStore, mergeReadIds, type MessageReadStore } from './read-store'
+import { createMessageReadStore, mergeReadIds, type MessageRecord, type MessageReadStore } from './read-store'
 import { buildBotMessages, buildTeamworkMessages } from './source-messages'
 import type { SourceMessage, SourceMessages } from './types'
 
@@ -26,12 +26,12 @@ function createSource(messages: readonly SourceMessage[]) {
   }
 }
 
-function createFixture(sources: Partial<Record<MessageSource, SourceMessages>>, saved = new Map<string, readonly string[]>()) {
+function createFixture(sources: Partial<Record<MessageSource, SourceMessages>>, saved = new Map<string, MessageRecord>()) {
   let lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }
   let epoch = 0
   const store: MessageReadStore = {
-    read: vi.fn(async ({ siteId, userId }) => saved.get(`${siteId}-${userId}`) ?? []),
-    write: vi.fn(async ({ siteId, userId }, ids) => { saved.set(`${siteId}-${userId}`, ids) }),
+    read: vi.fn(async ({ siteId, userId }) => saved.get(`${siteId}-${userId}`) ?? { read: [], firstSeen: {} }),
+    write: vi.fn(async ({ siteId, userId }, record) => { saved.set(`${siteId}-${userId}`, record) }),
   }
   const onError = vi.fn()
   const center = createMessageCenter({
@@ -87,7 +87,7 @@ describe('message center', () => {
     expect(await readItems(fixture)).toMatchObject({ unreadCount: 2 })
     fixture.switchTo({ siteId: 'xm', userId: 7, sessionRevision: 3 })
     expect(await readItems(fixture)).toMatchObject({ unreadCount: 1 })
-    expect(fixture.saved).toEqual(new Map([['xm-7', ['bots:one']]]))
+    expect(fixture.saved).toEqual(new Map([['xm-7', { read: ['bots:one'], firstSeen: {} }]]))
   })
 
   it('counts a second stop of the same teamwork or bot as unread, but not a stop that only got older', async () => {
@@ -101,7 +101,7 @@ describe('message center', () => {
         attentionText: '是否计入？', newFiles: [], quickQuestion: null, waiting: { id, since },
       }],
       recentRuns: [],
-    }, () => at)
+    })
     const teamwork = createSource(team('first'))
     const bots = createSource(bot('q1'))
     const fixture = createFixture({ teamwork, bots })
@@ -200,6 +200,29 @@ describe('message center', () => {
     expect(fixture.store.write).not.toHaveBeenCalled()
   })
 
+  it('shows a message without a time where it was first seen, also after a restart, until it goes away', async () => {
+    vi.setSystemTime('2026-12-27T01:00:00.000Z')
+    const source = createSource([message('files', { at: null })])
+    const saved = new Map<string, MessageRecord>()
+    const seenAt = async (fixture: ReturnType<typeof createFixture>) => (await readItems(fixture)).items.map(({ at }) => at)
+    const fixture = createFixture({ bots: source }, saved)
+    expect(await seenAt(fixture)).toEqual(['2026-12-27T01:00:00.000Z'])
+    expect(await fixture.center.service.markAllRead()).toMatchObject({ ok: true })
+    fixture.center.dispose()
+
+    vi.setSystemTime('2026-12-28T01:00:00.000Z')
+    const reopened = createFixture({ bots: source }, saved)
+    reopened.center.follow()
+    // 记录还没读回来就来了变化，也不能把原来的时间冲掉。
+    source.push([message('files', { at: null })])
+    expect(await readItems(reopened)).toMatchObject({ unreadCount: 0, items: [{ at: '2026-12-27T01:00:00.000Z' }] })
+
+    source.push([])
+    source.push([message('files', { at: null })])
+    expect(await seenAt(reopened)).toEqual(['2026-12-28T01:00:00.000Z'])
+    await vi.waitFor(() => expect(saved.get('xm-7')).toEqual({ read: ['bots:files'], firstSeen: { 'bots:files': '2026-12-28T01:00:00.000Z' } }))
+  })
+
   it('keeps a message unread when the mark could not be saved', async () => {
     const fixture = createFixture({ bots: createSource([message('one')]) })
     vi.mocked(fixture.store.write).mockRejectedValueOnce(new Error('磁盘满了'))
@@ -252,11 +275,15 @@ describe('message read store', () => {
     vi.useRealTimers()
     const folder = path.join(directory, 'message-center')
     const store = createMessageReadStore(folder)
-    expect(await store.read(owner)).toEqual([])
-    await store.write(owner, ['bots:one'])
-    expect(await store.read(owner)).toEqual(['bots:one'])
-    expect(await store.read({ siteId: 'api', userId: 7 })).toEqual([])
+    const empty = { read: [], firstSeen: {} }
+    const saved = { read: ['bots:one'], firstSeen: { 'bots:two': '2026-12-27T01:00:00.000Z' } }
+    expect(await store.read(owner)).toEqual(empty)
+    await store.write(owner, saved)
+    expect(await store.read(owner)).toEqual(saved)
+    expect(await store.read({ siteId: 'api', userId: 7 })).toEqual(empty)
     const file = path.join(folder, 'xm-7.json')
+    fs.writeFileSync(file, '{"version":1,"read":["bots:one"]}')
+    expect(await store.read(owner)).toEqual({ read: ['bots:one'], firstSeen: {} })
     fs.writeFileSync(file, '{"version":1,"read":["../x y"]}')
     await expect(store.read(owner)).rejects.toThrow('原文件已保留')
     expect(fs.readFileSync(file, 'utf8')).toContain('../x y')

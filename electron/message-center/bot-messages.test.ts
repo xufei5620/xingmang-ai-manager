@@ -25,13 +25,12 @@ beforeEach(async () => {
   service = kit.createService()
   await service.start()
   const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
-  const firstSeen = () => kit.clock.now().toISOString()
   center = createMessageCenter({
-    store: { read: async () => [], write: async () => undefined },
+    store: { read: async () => ({ read: [], firstSeen: {} }), write: async () => undefined },
     captureAccount: () => ({ lease, isCurrent: () => true }),
     sources: () => new Map([['bots', {
-      read: async () => buildBotMessages(unwrapMessages(await service.getOverview()), firstSeen),
-      subscribe: (listener) => service.subscribe((event) => { if (event.type === 'overview-changed') listener(buildBotMessages(event.overview, firstSeen)) }),
+      read: async () => buildBotMessages(unwrapMessages(await service.getOverview())),
+      subscribe: (listener) => service.subscribe((event) => { if (event.type === 'overview-changed') listener(buildBotMessages(event.overview)) }),
     }]]),
     onError: vi.fn(),
   })
@@ -79,6 +78,28 @@ describe('messages of a bot that goes on after it stopped', () => {
     unwrap(await service.continueRun({ companionId, clientRequestId: requestId() }))
     await until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
     expect(await messages()).toEqual({ unreadCount: 1, details: ['将 1 个文件整理到 1 个文件夹'] })
+  })
+
+  it('does not ring again after a pause or an undone removal, and can still go on from there', async () => {
+    const companionId = await stoppedWithoutBalance()
+    async function pause() {
+      unwrap(await service.pause({ companionId }))
+      return () => service.resume({ companionId })
+    }
+    async function remove() {
+      const { undoToken } = unwrap(await service.remove({ companionId }))
+      return () => service.undoRemove({ undoToken })
+    }
+    for (const leave of [pause, remove]) {
+      const comeBack = await leave()
+      expect((await messages()).unreadCount).toBe(0)
+      unwrap(await comeBack())
+      expect(unwrap(await read(companionId)())).toMatchObject({ state: 'stopped', stopReason: 'insufficient-balance' })
+      expect(await messages()).toMatchObject({ unreadCount: 0, details: [expect.stringContaining('余额不足')] })
+    }
+    kit.answer = planned
+    unwrap(await service.continueRun({ companionId, clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
   })
 
   it('keeps an earlier stop as read after the customer starts over instead', async () => {

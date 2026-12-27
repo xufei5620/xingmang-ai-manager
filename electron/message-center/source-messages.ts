@@ -55,17 +55,14 @@ export function buildAutomationMessages({ runs }: Pick<AutomationOverview, 'runs
 
 const botResults: ReadonlySet<CompanionRunRecord['outcome']> = new Set(['completed', 'completed-late', 'few-results', 'failed'])
 
-/** `firstSeen` 给还没运行过的用：没有时间可写，就写第一次看见它的时候。 */
 export function buildBotMessages(
   { companions, recentRuns }: Pick<CompanionOverview, 'companions' | 'recentRuns'>,
-  firstSeen: (id: string) => string,
 ): readonly SourceMessage[] {
   const names = new Map(companions.map(({ companionId, name }) => [companionId, name]))
   const target = { kind: 'page', page: 'bots' } as const
   const waiting = companions.flatMap(({ companionId, name, needsCustomer, attentionText, waiting: stopped }): SourceMessage[] => {
     if (!needsCustomer || !stopped) return []
-    const at = stopped.since ?? firstSeen(`${companionId}:${stopped.id}`)
-    return [{ key: `${companionId}:${stopped.id}`, category: 'waiting', title: name, detail: attentionText ?? '待处理', at, target }]
+    return [{ key: `${companionId}:${stopped.id}`, category: 'waiting', title: name, detail: attentionText ?? '待处理', at: stopped.since, target }]
   })
   const waitingKeys = new Set(waiting.map(({ key }) => key))
   const askingRunIds = new Set(companions.flatMap(({ state, lastRun }) => state === 'awaiting-answer' && lastRun ? [lastRun.runId] : []))
@@ -104,12 +101,12 @@ export function buildAnnouncementMessages({ items }: Pick<AnnouncementsSnapshot,
   }])
 }
 
-function describeMember({ displayName, state, pendingRequest, finishedAt, failure }: GroupChatMemberView, updatedAt: string): Pick<SourceMessage, 'key' | 'category' | 'detail' | 'at'> | null {
+function describeMember({ displayName, state, pendingRequest, finishedAt }: GroupChatMemberView, updatedAt: string): Pick<SourceMessage, 'key' | 'category' | 'detail' | 'at'> | null {
   if (pendingRequest && state === 'awaiting') {
     return { key: pendingRequest.requestId, category: 'waiting', detail: `${displayName} ${requestDetails[pendingRequest.kind]}`, at: pendingRequest.createdAt ?? updatedAt }
   }
-  // 客户自己停的不算；中断的只报没确认送到的那种，要客户看过再决定。
-  if (finishedAt === undefined || (state !== 'ready' && state !== 'failed' && !(state === 'interrupted' && failure))) return null
+  // 客户自己停的不算。做到一半软件退出了、断电了的也报：客户以为它还在做。
+  if (finishedAt === undefined || (state !== 'ready' && state !== 'failed' && state !== 'interrupted')) return null
   return { key: `${state}:${finishedAt}`, category: 'task', detail: state === 'ready' ? `${displayName} 已完成` : `${displayName} 未完成`, at: finishedAt }
 }
 

@@ -93,6 +93,10 @@ export interface MailReportSummary {
   readonly date: string
   readonly status: MailReportStatus
   readonly pendingReplyCount: number
+  /** 这一次是几点开始整理的。 */
+  readonly startedAt?: string
+  /** 已经有分析结果的封数。 */
+  readonly analyzedCount?: number
 }
 
 export type MailBucket = 'reply' | 'due' | 'other'
@@ -207,6 +211,8 @@ export interface MailAppState {
   readonly settingsLost: boolean
   /** 这次打开软件以后提醒过的。提醒时页面没开着，打开时补说一遍。 */
   readonly reminders: readonly MailReminder[]
+  /** 邮件汇报被远程停用了：连不了邮箱、不整理，以前的汇报照看。缺省是没停。 */
+  readonly switchedOff?: boolean
 }
 
 export interface MailReminder {

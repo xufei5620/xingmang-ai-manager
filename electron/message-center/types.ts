@@ -6,7 +6,8 @@ export interface SourceMessage {
   readonly category: MessageCenterCategory
   readonly title: string
   readonly detail: string
-  readonly at: string
+  /** 说不出是什么时候的给 null，由消息中心写第一次看见它的时间。 */
+  readonly at: string | null
   readonly target: MessageTarget
   /** 自己记已读的来源才给。 */
   readonly read?: boolean

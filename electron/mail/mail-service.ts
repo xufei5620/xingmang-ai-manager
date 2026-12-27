@@ -18,6 +18,7 @@ import { describeCustomRules, normalizeKeyword, type MailRuleSettings } from './
 import {
   adoptOutcomes, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, finishReport, isEmptyReport, isUncheckable, listMailboxIds, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, type MailboxOutcome,
 } from './mail-run'
+import { buildNotices, type MailNotices } from './mail-notices'
 import { MailStoreError, type MailStore, type StoredMailData } from './mail-store'
 import { normalizeSpace, splitMailParagraphs } from './mail-text'
 import { describeRefusal, mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential, resolveMailHost } from './providers'
@@ -51,6 +52,8 @@ export interface MailService extends MailDomainService {
   pause(): Promise<void>
   /** 网络恢复、电脑唤醒：马上核对一遍时间，没收成的再收一次。 */
   wake(): void
+  /** 给消息中心：只有件数和状态，没有发件人、标题和正文。不联网。读不出来就抛错。 */
+  readNotices(): Promise<MailNotices>
   countRunning(): number
   /** 现在停下来，钱可能已经扣了。 */
   mayHaveCharged(): boolean
@@ -96,6 +99,8 @@ interface Session {
   aiOptionsReadAt: number | null
   readingOptions: Promise<void> | null
   lastAttemptAt: number
+  /** 上次问的时候，邮件汇报是不是被远程停用了。 */
+  isSwitchedOff: boolean
 }
 
 class MailFailure extends Error {
@@ -231,6 +236,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       sessionOnly: session.store.sessionOnly,
       settingsLost: session.isProfileLost || (!profile.enabled && profile.former !== undefined),
       reminders: session.reminded,
+      switchedOff: session.isSwitchedOff,
     }
   }
 
@@ -382,7 +388,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     const session: Session = {
       lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session), kept: restored, isProfileLost: false,
       profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
-      mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY,
+      mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY, isSwitchedOff: false,
     }
     current = session
     load(session).catch(onError)
@@ -450,8 +456,32 @@ export function createMailService(options: MailServiceOptions): MailService {
     }
   }
 
-  async function requireFeature(session: Session): Promise<void> {
+  /** 没连过邮箱的没有可催的，不用去问开关。 */
+  function needsNotices(session: Session): boolean {
+    return session.profile.mailboxes.length > 0 || buildState(session).settingsLost
+  }
+
+  /** 停用、恢复都要告诉画面和消息中心，不然还请客户去连一个连不上的邮箱。 */
+  async function checkFeature(session: Session): Promise<string | null> {
     const off = await options.readFeatureOff()
+    if (session.isSwitchedOff !== (off !== null)) {
+      session.isSwitchedOff = off !== null
+      if (session.isLoaded) emitState(session)
+    }
+    return off
+  }
+
+  async function readNotices(): Promise<MailNotices> {
+    const session = current
+    if (!session || session.isClosing) throw new MailStoreError('账号还没有准备好')
+    await load(session)
+    if (needsNotices(session)) await checkFeature(session)
+    requireCurrent(session)
+    return buildNotices(session.profile, buildState(session).settingsLost, [...session.reports.values()], session.isSwitchedOff)
+  }
+
+  async function requireFeature(session: Session): Promise<void> {
+    const off = await checkFeature(session)
     requireCurrent(session)
     if (off !== null) throw new MailFailure('FEATURE_OFF', off)
   }
@@ -658,10 +688,10 @@ export function createMailService(options: MailServiceOptions): MailService {
       mailboxes: session.profile.mailboxes.map((mailbox) => {
         const outcome = outcomes.find(({ mailboxId }) => mailboxId === mailbox.mailboxId)
         if (!outcome) return mailbox
-        if (outcome.failure !== null) return { ...mailbox, health: outcome.failure === 'unreachable' ? 'unreachable' as const : 'credential-invalid' as const, missedSince: resolveMissedSince(started, mailbox) }
+        if (outcome.failure !== null) return { ...mailbox, health: outcome.failure === 'unreachable' ? 'unreachable' as const : 'credential-invalid' as const, missedSince: resolveMissedSince(started, mailbox), failingSince: mailbox.failingSince ?? started.toISOString() }
         // 连接时数过最近 30 天的，第一次收到的这些已经在里面了。
         const isCounted = mailbox.receivedUntil === null && mailbox.senders.length > 0
-        const { missedSince: _missedSince, ...rest } = mailbox
+        const { missedSince: _missedSince, failingSince: _failingSince, ...rest } = mailbox
         return {
           ...rest, health: 'ok' as const, receivedUntil: started.toISOString(),
           // 还有没收的，下次从同一个地方接着看，不然过了一天就再也翻不到。
@@ -785,7 +815,9 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   async function stopWhenOff(session: Session): Promise<void> {
-    if (session.run && await options.readFeatureOff() !== null) session.run?.controller.abort()
+    // 没连过邮箱的客户什么都不动。打开页面时会再问一次。
+    if (!session.run && !needsNotices(session)) return
+    if (await checkFeature(session) !== null) session.run?.controller.abort()
   }
 
   async function pruneReports(session: Session): Promise<void> {
@@ -969,7 +1001,8 @@ export function createMailService(options: MailServiceOptions): MailService {
       try {
         mailbox = await change(session, async () => {
           const existing = findExisting()
-          const next: StoredMailbox = { ...existing, ...access, health: 'ok', receivedUntil: existing?.receivedUntil ?? null, senders: existing?.senders ?? [] }
+          const { failingSince: _failingSince, ...previous } = existing ?? {}
+          const next: StoredMailbox = { ...previous, ...access, health: 'ok', receivedUntil: existing?.receivedUntil ?? null, senders: existing?.senders ?? [] }
           const { mailboxes } = session.profile
           await writeProfile(session, { ...session.profile, mailboxes: existing ? mailboxes.map((candidate) => candidate === existing ? next : candidate) : [...mailboxes, next] })
           session.mailboxControllers.get(next.mailboxId)?.abort()
@@ -1076,6 +1109,7 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   return {
     getState: () => answer(async (session) => {
+      await checkFeature(session)
       const { aiOptionsReadAt } = session
       if (!needsOptions(session)) return buildState(session)
       if (aiOptionsReadAt === null) await waitAtMost(refreshOptions(session), OPTIONS_WAIT_MS)
@@ -1140,7 +1174,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       // 占住：下面要等写盘，连点几下不能都走到开始那一步。
       const run = claimRun(session, reportId, 'analyzing', false)
       try {
-        await change(session, () => writeReport(session, prepareRerun(requireReport(session, reportId), aiFamily)))
+        await change(session, () => writeReport(session, { ...prepareRerun(requireReport(session, reportId), aiFamily), rerunAt: now().toISOString() }))
       } catch (error) {
         session.run = null
         throw error
@@ -1210,6 +1244,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         tick(current)
       }
     },
+    readNotices,
     countRunning: () => current ? (current.run ? 1 : 0) + current.requests.size : 0,
     mayHaveCharged: () => current !== null && (current.run?.phase === 'analyzing' || current.requests.size > 0),
     async dispose() {

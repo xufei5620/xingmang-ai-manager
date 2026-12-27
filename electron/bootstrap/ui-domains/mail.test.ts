@@ -96,10 +96,17 @@ describe('mail runtime', () => {
   it('sorts the mail out, keeps it over a restart and writes nothing readable to disk or log', async () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime
+    const changed = vi.fn()
+    const stopListening = fixture.runtime.messages!.subscribe(changed)
     await fixture.connect()
+    expect(await fixture.runtime.messages!.read()).toEqual([])
     unwrap(await service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
     expect(fixture.runtime.activeWork?.()).toMatchObject([{ label: '邮件汇报', count: 1 }])
+    changed.mockClear()
     await fixture.finish()
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledWith(null))
+    stopListening()
+    expect(await fixture.runtime.messages!.read()).toMatchObject([{ category: 'task', detail: '汇报已生成，2 封待回复', target: { page: 'mail' } }])
     const { reports } = unwrap(await service.getState())
     expect(unwrap(await service.getReport({ reportId: reports[0]!.reportId }))).toMatchObject({ status: 'ready', receivedCount: 2 })
     await fixture.runtime.prepareToQuit?.()
@@ -243,7 +250,7 @@ describe('mail runtime', () => {
   it('does nothing new once switched off by the server', async () => {
     const fixture = await createFixture()
     fixture.switchOff()
-    expect(await fixture.runtime.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential })).toMatchObject({ ok: false, error: { code: 'FEATURE_OFF', customerMessage: '每日邮件已暂时停用，修复后将自动恢复。' } })
+    expect(await fixture.runtime.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential })).toMatchObject({ ok: false, error: { code: 'FEATURE_OFF', customerMessage: '邮件汇报已暂时停用，修复后将自动恢复。' } })
     expect(fixture.mailbox.hosts).toEqual([])
   })
 

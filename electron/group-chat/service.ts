@@ -431,10 +431,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         // 上次没做完就退出了。只标出来，等客户决定要不要接着做。
         member.hasProgress = member.state !== 'preparing'
         member.state = 'interrupted'
-        if (member.sendUnsettled) {
-          member.failure = groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
-          member.finishedAt = now().toISOString()
-        }
+        // 什么时候断的不知道，写重新打开的时候，消息中心靠它报「未完成」。
+        member.finishedAt = now().toISOString()
+        if (member.sendUnsettled) member.failure = groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
         delete member.sendUnsettled
         changed = true
       }
