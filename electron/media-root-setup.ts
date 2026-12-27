@@ -30,7 +30,7 @@ function refuse(message: string): never {
   throw new Error(message)
 }
 
-function registryDirectory(session: RecoverySession): string {
+function registryDirectory(session: Pick<RecoverySession, 'owner' | 'userData'>): string {
   return path.join(session.userData, 'media-roots', 'v1', accountScope(session))
 }
 
@@ -38,7 +38,7 @@ export function accountScope(session: Pick<RecoverySession, 'owner'>): string {
   return path.join(realmForExplicitSite(session.owner.siteId), 'user-' + session.owner.userId)
 }
 
-export function mediaRootTablePath(session: RecoverySession): string {
+export function mediaRootTablePath(session: Pick<RecoverySession, 'owner' | 'userData'>): string {
   return path.join(registryDirectory(session), 'roots.json')
 }
 
@@ -151,11 +151,11 @@ export async function createFirstMediaRoot(session: RecoverySession, directory: 
     const objects = objectIndex(accountDirectory)
     const saved = await readMediaRootDocument(manifestFile, assertCurrent)
     if (saved === null) {
-      if (recoveryDirectoryExists(objects)) refuse('这个文件夹里有以前的作品，请用「找回原来的文件夹」。')
+      if (recoveryDirectoryExists(objects)) refuse('这个文件夹里有以前的作品，请用「找回原文件夹」。')
       await writeRecoveryJson(manifestFile, null, manifest, assertCurrent)
     } else if (!isDeepStrictEqual(saved, manifest)
       || (recoveryDirectoryExists(objects) && (await readDirectoryEntries(objects, 1, '素材清单')).length)) {
-      refuse('这个文件夹里有以前的作品，请用「找回原来的文件夹」。')
+      refuse('这个文件夹里有以前的作品，请用「找回原文件夹」。')
     }
     ensureRecoveryDirectory(objects)
     ensureRecoveryDirectory(path.dirname(table))

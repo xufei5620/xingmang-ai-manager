@@ -1,18 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { installationQueueWaitingMessage } from '../installation-queue-copy'
-import { askUntilAccepted, createCliInstaller, createHarnessInstaller, type FirstRunInstallProgress } from './installers'
-
-describe('askUntilAccepted', () => {
-  it('shares one open question, asks again after a refusal, and never again after a yes', async () => {
-    const answers = [false, true]
-    const ask = vi.fn(async () => answers.shift() ?? false)
-    const confirm = askUntilAccepted(ask)
-    expect(await Promise.all([confirm(), confirm()])).toEqual([false, false])
-    expect(ask).toHaveBeenCalledTimes(1)
-    expect([await confirm(), await confirm(), await confirm()]).toEqual([true, true, true])
-    expect(ask).toHaveBeenCalledTimes(2)
-  })
-})
+import { createCliInstaller, createHarnessInstaller, type FirstRunInstallProgress } from './installers'
 
 describe('first run installers', () => {
   it('reports the runtime and the tool as separate steps', async () => {

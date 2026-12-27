@@ -294,7 +294,7 @@ export const openedConversation: ConversationScenario = { detail: { ...completed
 
 /** 键是界面稿里的画面名。 */
 export const conversationScenarios: Readonly<Record<string, ConversationScenario>> = {
-  对话状态01_正在启动: { ...running([]), selection: noUsage },
+  对话状态01_正在启动: { detail: { messages: [] }, selection: noUsage, outgoing: { text: question, attachments: orderFiles.map(({ attachmentId, name }) => ({ key: attachmentId, icon: 'sheet', name })), status: { kind: 'sending' } } },
   对话状态02_正在思考: running([thinkingNow]),
   对话状态03_思考过程展开: { ...running([thinkingNow]), open: ['正在思考'] },
   对话状态04_正在运行命令: running([...read, runningNow]),

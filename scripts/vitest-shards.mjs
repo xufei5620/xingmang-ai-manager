@@ -107,13 +107,18 @@ import { createHash } from 'node:crypto'
 // held 728 seconds against 343 to 451 for the other five. The block at the end
 // is every unlisted file at 4.5 seconds or more in that one run (52015913321);
 // dealt with it, the run's own times come to 6.0 to 8.8 minutes a sixth. Take medians
-// with the rest once a dozen green runs carry them, and split media-root-move
-// by describe before then if it grows: 239 seconds is one file on one runner.
+// with the rest once a dozen green runs carry them.
+//
+// media-root-move.test.ts was one file of 161 seconds that nobody had listed.
+// On 2026-12-26 a slow runner needed 436 for it and #2732's sixth shard ran out
+// its 15 minutes with every test passing. It is four files now; their seconds
+// are its tests' own times on the run before that one.
 export const measuredSeconds = {
   'electron/claude-desktop-config.test.ts': 104,
   'electron/codex-remote-service.test.ts': 98,
   'electron/tool-config-ownership.test.ts': 89,
   'electron/xingmang-ai-skill.test.ts': 89,
+  'electron/media-root-move.test.ts': 85,
   'electron/system-service-tool-route.test.ts': 66,
   'electron/recovery-inbox.test.ts': 63,
   'electron/system-service.model-catalog.test.ts': 61,
@@ -124,14 +129,18 @@ export const measuredSeconds = {
   'electron/config-save-service.test.ts': 46,
   'electron/config-files.merge.test.ts': 45,
   'electron/external-client-service.account-follow.test.ts': 41,
+  'electron/media-root-move.interrupted.test.ts': 40,
   'electron/config-files.official-codex.test.ts': 38,
   'electron/system-service.route-follow.test.ts': 38,
   'electron/external-client-service.test.ts': 37,
+  'electron/media-root-move.used-folders.test.ts': 33,
   'electron/config-files.official-switch.test.ts': 32,
   'electron/config-files.test.ts': 29,
+  'electron/media-root-move.find.test.ts': 27,
   'electron/config-files.trust-hooks.test.ts': 26,
   'electron/backups.test.ts': 25,
   'electron/codex-provider-isolation.test.ts': 20,
+  'electron/media-root-tidy.test.ts': 20,
   'electron/config-files.deepseek.test.ts': 19,
   'electron/ipc.test.ts': 19,
   'electron/codex-builtin-imagegen.test.ts': 16,
@@ -198,7 +207,6 @@ export const measuredSeconds = {
   'src/components/ui/UiInteractions.test.tsx': 8,
   'src/components/ui/UiPrimitives.test.tsx': 8,
   // Added on 2026-12-27, from one run; see the last note above.
-  'electron/media-root-move.test.ts': 239,
   'electron/generation-desk.test.ts': 120,
   'electron/recovery-account.test.ts': 38,
   'electron/media-storage/media-storage-service.test.ts': 32,

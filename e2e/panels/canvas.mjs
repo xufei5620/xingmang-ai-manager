@@ -171,16 +171,17 @@ export default function register({ check, open }) {
     assert.ok(await nodeCount(page) > count + 1)
   })
 
+  // 复制、剪切、粘贴等的是系统发来的事件，Mac 上只有 Command 会发，按 Control 什么都不会来。
   check('canvas copy, cut, paste and text editing work from the keyboard', async (page) => {
     await openBoard()
     const count = await nodeCount(page)
     await node(page, 'product').click()
-    await page.keyboard.press('Control+c')
-    await page.keyboard.press('Control+v')
+    await page.keyboard.press('ControlOrMeta+c')
+    await page.keyboard.press('ControlOrMeta+v')
     assert.equal(await nodeCount(page), count + 1)
-    await page.keyboard.press('Control+x')
+    await page.keyboard.press('ControlOrMeta+x')
     assert.equal(await nodeCount(page), count)
-    await page.keyboard.press('Control+v')
+    await page.keyboard.press('ControlOrMeta+v')
     assert.equal(await nodeCount(page), count + 1)
 
     await node(page, 'text').dblclick()
@@ -199,10 +200,10 @@ export default function register({ check, open }) {
     }
     const pictures = (locator) => locator.locator('img').count()
     await node(page, 'product').click()
-    await page.keyboard.press('Control+c')
+    await page.keyboard.press('ControlOrMeta+c')
     await switchTo('护肤套装')
     const count = await nodeCount(page)
-    await page.keyboard.press('Control+v')
+    await page.keyboard.press('ControlOrMeta+v')
     assert.equal(await nodeCount(page), count + 1)
     const pasted = page.locator('[data-node].selected')
     assert.equal(await pasted.count(), 1)
@@ -211,13 +212,13 @@ export default function register({ check, open }) {
     const area = await page.locator('.canvas-board').boundingBox()
     assert.ok(first.x > area.x && first.x < area.x + area.width && first.y > area.y && first.y < area.y + area.height)
     // 再贴一次往旁边挪一点，不压在刚贴的那张上。
-    await page.keyboard.press('Control+v')
+    await page.keyboard.press('ControlOrMeta+v')
     assert.ok((await middle(pasted)).x > first.x)
 
-    await page.keyboard.press('Control+x')
+    await page.keyboard.press('ControlOrMeta+x')
     assert.equal(await nodeCount(page), count + 1)
     await switchTo('跑鞋上新')
-    await page.keyboard.press('Control+v')
+    await page.keyboard.press('ControlOrMeta+v')
     assert.equal(await nodeCount(page), count + 1)
     assert.equal(await pictures(page.locator('[data-node].selected')), 1)
   })

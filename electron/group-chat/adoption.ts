@@ -96,6 +96,21 @@ function assertWritableName(root: string, relativePath: string): void {
   }
 }
 
+/** 出错时说出是哪个位置。只说「保存失败」，客户不知道该动哪个文件。 */
+async function locate<TResult>(root: string, relativePath: string, work: () => Promise<TResult>): Promise<TResult> {
+  try {
+    return await work()
+  } catch (error) {
+    if (error instanceof GroupChatError || isOutOfSpaceError(error)) throw error
+    if (['EBUSY', 'EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+      throw new GroupChatError('FILE_IN_USE', `“${relativePath}”正被其他软件占用，或没有读写权限，请处理后重试`)
+    }
+    const stats = fs.lstatSync(resolveInside(root, relativePath), { throwIfNoEntry: false })
+    if (stats?.isDirectory()) throw new GroupChatError('STORAGE_FAILED', `项目中已有名为“${relativePath}”的文件夹，无法采用此版本`)
+    throw new GroupChatError('STORAGE_FAILED', `项目中“${relativePath}”的位置是链接或无法读取，无法采用此版本`)
+  }
+}
+
 async function fingerprint(root: string, relativePath: string): Promise<{ digest: Fingerprint; modifiedAt: string | null }> {
   const target = resolveInside(root, relativePath)
   assertNoReparseComponents(path.dirname(target), '项目文件')
@@ -152,7 +167,7 @@ export async function planAdoption(input: {
     const written = lookup(ledger.written, name) ?? lookup(ledger.written, origin)
     // 这一版没动过、我们也没写过的，不管客户现在是什么样都不碰，不用去读。
     if ((file?.sha256 ?? null) === baseDigest && written === undefined) continue
-    const { digest: target, modifiedAt } = await fingerprint(targetRoot, name)
+    const { digest: target, modifiedAt } = await locate(targetRoot, name, () => fingerprint(targetRoot, name))
     const verdict = judgePath({ base: baseDigest, version: file?.sha256 ?? null, target, written, settled: lookup(ledger.settled, name) ?? lookup(ledger.settled, origin) })
     if (verdict === 'write' && file) {
       writes.push({ path: name, file, before: target })
@@ -520,6 +535,8 @@ export async function applyAdoption(input: {
   readonly decisions: AdoptionDecisions
   readonly ledger: AdoptionLedger
   resolveSource(file: FileEntry): string
+  /** 0 到 1。备份占一半，写入占一半。 */
+  onProgress?(fraction: number): void
 }): Promise<AdoptionJournal> {
   const { adoptionRoot, targetRoot } = input
   const resolved = resolveDecisions(input.plan, input.decisions, input.ledger)
@@ -528,13 +545,16 @@ export async function applyAdoption(input: {
   const createdDirectories = new Set<string>()
   for (const [index, operation] of resolved.operations.entries()) {
     const backup = operation.before === null ? null : String(index)
-    const before = await assertUnchanged(targetRoot, operation.path, operation.before)
-    if (backup !== null) {
+    const before = await locate(targetRoot, operation.path, async () => {
+      const found = await assertUnchanged(targetRoot, operation.path, operation.before)
+      if (backup === null) return found
       const copy = backupPath(adoptionRoot, backup)
       await copyPlainFile(resolveInside(targetRoot, operation.path), copy)
       if ((await hashPlainFile(copy)).sha256 !== operation.before) throw new GroupChatError('FILE_CHANGED')
       await flushFile(copy)
-    }
+      return found
+    })
+    input.onProgress?.((index + 1) / resolved.operations.length / 2)
     operations.push({ path: operation.path, before: operation.before, after: operation.file?.sha256 ?? null, backup, ...(before ? { mode: Number(before.mode & 0o777n) } : {}) })
     if (operation.file) for (const directory of missingDirectories(targetRoot, operation.path)) createdDirectories.add(directory)
   }
@@ -558,6 +578,7 @@ export async function applyAdoption(input: {
         ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
         await placeFile(targetRoot, operation.path, input.resolveSource(operation.file), operation.file.sha256, operation.before)
       } else await deleteFile(targetRoot, operation.path, operation.before)
+      input.onProgress?.(0.5 + started / operations.length / 2)
     }
     await flushTouchedDirectories(targetRoot, operations)
     const applied: AdoptionJournal = { ...journal, phase: 'applied' }
@@ -572,7 +593,9 @@ export async function applyAdoption(input: {
     if (error instanceof GroupChatError) throw error
     if (isOutOfSpaceError(error)) throw new GroupChatError('INSUFFICIENT_SPACE')
     const code = (error as NodeJS.ErrnoException).code
-    if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw new GroupChatError('STORAGE_FAILED')
+    if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') {
+      throw new GroupChatError('STORAGE_FAILED', `${describeFiles([operations[started - 1].path])}无法写入，请检查项目中同一位置的文件，已全部恢复`)
+    }
     throw new GroupChatError('FILE_IN_USE', `${describeFiles([operations[started - 1].path])}正被其他软件占用，或没有写入权限，已全部恢复`)
   }
 }

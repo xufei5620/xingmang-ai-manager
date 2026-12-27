@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createTaskRollbackService } from '../task-rollback'
 import type { AgentProvider } from './agent-port'
@@ -562,6 +562,73 @@ describe('teamwork file queueing', () => {
     expect(stuck.tasks.map(({ decision }) => decision?.kind)).toEqual(['file-conflict', 'file-conflict'])
   })
 
+  /** 第一组写到一半停下，工具说没关掉；第二组要写同一个文件。 */
+  async function stopWithoutClosing(options: Partial<TeamworkServiceOptions>) {
+    const allowed: string[] = []
+    const world = create(async (turn) => {
+      const first = turn.purpose === 'plan' ? rounds(world, 'plan').length === 1 : turn.providerId === 'claude'
+      if (turn.purpose !== 'work') return behaveWell(plan({ title: first ? '第一组' : '第二组', writes: ['共用.md'], provider: first ? 'claude' : 'grok' }))(turn)
+      const answer = await turn.request({ kind: 'files', files: [{ path: '共用.md', operation: 'write' }] })
+      if (!answer.allow) return
+      allowed.push(first ? '第一组' : '第二组')
+      if (first) return
+      fs.writeFileSync(at('共用.md'), '第二组')
+      answer.done()
+      turn.finish({ summary: '好' })
+    }, options)
+    const one = await start(world)
+    await until(world, () => allowed.length === 1)
+    const two = unwrap(await world.domain.create({ clientRequestId: 'second', conversationId: 'other', projectId: 'project', coordinatorProviderId: 'claude', permissionMode: 'auto', text: '写周报' }))
+    await settle()
+    const other = async (): Promise<TeamworkSnapshot> => {
+      const snapshot = unwrap(await world.domain.getByConversation({ conversationId: 'other' }))
+      if (!snapshot) throw new Error('no teamwork')
+      return snapshot
+    }
+    unwrap(await world.domain.start({ teamworkId: two.teamworkId, revision: (await other()).revision }))
+    await until(world, () => rounds(world, 'work').length === 2)
+    await settle()
+    expect(allowed).toEqual(['第一组'])
+    world.control.toolCloses = false
+    unwrap(await world.domain.stop({ teamworkId: one.teamworkId }))
+    await settle()
+    expect(allowed).toEqual(['第一组'])
+    return { world, allowed, other, one }
+  }
+
+  it('keeps a file reserved after a stop until the tool is known to be closed', async () => {
+    const { world, allowed, one } = await stopWithoutClosing({ closeCheckDelaysMs: [20] })
+    expect(world.stops.length).toBeGreaterThan(1)
+    expect(await world.rollback.domain.previewRollback({ taskId: one.teamworkId, scope: 'whole-task' })).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+    world.control.toolCloses = true
+    await until(world, () => allowed.length === 2)
+    expect(allowed).toEqual(['第一组', '第二组'])
+    await settle()
+    const asked = world.stops.length
+    await settle()
+    expect(world.stops).toHaveLength(asked)
+  })
+
+  it('lets the customer go on when the tool never confirms that it closed', async () => {
+    const { world, allowed, other } = await stopWithoutClosing({ closeCheckDelaysMs: [20], fileWaitTimeoutMs: 100 })
+    await vi.waitFor(async () => expect((await other()).tasks[0].status).toBe('needs-decision'), { timeout: 3_000 })
+    const stuck = await other()
+    expect(stuck.tasks[0].decision).toMatchObject({ kind: 'file-conflict', customerMessage: '另一项任务已停止，但未能确认其程序已关闭，文件可能仍在变化。请查看文件，确认无误后继续。' })
+    expect(allowed).toEqual(['第一组'])
+    unwrap(await world.domain.actOnTask({ teamworkId: stuck.teamworkId, revision: stuck.revision, taskId: stuck.tasks[0].taskId, action: { kind: 'resume' } }))
+    await vi.waitFor(() => expect(allowed).toEqual(['第一组', '第二组']), { timeout: 3_000 })
+  })
+
+  it('keeps the file for the stopped team when it carries on before the tool confirms', async () => {
+    const { world, allowed, one } = await stopWithoutClosing({ closeCheckDelaysMs: [150] })
+    world.control.toolCloses = true
+    const stopped = await current(world)
+    unwrap(await world.domain.resume({ teamworkId: one.teamworkId, revision: stopped.revision }))
+    await until(world, () => rounds(world, 'work').length === 3)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(allowed).toEqual(['第一组', '第一组'])
+  })
+
   it('lets only one team write a file when their folders contain each other', async () => {
     fs.mkdirSync(at('下级'))
     const order: string[] = []
@@ -741,6 +808,71 @@ describe('teamwork stop, restart and account change', () => {
     expect(rounds(world, 'work').slice(2).every(({ prompt }) => prompt.startsWith('刚才中断了'))).toBe(true)
   })
 
+  it('shows the list again when another provider has to do the checking', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'], provider: 'claude' })))
+    const ready = await prepare(world)
+    const reviewer = ready.tasks[0].reviewerProviderId
+    world.control.providers = providers.map((provider) => provider.providerId === reviewer ? { ...provider, available: false } : provider)
+    expect(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
+    const changed = await current(world)
+    expect(changed.status).toBe('awaiting-start')
+    expect(changed.tasks[0].reviewerProviderId).not.toBe(reviewer)
+    expect(rounds(world, 'work')).toHaveLength(0)
+    unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: changed.revision }))
+    await until(world, ({ status }) => status === 'completed')
+  })
+
+  it('asks again about an edited file when only the other file of the same request was refused', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['一.md', '二.md'] }), {
+      work: async (turn) => {
+        await writeFile(turn, '一.md', 'AI 一')
+        await writeFile(turn, '二.md', 'AI 二')
+        await settle()
+        fs.writeFileSync(at('一.md'), '客户一')
+        fs.writeFileSync(at('二.md'), '客户二')
+        const both = await turn.request({ kind: 'files', files: [{ path: '一.md', operation: 'write' }, { path: '二.md', operation: 'write' }] })
+        expect(both.allow).toBe(false)
+        await writeFile(turn, '一.md', 'AI 又写')
+        turn.finish({ summary: '好' })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const answer = async (name: string, choice: 'allow-once' | 'deny'): Promise<void> => {
+      const asking = await until(world, ({ approvals }) => approvals[0]?.fileNames[0] === name)
+      unwrap(await world.domain.respondApproval({ teamworkId, approvalId: asking.approvals[0].approvalId, choice }))
+    }
+    await answer('一.md', 'allow-once')
+    await answer('二.md', 'deny')
+    await until(world, ({ approvals }) => approvals[0]?.fileNames[0] === '一.md')
+    expect(read('一.md')).toBe('客户一')
+  })
+
+  it('sends nothing after a stop that arrived while the round was being written down', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { work: never }))
+    const ready = await prepare(world)
+    const sequence: string[] = []
+    const { send: sendRound, stop: stopTool } = world.port
+    world.port.send = async (input) => {
+      sequence.push('send')
+      return await sendRound(input)
+    }
+    world.port.stop = async (input) => {
+      sequence.push('stop')
+      return await stopTool(input)
+    }
+    let stopping: Promise<unknown> | null = null
+    world.domain.subscribe(() => {
+      // 这一轮记成“正在发”的那次保存一出来，就点停止。
+      if (stopping || world.opens.length < 2) return
+      stopping = world.domain.stop({ teamworkId: ready.teamworkId })
+    })
+    unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
+    await until(world, ({ status }) => status === 'stopped')
+    await settle()
+    expect(stopping).not.toBeNull()
+    expect(sequence.lastIndexOf('send')).toBeLessThan(sequence.indexOf('stop'))
+  })
+
   it('says so when it cannot prove that a tool has gone', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { work: never }))
     world.control.toolCloses = false
@@ -906,6 +1038,43 @@ describe('teamwork conversation with the customer', () => {
     const done = await until(world, ({ status }) => status === 'completed')
     expect(rounds(world, 'work')[1].prompt).toContain('金额保留两位小数')
     expect(done.tasks[0].customerNote).toBe('金额保留两位小数')
+  })
+
+  it('keeps the order when the customer resumes after skipping the task that ran out of balance', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }, { title: '乙', writes: ['乙.md'], after: [1] }, { title: '丙', writes: ['丙.md'], after: [2] }), {
+      work: (turn) => {
+        if (titleOf(turn) === '甲') turn.fail('insufficient-balance', false)
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const broken = await until(world, (snapshot) => task(snapshot, '甲').status === 'interrupted')
+    unwrap(await world.domain.actOnTask({ teamworkId, taskId: task(broken, '甲').taskId, revision: broken.revision, action: { kind: 'skip' } }))
+    const skipped = await until(world, (snapshot) => task(snapshot, '乙').status === 'interrupted')
+    unwrap(await world.domain.resume({ teamworkId, revision: skipped.revision }))
+    await until(world, () => rounds(world, 'work').length === 2)
+    await settle()
+    expect(rounds(world, 'work').map(titleOf)).toEqual(['甲', '乙'])
+    expect(task(await current(world), '丙').status).toBe('waiting')
+  })
+
+  it('keeps a new record when the old one has passed its retention period', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+      message: (turn) => turn.finish({ reply: '马上改', tasks: [1] }),
+      work: async (turn) => {
+        await writeFile(turn, '甲.md', `第 ${rounds(world, 'work').length} 次`)
+        turn.finish({ summary: '好' })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ status }) => status === 'completed')
+    clock += 40 * 24 * 60 * 60 * 1000
+    await world.rollback.recorder.prune()
+    expect(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).toMatchObject({ ok: false })
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再改一下' }))
+    await until(world, ({ status }) => status === 'completed' && rounds(world, 'work').length === 2)
+    expect(read('甲.md')).toBe('第 2 次')
+    expect(unwrap(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).files.map(({ relativeLocation }) => relativeLocation)).toEqual(['甲.md'])
+    expect(world.errors).toEqual([])
   })
 
   it('redoes tasks in their order, so that the later one uses the new result', async () => {

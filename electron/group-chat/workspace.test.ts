@@ -23,12 +23,16 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-async function copyProject() {
+/** `later` 是当作写完以后又过了多久才记的时间。 */
+async function copyProject(later = 0) {
   const { files } = await scanFolder(source)
   const baseRoot = path.join(root, 'base')
   const base = await createBase(source, files, baseRoot)
   const workRoot = path.join(root, 'work')
+  const realNow = Date.now
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + later)
   const stamps = await fillWorkFolder(base, (file) => path.join(baseRoot, file.path), workRoot)
+  clock.mockRestore()
   return { base, workRoot, stamps }
 }
 
@@ -94,8 +98,16 @@ describe('copies and versions', () => {
     expect(fs.readdirSync(path.join(versionRoot, 'files'))).toEqual(['index.html'])
   })
 
+  it('does not go by the time of a file that was only just written', async () => {
+    // 时间记得粗的硬盘上，这时候改成一样长的，大小和时间都跟改以前一样，只能读内容。
+    expect((await copyProject()).stamps.size).toBe(0)
+  })
+
   it('notices an edit that puts the old modification time back', async () => {
-    const { base, workRoot, stamps } = await copyProject()
+    const { base, workRoot, stamps } = await copyProject(10_000)
+    expect(stamps.size).toBe(2)
+    // 等硬盘的时间走过一格。
+    await new Promise((resolve) => setTimeout(resolve, 50))
     const file = path.join(workRoot, 'index.html')
     const { atime, mtime } = fs.statSync(file)
     fs.writeFileSync(file, 'diff')

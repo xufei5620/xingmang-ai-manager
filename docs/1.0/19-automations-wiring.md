@@ -16,6 +16,7 @@
 ## 2. 画面
 
 - 「查看」「回答」用 `HostApp` 给的 `openConversation` 直接进那条对话。
+- 没填完的新任务存在内存里，用 `accountScope` 认人，不用 `domains`：同一个人续上登录，`domains` 会换成新的一份。编辑已有任务时改到一半的不留。
 - 左侧栏的数字：`HostApp` 用 `useAutomationCount` 听着，读的是主进程给的 `attentionCount`（有几次在等客户，一次里连着问几项只算一次）。换了人马上归零。
 - 别的页面还没有自己报数字的口子：`defineHostPage` 里没有这一项，`HostApp` 的 `counts` 现在只写了 `automations`。机器人、历史对话要显示数字时，照样各加一个。
 

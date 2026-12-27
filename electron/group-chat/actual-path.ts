@@ -5,9 +5,19 @@ import path from 'node:path'
 export function readActualPath(target: string): string {
   const rest: string[] = []
   for (let current = target; ; current = path.dirname(current)) {
-    if (fs.lstatSync(current, { throwIfNoEntry: false }) !== undefined) return path.join(fs.realpathSync.native(current), ...rest)
+    if (existsOnDisk(current)) return path.join(fs.realpathSync.native(current), ...rest)
     rest.unshift(path.basename(current))
     if (path.dirname(current) === current) return target
+  }
+}
+
+/** 上一级被客户换成了普通文件，也是没有。 */
+function existsOnDisk(target: string): boolean {
+  try {
+    return fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return false
+    throw error
   }
 }
 

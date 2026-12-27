@@ -109,6 +109,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
   const [chosenIds, setChosenIds] = useState<ReadonlyArray<string>>(() => group.members.map(({ providerId }) => providerId))
   /** 点了“重新选择”以后先并排摆开，项目里的那一版不动。 */
   const [reselecting, setReselecting] = useState(false)
+  /** 客户点开要先看的那一家。答完就放回按先后排，不然它接连来问时别家一直轮不到。 */
   const [promptId, setPromptId] = useState<string | null>(null)
   const [closedReply, setClosedReply] = useState<string | null>(null)
   const [destination, setDestination] = useState<GroupChatVersionRef | null>(null)
@@ -214,7 +215,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
         )}
       <div className="group-chat-footer" inert={covered}>
         {prompt
-          ? <MemberPrompt key={`${prompt.member.providerId}/${prompt.member.pendingRequest?.requestId}`} prompt={prompt} busy={props.busy} onRespond={(response) => props.onRespond(groupId, prompt.member.providerId, response)} onStop={() => props.onStop(groupId, prompt.member.providerId)} onOpenLink={props.onOpenLink} onCopy={props.onCopy} />
+          ? <MemberPrompt key={`${prompt.member.providerId}/${prompt.member.pendingRequest?.requestId}`} prompt={prompt} busy={props.busy} onRespond={(response) => { setPromptId(null); props.onRespond(groupId, prompt.member.providerId, response) }} onStop={() => props.onStop(groupId, prompt.member.providerId)} onOpenLink={props.onOpenLink} onCopy={props.onCopy} />
           : (
             <FollowUpComposer
               openFeatures={props.openFeatures}
@@ -285,7 +286,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
           )
           : <NewGroupChat openFeatures={props.openFeatures} members={props.members} projects={projects} draft={props.draft} inspection={props.inspection} busy={props.busy} onDraftChange={props.onDraftChange} onBrowseFolder={props.onBrowseFolder} onUpload={props.onUpload} onStart={props.onStart} onVoice={props.onVoice} />}
       </div>
-      {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
+      {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} writePercent={groups.find(({ groupId }) => groupId === dialog.preview.groupId)?.writePercent} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
       {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
       {dialog?.kind === 'delete' && <DeleteDialog title={dialog.title} preview={dialog.preview} members={props.members} busy={props.busy} onDelete={() => props.onDelete(dialog.preview.groupId)} onClose={props.onDialogClose} />}
     </AppLayout>

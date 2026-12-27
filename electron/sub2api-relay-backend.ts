@@ -175,8 +175,19 @@ function orderSettlement(value: unknown): NewApiTopupOrder['settlement'] {
   if (raw === 'PAID' || raw === 'RECHARGING') return 'processing'
   return raw === 'FAILED' ? 'review' : undefined
 }
+// 对照 Wei-Shaw/sub2api 270eac6 和 c14f577 的 payment/types.go。REFUND_FAILED 是没退成，钱还在商家那边，
+// 会不会再退说不准，不归进来，照旧当作待确认。
+function orderRefund(value: unknown): NewApiTopupOrder['refund'] {
+  const raw = str(value).toUpperCase()
+  if (raw === 'REFUND_REQUESTED' || raw === 'REFUNDING' || raw === 'REFUND_PENDING') return 'refunding'
+  if (raw === 'PARTIALLY_REFUNDED') return 'partially-refunded'
+  return raw === 'REFUNDED' ? 'refunded' : undefined
+}
+function orderKind(value: unknown): NewApiTopupOrder['kind'] {
+  return value === 'balance' || value === 'subscription' ? value : undefined
+}
 function parseOrders(payload: unknown): NewApiTopupOrdersPage {
-  const p = record(payload); const items = Array.isArray(p.items) ? p.items : []; const orders: NewApiTopupOrder[] = items.slice(0, 100).map((v) => { const x = record(v); const status = orderStatus(x.status); const settlement = orderSettlement(x.status); return { id: num(x.id), amount: num(x.amount), money: num(x.pay_amount ?? x.amount), tradeNo: str(x.out_trade_no), paymentMethod: str(x.payment_type), paymentProvider: str(x.payment_type), createdAt: iso(x.created_at), completedAt: iso(x.completed_at) || null, status, ...(settlement ? { settlement } : {}) } })
+  const p = record(payload); const items = Array.isArray(p.items) ? p.items : []; const orders: NewApiTopupOrder[] = items.slice(0, 100).map((v) => { const x = record(v); const status = orderStatus(x.status); const settlement = orderSettlement(x.status); const refund = orderRefund(x.status); const kind = orderKind(x.order_type); return { id: num(x.id), amount: num(x.amount), money: num(x.pay_amount ?? x.amount), tradeNo: str(x.out_trade_no), paymentMethod: str(x.payment_type), paymentProvider: str(x.payment_type), createdAt: iso(x.created_at), completedAt: iso(x.completed_at) || null, status, ...(settlement ? { settlement } : {}), ...(refund ? { refund } : {}), ...(kind ? { kind } : {}) } })
   return { page: num(p.page, 1), pageSize: num(p.page_size, 10), total: num(p.total, orders.length), orders }
 }
 function parsePlans(payload: unknown): NewApiSubscriptionPlan[] {

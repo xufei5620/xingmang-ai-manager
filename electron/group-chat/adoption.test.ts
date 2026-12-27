@@ -125,6 +125,15 @@ describe('adopting a version', () => {
     expect(read('index.html')).toBe('claude')
   })
 
+  it('leaves a customer file alone when it took the place of a folder', async () => {
+    const base = put(target, { 'assets/logo.svg': 'logo', 'index.html': 'old' })
+    fs.rmSync(path.join(target, 'assets'), { recursive: true })
+    fs.writeFileSync(path.join(target, 'assets'), 'mine')
+    const { plan } = await adopt(base, put(versionFiles, { 'index.html': 'new' }))
+    expect(plan).toMatchObject({ conflicts: [], deletions: [] })
+    expect([read('assets'), read('index.html')]).toEqual(['mine', 'new'])
+  })
+
   it('deletes only what the customer ticked', async () => {
     const base = put(target, { a: '1', b: '2' })
     await adopt(base, new Map(), emptyLedger, { conflicts: {}, deletePaths: new Set(['a']) })

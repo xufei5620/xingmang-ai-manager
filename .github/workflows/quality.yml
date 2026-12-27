@@ -693,8 +693,10 @@ jobs:
           path: dist-orca/main
       - run: npx --no-install playwright install chromium
       - run: npm run typecheck
-      # The other half of `npm test`; its vitest half runs in macos-vitest below.
-      - run: npm run test:scripts && npm run test:browser
+      # The rest of `npm test`; its vitest half and the other two browser shares
+      # run in macos-vitest below. The 1.0 pages had grown test:browser to 24 of
+      # this job's 42 minutes (#2734), so it is dealt like the Windows shards.
+      - run: npm run test:scripts && npm run test:browser:1 && npm run test:browser:2
       - run: npm run test:mac:free-signing
       - name: Rehearse the release signing keychain on a throwaway certificate
         # publish-release.yml 的 macos-build 挂 environment: release，PR 上从来不跑，
@@ -787,8 +789,10 @@ jobs:
         include:
           - shard: 1
             command: npm run test:vitest -- --shard=1/2
+            browser: npm run test:browser:3
           - shard: 2
             command: npm run test:vitest -- --shard=2/2
+            browser: npm run test:browser:4
     name: macos-vitest (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -815,6 +819,9 @@ jobs:
       - run: npx --no-install playwright install chromium
       - name: Run vitest shard ${{ matrix.shard }}
         run: ${{ matrix.command }}
+      # The two browser shares macos-test leaves out.
+      - name: Run the browser share beside vitest shard ${{ matrix.shard }}
+        run: ${{ matrix.browser }}
       - name: Fail if the test run left files in the working tree
         shell: bash
         run: |
@@ -1070,8 +1077,10 @@ jobs:
           path: ~/.cache/ci-apt-archives
           key: ${{ steps.apt-cache.outputs.cache-primary-key }}
       - run: npm run typecheck
-      # The other half of `npm test`; its vitest half runs in linux-vitest below.
-      - run: npm run test:scripts && npm run test:browser
+      # Its vitest half runs in linux-vitest below, and its browser half beside
+      # the renderer v2 shards in linux-renderer-v2-browser: the 1.0 pages had
+      # grown test:browser to 24 of this job's 35 minutes (#2734).
+      - run: npm run test:scripts
       # The renderer v2 browser suites are plain Chromium, so they need no
       # Electron and no display server here. This step and
       # linux-renderer-v2-browser's two shards add up to exactly
@@ -1204,6 +1213,12 @@ jobs:
             command: npm run test:v2:browser:fixture:linux:1
           - shard: 2
             command: npm run test:v2:browser:fixture:linux:2
+          # The browser half of `npm test`, which linux-test ran until the 1.0
+          # pages outgrew it.
+          - shard: node-1
+            command: npm run test:browser:1 && npm run test:browser:2
+          - shard: node-2
+            command: npm run test:browser:3 && npm run test:browser:4
     name: linux-renderer-v2-browser (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1552,10 +1567,18 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      # node-pty and cpu-features compile side by side, and each downloads the
+      # Node headers into the same node-gyp cache directory. One can compile
+      # against a uv.h the other is still writing (#2725, twice in one day). The
+      # Node that setup-node installed already ships its headers, so use those.
       - name: Install vendor/orca dependencies
         working-directory: vendor/orca
         timeout-minutes: 10
-        run: npx --yes pnpm@12.18.0 install --frozen-lockfile
+        run: |
+          npm_config_nodedir="$(dirname "$(dirname "$(command -v node)")")"
+          test -f "$npm_config_nodedir/include/node/uv.h"
+          export npm_config_nodedir
+          npx --yes pnpm@12.18.0 install --frozen-lockfile
       - name: Run vendor/orca unit tests
         working-directory: vendor/orca
         timeout-minutes: 20

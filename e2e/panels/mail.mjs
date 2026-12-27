@@ -98,6 +98,37 @@ export default function register({ check, open }) {
     }
   })
 
+  check('what connecting a mailbox costs can be read together with the button, even in the smallest window', async (page) => {
+    const readBoth = async (text) => {
+      const charge = page.getByText(text)
+      const connect = page.getByRole('button', { name: '连接', exact: true })
+      await connect.scrollIntoViewIfNeeded()
+      assert.equal(await charge.evaluate((element) => element.scrollHeight <= element.clientHeight + 1 && element.scrollWidth <= element.clientWidth + 1), true)
+      const { height } = page.viewportSize()
+      const [above, below] = [await charge.boundingBox(), await connect.boundingBox()]
+      assert.ok(above.y >= 0 && above.y + above.height <= below.y && below.y + below.height <= height, JSON.stringify({ above, below, height }))
+    }
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }]) {
+      await page.setViewportSize(viewport)
+      await openMail('应用4_邮件汇报_2获取授权码')
+      await readBoth('连接后将整理最近 24 小时的邮件，按实际用量扣费。断开后重新连接，会重新整理并再次扣费。')
+      // 填错了、报着错，这句也还在。
+      await page.getByRole('button', { name: '连接', exact: true }).click()
+      await page.getByRole('alert').waitFor()
+      await readBoth('连接后将整理最近 24 小时的邮件，按实际用量扣费。断开后重新连接，会重新整理并再次扣费。')
+    }
+    // 断开以后从设置里连回来，看到的是同一句。
+    await openMail('应用4_邮件汇报_8设置')
+    await page.getByRole('button', { name: '断开', exact: true }).first().click()
+    await page.getByRole('dialog').getByRole('button', { name: '断开', exact: true }).click()
+    await page.getByText('已断开 QQ 邮箱，授权码和本地邮件已删除').waitFor()
+    await page.locator('.mail-add').getByRole('button', { name: 'QQ 邮箱' }).click()
+    await readBoth('断开后重新连接，会重新整理并再次扣费。')
+    await openMail('应用4_邮件汇报_7连接失败')
+    await page.getByRole('button', { name: '重新连接' }).click()
+    await readBoth('重新连接后，只整理尚未整理的邮件，按实际用量扣费。')
+  })
+
   check('the customer connects a mailbox, agrees and gets the first report', async (page) => {
     await openMail('应用4_邮件汇报_1未连接')
     await page.getByRole('button', { name: 'QQ 邮箱' }).click()

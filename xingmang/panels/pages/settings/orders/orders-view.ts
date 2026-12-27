@@ -3,7 +3,7 @@ import type { Currency } from '../records/money'
 import type { StateTone } from '../records/RecordParts'
 
 export type OrderKind = 'topup' | 'subscription' | 'code'
-export type OrderStatus = 'paid' | 'pending' | 'expired' | 'failed' | 'unknown'
+export type OrderStatus = 'paid' | 'pending' | 'expired' | 'failed' | 'unknown' | 'refunding' | 'partially-refunded' | 'refunded'
 export type OrderPaymentMethod = 'alipay' | 'wechat' | 'balance' | 'other'
 
 /** 一笔订单。金额单位是元，时间是客户电脑上的。 */
@@ -52,7 +52,13 @@ export const orderStatuses: Readonly<Record<OrderStatus, { label: string; tone: 
   expired: { label: '已过期', tone: 'waiting' },
   failed: { label: '支付失败', tone: 'danger' },
   unknown: { label: '待确认', tone: 'waiting' },
+  refunding: { label: '退款中', tone: 'attention' },
+  'partially-refunded': { label: '部分退款', tone: 'waiting' },
+  refunded: { label: '已退款', tone: 'waiting' },
 }
+
+/** 付过又退的。不能继续支付、不能开票，也不算进已付。 */
+export const refundStatuses: ReadonlyArray<OrderStatus> = ['refunding', 'partially-refunded', 'refunded']
 
 export function isOrdersFiltered({ range, kind, status, search }: OrdersFilter): boolean {
   return !('preset' in range && range.preset === 'all') || kind !== null || status !== null || search !== ''

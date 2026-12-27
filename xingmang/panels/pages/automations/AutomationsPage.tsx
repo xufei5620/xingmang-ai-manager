@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { AutomationFolder, AutomationOverview, AutomationRunView, AutomationTaskDraft, AutomationTaskView } from '../../../core/automation-contract'
 import { PageHeader } from '../../app/PageHeader'
 import emptyImage from '../../assets/automations/empty.webp'
@@ -128,6 +128,14 @@ export function AutomationsPage(props: AutomationsPageProps) {
   const running = useRef(false)
   /** 同一件事再点一次用同一个编号，主进程就知道不是新的一次；内容改了才换。 */
   const requestIds = useRef(new Map<string, string>())
+  // 填写窗口开着时整页被换掉（登录过期去了登录页），跟点关闭一样留着。
+  const leave = useRef(keepNewTask)
+  useEffect(() => { leave.current = keepNewTask })
+  useEffect(() => () => leave.current(), [])
+
+  function keepNewTask() {
+    if (editor?.task === null) props.onUnfinishedChange(keepUnfinished(unfinished, editor))
+  }
 
   /** 一次只做一件，连点第二下不算。没做成就把原因写给客户。 */
   async function perform<TData>(call: () => Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly customerMessage: string } }>, onDone?: (data: TData) => void) {
@@ -205,7 +213,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
   }
 
   function closeEditor() {
-    if (editor?.task === null) props.onUnfinishedChange(keepUnfinished(unfinished, editor))
+    keepNewTask()
     setEditor(null)
   }
 

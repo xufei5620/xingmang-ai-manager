@@ -1131,6 +1131,48 @@ describe('disconnecting and switching accounts', () => {
     }
   })
 
+  it('analyses the last 24 hours again once a mailbox was disconnected and added back, as the connect page says', async () => {
+    for (const hasOther of [false, true]) {
+      const bench = await createConnected()
+      if (hasOther) await bench.connect('netease')
+      await bench.accept()
+      const { mailboxId } = unwrap(await bench.service.getState()).mailboxes.find(({ providerId }) => providerId === 'qq')!
+      unwrap(await bench.service.disconnectMailbox({ mailboxId }))
+      await bench.connect()
+      // 连上本身不花钱，花在接下来的那次整理。
+      expect(bench.model.calls).toHaveLength(1)
+      await (hasOther ? bench.runNow() : bench.accept())
+      expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject)), String(hasOther)).toEqual([['茶杯 1', '茶杯 2'], ['茶杯 1', '茶杯 2']])
+    }
+  })
+
+  it('never analyses the same mail again after a lost connection, a new sign-in, another model or a new password', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.greeting = '* BYE'
+    await bench.runNow()
+    bench.servers.qq.options.greeting = '* OK'
+    await bench.runNow()
+    await bench.service.switchAccount({ ...leaseA, sessionRevision: 9 })
+    await bench.runNow()
+    await bench.service.switchAccount(null)
+    await bench.service.switchAccount({ ...leaseA, sessionRevision: 10 })
+    await bench.runNow()
+    const { settings, mailboxes } = unwrap(await bench.service.getState())
+    unwrap(await bench.service.updateSettings({ expectedRevision: settings.revision, aiFamily: 'claude' }))
+    await bench.runNow()
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    await bench.runNow()
+    expect(unwrap(await bench.service.getState()).mailboxes[0]!.health).toBe('credential-invalid')
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId: mailboxes[0]!.mailboxId }))
+    await bench.settle()
+    expect((await bench.runNow()).receivedCount).toBe(2)
+    expect(bench.model.calls).toHaveLength(1)
+    arrive(bench, 9)
+    await bench.runNow()
+    expect(bench.model.calls.slice(1).map(({ family, mails }) => [family, mails.map(({ subject }) => subject)])).toEqual([['claude', ['茶杯 9']]])
+  })
+
   it('does not blame a mailbox that was connected again for the connection it replaced', async () => {
     for (const isRemoved of [true, false]) {
       const bench = await createConnected()

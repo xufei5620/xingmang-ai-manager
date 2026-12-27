@@ -46,7 +46,8 @@ function installFakeBridge() {
   let reclaimable = 1181116006
   const conversation = (change) => ({ conversationId: 'c1', providerId: 'codex', title: '周报', projectLabel: null, runState: 'running', activeTurnId: 't1', hasPendingRequest: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...change })
   const keychainRefused = { ok: false, error: { code: 'SERVER_ERROR', retryable: false, actionHint: 'restart-app', customerMessage: 'Mac 钥匙串未授权，星芒无法读取本机登录信息，已保存的账号不受影响。请点击「重新打开星芒」，在钥匙串弹窗中输入本机开机密码并点击「始终允许」。如持续提示密码错误，请尝试以前使用的开机密码。' } }
-  let folder = { sessionRevision: 1, state: 'ready', displayLocation: 'C 盘 · 个人文件夹 · 星芒AI素材', createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 1 }
+  let folder = { sessionRevision: 1, state: 'ready', displayLocation: 'C 盘 · 个人文件夹 · 星芒AI素材', createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 1, ...setup.folder }
+  let olderBytes = 97 * 1024 ** 2
   const setFolder = (change) => { folder = { ...folder, ...change }; emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folder }) }
   window.xingmangUi = {
     account: {
@@ -88,7 +89,11 @@ function installFakeBridge() {
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), restartApp: record('restartApp', async () => ok({ restarting: true })), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
-    billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
+    // 没有账号那一栏时，设置一打开先停在订单上。
+    billing: {
+      getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet,
+      topup: { listTopupOrders: async () => fail('NETWORK_ERROR', '没有') },
+    },
     domains: {
       list: async () => ok(setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates']),
       forSession: () => ({
@@ -141,7 +146,14 @@ function installFakeBridge() {
         storage: {
           getState: async () => ok(folder),
           listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
+          browseForExistingFolder: record('findStorage', async () => ok(null)),
           chooseFolder: record('chooseStorage', async () => { setFolder({ state: 'moving', progress: { files: 3, totalFiles: 12, bytes: 25, totalBytes: 100 } }); return ok(folder) }),
+          measureOlderCopies: async () => ok({ bytes: olderBytes }),
+          removeOlderCopies: async () => {
+            const freedBytes = olderBytes
+            olderBytes = 0
+            return ok({ freedBytes })
+          },
           subscribe: listen('storage'),
         },
         updates: {
@@ -154,13 +166,13 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { capabilities, emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open }) {
   let installed = false
 
-  async function openSettings(page, setup = {}, section) {
+  async function openHost(page, setup = {}) {
     if (!installed) {
       await page.addInitScript(installFakeBridge)
       installed = true
@@ -169,6 +181,9 @@ export default function register({ check, open }) {
     await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
     await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
     await page.locator('.composer').waitFor()
+  }
+  async function openSettings(page, setup = {}, section) {
+    await openHost(page, setup)
     await openAccountMenu(page)
     await page.getByRole('menuitem', { name: '设置' }).click()
     await settings(page).waitFor()
@@ -422,6 +437,19 @@ export default function register({ check, open }) {
     assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
   })
 
+  check('duplicate copies in the media folder are only removed after the customer agreed', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'] }, '数据隐私')
+    const clean = settings(page).getByRole('button', { name: '清理重复的旧副本' })
+    await clean.click()
+    const dialog = page.getByRole('dialog', { name: '清理重复的旧副本' })
+    await dialog.getByText('约 97 MB，删除后无法恢复').waitFor()
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await clean.click()
+    await dialog.getByRole('button', { name: '清理', exact: true }).click()
+    await settings(page).getByText('已清理，释放 97 MB').waitFor()
+    assert.equal(await clean.count(), 0)
+  })
+
   check('storage is cleaned and a tool backup is made and restored', async (page) => {
     await openSettings(page, {}, '数据隐私')
     await settings(page).getByRole('button', { name: '清理 1.1 GB' }).click()
@@ -455,10 +483,40 @@ export default function register({ check, open }) {
     await settings(page).getByText('文件已复制，正在核对').waitFor()
   })
 
+  check('a newer folder can still be pointed at when an earlier one was found', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'] }, '数据隐私')
+    await page.evaluate(() => window.fakeHost.setFolder({ state: 'missing', displayLocation: null, earlierFolder: { foundId: 'found-1', displayLocation: 'D 盘 · 星芒AI素材', works: 36 } }))
+    await settings(page).getByRole('button', { name: '选择其他位置' }).click()
+    await page.getByRole('dialog', { name: '选择素材文件夹' }).getByRole('button', { name: '找回原文件夹' }).click({ timeout: 5000 })
+    assert.equal((await called(page, 'findStorage')).length, 1)
+  })
+
   check('a settings page without the works folder ready leaves it out', async (page) => {
     await openSettings(page, {}, '数据隐私')
     await settings(page).getByRole('button', { name: '清理 1.1 GB' }).waitFor()
     assert.equal(await settings(page).getByText('素材文件夹').count(), 0)
+  })
+
+  check('a works folder that cannot be found is said once for each account and leads to its settings', async (page) => {
+    const toast = page.locator('.xm-toast', { hasText: '未找到素材文件夹' })
+    const signIn = (userId, sessionRevision) => page.evaluate(([user, revision]) => window.fakeHost.emit('account', {
+      type: 'session-changed', sessionRevision: revision,
+      session: { authenticated: true, sessionRevision: revision, account: { userId: user, username: `user-${user}`, displayName: null, group: null }, capabilities: window.fakeHost.capabilities },
+    }), [userId, sessionRevision])
+    // 设置开着的时候不弹，所以先不开设置。
+    await openHost(page, { domains: ['deviceData', 'settings', 'storage'], folder: { state: 'unavailable' } })
+    await toast.getByRole('button', { name: '查看' }).click()
+    await settings(page).getByRole('button', { name: '重新检查' }).waitFor()
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    // 后台又找了一遍、同一个人的登录续了期，都不再提。
+    await page.evaluate(() => window.fakeHost.setFolder({}))
+    await signIn(7, 2)
+    await page.evaluate(() => window.fakeHost.setFolder({}))
+    await page.waitForTimeout(200)
+    assert.equal(await toast.count(), 0)
+    await signIn(8, 3)
+    await toast.waitFor()
   })
 
   check('backups that cannot be read are not called missing', async (page) => {

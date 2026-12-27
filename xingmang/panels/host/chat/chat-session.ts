@@ -282,8 +282,12 @@ export function createChatSession(options: ChatSessionOptions) {
 
   function forgetConversation(id: string) {
     heardWhileListing.delete(id)
-    // 正在读的那一份里可能还有它，作废了再读一遍。
-    const reading = store.getState().list.status === 'loading'
+    const { list } = store.getState()
+    const index = list.items.findIndex(({ conversationId }) => conversationId === id)
+    // 翻页是从“上次读到的最后一段”往后数的。移除的正好是它，主程序就找不到从哪接着读，改从它前面那一段数。
+    const nextCursor = list.nextCursor === id ? list.items[index - 1]?.conversationId ?? null : list.nextCursor
+    // 正在读的那一份里可能还有它，作废了再读一遍；前面没有别的可以接着数的，也从头读。
+    const reading = list.status === 'loading' || nextCursor !== list.nextCursor && nextCursor === null
     listRead += 1
     buffers.get(id)?.clear()
     buffers.delete(id)
@@ -293,7 +297,7 @@ export function createChatSession(options: ChatSessionOptions) {
     store.setState((current) => {
       const conversations = { ...current.conversations }
       delete conversations[id]
-      return { ...current, conversations, list: { ...current.list, loadingMore: false, items: current.list.items.filter(({ conversationId }) => conversationId !== id) } }
+      return { ...current, conversations, list: { ...current.list, nextCursor, loadingMore: false, items: current.list.items.filter(({ conversationId }) => conversationId !== id) } }
     })
     if (reading) void loadList()
   }
@@ -862,12 +866,14 @@ export function createChatSession(options: ChatSessionOptions) {
       const { list } = store.getState()
       if (list.status !== 'ready' || list.nextCursor === null || list.loadingMore) return
       const started = generation
+      const read = listRead
       const cursor = list.nextCursor
       update({ list: { ...list, loadingMore: true } })
       const result = await ask(() => chat.listConversations({ limit: 50, cursor }))
       if (started !== generation) return
       store.setState((current) => {
-        if (!result.ok) return { ...current, list: { ...current.list, loadingMore: false } }
+        // 读的这段时间里移除过对话，或者整份重读过：这一页可能还带着移除了的那段，不要。
+        if (!result.ok || read !== listRead) return { ...current, list: { ...current.list, loadingMore: false } }
         const known = new Set(current.list.items.map(({ conversationId }) => conversationId))
         const items = [...current.list.items, ...result.data.items.filter(({ conversationId }) => !known.has(conversationId))]
         return { ...current, list: { status: 'ready', items, nextCursor: result.data.nextCursor, loadingMore: false } }

@@ -3,6 +3,7 @@ import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { resolveCliCommand } from '../tool-installation'
 import { resolveHarnessDirectories } from '../harness-directories'
+import { createClaudeToolMemory, type ClaudeToolKnowledge } from './claude'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import { createNativeChatAttachments, type NativeChatAttachmentHost } from './service-attachments'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
@@ -29,6 +30,7 @@ import { checkFields, createChatScope, failure, reject, sameOwner, take, validId
 import {
   createTurns, type NativeChatActiveTurn, type NativeChatHoldUntil, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
 } from './service-turns'
+import type { NativeChatTiming } from './types'
 
 export type { NativeChatActiveTurn, NativeChatHoldUntil, NativeChatSubmitOutcome, NativeChatTurnOrigin }
 
@@ -95,7 +97,7 @@ interface Host {
 }
 
 export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChatAccountModels>[0] &
-  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment'> & {
+  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment' | 'claudeTools'> & {
     /** Conversations that must never show up in the list on the home page keep their own index. */
     hidden?: boolean
     /** Where the DeepSeek tool keeps its conversations. Without it they cannot be read back. */
@@ -103,6 +105,9 @@ export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChat
     /** Only a code for the reason. */
     log?: (event: string, detail: { readonly providerId: string; readonly reason: string }) => void
   }
+
+// The home page and the hidden conversations use the same copy of the tool.
+const claudeTools = createClaudeToolMemory<ClaudeToolKnowledge>()
 
 // Nobody can tidy up conversations they cannot see.
 const hiddenRecords = 1_000
@@ -150,8 +155,10 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     keepRecords: options.hidden ? hiddenRecords : undefined,
     listAccountModels: models.listAccountModels,
     createRuntime: createNativeChatRuntimeFactory({
-      ...options, ...models, ...(options.hidden ? { codexHome } : {}),
+      ...options, ...models, claudeTools, ...(options.hidden ? { codexHome } : {}),
     }),
+    forgetTool: (id) => { if (!id || id === 'claude') claudeTools.forget() },
+    onTiming: options.onTiming,
     defaultProjectPath: lease => ownFolder(root, lease, 'workspace'),
   })
 }
@@ -167,6 +174,8 @@ interface ChatDependencies extends Host {
   rememberFolders?: boolean
   homeFolder?: string
   now?: () => string
+  forgetTool?: NativeChatCatalogDeps['forgetTool']
+  onTiming?: (timing: NativeChatTiming) => void
 }
 
 async function unsupported(): Promise<ChatResult<never>> {
@@ -185,7 +194,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const catalog = createNativeChatCatalog({
     store, now: scope.now, getLease: scope.getLease, isCurrent: scope.isCurrent, emit: scope.emit,
-    attachments, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder,
+    attachments, forgetTool: deps.forgetTool, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder,
     async verifyProject(lease, entry) {
       const room = await rooms.open(lease, entry.conversationId)
       if (!room) return false
@@ -207,7 +216,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const { questions } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
-  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments })
+  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, onTiming: deps.onTiming })
   const { restore, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, busy: turns.busy,
     keepRecords: deps.keepRecords ?? nativeChatIndexLimits.conversations,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useReducer, useState, useSyncExternalStore } from 'react'
 import type { TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
@@ -9,6 +9,7 @@ import type { TeamworkTab } from '../../../pages/teamwork/types'
 import { Button } from '../../../ui/controls'
 import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
 import type { HostPageProps } from '../define'
+import { teamworkDraftsOf } from './drafts'
 import { TeamworkComposer } from './TeamworkComposer'
 import { createTeamworkSession } from './teamwork-session'
 import { findArtifactLocation, findRestorable, listRequests, toFileChange, toTeamwork } from './to-teamwork'
@@ -31,15 +32,13 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
   const [tab, setTab] = useState<TeamworkTab>('graph')
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
-  const [text, setText] = useState('')
-  /** 没发成的那一句再发还用原来的编号，不会让主 AI 收到两遍。 */
-  const [draftId, setDraftId] = useState(() => crypto.randomUUID())
+  const [, redraw] = useReducer((count: number) => count + 1, 0)
 
   useEffect(() => session?.start(), [session])
 
   const startOver = () => navigate('home')
   const snapshot = state?.snapshot
-  if (!session || !state || !snapshot) {
+  if (openedId === null || !session || !state || !snapshot) {
     const failed = state?.status === 'failed'
     return (
       <div className="teamwork planning">
@@ -51,21 +50,25 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   }
 
   const { teamworkId } = snapshot
+  const drafts = teamworkDraftsOf(domains)
+  const draft = drafts.read(openedId)
   const [question] = snapshot.questions
   const asking = question && snapshot.tasks.find(({ taskId }) => taskId === question.taskId)
   const askerName = question && (snapshot.providers.find(({ providerId }) => providerId === question.providerId)?.displayName ?? describeMissingProvider(question.providerId).name)
   const composer = describeComposer(snapshot)
 
   function changeText(next: string) {
-    setText(next)
-    setDraftId(crypto.randomUUID())
+    if (openedId === null) return
+    drafts.change(openedId, next)
+    redraw()
   }
 
   async function send(): Promise<void> {
-    const sent = text
-    if (await session?.act('message', (_, api) => api.sendMessage({ teamworkId, clientRequestId: draftId, text: sent.trim() }))) {
-      setText((current) => current === sent ? '' : current)
-      setDraftId(crypto.randomUUID())
+    if (openedId === null) return
+    const { text, requestId } = draft
+    if (await session?.act('message', (_, api) => api.sendMessage({ teamworkId, clientRequestId: requestId, text: text.trim() }))) {
+      drafts.sent(openedId, requestId)
+      redraw()
     }
   }
 
@@ -102,7 +105,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
-          : <TeamworkComposer {...composer} text={text} canStop={stoppableStatuses.has(snapshot.status)} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
+          : <TeamworkComposer {...composer} text={draft.text} canStop={stoppableStatuses.has(snapshot.status)} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
         back={back}
         onNewConversation={startOver}
         onTabChange={setTab}
