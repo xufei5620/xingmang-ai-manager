@@ -521,6 +521,79 @@ describe('results that could not be saved', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
+  it('enters an order again in the folder that replaced a lost one only when the caller still knows it and the ledger agrees', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const { request: remembered } = await f.desk.generate(7, value, async (context) => {
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    const target = path.join(f.base, '新硬盘')
+    await fs.promises.rm(f.custom, { recursive: true })
+    await f.inbox.mediaRoots.replaceLost(7, target)
+    const task = vi.fn(async () => [mp4])
+    await expect(f.desk.recover(7, f.key(value), { task })).rejects.toThrow()
+    const stranger = { ...remembered, requestId: randomUUID() }
+    await expect(f.desk.recover(7, { projectId: stranger.projectId, requestId: stranger.requestId }, { task }, stranger)).rejects.toThrow()
+    await expect(f.desk.recover(7, f.key(value), { task }, stranger)).rejects.toThrow()
+    expect(task).not.toHaveBeenCalled()
+    expect(await f.desk.recover(7, f.key(value), { task }, remembered)).toMatchObject({ phase: 'saved', taskId: 'task-1' })
+    expect(f.request(value, target)).toMatchObject({ phase: 'saved' })
+    // It is no longer an order without a record.
+    expect(await f.desk.list(7, f.projectId)).toMatchObject({ requests: [{ phase: 'saved' }], damaged: 0 })
+    expect(f.entry(value)).toMatchObject({ phase: 'armed' })
+  })
+
+  it('writes a task number that the disk refused as soon as there is room, so that a restart still has it', async () => {
+    const f = await fixture()
+    const value = f.input()
+    let free = () => {}
+    await f.desk.generate(7, value, async (context) => {
+      free = fillDisk()
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    expect(f.request(value).taskId).toBeNull()
+    // Still full: shown from memory, nothing thrown.
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ recovery: 'task', taskId: 'task-1' }])
+    free()
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ recovery: 'task', taskId: 'task-1' }])
+    expect(f.request(value).taskId).toBe('task-1')
+    expect(f.desk.countUnsavedResults()).toBe(0)
+    f.relogin()
+    const task = vi.fn(async () => [mp4])
+    expect(await f.open().recover(7, f.key(value), { task })).toMatchObject({ phase: 'saved' })
+    expect(task).toHaveBeenCalledWith('task-1', expect.any(AbortSignal))
+  })
+
+  it('keeps only the number of an order whose answer came while someone else was signed in, and only for its owner', async () => {
+    const f = await fixture()
+    const second = await fixture({ base: f.base, userId: 8 })
+    const value = f.input()
+    let answer = () => {}
+    const arrived = new Promise<void>((resolve) => { answer = resolve })
+    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+      await arrived
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    const running = f.desk.generate(7, value, send)
+    await vi.waitFor(() => expect(send).toHaveBeenCalled())
+    f.relogin()
+    f.state.userId = 8
+    expect((await f.desk.list(8, f.projectId)).requests).toEqual([])
+    answer()
+    await expect(running).rejects.toThrow()
+    expect(f.desk.countUnsavedResults()).toBe(1)
+    expect((await f.desk.list(8, f.projectId)).requests).toEqual([])
+    expect(second.state.userId).toBe(8)
+    f.relogin()
+    f.state.userId = 7
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ recovery: 'task', taskId: 'task-1' }])
+    expect(f.request(value).taskId).toBe('task-1')
+    expect(f.desk.countUnsavedResults()).toBe(0)
+  })
+
   it('downloads a short-lived address once for two clicks, and forgets it when it has expired', async () => {
     const f = await fixture()
     const url = 'https://files.example.test/result?token=secret'

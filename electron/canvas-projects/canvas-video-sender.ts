@@ -129,7 +129,7 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
         },
         onRelayDispatch(sent) { dispatched = sent },
         onRelayAnswer(gatewayRequestId) {
-          if (gatewayRequestId) notes.push(context.note({ gatewayRequestId }))
+          if (gatewayRequestId) notes.push(context.note({ gatewayRequestId }).catch(() => undefined))
         },
       })
       return unused()
@@ -141,7 +141,7 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
       throw error
     } finally {
       context.signal.removeEventListener('abort', stop)
-      await Promise.allSettled(notes)
+      await Promise.all(notes)
     }
   }
 

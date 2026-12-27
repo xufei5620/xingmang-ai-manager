@@ -159,6 +159,7 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
     quiesce() {
       transitioning = true
       host.stop()
+      return host.ordersAnswered()
     },
     accountChanged: () => host.forget(),
     transitionSettled() {
@@ -179,6 +180,7 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
     prepareToQuit() {
       suspended = true
       host.stop()
+      return host.ordersAnswered()
     },
     // 图片那边停完不用管：没发出去的不补发。
     quitAborted() {

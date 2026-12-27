@@ -20,7 +20,9 @@ import { assertWorkingSize, cropPixels, encodePng, normalizeCrop, removePlainBac
 import { buildEditPlan, buildKitPlan, describeRecipe, requiredTask, type CanvasPictureDecoder, type PicturePlan } from './canvas-recipes'
 import type { CanvasTemplates } from './canvas-templates'
 import { buildKitOperationId } from './canvas-turns'
-import { buildVideoProviders, createCanvasVideoModels, videoMessages, type CanvasVideoModel } from './canvas-video-models'
+import {
+  buildVideoProviders, canvasVideoRatios, canvasVideoSeconds, createCanvasVideoModels, videoMessages, type CanvasVideoModel,
+} from './canvas-video-models'
 import type { CanvasVideoSender } from './canvas-video-sender'
 
 /**
@@ -84,6 +86,8 @@ export interface CanvasServiceOptions {
   readonly templates: CanvasTemplates
   /** 只给测试用，不给就按上面的总开关。 */
   readonly video?: boolean
+  /** 只给测试用：素材文件夹用不了时隔多久再看一眼。 */
+  readonly folderRetryMs?: number
   now?(): number
   log?(event: string, error: unknown): void
 }
@@ -127,7 +131,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   const importing = new Map<string, Promise<CanvasClassicImportResult>>()
   /** 正在换账号时停下来的本机处理。没换成的话，界面还等着一句话。 */
   const interruptedWork: { readonly account: Account; readonly workId: string }[] = []
-  const generation = createCanvasGeneration({ library, now, log: options.log, renew })
+  const generation = createCanvasGeneration({ library, now, log: options.log, renew, folderRetryMs: options.folderRetryMs })
 
   interface Account extends CanvasAccount {
     readonly lease: UiAccountLease
@@ -652,6 +656,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (before) return before
       const model: CanvasVideoModel = await videoModels.require(modelOwner(account), account.business.models, input.modelId)
       const resolution = requireResolution(model, input.resolution)
+      // 秒数决定扣多少钱。这几档每个列出来的型号都收，见 describeVideoModel；别的一律不发，也不换成相近的。
+      if (!canvasVideoSeconds.includes(seconds)) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不支持这个时长，请换一档再试。')
+      if (!canvasVideoRatios.includes(ratio)) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不支持这个比例，请换一个再试。')
       if (lastFrameAssetId && !model.lastFrame) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不能带尾帧，请换一个再试。')
       const referenceAssetIds = [firstFrameAssetId, lastFrameAssetId].filter((assetId) => assetId !== undefined)
       const frames = (await readAll(account, referenceAssetIds)).map(({ bytes }) => bytes)
@@ -759,6 +766,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
       for (const controller of localWork.values()) controller.abort()
     },
     forget,
+    /** 已经交出去的视频单子都有回话了。换账号、退出时等它一下，任务号才来得及记下。 */
+    ordersAnswered: () => generation.ordersAnswered(),
     /** 把还没拿到的视频重新扫一遍，接着取，见 canvas-generation.ts。没登录、正在换账号时什么都不做。 */
     async resumeVideos(): Promise<void> {
       const account = features.video ? openAccount() : null
