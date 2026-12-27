@@ -15,5 +15,6 @@ export const messagesDomain = defineUiDomain<MessagesDomainService>()({
       },
     },
     markAllRead: { log: 'normal', input: 'none' },
+    takeRequested: { log: 'quiet-success', input: 'none' },
   },
 })

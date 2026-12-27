@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { CustomerNotification } from '../../desktop-notifications'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import type { InstallationQueueWaitNotice } from '../../installation-queue'
 import { installationQueueWaitingMessage } from '../../installation-queue-copy'
@@ -119,8 +120,9 @@ function openApp(computer: ReturnType<typeof createComputer>) {
   const provider = (id: string, displayName: string, tool: string): FirstRunProvider => ({
     id, displayName, homepageFeatured: true, availability: computer.installed.has(tool) ? 'ready' : 'not-installed', billingSource: { activeSource: 'xingmang-account' },
   })
+  const notifyWhenAway = vi.fn((_notice: CustomerNotification) => 'requested' as const)
   const environment = {
-    platform: 'win32', userDataDirectory: computer.userDataDirectory, systemService, mainWindow: () => null,
+    platform: 'win32', userDataDirectory: computer.userDataDirectory, systemService, mainWindow: () => null, notifyWhenAway,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
     readAccountLease: () => lease,
     captureAccount: () => ({ lease, isCurrent: () => true }),
@@ -175,7 +177,8 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     })
     return seen
   }
-  return { home, agents, installs, systemService, onHome, onAgents, detected, watchAgents, quit }
+  const told = () => notifyWhenAway.mock.calls.map(([{ title }]) => title)
+  return { home, agents, installs, systemService, onHome, onAgents, detected, watchAgents, told, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
@@ -435,6 +438,7 @@ describe('installing a tool while two pages show it', () => {
     app.installs[1].finish()
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'ready', failureKind: null }))
+    expect(app.told()).toEqual(['Codex 未能安装', 'Codex 已安装'])
     await app.quit()
   })
 
@@ -458,6 +462,8 @@ describe('installing a tool while two pages show it', () => {
     expect(computer.scans - looked).toBe(1)
     // 首页要先核对磁盘和授权，那一会儿这一页也写「正在检测」。
     expect(seen.filter((kind) => kind !== 'waiting')).toEqual([...(page === 'home' ? ['checking'] : []), 'running', 'installed'])
+    // 两页都看着同一次安装，桌面通知只说一遍。
+    expect(app.told()).toEqual(['Codex 已安装'])
     await app.quit()
   })
 

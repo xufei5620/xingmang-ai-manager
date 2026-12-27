@@ -196,6 +196,27 @@ describe('first run journey', () => {
     expect(world.attempts).toEqual([])
   })
 
+  it('reports a finished install, unless the message that waits for it goes out next', async () => {
+    const onInstallFinished = vi.fn()
+    const alone = createWorld({ onInstallFinished })
+    await alone.state()
+    await alone.finishInstall()
+    expect(onInstallFinished.mock.calls).toEqual([[{ name: 'DeepSeek', task: 'install', succeeded: true }]])
+
+    onInstallFinished.mockClear()
+    const waiting = createWorld({ onInstallFinished })
+    await waiting.state()
+    await waiting.enqueue()
+    waiting.world.installs[0].done.reject(new Error('getaddrinfo ENOTFOUND registry'))
+    await settle()
+    expect(onInstallFinished.mock.calls).toEqual([[{ name: 'DeepSeek', task: 'install', succeeded: false }]])
+    expect((await waiting.service.retryDefaultToolInstall()).ok).toBe(true)
+    await settle()
+    await waiting.finishInstall()
+    expect(waiting.world.attempts).toHaveLength(1)
+    expect(onInstallFinished).toHaveBeenCalledTimes(1)
+  })
+
   it('pauses the message when the install fails and resumes it after a retry', async () => {
     const { world, service, state, finishInstall, enqueue } = createWorld()
     await state()

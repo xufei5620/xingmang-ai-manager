@@ -944,7 +944,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     note: '已读跟弹窗、旧版界面是同一份；两站的公告各取各的。',
   },
   messages: {
-    methods: ['getSnapshot', 'markRead', 'markAllRead', 'subscribe'],
+    methods: ['getSnapshot', 'markRead', 'markAllRead', 'takeRequested', 'subscribe'],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '消息来自各领域现有的记录，这里只存读过的编号。',

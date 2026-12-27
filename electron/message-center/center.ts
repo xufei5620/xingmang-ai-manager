@@ -6,6 +6,7 @@ import type {
   MessageCenterSnapshot,
   MessagesDomainService,
   MessageSource,
+  MessageTarget,
 } from '../ui-bridge/core/messages-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { isMessageId, toMessageId } from './message-id'
@@ -30,10 +31,14 @@ export interface MessageCenterOptions {
   /** 现在接上了的几块。各块都建好以后才问。 */
   readonly sources: () => ReadonlyMap<MessageSource, SourceMessages>
   readonly onError: (step: string, error: unknown) => void
+  /** 打开软件以后新来的、还没读过的。一打开就在那里的不算。 */
+  readonly onArrived?: (source: MessageSource, message: SourceMessage) => void
 }
 
 export interface MessageCenter {
   readonly service: MessagesDomainService
+  /** 客户点了桌面通知：告诉界面来取要看的那一条。`key` 是消息中心里那一条的，不在消息中心里的不给。 */
+  requestOpen(target: MessageTarget, from?: { readonly source: MessageSource; readonly key: string }): void
   /** 登录恢复了、换好账号了、没换成：按现在是谁来。 */
   follow(): void
   /** 换了人，上一个人的马上丢掉。 */
@@ -43,6 +48,8 @@ export interface MessageCenter {
 
 interface SourceState {
   messages: readonly SourceMessage[] | null
+  /** 这次打开以后见过的，只多不少：处理完又冒出来的同一条不算新来的。 */
+  known: Set<string> | null
   failed: boolean
   attempts: number
   /** 读到一半又有新的来了，先读的那份作废。 */
@@ -62,6 +69,7 @@ interface AccountState {
   storeBroken: boolean
   recordRead: boolean
   published: string
+  requested: { readonly target: MessageTarget; readonly id: string | null } | null
 }
 
 export function selectMessages(items: readonly MessageCenterItem[]): readonly MessageCenterItem[] {
@@ -94,7 +102,7 @@ function failed(code: MessageCenterErrorCode, customerMessage: string) {
   return { ok: false as const, error: { code, customerMessage, retryable: true } }
 }
 
-export function createMessageCenter({ store, captureAccount, sources, onError }: MessageCenterOptions): MessageCenter {
+export function createMessageCenter({ store, captureAccount, sources, onError, onArrived }: MessageCenterOptions): MessageCenter {
   const listeners = new Set<(event: MessageCenterEvent) => void>()
   let connected: ReadonlyMap<MessageSource, SourceMessages> | null = null
   let unsubscribes: (() => void)[] = []
@@ -158,9 +166,22 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
   }
 
   function accept(state: AccountState, id: MessageSource, messages: readonly SourceMessage[]): void {
-    Object.assign(state.sources.get(id)!, { messages, failed: false, attempts: 0 })
+    const source = state.sources.get(id)!
+    const { known } = source
+    const arrived = known ? messages.filter(({ key }) => !known.has(key)) : []
+    source.known = known ?? new Set()
+    for (const { key } of messages) source.known.add(key)
+    Object.assign(source, { messages, failed: false, attempts: 0 })
     noteFirstSeen(state, id, messages)
     publish(state)
+    for (const message of arrived) {
+      if (message.read ?? state.readIds.includes(toMessageId(id, message.key))) continue
+      try {
+        onArrived?.(id, message)
+      } catch (error) {
+        onError('arrived', error)
+      }
+    }
   }
 
   async function readSource(state: AccountState, id: MessageSource): Promise<void> {
@@ -232,10 +253,10 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
     const account = captureAccount()
     if (!account) return null
     reset()
-    const known = new Map([...connect().keys()].map((id): [MessageSource, SourceState] => [id, { messages: null, failed: false, attempts: 0, version: 0, timer: null, dueAt: 0 }]))
+    const known = new Map([...connect().keys()].map((id): [MessageSource, SourceState] => [id, { messages: null, known: null, failed: false, attempts: 0, version: 0, timer: null, dueAt: 0 }]))
     let begin: () => void = () => undefined
     const state: AccountState = {
-      account, sources: known, readIds: [], firstSeen: {}, storeBroken: false, recordRead: false, published: '',
+      account, sources: known, readIds: [], firstSeen: {}, storeBroken: false, recordRead: false, published: '', requested: null,
       firstRead: new Promise<void>((resolve) => { begin = resolve }).then(() => readFirst(state)),
     }
     active = state
@@ -293,10 +314,26 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
       }),
       markRead: ({ id }) => withState((state) => markItems(state, snapshotOf(state).items.filter((item) => item.id === id))),
       markAllRead: () => withState((state) => markItems(state, snapshotOf(state).items)),
+      async takeRequested() {
+        const state = currentState()
+        const requested = state?.requested
+        if (!state || !requested) return { ok: true, data: { target: null } }
+        state.requested = null
+        // 没记上不挡客户去看，下次还显示未读而已；没记上的原因 markItems 已经报过。
+        if (requested.id !== null) void markItems(state, snapshotOf(state).items.filter(({ id }) => id === requested.id))
+        return { ok: true, data: { target: requested.target } }
+      },
       subscribe(listener) {
         listeners.add(listener)
         return () => listeners.delete(listener)
       },
+    },
+    requestOpen(target, from) {
+      const state = currentState()
+      if (!state) return
+      state.requested = { target, id: from ? toMessageId(from.source, from.key) : null }
+      const { sessionRevision } = state.account.lease
+      for (const listener of listeners) listener({ type: 'open-requested', sessionRevision })
     },
     follow() {
       const state = active

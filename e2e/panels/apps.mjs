@@ -356,4 +356,24 @@ export default function register({ check, open }) {
     await page.evaluate(() => window.appsHost.setWaiting(0))
     await bots.getByText('2').first().waitFor({ state: 'detached' })
   })
+
+  check('a clicked notice closes the settings and opens what it is about', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.evaluate(() => window.appsHost.clickNotice({ kind: 'teamwork', conversationId: 'old' }))
+    await page.locator('.teamwork').waitFor()
+    await page.keyboard.press('Control+,')
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.waitFor()
+    await page.evaluate(() => window.appsHost.clickNotice({ kind: 'page', page: 'bots' }))
+    await settings.waitFor({ state: 'detached' })
+    await page.locator('.teamwork').waitFor({ state: 'detached' })
+    // 帮助那一页先打开着，再点一次也换到检测结果。
+    for (let time = 0; time < 2; time++) {
+      await page.evaluate(() => window.appsHost.clickNotice({ kind: 'diagnosis' }))
+      await page.getByRole('heading', { name: '检测修复', level: 1 }).waitFor()
+      await page.getByRole('button', { name: '返回帮助与客服' }).click()
+      await page.getByRole('heading', { name: '帮助与客服', level: 1 }).waitFor()
+    }
+  })
 }

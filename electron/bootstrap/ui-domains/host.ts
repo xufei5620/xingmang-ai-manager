@@ -1,5 +1,6 @@
 import { platformSystemService } from '../../platform/system-service-bridge'
 import type { AppActivity } from '../../app-center/service'
+import type { CustomerNotification, DesktopNotificationResult } from '../../desktop-notifications'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MessageSource } from '../../ui-bridge/core/messages-contract'
 import type { UiBridgeConnection } from '../../ui-bridge/registrar'
@@ -22,7 +23,7 @@ const QUIT_TIMEOUT_MS = 2_000
 
 /** 对话不是领域，由消息中心自己接。 */
 /** 漏写一个就编译不过：少了它，那一块的消息谁也收不到，也不报错。对话不是领域，消息中心自己接。 */
-const messageSources: Readonly<Record<Exclude<MessageSource, 'chat'>, true>> = { automations: true, bots: true, teamwork: true, groupChat: true, mail: true, announcements: true }
+const messageSources: Readonly<Record<Exclude<MessageSource, 'chat'>, true>> = { automations: true, bots: true, teamwork: true, groupChat: true, mail: true, announcements: true, diagnostics: true }
 const messageSourceIds = Object.keys(messageSources) as (keyof typeof messageSources)[]
 
 type AnyRuntime = UiDomainRuntime<object>
@@ -63,6 +64,10 @@ function isSameUser(left: UiAccountLease | null, right: UiAccountLease | null): 
   return left.siteId === right.siteId && left.userId === right.userId
 }
 
+function isMainWindowInFront(window: ReturnType<UiDomainHostParts['mainWindow']>): boolean {
+  return window !== null && !window.isDestroyed() && window.isVisible() && !window.isMinimized() && window.isFocused()
+}
+
 export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHost {
   const definitions = options.definitions ?? (definitionRegistry as UiDomainDefinitions)
   const factories = options.factories ?? (shippedFactories as Readonly<Record<string, AnyFactory>>)
@@ -80,6 +85,17 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
   let quitAttempt = 0
   /** 每个领域准备退出时停到哪了。过了 2 秒只是不等，它其实还在停，这时让它接着干活会停一半又开起来。 */
   const quitStops = new Map<string, Promise<unknown>>()
+
+  function notifyCustomer(notice: CustomerNotification): DesktopNotificationResult {
+    try {
+      if (notice.kind && platformSystemService()?.getState().preferences.notifications?.[notice.kind] === false) return 'ignored'
+      return options.notifyCustomer(notice)
+    } catch (error) {
+      // 弹不出来只是少说一句，正在做的那件事（装好了、答完了）不能跟着算没做成。
+      options.runtimeLog.exception('main', 'desktop-notice.failed', error, { key: notice.key })
+      return 'failed'
+    }
+  }
 
   const environment: UiDomainEnvironment = {
     userDataDirectory: options.userDataDirectory,
@@ -101,7 +117,8 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     authorizeAccountRequest: options.authorizeAccountRequest,
     currentBusiness: options.currentBusiness,
     notify: options.notify,
-    notifyCustomer: options.notifyCustomer,
+    notifyCustomer,
+    notifyWhenAway: (notice) => isMainWindowInFront(options.mainWindow()) ? 'ignored' : notifyCustomer(notice),
     sessionFetch: options.sessionFetch,
     routedRelayFetch: options.routedRelayFetch,
     async readLaunchAtLogin() {

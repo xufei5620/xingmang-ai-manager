@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { InstallFinished } from '../agents/agents-service'
 import type { DiskSpaceReading } from '../disk-space'
 import type { FirstRunArtifacts } from './artifacts'
 import {
@@ -68,6 +69,8 @@ export interface FirstRunServiceOptions {
   /** 带着 linkId 关提示时，先替客户打开那一处。界面自己跳转的不用传。 */
   readonly openRelocationLink?: (linkId: string) => Promise<void>
   readonly artifacts: FirstRunArtifacts
+  /** 首页替客户装的有结果了。装好以后接着发他写好的那句话的不叫，等回答出来再说。 */
+  readonly onInstallFinished?: (finished: InstallFinished) => void
   readonly metrics?: FirstRunMetrics
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, message: string, detail?: Record<string, unknown>) => void
   readonly now?: () => Date
@@ -470,6 +473,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       }))
     }
     pausePending(target)
+    const name = target.providers.find(({ id }) => id === providerId)?.displayName
+    if (name) options.onInstallFinished?.({ name, task: 'install', succeeded: false })
   }
 
   async function reloadProviders(target: Session): Promise<void> {
@@ -489,6 +494,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     target.resolution = { ...target.resolution, autoInstallAllowed: false, showInstallAction: false }
     setInstall(target, buildInstallState(providerId, 'ready', `${provider.displayName} 已就绪。`))
     emitResolution(target)
+    if (!target.pending) options.onInstallFinished?.({ name: provider.displayName, task: 'install', succeeded: true })
     await dispatchIfReady(target)
   }
 

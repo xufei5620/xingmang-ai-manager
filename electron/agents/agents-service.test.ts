@@ -200,6 +200,27 @@ describe('agents service', () => {
     expect(fixture.runtimeLog.log).toHaveBeenCalledWith('info', 'maintenance', 'agents.task.stopped', expect.any(String), { tool: 'codex', task: 'install' })
   })
 
+  it('reports how an install or an update ended, but not one the customer cancelled', async () => {
+    const onInstallFinished = vi.fn()
+    let failure: Error | null = null
+    const fixture = createFixture({ 'cli:install': () => { if (failure) throw failure; fixture.installed.add('codex') } }, undefined, { onInstallFinished })
+    await fixture.ready()
+    const install = async () => {
+      await fixture.service.install({ toolIds: ['codex'] })
+      await vi.waitFor(() => expect(fixture.service.activeCount()).toBe(0))
+    }
+    failure = new InstallCancelledError()
+    await install()
+    expect(onInstallFinished).not.toHaveBeenCalled()
+    failure = new Error('网络中断')
+    await install()
+    failure = null
+    await install()
+    expect(onInstallFinished.mock.calls).toEqual([
+      [{ name: 'Codex', task: 'install', succeeded: false }], [{ name: 'Codex', task: 'install', succeeded: true }],
+    ])
+  })
+
   it('opens a tool in the remembered project, and stays silent when the customer backs out', async () => {
     const fixture = createFixture()
     await fixture.ready()

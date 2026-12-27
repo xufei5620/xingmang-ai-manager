@@ -75,8 +75,16 @@ export interface AgentsServiceDependencies {
   /** 正在用的那把到期了，问客户换不换。 */
   confirmExpiredKey(toolName: string): Promise<ExpiredKeyChoice>
   openDirectory(directory: string): Promise<void>
+  /** 安装、更新有结果了；客户自己取消的不叫。不在这一页也要让他知道，页面上那句只有看着这一页的人看得到。 */
+  onInstallFinished?(finished: InstallFinished): void
   readonly runtimeLog: Pick<RuntimeLogStore, 'log' | 'exception'>
   now?(): number
+}
+
+export interface InstallFinished {
+  readonly name: string
+  readonly task: 'install' | 'update'
+  readonly succeeded: boolean
 }
 
 export type ExpiredKeyChoice = 'replace' | 'keep' | 'cancel'
@@ -340,6 +348,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       try {
         await work(() => { look = lookAfterChange(id) })
         done = true
+        if (task !== 'uninstall') deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
       } catch (error) {
         const cancelled = isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
         // 卡片上写着「原因已写入运行日志」，这里就得真的写进去；日志那一层会脱敏。
@@ -350,7 +359,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         else if (task === 'uninstall') {
           tasks.delete(id)
           notify(id, 'problem', customerSentence(error, `${spaced(id)}未能卸载，请重试或联系客服。`))
-        } else tasks.set(id, await describeFailure(error, task, id))
+        } else {
+          tasks.set(id, await describeFailure(error, task, id))
+          deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: false })
+        }
       } finally {
         aborts.delete(id)
         sharedRuns.get(id)?.finish(done)

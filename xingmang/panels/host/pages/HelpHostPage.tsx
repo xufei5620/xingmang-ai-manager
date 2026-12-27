@@ -12,6 +12,7 @@ import type { LogEntry } from '../../pages/logs/types'
 import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
 import type { UiDomainApi } from '../bridge'
+import { diagnosisRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 import {
   articlesForOpenFeatures, createActionWaiter, failureOf, logSources, pageOfTarget, presentLogs, presentRun, presentServices,
@@ -83,6 +84,15 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
     }).catch(() => { if (current) setServices({ status: 'failed' }) })
     return () => { current = false }
   }, [diagnostics, servicesAttempt])
+
+  // 从消息里点进来的直接看检测结果；这一页本来就开着时也要换过去。
+  useEffect(() => {
+    function openRequested(): void {
+      if (diagnosisRequest.take()) setTrail([homeScreen, { id: 'diagnosis' }])
+    }
+    openRequested()
+    return diagnosisRequest.watch(openRequested)
+  }, [])
 
   const showingLogs = screen.id === 'logs'
   useEffect(() => {

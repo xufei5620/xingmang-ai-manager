@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
-import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot } from '../../core/messages-contract'
+import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot, MessageTarget } from '../../core/messages-contract'
 import type { AddedWork, RecentWork, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
 import type { TeamworkListItem } from '../../core/teamwork-contract'
 import { createFakeBridge, createFakeCatalog, createFakeProvider, createFakeSession } from '../host/fake-bridge'
@@ -17,6 +17,8 @@ declare global {
       /** 下一次“导入网页”的结果：null 是客户没选。 */
       chosen: string | null
       setWaiting(bots: number): void
+      /** 点了一条桌面通知。 */
+      clickNotice(target: MessageTarget): void
       failView(message: string): void
       /** 光标在作品里时按了星芒的快捷键，由主程序认出来告诉界面。 */
       pressInWork(shortcut: WorkShortcut): void
@@ -44,6 +46,7 @@ let recent: readonly RecentWork[] = [{ id: 'video-1', title: '开店短片', kin
 let opened: string | null = null
 let revision = 1
 let waiting = 0
+let requested: MessageTarget | null = null
 const workListeners = new Set<(event: WorksDomainEvent) => void>()
 const messageListeners = new Set<(event: MessageCenterEvent) => void>()
 
@@ -132,6 +135,11 @@ function messagesNow(): MessageCenterSnapshot {
 
 const messages = {
   getSnapshot: async () => ok(messagesNow()),
+  async takeRequested() {
+    const target = requested
+    requested = null
+    return ok({ target })
+  },
   subscribe(listener: (event: MessageCenterEvent) => void) {
     messageListeners.add(listener)
     return () => { messageListeners.delete(listener) }
@@ -215,6 +223,10 @@ window.appsHost = {
   setWaiting(bots) {
     waiting = bots
     for (const listener of messageListeners) listener({ type: 'changed', sessionRevision: 1, snapshot: messagesNow() })
+  },
+  clickNotice(target) {
+    requested = target
+    for (const listener of messageListeners) listener({ type: 'open-requested', sessionRevision: 1 })
   },
   pressInWork: (shortcut) => { if (opened) emit({ type: 'shortcut', workId: opened, shortcut }) },
   failView: (message) => { if (opened) emit({ type: 'view', workId: opened, state: 'failed', message }) },

@@ -12,6 +12,7 @@ import type { SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
+import type { MessageTarget } from '../../core/messages-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
@@ -37,7 +38,7 @@ import { useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { countWaiting } from './messages/count-waiting'
 import { MessagesPopover } from './messages/MessagesPopover'
-import { useMessages } from './messages/use-messages'
+import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
@@ -142,6 +143,7 @@ export function HostApp(props: HostAppProps) {
   const messagesRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
   const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
+  const requestMessage = useRef<(target: MessageTarget) => void>(() => undefined)
 
   const activeBridge = props.bridge === undefined ? readXingmangUiBridge() : props.bridge
   const chat = useMemo(() => activeBridge && createChatSession({
@@ -195,6 +197,8 @@ export function HostApp(props: HostAppProps) {
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   const messages = useMessages(domains && hostState.authenticated && openFeatures.has('messages') ? domains.messages : null, owner)
+  const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
+  useEffect(() => messagesApi ? watchRequestedMessage(messagesApi, (target) => requestMessage.current(target)) : undefined, [messagesApi, owner])
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
   const unsaved = useUnsavedWork({
     accountScope: place.scope,
@@ -329,6 +333,12 @@ export function HostApp(props: HostAppProps) {
   useEffect(() => {
     requestPage.current = (page) => {
       if (hostState.phase !== 'starting') openPage(page, 'page')
+    }
+    requestMessage.current = (target) => {
+      if (target.kind === 'announcement') return
+      setPanel(null)
+      setOpenSettings(null)
+      openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation })
     }
   })
 

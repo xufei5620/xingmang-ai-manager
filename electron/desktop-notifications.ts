@@ -1,5 +1,6 @@
 import { Notification, type NotificationConstructorOptions } from 'electron'
 import { describeUpdateDiskShortfall } from './disk-space-copy'
+import type { PlatformNotificationKind } from './platform/contract'
 import { uiPageNames } from './ui-page-names'
 import type { UpdateSnapshot } from './updater'
 
@@ -57,6 +58,8 @@ export interface CustomerNotification {
   key: string
   title: string
   body: string
+  /** 归设置里哪一类通知管，客户关了那一类就不弹。不写的只看总开关。这里不核对，由各领域的 `notifyCustomer` 核对。 */
+  kind?: PlatformNotificationKind
   /** 点开时先叫回主窗口，再做这一步。 */
   onClick?(): unknown | Promise<unknown>
 }
