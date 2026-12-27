@@ -34,13 +34,15 @@ export function recentBoards(boards: ReadonlyArray<CanvasEntry>, currentId: stri
 interface CanvasColumnProps {
   section: CanvasSection
   boardId: string | undefined
+  /** 正开着的这张叫什么。还没存过的不在 `boards` 里。 */
+  boardName?: string
   boards: ReadonlyArray<CanvasEntry>
   features: CanvasFeatures
   onOpen(section: CanvasSection): void
   onOpenBoard(id: string): void
 }
 
-export function CanvasColumn({ section, boardId, boards, features, onOpen, onOpenBoard }: CanvasColumnProps) {
+export function CanvasColumn({ section, boardId, boardName = '新画布', boards, features, onOpen, onOpenBoard }: CanvasColumnProps) {
   const recent = recentBoards(boards, section === 'board' ? boardId : undefined)
   const unsaved = section === 'board' && !boards.some(({ id }) => id === boardId)
   return (
@@ -53,7 +55,7 @@ export function CanvasColumn({ section, boardId, boards, features, onOpen, onOpe
         </div>
       ))}
       {(recent.length > 0 || unsaved) && <ColumnHeading>最近打开</ColumnHeading>}
-      {unsaved && <ColumnEntry className="canvas-recent" media={<span className="canvas-new-tile"><Icon name="frame" size={16} /></span>} label="新画布" selected onOpen={() => onOpen('board')} />}
+      {unsaved && <ColumnEntry className="canvas-recent" media={<span className="canvas-new-tile"><Icon name="frame" size={16} /></span>} label={boardName} selected onOpen={() => onOpen('board')} />}
       {recent.map((board) => <ColumnEntry key={board.id} className="canvas-recent" media={<Picture src={board.thumbnailUrl}>{!board.thumbnailUrl && <Icon name="frame" size={16} />}</Picture>} label={board.name} title={board.name} selected={section === 'board' && board.id === boardId} onOpen={() => onOpenBoard(board.id)} />)}
     </>
   )

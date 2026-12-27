@@ -9,7 +9,7 @@ type Method = keyof typeof canvasDomain.methods
 
 /** 每个带参数的方法一份合格的，和其中可以不带的字段。 */
 const samples: Partial<Record<Method, { readonly input: Record<string, unknown>; readonly optional?: readonly string[] }>> = {
-  createProject: { input: { name: '海报' }, optional: ['name'] },
+  createProject: { input: { name: '海报', turnsFrom: id }, optional: ['name', 'turnsFrom'] },
   openProject: { input: { projectId: id } },
   saveProject: { input: { projectId: id, baseRevision: 1, document } },
   renameProject: { input: { projectId: id, name: '海报' } },

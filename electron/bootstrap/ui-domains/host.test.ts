@@ -320,7 +320,7 @@ describe('1.0 UI domains host', () => {
   it('isolates a throwing domain from the rest of the host lifecycle', async () => {
     const fail = () => { throw new Error('boom') }
     const fixture = createFixture({
-      extra: (runtime) => ({ ...runtime, quiesce: fail, accountChanged: fail, transitionSettled: fail, online: fail, rendererReleased: fail, activeWork: fail, prepareToQuit: fail, dispose: fail }),
+      extra: (runtime) => ({ ...runtime, quiesce: fail, accountChanged: fail, transitionSettled: fail, online: fail, rendererReleased: fail, activeWork: fail, prepareToQuit: fail, quitAborted: fail, dispose: fail }),
     })
     fixture.beginSwitch()
     await fixture.host.quiesced()
@@ -329,10 +329,45 @@ describe('1.0 UI domains host', () => {
     fixture.host.onRendererReleased()
     expect(fixture.host.activeWork()).toEqual([])
     await fixture.host.prepareToQuit()
+    fixture.host.resumeAfterAbortedQuit(async () => undefined)
+    await vi.waitFor(() => expect(fixture.runtimeLog.exception.mock.lastCall?.[3]).toMatchObject({ step: 'quit-aborted' }))
     fixture.host.dispose()
     expect(fixture.runtimeLog.exception.mock.calls.map(([, , , detail]) => detail.step)).toEqual([
-      'quiesce', 'account-changed', 'transition-settled', 'online', 'renderer-released', 'active-work', 'prepare-to-quit', 'dispose',
+      'quiesce', 'account-changed', 'transition-settled', 'online', 'renderer-released', 'active-work', 'prepare-to-quit', 'quit-aborted', 'dispose',
     ])
+  })
+
+  it('lets the others go on when one never finishes stopping for an update that was called off, and names that one in the log', async () => {
+    const back: string[] = []
+    const quits: Record<string, () => Promise<void>> = {
+      stuck: () => new Promise(() => undefined),
+      quick: async () => undefined,
+      broken: async () => { throw new Error('boom') },
+    }
+    const ids = Object.keys(quits)
+    const fixture = createFixture({
+      definitions: Object.fromEntries(ids.map((id) => [id, { ...exampleDomain, id }])),
+      factories: Object.fromEntries(ids.map((id) => [id, (given: UiDomainEnvironment) => ({
+        ...createExampleRuntime(given, { read: async () => [], add: async (_owner, title) => ({ id: title, title }) }),
+        prepareToQuit: quits[id],
+        quitAborted: () => { back.push(id) },
+      })])),
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const quitting = fixture.host.prepareToQuit()
+      await vi.advanceTimersByTimeAsync(2_000)
+      await quitting
+      fixture.host.resumeAfterAbortedQuit(async () => undefined)
+      await vi.advanceTimersByTimeAsync(3_600_000)
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(back).toEqual(['quick', 'broken'])
+    expect(fixture.runtimeLog.log.mock.calls.filter(([, , code]) => code === 'ui-domain.slow')).toEqual([
+      ['warn', 'main', 'ui-domain.slow', expect.any(String), { step: 'prepare-to-quit', domains: 'stuck' }],
+    ])
+    fixture.host.dispose()
   })
 
   it('answers a long job at once and stops it when the account changes', async () => {

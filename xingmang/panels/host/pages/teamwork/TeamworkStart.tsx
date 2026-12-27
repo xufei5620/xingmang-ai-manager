@@ -28,6 +28,8 @@ export interface TeamworkStartProps {
   readonly state: ChatSessionState
   readonly entrance: TeamworkEntrance
   readonly back: BackTarget
+  /** 去安装 AI 的那一页。没开放时没有。 */
+  onOpenAgents?(): void
 }
 
 /** 分工总是开着的，“切换 AI”里不用再放那个开关；分工用不了技能，在首页选好的照样显示，好让客户移除。 */
@@ -40,7 +42,7 @@ const catalogBlocks: Readonly<Record<ChatSessionState['catalog'], string | undef
 const shownItems = 5
 
 /** 输入框里的字、选的 AI 和文件夹跟首页是同一份：在哪边写了一半，到另一边接着写。 */
-export function TeamworkStart({ chat, state, entrance, back }: TeamworkStartProps) {
+export function TeamworkStart({ chat, state, entrance, back, onOpenAgents }: TeamworkStartProps) {
   const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, homeSkills, folders, folderId } = state
   const [starting, setStarting] = useState(false)
   const shown = useRef(true)
@@ -88,7 +90,12 @@ export function TeamworkStart({ chat, state, entrance, back }: TeamworkStartProp
               folders={folders}
               folderId={folderId}
               sendBlockedBy={starting ? '正在新建任务' : catalogBlocks[catalog] ?? (homeAttachments.length > 0 ? '多 AI 分工暂不支持附件' : homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : undefined)}
-              footer={catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
+              footer={(
+                <>
+                  {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
+                  {catalog === 'ready' && provider.installable && onOpenAgents && <div className="composer-notice"><Button variant="quiet" small onClick={onOpenAgents}>去安装</Button></div>}
+                </>
+              )}
               onTextChange={chat.setHomeText}
               onProviderChange={chat.selectProvider}
               onSelectionChange={chat.changeHomeSelection}

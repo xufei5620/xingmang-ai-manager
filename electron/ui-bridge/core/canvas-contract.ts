@@ -384,7 +384,11 @@ export interface CanvasDomainService {
   getOverview(): Promise<UiResult<CanvasOverview, CanvasErrorCode>>
 
   listProjects(): Promise<UiResult<readonly CanvasProjectSummary[], CanvasErrorCode>>
-  createProject(input: { readonly name?: string }): Promise<UiResult<CanvasProjectSnapshot, CanvasErrorCode>>
+  /**
+   * `turnsFrom` 是另存时原来那张的编号：它的生成记录一起抄过来，没查清的在新的这张上照样能查、再做之前照样先问。
+   * 记录抄不过来就不新建。那边一条记录都没有不算错。
+   */
+  createProject(input: { readonly name?: string; readonly turnsFrom?: string }): Promise<UiResult<CanvasProjectSnapshot, CanvasErrorCode>>
   openProject(input: { readonly projectId: string }): Promise<UiResult<CanvasProjectSnapshot, CanvasErrorCode>>
   /** 整份交上来。写一半断电，盘上还是上一份。 */
   saveProject(input: {

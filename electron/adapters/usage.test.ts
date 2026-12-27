@@ -277,6 +277,18 @@ describe('usage adapter', () => {
     expect(text).toContain(',退款,-0.5,')
   })
 
+  it('says in the exported table that a failed request was not charged, in the words of the page', async () => {
+    const { service, saved } = setup({ records: [record(1, new Date(2026, 11, 22), { type: 5, quota: 0 })] })
+    expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ saved: true, rowCount: 1 })
+    expect(saved[0]!.content.toString('utf8')).toContain(',未扣费,失败,0,')
+  })
+
+  it('never says in the exported table that a refund was not charged', async () => {
+    const { service, saved } = setup({ records: [record(1, new Date(2026, 11, 22), { type: 6, quota: 250_000, details: { billingType: null } })] })
+    expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ saved: true, rowCount: 1 })
+    expect(saved[0]!.content.toString('utf8')).toContain(',退款,退款,-0.5,')
+  })
+
   it('writes nothing when the customer cancels or the account changed behind the save dialog', async () => {
     const { service, save, state, saved } = setup({ records: [record(1, new Date(2026, 11, 22))] })
     save.mockResolvedValueOnce(null)

@@ -20,20 +20,26 @@ interface KeyedToast extends ToastMessage { key: number }
 
 export interface ToastLine {
   shown?: KeyedToast
-  waiting?: KeyedToast
+  waiting: ReadonlyArray<KeyedToast>
 }
 
-/** 正显示的那条带按钮时，后来的普通提示等它收走再出来，不然客户还没点到“撤销”就没了。 */
+export const emptyToastLine: ToastLine = { waiting: [] }
+
+/**
+ * 正显示的那条带按钮时，后来的普通提示排在后面，等它收走再一条一条出来：
+ * 不然客户还没点到“撤销”就没了，“没有存上”这类也可能一次都没露面。同一句话只排一次。
+ */
 export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
-  return line.shown?.actionLabel && !message.actionLabel ? { ...line, waiting: message } : { ...line, shown: message }
+  if (message.actionLabel || (!line.shown?.actionLabel && line.waiting.length === 0)) return { ...line, shown: message }
+  return line.waiting.some(({ text }) => text === message.text) ? line : { ...line, waiting: [...line.waiting, message] }
 }
 
-export function dismissToast(line: ToastLine): ToastLine {
-  return { shown: line.waiting }
+export function dismissToast({ waiting: [shown, ...waiting] }: ToastLine): ToastLine {
+  return { shown, waiting }
 }
 
 export function useToast() {
-  const [line, setLine] = useState<ToastLine>({})
+  const [line, setLine] = useState(emptyToastLine)
   const nextKey = useRef(0)
   const show = useCallback((message: ToastMessage) => {
     const key = nextKey.current += 1

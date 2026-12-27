@@ -39,6 +39,9 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
   const { runtimeLog, hostOptions, notifyCustomer } = environment
   const externalShell = hostOptions.externalShell ?? createExternalShellLauncher()
   let disposed = false
+  /** 准备退出以后，到退出、或者没退成为止：谁来叫都不重新打开。 */
+  let suspended = false
+  let transitioning = false
 
   async function openUrl(url: string): Promise<boolean> {
     const allowed = resolveAllowedExternalUrl(url, mailWebUrls)
@@ -75,21 +78,29 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
     ...(parts.openSocket ? { openSocket: parts.openSocket } : {}),
   })
 
-  /** 打开软件、换好账号、没换成都叫它：按现在登录的是谁来。 */
+  /** 打开软件、换好账号、没换成、没退成都叫它：按现在登录的是谁来。 */
   function followAccount(): void {
-    if (!disposed) void service.switchAccount(environment.captureAccount()?.lease ?? null)
+    // 正在换的时候问不出是谁，跟没登录分不开：那时叫下去，不能加密的电脑上会把邮箱忘掉。
+    if (disposed || suspended || transitioning) return
+    void service.switchAccount(environment.captureAccount()?.lease ?? null)
   }
 
   void environment.accountSessionReady.then(followAccount, () => undefined)
 
   return {
     service,
-    quiesce: () => service.pause(),
+    quiesce() {
+      transitioning = true
+      return service.pause()
+    },
     accountChanged({ lease, userChanged }) {
       // 同一个人续期不停在做的，马上换成新的代次，不然接下来发的事件界面收不到。
-      if (!disposed && !userChanged && lease) void service.switchAccount(lease)
+      if (!disposed && !suspended && !userChanged && lease) void service.switchAccount(lease)
     },
-    transitionSettled: followAccount,
+    transitionSettled() {
+      transitioning = false
+      followAccount()
+    },
     online: () => { service.wake() },
     resumed: () => { service.wake() },
     messages: {
@@ -97,7 +108,14 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
       subscribe: (listener) => service.subscribe((event) => { if (event.type === 'state') listener(null) }),
     },
     activeWork: () => [{ label: '邮件汇报', count: service.countRunning(), mayCost: service.mayHaveCharged() }],
-    prepareToQuit: () => service.dispose(),
+    prepareToQuit() {
+      suspended = true
+      return service.pause()
+    },
+    quitAborted() {
+      suspended = false
+      followAccount()
+    },
     dispose() {
       disposed = true
       void service.dispose()

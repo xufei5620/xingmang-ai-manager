@@ -65,6 +65,29 @@ describe('tool install board', () => {
     expect(createToolInstallBoard({ filePath }).interrupted('codex')).toBe(true)
   })
 
+  it('goes on as before when quitting is called off', async () => {
+    const filePath = temporaryFile()
+    const board = createToolInstallBoard({ filePath })
+    const codex = board.start('codex', 'agents', () => undefined)
+    const claude = board.start('claude', 'agents', () => undefined)
+    await board.whenSaved()
+    board.close()
+    const changed = vi.fn()
+    board.subscribe(changed)
+    codex.finish()
+    claude.report({ kind: 'running', percent: 10 })
+    expect(changed).not.toHaveBeenCalled()
+    board.reopen()
+    board.reopen()
+    // 等着退出那一会儿变过的，补说一次。
+    expect(changed.mock.calls).toEqual([['codex'], ['claude']])
+    claude.report({ percent: 20 })
+    expect(changed).toHaveBeenCalledTimes(3)
+    await board.whenSaved()
+    const next = createToolInstallBoard({ filePath })
+    expect([next.interrupted('codex'), next.interrupted('claude')]).toEqual([false, true])
+  })
+
   it('passes a cancel on to the page that started it, unless it can no longer stop', async () => {
     const board = createToolInstallBoard({ filePath: temporaryFile() })
     const cancel = vi.fn()

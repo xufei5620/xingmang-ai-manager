@@ -147,8 +147,8 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
     createProject: {
       log: 'normal',
       input(value) {
-        const { name } = requirePlainObject(value, ['name'], '画布')
-        return present('name', name === undefined ? undefined : requireName(name, '画布名字'))
+        const { name, turnsFrom } = requirePlainObject(value, ['name', 'turnsFrom'], '画布')
+        return { ...present('name', name === undefined ? undefined : requireName(name, '画布名字')), ...present('turnsFrom', optionalUuid(turnsFrom, '原来的画布')) }
       },
     },
     openProject: { log: 'normal', input: readProject },

@@ -1,5 +1,5 @@
 import type {
-  CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerationOptions, CanvasOverview, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
+  CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerationOptions, CanvasOverview, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
@@ -9,7 +9,7 @@ import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection
 import type { ToastMessage } from '../../../ui/Toast'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
 import {
-  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
+  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, saveApartFirst, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
@@ -249,7 +249,12 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   async function checkFolder(): Promise<void> {
     if (!state.overview) return
     pictures.retryMissing()
-    await start(true)
+    await start(false)
+    if (!state.overview.folderReady) return
+    // 换了文件夹以后，开着的这些不一定在里面：不对一遍，画面还在、关掉就没了。先对过再存，不盖掉里面别的一份。
+    await Promise.all([...openBoards()].map((board) => board.recheck()))
+    void loadProjects()
+    await refreshTurns()
   }
 
   /** 一次都没存成过的还不在 `sessions` 里，要存的时候不能漏了它们。 */
@@ -262,14 +267,16 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     return unsaved.length === state.unsaved.length && unsaved.every((board, index) => board === state.unsaved[index]) ? state.unsaved : unsaved
   }
 
+  function refreshBoardTurns(projectId: string, board: BoardSession): Promise<boolean> {
+    const before = board.turns()
+    return load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, before), true)
+  }
+
   /** 接口断过一次，中间的事件收不到，打开着的都重新对一遍。 */
   async function refreshTurns(): Promise<void> {
     await Promise.all([
       ...(['image', 'edit', 'kit'] as const).filter((place) => state.turns[place].length > 0).map((place) => loadTurns(place, true)),
-      ...[...sessions].map(([projectId, board]) => {
-        const before = board.turns()
-        return load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, before), true)
-      }),
+      ...[...sessions].map(([projectId, board]) => refreshBoardTurns(projectId, board)),
     ])
     for (const board of openBoards()) await board.flush()
   }
@@ -343,7 +350,16 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     set({ section: 'board', board: next.read(), choosingFolder: false, unsaved: listUnsaved() })
   }
 
-  function createSession(opened?: Parameters<typeof createBoardSession>[1]): BoardSession {
+  /** 好几张都没存成时，左栏里要分得出是哪一张。 */
+  function nameDraft(): string {
+    const taken = new Set([...openBoards()].filter((board) => !board.isEmpty()).map((board) => board.read().name))
+    for (let index = 1; ; index += 1) {
+      const name = index === 1 ? '新画布' : `新画布 ${index}`
+      if (!taken.has(name)) return name
+    }
+  }
+
+  function createSession(opened?: CanvasProjectSnapshot): BoardSession {
     const created: BoardSession = createBoardSession({
       api: requireApi,
       changed() {
@@ -360,7 +376,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       full: () => notify({ text: boardFullText }),
       folderLost,
       pictureSize: (assetId) => pictures.load(assetId, 'thumbnail'),
-    }, opened)
+    }, nameDraft(), opened)
     if (opened) remember(opened.projectId, created)
     return created
   }
@@ -376,11 +392,35 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     }
   }
 
+  async function saveApart(board: BoardSession): Promise<boolean> {
+    const saved = await board.saveApart(nameApart(board.read().name, state.projects.map(({ name }) => name)))
+    if (saved) void loadProjects()
+    return saved !== null
+  }
+
+  /** 是文件夹的事，直接带客户去选；别的（硬盘满了之类）说清楚为什么。 */
+  function explainUnsaved(board: BoardSession): void {
+    if (state.overview?.folderReady === false) return set({ choosingFolder: true })
+    const reason = board.saveFailure() ?? '画布没有存上，请稍后再试。'
+    notify({ text: board.read().saveProblem === 'changed-elsewhere' ? `两份都还在，还没另存成。${reason}` : reason })
+  }
+
+  /**
+   * 手上的存不进去。盘上是另一份同一个画布（找回的是以前备份的文件夹）时，手上的另存成一张新的，盘上那份一个字不动。
+   * 哪一份都不替客户扔掉：没另存成，手上的照样开着。
+   */
+  async function settleUnsaved(board: BoardSession): Promise<void> {
+    const { name, saveProblem } = board.read()
+    if (saveProblem === 'changed-elsewhere' && await saveApart(board)) notify({ text: `刚才画的已另存为「${board.read().name}」，原来的「${name}」也还在。` })
+    else explainUnsaved(board)
+  }
+
   /** `left` 是读完时客户已经去了别处，没有打开。 */
   async function openBoard(id: string): Promise<'opened' | 'failed' | 'left'> {
     const known = sessions.get(id) ?? [...drafts].find((draft) => draft.read().key === id)
-    if (known && known.read().saveProblem !== 'changed-elsewhere') {
+    if (known) {
       openSession(known)
+      if (known.read().saveProblem === 'changed-elsewhere' && !await known.save()) await settleUnsaved(known)
       return 'opened'
     }
     const stillWanted = claimOpening()
@@ -390,7 +430,6 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         left = true
         return
       }
-      known?.close()
       const board = createSession(project)
       openSession(board)
       if (project.restoredFromBackup) notify({ text: '最近一次的内容没有读出来，打开的是上一次存的。' })
@@ -488,31 +527,37 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     async retrySave() {
       const current = session
       if (!current) return
-      const { projectId, saveProblem } = current.read()
-      if (saveProblem === 'changed-elsewhere' && projectId) await openBoard(projectId)
-      else if (await current.save()) return
-      // 是文件夹的事，直接带客户去选；别的（硬盘满了之类）说清楚为什么。
-      else if (state.overview?.folderReady === false) set({ choosingFolder: true })
-      else notify({ text: current.saveFailure() ?? '画布没有存上，请稍后再试。' })
+      if (!await current.save()) await settleUnsaved(current)
     },
     async duplicate() {
+      const current = session
+      if (!current) return
       const stillWanted = claimOpening()
-      const projectId = await session?.save()
-      if (projectId) await load((current) => current.duplicateProject({ projectId }), (project) => void (stillWanted() ? openBoard(project.projectId) : loadProjects()))
+      const projectId = await current.save()
+      // 盘上是另一份，抄它抄不到手上的：手上的另存出来的那一张就是副本。
+      if (!projectId) return settleUnsaved(current)
+      await load((current) => current.duplicateProject({ projectId }), (project) => void (stillWanted() ? openBoard(project.projectId) : loadProjects()))
     },
     async saveTemplate() {
       const current = session
       if (!current || current.isEmpty()) return notify({ text: '先在画布里放点内容，再保存为模板。' })
       const projectId = await current.save()
-      if (projectId) await load((latest) => latest.saveTemplate({ projectId, name: current.read().name }), () => notify({ text: '已保存为模板' }))
+      if (!projectId) return current.read().saveProblem === 'changed-elsewhere' ? notify({ text: saveApartFirst('再保存为模板') }) : explainUnsaved(current)
+      await load((latest) => latest.saveTemplate({ projectId, name: current.read().name }), () => notify({ text: '已保存为模板' }))
       if (state.section === 'templates') await loadTemplates()
     },
     async remove() {
       const current = session
       if (!current) return
       // 先存完再删，点「撤销」拿回来的才是全的。
-      if (current.isEmpty()) current.close()
-      else await current.save()
+      const { name } = current.read()
+      const empty = current.isEmpty()
+      const saved = !empty && await current.save() !== null
+      const conflicted = current.read().saveProblem === 'changed-elsewhere'
+      if (empty) current.close()
+      // 盘上是另一份的，删的只是手上这张：先另存出来再删，不能把客户没看过的那份删掉。
+      // 盘上有它、内容却没存进去的不删，留在手上，说清楚为什么。
+      else if (!saved && !(conflicted && await saveApart(current)) && current.read().projectId) return explainUnsaved(current)
       const { projectId } = current.read()
       if (!projectId) {
         if (session === current) session = undefined
@@ -533,10 +578,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         if (session === current) session = undefined
         set({ section: 'all', board: session?.read(), unsaved: listUnsaved(), projects: state.projects.filter((project) => project.projectId !== projectId) })
         void loadClassic()
-        notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => void load((latest) => latest.restoreProject({ projectId }), () => {
-          void loadProjects()
-          void loadClassic()
-        }) })
+        notify({ text: conflicted ? `刚才画的已删除，文件夹里原来的「${name}」还在` : '画布已删除', actionLabel: '撤销', onAction: () => void bringBack(current, projectId) })
       })
     },
     async generate({ prompt, linkedTexts, task, referenceAssetIds, targetId, fromIds, center }: BoardGenerateRequest) {
@@ -549,14 +591,25 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       if (!choice) return
       // 选中的那一格还没查清：带上它，主进程会先问客户要不要再花一次钱。新图放在旁边，那一格留着接着查。
       const target = current.read().history.present.nodes.find(({ id }) => id === targetId)
-      const retryOutputId = target?.state === 'unconfirmed' ? current.findTurn(target.id)?.outputId : undefined
+      const unclear = target?.state === 'unconfirmed'
+      let retryOutputId = unclear ? current.findTurn(target.id)?.outputId : undefined
+      const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: '上一次的结果还没核对清楚。', retryable: false } } as const
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
       await pay(
         // 先存画布也算在「正在提交」里：存得慢的时候再点一下，不能变成两次。
         async (latest, ticket) => {
+          // 那一次的记录不在手上，主进程认不出是重做，也就不会先问：在这里问过客户再发。
+          if (unclear && !retryOutputId && !ticket.startNew) return unresolved
           const projectId = await current.save()
-          if (!projectId) return { ok: false, error: { code: 'WRITE_FAILED', customerMessage: '画布没有存上，先不生成。请看看硬盘空间，再试一次。', retryable: true } }
-          return latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
+          if (!projectId) {
+            const customerMessage = current.read().saveProblem === 'changed-elsewhere' ? saveApartFirst('再生成') : '画布没有存上，先不生成。请看看硬盘空间，再试一次。'
+            return { ok: false, error: { code: 'WRITE_FAILED', customerMessage, retryable: true } }
+          }
+          const result = await latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
+          if (!retryOutputId || result.ok || result.error.code !== 'NOT_FOUND') return result
+          // 主进程那边也没有这一次的记录，什么都没发。同样先问，客户要做就不再带着它。
+          retryOutputId = undefined
+          return unresolved
         },
         (turn) => tell(describeLeft(current.placeTurn(turn, { targetId, fromIds, center }, choice.ratio))),
       )
@@ -571,7 +624,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const current = session
       const found = current?.findTurn(nodeId)
       const projectId = current?.read().projectId
-      if (!current || !found || !projectId) return notify({ text: '没有找到这一次生成。' })
+      if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
       await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId }), (turn) => {
         current.applyTurn(turn)
         tellIfUnresolved(turn, found.outputId)
@@ -595,6 +648,17 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       if (new Set(assetIds).size > 100) notify({ text: '一次最多导出 100 张，先导出前 100 张。' })
       await download(assetIds)
     },
+  }
+
+  /** 撤销删除：重新打开的是手上那一份，删的那会儿又落下的一笔也在。盘上的没拿回来，就重新存一份。 */
+  async function bringBack(board: BoardSession, projectId: string): Promise<void> {
+    const restored = await load((current) => current.restoreProject({ projectId }), () => undefined)
+    sessions.set(projectId, board)
+    openSession(board)
+    await board.reopen(restored)
+    void refreshBoardTurns(board.read().projectId ?? projectId, board)
+    void loadProjects()
+    void loadClassic()
   }
 
   function tellIfUnresolved(turn: CanvasTurn, outputId: string): void {
@@ -887,7 +951,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       case 'turn-changed': {
         const { turn } = event
         if (turn.place === 'board') {
-          if (turn.projectId) sessions.get(turn.projectId)?.applyTurn(turn)
+          // 另存过的画布换了编号，还在出的图记的是原来那个：手上有这一轮的也要给。
+          for (const board of openBoards()) {
+            if ((turn.projectId !== undefined && board.read().projectId === turn.projectId) || board.turns().some(({ turnId }) => turnId === turn.turnId)) board.applyTurn(turn)
+          }
           return
         }
         set({ turns: { ...state.turns, [turn.place]: putTurn(state.turns[turn.place], turn) } })

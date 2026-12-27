@@ -136,11 +136,12 @@ const sourceLabels: Readonly<Record<UsageSource, string>> = {
 }
 const outcomeLabels: Readonly<Record<UsageOutcome, string>> = { completed: '成功', failed: '失败', refunded: '退款' }
 
-function describeBilling(billing: UsageBilling): string {
+/** 退回来的那一条没写从哪扣时也归在 free 里，写“未扣费”会跟金额对不上。跟页面 usage-view.ts 的写法一致。 */
+function describeBilling(billing: UsageBilling, outcome: UsageOutcome): string {
   switch (billing.kind) {
     case 'balance': return 'API'
     case 'subscription': return billing.planTitle ? `订阅 · ${billing.planTitle}` : '订阅套餐'
-    case 'free': return '—'
+    case 'free': return outcome === 'refunded' ? '退款' : '未扣费'
     case 'unknown': return '不确定'
   }
 }
@@ -161,7 +162,7 @@ export function buildUsageCsv(rows: readonly UsageRow[]): string {
     return [
       `${toLocalDay(at)} ${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`,
       sourceLabels[row.sourceId], row.keyName, row.model, row.inputTokens, row.outputTokens, row.cachedTokens,
-      row.imageCount, describeBilling(row.billing), outcomeLabels[row.outcome], Number(row.amount.toFixed(6)), row.requestId,
+      row.imageCount, describeBilling(row.billing, row.outcome), outcomeLabels[row.outcome], Number(row.amount.toFixed(6)), row.requestId,
     ].map(toCell).join(',')
   })
   // 开头的标记让 Excel 按 UTF-8 打开，不然中文是乱码。

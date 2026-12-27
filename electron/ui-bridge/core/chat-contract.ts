@@ -1173,6 +1173,10 @@ export interface ChatDraftsSnapshot {
   /** 一段最多存多少个字。再长就不存，由界面当场说明，不截短。 */
   readonly maxTextLength: number
   readonly drafts: readonly ChatDraft[]
+  /** 文件正被别的程序占着、暂时读不了的那几段，null 是首页。读到以前不要交那一处的新字，免得盖掉。没有就不写。 */
+  readonly unread?: readonly (string | null)[]
+  /** 有几段还没写进这台电脑，现在关掉就没了。都写进去了就不写。 */
+  readonly notWritten?: boolean
 }
 
 export interface ChatSaveDraftInput extends ChatDraft {

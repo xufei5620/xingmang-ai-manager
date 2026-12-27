@@ -1,9 +1,3 @@
-## 用户
-
-- 安装工具时写明正在做哪一步，能算出来时显示百分比；首页和“AI 智能体”显示同一份进度。
-- 自己点了安装、没装完就退出的工具，再打开会写“上次没装完”，点“继续安装”接着装。
-- Codex、Claude Code 的“开始使用”改为直接在首页对话；原来的终端在“管理”里，点“在终端中打开”。
-
 ## 开发
 
 - 新增 `tool-install-board.ts`，首页和「AI 智能体」合用：谁在装、到哪一步、上次哪几个没装完。只记首次安装，更新和重新安装不算；没做完的存在 `<userData>/first-run/unfinished-installs.json`，装好、没装成、取消都会划掉。星芒自己装的 DeepSeek 照旧接着装，不提上次。
@@ -13,3 +7,4 @@
 - 首页停在「需要授权」时，装别的工具把运行环境装好了，DeepSeek 接着装；拒绝过授权的换回「安装」按钮。装工具没成功也走 `noteToolsChanged()`，运行环境可能已经装好了。
 - DeepSeek 的下载百分比是真的：`npm ci` 加 `--loglevel=http`，按清单里这台电脑要下的包数，数已经下完几个。准备运行环境、核对、写入这几步没有真实进度，不写数字。没下成时先去掉这些下载记录，免得把真正的原因挤掉。
 - 契约加的字段都可以不给：`FirstRunInstallState.step`、`interrupted`，首页快照的 `otherInstalls`，「AI 智能体」的 `interrupted`。
+- 给客户的几句并进了 `v1-install-from-home.md`。

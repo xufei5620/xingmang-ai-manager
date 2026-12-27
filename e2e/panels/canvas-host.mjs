@@ -25,7 +25,7 @@ function installFakeBridge() {
     return act(...args)
   }
   const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsSavedAccountSwitch: true, passwordMinLength: 8, passwordMaxLength: 20 }
-  const session = (change) => ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup: false, account: { userId: 7, username: 'demo', displayName: '示例', group: null }, capabilities, ...change })
+  const session = (change) => ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup: false, pendingTwoFactor: null, account: { userId: 7, username: 'demo', displayName: '示例', group: null }, capabilities, ...change })
   const folderSnapshot = () => ({ sessionRevision: 1, state: disk.folder, displayLocation: disk.folder === 'missing' ? null : disk.place, missingWorks: 0, createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 0 })
   const setFolder = (next) => { change(next); emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folderSnapshot() }) }
   /** 主进程真去读文件夹，读不了就都是这一句。 */
@@ -52,7 +52,9 @@ function installFakeBridge() {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null } }) })
         return ok({ switched: true })
       }),
-      reauthenticate: record('reauthenticate', async () => ok({ status: 'authenticated', session: session({ sessionRevision: 3 }) })),
+      reauthenticate: record('reauthenticate', async ({ loginPassword }) => ok(loginPassword === 'needs-code'
+        ? { status: 'two-factor-required', expiresAt: new Date(Date.now() + 300_000).toISOString(), customerMessage: '请输入验证码' }
+        : { status: 'authenticated', session: session({ sessionRevision: 3 }) })),
       logout: record('logout', async () => {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ authenticated: false, account: null, sessionRevision: 2 }) })
         return ok({ loggedOut: true, sessionRevision: 2 })
@@ -91,6 +93,7 @@ function installFakeBridge() {
           saveProject: writing(async ({ projectId, baseRevision, document }) => {
             const project = find(projectId)
             if (!project) return missing()
+            if (project.revision !== baseRevision) return fail('CHANGED_ELSEWHERE', '文件夹里已经有另一份，这次没有存。')
             const saved = { ...project, revision: baseRevision + 1, updatedAt: new Date().toISOString(), document }
             change({ projects: disk.projects.map((other) => other.projectId === projectId ? saved : other) })
             return ok({ projectId, revision: saved.revision, updatedAt: saved.updatedAt })
@@ -121,7 +124,9 @@ function installFakeBridge() {
     },
   }
   const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
-  window.fakeHost = { calls, change, setFolder, expire, failDrafts }
+  /** 在登录页登好了，还是原来那个人。 */
+  const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
+  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts }
 }
 
 export default function register({ check, open }) {
@@ -214,6 +219,8 @@ export default function register({ check, open }) {
 
     await allBoards(page).click()
     assert.deepEqual(await cards(page).locator('small').allTextContents(), ['还没存上', '还没存上'])
+    assert.deepEqual(await cards(page).locator('b').allTextContents(), ['新画布', '新画布 2'])
+    await page.locator('.xm-column').getByRole('button', { name: '新画布 2' }).waitFor()
     await cards(page).first().click()
     await words(page).getByText('第一块').waitFor()
 
@@ -289,10 +296,91 @@ export default function register({ check, open }) {
     const ask = page.getByRole('dialog', { name: '切换账号' })
     await ask.getByText('有 1 个画布还没存上，切换账号后就没了').waitFor()
     await ask.getByRole('button', { name: '取消' }).click()
+    // 找回密码、输验证码都要去登录页，在那里也能登成别的账号。
+    const goOn = page.getByRole('dialog', { name: '继续登录' })
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    await goOn.getByText('有 1 个画布还没存上，登录别的账号后就没了').waitFor()
+    await goOn.getByRole('button', { name: '取消' }).click()
+    await relogin.getByRole('textbox', { name: '密码' }).fill('needs-code')
+    await relogin.getByRole('button', { name: '登录', exact: true }).click()
+    await goOn.getByText('有 1 个画布还没存上，登录别的账号后就没了').waitFor()
+    await goOn.getByRole('button', { name: '取消' }).click()
+    await words(page).getByText('还没存').waitFor()
     await setDisk(page, { full: false })
     await relogin.getByRole('textbox', { name: '密码' }).fill('demo-password')
     await relogin.getByRole('button', { name: '登录', exact: true }).click()
     await relogin.waitFor({ state: 'detached' })
+    await words(page).getByText('还没存').waitFor()
+    await saveFailed(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await savedWords(page), ['还没存'])
+  })
+
+  check('a finished board on the screen is written into the new folder too', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await draw(page, '画好了')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '画好了')
+    await page.evaluate(() => window.fakeHost.setFolder({ place: 'D 盘 · 星芒AI素材' }))
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[1]?.document.nodes[0]?.text === '画好了')
+    const [first, copy] = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects)
+    assert.deepEqual([first.place, copy.place, copy.name], ['C 盘 · 星芒AI素材', 'D 盘 · 星芒AI素材', first.name])
+    await words(page).getByText('画好了').waitFor()
+    await reopen(page)
+    await cards(page).first().click()
+    await words(page).getByText('画好了').waitFor()
+  })
+
+  check('an older copy in the folder that was found again never takes away what is at hand', async (page) => {
+    for (const click of [
+      () => page.locator('.canvas-save-failed').click(),
+      () => page.locator('.xm-column').getByRole('button', { name: '画布 1' }).click(),
+    ]) {
+      await openHost(page)
+      await openCanvas(page)
+      await draw(page, '甲')
+      const diskHas = (count) => page.waitForFunction((wanted) => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes.length === wanted, count)
+      const readDisk = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects)
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '甲')
+      const backup = await readDisk()
+      await write(page, '乙')
+      await write(page, '丙')
+      await diskHas(3)
+      // 盘坏了接着画，再找回以前备份的那个文件夹。
+      await page.evaluate(() => window.fakeHost.setFolder({ folder: 'unavailable' }))
+      await write(page, '丁')
+      await saveFailed(page).waitFor()
+      await page.evaluate((projects) => window.fakeHost.setFolder({ folder: 'ready', projects }), backup)
+      await saveFailed(page).waitFor({ state: 'detached' })
+      await page.locator('.canvas-save-failed').waitFor()
+      await click()
+      await page.locator('.canvas-save-failed').waitFor({ state: 'detached' })
+      assert.deepEqual((await words(page).allTextContents()).sort(), ['丁', '丙', '乙', '甲'].sort())
+      await page.getByText('刚才画的已另存为「画布 1（刚才画的）」，原来的「画布 1」也还在。').waitFor()
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[1]?.document.nodes.length === 4)
+      const [kept, apart] = await readDisk()
+      assert.deepEqual(kept, backup[0])
+      assert.equal(apart.name, '画布 1（刚才画的）')
+
+      await allBoards(page).click()
+      await cards(page).nth(1).waitFor()
+      assert.deepEqual((await cards(page).locator('b').allTextContents()).sort(), ['画布 1', '画布 1（刚才画的）'])
+      await cards(page).filter({ hasNotText: '刚才画的' }).click()
+      await page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 1)
+    }
+  })
+
+  check('going on to the login page and signing in as the same person leads back to the unsaved board', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    await page.evaluate(() => window.fakeHost.expire())
+    await page.getByRole('dialog', { name: '重新登录' }).getByRole('button', { name: '忘记密码' }).click()
+    await page.getByRole('dialog', { name: '继续登录' }).getByRole('button', { name: '继续' }).click()
+    await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await setDisk(page, { full: false })
+    await page.evaluate(() => window.fakeHost.signIn())
     await words(page).getByText('还没存').waitFor()
     await saveFailed(page).waitFor({ state: 'detached' })
     assert.deepEqual(await savedWords(page), ['还没存'])

@@ -1,12 +1,15 @@
-import type { CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
+import type { CanvasBoardDocument, CanvasOutput, CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
 import type { SaveProblem } from '../../../pages/canvas/board/BoardHeader'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory, type NodeResult } from '../../../pages/canvas/board/board-history'
 import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, scaledHeight, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
-import { ask, findOperationNode, findOutput, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
+import { ask, findOperationNode, findOutput, isSameDocument, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
-/** 还没存过的叫这个，存的时候由主进程取一个不重的名字。 */
-const unnamed = '新画布'
+const changedElsewhere = { code: 'CHANGED_ELSEWHERE', customerMessage: '文件夹里已经有另一份，这次没有存。' }
+
+function isWaiting({ status }: CanvasOutput): boolean {
+  return status === 'running' || status === 'queued'
+}
 
 export interface BoardSnapshot {
   /** 只给界面当 key 用：新画布第一次存上、有了编号，也不重新打开一遍。 */
@@ -42,8 +45,12 @@ export interface BoardSession {
   rename(name: string): Promise<string | null>
   /** 现在就存，等它存完。交回画布编号；没存上回 null。 */
   save(): Promise<string | null>
+  /** 盘上那份跟手上的对不上：手上的另存成一张叫 `name` 的，盘上那份不动。没另存成回 null，手上的还是原来那样。 */
+  saveApart(name: string): Promise<string | null>
   /** 有没存的才存。空的新画布不会因为它建出文件来。 */
   flush(): Promise<void>
+  /** 跟盘上那份对一遍再接着存：没有它就另建一份；是别的样子就不盖，算没存上。 */
+  recheck(): Promise<void>
   /** 交回有几张放不下。 */
   place(placement: Omit<PicturePlacement, 'pictures'> & { readonly pictures: readonly NewPicture[] }): number
   /** 登记好的一轮放上画布：每张图一格。交回有几张放不下。 */
@@ -57,18 +64,25 @@ export interface BoardSession {
   findTurn(nodeId: string): { readonly turn: CanvasTurn; readonly outputId: string } | null
   /** 删掉以后不再存，不然刚删的又写回去。 */
   close(): void
+  /** 删掉又撤销：用手上这一份接着画。`onDisk` 是盘上那份拿回来了没有。 */
+  reopen(onDisk: boolean): Promise<void>
 }
 
 /**
  * 打开着的一张画布。改动攒一小会儿存一次，一次一次排队存，后面的不会比前面的先落盘。
  * 切到别的页面、别的画布它都还在，晚到的图照样写进自己这一张。
+ * 还没存过的先叫 `draftName`，存的时候由主进程取一个不重的名字。
  */
-export function createBoardSession(options: BoardSessionOptions, opened?: CanvasProjectSnapshot): BoardSession {
+export function createBoardSession(options: BoardSessionOptions, draftName: string, opened?: CanvasProjectSnapshot): BoardSession {
   let snapshot: BoardSnapshot = {
-    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? unnamed, prompt: '',
+    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? draftName, prompt: '',
     history: startHistory(opened ? toBoardDocument(opened.document) : emptyBoard),
   }
   let revision = opened?.revision ?? 0
+  /** 盘上那份应该是什么样：上次读到、或者上次存成的。 */
+  let lastStored = opened?.document
+  /** 交出去了、没等到说存成了的那一份：可能已经写进去了，只是回话没收到。 */
+  let unanswered: CanvasBoardDocument | undefined
   let dirty = false
   let writing = false
   let failure: string | undefined
@@ -104,17 +118,27 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     return null
   }
 
-  async function writeOnce(again = false): Promise<string | null> {
+  /** 刚新建的那一张是空的，接下来往里存；以后对的也是它，不是换编号以前那一份。 */
+  function startFrom(created: CanvasProjectSnapshot): void {
+    revision = created.revision
+    lastStored = created.document
+    unanswered = undefined
+  }
+
+  /** `turnsFrom` 是换编号以前那一张：没查清的生成跟着走，再做之前才认得出来、先问客户。 */
+  async function writeOnce(again = false, turnsFrom?: string): Promise<string | null> {
     if (closed) return null
     if (!snapshot.projectId) {
-      const created = await ask(() => options.api().createProject(snapshot.name === unnamed ? {} : { name: snapshot.name }))
+      const created = await ask(() => options.api().createProject({ ...(snapshot.name === draftName ? {} : { name: snapshot.name }), ...(turnsFrom ? { turnsFrom } : {}) }))
       if (!created.ok) return noteFailure(created.error)
-      revision = created.data.revision
+      startFrom(created.data)
       set({ projectId: created.data.projectId, name: created.data.name })
     }
     const { projectId } = snapshot
     if (!projectId) return null
     if (!dirty) return projectId
+    // 两份改过的次数可能正好一样，光凭次数会盖掉盘上那份：对不上以后，每次先看盘上是哪一份再存。
+    if (snapshot.saveProblem === 'changed-elsewhere' && !['same', 'missing'].includes(await compare(projectId))) return noteFailure(changedElsewhere)
     dirty = false
     writing = true
     const document = savedDocument(snapshot.history.present)
@@ -122,6 +146,8 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     writing = false
     if (saved.ok) {
       revision = saved.data.revision
+      lastStored = document
+      unanswered = undefined
       failure = undefined
       // 没有要改的也说一声：外面数着还有几个没存上的。
       set({ saveProblem: undefined })
@@ -131,15 +157,64 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     // 原来的盘不在了、换了一个新的素材文件夹：新的里面没有这个画布，东西还在手上，不能一直存不上。
     if (saved.error.code === 'NOT_FOUND' && !again && !closed) {
       set({ projectId: undefined })
-      return writeOnce(true)
+      return writeOnce(true, projectId)
     }
+    if (saved.error.code !== 'CHANGED_ELSEWHERE') unanswered = document
+    // 盘上其实就是上次交出去的那一份：接着存，不算两份，也不用多出一张。
+    else if (!again && await compare(projectId) === 'same') return writeOnce(true)
     return noteFailure(saved.error)
   }
 
-  function save(): Promise<string | null> {
+  /**
+   * 盘上那份还是不是上次存的那一份。编号一样、内容不一样的是以前的备份，或者别处改过的。
+   * 一时读不出来跟没有它是两回事，不能因为这个多建一份。
+   */
+  async function compare(projectId: string): Promise<'same' | 'other' | 'missing' | 'unreadable'> {
+    const read = await ask(() => options.api().openProject({ projectId }))
+    if (!read.ok) return read.error.code === 'NOT_FOUND' ? 'missing' : 'unreadable'
+    if (!isSameDocument(read.data.document, lastStored) && !isSameDocument(read.data.document, unanswered)) return 'other'
+    // 只改过名字、删了又拿回来的，内容没变，接着它的次数往下存。
+    revision = read.data.revision
+    return 'same'
+  }
+
+  async function recheck(): Promise<void> {
+    const { projectId } = snapshot
+    if (closed || !projectId) return
+    const found = await compare(projectId)
+    if (found === 'other') {
+      dirty = true
+      noteFailure(changedElsewhere)
+      return
+    }
+    if (found === 'missing' && snapshot.history.present.nodes.length > 0) dirty = true
+    if (dirty) await writeOnce()
+  }
+
+  /** 排到自己时要是已经存上了（文件夹又换回来了），就不用再多一张。 */
+  async function writeApart(name: string): Promise<string | null> {
+    if (closed || snapshot.saveProblem !== 'changed-elsewhere') return writeOnce()
+    const { projectId: turnsFrom } = snapshot
+    const created = await ask(() => options.api().createProject({ name, ...(turnsFrom ? { turnsFrom } : {}) }))
+    if (!created.ok) {
+      failure = created.error.customerMessage
+      if (created.error.code === 'FOLDER_NOT_READY') options.folderLost()
+      return null
+    }
+    startFrom(created.data)
+    dirty = true
+    set({ projectId: created.data.projectId, name: created.data.name, saveProblem: undefined })
+    return writeOnce()
+  }
+
+  function enqueueWrite(write: () => Promise<string | null>): Promise<string | null> {
     if (timer !== undefined) clearTimeout(timer)
     timer = undefined
-    return enqueue(() => writeOnce())
+    return enqueue(write)
+  }
+
+  function save(): Promise<string | null> {
+    return enqueueWrite(() => writeOnce())
   }
 
   function update(change: (history: BoardHistory) => BoardHistory, stored = true): void {
@@ -198,10 +273,12 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       })
     },
     save,
+    saveApart: (name) => enqueueWrite(() => writeApart(name)),
     async flush() {
       if (dirty) await save()
       else await queue
     },
+    recheck: () => enqueue(recheck),
     place(placement) {
       const left = placement.pictures.length - countFitting(snapshot.history.present, placement)
       update((history) => record(history, placePictures(history.present, placement, () => crypto.randomUUID())))
@@ -230,6 +307,11 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
         const held = turns.find(({ turnId }) => turnId === turn.turnId)
         if (!held || before.includes(held)) applyTurn(turn)
       }
+      // 早就登记过、现在读不到的：结果不会再来了，按没查清算，不能让它一直转圈。其实还在做的，做好了照样收。
+      for (const turn of before) {
+        if (!turns.includes(turn) || loaded.some(({ turnId }) => turnId === turn.turnId)) continue
+        if (turn.outputs.some(isWaiting)) applyTurn({ ...turn, outputs: turn.outputs.map((output) => isWaiting(output) ? { outputId: output.outputId, status: 'unconfirmed' } : output) })
+      }
       // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。
       for (const node of snapshot.history.present.nodes) {
         if (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId))) applyTo(node, { state: 'failed', charge: 'unknown' })
@@ -238,12 +320,18 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     findTurn(nodeId) {
       const operationId = snapshot.history.present.nodes.find(({ id }) => id === nodeId)?.operationId
       const found = operationId === undefined ? undefined : findOutput(turns, operationId)
-      return found ? { turn: found.turn, outputId: found.output.outputId } : null
+      // 另存过的换了编号，正在做的那几轮发回来的还是原来的编号：查、重做都用现在这张的。
+      return found ? { turn: { ...found.turn, projectId: snapshot.projectId }, outputId: found.output.outputId } : null
     },
     close() {
       closed = true
       if (timer !== undefined) clearTimeout(timer)
       timer = undefined
+    },
+    reopen(onDisk) {
+      closed = false
+      if (!onDisk) dirty = true
+      return enqueue(recheck)
     },
   }
 }

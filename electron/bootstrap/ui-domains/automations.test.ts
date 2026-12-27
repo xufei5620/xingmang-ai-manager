@@ -121,7 +121,34 @@ async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userData
       chats.changeLease(next)
       runtime.accountChanged?.({ lease: next, previous: alice, userChanged: false })
     },
+    /** 停着的时候会叫到它的都来一遍：联网、睡醒、密码输错没换成、续期。哪一样都不该把它叫起来。 */
+    async knock() {
+      runtime.online?.()
+      runtime.resumed?.()
+      await runtime.quiesce?.()
+      runtime.transitionSettled?.()
+      await new Promise((resolve) => { setImmediate(resolve) })
+      expect((await runtime.service.getOverview()).ok).toBe(false)
+      runtime.accountChanged?.({ lease, previous: lease, userChanged: false })
+      await new Promise((resolve) => { setImmediate(resolve) })
+      expect((await runtime.service.getOverview()).ok).toBe(false)
+    },
   }
+}
+
+/** 对话那边还有几份在听。 */
+function countListeners({ port }: ReturnType<typeof createFakeHostedChatPort>): () => number {
+  const subscribe = port.subscribe.bind(port)
+  let count = 0
+  vi.spyOn(port, 'subscribe').mockImplementation((listener) => {
+    count += 1
+    const unsubscribe = subscribe(listener)
+    return () => {
+      count -= 1
+      unsubscribe()
+    }
+  })
+  return () => count
 }
 
 afterEach(async () => {
@@ -350,5 +377,113 @@ describe('automations runtime', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+/** 点了「重启并安装」，新版本没装上，星芒还开着。 */
+describe('automations after a quit that was called off', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  async function openAt(hour: number, minute = 0) {
+    const fixture = await createFixture()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, hour, minute) })
+    return fixture
+  }
+
+  it('runs on time again, sent nothing in between, and makes up once what came due in between', async () => {
+    const { runtime, chats, knock } = await openAt(8)
+    const { service } = runtime
+    const events: AutomationDomainEvent[] = []
+    service.subscribe((event) => events.push(event))
+    await service.createTask({ draft })
+    await runtime.prepareToQuit?.()
+    await knock()
+    expect(chats.turns).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+    events.length = 0
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [{ title: '日报' }], runs: [] } }))
+    // 页面不用重新打开也会跟上。
+    await vi.waitFor(() => expect(events.at(-1)?.overview.tasks).toMatchObject([{ title: '日报' }]))
+    await vi.advanceTimersByTimeAsync(3_600_000 + 4 * 60_000)
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(1))
+    chats.turns[0].complete('做好了')
+    await vi.waitFor(() => expect(events.at(-1)?.overview.runs).toMatchObject([{ status: 'completed' }]))
+
+    vi.setSystemTime(new Date(2026, 11, 27, 8, 59))
+    await runtime.prepareToQuit?.()
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await knock()
+    expect(chats.turns).toHaveLength(1)
+    await runtime.quitAborted?.()
+    await vi.advanceTimersByTimeAsync(60_000)
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(2))
+    chats.turns[1].complete('补上了')
+    await vi.advanceTimersByTimeAsync(12 * 3_600_000)
+    expect(chats.turns).toHaveLength(2)
+    await runtime.prepareToQuit?.()
+  })
+
+  it('leaves the run it stopped to the customer', async () => {
+    const { runtime, chats, tasks } = await openAt(8)
+    const { service } = runtime
+    await service.createTask({ draft: { ...draft, schedule: { frequency: 'daily', time: '20:00' } } })
+    await service.tryTask({ clientRequestId: number, taskId: null, draft })
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(1))
+    await Promise.all([runtime.prepareToQuit?.(), runtime.prepareToQuit?.()])
+    expect(chats.turns[0].settled).toBe('stopped')
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { runs: [{ status: 'stopped', failureReason: 'app-restarted', resume: 'continue' }] } }))
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(chats.turns).toHaveLength(1)
+    const { runs } = await tasks()
+    expect(await service.continueRun({ clientRequestId: '00000000-0000-4000-8000-000000000002', runId: runs[0].runId })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(2))
+    await runtime.prepareToQuit?.()
+  })
+
+  it('goes on only for whoever is signed in by then', async () => {
+    const { runtime, chats, switchTo } = await openAt(8)
+    const { service } = runtime
+    await service.createTask({ draft })
+    await runtime.prepareToQuit?.()
+    await switchTo(null)
+    await runtime.quitAborted?.()
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    expect(await service.getOverview()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    expect(chats.turns).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+
+    await runtime.prepareToQuit?.()
+    await switchTo(bob)
+    expect((await service.getOverview()).ok).toBe(false)
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [] } }))
+    await runtime.prepareToQuit?.()
+  })
+
+  it('stops for good when the customer really quits afterwards', async () => {
+    const { runtime, chats, knock } = await openAt(8)
+    const listening = countListeners(chats)
+    const onEvent = vi.fn()
+    runtime.service.subscribe(onEvent)
+    await runtime.service.createTask({ draft })
+    await runtime.prepareToQuit?.()
+    await runtime.quitAborted?.()
+    await vi.waitFor(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+    expect(listening()).toBe(1)
+
+    await runtime.prepareToQuit?.()
+    runtime.dispose?.()
+    onEvent.mockClear()
+    await knock()
+    await runtime.quitAborted?.()
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    expect((await runtime.service.getOverview()).ok).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(listening()).toBe(0)
+    expect(onEvent).not.toHaveBeenCalled()
+    expect(chats.turns).toHaveLength(0)
   })
 })
