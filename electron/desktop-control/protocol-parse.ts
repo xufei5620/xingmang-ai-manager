@@ -171,6 +171,7 @@ function observation(found: Record<string, unknown>): AgentObservation {
     webAddress: optionalText(found.webAddress, 4_096, '网址'),
     control: found.control === null ? null : control(found.control),
     around: found.around === null ? null : control(found.around),
+    aroundUnread: flag(found.aroundUnread, '外面的按钮'),
     row,
     rowMark,
     focused: found.focused === null ? null : control(found.focused),

@@ -292,10 +292,16 @@ fn is_line_around<Node>(around: &Element<Node>, inside: &Element<Node>) -> bool 
     around.height.saturating_mul(2) <= inside.height.saturating_mul(3)
 }
 
+/// 从要点的那个往外看到的按钮。`unread` 是看到一半对方不回话，再往外还有没有不知道。
+struct Around<Node> {
+    found: Option<Element<Node>>,
+    unread: bool,
+}
+
 /// 为什么要点那里：办那件事（连同客户点头点的是哪一种、主进程看到外面是哪个按钮、弹窗里写着什么），还是只为了把光标放进去。
 #[derive(Clone, Copy)]
 enum Purpose<'a> {
-    Press { confirmed: Option<Confirmation>, around: Option<&'a Expectation>, dialog: Option<&'a str> },
+    Press { confirmed: Option<Confirmation>, around: Option<&'a Expectation>, around_unread: bool, dialog: Option<&'a str> },
     Write,
 }
 
@@ -620,6 +626,7 @@ impl<D: Desktop> Operator<D> {
             web_address: Some(String::new()),
             control: None,
             around: None,
+            around_unread: false,
             row: None,
             row_mark: None,
             focused: None,
@@ -666,8 +673,11 @@ impl<D: Desktop> Operator<D> {
         seen.focused = focused.as_ref().map(|focused| self.describe_shown(focused, "f1".into(), itself.as_ref()));
         // 读弹窗里的字可能要一两秒。这之后控件都要再读一遍才能动。
         seen.dialog_text = self.read_dialog(&seen);
-        let around = control.as_ref().and_then(|control| self.look_around(control, itself.as_ref(), seen.dialog_text.as_deref()));
-        seen.around = around.as_ref().map(describe_around);
+        if let Some(control) = &control {
+            let around = self.look_around(control, itself.as_ref(), seen.dialog_text.as_deref());
+            seen.around = around.found.as_ref().map(describe_around);
+            seen.around_unread = around.unread;
+        }
         Ok(Look { seen, control, focused, itself, row })
     }
 
@@ -691,34 +701,38 @@ impl<D: Desktop> Operator<D> {
     ///
     /// 自己画的一整块、跟按钮差不多大的框框也算按钮，不过只在要点的本来就说不清是什么的时候才算，隔着别的东西的也不算：
     /// 整页都是画出来的软件，页面叫“付款单”，里面的输入框、列表照样要能点。隔了一层框框的，再往外也只认跟按钮差不多大的。
-    fn look_around(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>, dialog: Option<&str>) -> Option<Element<D::Node>> {
+    ///
+    /// 真的按钮没有名字的，说不出办什么事，接着往外找有名字的：带小箭头的按钮，箭头左边那一半就常常没有名字。
+    fn look_around(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>, dialog: Option<&str>) -> Around<D::Node> {
+        let mut told = Around { found: None, unread: false };
         if check_inside(control.role).is_err() {
-            return None;
+            return told;
         }
         let inside = describe(control, String::new(), 0);
         let mut drawn = is_drawn(control.role) || matches!(control.role, Role::Text | Role::Image);
         let mut boxed = false;
         let weigh = |around: &Element<D::Node>| rules::weigh_around(&describe_around(around), Some(&inside), dialog);
-        let mut gravest: Option<Element<D::Node>> = None;
         let mut at = self.desktop.parent(&control.node);
         for _ in 0..MAX_LAYERS {
+            // 到头了，外面没有别的；对方不回话的不一样，外面是不是还有按钮不知道。
+            told.unread = at.is_err();
             let Ok(Some(around)) = at else { break };
             // 主窗口外面就是桌面了。
             if itself.is_some_and(|itself| self.desktop.same(itself, &around.node)) {
                 break;
             }
-            let button = matches!(around.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Link);
+            let button = rules::is_button(around.role);
             boxed |= around.role == Role::Container;
             drawn = drawn && matches!(around.role, Role::Custom | Role::Image | Role::Text | Role::Container) && (!boxed || is_button_around(&around, control));
-            if (button || drawn) && gravest.as_ref().is_none_or(|gravest| weigh(&around) > weigh(gravest) || (button && weigh(gravest) == 0)) {
-                gravest = Some(around.clone());
+            if (button || drawn) && told.found.as_ref().is_none_or(|gravest| weigh(&around) > weigh(gravest) || (button && weigh(gravest) == 0)) {
+                told.found = Some(around.clone());
             }
-            if button {
+            if rules::is_named_button(around.role, &around.name) {
                 break;
             }
             at = self.desktop.parent(&around.node);
         }
-        gravest
+        told
     }
 
     /// 要点的那个在哪一行里，那一行写着什么。不在一行里的给 `None`，说不准在不在的算没读全。
@@ -922,8 +936,12 @@ impl<D: Desktop> Operator<D> {
         let row = now.as_ref().and_then(|now| self.read_row(now, held.itself));
         self.check_first(held.place, now.as_ref(), row.as_ref())?;
         let around = match purpose {
-            Purpose::Press { around: expected, dialog, .. } => {
-                let found = now.as_ref().and_then(|now| self.look_around(now, held.itself, dialog));
+            Purpose::Press { around: expected, around_unread, dialog, .. } => {
+                let Around { found, unread } = now.as_ref().map_or(Around { found: None, unread: false }, |now| self.look_around(now, held.itself, dialog));
+                // 核的时候往外看全了、现在又看不全的，外面可能换了按钮。
+                if unread && !around_unread {
+                    return Err(Failure::ControlChanged);
+                }
                 check_around(expected, found.as_ref().map(describe_around).as_ref())?;
                 expected.zip(found)
             }
@@ -999,12 +1017,13 @@ impl<D: Desktop> Operator<D> {
         check_expected(params.expect.as_ref(), seen.control.as_ref())?;
         check_around(params.around.as_ref(), seen.around.as_ref())?;
         check_enabled(seen.control.as_ref())?;
-        let act = Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), count: params.count, dialog: seen.dialog_text.as_deref() };
+        let act = Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), around_unread: seen.around_unread, count: params.count, dialog: seen.dialog_text.as_deref() };
         rules::check_confirmation(rules::classify(&act), params.confirmed)?;
         let layout = Layout::of(&seen);
         let held = Held { place: &params.at, aimed: &aimed, control: control.as_ref(), itself: itself.as_ref(), layout: &layout };
         // 读弹窗里的字花掉的那一会儿，外面的按钮也可能换了，所以连它一起再看一遍。
-        let point = self.check_landing(&held, Purpose::Press { confirmed: params.confirmed, around: params.around.as_ref(), dialog: seen.dialog_text.as_deref() })?;
+        let point =
+            self.check_landing(&held, Purpose::Press { confirmed: params.confirmed, around: params.around.as_ref(), around_unread: seen.around_unread, dialog: seen.dialog_text.as_deref() })?;
         self.gate.spend(seq)?;
         self.press_at(seq, target, &layout, point, params.count)?;
         self.forget();

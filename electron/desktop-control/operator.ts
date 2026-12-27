@@ -477,8 +477,8 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       return classifyActionRisk(risky)
     }
 
-    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, dialogText }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
-      return { type: 'click', count, control, around, dialogText }
+    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, aroundUnread, dialogText }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
+      return { type: 'click', count, control, around, aroundUnread, dialogText }
     }
 
     function boxOf(control: AgentControl | null): string {
@@ -499,7 +499,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       await ready()
       const gesture: ConfirmedGesture = action.type === 'key' ? { type: 'key', label: describeDesktopKey(action.key) } : action.type === 'click' ? { type: 'click', count: action.count } : { type: 'type' }
       const text = describeConfirmation({
-        kind, gesture, control, inside, row: seen.row, dialogText: seen.dialogText, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
+        kind, gesture, control, inside, aroundUnread: action.type === 'click' && seen.aroundUnread, row: seen.row, dialogText: seen.dialogText, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
         typed: action.type === 'type' ? withTyped(action, control) : typed, providerName: turn.providerName, note,
       })
       const confirmationId = randomUUID()
@@ -556,7 +556,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         const second = await inspect(aim, at)
         const again = assess(action, second.seen)
         if (second.waited) return look(providerCopy.notDone)
-        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || second.seen.rowMark !== seen.rowMark || popupOf(second.seen) !== shown.popup
+        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || second.seen.rowMark !== seen.rowMark || second.seen.aroundUnread !== seen.aroundUnread || popupOf(second.seen) !== shown.popup
           || !sameControl(seen.control, second.seen.control) || !sameControl(seen.around, second.seen.around) || !sameControl(seen.focused, second.seen.focused)) throw new AgentError('control_changed')
         seen = second.seen
         confirmed = risk.kind

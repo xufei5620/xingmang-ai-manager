@@ -120,14 +120,15 @@ function actions(): readonly RiskyAction[] {
   const names = ['保存', '提交', '付款', '删除', '新增', '导出', '确定', '取消', '否', '', '这是一行很长的备注提交说明', '付款方式：月结，三十天', '待审核', '已删除', '部分付款']
   const presses = agentControlRoles.flatMap((role) => names.map((name) => control({ role, name })))
   const inside = (['text', 'image', 'custom', 'container', 'edit', 'list-item', 'cell'] as const).flatMap((role) => ['提交', '删除', '新增', '取消', '保存', '待审核', ''].map((name) => control({ role, name })))
-  const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '否', ''].map((name) => control({ role, name })))
+  const outside = (['button', 'split-button', 'menu-item', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '取消订单', '刷新', '否', ''].map((name) => control({ role, name })))
   // 一段字里又套着别的：外面那段说的是办到哪一步，里面那个不认得，也要问。
   const written = ['待审核', '已删除', '已付款', '张三', '提交', ''].map((name) => control({ role: 'text', name }))
   return [
-    ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, dialogText }))),
-    ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, dialogText: null })),
-    ...inside.flatMap((shown) => outside.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: dialogText ? 1 : 2, control: shown, around, dialogText })))),
-    ...inside.flatMap((shown) => written.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around, dialogText })))),
+    ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, aroundUnread: false, dialogText }))),
+    ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, aroundUnread: false, dialogText: null })),
+    ...inside.flatMap((shown) => outside.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: dialogText ? 1 : 2, control: shown, around, aroundUnread: false, dialogText })))),
+    ...inside.flatMap((shown) => [null, control({ role: 'custom', name: 'Panel1' }), control({ role: 'custom', name: '删除' })].map((around): RiskyAction => ({ type: 'click', count: 1, control: shown, around, aroundUnread: true, dialogText: null }))),
+    ...inside.flatMap((shown) => written.flatMap((around) => [null, '确定要删除这 3 条记录吗？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around, aroundUnread: false, dialogText })))),
     ...(['move', 'edit', 'press', 'submit', 'delete'] as const).flatMap((effect) => [...presses.filter(({ name }) => name === '保存' || name === '付款' || name === ''), null]
       .flatMap((focused) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'key', effect, focused, dialogText })))),
     ...agentControlRoles.flatMap((role) => ['12', '=NOPE(1)'].flatMap((text) => [true, false].map((replace): RiskyAction => ({ type: 'type', control: control({ role, name: '备注', value: '' }), text, replace })))),
@@ -146,7 +147,7 @@ function shortControl(shown: AgentControl | null): unknown {
 
 function shortAction(action: RiskyAction): unknown {
   if (action.type === 'key') return withoutNulls({ ...action, focused: shortControl(action.focused) })
-  return withoutNulls({ ...action, control: shortControl(action.control), ...(action.type === 'click' ? { around: shortControl(action.around) } : {}) })
+  return withoutNulls({ ...action, control: shortControl(action.control), ...(action.type === 'click' ? { around: shortControl(action.around), aroundUnread: action.aroundUnread || null } : {}) })
 }
 
 const rules = { platform: 'win32', own: ownProgram, browsers: false } as const

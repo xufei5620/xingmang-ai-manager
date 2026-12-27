@@ -337,6 +337,8 @@ pub struct Observation {
     pub web_address: Option<String>,
     pub control: Option<Control>,
     pub around: Option<Control>,
+    /// 往外找按钮，找到一半对方软件不回话。
+    pub around_unread: bool,
     pub row: Option<String>,
     pub row_mark: Option<String>,
     pub focused: Option<Control>,

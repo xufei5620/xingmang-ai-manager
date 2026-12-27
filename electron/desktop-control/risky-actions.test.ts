@@ -5,7 +5,7 @@ import type { AgentControlRole } from './protocol'
 import { buildRepeatKey, classifyActionRisk, describeConfirmation, pickPressed, tellsPaymentStatus, type ActionRisk } from './risky-actions'
 
 function click(name: string, role: AgentControlRole = 'button', dialogText: string | null = null, count: 1 | 2 = 1): ActionRisk {
-  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, dialogText, count })
+  return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, aroundUnread: false, dialogText, count })
 }
 
 function press(effect: DesktopKeyEffect, role: AgentControlRole | null, dialogText: string | null = null, name = ''): ActionRisk {
@@ -89,7 +89,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   it('asks when it cannot tell what is there', () => {
-    expect(classifyActionRisk({ type: 'click', control: null, around: null, dialogText: null, count: 1 })).toEqual(unsure)
+    expect(classifyActionRisk({ type: 'click', control: null, around: null, aroundUnread: false, dialogText: null, count: 1 })).toEqual(unsure)
     expect(click('', 'button')).toEqual(unsure)
     expect(click('\u200b ', 'link')).toEqual(unsure)
     // A drawn surface says nothing about what is painted on that spot, however harmless it calls itself.
@@ -117,7 +117,7 @@ describe('classifyActionRisk for clicks', () => {
   })
 
   function on(name: string, around: string, change: { readonly role?: AgentControlRole, readonly outer?: AgentControlRole, readonly dialogText?: string, readonly count?: 1 | 2 } = {}): [ActionRisk, string | undefined] {
-    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), dialogText: change.dialogText ?? null } as const
+    const action = { type: 'click', count: change.count ?? 1, control: control({ role: change.role ?? 'text', name }), around: control({ role: change.outer ?? 'button', name: around }), aroundUnread: false, dialogText: change.dialogText ?? null } as const
     return [classifyActionRisk(action), pickPressed(action)?.name]
   }
 
@@ -128,9 +128,10 @@ describe('classifyActionRisk for clicks', () => {
     expect(on('提交', '删除')).toEqual([deletes, '删除'])
     expect(on('备注', '删除', { role: 'edit' })).toEqual([deletes, '删除'])
     expect(on('确定', '确定', { dialogText: '确定要删除这 3 条记录吗？' })).toEqual([deletes, '确定'])
-    // What it says itself is as grave, or graver.
-    expect(on('删除', '提交')).toEqual([deletes, '删除'])
-    expect(on('付款', '删除')).toEqual([handOver, '付款'])
+    // What it says itself is as grave, or graver. It is still that button that is pressed.
+    expect(on('删除', '提交')).toEqual([deletes, '提交'])
+    expect(on('付款', '删除')).toEqual([handOver, '删除'])
+    expect(on('删除', '提交', { outer: 'custom' })).toEqual([deletes, '删除'])
     // Words that only say how it stands count for what they are about when something else is drawn on them.
     const submits = { level: 'confirm', kind: 'submit' }
     for (const [around, name, risk] of [['待审核', '新增', submits], ['待审核', '×', submits], ['待发货', '816.00', submits], ['已删除', '新增', deletes], ['已删除', '提交', deletes], ['已同意', '取消', submits]] as const) {
@@ -146,10 +147,39 @@ describe('classifyActionRisk for clicks', () => {
     expect(on('新增', '待审核', { outer: 'text', dialogText: '确定要删除这 3 条记录吗？' })).toEqual([deletes, '新增'])
     expect(on('新增', '已付款', { outer: 'text' })).toEqual([handOver, '已付款'])
     expect(on('新增', '张三', { outer: 'text' })).toEqual([plain, '新增'])
-    // One that nobody knows says nothing about what is on it.
-    expect(on('新增', '就这么办')).toEqual([plain, '新增'])
-    expect(on('', '导出', { role: 'image' })).toEqual([unsure, ''])
-    expect(on('新增', '导出', { count: 2 })).toEqual([unsure, '新增'])
+    // One that is drawn and that nobody knows says nothing about what is on it.
+    for (const outer of ['custom', 'container', 'text', 'image'] as const) expect(on('新增', '就这么办', { outer }), outer).toEqual([plain, '新增'])
+    expect(on('', '导出', { role: 'image', outer: 'custom' })).toEqual([unsure, ''])
+  })
+
+  it('asks about what is on a real button the way it asks about that button, and by its name', () => {
+    for (const outer of ['button', 'split-button', 'menu-item', 'link'] as const) {
+      for (const around of ['取消订单', '关闭订单', '归档', '弃审', '就这么办']) {
+        for (const [name, role] of [['取消', 'text'], ['刷新', 'text'], ['×', 'text'], ['订单', 'text'], ['', 'image'], ['保存', 'image'], ['', 'custom'], ['816.00', 'cell'], ['备注', 'edit']] as const) {
+          for (const count of [1, 2] as const) expect(on(name, around, { outer, role, count }), `${role} ${name} on ${outer} ${around}`).toEqual([unsure, around])
+        }
+      }
+      // Nothing to ask about the button, nothing to ask about its words.
+      for (const [name, around] of [['刷新', '刷新'], ['取消', '关闭'], ['查询', '查询库存']] as const) expect(on(name, around, { outer })).toEqual([plain, around])
+      expect(on('', '刷新', { outer, role: 'image' })).toEqual([unsure, '刷新'])
+      expect(on('刷新', '刷新', { outer, count: 2 })).toEqual([unsure, '刷新'])
+      // Without a name there is nothing to say about it.
+      for (const around of ['', ' ', '\u200b']) expect(on('刷新', around, { outer }), JSON.stringify(around)).toEqual([plain, '刷新'])
+    }
+  })
+
+  it('asks when there was no answer about what is around it', () => {
+    const unread = (name: string, around: string | null, change: { readonly role?: AgentControlRole, readonly dialogText?: string } = {}): [ActionRisk, string | undefined] => {
+      const action = { type: 'click', count: 1, control: control({ role: change.role ?? 'text', name }), around: around === null ? null : control({ role: 'custom', name: around }), aroundUnread: true, dialogText: change.dialogText ?? null } as const
+      return [classifyActionRisk(action), pickPressed(action)?.name]
+    }
+    for (const around of [null, '', 'Panel1']) {
+      for (const name of ['刷新', '取消', '新增', '订单']) expect(unread(name, around), `${name} ${around}`).toEqual([unsure, name])
+      expect(unread('备注', around, { role: 'edit' })).toEqual([unsure, '备注'])
+      expect(unread('删除', around)).toEqual([deletes, '删除'])
+      expect(unread('付款', around)).toEqual([handOver, '付款'])
+    }
+    expect(unread('刷新', '删除')).toEqual([deletes, '删除'])
   })
 
   it('does not judge a box that says nothing by what the window asks when the words in it say it', () => {
@@ -262,18 +292,23 @@ describe('classifyActionRisk for keys and typing', () => {
 describe('buildRepeatKey', () => {
   const seen = { window: inventoryWindow(), popup: null, row: null, rowMark: null }
   const inRow = (row: string, rowMark: string | null = `mark of ${row}`) => ({ ...seen, row, rowMark })
-  const key = (name: string, change: { role?: AgentControlRole, count?: 1 | 2, dialogText?: string, around?: string } = {}, at: Parameters<typeof buildRepeatKey>[2] = seen) => {
-    const around = change.around === undefined ? null : control({ ref: 'a1', name: change.around })
-    const action = { type: 'click', count: change.count ?? 1, control: control({ name, role: change.role ?? 'button' }), around, dialogText: change.dialogText ?? null } as const
+  const zhang = inRow('张三\n816.00')
+  interface Change { role?: AgentControlRole, count?: 1 | 2, dialogText?: string, around?: string, outer?: AgentControlRole, aroundUnread?: boolean }
+  const clicking = (name: string, change: Change) => {
+    const around = change.around === undefined ? null : control({ ref: 'a1', name: change.around, role: change.outer ?? 'button' })
+    return { type: 'click', count: change.count ?? 1, control: control({ name, role: change.role ?? 'button' }), around, aroundUnread: change.aroundUnread ?? false, dialogText: change.dialogText ?? null } as const
+  }
+  const key = (name: string, change: Change = {}, at: Parameters<typeof buildRepeatKey>[2] = zhang) => {
+    const action = clicking(name, change)
     return buildRepeatKey(action, classifyActionRisk(action), at)
   }
 
-  it('remembers a nod to an unknown name, for that very button in that very window', () => {
+  it('remembers a nod to an unknown name, for that very button in that very row', () => {
     expect(key('一键处理')).toBe(key('一键处理'))
     const others = [key('一键处理'), key('全部处理'), key('一键处理', { role: 'link' }), key('一键处理', { count: 2 }), key('一键处理', { dialogText: '换个颜色' }),
-      key('一键处理', {}, { ...seen, window: inventoryWindow({ windowId: '1002' }) }), key('一键处理', {}, { ...seen, popup: inventoryWindow({ windowId: '1009' }) }),
-      key('一键处理', { around: '全部处理' }), key('一键处理', { around: '导出' }),
-      key('一键处理', {}, inRow('张三\n816.00')), key('一键处理', {}, inRow('李四\n816.00')), key('一键处理', {}, inRow('李四\n816.00', 'the same as far as it goes'))]
+      key('一键处理', {}, { ...zhang, window: inventoryWindow({ windowId: '1002' }) }), key('一键处理', {}, { ...zhang, popup: inventoryWindow({ windowId: '1009' }) }),
+      key('一键处理', { around: '全部处理' }), key('一键处理', { around: '导出' }), key('刷新', { role: 'text', around: '归档' }), key('取消', { role: 'text', around: '归档' }),
+      key('一键处理', {}, inRow('李四\n816.00')), key('一键处理', {}, inRow('李四\n816.00', 'the same as far as it goes'))]
     expect(new Set(others).size).toBe(others.length)
     expect(others).not.toContain(null)
   })
@@ -282,40 +317,36 @@ describe('buildRepeatKey', () => {
     for (const name of ['付款', '删除', '提交', '保存', '']) expect(key(name), name).toBeNull()
     for (const name of ['主面板', '删除', '提交']) expect(key(name, { role: 'container' }), name).toBeNull()
     expect(key('就这么办', { dialogText: '将删除全部订单' })).toBeNull()
-    // In a row that cannot be read, nobody knows whether it is the same one.
-    for (const row of ['', ' \n\u200b']) expect(key('一键处理', {}, inRow(row, null))).toBeNull()
-    expect(key('一键处理', {}, inRow(' \n\u200b'))).toBeNull()
+    // Or when there is no telling which button it is on.
+    expect(key('一键处理', { role: 'text', aroundUnread: true })).toBeNull()
   })
 
-  it('remembers words about deleting and submitting only for a row that can be told from the others', () => {
-    for (const name of ['已收货', '已同意', '已删除', '待审核', '待发货']) {
-      for (const role of ['text', 'list-item', 'cell'] as const) {
-        for (const change of [{ role }, { role, around: '一键处理' }]) {
-          expect(key(name, change), name).toBeNull()
-          for (const row of ['', name, `${name}\n ${name} `]) expect(key(name, change, inRow(row, row ? 'mark' : null)), `${name} in ${row}`).toBeNull()
-          expect(key(name, change, inRow(`张三\n${name}`)), name).not.toBeNull()
-          expect(key(name, change, inRow(`张三\n${name}`))).not.toBe(key(name, change, inRow(`李四\n${name}`)))
+  it('remembers nothing where there is no telling which one it is', () => {
+    const names = ['一键处理', '取消订单', '关闭订单', '退单', '弃审', '结案', '下架', '停售', '冻结', '挂失', '辞退', '报废', '派单', '转交', '已收货', '已同意', '已删除', '待审核', '待发货']
+    for (const name of names) {
+      for (const role of ['text', 'link', 'list-item', 'cell'] as const) {
+        for (const change of [{ role }, { role, around: '全部处理' }, { role, around: name }]) {
+          // Not in a row, in one that cannot be read, and in one that says nothing but what is on the button.
+          for (const row of [null, '', ' \n\u200b', name, `${name}\n ${name} `, ...change.around ? [change.around, `${name}\n${change.around}`] : []]) expect(key(name, change, row === null ? seen : inRow(row, row ? 'mark' : null)), `${role} ${name} in ${row}`).toBeNull()
+          const inside = key(name, change, inRow(`张三\n${name}`))
+          const risk = classifyActionRisk(clicking(name, change))
+          expect(inside !== null, `${role} ${name}`).toBe(risk.level === 'confirm' && risk.kind === 'unrecognized')
+          if (inside !== null) expect(inside).not.toBe(key(name, change, inRow(`李四\n${name}`)))
         }
       }
     }
-    // Something else drawn on words like that is asked about each time, in whatever row, and so is a button nobody knows in one of them.
+    // Something else drawn on words that only say how it stands is asked about each time, in whatever row, and so is a button nobody knows on one of them.
     for (const around of ['待审核', '已删除']) {
       for (const [role, name] of [['text', '816.00'], ['button', '新增'], ['button', '提交'], ['button', '一键处理']] as const) {
-        const action = { type: 'click', count: 1, control: control({ name, role }), around: control({ ref: 'a1', role: 'text', name: around }), dialogText: null } as const
-        for (const at of [seen, inRow(`${around}\n816.00`), inRow(`张三\n${around}\n816.00`)]) expect(buildRepeatKey(action, classifyActionRisk(action), at), `${name} on ${around}`).toBeNull()
+        for (const at of [seen, inRow(`${around}\n816.00`), inRow(`张三\n${around}\n816.00`)]) expect(key(name, { role, around, outer: 'text' }, at), `${name} on ${around}`).toBeNull()
       }
     }
-    // Should what is around it ever be taken for something unknown, its words still count here.
-    const inside = { type: 'click', count: 1, control: control({ name: '一键处理' }), around: control({ ref: 'a1', name: '全部删除' }), dialogText: null } as const
-    expect(buildRepeatKey(inside, unsure, seen)).toBeNull()
-    expect(buildRepeatKey(inside, unsure, inRow('全部删除'))).toBeNull()
-    expect(buildRepeatKey(inside, unsure, inRow('张三'))).not.toBeNull()
   })
 })
 
 describe('describeConfirmation', () => {
   const button = control({ name: '提交出库单' })
-  const base = { kind: 'submit', gesture: { type: 'click', count: 1 }, control: button, inside: null, row: null, dialogText: null, windowTitle: '出库单 - 进销存', typed: [], providerName: 'Claude', note: null } as const
+  const base = { kind: 'submit', gesture: { type: 'click', count: 1 }, control: button, inside: null, aroundUnread: false, row: null, dialogText: null, windowTitle: '出库单 - 进销存', typed: [], providerName: 'Claude', note: null } as const
   const enter = { type: 'key', label: '回车' } as const
 
   it('names the button and the window that were read from the screen', () => {
@@ -342,6 +373,17 @@ describe('describeConfirmation', () => {
   })
 
   const ofOrders = '窗口“出库单 - 进销存”'
+
+  it('names the button that the words are on, and says so when nobody knows which one that is', () => {
+    const [button, words] = [control({ name: '取消订单' }), control({ role: 'text', name: '订单' })]
+    expect(describeConfirmation({ ...base, kind: 'unrecognized', control: button, inside: words })).toMatchObject({ question: '替您点“取消订单”里的“订单”吗？', detail: ofOrders, accept: '点', refuse: '不点' })
+    expect(describeConfirmation({ ...base, kind: 'unrecognized', control: button, inside: control({ role: 'image', name: '' }) }).question).toBe('替您点“取消订单”吗？')
+    const unread = { ...base, kind: 'unrecognized', control: words, aroundUnread: true } as const
+    expect(describeConfirmation(unread)).toMatchObject({ question: '替您点“订单”吗？', detail: `读不出它在哪个按钮上 · ${ofOrders}`, fullText: null })
+    expect(describeConfirmation({ ...unread, dialogText: '换个颜色' })).toMatchObject({ detail: `读不出它在哪个按钮上 · 弹窗写着“换个颜色” · ${ofOrders}`, fullText: null })
+    const long = '要不要把这一批单子都换成新的颜色再重新排一遍'
+    expect(describeConfirmation({ ...unread, dialogText: long })).toMatchObject({ detail: expect.stringMatching(/^读不出它在哪个按钮上 · 弹窗写着“/), fullText: `弹窗写着：${long}\n窗口：出库单 - 进销存` })
+  })
 
   it('says which row it is, and all that is written in it', () => {
     const row = '张三\n816.00'

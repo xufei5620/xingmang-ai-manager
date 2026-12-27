@@ -18,11 +18,11 @@ describe('what is asked before a step', () => {
     tools.end('finished')
   })
 
-  it('asks once about a button it does not know, and every time about one that submits', async () => {
-    const session = createSession({ controls: [control({ ref: 'e1', name: '一键处理' }), control({ ref: 'e2', name: '提交' })] })
+  it('asks once about a button it does not know in a row that can be told, and every time about one that submits', async () => {
+    const session = createSession({ controls: [control({ ref: 'e1', name: '一键处理' }), control({ ref: 'e2', name: '提交' })], seen: { row: '张三' } })
     const { tools, reply } = await session.begin()
     const first = tools.call('click', at(reply, 'e1'))
-    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“一键处理”吗？', accept: '点' })
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“张三”这一行的“一键处理”吗？', accept: '点' })
     expect(session.world.actions).toEqual([])
     await session.agree()
     let latest = await first
@@ -187,7 +187,7 @@ describe('what is asked before a step', () => {
       latest = await clicking
       expect(session.world.actions).toHaveLength(done += 1)
     }
-    const around = control({ ref: 'a1', name: '一键处理' })
+    const around = control({ ref: 'a1', name: '取消订单' })
     for (const index of names.keys()) {
       const [first, second] = [`e${index * 2 + 1}`, `e${index * 2 + 2}`]
       for (const ref of [first, second, first]) await asks(ref, {})
@@ -197,8 +197,11 @@ describe('what is asked before a step', () => {
     session.world.controls = cards.map((card) => ({ ...card }))
     latest = await tools.call('look', {})
     await asks('e1', {})
-    // A row that says nothing but these words is as good as no row.
+    // A row that says nothing but these words is as good as no row, and so is one with nothing but the name of the button they are on.
     for (const ref of ['e1', 'e2']) await asks(ref, { row: '已收货' })
+    for (const ref of ['e1', 'e2']) await asks(ref, { row: '已收货\n取消订单', around })
+    // Without an answer about what they are on, it is asked about each time, in whatever row.
+    for (const ref of ['e1', 'e1']) await asks(ref, { row: '张三\n已收货', aroundUnread: true })
     // In a row that can be told: once, and again for another row or with another button around it.
     await asks('e1', { row: '张三\n已收货' })
     await asks('e1', { row: '张三\n已收货' }, false)
@@ -206,6 +209,41 @@ describe('what is asked before a step', () => {
     await asks('e1', { row: '张三\n已收货', around })
     await asks('e1', { row: '张三\n已收货', around: { ...around, name: '全部处理' } })
     await asks('e1', { row: '张三\n已收货', around: { ...around, name: '全部处理' } }, false)
+  })
+
+  it('asks each time about a button nobody knows, wherever there is no telling which one it is', async () => {
+    const names = ['取消订单', '关闭订单', '归档', '派单']
+    const session = createSession({ controls: [...names.flatMap((name, index) => [1, 2].map((card) => control({ ref: `e${index * 2 + card}`, name }))), control({ ref: 'e20', role: 'text', name: '订单' }), control({ ref: 'e21', name: '下一页' }), control({ ref: 'e22', role: 'text', name: '刷新' })] })
+    const { tools, reply } = await session.begin()
+    let latest = reply
+    const asks = async (ref: string, question: string, detail = '窗口“出库单 - 进销存”') => {
+      const clicking = tools.call('click', at(latest, ref))
+      const shown = await Promise.race([clicking.then(() => 'clicked'), session.shows('confirming')])
+      expect(shown, ref).toMatchObject({ question, detail, accept: '点' })
+      await session.agree()
+      latest = await clicking
+    }
+    for (const [index, name] of names.entries()) for (const card of [1, 2, 1]) await asks(`e${index * 2 + card}`, `替您点“${name}”吗？`)
+    // The words on it are that button.
+    session.world.seen = { around: control({ ref: 'a1', name: '取消订单' }) }
+    for (let round = 0; round < 2; round += 1) await asks('e20', '替您点“取消订单”里的“订单”吗？')
+    for (let round = 0; round < 2; round += 1) await asks('e22', '替您点“取消订单”里的“刷新”吗？')
+    expect(session.world.actions.at(-1)).toMatchObject({ params: { expect: { role: 'text', name: '刷新' }, around: { role: 'button', name: '取消订单' }, confirmed: 'unrecognized' } })
+    // Nobody knows what they are on.
+    session.world.seen = { aroundUnread: true }
+    for (let round = 0; round < 2; round += 1) await asks('e22', '替您点“刷新”吗？', '读不出它在哪个按钮上 · 窗口“出库单 - 进销存”')
+    session.world.seen = {}
+    const done = session.world.actions.length
+    for (const ref of ['e21', 'e21', 'e22']) latest = await tools.call('click', at(latest, ref))
+    expect(session.world.actions).toHaveLength(done + 3)
+    // Read when it was asked about, and not any more after the nod.
+    session.world.seen = { around: control({ ref: 'a1', name: '删除' }) }
+    const clicking = tools.call('click', at(latest, 'e20'))
+    await session.shows('confirming')
+    session.world.seen = { ...session.world.seen, aroundUnread: true }
+    await session.agree()
+    expect(await clicking).toMatchObject({ failed: true, text: expect.stringContaining('不一样') })
+    expect(session.world.actions).toHaveLength(done + 3)
   })
 
   it('says which row it is, and takes a nod for that row only', async () => {
