@@ -83,7 +83,7 @@ function NameEditor({ name, draft, onDraftChange, onRename, onDone }: { name: st
           />
           <span>{countCharacters(draft)} / {maximumNameLength}</span>
         </label>
-        <Button variant="primary" type="submit" disabled={pending}>保存</Button>
+        <Button variant="primary" type="submit" disabled={pending || !draft.trim()}>保存</Button>
         <Button variant="quiet" onClick={onDone}>取消</Button>
       </div>
       {error && <p role="alert">{error}</p>}

@@ -59,14 +59,14 @@ export function KeyboardPage({ platform, voice }: KeyboardPageProps) {
   const [choosing, setChoosing] = useState(false)
   return (
     <SettingsPage section="shortcuts">
-      <SettingsHeading>快捷键</SettingsHeading>
+      <SettingsHeading trailing={<span className="settings-faint">暂不支持修改</span>}>快捷键</SettingsHeading>
       <SettingsCard>{appShortcuts.map(({ label, keys }) => <SettingsRow key={label} title={label}><KeyCaps keys={formatShortcut(keys, platform)} /></SettingsRow>)}</SettingsCard>
       {voice && (
         <>
           <SettingsHeading>语音输入</SettingsHeading>
           <SettingsCard>
             <SettingsRow title="启用语音输入"><Switch label="启用语音输入" checked={voice.enabled} onChange={voice.onVoiceEnabledChange} /></SettingsRow>
-            <SettingsRow title="语音快捷键">
+            <SettingsRow title="语音快捷键" description="可修改">
               {voice.shortcut
                 ? <><KeyCaps keys={formatShortcut(voice.shortcut, platform)} /><Button aria-label="更改语音快捷键" onClick={() => setChoosing(true)}>更改</Button><IconButton icon="x" iconSize={16} label="清除语音快捷键" title="清除" onClick={voice.onClearShortcut} /></>
                 : <Button aria-label="设置语音快捷键" onClick={() => setChoosing(true)}>设置</Button>}

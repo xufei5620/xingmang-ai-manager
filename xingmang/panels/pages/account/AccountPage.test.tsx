@@ -38,6 +38,12 @@ describe('account page', () => {
     expect(draw({ onRename: succeed, nameDraft: '陶小' })).toContain('value="陶小"')
   })
 
+  it('cannot save a nickname that is only spaces', () => {
+    const save = (nameDraft: string) => draw({ onRename: succeed, nameDraft }).match(/<button[^>]*type="submit"[^>]*>/)?.[0]
+    for (const blank of ['', '   ', '\u3000']) expect(save(blank)).toContain('disabled')
+    expect(save(' 陶小 ')).not.toContain('disabled')
+  })
+
   it('offers to set a password, and nothing to remember, when there is none', () => {
     const html = draw({ profile: { kind: 'xingmang', name: '陶小铺', username: 'shop', email: 'shop@example.com', hasPassword: false }, onChangePassword: doNothing, rememberPassword: true })
     expect(html).toContain('设置密码')

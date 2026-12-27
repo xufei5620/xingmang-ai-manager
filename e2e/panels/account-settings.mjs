@@ -120,6 +120,27 @@ export default function register({ check, open }) {
     assert.equal(await dialog.getByRole('group').evaluate((box) => box === document.activeElement), false)
   })
 
+  check('a new API key can be filled in without scrolling in a short window, and its choices stay clear of the buttons', async (page) => {
+    for (const height of [560, 640, 700]) {
+      await page.setViewportSize({ width: 960, height })
+      await openSettings('设置_API Key_新建')
+      const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+      await dialog.getByRole('radio', { name: '90 天', checked: true }).waitFor()
+      const { hidden, gap, below } = await dialog.evaluate((box) => {
+        const body = box.querySelector('.settings-sub-body')
+        const buttons = box.querySelector('.settings-sub-footer button').getBoundingClientRect()
+        return {
+          hidden: body.scrollHeight - body.clientHeight,
+          gap: buttons.top - box.querySelector('[aria-label="有效期"]').getBoundingClientRect().bottom,
+          below: window.innerHeight - box.getBoundingClientRect().bottom,
+        }
+      })
+      assert.ok(hidden <= 1, `${height}：还要滚 ${hidden}`)
+      assert.ok(gap >= 20, `${height}：离按钮只有 ${gap}`)
+      assert.ok(below >= 20, `${height}：离窗口底边只有 ${below}`)
+    }
+  })
+
   check('instructions cannot be edited while they are being saved', async (page) => {
     await openSettings('设置_对话偏好')
     await page.getByRole('button', { name: '编辑' }).click()

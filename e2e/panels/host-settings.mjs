@@ -13,8 +13,11 @@ function installFakeBridge() {
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
+  /** `setup.held` 里写的那个调用先不回话，等用例说放行。 */
+  let release = () => undefined
   const record = (name, act) => async (...args) => {
     calls.push([name, ...args])
+    if (setup.held === name) await new Promise((resolve) => { release = resolve })
     return act(...args)
   }
   const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsPasswordReset: true, supportsDisplayNameUpdate: true, supportsChangePassword: true, supportsRememberLogin: true, supportsLoginDevices: true, supportsSavedAccountSwitch: true, passwordMinLength: 8, passwordMaxLength: 20, ...setup.capabilities }
@@ -109,7 +112,7 @@ function installFakeBridge() {
         },
         access: {
           list: async () => ok({ entries, incomplete: false, canEnable: true }),
-          listModelScopes: async () => ok([{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
+          listModelScopes: async () => ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
           create: record('createAccess', async ({ name }) => { const created = entry('9', name); setEntries([created, ...entries]); return ok({ entry: created }) }),
           enable: record('enableAccess', async ({ entryId }) => { setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'enabled' } : item)); return ok({ enabled: true }) }),
           remove: record('removeAccess', async ({ entryId }) => {
@@ -124,7 +127,7 @@ function installFakeBridge() {
         },
         avatars: {
           getAvatar: async () => ok(avatar),
-          setAvatar: record('setAvatar', async (next) => { avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
+          setAvatar: record('setAvatar', async (next) => { if (setup.avatarFails) { setup.avatarFails = false; return fail('UNAVAILABLE', '头像未能保存') } avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
           subscribe: listen('avatars'),
         },
         closeWindow: {
@@ -167,7 +170,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { capabilities, emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
+  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
 }
 
 export default function register({ check, open }) {
@@ -276,6 +279,79 @@ export default function register({ check, open }) {
     await dialog.getByRole('button', { name: '保存' }).click()
     await page.getByText('密码已修改').waitFor()
     assert.equal(await dialog.count(), 0)
+  })
+
+  check('passwords cannot be changed while a slow save is under way, and are kept when it fails', async (page) => {
+    await openSettings(page, { held: 'changePassword' })
+    await settings(page).getByRole('button', { name: '修改密码' }).click()
+    const dialog = page.getByRole('dialog', { name: '修改密码' })
+    const current = dialog.getByRole('textbox', { name: '当前密码' })
+    const next = dialog.getByRole('textbox', { name: '新密码' })
+    await current.fill('wrong-password')
+    await next.fill('first-password')
+    await next.press('Enter')
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'changePassword'))
+    for (const field of [next, current]) {
+      await field.click()
+      await page.keyboard.type('later')
+    }
+    assert.equal(await next.inputValue(), 'first-password')
+    assert.equal(await current.inputValue(), 'wrong-password')
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText('当前密码不正确。').waitFor()
+    assert.equal(await next.inputValue(), 'first-password')
+    await current.fill('old-password')
+    await next.fill('second-password')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'changePassword').length === 2)
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual((await called(page, 'changePassword')).map(([{ newPassword }]) => newPassword), ['first-password', 'second-password'])
+  })
+
+  check('a picture cannot be changed while a slow save is under way, and is kept when it fails', async (page) => {
+    await openSettings(page, { held: 'setAvatar', avatarFails: true })
+    await settings(page).getByRole('button', { name: '更换头像' }).click()
+    const dialog = page.getByRole('dialog', { name: '更换头像' })
+    const picture = await page.evaluate(() => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 900
+      canvas.height = 600
+      canvas.getContext('2d').fillRect(0, 0, 900, 600)
+      return canvas.toDataURL('image/png').split(',')[1]
+    })
+    const file = (name) => ({ name, mimeType: 'image/png', buffer: Buffer.from(picture, 'base64') })
+    await dialog.locator('input[type=file]').setInputFiles(file('first.png'))
+    const crop = dialog.getByRole('img', { name: /拖动图片/ })
+    await page.waitForFunction(() => document.querySelector('.account-crop img')?.style.visibility !== 'hidden')
+    const save = dialog.getByRole('button', { name: '保存' })
+    await save.click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'setAvatar'))
+    const place = () => crop.locator('img').evaluate((image) => [image.style.cssText, image.src.length])
+    const before = await place()
+    await crop.press('ArrowLeft')
+    await crop.hover()
+    await page.mouse.wheel(0, -200)
+    await page.mouse.down()
+    await page.mouse.move(500, 300)
+    await page.mouse.up()
+    // 选文件的窗口是保存以前打开的，保存期间才选好，也不能换。
+    await dialog.locator('input[type=file]').setInputFiles(file('second.png'))
+    await crop.evaluate((box, data) => {
+      const transfer = new DataTransfer()
+      transfer.items.add(new File([Uint8Array.from(atob(data), (letter) => letter.charCodeAt(0))], 'third.png', { type: 'image/png' }))
+      box.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }))
+    }, picture)
+    assert.deepEqual(await place(), before)
+    for (const control of [dialog.getByRole('button', { name: '白鹤' }), dialog.getByRole('button', { name: '重新选择' }), dialog.getByRole('button', { name: /使用昵称首字/ }), dialog.getByRole('slider', { name: '缩放' })]) assert.equal(await control.isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText('头像未能保存').waitFor()
+    assert.deepEqual(await place(), before)
+    await dialog.getByRole('button', { name: '白鹤' }).click()
+    await save.click()
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'setAvatar').length === 2)
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.waitFor({ state: 'detached' })
   })
 
   check('another device is signed out only after confirming', async (page) => {
@@ -425,6 +501,17 @@ export default function register({ check, open }) {
     await settings(page).getByText('翻译软件').waitFor()
     assert.deepEqual(await called(page, 'createAccess'), [[{ name: '翻译软件', scopeId: 'media', validDays: 90 }]])
     assert.deepEqual(await called(page, 'copyAccess'), [[{ entryId: '9' }]])
+  })
+
+  check('every choice of a new API key is on screen in a short window, however many models there are', async (page) => {
+    await openSettings(page, { scopes: ['默认模型', 'Claude 模型', 'GPT 模型', 'Grok 模型', 'Gemini 模型', '图片模型', '视频模型', '语音模型', '向量模型', '其他模型'].map((label, index) => ({ scopeId: String(index), label })) }, 'API Key')
+    await page.setViewportSize({ width: 960, height: 560 })
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    await dialog.getByRole('radio', { name: 'Claude 模型' }).waitFor()
+    assert.ok(await dialog.locator('.settings-sub-body').evaluate((body) => body.scrollHeight - body.clientHeight) <= 1)
+    await dialog.getByRole('radio', { name: '其他模型' }).check()
+    await dialog.getByRole('radio', { name: '90 天' }).click()
   })
 
   check('a stopped API key is enabled and a refused delete keeps it in the list', async (page) => {
