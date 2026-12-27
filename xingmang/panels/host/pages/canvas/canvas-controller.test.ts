@@ -790,6 +790,36 @@ describe('canvas controller, taking back a deleted board', () => {
     expect(texts()).toEqual(['画布已删除'])
   })
 
+  it.each([
+    ['another board', (controller: Awaited<ReturnType<typeof open>>['controller'], other: string) => controller.board.open(other), (other: string) => ['board', other]],
+    ['another page', (controller: Awaited<ReturnType<typeof open>>['controller']) => controller.open('image'), () => ['image', undefined]],
+  ])('does not take the customer away from %s opened meanwhile, but is back all the same', async (_name, go, place) => {
+    const { fake, controller, toasts, projectId, add } = await openDrawn()
+    const other = fake.addProject('菜单')
+    const removing = controller.board.remove()
+    await Promise.resolve()
+    add('b')
+    await removing
+    let finish = () => undefined as void
+    const restore = fake.service.restoreProject.getMockImplementation()!
+    fake.service.restoreProject.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return restore(input)
+    })
+    toasts.at(-1)!.onAction!()
+    await settleWork()
+    go(controller, other)
+    await settleWork()
+    expect(shown(controller)).toEqual(place(other))
+    finish()
+    await settleWork()
+    expect(shown(controller)).toEqual(place(other))
+    // 原来那张回到列表里，删的那会儿落下的一笔也在。
+    expect(controller.getState().projects.map(({ name }) => name)).toEqual(['海报', '菜单'])
+    expect(fake.projects.get(projectId)!.document.nodes.map(({ id }) => id)).toEqual(['a', 'b'])
+    expect(controller.countUnsaved()).toBe(0)
+  })
+
   it('still has it when the file cannot be brought back', async () => {
     const { fake, controller, toasts, nodes, add } = await openDrawn()
     await controller.board.remove()
@@ -1086,9 +1116,30 @@ describe('canvas controller, paid work on a board', () => {
     expect(nodes().map(({ id, state, charge, assetId }) => ({ id, state, charge, assetId }))).toEqual([
       { id: 'done', state: undefined, charge: undefined, assetId: 'made' },
       { id: 'unsure', state: 'unconfirmed', charge: undefined, assetId: undefined },
-      { id: 'lost', state: 'failed', charge: 'unknown', assetId: undefined },
+      { id: 'lost', state: 'unconfirmed', charge: undefined, assetId: undefined },
     ])
     expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
+  it('asks before paying again for a picture that was being made when the app closed and left no record', async () => {
+    const { fake, controller, nodes, texts } = await open()
+    const node = { kind: 'image' as const, title: '图片', x: 0, y: 0, width: 240, height: 180, state: 'running' as const }
+    const projectId = fake.addProject('海报', { nodes: [{ ...node, id: 'lost', operationId: 'o1' }], edges: [] })
+    controller.board.open(projectId)
+    await settleWork()
+    await controller.board.generate({ ...draw, targetId: 'lost' })
+    expect(controller.getState().unresolved).toBe(true)
+    controller.answerUnresolved(false)
+    await settleWork()
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    await controller.board.checkNode('lost')
+    expect(texts()).toEqual(['没有找到这一次的记录，请到用量明细里看有没有扣费。'])
+    // 客户说了要重新生成才发，只发一次。
+    await controller.board.generate({ ...draw, targetId: 'lost' })
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(nodes().map(({ state }) => state)).toEqual(['unconfirmed', 'running'])
   })
 
   it('says again after a restart which failed pictures cost nothing, without counting that as an edit', async () => {

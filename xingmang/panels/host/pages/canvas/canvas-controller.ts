@@ -655,11 +655,15 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     },
   }
 
-  /** 撤销删除：重新打开的是手上那一份，删的那会儿又落下的一笔也在。盘上的没拿回来，就重新存一份。 */
+  /**
+   * 撤销删除：重新打开的是手上那一份，删的那会儿又落下的一笔也在。盘上的没拿回来，就重新存一份。
+   * 还没拿回来客户就去了别处的，不把他拉回来，拿回来的在列表里。
+   */
   async function bringBack(board: BoardSession, projectId: string): Promise<void> {
+    const stillWanted = claimOpening()
     const restored = await load((current) => current.restoreProject({ projectId }), () => undefined)
     sessions.set(projectId, board)
-    openSession(board)
+    if (stillWanted()) openSession(board)
     await board.reopen(restored)
     void refreshBoardTurns(board.read().projectId ?? projectId, board)
     void loadProjects()
