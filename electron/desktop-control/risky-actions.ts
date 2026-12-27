@@ -63,6 +63,8 @@ function riskOf(word: RiskWord): ActionRisk {
   return word === 'payment' ? { level: 'hand-over', reason: 'payment' } : { level: 'confirm', kind: word }
 }
 
+const retreatRisks: Readonly<Record<NonNullable<ReturnType<typeof readRetreat>>, ActionRisk>> = { 'safe': plain, 'loses-work': riskOf('delete'), 'submits': riskOf('submit'), 'pays': riskOf('payment'), 'unclear': unrecognized }
+
 /** 弹窗里问的是付款或者删除，才值得拿来改判。 */
 function gravestDialogRisk(dialogText: string | null): 'payment' | 'delete' | null {
   const asked = dialogText ? findRiskWord(dialogText) : null
@@ -91,7 +93,7 @@ function classifyNamed(control: AgentControl, { dialogText, inDialog }: DialogFa
   if (own === 'payment' || (own === 'delete' && !stands)) return riskOf(own)
   const asked = gravestDialogRisk(dialogText)
   const retreat = readRetreat(control.name, dialogText, asked, inDialog)
-  if (retreat) return retreat === 'safe' ? plain : retreat === 'loses-work' ? riskOf('delete') : unrecognized
+  if (retreat) return retreatRisks[retreat]
   // “确定”本身说明不了什么，要看弹窗里问的是什么：问的是删除，这个“确定”就是删除。
   // 别的不认得的名字也一样，只要不是退一步的那几个，就当它是同意。
   if (asked) return riskOf(asked)
@@ -144,7 +146,9 @@ function classifyBoth(action: Omit<Extract<RiskyAction, { readonly type: 'click'
   const { control, around, aroundUnread } = action
   const own = classifyPress(control, action)
   const outer = around ? classifyAround(around, control, action) : plain
-  if (weigh(outer) > weigh(own)) return { risk: outer, pressed: around }
+  // 图标叫什么客户看不见。两样一样重，说外面那个的名字。
+  const isPicture = control?.role === 'image' && own.level !== 'plain' && weigh(outer) === weigh(own)
+  if (weigh(outer) > weigh(own) || isPicture) return { risk: outer, pressed: around }
   return { risk: aroundUnread && own.level === 'plain' ? unrecognized : own, pressed: around && isNamedButton(around) ? around : control }
 }
 
