@@ -192,7 +192,7 @@ describe('canvas saving', () => {
   it('never claims to be saved, and says so when it is not', () => {
     expect(drawBoard()).not.toMatch(/已保存|未能保存/)
     expect(drawBoard({ saveProblem: 'failed' })).toContain('未能保存，点此重试')
-    expect(drawBoard({ saveProblem: 'changed-elsewhere' })).toContain('在别处改过')
+    expect(drawBoard({ saveProblem: 'changed-elsewhere' })).toContain('点此另存这份')
   })
 
   it('lists boards that cannot be opened instead of hiding them', () => {

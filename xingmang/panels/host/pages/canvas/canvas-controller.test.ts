@@ -65,7 +65,7 @@ function createFakeCanvas() {
     }),
     saveProject: vi.fn<CanvasDomainService['saveProject']>(async ({ projectId, baseRevision, document }) => {
       const project = projects.get(projectId)!
-      if (project.revision !== baseRevision) return uiErr('CHANGED_ELSEWHERE', '这个画布已经有一份更新的，这次没有存。请重新打开再改。')
+      if (project.revision !== baseRevision) return uiErr('CHANGED_ELSEWHERE', '文件夹里已经有另一份，这次没有存。')
       projects.set(projectId, { ...project, revision: baseRevision + 1, document })
       return uiOk({ projectId, revision: baseRevision + 1, updatedAt: project.updatedAt })
     }),
@@ -282,6 +282,135 @@ describe('canvas controller, boards that could not be stored', () => {
   })
 })
 
+describe('canvas controller, an older copy of the same board in the folder that was found again', () => {
+  /** 手上画了四格，硬盘上换成了以前备份的那一份，只有一格。 */
+  async function openConflict() {
+    const opened = await open()
+    const { fake, controller } = opened
+    const draw = async (id: string) => {
+      controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', id, { x: 0, y: 0 }, { text: id })], []) }))
+      await settleWork()
+    }
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    await draw('a')
+    const backup = structuredClone(fake.projects.get(projectId)!)
+    await draw('b')
+    await draw('c')
+    fake.projects.set(projectId, backup)
+    await draw('d')
+    expect(controller.getState().board!.saveProblem).toBe('changed-elsewhere')
+    return { ...opened, projectId, backup, draw }
+  }
+  const idsOf = (document: CanvasBoardDocument) => document.nodes.map(({ id }) => id)
+
+  it.each([
+    ['its entry on the left', async (controller: Awaited<ReturnType<typeof open>>['controller']) => {
+      const [{ projectId, key }] = controller.getState().unsaved
+      controller.open('all')
+      controller.board.open(projectId ?? key)
+      await settleWork()
+    }],
+    ['the words next to its title', async (controller: Awaited<ReturnType<typeof open>>['controller']) => controller.board.retrySave()],
+    ['make a copy', async (controller: Awaited<ReturnType<typeof open>>['controller']) => controller.board.duplicate()],
+  ])('keeps what is at hand as a board of its own after a click on %s', async (_name, click) => {
+    const { fake, controller, nodes, texts, projectId, backup, draw } = await openConflict()
+    await click(controller)
+    await settleWork()
+    expect(nodes().map(({ id }) => id)).toEqual(['a', 'b', 'c', 'd'])
+    expect(controller.getState()).toMatchObject({ section: 'board', board: { name: '海报（刚才画的）' }, unsaved: [] })
+    expect(controller.getState().board!.saveProblem).toBeUndefined()
+    // 盘上那一份一个字没动，另外多了一张。
+    expect(fake.projects.get(projectId)).toEqual(backup)
+    expect([...fake.projects.values()].map(({ name, document }) => [name, idsOf(document)])).toEqual([['海报', ['a']], ['海报（刚才画的）', ['a', 'b', 'c', 'd']]])
+    expect(controller.getState().projects.map(({ name }) => name)).toEqual(['海报', '海报（刚才画的）'])
+    expect(texts()).toEqual(['刚才画的已另存为「海报（刚才画的）」，原来的「海报」也还在。'])
+    // 以后都存到新的那一张，原来那张还能照样打开。
+    await draw('e')
+    expect(idsOf(fake.projects.get(controller.getState().board!.projectId!)!.document)).toEqual(['a', 'b', 'c', 'd', 'e'])
+    controller.board.open(projectId)
+    await settleWork()
+    expect(nodes().map(({ id }) => id)).toEqual(['a'])
+    expect(fake.projects.get(projectId)).toEqual(backup)
+  })
+
+  it('leaves both alone and says why when it cannot be stored, and stores it later', async () => {
+    const { fake, controller, nodes, texts, projectId, backup } = await openConflict()
+    const create = fake.service.createProject.getMockImplementation()!
+    fake.service.createProject.mockImplementation(async () => uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。'))
+    for (const click of [() => controller.board.open(projectId), () => void controller.board.retrySave(), () => void controller.board.duplicate(), () => void controller.board.remove()]) {
+      click()
+      await settleWork()
+      expect(nodes().map(({ id }) => id)).toEqual(['a', 'b', 'c', 'd'])
+      expect(controller.countUnsaved()).toBe(1)
+      expect(controller.getState().board!.saveProblem).toBe('changed-elsewhere')
+      expect([...fake.projects]).toEqual([[projectId, backup]])
+      expect(texts().at(-1)).toBe('两份都还在，还没另存成。没有存上，请看看硬盘空间，再试一次。')
+    }
+    expect(fake.service.deleteProject).not.toHaveBeenCalled()
+    fake.service.createProject.mockImplementation(create)
+    await controller.board.retrySave()
+    expect(controller.countUnsaved()).toBe(0)
+    expect([...fake.projects.values()].map(({ document }) => document.nodes.length)).toEqual([1, 4])
+  })
+
+  it('just stores it when the right folder is back by then', async () => {
+    const { fake, controller, projectId, texts } = await openConflict()
+    fake.projects.set(projectId, { ...fake.projects.get(projectId)!, revision: 4 })
+    await controller.board.retrySave()
+    expect([...fake.projects.values()].map(({ name, document }) => [name, document.nodes.length])).toEqual([['海报', 4]])
+    expect(texts()).toEqual([])
+  })
+
+  it('deletes only what is at hand, and undo brings back all of it', async () => {
+    const { fake, controller, toasts, projectId, backup } = await openConflict()
+    await controller.board.remove()
+    await settleWork()
+    expect(controller.getState().projects.map(({ name }) => name)).toEqual(['海报'])
+    expect(fake.projects.get(projectId)).toEqual(backup)
+    expect(toasts.at(-1)).toMatchObject({ text: '画布已删除', actionLabel: '撤销' })
+    toasts.at(-1)!.onAction!()
+    await settleWork()
+    expect(controller.getState().projects.map(({ name, nodeCount }) => [name, nodeCount])).toEqual([['海报', 1], ['海报（刚才画的）', 4]])
+  })
+
+  it('gives every one of them a name of its own', async () => {
+    const { fake, controller, projectId, draw } = await openConflict()
+    fake.addProject('海报（刚才画的）')
+    await controller.checkFolder()
+    await controller.board.retrySave()
+    expect(controller.getState().board!.name).toBe('海报（刚才画的 2）')
+    const again = controller.getState().board!.projectId!
+    fake.projects.set(again, { ...fake.projects.get(again)!, revision: 9 })
+    await draw('e')
+    await controller.board.retrySave()
+    expect(controller.getState().board!.name).toBe('海报（刚才画的 3）')
+    expect(fake.projects.get(projectId)!.name).toBe('海报')
+  })
+
+  it('still receives the pictures that were being made before it got a file of its own', async () => {
+    const { fake, controller, nodes, projectId } = await openConflict()
+    const { document, revision } = fake.projects.get(projectId)!
+    // 先把硬盘上的换回能存的，登记好一轮，再换成旧的那一份。
+    fake.projects.set(projectId, { ...fake.projects.get(projectId)!, revision: 4 })
+    await controller.board.generate(draw)
+    await settleWork()
+    const [turn] = fake.turns
+    fake.projects.set(projectId, { ...fake.projects.get(projectId)!, revision, document })
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'later', { x: 0, y: 0 })], []) }))
+    await settleWork()
+    await controller.board.retrySave()
+    expect(controller.getState().board!.projectId).not.toBe(projectId)
+    fake.settle(turn.turnId, { status: 'unconfirmed' })
+    const waiting = nodes().find(({ state }) => state === 'unconfirmed')!
+    await controller.board.checkNode(waiting.id)
+    expect(fake.service.checkOutput).toHaveBeenCalledWith(expect.objectContaining({ turnId: turn.turnId, projectId }))
+    fake.settle(turn.turnId, { status: 'done', assetId: 'asset-late' })
+    expect(nodes().map(({ assetId }) => assetId)).toContain('asset-late')
+  })
+})
+
 describe('canvas controller, boards', () => {
   it('creates no file for a board nothing was put on, then saves the first change once', async () => {
     const { fake, controller, nodes } = await open()
@@ -315,7 +444,7 @@ describe('canvas controller, boards', () => {
     expect(fake.projects.get(projectId)!.document.nodes).toHaveLength(1)
   })
 
-  it('never writes over a newer copy; reopening shows that copy', async () => {
+  it('never writes over a newer copy, and never takes away what is at hand for it', async () => {
     const { fake, controller, nodes } = await open()
     const projectId = fake.addProject('海报')
     controller.board.open(projectId)
@@ -327,8 +456,12 @@ describe('canvas controller, boards', () => {
     expect(controller.getState().board!.saveProblem).toBe('changed-elsewhere')
     expect(fake.projects.get(projectId)!.document).toBe(newer)
     await controller.board.retrySave()
-    expect(nodes().map(({ id }) => id)).toEqual(['theirs'])
+    expect(nodes().map(({ id }) => id)).toEqual(['mine'])
     expect(controller.getState().board!.saveProblem).toBeUndefined()
+    expect(fake.projects.get(projectId)!.document).toBe(newer)
+    controller.board.open(projectId)
+    await settleWork()
+    expect(nodes().map(({ id }) => id)).toEqual(['theirs'])
   })
 
   it('stores everything before deleting, writes nothing after it, and offers to undo', async () => {

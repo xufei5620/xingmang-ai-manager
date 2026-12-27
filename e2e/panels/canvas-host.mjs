@@ -91,6 +91,7 @@ function installFakeBridge() {
           saveProject: writing(async ({ projectId, baseRevision, document }) => {
             const project = find(projectId)
             if (!project) return missing()
+            if (project.revision !== baseRevision) return fail('CHANGED_ELSEWHERE', '文件夹里已经有另一份，这次没有存。')
             const saved = { ...project, revision: baseRevision + 1, updatedAt: new Date().toISOString(), document }
             change({ projects: disk.projects.map((other) => other.projectId === projectId ? saved : other) })
             return ok({ projectId, revision: saved.revision, updatedAt: saved.updatedAt })
@@ -296,6 +297,45 @@ export default function register({ check, open }) {
     await words(page).getByText('还没存').waitFor()
     await saveFailed(page).waitFor({ state: 'detached' })
     assert.deepEqual(await savedWords(page), ['还没存'])
+  })
+
+  check('an older copy in the folder that was found again never takes away what is at hand', async (page) => {
+    for (const click of [
+      () => page.locator('.canvas-save-failed').click(),
+      () => page.locator('.xm-column').getByRole('button', { name: '画布 1' }).click(),
+    ]) {
+      await openHost(page)
+      await openCanvas(page)
+      await draw(page, '甲')
+      const diskHas = (count) => page.waitForFunction((wanted) => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes.length === wanted, count)
+      const readDisk = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects)
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '甲')
+      const backup = await readDisk()
+      await write(page, '乙')
+      await write(page, '丙')
+      await diskHas(3)
+      // 盘坏了接着画，再找回以前备份的那个文件夹。
+      await page.evaluate(() => window.fakeHost.setFolder({ folder: 'unavailable' }))
+      await write(page, '丁')
+      await saveFailed(page).waitFor()
+      await page.evaluate((projects) => window.fakeHost.setFolder({ folder: 'ready', projects }), backup)
+      await saveFailed(page).waitFor({ state: 'detached' })
+      await page.locator('.canvas-save-failed').waitFor()
+      await click()
+      await page.locator('.canvas-save-failed').waitFor({ state: 'detached' })
+      assert.deepEqual((await words(page).allTextContents()).sort(), ['丁', '丙', '乙', '甲'].sort())
+      await page.getByText('刚才画的已另存为「画布 1（刚才画的）」，原来的「画布 1」也还在。').waitFor()
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[1]?.document.nodes.length === 4)
+      const [kept, apart] = await readDisk()
+      assert.deepEqual(kept, backup[0])
+      assert.equal(apart.name, '画布 1（刚才画的）')
+
+      await allBoards(page).click()
+      await cards(page).nth(1).waitFor()
+      assert.deepEqual((await cards(page).locator('b').allTextContents()).sort(), ['画布 1', '画布 1（刚才画的）'])
+      await cards(page).filter({ hasNotText: '刚才画的' }).click()
+      await page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 1)
+    }
   })
 
   check('a computer that refuses every folder says why and does not keep asking', async (page) => {
