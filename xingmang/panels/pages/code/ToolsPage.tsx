@@ -89,12 +89,14 @@ export function ToolsPage(props: ToolsPageProps) {
           {capabilities.terminal && <ViewSwitch large value={remote ? 'terminal' : view} terminalOnly={remote} onChange={props.onViewChange} />}
         </div>
         <div className="code-tool-cards">
-          {tools.map(({ id, name, fullName, logo, installed, desktopAppName }) => (
+          {tools.map(({ id, name, fullName, logo, installed, unavailable, desktopAppName }) => (
             <article key={id} className={classNames('code-tool-card', id)}>
               <div className="logo"><ProviderLogo name={logo} size={54} /></div>
               <b>{fullName}</b>
               <div className="actions">
-                <Button aria-label={`${installed ? '打开' : '安装并打开'} ${name}`} onClick={() => props.onOpenTool(id)}>{installed ? '打开' : '安装并打开'}</Button>
+                {unavailable
+                  ? <Button disabled aria-label={`${name} 暂不可用`}>暂不可用</Button>
+                  : <Button aria-label={`${installed ? '打开' : '安装并打开'} ${name}`} onClick={() => props.onOpenTool(id)}>{installed ? '打开' : '安装并打开'}</Button>}
                 {installed && desktopAppName && capabilities.desktopApps && !remote && <Button title={desktopAppName} aria-label={`打开 ${desktopAppName}`} onClick={() => props.onOpenDesktopApp(id)}>桌面端</Button>}
               </div>
             </article>

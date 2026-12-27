@@ -159,6 +159,20 @@ export default function register({ check, open }) {
     assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
   })
 
+  check('coding: a tool that cannot be used right now says so everywhere and starts nothing', async (page) => {
+    await enter(page)
+    await enter(page, { fresh: false, query: '?claude-down' })
+    assert.equal(await page.getByRole('button', { name: 'Claude Code 暂不可用' }).isDisabled(), true)
+    assert.equal(await page.getByRole('button', { name: '打开 Claude Code' }).count(), 0)
+    await page.getByRole('button', { name: '安装并打开 DeepSeek' }).waitFor()
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await page.locator('.code-bar').getByRole('button', { name: '新建窗口' }).click()
+    assert.equal(await page.getByRole('menuitem', { name: /Claude Code.*暂不可用/ }).isDisabled(), true)
+    assert.equal(await page.getByRole('menuitem', { name: /DeepSeek.*未安装/ }).isDisabled(), false)
+    assert.deepEqual(await cells(page), ['chat-1'])
+  })
+
   check('coding: a new window is always on screen, however small the main window is', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await enter(page)
