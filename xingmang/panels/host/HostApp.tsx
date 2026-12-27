@@ -371,6 +371,7 @@ export function HostApp(props: HostAppProps) {
   const showingPending = place.trail.current === 'conversation' && place.conversationId === pendingMessageId
   const firstRun = useFirstRunHome({
     firstRun: hostState.phase === 'signed-in' && readyDomains.includes('firstRun') ? domains?.firstRun : undefined,
+    deviceNotices: readyDomains.includes('deviceNotices') ? domains?.deviceNotices : undefined,
     chat,
     chatState,
     balance: hostState.balance,

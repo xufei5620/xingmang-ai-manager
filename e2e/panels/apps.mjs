@@ -375,5 +375,12 @@ export default function register({ check, open }) {
       await page.getByRole('button', { name: '返回帮助与客服' }).click()
       await page.getByRole('heading', { name: '帮助与客服', level: 1 }).waitFor()
     }
+    // 到设置里要看的那一页；下次自己打开还是第一页。
+    await page.evaluate(() => window.appsHost.clickNotice({ kind: 'settings', section: 'network' }))
+    await settings.getByRole('heading', { name: '网络设置' }).waitFor()
+    await page.keyboard.press('Escape')
+    await settings.waitFor({ state: 'detached' })
+    await page.keyboard.press('Control+,')
+    await settings.getByRole('heading', { name: '网络设置' }).waitFor({ state: 'detached' })
   })
 }

@@ -76,7 +76,7 @@ describe('telling the customer to open tools again', () => {
 
   it('names what is open, and only interrupts the customer for that', () => {
     const { id } = restartHint
-    expect(describeRestart({ id, codex: { cli: true, desktop: 'darwin', canRestartDesktop: false }, grok: 'running' })).toMatchObject({ detail: '请退出 Codex 命令行、Codex 桌面端（按 ⌘Q）、Grok，重新打开后使用新线路' })
+    expect(describeRestart({ id, codex: { cli: true, desktop: 'darwin', canRestartDesktop: false }, grok: 'running' })).toMatchObject({ detail: '请退出并重新打开 Codex 命令行、Codex 桌面端（按 ⌘Q 退出）、Grok' })
     expect(describeRestart(restartHint)?.quiet).toBeUndefined()
     for (const hint of [
       { id, codex: { cli: false, desktop: null, canRestartDesktop: false } },

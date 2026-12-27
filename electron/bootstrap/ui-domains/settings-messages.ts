@@ -35,8 +35,9 @@ export function describeSending({ errors, usage }: UntoldSending): SourceMessage
   return {
     key: `sending:${errors && usage ? 'both' : errors ? 'errors' : 'usage'}`,
     category: 'announcement',
-    title: errors && usage ? '软件会自动发送错误报告和匿名使用统计' : errors ? '软件出错时会自动发送错误报告' : '软件会自动发送匿名使用统计',
-    detail: '不包含账号、密钥、文件和聊天内容，可以在“数据隐私”里关闭',
+    // 小面板里一行只放得下十几个字，要紧的写在前面。
+    title: errors && usage ? '会自动发送错误报告和使用统计' : errors ? '出错时会自动发送错误报告' : '会自动发送匿名使用统计',
+    detail: '不含文件、聊天内容和密钥，可以关闭',
     at: null,
     target: { kind: 'settings', section: 'privacy' },
   }
@@ -46,12 +47,12 @@ export function describeSending({ errors, usage }: UntoldSending): SourceMessage
 export function describeRestart(hint: ToolRouteRestartHint): SourceMessage | null {
   const running = [
     ...(hint.codex?.cli ? ['Codex 命令行'] : []),
-    ...(hint.codex?.desktop ? [hint.codex.desktop === 'darwin' ? 'Codex 桌面端（按 ⌘Q）' : 'Codex 桌面端'] : []),
+    ...(hint.codex?.desktop ? [hint.codex.desktop === 'darwin' ? 'Codex 桌面端（按 ⌘Q 退出）' : 'Codex 桌面端'] : []),
     ...(hint.grok === 'running' ? ['Grok'] : []),
   ]
   const payload = hint.cause === 'payload-too-large'
-  const detail = running.length > 0 ? `请退出 ${running.join('、')}，重新打开后使用新线路`
-    : hint.codex ? '如果在编辑器里使用 Codex，请重新加载窗口'
+  const detail = running.length > 0 ? `请退出并重新打开 ${running.join('、')}`
+    : hint.codex ? '编辑器里的 Codex 需要重新加载窗口'
       : hint.grok ? '如果 Grok 还开着，请退出后重新打开' : null
   if (!detail) return null
   return {
@@ -67,7 +68,7 @@ export function describeRestart(hint: ToolRouteRestartHint): SourceMessage | nul
 }
 
 const payloadTexts: Readonly<Record<CodexPayloadNoticeKind, Pick<SourceMessage, 'title' | 'detail'>>> = {
-  nearing: { title: 'Codex 有个对话快到线路 1 的上限了', detail: '超过 100 MB 就发不出去，建议做完当前任务后新建对话' },
+  nearing: { title: 'Codex 有个对话快到线路 1 的上限了', detail: '建议做完当前任务后新建对话，超过 100 MB 就发不出去' },
   locked: { title: 'Codex 有个对话太大，发不出去', detail: '请新建对话继续。设置里只用线路 1，所以没有自动切换' },
   unreachable: { title: 'Codex 有个对话太大，发不出去', detail: '请新建对话继续。线路 2 现在也连不上，没能自动切换' },
   unfollowed: { title: 'Codex 有个对话太大，发不出去', detail: '请新建对话继续，压缩对话没有用' },
