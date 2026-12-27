@@ -618,12 +618,135 @@ describe('canvas controller, stored boards when the folder changes', () => {
     // 只是改过名字、删了又拿回来，内容还是手上这一份。
     fake.projects.set(ids[0], { ...fake.projects.get(ids[0])!, revision: 9 })
     await controller.checkFolder()
-    fake.service.openProject.mockImplementation(async () => uiErr('DAMAGED', '读不出来'))
+    fake.service.openProject.mockImplementation(async () => uiErr('READ_FAILED', '没有读出来，请稍后再试。'))
     await controller.checkFolder()
     await settleWork()
     expect(fake.service.saveProject).not.toHaveBeenCalled()
     expect(fake.service.createProject).not.toHaveBeenCalled()
     expect(controller.countUnsaved()).toBe(0)
+  })
+})
+
+describe('canvas controller, another copy with exactly as many changes', () => {
+  const text = (id: string) => createNode('text', id, { x: 0, y: 0 }, { text: id })
+  const add = (controller: Awaited<ReturnType<typeof open>>['controller'], id: string) => controller.board.update((history) => ({ ...history, present: addNodes(history.present, [text(id)], []) }))
+
+  /** 画布存过一次；备份的文件夹里同一张也正好存过一次，画的是别的。`swap` 是换到备份的文件夹。 */
+  async function openWithBackup() {
+    const opened = await open()
+    const { fake, controller } = opened
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    add(controller, 'a')
+    await settleWork()
+    const backup = { ...fake.projects.get(projectId)!, document: addNodes({ nodes: [], edges: [] }, [text('备份里画的')], []) }
+    const { openProject, saveProject } = fake.service
+    const [read, save] = [openProject.getMockImplementation()!, saveProject.getMockImplementation()!]
+    const gone = async () => uiErr('FOLDER_NOT_READY', '素材文件夹还不能用')
+    function swap(): void {
+      fake.projects.set(projectId, backup)
+      openProject.mockImplementation(read)
+      saveProject.mockImplementation(save)
+    }
+    /** 盘拔了又画一笔：没存上，手上比盘上多一格。 */
+    async function drawWithoutDisk(): Promise<void> {
+      openProject.mockImplementation(gone)
+      saveProject.mockImplementation(gone)
+      add(controller, 'b')
+      await settleWork()
+      expect(controller.countUnsaved()).toBe(1)
+    }
+    async function expectBothKept(): Promise<void> {
+      expect(fake.projects.get(projectId)).toBe(backup)
+      expect(controller.getState().board).toMatchObject({ projectId, saveProblem: 'changed-elsewhere' })
+      expect(controller.countUnsaved()).toBe(1)
+      await controller.board.retrySave()
+      expect(fake.projects.get(projectId)).toBe(backup)
+      expect([...fake.projects.values()].map(({ name, document }) => [name, document.nodes.map(({ id }) => id)])).toEqual([['海报', ['备份里画的']], ['海报（刚才画的）', ['a', 'b']]])
+      expect(controller.countUnsaved()).toBe(0)
+    }
+    return { ...opened, projectId, backup, swap, drawWithoutDisk, expectBothKept }
+  }
+
+  it('is not written over when the customer comes back to the canvas', async () => {
+    const { fake, controller, disconnect, swap, drawWithoutDisk, expectBothKept } = await openWithBackup()
+    await drawWithoutDisk()
+    disconnect()
+    await settleWork()
+    swap()
+    controller.connect({ ...fake.service })
+    await settleWork()
+    await expectBothKept()
+  })
+
+  it('is not written over while the models are still being read', async () => {
+    const { fake, controller, swap, expectBothKept } = await openWithBackup()
+    swap()
+    fake.service.getGenerationOptions.mockImplementation(() => new Promise(() => undefined))
+    void controller.checkFolder()
+    await vi.advanceTimersByTimeAsync(0)
+    // 没再动笔也已经认出来了。
+    expect(controller.getState().unsaved.map(({ saveProblem }) => saveProblem)).toEqual(['changed-elsewhere'])
+    add(controller, 'b')
+    await settleWork()
+    await expectBothKept()
+  })
+
+  it('is not written over by a change that is stored before anyone said the folder is another one', async () => {
+    const { controller, swap, expectBothKept } = await openWithBackup()
+    swap()
+    add(controller, 'b')
+    await settleWork()
+    await expectBothKept()
+  })
+
+  it('is not written over when the app stores everything before it closes, away from the canvas', async () => {
+    const { controller, disconnect, swap, drawWithoutDisk, expectBothKept } = await openWithBackup()
+    await drawWithoutDisk()
+    disconnect()
+    await settleWork()
+    swap()
+    await controller.saveAll()
+    await expectBothKept()
+  })
+})
+
+describe('canvas controller, a file in the new folder that cannot be opened', () => {
+  it.each([
+    ['is damaged', 'DAMAGED', '这个画布的文件坏了，打不开。原文件还留着，可以联系客服帮忙看。'],
+    ['was stored by a newer version', 'NEWER_VERSION', '这个画布是用更新的版本存的，请先更新星芒再打开。'],
+  ] as const)('counts as another copy when it %s: what is at hand goes into a board of its own', async (_name, code, message) => {
+    const { fake, controller, texts } = await open()
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    const add = (id: string) => controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', id, { x: 0, y: 0 }, { text: id })], []) }))
+    add('a')
+    await settleWork()
+    expect(controller.countUnsaved()).toBe(0)
+
+    const { openProject, saveProject, createProject } = fake.service
+    const [read, save, create] = [openProject.getMockImplementation()!, saveProject.getMockImplementation()!, createProject.getMockImplementation()!]
+    const unreadable = structuredClone(fake.projects.get(projectId)!)
+    openProject.mockImplementation(async (input) => input.projectId === projectId ? uiErr(code, message) : read(input))
+    saveProject.mockImplementation(async (input) => input.projectId === projectId ? uiErr(code, message) : save(input))
+    // 生成记录也可能是更新的版本存的：抄不过来，画的照样要存下来。
+    createProject.mockImplementation(async (input) => input.turnsFrom ? uiErr('NEWER_VERSION', '生成记录是用更新的版本存的，请先更新星芒。') : create(input))
+    await controller.checkFolder()
+    // 刚换完、没再动笔就关软件，也要问。
+    expect(controller.countUnsaved()).toBe(1)
+    expect(controller.getState().board!.saveProblem).toBe('changed-elsewhere')
+    add('b')
+    await settleWork()
+    expect(controller.getState().board!.saveProblem).toBe('changed-elsewhere')
+
+    await controller.board.retrySave()
+    expect(controller.countUnsaved()).toBe(0)
+    expect(fake.projects.get(projectId)).toEqual(unreadable)
+    expect(controller.getState().board!.projectId).not.toBe(projectId)
+    expect(fake.projects.get(controller.getState().board!.projectId!)).toMatchObject({ name: '海报（刚才画的）', document: { nodes: [{ id: 'a' }, { id: 'b' }] } })
+    expect(texts()).toEqual(['刚才画的已另存为「海报（刚才画的）」，原来的「海报」也还在。'])
   })
 })
 

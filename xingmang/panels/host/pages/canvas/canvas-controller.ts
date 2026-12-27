@@ -241,7 +241,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     set({ overview: result.data, entered: state.entered || folderReady, choosingFolder: state.choosingFolder && !folderReady, problem: undefined })
     // 文件夹还用不了，列表、型号读了也是报错，请客户先选好。
     if (!folderReady) return
-    await Promise.all([loadProjects(), loadClassic(), result.data.features.image ? loadOptions() : undefined])
+    // 开着的这些不一定在现在这个文件夹里：不对一遍，画面还在、关掉就没了。型号要问服务器，不等它；
+    // 对的时候可能另存出一张，列表等对完再读。
+    const checked = Promise.all(fresh ? [...openBoards()].map((board) => board.recheck()) : [])
+    await Promise.all([checked.then(loadProjects), loadClassic(), result.data.features.image ? loadOptions() : undefined])
     if (fresh) await refreshTurns()
   }
 
@@ -249,12 +252,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   async function checkFolder(): Promise<void> {
     if (!state.overview) return
     pictures.retryMissing()
-    await start(false)
-    if (!state.overview.folderReady) return
-    // 换了文件夹以后，开着的这些不一定在里面：不对一遍，画面还在、关掉就没了。先对过再存，不盖掉里面别的一份。
-    await Promise.all([...openBoards()].map((board) => board.recheck()))
-    void loadProjects()
-    await refreshTurns()
+    await start(true)
   }
 
   /** 一次都没存成过的还不在 `sessions` 里，要存的时候不能漏了它们。 */
