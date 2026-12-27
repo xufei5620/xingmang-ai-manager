@@ -50,7 +50,7 @@ function describeFocus(page: UsageRecordsPage): string | null {
     return conversation ? describeUsageTitle(conversation).text : null
   }
   const [request] = page.requests
-  return request ? describeUsageTitle({ origin: request.origin, title: request.conversationTitle, keyName: request.keyName }).text : null
+  return request ? describeUsageTitle({ origin: request.origin, sourceId: request.sourceId, title: request.conversationTitle, keyName: request.keyName }).text : null
 }
 
 function DayDivider({ day, today, total }: { day: Day; today: Day; total: string }) {

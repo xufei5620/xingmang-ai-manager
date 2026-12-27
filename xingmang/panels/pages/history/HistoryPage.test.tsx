@@ -18,6 +18,16 @@ function render(entries: ReadonlyArray<HistoryEntry>): string {
   )
 }
 
+describe('empty history', () => {
+  it('says how to start and offers the button right there', () => {
+    const markup = render([])
+    expect(markup).toContain('暂无对话')
+    expect(markup).toContain('在首页写下想做的事，发送后会保存在这里')
+    expect(markup).toContain('开始对话')
+    expect(render([entry])).not.toContain('开始对话')
+  })
+})
+
 describe('history rows', () => {
   it('offers the row menu only for entries the conversation service owns', () => {
     expect(render([entry])).toContain('整理报价单，更多')

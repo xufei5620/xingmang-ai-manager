@@ -95,7 +95,7 @@ export default function register({ check, open }) {
     const list = page.getByRole('dialog', { name: '需要单独添加' })
     assert.deepEqual(await list.locator('.plugins-look b').allTextContents(), ['Shopify', 'WordPress'])
     await list.getByText('会在您的电脑上运行，并能读取您登录的店铺。').waitFor()
-    await list.getByText('请先在“AI 智能体”中安装能使用它的工具').waitFor()
+    await list.getByText('请先安装能使用它的工具').waitFor()
     await list.getByRole('button', { name: /Shopify/ }).click()
     const detail = page.getByRole('dialog', { name: 'Shopify', exact: true })
     await detail.getByText('添加前请留意').waitFor()
@@ -107,6 +107,16 @@ export default function register({ check, open }) {
     await button(list, '关闭').click()
     await list.waitFor({ state: 'detached' })
     assert.equal(await button(bundle, '全部添加').count(), 1)
+  })
+
+  check('a plugin no installed tool can use leads to where tools are installed', async (page) => {
+    await openPlugins()
+    await page.getByLabel('搜索插件和技能').fill('WordPress')
+    await page.locator('.plugins-card').getByRole('button', { name: 'WordPress', exact: true }).click()
+    const detail = page.getByRole('dialog', { name: 'WordPress', exact: true })
+    await detail.getByText('请先安装能使用它的工具').waitFor()
+    await button(detail, '去安装').click()
+    await page.locator('.xm-toast', { hasText: '打开 AI 智能体' }).waitFor()
   })
 
   check('a server request that gets no answer lets go of the dialog and keeps what was typed', async (page) => {

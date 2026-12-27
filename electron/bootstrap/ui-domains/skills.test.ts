@@ -91,6 +91,17 @@ function createFixture(overrides: {
 }
 
 describe('skills table', () => {
+  it('keeps the full description of a skill and marks one that is too long', () => {
+    const summaryOf = (description: string) => buildSkillsTable(
+      { claude: { snapshot: snapshot('claude', [extension('claude', 'skill', 'report', { description })]) } }, [], allTools,
+    ).items[0].summary
+    const full = '说明'.repeat(512)
+    expect(summaryOf(full)).toBe(full)
+    const cut = summaryOf('长'.repeat(5000))
+    expect(cut).toHaveLength(2000)
+    expect(cut.endsWith('…')).toBe(true)
+  })
+
   it('merges the same plugin across tools and says where each one can still be added', () => {
     const table = buildSkillsTable({
       claude: { snapshot: snapshot('claude', [extension('claude', 'mcp', 'github'), extension('claude', 'plugin', 'mine@market', { enabled: false })]) },

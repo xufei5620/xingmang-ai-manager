@@ -27,6 +27,7 @@
 .plan-preference > span:first-child { flex: 1; color: var(--ink-2); }
 .plan-none { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 430px; gap: 6px; }
 .plan-none b { font-size: 18px; margin-top: 10px; }
+.plan-none span { color: var(--ink-3); }
 .plan-none .xm-button { margin-top: 14px; }
 
 @container (max-width: 400px) {

@@ -1,4 +1,4 @@
-import type { UsageConversation, UsageOutcome, UsageRequest } from '../../../../core/usage-contract'
+import type { UsageBillingSource, UsageConversation, UsageOutcome, UsageRequest } from '../../../../core/usage-contract'
 import { classNames } from '../../../ui/class-names'
 import { Button } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
@@ -13,8 +13,7 @@ import {
   describeEffort,
   describeRequestVolume,
   describeSeconds,
-  describeUsageAmount,
-  describeUsageBilling,
+  describeUsageCharge,
   describeUsageTitle,
 } from './usage-view'
 
@@ -32,8 +31,8 @@ function tokens(count: number | null): string | null {
   return count === null ? null : `${formatCount(count)} tokens`
 }
 
-function AmountCell({ amount, currency, digits }: { amount: number; currency: Currency; digits?: number }) {
-  return <b className={classNames('amount', amount < 0 && 'back')}>{describeUsageAmount(amount, currency, digits)}</b>
+function AmountCell({ amount, billing, currency, digits }: { amount: number; billing: ReadonlyArray<UsageBillingSource>; currency: Currency; digits?: number }) {
+  return <b className={classNames('amount', amount < 0 && 'back')}>{describeUsageCharge(amount, billing, currency, digits)}</b>
 }
 
 interface ConversationRowProps {
@@ -59,11 +58,11 @@ export function UsageConversationRow({ conversation, currency, recentTo, expande
       summary={(
         <>
           <span className="faint">{recentTo !== undefined && day !== recentTo ? describeRecentDay(day, recentTo) : toLocalTime(lastUsedAt)}</span>
-          <UsageTitle {...describeUsageTitle({ origin, title, keyName })} outcome={outcome} />
+          <UsageTitle {...describeUsageTitle({ origin, sourceId, title, keyName })} outcome={outcome} />
           <span className="marked"><UsageMark sourceId={sourceId} /><span>{describeUsageSource(sourceId)}</span></span>
           <span className="faint">{describeConversationVolume(conversation)}</span>
-          <span>{describeBillingSources(billing)}</span>
-          <AmountCell amount={amount} currency={currency} />
+          <span>{describeBillingSources(billing, outcome)}</span>
+          <AmountCell amount={amount} billing={billing} currency={currency} />
         </>
       )}
       details={(
@@ -109,11 +108,11 @@ export function UsageRequestRow({ request, currency, recentTo, expanded, onToggl
       summary={(
         <>
           <span className="faint">{recentTo !== undefined && day !== recentTo ? describeRecentDay(day, recentTo) : toLocalTime(occurredAt, true)}</span>
-          <UsageTitle {...describeUsageTitle({ origin, title: conversationTitle, keyName })} outcome={outcome} />
+          <UsageTitle {...describeUsageTitle({ origin, sourceId, title: conversationTitle, keyName })} outcome={outcome} />
           <span className="marked"><UsageMark sourceId={sourceId} /><span>{model}</span></span>
           <span className="faint">{describeRequestVolume(request)}</span>
-          <span>{describeUsageBilling(billing)}</span>
-          <AmountCell amount={amount} currency={currency} digits={4} />
+          <span>{describeBillingSources([billing], outcome)}</span>
+          <AmountCell amount={amount} billing={[billing]} currency={currency} digits={4} />
         </>
       )}
       details={(

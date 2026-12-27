@@ -63,7 +63,7 @@ describe('plugins state', () => {
     expect(plan.ready).toEqual([plain.id])
     expect(plan.toLook.map(({ item, reason }) => [item.id, reason])).toEqual([
       [cautious.id, '会在您的电脑上运行'],
-      [unusable.id, '请先在“AI 智能体”中安装能使用它的工具'],
+      [unusable.id, '请先安装能使用它的工具'],
       [folder.id, '添加时需要选择文件夹'],
     ])
     expect(reasonToLook(plain)).toBeNull()
