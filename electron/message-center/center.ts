@@ -57,8 +57,10 @@ interface AccountState {
   readonly sources: Map<MessageSource, SourceState>
   readonly firstRead: Promise<void>
   readIds: readonly string[]
+  firstSeen: Readonly<Record<string, string>>
   /** 记录文件坏了：照样能看、能标已读，只记在内存里，不盖掉原文件。 */
   storeBroken: boolean
+  recordRead: boolean
   published: string
 }
 
@@ -76,7 +78,7 @@ export function selectMessages(items: readonly MessageCenterItem[]): readonly Me
 
 export function resolveCategories(sources: Iterable<MessageSource>): readonly MessageCenterCategory[] {
   const connected = new Set(sources)
-  const works = connected.has('automations') || connected.has('bots') || connected.has('teamwork') || connected.has('groupChat')
+  const works = connected.has('automations') || connected.has('bots') || connected.has('teamwork') || connected.has('groupChat') || connected.has('mail')
   return [
     ...(works || connected.has('chat') ? ['waiting' as const] : []),
     ...(works ? ['task' as const] : []),
@@ -109,10 +111,26 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
     const items = selectMessages([...state.sources].flatMap(([source, { messages }]) => (messages ?? []).flatMap((message): MessageCenterItem[] => {
       const { key, category, title, detail, at, target } = message
       const id = toMessageId(source, key)
-      if (!isMessageId(id) || Number.isNaN(Date.parse(at))) return []
-      return [{ id, source, category, title, detail, at, unread: !(message.read ?? read.has(id)), target }]
+      const shownAt = at ?? state.firstSeen[id]
+      if (!isMessageId(id) || !shownAt || Number.isNaN(Date.parse(shownAt))) return []
+      return [{ id, source, category, title, detail, at: shownAt, unread: !(message.read ?? read.has(id)), target }]
     })))
     return { categories: resolveCategories(state.sources.keys()), items, unreadCount: items.filter(({ unread }) => unread).length }
+  }
+
+  /** 来源没给时间的，记下第一次看见的时候；不在了的去掉，下次再来算新的。 */
+  function noteFirstSeen(state: AccountState, source: MessageSource, messages: readonly SourceMessage[]): void {
+    const prefix = toMessageId(source, '')
+    const seenAt = new Date().toISOString()
+    const undated = messages.filter(({ at }) => at === null).map(({ key }) => toMessageId(source, key)).filter(isMessageId)
+    const next = Object.fromEntries([
+      ...Object.entries(state.firstSeen).filter(([id]) => !id.startsWith(prefix)),
+      ...undated.map((id) => [id, state.firstSeen[id] ?? seenAt] as const),
+    ])
+    const before = Object.keys(state.firstSeen)
+    if (before.length === Object.keys(next).length && before.every((id) => id in next)) return
+    state.firstSeen = next
+    void saveRead(state, []).catch((error: unknown) => onError('record-write', error))
   }
 
   function publish(state: AccountState): void {
@@ -139,6 +157,12 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
     source.timer.unref?.()
   }
 
+  function accept(state: AccountState, id: MessageSource, messages: readonly SourceMessage[]): void {
+    Object.assign(state.sources.get(id)!, { messages, failed: false, attempts: 0 })
+    noteFirstSeen(state, id, messages)
+    publish(state)
+  }
+
   async function readSource(state: AccountState, id: MessageSource): Promise<void> {
     const source = state.sources.get(id)!
     if (!isLive(state)) return
@@ -147,8 +171,7 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
     try {
       const messages = await connected!.get(id)!.read()
       if (!isLive(state) || version !== source.version) return
-      Object.assign(source, { messages, failed: false, attempts: 0 })
-      publish(state)
+      accept(state, id, messages)
     } catch (error) {
       if (!isLive(state) || version !== source.version) return
       // 手上原来的留着，别让客户看着消息忽然没了。
@@ -164,11 +187,11 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
   function receive(id: MessageSource, messages: readonly SourceMessage[] | null): void {
     const state = active
     if (!state || !isLive(state)) return
+    // 记录还没读回来时先不收，不然不知道哪些读过、哪些早就看见了；读回来以后每一块都会读一遍。
+    if (!state.recordRead) return undefined
     if (messages === null) return schedule(state, id, coalesceMs)
-    const source = state.sources.get(id)!
-    source.version += 1
-    Object.assign(source, { messages, failed: false, attempts: 0 })
-    publish(state)
+    state.sources.get(id)!.version += 1
+    accept(state, id, messages)
   }
 
   function connect(): ReadonlyMap<MessageSource, SourceMessages> {
@@ -181,12 +204,14 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
 
   async function readFirst(state: AccountState): Promise<void> {
     try {
-      const readIds = await store.read(ownerOf(state.account))
-      state.readIds = mergeReadIds(readIds, state.readIds)
+      const { read, firstSeen } = await store.read(ownerOf(state.account))
+      state.readIds = mergeReadIds(read, state.readIds)
+      state.firstSeen = firstSeen
     } catch (error) {
       state.storeBroken = true
       onError('record-read', error)
     }
+    state.recordRead = true
     let timer: NodeJS.Timeout | undefined
     await Promise.race([
       Promise.all([...state.sources.keys()].map((id) => readSource(state, id))),
@@ -210,7 +235,7 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
     const known = new Map([...connect().keys()].map((id): [MessageSource, SourceState] => [id, { messages: null, failed: false, attempts: 0, version: 0, timer: null, dueAt: 0 }]))
     let begin: () => void = () => undefined
     const state: AccountState = {
-      account, sources: known, readIds: [], storeBroken: false, published: '',
+      account, sources: known, readIds: [], firstSeen: {}, storeBroken: false, recordRead: false, published: '',
       firstRead: new Promise<void>((resolve) => { begin = resolve }).then(() => readFirst(state)),
     }
     active = state
@@ -230,7 +255,7 @@ export function createMessageCenter({ store, captureAccount, sources, onError }:
     const saving = writes.then(async () => {
       const next = mergeReadIds(state.readIds, ids)
       if (!isLive(state)) return
-      if (!state.storeBroken) await store.write(ownerOf(state.account), next)
+      if (!state.storeBroken) await store.write(ownerOf(state.account), { read: next, firstSeen: state.firstSeen })
       state.readIds = next
     })
     writes = saving.catch(() => undefined)

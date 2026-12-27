@@ -55,7 +55,7 @@ describe('bot messages', () => {
   it('says a run that waits for the customer once, not also as a result', () => {
     const lastRun = record({ outcome: 'awaiting-confirmation' })
     const waiting = bot({ state: 'awaiting-confirmation', needsCustomer: true, waiting: { id: 'p1', since: at }, attentionText: '将 3 个文件整理到 2 个文件夹', lastRun })
-    expect(buildBotMessages({ companions: [waiting], recentRuns: [lastRun, record({ runId: 'r0' })] }, () => 'unused')).toMatchObject([
+    expect(buildBotMessages({ companions: [waiting], recentRuns: [lastRun, record({ runId: 'r0' })] })).toMatchObject([
       { category: 'waiting', title: '文件整理', detail: '将 3 个文件整理到 2 个文件夹', at },
       { category: 'task', key: `b1:r0:completed:${at}`, detail: '已整理 3 个文件' },
     ])
@@ -63,12 +63,12 @@ describe('bot messages', () => {
 
   it('still reports a bot that needs the customer before its first run', () => {
     const waiting = bot({ needsCustomer: true, attentionText: '发现 2 个新文件，是否允许读取？', waiting: { id: 'b1:files:x', since: null } })
-    expect(buildBotMessages({ companions: [waiting], recentRuns: [] }, () => at)).toMatchObject([{ category: 'waiting', at }])
+    expect(buildBotMessages({ companions: [waiting], recentRuns: [] })).toMatchObject([{ category: 'waiting', at: null }])
   })
 
   it('leaves out runs of a removed bot, skipped runs and runs stopped by hand', () => {
     const recentRuns = [record({ companionId: 'gone' }), record({ outcome: 'stopped' }), record({ outcome: 'skipped-still-running' })]
-    expect(buildBotMessages({ companions: [bot({})], recentRuns }, () => at)).toEqual([])
+    expect(buildBotMessages({ companions: [bot({})], recentRuns })).toEqual([])
   })
 })
 
@@ -105,11 +105,10 @@ describe('group chat messages', () => {
     expect(build({ finishedAt: '2026-12-27T02:00:00.000Z' })[0]!.key).not.toBe(build({})[0]!.key)
   })
 
-  it('leaves out what is still going on, was stopped, or was cut off by closing the app', () => {
-    for (const state of ['preparing', 'running', 'stopping', 'stopped', 'interrupted'] as const) expect(build({ state })).toEqual([])
+  it('leaves out what is still going on or was stopped, but tells when closing the app cut it off', () => {
+    for (const state of ['preparing', 'running', 'stopping', 'stopped'] as const) expect(build({ state })).toEqual([])
     expect(build({ finishedAt: undefined })).toEqual([])
-    const failure = { code: 'SEND_UNCONFIRMED', customerMessage: '没有确认送到', retryable: true }
-    expect(build({ state: 'interrupted', failure })).toMatchObject([{ category: 'task', detail: 'Codex 未完成' }])
+    expect(build({ state: 'interrupted' })).toMatchObject([{ category: 'task', detail: 'Codex 未完成' }])
   })
 })
 

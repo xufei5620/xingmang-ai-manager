@@ -867,6 +867,8 @@ describe('after a restart', () => {
     await untilStates(groupId, { dsh: 'ready' })
     await reopen(groupId)
     const group = await untilStates(groupId, { dsh: 'ready', codex: 'interrupted', claude: 'interrupted' })
+    // 消息中心靠它报「未完成」。
+    expect(group.members.every(({ finishedAt }) => finishedAt !== undefined)).toBe(true)
     expect(port.sends).toHaveLength(3)
     expect(group.members[0].answer).toBeNull()
     port.storedAnswers.set(port.last('dsh').conversationId, '做好了')

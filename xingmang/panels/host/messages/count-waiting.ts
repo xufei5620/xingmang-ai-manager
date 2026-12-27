@@ -5,6 +5,7 @@ import type { FeatureId } from '../../app/features'
 const entries: Readonly<Partial<Record<MessageSource, FeatureId>>> = {
   bots: 'bots',
   groupChat: 'group-chat',
+  mail: 'mail',
   chat: 'history',
   teamwork: 'history',
 }

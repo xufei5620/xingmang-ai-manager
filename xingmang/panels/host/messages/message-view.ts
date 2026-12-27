@@ -10,6 +10,7 @@ const looks: Readonly<Record<MessageSource, Pick<MessageEntry, 'icon' | 'tone' |
   teamwork: { ...taskLook, icon: 'workflow' },
   groupChat: { icon: 'messages-square', tone: 'app', background: sidebarApps.find(({ id }) => id === 'group-chat')?.background },
   chat: { ...taskLook, icon: 'message-circle' },
+  mail: { icon: 'mail-open', tone: 'app', background: sidebarApps.find(({ id }) => id === 'mail')?.background },
   announcements: { icon: 'megaphone', tone: 'system' },
 }
 

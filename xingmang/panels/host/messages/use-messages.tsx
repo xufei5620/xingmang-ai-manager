@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactElement } from 'react'
+import type { AnnouncementDetail } from '../../../core/announcements-contract'
 import type { MessageCenterSnapshot, MessagesDomainService } from '../../../core/messages-contract'
 import { AnnouncementDialog } from '../../app/AnnouncementDialog'
 import type { SidebarPageId } from '../../app/features'
@@ -6,7 +7,7 @@ import defaultPicture from '../../assets/announcements/release-1.0.webp'
 import type { ToastMessage } from '../../ui/Toast'
 import { buildAnnouncementView, type AnnouncementView } from '../announcements/announcement-view'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
-import { useLatestRequest } from '../latest-request'
+import { useLatestRequest, type LatestRequest } from '../latest-request'
 import { requestGroup } from '../group-chat/requested-group'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 
@@ -67,6 +68,24 @@ export function useMessages(api: MessagesApi | null, owner: string | null): Mess
   }
 }
 
+/** 带图的公告读得慢，后点的先到时不能再被它盖掉。 */
+export function readAnnouncement(
+  api: Pick<UiDomainApis['announcements'], 'open'>,
+  latest: LatestRequest,
+  id: string,
+  onContent: (content: AnnouncementDetail) => void,
+  onError: (customerMessage: string) => void,
+): void {
+  const current = latest.begin()
+  void api.open({ id })
+    .then((result) => {
+      if (!current()) return
+      if (result.ok) onContent(result.data)
+      else onError(result.error.customerMessage)
+    })
+    .catch(() => { if (current()) onError('公告未能打开，请重试') })
+}
+
 export interface MessageActionsOptions {
   readonly domains: Pick<UiDomainApis, 'messages' | 'announcements'>
   readonly snapshot: MessageCenterSnapshot | null
@@ -92,18 +111,6 @@ export function useMessageActions({ domains, snapshot, canRecharge, showToast, n
     setView(null)
   }
 
-  function openAnnouncement(id: string): void {
-    // 带图的公告读得慢，后点的先到时不能再被它盖掉。
-    const current = latest.begin()
-    void domains.announcements.open({ id })
-      .then((result) => {
-        if (!current()) return
-        if (result.ok) setView(buildAnnouncementView(result.data, defaultPicture, canRecharge))
-        else showToast({ text: result.error.customerMessage })
-      })
-      .catch(() => { if (current()) showToast({ text: '公告未能打开，请重试' }) })
-  }
-
   return {
     reading: view && (
       <AnnouncementDialog
@@ -121,7 +128,9 @@ export function useMessageActions({ domains, snapshot, canRecharge, showToast, n
       // 点了别的，还在读的公告就不用再弹出来。
       latest.invalidate()
       // 打开公告时主进程就记成读过了。
-      if (target.kind === 'announcement') return openAnnouncement(target.announcementId)
+      if (target.kind === 'announcement') {
+        return readAnnouncement(domains.announcements, latest, target.announcementId, (content) => setView(buildAnnouncementView(content, defaultPicture, canRecharge)), (text) => showToast({ text }))
+      }
       // 没记上不挡客户去看，下次还显示未读而已。
       void domains.messages.markRead({ id }).catch(() => undefined)
       if (target.kind === 'page') return navigate(target.page)
