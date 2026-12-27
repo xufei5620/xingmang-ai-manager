@@ -4,7 +4,7 @@ export default function register({ check, open }) {
   const openAgents = (scenario) => open(scenario, '.agents-page')
 
   check('agents page fits every window size without sideways scrolling or squeezed cards', async (page) => {
-    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1210, height: 760 }, { width: 1920, height: 1080 }]) {
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1210, height: 760 }, { width: 1440, height: 900 }, { width: 1920, height: 1080 }]) {
       await page.setViewportSize(viewport)
       await openAgents('AI智能体_安装中')
       // 字体没加载完时先用系统的字，宽窄不一样，量出来不算数。
