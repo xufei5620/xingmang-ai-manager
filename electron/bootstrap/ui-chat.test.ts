@@ -8,7 +8,7 @@ function createHarness() {
   let queue: ((snapshot: InstallationQueueSnapshot) => void) | undefined
   let route: (() => void) | undefined
   const service = {
-    toolsChanged: vi.fn(async () => undefined), getActiveTurns: () => ['home', 'automation', 'home', 'remote'].map((origin) => ({ conversationId: 'c', origin })),
+    toolsChanged: vi.fn(async () => undefined), refreshProviders: vi.fn(async () => undefined), getActiveTurns: () => ['home', 'automation', 'home', 'remote'].map((origin) => ({ conversationId: 'c', origin })),
     quiesce: vi.fn(async () => undefined), accountSwitched: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined),
   }
   const hosted = {
@@ -70,6 +70,21 @@ describe('ui chat host', () => {
     answers[1]()
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(service.toolsChanged).toHaveBeenCalledTimes(2)
+  })
+
+  it('only reads the list again when the site can be reached again', async () => {
+    const { host, hosted, onError, service } = createHarness()
+    host.onOnline()
+    expect(service.refreshProviders).toHaveBeenCalledTimes(1)
+    // 工具没变，不用把它们各启动一遍。
+    expect(service.toolsChanged).not.toHaveBeenCalled()
+    expect(hosted.toolsChanged).not.toHaveBeenCalled()
+    service.refreshProviders.mockRejectedValueOnce(new Error('gone'))
+    host.onOnline()
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce())
+    await host.dispose()
+    host.onOnline()
+    expect(service.refreshProviders).toHaveBeenCalledTimes(2)
   })
 
   it('reads the tools again after the line changes and reports a failure', async () => {

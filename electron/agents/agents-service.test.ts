@@ -402,6 +402,13 @@ describe('agents service', () => {
     expect(fixture.run.mock.calls.some(([channel]) => channel === 'config:save')).toBe(false)
   })
 
+  it('names the button that sets the account up again when Antigravity was installed without it', async () => {
+    const fixture = createFixture({ 'antigravity:install': () => ({ configureError: '写入失败' }) })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['antigravity'] })
+    await vi.waitFor(() => expect(JSON.stringify(fixture.events)).toContain('Antigravity 已安装，开始使用时会再次配置账号。'))
+  })
+
   it('takes a customer key only for tools whose config it writes', async () => {
     const fixture = createFixture()
     await fixture.ready()

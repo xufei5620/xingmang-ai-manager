@@ -70,6 +70,8 @@ export interface NativeChatService extends ChatDomainService {
   getProviderHistory(): Promise<ChatResult<{ chosen: ServiceProviderId | null; newest: ServiceProviderId | null }>>
   /** Call after installing, updating or removing a tool, changing its settings, or changing the line. */
   toolsChanged(): Promise<void>
+  /** Call when the site can be reached again. Reads the list once more; tools that did answer are not started again. */
+  refreshProviders(): Promise<void>
   /**
    * Take no new message while something else is still being stopped, or it would
    * be stopped, and paid for, right after. Running answers go on. Call the result
@@ -265,6 +267,17 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     return draining
   }
 
+  let listings = 0
+  /** Only the newest read speaks: an older one may have set out before the site could be reached. */
+  async function announceProviders(): Promise<void> {
+    const own = ++listings
+    const lease = scope.getLease()
+    const result = await catalog.listProviders()
+    if (own === listings && lease && result.ok && scope.isCurrent(lease)) {
+      scope.emit({ type: 'providers-changed', sessionRevision: lease.sessionRevision, snapshot: result.data })
+    }
+  }
+
   return {
     listProviders: catalog.listProviders, getDefaultProvider: catalog.getDefaultProvider,
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
@@ -300,11 +313,11 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     }),
     async toolsChanged() {
       catalog.forget()
-      const lease = scope.getLease()
-      const result = await catalog.listProviders()
-      if (lease && result.ok && scope.isCurrent(lease)) {
-        scope.emit({ type: 'providers-changed', sessionRevision: lease.sessionRevision, snapshot: result.data })
-      }
+      await announceProviders()
+    },
+    async refreshProviders() {
+      catalog.forgetUnanswered()
+      await announceProviders()
     },
     holdNewTurns: turns.hold,
     quiesce,

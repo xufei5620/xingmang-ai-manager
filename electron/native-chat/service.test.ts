@@ -438,6 +438,52 @@ describe('M1-27 native chat service', () => {
     expect(f.readOptions).toHaveBeenCalledTimes(1)
   })
 
+  it('reads the list again once the site can be reached, starting only the tools it knows nothing about', async () => {
+    const f = fixture()
+    await f.chat.listProviders()
+    f.readOptions.mockClear()
+    await f.chat.refreshProviders()
+    expect(f.readOptions).not.toHaveBeenCalled()
+    expect(f.events.at(-1)).toMatchObject({ type: 'providers-changed' })
+    const offered = f.listAccountModels.getMockImplementation()!
+    f.listAccountModels.mockRejectedValue(new Error('offline'))
+    await f.chat.toolsChanged()
+    expect(f.events.at(-1)).toMatchObject({ snapshot: { providers: [{ availability: 'unavailable' }, { availability: 'unavailable' }, { availability: 'unavailable' }] } })
+    f.listAccountModels.mockImplementation(offered)
+    f.readOptions.mockClear()
+    await f.chat.refreshProviders()
+    expect(f.readOptions).toHaveBeenCalledTimes(3)
+    expect(f.events.at(-1)).toMatchObject({ type: 'providers-changed', snapshot: { providers: [{ availability: 'ready' }, { availability: 'ready' }, { availability: 'ready' }] } })
+  })
+
+  it('does not take the answer of a read that set out before the site could be reached', async () => {
+    const f = fixture()
+    const offered = f.listAccountModels.getMockImplementation()!
+    const lost: Array<() => void> = []
+    f.listAccountModels.mockImplementation(() => new Promise((_resolve, reject) => { lost.push(() => reject(new Error('timeout'))) }))
+    const early = f.chat.toolsChanged()
+    await vi.waitFor(() => expect(lost).toHaveLength(3))
+    f.listAccountModels.mockImplementation(offered)
+    await f.chat.refreshProviders()
+    for (const lose of lost) lose()
+    await early
+    const told = f.events.filter(({ type }) => type === 'providers-changed')
+    expect(told).toHaveLength(1)
+    expect(told[0]).toMatchObject({ snapshot: { providers: [{ availability: 'ready' }, { availability: 'ready' }, { availability: 'ready' }] } })
+  })
+
+  it('tells nobody about a list that arrives after somebody else signed in', async () => {
+    const f = fixture()
+    const answers: Array<() => void> = []
+    f.listAccountModels.mockImplementation(() => new Promise((resolve) => { answers.push(() => resolve(['fake-model-standard'])) }))
+    const late = f.chat.refreshProviders()
+    await vi.waitFor(() => expect(answers).toHaveLength(3))
+    await f.switchTo({ ...account, userId: 315, sessionRevision: 7 })
+    for (const answer of answers) answer()
+    await late
+    expect(f.events.filter(({ type }) => type === 'providers-changed')).toEqual([])
+  })
+
   it('asks the tool again after it turned a message down', async () => {
     const f = fixture({ openPermissionModeOverride: 'full-access' })
     const id = await f.create()

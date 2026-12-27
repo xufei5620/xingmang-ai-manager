@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import { uiErr, uiOk, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
+import { findSendBlock } from '../../pages/home/composer-state'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { createChatSession, deriveTitle } from './chat-session'
+import { emptyChoice, toSelection } from './provider-options'
 
 type SendResult = UiResult<ChatSendMessageResult, ChatErrorCode>
 
@@ -166,6 +168,24 @@ describe('chat session on the home page', () => {
     listProviders.mockResolvedValue(uiOk(createFakeCatalog([createFakeProvider('codex')])) as never)
     await session.reloadCatalog()
     expect(session.getState()).toMatchObject({ catalog: 'ready', providerId: 'codex' })
+  })
+
+  it('can send again, with the choices made before, once the list lost in an outage has been read again', async () => {
+    const { session, emit } = await open()
+    const list = (change: object) => emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog(['codex', 'claude'].map((id) => createFakeProvider(id, change))) })
+    const blockedBy = () => {
+      const { providers, providerId, choices } = session.getState()
+      const provider = providers.find(({ id }) => id === providerId)!
+      return findSendBlock(provider, toSelection(provider, choices[providerId] ?? emptyChoice, null), [])
+    }
+    session.changeHomeSelection({ modelId: 'codex-small', permissionId: 'auto' })
+    expect(blockedBy()).toBeUndefined()
+    list({ availability: 'unavailable', models: [], permissionSupport: { supported: false } })
+    expect(blockedBy()).toBe('Codex 暂无可用模型')
+    list({})
+    await settle()
+    expect(blockedBy()).toBeUndefined()
+    expect(session.getState().choices.codex).toMatchObject({ modelId: 'codex-small', permissionMode: 'auto' })
   })
 
   it('never lets a slow AI list replace a newer one', async () => {

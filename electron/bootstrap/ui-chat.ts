@@ -93,6 +93,10 @@ export function createUiChatHost({
       markPaused()
       await Promise.all([service.quiesce(), hostedChats.quiesce()])
     },
+    // 断的时候没读到的名单重读一遍。工具没变，不用照装、卸那样把它们各启动一遍；放在各领域前面叫，首次引导跟着用同一份。
+    onOnline() {
+      if (!disposed) void service.refreshProviders().catch(onError)
+    },
     async accountSwitched() {
       markPaused()
       const own = change

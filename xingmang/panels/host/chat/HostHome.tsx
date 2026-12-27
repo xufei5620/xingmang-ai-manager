@@ -80,6 +80,8 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
 
+  const blockedBy = blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined)
+
   async function send() {
     if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
     if (queues && firstRun) {
@@ -116,7 +118,8 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId] ?? defaultNotice),
         folders,
         folderId,
-        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined),
+        sendBlockedBy: blockedBy,
+        installShownBelow: blockedBy === undefined && install !== undefined && provider.installable === true,
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
