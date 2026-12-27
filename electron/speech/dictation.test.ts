@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDictation, SpeechStalledError, type Dictation } from './dictation'
 import { createEnergyDetector } from './energy-detector'
-import { speechSampleRate, type SpeechDetector } from './engine'
-import { createFakeEngine, silence, tone, type FakeEngineOptions } from './fake-engine.test-support'
+import { joinAudio, speechSampleRate, type SpeechDetector } from './engine'
+import { createFakeEngine, silence, tone, toneText, type FakeEngineOptions } from './fake-engine.test-support'
 import { maximumTranscriptLength } from './spoken-text'
 
 function setup(engineOptions: FakeEngineOptions = {}, stallMs?: number) {
@@ -30,6 +30,30 @@ async function speak(dictation: Dictation, ...parts: Float32Array[]): Promise<vo
     }
   }
 }
+
+/** 有声音就当有人说话，杂音也算：检测模型认错的时候就是这样。 */
+function hearsEverything(): SpeechDetector {
+  const frameSamples = 512
+  let held: Float32Array = new Float32Array(0)
+  return {
+    frameSamples,
+    async feed(samples) {
+      const audio = joinAudio([held, samples])
+      const judged: number[] = []
+      let offset = 0
+      for (; offset + frameSamples <= audio.length; offset += frameSamples) {
+        judged.push(audio.subarray(offset, offset + frameSamples).some((sample) => Math.abs(sample) > 0.01) ? 1 : 0)
+      }
+      held = audio.slice(offset)
+      return judged
+    },
+    flush: async () => [],
+    close: () => undefined,
+  }
+}
+
+/** 假识别器听不出是什么的声音。 */
+const din = 1000
 
 afterEach(() => vi.useRealTimers())
 
@@ -94,6 +118,49 @@ describe('dictation', () => {
     const f = setup({ transcribe: () => answers.shift() ?? '你好' })
     await speak(f.dictation, silence(0.5), tone(200, 1.2), silence(1))
     expect(f.texts).toEqual(['你号', '你好'])
+    await expect(f.dictation.finish()).resolves.toBe('你好')
+  })
+
+  it('writes words once when a long stretch of noise before them is cut off', async () => {
+    const f = setup({ openDetector: hearsEverything })
+    await speak(f.dictation, silence(0.5), tone(din, 16.5, 0.2), tone(200, 5), tone(400, 5))
+    // 满 20 秒断开过一次，前半截只有杂音，识别出来是空的。
+    expect(f.engine.decodedSeconds.some((length) => length > 16 && length < 17.5)).toBe(true)
+    expect(f.texts).toEqual(['你好', '你好星芒'])
+    await expect(f.dictation.finish()).resolves.toBe('你好星芒')
+  })
+
+  it('keeps the words before a cut and does not repeat the ones after it when the first half comes back empty', async () => {
+    // 只有前半句时，一长就识别不出来。
+    const f = setup({ openDetector: hearsEverything, transcribe: (audio) => {
+      const text = toneText(audio)
+      return text === '你好' && audio.length > 15 * speechSampleRate ? '' : text
+    } })
+    await speak(f.dictation, silence(0.5), tone(200, 17), silence(0.3), tone(400, 8))
+    expect(f.texts).toEqual(['你好', '你好星芒'])
+    await expect(f.dictation.finish()).resolves.toBe('你好星芒')
+  })
+
+  it('keeps the words of a long phrase that ended right where it was cut', async () => {
+    let quiet = false
+    const f = setup({ openDetector: hearsEverything, transcribe: (audio) => quiet ? '' : toneText(audio) })
+    await speak(f.dictation, silence(0.5), tone(200, 19.2), silence(0.4))
+    quiet = true
+    await speak(f.dictation, silence(2))
+    expect(f.engine.decodedSeconds.at(-1)).toBeLessThan(20)
+    expect(f.texts).toEqual(['你好'])
+    await expect(f.dictation.finish()).resolves.toBe('你好')
+  })
+
+  it('goes on showing words after the silence in front of them was thrown away', async () => {
+    const f = setup({ openDetector: hearsEverything })
+    await speak(f.dictation, tone(din, 0.1), silence(18.5), tone(200, 2), tone(400, 3))
+    expect(f.texts).toEqual(['你好', '你好星芒'])
+  })
+
+  it('keeps a single short word through a long silence', async () => {
+    const f = setup()
+    await speak(f.dictation, silence(0.5), tone(200, 0.2), silence(25))
     await expect(f.dictation.finish()).resolves.toBe('你好')
   })
 
