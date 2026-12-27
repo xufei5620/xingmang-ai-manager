@@ -18,6 +18,7 @@ declare global {
       setWaiting(bots: number): void
       failView(message: string): void
       switchAccount(): void
+      signOut(): void
       /** 在账号菜单里点另一个账号，断网没切成：主程序那边图片已经收掉了，还是同一个人，登录代次变了。 */
       switchFails: boolean
       /** 打开的网页里引用了网上的东西。 */
@@ -124,6 +125,9 @@ const messages = {
 
 const companion = { getOverview: () => new Promise(() => undefined), subscribe: () => () => undefined }
 
+/** 只为让设置、帮助这两处能打开，里面的内容一直在读。 */
+const alwaysReading = new Proxy({}, { get: (_target, name) => name === 'subscribe' ? () => () => undefined : () => new Promise(() => undefined) })
+
 function sessionOf(userId: number) {
   const session = createFakeSession({ userId, revision })
   return { ...session, capabilities: { ...session.capabilities, supportsSavedAccountSwitch: true } }
@@ -169,11 +173,15 @@ window.appsHost = {
     revision += 1
     fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: sessionOf(8) })
   },
+  signOut() {
+    revision += 1
+    fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: null, revision }) })
+  },
 }
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok(['appCenter', 'works', 'messages', 'announcements', 'bots']), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
+  domains: { list: async () => ok(['appCenter', 'works', 'messages', 'announcements', 'bots', 'settings', 'diagnostics']), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, settings: alwaysReading, diagnostics: alwaysReading, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)
