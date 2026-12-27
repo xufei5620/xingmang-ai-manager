@@ -763,17 +763,61 @@ test('a single-platform publish does not silently skip the publish job', () => {
 // 表达式改了而这里悄悄算错。
 function evaluateCondition(expression, { inputs = {}, needs = {}, vars = {} }) {
   const body = String(expression).trim().replace(/^\$\{\{/, '').replace(/\}\}$/, '')
-  const literal = (value) => JSON.stringify(String(value ?? '').toLowerCase())
+  const literal = (value) => typeof value === 'boolean' ? String(value) : JSON.stringify(String(value ?? '').toLowerCase())
   const javascript = body
     .replace(/!cancelled\(\)/g, 'true')
     .replace(/needs\.([a-z-]+)\.result/g, (_, id) => literal(needs[id] ?? 'skipped'))
     .replace(/vars\.([A-Za-z0-9_]+)/g, (_, name) => literal(vars[name]))
     .replace(/inputs\.([a-z_]+)/g, (_, name) => literal(inputs[name]))
     .replace(/'([^']*)'/g, (_, text) => JSON.stringify(text.toLowerCase()))
-  const leftover = javascript.replace(/"[^"]*"/g, '').replace(/\btrue\b/g, '')
+  const leftover = javascript.replace(/"[^"]*"/g, '').replace(/\b(?:true|false)\b/g, '')
   assert.match(leftover, /^[\s()&|!=]*$/, `认不出的表达式：${body}`)
   return Function(`return (${javascript})`)()
 }
+
+test('archive-only dispatch skips every publication step and every public follow-up job', () => {
+  const needs = { 'release-tag': 'success', 'windows-build': 'success', 'macos-build': 'success' }
+  const vars = { XINGMANG_COS_SYNC_ENABLED: 'true', XINGMANG_PUBLISH_LINUX: 'true' }
+  const inputs = { platforms: 'both', archive_only: true }
+  const publishing = evaluateCondition(publishJob.if, { inputs, needs, vars })
+  assert.equal(publishing, false, '存档时不能进入正式发布作业')
+  const option = workflow.on.workflow_dispatch.inputs.archive_only
+  assert.equal(option.type, 'boolean')
+  assert.equal(option.default, false)
+  const archive = workflow.jobs.archive
+  assert.deepEqual(archive.needs, ['release-tag', 'windows-build', 'macos-build'])
+  assert.equal(archive.environment, 'release')
+  assert.deepEqual(archive.permissions, { contents: 'read' })
+  assert.deepEqual(archive.concurrency, publishJob.concurrency)
+  const guardIndex = stepIndex(publishJob, /Refuse to overwrite a version/)
+  const preparation = publishJob.steps.slice(0, guardIndex + 1).filter(step =>
+    step.id !== 'linux-artifacts' && !step.name?.startsWith('Sign the Linux') && !step.name?.startsWith('List what'))
+  assert.deepEqual(archive.steps.slice(0, -1), preparation)
+  const save = archive.steps.at(-1)
+  assert.equal(save.run, 'node scripts/release-archive.cjs')
+  assert.equal(save.env.XM_MAC_SHA256, '${{ steps.mac-verified.outputs.xm_mac_sha256 }}')
+  assert.equal(save.env.API_MAC_SHA256, '${{ steps.mac-verified.outputs.api_mac_sha256 }}')
+  assert.ok(!Object.hasOwn(save.env, 'XINGMANG_UPDATE_SIGNING_KEY'))
+  assert.equal(evaluateCondition(archive.if, { inputs, needs }), true)
+  const normal = { ...inputs, archive_only: option.default }
+  assert.equal(evaluateCondition(archive.if, { inputs: normal, needs }), false)
+  assert.equal(evaluateCondition(publishJob.if, { inputs: normal, needs, vars }), true)
+  for (const platforms of ['windows', 'macos', 'all', 'linux']) {
+    assert.equal(evaluateCondition(archive.if, { inputs: { ...inputs, platforms }, needs }), false)
+  }
+  for (const label of [
+    'Decide how far', 'Sign the release guard', 'Upload the rollout', 'Publish the update manifests',
+    'Re-verify the published', 'Re-verify the publisher', 'Tag the commit that shipped',
+  ]) {
+    assert.ok(publishJob.steps.some(step => step.name?.startsWith(label)), label)
+    assert.ok(!archive.steps.some(step => step.name?.startsWith(label)), label)
+  }
+  for (const id of ['cos-sync', 'cos-sync-api', 'attest', 'sentry-sourcemaps']) {
+    assert.equal(evaluateCondition(workflow.jobs[id].if, {
+      inputs, needs: { ...needs, publish: 'skipped', archive: 'success' }, vars,
+    }), false, id)
+  }
+})
 
 test('each platform choice builds exactly its own jobs', () => {
   // 原来的写法是「不是 macos 就出 Windows」；多一个 linux 选项后，只选 linux 也会把
@@ -2667,6 +2711,216 @@ test('a two-site macOS publish freezes the signed bytes and both mirrors use tho
   run(publish, {}, publishJob, false)
   assert.deepEqual(fs.readFileSync(target), changed)
 })
+test('archive-only checks both sites but never creates or moves a release tag', {
+  skip: !macWorkflowBash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH',
+}, (t) => {
+  const workspace = createPinnedWorkspace('xingmang-archive-plan-', [])
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
+  const version = '0.2.28'
+  fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({ version }))
+  fs.mkdirSync(path.join(workspace, 'changes', 'unreleased'), { recursive: true })
+  for (const [dir, bytes] of [['release-artifacts', 'one'], ['release-artifacts-api', 'two']]) {
+    fs.mkdirSync(path.join(workspace, dir))
+    fs.writeFileSync(path.join(workspace, dir, 'latest.yml'), manifestText(version, bytes))
+  }
+  const env = {
+    PATH: '/usr/bin:/bin', HOME: workspace, RUNNER_TEMP: '.', GITHUB_OUTPUT: 'out', GITHUB_STEP_SUMMARY: 'summary',
+    TEST_NODE: process.execPath.replaceAll('\\', '/'), NODE_OPTIONS: PRESERVE_SYMLINKS.join(' '),
+    PLATFORMS: 'both', ARCHIVE_ONLY: 'true', PUBLISH_LINUX: 'true', CONFIRM_VERSION: version, PACKAGE_VERSION: version,
+    DISPATCH_REF: 'refs/heads/main', GITHUB_REPOSITORY: 'test/project', SHIPPED_SHA: SHIPPED, SITES: 'xm api',
+    PUBLIC_BASE: 'https://example.test/xingmang-manager', API_PUBLIC_BASE: 'https://example.test/xingmang-manager-api',
+    TAG_SHA: '', WITHDRAWN: 'no',
+  }
+  const offline = `
+    node() { "$TEST_NODE" "$@"; }
+    gh() {
+      echo "$*" >> calls
+      case "$*" in
+        *--method*) return 1 ;;
+        *matching-refs*) if [ -n "$TAG_SHA" ]; then echo "refs/tags/v$PACKAGE_VERSION commit $TAG_SHA"; fi ;;
+      esac
+    }
+    curl() {
+      echo "$*" >> calls
+      if [[ "$*" == *xingmang-manager-api/service-status.json* && "$WITHDRAWN" == yes ]]; then
+        while [ "$1" != --output ]; do shift; done
+        echo '{"badVersions":["0.2.28"]}' > "$2"
+        printf 200
+      else
+        printf 404
+      fi
+    }
+  `
+  function run(step, extra = {}, success = true) {
+    const result = spawnSync(macWorkflowBash, ['-c', offline + '\n' + step.run], {
+      cwd: workspace, encoding: 'utf8', env: { ...env, ...extra }, timeout: 30_000,
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status === 0, success, result.stdout + result.stderr)
+  }
+  const guard = workflow.jobs.archive.steps.find(step => step.name?.startsWith('Refuse to overwrite'))
+  assert.equal(guard.env.ARCHIVE_ONLY, '${{ inputs.archive_only }}')
+  assert.equal(planStep.env.ARCHIVE_ONLY, guard.env.ARCHIVE_ONLY)
+  for (const TAG_SHA of ['', SHIPPED]) {
+    run(planStep, { TAG_SHA })
+    const { action } = readOutputs(path.join(workspace, 'out'))
+    assert.equal(action, 'none')
+    run(reserveStep, { ACTION: action })
+    run(guard, { TAG_SHA })
+  }
+  assert.match(fs.readFileSync(path.join(workspace, 'summary'), 'utf8'), /只存档/)
+  assert.doesNotMatch(fs.readFileSync(path.join(workspace, 'calls'), 'utf8'), /--method/)
+  run(planStep, { TAG_SHA: EARLIER }, false)
+  run(planStep, { WITHDRAWN: 'yes' }, false)
+  run(guard, { WITHDRAWN: 'yes' }, false)
+  for (const PLATFORMS of ['all', 'linux', 'macos', 'windows']) run(planStep, { PLATFORMS }, false)
+})
+
+test('archive-only freezes both signed feeds and their versioned downloads for rollback', async (t) => {
+  const { createHash } = require('node:crypto')
+  const { gzipSync } = require('node:zlib')
+  const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
+  const { signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
+  const { verifyBackup } = require('./rollback-release.cjs')
+  const { archiveRelease } = require('./release-archive.cjs')
+  const version = '0.2.28'
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-archive-'))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  const signer = createTestSigner()
+  const pinnedKeys = [signer.publicKey]
+  const env = {
+    R2_ACCOUNT_ID: 'stub', R2_BUCKET: 'stub', RUNNER_TEMP: directory,
+    GITHUB_SHA: SHIPPED, GITHUB_RUN_ID: '17', GITHUB_RUN_ATTEMPT: '1',
+  }
+  const bucket = new Map()
+  const writes = []
+  const downloads = []
+  const manifests = []
+  const sites = [['xm', ''], ['api', '-api']]
+  for (const [site, suffix] of sites) {
+    const dir = path.join(directory, 'release-artifacts' + suffix)
+    fs.mkdirSync(dir)
+    const prefix = 'xingmang-manager' + suffix
+    for (const name of ['latest.yml', 'latest-mac.yml', 'service-status.json']) bucket.set(prefix + '/' + name, 'live')
+    for (const name of ['latest.yml', 'latest-mac.yml']) {
+      const mac = name === 'latest-mac.yml'
+      const urls = mac ? ['arm64', 'x64'].map(arch => {
+        const { dmg, zip } = releaseArtifactNames(version, arch)
+        fs.writeFileSync(path.join(dir, dmg), site + dmg)
+        return zip
+      }) : ['XingMang-AI-Manager-0.2.28-Setup.exe']
+      const files = urls.map(url => {
+        const data = Buffer.from(site + url)
+        fs.writeFileSync(path.join(dir, url), data)
+        fs.writeFileSync(path.join(dir, url + '.blockmap'), gzipSync(JSON.stringify({
+          version: '2', files: [{ name: url, sizes: [data.length], checksums: ['YQ=='], offset: 0 }],
+        })))
+        return { url, size: data.length, sha512: createHash('sha512').update(data).digest('base64') }
+      })
+      const unsigned = YAML.stringify({
+        version, files, path: files[0].url, sha512: files[0].sha512,
+        ...(mac ? { minimumSystemVersion: '22.0.0' } : {}),
+      })
+      const signed = signManifestText(unsigned, signer.privateKey, pinnedKeys, { site, name })
+      fs.writeFileSync(path.join(dir, name), signed)
+      if (mac) env[site.toUpperCase() + '_MAC_SHA256'] = createHash('sha256').update(signed).digest('hex')
+      manifests.push({ site, name, prefix, signed, key: prefix + '/manifests/' + version + '/' + name })
+    }
+  }
+
+  // 不启动外部程序。只有带首次创建条件的写入能进入临时桶。
+  let readError
+  let lostResponse
+  let stale
+  function run(command, args) {
+    const value = flag => args[args.indexOf(flag) + 1]
+    if (command === 'curl') {
+      const key = new URL(args.at(-1)).pathname.slice(1)
+      downloads.push(key)
+      fs.writeFileSync(value('--output'), stale === key ? 'stale' : bucket.get(key))
+      return { status: 0, stdout: '200' }
+    }
+    assert.equal(command, 'aws')
+    assert.equal(args[0], 's3api')
+    const key = value('--key')
+    if (args[1] === 'get-object') {
+      if (readError === key) return { status: 1, stderr: 'AccessDenied' }
+      if (!bucket.has(key)) return { status: 1, stderr: 'An error occurred (NoSuchKey) when calling the GetObject operation' }
+      fs.writeFileSync(args.at(-1), bucket.get(key))
+      return { status: 0 }
+    }
+    assert.equal(args[1], 'put-object')
+    assert.equal(value('--if-none-match'), '*')
+    assert.equal(bucket.has(key), false, key)
+    writes.push(key)
+    bucket.set(key, fs.readFileSync(value('--body')))
+    return { status: key === lostResponse ? 1 : 0 }
+  }
+  const archive = () => archiveRelease({ directory, version, env, pinnedKeys, run })
+  const originalDigest = env.API_MAC_SHA256
+  env.API_MAC_SHA256 = '0'.repeat(64)
+  await assert.rejects(archive(), /Mac 清单与签发时不一致/)
+  env.API_MAC_SHA256 = originalDigest
+  const apiWindows = path.join(directory, 'release-artifacts-api', 'latest.yml')
+  fs.writeFileSync(apiWindows, manifests[0].signed)
+  await assert.rejects(archive(), /签的是星芒站那套包，不是历史站的/)
+  fs.writeFileSync(apiWindows, manifests[2].signed)
+  const intelMap = path.join(directory, 'release-artifacts-api', releaseArtifactNames(version, 'x64').blockmap)
+  const savedMap = fs.readFileSync(intelMap)
+  fs.writeFileSync(intelMap, 'invalid')
+  await assert.rejects(archive(), /blockmap/)
+  fs.writeFileSync(intelMap, savedMap)
+  assert.deepEqual(writes, [])
+  lostResponse = manifests[0].key
+  const summary = await archive()
+  assert.equal(writes.length, 20)
+  assert.deepEqual(writes.slice(-4).sort(), manifests.map(item => item.key).sort())
+  assert.deepEqual(downloads.sort(), [...writes].sort())
+  for (const [key, value] of bucket) {
+    if (!writes.includes(key)) assert.equal(value, 'live', key)
+  }
+  // 用回退程序实际读取存档，下载只从按站区分的临时桶取。
+  t.mock.method(globalThis, 'fetch', async url => {
+    const key = new URL(url).pathname.slice(1)
+    assert.ok(bucket.has(key), key)
+    return Object.defineProperty(new Response(bucket.get(key)), 'url', { value: String(url) })
+  })
+  for (const { site, name, prefix, signed, key } of manifests) {
+    const file = path.join(directory, site + '-' + name)
+    fs.writeFileSync(file, bucket.get(key))
+    assert.equal(fs.readFileSync(file, 'utf8'), signed)
+    verifyManifestText(signed, pinnedKeys, { site, name })
+    assert.ok(summary.includes(key))
+    assert.ok(summary.includes(site + '_mac_sha256=' + env[site.toUpperCase() + '_MAC_SHA256']))
+    await verifyBackup({ file, name, expected: version, live: '1.0.0', baseUrl: 'https://example.test/' + prefix + '/' })
+  }
+  writes.length = 0
+  await archive()
+  assert.deepEqual(writes, [])
+  const last = manifests.at(-1).key
+  const first = downloads[0]
+  const saved = bucket.get(first)
+  bucket.delete(first)
+  // 最后一份只有空白不同也必须在写第一件前发现。
+  bucket.set(last, manifests.at(-1).signed + '\n')
+  await assert.rejects(archive(), /不一致/)
+  assert.deepEqual(writes, [])
+  bucket.set(last, manifests.at(-1).signed)
+  readError = last
+  await assert.rejects(archive(), /读取/)
+  assert.deepEqual(writes, [])
+  readError = undefined
+  await archive()
+  assert.deepEqual(writes, [first])
+  assert.deepEqual(bucket.get(first), saved)
+  stale = last
+  await assert.rejects(archive(), /不一致/)
+  stale = undefined
+  bucket.set(first, 'different')
+  await assert.rejects(archive(), /不一致/)
+  assert.equal(bucket.get(first), 'different')
+})
+
 const describeRolloutStep = tagJob.steps.find((step) => /Show the approver how far this release will reach/.test(step.name || ''))
 
 test('the rollout is written by the publish job itself, after the installers check out and before the manifests switch', () => {
