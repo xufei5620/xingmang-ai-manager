@@ -43,6 +43,7 @@ function installFakeBridge() {
     putTurn(turn)
     emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn })
   }
+  const readModels = () => { disk.video.modelsUnread = false }
   let unsavedBoardCount = 0
   let failDrafts = () => undefined
   const draftsUnreadable = new Promise((resolve) => { failDrafts = () => resolve(fail('READ_FAILED', '没有读到')) })
@@ -87,7 +88,7 @@ function installFakeBridge() {
       forSession: () => ({
         canvas: {
           getOverview: async () => ok({ features: { image: true, video: Boolean(disk.video), kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: disk.folder === 'ready', maximumNodes: 500 }),
-          getGenerationOptions: async () => ok({ image: [], video: disk.video?.providers ?? [], ...(disk.video?.unavailable ? { videoUnavailable: disk.video.unavailable } : {}) }),
+          getGenerationOptions: async () => disk.video?.modelsUnread ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。') : ok({ image: [], video: disk.video?.providers ?? [], ...(disk.video?.unavailable ? { videoUnavailable: disk.video.unavailable } : {}) }),
           listProjects: onDisk(async () => ok(disk.projects.filter(({ place }) => place === disk.place).map(summary).reverse())),
           listClassicProjects: async () => ok([]),
           listTurns: async ({ place }) => ok(place === 'video' ? disk.video?.turns ?? [] : []),
@@ -148,7 +149,7 @@ function installFakeBridge() {
   const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   /** 在登录页登好了，还是原来那个人。 */
   const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
-  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo }
+  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo, readModels }
 }
 
 export default function register({ check, open }) {
@@ -657,6 +658,21 @@ export default function register({ check, open }) {
       await videoSection(page).click()
       await page.locator('.canvas-nothing').getByText('当前账号暂时不能生成视频。').waitFor()
       assert.equal(await page.locator('.canvas-prompt').count(), 0)
+    } finally {
+      await closeVideoHost(page)
+    }
+  })
+
+  check('the video page that could not read its models names the way back, and that way works', async (page) => {
+    await openVideoHost(page, { modelsUnread: true })
+    try {
+      await videoSection(page).click()
+      await page.locator('.canvas-nothing').getByText('没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。').waitFor()
+      assert.equal(await page.locator('.canvas-prompt').count(), 0)
+      await page.evaluate(() => window.fakeHost.readModels())
+      await videoSection(page).click()
+      await page.locator('.canvas-prompt').waitFor()
+      await page.locator('.canvas-nothing').getByText('开始生成视频').waitFor()
     } finally {
       await closeVideoHost(page)
     }

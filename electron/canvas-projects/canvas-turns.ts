@@ -131,10 +131,10 @@ export const outputMessages = {
   neverSent: '这次没有发出去。',
   unconfirmed: '发出去了，但没有拿到结果，可能已扣费。请先核对，不要急着重做。',
   unsaved: '图已经做好，还没有存进素材文件夹。点「核对」再存一次，不会再扣费。',
-  unsavedVideo: '视频已经做好，还没有存进素材文件夹。点「核对」再取一次，不会再扣费。',
-  unconfirmedVideo: '发出去了，但还没有拿到视频，可能已扣费。请先核对，不要急着重做。',
+  unsavedVideo: '视频已经做好，还没有存进素材文件夹。请点「重新保存」，不会再扣费。',
+  unconfirmedVideo: '发出去了，但还没有拿到视频，可能已扣费。请先点「查询结果」，不要急着重做。',
   failed: '没有做出来，请稍后再试。',
-  videoNotReady: '还没有取到视频，服务端可能还在做。请稍后点「核对」，不要重做。',
+  videoNotReady: '还没有取到视频，服务端可能还在做。请稍后再点「查询结果」，不要重做。',
   nothingFound: '还没有查到结果，请到用量明细里看这一次有没有扣费。',
   recordMissing: '这一次的记录没有读出来。',
 } as const

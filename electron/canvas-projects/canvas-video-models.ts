@@ -83,6 +83,8 @@ export const videoMessages = {
   accountUnsupported: '当前账号暂时不能生成视频。',
   noModel: '当前账号没有能用的视频模型。',
   modelsNotRead: '没有读到能用的视频模型，请检查网络后再试。',
+  /** 整页写原因的时候没有「生成」可以再点，重新进这一页才会再问一次。 */
+  modelsNotReadPage: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。',
 } as const
 
 export function createCanvasVideoModels(now: () => number = Date.now) {
