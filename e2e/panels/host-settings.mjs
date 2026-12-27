@@ -98,6 +98,13 @@ function installFakeBridge() {
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), retrySignIn: record('retrySignIn', async () => {
+      if (setup.signInLost) {
+        offline = false
+        signedOut = true
+        emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        return ok({ signedIn: false })
+      }
       if (!setup.networkBack) return ok({ signedIn: false })
       offline = false
       emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
@@ -662,6 +669,14 @@ export default function register({ check, open }) {
     // 留在这一页，自己去读。
     await page.locator('.xm-main, main').first().getByText('自动任务读取失败').waitFor()
     assert.equal(await page.getByRole('heading', { name: '暂时无法连接' }).count(), 0)
+  })
+
+  check('a retry that finds the sign-in gone goes to the sign-in page without blaming the network', async (page) => {
+    await openHost(page, { offline: true, signInLost: true })
+    await page.locator('.composer').getByRole('button', { name: '重试' }).click()
+    await page.locator('.login-form').waitFor()
+    await page.waitForTimeout(200)
+    assert.equal(await page.getByText('仍无法连接').count(), 0)
   })
 
   check('a refused keychain is explained as soon as the sign-in page opens', async (page) => {
