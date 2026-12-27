@@ -102,6 +102,8 @@ export interface UiChatHost {
   accountSwitched(): Promise<void>
   /** 断过一次网，又连上了。 */
   onOnline(): void
+  /** 站点刚答过话（余额读到了）。名单不缺什么就什么也不做。 */
+  onSiteAnswered(): void
   dispose(): Promise<void>
 }
 
@@ -449,6 +451,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       return target ? (target as BrowserWindow) : undefined
     },
     onBalanceRead: (_lease, balance) => {
+      chat?.onSiteAnswered()
       options.onAccountBalance(balance)
     },
     payments: {

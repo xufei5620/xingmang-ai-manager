@@ -23,7 +23,12 @@ export interface DraftKeeperOptions {
 
 const tooLongMessage = '这段文字太长，退出账号或关闭星芒后不会保留'
 const noRoomMessage = '没发出去的文字太多，这一段在退出账号或关闭星芒后不会保留'
+const notReadMessage = '上次没发出去的文字暂时读不出来，现在写的在退出账号或关闭星芒后不会保留'
 const notWrittenMessage = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'
+
+/** 上次的字正被别的程序占着，隔多久再读一次，用完了就一直按最后一个。读到第几次还不行就说一声。 */
+const readAgainDelays = [2_000, 5_000, 15_000, 30_000]
+const readsBeforeTelling = 4
 
 /** 没发出去的字放回输入框。里面已经有字的接在前面，两边都不丢。 */
 export function joinWords(returned: string, draft: string): string {
@@ -42,19 +47,24 @@ function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folde
 }
 
 /** 说不准发没发出去的那一句单独记，下次打开先对一遍记录；确定没发出去的，下次直接在输入框里。 */
-function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras }: OpenConversation): Words {
+function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras, outgoingRepeats }: OpenConversation): Words {
   const extras = joinExtras(missing, toExtras(attachments, skills))
   if (!outgoing) return toWords(text, extras)
   const outgoingExtras = joinExtras(outgoingMissing, toExtras(outgoingAttachments, outgoingSkills))
   const { kind } = outgoing.status
   if (kind === 'sending' || (kind === 'blocked' && outgoing.status.code === 'SEND_UNCONFIRMED')) {
-    return { ...toWords(text, extras), unconfirmedText: outgoing.text, ...(outgoingExtras.length > 0 ? { unconfirmedExtras: outgoingExtras } : {}) }
+    return {
+      ...toWords(text, extras),
+      unconfirmedText: outgoing.text,
+      ...(outgoingExtras.length > 0 ? { unconfirmedExtras: outgoingExtras } : {}),
+      ...(outgoingRepeats ? { unconfirmedRepeats: outgoingRepeats } : {}),
+    }
   }
   return toWords(joinWords(outgoing.text, text), joinExtras(outgoingExtras, extras))
 }
 
 function sameWords(left: Words | undefined, right: Words): boolean {
-  return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText
+  return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText && left?.unconfirmedRepeats === right.unconfirmedRepeats
     && sameExtras(left?.extras, right.extras) && sameExtras(left?.unconfirmedExtras, right.unconfirmedExtras)
 }
 
@@ -72,6 +82,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   let round = 0
   /** 写不进电脑这件事说过了，写得进去以后再出事才再说。 */
   let toldNotWritten = false
+  let reads = 0
+  let readAgain: ReturnType<typeof setTimeout> | undefined
   /** 已经交给主程序的，null 是首页。 */
   const handed = new Map<string | null, Handed>()
   /** 读回来了、那条对话还没打开。 */
@@ -112,32 +124,43 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     for (const [id, words] of boxes) if (!sameWords(handed.get(id)?.words, words)) void hand(id, words)
   }
 
+  /** 读回这个人上次没发出去的字。已经读过的（例如重新登录），只把没交成的再交一遍。 */
+  async function load(owner: string): Promise<void> {
+    if (kept) {
+      for (const [id, { words, lost, tooLong }] of [...handed]) if (lost && !tooLong) void hand(id, words)
+      return
+    }
+    const started = round
+    clearTimeout(readAgain)
+    const result = await chat.listDrafts().catch(() => undefined)
+    if (started !== round || kept) return
+    if (!result?.ok) {
+      // 换登录时读不到的，换完会再叫一次。
+      if (!result?.error.retryable) return
+      clearTimeout(readAgain)
+      readAgain = setTimeout(() => void load(owner), readAgainDelays[reads] ?? readAgainDelays.at(-1))
+      reads += 1
+      if (reads === readsBeforeTelling) notify(notReadMessage)
+      return
+    }
+    const { owner: { siteId, userId }, maxTextLength, drafts } = result.data
+    if (`${siteId}:${userId}` !== owner) return
+    for (const draft of drafts) {
+      const { conversationId, ...words } = draft
+      handed.set(conversationId, { words, tooLong: false, lost: false })
+      if (conversationId !== null) waiting.set(conversationId, draft)
+    }
+    onRestore(drafts)
+    // 都填回去了才开始交，填到一半的空输入框不能当成客户删空了。
+    kept = { owner: { siteId, userId }, maxTextLength }
+    reportRisk()
+    follow()
+  }
+
   return {
     /** 输入框变了就叫一次；没变的不会再交。 */
     follow,
-
-    /** 读回这个人上次没发出去的字。已经读过的（例如重新登录），只把没交成的再交一遍。 */
-    async load(owner: string): Promise<void> {
-      if (kept) {
-        for (const [id, { words, lost, tooLong }] of [...handed]) if (lost && !tooLong) void hand(id, words)
-        return
-      }
-      const started = round
-      const result = await chat.listDrafts().catch(() => undefined)
-      if (started !== round || kept || !result?.ok) return
-      const { owner: { siteId, userId }, maxTextLength, drafts } = result.data
-      if (`${siteId}:${userId}` !== owner) return
-      for (const draft of drafts) {
-        const { conversationId, ...words } = draft
-        handed.set(conversationId, { words, tooLong: false, lost: false })
-        if (conversationId !== null) waiting.set(conversationId, draft)
-      }
-      onRestore(drafts)
-      // 都填回去了才开始交，填到一半的空输入框不能当成客户删空了。
-      kept = { owner: { siteId, userId }, maxTextLength }
-      reportRisk()
-      follow()
-    },
+    load,
 
     /** 打开一条对话时取走它的那一份，只取一次。 */
     take(id: string): ChatDraft | undefined {
@@ -157,6 +180,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       round += 1
       kept = null
       toldNotWritten = false
+      reads = 0
+      clearTimeout(readAgain)
       handed.clear()
       waiting.clear()
     },

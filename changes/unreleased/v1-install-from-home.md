@@ -8,5 +8,5 @@
 - `harnessRuntime.install` 做完也走 `noteToolsChanged()`：以前只有命令行工具和桌面应用会说，`first-run-service.ts` 的 `refreshInstall` 等不到。`agents-service.ts` 收到时一并重看 DeepSeek。
 - 首页选没装的工具只在本地切换，不写进 `setDefaultProvider`：记成默认的话，新客户下次打开会自动装它。点了“安装”才由 `retryDefaultToolInstall` 记。
 - 新增 `relay-reconnect-watch.ts`：账号和 AI 请求两条线路都没走通以后，又有请求走通或者健康检查通过，就和“电脑重新联网”一样叫各领域的 `online()`。不发额外的请求，也没有定时器；叫过一次至少隔 30 秒才叫下一次，最近一小时里每多叫过一次就翻一番，最长 30 分钟；听的人出错只记日志，不影响正在发的请求。
-- 重新连上时对话服务也重读一遍名单并发 `providers-changed`（`refreshProviders()`）：断网时名单读坏过的话，光首次引导自己恢复，首页的发送还是灰的。答过的工具不再启动一遍；断网时发出去、还没回来的那次不算数。
+- 重新连上时对话服务也重读一遍名单并发 `providers-changed`（`refreshProviders()`）：断网时名单读坏过的话，光首次引导自己恢复，首页的发送还是灰的。答过的工具不再启动一遍；断网时发出去、还没回来的那次不算数。一小时里反复断的，每次余额读到了也看一眼：名单还缺着账号的型号就补上（`fillProviders()`），至少隔 2 分钟，先问账号、通了才启动工具，名单不缺时什么也不做。
 - DeepSeek 的“开始使用”回首页时同时选中 DeepSeek；自动任务新建窗口的两处输入提示统一为“输入任务名称”“输入任务内容”。

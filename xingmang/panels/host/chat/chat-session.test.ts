@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { uiErr, uiOk, type ChatDraft, type ChatSaveDraftInput, type ChatSaveDraftResult, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
+import { uiErr, uiOk, type ChatDraft, type ChatDraftsSnapshot, type ChatSaveDraftInput, type ChatSaveDraftResult, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
 import { findSendBlock } from '../../pages/home/composer-state'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { createChatSession, deriveTitle } from './chat-session'
@@ -162,11 +162,39 @@ describe('words that were not sent', () => {
     expect(handed).toEqual([{ conversationId: 'talk-1', text: '后面写的' }])
 
     handed.length = 0
-    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', '没有发送'))
+    sendMessage.mockResolvedValueOnce(uiErr('NETWORK_ERROR', '没有发送'))
     session.send('talk-1')
     await settle()
     session.setText('talk-1', '另一句')
     expect(handed.at(-1)).toEqual({ conversationId: 'talk-1', text: '后面写的\n另一句' })
+  })
+
+  it('are not taken for the same short sentence the customer had said before', async () => {
+    const said = (count: number) => Array.from({ length: count }, (_, index) => [
+      createFakeMessage(`m${index}`, `turn-${index}`, 'user', '继续'), createFakeMessage(`a${index}`, `turn-${index}`, 'assistant', '好'),
+    ]).flat()
+    const first = await openWithDrafts()
+    first.stored.set('talk-1', { ...createFakeConversation('talk-1'), messages: [createFakeMessage('m', 'turn', 'user', '整理订单'), ...said(2)] })
+    first.session.open('talk-1')
+    await settle()
+    first.sendMessage.mockReturnValueOnce(new Promise(() => undefined))
+    first.session.setText('talk-1', '继续')
+    first.session.send('talk-1')
+    const kept = first.handed.at(-1)!
+    expect(kept).toEqual({ conversationId: 'talk-1', text: '', unconfirmedText: '继续', unconfirmedRepeats: 2 })
+
+    // 关掉再打开。编号都换了，只能看连着说了几遍。
+    for (const [count, outgoing] of [[2, { text: '继续', status: { code: 'SEND_UNCONFIRMED' } }], [3, undefined]] as const) {
+      const again = await openWithDrafts([kept])
+      again.stored.set('talk-1', { ...createFakeConversation('talk-1'), messages: said(count).map((message) => ({ ...message, messageId: `history:${message.messageId}` })) })
+      again.session.open('talk-1')
+      await settle()
+      const view = again.view('talk-1')
+      if (outgoing) expect(view?.outgoing, 'it never arrived').toMatchObject(outgoing)
+      else expect(view?.outgoing, 'it did arrive').toBeUndefined()
+      // 又关了一次，记着的还是一样。
+      if (outgoing) expect(again.handed).toEqual([])
+    }
   })
 
   it('are said not to be kept when they are too long or there is no room, once, and never cut', async () => {
@@ -215,6 +243,43 @@ describe('words that were not sent', () => {
     expect(notes).toEqual([said, said])
   })
 
+  it('are asked for again while they cannot be read, and nothing is handed over that would replace them', async () => {
+    vi.useFakeTimers()
+    try {
+      const busy = uiErr('CONVERSATION_READ_FAILED' as const, '没有读到，请稍后重试')
+      const listDrafts = vi.fn(async (): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>> => busy)
+      const opening = openWithDrafts([], { listDrafts })
+      await vi.advanceTimersByTimeAsync(100)
+      const { session, handed, notes } = await opening
+      session.setHomeText('刚写的')
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(listDrafts).toHaveBeenCalledTimes(2)
+      expect(handed).toEqual([])
+      expect(session.hasUnsentWords()).toBe(true)
+      expect(notes).toEqual([])
+      // 一直读不到，说一次，接着试。
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(notes).toEqual(['上次没发出去的文字暂时读不出来，现在写的在退出账号或关闭星芒后不会保留'])
+      const asked = listDrafts.mock.calls.length
+      listDrafts.mockResolvedValue(uiOk({ owner, maxTextLength: 50, drafts: [{ conversationId: null, text: '上次写的' }] }))
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(listDrafts).toHaveBeenCalledTimes(asked + 1)
+      expect(session.getState().homeText).toBe('上次写的\n刚写的')
+      expect(handed).toEqual([{ conversationId: null, text: '上次写的\n刚写的' }])
+
+      listDrafts.mockResolvedValue(busy)
+      const again = openWithDrafts([], { listDrafts })
+      await vi.advanceTimersByTimeAsync(100)
+      const next = await again
+      next.session.signIn(null)
+      const before = listDrafts.mock.calls.length
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(listDrafts, 'nobody is signed in any more').toHaveBeenCalledTimes(before)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('no longer hold the window open once the main process has them, but files do', async () => {
     const { session, view } = await openWithDrafts([{ conversationId: null, text: '上次写的' }], {
       selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } as never),
@@ -234,7 +299,7 @@ describe('words that were not sent', () => {
 
     async function openWithChoices(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {}) {
       const opened = await openWithDrafts(saved, {
-        listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 10 } })])),
+        listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 8 } })])),
         selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } as never),
         selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'f1', displayName: '网店', isDefaultWorkspace: false } } as never),
         ...chat,
@@ -260,6 +325,22 @@ describe('words that were not sent', () => {
       await settle()
       session.toggleSkill('talk-2', '周报整理')
       expect(session.hasUnsentWords()).toBe(true)
+    })
+
+    it('are kept for the home page only, once they were taken there from a conversation that can take no more', async () => {
+      const { session, handed, sendMessage, stored } = await openWithChoices()
+      stored.set('talk-2', createFakeConversation('talk-2'))
+      session.open('talk-2')
+      await settle()
+      session.toggleSkill('talk-2', '周报整理')
+      session.setText('talk-2', '整理')
+      sendMessage.mockResolvedValue(uiErr('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多'))
+      session.send('talk-2')
+      await settle()
+      session.carryUnsentHome('talk-2')
+      const latest = new Map(handed.map((draft) => [draft.conversationId, draft]))
+      expect(latest.get(null)).toEqual({ conversationId: null, text: '整理', extras: [skill] })
+      expect(latest.get('talk-2')).toEqual({ conversationId: 'talk-2', text: '' })
     })
 
     it('are written down by kind and name only, and only as long as there are words', async () => {

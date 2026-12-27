@@ -11,6 +11,8 @@ export function applyFirstRunEvent(snapshot: FirstRunSnapshot, event: FirstRunDo
   switch (event.type) {
     case 'install-state-changed':
       return { ...snapshot, installState: event.installState }
+    case 'other-installs-changed':
+      return { ...snapshot, otherInstalls: event.otherInstalls }
     case 'pending-send-changed':
       return { ...snapshot, pendingSend: event.pendingSend }
     case 'default-tool-changed':

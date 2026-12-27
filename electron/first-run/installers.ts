@@ -1,14 +1,17 @@
 import type { QueuedAccountWork } from '../account-work-gate'
+import { progressChange } from '../agents/install-progress'
+import type { AgentToolTarget } from '../agents/tool-facts'
 import { supportsHarnessNode } from '../harness-node-version'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
-import { isRecord } from '../input-guards'
-import { installationQueueWaitingMessage } from '../installation-queue-copy'
-import type { ProviderId } from '../catalog'
+import type { ActiveProviderId } from '../catalog'
 import type { RendererMessageTarget } from '../system-service'
+import type { ToolInstallProgress } from '../tool-install-board'
+import type { AgentInstallStep } from '../ui-bridge/core/agents-contract'
 import type { FirstRunInstallPhase } from '../ui-bridge/core/first-run-contract'
 
 export interface FirstRunInstallProgress {
   readonly phase: Extract<FirstRunInstallPhase, 'checking' | 'queued' | 'installing-runtime' | 'installing-tool' | 'verifying'>
+  readonly step?: AgentInstallStep
   readonly percent?: number | null
 }
 
@@ -21,15 +24,19 @@ export interface FirstRunInstaller {
   install(options: { signal: AbortSignal; onProgress(progress: FirstRunInstallProgress): void }): Promise<void>
 }
 
-function percentOf(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.round(Math.min(100, Math.max(0, value))) : null
+/** 排队、走到哪一步，换成首页的那几个阶段。 */
+export function toFirstRunProgress({ kind, step, percent }: Pick<ToolInstallProgress, 'kind' | 'step' | 'percent'>): FirstRunInstallProgress {
+  const phase = kind === 'waiting' ? 'queued' : step === 'runtime' ? 'installing-runtime' : step === 'configure' ? 'verifying' : 'installing-tool'
+  return { phase, step, percent }
 }
 
-function progressTarget(onMessage: (channel: string, payload: Record<string, unknown>) => void): RendererMessageTarget {
+/** 安装服务的原话由「AI 智能体」那一套翻译，同一次安装两页说的才是同一步。 */
+function progressTarget(tool: AgentToolTarget, onProgress: (progress: FirstRunInstallProgress) => void): RendererMessageTarget {
   return {
     isDestroyed: () => false,
     send(channel, payload) {
-      if (isRecord(payload)) onMessage(channel, payload)
+      const change = progressChange(tool, channel, payload)
+      if (change?.kind && change.step) onProgress(toFirstRunProgress({ kind: change.kind, step: change.step, percent: change.percent ?? null }))
     },
   }
 }
@@ -49,44 +56,29 @@ export function createHarnessInstaller(options: {
       // 装的是整台电脑的东西，不算账号工作：系统安装程序停不下来，算进去的话换账号要陪它等到超时。
       // 换账号由 first-run-service 的 quiesce 用 signal 叫停。
       const work: QueuedAccountWork = { signal, run: (operation) => operation(), isCurrent: () => !signal.aborted }
-      onProgress({ phase: 'checking' })
-      const target = progressTarget((channel, payload) => {
-        if (channel !== 'runtime:node-install-progress') return
-        if (payload.phase === 'complete') onProgress({ phase: 'installing-tool' })
-        else onProgress({ phase: 'installing-runtime', percent: payload.phase === 'downloading' ? percentOf(payload.percent) : null })
-      })
-      // 装工具那一段没有自己的进度，运行环境已经合格时直接说在装工具。
-      if (supportsHarnessNode((await options.harness.inspect()).nodeVersion)) onProgress({ phase: 'installing-tool' })
-      await options.harness.install(work, target, {
-        waiting: () => onProgress({ phase: 'queued' }),
-        started: () => onProgress({ phase: 'installing-tool' }),
+      onProgress({ phase: 'checking', step: 'runtime' })
+      await options.harness.install(work, progressTarget({ kind: 'deepseek' }, onProgress), {
+        waiting: () => onProgress(toFirstRunProgress({ kind: 'waiting', step: 'runtime', percent: null })),
+        started: () => onProgress(toFirstRunProgress({ kind: 'running', step: 'runtime', percent: null })),
       })
     },
   }
 }
 
 export function createCliInstaller(options: {
-  readonly provider: ProviderId
-  readonly installCli: (provider: ProviderId, target: RendererMessageTarget) => Promise<void>
+  readonly provider: ActiveProviderId
+  readonly installCli: (provider: ActiveProviderId, target: RendererMessageTarget) => Promise<void>
   readonly needsElevation: () => Promise<boolean>
   readonly confirmInstall?: () => Promise<boolean>
-  readonly cancel: (provider: ProviderId) => void
+  readonly cancel: (provider: ActiveProviderId) => void
 }): FirstRunInstaller {
   return {
     needsElevation: options.needsElevation,
     ...(options.confirmInstall ? { confirmInstall: options.confirmInstall } : {}),
     async install({ signal, onProgress }) {
       signal.throwIfAborted()
-      onProgress({ phase: 'checking' })
-      const target = progressTarget((channel, payload) => {
-        if (channel === 'runtime:node-install-progress' && payload.phase !== 'complete') {
-          onProgress({ phase: 'installing-runtime', percent: payload.phase === 'downloading' ? percentOf(payload.percent) : null })
-        }
-        if (channel !== 'cli:install-progress' || payload.provider !== options.provider) return
-        if (payload.message === installationQueueWaitingMessage) onProgress({ phase: 'queued' })
-        else if (payload.stage === 'final-check' || payload.stage === 'verify') onProgress({ phase: 'verifying' })
-        else if (payload.state === 'started' || payload.state === 'output') onProgress({ phase: 'installing-tool', percent: percentOf(payload.percent) })
-      })
+      onProgress({ phase: 'checking', step: 'runtime' })
+      const target = progressTarget({ kind: 'cli', provider: options.provider }, onProgress)
       const cancel = () => options.cancel(options.provider)
       signal.addEventListener('abort', cancel, { once: true })
       try {

@@ -15,6 +15,14 @@ describe('install progress', () => {
     expect(progressChange({ kind: 'antigravity', target: 'cli' }, 'antigravity:install-progress', { target: 'cli', phase: 'downloading', percent: 5 })).toMatchObject({ percent: 5, cancellable: false })
   })
 
+  it('keeps the counted downloads of DeepSeek and writes no number for the steps that have none', () => {
+    const deepseek = { kind: 'deepseek' } as const
+    expect(progressChange(deepseek, 'harness:install-progress', { phase: 'downloading', percent: null })).toEqual({ kind: 'running', step: 'download', percent: null })
+    expect(progressChange(deepseek, 'harness:install-progress', { phase: 'downloading', percent: 37 })).toEqual({ kind: 'running', step: 'download', percent: 37 })
+    expect(progressChange(deepseek, 'harness:install-progress', { phase: 'verifying', percent: null })).toEqual({ kind: 'running', step: 'install', percent: null })
+    expect(progressChange(codex, 'harness:install-progress', { phase: 'downloading', percent: 37 })).toBeNull()
+  })
+
   it('ignores progress of another tool and raw installer output', () => {
     expect(progressChange(codex, 'cli:install-progress', { provider: 'claude', stage: 'download' })).toBeNull()
     expect(progressChange(codex, 'cli:install-progress', { provider: 'codex', stage: 'raw-output', message: 'npm http fetch' })).toBeNull()

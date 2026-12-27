@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
 import type { FirstRunArtifacts } from './artifacts'
 import {
+  builtinDefaultProviderId,
   providerBillingSource,
   resolveDefaultTool,
   unreachableToolMessage,
@@ -11,9 +12,10 @@ import {
 import { dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest } from './dispatch'
 import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
 import { classifyInstallFailure, describeDiskSpace, installFailureMessages } from './install-failure'
-import type { FirstRunInstaller } from './installers'
+import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { UpgradeNoticeController } from './upgrade-notice'
+import type { ToolInstallEntry, ToolInstallRun } from '../tool-install-board'
 import type { ChatBillingSourceKind } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
 import type {
@@ -34,6 +36,18 @@ import type {
   FirstRunWithdrawPendingSendResult,
 } from '../ui-bridge/core/first-run-contract'
 
+/** 跟「AI 智能体」合用的那份安装进度，这里按首页的工具编号查。 */
+export interface FirstRunSharedInstalls {
+  /** 现在哪一页在装、装到哪了。没在装是 null。 */
+  current(providerId: string): ToolInstallEntry | null
+  /** 上次退出软件时还没装完，这次还没再装过。 */
+  interrupted(providerId: string): boolean
+  /** 已经装着了，或者又开始装了：不用再提上次。 */
+  forget(providerId: string): void
+  start(providerId: string, cancel: () => void): ToolInstallRun | null
+  subscribe(listener: (providerId: string) => void): () => void
+}
+
 export interface FirstRunServiceOptions {
   readonly getLease: () => UiAccountLease | null
   readonly listProviders: (lease: UiAccountLease) => Promise<readonly FirstRunProvider[]>
@@ -41,6 +55,8 @@ export interface FirstRunServiceOptions {
   /** 客户点了另一家的「安装」：等于自己选了它当默认。 */
   readonly saveExplicitDefault: (lease: UiAccountLease, providerId: string) => Promise<void>
   readonly installerFor: (providerId: string) => FirstRunInstaller | null
+  /** 不给就只认首页自己装的。 */
+  readonly installs?: FirstRunSharedInstalls
   /** 最紧的那块盘。读不到给 null，照样往下装。 */
   readonly readInstallDiskSpace: () => Promise<DiskSpaceReading | null>
   /** 对话服务从换账号里恢复好了没有。没好就读工具、发消息，只会得到「账号已切换」。 */
@@ -94,6 +110,8 @@ interface InstallRun {
   readonly providerId: string
   readonly elevationConfirmed: boolean
   readonly controller: AbortController
+  /** 客户在「AI 智能体」那一页点了取消：不算没装成。 */
+  cancelled: boolean
 }
 
 interface Session {
@@ -107,6 +125,8 @@ interface Session {
   run: InstallRun | null
   /** 换账号期间停下的、或者不该在那时候开始的安装，换完再接着装。 */
   paused: Pick<InstallRun, 'providerId' | 'elevationConfirmed'> | null
+  /** 上一次告诉界面的别家安装，没变就不重复说。 */
+  others: string
 }
 
 type ServiceError = UiResult<never, FirstRunErrorCode>
@@ -259,7 +279,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     providerId: string | null,
     phase: FirstRunInstallPhase,
     customerMessage: string,
-    extra: { failureKind?: FirstRunInstallFailureKind; retryable?: boolean; actionHint?: UiActionHint; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace } = {},
+    extra: {
+      failureKind?: FirstRunInstallFailureKind; retryable?: boolean; actionHint?: UiActionHint
+      step?: FirstRunInstallState['step']; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace; interrupted?: boolean
+    } = {},
   ): FirstRunInstallState {
     const waitingElevation = phase === 'waiting-elevation'
     return {
@@ -272,10 +295,55 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       retryable: extra.retryable ?? (phase === 'failed' || waitingElevation),
       actionHint: extra.actionHint ?? (phase === 'failed' ? 'retry' : waitingElevation ? 'install-tool' : 'none'),
       customerMessage,
+      ...(extra.step ? { step: extra.step } : {}),
+      ...(extra.interrupted ? { interrupted: true } : {}),
       progressPercent: extra.progressPercent ?? null,
       ...(extra.diskSpace ? { diskSpace: extra.diskSpace } : {}),
       updatedAt: now().toISOString(),
     }
+  }
+
+  function progressInstallState(providerId: string, { phase, step, percent }: FirstRunInstallProgress): FirstRunInstallState {
+    return buildInstallState(providerId, phase, phase === 'queued' ? '前一项安装完成后自动开始。' : '正在安装。', { step, progressPercent: percent })
+  }
+
+  /** 还没装的这一家，在别处是不是正装着，或者上次没装完。都不是就是 null。 */
+  function sharedInstallState(provider: FirstRunProvider): FirstRunInstallState | null {
+    if (provider.availability !== 'not-installed') return null
+    const entry = options.installs?.current(provider.id)
+    if (entry) return progressInstallState(provider.id, toFirstRunProgress(entry))
+    return options.installs?.interrupted(provider.id)
+      ? buildInstallState(provider.id, 'idle', `${provider.displayName} 上次没装完。`, { interrupted: true })
+      : null
+  }
+
+  /** 默认用哪一家。客户自己点了装、没装完就退出的不自己接着装，写明以后等他点「继续安装」；星芒自己装的 DeepSeek 照旧接着装。 */
+  function resolveTool(profile: FirstRunCustomerProfile, providers: readonly FirstRunProvider[]): FirstRunDefaultToolResolution {
+    const resolution = resolveDefaultTool(profile, providers)
+    const { effectiveProviderId: providerId } = resolution
+    const chosen = providerId !== null && providerId === profile.explicitDefaultProviderId && providerId !== builtinDefaultProviderId
+    return chosen && resolution.autoInstallAllowed && options.installs?.interrupted(providerId)
+      ? { ...resolution, autoInstallAllowed: false, showInstallAction: true }
+      : resolution
+  }
+
+  function forgetInstalled(providers: readonly FirstRunProvider[]): void {
+    for (const provider of providers) if (provider.availability === 'ready') options.installs?.forget(provider.id)
+  }
+
+  function otherInstalls(target: Session): FirstRunInstallState[] {
+    return target.providers.flatMap((provider) => {
+      const state = provider.id === target.resolution.effectiveProviderId ? null : sharedInstallState(provider)
+      return state ? [state] : []
+    })
+  }
+
+  function emitOthers(target: Session): void {
+    const installs = otherInstalls(target)
+    const key = JSON.stringify(installs.map(({ providerId, phase, step, progressPercent }) => [providerId, phase, step, progressPercent]))
+    if (key === target.others) return
+    target.others = key
+    emit({ type: 'other-installs-changed', sessionRevision: target.lease.sessionRevision, otherInstalls: installs })
   }
 
   function restingInstallState(providers: readonly FirstRunProvider[], resolution: FirstRunDefaultToolResolution): FirstRunInstallState {
@@ -286,6 +354,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     if (provider?.availability === 'unavailable') {
       return buildInstallState(provider.id, 'idle', unreachableToolMessage(provider), { retryable: true, actionHint: 'retry' })
     }
+    const shared = provider && sharedInstallState(provider)
+    if (shared) return shared
     return buildInstallState(provider?.id ?? null, 'idle', provider ? `${provider.displayName} 尚未安装。` : resolution.notice ?? '')
   }
 
@@ -313,11 +383,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       await options.whenChatReady()
       const [providers, profile] = await Promise.all([options.listProviders(lease), options.readProfile(lease)])
       if (disposed || epoch !== loadEpoch || !sameLease(options.getLease(), lease)) return null
-      const resolution = resolveDefaultTool(profile, providers)
+      const resolution = resolveTool(profile, providers)
       const created: Session = {
-        lease, providers, resolution, install: restingInstallState(providers, resolution), pending: null, run: null, paused: null,
+        lease, providers, resolution, install: restingInstallState(providers, resolution), pending: null, run: null, paused: null, others: '[]',
       }
       session = created
+      forgetInstalled(providers)
       if (created.install.phase === 'ready') options.metrics?.mark('default_tool_ready')
       if (resolution.autoInstallAllowed && created.install.phase !== 'needs-restart') startInstall(created, false)
       return created
@@ -411,14 +482,22 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   function startInstall(target: Session, elevationConfirmed: boolean, resumed = false): void {
     const providerId = target.resolution.effectiveProviderId
     if (!providerId || target.run?.providerId === providerId) return
+    if (options.installs?.current(providerId)?.page === 'agents') {
+      // 「AI 智能体」那一页正装着同一个，跟着它走，不另起一份。
+      target.paused = null
+      setInstall(target, restingInstallState(target.providers, target.resolution))
+      return
+    }
+    // 还没真的开始装，先核对磁盘、要不要授权。界面写「正在检测」，不写「正在安装」。
     setInstall(target, buildInstallState(providerId, 'checking', '正在准备。'))
     if (transitioning) {
       target.paused = { providerId, elevationConfirmed }
       return
     }
     target.paused = null
-    const run: InstallRun = { providerId, elevationConfirmed, controller: new AbortController() }
+    const run: InstallRun = { providerId, elevationConfirmed, controller: new AbortController(), cancelled: false }
     target.run = run
+    options.installs?.forget(providerId)
     void runInstall(target, run, resumed)
   }
 
@@ -445,6 +524,19 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     emitResolution(target)
     setInstall(target, restingInstallState(target.providers, target.resolution))
     pausePending(target)
+  }
+
+  /** 停在「需要授权」以后，装别的工具时把运行环境装好了，就不用再授权：等着的接着装，拒绝过的换回「安装」按钮由客户点。 */
+  async function recheckElevation(target: Session): Promise<void> {
+    const { install } = target
+    const declined = install.phase === 'failed' && install.failureKind === 'elevation-declined'
+    if ((install.phase !== 'waiting-elevation' && !declined) || install.providerId === null || target.run || target.paused) return
+    const installer = options.installerFor(install.providerId)
+    if (!installer || await installer.needsElevation()) return
+    // 核对的时候客户自己点了、或者改选了别家，以他的为准。
+    if (!isCurrent(target) || target.run || target.paused || target.install !== install) return
+    if (declined) declineInstall(target)
+    else startInstall(target, false)
   }
 
   /** 从不抛错。装的是整台电脑的东西，这里只认「还是不是这一次」，登录续期不影响它。 */
@@ -497,23 +589,43 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         return
       }
       if (!owns()) return
+      if (options.installs?.current(providerId)?.page === 'agents') {
+        // 刚才核对的时候，客户在「AI 智能体」那一页点了同一个。
+        target.run = null
+        setInstall(target, restingInstallState(target.providers, target.resolution))
+        return
+      }
+      const shared = options.installs?.start(providerId, () => {
+        run.cancelled = true
+        run.controller.abort(new Error('客户取消了安装'))
+      })
       const installing = installer.install({
         signal: run.controller.signal,
         onProgress(progress) {
-          if (!owns()) return
           const percent = progress.percent ?? null
-          if (target.install.phase === progress.phase && target.install.progressPercent === percent) return
-          setInstall(target, buildInstallState(providerId, progress.phase, progress.phase === 'queued' ? '前一项安装完成后自动开始。' : '正在安装。', { progressPercent: percent }))
+          // 首页改选了别家以后，那一页还看着这一次。
+          shared?.report({ kind: progress.phase === 'queued' ? 'waiting' : 'running', step: progress.step ?? 'runtime', percent })
+          if (!owns()) return
+          if (target.install.phase === progress.phase && target.install.step === progress.step && target.install.progressPercent === percent) return
+          setInstall(target, progressInstallState(providerId, progress))
         },
       })
       trackInstall(providerId, installing)
-      await installing
+      try {
+        await installing
+      } finally {
+        shared?.finish()
+      }
       if (!owns()) return
       await reloadProviders(target)
       if (!owns()) return
       await finishInstall(target, providerId)
     } catch (error) {
       if (!owns()) return
+      if (run.cancelled) {
+        declineInstall(target)
+        return
+      }
       target.run = null
       failInstall(target, providerId, error)
     }
@@ -594,6 +706,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     emitResolution(target)
     setInstall(target, target.install)
     emitPending(target)
+    emitOthers(target)
   }
 
   function loadAndAnnounce(): void {
@@ -628,6 +741,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     emitResolution(target)
     if (changed) setInstall(target, restingInstallState(target.providers, resolution))
     else refreshInstall(target)
+    emitOthers(target)
   }
 
   /** 别处装好了、或者被卸掉了才改；等授权、没装成的那句留着，客户还要照着做。 */
@@ -637,15 +751,41 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const resting = restingInstallState(target.providers, target.resolution)
     // 一时连不上的恢复了，那句「稍后重试」也要跟着换掉。
     const stale = target.install.phase === 'idle' && resting.customerMessage !== target.install.customerMessage
-    if (ready !== (target.install.phase === 'ready') || stale) setInstall(target, resting)
+    // 别处开始装、装到了下一步、或者那一次有了结果。
+    const followed = installingPhases.has(resting.phase) || installingPhases.has(target.install.phase)
+    if (ready !== (target.install.phase === 'ready') || stale || followed) setInstall(target, resting)
   }
+
+  /** 首页自己没在装这一家时，跟着「AI 智能体」那一页的进度走。 */
+  function followSharedInstall(target: Session): void {
+    const providerId = target.resolution.effectiveProviderId
+    if (!providerId || target.run || target.paused) return
+    if (options.installs?.current(providerId) || !installingPhases.has(target.install.phase)) {
+      refreshInstall(target)
+      return
+    }
+    // 刚才还跟着，现在没有了：那边有结果了，重新看装没装上。没装上的，等着发的那条停在原处。
+    void refreshTools(target).catch((error: unknown) => {
+      options.log?.('warn', 'first_run.follow_failed', '重新读取工具状态失败', { error })
+      if (isCurrent(target)) refreshInstall(target)
+    }).then(() => {
+      if (isCurrent(target) && !target.run && !waitsForInstall(target.install.phase) && target.install.phase !== 'ready') pausePending(target)
+    })
+  }
+
+  const unsubscribeInstalls = options.installs?.subscribe((providerId) => {
+    const target = session
+    if (!target || !isCurrent(target)) return
+    emitOthers(target)
+    if (providerId === target.resolution.effectiveProviderId) followSharedInstall(target)
+  })
 
   /** 重新读一遍工具和客户的选择。正在装的时候只认一件事：客户自己换了默认。 */
   async function refreshTools(target: Session): Promise<void> {
     await options.whenChatReady()
     const [providers, profile] = await Promise.all([options.listProviders(target.lease), options.readProfile(target.lease)])
     if (!isCurrent(target)) return
-    const resolution = resolveDefaultTool(profile, providers)
+    const resolution = resolveTool(profile, providers)
     const chosen = profile.explicitDefaultProviderId !== null && profile.explicitDefaultProviderId === resolution.effectiveProviderId
     if ((target.run || target.paused) && (!chosen || resolution.effectiveProviderId === target.resolution.effectiveProviderId)) return
     const unreachable = effectiveProvider(target)?.availability === 'unavailable'
@@ -665,7 +805,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         emitResolution(target)
       }
     }
+    forgetInstalled(providers)
+    emitOthers(target)
     await dispatchIfReady(target)
+    await recheckElevation(target)
   }
 
   const service: FirstRunDomainService = {
@@ -677,6 +820,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
           homeInputReady: true,
           defaultTool: target.resolution,
           installState: target.install,
+          otherInstalls: otherInstalls(target),
           pendingSend: describePending(target.pending),
           upgradeNotice: options.upgradeNotice.snapshot(),
           artifacts: options.artifacts.list(target.lease),
@@ -714,8 +858,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
             notice: null,
           })
         }
-        // 换到一家已经装好的，换成了就是成了，没有东西要装。
-        if (requested !== null && requested !== previousProviderId && target.install.phase === 'ready') return { ok: true, data: target.install }
+        // 换到一家已经装好的，换成了就是成了，没有东西要装。别处正装着的，跟着看就行。
+        if (requested !== null && requested !== previousProviderId && (target.install.phase === 'ready' || installingPhases.has(target.install.phase))) {
+          return { ok: true, data: target.install }
+        }
         const current = effectiveProvider(target)
         if (target.install.phase === 'idle' && (!current || current.availability === 'unavailable')) {
           // 他点的是「重试」，不是「安装」：只重新读一遍。读完要装别家、或者发现没装，停在「安装」按钮等他点。
@@ -972,6 +1118,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       }
       announce(session)
       resumeInstall(session)
+      followSharedInstall(session)
       void dispatchIfReady(session)
     },
     async onToolsChanged() {
@@ -988,6 +1135,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     },
     dispose() {
       disposed = true
+      unsubscribeInstalls?.()
       session?.run?.controller.abort(new Error('已退出'))
       session = null
       listeners.clear()

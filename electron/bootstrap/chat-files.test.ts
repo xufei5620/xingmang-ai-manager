@@ -77,8 +77,13 @@ describe('adding real files to a message', () => {
       expect(said).toBe(`“${name}”不是可用的图片，请更换文件。`)
       expect(readLocalFile).not.toHaveBeenCalled()
     }
-    // Starts like one and has nothing after it.
-    expect((await add(write('坏了.png', png.subarray(0, 12)))).said).toBe('“坏了.png”不是可用的图片，请更换文件。')
+  })
+
+  it('says that a picture is damaged when it begins like one and does not go on like one', async () => {
+    const withoutEnd = Buffer.concat([Buffer.from('ffd8ffe000104a46494600010100000100010000', 'hex'), Buffer.alloc(64, 0x20)])
+    for (const [name, content] of [['坏了.png', png.subarray(0, 12)], ['传了一半.jpg', withoutEnd]] as const) {
+      expect((await add(write(name, content))).said).toBe(`“${name}”不完整或已损坏，请重新保存或更换图片。`)
+    }
   })
 
   it('takes every real picture for what it is, whatever its name says', async () => {
@@ -99,7 +104,7 @@ describe('adding real files to a message', () => {
 
   it('does not call a picture of another kind a false one', async () => {
     for (const [name, head] of [
-      ['动图.gif', 'GIF89a'], ['动图.jpg', 'GIF87a'], ['照片.heic', '\0\0\0\x18ftypheic'], ['照片.jpg', '\0\0\0\x18ftypmif1'], ['图.bmp', 'BM\x36\0\0\0\0\0\0\0'], ['扫描.tif', 'II*\0'],
+      ['动图.gif', 'GIF89a'], ['动图.jpg', 'GIF87a'], ['照片.heic', '\0\0\0\x18ftypheic'], ['照片.jpg', '\0\0\0\x18ftypmif1'], ['照片.heif', '\0\0\0\x18ftypmiaf'], ['连拍.HEIC', '\0\0\0\x18ftypheix'], ['少见.avif', '\0\0\0\x18ftyp1pic'], ['图.bmp', 'BM\x36\0\0\0\0\0\0\0'], ['扫描.tif', 'II*\0'],
     ] as const) {
       expect((await add(write(name, Buffer.concat([Buffer.from(head, 'latin1'), Buffer.alloc(32, 1)])))).said).toBe(`暂不支持“${name}”这种图片，请转换为 PNG 或 JPG 后添加。`)
     }

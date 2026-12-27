@@ -566,11 +566,11 @@ function parseDraftExtras(value: unknown): ChatDraftExtra[] {
 
 /** 正文不修剪，客户怎么写的就怎么存回去。是谁的、哪一段对话，由对话服务对着当前账号再查一遍。 */
 function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
-  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras'], '未发送文字参数')
+  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats'], '未发送文字参数')
   const owner = requirePlainObject(obj.owner, ['siteId', 'userId'], '账号参数')
   const { siteId } = owner
   if (siteId !== 'xm' && siteId !== 'api') fail('账号参数格式错误')
-  const { text, extras, unconfirmedText, unconfirmedExtras } = obj
+  const { text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats } = obj
   if (typeof text !== 'string' || text.length > 200_000) fail('未发送文字格式错误')
   if (unconfirmedText !== undefined && (typeof unconfirmedText !== 'string' || unconfirmedText.length > 200_000)) fail('未发送文字格式错误')
   return {
@@ -580,6 +580,7 @@ function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
     ...(extras !== undefined ? { extras: parseDraftExtras(extras) } : {}),
     ...(unconfirmedText !== undefined ? { unconfirmedText } : {}),
     ...(unconfirmedExtras !== undefined ? { unconfirmedExtras: parseDraftExtras(unconfirmedExtras) } : {}),
+    ...(unconfirmedRepeats !== undefined ? { unconfirmedRepeats: requireSafeIntInRange(unconfirmedRepeats, '未发送文字重复次数', 0, 1_000_000) } : {}),
   }
 }
 

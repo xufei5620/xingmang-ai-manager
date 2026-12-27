@@ -79,6 +79,7 @@ function AgentsPreview({ data, context, still }: { data: AgentsPreviewData; cont
           context.notify({ text: `${spaceAfter(nameOf(id))}已卸载`, actionLabel: '撤销', onAction: () => before && setStatus(id, before.status) })
         }}
         onLaunch={(id) => context.notify({ text: `已打开 ${nameOf(id)}` })}
+        onOpenInTerminal={(id) => context.notify({ text: `已打开 ${nameOf(id)}` })}
         onRestart={(id) => {
           setTools((current) => withStatus(current, id, { needsRestart: false }))
           context.notify({ text: `${spaceAfter(nameOf(id))}已重新打开` })

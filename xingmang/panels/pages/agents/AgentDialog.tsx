@@ -4,7 +4,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ChoiceButton, ProgressBar } from './AgentParts'
-import { describeStatus, installStepsFor, isBusy, spaceAfter } from './agents-state'
+import { describeStatus, installLabel, installStepsFor, isBusy, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -97,6 +97,7 @@ export function AgentDialog(props: AgentDialogProps) {
   const managed = 'sources' in tool ? tool : undefined
   const close = () => props.onOpenTool(undefined)
   const install = () => props.onInstall(tool.id)
+  const openInTerminal = managed?.canOpenInTerminal && <Button onClick={() => props.onOpenInTerminal(tool.id)}>在终端中打开</Button>
   const showsUninstall = confirming && status.kind === 'installed'
 
   const body = (() => {
@@ -124,14 +125,15 @@ export function AgentDialog(props: AgentDialogProps) {
     switch (status.kind) {
       case 'checking': return null
       case 'unknown': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
-      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && <Button onClick={() => props.onLaunch(tool.id)}>开始使用</Button>}<Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button></>
-      case 'not-installed': return <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />安装</Button></>
+      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && <>{openInTerminal}<Button onClick={() => props.onLaunch(tool.id)}>开始使用</Button></>}<Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button></>
+      case 'not-installed': return <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />{installLabel(status)}</Button></>
       case 'installed': return (
         <>
           {!confirming && managed?.canUninstall && <Button variant="quiet" className="agents-uninstall-button" onClick={() => setConfirming(true)}>卸载</Button>}
           {!confirming && managed?.canReinstall && <Button variant="quiet" onClick={() => props.onReinstall(tool.id)}>重新安装</Button>}
           <span className="xm-spacer" />
           {status.updateVersion && <Button onClick={() => props.onUpdate(tool.id)}>更新</Button>}
+          {openInTerminal}
           <Button variant="primary" onClick={() => props.onLaunch(tool.id)}>开始使用</Button>
         </>
       )

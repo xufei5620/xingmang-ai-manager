@@ -658,6 +658,47 @@ describe('first run journey', () => {
     expect(world.installs).toHaveLength(1)
   })
 
+  it('goes on by itself once installing another tool has put the runtime in place', async () => {
+    const { world, host, state, enqueue, finishInstall } = createWorld()
+    world.needsElevation = true
+    await state()
+    await settle()
+    await enqueue()
+    world.availability.codex = 'ready'
+    await host.onToolsChanged()
+    await settle()
+    expect((await state()).installState.phase).toBe('waiting-elevation')
+    expect(world.installs).toEqual([])
+
+    world.needsElevation = false
+    await host.onToolsChanged()
+    await settle()
+    expect((await state()).installState).toMatchObject({ providerId: 'dsh', requiresElevationConfirmation: false })
+    expect(world.installs.map(({ id }) => id)).toEqual(['dsh'])
+    await finishInstall()
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it('takes back the missing permission without installing against a refusal once none is needed', async () => {
+    const { world, host, service, state } = createWorld()
+    world.needsElevation = true
+    await state()
+    await settle()
+    await service.retryDefaultToolInstall({ elevationConfirmed: true })
+    await settle()
+    world.installs[0].done.reject(new Error('已取消管理员授权'))
+    await settle()
+    expect((await state()).installState).toMatchObject({ phase: 'failed', failureKind: 'elevation-declined' })
+
+    world.needsElevation = false
+    await host.onToolsChanged()
+    await settle()
+    const { installState, defaultTool } = await state()
+    expect(installState).toMatchObject({ phase: 'idle', failureKind: null })
+    expect(defaultTool.showInstallAction).toBe(true)
+    expect(world.installs).toHaveLength(1)
+  })
+
   it('stops before downloading when the disk is too full and shows no path', async () => {
     const { world, state } = createWorld({
       readInstallDiskSpace: async () => ({ availableBytes: gib / 4, totalBytes: 10 * gib, measuredPath: 'C:\\Users\\someone', deviceId: 1 }),

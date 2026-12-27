@@ -19,7 +19,7 @@
 .first-run-bar-text > span { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
 .first-run-bar:is(.waiting, .failed) .first-run-bar-text { flex-wrap: wrap; row-gap: 2px; min-width: 0; }
 .first-run-bar:has(> .first-run-progress) .first-run-bar-text { flex: none; }
-.first-run-stage { width: 104px; flex: none; color: var(--ink-3); white-space: nowrap; }
+.first-run-stage { width: 114px; flex: none; color: var(--ink-3); white-space: nowrap; }
 .first-run-bar .first-run-progress, .first-run-others .first-run-progress { flex: 1; height: 6px; }
 .first-run-percent { width: 40px; flex: none; text-align: right; font-size: 13px; color: var(--ink-2); }
 

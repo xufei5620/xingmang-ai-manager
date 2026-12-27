@@ -66,17 +66,21 @@ export function decodeAttachmentText(bytes: Buffer): string | null {
 }
 
 const pictureExtensions = new Set(['.png', '.jpg', '.jpeg', '.jfif', '.webp', '.gif', '.bmp', '.heic', '.heif', '.avif', '.tif', '.tiff'])
+/** Cameras name dozens of variants of this family at the beginning of the file, and new ones keep coming. */
+const highEfficiencyExtensions = new Set(['.heic', '.heif', '.avif'])
 const headBytes = 16
 
 /**
  * What a file is, by how it begins: a picture that can be added, one of a kind
- * that cannot, or something else. Customers rename files, so the name does not count.
+ * that cannot, or something else. Customers rename files, so the name does not
+ * count, except for a variant of a known family that is not in the list.
  */
-function inspectPictureHead(head: Buffer): 'usable' | 'other-kind' | null {
+function inspectPictureHead(head: Buffer, extension: string): 'usable' | 'other-kind' | null {
   const text = head.toString('latin1')
   if (text.startsWith('\x89PNG\r\n\x1a\n') || text.startsWith('\xff\xd8\xff') || (text.startsWith('RIFF') && text.startsWith('WEBP', 8))) return 'usable'
   if (/^GIF8[79]a/.test(text) || text.startsWith('II*\0') || text.startsWith('MM\0*') || /^BM[^]{4}\0{4}/.test(text)
     || /^[^]{4}ftyp(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs])/.test(text)) return 'other-kind'
+  if (text.startsWith('ftyp', 4) && highEfficiencyExtensions.has(extension)) return 'other-kind'
   return null
 }
 
@@ -124,9 +128,10 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
     const { inspectFile, readLocalFile, codec } = host ?? reject('UNSUPPORTED')
     const unreadable = (): never => reject('UNSUPPORTED', `“${name}”无法读取，可能已被移走、正被其他程序使用，或没有权限。`)
     const { size: fileSize, head } = await inspectFile(filePath, headBytes).catch(unreadable)
-    const claimsPicture = pictureExtensions.has(path.extname(filePath).toLowerCase())
+    const extension = path.extname(filePath).toLowerCase()
+    const claimsPicture = pictureExtensions.has(extension)
     if (fileSize === 0) reject('UNSUPPORTED', `“${name}”是空文件，没有内容。`)
-    const kind = inspectPictureHead(head)
+    const kind = inspectPictureHead(head, extension)
     if (claimsPicture && kind === 'other-kind') reject('UNSUPPORTED', `暂不支持“${name}”这种图片，请转换为 PNG 或 JPG 后添加。`)
     if (claimsPicture && !kind) reject('UNSUPPORTED', `“${name}”不是可用的图片，请更换文件。`)
     if (fileSize > limits.maxSingleFileBytes) {
@@ -136,7 +141,7 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
     const bytes = await readLocalFile(filePath, limits.maxSingleFileBytes).catch(unreadable)
     const picture = withoutTrailer(bytes)
     if (isImage(picture)) return readImage(picture, codec)
-    if (claimsPicture) reject('UNSUPPORTED', `“${name}”不是可用的图片，请更换文件。`)
+    if (claimsPicture) reject('UNSUPPORTED', `“${name}”不完整或已损坏，请重新保存或更换图片。`)
     const text = decodeAttachmentText(bytes)
     if (text === null) reject('UNSUPPORTED', `暂不支持添加“${name}”。请将文件放入项目文件夹，再让 AI 读取。`)
     if (!text.trim()) reject('UNSUPPORTED', `“${name}”没有内容。`)
