@@ -459,6 +459,32 @@ export default function register({ check, open }) {
     await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
   })
 
+  check('stopping a queued edit never pays for a retry that takes its place', async (page) => {
+    await openExtra(page, 'editQueued', '.canvas-edit-result')
+    // 第二下在「重试」刚画出来的那一刻就点，跟机器快慢无关。
+    const covered = await page.locator('.canvas-edit-side').evaluate(async (side) => {
+      const find = (text) => [...side.querySelectorAll('button')].find((button) => button.textContent.trim() === text)
+      const box = find('停止').getBoundingClientRect()
+      find('停止').click()
+      for (let frame = 0; frame < 120 && !find('重试'); frame += 1) await new Promise((resolve) => { requestAnimationFrame(resolve) })
+      const under = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+      find('重试').click()
+      return under?.closest('button')?.textContent.trim()
+    })
+    assert.equal(covered, '重试')
+    await page.waitForTimeout(200)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    // 停手看过了再点就算，只发一次。
+    await page.waitForTimeout(1500)
+    await page.locator('.canvas-edit-result').getByRole('button', { name: '重试' }).dblclick()
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+
+    // 没有顶替谁的，一打开就能点。
+    await openExtra(page, 'editFailed', '.canvas-edit-result')
+    await page.locator('.canvas-edit-result').getByRole('button', { name: '重试' }).click()
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+  })
+
   check('canvas assets load page by page while scrolling, not all at once', async (page) => {
     await openExtra(page, 'pagedAssets', '.canvas-assets')
     const shown = () => page.locator('.canvas-assets > button').count()

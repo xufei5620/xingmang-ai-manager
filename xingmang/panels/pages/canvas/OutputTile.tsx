@@ -3,7 +3,7 @@ import { Icon, type IconName } from '../../ui/Icon'
 import { classNames } from '../../ui/class-names'
 import { chargeLabel, spendTitle } from './generation-options'
 import { Picture } from './Picture'
-import { useSubmitOnce } from './use-submit-once'
+import { useSubmitOnceShown, type SubmitOnceShown } from './use-submit-once'
 import type { ChargeState, GenerationOutput } from './types'
 
 export interface OutputAction {
@@ -71,9 +71,11 @@ export function describeProblem(output: GenerationOutput, recovery: OutputRecove
   }
 }
 
-export function ProblemButton({ problem, blocked }: { problem: Problem; blocked: boolean }) {
-  const once = useSubmitOnce()
-  return <Button title={problem.spends ? spendTitle('重做这一张') : undefined} disabled={problem.spends && blocked} onClick={() => once(problem.onAction)}>{problem.action}</Button>
+/** `shared` 由外面给的，几个按钮合着数：它们会挪到「停止」原来的位置上。只管会扣费的。 */
+export function ProblemButton({ problem, blocked, shared }: { problem: Problem; blocked: boolean; shared?: SubmitOnceShown }) {
+  const own = useSubmitOnceShown({ replaces: false })
+  const once = problem.spends && shared ? shared : own
+  return <Button title={problem.spends ? spendTitle('重做这一张') : undefined} disabled={problem.spends && blocked} aria-disabled={!once.ready || undefined} onClick={(event) => once.submit(event, problem.onAction)}>{problem.action}</Button>
 }
 
 export function OutputTile({ output, highlighted, actions, label, ...recovery }: OutputTileProps) {

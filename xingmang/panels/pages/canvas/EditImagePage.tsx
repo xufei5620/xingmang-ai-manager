@@ -13,7 +13,7 @@ import { BlockNotice, ModelBar, pictureWork, SizePicker, SpendButton } from './G
 import { maximumPrompt } from './generation-options'
 import { MaskSurface, MaskToolbar } from './MaskEditor'
 import { describeProblem, ProblemButton } from './OutputTile'
-import { useSubmitOnce } from './use-submit-once'
+import { useSubmitOnce, useSubmitOnceSettled } from './use-submit-once'
 import type { CanvasFeatures, CropBox, EditableImage, EditBackground, EditRequest, EditTool, GenerationOptions, GenerationOutput, ImageVersion, MaskStroke } from './types'
 
 const tools: ReadonlyArray<{ tool: EditTool; icon: IconName; label: string }> = [
@@ -132,6 +132,9 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
   const available = tools.filter((item) => editToolAvailable(item.tool, features))
   const [tool, setTool] = useState<EditTool>(() => available.find((item) => item.tool === start?.tool)?.tool ?? available[0]?.tool ?? 'crop')
   const once = useSubmitOnce(cutout?.running || cropping)
+  const waiting = outputs.filter(({ status }) => status === 'running' || status === 'queued').length
+  // 停下以后写着「停止」的那一条没了，下面的「重试」正好挪到它的位置上。
+  const retryOnce = useSubmitOnceSettled(`${waiting > 0}${outputs.filter(({ status }) => status !== 'running' && status !== 'queued').map(({ id, status }) => ` ${id} ${status}`).join('')}`)
   const [prompts, setPrompts] = useState<Partial<Record<EditTool, string>>>(start?.prompts ?? {})
   const imageId = image?.id
   const [kept, setKept] = useState<EditMarks>({ imageId, strokes: start?.strokes ?? [], sides: [], crop: start?.crop })
@@ -193,7 +196,6 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
     else if (tool === 'extend') onSubmit({ tool, prompt: text, sides })
     else if (tool === 'angle') onSubmit({ tool, ...angle })
   }
-  const waiting = outputs.filter(({ status }) => status === 'running' || status === 'queued').length
   const incomplete = (tool === 'mask' && (strokes.length === 0 || !prompt.trim())) || (tool === 'background' && !prompt.trim() && !backgroundId) || (tool === 'extend' && sides.length === 0)
 
   function generateButton(task: 'mask' | 'edit') {
@@ -290,7 +292,7 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
             {waiting > 0 && <div className="canvas-card canvas-edit-result" role="status"><span className="canvas-spin"><Icon name="loader-circle" size={18} /></span><b>正在生成，还有 {waiting} 张</b><Button small onClick={onStop}>停止</Button></div>}
             {outputs.map((output) => {
               const problem = describeProblem(output, { blocked: options.block !== undefined, onRetry: () => onRetry(output.id), ...(describing ? { onEditPrompt: () => side.current?.querySelector('textarea')?.focus() } : { editLabel: '更换图片', onEditPrompt: onPickImage }), onRecharge: options.onRecharge, onCheck: () => onCheck(output.id) })
-              return problem && <div key={output.id} className="canvas-card canvas-edit-result" role="status"><Icon name={problem.icon} size={20} /><span><b>{problem.title}</b><small>{problem.detail}</small></span><ProblemButton problem={problem} blocked={options.block !== undefined} /></div>
+              return problem && <div key={output.id} className="canvas-card canvas-edit-result" role="status"><Icon name={problem.icon} size={20} /><span><b>{problem.title}</b><small>{problem.detail}</small></span><ProblemButton problem={problem} blocked={options.block !== undefined} shared={retryOnce} /></div>
             })}
           </ScrollArea>
         </div>
