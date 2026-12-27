@@ -5,6 +5,7 @@ import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, s
 import { ask, findOperationNode, findOutput, isSameDocument, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
+const mostUnanswered = 20
 
 interface Problem {
   readonly code: string
@@ -91,8 +92,9 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   let revision = opened?.revision ?? 0
   /** 盘上那份应该是什么样：上次读到、或者上次存成的。 */
   let lastStored = opened?.document
-  /** 交出去了、没等到说存成了的那一份：可能已经写进去了，只是回话没收到。 */
-  let unanswered: CanvasBoardDocument | undefined
+  /** 交出去了、没等到说存成了的那几份：可能已经写进去了，只是回话没收到，或者写完那一刻盘被拔了。 */
+  let unanswered: readonly CanvasBoardDocument[] = []
+  let folderGone = false
   let dirty = false
   let writing = false
   let failure: string | undefined
@@ -132,7 +134,15 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   function startFrom(created: CanvasProjectSnapshot): void {
     revision = created.revision
     lastStored = created.document
-    unanswered = undefined
+    unanswered = []
+    folderGone = false
+  }
+
+  /** 盘拔着的时候一直存不进去，只记刚拔的那一次：接着画的每一笔都记，会把真写进去的那一份挤掉。 */
+  function noteUnanswered(document: CanvasBoardDocument, code: string): void {
+    const gone = code === 'FOLDER_NOT_READY'
+    if (code !== 'CHANGED_ELSEWHERE' && !(gone && folderGone)) unanswered = [...unanswered, document].slice(-mostUnanswered)
+    folderGone = gone
   }
 
   /** `turnsFrom` 是换编号以前那一张：没查清的生成跟着走，再做之前才认得出来、先问客户。 */
@@ -147,11 +157,8 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     const { projectId } = snapshot
     if (!projectId) return null
     if (!dirty) return projectId
-    // 两份改过的次数可能正好一样，光凭次数会盖掉盘上那份。文件夹什么时候换的这里不一定知道（客户不在画布页、
-    // 消息还没到），所以每次存之前都先看盘上是哪一份。
-    const found = await compare(projectId)
-    if (closed) return null
-    if (found !== 'same' && found !== 'missing') return noteFailure(found)
+    // 直接交出去，不先读一遍：窗口说没就没的时候，只有当场交出去的这一笔还能存上。盘上是不是另一份，
+    // 主进程写之前那一刻按内容对。
     dirty = false
     writing = true
     const document = savedDocument(snapshot.history.present)
@@ -160,7 +167,8 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     if (saved.ok) {
       revision = saved.data.revision
       lastStored = document
-      unanswered = undefined
+      unanswered = []
+      folderGone = false
       failure = undefined
       // 没有要改的也说一声：外面数着还有几个没存上的。
       set({ saveProblem: undefined })
@@ -172,9 +180,9 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
       set({ projectId: undefined })
       return writeOnce(true, projectId)
     }
-    if (saved.error.code !== 'CHANGED_ELSEWHERE') unanswered = document
+    noteUnanswered(document, saved.error.code)
     // 盘上其实就是上次交出去的那一份：接着存，不算两份，也不用多出一张。
-    else if (!again && await compare(projectId) === 'same') return writeOnce(true)
+    if (saved.error.code === 'CHANGED_ELSEWHERE' && !again && await compare(projectId) === 'same') return writeOnce(true)
     return noteFailure(saved.error)
   }
 
@@ -185,15 +193,20 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   async function compare(projectId: string): Promise<'same' | 'missing' | Problem> {
     const read = await ask(() => options.api().openProject({ projectId }))
     if (!read.ok) return read.error.code === 'NOT_FOUND' ? 'missing' : read.error
-    if (!isSameDocument(read.data.document, lastStored) && !isSameDocument(read.data.document, unanswered)) return changedElsewhere
-    // 只改过名字、删了又拿回来的，内容没变，接着它的次数往下存。
+    const { document } = read.data
+    if (![lastStored, ...unanswered].some((ours) => isSameDocument(document, ours))) return changedElsewhere
+    // 没等到回话的那一份其实存上了的，接着它往下存。
     revision = read.data.revision
+    lastStored = document
+    unanswered = []
     return 'same'
   }
 
   async function recheck(): Promise<void> {
     const { projectId } = snapshot
     if (closed || !projectId) return
+    // 有没存的直接存，盘上是另一份主进程会说。
+    if (dirty) return void await writeOnce()
     const found = await compare(projectId)
     if (found !== 'same' && found !== 'missing' && isAnotherCopy(found)) {
       dirty = true
@@ -282,7 +295,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
         if (!projectId || closed) return null
         const result = await ask(() => options.api().renameProject({ projectId, name }))
         if (!result.ok) return result.error.customerMessage
-        revision = result.data.revision
+        // 改的只是名字。回来的 revision 不能接过来：万一盘上是另一份，下一次存就把它盖掉了。
         set({ name })
         return null
       })

@@ -6,7 +6,7 @@ import { assertRecoveryPath, recoveryDirectoryExists } from '../recovery-files'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type { CanvasBoardDocument } from '../ui-bridge/core/canvas-contract'
 import {
-  duplicateCanvasName, isCanvasBoardDocument, isCanvasProjectName, maximumCanvasProjectBytes, nextCanvasName, readStoredCanvasProject,
+  canvasRevision, duplicateCanvasName, isCanvasBoardDocument, isCanvasProjectName, maximumCanvasProjectBytes, nextCanvasName, readStoredCanvasProject,
   type StoredCanvasProject,
 } from './canvas-document'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
@@ -130,17 +130,13 @@ export function createCanvasBoardStore(options: { readonly shelf: CanvasShelf; n
     })
   }
 
-  /** `baseRevision` 给了就要跟盘上的一致，不一致说明另一处已经存过更新的，不盖。 */
   async function change(
     folder: CanvasFolder, projectId: string, update: (project: StoredCanvasProject) => Partial<StoredCanvasProject>,
-    settings: { readonly baseRevision?: number; readonly touch?: boolean } = {},
+    settings: { readonly touch?: boolean } = {},
   ): Promise<StoredCanvasProject> {
     return folder.change(async (root) => {
       const file = filePath(root, projectId)
       const { project } = required(await readKeptJson(file, format(projectId)))
-      if (settings.baseRevision !== undefined && project.revision !== settings.baseRevision) {
-        throw new CanvasFailure('CHANGED_ELSEWHERE', canvasMessages.projectChanged)
-      }
       const next: StoredCanvasProject = {
         ...project, ...update(project), revision: project.revision + 1,
         updatedAt: settings.touch === false ? project.updatedAt : timestamp(),
@@ -163,11 +159,13 @@ export function createCanvasBoardStore(options: { readonly shelf: CanvasShelf; n
     open: async (folder: CanvasFolder, projectId: string) => live(await folder.read(async (root) => (
       required(await readKeptJson(filePath(root, projectId), format(projectId)))
     ))),
+    /** `baseRevision` 是界面以为盘上放着的那一份。拿着锁、写之前那一刻才对，不一样说明是另一份，不盖。 */
     async save(folder: CanvasFolder, projectId: string, baseRevision: number, document: CanvasBoardDocument) {
       return change(folder, projectId, (project) => {
         live({ project, fromBackup: false })
+        if (canvasRevision(project.document) !== baseRevision) throw new CanvasFailure('CHANGED_ELSEWHERE', canvasMessages.projectChanged)
         return { document }
-      }, { baseRevision })
+      })
     },
     rename: (folder: CanvasFolder, projectId: string, name: string) => change(folder, projectId, (project) => {
       live({ project, fromBackup: false })
