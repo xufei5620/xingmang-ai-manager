@@ -78,7 +78,7 @@ function ShortcutSettings({ platform }: DevicePageProps) {
   return <KeyboardPage platform={platform} />
 }
 
-export const generalSettings = defineSettingsPage({ section: 'general', requires: ['settings'], Page: GeneralSettings })
-export const appearanceSettings = defineSettingsPage({ section: 'appearance', requires: ['settings'], Page: AppearanceSettings })
-export const networkSettings = defineSettingsPage({ section: 'network', requires: ['settings'], Page: NetworkSettings })
-export const shortcutSettings = defineSettingsPage({ section: 'shortcuts', requires: ['settings'], Page: ShortcutSettings })
+export const generalSettings = defineSettingsPage({ section: 'general', requires: ['settings'], worksSignedOut: true, Page: GeneralSettings })
+export const appearanceSettings = defineSettingsPage({ section: 'appearance', requires: ['settings'], worksSignedOut: true, Page: AppearanceSettings })
+export const networkSettings = defineSettingsPage({ section: 'network', requires: ['settings'], worksSignedOut: true, Page: NetworkSettings })
+export const shortcutSettings = defineSettingsPage({ section: 'shortcuts', requires: ['settings'], worksSignedOut: true, Page: ShortcutSettings })

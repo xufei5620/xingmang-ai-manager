@@ -25,7 +25,9 @@ function installFakeBridge() {
     { deviceSessionId: 'other', current: false, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', lastActiveAt: new Date().toISOString() },
   ]
   let pendingNewPasswordSetup = setup.pendingNewPasswordSetup ?? false
-  const session = () => ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
+  let offline = setup.offline ?? false
+  const restoring = () => ({ authenticated: false, sessionRevision: 0, account: null, restoring: { siteId: 'xm', accountUserId: 7, retrying: true, customerMessage: '暂时连不上账号服务' }, pendingTwoFactor: null, expiredNotice: null, capabilities })
+  const session = () => offline ? restoring() : ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
   let snapshot = {
@@ -88,7 +90,12 @@ function installFakeBridge() {
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
-    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), restartApp: record('restartApp', async () => ok({ restarting: true })), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), retrySignIn: record('retrySignIn', async () => {
+      if (!setup.networkBack) return ok({ signedIn: false })
+      offline = false
+      emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
+      return ok({ signedIn: true })
+    }), restartApp: record('restartApp', async () => ok({ restarting: true })), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
     // 没有账号那一栏时，设置一打开先停在订单上。
     billing: {
       getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet,
@@ -167,7 +174,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { capabilities, emit, calls, conversation, setFolder, setUpdate, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
+  window.fakeHost = { capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
 }
 
 export default function register({ check, open }) {
@@ -598,6 +605,31 @@ export default function register({ check, open }) {
     assert.ok(button.y + button.height <= submit.y, 'the message must not run under the sign-in button')
     await reopen.click()
     assert.equal((await called(page, 'restartApp')).length, 2)
+  })
+
+  check('opening without a network still reaches the settings of this computer and signs in once it is back', async (page) => {
+    await openHost(page, { offline: true })
+    await page.locator('.composer').getByText('暂时无法连接').first().waitFor()
+    assert.equal(await page.getByText('正在读取可用的 AI').count(), 0)
+    await page.context().setOffline(true)
+    await page.locator('.composer').getByText('网络已断开').first().waitFor()
+    await page.context().setOffline(false)
+
+    await page.locator('.composer').getByRole('button', { name: '重试' }).click()
+    await page.getByText('仍无法连接，请检查网络后重试').waitFor()
+
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'settings' }))
+    await settings(page).getByRole('heading', { name: '通用设置' }).waitFor()
+    for (const name of ['外观设置', '网络设置', '版本更新']) assert.equal(await settings(page).getByRole('button', { name, exact: true }).count(), 1)
+    for (const name of [/账号资料/, 'API Key', '对话偏好', '数据隐私', '订单发票']) assert.equal(await settings(page).getByRole('button', { name }).count(), 0)
+    await settings(page).getByRole('button', { name: '网络设置', exact: true }).click()
+
+    await page.evaluate(() => { window.fakeHost.networkBack(); void window.xingmangUi.window.retrySignIn() })
+    // 连上以后接着看这一页，跟账号有关的几页也回来了。
+    await settings(page).getByRole('button', { name: /账号资料/ }).waitFor()
+    await settings(page).getByRole('heading', { name: '网络设置' }).waitFor()
+    await settings(page).getByRole('button', { name: '关闭' }).click()
+    assert.equal(await page.getByText('暂时无法连接').count(), 0)
   })
 
   check('switching accounts asks first while a conversation is being answered', async (page) => {

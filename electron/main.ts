@@ -3518,6 +3518,7 @@ if (!hasSingleInstanceLock) {
         mainRendererRelease?.reportActivity(activity.busy, work)
       },
       relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      retrySignIn: () => accountRestoreRetry.retryNow(),
       account: {
         realmAccounts: accounts,
         credentialsStore: (siteId) => ensureBusiness(siteId).accountCredentialStore,

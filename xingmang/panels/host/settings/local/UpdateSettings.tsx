@@ -80,4 +80,4 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
   )
 }
 
-export const updateSettings = defineSettingsPage({ section: 'updates', requires: ['updates', 'settings'], Page: UpdateSettings })
+export const updateSettings = defineSettingsPage({ section: 'updates', requires: ['updates', 'settings'], worksSignedOut: true, Page: UpdateSettings })

@@ -70,14 +70,15 @@ export function isSettingsSectionOpen(id: SettingsSectionId, openFeatures: OpenF
   return openFeatures.has(settingsSections[id].feature)
 }
 
-export function matchSettings(openFeatures: OpenFeatures, query: string): SettingsMatches {
+/** `only` 有时只列这几页：没登录、没有网络时，跟账号有关的打不开。 */
+export function matchSettings(openFeatures: OpenFeatures, query: string, only?: ReadonlySet<SettingsSectionId>): SettingsMatches {
   const wanted = query.trim().toLowerCase()
   const matches = (id: SettingsSectionId) => {
     const { label, keywords } = settingsSections[id]
-    return isSettingsSectionOpen(id, openFeatures) && (label.toLowerCase().includes(wanted) || keywords.toLowerCase().includes(wanted))
+    return isSettingsSectionOpen(id, openFeatures) && (only?.has(id) ?? true) && (label.toLowerCase().includes(wanted) || keywords.toLowerCase().includes(wanted))
   }
   return {
     groups: groups.map(({ title, ids }) => ({ title, ids: ids.filter(matches) })).filter(({ ids }) => ids.length > 0),
-    invite: wanted !== '' && openFeatures.has('invite') && inviteKeywords.includes(wanted),
+    invite: wanted !== '' && only === undefined && openFeatures.has('invite') && inviteKeywords.includes(wanted),
   }
 }

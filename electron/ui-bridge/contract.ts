@@ -67,6 +67,8 @@ export interface UiWindowService {
   getState(): Promise<UiResult<UiWindowState, 'UNAVAILABLE'>>
   minimize(): Promise<UiResult<{ readonly minimized: true }, 'UNAVAILABLE'>>
   /** 重新打开星芒。还有事没做完时先问，客户取消给 `restarting: false`。 */
+  /** 上次的登录还留着、只是连不上时，马上再试一次，不等下一次自动重试。 */
+  retrySignIn(): Promise<UiResult<{ readonly signedIn: boolean }, 'UNAVAILABLE'>>
   restartApp(): Promise<UiResult<{ readonly restarting: boolean }, 'UNAVAILABLE'>>
   toggleMaximize(): Promise<UiResult<{ readonly maximized: boolean }, 'UNAVAILABLE'>>
   close(): Promise<UiResult<{ readonly closed: true }, 'UNAVAILABLE'>>
@@ -160,6 +162,7 @@ export const uiBridgeInvokeChannels = {
   chatStopVoiceInput: 'xingmang-ui:chat.stopVoiceInput',
   windowGetState: 'xingmang-ui:window.getState',
   windowMinimize: 'xingmang-ui:window.minimize',
+  windowRetrySignIn: 'xingmang-ui:window.retrySignIn',
   windowRestartApp: 'xingmang-ui:window.restartApp',
   windowToggleMaximize: 'xingmang-ui:window.toggleMaximize',
   windowClose: 'xingmang-ui:window.close',

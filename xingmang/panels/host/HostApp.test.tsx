@@ -70,7 +70,10 @@ describe('panels 1.0 host entry', () => {
 
   it('tells the customer when the last sign-in is waiting for the network', () => {
     const html = draw({ ...signedIn, phase: 'restoring', accountName: '正在登录', accountUserId: null, balance: null, restoringMessage: '网络恢复后会自动登录' })
-    expect(html).toContain('网络恢复后会自动登录')
+    expect(html).toContain('连上后自动登录')
     expect(html).toContain('正在登录')
+    expect(html).not.toContain('正在读取可用的 AI')
+    expect(html).not.toContain('正在读取余额')
+    expect(html.match(/>重试</g)).toHaveLength(2)
   })
 })

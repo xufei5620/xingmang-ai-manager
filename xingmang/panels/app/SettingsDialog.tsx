@@ -11,6 +11,8 @@ import { isSettingsSectionOpen, matchSettings, settingsSections, type SettingsSe
 interface SettingsDialogProps {
   section: SettingsSectionId
   openFeatures: OpenFeatures
+  /** 只列这几页。不写就是开放了的都列。 */
+  onlySections?: ReadonlySet<SettingsSectionId>
   account: { name: string, avatarUrl?: string }
   onOpen(section: SettingsSectionId): void
   onInvite(): void
@@ -23,11 +25,11 @@ const fullWidth = 1140
 const navigationWidth = 236
 
 /** 换页时外框不重画，只换右边，所以每一页只画自己的内容。 */
-export function SettingsDialog({ section, openFeatures, account, onOpen, onInvite, onClose, children }: SettingsDialogProps) {
+export function SettingsDialog({ section, openFeatures, onlySections, account, onOpen, onInvite, onClose, children }: SettingsDialogProps) {
   const [query, setQuery] = useState('')
-  const everything = matchSettings(openFeatures, '')
-  const matches = matchSettings(openFeatures, query)
-  const profileOpen = isSettingsSectionOpen('profile', openFeatures)
+  const everything = matchSettings(openFeatures, '', onlySections)
+  const matches = matchSettings(openFeatures, query, onlySections)
+  const profileOpen = isSettingsSectionOpen('profile', openFeatures) && (onlySections?.has('profile') ?? true)
   // 只开放了一页时，左边一列就剩一个点了没变化的按钮，不如不画。
   const navigable = profileOpen || everything.groups.flatMap(({ ids }) => ids).length > 1
 

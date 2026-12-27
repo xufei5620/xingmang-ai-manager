@@ -85,6 +85,7 @@ const uiBridgeInvokeChannels = {
   chatStopVoiceInput: 'xingmang-ui:chat.stopVoiceInput',
   windowGetState: 'xingmang-ui:window.getState',
   windowMinimize: 'xingmang-ui:window.minimize',
+  windowRetrySignIn: 'xingmang-ui:window.retrySignIn',
   windowRestartApp: 'xingmang-ui:window.restartApp',
   windowToggleMaximize: 'xingmang-ui:window.toggleMaximize',
   windowClose: 'xingmang-ui:window.close',
@@ -370,6 +371,7 @@ const api: XingmangUiApi = {
   window: {
     getState: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowGetState),
     minimize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowMinimize),
+    retrySignIn: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowRetrySignIn),
     restartApp: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowRestartApp),
     toggleMaximize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowToggleMaximize),
     close: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowClose),

@@ -166,6 +166,7 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
 
   handle(uiBridgeInvokeChannels.windowGetState, () => windowService.getState())
   handle(uiBridgeInvokeChannels.windowMinimize, () => windowService.minimize())
+  handle(uiBridgeInvokeChannels.windowRetrySignIn, () => windowService.retrySignIn())
   handle(uiBridgeInvokeChannels.windowRestartApp, () => windowService.restartApp())
   handle(uiBridgeInvokeChannels.windowToggleMaximize, () => windowService.toggleMaximize())
   handle(uiBridgeInvokeChannels.windowClose, () => windowService.close())

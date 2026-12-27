@@ -106,6 +106,32 @@ describe('account restore retry', () => {
     expect(timer.pending().map((entry) => entry.ms)).toEqual([120_000])
   })
 
+  it('tries at once when asked, joins an attempt that is already running, and starts the backoff over', async () => {
+    const timer = manualTimer()
+    let stalled = true
+    let finish!: (result: boolean) => void
+    const restore = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
+    const retry = createAccountRestoreRetry({ restore, stalled: () => stalled, setTimer: timer.setTimer, clearTimer: timer.clearTimer })
+    retry.schedule()
+    const first = retry.retryNow()
+    const second = retry.retryNow()
+    expect(timer.pending()).toEqual([])
+    expect(restore).toHaveBeenCalledOnce()
+    finish(false)
+    expect(await Promise.all([first, second])).toEqual([false, false])
+    const third = retry.retryNow()
+    finish(false)
+    await third
+    expect(timer.pending().map((entry) => entry.ms)).toEqual([30_000])
+    const last = retry.retryNow()
+    stalled = false
+    finish(true)
+    expect(await last).toBe(true)
+    expect(timer.pending()).toEqual([])
+    expect(await retry.retryNow()).toBe(false)
+    expect(restore).toHaveBeenCalledTimes(3)
+  })
+
   it('never touches the account again after quitting starts', async () => {
     const timer = manualTimer()
     const restore = vi.fn(async () => true)
