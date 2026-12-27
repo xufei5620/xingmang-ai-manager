@@ -403,6 +403,126 @@ describe('keeping things as they are', () => {
   })
 })
 
+describe('files that were left out of it', () => {
+  async function halfWritten(): Promise<{ groupId: string; leftover: string }> {
+    const { groupId } = await adoptOnce(true)
+    await losePower(groupId, project)
+    const { operations } = JSON.parse(fs.readFileSync(journalOf(groupId), 'utf8'))
+    const { temporary } = operations.find((operation: { path: string }) => operation.path === 'extra.css')
+    fs.writeFileSync(path.join(project, temporary), 'ne')
+    return { groupId, leftover: temporary }
+  }
+
+  it.each(['the customer filled in the rest', 'the customer kept things as they are'])('clears the half-written copy it noted down, and no other, once %s', async (how) => {
+    const { groupId, leftover } = await halfWritten()
+    const lookalike = '.0f8fad5b-d9cb-469f-a165-70867728950e.xingmang.tmp'
+    fs.writeFileSync(path.join(project, lookalike), 'not ours')
+    fs.writeFileSync(path.join(project, 'extra.css'), how.includes('rest') ? 'new' : 'mine')
+    restart()
+    if (how.includes('kept')) {
+      let keepNoticeId = ''
+      await vi.waitFor(async () => {
+        const group = await view(groupId)
+        expect(group.unrestoredReason).toBe('changed')
+        keepNoticeId = group.unrestoredNoticeId ?? ''
+      }, { timeout: 3000 })
+      expect(fs.existsSync(path.join(project, leftover))).toBe(true)
+      data(await service.undoAdoption({ groupId, keepNoticeId }))
+    }
+    await view(groupId)
+    await vi.waitFor(() => expect(fs.existsSync(path.join(project, leftover))).toBe(false), { timeout: 3000 })
+    expect(readFiles(project)).toEqual({ [lookalike]: 'not ours', 'extra.css': how.includes('rest') ? 'new' : 'mine', 'index.html': 'new' })
+  })
+
+  it('lets the next version be adopted after keeping things as they are', async () => {
+    const { groupId } = await halfWritten()
+    fs.writeFileSync(path.join(project, 'extra.css'), 'mine')
+    restart()
+    await vi.waitFor(async () => expect((await view(groupId)).unrestoredReason).toBe('changed'), { timeout: 3000 })
+    data(await service.undoAdoption({ groupId, keepNoticeId: (await view(groupId)).unrestoredNoticeId }))
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
+    // 客户改过的照样要问，不会因为销了账就直接盖掉。
+    expect(preview.conflicts.map(({ relativePath }) => relativePath)).toEqual(['extra.css'])
+    expect(data(await service.adopt({ previewId: preview.previewId, conflictChoices: { 'extra.css': 'new' } }))).toMatchObject({ adoption: { version: 1 } })
+    expect(readFiles(project)).toEqual(finished)
+  })
+
+  it('opens the kept file in the folder it was kept in, not one of the same name in the new folder', async () => {
+    const { groupId, away, saved } = await savedElsewhere()
+    fs.writeFileSync(path.join(away, 'extra.css'), 'mine')
+    fs.renameSync(away, project)
+    await vi.waitFor(async () => expect((await view(groupId)).earlierFolder?.reason).toBe('changed'), { timeout: 3000 })
+    expect(data(await service.undoAdoption({ groupId, earlierFolder: true }))).toMatchObject({ restored: 1, kept: ['extra.css'] })
+    const ask = { groupId, relativePath: 'extra.css', kept: true }
+    expect(data(await service.locate(ask))).toEqual({ path: path.join(project, 'extra.css'), kind: 'file' })
+    expect(data(await service.locate({ groupId, relativePath: 'extra.css' }))).toEqual({ path: path.join(saved, 'extra.css'), kind: 'file' })
+    // 只认结果窗口里列着的。
+    expect((await service.locate({ ...ask, relativePath: 'index.html' })).ok).toBe(false)
+    fs.renameSync(project, away)
+    fs.mkdirSync(project)
+    expect((await service.locate(ask)).ok).toBe(false)
+  })
+})
+
+describe('files that cannot be read', () => {
+  /** 被别的软件独占打开的样子：一读就报 EBUSY。 */
+  function lockFile(name: string): { release(): void } {
+    const open = fs.promises.open.bind(fs.promises)
+    const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (file, ...rest) => {
+      if (String(file) === path.join(project, name)) throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+      return open(file, ...rest)
+    })
+    return { release: () => spy.mockRestore() }
+  }
+
+  it.each(['the folder in use', 'the folder left behind'])('says the file may be in use, refuses to delete, and trying again is no consent to go back, in %s', async (where) => {
+    let groupId: string
+    const isHome = where === 'the folder in use'
+    if (isHome) {
+      groupId = (await adoptOnce(true)).groupId
+      await losePower(groupId, project)
+      fs.writeFileSync(path.join(project, 'extra.css'), 'mine')
+    } else {
+      const left = await savedElsewhere()
+      groupId = left.groupId
+      fs.writeFileSync(path.join(left.away, 'extra.css'), 'mine')
+      fs.renameSync(left.away, project)
+    }
+    const held = async (): Promise<unknown> => {
+      const group = await view(groupId)
+      return isHome ? group.unrestoredReason : group.earlierFolder?.reason
+    }
+    const again = isHome ? { groupId } : { groupId, earlierFolder: true }
+    const lock = lockFile('extra.css')
+    try {
+      if (isHome) restart()
+      await vi.waitFor(async () => expect(await held()).toBe('busy'), { timeout: 3000 })
+      data(await service.previewDeletion({ groupId }))
+      expect((await service.deleteGroup({ groupId })).ok).toBe(false)
+      const retried = await service.undoAdoption(again)
+      expect(retried.ok ? retried.data.blocked.length : retried.error.code).toEqual(isHome ? 'STORAGE_FAILED' : 2)
+    } finally {
+      lock.release()
+    }
+    // 松开以后先重看一遍，看出客户改过，换成请客户定。文件还一个都没动。
+    expect(data(await service.undoAdoption(again))).toMatchObject({ restored: 0, kept: [], blocked: [] })
+    expect(await held()).toBe('changed')
+    expect(readFiles(project)).toEqual({ 'extra.css': 'mine', 'index.html': 'new' })
+    expect(data(await service.undoAdoption(again))).toMatchObject({ restored: 1, kept: ['extra.css'] })
+    expect(readFiles(project)).toEqual({ 'extra.css': 'mine', 'index.html': 'old' })
+  })
+
+  it('does not say the folder is missing when only the record is damaged, and says what can be done', async () => {
+    const { groupId } = await adoptOnce(true)
+    await losePower(groupId, project)
+    fs.writeFileSync(journalOf(groupId), '{')
+    restart()
+    expect((await lookAgain(groupId)).folder.missing).toBe(false)
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
+    expect(await service.adopt({ previewId: preview.previewId })).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('写入记录已损坏') } })
+  })
+})
+
 describe('trouble while putting an old folder right', () => {
   it('names only the file that is in use, and refuses to delete its backup', async () => {
     const { groupId } = await adoptOnce(true)

@@ -206,6 +206,17 @@ describe('the group chat page on real data', () => {
     expect(toasts).toEqual([{ text: '已保留现状' }])
   })
 
+  it('opens a kept file as one left by the last undo, and stays quiet when the customer still has to decide', async () => {
+    const waiting = { ...group, unrestoredFiles: ['a.css'], unrestoredReason: 'changed' as const, unrestoredNoticeId: 'e1e1e1e1e1e1' }
+    const undoAdoption = vi.fn(async () => ok({ restored: 0, kept: [] as string[], blocked: [] as string[], group: waiting }))
+    const showInFolder = vi.fn(async () => ok({ shown: true as const }))
+    const live = await open(createDomain({ undoAdoption, showInFolder }).domain)
+    await live.undo(group.groupId)
+    expect(toasts).toEqual([])
+    await live.showKept(group.groupId, 'a.css')
+    expect(showInFolder).toHaveBeenCalledWith({ groupId: group.groupId, relativePath: 'a.css', kept: true })
+  })
+
   it('can stop while something else is being submitted', async () => {
     const stop = vi.fn(async () => ok({ stopped: ['codex'], unconfirmed: [], group }))
     const live = await open(createDomain({ stop, followUp: () => new Promise(() => undefined) }).domain)

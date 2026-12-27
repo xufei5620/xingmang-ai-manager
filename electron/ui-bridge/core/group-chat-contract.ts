@@ -210,6 +210,8 @@ export interface GroupChatShowInFolderInput {
   readonly relativePath?: string
   /** 看的是哪一版存着的文件；不写就是项目里现在那一份。 */
   readonly version?: GroupChatVersionRef
+  /** 上一次撤销或改回以后，因为客户改过而留着的文件。它可能在以前的文件夹里，不在现在用的这个。 */
+  readonly kept?: true
 }
 
 export interface GroupChatInspectFolderInput {

@@ -123,13 +123,15 @@ export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInp
 
 export function parseShowInFolderInput(value: unknown): GroupChatShowInFolderInput {
   const input = record(value)
-  const { relativePath } = input
+  const { relativePath, kept } = input
   if (relativePath !== undefined && !isSafeRelativePath(relativePath)) return fail()
   if (input.version !== undefined && relativePath === undefined) return fail()
+  if (kept !== undefined && (kept !== true || relativePath === undefined || input.version !== undefined)) return fail()
   return {
     groupId: parseGroupId(input.groupId),
     ...(relativePath === undefined ? {} : { relativePath }),
     ...(input.version === undefined ? {} : { version: references([input.version])[0] }),
+    ...(kept ? { kept } : {}),
   }
 }
 

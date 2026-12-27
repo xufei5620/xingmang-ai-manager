@@ -28,7 +28,7 @@ export const groupChatDomain = defineUiDomain<GroupChatDomainService>()({
     listFolders: { log: 'quiet-success', input: 'none' },
     chooseFolder: { log: 'normal', input: 'none' },
     chooseImages: { log: 'normal', input: checked(['attached'], parseChooseImagesInput) },
-    showInFolder: { log: 'secret', input: checked(['groupId', 'relativePath', 'version'], parseShowInFolderInput) },
+    showInFolder: { log: 'secret', input: checked(['groupId', 'relativePath', 'version', 'kept'], parseShowInFolderInput) },
     getSnapshot: { log: 'quiet-success', input: 'none' },
     listMembers: { log: 'quiet-success', input: 'none' },
     inspectFolder: { log: 'quiet-success', input: checked(['folderId'], parseInspectFolderInput) },
