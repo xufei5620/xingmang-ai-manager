@@ -11,6 +11,7 @@ import { RemoteFeatureOffError } from '../../remote-features'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MailEvent } from '../../ui-bridge/core/mail-contract'
 import { mailDomain } from '../../ui-bridge/domains/mail'
+import { until } from '../../until.test-support'
 import { createDomainFixture } from './domain-fixture.test-support'
 import { createMailDomainRuntime, createMailRuntime, describeReminder } from './mail'
 import * as connected from './registry'
@@ -64,7 +65,7 @@ async function createFixture() {
   })
   const events: MailEvent[] = []
   runtime.service.subscribe((event) => { events.push(event) })
-  await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
+  await until(async () => expect((await runtime.service.getState()).ok).toBe(true))
   async function beginSwitch(): Promise<void> {
     isSwitching = true
     await runtime.quiesce?.()
@@ -95,7 +96,7 @@ async function createFixture() {
     async switchTo(next: UiAccountLease | null) {
       await beginSwitch()
       finishSwitch(next)
-      if (next) await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
+      if (next) await until(async () => expect((await runtime.service.getState()).ok).toBe(true))
     },
     renew(next: UiAccountLease) {
       const previous = lease
@@ -103,7 +104,7 @@ async function createFixture() {
       runtime.accountChanged?.({ lease: next, previous, userChanged: false })
     },
     async finish() {
-      await vi.waitFor(() => expect(runtime.activeWork?.()).toEqual([{ label: '邮件汇报', count: 0, mayCost: false }]), { timeout: 5_000 })
+      await until(() => expect(runtime.activeWork?.()).toEqual([{ label: '邮件汇报', count: 0, mayCost: false }]))
     },
   }
 }
@@ -125,7 +126,7 @@ describe('mail runtime', () => {
     expect(fixture.runtime.activeWork?.()).toMatchObject([{ label: '邮件汇报', count: 1 }])
     changed.mockClear()
     await fixture.finish()
-    await vi.waitFor(() => expect(changed).toHaveBeenCalledWith(null))
+    await until(() => expect(changed).toHaveBeenCalledWith(null))
     stopListening()
     expect(await fixture.runtime.messages!.read()).toMatchObject([{ category: 'task', detail: '汇报已生成，2 封待回复', target: { page: 'mail' } }])
     const { reports } = unwrap(await service.getState())
@@ -167,11 +168,11 @@ describe('mail runtime', () => {
       }),
     } as unknown as UiDomainEnvironment
     const runtime = createMailRuntime(environment, { ...resolveUnattendedParts(environment), openSocket: mailbox.openSocket })
-    await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
+    await until(async () => expect((await runtime.service.getState()).ok).toBe(true))
     unwrap(await runtime.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential }))
     expect(unwrap(await runtime.service.getState()).aiOptions.filter(({ available }) => available).map(({ family }) => family)).toEqual(['deepseek', 'claude'])
     unwrap(await runtime.service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
-    await vi.waitFor(async () => expect(unwrap(await runtime.service.getState()).reports).toMatchObject([{ status: 'ready', pendingReplyCount: 1 }]))
+    await until(async () => expect(unwrap(await runtime.service.getState()).reports).toMatchObject([{ status: 'ready', pendingReplyCount: 1 }]))
     expect(asked).toMatchObject([{ group: 'default', model: 'deepseek-v3', content: expect.stringContaining('茶杯 1') as string }])
     expect(asked[0]!.content).not.toContain('chen@example.test')
     runtime.dispose?.()
@@ -192,7 +193,7 @@ describe('mail runtime', () => {
     await fixture.connect()
     fixture.model.answer = () => 'hang'
     unwrap(await fixture.runtime.service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
-    await vi.waitFor(() => expect(fixture.model.calls).toHaveLength(1))
+    await until(() => expect(fixture.model.calls).toHaveLength(1))
     expect(fixture.runtime.activeWork?.()).toEqual([{ label: '邮件汇报', count: 1, mayCost: true }])
     await fixture.switchTo(bob)
     fixture.events.length = 0
@@ -211,10 +212,10 @@ describe('mail runtime', () => {
       const fixture = await createFixture()
       const { service } = fixture.runtime
       const { mailboxId } = await fixture.connect()
-      await vi.waitFor(() => expect(fixture.sockets.every(({ destroyed }) => destroyed)).toBe(true))
+      await until(() => expect(fixture.sockets.every(({ destroyed }) => destroyed)).toBe(true))
       fixture.mailbox.options.answer = (command) => command === 'UID SEARCH' ? 'silent' : undefined
       unwrap(await service.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
-      await vi.waitFor(() => expect(fixture.mailbox.commands.at(-1)).toContain('UID SEARCH'))
+      await until(() => expect(fixture.mailbox.commands.at(-1)).toContain('UID SEARCH'))
       expect(fixture.runtime.activeWork?.(), leaving).toEqual([{ label: '邮件汇报', count: 1, mayCost: false }])
 
       if (leaving === 'quit') await fixture.runtime.prepareToQuit?.()
@@ -283,7 +284,7 @@ describe('mail runtime', () => {
     const clear = vi.spyOn(globalThis, 'clearTimeout')
     const start = vi.spyOn(globalThis, 'setTimeout')
     fixture.runtime.dispose?.()
-    await vi.waitFor(async () => expect((await fixture.runtime.service.getState()).ok).toBe(false))
+    await until(async () => expect((await fixture.runtime.service.getState()).ok).toBe(false))
     expect(clear).toHaveBeenCalled()
     start.mockClear()
     fixture.runtime.online?.()
@@ -339,10 +340,10 @@ describe('mail after a quit that was called off', () => {
     mailbox.options.mails.push(mailFrom(3, new Date()))
     events.length = 0
     await runtime.quitAborted?.()
-    await vi.waitFor(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { enabled: true, mailboxes: [{ health: 'ok' }] } }))
+    await until(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { enabled: true, mailboxes: [{ health: 'ok' }] } }))
     // 页面不用重新打开也会跟上。
     expect(events).toContainEqual(expect.objectContaining({ type: 'state', sessionRevision: alice.sessionRevision }))
-    await vi.waitFor(() => expect(model.calls).toHaveLength(2), { timeout: 5_000 })
+    await until(() => expect(model.calls).toHaveLength(2))
     await fixture.finish()
     expect(model.calls[1]!.mails).toHaveLength(1)
 
@@ -350,7 +351,7 @@ describe('mail after a quit that was called off', () => {
     expect(mailbox.hosts).toHaveLength(visits + 1)
     mailbox.options.mails.push(mailFrom(4, new Date()))
     await waitForMorningRun(fixture)
-    await vi.waitFor(() => expect(model.calls).toHaveLength(3), { timeout: 5_000 })
+    await until(() => expect(model.calls).toHaveLength(3))
     await fixture.finish()
     expect(mailbox.hosts).toHaveLength(visits + 2)
     runtime.dispose?.()
@@ -363,10 +364,10 @@ describe('mail after a quit that was called off', () => {
     model.answer = () => 'hang'
     mailbox.options.mails.push(mailFrom(3, new Date()))
     await waitForMorningRun(fixture)
-    await vi.waitFor(() => expect(model.calls).toHaveLength(2), { timeout: 5_000 })
+    await until(() => expect(model.calls).toHaveLength(2))
     await Promise.all([runtime.prepareToQuit?.(), runtime.prepareToQuit?.()])
     await runtime.quitAborted?.()
-    await vi.waitFor(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { runningReportId: null } }))
+    await until(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { runningReportId: null } }))
     expect(unwrap(await runtime.service.getState()).reports[0]).toMatchObject({ status: 'result-unknown' })
     await vi.advanceTimersByTimeAsync(3_600_000)
     expect(model.calls).toHaveLength(2)
@@ -380,7 +381,7 @@ describe('mail after a quit that was called off', () => {
     await fixture.connect()
     await runtime.prepareToQuit?.()
     await runtime.quitAborted?.()
-    await vi.waitFor(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { sessionOnly: true, mailboxes: [{ health: 'ok' }] } }))
+    await until(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { sessionOnly: true, mailboxes: [{ health: 'ok' }] } }))
 
     // 没退成的那一刻正在换账号，后来又没换成。
     await runtime.prepareToQuit?.()
@@ -388,7 +389,7 @@ describe('mail after a quit that was called off', () => {
     await runtime.quitAborted?.()
     expect((await runtime.service.getState()).ok).toBe(false)
     fixture.finishSwitch(alice)
-    await vi.waitFor(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { mailboxes: [{ health: 'ok' }] } }))
+    await until(async () => expect(await runtime.service.getState()).toMatchObject({ ok: true, data: { mailboxes: [{ health: 'ok' }] } }))
 
     await runtime.prepareToQuit?.()
     await fixture.switchTo(null)
@@ -407,7 +408,7 @@ describe('mail after a quit that was called off', () => {
     await fixture.finish()
     await runtime.prepareToQuit?.()
     await runtime.quitAborted?.()
-    await vi.waitFor(async () => expect((await runtime.service.getState()).ok).toBe(true))
+    await until(async () => expect((await runtime.service.getState()).ok).toBe(true))
     expect(vi.getTimerCount()).toBeGreaterThan(0)
 
     await runtime.prepareToQuit?.()
@@ -520,7 +521,7 @@ describe('mail as the app connects it', () => {
     expect(await fixture.call('getState')).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
     fixture.beginSwitch()
     fixture.finishSwitch(alice)
-    await vi.waitFor(() => expect(fixture.events()).toMatchObject([{ type: 'state', sessionRevision: alice.sessionRevision, state: { mailboxes: [] } }]))
+    await until(() => expect(fixture.events()).toMatchObject([{ type: 'state', sessionRevision: alice.sessionRevision, state: { mailboxes: [] } }]))
     fixture.host.dispose()
   })
 })

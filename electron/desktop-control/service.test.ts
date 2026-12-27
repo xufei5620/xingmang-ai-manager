@@ -285,8 +285,9 @@ describe('fetching the component', () => {
     f.world.revision += 1
     f.host.accountChanged({ lease: null, previous: null, userChanged: false })
     f.host.transitionSettled()
-    await vi.waitFor(() => expect(f.host.isOn()).toBe(true))
-    expect(f.events.at(-1)).toMatchObject({ sessionRevision: 2, settings: { state: { status: 'on' } } })
+    // 先开着，存好了才告诉页面。
+    await vi.waitFor(() => expect(f.events.at(-1)).toMatchObject({ sessionRevision: 2, settings: { state: { status: 'on' } } }), { timeout: 5_000 })
+    expect(f.host.isOn()).toBe(true)
   })
 })
 

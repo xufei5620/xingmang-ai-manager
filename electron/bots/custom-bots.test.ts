@@ -141,13 +141,15 @@ describe('building a bot', () => {
     })
 
     it('says the reply never came for what was on its way, and asks again only when told to', async () => {
+      let handedOver = false
       kit.answer = async (request) => {
         await request.onHandedOver({ group: 'g', model: 'm' })
+        handedOver = true
         return new Promise(() => undefined)
       }
       const { draftId } = unwrap(await service.describeDraft({ request: '每天核对销售表', clientRequestId: requestId() }))
-      while (kit.requests.length === 0) await settle()
-      await settle()
+      // “已经交出去”记到盘上了才停，慢的电脑上固定等一会儿不够。
+      while (!handedOver) await settle()
       await service.suspend()
       await service.reopen()
       const kept = await untilDraft(draftId, ({ phase }) => phase === 'failed')

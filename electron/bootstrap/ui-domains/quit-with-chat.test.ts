@@ -11,6 +11,7 @@ import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import { groupChatDomain } from '../../ui-bridge/domains/group-chat'
 import { taskRollbackDomain } from '../../ui-bridge/domains/task-rollback'
 import { teamworkDomain } from '../../ui-bridge/domains/teamwork'
+import { until } from '../../until.test-support'
 import { createUiChatHost } from '../ui-chat'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHostOptions } from '../ui-services'
 import { createGroupChatRuntime } from './group-chat'
@@ -43,10 +44,6 @@ afterEach(async () => {
 function data<TData>(result: UiResult<TData, string>): TData {
   if (!result.ok) throw new Error(`${result.error.code} ${result.error.customerMessage}`)
   return result.data
-}
-
-function waitUntil(check: () => unknown): Promise<unknown> {
-  return vi.waitFor(check, { timeout: 5_000, interval: 5 })
 }
 
 /**
@@ -132,7 +129,7 @@ async function openApp() {
     // 没回音的要等到时间到；写盘又是真的，所以一边走假时间一边让真的写完。
     let done = false
     const quitting = host.prepareToQuit().finally(() => { done = true })
-    await waitUntil(() => expect(done).toBe(true))
+    await until(() => expect(done).toBe(true))
     await quitting
   }
 
@@ -163,10 +160,10 @@ async function startTeamwork({ home, sent, slow, opening, teamwork, rollback }: 
   const request = { clientRequestId: 'r', conversationId: 'c', projectId: folder!.folderId, coordinatorProviderId: 'claude', permissionMode: 'ask', text: '写周报' } as const
   data(await teamwork.create(request))
   const read = async () => data(await teamwork.getByConversation({ conversationId: 'c' }))!
-  await waitUntil(async () => expect((await read()).status).toBe('awaiting-start'))
+  await until(async () => expect((await read()).status).toBe('awaiting-start'))
   const { teamworkId, revision } = await read()
   data(await teamwork.start({ teamworkId, revision }))
-  await waitUntil(() => slow.has('codex') ? expect(opening).toContain('codex') : expect({ sent, accepted }).toEqual({ sent: ['claude', 'codex'], accepted: true }))
+  await until(() => slow.has('codex') ? expect(opening).toContain('codex') : expect({ sent, accepted }).toEqual({ sent: ['claude', 'codex'], accepted: true }))
   return {
     request, read, teamworkId,
     notices: async () => (await read()).entries.filter((entry) => entry.kind === 'notice' && entry.text === unclosedNotice).length,
@@ -194,7 +191,7 @@ describe('quitting for an update that is called off, with the real chat', () => 
     app.host.onResumed()
     await vi.advanceTimersByTimeAsync(20_000)
     // 工具是对话那边关掉的，它说了才算；不用等撤回。
-    await waitUntil(async () => expect(await isHeld()).toBe(false))
+    await until(async () => expect(await isHeld()).toBe(false))
     expect(app.sent).toEqual(['claude', 'codex'])
 
     app.host.resumeAfterAbortedQuit()
@@ -204,7 +201,7 @@ describe('quitting for an update that is called off, with the real chat', () => 
 
     const { revision } = await read()
     data(await app.teamwork.resume({ teamworkId, revision }))
-    await waitUntil(() => expect(app.sent).toEqual(['claude', 'codex', 'codex']))
+    await until(() => expect(app.sent).toEqual(['claude', 'codex', 'codex']))
   })
 
   it('sends nothing for a tool that was still opening, and asks once the chat is back how it ended', async () => {
@@ -219,7 +216,7 @@ describe('quitting for an update that is called off, with the real chat', () => 
     // 没发出去的，对话那边不会再来一声，只能撤回以后去问；没问到以前文件先占着。
     expect({ held: await isHeld(), sent: app.sent }).toEqual({ held: true, sent: ['claude'] })
     app.host.resumeAfterAbortedQuit()
-    await waitUntil(async () => {
+    await until(async () => {
       await vi.advanceTimersByTimeAsync(100)
       expect(await isHeld()).toBe(false)
     })
@@ -242,7 +239,7 @@ describe('quitting for an update that is called off, with the real chat', () => 
   it('does not leave a member of a group stopping for ever', async () => {
     const app = await openApp()
     const { groupId } = data(await app.group.start({ clientRequestId: 'request-1', text: '写口号', providerIds: ['codex', 'claude'], folder: { kind: 'new' }, attachments: [] }))
-    await waitUntil(() => expect(app.sent).toHaveLength(2))
+    await until(() => expect(app.sent).toHaveLength(2))
     // 关不掉，也结束不了：没法说它已经停下。另一家可能还没来得及说收到，对话那边也不会再来一声。
     const claude = app.tools.get('claude')!
     claude.setCloseReturnsFalse(true)
@@ -252,11 +249,11 @@ describe('quitting for an update that is called off, with the real chat', () => 
     claude.setCloseReturnsFalse(false)
     claude.setForceTerminateError(null)
     app.host.resumeAfterAbortedQuit()
-    await waitUntil(async () => expect(await readMembers(app)).toEqual([['codex', 'stopped'], ['claude', 'stopped']]))
+    await until(async () => expect(await readMembers(app)).toEqual([['codex', 'stopped'], ['claude', 'stopped']]))
     await app.anHourLater()
     expect(app.sent).toHaveLength(2)
 
     data(await app.group.resume({ groupId, providerId: 'claude', clientRequestId: 'request-2' }))
-    await waitUntil(() => expect(app.sent).toHaveLength(3))
+    await until(() => expect(app.sent).toHaveLength(3))
   })
 })

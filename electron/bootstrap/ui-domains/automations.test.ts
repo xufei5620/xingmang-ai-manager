@@ -10,6 +10,7 @@ import type { HostedChats } from '../../native-chat/internal/types'
 import type { AutomationDomainEvent, AutomationTaskDraft } from '../../ui-bridge/core/automation-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { automationsDomain } from '../../ui-bridge/domains/automations'
+import { until } from '../../until.test-support'
 import { createAutomationsRuntime } from './automations'
 import { createUiDomainsHost } from './host'
 import type { UiDomainEnvironment, UiDomainHostParts } from './types'
@@ -101,7 +102,7 @@ async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userData
     ...extras,
   }
   const runtime = createAutomationsRuntime(environment)
-  await vi.waitFor(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
+  await until(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
   return {
     runtime, environment, chats, notices, log, userDataDirectory,
     async tasks() {
@@ -166,11 +167,11 @@ describe('automations runtime', () => {
     const events: AutomationDomainEvent[] = []
     service.subscribe((event) => events.push(event))
     await service.tryTask({ clientRequestId: number, taskId: null, draft: { ...draft, folderId: folder.data.folderId } })
-    await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+    await until(() => expect(fixture.chats.turns).toHaveLength(1))
     expect(fixture.chats.opened()[0].projectPath).toBe(shop)
     expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 1, mayCost: true }])
     fixture.chats.turns[0].complete('做好了')
-    await vi.waitFor(() => expect(events.at(-1)?.overview.runs[0]).toMatchObject({ status: 'completed', summary: '做好了', folderName: '店里' }))
+    await until(() => expect(events.at(-1)?.overview.runs[0]).toMatchObject({ status: 'completed', summary: '做好了', folderName: '店里' }))
     expect(events.at(-1)?.sessionRevision).toBe(1)
     expect(JSON.stringify([events, folder, fixture.log.mock.calls])).not.toContain(fixture.userDataDirectory)
     expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 0, mayCost: true }])
@@ -182,22 +183,22 @@ describe('automations runtime', () => {
     const { service } = fixture.runtime
     await service.createTask({ draft })
     await service.tryTask({ clientRequestId: number, taskId: null, draft })
-    await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+    await until(() => expect(fixture.chats.turns).toHaveLength(1))
     const events: AutomationDomainEvent[] = []
     service.subscribe((event) => events.push(event))
     await fixture.switchTo(bob)
     fixture.chats.turns[0].complete('晚到的')
-    await vi.waitFor(async () => expect(await fixture.tasks()).toMatchObject({ tasks: [], runs: [] }))
+    await until(async () => expect(await fixture.tasks()).toMatchObject({ tasks: [], runs: [] }))
     expect(events.filter(({ sessionRevision }) => sessionRevision === 2).every(({ overview }) => overview.runs.length === 0)).toBe(true)
     await fixture.switchTo({ ...alice, sessionRevision: 3 })
-    await vi.waitFor(async () => expect(await fixture.tasks()).toMatchObject({ tasks: [{ title: '日报' }], runs: [{ status: 'stopped' }] }))
+    await until(async () => expect(await fixture.tasks()).toMatchObject({ tasks: [{ title: '日报' }], runs: [{ status: 'stopped' }] }))
   })
 
   it('goes on after the same customer renews the sign-in or a switch falls through', async () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime
     await service.tryTask({ clientRequestId: number, taskId: null, draft })
-    await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+    await until(() => expect(fixture.chats.turns).toHaveLength(1))
     fixture.renew({ ...alice, sessionRevision: 4 })
     expect(fixture.runtime.activeWork?.()).toEqual([{ label: '自动任务', count: 1, mayCost: true }])
     const { runs } = await fixture.tasks()
@@ -206,7 +207,7 @@ describe('automations runtime', () => {
     await fixture.runtime.quiesce?.()
     expect((await service.getOverview()).ok).toBe(false)
     fixture.runtime.transitionSettled?.()
-    await vi.waitFor(async () => expect((await service.getOverview()).ok).toBe(true))
+    await until(async () => expect((await service.getOverview()).ok).toBe(true))
   })
 
   it('runs once at the next time after a wrong password, with the sign-in of now', async () => {
@@ -231,7 +232,7 @@ describe('automations runtime', () => {
         },
       })
       const { service } = runtime
-      await vi.waitFor(async () => expect((await service.getOverview()).ok).toBe(true))
+      await until(async () => expect((await service.getOverview()).ok).toBe(true))
       expect(await service.createTask({ draft })).toMatchObject({ ok: true })
       // 真的账号服务一开始换就把代次加一，密码输错也算。没换成时只叫这两下，不报换了人。
       lease = { ...alice, sessionRevision: 2 }
@@ -240,15 +241,15 @@ describe('automations runtime', () => {
       await host.quiesced()
       expect((await service.getOverview()).ok).toBe(false)
       host.onTransitionSettled()
-      await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [{ title: '日报' }], runs: [] } }))
+      await until(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [{ title: '日报' }], runs: [] } }))
       expect(chats.turns).toHaveLength(0)
 
       // 每个任务会往后错开几分钟，不全挤在整点。
       await vi.advanceTimersByTimeAsync(3_600_000 + 4 * 60_000)
-      await vi.waitFor(() => expect(chats.turns).toHaveLength(1))
+      await until(() => expect(chats.turns).toHaveLength(1))
       expect(chats.turns[0].input.lease).toEqual(lease)
       chats.turns[0].complete('做好了')
-      await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ data: { runs: [{ status: 'completed' }] } }))
+      await until(async () => expect(await service.getOverview()).toMatchObject({ data: { runs: [{ status: 'completed' }] } }))
       await vi.advanceTimersByTimeAsync(12 * 3_600_000)
       expect(chats.turns).toHaveLength(1)
       await host.prepareToQuit()
@@ -263,7 +264,7 @@ describe('automations runtime', () => {
     expect(await without.tasks()).toMatchObject({ aiOptions: [], launchAtLogin: null })
     expect(await without.runtime.service.setLaunchAtLogin({ enabled: true })).toMatchObject({ ok: false, error: { code: 'OPERATION_FAILED' } })
     await without.runtime.service.tryTask({ clientRequestId: number, taskId: null, draft })
-    await vi.waitFor(async () => expect((await without.tasks()).runs).toMatchObject([{ status: 'failed', failureReason: 'ai-unavailable', requestCount: 0 }]))
+    await until(async () => expect((await without.tasks()).runs).toMatchObject([{ status: 'failed', failureReason: 'ai-unavailable', requestCount: 0 }]))
 
     let enabled = false
     const withIt = await createFixture({ readLaunchAtLogin: async () => enabled, writeLaunchAtLogin: async (next) => { enabled = next } })
@@ -283,10 +284,10 @@ describe('automations runtime', () => {
       const acquire = vi.spyOn(limiter, 'acquire')
       await vi.advanceTimersByTimeAsync(4 * 60_000 + 30_000)
       await Promise.all(others)
-      await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce())
+      await until(() => expect(acquire).toHaveBeenCalledOnce())
       expect(fixture.chats.turns).toHaveLength(0)
       await vi.advanceTimersByTimeAsync(60_000)
-      await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+      await until(() => expect(fixture.chats.turns).toHaveLength(1))
       await fixture.runtime.prepareToQuit?.()
     } finally {
       vi.useRealTimers()
@@ -304,7 +305,7 @@ describe('automations runtime', () => {
       await vi.advanceTimersByTimeAsync(29_000)
       expect(fixture.chats.turns).toHaveLength(0)
       await vi.advanceTimersByTimeAsync(1_000)
-      await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+      await until(() => expect(fixture.chats.turns).toHaveLength(1))
       await fixture.runtime.prepareToQuit?.()
     } finally {
       vi.useRealTimers()
@@ -349,7 +350,7 @@ describe('automations runtime', () => {
 
     const { runtime } = createRuntime(fixture.userDataDirectory)
     const { service } = runtime
-    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER' } }))
+    await until(async () => expect(await service.getOverview()).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER' } }))
     for (const reply of [
       await service.startOver(), await service.createTask({ draft }), await service.tryTask({ clientRequestId: number, taskId: null, draft }),
     ]) expect(reply).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER', customerMessage: expect.stringContaining('请更新星芒 AI') } })
@@ -402,13 +403,13 @@ describe('automations after a quit that was called off', () => {
     expect(vi.getTimerCount()).toBe(0)
     events.length = 0
     await runtime.quitAborted?.()
-    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [{ title: '日报' }], runs: [] } }))
+    await until(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [{ title: '日报' }], runs: [] } }))
     // 页面不用重新打开也会跟上。
-    await vi.waitFor(() => expect(events.at(-1)?.overview.tasks).toMatchObject([{ title: '日报' }]))
+    await until(() => expect(events.at(-1)?.overview.tasks).toMatchObject([{ title: '日报' }]))
     await vi.advanceTimersByTimeAsync(3_600_000 + 4 * 60_000)
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(1))
+    await until(() => expect(chats.turns).toHaveLength(1))
     chats.turns[0].complete('做好了')
-    await vi.waitFor(() => expect(events.at(-1)?.overview.runs).toMatchObject([{ status: 'completed' }]))
+    await until(() => expect(events.at(-1)?.overview.runs).toMatchObject([{ status: 'completed' }]))
 
     vi.setSystemTime(new Date(2026, 11, 27, 8, 59))
     await runtime.prepareToQuit?.()
@@ -416,8 +417,10 @@ describe('automations after a quit that was called off', () => {
     await knock()
     expect(chats.turns).toHaveLength(1)
     await runtime.quitAborted?.()
+    // 从盘上读回来才排得上补做的那次。没读完就把钟拨过去，那一分钟就白拨了。
+    await until(async () => expect((await service.getOverview()).ok).toBe(true))
     await vi.advanceTimersByTimeAsync(60_000)
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(2))
+    await until(() => expect(chats.turns).toHaveLength(2))
     chats.turns[1].complete('补上了')
     await vi.advanceTimersByTimeAsync(12 * 3_600_000)
     expect(chats.turns).toHaveLength(2)
@@ -429,16 +432,16 @@ describe('automations after a quit that was called off', () => {
     const { service } = runtime
     await service.createTask({ draft: { ...draft, schedule: { frequency: 'daily', time: '20:00' } } })
     await service.tryTask({ clientRequestId: number, taskId: null, draft })
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(1))
+    await until(() => expect(chats.turns).toHaveLength(1))
     await Promise.all([runtime.prepareToQuit?.(), runtime.prepareToQuit?.()])
     expect(chats.turns[0].settled).toBe('stopped')
     await runtime.quitAborted?.()
-    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { runs: [{ status: 'stopped', failureReason: 'app-restarted', resume: 'continue' }] } }))
+    await until(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { runs: [{ status: 'stopped', failureReason: 'app-restarted', resume: 'continue' }] } }))
     await vi.advanceTimersByTimeAsync(3_600_000)
     expect(chats.turns).toHaveLength(1)
     const { runs } = await tasks()
     expect(await service.continueRun({ clientRequestId: '00000000-0000-4000-8000-000000000002', runId: runs[0].runId })).toMatchObject({ ok: true })
-    await vi.waitFor(() => expect(chats.turns).toHaveLength(2))
+    await until(() => expect(chats.turns).toHaveLength(2))
     await runtime.prepareToQuit?.()
   })
 
@@ -458,7 +461,7 @@ describe('automations after a quit that was called off', () => {
     await switchTo(bob)
     expect((await service.getOverview()).ok).toBe(false)
     await runtime.quitAborted?.()
-    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [] } }))
+    await until(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [] } }))
     await runtime.prepareToQuit?.()
   })
 
@@ -470,7 +473,7 @@ describe('automations after a quit that was called off', () => {
     await runtime.service.createTask({ draft })
     await runtime.prepareToQuit?.()
     await runtime.quitAborted?.()
-    await vi.waitFor(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
+    await until(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
     expect(vi.getTimerCount()).toBeGreaterThan(0)
     expect(listening()).toBe(1)
 

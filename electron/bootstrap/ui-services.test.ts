@@ -886,7 +886,7 @@ describe('ui-services bootstrap host', () => {
           readBalance()
           await new Promise((resolve) => setTimeout(resolve, 20))
         }
-        expect(latest).toEqual(['ready', 'ready', 'ready'])
+        await vi.waitFor(() => expect(latest).toEqual(['ready', 'ready', 'ready']), { timeout: 5_000 })
       }
       unsubscribe()
       host.dispose()
