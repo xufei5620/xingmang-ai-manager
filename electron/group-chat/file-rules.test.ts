@@ -38,6 +38,27 @@ describe('group chat file rules', () => {
     expect(buildCopyPath('价目表.xlsx', 'Codex', 2)).toBe('价目表（Codex 2）.xlsx')
   })
 
+  it.each(['linux', 'darwin', 'win32'] as const)('shortens a long name on %s so the copy still fits, keeping the extension and whole characters', (platform) => {
+    const size = (name: string) => platform === 'win32' ? name.length : Buffer.byteLength(name)
+    const family = '👨‍👩‍👧'
+    for (const [letter, ext] of [['a', '.html'], ['测', '.xlsx'], [family, '.tar.gz'], ['e\u0301', ''], ['a', `.${'b'.repeat(60)}`]]) {
+      const name = letter.repeat(Math.floor((255 - ext.length) / size(letter))) + ext
+      for (const index of [1, 2, 1000]) {
+        const copy = buildCopyPath(`表/${name}`, 'Claude Code', index, platform)
+        const file = copy.slice('表/'.length)
+        expect(copy.startsWith('表/')).toBe(true)
+        expect(size(file)).toBeLessThanOrEqual(255)
+        const [kept, rest] = file.split('（')
+        expect(kept.length).toBeGreaterThan(0)
+        // 留下的正好是开头整几个字。
+        const characters = Array.from(new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(name), ({ segment }) => segment)
+        expect(characters.slice(0, Array.from(new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(kept)).length).join('')).toBe(kept)
+        if (ext.length < 32) expect(rest.endsWith(ext === '.tar.gz' ? '.gz' : ext)).toBe(true)
+      }
+    }
+    expect(size(buildCopyPath('a.txt', '很'.repeat(300), 1, platform))).toBeLessThanOrEqual(255)
+  })
+
   it('derives a folder-safe title from the first clause', () => {
     expect(deriveGroupTitle('为花店制作官网，使用附件照片')).toBe('花店官网')
     expect(deriveGroupTitle('为花店做一个网页')).toBe('花店网页')
