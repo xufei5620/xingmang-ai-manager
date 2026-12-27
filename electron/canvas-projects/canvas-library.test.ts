@@ -151,6 +151,27 @@ describe('canvas library', () => {
     await expect(open(fixture.folder())).rejects.toMatchObject({ code: 'NOT_FOUND' })
   })
 
+  it('says that a video stayed in the folder on the lost drive, and plays it again once the drive is back', async () => {
+    const { fixture, library, assetId, bytes, file } = await storedVideo()
+    const later = vi.spyOn(performance, 'now')
+    const before = path.join(fixture.base, '素材')
+    fs.renameSync(before, before + '-unplugged')
+    await fixture.inbox.mediaRoots.replaceLost(7, path.join(fixture.base, '新素材'))
+    const current = fixture.folder()
+    const open = () => library.openVideo(current, assetId, async (_handle, size) => size)
+    await expect(open()).rejects.toMatchObject({ code: 'PICTURE_ELSEWHERE', message: '视频在原来的素材文件夹里，接上那块硬盘后再试。' })
+
+    fs.renameSync(before + '-unplugged', before)
+    later.mockReturnValue(performance.now() + 60_000)
+    expect(await open()).toBe(bytes.length)
+    expect(await library.measureVideo(current, assetId)).toMatchObject({ kind: 'video', width: 720, height: 1280 })
+    // The clip is there and was opened: a full disk on the other end is not a missing drive.
+    await expect(library.openVideo(current, assetId, async () => { throw new Error('ENOSPC') })).rejects.toThrow('ENOSPC')
+    fs.rmSync(file)
+    await expect(open()).rejects.toMatchObject({ code: 'NOT_FOUND', message: '没有找到这段视频，可能已经移走了。' })
+    later.mockRestore()
+  })
+
   it('makes a short one-line title from a description', () => {
     expect(buildAssetTitle('  一只\n橘猫   坐着 ', '图片')).toBe('一只 橘猫 坐着')
     expect(buildAssetTitle('长'.repeat(80), '图片')).toBe('长'.repeat(40))

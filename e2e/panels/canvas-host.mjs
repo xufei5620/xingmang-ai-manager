@@ -1084,7 +1084,8 @@ export default function register({ check, open, visit }) {
         await stopClicking(page)
       }, async () => {
         await page.locator('.canvas-video').getByRole('button', { name: '重试' }).click()
-        await startNew(page).click()
+        // 头一秒按钮是灰的，startNew(page).click() 会等它能点了才点：直接在那个位置按鼠标。
+        await page.mouse.click(...await centerOf(startNew(page)))
       })
       await unclear(page).getByRole('heading', { name: '上一次没有做成，可能已扣费' }).waitFor()
       const asked = async () => (await called(page, 'generateVideo')).map(([input]) => input.startNew)
@@ -1094,6 +1095,8 @@ export default function register({ check, open, visit }) {
       await unclear(page).waitFor({ state: 'detached' })
       await page.locator('.canvas-video').getByText('正在生成').waitFor()
       assert.deepEqual(await asked(), [undefined, undefined, true])
+      // 新的一段在做了，旧的那一段不再给「重试」：弹窗关掉以后，连点会落在它上面，又问一遍。
+      assert.equal(await page.locator('.canvas-video').getByRole('button', { name: '重试' }).count(), 0)
     } finally {
       await closeVideoHost(page)
     }

@@ -108,7 +108,7 @@ interface RetriedOutput {
  * 点过「重试」、新的一轮也出来了的那几张。旧的「重试」留着，双击弹窗里的「重新生成」时，
  * 第二下会落在它上面，又问一遍一样的话。客户说了先不生成的，没有新的一轮，还能再重试。
  */
-function useRedoneOutputs(turns: ReadonlyArray<GenerationTurn>) {
+function useRedoneOutputs(turns: ReadonlyArray<Pick<GenerationTurn, 'id' | 'prompt'>>) {
   const [retried, setRetried] = useState<ReadonlyArray<RetriedOutput>>([])
   function isRedone({ prompt, earlier }: RetriedOutput): boolean {
     return turns.some((turn) => turn.prompt === prompt && !earlier.has(turn.id))
@@ -116,7 +116,7 @@ function useRedoneOutputs(turns: ReadonlyArray<GenerationTurn>) {
   return {
     redone: new Set(retried.filter(isRedone).map(({ outputId }) => outputId)),
     /** 之前点了又没做的，到这里就忘掉，不然会把这一次的新图算成它的。 */
-    noteRetry: ({ prompt }: GenerationTurn, outputId: string) => setRetried([...retried.filter(isRedone), { outputId, prompt, earlier: new Set(turns.map(({ id }) => id)) }]),
+    noteRetry: ({ prompt }: Pick<GenerationTurn, 'prompt'>, outputId: string) => setRetried([...retried.filter(isRedone), { outputId, prompt, earlier: new Set(turns.map(({ id }) => id)) }]),
   }
 }
 
@@ -189,7 +189,7 @@ interface VideoGenerationPageProps {
   onDownload(outputId: string): void
 }
 
-function VideoTurnView({ turn, unavailable, options, actions, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'unavailable' | 'options' | 'actions' | 'onFindVideo' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; onEditPrompt(): void }) {
+function VideoTurnView({ turn, unavailable, options, actions, redone, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'unavailable' | 'options' | 'actions' | 'onFindVideo' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; redone: boolean; onEditPrompt(): void }) {
   const [playing, setPlaying] = useState(false)
   const player = useRef<HTMLVideoElement>(null)
   const grabOnce = useSubmitOnce()
@@ -210,7 +210,7 @@ function VideoTurnView({ turn, unavailable, options, actions, onEditPrompt, ...h
                 : <><button type="button" className="canvas-play large" aria-label="播放视频" onClick={play}><Icon name="play" size={29} /></button><span className="canvas-duration">{turn.durationLabel}</span></>}
             </Picture>
           )
-          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt || turn.detail} video actions={[]} blocked={options.block !== undefined || unavailable !== undefined} onRetry={() => actions.onRetry(turn.id, output.id)} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
+          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt || turn.detail} video actions={[]} blocked={options.block !== undefined || unavailable !== undefined} redone={redone} onRetry={() => actions.onRetry(turn.id, output.id)} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
         {(turn.firstFrameUrl || turn.lastFrameUrl) && (
           <div className="canvas-frames">
             {turn.firstFrameUrl && <Picture src={turn.firstFrameUrl} alt="首帧"><span>首帧</span></Picture>}
@@ -229,8 +229,9 @@ function VideoTurnView({ turn, unavailable, options, actions, onEditPrompt, ...h
   )
 }
 
-export function VideoGenerationPage({ turns, unavailable, options, prompt, onEditAgain, ...rest }: VideoGenerationPageProps) {
+export function VideoGenerationPage({ turns, unavailable, options, prompt, actions, onEditAgain, ...rest }: VideoGenerationPageProps) {
   const [focusRequest, setFocusRequest] = useState(0)
+  const { redone, noteRetry } = useRedoneOutputs(turns)
   return (
     <GenerationLayout title="生成视频" video unavailable={unavailable} options={options} prompt={prompt} count={turns.length} focusRequest={focusRequest}>
       {turns.map((turn) => (
@@ -239,6 +240,14 @@ export function VideoGenerationPage({ turns, unavailable, options, prompt, onEdi
           turn={turn}
           unavailable={unavailable}
           options={options}
+          redone={redone.has(turn.output.id)}
+          actions={{
+            ...actions,
+            onRetry: (turnId, outputId) => {
+              noteRetry(turn, outputId)
+              actions.onRetry(turnId, outputId)
+            },
+          }}
           onEditPrompt={() => {
             onEditAgain(turn.id)
             setFocusRequest((current) => current + 1)

@@ -168,14 +168,16 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     return { assetId, bytes, sha256: located.sha256, mimeType, extension, width: width ?? 0, height: height ?? 0 }
   }
 
-  /** 原来的硬盘找不到、换过文件夹以后，画布还在手上，图留在原来那边。接回来了就从那边读，没接上要说清图在哪。 */
-  async function lookBack(folder: CanvasFolder, assetId: string): Promise<CanvasPicture> {
+  /** 原来的硬盘找不到、换过文件夹以后，画布还在手上，图和视频留在原来那边。接回来了就从那边读，没接上要说清在哪。 */
+  async function lookBack<T extends object>(
+    folder: CanvasFolder, look: (root: RecoveryRoot, assertCurrent: () => void) => Promise<T | 'unknown' | null>, elsewhere: string, missing: string,
+  ): Promise<T> {
     const { roots, absent } = await folder.earlier()
     let unreadable = absent
     for (const { root, assertCurrent } of roots) {
       try {
         assertCurrent()
-        const found = await readFrom(root, folder, assetId, assertCurrent)
+        const found = await look(root, assertCurrent)
         if (found !== null && found !== 'unknown') return found
       } catch {
         // 读到一半又拔了：跟没接上一样。
@@ -183,33 +185,55 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
         unreadable = true
       }
     }
-    throw unreadable ? new CanvasFailure('PICTURE_ELSEWHERE', canvasMessages.pictureElsewhere) : new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+    throw unreadable ? new CanvasFailure('PICTURE_ELSEWHERE', elsewhere) : new CanvasFailure('NOT_FOUND', missing)
   }
 
   async function read(folder: CanvasFolder, assetId: string): Promise<CanvasPicture> {
     const found = await folder.read((root) => readFrom(root, folder, assetId, folder.assertCurrent))
     // 现在的文件夹里记过、又删掉的，不去以前那边翻出来。
     if (found === null) throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
-    return found === 'unknown' ? lookBack(folder, assetId) : found
+    if (found !== 'unknown') return found
+    return lookBack(folder, (root, assertCurrent) => readFrom(root, folder, assetId, assertCurrent), canvasMessages.pictureElsewhere, canvasMessages.assetMissing)
+  }
+
+  type UseVideo<T> = (handle: fs.promises.FileHandle, bytes: number, filePath: string) => Promise<T>
+
+  async function openVideoIn<T>(root: RecoveryRoot, folder: CanvasFolder, assetId: string, use: UseVideo<T>, assertCurrent: () => void): Promise<{ readonly value: T } | 'unknown' | null> {
+    const located = await locate(root, folder, assetId, videoObject)
+    if (located === null || located === 'unknown') return located
+    const filePath = path.join(root.directory, located.relativePath)
+    const result = await withRecoveryFile(filePath, maximumVideoBytes, async (handle, bytes) => {
+      const { bytesRead, buffer } = await handle.read(Buffer.alloc(16), 0, 16, 0)
+      assertCurrent()
+      if (bytes !== located.bytes || bytesRead !== 16) return null
+      inspectMp4Video(buffer)
+      return { value: await use(handle, bytes, filePath) }
+    })
+    assertCurrent()
+    return result
   }
 
   /** 视频可能有几百 MB，不整段读进来：打开核对过的那个文件，要哪段读哪段。不是 MP4、不是清单上那个大小的都不给。 */
-  function openVideo<T>(folder: CanvasFolder, assetId: string, use: (handle: fs.promises.FileHandle, bytes: number, filePath: string) => Promise<T>): Promise<T> {
-    return folder.read(async (root) => {
-      const located = await locate(root, folder, assetId, videoObject)
-      if (located === null || located === 'unknown') throw new CanvasFailure('NOT_FOUND', canvasMessages.videoMissing)
-      const filePath = path.join(root.directory, located.relativePath)
-      const result = await withRecoveryFile(filePath, maximumVideoBytes, async (handle, bytes) => {
-        const { bytesRead, buffer } = await handle.read(Buffer.alloc(16), 0, 16, 0)
-        folder.assertCurrent()
-        if (bytes !== located.bytes || bytesRead !== 16) throw new CanvasFailure('NOT_FOUND', canvasMessages.videoMissing)
-        inspectMp4Video(buffer)
-        return { value: await use(handle, bytes, filePath) }
-      })
-      folder.assertCurrent()
-      if (!result) throw new CanvasFailure('NOT_FOUND', canvasMessages.videoMissing)
-      return result.value
-    })
+  async function openVideo<T>(folder: CanvasFolder, assetId: string, use: UseVideo<T>): Promise<T> {
+    const found = await folder.read((root) => openVideoIn(root, folder, assetId, use, folder.assertCurrent))
+    if (found === null) throw new CanvasFailure('NOT_FOUND', canvasMessages.videoMissing)
+    if (found !== 'unknown') return found.value
+    // 片子打开以后才出的错（例如导出时那边的硬盘满了）照原样报，不说成片子在别的硬盘上。
+    const failures: unknown[] = []
+    async function guarded(...given: Parameters<UseVideo<T>>): Promise<T> {
+      try {
+        return await use(...given)
+      } catch (error) {
+        failures.push(error)
+        throw error
+      }
+    }
+    try {
+      const { value } = await lookBack(folder, (root, assertCurrent) => openVideoIn(root, folder, assetId, guarded, assertCurrent), canvasMessages.videoElsewhere, canvasMessages.videoMissing)
+      return value
+    } catch (error) {
+      throw failures.length > 0 ? failures[0] : error
+    }
   }
 
   /** 播放用：只读要的那一段，几百 MB 的片子也不整段读进来。 */
