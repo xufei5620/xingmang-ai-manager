@@ -765,7 +765,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return accepted
     },
     async cancelInstall({ toolId }) {
-      const outcome = await (homeProgress(toolId) && deps.installs ? deps.installs.cancel(toolId)
+      const shared = homeProgress(toolId) || (toolId === 'deepseek' && sharedRuns.has(toolId))
+      const outcome = await (shared && deps.installs ? deps.installs.cancel(toolId)
         : installingAtHome.has(toolId) ? { cancelled: false, reason: null } : cancelOwnInstall(toolId))
       return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
     },
