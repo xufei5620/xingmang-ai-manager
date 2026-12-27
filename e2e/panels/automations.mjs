@@ -42,7 +42,7 @@ function installFakeHost() {
   }
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   const openPage = (scenario = '自动任务') => open(scenario, '.automations-card')
 
   /** 从左侧栏点进来：带「选择文件夹」和开机启动那一行，跟真的软件一样。 */
@@ -238,7 +238,7 @@ export default function register({ check, open }) {
 
   check('a damaged file is only put aside when the customer asks to start over', async (page) => {
     await openPage()
-    await page.goto(`${page.url()}&damaged`)
+    await visit(page, `${page.url()}&damaged`, '.automations')
     await page.getByText('之前的自动任务和执行记录会看不到').waitFor()
     assert.equal(await page.locator('.automations-card').count(), 0)
     await page.getByRole('button', { name: '重新开始' }).click()
@@ -247,7 +247,7 @@ export default function register({ check, open }) {
 
   check('tasks that a newer version wrote can only be opened by updating', async (page) => {
     await openPage()
-    await page.goto(`${page.url()}&newer`)
+    await visit(page, `${page.url()}&newer`, '.automations')
     await page.getByRole('status').getByText('请更新星芒 AI').waitFor()
     assert.deepEqual(await page.locator('.automations').getByRole('button').allInnerTexts(), ['前往更新'])
   })
@@ -258,7 +258,7 @@ export default function register({ check, open }) {
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
       await page.addInitScript(installFakeHost)
-      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       const entry = page.getByRole('button', { name: /^自动任务/ }).first()
       await entry.waitFor()
       await run(page, entry)

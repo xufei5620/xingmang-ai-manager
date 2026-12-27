@@ -8,7 +8,7 @@ import { test } from './shard-tests.mjs'
 
 // 这里放外壳和弹出层的用例。某一页自己的用例放在 e2e/panels/<页面>.mjs，默认导出一个登记函数，
 // 会自动收进来，跟这里共用一个浏览器：
-//   export default function register({ check, open }) {
+//   export default function register({ check, open, visit }) {
 //     check('what it does, in English', async (page) => {
 //       await open('界面稿里的画面名', '.页面里一定会有的元素')
 //     })
@@ -29,6 +29,20 @@ async function open(scenario, ready = '.composer') {
     (timeout) => page.locator(ready).first().waitFor({ timeout }), { label: 'panels preview' })
 }
 
+/**
+ * 从 `open` 打开的画面再去别的网址，或者在另开的一页里打开。跟 `open` 一样，丢了会再来，总时限不变：
+ * 检查机器忙的时候，连本机都会偶尔一下连不上。`prepare` 是每次打开前都要重做的事，丢过一次以后页面里的东西就没了。
+ */
+async function visit(target, url, ready, prepare = async () => undefined) {
+  const address = new URL(url, fixture.baseUrl).href
+  await openFixturePage({
+    goto: async (wanted, options) => {
+      await prepare()
+      await target.goto(wanted, options)
+    },
+  }, address, (timeout) => target.locator(ready).first().waitFor({ timeout }), { label: 'panels page' })
+}
+
 /** 大家共用一个页面，改过的窗口大小和“减少动画”用完都恢复，不留给下一条。 */
 function check(name, run) {
   test(name, async () => {
@@ -44,7 +58,7 @@ function check(name, run) {
 
 for (const file of fs.readdirSync(new URL('./panels/', import.meta.url)).filter((name) => name.endsWith('.mjs')).sort()) {
   const { default: register } = await import(`./panels/${file}`)
-  register({ check, open })
+  register({ check, open, visit })
 }
 
 function focusIsInside(locator) {

@@ -48,8 +48,10 @@ export default function register({ check, open }) {
     assert.equal(await page.locator('.conversation-turn').count(), 2)
     assert.match(await input.inputValue(), /^下一句/)
 
+    // 「停止」刚换上来的半秒里点了不算。点得太早就停不下来，只能等这段长回答自己写完，要半分钟。
+    await page.waitForTimeout(550)
     await page.getByRole('button', { name: '停止', exact: true }).click()
-    await page.getByRole('button', { name: '发送', exact: true }).waitFor()
+    await page.getByRole('button', { name: '发送', exact: true }).waitFor({ timeout: 10_000 })
     assert.match(await input.inputValue(), /^下一句/)
   })
 

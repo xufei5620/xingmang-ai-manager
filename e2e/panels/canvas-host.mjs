@@ -172,7 +172,7 @@ function installFakeBridge() {
   window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts }
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   let installed = false
 
   /** `disk` 是打开星芒时硬盘的样子。 */
@@ -182,17 +182,13 @@ export default function register({ check, open }) {
       installed = true
     }
     await open('首页5_消息')
-    await page.evaluate((value) => {
-      sessionStorage.removeItem('canvas-host-disk')
-      window.name = value
-    }, JSON.stringify({ kind: 'canvas-host', disk }))
-    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
-    await page.locator('.composer').waitFor()
+    await page.evaluate(() => sessionStorage.removeItem('canvas-host-disk'))
+    await visit(page, '/xingmang/panels/host/index.html', '.composer', () => page.evaluate((value) => { window.name = value }, JSON.stringify({ kind: 'canvas-host', disk })))
   }
   /** 关掉星芒再打开，到画布里看看。 */
   async function reopen(page) {
-    await page.reload()
-    await page.locator('.composer').waitFor()
+    const name = await page.evaluate(() => window.name)
+    await visit(page, page.url(), '.composer', () => page.evaluate((value) => { window.name = value }, name))
     await openCanvas(page)
   }
   const openCanvas = (page) => page.getByRole('button', { name: '无限画布' }).first().click()

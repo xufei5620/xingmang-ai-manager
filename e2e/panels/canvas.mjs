@@ -3,13 +3,12 @@ import assert from 'node:assert/strict'
 const boardScreen = '应用2_无限画布'
 const sections = ['应用2_生成图片', '应用2_生成视频', '应用2_修改图片1_圈选', '应用2_修改图片4_调整角度', '应用2_修改图片5_更换背景', '应用2_修改图片6_扩展画面', '应用2_商品套图', '应用2_高清放大', '应用2_全部画布', '应用2_我的素材', '应用2_提示词库', '应用2_画布模板']
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   const openBoard = (scenario = boardScreen) => open(scenario, '.canvas-board')
   /** 界面稿没有画的几种，见 preview/pages/canvas.tsx 的 extraScreen。 */
   async function openExtra(page, name, ready = '.canvas-board') {
     await openBoard()
-    await page.goto(`${page.url()}&canvas=${name}`)
-    await page.locator(ready).first().waitFor()
+    await visit(page, `${page.url()}&canvas=${name}`, ready)
   }
   const node = (page, id) => page.locator(`[data-node="${id}"]`)
   const nodeCount = (page) => page.locator('[data-node]').count()

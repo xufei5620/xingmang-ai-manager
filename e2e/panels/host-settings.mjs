@@ -215,7 +215,7 @@ function installFakeBridge() {
   window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   let installed = false
 
   async function openHost(page, setup = {}) {
@@ -224,9 +224,7 @@ export default function register({ check, open }) {
       installed = true
     }
     await open('首页5_消息')
-    await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
-    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
-    await page.locator(setup.signedOut ? '.login-form' : '.composer').waitFor()
+    await visit(page, '/xingmang/panels/host/index.html', setup.signedOut ? '.login-form' : '.composer', () => page.evaluate((value) => { window.name = value }, JSON.stringify(setup)))
   }
   async function openSettings(page, setup = {}, section) {
     await openHost(page, setup)

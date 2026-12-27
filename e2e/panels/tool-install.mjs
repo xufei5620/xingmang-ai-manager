@@ -100,14 +100,14 @@ async function installFakeHost() {
   }
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   /** 用正式入口另开一页，用完关掉。设了 XINGMANG_SHOT_DIR 时顺手截一张，给人看改前改后。 */
   async function withHost(shared, run) {
     await open('首页')
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
       await page.addInitScript(installFakeHost)
-      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
       await run(page)
     } finally {

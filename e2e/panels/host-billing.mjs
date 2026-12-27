@@ -123,7 +123,7 @@ function installFakeBridge() {
   window.fakeHost = { calls, session, orders, overview, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   let installed = false
 
   async function openHost(page, setup = {}) {
@@ -132,9 +132,7 @@ export default function register({ check, open }) {
       installed = true
     }
     await open('首页5_消息')
-    await page.evaluate((value) => { window.name = value }, JSON.stringify(setup))
-    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
-    await page.locator('.composer').waitFor()
+    await visit(page, '/xingmang/panels/host/index.html', '.composer', () => page.evaluate((value) => { window.name = value }, JSON.stringify(setup)))
   }
   const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
   const push = (page, change) => page.evaluate((value) => window.fakeHost.setPayment(value), change)
