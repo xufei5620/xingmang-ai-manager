@@ -8,7 +8,7 @@ import type {
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createCanvasBoardStore, withoutRunning, type ListedBoard } from './canvas-board-store'
 import { attachClassicPictures, classicCanvasName, convertClassicCanvas, type ClassicCanvasProject } from './canvas-classic-import'
-import { findCanvasCover, maximumCanvasNameLength, maximumCanvasNodes, type StoredCanvasProject } from './canvas-document'
+import { canvasRevision, findCanvasCover, maximumCanvasNameLength, maximumCanvasNodes, type StoredCanvasProject } from './canvas-document'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
 import { createCanvasGeneration, type CanvasAccount, type NewOutput, type NewTurn } from './canvas-generation'
@@ -201,12 +201,12 @@ export function createCanvasService(options: CanvasServiceOptions) {
   }
 
   function snapshot(project: StoredCanvasProject, fromBackup = false): CanvasProjectSnapshot {
-    const { projectId, name, updatedAt, revision, document } = project
-    return { projectId, name, updatedAt, revision, document, ...(fromBackup ? { restoredFromBackup: true as const } : {}) }
+    const { projectId, name, updatedAt, document } = project
+    return { projectId, name, updatedAt, revision: canvasRevision(document), document, ...(fromBackup ? { restoredFromBackup: true as const } : {}) }
   }
 
-  function saved({ projectId, revision, updatedAt }: StoredCanvasProject): CanvasSaveResult {
-    return { projectId, revision, updatedAt }
+  function saved({ projectId, updatedAt, document }: StoredCanvasProject): CanvasSaveResult {
+    return { projectId, revision: canvasRevision(document), updatedAt }
   }
 
   function modelOwner({ lease }: Account): string {

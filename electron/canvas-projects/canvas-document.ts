@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { hasExactKeys, isAbsentOr, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique, matches } from '../cloud-config/shape'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type { CanvasBoardDocument, CanvasBoardEdge, CanvasBoardNode } from '../ui-bridge/core/canvas-contract'
@@ -18,6 +19,7 @@ const identifierPattern = /^[A-Za-z0-9_-]{1,64}$/
 export interface StoredCanvasProject {
   readonly version: 1
   readonly projectId: string
+  /** 改过几次，只留在文件里。交给界面的是 `canvasRevision`。 */
   readonly revision: number
   readonly name: string
   readonly createdAt: string
@@ -85,6 +87,14 @@ export function isCanvasBoardDocument(value: unknown): value is CanvasBoardDocum
     && isUnique(edges.map(({ id }) => id))
     && edges.every(({ from, to }) => from !== to && nodeIds.has(from) && nodeIds.has(to))
     && nodes.every(({ groupId }) => groupId === undefined || nodeIds.has(groupId))
+}
+
+/**
+ * 交给界面的 revision，存的时候拿回来跟盘上的对。按内容算，不用改过几次：换了素材文件夹以后，
+ * 里面同一张可能是以前的备份，改过的次数正好一样、画的是别的，凭次数会把它盖掉。
+ */
+export function canvasRevision(document: CanvasBoardDocument): number {
+  return createHash('sha256').update(JSON.stringify(document)).digest().readUIntBE(0, 6) + 1
 }
 
 export function isCanvasProjectName(value: unknown): value is string {

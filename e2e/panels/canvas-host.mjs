@@ -30,8 +30,17 @@ function installFakeBridge() {
   const setFolder = (next) => { change(next); emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folderSnapshot() }) }
   /** 主进程真去读文件夹，读不了就都是这一句。 */
   const onDisk = (act) => async (input) => disk.folder === 'ready' ? act(input) : fail('FOLDER_NOT_READY', '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。')
+  /** 盘上的读回来总要一会儿。页面这时候没了，等着读完再存的那一笔就没有了。 */
+  const late = (act) => async (input) => {
+    const answer = await act(input)
+    await new Promise((resolve) => { setTimeout(resolve, 20) })
+    return answer
+  }
   const writing = (act) => onDisk(async (input) => disk.full ? fail('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。') : act(input))
   const summary = ({ projectId, name, updatedAt, document }) => ({ projectId, name, createdAt: updatedAt, updatedAt, nodeCount: document.nodes.length })
+  /** 跟主进程一样按内容给，不是改过几次。 */
+  const revisionOf = (document) => [...JSON.stringify(document)].reduce((sum, letter) => (sum * 31 + letter.codePointAt(0)) % 2_147_483_647, 0) + 1
+  const snapshotOf = (project) => ({ ...project, revision: revisionOf(project.document) })
   const find = (projectId) => disk.projects.find((project) => project.projectId === projectId && project.place === disk.place)
   const missing = () => fail('NOT_FOUND', '没有找到这个画布，可能已经删掉了。')
   let unsavedBoardCount = 0
@@ -85,18 +94,18 @@ function installFakeBridge() {
           listTemplates: async () => ok([]),
           listAssets: async () => ok({ assets: [] }),
           createProject: writing(async ({ name }) => {
-            const project = { projectId: crypto.randomUUID(), place: disk.place, name: name ?? `画布 ${disk.projects.length + 1}`, updatedAt: new Date().toISOString(), revision: 1, document: { nodes: [], edges: [] } }
+            const project = { projectId: crypto.randomUUID(), place: disk.place, name: name ?? `画布 ${disk.projects.length + 1}`, updatedAt: new Date().toISOString(), document: { nodes: [], edges: [] } }
             change({ projects: [...disk.projects, project] })
-            return ok(project)
+            return ok(snapshotOf(project))
           }),
-          openProject: onDisk(async ({ projectId }) => find(projectId) ? ok(find(projectId)) : missing()),
+          openProject: late(onDisk(async ({ projectId }) => find(projectId) ? ok(snapshotOf(find(projectId))) : missing())),
           saveProject: writing(async ({ projectId, baseRevision, document }) => {
             const project = find(projectId)
             if (!project) return missing()
-            if (project.revision !== baseRevision) return fail('CHANGED_ELSEWHERE', '文件夹里已经有另一份，这次没有存。')
-            const saved = { ...project, revision: baseRevision + 1, updatedAt: new Date().toISOString(), document }
+            if (revisionOf(project.document) !== baseRevision) return fail('CHANGED_ELSEWHERE', '文件夹里已经有另一份，这次没有存。')
+            const saved = { ...project, updatedAt: new Date().toISOString(), document }
             change({ projects: disk.projects.map((other) => other.projectId === projectId ? saved : other) })
-            return ok({ projectId, revision: saved.revision, updatedAt: saved.updatedAt })
+            return ok({ projectId, revision: revisionOf(document), updatedAt: saved.updatedAt })
           }),
           subscribe: quiet,
         },
@@ -236,6 +245,31 @@ export default function register({ check, open }) {
     await reopen(page)
     await cards(page).nth(1).waitFor()
     assert.equal(await cards(page).count(), 2)
+  })
+
+  check('the last stroke is on the disk however quickly the customer goes', async (page) => {
+    const account = () => page.getByRole('button', { name: '示例', exact: false }).first().click()
+    const ways = {
+      '窗口直接没了': () => page.reload(),
+      '点关闭': () => closeWindow(page),
+      '退出登录': async () => { await account(); await page.getByRole('menuitem', { name: '退出登录' }).click() },
+      '换账号': async () => {
+        await account()
+        await page.getByTitle('切换账号').click()
+        await page.getByRole('menuitemradio', { name: /小林/ }).click()
+      },
+    }
+    const done = { '点关闭': 'close', '退出登录': 'logout', '换账号': 'switchAccount' }
+    for (const [way, go] of Object.entries(ways)) {
+      await openHost(page)
+      await openCanvas(page)
+      await draw(page, '先画的')
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '先画的')
+      await write(page, way)
+      await go()
+      if (done[way]) await page.waitForFunction((name) => window.fakeHost.calls.some(([other]) => other === name), done[way])
+      assert.deepEqual(await savedWords(page), [`先画的,${way}`], way)
+    }
   })
 
   check('leaving the canvas page keeps an unsaved board and offers the way back', async (page) => {
