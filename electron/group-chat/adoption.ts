@@ -326,10 +326,21 @@ function isFolderIdentity(value: unknown): value is FolderIdentity {
   return [number, createdAt].every((part) => typeof part === 'string' && /^-?\d{1,40}$/.test(part))
 }
 
+/** 写入记录读得到、内容却坏了，再读多少次也一样。被占用读不了的不算。 */
+export class DamagedJournalError extends Error {}
+
+function parseJournal(text: string): Partial<AdoptionJournal> | null {
+  try {
+    return JSON.parse(text) as Partial<AdoptionJournal> | null
+  } catch {
+    throw new DamagedJournalError('写入记录无效')
+  }
+}
+
 export async function readJournal(adoptionRoot: string): Promise<AdoptionJournal | null> {
   const text = await readSafeUtf8File(path.join(adoptionRoot, 'journal.json'), '写入记录', journalBytes)
   if (text === null) return null
-  const value = JSON.parse(text) as Partial<AdoptionJournal> | null
+  const value = parseJournal(text)
   if (
     !value || typeof value.adoptionId !== 'string' || typeof value.targetRoot !== 'string' || !path.isAbsolute(value.targetRoot)
     || !(value.targetFolder === undefined || isFolderIdentity(value.targetFolder))
@@ -337,7 +348,7 @@ export async function readJournal(adoptionRoot: string): Promise<AdoptionJournal
     || !Array.isArray(value.operations) || !value.operations.every(isOperation)
     || !Array.isArray(value.createdDirectories) || !value.createdDirectories.every((name) => isSafeRelativePath(name))
     || !isLedger(value.ledgerBefore) || !isLedger(value.ledgerAfter)
-  ) throw new Error('写入记录无效')
+  ) throw new DamagedJournalError('写入记录无效')
   return value as AdoptionJournal
 }
 
@@ -698,22 +709,57 @@ async function removeLeftoverTemporaries(journal: AdoptionJournal): Promise<void
   }
 }
 
+/** 没退的原因。missing：文件夹不在或换了别的；unsure：认不准；changed：客户可能动过，等客户点；busy：动手了但没弄成。 */
+export type HoldReason = 'missing' | 'unsure' | 'changed' | 'busy'
+
+export interface RecoverResult extends RevertResult {
+  readonly journal: AdoptionJournal | null
+  /** blocked 不空时才有。 */
+  readonly reason: HoldReason | null
+}
+
+/** 账上每个文件现在是什么样：写入前的、写入后的，还是两样都不是。读不了的也算不是。 */
+async function readProgress(journal: AdoptionJournal): Promise<ReadonlyArray<{ readonly path: string; readonly state: 'before' | 'after' | 'neither' }>> {
+  const progress: Array<{ path: string; state: 'before' | 'after' | 'neither' }> = []
+  for (const { path: name, before, after } of journal.operations) {
+    const digest = await fingerprint(journal.targetRoot, name).then((file) => file.digest, () => undefined)
+    progress.push({ path: name, state: digest === before ? 'before' : digest === after ? 'after' : 'neither' })
+  }
+  return progress
+}
+
 /**
  * 写到一半、撤销到一半断电的，照账退回去。没退干净的阶段不变，下次接着退。
- * 没有客户点头（confirmed）只动认得准的那个文件夹。
+ * 客户没点头（confirmed）时，只有文件夹认得准、每个文件都对得上写入前或写入后、又没另存过，才自己动手；
+ * 客户可能已经自己补齐了、改过了，退回去就把那些弄没了。
  */
-export async function recoverAdoption(adoptionRoot: string, confirmed = false): Promise<RevertResult & { readonly journal: AdoptionJournal | null }> {
+export async function recoverAdoption(adoptionRoot: string, options: { readonly confirmed?: boolean; readonly savedElsewhere?: boolean } = {}): Promise<RecoverResult> {
+  const { confirmed = false, savedElsewhere = false } = options
   const journal = await readJournal(adoptionRoot)
-  if (journal?.phase !== 'applying' && journal?.phase !== 'undoing') return { journal, restored: 0, changed: [], blocked: [] }
+  if (journal?.phase !== 'applying' && journal?.phase !== 'undoing') return { journal, restored: 0, changed: [], blocked: [], reason: null }
+  const everything = journal.operations.map((operation) => operation.path)
+  function hold(reason: HoldReason, files: readonly string[]): RecoverResult {
+    return { journal, restored: 0, changed: [], blocked: files.length > 0 ? files : everything, reason }
+  }
   const verdict = await inspectTarget(journal)
   const folder = readFolderIdentity(journal.targetRoot)
-  if (!folder || !(verdict === 'same' || (verdict === 'unsure' && confirmed))) {
-    return { journal, restored: 0, changed: [], blocked: journal.operations.map((operation) => operation.path) }
+  if (!folder || verdict === 'gone' || verdict === 'other') return hold('missing', everything)
+  if (!confirmed) {
+    const progress = await readProgress(journal)
+    const remaining = progress.filter(({ state }) => state !== 'before').map((file) => file.path)
+    if (verdict === 'unsure') return hold('unsure', remaining)
+    // 全写完了，只差记一笔：断电正好落在那一刻，或者客户自己补齐了。记成写完，要退客户可以点撤销。
+    if (progress.length > 0 && progress.every(({ state }) => state === 'after')) {
+      const applied: AdoptionJournal = { ...journal, phase: 'applied' }
+      await writeJournal(adoptionRoot, applied)
+      return { journal: applied, restored: 0, changed: [], blocked: [], reason: null }
+    }
+    if (progress.some(({ state }) => state === 'neither') || (savedElsewhere && remaining.length > 0)) return hold('changed', remaining)
   }
   await removeLeftoverTemporaries(journal)
   const result = await revertOperations(adoptionRoot, journal, folder)
-  if (result.blocked.length > 0) return { ...result, journal }
+  if (result.blocked.length > 0) return { ...result, journal, reason: 'busy' }
   const reverted: AdoptionJournal = { ...journal, phase: journal.phase === 'undoing' ? 'undone' : 'reverted' }
   await writeJournal(adoptionRoot, reverted)
-  return { ...result, journal: reverted }
+  return { ...result, journal: reverted, reason: null }
 }

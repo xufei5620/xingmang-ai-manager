@@ -162,9 +162,13 @@ async function main() {
     const proxyPort = await listen(proxy)
     const target = freshSession()
     const call = chromiumSessionFetch(target)
-    await target.setProxy({ proxyRules: '127.0.0.1:' + proxyPort + ',direct://', proxyBypassRules: '<-loopback>' })
-    // setProxy 答应得比真正生效早：机器忙的时候，紧跟着发的请求百里挑一还照旧设置直接出去。问一次代理，等它生效。
-    // 扣费的请求不会这样，每次发之前都问过代理、关过旧连接。
+    // setProxy 答应得比真正生效早：机器忙的时候，紧跟着的第一件事还照旧设置办，发请求、问代理都一样（本机约一成）。
+    // 关一次这个会话的连接，后面的才都照新设置办。扣费请求自己那条连接换了代理以后本来就关一次再发。
+    async function useProxy(config) {
+      await target.setProxy(config)
+      await target.closeAllConnections()
+    }
+    await useProxy({ proxyRules: '127.0.0.1:' + proxyPort + ',direct://', proxyBypassRules: '<-loopback>' })
     assert.equal(await target.resolveProxy(plain), 'PROXY 127.0.0.1:' + proxyPort + ';DIRECT')
     await warmUp(call, plain)
     assert.equal(proxied, 1)
@@ -172,10 +176,10 @@ async function main() {
     assert.equal(proxied, 2)
     await assert.rejects(call(plain + '/drop', post('paid')))
     assert.deepEqual([proxied, count('/drop')], [3, 1])
-    await target.setProxy({ mode: 'direct' })
+    await useProxy({ mode: 'direct' })
     await (await call(plain + '/chat', post('paid'))).text()
     assert.equal(proxied, 3)
-    await target.setProxy({ proxyRules: '127.0.0.1:' + proxyPort, proxyBypassRules: '<-loopback>' })
+    await useProxy({ proxyRules: '127.0.0.1:' + proxyPort, proxyBypassRules: '<-loopback>' })
     await (await call(plain + '/chat', post('paid'))).text()
     assert.equal(proxied, 4)
   })

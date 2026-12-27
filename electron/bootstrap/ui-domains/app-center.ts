@@ -9,7 +9,11 @@ export function createAppCenterRuntime(environment: UiDomainEnvironment): UiDoma
   const waiting = createAppWaiting({
     sources: () => environment.messageSources(),
     onReadFailed: (source, error) => environment.runtimeLog.exception('main', 'app-center.waiting-read-failed', error, { source }),
-    onChange: (appId) => void appCenter.activityChanged(appId),
+    onChange: (appId) => {
+      void appCenter.activityChanged(appId).catch((error: unknown) => {
+        environment.runtimeLog.exception('main', 'app-center.activity-update-failed', error, { appId })
+      })
+    },
   })
   const appCenter = createAppCenterService({
     store: createAppChoiceStore(path.join(environment.userDataDirectory, 'app-center')),

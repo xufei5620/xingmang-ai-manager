@@ -195,7 +195,7 @@ describe('the group chat page on real data', () => {
     expect(live.getState().dialog).toMatchObject({ kind: 'undo', earlierFolder: true, blocked: ['价目表.csv'] })
     undoAdoption.mockResolvedValueOnce(ok({ restored: 2, kept: [], blocked: [], group }))
     await live.undo(group.groupId, true)
-    expect(toasts).toEqual([{ text: '已恢复 2 个文件' }])
+    expect(toasts).toEqual([{ text: '已将 2 个文件改回写入前的内容' }])
   })
 
   it('can stop while something else is being submitted', async () => {

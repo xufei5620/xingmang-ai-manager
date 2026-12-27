@@ -455,7 +455,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       // 全都恢复了就说一声，有没动的才摆出来给客户看是哪几个。
       const clean = kept.length === 0 && blocked.length === 0
       set({ dialog: clean ? null : { kind: 'undo', groupId, earlierFolder, restored, kept, blocked } })
-      if (clean) notify({ text: `${earlierFolder ? '已恢复' : '已撤销，恢复了'} ${restored} 个文件` })
+      if (clean) notify({ text: earlierFolder ? `已将 ${restored} 个文件改回写入前的内容` : `已撤销，恢复了 ${restored} 个文件` })
     }),
 
     requestDelete: (groupId) => once(`delete/${groupId}`, async () => {

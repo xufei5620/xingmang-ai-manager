@@ -66,8 +66,11 @@ export default function register({ check, open }) {
     await pinned.click()
     await page.locator('.works-slot').waitFor()
     await page.waitForFunction(() => !document.querySelector('.works-message'))
-    // 左侧栏还在收起来，打开以后可能又挪过位置，所以只看打开的那一次。
-    assert.deepEqual((await calls(page)).filter(([name]) => name === 'open'), [['open', { workId: 'page-1', visible: true }]])
+    // 打开作品时左侧栏慢慢收窄，中间那块跟着变宽，每变一点就重新摆一次，所以打开后面可以跟着几次“摆好”。
+    const opening = await calls(page)
+    const openedAt = opening.findLastIndex(([kind]) => kind === 'open')
+    assert.deepEqual(opening[openedAt], ['open', { workId: 'page-1', visible: true }])
+    for (const later of opening.slice(openedAt + 1)) assert.deepEqual(later, ['place', true])
     // 作品那一层永远在网页上面：账号菜单打开时让开，关上再回来。
     await page.locator('.xm-sidebar').getByRole('button', { name: /客户甲/ }).click()
     await page.waitForFunction(() => window.appsHost.calls.at(-1)[1] === false)

@@ -957,6 +957,7 @@ export function remoteFileName(path: string): string {
  * 改文件卡片的正文（#1407）。以前整段拼好再截到上限，路径一长，截掉的正是最后的「另外还有」和「可写范围」，
  * 客户看到半截路径，以为要改的就这些。现在只列整条放得下的文件，其余都算进「另外还有」，「可写范围」整行留在最后。
  * 「可写范围」那一行自己都放不下就返回 null，由调用方不问直接拒，跟显示不全的权限申请一样。
+ * 要遮的文件名不并进“另有 N 个文件”：客户不知道还有它。这种也返回 null，说明见 fileChangeHidesName。
  */
 export function buildFileChangeSummary(params: Record<string, unknown>, changedFiles: readonly RemoteFileChangeLine[], options: ApprovalDisplayOptions): string | null {
   const grantRoot = stringField(params.grantRoot)
@@ -969,9 +970,14 @@ export function buildFileChangeSummary(params: Record<string, unknown>, changedF
     }))
     if (changedFiles.length > shown) lines.push(`另有 ${changedFiles.length - shown} 个文件`)
     const summary = [...lines, ...tail].join('\n')
-    if (showsInFull(summary, options)) return summary
+    if (summary.length <= maxSummaryLength) return showsInFull(summary, options) && !fileChangeHidesName(changedFiles, options) ? summary : null
   }
   return null
+}
+
+/** 要改的文件里有没有名字要遮的：没列出来的也算。 */
+export function fileChangeHidesName(changedFiles: readonly RemoteFileChangeLine[], options: ApprovalDisplayOptions): boolean {
+  return changedFiles.some((change) => [change.path, change.movePath ?? ''].some((name) => redactRemoteText(name, options) !== displayPath(name, options)))
 }
 
 /** Codex 发来的审批请求翻成渠道无关、已脱敏截断的样子。 */
@@ -4318,9 +4324,12 @@ export class CodexRemoteService {
     const itemId = stringField(params.itemId)
     const changedFiles = itemId ? this.fileChanges.get(itemId) ?? [] : []
     if (kind === 'file-change' && buildFileChangeSummary(params, changedFiles, display) === null) {
-      // 同上：「可写范围」整行放不下，客户点「同意」时看不全要放开写的地方。
-      this.options.log('info', 'remote.file-change-refused', { channel: runtime.id })
-      if (!this.disposed && runtime.turn === turn && !turn.stoppedByUser) void this.sendText(runtime, remoteMessages.permissionsRefused)
+      // 同上：「可写范围」整行放不下、有要遮的文件名，客户点「同意」时都看不全要改的地方。
+      const hidesName = fileChangeHidesName(changedFiles, display)
+      this.options.log('info', 'remote.file-change-refused', { channel: runtime.id, reason: hidesName ? 'hidden-name' : 'scope' })
+      if (!this.disposed && runtime.turn === turn && !turn.stoppedByUser) {
+        void this.sendText(runtime, hidesName ? remoteMessages.fileNameHidden : remoteMessages.permissionsRefused)
+      }
       return 'decline'
     }
     const id = await this.allocateApprovalId()
