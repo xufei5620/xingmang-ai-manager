@@ -149,7 +149,8 @@ export function createDictation(options: DictationOptions): Dictation {
     if (closed) return
     const text = await decode(audio)
     if (closed) return
-    span.push({ audio, text, settled: true })
+    // 停顿以后再识别一遍，反而什么都没出来时，留着客户已经看见的那几个字。
+    span.push({ audio, text: text || preview, settled: true })
     spanSamples += audio.length
     preview = ''
     previewedSamples = 0
