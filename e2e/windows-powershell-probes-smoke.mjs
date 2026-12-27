@@ -818,19 +818,26 @@ const { windowsVolumesScript } = compiled('recovery-media-root')
 // and query, then force a positive result without requiring a physical disk.
 checks.push(['recovery sees only verified internal drive letters in ConstrainedLanguage', async () => {
   const actual = (await runConstrained(windowsVolumesScript)).trim()
-  if (actual) assert.match(actual, /^[A-Z](?:\r?\n[A-Z])*$/)
+  console.log(`info recovery drives on this machine: ${actual.replace(/\r?\n/g, ', ') || 'none'}`)
+  // Whatever hardware this is, the disk of the running Windows has to be recognised.
+  assert.match(actual, /^[A-Z] (?:internal|system|fixed)(?:\r?\n[A-Z] (?:internal|system|fixed))*$/)
+  assert.ok(actual.split(/\r?\n/).includes(`${process.env.SystemDrive[0].toUpperCase()} system`), `system drive missing: ${actual}`)
   const listing = String.raw`
 function Get-CimInstance {
   param($ClassName)
   switch ($ClassName) {
-    'Win32_DiskDrive' { foreach ($n in 0..4) { @{ Index=$n; PNPDeviceID="disk$n" } } }
-    'Win32_PnPEntity' { foreach ($n in 0..4) { @{ DeviceID="disk$n" } } }
+    'Win32_DiskDrive' { foreach ($n in 0..8) { @{ Index=$n; PNPDeviceID="disk$n" } } }
+    'Win32_PnPEntity' { foreach ($n in 0..8) { @{ DeviceID="disk$n" } } }
     'MSFT_Disk' {
       @{ Number=0; BusType=17; IsOffline=$false }
       @{ Number=1; BusType=7; IsOffline=$false }
       @{ Number=2; BusType=11; IsOffline=$true }
       @{ Number=3; BusType=11; IsOffline=$false }
       @{ Number=4; BusType=11; IsOffline=$false }
+      @{ Number=5; BusType=__BOOT_BUS__; IsOffline=$false; IsBoot=$true }
+      @{ Number=6; BusType=7; IsOffline=$false; IsBoot=$false; IsSystem=$true }
+      @{ Number=7; BusType=9; IsOffline=$false }
+      @{ Number=8; BusType=13; IsOffline=$false }
     }
     default { throw 'unexpected disk query' }
   }
@@ -839,13 +846,18 @@ function Invoke-CimMethod {
   param($InputObject, $MethodName, $Arguments)
   if ($MethodName -ne 'GetDeviceProperties' -or $Arguments.devicePropertyKeys[0] -ne 'DEVPKEY_Device_RemovalPolicy') { throw 'unexpected property query' }
   if ($InputObject.DeviceID -eq 'disk4') { return }
+  if ($InputObject.DeviceID -in @('disk5','disk6','disk7','disk8')) { throw 'unexpected policy query' }
   $policy = if ($InputObject.DeviceID -eq 'disk3') { 2 } else { 1 }
   @{ ReturnValue=0; deviceProperties=@(@{ Data=$policy }) }
 }
 function Get-CimAssociatedInstance {
   param($InputObject, $Association)
   if ($Association -eq 'MSFT_DiskToPartition') {
-    if ($InputObject.Number -ne 0) { throw 'unexpected partition lookup' }
+    if ($InputObject.Number -in @(1,2,6,7)) { throw 'opened a removable, offline or network disk' }
+    if ($InputObject.Number -eq 3) { return @{ DriveLetter='S' } }
+    if ($InputObject.Number -eq 4) { return @{ DriveLetter='T' } }
+    if ($InputObject.Number -eq 5) { return @(@{ DriveLetter='W' }, @{ DriveLetter='E' }) }
+    if ($InputObject.Number -eq 8) { return @{ DriveLetter='M' } }
     foreach ($letter in 'C','D','E','F','G','H','I','') { @{ DriveLetter=$letter } }
   } elseif ($Association -eq 'MSFT_PartitionToVolume') {
     $letter = $InputObject.DriveLetter
@@ -857,8 +869,11 @@ function Get-CimAssociatedInstance {
   } else { throw 'unexpected association' }
 }
 `
-  const output = await runConstrained(`${listing}\n${windowsVolumesScript}`)
-  assert.deepEqual(output.trim().split(/\r?\n/), ['C', 'D'])
+  // The disk of the running Windows counts whatever it is attached to: SCSI in a virtual machine, or USB.
+  for (const bootBus of ['1', '7']) {
+    const output = await runConstrained(`${listing.replace('__BOOT_BUS__', bootBus)}\n${windowsVolumesScript}`)
+    assert.deepEqual(output.trim().split(/\r?\n/), ['C internal', 'D internal', 'S fixed', 'T fixed', 'W system', 'M fixed'])
+  }
 }])
 
 // Where an application-control policy is enforced, the update, install and

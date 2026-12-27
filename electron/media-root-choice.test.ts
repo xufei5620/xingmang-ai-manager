@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { describeMediaRootFolder, detectSyncedFolder, resolveMediaRootFolder, suggestMediaRootFolders } from './media-root-choice'
 
 const gb = 1024 ** 3
@@ -10,7 +10,7 @@ function space(sizes: Record<string, number>) {
   }
 }
 const windows = {
-  platform: 'win32' as const, home: 'C:\\Users\\me', env: { SystemDrive: 'C:' },
+  platform: 'win32' as const, home: 'C:\\Users\\me', userData: 'C:\\Users\\me\\data', env: { SystemDrive: 'C:' },
   media: { localVolumes: async () => ['C:\\', 'D:\\', 'E:\\'] },
 }
 
@@ -25,9 +25,23 @@ describe('media folder choices', () => {
     expect(await suggestMediaRootFolders({ ...windows, readSpace: space({ 'C:': gb, 'D:': gb }) })).toEqual([])
   })
 
+  it.each([[[]], [['D:\\', 'E:\\']]])('suggests no disk, and measures none, before the drive with the app data is recognised (%j)', async (mounts: string[]) => {
+    const readSpace = vi.fn(space({ 'D:': 900 * gb, 'E:': 900 * gb }))
+    const context = { ...windows, media: { localVolumes: async () => mounts }, readSpace }
+    await expect(suggestMediaRootFolders(context)).rejects.toThrow('没有认出这块硬盘')
+    expect(readSpace).not.toHaveBeenCalled()
+  })
+
+  it('suggests a disk that also holds the app data', async () => {
+    const context = {
+      ...windows, userData: 'D:\\data', media: { localVolumes: async () => ['C:\\', 'D:\\'] }, readSpace: space({ 'C:': 9 * gb, 'D:': 9 * gb }),
+    }
+    expect((await suggestMediaRootFolders(context))[0].directory).toBe('D:\\星芒AI素材')
+  })
+
   it.runIf(process.platform !== 'win32')('keeps to the home folder elsewhere', async () => {
     const context = {
-      platform: 'darwin' as const, home: '/Users/me', env: {}, media: { localVolumes: async () => ['/'] },
+      platform: 'darwin' as const, home: '/Users/me', userData: '/Users/me/data', env: {}, media: { localVolumes: async () => ['/'] },
       readSpace: space({ '/': 100 * gb }),
     }
     expect(await suggestMediaRootFolders(context)).toEqual([

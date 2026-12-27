@@ -38,7 +38,7 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
     },
     getLease: () => environment.captureAccount()?.lease ?? null,
     choice: {
-      platform, home: os.homedir(), env: process.env,
+      platform, home: os.homedir(), userData: environment.userDataDirectory, env: process.env,
       get media() { return currentBusiness().recoveryMedia },
     },
     pickFolder, openDirectory,
