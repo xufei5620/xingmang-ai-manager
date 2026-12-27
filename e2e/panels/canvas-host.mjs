@@ -310,6 +310,49 @@ export default function register({ check, open }) {
     assert.equal(await newBoard(page).count(), 0)
   })
 
+  check('messages stay clear of the title, the search box, the save warning and the column in the smallest window', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '还没存')
+    const toast = page.locator('.xm-toast')
+    async function assertClear(...covered) {
+      await toast.evaluate((element) => Promise.all(element.getAnimations().map(({ finished }) => finished)))
+      const message = await toast.boundingBox()
+      for (const part of covered) {
+        const box = await part.boundingBox()
+        const apart = message.x >= box.x + box.width || box.x >= message.x + message.width || message.y >= box.y + box.height || box.y >= message.y + message.height
+        assert.ok(apart, 'the message covers something')
+      }
+    }
+    await saveFailed(page).click()
+    await toast.waitFor()
+    await assertClear(saveFailed(page))
+
+    await page.getByRole('button', { name: /^更多操作/ }).click()
+    await page.getByRole('menuitem', { name: '删除' }).click()
+    await toast.getByRole('button', { name: '撤销' }).hover()
+    await assertClear(page.getByRole('heading', { name: '全部画布' }), page.locator('.xm-page-header .canvas-search'))
+    // 我的素材多一行筛选，也要让开。
+    await page.locator('.xm-column').getByRole('button', { name: '我的素材' }).press('Enter')
+    await assertClear(page.getByRole('heading', { name: '我的素材' }), page.locator('.canvas-filters .canvas-search'), page.locator('.canvas-filters').getByRole('button', { name: '上传' }))
+
+    // 写满一整句还带“撤销”的也不压着左栏、不截字；853×498 是最小的窗口把界面大小调到 125%。
+    await toast.locator('span').evaluate((element) => { element.textContent = '这个画布的文件坏了，打不开。原文件还留着，可以联系客服帮忙看。' })
+    for (const [width, height] of [[960, 560], [853, 498]]) {
+      await page.setViewportSize({ width, height })
+      for (const section of ['我的素材', '全部画布']) {
+        await page.locator('.xm-column').getByRole('button', { name: section }).press('Enter')
+        await page.getByRole('heading', { name: section }).waitFor()
+        await toast.hover()
+        await assertClear(page.locator('.xm-column'), page.getByRole('heading', { name: section }), page.locator('.canvas-section .canvas-search'))
+        assert.ok(await toast.locator('span').evaluate((element) => element.scrollWidth <= element.clientWidth), 'the message is cut short')
+        const { x, width: length } = await toast.boundingBox()
+        assert.ok(x + length <= width, 'the message runs out of the window')
+      }
+    }
+  })
+
   check('a folder that disappears while drawing keeps the board, and it is saved into the next folder', async (page) => {
     await openHost(page)
     await openCanvas(page)
