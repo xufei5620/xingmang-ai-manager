@@ -680,6 +680,36 @@ export default function register({ check, open }) {
     assert.equal(await page.locator('.login-form input').first().inputValue(), 'demo')
   })
 
+  check('leaving the password reset by keyboard puts the sign-in page back as it was', async (page) => {
+    await openHost(page, { signedOut: true })
+    const account = page.locator('[data-login-field="u"]')
+    const forgot = page.getByRole('button', { name: '忘记密码？' })
+    const back = () => page.getByRole('heading', { name: '登录星芒 AI' }).waitFor()
+    for (const key of ['Escape', 'Alt+ArrowLeft']) {
+      await forgot.click()
+      await page.getByRole('heading', { name: '找回密码' }).waitFor()
+      assert.equal(await account.inputValue(), '')
+      await page.keyboard.press(key)
+      await back()
+      // 用户名和存着的密码都还在。
+      assert.equal(await account.inputValue(), 'demo')
+      await page.getByLabel('密码，已保存').waitFor()
+    }
+    await forgot.click()
+    await account.fill('new@example.com')
+    await page.getByRole('button', { name: '返回', exact: true }).click()
+    await back()
+    assert.equal(await account.inputValue(), 'new@example.com')
+    assert.equal(await page.getByLabel('密码，已保存').count(), 0)
+
+    await page.getByLabel('密码', { exact: true }).fill('typed-password')
+    await forgot.click()
+    await page.keyboard.press('Escape')
+    await back()
+    assert.equal(await account.inputValue(), 'new@example.com')
+    assert.equal(await page.getByLabel('密码', { exact: true }).inputValue(), 'typed-password')
+  })
+
   check('switching accounts asks first while a conversation is being answered', async (page) => {
     await openSettings(page, { answering: true })
     await page.keyboard.press('Escape')

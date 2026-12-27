@@ -128,6 +128,8 @@ export function LoginPage(props: LoginPageProps) {
   const requestGenerationRef = useRef(0)
   const savedPasswordClearedRef = useRef(!initial?.savedPassword)
   const focusFrameRef = useRef(0)
+  /** 去找回密码之前登录页上填着什么，回来时照原样放回去。 */
+  const signInDraftRef = useRef<{ readonly identifier: string; readonly savedPassword: boolean; readonly savedPasswordCleared: boolean } | null>(null)
   const submittingForm = Boolean(props.submitting || busyAction === 'submit')
   const verifyingOtp = step === 'code' && Boolean(props.verifyingCode || busyAction === 'verify')
   const resendingCode = busyAction === 'resend'
@@ -138,6 +140,11 @@ export function LoginPage(props: LoginPageProps) {
     requestGenerationRef.current += 1
     window.cancelAnimationFrame(focusFrameRef.current)
   }, [])
+
+  function isMacPlatform(): boolean {
+    return props.platform === 'macos'
+      || (!props.platform && typeof document !== 'undefined' && Boolean(formRef.current?.closest('[data-platform="macos"]')))
+  }
 
   function startResendCooldown(seconds = 60) {
     if (seconds <= 0) {
@@ -217,6 +224,23 @@ export function LoginPage(props: LoginPageProps) {
       document.removeEventListener('visibilitychange', handleWakeSync)
     }
   }, [resendDeadlineMs])
+
+  // 找回密码那两步用键盘也退得回去：Esc，或者跟别处一样的 Alt ←（Mac 上是 ⌘ [）。
+  const canGoBackByKey = step === 'fp' || step === 'lnk'
+  useEffect(() => {
+    if (!canGoBackByKey) return undefined
+    function goBackByKey(event: globalThis.KeyboardEvent) {
+      // 正在打拼音时 Esc 是取消拼音；上面开着弹窗时先归弹窗。
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || document.querySelector('[role="dialog"]')) return
+      const backWithAlt = event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowLeft'
+      const backWithCommand = event.metaKey && !event.altKey && !event.ctrlKey && event.key === '['
+      if (event.key !== 'Escape' && !(isMacPlatform() ? backWithCommand : backWithAlt)) return
+      event.preventDefault()
+      formRef.current?.querySelector<HTMLButtonElement>('.login-back')?.click()
+    }
+    window.addEventListener('keydown', goBackByKey)
+    return () => window.removeEventListener('keydown', goBackByKey)
+  }, [canGoBackByKey, props.platform])
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
@@ -338,11 +362,25 @@ export function LoginPage(props: LoginPageProps) {
   function openForgotPasswordStep() {
     if (busy) return
     const normalized = normalizeEmailInput(email)
+    signInDraftRef.current = { identifier: email, savedPassword, savedPasswordCleared: savedPasswordClearedRef.current }
     if (!normalized.includes('@')) {
       clearSavedPasswordState()
       setEmail('')
     }
     goToStep('fp', 'u')
+  }
+
+  function leaveForgotPasswordStep() {
+    const draft = signInDraftRef.current
+    signInDraftRef.current = null
+    const typed = normalizeEmailInput(email)
+    // 换填了别的邮箱的，留下新填的；没动过的，连同存着的密码一起放回去。
+    if (draft && (typed === '' || typed === normalizeEmailInput(draft.identifier))) {
+      setEmail(draft.identifier)
+      setSavedPassword(draft.savedPassword)
+      savedPasswordClearedRef.current = draft.savedPasswordCleared
+    }
+    goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { allowWhileBusy: true })
   }
 
   function handleErrorAction(action: LoginErrorAction) {
@@ -584,8 +622,7 @@ export function LoginPage(props: LoginPageProps) {
   async function handlePasteResetClick() {
     if (busy) return
     const generation = requestGenerationRef.current
-    const isMac = props.platform === 'macos'
-      || (!props.platform && typeof document !== 'undefined' && Boolean(formRef.current?.closest('[data-platform="macos"]')))
+    const isMac = isMacPlatform()
     // The window is never allowed to read the clipboard, so without a host
     // callback the button only puts the cursor in the field and says which keys paste.
     let text: string | null = null
@@ -1040,7 +1077,7 @@ export function LoginPage(props: LoginPageProps) {
   function renderForgotPasswordStep() {
     return (
       <>
-        <Button variant="quiet" className="login-back" onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { allowWhileBusy: true })}>
+        <Button variant="quiet" className="login-back" onClick={leaveForgotPasswordStep}>
           <Icon name="chevron-left" size={17} />
           返回
         </Button>
