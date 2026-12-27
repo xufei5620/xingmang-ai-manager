@@ -117,11 +117,12 @@ function describeMember({ displayName, state, pendingRequest, finishedAt }: Grou
 export function buildGroupChatMessages(groups: readonly Pick<GroupChatView, 'groupId' | 'title' | 'members' | 'updatedAt'>[]): readonly SourceMessage[] {
   return groups.flatMap(({ groupId, title, members, updatedAt }) => {
     const working = members.some(({ state }) => state === 'preparing' || state === 'running' || state === 'awaiting')
+    const partial = !working && members.some(({ state }) => state === 'ready') && members.some(({ state }) => state === 'failed' || state === 'interrupted')
     return members.flatMap((member): SourceMessage[] => {
       const described = describeMember(member, updatedAt)
       if (!described) return []
-      const quiet = working && described.category === 'task' ? { quiet: true as const } : {}
-      return [{ ...described, ...quiet, key: `${groupId}:${member.providerId}:${described.key}`, title, target: { kind: 'group-chat', groupId } }]
+      const together = described.category !== 'task' ? {} : working ? { quiet: true as const } : partial ? { partial: true as const } : {}
+      return [{ ...described, ...together, key: `${groupId}:${member.providerId}:${described.key}`, title, target: { kind: 'group-chat', groupId } }]
     })
   })
 }

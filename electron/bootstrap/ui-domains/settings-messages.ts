@@ -92,19 +92,21 @@ export function createSettingsMessages({ readStored, updateStored, readUsageShar
   /** 告知那一条看过以后，这次打开里还留着给客户再看；别的看过就收起来。 */
   let told: SourceMessage | null = null
   const handled = new Set<string>()
-  let restart: SourceMessage | null = null
+  let restart: ToolRouteRestartHint | null = null
   let payload: SourceMessage | null = null
 
   function collect(): readonly SourceMessage[] {
     const stored = readStored()
     // 主进程只留半小时；客户没看过的，这次打开里一直留着。
-    if (stored.toolRouteRestartHint) restart = describeRestart(stored.toolRouteRestartHint) ?? restart
+    if (stored.toolRouteRestartHint && describeRestart(stored.toolRouteRestartHint)) restart = stored.toolRouteRestartHint
     if (stored.codexPayloadNotice) payload = describePayload(stored.codexPayloadNotice)
+    // 客户关掉这类提醒以后，已经列出来的也收起来。对话太大换线那种不归这个开关管，跟主进程一致。
+    const reminds = stored.toolRouteRestartHints !== false || restart?.cause === 'payload-too-large'
     const untold = resolveUntoldSending(stored, readUsageSharing())
     const sending = untold ? { ...describeSending(untold), read: false } : told
     return [
       ...(sending ? [sending] : []),
-      ...[restart, payload].flatMap((message) => (message && !handled.has(message.key) ? [{ ...message, read: false }] : [])),
+      ...[restart && reminds ? describeRestart(restart) : null, payload].flatMap((message) => (message && !handled.has(message.key) ? [{ ...message, read: false }] : [])),
     ]
   }
 
@@ -134,6 +136,10 @@ export function createSettingsMessages({ readStored, updateStored, readUsageShar
     },
     forget() {
       restart = null
+      // 对话太大那条主进程不分账号，半小时内一直给；记成说过了，不会再读回来给下一个人看。
+      const { codexPayloadNotice } = readStored()
+      if (codexPayloadNotice) handled.add(describePayload(codexPayloadNotice).key)
+      if (payload) handled.add(payload.key)
       payload = null
     },
     dispose: () => listeners.clear(),

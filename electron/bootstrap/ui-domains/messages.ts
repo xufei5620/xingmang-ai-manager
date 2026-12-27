@@ -1,14 +1,13 @@
 import path from 'node:path'
 import { createMessageCenter } from '../../message-center/center'
 import { createChatMessages } from '../../message-center/chat-source'
-import { createArrivalNotices, watchHomeChat, type DesktopNotice } from '../../message-center/desktop-notices'
+import { buildArrivalNotices, watchHomeChat, type DesktopNotice } from '../../message-center/desktop-notices'
 import { createMessageReadStore } from '../../message-center/read-store'
 import type { MessagesDomainService, MessageSource } from '../../ui-bridge/core/messages-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 export function createMessagesRuntime(environment: UiDomainEnvironment): UiDomainRuntime<MessagesDomainService> {
   const { nativeChat } = environment
-  const buildArrivalNotices = createArrivalNotices()
 
   function show({ target, ...notice }: DesktopNotice, from?: { readonly source: MessageSource; readonly keys: readonly string[] }): void {
     const account = environment.captureAccount()

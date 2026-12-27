@@ -36,59 +36,50 @@ function topicOf(source: MessageSource, { key, target }: SourceMessage): string 
   }
 }
 
-function describeArrivals(messages: readonly SourceMessage[], failedBefore: boolean): Pick<DesktopNotice, 'kind' | 'body'> {
+function describeArrivals(messages: readonly SourceMessage[]): Pick<DesktopNotice, 'kind' | 'body'> {
   if (messages.some(({ category }) => category === 'waiting')) return { kind: 'task', body: '待处理，请返回星芒查看。' }
-  const failed = messages.filter(({ interrupted }) => interrupted).length
-  if (failed === messages.length) return { kind: 'cliTrouble', body: '未完成，请返回星芒查看原因。' }
-  if (failed > 0 || failedBefore) return { kind: 'task', body: '部分未完成，请返回星芒查看原因。' }
+  if (messages.some(({ partial }) => partial)) return { kind: 'task', body: '部分未完成，请返回星芒查看原因。' }
+  if (messages.some(({ interrupted }) => interrupted)) return { kind: 'cliTrouble', body: '未完成，请返回星芒查看原因。' }
   return { kind: 'task', body: '已完成，请返回星芒查看结果。' }
+}
+
+function titleOf(source: MessageSource, { title }: SourceMessage): string | null {
+  switch (source) {
+    // 名字是客户自己给 Bot 取的；要重开哪几样工具是写死的字。别处的标题、说明里有对话内容，不放进系统通知。
+    case 'bots':
+    case 'settings': return title
+    case 'teamwork': return '多 AI 分工'
+    case 'groupChat': return 'AI 群聊'
+    default: return null
+  }
 }
 
 /**
  * 消息中心新来的几条要不要弹。同一件事一次来了几条只弹一条。自动任务、邮件、公告各自弹过了；
  * 对话的做完、没做完不进消息中心，在下面另外听。
  */
-export function createArrivalNotices(): (source: MessageSource, messages: readonly SourceMessage[]) => readonly ArrivalNotice[] {
-  /** 别的 AI 还在做时没做成的，当时没弹，等最后一家做完一起说。 */
-  const failedQuietly = new Set<string>()
-
-  function titleOf(source: MessageSource, { title }: SourceMessage): string | null {
-    switch (source) {
-      // 名字是客户自己给 Bot 取的；要重开哪几样工具是写死的字。别处的标题、说明里有对话内容，不放进系统通知。
-      case 'bots':
-      case 'settings': return title
-      case 'teamwork': return '多 AI 分工'
-      case 'groupChat': return 'AI 群聊'
-      default: return null
-    }
+export function buildArrivalNotices(source: MessageSource, messages: readonly SourceMessage[]): readonly ArrivalNotice[] {
+  const topics = new Map<string, SourceMessage[]>()
+  for (const message of messages) {
+    // 还有别的 AI 在做的先不弹，最后一家停下时一起说。
+    if (message.category === 'announcement' || message.quiet) continue
+    const topic = topicOf(source, message)
+    topics.set(topic, [...topics.get(topic) ?? [], message])
   }
-
-  return (source, messages) => {
-    const topics = new Map<string, SourceMessage[]>()
-    for (const message of messages) {
-      if (message.category === 'announcement') continue
-      const topic = topicOf(source, message)
-      topics.set(topic, [...topics.get(topic) ?? [], message])
-    }
-    return [...topics].flatMap(([topic, together]): ArrivalNotice[] => {
-      const last = together.at(-1)!
-      const title = titleOf(source, last)
-      if (title === null) return []
-      const failedBefore = failedQuietly.has(topic)
-      if (together.some(({ quiet, interrupted }) => quiet && interrupted)) failedQuietly.add(topic)
-      if (together.every(({ quiet }) => quiet)) return []
-      if (together.every(({ category }) => category === 'task')) failedQuietly.delete(topic)
-      return [{
-        key: `${source}:${last.key}`,
-        topic,
-        title,
-        ...describeArrivals(together, failedBefore),
-        ...(source === 'settings' ? { body: last.detail } : {}),
-        target: last.target,
-        keys: together.map(({ key }) => key),
-      }]
-    })
-  }
+  return [...topics].flatMap(([topic, together]): ArrivalNotice[] => {
+    const last = together.at(-1)!
+    const title = titleOf(source, last)
+    if (title === null) return []
+    return [{
+      key: `${source}:${last.key}`,
+      topic,
+      title,
+      ...describeArrivals(together),
+      ...(source === 'settings' ? { body: last.detail } : {}),
+      target: last.target,
+      keys: together.map(({ key }) => key),
+    }]
+  })
 }
 
 export type HomeChat = Pick<NativeChatService, 'subscribe' | 'getActiveTurns'>

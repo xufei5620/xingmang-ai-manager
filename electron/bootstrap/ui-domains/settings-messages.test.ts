@@ -74,6 +74,24 @@ describe('telling the customer to open tools again', () => {
     await expect(f.messages.read()).resolves.toEqual([])
   })
 
+  it('does not hand a chat that was too large to the next person either, though the main process still has it', async () => {
+    const f = createFixture({ ...told, codexPayloadNotice: { id: 1_798_000_000_005, kind: 'locked' } })
+    await expect(f.keys()).resolves.toEqual(['payload:1798000000005'])
+    f.messages.forget()
+    await expect(f.keys()).resolves.toEqual([])
+    f.change({ codexPayloadNotice: { id: 1_798_000_000_006, kind: 'locked' } })
+    await expect(f.keys()).resolves.toEqual(['payload:1798000000006'])
+  })
+
+  it('takes the reminder away when the customer turns it off, but not the one about a chat that was too large', async () => {
+    const f = createFixture({ ...told, toolRouteRestartHint: restartHint })
+    await expect(f.keys()).resolves.toHaveLength(1)
+    f.change({ toolRouteRestartHints: false, toolRouteRestartHint: undefined })
+    await expect(f.keys()).resolves.toEqual([])
+    f.change({ toolRouteRestartHint: { ...restartHint, id: restartHint.id + 2, cause: 'payload-too-large' } })
+    await expect(f.keys()).resolves.toEqual(['restart:1798000000002'])
+  })
+
   it('names what is open, and only interrupts the customer for that', () => {
     const { id } = restartHint
     expect(describeRestart({ id, codex: { cli: true, desktop: 'darwin', canRestartDesktop: false }, grok: 'running' })).toMatchObject({ detail: '请退出并重新打开 Codex 命令行、Codex 桌面端（按 ⌘Q 退出）、Grok' })

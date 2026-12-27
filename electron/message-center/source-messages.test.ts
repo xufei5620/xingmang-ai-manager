@@ -106,6 +106,12 @@ describe('group chat messages', () => {
     }])
     expect(group('ready', 'failed').map(({ quiet, interrupted }) => [quiet, interrupted])).toEqual([[undefined, undefined], [undefined, true]])
     for (const state of ['preparing', 'running', 'awaiting'] as const) expect(group('ready', state)[0]).toMatchObject({ quiet: true })
+    // Whether only some of them finished is read off how they all stand now, so a round the customer stopped leaves nothing behind.
+    expect(group('ready', 'failed').map(({ partial }) => partial)).toEqual([true, true])
+    expect(group('ready', 'interrupted', 'stopped').map(({ partial }) => partial)).toEqual([true, true])
+    for (const states of [['ready', 'ready'], ['failed', 'failed'], ['failed', 'stopped'], ['ready', 'stopped'], ['ready', 'failed', 'running']] as const) {
+      for (const message of group(...states)) expect(message).not.toHaveProperty('partial')
+    }
     // The one that waits is told at once, whatever the others do.
     const pendingRequest = { kind: 'question', requestId: 'q1', conversationId: 'c1' } as unknown as GroupChatMemberView['pendingRequest']
     expect(build({ state: 'awaiting', pendingRequest })[0]).not.toHaveProperty('quiet')
