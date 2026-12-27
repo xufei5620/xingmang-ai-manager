@@ -125,14 +125,16 @@ describe('what is asked before a step', () => {
     await again
   })
 
-  it('tells the model to click elsewhere when what is there only says how it stands', async () => {
-    const stands = [['list-item', '张三 已付款 816.00'], ['cell', '未付款'], ['data-item', '待付款'], ['text', '已付款'], ['cell', '已审核'], ['text', '已提交'], ['cell', '付款状态']] as const
-    const session = createSession({ controls: [...stands.map(([role, name], index) => control({ ref: `e${index + 1}`, role, name })), control({ ref: 'e20', role: 'text', name: '去付款' }), control({ ref: 'e21', name: '已付款' }), control({ ref: 'e22', role: 'cell', name: '张三' }), control({ ref: 'e23', role: 'cell', name: '' }), control({ ref: 'e24', role: 'list-item', name: '2026-12-27 王五 已提交 3 张' })] })
+  it('leaves words about paying alone, and asks once about others that only say how it stands', async () => {
+    const stands = [['list-item', '张三 已付款 816.00'], ['cell', '未付款'], ['data-item', '待付款'], ['text', '已付款'], ['cell', '付款状态'], ['text', '部分付款'], ['text', '付款中']] as const
+    const session = createSession({ controls: [...stands.map(([role, name], index) => control({ ref: `e${index + 1}`, role, name })), control({ ref: 'e20', role: 'text', name: '去付款' }), control({ ref: 'e21', name: '已付款' }), control({ ref: 'e22', role: 'cell', name: '张三' }), control({ ref: 'e23', role: 'cell', name: '' }), control({ ref: 'e24', role: 'list-item', name: '2026-12-27 王五 已提交 3 张' }), control({ ref: 'e25', role: 'text', name: '待审核' }), control({ ref: 'e26', role: 'list-item', name: '待发货' })] })
     const { tools, reply } = await session.begin()
     let latest = reply
     const settle = (clicking: Promise<DesktopToolReply>) => Promise.race([clicking, until(() => ['paused', 'confirming'].includes(session.view().state.status) && session.view().state).catch(() => null)])
     for (const [index, [, name]] of stands.entries()) {
-      expect(await settle(tools.call('click', at(latest, `e${index + 1}`))), name).toMatchObject({ failed: true, text: expect.stringContaining('别的格子') })
+      const answer = await settle(tools.call('click', at(latest, `e${index + 1}`)))
+      expect(answer, name).toMatchObject({ failed: true, text: expect.stringContaining('别的格子') })
+      expect(answer, name).toMatchObject({ text: expect.stringContaining('请客户自己点') })
       latest = await tools.call('look', {})
     }
     expect(session.world.actions).toEqual([])
@@ -147,14 +149,65 @@ describe('what is asked before a step', () => {
     expect(session.world.actions).toEqual([])
     // Words like that on a button that deletes are that button, and other words are clicked as before.
     session.world.seen = { around: control({ ref: 'a1', name: '删除' }) }
-    const deleting = tools.call('click', at(latest, 'e6'))
-    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“删除”里的“已提交”吗？' })
+    const deleting = tools.call('click', at(latest, 'e25'))
+    expect(await session.shows('confirming')).toMatchObject({ question: '替您点“删除”里的“待审核”吗？' })
     await session.agree()
     latest = await deleting
     session.world.seen = {}
     // A whole line of data is only picked, whatever is in it.
     for (const ref of ['e22', 'e23', 'e24']) latest = await tools.call('click', at(latest, ref))
     expect(session.world.actions).toHaveLength(4)
+    for (const [ref, name] of [['e25', '待审核'], ['e26', '待发货']] as const) {
+      const clicking = tools.call('click', at(latest, ref))
+      expect(await settle(clicking), name).toMatchObject({ status: 'confirming', question: `替您点“${name}”吗？`, accept: '点', refuse: '不点' })
+      await session.agree()
+      latest = await clicking
+      latest = await tools.call('click', at(latest, ref))
+    }
+    expect(session.world.actions).toHaveLength(8)
+  })
+
+  it('says which row it is, and takes a nod for that row only', async () => {
+    const session = createSession({ controls: [control({ ref: 'e1', name: '删除' }), control({ ref: 'e2', name: '归档' }), control({ ref: 'e3', role: 'text', name: '删除' }), control({ ref: 'e4', role: 'text', name: '张三' }), control({ ref: 'e5', role: 'image', name: '' })] })
+    const { tools, reply } = await session.begin()
+    let latest = reply
+    const asks = async (row: string | null, ref: string, question: string, detail = '窗口“出库单 - 进销存”', more: Record<string, unknown> = {}) => {
+      session.world.seen = { row }
+      const acting = tools.call('click', at(latest, ref, more))
+      expect(await session.shows('confirming')).toMatchObject({ question, detail })
+      await session.agree()
+      latest = await acting
+      expect(latest, question).not.toHaveProperty('failed')
+    }
+    await asks('张三\n816.00', 'e1', '替您点“张三 816.00”这一行的“删除”吗？')
+    await asks('张三\n816.00\n删除', 'e3', '替您点“张三 816.00”这一行的“删除”吗？')
+    await asks('张\u200b三\n 816.00\t元\n', 'e1', '替您点“张三 816.00 元”这一行的“删除”吗？')
+    // What does not fit goes below, so that the name of the button is never cut off.
+    await asks('20261227-0001\n张三\n816.00\n删除', 'e1', '替您点这一行的“删除”吗？', '这一行写着“20261227-0001 张三 816.00” · 窗口“出库单 - 进销存”')
+    await asks(`张三\n${'很长的备注'.repeat(20)}`, 'e1', '替您点这一行的“删除”吗？', `这一行写着“张三 ${'很长的备注'.repeat(7)}很…” · 窗口“出库单 - 进销存”`)
+    await asks('816.00\n张三', 'e4', '替您双击“816.00”这一行的“张三”吗？', undefined, { double: true })
+    await asks('张三\n816.00', 'e5', '认不出这一行里要点的是什么，替您点吗？', '这一行写着“张三 816.00” · 窗口“出库单 - 进销存”')
+    // Nothing but its own words, not in a row, or a row that cannot be read: as before.
+    for (const row of ['删除', null, '', ' ']) await asks(row, 'e1', '替您点“删除”吗？')
+
+    // One nod to a button nobody knows counts for its row, and for nothing when the row cannot be read.
+    await asks('张三', 'e2', '替您点“张三”这一行的“归档”吗？')
+    const before = session.world.actions.length
+    session.world.seen = { row: '张三' }
+    latest = await tools.call('click', at(latest, 'e2'))
+    expect(session.world.actions).toHaveLength(before + 1)
+    await asks('李四', 'e2', '替您点“李四”这一行的“归档”吗？')
+    for (let round = 0; round < 2; round += 1) await asks('', 'e2', '替您点“归档”吗？')
+
+    // Another row at that spot after the nod.
+    session.world.seen = { row: '张三' }
+    const deleting = tools.call('click', at(latest, 'e1'))
+    await session.shows('confirming')
+    session.world.seen = { row: '李四' }
+    const done = session.world.actions.length
+    await session.agree()
+    expect(await deleting).toMatchObject({ failed: true, text: expect.stringContaining('不一样') })
+    expect(session.world.actions).toHaveLength(done)
   })
 
   it('asks about the button around what is clicked, by the name of that button', async () => {

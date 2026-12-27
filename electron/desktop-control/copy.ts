@@ -85,7 +85,7 @@ export const providerCopy = {
 
 /** AI 看一眼就能改正的那些。 */
 const recoverable: Partial<Readonly<Record<AgentFailureCode, string>>> = {
-  target_covered: '那个位置上是别的东西，没有动。先用 desktop_look 看一眼，直接点想点的那一个；列表、树里的一行，换成点它别的格子里的文字，不要点“已付款”“未审核”这种只说办到哪一步的字。',
+  target_covered: '那个位置上是别的东西，没有动。先用 desktop_look 看一眼，直接点想点的那一个；列表、树里的一行，换成点它别的格子里的文字，不要点“已付款”“待付款”这种说付没付款的字；非点它不可的，请客户自己点。',
   outside_window: '那个位置不在窗口里。',
   snapshot_stale: '画面已经换过了，先用 desktop_look 重新看。',
   control_gone: '那个控件不在了，先用 desktop_look 重新看。',

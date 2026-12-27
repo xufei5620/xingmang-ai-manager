@@ -29,15 +29,16 @@ const MAX_DIALOG_ELEMENTS: usize = 200;
 const MAX_AROUND: usize = 4;
 /// 从落点往外一层层找到目标，最多这么多层。再多就是看不清，不点。
 const MAX_LAYERS: usize = 12;
+/// 读一行里每一格写着什么，最多看这么多个、往里看这么几层、看这么久。主进程等看一眼的回话只等 3 秒。
+const MAX_ROW_ELEMENTS: usize = 100;
+const MAX_ROW_DEPTH: u32 = 6;
+const MAX_ROW_MS: u64 = 800;
 /// 一个按钮高不过它上面那段字、那张图的几倍，宽不过那个高度的几倍，最高又是多少（屏幕放大一倍也够）。再大的是一栏、一页。
 const BUTTON_HEIGHTS: i32 = 5;
 const BUTTON_WIDTHS: i32 = 30;
 const BUTTON_HEIGHT: i32 = 160;
 /// 系统对话框的窗口种类。
 const DIALOG: &str = "#32770";
-
-/// 要点的位置，和刚刚在那里读到的控件。
-type Landing<Node> = ((i32, i32), Option<Element<Node>>);
 
 struct Tree<Node> {
     id: String,
@@ -87,6 +88,47 @@ struct Look<Node> {
     seen: Observation,
     control: Option<Element<Node>>,
     focused: Option<Element<Node>>,
+    /// 主窗口自己是哪一个。往外找的时候到它为止。
+    itself: Option<Node>,
+    row: Option<Row>,
+}
+
+impl<Node> Look<Node> {
+    /// 外面几样没过，里面的没有读。
+    fn from_outside(seen: Observation) -> Look<Node> {
+        Look { seen, control: None, focused: None, itself: None, row: None }
+    }
+}
+
+/// 要点的那个在表格、列表的一行里时，那一行每一格写着什么，一格一行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    text: String,
+    /// 有一格问不出来的、说不准是不是一整行的，不算读全。
+    whole: bool,
+}
+
+struct Reading {
+    cells: Vec<String>,
+    visited: usize,
+    deadline: u64,
+    whole: bool,
+}
+
+/// 一个位置第一次看的时候是什么。客户点头点的就是那一个，后来换成种类、名字都一样的另一个也不算。
+struct First<Node> {
+    place: Place,
+    node: Option<Node>,
+    row: Option<Row>,
+}
+
+/// 动手之前那个位置上要对得上的几样。
+struct Held<'a, Node> {
+    place: &'a Place,
+    aimed: &'a Aimed<Node>,
+    control: Option<&'a Element<Node>>,
+    itself: Option<&'a Node>,
+    layout: &'a Layout,
 }
 
 /// 最后一眼要核哪些。
@@ -115,6 +157,7 @@ pub struct Operator<D: Desktop> {
     begun: Option<Target>,
     tree: Option<Tree<D::Node>>,
     shot: Option<Shot>,
+    first: Option<First<D::Node>>,
     snapshots: u32,
     pause: fn(Duration),
 }
@@ -196,15 +239,21 @@ fn check_inside(role: Role) -> Result<(), Failure> {
     }
 }
 
-/// 为什么要点那里：办那件事（连同客户点头点的是哪一种），还是只为了把光标放进去。
+/// `around` 装着 `inside`，又高不了多少，像是装着这一格的那一行。量不出来的不算。
+fn is_line_around<Node>(around: &Element<Node>, inside: &Element<Node>) -> bool {
+    let (Some(around), Some(inside)) = (around.bounds, inside.bounds) else { return false };
+    around.height.saturating_mul(2) <= inside.height.saturating_mul(3)
+}
+
+/// 为什么要点那里：办那件事（连同客户点头点的是哪一种、主进程看到外面是哪个按钮、弹窗里写着什么），还是只为了把光标放进去。
 #[derive(Clone, Copy)]
-enum Purpose {
-    Press(Option<Confirmation>),
+enum Purpose<'a> {
+    Press { confirmed: Option<Confirmation>, around: Option<&'a Expectation>, dialog: Option<&'a str> },
     Write,
 }
 
 /// 落点和目标之间的一层：按下去先到它那里，所以它自己也要过一遍。`lowest` 是最里面、真正落到的那一层。
-fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool, purpose: Purpose) -> Result<(), Failure> {
+fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool, purpose: Purpose<'_>) -> Result<(), Failure> {
     check_inside(layer.role)?;
     let row = is_row(target.role);
     let confirmed = match purpose {
@@ -213,14 +262,16 @@ fn check_layer<Node>(layer: &Element<Node>, target: &Element<Node>, lowest: bool
         Purpose::Write => None,
         // 按钮上的字就是它自己的名字，连着弹窗那句话已经判过一遍，不再单独判。差一个字都不算。
         // 目标是一行数据时，它的名字不一定判过，照样判。
-        Purpose::Press(_) if layer.name == target.name && !row => return Ok(()),
-        Purpose::Press(confirmed) => confirmed,
+        Purpose::Press { .. } if layer.name == target.name && !row => return Ok(()),
+        Purpose::Press { confirmed, .. } => confirmed,
     };
     // 有的软件拿一段字、一张图、自己画的一块当按钮，种类上看不出来，就看它写着什么。
     // 不认得的字不算：一行里、一个按钮上本来就有字，目标已经判过一遍了。
-    match rules::classify(&Act::Click { control: Some(&describe(layer, String::new(), 0)), around: None, count: 1, dialog: None }) {
+    match rules::classify_inside(&describe(layer, String::new(), 0)) {
         Risk::Plain | Risk::Confirm(Confirmation::Unrecognized) => {}
         Risk::Confirm(kind) if confirmed == Some(kind) => {}
+        // 左边的分类叫“待审核”，里面的那段字也是“待审核”：客户点头点的就是这几个字。
+        Risk::Confirm(_) if confirmed == Some(Confirmation::Unrecognized) && layer.name == target.name => {}
         // 一行中间写着“已付款”“未付款”，只是说办到哪一步。不点，也不用停下来请客户付款，让 AI 换一格点。
         Risk::Payment if row && rules::is_status_text(&layer.name) => return Err(Failure::TargetCovered),
         // 写着删除、提交，客户没有答应过。主进程只看得到目标，问不到它，所以让 AI 直接去点它自己，那时候再问。
@@ -290,7 +341,7 @@ fn last_look<D: Desktop>(desktop: &mut D, target: &Target, last: &Last<D::Node>)
 
 impl<D: Desktop> Operator<D> {
     pub fn new(desktop: D, gate: Arc<Gate>, elevated: bool) -> Operator<D> {
-        Operator { desktop, gate, elevated, host_process_id: 0, host_directory: None, begun: None, tree: None, shot: None, snapshots: 0, pause: std::thread::sleep }
+        Operator { desktop, gate, elevated, host_process_id: 0, host_directory: None, begun: None, tree: None, shot: None, first: None, snapshots: 0, pause: std::thread::sleep }
     }
 
     #[cfg(any(test, feature = "fake"))]
@@ -318,8 +369,7 @@ impl<D: Desktop> Operator<D> {
             (Operation::Observe, Some(target)) => {
                 let ObserveParams { at } = read(request)?;
                 self.gate.look_again();
-                let aimed = at.map(|at| self.locate(target, &at)).transpose()?;
-                self.observe(target, aimed.as_ref()).map(|seen| Payload::Observation(Box::new(seen)))
+                self.observe(target, at).map(|seen| Payload::Observation(Box::new(seen)))
             }
             (Operation::InspectTree, Some(target)) => self.inspect_tree(seq, target, &read(request)?),
             (Operation::CaptureRegion, Some(target)) => self.capture(seq, target, &read(request)?),
@@ -436,8 +486,34 @@ impl<D: Desktop> Operator<D> {
     }
 
     /// 动手之前的那一眼。外面几样没过的，里面一个字都不读，照“读不出来”报。
-    fn observe(&mut self, target: &Target, aimed: Option<&Aimed<D::Node>>) -> Result<Observation, Failure> {
-        self.look(target, aimed).map(|look| look.seen)
+    fn observe(&mut self, target: &Target, at: Option<Place>) -> Result<Observation, Failure> {
+        let aimed = at.as_ref().map(|at| self.locate(target, at)).transpose()?;
+        let Look { seen, control, row, .. } = self.look(target, aimed.as_ref())?;
+        // 核得过去才算看过。主进程先看一眼、去问客户，客户点了头再看一眼：两眼之间换了，这里就说。
+        if let Some(place) = at.filter(|_| rules::check_target(target, &seen, Aim::Input { pointed: true }, self.host_directory.as_deref()).is_ok()) {
+            if self.first.as_ref().is_some_and(|first| first.place == place) {
+                self.check_first(&place, control.as_ref(), row.as_ref())?;
+            } else {
+                self.first = Some(First { place, node: control.map(|control| control.node), row });
+            }
+        }
+        Ok(seen)
+    }
+
+    /// 那个位置上还是不是第一次看的那一个，那一行还是不是写着那些。列表滚动的时候，同一个控件会拿去装另一行，编号看不出来，要看字。
+    fn check_first(&mut self, place: &Place, control: Option<&Element<D::Node>>, row: Option<&Row>) -> Result<(), Failure> {
+        let Some(first) = self.first.as_ref().filter(|first| first.place == *place) else {
+            // 照编号点的，列表里记着是哪一个。照图点的，没有先看过就说不出客户点头点的是哪一个。
+            return if matches!(place, Place::Control(_)) { Ok(()) } else { Err(Failure::ControlChanged) };
+        };
+        let same = match (control, &first.node) {
+            (None, None) => true,
+            (Some(control), Some(node)) => self.desktop.same(&control.node, node),
+            _ => false,
+        };
+        // 那时候就读不出来的没法比，主进程那边每次都会问。
+        let told = first.row.as_ref().map(|row| &row.text).filter(|text| !text.is_empty());
+        if same && told.is_none_or(|told| row.is_some_and(|row| row.text == *told)) { Ok(()) } else { Err(Failure::ControlChanged) }
     }
 
     fn look(&mut self, target: &Target, aimed: Option<&Aimed<D::Node>>) -> Result<Look<D::Node>, Failure> {
@@ -459,11 +535,12 @@ impl<D: Desktop> Operator<D> {
             web_address: Some(String::new()),
             control: None,
             around: None,
+            row: None,
             focused: None,
             dialog_text: None,
         };
         if rules::check_outside(target, session, &seen.window, seen.popup.as_ref(), self.host_directory.as_deref()).is_err() {
-            return Ok(Look { seen, control: None, focused: None });
+            return Ok(Look::from_outside(seen));
         }
         // 图拍完以后窗口挪过、改过大小，图里的那一点上现在是别的东西。
         if aimed.and_then(|aimed| aimed.layout.as_ref()).is_some_and(|layout| *layout != Layout::of(&seen)) {
@@ -474,7 +551,7 @@ impl<D: Desktop> Operator<D> {
         if pages.iter().all(|page| *page == Some(false)) {
             seen.web_address = None;
         } else {
-            return Ok(Look { seen, control: None, focused: None });
+            return Ok(Look::from_outside(seen));
         }
         seen.file_dialog = shown.iter().any(|id| self.desktop.child_classes(id).is_none_or(|classes| classes.iter().any(|class| rules::is_file_picker(class))));
         let passwords: Vec<Option<bool>> = shown.iter().map(|id| self.desktop.shows_password(id)).collect();
@@ -486,7 +563,7 @@ impl<D: Desktop> Operator<D> {
             Some(false)
         };
         if seen.password_visible != Some(false) {
-            return Ok(Look { seen, control: None, focused: None });
+            return Ok(Look::from_outside(seen));
         }
         let control = match aimed {
             // 图里的位置上现在是什么，只有这个位置真的是它的窗口才读。
@@ -496,12 +573,14 @@ impl<D: Desktop> Operator<D> {
         };
         let focused = self.desktop.focused(target.process_id);
         let itself = self.window_itself(&seen.window);
+        let row = control.as_ref().and_then(|control| self.read_row(control, itself.as_ref()));
+        seen.row = row.as_ref().map(|row| if row.whole { clip(&row.text, protocol::NAME_LENGTH) } else { String::new() });
         seen.control = aimed.and_then(|aimed| control.as_ref().map(|control| self.describe_shown(control, aimed.reference.clone(), itself.as_ref())));
         seen.focused = focused.as_ref().map(|focused| self.describe_shown(focused, "f1".into(), itself.as_ref()));
         // 读弹窗里的字可能要一两秒。这之后控件都要再读一遍才能动。
         seen.dialog_text = self.read_dialog(&seen);
         seen.around = control.as_ref().and_then(|control| self.look_around(control, itself.as_ref(), seen.dialog_text.as_deref()));
-        Ok(Look { seen, control, focused })
+        Ok(Look { seen, control, focused, itself, row })
     }
 
     /// 主窗口自己是哪一个，它的名字只是标题。系统的对话框当主窗口用的不算：它的标题就是在问什么，照它写着的判。
@@ -555,6 +634,64 @@ impl<D: Desktop> Operator<D> {
             at = self.desktop.parent(&around.node);
         }
         gravest
+    }
+
+    /// 要点的那个在哪一行里，那一行写着什么。不在一行里的给 `None`。
+    fn read_row(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>) -> Option<Row> {
+        let mut at = control.clone();
+        for _ in 0..MAX_LAYERS {
+            if itself.is_some_and(|itself| self.desktop.same(itself, &at.node)) {
+                return None;
+            }
+            if is_row(at.role) {
+                // 一格外面跟它差不多高的，就是装着这一格的那一行。有的软件一行也写成一格的样子，所以都往外看一眼。
+                let line = if is_grid(at.role) { self.desktop.parent(&at.node).filter(|around| is_line_around(around, &at)) } else { None };
+                // 有的表格没有“行”这一层，一格一格直接放在表里：只读得到这一格，不能说成是一行。
+                let alone = at.role == Role::Cell && line.is_none();
+                let mut reading = Reading { cells: Vec::new(), visited: 0, deadline: self.gate.now() + MAX_ROW_MS, whole: !alone };
+                self.read_cells(line.as_ref().unwrap_or(&at), 0, &mut reading);
+                return Some(Row { text: reading.cells.join("\n"), whole: reading.whole });
+            }
+            at = self.desktop.parent(&at.node)?;
+        }
+        // 找了这么多层还没有到头，说不准在不在一行里。
+        Some(Row { text: String::new(), whole: false })
+    }
+
+    /// 里面有字就读里面的，没有才用它自己的：有的软件一格的名字写成“第 2 列”，真正的字在里面。
+    fn read_cells(&mut self, element: &Element<D::Node>, depth: u32, reading: &mut Reading) {
+        // 按钮、勾选框、图标是给这一行用的，不是这一行写着什么。
+        if matches!(
+            element.role,
+            Role::Button | Role::SplitButton | Role::MenuItem | Role::CheckBox | Role::RadioButton | Role::Tab | Role::Header | Role::Slider | Role::ScrollBar | Role::Image | Role::Password
+        ) {
+            return;
+        }
+        reading.visited += 1;
+        if reading.visited > MAX_ROW_ELEMENTS {
+            return;
+        }
+        let value = element.value.as_deref().filter(|value| !value.trim().is_empty());
+        let name = Some(element.name.as_str()).filter(|name| !name.trim().is_empty());
+        let before = reading.cells.len();
+        // 树上的一级，名字就是它写着的字；里面可能装着成千上万个下一级，不去数。
+        let holds = matches!(element.role, Role::Container | Role::Custom | Role::Cell | Role::ListItem | Role::DataItem) || (element.role == Role::TreeItem && name.is_none());
+        // 一格自己有值的，就是它写着的字，不用再往里问。一行自己的值靠不住，有的只写着第几行。
+        if holds && (depth == 0 || value.is_none()) && depth < MAX_ROW_DEPTH {
+            match if self.gate.now() > reading.deadline { None } else { self.desktop.children(&element.node) } {
+                Some(children) => {
+                    // 一行下面还展开着几行的，那几行是别的行。
+                    let has_cells = children.iter().any(|child| child.role == Role::Cell);
+                    for child in children.iter().filter(|child| child.role != Role::TreeItem && !(has_cells && matches!(child.role, Role::ListItem | Role::DataItem))) {
+                        self.read_cells(child, depth + 1, reading);
+                    }
+                }
+                None => reading.whole = false,
+            }
+        }
+        if reading.cells.len() == before {
+            reading.cells.extend(value.or(name).map(|text| text.trim().to_string()));
+        }
     }
 
     /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。
@@ -677,29 +814,62 @@ impl<D: Desktop> Operator<D> {
         gate.send(seq, events, || last_look(desktop, target, last))
     }
 
-    /// 核完了，弹窗里的字也读完了，再读一遍那个位置上现在是什么。跟核的不一样就不动，一样就给回要点哪、刚读到的那个控件。
-    fn check_landing(&mut self, aimed: &Aimed<D::Node>, control: Option<&Element<D::Node>>, purpose: Purpose) -> Result<Landing<D::Node>, Failure> {
-        let point = aimed.point.ok_or(Failure::OutsideWindow)?;
-        let landed = self.desktop.element_at(point.0, point.1);
+    /// 核完了，弹窗里的字也读完了，再读一遍那个位置上现在是什么。跟核的不一样就不动，一样就给回要点哪。
+    ///
+    /// 往外一层层看、把那一行再读一遍，每一步都要等对方软件回话，慢的要好几秒，那个位置上又可能换了别的。
+    /// 所以这些都做完以后，最后再读一次落点，比种类和名字。那以后到按下去，不许再有问对方软件的事。
+    fn check_landing(&mut self, held: &Held<D::Node>, purpose: Purpose<'_>) -> Result<(i32, i32), Failure> {
+        let (x, y) = held.aimed.point.ok_or(Failure::OutsideWindow)?;
+        let landed = self.desktop.element_at(x, y);
+        let now = self.check_landed(held, landed.as_ref(), purpose)?;
+        if let Purpose::Press { around, dialog, .. } = purpose {
+            let found = now.as_ref().and_then(|now| self.look_around(now, held.itself, dialog));
+            check_around(around, found.as_ref())?;
+        }
+        let row = now.as_ref().and_then(|now| self.read_row(now, held.itself));
+        self.check_first(held.place, now.as_ref(), row.as_ref())?;
+        // 落在要点的那个里面的字上时，它自己也再读一遍。
+        if held.aimed.named
+            && let Some(now) = &now
+        {
+            check_same(&self.desktop.refresh(&now.node).ok_or(Failure::ControlGone)?, now)?;
+        }
+        // 认是不是同一个也要问对方，所以先认，认完再读一遍。
+        let kept = match (self.desktop.element_at(x, y), &landed) {
+            (None, None) => true,
+            (Some(again), Some(landed)) => self.desktop.same(&again.node, &landed.node),
+            _ => false,
+        };
+        let still = match (self.desktop.element_at(x, y), &landed) {
+            (None, None) => true,
+            (Some(last), Some(landed)) => is_alike(&last, landed) && (last.enabled || !landed.enabled),
+            _ => false,
+        };
+        if kept && still { Ok((x, y)) } else { Err(Failure::ControlChanged) }
+    }
+
+    /// 落点上的是不是要点的那个，或者它里面不碍事的字、图。给回要点的那个现在的样子；照图点、本来就读不出来的给 `None`。
+    fn check_landed(&mut self, held: &Held<D::Node>, landed: Option<&Element<D::Node>>, purpose: Purpose<'_>) -> Result<Option<Element<D::Node>>, Failure> {
+        let named = held.aimed.named;
         // 照图点、那个位置上什么都读不出来的：客户点过头，现在也还得读不出来。
-        let Some(control) = control else {
-            return match (aimed.named, landed) {
+        let Some(control) = held.control else {
+            return match (named, landed) {
                 (true, _) => Err(Failure::ControlGone),
-                (false, None) => Ok((point, None)),
+                (false, None) => Ok(None),
                 (false, Some(_)) => Err(Failure::ControlChanged),
             };
         };
-        let Some(landed) = landed else { return Err(if aimed.named { Failure::TargetCovered } else { Failure::ControlChanged }) };
-        if !aimed.named || self.desktop.same(&landed.node, &control.node) {
-            return check_same(&landed, control).map(|()| (point, Some(landed)));
+        let Some(landed) = landed else { return Err(if named { Failure::TargetCovered } else { Failure::ControlChanged }) };
+        if !named || self.desktop.same(&landed.node, &control.node) {
+            return check_same(landed, control).map(|()| Some(landed.clone()));
         }
         // 同一个窗口里也会互相盖着：往外找不到目标的，那个位置上就是别的控件，点下去就点到别的上面了。
-        let layers = self.layers_up_to(landed, control).ok_or(Failure::TargetCovered)?;
+        let layers = self.layers_up_to(landed.clone(), control).ok_or(Failure::TargetCovered)?;
         for (depth, layer) in layers.iter().enumerate() {
             check_layer(layer, control, depth == 0, purpose)?;
         }
         let now = self.desktop.refresh(&control.node).ok_or(Failure::ControlGone)?;
-        check_same(&now, control).map(|()| (point, Some(now)))
+        check_same(&now, control).map(|()| Some(now))
     }
 
     /// 从落点往外，到目标为止的每一层，目标自己不在里面。中间有一层读不出来、层数太多，都给 `None`。
@@ -720,19 +890,18 @@ impl<D: Desktop> Operator<D> {
             return Err(Failure::BadRequest);
         }
         let aimed = self.locate(target, &params.at)?;
-        let Look { seen, control, .. } = self.verify(target, Some(&aimed), Aim::Input { pointed: true }, Some(&aimed.popup))?;
+        let Look { seen, control, itself, .. } = self.verify(target, Some(&aimed), Aim::Input { pointed: true }, Some(&aimed.popup))?;
         check_expected(params.expect.as_ref(), seen.control.as_ref())?;
         check_around(params.around.as_ref(), seen.around.as_ref())?;
         check_enabled(seen.control.as_ref())?;
         let act = Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), count: params.count, dialog: seen.dialog_text.as_deref() };
         rules::check_confirmation(rules::classify(&act), params.confirmed)?;
-        let (point, landed) = self.check_landing(&aimed, control.as_ref(), Purpose::Press(params.confirmed))?;
-        // 读弹窗里的字花掉的那一会儿，外面的按钮也可能换了。从刚读到的那个控件往外再看一遍。
-        let itself = self.window_itself(&seen.window);
-        let around = landed.and_then(|landed| self.look_around(&landed, itself.as_ref(), seen.dialog_text.as_deref()));
-        check_around(params.around.as_ref(), around.as_ref())?;
+        let layout = Layout::of(&seen);
+        let held = Held { place: &params.at, aimed: &aimed, control: control.as_ref(), itself: itself.as_ref(), layout: &layout };
+        // 读弹窗里的字花掉的那一会儿，外面的按钮也可能换了，所以连它一起再看一遍。
+        let point = self.check_landing(&held, Purpose::Press { confirmed: params.confirmed, around: params.around.as_ref(), dialog: seen.dialog_text.as_deref() })?;
         self.gate.spend(seq)?;
-        self.press_at(seq, target, &Layout::of(&seen), point, params.count)?;
+        self.press_at(seq, target, &layout, point, params.count)?;
         self.forget();
         Ok(Payload::Ack)
     }
@@ -819,7 +988,7 @@ impl<D: Desktop> Operator<D> {
             return Err(Failure::BadRequest);
         }
         let aimed = self.locate(target, &params.at)?;
-        let Look { seen, control: element, .. } = self.verify(target, Some(&aimed), Aim::Input { pointed: true }, Some(&aimed.popup))?;
+        let Look { seen, control: element, itself, .. } = self.verify(target, Some(&aimed), Aim::Input { pointed: true }, Some(&aimed.popup))?;
         let layout = Layout::of(&seen);
         check_expected(Some(&params.expect), seen.control.as_ref())?;
         check_enabled(seen.control.as_ref())?;
@@ -829,7 +998,8 @@ impl<D: Desktop> Operator<D> {
             return Err(Failure::LineBreak);
         }
         rules::check_confirmation(rules::classify(&Act::Type { control: Some(&control), text, replace: params.replace }), params.confirmed)?;
-        let (point, _) = self.check_landing(&aimed, Some(&element), Purpose::Write)?;
+        let held = Held { place: &params.at, aimed: &aimed, control: Some(&element), itself: itself.as_ref(), layout: &layout };
+        let point = self.check_landing(&held, Purpose::Write)?;
         self.gate.spend(seq)?;
         // 往下每一下都可能已经写进去一点，手里那份画面先作废。
         self.forget();
@@ -856,7 +1026,7 @@ impl<D: Desktop> Operator<D> {
         if lines {
             return Err(Failure::LineBreak);
         }
-        let holder = self.take_focus(seq, target, &layout, &aimed, &element, point)?;
+        let holder = self.take_focus(seq, target, &held, &element, point)?;
         // 在格子里打第一个字，表格会另开一个小输入框，光标跟着过去，那是正常的。
         let last = Last { layout: &layout, point: None, cursor: if is_grid(control.role) { Cursor::Anywhere } else { Cursor::Within(&holder.node) } };
         for keys in caret_keys(control.role, holder.role, text.is_empty(), params.replace) {
@@ -871,7 +1041,8 @@ impl<D: Desktop> Operator<D> {
     }
 
     /// 把光标放进去，给回真正拿着光标的那个控件。放不进去就不打：打到哪里去了都不知道。
-    fn take_focus(&mut self, seq: u64, target: &Target, layout: &Layout, aimed: &Aimed<D::Node>, element: &Element<D::Node>, point: (i32, i32)) -> Result<Element<D::Node>, Failure> {
+    fn take_focus(&mut self, seq: u64, target: &Target, held: &Held<D::Node>, element: &Element<D::Node>, point: (i32, i32)) -> Result<Element<D::Node>, Failure> {
+        let layout = held.layout;
         // 格子没有“放进光标”这回事，要点一下选中它。
         let grid = is_grid(element.role);
         if !grid {
@@ -885,7 +1056,7 @@ impl<D: Desktop> Operator<D> {
                 return Ok(holder);
             }
             // 等光标的工夫里，那个位置上可能冒出来别的东西。窗口挪没挪，最后一眼里会比。
-            self.check_landing(aimed, Some(element), Purpose::Write)?;
+            self.check_landing(held, Purpose::Write)?;
         }
         self.press_at(seq, target, layout, point, 1)?;
         self.wait_for_focus(target, element, grid).ok_or(Failure::InputRejected)

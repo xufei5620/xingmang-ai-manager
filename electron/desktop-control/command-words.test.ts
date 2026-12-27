@@ -55,11 +55,11 @@ describe('readRetreat', () => {
 
 describe('isStatusText', () => {
   it('knows words that only say how it stands', () => {
-    for (const name of ['已付款', '未付款', '待付款', '尚未付款', '已经付款', '已付 ¥816', '付款状态', '張三 已付款 816.00', '已付款，已审核', '未审核', '已提交', '已刪除', '未发货/未付款', '已\u200b付款']) expect(isStatusText(name), name).toBe(true)
+    for (const name of ['已付款', '未付款', '待付款', '尚未付款', '已经付款', '已付 ¥816', '付款状态', '張三 已付款 816.00', '已付款，已审核', '未审核', '已提交', '已刪除', '未发货/未付款', '已\u200b付款', '部分付款', '付款中', '付款中 816.00', '付款完成', '付款时间', '支付时间 2026-12-27', '待发货']) expect(isStatusText(name), name).toBe(true)
   })
 
   it('does not take anything that still pays, deletes or submits for that', () => {
-    for (const name of ['付款', '去付款', '立即支付', '付 ¥816', '未付款 去付款', '未付款，立即支付', '未支付(点击支付)', '已付款付款', '已审核 删除', '未付款 Pay now', '取消付款', '付款方式']) expect(isStatusText(name), name).toBe(false)
+    for (const name of ['付款', '去付款', '立即支付', '付 ¥816', '未付款 去付款', '未付款，立即支付', '未支付(点击支付)', '已付款付款', '已审核 删除', '未付款 Pay now', '取消付款', '付款方式', '部分付款 付款', '付款中，去支付', '付款时间 去支付', '付款中心', '审核完成', '提交中', '部分提交', '部分转发']) expect(isStatusText(name), name).toBe(false)
     // Neither does a name that says nothing of the kind.
     for (const name of ['', '张三', '导出', '已读', '状态']) expect(isStatusText(name), name).toBe(false)
   })

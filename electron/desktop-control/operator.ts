@@ -13,7 +13,7 @@ import {
   agentPayloadLimits, type AgentCommand, type AgentConfirmation, type AgentControl, type AgentFailureCode, type AgentObservation, type AgentPayloadOf, type AgentPlace, type AgentRect,
   type AgentTarget, type AgentWindow,
 } from './protocol'
-import { buildRepeatKey, classifyActionRisk, describeConfirmation, isOpaque, pickPressed, tellsStatusOnly, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
+import { buildRepeatKey, classifyActionRisk, describeConfirmation, isOpaque, pickPressed, tellsPaymentStatus, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
 import { describeAppList, describeScreen } from './screen-report'
 import { displayScreenText } from './screen-text'
 import { checkTarget, identifyWindow, inspectOperableWindow, type TargetAction, type TargetRules, type TargetVerdict } from './target-check'
@@ -499,7 +499,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       await ready()
       const gesture: ConfirmedGesture = action.type === 'key' ? { type: 'key', label: describeDesktopKey(action.key) } : action.type === 'click' ? { type: 'click', count: action.count } : { type: 'type' }
       const text = describeConfirmation({
-        kind, gesture, control, inside, dialogText: seen.dialogText, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
+        kind, gesture, control, inside, row: seen.row, dialogText: seen.dialogText, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
         typed: action.type === 'type' ? withTyped(action, control) : typed, providerName: turn.providerName, note,
       })
       const confirmationId = randomUUID()
@@ -541,7 +541,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
 
       const risk = assess(action, seen)
       const pressed = action.type === 'click' ? pickPressed(describeClick(action, seen)) : aimed
-      if (action.type === 'click' && pressed === aimed && tellsStatusOnly(aimed, risk)) throw new AgentError('target_covered')
+      if (action.type === 'click' && tellsPaymentStatus(aimed)) throw new AgentError('target_covered')
       if (risk.level === 'hand-over') {
         pause('hand-over', risk.reason === 'payment' ? customerCopy.handOverPayment : customerCopy.handOverSecret)
         return look(providerCopy.handedOver)
@@ -552,11 +552,11 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         confirmed = risk.kind
       } else if (risk.level === 'confirm' && action.type !== 'scroll') {
         await askCustomer(action, risk.kind, pressed, pressed === aimed ? null : aimed, seen)
-        // 点头是对刚才那个画面点的。换了窗口、换了按钮、弹窗里的字变了，这个头就不算。
+        // 点头是对刚才那个画面点的。换了窗口、换了按钮、换了一行、弹窗里的字变了，这个头就不算。
         const second = await inspect(aim, at)
         const again = assess(action, second.seen)
         if (second.waited) return look(providerCopy.notDone)
-        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || popupOf(second.seen) !== shown.popup
+        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || popupOf(second.seen) !== shown.popup
           || !sameControl(seen.control, second.seen.control) || !sameControl(seen.around, second.seen.around) || !sameControl(seen.focused, second.seen.focused)) throw new AgentError('control_changed')
         seen = second.seen
         confirmed = risk.kind

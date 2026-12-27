@@ -267,6 +267,8 @@ export interface AgentObservation {
    * 软件自己画的一块、比要点的大不了多少的框框也算按钮；要点的是输入框、一行、一格的，只算真的按钮。
    */
   readonly around: AgentControl | null
+  /** 要点的在表格、列表的一行里时，那一行每一格写着什么，一格一行。不在一行里给 null；读不全的给空字符串，那就不能只问一次。 */
+  readonly row: string | null
   readonly focused: AgentControl | null
   /** 跟要点的控件同一个弹窗里的说明文字，用来分清“确定”是确定什么。不带按钮自己的名字。 */
   readonly dialogText: string | null

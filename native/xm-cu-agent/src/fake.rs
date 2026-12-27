@@ -35,6 +35,9 @@ pub struct FakeControl {
     /// 光标进不去。
     #[serde(default)]
     pub refuses_focus: bool,
+    /// 问它里面有什么，不回话。
+    #[serde(default)]
+    pub silent: bool,
 }
 
 fn yes() -> bool {
@@ -316,6 +319,9 @@ impl Desktop for FakeDesktop {
 
     fn children(&mut self, node: &u32) -> Option<Vec<Element<u32>>> {
         let world = self.0.enter("children");
+        if world.controls.iter().any(|control| control.id == *node && control.silent) {
+            return None;
+        }
         Some(world.controls.iter().filter(|control| control.parent == Some(*node)).map(|control| world.element(control)).collect())
     }
 

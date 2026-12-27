@@ -66,6 +66,8 @@ function commandNames(): readonly string[] {
 const stands = [
   '已付款', '未付款', '待付款', '已经付款', '尚未付款', '还没有付款', '已付', '已付 ¥816', '已付¥816.00', '付款状态', '付款状态 行 0', '张三 已付款 816.00', '已付款，已审核', '已审核', '未审核', '已提交(王五)', '已删除', '未发货/未付款', '已結清', '已 付 款', '已\u200b付款', '待下单',
   '付款', '去付款', '立即支付', '付 ¥816', '未付款 去付款', '未付款，立即支付', '已付款付款', '付款已', '付款方式', '已付款 Pay now', '未支付 delete', '取消付款', '已', '状态', '未', '张三', '导出', '已读', '', '…', '已付款|付款', '招待付款', '付未付款款',
+  '部分付款', '部分付款 816.00', '付款中', '付款中 816.00', '付款中 张三', '付款完成', '付款时间', '支付时间 2026-12-27', '下单时间', '部分付款 付款', '付款中，去支付', '付款时间 去支付', '付款中心', '充值中心', '已付款 付款中心', '中心', '审核中', '审核完成', '提交中', '部分提交', '部分转发', '部分付',
+  '付款中止', '流转中 付款', '正在付款', '待审核', '待发货', '待审核 审核', '审核时间',
 ]
 
 const titles = [
@@ -115,10 +117,10 @@ const typed = [
 const existing: ReadonlyArray<readonly [string | null, boolean]> = [['', true], ['', false], [null, false], ['=A1', false], ['今天', false], ['茶杯,=', false], ['=SUM(', false], ['&A1', false]]
 
 function actions(): readonly RiskyAction[] {
-  const names = ['保存', '提交', '付款', '删除', '新增', '导出', '确定', '取消', '否', '', '这是一行很长的备注提交说明', '付款方式：月结，三十天']
+  const names = ['保存', '提交', '付款', '删除', '新增', '导出', '确定', '取消', '否', '', '这是一行很长的备注提交说明', '付款方式：月结，三十天', '待审核', '已删除', '部分付款']
   const presses = agentControlRoles.flatMap((role) => names.map((name) => control({ role, name })))
-  const inside = (['text', 'image', 'custom', 'container', 'edit', 'list-item', 'cell'] as const).flatMap((role) => ['提交', '删除', '新增', '取消', ''].map((name) => control({ role, name })))
-  const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '否', ''].map((name) => control({ role, name })))
+  const inside = (['text', 'image', 'custom', 'container', 'edit', 'list-item', 'cell'] as const).flatMap((role) => ['提交', '删除', '新增', '取消', '保存', '待审核', ''].map((name) => control({ role, name })))
+  const outside = (['button', 'link', 'custom', 'container'] as const).flatMap((role) => ['付款', '删除', '提交', '确定', '导出', 'Panel1', '就这么办', '否', ''].map((name) => control({ role, name })))
   return [
     ...[...presses, null].flatMap((shown) => [null, '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？'].map((dialogText): RiskyAction => ({ type: 'click', count: 1, control: shown, around: null, dialogText }))),
     ...presses.map((shown): RiskyAction => ({ type: 'click', count: 2, control: shown, around: null, dialogText: null })),

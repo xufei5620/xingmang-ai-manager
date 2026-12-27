@@ -61,6 +61,8 @@ describe('desktop agent answers', () => {
     const missing: Record<string, unknown> = { ...observation() }
     delete missing.passwordVisible
     expect(answer('observe', missing)).toBeNull()
+    for (const row of [null, '', '张三\n816.00', '长'.repeat(200)]) expect(answer('observe', observation({ row })), String(row)).toMatchObject({ payload: { row } })
+    for (const row of [undefined, 7, ['张三'], '长'.repeat(201)]) expect(answer('observe', { ...observation(), row }), String(row)).toBeNull()
     expect(answer('observe', { ...observation(), session: 'fine' })).toBeNull()
     expect(answer('observe', { ...observation(), control: { ...control(), role: 'secret-box' } })).toBeNull()
     expect(answer('observe', { ...observation(), window: { ...inventoryWindow(), windowId: '-1' } })).toBeNull()

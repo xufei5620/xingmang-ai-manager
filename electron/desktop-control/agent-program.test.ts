@@ -194,6 +194,31 @@ describe.runIf(program)('the built helper, on a made-up desktop', { timeout: 20_
     expect(desk.journal()).toEqual([])
   })
 
+  const order = (name: string, amount: string, id = 60): object[] => [
+    { id, parent: 1, role: 'data-item', name: 'Order', bounds: area(200, 700, 600, 24) }, { id: id + 1, parent: id, role: 'cell', name: '客户', value: name, bounds: area(200, 700, 100, 24) },
+    { id: id + 2, parent: id, role: 'cell', name: '金额', value: amount, bounds: area(300, 700, 100, 24) }, { id: id + 3, parent: id, role: 'button', name: '删除', bounds: area(700, 702, 60, 20) },
+  ]
+
+  it.each([
+    { what: 'the row says something else', byPicture: false, now: order('李四', '9.00') },
+    { what: 'the row says something else', byPicture: true, now: order('李四', '9.00') },
+    { what: 'it is the button of the next row', byPicture: true, now: order('张三', '816.00', 80) },
+  ])('does not delete once $what after the question, by picture: $byPicture', async ({ byPicture, now }) => {
+    for (const moment of ['asked', 'click'] as const) {
+      const desk = createDesk({ controls: [...controls, ...order('张三', '816.00')] })
+      const scroll = (): void => desk.change({ controls: [...controls, ...now] })
+      const session = createDeskSession(desk, (op) => { if (op === moment) scroll() })
+      const { tools, reply } = await session.begin()
+      const place = byPicture ? { snapshot: snapshotOf(await tools.call('look', { picture: true })), x: 315, y: 316 } : on(reply, '删除')
+      const deleting = tools.call('click', place)
+      expect(await session.shows('confirming')).toMatchObject({ question: '替您点“张三 816.00”这一行的“删除”吗？' })
+      if (moment === 'asked') scroll()
+      await session.agree()
+      expect(await deleting, moment).toMatchObject({ failed: true, text: expect.stringContaining('不一样') })
+      expect(desk.journal(), moment).toEqual([])
+    }
+  })
+
   it('does not turn cancel into the answer because of the box it is in', async () => {
     const popup = inventoryWindow({ windowId: '1009', windowClass: '#32770', title: '提示', bounds: { x: 300, y: 300, width: 400, height: 200 } })
     const inside = [

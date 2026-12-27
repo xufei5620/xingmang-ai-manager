@@ -66,6 +66,9 @@ struct Commands {
     english: Vec<RiskPattern>,
     status_leads: Vec<String>,
     status_tail: String,
+    payment_status_leads: Vec<String>,
+    payment_status_tails: Vec<String>,
+    payment_place: [String; 2],
     harmless: HashSet<String>,
     shortcut_hint: String,
     leading_marks: String,
@@ -480,22 +483,29 @@ pub fn find_risk_word(value: &str) -> Option<Word> {
     RULES.commands.iter().find(|(_, words)| words.is_match(&name)).map(|(risk, _)| *risk)
 }
 
-/// 只说办到哪一步了：“已付款”“未审核”“付款状态”。只用来决定怎么退回去，两样都不点。
+/// 只说办到哪一步了：“已付款”“未审核”“付款状态”“付款中”。付款类的只用来决定怎么退回去，两样都不点；别的用来决定问客户的时候当不当它是那件事。
 pub fn is_status_text(value: &str) -> bool {
     let commands = &RULES.source.commands;
     let name = command_name(value);
     if RULES.commands.iter().any(|(_, words)| words.is_match(&name)) {
         return false;
     }
-    let text = compact(&name);
-    let mut rest = text.clone();
-    for word in commands.chinese.iter().flat_map(|entry| &entry.words).filter(|word| text.contains(word.as_str())) {
-        for lead in &commands.status_leads {
-            rest = rest.replace(&format!("{lead}{word}"), "|");
+    let [place, instead] = &commands.payment_place;
+    let told = compact(&name).replace(place, instead);
+    let mut rest = told.clone();
+    for entry in &commands.chinese {
+        for word in entry.words.iter().filter(|word| told.contains(word.as_str())) {
+            let paying = entry.risk == Word::Payment && !commands.whole_name.contains(word);
+            let (leads, tails): (&[String], &[String]) = if paying { (&commands.payment_status_leads, &commands.payment_status_tails) } else { (&[], &[]) };
+            for lead in commands.status_leads.iter().chain(leads) {
+                rest = rest.replace(&format!("{lead}{word}"), "|");
+            }
+            for tail in std::iter::once(&commands.status_tail).chain(tails) {
+                rest = rest.replace(&format!("{word}{tail}"), "|");
+            }
         }
-        rest = rest.replace(&format!("{word}{}", commands.status_tail), "|");
     }
-    rest != text && find_risk_word(&rest).is_none()
+    rest != told && find_risk_word(&rest).is_none()
 }
 
 pub fn is_harmless_command(value: &str) -> bool {
@@ -685,7 +695,9 @@ fn classify_named(control: &Control, dialog: Option<&str>) -> Risk {
     if own != Some(Word::Payment) && roles.row_roles.contains(&control.role) && name.chars().count() > roles.longest_command_name {
         return Risk::Plain;
     }
-    if let Some(word) = own.filter(|word| *word != Word::Submit) {
+    // “待审核”“待发货”多半是左边的分类、一格里的字，说不上点它就是去审核。弹窗里问着什么照样算；付款的不管怎么写都不替客户点。
+    let stands = own.is_some() && tells_how_it_stands(control);
+    if let Some(word) = own.filter(|word| *word == Word::Payment || (*word == Word::Delete && !stands)) {
         return risk_of(word);
     }
     let asked = gravest(dialog);
@@ -695,10 +707,26 @@ fn classify_named(control: &Control, dialog: Option<&str>) -> Risk {
         Some(Retreat::Unclear) => return UNRECOGNIZED,
         None => {}
     }
-    if let Some(word) = asked.or(own) {
+    if let Some(word) = asked.or(own.filter(|_| !stands)) {
         return risk_of(word);
     }
+    if stands {
+        return UNRECOGNIZED;
+    }
     if roles.command_roles.contains(&control.role) && !is_harmless_command(&control.name) { UNRECOGNIZED } else { Risk::Plain }
+}
+
+/// 一行、一格、一段字，只说办到哪一步。按钮不算，按钮上写什么都是那个按钮。
+fn tells_how_it_stands(control: &Control) -> bool {
+    (control.role == Role::Text || RULES.source.risks.row_roles.contains(&control.role)) && is_status_text(&control.name)
+}
+
+/// 要点的东西里面、正好落在上面的那个写着办什么事。“待审核”在这里照样算审核：点的是外面那个，没有人为它点过头。
+pub fn classify_inside(control: &Control) -> Risk {
+    match (classify_press(Some(control), None), find_risk_word(&control.name)) {
+        (UNRECOGNIZED, Some(word)) if tells_how_it_stands(control) => risk_of(word),
+        (risk, _) => risk,
+    }
 }
 
 /// 付款最重，其次删除、提交。说不准的不算。
@@ -712,11 +740,10 @@ pub fn weigh(control: Option<&Control>, dialog: Option<&str>) -> u8 {
 }
 
 /// 外面的框框、自己画的块，名字没说办什么事（“Panel1”）的，不拿弹窗的话去判它：里面写着“取消”的那段字才是按钮，
-/// 已经连着弹窗判过了。里面那个读不出名字的，没有别的可看，还是照弹窗判。
+/// 已经连着弹窗判过了。里面那个读不出名字的，没有别的可看，还是照弹窗判。图也一样：图标的名字客户看不见。
 pub fn weigh_around(around: &Control, control: Option<&Control>, dialog: Option<&str>) -> u8 {
     let opaque = &RULES.source.risks.opaque_roles;
-    let drawn = |role: Role| opaque.contains(&role) || matches!(role, Role::Text | Role::Image);
-    let spoken = control.is_some_and(|control| drawn(control.role) && !compact(&control.name).is_empty());
+    let spoken = control.is_some_and(|control| (control.role == Role::Text || opaque.contains(&control.role)) && !compact(&control.name).is_empty());
     if spoken && opaque.contains(&around.role) && find_risk_word(&around.name).is_none() && read_retreat(&around.name, dialog, None).is_none() {
         return 0;
     }

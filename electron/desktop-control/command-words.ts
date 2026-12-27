@@ -79,21 +79,29 @@ export function findRiskWord(value: string): RiskWord | null {
 
 const statusLeads = ['已经', '尚未', '还未', '还没有', '还没', '没有', '未', '已', '待'] as const
 const statusTail = '状态'
+/** 只跟付款的词连着才算：“提交完成”“审核中”分不清是办到哪一步，还是一个按钮。只有一个字的词也不算，“部分转发”里的“转”不是付款。 */
+const paymentStatusLeads = ['部分'] as const
+const paymentStatusTails = ['中', '完成', '时间'] as const
+/** “付款中心”是付款的地方，不是付到一半。比之前先换掉，里面的“中”就不算了。 */
+const paymentPlace = ['中心', '心'] as const
 
 /**
- * 是不是只说办到哪一步了：“已付款”“未审核”“付款状态”。去掉这些以后还剩着有后果的词（“未付款 去付款”），就不是。
- * 只用来决定怎么退回去：退给 AI 换个地方点，还是停下来找客户。两样都不点，所以这里认宽了也点不下去。
+ * 是不是只说办到哪一步了：“已付款”“未审核”“付款状态”“付款中”。去掉这些以后还剩着有后果的词（“未付款 去付款”），就不是。
+ * 付款类的，用来决定怎么退回去：退给 AI 换个地方点，还是停下来找客户，两样都不点。别的，用来决定问客户的时候当不当它是那件事，两样都先问。
  */
 export function isStatusText(value: string): boolean {
   const name = commandName(value)
   if (englishWords.some(({ pattern }) => pattern.test(name))) return false
-  const compact = compactScreenText(name)
-  let rest = compact
-  for (const word of chineseWords.flatMap(({ words }) => words)) {
-    for (const lead of statusLeads) rest = rest.replaceAll(`${lead}${word}`, '|')
-    rest = rest.replaceAll(`${word}${statusTail}`, '|')
+  const told = compactScreenText(name).replaceAll(...paymentPlace)
+  let rest = told
+  for (const { risk, words } of chineseWords) {
+    for (const word of words) {
+      const paying = risk === 'payment' && !wholeNameWords.has(word)
+      for (const lead of paying ? [...statusLeads, ...paymentStatusLeads] : statusLeads) rest = rest.replaceAll(`${lead}${word}`, '|')
+      for (const tail of paying ? [statusTail, ...paymentStatusTails] : [statusTail]) rest = rest.replaceAll(`${word}${tail}`, '|')
+    }
   }
-  return rest !== compact && findRiskWord(rest) === null
+  return rest !== told && findRiskWord(rest) === null
 }
 
 /** 点了只是看、翻、打开一个空白的，或者能再改回来的。加词前先想：在随便哪个软件里点它，都不会办成一件事。 */
@@ -152,7 +160,7 @@ export const commandWords = { chinese: chineseWords.flatMap(({ words }) => words
 
 /** 助手照同样的词表和写法再核一遍，见 agent-rules.test-support.ts。 */
 export const commandRules = {
-  chinese: chineseWords, wholeName: [...wholeNameWords], statusLeads, statusTail, english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands],
+  chinese: chineseWords, wholeName: [...wholeNameWords], statusLeads, statusTail, paymentStatusLeads, paymentStatusTails, paymentPlace, english: englishWords.map(({ risk, pattern }) => ({ risk, pattern: pattern.source })), harmless: [...harmlessCommands],
   shortcutHint: shortcutHint.source, leadingMarks: leadingMarks.source, trailingMarks: trailingMarks.source, payAmount: payAmount.source, harmlessLeads: harmlessLeads.source, joinedCommand: joinedCommand.source,
   cancelNames: cancelNames.source, leaveNames: leaveNames.source, declineNames: declineNames.source, saveNames: saveNames.source,
   keepWords: keepWords.source, reversedWords: reversedWords.source, cancelWords: cancelWords.source, overwriteWords: overwriteWords.source,

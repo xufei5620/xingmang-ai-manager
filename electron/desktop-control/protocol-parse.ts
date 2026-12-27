@@ -168,6 +168,7 @@ function observation(found: Record<string, unknown>): AgentObservation {
     webAddress: optionalText(found.webAddress, 4_096, '网址'),
     control: found.control === null ? null : control(found.control),
     around: found.around === null ? null : control(found.around),
+    row: optionalText(found.row, agentPayloadLimits.nameLength, '那一行的字'),
     focused: found.focused === null ? null : control(found.focused),
     dialogText: optionalText(found.dialogText, 1_000, '弹窗里的字'),
   }

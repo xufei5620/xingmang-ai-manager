@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { control, inventoryWindow } from './fixtures.test-support'
 import type { DesktopKeyEffect } from './keys'
 import type { AgentControlRole } from './protocol'
-import { buildRepeatKey, classifyActionRisk, describeConfirmation, pickPressed, type ActionRisk } from './risky-actions'
+import { buildRepeatKey, classifyActionRisk, describeConfirmation, pickPressed, tellsPaymentStatus, type ActionRisk } from './risky-actions'
 
 function click(name: string, role: AgentControlRole = 'button', dialogText: string | null = null, count: 1 | 2 = 1): ActionRisk {
   return classifyActionRisk({ type: 'click', control: control({ name, role }), around: null, dialogText, count })
@@ -149,6 +149,11 @@ describe('classifyActionRisk for clicks', () => {
           expect(on(name, 'Panel1', { ...paying, outer, role }), `${outer} ${role} ${name}`).toEqual([handOver, name])
         }
       }
+      // What a picture is called is not written on it: there is only the box.
+      for (const name of ['保存', '关闭', '取消', '返回']) {
+        expect(on(name, '就这么办', { ...paying, outer, role: 'image' }), name).toEqual([handOver, '就这么办'])
+        expect(on(name, '就这么办', { ...deleting, outer, role: 'image' }), name).toEqual([deletes, '就这么办'])
+      }
       // Nothing to read in it: there is only the box.
       expect(on('', 'Panel1', { ...deleting, outer, role: 'image' })).toEqual([deletes, 'Panel1'])
       expect(on(' ', 'Panel1', { ...paying, outer })).toEqual([handOver, 'Panel1'])
@@ -160,6 +165,24 @@ describe('classifyActionRisk for clicks', () => {
     }
     // So is a real button, whatever it is called.
     expect(on('取消', 'Panel1', deleting)).toEqual([deletes, 'Panel1'])
+  })
+
+  it('does not know what words are for that only say how something stands, unless they are about paying', () => {
+    for (const role of ['text', 'list-item', 'data-item', 'cell'] as const) {
+      for (const name of ['待审核', '待发货', '已提交', '已删除', '审核状态']) expect(click(name, role), `${role} ${name}`).toEqual(unsure)
+      for (const name of ['待付款', '部分付款', '付款中']) expect(click(name, role), `${role} ${name}`).toEqual(handOver)
+      for (const [name, kind] of [['审核', 'submit'], ['删除', 'delete'], ['未审核 审核', 'submit'], ['审核完成', 'submit'], ['已删除 删除', 'delete']] as const) expect(click(name, role), `${role} ${name}`).toEqual({ level: 'confirm', kind })
+      // What the window asks still counts.
+      expect(click('待审核', role, '确定要删除这 3 条记录吗？')).toEqual(deletes)
+      expect(click('已删除', role, '确认付款 ¥816.00？')).toEqual(handOver)
+    }
+    // Only words about paying are left alone altogether, and only where they are not a button.
+    for (const name of ['待付款', '部分付款 816.00', '付款时间']) for (const role of ['text', 'cell', 'button', 'custom'] as const) expect(tellsPaymentStatus(control({ role, name })), `${role} ${name}`).toBe(role === 'text' || role === 'cell')
+    for (const name of ['待审核', '已删除', '付款', '未付款 去付款', '张三', '']) expect(tellsPaymentStatus(control({ role: 'text', name })), name).toBe(false)
+    expect(tellsPaymentStatus(null)).toBe(false)
+    // On a button they are what the button does.
+    for (const role of ['button', 'link', 'menu-item', 'image', 'custom', 'container'] as const) expect(click('待审核', role), role).toEqual({ level: 'confirm', kind: 'submit' })
+    expect(on('待审核', '提交')).toEqual([{ level: 'confirm', kind: 'submit' }, '提交'])
   })
 
   it('leaves password boxes to the customer', () => {
@@ -222,7 +245,7 @@ describe('classifyActionRisk for keys and typing', () => {
 })
 
 describe('buildRepeatKey', () => {
-  const seen = { window: inventoryWindow(), popup: null }
+  const seen = { window: inventoryWindow(), popup: null, row: null }
   const key = (name: string, change: { role?: AgentControlRole, count?: 1 | 2, dialogText?: string } = {}, at: Parameters<typeof buildRepeatKey>[2] = seen) => {
     const action = { type: 'click', count: change.count ?? 1, control: control({ name, role: change.role ?? 'button' }), around: null, dialogText: change.dialogText ?? null } as const
     return buildRepeatKey(action, classifyActionRisk(action), at)
@@ -231,7 +254,8 @@ describe('buildRepeatKey', () => {
   it('remembers a nod to an unknown name, for that very button in that very window', () => {
     expect(key('一键处理')).toBe(key('一键处理'))
     const others = [key('一键处理'), key('全部处理'), key('一键处理', { role: 'link' }), key('一键处理', { count: 2 }), key('一键处理', { dialogText: '换个颜色' }),
-      key('一键处理', {}, { window: inventoryWindow({ windowId: '1002' }), popup: null }), key('一键处理', {}, { window: inventoryWindow(), popup: inventoryWindow({ windowId: '1009' }) })]
+      key('一键处理', {}, { ...seen, window: inventoryWindow({ windowId: '1002' }) }), key('一键处理', {}, { ...seen, popup: inventoryWindow({ windowId: '1009' }) }),
+      key('一键处理', {}, { ...seen, row: '张三\n816.00' }), key('一键处理', {}, { ...seen, row: '李四\n816.00' })]
     expect(new Set(others).size).toBe(others.length)
     expect(others).not.toContain(null)
   })
@@ -240,12 +264,14 @@ describe('buildRepeatKey', () => {
     for (const name of ['付款', '删除', '提交', '保存', '']) expect(key(name), name).toBeNull()
     for (const name of ['主面板', '删除', '提交']) expect(key(name, { role: 'container' }), name).toBeNull()
     expect(key('就这么办', { dialogText: '将删除全部订单' })).toBeNull()
+    // In a row that cannot be read, nobody knows whether it is the same one.
+    for (const row of ['', ' \n\u200b']) expect(key('一键处理', {}, { ...seen, row })).toBeNull()
   })
 })
 
 describe('describeConfirmation', () => {
   const button = control({ name: '提交出库单' })
-  const base = { kind: 'submit', gesture: { type: 'click', count: 1 }, control: button, inside: null, dialogText: null, windowTitle: '出库单 - 进销存', typed: [], providerName: 'Claude', note: null } as const
+  const base = { kind: 'submit', gesture: { type: 'click', count: 1 }, control: button, inside: null, row: null, dialogText: null, windowTitle: '出库单 - 进销存', typed: [], providerName: 'Claude', note: null } as const
   const enter = { type: 'key', label: '回车' } as const
 
   it('names the button and the window that were read from the screen', () => {
@@ -269,6 +295,26 @@ describe('describeConfirmation', () => {
     const page = { ...base, control: control({ role: 'custom', name: '提交申请' }) }
     expect(describeConfirmation({ ...page, inside: control({ role: 'text', name: '新增' }) }).question).toBe('替您点“提交申请”里的“新增”吗？')
     for (const name of ['', '提交申请']) expect(describeConfirmation({ ...page, inside: control({ role: 'text', name }) }).question).toBe('替您点“提交申请”吗？')
+  })
+
+  it('says which row it is, before anything that may be cut off', () => {
+    const row = '张三\n816.00'
+    const ask = (change: Partial<Parameters<typeof describeConfirmation>[0]>) => describeConfirmation({ ...base, control: control({ name: '删除' }), kind: 'delete', row, ...change })
+    expect(ask({})).toMatchObject({ question: '替您点“张三 816.00”这一行的“删除”吗？', detail: '窗口“出库单 - 进销存”' })
+    expect(ask({ control: control({ role: 'image', name: '' }) }).question).toBe('替您删除“张三 816.00”这一行吗？')
+    expect(ask({ control: null, kind: 'submit' }).question).toBe('替您提交“张三 816.00”这一行吗？')
+    expect(ask({ inside: control({ role: 'text', name: '816.00' }) }).question).toBe('替您点“张三”这一行的“删除”里的“816.00”吗？')
+    const apart = '这一行写着“张三 816.00” · 窗口“出库单 - 进销存”'
+    expect(ask({ kind: 'unrecognized', control: null })).toMatchObject({ question: '认不出这一行里要点的是什么，替您点吗？', detail: apart })
+    const typing = { gesture: { type: 'type' }, control: control({ role: 'cell', name: '备注' }), typed: [{ field: '备注', text: '=A1' }] } as const
+    expect(ask({ ...typing, kind: 'submit' })).toMatchObject({ question: '要在这一行填的是公式，可能会连到外面，替您填吗？', detail: `${apart} · 填了 1 处，一共 3 字`, fullText: '备注：=A1' })
+    expect(ask({ ...typing, kind: 'unrecognized' })).toMatchObject({ question: '认不出这一行里的是不是能填字的地方，替您填吗？', detail: `${apart} · 填了 1 处，一共 3 字` })
+    // The longest names there are: what is asked is as long as without a row, and the row comes first below.
+    const long = ask({ row: `\u202e${'行'.repeat(100)}\n第二格`, control: control({ name: '一键处理'.repeat(10) }), kind: 'unrecognized' })
+    expect(long.question).toBe(`替您点这一行的“${'一键处理'.repeat(4)}一键处…”吗？`)
+    expect(long.detail).toBe(`这一行写着“${'行'.repeat(39)}…” · 窗口“出库单 - 进销存”`)
+    // Pressing a key is not about a row.
+    expect(ask({ gesture: enter, row: null }).question).toBe('替您在“删除”上按回车吗？')
   })
 
   it('says what Enter would answer, not only that Enter is pressed', () => {
