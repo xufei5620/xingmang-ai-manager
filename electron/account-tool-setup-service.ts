@@ -267,10 +267,10 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
         const failure = failures.get(provider)
         const syncFailure = synced.failed.find((entry) => entry.provider === provider)?.message
         let attention: ToolSetupAttention | null
-        if (failure !== undefined) attention = describeToolSetupFailure(failure)
+        if (failure !== undefined) attention = describeToolSetupFailure(failure, provider)
         else if (!skip) attention = verifyToolSetup(verified.providers[provider], provider)
         // 已经接好、这一轮却签不出新的：换了分组或停在到期确认，配置里还是旧那把。
-        else if (skip === 'configured' && syncFailure) attention = describeToolSetupFailure(syncFailure)
+        else if (skip === 'configured' && syncFailure) attention = describeToolSetupFailure(syncFailure, provider)
         else attention = describeToolSetupSkip(skip, verified.providers[provider], provider)
         next[provider] = skip === 'not-installed' ? { kind: 'not-installed' }
           : attention ? { kind: 'needs-attention', ...attention } : { kind: 'ready' }
@@ -296,9 +296,8 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
       }
       const message = messageOf(error)
       log?.('warn', 'tool-setup.failed', '自动写密钥没有完成', { reason: message })
-      const attention = describeToolSetupFailure(message)
       // 开始前就接好、这一轮又没碰到它的，不因为别处出错说成没接好。
-      setStates(Object.fromEntries(selected.map((id) => [id, previous[id].kind === 'ready' ? previous[id] : { kind: 'needs-attention', ...attention }])))
+      setStates(Object.fromEntries(selected.map((id) => [id, previous[id].kind === 'ready' ? previous[id] : { kind: 'needs-attention', ...describeToolSetupFailure(message, id) }])))
       settleNetwork(blockedByNetwork([message]), mine)
     }
   }
