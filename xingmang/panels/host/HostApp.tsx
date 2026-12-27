@@ -50,6 +50,7 @@ import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
+import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSignInRetry } from './use-sign-in-retry'
 import { useSidebarApps } from './use-sidebar-apps'
 import { HostWork } from './works/HostWork'
@@ -133,6 +134,8 @@ export function HostApp(props: HostAppProps) {
   const chatState = useSyncExternalStore(chat?.subscribe ?? noSubscription, chat?.getState ?? readEmptyChat, chat?.getState ?? readEmptyChat)
 
   const signInRetry = useSignInRetry(activeBridge?.window ?? null, notify)
+
+  useLeftoverClicks(hostState.phase === 'signed-out' || hostState.phase === 'expired' || signingInTo !== null)
 
   const owner = ownerOf(hostState)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))

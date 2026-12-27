@@ -647,6 +647,25 @@ export default function register({ check, open }) {
     assert.equal((await called(page, 'restartApp')).length, 1)
   })
 
+  check('extra clicks on the sign-in button do not reach the home page', async (page) => {
+    await openHost(page, { signedOut: true })
+    // 记住的账号和密码已经填好。
+    const button = await page.locator('.login-submit').boundingBox()
+    const point = [button.x + button.width / 2, button.y + button.height / 2]
+    await page.mouse.click(...point)
+    await page.locator('.composer').waitFor()
+    // 首页的卡片正好在「登录」原来的位置上。
+    await page.mouse.click(...point)
+    await page.mouse.click(...point, { clickCount: 2 })
+    const words = page.locator('.composer textarea, .composer [contenteditable]').first()
+    const read = () => words.evaluate((element) => element.value ?? element.textContent)
+    assert.equal(await read(), '')
+    // 停一下再点，照常能用。
+    await page.waitForTimeout(700)
+    await page.mouse.click(...point)
+    await page.waitForFunction(() => { const element = document.querySelector('.composer textarea, .composer [contenteditable]'); return (element.value ?? element.textContent) !== '' })
+  })
+
   check('switching accounts asks first while a conversation is being answered', async (page) => {
     await openSettings(page, { answering: true })
     await page.keyboard.press('Escape')
