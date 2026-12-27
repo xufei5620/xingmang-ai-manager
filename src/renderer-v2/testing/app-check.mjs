@@ -4564,6 +4564,36 @@ test('a burst of clicks on install starts it once and does not hit the cancel bu
     await clean(page)
   } finally { await page.close() }
 })
+// 0.2.28：装上一个，卡片重排，鼠标没动隔一两秒再点就装上了补位的那个。
+test('clicking the same spot again after an install does not install the card that slid under the pointer', async () => {
+  const page = await open()
+  try {
+    const installs = () => page.evaluate(() => window.v2Test.calls
+      .filter((entry) => /^install(Cli|ExternalClient)$/.test(entry.method)).map((entry) => entry.args[0]))
+    await page.evaluate(() => { window.xingmang.installExternalClient = () => new Promise(() => {}) })
+    const first = page.getByTestId('tool-claudeDesktop-primary')
+    await first.scrollIntoViewIfNeeded()
+    const box = await first.boundingBox()
+    const x = box.x + box.width / 2, y = box.y + box.height / 2
+    const press = async () => { await page.mouse.down(); await page.mouse.up() }
+    const under = () => page.evaluate(([left, top]) => document.elementFromPoint(left, top)?.closest('button')?.dataset.testid ?? null, [x, y])
+    await page.mouse.move(x, y)
+    await press()
+    await expect.poll(under).toBe('tool-grok-primary')
+    await page.waitForTimeout(600)
+    await press()
+    await page.waitForTimeout(400)
+    await press()
+    await page.waitForTimeout(200)
+    assert.deepEqual(await installs(), ['claudeDesktop'])
+    // 真想再装一个：鼠标挪一下回来就行，用键盘也不拦。
+    await page.mouse.move(x - 60, y - 30)
+    await page.mouse.move(x, y)
+    await press()
+    await expect.poll(installs).toEqual(['claudeDesktop', 'grok'])
+    await clean(page)
+  } finally { await page.close() }
+})
 // #1097：装到一半退出登录，主进程那边照样装完。欢迎页不能被换成未登录的首页；再登录回来，
 // 那张卡不能还停在「正在安装」、按钮全灰。
 test('an install that finishes while signed out keeps the welcome page and leaves nothing installing', async () => {
@@ -12364,6 +12394,8 @@ test('a second install while Node.js is still being prepared waits for it instea
     await page.evaluate(() => window.v2Test.holdNextNodeInstall())
     await page.getByTestId('tool-codex-primary').click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installNodeRuntime'))
+    // 装上一个后 Grok 补到鼠标底下，原处接着点不算（0.2.28），真人也得先挪一下。
+    await page.mouse.move(0, 0)
     await page.getByTestId('tool-grok-primary').click()
     await page.getByTestId('tool-row-grok').getByText('正在准备 Node.js 运行环境（1/2）').waitFor()
     await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'installNodeRuntime').length === 2)
