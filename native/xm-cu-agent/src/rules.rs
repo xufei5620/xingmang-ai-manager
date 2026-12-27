@@ -768,7 +768,7 @@ fn gravest(dialog: Option<&str>) -> Option<Word> {
     dialog.and_then(find_risk_word).filter(|word| *word != Word::Submit)
 }
 
-/// 弹窗没读全的，不知道它在问什么，上面的按钮一律照认不出的问。写着付款、删除的照旧。
+/// 弹窗没读全的，不知道它在问什么，上面平常不用问的按钮也照认不出的问。本来就要问的照旧。
 fn classify_press(control: Option<&Control>, dialog: Dialog) -> Risk {
     let roles = &RULES.source.risks;
     let Some(control) = control else { return UNRECOGNIZED };
@@ -776,7 +776,7 @@ fn classify_press(control: Option<&Control>, dialog: Dialog) -> Risk {
         return Risk::Password;
     }
     let risk = classify_named(control, dialog);
-    if dialog.unread && roles.command_roles.contains(&control.role) && weigh(risk) < weigh(risk_of(Word::Delete)) {
+    if dialog.unread && roles.command_roles.contains(&control.role) && risk == Risk::Plain {
         return UNRECOGNIZED;
     }
     if risk == Risk::Plain && roles.opaque_roles.contains(&control.role) { UNRECOGNIZED } else { risk }

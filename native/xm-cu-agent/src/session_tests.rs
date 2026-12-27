@@ -2058,6 +2058,7 @@ fn takes_a_dialog_for_unread_when_nothing_but_its_title_was_read() {
             json!({ "role": "text", "name": "×" }),
             json!({ "role": "text", "name": "OK" }),
         ],
+        vec![json!({ "role": "text", "name": " " }), json!({ "role": "list-item", "name": "" }), json!({ "role": "container", "value": "" })],
         vec![json!({ "role": "image", "name": "message.png" })],
         vec![json!({ "role": "container", "name": "Panel1" }), json!({ "role": "custom", "name": "主面板" })],
         vec![json!({ "role": "edit", "name": "备注", "value": "张三" })],
@@ -2205,6 +2206,17 @@ fn does_not_take_a_card_or_a_whole_program_for_the_dialog() {
         assert_eq!((seen.control_in_dialog, seen.focused_in_dialog), (true, true), "{name}");
         assert_eq!(press_either_way(&desk, "hotkey", name, &Value::Null), expected, "{name}");
     }
+    // The words on a button of the dialog are in the dialog, whatever that button is called.
+    for role in ["button", "split-button", "menu-item", "link"] {
+        let mut desk = asking("换个颜色");
+        desk.control(93).name = "刷新".into();
+        desk.control(93).role = Role::Text;
+        desk.control(93).parent = Some(80);
+        desk.controls.insert(desk.controls.len() - 1, layer(80, 90, role, "收起"));
+        let mut bench = Bench::begun(desk);
+        let at = bench.find("刷新");
+        assert!(bench.observe(at).control_in_dialog, "{role}");
+    }
     // A small program whose own window is a dialog: Cancel on it cancels an order just as well.
     for name in ["取消", "关闭"] {
         let mut desk = world();
@@ -2230,9 +2242,11 @@ fn asks_about_every_button_of_a_dialog_it_did_not_read_in_full() {
         (true, "保存", json!(null), ASKS),
         (true, "返回", json!(null), ASKS),
         (true, "取消", json!(null), ASKS),
-        (true, "确定", json!("submit"), Err(Failure::ControlChanged)),
+        // It is still what it says, and that is more than a button nobody knows.
+        (true, "确定", json!(null), ASKS),
+        (true, "确定", json!("submit"), Ok(Payload::Ack)),
         (true, "保存", json!("unrecognized"), Ok(Payload::Ack)),
-        (true, "确定", json!("unrecognized"), Ok(Payload::Ack)),
+        (true, "确定", json!("unrecognized"), Err(Failure::ControlChanged)),
         (true, "删除", json!("unrecognized"), Err(Failure::ControlChanged)),
         (true, "付款", json!("unrecognized"), PAYS),
     ] {

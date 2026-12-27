@@ -187,6 +187,19 @@ describe('desktop control on Electron', () => {
     expect(await setup({ platform: 'linux' }).control.openChatAccess({ conversationId: 'c1', providerName: 'Claude' })).toBeNull()
   })
 
+  it('does not let the name of a program look like the words of the operation bar', async () => {
+    const f = setup({}, { windows: [{ ...createFakeWorld().windows[0], description: '“进销存”·出库' }] })
+    await f.control.service.enable()
+    const access = await f.control.openChatAccess({ conversationId: 'c1', providerName: 'Claude' })
+    access?.beginTurn({ turnId: 't1', origin: 'main-window' })
+    const app = /app-[a-f0-9]{32}/.exec((await callTool(access!, 'desktop_list_apps', {})).text)?.[0]
+    const opening = callTool(access!, 'desktop_open', { app, task: '录入 40 笔出库单' })
+    const request = await until(() => f.activities.find((activity) => activity.kind === 'request'), 'the request')
+    expect(request).toMatchObject({ app: { name: '「进销存」-出库' } })
+    f.control.dispose()
+    await opening.catch(() => null)
+  })
+
   it('names a program by what its file says, never by an empty name, and does without a broken icon', async () => {
     electron.getFileIcon.mockRejectedValue(new Error('no icon'))
     const base = createFakeWorld().windows[0]

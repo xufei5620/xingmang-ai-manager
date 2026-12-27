@@ -73,13 +73,13 @@ function gravestDialogRisk(dialogText: string | null): 'payment' | 'delete' | nu
   return asked === 'payment' || asked === 'delete' ? asked : null
 }
 
-/** 弹窗没读全的，不知道它在问什么，上面的按钮一律照认不出的问：“保存”可能是盖掉原来的，“确定”可能是删除。写着付款、删除的照旧。 */
+/** 弹窗没读全的，不知道它在问什么，上面平常不用问的按钮也照认不出的问：“保存”可能是盖掉原来的。本来就要问的照旧，“确定”还是提交，不说轻了。 */
 function classifyPress(control: AgentControl | null, dialog: DialogFacts): ActionRisk {
   if (!control) return unrecognized
   const { role } = control
   if (role === 'password') return passwordBox
   const risk = classifyNamed(control, dialog)
-  if (dialog.dialogUnread && commandRoles.has(role) && weigh(risk) < weigh(riskOf('delete'))) return unrecognized
+  if (dialog.dialogUnread && commandRoles.has(role) && risk.level === 'plain') return unrecognized
   return risk.level === 'plain' && opaqueRoles.has(role) ? unrecognized : risk
 }
 
@@ -283,7 +283,8 @@ export function describeConfirmation(input: {
   // “提交申请”可能是一整页，里面点的是“新增”，两个都要说，不然客户不知道点的是哪里。
   const part = inside && inside.name !== control?.name ? displayWindowText(inside.name, Infinity) : ''
   // “华为手机”是一张卡片，点的是上面一个只画着爱心的按钮：只说“点‘华为手机’”，客户以为是把它打开。
-  const isUnnamed = input.unnamedBetween && inside !== null && !compactScreenText(inside.name)
+  // 链接上画着的也一样：一张商品卡片整个是个链接，上面那颗爱心是收藏。真按钮上的图就是那个按钮的样子，不说。
+  const unnamed = inside === null || compactScreenText(inside.name) ? '' : input.unnamedBetween ? '一个没写名字的按钮' : control?.role === 'link' ? '一个没写名字的地方' : ''
   const dialog = displayWindowText(input.dialogText ?? '', Infinity)
   const row = describeRow(input.row, names)
   const rowUnknown = isRowUnknown(input.row, names)
@@ -299,7 +300,7 @@ export function describeConfirmation(input: {
     }
     if (!name) return kind === 'delete' ? `替您删除${where}吗？` : kind === 'submit' ? `替您提交${where}吗？` : `认不出${where && `${where}里`}要点的是什么，替您点吗？`
     const press = gesture.count === 2 ? '双击' : '点'
-    return longest ? `替您${press}${where && `${where}的`}“${shown}”${shownPart ? `里的“${shownPart}”` : isUnnamed ? '里一个没写名字的按钮' : ''}吗？` : `替您${press}${where && `${where}里`}下面写着的这个吗？`
+    return longest ? `替您${press}${where && `${where}的`}“${shown}”${shownPart ? `里的“${shownPart}”` : unnamed && `里${unnamed}`}吗？` : `替您${press}${where && `${where}里`}下面写着的这个吗？`
   }
 
   /** 说得出是哪一行的，能写进问句就写进问句。写不下的说“这一行”，写着什么另说。 */
@@ -337,7 +338,7 @@ export function describeConfirmation(input: {
 
   const below = facts.filter(([, text]) => text).map(([lead, text]) => `${lead}：${text}`)
   // 弹窗可能很长，全名排在它后面要翻好几页才看得到。
-  if (isNameCut) below.unshift(`${gesture.type === 'key' ? '光标停在' : '要点的是'}：${name}${part ? `，里面的${part}` : isUnnamed ? '，里面一个没写名字的按钮' : ''}`)
+  if (isNameCut) below.unshift(`${gesture.type === 'key' ? '光标停在' : '要点的是'}：${name}${part ? `，里面的${part}` : unnamed && `，里面${unnamed}`}`)
   if (below.length > 0) below.push(`窗口：${windowTitle}`)
   // 靠最左边的一定是操作条自己说的话。填的字排在最后，单独说一声，每一处空一格，里面换行出来的空两格；一行放不下折下来的，操作条那一页会再往里缩。
   if (total > 0) below.push('下面是填的字', ...input.typed.map(({ field, text }) => `${blank}${displayWindowText(field, 20) || '没有名字的框'}：${displayFullText(text).replace(/\n/g, `\n${blank}${blank}`)}`))
