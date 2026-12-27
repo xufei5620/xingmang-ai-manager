@@ -84,7 +84,7 @@ export function createStorageMock(options: StorageMockOptions = {}): StorageMock
       return answer()
     },
     async browseForExistingFolder() {
-      return uiOk({ foundId: 'found-1', displayLocation: 'E 盘 · 星芒AI素材', works: 36, missingWorks: 0 })
+      return uiOk({ foundId: 'found-1', displayLocation: 'E 盘 · 星芒AI素材', works: 36, boards: 2, missingWorks: 0 })
     },
     async useExistingFolder(input) {
       if (input.foundId !== 'found-1' && input.foundId !== snapshot.earlierFolder?.foundId) return uiErr('PLACE_NOT_FOUND', '请重新选择素材文件夹。')

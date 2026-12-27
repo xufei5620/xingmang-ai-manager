@@ -64,6 +64,8 @@ export interface StorageFoundFolder {
   readonly foundId: string
   readonly displayLocation: string
   readonly works: number
+  /** 里面有几个画布。没数出来是 null，不能写成没有。 */
+  readonly boards: number | null
   /** 大于 0 时这是一份比较旧的（例如以前的备份），少这么多件后来的作品。先告诉客户，点了确认再用。 */
   readonly missingWorks: number
 }

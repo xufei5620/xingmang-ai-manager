@@ -1,5 +1,5 @@
 import type { UiResult } from '../../../core/common'
-import type { StorageDomainService, StoragePlace, StorageSnapshot } from '../../../core/storage-contract'
+import type { StorageDomainService, StorageFoundFolder, StoragePlace, StorageSnapshot } from '../../../core/storage-contract'
 
 /** 比这少的不值得客户操心。 */
 export const noticeableCopyBytes = 50 * 1024 ** 2
@@ -20,6 +20,17 @@ export function describePlace({ availableBytes, onSystemDisk, syncedBy }: Storag
   return parts.filter(Boolean).join('，')
 }
 
+function countFound({ works, boards }: StorageFoundFolder): string {
+  return [works > 0 ? `${works} 件作品` : '', boards ? `${boards} 个画布` : ''].filter(Boolean).join('、')
+}
+
+export function describeFoundTitle(found: StorageFoundFolder): string {
+  const counted = countFound(found)
+  if (counted) return `找到 ${counted}`
+  // 画布没数出来的不说成没有。
+  return found.boards === null ? '找到素材文件夹' : '这个文件夹里还没有作品'
+}
+
 export interface FolderSummary {
   title: string
   description: string
@@ -31,7 +42,7 @@ export function summarizeFolder({ state, displayLocation, waitingWorks, earlierF
     case 'checking': return { title: '正在检查素材文件夹', description: waiting }
     case 'check-failed': return { title: '素材文件夹检查失败', description: '作品记录暂时无法读取，已有的作品没有改动。请重新检查，仍不行请联系客服' }
     case 'missing': return earlierFolder
-      ? { title: '找到以前的素材文件夹', description: `${earlierFolder.displayLocation}，${earlierFolder.works} 件作品。如果后来换过文件夹，请选后来那个` }
+      ? { title: '找到以前的素材文件夹', description: `${[earlierFolder.displayLocation, countFound(earlierFolder)].filter(Boolean).join('，')}。如果后来换过文件夹，请选后来那个` }
       : { title: '尚未设置素材文件夹', description: waiting || '设置后可保存生成的图片和视频' }
     case 'unavailable': return missingWorks > 0
       ? { title: '素材文件夹是较早的备份', description: `缺少后来的 ${missingWorks} 件作品，未自动使用。请找回最近使用的文件夹` }

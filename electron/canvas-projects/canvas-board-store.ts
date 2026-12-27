@@ -31,6 +31,10 @@ export interface OpenedBoard {
   readonly fromBackup: boolean
 }
 
+function isActiveBoard(board: ListedBoard): boolean {
+  return board.state !== 'ready' || !board.project.deletedAt
+}
+
 function format(projectId: string): KeptJsonFormat<StoredCanvasProject> {
   return {
     label,
@@ -106,7 +110,7 @@ export function createCanvasBoardStore(options: { readonly shelf: CanvasShelf; n
   }
 
   function assertRoom(boards: readonly ListedBoard[]): void {
-    const active = boards.filter((board) => board.state !== 'ready' || !board.project.deletedAt).length
+    const active = boards.filter(isActiveBoard).length
     if (active >= maximumActiveBoards || boards.length >= maximumStoredBoards) {
       throw new CanvasFailure('LIMIT_REACHED', canvasMessages.projectLimit)
     }
@@ -153,6 +157,7 @@ export function createCanvasBoardStore(options: { readonly shelf: CanvasShelf; n
 
   return {
     list: (folder: CanvasFolder) => folder.read(listAt),
+    listAt,
     create: (folder: CanvasFolder, name: string | undefined, document: CanvasBoardDocument, classicId?: string) => (
       add(folder, (existing) => ({ name: name ?? nextCanvasName(existing), document, classicId }))
     ),
@@ -180,6 +185,12 @@ export function createCanvasBoardStore(options: { readonly shelf: CanvasShelf; n
     /** 换了账号：上一个人的列表不留在内存里。 */
     forget: () => remembered.clear(),
   }
+}
+
+/** 还没认领的素材文件夹里有几个画布，跟打开以后列表上的个数一样：打不开的也算，收起来的不算。只读。 */
+export async function countCanvasBoards(account: string): Promise<number> {
+  const boards = await createCanvasBoardStore({ shelf: 'projects/v1' }).listAt({ directory: account })
+  return boards.filter(isActiveBoard).length
 }
 
 /** 抄出来的一份不认领原来那几次生成：两份画布盯着同一次，重试时就说不清该算谁的。 */
