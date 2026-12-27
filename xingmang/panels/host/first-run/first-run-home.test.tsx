@@ -17,7 +17,7 @@ const missing = toComposerProvider(createFakeProvider('codex', { availability: '
 const state: ChatSessionState = { ...emptyChatState, catalog: 'ready', providers: [missing], providerId: 'codex', homeText: '做周报' }
 
 function homeOf(install: InstallView, pendingSend: object = { phase: 'none', draft: null }): FirstRunHome {
-  const phase = install.status === 'ready' ? 'ready' : 'installing-tool'
+  const phase = install.status === 'ready' ? 'ready' : install.status === 'missing' ? 'idle' : 'installing-tool'
   const snapshot = {
     defaultTool: { effectiveProviderId: 'codex', showInstallAction: false, notice: null }, installState: { phase, retryable: false }, pendingSend, upgradeNotice: { visible: false },
   } as unknown as FirstRunSnapshot
@@ -27,12 +27,12 @@ function homeOf(install: InstallView, pendingSend: object = { phase: 'none', dra
 
 const waiting = {
   pendingSendId: 'p1', phase: 'queued-for-install', canEdit: true, dispatchedConversationId: null, failureCode: null, actionHint: 'none',
-  draft: { providerId: 'codex', text: '做周报', attachmentIds: [], folderId: null },
+  draft: { providerId: 'codex', text: '做周报', attachmentIds: [], skillIds: [], folderId: null },
 }
 
 function drawHome(firstRun: FirstRunHome | null): string {
   return renderToStaticMarkup(
-    <HostHome chat={chat} state={state} firstRun={firstRun} platform="windows" openFeatures={new Set()} dark={false} hero={defaultHostHeroPreferences} onHeroChange={() => undefined} onOpenConversation={() => undefined} onOpenPending={() => undefined} onNotify={() => undefined} onOpenTeamwork={() => undefined} />,
+    <HostHome chat={chat} state={state} firstRun={firstRun} platform="windows" openFeatures={new Set()} dark={false} hero={defaultHostHeroPreferences} onHeroChange={() => undefined} onOpenConversation={() => undefined} onOpenPending={() => undefined} onNotify={() => undefined} onOpenTeamwork={() => undefined} onOpenAgents={() => undefined} onOpenSkills={() => undefined} />,
   )
 }
 
@@ -55,6 +55,12 @@ describe('the home page during the first run', () => {
     expect(html).not.toContain('Codex 未安装')
   })
 
+  it('says only once that the picked tool is not installed, in the line that can install it', () => {
+    const html = drawHome(homeOf({ status: 'missing' }))
+    expect(html).toContain('本机尚未安装 Codex')
+    expect(html).not.toContain('Codex 未安装</div>')
+  })
+
   it('shows the way back to a message that is still waiting', () => {
     expect(drawHome(homeOf({ status: 'queued' }, waiting))).toContain('有一条消息等待发送')
   })
@@ -69,8 +75,9 @@ describe('the home page during the first run', () => {
     const draw = (home: FirstRunHome) => renderToStaticMarkup(
       <HostPendingMessage home={home} chat={chat} state={state} platform="windows" openFeatures={new Set()} back={{ label: '首页', shortcut: 'Alt ←', onBack: () => undefined }} onRecharge={() => undefined} onOpenConversation={() => undefined} />,
     )
-    const html = draw(homeOf({ status: 'installing', stage: 'download', percent: 36 }, waiting))
+    const html = draw(homeOf({ status: 'installing', stage: 'download', percent: 36 }, { ...waiting, draft: { ...waiting.draft, skillIds: ['PDF 处理'] } }))
     expect(html).toContain('做周报')
+    expect(html).toContain('PDF 处理')
     expect(html).toContain('撤回')
     expect(html).toContain('补充要求')
     expect(draw(homeOf({ status: 'ready' }, { ...waiting, phase: 'dispatched' }))).toBe('')

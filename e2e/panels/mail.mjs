@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
-/** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回。 */
-function installFakeHost({ agreed = true, refusal = null } = {}) {
+/** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回，`code` 是哪一类。 */
+function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED' } = {}) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
@@ -16,13 +16,19 @@ function installFakeHost({ agreed = true, refusal = null } = {}) {
   })
   const mailCalls = []
   window.mailCalls = mailCalls
+  /** 交给主程序去连的，不记授权码。 */
+  const mailConnections = []
+  window.mailConnections = mailConnections
   const mail = new Proxy(service({
     subscribe: quiet,
     getState: async () => {
       const { mailState } = await fixtures()
       return ok(agreed && refusal === null ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null, ...(refusal === null ? {} : { mailboxes: [], aiOptions: [] }) })
     },
-    connectMailbox: async () => ({ ok: false, error: { code: 'CREDENTIAL_REJECTED', customerMessage: refusal, retryable: false } }),
+    connectMailbox: async ({ providerId, address }) => {
+      mailConnections.push(`${providerId} ${address}`)
+      return { ok: false, error: { code, customerMessage: refusal, retryable: false } }
+    },
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => ok((await fixtures()).mailBodies[mailId]),
   }), {
@@ -132,7 +138,7 @@ export default function register({ check, open }) {
       await readBoth('连接后将整理最近 24 小时的邮件，按实际用量扣费。断开后重新连接，会重新整理并再次扣费。')
       // 填错了、报着错，这句也还在。
       await page.getByRole('button', { name: '连接', exact: true }).click()
-      await page.getByRole('alert').waitFor()
+      await page.getByRole('alert').first().waitFor()
       await readBoth('连接后将整理最近 24 小时的邮件，按实际用量扣费。断开后重新连接，会重新整理并再次扣费。')
     }
     // 断开以后从设置里连回来，看到的是同一句。
@@ -318,6 +324,161 @@ export default function register({ check, open }) {
         assert.deepEqual(await calls(), ['connectMailbox', 'getState', 'subscribe'])
       } finally {
         await page.close()
+      }
+    }
+  })
+
+  check('an address of another provider is stopped before anything is sent, and goes along to the right one without the code', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    for (const viewport of [{ width: 1067, height: 622 }, { width: 1440, height: 900 }]) {
+      const page = await shared.context().browser().newPage({ viewport })
+      try {
+        await page.addInitScript(installFakeHost, { refusal: '授权码不正确' })
+        await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+        await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+        await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
+        const inColumn = (name) => page.locator('.xm-column').getByRole('button', { name })
+        const address = page.getByLabel('邮箱地址')
+        const credential = page.locator('.mail-connect input[type=password]')
+        const connect = page.getByRole('button', { name: '连接', exact: true })
+        const alert = page.getByRole('alert')
+        const connections = () => page.evaluate(() => window.mailConnections)
+
+        for (const [typed, message] of [['abc@163.com', '这是 163 邮箱的地址，请在左侧选择 163 邮箱'], ['abc@126.com', '这是 126 邮箱的地址，请在左侧选择 163 邮箱'], ['abc@outlook.com', '暂不支持 Outlook 邮箱'], ['abc@sina.com', '暂不支持新浪邮箱'], ['abc@hotmail.co.uk', '暂不支持 Outlook 邮箱'], ['abc@163.com', '这是 163 邮箱的地址，请在左侧选择 163 邮箱']]) {
+          await address.fill(typed)
+          await credential.fill('abcdefghijklmnop')
+          await connect.click()
+          await alert.getByText(message, { exact: true }).waitFor()
+          assert.deepEqual(await connections(), [])
+        }
+
+        // 换到对的那一家：地址不用重打，授权码清掉，光标直接在授权码格里。
+        await inColumn('163 邮箱').click()
+        await page.getByRole('heading', { name: '获取 163 邮箱授权码' }).waitFor()
+        assert.equal(await address.inputValue(), 'abc@163.com')
+        assert.equal(await credential.inputValue(), '')
+        assert.equal(await credential.evaluate((element) => element === document.activeElement), true)
+        assert.equal(await alert.count(), 0)
+        // 不是它家的，不带过去。
+        await inColumn('iCloud').click()
+        await page.getByRole('heading', { name: '获取 iCloud App 专用密码' }).waitFor()
+        assert.equal(await address.inputValue(), '')
+        await inColumn('163 邮箱').click()
+        await credential.fill('abcdefghijklmnop')
+        await connect.click()
+        await alert.getByText('授权码不正确', { exact: true }).waitFor()
+        assert.deepEqual(await connections(), ['netease abc@163.com'])
+
+        // 自己域名的谷歌邮箱照样能连。
+        await inColumn('Gmail').click()
+        await address.fill('lin@company.example')
+        await credential.fill('abcdefghijklmnop')
+        await connect.click()
+        await alert.waitFor()
+        assert.deepEqual(await connections(), ['netease abc@163.com', 'gmail lin@company.example'])
+      } finally {
+        await page.close()
+      }
+    }
+  })
+
+  check('adding a mailbox from the settings sends an address of another provider back there, and it is filled in', async (page) => {
+    await openMail('应用4_邮件汇报_8设置')
+    const add = (name) => page.locator('.mail-add').getByRole('button', { name }).click()
+    const address = page.getByLabel('邮箱地址')
+    await add('iCloud')
+    for (const [typed, message] of [['abc@163.com', '这是 163 邮箱的地址，请返回后选择 163 邮箱'], ['abc@qq.com', '这是 QQ 邮箱的地址，请输入 iCloud 的地址'], ['abc@163.com', '这是 163 邮箱的地址，请返回后选择 163 邮箱']]) {
+      await address.fill(typed)
+      await page.locator('.mail-connect input[type=password]').fill('abcdefghijklmnop')
+      await page.getByRole('button', { name: '连接', exact: true }).click()
+      await page.getByRole('alert').getByText(message, { exact: true }).waitFor()
+    }
+    await page.locator('.mail-setup-back').getByRole('button', { name: '返回' }).click()
+    await add('163 邮箱')
+    await page.getByRole('heading', { name: '获取 163 邮箱授权码' }).waitFor()
+    assert.equal(await address.inputValue(), 'abc@163.com')
+    assert.equal(await page.locator('.mail-connect input[type=password]').inputValue(), '')
+  })
+
+  check('the box that is wrong is the one marked, with the words under it and the cursor in it', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    const code = 'abcdefghijklmnop'
+    const refusal = '授权码不正确，或邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。'
+    const offline = '暂时无法连接邮箱，请检查网络后重试'
+    const cases = [
+      { typed: ['', ''], address: '请输入完整的邮箱地址', credential: '请输入授权码', focus: 'address' },
+      { typed: ['notanemail', code], address: '请输入完整的邮箱地址', credential: null, focus: 'address' },
+      { typed: ['abc@163.com', code], address: '这是 163 邮箱的地址，请在左侧选择 163 邮箱', credential: null, focus: 'address' },
+      { typed: ['abc@qq.com', ''], address: null, credential: '请输入授权码', focus: 'credential' },
+      { typed: ['abc@qq.com', 'abc'], address: null, credential: '授权码应为 16 位，当前 3 位', focus: 'credential' },
+      { typed: ['abc@qq.com', code], address: null, credential: refusal, focus: 'credential' },
+      { answer: { refusal: offline, code: 'MAILBOX_UNREACHABLE' }, typed: ['abc@qq.com', code], address: null, credential: null, failure: offline, focus: null },
+      { answer: { refusal: '请使用原来的地址 l***n@qq.com', code: 'INVALID_INPUT' }, typed: ['abc@qq.com', code], address: '请使用原来的地址 l***n@qq.com', credential: null, focus: 'address' },
+    ]
+    for (const { typed, answer = { refusal }, address, credential, failure = null, focus } of cases) {
+      const page = await shared.context().browser().newPage({ viewport: { width: 1067, height: 622 } })
+      try {
+        await page.addInitScript(installFakeHost, answer)
+        await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+        await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+        await page.locator('.mail-providers').getByRole('button', { name: 'QQ 邮箱' }).click()
+        await page.getByLabel('邮箱地址').fill(typed[0])
+        await page.locator('.mail-connect input[type=password]').fill(typed[1])
+        await page.getByRole('button', { name: '连接', exact: true }).click()
+        await page.getByRole('alert').first().waitFor()
+        await page.getByRole('button', { name: '连接', exact: true }).waitFor()
+        const seen = await page.evaluate(() => {
+          const [email, secret] = document.querySelectorAll('.mail-connect input')
+          const boxOf = { address: email, credential: secret.closest('span') }
+          const read = (name, input) => {
+            const isRed = getComputedStyle(boxOf[name]).boxShadow.includes('rgb(207, 90, 78)')
+            const isMarked = input.getAttribute('aria-invalid') === 'true'
+            if (isRed !== isMarked) return `red ${isRed}, marked ${isMarked}`
+            if (!isMarked) return null
+            const words = document.getElementById(input.getAttribute('aria-describedby') ?? '')
+            const gap = words === null ? NaN : words.getBoundingClientRect().top - boxOf[name].getBoundingClientRect().bottom
+            // 字紧挨在这一格下面，中间没有别的格子。
+            return gap >= 0 && gap <= 16 && words.getAttribute('role') === 'alert' ? words.textContent : `words ${gap} below the box`
+          }
+          return {
+            address: read('address', email), credential: read('credential', secret), alerts: [...document.querySelectorAll('.mail-connect [role=alert]')].map((element) => element.textContent),
+            focus: document.activeElement === email ? 'address' : document.activeElement === secret ? 'credential' : null,
+          }
+        })
+        assert.deepEqual(seen, { address, credential, alerts: [address, credential, failure].filter((words) => words !== null), focus }, JSON.stringify(typed))
+      } finally {
+        await page.close()
+      }
+    }
+  })
+
+  check('the boxes and the connect button are there without scrolling in every common window', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    // 真窗口会按大小自动缩放：1024×768、1366×768 和最小的 960×560，页面里看到的是这么大。
+    for (const viewport of [{ width: 1138, height: 809 }, { width: 1280, height: 682 }, { width: 1067, height: 622 }]) {
+      for (const name of ['QQ 邮箱', '163 邮箱', 'iCloud', 'Gmail']) {
+        const page = await shared.context().browser().newPage({ viewport })
+        try {
+          await page.addInitScript(installFakeHost, { refusal: '授权码不正确' })
+          await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+          await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+          await page.locator('.mail-providers').getByRole('button', { name }).click()
+          await page.getByRole('heading', { name: `获取 ${name}` }).waitFor()
+          const hidden = await page.evaluate(() => {
+            // 从最上面看起，不替客户滚动。
+            const view = document.querySelector('.xm-app-content .xm-scroll-view')
+            view.scrollTop = 0
+            const { bottom } = view.getBoundingClientRect()
+            return [...document.querySelectorAll('.mail-credential h1, .mail-connect input, .mail-connect-charge, .mail-connect .xm-button.primary')].filter((element) => {
+              const box = element.getBoundingClientRect()
+              const top = document.elementFromPoint(box.left + box.width / 2, box.bottom - 3)
+              return box.bottom > bottom || top === null || !element.contains(top)
+            }).map((element) => element.textContent || element.placeholder)
+          })
+          assert.deepEqual(hidden, [], `${name} ${viewport.width}x${viewport.height}`)
+        } finally {
+          await page.close()
+        }
       }
     }
   })

@@ -26,6 +26,8 @@ export interface CanvasEntry {
   editedLabel: string
   /** 打不开的也列出来，不能让客户以为丢了。 */
   problem?: 'damaged' | 'newer-version'
+  /** 没存成，只在手上。关掉软件就没了，要一直找得到。 */
+  unsaved?: true
 }
 
 /** 0.2 版画布里还没导入的画布。 */

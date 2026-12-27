@@ -443,6 +443,32 @@ describe('keeping the index small', () => {
     expect(() => encodeNativeChatIndex(account, index)).not.toThrow()
   })
 
+  it('forgets the skills of the oldest messages first, and takes only a turn and plain names', async () => {
+    const f = fixture()
+    await f.create()
+    const index = await f.store.read(account)
+    const [item] = index.conversations
+    const turns = (count: number, prefix: string) => Array.from({ length: count }, (_, number) => ({ turnId: `${prefix}-${number}`, skillIds: ['技'.repeat(64)] }))
+    index.conversations = [
+      { ...structuredClone(item), conversationId: 'old', updatedAt: '2025-01-01T00:00:00.000Z', skillTurns: turns(2_000, 'old') },
+      { ...structuredClone(item), conversationId: 'new', updatedAt: '2025-01-02T00:00:00.000Z', skillTurns: turns(2_000, 'new') },
+    ]
+    tidyNativeChatIndex(index)
+    const [old, recent] = index.conversations.map(({ skillTurns }) => skillTurns)
+    expect(recent).toHaveLength(2_000)
+    expect(old.length).toBeGreaterThan(0)
+    expect(old.length).toBeLessThan(2_000)
+    expect(old.at(-1)?.turnId).toBe('old-1999')
+    expect(() => encodeNativeChatIndex(account, index)).not.toThrow()
+    for (const wrong of [
+      { turnId: 'a', skillIds: [] }, { turnId: '../a', skillIds: ['a'] }, { turnId: 'a', skillIds: ['a', 'a'] }, { turnId: 'a', skillIds: ['C:\\SKILL.md'] },
+      { turnId: 'a', skillIds: ['a'], text: '客户写的字' }, { turnId: 'a', skillIds: Array.from({ length: 9 }, (_, number) => 'a' + number) },
+    ]) {
+      index.conversations[0].skillTurns = [wrong]
+      expect(() => encodeNativeChatIndex(account, index), JSON.stringify(wrong)).toThrow()
+    }
+  })
+
   it('reads the earlier versions, and refuses one from the future', async () => {
     const f = fixture()
     await f.create()
@@ -452,15 +478,18 @@ describe('keeping the index small', () => {
       const payload = { version, siteId: 'xm', userId: 314, index: content }
       return JSON.stringify({ ...payload, checksum: createHash('sha256').update(JSON.stringify(payload)).digest('hex') }) + '\n'
     }
-    const second = { ...index, conversations: index.conversations.map(({ retiredRequests: _, ...item }) => item) }
+    const third = { ...index, conversations: index.conversations.map(({ skillTurns: _, ...item }) => item) }
+    expect(decodeNativeChatIndex(account, file(3, third))).toEqual(index)
+    expect(() => decodeNativeChatIndex(account, file(3, index))).toThrow()
+    const second = { ...third, conversations: third.conversations.map(({ retiredRequests: _, ...item }) => item) }
     expect(decodeNativeChatIndex(account, file(2, second))).toEqual(index)
-    expect(() => decodeNativeChatIndex(account, file(2, index))).toThrow()
+    expect(() => decodeNativeChatIndex(account, file(2, third))).toThrow()
     const old = { ...second, conversations: second.conversations.map(({
       titleSource: _a, pinned: _b, preview: _c, folderIdentity: _d, lastStopRequestSent: _e, ...item
     }) => item) }
     expect(decodeNativeChatIndex(account, file(1, old))).toEqual(index)
     expect(() => decodeNativeChatIndex(account, file(1, index))).toThrow()
-    expect(() => decodeNativeChatIndex(account, file(4, index))).toThrow()
+    expect(() => decodeNativeChatIndex(account, file(5, index))).toThrow()
   })
 })
 

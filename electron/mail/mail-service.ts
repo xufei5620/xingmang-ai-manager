@@ -21,7 +21,7 @@ import {
 import { buildNotices, type MailNotices } from './mail-notices'
 import { MailStoreError, type MailStore, type StoredMailData } from './mail-store'
 import { normalizeSpace, splitMailParagraphs } from './mail-text'
-import { describeRefusal, mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential, resolveMailHost } from './providers'
+import { describeAddressProblem, describeRefusal, mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential } from './providers'
 
 export interface MailServiceOptions {
   readonly createStore: (owner: RealmAccountOwner, isCurrent: () => boolean) => MailStore
@@ -973,9 +973,12 @@ export function createMailService(options: MailServiceOptions): MailService {
     await requireFeature(session)
     const address = normalizeMailAddress(typedAddress)
     const credential = normalizeMailCredential(providerId, typedCredential)
-    const { name } = mailProviders[providerId]
-    if (address === null || resolveMailHost(providerId, address) === null) throw new MailFailure('INVALID_INPUT', `请输入完整的 ${name} 地址`)
-    if (credential === null) throw new MailFailure('INVALID_INPUT', '授权码格式不正确，请重新复制')
+    const { name, credentialName } = mailProviders[providerId]
+    if (address === null) throw new MailFailure('INVALID_INPUT', '请输入完整的邮箱地址')
+    const problem = describeAddressProblem(providerId, address)
+    if (problem !== null) throw new MailFailure('INVALID_INPUT', problem)
+    // 页面按哪一类错决定红哪一格：INVALID_INPUT 是地址，CREDENTIAL_REJECTED 是授权码。
+    if (credential === null) throw new MailFailure('CREDENTIAL_REJECTED', `${credentialName}格式不正确，请重新复制`)
     function findExisting(): StoredMailbox | undefined {
       const existing = session.profile.mailboxes.find((mailbox) => mailbox.providerId === providerId)
       if (mailboxId === undefined && existing) throw new MailFailure('MAILBOX_ALREADY_CONNECTED', `已连接 ${name}，请先断开再更换`)

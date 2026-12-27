@@ -47,6 +47,10 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
       footer={(
         <ConversationComposer
           {...unfinishedComposerProps}
+          skills={[]}
+          chosenSkillIds={[]}
+          skillMenu={{ status: 'unavailable', message: `${provider.name} 就绪后才能使用技能`, onOpen: () => undefined, onReload: () => undefined }}
+          onSkillToggle={() => undefined}
           openFeatures={openFeatures}
           text={text}
           attachments={[]}

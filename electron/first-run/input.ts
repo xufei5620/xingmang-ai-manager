@@ -1,4 +1,5 @@
 import { isRecord, isStringArray } from '../input-guards'
+import { isPlainSkillName } from '../native-chat/skill-names'
 import { isInteractionMode, isPermissionMode } from '../native-chat/types'
 import type { FirstRunEnqueuePendingSendInput, FirstRunOpenArtifactInput } from '../ui-bridge/core/first-run-contract'
 
@@ -18,8 +19,12 @@ export function parseDraftText(value: unknown): string | null {
   return typeof value === 'string' && value.length <= maxTextLength ? value : null
 }
 
-function parseIds(value: unknown): string[] | null {
-  return isStringArray(value, { maxItems: maxIds, maxLength: maxIdLength }) && value.every((id) => parseFirstRunId(id) !== null) ? value : null
+function parseIds(value: unknown, isId: (id: string) => boolean): string[] | null {
+  return isStringArray(value, { maxItems: maxIds, maxLength: maxIdLength }) && value.every(isId) ? value : null
+}
+
+function isIssuedId(id: string): boolean {
+  return parseFirstRunId(id) !== null
 }
 
 function optionText(value: unknown): value is string | null {
@@ -30,9 +35,10 @@ function optionText(value: unknown): value is string | null {
 export function parseDraftFields(input: unknown): FirstRunDraftFields | null {
   if (!isRecord(input)) return null
   const fields: { -readonly [K in keyof FirstRunDraftFields]: FirstRunDraftFields[K] } = {}
-  for (const key of ['attachmentIds', 'skillIds'] as const) {
+  // 技能的编号就是它的名字，客户自己起的，会有中文和空格。
+  for (const [key, isId] of [['attachmentIds', isIssuedId], ['skillIds', isPlainSkillName]] as const) {
     if (input[key] === undefined) continue
-    const ids = parseIds(input[key])
+    const ids = parseIds(input[key], isId)
     if (!ids) return null
     fields[key] = ids
   }

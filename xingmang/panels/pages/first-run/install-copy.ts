@@ -47,7 +47,7 @@ function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undef
         actions: [retry],
       }
     case 'authorization':
-      return { title: `未获得${authorization}`, detail: '安装运行环境需要授权一次。', actions: [{ id: 'install', label: '重新授权' }] }
+      return { title: `未获得${authorization}`, detail: `需要授权后才能安装，请重新授权，并在弹出的窗口中${platform === 'windows' ? '选择“是”' : '确认'}。`, actions: [{ id: 'install', label: '重新授权' }] }
     case 'administrator':
       return {
         title: '需要管理员账号',
@@ -75,7 +75,7 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'installing':
       return { tone: 'plain', icon: 'provider', title: joinName('正在安装', name), actions: [] }
     case 'needs-authorization':
-      return { tone: 'waiting', icon: 'shield-check', title: `需要${authorization}`, detail: '安装运行环境需要授权一次。', actions: [{ id: 'install', label: '继续安装' }] }
+      return { tone: 'waiting', icon: 'shield-check', title: appendToName(joinName('安装', name), `需要${authorization}`), detail: '要先装好运行环境。不安装时，仍可使用其他已安装的 AI。', actions: [{ id: 'install', label: '继续安装' }] }
     case 'authorizing':
       return { tone: 'waiting', icon: 'shield-check', title: `等待${authorization}`, detail: platform === 'windows' ? '请在弹出的窗口中选择“是”' : '请在弹出的窗口中确认', actions: [] }
     case 'restart':
@@ -85,7 +85,7 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'failed':
       return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, view.disk, platform, view.detail) }
     case 'ready':
-      return { tone: 'ready', icon: 'circle-check', title: appendToName(name, '已就绪'), actions: [] }
+      return { tone: 'ready', icon: 'circle-check', title: appendToName(name, '已就绪'), detail: '可以开始对话。', actions: [] }
   }
 }
 
@@ -97,6 +97,8 @@ export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): {
       return { title: '请选择模型', detail: '选择后可重新发送。' }
     case 'permission':
       return { title: '请选择权限', detail: '选择后可重新发送。' }
+    case 'skill':
+      return { title: '没有找到所选的技能', detail: '消息没有发送，请撤回后重新选择技能。' }
     case 'service':
       return { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
     case 'unconfirmed':

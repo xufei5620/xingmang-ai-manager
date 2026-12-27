@@ -1,0 +1,179 @@
+import path from 'node:path'
+import { isRecord } from '../input-guards'
+import {
+  assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File,
+} from '../safe-local-data'
+import type { ChatDomainService, ChatDraft, ChatDraftOwner } from '../ui-bridge/core/chat-contract'
+import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
+
+// What the customer typed and has not sent, one small file for each account.
+// This process holds the newest words and writes them down itself, so signing
+// out, switching accounts and closing the app never wait for the window.
+
+const label = '未发送的文字'
+const maximumTextLength = 200_000
+const maximumDrafts = 500
+const maximumBytes = 8 * 1024 * 1024
+/** While somebody types, once a second is enough. */
+const typingDelay = 1_000
+/** Words that were sent or deleted must not come back after a crash. Long enough for a move from one box to another to be one write. */
+const settledDelay = 50
+
+export interface NativeChatDrafts {
+  read(owner: ChatDraftOwner): Promise<ChatDraft[]>
+  /** False when there is no room for it. Nothing of it is kept then: half of a text is worse than being told. */
+  save(owner: ChatDraftOwner, draft: ChatDraft): Promise<boolean>
+  /** Without numbers, those of every conversation. The home page keeps its words. */
+  forget(owner: ChatDraftOwner, conversationIds?: readonly string[]): Promise<void>
+  /** Resolves once everything is on the disk, or cannot be put there. */
+  flush(): Promise<void>
+}
+
+interface Entry {
+  readonly draft: ChatDraft
+  readonly json: string
+  readonly bytes: number
+}
+
+interface Shelf {
+  readonly file: string
+  readonly entries: Map<string | null, Entry>
+  written: string
+  timer: NodeJS.Timeout | null
+  due: number
+  writing: Promise<void>
+}
+
+function pack({ conversationId, text, unconfirmedText }: ChatDraft): Entry {
+  const draft = { conversationId, text, ...(unconfirmedText ? { unconfirmedText } : {}) }
+  const json = JSON.stringify(draft)
+  return { draft, json, bytes: Buffer.byteLength(json) + 1 }
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= maximumTextLength
+}
+
+function parseDraft(value: unknown): ChatDraft | null {
+  if (!isRecord(value) || (value.conversationId !== null && !validId(value.conversationId)) || !isText(value.text)
+    || (value.unconfirmedText !== undefined && !isText(value.unconfirmedText))) return null
+  const { conversationId, text, unconfirmedText } = value
+  return { conversationId, text, ...(unconfirmedText ? { unconfirmedText } : {}) }
+}
+
+function parse(content: string | null): ChatDraft[] {
+  if (content === null) return []
+  try {
+    const value: unknown = JSON.parse(content)
+    if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.drafts)) return []
+    return value.drafts.slice(0, maximumDrafts).map(parseDraft).filter(draft => draft !== null)
+  } catch {
+    return []
+  }
+}
+
+function encode({ entries }: Pick<Shelf, 'entries'>): string {
+  return entries.size ? `{"version":1,"drafts":[${[...entries.values()].map(({ json }) => json).join(',')}]}\n` : ''
+}
+
+export function createNativeChatDrafts(root: string): NativeChatDrafts {
+  const shelves = new Map<string, Promise<Shelf>>()
+
+  async function load(file: string): Promise<Shelf> {
+    const content = await (async () => findReparseComponent(file) ? null : readSafeUtf8File(file, label, maximumBytes))().catch(() => null)
+    const entries = new Map(parse(content).map(draft => [draft.conversationId, pack(draft)]))
+    return { file, entries, written: encode({ entries }), timer: null, due: 0, writing: Promise.resolve() }
+  }
+
+  function open({ siteId, userId }: ChatDraftOwner): Promise<Shelf> {
+    const file = path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, 'drafts.json')
+    const known = shelves.get(file)
+    if (known) return known
+    const opened = load(file)
+    shelves.set(file, opened)
+    return opened
+  }
+
+  async function store({ file }: Shelf, content: string): Promise<void> {
+    if (findReparseComponent(file)) throw new Error('redirected')
+    if (content) {
+      ensureSafeDataDirectory(path.dirname(file), label)
+      await writeAtomicSafeUtf8File(file, content, label)
+    } else if (assertSafeDataFile(file, label)) await removeSafeDataFile(file, label)
+  }
+
+  function write(shelf: Shelf): Promise<void> {
+    if (shelf.timer) clearTimeout(shelf.timer)
+    shelf.timer = null
+    shelf.writing = shelf.writing.then(async () => {
+      const content = encode(shelf)
+      if (content === shelf.written) return
+      try {
+        await store(shelf, content)
+        shelf.written = content
+      } catch {
+        // The words are still held here. The next change tries again, and so does leaving.
+      }
+    })
+    return shelf.writing
+  }
+
+  /** The first change starts the clock and later ones do not push it back, or steady typing would never be written. */
+  function schedule(shelf: Shelf, delay: number): void {
+    const due = Date.now() + delay
+    if (shelf.timer && shelf.due <= due) return
+    if (shelf.timer) clearTimeout(shelf.timer)
+    shelf.due = due
+    shelf.timer = setTimeout(() => void write(shelf), delay)
+    shelf.timer.unref()
+  }
+
+  return {
+    read: async owner => [...(await open(owner)).entries.values()].map(({ draft }) => draft),
+    async save(owner, draft) {
+      const shelf = await open(owner)
+      const { entries } = shelf
+      const next = draft.text.trim() || draft.unconfirmedText ? pack(draft) : null
+      entries.delete(draft.conversationId)
+      const used = [...entries.values()].reduce((sum, { bytes }) => sum + bytes, 64)
+      const kept = !next || (entries.size < maximumDrafts && used + next.bytes <= maximumBytes)
+      if (next && kept) entries.set(draft.conversationId, next)
+      schedule(shelf, next && !draft.unconfirmedText ? typingDelay : settledDelay)
+      return kept
+    },
+    async forget(owner, conversationIds) {
+      const shelf = await open(owner)
+      for (const id of conversationIds ?? [...shelf.entries.keys()]) if (id !== null) shelf.entries.delete(id)
+      schedule(shelf, settledDelay)
+    },
+    async flush() {
+      await Promise.all([...shelves.values()].map(async shelf => write(await shelf)))
+    },
+  }
+}
+
+export function createDraftMethods(scope: ChatScope, drafts?: NativeChatDrafts): Pick<ChatDomainService, 'listDrafts' | 'saveDraft'> {
+  return {
+    listDrafts: () => scope.scoped(async ({ siteId, userId }) => {
+      if (!drafts) reject('UNSUPPORTED')
+      const owner = { siteId, userId }
+      return { owner, maxTextLength: maximumTextLength, drafts: await drafts.read(owner) }
+    }),
+    // Goes by whose words they are and not by the login of the moment. Somebody
+    // whose login has run out is still typing into their own page; once another
+    // person has come in, words of the last one are refused, however late they arrive.
+    async saveDraft(input) {
+      try {
+        checkFields(input, ['owner', 'conversationId', 'text', 'unconfirmedText'])
+        checkFields(input.owner, ['siteId', 'userId'])
+        const draft = parseDraft(input) ?? reject('INVALID_INPUT')
+        if (!drafts) reject('UNSUPPORTED')
+        const owner = scope.getOwner()
+        if (!owner || owner.siteId !== input.owner.siteId || owner.userId !== input.owner.userId) reject('ACCOUNT_SWITCHED')
+        return { ok: true, data: { kept: await drafts.save(owner, draft) } }
+      } catch (error) {
+        return { ok: false, error: error instanceof ServiceFault ? error.detail : failure('BACKEND_GUARD_BLOCKED') }
+      }
+    },
+  }
+}

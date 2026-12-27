@@ -32,7 +32,8 @@
     "paymentStatusTails": ["中","完成","时间"],
     "paymentPlace": ["中心","心"],
     "english": [{"risk":"payment","pattern":"\\b(?:pay|payment|prepay|check ?out|purchase|buy|order now|place order|transfer|withdraw|deposit|top ?up|recharge|remit|settle|redeem|donate|subscribe|renew|sell|trade|charge)\\b"},{"risk":"delete","pattern":"\\b(?:delete|remove|erase|clear all|empty|discard|don'?t save|wipe|reset|restore|uninstall|format|trash|revoke|void|reverse|overwrite|replace all|terminate|block)\\b"},{"risk":"submit","pattern":"\\b(?:submit|send|post|publish|share|forward|reply|invite|confirm|ok|okay|yes|agree|accept|approve|reject|allow|authorize|sign|upload|import|sync|apply|install|run|execute|enable|print|continue|finish|done|next(?! page)|register|refund|log ?in|sign ?in|sign ?up|book|order)\\b"}],
-    "harmless": ["新增","新建","添加","增加","新增一行","增加一行","添加一行","新增行","添加行","增行","加行","查询","搜索","查找","检索","筛选","高级筛选","过滤","排序","刷新","取消","关闭","返回","后退","前进","展开","收起","折叠","展开全部","全部展开","收起全部","全部收起","首页","末页","尾页","第一页","最后一页","上一页","下一页","上一条","下一条","上一个","下一个","上一项","下一项","上页","下页","详情","查看","查看详情","查看更多","更多","显示更多","预览","放大","缩小","编辑","修改","保存","暂存","保存草稿","存草稿","全选","全不选","取消全选","反选","帮助","关于","文件","视图","插入","工具","窗口","今天","昨天","本周","上周","本月","上月","下月","今年","去年","new","add","add row","search","find","filter","sort","refresh","cancel","close","back","expand","collapse","expand all","collapse all","previous","previous page","next page","first page","last page","more","show more","see more","details","view","view details","preview","zoom in","zoom out","edit","save","save draft","select all","help","about","file","insert","tools","window","today","yesterday"],
+    "harmless": ["首页","末页","尾页","第一页","最后一页","上一页","下一页","上页","下页","first page","last page","previous","previous page","prev","prev page","next page","上一条","下一条","上一个","下一个","上一项","下一项","上一张","下一张","上一屏","下一屏","后退","前进","上一周","下一周","上一月","下一月","上一年","下一年","今天","昨天","本周","上周","本月","上月","下月","今年","去年","today","yesterday","返回顶部","回到顶部","back to top","更多","查看更多","显示更多","加载更多","more","show more","see more","load more","新增","新建","添加","增加","新增一行","增加一行","添加一行","新增行","添加行","增行","加行","查询","搜索","查找","检索","筛选","高级筛选","过滤","排序","刷新","返回","展开","收起","折叠","展开全部","全部展开","收起全部","全部收起","详情","查看","查看详情","预览","放大","缩小","编辑","修改","保存","暂存","保存草稿","存草稿","全选","全不选","取消全选","反选","帮助","关于","文件","视图","插入","工具","窗口","new","add","add row","search","find","filter","sort","refresh","back","expand","collapse","expand all","collapse all","details","view","view details","preview","zoom in","zoom out","edit","save","save draft","select all","help","about","file","insert","tools","window"],
+    "viewing": ["首页","末页","尾页","第一页","最后一页","上一页","下一页","上页","下页","first page","last page","previous","previous page","prev","prev page","next page","上一条","下一条","上一个","下一个","上一项","下一项","上一张","下一张","上一屏","下一屏","后退","前进","上一周","下一周","上一月","下一月","上一年","下一年","今天","昨天","本周","上周","本月","上月","下月","今年","去年","today","yesterday","返回顶部","回到顶部","back to top","更多","查看更多","显示更多","加载更多","more","show more","see more","load more"],
     "shortcutHint": "\\(&?[a-z0-9]\\)",
     "leadingMarks": "^[+✚\\s]+",
     "trailingMarks": "[.。…!！?？:：,，▼▾▸›»>\\s]+$",
@@ -40,12 +41,15 @@
     "harmlessLeads": "^(?:新增|新建|查询|搜索|查找|查看|展开|收起|刷新)([\\p{L}\\d]{1,8})$",
     "joinedCommand": "[并后且和及再]",
     "cancelNames": "^(?:取消|cancel)$",
+    "closeNames": "^(?:关闭|close)$",
     "leaveNames": "^(?:关闭|返回|稍后|稍后再说|稍后提醒|以后再说|下次再说|暂不|close|back|later|not now|maybe later|x|×|✕|✖)$",
     "declineNames": "^(?:否|不|不了|不用|不用了|不要|no|no thanks)$",
     "saveNames": "^(?:保存|save)$",
     "keepWords": "保存|保留|留存|留着|备份|未存|丢失|丢弃|放弃|\\b(?:sav(?:e|ed|ing)|keep|unsaved|discard|los[et])\\b",
     "reversedWords": "取消|停止|中止|终止|撤销|不(?:删|要|再|付|用)|别|\\b(?:cancel|abort|stop|don'?t|undo)\\b",
     "cancelWords": "取消|\\bcancel\\b",
+    "closeWords": "关闭|\\bclose\\b",
+    "questionWords": "[?吗呢么哪]|是否|要不要|是不是|能不能|可不可以|有没有|还是|\\b(?:are you sure|whether|(?:do|would|will|shall|should|can|may) (?:you|we|i))\\b",
     "overwriteWords": "覆盖|替换|取代|同名|\\b(?:overwrite|replace|already exists)\\b"
   },
   "risks": {
@@ -55,6 +59,7 @@
     "commandRoles": ["button","split-button","menu-item","link","text","image"],
     "rowRoles": ["list-item","data-item","cell"],
     "typableRoles": ["edit","document","combo-box","cell","data-item","spinner"],
+    "buttonRoles": ["button","split-button","menu-item","link"],
     "doubleClickRoles": ["edit","document","cell"],
     "longestCommandName": 8
   },

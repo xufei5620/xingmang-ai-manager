@@ -48,6 +48,11 @@ export const skillsDomain = defineUiDomain<SkillsDomainService>()({
   events: 'device',
   methods: {
     getOverview: { log: 'quiet-success', login: 'optional', input: 'none' },
+    listForChat: {
+      log: 'quiet-success',
+      login: 'optional',
+      input: (value) => ({ providerId: requireNonEmptyString(requirePlainObject(value, ['providerId'], '读取技能').providerId, 'AI', 64) }),
+    },
     refresh: { log: 'quiet-success', login: 'optional', input: 'none' },
     addItem: {
       log: 'normal',

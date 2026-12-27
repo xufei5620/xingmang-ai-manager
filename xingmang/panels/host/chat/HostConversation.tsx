@@ -5,6 +5,8 @@ import type { BackTarget } from '../../ui/BackButton'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissingProvider, toSelection } from './provider-options'
+import { buildSkillProps } from './skill-props'
+import { useFreshSkills } from './use-fresh-skills'
 
 export interface HostConversationProps {
   readonly chat: ChatSession
@@ -18,6 +20,9 @@ export interface HostConversationProps {
   onSignIn(): void
   /** 去安装、配置 AI 的那一页。 */
   onOpenAgents(): void
+  onOpenSkills?(): void
+  /** 换一家 AI 另开一段对话。一段对话从头到尾是同一家。 */
+  onUseProvider?(providerId: string): void
   onOpenFolder?(): void
   onNotify(text: string): void
 }
@@ -33,9 +38,16 @@ export function HostConversation(props: HostConversationProps) {
   useEffect(() => {
     chat.open(id)
   }, [chat, id])
+  useFreshSkills(chat, id)
 
   const providerId = detail?.providerId ?? state.list.items.find(({ conversationId }) => conversationId === id)?.providerId ?? state.providerId
   const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
+
+  const { onUseProvider } = props
+  const { block: skillBlock, ...skillProps } = buildSkillProps({
+    chat, state, provider, conversationId: id, onOpenAgents: props.onOpenAgents, onOpenSkills: props.onOpenSkills,
+    switchTo: onUseProvider && { label: (name) => `用 ${name} 新建对话`, onSelect: onUseProvider },
+  })
 
   async function copy(text: string, done: string) {
     try {
@@ -59,6 +71,8 @@ export function HostConversation(props: HostConversationProps) {
       isSystemOpenable={(path) => openableExtensions.test(path)}
       composer={{
         ...unfinishedComposerProps,
+        ...skillProps,
+        sendBlockedBy: skillBlock,
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',

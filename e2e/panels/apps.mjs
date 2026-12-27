@@ -89,6 +89,20 @@ export default function register({ check, open }) {
     await pinned.waitFor({ state: 'detached' })
   })
 
+  check('works: a file that is not a page says so at once and leaves no card behind', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    const cards = await page.locator('.app-work').count()
+    for (const reason of ['这个文件是空的，打不开', '这个文件不是网页，打不开']) {
+      await page.evaluate((text) => { window.appsHost.refused = text }, reason)
+      await page.getByRole('button', { name: '添加作品' }).click()
+      await page.getByRole('menuitem', { name: '导入网页文件', exact: true }).click()
+      await page.getByText(reason).waitFor()
+    }
+    assert.equal(await page.locator('.app-work').count(), cards)
+    assert.equal(await page.getByText('网页已添加到应用中心').count(), 0)
+  })
+
   check('works: an open one comes back when switching to another account did not work', async (page) => {
     await openPage('应用中心')
     await openHost(page)
@@ -104,6 +118,133 @@ export default function register({ check, open }) {
     await page.waitForFunction(() => window.appsHost.calls.at(-1)[1] === true || window.appsHost.calls.at(-1)[1]?.visible === true)
     await page.waitForFunction(() => !document.querySelector('.works-message'))
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'open').map(([, { workId }]) => workId), ['image-1', 'image-1'])
+  })
+
+  check('works: the shortcuts of the app still work while the cursor is inside an open one', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    const press = (shortcut) => page.evaluate((name) => window.appsHost.pressInWork(name), shortcut)
+    const lastPlace = (visible) => page.waitForFunction((shown) => window.appsHost.calls.at(-1)[0] === 'place' && window.appsHost.calls.at(-1)[1] === shown, visible)
+
+    await press('settings')
+    await page.getByRole('dialog', { name: '设置' }).waitFor()
+    await lastPlace(false)
+    await page.keyboard.press('Escape')
+    await lastPlace(true)
+    await press('search')
+    await page.getByRole('combobox').waitFor()
+    // 打的字是给搜索框的。
+    await page.keyboard.type('记账')
+    assert.equal(await page.getByRole('combobox').inputValue(), '记账')
+    await page.keyboard.press('Escape')
+    await lastPlace(true)
+    await press('back')
+    await page.getByRole('button', { name: '打开新品海报' }).waitFor()
+    assert.deepEqual((await calls(page)).at(-1), ['close', 'image-1'])
+
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    await press('help')
+    await page.locator('.works-slot').waitFor({ state: 'detached' })
+    await page.locator('.xm-main').getByText('帮助与客服').first().waitFor()
+  })
+
+  // 填了一半的字在网页那一层里，那一层不关、不重开，字就在。真的 Electron 里字还在不在另外核对。
+  check('works: no shortcut closes a web work that may be half filled in', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.getByRole('button', { name: '添加作品' }).click()
+    await page.getByRole('menuitem', { name: '导入网页文件', exact: true }).click()
+    await page.getByRole('button', { name: '打开记账小工具' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    const lastPlace = (visible) => page.waitForFunction((shown) => window.appsHost.calls.at(-1)[0] === 'place' && window.appsHost.calls.at(-1)[1] === shown, visible)
+    const stillOpen = async () => {
+      assert.equal(await page.locator('.works-slot').count(), 1)
+      const names = (await calls(page)).map(([name]) => name)
+      assert.deepEqual([names.filter((name) => name === 'open').length, names.filter((name) => name === 'close').length], [1, 0])
+    }
+
+    await page.keyboard.press('F1')
+    await page.waitForTimeout(300)
+    await stillOpen()
+    for (const [shortcut, opened] of [['settings', page.getByRole('dialog', { name: '设置' })], ['search', page.getByRole('combobox')]]) {
+      await page.evaluate((name) => window.appsHost.pressInWork(name), shortcut)
+      await opened.waitFor()
+      await lastPlace(false)
+      await page.keyboard.press('Escape')
+      await lastPlace(true)
+      await stillOpen()
+    }
+  })
+
+  async function openPoster(page) {
+    await openPage('应用中心')
+    await openHost(page)
+    await page.getByRole('button', { name: '打开新品海报' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    // 左侧栏收窄的那一下过去了再开菜单。
+    await page.waitForTimeout(500)
+  }
+  const picture = (page) => page.locator('.works-picture')
+  const openAccountMenu = (page) => page.locator('.xm-sidebar').getByRole('button', { name: /客户甲/ }).click()
+  const told = (page, visible) => page.waitForFunction((shown) => window.appsHost.calls.at(-1)[0] === 'place' && window.appsHost.calls.at(-1)[1] === shown, visible)
+
+  check('works: a menu over an open one leaves a picture of it in place, never stretched', async (page) => {
+    await openPoster(page)
+    const slotOf = () => page.locator('.works-slot').evaluate((element) => { const { width, height } = element.getBoundingClientRect(); return { width, height } })
+    const sizeOf = () => picture(page).evaluate((element) => { const { width, height } = element.getBoundingClientRect(); return { width, height } })
+    const before = await slotOf()
+    await openAccountMenu(page)
+    await told(page, false)
+    // 先垫上，再让开。
+    assert.deepEqual((await calls(page)).slice(-2).map(([name]) => name), ['capture', 'place'])
+    assert.deepEqual(await sizeOf(), before)
+    await page.setViewportSize({ width: 1100, height: 700 })
+    await page.waitForFunction((width) => document.querySelector('.works-slot').getBoundingClientRect().width < width - 100, before.width)
+    assert.deepEqual(await sizeOf(), before)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false)
+    await page.emulateMedia({ colorScheme: 'dark' })
+    assert.deepEqual(await sizeOf(), before)
+    await page.emulateMedia({ colorScheme: null })
+    // 切换账号的菜单还没点，画面留着；关上菜单，作品回来，画面收掉。
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /客户乙/ }).waitFor()
+    assert.equal(await picture(page).count(), 1)
+    await page.keyboard.press('Escape')
+    await told(page, true)
+    await picture(page).waitFor({ state: 'detached' })
+    assert.equal((await calls(page)).filter(([name]) => name === 'capture').length, 1)
+
+    // 截不到就跟以前一样直接让开。
+    await page.evaluate(() => { window.appsHost.captureHangs = true })
+    await openAccountMenu(page)
+    await told(page, false)
+    assert.equal(await picture(page).count(), 0)
+  })
+
+  check('works: the picture is gone the moment the account is being changed, signed out or expired', async (page) => {
+    await openPoster(page)
+    await page.evaluate(() => { window.appsHost.switchHangs = true })
+    await openAccountMenu(page)
+    await picture(page).waitFor()
+    await page.getByTitle('切换账号').click()
+    // 切换还没有结果，画面已经没了。
+    await page.getByRole('menuitemradio', { name: /客户乙/ }).click()
+    await picture(page).waitFor({ state: 'detached', timeout: 1_000 })
+    assert.equal(await page.locator('.works-page').count(), 1)
+
+    for (const leave of ['switchAccount', 'signOut', 'expire']) {
+      await openPoster(page)
+      await openAccountMenu(page)
+      await picture(page).waitFor()
+      // 同一个动作里就看：这一下以后画面上不能再有它。
+      await page.evaluate((name) => window.appsHost[name](), leave)
+      await picture(page).waitFor({ state: 'detached', timeout: 1_000 })
+      await page.waitForTimeout(300)
+      assert.equal(await picture(page).count(), 0, leave)
+    }
   })
 
   check('works: names of the sidebar icons stay out from under an open one', async (page) => {

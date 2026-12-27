@@ -16,6 +16,74 @@ export const MAIL_LIMITS = {
 
 export type MailProviderId = 'qq' | 'netease' | 'icloud' | 'gmail'
 
+/** 一个邮箱后缀归哪一家、客户平常怎么叫它。`providerId` 是 null 的现在还接不了。 */
+export interface MailDomain {
+  readonly providerId: MailProviderId | null
+  readonly name: string
+}
+
+/**
+ * 认得出的邮箱后缀。谷歌允许公司用自己的域名，所以选了 Gmail、又不在这里的后缀都会去连谷歌：
+ * 漏一个个人邮箱，客户的地址和授权码就交给了谷歌；写进一个公司的域名，那家公司就连不上。
+ */
+export const MAIL_DOMAINS = {
+  'qq.com': { providerId: 'qq', name: 'QQ 邮箱' },
+  'vip.qq.com': { providerId: 'qq', name: 'QQ 邮箱' },
+  'foxmail.com': { providerId: 'qq', name: 'Foxmail 邮箱' },
+  '163.com': { providerId: 'netease', name: '163 邮箱' },
+  '126.com': { providerId: 'netease', name: '126 邮箱' },
+  'yeah.net': { providerId: 'netease', name: 'yeah.net 邮箱' },
+  'icloud.com': { providerId: 'icloud', name: 'iCloud' },
+  'me.com': { providerId: 'icloud', name: 'iCloud' },
+  'mac.com': { providerId: 'icloud', name: 'iCloud' },
+  'gmail.com': { providerId: 'gmail', name: 'Gmail' },
+  'googlemail.com': { providerId: 'gmail', name: 'Gmail' },
+  'outlook.com': { providerId: null, name: 'Outlook 邮箱' },
+  'hotmail.com': { providerId: null, name: 'Outlook 邮箱' },
+  'live.com': { providerId: null, name: 'Outlook 邮箱' },
+  'msn.com': { providerId: null, name: 'Outlook 邮箱' },
+  'windowslive.com': { providerId: null, name: 'Outlook 邮箱' },
+  'vip.163.com': { providerId: null, name: '163 VIP 邮箱' },
+  'vip.126.com': { providerId: null, name: '126 VIP 邮箱' },
+  '188.com': { providerId: null, name: '188 邮箱' },
+  'sina.com': { providerId: null, name: '新浪邮箱' }, 'sina.cn': { providerId: null, name: '新浪邮箱' }, 'sina.com.cn': { providerId: null, name: '新浪邮箱' }, 'vip.sina.com': { providerId: null, name: '新浪邮箱' }, 'vip.sina.cn': { providerId: null, name: '新浪邮箱' },
+  'sohu.com': { providerId: null, name: '搜狐邮箱' }, 'vip.sohu.com': { providerId: null, name: '搜狐邮箱' },
+  'aliyun.com': { providerId: null, name: '阿里云邮箱' },
+  '139.com': { providerId: null, name: '139 邮箱' },
+  '189.cn': { providerId: null, name: '189 邮箱' },
+  'wo.cn': { providerId: null, name: '沃邮箱' }, 'wo.com.cn': { providerId: null, name: '沃邮箱' },
+  '21cn.com': { providerId: null, name: '21CN 邮箱' },
+  'tom.com': { providerId: null, name: 'TOM 邮箱' }, 'vip.tom.com': { providerId: null, name: 'TOM 邮箱' },
+  '163.net': { providerId: null, name: '163.net 邮箱' },
+  '263.net': { providerId: null, name: '263 邮箱' },
+  '2980.com': { providerId: null, name: '2980 邮箱' },
+  '88.com': { providerId: null, name: '88 邮箱' },
+  'dingtalk.com': { providerId: null, name: '钉钉邮箱' },
+  'petalmail.com': { providerId: null, name: '花瓣邮箱' },
+  'yahoo.com': { providerId: null, name: 'Yahoo 邮箱' }, 'ymail.com': { providerId: null, name: 'Yahoo 邮箱' }, 'rocketmail.com': { providerId: null, name: 'Yahoo 邮箱' },
+  'aol.com': { providerId: null, name: 'AOL 邮箱' }, 'aim.com': { providerId: null, name: 'AOL 邮箱' }, 'aol.co.uk': { providerId: null, name: 'AOL 邮箱' }, 'aol.de': { providerId: null, name: 'AOL 邮箱' }, 'aol.fr': { providerId: null, name: 'AOL 邮箱' },
+  'proton.me': { providerId: null, name: 'Proton 邮箱' }, 'protonmail.com': { providerId: null, name: 'Proton 邮箱' }, 'protonmail.ch': { providerId: null, name: 'Proton 邮箱' }, 'pm.me': { providerId: null, name: 'Proton 邮箱' },
+  'tutanota.com': { providerId: null, name: 'Tuta 邮箱' }, 'tuta.com': { providerId: null, name: 'Tuta 邮箱' },
+  'gmx.com': { providerId: null, name: 'GMX 邮箱' }, 'gmx.net': { providerId: null, name: 'GMX 邮箱' }, 'gmx.de': { providerId: null, name: 'GMX 邮箱' }, 'gmx.at': { providerId: null, name: 'GMX 邮箱' }, 'gmx.ch': { providerId: null, name: 'GMX 邮箱' }, 'gmx.fr': { providerId: null, name: 'GMX 邮箱' }, 'gmx.co.uk': { providerId: null, name: 'GMX 邮箱' },
+  'yandex.com': { providerId: null, name: 'Yandex 邮箱' }, 'yandex.ru': { providerId: null, name: 'Yandex 邮箱' }, 'yandex.by': { providerId: null, name: 'Yandex 邮箱' }, 'yandex.kz': { providerId: null, name: 'Yandex 邮箱' }, 'ya.ru': { providerId: null, name: 'Yandex 邮箱' },
+  'mail.ru': { providerId: null, name: 'Mail.ru 邮箱' }, 'bk.ru': { providerId: null, name: 'Mail.ru 邮箱' }, 'inbox.ru': { providerId: null, name: 'Mail.ru 邮箱' }, 'list.ru': { providerId: null, name: 'Mail.ru 邮箱' }, 'internet.ru': { providerId: null, name: 'Mail.ru 邮箱' },
+  'zoho.com': { providerId: null, name: 'Zoho 邮箱' }, 'zohomail.com': { providerId: null, name: 'Zoho 邮箱' },
+  'mail.com': { providerId: null, name: 'Mail.com 邮箱' },
+  'fastmail.com': { providerId: null, name: 'Fastmail 邮箱' }, 'fastmail.fm': { providerId: null, name: 'Fastmail 邮箱' },
+  'naver.com': { providerId: null, name: 'Naver 邮箱' },
+  'daum.net': { providerId: null, name: 'Daum 邮箱' }, 'hanmail.net': { providerId: null, name: 'Daum 邮箱' },
+  'web.de': { providerId: null, name: 'WEB.DE 邮箱' },
+} as const satisfies Readonly<Record<string, MailDomain>>
+
+/**
+ * 在各国用当地后缀的那几家：yahoo.co.jp、outlook.fr。只认“名字 + 国家后缀”，live.某公司.com 不算。
+ * `genericCodes` 看着是国家，其实谁都能注册来当普通后缀用，直接跟在名字后面的不算（live.io）。
+ */
+export const MAIL_REGIONAL_DOMAINS = {
+  names: { outlook: 'Outlook 邮箱', hotmail: 'Outlook 邮箱', live: 'Outlook 邮箱', msn: 'Outlook 邮箱', yahoo: 'Yahoo 邮箱' },
+  genericCodes: ['ai', 'cc', 'co', 'fm', 'gg', 'im', 'io', 'la', 'ly', 'me', 'sh', 'so', 'to', 'tv', 'vc', 'ws'],
+} as const
+
 /** 读信是主进程直接请求模型，不启动各家的命令行工具，所以写型号系列，没装工具也能用。 */
 export type MailAiFamily = 'deepseek' | 'gpt' | 'claude' | 'grok' | 'gemini'
 

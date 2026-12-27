@@ -69,6 +69,7 @@ const UNSENT_SEND_FAILURE_CODES = new Set<NativeChatErrorCode>([
   'INVALID_INPUT',
   'UNAUTHENTICATED',
   'TOOL_NOT_INSTALLED',
+  'SKILL_UNAVAILABLE',
 ])
 
 export interface NativeChatGuardOptions {

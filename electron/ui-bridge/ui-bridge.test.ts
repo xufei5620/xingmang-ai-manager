@@ -107,6 +107,9 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:chat.selectAttachments': [{ source: 'dialog', providerId: 'claude', allowedKinds: ['image', 'text'] }],
   'xingmang-ui:chat.removeAttachment': [{ attachmentId: 'att-1', conversationId: 'conv-1' }],
   'xingmang-ui:chat.selectProjectFolder': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.openProjectFolder': [{ folderId: 'folder-1' }],
+  'xingmang-ui:chat.listDrafts': [],
+  'xingmang-ui:chat.saveDraft': [{ owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '还没写完' }],
   'xingmang-ui:chat.listConversations': [{ providerId: 'claude', limit: 20 }],
   'xingmang-ui:chat.getConversation': [{ conversationId: 'conv-1' }],
   'xingmang-ui:chat.getFileChangeDiff': [{ conversationId: 'conv-1', changeId: 'change-1' }],
@@ -265,6 +268,9 @@ function createBridgeFixture(overrides?: {
     selectAttachments: okAsync() as never,
     removeAttachment: okAsync() as never,
     selectProjectFolder: okAsync() as never,
+    openProjectFolder: okAsync() as never,
+    listDrafts: okAsync() as never,
+    saveDraft: okAsync() as never,
     listConversations: okAsync() as never,
     getConversation: okAsync() as never,
     getFileChangeDiff: okAsync() as never,
@@ -368,14 +374,14 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 9 window and 6 recovery methods (86 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 9 window and 6 recovery methods (89 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(86)
+    expect(registeredChannels).toHaveLength(89)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
       'xingmang-ui:recovery.exportReport',
@@ -407,7 +413,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(86)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(89)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)
@@ -562,6 +568,21 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('takes unsent words exactly as they were written and nothing that is not one of the fields', async () => {
+    const fixture = createBridgeFixture()
+    const good = { owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '  第一行\n\t第二行  ' }
+    const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
+    await expect(run(good)).resolves.toMatchObject({ ok: true })
+    expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith(good)
+    await expect(run({ ...good, conversationId: 'conv-1', text: '', unconfirmedText: '说不准的一句' })).resolves.toMatchObject({ ok: true })
+    for (const wrong of [
+      { ...good, owner: { siteId: 'elsewhere', userId: 314 } }, { ...good, owner: { siteId: 'xm', userId: 0 } }, { ...good, owner: { ...good.owner, folder: 'C:' } },
+      { ...good, conversationId: '../index' }, { owner: good.owner, text: '字' }, { ...good, text: null }, { ...good, text: '长'.repeat(200_001) }, { ...good, file: 'x' },
+    ]) await expect(run(wrong)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(2)
+    fixture.dispose()
+  })
+
   it('never leaks secret inputs, codes, or error text on secret channels', async () => {
     const fixture = createBridgeFixture()
     const ev = fixture.trustedEvent()
@@ -576,6 +597,8 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       'CHANGE_NEW_777',
       'REDEEM_SECRET_888',
       'CHAT_SECRET_PROMPT_999',
+      'UNSENT_SECRET_121',
+      'UNSENT_SECRET_232',
     ]
 
     vi.mocked(fixture.account.login).mockRejectedValueOnce(new Error('bad password SECRET_PASS_111'))
@@ -587,6 +610,8 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       turnId: 't1',
       userMessageId: 'm1',
     }))
+    vi.mocked(fixture.chat.saveDraft).mockRejectedValueOnce(new Error('could not write UNSENT_SECRET_121'))
+    vi.mocked(fixture.chat.listDrafts).mockResolvedValueOnce(uiOk({ owner: { siteId: 'xm', userId: 314 }, maxTextLength: 9, drafts: [{ conversationId: null, text: 'UNSENT_SECRET_232' }] }))
 
     await expect(fixture.handlers.get('xingmang-ui:account.login')!(ev, { identifier: 'u', loginPassword: 'SECRET_PASS_111' }))
       .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
@@ -600,6 +625,10 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     await expect(fixture.handlers.get('xingmang-ui:billing.topup.redeemTopupCode')!(ev, { code: 'REDEEM_SECRET_888' }))
       .resolves.toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
     await fixture.handlers.get('xingmang-ui:chat.sendMessage')!(ev, { conversationId: 'conv-1', clientRequestId: 'send-1', text: 'CHAT_SECRET_PROMPT_999' })
+    const unsent = { owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: 'UNSENT_SECRET_121', unconfirmedText: 'UNSENT_SECRET_232' }
+    await expect(fixture.handlers.get('xingmang-ui:chat.saveDraft')!(ev, unsent)).resolves.toMatchObject({ ok: false, error: { code: 'PROVIDER_RESPONSE_FAILED' } })
+    await fixture.handlers.get('xingmang-ui:chat.saveDraft')!(ev, unsent)
+    await fixture.handlers.get('xingmang-ui:chat.listDrafts')!(ev)
 
     const logged = JSON.stringify(fixture.runtimeLog.log.mock.calls)
     for (const secret of secrets) {

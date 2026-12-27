@@ -1,10 +1,15 @@
-import { describe, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   buildWindowsShellLaunchPlan,
   createExternalShellLauncher,
   resolveWindowsExplorerExecutable,
   type WindowsShellLaunchPlan,
 } from './system-shell'
+
+// 真的 spawn 会在开发的电脑上弹出资源管理器，这里只记下交给系统的是什么。
+const started = vi.hoisted(() => ({ spawn: vi.fn() }))
+vi.mock('node:child_process', async (importActual) => ({ ...await importActual<typeof import('node:child_process')>(), spawn: started.spawn }))
 
 const machinePaths = {
   systemRoot: 'D:\\Windows',
@@ -49,7 +54,7 @@ describe('system shell launcher', () => {
       executable: 'D:\\Windows\\explorer.exe',
       argv: [url],
       cwd: 'D:\\Windows',
-      windowsHide: true,
+      windowsHide: false,
     })
     expect(plan.env.PATH).not.toContain('D:\\Users\\tester')
     expect(plan.env.NODE_OPTIONS).toBeUndefined()
@@ -67,6 +72,7 @@ describe('system shell launcher', () => {
       isFile: () => true,
       realPath: (candidate) => candidate,
       fallbackShell,
+      inspectTarget: async () => undefined,
       launchWindowsPlan: async (plan) => { plans.push(plan) },
     })
 
@@ -79,6 +85,69 @@ describe('system shell launcher', () => {
     ])
     expect(fallbackShell.openExternal).not.toHaveBeenCalled()
     expect(fallbackShell.openPath).not.toHaveBeenCalled()
+  })
+
+  describe('starting Explorer', () => {
+    const missing = Object.assign(new Error('missing'), { code: 'ENOENT' })
+    const denied = Object.assign(new Error('denied'), { code: 'EPERM' })
+
+    beforeEach(() => {
+      started.spawn.mockReset().mockImplementation(() => {
+        const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
+        queueMicrotask(() => child.emit('spawn'))
+        return child
+      })
+    })
+
+    function createLauncher(inspectTarget: (target: string) => Promise<void> = async () => undefined) {
+      return createExternalShellLauncher({
+        platform: 'win32',
+        machinePaths,
+        isFile: () => true,
+        realPath: (candidate) => candidate,
+        env: { PATH: 'D:\\Users\\tester\\bin', NODE_OPTIONS: '--require=D:\\Users\\tester\\payload.js' },
+        inspectTarget,
+      })
+    }
+
+    // Asking for a hidden window hides the folder the customer asked for: Explorer passes the request on to
+    // the window that it opens. Showing it is safe because nothing else about the start changes. It is still
+    // the one Explorer of the trusted SystemRoot, a program without a console to flash up, given a single
+    // argument that no shell gets to read, in an environment without the variables that load foreign code.
+    it.each([
+      ['a folder', 'D:\\ProgramData\\XingMangAI\\logs'],
+      ['a file', 'D:\\作品\\xingmang-1.mp4'],
+      ['a name that a shell would take for a command', 'D:\\作品\\a&calc.exe'],
+      ['a page', 'https://xm.solov.cc/keys?from=manager'],
+    ])('shows the window that opens for %s', async (_name, target) => {
+      const launcher = createLauncher()
+      await (target.startsWith('https:') ? launcher.openExternal(target) : launcher.openPath(target))
+      expect(started.spawn).toHaveBeenCalledExactlyOnceWith('D:\\Windows\\explorer.exe', [target], {
+        cwd: 'D:\\Windows', env: expect.any(Object), shell: false, detached: true, stdio: 'ignore', windowsHide: false,
+      })
+      const { env } = started.spawn.mock.calls[0][2]
+      expect(env.PATH).not.toContain('D:\\Users\\tester')
+      expect(env).not.toHaveProperty('NODE_OPTIONS')
+    })
+
+    it.each([
+      ['is gone', missing, '没有找到要打开的位置，可能已被移走或删除'],
+      ['may not be read', denied, '没有权限打开这个位置'],
+      ['cannot be read right now', new Error('device not ready'), '这个位置暂时无法打开，请稍后重试'],
+    ])('says so instead of opening something else when the folder %s', async (_name, problem, message) => {
+      const launcher = createLauncher(async () => { throw problem })
+      await expect(launcher.openPath('D:\\作品')).rejects.toThrow(message)
+      expect(started.spawn).not.toHaveBeenCalled()
+    })
+
+    it('says so when Explorer did not start', async () => {
+      started.spawn.mockImplementation(() => {
+        const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
+        queueMicrotask(() => child.emit('error', missing))
+        return child
+      })
+      await expect(createLauncher().openPath('D:\\作品')).rejects.toThrow('Windows 资源管理器未能启动，请重试')
+    })
   })
 
   it('uses ShellExecute for a Microsoft Store URI because Explorer does not guarantee protocol activation', async () => {

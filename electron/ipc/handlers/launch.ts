@@ -120,9 +120,22 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): LaunchWorkspaceG
       ? await dialog.showMessageBox(parentWindow, messageBoxOptions)
       : await dialog.showMessageBox(messageBoxOptions)
     if (answer.response !== prompt.openFolderIndex) return
-    await externalShell.openPath(directory).catch((error) => {
+    try {
+      await externalShell.openPath(directory)
+    } catch (error) {
       options.runtimeLog.exception('config', 'workspace.starter.open-folder-failed', error)
-    })
+      const errorBoxOptions = {
+        type: 'error' as const,
+        title: '文件夹没有打开',
+        message: '文件夹没有打开',
+        // 不带系统的原话：Mac 和 Linux 上是英文。这是本机弹框，路径照样显示，客户能自己找过去。
+        detail: `可以自己打开 ${directory}`,
+        buttons: ['知道了'],
+        noLink: true,
+      }
+      if (parentWindow) await dialog.showMessageBox(parentWindow, errorBoxOptions)
+      else await dialog.showMessageBox(errorBoxOptions)
+    }
   }
   // 在选择器里选到敏感目录、点了「仍然打开」，紧接着的那次打开不再重复问。只认同一个
   // 路径、只用一次、两分钟内有效，之后从最近记录等别的入口再打开，照样会问。

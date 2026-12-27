@@ -12,7 +12,7 @@ import { openOperationBar, operationBarChannel, operationBarWindowOptions } from
 const workArea = { x: 0, y: 0, width: 1920, height: 1040 }
 const running: OperationBarView = { operationId: 'o1', providerName: 'Claude', appName: '进销存', progress: null, step: null, state: { status: 'running' } }
 const confirming: OperationBarView = {
-  ...running, state: { status: 'confirming', confirmationId: 'q1', question: '要填入这些字吗？', detail: '共 300 字', accept: '填入', refuse: '停止', fullText: '很长的一段字' },
+  ...running, state: { status: 'confirming', confirmationId: 'q1', question: '要填入这些字吗？', detail: '共 300 字', accept: '填入', refuse: '停止', fullText: '很长的一段字\n\u3000填的字\n\u3000\u3000\u3000第二行' },
 }
 
 function setup(platform: 'win32' | 'darwin' = 'win32', loadURL?: (url: string) => Promise<void>) {
@@ -224,7 +224,8 @@ describe('operation bar preload', () => {
     f.draw(running)
     f.clock.now += 5_000
     f.draw(confirming)
-    expect(f.elements.full.textContent).toBe('很长的一段字')
+    // Each line on its own, so that what does not fit on it can be moved in.
+    expect(f.elements.full.children).toMatchObject([{ textContent: '很长的一段字\n', className: '' }, { textContent: '\u3000填的字\n', className: 'in1' }, { textContent: '\u3000\u3000\u3000第二行', className: 'in2' }])
     f.buttons()[0].click(true)
     f.clock.now += 499
     // Drawing the same question again does not start the wait over.
@@ -236,5 +237,7 @@ describe('operation bar preload', () => {
     expect(f.port.postMessage).not.toHaveBeenCalled()
     f.buttons()[0].click(true)
     expect(f.port.postMessage.mock.calls).toEqual([[{ type: 'confirm', operationId: 'o1', confirmationId: 'q1' }]])
+    f.draw(running)
+    expect(f.elements.full.children).toEqual([])
   })
 })

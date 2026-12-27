@@ -18,6 +18,8 @@ export interface ComposerActions extends AddMenuActions {
   onRemoveAttachment(id: string): void
   /** 粘贴的是图片或文件。内容由主程序去剪贴板取；还不能加附件时不给。 */
   onPasteFiles?(): void
+  /** 打开选好的工作文件夹看看。不给就没有这个按钮。 */
+  onOpenFolder?(id: string): void
   onCompact?(): void
   onTeamworkChange(enabled: boolean): void
   onVoiceDownload(): void
@@ -41,6 +43,8 @@ export interface ComposerProps extends ComposerActions, AddMenuOptions {
   voice: VoiceInputState
   /** AI 名单还没读到、正在建对话这类，现在一律不能发送的原因。 */
   sendBlockedBy?: string
+  /** 这家还没装，底边那一条已经写了、还带「安装」：输入框里不用再说一遍。 */
+  installShownBelow?: boolean
   /** 工具还在装、型号和权限都还没有：照样能发送，由主程序先收着，装好再发。 */
   sendsWhenReady?: boolean
   /** 输入框底边的一条，例如默认工具装到哪了。 */
@@ -82,12 +86,13 @@ export function Composer(props: ComposerProps) {
   const anchor = useRef<HTMLButtonElement>(null)
   const provider = props.providers.find(({ id }) => id === props.providerId)
   const { model, efforts, effort, permission } = provider ? resolveComposer(provider, props.selection) : nothingResolved
-  const { openFeatures, voice, onUpload, onFolderChange, onCompact } = props
+  const { openFeatures, voice, onUpload, onFolderChange, onOpenFolder, onCompact } = props
   const chips = buildComposerChips({ ...props, planMode: Boolean(props.selection.planMode) })
   const sendBlock = props.sendBlockedBy ?? (props.sendsWhenReady ? undefined : findSendBlock(provider, props.selection, props.attachments))
   const ready = props.text.trim().length > 0 && sendBlock === undefined
   const effortNotice = provider && efforts.length > 0 && !effort ? `思考强度未选择，将使用 ${provider.name} 的默认设置` : undefined
-  const notice = sendBlock ?? props.selection.notice ?? effortNotice
+  const shownBlock = props.installShownBelow ? undefined : sendBlock
+  const notice = shownBlock ?? props.selection.notice ?? effortNotice
   const providerLabel = provider ? `切换 AI，当前：${provider.name}` : '选择 AI'
   const prompt = provider ? `向 ${provider.name} 描述你的任务` : '描述你的任务'
 
@@ -142,6 +147,8 @@ export function Composer(props: ComposerProps) {
             <span key={chip.key}>
               <Icon name={chip.icon} size={15} />
               <span className="xm-nowrap">{chip.label}</span>
+              {chip.problem !== undefined && <em>{chip.problem}</em>}
+              {chip.remove === 'folder' && onOpenFolder && <button type="button" title="打开文件夹" aria-label="打开文件夹" onClick={() => onOpenFolder(chip.id)}><Icon name="folder-open" size={14} /></button>}
               <button type="button" title="移除" aria-label={`移除 ${chip.label}`} onClick={() => removeChip(chip)}><Icon name="x" size={13} /></button>
             </span>
           ))}
@@ -158,7 +165,7 @@ export function Composer(props: ComposerProps) {
           onPaste={(event) => pasteFiles(event, props.onPasteFiles)}
         />
       </div>
-      {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
+      {notice && <div className={classNames('composer-notice', shownBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
       <div className="composer-toolbar">
         {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider?.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}
         {provider && provider.permissions.length > 0 && (
@@ -214,6 +221,7 @@ export function Composer(props: ComposerProps) {
                 folderId={props.folderId}
                 skills={props.skills}
                 chosenSkillIds={props.chosenSkillIds}
+                skillMenu={props.skillMenu}
                 desktopControl={props.desktopControl}
                 planMode={provider?.planModeLabel === undefined ? undefined : { label: provider.planModeLabel, enabled: Boolean(props.selection.planMode), onChange: (planMode) => props.onSelectionChange({ planMode }) }}
                 onUpload={onUpload && (() => act(onUpload))}

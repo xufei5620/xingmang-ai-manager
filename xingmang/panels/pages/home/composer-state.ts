@@ -70,6 +70,8 @@ export interface ComposerChip {
   label: string
   remove: 'folder' | 'attachment' | 'skill' | 'plan-mode' | 'desktop-control'
   id: string
+  /** 带不上的原因，例如换了用不了技能的 AI。 */
+  problem?: string
 }
 
 interface ComposerChipSource {
@@ -90,7 +92,7 @@ export function buildComposerChips(source: ComposerChipSource): ReadonlyArray<Co
     ...(source.desktopControl === 'on' ? [{ key: 'desktop-control', icon: 'mouse-pointer-click', label: '电脑操控', remove: 'desktop-control', id: '' } as const] : []),
     ...(folder ? [{ key: `folder-${folder.id}`, icon: 'folder', label: folder.name, remove: 'folder', id: folder.id } as const] : []),
     ...source.attachments.map(({ id, name, icon }) => ({ key: `attachment-${id}`, icon, label: name, remove: 'attachment' as const, id })),
-    ...skills.map(({ id, name, icon }) => ({ key: `skill-${id}`, icon, label: name, remove: 'skill' as const, id })),
+    ...skills.map(({ id, name, icon, unavailable }) => ({ key: `skill-${id}`, icon, label: name, remove: 'skill' as const, id, problem: unavailable })),
     ...(source.planMode ? [{ key: 'plan-mode', icon: 'list-checks', label: '计划模式', remove: 'plan-mode', id: '' } as const] : []),
   ]
 }

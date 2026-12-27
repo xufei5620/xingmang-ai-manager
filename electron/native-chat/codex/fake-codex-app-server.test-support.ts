@@ -51,6 +51,10 @@ export interface FakeCodexScenario {
   readonly spawnSubagentTurn?: { readonly subThreadId?: string; readonly subTurnId?: string }
   readonly searchBeforeTurnComplete?: boolean
   readonly refuseSteer?: boolean
+  /** What `skills/list` answers with. `null`: this version does not know the request. */
+  readonly skills?: ReadonlyArray<Record<string, unknown>> | null
+  /** `skills/list` is asked and never answered. */
+  readonly holdSkills?: boolean
 }
 
 export function writeFakeCodexCliScript(dir: string, logFilePath: string, scenario: FakeCodexScenario): string {
@@ -205,6 +209,14 @@ rl.on('line', async (line) => {
         },
       },
     })
+    return
+  }
+
+  if (method === 'skills/list') {
+    appendLog({ type: 'skills/list', params })
+    if (scenario.holdSkills) return
+    if (scenario.skills === null) send({ id, error: { code: -32601, message: 'method not found' } })
+    else send({ id, result: { data: [{ cwd: params?.cwds?.[0] ?? null, skills: scenario.skills ?? [], errors: [] }] } })
     return
   }
 

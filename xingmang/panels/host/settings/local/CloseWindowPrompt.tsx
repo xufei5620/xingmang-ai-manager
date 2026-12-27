@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { CloseWindowDomainService, UiCloseChoice } from '../../../../core/close-window-contract'
+import type { CloseWindowDomainService, UiCloseChoice, UiCloseWindowEvent } from '../../../../core/close-window-contract'
 import type { DesktopPlatform } from '../../../app/types'
 import { CloseWindowDialog } from '../../../pages/settings/CloseWindowDialog'
 import type { UiDomainApi } from '../../bridge'
@@ -9,17 +9,14 @@ interface CloseWindowPromptProps {
   platform: DesktopPlatform
 }
 
-interface Asked {
-  readonly requestId: string
-  readonly runningTaskCount: number
-}
+type Asked = Pick<Extract<UiCloseWindowEvent, { readonly type: 'close-asked' }>, 'requestId' | 'runningTaskCount' | 'unsavedBoardCount'>
 
 /** 设置里选了“每次询问”，点关闭按钮时主进程请这里问一句。没答应的话它会改用系统询问框。 */
 export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps) {
   const [asked, setAsked] = useState<Asked>()
 
   useEffect(() => service.subscribe((event) => {
-    if (event.type === 'close-asked') setAsked({ requestId: event.requestId, runningTaskCount: event.runningTaskCount })
+    if (event.type === 'close-asked') setAsked(event)
     else setAsked((current) => current?.requestId === event.requestId ? undefined : current)
   }), [service])
 
@@ -46,6 +43,7 @@ export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps)
       key={asked.requestId}
       platform={platform}
       runningTaskCount={asked.runningTaskCount}
+      unsavedBoardCount={asked.unsavedBoardCount}
       onConfirm={answer}
       onClose={() => answer('cancel', false)}
     />

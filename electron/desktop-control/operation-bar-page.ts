@@ -29,6 +29,9 @@ button.primary { background: #3f7fd8; }
 button.primary:hover { background: #5490e4; }
 #full { height: 200px; overflow-y: auto; padding: 12px 16px; border-top: 1px solid #ffffff24; font-size: 13px; line-height: 1.6; color: #dbe5f5; white-space: pre-wrap; overflow-wrap: anywhere; }
 #full:empty { display: none; }
+#full p { padding-left: 1em; text-indent: -1em; }
+#full .in1 { padding-left: 2em; text-indent: -2em; }
+#full .in2 { padding-left: 3em; text-indent: -3em; }
 #full::-webkit-scrollbar { width: 10px; }
 #full::-webkit-scrollbar-thumb { background: #ffffff3d; border: 3px solid #101c32; border-radius: 5px; }
 kbd { font: 500 12px "Segoe UI", system-ui, sans-serif; padding: 2px 7px; border-radius: 6px; background: #ffffff26; }

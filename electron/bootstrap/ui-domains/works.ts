@@ -229,6 +229,7 @@ export function createWorksRuntime(
         },
         onFailed: (reason) => fail(reason, '作品没有打开，请重新打开'),
         onStorageFull: () => fail('storage full', '这个作品存的内容太多，已关闭。填写的内容还在'),
+        onShortcut: (shortcut) => { if (isMine()) emit({ type: 'shortcut', workId: work.id, shortcut, sessionRevision: account.lease.sessionRevision }) },
       })
     } catch (error) {
       fail(error, '作品没有打开，请重新打开')
@@ -357,6 +358,13 @@ export function createWorksRuntime(
         opened.place = place
         applyPlace()
         return { ok: true, data: { placed: true } }
+      },
+      async captureWork() {
+        const mine = opened
+        if (!mine?.view || !mine.account.isCurrent()) return { ok: true, data: { picture: null } }
+        const picture = await mine.view.capture()
+        // 截的这一会儿换了账号、换了作品，这一张就不能给了。
+        return { ok: true, data: { picture: opened === mine && mine.account.isCurrent() ? picture : null } }
       },
       async closeWork() {
         closeView()

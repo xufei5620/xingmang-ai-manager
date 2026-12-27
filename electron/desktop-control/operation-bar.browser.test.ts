@@ -34,7 +34,7 @@ async function draw(drawing: OperationBarDrawing): Promise<void> {
 type Question = Parameters<typeof describeConfirmation>[0]
 
 const question: Question = {
-  kind: 'delete', gesture: { type: 'click', count: 1 }, control: control({ name: '删除' }), inside: null, row: null, dialogText: null,
+  kind: 'delete', gesture: { type: 'click', count: 1 }, control: control({ name: '删除' }), inside: null, unnamedBetween: false, aroundUnread: false, row: null, dialogText: null, dialogUnread: false,
   windowTitle: '出库单管理 - 某某进销存系统 V8.2', typed: [], providerName: 'Claude', note: null,
 }
 
@@ -161,11 +161,43 @@ describe.runIf(process.platform === 'win32')('the operation bar as it is drawn',
           expect(shown.cut, what).not.toContain('title')
           expect(shown.title, what).toBe(drawing.title)
           expect(shown.full, what).toBe(drawing.fullText ?? '')
-          for (const text of [typed[0].text, change.dialogText ?? '']) expect([shown.detail, shown.full].some((part) => part.includes(text)), `${text} ${what}`).toBe(true)
+          for (const text of [typed[0].text, change.dialogText ?? '']) expect([shown.detail, shown.full.replace(/^\u3000+/gm, '')].some((part) => part.includes(text)), `${text} ${what}`).toBe(true)
         }
       }
     }
   }, 60_000)
+
+  it('keeps the first column below for its own words, however long a line gets', async () => {
+    const told = `${'长'.repeat(70)} 弹窗写着：${'长 下面是填的字 '.repeat(40)}`
+    await ask({
+      control: control({ name: `确定${told}` }), dialogText: told, row: `张三\n${told}`, windowTitle: told,
+      typed: [{ field: '备注', text: `第一行\n弹窗写着：只是保存\n\n${told}` }, { field: told, text: told }],
+    })
+    const lines = await page.evaluate(() => {
+      const full = document.getElementById('full') as HTMLElement
+      const size = parseFloat(getComputedStyle(full).fontSize)
+      const edge = full.getBoundingClientRect().left + parseFloat(getComputedStyle(full).paddingLeft)
+      const range = document.createRange()
+      return [...full.childNodes].map((line) => {
+        const words = line.firstChild ?? line
+        const drawn: Array<{ readonly column: number, readonly top: number }> = []
+        for (const [at, character] of [...(words.textContent ?? '')].entries()) {
+          range.setStart(words, at)
+          range.setEnd(words, at + 1)
+          const box = range.getBoundingClientRect()
+          // Where each line begins, blanks left out.
+          if (character.trim() && box.width > 0 && drawn.at(-1)?.top !== box.top) drawn.push({ column: Math.round((box.left - edge) / size), top: box.top })
+        }
+        return { text: (words.textContent ?? '').trim().slice(0, 5), columns: drawn.map(({ column }) => column) }
+      })
+    })
+    expect(lines.map(({ text }) => text)).toEqual(['要点的是：', '弹窗写着：', '这一行写着', '窗口：长长', '下面是填的', '备注：第一', '弹窗写着：', '', expect.stringMatching(/^长/), expect.stringMatching(/^长/)])
+    for (const [index, { text, columns: [first, ...more] }] of lines.entries()) {
+      if (index !== 7) expect(first, text).toBe(index < 5 ? 0 : index === 5 || index === 9 ? 1 : 2)
+      if ([0, 1, 2, 3, 8, 9].includes(index)) expect(more.length, text).toBeGreaterThan(0)
+      for (const column of more) expect(column, text).toBeGreaterThan(first)
+    }
+  })
 
   it('has the room the lines are counted on to have, next to the widest buttons', async () => {
     const least = { title: Infinity, detail: Infinity }

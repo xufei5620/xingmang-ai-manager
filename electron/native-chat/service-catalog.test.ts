@@ -78,7 +78,8 @@ describe('native chat catalog', () => {
       expect(entry.models[0]).toMatchObject({ isDefault: true, contextWindowTokens: 12345, supportsImages: true })
       expect(entry.models[1]).not.toHaveProperty('contextWindowTokens')
       expect(entry.billingSource.availableSources.map((item) => item.kind)).toEqual(['xingmang-account'])
-      expect(entry.compactionSupport.supported || entry.fastModeSupport.supported || entry.skillSupport.supported).toBe(false)
+      expect(entry.compactionSupport.supported || entry.fastModeSupport.supported).toBe(false)
+      expect(entry.skillSupport).toMatchObject(entry.id === 'codex' ? { supported: true, maxSkillsPerMessage: 8 } : { supported: false })
       expect(entry.nativeAppAccess.canForkToCli || entry.nativeAppAccess.canOpenNativeDesktopApp).toBe(false)
     }
     expect(JSON.stringify(result)).not.toContain('private-extra')
@@ -156,7 +157,7 @@ describe('native chat catalog', () => {
       ...preferences, conversationId: 'conversation', nativeSessionId: null, providerId: 'codex',
       billingSourceKind: 'xingmang-account', title: '测试', projectLabel: null, projectFolder: folder,
       projectPath: '/private/example', createdAt: now, activeTurnId: null, lastStopReason: null,
-      titleSource: 'default', pinned: false, preview: null, folderIdentity: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [], retiredRequests: '',
+      titleSource: 'default', pinned: false, preview: null, folderIdentity: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [], retiredRequests: '', skillTurns: [],
     })
     const input = { ...codex, conversationId: 'conversation' }
     const verifyProject = vi.spyOn(deps, 'verifyProject')
@@ -196,6 +197,8 @@ describe('native chat catalog', () => {
     if (!list.ok) throw list.error
     expect(list.data.defaultProviderId).toBe('dsh')
     expect(list.data.providers.map((entry) => entry.availability)).toEqual(['not-installed', 'unavailable', 'not-configured'])
+    // The menu offers to install Codex for the sake of its skills, so it has to say so before it works.
+    expect(list.data.providers.filter((entry) => entry.skillSupport.supported).map((entry) => entry.id)).toEqual(['codex'])
     expect(list.data.providers.every((entry) => !entry.models.length)).toBe(true)
     expect(JSON.stringify(list)).not.toContain('/private/raw')
     expect(await service.getProviderOptions({ providerId: 'dsh' })).toMatchObject({ error: { code: 'TOOL_NOT_INSTALLED' } })

@@ -6,12 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { App, BrowserWindow, IpcMain, NativeTheme } from 'electron'
 import { createAccountWorkGate } from '../account-work-gate'
 import type { BillingAdapterOptions } from '../adapters/billing'
+import type { HostedChats } from '../native-chat/internal/types'
+import { cleanUpServices, fixture as createChatFixture } from '../native-chat/service.test-support'
+import { NativeChatAdapterError } from '../native-chat/types'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
 import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
 import { installPlatformSystemApi } from '../platform/install-system-api'
 import { uiBridgeEventChannels, uiBridgeInvokeChannels, type UiWindowEvent } from '../ui-bridge/contract'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
+import { createUiChatHost } from './ui-chat'
 import {
   createUnsupportedAccountService,
   createUnsupportedChatService,
@@ -31,6 +35,7 @@ async function makeTempUserDataDir(): Promise<string> {
 }
 
 afterEach(async () => {
+  await cleanUpServices()
   await Promise.all(createdDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })))
 })
 
@@ -379,6 +384,7 @@ describe('ui-services bootstrap host', () => {
         holdNewTurns: () => () => undefined,
         quiesce: async () => { running = 0; calls.push('quiesce') },
         accountSwitched: async () => { calls.push(`switched:${userId}`) },
+        onOnline: () => { calls.push('chat-online') },
         dispose: async () => { calls.push('dispose') },
       },
     })
@@ -524,6 +530,9 @@ describe('ui-services bootstrap host', () => {
       chat.selectAttachments(),
       chat.removeAttachment({ attachmentId: 'att-1' }),
       chat.selectProjectFolder(),
+      chat.openProjectFolder({ folderId: 'folder-1' }),
+      chat.listDrafts(),
+      chat.saveDraft({ owner: { siteId: 'xm', userId: 1 }, conversationId: null, text: '字' }),
       chat.listConversations(),
       chat.getConversation({ conversationId: 'c1' }),
       chat.createConversation({ providerId: 'claude', billingSourceKind: 'xingmang-account' }),
@@ -790,6 +799,7 @@ describe('ui-services bootstrap host', () => {
         holdNewTurns: () => { calls.push('hold-chat'); return () => undefined },
         quiesce: async () => { calls.push('quiesce-chat') },
         accountSwitched: async () => { calls.push('chat-switched') },
+        onOnline: () => { calls.push('chat-online') },
         dispose: async () => undefined,
       },
     }
@@ -814,7 +824,32 @@ describe('ui-services bootstrap host', () => {
     await host.prepareToQuit()
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
-    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'online', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'dispose'])
+    expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'dispose'])
+  })
+
+  it('gives the home page a fresh list of tools when the network is back, not only a fresh balance', async () => {
+    const tools = createChatFixture()
+    const offered = tools.listAccountModels.getMockImplementation()!
+    const cutOff = () => tools.listAccountModels.mockRejectedValue(new NativeChatAdapterError('NETWORK_ERROR', '网络连接失败。'))
+    const chat = createUiChatHost({
+      service: tools.chat, hostedChats: { toolsChanged() {}, dispose: async () => undefined } as unknown as HostedChats,
+      onInstallationQueueChange: () => () => undefined, onRouteChange: () => () => undefined, onError: vi.fn(),
+    })
+    const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, { chat, accountSessionReady: new Promise<void>(() => undefined) })
+    const told: string[][] = []
+    const unsubscribe = tools.chat.subscribe((event) => {
+      if (event.type === 'providers-changed') told.push(event.snapshot.providers.map(({ availability }) => availability))
+    })
+    // 断着网装一个工具没装成，名单跟着重读了一遍，什么都没读到。
+    cutOff()
+    await tools.chat.toolsChanged()
+    expect(told).toEqual([['unavailable', 'unavailable', 'unavailable']])
+    tools.listAccountModels.mockImplementation(offered)
+    host.onOnline()
+    await vi.waitFor(() => expect(told).toHaveLength(2))
+    expect(told[1]).toEqual(['ready', 'ready', 'ready'])
+    unsubscribe()
+    host.dispose()
   })
 
   it('does not stop the chat again when a slow domain finishes after the account change has settled', async () => {
@@ -834,6 +869,7 @@ describe('ui-services bootstrap host', () => {
         holdNewTurns: () => { calls.push('hold'); return () => undefined },
         quiesce: async () => { calls.push('quiesce') },
         accountSwitched: async () => { calls.push('switched') },
+        onOnline: () => undefined,
         dispose: async () => undefined,
       },
     })
@@ -856,6 +892,7 @@ describe('ui-services bootstrap host', () => {
         holdNewTurns: (until) => { calls.push(`hold:${until}`); return () => { calls.push('let-go') } },
         quiesce: async () => { calls.push('quiesce') },
         accountSwitched: async () => { calls.push('switched') },
+        onOnline: () => undefined,
         dispose: async () => undefined,
       },
     })

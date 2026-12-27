@@ -12,6 +12,16 @@
 .canvas-nothing { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 60px 24px 200px; color: var(--ink-2); text-align: center; }
 .canvas-nothing b { font-size: 20px; margin-top: 14px; color: var(--ink); }
 .canvas-nothing .xm-button { margin-top: 14px; }
+/* 素材文件夹没选好时的那一页，借用设置里那一段。 */
+.canvas-folder { width: min(620px, 100%); margin: 0 auto; padding: 72px 24px 40px; color: var(--ink-2); text-align: center; }
+.canvas-folder > svg { display: block; margin: 0 auto; }
+.canvas-folder > h2 { margin-top: 14px; font-size: 20px; color: var(--ink); }
+.canvas-folder > p { margin: 8px 0 26px; line-height: 1.65; }
+.canvas-folder .settings-heading { display: none; }
+.canvas-folder .settings-card { color: var(--ink); text-align: left; }
+.canvas-folder-refused { display: flex; gap: 8px; margin-top: 14px; padding: 12px 14px; border-radius: 14px; background: var(--fill); font-size: 14px; line-height: 1.6; text-align: left; color: var(--ink); }
+.canvas-folder-refused svg { flex: none; margin-top: 3px; color: var(--danger); }
+.canvas-folder-actions { display: flex; justify-content: center; gap: 10px; margin-top: 18px; }
 .canvas-nothing-found { padding: 120px 24px; text-align: center; color: var(--ink-2); }
 
 /* 选比例、选型号 */

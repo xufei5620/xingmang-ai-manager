@@ -73,6 +73,30 @@ describe('dictation', () => {
     await expect(f.dictation.finish()).resolves.toBe('你好')
   })
 
+  it('keeps the words of a phrase when recognizing it once more after the pause comes back empty', async () => {
+    let answers = ['你好']
+    const f = setup({ transcribe: () => answers.shift() ?? '' })
+    await speak(f.dictation, silence(0.5), tone(200, 1.2))
+    expect(f.texts).toEqual(['你好'])
+    await speak(f.dictation, silence(1))
+    // 停顿以后真的又识别过一遍，而且是空的。
+    expect(f.engine.decodedSeconds.length).toBeGreaterThan(1)
+    expect(f.texts).toEqual(['你好'])
+
+    answers = ['星芒']
+    await speak(f.dictation, tone(400, 1.2), silence(1))
+    expect(f.texts).toEqual(['你好', '你好星芒'])
+    await expect(f.dictation.finish()).resolves.toBe('你好星芒')
+  })
+
+  it('lets a phrase recognized once more after the pause correct what it showed', async () => {
+    const answers = ['你号', '你好']
+    const f = setup({ transcribe: () => answers.shift() ?? '你好' })
+    await speak(f.dictation, silence(0.5), tone(200, 1.2), silence(1))
+    expect(f.texts).toEqual(['你号', '你好'])
+    await expect(f.dictation.finish()).resolves.toBe('你好')
+  })
+
   it('falls back to loudness when the speech detector breaks halfway, and loses nothing', async () => {
     let feeds = 0
     const broken = (): SpeechDetector => ({

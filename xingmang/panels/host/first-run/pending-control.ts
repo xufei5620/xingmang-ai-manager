@@ -93,23 +93,28 @@ export function createPendingControl(options: PendingControlOptions) {
       returned.delete(pendingSendId)
       return
     }
-    chat.returnToHome(result.data.returnedDraft.text, result.data.returnedDraft.folderId)
+    const { text, folderId, skillIds } = result.data.returnedDraft
+    chat.returnToHome(text, folderId, skillIds)
     if (result.data.snapshot.customerMessage) notify(result.data.snapshot.customerMessage)
     options.onLeavePending()
   }
 
   return {
     async send(): Promise<void> {
-      const { homeText, providerId, folderId } = chat.getState()
+      const { homeText, homeSkills, providerId, folderId } = chat.getState()
       if (homeText.trim() === '') return
       let result
       try {
-        result = await firstRun.enqueuePendingSend({ providerId, text: homeText, ...chosenOptions(providerId), ...(folderId === null ? {} : { folderId }) })
+        result = await firstRun.enqueuePendingSend({
+          providerId, text: homeText, ...chosenOptions(providerId),
+          ...(homeSkills.length > 0 ? { skillIds: homeSkills.map(({ id }) => id) } : {}),
+          ...(folderId === null ? {} : { folderId }),
+        })
       } catch {
         return notify(failedText)
       }
       if (result.ok) {
-        chat.clearHome(homeText)
+        chat.clearHome(homeText, homeSkills)
         return options.onOpenPending()
       }
       if (result.error.code === 'TOOL_ALREADY_READY') return sendNow()
@@ -188,7 +193,7 @@ export function createPendingControl(options: PendingControlOptions) {
       const { pendingSendId, draft } = pending
       if (!pending.restoreToComposer || !pendingSendId || !draft || returned.has(pendingSendId)) return
       returned.add(pendingSendId)
-      chat.returnToHome(draft.text, draft.folderId)
+      chat.returnToHome(draft.text, draft.folderId, draft.skillIds)
       if (pending.customerMessage) notify(pending.customerMessage)
       options.onLeavePending()
       await firstRun.withdrawPendingSend({ pendingSendId }).catch(() => undefined)

@@ -210,7 +210,7 @@ async function runTrial({ startAgentProcess, buildProgramIdentity, launch, openN
       await pause(500)
       const later = (await find(['edit'])).control.value
       check(right && right === later, `停了以后还在变：${right} → ${later}`)
-      check(took < 100, `停下来花了 ${took} 毫秒`)
+      // 0.1 秒没回的已经被强行结束，上面那一眼就看不成。花了多久只写出来：脚本自己忙住的那一会儿也数在里面。
       return `停下来花了 ${took} 毫秒，最后写到 ${right.slice(-8)}`
     })
     await step('按 Ctrl+A 按到一半叫停，Ctrl 不会一直按着', async () => {

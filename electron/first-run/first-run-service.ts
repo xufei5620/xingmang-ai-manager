@@ -123,8 +123,8 @@ function createRelease(): { readonly promise: Promise<void>; release(): void } {
 }
 
 const elevationPrompt = {
-  reason: '安装运行环境需要授权一次。',
-  declineImpact: '暂不授权不影响使用其他已安装的工具。',
+  reason: '要先装好运行环境，需要系统授权一次。',
+  declineImpact: '不安装时，仍可使用其他已安装的 AI。',
 }
 const maybeSentMessage = '上一条可能已经发出，请先查看对话。'
 const recheckFailedMessage = '暂时未能核对，请稍后再试。'

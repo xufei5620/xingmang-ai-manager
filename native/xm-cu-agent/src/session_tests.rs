@@ -888,7 +888,13 @@ fn tells_of_the_button_around_what_is_pointed_at() {
         let mut bench = Bench::begun(desk);
         let at = json!({ "snapshotId": take_picture(&mut bench), "x": 125, "y": 340 });
         let seen = bench.observe(at.clone());
-        let act = rules::Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), count: 1, dialog: seen.dialog_text.as_deref() };
+        let act = rules::Act::Click {
+            control: seen.control.as_ref(),
+            around: seen.around.as_ref(),
+            around_unread: seen.around_unread,
+            count: 1,
+            dialog: rules::Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog },
+        };
         let judged = rules::check_confirmation(rules::classify(&act), None).err();
         // What is judged there is what is judged here, and the nod it asks for is the one that opens it.
         let around = seen.around.as_ref().map(|around| json!({ "role": around.role, "name": around.name }));
@@ -922,6 +928,103 @@ fn tells_of_the_button_around_what_is_pointed_at() {
     let mut bench = Bench::begun(desk);
     let at = json!({ "snapshotId": take_picture(&mut bench), "x": (466 - 100) / 2, "y": (416 - 80) / 2 });
     assert_eq!(bench.observe(at).around.map(|around| around.name).as_deref(), Some("就这么办"));
+}
+
+#[test]
+fn asks_about_what_is_on_a_button_the_way_it_asks_about_the_button() {
+    let click = |desk: World, (role, name): (&str, &str), confirmed: Value| {
+        let mut bench = Bench::begun(desk);
+        let answer = click_there(&mut bench, (350, 760), json!({ "role": role, "name": name }), confirmed);
+        assert_eq!(bench.journal().len(), usize::from(answer.is_ok()));
+        answer
+    };
+    for button in ["button", "split-button", "menu-item", "link"] {
+        for inside in [("text", "取消"), ("text", "刷新"), ("text", "×"), ("text", "订单"), ("image", ""), ("image", "保存"), ("custom", ""), ("cell", "816.00"), ("edit", "备注")] {
+            for between in [vec![], vec![("container", "", BUTTON)], vec![("custom", "Panel1", [302, 742, 96, 36])], vec![(button, "", [302, 742, 96, 36])]] {
+                let desk = |name| nested(&[&[(button, name, BUTTON)], between.as_slice(), &[(inside.0, inside.1, ON_IT)]].concat());
+                for name in ["取消订单", "归档", "弃审"] {
+                    let told = format!("{button} {name} {between:?} {inside:?}");
+                    assert_eq!(click(desk(name), inside, json!(null)), ASKS, "{told}");
+                    assert_eq!(click(desk(name), inside, json!("unrecognized")), Ok(Payload::Ack), "{told}");
+                    let mut bench = Bench::begun(desk(name));
+                    let at = json!({ "snapshotId": take_picture(&mut bench), "x": 125, "y": 340 });
+                    assert_eq!(bench.observe(at).around.map(|around| around.name).as_deref(), Some(name), "{told}");
+                }
+                // Nothing to ask about the button, or nothing to say about it: then only its words count.
+                for name in ["刷新", "返回", ""] {
+                    let known = matches!(inside, ("text", "刷新" | "×") | ("image", "保存") | ("cell" | "edit", _));
+                    assert_eq!(click(desk(name), inside, json!(null)), if known { Ok(Payload::Ack) } else { ASKS }, "{button} {name} {between:?} {inside:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tells_when_a_button_without_a_name_is_in_between() {
+    let inner = [302, 742, 96, 36];
+    let look = |layers: &[(&str, &str, [i32; 4])]| {
+        let mut bench = Bench::begun(nested(layers));
+        let at = json!({ "snapshotId": take_picture(&mut bench), "x": 125, "y": 340 });
+        let seen = bench.observe(at);
+        (seen.around.map(|around| around.name), seen.unnamed_between)
+    };
+    let card = |unnamed| (Some("华为手机".to_string()), unnamed);
+    for role in ["button", "split-button", "menu-item", "link"] {
+        assert_eq!(look(&[("button", "华为手机", PAGE), (role, "", BUTTON), ("image", "", ON_IT)]), card(true), "{role}");
+        assert_eq!(look(&[("button", "华为手机", PAGE), (role, "", BUTTON), ("container", "", inner), ("text", "收藏", ON_IT)]), card(true), "{role}");
+        // One of them more, and something drawn on the outside of it.
+        assert_eq!(look(&[("button", "华为手机", PAGE), ("custom", "", PAGE), (role, "", BUTTON), ("button", "", inner), ("image", "", ON_IT)]), card(true), "{role}");
+    }
+    // Nothing in between, or nothing that is a button.
+    for between in [vec![], vec![("container", "", BUTTON)], vec![("custom", "", BUTTON)], vec![("cell", "", BUTTON)]] {
+        assert_eq!(look(&[&[("button", "华为手机", PAGE)], between.as_slice(), &[("image", "", ON_IT)]].concat()), card(false), "{between:?}");
+    }
+    // A button is never clicked for the sake of what is around it.
+    assert_eq!(look(&[("button", "华为手机", PAGE), ("button", "", BUTTON)]), (None, false));
+    // What is told of is further in than the button without a name, or is that button.
+    assert_eq!(look(&[("button", "", BUTTON), ("custom", "删除", inner), ("image", "", ON_IT)]), (Some("删除".to_string()), false));
+    assert_eq!(look(&[("button", "", BUTTON), ("image", "", ON_IT)]), (Some(String::new()), false));
+}
+
+#[test]
+fn asks_when_there_is_no_answer_about_what_is_around() {
+    type Change = fn(&mut World);
+    let lost: Change = |world| world.control(41).parent = Some(999);
+    let further_out: Change = |world| world.control(40).parent = Some(999);
+    // Up to the end of a dialog, and nothing around it.
+    let mut dialog = world();
+    dialog.popup = Some(popup(&dialog));
+    dialog.controls.extend(popup_controls("要保存吗？"));
+    dialog.controls.push(extra(json!({ "id": 93, "parent": 90, "window": "1009", "role": "text", "name": "刷新", "bounds": { "x": 420, "y": 450, "width": 80, "height": 30 } })));
+    dialog.control(1).enabled = false;
+    let mut bench = Bench::begun(dialog);
+    let at = bench.find("刷新");
+    assert!(!bench.observe(at.clone()).around_unread);
+    assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "text", "name": "刷新" }, "confirmed": null })), Ok(Payload::Ack));
+    // Nothing around it in the window either, and that is known.
+    let desk = || nested(&[("custom", "", PAGE), ("text", "刷新", ON_IT)]);
+    let click = |bench: &mut Bench, at: &Value, around: Value, confirmed: Value| {
+        bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "text", "name": "刷新" }, "around": around, "confirmed": confirmed }))
+    };
+    let drawn = || json!({ "role": "custom", "name": "" });
+    for by_picture in [false, true] {
+        let place = |bench: &mut Bench| if by_picture { json!({ "snapshotId": take_picture(bench), "x": 125, "y": 340 }) } else { bench.find("刷新") };
+        let mut bench = Bench::begun(desk());
+        let at = place(&mut bench);
+        bench.observe(at.clone());
+        assert_eq!(click(&mut bench, &at, drawn(), Value::Null), Ok(Payload::Ack), "{by_picture}");
+        for (change, around) in [(lost, Value::Null), (further_out, drawn())] {
+            for (confirmed, expected) in [(json!(null), ASKS), (json!("unrecognized"), Ok(Payload::Ack))] {
+                let mut bench = Bench::begun(desk());
+                let at = place(&mut bench);
+                bench.change(change);
+                bench.observe(at.clone());
+                assert_eq!(click(&mut bench, &at, around.clone(), confirmed), expected, "{by_picture} {around}");
+                assert_eq!(bench.journal().len(), usize::from(expected.is_ok()), "{by_picture} {around}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1136,7 +1239,7 @@ fn looks_once_more_at_what_it_presses_when_it_has_asked_everything_else() {
     let mut in_row = orders("list-item", "text", &["张三", "816.00"]);
     in_row.controls.push(extra(json!({ "id": 72, "parent": 71, "role": "text", "name": "刷新", "bounds": { "x": 725, "y": 704, "width": 30, "height": 16 } })));
     in_row.control(71).name = "一键处理".into();
-    let on_unknown = click("text", "刷新", json!({ "role": "button", "name": "一键处理" }), json!(null));
+    let on_unknown = click("text", "刷新", json!({ "role": "button", "name": "一键处理" }), json!("unrecognized"));
     let applying = click("text", "刷新", json!({ "role": "custom", "name": "提交申请" }), json!("submit"));
     // Another one that was not there at all, until it has looked at what is around for the last time.
     let alone = nested(&[("custom", "", PAGE), ("image", "", ON_IT)]);
@@ -1147,7 +1250,13 @@ fn looks_once_more_at_what_it_presses_when_it_has_asked_everything_else() {
         world.controls.push(extra(json!({ "id": 50, "parent": 40, "role": "button", "name": "付款" })));
         world.control(41).parent = Some(50);
     };
-    let cases: [Case; 20] = [
+    // Nobody asked the customer about this one, so what is around it has to be known up to the last time it looks.
+    let refresh = nested(&[("custom", "", PAGE), ("text", "刷新", ON_IT)]);
+    let refreshing = click("text", "刷新", json!({ "role": "custom", "name": "" }), json!(null));
+    let silent: fn(&mut World) = |world| world.control(40).parent = Some(999);
+    let cases: [Case; 22] = [
+        (&refresh, true, &refreshing, (350, 760), "刷新", silent, 4),
+        (&refresh, false, &refreshing, (350, 760), "刷新", silent, 4),
         (&alone, true, &picture, (350, 760), "", wrapped, 4),
         (&on_nothing, true, &on_blank, (350, 760), "", wrapped, 4),
         // The button around it, up to the very last question.
@@ -1283,6 +1392,17 @@ fn does_not_click_in_a_row_that_says_something_else_by_now() {
                 assert_eq!(bench.run("observe", true, json!({ "at": at })), Err(Failure::ControlChanged), "{row} {cell} {by_picture}");
                 assert!(bench.journal().is_empty());
             }
+            // Nor when only what is on the box to tick or in the picture is another one.
+            for role in ["check-box", "image"] {
+                let mut desk = orders(row, cell, &["张三", "816.00"]);
+                desk.controls.push(extra(json!({ "id": 80, "parent": 60, "role": role, "name": "已对账" })));
+                let mut bench = Bench::begun(desk);
+                let at = place_of_order(&mut bench, by_picture);
+                bench.observe(at.clone());
+                bench.change(|world| world.control(80).name = "未对账".into());
+                assert_eq!(delete_order(&mut bench, &at), Err(Failure::ControlChanged), "{row} {cell} {role} {by_picture}");
+                assert!(bench.journal().is_empty());
+            }
             // A cell with a name as well as something in it is held by both.
             let mut desk = orders(row, cell, &["张三", "816.00"]);
             desk.control(61).value = Some("一级客户".into());
@@ -1327,7 +1447,25 @@ fn tells_what_is_written_in_the_row() {
     type Change = fn(&mut World);
     let two = || orders("list-item", "text", &["张三", "816.00"]);
     let cells = || orders("data-item", "cell", &["客户", "第 2 列"]);
-    let cases: [(World, Change, Option<&str>); 22] = [
+    let boxes = |layers: u32| {
+        let mut desk = cells();
+        for id in 100..100 + layers {
+            desk.controls.push(extra(json!({ "id": id, "parent": if id == 100 { 62 } else { id - 1 }, "role": "container", "name": "" })));
+        }
+        desk
+    };
+    let in_the_last: Change = |world| {
+        let last = world.controls.iter().map(|control| control.id).max();
+        world.controls.push(extra(json!({ "id": 199, "parent": last, "role": "text", "name": "816.00" })));
+    };
+    let cases: [(World, Change, Option<&str>); 27] = [
+        // Boxes in boxes: read as far as it looks, and not taken for all of it when there is more further in.
+        (boxes(4), in_the_last, Some("客户\n816.00")),
+        (boxes(5), |_| {}, Some("客户\n第 2 列")),
+        (boxes(5), in_the_last, Some("")),
+        (boxes(5), |world| world.control(104).silent = true, Some("")),
+        // Nothing in it that can be sent over.
+        (orders("list-item", "text", &["\0"]), |world| world.control(60).name = "\0\0".into(), Some("")),
         (two(), |_| {}, Some("张三\n816.00")),
         // Some tables say no more about a row than which one it is. A cell that says what is in it needs no closer look.
         (cells(), |world| world.control(60).value = Some("第 3 行".into()), Some("客户\n第 2 列")),
@@ -1416,9 +1554,9 @@ fn tells_what_is_written_in_the_row() {
         let at = place_of_order(&mut bench, true);
         let seen = bench.observe(at);
         assert_eq!(seen.row.as_deref(), expected, "{index}");
-        assert_eq!(seen.row_mark.is_some(), expected.is_some_and(|row| !row.is_empty()), "{index}");
+        assert_eq!(seen.row_digest.is_some(), expected.is_some_and(|row| !row.is_empty()), "{index}");
     }
-    // Only as much of it as may be sent over, with a mark of all of it: of names, of what is in them, and of which cell is empty.
+    // Only as much of it as may be sent over, with a digest of all of it: of names, of what is in them, and of which cell is empty.
     let long = "长".repeat(crate::protocol::ROW_LENGTH);
     let look = |words: &[&str], change: Change| {
         let mut desk = orders("data-item", "cell", words);
@@ -1426,8 +1564,21 @@ fn tells_what_is_written_in_the_row() {
         let mut bench = Bench::begun(desk);
         let at = place_of_order(&mut bench, true);
         let seen = bench.observe(at);
-        (seen.row.unwrap(), seen.row_mark.unwrap())
+        (seen.row.unwrap(), seen.row_digest.unwrap())
     };
+    // What is on a box to tick or in a picture is not shown, but it tells one row from another.
+    let told_apart: [Change; 7] = [
+        |_| {},
+        |world| world.controls.push(extra(json!({ "id": 80, "parent": 60, "role": "check-box", "name": "已对账" }))),
+        |world| world.controls.push(extra(json!({ "id": 80, "parent": 60, "role": "check-box", "name": "未对账" }))),
+        |world| world.controls.push(extra(json!({ "id": 80, "parent": 60, "role": "radio-button", "name": "现结" }))),
+        |world| world.controls.push(extra(json!({ "id": 80, "parent": 61, "role": "image", "name": "加急" }))),
+        |world| world.controls.push(extra(json!({ "id": 80, "parent": 62, "role": "image", "name": "加急" }))),
+        |world| world.controls.push(extra(json!({ "id": 80, "parent": 61, "role": "image", "name": "", "value": "加急" }))),
+    ];
+    let looks: Vec<_> = told_apart.into_iter().map(|change| look(&["张三", "816.00"], change)).collect();
+    assert!(looks.iter().all(|(row, _)| row == "张三\n816.00"));
+    assert_eq!(looks.iter().map(|(_, digest)| digest).collect::<std::collections::HashSet<_>>().len(), looks.len());
     let same: Change = |_| {};
     let filled: Change = |world| world.control(61).value = Some("816.00".into());
     assert_eq!(look(&[&long, "816.00"], same).0.encode_utf16().count(), crate::protocol::ROW_LENGTH);
@@ -1589,7 +1740,8 @@ fn reads_what_is_there_again_after_the_long_look() {
         (|world| world.control(93).name = "付款".into(), Failure::ControlChanged),
         (|world| world.control(93).role = Role::Link, Failure::ControlChanged),
         (|world| world.control(93).enabled = false, Failure::ControlDisabled),
-        (|world| world.controls.retain(|control| control.id != 93), Failure::ControlChanged),
+        // Gone, so that there is no telling any more whether it was in the dialog.
+        (|world| world.controls.retain(|control| control.id != 93), Failure::NeedsConfirmation),
     ];
     for by_picture in [true, false] {
         for (index, (change, expected)) in changes.into_iter().enumerate() {
@@ -1603,8 +1755,6 @@ fn reads_what_is_there_again_after_the_long_look() {
                 }
             });
             let answer = bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": "取消" }, "confirmed": null }));
-            // Gone, and what is behind it now is no button of that name.
-            let expected = if index == 3 && !by_picture { Failure::TargetCovered } else { expected };
             assert_eq!(answer, Err(expected), "{by_picture} {index}");
             assert!(bench.journal().is_empty(), "{by_picture} {index}");
         }
@@ -1668,7 +1818,7 @@ fn presses_a_key_only_on_the_control_it_was_checked_for() {
                     change(world);
                 }
             });
-            let answer = bench.run("hotkey", true, json!({ "keys": "space", "expect": { "role": "button", "name": "取消" }, "confirmed": null }));
+            let answer = bench.run("hotkey", true, json!({ "keys": "space", "expect": { "role": "button", "name": "取消" }, "confirmed": "unrecognized" }));
             assert_eq!(answer, Err(Failure::ControlChanged), "{moment} {index}");
             assert!(bench.journal().is_empty(), "{moment} {index}");
         }
@@ -1683,7 +1833,7 @@ fn presses_a_key_only_on_the_control_it_was_checked_for() {
             world.focused = Some(95);
         }
     });
-    assert_eq!(bench.run("hotkey", true, json!({ "keys": "space", "expect": { "role": "button", "name": "取消" }, "confirmed": null })), Err(Failure::ControlChanged));
+    assert_eq!(bench.run("hotkey", true, json!({ "keys": "space", "expect": { "role": "button", "name": "取消" }, "confirmed": "unrecognized" })), Err(Failure::ControlChanged));
     // It could not tell where the cursor was, and at the last moment it can.
     let mut bench = Bench::begun(world());
     bench.tree();
@@ -1796,6 +1946,138 @@ fn takes_a_popup_as_a_part_of_the_window() {
         bench.change(change);
         assert_eq!(bench.run("click", true, json!({ "at": at, "count": 1, "expect": { "role": "button", "name": "确定" }, "confirmed": null })), Err(expected));
         assert!(bench.journal().is_empty());
+    }
+}
+
+#[test]
+fn says_when_it_did_not_read_all_of_a_dialog() {
+    type Change = fn(&mut World);
+    let cases: [(Change, bool); 7] = [
+        (|_| {}, false),
+        (|world| world.controls.extend((100..290).map(|id| extra(json!({ "id": id, "parent": 90, "window": "1009", "role": "text", "name": "" })))), false),
+        (|world| world.controls.extend((100..300).map(|id| extra(json!({ "id": id, "parent": 90, "window": "1009", "role": "text", "name": "" })))), true),
+        (|world| world.controls.push(extra(json!({ "id": 100, "parent": 90, "window": "1009", "role": "container", "name": "", "silent": true }))), true),
+        (|world| world.control(90).silent = true, true),
+        (|world| world.controls.retain(|control| control.id < 90), true),
+        (|world| world.control(91).name = "长".repeat(crate::protocol::DIALOG_LENGTH), true),
+    ];
+    for (index, (change, expected)) in cases.into_iter().enumerate() {
+        let mut shown = world();
+        shown.popup = Some(popup(&shown));
+        shown.controls.extend(popup_controls("要保存吗？"));
+        shown.control(1).enabled = false;
+        change(&mut shown);
+        let seen = Bench::begun(shown).observe(Value::Null);
+        assert_eq!(seen.dialog_unread, expected, "{index}");
+        assert!(seen.dialog_text.is_some_and(|text| text.starts_with("提示")), "{index}");
+    }
+    assert!(!Bench::begun(world()).observe(Value::Null).dialog_unread, "there is no dialog");
+}
+
+#[test]
+fn tells_whether_the_button_and_the_cursor_are_in_the_dialog() {
+    type Change = fn(&mut World);
+    let none: Change = |_| {};
+    let cases: [(Change, bool); 5] = [
+        (none, true),
+        // A list in it, where each line has one.
+        (
+            |world| {
+                let row = extra(json!({ "id": 94, "parent": 90, "window": "1009", "role": "list-item", "name": "张三 816.00", "bounds": { "x": 420, "y": 440, "width": 370, "height": 50 } }));
+                world.controls.insert(world.controls.len() - 1, row);
+                world.control(93).parent = Some(94);
+            },
+            false,
+        ),
+        // On the window behind it, in the very same spot.
+        (|world| world.control(93).parent = Some(1), false),
+        // Nobody says what it is in.
+        (|world| world.control(93).parent = Some(999), false),
+        // No dialog: only a window that came up.
+        (
+            |world| {
+                world.popup = None;
+                world.controls.retain(|control| !(90..93).contains(&control.id));
+                world.control(93).parent = Some(1);
+                world.control(93).window = None;
+            },
+            false,
+        ),
+    ];
+    for (index, (change, inside)) in cases.into_iter().enumerate() {
+        let mut desk = asking("换个颜色");
+        change(&mut desk);
+        let look = || {
+            let mut bench = Bench::begun(desk.clone());
+            let at = json!({ "snapshotId": take_picture(&mut bench), "x": (740 - 100) / 2, "y": (465 - 80) / 2 });
+            let seen = bench.observe(at.clone());
+            (bench, at, seen)
+        };
+        let (_, _, seen) = look();
+        assert_eq!((seen.control.map(|control| control.name).as_deref(), seen.control_in_dialog, seen.focused_in_dialog), (Some("取消"), inside, inside), "{index}");
+        for confirmed in [json!(null), json!("unrecognized")] {
+            let expected = if inside || !confirmed.is_null() { Ok(Payload::Ack) } else { ASKS };
+            for op in ["click", "hotkey"] {
+                let (mut bench, at, _) = look();
+                let answer = match op {
+                    "click" => bench.click_as_seen(at, json!({ "role": "button", "name": "取消" }), confirmed.clone()),
+                    _ => bench.run(op, true, json!({ "keys": "space", "expect": { "role": "button", "name": "取消" }, "confirmed": confirmed })),
+                };
+                assert_eq!(answer, expected, "{index} {op} {confirmed}");
+                assert_eq!(bench.journal().is_empty(), expected.is_err(), "{index} {op} {confirmed}");
+            }
+        }
+    }
+    // Neither the button nor the cursor speaks for the other.
+    let mut desk = asking("换个颜色");
+    desk.focused = Some(2);
+    let mut bench = Bench::begun(desk);
+    let at = bench.find("取消");
+    let seen = bench.observe(at);
+    assert_eq!((seen.control_in_dialog, seen.focused_in_dialog), (true, false));
+    let mut bench = Bench::begun(asking("换个颜色"));
+    let at = bench.find("新增");
+    let seen = bench.observe(at);
+    assert_eq!((seen.control_in_dialog, seen.focused_in_dialog), (false, true));
+    // A window that is a dialog all by itself.
+    let mut desk = world();
+    desk.windows[0].window_class = "#32770".into();
+    let mut bench = Bench::begun(desk);
+    let at = bench.find("新增");
+    assert!(bench.observe(at).control_in_dialog);
+    assert!(!Bench::begun(world()).observe(Value::Null).control_in_dialog);
+}
+
+#[test]
+fn asks_about_every_button_of_a_dialog_it_did_not_read_in_full() {
+    for (unread, name, confirmed, expected) in [
+        (false, "保存", json!(null), Ok(Payload::Ack)),
+        (false, "返回", json!(null), Ok(Payload::Ack)),
+        (true, "保存", json!(null), ASKS),
+        (true, "返回", json!(null), ASKS),
+        (true, "取消", json!(null), ASKS),
+        (true, "确定", json!("submit"), Err(Failure::ControlChanged)),
+        (true, "保存", json!("unrecognized"), Ok(Payload::Ack)),
+        (true, "确定", json!("unrecognized"), Ok(Payload::Ack)),
+        (true, "删除", json!("unrecognized"), Err(Failure::ControlChanged)),
+        (true, "付款", json!("unrecognized"), PAYS),
+    ] {
+        for op in ["click", "hotkey"] {
+            let mut desk = asking("换个颜色");
+            desk.control(93).name = name.into();
+            if unread {
+                desk.controls.push(extra(json!({ "id": 100, "parent": 90, "window": "1009", "role": "container", "name": "", "silent": true })));
+            }
+            desk.control(92).name = "别的".into();
+            let mut bench = Bench::begun(desk);
+            let at = bench.find(name);
+            let expect = json!({ "role": "button", "name": name });
+            let answer = match op {
+                "click" => bench.click_as_seen(at, expect, confirmed.clone()),
+                _ => bench.run(op, true, json!({ "keys": "space", "expect": expect, "confirmed": confirmed })),
+            };
+            assert_eq!(answer, expected, "{op} {unread} {name} {confirmed}");
+        }
     }
 }
 
@@ -2324,6 +2606,15 @@ fn does_not_turn_the_wheel_where_that_changes_a_value() {
     // Nothing can be read there.
     bench.change(|world| world.controls.retain(|control| control.id == 2));
     assert_eq!(turn(&mut bench, Value::Null), Err(Failure::TargetCovered), "unreadable");
+    // It may be in one of those, and there is no answer about it.
+    let mut unanswered = desk.clone();
+    unanswered.controls.push(extra(json!({ "id": 57, "parent": 53, "role": "text", "name": "说明", "bounds": { "x": 700, "y": 460, "width": 90, "height": 24 } })));
+    for (parent, expected) in [(53, Ok(Payload::Ack)), (999, Err(Failure::TargetCovered))] {
+        let mut bench = Bench::begun(unanswered.clone());
+        let at = json!({ "snapshotId": take_picture(&mut bench), "x": (740 - 100) / 2, "y": (470 - 80) / 2 });
+        bench.change(|world| world.control(57).parent = Some(parent));
+        assert_eq!(turn(&mut bench, at), expected, "{parent}");
+    }
     // The customer set the wheel to turn what the cursor is in. Not every program keeps to that, so both have to be harmless.
     for (focused, name, expected) in [
         (Some(9), "右边", Err(Failure::TargetCovered)),

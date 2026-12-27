@@ -60,6 +60,9 @@ const uiBridgeInvokeChannels = {
   chatSelectAttachments: 'xingmang-ui:chat.selectAttachments',
   chatRemoveAttachment: 'xingmang-ui:chat.removeAttachment',
   chatSelectProjectFolder: 'xingmang-ui:chat.selectProjectFolder',
+  chatOpenProjectFolder: 'xingmang-ui:chat.openProjectFolder',
+  chatListDrafts: 'xingmang-ui:chat.listDrafts',
+  chatSaveDraft: 'xingmang-ui:chat.saveDraft',
   chatListConversations: 'xingmang-ui:chat.listConversations',
   chatGetConversation: 'xingmang-ui:chat.getConversation',
   chatGetFileChangeDiff: 'xingmang-ui:chat.getFileChangeDiff',
@@ -189,10 +192,10 @@ const uiDomainMethods = {
   invites: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage'],
 
   // 灵感和作品（inspiration）
-  works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'closeWork'],
+  works: ['getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'captureWork', 'closeWork'],
 
   // 插件和技能（skills）
-  skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
+  skills: ['getOverview', 'listForChat', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
   canvas: [
@@ -218,7 +221,7 @@ const uiDomainMethods = {
   settings: ['getSettings', 'updateSettings', 'saveInstructions', 'chooseWorkFolder'],
 
   // 关闭窗口时问一次（closeWindow）
-  closeWindow: ['confirmShown', 'answer'],
+  closeWindow: ['confirmShown', 'answer', 'reportUnsaved'],
 
   // 账号头像（avatars）
   avatars: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars'],
@@ -343,6 +346,9 @@ const api: XingmangUiApi = {
     selectAttachments: (input) => invokeOptional(uiBridgeInvokeChannels.chatSelectAttachments, input),
     removeAttachment: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatRemoveAttachment, input),
     selectProjectFolder: (input) => invokeOptional(uiBridgeInvokeChannels.chatSelectProjectFolder, input),
+    openProjectFolder: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatOpenProjectFolder, input),
+    listDrafts: () => ipcRenderer.invoke(uiBridgeInvokeChannels.chatListDrafts),
+    saveDraft: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatSaveDraft, input),
     listConversations: (input) => invokeOptional(uiBridgeInvokeChannels.chatListConversations, input),
     getConversation: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatGetConversation, input),
     getFileChangeDiff: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatGetFileChangeDiff, input),

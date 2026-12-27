@@ -26,6 +26,7 @@ import {
   type ChatDomainEvent,
   type ChatDomainService,
   type ChatDownloadVoiceModelResult,
+  type ChatDraft,
   type ChatErrorCode,
   type ChatFastModeState,
   type ChatFastModeSupport,
@@ -1411,6 +1412,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   const acceptedSends = new WeakMap<MutableConversationState, Map<string, AcceptedSend>>()
   const removedAttachments = new Set<string>()
   const stagedFolders = new Map<string, StagedProjectFolderState>()
+  const drafts = new Map<string, Map<string | null, ChatDraft>>()
   const retiredFolders = new Map<string, number>()
   const activeTurns = new Map<string, ActiveTurnHandle>()
   const retiredConversations = new Map<string, number>()
@@ -2666,6 +2668,34 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           isDefaultWorkspace: ref.isDefaultWorkspace,
         },
       })
+    },
+
+    async openProjectFolder(input: { readonly folderId: string }) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const staged = stagedFolders.get(input?.folderId)
+      if (!staged || staged.ownerSlot !== accountSlot(lease) || staged.sessionRevision !== lease.sessionRevision) {
+        return uiErr('PROJECT_FOLDER_NOT_FOUND', '这次选择已过期，请重新选择文件夹。')
+      }
+      return uiOk({ opened: true as const })
+    },
+
+    async listDrafts() {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const { siteId, userId } = lease
+      return uiOk({ owner: { siteId, userId }, maxTextLength: 200_000, drafts: structuredClone([...drafts.get(accountSlot(lease))?.values() ?? []]) })
+    },
+
+    async saveDraft({ owner, conversationId, text, unconfirmedText }) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      if (owner.siteId !== lease.siteId || owner.userId !== lease.userId) return uiErr('ACCOUNT_SWITCHED', '账号已切换，请重试。')
+      const own = drafts.get(accountSlot(lease)) ?? new Map<string | null, ChatDraft>()
+      drafts.set(accountSlot(lease), own)
+      if (text.trim() || unconfirmedText) own.set(conversationId, { conversationId, text, ...(unconfirmedText ? { unconfirmedText } : {}) })
+      else own.delete(conversationId)
+      return uiOk({ kept: true })
     },
 
     async listConversations(input) {

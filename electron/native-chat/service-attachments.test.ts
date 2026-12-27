@@ -10,9 +10,11 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR
 const folder = path.resolve('/private-folder')
 
 function host(files: Record<string, Buffer | string>, more: Partial<NativeChatAttachmentHost> = {}) {
+  const read = async (filePath: string) => Buffer.from(files[path.basename(filePath)] ?? (() => { throw new Error(filePath) })())
   return {
     codec: { decode: () => null },
-    readLocalFile: vi.fn(async (filePath: string) => Buffer.from(files[path.basename(filePath)] ?? (() => { throw new Error(filePath) })())),
+    inspectFile: vi.fn(async (filePath: string, headBytes: number) => ({ size: (await read(filePath)).length, head: (await read(filePath)).subarray(0, headBytes) })),
+    readLocalFile: vi.fn(read),
     pickFiles: vi.fn(async () => Object.keys(files).map(name => path.join(folder, name))),
     readClipboardImage: vi.fn(async () => null), readClipboardFiles: vi.fn(async () => []), ...more,
   } satisfies NativeChatAttachmentHost
@@ -77,10 +79,12 @@ describe('files that go with a message', () => {
       expect(result).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining(message) } })
       expect(JSON.stringify(result)).not.toContain('private-folder')
     }
-    const f = fixture(answer, { attachments: host({ 'a.txt': '一' }, { readLocalFile: async filePath => { throw new Error(filePath) } }) })
-    const failed = await f.chat.selectAttachments()
-    expect(failed).toMatchObject({ ok: false, error: { code: 'ATTACHMENT_LIMIT_EXCEEDED' } })
-    expect(JSON.stringify(failed)).not.toContain('private-folder')
+    for (const broken of ['inspectFile', 'readLocalFile'] as const) {
+      const f = fixture(answer, { attachments: host({ 'a.txt': '一' }, { [broken]: async (filePath: string) => { throw new Error(filePath) } }) })
+      const failed = await f.chat.selectAttachments()
+      expect(failed).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: expect.stringContaining('“a.txt”无法读取') } })
+      expect(JSON.stringify(failed)).not.toContain('private-folder')
+    }
   })
 
   it('counts what is already in the draft, and forgets what was removed or belongs to somebody else', async () => {

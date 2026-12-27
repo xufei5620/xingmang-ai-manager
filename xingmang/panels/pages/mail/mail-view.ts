@@ -1,4 +1,4 @@
-import type { MailBucket, MailItem, MailProviderId, MailReport, MailReportSummary } from '../../../core/mail-contract'
+import type { MAIL_DOMAINS, MAIL_REGIONAL_DOMAINS, MailBucket, MailDomain, MailItem, MailProviderId, MailReport, MailReportSummary } from '../../../core/mail-contract'
 
 export const mailProviderIds: ReadonlyArray<MailProviderId> = ['qq', 'netease', 'icloud', 'gmail']
 
@@ -31,20 +31,129 @@ export const credentialGuides: Readonly<Record<MailProviderId, CredentialGuide>>
   },
   gmail: {
     host: 'myaccount.google.com', credentialName: '应用专用密码', addressPlaceholder: '名字@gmail.com',
-    steps: [{ title: '登录 Google 账号网页', note: '需能访问 Google' }, { title: '开启两步验证' }, { title: '新建应用专用密码，名称填写“星芒”', note: '企业版 Gmail 可能不支持' }, { title: '复制 16 位授权码' }],
+    steps: [{ title: '登录 Google 账号网页', note: '需能访问 Google' }, { title: '进入“安全性”，开启两步验证' }, { title: '新建应用专用密码，名称填写“星芒”', note: '企业版 Gmail 可能不支持' }, { title: '复制 16 位授权码' }],
     picture: { title: '安全性', subtitle: '应用专用密码', rows: ['两步验证', '应用专用密码'], target: 1, action: '开启' },
   },
 }
 
-/** 填的像不像授权码，先在本机看一眼。最常见的错是填成了登录密码。 */
-export function checkCredential(providerId: MailProviderId, address: string, credential: string): string | null {
+/** 跟契约里的 `MAIL_DOMAINS` 是同一份：页面只能引契约的类型，抄在这里，差一个字就编译不过。 */
+export const mailDomains: typeof MAIL_DOMAINS = {
+  'qq.com': { providerId: 'qq', name: 'QQ 邮箱' },
+  'vip.qq.com': { providerId: 'qq', name: 'QQ 邮箱' },
+  'foxmail.com': { providerId: 'qq', name: 'Foxmail 邮箱' },
+  '163.com': { providerId: 'netease', name: '163 邮箱' },
+  '126.com': { providerId: 'netease', name: '126 邮箱' },
+  'yeah.net': { providerId: 'netease', name: 'yeah.net 邮箱' },
+  'icloud.com': { providerId: 'icloud', name: 'iCloud' },
+  'me.com': { providerId: 'icloud', name: 'iCloud' },
+  'mac.com': { providerId: 'icloud', name: 'iCloud' },
+  'gmail.com': { providerId: 'gmail', name: 'Gmail' },
+  'googlemail.com': { providerId: 'gmail', name: 'Gmail' },
+  'outlook.com': { providerId: null, name: 'Outlook 邮箱' },
+  'hotmail.com': { providerId: null, name: 'Outlook 邮箱' },
+  'live.com': { providerId: null, name: 'Outlook 邮箱' },
+  'msn.com': { providerId: null, name: 'Outlook 邮箱' },
+  'windowslive.com': { providerId: null, name: 'Outlook 邮箱' },
+  'vip.163.com': { providerId: null, name: '163 VIP 邮箱' },
+  'vip.126.com': { providerId: null, name: '126 VIP 邮箱' },
+  '188.com': { providerId: null, name: '188 邮箱' },
+  'sina.com': { providerId: null, name: '新浪邮箱' }, 'sina.cn': { providerId: null, name: '新浪邮箱' }, 'sina.com.cn': { providerId: null, name: '新浪邮箱' }, 'vip.sina.com': { providerId: null, name: '新浪邮箱' }, 'vip.sina.cn': { providerId: null, name: '新浪邮箱' },
+  'sohu.com': { providerId: null, name: '搜狐邮箱' }, 'vip.sohu.com': { providerId: null, name: '搜狐邮箱' },
+  'aliyun.com': { providerId: null, name: '阿里云邮箱' },
+  '139.com': { providerId: null, name: '139 邮箱' },
+  '189.cn': { providerId: null, name: '189 邮箱' },
+  'wo.cn': { providerId: null, name: '沃邮箱' }, 'wo.com.cn': { providerId: null, name: '沃邮箱' },
+  '21cn.com': { providerId: null, name: '21CN 邮箱' },
+  'tom.com': { providerId: null, name: 'TOM 邮箱' }, 'vip.tom.com': { providerId: null, name: 'TOM 邮箱' },
+  '163.net': { providerId: null, name: '163.net 邮箱' },
+  '263.net': { providerId: null, name: '263 邮箱' },
+  '2980.com': { providerId: null, name: '2980 邮箱' },
+  '88.com': { providerId: null, name: '88 邮箱' },
+  'dingtalk.com': { providerId: null, name: '钉钉邮箱' },
+  'petalmail.com': { providerId: null, name: '花瓣邮箱' },
+  'yahoo.com': { providerId: null, name: 'Yahoo 邮箱' }, 'ymail.com': { providerId: null, name: 'Yahoo 邮箱' }, 'rocketmail.com': { providerId: null, name: 'Yahoo 邮箱' },
+  'aol.com': { providerId: null, name: 'AOL 邮箱' }, 'aim.com': { providerId: null, name: 'AOL 邮箱' }, 'aol.co.uk': { providerId: null, name: 'AOL 邮箱' }, 'aol.de': { providerId: null, name: 'AOL 邮箱' }, 'aol.fr': { providerId: null, name: 'AOL 邮箱' },
+  'proton.me': { providerId: null, name: 'Proton 邮箱' }, 'protonmail.com': { providerId: null, name: 'Proton 邮箱' }, 'protonmail.ch': { providerId: null, name: 'Proton 邮箱' }, 'pm.me': { providerId: null, name: 'Proton 邮箱' },
+  'tutanota.com': { providerId: null, name: 'Tuta 邮箱' }, 'tuta.com': { providerId: null, name: 'Tuta 邮箱' },
+  'gmx.com': { providerId: null, name: 'GMX 邮箱' }, 'gmx.net': { providerId: null, name: 'GMX 邮箱' }, 'gmx.de': { providerId: null, name: 'GMX 邮箱' }, 'gmx.at': { providerId: null, name: 'GMX 邮箱' }, 'gmx.ch': { providerId: null, name: 'GMX 邮箱' }, 'gmx.fr': { providerId: null, name: 'GMX 邮箱' }, 'gmx.co.uk': { providerId: null, name: 'GMX 邮箱' },
+  'yandex.com': { providerId: null, name: 'Yandex 邮箱' }, 'yandex.ru': { providerId: null, name: 'Yandex 邮箱' }, 'yandex.by': { providerId: null, name: 'Yandex 邮箱' }, 'yandex.kz': { providerId: null, name: 'Yandex 邮箱' }, 'ya.ru': { providerId: null, name: 'Yandex 邮箱' },
+  'mail.ru': { providerId: null, name: 'Mail.ru 邮箱' }, 'bk.ru': { providerId: null, name: 'Mail.ru 邮箱' }, 'inbox.ru': { providerId: null, name: 'Mail.ru 邮箱' }, 'list.ru': { providerId: null, name: 'Mail.ru 邮箱' }, 'internet.ru': { providerId: null, name: 'Mail.ru 邮箱' },
+  'zoho.com': { providerId: null, name: 'Zoho 邮箱' }, 'zohomail.com': { providerId: null, name: 'Zoho 邮箱' },
+  'mail.com': { providerId: null, name: 'Mail.com 邮箱' },
+  'fastmail.com': { providerId: null, name: 'Fastmail 邮箱' }, 'fastmail.fm': { providerId: null, name: 'Fastmail 邮箱' },
+  'naver.com': { providerId: null, name: 'Naver 邮箱' },
+  'daum.net': { providerId: null, name: 'Daum 邮箱' }, 'hanmail.net': { providerId: null, name: 'Daum 邮箱' },
+  'web.de': { providerId: null, name: 'WEB.DE 邮箱' },
+}
+
+/** 也是跟契约里的同一份。 */
+export const mailRegionalDomains: typeof MAIL_REGIONAL_DOMAINS = {
+  names: { outlook: 'Outlook 邮箱', hotmail: 'Outlook 邮箱', live: 'Outlook 邮箱', msn: 'Outlook 邮箱', yahoo: 'Yahoo 邮箱' },
+  genericCodes: ['ai', 'cc', 'co', 'fm', 'gg', 'im', 'io', 'la', 'ly', 'me', 'sh', 'so', 'to', 'tv', 'vc', 'ws'],
+}
+
+/** 看地址的后缀认，认不出的是 null。跟主进程的是同一套（electron/mail/providers.ts）。 */
+function findDomain(address: string): MailDomain | null {
+  const domain = address.slice(address.lastIndexOf('@') + 1).trim().toLowerCase()
+  const known = new Map<string, MailDomain>(Object.entries(mailDomains)).get(domain)
+  if (known !== undefined) return known
+  const { names, genericCodes } = mailRegionalDomains
+  const [, brand = '', second, country] = /^([a-z]+)\.(com?\.)?([a-z]{2})$/.exec(domain) ?? []
+  const name = new Map<string, string>(Object.entries(names)).get(brand)
+  if (name === undefined || (second === undefined && genericCodes.some((code) => code === country))) return null
+  return { providerId: null, name }
+}
+
+/** 看后缀认得出是哪一家的；认不出、现在接不了的是 null。 */
+export function findMailOwner(address: string): MailProviderId | null {
+  return findDomain(address)?.providerId ?? null
+}
+
+function nameAddress(name: string): string {
+  return `${name}${name.endsWith('箱') ? '' : ' '}的地址`
+}
+
+/** 换一家在哪里选：第一次设置时就在左侧，从设置里添加的要先返回；没有别处可选的是 null。 */
+export type SwitchPlace = 'left' | 'back' | null
+
+/** 地址不是选的这一家的，怎么说；是就回 null。Gmail 认不出的后缀放行：公司可以把自己的域名放在谷歌那里。 */
+function describeAddressProblem(providerId: MailProviderId, address: string, place: SwitchPlace): string | null {
+  const found = findDomain(address)
+  const wanted = nameAddress(mailProviderNames[providerId])
+  if (found === null) return providerId === 'gmail' ? null : `请输入 ${wanted}，例如 ${credentialGuides[providerId].addressPlaceholder}`
+  const { providerId: owner, name } = found
+  if (owner === null) return `暂不支持${/^[A-Za-z0-9]/.test(name) ? ' ' : ''}${name}`
+  if (owner === providerId) return null
+  const advice = place === null ? `请输入 ${wanted}` : `${place === 'left' ? '请在左侧选择' : '请返回后选择'} ${mailProviderNames[owner]}`
+  return `这是 ${nameAddress(name)}，${advice}`
+}
+
+/** 两格各自错在哪，没错的不写。 */
+export interface CredentialProblems {
+  readonly address?: string
+  readonly credential?: string
+}
+
+/** 填的像不像授权码，最常见的错是填成了登录密码。 */
+function describeCredentialProblem(providerId: MailProviderId, credential: string): string | null {
   const { credentialName } = credentialGuides[providerId]
   const compact = credential.replace(/[\s-]/g, '')
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())) return '请输入完整的邮箱地址'
   if (compact === '') return `请输入${credentialName}`
   if (providerId !== 'netease' && /[^a-z]/i.test(compact)) return `这可能是登录密码，请输入 16 位${credentialName}`
   if (compact.length !== 16) return `${credentialName}应为 16 位，当前 ${compact.length} 位`
   return null
+}
+
+/**
+ * 按“连接”时先在本机看一眼，有一样不对就不连。
+ * 填的是另一家的地址时，授权码多半也是那一家的，不挑它的错。
+ */
+export function checkCredential(providerId: MailProviderId, address: string, credential: string, place: SwitchPlace = 'left'): CredentialProblems {
+  const isComplete = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())
+  const misplaced = isComplete ? describeAddressProblem(providerId, address, place) : null
+  if (misplaced !== null) return { address: misplaced }
+  const refused = describeCredentialProblem(providerId, credential)
+  return { ...(isComplete ? {} : { address: '请输入完整的邮箱地址' }), ...(refused === null ? {} : { credential: refused }) }
 }
 
 const weekdayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']

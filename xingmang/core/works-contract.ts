@@ -37,11 +37,15 @@ export interface WorkViewBounds {
 
 export type WorksErrorCode = 'NOT_FOUND' | 'BUSY' | 'TOO_MANY' | 'NOT_A_PAGE' | 'FAILED'
 
+/** 光标在作品里时也管用的几个星芒快捷键，别的按键归作品自己；help、back 只有图片、视频作品才发。只说按了哪一个，网页里的东西一概不带。 */
+export type WorkShortcut = 'settings' | 'search' | 'help' | 'back'
+
 export type WorksDomainEvent = { readonly sessionRevision: number } & (
   | { readonly type: 'changed' }
   /** wantsInternet：网页里引用了网上的内容，在这里显示不出来，要告诉客户。 */
   | { readonly type: 'view'; readonly workId: string; readonly state: 'open'; readonly wantsInternet?: true }
   | { readonly type: 'view'; readonly workId: string; readonly state: 'failed'; readonly message: string }
+  | { readonly type: 'shortcut'; readonly workId: string; readonly shortcut: WorkShortcut }
 )
 
 export interface WorksDomainService {
@@ -56,6 +60,8 @@ export interface WorksDomainService {
   openWork(input: { readonly workId: string; readonly bounds: WorkViewBounds; readonly visible: boolean }): Promise<UiResult<{ readonly opening: true }, WorksErrorCode>>
   /** 窗口大小变了、弹窗出来了：挪位置，或者先藏起来。placed 是 false 说明没有开着的作品了，要重新打开。 */
   placeWork(input: { readonly bounds: WorkViewBounds; readonly visible: boolean }): Promise<UiResult<{ readonly placed: boolean }, WorksErrorCode>>
+  /** 弹窗要出来、作品要让开之前，截一张它这会儿的画面垫在原处。只在内存里，不落盘、不进日志；截不到、正在换账号时是 null。 */
+  captureWork(): Promise<UiResult<{ readonly picture: string | null }, WorksErrorCode>>
   closeWork(): Promise<UiResult<{ readonly closed: true }, WorksErrorCode>>
   subscribe(listener: (event: WorksDomainEvent) => void): UiUnsubscribe
 }

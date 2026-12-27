@@ -12,7 +12,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::{BSTR, Interface, Result};
 use xm_cu_agent::desktop::{Element, Inserted, Unanswered};
 use xm_cu_agent::protocol::{Rect, Role};
-use xm_cu_agent::roles::{Facts, role_of};
+use xm_cu_agent::roles::{Facts, role_of, shown_name};
 
 use super::native_edit::{NativeEdit, insert_lines, inspect_edit, read_text};
 use super::windows_list::children;
@@ -104,7 +104,14 @@ impl Controls {
         };
         let role = role_of(&facts);
         let value = if role == Role::Password { None } else { self.read_value(&node, edit.as_ref(), has_value) };
-        Some(Element { role, name: cut(&name), value, enabled, focused, bounds, node })
+        let name = shown_name(role, cut(&name), || self.type_around(&node));
+        Some(Element { role, name, value, enabled, focused, bounds, node })
+    }
+
+    /// 装着它的那一个是哪一种，读不到给 `None`。
+    fn type_around(&self, node: &Node) -> Option<i32> {
+        // SAFETY: 只读，有时限；取的是跟着一起读回来的那一样。
+        unsafe { self.parents.GetParentElementBuildCache(node, &self.cache).ok()?.CachedControlType() }.ok().map(|kind| kind.0)
     }
 
     /// 内容单独问，先认清不是密码框。

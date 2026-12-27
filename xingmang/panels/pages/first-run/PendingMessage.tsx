@@ -71,6 +71,10 @@ function MessageEditor({ text, saveLabel, onSave, onCancel }: { text: string; sa
 export function PendingMessage(props: PendingMessageProps) {
   const { message, editing, sendsOnSave, stopped, sending } = props
   const unconfirmed = message.failure === 'unconfirmed'
+  const attached = [
+    ...message.attachments.map(({ id, name, image }) => ({ id, name, icon: image ? 'image' : 'file-text' }) as const),
+    ...(message.skillNames ?? []).map((name) => ({ id: `skill:${name}`, name, icon: 'wand-sparkles' }) as const),
+  ]
   const { pending, run } = usePendingAction()
   const editButton = useRef<HTMLButtonElement>(null)
   const wasEditing = useRef(editing)
@@ -89,9 +93,9 @@ export function PendingMessage(props: PendingMessageProps) {
           <>
             <div className="first-run-bubble">
               {message.text}
-              {message.attachments.length > 0 && (
+              {attached.length > 0 && (
                 <span className="first-run-files">
-                  {message.attachments.map(({ id, name, image }) => <span key={id} title={name}><Icon name={image ? 'image' : 'file-text'} size={15} /><span>{name}</span></span>)}
+                  {attached.map(({ id, name, icon }) => <span key={id} title={name}><Icon name={icon} size={15} /><span>{name}</span></span>)}
                 </span>
               )}
             </div>

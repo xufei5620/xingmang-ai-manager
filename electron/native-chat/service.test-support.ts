@@ -6,6 +6,7 @@ import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/ch
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createFakeNativeChatAdapter, type FakeNativeChatAdapter, type FakeNativeChatAdapterConfig } from './fake-adapter.test-support'
 import { createChatDomain, type NativeChatService } from './service'
+import { createNativeChatDrafts } from './service-drafts'
 import { createNativeChatIndexStore } from './service-index'
 import type { NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
 import { take } from './service-scope'
@@ -49,7 +50,7 @@ export function fixture(config: FakeNativeChatAdapterConfig = {}, extra: Partial
   const services: NativeChatService[] = []
   function build(more: Partial<Parameters<typeof createChatDomain>[0]> = {}) {
     const app = createChatDomain({
-      currentLease: () => lease, createRuntime, store, listAccountModels, chooseFolder: async () => null,
+      currentLease: () => lease, createRuntime, store, drafts: createNativeChatDrafts(root), listAccountModels, chooseFolder: async () => null,
       defaultProjectPath: current => path.join(root, 'project', current.siteId, String(current.userId)),
       ...extra, ...more,
     })

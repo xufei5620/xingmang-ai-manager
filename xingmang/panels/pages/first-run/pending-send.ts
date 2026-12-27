@@ -19,6 +19,7 @@ export function readSendFailure(pending: Pick<FirstRunPendingSendSnapshot, 'phas
   if (pending.actionHint === 'topup' || pending.failureCode === 'INSUFFICIENT_BALANCE') return 'balance'
   if (pending.failureCode === 'MODEL_UNAVAILABLE') return 'model'
   if (pending.failureCode === 'PERMISSION_MODE_REQUIRED') return 'permission'
+  if (pending.failureCode === 'SKILL_UNAVAILABLE' || pending.failureCode === 'SKILL_UNSUPPORTED') return 'skill'
   return pending.failureCode === 'NETWORK_ERROR' ? 'network' : 'service'
 }
 
@@ -30,6 +31,7 @@ export function readPendingMessage(pending: FirstRunPendingSendSnapshot, attachm
   return {
     text: pending.draft.text,
     attachments: attachments.filter(({ id }) => wanted.has(id)),
+    ...(pending.draft.skillIds.length > 0 ? { skillNames: pending.draft.skillIds } : {}),
     ...(failure ? { failure } : {}),
   }
 }

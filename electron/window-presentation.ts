@@ -126,7 +126,13 @@ export interface CloseDecisionDialogText {
 }
 
 // Mac 上没有「托盘」这个说法，同一个图标在屏幕顶部的菜单栏里（深查 TR-5、决定单 D30）；Windows、Linux 照旧。
-export function closeDecisionDialogText(platform: NodeJS.Platform, trayReady: boolean): CloseDecisionDialogText {
+// notKept 是退出就没了的东西，放在最前面；没有时这个框一个字都不变。
+export function closeDecisionDialogText(platform: NodeJS.Platform, trayReady: boolean, notKept: string | null = null): CloseDecisionDialogText {
+  const text = usualCloseDecisionText(platform, trayReady)
+  return notKept === null ? text : { ...text, detail: `${notKept}\n${text.detail}` }
+}
+
+function usualCloseDecisionText(platform: NodeJS.Platform, trayReady: boolean): CloseDecisionDialogText {
   if (!trayReady) return { detail: '系统托盘不可用。强制退出不等待任务完成，未保存的输入不会保留。', buttons: ['强制退出程序', '返回'] }
   return platform === 'darwin'
     ? { detail: '收到菜单栏会保留正在执行的任务。强制退出不等待任务完成，未保存的输入不会保留。', buttons: ['收到菜单栏', '强制退出程序', '返回'] }

@@ -29,7 +29,7 @@ export function toTarget({ id, name, logo }: ComposerProvider): InstallTarget {
 /** 首页选着的那一家要不要在输入框底边说一句。选的是没装的别家，给一个“安装”。 */
 export function pickHomeInstall(home: Pick<FirstRunHome, 'snapshot' | 'target' | 'notice'>, provider: ComposerProvider): { target: InstallTarget; view: InstallView; providerId?: string } | undefined {
   if (provider.id === home.snapshot.defaultTool.effectiveProviderId) return home.notice && { target: home.target, view: home.notice }
-  return provider.stateLabel === '未安装' ? { target: toTarget(provider), view: { status: 'missing' }, providerId: provider.id } : undefined
+  return provider.installable ? { target: toTarget(provider), view: { status: 'missing' }, providerId: provider.id } : undefined
 }
 
 interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'onOpenConversation' | 'onOpenPending' | 'onLeavePending'> {

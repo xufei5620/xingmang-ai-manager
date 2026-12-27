@@ -7,6 +7,7 @@ import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, Servic
 import type { ChatRoom } from './service-rooms'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
 import { previewOf, titleOf } from './service-text'
+import { isPlainSkillName, maxSkillsPerMessage } from './skill-names'
 
 export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
 
@@ -30,8 +31,9 @@ export function submission(value: ChatSendMessageInput, extra?: string): Submiss
   if (new Set(attachmentIds).size !== attachmentIds.length) reject('INVALID_INPUT')
   if (value.skillIds !== undefined) {
     if (!Array.isArray(value.skillIds)) reject('INVALID_INPUT')
-    if (value.skillIds.length) reject('SKILL_UNSUPPORTED')
+    if (value.skillIds.length > maxSkillsPerMessage || !value.skillIds.every(isPlainSkillName) || new Set(value.skillIds).size !== value.skillIds.length) reject('INVALID_INPUT')
   }
+  const skillIds = value.skillIds?.length ? [...value.skillIds] : undefined
   const { modelId, permissionMode, interactionMode, reasoningEffort, fastMode } = value
   for (const field of [modelId, permissionMode, interactionMode]) {
     if (field !== undefined && (typeof field !== 'string' || !field || field.length > 256)) reject('INVALID_INPUT')
@@ -45,10 +47,11 @@ export function submission(value: ChatSendMessageInput, extra?: string): Submiss
     text: value.text, modelId, reasoningEffort, permissionMode, interactionMode, fastMode,
   }
   const hash = createHash('sha256').update(JSON.stringify(input))
-  // A message without files keeps the fingerprint it always had.
+  // A message without files or skills keeps the fingerprint it always had.
   if (attachmentIds.length) hash.update('\0files' + JSON.stringify(attachmentIds))
+  if (skillIds) hash.update('\0skills' + JSON.stringify(skillIds))
   if (extra) hash.update('\0' + extra)
-  return { input, digest: hash.digest('hex'), attachmentIds }
+  return { input: { ...input, ...(skillIds ? { skillIds } : {}) }, digest: hash.digest('hex'), attachmentIds }
 }
 
 // Apart from every ordinary refusal: the message may or may not have reached
@@ -81,6 +84,12 @@ export function replay(previous: ChatSendReceipt, request: Submission): Accepted
   if (request.digest !== previous.digest) reject('INVALID_INPUT', '发送编号已用于其他内容，请核对后重试。')
   if (previous.status !== 'accepted') throw new UnconfirmedSend()
   return { accepted: true, conversationId: request.input.conversationId, turnId: previous.turnId, userMessageId: previous.userMessageId }
+}
+
+/** Without a number of the tool's own nothing is noted: rather a line too many on the screen than words of the customer missing. */
+function noteSkills(item: IndexedConversation, turnId: string | undefined, skillIds: readonly string[] | undefined): void {
+  if (!skillIds || !turnId || !validId(turnId) || item.skillTurns.some(turn => turn.turnId === turnId)) return
+  item.skillTurns.push({ turnId, skillIds: [...skillIds] })
 }
 
 export function journal(
@@ -118,7 +127,7 @@ export function journal(
   // As soon as dispatch becomes ambiguous, the pending receipt must survive.
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
-    details: { nativeSessionId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
+    details: { nativeSessionId?: string; nativeTurnId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
       if (status === 'opened') scope.check(lease)
@@ -127,6 +136,7 @@ export function journal(
       if (item.activeTurnId !== receipt.turnId || !pending || pending.turnId !== receipt.turnId ||
           pending.digest !== receipt.digest) reject('BACKEND_GUARD_BLOCKED')
       checkRoom(item, room)
+      noteSkills(item, details.nativeTurnId, request.input.skillIds)
       if (status === 'opened') {
         if (!details.nativeSessionId || (item.nativeSessionId && item.nativeSessionId !== details.nativeSessionId)) reject('BACKEND_GUARD_BLOCKED')
         item.nativeSessionId = details.nativeSessionId

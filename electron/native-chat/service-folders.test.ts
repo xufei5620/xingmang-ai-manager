@@ -50,7 +50,7 @@ function fixture() {
       ...result.data, conversationId: id, providerId: 'codex', title: '新对话', billingSourceKind: 'xingmang-account',
       projectLabel: null, modelId: null, nativeSessionId: null, reasoningEffort: null, permissionMode: 'ask',
       interactionMode: null, fastMode: null, updatedAt: now, createdAt: now, activeTurnId: null,
-      lastStopReason: null, titleSource: 'default', pinned: false, preview: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [], retiredRequests: '',
+      lastStopReason: null, titleSource: 'default', pinned: false, preview: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [], retiredRequests: '', skillTurns: [],
     }
     await store.update(xm, draft => { draft.conversations.push(item) })
     return item
@@ -252,6 +252,39 @@ describe('native chat project folders', () => {
     fs.renameSync(project, project + '-second')
     fs.mkdirSync(project)
     expect(await service.verify(xm, item)).toBe(false)
+  })
+
+  it('finds a chosen folder again to open it, as often as needed, and never uses the choice up', async () => {
+    const { service, project, select } = fixture()
+    const { folderId } = await select()
+    for (let i = 0; i < 2; i += 1) expect(service.locate(xm, folderId)).toEqual({ ok: true, data: project })
+    expect(await service.resolve(xm, folderId)).toMatchObject({ ok: true })
+  })
+
+  it('says whether a chosen folder is gone, closed to this user, swapped for another, or chosen too long ago', async () => {
+    const { service, project, select, state } = fixture()
+    const { folderId } = await select()
+    const said = () => {
+      const found = service.locate(xm, folderId)
+      return found.ok ? null : found.error.customerMessage
+    }
+    const denied = vi.spyOn(fs, 'opendirSync').mockImplementation(() => { throw Object.assign(new Error('denied'), { code: 'EPERM' }) })
+    expect(said()).toBe('没有权限打开这个文件夹，请换一个文件夹。')
+    denied.mockRestore()
+    fs.renameSync(project, project + '-moved')
+    expect(said()).toBe('这个文件夹已不存在，可能已改名、移走或删除，请重新选择。')
+    fs.mkdirSync(project)
+    expect(said()).toBe('无法使用这个项目文件夹，请重新选择。')
+    fs.rmdirSync(project)
+    fs.writeFileSync(project, '')
+    expect(said()).toBe('这个文件夹已不存在，可能已改名、移走或删除，请重新选择。')
+    fs.rmSync(project)
+    fs.renameSync(project + '-moved', project)
+    expect(said()).toBeNull()
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000)
+    expect(said()).toBe('这次选择已过期，请重新选择文件夹。')
+    state.lease = { ...xm, userId: 8 }
+    expect(service.locate(xm, folderId)).toMatchObject(switched)
   })
 
   it('follows a moved Desktop to where it really is, and applies every check there', async () => {

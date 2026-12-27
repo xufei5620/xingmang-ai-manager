@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { WebContentsView, type BrowserWindow, type Session, type WebContents, type WebContentsViewConstructorOptions } from 'electron'
 import { parseSingleByteRange, type ByteRange } from './byte-range'
 import { isolatedWindowArguments, isolatedWindowPreload, removeRealtimeCalls } from './isolated-window'
+import type { WorkShortcut } from './ui-bridge/core/works-contract'
+import { silenceLabel, takeOverWorkDialogs } from './work-dialogs'
 import { describeWorkFile, type WorkPackage } from './work-package'
+import { readWorkShortcut } from './work-shortcuts'
 import { watchWorkStorage, workHost, workPartition } from './work-storage'
 
 // 作品是 AI 写的、或者客户从别处拿来的网页，跟画布一样当成不可信的代码（I15）。它单独一层：preload 只拿走接口、什么都不给，
@@ -33,6 +36,8 @@ export interface WorkViewPlace {
 
 export interface WorkView {
   place(place: WorkViewPlace): void
+  /** 这会儿露着的画面，只在内存里。没露着、截不到是 null。 */
+  capture(): Promise<string | null>
   close(): void
 }
 
@@ -45,6 +50,8 @@ export interface WorkViewOptions {
   onFailed(reason: string): void
   /** 往这台电脑上存得太多，已经收掉。存进去的都还在。 */
   onStorageFull(): void
+  /** 客户在作品里按了星芒自己的快捷键。只有真的键盘按得出来，网页里的脚本造的按键到不了这里。 */
+  onShortcut(shortcut: WorkShortcut): void
 }
 
 type CreateView = (options: WebContentsViewConstructorOptions) => WebContentsView
@@ -58,6 +65,8 @@ const mediaPartition = `work-media-${randomUUID()}`
 
 const cornerRadius = 18
 const closeWaitMs = 1_000
+/** 4K 屏上整块截下来有好几兆，缩到这么宽就够垫着看了。 */
+const maximumPictureWidth = 2_560
 /** 连不上任何地方的代理。请求本来就在下面几道被拦掉了，漏过去的也走不出这台电脑。 */
 const deadProxy = 'socks5://127.0.0.1:9'
 
@@ -210,7 +219,7 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
       webSecurity: true,
       devTools: false,
       safeDialogs: true,
-      safeDialogsMessage: '不再显示这个作品的提示框',
+      safeDialogsMessage: silenceLabel,
       navigateOnDragDrop: false,
       spellcheck: false,
       autoplayPolicy: 'user-gesture-required',
@@ -227,12 +236,16 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
     const zoom = window.webContents.getZoomFactor()
     const { x, y, width, height } = place.bounds
     view.setBounds({ x: Math.round(x * zoom), y: Math.round(y * zoom), width: Math.round(width * zoom), height: Math.round(height * zoom) })
-    view.setVisible(ready && place.visible && width > 0 && height > 0)
+    const uncovered = place.visible && width > 0 && height > 0
+    view.setVisible(ready && uncovered)
+    // 还没打开完也算：网页一打开就弹框、等着回答的，答了才打开得完。
+    dialogs?.setShowing(uncovered)
   }
 
   function close(): void {
     if (closed) return
     closed = true
+    dialogs?.close()
     window.removeListener('closed', close)
     if (!window.isDestroyed()) {
       window.webContents.removeListener('did-start-navigation', closeWhenPageLeaves)
@@ -263,6 +276,16 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
 
   const takeOut = putInSession(session, { host, respondTo: createWorkResponder(host, content) })
   lockContents(contents, host)
+  const dialogs = takeOverWorkDialogs(contents, window)
+  contents.on('before-input-event', (event, input) => {
+    const shortcut = closed || !ready || !place.visible || window.isDestroyed() ? null : readWorkShortcut(input, process.platform, content.kind)
+    if (!shortcut) return
+    event.preventDefault()
+    if (input.isAutoRepeat) return
+    // 先把光标收回主界面，接着打的字是给星芒的，不能落进网页里。
+    window.webContents.focus()
+    options.onShortcut(shortcut)
+  })
   const stopWatching = session.storagePath === null ? () => undefined : watchWorkStorage(session.storagePath, () => {
     if (closed) return
     close()
@@ -296,6 +319,14 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
     place(next) {
       place = next
       apply()
+    },
+    async capture() {
+      if (closed || !ready || !place.visible) return null
+      // 窗口最小化时系统那边没有画面，会直接报错。
+      const image = await contents.capturePage().catch(() => null)
+      if (closed || !image || image.isEmpty()) return null
+      const fitted = image.getSize().width > maximumPictureWidth ? image.resize({ width: maximumPictureWidth }) : image
+      return `data:image/jpeg;base64,${fitted.toJPEG(88).toString('base64')}`
     },
     close,
   }

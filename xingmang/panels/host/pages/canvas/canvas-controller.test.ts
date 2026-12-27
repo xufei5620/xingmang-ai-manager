@@ -7,7 +7,7 @@ import { restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
 import { addNodes, createNode, removeNodes } from '../../../pages/canvas/board/board-model'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import type { ToastMessage } from '../../../ui/Toast'
-import { createCanvasController } from './canvas-controller'
+import { createCanvasController, needsFolder } from './canvas-controller'
 import type { CanvasApi } from './canvas-mapping'
 
 const sampleOptions: CanvasGenerationOptions = {
@@ -167,6 +167,120 @@ function shown(controller: Awaited<ReturnType<typeof open>>['controller']): (str
 }
 
 const draw: BoardGenerateRequest = { prompt: '一杯咖啡', linkedTexts: [], task: 'image', fromIds: [], referenceAssetIds: [], center: { x: 0, y: 0 } }
+
+describe('canvas controller, boards that could not be stored', () => {
+  const full = () => uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。')
+  const noFolder = () => uiErr('FOLDER_NOT_READY', '素材文件夹还不能用')
+
+  function write(controller: Awaited<ReturnType<typeof open>>['controller'], id: string): void {
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', id, { x: 0, y: 0 }, { text: id })], []) }))
+  }
+
+  it('keeps every one of them at hand, however many there are, until each is stored', async () => {
+    const { fake, controller, texts, nodes } = await open()
+    fake.service.createProject.mockImplementation(async () => full())
+    for (let index = 0; index < 15; index += 1) {
+      controller.board.create()
+      write(controller, `note-${index}`)
+      await settleWork()
+    }
+    expect(controller.countUnsaved()).toBe(15)
+    const [first] = controller.getState().unsaved
+    expect(controller.getState().unsaved).toHaveLength(15)
+    controller.board.open(first.key)
+    expect(nodes().map(({ id }) => id)).toEqual(['note-0'])
+    await controller.board.retrySave()
+    expect(texts().at(-1)).toBe('没有存上，请看看硬盘空间，再试一次。')
+
+    fake.service.createProject.mockImplementation(async ({ name = '画布' }) => uiOk({ projectId: fake.addProject(name), name, updatedAt: '2026-12-26T02:00:00.000Z', revision: 1, document: { nodes: [], edges: [] } }))
+    await controller.saveAll()
+    expect(controller.countUnsaved()).toBe(0)
+    expect(controller.getState().unsaved).toEqual([])
+    expect([...fake.projects.values()].map(({ document }) => document.nodes[0]?.id).sort()).toEqual(Array.from({ length: 15 }, (_, index) => `note-${index}`).sort())
+  })
+
+  it('counts a change as unsaved until it is on the disk, and never an empty new board', async () => {
+    const { fake, controller } = await open()
+    controller.board.create()
+    expect(controller.countUnsaved()).toBe(0)
+    let finish = () => undefined as void
+    const save = fake.service.saveProject.getMockImplementation()!
+    fake.service.saveProject.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return save(input)
+    })
+    write(controller, 'note')
+    expect(controller.countUnsaved()).toBe(1)
+    await settleWork()
+    expect(fake.service.saveProject).toHaveBeenCalledOnce()
+    expect(controller.countUnsaved()).toBe(1)
+    finish()
+    await settleWork()
+    expect(controller.countUnsaved()).toBe(0)
+  })
+
+  it('asks for a folder first, and opens as usual once there is one', async () => {
+    const fake = createFakeCanvas()
+    const overview = fake.service.getOverview.getMockImplementation()!
+    let folderReady = false
+    fake.service.getOverview.mockImplementation(async () => {
+      const result = await overview()
+      return result.ok ? uiOk({ ...result.data, folderReady }) : result
+    })
+    const notify = vi.fn()
+    const controller = createCanvasController({ notify })
+    controller.connect(fake.service)
+    await settleWork()
+    expect(needsFolder(controller.getState())).toBe(true)
+    controller.open('image')
+    expect(needsFolder(controller.getState())).toBe(true)
+    // 没有地方存的时候，列表读了也是报错，不去读。
+    expect(fake.service.listProjects).not.toHaveBeenCalled()
+    folderReady = true
+    await controller.checkFolder()
+    expect(needsFolder(controller.getState())).toBe(false)
+    expect(fake.service.listProjects).toHaveBeenCalled()
+  })
+
+  it('keeps showing a board that is being drawn when the folder goes away, but starts nothing new', async () => {
+    const { fake, controller } = await open()
+    controller.board.create()
+    write(controller, 'note')
+    await settleWork()
+    fake.service.saveProject.mockImplementation(async () => noFolder())
+    write(controller, 'later')
+    await settleWork()
+    expect(needsFolder(controller.getState())).toBe(false)
+    await controller.board.retrySave()
+    expect(needsFolder(controller.getState())).toBe(true)
+    controller.open('board')
+    expect(needsFolder(controller.getState())).toBe(false)
+    controller.open('all')
+    expect(needsFolder(controller.getState())).toBe(true)
+    controller.board.create()
+    expect(needsFolder(controller.getState())).toBe(true)
+  })
+
+  it('stores a board under its own name in the new folder when the old one is gone for good', async () => {
+    const { fake, controller, nodes } = await open()
+    const projectId = fake.addProject('海报')
+    controller.board.open(projectId)
+    await settleWork()
+    fake.projects.delete(projectId)
+    const save = fake.service.saveProject.getMockImplementation()!
+    fake.service.saveProject.mockImplementation(async (input) => fake.projects.has(input.projectId) ? save(input) : uiErr('NOT_FOUND', '没有找到这个画布，可能已经删掉了。'))
+    write(controller, 'note')
+    await settleWork()
+    expect([...fake.projects.values()].map(({ name, document }) => [name, document.nodes.length])).toEqual([['海报', 1]])
+    expect(controller.countUnsaved()).toBe(0)
+    expect(nodes()).toHaveLength(1)
+    // 以后都存到新的那一份。
+    write(controller, 'more')
+    await settleWork()
+    expect(fake.service.createProject).toHaveBeenCalledOnce()
+    expect([...fake.projects.values()][0].document.nodes).toHaveLength(2)
+  })
+})
 
 describe('canvas controller, boards', () => {
   it('creates no file for a board nothing was put on, then saves the first change once', async () => {

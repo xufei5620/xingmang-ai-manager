@@ -6,7 +6,7 @@ import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
 import type { WorksDomainEvent, WorksOverview } from '../../ui-bridge/core/works-contract'
 import { worksDomain } from '../../ui-bridge/domains/works'
 import { buildWorkStorageKey } from '../../work-storage'
-import type { MediaWorkContent, WebWorkContent, WorkViewOptions } from '../../work-view'
+import type { MediaWorkContent, WebWorkContent, WorkView, WorkViewOptions } from '../../work-view'
 import { createDomainFixture, deferred } from './domain-fixture.test-support'
 import { createWorksRuntime, titleOfAsset, type WorksDependencies } from './works'
 import { createWorksStore, listWorksAccounts, parseWorksList } from './works-store'
@@ -27,7 +27,7 @@ describe('works domain', () => {
   afterEach(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
 
   function createFixture(overrides: Partial<WorksDependencies> = {}) {
-    const views: Array<{ options: WorkViewOptions; place: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> }> = []
+    const views: Array<{ options: WorkViewOptions; place: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>; capture: ReturnType<typeof vi.fn<WorkView['capture']>> }> = []
     const data = path.join(root, 'data')
     fs.mkdirSync(data, { recursive: true })
     const readMedia = vi.fn<WorksDependencies['readMedia']>(async (_userId, _kind, _assetId, select) => {
@@ -45,7 +45,7 @@ describe('works domain', () => {
       deleteStorage,
       choose: async () => null,
       openView(options) {
-        const view = { options, place: vi.fn(), close: vi.fn() }
+        const view = { options, place: vi.fn(), close: vi.fn(), capture: vi.fn<WorkView['capture']>(async () => 'data:image/jpeg;base64,AA==') }
         views.push(view)
         return view
       },
@@ -207,6 +207,42 @@ describe('works domain', () => {
     await vi.waitFor(() => expect(fixture.views).toHaveLength(1))
     fixture.views[0].options.onStorageFull()
     expect(fixture.viewEvents()).toMatchObject([{ workId, state: 'failed', message: '这个作品存的内容太多，已关闭。填写的内容还在' }])
+  })
+
+  it('gives a picture of the open work only while the account it belongs to is signed in, and never logs it', async () => {
+    const fixture = createFixture({ choose: async () => writePage() })
+    const none = { ok: true, data: { picture: null } }
+    expect(await fixture.call('captureWork')).toEqual(none)
+    const workId = await importPage(fixture)
+    await fixture.call('openWork', { workId, ...place })
+    await vi.waitFor(() => expect(fixture.views).toHaveLength(1))
+    expect(await fixture.call('captureWork')).toEqual({ ok: true, data: { picture: 'data:image/jpeg;base64,AA==' } })
+
+    // 截的这一会儿点了切换账号。
+    const slow = deferred<string | null>()
+    fixture.views[0].capture.mockReturnValueOnce(slow.promise)
+    const asked = fixture.call('captureWork')
+    await vi.waitFor(() => expect(fixture.views[0].capture).toHaveBeenCalledTimes(2))
+    fixture.beginSwitch()
+    slow.resolve('data:image/jpeg;base64,BB==')
+    expect(JSON.stringify(await asked)).not.toContain('base64')
+    fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 3 })
+    expect(await fixture.call('captureWork')).toEqual(none)
+    expect(fixture.views[0].capture).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify([fixture.runtimeLog.log.mock.calls, fixture.runtimeLog.exception.mock.calls])).not.toContain('base64')
+  })
+
+  it('passes on a shortcut pressed inside the open work, and none from a work that is no longer the one open', async () => {
+    const fixture = createFixture({ choose: async () => writePage() })
+    const workId = await importPage(fixture)
+    await fixture.call('openWork', { workId, ...place })
+    await vi.waitFor(() => expect(fixture.views).toHaveLength(1))
+    fixture.views[0].options.onShortcut('settings')
+    const shortcuts = () => (fixture.events() as WorksDomainEvent[]).filter((event) => event.type === 'shortcut')
+    expect(shortcuts()).toEqual([{ type: 'shortcut', workId, shortcut: 'settings', sessionRevision: 1 }])
+    await fixture.call('closeWork')
+    fixture.views[0].options.onShortcut('search')
+    expect(shortcuts()).toHaveLength(1)
   })
 
   it('says plainly why a folder cannot be used and keeps raw errors to itself', async () => {

@@ -15,7 +15,7 @@ use crate::protocol::{
     self, BeginParams, CaptureParams, ClickParams, Confirmation, Control, Direction, Expectation, Failure, HelloParams, HotkeyParams, NoParams, Observation, ObserveParams, Operation, Owner, Payload,
     Place, Rect, Request, Role, ScrollParams, Session, Target, TreeParams, TypeParams, Window, clip, clip_middle,
 };
-use crate::rules::{self, Act, Aim, Risk};
+use crate::rules::{self, Act, Aim, Dialog, Risk};
 
 /// 打字一段一段来，每段之间都能停。段太长，叫停以后还排在对方软件里的字就多。
 const UNITS_AT_ONCE: usize = 16;
@@ -114,14 +114,17 @@ struct Row {
 }
 
 impl Row {
-    /// 报给主进程认是不是同一行用的记号。没读全的、什么都没写的认不出来，给 `None`。
-    fn mark(&self) -> Option<String> {
+    /// 报给主进程的：给客户看的那段字，和没有截短的整行的摘要，点头以后照它核还是不是这一行。没读全的、截完什么都没写的没有摘要：
+    /// 有摘要的一定写着字，主进程照这个核，对不上的整条不认。
+    fn tell(&self) -> (String, Option<String>) {
+        let shown = if self.whole { clip(&self.shown, protocol::ROW_LENGTH) } else { String::new() };
         let half = |part: u8| {
             let mut hasher = DefaultHasher::new();
             (part, &self.all).hash(&mut hasher);
             hasher.finish()
         };
-        (self.whole && !self.shown.is_empty()).then(|| format!("{:016x}{:016x}", half(0), half(1)))
+        let digest = (!shown.is_empty()).then(|| format!("{:016x}{:016x}", half(0), half(1)));
+        (shown, digest)
     }
 
     /// 是不是还写着原来那些。那时候读全了的，现在也要读全、一样都不差；没读全的，比两次都读到了的那一段。
@@ -227,6 +230,16 @@ fn describe<Node>(element: &Element<Node>, reference: String, depth: u32) -> Con
     }
 }
 
+/// 弹出来的小窗口。没有小窗口、主窗口自己就是系统的对话框的，也算。
+fn dialog_window(seen: &Observation) -> Option<&Window> {
+    seen.popup.as_ref().or_else(|| (seen.window.window_class == DIALOG).then_some(&seen.window))
+}
+
+/// 点的时候拿去判的弹窗。按键时要换成光标停着的那个在不在里面。
+fn dialog_of(seen: &Observation) -> Dialog<'_> {
+    Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog }
+}
+
 /// 主进程核的是哪个控件，现在就得还是它。
 fn check_expected(expected: Option<&Expectation>, found: Option<&Control>) -> Result<(), Failure> {
     match (expected, found) {
@@ -292,10 +305,18 @@ fn is_line_around<Node>(around: &Element<Node>, inside: &Element<Node>) -> bool 
     around.height.saturating_mul(2) <= inside.height.saturating_mul(3)
 }
 
+/// 从要点的那个往外看到的按钮。`unread` 是看到一半对方不回话，再往外还有没有不知道。
+struct Around<Node> {
+    found: Option<Element<Node>>,
+    unread: bool,
+    /// 中间隔着没有名字的按钮：点的是那个没名字的，`found` 只是装着它。
+    unnamed: bool,
+}
+
 /// 为什么要点那里：办那件事（连同客户点头点的是哪一种、主进程看到外面是哪个按钮、弹窗里写着什么），还是只为了把光标放进去。
 #[derive(Clone, Copy)]
 enum Purpose<'a> {
-    Press { confirmed: Option<Confirmation>, around: Option<&'a Expectation>, dialog: Option<&'a str> },
+    Press { confirmed: Option<Confirmation>, around: Option<&'a Expectation>, around_unread: bool, dialog: Dialog<'a> },
     Write,
 }
 
@@ -620,10 +641,15 @@ impl<D: Desktop> Operator<D> {
             web_address: Some(String::new()),
             control: None,
             around: None,
+            unnamed_between: false,
+            around_unread: false,
             row: None,
-            row_mark: None,
+            row_digest: None,
             focused: None,
             dialog_text: None,
+            dialog_unread: false,
+            control_in_dialog: false,
+            focused_in_dialog: false,
         };
         if rules::check_outside(target, session, &seen.window, seen.popup.as_ref(), self.host_directory.as_deref()).is_err() {
             return Ok(Look::from_outside(seen));
@@ -660,14 +686,25 @@ impl<D: Desktop> Operator<D> {
         let focused = self.desktop.focused(target.process_id);
         let itself = self.window_itself(&seen.window);
         let row = control.as_ref().and_then(|control| self.read_row(control, itself.as_ref()));
-        seen.row = row.as_ref().map(|row| if row.whole { clip(&row.shown, protocol::ROW_LENGTH) } else { String::new() });
-        seen.row_mark = row.as_ref().and_then(Row::mark);
+        if let Some((shown, digest)) = row.as_ref().map(Row::tell) {
+            seen.row = Some(shown);
+            seen.row_digest = digest;
+        }
         seen.control = aimed.and_then(|aimed| control.as_ref().map(|control| self.describe_shown(control, aimed.reference.clone(), itself.as_ref())));
         seen.focused = focused.as_ref().map(|focused| self.describe_shown(focused, "f1".into(), itself.as_ref()));
         // 读弹窗里的字可能要一两秒。这之后控件都要再读一遍才能动。
-        seen.dialog_text = self.read_dialog(&seen);
-        let around = control.as_ref().and_then(|control| self.look_around(control, itself.as_ref(), seen.dialog_text.as_deref()));
-        seen.around = around.as_ref().map(describe_around);
+        if let Some((text, unread)) = self.read_dialog(&seen) {
+            seen.dialog_text = Some(text);
+            seen.dialog_unread = unread;
+            seen.control_in_dialog = row.is_none() && control.as_ref().is_some_and(|control| self.is_in_dialog(&seen, control));
+            seen.focused_in_dialog = focused.as_ref().is_some_and(|focused| self.is_in_dialog(&seen, focused) && self.read_row(focused, itself.as_ref()).is_none());
+        }
+        if let Some(control) = &control {
+            let around = self.look_around(control, itself.as_ref(), dialog_of(&seen));
+            seen.around = around.found.as_ref().map(describe_around);
+            seen.unnamed_between = around.unnamed;
+            seen.around_unread = around.unread;
+        }
         Ok(Look { seen, control, focused, itself, row })
     }
 
@@ -691,34 +728,41 @@ impl<D: Desktop> Operator<D> {
     ///
     /// 自己画的一整块、跟按钮差不多大的框框也算按钮，不过只在要点的本来就说不清是什么的时候才算，隔着别的东西的也不算：
     /// 整页都是画出来的软件，页面叫“付款单”，里面的输入框、列表照样要能点。隔了一层框框的，再往外也只认跟按钮差不多大的。
-    fn look_around(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>, dialog: Option<&str>) -> Option<Element<D::Node>> {
+    ///
+    /// 真的按钮没有名字的，说不出办什么事，接着往外找有名字的：带小箭头的按钮，箭头左边那一半就常常没有名字。
+    fn look_around(&mut self, control: &Element<D::Node>, itself: Option<&D::Node>, dialog: Dialog) -> Around<D::Node> {
+        let mut told = Around { found: None, unread: false, unnamed: false };
         if check_inside(control.role).is_err() {
-            return None;
+            return told;
         }
         let inside = describe(control, String::new(), 0);
         let mut drawn = is_drawn(control.role) || matches!(control.role, Role::Text | Role::Image);
         let mut boxed = false;
+        let mut unnamed = false;
         let weigh = |around: &Element<D::Node>| rules::weigh_around(&describe_around(around), Some(&inside), dialog);
-        let mut gravest: Option<Element<D::Node>> = None;
         let mut at = self.desktop.parent(&control.node);
         for _ in 0..MAX_LAYERS {
+            // 到头了，外面没有别的；对方不回话的不一样，外面是不是还有按钮不知道。
+            told.unread = at.is_err();
             let Ok(Some(around)) = at else { break };
             // 主窗口外面就是桌面了。
             if itself.is_some_and(|itself| self.desktop.same(itself, &around.node)) {
                 break;
             }
-            let button = matches!(around.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Link);
+            let button = rules::is_button(around.role);
             boxed |= around.role == Role::Container;
             drawn = drawn && matches!(around.role, Role::Custom | Role::Image | Role::Text | Role::Container) && (!boxed || is_button_around(&around, control));
-            if (button || drawn) && gravest.as_ref().is_none_or(|gravest| weigh(&around) > weigh(gravest) || (button && weigh(gravest) == 0)) {
-                gravest = Some(around.clone());
+            if (button || drawn) && told.found.as_ref().is_none_or(|gravest| weigh(&around) > weigh(gravest) || (button && weigh(gravest) == 0)) {
+                told.found = Some(around.clone());
+                told.unnamed = unnamed;
             }
-            if button {
+            unnamed |= button;
+            if rules::is_named_button(around.role, &around.name) {
                 break;
             }
             at = self.desktop.parent(&around.node);
         }
-        gravest
+        told
     }
 
     /// 要点的那个在哪一行里，那一行写着什么。不在一行里的给 `None`，说不准在不在的算没读全。
@@ -751,11 +795,17 @@ impl<D: Desktop> Operator<D> {
 
     /// 给客户看的，里面有字就用里面的，没有才用它自己的：有的软件一格的名字写成“第 2 列”，真正的字在里面。拿来比的，看过的都算。
     fn read_cells(&mut self, element: &Element<D::Node>, depth: u32, reading: &mut Reading) {
-        // 按钮、勾选框、图标是给这一行用的，不是这一行写着什么。
-        if matches!(
-            element.role,
-            Role::Button | Role::SplitButton | Role::MenuItem | Role::CheckBox | Role::RadioButton | Role::Tab | Role::Header | Role::Slider | Role::ScrollBar | Role::Image | Role::Password
-        ) {
+        let value = element.value.as_deref().filter(|value| !value.trim().is_empty());
+        let name = Some(element.name.as_str()).filter(|name| !name.trim().is_empty());
+        let told = format!("{}\u{1f}{}", name.unwrap_or_default(), value.unwrap_or_default());
+        // 按钮、勾选框、图标是给这一行用的，不是这一行写着什么，不给客户看。勾选框和图标上的字分得出是不是同一行，拿来比。
+        if matches!(element.role, Role::CheckBox | Role::RadioButton | Role::Image) {
+            if value.is_some() || name.is_some() {
+                reading.all.push(told);
+            }
+            return;
+        }
+        if matches!(element.role, Role::Button | Role::SplitButton | Role::MenuItem | Role::Tab | Role::Header | Role::Slider | Role::ScrollBar | Role::Password) {
             return;
         }
         reading.stopped |= reading.visited == MAX_ROW_ELEMENTS;
@@ -763,18 +813,18 @@ impl<D: Desktop> Operator<D> {
             return;
         }
         reading.visited += 1;
-        let value = element.value.as_deref().filter(|value| !value.trim().is_empty());
-        let name = Some(element.name.as_str()).filter(|name| !name.trim().is_empty());
         // 同一个数写在“借方”还是“贷方”那一格，差别就在空着的是哪一格。
         if value.is_some() || name.is_some() || is_grid(element.role) {
-            reading.all.push(format!("{}\u{1f}{}", name.unwrap_or_default(), value.unwrap_or_default()));
+            reading.all.push(told);
         }
         let before = reading.shown.len();
         // 树上的一级，名字就是它写着的字；里面可能装着成千上万个下一级，不去数。
         let holds = matches!(element.role, Role::Container | Role::Custom | Role::Cell | Role::ListItem | Role::DataItem) || (element.role == Role::TreeItem && name.is_none());
         // 一格自己有值的，就是它写着的字，不用再往里问。一行自己的值靠不住，有的只写着第几行。
-        if holds && (depth == 0 || value.is_none()) && depth < MAX_ROW_DEPTH {
+        if holds && (depth == 0 || value.is_none()) {
             match if self.gate.now() > reading.deadline { None } else { self.desktop.children(&element.node) } {
+                // 再往里还有东西的不看了，也就没读全。
+                Some(children) if depth == MAX_ROW_DEPTH => reading.stopped |= !children.is_empty(),
                 Some(children) => {
                     // 一行下面还展开着几行的，那几行是别的行。
                     let has_cells = children.iter().any(|child| child.role == Role::Cell);
@@ -790,15 +840,17 @@ impl<D: Desktop> Operator<D> {
         }
     }
 
-    /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。
-    fn read_dialog(&mut self, seen: &Observation) -> Option<String> {
-        let window = seen.popup.as_ref().or_else(|| (seen.window.window_class == DIALOG).then_some(&seen.window))?;
+    /// 弹窗里写了什么，用来分清“确定”是确定什么。标题也算进去。控件太多、有一块不回话、字太多发不完的，另说一声没读全。
+    fn read_dialog(&mut self, seen: &Observation) -> Option<(String, bool)> {
+        let window = dialog_window(seen)?;
         let mut parts = vec![window.title.clone()];
         let mut waiting: Vec<Element<D::Node>> = self.desktop.root(&window.window_id).into_iter().collect();
+        let mut unread = waiting.is_empty();
         let mut visited = 0;
         while let Some(element) = waiting.pop() {
             visited += 1;
             if visited > MAX_DIALOG_ELEMENTS {
+                unread = true;
                 break;
             }
             if visited > 1 && matches!(element.role, Role::Text | Role::Container | Role::Custom) {
@@ -807,11 +859,21 @@ impl<D: Desktop> Operator<D> {
             }
             // 按钮上的字是它自己的名字，不是弹窗在问什么。
             if check_inside(element.role).is_ok() {
-                waiting.extend(self.desktop.children(&element.node).unwrap_or_default().into_iter().rev());
+                match self.desktop.children(&element.node) {
+                    Some(children) => waiting.extend(children.into_iter().rev()),
+                    None => unread = true,
+                }
             }
         }
         parts.retain(|part| !part.trim().is_empty());
-        Some(clip(&parts.join(" "), protocol::DIALOG_LENGTH))
+        let text = parts.join(" ");
+        Some((clip(&text, protocol::DIALOG_LENGTH), unread || text.encode_utf16().count() > protocol::DIALOG_LENGTH))
+    }
+
+    /// 一层层往外，外面是这个弹窗的才算在里面。不能看位置：弹窗后面、主窗口上的按钮也在那一块。
+    fn is_in_dialog(&mut self, seen: &Observation, element: &Element<D::Node>) -> bool {
+        let root = dialog_window(seen).and_then(|window| self.desktop.root(&window.window_id));
+        root.is_some_and(|root| self.desktop.within(&element.node, &root.node))
     }
 
     /// 看一眼、核一遍，还要跟 AI 看的时候一样：前面没有多出来、少掉小窗口。
@@ -922,8 +984,12 @@ impl<D: Desktop> Operator<D> {
         let row = now.as_ref().and_then(|now| self.read_row(now, held.itself));
         self.check_first(held.place, now.as_ref(), row.as_ref())?;
         let around = match purpose {
-            Purpose::Press { around: expected, dialog, .. } => {
-                let found = now.as_ref().and_then(|now| self.look_around(now, held.itself, dialog));
+            Purpose::Press { around: expected, around_unread, dialog, .. } => {
+                let Around { found, unread, .. } = now.as_ref().map_or(Around { found: None, unread: false, unnamed: false }, |now| self.look_around(now, held.itself, dialog));
+                // 核的时候往外看全了、现在又看不全的，外面可能换了按钮。
+                if unread && !around_unread {
+                    return Err(Failure::ControlChanged);
+                }
                 check_around(expected, found.as_ref().map(describe_around).as_ref())?;
                 expected.zip(found)
             }
@@ -999,12 +1065,12 @@ impl<D: Desktop> Operator<D> {
         check_expected(params.expect.as_ref(), seen.control.as_ref())?;
         check_around(params.around.as_ref(), seen.around.as_ref())?;
         check_enabled(seen.control.as_ref())?;
-        let act = Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), count: params.count, dialog: seen.dialog_text.as_deref() };
+        let act = Act::Click { control: seen.control.as_ref(), around: seen.around.as_ref(), around_unread: seen.around_unread, count: params.count, dialog: dialog_of(&seen) };
         rules::check_confirmation(rules::classify(&act), params.confirmed)?;
         let layout = Layout::of(&seen);
         let held = Held { place: &params.at, aimed: &aimed, control: control.as_ref(), itself: itself.as_ref(), layout: &layout };
         // 读弹窗里的字花掉的那一会儿，外面的按钮也可能换了，所以连它一起再看一遍。
-        let point = self.check_landing(&held, Purpose::Press { confirmed: params.confirmed, around: params.around.as_ref(), dialog: seen.dialog_text.as_deref() })?;
+        let point = self.check_landing(&held, Purpose::Press { confirmed: params.confirmed, around: params.around.as_ref(), around_unread: seen.around_unread, dialog: dialog_of(&seen) })?;
         self.gate.spend(seq)?;
         self.press_at(seq, target, &layout, point, params.count)?;
         self.forget();
@@ -1029,7 +1095,7 @@ impl<D: Desktop> Operator<D> {
         };
         let Look { seen, focused, .. } = self.verify(target, None, Aim::Input { pointed: false }, Some(&popup))?;
         check_expected(params.expect.as_ref(), seen.focused.as_ref())?;
-        rules::check_confirmation(rules::classify(&Act::Key { effect, focused: seen.focused.as_ref(), dialog: seen.dialog_text.as_deref() }), params.confirmed)?;
+        rules::check_confirmation(rules::classify(&Act::Key { effect, focused: seen.focused.as_ref(), dialog: Dialog { inside: seen.focused_in_dialog, ..dialog_of(&seen) } }), params.confirmed)?;
         self.gate.spend(seq)?;
         // 上面核的是哪个控件，按下去之前光标就还得在哪个上面。
         self.send(seq, target, &Last { layout: &Layout::of(&seen), point: None, cursor: Cursor::Still(focused.as_ref()) }, &press(&keys))?;
@@ -1074,13 +1140,16 @@ impl<D: Desktop> Operator<D> {
 
     /// 滚轮在它身上转，会直接把里面的值换掉：下拉框、数字框、滑块，和它们里面的字、小按钮。
     /// 单行输入框也算：有的数字框，两个小箭头跟它并排放着，从它身上看不出来。
-    /// 已经放下来的那一列不算，在那里转只是往下翻。
+    /// 已经放下来的那一列不算，在那里转只是往下翻。往外看时对方不回话的，说不准是不是，不转。
     fn changes_by_wheel(&mut self, element: Element<D::Node>) -> bool {
         let mut at = Some(element);
         for _ in 0..MAX_AROUND {
             match at {
                 Some(Element { role: Role::ComboBox | Role::Spinner | Role::Slider | Role::Edit, .. }) => return true,
-                Some(Element { role: Role::Text | Role::Image | Role::Button | Role::Custom, node, .. }) => at = self.desktop.parent(&node).ok().flatten(),
+                Some(Element { role: Role::Text | Role::Image | Role::Button | Role::Custom, node, .. }) => match self.desktop.parent(&node) {
+                    Ok(around) => at = around,
+                    Err(Unanswered) => return true,
+                },
                 _ => return false,
             }
         }
