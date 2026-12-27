@@ -16,6 +16,7 @@ import {
 } from './recovery-media-root'
 import { mediaRootManifestDocument, mediaRootMarkerName, readMediaRootDocument } from './media-root-registry'
 import { readRecoveryIndex } from './recovery-record-index'
+import { localPathPresentSync } from './safe-local-data'
 
 // File managers leave these in a folder as soon as someone looks at it.
 const FOLDER_NOISE = new Set(['.ds_store', 'desktop.ini', 'thumbs.db'])
@@ -40,6 +41,15 @@ export function accountScope(session: Pick<RecoverySession, 'owner'>): string {
 
 export function mediaRootTablePath(session: Pick<RecoverySession, 'owner' | 'userData'>): string {
   return path.join(registryDirectory(session), 'roots.json')
+}
+
+/** A move under way, or one that stopped halfway. Until it is finished or cancelled no folder can be opened. */
+export function isMediaRootMoving(session: Pick<RecoverySession, 'owner' | 'userData'>): boolean {
+  try {
+    return localPathPresentSync(path.join(registryDirectory(session), 'transaction.json'))
+  } catch {
+    return false
+  }
 }
 
 /**

@@ -12,6 +12,7 @@ export function nameFailure(failure: CanvasFailure, name: string): CanvasFailure
 }
 
 export const canvasMessages = {
+  folderMoving: '正在更换素材文件夹，请稍等。一直没换好的，请到「设置 › 数据隐私」看一下。',
   folderNotReady: '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。',
   readFailed: '没有读出来，请稍后再试。',
   writeFailed: '没有存上，请看看硬盘空间，再试一次。',

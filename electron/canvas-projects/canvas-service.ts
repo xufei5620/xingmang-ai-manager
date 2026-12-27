@@ -211,7 +211,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (!account.isCurrent()) throw new Error('账号正在切换')
       if (error instanceof CanvasFailure) return failure(error.code, error.message)
       options.log?.(`canvas.${action}.failed`, error)
-      if (!await folderReady(account)) return failure('FOLDER_NOT_READY', canvasMessages.folderNotReady)
+      if (!await folderReady(account)) {
+        return failure('FOLDER_NOT_READY', account.folder.isMoving() ? canvasMessages.folderMoving : canvasMessages.folderNotReady)
+      }
       return failure(fallback, fallback === 'READ_FAILED' ? canvasMessages.readFailed : canvasMessages.writeFailed)
     }
   }

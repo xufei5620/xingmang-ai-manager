@@ -871,6 +871,22 @@ describe('canvas service: account and folder', () => {
     expect(dataOf(await service.listProjects())).toHaveLength(1)
   })
 
+  it('says that the folder is being moved instead of calling it unusable, and saves once the move is over', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const { projectId, revision } = dataOf(await service.createProject({ name: '海报' }))
+    const transaction = path.join(fixture.userData, 'media-roots', 'v1', 'xm-account', 'user-7', 'transaction.json')
+    fs.writeFileSync(transaction, '{}')
+    const save = () => service.saveProject({ projectId, baseRevision: revision, document: { nodes: [], edges: [] } })
+    expect(await save()).toMatchObject({
+      ok: false, error: { code: 'FOLDER_NOT_READY', retryable: true, customerMessage: '正在更换素材文件夹，请稍等。一直没换好的，请到「设置 › 数据隐私」看一下。' },
+    })
+    fs.unlinkSync(transaction)
+    dataOf(await save())
+    fs.renameSync(fixture.account(), `${fixture.account()}-away`)
+    expect(await save()).toMatchObject({ ok: false, error: { customerMessage: '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。' } })
+  })
+
   it('leaves no listener behind after it is disposed', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()
