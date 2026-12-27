@@ -52,6 +52,13 @@ export interface Dictation {
   cancel(): void
 }
 
+/** 正在说的那半句，识别过一次的结果。 */
+interface Preview {
+  readonly text: string
+  /** 识别到这半句的哪里为止。 */
+  readonly samples: number
+}
+
 interface SpokenPhrase {
   readonly audio: Float32Array
   readonly text: string
@@ -77,7 +84,8 @@ export function createDictation(options: DictationOptions): Dictation {
   let committed = ''
   let span: SpokenPhrase[] = []
   let spanSamples = 0
-  let preview = ''
+  /** 正在说的那半句每次识别出来的字，只留有字的。最后一个就是客户现在看见的。 */
+  let previews: Preview[] = []
   let previewedSamples = 0
   let previewStep = Math.round(previewSeconds * speechSampleRate)
   let reported = ''
@@ -122,9 +130,13 @@ export function createDictation(options: DictationOptions): Dictation {
     }
   }
 
+  function previewText(): string {
+    return previews.at(-1)?.text ?? ''
+  }
+
   function report(): void {
     if (closed) return
-    const text = limitTranscript([...span.map((phrase) => phrase.text), preview].reduce(joinSpokenText, committed))
+    const text = limitTranscript([...span.map((phrase) => phrase.text), previewText()].reduce(joinSpokenText, committed))
     if (text === reported) return
     reported = text
     options.onText(text)
@@ -144,35 +156,43 @@ export function createDictation(options: DictationOptions): Dictation {
     spanSamples = 0
   }
 
-  async function addPhrase(audio: Float32Array): Promise<void> {
+  /** continues：说得太长断开的，后面那半句还接着说。 */
+  async function addPhrase(audio: Float32Array, continues: boolean): Promise<void> {
     if (spanSamples + audio.length > spanSeconds * speechSampleRate) await commitSpan()
     if (closed) return
-    const text = await decode(audio)
+    const decoded = await decode(audio)
     if (closed) return
+    const shown = previewText()
+    // 识别到断口后面去了的那几次，多出来的字是后半句的，算在前半句里会出两遍。
+    const seen = continues ? previews.filter((preview) => preview.samples <= audio.length).at(-1)?.text ?? '' : shown
     // 停顿以后再识别一遍，反而什么都没出来时，留着客户已经看见的那几个字。
-    span.push({ audio, text: text || preview, settled: true })
+    const text = decoded || seen
+    span.push({ audio, text, settled: true })
     spanSamples += audio.length
-    preview = ''
+    const later = continues && shown.startsWith(text) ? shown.slice(text.length) : ''
+    previews = later ? [{ text: later, samples: previewedSamples - audio.length }] : []
     previewedSamples = 0
     report()
   }
 
   async function route(probabilities: readonly number[]): Promise<void> {
-    const phrases: Float32Array[] = []
+    const phrases: Array<{ readonly audio: Float32Array; readonly continues: boolean }> = []
     let heard = false
     let offset = 0
     for (const probability of probabilities) {
       const end = Math.min(unscored.length, offset + detector.frameSamples)
       if (end === offset) break
-      phrases.push(...cutter.push(unscored.subarray(offset, end), probability))
+      for (const audio of cutter.push(unscored.subarray(offset, end), probability)) {
+        phrases.push({ audio, continues: cutter.current() !== null })
+      }
       heard ||= probability >= 0.5
       offset = end
     }
     unscored = unscored.slice(offset)
     if (heard) options.onSpeech()
-    for (const phrase of phrases) {
+    for (const { audio, continues } of phrases) {
       if (closed) return
-      await addPhrase(phrase)
+      await addPhrase(audio, continues)
     }
   }
 
@@ -204,11 +224,13 @@ export function createDictation(options: DictationOptions): Dictation {
 
   async function previewOpenPhrase(): Promise<boolean> {
     const open = cutter.current()
+    // 开头那一大段没人说话，丢掉了：剩下的比上次识别时还短，从头数。
+    if (open && open.length < previewedSamples) previewedSamples = 0
     if (!open || open.length - previewedSamples < previewStep) return false
     previewedSamples = open.length
     const text = await decode(open)
     if (closed) return false
-    if (text) preview = text
+    if (text) previews.push({ text, samples: open.length })
     report()
     return true
   }
@@ -230,9 +252,9 @@ export function createDictation(options: DictationOptions): Dictation {
     if (rest) {
       if (spanSamples + rest.length > spanSeconds * speechSampleRate) await commitSpan()
       if (closed) return committed
-      span.push({ audio: rest, text: preview, settled: false })
+      span.push({ audio: rest, text: previewText(), settled: false })
     }
-    preview = ''
+    previews = []
     await commitSpan()
     return committed
   }

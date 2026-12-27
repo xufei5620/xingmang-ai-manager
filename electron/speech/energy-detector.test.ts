@@ -55,6 +55,8 @@ interface SpeechShape {
   readonly wordsApart: number
   readonly gapSeconds: number
   readonly breathEverySeconds: number
+  /** 越大，每个字里响的那一下越短。缺省是 1。 */
+  readonly sharpness?: number
 }
 
 /** 像说话那样起落的声音：一秒四五个字，词和词之间有一点空，隔几秒换一口气。 */
@@ -67,7 +69,7 @@ function speech(seconds: number, level: number, shape: SpeechShape, random: () =
     const pitch = 110 + 60 * random()
     for (let step = 0; step < length && index < audio.length; step += 1, index += 1) {
       const phase = 2 * Math.PI * pitch * index / speechSampleRate
-      const envelope = shape.dip + (1 - shape.dip) * Math.sin(Math.PI * step / length)
+      const envelope = shape.dip + (1 - shape.dip) * Math.sin(Math.PI * step / length) ** (shape.sharpness ?? 1)
       audio[index] = envelope * (Math.sin(phase) + 0.5 * Math.sin(2 * phase) + 0.3 * gaussian(random))
     }
     if (word % shape.wordsApart === 0) index += Math.round(shape.gapSeconds * (0.7 + 0.6 * random()) * speechSampleRate)
@@ -79,13 +81,15 @@ function speech(seconds: number, level: number, shape: SpeechShape, random: () =
   return scaleTo(audio, level)
 }
 
-/** 敲键盘：一下约 20 毫秒，很快就没了。 */
-function typing(seconds: number, level: number, keysPerSecond: number, random: () => number): Float32Array {
+/** 敲键盘：一下约 20 毫秒，很快就没了。release 是松手那一声有按下去的几成响。 */
+function typing(seconds: number, level: number, keysPerSecond: number, random: () => number, release = 0): Float32Array {
   const audio = new Float32Array(Math.round(seconds * speechSampleRate))
   for (let at = 0; at < seconds; at += (0.6 + 0.8 * random()) / keysPerSecond) {
-    const start = Math.round(at * speechSampleRate)
-    for (let step = 0; step < 0.02 * speechSampleRate && start + step < audio.length; step += 1) {
-      audio[start + step] = gaussian(random) * Math.exp(-step / (0.006 * speechSampleRate)) * level
+    for (const [delay, loudness] of release > 0 ? [[0, level], [0.06 + 0.05 * random(), level * release]] : [[0, level]]) {
+      const start = Math.round((at + delay) * speechSampleRate)
+      for (let step = 0; step < 0.02 * speechSampleRate && start + step < audio.length; step += 1) {
+        audio[start + step] += gaussian(random) * Math.exp(-step / (0.006 * speechSampleRate)) * loudness
+      }
     }
   }
   return audio
@@ -183,6 +187,33 @@ describe('energy detector', () => {
       const judged = await judge(audio)
       expect(speechShare(judged)).toBeLessThan(0.02)
       expect(recognizedSeconds(audio, judged)).toBeLessThan(3)
+    }
+  })
+
+  it.each([
+    ['2.5 times', 2.5, 10, 0.1],
+    ['5 times', 5, 20, 0.05],
+  ])('hears words that are only loud for a frame or two, spoken at %s the level of the room', async (_name, times, sharpness, dip) => {
+    // 每个字只有约 0.05 秒冒出来，两头都埋在底噪里。
+    const shape: SpeechShape = { dip, sharpness, wordsApart: 5, gapSeconds: 0.09, breathEverySeconds: 4 }
+    for (const seed of seeds) {
+      const random = createRandom(seed)
+      const audio = joinAudio([noise(6, 0.01, 400, random), mix(speech(30, 0.01 * times, shape, random), noise(30, 0.01, 400, random))])
+      const judged = await judge(audio)
+      expect(longestUnheard(between(judged, 6, 36))).toBeLessThan(1.5)
+      expect(recognizedSeconds(audio, judged)).toBeGreaterThan(27)
+    }
+  })
+
+  it('does not take the typing that follows for the voice that just stopped', async () => {
+    for (const seed of seeds) {
+      const random = createRandom(seed)
+      const said = speech(10, 0.03, softShapes[2][1], random)
+      const audio = mix(joinAudio([said, typing(30, 0.1, 6, random, 0.5)]), noise(40, roomLevel, 800, random))
+      const judged = await judge(audio)
+      expect(speechShare(between(judged, 1, 10))).toBeGreaterThan(0.75)
+      expect(speechShare(between(judged, 10.6, 40))).toBeLessThan(0.02)
+      expect(recognizedSeconds(audio, judged)).toBeLessThan(13)
     }
   })
 

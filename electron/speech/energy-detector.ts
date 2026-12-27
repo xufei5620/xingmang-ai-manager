@@ -6,9 +6,23 @@ import { speechSampleRate, type SpeechDetector } from './engine'
  */
 
 const frameSamples = 512
+/**
+ * 一帧有多响不直接用平均值：把最近约 0.1 秒切成每 4 毫秒一小段，从轻到重排，取靠前三分之一那一段。
+ * 说话在这点时间里大半都有声；敲一下键盘再响，也只占其中一两成，排不到这里。所以小声说话不用
+ * 连着响多久才算，敲键盘也混不进来。
+ */
+const partSamples = 64
+const spanParts = 3 * frameSamples / partSamples
+const partRank = 0.35
+/**
+ * 声音要先占满大半个 0.1 秒才排得到，开头会晚认约两帧。停下以后的两帧补上，不然单说一个字显得比
+ * 实际短，会被当成碰桌子。补的这两帧只说“像是还有声”，切句时不当成说够了一句的凭据。
+ */
+const lateFrames = 2
+const lateProbability = 0.4
 /** 比底噪响这么多倍才算有人说话。 */
-const speechRatio = 3
-const quietestFloor = 0.0015
+const speechRatio = 2.2
+const quietestFloor = 0.001
 const loudestFloor = 0.05
 /** 底噪降得快、升得慢，而且只跟着没人说话的那些声音升：说得再久也不会把说话声当成底噪。 */
 const floorFall = 0.3
@@ -24,10 +38,6 @@ const steadyFrames = Math.round(4 * speechSampleRate / frameSamples)
  */
 const steadyRatio = 0.6
 const quietestSpan = 3
-/** 连着响这么多帧（约 0.1 秒）才算开口，敲一下键盘没这么长。切句时开口前会多留一段，晚这一点不丢字。 */
-const onsetFrames = 3
-/** 开口以后这么久之内，响一帧就接着算：小声时断断续续，不用每次从头数。 */
-const holdFrames = Math.round(0.6 * speechSampleRate / frameSamples)
 
 /** 这几秒里一直响着、没有空当，返回它最静时有多响；中间落下去过就是 null。 */
 function steadyLevel(levels: readonly number[]): number | null {
@@ -49,24 +59,32 @@ export function createEnergyDetector(): SpeechDetector {
   let floor = quietestFloor * 2
   /** 最近几秒每一帧有多响。 */
   const recent: number[] = []
-  let loudFrames = 0
-  let holding = 0
+  /** 最近约 0.1 秒里每一小段有多响。 */
+  const parts: number[] = []
+  let late = 0
 
   function score(frame: Float32Array): number {
-    let energy = 0
-    for (const sample of frame) energy += sample * sample
-    const level = Math.sqrt(energy / frame.length)
+    for (let start = 0; start < frame.length; start += partSamples) {
+      const part = frame.subarray(start, start + partSamples)
+      let energy = 0
+      for (const sample of part) energy += sample * sample
+      parts.push(Math.sqrt(energy / part.length))
+      if (parts.length > spanParts) parts.shift()
+    }
+    const level = [...parts].sort((a, b) => a - b)[Math.floor(parts.length * partRank)]
     recent.push(level)
     if (recent.length > steadyFrames) recent.shift()
     if (level < floor) floor += (level - floor) * floorFall
     else if (level < floor * speechRatio) floor += (level - floor) * floorRise
     else floor = Math.max(floor, steadyLevel(recent) ?? 0)
     floor = Math.min(loudestFloor, Math.max(quietestFloor, floor))
-
-    loudFrames = level >= floor * speechRatio ? loudFrames + 1 : 0
-    if (loudFrames >= onsetFrames) holding = holdFrames
-    else if (holding > 0) holding -= 1
-    return loudFrames > 0 && holding > 0 ? 1 : 0
+    if (level >= floor * speechRatio) {
+      late = lateFrames
+      return 1
+    }
+    if (late === 0) return 0
+    late -= 1
+    return lateProbability
   }
 
   return {
