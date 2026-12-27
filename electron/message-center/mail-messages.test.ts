@@ -131,6 +131,42 @@ describe('messages of the daily mail report', () => {
     }
   })
 
+  it('does not bring back an older unfinished report while a newer one is being sorted out', async () => {
+    const { bench, messages } = await createFixture()
+    await bench.connect()
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    await bench.accept()
+    await bench.advance(day)
+    bench.servers.qq.options.mails.push(mailFrom(9, bench.clock))
+    const { reportId } = await bench.runNow()
+    expect((await messages()).items).toEqual([['waiting', '余额不足，汇报未完成']])
+    bench.model.answer = () => 'hang'
+    unwrap(await bench.service.rerun({ reportId, aiFamily: 'deepseek', clientRequestId: 'rerun-while-older' }))
+    expect(unwrap(await bench.service.getState())).toMatchObject({ runningReportId: reportId, reports: [{ status: 'running' }, { status: 'insufficient-balance' }] })
+    expect((await messages()).items).toEqual([])
+    await bench.service.dispose()
+  })
+
+  it('asks for nothing while the feature is switched off, and asks again once it is back', async () => {
+    const { bench, messages } = await createFixture()
+    await bench.connect()
+    await bench.accept()
+    bench.servers.qq.options.credential = 'changed-elsewhere'
+    await bench.runNow()
+    const report = ['task', '汇报已生成，2 封待回复']
+    expect((await messages()).items).toHaveLength(2)
+    for (const [off, count] of [['暂停使用', 1], [null, 2]] as const) {
+      bench.featureOff = off
+      bench.events.length = 0
+      // 没人点，只等它自己发现开关变了。
+      await bench.advance(6 * 60_000)
+      expect(bench.events.filter(({ type }) => type === 'state')).toHaveLength(1)
+      const { items } = await messages()
+      expect(items).toHaveLength(count)
+      expect(items).toContainEqual(report)
+    }
+  })
+
   it('shows another account nothing of it and keeps what was read', async () => {
     const { bench, center, messages, switchTo } = await createFixture()
     await bench.connect()
@@ -143,6 +179,6 @@ describe('messages of the daily mail report', () => {
   })
 
   it('asks to connect again when the settings cannot be read', () => {
-    expect(buildMailMessages({ settingsLost: true, failing: [], reports: [] })).toMatchObject([{ category: 'waiting', detail: '邮箱设置无法读取，请重新连接邮箱', at: null }])
+    expect(buildMailMessages({ isOff: false, settingsLost: true, failing: [], reports: [] })).toMatchObject([{ category: 'waiting', detail: '邮箱设置无法读取，请重新连接邮箱', at: null }])
   })
 })

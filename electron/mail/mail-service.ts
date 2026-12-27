@@ -84,6 +84,8 @@ interface Session {
   loading: Promise<void> | null
   isLoaded: boolean
   isClosing: boolean
+  /** 上一次问的时候，这个功能是不是被远程停用了。 */
+  isOff: boolean
   /** 写盘排成一队：先写成功，再换内存里的。 */
   queue: Promise<void>
   /** 过滤规则改一次加一，发出去之前拿它看有没有变过。 */
@@ -384,7 +386,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     const restored = kept?.ownerKey === ownerKey ? kept.data : null
     const session: Session = {
       lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session), kept: restored, isProfileLost: false,
-      profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
+      profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, isOff: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
       mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY,
     }
     current = session
@@ -453,12 +455,18 @@ export function createMailService(options: MailServiceOptions): MailService {
     }
   }
 
+  /** 没连过邮箱的没有可催的，不用去问开关。 */
+  function needsNotices(session: Session): boolean {
+    return session.profile.mailboxes.length > 0 || buildState(session).settingsLost
+  }
+
   async function readNotices(): Promise<MailNotices> {
     const session = current
     if (!session || session.isClosing) throw new MailStoreError('账号还没有准备好')
     await load(session)
+    if (needsNotices(session)) session.isOff = await options.readFeatureOff() !== null
     requireCurrent(session)
-    return buildNotices(session.profile, buildState(session).settingsLost, [...session.reports.values()])
+    return buildNotices(session.profile, buildState(session).settingsLost, [...session.reports.values()], session.isOff)
   }
 
   async function requireFeature(session: Session): Promise<void> {
@@ -796,7 +804,13 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   async function stopWhenOff(session: Session): Promise<void> {
-    if (session.run && await options.readFeatureOff() !== null) session.run?.controller.abort()
+    if (!session.run && !needsNotices(session)) return
+    const isOff = await options.readFeatureOff() !== null
+    if (isOff) session.run?.controller.abort()
+    if (isOff === session.isOff || current !== session) return
+    session.isOff = isOff
+    // 开关变了，消息中心里等客户处理的那几条要跟着收起、放出来。
+    emitState(session)
   }
 
   async function pruneReports(session: Session): Promise<void> {
