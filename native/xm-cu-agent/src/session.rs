@@ -237,7 +237,7 @@ fn dialog_window(seen: &Observation) -> Option<&Window> {
     seen.popup.as_ref().or_else(|| (seen.window.window_class == DIALOG).then_some(&seen.window))
 }
 
-/// 点的时候拿去判的弹窗。按键时要换成光标停着的那个在不在里面。
+/// 点的时候拿去判的弹窗。按键时要换成光标停着的那个在不在里面；按键没有要点的那个，标题栏上的那一样总是 `false`。
 fn dialog_of(seen: &Observation) -> Dialog<'_> {
     Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog, title_bar: seen.control_in_title_bar }
 }
@@ -1157,10 +1157,7 @@ impl<D: Desktop> Operator<D> {
         };
         let Look { seen, focused, .. } = self.verify(target, None, Aim::Input { pointed: false }, Some(&popup))?;
         check_expected(params.expect.as_ref(), seen.focused.as_ref())?;
-        rules::check_confirmation(
-            rules::classify(&Act::Key { effect, focused: seen.focused.as_ref(), dialog: Dialog { inside: seen.focused_in_dialog, title_bar: false, ..dialog_of(&seen) } }),
-            params.confirmed,
-        )?;
+        rules::check_confirmation(rules::classify(&Act::Key { effect, focused: seen.focused.as_ref(), dialog: Dialog { inside: seen.focused_in_dialog, ..dialog_of(&seen) } }), params.confirmed)?;
         self.gate.spend(seq)?;
         // 上面核的是哪个控件，按下去之前光标就还得在哪个上面。
         self.send(seq, target, &Last { layout: &Layout::of(&seen), point: None, cursor: Cursor::Still(focused.as_ref()) }, &press(&keys))?;

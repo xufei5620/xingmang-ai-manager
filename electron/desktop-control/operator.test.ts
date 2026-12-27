@@ -374,7 +374,7 @@ describe('what is asked before a step', () => {
     let latest = reply
     const around = control({ ref: 'a1', name: '华为手机' })
     for (const [ref, seen, question] of [
-      ['e1', { around, unnamedBetween: true }, '替您点“华为手机”里一个没写名字的按钮吗？'], ['e1', { around }, '替您点“华为手机”吗？'], ['e2', {}, '认不出要点的是什么，替您点吗？'],
+      ['e1', { around, unnamedBetween: true }, '替您点“华为手机”里一个没写名字的按钮吗？'], ['e1', { around }, '替您点“华为手机”吗？'], ['e1', { around: { ...around, role: 'link' } }, '替您点“华为手机”里一个没写名字的地方吗？'], ['e2', {}, '认不出要点的是什么，替您点吗？'],
     ] as const) {
       session.world.seen = seen
       const clicking = tools.call('click', at(latest, ref))
@@ -389,7 +389,7 @@ describe('what is asked before a step', () => {
     session.world.seen = { around, unnamedBetween: true }
     await session.agree()
     expect(await clicking).toMatchObject({ failed: true, text: expect.stringContaining('不一样') })
-    expect(session.world.actions).toHaveLength(3)
+    expect(session.world.actions).toHaveLength(4)
   })
 
   it('says which row it is, and takes a nod for that row only', async () => {

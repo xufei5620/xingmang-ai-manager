@@ -14,7 +14,7 @@ import { createDesktopOperator, type OperatorParts } from './operator'
 import { createPreferenceStore } from './preferences'
 import type { ProgramIdentity } from './program-identity'
 import type { AgentRect, AgentWindow } from './protocol'
-import { displayScreenText } from './screen-text'
+import { displayWindowText } from './screen-text'
 import { createDesktopControlHost, type DesktopControlHost, type DesktopControlHostParts } from './service'
 import { desktopControlChoices } from './settings'
 
@@ -107,7 +107,7 @@ const maximumIconLength = 64 * 1024
 /** 名字和图标从程序文件里读，不用 AI 报的，也不用窗口标题：标题随时会变，写什么都行。 */
 async function describeApp(window: AgentWindow, { id, platform }: ProgramIdentity): Promise<DesktopApp> {
   const fileName = path.win32.basename(window.executablePath).replace(/\.exe$/i, '')
-  const name = [window.description, window.productName, fileName].map((value) => displayScreenText(value ?? '', 40)).find(Boolean) ?? '未知软件'
+  const name = [window.description, window.productName, fileName].map((value) => displayWindowText(value ?? '', 40)).find(Boolean) ?? '未知软件'
   // Mac 上图标在整个包上，不在里面那个程序文件上。
   const [file, size] = platform === 'darwin' ? [window.executablePath.replace(/(\.app)\/.*$/i, '$1'), 'normal' as const] : [window.executablePath, 'large' as const]
   const icon = await app.getFileIcon(file, { size }).then((image) => image.toDataURL()).catch(() => '')
