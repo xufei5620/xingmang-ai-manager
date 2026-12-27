@@ -11,6 +11,7 @@ import { countBirds } from '../../pages/first-run/install-copy'
 import type { DesktopPlatform } from '../../app/types'
 import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
+import { readHeroPicture } from '../picked-picture'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
 import { describeMissing } from './draft-extras'
@@ -52,17 +53,6 @@ const blockedLabels: Readonly<Record<ChatSessionState['catalog'] | 'creating', s
 const maximumHeroBytes = 10 * 1024 * 1024
 
 function doNothing() {}
-
-/** 页面的安全设置不放行 blob:，换成 data:。只在这次打开时有效，不存盘。 */
-function readImage(file: File): Promise<string | undefined> {
-  if (!file.type.startsWith('image/') || file.size > maximumHeroBytes) return Promise.resolve(undefined)
-  return new Promise((resolve) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : undefined)
-    reader.onerror = () => resolve(undefined)
-    reader.readAsDataURL(file)
-  })
-}
 
 export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
@@ -161,7 +151,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
       }}
       onHeroChange={onHeroChange}
       onHeroUpload={(file) => {
-        void readImage(file).then((customUrl) => customUrl === undefined ? onNotify('请选择 10 MB 以内的图片') : onHeroChange({ choice: 'custom', customUrl }))
+        void readHeroPicture(file, maximumHeroBytes).then((picture) => 'problem' in picture ? onNotify(picture.problem) : onHeroChange({ choice: 'custom', customUrl: picture.url }))
       }}
       onQuickStart={(item) => chat.setHomeText(item.prompt)}
       onOpenWork={doNothing}

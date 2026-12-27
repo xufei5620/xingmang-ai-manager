@@ -67,6 +67,6 @@ export function findAvatarFileProblem(file: { name: string; type: string; size: 
     const picture = file.type.startsWith('image/') || /\.(?:heic|heif)$/i.test(file.name)
     return picture ? '不支持该格式，请使用 JPG 或 PNG 图片' : '请选择图片文件'
   }
-  if (file.size === 0) return '图片无法读取，请更换图片'
+  if (file.size === 0) return '图片是空文件，没有内容，请更换图片'
   return file.size > maximumBytes ? '图片超过 20 MB，请更换图片' : undefined
 }

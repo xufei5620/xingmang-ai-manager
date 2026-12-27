@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { sampleQr } from '../../fixtures/invite'
-import { backgroundPicture, coverPlacement, defaultInviteText, inviteBackgrounds, inviteTextLimit, qrPath } from './invite-image'
+import { backgroundPicture, coverPlacement, defaultInviteText, findUploadProblem, inviteBackgrounds, inviteTextLimit, qrPath } from './invite-image'
 
 describe('invite picture', () => {
   it('draws every dark module exactly once', () => {
@@ -21,6 +21,12 @@ describe('invite picture', () => {
     expect(wide.x).toBeCloseTo(-92)
     const tall = coverPlacement({ width: 100, height: 400 }, { width: 100, height: 100 }, 50)
     expect(tall).toEqual({ x: 0, y: -150, width: 100, height: 400 })
+  })
+
+  it('says why an uploaded background cannot be used', () => {
+    expect(findUploadProblem({ type: 'image/png', size: 10 })).toBeUndefined()
+    expect(findUploadProblem({ type: 'image/gif', size: 10 })).toBe('请选择 PNG、JPG 或 WebP 图片')
+    expect(findUploadProblem({ type: 'image/png', size: 0 })).toBe('图片是空文件，没有内容，请更换图片')
   })
 
   it('keeps the default words within the limit and gives each background its own focus', () => {

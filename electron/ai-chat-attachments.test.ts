@@ -31,6 +31,7 @@ function store(overrides: Partial<ChatAttachmentStore> = {}): ChatAttachmentStor
   return {
     stored,
     readLocalFile: vi.fn(async () => png(800, 600)),
+    inspectLocalFile: vi.fn(async () => 'unreadable' as const),
     storeLocalBytes: vi.fn(async (_userId: number, bytes: Buffer) => { stored.push(bytes); return asset(String(stored.length).padStart(43, 'a')) }),
     readOwned: vi.fn(async (_userId: number, assetId: string) => ({ asset: asset(assetId), bytes: png(10, 10) })),
     ...overrides,
@@ -176,13 +177,43 @@ describe('chat attachment service', () => {
 
     const unreadable = store({ readLocalFile: vi.fn(async (filePath: string) => { if (filePath === '/b.png') throw new Error('AI 图片资产文件无效或超过安全上限'); return png(10, 10) }) })
     await expect(createChatAttachmentService({ store: unreadable, codec: codec(10), pickFiles: async () => [], readClipboardImage: async () => null, readClipboardFiles: async () => ['/a.png', '/b.png'] }).paste(7, 4))
-      .rejects.toThrow('有图片无法读取或超过 20 MB')
+      .rejects.toThrow('有图片无法读取')
 
     const notAnImage = store({ readLocalFile: vi.fn(async () => Buffer.from('GIF89a and then some bytes')) })
     await expect(createChatAttachmentService({ store: notAnImage, codec: codec(10), pickFiles: async () => [], readClipboardImage: async () => null, readClipboardFiles: async () => ['/moving.gif'] }).paste(7, 4))
       .rejects.toThrow('仅支持 PNG、JPG 和 WebP')
 
     for (const files of [crowded, unreadable, notAnImage]) expect(files.storeLocalBytes).not.toHaveBeenCalled()
+  })
+
+  // 三种原因合成一句时，客户选了一张空的图，看到的是“无法读取或超过 20 MB”。
+  it('says whether the bad picture is empty, too large or unreadable, and names it for the page only', async () => {
+    const said = {
+      empty: '是空文件，没有内容。',
+      'too-large': '超过 20 MB，请更换较小的图片。',
+      unreadable: '无法读取，可能已被移走、正被其他程序使用，或没有权限。',
+    } as const
+    for (const problem of ['empty', 'too-large', 'unreadable'] as const) {
+      const files = store({
+        readLocalFile: vi.fn(async (filePath: string) => { if (filePath.endsWith('b.png')) throw new Error('AI 图片资产文件无效或超过安全上限'); return png(10, 10) }),
+        inspectLocalFile: vi.fn(async () => problem),
+      })
+      const paths = ['/private/a.png', '/private/b.png']
+      const service = createChatAttachmentService({ store: files, codec: codec(10), pickFiles: async () => paths, readClipboardImage: async () => null, readClipboardFiles: async () => paths })
+      for (const add of [service.pick(7, 4), service.paste(7, 4)]) {
+        // message 会进运行日志，里面不带客户的文件名。
+        await expect(add).rejects.toMatchObject({ message: `有图片${said[problem]}`, customerMessage: `“b.png”${said[problem]}` })
+      }
+      expect(files.inspectLocalFile).toHaveBeenCalledWith('/private/b.png', CHAT_ATTACHMENT_LIMITS.sourceBytes)
+      expect(files.storeLocalBytes).not.toHaveBeenCalled()
+    }
+  })
+
+  it('never looks twice at a picture that could be read', async () => {
+    const files = store()
+    const service = createChatAttachmentService({ store: files, codec: codec(10), pickFiles: async () => ['/a.png'], readClipboardImage: async () => null, readClipboardFiles: async () => [] })
+    await expect(service.pick(7, 4)).resolves.toHaveLength(1)
+    expect(files.inspectLocalFile).not.toHaveBeenCalled()
   })
 
   it('rejects an out-of-range remaining count before reading the clipboard', async () => {

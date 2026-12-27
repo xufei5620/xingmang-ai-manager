@@ -1,18 +1,19 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { readBoundedFile } from '../bounded-file'
+import { attachmentName, describePickedPicture, inspectPickedFile } from '../picked-file'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { assertNoReparseComponents, writeAtomicSafeBinaryFile } from '../safe-local-data'
-import { CanvasFailure, canvasMessages } from './canvas-failure'
+import { CanvasFailure } from './canvas-failure'
 import { maximumPictureBytes } from './canvas-library'
 
 // 路径只从系统的选文件窗口来，用完就丢，不交给界面、不记日志。
 
 export async function readPickedPicture(filePath: string): Promise<{ readonly name: string; readonly bytes: Buffer }> {
-  const { size } = await fs.promises.stat(filePath)
-  if (size > maximumPictureBytes) throw new CanvasFailure('PICTURE_UNSUPPORTED', canvasMessages.pictureTooLarge)
-  if (size === 0) throw new CanvasFailure('PICTURE_UNSUPPORTED', canvasMessages.pictureUnsupported)
-  return { name: path.basename(filePath), bytes: await readBoundedFile(filePath, maximumPictureBytes, '图片') }
+  const bytes = await readBoundedFile(filePath, maximumPictureBytes, '图片').catch(() => null)
+  if (bytes?.length) return { name: path.basename(filePath), bytes }
+  const problem = bytes ? 'empty' : await inspectPickedFile(filePath, maximumPictureBytes)
+  throw new CanvasFailure('PICTURE_UNSUPPORTED', describePickedPicture(problem, attachmentName(filePath), maximumPictureBytes))
 }
 
 /** 客户在另存为窗口里已经同意覆盖。别的软件也要能打开，所以权限按普通文件给。 */

@@ -1,5 +1,6 @@
 import { AI_CHAT_LIMITS } from './ai-chat-protocol'
 import { inspectAiImage, type AiOwnedAssetRead, type AiStoredAsset } from './ai-asset-store'
+import { PickedPictureError, type PickedFileProblem } from './picked-file'
 
 // 聊天里附带的图片只从两处来：系统的选文件框和剪贴板（截图，或在文件夹里复制的图片文件），
 // 都在主进程里拿，渲染层给不出任何路径或字节（I15 同一思路：渲染层只拿到存好之后的引用）。
@@ -29,6 +30,8 @@ export interface ChatImageCodec {
 
 export interface ChatAttachmentStore {
   readLocalFile(filePath: string, maximumBytes: number): Promise<Buffer>
+  /** Why readLocalFile refused a file. */
+  inspectLocalFile(filePath: string, maximumBytes: number): Promise<PickedFileProblem>
   storeLocalBytes(userId: number, bytes: Buffer): Promise<AiStoredAsset>
   readOwned(userId: number, assetId: string): Promise<AiOwnedAssetRead>
 }
@@ -112,7 +115,8 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
       try {
         bytes = await options.store.readLocalFile(filePath, CHAT_ATTACHMENT_LIMITS.sourceBytes)
       } catch {
-        throw new Error(`有图片无法读取或超过 ${CHAT_ATTACHMENT_LIMITS.sourceBytes / 1024 / 1024} MB，请更换后重试`)
+        const problem = await options.store.inspectLocalFile(filePath, CHAT_ATTACHMENT_LIMITS.sourceBytes)
+        throw new PickedPictureError(problem, filePath, CHAT_ATTACHMENT_LIMITS.sourceBytes)
       }
       prepared.push(prepareChatImage(bytes, options.codec))
     }

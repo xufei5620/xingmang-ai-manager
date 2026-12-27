@@ -8,6 +8,7 @@ import { createGroupChatService } from '../../group-chat/service'
 import { GroupChatError, groupChatFailure, groupChatLimits, toGroupChatError, type GroupChatResult } from '../../group-chat/types'
 import type { GroupChatDomainService } from '../../ui-bridge/core/group-chat-contract'
 import { buildGroupChatMessages, unwrapMessages } from '../../message-center/source-messages'
+import { PickedPictureError } from '../../picked-file'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 用例里换成假的：不开窗口，不碰系统的选择框。 */
@@ -115,6 +116,7 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
           ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images)
           : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images)
         ).catch((error: unknown) => {
+          if (error instanceof PickedPictureError) throw new GroupChatError('INVALID_INPUT', error.customerMessage)
           throw new GroupChatError('INVALID_INPUT', error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '图片无法读取，请重新选择')
         })
         return Promise.all(images.map(async ({ assetId, mimeType }, index) => {
