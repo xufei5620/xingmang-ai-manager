@@ -21,6 +21,8 @@ const leadInSeconds = 0.35
 const minimumSpeechSeconds = 0.25
 /** 一直没等到后面的话时：连着响够这么久的是单说了一个字，留着；隔几秒响一下、凑起来才够的是碰桌子，丢掉。 */
 const shortestWordSeconds = 0.16
+/** 一个字中间会弱下去一下，小声说的尤其是。断开不超过这么多帧（约 0.06 秒）还算连着响。 */
+const dipFrames = 2
 /** 留着的只要人声前后各这么多。中间那一大段安静一起送去识别，会凭空冒出字来。 */
 const aroundWordSeconds = 0.5
 /** 一口气说得再长也到这里断开，不让一次识别越拖越久。 */
@@ -115,7 +117,7 @@ export function createPhraseCutter({ sampleRate, frameSamples }: PhraseCutterOpt
     let run: HeardFrame[] = []
     for (const [index, frame] of frames.entries()) {
       run.push(frame)
-      if (frames[index + 1]?.end === frame.end + frameSamples) continue
+      if ((frames[index + 1]?.end ?? Infinity) - frame.end <= (dipFrames + 1) * frameSamples) continue
       if (run.length >= shortestWordFrames) words.push(...run)
       run = []
     }
