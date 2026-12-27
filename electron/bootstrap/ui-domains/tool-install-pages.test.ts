@@ -35,7 +35,11 @@ const quietNotice: InstallationQueueWaitNotice = { waiting: () => undefined }
 function createComputer() {
   const userDataDirectory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-install-pages-'))
   directories.push(userDataDirectory)
-  return { userDataDirectory, installed: new Set<string>(), nodeVersion: 'v24.22.3' as string | null, chosen: null as string | null, openedBefore: false }
+  return {
+    userDataDirectory, installed: new Set<string>(), nodeVersion: 'v24.22.3' as string | null, chosen: null as string | null, openedBefore: false,
+    /** 真电脑上看一遍装没装要几秒，配置和 DeepSeek 先看完。 */
+    scanMs: 0,
+  }
 }
 
 interface RunningInstall {
@@ -44,6 +48,8 @@ interface RunningInstall {
   finish(): void
   fail(error: Error): void
 }
+
+type CancelOutcome = { cancelled: boolean; reason: string | null }
 
 function openApp(computer: ReturnType<typeof createComputer>) {
   const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
@@ -93,8 +99,12 @@ function openApp(computer: ReturnType<typeof createComputer>) {
       inspect: async () => ({ installedVersion: null, nodeVersion: computer.nodeVersion, ready: computer.installed.has('deepseek') }),
       install: (work: { signal: AbortSignal }, target: RendererMessageTarget, notice: InstallationQueueWaitNotice = quietNotice) => enqueue('deepseek', target, work.signal, notice),
     },
-    installCli: (id: string, target: RendererMessageTarget) => enqueue(id, target, null, quietNotice), cancelCliInstall: vi.fn(),
-    scanSystem: async () => ({ clis: { codex: cli('codex'), claude: cli('claude'), grok: cli('grok') }, desktopApps: {} }),
+    installCli: (id: string, target: RendererMessageTarget) => enqueue(id, target, null, quietNotice),
+    cancelCliInstall: vi.fn((id: string): CancelOutcome => {
+      installs.filter(({ name }) => name === id).at(-1)?.fail(new Error('安装已取消'))
+      return { cancelled: true, reason: null }
+    }),
+    scanSystem: () => new Promise((resolve) => { setTimeout(resolve, computer.scanMs) }).then(() => ({ clis: { codex: cli('codex'), claude: cli('claude'), grok: cli('grok') }, desktopApps: {} })),
     readStoredConfig: () => ({}),
     subscribeToolsChanged(listener: () => void) {
       listeners.add(listener)
@@ -150,7 +160,17 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     for (const install of installs) install.fail(new Error('进程已结束'))
     await new Promise((resolve) => { setTimeout(resolve, 0) })
   }
-  return { home, agents, installs, onHome, onAgents, detected, quit }
+  /** 从现在起，「AI 智能体」这一页先后显示过什么；一样的只记一次。 */
+  function watchAgents(id: AgentToolId): string[] {
+    const seen: string[] = []
+    agents.service.subscribe((event) => {
+      if (event.type !== 'snapshot-changed') return
+      const { kind } = event.snapshot.tools.find((tool) => tool.id === id)!.status
+      if (seen.at(-1) !== kind) seen.push(kind)
+    })
+    return seen
+  }
+  return { home, agents, installs, systemService, onHome, onAgents, detected, watchAgents, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
@@ -352,6 +372,25 @@ describe('installing a tool while two pages show it', () => {
     app.installs[1].finish()
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'ready', failureKind: null }))
+    await app.quit()
+  })
+
+  // 「AI 智能体」装完，先闪一下「安装」才变成「开始使用」。
+  it.each(['agents', 'home'] as const)('goes straight from installing to installed on the tools page when the %s page installed it', async (page) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    computer.scanMs = 30
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    const seen = app.watchAgents('codex')
+    if (page === 'agents') await app.agents.service.install({ toolIds: ['codex'] })
+    else await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].target.send('cli:install-progress', { provider: 'codex', stage: 'download' })
+    app.installs[0].finish()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
+    expect(seen.filter((kind) => kind !== 'waiting')).toEqual(['running', 'installed'])
     await app.quit()
   })
 
