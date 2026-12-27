@@ -455,7 +455,7 @@ describe('first run journey', () => {
     await settle()
     expect(await state()).toMatchObject({
       installState: { phase: 'needs-restart', restartRequired: true },
-      pendingSend: { customerMessage: '消息尚未发送，重启后不保留，请先复制。' },
+      pendingSend: { customerMessage: '消息尚未发送，重启后会放回首页输入框。' },
     })
     world.lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
     host.onAccountChanged({ userChanged: true })
@@ -833,5 +833,89 @@ describe('first run journey', () => {
     expect(first).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
     expect(JSON.stringify(first)).not.toContain('example')
     expect(await service.getState()).toMatchObject({ ok: true, data: { defaultTool: { effectiveProviderId: null } } })
+  })
+
+  function createUnsent(left: { id: string; text: string }[] = []) {
+    const kept = new Map(left.map(({ id, text }) => [id, { text, skillIds: [], folderId: null }] as [string, { text: string; skillIds: readonly string[]; folderId: string | null }]))
+    return {
+      kept,
+      texts: () => [...kept.values()].map(({ text }) => text),
+      store: {
+        read: vi.fn(async () => [...kept].map(([id, draft]) => ({ id, ...draft }))),
+        keep: vi.fn(async (_owner: unknown, id: string, draft: { text: string; skillIds: readonly string[]; folderId: string | null }) => { kept.set(id, draft) }),
+        drop: vi.fn(async (_owner: unknown, id: string) => { kept.delete(id); return true }),
+        isKept: (_owner: unknown, id: string) => kept.has(id),
+        flush: async () => undefined,
+      },
+    }
+  }
+
+  it('keeps the stored copy in step with the message until it is sent', async () => {
+    const unsent = createUnsent()
+    const { world, host, service, state, finishInstall, enqueue } = createWorld({ unsent: unsent.store })
+    await state()
+    const pendingSendId = await enqueue()
+    expect(unsent.texts()).toEqual([message.text])
+    expect(host.pendingMessage()).toBeNull()
+    await service.beginEditPendingSend({ pendingSendId })
+    await service.commitEditPendingSend({ pendingSendId, text: '改好的一句' })
+    expect(unsent.texts()).toEqual(['改好的一句'])
+    world.balance = 0
+    await finishInstall()
+    expect((await state()).pendingSend.phase).toBe('dispatch-failed')
+    expect(unsent.texts()).toEqual(['改好的一句'])
+    world.balance = 10
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect(world.paid).toHaveLength(1)
+    expect(unsent.texts()).toEqual([])
+  })
+
+  it('gives the message back to the same customer after signing out, and to nobody else', async () => {
+    const unsent = createUnsent()
+    const { world, state, enqueue, switchAccount } = createWorld({ unsent: unsent.store })
+    await state()
+    await enqueue()
+    await switchAccount(null, true)
+    await switchAccount({ siteId: 'xm', userId: 7, sessionRevision: 3 }, true)
+    expect((await state()).pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: message.text, folderId: 'folder-1' } })
+    expect(unsent.store.read).toHaveBeenLastCalledWith(expect.objectContaining({ userId: 7 }))
+    expect(world.attempts).toEqual([])
+  })
+
+  it('forgets a returned message once the composer has it, also when the next one is already waiting', async () => {
+    const unsent = createUnsent([{ id: 'a', text: '第一句' }, { id: 'b', text: '第二句' }])
+    const { service, state, enqueue } = createWorld({ unsent: unsent.store })
+    const { pendingSend } = await state()
+    expect(pendingSend.draft?.text).toBe('第一句\n第二句')
+    expect(unsent.texts()).toHaveLength(2)
+    await enqueue({ ...message, text: '新的一句' })
+    expect(unsent.texts()).toEqual(['新的一句'])
+    expect(await service.withdrawPendingSend({ pendingSendId: pendingSend.pendingSendId! })).toMatchObject({ ok: false })
+    expect(unsent.texts()).toEqual(['新的一句'])
+  })
+
+  it('does not offer a message again that may have been sent', async () => {
+    const unsent = createUnsent()
+    const { host, state, finishInstall, enqueue } = createWorld({
+      unsent: unsent.store,
+      dispatch: async ({ held }) => {
+        await held?.release()
+        return { ok: false, code: 'DISPATCH_UNCONFIRMED', customerMessage: '说不准', actionHint: 'none', conversationId: 'chat-1' }
+      },
+    })
+    await state()
+    await enqueue()
+    await finishInstall()
+    expect(unsent.texts()).toEqual([])
+    expect(host.pendingMessage()).toBe('maybe-sent')
+  })
+
+  it('still warns before leaving while the copy could not be written', async () => {
+    const unsent = createUnsent()
+    unsent.store.keep.mockImplementation(async () => undefined)
+    const { host, state, enqueue } = createWorld({ unsent: unsent.store })
+    await state()
+    await enqueue()
+    expect(host.pendingMessage()).toBe('unsent')
   })
 })

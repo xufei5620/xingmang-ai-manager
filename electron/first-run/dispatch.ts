@@ -10,6 +10,13 @@ export interface FirstRunDispatchRequest {
   readonly conversationId: string | null
   /** 发出去之前最后问一次：账号还在、这条还没被撤回。 */
   readonly isCurrent: () => boolean
+  /** 等着的时候在这台电脑上留了一份的。只是核对上一次的不给：那时候已经没有这一份了。 */
+  readonly held?: {
+    /** 交出去之前先拿掉。没拿掉就不能发，不然发过、扣过钱的话下次打开又回到输入框里。 */
+    release(): Promise<boolean>
+    /** 确定没发出去，再留回来。 */
+    restore(): Promise<void>
+  }
 }
 
 export type FirstRunDispatchOutcome =
@@ -45,6 +52,13 @@ export interface FirstRunChatPort {
     | { readonly outcome: 'accepted'; readonly turnId: string }
     | { readonly outcome: 'not-sent' | 'unknown'; readonly error: FirstRunChatError }
   >
+  /**
+   * 在那条对话名下记一句「正在发，说不准到没到」，跟首页发出去的一样：这时候强行关掉，
+   * 下次打开那条对话会先对一遍记录，不当成没发过。从不抛错。
+   */
+  noteSending?(conversationId: string, text: string): Promise<void>
+  /** 有结果了，那一句不用再对。客户在那里另外写的字不动。从不抛错。 */
+  forgetSending?(conversationId: string, text: string): Promise<void>
 }
 
 interface FirstRunChatError {
@@ -75,6 +89,12 @@ export function createFirstRunDispatcher(options: {
       return { ok: false, code, customerMessage, actionHint, conversationId }
     }
 
+    /** 先留回来再去掉对话那边的，中间关掉也不会两边都没有。 */
+    async function takeBack(id: string): Promise<void> {
+      await request.held?.restore()
+      await options.chat.forgetSending?.(id, draft.text)
+    }
+
     const attachments = options.resolveAttachments(draft.attachmentIds)
     // 附件找不齐就不发：少带一个附件发出去，客户要为一句答非所问的话付钱。
     if (!attachments) return failed('ATTACHMENT_REJECTED', '附件已失效，请重新添加后再发送。', 'none')
@@ -98,6 +118,15 @@ export function createFirstRunDispatcher(options: {
       conversationId = created.data.conversationId
     }
     if (!request.isCurrent()) return failed('ACCOUNT_SWITCHED', dispatchFailedMessage, 'none')
+    const target = conversationId
+    if (request.held) {
+      await options.chat.noteSending?.(target, draft.text)
+      const released = await request.held.release()
+      if (!released || !request.isCurrent()) {
+        await takeBack(target)
+        return released ? failed('ACCOUNT_SWITCHED', dispatchFailedMessage, 'none') : failed('SERVER_ERROR', dispatchFailedMessage, 'retry')
+      }
+    }
     let sent: Awaited<ReturnType<FirstRunChatPort['submitTurn']>>
     try {
       sent = await options.chat.submitTurn({
@@ -110,8 +139,13 @@ export function createFirstRunDispatcher(options: {
     } catch {
       return failed(unconfirmedCode, dispatchUnconfirmedMessage, 'none')
     }
-    if (sent.outcome === 'accepted') return { ok: true, conversationId, turnId: sent.turnId }
+    if (sent.outcome === 'accepted') {
+      void options.chat.forgetSending?.(target, draft.text)
+      return { ok: true, conversationId, turnId: sent.turnId }
+    }
     if (sent.outcome === 'unknown') return failed(unconfirmedCode, dispatchUnconfirmedMessage, 'none')
+    // 只是核对的那次说「没发」，证明不了上一次没发，对话那边的留着。
+    if (request.held) await takeBack(target)
     return failed(sent.error.code, sent.error.customerMessage, sent.error.actionHint ?? 'retry')
   }
 }
