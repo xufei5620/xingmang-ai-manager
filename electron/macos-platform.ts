@@ -14,6 +14,7 @@ import {
   writeLauncherAtomically,
   type LauncherIdentity,
 } from './terminal-launcher-files'
+import { uiPageNames } from './ui-page-names'
 
 // 启动脚本的文件部分挪到了 terminal-launcher-files.ts，与 Linux 共用；这两个仍从这里导出。
 export { cleanupStaleTerminalDirectories, quotePosixArgument } from './terminal-launcher-files'
@@ -55,7 +56,7 @@ const terminalLauncherPollIntervalMs = 100
  * 这行就没了。字是 yoyo 2026-11-11 回「SH-3 改」定的；外面由 toolLaunchFailureMessage 接上「未能打开 X：」。
  */
 export const macosTerminalNotStartedMessage = '终端窗口已打开，但工具未随之启动。请先查看终端窗口中是否有待确认的提示（例如是否更新），'
-  + '处理完成后关闭该窗口，再次点击「打开」；如仍失败，请点击「联系客服」并将此提示发送给客服。'
+  + `处理完成后关闭该窗口，再次${uiPageNames().openAgain}；如仍失败，请点击「联系客服」并将此提示发送给客服。`
 
 export class MacosTerminalNotStartedError extends Error {
   /** How long the launcher was waited for, for the log. */
