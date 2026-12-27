@@ -1,5 +1,6 @@
 import type { HostedChatError, HostedChatEvent, HostedChatImage, HostedChatPort, HostedChatProviderId, HostedChatResult } from '../native-chat/internal/types'
 import type { ChatActivityKind, ChatInteractiveResponseInput, ChatMessageAttachmentInput, ChatProviderAvailability } from '../ui-bridge/core/chat-contract'
+import { assertImageBytes } from './inputs'
 import type { GroupChatConversationInput, GroupChatPort, GroupChatSendOutcome, GroupChatTurnEvent } from './port'
 import { GroupChatError, type GroupChatErrorCode, type GroupChatLease } from './types'
 
@@ -144,6 +145,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       if (kind !== 'image') throw new GroupChatError('INVALID_INPUT', '暂时只能附加图片')
       images.push(await readImage(lease, attachmentId))
     }
+    assertImageBytes(images.map(({ bytes }) => bytes.byteLength))
     return images
   }
 

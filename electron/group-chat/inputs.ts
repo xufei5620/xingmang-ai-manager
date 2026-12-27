@@ -33,6 +33,13 @@ function fail(): never {
   throw new GroupChatError('INVALID_INPUT')
 }
 
+/** 界面报来的大小只用来早点说，真要发的时候按读出来的再核一遍。 */
+export function assertImageBytes(sizes: readonly number[], receiver?: string): void {
+  if (sizes.reduce((total, size) => total + size, 0) <= groupChatLimits.imageBytes) return
+  const limit = `合计不能超过 ${groupChatLimits.imageBytes / 1024 ** 2} MB，请减少图片`
+  throw new GroupChatError('INVALID_INPUT', receiver ? `${receiver} 还会收到最初的图片，${limit}` : `图片${limit}`)
+}
+
 function record(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return fail()
   return value as Record<string, unknown>
@@ -90,7 +97,10 @@ function attachment(value: unknown): ChatMessageAttachmentInput {
 
 function attachments(value: unknown): ChatMessageAttachmentInput[] {
   if (value === undefined) return []
-  return Array.isArray(value) && value.length <= maximumAttachments ? value.map(attachment) : fail()
+  if (!Array.isArray(value) || value.length > maximumAttachments) return fail()
+  const items = value.map(attachment)
+  assertImageBytes(items.map(({ sizeBytes }) => sizeBytes))
+  return items
 }
 
 function references(value: unknown): GroupChatVersionRef[] {

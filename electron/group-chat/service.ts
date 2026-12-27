@@ -26,6 +26,7 @@ import { deriveGroupTitle, referenceDirectoryName, resolveInside } from './file-
 import { scanFolder, throwIfCancelled, type FolderScan } from './folder-scan'
 import {
   parseAdoptInput,
+  assertImageBytes,
   parseFollowUpInput,
   parseGroupInput,
   parseInspectFolderInput,
@@ -1541,12 +1542,14 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     findGroup(scope, group.record.groupId)
     assertIdle(group, input.providerIds)
     const { record } = group
-    // 还没看过第一句话的，两次的图片一起发给它，合起来也不能超过一次能发的张数。发之前就说，不然只有它一家失败。
+    // 还没看过第一句话的，两次的图片一起发给它，合起来也不能超过一次能发的。发之前就说，不然只有它一家失败。
     for (const [providerId, option] of optionsById) {
       if (record.members.find((candidate) => candidate.providerId === providerId)?.sent) continue
-      if (combineAttachments(record.attachments, input.attachments).length > groupChatLimits.images) {
+      const images = combineAttachments(record.attachments, input.attachments)
+      if (images.length > groupChatLimits.images) {
         throw new GroupChatError('INVALID_INPUT', `${option.displayName} 还会收到最初的图片，合计最多 ${groupChatLimits.images} 张，请减少图片`)
       }
+      assertImageBytes(images.map(({ sizeBytes }) => sizeBytes), option.displayName)
     }
     record.requests.push({ id: input.clientRequestId, digest })
     for (const [providerId, option] of optionsById) {

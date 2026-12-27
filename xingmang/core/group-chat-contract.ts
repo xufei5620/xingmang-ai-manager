@@ -11,6 +11,8 @@ export const GROUP_CHAT_LIMITS = {
   textLength: 100_000,
   members: 8,
   images: 8,
+  /** 一句话带的图片合计。再大发不出去，跟首页的对话一样。 */
+  imageBytes: 6 * 1024 ** 2,
 } as const
 
 export type GroupChatErrorCode =
