@@ -305,7 +305,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   function updateTask(id: AgentToolId, change: Partial<AgentToolProgress>): void {
     const task = tasks.get(id)
-    if (!task || task.kind === 'failed') return
+    if (!task || task.kind === 'failed' || task.step === 'cancelling') return
     const next = { ...task, ...keepForward(task.step, change) }
     tasks.set(id, next)
     const { kind, step, percent, cancellable } = next
@@ -701,13 +701,21 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]
     if (!task.cancellable) return { cancelled: false, reason: null }
+    const owner = aborts.get(toolId)
+    let outcome: InstallCancellationOutcome
     if (target.kind === 'deepseek' || (task.task === 'install' && aborts.has(toolId))) {
-      aborts.get(toolId)?.abort()
-      return stopped
+      owner?.abort()
+      outcome = stopped
+    } else {
+      outcome = await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
+        : target.kind === 'external' ? deps.operations.run('external-clients:cancel-install', [target.tool], silent)
+          : deps.operations.run('desktop:cancel-install-codex', [], silent)) as InstallCancellationOutcome
     }
-    return await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
-      : target.kind === 'external' ? deps.operations.run('external-clients:cancel-install', [target.tool], silent)
-        : deps.operations.run('desktop:cancel-install-codex', [], silent)) as InstallCancellationOutcome
+    // 等系统程序自己返回。只改本轮的显示，不让晚到的取消回执盖住新一轮。
+    if (outcome.cancelled && owner && owner === aborts.get(toolId) && task.kind === 'running' && task.step === 'runtime') {
+      updateTask(toolId, { step: 'cancelling', percent: null, cancellable: false })
+    }
+    return outcome
   }
 
   const unsubscribeInstalls = deps.installs?.subscribe((id, stopped) => {

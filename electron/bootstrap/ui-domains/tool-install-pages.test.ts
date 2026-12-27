@@ -182,6 +182,38 @@ function openApp(computer: ReturnType<typeof createComputer>) {
 }
 
 describe('installing a tool while two pages show it', () => {
+  it.each(['home', 'agents'] as const)('keeps both pages informed while a cancelled system installer finishes (%s)', async (page) => {
+    const app = openApp(createComputer())
+    let finish!: () => void
+    let target!: RendererMessageTarget
+    const held = new Promise<void>((resolve) => { finish = resolve })
+    app.systemService.harnessRuntime.install = async (work, progress) => {
+      target = progress
+      progress.send('runtime:node-install-progress', { phase: 'installing' })
+      await held
+      work.signal.throwIfAborted()
+    }
+    try {
+      if (page === 'home') await app.onHome()
+      else {
+        await app.detected()
+        await app.agents.service.install({ toolIds: ['deepseek'] })
+      }
+      await vi.waitFor(() => expect(target).toBeDefined())
+      expect(await app.onHome()).toMatchObject({ phase: 'installing-runtime' })
+      expect(await app.agents.service.cancelInstall({ toolId: 'deepseek' })).toMatchObject({ ok: true })
+      target.send('runtime:node-install-progress', { phase: 'complete', percent: 100 })
+      expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'running', step: 'cancelling', percent: null, cancellable: false })
+      expect(await app.onHome()).toMatchObject({ phase: 'installing-runtime', step: 'cancelling', progressPercent: null })
+      finish()
+      await vi.waitFor(async () => expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'not-installed' }))
+      await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'idle' }))
+    } finally {
+      finish()
+      await app.quit()
+    }
+  })
+
   it('shows the automatic DeepSeek install on both pages, step by step, with a number only when there is one', async () => {
     const app = openApp(createComputer())
     await app.onHome()

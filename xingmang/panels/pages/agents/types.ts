@@ -3,7 +3,7 @@ import type { ProviderLogoName } from '../../ui/ProviderLogo'
 /** 封面图的编号，图在 `assets/agents/`。 */
 export type AgentCover = 'deepseek' | 'codex' | 'claude' | 'grok' | 'antigravity'
 
-export type InstallStep = 'runtime' | 'download' | 'install' | 'configure'
+export type InstallStep = 'runtime' | 'download' | 'install' | 'configure' | 'cancelling' | 'official-download'
 
 export interface AgentProgress {
   kind: 'waiting' | 'running'

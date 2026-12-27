@@ -87,6 +87,7 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'checking':
       return { tone: 'plain', icon: 'provider', title: joinName('正在检测', name), actions: [] }
     case 'installing':
+      if (view.stage === 'cancelling') return { tone: 'plain', icon: 'provider', title: name, actions: [] }
       return { tone: 'plain', icon: 'provider', title: joinName('正在安装', name), actions: [] }
     case 'needs-authorization':
       return { tone: 'waiting', icon: 'shield-check', title: appendToName(joinName('安装', name), `需要${authorization}`), detail: '要先装好运行环境。不安装时，仍可使用其他已安装的 AI。', actions: [{ id: 'install', label: '继续安装' }] }
@@ -123,7 +124,7 @@ export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): {
 /** 装得越多，出来的小鸟越多。百分比每一步都从头算，所以按走到哪一步出，不然会越装越少。 */
 export function countBirds(view: InstallView): number {
   if (view.status === 'ready') return 4
-  if (view.status === 'installing') return { runtime: 1, download: 2, install: 3, configure: 4 }[view.stage]
+  if (view.status === 'installing') return { runtime: 1, cancelling: 1, download: 2, 'official-download': 2, install: 3, configure: 4 }[view.stage]
   if (view.status === 'failed') return countByPercent(view.percent ?? 0)
   if (view.status === 'missing' || view.status === 'restart' || view.status === 'unreachable') return 0
   return view.status === 'authorizing' ? 3 : 1
@@ -175,7 +176,7 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
     case 'waiting-elevation':
       return { status: state.requiresElevationConfirmation ? 'needs-authorization' : 'authorizing' }
     case 'installing-runtime':
-      return { status: 'installing', stage: 'runtime', percent }
+      return { status: 'installing', stage: state.step === 'cancelling' ? 'cancelling' : 'runtime', percent }
     case 'installing-tool':
       return { status: 'installing', stage: state.step ?? 'download', percent }
     case 'verifying':

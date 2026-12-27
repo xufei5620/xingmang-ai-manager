@@ -8,6 +8,17 @@ import { customerSentence, describeInstallFailure, keepForward, progressChange }
 const codex = { kind: 'cli', provider: 'codex' } as const
 
 describe('install progress', () => {
+  it('reports real Claude Desktop fallback progress only on the official download', () => {
+    const target = { kind: 'external', tool: 'claudeDesktop' } as const
+    const afterSwitch = (percent: number | null, switchedToOfficial = true) => keepForward('install', progressChange(
+      target, 'external-clients:install-progress', { tool: target.tool, phase: 'downloading', percent, switchedToOfficial },
+    )!)
+    expect(afterSwitch(42)).toMatchObject({ step: 'official-download', percent: 42 })
+    expect(afterSwitch(null)).toMatchObject({ step: 'install', percent: null })
+    expect(afterSwitch(42, false)).toMatchObject({ step: 'install', percent: null })
+    expect(keepForward('official-download', { step: 'install', percent: null }).step).toBe('install')
+  })
+
   it('turns each installer\'s own words into the four steps', () => {
     expect(progressChange(codex, 'runtime:node-install-progress', { phase: 'downloading', percent: 41.6 })).toEqual({ kind: 'running', step: 'runtime', percent: 42 })
     expect(progressChange(codex, 'cli:install-progress', { provider: 'codex', state: 'started', message: installationQueueWaitingMessage })).toMatchObject({ kind: 'waiting' })
@@ -55,6 +66,21 @@ describe('install progress', () => {
     expect(progressChange(codex, 'cli:install-progress', { provider: 'codex', stage: 'raw-output', message: 'npm http fetch' })).toBeNull()
     expect(progressChange({ kind: 'external', tool: 'workbuddy' }, 'external-clients:install-progress', { tool: 'claudeDesktop', phase: 'downloading' })).toBeNull()
     expect(progressChange(codex, 'cli:install-progress', 'text')).toBeNull()
+  })
+
+  it.each([
+    [new Error('CERT_HAS_EXPIRED'), '系统时间'],
+    [new TypeError('fetch failed', { cause: { code: 'CERT_NOT_YET_VALID' } }), '系统时间'],
+    [new Error('SELF_SIGNED_CERT_IN_CHAIN'), '网络'],
+    [new Error('npm 官方源：安全证书未通过校验'), '网络'],
+  ] as const)('keeps certificate advice on both install pages (%#)', (error, nextStep) => {
+    const home = classifyInstallFailure(error)
+    const agents = describeInstallFailure(error, 'install', codex)
+    expect(home).toEqual({ restart: false, kind: 'unknown', message: agents.detail })
+    expect(agents.detail).toContain('证书')
+    expect(agents.detail).toContain(nextStep)
+    expect(agents.detail).not.toMatch(/网络连接中断|安装文件不完整|CERT_/)
+    expect(agents.reason).toBeUndefined()
   })
 
   it('names the reasons a customer can act on', () => {

@@ -3,6 +3,11 @@ import { agentMoreTools, agentTools, withStatus } from '../../fixtures/agents'
 import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, spaceAfter } from './agents-state'
 
 describe('agents state', () => {
+  it('names the pending cancellation and real Claude Desktop fallback progress', () => {
+    expect(describeProgress({ kind: 'running', step: 'cancelling', percent: null })).toBe('已取消，正在等待系统安装结束')
+    expect(describeProgress({ kind: 'running', step: 'official-download', percent: 42 })).toBe('正在从官网下载 42%')
+  })
+
   it('never invents a percentage when the main process cannot report one', () => {
     expect(describeProgress({ kind: 'running', percent: null, step: 'download' })).toBe('正在下载')
     expect(describeProgress({ kind: 'running', percent: 62, step: 'download' })).toBe('正在下载 62%')
