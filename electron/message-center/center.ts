@@ -31,14 +31,14 @@ export interface MessageCenterOptions {
   /** 现在接上了的几块。各块都建好以后才问。 */
   readonly sources: () => ReadonlyMap<MessageSource, SourceMessages>
   readonly onError: (step: string, error: unknown) => void
-  /** 打开软件以后新来的、还没读过的。一打开就在那里的不算。 */
-  readonly onArrived?: (source: MessageSource, message: SourceMessage) => void
+  /** 打开软件以后新来的、还没读过的，一次读到几条就一起给。一打开就在那里的不算。 */
+  readonly onArrived?: (source: MessageSource, messages: readonly SourceMessage[]) => void
 }
 
 export interface MessageCenter {
   readonly service: MessagesDomainService
-  /** 客户点了桌面通知：告诉界面来取要看的那一条。`key` 是消息中心里那一条的，不在消息中心里的不给。 */
-  requestOpen(target: MessageTarget, from?: { readonly source: MessageSource; readonly key: string }): void
+  /** 客户点了桌面通知：告诉界面来取要看的那一条。`keys` 是消息中心里那几条的，不在消息中心里的不给。 */
+  requestOpen(target: MessageTarget, from?: { readonly source: MessageSource; readonly keys: readonly string[] }): void
   /** 登录恢复了、换好账号了、没换成：按现在是谁来。 */
   follow(): void
   /** 换了人，上一个人的马上丢掉。 */
@@ -69,7 +69,7 @@ interface AccountState {
   storeBroken: boolean
   recordRead: boolean
   published: string
-  requested: { readonly target: MessageTarget; readonly id: string | null } | null
+  requested: { readonly target: MessageTarget; readonly ids: readonly string[] } | null
 }
 
 export function selectMessages(items: readonly MessageCenterItem[]): readonly MessageCenterItem[] {
@@ -174,13 +174,12 @@ export function createMessageCenter({ store, captureAccount, sources, onError, o
     Object.assign(source, { messages, failed: false, attempts: 0 })
     noteFirstSeen(state, id, messages)
     publish(state)
-    for (const message of arrived) {
-      if (message.read ?? state.readIds.includes(toMessageId(id, message.key))) continue
-      try {
-        onArrived?.(id, message)
-      } catch (error) {
-        onError('arrived', error)
-      }
+    const unread = arrived.filter(({ key, read }) => !(read ?? state.readIds.includes(toMessageId(id, key))))
+    if (unread.length === 0) return
+    try {
+      onArrived?.(id, unread)
+    } catch (error) {
+      onError('arrived', error)
     }
   }
 
@@ -320,7 +319,7 @@ export function createMessageCenter({ store, captureAccount, sources, onError, o
         if (!state || !requested) return { ok: true, data: { target: null } }
         state.requested = null
         // 没记上不挡客户去看，下次还显示未读而已；没记上的原因 markItems 已经报过。
-        if (requested.id !== null) void markItems(state, snapshotOf(state).items.filter(({ id }) => id === requested.id))
+        if (requested.ids.length > 0) void markItems(state, snapshotOf(state).items.filter(({ id }) => requested.ids.includes(id)))
         return { ok: true, data: { target: requested.target } }
       },
       subscribe(listener) {
@@ -331,7 +330,7 @@ export function createMessageCenter({ store, captureAccount, sources, onError, o
     requestOpen(target, from) {
       const state = currentState()
       if (!state) return
-      state.requested = { target, id: from ? toMessageId(from.source, from.key) : null }
+      state.requested = { target, ids: from ? from.keys.map((key) => toMessageId(from.source, key)) : [] }
       const { sessionRevision } = state.account.lease
       for (const listener of listeners) listener({ type: 'open-requested', sessionRevision })
     },

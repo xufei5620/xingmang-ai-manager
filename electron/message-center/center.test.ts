@@ -34,7 +34,7 @@ function createFixture(sources: Partial<Record<MessageSource, SourceMessages>>, 
     write: vi.fn(async ({ siteId, userId }, record) => { saved.set(`${siteId}-${userId}`, record) }),
   }
   const onError = vi.fn()
-  const arrived = vi.fn<(source: MessageSource, message: SourceMessage) => void>()
+  const arrived = vi.fn<(source: MessageSource, messages: readonly SourceMessage[]) => void>()
   const center = createMessageCenter({
     store,
     onError,
@@ -310,7 +310,7 @@ describe('what arrives while the app is open', () => {
     // Answered, then back in the list: still the same one.
     bots.push([])
     bots.push([message('new'), message('old')])
-    expect(fixture.arrived.mock.calls).toEqual([['bots', expect.objectContaining({ key: 'new' })]])
+    expect(fixture.arrived.mock.calls).toEqual([['bots', [expect.objectContaining({ key: 'new' })]]])
   })
 
   it('says nothing about one that is read already', async () => {
@@ -338,25 +338,26 @@ describe('what arrives while the app is open', () => {
     const fixture = createFixture({ bots })
     await readItems(fixture)
     fixture.arrived.mockImplementationOnce(() => { throw new Error('no notifications') })
-    bots.push([message('a'), message('b')])
+    bots.push([message('a')])
     expect(fixture.onError).toHaveBeenCalledWith('arrived', expect.any(Error))
-    expect(fixture.arrived).toHaveBeenCalledTimes(2)
-    expect((await readItems(fixture)).unreadCount).toBe(2)
+    bots.push([message('a'), message('b'), message('c')])
+    expect(fixture.arrived.mock.lastCall?.[1].map(({ key }) => key)).toEqual(['b', 'c'])
+    expect((await readItems(fixture)).unreadCount).toBe(3)
   })
 })
 
 describe('opening a message from a notice', () => {
   const target = { kind: 'page', page: 'bots' } as const
 
-  it('gives the one that was clicked last, once, and counts it as read', async () => {
-    const fixture = createFixture({ bots: createSource([message('a'), message('b')]) })
+  it('gives the one that was clicked last, once, and counts all it was about as read', async () => {
+    const fixture = createFixture({ bots: createSource([message('a'), message('b'), message('c')]) })
     await readItems(fixture)
     fixture.center.requestOpen({ kind: 'conversation', conversationId: 'c1' })
-    fixture.center.requestOpen(target, { source: 'bots', key: 'b' })
+    fixture.center.requestOpen(target, { source: 'bots', keys: ['b', 'c'] })
     expect(fixture.events).toHaveBeenLastCalledWith({ type: 'open-requested', sessionRevision: 1 })
     expect(await fixture.center.service.takeRequested()).toEqual({ ok: true, data: { target } })
     expect(await fixture.center.service.takeRequested()).toEqual({ ok: true, data: { target: null } })
-    await vi.waitFor(async () => expect((await readItems(fixture)).items.map(({ id, unread }) => [id, unread])).toEqual([['bots:a', true], ['bots:b', false]]))
+    await vi.waitFor(async () => expect((await readItems(fixture)).items.map(({ id, unread }) => [id, unread])).toEqual([['bots:a', true], ['bots:b', false], ['bots:c', false]]))
   })
 
   it('opens a conversation that has no message of its own', async () => {

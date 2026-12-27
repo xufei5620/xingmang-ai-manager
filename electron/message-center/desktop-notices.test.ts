@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { NativeChatTurnOrigin } from '../native-chat/service'
 import type { ChatDomainEvent } from '../ui-bridge/core/chat-contract'
 import type { MessageSource } from '../ui-bridge/core/messages-contract'
-import { buildArrivalNotice, watchHomeChat, type DesktopNotice, type HomeChat } from './desktop-notices'
+import { createArrivalNotices, watchHomeChat, type DesktopNotice, type HomeChat } from './desktop-notices'
 import type { SourceMessage } from './types'
 
 const secret = '给老板写辞职信'
@@ -35,30 +35,56 @@ function createChat() {
 }
 
 describe('desktop notices from the message centre', () => {
+  const inGroup = (key: string, change: Partial<SourceMessage> = {}) => message({ key, target: { kind: 'group-chat', groupId: 'g1' }, ...change })
+
   it('says which part of the app it is, never what the conversation is about', () => {
     const sources: MessageSource[] = ['teamwork', 'groupChat']
     for (const source of sources) {
       for (const change of [{}, { category: 'waiting' }, { interrupted: true }] as const) {
-        const notice = buildArrivalNotice(source, message(change))
-        expect(notice).toMatchObject({ title: source === 'teamwork' ? '多 AI 分工' : 'AI 群聊', key: `${source}:k1` })
-        expect(JSON.stringify(notice)).not.toContain(secret)
+        const notices = createArrivalNotices()(source, [message(change)])
+        expect(notices).toMatchObject([{ title: source === 'teamwork' ? '多 AI 分工' : 'AI 群聊', key: `${source}:k1`, keys: ['k1'] }])
+        expect(JSON.stringify(notices)).not.toContain(secret)
       }
     }
     // The customer named the Bot; what it wrote stays out.
-    expect(buildArrivalNotice('bots', message({ title: '早报' }))).toMatchObject({ title: '早报', body: '已完成，请返回星芒查看结果。' })
+    expect(createArrivalNotices()('bots', [message({ title: '早报' })])).toMatchObject([{ title: '早报', body: '已完成，请返回星芒查看结果。' }])
     // Which tools to open again is our own wording.
-    expect(buildArrivalNotice('settings', message({ category: 'waiting', title: '已切换到另一条', detail: '请退出 Codex' }))).toMatchObject({ title: '已切换到另一条', body: '请退出 Codex' })
+    expect(createArrivalNotices()('settings', [message({ category: 'waiting', title: '已切换到另一条', detail: '请退出 Codex' })])).toMatchObject([{ title: '已切换到另一条', body: '请退出 Codex' }])
   })
 
-  it('goes by the switch for interrupted work only when the work did not finish', () => {
-    expect(buildArrivalNotice('bots', message())?.kind).toBe('task')
-    expect(buildArrivalNotice('bots', message({ category: 'waiting' }))?.kind).toBe('task')
-    expect(buildArrivalNotice('groupChat', message({ interrupted: true }))).toMatchObject({ kind: 'cliTrouble', body: '未完成，请返回星芒查看原因。' })
+  it('goes by the switch for interrupted work only when nothing was finished', () => {
+    const build = createArrivalNotices()
+    expect(build('bots', [message()])[0]?.kind).toBe('task')
+    expect(build('bots', [message({ category: 'waiting' })])[0]?.kind).toBe('task')
+    expect(build('groupChat', [inGroup('a', { interrupted: true })])).toMatchObject([{ kind: 'cliTrouble', body: '未完成，请返回星芒查看原因。' }])
   })
 
   it('leaves out what tells the customer by itself, and what is not over yet', () => {
-    for (const source of ['automations', 'mail', 'chat', 'announcements'] as const) expect(buildArrivalNotice(source, message())).toBeNull()
-    expect(buildArrivalNotice('groupChat', message({ quiet: true }))).toBeNull()
+    const build = createArrivalNotices()
+    for (const source of ['automations', 'mail', 'chat', 'announcements', 'diagnostics'] as const) expect(build(source, [message()])).toEqual([])
+    expect(build('settings', [message({ category: 'announcement' })])).toEqual([])
+    expect(build('groupChat', [inGroup('a', { quiet: true })])).toEqual([])
+  })
+
+  it('raises one notice for answers of the same group that came in together', () => {
+    const build = createArrivalNotices()
+    const other = message({ key: 'z', target: { kind: 'group-chat', groupId: 'g2' } })
+    expect(build('groupChat', [inGroup('a'), inGroup('b'), other])).toMatchObject([
+      { topic: 'groupChat:g1', body: '已完成，请返回星芒查看结果。', keys: ['a', 'b'] },
+      { topic: 'groupChat:g2', keys: ['z'] },
+    ])
+    expect(build('groupChat', [inGroup('c'), inGroup('d', { interrupted: true })])).toMatchObject([{ kind: 'task', body: '部分未完成，请返回星芒查看原因。' }])
+    // Two Bots are two things, even though both lead to the same page.
+    expect(build('bots', [message({ key: 'a' }), message({ key: 'b' })])).toHaveLength(2)
+  })
+
+  it('says so at the end when one of the group did not finish earlier, once', () => {
+    const build = createArrivalNotices()
+    expect(build('groupChat', [inGroup('a', { interrupted: true, quiet: true })])).toEqual([])
+    // Someone asking in between is not the end.
+    expect(build('groupChat', [inGroup('ask', { category: 'waiting' })])).toMatchObject([{ body: '待处理，请返回星芒查看。' }])
+    expect(build('groupChat', [inGroup('b')])).toMatchObject([{ body: '部分未完成，请返回星芒查看原因。' }])
+    expect(build('groupChat', [inGroup('c')])).toMatchObject([{ body: '已完成，请返回星芒查看结果。' }])
   })
 })
 
@@ -72,12 +98,13 @@ describe('desktop notices from the home page', () => {
     emit({ type: 'turn-failed', turnId: 't2', error: { code: 'INSUFFICIENT_BALANCE' }, stopReason: 'insufficient-balance' })
     emit({ type: 'turn-failed', turnId: 't3', error: { code: 'NETWORK_ERROR' } })
     const target = { kind: 'conversation', conversationId: 'c1' }
+    const topic = 'chat:c1'
     expect(notices).toEqual([
-      { key: 'chat:r1', kind: 'task', title: 'Codex 待确认', body: '有操作需要确认，请返回星芒处理。', target },
-      { key: 'chat:r2', kind: 'task', title: 'Codex 待回答', body: '有问题需要回答，请返回星芒查看。', target },
-      { key: 'chat:t1', kind: 'task', title: 'Codex 已完成', body: '请返回星芒查看结果。', target },
-      { key: 'chat:t2', kind: 'cliTrouble', title: 'Codex 未完成', body: '余额不足，请返回星芒查看。', target },
-      { key: 'chat:t3', kind: 'cliTrouble', title: 'Codex 未完成', body: '请返回星芒查看原因。', target },
+      { key: 'chat:r1', kind: 'task', title: 'Codex 待确认', body: '有操作需要确认，请返回星芒处理。', target, topic },
+      { key: 'chat:r2', kind: 'task', title: 'Codex 待回答', body: '有问题需要回答，请返回星芒查看。', target, topic },
+      { key: 'chat:t1', kind: 'task', title: 'Codex 已完成', body: '请返回星芒查看结果。', target, topic },
+      { key: 'chat:t2', kind: 'cliTrouble', title: 'Codex 未完成', body: '余额不足，请返回星芒查看。', target, topic },
+      { key: 'chat:t3', kind: 'cliTrouble', title: 'Codex 未完成', body: '请返回星芒查看原因。', target, topic },
     ])
   })
 

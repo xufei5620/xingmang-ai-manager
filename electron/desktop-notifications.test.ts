@@ -131,6 +131,17 @@ describe('notifications a feature writes itself', () => {
       vi.useRealTimers()
     }
   })
+
+  it('counts one conversation once however often it asks, and keeps only its latest on screen', () => {
+    const { controller, notifications } = fixture()
+    const ask = (index: number) => controller.notifyCustomer({ key: `ask${index}`, topic: 'chat:c1', title: 'Codex 待确认', body: '请返回星芒' })
+    for (let index = 0; index < 30; index += 1) expect(ask(index)).toBe('requested')
+    expect(notifications.filter(({ close }) => close.mock.calls.length === 0)).toHaveLength(1)
+    // A mail reminder and a finished task still come through.
+    for (let index = 0; index < 9; index += 1) expect(controller.notifyCustomer({ key: `mail:${index}`, title: '邮件提醒', body: '乙' })).toBe('requested')
+    expect(controller.notifyCustomer({ key: 'mail:9', title: '邮件提醒', body: '乙' })).toBe('limited')
+    expect(ask(30)).toBe('requested')
+  })
 })
 
 describe('desktop notification lifecycle', () => {
