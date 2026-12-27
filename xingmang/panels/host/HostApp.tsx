@@ -71,6 +71,9 @@ export interface HostAppProps {
 }
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
+type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
+type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out' } | { readonly by: 'relogin'; readonly to: LeftRelogin })
+
 interface Place {
   readonly owner: string | null
   /** 交给页面认人用，见 HostPageProps 的 accountScope。 */
@@ -119,9 +122,9 @@ export function HostApp(props: HostAppProps) {
   /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
-  const [leftRelogin, setLeftRelogin] = useState<'switch-account' | 'forgot-password' | 'code' | null>(null)
+  const [leftRelogin, setLeftRelogin] = useState<LeftRelogin | null>(null)
   /** 走之前问一声：手上有几个画布存不上，走了就没了。 */
-  const [leaving, setLeaving] = useState<{ readonly by: 'sign-out' | 'switch-account'; readonly unsavedBoardCount: number } | null>(null)
+  const [leaving, setLeaving] = useState<Leaving | null>(null)
   const accountRef = useRef<HTMLButtonElement>(null)
   const agentsRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
@@ -224,6 +227,13 @@ export function HostApp(props: HostAppProps) {
       // 先把画布存一次，存不上的主进程会问客户。
       void saveBeforeLeaving(unsaved).then(() => activeBridge?.window.close()).catch(() => undefined)
     },
+  }
+
+  /** 登录过期了存不进去，在登录页换成别的账号就再也存不上了：从那张卡片去登录页，走哪条路都先问。 */
+  function leaveRelogin(to: LeftRelogin): void {
+    const unsavedBoardCount = unsaved.count()
+    if (unsavedBoardCount > 0) setLeaving({ by: 'relogin', to, unsavedBoardCount })
+    else setLeftRelogin(to)
   }
 
   function openLink(target: UiWindowLinkTarget): void {
@@ -632,14 +642,9 @@ export function HostApp(props: HostAppProps) {
               name={hostState.accountName}
               accountLabel={hostState.loginHint ?? hostState.accountName}
               onSignedIn={onSignedIn}
-              onTwoFactor={() => setLeftRelogin('code')}
-              onForgotPassword={() => setLeftRelogin('forgot-password')}
-              onSwitchAccount={() => {
-                // 登录过期了存不进去，换了账号就再也存不上了。
-                const unsavedBoardCount = unsaved.count()
-                if (unsavedBoardCount > 0) setLeaving({ by: 'switch-account', unsavedBoardCount })
-                else setLeftRelogin('switch-account')
-              }}
+              onTwoFactor={() => leaveRelogin('code')}
+              onForgotPassword={() => leaveRelogin('forgot-password')}
+              onSwitchAccount={() => leaveRelogin('switch-account')}
               onRestartApp={restartApp}
             />
           )}
@@ -653,12 +658,13 @@ export function HostApp(props: HostAppProps) {
               onClose={() => setLeaving(null)}
             />
           )}
-          {leaving?.by === 'switch-account' && hostState.phase === 'expired' && (
+          {leaving?.by === 'relogin' && hostState.phase === 'expired' && (
             <LeaveUnsavedDialog
+              switching={leaving.to === 'switch-account'}
               unsavedBoardCount={leaving.unsavedBoardCount}
               onLeave={() => {
                 setLeaving(null)
-                setLeftRelogin('switch-account')
+                setLeftRelogin(leaving.to)
               }}
               onClose={() => setLeaving(null)}
             />

@@ -25,7 +25,7 @@ function installFakeBridge() {
     return act(...args)
   }
   const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsSavedAccountSwitch: true, passwordMinLength: 8, passwordMaxLength: 20 }
-  const session = (change) => ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup: false, account: { userId: 7, username: 'demo', displayName: '示例', group: null }, capabilities, ...change })
+  const session = (change) => ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup: false, pendingTwoFactor: null, account: { userId: 7, username: 'demo', displayName: '示例', group: null }, capabilities, ...change })
   const folderSnapshot = () => ({ sessionRevision: 1, state: disk.folder, displayLocation: disk.folder === 'missing' ? null : disk.place, missingWorks: 0, createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 0 })
   const setFolder = (next) => { change(next); emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folderSnapshot() }) }
   /** 主进程真去读文件夹，读不了就都是这一句。 */
@@ -48,7 +48,9 @@ function installFakeBridge() {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null } }) })
         return ok({ switched: true })
       }),
-      reauthenticate: record('reauthenticate', async () => ok({ status: 'authenticated', session: session({ sessionRevision: 3 }) })),
+      reauthenticate: record('reauthenticate', async ({ loginPassword }) => ok(loginPassword === 'needs-code'
+        ? { status: 'two-factor-required', expiresAt: new Date(Date.now() + 300_000).toISOString(), customerMessage: '请输入验证码' }
+        : { status: 'authenticated', session: session({ sessionRevision: 3 }) })),
       logout: record('logout', async () => {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ authenticated: false, account: null, sessionRevision: 2 }) })
         return ok({ loggedOut: true, sessionRevision: 2 })
@@ -118,7 +120,9 @@ function installFakeBridge() {
     },
   }
   const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
-  window.fakeHost = { calls, change, setFolder, expire }
+  /** 在登录页登好了，还是原来那个人。 */
+  const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
+  window.fakeHost = { calls, change, setFolder, expire, signIn }
 }
 
 export default function register({ check, open }) {
@@ -288,6 +292,16 @@ export default function register({ check, open }) {
     const ask = page.getByRole('dialog', { name: '切换账号' })
     await ask.getByText('有 1 个画布还没存上，切换账号后就没了').waitFor()
     await ask.getByRole('button', { name: '取消' }).click()
+    // 找回密码、输验证码都要去登录页，在那里也能登成别的账号。
+    const goOn = page.getByRole('dialog', { name: '继续登录' })
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    await goOn.getByText('有 1 个画布还没存上，登录别的账号后就没了').waitFor()
+    await goOn.getByRole('button', { name: '取消' }).click()
+    await relogin.getByRole('textbox', { name: '密码' }).fill('needs-code')
+    await relogin.getByRole('button', { name: '登录', exact: true }).click()
+    await goOn.getByText('有 1 个画布还没存上，登录别的账号后就没了').waitFor()
+    await goOn.getByRole('button', { name: '取消' }).click()
+    await words(page).getByText('还没存').waitFor()
     await setDisk(page, { full: false })
     await relogin.getByRole('textbox', { name: '密码' }).fill('demo-password')
     await relogin.getByRole('button', { name: '登录', exact: true }).click()
@@ -349,6 +363,23 @@ export default function register({ check, open }) {
       await cards(page).filter({ hasNotText: '刚才画的' }).click()
       await page.waitForFunction(() => document.querySelectorAll('[data-node]').length === 1)
     }
+  })
+
+  check('going on to the login page and signing in as the same person leads back to the unsaved board', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    await page.evaluate(() => window.fakeHost.expire())
+    await page.getByRole('dialog', { name: '重新登录' }).getByRole('button', { name: '忘记密码' }).click()
+    await page.getByRole('dialog', { name: '继续登录' }).getByRole('button', { name: '继续' }).click()
+    await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await setDisk(page, { full: false })
+    await page.evaluate(() => window.fakeHost.signIn())
+    await words(page).getByText('还没存').waitFor()
+    await saveFailed(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await savedWords(page), ['还没存'])
   })
 
   check('a computer that refuses every folder says why and does not keep asking', async (page) => {

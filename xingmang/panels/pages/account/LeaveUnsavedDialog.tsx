@@ -2,17 +2,19 @@ import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { Button } from '../../ui/controls'
 
 interface LeaveUnsavedDialogProps {
+  /** 点的就是切换账号。找回密码、输验证码时多半还是登原来的账号，不能说成要换人。 */
+  switching: boolean
   unsavedBoardCount: number
   onLeave(): void
   onClose(): void
 }
 
-/** 登录过期了又要换一个账号：手上没存上的画布只有原来的账号能存，先说一声。 */
-export function LeaveUnsavedDialog({ unsavedBoardCount, onLeave, onClose }: LeaveUnsavedDialogProps) {
+/** 登录过期了要去登录页：手上没存上的画布只有原来的账号能存，先说一声。 */
+export function LeaveUnsavedDialog({ switching, unsavedBoardCount, onLeave, onClose }: LeaveUnsavedDialogProps) {
   return (
-    <SettingsSubdialog label="切换账号" width={400} top={250} className="small centered" onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant="danger" onClick={onLeave}>仍然切换</Button></>}>
+    <SettingsSubdialog label={switching ? '切换账号' : '继续登录'} width={400} top={250} className="small centered" onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant={switching ? 'danger' : 'primary'} onClick={onLeave}>{switching ? '仍然切换' : '继续'}</Button></>}>
       <h2>还有画布没存上</h2>
-      <p>有 {unsavedBoardCount} 个画布还没存上，切换账号后就没了。请先重新登录这个账号，再回到画布存好。</p>
+      <p>有 {unsavedBoardCount} 个画布还没存上，{switching ? '切换账号后就没了。请先重新登录这个账号' : '登录别的账号后就没了。请登录原来的账号'}，再回到画布存好。</p>
     </SettingsSubdialog>
   )
 }
