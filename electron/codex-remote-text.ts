@@ -34,6 +34,7 @@ export const remoteMessages = {
   codexUnavailable: '电脑端的 Codex 启动失败，请在电脑端的星芒中查看。',
   commandRefused: 'Codex 请求运行的命令过长，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。',
   commandHidden: 'Codex 请求运行的命令中含有密钥等需要隐去的内容，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。',
+  fileNameHidden: 'Codex 请求修改的文件中，有文件名含密钥等需要隐去的内容，无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。',
   permissionsRefused: 'Codex 请求了额外权限，但请求范围无法在手机上完整显示，已自动拒绝。如确有需要，请在电脑端直接使用 Codex 完成此操作。',
   staleApprovalCard: '此卡片已失效（已处理、已超时，或电脑端的星芒已重启），本次操作未生效。如有需要您确认的操作，将另发新卡片。',
   clockAhead: '电脑与手机的时间相差过大，此消息未执行。请校准电脑时间后重新发送。',

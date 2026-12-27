@@ -210,6 +210,34 @@ describe('app center state', () => {
     expect(listener).not.toHaveBeenCalled()
   })
 
+  it('keeps the newer count when two reads come back in the wrong order', async () => {
+    const answers: ((report: AppActivityReport) => void)[] = []
+    const { service, activityChanged } = createAppCenterService({
+      store: createAppChoiceStore(createDirectory()),
+      captureAccount: () => ({ lease: lease(), isCurrent: () => true }),
+      connectedDomainIds: () => ['groupChat'],
+      readActivity: () => new Promise((resolve) => { answers.push(resolve) }),
+      noteReadFailure: vi.fn(),
+    })
+    const counts: number[] = []
+    service.subscribe((event) => { if (event.type === 'app-resume-updated') counts.push(event.snapshot.pendingApprovals.length) })
+    const alert = { alertId: 'w1', appId: 'compare' as const, title: '提醒', customerMessage: '提醒', severity: 'warning' as const, createdAt: '2026-12-26T00:00:00.000Z' }
+    const older = { items: [{ approvals: [approval], alerts: [alert] }], failedDomainIds: [] }
+    const newer = { items: [{ alerts: [alert] }], failedDomainIds: [] }
+    const first = activityChanged('compare')
+    const acknowledged = service.acknowledgeAlert({ appId: 'compare', alertId: 'w1' })
+    const overview = service.getOverviewSnapshot()
+    const second = activityChanged('compare')
+    answers[3](newer)
+    await second
+    for (const answer of answers.slice(0, 3)) answer(older)
+    await first
+    expect(await acknowledged).toMatchObject({ ok: true, data: { pendingApprovals: [] } })
+    expect(await overview).toMatchObject({ ok: true, data: { totalPendingApprovalCount: 0 } })
+    expect(counts.length).toBeGreaterThan(1)
+    expect(new Set(counts)).toEqual(new Set([0]))
+  })
+
   it('leaving an app cancels nothing and falls back to the one still open', async () => {
     const fixture = createFixture()
     fixture.setReport({ items: [{ tasks: [task('canvas')] }] })
