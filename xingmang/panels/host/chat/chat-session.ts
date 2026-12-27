@@ -3,6 +3,7 @@ import type {
   ChatConversationSummary,
   ChatDomainEvent,
   ChatDomainService,
+  ChatDraft,
   ChatErrorCode,
   ChatInteractiveResponseInput,
   ChatMessageAttachmentInput,
@@ -24,6 +25,7 @@ import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLog
 import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { createObservable } from '../observable'
+import { createDraftKeeper, joinWords } from './draft-keeper'
 import { replayEvents } from './pending-events'
 import type { UiDomainApi } from '../bridge'
 import type { SkillList } from './skill-props'
@@ -73,6 +75,8 @@ export interface ChatSessionState {
   folderId: string | null
   list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; unreadable?: boolean }
   conversations: Readonly<Record<string, OpenConversation>>
+  /** 输入框里的字只有界面自己拿着，主程序没替客户留住。 */
+  wordsAtRisk: boolean
 }
 
 export interface ChatSessionOptions {
@@ -99,6 +103,7 @@ export const emptyChatState: ChatSessionState = {
   folderId: null,
   list: { status: 'loading', items: [], nextCursor: null, loadingMore: false },
   conversations: {},
+  wordsAtRisk: true,
 }
 
 type SkillSource = Pick<UiDomainApi<SkillsDomainService>, 'listForChat'>
@@ -142,18 +147,18 @@ function byUpdatedAt(left: ChatConversationSummary, right: ChatConversationSumma
   return right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId)
 }
 
-/** 有没有还没发出去、或者说不准发没发出去的话。它们只在内存里，这时候不能把界面关掉。 */
-export function hasUnsentWords({ homeText, homeAttachments, conversations }: ChatSessionState): boolean {
-  return homeText.trim() !== '' || homeAttachments.length > 0 || Object.values(conversations).some(({ text, attachments, outgoing }) => text.trim() !== '' || attachments.length > 0 || outgoing !== undefined)
+/** 有没有只在界面这里、关掉就没了的：挂着的附件、正在发或者说不准的那一句、主程序没留住的字。这时候不能把界面关掉。 */
+export function hasUnsentWords({ homeText, homeAttachments, conversations, wordsAtRisk }: ChatSessionState): boolean {
+  return (wordsAtRisk && homeText.trim() !== '') || homeAttachments.length > 0 || Object.values(conversations).some(({ text, attachments, outgoing }) => (wordsAtRisk && text.trim() !== '') || attachments.length > 0 || outgoing !== undefined)
 }
 
 export function toComposerAttachment({ attachmentId, name, kind }: ChatMessageAttachmentInput): ComposerAttachment {
   return { id: attachmentId, name, icon: kind === 'image' ? 'image' : iconForFile(name), image: kind === 'image' }
 }
 
-/** 没发出去的字放回输入框。里面已经有字的接在前面，两边都不丢。 */
-function joinWords(returned: string, draft: string): string {
-  return draft.trim() === '' ? returned : `${returned.trimEnd()}\n${draft}`
+/** 上次交出去、没等到回话的那一句。读到对话以后跟记录对一遍，在里面就收掉。 */
+function toUnconfirmed({ unconfirmedText }: ChatDraft): OutgoingMessage | undefined {
+  return unconfirmedText ? { text: unconfirmedText, attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } } : undefined
 }
 
 function joinSkills(returned: ReadonlyArray<SkillForChat>, chosen: ReadonlyArray<SkillForChat>): ReadonlyArray<SkillForChat> {
@@ -195,6 +200,8 @@ export function createChatSession(options: ChatSessionOptions) {
   let providerChosen = false
   let skillService: SkillSource | null = null
   const skillReads = new Map<string, number>()
+  const drafts = createDraftKeeper({ chat, notify, getState: store.getState, onRestore: restoreDrafts, onRiskChange: (wordsAtRisk) => store.getState().wordsAtRisk !== wordsAtRisk && update({ wordsAtRisk }) })
+  store.subscribe(drafts.follow)
 
   function update(change: Partial<ChatSessionState>) {
     store.setState((current) => ({ ...current, ...change }))
@@ -333,6 +340,7 @@ export function createChatSession(options: ChatSessionOptions) {
     loads.delete(id)
     ledgers.delete(id)
     askedBefore.delete(id)
+    drafts.forget(id)
     store.setState((current) => {
       const conversations = { ...current.conversations }
       delete conversations[id]
@@ -440,13 +448,29 @@ export function createChatSession(options: ChatSessionOptions) {
 
   function show(id: string, detail?: ChatConversationDetail) {
     if (conversation(id)) return
+    const draft = drafts.take(id)
+    const view: OpenConversation = draft ? { ...emptyConversation, text: draft.text, outgoing: toUnconfirmed(draft) } : emptyConversation
     store.setState((current) => ({
       ...current,
       conversations: {
         ...current.conversations,
-        [id]: detail ? { ...emptyConversation, status: 'ready', detail } : emptyConversation,
+        [id]: detail ? { ...view, status: 'ready', detail } : view,
       },
     }))
+  }
+
+  /** 读回来以前客户已经接着写了的，接在后面。没打开过的对话，等打开时再填。 */
+  function restoreDrafts(saved: ReadonlyArray<ChatDraft>) {
+    const home = saved.find(({ conversationId }) => conversationId === null)
+    if (home) store.setState((current) => ({ ...current, homeText: joinWords(home.text, current.homeText) }))
+    for (const id of Object.keys(store.getState().conversations)) {
+      const draft = drafts.take(id)
+      if (!draft) continue
+      patch(id, (current) => {
+        const outgoing = current.outgoing ?? toUnconfirmed(draft)
+        return { ...current, text: joinWords(draft.text, current.text), outgoing: current.detail ? settleOutgoing(outgoing, current.detail, id) : outgoing }
+      })
+    }
   }
 
   function open(id: string) {
@@ -589,11 +613,14 @@ export function createChatSession(options: ChatSessionOptions) {
   function refresh() {
     void loadCatalog()
     void loadList()
+    if (owner !== null) void drafts.load(owner)
     for (const id of Object.keys(store.getState().conversations)) void readConversation(id)
   }
 
   function clear() {
     generation += 1
+    // 在清画面之前停下，清空的那一下不能当成客户自己删掉的。
+    drafts.stop()
     for (const buffer of buffers.values()) buffer.clear()
     buffers.clear()
     loads.clear()

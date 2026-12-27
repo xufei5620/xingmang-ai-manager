@@ -129,6 +129,91 @@ export default function register({ check, open }) {
     assert.equal(await sendButton(page).isDisabled(), false)
   })
 
+  const box = (page) => composer(page).locator('textarea')
+
+  async function signOut(page) {
+    await page.locator('.xm-account-row .account').click()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await composer(page).waitFor({ state: 'detached' })
+  }
+
+  async function signIn(page, userId) {
+    await page.evaluate((id) => window.homeHost.signIn(id), userId)
+    await page.locator('.composer-model-bar .model').waitFor()
+    await page.waitForTimeout(200)
+  }
+
+  async function openConversation(page) {
+    await page.getByRole('navigation', { name: '页面' }).getByRole('button', { name: '历史对话' }).click()
+    await page.locator('.history-open').first().click()
+    await page.locator('.conversation-composer textarea').waitFor()
+    await page.waitForTimeout(200)
+  }
+
+  /** 关掉软件再打开。 */
+  async function reopen(page) {
+    await page.reload()
+    await page.locator('.composer-model-bar .model').waitFor()
+    await page.waitForTimeout(200)
+  }
+
+  check('home: words not sent yet are there again after signing out and after a restart, and gone once sent', async (page) => {
+    await enter(page)
+    await box(page).fill('帮我整理这个月的订单')
+    await signOut(page)
+    await signIn(page, 8)
+    assert.equal(await box(page).inputValue(), '', 'somebody else sees nothing')
+    await box(page).fill('同事写的一句')
+    await signOut(page)
+    await signIn(page, 7)
+    assert.equal(await box(page).inputValue(), '帮我整理这个月的订单', 'the same person finds it again')
+    await box(page).fill('帮我整理这个月的订单，按金额排序')
+    await reopen(page)
+    assert.equal(await box(page).inputValue(), '帮我整理这个月的订单，按金额排序', 'also after a restart')
+
+    await sendButton(page).click()
+    await page.locator('.conversation-turn').first().waitFor()
+    assert.equal(await box(page).inputValue(), '')
+    await box(page).fill('还要一份汇总')
+    await reopen(page)
+    assert.equal(await box(page).inputValue(), '', 'what was sent does not come back')
+    await openConversation(page)
+    assert.equal(await box(page).inputValue(), '还要一份汇总', 'a conversation keeps its own')
+    assert.equal((await calls(page, 'send')).length, 0, 'nothing is sent by itself')
+  })
+
+  check('home: words that failed to go out come back once, and a message still on its way is not taken for unsent', async (page) => {
+    await enter(page)
+    await page.evaluate(() => { window.homeHost.refuseSend = true })
+    await box(page).fill('第一句')
+    await sendButton(page).click()
+    await page.getByText('未发送').first().waitFor()
+    await box(page).fill('第二句')
+    await reopen(page)
+    await openConversation(page)
+    assert.equal(await box(page).inputValue(), '第一句\n第二句')
+
+    await page.evaluate(() => { window.homeHost.holdSend = true })
+    await sendButton(page).click()
+    await page.waitForFunction(() => window.homeHost.calls.some(([name]) => name === 'send'))
+    await reopen(page)
+    await openConversation(page)
+    // 不知道到没到，不能悄悄放回输入框让客户再付一次钱，也不能不见了。
+    assert.equal(await box(page).inputValue(), '')
+    await page.getByText('第二句').first().waitFor()
+  })
+
+  check('home: words too long to be kept are said to be so, once, and nothing is cut off', async (page) => {
+    await enter(page)
+    await box(page).fill('短的')
+    await box(page).fill('长'.repeat(201))
+    await page.getByText('这段文字太长，退出账号或关闭星芒后不会保留').waitFor({ timeout: 5000 })
+    await box(page).fill('长'.repeat(202))
+    assert.equal((await box(page).inputValue()).length, 202)
+    await reopen(page)
+    assert.equal(await box(page).inputValue(), '')
+  })
+
   check('conversation: a skill the main process no longer finds gives the words and the skill back', async (page) => {
     await enter(page)
     await openSkills(page)

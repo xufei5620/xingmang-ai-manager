@@ -1143,6 +1143,29 @@ export type ChatDomainEvent =
     }
   | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
 
+/** 输入框里还没发出去的字。只有字：附件、文件夹、技能都不在里面。 */
+export interface ChatDraft {
+  /** null 是首页的输入框。 */
+  readonly conversationId: string | null
+  readonly text: string
+  /** 已经交出去、说不准到没到的那一句。没有就不写。 */
+  readonly unconfirmedText?: string
+}
+
+/** 这些字是谁的。换账号时晚到的一次保存，凭它才不会记到新账号名下。 */
+export type ChatDraftOwner = Pick<UiAccountLease, 'siteId' | 'userId'>
+
+export interface ChatDraftsSnapshot {
+  readonly owner: ChatDraftOwner
+  /** 一段最多存多少个字。再长就不存，由界面当场说明，不截短。 */
+  readonly maxTextLength: number
+  readonly drafts: readonly ChatDraft[]
+}
+
+export interface ChatSaveDraftInput extends ChatDraft {
+  readonly owner: ChatDraftOwner
+}
+
 export interface ChatDomainService {
   listProviders(input?: { readonly includeUnverified?: boolean }): Promise<UiResult<ChatProviderCatalogSnapshot, ChatErrorCode>>
   /**
@@ -1170,6 +1193,10 @@ export interface ChatDomainService {
   ): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
   /** 在系统的文件管理器里打开客户选好的文件夹。只收编号，位置由主程序自己找，也不还给界面。 */
   openProjectFolder(input: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
+  /** 这个账号上次没发出去的字。只存在这台电脑上，每个账号各存各的。 */
+  listDrafts(): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>>
+  /** 每改一次叫一次，由主程序攒着写盘。两段都是空的就清掉。`kept` 是 false 时没有存，以前存的那一份也不留，免得回来时少了半截。 */
+  saveDraft(input: ChatSaveDraftInput): Promise<UiResult<{ readonly kept: boolean }, ChatErrorCode>>
   listConversations(input?: {
     readonly providerId?: string
     readonly cursor?: string

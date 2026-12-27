@@ -99,6 +99,8 @@ export function createChatScope(currentLease: () => UiAccountLease | null, clock
   }
   return {
     getLease, isCurrent, check, scoped, emit,
+    /** Whose conversations are still here, also after their login has run out. Null once everything is closed. */
+    getOwner: () => owner,
     now: clock ?? (() => new Date().toISOString()),
     nextId: (): string => randomUUID(),
     subscribe(listener: (event: ChatDomainEvent) => void) {

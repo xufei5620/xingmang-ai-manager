@@ -22,6 +22,7 @@ import { createNativeChatFolders } from './service-folders'
 import { createNativeChatHistoryReader } from './history'
 import { buildHistoryPathScope } from './history/transcript'
 import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
+import { createDraftMethods, createNativeChatDrafts, type NativeChatDrafts } from './service-drafts'
 import { createNativeChatQuestionLog, type NativeChatQuestionLog } from './service-question-log'
 import { createRooms, type ChatRoom, type NativeChatHistory } from './service-rooms'
 import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
@@ -151,6 +152,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     openFolder: options.openFolder && (directory => options.openFolder!(directory, options.windowsExecutionMode)),
     attachments: options.attachments, history,
     questions: createNativeChatQuestionLog(options.hidden ? hiddenRoot : root), homeFolder: userHome,
+    drafts: options.hidden ? undefined : createNativeChatDrafts(root),
     // Where a program of lower trust could edit the records, only a fresh
     // choice in a dialog may open a folder again.
     rememberFolders: options.windowsExecutionMode === 'same-user' || process.platform !== 'win32',
@@ -174,6 +176,7 @@ interface ChatDependencies extends Host {
   keepRecords?: number
   history?: NativeChatHistory
   questions?: NativeChatQuestionLog
+  drafts?: NativeChatDrafts
   rememberFolders?: boolean
   homeFolder?: string
   now?: () => string
@@ -217,11 +220,11 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       }
     },
   })
-  const { questions } = deps
+  const { questions, drafts } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
   const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, onTiming: deps.onTiming })
   const { restore, ...conversations } = createConversations({
-    scope, rooms, store, catalog, folders, questions, busy: turns.busy,
+    scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy,
     keepRecords: deps.keepRecords ?? nativeChatIndexLimits.conversations,
   })
   function room(id: string): ChatRoom {
@@ -265,14 +268,15 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       draining = Promise.all([turns.drain(), rooms.stopReading(), ...[...checks].map(guard => guard.shutdown())])
         .then(() => undefined).finally(() => { draining = undefined })
     }
-    return draining
+    // Every time, also while an earlier call is still waiting for replies to stop.
+    return Promise.all([draining, drafts?.flush()]).then(() => undefined)
   }
 
   return {
     listProviders: catalog.listProviders, getDefaultProvider: catalog.getDefaultProvider,
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
-    selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods,
+    selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods, ...createDraftMethods(scope, drafts),
     openProjectFolder: input => scope.scoped(async lease => {
       checkFields(input, ['folderId'])
       if (!deps.openFolder) reject('UNSUPPORTED')
@@ -341,6 +345,8 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       const waiting = quiesce()
       scope.close()
       await waiting
+      // Something may have been typed while the replies were being stopped.
+      await drafts?.flush()
       rooms.rooms.clear()
       folders.clear()
       attachments.clear()

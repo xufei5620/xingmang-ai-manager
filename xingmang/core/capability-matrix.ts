@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 界面与后端统一接口方法全集（共 138 项：对话 34、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
+ * M1-01 界面与后端统一接口方法全集（共 140 项：对话 36、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
  * 其余领域按领域记在 `UI_DOMAIN_CAPABILITY_MATRIX`。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
@@ -16,6 +16,8 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.removeAttachment',
   'chat.selectProjectFolder',
   'chat.openProjectFolder',
+  'chat.listDrafts',
+  'chat.saveDraft',
   'chat.listConversations',
   'chat.getConversation',
   'chat.getFileChangeDiff',
@@ -202,6 +204,16 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '用系统的文件管理器打开刚选好的项目目录，只收目录标识；目录不在了、没有权限分开说明。',
+  },
+  'chat.listDrafts': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '读回这个账号没发出去的字，首页一段、每条对话各一段；文件坏了当没有。',
+  },
+  'chat.saveDraft': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '没发出去的字按账号存在这台电脑上，不上传；写明是谁的，跟当前账号对不上就不收。太长、太多时不存并说明。',
   },
   'chat.listConversations': {
     sites: { xm: 'supported', api: 'supported' },

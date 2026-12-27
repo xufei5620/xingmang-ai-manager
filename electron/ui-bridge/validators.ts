@@ -24,6 +24,7 @@ import type {
   ChatPermissionMode,
   ChatPlanDecision,
   ChatRemoveAttachmentInput,
+  ChatSaveDraftInput,
   ChatSelectAttachmentsInput,
   ChatSelectProjectFolderInput,
   ChatSendMessageInput,
@@ -552,6 +553,23 @@ function validateOpenProjectFolder(args: readonly unknown[]): { readonly folderI
   return { folderId: requireIdentifier(obj.folderId, '文件夹标识') }
 }
 
+/** 正文不修剪，客户怎么写的就怎么存回去。是谁的、哪一段对话，由对话服务对着当前账号再查一遍。 */
+function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
+  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'unconfirmedText'], '未发送文字参数')
+  const owner = requirePlainObject(obj.owner, ['siteId', 'userId'], '账号参数')
+  const { siteId } = owner
+  if (siteId !== 'xm' && siteId !== 'api') fail('账号参数格式错误')
+  const { text, unconfirmedText } = obj
+  if (typeof text !== 'string' || text.length > 200_000) fail('未发送文字格式错误')
+  if (unconfirmedText !== undefined && (typeof unconfirmedText !== 'string' || unconfirmedText.length > 200_000)) fail('未发送文字格式错误')
+  return {
+    owner: { siteId, userId: requireSafeIntInRange(owner.userId, '账号标识', 1, Number.MAX_SAFE_INTEGER) },
+    conversationId: obj.conversationId === null ? null : requireIdentifier(obj.conversationId, '对话标识'),
+    text,
+    ...(unconfirmedText !== undefined ? { unconfirmedText } : {}),
+  }
+}
+
 function validateListConversations(args: readonly unknown[]): {
   readonly providerId?: string
   readonly cursor?: string
@@ -946,6 +964,8 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.removeAttachment': validateRemoveAttachment,
   'xingmang-ui:chat.selectProjectFolder': validateSelectProjectFolder,
   'xingmang-ui:chat.openProjectFolder': validateOpenProjectFolder,
+  'xingmang-ui:chat.listDrafts': assertNoArgs,
+  'xingmang-ui:chat.saveDraft': validateSaveDraft,
   'xingmang-ui:chat.listConversations': validateListConversations,
   'xingmang-ui:chat.getConversation': validateGetConversation,
   'xingmang-ui:chat.getFileChangeDiff': validateFileChangeRef,
