@@ -46,13 +46,13 @@ function windowsShardCommands() {
 }
 
 // Linux and macOS run `npm test` in two jobs that start together: the vitest
-// half in linux-vitest and the two macos-vitest shards, the scripts inside
+// half in linux-vitest and the three macos-vitest shards, the scripts inside
 // linux-test and macos-test. The browser half is dealt into the same numbered
 // shares Windows runs: on Linux beside the renderer v2 shards, on macOS between
 // macos-test and the vitest shards.
 const nodeHalfOfNpmTest = 'npm run test:scripts && npm run test:browser'
 const linuxScriptsStep = 'npm run test:scripts'
-const macosNodeStep = 'npm run test:scripts && npm run test:browser:1 && npm run test:browser:2'
+const macosNodeStep = 'npm run test:scripts && npm run test:browser:1'
 
 /** Every command a job runs, matrix entries included, cut at `&&`. */
 function jobCommands(jobName) {
@@ -844,7 +844,7 @@ test('each platform runs every vitest file once, through npm test or its shards'
   assert.equal(packageJson.scripts.test.split('&&')[0].trim(), 'npm run test:vitest')
 
   // Each platform runs the whole of test:vitest: Windows as the six shards the
-  // split test above pins, Linux in one piece, macOS as two shards.
+  // split test above pins, Linux in one piece, macOS as three shards.
   for (let index = 1; index <= 6; index += 1) {
     assert.ok(windowsShardCommands().includes(`npm run test:vitest:${index}`), `Windows must dispatch test:vitest:${index}`)
   }
