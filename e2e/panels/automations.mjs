@@ -201,6 +201,41 @@ export default function register({ check, open }) {
     await page.getByRole('status').getByText('已停止').waitFor()
   })
 
+  check('clicking try out again and again runs it once and keeps saying it is running', async (page) => {
+    await openPage()
+    const runs = page.locator('.automations-run')
+    const before = await runs.count()
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    const tryOut = dialog.getByRole('button', { name: '试运行' })
+    await content.fill('试一次')
+    for (let click = 0; click < 5; click += 1) {
+      await tryOut.click()
+      await page.getByRole('status').getByText('正在试运行').waitFor()
+      await page.waitForFunction(() => !document.querySelector('.automations-try').disabled)
+    }
+    // 不带按钮的提示排在带「取消」的后面，要等这条收走才看得出后面有没有排着别的。
+    await page.waitForFunction(() => !document.querySelector('.xm-toast')?.textContent.includes('正在试运行'))
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    assert.equal(await runs.count(), before + 1)
+
+    // 内容改过就不是同一次了，照旧说清上一次还没结束。
+    await content.fill('换个内容')
+    await tryOut.click()
+    await page.getByText('上一次还没结束').waitFor()
+    assert.equal(await runs.count(), before + 1)
+
+    // 停下以后再点，是新的一次。
+    await content.fill('试一次')
+    await tryOut.click()
+    await page.getByRole('button', { name: '取消' }).click()
+    await page.getByRole('status').getByText('已停止').waitFor()
+    await tryOut.click()
+    await page.getByRole('status').getByText('正在试运行').waitFor()
+    assert.equal(await runs.count(), before + 2)
+  })
+
   check('a damaged file is only put aside when the customer asks to start over', async (page) => {
     await openPage()
     await page.goto(`${page.url()}&damaged`)

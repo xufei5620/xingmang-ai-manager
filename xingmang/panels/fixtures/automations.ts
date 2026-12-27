@@ -1,4 +1,5 @@
 import type { AutomationAiOption, AutomationDomainService, AutomationOverview, AutomationRunView, AutomationTaskView } from '../../core/automation-contract'
+import { isUnderway } from '../pages/automations/automation-state'
 import type { AutomationActions, AutomationNeed } from '../pages/automations/types'
 
 /** 界面稿里的“今天”。记录的时间都从它往回数，跟在哪一天打开无关。 */
@@ -77,6 +78,7 @@ export const emptyOverview: AutomationOverview = { ...sampleOverview, tasks: [],
 export function createSampleActions(read: () => AutomationOverview, write: (overview: AutomationOverview) => void): AutomationActions {
   let created = 0
   let removed: AutomationTaskView | undefined
+  const trials = new Map<string, string>()
   function changeTasks(change: (current: ReadonlyArray<AutomationTaskView>) => ReadonlyArray<AutomationTaskView>) {
     write({ ...read(), tasks: change(read().tasks) })
   }
@@ -127,8 +129,15 @@ export function createSampleActions(read: () => AutomationOverview, write: (over
       changeTasks((current) => [...current, task])
       return { ok: true, data: task }
     },
-    tryTask: async ({ draft }) => {
-      const run: AutomationRunView = { ...usualRun, runId: `try-${created += 1}`, taskId: null, title: draft.title.trim() || draft.content.trim().slice(0, 8), trigger: 'trial', status: 'running', startedAt: sampleNow.toISOString(), conversationId: 'trial' }
+    // 跟主进程一样：同一个编号给回同一次，换了编号又还没结束的不收。
+    tryTask: async ({ clientRequestId, taskId, draft }) => {
+      const known = read().runs.find((run) => run.runId === trials.get(clientRequestId))
+      if (known) return { ok: true, data: known }
+      if (read().runs.some((run) => run.trigger === 'trial' && run.taskId === taskId && isUnderway(run))) {
+        return { ok: false, error: { code: 'ALREADY_RUNNING', customerMessage: '上一次还没结束，请稍后再试。', retryable: true } }
+      }
+      const run: AutomationRunView = { ...usualRun, runId: `try-${created += 1}`, taskId, title: draft.title.trim() || draft.content.trim().slice(0, 8), trigger: 'trial', status: 'running', startedAt: sampleNow.toISOString(), conversationId: 'trial' }
+      trials.set(clientRequestId, run.runId)
       write({ ...read(), runs: [run, ...read().runs] })
       return { ok: true, data: run }
     },

@@ -16,6 +16,7 @@ import {
   describeStop,
   draftFromTask,
   draftFromTemplate,
+  isUnderway,
   keepUnfinished,
   resolveTaskLook,
   runActions,
@@ -133,6 +134,8 @@ export function AutomationsPage(props: AutomationsPageProps) {
   const changed = editor !== null && editor.task !== null && JSON.stringify(editor.draft) !== JSON.stringify(editor.opened)
   const leaveEditor = useLeaveGuard()
   useUnsavedText('自动任务', changed)
+  /** 收下的那一次试运行，按上面同一件事记着。 */
+  const trials = useRef(new Map<string, string>())
   // 填写窗口开着时整页被换掉（登录过期去了登录页），跟点关闭一样留着。
   const leave = useRef(keepNewTask)
   useEffect(() => { leave.current = keepNewTask })
@@ -272,10 +275,23 @@ export function AutomationsPage(props: AutomationsPageProps) {
 
   function tryNow({ task, draft }: EditorState) {
     const key = `try:${task?.taskId ?? ''}:${JSON.stringify(draft)}`
+    // 收下以后编号先留着：还没做完又点，主进程给回同一次，不多跑，也不报错。看见它结束了再点，才是新的一次。
+    const trial = runs.find((run) => run.runId === trials.current.get(key))
+    if (trial && !isUnderway(trial)) forgetTrial(key)
     void perform(() => actions.tryTask({ clientRequestId: requestIdFor(key), taskId: task?.taskId ?? null, draft }), (run) => {
-      requestIds.current.delete(key)
+      if (!isUnderway(run)) {
+        forgetTrial(key)
+        onNotify({ text: describeStop(run) })
+        return
+      }
+      trials.current.set(key, run.runId)
       onNotify({ text: '正在试运行', actionLabel: '取消', onAction: () => stop(run.runId) })
     })
+  }
+
+  function forgetTrial(key: string) {
+    requestIds.current.delete(key)
+    trials.current.delete(key)
   }
 
   function act(run: AutomationRunView, action: RunAction) {

@@ -13,6 +13,7 @@ import {
   draftFromTask,
   draftFromTemplate,
   findDraftProblem,
+  isUnderway,
   keepUnfinished,
   resolveAiLogo,
   resolveTaskLook,
@@ -159,6 +160,11 @@ describe('automation drafts', () => {
     expect(findDraftProblem({ ...draft, content: '  ' }, sampleOverview.aiOptions)).toMatchObject({ field: 'content' })
     expect(findDraftProblem({ ...draft, providerId: 'gone' }, sampleOverview.aiOptions)).toEqual({ field: 'ai', text: '请选择 AI' })
     expect(findDraftProblem({ ...draft, providerId: 'grok' }, sampleOverview.aiOptions)).toEqual({ field: 'ai', text: '未安装' })
+  })
+
+  it('counts a run as underway until it has ended or been paused', () => {
+    const statuses: AutomationRunStatus[] = ['queued', 'running', 'awaiting-answer', 'awaiting-confirmation', 'completed', 'stopped', 'failed', 'paused', 'unconfirmed', 'skipped']
+    expect(statuses.filter((status) => isUnderway(run(status)))).toEqual(['queued', 'running', 'awaiting-answer', 'awaiting-confirmation'])
   })
 
   it('carries a task into its draft unchanged', () => {
