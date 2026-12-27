@@ -134,7 +134,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
   function adopt(member: GroupChatMemberView, button: HTMLButtonElement) {
     const version = currentVersionOf(member)
     if (!version) return
-    if (group.folder.kind !== 'none') {
+    if (group.folder.kind !== 'none' || group.folder.missing) {
       // 原来的文件夹不在了，另建一个；弹窗里写明，客户点了才写。
       props.onPreviewAdoption(groupId, version, ...(group.folder.missing ? [{ kind: 'new' } as const] : []))
       return
@@ -204,7 +204,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
             {group.unrestoredFiles.length > 0 && (
               <div className="group-chat-folder-notice group-chat-unrestored" role="alert">
                 <Icon name="triangle-alert" size={17} />
-                <span title={group.unrestoredFiles.join('\n')}>{describeUnrestored(group.unrestoredFiles)}</span>
+                <span title={group.unrestoredFiles.join('\n')}>{describeUnrestored(group)}</span>
                 <Button disabled={props.busy} onClick={() => props.onUndo(groupId)}>重试</Button>
               </div>
             )}

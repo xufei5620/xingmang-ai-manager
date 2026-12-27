@@ -735,7 +735,8 @@ function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, ui
 }
 
 function focusExistingWindow(): boolean {
-  const window = BrowserWindow.getAllWindows()[0]
+  // 群聊画预览图、画布、付款都有自己的窗口，画图的那扇还是藏着的。只有主窗口登记过界面释放。
+  const window = BrowserWindow.getAllWindows().find((candidate) => rendererReleases.has(candidate.webContents))
   if (!window || window.isDestroyed()) return false
   if (window.isMinimized()) window.restore()
   if (!window.isVisible()) window.show()

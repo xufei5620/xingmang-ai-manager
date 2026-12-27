@@ -32,9 +32,9 @@ import {
   parseVersionInput,
 } from './inputs'
 import type { PagePictureMaker } from './page-picture'
-import type { GroupChatConversationInput, GroupChatFolderPort, GroupChatPort, GroupChatTurnEvent } from './port'
+import type { GroupChatConversationInput, GroupChatFolderOwner, GroupChatFolderPort, GroupChatPort, GroupChatTurnEvent } from './port'
 import { buildFollowUpPrompt, buildUnconfirmedPrompt, continuePrompt } from './prompts'
-import { GroupChatStore, maximumGroups, type StoredGroup, type StoredMember } from './store'
+import { GroupChatStore, maximumGroups, type StoredEarlierFolder, type StoredGroup, type StoredMember, type StoredPlacement } from './store'
 import {
   GroupChatError,
   groupChatFailure,
@@ -179,6 +179,8 @@ interface LiveGroup {
   folderMissing: boolean
   /** 写入没成、还欠着没退回去的文件。 */
   unrestored: readonly string[]
+  /** 删除窗口里给客户看过的：这些文件没恢复，删了群聊备份也没了。没看过的不许跟着删。 */
+  lossShown: ReadonlySet<string>
   /** 正在删，新的一轮一律不接。 */
   removing: boolean
   removed: boolean
@@ -195,6 +197,7 @@ interface LiveGroup {
 
 interface Scope {
   readonly key: string
+  readonly owner: GroupChatFolderOwner
   readonly store: GroupChatStore
   readonly groups: Map<string, LiveGroup>
   readonly requests: Map<string, { readonly digest: string; readonly group: Promise<LiveGroup> }>
@@ -355,6 +358,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (!scope) {
       const created: Scope = {
         key,
+        owner: { siteId: lease.siteId, userId: lease.userId },
         store: new GroupChatStore(options.root, lease),
         groups: new Map(),
         requests: new Map(),
@@ -394,7 +398,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       let changed = false
       let unfinished = record.pendingAdoption !== null
       try {
-        const outcome = await settleRecords(scope, record)
+        const outcome = await settleRecords(scope, record.groupId, record)
         changed = outcome === 'recorded'
         unfinished = outcome === 'unfinished'
       } catch (error) {
@@ -424,10 +428,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }
 
   /** 文件已经弄好、只差记一笔的，照账本补记。不碰客户的文件。unfinished 是文件也只弄到一半，要接着退。 */
-  async function settleRecords(scope: Scope, record: StoredGroup): Promise<'settled' | 'recorded' | 'unfinished'> {
+  async function settleRecords(scope: Scope, groupId: string, record: StoredPlacement): Promise<'settled' | 'recorded' | 'unfinished'> {
     const latest = record.pendingAdoption ?? record.adoptions.at(-1)
     if (!latest) return 'settled'
-    const journal = await readJournal(scope.store.adoptionRoot(record.groupId, latest.adoptionId))
+    const journal = await readJournal(scope.store.adoptionRoot(groupId, latest.adoptionId))
     if (record.pendingAdoption) {
       if (journal?.phase === 'applying') return 'unfinished'
       if (journal?.phase === 'applied') {
@@ -465,10 +469,118 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         throw new UnrestoredError(blocked)
       }
     }
-    await settleRecords(scope, record)
+    await settleRecords(scope, record.groupId, record)
+    group.unrestored = []
     await save(scope, group)
     emit(scope, group)
     return true
+  }
+
+  // ---- 找不到了的文件夹 ----
+
+  /** 写到一半的那一笔可能还没记到群聊上，它写的才是客户要找的那个文件夹。 */
+  function homeOf({ folderId, pendingAdoption }: Pick<StoredPlacement, 'folderId' | 'pendingAdoption'>): string | null {
+    return pendingAdoption?.folder?.folderId ?? folderId
+  }
+
+  async function isGone(scope: Scope, folderId: string | null): Promise<boolean> {
+    return folderId !== null && await folders.resolve(folderId, scope.owner) === null
+  }
+
+  /** 另存到新文件夹以前，把原来那边写过几次、欠着什么先记到一旁。移动硬盘接回来以后还要用。 */
+  async function leaveFolder(scope: Scope, { record }: LiveGroup): Promise<void> {
+    const owed = await settleRecords(scope, record.groupId, record) === 'unfinished'
+    if (!owed && record.adoptions.length === 0) return
+    const { folderKind, folderName, wholeVersions, adoptions, pendingAdoption } = record
+    const earlier: StoredEarlierFolder = { folderKind, folderId: homeOf(record), folderName, wholeVersions: wholeVersions === true, adoptions, pendingAdoption, owed }
+    record.earlierFolders = [...record.earlierFolders ?? [], earlier]
+  }
+
+  function latestJournal(scope: Scope, groupId: string, { pendingAdoption, adoptions }: StoredEarlierFolder): ReturnType<typeof readJournal> {
+    const latest = pendingAdoption ?? adoptions.at(-1)
+    return latest ? readJournal(scope.store.adoptionRoot(groupId, latest.adoptionId)) : Promise.resolve(null)
+  }
+
+  /** 接回来的文件夹：欠着没退回去的先退。还没退干净的给 null，下次再来。 */
+  async function settleEarlier(scope: Scope, groupId: string, earlier: StoredEarlierFolder): Promise<StoredEarlierFolder | null> {
+    if (!earlier.owed) return earlier
+    const journal = await latestJournal(scope, groupId, earlier)
+    if (!journal) return null
+    const adoptionRoot = scope.store.adoptionRoot(groupId, journal.adoptionId)
+    const { blocked } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot))
+    if (blocked.length > 0) return null
+    const { owed: _owed, ...placement } = earlier
+    const settled = { ...placement, adoptions: [...earlier.adoptions], ledger: journal.ledgerBefore }
+    await settleRecords(scope, groupId, settled)
+    const { ledger: _ledger, ...rest } = settled
+    return { ...rest, owed: false }
+  }
+
+  /** 新文件夹里的都撤销了、原来的又接回来了，就回到原来那个，以前写进去的才接着撤销得了。 */
+  async function returnToEarlier(scope: Scope, group: LiveGroup, earlier: StoredEarlierFolder): Promise<boolean> {
+    const { record } = group
+    const journal = await latestJournal(scope, record.groupId, earlier)
+    if (!journal) return false
+    const { owed: _owed, ...placement } = earlier
+    Object.assign(record, placement, { ledger: journal.ledgerAfter })
+    group.folderMissing = false
+    return true
+  }
+
+  /** 要排在写入、撤销、删除后面做，所以只在真有事可做时才排队。 */
+  async function visitEarlier(scope: Scope, group: LiveGroup): Promise<void> {
+    const { record } = group
+    let changed = false
+    for (const earlier of [...record.earlierFolders ?? []].reverse()) {
+      if (await isGone(scope, earlier.folderId)) continue
+      const settled = await settleEarlier(scope, record.groupId, earlier)
+      if (!settled) continue
+      const idle = record.adoptions.length === 0 && record.pendingAdoption === null
+      const returned = settled.adoptions.length > 0 && idle && await returnToEarlier(scope, group, settled)
+      if (settled === earlier && !returned) continue
+      const keep = settled.adoptions.length > 0 && !returned
+      record.earlierFolders = record.earlierFolders?.flatMap((folder) => folder !== earlier ? [folder] : keep ? [settled] : [])
+      changed = true
+    }
+    if (!changed) return
+    await save(scope, group)
+    emit(scope, group)
+  }
+
+  async function hasEarlierWork(scope: Scope, { record }: LiveGroup): Promise<boolean> {
+    const idle = record.adoptions.length === 0 && record.pendingAdoption === null
+    for (const { owed, folderId } of record.earlierFolders ?? []) {
+      if ((owed || idle) && !await isGone(scope, folderId)) return true
+    }
+    return false
+  }
+
+  /** 删掉这个群聊就再也恢复不了的文件：它们所在的文件夹找不到了，只剩这里的备份。 */
+  async function listLoss(scope: Scope, group: LiveGroup): Promise<string[]> {
+    const { record } = group
+    const lost = group.unrestored.length > 0 && await isGone(scope, homeOf(record)) ? [...group.unrestored] : []
+    for (const earlier of record.earlierFolders ?? []) {
+      if (!earlier.owed || !await isGone(scope, earlier.folderId)) continue
+      const journal = await latestJournal(scope, record.groupId, earlier)
+      lost.push(...journal?.operations.map((operation) => operation.path) ?? [])
+    }
+    return [...new Set(lost)]
+  }
+
+  /** 能恢复的先恢复。文件夹永久找不到的，客户在删除窗口里看过是哪几个才跟着删。 */
+  async function settleBeforeRemoval(scope: Scope, group: LiveGroup): Promise<void> {
+    const { record } = group
+    await visitEarlier(scope, group)
+    await settlePending(scope, group).catch(async (error: unknown) => {
+      if (!(error instanceof UnrestoredError) || !await isGone(scope, homeOf(record))) throw error
+    })
+    for (const earlier of record.earlierFolders ?? []) {
+      if (!earlier.owed || await isGone(scope, earlier.folderId)) continue
+      const journal = await latestJournal(scope, record.groupId, earlier)
+      throw new UnrestoredError(journal?.operations.map((operation) => operation.path) ?? [])
+    }
+    const unseen = (await listLoss(scope, group)).filter((file) => !group.lossShown.has(file))
+    if (unseen.length > 0) throw new UnrestoredError(unseen)
   }
 
   // ---- 记录和通知 ----
@@ -480,6 +592,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       base: null,
       folderMissing: false,
       unrestored: [],
+      lossShown: new Set(),
       removing: false,
       removed: false,
       writePercent: null,
@@ -623,23 +736,29 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   // ---- 文件夹 ----
 
   async function refreshFolder(scope: Scope, group: LiveGroup): Promise<void> {
-    const { folderId } = group.record
-    if (folderId === null) return
-    const missing = await folders.resolve(folderId).then((folder) => folder === null, () => true)
+    const folderId = homeOf(group.record)
+    const missing = await isGone(scope, folderId).catch(() => true)
     // 等的时候可能刚存到了新的文件夹，旧的在不在不算数。
-    if (group.record.folderId !== folderId || missing === group.folderMissing) return
-    group.folderMissing = missing
-    emit(scope, group)
+    if (homeOf(group.record) === folderId && missing !== group.folderMissing) {
+      group.folderMissing = missing
+      emit(scope, group)
+    }
+    try {
+      if (!await hasEarlierWork(scope, group)) return
+      await exclusively(group, async () => { if (!closed && !group.removed) await visitEarlier(scope, group) })
+    } catch (error) {
+      log('earlier-folder', error)
+    }
   }
 
-  async function resolveFolder(folderId: string): Promise<{ name: string; path: string }> {
-    const folder = await folders.resolve(folderId)
+  async function resolveFolder(folderId: string, owner: GroupChatFolderOwner): Promise<{ name: string; path: string }> {
+    const folder = await folders.resolve(folderId, owner)
     if (!folder) throw new GroupChatError('FOLDER_UNAVAILABLE')
     return folder
   }
 
-  async function scanSource(folderId: string, includeSecretFiles: boolean, signal?: AbortSignal): Promise<{ path: string; scan: FolderScan; files: FolderScan['files'] }> {
-    const folder = await resolveFolder(folderId)
+  async function scanSource(folderId: string, owner: GroupChatFolderOwner, includeSecretFiles: boolean, signal?: AbortSignal): Promise<{ path: string; scan: FolderScan; files: FolderScan['files'] }> {
+    const folder = await resolveFolder(folderId, owner)
     const scan = await scanFolder(folder.path, signal ? { signal } : {})
     if (scan.tooLarge) throw new GroupChatError('FOLDER_TOO_LARGE')
     return { path: folder.path, scan, files: includeSecretFiles ? scan.files : scan.files.filter((file) => !file.secret) }
@@ -664,7 +783,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     await removeTree(baseRoot)
     let index: FileIndex = new Map()
     if (record.folderKind === 'project' && record.folderId !== null) {
-      const source = await scanSource(record.folderId, record.includeSecretFiles, signal)
+      const source = await scanSource(record.folderId, scope.owner, record.includeSecretFiles, signal)
       record.omitted = source.scan.omitted
       const total = source.files.reduce((sum, file) => sum + file.size, 0)
       let copied = 0
@@ -1153,8 +1272,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     let folderName: string | null = input.folder.kind === 'new' ? title : null
     let scan: FolderScan | null = null
     if (input.folder.kind === 'project') {
-      folderName = (await resolveFolder(input.folder.folderId)).name
-      const source = await scanSource(input.folder.folderId, input.includeSecretFiles)
+      folderName = (await resolveFolder(input.folder.folderId, scope.owner)).name
+      const source = await scanSource(input.folder.folderId, scope.owner, input.includeSecretFiles)
       scan = source.scan
       if (!input.downloadCloudFiles && source.files.some((file) => file.cloudOnly)) throw new GroupChatError('FOLDER_NEEDS_DOWNLOAD')
       const bytes = source.files.reduce((sum, file) => sum + file.size, 0)
@@ -1304,10 +1423,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }
   }
 
-  async function chooseDestination(group: LiveGroup, requested: GroupChatFolderInput | undefined): Promise<Destination> {
+  async function chooseDestination(scope: Scope, group: LiveGroup, requested: GroupChatFolderInput | undefined): Promise<Destination> {
     const { record } = group
     // 原来的文件夹确实不在了，客户点头以后另建一个，不然做好的这一版永远拿不出来。
-    if (record.folderId !== null && requested?.kind === 'new' && await folders.resolve(record.folderId) === null) return { kind: 'create' }
+    if (requested?.kind === 'new' && await isGone(scope, homeOf(record))) return { kind: 'create' }
     if (record.folderId !== null) return { kind: 'folder', folderId: record.folderId }
     if (record.folderKind === 'new' || requested?.kind === 'new') return { kind: 'create' }
     // 「不使用文件夹」的群聊，放到哪里要客户说。
@@ -1330,7 +1449,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }
 
   async function openPreview(scope: Scope, group: LiveGroup, ref: GroupChatVersionRef, destination: Destination): Promise<GroupChatAdoptionPreview> {
-    const folder = destination.kind === 'folder' ? await resolveFolder(destination.folderId) : null
+    const folder = destination.kind === 'folder' ? await resolveFolder(destination.folderId, scope.owner) : null
     const plan = folder ? await planFor(scope, group, ref, folder.path) : await planForNewFolder(scope, group, ref)
     const previewId = shortId()
     previews.set(previewId, { scopeKey: scope.key, groupId: group.record.groupId, ref, destination, fingerprint: planFingerprint(plan) })
@@ -1351,21 +1470,27 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function writeVersion(scope: Scope, group: LiveGroup, preview: PendingAdoption, input: ReturnType<typeof parseAdoptInput>): Promise<void> {
     const { record } = group
     const { ref } = preview
-    await settlePending(scope, group)
+    // 要另存到新文件夹、原来的又确实不在了：那边欠着的退不了，先记到一旁，不能挡着客户把这一版拿出来。
+    const moving = preview.destination.kind === 'create' && await isGone(scope, homeOf(record))
+    if (!moving) await settlePending(scope, group)
     // 看过以后，另一次写入已经定下了文件夹。照旧的预览写会建出第二个，或者写到别处去。
     const decided = record.folderId
-    const matches = decided === null || (preview.destination.kind === 'create' ? await folders.resolve(decided) === null : preview.destination.folderId === decided)
+    const matches = decided === null || moving || (preview.destination.kind === 'folder' && preview.destination.folderId === decided)
     if (!matches) throw new GroupChatError('PREVIEW_EXPIRED')
     let target: { readonly folderId: string; readonly name: string; readonly path: string }
     if (preview.destination.kind === 'folder') {
       const { folderId } = preview.destination
-      target = { folderId, ...await resolveFolder(folderId) }
+      target = { folderId, ...await resolveFolder(folderId, scope.owner) }
     } else {
-      target = await folders.create(record.folderName ?? record.title)
+      target = await folders.create(record.folderName ?? record.title, scope.owner)
+      if (moving) await leaveFolder(scope, group)
       // 建好就记下：后面写入不成，再来一次还是写进这一个，不会越建越多。
       Object.assign(record, { folderKind: 'new', folderId: target.folderId, folderName: target.name })
-      // 以前写进旧文件夹的都跟它一起不在了，不能拿来判断新文件夹里的文件，也撤销不了。
-      if (decided !== null) Object.assign(record, { adoptions: [], ledger: emptyLedger, wholeVersions: true })
+      // 以前写进旧文件夹的不能拿来判断新文件夹里的文件。
+      if (moving) {
+        Object.assign(record, { adoptions: [], pendingAdoption: null, ledger: emptyLedger, wholeVersions: true })
+        group.unrestored = []
+      }
       await save(scope, group)
     }
     await folders.withExclusiveWrite(target.path, async () => {
@@ -1473,8 +1598,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
     inspectFolder: (value) => answer('inspect-folder', async () => {
       const { folderId } = parseInspectFolderInput(value)
-      if (!options.currentLease()) throw new GroupChatError('UNAUTHENTICATED')
-      const folder = await resolveFolder(folderId)
+      const lease = options.currentLease()
+      if (!lease) throw new GroupChatError('UNAUTHENTICATED')
+      const folder = await resolveFolder(folderId, lease)
       const scan = await scanFolder(folder.path)
       const cloud = scan.files.filter((file) => file.cloudOnly)
       return {
@@ -1650,7 +1776,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         return { path: resolveSource(file), kind: 'file' }
       }
       if (group.record.folderId === null) throw new GroupChatError('FOLDER_UNAVAILABLE', '该群聊尚未保存到文件夹')
-      const folder = await resolveFolder(group.record.folderId)
+      const folder = await resolveFolder(group.record.folderId, scope.owner)
       return relativePath === undefined ? { path: folder.path, kind: 'folder' } : { path: resolveInside(folder.path, relativePath), kind: 'file' }
     }),
 
@@ -1671,7 +1797,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const group = findGroup(scope, input.groupId)
       // 先让界面知道文件夹还在不在：不在了，它下一次会来要新的文件夹。
       await refreshFolder(scope, group)
-      const destination = await chooseDestination(group, input.destination)
+      const destination = await chooseDestination(scope, group, input.destination)
       return openPreview(scope, group, { providerId: input.providerId, version: input.version }, destination)
     }),
 
@@ -1718,6 +1844,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         record.adoptions.pop()
         record.ledger = journal.ledgerBefore
         await save(scope, group).catch((error: unknown) => log('save', error))
+        // 接着能撤销的可能在原来那个文件夹里。文件已经撤销好了，这一步没成不能说成撤销失败。
+        await visitEarlier(scope, group).catch((error: unknown) => log('earlier-folder', error))
         return result
       }).finally(() => emit(scope, group))
       return { restored, kept: changed, blocked, group: viewGroup(group) }
@@ -1727,13 +1855,16 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const { groupId } = parseGroupInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
-      const used = new Set(group.record.adoptions.map((adoption) => `${adoption.providerId}/${adoption.version}`))
+      const unrestoredFiles = await listLoss(scope, group)
+      group.lossShown = new Set(unrestoredFiles)
+      const used = new Set([group.record, ...group.record.earlierFolders ?? []].flatMap(({ adoptions }) => adoptions).map((adoption) => `${adoption.providerId}/${adoption.version}`))
       return {
         groupId,
         totalBytes: await measureTree(scope.store.groupRoot(groupId)),
         unusedVersions: group.record.members.flatMap((member) => member.versions
           .filter((version) => !used.has(`${member.providerId}/${version.number}`))
           .map((version) => ({ providerId: member.providerId, version: version.number }))),
+        unrestoredFiles,
       }
     }),
 
@@ -1745,7 +1876,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         findGroup(scope, groupId)
         if (group.record.members.some((member) => busyStates.has(member.state))) throw new GroupChatError('MEMBER_BUSY', '请先停止正在处理的 AI')
         await reserveRemoval(group, async () => {
-          await settlePending(scope, group)
+          await settleBeforeRemoval(scope, group)
           await removeGroup(scope, group)
         })
       })

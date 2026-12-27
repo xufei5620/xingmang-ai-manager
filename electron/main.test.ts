@@ -58,6 +58,15 @@ describe('main process window events', () => {
     }
   })
 
+  it('brings the main window forward on a second launch, never a helper window that happens to come first', () => {
+    // 群聊画预览图时有一扇藏着的窗口，双击图标把它当成主窗口就露出来了。
+    const { source } = mainSource()
+    const focus = moduleFunction(source, 'focusExistingWindow').getText(source)
+    expect(focus).toContain('rendererReleases.has(')
+    expect(focus).not.toContain('getAllWindows()[0]')
+    expect(source.getFullText().match(/rendererReleases\.set\((.*?),/g)).toEqual(['rendererReleases.set(mainWindow.webContents,'])
+  })
+
   it('routes startup and stream events through the same checked main window and queues navigation', () => {
     const source = readMainWiringSource()
     for (const event of [
