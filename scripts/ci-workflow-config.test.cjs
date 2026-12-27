@@ -46,9 +46,24 @@ function windowsShardCommands() {
 }
 
 // Linux and macOS run `npm test` in two jobs that start together: the vitest
-// half in linux-vitest and the two macos-vitest shards, the rest inside
-// linux-test and macos-test.
+// half in linux-vitest and the two macos-vitest shards, the scripts inside
+// linux-test and macos-test. The browser half is dealt into the same numbered
+// shares Windows runs: on Linux beside the renderer v2 shards, on macOS between
+// macos-test and the vitest shards.
 const nodeHalfOfNpmTest = 'npm run test:scripts && npm run test:browser'
+const linuxScriptsStep = 'npm run test:scripts'
+const macosNodeStep = 'npm run test:scripts && npm run test:browser:1 && npm run test:browser:2'
+
+/** Every command a job runs, matrix entries included, cut at `&&`. */
+function jobCommands(jobName) {
+  const job = workflow.jobs[jobName]
+  return [
+    ...runSteps(jobName).filter((command) => !command.includes('matrix.')),
+    ...(job.strategy?.matrix?.include || []).flatMap(({ command, browser }) => [command, browser]),
+  ]
+    .filter((command) => typeof command === 'string')
+    .flatMap((command) => command.split('&&').map((part) => part.trim()))
+}
 
 function macosVitestShardCommands() {
   return workflow.jobs['macos-vitest'].strategy.matrix.include.map((entry) => entry.command)
@@ -57,7 +72,9 @@ function macosVitestShardCommands() {
 // The Linux fixture browser job is a matrix of its own, cut along the same
 // deal as the Windows shards; its one test step runs the matrix command.
 function linuxFixtureShardCommands() {
-  return workflow.jobs['linux-renderer-v2-browser'].strategy.matrix.include.map((entry) => entry.command)
+  return workflow.jobs['linux-renderer-v2-browser'].strategy.matrix.include
+    .map((entry) => entry.command)
+    .filter((command) => !command.startsWith('npm run test:browser:'))
 }
 
 function windowsCommands() {
@@ -186,11 +203,12 @@ test('the common test suite excludes Darwin filesystem and signing fixtures', ()
 
 test('browser-backed tests install Chromium first on every job that runs them', () => {
   for (const [jobName, testCommand, installCommand] of [
-    ['macos-test', nodeHalfOfNpmTest, 'npx --no-install playwright install chromium'],
+    ['macos-test', macosNodeStep, 'npx --no-install playwright install chromium'],
     ['macos-vitest', '${{ matrix.command }}', 'npx --no-install playwright install chromium'],
+    ['macos-vitest', '${{ matrix.browser }}', 'npx --no-install playwright install chromium'],
     // Linux also needs Chromium's apt libraries; that half is its own bounded
     // step, pinned by the test below.
-    ['linux-test', nodeHalfOfNpmTest, 'npx --no-install playwright install chromium'],
+    ['linux-test', 'npm run test:v2:browser:e2e', 'npx --no-install playwright install chromium'],
     ['linux-vitest', 'npm run test:vitest', 'npx --no-install playwright install chromium'],
     ['linux-renderer-v2-browser', '${{ matrix.command }}', 'npx --no-install playwright install chromium'],
   ]) {
@@ -237,7 +255,7 @@ test('the Linux jobs bound and retry the apt install of Chromium system librarie
 
   // Every Linux job that starts Chromium installs the libraries, so each carries the bound.
   for (const [jobName, firstBrowserCommand] of [
-    ['linux-test', nodeHalfOfNpmTest],
+    ['linux-test', 'npm run test:v2:browser:e2e'],
     ['linux-vitest', 'npm run test:vitest'],
     ['linux-renderer-v2-browser', '${{ matrix.command }}'],
   ]) {
@@ -740,7 +758,7 @@ test('the Linux suite type-checks and runs the common test command', () => {
   assert.equal(job['runs-on'], 'ubuntu-latest')
   assert.equal(workflow.jobs['linux-vitest']['runs-on'], 'ubuntu-latest')
   assert.ok(commands.includes('npm run typecheck'), 'linux-test must run npm run typecheck')
-  assert.ok(commands.includes(nodeHalfOfNpmTest), 'linux-test must run the script and browser half of npm test')
+  assert.ok(commands.includes(linuxScriptsStep), 'linux-test must run the scripts of npm test')
   assert.ok(runSteps('linux-vitest').includes('npm run test:vitest'), 'linux-vitest must run the vitest half of npm test')
   const codexhostSteps = job.steps.filter((step) => step['working-directory'] === 'vendor/codexhost')
   assert.deepEqual(
@@ -774,7 +792,7 @@ test('the Linux job carries the shipping renderer coverage the Windows job used 
   // add up to test:v2:browser:fixture. Its vitest half and test:canvas need no
   // step of their own: linux-vitest already runs them (#1066).
   const placement = {
-    'linux-test': [nodeHalfOfNpmTest, 'npm run test:v2:browser:e2e', 'npm run test:ui', 'npm run check:v2'],
+    'linux-test': [linuxScriptsStep, 'npm run test:v2:browser:e2e', 'npm run test:ui', 'npm run check:v2'],
     'linux-vitest': ['npm run test:vitest'],
     'linux-renderer-v2-browser': ['${{ matrix.command }}'],
   }
@@ -845,9 +863,26 @@ test('each platform runs every vitest file once, through npm test or its shards'
   // two halves are cut from the script itself, so a leaf added to it later has
   // to be placed here too.
   assert.equal(packageJson.scripts.test, `npm run test:vitest && ${nodeHalfOfNpmTest}`)
-  for (const jobName of ['linux-test', 'macos-test']) {
-    assert.equal(runSteps(jobName).filter((command) => command === nodeHalfOfNpmTest).length, 1,
-      `${jobName} must run the script and browser half of npm test once`)
+  // The browser half is dealt on every platform. Each share exactly once and
+  // the whole nowhere: a share no runner names would drop a quarter of the 1.0
+  // pages with every check green.
+  const browserShares = Object.keys(packageJson.scripts).filter((name) => /^test:browser:\d+$/.test(name)).map((name) => `npm run ${name}`).sort()
+  assert.ok(browserShares.length >= 2)
+  for (const [platform, jobNames] of [['Linux', ['linux-test', 'linux-vitest', 'linux-renderer-v2-browser']], ['macOS', ['macos-test', 'macos-vitest']]]) {
+    const ran = jobNames.flatMap(jobCommands)
+    assert.deepEqual(ran.filter((command) => /^npm run test:browser\b/.test(command)).sort(), browserShares,
+      `${platform} must run every share of test:browser once`)
+    assert.equal(ran.filter((command) => command === 'npm run test:scripts').length, 1, `${platform} must run test:scripts once`)
+  }
+  const besideVitest = workflow.jobs['macos-vitest'].steps.filter((step) => step.run === '${{ matrix.browser }}')
+  assert.equal(besideVitest.length, 1, 'macos-vitest must run the browser share its matrix names')
+  assert.equal(besideVitest[0].if, undefined)
+  assert.equal(besideVitest[0]['continue-on-error'], undefined)
+  assert.ok(workflow.jobs['macos-vitest'].strategy.matrix.include.every(({ browser }) => typeof browser === 'string'),
+    'an entry without a share would run an empty step and stay green')
+  for (const [jobName, step] of [['linux-test', linuxScriptsStep], ['macos-test', macosNodeStep]]) {
+    assert.equal(runSteps(jobName).filter((command) => command === step).length, 1,
+      `${jobName} must run its part of npm test once`)
     const rootSteps = workflow.jobs[jobName].steps.filter((step) => step['working-directory'] === undefined)
     assert.equal(rootSteps.some((step) => /^npm test\b|\btest:vitest\b/.test(String(step.run || ''))), false,
       `${jobName} must not run the vitest half a second time`)
@@ -2075,7 +2110,7 @@ test('the macOS packaging gate runs on every pull request, not only after a merg
   assert.ok(macBuild['timeout-minutes'] > 0, 'the macOS packaging gate needs its own step bound')
 
   const commands = runSteps('macos-test')
-  for (const guarded of ['npm run typecheck', nodeHalfOfNpmTest, 'npm run test:mac:dev-origin']) {
+  for (const guarded of ['npm run typecheck', macosNodeStep, 'npm run test:mac:dev-origin']) {
     const step = workflow.jobs['macos-test'].steps.find((entry) => entry.run === guarded)
     assert.ok(step, `${guarded} must still run`)
     assert.equal(step.if, undefined, `${guarded} must stay unconditional`)
