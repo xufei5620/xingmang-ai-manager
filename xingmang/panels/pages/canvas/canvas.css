@@ -143,6 +143,7 @@
 .canvas-unresolved h2 { font-size: 18px; }
 .canvas-unresolved p { margin: 10px 0 20px; line-height: 1.65; color: var(--ink-2); }
 .canvas-unresolved > div { display: flex; justify-content: flex-end; gap: 10px; }
+.canvas-unresolved .xm-button[aria-disabled='true'] { background: var(--fill-2); color: var(--ink-3); box-shadow: none; filter: none; transform: none; cursor: default; }
 .canvas-board-card:not(:disabled):hover > .canvas-picture { transform: translateY(-2px); box-shadow: 0 12px 28px #12294d24; }
 .canvas-board-card > span:last-child { display: flex; align-items: center; margin-top: 10px; padding: 0 3px; }
 .canvas-board-card b { flex: 1; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

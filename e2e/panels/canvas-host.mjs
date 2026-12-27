@@ -141,10 +141,10 @@ function installFakeBridge() {
     if (startNew) change({ paid: { ...disk.paid, asks: disk.paid.asks - 1 } })
     return true
   }
-  const paidWork = (name, place, toOutputs) => record(name, async (input) => {
+  const paidWork = (name, placeOf, toOutputs) => record(name, async (input) => {
     if (refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
     const { clientRequestId, projectId, prompt = '', modelId, referenceAssetIds = [input.productAssetId] } = input
-    return ok({ turnId: clientRequestId, place, ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) })
+    return ok({ turnId: clientRequestId, place: placeOf(input), ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) })
   })
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
@@ -152,8 +152,8 @@ function installFakeBridge() {
     listTurns: async ({ place, projectId }) => ok(disk.paid.turns.filter((turn) => turn.place === place && turn.projectId === projectId)),
     importPictures: async () => ok({ assets: [{ assetId: 'product', kind: 'image', title: '商品', origin: 'imported', width: 320, height: 320, createdAt: new Date().toISOString() }], skipped: 0 }),
     getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。'),
-    generateImages: paidWork('generateImages', 'board', ({ count }) => Array.from({ length: count }, () => ({}))),
-    generateKit: paidWork('generateKit', 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
+    generateImages: paidWork('generateImages', ({ projectId }) => projectId ? 'board' : 'image', ({ count }) => Array.from({ length: count }, () => ({}))),
+    generateKit: paidWork('generateKit', () => 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
   }
   if (disk.paid) {
     const { forSession } = window.xingmangUi.domains
@@ -472,7 +472,7 @@ export default function register({ check, open }) {
   function unclearWork(asks = 0) {
     const place = 'C 盘 · 星芒AI素材'
     const turn = { projectId: 'b1', place: 'board', createdAt: '2026-12-26T02:00:00.000Z', prompt: '一杯咖啡', modelId: 'gpt-image-2', modelName: 'GPT Image 2', referenceAssetIds: [] }
-    const { projectId, ...kitTurn } = turn
+    const { projectId, ...pageTurn } = turn
     const node = { kind: 'image', y: 0, width: 240, height: 180, state: 'failed' }
     return {
       place,
@@ -481,7 +481,8 @@ export default function register({ check, open }) {
         asks,
         turns: [
           { ...turn, turnId: 't1', outputs: [{ outputId: 'o1', status: 'failed', charge: 'unknown' }, { outputId: 'o2', status: 'failed', charge: 'unknown' }] },
-          { ...kitTurn, turnId: 't2', place: 'kit', referenceAssetIds: ['product'], outputs: [{ outputId: 'o3', status: 'failed', charge: 'unknown', kitItem: 'main' }] },
+          { ...pageTurn, turnId: 't2', place: 'kit', referenceAssetIds: ['product'], outputs: [{ outputId: 'o3', status: 'failed', charge: 'unknown', kitItem: 'main' }] },
+          { ...pageTurn, turnId: 't3', place: 'image', outputs: [{ outputId: 'o4', status: 'failed', charge: 'unknown' }, { outputId: 'o5', status: 'failed', charge: 'unknown' }] },
         ],
       },
     }
@@ -501,6 +502,14 @@ export default function register({ check, open }) {
     await page.waitForTimeout(160)
     await unclear(page).waitFor()
     await page.mouse.click(x, y)
+  }
+  /** 按钮还灰着就点：`click()` 会等到它能点为止，客户的手不会等。 */
+  const clickNow = async (page) => page.mouse.click(...await centerOf(startNew(page)))
+  const focused = (page) => page.evaluate(() => document.activeElement.textContent)
+  /** 让页面卡一秒半。这期间点的、按的都排在后面，等它缓过来才轮到。 */
+  async function getStuck(page) {
+    await page.evaluate(() => { setTimeout(() => { for (const until = performance.now() + 1500; performance.now() < until;); }, 0) })
+    await page.waitForTimeout(60)
   }
   /** 停手一秒，再多给一点：慢机器上弹窗画出来得晚。 */
   const stopClicking = (page) => page.waitForTimeout(1500)
@@ -573,6 +582,110 @@ export default function register({ check, open }) {
     assert.equal(await paidFor(page), 0)
   })
 
+  /** 弹窗已经在屏幕上了电脑才卡住，这时候点「重新生成」。`aim` 先对准，回来的那个才真点。 */
+  async function pressWhileStuck(page, aim) {
+    let pressed
+    await withinOneSecond(async () => {
+      await pressed
+      await openUnclearBoard(page)
+    }, async () => {
+      await retryOf(page, '左').click()
+      await unclear(page).waitFor()
+      const press = await aim()
+      await getStuck(page)
+      // 页面卡着就不回话，不能等。
+      pressed = press()
+    })
+    await pressed
+    assert.equal(await paidFor(page), 0)
+    await startNew(page).click()
+    assert.equal(await paidFor(page), 1)
+  }
+
+  check('a click while the computer is stuck behind the question does not pay when its turn comes', (page) => pressWhileStuck(page, async () => {
+    const under = await centerOf(startNew(page))
+    return () => page.mouse.click(...under)
+  }))
+
+  check('Enter while the computer is stuck behind the question does not pay when its turn comes', (page) => pressWhileStuck(page, async () => {
+    await page.keyboard.press('Tab')
+    assert.equal(await focused(page), '重新生成')
+    return () => page.keyboard.press('Enter')
+  }))
+
+  check('the paid button is grey while it does not count, and can still be reached and read out', async (page) => {
+    const look = () => startNew(page).evaluate((element) => {
+      const { color, cursor } = getComputedStyle(element)
+      return { grey: element.getAttribute('aria-disabled'), disabled: element.disabled, color, cursor }
+    })
+    let waiting
+    await withinOneSecond(() => openUnclearBoard(page), async () => {
+      await retryOf(page, '左').click()
+      await unclear(page).waitFor()
+      waiting = await look()
+      await page.keyboard.press('Tab')
+      assert.equal(await focused(page), '重新生成')
+    })
+    assert.deepEqual({ ...waiting, color: '' }, { grey: 'true', disabled: false, color: '', cursor: 'default' })
+    await page.waitForFunction(() => !document.querySelector('.canvas-unresolved [aria-disabled]'))
+    // 变亮的时候光标还在上面，不用再挪一次。
+    assert.equal(await focused(page), '重新生成')
+    await stopClicking(page)
+    const ready = await look()
+    assert.equal(ready.cursor, 'pointer')
+    assert.notEqual(ready.color, waiting.color)
+    await page.keyboard.press('Enter')
+    assert.equal(await paidFor(page), 1)
+  })
+
+  check('clicking the grey button over and over does not put it off', async (page) => {
+    await withinOneSecond(() => openUnclearBoard(page), async () => {
+      await retryOf(page, '左').click()
+      await unclear(page).waitFor()
+      for (let count = 0; count < 4; count += 1) {
+        await page.waitForTimeout(150)
+        await clickNow(page)
+      }
+    })
+    assert.equal(await paidFor(page), 0)
+    // 一变亮就能点，不用再等一秒。
+    await startNew(page).click()
+    assert.equal(await paidFor(page), 1)
+  })
+
+  check('a picture that is being made again keeps no old retry behind the question', async (page) => {
+    await openHost(page, unclearWork())
+    await openCanvas(page)
+    await page.locator('.xm-column').getByRole('button', { name: '生成图片' }).click()
+    const retry = (index) => page.locator('.canvas-output').nth(index).getByRole('button', { name: '重试' })
+    // 说了先不生成的，还能再重试。
+    await retry(0).click()
+    await unclear(page).waitFor()
+    await page.keyboard.press('Escape')
+    await unclear(page).waitFor({ state: 'detached' })
+    assert.equal(await retry(0).count(), 1)
+
+    // 弹窗关了，光标回到点它出来的那个「重试」上：连按两下回车，第二下不能又问一遍。
+    await retry(1).click()
+    await unclear(page).waitFor()
+    await page.keyboard.press('Tab')
+    await stopClicking(page)
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(160)
+    await page.keyboard.press('Enter')
+    await page.locator('.canvas-output', { hasText: '正在生成' }).waitFor()
+    assert.equal(await unclear(page).count(), 0)
+    assert.equal(await retry(1).count(), 0)
+    assert.deepEqual((await called(page, 'generateImages')).map(([{ retryOutputId, startNew: insisted }]) => [retryOutputId, insisted]), [['o4', undefined], ['o5', undefined], ['o5', true]])
+
+    // 同一轮里另一张没重做的不受影响，它也重做了以后两张都没有。
+    await retry(0).click()
+    await startNew(page).click()
+    await page.locator('.canvas-output', { hasText: '正在生成' }).nth(1).waitFor()
+    assert.equal(await page.locator('.canvas-output').getByRole('button', { name: '重试' }).count(), 0)
+    assert.equal(await paidFor(page), 2)
+  })
+
   check('the kit asks the same way, and a hurried click on the paid button does not count', async (page) => {
     await withinOneSecond(async () => {
       await openHost(page, unclearWork())
@@ -582,7 +695,7 @@ export default function register({ check, open }) {
       await page.locator('.canvas-kit-result').getByRole('button', { name: '重试' }).waitFor()
     }, async () => {
       await page.locator('.canvas-kit-result').getByRole('button', { name: '重试' }).click()
-      await startNew(page).click()
+      await clickNow(page)
     })
     assert.equal(await paidFor(page), 0)
     await stopClicking(page)
@@ -596,9 +709,9 @@ export default function register({ check, open }) {
       await retryOf(page, '左').click()
       await unclear(page).waitFor()
       // 一出来停在「先不生成」上，要自己挪过去才按得到。
-      assert.equal(await page.evaluate(() => document.activeElement.textContent), '先不生成')
+      assert.equal(await focused(page), '先不生成')
       await page.keyboard.press('Tab')
-      assert.equal(await page.evaluate(() => document.activeElement.textContent), '重新生成')
+      assert.equal(await focused(page), '重新生成')
       await page.keyboard.press('Enter')
     })
     assert.equal(await paidFor(page), 0)
@@ -618,7 +731,7 @@ export default function register({ check, open }) {
       await unclear(page).waitFor({ state: 'detached' })
     }, async () => {
       await retryOf(page, '右').click()
-      await startNew(page).click()
+      await clickNow(page)
     })
     assert.equal(await paidFor(page), 0)
   })

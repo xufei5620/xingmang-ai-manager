@@ -18,7 +18,8 @@ export function UnresolvedDialog({ onCancel, onStartNew }: UnresolvedDialogProps
       <p>可能已经扣费。可以先点那一张上的“查询结果”，查询不会再扣；重新生成会再扣一次费用。</p>
       <div>
         <Button data-autofocus onClick={onCancel}>先不生成</Button>
-        <Button variant="primary" title={spendTitle('重新生成')} onClick={() => once(onStartNew)}>重新生成</Button>
+        {/* 不用 disabled：那样 Tab 会跳过它，读屏也念不到。 */}
+        <Button variant="primary" title={spendTitle('重新生成')} aria-disabled={!once.ready || undefined} onClick={(event) => once.submit(event, onStartNew)}>重新生成</Button>
       </div>
     </Dialog>
   )

@@ -82,6 +82,29 @@ function GenerationLayout({ title, video, options, prompt, count, focusRequest, 
   )
 }
 
+interface RetriedOutput {
+  outputId: string
+  prompt: string
+  /** 点「重试」那时已经有的几轮。 */
+  earlier: ReadonlySet<string>
+}
+
+/**
+ * 点过「重试」、新的一轮也出来了的那几张。旧的「重试」留着，双击弹窗里的「重新生成」时，
+ * 第二下会落在它上面，又问一遍一样的话。客户说了先不生成的，没有新的一轮，还能再重试。
+ */
+function useRedoneOutputs(turns: ReadonlyArray<GenerationTurn>) {
+  const [retried, setRetried] = useState<ReadonlyArray<RetriedOutput>>([])
+  function isRedone({ prompt, earlier }: RetriedOutput): boolean {
+    return turns.some((turn) => turn.prompt === prompt && !earlier.has(turn.id))
+  }
+  return {
+    redone: new Set(retried.filter(isRedone).map(({ outputId }) => outputId)),
+    /** 之前点了又没做的，到这里就忘掉，不然会把这一次的新图算成它的。 */
+    noteRetry: ({ prompt }: GenerationTurn, outputId: string) => setRetried([...retried.filter(isRedone), { outputId, prompt, earlier: new Set(turns.map(({ id }) => id)) }]),
+  }
+}
+
 interface ImageGenerationPageProps {
   features: CanvasFeatures
   turns: ReadonlyArray<GenerationTurn>
@@ -96,6 +119,7 @@ interface ImageGenerationPageProps {
 
 export function ImageGenerationPage({ features, turns, options, prompt, actions, onAddToBoard, onEdit, onUpscale, onDownload }: ImageGenerationPageProps) {
   const [focusRequest, setFocusRequest] = useState(0)
+  const { redone, noteRetry } = useRedoneOutputs(turns)
   function outputActions(output: GenerationOutput): OutputAction[] {
     return [
       { icon: 'workflow', label: '添加到画布', onClick: () => onAddToBoard(output.id) },
@@ -107,7 +131,11 @@ export function ImageGenerationPage({ features, turns, options, prompt, actions,
   function recovery(turn: GenerationTurn, output: GenerationOutput): OutputRecovery {
     return {
       blocked: options.block !== undefined,
-      onRetry: () => actions.onRetry(turn.id, output.id),
+      onRetry: () => {
+        noteRetry(turn, output.id)
+        actions.onRetry(turn.id, output.id)
+      },
+      redone: redone.has(output.id),
       onEditPrompt: () => {
         prompt.onTextChange(turn.prompt)
         setFocusRequest((current) => current + 1)
