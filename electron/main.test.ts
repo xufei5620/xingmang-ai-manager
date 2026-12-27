@@ -1146,6 +1146,8 @@ describe('main process 1.0 UI shell wiring', () => {
     expect(sourceText).toContain('uiServices?.prepareToQuit()])')
     expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork())')
     expect(sourceText).toContain('mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0')
+    // 关窗口时的系统框选了退出就不再问第二遍，会没的东西要在这个框里说。
+    expect(sourceText).toContain("closeDecisionDialogText(process.platform, trayReady, describeNotKept(uiServices?.activeWork() ?? [], '退出'))")
 
     const suspendHookAt = sourceText.indexOf('uiServices?.onQuiesceBeforePaymentSuspend()')
     const paymentSuspendAt = sourceText.indexOf('paymentWindow.suspend(')

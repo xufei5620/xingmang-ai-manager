@@ -10,6 +10,7 @@ import {
   confirmQuitInterruptions,
   confirmUpdateRestart,
   confirmWindowsRestartWork,
+  describeNotKept,
   isRollbackInstall,
   resolveInstallableUpdateOnQuit,
   resolveInterruptibleInstallTask,
@@ -189,6 +190,15 @@ describe('unfinished work before restarting to install an update', () => {
     const task = { label: '自动任务', count: 1, mayCost: false }
     expect(buildChatReplyQuitPrompt([], [task, unsaved])?.message).toBe('自动任务还有 1 项未完成，现在退出将停止。\n有 2 个画布还没存上，退出后就没了，请先回去存好。')
     expect(buildUnfinishedRestartWorkPrompt([], [task, unsaved])?.detail).toBe('自动任务还有 1 项未完成。现在重启将停止这些任务。有 2 个画布还没存上，重启后就没了，请先回去存好。')
+  })
+
+  it('says in one place what quitting loses, boards and messages alike, and nothing while only tasks are running', () => {
+    const task = { label: '自动任务', count: 1, mayCost: false }
+    const unsaved = { label: '画布', count: 2, mayCost: false, unsaved: true } as const
+    const unsent = { label: '首页消息', count: 1, mayCost: false, message: 'unsent' } as const
+    expect(describeNotKept([task, unsaved, unsent], '退出')).toBe('还有 1 条消息没有发送，退出后不会保留，请先复制。有 2 个画布还没存上，退出后就没了，请先回去存好。')
+    expect(describeNotKept([task], '退出')).toBeNull()
+    expect(describeNotKept([], '退出')).toBeNull()
   })
 
   it('adds up unfinished work reported by the 1.0 domains and names it in both questions', () => {
