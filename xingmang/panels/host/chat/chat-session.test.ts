@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { uiErr, uiOk, type ChatDraft, type ChatSaveDraftInput, type ChatSaveDraftResult, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
+import { uiErr, uiOk, type ChatDraft, type ChatDraftsSnapshot, type ChatSaveDraftInput, type ChatSaveDraftResult, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
 import { findSendBlock } from '../../pages/home/composer-state'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { createChatSession, deriveTitle } from './chat-session'
@@ -213,6 +213,43 @@ describe('words that were not sent', () => {
     session.setHomeText('又满了')
     await settle()
     expect(notes).toEqual([said, said])
+  })
+
+  it('are asked for again while they cannot be read, and nothing is handed over that would replace them', async () => {
+    vi.useFakeTimers()
+    try {
+      const busy = uiErr('CONVERSATION_READ_FAILED' as const, '没有读到，请稍后重试')
+      const listDrafts = vi.fn(async (): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>> => busy)
+      const opening = openWithDrafts([], { listDrafts })
+      await vi.advanceTimersByTimeAsync(100)
+      const { session, handed, notes } = await opening
+      session.setHomeText('刚写的')
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(listDrafts).toHaveBeenCalledTimes(2)
+      expect(handed).toEqual([])
+      expect(session.hasUnsentWords()).toBe(true)
+      expect(notes).toEqual([])
+      // 一直读不到，说一次，接着试。
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(notes).toEqual(['上次没发出去的文字暂时读不出来，现在写的在退出账号或关闭星芒后不会保留'])
+      const asked = listDrafts.mock.calls.length
+      listDrafts.mockResolvedValue(uiOk({ owner, maxTextLength: 50, drafts: [{ conversationId: null, text: '上次写的' }] }))
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(listDrafts).toHaveBeenCalledTimes(asked + 1)
+      expect(session.getState().homeText).toBe('上次写的\n刚写的')
+      expect(handed).toEqual([{ conversationId: null, text: '上次写的\n刚写的' }])
+
+      listDrafts.mockResolvedValue(busy)
+      const again = openWithDrafts([], { listDrafts })
+      await vi.advanceTimersByTimeAsync(100)
+      const next = await again
+      next.session.signIn(null)
+      const before = listDrafts.mock.calls.length
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(listDrafts, 'nobody is signed in any more').toHaveBeenCalledTimes(before)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('no longer hold the window open once the main process has them, but files do', async () => {

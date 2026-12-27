@@ -2,7 +2,8 @@ import path from 'node:path'
 import { isRecord } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
 import {
-  assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File,
+  assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, SafeDataReadLimitError,
+  writeAtomicSafeUtf8File,
 } from '../safe-local-data'
 import type { ChatDomainService, ChatDraft, ChatDraftExtra, ChatDraftOwner, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
@@ -22,8 +23,12 @@ const typingDelay = 1_000
 const settledDelay = 50
 /** A full disk may get room again without another word being typed. */
 const retryDelay = 10_000
+/** Another program looking at the file is done in a moment, as a rule. */
+const readAttempts = 4
+const readDelay = 100
 
 export interface NativeChatDrafts {
+  /** Throws while the file is there and cannot be read. Nothing is written then: nobody knows what would be replaced. */
   read(owner: ChatDraftOwner): Promise<ChatDraft[]>
   /**
    * Answers once it has been written, or could not be. Without room nothing of
@@ -103,12 +108,29 @@ function encode({ entries }: Pick<Shelf, 'entries'>): string {
   return entries.size ? `{"version":1,"drafts":[${[...entries.values()].map(({ json }) => json).join(',')}]}\n` : ''
 }
 
+/** Null when there is nothing, or nothing that could ever be read. */
+async function readFile(file: string): Promise<string | null> {
+  for (let attempt = 1; ; attempt += 1) {
+    if (findReparseComponent(file)) return null
+    try {
+      return await readSafeUtf8File(file, label, maximumBytes)
+    } catch (error) {
+      if (error instanceof SafeDataReadLimitError) return null
+      if (attempt === readAttempts) {
+        // The system said no (in use, not allowed, a faulty disk). Anything else is about what the file is.
+        if (error instanceof Error && 'code' in error) throw error
+        return null
+      }
+    }
+    await new Promise(resolve => { setTimeout(resolve, readDelay) })
+  }
+}
+
 export function createNativeChatDrafts(root: string): NativeChatDrafts {
   const shelves = new Map<string, Promise<Shelf>>()
 
   async function load(file: string): Promise<Shelf> {
-    const content = await (async () => findReparseComponent(file) ? null : readSafeUtf8File(file, label, maximumBytes))().catch(() => null)
-    const entries = new Map(parse(content).map(draft => [draft.conversationId, pack(draft)]))
+    const entries = new Map(parse(await readFile(file)).map(draft => [draft.conversationId, pack(draft)]))
     return { file, entries, written: encode({ entries }), settled: 0, writtenSettled: 0, timer: null, due: 0, writing: Promise.resolve(), waiting: [] }
   }
 
@@ -118,6 +140,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     if (known) return known
     const opened = load(file)
     shelves.set(file, opened)
+    opened.catch(() => shelves.delete(file))
     return opened
   }
 
@@ -187,13 +210,15 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       return await written ? { kept: true } : { kept: false, problem: 'not-written' }
     },
     async forget(owner, conversationIds) {
-      const shelf = await open(owner)
+      const shelf = await open(owner).catch(() => null)
+      // Words of a conversation that is gone are never shown to anybody.
+      if (!shelf) return
       for (const id of conversationIds ?? [...shelf.entries.keys()]) if (id !== null) shelf.entries.delete(id)
       shelf.settled += 1
       schedule(shelf, settledDelay)
     },
     async flush() {
-      await Promise.all([...shelves.values()].map(async shelf => write(await shelf)))
+      await Promise.all([...shelves.values()].map(opened => opened.then(write, () => undefined)))
     },
   }
 }
@@ -203,7 +228,7 @@ export function createDraftMethods(scope: ChatScope, drafts?: NativeChatDrafts):
     listDrafts: () => scope.scoped(async ({ siteId, userId }) => {
       if (!drafts) reject('UNSUPPORTED')
       const owner = { siteId, userId }
-      return { owner, maxTextLength: maximumTextLength, drafts: await drafts.read(owner) }
+      return { owner, maxTextLength: maximumTextLength, drafts: await drafts.read(owner).catch(() => reject('CONVERSATION_READ_FAILED')) }
     }),
     // Goes by whose words they are and not by the login of the moment. Somebody
     // whose login has run out is still typing into their own page; once another

@@ -1210,7 +1210,7 @@ export interface ChatDomainService {
   ): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
   /** 在系统的文件管理器里打开客户选好的文件夹。只收编号，位置由主程序自己找，也不还给界面。 */
   openProjectFolder(input: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
-  /** 这个账号上次没发出去的字。只存在这台电脑上，每个账号各存各的。 */
+  /** 这个账号上次没发出去的字。只存在这台电脑上，每个账号各存各的。文件坏了当没有；正被别的程序占着时报 `CONVERSATION_READ_FAILED`，过一会儿再读。 */
   listDrafts(): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>>
   /** 每改一次叫一次，由主程序攒着写盘，写过了才回话。两段都是空的就清掉。`no-room` 时以前存的那一份也不留，免得回来时少了半截。 */
   saveDraft(input: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>>
