@@ -3518,6 +3518,37 @@ describe('registerIpcHandlers', () => {
     }
   })
 
+  // macOS 的新项目一律直接建在主目录（resolveNewProjectParent），没有「改建到主目录」这一步，也就没有这句提示。
+  it.runIf(process.platform !== 'darwin')('says so when the folder of a project that was moved home does not open', async () => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ipc-home-')))
+    const documents = path.join(home, 'Documents')
+    fs.mkdirSync(documents)
+    const makeDirectory = fs.mkdirSync
+    const refusing = vi.spyOn(fs, 'mkdirSync').mockImplementation(((target: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
+      if (String(target).startsWith(documents)) throw Object.assign(new Error('refused'), { code: 'EPERM' })
+      return makeDirectory(target, options)
+    }) as typeof fs.mkdirSync)
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    try {
+      const openPath = vi.fn(async () => { throw new Error('Failed to open path') })
+      register(undefined, undefined, undefined, undefined, undefined, undefined, {}, {
+        documentsDirectory: () => documents,
+        homeDirectory: () => home,
+        externalShell: { openExternal: vi.fn(async () => undefined), openPath },
+      })
+      const expected = path.join(home, 'XingmangProjects', 'my-project')
+
+      await expect(electronMocks.handlers.get('workspace:choose')!(trustedEvent(), { createStarter: true })).resolves.toBe(expected)
+      expect(openPath).toHaveBeenCalledExactlyOnceWith(expected)
+      expect(electronMocks.showMessageBox).toHaveBeenLastCalledWith(expect.objectContaining({
+        type: 'error', message: '文件夹没有打开', detail: `可以自己打开 ${expected}`,
+      }))
+    } finally {
+      refusing.mockRestore()
+      fs.rmSync(home, { recursive: true, force: true })
+    }
+  })
+
   // 已知40：上一次建好、记下了，只是没打开成（终端没起来）。渲染层那份快照还不知道，再点「打开」
   // 或错误框里的「重试」还会带着 firstOpen 来，这时用回它，不再建 my-project-2。
   it('reuses the folder a failed first open already remembered instead of making another', async () => {

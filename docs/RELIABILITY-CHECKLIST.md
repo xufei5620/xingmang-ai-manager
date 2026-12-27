@@ -30,8 +30,8 @@
 
 - 触发：文件 `src/renderer-v2/features/shell/**` `src/renderer-v2/styles/shell.css` `src/renderer-v2/features/auth/auth.css`
 - 触发：文件 `src/**` `electron/**`，改动行含 `app-region` `AppRegion`
-- 查什么：拖动区里加的装饰层、提示行、角标排在按钮后面时，用真鼠标点一次被它盖着的按钮：xvfb 起真 Electron、`frame:false` 窗口里 `xdotool mousemove x y click 1`，或打包版真机点。Playwright 的点击不经过系统的拖动区判断，CI 的 Chromium 151 也不继承 `app-region`；`src/renderer-v2/testing/app-check.mjs` 的 `windowDragOverControls` 只按 152 的规矩核对侧栏和顶栏。
-- 出自：#1574（2026-11-08）。#1508 升到 Electron 45 后 `app-region` 会传给子元素，侧栏账号卡整张变成拖窗口的地方，点头像进不了个人中心。CI 全绿，yoyo 在 0.2.23 上点出来的。
+- 查什么：拖动区里加的装饰层、提示行、角标排在按钮后面时，用真鼠标点一次被它盖着的按钮：xvfb 起真 Electron、`frame:false` 窗口里 `xdotool mousemove x y click 1`，或打包版真机点。Playwright 的点击不经过系统的拖动区判断，CI 的 Chromium 151 也不继承 `app-region`；`src/renderer-v2/testing/app-check.mjs` 的 `windowDragOverControls` 只按 152 的规矩核对侧栏和顶栏。在拖动区里弹出来的提示、菜单、弹窗另有一条：连同铺满窗口的 `::backdrop` 都会变成拖动区，整个窗口点不动，`e2e/dragging-popup-recording.mjs` 按样式核对；真机上要等提示出来、鼠标停住再点。
+- 出自：#1574（2026-11-08）。#1508 升到 Electron 45 后 `app-region` 会传给子元素，侧栏账号卡整张变成拖窗口的地方，点头像进不了个人中心。CI 全绿，yoyo 在 0.2.23 上点出来的。W32（2026-12-27）：窄条图标的名字提示开着时点图标不换页，要停住鼠标点才出得来，动一下又好了。
 
 ### R02 付款窗口、开票窗口
 

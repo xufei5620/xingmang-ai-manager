@@ -15,7 +15,11 @@ export interface WindowsShellLaunchPlan {
   argv: string[]
   cwd: string
   env: NodeJS.ProcessEnv
-  windowsHide: true
+  /**
+   * Explorer passes a request to stay hidden on to the window that it opens, so the customer would see
+   * nothing at all. Explorer has no console of its own that could flash up.
+   */
+  windowsHide: false
 }
 
 interface WindowsExplorerResolutionOptions {
@@ -29,6 +33,7 @@ interface ExternalShellLauncherOptions extends WindowsExplorerResolutionOptions 
   env?: NodeJS.ProcessEnv
   fallbackShell?: Pick<typeof shell, 'openExternal' | 'openPath'>
   launchWindowsPlan?: (plan: WindowsShellLaunchPlan) => Promise<void>
+  inspectTarget?: (target: string) => Promise<void>
 }
 
 function regularFile(candidate: string): boolean {
@@ -107,7 +112,7 @@ export function buildWindowsShellLaunchPlan(
     argv: [value],
     cwd: machinePaths.systemRoot,
     env: trustedCommandEnvironment(env, machinePaths, 'win32'),
-    windowsHide: true,
+    windowsHide: false,
   }
 }
 
@@ -121,12 +126,32 @@ function launchWindowsShell(plan: WindowsShellLaunchPlan): Promise<void> {
       stdio: 'ignore',
       windowsHide: plan.windowsHide,
     })
-    child.once('error', reject)
+    child.once('error', (cause) => reject(new Error('Windows 资源管理器未能启动，请重试', { cause })))
     child.once('spawn', () => {
       child.unref()
       resolve()
     })
   })
+}
+
+async function readTarget(target: string): Promise<void> {
+  const info = await fs.promises.stat(target)
+  if (info.isDirectory()) await (await fs.promises.opendir(target)).close()
+}
+
+/**
+ * Explorer never reports back: for a folder that is gone it opens some other one, and ends the same way
+ * as when all went well. So whatever can be found out is found out before the target is handed over.
+ */
+async function assertOpenableTarget(target: string, inspect: (target: string) => Promise<void>): Promise<void> {
+  try {
+    await inspect(target)
+  } catch (cause) {
+    const { code } = cause as NodeJS.ErrnoException
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new Error('没有找到要打开的位置，可能已被移走或删除', { cause })
+    if (code === 'EACCES' || code === 'EPERM') throw new Error('没有权限打开这个位置', { cause })
+    throw new Error('这个位置暂时无法打开，请稍后重试', { cause })
+  }
 }
 
 /**
@@ -181,6 +206,9 @@ export function createExternalShellLauncher(
   }
   return {
     openExternal,
-    openPath: (targetPath) => open('path', targetPath),
+    async openPath(targetPath) {
+      await assertOpenableTarget(validatedTarget('path', targetPath), options.inspectTarget ?? readTarget)
+      await open('path', targetPath)
+    },
   }
 }
