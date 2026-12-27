@@ -8,6 +8,7 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { Picture } from './Picture'
 import type { CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, PromptSample } from './types'
 import { useSubmitOnce } from './use-submit-once'
+import { VideoPlayer } from './VideoPlayer'
 
 function SearchField({ label, value, onChange }: { label: string; value: string; onChange(value: string): void }) {
   return <label className="canvas-search"><Icon name="search" size={17} /><input aria-label={label} placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} /></label>
@@ -169,7 +170,7 @@ function AssetViewer({ asset, alone, onMove, onClose, onAddToBoard, onEdit, onDo
         {!alone && <button type="button" className="canvas-viewer-step previous" title="上一个 ←" aria-label="上一个" onClick={() => onMove(-1)}><Icon name="chevron-left" size={26} /></button>}
         <div className="canvas-viewer-picture">
           {playable && playingId === asset.id && asset.mediaUrl
-            ? <video src={asset.mediaUrl} controls autoPlay />
+            ? <VideoPlayer src={asset.mediaUrl} />
             : <>{asset.kind !== 'audio' && asset.kind !== 'text' && <img src={asset.url} alt={asset.title} />}{playable && <button type="button" className="canvas-play large" aria-label="播放" onClick={() => setPlayingId(asset.id)}><Icon name="play" size={29} /></button>}</>}
           {asset.kind === 'text' && <p>{asset.title}</p>}
         </div>

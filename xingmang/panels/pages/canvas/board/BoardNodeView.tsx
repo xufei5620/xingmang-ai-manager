@@ -5,6 +5,7 @@ import { Icon, type IconName } from '../../../ui/Icon'
 import { chargeLabel, spendTitle } from '../generation-options'
 import { Picture } from '../Picture'
 import { useSubmitOnce } from '../use-submit-once'
+import { VideoPlayer } from '../VideoPlayer'
 import { maximumNodeText, titleHeight, type BoardNode, type BoardNodeKind } from './board-model'
 
 const nodeIcons: Readonly<Record<BoardNodeKind, IconName>> = { image: 'image', text: 'type', video: 'video', audio: 'music', group: 'frame' }
@@ -33,7 +34,7 @@ function NodeState({ node, blocked, onRetry, onCheck }: Pick<BoardNodeHandlers, 
 
 function VideoBody({ node }: { node: BoardNode }) {
   const [playing, setPlaying] = useState(false)
-  if (playing && node.mediaUrl) return <video src={node.mediaUrl} controls autoPlay onEnded={() => setPlaying(false)} />
+  if (playing && node.mediaUrl) return <VideoPlayer src={node.mediaUrl} onEnded={() => setPlaying(false)} />
   return (
     <>
       {node.previewUrl && !node.state && <button type="button" className="canvas-play" aria-label={`播放${node.title}`} data-board-control onClick={() => setPlaying(true)}><Icon name="play" size={23} /></button>}

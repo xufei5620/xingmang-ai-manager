@@ -9,6 +9,7 @@ import { spendTitle } from './generation-options'
 import { OutputTile, type OutputAction, type OutputRecovery } from './OutputTile'
 import { Picture } from './Picture'
 import { useSubmitOnce } from './use-submit-once'
+import { VideoPlayer } from './VideoPlayer'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationOutput, GenerationTurn, VideoTurn } from './types'
 
 interface PromptState {
@@ -40,22 +41,26 @@ interface TurnHeaderProps {
   outputs: ReadonlyArray<GenerationOutput>
   options: GenerationOptions
   actions: TurnActions
+  /** 视频交出去以后停不下来，也不给一个点了没用的按钮。 */
+  video?: boolean
+  /** 现在一个能用的模型都没有，再做一次也发不出去。 */
+  blocked?: boolean
 }
 
-function TurnHeader({ turn, outputs, options, actions }: TurnHeaderProps) {
+function TurnHeader({ turn, outputs, options, actions, video, blocked }: TurnHeaderProps) {
   const once = useSubmitOnce()
   return (
     <div className="canvas-turn-header">
       {turn.referenceUrl && <Picture src={turn.referenceUrl} />}
       <b title={turn.detail}>{turn.prompt}</b>
-      {outputs.some(isWaiting)
+      {outputs.some(video ? ({ status }) => status === 'queued' : isWaiting)
         ? <Button variant="quiet" onClick={() => actions.onStop(turn.id)}><Icon name="square" size={13} />停止</Button>
-        : outputs.every(({ status }) => status === 'done') && <Button variant="quiet" title={spendTitle('按这段描述再生成一次')} disabled={options.block !== undefined} onClick={() => once(() => actions.onRegenerate(turn.id))}><Icon name="refresh-cw" size={15} />重新生成</Button>}
+        : outputs.every(({ status }) => status === 'done') && <Button variant="quiet" title={spendTitle('按这段描述再生成一次')} disabled={blocked || options.block !== undefined} onClick={() => once(() => actions.onRegenerate(turn.id))}><Icon name="refresh-cw" size={15} />重新生成</Button>}
     </div>
   )
 }
 
-function GenerationLayout({ title, video, options, prompt, count, focusRequest, children }: { title: string; video?: boolean; options: GenerationOptions; prompt: PromptState; count: number; focusRequest: number; children: ReactNode }) {
+function GenerationLayout({ title, video, unavailable, options, prompt, count, focusRequest, children }: { title: string; video?: boolean; unavailable?: string; options: GenerationOptions; prompt: PromptState; count: number; focusRequest: number; children: ReactNode }) {
   const view = useRef<HTMLDivElement>(null)
   const bar = useRef<HTMLDivElement>(null)
   const seen = useRef(count)
@@ -74,10 +79,12 @@ function GenerationLayout({ title, video, options, prompt, count, focusRequest, 
         <ScrollArea viewRef={view}>
           {count > 0
             ? <div className="canvas-turns">{children}</div>
-            : <div className="canvas-nothing"><img src={emptyBird} height={170} alt="" /><b>{video ? '开始生成视频' : '开始生成图片'}</b><span>输入描述，或添加参考图</span></div>}
+            : <div className="canvas-nothing"><img src={emptyBird} height={170} alt="" /><b>{unavailable ? '现在不能生成视频' : video ? '开始生成视频' : '开始生成图片'}</b><span role={unavailable && 'status'}>{unavailable ?? '输入描述，或添加参考图'}</span></div>}
         </ScrollArea>
       </div>
-      <div className="canvas-floating-prompt" ref={bar}><PromptBar task={video ? 'video' : 'image'} options={options} {...prompt} /></div>
+      {unavailable === undefined
+        ? <div className="canvas-floating-prompt" ref={bar}><PromptBar task={video ? 'video' : 'image'} options={options} {...prompt} /></div>
+        : count > 0 && <div className="canvas-floating-prompt"><div className="canvas-prompt"><div className="canvas-block" role="status"><Icon name="circle-alert" size={16} /><span>{unavailable}</span></div></div></div>}
     </div>
   )
 }
@@ -132,6 +139,8 @@ export function ImageGenerationPage({ features, turns, options, prompt, actions,
 
 interface VideoGenerationPageProps {
   turns: ReadonlyArray<VideoTurn>
+  /** 一个能用的模型都没有时写为什么，不给点了必失败的按钮。以前做好的照样看得到。 */
+  unavailable?: string
   options: GenerationOptions
   prompt: PromptState
   actions: TurnActions
@@ -140,23 +149,23 @@ interface VideoGenerationPageProps {
   onDownload(outputId: string): void
 }
 
-function VideoTurnView({ turn, options, actions, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'options' | 'actions' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; onEditPrompt(): void }) {
+function VideoTurnView({ turn, unavailable, options, actions, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'unavailable' | 'options' | 'actions' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; onEditPrompt(): void }) {
   const [playing, setPlaying] = useState(false)
   const player = useRef<HTMLVideoElement>(null)
   const { output } = turn
   return (
     <section>
-      <TurnHeader turn={turn} outputs={[output]} options={options} actions={actions} />
+      <TurnHeader turn={turn} outputs={[output]} options={options} actions={actions} video blocked={unavailable !== undefined} />
       <div className="canvas-video-row">
         {output.status === 'done'
           ? (
             <Picture className="canvas-video" src={turn.posterUrl}>
               {playing && turn.videoUrl
-                ? <video ref={player} src={turn.videoUrl} controls autoPlay />
+                ? <VideoPlayer player={player} src={turn.videoUrl} />
                 : <><button type="button" className="canvas-play large" aria-label="播放视频" onClick={() => setPlaying(true)}><Icon name="play" size={29} /></button><span className="canvas-duration">{turn.durationLabel}</span></>}
             </Picture>
           )
-          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt} actions={[]} blocked={options.block !== undefined} onRetry={() => actions.onRetry(turn.id, output.id)} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
+          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt} video actions={[]} blocked={options.block !== undefined || unavailable !== undefined} onRetry={() => actions.onRetry(turn.id, output.id)} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
         {(turn.firstFrameUrl || turn.lastFrameUrl) && (
           <div className="canvas-frames">
             {turn.firstFrameUrl && <Picture src={turn.firstFrameUrl} alt="首帧"><span>首帧</span></Picture>}
@@ -175,14 +184,15 @@ function VideoTurnView({ turn, options, actions, onEditPrompt, ...handlers }: Pi
   )
 }
 
-export function VideoGenerationPage({ turns, options, prompt, ...rest }: VideoGenerationPageProps) {
+export function VideoGenerationPage({ turns, unavailable, options, prompt, ...rest }: VideoGenerationPageProps) {
   const [focusRequest, setFocusRequest] = useState(0)
   return (
-    <GenerationLayout title="生成视频" video options={options} prompt={prompt} count={turns.length} focusRequest={focusRequest}>
+    <GenerationLayout title="生成视频" video unavailable={unavailable} options={options} prompt={prompt} count={turns.length} focusRequest={focusRequest}>
       {turns.map((turn) => (
         <VideoTurnView
           key={turn.id}
           turn={turn}
+          unavailable={unavailable}
           options={options}
           onEditPrompt={() => {
             prompt.onTextChange(turn.prompt)

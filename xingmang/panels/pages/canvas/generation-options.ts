@@ -67,8 +67,9 @@ export function settleGeneration(providers: ReadonlyArray<GenerationProvider>, t
   return { ...selection, providerId: provider.id, modelIds: { ...selection.modelIds, [provider.id]: model.id }, resolution }
 }
 
-export function chargeLabel(charge: ChargeState): string {
-  return charge === 'not-charged' ? '未扣费' : '可能已扣费，以用量明细为准'
+export function chargeLabel(charge: ChargeState, task?: GenerationTask): string {
+  if (charge === 'not-charged') return '未扣费'
+  return task === 'video' ? '可能已扣费，请到用量明细核对' : '可能已扣费，以用量明细为准'
 }
 
 /** 鼠标停在会花钱的按钮上时显示，点之前就知道要做几张、扣不扣费。 */
@@ -79,5 +80,5 @@ export function spendTitle(work: string): string {
 export const blockTexts: Readonly<Record<GenerationBlock, { text: string; action?: string }>> = {
   offline: { text: '网络已断开，连上后才能生成' },
   'insufficient-balance': { text: '余额不足，充值后才能生成', action: '充值' },
-  'folder-not-ready': { text: '素材文件夹用不了，生成的图片没有地方放', action: '去设置' },
+  'folder-not-ready': { text: '素材文件夹用不了，做好的作品没有地方放', action: '去设置' },
 }

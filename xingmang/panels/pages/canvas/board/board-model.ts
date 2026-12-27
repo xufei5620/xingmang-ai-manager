@@ -329,6 +329,9 @@ export function pasteNodes(document: BoardDocument, clip: BoardDocument, offset:
 
 export interface NewPicture {
   id: string
+  /** 做好的视频也从这里放上来，不写就是图片。 */
+  kind?: 'video'
+  durationLabel?: string
   title?: string
   /** 例如 `16:9`，决定那一格的高；不写就按 4:3 摆。 */
   ratio?: string
@@ -402,8 +405,8 @@ export function placePictures(document: BoardDocument, placement: PicturePlaceme
   const spot = freeSpot(nodes, { ...start, width, height: total })
   const placed = added.map((picture, index): BoardNode => ({
     id: picture.id,
-    kind: 'image',
-    title: picture.title ?? defaultSizes.image.title,
+    kind: picture.kind ?? 'image',
+    title: picture.title ?? defaultSizes[picture.kind ?? 'image'].title,
     x: spot.x + (index % columns) * (pictureWidth + pictureGap),
     y: spot.y + Math.floor(index / columns) * (height + pictureGap),
     width: pictureWidth,
@@ -412,6 +415,7 @@ export function placePictures(document: BoardDocument, placement: PicturePlaceme
     previewUrl: picture.previewUrl,
     state: picture.state,
     operationId: picture.operationId,
+    ...(picture.durationLabel ? { durationLabel: picture.durationLabel } : {}),
   }))
   return addNodes({ ...document, nodes }, placed, placed.flatMap(({ id }) => sources.map((from) => ({ id: createId(), from, to: id }))))
 }
