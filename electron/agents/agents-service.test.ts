@@ -125,6 +125,41 @@ describe('agents service', () => {
     await vi.waitFor(async () => expect(await fixture.statusOf('deepseek')).toMatchObject({ kind: 'installed' }))
   })
 
+  // 装完喊一声「工具变了」，写完账号配置又喊一声。慢的电脑上看一遍要好几秒，客户只该等装完那一遍。
+  it.each(['install', 'update', 'uninstall'] as const)('shows how an %s ended after a single look at the computer', async (task) => {
+    let version = task === 'install' ? null : '1.0.0'
+    let changed = () => {}
+    const looks: (() => void)[] = []
+    let slow = false
+    const change = (next: string | null) => { version = next; changed() }
+    const fixture = createFixture({
+      'cli:install': () => change('1.1.0'),
+      'cli:uninstall': () => { change(null); return { outcome: 'uninstalled', previousVersion: '1.0.0' } },
+    }, undefined, {
+      system: {
+        scan: async () => {
+          const found = version
+          if (slow) await new Promise<void>((resolve) => { looks.push(resolve) })
+          return { clis: { claude: cli(found !== null, { version: found, updateAvailable: found === '1.0.0', latestVersion: '1.1.0' }) }, desktopApps: {} } as never
+        },
+        officialProviders: () => [],
+        harness: { inspect: async () => ({ installedVersion: null, nodeVersion: null, ready: false }), install: vi.fn() },
+        subscribeToolsChanged: (listener) => { changed = listener; return () => undefined },
+        toolSetup: { whenReady: async () => { changed(); return { status: 'ready' } }, retry: vi.fn(), confirmReplacement: vi.fn(), states: () => fixture.setupStates },
+      },
+    })
+    await fixture.service.getSnapshot()
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: task === 'install' ? 'not-installed' : 'installed' }))
+    slow = true
+    if (task === 'install') await fixture.service.install({ toolIds: ['claude'] })
+    else await fixture.service[task]({ toolId: 'claude' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'running', task, cancellable: false }))
+    await vi.waitFor(() => expect(looks).toHaveLength(1))
+    looks[0]()
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toMatchObject(task === 'uninstall' ? { kind: 'not-installed' } : { kind: 'installed', version: '1.1.0' }))
+    for (const finish of looks) finish()
+  })
+
   it('installs only what is missing, and never starts the same tool twice', async () => {
     const gate = deferred<void>()
     const fixture = createFixture({ 'cli:install': () => gate.promise })
@@ -155,10 +190,14 @@ describe('agents service', () => {
     const fixture = createFixture({ 'cli:install': () => { throw failure } })
     await fixture.ready()
     await fixture.service.install({ toolIds: ['codex'] })
-    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'failed', task: 'install', shortLabel: 'C 盘空间不足' }))
+    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'failed', task: 'install', reason: 'disk-space' }))
+    // 客户把日志发给客服，得查得出是什么原因。
+    expect(fixture.runtimeLog.log).toHaveBeenCalledWith('warn', 'maintenance', 'agents.task.stopped', expect.any(String), { tool: 'codex', task: 'install', error: failure })
+    fixture.runtimeLog.log.mockClear()
     failure = new InstallCancelledError()
     await fixture.service.install({ toolIds: ['codex'] })
     await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toEqual({ kind: 'not-installed' }))
+    expect(fixture.runtimeLog.log).toHaveBeenCalledWith('info', 'maintenance', 'agents.task.stopped', expect.any(String), { tool: 'codex', task: 'install' })
   })
 
   it('opens a tool in the remembered project, and stays silent when the customer backs out', async () => {
@@ -319,7 +358,7 @@ describe('agents service', () => {
     fixture.config.providers.claude = { ...fixture.config.providers.claude, configurationOwnership: 'unknown' }
     await fixture.ready()
     await fixture.service.launch({ toolId: 'claude' })
-    await vi.waitFor(() => expect(fixture.notices()).toEqual(['已打开 Claude Code。该工具可能未使用当前账号，请在管理中确认账号来源']))
+    await vi.waitFor(() => expect(fixture.notices()).toEqual(['已打开 Claude Code。该工具可能未使用当前账号，请在「…」（管理）中确认「账号来源」']))
     expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
   })
 

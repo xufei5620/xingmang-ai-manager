@@ -10,6 +10,7 @@ import type {
   NativeCliResolvedSymbolicLinkTarget,
   NativeCliSymbolicLinkIdentity,
 } from './native-cli-uninstall'
+import { uiPageNames } from './ui-page-names'
 
 const xaiTeamId = '5Y6N3AJ54S'
 const grokReleaseVersionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]{0,126})?(?:\+[0-9A-Za-z][0-9A-Za-z.-]{0,126})?$/
@@ -495,7 +496,7 @@ export function assertDarwinGrokCanonicalLinkReplaceable(homeDirectory: string):
     captureDarwinGrokCanonicalLink(homeDirectory)
   } catch (error) {
     throw new Error(
-      '本机已存在一份并非由星芒安装的 Grok CLI。为避免损坏该程序，已停止安装。请先按原安装方式将其卸载，再返回点击「使用星芒安装」。',
+      `本机已存在一份并非由星芒安装的 Grok CLI。为避免损坏该程序，已停止安装。请先按原安装方式将其卸载，再返回点击${uiPageNames().installButton}。`,
       { cause: error },
     )
   }
@@ -644,7 +645,7 @@ export async function runDarwinGrokPostInstallTransaction<T>(
       const rollbackError: unknown = failed.reason
       const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
       throw new GrokLinkRollbackError(
-        'Grok CLI 旧版本回滚失败，工具当前可能无法打开。请在首页重新安装；如仍失败，请联系客服。',
+        `Grok CLI 旧版本回滚失败，工具当前可能无法打开。请${uiPageNames().tools}重新安装；如仍失败，请联系客服。`,
         { cause: new Error(detail, { cause: error }) },
       )
     }

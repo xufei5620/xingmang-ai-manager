@@ -6,7 +6,7 @@ import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-
 import { createHostOperations } from '../../agents/host-operations'
 import { createExternalShellLauncher } from '../../system-shell'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
-import { closeToolInstalls, resolveToolInstalls } from '../tool-installs'
+import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
 import { toolInstallWorkLabel, type UiDomainEnvironment, type UiDomainRuntime } from './types'
 
@@ -39,6 +39,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       ...(setup ? { toolSetup: setup } : {}),
     },
     installs,
+    readInstallDiskSpace: () => readInstallDiskSpace(environment.userDataDirectory),
     captureAccount: environment.captureAccount,
     beginAccountWork: () => environment.accountWork.queue(),
     windowTarget: () => environment.mainWindow()?.webContents ?? null,

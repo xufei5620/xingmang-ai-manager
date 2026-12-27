@@ -1,5 +1,7 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 
+import { uiPageNames } from './ui-page-names'
+
 /**
  * Git is optional for this product. On Windows the app installs it on request
  * (git-runtime-install.ts, a pinned Git for Windows for the current user); on
@@ -14,7 +16,7 @@
  * 所以这一份文案是插件市场、首页运行环境、检查页三处共用的**唯一**来源：缺 Git
  * 时到底会发生什么、怎么装上，只在这里写一遍。
  *
- * 这个模块刻意零依赖（同 acceleration-contract.ts），渲染层可以直接引它，不必再
+ * 这个模块除了页名（ui-page-names.ts）刻意不依赖别的，渲染层可以直接引它，不必再
  * 抄一份中文提示。
  */
 
@@ -44,8 +46,8 @@ export const gitLinuxInstallCommand = 'sudo apt install -y git'
 /** 「怎么装上」这一句，句末不带标点，便于拼进更长的提示里。 */
 export function gitInstallGuidance(platform: string = process.platform): string {
   const host = gitHostPlatform(platform)
-  if (host === 'windows') return '请点击首页「运行环境」中的「安装 Git」，星芒将自动下载并安装，无需管理员权限'
-  if (host === 'macos') return '请点击首页「运行环境」中的「安装 Git」，Mac 将弹出系统安装窗口，点击其中的“安装”即可'
+  if (host === 'windows') return `${uiPageNames().installGit}，星芒将自动下载并安装，无需管理员权限`
+  if (host === 'macos') return `${uiPageNames().installGit}，Mac 将弹出系统安装窗口，点击其中的“安装”即可`
   // Linux 只出 deb，装得上星芒的系统（Ubuntu、Debian、deepin、统信、麒麟）都用 apt。
   return `请打开「终端」，输入 ${gitLinuxInstallCommand} 并回车，提示输入密码时请输入开机密码（输入时屏幕不显示，输完后回车）`
 }

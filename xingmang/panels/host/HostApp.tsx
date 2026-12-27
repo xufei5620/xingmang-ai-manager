@@ -74,10 +74,10 @@ export interface HostAppProps {
   readonly initialSettingsSection?: SettingsSectionId
 }
 
-/** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
 type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
 type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out' } | { readonly by: 'relogin'; readonly to: LeftRelogin })
 
+/** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
 interface Place {
   readonly owner: string | null
   /** 交给页面认人用，见 HostPageProps 的 accountScope。 */

@@ -22,6 +22,7 @@ import { relayProviderBaseUrlMatches, type RelaySite } from './relay-sites'
 import type { ConfigSavePayload } from './system-service'
 import type { ServiceContext } from './system-service-context'
 import type { ToolConfigOwnership } from './tool-config-ownership'
+import { uiPageNames } from './ui-page-names'
 import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
 import { adoptRestoredXingmangAiSkillOff, syncXingmangAiSkillCodexAvailability } from './xingmang-ai-skill'
 
@@ -102,7 +103,7 @@ export function createOfficialCredentialService(context: ServiceContext) {
   } = context
 
   function officialKeyRestoreFailedMessage(error: unknown): string {
-    return `Claude Code 原有的官方密钥未能放回原处。请关闭 Claude Code 后再次点击「切回官方账号」；如仍失败，请联系客服${errorCodeClause(error)}。`
+    return `Claude Code 原有的官方密钥未能放回原处。请关闭 Claude Code 后再次${uiPageNames().switchToOfficial}；如仍失败，请联系客服${errorCodeClause(error)}。`
   }
 
   // serializeConfigWrite 不可重入，排在队里再排一次就自己等自己：restoreConfigBackup 已经排上了，里面几步传 alreadyLocked。

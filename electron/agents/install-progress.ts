@@ -2,9 +2,9 @@
 import { isChineseSentence } from '../chinese-sentence'
 import { InstallAccountGateError } from '../install-account-gate'
 import { isRecord } from '../input-guards'
+import { administratorRequiredMessage, classifyInstallFailure, installFailureMessages, restartMessage } from '../first-run/install-failure'
 import { installationQueueWaitingMessage } from '../installation-queue-copy'
-import { classifyNetworkFailure } from '../network-failure'
-import type { AgentToolFailure, AgentToolProgress } from '../ui-bridge/core/agents-contract'
+import type { AgentInstallFailureReason, AgentInstallStep, AgentToolFailure, AgentToolProgress } from '../ui-bridge/core/agents-contract'
 import type { AgentToolTarget } from './tool-facts'
 
 export type ProgressChange = Partial<Pick<AgentToolProgress, 'kind' | 'step' | 'percent' | 'cancellable'>>
@@ -36,14 +36,14 @@ function phaseChange(phase: unknown, percent: unknown): ProgressChange | null {
 export function progressChange(target: AgentToolTarget, channel: string, payload: unknown): ProgressChange | null {
   if (!isRecord(payload)) return null
   if (runtimeChannels.has(channel)) {
-    if (payload.phase === 'complete') return { kind: 'running', step: 'download', percent: null }
     return { kind: 'running', step: 'runtime', percent: payload.phase === 'downloading' ? percentOf(payload.percent) : null }
   }
   if (channel === 'cli:install-progress') {
     if (target.kind !== 'cli' || payload.provider !== target.provider) return null
     if (payload.message === installationQueueWaitingMessage) return { kind: 'waiting', step: 'runtime', percent: null }
     switch (payload.stage) {
-      case 'version':
+      // 这时还没开始下载，接下来往往是先装运行环境。
+      case 'version': return { kind: 'running', step: 'runtime', percent: null }
       case 'download':
       case 'switch-route': return { kind: 'running', step: 'download', percent: percentOf(payload.percent) }
       case 'verify':
@@ -65,6 +65,14 @@ export function progressChange(target: AgentToolTarget, channel: string, payload
   return null
 }
 
+const stepOrder: readonly AgentInstallStep[] = ['runtime', 'download', 'install', 'configure']
+
+/** 同一次安装只往前走。换下载源要重新下载、装完还要补别的组件，步骤名不跟着跳回去；那一段的百分比说的是别的，也不写。 */
+export function keepForward(reached: AgentInstallStep, change: ProgressChange): ProgressChange {
+  if (!change.step || stepOrder.indexOf(change.step) >= stepOrder.indexOf(reached)) return change
+  return { ...change, step: reached, percent: null }
+}
+
 const technicalWords = /npm|node_modules|sha-?\d|https?:|registry|\bE[A-Z]{3,}\b|errno|exit code|退出码|错误码|哈希|镜像|[a-z]:\\|\/(?:users|home|var|tmp|opt|usr)\//i
 
 /** 服务给的原话说得清楚就用它，带技术词、路径或者英文的换成自己这句。原话由安装那一层记进日志。 */
@@ -73,21 +81,25 @@ export function customerSentence(error: unknown, fallback: string): string {
   return text && text.length <= 160 && isChineseSentence(text) && !technicalWords.test(text) ? text : fallback
 }
 
-export function describeInstallFailure(error: unknown, task: 'install' | 'update'): AgentToolFailure {
-  const text = error instanceof Error ? error.message : String(error ?? '')
+/** 归在哪一类跟首页用同一把尺子，免得同一次失败两页说得不一样。 */
+export function describeInstallFailure(error: unknown, task: 'install' | 'update', target: AgentToolTarget): AgentToolFailure {
   const verb = task === 'update' ? '更新' : '安装'
   const failed = { kind: 'failed', task } as const
   if (error instanceof InstallAccountGateError) {
     const title = error.gate === 'login' ? '请先登录' : '余额不足'
     return { ...failed, shortLabel: title, title, detail: error.message }
   }
-  const drive = /([A-Z]) 盘空间不足/i.exec(text)?.[1]
-  if (drive || text.includes('磁盘空间不足')) {
-    const title = drive ? `${drive.toUpperCase()} 盘空间不足` : '磁盘空间不足'
-    return { ...failed, shortLabel: title, title, detail: customerSentence(error, `请清理磁盘后重新${verb}。`) }
+  const unfinished = { ...failed, shortLabel: `${verb}未完成`, title: `${verb}未完成` }
+  const failure = classifyInstallFailure(error)
+  if (failure.restart) return { ...unfinished, reason: 'needs-restart', detail: restartMessage }
+  const { kind } = failure
+  // 首页不做的（更新、桌面应用），安装服务自己写的往往更具体，例如先关掉它再装；说得清楚就用它的。
+  const onHomePage = task === 'install' && (target.kind === 'cli' || target.kind === 'deepseek')
+  const ownWords = !onHomePage && (kind === 'antivirus-or-permission' || kind === 'integrity-or-trust')
+    ? customerSentence(error, '') : ''
+  if (kind === 'unknown' || ownWords) {
+    return { ...unfinished, detail: failure.message ?? (ownWords || customerSentence(error, '原因已写入运行日志。请重试，如仍未完成，请联系客服。')) }
   }
-  if (classifyNetworkFailure(error)) {
-    return { ...failed, shortLabel: '网络连接失败', title: '网络连接失败', detail: `请检查网络后重新${verb}。` }
-  }
-  return { ...failed, shortLabel: `${verb}未完成`, title: `${verb}未完成`, detail: customerSentence(error, '原因已写入运行日志。请重试，如仍未完成，请联系客服。') }
+  const reason: AgentInstallFailureReason = failure.retryable === false ? 'administrator-required' : kind
+  return { ...unfinished, reason, detail: reason === 'administrator-required' ? administratorRequiredMessage : installFailureMessages[kind] }
 }

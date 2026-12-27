@@ -35,7 +35,16 @@ const quietNotice: InstallationQueueWaitNotice = { waiting: () => undefined }
 function createComputer() {
   const userDataDirectory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-install-pages-'))
   directories.push(userDataDirectory)
-  return { userDataDirectory, installed: new Set<string>(), nodeVersion: 'v24.22.3' as string | null, chosen: null as string | null, openedBefore: false }
+  return {
+    userDataDirectory, installed: new Set<string>(), nodeVersion: 'v24.22.3' as string | null, chosen: null as string | null, openedBefore: false,
+    /** 真电脑上看一遍装没装要几秒，配置和 DeepSeek 先看完。 */
+    scanMs: 0,
+    /** 看过几遍；`scanning` 没完之前，这一遍出不来结果。 */
+    scans: 0,
+    scanning: Promise.resolve(),
+    /** 首页装之前要问一遍要不要授权，问完之前停在这里。 */
+    inspecting: Promise.resolve(),
+  }
 }
 
 interface RunningInstall {
@@ -44,6 +53,8 @@ interface RunningInstall {
   finish(): void
   fail(error: Error): void
 }
+
+type CancelOutcome = { cancelled: boolean; reason: string | null }
 
 function openApp(computer: ReturnType<typeof createComputer>) {
   const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
@@ -90,11 +101,15 @@ function openApp(computer: ReturnType<typeof createComputer>) {
   const systemService = {
     windowsExecutionMode: 'same-user',
     harnessRuntime: {
-      inspect: async () => ({ installedVersion: null, nodeVersion: computer.nodeVersion, ready: computer.installed.has('deepseek') }),
+      inspect: () => computer.inspecting.then(() => ({ installedVersion: null, nodeVersion: computer.nodeVersion, ready: computer.installed.has('deepseek') })),
       install: (work: { signal: AbortSignal }, target: RendererMessageTarget, notice: InstallationQueueWaitNotice = quietNotice) => enqueue('deepseek', target, work.signal, notice),
     },
-    installCli: (id: string, target: RendererMessageTarget) => enqueue(id, target, null, quietNotice), cancelCliInstall: vi.fn(),
-    scanSystem: async () => ({ clis: { codex: cli('codex'), claude: cli('claude'), grok: cli('grok') }, desktopApps: {} }),
+    installCli: (id: string, target: RendererMessageTarget) => enqueue(id, target, null, quietNotice),
+    cancelCliInstall: vi.fn((id: string): CancelOutcome => {
+      installs.filter(({ name }) => name === id).at(-1)?.fail(new Error('安装已取消'))
+      return { cancelled: true, reason: null }
+    }),
+    scanSystem: () => new Promise((resolve) => { computer.scans += 1; setTimeout(resolve, computer.scanMs) }).then(() => computer.scanning).then(() => ({ clis: { codex: cli('codex'), claude: cli('claude'), grok: cli('grok') }, desktopApps: {} })),
     readStoredConfig: () => ({}),
     subscribeToolsChanged(listener: () => void) {
       listeners.add(listener)
@@ -150,7 +165,17 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     for (const install of installs) install.fail(new Error('进程已结束'))
     await new Promise((resolve) => { setTimeout(resolve, 0) })
   }
-  return { home, agents, installs, onHome, onAgents, detected, quit }
+  /** 从现在起，「AI 智能体」这一页先后显示过什么；一样的只记一次。 */
+  function watchAgents(id: AgentToolId): string[] {
+    const seen: string[] = []
+    agents.service.subscribe((event) => {
+      if (event.type !== 'snapshot-changed') return
+      const { kind } = event.snapshot.tools.find((tool) => tool.id === id)!.status
+      if (seen.at(-1) !== kind) seen.push(kind)
+    })
+    return seen
+  }
+  return { home, agents, installs, systemService, onHome, onAgents, detected, watchAgents, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
@@ -177,6 +202,34 @@ describe('installing a tool while two pages show it', () => {
     await app.quit()
   })
 
+  it.each(['agents', 'home'] as const)('only ever goes forward through the steps, whichever page (%s) started it', async (page) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    if (page === 'agents') await app.agents.service.install({ toolIds: ['codex'] })
+    else await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    const steps: string[] = []
+    for (const [channel, payload] of [
+      ['cli:install-progress', { provider: 'codex', stage: 'version' }],
+      ['runtime:node-install-progress', { phase: 'installing' }],
+      ['runtime:node-install-progress', { phase: 'complete' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'download' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'verify' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'switch-route' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'download' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'install' }],
+    ] as const) {
+      app.installs[0].target.send(channel, payload)
+      const status = await app.onAgents('codex')
+      if (status?.kind === 'running' && steps.at(-1) !== status.step) steps.push(status.step)
+    }
+    expect(steps).toEqual(['runtime', 'download', 'install'])
+    await app.quit()
+  })
+
   // 清单第 3 条：装到一半退出再打开，首页写「正在安装」，「AI 智能体」却是「安装」按钮。
   it('goes on with DeepSeek after quitting in the middle, and both pages say so while it really does', async () => {
     const computer = createComputer()
@@ -200,13 +253,13 @@ describe('installing a tool while two pages show it', () => {
     await second.quit()
   })
 
-  it('says installing on neither page while DeepSeek only waits for permission', async () => {
+  it('says on both pages that DeepSeek waits for permission, and installing on neither', async () => {
     const computer = createComputer()
     computer.nodeVersion = null
     const app = openApp(computer)
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'waiting-elevation' }))
     await app.detected()
-    expect(await app.onAgents('deepseek')).toEqual({ kind: 'not-installed' })
+    expect(await app.onAgents('deepseek')).toEqual({ kind: 'not-installed', needsAuthorization: true })
     expect(app.installs).toEqual([])
 
     // 装 Codex 的时候把运行环境装好了：不再要授权，DeepSeek 接着装。
@@ -217,6 +270,36 @@ describe('installing a tool while two pages show it', () => {
     await vi.waitFor(() => expect(app.installs.map(({ name }) => name)).toEqual(['codex', 'deepseek']))
     expect((await app.onHome()).phase).not.toBe('waiting-elevation')
     expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'running' })
+    await app.quit()
+  })
+
+  it('goes on from the tools page when the home page waits for permission, and the home page follows', async () => {
+    const computer = createComputer()
+    computer.nodeVersion = null
+    const app = openApp(computer)
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'waiting-elevation' }))
+    await app.detected()
+    await app.agents.service.install({ toolIds: ['deepseek'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'running' })
+    expect(await app.onHome()).toMatchObject({ providerId: 'dsh', phase: 'installing-runtime' })
+    app.installs[0].finish()
+    await vi.waitFor(async () => expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'installed' }))
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'ready' }))
+    await app.quit()
+  })
+
+  it('says checking on both pages while the home page has not started installing yet', async () => {
+    const computer = createComputer()
+    const app = openApp(computer)
+    await app.detected()
+    let answer!: () => void
+    computer.inspecting = new Promise<void>((resolve) => { answer = resolve })
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'dsh', phase: 'checking' }))
+    expect(await app.onAgents('deepseek')).toEqual({ kind: 'checking' })
+    expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' })
+    answer()
+    await vi.waitFor(async () => expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'running' }))
     await app.quit()
   })
 
@@ -302,7 +385,7 @@ describe('installing a tool while two pages show it', () => {
     await app.agents.service.install({ toolIds: ['codex'] })
     await vi.waitFor(() => expect(app.installs).toHaveLength(1))
     app.installs[0].fail(new Error('fetch failed: ECONNRESET'))
-    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', title: '网络连接失败' }))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', reason: 'network' }))
 
     const seen: string[] = []
     const unsubscribe = app.agents.service.subscribe((event) => {
@@ -352,6 +435,105 @@ describe('installing a tool while two pages show it', () => {
     app.installs[1].finish()
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'ready', failureKind: null }))
+    await app.quit()
+  })
+
+  // 「AI 智能体」装完，先闪一下「安装」才变成「开始使用」。
+  it.each(['agents', 'home'] as const)('goes straight from installing to installed on the tools page when the %s page installed it', async (page) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    computer.scanMs = 30
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    const seen = app.watchAgents('codex')
+    if (page === 'agents') await app.agents.service.install({ toolIds: ['codex'] })
+    else await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].target.send('cli:install-progress', { provider: 'codex', stage: 'download' })
+    const looked = computer.scans
+    app.installs[0].finish()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
+    // 慢的电脑上看一遍要好几秒，看两遍客户就多等一倍。
+    expect(computer.scans - looked).toBe(1)
+    // 首页要先核对磁盘和授权，那一会儿这一页也写「正在检测」。
+    expect(seen.filter((kind) => kind !== 'waiting')).toEqual([...(page === 'home' ? ['checking'] : []), 'running', 'installed'])
+    await app.quit()
+  })
+
+  // 首页那边已经写「已就绪」，这一页还在看装没装上：那几秒没有东西可以取消了。
+  it.each(['agents', 'home'] as const)('offers no cancel on the tools page once the %s page is done installing', async (page) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    let showResult!: () => void
+    computer.scanning = new Promise((resolve) => { showResult = resolve })
+    if (page === 'agents') await app.agents.service.install({ toolIds: ['codex'] })
+    else await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].target.send('cli:install-progress', { provider: 'codex', stage: 'install' })
+    expect(await app.onAgents('codex')).toMatchObject({ kind: 'running', step: 'install', cancellable: true })
+    app.installs[0].finish()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'running', step: 'install', cancellable: false }))
+    expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toMatchObject({
+      ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '安装即将完成，无法取消。' },
+    })
+    showResult()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
+    await app.quit()
+  })
+
+  it('says a home install stopped right away on the tools page, without waiting for another look at the computer', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    let showResult!: () => void
+    computer.scanning = new Promise((resolve) => { showResult = resolve })
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    // 这时又看了一遍，还没有结果。
+    await app.agents.service.recheck()
+    expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' }))
+    showResult()
+    await app.quit()
+  })
+
+  // 首页装的快装完了，在这一页点「取消」：停不下来就照实说，不能回「好的」。
+  it('says so on the tools page when an install from the home page can no longer be stopped', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.installs[0].target.send('cli:install-progress', { provider: 'codex', stage: 'install' })
+    app.systemService.cancelCliInstall.mockReturnValueOnce({ cancelled: false, reason: '正在写入程序文件，无法取消。' })
+    expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toMatchObject({
+      ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '正在写入程序文件，无法取消。' },
+    })
+    expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'installing-tool', step: 'install' })
+    app.installs[0].finish()
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'ready' }))
+    await app.quit()
+  })
+
+  it('stops a command line install from the home page when the tools page cancels it in time', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toEqual({ ok: true, data: { accepted: true } })
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'idle', failureKind: null }))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' }))
     await app.quit()
   })
 

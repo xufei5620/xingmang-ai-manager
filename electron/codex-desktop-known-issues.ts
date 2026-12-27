@@ -1,4 +1,5 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import { uiPageNames } from './ui-page-names'
 
 /**
  * Codex 桌面端的已知问题表（第十九批 7）。
@@ -55,7 +56,7 @@ export function codexDesktopKnownIssueNotice(version: string): string {
 /** 打开失败时追加在「Codex 桌面端未能打开：……」后面的那句。 */
 export function codexDesktopKnownIssueLaunchSentence(version: string): string {
   return `您安装的版本（${version}）${codexDesktopKnownIssueMarker}，属于 Codex 自身问题，并非星芒的问题。`
-    + '微软商店发布新版本后将自动恢复；如急需使用，请点击「改用 Codex CLI」。'
+    + `微软商店发布新版本后将自动恢复；如急需使用，${uiPageNames().useCodexCli}。`
 }
 
 /**

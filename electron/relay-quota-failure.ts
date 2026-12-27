@@ -1,5 +1,7 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 
+import { uiPageNames } from './ui-page-names'
+
 /**
  * 余额用完、Key 额度上限用完、Key 失效，在中转那里是三件完全不同的事，用户要做的也
  * 完全不同：第一件去充值，第二件去调高上限，第三件换一把 Key。以前软件自己的对话把
@@ -24,7 +26,7 @@
  * 刻意不认光秃秃的 insufficient_quota / quota：上游渠道自己欠费时，中转把上游原文
  * 转回来也是这个词，那是服务端的事，叫用户去充值就错了。
  *
- * Zero-dependency on purpose: the renderer imports the finished sentences below to
+ * No dependency but the page names, on purpose: the renderer imports the finished sentences below to
  * recognise them again (same arrangement as network-failure.ts), so nothing here
  * may pull in a Node module.
  */
@@ -32,7 +34,7 @@ export type RelayQuotaFailure = 'balance' | 'keyLimit' | 'keyInvalid'
 
 export const relayQuotaFailureMessages: Readonly<Record<RelayQuotaFailure, string>> = {
   balance: '当前账号余额不足，请充值后重试，无需重新登录或重新填写密钥',
-  keyLimit: '该密钥设置的额度上限已用完，请在「个人中心 › 密钥管理」中调高上限后重试',
+  keyLimit: `该密钥设置的额度上限已用完，${uiPageNames().keys.raiseLimit}`,
   keyInvalid: '当前账号的密钥已失效，重新发送后将自动更换新密钥',
 }
 

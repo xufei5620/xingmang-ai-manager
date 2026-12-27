@@ -114,6 +114,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   let tidyPlaces: CompanionDetail['tidyPlaces'] = []
   let disposed = false
   let suspended = false
+  /** 停下的那一刻还没启用的草稿。没退成、还是同一个人，配置页开着的那份要能接着用。重新读成了才放下。 */
+  let keptDrafts: { readonly key: string; readonly ids: ReadonlySet<string> } | null = null
   /** 前面几次收尾都做完了才算完。整理文件要等手上这一个搬好，不能两份一起动。 */
   let closing: Promise<unknown> = Promise.resolve()
 
@@ -148,9 +150,11 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return null
     }
     const { lease, owner } = account
+    if (keptDrafts?.key !== key) keptDrafts = null
     const session = createBotSession({
       owner, store, model, limiter: options.limiter, engines, isEnabled, now, onError,
       ...(options.timers ? { timers: options.timers } : {}),
+      ...(keptDrafts ? { keptDrafts: keptDrafts.ids } : {}),
       isCurrent() {
         const latest = options.currentAccount()
         return !disposed && latest !== null && accountKey(latest) === key
@@ -158,7 +162,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       onChange: (botId) => announce(session, botId),
     })
     current = { key: key!, lease, session, ready: session.load() }
-    current.ready.catch(onError)
+    current.ready.then(() => { if (current?.session === session) keptDrafts = null }, onError)
     return current
   }
 
@@ -392,7 +396,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   function getOverview(): Promise<UiResult<CompanionOverview, CompanionErrorCode>> {
     return reply(async () => {
       const { session, lease } = await open()
-      await Promise.all(session.list().map(({ bot }) => scan(bot)))
+      await Promise.all([...session.list(), ...session.drafts()].map(({ bot }) => scan(bot)))
       return overviewOf(session, lease)
     })
   }
@@ -418,6 +422,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     },
     suspend() {
       suspended = true
+      // 上一次的还没读回来就又停下：那份名单接着用，手上这份是空的。
+      if (current && !keptDrafts) keptDrafts = { key: current.key, ids: new Set(current.session.drafts().map(({ bot }) => bot.botId)) }
       return close()
     },
     async reopen() {

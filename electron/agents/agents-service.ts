@@ -6,7 +6,9 @@ import type { AccountToolSetup } from '../account-tool-setup-service'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
+import type { DiskSpaceReading } from '../disk-space'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
+import { measureDiskShortage } from '../first-run/install-failure'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
 import { isInstallCancelledError, type InstallCancellationOutcome } from '../install-cancellation'
 import type { AccountKeyOptions, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
@@ -33,7 +35,7 @@ import {
 } from '../ui-bridge/core/agents-contract'
 import { connectExternalClient, connectsAutomatically, type ExternalConnectCredential } from './external-connect'
 import type { HostOperations } from './host-operations'
-import { customerSentence, describeInstallFailure, progressChange } from './install-progress'
+import { customerSentence, describeInstallFailure, keepForward, progressChange } from './install-progress'
 import {
   agentTools,
   buildAgentsSnapshot,
@@ -59,6 +61,8 @@ export interface AgentsServiceDependencies {
     readonly harness: Pick<HarnessRuntimeService, 'inspect' | 'install'>
     readonly toolSetup?: Pick<AccountToolSetup, 'whenReady' | 'retry' | 'confirmReplacement' | 'states'>
   }
+  /** 装工具要用的那块盘还剩多少。空间不足时写出来，跟首页一样。 */
+  readonly readInstallDiskSpace?: () => Promise<DiskSpaceReading | null>
   /** 跟首页合用的那份安装进度。不给就只认这一页自己装的。 */
   readonly installs?: ToolInstallBoard
   /** 点的那一刻是哪个账号；没登录、正在换时是 null。 */
@@ -146,7 +150,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const tasks = new Map<AgentToolId, AgentToolProgress | AgentToolFailure>()
   const aborts = new Map<AgentToolId, AbortController>()
   const sharedRuns = new Map<AgentToolId, ToolInstallRun>()
-  const installingAtHome = new Set<AgentToolId>()
+  /** 首页在装的，和刚装完、这一页还没看清楚装没装上的。 */
+  const installingAtHome = new Map<AgentToolId, AgentToolProgress>()
   const opening = new Set<AgentToolId>()
   const changing = new Set<string>()
   let elevatedInstallAccepted = false
@@ -158,29 +163,40 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const connectAttempts = new Set<string>()
   let facts: AgentToolFacts = { officialProviders: [] }
   let refreshedAt: number | null = null
-  let refreshing: Promise<void> | null = null
-  const waitingParts = new Set<FactPart>()
-  let waitingForce = false
+  /** 正在看的那一遍，和排在它后面、还没开始的那一遍。 */
+  let looking: Promise<void> = Promise.resolve()
+  let nextLook: { readonly parts: Set<FactPart>; force: boolean; done: Promise<void> } | null = null
+  /** 最近一次装好、卸掉、改了配置以后才开始看的那一遍。 */
+  let lookSinceChange: Promise<void> | null = null
   let lastPublished = ''
   let disposed = false
 
   /** 首页正在装的这一页也照样显示，两边说的是同一次安装。 */
   function operations(): AgentOperations {
-    const shown = new Map(tasks)
+    const shown = new Map([...tasks, ...installingAtHome])
     for (const id of AGENT_TOOL_IDS) {
-      const entry = deps.installs?.current(id)
-      if (entry?.page !== 'home') continue
-      const { kind, step, percent, cancellable } = entry
-      shown.set(id, { kind, task: 'install', step, percent, cancellable })
+      const progress = homeProgress(id)
+      if (progress) shown.set(id, progress)
     }
     return shown
+  }
+
+  function homeProgress(id: AgentToolId): AgentToolProgress | null {
+    const entry = deps.installs?.current(id)
+    if (entry?.page !== 'home') return null
+    const { kind, step, percent, cancellable } = entry
+    return { kind, task: 'install', step, percent, cancellable }
   }
 
   function snapshot(): AgentsSnapshot {
     // 历史账号的安装包里不提星芒账号，两种账号互相不提。
     const accountLabel = deps.captureAccount()?.lease.siteId === 'xm' ? '星芒账号' : '当前账号'
     const interrupted = new Set(AGENT_TOOL_IDS.filter((id) => deps.installs?.interrupted(id)))
-    return buildAgentsSnapshot(facts, { operations: operations(), interrupted, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
+    const preparing = new Map(AGENT_TOOL_IDS.flatMap((id) => {
+      const state = deps.installs?.preparing(id)
+      return state ? [[id, state] as const] : []
+    }))
+    return buildAgentsSnapshot(facts, { operations: operations(), interrupted, preparing, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
   }
 
   function emit(build: (sessionRevision: number) => AgentsDomainEvent): void {
@@ -245,37 +261,44 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (parts.includes('externals')) void connectExternals()
   }
 
-  /** 同一时间只看一轮，正看着又要看的，合起来等这一轮完了再看。 */
+  /** 同一时间只看一遍，正看着又要看的合成下一遍。自己要的那一遍看完就答，后面又排上的不等：慢的电脑上一遍要好几秒。 */
   function refresh(parts: readonly FactPart[], force = false): Promise<void> {
     if (disposed) return Promise.resolve()
-    for (const part of parts) waitingParts.add(part)
-    waitingForce ||= force
-    refreshing ??= (async () => {
-      try {
-        while (waitingParts.size > 0 && !disposed) {
-          const next = [...waitingParts]
-          const forced = waitingForce
-          waitingParts.clear()
-          waitingForce = false
-          if (next.length === allParts.length) refreshedAt = now()
-          await loadParts(next, forced)
-        }
-      } finally {
-        refreshing = null
-      }
+    const look = nextLook ??= queueLook()
+    for (const part of parts) look.parts.add(part)
+    look.force ||= force
+    return look.done
+  }
+
+  function queueLook(): NonNullable<typeof nextLook> {
+    const previous = looking
+    const look = { parts: new Set<FactPart>(), force: false, done: Promise.resolve() }
+    look.done = (async () => {
+      try { await previous } catch { /* 前一遍没看成，不耽误这一遍。 */ }
+      nextLook = null
+      if (disposed) return
+      if (look.parts.size === allParts.length) refreshedAt = now()
+      await loadParts([...look.parts], look.force)
     })()
-    return refreshing
+    looking = look.done
+    return look
+  }
+
+  /** 刚装完、卸完，看看成没成。系统服务做完命令行工具、Codex 桌面版和 DeepSeek 会先喊一声，那时已经在看了，不再看第二遍。 */
+  function lookAfterChange(id: AgentToolId): Promise<void> {
+    const parts = partsFor(id)
+    return lookSinceChange && parts.some((part) => part === 'system' || part === 'harness') ? lookSinceChange : refresh(parts)
   }
 
   function isBusy(id: AgentToolId): boolean {
     const task = tasks.get(id)
-    return (task !== undefined && task.kind !== 'failed') || deps.installs?.current(id)?.page === 'home'
+    return (task !== undefined && task.kind !== 'failed') || homeProgress(id) !== null || installingAtHome.has(id)
   }
 
   function updateTask(id: AgentToolId, change: Partial<AgentToolProgress>): void {
     const task = tasks.get(id)
     if (!task || task.kind === 'failed') return
-    const next = { ...task, ...change }
+    const next = { ...task, ...keepForward(task.step, change) }
     tasks.set(id, next)
     const { kind, step, percent, cancellable } = next
     sharedRuns.get(id)?.report({ kind, step, percent, cancellable })
@@ -292,36 +315,56 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  function begin(id: AgentToolId, task: AgentToolProgress['task'], work: () => Promise<void>): void {
+  async function describeFailure(error: unknown, task: 'install' | 'update', id: AgentToolId): Promise<AgentToolFailure> {
+    const failure = describeInstallFailure(error, task, agentTools[id].target)
+    const diskSpace = failure.reason === 'disk-space' && deps.readInstallDiskSpace ? await measureDiskShortage(deps.readInstallDiskSpace) : null
+    return diskSpace ? { ...failure, diskSpace } : failure
+  }
+
+  /** `work` 在换好文件以后还有别的事要做的，换好时叫一声 `changed`：等看清楚只等那以后的一遍。 */
+  function begin(id: AgentToolId, task: AgentToolProgress['task'], work: (changed: () => void) => Promise<void>): void {
     const { target } = agentTools[id]
     const cancellable = task !== 'uninstall' && target.kind !== 'antigravity'
     tasks.set(id, { kind: 'waiting', task, step: 'runtime', percent: null, cancellable })
     aborts.set(id, new AbortController())
     // 更新、重新安装时原来那份还能用，退出软件也不算「没装完」。
     if (deps.installs && task === 'install' && detectedStatus(id, facts).kind !== 'installed') {
-      const run = deps.installs.start(id, 'agents', () => { void cancelOwnInstall(id) })
+      const run = deps.installs.start(id, 'agents', () => cancelOwnInstall(id))
       run.report({ cancellable })
       sharedRuns.set(id, run)
     }
     publishChange()
     void (async () => {
+      let done = false
+      let look = null as Promise<void> | null
       try {
-        await work()
-        tasks.delete(id)
+        await work(() => { look = lookAfterChange(id) })
+        done = true
       } catch (error) {
-        if (isInstallCancelledError(error) || aborts.get(id)?.signal.aborted) tasks.delete(id)
+        const cancelled = isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
+        // 卡片上写着「原因已写入运行日志」，这里就得真的写进去；日志那一层会脱敏。
+        deps.runtimeLog.log(cancelled ? 'info' : 'warn', 'maintenance', 'agents.task.stopped', '智能体页的这次操作没有做完', {
+          tool: id, task, ...(cancelled ? {} : { error }),
+        })
+        if (cancelled) tasks.delete(id)
         else if (task === 'uninstall') {
           tasks.delete(id)
           notify(id, 'problem', customerSentence(error, `${spaced(id)}未能卸载，请重试或联系客服。`))
-        } else tasks.set(id, describeInstallFailure(error, task))
-        deps.runtimeLog.log('info', 'maintenance', 'agents.task.stopped', '智能体页的这次操作没有做完', { tool: id, task })
+        } else tasks.set(id, await describeFailure(error, task, id))
       } finally {
         aborts.delete(id)
-        sharedRuns.get(id)?.finish()
+        sharedRuns.get(id)?.finish(done)
         sharedRuns.delete(id)
       }
-      await refresh(partsFor(id))
-      publishChange()
+      // 做完的先看清楚再换，免得装好的闪一下「安装」；停下来的、没做成的马上说。
+      if (done) updateTask(id, { cancellable: false })
+      else publishChange()
+      try {
+        await (done ? look ?? lookAfterChange(id) : refresh(partsFor(id)))
+      } finally {
+        if (done) tasks.delete(id)
+        publishChange()
+      }
     })()
   }
 
@@ -377,7 +420,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   function startInstall(id: AgentToolId, task: 'install' | 'update'): void {
-    begin(id, task, async () => {
+    begin(id, task, async (changed) => {
       const unfinished = await runInstaller(id, task)
       if (unfinished) {
         notify(id, 'problem', unfinished)
@@ -385,6 +428,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       const provider = configProvider(id)
       if (provider && deps.system.toolSetup) {
+        changed()
         updateTask(id, { kind: 'running', step: 'configure', percent: null, cancellable: false })
         const readiness = await deps.system.toolSetup.whenReady(provider)
         if (readiness.status === 'needs-attention') {
@@ -625,34 +669,39 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  async function cancelOwnInstall(toolId: AgentToolId): Promise<UiResult<AgentsAccepted, AgentsErrorCode>> {
+  async function cancelOwnInstall(toolId: AgentToolId): Promise<InstallCancellationOutcome> {
     const task = tasks.get(toolId)
-    if (!task || task.kind === 'failed') return accepted
+    const stopped = { cancelled: true, reason: null }
+    if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]
-    if (!task.cancellable) return refused('NOT_CANCELLABLE', '安装即将完成，无法取消。')
+    if (!task.cancellable) return { cancelled: false, reason: null }
     if (target.kind === 'deepseek') {
       aborts.get(toolId)?.abort()
-      return accepted
+      return stopped
     }
-    const outcome = await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
+    return await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
       : target.kind === 'external' ? deps.operations.run('external-clients:cancel-install', [target.tool], silent)
         : deps.operations.run('desktop:cancel-install-codex', [], silent)) as InstallCancellationOutcome
-    return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
   }
 
-  const unsubscribeInstalls = deps.installs?.subscribe((id) => {
-    if (deps.installs?.current(id)?.page === 'home') installingAtHome.add(id)
-    else if (installingAtHome.has(id)) {
-      // 首页那次有结果了，先看清楚装没装上再换掉，免得装好的又闪一下「安装」。
-      void refresh(partsFor(id)).then(() => {
-        if (deps.installs?.current(id)?.page !== 'home') installingAtHome.delete(id)
+  const unsubscribeInstalls = deps.installs?.subscribe((id, stopped) => {
+    // 这一页自己装的，begin 和 updateTask 会说。
+    if (sharedRuns.has(id) || deps.installs?.current(id)?.page === 'agents') return
+    const progress = homeProgress(id)
+    const last = installingAtHome.get(id)
+    if (progress) installingAtHome.set(id, progress)
+    else if (last && stopped) installingAtHome.delete(id)
+    else if (last) {
+      // 首页装好了，这一页先看清楚再换掉，免得又闪一下「安装」；这一会儿没有东西可以取消了。没装成、取消了的马上说。
+      installingAtHome.set(id, { ...last, cancellable: false })
+      void lookAfterChange(id).then(() => {
+        if (!homeProgress(id)) installingAtHome.delete(id)
         publishChange()
       })
-      return
     }
     publishChange()
   })
-  const unsubscribeTools = deps.system.subscribeToolsChanged?.(() => { void refresh(['system', 'harness', 'config']) })
+  const unsubscribeTools = deps.system.subscribeToolsChanged?.(() => { lookSinceChange = refresh(['system', 'harness', 'config']) })
 
   return {
     async getSnapshot() {
@@ -699,8 +748,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return accepted
     },
     async cancelInstall({ toolId }) {
-      if (deps.installs?.current(toolId)?.page !== 'home') return cancelOwnInstall(toolId)
-      return deps.installs.cancel(toolId) ? accepted : refused('NOT_CANCELLABLE', '安装即将完成，无法取消。')
+      const outcome = await (homeProgress(toolId) && deps.installs ? deps.installs.cancel(toolId)
+        : installingAtHome.has(toolId) ? { cancelled: false, reason: null } : cancelOwnInstall(toolId))
+      return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
     },
     async update({ toolId }) {
       if (isBusy(toolId)) return accepted
@@ -748,7 +798,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           if (message === null) return
           needsRestart.delete(toolId)
           publishChange()
-          notify(toolId, 'success', mayUseAnotherAccount(toolId, facts) ? `${message}。该工具可能未使用当前账号，请在管理中确认账号来源` : message)
+          notify(toolId, 'success', mayUseAnotherAccount(toolId, facts) ? `${message}。该工具可能未使用当前账号，请在「…」（管理）中确认「账号来源」` : message)
         } catch (error) {
           deps.runtimeLog.exception('maintenance', 'agents.launch-failed', error, { tool: toolId })
           notify(toolId, 'problem', customerSentence(error, `未能打开 ${agentTools[toolId].name}，请重试或联系客服。`))

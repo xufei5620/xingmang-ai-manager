@@ -98,6 +98,13 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
     void service.getSnapshot()
   }
 
+  /** 换完账号、没退成都走这一遍：换了人的停干净，界面没收到的补上，断在半路的退回去。 */
+  function catchUp(): void {
+    void service.handleAccountChange()
+    service.announceMissed()
+    recover()
+  }
+
   void environment.accountSessionReady.catch(() => undefined).then(recover)
 
   return {
@@ -147,17 +154,18 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
       },
     },
     quiesce: () => service.stopAll(),
-    transitionSettled() {
-      void service.handleAccountChange()
-      service.announceMissed()
-      recover()
-    },
+    transitionSettled: catchUp,
     activeWork() {
       const count = service.runningCount()
       return count > 0 ? [{ label: 'AI 群聊', count, mayCost: true }] : []
     },
     prepareToQuit: () => service.prepareToQuit(),
+    quitAborted() {
+      service.quitAborted()
+      catchUp()
+    },
     dispose() {
+      service.dispose()
       port.dispose()
       pictures.dispose()
     },

@@ -142,6 +142,7 @@ import {
 } from './codex-desktop-known-issues'
 import { codexDesktopChineseOffMessage } from './remote-features'
 import { inspectWindowsStoreAvailability } from './windows-store-availability'
+import { uiPageNames } from './ui-page-names'
 import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench-download'
 import { existingWorkspaceDirectory } from './workspace-access'
 
@@ -260,7 +261,7 @@ export function describeCodexDesktopLaunchFailure(
   }
   if (!outcome) {
     return `${codexDesktopNotStartedPrefix}：等待近一分钟，窗口仍未出现。`
-      + '请关闭所有 Codex 窗口后点击「重试」；如仍无法打开，请在开始菜单中搜索「Codex」直接打开，如同样无法打开，请联系客服。'
+      + `请关闭所有 Codex 窗口后${uiPageNames().openCodexDesktopAgain}；如仍无法打开，请在开始菜单中搜索「Codex」直接打开，如同样无法打开，请联系客服。`
   }
   // 客户自己分不清是 Codex 起不来还是星芒没叫动它，只会一直点重试或找客服。
   // 从开始菜单直接开一次就能分清：那边也起不来，就是 Codex 这一版自己的问题。

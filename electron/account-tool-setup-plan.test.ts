@@ -73,16 +73,17 @@ describe('account tool setup plan', () => {
 
 describe('account tool setup reasons', () => {
   it('asks for confirmation only when the key expired', () => {
-    expect(describeToolSetupFailure(inheritedKeyExpiredMessage).action).toBe('confirm-key')
-    expect(describeToolSetupFailure('写入失败').action).toBe('retry')
+    expect(describeToolSetupFailure(inheritedKeyExpiredMessage, 'claude').action).toBe('confirm-key')
+    expect(describeToolSetupFailure('写入失败', 'claude').action).toBe('retry')
   })
 
   it('keeps paths, codes, addresses and keys out of customer text', () => {
     for (const message of [
       'EACCES: permission denied, open C:\\Users\\someone\\.claude\\settings.json', '写入 /Users/someone/.codex 失败',
       'Request failed with status 500', '请求失败 sk-abcdefghijklmnopqrstuvwxyz123456', '请求 https://example.com 失败',
-    ]) expect(describeToolSetupFailure(message).reason).toMatch(/^[^A-Za-z\\/\d]+$/)
-    expect(describeToolSetupFailure('Claude Code 还开着，请关闭后重试').reason).toBe('Claude Code 还开着，请关闭后重试')
+      '账号 API Key 数量超过安全分页上限',
+    ]) expect(describeToolSetupFailure(message, 'claude').reason).toMatch(/^[^A-Za-z\\/\d]+$/)
+    expect(describeToolSetupFailure('Claude Code 还开着，请关闭后重试', 'claude').reason).toBe('Claude Code 还开着，请关闭后重试')
   })
 
   it('waits for the network only when nothing else went wrong', () => {

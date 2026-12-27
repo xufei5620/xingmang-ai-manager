@@ -25,7 +25,7 @@ describe('first run installers', () => {
       { phase: 'checking', step: 'runtime' },
       { phase: 'installing-runtime', step: 'runtime', percent: 42 },
       { phase: 'installing-runtime', step: 'runtime', percent: null },
-      { phase: 'installing-tool', step: 'download', percent: null },
+      { phase: 'installing-runtime', step: 'runtime', percent: null },
       { phase: 'installing-tool', step: 'download', percent: 63 },
       { phase: 'installing-tool', step: 'install', percent: null },
     ])
@@ -56,7 +56,7 @@ describe('first run installers', () => {
 
   it('translates command line tool progress and ignores other tools', async () => {
     const progress: FirstRunInstallProgress[] = []
-    const cancel = vi.fn()
+    const cancel = vi.fn(() => ({ cancelled: true, reason: null }))
     const controller = new AbortController()
     const installer = createCliInstaller({
       provider: 'codex', needsElevation: async () => false, cancel,

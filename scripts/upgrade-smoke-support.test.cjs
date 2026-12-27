@@ -40,6 +40,7 @@ const {
   sha512Base64,
   swapAsarText,
   waitForHostsBlock,
+  writeWhenReleased,
 } = require('./upgrade-smoke-support.cjs')
 const { parseLatestMetadata } = require('./update-release-utils.cjs')
 const { verifyManifestText, signManifestText } = require('./update-manifest-signature.cjs')
@@ -343,6 +344,45 @@ test('waitForHostsBlock fails with the names still leaking once the budget is sp
     (error) => /重写 30 遍、等了 60 秒，这些域名还解析到外面：xm\.solov\.cc，不敢打开旧版本/.test(error.message))
   assert.equal(scene.retries, 30)
   assert.equal(scene.clock, 60_000)
+})
+
+// A file another program holds open for the first `held` tries.
+function heldFileScene(held, code = 'EBUSY') {
+  const scene = { clock: 0, tries: 0, written: [] }
+  scene.options = {
+    budgetMs: 60_000,
+    pollMs: 2000,
+    now: () => scene.clock,
+    sleep: async (milliseconds) => { scene.clock += milliseconds },
+    write(filePath, content) {
+      scene.tries += 1
+      if (scene.tries <= held) throw Object.assign(new Error(`${code}: open '${filePath}'`), { code })
+      scene.written.push([filePath, content])
+    },
+  }
+  return scene
+}
+
+test('writeWhenReleased writes at once when nothing holds the file', async () => {
+  const scene = heldFileScene(0)
+  assert.deepEqual(await writeWhenReleased('app.exe', 'new', scene.options), { retries: 0, elapsedMs: 0 })
+  assert.deepEqual(scene.written, [['app.exe', 'new']])
+})
+
+test('writeWhenReleased waits for a freshly installed file to be let go, and writes it once', async () => {
+  const scene = heldFileScene(3)
+  assert.deepEqual(await writeWhenReleased('app.exe', 'new', scene.options), { retries: 3, elapsedMs: 6000 })
+  assert.deepEqual(scene.written, [['app.exe', 'new']])
+})
+
+test('writeWhenReleased fails on a file that is never let go, and on any other refusal at once', async () => {
+  const held = heldFileScene(Infinity)
+  await assert.rejects(writeWhenReleased('app.exe', 'new', held.options), /app\.exe 一直被别的程序占着，试了 31 遍、等了 60 秒，改不了/)
+  for (const code of ['EPERM', 'EACCES', 'ENOENT', 'ENOSPC']) {
+    const refused = heldFileScene(Infinity, code)
+    await assert.rejects(writeWhenReleased('app.exe', 'new', refused.options), { code })
+    assert.equal(refused.tries, 1)
+  }
 })
 
 test('the version records read the way the apps write them', () => {

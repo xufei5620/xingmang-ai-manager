@@ -7,7 +7,7 @@ import { UnattendedModelError, type UnattendedModelClient } from '../unattended-
 import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { invalid } from './bot-input'
-import { archiveTidy, botLimits, pushHistory, type StoredBot, type StoredRun, type StoredTidy } from './bot-schema'
+import { archiveTidy, botLimits, pushHistory, type StoredBot, type StoredDraft, type StoredRun, type StoredTidy } from './bot-schema'
 import type { BotStore } from './bot-store'
 import { describeTidy, isSetUp, type BotActivity } from './bot-view'
 import type { CompanionKind, CompanionRunOutcome, CompanionRunRecord, CompanionStopReason } from './contract'
@@ -25,6 +25,8 @@ export interface BotSessionOptions {
   readonly isEnabled: () => boolean
   readonly now: () => Date
   readonly timers?: Pick<TaskSchedulerOptions, 'setTimer' | 'startDelay'>
+  /** 软件没有真的退出、只是停了一会儿：那时还没启用的草稿接着留。 */
+  readonly keptDrafts?: ReadonlySet<string>
   readonly onChange: (botId: string) => void
   readonly onError: (error: unknown) => void
 }
@@ -92,6 +94,13 @@ function settleInterruptedMoves(tidy: StoredTidy): StoredTidy {
   if (tidy.phase === 'moving') return { ...tidy, phase: 'moved', notMoved: places.filter(({ place }) => place !== 'moved').map(({ fileId, name }) => ({ fileId, name, reason })) }
   const neverMoved = new Set(tidy.notMoved.map(({ fileId }) => fileId))
   return { ...tidy, phase: 'restored', notRestored: places.filter(({ fileId, place }) => place !== 'home' && !neverMoved.has(fileId)).map(({ fileId, name }) => ({ fileId, name, reason })) }
+}
+
+/** 草稿这一次没做成。上一次试出来的还在，就还能看、还能启用。 */
+function failDraft(bot: StoredBot, draft: StoredDraft, message: string): StoredBot {
+  const failedAt = draft.phase === 'writing' ? 'writing' : 'trying'
+  const phase = failedAt === 'trying' && bot.result ? 'reviewing' : 'failed'
+  return { ...bot, run: null, last: phase === 'reviewing' ? bot.last : null, failures: null, draft: { ...draft, revision: draft.revision + 1, phase, failedAt, failureMessage: message.slice(0, 200) } }
 }
 
 /** 一个账号登录期间的全部 Bot。退出或换账号就整个作废，晚到的结果不写。 */
@@ -325,12 +334,7 @@ export function createBotSession(options: BotSessionOptions) {
       const count = bot.failures?.step === step ? bot.failures.count + 1 : 1
       const reason = stopReason ?? (count >= 3 ? 'failed-repeatedly' : null)
       const run = bot.run!
-      if (bot.draft) {
-        const failedAt = bot.draft.phase === 'writing' ? 'writing' : 'trying'
-        // 上一次试出来的还在，就还能看、还能启用。
-        const phase = failedAt === 'trying' && bot.result ? 'reviewing' : 'failed'
-        return { ...bot, run: null, last: phase === 'reviewing' ? bot.last : null, failures: null, draft: { ...bot.draft, revision: bot.draft.revision + 1, phase, failedAt, failureMessage: (stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary).slice(0, 200) } }
-      }
+      if (bot.draft) return failDraft(bot, bot.draft, stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary)
       const rewound = stopReason === null ? rewindAnswer(bot) : null
       if (rewound) return { ...rewound, stopDetail: `${step}：${summary}`.slice(0, 200), last: describeRun(bot, run, 'failed', summary) }
       // 余额不足、型号没了、没等到回复，接着做时用同一份材料；其余的从头来。
@@ -487,12 +491,16 @@ export function createBotSession(options: BotSessionOptions) {
     const { tidy } = entry.bot
     if (tidy?.phase === 'moving' || tidy?.phase === 'restoring') await update(entry, (bot) => ({ ...bot, tidy: settleInterruptedMoves(bot.tidy!) }))
     if (rewindAnswer(entry.bot)) await update(entry, (bot) => rewindAnswer(bot) ?? bot)
-    const { run, stopReason, question } = entry.bot
+    const { run, stopReason, question, draft } = entry.bot
+    // 草稿建好了、还没来得及去问 AI 就停下：不写明没做成，会一直显示正在生成，也不让再生成。
+    if (!run && draft?.phase === 'writing') await update(entry, (bot) => failDraft(bot, draft, '运行中断'))
     if (!run || stopReason !== null || question) return
     const engine = engineOf(entry.bot)
     if (run.phase === 'answered' && engine) {
       const active = begin(entry, 'run', { step: 'running', processed: 0, progress: null })
       active.done = execute(entry, active, engine)
+    } else if (draft) {
+      await update(entry, (bot) => failDraft(bot, draft, run.phase === 'handed-over' ? '没有收到 AI 的回复，本次可能已经扣费' : '运行中断'))
     } else {
       await update(entry, (bot) => run.phase === 'handed-over'
         ? { ...bot, stopReason: 'result-unknown', last: describeRun(bot, run, 'failed', '没有收到 AI 的回复') }
@@ -507,7 +515,7 @@ export function createBotSession(options: BotSessionOptions) {
       if (!isCurrent()) return
       for (const bot of bots) {
         // 没启用的草稿不跨着软件重开留着。
-        if (bot.removedAt !== null || bot.draft) {
+        if (bot.removedAt !== null || (bot.draft && !options.keptDrafts?.has(bot.botId))) {
           await store.remove(owner, bot.botId).catch(onError)
           continue
         }

@@ -1,5 +1,7 @@
-import type { AgentsSnapshot, AgentToolId, AgentToolSnapshot, AgentToolStatus } from '../../../core/agents-contract'
-import type { AgentCover, AgentSource, AgentStatus, AgentTool } from '../../pages/agents/types'
+import type { AgentsSnapshot, AgentToolFailure, AgentToolId, AgentToolSnapshot, AgentToolStatus } from '../../../core/agents-contract'
+import type { DesktopPlatform } from '../../app/types'
+import type { AgentCover, AgentFailure, AgentSource, AgentStatus, AgentTool } from '../../pages/agents/types'
+import { describeFailure, describeInstall, installFailures, toInstallDisk } from '../../pages/first-run/install-copy'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
 interface AgentLook {
@@ -30,11 +32,26 @@ export function isAgentToolId(id: string): id is AgentToolId {
   return Object.hasOwn(agentLooks, id)
 }
 
-export function toAgentStatus(status: AgentToolStatus): AgentStatus {
+/** 认得出原因的，标题、说明、按钮都用首页那一份。 */
+function toFailure({ reason, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform): AgentFailure {
+  const kept = installed ? { installed } : {}
+  if (!reason) return { kind: 'failed', shortLabel, title, detail, retryLabel: '重试', ...kept }
+  const copy = reason === 'needs-restart'
+    ? describeInstall({ status: 'restart' }, '', platform)
+    : describeFailure(reason === 'administrator-required' ? 'administrator' : installFailures[reason], {
+      platform, disk: diskSpace && toInstallDisk(diskSpace), verb: task === 'update' ? '更新' : '安装',
+    })
+  return {
+    kind: 'failed', shortLabel: copy.title, title: copy.title, detail: copy.detail ?? detail,
+    retryLabel: copy.actions.find(({ id }) => id === 'install')?.label, ...kept,
+  }
+}
+
+export function toAgentStatus(status: AgentToolStatus, platform: DesktopPlatform): AgentStatus {
   switch (status.kind) {
     case 'checking':
     case 'unknown': return { kind: status.kind }
-    case 'not-installed': return { kind: 'not-installed', ...(status.interrupted ? { interrupted: true } : {}) }
+    case 'not-installed': return { kind: 'not-installed', ...(status.interrupted ? { interrupted: true } : {}), ...(status.needsAuthorization ? { needsAuthorization: true } : {}) }
     case 'waiting':
     case 'running': return {
       kind: status.kind,
@@ -44,7 +61,7 @@ export function toAgentStatus(status: AgentToolStatus): AgentStatus {
       uninstalling: status.task === 'uninstall',
       uncancellable: !status.cancellable,
     }
-    case 'failed': return { kind: 'failed', shortLabel: status.shortLabel, title: status.title, detail: status.detail, retryLabel: '重试', ...(status.installed ? { installed: true } : {}) }
+    case 'failed': return toFailure(status, platform)
     case 'installed': return { kind: 'installed', version: status.version ?? undefined, updateVersion: status.updateVersion ?? undefined }
   }
 }
@@ -59,7 +76,7 @@ function toSources(tool: AgentToolSnapshot, accountLabel: string): AgentSource[]
   })
 }
 
-export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>): AgentTool[] {
+export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>, platform: DesktopPlatform): AgentTool[] {
   return snapshot.tools.map((tool) => {
     const { official: _official, chatProviderId, ...look } = agentLooks[tool.id]
     // 型号还没读到时先只列现在用的这个；现在用的不在名单里也照样列出来。
@@ -67,7 +84,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
     return {
       id: tool.id,
       ...look,
-      status: toAgentStatus(tool.status),
+      status: toAgentStatus(tool.status, platform),
       sources: toSources(tool, snapshot.accountLabel),
       sourceId: tool.source === 'customer-own-credential' ? 'own-key' : tool.source ?? undefined,
       needsRestart: tool.needsRestart,

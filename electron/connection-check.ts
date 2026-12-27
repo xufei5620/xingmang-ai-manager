@@ -7,6 +7,7 @@ import { geminiCliCompatibleModel, type NativeConfigInspection } from './config-
 import { parseModelIds } from './models'
 import { isServiceUnavailableResponse, networkFailureMessages, type ServiceResponseSignals } from './network-failure'
 import type { RelaySite } from './relay-sites'
+import { uiPageNames } from './ui-page-names'
 
 /**
  * Which layer of the "装好了但一跑就报错" stack the probe stopped at. The
@@ -314,21 +315,21 @@ export function buildConnectionProbe(
     return blocked({
       layer: 'unconfigured',
       summary: `尚未为 ${name} 写入星芒配置`,
-      nextStep: '请在首页为该工具写入星芒密钥，完成后再进行自检',
+      nextStep: uiPageNames().connectionStep('retry', '请在首页为该工具写入星芒密钥，完成后再进行自检'),
     })
   }
   if (!inspection.hasApiKey) {
     return blocked({
       layer: 'unconfigured',
       summary: `${name} 的配置中尚无密钥`,
-      nextStep: '请先在首页登录账号并写入密钥，再进行自检',
+      nextStep: uiPageNames().connectionStep('retry', '请先在首页登录账号并写入密钥，再进行自检'),
     })
   }
   if (!inspection.actualBaseUrl) {
     return blocked({
       layer: 'unconfigured',
       summary: `${name} 的配置中尚无服务地址`,
-      nextStep: '请在首页重新写入配置，使工具重新指向星芒服务',
+      nextStep: uiPageNames().connectionStep('retry', '请在首页重新写入配置，使工具重新指向星芒服务'),
     })
   }
   // matchesRelay 是拿 inspection.baseUrl 对账出来的，而 baseUrl 来自调用方
@@ -340,7 +341,7 @@ export function buildConnectionProbe(
     return blocked({
       layer: 'config',
       summary: `${name} 的配置与当前账号不一致，已取消自检`,
-      nextStep: '请在首页重新写入星芒密钥，再进行自检',
+      nextStep: uiPageNames().connectionStep('retry', '请在首页重新写入星芒密钥，再进行自检'),
     })
   }
   if (!inspection.matchesRelay) {
@@ -349,7 +350,7 @@ export function buildConnectionProbe(
     return blocked({
       layer: 'config',
       summary: `${name} 当前的配置未指向星芒服务`,
-      nextStep: '自检仅向星芒服务发送请求。请先在首页为该工具重新写入星芒密钥',
+      nextStep: uiPageNames().connectionStep('retry', '自检仅向星芒服务发送请求。请先在首页为该工具重新写入星芒密钥'),
     })
   }
   // 星芒自己发的请求用的是这张表的地址和 Key，当然通；可 Codex 本体不认写在
@@ -358,7 +359,7 @@ export function buildConnectionProbe(
     return blocked({
       layer: 'config',
       summary: `${name} 的配置中有一处无法识别，打开后将无法连接`,
-      nextStep: '请返回首页点击该行的「立即修复」，修改前将自动备份',
+      nextStep: uiPageNames().connectionStep('retry', '请返回首页点击该行的「立即修复」，修改前将自动备份'),
     })
   }
   const model = wireModel(provider, inspection.model || defaultCliModels[provider])
@@ -383,7 +384,7 @@ function planProbe(
     return blocked({
       layer: 'config',
       summary: error instanceof Error ? error.message : '配置里的服务地址无法使用',
-      nextStep: '请在首页重新写入配置，使工具重新指向星芒服务',
+      nextStep: uiPageNames().connectionStep('retry', '请在首页重新写入配置，使工具重新指向星芒服务'),
     }, model)
   }
   return {
@@ -492,7 +493,7 @@ export function classifyConnectionResponse(
       ok: false,
       layer: 'credential',
       summary: '密钥被拒绝（HTTP 401），可能已被吊销或属于其他账号',
-      nextStep: '请先重新登录，再在首页重新写入密钥',
+      nextStep: uiPageNames().connectionStep('login', '请先重新登录，再在首页重新写入密钥'),
     }
   }
   // new-api answers a group with no usable channel as a JSON 503 naming the
@@ -509,7 +510,7 @@ export function classifyConnectionResponse(
       ok: false,
       layer: 'credential',
       summary: `密钥被拒绝（HTTP ${status}），可能已被禁用`,
-      nextStep: '请在「个人中心 › 密钥管理」中确认该工具的密钥是否仍然有效，必要时重新写入',
+      nextStep: uiPageNames().connectionStep('login', '请在「个人中心 › 密钥管理」中确认该工具的密钥是否仍然有效，必要时重新写入'),
     }
   }
   if (status === 402) return outOfQuota(status)
@@ -518,7 +519,7 @@ export function classifyConnectionResponse(
       ok: false,
       layer: 'quota',
       summary: `请求过于频繁或已达用量上限（HTTP ${status}）`,
-      nextStep: '请稍候片刻后重试；如持续出现，请在「个人中心」查看余额和用量',
+      nextStep: uiPageNames().connectionStep('retry', '请稍候片刻后重试；如持续出现，请在「个人中心」查看余额和用量'),
     }
   }
   if (groupAnswer || (hasGroupHint && !hasModelHint)) {
@@ -529,7 +530,7 @@ export function classifyConnectionResponse(
       ok: false,
       layer: 'model',
       summary: `星芒服务无法识别模型 ${model}（HTTP ${status}）`,
-      nextStep: '请在首页将该工具的模型更换为列表中仍可用的模型，再重新自检',
+      nextStep: uiPageNames().connectionStep('retry', '请在首页将该工具的模型更换为列表中仍可用的模型，再重新自检'),
     }
   }
   if (hasQuotaHint) return outOfQuota(status)
@@ -538,7 +539,7 @@ export function classifyConnectionResponse(
       ok: false,
       layer: 'credential',
       summary: `密钥被拒绝（HTTP ${status}）`,
-      nextStep: '请先重新登录，再在首页重新写入密钥',
+      nextStep: uiPageNames().connectionStep('login', '请先重新登录，再在首页重新写入密钥'),
     }
   }
   if (status === 404 || status === 405) {
@@ -546,7 +547,7 @@ export function classifyConnectionResponse(
       ok: false,
       layer: 'protocol',
       summary: `星芒服务上不存在该接口（HTTP ${status}）`,
-      nextStep: '请在首页重新写入配置，使服务地址恢复为星芒服务的标准地址',
+      nextStep: uiPageNames().connectionStep('retry', '请在首页重新写入配置，使服务地址恢复为星芒服务的标准地址'),
     }
   }
   if (status >= 500) {
@@ -561,7 +562,7 @@ export function classifyConnectionResponse(
     ok: false,
     layer: 'protocol',
     summary: `星芒服务拒绝了本次最小请求（HTTP ${status}）`,
-    nextStep: '请将下方原文发送给客服，以便直接定位问题',
+    nextStep: uiPageNames().connectionStep('retry', '请将下方原文发送给客服，以便直接定位问题'),
   }
 }
 
@@ -576,7 +577,7 @@ function classifyGenerationSuccess(
       ok: false,
       layer: 'protocol',
       summary: `服务返回了 HTTP ${status}，但内容不是 ${name} 能识别的 API 响应`,
-      nextStep: '通常是服务地址指向了网页而非 API。请在首页重新写入配置后重试',
+      nextStep: uiPageNames().connectionStep('retry', '通常是服务地址指向了网页而非 API。请在首页重新写入配置后重试'),
     }
   }
   return {
@@ -603,7 +604,7 @@ function classifyModelCatalogSuccess(
       ok: false,
       layer: 'protocol',
       summary: `服务返回了 HTTP ${status}，但内容不是 ${name} 能识别的模型清单`,
-      nextStep: '通常是服务地址指向了网页而非 API。请在首页重新写入配置后重试',
+      nextStep: uiPageNames().connectionStep('retry', '通常是服务地址指向了网页而非 API。请在首页重新写入配置后重试'),
     }
   }
   const models = parseModelIds(payload)
@@ -613,7 +614,7 @@ function classifyModelCatalogSuccess(
       ok: false,
       layer: 'model',
       summary: `当前账号可用的 ${models.length} 个模型中没有 ${model}`,
-      nextStep: '请在首页将该工具的模型更换为列表中仍可用的模型，再重新自检',
+      nextStep: uiPageNames().connectionStep('retry', '请在首页将该工具的模型更换为列表中仍可用的模型，再重新自检'),
     }
   }
   return {
@@ -676,7 +677,7 @@ function keyQuotaExhausted(name: string, status: number): LayerOutcome & { ok: b
     ok: false,
     layer: 'quota',
     summary: `${name} 的额度已用完（HTTP ${status}），这是为该工具设置的上限`,
-    nextStep: '请在「个人中心 › 密钥管理」的「每个工具的额度上限」中调高该工具的额度，再重新自检',
+    nextStep: uiPageNames().connectionStep('limit', '请在「个人中心 › 密钥管理」的「每个工具的额度上限」中调高该工具的额度，再重新自检'),
   }
 }
 
@@ -685,7 +686,7 @@ function outOfQuota(status: number): LayerOutcome & { ok: boolean } {
     ok: false,
     layer: 'quota',
     summary: `账号额度不足（HTTP ${status}）`,
-    nextStep: '请在「个人中心」查看余额，充值后即可继续使用',
+    nextStep: uiPageNames().connectionStep('topup', '请在「个人中心」查看余额，充值后即可继续使用'),
   }
 }
 
@@ -694,7 +695,7 @@ function noAvailableChannel(status: number): LayerOutcome & { ok: boolean } {
     ok: false,
     layer: 'group',
     summary: `当前账号分组下没有可用渠道（HTTP ${status}）`,
-    nextStep: '请在「个人中心」确认该工具对应的套餐仍在有效期内，再点击「重新写入密钥」重新签发',
+    nextStep: uiPageNames().connectionStep('plan', '请在「个人中心」确认该工具对应的套餐仍在有效期内，再点击「重新写入密钥」重新签发'),
   }
 }
 
@@ -817,7 +818,7 @@ export async function runConnectionProbe(
           ok: false,
           layer: 'protocol',
           summary: '请求被重定向至其他地址，已拒绝',
-          nextStep: '请在首页重新写入配置；如仍出现，请将此结果发送给客服',
+          nextStep: uiPageNames().connectionStep('retry', '请在首页重新写入配置；如仍出现，请将此结果发送给客服'),
         }, { endpoint: plan.url, model: plan.model, status: response.status })
       }
     }
@@ -826,7 +827,7 @@ export async function runConnectionProbe(
         ok: false,
         layer: 'protocol',
         summary: `星芒服务要求跳转至其他地址（HTTP ${response.status}），已拒绝`,
-        nextStep: '请在首页重新写入配置；如仍出现，请将此结果发送给客服',
+        nextStep: uiPageNames().connectionStep('retry', '请在首页重新写入配置；如仍出现，请将此结果发送给客服'),
       }, { endpoint: plan.url, model: plan.model, status: response.status })
     }
     let bodyText: string
@@ -844,7 +845,7 @@ export async function runConnectionProbe(
         ok: false,
         layer: 'protocol',
         summary: `星芒服务返回的内容无法读取（HTTP ${response.status}）`,
-        nextStep: '请在首页重新写入配置；如仍出现，请将此结果发送给客服',
+        nextStep: uiPageNames().connectionStep('retry', '请在首页重新写入配置；如仍出现，请将此结果发送给客服'),
       }, {
         endpoint: plan.url,
         model: plan.model,

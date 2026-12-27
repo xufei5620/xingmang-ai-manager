@@ -11,7 +11,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { AgentDialog } from './AgentDialog'
 import { AgentTile, MoreToolTile, ProgressBar } from './AgentParts'
-import { describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, isBusy, missingToolIds } from './agents-state'
+import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, isBusy, isPaused, missingToolIds } from './agents-state'
 import { moreToolCatalog } from './more-tools'
 import type { AgentCover, AgentsPageProps, AgentStatus, AgentTool, MoreTool } from './types'
 import './agents.css'
@@ -55,17 +55,19 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
     case 'failed': return (
       <>
         {status.installed && <Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button>}
-        <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
-        <span className="xm-spacer" />
+        {status.retryLabel && <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>}
+        {(status.installed || status.retryLabel) && <span className="xm-spacer" />}
         <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>
       </>
     )
     case 'not-installed': return (
       <>
-        <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
-        {status.interrupted && <span className="agents-note">{describeStatus(status)}</span>}
+        <Button variant="primary" className={isPaused(status) ? 'agents-retry' : undefined} onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
         <span className="xm-spacer" />
-        <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />
+        {/* 卡片放不下两样，跟没装成的一样：点这句话打开详情。 */}
+        {isPaused(status)
+          ? <button type="button" className="agents-note" onClick={() => actions.onOpenTool(tool.id)}>{describeStatus(status)}</button>
+          : <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />}
       </>
     )
     case 'installed': return (
@@ -100,7 +102,7 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
     case 'running': return <CancelButton tool={tool} onCancel={actions.onCancel} />
     case 'failed': return status.installed
       ? <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
-      : <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+      : status.retryLabel && <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
     case 'not-installed': return <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
     case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
   }
@@ -114,7 +116,7 @@ function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
       <div className="agents-desktop-name">
         <b>{tool.shortName ?? tool.name}</b>
         {isBusy(status) && <div className="agents-desktop-progress"><ProgressBar label={`${tool.name} 安装进度`} percent={status.percent} /><span className="agents-percent">{describeProgress(status)}</span></div>}
-        {status.kind === 'not-installed' && status.interrupted && <span className="agents-note">{describeStatus(status)}</span>}
+        {isPaused(status) && <span className="agents-note">{describeStatus(status)}</span>}
         {status.kind === 'checking' && <span className="agents-note">正在检测</span>}
         {status.kind === 'failed' && <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>}
       </div>
@@ -174,6 +176,7 @@ export function AgentsPage(props: AgentsPageProps) {
       <ScrollArea viewRef={view}>
         <div className="agents-hero" style={{ backgroundImage: `radial-gradient(330px 120px at 100% 0, #0a2450b8, #0000), url(${heroImage})` }} />
         <h1>AI 智能体</h1>
+        <p className="xm-visually-hidden" role="status">{announceProgress(tools)}</p>
         <label className="agents-search">
           <Icon name="search" size={20} />
           <input value={query} placeholder="搜索 AI 工具" aria-label="搜索 AI 工具" onChange={(event) => setQuery(event.target.value)} />

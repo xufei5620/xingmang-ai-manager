@@ -1,4 +1,9 @@
+// @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import type { ActiveProviderId } from './catalog'
 import type { PackageUi } from './package-ui'
+
+/** 连接没通时该怎么办，按毛病分。 */
+export type ConnectionRemedy = 'retry' | 'login' | 'plan' | 'limit' | 'topup'
 
 /** 主进程给客户的话里提到的页和按钮。1.0 和经典界面叫法不一样，都从这里取，不在各处判断现在是哪个界面。 */
 export interface UiPageNames {
@@ -12,8 +17,87 @@ export interface UiPageNames {
   readonly restartToUpdate: string
   /** 同一颗按钮，要交给系统安装窗口装的时候（Linux）。 */
   readonly openInstaller: string
+  /** 同一颗按钮，上次没装上的时候（Linux）。 */
+  readonly retryInstaller: string
+  /** 看余额、充值的地方。 */
+  readonly topup: string
+  /** 装、更新、重装工具的地方，后面接要做的事。 */
+  readonly tools: string
+  readonly updateTools: string
+  readonly installGrokAlone: string
+  /** 换成星芒装的那一份。 */
+  readonly installOurs: string
+  readonly installGit: string
+  readonly retryGit: string
+  readonly installNode: string
+  /** 查这台电脑哪里不对的地方。 */
+  readonly checks: string
+  readonly openChecks: string
+  /** 换账号来源以后自检没做完时。1.0 那一页查网络和配置，不会拿密钥试连。 */
+  readonly checkAgain: string
+  /** 命令窗口里的工具退出以后，想接着用怎么办。 */
+  readonly resume: string
+  /** 命令窗口进不去项目文件夹时，换一个文件夹。 */
+  readonly changeFolder: string
+  /** 工具没打开成，再打开一次。1.0 里 Codex、Claude Code 是前一颗按钮，别的工具是后一颗。 */
+  readonly openAgain: string
+  /** 同上，Codex 桌面端那一颗。 */
+  readonly openCodexDesktopAgain: string
+  /** Codex 桌面端这一版打不开，先用命令行版。 */
+  readonly useCodexCli: string
+  /** 工具不是星芒装的，卸掉以后回来装的那颗按钮。 */
+  readonly installButton: string
+  /** 星芒装不了，要客户自己去下。 */
+  readonly officialDownload: string
+  /** 新版本自动装不上，要自己装一次。 */
+  readonly updateByHand: string
+  /** 说不清是哪一类毛病时的下一步。 */
+  readonly retryOrReport: string
+  /** 把工具换回官方账号，前面接“请关闭 X 后再次”。 */
+  readonly switchToOfficial: string
+  /** 客户自己改过的设置跟当前账号冲突，星芒没动。 */
+  readonly ownSettingsConflict: string
+  readonly joinPromo: string
+  readonly viewPromo: string
+  /** 密钥有额度上限、停用、到期时的下一步。1.0 能启用密钥，改不了上限。 */
+  readonly keys: {
+    readonly raiseToolLimit: string
+    readonly raiseLimit: string
+    readonly enable: string
+    readonly enableOnWebsite: string
+    readonly confirmReplacement: string
+    /** 工具里那把密钥到期了，点哪颗按钮会问要不要换。1.0 里 Codex、Claude Code 的“开始使用”是去首页对话，不会问。 */
+    readonly replaceExpired: Readonly<Record<ActiveProviderId, string>>
+    readonly resetUnreadableLimit: string
+    readonly resetBeforeRevoke: string
+  }
+  /** 查电脑的那一页上，每一项自己的下一步。经典界面每一行有按钮，1.0 只写字。 */
+  readonly checkItems: {
+    readonly recheck: string
+    readonly report: string
+    readonly updateNode: string
+    readonly systemNetwork: string
+    readonly systemProxy: string
+    /** 线路固定在哪一条，`line` 是“线路1”“线路2”。 */
+    fixedLine(line: string): string
+    readonly automaticLine: string
+  }
   /** 工具的配置读不懂时怎么重新来过。`rebuildable`：换账号来源时星芒会不会先备份再重建它。 */
   resetConfig(tool: string, rebuildable: boolean): string
+  /** 连接没通时的下一步。经典界面的检查页每一种各有说法，由调用处给；1.0 只在换账号来源没成时说，能做的就这几样。 */
+  connectionStep(remedy: ConnectionRemedy, classic: string): string
+}
+
+const classicReplaceExpired = '请点击「打开」，确认更换新密钥'
+
+const newChecks = '「帮助与客服」的「检测修复」'
+
+const newConnectionSteps: Readonly<Record<ConnectionRemedy, string>> = {
+  retry: '请稍后重试，如仍失败，请联系客服',
+  login: '请重新登录账号后重试，如仍失败，请联系客服',
+  plan: '请在「设置 › 订阅套餐」中确认套餐仍在有效期内，如仍失败，请联系客服',
+  limit: '请联系客服',
+  topup: '请在「设置 › 余额充值」中查看余额，充值后即可继续使用',
 }
 
 const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
@@ -23,7 +107,52 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     standingInstructions: '「设置 › 工具管理」',
     restartToUpdate: '重启并安装',
     openInstaller: '安装新版本',
+    retryInstaller: '安装新版本',
+    topup: '个人中心',
+    tools: '在首页',
+    updateTools: '请返回星芒首页逐个更新',
+    installGrokAlone: '从首页单独安装 Grok CLI',
+    installOurs: '在首页点击「使用星芒安装」',
+    installGit: '请点击首页「运行环境」中的「安装 Git」',
+    retryGit: '在首页「运行环境」中点击「安装 Git」重试',
+    installNode: '在管理工具首页的「运行环境」中完成安装后',
+    checks: '「检查」页',
+    openChecks: '点击「检查」',
+    checkAgain: '在检查页重新检测',
+    resume: '如需继续对话，请返回星芒点击「继续对话」',
+    changeFolder: '请返回星芒重新选择文件夹',
+    openAgain: '点击「打开」',
+    openCodexDesktopAgain: '点击「重试」',
+    useCodexCli: '请点击「改用 Codex CLI」',
+    installButton: '「使用星芒安装」',
+    officialDownload: '请点击「前往官网下载」',
+    updateByHand: '请点击「打开下载页」下载新版本安装包，安装后打开即可',
+    retryOrReport: '请点击「重试」；如仍失败，请在「反馈与客服」中将报告发送给客服',
+    switchToOfficial: '点击「切回官方账号」',
+    ownSettingsConflict: '请点「打开配置文件夹」核对后重新检测，或联系客服',
+    joinPromo: '请返回星芒首页，点击「前往充值」参与',
+    viewPromo: '请返回星芒首页查看',
+    keys: {
+      raiseToolLimit: '请在「个人中心 › 密钥管理」的「每个工具的额度上限」中调高后重试',
+      raiseLimit: '请在「个人中心 › 密钥管理」中调高上限后重试',
+      enable: '请在「个人中心 › 密钥管理」中找到该密钥并点击「启用」，或将其撤销后重试',
+      enableOnWebsite: '请在历史账号官网的「API 密钥」中点击「启用」（如已到期，请点击「编辑」延后过期时间），或在「个人中心 › 密钥管理」中将其撤销后重试',
+      confirmReplacement: '请前往「个人中心 › 密钥」确认更换',
+      replaceExpired: { claude: classicReplaceExpired, codex: classicReplaceExpired, grok: classicReplaceExpired },
+      resetUnreadableLimit: '请前往「个人中心 › 密钥管理」确认其额度，再点击「重新写入密钥」完成更换',
+      resetBeforeRevoke: '请前往「个人中心 › 密钥管理」确认各工具的额度，点击「重新写入密钥」后再返回撤销',
+    },
+    checkItems: {
+      recheck: '点击「重新检查」',
+      report: '请在「反馈与客服」页导出报告并发送给客服',
+      updateNode: '请点击「前往处理」更新至新版本',
+      systemNetwork: '点击「打开网络设置」',
+      systemProxy: '点击「打开系统代理设置」',
+      fixedLine: (line) => `「只用${line}」`,
+      automaticLine: '请点击「前往处理」改为「自动」',
+    },
     resetConfig: (tool) => `请在首页 ${tool} 卡片的「…」中点击「配置…」，选择「当前账号」，展开最下方的「高级」并点击「重置为初始状态」：将先备份原文件（可在「设置 › 备份迁移」中找回），再重新生成。`,
+    connectionStep: (_remedy, classic) => classic,
   },
   '1.0': {
     backups: '「设置 › 数据隐私」的「查看备份」',
@@ -31,11 +160,62 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     standingInstructions: '「设置 › 对话偏好」的「自定义指令」',
     restartToUpdate: '重启更新',
     openInstaller: '重启更新',
+    retryInstaller: '重新安装',
+    topup: '「设置 › 余额充值」',
+    tools: '在「AI 智能体」中',
+    updateTools: '请返回星芒，在「AI 智能体」中逐个更新',
+    installGrokAlone: '在「AI 智能体」中单独安装 Grok',
+    installOurs: '在「AI 智能体」中点击「安装」',
+    installGit: `请在${newChecks}中安装 Git`,
+    retryGit: `在${newChecks}中重新安装`,
+    installNode: `在星芒${newChecks}中安装 Node.js 后`,
+    checks: newChecks,
+    openChecks: `打开${newChecks}`,
+    checkAgain: `到${newChecks}中检查网络和配置`,
+    resume: '如需继续使用，请返回星芒重新打开',
+    changeFolder: '请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」',
+    openAgain: '点击「在终端中打开」或「开始使用」',
+    openCodexDesktopAgain: '点击「开始使用」',
+    useCodexCli: '可先在「AI 智能体」中使用 Codex CLI',
+    installButton: '「安装」',
+    officialDownload: '请从该软件的官网下载',
+    updateByHand: '请联系客服获取新版本安装包',
+    retryOrReport: '请重试；如仍失败，请在「帮助与客服」中联系客服',
+    switchToOfficial: '将「账号来源」选为「官方账号」',
+    ownSettingsConflict: '请联系客服',
+    joinPromo: '请返回星芒查看',
+    viewPromo: '请返回星芒查看',
+    keys: {
+      raiseToolLimit: '请联系客服',
+      raiseLimit: '请联系客服',
+      enable: '请在「设置 › API Key」中找到该密钥并点击「启用」，如仍失败，请联系客服',
+      enableOnWebsite: '请在历史账号官网的「API 密钥」中点击「启用」（如已到期，请点击「编辑」延后过期时间）后重试',
+      // 换账号来源没成才说这句：那时已经退回原来的来源，再打开工具也不会问要不要换。
+      confirmReplacement: '请联系客服',
+      replaceExpired: {
+        claude: '请在「AI 智能体」中点击 Claude Code 的「…」（管理），再点击「在终端中打开」，确认更换新密钥',
+        codex: '请在「AI 智能体」中点击 Codex 的「…」（管理），再点击「在终端中打开」（仅安装桌面端时，点击 Codex 桌面端的「开始使用」），确认更换新密钥',
+        grok: '请在「AI 智能体」中点击 Grok 的「开始使用」，确认更换新密钥',
+      },
+      resetUnreadableLimit: '请联系客服',
+      resetBeforeRevoke: '请联系客服',
+    },
+    checkItems: {
+      recheck: '点击「重新检测」',
+      report: '请在「帮助与客服」中联系客服',
+      // 装着旧版时那一页的 Node.js 一项算正常，没有“修复”可点。
+      updateNode: '请联系客服更新 Node.js',
+      systemNetwork: '打开系统的网络设置',
+      systemProxy: '在系统设置中',
+      fixedLine: (line) => `「${line.replace(/(\d)$/, ' $1')}」`,
+      automaticLine: '请在「设置 › 网络设置」中将「线路」改为「自动」',
+    },
     // 1.0 没有“重置为初始状态”。选回星芒账号时，读不了的配置会先备份再重建（ipc/handlers/config.ts 的
     // writeAccountConfig）；它认不出来的那几种照样写不进去，只能还原以前的备份。
     resetConfig: (tool, rebuildable) => rebuildable
       ? `请在「AI 智能体」中打开 ${tool}，将「账号来源」选为星芒账号：将先备份原文件（可在「设置 › 数据隐私」的「查看备份」中找回），再重新生成。`
       : '请在「设置 › 数据隐私」的「查看备份」中还原出错前的备份；如没有可用的备份，请联系客服。',
+    connectionStep: (remedy) => newConnectionSteps[remedy],
   },
 }
 

@@ -12,6 +12,7 @@ import { isLoopbackDownloadProxy, parseChromiumProxyResult } from './download-pr
 import { classifyNetworkFailure, parsesAsJsonObject } from './network-failure'
 import { probeLoopbackProxy, type LoopbackProbe } from './stale-proxy-environment'
 import { relayStatusProbeUrl } from './diagnostics-network-checks'
+import { uiPageNames } from './ui-page-names'
 
 // 问 Chromium 这个地址走哪条路：读的是系统设置，平时几毫秒；读不出来就当没开代理（和以前一样）。
 const proxyResolveTimeoutMs = 2_000
@@ -95,7 +96,7 @@ export async function inspectProxySoftware(url: string, probes: ProxySoftwarePro
 export const proxySoftwareSummaries = {
   none: '系统设置中未开启代理，星芒和工具直接联网',
   acceleration: '系统设置中的代理由星芒自身的加速功能设置，并非其他软件',
-  timeout: '电脑当前较为繁忙，此项未能检查完成，请稍后点击「重新检查」。',
+  get timeout() { return `电脑当前较为繁忙，此项未能检查完成，请稍后${uiPageNames().checkItems.recheck}。` },
 } as const
 
 const affectedTools = 'Codex（命令行和桌面端）、Claude 桌面端'
@@ -131,7 +132,7 @@ export function proxySoftwareOutcome(finding: ProxySoftwareFinding, platform: No
   return {
     state: 'warn',
     summary: `${lead}星芒将自动改为直接连接；${affectedTools}仍会尝试使用该代理，将无法连接。`
-      + `请打开该代理软件，或${button ? '点击「打开系统代理设置」' : '在系统设置中'}关闭代理。`,
+      + `请打开该代理软件，或${button ? uiPageNames().checkItems.systemProxy : '在系统设置中'}关闭代理。`,
     details: { ...details, ...fix },
   }
 }

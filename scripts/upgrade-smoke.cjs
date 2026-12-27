@@ -54,6 +54,7 @@ const {
   sha512Base64,
   swapAsarText,
   waitForHostsBlock,
+  writeWhenReleased,
 } = require('./upgrade-smoke-support.cjs')
 
 // electron-builder.config.cjs 的 productName：程序文件和 .app 叫这个名字。
@@ -73,6 +74,8 @@ const STAY_ALIVE_MS = 20 * 1000
 const VERSION_UPDATED_BUDGET_MS = 30 * 1000
 // Mac 改完 hosts 到系统解析认它：平时问第一遍就认了，10-28 有一次问完一整遍还都解析到外面。
 const HOSTS_SETTLE_BUDGET_MS = 60 * 1000
+// Windows 上安装程序退出以后，刚装好的程序文件还会被占一会儿，要等放开了才改得了。
+const RELEASE_BUDGET_MS = 60 * 1000
 const POLL_MS = 2000
 const FIREWALL_RULE = 'xingmang-upgrade-smoke'
 const PF_ANCHOR = 'com.apple/xingmang-upgrade-smoke'
@@ -314,9 +317,15 @@ const windows = {
     }
   },
 
-  patchOld(installed, { feedUrl, key }) {
+  async patchOld(installed, { feedUrl, key }) {
+    const rewrite = async (filePath, content) => {
+      const { retries, elapsedMs } = await writeWhenReleased(filePath, content, {
+        write: fs.writeFileSync, sleep: delay, budgetMs: RELEASE_BUDGET_MS, pollMs: POLL_MS,
+      })
+      if (retries > 0) report(`${path.basename(filePath)} 刚装好还被占着，等了 ${Math.round(elapsedMs / 1000)} 秒才改`)
+    }
     const configPath = path.join(installed.resources, 'app-update.yml')
-    fs.writeFileSync(configPath, rewriteUpdateFeedUrl(fs.readFileSync(configPath, 'utf8'), feedUrl))
+    await rewrite(configPath, rewriteUpdateFeedUrl(fs.readFileSync(configPath, 'utf8'), feedUrl))
     const asarPath = path.join(installed.resources, 'app.asar')
     const archive = fs.readFileSync(asarPath)
     const executable = fs.readFileSync(installed.executable)
@@ -330,8 +339,8 @@ const windows = {
       to: key.publicKeyBase64,
       files: [UPDATE_KEY_MODULE],
     })
-    fs.writeFileSync(asarPath, archive)
-    fs.writeFileSync(installed.executable, setWindowsAsarIntegrity(executable, headerHash).executable)
+    await rewrite(asarPath, archive)
+    await rewrite(installed.executable, setWindowsAsarIntegrity(executable, headerHash).executable)
     report(`旧版本已改成认本机假源和这次的临时钥匙（换了 ${changed.join('、')}）`)
   },
 
@@ -757,7 +766,7 @@ async function upgrade(options) {
     const lastRunPath = path.join(userData, 'last-run-version.json')
     const settingsPath = path.join(userData, 'settings.json')
     log = createLogFollower(path.join(userData, 'logs', 'runtime.jsonl'))
-    platform.patchOld(installed, { feedUrl, key: prepared.key, identity })
+    await platform.patchOld(installed, { feedUrl, key: prepared.key, identity })
 
     const tick = () => {
       log.flush()

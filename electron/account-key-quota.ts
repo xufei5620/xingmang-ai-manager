@@ -2,6 +2,7 @@
 
 import { activeProviderIds, buildAccountKeyName, providerIds, resolveManagedCliKeyProfiles, type ProviderId } from './catalog'
 import { relayQuotaFailureMessages } from './relay-quota-failure'
+import { uiPageNames } from './ui-page-names'
 import type { AccountKey, AccountKeyUpdateInput } from './ipc-contract'
 
 // The two account backends record a single key's allowance in different
@@ -53,17 +54,19 @@ export function isKeyQuotaExhaustedMessage(message: string): boolean {
   return keyQuotaExhaustedPattern.test(message)
 }
 
+// 下面这几句别处要逐字比对，所以是定值，载入时就照正在用的界面定下来：desktop-entry 先定界面、再载入 main。
+
 /**
  * 上限到了就停：签一把新 Key 会悄悄绕过这个上限，所以重签、自动换新都在这里止步，
  * 把话说给用户听。
  */
-export const managedKeyQuotaExhaustedMessage = '该工具的额度已用完，软件不会自动解除限制。请在「个人中心 › 密钥管理」的「每个工具的额度上限」中调高后重试。'
+export const managedKeyQuotaExhaustedMessage = `该工具的额度已用完，软件不会自动解除限制。${uiPageNames().keys.raiseToolLimit}。`
 
 /**
  * 工具那把 Key 在网页上停用了或到期了（0.2.24 深查 D3）：跟上限用完一样是有人特意让它停，
  * 签一把不限额、永不过期的新 Key 等于没停，所以也在这里止步。Key 被删掉、分组改名的照旧换新。
  */
-export const managedKeyStoppedMessage = '该工具的密钥已停用或到期，软件不会自动更换新密钥。请在「个人中心 › 密钥管理」中找到该密钥并点击「启用」，或将其撤销后重试。'
+export const managedKeyStoppedMessage = `该工具的密钥已停用或到期，软件不会自动更换新密钥。${uiPageNames().keys.enable}。`
 
 /**
  * 密钥管理的「启用」（总单 Q2）停在这两处时说的话。服务端只在密钥还标着「已过期」「额度用完」时才拒绝启用；
@@ -79,7 +82,7 @@ export const accountKeyEnableUsedUpMessage = '该密钥的额度已用完。请�
  * 「启用」「编辑」，编辑框里叫「过期时间」。到期的光点「启用」没用：后端每次用的时候还按过期时间拦
  * （APIKey.IsExpired），按时间到期的那把状态也还是「活跃」、那一行只有「禁用」，得在「编辑」里把时间往后改。
  */
-export const sub2ApiManagedKeyStoppedMessage = '该工具的密钥已停用或到期，软件不会自动更换新密钥。请在历史账号官网的「API 密钥」中点击「启用」（如已到期，请点击「编辑」延后过期时间），或在「个人中心 › 密钥管理」中将其撤销后重试。'
+export const sub2ApiManagedKeyStoppedMessage = `该工具的密钥已停用或到期，软件不会自动更换新密钥。${uiPageNames().keys.enableOnWebsite}。`
 
 /**
  * AI 工作台聊天自己那把 Key 的上限用完了：同样停下，不去换一把不限额的。用的是
@@ -184,7 +187,7 @@ export function isUsedUpKeyLimit(key: { remainQuota: number; unlimitedQuota: boo
  * 记下的额度设置留着；只有客户在密钥页点「确认更换」（confirmExpiredReplacement）才照抄上限、去掉有效期换新。
  * 首页认这句给「前往确认」，密钥页认这句换成「确认更换」。
  */
-export const inheritedKeyExpiredMessage = '原密钥已过有效期，本次未自动更换。如需继续使用，请前往「个人中心 › 密钥」确认更换。'
+export const inheritedKeyExpiredMessage = `原密钥已过有效期，本次未自动更换。如需继续使用，${uiPageNames().keys.confirmReplacement}。`
 
 /** 撤销以后还没跑完的旧操作又拿这把去写工具、查型号、复制（KEY-03）。 */
 export const revokedAccountKeyMessage = '该密钥已撤销，请重新选择密钥。'

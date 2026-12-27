@@ -1,7 +1,5 @@
-import os from 'node:os'
 import path from 'node:path'
 import { dialog, shell } from 'electron'
-import { readDiskSpace, tightestDiskSpace } from '../../disk-space'
 import { createFirstRunArtifacts } from '../../first-run/artifacts'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunToolReadiness } from '../../first-run/dispatch'
@@ -15,7 +13,7 @@ import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { NativeChatService } from '../../native-chat/service'
 import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
-import { closeToolInstalls, resolveToolInstalls } from '../tool-installs'
+import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 从对话服务和工具密钥那两边借的几样，由 createRegisteredFirstRunRuntime 接好。 */
@@ -43,12 +41,23 @@ function createSharedInstalls(board: ToolInstallBoard): FirstRunSharedInstalls {
     const id = installToolIds.get(providerId)
     return id && read(id)
   }
+  let telling = false
   return {
     current: (providerId) => find(providerId, board.current) ?? null,
     interrupted: (providerId) => find(providerId, board.interrupted) ?? false,
     forget: (providerId) => { find(providerId, board.forget) },
     start: (providerId, cancel) => find(providerId, (id) => board.start(id, 'home', cancel)) ?? null,
+    prepare(providerId, state) {
+      // 首页自己说的，不用再告诉首页一遍。
+      telling = true
+      try {
+        find(providerId, (id) => board.prepare(id, state))
+      } finally {
+        telling = false
+      }
+    },
     subscribe: (listener) => board.subscribe((id) => {
+      if (telling) return
       for (const [providerId, toolId] of installToolIds) if (toolId === id) listener(providerId)
     }),
   }
@@ -78,7 +87,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     return createCliInstaller({
       provider,
       installCli: (id, target) => systemService.installCli(id, target),
-      cancel: (id) => { systemService.cancelCliInstall(id) },
+      cancel: (id) => systemService.cancelCliInstall(id),
       ...(confirmInstall ? { confirmInstall } : {}),
       // 只有 Windows 上还没有 Node.js 时才会弹系统授权窗口。
       needsElevation: async () => platform === 'win32' && (await harness.inspect()).nodeVersion === null,
@@ -108,9 +117,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
     installs: createSharedInstalls(installs),
     installerFor: (providerId) => (Object.hasOwn(installers, providerId) ? installers[providerId] : null),
-    readInstallDiskSpace: async () => tightestDiskSpace(await Promise.all(
-      [os.tmpdir(), environment.userDataDirectory].map((target) => readDiskSpace(target)),
-    )),
+    readInstallDiskSpace: () => readInstallDiskSpace(environment.userDataDirectory),
     dispatch: createFirstRunDispatcher({
       chat: ports.chat,
       // 第一版不收附件，界面上也没有上传入口；带了就不发，不能少带一个还照样扣钱。

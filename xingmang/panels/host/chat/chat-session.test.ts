@@ -308,7 +308,7 @@ describe('words that were not sent', () => {
       expect(handed, 'nothing may replace what nobody has seen').toEqual([{ conversationId: 'talk-2', text: '第二段接着写' }])
       expect(session.hasUnsentWords()).toBe(true)
       await vi.advanceTimersByTimeAsync(2_000)
-      expect(notes).toEqual(['有一段上次没发出去的文字暂时读不出来，读到后会放回输入框'])
+      expect(notes).toEqual(['有一段上次没发出去的文字暂时读不出来，读到以前，在那里新写的内容退出账号或关闭星芒后不会保留'])
 
       listDrafts.mockResolvedValue(uiOk({ owner, maxTextLength: 50, drafts: [home, { ...second, text: '第二段接着写' }], unread: ['talk-1'] }))
       await vi.advanceTimersByTimeAsync(5_000)
@@ -494,6 +494,23 @@ describe('words that were not sent', () => {
       const latest = new Map(handed.map((draft) => [draft.conversationId, draft]))
       expect(latest.get(null)).toEqual({ conversationId: null, text: '整理', extras: [skill] })
       expect(latest.get('talk-2')).toEqual({ conversationId: 'talk-2', text: '' })
+    })
+
+    it('name the folder of a conversation they were taken home from, unless one is chosen there', async () => {
+      for (const chosen of [false, true]) {
+        const { session, handed, sendMessage, stored } = await openWithChoices()
+        if (chosen) await session.browseFolder()
+        stored.set('talk-2', { ...createFakeConversation('talk-2'), projectFolder: { folderId: 'f9', displayName: '网店', isDefaultWorkspace: false } })
+        session.open('talk-2')
+        await settle()
+        session.setText('talk-2', '整理')
+        sendMessage.mockResolvedValue(uiErr('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多'))
+        session.send('talk-2')
+        await settle()
+        session.carryUnsentHome('talk-2')
+        expect(session.getState()).toMatchObject({ homeText: '整理', homeMissing: chosen ? [] : [folder] })
+        expect(handed.filter(({ conversationId }) => conversationId === null).at(-1)).toEqual({ conversationId: null, text: '整理', extras: [folder] })
+      }
     })
 
     it('are written down by kind and name only, and only as long as there are words', async () => {

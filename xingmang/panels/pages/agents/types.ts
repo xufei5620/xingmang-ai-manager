@@ -24,8 +24,8 @@ export interface AgentFailure {
   shortLabel: string
   title: string
   detail: string
-  /** 再点一次会做什么，例如“重试”“安装到 D 盘”。 */
-  retryLabel: string
+  /** 再点一次会做什么，例如“重试”“安装到 D 盘”。再点也没用的（要先重启电脑）不给，不摆按钮。 */
+  retryLabel?: string
   /** 更新或重新安装没成，原来那份还在，照样能打开。不给就是没装上。 */
   installed?: boolean
 }
@@ -42,8 +42,8 @@ export type AgentStatus =
   | { kind: 'checking' }
   /** 没检测出来，不等于没装，所以不给安装按钮。 */
   | { kind: 'unknown' }
-  /** interrupted：上次退出软件时还没装完。 */
-  | { kind: 'not-installed'; interrupted?: boolean }
+  /** interrupted：上次退出软件时还没装完。needsAuthorization：等客户同意 Windows 授权。 */
+  | { kind: 'not-installed'; interrupted?: boolean; needsAuthorization?: boolean }
   | AgentProgress
   | AgentFailure
   | AgentInstalled

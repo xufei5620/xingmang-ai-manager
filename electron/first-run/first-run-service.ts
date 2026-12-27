@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
+import type { DiskSpaceReading } from '../disk-space'
 import type { FirstRunArtifacts } from './artifacts'
 import {
   builtinDefaultProviderId,
@@ -11,11 +11,11 @@ import {
 } from './default-tool'
 import { dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest } from './dispatch'
 import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
-import { classifyInstallFailure, describeDiskSpace, installFailureMessages } from './install-failure'
+import { classifyInstallFailure, installFailureMessages, measureDiskShortage, restartMessage } from './install-failure'
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { UpgradeNoticeController } from './upgrade-notice'
-import type { ToolInstallEntry, ToolInstallRun } from '../tool-install-board'
+import type { ToolInstallCancel, ToolInstallEntry, ToolInstallPreparation, ToolInstallRun } from '../tool-install-board'
 import type { ChatBillingSourceKind } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
 import type {
@@ -44,7 +44,9 @@ export interface FirstRunSharedInstalls {
   interrupted(providerId: string): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(providerId: string): void
-  start(providerId: string, cancel: () => void): ToolInstallRun | null
+  start(providerId: string, cancel: ToolInstallCancel): ToolInstallRun | null
+  /** 告诉「AI 智能体」首页还在准备什么；没有就给 null。 */
+  prepare(providerId: string, state: ToolInstallPreparation | null): void
   subscribe(listener: (providerId: string) => void): () => void
 }
 
@@ -148,7 +150,6 @@ const elevationPrompt = {
 }
 const maybeSentMessage = '上一条可能已经发出，请先查看对话。'
 const recheckFailedMessage = '暂时未能核对，请稍后再试。'
-const restartMessage = '运行环境需要重启电脑后生效。'
 const queuedMessage = '安装完成后自动发送。'
 const pausedMessage = '安装未完成，消息尚未发送，内容已保留。'
 const restartPausedMessage = '消息尚未发送，重启后不保留，请先复制。'
@@ -238,6 +239,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   let loading: { lease: UiAccountLease; promise: Promise<Session | null> } | null = null
   // 整机的事，换账号不清；下次启动自动归零。
   let restartRequired = false
+  /** 正在替哪一家跟「AI 智能体」说「还在准备」。 */
+  let preparedProviderId: string | null = null
   let disposed = false
   // 换账号从开始到做完的这一段：不读工具列表，不开始新的安装。
   let transitioning = false
@@ -359,8 +362,18 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     return buildInstallState(provider?.id ?? null, 'idle', provider ? `${provider.displayName} 尚未安装。` : resolution.notice ?? '')
   }
 
+  /** 首页在核对、在等授权时，「AI 智能体」那一页也要这么写。 */
+  function sharePreparation(install: FirstRunInstallState | null): void {
+    const providerId = install?.providerId ?? null
+    const state = install?.phase === 'waiting-elevation' ? 'authorization' : install?.phase === 'checking' ? 'checking' : null
+    if (preparedProviderId !== null && preparedProviderId !== providerId) options.installs?.prepare(preparedProviderId, null)
+    preparedProviderId = state && providerId
+    if (providerId !== null) options.installs?.prepare(providerId, state)
+  }
+
   function setInstall(target: Session, install: FirstRunInstallState): void {
     target.install = install
+    sharePreparation(install)
     if (install.phase === 'ready') options.metrics?.mark('default_tool_ready')
     emit({ type: 'install-state-changed', sessionRevision: target.lease.sessionRevision, installState: install })
   }
@@ -443,7 +456,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     emitPending(target)
   }
 
-  function failInstall(target: Session, providerId: string, error: unknown): void {
+  function failInstall(target: Session, providerId: string, error: unknown, diskSpace: FirstRunDiskSpace | null = null): void {
     const failure = classifyInstallFailure(error)
     options.log?.('warn', 'first_run.install_failed', '默认工具未能装好', {
       providerId, kind: failure.restart ? 'needs-restart' : failure.kind, error,
@@ -453,7 +466,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       setInstall(target, buildInstallState(providerId, 'needs-restart', restartMessage))
     } else {
       setInstall(target, buildInstallState(providerId, 'failed', failure.message ?? installFailureMessages[failure.kind], {
-        failureKind: failure.kind, retryable: failure.retryable ?? true,
+        failureKind: failure.kind, retryable: failure.retryable ?? true, ...(diskSpace ? { diskSpace } : {}),
       }))
     }
     pausePending(target)
@@ -565,13 +578,11 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       }
       const installer = options.installerFor(providerId)
       if (!installer) throw new Error('该工具暂不支持自动安装。')
-      const disk = await options.readInstallDiskSpace().catch(() => null)
+      const diskSpace = await measureDiskShortage(options.readInstallDiskSpace)
       if (!owns()) return
-      if (disk && disk.availableBytes < installMinimumFreeBytes) {
+      if (diskSpace) {
         target.run = null
-        setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], {
-          failureKind: 'disk-space', diskSpace: describeDiskSpace(disk, installMinimumFreeBytes),
-        }))
+        setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], { failureKind: 'disk-space', diskSpace }))
         pausePending(target)
         return
       }
@@ -596,25 +607,36 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         return
       }
       const shared = options.installs?.start(providerId, () => {
-        run.cancelled = true
-        run.controller.abort(new Error('客户取消了安装'))
+        const outcome = installer.cancel?.() ?? { cancelled: true, reason: null }
+        // 停不下来的接着装完，不能记成客户取消了。
+        if (outcome.cancelled) {
+          run.cancelled = true
+          run.controller.abort(new Error('客户取消了安装'))
+        }
+        return outcome
       })
       const installing = installer.install({
         signal: run.controller.signal,
         onProgress(progress) {
+          const { cancellable } = progress
           const percent = progress.percent ?? null
           // 首页改选了别家以后，那一页还看着这一次。
-          shared?.report({ kind: progress.phase === 'queued' ? 'waiting' : 'running', step: progress.step ?? 'runtime', percent })
+          shared?.report({
+            kind: progress.phase === 'queued' ? 'waiting' : 'running', step: progress.step ?? 'runtime', percent,
+            ...(cancellable === undefined ? {} : { cancellable }),
+          })
           if (!owns()) return
           if (target.install.phase === progress.phase && target.install.step === progress.step && target.install.progressPercent === percent) return
           setInstall(target, progressInstallState(providerId, progress))
         },
       })
       trackInstall(providerId, installing)
+      let installed = false
       try {
         await installing
+        installed = true
       } finally {
-        shared?.finish()
+        shared?.finish(installed)
       }
       if (!owns()) return
       await reloadProviders(target)
@@ -626,8 +648,11 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         declineInstall(target)
         return
       }
+      const failure = classifyInstallFailure(error)
+      const diskSpace = !failure.restart && failure.kind === 'disk-space' ? await measureDiskShortage(options.readInstallDiskSpace) : null
+      if (!owns()) return
       target.run = null
-      failInstall(target, providerId, error)
+      failInstall(target, providerId, error, diskSpace)
     }
   }
 
@@ -1097,6 +1122,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       }
       const previous = session
       session = null
+      sharePreparation(null)
       loading = null
       loadEpoch += 1
       previous?.run?.controller.abort(new Error('账号已切换'))

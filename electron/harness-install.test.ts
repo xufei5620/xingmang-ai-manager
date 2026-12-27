@@ -237,6 +237,10 @@ describe('official DeepSeek Harness installation', () => {
     ['an address that does not resolve', () => commandError('npm error code ENOTFOUND\nnpm error syscall getaddrinfo\nnpm error errno ENOTFOUND\nnpm error network request to https://registry.npmmirror.com/a/-/a-1.0.0.tgz failed, reason: getaddrinfo ENOTFOUND registry.npmmirror.com\n')],
     ['a refused connection', () => commandError('npm error code ECONNREFUSED\nnpm error syscall connect\nnpm error errno ECONNREFUSED\nnpm error FetchError: request to https://registry.npmmirror.com/a/-/a-1.0.0.tgz failed, reason: connect ECONNREFUSED 127.0.0.1:9\n')],
     ['a connection cut halfway', () => commandError('npm error code ECONNRESET\nnpm error network aborted\nnpm error network This is a problem related to network connectivity.\n')],
+    ['a network that cannot be reached', () => commandError('npm error code ENETUNREACH\nnpm error syscall connect\nnpm error FetchError: request to https://registry.npmmirror.com/a/-/a-1.0.0.tgz failed, reason: connect ENETUNREACH 104.16.0.1:443\n')],
+    ['a host that cannot be reached', () => commandError('npm error code EHOSTUNREACH\nnpm error syscall connect\nnpm error FetchError: request to https://registry.npmmirror.com/a/-/a-1.0.0.tgz failed, reason: connect EHOSTUNREACH 104.16.0.1:443\n')],
+    ['a connection closed while writing', () => commandError('npm error code EPIPE\nnpm error syscall write\nnpm error write EPIPE\n')],
+    ['an answer that ends too early', () => commandError('npm error code ERR_STREAM_PREMATURE_CLOSE\nnpm error Invalid response body while trying to fetch https://registry.npmmirror.com/a: Premature close\n')],
     ['a source that does not answer', () => commandError('npm error code FETCH_ERROR\nnpm error errno FETCH_ERROR\nnpm error network timeout at: https://registry.npmmirror.com/a/-/a-1.0.0.tgz\n')],
     ['a package the source lacks', () => commandError('npm error code E404\nnpm error 404 Not Found - GET https://registry.npmmirror.com/a/-/a-1.0.0.tgz\n')],
     ['too many requests', () => commandError('npm error code E429\nnpm error 429 Too Many Requests - GET https://registry.npmmirror.com/a/-/a-1.0.0.tgz\n')],
@@ -285,10 +289,11 @@ describe('official DeepSeek Harness installation', () => {
     vi.spyOn(cliInstall, 'createNpmDownloadStallWatch').mockImplementation((measureBytes) => {
       const watch = { measured: -1, stopped: false }
       const abort = new AbortController()
-      const first = watches.push(watch) === 1
+      // 第一次看的是向官方源要清单，下载从第二次开始。
+      const mirrorDownload = watches.push(watch) === 2
       void measureBytes().then((bytes) => {
         watch.measured = bytes
-        if (first) abort.abort(new Error('stalled'))
+        if (mirrorDownload) abort.abort(new Error('stalled'))
       })
       return { signal: abort.signal, get stalled() { return abort.signal.aborted }, bytes: 0, stop: () => { watch.stopped = true } }
     })
@@ -302,8 +307,27 @@ describe('official DeepSeek Harness installation', () => {
     })
     await ensureHarnessInstallation({ ...options, networkRegion: 'mainland-china' })
     expect(sources).toEqual([`--registry=${mirror}`, `--registry=${official}`])
-    expect(watches).toEqual([{ measured: expect.any(Number), stopped: true }, { measured: expect.any(Number), stopped: true }])
-    expect(watches[0].measured).toBeGreaterThan(0)
+    expect(watches).toEqual(Array.from({ length: 3 }, () => ({ measured: expect.any(Number), stopped: true })))
+    expect(watches[1].measured).toBeGreaterThan(0)
+  })
+
+  it('gives up on the list of packages after minutes of silence too, and asks nobody but the official source for it', async () => {
+    const abort = new AbortController()
+    const stop = vi.fn()
+    vi.spyOn(cliInstall, 'createNpmDownloadStallWatch').mockReturnValue({ signal: abort.signal, get stalled() { return abort.signal.aborted }, bytes: 0, stop })
+    const { options, execute } = await fixture()
+    const original = execute.getMockImplementation()!
+    const asked: string[] = []
+    execute.mockImplementation(async (spec, run) => {
+      if (!spec.argv.some((arg) => arg.startsWith('--registry='))) return original(spec, run)
+      asked.push(`${spec.argv[1]} ${spec.argv.find((arg) => arg.startsWith('--registry='))}`)
+      setImmediate(() => abort.abort(new Error('stalled')))
+      await new Promise((resolve) => run!.signal!.addEventListener('abort', resolve, { once: true }))
+      throw commandError('', 'ABORTED', '命令已取消：node.exe')
+    })
+    await expect(ensureHarnessInstallation({ ...options, networkRegion: 'mainland-china' })).rejects.toThrow('DeepSeek Harness 安装失败：npm 官方源：下载长时间未完成，已超时中止。')
+    expect(asked).toEqual([`install --registry=${official}`])
+    expect(stop).toHaveBeenCalled()
   })
 
   it('says what went wrong with each source when neither works', async () => {

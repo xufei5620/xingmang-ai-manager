@@ -31,7 +31,7 @@ export const emptyToastLine: ToastLine = { waiting: [] }
  */
 export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
   if (message.actionLabel || (!line.shown?.actionLabel && line.waiting.length === 0)) return { ...line, shown: message }
-  return line.waiting.some(({ text }) => text === message.text) ? line : { ...line, waiting: [...line.waiting, message] }
+  return [line.shown, ...line.waiting].some((toast) => toast?.text === message.text) ? line : { ...line, waiting: [...line.waiting, message] }
 }
 
 export function dismissToast({ waiting: [shown, ...waiting] }: ToastLine): ToastLine {

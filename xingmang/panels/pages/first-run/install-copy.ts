@@ -1,4 +1,4 @@
-import type { FirstRunInstallState } from '../../../core/first-run-contract'
+import type { FirstRunDiskSpace, FirstRunInstallState } from '../../../core/first-run-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
 import { describeProgress } from '../agents/agents-state'
@@ -32,12 +32,22 @@ function authorizationName(platform: DesktopPlatform): string {
   return platform === 'windows' ? ' Windows 授权' : '系统授权'
 }
 
-function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undefined, platform: DesktopPlatform, unknownDetail = '请重试。'): Omit<InstallCopy, 'tone' | 'icon'> {
+interface FailureOptions {
+  readonly platform: DesktopPlatform
+  readonly disk?: InstallDiskSpace
+  /** 说不出类别时的那一句。 */
+  readonly detail?: string
+  /** 没做成的是更新时传“更新”。 */
+  readonly verb?: '安装' | '更新'
+}
+
+/** 首页和“AI 智能体”两页的失败说法都从这里出。 */
+export function describeFailure(failure: InstallFailure, { platform, disk, detail = '请重试。', verb = '安装' }: FailureOptions): Omit<InstallCopy, 'tone' | 'icon'> {
   const authorization = authorizationName(platform)
   const retry = { id: 'install', label: '重试' } as const
   switch (failure) {
     case 'network':
-      return { title: '网络连接中断', detail: '恢复连接后可继续安装。', actions: [retry, { id: 'check-network', label: '检测网络' }] }
+      return { title: '网络连接中断', detail: `恢复连接后可继续${verb}。`, actions: [retry, { id: 'check-network', label: '检测网络' }] }
     case 'blocked':
       return { title: '安装文件被安全软件拦截', detail: '请在安全软件中允许星芒 AI，然后重试。', actions: [retry, { id: 'show-steps', label: '查看步骤' }] }
     case 'disk':
@@ -47,7 +57,7 @@ function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undef
         actions: [retry],
       }
     case 'authorization':
-      return { title: `未获得${authorization}`, detail: `需要授权后才能安装，请重新授权，并在弹出的窗口中${platform === 'windows' ? '选择“是”' : '确认'}。`, actions: [{ id: 'install', label: '重新授权' }] }
+      return { title: `未获得${authorization}`, detail: `需要授权后才能${verb}，请重新授权，并在弹出的窗口中${platform === 'windows' ? '选择“是”' : '确认'}。`, actions: [{ id: 'install', label: '重新授权' }] }
     case 'administrator':
       return {
         title: '需要管理员账号',
@@ -57,7 +67,7 @@ function describeFailure(failure: InstallFailure, disk: InstallDiskSpace | undef
     case 'damaged':
       return { title: '安装文件不完整', detail: '已清理，请重试。', actions: [retry] }
     case 'unknown':
-      return { title: '安装未完成', detail: unknownDetail, actions: [retry] }
+      return { title: `${verb}未完成`, detail, actions: [retry] }
   }
 }
 
@@ -87,7 +97,7 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'unreachable':
       return { tone: 'waiting', icon: 'refresh-cw', title: appendToName(name, '暂时无法连接'), detail: '请稍后重试。', actions: [{ id: 'install', label: '重试' }] }
     case 'failed':
-      return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, view.disk, platform, view.detail) }
+      return { tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail }) }
     case 'ready':
       return { tone: 'ready', icon: 'circle-check', title: appendToName(name, '已就绪'), detail: '可以开始对话。', actions: [] }
   }
@@ -123,7 +133,8 @@ function countByPercent(percent: number): number {
   return 1 + [25, 50, 75].filter((step) => percent >= step).length
 }
 
-const failures: Readonly<Record<NonNullable<FirstRunInstallState['failureKind']>, InstallFailure>> = {
+/** 主程序说的原因换成画面那几类。 */
+export const installFailures: Readonly<Record<NonNullable<FirstRunInstallState['failureKind']>, InstallFailure>> = {
   network: 'network',
   'antivirus-or-permission': 'blocked',
   'disk-space': 'disk',
@@ -136,6 +147,10 @@ const failures: Readonly<Record<NonNullable<FirstRunInstallState['failureKind']>
 export function formatGigabytes(bytes: number, round: 'up' | 'down'): string {
   const tenths = bytes / 1024 ** 3 * 10
   return `${((round === 'up' ? Math.ceil(tenths) : Math.floor(tenths)) / 10).toFixed(1)} GB`
+}
+
+export function toInstallDisk({ volumeLabel, requiredBytes, availableBytes }: FirstRunDiskSpace): InstallDiskSpace {
+  return { volume: volumeLabel, required: formatGigabytes(requiredBytes, 'up'), available: formatGigabytes(availableBytes, 'down') }
 }
 
 function readPercent(state: FirstRunInstallState): number | null {
@@ -171,16 +186,10 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
       return {
         status: 'failed',
         // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
-        failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : failures[state.failureKind ?? 'unknown'],
+        failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : installFailures[state.failureKind ?? 'unknown'],
         percent,
         ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
-        ...(state.diskSpace ? {
-          disk: {
-            volume: state.diskSpace.volumeLabel,
-            required: formatGigabytes(state.diskSpace.requiredBytes, 'up'),
-            available: formatGigabytes(state.diskSpace.availableBytes, 'down'),
-          },
-        } : {}),
+        ...(state.diskSpace ? { disk: toInstallDisk(state.diskSpace) } : {}),
       }
     case 'ready':
       return { status: 'ready' }

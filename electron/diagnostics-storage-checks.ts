@@ -20,6 +20,7 @@ import { inspectDocumentsWritability, type DocumentsWritability } from './docume
 import { managedCliRoot } from './managed-cli-paths'
 import { resolveRelocatedPath } from './relocated-folders'
 import { findReparseComponent, type ReparseComponent } from './safe-local-data'
+import { uiPageNames } from './ui-page-names'
 
 const accelerationBundleDamagedSummary = '加速所需的文件已被删除或修改，通常是被杀毒软件拦截。'
   + '请打开杀毒软件的「隔离区」或「恢复区」恢复星芒的文件，并将星芒加入信任列表；也可重新安装星芒，安装到原位置即可。'
@@ -319,7 +320,7 @@ export function buildStorageChecks(context: DiagnosticsContext): CheckDefinition
               + '因此写入密钥、保存设置、记录日志均可能失败。请关闭软件后直接双击打开（不要选择「以管理员身份运行」）即可恢复'
             : `${described.join('；')}${hint}。为安全起见，软件不会向已移动的文件夹写入内容，`
               + '因此写入密钥、保存设置、记录日志均可能失败。将文件夹移回原位置即可恢复；'
-              + '如无法移回，请在「反馈与客服」页导出报告并发送给客服',
+              + `如无法移回，${uiPageNames().checkItems.report}`,
           details,
         }
       },

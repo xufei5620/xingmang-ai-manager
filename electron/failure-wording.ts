@@ -1,5 +1,6 @@
 import { isChineseSentence } from './chinese-sentence'
 import { npmErrorCodeIn, npmErrorCodesClause, npmFailureReasonFor, pickNpmNextStep, type NpmFailureReason } from './npm-failure-reasons'
+import { uiPageNames } from './ui-page-names'
 
 /**
  * 主进程交给界面的失败句里，原话是英文时换成的那几句（#1100 第1、4条）。英文原话客户看不懂，
@@ -7,8 +8,8 @@ import { npmErrorCodeIn, npmErrorCodesClause, npmFailureReasonFor, pickNpmNextSt
  * 连同 cause 一起写进去）。原话本来就是中文的照旧接在后面：那是我们自己或系统写好的说法。
  */
 
-/** 说不清是哪一类时接在句子后面的下一步：原话已经进了运行日志，点「重试」，不行就把报告发给客服。 */
-export const loggedFailureNextStep = '原因已记录到运行日志。请点击「重试」；如仍失败，请在「反馈与客服」中将报告发送给客服。'
+/** 说不清是哪一类时接在句子后面的下一步：原话已经进了运行日志，再试一次，不行就找客服。载入时照正在用的界面定下来。 */
+export const loggedFailureNextStep = `原因已记录到运行日志。${uiPageNames().retryOrReport}。`
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error ?? '')

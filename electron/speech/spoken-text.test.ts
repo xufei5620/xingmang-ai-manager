@@ -1,6 +1,6 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { cleanRecognizedText, joinSpokenText, limitTranscript, maximumTranscriptLength } from './spoken-text'
+import { cleanRecognizedText, joinSpokenText, limitTranscript, maximumTranscriptLength, textAfter } from './spoken-text'
 
 describe('spoken text', () => {
   it.each([
@@ -13,6 +13,31 @@ describe('spoken text', () => {
     ['你好', '', '你好'],
   ])('joins %j and %j', (before, next, expected) => {
     expect(joinSpokenText(before, next)).toBe(expected)
+  })
+
+  it.each([
+    ['今天天气很好。', '今天天气。', '很好。'],
+    ['今天，天气很好', '今天天气。', '很好'],
+    ['今天天气，很好。', '今天天气。', '很好。'],
+    ['open the file.', 'Open the', ''],
+    ['open the file.', 'open the.', 'file.'],
+    ['今天天气。', '今天天气，', ''],
+    ['今天天气', '明天天气', ''],
+    ['今天', '今天天气', ''],
+    ['今天天气', '', '今天天气'],
+    ['今天天气，很好', '今天天气', '，很好'],
+    ['open the file.', 'open the', 'file.'],
+    ['一共3.5元。', '一共3。', '5元。'],
+  ])('finds in %j what comes after %j', (whole, before, expected) => {
+    expect(textAfter(whole, before)).toBe(expected)
+  })
+
+  it.each([
+    ['一共3.5元。', '一共3'],
+    ['气温-5度。', '气温'],
+    ['涨了5%左右', '涨了5'],
+  ])('keeps the sign that belongs to the number in %j when it was cut after %j', (whole, before) => {
+    expect(joinSpokenText(before, textAfter(whole, before))).toBe(whole)
   })
 
   it('removes recognizer markers and control characters', () => {

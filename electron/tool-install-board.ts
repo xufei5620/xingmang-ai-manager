@@ -7,6 +7,7 @@
  */
 import path from 'node:path'
 import { isRecord } from './input-guards'
+import type { InstallCancellationOutcome } from './install-cancellation'
 import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
 import { AGENT_TOOL_IDS, type AgentInstallStep, type AgentToolId } from './ui-bridge/core/agents-contract'
 
@@ -24,6 +25,9 @@ export interface ToolInstallProgress {
   readonly cancellable: boolean
 }
 
+/** 首页想装、还没真的开始装：正在核对磁盘和要不要授权，或者等客户同意授权。 */
+export type ToolInstallPreparation = 'checking' | 'authorization'
+
 export interface ToolInstallEntry extends ToolInstallProgress {
   /** 在哪一页点的。 */
   readonly page: ToolInstallPage
@@ -31,21 +35,28 @@ export interface ToolInstallEntry extends ToolInstallProgress {
 
 export interface ToolInstallRun {
   report(change: Partial<ToolInstallProgress>): void
-  /** 有结果了：装好、没装成、取消都算。叫几次都行。 */
-  finish(): void
+  /** 有结果了：装好、没装成、取消都算。叫几次都行。不给 `installed` 就当是装好了。 */
+  finish(installed?: boolean): void
 }
+
+/** 停没停下来照实说；停不下来时带着能给客户看的原因。 */
+export type ToolInstallCancel = () => InstallCancellationOutcome | Promise<InstallCancellationOutcome>
 
 export interface ToolInstallBoard {
   current(id: AgentToolId): ToolInstallEntry | null
   /** `cancel` 给另一页用：客户在那边点了取消。 */
-  start(id: AgentToolId, page: ToolInstallPage, cancel: () => void): ToolInstallRun
-  /** 没在装、或者停不下来时回 false。 */
-  cancel(id: AgentToolId): boolean
+  start(id: AgentToolId, page: ToolInstallPage, cancel: ToolInstallCancel): ToolInstallRun
+  /** 没在装、或者说好了停不下来的，不去问那一页，原因是 null。 */
+  cancel(id: AgentToolId): Promise<InstallCancellationOutcome>
+  /** 不在准备时给 null。不进记录：没开始装的，退出就算了。 */
+  preparing(id: AgentToolId): ToolInstallPreparation | null
+  prepare(id: AgentToolId, state: ToolInstallPreparation | null): void
   /** 上次退出软件时还没装完，这次也还没再装过。 */
   interrupted(id: AgentToolId): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(id: AgentToolId): void
-  subscribe(listener: (id: AgentToolId) => void): () => void
+  /** `stopped`：刚有结果，没装成或者取消了。 */
+  subscribe(listener: (id: AgentToolId, stopped: boolean) => void): () => void
   /** 软件要退出了：之后停下来的都算没装完，记录不再改。 */
   close(): void
   /** 没退成（装更新时没给授权）：接着记、接着说，中间变过的补说一次。 */
@@ -74,9 +85,10 @@ function readUnfinished(filePath: string): AgentToolId[] {
 
 export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolInstallBoard {
   if (!path.isAbsolute(options.filePath)) throw new Error('工具安装记录必须使用绝对路径。')
-  const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: () => void }>()
+  const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: ToolInstallCancel }>()
+  const preparations = new Map<AgentToolId, ToolInstallPreparation>()
   const leftovers = new Set(readUnfinished(options.filePath))
-  const listeners = new Set<(id: AgentToolId) => void>()
+  const listeners = new Set<(id: AgentToolId, stopped: boolean) => void>()
   const missed = new Set<AgentToolId>()
   let saved = JSON.stringify([...leftovers])
   let writing: Promise<void> = Promise.resolve()
@@ -99,12 +111,12 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
     })
   }
 
-  function announce(id: AgentToolId): void {
+  function announce(id: AgentToolId, stopped = false): void {
     if (closed) {
       missed.add(id)
       return
     }
-    for (const listener of [...listeners]) listener(id)
+    for (const listener of [...listeners]) listener(id, stopped)
   }
 
   return {
@@ -124,19 +136,24 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
           held.entry = next
           announce(id)
         },
-        finish() {
+        finish(installed = true) {
           if (running.get(id) !== held) return
           running.delete(id)
           save()
-          announce(id)
+          announce(id, !installed)
         },
       }
     },
-    cancel(id) {
+    async cancel(id) {
       const held = running.get(id)
-      if (!held?.entry.cancellable) return false
-      held.cancel()
-      return true
+      return held?.entry.cancellable ? held.cancel() : { cancelled: false, reason: null }
+    },
+    preparing: (id) => preparations.get(id) ?? null,
+    prepare(id, state) {
+      if ((preparations.get(id) ?? null) === state) return
+      if (state) preparations.set(id, state)
+      else preparations.delete(id)
+      announce(id)
     },
     interrupted: (id) => leftovers.has(id) && !running.has(id),
     forget(id) {

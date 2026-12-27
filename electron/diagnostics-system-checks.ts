@@ -15,6 +15,7 @@ import {
   inspectWindowsElevationCapability,
   resolveWindowsPowerShellExecutable,
 } from './windows-elevation'
+import { uiPageNames } from './ui-page-names'
 import { inspectWindowsExecutableMachine, type WindowsExecutableMachine } from './windows-processor'
 
 async function defaultInspectAdministrator(signal: AbortSignal): Promise<boolean> {
@@ -231,7 +232,7 @@ export function buildSystemChecks(context: DiagnosticsContext): CheckDefinition[
           // 这时再说「当前以普通用户权限运行」就和实际行为对不上，客服会被带偏。
           return {
             state: 'warn',
-            summary: `软件本次以管理员权限打开，但未能确认详细信息，已按管理员方式处理，因此安装和打开工具可能失败。原因：${describeWindowsExecutionProbeFailure(probeFailure.reason)}。请关闭软件后直接双击重新打开（不要选择「以管理员身份运行」）；如仍有问题，请在「反馈与客服」页导出报告并发送给客服`,
+            summary: `软件本次以管理员权限打开，但未能确认详细信息，已按管理员方式处理，因此安装和打开工具可能失败。原因：${describeWindowsExecutionProbeFailure(probeFailure.reason)}。请关闭软件后直接双击重新打开（不要选择「以管理员身份运行」）；如仍有问题，${uiPageNames().checkItems.report}`,
             details: { elevated, required: false, ...probeDetails },
           }
         }
@@ -315,7 +316,7 @@ export function buildSystemChecks(context: DiagnosticsContext): CheckDefinition[
           state: status.installed ? 'pass' : 'fail',
           summary: status.installed
             ? '可用'
-            : '本机未找到打开工具所需的系统命令窗口，无法从星芒打开工具。请在「反馈与客服」页导出报告并发送给客服',
+            : `本机未找到打开工具所需的系统命令窗口，无法从星芒打开工具。${uiPageNames().checkItems.report}`,
           details: {
             required: true,
             installed: status.installed,

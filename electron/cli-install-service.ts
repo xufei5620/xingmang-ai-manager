@@ -100,6 +100,7 @@ import type { NetworkRegion, NpmPackageReleaseMetadata, RendererMessageTarget, T
 import { buildDarwinTrustedVerificationRunner, type ServiceContext } from './system-service-context'
 import type { CliInstallation, CliInstallDisplaySource } from './tool-installation'
 import { assertPlainDirectory, trustedInstallerCacheRoot } from './trusted-temp'
+import { uiPageNames } from './ui-page-names'
 import { isExactCliVersion } from './versions'
 import type { CliTerminalAccessTarget } from './windows-cli-shell-access'
 
@@ -840,7 +841,7 @@ export async function replaceManagedNpmPrefixAtomically(
       // 上屏只说结果和下一步，「回滚失败」四个字留着：渲染层靠它不盖安抚文案（operation-error.ts 的 undoFailed）。
       // 原话连同新版没装上的那个原因挂在 cause 上进运行日志（#1100 第1条）。
       throw new ManagedNpmRollbackError(
-        `本次更新未能完成，且旧版本回滚失败，工具当前可能无法打开。请在首页重新安装；如仍失败，请联系客服${errorCodeClause(rollbackError)}。`,
+        `本次更新未能完成，且旧版本回滚失败，工具当前可能无法打开。请${uiPageNames().tools}重新安装；如仍失败，请联系客服${errorCodeClause(rollbackError)}。`,
         { cause: new Error(`托管 npm 更新失败，且旧版本回滚失败：${detail}`, { cause: error }) },
       )
     }
@@ -1004,7 +1005,7 @@ export async function installGitAlongsideClaude(
     const result = await install()
     if (result.action === 'installed') note('Git 已一并安装')
   } catch {
-    note('Git 本次安装失败，不影响使用 Claude Code；可稍后在首页「运行环境」中点击「安装 Git」重试')
+    note(`Git 本次安装失败，不影响使用 Claude Code；可稍后${uiPageNames().retryGit}`)
   }
 }
 

@@ -1,8 +1,9 @@
 import type { QueuedAccountWork } from '../account-work-gate'
-import { progressChange } from '../agents/install-progress'
+import { keepForward, progressChange } from '../agents/install-progress'
 import type { AgentToolTarget } from '../agents/tool-facts'
 import { supportsHarnessNode } from '../harness-node-version'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
+import type { InstallCancellationOutcome } from '../install-cancellation'
 import type { ActiveProviderId } from '../catalog'
 import type { RendererMessageTarget } from '../system-service'
 import type { ToolInstallProgress } from '../tool-install-board'
@@ -13,6 +14,8 @@ export interface FirstRunInstallProgress {
   readonly phase: Extract<FirstRunInstallPhase, 'checking' | 'queued' | 'installing-runtime' | 'installing-tool' | 'verifying'>
   readonly step?: AgentInstallStep
   readonly percent?: number | null
+  /** 不给就跟上一条一样。 */
+  readonly cancellable?: boolean
 }
 
 /** 一家工具怎么装。都用现成的安装服务，这里只把它们的进度翻成首页那几个阶段。 */
@@ -22,6 +25,8 @@ export interface FirstRunInstaller {
   /** 装之前要客户先点头的才给。点了「取消」就不装，停在「安装」按钮。 */
   confirmInstall?(): Promise<boolean>
   install(options: { signal: AbortSignal; onProgress(progress: FirstRunInstallProgress): void }): Promise<void>
+  /** 问安装服务现在还停不停得下来。没有这一项的，`signal` 一叫就停。 */
+  cancel?(): InstallCancellationOutcome
 }
 
 /** 排队、走到哪一步，换成首页的那几个阶段。 */
@@ -32,11 +37,16 @@ export function toFirstRunProgress({ kind, step, percent }: Pick<ToolInstallProg
 
 /** 安装服务的原话由「AI 智能体」那一套翻译，同一次安装两页说的才是同一步。 */
 function progressTarget(tool: AgentToolTarget, onProgress: (progress: FirstRunInstallProgress) => void): RendererMessageTarget {
+  let reached: AgentInstallStep = 'runtime'
   return {
     isDestroyed: () => false,
     send(channel, payload) {
-      const change = progressChange(tool, channel, payload)
-      if (change?.kind && change.step) onProgress(toFirstRunProgress({ kind: change.kind, step: change.step, percent: change.percent ?? null }))
+      const reported = progressChange(tool, channel, payload)
+      const change = reported && keepForward(reached, reported)
+      if (!change?.kind || !change.step) return
+      reached = change.step
+      const progress = toFirstRunProgress({ kind: change.kind, step: change.step, percent: change.percent ?? null })
+      onProgress(change.cancellable === undefined ? progress : { ...progress, cancellable: change.cancellable })
     },
   }
 }
@@ -70,10 +80,11 @@ export function createCliInstaller(options: {
   readonly installCli: (provider: ActiveProviderId, target: RendererMessageTarget) => Promise<void>
   readonly needsElevation: () => Promise<boolean>
   readonly confirmInstall?: () => Promise<boolean>
-  readonly cancel: (provider: ActiveProviderId) => void
+  readonly cancel: (provider: ActiveProviderId) => InstallCancellationOutcome
 }): FirstRunInstaller {
   return {
     needsElevation: options.needsElevation,
+    cancel: () => options.cancel(options.provider),
     ...(options.confirmInstall ? { confirmInstall: options.confirmInstall } : {}),
     async install({ signal, onProgress }) {
       signal.throwIfAborted()

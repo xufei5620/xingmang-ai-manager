@@ -4,7 +4,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ChoiceButton, ProgressBar } from './AgentParts'
-import { describeStatus, installLabel, installStepsFor, isBusy, spaceAfter } from './agents-state'
+import { describeProgress, describeStatus, installLabel, installStepsFor, isBusy, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -30,6 +30,8 @@ function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccoun
     <div className="agents-card agents-installing">
       <div className="agents-installing-title"><b>{title}</b>{status.percent !== null && <span className="xm-number">{status.percent}%</span>}</div>
       <ProgressBar label={title} percent={status.percent} />
+      {/* 开着这个弹窗时，后面那一页是念不到的。 */}
+      <p className="xm-visually-hidden" role="status">{describeProgress({ ...status, percent: null })}</p>
       {!status.uninstalling && <ol>
         {steps.map(({ id, label }, index) => {
           const done = index < current
@@ -125,7 +127,7 @@ export function AgentDialog(props: AgentDialogProps) {
     switch (status.kind) {
       case 'checking': return null
       case 'unknown': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
-      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && <>{openInTerminal}<Button onClick={() => props.onLaunch(tool.id)}>开始使用</Button></>}<Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button></>
+      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && <>{openInTerminal}<Button onClick={() => props.onLaunch(tool.id)}>开始使用</Button></>}{status.retryLabel && <Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button>}</>
       case 'not-installed': return <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />{installLabel(status)}</Button></>
       case 'installed': return (
         <>

@@ -1,4 +1,4 @@
-import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -34,9 +34,12 @@ function readSaved(who = owner, base = root): unknown[] | null {
   }
 }
 
-/** What the app finds when it is started again. */
+/** What the app finds when it is started again. It looks at a copy, as the first one goes on in the same test and there are never two. */
 async function restart(who = owner, base = root): Promise<readonly ChatDraft[]> {
-  return (await createNativeChatDrafts(base).read(who)).drafts
+  const copy = mkdtempSync(path.join(root, 'restart-'))
+  const saved = path.join(base, 'native-chat')
+  if (existsSync(saved)) cpSync(saved, path.join(copy, 'native-chat'), { recursive: true, preserveTimestamps: true })
+  return (await createNativeChatDrafts(copy).read(who)).drafts
 }
 
 function wait(milliseconds: number): Promise<void> {
@@ -200,6 +203,22 @@ describe('the files with unsent words', () => {
       return { drafts, held, release }
     }
 
+    /** The one beside it is held this time. */
+    function holdSecondFile(held: string) {
+      const [write, remove] = [vi.mocked(safeLocalData.writeAtomicSafeUtf8File), vi.mocked(safeLocalData.removeSafeDataFile)]
+      const [realWrite, realRemove] = [write.getMockImplementation()!, remove.getMockImplementation()!]
+      const inUse = () => Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+      write.mockImplementation(async (...input) => {
+        if (input[0] !== held) throw inUse()
+        return realWrite(...input)
+      })
+      remove.mockImplementation(async (...input) => {
+        if (input[0] !== held) throw inUse()
+        return realRemove(...input)
+      })
+      return { restore() { write.mockImplementation(realWrite); remove.mockImplementation(realRemove) } }
+    }
+
     it('are taken away as soon as it lets go', async () => {
       const { drafts, release } = await holdFile(3)
       expect(await drafts.save(owner, { conversationId: 'talk-1', text: '' })).toEqual({ kept: true })
@@ -226,12 +245,161 @@ describe('the files with unsent words', () => {
       expect(readSaved()).toEqual([next])
     })
 
+    const besideOf = (held: string) => path.join(path.dirname(held), `after-${path.basename(held)}`)
+
+    it('are never put down as gone while they are still there, however often it is tried', async () => {
+      const { drafts, held, release } = await holdFile()
+      await drafts.save(owner, sent)
+      const write = vi.mocked(safeLocalData.writeAtomicSafeUtf8File)
+      write.mockClear()
+      await drafts.flush()
+      release()
+      expect(write.mock.calls.filter(([file]) => file === besideOf(held))).toEqual([])
+    })
+
+    describe('and the app was killed before it had tidied up', () => {
+      const second = { conversationId: 'talk-1', text: '第二句' }
+      const none = { conversationId: 'talk-1', text: '' }
+
+      it('are not offered again when the next ones have been sent as well', async () => {
+        const { drafts, held, release } = await holdFile()
+        await drafts.save(owner, none)
+        await drafts.save(owner, second)
+        const beside = readFileSync(besideOf(held))
+        release()
+        await drafts.flush()
+        writeFileSync(besideOf(held), beside)
+        const again = createNativeChatDrafts(root)
+        expect(await again.read(owner)).toEqual({ drafts: [second] })
+        await again.save(owner, none)
+        await again.flush()
+        expect(await restart()).toEqual([])
+        expect(readdirSync(folderOf(owner))).toEqual([])
+      })
+
+      it('are kept when the customer writes the very same words again', async () => {
+        const { drafts, held, release } = await holdFile()
+        await drafts.save(owner, none)
+        const beside = readFileSync(besideOf(held))
+        release()
+        await drafts.save(owner, second)
+        await drafts.flush()
+        writeFileSync(besideOf(held), beside)
+        const again = createNativeChatDrafts(root)
+        expect(await again.read(owner)).toEqual({ drafts: [second] })
+        await again.save(owner, none)
+        const same = { conversationId: 'talk-1', text: '发出去的一句' }
+        await again.save(owner, same)
+        await again.flush()
+        expect(await restart()).toEqual([same])
+      })
+
+      it('are not offered again when only the second file is left', async () => {
+        const { drafts, held, release } = await holdFile()
+        await drafts.save(owner, none)
+        await drafts.save(owner, second)
+        release()
+        const remove = vi.mocked(safeLocalData.removeSafeDataFile)
+        const real = remove.getMockImplementation()!
+        remove.mockImplementation(async (...input) => {
+          if (input[0] === besideOf(held)) throw new Error('killed')
+          return real(...input)
+        })
+        await drafts.save(owner, none)
+        remove.mockImplementation(real)
+        expect(readdirSync(folderOf(owner))).toEqual([path.basename(besideOf(held))])
+        expect(await restart()).toEqual([])
+      })
+    })
+
     it('count again once the file has something else in it', async () => {
       const { drafts, held, release } = await holdFile()
       await drafts.save(owner, { conversationId: 'talk-1', text: '' })
       release()
       writeFileSync(held, '{"version":1,"draft":{"conversationId":"talk-1","text":"后来写的"}}')
       expect(await restart()).toEqual([{ conversationId: 'talk-1', text: '后来写的' }])
+    })
+
+    it('are the ones typed last, although they are the same as those that were sent before', async () => {
+      const { drafts, held, release } = await holdFile()
+      const again = { conversationId: 'talk-1', text: '发出去的一句' }
+      await drafts.save(owner, { ...again, text: '' })
+      release()
+      writeFileSync(held, '{"version":1,"draft":{"conversationId":"talk-1","text":"后来写的"}}')
+      const next = createNativeChatDrafts(root)
+      await next.read(owner)
+      await next.flush()
+      expect(readdirSync(folderOf(owner))).toEqual(['talk-talk-1.json'])
+      expect(await next.save(owner, again)).toEqual({ kept: true })
+      expect(await restart()).toEqual([again])
+    })
+
+    /** What a restart would find, had the app been killed at any of the moments when it was about to take a file away. */
+    async function killedWhileRemoving(work: () => Promise<unknown>): Promise<(readonly ChatDraft[])[]> {
+      const remove = vi.mocked(safeLocalData.removeSafeDataFile)
+      const real = remove.getMockImplementation()!
+      const copies: string[] = []
+      remove.mockImplementation(async (...input) => {
+        const copy = path.join(root, `killed-${copies.length}`)
+        fs.cpSync(path.join(root, 'native-chat'), path.join(copy, 'native-chat'), { recursive: true })
+        copies.push(copy)
+        return real(...input)
+      })
+      await work()
+      remove.mockImplementation(real)
+      expect(copies.length).toBeGreaterThan(0)
+      return Promise.all(copies.map((copy) => restart(owner, copy)))
+    }
+
+    it('are nowhere to be found again, wherever the app is killed on the way', async () => {
+      const { drafts } = await holdFile()
+      await drafts.save(owner, sent)
+      const found = await killedWhileRemoving(() => drafts.save(owner, { conversationId: 'talk-1', text: '' }))
+      expect(found).toEqual(found.map(() => []))
+    })
+
+    it('do not take what is typed next with them, wherever the app is killed on the way', async () => {
+      const { drafts } = await holdFile()
+      await drafts.save(owner, { conversationId: 'talk-1', text: '' })
+      await drafts.save(owner, { conversationId: 'talk-1', text: '下一句' })
+      const next = { conversationId: 'talk-1', text: '下一句写长一点' }
+      const found = await killedWhileRemoving(() => drafts.save(owner, next))
+      expect(found.flat().map(({ text }) => text).filter((text) => !text.startsWith('下一句'))).toEqual([])
+      expect(found.map((list) => list.length)).toEqual(found.map(() => 1))
+      expect(await restart()).toEqual([next])
+    })
+
+    it('do not come back from a second file that cannot be taken away, however often the app is opened', async () => {
+      const { drafts, held, release } = await holdFile()
+      await drafts.save(owner, sent)
+      release()
+      // Cleared in the first file, and killed before the second one was gone.
+      writeFileSync(held, '{"version":1,"draft":null}\n')
+      const { restore } = holdSecondFile(held)
+      for (let opened = 0; opened < 2; opened += 1) {
+        const next = createNativeChatDrafts(root)
+        expect(await next.read(owner)).toEqual({ drafts: [] })
+        await next.flush()
+      }
+      restore()
+      const last = createNativeChatDrafts(root)
+      expect(await last.read(owner)).toEqual({ drafts: [] })
+      await last.flush()
+      expect(readdirSync(folderOf(owner))).toEqual([])
+    })
+
+    it('do not come back from the second file once the first one is gone', async () => {
+      const { drafts, held, release } = await holdFile()
+      await drafts.save(owner, sent)
+      release()
+      const { restore } = holdSecondFile(held)
+      await drafts.save(owner, { conversationId: 'talk-1', text: '' })
+      expect(await restart()).toEqual([])
+      restore()
+      const next = createNativeChatDrafts(root)
+      await next.read(owner)
+      await next.flush()
+      expect(readdirSync(folderOf(owner))).toEqual([])
     })
   })
 
@@ -312,7 +480,7 @@ describe('the files with unsent words', () => {
     const own = [`.home.json.${id}.tmp`, `.talk-1.json.${id}.tmp`, `.after-talk-1.json.${id}.tmp`]
     const foreign = [`.notes.json.${id}.tmp`, `home.json.${id}.tmp`, '.home.json.1.tmp', '.home.json.tmp', `.home.json.${id}.tmp.bak`]
     for (const name of [...own, ...foreign]) writeFileSync(path.join(folderOf(owner), name), '没发的原文')
-    expect(await restart()).toEqual([{ conversationId: null, text: '写完了的' }])
+    expect(await createNativeChatDrafts(root).read(owner)).toEqual({ drafts: [{ conversationId: null, text: '写完了的' }] })
     expect(readdirSync(folderOf(owner)).sort()).toEqual(['home.json', ...foreign].sort())
   })
 
@@ -333,7 +501,9 @@ describe('the files with unsent words', () => {
     expect(seen).toEqual([[typed, moved]])
     expect(readSaved()).toEqual([moved])
 
-    writeFileSync(path.join(folderOf(owner), 'home.json'), `{"version":1,"draft":${JSON.stringify(typed)}}`)
+    const home = path.join(folderOf(owner), 'home.json')
+    writeFileSync(home, `{"version":1,"draft":${JSON.stringify(typed)}}`)
+    utimesSync(home, new Date(), new Date(Date.now() - 60_000))
     const again = createNativeChatDrafts(root)
     expect(await again.read(owner)).toEqual({ drafts: [moved] })
     await again.flush()
@@ -341,6 +511,42 @@ describe('the files with unsent words', () => {
     // The same words once more, typed after that.
     await again.save(owner, typed)
     expect(await again.read(owner)).toEqual({ drafts: [typed, moved] })
+  })
+
+  it('stay on the home page when the same words there have something else to go along', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const doubtful = { conversationId: 'talk-1', text: '', unconfirmedText: '看看这份', unconfirmedExtras: [{ kind: 'attachment' as const, name: '报价.xlsx' }] }
+    const typed = { conversationId: null, text: '看看这份', extras: [{ kind: 'attachment' as const, name: '合同.docx' }] }
+    await drafts.save(owner, typed)
+    await wait(20)
+    await drafts.save(owner, doubtful)
+    expect(await restart()).toEqual([typed, doubtful])
+
+    // The very same files, and a folder only the home page knows about: these did arrive.
+    await drafts.save(owner, { ...typed, extras: [{ kind: 'folder', name: '进销存' }, ...doubtful.unconfirmedExtras] })
+    await wait(20)
+    await drafts.save(owner, { ...doubtful, unconfirmedRepeats: 1 })
+    expect(await restart()).toEqual([{ ...doubtful, unconfirmedRepeats: 1 }])
+  })
+
+  it('stay on the home page when the customer has typed them again after a send that nobody could confirm', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const extras = [{ kind: 'attachment' as const, name: '订单.xlsx' }]
+    const unconfirmed = { conversationId: 'talk-1', text: '', unconfirmedText: '整理这个月的订单', unconfirmedExtras: extras }
+    const again: ChatDraft = { conversationId: null, text: '整理这个月的订单', extras }
+    await drafts.save(owner, unconfirmed)
+    await wait(20)
+    await drafts.save(owner, again)
+    expect(await restart()).toEqual([again, unconfirmed])
+  })
+
+  it('are read once each, and a second file is only looked for where there is one', async () => {
+    const drafts = createNativeChatDrafts(root)
+    await Promise.all(['talk-1', 'talk-2', 'talk-3'].map((conversationId) => drafts.save(owner, { conversationId, text: conversationId })))
+    const read = vi.mocked(safeLocalData.readSafeUtf8File)
+    read.mockClear()
+    expect(await restart()).toHaveLength(3)
+    expect(read).toHaveBeenCalledTimes(3)
   })
 
   it('are not looked for in a folder that leads to somebody else', async () => {

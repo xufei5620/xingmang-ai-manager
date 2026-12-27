@@ -34,12 +34,17 @@ export function describeProgress(status: Extract<AgentStatus, { kind: 'waiting' 
   return withPercent(`正在${installSteps.find(({ id }) => id === status.step)?.label ?? '安装'}`, status.percent)
 }
 
+/** 给读屏软件念的：换了步骤才变，百分比一直在动，不念。 */
+export function announceProgress(tools: ReadonlyArray<Pick<AgentTool, 'name' | 'status'>>): string {
+  return tools.flatMap(({ name, status }) => (isBusy(status) ? [`${spaceAfter(name)}${describeProgress({ ...status, percent: null })}`] : [])).join('，')
+}
+
 /** 详情标题下面那一行。 */
 export function describeStatus(status: AgentStatus): string {
   switch (status.kind) {
     case 'checking': return '正在检测'
     case 'unknown': return '未能检测安装状态'
-    case 'not-installed': return status.interrupted ? '上次没装完' : '未安装'
+    case 'not-installed': return status.needsAuthorization ? '需要 Windows 授权' : status.interrupted ? '上次没装完' : '未安装'
     case 'failed': return status.installed ? '已安装' : '未安装'
     case 'waiting':
     case 'running': return status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
@@ -62,8 +67,13 @@ export function filterMoreTools(tools: ReadonlyArray<MoreTool>, query: string): 
   return tools.filter(({ id }) => matches(moreToolCatalog[id].name, query))
 }
 
+/** 停在半路的：上次没装完，或者等客户同意授权。卡片上要写出来，按钮写“继续安装”。 */
+export function isPaused(status: AgentStatus): boolean {
+  return status.kind === 'not-installed' && (status.interrupted === true || status.needsAuthorization === true)
+}
+
 export function installLabel(status: AgentStatus): string {
-  return status.kind === 'not-installed' && status.interrupted ? '继续安装' : '安装'
+  return isPaused(status) ? '继续安装' : '安装'
 }
 
 /** “全部安装”只装上面两排里还没装的。没检测出来的、更新没成但原来那份还在的都不算，免得把装好的又装一遍。 */
