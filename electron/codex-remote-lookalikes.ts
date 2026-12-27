@@ -11,12 +11,13 @@ const searchedField = new RegExp(`(${SECRET_FIELD_NAME})\\s*[:=]\\s*(?=${codeWor
 // sort 的列号：--key=2、--key=2,2n。两位以内的数字不会是密钥。
 const sortKey = /^--key(?==\d{1,2}(?:\.\d{1,2})?[bdfghiMnRrV]{0,3}(?:,\d{1,2}(?:\.\d{1,2})?[bdfghiMnRrV]{0,3})?$)/
 const sortColumn = /^\d{1,2}(?:\.\d{1,2})?[bdfghiMnRrV]{0,3}(?:,\d{1,2}(?:\.\d{1,2})?[bdfghiMnRrV]{0,3})?$/
-// 翻页参数后面是页码的才算；真的翻页令牌是一长串，照旧遮。
-const pageNumber = /([?&])(?:next_?)?page_?token=(?=\d{1,4}(?:[&#\s"']|$))/gi
+// 翻页参数后面是页码的才算；真的翻页令牌是一长串，照旧遮。引号后面还接着字的，是几段拼成的一个值，也不算。
+const pageNumber = /([?&])(?:next_?)?page_?token=(?=\d{1,4}(?:[&#]|["']?(?:[ \t\n|;<>)]|$)))/gi
 
 const quoted = /'[^']*'|"(?:[^"\\`$]|\\[^"\\`$]|\$(?![({]))*"/y
 const bare = /(?:[^\s'"\\`$|;&<>()#]|\\[^\s'"]|\$(?=\w)|(?<=[^\s|;&<>])#)+/y
-const separator = /[|;&\n]+|[<>](?!<)|[^\S\n]+/y
+// shell 只拿空格、制表符和换行分词。全角空格这些在它看来是词里的字，碰到就读不准。
+const separator = /[|;&\n]+|[<>](?!<)|[ \t]+/y
 // Codex 给的命令外面常套一层：/bin/zsh -lc '…'。里面没有别的单引号时，按里面的读。
 const shellWrapper = /^(\S*\b(?:ba|z)?sh\s+-l?c\s+')([^']*)'$/
 
@@ -68,7 +69,10 @@ function settleCommand(words: readonly ShellWord[]): string[] {
   if (gitGrep || searchCommands.has(name)) {
     // 只认要搜的那个词：选项和选项后面的数字之后的第一个。再往后是文件名，不该长成这样。
     const pattern = words.findIndex((word, index) => index > (gitGrep ? 1 : 0) && !word.text.startsWith('-') && !/^\d+$/.test(word.text))
-    return words.map((word, index) => index === pattern ? settleSearchWord(word) : word.text)
+    // 没加引号的 password: 后面跟着一个不像文件的词，多半是想写在一起的密钥。
+    const next = words[pattern + 1]?.text
+    const splitValue = /^[^'"].*[:=]$/.test(words[pattern]?.text ?? '') && next !== undefined && !/^-|[/.]/.test(next)
+    return words.map((word, index) => index === pattern && !splitValue ? settleSearchWord(word) : word.text)
   }
   if (name !== 'sort') return words.map((word) => word.text)
   return words.map((word, index) => word.text === '--key' && sortColumn.test(words[index + 1]?.text ?? '')

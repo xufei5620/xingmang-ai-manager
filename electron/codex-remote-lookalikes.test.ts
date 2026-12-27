@@ -11,7 +11,7 @@ function hidesNothing(command: string): boolean {
 }
 
 const lookalikes = [
-  'rg "token:" src', "grep -rn 'password=' .", 'grep -rn token= src', 'git grep -n "x-api-key:"', 'rg "token: string" src/a.ts',
+  'rg "token:" src', "grep -rn 'password=' .", 'grep -rn token= src/', 'grep -rn token: .', 'cat a.env | grep password=', 'git grep -n "x-api-key:"', 'rg "token: string" src/a.ts',
   'rg "apiKey: string|token: string" src', "grep -n 'token\\|secret=' a.ts | grep -v 'password:'", 'grep -A 3 "Authorization: Bearer" src',
   `/bin/zsh -lc 'rg -n "token:" src 2>/dev/null | head -5'`, 'cd app && rg "cookie=" src', '/usr/bin/grep "api_key = os.environ" a.py',
   'sort --key=2 a.csv', 'sort -t, --key=2,2n --key 3 a.csv', 'cat a.csv | sort --key=1.2',
@@ -26,7 +26,8 @@ const secrets = [
   `/bin/zsh -lc 'rg "token:" src; login --password hunter2'`, `rg "sk-${value}"`, `rg "token:" -e '${Buffer.from(`{"token":"${value}"}`).toString('base64')}'`,
   'mytool --key=2', 'sort --key=hunter2', 'sort --key=2hunter2', 'sort --key=2"hunter2"', 'sort --key=123456', 'sort --token=2', 'echo sort --key=2',
   `curl "https://a.example/list?page_token=${value}"`, 'curl "https://a.example/list?page_token=2abc"', 'curl "https://a.example/list?token=2"', 'curl "https://a.example/list?key=2"',
-  'curl "https://a.example/list?page_token=123456"', 'curl "https://a.example/list?access_token=2"',
+  'curl "https://a.example/list?page_token=123456"', `curl "https://a.example/list?page_token=12""${value}"`, `curl 'https://a.example/list?page_token=12'${value}`,
+  `curl https://a.example/list?page_token=12\u3000${value}`, `grep password: ${value} a.env`, `grep token= ${value}`, 'curl "https://a.example/list?access_token=2"',
 ]
 
 describe('codex remote lookalikes', () => {
@@ -36,6 +37,13 @@ describe('codex remote lookalikes', () => {
 
   it('still finds a real secret in every spelling next to them', () => {
     for (const command of secrets) expect(hidesNothing(command), command).toBe(false)
+  })
+
+  it('does not split words at blanks the shell keeps inside them', () => {
+    for (const blank of ['\u3000', '\u00a0', '\r', '\v', '\f']) {
+      expect(hidesNothing(`grep password=${blank}${value} a.env`), JSON.stringify(blank)).toBe(false)
+      expect(hidesNothing(`grep "password="${blank}${value} a.env`), JSON.stringify(blank)).toBe(false)
+    }
   })
 
   it('never lets a secret through beside a lookalike, with random inputs', () => {
