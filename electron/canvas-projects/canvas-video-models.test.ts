@@ -33,6 +33,23 @@ describe('canvas video models', () => {
     ])
   })
 
+  it.each([
+    ['timed out', new Error('连接账号服务超时，请检查网络后重试。')],
+    ['answered with a server error', new Error('模型查询失败，服务返回 500')],
+  ])('does not say "none" when the group that may have them %s', async (_label, problem) => {
+    const kept = createCanvasVideoModels(() => 0)
+    const unread = source({ 视频: [2, problem], 聊天: [1, ['claude-sonnet-5']] })
+    await expect(kept.load('7', unread)).rejects.toMatchObject({ code: 'READ_FAILED', message: '没有读到能用的视频模型，请检查网络后再试。' })
+    // It is not kept: the next look asks again and finds them.
+    const back = source({ 视频: [2, ['minimax-h3-base']], 聊天: [1, ['claude-sonnet-5']] })
+    expect(await kept.load('7', back)).toMatchObject([{ id: 'minimax-h3-base', group: '视频' }])
+  })
+
+  it('says "none" when every group was read and none has a video model', async () => {
+    expect(await loadVideoModels(source({ 画图: [2, ['gpt-image-2']], 聊天: [1, ['claude-sonnet-5']] }))).toEqual([])
+    expect(await loadVideoModels(source({}))).toEqual([])
+  })
+
   it('tells "none" from "could not ask", and asks again after either', async () => {
     const broken = source({ a: [1, new Error('offline')] })
     const kept = createCanvasVideoModels(() => 0)
