@@ -2,10 +2,20 @@ import { describe, expect, it } from 'vitest'
 import { MAIL_DOMAINS, MAIL_REGIONAL_DOMAINS } from '../../../core/mail-contract'
 import { mailNow, mailState, partlyFailedReport, quietReport, stoppedReport, todayReport } from '../../fixtures/mail'
 import {
-  checkCredential, countUnanalyzed, describeDeadline, draftKey, formatReceivedAt, groupMails, listReportDays, localDate, mailDomains, mailProviderIds, mailRegionalDomains, nameDay, reportHeadline, reportTitle, showTime, stepDailyTime,
+  checkCredential, countUnanalyzed, credentialGuides, describeDeadline, draftKey, formatReceivedAt, groupMails, listReportDays, localDate, mailDomains, mailProviderIds, mailRegionalDomains, nameDay, reportHeadline, reportTitle, showTime, stepDailyTime,
 } from './mail-view'
 
 const today = localDate(mailNow)
+
+describe('credentialGuides', () => {
+  it('says in words everything the picture shows, because small windows leave the picture out', () => {
+    for (const providerId of mailProviderIds) {
+      const { steps, picture } = credentialGuides[providerId]
+      const words = steps.map(({ title, note = '' }) => title + note).join()
+      for (const shown of [picture.title, picture.rows[picture.target], picture.action]) expect(words, providerId).toContain(shown)
+    }
+  })
+})
 
 describe('checkCredential', () => {
   it('accepts a code pasted with the spaces and dashes the providers print', () => {

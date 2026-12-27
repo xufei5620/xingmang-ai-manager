@@ -452,6 +452,37 @@ export default function register({ check, open }) {
     }
   })
 
+  check('the boxes and the connect button are there without scrolling in every common window', async (shared) => {
+    await openMail('应用4_邮件汇报_4今日汇报')
+    // 真窗口会按大小自动缩放：1024×768、1366×768 和最小的 960×560，页面里看到的是这么大。
+    for (const viewport of [{ width: 1138, height: 809 }, { width: 1280, height: 682 }, { width: 1067, height: 622 }]) {
+      for (const name of ['QQ 邮箱', '163 邮箱', 'iCloud', 'Gmail']) {
+        const page = await shared.context().browser().newPage({ viewport })
+        try {
+          await page.addInitScript(installFakeHost, { refusal: '授权码不正确' })
+          await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+          await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+          await page.locator('.mail-providers').getByRole('button', { name }).click()
+          await page.getByRole('heading', { name: `获取 ${name}` }).waitFor()
+          const hidden = await page.evaluate(() => {
+            // 从最上面看起，不替客户滚动。
+            const view = document.querySelector('.xm-app-content .xm-scroll-view')
+            view.scrollTop = 0
+            const { bottom } = view.getBoundingClientRect()
+            return [...document.querySelectorAll('.mail-credential h1, .mail-connect input, .mail-connect-charge, .mail-connect .xm-button.primary')].filter((element) => {
+              const box = element.getBoundingClientRect()
+              const top = document.elementFromPoint(box.left + box.width / 2, box.bottom - 3)
+              return box.bottom > bottom || top === null || !element.contains(top)
+            }).map((element) => element.textContent || element.placeholder)
+          })
+          assert.deepEqual(hidden, [], `${name} ${viewport.width}x${viewport.height}`)
+        } finally {
+          await page.close()
+        }
+      }
+    }
+  })
+
   check('leaving the mail setup without agreeing starts nothing, and it still waits there', async (shared) => {
     await openMail('应用4_邮件汇报_4今日汇报')
     const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
