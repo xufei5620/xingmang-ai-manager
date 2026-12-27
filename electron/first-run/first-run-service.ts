@@ -17,7 +17,7 @@ import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgres
 import type { FirstRunMetrics } from './metrics'
 import type { FirstRunUnsentStore, UnsentMessage } from './unsent-store'
 import type { UpgradeNoticeController } from './upgrade-notice'
-import type { ToolInstallCancel, ToolInstallEntry, ToolInstallPreparation, ToolInstallRun } from '../tool-install-board'
+import type { ToolInstallCancel, ToolInstallEntry, ToolInstallFailure, ToolInstallPreparation, ToolInstallRun } from '../tool-install-board'
 import type { ChatBillingSourceKind } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
 import type {
@@ -44,6 +44,8 @@ export interface FirstRunSharedInstalls {
   current(providerId: string): ToolInstallEntry | null
   /** 上次退出软件时还没装完，这次还没再装过。 */
   interrupted(providerId: string): boolean
+  /** 「AI 智能体」那一页上一次没装成的原因，还没再装过。 */
+  failure(providerId: string): ToolInstallFailure | null
   deepSeekCancelled(): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(providerId: string): void
@@ -310,6 +312,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     extra: {
       failureKind?: FirstRunInstallFailureKind; retryable?: boolean; actionHint?: UiActionHint
       step?: FirstRunInstallState['step']; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace; interrupted?: boolean
+      retryPage?: FirstRunInstallState['retryPage']
     } = {},
   ): FirstRunInstallState {
     const waitingElevation = phase === 'waiting-elevation'
@@ -325,6 +328,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       customerMessage,
       ...(extra.step ? { step: extra.step } : {}),
       ...(extra.interrupted ? { interrupted: true } : {}),
+      ...(extra.retryPage ? { retryPage: extra.retryPage } : {}),
       progressPercent: extra.progressPercent ?? null,
       ...(extra.diskSpace ? { diskSpace: extra.diskSpace } : {}),
       updatedAt: now().toISOString(),
@@ -335,11 +339,25 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     return buildInstallState(providerId, phase, phase === 'queued' ? '前一项安装完成后自动开始。' : '正在安装。', { step, progressPercent: percent })
   }
 
-  /** 还没装的这一家，在别处是不是正装着，或者上次没装完。都不是就是 null。 */
+  function sharedFailureState(providerId: string, { reason, detail, diskSpace }: ToolInstallFailure): FirstRunInstallState {
+    if (reason === 'needs-restart') return buildInstallState(providerId, 'needs-restart', restartMessage, { retryPage: 'agents' })
+    const administrator = reason === 'administrator-required'
+    return buildInstallState(providerId, 'failed', detail, {
+      failureKind: administrator ? 'elevation-declined' : reason ?? 'unknown', retryable: !administrator, retryPage: 'agents', ...(diskSpace ? { diskSpace } : {}),
+    })
+  }
+
+  /**
+   * 还没装的这一家，在别处是不是正装着、没装成，或者上次没装完。都不是就是 null。
+   * 断网时对话那边读不到账号，只会说这一家连不上，不说它没装。正装着、没装成是「AI 智能体」亲眼看见的，照它说的写。
+   */
   function sharedInstallState(provider: FirstRunProvider): FirstRunInstallState | null {
-    if (provider.availability !== 'not-installed') return null
+    if (provider.availability !== 'not-installed' && provider.availability !== 'unavailable') return null
     const entry = options.installs?.current(provider.id)
     if (entry) return progressInstallState(provider.id, toFirstRunProgress(entry))
+    const failure = options.installs?.failure(provider.id)
+    if (failure) return sharedFailureState(provider.id, failure)
+    if (provider.availability !== 'not-installed') return null
     return options.installs?.interrupted(provider.id)
       ? buildInstallState(provider.id, 'idle', `${provider.displayName} 上次没装完。`, { interrupted: true })
       : null
@@ -369,7 +387,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
 
   function emitOthers(target: Session): void {
     const installs = otherInstalls(target)
-    const key = JSON.stringify(installs.map(({ providerId, phase, step, progressPercent }) => [providerId, phase, step, progressPercent]))
+    const key = JSON.stringify(installs.map(({ providerId, phase, step, progressPercent, customerMessage }) => [providerId, phase, step, progressPercent, customerMessage]))
     if (key === target.others) return
     target.others = key
     emit({ type: 'other-installs-changed', sessionRevision: target.lease.sessionRevision, otherInstalls: installs })
@@ -379,12 +397,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const provider = providers.find((candidate) => candidate.id === resolution.effectiveProviderId)
     if (provider?.availability === 'ready') return buildInstallState(provider.id, 'ready', `${provider.displayName} 已就绪。`)
     if (provider && restartRequired) return buildInstallState(provider.id, 'needs-restart', restartMessage)
+    const shared = provider && sharedInstallState(provider)
+    if (shared) return shared
     // 界面据此给「重试」：点了会重新读一遍。
     if (provider?.availability === 'unavailable') {
       return buildInstallState(provider.id, 'idle', unreachableToolMessage(provider), { retryable: true, actionHint: 'retry' })
     }
-    const shared = provider && sharedInstallState(provider)
-    if (shared) return shared
     return buildInstallState(provider?.id ?? null, 'idle', provider ? `${provider.displayName} 尚未安装。` : resolution.notice ?? '')
   }
 
@@ -844,6 +862,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const stale = target.install.phase === 'idle' && resting.customerMessage !== target.install.customerMessage
     // 别处开始装、装到了下一步、或者那一次有了结果。
     const followed = installingPhases.has(resting.phase) || installingPhases.has(target.install.phase)
+      || resting.retryPage !== target.install.retryPage || (resting.retryPage !== undefined && resting.customerMessage !== target.install.customerMessage)
     if (ready !== (target.install.phase === 'ready') || stale || followed) setInstall(target, resting)
   }
 

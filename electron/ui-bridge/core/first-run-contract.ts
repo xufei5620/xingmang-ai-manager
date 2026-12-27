@@ -96,6 +96,8 @@ export interface FirstRunInstallState {
   readonly step?: AgentInstallStep
   /** 上次退出软件时还没装完，这次还没再装过。不自动接着装，等客户点「继续安装」。 */
   readonly interrupted?: true
+  /** 没装成的是「AI 智能体」那一页的那一次：首页写同样的原因，重试回到那一页的卡片上点。 */
+  readonly retryPage?: 'agents'
   /** 0 到 100 的整数，这一步真的做了多少；报不出来就不写数字，也不估剩余时间。 */
   readonly progressPercent?: number | null
   /** 只在空间不足时给。 */

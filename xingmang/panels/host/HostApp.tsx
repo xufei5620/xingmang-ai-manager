@@ -384,7 +384,7 @@ export function HostApp(props: HostAppProps) {
 
   function openPage(id: SidebarAppId, from: 'sidebar' | 'page'): void {
     // 直接打开分工是要开一组新的，不能带着刚才看的那一条。
-    if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id), id === 'teamwork' ? null : undefined)
+    if (isReady(id)) return moveTo((trail) => from === 'sidebar' ? switchPage(id) : enterPage(trail, id), id === 'teamwork' || (id === 'agents' && from === 'sidebar') ? null : undefined)
     const settingsPage = id === 'settings' ? findRequestedSettings() : findSettingsPage(settingsPages, id)
     if (settingsPage) return openSection(settingsPage.section)
     // 软件里的充值页还没接上时，先去官网充，不能让客户付不了钱。
@@ -421,6 +421,12 @@ export function HostApp(props: HostAppProps) {
   function openConversation(id: string): void {
     if (id.startsWith(teamworkEntryPrefix)) return openTeamwork(id.slice(teamworkEntryPrefix.length))
     moveTo((trail) => enterPage(trail, 'conversation'), id)
+  }
+
+  /** 首页点「去安装」：停在那一家的卡片上。 */
+  function openAgents(toolId?: string): void {
+    if (toolId === undefined || !isReady('agents')) openPage('agents', 'page')
+    else moveTo((trail) => enterPage(trail, 'agents'), toolId)
   }
 
   function openTeamwork(id: string): void {
@@ -643,7 +649,7 @@ export function HostApp(props: HostAppProps) {
         onOpenConversation={openConversation}
         onOpenPending={() => openConversation(pendingMessageId)}
         onOpenTeamwork={openTeamwork}
-        onOpenAgents={() => openPage('agents', 'page')}
+        onOpenAgents={openAgents}
         onOpenSkills={() => openPage('skills', 'page')}
         onNotify={notify}
       />

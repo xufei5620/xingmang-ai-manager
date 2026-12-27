@@ -26,7 +26,7 @@ export type InstallView =
   /** 一时没连上，分不清装没装：只给重试，不说没安装。 */
   | { status: 'unreachable' }
   /** percent 是停下来的那一刻；小鸟按它决定出来几只。 */
-  | { status: 'failed'; failure: InstallFailure; percent: number | null; disk?: InstallDiskSpace; /** 说不出类别、但知道下一步的，用主程序给的那一句。 */ detail?: string }
+  | { status: 'failed'; failure: InstallFailure; percent: number | null; disk?: InstallDiskSpace; /** 说不出类别、但知道下一步的，用主程序给的那一句。 */ detail?: string; /** 是「AI 智能体」那一页没装成的，重试回那一页点。 */ onAgentsPage?: true }
   | { status: 'ready' }
 
 export interface InstallDiskSpace {

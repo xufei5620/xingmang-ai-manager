@@ -32,6 +32,11 @@ export function isAgentToolId(id: string): id is AgentToolId {
   return Object.hasOwn(agentLooks, id)
 }
 
+/** 首页对话里的这一家，在「AI 智能体」是哪张卡片。 */
+export function findAgentToolId(chatProviderId: string): AgentToolId | undefined {
+  return Object.keys(agentLooks).filter(isAgentToolId).find((id) => agentLooks[id].chatProviderId === chatProviderId)
+}
+
 /** 认得出原因的，标题、说明、按钮都用首页那一份。 */
 function toFailure({ reason, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform): AgentFailure {
   const kept = installed ? { installed } : {}

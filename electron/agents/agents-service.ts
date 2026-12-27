@@ -19,7 +19,7 @@ import { isKeyGroupRejectionMessage, modelProbeFailurePrefix, relayQuotaFailureI
 import type { RunningToolsReport } from '../running-tools'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
-import type { ToolInstallBoard, ToolInstallRun } from '../tool-install-board'
+import type { ToolInstallBoard, ToolInstallFailure, ToolInstallRun } from '../tool-install-board'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
 import {
   AGENT_TOOL_IDS,
@@ -382,6 +382,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       let done = false
       let handedOff = false
       let look = null as Promise<void> | null
+      let failure: ToolInstallFailure | undefined
       try {
         handedOff = await work(() => { look = lookAfterChange(id) }) === 'delegated'
         done = true
@@ -397,12 +398,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           tasks.delete(id)
           notify(id, 'problem', customerSentence(error, `${spaced(id)}未能卸载，请重试或联系客服。`))
         } else {
-          tasks.set(id, await describeFailure(error, task, id))
+          const failed = await describeFailure(error, task, id)
+          tasks.set(id, failed)
+          failure = failed
           deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: false })
         }
       } finally {
         aborts.delete(id)
-        sharedRuns.get(id)?.finish(done)
+        sharedRuns.get(id)?.finish(done, failure)
         sharedRuns.delete(id)
       }
       // 做完的先看清楚再换，免得装好的闪一下「安装」；停下来的、没做成的马上说。
@@ -786,7 +789,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return { ok: true, data: snapshot() }
     },
     async recheck() {
-      for (const [id, task] of tasks) if (task.kind === 'failed') tasks.delete(id)
+      for (const [id, task] of tasks) {
+        if (task.kind !== 'failed') continue
+        tasks.delete(id)
+        deps.installs?.clearFailure(id)
+      }
       void refresh(allParts, true).then(retryMissingKeys).catch((error) => {
         deps.runtimeLog.exception('config', 'agents.key-retry-failed', error)
       })

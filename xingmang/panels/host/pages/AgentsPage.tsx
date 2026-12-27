@@ -14,7 +14,7 @@ declare module '../bridge' {
 
 function doNothing() {}
 
-function AgentsHostPage({ domains, platform, chat, chatState, showToast, navigate, restartComputer }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToast, navigate, restartComputer }: HostPageProps<'agents'>) {
   const { agents } = domains
   const openLocation = useOpenActions(agents)
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
@@ -102,6 +102,7 @@ function AgentsHostPage({ domains, platform, chat, chatState, showToast, navigat
         tools={toAgentTools(snapshot, models, platform)}
         moreTools={[]}
         openToolId={openToolId}
+        arrivedToolId={openedId !== null && isAgentToolId(openedId) ? openedId : undefined}
         onOpenTool={setOpenToolId}
         onInstall={install}
         onInstallAll={(ids) => {

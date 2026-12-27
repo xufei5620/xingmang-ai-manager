@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { AgentToolId } from '../../../core/agents-contract'
 import type { OpenFeatures } from '../../app/features'
 import { HomePage } from '../../pages/home/HomePage'
 import { quickStartItems } from '../../pages/home/quick-start-items'
@@ -9,8 +10,9 @@ import { InstallBar } from '../../pages/first-run/InstallBar'
 import { resolveBirdMood } from '../../pages/first-run/bird-motion'
 import { countBirds } from '../../pages/first-run/install-copy'
 import type { DesktopPlatform } from '../../app/types'
+import { findAgentToolId } from '../pages/agents-view'
 import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
-import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
+import { markUnfinishedInstall, pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { readHeroPicture } from '../picked-picture'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
@@ -38,8 +40,8 @@ export interface HostHomeProps {
   /** 去看装好之前就点了发送的那一条。 */
   onOpenPending(): void
   onOpenTeamwork(conversationId: string): void
-  /** 去安装、配置 AI 的那一页。 */
-  onOpenAgents(): void
+  /** 去安装、配置 AI 的那一页。给了编号就停在那张卡片上。 */
+  onOpenAgents(toolId?: AgentToolId): void
   onOpenSkills(): void
   onNotify(text: string): void
 }
@@ -57,7 +59,8 @@ function doNothing() {}
 export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   useFreshSkills(chat, null)
-  const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
+  const { catalog, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
+  const providers = firstRun ? state.providers.map((each) => markUnfinishedInstall(firstRun, each)) : state.providers
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
   const queues = sendsWhenReady(firstRun?.snapshot ?? null, providerId)
@@ -83,7 +86,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
 
   const missing = describeMissing(state.homeMissing)
   const { block: skillBlock, ...skillProps } = buildSkillProps({
-    chat, state, provider, conversationId: null, onOpenAgents, onOpenSkills,
+    chat, state, provider, conversationId: null, onOpenAgents: () => onOpenAgents(), onOpenSkills,
     // 菜单不关，换好以后直接就能选。
     switchTo: { label: (name) => `换用 ${name}`, onSelect: (id) => { chat.selectProvider(id); void chat.loadSkills(id) } },
   })
@@ -138,11 +141,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
             {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
             {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
-            {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{ ...firstRun.actions, onInstall: () => firstRun.control.install(install.providerId) }} />}
+            {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{ ...firstRun.actions, onInstall: () => install.view.status === 'failed' && install.view.onAgentsPage ? onOpenAgents(findAgentToolId(provider.id)) : firstRun.control.install(install.providerId) }} />}
           </>
         ),
         onTextChange: chat.setHomeText,
-        onProviderChange: chat.selectProvider,
+        // 没装成的只是先看一眼，不记成默认。
+        onProviderChange: (id) => chat.selectProvider(id, providers.find((each) => each.id === id)?.installable),
         onSelectionChange: chat.changeHomeSelection,
         onSend: () => void send(),
         onFolderChange: chat.selectFolder,

@@ -38,6 +38,8 @@ function createComputer() {
   directories.push(userDataDirectory)
   return {
     userDataDirectory, installed: new Set<string>(), nodeVersion: 'v24.22.3' as string | null, chosen: null as string | null, openedBefore: false,
+    /** 账号站点连得上。连不上时读不到型号，对话那边分不清装没装，三家都说连不上。 */
+    online: true,
     /** 真电脑上看一遍装没装要几秒，配置和 DeepSeek 先看完。 */
     scanMs: 0,
     /** 看过几遍；`scanning` 没完之前，这一遍出不来结果。 */
@@ -118,7 +120,7 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     },
   }
   const provider = (id: string, displayName: string, tool: string): FirstRunProvider => ({
-    id, displayName, homepageFeatured: true, availability: computer.installed.has(tool) ? 'ready' : 'not-installed', billingSource: { activeSource: 'xingmang-account' },
+    id, displayName, homepageFeatured: true, availability: !computer.online ? 'unavailable' : computer.installed.has(tool) ? 'ready' : 'not-installed', billingSource: { activeSource: 'xingmang-account' },
   })
   const notifyWhenAway = vi.fn((_notice: CustomerNotification) => 'requested' as const)
   const environment = {
@@ -150,6 +152,16 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     if (!result.ok) throw new Error(result.error.code)
     return result.data.installState
   }
+  /** 默认那一家以外的，首页选中它时写的那一条。 */
+  async function onHomeOther(providerId: string): Promise<FirstRunInstallState | undefined> {
+    const result = await home.service.getState()
+    return result.ok ? result.data.otherInstalls?.find((state) => state.providerId === providerId) : undefined
+  }
+  /** 断网、连上了，工具那边都会喊一声。 */
+  function setOnline(online: boolean): void {
+    computer.online = online
+    for (const listener of [...listeners]) listener()
+  }
   async function onAgents(id: AgentToolId): Promise<AgentToolStatus | undefined> {
     const result = await agents.service.getSnapshot()
     return result.ok ? result.data.tools.find((tool) => tool.id === id)?.status : undefined
@@ -178,7 +190,7 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     return seen
   }
   const told = () => notifyWhenAway.mock.calls.map(([{ title }]) => title)
-  return { home, agents, installs, systemService, onHome, onAgents, detected, watchAgents, told, quit }
+  return { home, agents, installs, systemService, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
@@ -234,6 +246,76 @@ describe('installing a tool while two pages show it', () => {
     app.installs[0].finish()
     await vi.waitFor(async () => expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'ready' }))
+    await app.quit()
+  })
+
+  // 第八个测试包：Codex 装到一半断网，「AI 智能体」写「安装未完成」，首页写「暂不可用」，点了重试还这样。
+  it('says on the home page too that an install broke off with the network, and recovers by itself', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.agents.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.setOnline(false)
+    expect(await app.onHomeOther('codex')).toBeDefined()
+    app.installs[0].fail(new Error('getaddrinfo ENOTFOUND registry'))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', reason: 'network' }))
+    await vi.waitFor(async () => expect(await app.onHomeOther('codex')).toMatchObject({ phase: 'failed', failureKind: 'network', retryPage: 'agents' }))
+
+    // 还断着的时候再试一次，又没成。
+    await app.agents.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(2))
+    expect(await app.onHomeOther('codex')).not.toMatchObject({ phase: 'failed' })
+    app.installs[1].fail(new Error('something nobody knows'))
+    await vi.waitFor(async () => expect(await app.onHomeOther('codex')).toMatchObject({ phase: 'failed', failureKind: 'unknown', retryPage: 'agents' }))
+
+    app.setOnline(true)
+    await app.agents.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(3))
+    app.installs[2].finish()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
+    expect(await app.onHomeOther('codex')).toBeUndefined()
+    await app.quit()
+  })
+
+  it('says the same about the tool the home page uses by default, and installs nothing by itself when the network is back', async () => {
+    const computer = createComputer()
+    computer.openedBefore = true
+    computer.chosen = 'codex'
+    const app = openApp(computer)
+    expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'idle' })
+    await app.detected()
+    await app.agents.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.setOnline(false)
+    app.installs[0].fail(new Error('getaddrinfo ENOTFOUND registry'))
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'failed', failureKind: 'network', retryPage: 'agents' }))
+    app.setOnline(true)
+    await new Promise((resolve) => { setTimeout(resolve, 20) })
+    expect(await app.onHome()).toMatchObject({ phase: 'failed' })
+    expect(app.installs).toHaveLength(1)
+    // 在那一页点「重新检测」，那句失败两页一起收掉。
+    await app.agents.service.recheck()
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' }))
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'idle' }))
+    await app.quit()
+  })
+
+  it('does not call a cancelled install unfinished', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    await app.onHome()
+    await app.detected()
+    await app.agents.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    app.setOnline(false)
+    await app.agents.service.cancelInstall({ toolId: 'codex' })
+    app.installs[0].fail(new Error('进程已结束'))
+    await vi.waitFor(async () => expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' }))
+    expect(await app.onHomeOther('codex')).toBeUndefined()
     await app.quit()
   })
 
