@@ -37,6 +37,12 @@ describe('why an answer stopped', () => {
     }
   })
 
+  it('repeats what the app said about a message that never left, and only then', () => {
+    const cause = { code: 'NETWORK_ERROR', providerName: 'Codex', hasProgress: false, customerMessage: '网络断了，没有发出去。连上网后再试。' } as const
+    expect(describeStop({ ...cause, unsent: true })).toMatchObject({ title: '网络连接已断开', detail: cause.customerMessage })
+    expect(describeStop(cause).detail).toBeUndefined()
+  })
+
   it('warns about a second charge only where trying again is offered', () => {
     const cause = { code: 'NETWORK_ERROR', providerName: 'Codex', requestSent: true } as const
     expect(describeStop({ ...cause, hasProgress: false }).detail).toBe('重试可能再次扣费')

@@ -22,7 +22,7 @@ import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
 import { isRetired } from './service-index-tidy'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
-import { checkFields, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
+import { checkFields, describeUnsent, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
 import { createNativeChatStream, type NativeChatStream, type NativeChatStreamResult } from './service-stream'
 import {
   conversationTooLargeMessage, mapErrorToNativeChatError, nativeChatRequestLimitBytes, toChatUiError, type NativeChatGuardEvent, type NativeChatTiming,
@@ -503,7 +503,7 @@ function begin(
       if (guard && room && !stopping) catalog.forget(room.record.providerId)
       if (acknowledged) throw new ServiceFault(error)
       await close()
-      throw unconfirmed || cause instanceof UnconfirmedSend ? new UnconfirmedSend() : new ServiceFault(error)
+      throw unconfirmed || cause instanceof UnconfirmedSend ? new UnconfirmedSend() : new ServiceFault(dispatched ? error : describeUnsent(error))
     }
   }
 

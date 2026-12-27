@@ -16,6 +16,8 @@ export interface StopCause {
   code?: ChatErrorCode | ChatBlockedDecision['code']
   reason?: ChatTurnStopReason
   customerMessage?: string
+  /** 主程序退回来的那一句：没有交出去过。 */
+  unsent?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -55,7 +57,7 @@ function describeCause(cause: StopCause): StopNotice {
         ? { tone: 'danger', icon: 'circle-alert', title: '回答已中断', detail: `${providerName} 服务暂时无响应，已完成的步骤已保留`, actions: actions(resume) }
         : { tone: 'danger', icon: 'circle-alert', title: '回答失败', detail: `${providerName} 服务暂时无响应`, actions: actions(resume) }
     case 'NETWORK_ERROR':
-      return { tone: 'danger', icon: 'wifi-off', title: '网络连接已断开', detail: hasProgress ? '已生成的内容已保留' : undefined, actions: actions(resume) }
+      return { tone: 'danger', icon: 'wifi-off', title: '网络连接已断开', detail: hasProgress ? '已生成的内容已保留' : cause.unsent ? cause.customerMessage : undefined, actions: actions(resume) }
     case 'APP_RESTARTED':
       return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: '星芒 AI 已退出，未完成的部分需要手动继续', actions: actions(resume) }
     case 'TOOL_EXITED':

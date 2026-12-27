@@ -1,6 +1,7 @@
 import {
   matchRelayQuotaFailureMessage, relayQuotaFailureInMessage, relayQuotaFailureMessages,
 } from '../relay-quota-failure'
+import { classifyNetworkFailure, networkFailureCode, networkFailureMessages } from '../network-failure'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode } from './types'
 
@@ -11,6 +12,16 @@ export function runtimeError(code: NativeChatErrorCode): NativeChatAdapterError 
   })
 }
 
+/**
+ * Whether this computer has no network at all. A name that cannot be resolved or a refused
+ * connection can just as well be the other side, and switching networks is over in a moment.
+ */
+function isOffline(error: unknown): boolean {
+  if (classifyNetworkFailure(error) !== 'offline') return false
+  const noted = error && typeof error === 'object' && 'failureCode' in error ? error.failureCode : undefined
+  return (noted ?? networkFailureCode(error)) !== 'ERR_NETWORK_CHANGED'
+}
+
 // No raw backend message, cause, status payload, group name or storage warning
 // may survive this boundary, even on an explicitly customerSafe error.
 export function safeAccountError(error: unknown): NativeChatAdapterError {
@@ -19,6 +30,12 @@ export function safeAccountError(error: unknown): NativeChatAdapterError {
   if (code === 'STALE' || code === 'BUSY' || /账号(?:刚刚|已)切换/.test(message)) return runtimeError('ACCOUNT_SWITCHED')
   if (code === 'SIGNED_OUT' || code === 'UNAUTHORIZED' || /请先登录|登录已失效|请重新登录/.test(message)) {
     return runtimeError('UNAUTHENTICATED')
+  }
+  if (isOffline(error)) {
+    // Also the message of the error: whoever wraps it once more has to recognise it.
+    return new NativeChatAdapterError('NETWORK_ERROR', networkFailureMessages.offline, {
+      customerMessage: networkFailureMessages.offline, retryable: true, actionHint: 'retry',
+    })
   }
   const quota = matchRelayQuotaFailureMessage(message) ?? relayQuotaFailureInMessage(message)
   const normalized = mapErrorToNativeChatError(error, { fallbackCode: 'PROVIDER_UNAVAILABLE' })

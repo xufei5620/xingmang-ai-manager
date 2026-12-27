@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { networkFailureMessages } from '../network-failure'
 import type { ChatDomainEvent, ChatErrorCode } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
 import { NativeChatIndexError } from './service-index-codec'
@@ -10,6 +11,12 @@ export type ChatFailure = UiDomainError<ChatErrorCode>
 export function failure(code: ChatErrorCode, message?: string): ChatFailure {
   const error = toChatUiError(mapErrorToNativeChatError({ code }))
   return message ? { ...error, customerMessage: message } : error
+}
+
+/** Only for a message that has provably not been handed to a tool, or a conversation that could not be opened for one. */
+export function describeUnsent(error: ChatFailure): ChatFailure {
+  return error.customerMessage === networkFailureMessages.offline
+    ? { ...error, customerMessage: '网络断了，没有发出去。连上网后再试。' } : error
 }
 
 export class ServiceFault extends Error {
