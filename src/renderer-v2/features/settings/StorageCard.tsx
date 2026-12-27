@@ -75,7 +75,6 @@ export interface StorageCardViewProps {
   onClean: (target: StorageCleanTarget) => void
   /** 「清理旧备份」先弹确认框，由外面开。 */
   onAskBackupCleanup: () => void
-  notice?: ReactNode
 }
 
 function CleanButton({ target, label, busy, disabled, onClick }: { target: StorageCleanTarget; label: string; busy: string; disabled: boolean; onClick: () => void }) {
@@ -137,7 +136,6 @@ export function StorageCardView(props: StorageCardViewProps) {
       testId="settings-storage"
     >
       <div className="v2-storage-total" data-testid="settings-storage-total">{storageTotalText(props.reports)}</div>
-      {props.notice && <div className="v2-storage-notice">{props.notice}</div>}
       {storageRows.map((row) => {
         const report = props.reports[row.part]
         return (
@@ -219,6 +217,7 @@ export function StorageCard({ api, active, onBackupsCleaned }: {
   const backupCount = reports.backups?.backupCount ?? 0
   return (
     <>
+      {!askBackups && <div className="v2-settings-failure"><ResultNotice error={operation.error} detail={operation.detail} /></div>}
       <StorageCardView
         reports={reports}
         busy={operation.busy}
@@ -231,7 +230,6 @@ export function StorageCard({ api, active, onBackupsCleaned }: {
         )}
         onClean={clean}
         onAskBackupCleanup={() => setAskBackups(true)}
-        notice={!askBackups && <ResultNotice error={operation.error} detail={operation.detail} />}
       />
       <Dialog
         open={askBackups}

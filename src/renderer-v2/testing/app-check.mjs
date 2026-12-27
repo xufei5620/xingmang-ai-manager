@@ -1038,6 +1038,39 @@ test('the Claude Code commit attribution switch starts off and goes through its 
 })
 
 // 总单 Q4 C5：「给 AI 的长期嘱咐」在工具管理里，走自己那条通道，不走 saveSettings。
+// 0.2.28：红字插在页头下面把整页往下推，鼠标底下就换成了别的开关。
+test('a setting that could not be saved is named without moving the page, and the notice goes with its group', async () => {
+  const page = await open()
+  try {
+    const settings = await openSettingsGroup(page, '外观显示')
+    const row = settings.getByRole('switch', { name: '减少动画' })
+    await row.scrollIntoViewIfNeeded()
+    const was = await row.isChecked()
+    const failing = (method) => page.evaluate((name) => { window.v2Test.fail = name; window.v2Test.failMessage = '配置文件被其他程序占用，请稍后重试。' }, method)
+    await failing('saveSettings')
+    const top = (await row.boundingBox()).y
+    await row.click()
+    const failure = settings.getByRole('alert')
+    await expect(failure).toContainText('「减少动画」未保存：')
+    assert.equal((await row.boundingBox()).y, top)
+    assert.equal(await row.isChecked(), was)
+    // 窗口小、往下翻了也看得到。
+    await page.setViewportSize({ width: 960, height: 560 })
+    await row.scrollIntoViewIfNeeded()
+    await expect(failure).toBeInViewport({ ratio: 1 })
+    // 这一项后来存上了，红字收掉。
+    await failing('')
+    await row.click()
+    await failure.waitFor({ state: 'detached' })
+    await expect(row).toBeChecked({ checked: !was })
+    await failing('saveSettings')
+    await row.click()
+    await failure.waitFor()
+    await settings.getByRole('tab', { name: '启动关闭', exact: true }).click()
+    await failure.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
 test('the standing instructions for the AI save through their own channel and clear again', async () => {
   const page = await open()
   try {
@@ -1064,6 +1097,30 @@ test('the standing instructions for the AI save through their own channel and cl
   } finally { await page.close() }
 })
 
+// 0.2.28：写了还没保存就切到别的分组，那一格卸下，字就没了。
+test('standing instructions typed but not saved survive a visit to another settings group', async () => {
+  const page = await open()
+  try {
+    const settings = await openSettingsGroup(page, '工具管理')
+    const text = settings.getByTestId('settings-standing-instructions-text')
+    const save = settings.getByTestId('settings-standing-instructions-save')
+    await text.fill('先说结论')
+    await openSettingsGroup(page, '外观显示')
+    await openSettingsGroup(page, '工具管理')
+    await expect(text).toHaveValue('先说结论')
+    await expect(save).toBeEnabled()
+    // 存上以后框里跟着存着的那段走，不留旧字。
+    await save.click()
+    await waitForToast(page, '已保存，下次打开工具时生效。')
+    await text.fill('')
+    await save.click()
+    await expect(save).toBeDisabled()
+    await openSettingsGroup(page, '外观显示')
+    await openSettingsGroup(page, '工具管理')
+    await expect(text).toHaveValue('')
+    await clean(page)
+  } finally { await page.close() }
+})
 test('the standing instructions say which tool they could not go into, and why', async () => {
   const page = await open('standingMissed=grok')
   try {
@@ -4504,6 +4561,36 @@ test('a burst of clicks on install starts it once and does not hit the cancel bu
     assert.deepEqual(await calls(), [['installCli', 'grok'], ['cancelCliInstall', 'grok']])
     await page.evaluate(() => window.v2Test.releaseInstall('安装已取消'))
     await cancel.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
+// 0.2.28：装上一个，卡片重排，鼠标没动隔一两秒再点就装上了补位的那个。
+test('clicking the same spot again after an install does not install the card that slid under the pointer', async () => {
+  const page = await open()
+  try {
+    const installs = () => page.evaluate(() => window.v2Test.calls
+      .filter((entry) => /^install(Cli|ExternalClient)$/.test(entry.method)).map((entry) => entry.args[0]))
+    await page.evaluate(() => { window.xingmang.installExternalClient = () => new Promise(() => {}) })
+    const first = page.getByTestId('tool-claudeDesktop-primary')
+    await first.scrollIntoViewIfNeeded()
+    const box = await first.boundingBox()
+    const x = box.x + box.width / 2, y = box.y + box.height / 2
+    const press = async () => { await page.mouse.down(); await page.mouse.up() }
+    const under = () => page.evaluate(([left, top]) => document.elementFromPoint(left, top)?.closest('button')?.dataset.testid ?? null, [x, y])
+    await page.mouse.move(x, y)
+    await press()
+    await expect.poll(under).toBe('tool-grok-primary')
+    await page.waitForTimeout(600)
+    await press()
+    await page.waitForTimeout(400)
+    await press()
+    await page.waitForTimeout(200)
+    assert.deepEqual(await installs(), ['claudeDesktop'])
+    // 真想再装一个：鼠标挪一下回来就行，用键盘也不拦。
+    await page.mouse.move(x - 60, y - 30)
+    await page.mouse.move(x, y)
+    await press()
+    await expect.poll(installs).toEqual(['claudeDesktop', 'grok'])
     await clean(page)
   } finally { await page.close() }
 })
@@ -12307,6 +12394,8 @@ test('a second install while Node.js is still being prepared waits for it instea
     await page.evaluate(() => window.v2Test.holdNextNodeInstall())
     await page.getByTestId('tool-codex-primary').click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installNodeRuntime'))
+    // 装上一个后 Grok 补到鼠标底下，原处接着点不算（0.2.28），真人也得先挪一下。
+    await page.mouse.move(0, 0)
     await page.getByTestId('tool-grok-primary').click()
     await page.getByTestId('tool-row-grok').getByText('正在准备 Node.js 运行环境（1/2）').waitFor()
     await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'installNodeRuntime').length === 2)

@@ -31,9 +31,17 @@ function normalized(text: string): string {
   return text.replace(/\r\n?/g, '\n').trim()
 }
 
+/** 改了还没存的那段话，连同动手改时存着的是哪一段。设置页拿着，切到别的分组再回来还在。 */
+export interface StandingInstructionsDraft {
+  text: string
+  base: string
+}
+
 export function StandingInstructionsField({
   api,
   saved,
+  draft: kept,
+  onDraft,
   busy,
   missedAfterImport,
   save,
@@ -41,6 +49,9 @@ export function StandingInstructionsField({
   api: V2Bridge
   /** 上次存下的那段话（设置里的 standingInstructions），没有给空字符串。 */
   saved: string
+  /** 改了还没存的；null = 没动过，框里就是存着的那段。 */
+  draft: StandingInstructionsDraft | null
+  onDraft: (draft: StandingInstructionsDraft | null) => void
   /** 设置页别的动作正在跑：保存按钮先灰着，跟这一页别的开关一样。 */
   busy: boolean
   /** 「迁移到新电脑」导入的嘱咐有工具没写上：跟这里保存时一样列出来。 */
@@ -48,18 +59,12 @@ export function StandingInstructionsField({
   /** 交给设置页的 operation.execute 跑，失败照这一页的红条报；成功回来的结果在这里画。 */
   save: (run: () => Promise<SaveResult>, done: (result: SaveResult) => string | null) => void
 }) {
-  const [draft, setDraft] = useState(saved)
+  // 设置读回来或者别处改了以后跟上；客户正在改的不覆盖。
+  const draft = kept && (kept.base === saved || normalized(kept.text) !== normalized(kept.base)) ? kept.text : saved
   const [missed, setMissed] = useState<string[]>(missedAfterImport?.lines ?? [])
   useEffect(() => {
     if (missedAfterImport) setMissed(missedAfterImport.lines)
   }, [missedAfterImport])
-  // 设置读回来或者别处改了以后跟上；客户正在改的不覆盖。
-  const [base, setBase] = useState(saved)
-  useEffect(() => {
-    if (saved === base) return
-    setDraft((current) => (normalized(current) === normalized(base) ? saved : current))
-    setBase(saved)
-  }, [saved, base])
   const length = [...draft.replace(/\r\n?/g, '\n').trim()].length
   const tooLong = length > standingInstructionsMaxLength
   const unchanged = normalized(draft) === normalized(saved)
@@ -71,7 +76,7 @@ export function StandingInstructionsField({
         rows={4}
         value={draft}
         onChange={(event) => {
-          setDraft(event.target.value)
+          onDraft({ text: event.target.value, base: saved })
           setMissed([])
         }}
         error={tooLong ? `最多 ${standingInstructionsMaxLength} 字` : undefined}
@@ -91,7 +96,7 @@ export function StandingInstructionsField({
                 const lines = standingInstructionsMissedLines(result)
                 setMissed(lines)
                 const wrote = result.tools.some((tool) => tool.outcome !== 'skipped' && tool.outcome !== 'failed')
-                if (wrote) setDraft(result.text)
+                if (wrote) onDraft(null)
                 if (!wrote) return null
                 return result.text ? standingInstructionsSavedText : standingInstructionsClearedText
               },

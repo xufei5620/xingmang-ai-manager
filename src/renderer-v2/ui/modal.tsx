@@ -48,6 +48,23 @@ function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialF
   const current = useRef({ onClose, dirty, busy, confirmDiscard }); current.current = { onClose, dirty, busy, confirmDiscard };
   const modal = kind === 'dialog'; const setNode = useCallback((node: HTMLElement | null) => { ref.current = node; }, []);
   const pendingAfter = useRef<(() => void) | null>(null);
+  // The second click of the double click that opened this dialog (or closed the one above it) lands
+  // wherever the pointer already was: outside, where it used to close the dialog again before anyone saw
+  // it, or on a button inside. A run of clicks that did not start in this dialog is not meant for it.
+  const ownPresses = useRef(false);
+  const straysIn = useCallback((event: { detail: number; target: EventTarget | null }) => event.detail > 1 && !ownPresses.current
+    && event.target instanceof Element && event.target.closest('dialog') === ref.current, []);
+  useLayoutEffect(() => {
+    if (!open || !modal) return;
+    ownPresses.current = false;
+    const track = (event: MouseEvent) => {
+      if (event.detail <= 1) ownPresses.current = event.target instanceof Element && event.target.closest('dialog') === ref.current;
+      // Keep the caret in the field the dialog has just focused.
+      else if (straysIn(event)) event.preventDefault();
+    };
+    document.addEventListener('mousedown', track, true);
+    return () => document.removeEventListener('mousedown', track, true);
+  }, [open, modal, straysIn]);
   const requestClose = useCallback((after?: () => void) => {
     if (current.current.busy) return;
     if (!current.current.dirty) { current.current.onClose(); after?.(); }
@@ -216,10 +233,13 @@ function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialF
   if (!modal) return <div ref={setNode} role={exiting ? undefined : 'dialog'} className={className} data-testid={exiting ? undefined : testId} data-exiting={exiting ? 'true' : undefined} aria-hidden={exiting ? 'true' : undefined} tabIndex={-1} aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined}>{provided}</div>;
   return <dialog ref={setNode} className={className} data-testid={exiting ? undefined : testId} data-exiting={exiting ? 'true' : undefined} aria-hidden={exiting ? 'true' : undefined} tabIndex={-1} aria-modal={exiting ? undefined : 'true'} aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined} onCancel={event => { event.preventDefault(); if (confirmDiscard) cancelDiscard(); else requestClose(); }} onPointerDown={event => {
     backdropDown.current = event.target === event.currentTarget && !busy && outsideDialogBounds(event.currentTarget, event.clientX, event.clientY);
+  }} onClickCapture={event => {
+    if (straysIn(event)) { event.preventDefault(); event.stopPropagation(); }
   }} onClick={event => {
     const startedOutside = backdropDown.current;
     backdropDown.current = false;
-    if (!startedOutside || event.target !== event.currentTarget || busy) return;
+    // Nor does the second click of a double click inside: the first may have swapped in a shorter step.
+    if (!startedOutside || event.detail > 1 || event.target !== event.currentTarget || busy) return;
     if (outsideDialogBounds(event.currentTarget, event.clientX, event.clientY)) requestClose();
   }} onKeyDown={event => {
     // Chromium lets a page veto only so many Esc close requests in a row; past that the cancel event
