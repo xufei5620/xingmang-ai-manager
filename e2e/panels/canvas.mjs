@@ -48,6 +48,59 @@ export default function register({ check, open }) {
     assert.equal(await page.getByRole('button', { name: '撤销' }).getAttribute('aria-disabled'), 'true')
   })
 
+  check('a text box opens for typing when the mouse slips a pixel during a double click, at any zoom', async (page) => {
+    await openBoard()
+    const slip = async (id, distance) => {
+      const at = await middle(node(page, id))
+      await page.mouse.click(at.x, at.y)
+      await page.mouse.down({ clickCount: 2 })
+      await page.mouse.move(at.x + distance, at.y)
+      await page.mouse.up({ clickCount: 2 })
+    }
+    const typing = node(page, 'text').locator('textarea')
+    for (const zoom of [undefined, '放大', '缩小', '缩小']) {
+      if (zoom) {
+        const before = (await worldOf(page)).scale
+        await page.getByRole('button', { name: zoom, exact: true }).click()
+        await page.waitForFunction((scale) => new DOMMatrix(document.querySelector('.canvas-world').style.transform).a !== scale, before)
+        await page.waitForFunction(() => document.querySelector('.canvas-world').className === 'canvas-world')
+      }
+      const place = await placeOf(page, 'text')
+      await slip('text', 2)
+      await typing.waitFor()
+      assert.deepEqual(await placeOf(page, 'text'), place)
+      await page.keyboard.press('Escape')
+      await typing.waitFor({ state: 'detached' })
+    }
+    assert.equal(await page.getByRole('button', { name: '撤销' }).getAttribute('aria-disabled'), 'true')
+  })
+
+  check('a drag counts from where the mouse went down, and a quick flick is not lost', async (page) => {
+    await openBoard()
+    const start = await placeOf(page, 'product')
+    const from = await middle(node(page, 'product'))
+    await page.mouse.move(from.x, from.y)
+    await page.mouse.down()
+    for (const distance of [1, 2]) {
+      await page.mouse.move(from.x + distance, from.y)
+      assert.equal((await placeOf(page, 'product')).x, start.x)
+    }
+    await page.mouse.move(from.x + 3, from.y)
+    assert.equal((await placeOf(page, 'product')).x, start.x + 3)
+    await page.mouse.up()
+    assert.equal((await placeOf(page, 'product')).x, start.x + 3)
+    await page.keyboard.press('Control+z')
+
+    // 一下甩到窗口外面再松手，也算到松手的地方。
+    await page.mouse.move(from.x, from.y)
+    await page.mouse.down()
+    await page.mouse.move(from.x + 200, from.y)
+    const outside = await page.evaluate(() => innerHeight + 40)
+    await page.mouse.move(from.x + 200, outside)
+    await page.mouse.up()
+    assert.equal((await placeOf(page, 'product')).x, start.x + 200)
+  })
+
   check('canvas lines connect, refuse to go in circles, and can be deleted', async (page) => {
     await openBoard()
     const before = await lineCount(page)
