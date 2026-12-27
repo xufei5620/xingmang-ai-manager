@@ -326,7 +326,11 @@ test('the 1.0 test packages leave the machine that builds them only locked and o
   const { steps } = testBuild.jobs.macos
   const onRequest = "${{ github.event_name == 'workflow_dispatch' && inputs.handover_key != '' }}"
   const lock = steps.findIndex((step) => String(step.run || '').includes('scripts/lock-test-package.cjs'))
-  assert.equal(steps[lock].run, 'node scripts/lock-test-package.cjs "release-free-ci-$VERSION" output/locked')
+  assert.deepEqual(steps[lock].run.trim().split('\n'), [
+    'node --test scripts/lock-test-package.test.cjs',
+    'node scripts/lock-test-package.cjs "release-free-ci-$VERSION" output/locked',
+    'shasum -a 256 output/locked/*-locked.dmg',
+  ])
   // 公钥走环境变量，不拼进命令。
   assert.deepEqual(steps[lock].env, { HANDOVER_KEY: '${{ inputs.handover_key }}' })
   assert.equal(testBuild.on.workflow_dispatch.inputs.handover_key.default, '')

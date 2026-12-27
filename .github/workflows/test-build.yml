@@ -277,7 +277,11 @@ jobs:
         timeout-minutes: 15
         env:
           HANDOVER_KEY: ${{ inputs.handover_key }}
-        run: node scripts/lock-test-package.cjs "release-free-ci-$VERSION" output/locked
+        # 先在这台 Mac 上真锁一份、不对的密码打不开，再锁真的；指纹打进日志，拿到的人好核对。
+        run: |
+          node --test scripts/lock-test-package.test.cjs
+          node scripts/lock-test-package.cjs "release-free-ci-$VERSION" output/locked
+          shasum -a 256 output/locked/*-locked.dmg
       - name: Hand over the locked Mac packages
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.handover_key != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
