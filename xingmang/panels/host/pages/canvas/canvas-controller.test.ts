@@ -1264,6 +1264,20 @@ describe('canvas controller, paid work on a board', () => {
     expect(texts()).toEqual(['描述太长了，连着的文字和这里写的合起来最多 8000 字。'])
   })
 
+  it('says on the board and in the message that a picture is paid for and only needs storing', async () => {
+    const { fake, texts, controller, nodes, projectId } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'unsaved' })
+    expect(nodes()[0]).toMatchObject({ state: 'unconfirmed', unsaved: true })
+    await controller.board.checkNode(nodes()[0].id)
+    expect(texts().at(-1)).toBe('图片没有存下来。已经生成并扣费，重新保存不会再扣。')
+    // 画布文件里不多出老版本不认得的一项。
+    await controller.board.retrySave()
+    expect(fake.service.saveProject.mock.lastCall![0]).toMatchObject({ projectId, document: { nodes: [expect.not.objectContaining({ unsaved: true })] } })
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'made' })
+    expect(nodes()[0]).toMatchObject({ state: undefined, unsaved: undefined, assetId: 'made' })
+  })
+
   it('checks without paying, and pays again only after the customer insists', async () => {
     const { fake, toasts, controller, nodes, projectId } = await openWithBoard()
     await controller.board.generate(draw)

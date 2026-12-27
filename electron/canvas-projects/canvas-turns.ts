@@ -120,7 +120,7 @@ export const outputMessages = {
   stopped: '已停止。',
   neverSent: '这次没有发出去。',
   unconfirmed: '发出去了，但没有拿到结果，可能已扣费。请先核对，不要急着重做。',
-  unsaved: '图已经做好，还没有存进素材文件夹。请稍后再点一次，会重新保存，不会再扣费。',
+  unsaved: '图片没有存下来。已经生成并扣费，重新保存不会再扣。',
   failed: '没有做出来，请稍后再试。',
   recordMissing: '这一次的记录没有读出来。',
 } as const

@@ -93,6 +93,9 @@ function installFakeBridge() {
           listTurns: async () => ok([]),
           listTemplates: async () => ok([]),
           listAssets: async () => ok({ assets: [] }),
+          getAssetImage: async ({ assetId }) => disk.picturesElsewhere
+            ? fail('PICTURE_ELSEWHERE', '图片在原来的素材文件夹里，接上那块硬盘后再试。')
+            : ok({ assetId, dataUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=', width: 240, height: 180 }),
           createProject: writing(async ({ name }) => {
             const project = { projectId: crypto.randomUUID(), place: disk.place, name: name ?? `画布 ${disk.projects.length + 1}`, updatedAt: new Date().toISOString(), document: { nodes: [], edges: [] } }
             change({ projects: [...disk.projects, project] })
@@ -657,6 +660,26 @@ export default function register({ check, open }) {
     }
     assert.equal((await called(page, 'generateImages')).length, 3)
     assert.equal(await paidFor(page), 0)
+  })
+
+  check('a picture left on the old drive says so on the board, and comes up by itself when the drive is back', async (page) => {
+    const place = 'C 盘 · 星芒AI素材'
+    const node = { kind: 'image', y: 0, width: 240, height: 180, assetId: 'left' }
+    await openHost(page, { picturesElsewhere: true, projects: [{ projectId: 'b1', place, name: '海报', updatedAt: '2026-12-26T02:00:00.000Z', document: { nodes: [{ ...node, id: 'n1', title: '左', x: 0 }, { ...node, id: 'n2', title: '小', x: 400, width: 120, height: 90 }], edges: [] } }] })
+    await openCanvas(page)
+    await cards(page).first().click()
+    const said = page.locator('[data-node]', { hasText: '图片在原来的素材文件夹里' })
+    await said.first().waitFor()
+    assert.equal(await said.count(), 2)
+    // 说的话要整句看得见，不能出格。
+    assert.equal(await said.first().locator('.canvas-node-state').evaluate((state) => state.scrollHeight <= state.clientHeight && state.scrollWidth <= state.clientWidth), true)
+
+    await page.evaluate(() => {
+      window.fakeHost.change({ picturesElsewhere: false })
+      window.dispatchEvent(new Event('focus'))
+    })
+    await page.locator('[data-node] .canvas-node-body > img').nth(1).waitFor()
+    assert.equal(await said.count(), 0)
   })
 
   check('messages stay clear of the title, the search box, the save warning and the column in the smallest window', async (page) => {

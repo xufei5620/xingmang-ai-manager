@@ -24,10 +24,15 @@ function NodeState({ node, blocked, onRetry, onCheck }: Pick<BoardNodeHandlers, 
   if (node.state === 'failed') {
     return <span className="canvas-node-state problem"><b>生成失败</b><small>{chargeLabel(node.charge ?? 'unknown')}</small><Button small data-board-control title={spendTitle('重做这一张')} disabled={blocked} onClick={() => once(() => onRetry(node.id))}>重试</Button></span>
   }
+  if (node.state === 'unconfirmed' && node.unsaved) {
+    return <span className="canvas-node-state problem"><b>图片没有存下来</b><small>已经生成并扣费，重新保存不会再扣</small><Button small data-board-control onClick={() => once(() => onCheck(node.id))}>重新保存</Button></span>
+  }
   if (node.state === 'unconfirmed') {
     return <span className="canvas-node-state problem"><b>结果待核对</b><small>可能已扣费，查询不会再扣</small><Button small data-board-control onClick={() => once(() => onCheck(node.id))}>查询结果</Button></span>
   }
   if (node.previewUrl || node.kind === 'audio' || node.state === 'planned') return null
+  if (node.pictureProblem === 'elsewhere') return <span className="canvas-node-state problem"><b>图片在原来的素材文件夹里</b><small>那块硬盘接回来后自动显示</small></span>
+  if (node.pictureProblem === 'missing') return <span className="canvas-node-state problem"><b>没有找到这张图片</b></span>
   return <span className="canvas-node-state"><Icon name={nodeIcons[node.kind]} size={22} />{node.kind === 'video' ? '拖入视频' : '拖入图片，或在下方描述'}</span>
 }
 

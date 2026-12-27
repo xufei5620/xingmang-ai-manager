@@ -1,7 +1,11 @@
 import type { CanvasAssetImage, CanvasAssetImageSize } from '../../../../core/canvas-contract'
+import type { PictureProblem } from '../../../pages/canvas/board/board-model'
 
 const together = 3
 const announceDelay = 30
+/** 在原来那块硬盘上的，隔多久看一眼接回来没有。一直没有就越看越少：每看一遍主进程都要问一次系统。 */
+const firstLook = 30_000
+const longestLook = 10 * 60_000
 const kept: Readonly<Record<CanvasAssetImageSize, number>> = { thumbnail: 1_200, preview: 60 }
 
 export interface CanvasPictures {
@@ -11,16 +15,24 @@ export interface CanvasPictures {
   load(assetId: string, size: CanvasAssetImageSize): Promise<CanvasAssetImage | null>
   /** 没取到的那几张再试一次，例如硬盘重新插上以后。 */
   retryMissing(): void
+  /** 为什么没有取到。还没去取、说不清的回 undefined。 */
+  problem(assetId: string): PictureProblem | undefined
+  /** 客户刚回到窗口里：原来那块硬盘可能接上了，不等到点就看一眼。 */
+  lookAgain(): void
 }
 
 /**
  * 界面拿不到文件，图都要向主进程要。同一张只要一次，一起要的不超过三张，
  * 五百格的画布打开时才不会把主进程堵住。
  */
-export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasAssetImageSize) => Promise<CanvasAssetImage | null>, changed: () => void): CanvasPictures {
+export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasAssetImageSize) => Promise<CanvasAssetImage | PictureProblem | null>, changed: () => void): CanvasPictures {
   const images = { thumbnail: new Map<string, CanvasAssetImage>(), preview: new Map<string, CanvasAssetImage>() }
   const loading = new Map<string, Promise<CanvasAssetImage | null>>()
-  const missing = new Set<string>()
+  const missing = new Map<string, { readonly assetId: string; readonly size: CanvasAssetImageSize; readonly problem?: PictureProblem }>()
+  /** 要重新取的。取回来之前那一格照样写着原来那句话，不闪一下。 */
+  const stale = new Set<string>()
+  let lookTimer: ReturnType<typeof setTimeout> | undefined
+  let nextLook = firstLook
   const waiting: (() => void)[] = []
   let running = 0
   let announcing = false
@@ -62,21 +74,38 @@ export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasA
     const work = (async () => {
       await takeTurn()
       try {
-        const image = await fetchImage(assetId, size)
+        const answer = await fetchImage(assetId, size)
+        const image = typeof answer === 'string' ? null : answer
+        missing.delete(key)
         if (image) keep(size, image)
-        else missing.add(key)
+        else missing.set(key, { assetId, size, ...(typeof answer === 'string' ? { problem: answer } : {}) })
         return image
       } catch {
-        missing.add(key)
+        missing.set(key, { assetId, size })
         return null
       } finally {
         loading.delete(key)
+        stale.delete(key)
         giveTurn()
         announce()
       }
     })()
     loading.set(key, work)
     return work
+  }
+
+  /** 只拿一张去试，取到了再叫别的一起重新取，不会几百张一起问。没取到的排到后面，下回换一张试。 */
+  async function look(): Promise<void> {
+    lookTimer = undefined
+    const waitingFor = [...missing.values()].find(({ problem }) => problem === 'elsewhere')
+    if (!waitingFor) return
+    if (!await load(waitingFor.assetId, waitingFor.size)) {
+      nextLook = Math.min(nextLook * 2, longestLook)
+      return
+    }
+    nextLook = firstLook
+    for (const [key, { problem }] of missing) if (problem === 'elsewhere') stale.add(key)
+    announce()
   }
 
   return {
@@ -89,10 +118,21 @@ export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasA
         images[size].set(assetId, image)
         return image
       }
-      if (!missing.has(`${size}:${assetId}`)) void load(assetId, size)
+      const key = `${size}:${assetId}`
+      const known = missing.get(key)
+      if (!known || stale.has(key)) void load(assetId, size)
+      // 只有还画在界面上的才接着看；每看完一次界面会再画一遍，又到这里。
+      else if (known.problem === 'elsewhere') lookTimer ??= setTimeout(() => void look(), nextLook)
       return undefined
     },
     load,
-    retryMissing: () => missing.clear(),
+    retryMissing: () => { for (const key of missing.keys()) stale.add(key) },
+    problem: (assetId) => missing.get(`thumbnail:${assetId}`)?.problem,
+    lookAgain() {
+      if (lookTimer === undefined) return
+      clearTimeout(lookTimer)
+      nextLook = firstLook
+      void look()
+    },
   }
 }

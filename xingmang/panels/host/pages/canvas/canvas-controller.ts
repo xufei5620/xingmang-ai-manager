@@ -161,7 +161,9 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
 
   const pictures = createCanvasPictures(async (assetId, size) => {
     const result = await ask(() => requireApi().getAssetImage({ assetId, size }))
-    return result.ok ? result.data : null
+    if (result.ok) return result.data
+    const { code } = result.error
+    return code === 'PICTURE_ELSEWHERE' || code === 'FOLDER_NOT_READY' ? 'elsewhere' : code === 'NOT_FOUND' ? 'missing' : null
   }, () => set({}))
   const picture: PictureUrl = (assetId, size = 'thumbnail') => pictures.get(assetId, size)?.dataUrl
 
@@ -683,7 +685,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
 
   function tellIfUnresolved(turn: CanvasTurn, outputId: string): void {
     const output = turn.outputs.find((item) => item.outputId === outputId)
-    if (output?.status === 'unconfirmed' || output?.status === 'unsaved') notify({ text: output.customerMessage ?? '还没有查到结果，稍后再查一次，不会再扣费。' })
+    if (output?.status === 'unconfirmed') notify({ text: output.customerMessage ?? '还没有查到结果，稍后再查一次，不会再扣费。' })
+    if (output?.status === 'unsaved') notify({ text: output.customerMessage ?? '图片没有存下来。已经生成并扣费，重新保存不会再扣。' })
   }
 
   // ---- 生成图片 ----
@@ -1019,7 +1022,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       return () => { listeners.delete(listener) }
     },
     picture,
-    paintBoard: createBoardPainter(picture),
+    paintBoard: createBoardPainter(picture, pictures.problem),
     /** 原图有多大。大图、小图哪一份先到都写着。 */
     describePicture: (assetId: string): PictureSize | undefined => pictures.get(assetId, 'preview') ?? pictures.get(assetId, 'thumbnail') ?? state.edit.local.find((version) => version.assetId === assetId),
     /** 登录的那一份接口。同一个人续期会换一份，换的时候把没存的先存上、漏掉的结果补回来。 */
@@ -1046,6 +1049,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     answerUnresolved,
     setOnline: (online: boolean) => set({ online }),
     flush,
+    lookForPictures: pictures.lookAgain,
     open,
     select: (task: GenerationTask, selection: GenerationSelection) => set({
       selections: { ...state.selections, [task]: settleSelections(state.options, { ...state.selections, [task]: selection })[task] },

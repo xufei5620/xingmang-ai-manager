@@ -268,8 +268,8 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   function applyTo(node: BoardNode, result: NodeResult): void {
     const changed = (Object.keys(result) as (keyof NodeResult)[]).filter((key) => node[key] !== result[key])
     if (changed.length === 0) return
-    // 扣没扣费不进画布文件，重新打开时从生成记录里补回来。光补它不算改过，不能只看了一眼就变成「刚刚编辑」。
-    update((history) => applyResult(history, node.id, result), changed.some((key) => key !== 'charge'))
+    // 扣没扣费、是不是只差存盘不进画布文件，重新打开时从生成记录里补回来。光补它不算改过，不能只看了一眼就变成「刚刚编辑」。
+    update((history) => applyResult(history, node.id, result), changed.some((key) => key !== 'charge' && key !== 'unsaved'))
     if (result.assetId !== undefined) void fitPicture(node.id, result.assetId)
   }
 
@@ -324,7 +324,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     retryNode(nodeId, turn) {
       const [output] = turn.outputs
       if (!output) return
-      update((history) => applyResult(history, nodeId, { state: 'running', charge: undefined, operationId: output.outputId }))
+      update((history) => applyResult(history, nodeId, { state: 'running', charge: undefined, unsaved: undefined, operationId: output.outputId }))
       applyTurn(turns.find(({ turnId }) => turnId === turn.turnId) ?? turn)
       void save()
     },
@@ -342,7 +342,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
       }
       // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。也按没查清算，再做之前会先问客户。
       for (const node of snapshot.history.present.nodes) {
-        if (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId))) applyTo(node, { state: 'unconfirmed', charge: undefined })
+        if (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId))) applyTo(node, { state: 'unconfirmed', charge: undefined, unsaved: undefined })
       }
     },
     findTurn(nodeId) {
