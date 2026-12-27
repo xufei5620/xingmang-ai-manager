@@ -7,6 +7,9 @@ interface Tooltip {
   top: number
 }
 
+/** 开着作品时名字写在图标上方（works.css）。窗口矮时最顶上那颗离窗口边太近，往下让一点，不然正好贴边。 */
+const highestMiddle = 36
+
 /** 左侧栏收成图标以后，指到哪个就说它叫什么。 */
 export function useSidebarTooltip(enabled: boolean) {
   const overlayRoot = useContext(OverlayRootContext)
@@ -16,7 +19,8 @@ export function useSidebarTooltip(enabled: boolean) {
     const item = target instanceof Element ? target.closest<HTMLElement>('[data-tip]') : null
     if (!enabled || !item || !overlayRoot || (keyboardOnly && !item.matches(':focus-visible'))) return setTooltip(null)
     const box = item.getBoundingClientRect()
-    setTooltip({ text: item.dataset.tip ?? '', top: box.top + box.height / 2 - overlayRoot.getBoundingClientRect().top })
+    const middle = box.top + box.height / 2 - overlayRoot.getBoundingClientRect().top
+    setTooltip({ text: item.dataset.tip ?? '', top: Math.max(highestMiddle, middle) })
   }
 
   const element = enabled && tooltip && overlayRoot

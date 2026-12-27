@@ -286,7 +286,7 @@ export default function register({ check, open }) {
         const { left, right, top, bottom, cut } = await tipPlace()
         const slotLeft = await page.locator('.works-slot').evaluate((element) => element.getBoundingClientRect().left)
         const name = `${await icon.getAttribute('data-tip')} at ${size.width}`
-        assert.ok(left >= 0 && top >= 0 && bottom <= size.height, `${name} is inside the window`)
+        assert.ok(left >= 0 && top >= 0 && bottom <= size.height, `${name} is inside the window, not at ${JSON.stringify({ left, top, bottom })}`)
         assert.ok(right <= slotLeft, `${name} ends at ${right}, the work starts at ${slotLeft}`)
         assert.equal(cut, false, `${name} is shown whole`)
       }

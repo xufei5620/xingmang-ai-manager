@@ -909,6 +909,7 @@ describe('automatic work', () => {
     const waiting = [8, 8].map((unitCount) => f.desk.generate(7, automatic(f, runId, { unitCount }), send))
     const settled = Promise.allSettled(waiting)
     await Promise.race([called, settled])
+    expect(f.wait).toHaveBeenCalled()
     await f.desk.stopRun(7, runId)
     expect((await settled).map((item) => item.status)).toEqual(['rejected', 'rejected'])
     await expect(f.desk.generate(7, automatic(f, runId), send)).rejects.toMatchObject({ kind: 'stopped' })
