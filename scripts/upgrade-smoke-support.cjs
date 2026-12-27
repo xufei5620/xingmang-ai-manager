@@ -421,6 +421,31 @@ async function waitForHostsBlock(hosts, { resolvesOutward, retry, sleep, budgetM
   }
 }
 
+/**
+ * Writes a file the installer just laid down, once nothing else holds it open.
+ * Windows answers EBUSY while another program reads a file without sharing it,
+ * and a runner still reads (most likely scans) a fresh executable after the
+ * installer has exited: run 52125538665 found it held 17 seconds after the
+ * install began, one try and out. Only that answer is asked again; any other
+ * failure, and a file still held after `budgetMs`, fails the run as before.
+ */
+async function writeWhenReleased(filePath, content, { write, sleep, budgetMs, pollMs, now = Date.now }) {
+  const started = now()
+  for (let retries = 0; ; retries += 1) {
+    try {
+      write(filePath, content)
+      return { retries, elapsedMs: now() - started }
+    } catch (error) {
+      if (error?.code !== 'EBUSY') throw error
+      const elapsedMs = now() - started
+      if (elapsedMs >= budgetMs) {
+        throw new Error(`${filePath} 一直被别的程序占着，试了 ${retries + 1} 遍、等了 ${Math.round(elapsedMs / 1000)} 秒，改不了`, { cause: error })
+      }
+    }
+    await sleep(pollMs)
+  }
+}
+
 function readVersionField(text, field) {
   try {
     const value = JSON.parse(String(text))
@@ -628,4 +653,5 @@ module.exports = {
   sha512Base64,
   swapAsarText,
   waitForHostsBlock,
+  writeWhenReleased,
 }
