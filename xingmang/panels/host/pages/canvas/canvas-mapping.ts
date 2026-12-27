@@ -77,6 +77,11 @@ export function toClassicBoards(classic: readonly CanvasClassicProjectSummary[],
     .map(({ classicId, name, updatedAt, nodeCount }) => ({ id: classicId, name, nodeCount, editedLabel: describeDay(updatedAt, now) }))
 }
 
+/** 盘上存的就是交出去的那一份，字段顺序也一样，写成字比最省事。 */
+export function isSameDocument(left: CanvasBoardDocument, right: CanvasBoardDocument | undefined): boolean {
+  return left === right || (right !== undefined && JSON.stringify(left) === JSON.stringify(right))
+}
+
 export function toBoardDocument({ nodes, edges }: CanvasBoardDocument): BoardDocument {
   return { nodes: nodes.map((node) => ({ ...node })), edges: edges.map((edge) => ({ ...edge })) }
 }

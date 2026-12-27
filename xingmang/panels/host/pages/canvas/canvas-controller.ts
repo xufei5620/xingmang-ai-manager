@@ -262,14 +262,16 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     return unsaved.length === state.unsaved.length && unsaved.every((board, index) => board === state.unsaved[index]) ? state.unsaved : unsaved
   }
 
+  function refreshBoardTurns(projectId: string, board: BoardSession): Promise<boolean> {
+    const before = board.turns()
+    return load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, before), true)
+  }
+
   /** 接口断过一次，中间的事件收不到，打开着的都重新对一遍。 */
   async function refreshTurns(): Promise<void> {
     await Promise.all([
       ...(['image', 'edit', 'kit'] as const).filter((place) => state.turns[place].length > 0).map((place) => loadTurns(place, true)),
-      ...[...sessions].map(([projectId, board]) => {
-        const before = board.turns()
-        return load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, before), true)
-      }),
+      ...[...sessions].map(([projectId, board]) => refreshBoardTurns(projectId, board)),
     ])
     for (const board of openBoards()) await board.flush()
   }
@@ -535,7 +537,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       // 先存完再删，点「撤销」拿回来的才是全的。
       if (current.isEmpty()) current.close()
       // 盘上是另一份的，删的只是手上这张：先另存出来再删，不能把客户没看过的那份删掉。
-      else if (!await current.save() && current.read().saveProblem === 'changed-elsewhere' && !await saveApart(current)) return explainUnsaved(current)
+      // 盘上有它、内容却没存进去的不删，留在手上，说清楚为什么。
+      else if (!await current.save() && !(current.read().saveProblem === 'changed-elsewhere' && await saveApart(current)) && current.read().projectId) return explainUnsaved(current)
       const { projectId } = current.read()
       if (!projectId) {
         if (session === current) session = undefined
@@ -556,10 +559,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         if (session === current) session = undefined
         set({ section: 'all', board: session?.read(), unsaved: listUnsaved(), projects: state.projects.filter((project) => project.projectId !== projectId) })
         void loadClassic()
-        notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => void load((latest) => latest.restoreProject({ projectId }), () => {
-          void loadProjects()
-          void loadClassic()
-        }) })
+        notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => void bringBack(current, projectId) })
       })
     },
     async generate({ prompt, linkedTexts, task, referenceAssetIds, targetId, fromIds, center }: BoardGenerateRequest) {
@@ -627,6 +627,17 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       if (new Set(assetIds).size > 100) notify({ text: '一次最多导出 100 张，先导出前 100 张。' })
       await download(assetIds)
     },
+  }
+
+  /** 撤销删除：重新打开的是手上那一份，删的那会儿又落下的一笔也在。盘上的没拿回来，就重新存一份。 */
+  async function bringBack(board: BoardSession, projectId: string): Promise<void> {
+    const restored = await load((current) => current.restoreProject({ projectId }), () => undefined)
+    sessions.set(projectId, board)
+    openSession(board)
+    await board.reopen(restored)
+    void refreshBoardTurns(board.read().projectId ?? projectId, board)
+    void loadProjects()
+    void loadClassic()
   }
 
   function tellIfUnresolved(turn: CanvasTurn, outputId: string): void {

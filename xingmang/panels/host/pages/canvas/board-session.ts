@@ -1,10 +1,12 @@
-import type { CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
+import type { CanvasBoardDocument, CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
 import type { SaveProblem } from '../../../pages/canvas/board/BoardHeader'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory, type NodeResult } from '../../../pages/canvas/board/board-history'
 import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, scaledHeight, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
-import { ask, findOperationNode, findOutput, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
+import { ask, findOperationNode, findOutput, isSameDocument, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
+const changedElsewhere = { code: 'CHANGED_ELSEWHERE', customerMessage: '文件夹里已经有另一份，这次没有存。' }
+
 /** 还没存过的叫这个，存的时候由主进程取一个不重的名字。 */
 const unnamed = '新画布'
 
@@ -46,6 +48,8 @@ export interface BoardSession {
   saveApart(name: string): Promise<string | null>
   /** 有没存的才存。空的新画布不会因为它建出文件来。 */
   flush(): Promise<void>
+  /** 跟盘上那份对一遍再接着存：没有它就另建一份；是别的样子就不盖，算没存上。 */
+  recheck(): Promise<void>
   /** 交回有几张放不下。 */
   place(placement: Omit<PicturePlacement, 'pictures'> & { readonly pictures: readonly NewPicture[] }): number
   /** 登记好的一轮放上画布：每张图一格。交回有几张放不下。 */
@@ -59,6 +63,8 @@ export interface BoardSession {
   findTurn(nodeId: string): { readonly turn: CanvasTurn; readonly outputId: string } | null
   /** 删掉以后不再存，不然刚删的又写回去。 */
   close(): void
+  /** 删掉又撤销：用手上这一份接着画。`onDisk` 是盘上那份拿回来了没有。 */
+  reopen(onDisk: boolean): Promise<void>
 }
 
 /**
@@ -71,6 +77,8 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     history: startHistory(opened ? toBoardDocument(opened.document) : emptyBoard),
   }
   let revision = opened?.revision ?? 0
+  /** 盘上那份应该是什么样：上次读到、或者上次存成的。 */
+  let stored = opened?.document
   let dirty = false
   let writing = false
   let failure: string | undefined
@@ -124,6 +132,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     writing = false
     if (saved.ok) {
       revision = saved.data.revision
+      stored = document
       failure = undefined
       // 没有要改的也说一声：外面数着还有几个没存上的。
       set({ saveProblem: undefined })
@@ -136,6 +145,32 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       return writeOnce(true)
     }
     return noteFailure(saved.error)
+  }
+
+  /**
+   * 盘上那份还是不是上次存的那一份。编号一样、内容不一样的是以前的备份，或者别处改过的。
+   * 一时读不出来跟没有它是两回事，不能因为这个多建一份。
+   */
+  async function compare(projectId: string): Promise<'same' | 'other' | 'missing' | 'unreadable'> {
+    const read = await ask(() => options.api().openProject({ projectId }))
+    if (!read.ok) return read.error.code === 'NOT_FOUND' ? 'missing' : 'unreadable'
+    if (!isSameDocument(read.data.document, stored)) return 'other'
+    // 只改过名字、删了又拿回来的，内容没变，接着它的次数往下存。
+    revision = read.data.revision
+    return 'same'
+  }
+
+  async function recheck(): Promise<void> {
+    const { projectId } = snapshot
+    if (closed || !projectId) return
+    const found = await compare(projectId)
+    if (found === 'other') {
+      dirty = true
+      noteFailure(changedElsewhere)
+      return
+    }
+    if (found === 'missing' && snapshot.history.present.nodes.length > 0) dirty = true
+    if (dirty) await writeOnce()
   }
 
   /** 排到自己时要是已经存上了（文件夹又换回来了），就不用再多一张。 */
@@ -224,6 +259,7 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       if (dirty) await save()
       else await queue
     },
+    recheck: () => enqueue(recheck),
     place(placement) {
       const left = placement.pictures.length - countFitting(snapshot.history.present, placement)
       update((history) => record(history, placePictures(history.present, placement, () => crypto.randomUUID())))
@@ -266,6 +302,11 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
       closed = true
       if (timer !== undefined) clearTimeout(timer)
       timer = undefined
+    },
+    reopen(onDisk) {
+      closed = false
+      if (!onDisk) dirty = true
+      return enqueue(recheck)
     },
   }
 }
