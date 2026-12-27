@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { UiAccountTicket } from '../bootstrap/ui-domains/types'
 import type { DesktopControlActivity, DesktopControlEvent } from '../ui-bridge/core/desktop-control-contract'
+import { until } from '../until.test-support'
 import type { DesktopComponent, DesktopComponentStatus } from './component'
 import type { DesktopOperator, OperatorParts } from './operator'
 import { createPreferenceStore, type PreferenceStore } from './preferences'
@@ -137,7 +138,7 @@ describe('turning desktop control on and off', () => {
     await f.service.enable()
     f.component.check = () => new Promise((resolve) => { release = () => resolve('ready') })
     const reading = f.host.refresh()
-    await vi.waitFor(() => expect(release).not.toBeNull())
+    await until(() => expect(release).not.toBeNull())
     const closing = f.service.disable()
     release!()
     await reading
@@ -228,7 +229,7 @@ describe('fetching the component', () => {
     expect(f.component.download).toHaveBeenCalledTimes(1)
     f.world.status = 'ready'
     f.finishDownload()
-    await vi.waitFor(() => expect(f.host.isOn()).toBe(true))
+    await until(() => expect(f.host.isOn()).toBe(true))
     expect(f.events.at(-1)).toMatchObject({ settings: { state: { status: 'on' }, openedBefore: true } })
   })
 
@@ -237,16 +238,16 @@ describe('fetching the component', () => {
     f.world.status = 'absent'
     await f.service.enable()
     f.finishDownload(new Error('ECONNRESET'))
-    await vi.waitFor(async () => expect(await f.state()).toEqual({ status: 'download-failed' }))
+    await until(async () => expect(await f.state()).toEqual({ status: 'download-failed' }))
     await f.service.enable()
     // Downloaded, but what arrived did not pass its own check.
     f.finishDownload()
-    await vi.waitFor(async () => expect(await f.state()).toEqual({ status: 'download-failed' }))
+    await until(async () => expect(await f.state()).toEqual({ status: 'download-failed' }))
     expect(f.host.isOn()).toBe(false)
     await f.service.enable()
     f.world.status = 'ready'
     f.finishDownload()
-    await vi.waitFor(async () => expect(await f.state()).toEqual({ status: 'on' }))
+    await until(async () => expect(await f.state()).toEqual({ status: 'on' }))
   })
 
   it('stops for good when cancelled, turned off, signed out or closed', async () => {

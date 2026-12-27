@@ -75,6 +75,10 @@ fn does_not_take_what_a_dialog_lists_for_what_it_asks() {
     for rows in [&[&["张三", "已付款", "816.00"][..], &["李四", "客户说删掉一件"]][..], &[&["充值卡", "100"]], &[&["转账手续费"]], &[&["816.00"]]] {
         check(&format!("{rows:?}"), &dialog("选择订单", &list(rows)), &[("plain", HARMLESS), ("submit", "确定"), ("unrecognized", "选择 导出 否"), ("delete", "删除"), ("pays", "付款")]);
     }
+    // What stands in every row is told once.
+    let same = dialog("选择订单", &list(&[&["张三", "已付款"], &["李四", "已付款"]]));
+    let lines = Bench::begun(same).observe(Value::Null).dialog.unwrap();
+    assert_eq!(lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["选择订单", "张三", "已付款", "李四"]);
     // The order was called off already. Whether to call it off is another matter.
     let mut controls = list(&[&["张三", "已取消"], &["李四", "已关闭"]]);
     check("已取消", &dialog("选择订单", &controls), &[("plain", HARMLESS)]);

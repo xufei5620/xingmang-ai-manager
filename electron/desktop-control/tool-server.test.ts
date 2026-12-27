@@ -1,5 +1,6 @@
 import http from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { until } from '../until.test-support'
 import { desktopInputLimits, parseDesktopToolInput, type DesktopToolName } from './action-input'
 import { startDesktopToolServer, type DesktopToolServer, type DesktopToolServerOptions } from './tool-server'
 import { buildDesktopTools, desktopToolInstructions, desktopToolLabels, resolveDesktopTool } from './tool-definitions'
@@ -154,21 +155,21 @@ describe('talking to the command line tools', () => {
       method: 'POST', signal: leaving.signal, headers: { 'content-type': 'application/json', authorization: `Bearer ${server.token}` },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'desktop_look' } }),
     }).then((response) => response.text()).catch(() => 'left')
-    await vi.waitFor(() => expect(signals).toHaveLength(2))
+    await until(() => expect(signals).toHaveLength(2))
     leaving.abort()
     expect(await left).toBe('left')
-    await vi.waitFor(() => expect(signals[1].aborted).toBe(true))
+    await until(() => expect(signals[1].aborted).toBe(true))
   })
 
   it('cuts off calls that are still waiting when it is closed', async () => {
     const signals: AbortSignal[] = []
     const { server } = await start({ call: (_name, _input, signal) => { signals.push(signal); return new Promise(() => undefined) } })
     const waiting = ask(server, 'tools/call', { name: 'desktop_look' }).catch(() => 'cut')
-    await vi.waitFor(() => expect(signals).toHaveLength(1))
+    await until(() => expect(signals).toHaveLength(1))
     await server.close()
     expect(await waiting).toBe('cut')
     // The closed connection is reported a moment after close() returns.
-    await vi.waitFor(() => expect(signals[0].aborted).toBe(true))
+    await until(() => expect(signals[0].aborted).toBe(true))
     await expect(send(server)).rejects.toThrow()
   })
 })

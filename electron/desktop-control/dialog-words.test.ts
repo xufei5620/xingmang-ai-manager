@@ -79,7 +79,7 @@ describe('what a dialog says', () => {
     expect(risks(['title', '付款单录入'], ['field', '收款人'], ['data', '张三'])).toEqual(['payment', null])
     expect(risks(['title', '现在付款吗？'], ['field', '收款人'], ['data', '张三'])).toEqual(['payment', 'payment'])
     expect(['付款记录', '新增付款单', 'Payment history'].map((title) => risks(['title', title], ['data', '张三'])[1])).toEqual([null, null, null])
-    expect(['支付订单', '确认付款', '确认付款单', '审核付款单', '付款单位', '付款'].map((title) => risks(['title', title], ['data', '张三'])[1])).toEqual(Array.from({ length: 6 }, () => 'payment'))
+    expect(['支付订单', '确认付款', '确认付款单', '立即付款单', '审核付款单', '付款单位', '付款'].map((title) => risks(['title', title], ['data', '张三'])[1])).toEqual(Array.from({ length: 7 }, () => 'payment'))
     expect(risks(['title', '付款单录入'], ['said', '收款人'])).toEqual(['payment', 'payment'])
     expect(risks(['title', '提示'], ['shown', '付款'])).toEqual(['payment', null])
     expect(risks(['title', '提示'], ['choice', '立即付款'])).toEqual([null, null])
@@ -106,6 +106,9 @@ describe('what a dialog says', () => {
     expect(asks('刷新', ['title', '提示'], ['choice', '还继续吗'], ['field', '备注'])).toBe(false)
     expect(asks('修改', ['title', '提示'], ['choice', '修改后通知他'], ['field', '备注'])).toBe(true)
     expect(asks('刷新', ['title', '提示'], ['data', '张三'])).toBe(false)
+    expect(asks('刷新', ['title', '提示'], ['said', '换个颜色'], ['data', '还继续吗'])).toBe(false)
+    expect(asks('修改', ['title', '提示'], ['data', '修改以后不能恢复'], ['field', '备注'])).toBe(false)
+    expect(asks('修改', ['title', '提示'], ['shown', '修改并付款'], ['field', '备注'])).toBe(true)
     expect(asks('保存单据', ['title', '提示'], ['said', '要保存单据吗？'])).toBe(false)
     expect(mayAnswerDialog('刷新', null)).toBe(false)
   })
@@ -113,6 +116,7 @@ describe('what a dialog says', () => {
   it('hands saving over only for what one sentence says', () => {
     const saving = (...written: readonly Written[]): string | null => readRetreat('保存', words(...written), null, true)
     expect(saving(['said', '保存后立即付款，确定吗？'])).toBe('pays')
+    expect(saving(['said', '现在付款吗？'])).toBe('pays')
     expect(saving(['title', '保存付款单'])).toBe('pays')
     expect(saving(['shown', '保存并付款'])).toBe('pays')
     expect(saving(['choice', '保存后立即付款'])).toBe('unclear')
@@ -142,6 +146,8 @@ describe('what a dialog says', () => {
     expect(['查询', '刷新', '下一页', '全选', '新增行', '返回', '取消', '关闭', '保存', '×'].map((name) => press(name, ...listed))).toEqual(Array.from({ length: 10 }, () => 'plain'))
     expect(press('否', ['title', '付款单录入'], ['field', '备注'], ['data', '张三'])).toBe('unrecognized')
     expect(press('否', ['title', '确认付款'], ['field', '备注'], ['data', '张三'])).toBe('plain')
+    const ticking: readonly Written[] = [['title', '提示'], ['said', '换个颜色'], ['choice', '立即付款'], ['choice', '删除原文件']]
+    expect(['取消', '关闭', '返回', '查询', '保存', '×'].map((name) => press(name, ...ticking))).toEqual(Array.from({ length: 6 }, () => 'plain'))
     expect(['确定', '否', '选择', '付款', '删除'].map((name) => press(name, ...listed))).toEqual(['submit', 'unrecognized', 'unrecognized', 'payment', 'delete'])
   })
 

@@ -485,6 +485,21 @@ describe('what is asked before a step', () => {
     tools.end('finished')
     await until(() => session.escape.held === 0)
   })
+
+  it('does not take a nod for a dialog that says something else by now', async () => {
+    const before = [{ from: 'title', text: '提示' }, { from: 'said', text: '确定要删除这 3 条记录吗？' }, { from: 'data', text: '张三' }] as const
+    for (const [changed, done] of [[before, 1], [[...before.slice(0, 2), { from: 'data', text: '李四' }], 0], [[before[0], { from: 'said', text: '确定要删除这 5 条记录吗？' }, before[2]], 0], [[...before.slice(0, 2), { from: 'said', text: '张三' }], 0]] as const) {
+      const session = createSession({ controls: [control({ ref: 'e1', role: 'button', name: '确定' })], seen: { dialog: before, controlInDialog: true } })
+      const { tools } = await session.begin()
+      const clicking = tools.call('click', at(await tools.call('look', {}), 'e1'))
+      await session.shows('confirming')
+      session.world.seen = { dialog: changed, controlInDialog: true }
+      await session.agree()
+      expect((await clicking).failed ?? false, JSON.stringify(changed)).toBe(done === 0)
+      expect(session.world.actions, JSON.stringify(changed)).toHaveLength(done)
+      tools.end('finished')
+    }
+  })
 })
 
 describe('software that is a web page inside', () => {
