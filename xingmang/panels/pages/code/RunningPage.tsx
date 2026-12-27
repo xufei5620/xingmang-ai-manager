@@ -4,6 +4,7 @@ import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { useSubmitOnceSettled } from '../canvas/use-submit-once'
 import { resumeAction } from '../conversation/stop-notice'
 import { findTool } from './code-view'
 import { CodeLayout, type CodeFrameProps } from './CodeColumn'
@@ -52,6 +53,8 @@ export function RunningPage(props: RunningPageProps) {
   const approvals = works.filter(({ state }) => state === 'approval')
   const active = [...works.filter(({ state }) => state === 'running'), ...works.filter(({ state }) => state === 'failed' || state === 'stopped')]
   const done = works.filter(({ state }) => state === 'done')
+  // 点「停止」时，同一个位置会换成「继续」；前面那张做完走了，后面那张也会挪过来。连点的第二下落在上面就又花一次钱。
+  const once = useSubmitOnceSettled([...approvals, ...active].map(({ id, state }) => `${id}:${state}`).join(' '))
   return (
     <CodeLayout {...props} section="running">
       <PageHeader title="正在运行"><Button onClick={() => props.onOpenSection('tools')}><Icon name="plus" size={17} />新建窗口</Button></PageHeader>
@@ -68,7 +71,7 @@ export function RunningPage(props: RunningPageProps) {
             </article>
           )
         })}
-        {active.length > 0 && <><h2>进行中</h2><div className="code-running-cards">{active.map((work) => <RunningCard key={work.id} work={work} tools={tools} onOpen={() => props.onOpenWork(work)} onStop={() => props.onStop(work)} onContinue={() => props.onContinue(work)} />)}</div></>}
+        {active.length > 0 && <><h2>进行中</h2><div className="code-running-cards">{active.map((work) => <RunningCard key={work.id} work={work} tools={tools} onOpen={() => props.onOpenWork(work)} onStop={() => props.onStop(work)} onContinue={() => once(() => props.onContinue(work))} />)}</div></>}
         {done.length > 0 && (
           <>
             <h2>已完成</h2>
