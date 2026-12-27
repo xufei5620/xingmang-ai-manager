@@ -52,8 +52,9 @@ export function buildAgentRules(): unknown {
 const dialogs = [
   null, '是否保存对“出库单”的更改？', '确定要删除这 3 条记录吗？', '确认付款 ¥816.00？', '文件已存在，要替换它吗？', '有未保存的修改，要丢弃吗？', '是否取消这张订单？', '不要删除最后一行', 'Do you want to save changes?',
   'Delete this item?', "Don't save?", '提交后不能修改', '处理完成', '换个颜色', '要关闭这张单子吗？', 'Close it?',
+  '', '已经有同名文件', '付款方式 月结', '保存后立即付款，确定吗', '保 存 后付款，并覆盖原来的', '保存后将自动提交审核，是否继续？', '保存后将删除原来的单子', '要保存吗？不 保 存 的会丢失', "Save it? If you don't save, it is lost", 'Save and pay now', '返回后已填的内容将清空，要返回吗', '要返回首页吗', '请稍后再试', '以后不再提醒',
 ]
-const retreatNames = ['取消', '关闭', '返回', '稍后', '否', '不', '不用了', '保存', '确定', '是', 'Cancel', 'Close', 'No', 'Save', 'OK', '×', '取 消', '否(N)', '保存(S)', '取消(&C)', '不保存(N)']
+const retreatNames = ['取消', '关闭', '返回', '稍后', '否', '不', '不用了', '保存', '确定', '是', 'Cancel', 'Close', 'No', 'Save', 'OK', '×', '取 消', '否(N)', '保存(S)', '取消(&C)', '不保存(N)', '返 回', 'Back', '稍后提醒', '以后再说', '暂不', 'Later', 'Maybe later', 'Not now', 'x']
 const extraNames = [
   '付 ¥816', '付款并打印', '新增并提交', '新增客户', '查询库存', '新增付款单', '查看后删除', '刪除', '結帳', '確定', '確 定(O)', '删\u200b除', '支\u2060付', '提　交', '＋ 新增', '+ 新增', 'Delete…', 'Send\tCtrl+Enter', 'next page', 'Next',
   'Checkout', 'check out', 'designing', 'Sign in', '是否含税', '友好', '好', '批量审核', 'ＯＫ', 'OK', 'Payment terms', 'pay', 'repay', '第 3 页', '导出', '1', '', ' ', '…', '下一步 >', '更多▾', '①', '℃', 'Ⅳ', '㈱', '新增一行', '刷新列表再提交',
@@ -128,7 +129,12 @@ function actions(): readonly RiskyAction[] {
   const dialogs = [none, deleting, paying, calm, { ...calm, inDialog: false }, { ...calm, dialogUnread: true }, { ...deleting, dialogUnread: true }]
   // 翻看用的，弹窗里问着话就不是翻看。
   const turning = [none, calm, ...['打印下一张吗', '结转到下一年吗', '出库单\n审核人', '是否打印', 'Print the next one?', '要 不 要看', 'Do you want to print it'].flatMap((dialogText) => [true, false].map((inDialog) => ({ dialogText, dialogUnread: false, inDialog })))]
+  // 不用问的那些，弹窗里问着话、说的就是它办的事，按下去就是答应。
+  const answered = ['要修改这张单子吗', '修 改 后不能恢复', '是否新增采购单？', '新增后不能改', '未保存的内容会丢失，要刷新吗', '保存后将自动提交审核，是否继续？', '保存后立即付款，确定吗', '保存后将删除原来的单子', '返回后已填的内容将清空，要返回吗', '付款方式 月结', 'Editing cannot be undone', ''].flatMap((dialogText) => [true, false].map((inDialog) => ({ dialogText, dialogUnread: false, inDialog })))
   return [
+    ...answered.flatMap((dialog) => ['修改', '修 改(M)', '新增', '新增客户', '新增行', '刷新列表', '保存', '返回', '稍后', '×', 'Edit', 'Add row'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'container'] as const).flatMap((role): RiskyAction[] => [
+      { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog },
+    ]))),
     ...turning.flatMap((dialog) => ['下一张', '下一年', '下一页 >', '加载更多', 'Next page', '全屏', '查询'].flatMap((name) => (['button', 'text', 'image', 'list-item', 'custom'] as const).flatMap((role): RiskyAction[] => [
       { type: 'click', count: 1, control: control({ role, name }), around: null, aroundUnread: false, ...dialog }, { type: 'click', count: 1, control: control({ role: 'image', name: '' }), around: control({ role, name }), aroundUnread: false, ...dialog }, { type: 'key', effect: 'press', focused: control({ role, name }), ...dialog },
     ]))),
