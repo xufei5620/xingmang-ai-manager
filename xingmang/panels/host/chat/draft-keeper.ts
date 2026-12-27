@@ -24,6 +24,7 @@ export interface DraftKeeperOptions {
 const tooLongMessage = '这段文字太长，退出账号或关闭星芒后不会保留'
 const noRoomMessage = '没发出去的文字太多，这一段在退出账号或关闭星芒后不会保留'
 const notReadMessage = '上次没发出去的文字暂时读不出来，现在写的在退出账号或关闭星芒后不会保留'
+const partNotReadMessage = '有一段上次没发出去的文字暂时读不出来，读到后会放回输入框'
 const notWrittenMessage = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'
 
 /** 上次的字正被别的程序占着，隔多久再读一次，用完了就一直按最后一个。读到第几次还不行就说一声。 */
@@ -87,6 +88,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   let handAgain: ReturnType<typeof setTimeout> | undefined
   let reads = 0
   let readAgain: ReturnType<typeof setTimeout> | undefined
+  /** 还没读出来的那几处，null 是首页。读到以前那一处一个字都不交。 */
+  let unread: ReadonlySet<string | null> = new Set()
   /** 已经交给主程序的，null 是首页。 */
   const handed = new Map<string | null, Handed>()
   /** 读回来了、那条对话还没打开。 */
@@ -98,6 +101,10 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
 
   async function hand(id: string | null, words: Words): Promise<void> {
     if (!kept) return
+    if (unread.has(id)) {
+      handed.set(id, { words, tooLong: false, lost: true })
+      return reportRisk()
+    }
     const { owner, maxTextLength } = kept
     const before = handed.get(id)
     const tooLong = words.text.length > maxTextLength || (words.unconfirmedText?.length ?? 0) > maxTextLength
@@ -119,10 +126,14 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       toldNotWritten ||= typed
     } else if (saved?.ok) {
       if (lost && !entry.lost) notify(noRoomMessage)
-      // 清掉一段不用占地方，磁盘满着也清得掉，不能当成又写得进去了。
-      if (typed) toldNotWritten = false
+      // 清掉一段不用占地方，短的一段也可能正好写得下。都写进去了才算好了，不然隔一会儿就说一遍。
+      if (typed && !lostSomething()) toldNotWritten = false
     }
     reportRisk()
+  }
+
+  function lostSomething(): boolean {
+    return [...handed.values()].some(({ lost, tooLong }) => lost && !tooLong)
   }
 
   /** 没留住的再交一遍。太长的交了也一样。 */
@@ -139,34 +150,46 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     for (const [id, words] of boxes) if (!sameWords(handed.get(id)?.words, words)) void hand(id, words)
   }
 
-  /** 读回这个人上次没发出去的字。已经读过的（例如重新登录），只把没交成的再交一遍。 */
+  function loadLater(owner: string, message: string) {
+    clearTimeout(readAgain)
+    readAgain = setTimeout(() => void load(owner), readAgainDelays[reads] ?? readAgainDelays.at(-1))
+    reads += 1
+    if (reads === readsBeforeTelling) notify(message)
+  }
+
+  /** 读回这个人上次没发出去的字。已经读过的（例如重新登录），只把没交成的再交一遍，还有没读出来的才再读。 */
   async function load(owner: string): Promise<void> {
-    if (kept) return handLost()
+    if (kept) handLost()
+    if (kept && unread.size === 0) return
     const started = round
     clearTimeout(readAgain)
     const result = await chat.listDrafts().catch(() => undefined)
-    if (started !== round || kept) return
+    if (started !== round) return
     if (!result?.ok) {
       // 换登录时读不到的，换完会再叫一次。
-      if (!result?.error.retryable) return
-      clearTimeout(readAgain)
-      readAgain = setTimeout(() => void load(owner), readAgainDelays[reads] ?? readAgainDelays.at(-1))
-      reads += 1
-      if (reads === readsBeforeTelling) notify(notReadMessage)
+      if (result?.error.retryable) loadLater(owner, kept ? partNotReadMessage : notReadMessage)
       return
     }
-    const { owner: { siteId, userId }, maxTextLength, drafts } = result.data
+    const { owner: { siteId, userId }, maxTextLength, drafts, unread: left = [], notWritten = false } = result.data
     if (`${siteId}:${userId}` !== owner) return
-    for (const draft of drafts) {
+    // 头一次全要。后来只要上次没读出来的，别的早就在屏幕上了。
+    const isNew = (id: string | null) => kept === null || unread.has(id)
+    const found = drafts.filter(({ conversationId }) => isNew(conversationId))
+    unread = new Set(left.filter(isNew))
+    for (const draft of found) {
       const { conversationId, ...words } = draft
-      handed.set(conversationId, { words, tooLong: false, lost: false })
+      handed.set(conversationId, { words, tooLong: false, lost: notWritten })
       if (conversationId !== null) waiting.set(conversationId, draft)
     }
-    onRestore(drafts)
+    onRestore(found)
     // 都填回去了才开始交，填到一半的空输入框不能当成客户删空了。
     kept = { owner: { siteId, userId }, maxTextLength }
-    reportRisk()
     follow()
+    // 主程序手里有、电脑里还没有的，再交一遍才知道写进去了没有。
+    handLost()
+    reportRisk()
+    if (unread.size > 0) loadLater(owner, partNotReadMessage)
+    else reads = 0
   }
 
   return {
@@ -185,12 +208,14 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     forget(id: string) {
       waiting.delete(id)
       handed.delete(id)
+      unread = new Set([...unread].filter((other) => other !== id))
     },
 
     /** 换人、退出。要在清画面之前叫，清掉的那一下不能当成客户自己删空。 */
     stop() {
       round += 1
       kept = null
+      unread = new Set()
       toldNotWritten = false
       reads = 0
       clearTimeout(readAgain)
