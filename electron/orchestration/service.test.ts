@@ -1098,7 +1098,6 @@ describe('teamwork stop, restart and account change', () => {
 })
 
 describe('teamwork while the app gets ready to quit', () => {
-  /** 一扇门：走到这里先停住，测试说放行才往下走。 */
   it('leaves a list that waits for the customer as it is', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] })))
     const ready = await prepare(world)
