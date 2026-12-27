@@ -2,7 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AiAssetMetadataStore } from './ai-asset-metadata-store'
 import { AiAssetStore, readBoundedOwnedFile } from './ai-asset-store'
+import { aiImageKeptUnsavedMessage, createAiImageService } from './ai-image-service'
+import { createAiMediaAssetService } from './ai-media-asset-service'
+import { AiUnsavedImageStash } from './ai-unsaved-image-stash'
 import { AiVideoAssetStore } from './ai-video-asset-store'
 
 const roots: string[] = []
@@ -42,7 +46,7 @@ function fixture(kind: 'image' | 'bytes' | 'stream') {
   function reopen() {
     return kind === 'image' ? new AiAssetStore(options) : new AiVideoAssetStore(options)
   }
-  return { bytes, directory, final, temporary, id, write, reopen, stored, received, keepUnsaved, publicationDirectory, onPublicationRecordUnavailable }
+  return { options, bytes, directory, final, temporary, id, write, reopen, stored, received, keepUnsaved, publicationDirectory, onPublicationRecordUnavailable }
 }
 
 function refuseRecord(f: ReturnType<typeof fixture>, code: string, step = 'open') {
@@ -76,6 +80,82 @@ function interrupt(f: ReturnType<typeof fixture>, holdMs?: number) {
     await original(file, options)
   })
 }
+
+describe('paid image publication and stash recovery', () => {
+  it.each(['EBUSY', 'EIO'])('restores only the original after cleanup fails with %s and the app restarts', async (code) => {
+    const f = fixture('image')
+    const root = path.join(f.options.outputRoot, 'stash')
+    function openLibrary() {
+      const images: AiAssetStore = new AiAssetStore({
+        ...f.options, readDiskSpace: async () => null,
+        keepUnsaved: (userId, bytes) => stash.keep(userId, bytes),
+      })
+      const stash = new AiUnsavedImageStash({ root, target: images, scheduleRetry: () => undefined })
+      const library = createAiMediaAssetService({
+        images, videos: new AiVideoAssetStore(f.options), metadata: new AiAssetMetadataStore(f.options), trashItem: vi.fn(),
+      })
+      return { images, stash, library }
+    }
+
+    const send = vi.fn(async () => Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] }))
+    const model = 'gpt-image-2'
+    const service = createAiImageService({
+      baseUrl: 'https://example.test', assets: openLibrary().images, fetchImpl: send,
+      credentials: { resolveCredential: async group => ({
+        group, models: [model], userId: 7, keyCreated: false, apiKey: '', keyId: 1, keyName: 'fixture',
+      }) },
+    })
+    const remove = interrupt(f, code === 'EBUSY' ? Infinity : undefined)
+    await expect(service.generate(4, { requestId: 'one', group: 'image', model, prompt: '一张图' }))
+      .rejects.toThrow(aiImageKeptUnsavedMessage)
+    remove.mockRestore()
+    const original = fs.lstatSync(f.final, { bigint: true })
+    expect(original.nlink).toBe(2n)
+
+    const { images, stash, library } = openLibrary()
+    if (code === 'EIO') await images.readOwned(7, f.id)
+    await stash.flush(7)
+    await stash.flush(7)
+    // listOwned folds equal bytes. The actual library counts every distinct id.
+    await expect(library.listOwnedPage(7, { mediaType: 'image' })).resolves.toMatchObject({
+      total: 1, items: [{ assetId: f.id }],
+    })
+    await expect(images.listOwnedIndex(7)).resolves.toMatchObject([{ assetId: f.id }])
+    await expect(images.readOwned(7, f.id)).resolves.toMatchObject({ bytes: f.bytes })
+    expect(fs.readdirSync(f.directory)).toEqual([path.basename(f.final)])
+    expect(fs.lstatSync(f.final, { bigint: true })).toMatchObject({ ino: original.ino, nlink: 1n })
+    expect(fs.readdirSync(f.publicationDirectory)).toEqual([])
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps two deliberate generations even if they return identical bytes', async () => {
+    const f = fixture('image')
+    const images = new AiAssetStore({ ...f.options, randomBytes: undefined })
+    const first = await images.storeBase64(7, f.bytes.toString('base64'))
+    const second = await images.storeBase64(7, f.bytes.toString('base64'))
+    expect(first.assetId).not.toBe(second.assetId)
+    expect(fs.readdirSync(f.directory).sort()).toEqual([first.fileName, second.fileName].sort())
+    await expect(images.listOwnedIndex(7)).resolves.toHaveLength(2)
+  })
+
+  it('keeps the paid bytes in the stash if the receipt disappears during cleanup', async () => {
+    const f = fixture('image')
+    const root = path.join(f.options.outputRoot, 'stash')
+    const stash = new AiUnsavedImageStash({ root, target: new AiAssetStore(f.options), scheduleRetry: () => undefined })
+    const images = new AiAssetStore({ ...f.options, keepUnsaved: (userId, bytes) => stash.keep(userId, bytes) })
+    const remove = fs.promises.rm
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+      if (file !== f.temporary) return remove(file, options)
+      const [receipt] = fs.readdirSync(f.publicationDirectory)
+      fs.unlinkSync(path.join(f.publicationDirectory, receipt))
+      throw Object.assign(new Error('interrupted'), { code: 'EIO' })
+    })
+    await expect(images.storeBase64(7, f.bytes.toString('base64'))).rejects.toThrow()
+    await expect(images.readOwned(7, f.id)).rejects.toThrow()
+    const directory = path.join(root, 'user-7')
+    expect(fs.readdirSync(directory).map(name => fs.readFileSync(path.join(directory, name)))).toEqual([f.bytes])
+  })
+})
 
 describe.each(['image', 'bytes', 'stream'] as const)('exclusive publication of %s', (kind) => {
   it.each(['ENOSPC', 'EROFS', 'EBUSY'])('saves despite a private record creation failure (%s) and warns once', async (code) => {
@@ -120,6 +200,7 @@ describe.each(['image', 'bytes', 'stream'] as const)('exclusive publication of %
     await expect(f.write()).rejects.toThrow()
     open.mockRestore()
     remove.mockRestore()
+    if (kind === 'image') expect(f.keepUnsaved).toHaveBeenCalledTimes(1)
     expect(f.onPublicationRecordUnavailable.mock.calls).toEqual([['ENOSPC']])
     expect(fs.readdirSync(f.publicationDirectory)).toEqual([])
     const before = fs.lstatSync(f.final, { bigint: true })
@@ -200,6 +281,7 @@ describe.each(['image', 'bytes', 'stream'] as const)('exclusive publication of %
     })
     await expect(f.write()).rejects.toThrow()
     expect(calls).toBe(1)
+    if (kind === 'image') expect(f.keepUnsaved).toHaveBeenCalledTimes(1)
     expect(fs.readFileSync(f.temporary, 'utf8')).toBe('replacement')
     expect(fs.lstatSync(f.final).nlink).toBe(2)
     await expect(f.reopen().readOwned(7, f.id)).rejects.toThrow()
