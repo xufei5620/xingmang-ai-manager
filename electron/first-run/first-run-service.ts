@@ -42,6 +42,7 @@ export interface FirstRunSharedInstalls {
   current(providerId: string): ToolInstallEntry | null
   /** 上次退出软件时还没装完，这次还没再装过。 */
   interrupted(providerId: string): boolean
+  deepSeekCancelled(): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(providerId: string): void
   start(providerId: string, cancel: ToolInstallCancel): ToolInstallRun | null
@@ -325,7 +326,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const resolution = resolveDefaultTool(profile, providers)
     const { effectiveProviderId: providerId } = resolution
     const chosen = providerId !== null && providerId === profile.explicitDefaultProviderId && providerId !== builtinDefaultProviderId
-    return chosen && resolution.autoInstallAllowed && options.installs?.interrupted(providerId)
+    const cancelled = providerId === builtinDefaultProviderId && options.installs?.deepSeekCancelled()
+    return resolution.autoInstallAllowed && (cancelled || (chosen && options.installs?.interrupted(providerId)))
       ? { ...resolution, autoInstallAllowed: false, showInstallAction: true }
       : resolution
   }

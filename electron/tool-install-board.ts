@@ -3,7 +3,7 @@
  *
  * 只记「安装」。装完、没装成、客户取消了都算有结果，当场就告诉他了；退出软件时还没有结果的，下次打开写明
  * 「上次没装完」，等客户点「继续安装」，不自己接着装。星芒自己给新客户装的 DeepSeek 例外：首页照旧接着装，
- * 一开始装就不再提上次（first-run-service.ts 的 resolveTool）。
+ * 但客户明确点过取消的，等他自己再次点安装（first-run-service.ts 的 resolveTool）。
  */
 import path from 'node:path'
 import { isRecord } from './input-guards'
@@ -53,6 +53,8 @@ export interface ToolInstallBoard {
   prepare(id: AgentToolId, state: ToolInstallPreparation | null): void
   /** 上次退出软件时还没装完，这次也还没再装过。 */
   interrupted(id: AgentToolId): boolean
+  /** 客户明确点过取消。和退出时没装完分开记。 */
+  deepSeekCancelled(): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(id: AgentToolId): void
   /** `stopped`：刚有结果，没装成或者取消了。 */
@@ -69,17 +71,20 @@ export interface ToolInstallBoardOptions {
   readonly onWriteFailure?: (error: unknown) => void
 }
 
-function readUnfinished(filePath: string): AgentToolId[] {
+function readInstalls(filePath: string): { tools: AgentToolId[]; deepSeekCancelled: boolean } {
+  const empty = { tools: [], deepSeekCancelled: false }
   try {
     const content = readSafeUtf8FileSync(filePath, label, maxBytes)
-    if (content === null) return []
+    if (content === null) return empty
     const value: unknown = JSON.parse(content)
-    if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.tools)) return []
+    if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.tools)) return empty
     const listed = value.tools
-    return AGENT_TOOL_IDS.filter((id) => listed.includes(id))
+    const deepSeekCancelled = value.deepSeekCancelled === true
+    const tools = AGENT_TOOL_IDS.filter(id => listed.includes(id) && !(deepSeekCancelled && id === 'deepseek'))
+    return { tools, deepSeekCancelled }
   } catch {
     // 读不出来就当没有这回事，客户照样能点「安装」。
-    return []
+    return empty
   }
 }
 
@@ -87,23 +92,26 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
   if (!path.isAbsolute(options.filePath)) throw new Error('工具安装记录必须使用绝对路径。')
   const running = new Map<AgentToolId, { entry: ToolInstallEntry; readonly cancel: ToolInstallCancel }>()
   const preparations = new Map<AgentToolId, ToolInstallPreparation>()
-  const leftovers = new Set(readUnfinished(options.filePath))
+  const initial = readInstalls(options.filePath)
+  const leftovers = new Set(initial.tools)
+  let deepSeekCancelled = initial.deepSeekCancelled
+  let deepSeekRun = 0
   const listeners = new Set<(id: AgentToolId, stopped: boolean) => void>()
   const missed = new Set<AgentToolId>()
-  let saved = JSON.stringify([...leftovers])
+  let saved = JSON.stringify({ version: 1, ...initial })
   let writing: Promise<void> = Promise.resolve()
   let closed = false
 
   function save(): void {
     if (closed) return
-    const tools = AGENT_TOOL_IDS.filter((id) => running.has(id) || leftovers.has(id))
-    const next = JSON.stringify(tools)
+    const tools = AGENT_TOOL_IDS.filter(id => (running.has(id) || leftovers.has(id)) && !(deepSeekCancelled && id === 'deepseek'))
+    const next = JSON.stringify({ version: 1, tools, deepSeekCancelled })
     if (next === saved) return
     saved = next
     writing = writing.then(async () => {
       try {
         ensureSafeDataDirectory(path.dirname(options.filePath), label)
-        await writeAtomicSafeUtf8File(options.filePath, `${JSON.stringify({ version: 1, tools })}\n`, label)
+        await writeAtomicSafeUtf8File(options.filePath, `${next}\n`, label)
       } catch (error) {
         // 记不下来只是下次不提「上次没装完」，不能挡着安装。
         options.onWriteFailure?.(error)
@@ -123,6 +131,10 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
     current: (id) => running.get(id)?.entry ?? null,
     start(id, page, cancel) {
       const held = { entry: { page, kind: 'waiting', step: 'runtime', percent: null, cancellable: true } as ToolInstallEntry, cancel }
+      if (id === 'deepseek') {
+        deepSeekRun += 1
+        deepSeekCancelled = false
+      }
       running.set(id, held)
       leftovers.delete(id)
       save()
@@ -139,6 +151,10 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
         finish(installed = true) {
           if (running.get(id) !== held) return
           running.delete(id)
+          if (installed && id === 'deepseek') {
+            deepSeekRun += 1
+            deepSeekCancelled = false
+          }
           save()
           announce(id, !installed)
         },
@@ -146,7 +162,15 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
     },
     async cancel(id) {
       const held = running.get(id)
-      return held?.entry.cancellable ? held.cancel() : { cancelled: false, reason: null }
+      if (!held?.entry.cancellable) return { cancelled: false, reason: null }
+      const run = deepSeekRun
+      const outcome = await held.cancel()
+      // 取消回执可能比本次停止还晚，也可能已经另开了一次或装好了。
+      if (id === 'deepseek' && outcome.cancelled && run === deepSeekRun) {
+        deepSeekCancelled = true
+        save()
+      }
+      return outcome
     },
     preparing: (id) => preparations.get(id) ?? null,
     prepare(id, state) {
@@ -156,8 +180,11 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
       announce(id)
     },
     interrupted: (id) => leftovers.has(id) && !running.has(id),
+    deepSeekCancelled: () => deepSeekCancelled,
     forget(id) {
-      if (!leftovers.delete(id)) return
+      const clear = id === 'deepseek' && deepSeekCancelled
+      if (!leftovers.delete(id) && !clear) return
+      if (clear) deepSeekCancelled = false
       save()
       announce(id)
     },

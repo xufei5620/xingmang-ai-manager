@@ -115,6 +115,38 @@ describe('tool install board', () => {
     expect(stop).toHaveBeenCalledTimes(2)
   })
 
+  it('persists an explicit DeepSeek cancellation even if the app exits before cleanup', async () => {
+    const filePath = temporaryFile()
+    const board = openBoard({ filePath })
+    board.start('deepseek', 'agents', cancel)
+    await board.cancel('deepseek')
+    board.close()
+    await board.whenSaved()
+    const next = openBoard({ filePath })
+    expect(next.deepSeekCancelled()).toBe(true)
+    expect(next.interrupted('deepseek')).toBe(false)
+    next.forget('deepseek')
+    await next.whenSaved()
+    expect(openBoard({ filePath }).deepSeekCancelled()).toBe(false)
+  })
+
+  it('ignores a refused or superseded DeepSeek cancellation', async () => {
+    const filePath = temporaryFile()
+    const board = openBoard({ filePath })
+    const first = board.start('deepseek', 'home', () => ({ cancelled: false, reason: '正在写入程序文件' }))
+    expect((await board.cancel('deepseek')).cancelled).toBe(false)
+    first.finish(false)
+    expect(board.deepSeekCancelled()).toBe(false)
+    board.start('deepseek', 'home', cancel)
+    const late = board.cancel('deepseek')
+    board.start('deepseek', 'agents', cancel)
+    await late
+    await board.whenSaved()
+    const next = openBoard({ filePath })
+    expect(next.deepSeekCancelled()).toBe(false)
+    expect(next.interrupted('deepseek')).toBe(true)
+  })
+
   it('tells the other page apart an install that worked from one that stopped', () => {
     const board = openBoard({ filePath: temporaryFile() })
     const changed = vi.fn()

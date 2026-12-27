@@ -537,6 +537,46 @@ describe('installing a tool while two pages show it', () => {
     await app.quit()
   })
 
+  it.each(['home', 'agents'])('waits for a manual install after DeepSeek was cancelled and reopened (%s)', async page => {
+    const computer = createComputer()
+    const first = openApp(computer)
+    if (page === 'home') await first.onHome()
+    await first.detected()
+    if (page === 'agents') await first.agents.service.install({ toolIds: ['deepseek'] })
+    await vi.waitFor(() => expect(first.installs.map(({ name }) => name)).toEqual(['deepseek']))
+    first.installs[0].target.send('harness:install-progress', { phase: 'downloading' })
+    expect(await first.agents.service.cancelInstall({ toolId: 'deepseek' })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await first.onAgents('deepseek')).toEqual({ kind: 'not-installed' }))
+    if (page === 'home') expect(await first.onHome()).toMatchObject({ phase: 'idle' })
+    await first.quit()
+
+    const again = openApp(computer)
+    try {
+      const result = await again.home.service.getState()
+      expect(result.ok && result.data.defaultTool).toMatchObject({
+        effectiveProviderId: 'dsh', autoInstallAllowed: false, showInstallAction: true,
+      })
+      await again.detected()
+      expect(again.installs).toEqual([])
+      expect((await again.onHome()).interrupted).toBeUndefined()
+      expect(await again.onAgents('deepseek')).toEqual({ kind: 'not-installed' })
+      expect(computer.chosen).toBeNull()
+      await again.home.service.retryDefaultToolInstall()
+      await vi.waitFor(() => expect(again.installs.map(({ name }) => name)).toEqual(['deepseek']))
+    } finally {
+      await again.quit()
+    }
+
+    // Quitting during an explicitly started install is still an interruption.
+    const next = openApp(computer)
+    try {
+      await next.onHome()
+      await vi.waitFor(() => expect(next.installs.map(({ name }) => name)).toEqual(['deepseek']))
+    } finally {
+      await next.quit()
+    }
+  })
+
   it('lets the tools page cancel an install the home page started', async () => {
     const app = openApp(createComputer())
     await app.onHome()

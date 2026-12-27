@@ -45,6 +45,7 @@ function createSharedInstalls(board: ToolInstallBoard): FirstRunSharedInstalls {
   return {
     current: (providerId) => find(providerId, board.current) ?? null,
     interrupted: (providerId) => find(providerId, board.interrupted) ?? false,
+    deepSeekCancelled: board.deepSeekCancelled,
     forget: (providerId) => { find(providerId, board.forget) },
     start: (providerId, cancel) => find(providerId, (id) => board.start(id, 'home', cancel)) ?? null,
     prepare(providerId, state) {
