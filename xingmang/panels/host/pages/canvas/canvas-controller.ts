@@ -9,7 +9,7 @@ import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection
 import type { ToastMessage } from '../../../ui/Toast'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
 import {
-  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
+  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, saveApartFirst, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
@@ -533,17 +533,22 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       const current = session
       if (!current || current.isEmpty()) return notify({ text: '先在画布里放点内容，再保存为模板。' })
       const projectId = await current.save()
-      if (projectId) await load((latest) => latest.saveTemplate({ projectId, name: current.read().name }), () => notify({ text: '已保存为模板' }))
+      if (!projectId) return current.read().saveProblem === 'changed-elsewhere' ? notify({ text: saveApartFirst('再保存为模板') }) : explainUnsaved(current)
+      await load((latest) => latest.saveTemplate({ projectId, name: current.read().name }), () => notify({ text: '已保存为模板' }))
       if (state.section === 'templates') await loadTemplates()
     },
     async remove() {
       const current = session
       if (!current) return
       // 先存完再删，点「撤销」拿回来的才是全的。
-      if (current.isEmpty()) current.close()
+      const { name } = current.read()
+      const empty = current.isEmpty()
+      const saved = !empty && await current.save() !== null
+      const conflicted = current.read().saveProblem === 'changed-elsewhere'
+      if (empty) current.close()
       // 盘上是另一份的，删的只是手上这张：先另存出来再删，不能把客户没看过的那份删掉。
       // 盘上有它、内容却没存进去的不删，留在手上，说清楚为什么。
-      else if (!await current.save() && !(current.read().saveProblem === 'changed-elsewhere' && await saveApart(current)) && current.read().projectId) return explainUnsaved(current)
+      else if (!saved && !(conflicted && await saveApart(current)) && current.read().projectId) return explainUnsaved(current)
       const { projectId } = current.read()
       if (!projectId) {
         if (session === current) session = undefined
@@ -564,7 +569,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
         if (session === current) session = undefined
         set({ section: 'all', board: session?.read(), unsaved: listUnsaved(), projects: state.projects.filter((project) => project.projectId !== projectId) })
         void loadClassic()
-        notify({ text: '画布已删除', actionLabel: '撤销', onAction: () => void bringBack(current, projectId) })
+        notify({ text: conflicted ? `刚才画的已删除，文件夹里原来的「${name}」还在` : '画布已删除', actionLabel: '撤销', onAction: () => void bringBack(current, projectId) })
       })
     },
     async generate({ prompt, linkedTexts, task, referenceAssetIds, targetId, fromIds, center }: BoardGenerateRequest) {
@@ -587,7 +592,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
           // 那一次的记录不在手上，主进程认不出是重做，也就不会先问：在这里问过客户再发。
           if (unclear && !retryOutputId && !ticket.startNew) return unresolved
           const projectId = await current.save()
-          if (!projectId) return { ok: false, error: { code: 'WRITE_FAILED', customerMessage: '画布没有存上，先不生成。请看看硬盘空间，再试一次。', retryable: true } }
+          if (!projectId) {
+            const customerMessage = current.read().saveProblem === 'changed-elsewhere' ? saveApartFirst('再生成') : '画布没有存上，先不生成。请看看硬盘空间，再试一次。'
+            return { ok: false, error: { code: 'WRITE_FAILED', customerMessage, retryable: true } }
+          }
           const result = await latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
           if (!retryOutputId || result.ok || result.error.code !== 'NOT_FOUND') return result
           // 主进程那边也没有这一次的记录，什么都没发。同样先问，客户要做就不再带着它。
