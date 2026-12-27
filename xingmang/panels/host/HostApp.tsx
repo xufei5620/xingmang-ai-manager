@@ -60,7 +60,7 @@ import { countRunningConversations } from './settings/running-tasks'
 import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSwappedClicks } from './use-swapped-clicks'
 import { useSignInRetry } from './use-sign-in-retry'
-import { runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
+import { hasOpenDialog, runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
 import { saveBeforeLeaving } from './unsaved-work'
 import { useSidebarApps } from './use-sidebar-apps'
 import { useUnsavedWork } from './use-unsaved-work'
@@ -358,7 +358,7 @@ export function HostApp(props: HostAppProps) {
 
   useEffect(() => {
     requestPage.current = (page) => {
-      if (hostState.phase !== 'starting') openPage(page, 'page')
+      if (hostState.phase !== 'starting' && !hasOpenDialog()) openPage(page, 'page')
     }
     requestMessage.current = (target) => {
       if (target.kind === 'announcement') return

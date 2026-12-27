@@ -39,13 +39,17 @@ export function runPageShortcut(event: KeyPress, state: ShortcutState, dialogOpe
   if (!event.repeat && !dialogOpen) open(page)
 }
 
+export function hasOpenDialog(): boolean {
+  return document.querySelector('.xm-overlay-root [role="dialog"]') !== null
+}
+
 export function useHostShortcuts(state: ShortcutState, open: (page: ShortcutPage) => void): void {
   const latest = useRef({ state, open })
   useEffect(() => { latest.current = { state, open } })
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       const { state: current, open: openPage } = latest.current
-      runPageShortcut(event, current, document.querySelector('.xm-overlay-root [role="dialog"]') !== null, openPage)
+      runPageShortcut(event, current, hasOpenDialog(), openPage)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
