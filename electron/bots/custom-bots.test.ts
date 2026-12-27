@@ -111,6 +111,54 @@ describe('building a bot', () => {
     expect(kit.requests).toHaveLength(3)
   })
 
+  // 点了「重启并安装」没装成，星芒还开着：配置页上的那份要能接着做完。
+  describe('while an update is called off', () => {
+    it('goes on from the same config, folder and result', async () => {
+      const draft = await tried()
+      await service.suspend()
+      await service.suspend()
+      await service.reopen()
+      const { draftId } = draft
+      const kept = unwrap(await service.getOverview()).draft!
+      expect(kept).toMatchObject({ phase: 'reviewing', name: '销售对账', folder: { displayName: '店里' }, result: draft.result })
+      expect(kept.files).toEqual(draft.files)
+      expect(kit.requests).toHaveLength(2)
+      expect(unwrap(await service.enableDraft({ draftId, revision: draft.revision }))).toMatchObject({ state: 'idle', schedule: { time: '21:30' } })
+    })
+
+    it('says the reply never came for what was on its way, and asks again only when told to', async () => {
+      kit.answer = async (request) => {
+        await request.onHandedOver({ group: 'g', model: 'm' })
+        return new Promise(() => undefined)
+      }
+      const { draftId } = unwrap(await service.describeDraft({ request: '每天核对销售表', clientRequestId: requestId() }))
+      while (kit.requests.length === 0) await settle()
+      await settle()
+      await service.suspend()
+      await service.reopen()
+      const kept = await untilDraft(draftId, ({ phase }) => phase === 'failed')
+      expect(kept).toMatchObject({ failedAt: 'writing', failureMessage: '没有收到 AI 的回复，本次可能已经扣费' })
+      expect(kit.requests).toHaveLength(1)
+    })
+
+    it('is not there for somebody else, nor after the app was really closed', async () => {
+      await described()
+      await service.suspend()
+      kit.signIn('8')
+      await service.reopen()
+      expect(unwrap(await service.getOverview()).draft).toBeNull()
+      kit.signIn('7')
+      expect(unwrap(await service.getOverview()).draft).toBeNull()
+
+      await described()
+      await service.suspend()
+      await service.dispose()
+      service = start()
+      await service.start()
+      expect(unwrap(await service.getOverview()).draft).toBeNull()
+    })
+  })
+
   it('counts a double click once and does not start a second one meanwhile', async () => {
     let release!: () => void
     kit.answer = (request) => new Promise((resolve) => { release = () => { void request.onHandedOver({ group: 'g', model: 'm' }).then(() => resolve(config)) } })
