@@ -21,6 +21,7 @@ interface Destination {
 interface Staging extends Destination {
   temporaryPath: string
   onPublicationRecordUnavailable?: AssetPublicationWarning
+  onCleanupPending?: () => void
 }
 
 interface Publication extends Staging {
@@ -220,7 +221,16 @@ async function finish(p: Publication, recovering: boolean): Promise<void> {
         break
       }
       const code = (error as NodeJS.ErrnoException).code
-      if (attempt >= delays.length || !['EPERM', 'EACCES', 'EBUSY', 'EAGAIN'].includes(code ?? '')) throw error
+      if (attempt >= delays.length || !['EPERM', 'EACCES', 'EBUSY', 'EAGAIN'].includes(code ?? '')) {
+        // Only a durable receipt and the exact bytes this writer published
+        // can stand in for a second copy. Recheck both names after the read.
+        if (p.recordIdentity && p.onCleanupPending) {
+          await verifyDigest(p, 2n)
+          assertPair(p)
+          p.onCleanupPending()
+        }
+        throw error
+      }
       await new Promise(resolve => setTimeout(resolve, delays[attempt]))
     }
   }

@@ -49,7 +49,7 @@ const AI_ASSET_DOWNLOAD_ERROR_CODE = 'AI_IMAGE_DOWNLOAD_FAILED'
 const AI_ASSET_WRITE_FAILED_ERROR_CODE = 'AI_IMAGE_WRITE_FAILED'
 /** 生成前试写失败时挂在错误上的 code，与「已生成但保存失败」那类扣过费的错误区分开。 */
 export const AI_OUTPUT_UNWRITABLE_ERROR_CODE = 'AI_OUTPUT_UNWRITABLE'
-/** 付过钱的图写不进去、但已经交给 keepUnsaved 暂存好了：生图那边据此换一句「先替你收着」（深查 S-1）。 */
+/** 付过钱的图已在盘上，等原件完成保存或从暂存补存，生图那边据此提示不要重复生成。 */
 export const AI_IMAGE_KEPT_UNSAVED_ERROR_CODE = 'AI_IMAGE_KEPT_UNSAVED'
 /**
  * 同上，但暂存文件夹也写不进、只留在内存里：一退出就没了，生图那边要多说一句「先别退出」
@@ -817,7 +817,7 @@ export class AiAssetStore {
       throw new Error('本地图片路径无效')
     }
     const bytes = await readBoundedOwnedFile(filePath, this.maximumImageBytes)
-    return this.persist(userId, bytes, null, undefined, scopedLocalAssetId(this.outputRoot, userId, bytes))
+    return this.persist(userId, bytes, null, { preferredAssetId: scopedLocalAssetId(this.outputRoot, userId, bytes) })
   }
 
   /**
@@ -845,7 +845,7 @@ export class AiAssetStore {
   async storeLocalBytes(userId: number, bytes: Buffer): Promise<AiStoredAsset> {
     assertUserId(userId)
     if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw new Error('图片内容无效')
-    return this.persist(userId, bytes, null, undefined, scopedLocalAssetId(this.outputRoot, userId, bytes))
+    return this.persist(userId, bytes, null, { preferredAssetId: scopedLocalAssetId(this.outputRoot, userId, bytes) })
   }
 
   async readOwned(userId: number, assetId: string): Promise<AiOwnedAssetRead> {
@@ -1059,11 +1059,10 @@ export class AiAssetStore {
   }
 
   /**
-   * The two paths whose bytes were paid for. When writing them out fails, the
-   * bytes go to keepUnsaved before the same error is rethrown: this is the
-   * last moment anything holds them, and the person has already been charged.
-   * Bytes that failed validation are not kept, since storing them later would
-   * fail the same way.
+   * Paid images have random ids. If the published original can already be
+   * recovered, importing the stash by content would create a second id.
+   * Keep the fallback for every other write failure, including a missing
+   * receipt or an unverified pair. Invalid image bytes are never stashed.
    */
   private async persistPaid(
     userId: number,
@@ -1071,11 +1070,12 @@ export class AiAssetStore {
     declaredMime: string | null,
     meta?: AiAssetMetadata,
   ): Promise<AiStoredAsset> {
+    let cleanupPending = false
     try {
-      return await this.persist(userId, bytes, declaredMime, meta)
+      return await this.persist(userId, bytes, declaredMime, { meta, onCleanupPending: () => { cleanupPending = true } })
     } catch (error) {
-      if (this.keepUnsaved && (error as { code?: unknown }).code === AI_ASSET_WRITE_FAILED_ERROR_CODE) {
-        const kept = await this.keepUnsaved(userId, bytes).catch(() => null)
+      if ((error as { code?: unknown }).code === AI_ASSET_WRITE_FAILED_ERROR_CODE) {
+        const kept = cleanupPending ? 'disk' : await this.keepUnsaved?.(userId, bytes).catch(() => null)
         if (kept === 'disk') Object.assign(error as Error, { code: AI_IMAGE_KEPT_UNSAVED_ERROR_CODE })
         if (kept === 'memory') Object.assign(error as Error, { code: AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE })
       }
@@ -1087,9 +1087,9 @@ export class AiAssetStore {
     userId: number,
     bytes: Buffer,
     declaredMime: string | null,
-    meta?: AiAssetMetadata,
-    preferredAssetId?: string,
+    options: { meta?: AiAssetMetadata; preferredAssetId?: string; onCleanupPending?: () => void } = {},
   ): Promise<AiStoredAsset> {
+    const { meta, preferredAssetId, onCleanupPending } = options
     if (bytes.length > this.maximumImageBytes) throw new Error('单张图片超过 64 MB 安全上限')
     const inspection = inspectAiImage(bytes, declaredMime)
     const revisedPrompt = normalizeRevisedPrompt(meta)
@@ -1113,7 +1113,7 @@ export class AiAssetStore {
       ensureSafeDataDirectory(directory, FILE_LABEL)
       await storeAssetBytes({
         userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory,
-        onPublicationRecordUnavailable: this.onPublicationRecordUnavailable,
+        onPublicationRecordUnavailable: this.onPublicationRecordUnavailable, onCleanupPending,
       }, bytes)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST' && preferredAssetId) {
