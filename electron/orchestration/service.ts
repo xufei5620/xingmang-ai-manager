@@ -393,7 +393,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return
     }
     if (team.allowance <= 0) {
-      if (input.task) await holdForCustomer(team, input.task, 'round-limit', '已达到自动运行的次数上限，请确认后继续。')
+      if (input.task) {
+        // 这次检查没有发出去，不能一直写着「检查中」。
+        endRunningReview(input.task)
+        await holdForCustomer(team, input.task, 'round-limit', '已达到自动运行的次数上限，请确认后继续。')
+      }
       else await failRound(team, round, 'unknown-error', { hasProgress: false, unconfirmed: false })
       return
     }
@@ -421,7 +425,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       report('teamwork-open-failed', error)
       return { ok: false, failure: 'tool-exited' } as const
     })
-    const text = await enqueue(team.teamworkId, async () => {
+    const sending = await enqueue(team.teamworkId, async () => {
       if (round.state !== 'prepared' || !isCurrent(lease)) {
         if (opened.ok) closeSession(opened.sessionId, lease)
         // 登录过期或换了人，不一定有谁来通知：整组写成停下，不能留着一项一直「进行中」。
@@ -462,18 +466,21 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         round.state = 'failed'
         throw error
       }
-      return built
+      // Sending starts inside this queue step. If it started afterwards, a stop that was
+      // already waiting would run first and the round would still go out and be paid for.
+      // The result is wrapped so that the queue does not wait for the tool to answer.
+      return { result: agents.send({ lease, sessionId: opened.sessionId, roundId: round.roundId, text: built }).catch((error: unknown) => {
+        report('teamwork-send-failed', error)
+        return { outcome: 'unknown' } as const
+      }) }
     }).catch(async (error: unknown) => {
       // 没记下账就不发。
       report('teamwork-prepare-failed', error)
       await enqueue(team.teamworkId, () => failRound(team, round, 'unknown-error', { hasProgress: false, unconfirmed: false })).catch(() => undefined)
       return null
     })
-    if (text === null || !opened.ok) return
-    const sent = await agents.send({ lease, sessionId: opened.sessionId, roundId: round.roundId, text }).catch((error: unknown) => {
-      report('teamwork-send-failed', error)
-      return { outcome: 'unknown' } as const
-    })
+    if (sending === null || !opened.ok) return
+    const sent = await sending.result
     await enqueue(team.teamworkId, async () => {
       if (round.state !== 'sending') return
       if (sent.outcome === 'accepted') {
@@ -624,6 +631,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     await commit(team)
   }
 
+  function endRunningReview(task: StoredTask): void {
+    const review = task.reviews.at(-1)
+    if (review?.verdict === 'running') task.reviews[task.reviews.length - 1] = { ...review, verdict: 'failed' }
+  }
+
   function interruptTask(task: StoredTask, kind: AgentFailureKind, progress: { readonly hasProgress: boolean; readonly unconfirmed: boolean }): void {
     task.status = 'interrupted'
     task.decision = null
@@ -631,8 +643,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const hasProgress = progress.hasProgress || task.phase === 'work' && task.next === 'continue'
     if (hasProgress && task.phase === 'work') task.next = 'continue'
     task.interruption = { kind, hasProgress, unconfirmed: progress.unconfirmed }
-    const running = task.reviews.at(-1)
-    if (running?.verdict === 'running') task.reviews[task.reviews.length - 1] = { ...running, verdict: 'failed' }
+    endRunningReview(task)
   }
 
   async function failRound(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind, progress: { readonly hasProgress: boolean; readonly unconfirmed: boolean }): Promise<void> {
@@ -1333,6 +1344,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     forgetUnclosed(live.sessionId)
     const entry: UnclosedTool = { holder: holderOf(team, task), teamworkId: team.teamworkId, lease: live.lease, timer: null }
     unclosed.set(live.sessionId, entry)
+    recorder.setMayStillWrite(team.teamworkId, true)
     scheduleCloseCheck(live.sessionId, entry, 0)
   }
 
@@ -1359,6 +1371,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (!entry) return
     if (entry.timer) clearTimeout(entry.timer)
     unclosed.delete(sessionId)
+    if (![...unclosed.values()].some(({ teamworkId }) => teamworkId === entry.teamworkId)) recorder.setMayStillWrite(entry.teamworkId, false)
     if (!leftovers.has(entry.holder)) return
     releaseHolder(entry.holder)
     retryWaitingWrites()
@@ -1407,8 +1420,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (finishedStatuses.has(task.status) || task.status === 'waiting' || task.status === 'needs-decision' || task.status === 'interrupted') continue
       const sent = running.some(({ round }) => round.taskId === task.plan.taskId)
       if (task.phase === 'work' && sent) task.next = 'continue'
-      const review = task.reviews.at(-1)
-      if (review?.verdict === 'running') task.reviews[task.reviews.length - 1] = { ...review, verdict: 'failed' }
+      endRunningReview(task)
       task.status = 'stopped'
       task.interruption = null
     }
@@ -1675,8 +1687,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         await commit(team)
         return stale()
       }
-      arrange(team)
       const tasks = activeTasks(team)
+      const reviewers = tasks.map(({ reviewerProviderId }) => reviewerProviderId)
+      arrange(team)
+      if (tasks.some(({ reviewerProviderId }, index) => reviewerProviderId !== reviewers[index])) {
+        // 负责检查的那一家刚好不能用，换了一家：跟客户看到的不一样，请客户再看一眼。
+        await commit(team)
+        return stale()
+      }
       await beginRecord(team)
       for (const task of tasks) task.consented = task.plan.writes.map(({ key }) => key)
       team.status = 'running'

@@ -33,6 +33,7 @@ describe('storage folder', () => {
   it('offers exactly what works in each state', () => {
     expect(Object.fromEntries(STORAGE_FOLDER_STATES.map((state) => [state, buttons(draw({ state }))]))).toEqual({
       checking: [],
+      'check-failed': ['重新检查'],
       missing: ['找回原文件夹', '选择位置'],
       ready: ['打开', '更换'],
       unavailable: ['换新位置', '重新检查', '找回原文件夹'],

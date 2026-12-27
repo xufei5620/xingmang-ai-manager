@@ -19,6 +19,7 @@ function createService(options: Partial<GroupChatServiceOptions> = {}): GroupCha
     root: path.join(root, 'data'),
     port,
     folders,
+    pictures: { draw: async () => ({ bytes: Buffer.from('picture'), mimeType: 'image/webp', width: 1120, height: 900 }), dispose: () => undefined },
     currentLease: () => lease,
     freeBytes: async () => 100 * 1024 ** 3,
     stopTimeoutMs: 60,
@@ -36,7 +37,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
-  await service.quiesce()
+  await service.prepareToQuit()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -160,6 +161,21 @@ describe('sending to several AIs at once', () => {
     expect(stuck.members[0]).toMatchObject({ hasProgress: true, failure: { code: 'SEND_UNCONFIRMED' } })
     expect(port.sends).toHaveLength(1)
     expect(port.stops).toHaveLength(1)
+  })
+
+  it('only continues when the tool turned out to have the request while it was being stopped', async () => {
+    port.outcome = () => { throw new Error('pipe closed') }
+    let closeStop: (result: { closed: boolean }) => void = () => undefined
+    const stop = vi.spyOn(port, 'stop').mockImplementation(() => new Promise((resolve) => { closeStop = resolve }))
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'] })))
+    await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1))
+    port.emit(port.last('codex'), { type: 'text', delta: '正在做' })
+    closeStop({ closed: true })
+    expect((await untilStates(groupId, { codex: 'interrupted' })).members[0]).toMatchObject({ hasProgress: true, failure: null })
+    port.outcome = null
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('codex').text).toBe('继续')
   })
 
   it('keeps counting an unclear send as working until the tool has really stopped', async () => {
@@ -360,7 +376,7 @@ describe('sending to several AIs at once', () => {
 describe('project folder checks', () => {
   it('stops before copying when space is short', async () => {
     folders.add('shop', { a: 'x' })
-    await service.quiesce()
+    await service.prepareToQuit()
     service = createService({ freeBytes: async () => 1024 })
     expect(await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' } }))).toMatchObject({ ok: false, error: { code: 'INSUFFICIENT_SPACE' } })
     expect(port.sends).toEqual([])
@@ -571,7 +587,7 @@ describe('versions', () => {
     const file = path.join(root, 'data', 'xm-7', groupId, 'group.json')
     const record = JSON.parse(fs.readFileSync(file, 'utf8'))
     fs.writeFileSync(path.join(port.workFolder('codex'), 'a'), '1')
-    await service.quiesce()
+    await service.prepareToQuit()
     fs.writeFileSync(file, JSON.stringify({ ...record, members: [{ ...record.members[0], state: 'running', resultUnsaved: true }] }))
     service = createService()
     await untilStates(groupId, { codex: 'interrupted' })
@@ -628,6 +644,16 @@ describe('writing a version into the project', () => {
     expect(await service.undoAdoption({ groupId })).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
   })
 
+  it('records the chosen version when the project already has the same files, and can take it back', async () => {
+    const { groupId, page } = await twoVersions()
+    fs.writeFileSync(page, 'codex')
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
+    expect(preview).toMatchObject({ added: [], modified: [], conflicts: [], deletions: [] })
+    expect(data(await service.adopt({ previewId: preview.previewId })).adoption).toEqual({ providerId: 'codex', version: 1 })
+    expect(data(await service.undoAdoption({ groupId })).group.adoption).toBeNull()
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+  })
+
   it('never overwrites a file the customer changed meanwhile', async () => {
     const { groupId, page } = await twoVersions()
     fs.writeFileSync(page, 'mine')
@@ -653,7 +679,7 @@ describe('writing a version into the project', () => {
     await untilStates(groupId, { codex: 'ready' })
     expect(folders.known.size).toBe(0)
     const group = data(await adoptVersion(groupId, 'codex'))
-    expect(group.folder).toMatchObject({ kind: 'project', name: '花店制作官网' })
+    expect(group.folder).toMatchObject({ kind: 'project', name: '花店官网' })
     const folder = [...folders.known.values()][0].path
     expect(fs.readFileSync(path.join(folder, 'index.html'), 'utf8')).toBe('x')
   })
@@ -670,6 +696,30 @@ describe('writing a version into the project', () => {
     data(await service.adopt({ previewId: first.previewId }))
     expect(await service.adopt({ previewId: second.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
     expect(folders.known.size).toBe(1)
+  })
+
+  it('reports a write that failed, with the files it could not put back', async () => {
+    const project = folders.add('shop', { 'a.html': 'old', 'b.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'a.html': 'new', 'b.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const updates: { writePercent: number | null; unrestoredFiles: readonly string[] }[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') updates.push(event.group) })
+    const real = fs.promises.rename
+    let stuck = false
+    const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === path.join(project, 'b.html')) stuck = true
+      if (stuck && String(to).startsWith(project + path.sep)) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+      return real(from, to)
+    })
+    try {
+      expect((await adoptVersion(groupId, 'codex')).ok).toBe(false)
+    } finally {
+      busy.mockRestore()
+      unsubscribe()
+    }
+    expect(updates.at(-1)).toMatchObject({ writePercent: null, unrestoredFiles: ['a.html'] })
+    expect(fs.readFileSync(path.join(project, 'a.html'), 'utf8')).toBe('new')
   })
 
   it('asks where to put it when the group has no folder', async () => {
@@ -975,5 +1025,153 @@ describe('deleting', () => {
     for (let index = 0; index < 40; index += 1) expect((await service.previewDeletion({ groupId })).ok).toBe(true)
     going = false
     await writing
+  })
+})
+
+describe('page pictures', () => {
+  async function drawing(files: Record<string, string>, draw: GroupChatServiceOptions['pictures']['draw']) {
+    await service.prepareToQuit()
+    service = createService({ pictures: { draw, dispose: () => undefined } })
+    folders.add('shop', { 'old.css': 'body{}', 'notes.txt': 'n' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', files)
+    await untilStates(groupId, { codex: 'ready' })
+    return { groupId, providerId: 'codex', version: 1, device: 'desktop' as const }
+  }
+
+  it('hands over only the files of that version and draws each picture once', async () => {
+    const draw = vi.fn<GroupChatServiceOptions['pictures']['draw']>(async (request) => {
+      expect(request.page).toBe('index.html')
+      expect(['index.html', 'old.css', '../group.json', 'extra.js'].map(request.hasFile)).toEqual([true, true, false, false])
+      expect(String(await request.readFile('index.html'))).toBe('<p>hi')
+      expect(String(await request.readFile('old.css'))).toBe('body{}')
+      await expect(request.readFile('../group.json')).rejects.toThrow()
+      return { bytes: Buffer.from('ok'), mimeType: 'image/webp', width: 1120, height: 800 }
+    })
+    const input = await drawing({ 'index.html': '<p>hi' }, draw)
+    const [first, second] = await Promise.all([service.getPagePicture(input), service.getPagePicture(input)])
+    expect(data(first)).toEqual({ providerId: 'codex', version: 1, device: 'desktop', url: 'data:image/webp;base64,b2s=', width: 1120, height: 800 })
+    expect(second).toEqual(first)
+    expect(draw).toHaveBeenCalledTimes(1)
+    expect((await service.getPagePicture({ ...input, device: 'tv' })).ok).toBe(false)
+  })
+
+  it('has no picture for results that are not a page, and tries again after a failure', async () => {
+    const draw = vi.fn<GroupChatServiceOptions['pictures']['draw']>().mockRejectedValue(new Error('gone'))
+    const input = await drawing({ 'report.csv': 'a,b' }, draw)
+    expect(data(await service.getPagePicture(input))).toBeNull()
+    port.finish('codex', {})
+    data(await service.followUp({ groupId: input.groupId, clientRequestId: nextRequest(), text: '做网页', providerIds: ['codex'] }))
+    await vi.waitFor(() => expect(port.sends).toHaveLength(2))
+    port.finish('codex', { 'index.html': '<p>' })
+    await vi.waitFor(async () => expect(data(await service.describeVersion({ ...input, version: 2 })).pages).toEqual(['index.html']))
+    expect((await service.getPagePicture({ ...input, version: 2 })).ok).toBe(false)
+    expect((await service.getPagePicture({ ...input, version: 2 })).ok).toBe(false)
+    expect(draw).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['another login', 'deletion'])('stops drawing on %s', async (reason) => {
+    const draw = vi.fn<GroupChatServiceOptions['pictures']['draw']>(({ signal }) => new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason))))
+    const input = await drawing({ 'index.html': '<p>' }, draw)
+    const picture = service.getPagePicture(input)
+    await vi.waitFor(() => expect(draw).toHaveBeenCalled())
+    if (reason === 'deletion') data(await service.deleteGroup({ groupId: input.groupId }))
+    else {
+      lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+      await service.handleAccountChange()
+    }
+    expect(await picture).toMatchObject({ ok: false, error: { code: 'CANCELLED' } })
+  })
+})
+
+describe('a project folder that is gone', () => {
+  it('saves the whole version to a new folder, and later versions follow it there', async () => {
+    folders.add('shop', { 'index.html': 'old', 'logo.svg': 'logo' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    data(await adoptVersion(groupId, 'codex'))
+    const version = { groupId, providerId: 'codex', version: 1 }
+
+    // 文件夹还在的时候，不许换地方。
+    expect(data(await service.previewAdoption({ ...version, destination: { kind: 'new' } }))).toMatchObject({ folderName: 'shop', added: [] })
+    folders.known.delete('shop')
+    expect(await service.previewAdoption(version)).toMatchObject({ ok: false, error: { code: 'FOLDER_UNAVAILABLE' } })
+
+    const preview = data(await service.previewAdoption({ ...version, destination: { kind: 'new' } }))
+    expect(preview).toMatchObject({ added: ['index.html', 'logo.svg'], conflicts: [], deletions: [] })
+    const saved = data(await service.adopt({ previewId: preview.previewId }))
+    const folder = folders.known.get(saved.folder.folderId ?? '')
+    expect(fs.readdirSync(folder?.path ?? '').sort()).toEqual(['index.html', 'logo.svg'])
+    expect(saved).toMatchObject({ folder: { missing: false }, adoption: { providerId: 'codex', version: 1 } })
+    data(await service.undoAdoption({ groupId }))
+    expect(fs.readdirSync(folder?.path ?? '')).toEqual([])
+    expect(await service.undoAdoption({ groupId })).toMatchObject({ ok: false, error: { code: 'ADOPTION_NOT_FOUND' } })
+    expect(data(await service.previewAdoption(version)).added).toEqual(['index.html', 'logo.svg'])
+  })
+
+  it('ignores what a check of the old folder says once the project has moved to a new one', async () => {
+    folders.add('shop', { 'index.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    folders.known.delete('shop')
+    const version = { groupId, providerId: 'codex', version: 1 }
+    const preview = data(await service.previewAdoption({ ...version, destination: { kind: 'new' } }))
+    const resolve = folders.resolve.bind(folders)
+    let answer = () => {}
+    const late = vi.spyOn(folders, 'resolve').mockImplementationOnce(() => new Promise((done) => { answer = () => done(null) }))
+    await service.getSnapshot()
+    expect(late).toHaveBeenCalledTimes(1)
+    late.mockImplementation(resolve)
+    data(await service.adopt({ previewId: preview.previewId }))
+    const missing: boolean[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') missing.push(event.group.folder.missing) })
+    answer()
+    await new Promise((done) => setTimeout(done, 0))
+    unsubscribe()
+    expect(missing).not.toContain(true)
+    expect(data(await service.getSnapshot()).groups[0].folder.missing).toBe(false)
+  })
+
+  it('tells the interface as soon as a preview finds the folder gone or back', async () => {
+    folders.add('shop', { 'index.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const missing: boolean[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') missing.push(event.group.folder.missing) })
+    const known = folders.known.get('shop')
+    folders.known.delete('shop')
+    const version = { groupId, providerId: 'codex', version: 1 }
+    expect(await service.previewAdoption(version)).toMatchObject({ ok: false, error: { code: 'FOLDER_UNAVAILABLE' } })
+    expect(missing.at(-1)).toBe(true)
+    expect(data(await service.previewAdoption({ ...version, destination: { kind: 'new' } })).added).toEqual(['index.html'])
+    if (known) folders.known.set('shop', known)
+    expect(data(await service.previewAdoption({ ...version, destination: { kind: 'new' } }))).toMatchObject({ folderName: 'shop', modified: ['index.html'] })
+    expect(missing.at(-1)).toBe(false)
+
+    // 看过以后、写入以前没的，和重新打开这一页时才发现的，也一样。
+    const preview = data(await service.previewAdoption(version))
+    folders.known.delete('shop')
+    expect((await service.adopt({ previewId: preview.previewId })).ok).toBe(false)
+    expect(missing.at(-1)).toBe(true)
+    if (known) folders.known.set('shop', known)
+    data(await service.getSnapshot())
+    await vi.waitFor(() => expect(missing.at(-1)).toBe(false))
+    unsubscribe()
+  })
+
+  it('writes nowhere when the folder came back before the customer confirmed', async () => {
+    folders.add('shop', { 'index.html': 'old' })
+    const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': 'new' })
+    await untilStates(groupId, { codex: 'ready' })
+    const known = folders.known.get('shop')
+    folders.known.delete('shop')
+    const preview = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1, destination: { kind: 'new' } }))
+    if (known) folders.known.set('shop', known)
+    expect(await service.adopt({ previewId: preview.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    expect([...folders.known.keys()]).toEqual(['shop'])
   })
 })

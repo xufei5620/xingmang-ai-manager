@@ -96,6 +96,21 @@ describe('teamwork over the hosted chats', () => {
     expect(events).toMatchObject([{ type: 'approval-requested', roundId: 'round-1', action: { kind: 'command', command: 'npm run' }, incomplete: true }])
   })
 
+  it('passes on a deletion with exact files as files, and nothing that mixes in other changes', async () => {
+    const { chats, agents, events } = connect()
+    const opened = await agents.openSession({ lease, providerId: 'codex', folder, sessionId: null, access: 'ask-before-writing' })
+    if (!opened.ok) throw new Error('not opened')
+    await agents.send({ lease, sessionId: opened.sessionId, roundId: 'round-1', text: '删' })
+    const [turn] = chats.turns
+    const removed = { absolutePath: path.join(folder, '甲.md'), change: 'delete' } as const
+    const mixed = [removed, { absolutePath: path.join(folder, '乙.md'), change: 'modify' }] as const
+    expect(await turn.askApproval({ approval: { kind: 'delete-file', complete: true }, writeTargets: null, fileChanges: mixed })).toMatchObject({ decision: 'deny' })
+    expect(events).toEqual([])
+    void turn.askApproval({ approval: { kind: 'delete-file', complete: true }, writeTargets: null, fileChanges: [removed] })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(events).toMatchObject([{ type: 'approval-requested', incomplete: false, action: { kind: 'files', files: [{ path: removed.absolutePath, operation: 'delete' }] } }])
+  })
+
   it('refuses a deletion without exact files by itself, but not for ever', async () => {
     const { chats, agents, events } = connect()
     const opened = await agents.openSession({ lease, providerId: 'codex', folder, sessionId: null, access: 'ask-before-writing' })

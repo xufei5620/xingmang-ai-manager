@@ -1019,11 +1019,36 @@ function resolveSingleMountPoint(mountRoot, reportedMountPoints) {
   return mounted[0]
 }
 
-async function detachMountPoints(mountPoints, commandRunner) {
+// 核对做完要卸载时，系统里别的程序（多半是安全扫描）可能还在读这个映像，`-force` 也会被拒。
+// 这时候核对的结果已经有了，等一会儿再卸就行，不用让整次出包从头来。
+// 只认“被占用”这一种，别的失败当场报；等完还是卸不掉，照旧算失败。
+const DETACH_RETRY_DELAYS_MS = [5_000, 10_000, 20_000]
+
+function isBusyDetachError(error) {
+  return [error?.message, error?.stderr].some((text) => typeof text === 'string' && /hdiutil: [^\n]* - Resource busy/.test(text))
+}
+
+function waitMilliseconds(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+async function detachMountPoint(mountPoint, commandRunner, wait) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await commandRunner('/usr/bin/hdiutil', ['detach', mountPoint, '-force'])
+      return
+    } catch (error) {
+      if (attempt >= DETACH_RETRY_DELAYS_MS.length || !isBusyDetachError(error)) throw error
+      await wait(DETACH_RETRY_DELAYS_MS[attempt])
+    }
+  }
+}
+
+async function detachMountPoints(mountPoints, commandRunner, wait) {
   const failures = []
   for (const mountPoint of mountPoints) {
     try {
-      await commandRunner('/usr/bin/hdiutil', ['detach', mountPoint, '-force'])
+      await detachMountPoint(mountPoint, commandRunner, wait)
     } catch (error) {
       failures.push(`${mountPoint}：${error.message}`)
     }
@@ -1088,7 +1113,7 @@ async function verifyDmgApplication(dmgPath, architecture, options) {
   } catch (error) {
     if (!inspectionError) inspectionError = error
   }
-  const detachFailures = await detachMountPoints(mounted, commandRunner)
+  const detachFailures = await detachMountPoints(mounted, commandRunner, options.wait || waitMilliseconds)
   // Clear the mount root only once nothing is attached under it: deleting it
   // while a read-only volume is still mounted fails on that volume's own files
   // and would replace the detach error with a misleading one.

@@ -64,16 +64,29 @@ async function update(session: KnownWorksSession, rootId: string, generation: nu
   }, session.assertCurrent, () => undefined)
 }
 
-export async function countRows(session: RecoverySession, directory: string): Promise<number> {
+async function listRows(session: RecoverySession, directory: string): Promise<string[]> {
   const index = objectIndex(path.join(directory, accountScope(session)))
-  let works = 0
+  const ids: string[] = []
   for (const shard of await readDirectoryEntries(index, 256 + 8, '素材清单')) {
     if (!shard.isDirectory()) continue
     const rows = await readDirectoryEntries(path.join(index, shard.name), 200_000, '素材清单')
     session.assertCurrent()
-    works += rows.filter((row) => /^[a-f0-9-]{36}\.json$/.test(row.name)).length
+    ids.push(...rows.filter((row) => /^[a-f0-9-]{36}\.json$/.test(row.name)).map((row) => row.name))
   }
-  return works
+  return ids
+}
+
+export async function countRows(session: RecoverySession, directory: string): Promise<number> {
+  return (await listRows(session, directory)).length
+}
+
+/** How many works only one of two folders with the same identity has. */
+export async function compareWorks(session: RecoverySession, directory: string, other: string): Promise<{ gained: number; lacking: number }> {
+  const [mine, theirs] = [new Set(await listRows(session, directory)), new Set(await listRows(session, other))]
+  return {
+    gained: [...mine].filter((id) => !theirs.has(id)).length,
+    lacking: [...theirs].filter((id) => !mine.has(id)).length,
+  }
 }
 
 /** Called at login with the folder that was opened. The number never goes down, rows are only marked as deleted. */

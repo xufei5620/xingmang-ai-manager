@@ -133,6 +133,11 @@ const uiDomainMethods = {
   ],
 
   // AI 群聊（groupChat）
+  groupChat: [
+    'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers', 'inspectFolder', 'start', 'cancelStart',
+    'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt',
+    'undoAdoption', 'previewDeletion', 'deleteGroup',
+  ],
 
   // 机器人（bots）
   bots: [
@@ -224,7 +229,7 @@ const uiDomainMethods = {
   // 素材文件夹（storage）
   storage: [
     'getState', 'recheck', 'listPlaces', 'browseForPlace', 'chooseFolder', 'continueMove', 'cancelMove',
-    'browseForExistingFolder', 'useExistingFolder', 'openFolder',
+    'browseForExistingFolder', 'useExistingFolder', 'measureOlderCopies', 'removeOlderCopies', 'openFolder',
   ],
 
   // 软件更新（updates）

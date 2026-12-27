@@ -55,7 +55,10 @@ function installFakeBridge() {
           return ok({ opened: true, tradeNo: payment.tradeNo })
         }),
         closePaymentWindow: record('closeWindow', async () => { if (payment?.stage === 'waiting') setPayment({ ...payment, stage: 'confirming' }); return ok({ closed: true }) }),
-        listTopupOrders: async ({ page, pageSize }) => ok({ page, pageSize, total: orders.length, orders }),
+        listTopupOrders: record('listOrders', async ({ page, pageSize, keyword }) => {
+          if (keyword) return ok({ page, pageSize, total: 1, orders: [{ ...orders[0], id: 1, tradeNo: 'USR-OLD-1', paidAmount: 66 }].filter(({ tradeNo }) => tradeNo === keyword) })
+          return ok({ page, pageSize, total: setup.manyOrders ? 2001 : orders.length, orders })
+        }),
         redeemTopupCode: record('redeem', async ({ code }) => {
           if (code !== 'GOOD') return fail('REDEMPTION_INVALID', '兑换码无效或已使用，请核对兑换记录。')
           balance += 5
@@ -264,6 +267,13 @@ export default function register({ check, open }) {
     await settings(page).getByRole('button', { name: '$20', exact: true }).click()
     await settings(page).getByRole('button', { name: '立即支付 ¥18' }).click()
     await twice.getByText('上一笔付款已收到').waitFor()
+    // Escape only closes this question: it is not consent, and the settings stay open.
+    await page.keyboard.press('Escape')
+    await twice.waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'createTopup')).length, 0)
+    assert.equal(await settings(page).count(), 1)
+    await settings(page).getByRole('button', { name: '立即支付 ¥18' }).click()
+    await twice.waitFor()
     await twice.getByRole('button', { name: '先不付款' }).click()
     assert.equal((await called(page, 'createTopup')).length, 0)
     await settings(page).getByRole('button', { name: '订阅套餐' }).click()
@@ -407,6 +417,20 @@ export default function register({ check, open }) {
     await page.evaluate(() => window.fakeHost.orders.unshift({ ...window.fakeHost.orders[0], id: 10, amount: 30, paidAmount: 27, tradeNo: 'USR950' }))
     await push(page, { stage: 'success' })
     await settings(page).getByText('¥27.00').first().waitFor()
+  })
+
+  check('an order older than the ones on hand is asked for once, after typing stops', async (page) => {
+    await openRecharge(page, { manyOrders: true })
+    await settings(page).getByRole('button', { name: '订单发票' }).click()
+    await settings(page).getByText(/仅统计最近/).waitFor()
+    const search = settings(page).getByPlaceholder('搜索订单号')
+    await search.fill('USR900')
+    await settings(page).getByText('¥45.00').waitFor({ state: 'detached' })
+    await search.fill('')
+    await search.pressSequentially('USR-OLD-1', { delay: 20 })
+    await settings(page).getByText('¥66.00').first().waitFor()
+    const searched = (await called(page, 'listOrders')).filter(([query]) => query.keyword)
+    assert.deepEqual(searched.map(([{ keyword }]) => keyword), ['USR-OLD-1'])
   })
 
   check('settling the only order on the last page falls back to the page before it', async (page) => {

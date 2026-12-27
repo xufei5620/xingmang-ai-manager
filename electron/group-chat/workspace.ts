@@ -197,6 +197,10 @@ export async function createBase(
   return index
 }
 
+// 硬盘记时间一格一格的，Windows 上尤其粗：刚写完马上改成一样长的，时间可能一点没变。
+// 记的时候还太新的就不记，以后照样读一遍内容。exFAT 一格是 2 秒。
+const settledAfterNs = 3_000_000_000n
+
 /** 把一整套文件放进 AI 干活的文件夹。文件夹本身留着：它是对话的工作目录，Windows 上可能正被占着。 */
 export async function fillWorkFolder(
   files: FileIndex,
@@ -214,6 +218,8 @@ export async function fillWorkFolder(
   const stamps: StampIndex = new Map()
   for (const file of files.values()) {
     const stats = await fs.promises.lstat(resolveInside(workRoot, file.path), { bigint: true })
+    const latest = stats.mtimeNs > stats.ctimeNs ? stats.mtimeNs : stats.ctimeNs
+    if (BigInt(Date.now()) * 1_000_000n - latest < settledAfterNs) continue
     stamps.set(file.path, { ino: stats.ino, size: stats.size, mtimeNs: stats.mtimeNs, ctimeNs: stats.ctimeNs, sha256: file.sha256 })
   }
   return stamps

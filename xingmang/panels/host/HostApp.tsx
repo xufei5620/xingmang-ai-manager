@@ -44,6 +44,7 @@ import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
 import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
 import { useAvatar } from './settings/local/use-avatar'
 import { useDisplayPreferences } from './settings/local/use-display-preferences'
+import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
 import { useSidebarApps } from './use-sidebar-apps'
@@ -583,6 +584,16 @@ export function HostApp(props: HostAppProps) {
               announcements={domains.announcements}
               canRecharge={isReady('recharge') || findSettingsPage(settingsPages, 'recharge') !== undefined}
               onRecharge={() => openPage('recharge', 'page')}
+            />
+          )}
+          {hostState.authenticated && domains && readyDomains.includes('storage') && findSettingsPage(settingsPages, 'privacy') && (
+            // 每个账号的素材文件夹是分开的，换了人重新提一次。
+            <StorageNotice
+              key={`storage:${owner ?? 'signed-out'}`}
+              storage={domains.storage}
+              quiet={openSettings !== null}
+              showToast={showToast}
+              onOpen={() => openSection('privacy')}
             />
           )}
           {closePrompt}

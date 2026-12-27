@@ -8,11 +8,13 @@ export type {
   GroupChatAdoptionPreview,
   GroupChatAdoptionView,
   GroupChatAttachmentView,
+  GroupChatChooseImagesInput,
   GroupChatConflict,
   GroupChatConflictChoice,
   GroupChatDeletion,
   GroupChatDeletionPreview,
   GroupChatErrorCode,
+  GroupChatFolder,
   GroupChatFolderInput,
   GroupChatFolderInspection,
   GroupChatFolderView,
@@ -22,8 +24,11 @@ export type {
   GroupChatMemberOption,
   GroupChatMemberState,
   GroupChatOmission,
+  GroupChatPagePicture,
+  GroupChatPagePictureInput,
   GroupChatPreviewAdoptionInput,
   GroupChatResumeInput,
+  GroupChatShowInFolderInput,
   GroupChatStartInput,
   GroupChatStopInput,
   GroupChatVersionDetail,
@@ -67,11 +72,10 @@ export interface GroupChatRespondInput extends Omit<contract.GroupChatRespondInp
   readonly response: GroupChatPendingResponse
 }
 
-/** 换账号时带的整份清单由接线那一层补上。 */
-export type GroupChatEvent =
+export type GroupChatEvent = { readonly sessionRevision: number } & (
   | { readonly type: 'group-updated'; readonly group: GroupChatView }
-  | Exclude<contract.GroupChatEvent, { readonly type: 'group-updated' | 'account-scope-reset' }>
-  | { readonly type: 'account-scope-reset' }
+  | { readonly type: 'group-removed'; readonly groupId: string }
+)
 
 export interface GroupChatLease {
   readonly siteId: 'xm' | 'api'

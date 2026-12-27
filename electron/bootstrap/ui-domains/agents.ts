@@ -5,7 +5,7 @@ import path from 'node:path'
 import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-service'
 import { createHostOperations } from '../../agents/host-operations'
 import { createExternalShellLauncher } from '../../system-shell'
-import { buildElevatedInstallPrompt } from '../elevated-install-prompt'
+import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -22,7 +22,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     const window = environment.mainWindow()
     return (await (window ? dialog.showMessageBox(window, options) : dialog.showMessageBox(options))).response
   }
-  const confirmElevatedInstall = buildElevatedInstallPrompt({
+  const confirmElevatedInstall = resolveSharedElevatedInstallPrompt(systemService, {
     platform: environment.platform, windowsExecutionMode: systemService.windowsExecutionMode, ask,
   })
   const agents = createAgentsService({

@@ -372,7 +372,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         tradeNo: order.tradeNo, paymentMethod: order.paymentMethod, paymentProvider: order.paymentProvider,
         createdAt: order.createdAt, completedAt: order.completedAt,
         // 钱收到了还没到账的，不能写成待支付或支付失败，客户会再付一次。
-        status: order.settlement ? 'unknown' as const : order.status,
+        status: order.settlement ? 'unknown' as const : order.refund ?? order.status,
+        ...(order.kind ? { kind: order.kind } : {}),
       })) }
     }, true),
     redeemTopupCode: (input: unknown) => mutate(async lease => {

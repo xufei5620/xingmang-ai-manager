@@ -32,6 +32,8 @@ export const storageDomain = defineUiDomain<StorageDomainService>()({
         return { foundId: requireIdentifier(input.foundId, '素材文件夹') }
       },
     },
+    measureOlderCopies: { log: 'quiet-success', input: 'none' },
+    removeOlderCopies: { log: 'normal', input: 'none' },
     openFolder: { log: 'normal', input: 'none' },
   },
 })

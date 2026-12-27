@@ -30,6 +30,12 @@ export async function readAllOrders(billing: Pick<BillingDomainService, 'topup'>
   return uiOk({ orders: [...orders.values()], partial })
 }
 
+/** 没读全时按订单号去找更早的那一笔。站点要整个单号对上才给，认不得搜索词的会把第一页原样回来，所以再核一遍。 */
+export async function findOlderOrders(billing: Pick<BillingDomainService, 'topup'>, tradeNo: string): Promise<UiResult<readonly TopupOrder[], BillingErrorCode>> {
+  const result = await billing.topup.listTopupOrders({ page: 1, pageSize: 20, keyword: tradeNo })
+  return result.ok ? uiOk(result.data.orders.filter((order) => order.tradeNo.toUpperCase() === tradeNo.toUpperCase())) : result
+}
+
 export async function readRecentOrders(billing: Pick<BillingDomainService, 'topup'>): Promise<UiResult<readonly TopupOrder[], BillingErrorCode>> {
   const result = await billing.topup.listTopupOrders({ page: 1, pageSize: 20 })
   return result.ok ? uiOk(result.data.orders) : result

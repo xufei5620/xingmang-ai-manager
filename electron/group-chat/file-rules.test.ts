@@ -39,7 +39,9 @@ describe('group chat file rules', () => {
   })
 
   it('derives a folder-safe title from the first clause', () => {
-    expect(deriveGroupTitle('为花店制作官网，使用附件照片')).toBe('花店制作官网')
+    expect(deriveGroupTitle('为花店制作官网，使用附件照片')).toBe('花店官网')
+    expect(deriveGroupTitle('为花店做一个网页')).toBe('花店网页')
+    expect(deriveGroupTitle('为什么天空是蓝的')).toBe('为什么天空是蓝的')
     expect(deriveGroupTitle('CON')).toBe('新建群聊')
     expect(deriveGroupTitle('../..')).toBe('新建群聊')
   })

@@ -19,6 +19,8 @@ export type StorageErrorCode =
 export const STORAGE_FOLDER_STATES = [
   /** 登录后还在核对，或有旧任务没停下，稍后自动再试。 */
   'checking',
+  /** 作品记录读不出来，什么都没改。给「重新检查」，后台也会隔几分钟自己再试。 */
+  'check-failed',
   /** 没有自动建。earlierFolder 有值时先问要不要接着用它；另给「选择位置」和「找回原文件夹」。 */
   'missing',
   'ready',
@@ -114,6 +116,10 @@ export interface StorageDomainService {
   browseForExistingFolder(): Promise<UiResult<StorageFoundFolder | null, StorageErrorCode>>
   /** 客户看过 works 数量、点了确认后调。 */
   useExistingFolder(input: { readonly foundId: string }): Promise<UiResult<StorageSnapshot, StorageErrorCode>>
+  /** 来回换文件夹留下的、现在的文件夹里也有的旧副本占多少。只看名字和大小，不改动。 */
+  measureOlderCopies(): Promise<UiResult<{ readonly bytes: number }, StorageErrorCode>>
+  /** 客户点头后调。逐个读过、内容完全相同才删旧的那份，不一样的都留着。 */
+  removeOlderCopies(): Promise<UiResult<{ readonly freedBytes: number }, StorageErrorCode>>
   openFolder(): Promise<UiResult<null, StorageErrorCode>>
   subscribe(listener: (event: StorageDomainEvent) => void): UiUnsubscribe
 }

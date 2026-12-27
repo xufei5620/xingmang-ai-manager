@@ -1,7 +1,7 @@
 import type { InvoiceOrder } from '../../../../core/invoice-contract'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import type { BillingCapabilities, SubscriptionPlan, SubscriptionRecord, TopupInfo, TopupOrder, TopupPaymentMethod } from '../../../../core/index'
-import type { OrderKind, OrderPaymentMethod, OrderRecord, OrderStatus } from '../../../pages/settings/orders/orders-view'
+import { refundStatuses, type OrderKind, type OrderPaymentMethod, type OrderRecord, type OrderStatus } from '../../../pages/settings/orders/orders-view'
 import type { PaymentRecord } from '../../../pages/settings/purchase/payment-view'
 import { toLocalDay, toLocalTime, type Day } from '../../../pages/settings/records/calendar'
 import { formatMoney, type Currency } from '../../../pages/settings/records/money'
@@ -90,12 +90,13 @@ export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, to
   }
 }
 
-const orderStatusNames: Readonly<Record<TopupOrder['status'], OrderStatus>> = { pending: 'pending', success: 'paid', failed: 'failed', expired: 'expired', unknown: 'unknown' }
+const orderStatusNames: Readonly<Record<TopupOrder['status'], OrderStatus>> = { pending: 'pending', success: 'paid', failed: 'failed', expired: 'expired', unknown: 'unknown', refunding: 'refunding', 'partially-refunded': 'partially-refunded', refunded: 'refunded' }
 
-/** 星芒账号的订阅单只能靠单号开头认；历史账号的单号是另一套，不按这个认。 */
+/** 接口说了是哪种就照它的。没说的只有一种账号能靠单号开头认，另一种的单号是另一套，不按这个认。 */
 const subscriptionTradeNoPrefixes = ['SUBUSR', 'sub_ref_', 'WAFFO_PANCAKE_SUB-']
 
 function resolveOrderKind(order: TopupOrder, siteId: BillingCapabilities['siteId']): OrderKind {
+  if (order.kind) return order.kind === 'subscription' ? 'subscription' : 'topup'
   return siteId === 'xm' && subscriptionTradeNoPrefixes.some((prefix) => order.tradeNo.startsWith(prefix)) ? 'subscription' : 'topup'
 }
 
@@ -105,8 +106,12 @@ export function findInvoiceOrder(order: Pick<TopupOrder, 'id' | 'tradeNo'>, invo
     ?? invoiceOrders.find(({ tradeNo, topupOrderId }) => tradeNo === null && topupOrderId === order.id)
 }
 
+function isRefund(status: TopupOrder['status']): boolean {
+  return refundStatuses.includes(orderStatusNames[status])
+}
+
 function describePaidTime({ createdAt, completedAt, status }: TopupOrder): string | null {
-  if (status !== 'success' || !completedAt || !Number.isFinite(Date.parse(completedAt))) return null
+  if ((status !== 'success' && !isRefund(status)) || !completedAt || !Number.isFinite(Date.parse(completedAt))) return null
   const day = toLocalDay(completedAt)
   const time = toLocalTime(completedAt)
   return day === toLocalDay(createdAt) ? time : `${day} ${time}`
@@ -135,7 +140,7 @@ export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['si
     // 历史账号的订单只记了付的那一档，倍数可能早就改过，不拿现在的去乘。
     creditedAmount: siteId === 'xm' && kind === 'topup' && order.status === 'success' && order.amount > 0 ? order.amount : null,
     monthlyQuota: null,
-    invoice: invoiceOrder?.state === 'available' ? 'available' : invoiceOrder?.state === 'issued' || invoiceOrder?.state === 'held' ? 'issued' : 'none',
+    invoice: invoiceOrder?.state === 'available' ? isRefund(order.status) ? 'none' : 'available' : invoiceOrder?.state === 'issued' || invoiceOrder?.state === 'held' ? 'issued' : 'none',
   }
 }
 

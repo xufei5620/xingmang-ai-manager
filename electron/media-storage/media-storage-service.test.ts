@@ -212,6 +212,14 @@ describe('media storage service', () => {
     await eventually(async () => expect(await f.state()).toMatchObject({ state: 'missing' }))
   })
 
+  it('says that the records cannot be read, and gets on after another look', async () => {
+    const f = fixture({ defaultFolder: true })
+    vi.spyOn(f.recovery, 'takeOver').mockRejectedValueOnce(new Error('unverifiable'))
+    await f.host.onAccountChanged()
+    expect(await f.state()).toMatchObject({ state: 'check-failed' })
+    expect(await f.service.recheck()).toMatchObject({ ok: true, data: { state: 'ready' } })
+  })
+
   it('looks again by itself for a folder whose disk was only away for a while', async () => {
     const f = fixture()
     await f.host.onAccountChanged()
@@ -345,6 +353,7 @@ describe('media storage service', () => {
     expect(lastMove?.customerMessage).not.toContain(f.base)
     await f.service.chooseFolder({ placeId: lastMove!.changedWorkPlaceId!, changedConfirmed: true })
     await eventually(async () => expect(await f.state()).toMatchObject({ state: 'ready', lastMove: { result: 'finished', changedWorkPlaceId: null } }))
+    expect((await f.state()).lastMove?.customerMessage).toContain('有 1 件改过的作品按现在的样子搬了过来')
     expect(fs.readFileSync(path.join(f.base, '乙', recovered, id, 'asset.png'), 'utf8')).toBe('edited')
   })
 

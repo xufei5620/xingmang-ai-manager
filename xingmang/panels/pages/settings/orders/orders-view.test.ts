@@ -3,13 +3,22 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { sampleOrders } from '../../../fixtures/billing'
 import { OrderRow } from './OrderRow'
-import { defaultOrdersFilter, describeOrderTime, filterOrders, isOrdersFiltered, summarizeOrders, type OrderRecord } from './orders-view'
+import { defaultOrdersFilter, describeOrderTime, filterOrders, isOrdersFiltered, refundStatuses, summarizeOrders, type OrderRecord } from './orders-view'
 
 const order: OrderRecord = { id: '1', kind: 'topup', planTitle: null, method: 'alipay', amount: 100, status: 'paid', currency: 'CNY', creditCurrency: 'CNY', canContinue: false, day: '2026-12-20', time: '14:32', paidTime: '14:34', number: 'XM1', creditedAmount: 100, monthlyQuota: null, invoice: 'available' }
 
 describe('orders', () => {
   it('counts only money that left Alipay or WeChat, so balance purchases are not counted twice', () => {
     expect(summarizeOrders([order, { ...order, method: 'balance' }, { ...order, method: null, kind: 'code' }, { ...order, status: 'pending' }])).toEqual({ paidAmount: 100, paidCount: 3 })
+  })
+
+  it.each(refundStatuses)('neither counts a %s order as paid nor offers to pay it', (status) => {
+    const refunded: OrderRecord = { ...order, status }
+    expect(summarizeOrders([order, refunded])).toEqual({ paidAmount: 100, paidCount: 1 })
+    const noop = () => undefined
+    const html = renderToStaticMarkup(createElement(OrderRow, { order: { ...refunded, canContinue: true }, today: '2026-12-23', expanded: false, onToggle: noop, onContinuePayment: noop }))
+    expect(html).not.toContain('继续支付')
+    expect(html).toContain('退款')
   })
 
   it('leaves the clock out once the year has to be written', () => {

@@ -14,6 +14,7 @@ export { createRemoteControlRuntime as remoteControl } from './remote-control'
 export { createTeamworkRuntime as teamwork } from './teamwork'
 
 // AI 群聊（groupChat）
+export { createGroupChatRuntime as groupChat } from './group-chat'
 
 // 机器人（bots）
 export { createBotsRuntime as bots } from './bots'

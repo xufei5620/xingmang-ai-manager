@@ -125,6 +125,7 @@
 - `media-root-registry.ts` — 素材文件夹根表、账号清单、文件夹标记的读写格式，和按标记在本机内置盘里找文件夹
 - `media-root-move.ts` — 换素材文件夹：整份复制核对后一次改名、换根表；失败当场退回，断电后继续或取消；旧文件夹只读不改
 - `media-root-known-works.ts` — 记着在用的素材文件夹该有几件作品（`known-works.json`，跟根表放一起，只有 1.0 读），用来认出较早的备份；没有这份时照旧能用
+- `media-root-tidy.ts` — 算出并清理来回换素材文件夹留下的旧副本；要客户点头，只删旁边还有同名、内容完全相同的那一份
 - `media-root-find.ts` — 找回原来的素材文件夹：系统给硬盘换了编号时自动跟上，客户挪过位置、根表丢了时核对后重新登记
 - `media-root-choice.ts` — 推荐放素材的文件夹（最空的内置非系统盘），认出同步盘和系统盘好提醒
 - `media-storage/` — 素材文件夹给新界面用的主进程服务：登录后接管、选位置、搬家进度、继续或取消、找回；只把盘符和文件夹名给界面，契约在 `xingmang/core/storage-contract.ts`，接线在 `bootstrap/ui-domains/storage.ts`
