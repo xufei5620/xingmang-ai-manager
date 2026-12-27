@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { assertRecoveryPath, readRecoveryFile, recoveryDirectoryExists, resumeAccountJson } from './recovery-files'
+import { assertRecoveryPath, readRecoveryFile, recoveryDirectoryExists, resumeAccountJson, resumeFirstReceipt } from './recovery-files'
 import { isRecoveryOwner, isRecoveryUuid, parseRecoveryRecord, type RecoveryOwner, type RecoveryRecord } from './recovery-inbox-v1'
 
 const MAX_RECORD_BYTES = 64 * 1024
@@ -92,15 +92,22 @@ function addRecord(index: RecoveryIndex, aliases: Set<string>, record: RecoveryR
   }
 }
 
+type ConfirmFirstReceipt = (index: RecoveryIndex, record: RecoveryRecord) => Promise<boolean>
+
 /** Caller holds the owner's .inbox.lock. Only a complete scan is usable. */
-export async function readRecoveryIndex(inbox: string, owner: RecoveryOwner, assertCurrent: () => void): Promise<RecoveryIndex> {
-  return scanIndex(inbox, owner, assertCurrent, true)
+export async function readRecoveryIndex(
+  inbox: string, owner: RecoveryOwner, assertCurrent: () => void, confirmFirst?: ConfirmFirstReceipt,
+): Promise<RecoveryIndex> {
+  return scanIndex(inbox, owner, assertCurrent, true, confirmFirst)
 }
 
-async function scanIndex(inbox: string, owner: RecoveryOwner, assertCurrent: () => void, mayResume: boolean): Promise<RecoveryIndex> {
+async function scanIndex(
+  inbox: string, owner: RecoveryOwner, assertCurrent: () => void, mayResume: boolean, confirmFirst?: ConfirmFirstReceipt,
+): Promise<RecoveryIndex> {
   assertCurrent()
   if (!isRecoveryOwner(owner)) incomplete()
   const pending = new Map<string, string>()
+  const initial = new Map<string, string>()
   const index: RecoveryIndex = {
     hasUncommittedRecords: false, byId: new Map(), byTask: new Map(), byRequest: new Map(), byImage: new Map(),
   }
@@ -122,10 +129,11 @@ async function scanIndex(inbox: string, owner: RecoveryOwner, assertCurrent: () 
         const deliveryId = name?.[1] ?? name?.[2]
         if (!isRecoveryUuid(deliveryId) || !deliveryId.startsWith(shard.name)) incomplete()
         const file = path.join(dir, entry.name)
-        // Changing a directory mid-scan invalidates its snapshot. Finish only
-        // backups after the handles close, then inspect the entire index anew.
-        if (mayResume && name?.[2] && fs.lstatSync(file).nlink === 2) {
-          pending.set(path.join(dir, deliveryId + '.json'), deliveryId)
+        // Never change a directory while enumerating it. Only the locked source
+        // reconciliation has independent evidence for a first receipt.
+        if (mayResume && (name?.[2] || confirmFirst) && fs.lstatSync(file).nlink === 2) {
+          const recordsToCheck = name?.[2] ? pending : initial
+          recordsToCheck.set(path.join(dir, deliveryId + '.json'), deliveryId)
           return
         }
         const raw = await readRecoveryFile(file, MAX_RECORD_BYTES)
@@ -155,7 +163,13 @@ async function scanIndex(inbox: string, owner: RecoveryOwner, assertCurrent: () 
       })
       assertCurrent()
     })
-    if (pending.size) {
+    if (initial.size || pending.size) {
+      // A writer stops at its first unfinished publication.
+      if (initial.size > 1 || (initial.size && (pending.size || index.hasUncommittedRecords))) incomplete()
+      for (const [primary, id] of initial) {
+        if (!confirmFirst) incomplete()
+        await resumeFirstReceipt(primary, owner, id, assertCurrent, record => confirmFirst(index, record))
+      }
       for (const [primary, id] of pending) {
         resumeAccountJson(primary, assertCurrent, raw => parseRecoveryRecord(raw, owner, id), true)
       }
