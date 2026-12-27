@@ -483,6 +483,19 @@ export default function register({ check, open }) {
     }
   })
 
+  check('double-clicking to add the plan to the canvas never pays for the pictures', async (page) => {
+    await open('应用2_创作助手2_规划', '.canvas-assistant')
+    const assistant = page.locator('.canvas-assistant')
+    await assistant.getByRole('button', { name: '添加到画布' }).dblclick()
+    const generate = assistant.getByRole('button', { name: '生成 3 张' })
+    await generate.waitFor()
+    await generate.click()
+    assert.equal(await assistant.getByRole('img', { name: '正在生成' }).count(), 0)
+    await page.waitForTimeout(1500)
+    await generate.click()
+    await assistant.getByRole('img', { name: '正在生成' }).first().waitFor()
+  })
+
   check('canvas pages fit 960x560, 1100x700 and 1920x1080 without sideways scrolling or lost buttons', async (page) => {
     for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
       await page.setViewportSize(viewport)

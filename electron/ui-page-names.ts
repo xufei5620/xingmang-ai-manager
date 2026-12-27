@@ -43,7 +43,9 @@ export interface UiPageNames {
   readonly openAgain: string
   /** 同上，Codex 桌面端那一颗。 */
   readonly openCodexDesktopAgain: string
+  /** 检测没做完，说不准装没装。点安装、点打开都会说这句，两处按钮不同名，所以 1.0 不点按钮的名。 */
   readonly codexDesktopDetectionUnfinished: string
+  /** 装着，却读不到是哪一版。 */
   readonly codexDesktopVersionUnreadable: string
   /** 等到启动结果后，提示如何用开始菜单区分两种情况。 */
   codexDesktopLaunchHelp(menuName: string): string
@@ -207,7 +209,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     changeFolder: '请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」',
     openAgain: '点击「在终端中打开」或「开始使用」',
     openCodexDesktopAgain: '点击「开始使用」',
-    codexDesktopDetectionUnfinished: 'Codex 桌面端检测未完成，请点击「重试」',
+    codexDesktopDetectionUnfinished: 'Codex 桌面端检测未完成，请重试',
     codexDesktopVersionUnreadable: '已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重试」',
     codexDesktopLaunchHelp: (name) => '关闭 Codex 后点击「开始使用」。'
       + `仍失败，请在开始菜单搜索「${name}」并打开。能打开请联系客服，打不开可先用 Codex CLI，等商店更新。`,

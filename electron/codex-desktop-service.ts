@@ -175,7 +175,6 @@ const maximumCodexDesktopAppManifestBytes = 512 * 1024
 const codexDesktopInstallKey = 'desktop:codex:install'
 /** Mac 上工具箱以 root 身份运行时不装：装出来的应用归 root，客户自己的账号更新不了它。 */
 const codexDesktopMacRootMessage = '请使用您日常登录 Mac 的账号重新打开星芒，再安装 Codex 桌面端。'
-/** Mac 上检测没做完，说不准装没装：点「打开」和点「安装」时都照这句说。 */
 // 下载可以随时丢掉，Add-AppxPackage 不行：它中途被杀会留下一个装了一半的包，
 // 之后既打不开也更新不了。这是拒绝取消时给用户看的原因。
 const codexDesktopInstallSealReason = '正在安装 Codex 桌面端，此步骤中断将留下未安装完成的程序，请等待安装结束。'

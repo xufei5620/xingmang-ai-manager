@@ -26,7 +26,7 @@ export function useSubmitOnce(submitting = false): (action: () => void) => void 
  * 连点把弹窗点出来的那个按钮时，第二下正好落在它上面，客户还没看见问的是什么。
  * 就地换掉别的按钮的也用它；`replaces` 是 false 的没有顶替谁，一出来就收。
  */
-export function useSubmitOnceShown(replaces = true): (action: () => void) => void {
+export function useSubmitOnceShown(replaces = true, submitting = false): (action: () => void) => void {
   const lastAttempt = useRef(replaces ? Infinity : -Infinity)
   useEffect(() => {
     if (!replaces) return undefined
@@ -36,5 +36,5 @@ export function useSubmitOnceShown(replaces = true): (action: () => void) => voi
     })
     return () => cancelAnimationFrame(frame)
   }, [replaces])
-  return (action) => submitWhenQuiet(lastAttempt, false, action)
+  return (action) => submitWhenQuiet(lastAttempt, submitting, action)
 }

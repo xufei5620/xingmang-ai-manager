@@ -121,7 +121,7 @@ describe('workbench Codex Desktop install only', () => {
     setPageNamesUi('1.0')
     try {
       const f = fixture({ platform: 'win32', probeDesktopRunning: async () => null })
-      await expect(f.install()).rejects.toThrow(/检测未完成，请点击「重试」/)
+      await expect(f.install()).rejects.toThrow(/检测未完成，请重试/)
       expect(f.downloadFetch).not.toHaveBeenCalled()
     } finally { setPageNamesUi('classic') }
   })
