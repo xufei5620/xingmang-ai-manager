@@ -411,6 +411,27 @@ describe('results that could not be saved', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
+  it('counts a result once that two logins of the same person share', async () => {
+    const f = await fixture()
+    const kept = f.input()
+    let free = () => {}
+    await f.desk.generate(7, kept, async () => {
+      free = fillDisk()
+      return { kind: 'content', files: [png] }
+    })
+    free()
+    expect(f.desk.countUnsavedResults()).toBe(1)
+    let answer: (reply: GenerationReply) => void = () => {}
+    const sent = vi.fn(() => new Promise<GenerationReply>((resolve) => { answer = resolve }))
+    const running = f.desk.generate(7, f.input(), sent)
+    await vi.waitFor(() => expect(sent).toHaveBeenCalled())
+    f.relogin()
+    await f.desk.list(7, f.projectId)
+    expect(f.desk.countUnsavedResults()).toBe(1)
+    answer({ kind: 'content', files: [png] })
+    await running.catch(() => undefined)
+  })
+
   it('downloads by an address and by a task number that are only in memory', async () => {
     const f = await fixture()
     const [linked, tasked] = [f.input(), f.input()]

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as bounded from './bounded-file'
-import { removeMediaFolders, save, tree, fixture, loseCredential, rows, works, cutPower } from './media-root-move.test-support'
+import { copyTree, removeMediaFolders, save, tree, fixture, loseCredential, rows, works, cutPower } from './media-root-move.test-support'
 
 afterEach(removeMediaFolders)
 
@@ -107,6 +107,48 @@ describe('when a move cannot finish', () => {
     expect(read).toEqual(edited ? [work] : [])
     if (edited) expect(tree(f.a)).not.toEqual(before)
     else expect(tree(f.a)).toEqual(before)
+  })
+
+  it.each(['the folder was copied', 'the clock was set back'] as const)('reads the works again when the time of a file proves nothing (%s)', async (reason) => {
+    const f = fixture()
+    await f.deliver()
+    await f.move(f.b)
+    cutPower(f, 'placed')
+    await expect(f.move(f.a)).rejects.toThrow()
+    vi.restoreAllMocks()
+    await f.login()
+    fs.renameSync(f.a, f.a + '-unplugged')
+    await f.manager.mediaRoots.cancelMove(7)
+    await f.login()
+    fs.renameSync(f.a + '-unplugged', f.a)
+    const work = path.join(f.account(f.a), rows(f.account(f.a)).find((row) => row.relativePath.endsWith('.mp4')).relativePath)
+    const content = fs.readFileSync(work)
+    content[content.length - 1] ^= 1
+    fs.writeFileSync(work, content)
+    if (reason === 'the folder was copied') {
+      copyTree(f.a, f.c)
+      fs.rmSync(f.a, { recursive: true })
+      copyTree(f.c, f.a)
+      // Whatever order the files were copied in, the record may have come last.
+      const moves = path.join(f.account(f.a), 'moves', 'v1')
+      for (const id of fs.readdirSync(moves)) {
+        const record = path.join(moves, id, 'move.json')
+        const saved = fs.readFileSync(record)
+        fs.unlinkSync(record)
+        await new Promise((resolve) => { setTimeout(resolve, 2_100) })
+        fs.writeFileSync(record, saved)
+      }
+    } else {
+      const inspect = fs.lstatSync
+      vi.spyOn(fs, 'lstatSync').mockImplementation(((file: string, options?: fs.StatSyncOptions) => {
+        const stats = inspect(file, options) as unknown as fs.BigIntStats
+        if (file === work && options?.bigint) stats.ctimeNs -= 86_400_000_000_000n
+        return stats
+      }) as unknown as typeof fs.lstatSync)
+    }
+    await f.login()
+    vi.restoreAllMocks()
+    expect(fs.readFileSync(work)).toEqual(content)
   })
 
   it.each(['copy', 'placed'] as const)('uses a new folder again after its move was cancelled without it (%s)', async (step) => {

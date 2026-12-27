@@ -32,6 +32,8 @@ const MAXIMUM_DEPTH = 24
 const MAXIMUM_FILE_BYTES = 8 * 1024 ** 3
 /** Rows, lists and rounding up to whole disk blocks. */
 const SPACE_MARGIN_BYTES = 200 * 1024 ** 2
+/** The disk notes times a little coarser than the clock that a move writes down. */
+const CLOCK_TOLERANCE_MS = 2_000
 const LIST_BATCH_BYTES = 48 * 1024
 const LABEL = '素材文件'
 
@@ -372,13 +374,20 @@ async function isUntouchedCopy(session: RecoverySession, live: string, transacti
       }
     }
     if (found.length !== files.size || rowsDigest(rows) !== move.rows) return false
-    // The record of the move was written after every file. What the disk says has not been touched since needs no
-    // reading, or the customer would wait for gigabytes at login. No program can set this time back. A disk that
-    // does not keep it, or a later time, means that the content decides.
-    const written = fs.lstatSync(path.join(live, own, 'move.json'), { bigint: true }).ctimeNs
+    // A file that the disk says was last touched while this move was writing needs no reading, or the customer would
+    // wait for gigabytes at login. That time is only a hint. It is wrong after the folder was copied elsewhere, which
+    // the record itself then shows, and for an edit made after the system clock was set back, which falls before the
+    // move began. Whenever it does not fit exactly, or the disk does not keep it, the content decides.
+    const { startedAt, writtenAt } = move
+    const recorded = Number(fs.lstatSync(path.join(live, own, 'move.json'), { bigint: true }).ctimeNs / 1_000_000n)
+    const reliable = typeof startedAt === 'number' && typeof writtenAt === 'number' && Math.abs(recorded - writtenAt) <= CLOCK_TOLERANCE_MS
+    const writtenByMove = (ctimeNs: bigint) => {
+      const touched = Number(ctimeNs / 1_000_000n)
+      return reliable && touched >= startedAt - CLOCK_TOLERANCE_MS && touched <= recorded
+    }
     for (const file of found) {
       const { ctimeNs, nlink } = fs.lstatSync(path.join(live, file.path), { bigint: true })
-      if (ctimeNs > 0n && ctimeNs <= written && nlink === 1n) continue
+      if (nlink === 1n && writtenByMove(ctimeNs)) continue
       const { sha256 } = await readBoundedFileDigest(path.join(live, file.path), Math.max(file.bytes, 1), LABEL, 0, {
         originalPath: true, assertCurrent: check,
       })
@@ -599,6 +608,7 @@ async function buildStage(context: MoveContext): Promise<{
 }> {
   const { session, transaction, table, source, custom, options } = context
   const { owner } = session
+  const startedAt = Date.now()
   const { stage } = targetPaths(session, custom, transaction.transactionId)
   const assertCurrent = () => {
     session.assertCurrent()
@@ -686,6 +696,7 @@ async function buildStage(context: MoveContext): Promise<{
     predecessorRootIds: to.predecessorRootIds, files: files.length, bytes: totalBytes, digest,
     rows: rowsDigest(rows.map(({ objectId, document }) => ({ objectId, content: JSON.stringify(document) }))),
     withoutFilesOf: lost.filter((id) => id !== to.rootId),
+    startedAt, writtenAt: Date.now(),
     // Relative to each volume. Lets a new installation find the older folders again.
     locations: mediaRootTableDocument(owner, nextTable(context)).locations,
   }, assertCurrent)
