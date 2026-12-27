@@ -50,6 +50,7 @@ import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
+import { useHostShortcuts, type ShortcutPage } from './shortcuts'
 import { useSidebarApps } from './use-sidebar-apps'
 import { HostWork } from './works/HostWork'
 import { findOpenWork, sidebarWorks, useWorks } from './works/use-works'
@@ -279,6 +280,12 @@ export function HostApp(props: HostAppProps) {
       if (hostState.phase === 'signed-in') openPage(page, 'page')
     }
   })
+
+  useHostShortcuts({ platform: hostState.platform, phase: hostState.phase, signingIn: signingInTo !== null }, openFromKeyboard)
+  function openFromKeyboard(id: ShortcutPage): void {
+    setPanel(null)
+    openPage(id, 'sidebar')
+  }
 
   function openConversation(id: string): void {
     if (id.startsWith(teamworkEntryPrefix)) return openTeamwork(id.slice(teamworkEntryPrefix.length))
