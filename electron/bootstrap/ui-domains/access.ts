@@ -1,5 +1,5 @@
 import { clipboard } from 'electron'
-import { accountKeyAmount } from '../../account-key-quota'
+import { accountKeyAmount, accountKeyQuota } from '../../account-key-quota'
 import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
 import { accountKeyNameMaxBytes, cliCatalog, accountKeyNameTooLongMessage, managedCliKeyProfiles, providerIds, utf8Length, type ProviderId } from '../../catalog'
 import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
@@ -85,6 +85,8 @@ export function toAccessEntry(entry: NewApiAccountKey, quotaPerUnit: number | nu
     name: describeEntryName(entry.name),
     tail: readMaskedTail(entry.maskedKey),
     usedAmount: quotaPerUnit === null ? null : accountKeyAmount(entry.usedQuota, quotaPerUnit),
+    remainingAmount: entry.unlimitedQuota || quotaPerUnit === null ? null : accountKeyAmount(entry.remainQuota, quotaPerUnit),
+    unlimited: entry.unlimitedQuota,
     status: statusByCode[entry.status] ?? 'disabled',
     expiresAt: entry.expiredAt,
   }
@@ -111,6 +113,7 @@ export function createAccessRuntime(
   const client = hostOptions.accountService
   if (!client) return null
   const listeners = new Set<(event: UiAccessChangedEvent) => void>()
+  const pendingQuotaChanges = new Set<string>()
   const sensitiveClipboard = hostOptions.sensitiveClipboard ?? createSensitiveClipboard({ clipboard })
   const keyReplacements = hostOptions.keyReplacements ?? createMemoryManagedKeyReplacementStore()
 
@@ -120,6 +123,7 @@ export function createAccessRuntime(
     const { userId, sessionRevision } = account.lease
     return {
       userId,
+      sessionRevision,
       isCurrent: account.isCurrent,
       assertCurrent() {
         if (!account.isCurrent()) throw new AccessError('UNAVAILABLE', '账号已切换，请重新操作', true)
@@ -193,7 +197,7 @@ export function createAccessRuntime(
           client.getBalance().then((balance) => balance.quotaPerUnit, () => null),
         ])
         account.assertCurrent()
-        return { entries: entries.map((entry) => toAccessEntry(entry, quotaPerUnit)), incomplete, canEnable: client.enableKey !== undefined }
+        return { sessionRevision: account.sessionRevision, entries: entries.map((entry) => toAccessEntry(entry, quotaPerUnit)), incomplete, canEnable: client.enableKey !== undefined }
       }),
       listModelScopes: () => settle('scopes', new AccessError('UNAVAILABLE', '暂时无法读取可用模型，请稍后重试', true), async () => {
         const account = requireAccount()
@@ -223,6 +227,38 @@ export function createAccessRuntime(
         const created = await readEntries(client).then(({ entries }) => entries.filter((entry) => entry.name === name && !before.has(entry.id)), () => [])
         account.assertCurrent()
         return { entry: created.length === 1 ? toAccessEntry(created[0], null) : null }
+      }),
+      changeQuota: ({ entryId, sessionRevision, remainingAmount, unlimited }) => settle('change-quota', new AccessError('UNCONFIRMED', '未能确认额度是否已改，请查看列表后再决定是否重试'), async () => {
+        const account = requireAccount()
+        if (sessionRevision !== account.sessionRevision) throw new AccessError('REFUSED', '账号已切换，请重新选择 API Key')
+        if (!client.changeKeyQuota) throw new AccessError('UNAVAILABLE', '当前账号暂不支持在此改额度')
+        const pending = `${sessionRevision}:${entryId}`
+        if (pendingQuotaChanges.has(pending)) throw new AccessError('REFUSED', '正在保存这把 API Key 的额度，请稍候')
+        pendingQuotaChanges.add(pending)
+        try {
+          // 不用刚打开列表时的换算比例。历史账号的额度本来就是美元。
+          const siteId = client.getActiveSiteId?.() ?? 'solov'
+          const ratio = siteId === 'solov-api' || unlimited ? 1 : await client.getBalance().then((balance) => balance.quotaPerUnit, () => null)
+          account.assertCurrent()
+          if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) throw new AccessError('UNAVAILABLE', '暂时无法换算额度，请稍后重试', true)
+          let remainQuota: number
+          try {
+            remainQuota = accountKeyQuota(remainingAmount ?? 0, ratio, siteId, unlimited)
+          } catch {
+            throw new AccessError('REFUSED', '请填写大于 0 且在可用范围内的金额')
+          }
+          try {
+            const outcome = await client.changeKeyQuota({ id: Number(entryId), remainQuota, unlimitedQuota: unlimited }, account.assertCurrent)
+            account.assertCurrent()
+            if (outcome === 'refused') throw new AccessError('REFUSED', '未能安全修改这把 API Key 的额度，请刷新列表后核对')
+            if (outcome === 'unconfirmed') throw new AccessError('UNCONFIRMED', '未能确认额度是否已改，请查看列表后再决定是否重试')
+            return { outcome }
+          } finally {
+            account.announce()
+          }
+        } finally {
+          pendingQuotaChanges.delete(pending)
+        }
       }),
       enable: ({ entryId }) => settle('enable', new AccessError('UNCONFIRMED', '未能启用，请确认它没有到期、额度没有用完'), async () => {
         const account = requireAccount()

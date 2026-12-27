@@ -86,6 +86,75 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
   )
 }
 
+type QuotaMode = 'limited' | 'unlimited'
+export type KeyQuota = { unlimited: false; remainingAmount: number } | { unlimited: true; remainingAmount: null }
+
+export function readKeyQuota(mode: QuotaMode, text: string): KeyQuota | null {
+  if (mode === 'unlimited') return { unlimited: true, remainingAmount: null }
+  const amount = text.trim()
+  if (!/^(?:\d+\.?\d*|\.\d+)$/.test(amount)) return null
+  const remainingAmount = Number(amount)
+  return Number.isFinite(remainingAmount) && remainingAmount > 0 ? { unlimited: false, remainingAmount } : null
+}
+
+interface KeyQuotaDialogProps {
+  name: string
+  current: string
+  onSave(quota: KeyQuota): Promise<SettingsActionResult>
+  onClose(): void
+}
+
+export function KeyQuotaDialog({ name, current, onSave, onClose }: KeyQuotaDialogProps) {
+  // 当前不限额也从空金额开始，只有客户主动选择才提交不限额。
+  const [mode, setMode] = useState<QuotaMode>('limited')
+  const [amount, setAmount] = useState('')
+  const [error, setError] = useState<string>()
+  const [failure, setFailure] = useState<string>()
+  const { pending, run } = useSettingsAction()
+
+  async function save() {
+    const quota = readKeyQuota(mode, amount)
+    setFailure(undefined)
+    if (!quota) {
+      setError('请输入大于 0 的美元金额')
+      return
+    }
+    const result = await run(() => onSave(quota))
+    if (result?.ok) onClose()
+    else if (result) setFailure(result.message)
+  }
+
+  return (
+    <SettingsSubdialog
+      label="改额度"
+      width={520}
+      top={186}
+      className="settings-key-dialog"
+      onClose={pending ? undefined : onClose}
+      onSubmit={() => void save()}
+      footer={<><Button variant="quiet" disabled={pending} onClick={onClose}>取消</Button><span className="xm-spacer" /><Button variant="primary" type="submit" disabled={pending}>{pending ? '正在保存' : '保存'}</Button></>}
+    >
+      <h2 className="settings-key-name">改额度</h2>
+      <div className="settings-card"><SettingsRow title={name} description={current} /></div>
+      <div className="settings-key-choice">
+        <b>修改后还能使用</b>
+        <Segmented<QuotaMode> label="额度方式" options={[{ value: 'limited', label: '指定金额' }, { value: 'unlimited', label: '不限额' }]} value={mode} onChange={(value) => {
+          if (pending) return
+          setMode(value)
+          setError(undefined)
+        }} />
+      </div>
+      {mode === 'limited'
+        ? <Field data-autofocus icon="wallet" label="新的剩余额度（美元）" inputMode="decimal" autoComplete="off" placeholder="例如 2.50" value={amount} disabled={pending} error={error} onValueChange={(value) => {
+          setAmount(value)
+          setError(undefined)
+        }} />
+        : <p className="settings-faint">这把 API Key 将不再单独限制额度。</p>}
+      <FailureLine message={failure} />
+    </SettingsSubdialog>
+  )
+}
+
 /** 新建时能选的模型范围，由账号决定。第一个是默认。 */
 export interface KeyModelScope {
   value: string

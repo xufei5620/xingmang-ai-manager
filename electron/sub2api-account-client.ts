@@ -92,9 +92,10 @@ export interface Sub2ApiAccountClient extends RealmSessionBackend {
   getBalance(saved: RealmSavedAccount, signal: AbortSignal): Promise<{ amount: string; unit: 'sub2api-balance' }>
   listKeys(saved: RealmSavedAccount, page: number, pageSize: number, signal: AbortSignal): Promise<{ items: Sub2ApiKeySummary[]; total: number }>
   revealKey(saved: RealmSavedAccount, id: string, signal: AbortSignal): Promise<string>
-  getKey(saved: RealmSavedAccount, id: string, signal: AbortSignal): Promise<Sub2ApiKeySummary>
+  getKey(saved: RealmSavedAccount, id: string, signal: AbortSignal, mode?: 'require-quota'): Promise<Sub2ApiKeySummary>
   createKey(saved: RealmSavedAccount, input: Sub2ApiKeyCreateInput, signal: AbortSignal): Promise<Sub2ApiKeySummary>
   updateKey(saved: RealmSavedAccount, id: string, input: Sub2ApiKeyUpdateInput, signal: AbortSignal): Promise<Sub2ApiKeySummary>
+  updateKeyQuota(saved: RealmSavedAccount, id: string, quota: number, signal: AbortSignal): Promise<void>
   revokeKey(saved: RealmSavedAccount, id: string, signal: AbortSignal): Promise<void>
   listGroups(saved: RealmSavedAccount, signal: AbortSignal): Promise<Sub2ApiGroupSummary[]>
   getProfile(saved: RealmSavedAccount, signal: AbortSignal): Promise<Sub2ApiProfile>
@@ -529,10 +530,14 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
         || /[\s*\u0000-\u001f\u007f]/.test(data.key)) protocol()
       return data.key
     },
-    getKey: async (saved: RealmSavedAccount, id: string, signal: AbortSignal) => {
+    getKey: async (saved: RealmSavedAccount, id: string, signal: AbortSignal, mode?: 'require-quota') => {
       const session = apiSession(saved)
-      const summary = keySummary(await request(`/keys/${requireRealmUserId(id)}`, 'GET', undefined, session.credential.accessToken, signal), session.userId)
+      const data = await request(`/keys/${requireRealmUserId(id)}`, 'GET', undefined, session.credential.accessToken, signal)
+      const summary = keySummary(data, session.userId)
       if (summary.id !== id) protocol()
+      // 列表缺 quota 时按不限展示，修改额度却不能拿展示默认值当成服务端确认。
+      if (mode === 'require-quota' && (!isRealmRecord(data) || typeof data.status !== 'string'
+        || data.quota === undefined || summary.quotaUsed === undefined || summary.expiresAt === undefined)) protocol()
       return summary
     },
     createKey: async (saved: RealmSavedAccount, input: Sub2ApiKeyCreateInput, signal: AbortSignal) => {
@@ -564,6 +569,13 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
       const summary = keySummary(data, session.userId)
       if (summary.id !== id || summary.groupId !== input.groupId) protocol()
       return summary
+    },
+    updateKeyQuota: async (saved: RealmSavedAccount, id: string, quota: number, signal: AbortSignal) => {
+      const session = apiSession(saved)
+      if (!Number.isFinite(quota) || quota < 0 || quota >= 1e12 || Number(quota.toFixed(8)) !== quota) throw new RealmAccountError('INVALID')
+      // Sub2API 的 UpdateAPIKeyRequest 只改传入的字段。不能重写分组、有效期，更不能重置已用量。
+      const data = await request(`/keys/${requireRealmUserId(id)}`, 'PUT', { quota }, session.credential.accessToken, signal)
+      if (keySummary(data, session.userId).id !== id) protocol()
     },
     revokeKey: async (saved: RealmSavedAccount, id: string, signal: AbortSignal) => {
       const session = apiSession(saved)

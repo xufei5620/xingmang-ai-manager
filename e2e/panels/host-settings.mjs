@@ -50,8 +50,10 @@ function installFakeBridge() {
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
   let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
   const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
-  const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, status, expiresAt: null })
-  let entries = [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
+  const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, remainingAmount: null, unlimited: true, status, expiresAt: null })
+  let entries = setup.exhaustedKey
+    ? [{ ...entry('1', 'Codex（自动创建）', 'exhausted'), remainingAmount: 0, unlimited: false }]
+    : [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
   const setEntries = (next) => { entries = next; emit('access', { type: 'access-changed', sessionRevision: 1 }) }
   let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z', owner: 'other', ownerName: 'lin' }]
   let reclaimable = 1181116006
@@ -139,7 +141,11 @@ function installFakeBridge() {
           subscribe: listen('deviceData'),
         },
         access: {
-          list: async () => ok({ entries, incomplete: false, canEnable: true }),
+          list: async () => ok({ entries, sessionRevision: 1, incomplete: false, canEnable: true }),
+          changeQuota: record('changeQuota', async ({ entryId, remainingAmount, unlimited }) => {
+            setEntries(entries.map((item) => item.entryId === entryId ? { ...item, remainingAmount, unlimited } : item))
+            return ok({ outcome: setup.exhaustedKey ? 'needs-enable' : 'saved' })
+          }),
           listModelScopes: async () => ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
           create: record('createAccess', async ({ name }) => { const created = entry('9', name); setEntries([created, ...entries]); return ok({ entry: created }) }),
           enable: record('enableAccess', async ({ entryId }) => { setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'enabled' } : item)); return ok({ enabled: true }) }),
@@ -550,6 +556,24 @@ export default function register({ check, open }) {
     await close()
     await settings(page).waitFor({ state: 'detached' })
     assert.deepEqual(await called(page, 'saveInstructions'), [])
+  })
+
+  check('an automatic key can have its remaining dollars changed without losing the enable action', async (page) => {
+    await openSettings(page, { exhaustedKey: true }, 'API Key')
+    const menu = settings(page).getByRole('button', { name: '更多 Codex（自动创建）' })
+    await menu.click()
+    await page.getByRole('menuitem', { name: '改额度' }).click()
+    const dialog = page.getByRole('dialog', { name: '改额度' })
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.getByText('请输入大于 0 的美元金额').waitFor()
+    assert.deepEqual(await called(page, 'changeQuota'), [])
+    await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('2.25')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await page.getByText('额度已改，还没启用').waitFor()
+    await settings(page).getByText(/剩余 \$2\.25/).waitFor()
+    await settings(page).getByRole('button', { name: '启用 Codex（自动创建）' }).waitFor()
+    assert.deepEqual(await called(page, 'changeQuota'), [[{ entryId: '1', sessionRevision: 1, unlimited: false, remainingAmount: 2.25 }]])
+    assert.deepEqual(await called(page, 'enableAccess'), [])
   })
 
   check('an API key is created, copied and tested without ever being shown', async (page) => {
