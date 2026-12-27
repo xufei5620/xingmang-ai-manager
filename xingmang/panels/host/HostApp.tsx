@@ -793,8 +793,11 @@ export function HostApp(props: HostAppProps) {
         </>
       )}
     >
-      {/* 换了人整页重来，上一个人的内容不留在屏幕上；同一个人续期不重来。 */}
-      <Fragment key={owner ?? 'signed-out'}>
+      {/*
+        换了人整页重来，上一个人的内容不留在屏幕上；同一个人续期不重来。
+        首页在登录恢复好以前就能写字，回来的正是那个人时也不重来，不然正打着的字会断在那一刻。
+      */}
+      <Fragment key={(atHome ? hostState.restoringOwner : null) ?? owner ?? 'signed-out'}>
         <PageBoundary
           key={`${visit.pageId}:${visit.visit}`}
           onFail={() => setPlace((current) => ({ ...current, visit: markPageFailed(current.visit, visit.visit) }))}

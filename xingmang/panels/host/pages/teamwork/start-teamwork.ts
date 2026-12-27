@@ -2,7 +2,7 @@ import type { UiDomainApis } from '../../bridge'
 import type { ChatSession } from '../../chat/chat-session'
 
 interface StartTeamworkOptions {
-  readonly chat: Pick<ChatSession, 'getState' | 'setHomeText'>
+  readonly chat: Pick<ChatSession, 'getState' | 'forgetSent'>
   notify(text: string): void
 }
 
@@ -34,8 +34,7 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
       return undefined
     }
     attempt = null
-    // 等回复的时候又接着打了字的，留着。
-    if (chat.getState().homeText === homeText) chat.setHomeText('')
+    chat.forgetSent(homeText)
     return conversationId
   }
 }

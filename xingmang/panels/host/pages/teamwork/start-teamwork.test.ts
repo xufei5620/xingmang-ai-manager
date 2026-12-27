@@ -10,7 +10,7 @@ function fixture(create: (input: Parameters<Create>[0]) => Promise<unknown>, per
   const type = (homeText: string) => { state = { ...state, homeText } }
   const notify = vi.fn()
   const calls = vi.fn(create)
-  const start = createTeamworkStarter({ chat: { getState: () => state, setHomeText: type }, notify })
+  const start = createTeamworkStarter({ chat: { getState: () => state, forgetSent: (sent) => { if (state.homeText === sent) type('') } }, notify })
   return { calls, notify, type, text: () => state.homeText, start: (owner = 'xm:7') => start({ create: calls } as unknown as UiDomainApis['teamwork'], owner) }
 }
 

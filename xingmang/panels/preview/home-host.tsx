@@ -22,7 +22,11 @@ declare global {
       refuseSend: boolean
       /** 主程序还没回话。放开以前，正在发的那一句停在那里。 */
       holdSend: boolean
-      signIn(userId: number): void
+      signIn(userId: number | null): void
+      /** 下次打开时登录还没恢复好，要等 `signIn` 才登上。 */
+      restoreSlowly(): void
+      /** 去登录页输错了一次密码那种：先说“换登录了”，过一会儿才说清还在恢复。 */
+      stayRestoring(): void
       setCodexInstalled(installed: boolean): void
     }
   }
@@ -48,7 +52,10 @@ function writeStored(key: string, value: unknown) {
   sessionStorage.setItem(`home-host:${key}`, JSON.stringify(value))
 }
 
-let person = readStored<number | null>('person', 7)
+/** 正在恢复的是谁。 */
+let restoring = readStored<number | null>('restoring', null)
+writeStored('restoring', null)
+let person = restoring === null ? readStored<number | null>('person', 7) : null
 let revision = 1
 let conversations = loadConversations()
 
@@ -63,10 +70,18 @@ function keepConversation(detail: ChatConversationDetail) {
 
 function changePerson(next: number | null) {
   person = next
+  restoring = null
   revision += 1
   writeStored('person', person)
   conversations = loadConversations()
-  fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: person, revision }) })
+  const session = describeSession()
+  fake.emit.account({ type: 'account-scope-reset', sessionRevision: revision, lease: session.lease })
+  fake.emit.account({ type: 'session-changed', sessionRevision: revision, session })
+}
+
+function describeSession(retrying = false) {
+  const customerMessage = retrying ? '暂时连不上账号服务，登录仍保留，正在重试恢复。' : '正在恢复上次登录，请稍候。'
+  return createFakeSession({ userId: person, revision, restoring: person === null && restoring !== null ? { userId: restoring, retrying, customerMessage } : null })
 }
 
 function listProviders(codexInstalled: boolean): ChatProviderOption[] {
@@ -89,14 +104,14 @@ function answer({ conversationId, clientRequestId, text, skillIds }: ChatSendMes
 
 const fake = createFakeBridge({
   account: {
-    getSession: async () => ok(createFakeSession({ userId: person, revision })),
+    getSession: async () => ok(describeSession()),
     async logout() {
       changePerson(null)
       return ok({ loggedOut: true as const, sessionRevision: revision })
     },
   },
   chat: {
-    listProviders: async () => ok(catalog),
+    listProviders: async () => person === null ? refused('UNAUTHENTICATED', '请先登录') : ok(catalog),
     getDefaults: async ({ providerId }: { providerId: string }) => ok({ providerId, modelId: `${providerId}-large`, reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null, missingNotices: [] }),
     setDefaultProvider: async () => ok({}),
     listConversations: async () => ok({ items: [...conversations.values()], nextCursor: null }),
@@ -158,6 +173,12 @@ window.homeHost = {
   refuseSend: false,
   holdSend: false,
   signIn: changePerson,
+  restoreSlowly: () => writeStored('restoring', person),
+  stayRestoring() {
+    revision += 1
+    fake.emit.account({ type: 'account-scope-reset', sessionRevision: revision, lease: null })
+    setTimeout(() => fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: describeSession(true) }), 100)
+  },
   setCodexInstalled(installed) {
     catalog = createFakeCatalog(listProviders(installed), 'dsh')
     fake.emit.chat({ type: 'providers-changed', sessionRevision: revision, snapshot: catalog })

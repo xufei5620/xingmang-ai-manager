@@ -232,6 +232,8 @@ export function createChatSession(options: ChatSessionOptions) {
   let lastBalance: number | undefined
   /** 客户自己点过首页的 AI。点过以后，不再跟着默认的那一家走。 */
   let providerChosen = false
+  /** 上次没发的那句接到了客户刚打的 `typed` 前面，合起来是 `joined`。 */
+  let returnedHome: { readonly text: string; readonly extras: DraftExtras; readonly typed: string; readonly joined: string } | undefined
   let skillService: SkillSource | null = null
   const skillReads = new Map<string, number>()
   const drafts = createDraftKeeper({ chat, notify, getState: store.getState, onRestore: restoreDrafts, onRiskChange: (wordsAtRisk) => store.getState().wordsAtRisk !== wordsAtRisk && update({ wordsAtRisk }) })
@@ -498,7 +500,12 @@ export function createChatSession(options: ChatSessionOptions) {
   /** 读回来以前客户已经接着写了的，接在后面。没打开过的对话，等打开时再填。 */
   function restoreDrafts(saved: ReadonlyArray<ChatDraft>) {
     const home = saved.find(({ conversationId }) => conversationId === null)
-    if (home) store.setState((current) => ({ ...current, homeText: joinWords(home.text, current.homeText), homeMissing: joinExtras(home.extras ?? noExtras, current.homeMissing) }))
+    if (home) {
+      const { homeText: typed, homeMissing } = store.getState()
+      const { text, extras = noExtras } = home
+      returnedHome = { text, extras, typed, joined: joinWords(text, typed) }
+      update({ homeText: returnedHome.joined, homeMissing: joinExtras(extras, homeMissing) })
+    }
     for (const id of Object.keys(store.getState().conversations)) {
       const draft = drafts.take(id)
       if (!draft) continue
@@ -514,6 +521,15 @@ export function createChatSession(options: ChatSessionOptions) {
         }
       })
     }
+  }
+
+  /**
+   * 首页那一句发走了，输入框里剩下什么。发的时候又接着打了字的，留着；这时候上次没发的那句才读回来、接在了前面的，
+   * 只拿走发掉的那一段：整段留着的话，客户再点一次发送，同一句就发了两遍。
+   */
+  function afterSending({ homeText, homeMissing }: ChatSessionState, sent: string): Pick<ChatSessionState, 'homeText' | 'homeMissing'> {
+    const left = returnedHome && sent === returnedHome.typed && homeText === returnedHome.joined ? returnedHome.text : homeText
+    return { homeText: homeText === sent ? '' : left, homeMissing: homeMissing.filter((extra) => returnedHome?.extras.includes(extra)) }
   }
 
   function open(id: string) {
@@ -670,7 +686,13 @@ export function createChatSession(options: ChatSessionOptions) {
     for (const id of Object.keys(store.getState().conversations)) void readConversation(id)
   }
 
-  function clear() {
+  /** 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。字还在屏幕上，少了文件夹要写明。 */
+  function withoutFolder(current: ChatSessionState) {
+    return { folders: [], folderId: null, homeMissing: joinExtras(current.homeMissing, toExtras([], [], folderNameOf(current))) }
+  }
+
+  /** `kept` 是要接着留在屏幕上的，不给就全部清掉。 */
+  function clear(kept?: Partial<ChatSessionState>) {
     generation += 1
     folders.reset()
     // 在清画面之前停下，清空的那一下不能当成客户自己删掉的。
@@ -685,7 +707,8 @@ export function createChatSession(options: ChatSessionOptions) {
     skillReads.clear()
     lastBalance = undefined
     providerChosen = false
-    store.setState(() => emptyChatState)
+    returnedHome = undefined
+    store.setState(() => kept ? { ...emptyChatState, ...kept } : emptyChatState)
   }
 
   return {
@@ -699,14 +722,25 @@ export function createChatSession(options: ChatSessionOptions) {
     signIn(next: string | null) {
       if (next === owner && next !== null) {
         folders.reset()
-        // 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。字还在屏幕上，少了文件夹要写明。
-        store.setState((current) => ({ ...current, folders: [], folderId: null, homeMissing: joinExtras(current.homeMissing, toExtras([], [], folderNameOf(current))) }))
+        store.setState((current) => ({ ...current, ...withoutFolder(current) }))
         refresh()
         return
       }
       clear()
       owner = next
       if (next !== null) refresh()
+    },
+
+    /**
+     * 正在恢复登录的那个人回来了。恢复的那几秒首页已经能用，写的字、选的附件和技能留给他；他上次没发的那句读回来以后接在前面。
+     * 是不是他由外面认准了才叫；说不准的一律走 `signIn`，全部清掉。
+     */
+    comeBack(next: string) {
+      const current = store.getState()
+      const { homeText, homeAttachments, homeSkills } = current
+      clear({ homeText, homeAttachments, homeSkills, ...withoutFolder(current) })
+      owner = next
+      refresh()
     },
 
     setHomeText(text: string) {
@@ -727,13 +761,17 @@ export function createChatSession(options: ChatSessionOptions) {
       void loadDefaults(providerId)
     },
 
+    /** 那一句已经开成分工了。只清掉它，选好的文件夹不动。 */
+    forgetSent(sentText: string) {
+      store.setState((current) => ({ ...current, ...afterSending(current, sentText) }))
+    },
+
     /** 主程序先收下了这一句，连同选好的技能：清掉输入框。这时候又接着打了字、另选了技能的，留着。 */
     clearHome(sentText: string, sentSkills: ReadonlyArray<SkillForChat> = []) {
       store.setState((current) => ({
         ...current,
-        homeText: current.homeText === sentText ? '' : current.homeText,
+        ...afterSending(current, sentText),
         homeSkills: current.homeSkills.filter((skill) => !sentSkills.includes(skill)),
-        homeMissing: noExtras,
         folderId: null,
       }))
     },
@@ -947,7 +985,7 @@ export function createChatSession(options: ChatSessionOptions) {
       noteSummary(detail)
       patch(detail.conversationId, (current) => ({ ...current, choice }))
       // 建对话的时候又接着打了字的，留着。
-      store.setState((current) => ({ ...current, homeText: current.homeText === homeText ? '' : current.homeText, homeMissing: noExtras, homeAttachments: current.homeAttachments.filter((attachment) => !homeAttachments.includes(attachment)), homeSkills: current.homeSkills.filter((skill) => !homeSkills.includes(skill)) }))
+      store.setState((current) => ({ ...current, ...afterSending(current, homeText), homeAttachments: current.homeAttachments.filter((attachment) => !homeAttachments.includes(attachment)), homeSkills: current.homeSkills.filter((skill) => !homeSkills.includes(skill)) }))
       // 选一次文件夹只够开一段对话，留在菜单里下一次就建不成。
       dropFolder(folderId)
       void submit(detail.conversationId, homeText, false, homeAttachments, homeSkills)

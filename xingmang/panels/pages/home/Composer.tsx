@@ -7,6 +7,7 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, ProviderMenu, VoiceMenu, type AddMenuActions, type AddMenuOptions } from './ComposerMenus'
+import { ComposerText } from './ComposerText'
 import { MissingNotice, type MissingExtras } from './MissingNotice'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip, type ResolvedComposer } from './composer-state'
 import type { ComposerAttachment, ComposerProvider, ComposerSelection, VoiceInputState } from './types'
@@ -159,11 +160,10 @@ export function Composer(props: ComposerProps) {
         </div>
       )}
       <div className="composer-input">
-        <textarea
-          value={props.text}
-          placeholder={prompt}
-          aria-label={prompt}
-          onChange={(event) => props.onTextChange(event.target.value)}
+        <ComposerText
+          text={props.text}
+          prompt={prompt}
+          onTextChange={props.onTextChange}
           onKeyDown={sendOnEnter}
           onPaste={(event) => pasteFiles(event, props.onPasteFiles)}
         />

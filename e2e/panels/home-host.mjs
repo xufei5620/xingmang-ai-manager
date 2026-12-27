@@ -218,6 +218,87 @@ export default function register({ check, open }) {
     assert.equal((await calls(page, 'send')).length, 0, 'nothing is sent by itself')
   })
 
+  /** 关掉软件再打开，登录还没恢复好：首页先出来了，左下角写着“正在登录”。 */
+  async function reopenWhileRestoring(page, saved = '') {
+    await box(page).fill(saved)
+    await page.evaluate(() => window.homeHost.restoreSlowly())
+    await page.reload()
+    await page.getByText('正在登录').waitFor()
+    await box(page).click()
+  }
+
+  const boxState = (page) => box(page).evaluate((element) => ({ text: element.value, before: element.value.slice(0, element.selectionStart), focused: element === document.activeElement }))
+
+  check('home: words typed before the sign-in is back stay, after the ones from last time, and typing goes on where it was', async (page) => {
+    await enter(page)
+    await reopenWhileRestoring(page, '上次没发的')
+    await page.keyboard.type('abcdef')
+    // 回到中间接着写，写到一半登录恢复好了。
+    for (let step = 0; step < 3; step += 1) await page.keyboard.press('ArrowLeft')
+    await page.evaluate(() => setTimeout(() => window.homeHost.signIn(7), 150))
+    await page.keyboard.type('0123456789', { delay: 40 })
+    await page.locator('.composer-model-bar .model').waitFor()
+    assert.deepEqual(await boxState(page), { text: '上次没发的\nabc0123456789def', before: '上次没发的\nabc0123456789', focused: true })
+    // 强行关掉再打开，两段都还在。
+    await reopen(page)
+    assert.equal(await box(page).inputValue(), '上次没发的\nabc0123456789def')
+  })
+
+  check('home: a word being composed when the sign-in comes back is not broken', async (page) => {
+    await enter(page)
+    await reopenWhileRestoring(page, '上次没发的')
+    await page.keyboard.type('ab')
+    await page.keyboard.press('ArrowLeft')
+    const keyboard = await page.context().newCDPSession(page)
+    const compose = (text) => keyboard.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
+    await compose('ni')
+    await page.evaluate(() => window.homeHost.signIn(7))
+    await page.locator('.composer-model-bar .model').waitFor()
+    assert.equal(await box(page).inputValue(), 'anib', 'the word is left alone')
+    await compose('ni hao')
+    assert.equal(await box(page).inputValue(), 'ani haob')
+    await keyboard.send('Input.insertText', { text: '你好' })
+    await keyboard.detach()
+    assert.deepEqual(await boxState(page), { text: '上次没发的\na你好b', before: '上次没发的\na你好', focused: true })
+    await reopen(page)
+    assert.equal(await box(page).inputValue(), '上次没发的\na你好b')
+  })
+
+  check('home: sending before the sign-in is back does nothing, and afterwards the words go out once', async (page) => {
+    await enter(page)
+    await reopenWhileRestoring(page)
+    await page.keyboard.type('整理这一周')
+    assert.equal(await sendButton(page).isDisabled(), true)
+    await page.keyboard.press('Enter')
+    assert.match(await box(page).inputValue(), /^整理这一周\s*$/)
+    await page.evaluate(() => window.homeHost.signIn(7))
+    await page.locator('.composer-model-bar .model').waitFor()
+    assert.deepEqual(await calls(page, 'create'), [])
+    await sendButton(page).dblclick()
+    await page.locator('.conversation-turn').first().waitFor()
+    assert.deepEqual((await calls(page, 'send')).map(({ text }) => text.trim()), ['整理这一周'])
+    await reopen(page)
+    assert.equal(await box(page).inputValue(), '')
+  })
+
+  check('home: words typed before the sign-in is back never reach somebody else, nor whoever signs in at the login page', async (page) => {
+    await enter(page)
+    // 9 号只在这一条里用，别的用例给 8 号留了字。
+    for (const steps of [[9], [null, 9], [null, 7]]) {
+      await reopenWhileRestoring(page, '上次没发的')
+      await page.keyboard.type('刚打的')
+      for (const userId of steps) {
+        await page.evaluate((id) => window.homeHost.signIn(id), userId)
+        if (userId === null) await composer(page).waitFor({ state: 'detached' })
+      }
+      await page.locator('.composer-model-bar .model').waitFor()
+      await page.waitForTimeout(200)
+      assert.equal(await box(page).inputValue(), steps.at(-1) === 7 ? '上次没发的' : '')
+      if (steps.at(-1) !== 7) await signIn(page, 7)
+    }
+    await box(page).fill('')
+  })
+
   check('home: words that come back without the skill and folder chosen for them say so until they are chosen again', async (page) => {
     await enter(page)
     async function chooseSkill() {

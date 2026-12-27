@@ -7,7 +7,7 @@ const expiredNotice = { expiredUserId: 7, identifierHint: 'member@example.com', 
 
 function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) => { draw(); return () => undefined }) {
   const view = { state: createInitialHostState() as HostUiState }
-  const chat = { disconnect: vi.fn(), connect: vi.fn(() => chat.disconnect), signIn: vi.fn(), catalogSettled: vi.fn(async () => undefined), noteBalance: vi.fn(), unsent: false, listeners: new Set<() => void>(), subscribe(listener: () => void) { chat.listeners.add(listener); return () => { chat.listeners.delete(listener) } }, hasUnsentWords: () => chat.unsent }
+  const chat = { disconnect: vi.fn(), connect: vi.fn(() => chat.disconnect), signIn: vi.fn(), comeBack: vi.fn(), catalogSettled: vi.fn(async () => undefined), noteBalance: vi.fn(), unsent: false, listeners: new Set<() => void>(), subscribe(listener: () => void) { chat.listeners.add(listener); return () => { chat.listeners.delete(listener) } }, hasUnsentWords: () => chat.unsent }
   const pages: string[] = []
   const session = mountHostSession(bridge, { updateState: (updater) => { view.state = updater(view.state) }, chat, scheduleReadyFrame, onPageRequested: (page) => { pages.push(page) } })
   return { view, chat, session, pages }

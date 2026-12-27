@@ -36,6 +36,8 @@ export interface HostUiState {
   readonly balanceLoading: boolean
   /** 上次的登录一时连不上时要告诉客户的一句。 */
   readonly restoringMessage: string | null
+  /** 正在恢复的是谁，跟 `ownerOf` 同一种写法。只在恢复的时候有；主程序还没读出是谁时也是 null。 */
+  readonly restoringOwner: string | null
   /** 过期的那个账号，填在登录页上。 */
   readonly loginHint: string | null
   /** 密码对了，还差两步验证。界面重新加载以后接着输验证码。 */
@@ -80,6 +82,7 @@ export function createInitialHostState(search = ''): HostUiState {
     balance: null,
     balanceLoading: false,
     restoringMessage: null,
+    restoringOwner: null,
     loginHint: null,
     pendingTwoFactor: false,
   }
@@ -102,6 +105,7 @@ export function signOut(current: HostUiState, phase: 'signed-out' | 'restoring' 
     balance: null,
     balanceLoading: false,
     restoringMessage: null,
+    restoringOwner: null,
     loginHint: null,
   }
 }
@@ -111,10 +115,15 @@ export function expireSession(current: HostUiState, notice: AccountSessionExpire
   return { ...current, phase: 'expired', authenticated: false, sessionRevision: null, balanceLoading: false, loginHint: notice?.identifierHint ?? current.loginHint }
 }
 
+/** 星芒账号和历史账号是两个站，编号会重。没登录时主程序说的也是现在这一个站。 */
+function siteOf({ lease, capabilities }: AccountSessionSnapshot): UiSiteId {
+  return lease?.siteId ?? (capabilities.accountKind === 'legacy' ? 'api' : 'xm')
+}
+
 export function applySessionSnapshot(current: HostUiState, session: AccountSessionSnapshot): HostUiState {
   const known: HostUiState = { ...current, capabilities: session.capabilities, pendingTwoFactor: session.pendingTwoFactor !== null }
   if (session.authenticated && session.account) {
-    const siteId = session.lease?.siteId ?? (session.capabilities.accountKind === 'legacy' ? 'api' : 'xm')
+    const siteId = siteOf(session)
     const samePerson = current.accountUserId === session.account.userId && current.siteId === siteId
     return {
       ...(samePerson ? known : signOut(known)),
@@ -130,7 +139,8 @@ export function applySessionSnapshot(current: HostUiState, session: AccountSessi
     }
   }
   if (session.restoring) {
-    return { ...signOut(known, 'restoring'), restoringMessage: session.restoring.retrying ? session.restoring.customerMessage : null }
+    const { userId, retrying, customerMessage } = session.restoring
+    return { ...signOut(known, 'restoring'), restoringMessage: retrying ? customerMessage : null, restoringOwner: ownerOf({ siteId: siteOf(session), accountUserId: userId }) }
   }
   // 软件开着的时候过期，原来的页面留着；一打开就是过期的，没有页面可留，直接到登录页。
   if (session.expiredNotice && current.accountUserId !== null) return expireSession(known, session.expiredNotice)
@@ -165,6 +175,8 @@ export function ownerOf({ siteId, accountUserId }: Pick<HostUiState, 'siteId' | 
 export interface HostSessionFollower {
   connect(): () => void
   signIn(owner: string | null): void
+  /** 正在恢复登录的那个人回来了。恢复的那几秒首页已经能写字，写的留给他。 */
+  comeBack(owner: string): void
   catalogSettled(): Promise<void>
   noteBalance(amount: number, label: string): void
   subscribe(listener: () => void): () => void
@@ -204,7 +216,7 @@ function delay(milliseconds: number): { readonly done: Promise<void>; cancel(): 
 export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHostSessionOptions): HostSession {
   let disposed = false
   let cancelFrame: (() => void) | null = null
-  let state: Pick<HostUiState, 'phase' | 'siteId' | 'accountUserId' | 'sessionRevision'> = { phase: 'starting', siteId: null, accountUserId: null, sessionRevision: null }
+  let state: Pick<HostUiState, 'phase' | 'siteId' | 'accountUserId' | 'sessionRevision' | 'restoringOwner'> = { phase: 'starting', siteId: null, accountUserId: null, sessionRevision: null, restoringOwner: null }
   let windowUpdatedByEvent = false
   let accountUpdatedByEvent = false
   let balanceRead = 0
@@ -224,9 +236,13 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     // 过期时人没变，内容留着；真退出、换了人才清。
     const owner = ownerOf(state)
     if (owner !== ownerOf(before)) {
-      options.chat?.signIn(owner)
+      // 恢复登录的那几秒里写的字，说好了要回来的那个人回来才给他。
+      if (owner !== null && owner === before.restoringOwner) options.chat?.comeBack(owner)
+      else options.chat?.signIn(owner)
       if (state.phase === 'signed-in') void readName()
     }
+    // 没恢复成到了登录页，或者改成恢复另一个人：接下来登进来的是谁说不准，写的字先清掉。
+    else if (before.phase === 'restoring' && (state.phase !== 'restoring' || (before.restoringOwner !== null && before.restoringOwner !== state.restoringOwner))) options.chat?.signIn(null)
     else if (state.phase === 'signed-in' && before.sessionRevision !== state.sessionRevision) options.chat?.signIn(owner)
     else return
     if (state.phase === 'signed-in') void readBalance()
