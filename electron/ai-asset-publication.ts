@@ -1,13 +1,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8FileSync } from './safe-local-data'
+import { assertNoReparseComponents, ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8FileSync } from './safe-local-data'
 import { resolveRelocatedPath } from './relocated-folders'
 import { sameLocalPathIdentity } from './path-identity'
 
 const label = '作品保存记录'
 const maximumRecordBytes = 2_048
 const active = new Map<string, Promise<void>>()
+const recordWriteCodes = ['ENOSPC', 'EDQUOT', 'EROFS', 'EACCES', 'EPERM', 'EBUSY', 'EAGAIN', 'ETXTBSY'] as const
+export type AssetPublicationWriteCode = typeof recordWriteCodes[number]
+export type AssetPublicationWarning = (code: AssetPublicationWriteCode) => void
 
 interface Destination {
   userId: number
@@ -17,6 +20,7 @@ interface Destination {
 
 interface Staging extends Destination {
   temporaryPath: string
+  onPublicationRecordUnavailable?: AssetPublicationWarning
 }
 
 interface Publication extends Staging {
@@ -25,6 +29,7 @@ interface Publication extends Staging {
   digest: string
   record?: string
   recordIdentity?: fs.BigIntStats
+  unrecorded?: boolean
 }
 
 function changed(): never {
@@ -89,6 +94,11 @@ function assertExpected(p: Publication, actual: fs.BigIntStats, links: bigint): 
 }
 
 function assertRecord(p: Publication): void {
+  if (p.unrecorded && p.record) {
+    assertNoReparseComponents(path.dirname(p.record), label)
+    if (localPathPresentSync(p.record)) changed()
+    return
+  }
   if (p.record && (!p.recordIdentity || !sameIdentity(p.recordIdentity, inspect(p.record))
     || readSafeUtf8FileSync(p.record, label, maximumRecordBytes) !== encode(p))) changed()
 }
@@ -118,11 +128,13 @@ async function hashFile(handle: fs.promises.FileHandle, before: fs.BigIntStats):
 
 // A failed wx open never confers ownership. Even a successful open only
 // permits cleanup of that exact single-link file until publication starts.
-function discard(file: string, owned: fs.BigIntStats): void {
+function discard(file: string, owned: fs.BigIntStats): boolean {
   try {
     const current = inspect(file)
-    if (current.nlink === 1n && sameIdentity(owned, current)) fs.unlinkSync(file)
-  } catch { /* Preserve unknown names. */ }
+    if (current.nlink !== 1n || !sameIdentity(owned, current)) return false
+    fs.unlinkSync(file)
+    return true
+  } catch { return false }
 }
 
 export async function discardAssetStage(file: string, handle: fs.promises.FileHandle): Promise<void> {
@@ -133,19 +145,40 @@ export async function discardAssetStage(file: string, handle: fs.promises.FileHa
 
 async function prepareRecord(p: Publication): Promise<void> {
   if (!p.record) return
-  ensureSafeDataDirectory(path.dirname(p.record), label)
-  const record = await fs.promises.open(p.record, 'wx', 0o600)
+  let record: fs.promises.FileHandle | undefined
+  let step: 'directory' | 'write' | 'verify' = 'directory'
   try {
+    ensureSafeDataDirectory(path.dirname(p.record), label)
+    step = 'write'
+    record = await fs.promises.open(p.record, 'wx', 0o600)
+    step = 'verify'
     p.recordIdentity = await record.stat({ bigint: true })
-    await record.writeFile(encode(p))
+    const contents = encode(p)
+    step = 'write'
+    await record.writeFile(contents)
     await record.sync()
+    step = 'verify'
     const owned = await record.stat({ bigint: true })
     if (!sameIdentity(owned, inspect(p.record)) || owned.nlink !== 1n) changed()
+    step = 'write'
+    await record.close()
   } catch (error) {
-    await discardAssetStage(p.record, record)
-    throw error
+    if (record) {
+      await record.close().catch(() => undefined)
+      if (!p.recordIdentity || !discard(p.record, p.recordIdentity)) throw error
+    }
+    // A full or read-only profile must not block another writable volume.
+    // Never downgrade a failed identity check, a collision, or an ambiguous
+    // partial write. Only this live writer can finish without a receipt.
+    const reason = error as NodeJS.ErrnoException
+    const code = recordWriteCodes.find(value => value === reason?.code)
+    if (!code || step === 'verify' || (step === 'directory' && reason.syscall !== 'mkdir')) throw error
+    p.recordIdentity = undefined
+    p.unrecorded = true
+    assertRecord(p)
+    const warn = p.onPublicationRecordUnavailable
+    try { await warn?.(code) } catch { /* The log can be on the same full disk. */ }
   }
-  await record.close()
 }
 
 function retireRecord(p: Publication): void {

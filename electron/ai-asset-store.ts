@@ -17,7 +17,7 @@ import { resolveRelocatedPath } from './relocated-folders'
 import { scopedLocalAssetId } from './content-addressed-asset'
 import { indexOwnedAssetFiles, type AiAssetIndexEntry } from './ai-asset-index'
 import { OwnedAssetLocator } from './ai-asset-locator'
-import { assetPublicationDirectory, resumeAssetPublication, storeAssetBytes } from './ai-asset-publication'
+import { assetPublicationDirectory, resumeAssetPublication, storeAssetBytes, type AssetPublicationWarning } from './ai-asset-publication'
 import { missingAiAssetMessages } from './ai-asset-missing'
 import { readBoundedResponseBytes } from './bounded-response'
 import { describeInsufficientDiskSpace, paidGenerationMinimumFreeBytes, readDiskSpace, type DiskSpaceReading } from './disk-space'
@@ -156,6 +156,7 @@ export interface AiAssetStoreOptions {
   outputRoot: string
   /** Private main-process journal directory for isolated store fixtures. */
   publicationDirectory?: string
+  onPublicationRecordUnavailable?: AssetPublicationWarning
   fetchImpl?: AiAssetFetch
   trustedProxyFetchImpl?: AiAssetProxyFetch
   dnsLookup?: AiAssetDnsLookup
@@ -670,6 +671,7 @@ export async function readBoundedOwnedFile(requestedPath: string, maximumBytes: 
 export class AiAssetStore {
   private readonly outputRoot: string
   private readonly publicationDirectory?: string
+  private readonly onPublicationRecordUnavailable?: AssetPublicationWarning
   private readonly fetchImpl: AiAssetFetch
   private readonly trustedProxyFetchImpl: AiAssetProxyFetch
   private readonly dnsLookup: AiAssetDnsLookup
@@ -688,6 +690,7 @@ export class AiAssetStore {
   constructor(options: AiAssetStoreOptions) {
     this.outputRoot = path.resolve(options.outputRoot)
     this.publicationDirectory = assetPublicationDirectory(options.publicationDirectory)
+    this.onPublicationRecordUnavailable = options.onPublicationRecordUnavailable
     this.fetchImpl = options.fetchImpl ?? defaultPinnedAiAssetFetch
     this.trustedProxyFetchImpl = options.trustedProxyFetchImpl ?? ((input, init) => fetch(input, init))
     this.dnsLookup = options.dnsLookup ?? defaultDnsLookup
@@ -1108,7 +1111,10 @@ export class AiAssetStore {
       ensureSafeDataDirectory(this.outputRoot, FILE_LABEL)
       ensureSafeDataDirectory(accountRoot, FILE_LABEL)
       ensureSafeDataDirectory(directory, FILE_LABEL)
-      await storeAssetBytes({ userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory }, bytes)
+      await storeAssetBytes({
+        userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory,
+        onPublicationRecordUnavailable: this.onPublicationRecordUnavailable,
+      }, bytes)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST' && preferredAssetId) {
         const existing = await this.readMatchingContent(userId, assetId, bytes)
