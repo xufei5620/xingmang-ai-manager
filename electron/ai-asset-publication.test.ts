@@ -25,7 +25,8 @@ function fixture(kind: 'image' | 'bytes' | 'stream') {
   const final = path.join(directory, name)
   const temporary = path.join(directory, '.' + name + '.' + randomBytes(16).toString('hex') + '.tmp')
   const publicationDirectory = path.join(outputRoot, 'private')
-  const options = { outputRoot, publicationDirectory, randomBytes, now: () => new Date(2026, 7, 14, 12) }
+  const onPublicationRecordUnavailable = vi.fn<(code: string) => void>()
+  const options = { outputRoot, publicationDirectory, randomBytes, onPublicationRecordUnavailable, now: () => new Date(2026, 7, 14, 12) }
   const stored = vi.fn(async () => {})
   const received = vi.fn(() => bytes)
   const keepUnsaved = vi.fn(async () => null)
@@ -41,7 +42,23 @@ function fixture(kind: 'image' | 'bytes' | 'stream') {
   function reopen() {
     return kind === 'image' ? new AiAssetStore(options) : new AiVideoAssetStore(options)
   }
-  return { bytes, directory, final, temporary, id, write, reopen, stored, received, keepUnsaved, publicationDirectory }
+  return { bytes, directory, final, temporary, id, write, reopen, stored, received, keepUnsaved, publicationDirectory, onPublicationRecordUnavailable }
+}
+
+function refuseRecord(f: ReturnType<typeof fixture>, code: string, step = 'open') {
+  const open = fs.promises.open
+  const failure = Object.assign(new Error('private error: ' + f.publicationDirectory), { code })
+  return vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+    const file = String(args[0])
+    if (args[1] !== 'wx' || path.dirname(file) !== f.publicationDirectory) return open(...args)
+    if (step === 'collision') fs.writeFileSync(file, 'preexisting')
+    if (step === 'open' || step === 'collision') throw failure
+    const handle = await open(...args)
+    if (step === 'write') handle.writeFile = async () => { await handle.write('partial'); throw failure }
+    if (step === 'sync') handle.sync = async () => { throw failure }
+    if (step === 'identity') handle.stat = async () => { throw failure }
+    return handle
+  })
 }
 
 // Deny deletion only after a real hard link has been created. A permanent,
@@ -61,6 +78,69 @@ function interrupt(f: ReturnType<typeof fixture>, holdMs?: number) {
 }
 
 describe.each(['image', 'bytes', 'stream'] as const)('exclusive publication of %s', (kind) => {
+  it.each(['ENOSPC', 'EROFS', 'EBUSY'])('saves despite a private record creation failure (%s) and warns once', async (code) => {
+    const f = fixture(kind)
+    refuseRecord(f, code)
+    f.onPublicationRecordUnavailable.mockImplementation(() => { throw new Error('log unavailable') })
+    await expect(f.write()).resolves.toMatchObject({ assetId: f.id })
+    expect(f.onPublicationRecordUnavailable.mock.calls).toEqual([[code]])
+    expect(f.received).toHaveBeenCalledTimes(1)
+    expect(f.stored).toHaveBeenCalledTimes(kind === 'stream' ? 1 : 0)
+    expect(f.keepUnsaved).not.toHaveBeenCalled()
+    expect(fs.lstatSync(f.final).nlink).toBe(1)
+    expect(fs.existsSync(f.temporary)).toBe(false)
+    await expect(f.reopen().readOwned(7, f.id)).resolves.toMatchObject({ bytes: f.bytes })
+  })
+
+  it('continues if the private record directory cannot be created', async () => {
+    const f = fixture(kind)
+    const mkdir = fs.mkdirSync
+    vi.spyOn(fs, 'mkdirSync').mockImplementation((...args: Parameters<typeof mkdir>) => {
+      if (args[0] === f.publicationDirectory) throw Object.assign(new Error('read-only'), { code: 'EROFS', syscall: 'mkdir' })
+      return mkdir(...args)
+    })
+    await expect(f.write()).resolves.toMatchObject({ assetId: f.id })
+    expect(f.onPublicationRecordUnavailable.mock.calls).toEqual([['EROFS']])
+    expect(fs.existsSync(f.publicationDirectory)).toBe(false)
+    await expect(f.reopen().readOwned(7, f.id)).resolves.toMatchObject({ bytes: f.bytes })
+  })
+
+  it.each(['EEXIST', 'ELOOP', 'UNKNOWN'])('keeps refusing a non-write record error (%s)', async (code) => {
+    const f = fixture(kind)
+    refuseRecord(f, code)
+    await expect(f.write()).rejects.toThrow()
+    expect(f.onPublicationRecordUnavailable).not.toHaveBeenCalled()
+    expect(fs.existsSync(f.final)).toBe(false)
+  })
+
+  it.each(['write', 'sync'])('leaves no recoverable record after an interrupted unrecorded publication (%s)', async (step) => {
+    const f = fixture(kind)
+    const open = refuseRecord(f, 'ENOSPC', step)
+    const remove = interrupt(f)
+    await expect(f.write()).rejects.toThrow()
+    open.mockRestore()
+    remove.mockRestore()
+    expect(f.onPublicationRecordUnavailable.mock.calls).toEqual([['ENOSPC']])
+    expect(fs.readdirSync(f.publicationDirectory)).toEqual([])
+    const before = fs.lstatSync(f.final, { bigint: true })
+    expect(before.nlink).toBe(2n)
+    await expect(f.reopen().readOwned(7, f.id)).rejects.toThrow()
+    expect(fs.lstatSync(f.temporary, { bigint: true })).toMatchObject({ ino: before.ino, nlink: 2n })
+    expect(fs.lstatSync(f.final, { bigint: true })).toMatchObject({ ino: before.ino, nlink: 2n })
+  })
+
+  it.each(['collision', 'identity'])('never treats a record safety failure as a missing journal (%s)', async (step) => {
+    const f = fixture(kind)
+    refuseRecord(f, 'EBUSY', step)
+    await expect(f.write()).rejects.toThrow()
+    expect(f.onPublicationRecordUnavailable).not.toHaveBeenCalled()
+    expect(fs.existsSync(f.final)).toBe(false)
+    if (step === 'collision') {
+      const [record] = fs.readdirSync(f.publicationDirectory)
+      expect(fs.readFileSync(path.join(f.publicationDirectory, record), 'utf8')).toBe('preexisting')
+    }
+  })
+
   it.each([100, 1000])('keeps the published file during a %d ms sharing violation', async (ms) => {
     const f = fixture(kind)
     const remove = interrupt(f, ms)
@@ -73,6 +153,7 @@ describe.each(['image', 'bytes', 'stream'] as const)('exclusive publication of %
     expect(f.received).toHaveBeenCalledTimes(1)
     expect(f.keepUnsaved).not.toHaveBeenCalled()
     expect(f.stored).toHaveBeenCalledTimes(kind === 'stream' ? 1 : 0)
+    expect(f.onPublicationRecordUnavailable).not.toHaveBeenCalled()
   })
 
   it('finishes a proven interrupted link after restart without asking for the payload again', async () => {

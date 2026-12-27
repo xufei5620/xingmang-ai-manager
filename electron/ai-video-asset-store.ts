@@ -8,7 +8,10 @@ import { scopedLocalAssetId } from './content-addressed-asset'
 import { inspectIsoBmffMediaMetadata, readIsoBmffMetadataBoxes, readTopLevelBoxHeader } from './media-container-metadata'
 import { indexOwnedAssetFiles, type AiAssetIndexEntry } from './ai-asset-index'
 import { OwnedAssetLocator } from './ai-asset-locator'
-import { assetPublicationDirectory, discardAssetStage, publishAssetStage, resumeAssetPublication, storeAssetBytes } from './ai-asset-publication'
+import {
+  assetPublicationDirectory, discardAssetStage, publishAssetStage, resumeAssetPublication, storeAssetBytes,
+  type AssetPublicationWarning,
+} from './ai-asset-publication'
 import { missingAiAssetMessages } from './ai-asset-missing'
 import { assertRecoveryPath } from './recovery-files'
 import { assertMutableAssetId, hasRecoveryVideoPrefix, recoveryDeliveryId } from './recovery-video-id'
@@ -90,6 +93,7 @@ export interface AiVideoAssetStoreOptions {
   outputRoot: string
   /** Private main-process journal directory for isolated store fixtures. */
   publicationDirectory?: string
+  onPublicationRecordUnavailable?: AssetPublicationWarning
   now?: () => Date
   randomBytes?: (size: number) => Buffer
   maximumVideoBytes?: number
@@ -350,6 +354,7 @@ export async function readVideoRange(handle: fs.promises.FileHandle, totalBytes:
 export class AiVideoAssetStore {
   private readonly outputRoot: string
   private readonly publicationDirectory?: string
+  private readonly onPublicationRecordUnavailable?: AssetPublicationWarning
   private readonly now: () => Date
   private readonly randomBytes: (size: number) => Buffer
   private readonly maximumVideoBytes: number
@@ -361,6 +366,7 @@ export class AiVideoAssetStore {
   constructor(options: AiVideoAssetStoreOptions) {
     this.outputRoot = path.resolve(options.outputRoot)
     this.publicationDirectory = assetPublicationDirectory(options.publicationDirectory)
+    this.onPublicationRecordUnavailable = options.onPublicationRecordUnavailable
     this.locator = new OwnedAssetLocator({ outputRoot: this.outputRoot, extensions: ['mp4'], label: FILE_LABEL })
     this.now = options.now ?? (() => new Date())
     this.randomBytes = options.randomBytes ?? nodeRandomBytes
@@ -433,6 +439,7 @@ export class AiVideoAssetStore {
 
     const maximumBytes = this.maximumVideoBytes
     const publicationDirectory = this.publicationDirectory
+    const onPublicationRecordUnavailable = this.onPublicationRecordUnavailable
     // Sequential downloads need no second pass over the video. Editors can
     // seek back to patch headers; only then hash the finished file in chunks.
     let sequential = publicationDirectory ? createHash('sha256') : undefined
@@ -504,7 +511,9 @@ export class AiVideoAssetStore {
             const metadata = await inspectMp4VideoMetadataFromHandle(handle, verifiedSize)
             const active = handle
             handle = null
-            await publishAssetStage({ userId, filePath, temporaryPath, publicationDirectory }, active, verifiedSize, sequential?.digest('hex'))
+            await publishAssetStage({
+              userId, filePath, temporaryPath, publicationDirectory, onPublicationRecordUnavailable,
+            }, active, verifiedSize, sequential?.digest('hex'))
             locator.remember(userId, assetId, filePath)
             return {
               assetId,
@@ -563,7 +572,10 @@ export class AiVideoAssetStore {
       ensureSafeDataDirectory(this.outputRoot, FILE_LABEL)
       ensureSafeDataDirectory(accountRoot, FILE_LABEL)
       ensureSafeDataDirectory(directory, FILE_LABEL)
-      await storeAssetBytes({ userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory }, bytes)
+      await storeAssetBytes({
+        userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory,
+        onPublicationRecordUnavailable: this.onPublicationRecordUnavailable,
+      }, bytes)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST' && preferredAssetId) {
         const existing = await this.readMatchingContent(userId, assetId, bytes)
