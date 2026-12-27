@@ -211,6 +211,20 @@ describe('helper process as a real child program', () => {
     expect(garbage.losses).toEqual(['malformed'])
   })
 
+  it('does not blame the helper for an answer the main process was too busy to read', async () => {
+    const { launched, losses } = startProgram('normal', { timing: { requestMs: 100 } })
+    const agent = await launched
+    for (const ask of [() => agent.abort(), () => agent.request(observe)]) {
+      const answered = ask()
+      // Nothing else runs in the main process meanwhile. The helper answers long before this is over.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600)
+      await answered
+    }
+    expect(losses).toEqual([])
+    await expect(agent.request(observe)).resolves.toMatchObject({ kind: 'observation' })
+    await agent.close()
+  })
+
   it('leaves no helper behind when the main process is killed', async () => {
     // 中间这个程序扮主进程：起一个假助手，把它的进程号报出来，然后被强行结束。真助手写好以后，同一条用例换成它再跑一遍。
     const host = spawn(process.execPath, ['-e', `

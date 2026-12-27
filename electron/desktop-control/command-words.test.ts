@@ -11,13 +11,13 @@ describe('findRiskWord', () => {
 
 describe('isHarmlessCommand', () => {
   it('knows the ones that only look, turn a page or can be changed back', () => {
-    for (const name of ['新增', '+ 新增', '新增(N)', '新增客户', '查询库存', '查詢', '取消', '展开 ▾', '上一页', '保存(S)', '查看详情 >', 'Next page', 'Show more…']) expect(isHarmlessCommand(name), name).toBe(true)
+    for (const name of ['新增', '+ 新增', '新增(N)', '新增客户', '查询库存', '查詢', '返回', '展开 ▾', '上一页', '保存(S)', '查看详情 >', 'Next page', 'Show more…']) expect(isHarmlessCommand(name), name).toBe(true)
   })
 
   it('knows the ones that only turn to another part of what is shown, so that they are not asked about over and over', () => {
-    for (const name of ['下一页', '上一页', '展开', '收起', '刷新', '查询', '返回', '上一张', '下一张', '上一屏', '下一屏', '上一周', '下一周', '上一月', '下一月', '上一年', '下一年', '返回顶部', '回到顶部', '加载更多', '全屏', '退出全屏', 'Prev', 'Back to top', 'Load more']) expect(isHarmlessCommand(name), name).toBe(true)
+    for (const name of ['下一页', '上一页', '展开', '收起', '刷新', '查询', '返回', '上一张', '下一张', '上一屏', '下一屏', '上一周', '下一周', '上一月', '下一月', '上一年', '下一年', '返回顶部', '回到顶部', '加载更多', 'Prev', 'Back to top', 'Load more']) expect(isHarmlessCommand(name), name).toBe(true)
     // These do something somewhere.
-    for (const name of ['确定', '完成', '返回列表', '上一步', '下个月', '下周', '重新加载', '置顶', '转交', '派单', '取消订单', '关闭订单', '全屏并录制', '加载更多并保存']) expect(isHarmlessCommand(name), name).toBe(false)
+    for (const name of ['确定', '完成', '返回列表', '上一步', '下个月', '下周', '重新加载', '置顶', '转交', '派单', '取消订单', '关闭订单', '全屏', '退出全屏', '全屏并录制', '加载更多并保存']) expect(isHarmlessCommand(name), name).toBe(false)
   })
 
   it('does not vouch for anything else', () => {
@@ -34,28 +34,38 @@ describe('readRetreat', () => {
 
   it('takes No for losing work when the window asks about saving or keeping', () => {
     for (const dialog of saving) {
-      for (const name of ['否', '否(N)', '不了', 'No', '不用']) expect(readRetreat(name, dialog, null), `${name} ${dialog}`).toBe('loses-work')
-      expect(readRetreat('关闭', dialog, null), dialog).toBe('loses-work')
+      for (const name of ['否', '否(N)', '不了', 'No', '不用']) expect(readRetreat(name, dialog, null, true), `${name} ${dialog}`).toBe('loses-work')
+      for (const inDialog of [true, false]) expect(readRetreat('关闭', dialog, null, inDialog), dialog).toBe('loses-work')
     }
   })
 
   it('takes No for the safe side only when the window asks about deleting or paying', () => {
-    expect(readRetreat('否', '确定要删除这 3 条记录吗？删除后不可恢复。', 'delete')).toBe('safe')
-    expect(readRetreat('否', '余额不足，是否立即充值？', 'payment')).toBe('safe')
-    expect(readRetreat('否', '要现在同步吗？', null)).toBe('unclear')
-    expect(readRetreat('否', null, null)).toBe('unclear')
+    expect(readRetreat('否', '确定要删除这 3 条记录吗？删除后不可恢复。', 'delete', true)).toBe('safe')
+    expect(readRetreat('否', '余额不足，是否立即充值？', 'payment', true)).toBe('safe')
+    expect(readRetreat('否', '要现在同步吗？', null, true)).toBe('unclear')
+    expect(readRetreat('否', null, null, false)).toBe('unclear')
   })
 
   it('does not trust a question that is turned around', () => {
-    expect(readRetreat('否', '是否取消删除？', 'delete')).toBe('unclear')
-    expect(readRetreat('否', '不保留的记录会被删除，保留吗？', 'delete')).toBe('loses-work')
-    expect(readRetreat('取消', '确定要取消预约吗？', null)).toBe('unclear')
-    expect(readRetreat('保存', '已经有同名文件，要覆盖吗？', 'delete')).toBe('loses-work')
+    expect(readRetreat('否', '是否取消删除？', 'delete', true)).toBe('unclear')
+    expect(readRetreat('否', '不保留的记录会被删除，保留吗？', 'delete', true)).toBe('loses-work')
+    expect(readRetreat('取消', '要取消预约吗？', null, true)).toBe('unclear')
+    expect(readRetreat('保存', '已经有同名文件，要覆盖吗？', 'delete', true)).toBe('loses-work')
   })
 
-  it('keeps Cancel, Close and Save plain in ordinary windows', () => {
-    for (const name of ['取消', '关闭', '保存', '返回', 'Cancel', '×']) expect(readRetreat(name, null, null), name).toBe('safe')
-    expect(readRetreat('确定', null, null)).toBeNull()
+  it('keeps Back, × and Save plain in ordinary windows', () => {
+    for (const name of ['保存', '返回', '稍后', 'Back', '×']) for (const inDialog of [true, false]) expect(readRetreat(name, null, null, inDialog), name).toBe('safe')
+    expect(readRetreat('确定', null, null, false)).toBeNull()
+  })
+
+  it('takes Cancel and Close for a way back only in a dialog that says something, and nothing grave', () => {
+    for (const name of ['取消', '关闭', 'Cancel', 'Close', '取 消', '取消(C)']) {
+      expect(readRetreat(name, '换个颜色', null, true), name).toBe('safe')
+      expect(readRetreat(name, '换个颜色', null, false), name).toBe('unclear')
+      for (const dialog of [null, '', ' ', '确定要退出吗？', '审核意见']) expect(readRetreat(name, dialog, null, true), `${name} ${dialog}`).toBe('unclear')
+      expect(isHarmlessCommand(name), name).toBe(false)
+    }
+    expect(readRetreat('关闭', '要关闭这张单子吗？', null, true)).toBe('unclear')
   })
 })
 

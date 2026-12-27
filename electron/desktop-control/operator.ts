@@ -13,9 +13,9 @@ import {
   agentPayloadLimits, type AgentCommand, type AgentConfirmation, type AgentControl, type AgentFailureCode, type AgentObservation, type AgentPayloadOf, type AgentPlace, type AgentRect,
   type AgentTarget, type AgentWindow,
 } from './protocol'
-import { buildRepeatKey, classifyActionRisk, describeConfirmation, isOpaque, pickPressed, tellsPaymentStatus, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
+import { classifyActionRisk, describeConfirmation, isOpaque, pickPressed, tellsPaymentStatus, type ActionRisk, type ConfirmedGesture, type RiskyAction, type TypedText } from './risky-actions'
 import { describeAppList, describeScreen } from './screen-report'
-import { displayScreenText } from './screen-text'
+import { displayWindowText } from './screen-text'
 import { checkTarget, identifyWindow, inspectOperableWindow, type TargetAction, type TargetRules, type TargetVerdict } from './target-check'
 
 /**
@@ -196,8 +196,6 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     let note: string | null = null
     /** 从上一次提交以后填的，问客户时一起写出来。同一个框接着填的合在一起。`handed` 是填完以后又点过别处、点过头的，可能已经交出去了。 */
     let typed: readonly (TypedText & { readonly place: string, readonly handed?: boolean })[] = []
-    /** 认不出名字、客户已经点过头的那些按钮，只在这一次操控里算。 */
-    const approved = new Set<string>()
     /** AI 手里的那一份。`popup` 是看的时候前面有没有小窗口：后来冒出来一个，照着原来的位置点就点到它上面去了。 */
     let snapshots: {
       tree?: { readonly id: string, readonly popup: string | null, readonly controls: ReadonlyMap<string, AgentControl> }
@@ -473,12 +471,12 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       if (action.type === 'scroll') return { level: 'plain' }
       const risky: RiskyAction = action.type === 'click' ? describeClick(action, seen)
         : action.type === 'type' ? { type: 'type', control: seen.control, text: action.text, replace: action.replace }
-          : { type: 'key', effect: action.key.effect, focused: seen.focused, dialogText: seen.dialogText }
+          : { type: 'key', effect: action.key.effect, focused: seen.focused, dialogText: seen.dialogText, dialogUnread: seen.dialogUnread, inDialog: seen.focusedInDialog }
       return classifyActionRisk(risky)
     }
 
-    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, aroundUnread, dialogText }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
-      return { type: 'click', count, control, around, aroundUnread, dialogText }
+    function describeClick({ count }: Extract<OperatedAction, { readonly type: 'click' }>, { control, around, aroundUnread, dialogText, dialogUnread, controlInDialog }: AgentObservation): Extract<RiskyAction, { readonly type: 'click' }> {
+      return { type: 'click', count, control, around, aroundUnread, dialogText, dialogUnread, inDialog: controlInDialog }
     }
 
     function boxOf(control: AgentControl | null): string {
@@ -499,7 +497,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
       await ready()
       const gesture: ConfirmedGesture = action.type === 'key' ? { type: 'key', label: describeDesktopKey(action.key) } : action.type === 'click' ? { type: 'click', count: action.count } : { type: 'type' }
       const text = describeConfirmation({
-        kind, gesture, control, inside, aroundUnread: action.type === 'click' && seen.aroundUnread, row: seen.row, dialogText: seen.dialogText, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
+        kind, gesture, control, inside, unnamedBetween: seen.unnamedBetween, aroundUnread: action.type === 'click' && seen.aroundUnread, row: seen.row, dialogText: seen.dialogText, dialogUnread: seen.dialogUnread, windowTitle: (seen.popup ?? seen.window).title || seen.window.title,
         typed: action.type === 'type' ? withTyped(action, control) : typed, providerName: turn.providerName, note,
       })
       const confirmationId = randomUUID()
@@ -547,20 +545,17 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
         return look(providerCopy.handedOver)
       }
       let confirmed: AgentConfirmation | null = null
-      const repeatKey = action.type === 'click' ? buildRepeatKey(describeClick(action, seen), risk, seen) : null
-      if (risk.level === 'confirm' && repeatKey !== null && approved.has(repeatKey)) {
-        confirmed = risk.kind
-      } else if (risk.level === 'confirm' && action.type !== 'scroll') {
+      // 每次都问，刚点过头的同一个也一样：一次点头只管这一次。
+      if (risk.level === 'confirm' && action.type !== 'scroll') {
         await askCustomer(action, risk.kind, pressed, pressed === aimed ? null : aimed, seen)
         // 点头是对刚才那个画面点的。换了窗口、换了按钮、换了一行、弹窗里的字变了，这个头就不算。
         const second = await inspect(aim, at)
         const again = assess(action, second.seen)
         if (second.waited) return look(providerCopy.notDone)
-        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || second.seen.rowMark !== seen.rowMark || second.seen.aroundUnread !== seen.aroundUnread || popupOf(second.seen) !== shown.popup
+        if (JSON.stringify(again) !== JSON.stringify(risk) || second.seen.dialogText !== seen.dialogText || second.seen.window.title !== seen.window.title || second.seen.row !== seen.row || second.seen.rowDigest !== seen.rowDigest || second.seen.aroundUnread !== seen.aroundUnread || second.seen.unnamedBetween !== seen.unnamedBetween || second.seen.dialogUnread !== seen.dialogUnread || popupOf(second.seen) !== shown.popup
           || !sameControl(seen.control, second.seen.control) || !sameControl(seen.around, second.seen.around) || !sameControl(seen.focused, second.seen.focused)) throw new AgentError('control_changed')
         seen = second.seen
         confirmed = risk.kind
-        if (repeatKey !== null) approved.add(repeatKey)
       }
 
       const command = buildCommand(action, seen, confirmed)
@@ -584,7 +579,7 @@ export function createDesktopOperator(parts: OperatorParts): DesktopOperator {
     function describeStep(action: OperatedAction): string {
       const at = placeOf(action)
       const name = at && 'ref' in at ? snapshots.tree?.controls.get(at.ref)?.name : undefined
-      const shown = name ? `“${displayScreenText(name, 16)}”` : ''
+      const shown = name ? `“${displayWindowText(name, 16)}”` : ''
       return action.type === 'click' ? `点${shown || '一下'}` : action.type === 'type' ? `填${shown || '字'}` : action.type === 'key' ? '按键' : '滚动'
     }
 

@@ -120,13 +120,21 @@ export async function startAgentProcess(options: AgentProcessOptions): Promise<A
     if (loss && started && !closing) options.onGone(loss)
   }
 
+  /**
+   * 到点了还没有回答。可能是主进程自己忙住了，回答早就到了、只是还没读：到点的钟总比读管道先轮到，
+   * 所以让一轮，先把到了的收完，真没回的才算卡死。
+   */
+  function giveUpUnlessAnswered(asked: number): void {
+    setImmediate(() => { if (current?.seq === asked || aborting?.seq === asked) end('stalled') })
+  }
+
   /** `register` 先记下是哪一条在等，再写出去：回答可能当场就到。 */
   function send(command: AgentCommand, register: (pending: PendingRequest) => void, resolve: PendingRequest['resolve'], reject: PendingRequest['reject']): void {
     const id = `cu-${seq += 1}`
     const request = buildAgentRequest(command, seq, id)
     const line = encodeAgentRequest(request)
     const limit = command.op === 'abort' ? abortMs : requestMs
-    register({ seq, id, op: command.op, resolve, reject, timer: setTimeout(() => end('stalled'), limit ?? request.timeoutMs) })
+    register({ seq, id, op: command.op, resolve, reject, timer: setTimeout(giveUpUnlessAnswered, limit ?? request.timeoutMs, request.seq) })
     child.stdin?.write(line)
   }
 
