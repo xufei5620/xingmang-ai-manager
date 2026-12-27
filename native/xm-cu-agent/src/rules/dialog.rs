@@ -94,6 +94,8 @@ pub struct Words {
     pub data: Vec<String>,
     /// 是一张要填的表、一个能挑的列表，不是只写着一句话的那种。
     pub is_form: bool,
+    /// 标题只是一张单子、一份记录叫什么名字：“付款单”“付款记录”，不是在说付款。
+    pub is_paper: bool,
     /// 按“确定”可能就把钱付出去了，见 `may_pay`。
     pub pays: bool,
     /// 全部，一个字都没去掉。只用来看提没提到按钮自己的字：提到了就多问一次。
@@ -286,6 +288,10 @@ pub fn tells_how_to_pay(name: &str) -> bool {
     is_field_name(name) && ends(&RULES.dialogs.settled_endings, name) && find_risk_word(name) == Some(Word::Payment)
 }
 
+fn is_paper_name(title: &str) -> bool {
+    !is_speech(title) && find_risk_word(&RULES.dialogs.paper_names.replace_all(title, " | ")).is_none()
+}
+
 fn split_sentences(text: &str) -> Vec<String> {
     let text = without_file_names(text);
     text.split_inclusive(['。', '!', '?', ';']).filter(|sentence| !sentence.trim().is_empty()).map(str::to_string).collect()
@@ -307,6 +313,7 @@ impl Words {
             fields: pick(Kind::Field),
             data: pick(Kind::Data),
             is_form: sorted.iter().any(|(kind, line)| line.from == LineSource::Data || (matches!(line.from, LineSource::Field | LineSource::Pick) && *kind == Kind::Field)),
+            is_paper: is_paper_name(&title),
             whole: join(&|_, _| true),
             unlabelled: join(&|kind, _| kind != Kind::Field),
             pays: may_pay(&sorted),
@@ -346,8 +353,7 @@ impl Words {
     ///
     /// 一张要填的表单叫“付款单录入”，那是这张单子的名字，在里面“新增行”不是在付款；叫“确认付款”的，说的就是付款。
     pub(super) fn spoken_risk(&self) -> Option<Word> {
-        let is_name = self.is_form && !is_speech(&self.title) && find_risk_word(&RULES.dialogs.paper_names.replace_all(&self.title, " | ")).is_none();
-        gravest(self.own().skip(usize::from(is_name)))
+        gravest(self.own().skip(usize::from(self.is_form && self.is_paper)))
     }
 }
 

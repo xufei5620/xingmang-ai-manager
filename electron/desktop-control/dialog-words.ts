@@ -25,6 +25,8 @@ export interface DialogWords {
   readonly data: readonly string[]
   /** 是一张要填的表、一个能挑的列表，不是只写着一句话的那种。 */
   readonly isForm: boolean
+  /** 标题只是一张单子、一份记录叫什么名字：“付款单”“付款记录”，不是在说付款。 */
+  readonly isPaper: boolean
   /** 弹窗自己就在说的是付款还是删除，见 `findSpokenRisk`。 */
   readonly spoken: 'payment' | 'delete' | null
   /** 按“确定”可能就把钱付出去了，见 `mayPay`。 */
@@ -154,6 +156,7 @@ export function sortDialogWords(lines: readonly DialogLine[]): DialogWords {
     fields: pick('fields'),
     data: pick('data'),
     isForm,
+    isPaper: isPaperName(title),
     spoken: findSpokenRisk(title, said, isForm),
     pays: mayPay(sorted),
     whole: join(sorted),
@@ -225,6 +228,10 @@ export function findAgreedRisk(words: DialogWords): 'payment' | 'delete' | null 
 /** 一张单子、一份记录叫什么名字：“付款单录入”“付款记录”。“支付订单”说的是去付，不算。 */
 const paperNames = /(?:付款|支付|收款|退款|转账|汇款|充值|购买)(?:申请)?(?:单据?|记录|明细|清单|列表|报表|查询|统计|台账|管理)(?![位笔价号个独])|\bpayment (?:list|records?|history|slip|voucher)\b/g
 
+function isPaperName(title: string): boolean {
+  return !isSpeech(title) && findRiskWord(title.replace(paperNames, ' | ')) === null
+}
+
 /**
  * 查询、翻页、保存、勾一下、选一行，不会答应什么，只有弹窗自己就在说付款、删除的才算。
  * 按“否”是不是退一步，看的也是这个。
@@ -232,8 +239,7 @@ const paperNames = /(?:付款|支付|收款|退款|转账|汇款|充值|购买)(
  * 一张要填的表单叫“付款单录入”，那是这张单子的名字，在里面“新增行”不是在付款；叫“确认付款”的，说的就是付款。
  */
 function findSpokenRisk(title: string, said: readonly string[], isForm: boolean): 'payment' | 'delete' | null {
-  const isName = isForm && !isSpeech(title) && findRiskWord(title.replace(paperNames, ' | ')) === null
-  return gravest(isName ? said : [title, ...said])
+  return gravest(isForm && isPaperName(title) ? said : [title, ...said])
 }
 
 export const dialogRules = {

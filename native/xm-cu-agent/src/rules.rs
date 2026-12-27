@@ -684,19 +684,23 @@ fn find_alongside(dialog: &Words) -> Option<Word> {
 
 /// “保存”以后会怎样，弹窗里可能写着。表单里本来就有“付款方式”这一格，不算。
 ///
-/// 要跟问话、跟“保存”写在同一句里，才说得上按下去就是付款。写在别的一句里的、在列表里的，说不清，先问；没有问话，弹窗自己却在说付款、删除的，也先问。
+/// 弹窗在问话、或者提到保存，它自己说的话、标题、勾选框又写着付款的，按下去就可能把钱付出去，请客户自己点。不看是不是写在同一句里：付款跟问话常常各写一句。
+/// 标题只是单子的名字的、写在列表里的，说不清，先问；没有问话，弹窗自己却在说付款、删除的，也先问。
 /// 勾选框上写着“同时付款”“同时删除原文件”的，没有问话也先问：勾没勾着这里看不出来。
 fn read_saving(dialog: &Words, overwrites: bool) -> Retreat {
-    let speaks = |text: &String| asks_something(text) || matches(&RULES.save_words, text);
+    let speaks = |text: &str| asks_something(text) || matches(&RULES.save_words, text);
     // “不保存会丢失”说的是不按它会怎样。
     let follows = |texts: &[&String]| {
         let kept: Vec<String> = texts.iter().map(|text| RULES.refusing_save.replace_all(text, " | ")).collect();
         risk_of_all(kept.iter())
     };
-    if dialog.own().chain(&dialog.shown).any(|sentence| speaks(sentence) && follows(&[sentence]) == Some(Word::Payment)) {
+    let told: Vec<&String> = dialog.own().chain(&dialog.shown).chain(&dialog.choices).collect();
+    // “付款单”是单子的名字，“保存付款单”不是。
+    let paying = &told[usize::from(dialog.is_paper && !speaks(&dialog.title))..];
+    let pays = |texts: &[&String]| follows(texts) == Some(Word::Payment);
+    if speaks(&told.iter().map(|text| text.as_str()).collect::<Vec<_>>().join(" ")) && (paying.iter().any(|text| pays(&[text])) || pays(paying)) {
         return Retreat::Pays;
     }
-    let told: Vec<&String> = dialog.own().chain(&dialog.shown).chain(&dialog.choices).collect();
     let speaking = told.iter().any(|text| speaks(text));
     let alongside = find_alongside(dialog);
     match if speaking { follows(&told) } else { None } {

@@ -214,16 +214,18 @@ function findAlongside({ choices, fields }: DialogWords): 'payment' | 'delete' |
 /**
  * “保存”以后会怎样，弹窗里可能写着：“保存后立即付款”“保存后将自动提交审核，是否继续？”。表单里本来就有“付款方式”这一格，不算。
  *
- * 要跟问话、跟“保存”写在同一句里，才说得上按下去就是付款。写在别的一句里的、在列表里的、在勾选框上的，说不清，先问；没有问话，弹窗自己却在说付款、删除的，也先问。
+ * 弹窗在问话、或者提到保存，它自己说的话、标题、勾选框又写着付款的，按下去就可能把钱付出去，请客户自己点。不看是不是写在同一句里：付款跟问话常常各写一句。
+ * 标题只是单子的名字的、写在列表里的，说不清，先问；没有问话，弹窗自己却在说付款、删除的，也先问。
  * 勾选框上写着“同时付款”“同时删除原文件”的，没有问话也先问：勾没勾着这里看不出来。
  */
 function readSaving(words: DialogWords, overwrites: boolean): Retreat {
-  const { title, said, shown, choices, data, spoken } = words
+  const { title, said, shown, choices, data, isPaper, spoken } = words
   const speaks = (text: string): boolean => asksSomething(text) || saveWords.test(compactScreenText(text)) || saveWords.test(text)
   const follows = (texts: readonly string[]): RiskWord | null => findRiskWord(texts.map((text) => text.replace(refusingSave, ' | ')).join(' '))
-  const own = [title, ...said, ...shown]
-  if (own.some((sentence) => speaks(sentence) && follows([sentence]) === 'payment')) return 'pays'
-  const told = [...own, ...choices]
+  const told = [title, ...said, ...shown, ...choices]
+  // “付款单”是单子的名字，“保存付款单”不是。
+  const paying = isPaper && !speaks(title) ? told.slice(1) : told
+  if (speaks(told.join(' ')) && [...paying, paying.join(' ')].some((text) => follows([text]) === 'payment')) return 'pays'
   const isSpeaking = told.some(speaks)
   const risk = isSpeaking ? follows(told) : null
   const alongside = findAlongside(words)

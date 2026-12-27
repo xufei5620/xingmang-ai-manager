@@ -175,8 +175,8 @@ fn leaves_saving_to_the_customer_only_where_the_dialog_says_it_pays() {
     for (said, expected) in [
         (&["保存后立即付款，确定吗？"][..], "pays"),
         (&["是否现在付款并保存"], "pays"),
-        (&["这张单子还没有付款。", "要保存更改吗？"], "unrecognized"),
-        (&["这张单子还没有付款。要保存更改吗？"], "unrecognized"),
+        (&["这张单子还没有付款。", "要保存更改吗？"], "pays"),
+        (&["这张单子还没有付款。要保存更改吗？"], "pays"),
         (&["要保存更改吗？", "付款方式"], "plain"),
         (&["这张单子还没有付款。"], "unrecognized"),
         (&["付款方式：月结", "支付方式: 微信支付"], "plain"),
@@ -205,8 +205,36 @@ fn leaves_saving_to_the_customer_only_where_the_dialog_says_it_pays() {
     assert_eq!(["确定", "刷新", "取消", "否"].map(|name| judged(&both, name)), ["pays", "pays", "unrecognized", "plain"]);
     // On a box to tick it is chosen by saving.
     let ticked = |name: &str| dialog("提示", &[text("要保存更改吗？"), json!({ "role": "check-box", "name": name })]);
-    for (name, expected) in [("保存后立即付款", "unrecognized"), ("立即付款", "unrecognized"), ("覆盖同名文件", "delete"), ("不再提示", "plain")] {
+    for (name, expected) in [("保存后立即付款", "pays"), ("立即付款", "pays"), ("覆盖同名文件", "delete"), ("不再提示", "plain")] {
         assert_eq!(judged(&ticked(name), "保存"), expected, "{name}");
+    }
+}
+
+#[test]
+fn leaves_saving_to_the_customer_wherever_the_dialog_asks_and_says_that_it_pays() {
+    let ticked = |name: &str| json!({ "role": "check-box", "name": name });
+    for (title, controls) in [
+        ("提示", vec![text("这张单子还没有付款，要保存更改吗？")]),
+        ("提示", vec![text("这张单子还没有付款。要保存更改吗？")]),
+        ("提示", vec![text("这张单子还没有付款。"), text("要保存更改吗？")]),
+        ("确认付款", vec![text("要保存更改吗？")]),
+        ("付款确认", vec![text("是否继续？"), text("备注"), filled("")]),
+        ("提示", vec![text("换个颜色"), ticked("保存后立即付款")]),
+        ("提示", vec![text("要保存更改吗？"), ticked("立即付款")]),
+        ("采购单", vec![text("供应商"), filled("华为"), ticked("同时付款"), text("保存后将自动提交审核")]),
+    ] {
+        check(&format!("{title} {controls:?}"), &dialog(title, &controls), &[("pays", "保存 保存(S) Save")]);
+    }
+    // What a paper is called, what a field is called, what is listed and what a file is called say nothing of the kind.
+    for (title, controls, expected) in [
+        ("付款单", vec![text("要保存更改吗？")], "unrecognized"),
+        ("付款单录入", vec![text("备注"), filled(""), text("是否保存对这张单子的修改？")], "unrecognized"),
+        ("提示", vec![text("付款方式"), filled("月结"), text("付款金额"), filled("816.00"), text("要保存更改吗？")], "plain"),
+        ("提示", [list(&[&["张三", "已付款"]]), vec![text("要保存更改吗？")]].concat(), "unrecognized"),
+        ("付款明细.xlsx", vec![text("是否保存对“付款明细.xlsx”的更改？")], "plain"),
+        ("提示", vec![text("这张单子还没有付款。")], "unrecognized"),
+    ] {
+        check(&format!("{title} {controls:?}"), &dialog(title, &controls), &[(expected, "保存")]);
     }
 }
 
@@ -216,7 +244,7 @@ fn leaves_only_what_agrees_to_the_customer_for_a_box_to_tick() {
         for (name, agrees, saves) in [
             ("已付款", "submit", "plain"),
             ("立即付款", "pays", "unrecognized"),
-            ("保存后付款", "pays", "unrecognized"),
+            ("保存后付款", "pays", "pays"),
             ("同时付款", "pays", "unrecognized"),
             ("同时删除原文件", "delete", "delete"),
             ("停用", "delete", "plain"),

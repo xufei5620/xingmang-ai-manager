@@ -2037,8 +2037,8 @@ fn reads_what_a_dialog_says_wherever_it_is_written() {
         json!({ "role": "check-box", "name": asked }),
         json!({ "role": "radio-button", "name": asked }),
     ] {
-        // A line of a list, what is filled in and a box to tick are not the dialog speaking: they are asked about, not left to the customer.
-        let data = ["list-item", "data-item", "tree-item", "cell", "check-box", "radio-button"].contains(&other["role"].as_str().unwrap()) || (other["role"] != "container" && other["value"] == asked);
+        // A line of a list and what is filled in are not the dialog speaking: they are asked about, not left to the customer.
+        let data = ["list-item", "data-item", "tree-item", "cell"].contains(&other["role"].as_str().unwrap()) || (other["role"] != "container" && other["value"] == asked);
         // Something else is written there as well, so that it is not only the title that was read.
         for others in [vec![other.clone()], vec![json!({ "role": "text", "name": "换个颜色" }), other.clone()]] {
             let desk = asking_with("保存", &others);
