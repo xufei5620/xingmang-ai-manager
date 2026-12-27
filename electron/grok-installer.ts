@@ -29,6 +29,7 @@ import {
   type ApplyWindowsAcl,
 } from './trusted-temp'
 import { NativeCliPublisherMismatchError, verifyOfficialNativeCliFile } from './trusted-native-cli'
+import { uiPageNames } from './ui-page-names'
 import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench-download'
 
 const primaryArtifactRoot = 'https://x.ai/cli'
@@ -566,7 +567,7 @@ function assertNoPendingGrokInstall(directory: string, platform: NodeJS.Platform
   assertPlainDirectory(directory, platform)
   // A previous transaction could still be in use. Only a regular installation can recover it.
   if (fs.readdirSync(directory).some(name => name.startsWith(grokTransactionPrefix))) {
-    throw new Error('检测到未完成的 Grok CLI 安装，请等待安装结束后重新检测。若仍提示，请从首页单独安装 Grok CLI。')
+    throw new Error(`检测到未完成的 Grok CLI 安装，请等待安装结束后重新检测。若仍提示，请${uiPageNames().installGrokAlone}。`)
   }
 }
 

@@ -233,7 +233,7 @@ export async function switchAccountSource(
     : verdict === 'serviceUnavailable' ? `但本次未能确认可用：${networkFailureMessages.serviceUnavailable}`
       : verdict === 'quota' && check ? `但${check.summary}。${check.nextStep ? `${check.nextStep}。` : ''}`
         : check ? `本次未能确认可用：${check.summary}。`
-          : '连接自检未完成，请稍后在检查页重新检测。'
+          : `连接自检未完成，请稍后${uiPageNames().checkAgain}。`
   return {
     provider, target, backupId, verified, loginRequired: false,
     message: `已改用当前账号，${status}${hint}`,

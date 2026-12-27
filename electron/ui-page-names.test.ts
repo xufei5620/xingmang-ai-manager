@@ -1,14 +1,25 @@
-import { globSync, readFileSync } from 'node:fs'
+import { existsSync, globSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { switchAccountSource } from './account-source-switch'
 import { customerSentence } from './agents/install-progress'
 import { describeBrokenConfig, describeConfigReset } from './broken-config-advice'
+import { cliExitHintLines } from './cli-exit-hint'
+import { installGitAlongsideClaude } from './cli-install-service'
+import { buildConnectionProbe, classifyConnectionResponse, type ConnectionCheckResult } from './connection-check'
 import { updateDesktopNotification } from './desktop-notifications'
+import { buildFeedbackSelfCheckLines } from './feedback-self-check'
+import { gitMissingNotice } from './git-runtime'
+import { previousLinuxHandoffFailureMessage } from './linux-update-handoff'
+import { commandLineToolsShimNotice } from './macos-command-line-tools'
 import type { PackageUi } from './package-ui'
 import { platformCapabilitiesFor } from './platform-capabilities'
+import { buildActivityNotificationMessage } from './platform/notifications'
+import { resolveRelaySite } from './relay-sites'
 import { buildStandingInstructionsContent } from './standing-instructions'
+import { UnrecognizedDarwinCliError } from './tool-installation'
 import { setPageNamesUi, uiPageNames } from './ui-page-names'
+import { buildXingmangAiSkillLauncher } from './xingmang-ai-skill'
 
 const root = path.join(__dirname, '..')
 
@@ -17,7 +28,7 @@ function readAll(pattern: string): string {
 }
 
 const newSettings = readFileSync(path.join(root, 'xingmang/panels/app/settings.ts'), 'utf8')
-const newInterface = [newSettings, ...['app/*.ts', 'pages/settings/*.tsx', 'pages/agents/*.tsx'].map((pattern) => readAll(`xingmang/panels/${pattern}`))].join('\n')
+const newInterface = [newSettings, ...['app/*.ts', 'pages/settings/*.tsx', 'pages/agents/*.tsx', 'pages/help/*.tsx'].map((pattern) => readAll(`xingmang/panels/${pattern}`))].join('\n')
 const classicSettings = readAll('src/renderer-v2/registry/*.ts')
 const classicInterface = readAll('src/renderer-v2/**/*.{ts,tsx}')
 
@@ -29,19 +40,52 @@ function namesIn(text: string): string[] {
   return [...text.matchAll(/「([^」]+)」/g)].map(([, name]) => name!).filter((name) => !name.startsWith('设置 › '))
 }
 
-async function rollbackFailure(): Promise<string> {
+async function switchSource(overrides: Partial<Parameters<typeof switchAccountSource>[0]>): Promise<string> {
   const switching = switchAccountSource({
     wasOfficial: () => true,
     createBackup: () => ({ id: 'backup' }),
-    restoreBackup: () => { throw new Error('文件被占用') },
-    writeAccountConfig: async () => { throw new Error('网络连接失败') },
+    restoreBackup: () => undefined,
+    writeAccountConfig: async () => undefined,
     writeOfficialConfig: async () => undefined,
     setOfficialPreference: async () => undefined,
     restoreOfficialCredentials: async () => undefined,
     checkConnection: async () => { throw new Error('unused') },
     officialLoginPresent: () => null,
+    ...overrides,
   }, 'codex', 'account')
-  return switching.then(() => '', (error: unknown) => error instanceof Error ? error.message : '')
+  return switching.then(({ message }) => message, (error: unknown) => error instanceof Error ? error.message : '')
+}
+
+function rollbackFailure(): Promise<string> {
+  return switchSource({
+    restoreBackup: () => { throw new Error('文件被占用') },
+    writeAccountConfig: async () => { throw new Error('网络连接失败') },
+  })
+}
+
+/** 换到星芒账号以后，自检的每一种没通过各说一句。 */
+async function switchCheckSentences(): Promise<string[]> {
+  const site = resolveRelaySite('solov')
+  const written = {
+    baseUrl: site.providerBaseUrls.codex, actualBaseUrl: site.providerBaseUrls.codex, exists: true, hasApiKey: true, matchesRelay: true,
+    apiKey: 'sk-test', model: 'gpt-test', dataDirectory: '/home/user/.codex', dataDirectoryExists: true, files: [], updatedAt: null,
+  }
+  const blocked = [
+    { exists: false }, { hasApiKey: false }, { actualBaseUrl: '' }, { baseUrl: 'https://other.test' }, { matchesRelay: false }, { codexProviderShadowed: true },
+  ].map((broken) => {
+    const build = buildConnectionProbe('codex', site, { ...written, ...broken })
+    if (build.kind !== 'blocked') throw new Error('should not send anything')
+    return { ...build.outcome, status: null }
+  })
+  const identity = { name: 'Codex CLI', protocol: 'openai-models', model: 'gpt-test' } as const
+  const answered = ([
+    [401, '无效的令牌'], [403, 'forbidden'], [404, 'model not found'], [407, 'unauthorized api key'], [404, 'missing'], [400, 'bad request'],
+    [200, ''], [503, '当前分组 vip 下无可用渠道'], [403, 'token quota is not enough'], [402, '用户额度不足'],
+  ] as const).map(([status, message]) => ({ ...classifyConnectionResponse(identity, status, message, { message }), status }))
+  const checks = [...blocked, ...answered].map((outcome): ConnectionCheckResult => ({
+    ...outcome, ok: false, provider: 'codex', siteId: 'solov', endpoint: null, model: null, detail: null, durationMs: 1, checkedAt: '',
+  }))
+  return Promise.all(checks.map((check) => switchSource({ checkConnection: async () => check })))
 }
 
 /** 两边界面都会用到的那几句，照当前的界面说一遍。 */
@@ -68,6 +112,52 @@ async function sentences(ui: PackageUi): Promise<string[]> {
   ]
 }
 
+/** 不去设置、去别的页的那几句。 */
+async function otherSentences(ui: PackageUi): Promise<string[]> {
+  setPageNamesUi(ui)
+  let gitNote = ''
+  await installGitAlongsideClaude(async () => { throw new Error('没装上') }, (message) => { gitNote = message })
+  const feedback = { report: null, now: new Date('2026-12-27T00:00:00.000Z') }
+  return [
+    await switchSource({}),
+    ...await switchCheckSentences(),
+    previousLinuxHandoffFailureMessage('installer', '1.0.1', false),
+    previousLinuxHandoffFailureMessage('terminal', '1.0.1', false),
+    ...([['cliUpdate', 'tools:1'], ['balance', 'balance:1'], ['announcement', 'promo:1'], ['announcement', 'promo-daily:1']] as const)
+      .map(([kind, eventKey]) => buildActivityNotificationMessage(kind, eventKey).body),
+    gitMissingNotice('win32'),
+    gitMissingNotice('darwin'),
+    commandLineToolsShimNotice('git'),
+    gitNote,
+    cliExitHintLines.normal[1]!,
+    cliExitHintLines.unexpected[1]!,
+    ...buildFeedbackSelfCheckLines({ ...feedback, readConnection: () => null }),
+    buildFeedbackSelfCheckLines({ ...feedback, readConnection: () => ({ ok: true, layer: 'network', summary: '连接正常', checkedAt: '2026-12-26T00:00:00.000Z' }) })[0]!,
+    buildXingmangAiSkillLauncher(null).split('\n').find((line) => line.startsWith('echo'))!,
+    new UnrecognizedDarwinCliError(null).message,
+  ]
+}
+
+/** 载入时就定下来的那几句：跟真的启动一样，先定界面再载入。 */
+async function keySentences(ui: PackageUi): Promise<string[]> {
+  vi.resetModules()
+  const names = await import('./ui-page-names')
+  names.setPageNamesUi(ui)
+  const quota = await import('./account-key-quota')
+  const { relayQuotaFailureMessages } = await import('./relay-quota-failure')
+  const { managedKeyReplacementUnreadableRevokeMessage } = await import('./managed-key-replacement-store')
+  return [
+    quota.managedKeyQuotaExhaustedMessage, quota.managedKeyStoppedMessage, quota.sub2ApiManagedKeyStoppedMessage, quota.inheritedKeyExpiredMessage,
+    relayQuotaFailureMessages.keyLimit, managedKeyReplacementUnreadableRevokeMessage,
+  ]
+}
+
+/** 只有经典界面才有的页和按钮。1.0 也有首页，但工具、余额、检查都不在那里。 */
+const classicPlaces = /首页|检查页|「检查」|工具卡片|个人中心|「运行环境」/
+
+/** 不是星芒里的名字：历史账号官网和 Mac 自带的。 */
+const namesElsewhere = ['API 密钥', '编辑', '命令行开发者工具']
+
 afterEach(() => setPageNamesUi('classic'))
 
 describe('page names in what the main process says', () => {
@@ -81,12 +171,25 @@ describe('page names in what the main process says', () => {
     expect(missing).toEqual([])
   })
 
+  it('sends a customer of the new interface to no page only the classic one has', async () => {
+    const said = [...await otherSentences('1.0'), ...await keySentences('1.0')]
+    expect(said.filter((sentence) => classicPlaces.test(sentence))).toEqual([])
+    const missing = said.flatMap((sentence) => [
+      ...settingsPagesIn(sentence).filter((page) => !newSettings.includes(`label: '${page}'`)),
+      ...namesIn(sentence).filter((name) => !namesElsewhere.includes(name) && !newInterface.includes(name)),
+    ])
+    expect(missing).toEqual([])
+  })
+
   it('keeps the classic names while the classic interface is the one in use', async () => {
     const said = await sentences('classic')
     expect([...new Set(said.flatMap(settingsPagesIn))].sort()).toEqual(['备份迁移', '启动关闭', '工具管理', '版本更新'].sort())
     for (const sentence of said) {
       for (const page of settingsPagesIn(sentence)) expect(classicSettings, sentence).toContain(page)
       for (const name of namesIn(sentence)) expect(classicInterface, sentence).toContain(name)
+    }
+    for (const sentence of [...await otherSentences('classic'), ...await keySentences('classic')]) {
+      for (const name of namesIn(sentence)) expect([...namesElsewhere, classicInterface].some((known) => known.includes(name)), sentence).toBe(true)
     }
   })
 
@@ -96,6 +199,7 @@ describe('page names in what the main process says', () => {
       const message = `切回官方账号未完成：${advice}已恢复到切换前的配置。`
       expect(customerSentence(message, '没有显示原话')).toBe(message)
     }
+    for (const message of [...await switchCheckSentences(), ...await keySentences('1.0')]) expect(customerSentence(message, '没有显示原话')).toBe(message)
   })
 
   it('names no settings page that the new interface lacks, except where only the classic one can say it', () => {
@@ -116,6 +220,42 @@ describe('page names in what the main process says', () => {
     })
     expect(found.sort()).toEqual(Object.keys(elsewhere).sort())
   })
+
+  it('names no page only the classic interface has, except where the new one never says it', () => {
+    const elsewhere: ReadonlyArray<readonly [file: string, words: string, reason: string]> = [
+      ['account-key-quota.ts', '请先在首页配置该工具', '1.0 不能给单个工具设额度上限'],
+      ['bootstrap/codex-remote.ts', '请先在首页完成安装', '经典界面的手机遥控，1.0 开着时不让用'],
+      ['codex-desktop-service.ts', '再在首页点击「打开」', '1.0 打开桌面端时不看这一句'],
+      ['codex-desktop-service.ts', '请先在首页点击「安装」完成安装', '1.0 没有重置桌面端'],
+      ['codex-responses-probe.ts', '请在首页重新准备 Codex 后重试', '经典界面检查页的“Codex 干活检查”'],
+      ['config-save-service.ts', '请先点击首页的「启用」', '1.0 没有这两个开关'],
+      ['external-client-connection.ts', '首页', '经典界面检查页和配置窗口才说，1.0 不看下一步'],
+      ['macos-git-install.ts', '请点击首页右上角的「重新检测」', '1.0 只看装没装上'],
+      ['new-api-client.ts', '请在其个人中心「账号安全」中', '说的是其他电脑和网页'],
+      ['provider-launch-service.ts', '请先在首页更新 Codex 桌面端', '1.0 没有切换中文界面'],
+      ['xingmang-ai-skill.ts', '请在首页「运行环境」中完成安装后，点击「重新同步」', '1.0 不看这一句'],
+      ['config-save-service.ts', '首页留着「立即修复」', '只进日志'],
+      ['first-run/first-run-service.ts', '读取首页工具状态失败', '只进日志'],
+      ['ipc-channel-policy.ts', "label: '检查页", '只进日志'],
+      ['ipc/handlers/launch.ts', '打开后在首页提醒', '只进日志'],
+      ['provider-launch-service.ts', '打开后在首页提醒', '只进日志'],
+      ['windows-cli-shell-access.ts', '从星芒首页「打开」不受影响', '只进日志'],
+      ['desktop-control/command-words.ts', "'首页', '末页'", '翻页按钮上的字'],
+    ]
+    const used = new Set<number>()
+    const found = globSync('**/*.ts', { cwd: __dirname }).map((file) => file.replaceAll('\\', '/')).filter((file) => !file.includes('.test') && file !== 'ui-page-names.ts')
+      .flatMap((file) => readFileSync(path.join(__dirname, file), 'utf8').split('\n')
+        .filter((line) => !/^\s*(?:\/\/|\/?\*)/.test(line) && !line.includes('.connectionStep(') && classicPlaces.test(line.replace(/\s\/\/ .*$/, '')))
+        .filter((line) => {
+          const known = elsewhere.findIndex(([where, words]) => where === file && line.includes(words))
+          used.add(known)
+          return known < 0
+        })
+        .map((line) => `${file}: ${line.trim()}`))
+    expect(found).toEqual([])
+    // 话改了或者删了，上面那一行也要跟着去掉。
+    expect(elsewhere.filter((_entry, index) => !used.has(index))).toEqual([])
+  })
 })
 
 it('decides which interface is open before the main process loads', () => {
@@ -123,6 +263,16 @@ it('decides which interface is open before the main process loads', () => {
   const decided = entry.indexOf('setPageNamesUi(uiMode.activeUi)')
   expect(decided).toBeGreaterThan(0)
   expect(decided).toBeLessThan(entry.indexOf("require('../main')"))
+  // 有几句是载入时就定下来的。比 main 先载入的文件里，只有通知那份用到页名，它是说的时候才取。
+  const loaded = new Set<string>()
+  function follow(file: string): void {
+    if (loaded.has(file) || !existsSync(file)) return
+    loaded.add(file)
+    for (const [, from] of readFileSync(file, 'utf8').matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from '(\.[^']+)'/gm)) follow(path.join(path.dirname(file), `${from}.ts`))
+  }
+  follow(path.join(__dirname, 'platform/desktop-entry.ts'))
+  const early = [...loaded].filter((file) => readFileSync(file, 'utf8').includes('uiPageNames()')).map((file) => path.basename(file))
+  expect(early.sort()).toEqual(['notifications.ts', 'ui-page-names.ts'])
 })
 
 describe('the block written into the tools instruction files', () => {

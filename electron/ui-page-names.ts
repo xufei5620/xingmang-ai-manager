@@ -1,4 +1,8 @@
+// @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 import type { PackageUi } from './package-ui'
+
+/** 连接没通时该怎么办，按毛病分。 */
+export type ConnectionRemedy = 'retry' | 'login' | 'plan' | 'limit' | 'topup'
 
 /** 主进程给客户的话里提到的页和按钮。1.0 和经典界面叫法不一样，都从这里取，不在各处判断现在是哪个界面。 */
 export interface UiPageNames {
@@ -12,8 +16,51 @@ export interface UiPageNames {
   readonly restartToUpdate: string
   /** 同一颗按钮，要交给系统安装窗口装的时候（Linux）。 */
   readonly openInstaller: string
+  /** 同一颗按钮，上次没装上的时候（Linux）。 */
+  readonly retryInstaller: string
+  /** 看余额、充值的地方。 */
+  readonly topup: string
+  /** 装、更新、重装工具的地方，后面接要做的事。 */
+  readonly tools: string
+  readonly updateTools: string
+  readonly installGrokAlone: string
+  /** 换成星芒装的那一份。 */
+  readonly installOurs: string
+  readonly installGit: string
+  readonly retryGit: string
+  readonly installNode: string
+  /** 查这台电脑哪里不对的地方。 */
+  readonly checks: string
+  readonly openChecks: string
+  readonly checkAgain: string
+  /** 命令窗口里的工具退出以后，想接着用怎么办。 */
+  readonly resume: string
+  readonly joinPromo: string
+  readonly viewPromo: string
+  /** 密钥有额度上限、停用、到期时的下一步。1.0 能启用密钥，改不了上限。 */
+  readonly keys: {
+    readonly raiseToolLimit: string
+    readonly raiseLimit: string
+    readonly enable: string
+    readonly enableOnWebsite: string
+    readonly confirmReplacement: string
+    readonly resetUnreadableLimit: string
+    readonly resetBeforeRevoke: string
+  }
   /** 工具的配置读不懂时怎么重新来过。`rebuildable`：换账号来源时星芒会不会先备份再重建它。 */
   resetConfig(tool: string, rebuildable: boolean): string
+  /** 连接没通时的下一步。经典界面的检查页每一种各有说法，由调用处给；1.0 只在换账号来源没成时说，能做的就这几样。 */
+  connectionStep(remedy: ConnectionRemedy, classic: string): string
+}
+
+const newChecks = '「帮助与客服」的「检测修复」'
+
+const newConnectionSteps: Readonly<Record<ConnectionRemedy, string>> = {
+  retry: '请稍后重试，如仍失败，请联系客服',
+  login: '请重新登录账号后重试，如仍失败，请联系客服',
+  plan: '请在「设置 › 订阅套餐」中确认套餐仍在有效期内，如仍失败，请联系客服',
+  limit: '请联系客服',
+  topup: '请在「设置 › 余额充值」中查看余额，充值后即可继续使用',
 }
 
 const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
@@ -23,7 +70,32 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     standingInstructions: '「设置 › 工具管理」',
     restartToUpdate: '重启并安装',
     openInstaller: '安装新版本',
+    retryInstaller: '安装新版本',
+    topup: '个人中心',
+    tools: '在首页',
+    updateTools: '请返回星芒首页逐个更新',
+    installGrokAlone: '从首页单独安装 Grok CLI',
+    installOurs: '在首页点击「使用星芒安装」',
+    installGit: '请点击首页「运行环境」中的「安装 Git」',
+    retryGit: '在首页「运行环境」中点击「安装 Git」重试',
+    installNode: '在管理工具首页的「运行环境」中完成安装后',
+    checks: '「检查」页',
+    openChecks: '点击「检查」',
+    checkAgain: '在检查页重新检测',
+    resume: '如需继续对话，请返回星芒点击「继续对话」',
+    joinPromo: '请返回星芒首页，点击「前往充值」参与',
+    viewPromo: '请返回星芒首页查看',
+    keys: {
+      raiseToolLimit: '请在「个人中心 › 密钥管理」的「每个工具的额度上限」中调高后重试',
+      raiseLimit: '请在「个人中心 › 密钥管理」中调高上限后重试',
+      enable: '请在「个人中心 › 密钥管理」中找到该密钥并点击「启用」，或将其撤销后重试',
+      enableOnWebsite: '请在历史账号官网的「API 密钥」中点击「启用」（如已到期，请点击「编辑」延后过期时间），或在「个人中心 › 密钥管理」中将其撤销后重试',
+      confirmReplacement: '请前往「个人中心 › 密钥」确认更换',
+      resetUnreadableLimit: '请前往「个人中心 › 密钥管理」确认其额度，再点击「重新写入密钥」完成更换',
+      resetBeforeRevoke: '请前往「个人中心 › 密钥管理」确认各工具的额度，点击「重新写入密钥」后再返回撤销',
+    },
     resetConfig: (tool) => `请在首页 ${tool} 卡片的「…」中点击「配置…」，选择「当前账号」，展开最下方的「高级」并点击「重置为初始状态」：将先备份原文件（可在「设置 › 备份迁移」中找回），再重新生成。`,
+    connectionStep: (_remedy, classic) => classic,
   },
   '1.0': {
     backups: '「设置 › 数据隐私」的「查看备份」',
@@ -31,11 +103,36 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     standingInstructions: '「设置 › 对话偏好」的「自定义指令」',
     restartToUpdate: '重启更新',
     openInstaller: '重启更新',
+    retryInstaller: '重新安装',
+    topup: '「设置 › 余额充值」',
+    tools: '在「AI 智能体」中',
+    updateTools: '请返回星芒，在「AI 智能体」中逐个更新',
+    installGrokAlone: '在「AI 智能体」中单独安装 Grok',
+    installOurs: '在「AI 智能体」中点击「安装」',
+    installGit: `请在${newChecks}中安装 Git`,
+    retryGit: `在${newChecks}中重新安装`,
+    installNode: `在星芒${newChecks}中安装 Node.js 后`,
+    checks: newChecks,
+    openChecks: `打开${newChecks}`,
+    checkAgain: `在${newChecks}中重新检测`,
+    resume: '如需继续使用，请返回星芒重新打开',
+    joinPromo: '请返回星芒查看',
+    viewPromo: '请返回星芒查看',
+    keys: {
+      raiseToolLimit: '请联系客服',
+      raiseLimit: '请联系客服',
+      enable: '请在「设置 › API Key」中找到该密钥并点击「启用」，如仍失败，请联系客服',
+      enableOnWebsite: '请在历史账号官网的「API 密钥」中点击「启用」（如已到期，请点击「编辑」延后过期时间）后重试',
+      confirmReplacement: '请在「AI 智能体」中打开该工具并确认更换',
+      resetUnreadableLimit: '请联系客服',
+      resetBeforeRevoke: '请联系客服',
+    },
     // 1.0 没有“重置为初始状态”。选回星芒账号时，读不了的配置会先备份再重建（ipc/handlers/config.ts 的
     // writeAccountConfig）；它认不出来的那几种照样写不进去，只能还原以前的备份。
     resetConfig: (tool, rebuildable) => rebuildable
       ? `请在「AI 智能体」中打开 ${tool}，将「账号来源」选为星芒账号：将先备份原文件（可在「设置 › 数据隐私」的「查看备份」中找回），再重新生成。`
       : '请在「设置 › 数据隐私」的「查看备份」中还原出错前的备份；如没有可用的备份，请联系客服。',
+    connectionStep: (remedy) => newConnectionSteps[remedy],
   },
 }
 

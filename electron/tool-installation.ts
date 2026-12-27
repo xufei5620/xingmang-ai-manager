@@ -29,6 +29,7 @@ import { resolveNpmHomeDirectory, resolveUserNpmrcPath } from './npm-user-prefix
 import { sameLocalPathIdentity } from './path-identity'
 import { localPathPresentSync } from './safe-local-data'
 import { stageVerifiedNativeCli } from './trusted-native-cli'
+import { uiPageNames } from './ui-page-names'
 import { isNewerVersion } from './versions'
 import type { WindowsCliExecutionMode } from './windows-elevation'
 
@@ -99,7 +100,7 @@ export interface ResolveCliCommandOptions {
  */
 export class UnrecognizedDarwinCliError extends Error {
   constructor(cause: unknown) {
-    super('该工具并非由星芒安装，星芒无法核对其是否为官方原版，为安全起见未打开。请在首页点击「使用星芒安装」，安装完成后即可打开。', { cause })
+    super(`该工具并非由星芒安装，星芒无法核对其是否为官方原版，为安全起见未打开。请${uiPageNames().installOurs}，安装完成后即可打开。`, { cause })
   }
 }
 
