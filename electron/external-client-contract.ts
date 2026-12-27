@@ -169,6 +169,8 @@ export function isActiveExternalToolId(value: unknown): value is ActiveExternalT
 
 export interface ExternalClientInstallProgress {
   tool: ExternalToolId
+  /** 先前安装方式未成功，已收到官网下载的实际进度。 */
+  switchedToOfficial?: true
   phase: 'queued' | 'checking' | 'downloading' | 'installing' | 'completed' | 'error'
   message: string
   percent: number | null

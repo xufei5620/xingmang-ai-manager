@@ -667,12 +667,18 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         if (outcome.cancelled) {
           run.cancelled = true
           run.controller.abort(new Error('客户取消了安装'))
+          const current = options.installs?.current(providerId)
+          if (current?.step === 'runtime' && current.kind === 'running') {
+            shared?.report({ step: 'cancelling', percent: null, cancellable: false })
+            if (owns()) setInstall(target, progressInstallState(providerId, { phase: 'installing-runtime', step: 'cancelling', percent: null }))
+          }
         }
         return outcome
       })
       const installing = installer.install({
         signal: run.controller.signal,
         onProgress(progress) {
+          if (run.cancelled) return
           const { cancellable } = progress
           const percent = progress.percent ?? null
           // 首页改选了别家以后，那一页还看着这一次。

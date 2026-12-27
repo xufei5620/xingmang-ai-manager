@@ -17,7 +17,7 @@ export const AGENT_TOOL_IDS = [
 
 export type AgentToolId = (typeof AGENT_TOOL_IDS)[number]
 
-export type AgentInstallStep = 'runtime' | 'download' | 'install' | 'configure'
+export type AgentInstallStep = 'runtime' | 'download' | 'install' | 'configure' | 'cancelling' | 'official-download'
 
 export interface AgentToolProgress {
   readonly kind: 'waiting' | 'running'

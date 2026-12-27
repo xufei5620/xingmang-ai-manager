@@ -1230,7 +1230,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
    * originalError 上进运行日志。
    */
   async function installClaudeDesktopOnWindows(
-    wingetFailure: unknown, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void,
+    wingetFailure: unknown, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null, switchedToOfficial?: boolean) => void,
     cancellation: InstallCancellationHandle, { signal, beforeDownload, assertCurrent }: ClaudeDesktopDownload,
     installPackage?: typeof addWindowsDesktopAppxPackage,
   ): Promise<void> {
@@ -1247,7 +1247,8 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           architecture, wingetTried, fetch: guardedWorkbenchFetch(options.fetch ?? fetch, signal, beforeDownload, assertCurrent),
           windowsExecutionMode: options.windowsExecutionMode ?? 'trusted-only', runCommand: execute, env: options.env,
           resolveMachinePaths, resolvePowerShellExecutable: options.resolvePowerShellExecutable,
-          onProgress: (event) => report(event.phase, event.message, event.percent),
+          onProgress: (event) => report(event.phase, event.message, event.percent,
+            wingetTried && event.phase === 'downloading' && event.percent !== null),
           // 下载、核对安装包时点取消就停；交给 Windows 装的那一步不停，见 onInstallStarting。
           signal,
           onInstallStarting: installPackage ? undefined : () => cancellation.seal(installSealReason('claudeDesktop')),
@@ -1291,8 +1292,8 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     }
     const observers = new Set(onProgress ? [onProgress] : [])
     const job = { promise: null as unknown as Promise<ExternalClientRuntimeStatus>, observers, last: null as ExternalClientInstallProgress | null, workbench }
-    const report = (phase: ExternalClientInstallProgress['phase'], message: string, percent: number | null = null) => {
-      job.last = { tool, phase, message, percent }
+    const report = (phase: ExternalClientInstallProgress['phase'], message: string, percent: number | null = null, switchedToOfficial = false) => {
+      job.last = { tool, phase, message, percent, ...(switchedToOfficial ? { switchedToOfficial: true } : {}) }
       for (const observer of observers) { try { observer(job.last) } catch { /* UI failures cannot change an installer outcome. */ } }
     }
     // 句柄在入队之前登记：排在别的安装后面等待时也要能取消（同命令行工具）。重复点击
