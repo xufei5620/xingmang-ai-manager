@@ -120,6 +120,15 @@ export default function register({ check, open }) {
 
   const calls = (page) => page.evaluate(() => window.world.calls)
 
+  /** 字被切掉、伸出卡片的都算没放下。 */
+  const findCut = (locator) => locator.evaluate((box) => {
+    const edge = box.getBoundingClientRect()
+    return [...box.querySelectorAll('*')].filter((node) => {
+      const { left, right, width } = node.getBoundingClientRect()
+      return width > 0 && (left < edge.left - 1 || right > edge.right + 1 || (node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflowX === 'hidden'))
+    }).map((node) => node.outerHTML.slice(0, 90))
+  })
+
   check('picking a tool that is not installed says so and offers to install it right there', (shared) => withHost(shared, async (page) => {
     await page.getByRole('textbox').first().fill('帮我整理订单')
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).click()
@@ -169,6 +178,25 @@ export default function register({ check, open }) {
       const cut = await bar.evaluate((element) => [element, ...element.querySelectorAll('*')].filter((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflow === 'hidden').length)
       assert.equal(cut, 0, `${size.width} 宽时字被截断`)
     }
+    // 「AI 智能体」那张卡说的是同一件事，也从那里接着装。
+    await page.evaluate(() => {
+      window.world.addDesktop()
+      for (const id of ['deepseek', 'codex-desktop']) window.world.showAgent(id, { kind: 'not-installed', needsAuthorization: true })
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    for (const size of [{ width: 1200, height: 760 }, { width: 960, height: 560 }]) {
+      await page.setViewportSize(size)
+      for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
+        const card = page.getByRole('article', { name, exact: true })
+        await card.getByText('需要 Windows 授权').waitFor({ timeout: 3000 })
+        await card.getByRole('button', { name: '继续安装' }).waitFor()
+        assert.deepEqual(await findCut(card), [], `${size.width} 宽时 ${name} 放不下`)
+      }
+      await shoot(page, `2-等授权-智能体-${size.width}`)
+    }
+    await page.evaluate(() => window.world.showAgent('deepseek', { kind: 'checking' }))
+    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByText('正在检测').waitFor()
+    await page.getByRole('button', { name: '首页' }).first().click()
     // 在「AI 智能体」装好以后，这一条跟着收掉。
     await page.evaluate(() => window.world.finish('dsh'))
     await page.getByText('需要 Windows 授权').waitFor({ state: 'detached' })
@@ -197,15 +225,6 @@ export default function register({ check, open }) {
     await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByRole('button').first().click()
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor({ timeout: 3000 })
   }))
-
-  /** 字被切掉、伸出卡片的都算没放下。 */
-  const findCut = (locator) => locator.evaluate((box) => {
-    const edge = box.getBoundingClientRect()
-    return [...box.querySelectorAll('*')].filter((node) => {
-      const { left, right, width } = node.getBoundingClientRect()
-      return width > 0 && (left < edge.left - 1 || right > edge.right + 1 || (node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflowX === 'hidden'))
-    }).map((node) => node.outerHTML.slice(0, 90))
-  })
 
   check('an install the customer asked for and quit during is called unfinished on both pages, and only goes on when asked', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => {

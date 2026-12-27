@@ -92,6 +92,24 @@ describe('tool install board', () => {
     expect(stop).toHaveBeenCalledTimes(2)
   })
 
+  it('says what one page is still getting ready for, and never writes that down', async () => {
+    const filePath = temporaryFile()
+    const board = createToolInstallBoard({ filePath })
+    const changed = vi.fn()
+    board.subscribe(changed)
+    expect(board.preparing('deepseek')).toBeNull()
+    board.prepare('deepseek', null)
+    board.prepare('deepseek', 'checking')
+    board.prepare('deepseek', 'authorization')
+    board.prepare('deepseek', 'authorization')
+    expect(board.preparing('deepseek')).toBe('authorization')
+    expect(changed.mock.calls).toEqual([['deepseek'], ['deepseek']])
+    board.prepare('deepseek', null)
+    expect(board.preparing('deepseek')).toBeNull()
+    await board.whenSaved()
+    expect(fs.existsSync(filePath)).toBe(false)
+  })
+
   it('ignores a late result of an install that was started again', () => {
     const board = openBoard({ filePath: temporaryFile() })
     const first = board.start('codex', 'home', cancel)

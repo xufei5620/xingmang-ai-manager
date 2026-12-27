@@ -39,6 +39,8 @@ function createComputer() {
     userDataDirectory, installed: new Set<string>(), nodeVersion: 'v24.22.3' as string | null, chosen: null as string | null, openedBefore: false,
     /** 真电脑上看一遍装没装要几秒，配置和 DeepSeek 先看完。 */
     scanMs: 0,
+    /** 首页装之前要问一遍要不要授权，问完之前停在这里。 */
+    inspecting: Promise.resolve(),
   }
 }
 
@@ -96,7 +98,7 @@ function openApp(computer: ReturnType<typeof createComputer>) {
   const systemService = {
     windowsExecutionMode: 'same-user',
     harnessRuntime: {
-      inspect: async () => ({ installedVersion: null, nodeVersion: computer.nodeVersion, ready: computer.installed.has('deepseek') }),
+      inspect: () => computer.inspecting.then(() => ({ installedVersion: null, nodeVersion: computer.nodeVersion, ready: computer.installed.has('deepseek') })),
       install: (work: { signal: AbortSignal }, target: RendererMessageTarget, notice: InstallationQueueWaitNotice = quietNotice) => enqueue('deepseek', target, work.signal, notice),
     },
     installCli: (id: string, target: RendererMessageTarget) => enqueue(id, target, null, quietNotice),
@@ -220,13 +222,13 @@ describe('installing a tool while two pages show it', () => {
     await second.quit()
   })
 
-  it('says installing on neither page while DeepSeek only waits for permission', async () => {
+  it('says on both pages that DeepSeek waits for permission, and installing on neither', async () => {
     const computer = createComputer()
     computer.nodeVersion = null
     const app = openApp(computer)
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'waiting-elevation' }))
     await app.detected()
-    expect(await app.onAgents('deepseek')).toEqual({ kind: 'not-installed' })
+    expect(await app.onAgents('deepseek')).toEqual({ kind: 'not-installed', needsAuthorization: true })
     expect(app.installs).toEqual([])
 
     // 装 Codex 的时候把运行环境装好了：不再要授权，DeepSeek 接着装。
@@ -237,6 +239,36 @@ describe('installing a tool while two pages show it', () => {
     await vi.waitFor(() => expect(app.installs.map(({ name }) => name)).toEqual(['codex', 'deepseek']))
     expect((await app.onHome()).phase).not.toBe('waiting-elevation')
     expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'running' })
+    await app.quit()
+  })
+
+  it('goes on from the tools page when the home page waits for permission, and the home page follows', async () => {
+    const computer = createComputer()
+    computer.nodeVersion = null
+    const app = openApp(computer)
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'waiting-elevation' }))
+    await app.detected()
+    await app.agents.service.install({ toolIds: ['deepseek'] })
+    await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+    expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'running' })
+    expect(await app.onHome()).toMatchObject({ providerId: 'dsh', phase: 'installing-runtime' })
+    app.installs[0].finish()
+    await vi.waitFor(async () => expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'installed' }))
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'ready' }))
+    await app.quit()
+  })
+
+  it('says checking on both pages while the home page has not started installing yet', async () => {
+    const computer = createComputer()
+    const app = openApp(computer)
+    await app.detected()
+    let answer!: () => void
+    computer.inspecting = new Promise<void>((resolve) => { answer = resolve })
+    await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'dsh', phase: 'checking' }))
+    expect(await app.onAgents('deepseek')).toEqual({ kind: 'checking' })
+    expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' })
+    answer()
+    await vi.waitFor(async () => expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'running' }))
     await app.quit()
   })
 
@@ -390,7 +422,8 @@ describe('installing a tool while two pages show it', () => {
     app.installs[0].target.send('cli:install-progress', { provider: 'codex', stage: 'download' })
     app.installs[0].finish()
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'installed' }))
-    expect(seen.filter((kind) => kind !== 'waiting')).toEqual(['running', 'installed'])
+    // 首页要先核对磁盘和授权，那一会儿这一页也写「正在检测」。
+    expect(seen.filter((kind) => kind !== 'waiting')).toEqual([...(page === 'home' ? ['checking'] : []), 'running', 'installed'])
     await app.quit()
   })
 

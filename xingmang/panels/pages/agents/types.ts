@@ -42,8 +42,8 @@ export type AgentStatus =
   | { kind: 'checking' }
   /** 没检测出来，不等于没装，所以不给安装按钮。 */
   | { kind: 'unknown' }
-  /** interrupted：上次退出软件时还没装完。 */
-  | { kind: 'not-installed'; interrupted?: boolean }
+  /** interrupted：上次退出软件时还没装完。needsAuthorization：等客户同意 Windows 授权。 */
+  | { kind: 'not-installed'; interrupted?: boolean; needsAuthorization?: boolean }
   | AgentProgress
   | AgentFailure
   | AgentInstalled

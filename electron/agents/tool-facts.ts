@@ -5,6 +5,7 @@ import type { ActiveExternalToolId, ExternalClientStatus } from '../external-cli
 import type { HarnessRuntimeStatus } from '../harness-runtime-service'
 import type { AppConfigSummary, CliStatus, DesktopAppStatus, SystemSnapshot, ToolStatus } from '../system-service'
 import { redactHomeDirectory } from '../startup-log'
+import type { ToolInstallPreparation } from '../tool-install-board'
 import {
   AGENT_TOOL_IDS,
   type AgentSourceId,
@@ -61,6 +62,8 @@ export interface AgentToolViewOptions {
   readonly operations: AgentOperations
   /** 上次退出软件时还没装完的。 */
   readonly interrupted?: ReadonlySet<AgentToolId>
+  /** 首页想装、还没真的开始装的。 */
+  readonly preparing?: ReadonlyMap<AgentToolId, ToolInstallPreparation>
   readonly needsRestart: ReadonlySet<AgentToolId>
   readonly homeDirectory: string
   readonly platform: NodeJS.Platform
@@ -217,13 +220,22 @@ function canReinstall(id: AgentToolId, facts: AgentToolFacts): boolean {
   return !!status && installedByXingmang(status)
 }
 
+function describeTool(
+  detected: AgentToolStatus, operation: AgentToolProgress | AgentToolFailure | undefined, preparing: ToolInstallPreparation | undefined, interrupted: boolean,
+): AgentToolStatus {
+  if (operation && operation.kind !== 'failed') return operation
+  // 首页又要装它了，上次没装成的那句就不提了。
+  if (preparing) return preparing === 'checking' ? checking : { kind: 'not-installed', needsAuthorization: true }
+  if (operation) return detected.kind === 'installed' ? { ...operation, installed: true } : operation
+  return detected.kind === 'not-installed' && interrupted ? { kind: 'not-installed', interrupted: true } : detected
+}
+
 function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentToolViewOptions): AgentToolSnapshot {
   const { sources } = agentTools[id]
   const detected = detectedStatus(id, facts)
   const operation = options.operations.get(id)
-  const status: AgentToolStatus = operation?.kind === 'failed' && detected.kind === 'installed'
-    ? { ...operation, installed: true }
-    : operation ?? (detected.kind === 'not-installed' && options.interrupted?.has(id) ? { ...detected, interrupted: true } : detected)
+  const preparing = detected.kind === 'not-installed' ? options.preparing?.get(id) : undefined
+  const status = describeTool(detected, operation, preparing, options.interrupted?.has(id) === true)
   const installed = status.kind === 'installed'
   const directory = installed ? installDirectory(id, facts) : null
   const locationLabel = directory ? describeLocation(directory, options.homeDirectory, options.platform) : null
