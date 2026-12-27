@@ -4,7 +4,7 @@ import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
-import { describeMissing } from './draft-extras'
+import { describeMissing, missingChoiceHint } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
@@ -75,7 +75,7 @@ export function HostConversation(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: skillBlock,
+        sendBlockedBy: missing ? missingChoiceHint : skillBlock,
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',

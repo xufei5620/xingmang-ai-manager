@@ -6,6 +6,8 @@ type Words = Omit<ChatDraft, 'conversationId'>
 
 interface Handed {
   readonly words: Words
+  /** 等这一版写入或清除的回执，旧版本的回执不算。 */
+  readonly pending: boolean
   /** 主程序没替客户留住：太长、存满了，或者这一次没交成。 */
   readonly lost: boolean
   readonly tooLong: boolean
@@ -17,7 +19,7 @@ export interface DraftKeeperOptions {
   notify(text: string): void
   /** 上次没发出去的字读回来了，填回输入框。 */
   onRestore(drafts: ReadonlyArray<ChatDraft>): void
-  /** 输入框里的字是不是只有界面自己拿着。 */
+  /** 文字和选择的名称是否还没确认写入，或删空还没确认。 */
   onRiskChange(atRisk: boolean): void
 }
 
@@ -43,9 +45,9 @@ export function joinWords(returned: string, draft: string): string {
   return draft.trim() === '' ? returned : `${returned.trimEnd()}\n${draft}`
 }
 
-/** 光选了附件、技能没写字的，不留：下次来输入框是空的，没有字会被少带了东西发出去。 */
+/** 还没写字也记下选过的附件和技能名称，下次提醒客户重新选择。 */
 function toWords(text: string, extras: DraftExtras): Words {
-  return text.trim() === '' || extras.length === 0 ? { text } : { text, extras }
+  return extras.length === 0 ? { text } : { text, extras }
 }
 
 function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId }: ChatSessionState): Words {
@@ -75,8 +77,8 @@ function sameWords(left: Words | undefined, right: Words): boolean {
     && sameExtras(left?.extras, right.extras) && sameExtras(left?.unconfirmedExtras, right.unconfirmedExtras)
 }
 
-function isEmpty({ text, unconfirmedText }: Words): boolean {
-  return text.trim() === '' && !unconfirmedText
+function isEmpty({ text, unconfirmedText, extras }: Words): boolean {
+  return text.trim() === '' && !unconfirmedText && !extras?.length
 }
 
 /**
@@ -100,19 +102,19 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   const waiting = new Map<string, ChatDraft>()
 
   function reportRisk() {
-    onRiskChange(kept === null || [...handed.values()].some(({ lost, words }) => lost && !isEmpty(words)))
+    onRiskChange([...handed.values()].some(({ pending, lost }) => pending || lost))
   }
 
   async function hand(id: string | null, words: Words): Promise<void> {
     if (!kept) return
     if (unread.has(id)) {
-      handed.set(id, { words, tooLong: false, lost: true })
+      handed.set(id, { words, tooLong: false, pending: false, lost: !isEmpty(words) })
       return reportRisk()
     }
     const { owner, maxTextLength } = kept
     const before = handed.get(id)
     const tooLong = words.text.length > maxTextLength || (words.unconfirmedText?.length ?? 0) > maxTextLength
-    const entry: Handed = { words, tooLong, lost: tooLong || (before?.lost ?? false) }
+    const entry: Handed = { words, tooLong, pending: !tooLong, lost: tooLong || (before?.lost ?? false) }
     handed.set(id, entry)
     if (tooLong && !before?.tooLong) notify(tooLongMessage)
     // 太长的已经请主程序把旧的那份清掉了，接着往下写不用每个字再说一遍。
@@ -121,9 +123,9 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     const saved = await chat.saveDraft({ owner, conversationId: id, ...(tooLong ? { text: '' } : words) }).catch(() => undefined)
     if (tooLong || handed.get(id) !== entry) return
     const lost = !saved?.ok || !saved.data.kept
-    handed.set(id, { ...entry, lost })
+    handed.set(id, { ...entry, pending: false, lost })
     // 刚点了发送、只有那一句没记下的不说：它还在屏幕上，说了像是没发成。
-    const typed = words.text.trim() !== ''
+    const typed = words.text.trim() !== '' || Boolean(words.extras?.length)
     if (saved?.ok && saved.data.problem === 'not-written') {
       handAgain ??= setTimeout(handLost, handAgainDelay)
       if (typed && !toldNotWritten) notify(notWrittenMessages[saved.data.cause ?? 'unknown'])
@@ -144,14 +146,15 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   function handLost() {
     clearTimeout(handAgain)
     handAgain = undefined
-    for (const [id, { words, lost, tooLong }] of [...handed]) if (lost && !tooLong) void hand(id, words)
+    for (const [id, { words, lost, tooLong, pending }] of [...handed]) if (lost && !tooLong && !pending) void hand(id, words)
   }
 
   function follow() {
-    if (!kept) return
     const state = getState()
     const boxes: ReadonlyArray<readonly [string | null, Words]> = [[null, homeWordsOf(state)], ...Object.entries(state.conversations).map(([id, view]) => [id, wordsOf(view)] as const)]
+    if (!kept) return onRiskChange(boxes.some(([, words]) => !isEmpty(words)))
     for (const [id, words] of boxes) if (!sameWords(handed.get(id)?.words, words)) void hand(id, words)
+    reportRisk()
   }
 
   function loadLater(owner: string, message: string) {
@@ -182,7 +185,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     unread = new Set(left.filter(isNew))
     for (const draft of found) {
       const { conversationId, ...words } = draft
-      handed.set(conversationId, { words, tooLong: false, lost: notWritten })
+      handed.set(conversationId, { words, tooLong: false, pending: false, lost: notWritten })
       if (conversationId !== null) waiting.set(conversationId, draft)
     }
     onRestore(found)
