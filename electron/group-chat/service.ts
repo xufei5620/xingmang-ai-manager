@@ -150,8 +150,12 @@ export interface GroupChatService {
   announceMissed(): void
   /** 退出和更新前要知道还有几个在跑。 */
   runningCount(): number
-  /** 退出前调。以后不再接新的发送，正在跑的停下，记录写完。 */
+  /** 准备退出时调。先不接新的发送，正在跑的停下，记录写完。还可能退不成，所以先不关死；可以连着叫。 */
   prepareToQuit(): Promise<void>
+  /** 没退成时调，要等对话那边放开以后：又能接着用。停下的不自己开始，等客户点「继续」。 */
+  quitAborted(): void
+  /** 真的退出，以后不能再用。 */
+  dispose(): void
 }
 
 /** 攒到这么多还没回来编号，后面的字不攒了，只留下要客户处理的和做完了的。 */
@@ -1791,6 +1795,18 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       .map((member) => ({ scope, group, member }))))
   }
 
+  function allGroups(): LiveGroup[] {
+    return [...scopes.values()].flatMap((scope) => [...scope.groups.values()])
+  }
+
+  function dropEmitTimers(): void {
+    for (const group of allGroups()) {
+      if (group.emitTimer !== null) clearTimeout(group.emitTimer)
+      // 不补成空，emitSoon 会以为还有一次没送，没退成以后出的字就再也不更新。
+      group.emitTimer = null
+    }
+  }
+
   const unsubscribePort = port.subscribe(handleTurnEvent)
 
   return {
@@ -2143,10 +2159,22 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       closed = true
       dropPictures()
       await Promise.all(runningMembers().map(({ scope, group, member }) => stopMember(scope, group, member)))
-      const groups = [...scopes.values()].flatMap((scope) => [...scope.groups.values()])
-      await Promise.allSettled(groups.flatMap((group) => [group.exclusive, group.saving]))
-      for (const group of groups) if (group.emitTimer !== null) clearTimeout(group.emitTimer)
+      await Promise.allSettled(allGroups().flatMap((group) => [group.exclusive, group.saving]))
+      dropEmitTimers()
+    },
+
+    quitAborted: () => {
+      closed = false
+      // 准备退出时对话那边先停，叫停一律不答；刚发出去、还没说收到的那一轮，停了也不会来说一声。
+      // 所以那时没确认停下的现在再叫一次，不然一直写着正在停止。叫停不花钱，也不会重新发。
+      for (const { scope, group, member } of runningMembers()) void stopMember(scope, group, member)
+    },
+
+    dispose: () => {
+      closed = true
+      dropEmitTimers()
       unsubscribePort()
+      listeners.clear()
     },
   }
 }

@@ -25,6 +25,7 @@ let runtime: UiDomainRuntime<GroupChatDomainService>
 let events: GroupChatEvent[]
 let picked: string | null
 let revealed: string[]
+let subscribed: number
 
 const pictures: PagePictureMaker = { draw: async () => ({ url: 'data:image/webp;base64,AA==', width: 10, height: 10 }) as never, dispose: vi.fn() }
 
@@ -75,6 +76,16 @@ beforeEach(() => {
     ok: true,
     data: { providers: ['dsh', 'codex', 'claude'].map((id) => ({ id, displayName: id, availability: 'ready', billingSource: { activeSource: 'xingmang-account' } })) } as never,
   })
+  const { subscribe } = chats.port
+  subscribed = 0
+  chats.port.subscribe = (listener) => {
+    const unsubscribe = subscribe(listener)
+    subscribed += 1
+    return () => {
+      unsubscribe()
+      subscribed -= 1
+    }
+  }
   events = []
   revealed = []
   picked = path.join(root, 'shop')
@@ -235,6 +246,105 @@ describe('the group chat domain', () => {
 
   it('has no entry without the service that talks to the AIs', () => {
     expect(createGroupChatRuntime(createEnvironment(null), { pictures })).toBeNull()
+  })
+})
+
+describe('group chats when the update was not installed', () => {
+  function startSmall(clientRequestId: string) {
+    return runtime.service.start({ clientRequestId, text: '写口号', providerIds: ['codex'], folder: { kind: 'new' }, attachments: [] })
+  }
+
+  function shown(groupId: string): string | null | undefined {
+    const last = events.filter((event) => event.type === 'group-updated' && event.group.groupId === groupId).at(-1)
+    return last?.type === 'group-updated' ? last.group.members[0].answer : undefined
+  }
+
+  it('starts a new group and shows what the AI writes', async () => {
+    const { groupId } = await start()
+    await runtime.prepareToQuit?.()
+    expect(chats.turns.map((turn) => turn.settled)).toEqual(['stopped', 'stopped', 'stopped'])
+    expect(await startSmall('request-2')).toMatchObject({ ok: false })
+    expect(await runtime.service.resume({ groupId, providerId: 'codex', clientRequestId: 'request-3' })).toMatchObject({ ok: false })
+    expect(chats.turns).toHaveLength(3)
+
+    await runtime.quitAborted?.()
+    const group = data(await startSmall('request-4'))
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(4), { timeout: 3000 })
+    chats.turns[3].text('第一句')
+    await vi.waitFor(() => expect(shown(group.groupId)).toBe('第一句'), { timeout: 3000 })
+    // 停下的那几家还停着，等客户点。
+    const before = data(await runtime.service.getSnapshot()).groups.find((item) => item.groupId === groupId)
+    expect(before?.members.map((member) => member.state)).toEqual(['stopped', 'stopped', 'stopped'])
+    expect(chats.turns).toHaveLength(4)
+    data(await runtime.service.resume({ groupId, providerId: 'codex', clientRequestId: 'request-5' }))
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(5), { timeout: 3000 })
+  })
+
+  it('goes on showing the text of an AI that could not be stopped in time', async () => {
+    const { groupId } = data(await startSmall('request-1'))
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(1), { timeout: 3000 })
+    // 叫停了没有回音；等停的时候它又出了一句，正攒着要送给界面。
+    chats.port.stop = () => new Promise(() => undefined)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const quitting = runtime.prepareToQuit?.()
+      await vi.advanceTimersByTimeAsync(150)
+      chats.turns[0].text('停之前')
+      await vi.advanceTimersByTimeAsync(50)
+      await quitting
+      await runtime.quitAborted?.()
+      chats.turns[0].text('，撤回之后')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(shown(groupId)).toBe('停之前，撤回之后')
+    } finally {
+      vi.useRealTimers()
+    }
+    chats.turns[0].complete()
+  })
+
+  it('does not bring back the group of the person who was signed in before', async () => {
+    await start()
+    await runtime.prepareToQuit?.()
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    chats.accountSwitched(lease)
+    events.length = 0
+    await runtime.quitAborted?.()
+    expect(data(await runtime.service.getSnapshot()).groups).toEqual([])
+    expect(events).toEqual([])
+    expect(chats.turns).toHaveLength(3)
+    data(await startSmall('request-2'))
+    await vi.waitFor(() => expect(chats.turns).toHaveLength(4), { timeout: 3000 })
+    expect(chats.turns[3].input.lease.userId).toBe(8)
+  })
+
+  it('starts nothing when nobody is signed in any more', async () => {
+    await start()
+    await runtime.prepareToQuit?.()
+    lease = null
+    chats.accountSwitched(null)
+    await runtime.quitAborted?.()
+    expect(await startSmall('request-2')).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    expect(chats.turns).toHaveLength(3)
+  })
+
+  it('leaves no timer and no subscription behind when the app quits after all', async () => {
+    await start()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await runtime.prepareToQuit?.()
+      await runtime.quitAborted?.()
+      expect(subscribed).toBe(1)
+      data(await startSmall('request-2'))
+      await vi.waitFor(() => expect(chats.turns).toHaveLength(4))
+      chats.turns[3].text('写到一半')
+      await runtime.prepareToQuit?.()
+      await runtime.prepareToQuit?.()
+      runtime.dispose?.()
+      expect({ timers: vi.getTimerCount(), subscribed }).toEqual({ timers: 0, subscribed: 0 })
+      expect(chats.turns[3].settled).toBe('stopped')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

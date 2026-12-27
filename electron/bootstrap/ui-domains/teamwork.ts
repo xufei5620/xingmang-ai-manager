@@ -87,7 +87,8 @@ export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomai
       subscribe: (listener) => teamwork.domain.subscribe((event) => { if (event.type === 'teamwork-updated') listener(null) }),
     },
     activeWork: () => [{ label: '多 AI 分工', count: teamwork.getActiveCount(), mayCost: true }],
-    prepareToQuit: () => teamwork.dispose(),
+    prepareToQuit: () => teamwork.suspend(),
+    quitAborted: () => teamwork.resume(),
     dispose: () => { void teamwork.dispose() },
   }
 }

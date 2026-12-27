@@ -38,6 +38,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await service.prepareToQuit()
+  service.dispose()
   fs.rmSync(root, { recursive: true, force: true })
 })
 

@@ -29,8 +29,17 @@ afterEach(() => fs.rmSync(base, { recursive: true, force: true }))
 function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
   let lease: UiAccountLease | null = first
   const chats = createFakeHostedChatPort({ origin: 'teamwork', lease, folders: { picked: { projectPath: folder, displayName: '项目' } }, onTurn })
+  let subscribed = 0
   const port = {
     ...chats.port,
+    subscribe(listener: Parameters<typeof chats.port.subscribe>[0]) {
+      const unsubscribe = chats.port.subscribe(listener)
+      subscribed += 1
+      return () => {
+        unsubscribe()
+        subscribed -= 1
+      }
+    },
     listProviders: async () => ({ ok: true, data: { providers: ['codex', 'claude'].map((id) => ({ id, displayName: id, availability: 'ready', billingSource: { activeSource: 'xingmang-account' } })) } }),
   }
   const environment = {
@@ -44,11 +53,11 @@ function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
   async function until(status: TeamworkSnapshot['status']): Promise<TeamworkSnapshot> {
     return vi.waitFor(async () => {
       const result = await teamwork!.service.getByConversation({ conversationId: 'c' })
-      if (!result.ok || result.data?.status !== status) throw new Error(`not ${status}`)
+      if (!result.ok || result.data?.status !== status) throw new Error(`not ${status}: ${JSON.stringify(result.ok ? result.data?.status : result.error)}`)
       return result.data
     }, { timeout: 5_000, interval: 5 })
   }
-  return { chats, teamwork, rollback, until, signIn(next: UiAccountLease | null) { lease = next; chats.changeLease(next) } }
+  return { chats, teamwork, rollback, until, subscribed: () => subscribed, signIn(next: UiAccountLease | null) { lease = next; chats.changeLease(next) } }
 }
 
 function finish(turn: FakeHostedTurn, value: unknown): void {
@@ -173,6 +182,127 @@ describe('teamwork domain', () => {
     const environment = { hostedChats: () => null } as unknown as UiDomainEnvironment
     expect(createTeamworkRuntime(environment)).toBeNull()
     expect(createTaskRollbackRuntime(environment)).toBeNull()
+  })
+})
+
+describe('teamwork when the update was not installed', () => {
+  /** 一轮是在后台发出去的，给它时间发。 */
+  async function settle(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+
+  /** 做事的第一轮写完文件就停在那里，等准备退出来停它；后面的照常做完。 */
+  async function startWorking() {
+    let works = 0
+    const f = fixture(async (turn) => {
+      const { text } = turn.input
+      if (text.startsWith('请把下面这件事拆成')) return finish(turn, plan)
+      if (text.startsWith('请检查')) return finish(turn, { passed: true, summary: '好' })
+      if (text.startsWith('几项任务都结束了')) return finish(turn, { summary: ['完成。'] })
+      const nth = works += 1
+      const answer = await turn.askApproval({ writeTargets: [{ absolutePath: file, change: 'create' }] })
+      if (answer?.decision === 'allow-once') fs.writeFileSync(file, `第 ${nth} 遍`)
+      if (nth > 1) finish(turn, { summary: '写好了' })
+    })
+    const file = path.join(folder, '甲.md')
+    expect(await f.teamwork.service.create(request)).toMatchObject({ ok: true })
+    const { teamworkId, revision } = await f.until('awaiting-start')
+    await f.teamwork.service.start({ teamworkId, revision })
+    await vi.waitFor(() => expect(fs.existsSync(file)).toBe(true))
+    expect(f.chats.turns).toHaveLength(2)
+    return { ...f, file, teamworkId }
+  }
+
+  it('sends nothing while the app is about to quit', async () => {
+    const f = fixture((turn) => finish(turn, plan))
+    await f.teamwork.prepareToQuit?.()
+    const created = await f.teamwork.service.create(request)
+    await settle()
+    expect({ refused: !created.ok, sent: f.chats.turns.length }).toEqual({ refused: true, sent: 0 })
+    f.teamwork.dispose?.()
+  })
+
+  it('still hears the AI when the customer starts something after that', async () => {
+    const f = fixture((turn) => finish(turn, plan))
+    await f.teamwork.prepareToQuit?.()
+    await f.teamwork.quitAborted?.()
+    expect(await f.teamwork.service.create(request)).toMatchObject({ ok: true })
+    expect((await f.until('awaiting-start')).tasks).toMatchObject([{ title: '甲' }])
+    expect(f.chats.turns).toHaveLength(1)
+    f.teamwork.dispose?.()
+  })
+
+  it('leaves what it stopped to the customer, who can carry on to the end', async () => {
+    const f = await startWorking()
+    await f.teamwork.prepareToQuit?.()
+    expect(f.chats.turns[1].settled).toBe('stopped')
+    const { revision } = await f.until('stopped')
+    expect(await f.teamwork.service.resume({ teamworkId: f.teamworkId, revision })).toMatchObject({ ok: false, error: { code: 'ACTION_NOT_ALLOWED' } })
+    await settle()
+    expect(f.chats.turns).toHaveLength(2)
+
+    await f.teamwork.quitAborted?.()
+    await settle()
+    expect(f.chats.turns).toHaveLength(2)
+    expect((await f.until('stopped')).tasks).toMatchObject([{ status: 'stopped' }])
+
+    expect(await f.teamwork.service.resume({ teamworkId: f.teamworkId, revision })).toMatchObject({ ok: true })
+    await f.until('completed')
+    expect(fs.readFileSync(f.file, 'utf8')).toBe('第 2 遍')
+    // 拆分、停下的那一轮、接着做、检查、总结，一轮都没多。
+    expect(f.chats.turns).toHaveLength(5)
+    f.teamwork.dispose?.()
+  })
+
+  it('does not bring back the work of the person who was signed in before', async () => {
+    const f = await startWorking()
+    await f.teamwork.prepareToQuit?.()
+    f.signIn({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    await f.teamwork.quiesce?.()
+    await f.teamwork.quitAborted?.()
+    await settle()
+    expect(f.chats.turns).toHaveLength(2)
+    expect(await f.teamwork.service.getByConversation({ conversationId: 'c' })).toEqual({ ok: true, data: null })
+    expect(await f.teamwork.service.resume({ teamworkId: f.teamworkId, revision: 1 })).toMatchObject({ ok: false, error: { code: 'TEAMWORK_NOT_FOUND' } })
+    expect(await f.teamwork.service.create(request)).toMatchObject({ ok: true })
+    await f.until('awaiting-start')
+    expect(f.chats.turns[2].input.lease.userId).toBe(8)
+    f.teamwork.dispose?.()
+  })
+
+  it('starts nothing when nobody is signed in any more', async () => {
+    const f = await startWorking()
+    await f.teamwork.prepareToQuit?.()
+    f.signIn(null)
+    f.teamwork.accountChanged?.({ lease: null, previous: first, userChanged: true })
+    await f.teamwork.quitAborted?.()
+    expect(await f.teamwork.service.create(request)).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    await settle()
+    expect(f.chats.turns).toHaveLength(2)
+    f.teamwork.dispose?.()
+  })
+
+  it('holds the files until the app really quits, and then leaves nothing behind', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    try {
+      const f = await startWorking()
+      f.chats.loseTool()
+      const preview = () => f.rollback.service.previewRollback({ taskId: f.teamworkId, scope: 'whole-task' })
+      await f.teamwork.prepareToQuit?.()
+      expect(await preview()).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+      await f.teamwork.quitAborted?.()
+      expect(await preview()).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+      expect(f.subscribed()).toBe(1)
+      await f.teamwork.prepareToQuit?.()
+      await f.teamwork.prepareToQuit?.()
+      f.teamwork.dispose?.()
+      f.rollback.dispose?.()
+      await vi.waitFor(async () => expect(await preview()).toMatchObject({ ok: true }))
+      expect({ timers: vi.getTimerCount(), subscribed: f.subscribed() }).toEqual({ timers: 0, subscribed: 0 })
+      expect(f.chats.turns).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

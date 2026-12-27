@@ -92,6 +92,11 @@ export interface TeamworkService {
   getActiveCount(): number
   /** 换账号之前、登录过期或续上新的一次以后都调：全部停住、写成「已停止」，停好以后才放新的进来。 */
   handleAccountChange(): Promise<void>
+  /** 准备退出：全部停住，新的一轮都不发。还可能退不成，文件占用和订阅都留着；可以连着叫。 */
+  suspend(): Promise<void>
+  /** 没退成：又能接着用。停下的不自己开始，等客户点。 */
+  resume(): void
+  /** 真的退出，以后不能再用。 */
   dispose(): Promise<void>
 }
 
@@ -163,6 +168,7 @@ interface LaunchInput {
 }
 
 type StopReason = 'stopped-by-customer' | 'app-crash-or-power-loss'
+const quitReason: StopReason = 'app-crash-or-power-loss'
 
 type Refusal = { readonly ok: false; readonly error: UiDomainError<TeamworkErrorCode> }
 
@@ -242,6 +248,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   const creating = new Map<string, Promise<UiResult<TeamworkSnapshot, TeamworkErrorCode>>>()
   /** 正在替上一次登录收尾。没收完就读盘会读到旧的那份。 */
   let leaving: Promise<void> = Promise.resolve()
+  /** 正在准备退出。发出去的马上又要停，钱却照扣，所以一轮都不发。 */
+  let suspended = false
 
   function report(event: string, error: unknown): void {
     options.onError?.(event, error)
@@ -411,6 +419,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
    * here: the record has to be on disk first, and a round id is handed to a tool at most once.
    */
   async function launch(team: StoredTeamwork, input: LaunchInput): Promise<void> {
+    if (suspended) {
+      // 准备退出时排在前面的那一步做完了，又要接着开一轮：到此为止，不能留着一项「进行中」。
+      await stopTeam(team, quitReason)
+      return
+    }
     const round: StoredRound = {
       roundId: randomUUID(),
       purpose: input.purpose,
@@ -460,10 +473,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return { ok: false, failure: 'tool-exited' } as const
     })
     const sending = await enqueue(team.teamworkId, async () => {
-      if (round.state !== 'prepared' || !isCurrent(lease)) {
+      if (round.state !== 'prepared' || !isCurrent(lease) || suspended) {
         if (opened.ok) closeSession(opened.sessionId, lease)
         // 登录过期或换了人，不一定有谁来通知：整组写成停下，不能留着一项一直「进行中」。
-        if (round.state === 'prepared') await stopTeam(team)
+        // 准备退出也一样：停全部那一步可能还排在这一步后面，等它来停就已经发出去了。
+        if (round.state === 'prepared') await stopTeam(team, suspended ? quitReason : undefined)
         return null
       }
       if (!opened.ok) {
@@ -1381,6 +1395,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   function scheduleCloseCheck(sessionId: string, entry: UnclosedTool, attempt: number): void {
     const delays = options.closeCheckDelaysMs ?? closeCheckDelaysMs
+    if (entry.timer) clearTimeout(entry.timer)
     entry.timer = setTimeout(() => {
       // 跟这一组的发送排同一条队：同一个对话正在跑新的一轮时，不能把它停掉。
       void enqueue(entry.teamworkId, async () => {
@@ -1504,6 +1519,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (!team || ownerKey(team.owner) !== ownerKey(lease)) return refuse('TEAMWORK_NOT_FOUND', '没有找到这组任务。')
       return await enqueue(teamworkId, async () => {
         if (!isCurrent(lease) || teams.get(teamworkId) !== team) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
+        if (suspended) return notNow()
         leases.set(teamworkId, lease)
         const refusal = await work(team, lease)
         return refusal ?? { ok: true, data: snapshotOf(team) }
@@ -1569,6 +1585,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (!text || !isIdentifier(input.clientRequestId) || !isIdentifier(input.conversationId) || (input.projectId !== null && !isIdentifier(input.projectId)) || !isIdentifier(input.coordinatorProviderId) || !isPermissionMode(input.permissionMode)) {
         return Promise.resolve(refuse('INVALID_INPUT', '操作未完成，请重试。'))
       }
+      if (suspended) return Promise.resolve(notNow())
       const key = `${ownerKey(lease)}/${input.conversationId}`
       const pending = creating.get(key)
       if (pending) return pending
@@ -1618,6 +1635,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
           await refreshProviders(team)
           if (!providerOf(team, team.coordinatorProviderId)?.available) return refuse('PROVIDER_UNAVAILABLE', '所选 AI 暂不可用，请更换。')
           if (!isCurrent(lease)) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
+          // 前面等的时候开始准备退出的：这一组还不在表里，停全部停不到它。
+          if (suspended) return notNow()
           teams.set(team.teamworkId, team)
           leases.set(team.teamworkId, lease)
           try {
@@ -1937,6 +1956,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await enqueue(team.teamworkId, async () => {
         const lease = options.getLease()
         if (!lease || ownerKey(lease) !== ownerKey(team.owner)) throw new Error('账号已切换')
+        if (suspended) throw new Error('现在不能检查')
         leases.set(team.teamworkId, lease)
         allowMore(team)
         team.hold = null
@@ -1988,8 +2008,18 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const event: TeamworkEvent = { type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease }
       for (const listener of listeners) listener(event)
     },
+    suspend() {
+      suspended = true
+      return stopEverything(quitReason)
+    },
+    resume() {
+      suspended = false
+      // 停着的时候对话那边一律不答，问了等于没问。现在从头再问，关掉了的就把文件放开，不等下一次。
+      for (const [sessionId, entry] of unclosed) scheduleCloseCheck(sessionId, entry, 0)
+    },
     async dispose() {
-      await stopEverything('app-crash-or-power-loss')
+      suspended = true
+      await stopEverything(quitReason)
       for (const sessionId of [...unclosed.keys()]) forgetUnclosed(sessionId)
       unsubscribe()
       listeners.clear()
