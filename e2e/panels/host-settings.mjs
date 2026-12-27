@@ -691,6 +691,16 @@ export default function register({ check, open }) {
     await page.waitForFunction(() => { const element = document.querySelector('.composer textarea, .composer [contenteditable]'); return (element.value ?? element.textContent) !== '' })
   })
 
+  check('the first click counts when the sign-in did not come from a click on the button', async (page) => {
+    await openHost(page, { signedOut: true })
+    const button = await page.locator('.login-submit').boundingBox()
+    const point = [button.x + button.width / 2, button.y + button.height / 2]
+    await page.locator('.login-submit').press('Enter')
+    await page.locator('.composer').waitFor()
+    await page.mouse.click(...point)
+    await page.waitForFunction(() => { const element = document.querySelector('.composer textarea, .composer [contenteditable]'); return (element.value ?? element.textContent) !== '' })
+  })
+
   check('the tray opens the settings of this computer before anyone signs in', async (page) => {
     await openHost(page, { signedOut: true })
     const request = (wanted) => page.evaluate((target) => window.fakeHost.emit('window', { type: 'page-requested', page: target }), wanted)
