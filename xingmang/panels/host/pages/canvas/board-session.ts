@@ -327,9 +327,9 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
         if (!turns.includes(turn) || loaded.some(({ turnId }) => turnId === turn.turnId)) continue
         if (turn.outputs.some(isWaiting)) applyTurn({ ...turn, outputs: turn.outputs.map((output) => isWaiting(output) ? { outputId: output.outputId, status: 'unconfirmed' } : output) })
       }
-      // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。
+      // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。也按没查清算，再做之前会先问客户。
       for (const node of snapshot.history.present.nodes) {
-        if (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId))) applyTo(node, { state: 'failed', charge: 'unknown' })
+        if (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId))) applyTo(node, { state: 'unconfirmed', charge: undefined })
       }
     },
     findTurn(nodeId) {
