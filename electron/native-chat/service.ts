@@ -298,7 +298,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     listProviders: catalog.listProviders, getDefaultProvider: catalog.getDefaultProvider,
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
-    selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods, ...createDraftMethods(scope, drafts),
+    selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods, ...createDraftMethods(scope, store, drafts),
     openProjectFolder: input => scope.scoped(async lease => {
       checkFields(input, ['folderId'])
       if (!deps.openFolder) reject('UNSUPPORTED')

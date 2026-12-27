@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isRecord } from '../input-guards'
@@ -6,7 +7,8 @@ import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, SafeDataReadLimitError,
   writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import type { ChatDomainService, ChatDraft, ChatDraftExtra, ChatDraftOwner, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainService, ChatDraft, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
+import type { NativeChatIndexStore } from './service-model'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
 
 // What the customer typed and has not sent, one small file for each conversation
@@ -16,6 +18,7 @@ import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } f
 // out, switching accounts and closing the app never wait for the window.
 
 const label = '未发送的文字'
+const asidePrefix = 'after-'
 const maximumTextLength = 200_000
 const maximumDrafts = 500
 const maximumExtras = 64
@@ -29,13 +32,19 @@ const retryDelay = 10_000
 /** Another program looking at the file is done in a moment, as a rule. */
 const readAttempts = 4
 const readDelay = 100
+const removeAttempts = 5
+const removeDelay = 20
 
 export interface NativeChatDrafts {
-  /** Throws while the file is there and cannot be read. Nothing is written then: nobody knows what would be replaced. */
-  read(owner: ChatDraftOwner): Promise<ChatDraft[]>
+  /**
+   * Throws while the folder cannot be read. A file that another program holds
+   * is named as unread and left alone until a later try gets through.
+   */
+  read(owner: ChatDraftOwner): Promise<Pick<ChatDraftsSnapshot, 'drafts' | 'unread' | 'notWritten'>>
   /**
    * Answers once it has been written, or could not be. Without room nothing of
-   * it is kept: half of a text is worse than being told.
+   * it is kept: half of a text is worse than being told. Throws while the words
+   * of last time cannot be read, or they would be replaced unseen.
    */
   save(owner: ChatDraftOwner, draft: ChatDraft): Promise<ChatSaveDraftResult>
   /** Without numbers, those of every conversation. The home page keeps its words. */
@@ -51,13 +60,18 @@ interface Entry {
 }
 
 interface Slot {
+  readonly conversationId: string | null
   readonly file: string
   /** The newest words, null without any. */
   entry: Entry | null
-  /** What is in the file, null without one. Undefined for a file that says nothing useful. */
+  /** What is in the file, null without one. Undefined when that is not known, or nothing this version can read. */
   written: string | null | undefined
+  /** What was put down beside a file that would neither change nor go away, and counts instead of it. Undefined without. */
+  aside: string | null | undefined
   /** What is in the file was sent or deleted since, and must not be offered to be paid for again. */
   settled: boolean
+  /** Whether the words of last time are known. Null until somebody asks, and again when they could not be read. */
+  filling: Promise<boolean> | null
   timer: NodeJS.Timeout | null
   due: number
   writing: Promise<void>
@@ -65,10 +79,7 @@ interface Slot {
   waiting: (() => void)[]
 }
 
-interface Shelf {
-  readonly folder: string
-  readonly slots: Map<string | null, Slot>
-}
+type Shelf = Map<string | null, Slot>
 
 /** What it was and what the customer calls it. Where it is must not be in here. */
 function toExtra({ kind, name }: ChatDraftExtra): ChatDraftExtra {
@@ -108,11 +119,11 @@ function parseDraft(value: unknown): ChatDraft | null {
   return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats }
 }
 
-function parse(content: string | null): ChatDraft | null {
+function parseFile(content: string | null): Record<string, unknown> | null {
   if (content === null) return null
   try {
     const value: unknown = JSON.parse(content)
-    return isRecord(value) && value.version === 1 ? parseDraft(value.draft) : null
+    return isRecord(value) && value.version === 1 ? value : null
   } catch {
     return null
   }
@@ -124,17 +135,44 @@ function fileNameOf(conversationId: string | null): string {
 
 /** Undefined for a file that is none of these. */
 function conversationOf(fileName: string): string | null | undefined {
-  if (fileName === fileNameOf(null)) return null
-  const id = /^talk-(.+)\.json$/.exec(fileName)?.[1]
+  const name = fileName.startsWith(asidePrefix) ? fileName.slice(asidePrefix.length) : fileName
+  if (name === fileNameOf(null)) return null
+  const id = /^talk-(.+)\.json$/.exec(name)?.[1]
   return validId(id) ? id : undefined
 }
 
-function contentOf({ entry }: Slot): string | null {
+/** Half a write of this app that was killed. The words in it are the customer's. */
+function isLeftover(fileName: string): boolean {
+  const name = /^\.(.+)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/.exec(fileName)?.[1]
+  return name !== undefined && conversationOf(name) !== undefined
+}
+
+function asideOf(file: string): string {
+  return path.join(path.dirname(file), asidePrefix + path.basename(file))
+}
+
+function digest(content: string): string {
+  return createHash('sha256').update(content).digest('hex')
+}
+
+function contentOf({ entry }: Pick<Slot, 'entry'>): string | null {
   return entry && `{"version":1,"draft":${entry.json}}\n`
 }
 
-function createSlot(folder: string, conversationId: string | null): Slot {
-  return { file: path.join(folder, fileNameOf(conversationId)), entry: null, written: null, settled: false, timer: null, due: 0, writing: Promise.resolve(), waiting: [] }
+/** Whether a restart would find the newest words, and nothing else. */
+function isKept(slot: Slot): boolean {
+  return (slot.aside === undefined ? slot.written : slot.aside) === contentOf(slot)
+}
+
+function createSlot(folder: string, conversationId: string | null, hasFile: boolean): Slot {
+  return {
+    conversationId, file: path.join(folder, fileNameOf(conversationId)), entry: null, written: hasFile ? undefined : null, aside: undefined, settled: false,
+    filling: hasFile ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
+  }
+}
+
+function pause(delay: number): Promise<void> {
+  return new Promise(resolve => { setTimeout(resolve, delay) })
 }
 
 /** Null when there is nothing, or nothing that could ever be read. */
@@ -151,7 +189,7 @@ async function readFile(file: string, limit: number): Promise<string | null> {
         return null
       }
     }
-    await new Promise(resolve => { setTimeout(resolve, readDelay) })
+    await pause(readDelay)
   }
 }
 
@@ -169,39 +207,80 @@ async function store(file: string, content: string | null): Promise<void> {
   if (findReparseComponent(file)) throw new Error('redirected')
   if (content !== null) {
     ensureSafeDataDirectory(path.dirname(file), label)
-    await writeAtomicSafeUtf8File(file, content, label)
-  } else if (assertSafeDataFile(file, label)) await removeSafeDataFile(file, label)
+    return writeAtomicSafeUtf8File(file, content, label)
+  }
+  for (let attempt = 1; assertSafeDataFile(file, label); attempt += 1) {
+    try {
+      await removeSafeDataFile(file, label)
+    } catch (error) {
+      if (attempt === removeAttempts) throw error
+      await pause(removeDelay * 2 ** attempt)
+    }
+  }
 }
 
+/** True once the file says this, and nothing beside it says otherwise. */
 async function put(slot: Slot, content: string | null): Promise<boolean> {
   try {
     if (content !== slot.written) await store(slot.file, content)
     slot.written = content
+    if (slot.aside !== undefined) await store(asideOf(slot.file), null)
+    slot.aside = undefined
     return true
   } catch {
     return false
   }
 }
 
+/** Another program holds on to words that were sent. Until it lets go, a second file says what is true instead of exactly that content. */
+async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
+  const content = contentOf({ entry })
+  if (typeof slot.written !== 'string' || content === slot.aside) return
+  try {
+    await store(asideOf(slot.file), `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${digest(slot.written)}"}\n`)
+    slot.aside = content
+  } catch {
+    // Neither works. It is tried again like any other write.
+  }
+}
+
+/** Throws while one of the two files cannot be read. */
+async function fill(slot: Slot, limit: number): Promise<void> {
+  const content = await readFile(slot.file, limit)
+  const beside = parseFile(await readFile(asideOf(slot.file), limit))
+  const unpack = (value: unknown) => {
+    const draft = parseDraft(value)
+    return draft?.conversationId === slot.conversationId ? pack(draft) : null
+  }
+  // Forgotten while it was being read.
+  if (slot.settled) return
+  if (beside && (content === null || beside.instead === digest(content))) {
+    slot.entry = unpack(beside.draft)
+    slot.written = content ?? undefined
+    slot.aside = contentOf(slot)
+    slot.settled = true
+    return
+  }
+  slot.entry = unpack(parseFile(content)?.draft)
+  slot.written = slot.entry ? content : undefined
+}
+
 export function createNativeChatDrafts(root: string): NativeChatDrafts {
   const shelves = new Map<string, Promise<Shelf>>()
 
   async function load(folder: string): Promise<Shelf> {
-    const slots = new Map<string | null, Slot>()
-    let used = 0
-    for (const name of (await listFiles(folder)).filter(name => conversationOf(name) !== undefined).slice(0, maximumDrafts)) {
-      const conversationId = conversationOf(name) ?? null
-      const slot = createSlot(folder, conversationId)
-      const draft = parse(await readFile(slot.file, Math.max(1, maximumBytes - used)))
-      const entry = draft?.conversationId === conversationId ? pack(draft) : null
-      used += entry?.bytes ?? 0
-      slots.set(conversationId, { ...slot, entry, written: entry ? contentOf({ ...slot, entry }) : undefined })
-    }
-    return { folder, slots }
+    const names = await listFiles(folder)
+    for (const name of names.filter(isLeftover)) await store(path.join(folder, name), null).catch(() => undefined)
+    const ids = new Set(names.map(conversationOf).filter(id => id !== undefined))
+    return new Map([...ids].slice(0, maximumDrafts).map(id => [id, createSlot(folder, id, true)]))
   }
 
-  function open({ siteId, userId }: ChatDraftOwner): Promise<Shelf> {
-    const folder = path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, 'drafts')
+  function folderOf({ siteId, userId }: ChatDraftOwner): string {
+    return path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, 'drafts')
+  }
+
+  function open(owner: ChatDraftOwner): Promise<Shelf> {
+    const folder = folderOf(owner)
     const known = shelves.get(folder)
     if (known) return known
     const opened = load(folder)
@@ -210,88 +289,129 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     return opened
   }
 
-  function slotOf({ folder, slots }: Shelf, conversationId: string | null): Slot {
-    const known = slots.get(conversationId)
-    if (known) return known
-    const slot = createSlot(folder, conversationId)
-    slots.set(conversationId, slot)
-    return slot
+  /** False while the words of last time cannot be read. */
+  function ready(shelf: Shelf, slot: Slot): Promise<boolean> {
+    const used = [...shelf.values()].reduce((sum, { entry }) => sum + (entry?.bytes ?? 0), 0)
+    slot.filling ??= fill(slot, Math.max(1, maximumBytes - used)).then(() => {
+      // Something is left to be tidied up beside it.
+      if (slot.aside !== undefined) schedule(shelf, slot, settledDelay)
+      return true
+    }, () => {
+      slot.filling = null
+      return false
+    })
+    return slot.filling
   }
 
-  function write(slot: Slot): Promise<void> {
+  function write(shelf: Shelf, slot: Slot): Promise<void> {
     if (slot.timer) clearTimeout(slot.timer)
     slot.timer = null
     slot.writing = slot.writing.then(async () => {
       const waiting = slot.waiting.splice(0)
-      const { settled } = slot
-      const content = contentOf(slot)
+      const { entry, settled } = slot
+      const content = contentOf({ entry })
       slot.settled = false
+      // Words that went from the home page into a conversation are on the disk there first.
+      if (slot.conversationId === null && content === null && slot.written !== null) {
+        await Promise.all([...shelf.values()].filter(other => other !== slot).map(other => other.timer ? write(shelf, other) : other.writing))
+      }
       // A file nobody could read may be from a newer version. It stays until there is something to put in its place.
       let done = (content === null && slot.written === undefined && !settled) || await put(slot, content)
-      if (!done && settled) {
+      if (!done && settled && slot.written !== content) {
         // Taking the old words away needs no room on the disk, and makes some.
-        const removed = await put(slot, null)
-        if (!removed) slot.settled = true
-        done = removed && await put(slot, content)
+        if (await put(slot, null)) done = await put(slot, content)
+        else {
+          slot.settled = true
+          await putAside(slot, entry)
+        }
       }
       // The words are still held here. The next change tries again, and so does leaving.
-      if (!done) schedule(slot, retryDelay)
+      if (!done) schedule(shelf, slot, retryDelay)
       for (const tell of waiting) tell()
     })
     return slot.writing
   }
 
   /** The first change starts the clock and later ones do not push it back, or steady typing would never be written. */
-  function schedule(slot: Slot, delay: number): void {
+  function schedule(shelf: Shelf, slot: Slot, delay: number): void {
     const due = Date.now() + delay
     if (slot.timer && slot.due <= due) return
     if (slot.timer) clearTimeout(slot.timer)
     slot.due = due
-    slot.timer = setTimeout(() => void write(slot), delay)
+    slot.timer = setTimeout(() => void write(shelf, slot), delay)
     slot.timer.unref()
   }
 
+  function clear(shelf: Shelf, slot: Slot): void {
+    slot.entry = null
+    slot.settled = true
+    schedule(shelf, slot, settledDelay)
+  }
+
   return {
-    read: async owner => [...(await open(owner)).slots.values()].flatMap(({ entry }) => entry ? [entry.draft] : []),
+    async read(owner) {
+      const shelf = await open(owner)
+      const home = shelf.get(null)
+      const isFirstLook = home?.filling === null
+      const unread = []
+      for (const slot of shelf.values()) if (!await ready(shelf, slot)) unread.push(slot.conversationId)
+      const drafts = [...shelf.values()].flatMap(({ entry }) => entry ? [entry.draft] : [])
+      // The app was killed after the words had arrived in a conversation and before they left the home page.
+      const moved = isFirstLook && drafts.some(({ unconfirmedText }) => unconfirmedText !== undefined && unconfirmedText === home.entry?.draft.text)
+      if (moved) clear(shelf, home)
+      return {
+        drafts: moved ? drafts.filter(({ conversationId }) => conversationId !== null) : drafts,
+        ...(unread.length ? { unread } : {}),
+        ...([...shelf.values()].some(slot => slot.entry && !isKept(slot)) ? { notWritten: true } : {}),
+      }
+    },
     async save(owner, draft) {
       const shelf = await open(owner)
-      const slot = slotOf(shelf, draft.conversationId)
+      const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId, false)
+      shelf.set(draft.conversationId, slot)
+      if (!await ready(shelf, slot)) throw new Error('unread')
       const next = draft.text.trim() || draft.unconfirmedText ? pack(draft) : null
-      const others = [...shelf.slots.values()].flatMap(({ entry }) => entry && entry !== slot.entry ? [entry.bytes] : [])
+      const others = [...shelf.values()].flatMap(({ entry }) => entry && entry !== slot.entry ? [entry.bytes] : [])
       const fits = !next || (others.length < maximumDrafts && others.reduce((sum, bytes) => sum + bytes, next.bytes) <= maximumBytes)
       const settles = !next || !fits || next.draft.unconfirmedText !== slot.entry?.draft.unconfirmedText
       slot.entry = fits ? next : null
       if (settles) slot.settled = true
       const written = new Promise<void>(resolve => { slot.waiting.push(resolve) })
-      schedule(slot, settles ? settledDelay : typingDelay)
+      schedule(shelf, slot, settles ? settledDelay : typingDelay)
       if (!fits) return { kept: false, problem: 'no-room' }
       await written
-      return slot.written === contentOf(slot) ? { kept: true } : { kept: false, problem: 'not-written' }
+      return isKept(slot) ? { kept: true } : { kept: false, problem: 'not-written' }
     },
     async forget(owner, conversationIds) {
       const shelf = await open(owner).catch(() => null)
       // Words of a conversation that is gone are never shown to anybody.
       if (!shelf) return
-      for (const id of conversationIds ?? [...shelf.slots.keys()]) {
-        const slot = id === null ? undefined : shelf.slots.get(id)
+      for (const id of conversationIds ?? [...shelf.keys()]) {
+        const slot = id === null ? undefined : shelf.get(id)
         if (!slot) continue
-        slot.entry = null
-        slot.settled = true
-        schedule(slot, settledDelay)
+        // One that could not be read goes unread.
+        slot.filling ??= Promise.resolve(true)
+        clear(shelf, slot)
       }
     },
     async flush() {
-      await Promise.all([...shelves.values()].map(opened => opened.then(({ slots }) => Promise.all([...slots.values()].map(write)), () => undefined)))
+      await Promise.all([...shelves.values()].map(opened => opened.then(shelf => Promise.all([...shelf.values()].map(slot => write(shelf, slot))), () => undefined)))
     },
   }
 }
 
-export function createDraftMethods(scope: ChatScope, drafts?: NativeChatDrafts): Pick<ChatDomainService, 'listDrafts' | 'saveDraft'> {
+export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndexStore, 'read'>, drafts?: NativeChatDrafts): Pick<ChatDomainService, 'listDrafts' | 'saveDraft'> {
   return {
-    listDrafts: () => scope.scoped(async ({ siteId, userId }) => {
+    listDrafts: () => scope.scoped(async lease => {
       if (!drafts) reject('UNSUPPORTED')
-      const owner = { siteId, userId }
-      return { owner, maxTextLength: maximumTextLength, drafts: await drafts.read(owner).catch(() => reject('CONVERSATION_READ_FAILED')) }
+      const owner = { siteId: lease.siteId, userId: lease.userId }
+      const found = await drafts.read(owner).catch(() => reject('CONVERSATION_READ_FAILED'))
+      // The app was killed between removing a conversation and removing its words. Read after the
+      // words, or a conversation that has just begun would look like one that is gone.
+      const index = await store.read(lease).catch(() => null)
+      const gone = index ? found.drafts.flatMap(({ conversationId: id }) => id !== null && !index.conversations.some(({ conversationId }) => conversationId === id) ? [id] : []) : []
+      if (gone.length) await drafts.forget(owner, gone)
+      return { ...found, owner, maxTextLength: maximumTextLength, drafts: found.drafts.filter(({ conversationId }) => conversationId === null || !gone.includes(conversationId)) }
     }),
     // Goes by whose words they are and not by the login of the moment. Somebody
     // whose login has run out is still typing into their own page; once another

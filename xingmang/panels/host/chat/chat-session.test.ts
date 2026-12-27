@@ -59,9 +59,11 @@ describe('deriveTitle', () => {
 describe('words that were not sent', () => {
   const owner = { siteId: 'xm', userId: 7 } as const
 
-  async function openWithDrafts(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {}) {
+  async function openWithDrafts(
+    saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {},
+    saveDraft = vi.fn(async (_: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>> => uiOk({ kept: true })),
+  ) {
     const handed: ChatDraft[] = []
-    const saveDraft = vi.fn(async (_: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>> => uiOk({ kept: true }))
     const listDrafts = vi.fn(async () => uiOk({ owner, maxTextLength: 50, drafts: saved }))
     const opened = await open({
       listDrafts,
@@ -249,6 +251,100 @@ describe('words that were not sent', () => {
     session.setHomeText('还是满的')
     await settle()
     expect(notes).toEqual([said, said])
+  })
+
+  it('are said once not to be kept, even while a shorter one still fits', async () => {
+    vi.useFakeTimers()
+    try {
+      const { session, notes, saveDraft, stored } = await openWithDrafts()
+      saveDraft.mockImplementation(async ({ text }) => uiOk(text.length > 10 ? { kept: false, problem: 'not-written' } : { kept: true }))
+      stored.set('talk-1', createFakeConversation('talk-1'))
+      session.open('talk-1')
+      await settle()
+      session.setHomeText('写得很长很长很长很长的一大段')
+      for (let round = 0; round < 8; round += 1) {
+        session.setText('talk-1', `短的 ${round}`)
+        await vi.advanceTimersByTimeAsync(5_000)
+      }
+      expect(notes).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('that are only in the main process hold the window open until they are on the disk', async () => {
+    vi.useFakeTimers()
+    try {
+      const saved = [{ conversationId: null, text: '首页的' }, { conversationId: 'talk-1', text: '对话里的' }]
+      const saveDraft = vi.fn(async (_: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>> => uiOk({ kept: false, problem: 'not-written' }))
+      const opened = await openWithDrafts([], { listDrafts: async () => uiOk({ owner, maxTextLength: 50, drafts: saved, notWritten: true }) }, saveDraft)
+      const { session, handed } = opened
+      expect(handed).toEqual(saved)
+      expect(session.hasUnsentWords()).toBe(true)
+      saveDraft.mockResolvedValue(uiOk({ kept: true }))
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(handed).toEqual([...saved, ...saved])
+      expect(session.hasUnsentWords()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('that cannot be read yet leave the others alone, and come back in front of what was typed meanwhile', async () => {
+    vi.useFakeTimers()
+    try {
+      const [home, first, second] = [{ conversationId: null, text: '首页上次的' }, { conversationId: 'talk-1', text: '第一段上次的' }, { conversationId: 'talk-2', text: '第二段上次的' }]
+      const listDrafts = vi.fn(async (): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>> => uiOk({ owner, maxTextLength: 50, drafts: [second], unread: [null, 'talk-1'] }))
+      const { session, handed, notes, stored, view } = await openWithDrafts([], { listDrafts })
+      for (const id of ['talk-1', 'talk-2']) stored.set(id, createFakeConversation(id))
+      session.open('talk-1')
+      session.open('talk-2')
+      await settle()
+      expect(view('talk-2')?.text).toBe('第二段上次的')
+      expect(session.hasUnsentWords()).toBe(false)
+      session.setText('talk-2', '第二段接着写')
+      session.setText('talk-1', '第一段刚写的')
+      session.setHomeText('首页刚写的')
+      expect(handed, 'nothing may replace what nobody has seen').toEqual([{ conversationId: 'talk-2', text: '第二段接着写' }])
+      expect(session.hasUnsentWords()).toBe(true)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(notes).toEqual(['有一段上次没发出去的文字暂时读不出来，读到后会放回输入框'])
+
+      listDrafts.mockResolvedValue(uiOk({ owner, maxTextLength: 50, drafts: [home, { ...second, text: '第二段接着写' }], unread: ['talk-1'] }))
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(session.getState().homeText).toBe('首页上次的\n首页刚写的')
+      expect(view('talk-2')?.text).toBe('第二段接着写')
+      expect(handed.slice(1)).toEqual([{ conversationId: null, text: '首页上次的\n首页刚写的' }])
+
+      listDrafts.mockResolvedValue(uiOk({ owner, maxTextLength: 50, drafts: [home, first, second] }))
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(view('talk-1')?.text).toBe('第一段上次的\n第一段刚写的')
+      expect(handed.slice(2)).toEqual([{ conversationId: 'talk-1', text: '第一段上次的\n第一段刚写的' }])
+      expect(session.hasUnsentWords()).toBe(false)
+      const asked = listDrafts.mock.calls.length
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(listDrafts).toHaveBeenCalledTimes(asked)
+      expect(notes).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('that turn out to be unreadable for good do not keep the new ones from being kept', async () => {
+    vi.useFakeTimers()
+    try {
+      const listDrafts = vi.fn(async (): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>> => uiOk({ owner, maxTextLength: 50, drafts: [], unread: [null] }))
+      const { session, handed } = await openWithDrafts([], { listDrafts })
+      session.setHomeText('刚写的')
+      await settle()
+      expect(handed).toEqual([])
+      listDrafts.mockResolvedValue(uiOk({ owner, maxTextLength: 50, drafts: [] }))
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(handed).toEqual([{ conversationId: null, text: '刚写的' }])
+      expect(session.hasUnsentWords()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('stop holding the window open once a later try has written them down', async () => {
