@@ -1,19 +1,20 @@
 import type {
-  CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerationOptions, CanvasOverview, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
+  CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerateVideoInput, CanvasGenerationOptions, CanvasOverview, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import { record } from '../../../pages/canvas/board/board-history'
-import { boardFullText, maximumNodes, placeText, type Point } from '../../../pages/canvas/board/board-model'
-import { maximumPrompt } from '../../../pages/canvas/generation-options'
+import { boardFullText, maximumNodes, placeText, type NewPicture, type Point } from '../../../pages/canvas/board/board-model'
+import { findProvider, maximumPrompt } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
 import { describeUnreadablePicture, findPictureProblem } from '../../picked-picture'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
 import {
-  ask, besideContent, createBoardPainter, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, saveApartFirst, settleSelections, type CanvasApi, type CanvasSelections, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
+  ask, besideContent, createBoardPainter, describeDuration, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, resolveVideoShape, saveApartFirst, settleSelections, type CanvasApi, type CanvasSelections, type ClipOf, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
+import { captureFrame } from './capture-frame'
 import { createPromptShelf, type PromptShelfState } from './prompt-shelf'
 
 const pageSize = 60
@@ -22,7 +23,7 @@ const maximumReferences = 4
 const maximumPictureBytes = 64 * 1024 * 1024
 const keptSessions = 12
 
-type TurnPlace = Exclude<CanvasTurnPlace, 'board' | 'video'>
+type TurnPlace = Exclude<CanvasTurnPlace, 'board'>
 type PaidResult = Promise<UiResult<CanvasTurn, string>>
 interface PaidTicket { readonly clientRequestId: string; readonly startNew?: true }
 
@@ -64,11 +65,14 @@ export interface CanvasViewState {
   readonly selections: CanvasSelections
   /** 正在登记一次会扣费的生成，这时再点不算。 */
   readonly submitting: boolean
-  /** 上一次的结果还没查清又点了生成：先问客户要不要再花一次钱。 */
-  readonly unresolved: boolean
+  /** 上一次的结果还没查清又点了生成：先问客户要不要再花一次钱。`failed` 是上一次没做成、扣没扣费说不准。 */
+  readonly unresolved: boolean | 'failed'
   readonly turns: Readonly<Record<TurnPlace, readonly CanvasTurn[]>>
   readonly prompt: string
   readonly references: readonly CanvasAssetSummary[]
+  readonly videoPrompt: string
+  /** 首帧、尾帧，按顺序。 */
+  readonly frames: readonly CanvasAssetSummary[]
   readonly assets: readonly CanvasAssetSummary[]
   /** 后面还有，写着从哪一张接着读。 */
   readonly assetsCursor?: string
@@ -85,6 +89,8 @@ export interface CanvasViewState {
 
 export interface CanvasControllerOptions {
   notify(message: ToastMessage): void
+  /** 只给测试换，那里没有真的播放器。 */
+  capture?: typeof captureFrame
 }
 
 const noOptions: CanvasGenerationOptions = { image: [], video: [] }
@@ -93,7 +99,7 @@ const idleEdit: EditState = { tool: 'mask', local: [], cutout: { running: false 
 function startState(): CanvasViewState {
   return {
     section: 'all', entered: false, choosingFolder: false, unsaved: [], online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, selections: settleSelections(noOptions), submitting: false, unresolved: false,
-    turns: { image: [], edit: [], kit: [] }, prompt: '', references: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [], prompts: { prompts: [], status: 'loading' }, assistantOpen: false,
+    turns: { image: [], edit: [], kit: [], video: [] }, prompt: '', references: [], videoPrompt: '', frames: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [], prompts: { prompts: [], status: 'loading' }, assistantOpen: false,
   }
 }
 
@@ -135,7 +141,7 @@ export type CanvasController = ReturnType<typeof createCanvasController>
 /** 隔这么久以内接着删的算同一回。提示条显示四秒多，留出停在上面看、再点下一张的工夫。 */
 const removedTogetherMilliseconds = 10_000
 
-export function createCanvasController({ notify }: CanvasControllerOptions) {
+export function createCanvasController({ notify, capture = captureFrame }: CanvasControllerOptions) {
   let state = startState()
   let api: CanvasApi | undefined
   let session: BoardSession | undefined
@@ -177,6 +183,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     return code === 'PICTURE_ELSEWHERE' || code === 'FOLDER_NOT_READY' ? 'elsewhere' : code === 'NOT_FOUND' ? 'missing' : null
   }, () => set({}))
   const picture: PictureUrl = (assetId, size = 'thumbnail') => pictures.get(assetId, size)?.dataUrl
+  const clip: ClipOf = (assetId) => pictures.get(assetId, 'thumbnail')?.video
 
   // ---- 读 ----
 
@@ -258,7 +265,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     // 开着的这些不一定在现在这个文件夹里：不对一遍，画面还在、关掉就没了。型号要问服务器，不等它；
     // 对的时候可能另存出一张，列表等对完再读。
     const checked = Promise.all(fresh ? [...openBoards()].map((board) => board.recheck()) : [])
-    await Promise.all([checked.then(loadProjects), loadClassic(), result.data.features.image ? loadOptions() : undefined])
+    await Promise.all([checked.then(loadProjects), loadClassic(), result.data.features.image || result.data.features.video ? loadOptions() : undefined])
     if (state.prompts.status === undefined) void promptShelf.load()
     if (fresh) await refreshTurns()
   }
@@ -295,7 +302,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   /** 接口断过一次，中间的事件收不到，打开着的都重新对一遍。 */
   async function refreshTurns(): Promise<void> {
     await Promise.all([
-      ...(['image', 'edit', 'kit'] as const).filter((place) => state.turns[place].length > 0).map((place) => loadTurns(place, true)),
+      ...(['image', 'edit', 'kit', 'video'] as const).filter((place) => state.turns[place].length > 0).map((place) => loadTurns(place, true)),
       ...[...sessions].map(([projectId, board]) => refreshBoardTurns(projectId, board)),
     ])
     for (const board of openBoards()) await board.flush()
@@ -307,7 +314,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
    * 点一下只发一次：登记回来之前再点不算。上一次还没查清时不自己重发，弹窗问过客户才再发。
    * 每次真的要发都新取一个编号；接口没回应时不知道发没发，只叫客户先看结果。
    */
-  async function pay(run: (current: CanvasApi, ticket: PaidTicket) => PaidResult, accept: (turn: CanvasTurn) => void, startNew = false): Promise<void> {
+  async function pay(run: (current: CanvasApi, ticket: PaidTicket) => PaidResult, accept: (turn: CanvasTurn) => void, startNew = false, earlier: true | 'failed' = true): Promise<void> {
     if (state.submitting || !api) return
     set({ submitting: true })
     const current = api
@@ -316,10 +323,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     if (result.ok) return accept(result.data)
     if (result.error.code === 'PREVIOUS_UNRESOLVED') {
       payAgain = () => void pay(run, accept, true)
-      return set({ unresolved: true })
+      return set({ unresolved: earlier })
     }
     if (result.error.code === 'NO_ANSWER') {
-      notify({ text: '没有得到回应，可能已经提交。请先看看有没有出图，不要马上重做。' })
+      notify({ text: '没有得到回应，可能已经提交。请先看看有没有做出来，不要马上重做。' })
       return refreshTurns()
     }
     refuse(result.error)
@@ -333,8 +340,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     if (startNew) again?.()
   }
 
-  function choose(task: 'image' | 'edit' | 'mask') {
-    const choice = resolveChoice(state.options.image, task, state.selections[task])
+  function choose(task: GenerationTask) {
+    const choice = resolveChoice(task === 'video' ? state.options.video : state.options.image, task, state.selections[task])
     if (!choice) notify({ text: '现在没有能用的模型，请稍后再试。' })
     return choice
   }
@@ -486,13 +493,19 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   }
 
   /** 从别的页面送图过来：放到正开着的、或者最近一张画布上，都没有就新建。 */
-  async function addToBoard(assetIds: readonly string[]): Promise<void> {
+  async function addToBoard(assetIds: readonly string[], kind?: 'video'): Promise<void> {
     if (assetIds.length === 0 || !await findRoom() || !session) return
     const left = session.place({
-      pictures: assetIds.map((assetId) => ({ id: crypto.randomUUID(), title: titleOf(assetId), assetId })), center: besideContent(session.read().history.present, assetIds.length),
+      pictures: assetIds.map((assetId) => ({ id: crypto.randomUUID(), title: titleOf(assetId), assetId, ...(kind ? describeClip(assetId) : {}) })), center: besideContent(session.read().history.present, assetIds.length),
     })
     openSession(session)
     tell(describeLeft(left))
+  }
+
+  /** 视频放到画布上那一格：照它自己的宽高摆，写上多长。 */
+  function describeClip(assetId: string): Pick<NewPicture, 'kind' | 'ratio' | 'durationLabel'> {
+    const { width, height, video: made } = pictures.get(assetId, 'thumbnail') ?? { width: 16, height: 9 }
+    return { kind: 'video', ratio: `${width}:${height}`, ...(made?.durationSeconds ? { durationLabel: describeDuration(made.durationSeconds) } : {}) }
   }
 
   function titleOf(assetId: string): string | undefined {
@@ -546,10 +559,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     tell(refused && describeSkipped(files.length - added.length, refused), left)
   }
 
-  async function download(assetIds: readonly string[]): Promise<void> {
+  async function download(assetIds: readonly string[], unit = '张图片'): Promise<void> {
     if (assetIds.length === 0) return
     await load((current) => current.exportPictures({ assetIds: [...new Set(assetIds)].slice(0, 100) }), ({ saved, failed }) => notify({
-      text: failed > 0 ? `已保存 ${saved} 张，还有 ${failed} 张没有存成` : saved > 1 ? `已保存 ${saved} 张图片` : '已保存',
+      text: failed > 0 ? `已保存 ${saved} ${unit[0]}，还有 ${failed} ${unit[0]}没有存成` : saved > 1 ? `已保存 ${saved} ${unit}` : '已保存',
     }))
   }
 
@@ -686,10 +699,11 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     },
     async exportPictures(nodeIds: readonly string[]) {
       const wanted = new Set(nodeIds)
-      const assetIds = session?.read().history.present.nodes.flatMap(({ id, kind, assetId }) => kind === 'image' && assetId !== undefined && (wanted.size === 0 || wanted.has(id)) ? [assetId] : []) ?? []
+      const works = session?.read().history.present.nodes.filter(({ id, kind, assetId }) => (kind === 'image' || kind === 'video') && assetId !== undefined && (wanted.size === 0 || wanted.has(id))) ?? []
+      const assetIds = works.flatMap(({ assetId }) => assetId ?? [])
       if (assetIds.length === 0) return notify({ text: '这里面还没有可以导出的图片。' })
       if (new Set(assetIds).size > 100) notify({ text: '一次最多导出 100 张，先导出前 100 张。' })
-      await download(assetIds)
+      await download(assetIds, works.some(({ kind }) => kind === 'video') ? '个作品' : undefined)
     },
   }
 
@@ -765,6 +779,96 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     edit: (outputId: string, tool: EditTool) => editAsset(assetOf('image', outputId), tool),
     upscale: (outputId: string) => chooseUpscale(assetOf('image', outputId)),
     download: (outputId: string) => download(only(assetOf('image', outputId))),
+  }
+
+  // ---- 生成视频 ----
+
+  /** 客户点过「查询结果」的那几段。取回来可能要好几分钟，有了说法再告诉他。 */
+  const askedClips = new Set<string>()
+  let grabbing = false
+
+  function tellAsked(turn: CanvasTurn): void {
+    for (const { outputId, status } of turn.outputs) {
+      if (status !== 'running' && status !== 'queued' && askedClips.delete(outputId)) tellIfUnresolved(turn, outputId)
+    }
+  }
+
+  function frameLimit(): 1 | 2 {
+    return findProvider(state.options.video, state.selections.video)?.lastFrame ? 2 : 1
+  }
+
+  /** 照着原来那一段再做，型号、比例、时长、首尾帧都不变。 */
+  async function repeatVideo(turnId: string): Promise<void> {
+    const turn = state.turns.video.find((item) => item.turnId === turnId)
+    const [earlier] = turn?.outputs ?? []
+    // 做好了的、正在做的，再来一段是另一段。没有拿到的都算重做：上一次扣没扣费说不准时，主进程会先叫客户看一眼。
+    const retryOutputId = earlier && !['done', 'queued', 'running'].includes(earlier.status) ? earlier.outputId : undefined
+    const shape = turn?.video && resolveVideoShape(turn.ratio, turn.video.seconds)
+    if (!turn?.video || !shape) return
+    const { firstFrameAssetId, lastFrameAssetId } = turn.video
+    await payVideo({
+      ...shape, prompt: turn.prompt, modelId: turn.modelId, ...(turn.resolution ? { resolution: turn.resolution } : {}),
+      ...(firstFrameAssetId ? { firstFrameAssetId } : {}), ...(lastFrameAssetId ? { lastFrameAssetId } : {}), ...(retryOutputId ? { retryOutputId } : {}),
+    }, undefined, earlier?.status === 'failed' || earlier?.status === 'rejected' ? 'failed' : true)
+  }
+
+  function payVideo(input: Omit<CanvasGenerateVideoInput, 'clientRequestId' | 'startNew'>, accept?: () => void, earlier?: true | 'failed'): Promise<void> {
+    return pay((current, ticket) => current.generateVideo({ ...ticket, ...input }), (turn) => {
+      acceptTurn('video')(turn)
+      accept?.()
+    }, false, earlier)
+  }
+
+  const video = {
+    ...turnActions('video'),
+    async check(turnId: string, outputId: string) {
+      askedClips.add(outputId)
+      await turnActions('video').check(turnId, outputId)
+    },
+    setPrompt: (videoPrompt: string) => set({ videoPrompt }),
+    async addFrame() {
+      const limit = frameLimit()
+      const room = limit - state.frames.length
+      if (room < 1) return notify({ text: limit === 2 ? '首帧和尾帧都有了，先移除一张再换。' : '这个模型只能带首帧，先移除原来的再换。' })
+      await importTo((added) => {
+        const frames = [...state.frames, ...added]
+        set({ frames: frames.slice(0, limit) })
+        return frames.length > limit ? (limit === 2 ? '只用了前两张，当首帧和尾帧。' : '只用了第一张，当首帧。') : undefined
+      }, room > 1)
+    },
+    removeFrame: (assetId: string) => set({ frames: state.frames.filter((asset) => asset.assetId !== assetId) }),
+    async submit() {
+      const prompt = state.videoPrompt.trim()
+      const choice = prompt ? choose('video') : null
+      const shape = choice && resolveVideoShape(choice.ratio, choice.count)
+      if (!choice || !shape) return
+      const { frames } = state
+      // 换了型号以后带不了尾帧：不悄悄丢掉一张就去花钱。
+      if (frames.length > frameLimit()) return notify({ text: '这个模型只能带首帧，请先移除尾帧。' })
+      const [first, last] = frames
+      await payVideo({
+        ...shape, prompt, modelId: choice.modelId, ...(choice.resolution ? { resolution: choice.resolution } : {}),
+        ...(first ? { firstFrameAssetId: first.assetId } : {}), ...(last ? { lastFrameAssetId: last.assetId } : {}),
+      }, () => { if (state.videoPrompt.trim() === prompt) set({ videoPrompt: '', frames: [] }) })
+    },
+    /** 一轮只有一段，「重试」和「重新生成」是同一件事。 */
+    repeat: repeatVideo,
+    addToBoard: (outputId: string) => addToBoard(only(assetOf('video', outputId)), 'video'),
+    /** 截下来的跟自己上传的图一样，放进「我的素材」。 */
+    async grabFrame(outputId: string, seconds: number) {
+      const found = findOutput(state.turns.video, outputId)
+      const mediaUrl = clip(found?.output.assetId)?.mediaUrl
+      if (!found || !mediaUrl || grabbing) return
+      grabbing = true
+      const bytes = await capture(mediaUrl, seconds).catch(() => null)
+      grabbing = false
+      if (!bytes) return notify({ text: '没有截到画面，请看看这段视频能不能播放，再试一次。' })
+      const name = `${[...found.turn.prompt.replace(/\s+/g, ' ')].slice(0, 30).join('')} 画面.png`
+      await load((current) => current.importPictureBytes({ name, bytes }), ({ assetId }) => notify({
+        text: '已截取画面，放进了「我的素材」', actionLabel: '添加到画布', onAction: () => void addToBoard([assetId]),
+      }))
+    },
+    download: (outputId: string) => download(only(assetOf('video', outputId))),
   }
 
   // ---- 修改图片 ----
@@ -974,7 +1078,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     open: (openAssetId: string | undefined) => set({ openAssetId }),
     upload: () => importTo(() => undefined, true),
     more: loadMoreAssets,
-    addToBoard: (assetId: string) => addToBoard([assetId]),
+    addToBoard: (assetId: string) => addToBoard([assetId], state.assets.some((asset) => asset.assetId === assetId && asset.kind === 'video') ? 'video' : undefined),
     edit: (assetId: string) => editAsset(assetId),
     download: (assetId: string) => download([assetId]),
     async remove(assetId: string) {
@@ -1033,9 +1137,9 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
           }
           return
         }
-        if (turn.place === 'video') return
         set({ turns: { ...state.turns, [turn.place]: putTurn(state.turns[turn.place], turn) } })
         if (turn.place === 'edit') followEdit(turn)
+        if (turn.place === 'video') tellAsked(turn)
         return
       }
       case 'projects-changed': return void loadProjects()
@@ -1055,7 +1159,9 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       void loadProjects()
       void loadClassic()
     }
-    if (section === 'image' || section === 'edit' || section === 'kit') void loadTurns(section)
+    if (section === 'image' || section === 'edit' || section === 'kit' || section === 'video') void loadTurns(section)
+    // 上次没问到有哪些模型的，回到这一页再问一次。
+    if (section === 'video' && state.options.videoUnavailable) void loadOptions()
     if (section === 'assets' || section === 'upscale') void loadAssets()
     if (section === 'templates') void loadTemplates()
     if (section === 'prompts') void promptShelf.load()
@@ -1077,7 +1183,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       return () => { listeners.delete(listener) }
     },
     picture,
-    paintBoard: createBoardPainter(picture, pictures.problem),
+    clip,
+    paintBoard: createBoardPainter(picture, clip, pictures.problem),
     /** 原图有多大。大图、小图哪一份先到都写着。 */
     describePicture: (assetId: string): PictureSize | undefined => pictures.get(assetId, 'preview') ?? pictures.get(assetId, 'thumbnail') ?? state.edit.local.find((version) => version.assetId === assetId),
     /** 登录的那一份接口。同一个人续期会换一份，换的时候把没存的先存上、漏掉的结果补回来。 */
@@ -1109,6 +1216,6 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     select: (task: GenerationTask, selection: GenerationSelection) => set({
       selections: { ...state.selections, [task]: settleSelections(state.options, { ...state.selections, [task]: selection })[task] },
     }),
-    clipboard, board, image, edit, kit, upscale, assets, templates, prompts,
+    clipboard, board, image, video, edit, kit, upscale, assets, templates, prompts,
   }
 }

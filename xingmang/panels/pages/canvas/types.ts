@@ -15,6 +15,8 @@ export interface CanvasFeatures {
   assistant: boolean
   /** 画板里放声音。主程序还不收声音文件，不给就不显示。 */
   audio?: boolean
+  /** 把电脑上的视频拖进画板。主程序还不收，不给就不显示那个空格子；做好的视频照样能放进来。 */
+  videoFiles?: boolean
 }
 
 export interface CanvasEntry {
@@ -99,7 +101,7 @@ export type GenerationOutput =
   | { id: string; status: 'unconfirmed' }
   /** 图已经做好、扣过费，没存进素材文件夹。 */
   | { id: string; status: 'unsaved' }
-  | { id: string; status: 'insufficient-balance' }
+  | { id: string; status: 'insufficient-balance'; charge?: ChargeState }
 
 export interface GenerationTurn {
   id: string

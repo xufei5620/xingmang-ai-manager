@@ -17,7 +17,7 @@ import { UpscalePage } from '../../pages/canvas/UpscalePage'
 import type { CanvasFeatures, CanvasSection, CropBox, EditableImage, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 
-const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true }
+const everything: CanvasFeatures = { image: true, video: true, kit: true, upscale: true, cutout: true, prompts: true, templates: true, assistant: true, audio: true, videoFiles: true }
 
 function openBoard(id: string | undefined): { history: BoardHistory; prompt: string } {
   const { document, prompt } = sampleBoard(id ?? '')

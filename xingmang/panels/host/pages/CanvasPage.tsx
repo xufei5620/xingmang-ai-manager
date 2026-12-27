@@ -3,7 +3,7 @@ import { PageHeader } from '../../app/PageHeader'
 import { CanvasBoard } from '../../pages/canvas/board/CanvasBoard'
 import { CanvasPage } from '../../pages/canvas/CanvasPage'
 import { EditImagePage } from '../../pages/canvas/EditImagePage'
-import { ImageGenerationPage } from '../../pages/canvas/GenerationPages'
+import { ImageGenerationPage, VideoGenerationPage } from '../../pages/canvas/GenerationPages'
 import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from '../../pages/canvas/LibraryPages'
 import { ProductKitPage } from '../../pages/canvas/ProductKitPage'
 import { UnresolvedDialog } from '../../pages/canvas/UnresolvedDialog'
@@ -16,7 +16,7 @@ import type { ToastMessage } from '../../ui/Toast'
 import { CanvasFolderGate } from './canvas/CanvasFolderGate'
 import { createCanvasController, needsFolder, type CanvasController, type CanvasViewState } from './canvas/canvas-controller'
 import {
-  blankPicture, listVersions, pendingEdits, toCanvasAssets, toCanvasEntries, toCanvasTemplates, toClassicBoards, toGenerationOutput, toGenerationTurns, toImageVersions, toKitItems,
+  blankPicture, listVersions, pendingEdits, toCanvasAssets, toCanvasEntries, toCanvasTemplates, toClassicBoards, toGenerationOutput, toGenerationTurns, toImageVersions, toKitItems, toVideoTurns,
 } from './canvas/canvas-mapping'
 import type {} from './canvas/domains'
 import { canvasOf, showCanvas } from './canvas/kept-canvas'
@@ -48,7 +48,7 @@ interface CanvasScreenProps {
 
 /** 右边那一页。每次画的时候才去要这一页看得见的图。 */
 function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasScreenProps): ReactNode {
-  const { picture } = controller
+  const { picture, clip } = controller
   const now = new Date()
   const { section, overview, turns } = state
   const features: CanvasFeatures = overview?.features ?? nothingReady
@@ -141,6 +141,32 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onDownload={(id) => void controller.image.download(id)}
         />
       )
+    case 'video':
+      return (
+        <VideoGenerationPage
+          turns={toVideoTurns(turns.video, picture, clip)}
+          unavailable={state.options.videoUnavailable}
+          options={options}
+          prompt={{
+            text: state.videoPrompt,
+            references: state.frames.map(({ assetId }, index) => ({ id: assetId, name: index === 0 ? '首帧' : '尾帧', url: picture(assetId) ?? blankPicture })),
+            submitting: state.submitting,
+            onTextChange: controller.video.setPrompt,
+            onAddReference: () => void controller.video.addFrame(),
+            onRemoveReference: controller.video.removeFrame,
+            onSubmit: () => void controller.video.submit(),
+          }}
+          actions={{
+            onRegenerate: (turnId) => void controller.video.repeat(turnId),
+            onRetry: (turnId) => void controller.video.repeat(turnId),
+            onStop: (turnId) => void controller.video.stop(turnId),
+            onCheck: (turnId, outputId) => void controller.video.check(turnId, outputId),
+          }}
+          onAddToBoard={(id) => void controller.video.addToBoard(id)}
+          onGrabFrame={(id, seconds) => void controller.video.grabFrame(id, seconds)}
+          onDownload={(id) => void controller.video.download(id)}
+        />
+      )
     case 'edit': {
       const { rootId, currentId, tool, local, cutout, cropping } = state.edit
       const versions = rootId === undefined ? [] : listVersions(rootId, turns.edit, local)
@@ -212,8 +238,8 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
     case 'assets':
       return (
         <AssetsPage
-          kinds={['image']}
-          assets={toCanvasAssets(state.assets, state.openAssetId, picture, now)}
+          kinds={features.video ? ['image', 'video'] : ['image']}
+          assets={toCanvasAssets(state.assets, state.openAssetId, picture, clip, now)}
           openId={state.openAssetId}
           onOpen={controller.assets.open}
           onUpload={() => void controller.assets.upload()}
@@ -230,7 +256,6 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
     }
     case 'prompts':
       return <PromptLibraryPage {...promptList} onUse={({ text }) => void controller.prompts.use(text)} onCopy={({ text }) => copyText(text, notify)} />
-    // 视频还没接，左栏里没有它的入口。
     default:
       return (
         <AllBoardsPage
@@ -313,7 +338,7 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       onOpenBoard={controller.board.open}
     >
       {content}
-      {state.unresolved && <UnresolvedDialog onCancel={() => controller.answerUnresolved(false)} onStartNew={() => controller.answerUnresolved(true)} />}
+      {state.unresolved && <UnresolvedDialog failed={state.unresolved === 'failed'} onCancel={() => controller.answerUnresolved(false)} onStartNew={() => controller.answerUnresolved(true)} />}
     </CanvasPage>
   )
 }
