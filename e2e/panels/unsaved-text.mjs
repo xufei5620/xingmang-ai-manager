@@ -32,7 +32,7 @@ function installFakeHost() {
     account: service({ getSession: async () => ok(session), subscribe: quiet, logout: async () => { calls.push('logout'); return ok(session) } }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    domains: { list: async () => ok(['automations', 'bots', 'settings']), forSession: () => domains },
+    domains: { list: async () => ok({ ready: ['automations', 'bots', 'settings'], failed: [] }), forSession: () => domains },
   }
 }
 
