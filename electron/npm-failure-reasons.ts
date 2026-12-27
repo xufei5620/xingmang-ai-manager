@@ -36,7 +36,7 @@ interface NpmReasonRow {
 
 const retryLaterThenSupport = '请稍后点击「重试」；如持续出现，请联系客服。'
 
-// 顺序就是同一句原话里撞上几个码时取哪一个：本机、网络、其他，证书在下面单独认（排在网络前）。
+// 顺序就是同一句原话里撞上几个码时取哪一个：本机、校验、网络、其他，证书在下面单独认（排在校验前）。
 const machineRows: readonly NpmReasonRow[] = [
   { test: /\bENOSPC\b/, reason: '磁盘空间不足', kind: 'machine', nextStep: null },
   { test: /\b(?:EBUSY|ETXTBSY)\b/, reason: '文件被占用', kind: 'machine', nextStep: null },
@@ -44,16 +44,19 @@ const machineRows: readonly NpmReasonRow[] = [
 ]
 
 const networkRows: readonly NpmReasonRow[] = [
-  { test: /\b(?:ETIMEDOUT|ESOCKETTIMEDOUT)\b/, reason: npmDownloadTimedOutReason, kind: 'network', nextStep: null },
+  // npm 自己等到头时不报 ETIMEDOUT：写的是 FETCH_ERROR 加一句英文，或者它的连接池那几个 E…TIMEOUT。
+  { test: /\b(?:ETIMEDOUT|ESOCKETTIMEDOUT|E(?:CONNECTION|IDLE|RESPONSE|TRANSFER)TIMEOUT)\b|network timeout at:|Response timeout while trying to fetch/, reason: npmDownloadTimedOutReason, kind: 'network', nextStep: null, impliedCode: 'ETIMEDOUT' },
   { test: /\b(?:ENOTFOUND|EAI_AGAIN)\b/, reason: '无法解析下载源地址', kind: 'network', nextStep: null },
   { test: /\b(?:ECONNREFUSED|ECONNRESET)\b|socket hang up/i, reason: '与下载源的连接已中断', kind: 'network', nextStep: null, impliedCode: 'ECONNRESET' },
-  { test: /\bE50[0234]\b/, reason: '下载源出错', kind: 'source', nextStep: null },
+  { test: /\bE(?:429|5\d\d)\b/, reason: '下载源出错', kind: 'source', nextStep: null },
 ]
+
+// 单独排在网络前面：npm 那句后面跟着两串校验值，里面可能凑巧有像错误码的几个字，认成网络失败就会去换源。
+const integrityRow: NpmReasonRow = { test: /\bEINTEGRITY\b/, reason: '下载的文件未通过校验，已丢弃', kind: 'other', nextStep: '请点击「重试」；如持续出现，请更换网络。' }
 
 const otherRows: readonly NpmReasonRow[] = [
   { test: /\b(?:E404|ETARGET)\b/, reason: '未找到要安装的版本', kind: 'other', nextStep: retryLaterThenSupport },
   { test: /\b(?:E401|E403)\b/, reason: '下载源拒绝了本次下载', kind: 'other', nextStep: '请更换网络后点击「重试」；如持续出现，请联系客服。' },
-  { test: /\bEINTEGRITY\b/, reason: '下载的文件未通过校验，已丢弃', kind: 'other', nextStep: '请点击「重试」；如持续出现，请更换网络。' },
   { test: /\bERESOLVE\b/, reason: '要安装的版本与其依赖组件不匹配', kind: 'other', nextStep: retryLaterThenSupport },
 ]
 
@@ -98,7 +101,7 @@ export function npmFailureReasonFor(raw: string, options: { uninstall?: boolean 
   if (raw.includes(npmDownloadTimedOutReason)) {
     return { reason: npmDownloadTimedOutReason, code: /\b(?:ETIMEDOUT|ESOCKETTIMEDOUT)\b/.exec(raw)?.[0] ?? null, kind: 'network', nextStep: null }
   }
-  for (const row of [...networkRows, ...otherRows]) {
+  for (const row of [integrityRow, ...networkRows, ...otherRows]) {
     if (row.test.test(raw)) return fromRow(row, raw)
   }
   return null
