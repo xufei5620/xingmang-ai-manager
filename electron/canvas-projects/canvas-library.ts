@@ -15,11 +15,11 @@ import { readKeptJson, writeKeptJson, type KeptJsonFormat } from './kept-json-fi
 
 export const maximumPictureBytes = 64 * 1024 * 1024
 /** 清单只记最近这么多张。再早的图还在文件夹里，用着它的画布照样显示。 */
-const maximumListed = 5_000
+export const maximumListed = 5_000
 const origins = ['generated', 'edited', 'local', 'imported'] as const
 const extensions = ['png', 'jpg', 'webp'] as const
 
-interface StoredAsset {
+export interface StoredAsset {
   readonly assetId: string
   readonly title: string
   readonly origin: CanvasAssetOrigin
@@ -56,7 +56,7 @@ function isStoredAsset(value: unknown): value is StoredAsset {
     && isCanvasTimestamp(value.createdAt) && (value.removedAt === null || isCanvasTimestamp(value.removedAt))
 }
 
-const libraryFormat: KeptJsonFormat<StoredLibrary> = {
+export const libraryFormat: KeptJsonFormat<StoredLibrary> = {
   label: '图片清单',
   maximumBytes: 8 * 1024 * 1024,
   read(text) {

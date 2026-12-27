@@ -30,7 +30,7 @@ async function twoDisks() {
   const { base, inbox, state } = fixture
   let made = 0
   fixture.relay.mockImplementation(async () => relayAnswer({ data: [{ b64_json: (await solidPng(8, 8, [++made, 9, 9, 255])).toString('base64') }] }))
-  const [first, second, third] = ['素材', '新盘', '第三块'].map((name) => path.join(base, name))
+  const [first, second] = ['素材', '新盘'].map((name) => path.join(base, name))
   let page = fixture.open()
   const account = (root: string) => path.join(root, 'xm-account', 'user-' + state.userId)
   async function restart() {
@@ -40,7 +40,7 @@ async function twoDisks() {
     page = fixture.open()
   }
   return {
-    ...fixture, first, second, third, account, restart,
+    ...fixture, first, second, account, restart,
     list: (root: string, name = 'library.json') => path.join(account(root), 'projects', 'v1', name),
     async draw(prompt: string): Promise<CanvasTurn> {
       state.time += 60_000
@@ -54,7 +54,6 @@ async function twoDisks() {
       const [turns, assets] = [await page.service.listTurns({ place: 'image' }), await page.service.listAssets({ limit: 50 })]
       return { turns: dataOf(turns).map(({ prompt, outputs }) => `${prompt} ${outputs[0].status}`), assets: dataOf(assets).assets.map(({ title }) => title) }
     },
-    unplug: (root: string) => fs.promises.rename(root, root + '-away'),
     plug: (root: string) => fs.promises.rename(root + '-away', root),
     async lose(root: string, next: string) {
       await fs.promises.rename(root, root + '-away')
@@ -100,5 +99,68 @@ describe('going back to a folder whose disk was away', () => {
     expect((await f.draw('新画的')).outputs[0].status).toBe('done')
     expect(await f.shown()).toEqual({ turns: ['没查清的 unconfirmed', '新画的 done'], assets: ['新画的'] })
     expect(f.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows the works of both folders, each once', async () => {
+    const f = await twoDisks()
+    await f.draw('旧一')
+    f.relay.mockRejectedValueOnce(lost())
+    await f.draw('旧的没查清')
+    await f.draw('旧二')
+    await f.lose(f.first, f.second)
+    await f.draw('新一')
+    await f.draw('新二')
+    expect(await f.shown()).toEqual({ turns: ['新一 done', '新二 done'], assets: ['新二', '新一'] })
+    await f.plug(f.first)
+    await f.restart()
+    await f.move(f.first)
+    const both = { turns: ['旧一 done', '旧的没查清 unconfirmed', '旧二 done', '新一 done', '新二 done'], assets: ['新二', '新一', '旧二', '旧一'] }
+    expect(await f.shown()).toEqual(both)
+    const page = dataOf(await f.service.listAssets({ limit: 50 }))
+    for (const { assetId } of page.assets) expect(await f.service.getAssetImage({ assetId, size: 'thumbnail' })).toMatchObject({ ok: true })
+    // What the version before the last change was, stays one that knows nearly everything.
+    expect(readJson(f.list(f.first, 'library.json.bak')).assets).toHaveLength(2)
+    // Back and forth once more: nothing twice, nothing gone.
+    await f.move(f.second)
+    await f.move(f.first)
+    expect(await f.shown()).toEqual(both)
+    expect(f.relay).toHaveBeenCalledTimes(5)
+  })
+
+  it('does not bring back what was put away, and undoing it still works', async () => {
+    const f = await twoDisks()
+    await f.draw('旧一')
+    await f.draw('旧的不要了')
+    const [unwanted] = dataOf(await f.service.listAssets({ limit: 50 })).assets
+    dataOf(await f.service.removeAsset({ assetId: unwanted.assetId }))
+    await f.lose(f.first, f.second)
+    await f.draw('新的不要了')
+    dataOf(await f.service.removeAsset({ assetId: dataOf(await f.service.listAssets({ limit: 50 })).assets[0].assetId }))
+    await f.draw('新一')
+    await f.plug(f.first)
+    await f.restart()
+    await f.move(f.first)
+    expect((await f.shown()).assets).toEqual(['新一', '旧一'])
+    dataOf(await f.service.restoreAsset({ assetId: unwanted.assetId }))
+    expect((await f.shown()).assets).toEqual(['新一', '旧的不要了', '旧一'])
+  })
+
+  it('goes on with the list that can be read when the other one cannot, and keeps both', async () => {
+    const f = await twoDisks()
+    await f.draw('旧一')
+    await f.draw('旧二')
+    const bad = { library: '{"version":1,"assets":[', turns: JSON.stringify({ version: 99, everything: 'else' }) }
+    for (const name of ['library.json', 'library.json.bak']) fs.writeFileSync(f.list(f.first, name), bad.library)
+    await f.lose(f.first, f.second)
+    await f.draw('新一')
+    fs.writeFileSync(f.list(f.second, 'turns-image.json'), bad.turns)
+    await f.plug(f.first)
+    await f.restart()
+    await f.move(f.first)
+    expect(await f.shown()).toEqual({ turns: ['旧一 done', '旧二 done'], assets: ['新一'] })
+    await f.draw('接着画')
+    expect(await f.shown()).toEqual({ turns: ['旧一 done', '旧二 done', '接着画 done'], assets: ['接着画', '新一'] })
+    const beside = filesIn(path.dirname(f.list(f.first)), /\.kept-/)
+    expect(beside.map((name) => fs.readFileSync(f.list(f.first, name), 'utf8'))).toEqual([bad.library, bad.turns])
   })
 })

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { readDirectoryEntries } from './bounded-directory'
 import { copyBoundedFileExclusive, readBoundedFileDigest } from './bounded-file'
+import { asideListName, combineCanvasList, findSharedLists, type ListSide } from './canvas-projects/canvas-list-merge'
 import { readDiskSpace } from './disk-space'
 import { isRealmRecord } from './realm-account'
 import { readRecoveryState, RecoveryBusy, requireEvidence, type RecoverySession } from './recovery-account'
@@ -21,7 +22,7 @@ import {
   assertMediaRootBackup, findMediaRootDirectories, mediaRootJsonLimit, mediaRootManifestDocument, mediaRootTableDocument,
   parseMediaRootManifest, readMediaRootDocument, readMediaRootTable, type MediaRootManifest, type MediaRootTable,
 } from './media-root-registry'
-import { localPathPresentSync } from './safe-local-data'
+import { localPathPresentSync, writeAtomicSafeBinaryFile } from './safe-local-data'
 
 /** What an account folder may hold. Anything else there is not ours to interpret and stays where it is. */
 const CONTENT_DIRECTORIES = ['projects', 'drafts', 'assets', 'copies', 'recovered', 'requests', 'stash']
@@ -304,13 +305,68 @@ function isBackupOfPresent(file: string, present: ReadonlySet<string>): boolean 
   return present.has(main) || present.has(main.replace(/(^|\/)\.([^/]+)$/, '$1$2'))
 }
 
+interface CombinedLists {
+  /** Files of lists that both folders have. The other folder's own never go along under these names. */
+  shared: Set<string>
+  /** Those of them in the folder that stays in use whose content is replaced by one below. */
+  replaced: Set<string>
+  /** In the order they have to appear. The source is a file to copy, or the content itself. */
+  files: { path: string; bytes: number; source: string | Buffer }[]
+}
+
+/**
+ * The lists of works and of orders that both folders have (canvas-list-merge.ts). They become one instead of one
+ * taking the place of the other, and what cannot be put together stays beside it as it is. Only reads. The answer
+ * depends on nothing but both folders, so asking again after a power cut gives the same files.
+ */
+async function combineLists(
+  folders: Record<ListSide, { directory: string; files: SourceListing['files'] }>, assertCurrent: () => void,
+  readKept: <T>(work: () => Promise<T>) => Promise<T> = (work) => work(),
+): Promise<CombinedLists> {
+  const [kept, other] = [folders.kept, folders.other].map(({ files }) => new Map(files.map((file) => [file.path, file.bytes])))
+  const sizes = { kept, other }
+  const readSide = <T>(side: ListSide, work: () => Promise<T>) => side === 'kept' ? readKept(work) : work()
+  const at = (side: ListSide, file: string) => path.join(folders[side].directory, file)
+  const parted = await readKept(async () => fs.lstatSync(at('kept', 'manifest.json')).mtimeMs)
+  const combined: CombinedLists = { shared: new Set(), replaced: new Set(), files: [] }
+  for (const file of findSharedLists(kept.keys(), other.keys())) {
+    combined.shared.add(file).add(file + '.bak')
+    const list = await combineCanvasList(file, {
+      size: (side, name) => sizes[side].get(name),
+      read: (side, name, maximum) => readSide(side, async () => {
+        const content = await readRecoveryFile(at(side, name), maximum)
+        assertCurrent()
+        requireEvidence(content)
+        return content
+      }),
+    }, parted)
+    if (list?.aside) {
+      const { side, file: name } = list.aside
+      const bytes = sizes[side].get(name) ?? unverifiable()
+      const { sha256 } = await readSide(side, () => readBoundedFileDigest(at(side, name), Math.max(bytes, 1), LABEL, 0, {
+        originalPath: true, assertCurrent,
+      }))
+      const aside = asideListName(file, sha256)
+      if (!kept.has(aside) && !other.has(aside)) combined.files.push({ path: aside, bytes, source: at(side, name) })
+    }
+    if (list?.text === undefined) continue
+    combined.replaced.add(file).add(file + '.bak')
+    for (const [name, text] of [[file + '.bak', list.previous], [file, list.text]] as const) {
+      if (text === undefined) continue
+      const source = Buffer.from(text)
+      combined.files.push({ path: name, bytes: source.length, source })
+    }
+  }
+  return combined
+}
+
 /** What the folder being returned to still has, and the one in use never got. */
 async function listReturning(
-  session: RecoverySession, context: Pick<MoveContext, 'transaction' | 'custom'>, to: MediaRootManifest,
+  session: RecoverySession, context: Pick<MoveContext, 'transaction' | 'custom' | 'source'>, to: MediaRootManifest,
   current: SourceListing, rows: readonly NextRow[], lost: readonly string[], assertCurrent: () => void,
-): Promise<{ directory: string; files: SourceListing['files']; rows: NextRow[]; differing: number }> {
+): Promise<{ directory: string; files: SourceListing['files']; rows: NextRow[]; differing: number; lists: CombinedLists }> {
   const { live: directory } = targetPaths(session, context.custom, context.transaction.transactionId)
-  const nothing = { directory, files: [], rows: [], differing: 0 }
+  const nothing = { directory, files: [], rows: [], differing: 0, lists: { shared: new Set<string>(), replaced: new Set<string>(), files: [] } }
   if (!recoveryDirectoryExists(directory) || !recoveryDirectoryExists(objectIndex(directory))) return nothing
   const manifest = parseMediaRootManifest(await readMediaRootDocument(path.join(directory, 'manifest.json'), assertCurrent), session.owner)
   if (manifest?.rootId !== to.rootId) return nothing
@@ -333,7 +389,12 @@ async function listReturning(
     if (row ? !row.deleted && (whole || row.bytes === file.bytes) : whole) files.push(file)
     else if (row && !row.deleted) differing++
   }
-  return { directory, files, rows: extraRows, differing }
+  // After an ordinary move the lists in use already know everything the older ones do, and what they lack was removed.
+  const lists = whole && context.source !== null
+    ? await combineLists({ kept: { directory: context.source, files: current.files }, other: { directory, files: older.files } },
+      assertCurrent, (work) => reading(session, work))
+    : nothing.lists
+  return { directory, files: files.filter((file) => !lists.shared.has(file.path)), rows: extraRows, differing, lists }
 }
 
 /** Every catalogue row with its exact content, so that a later look can tell whether the app ever wrote there. */
@@ -473,6 +534,18 @@ async function copyVerified(
     refuse('有文件复制后核对不一致，已停止搬家。原来的文件夹照常可用。')
   }
   return expected.sha256
+}
+
+/** Writes a list that was put together, and reads it back before anything relies on it. */
+async function writeVerified(content: Buffer, target: string, assertCurrent: () => void): Promise<string> {
+  ensureRecoveryDirectory(path.dirname(target))
+  assertRecoveryPath(target)
+  await writeAtomicSafeBinaryFile(target, content, LABEL, { beforeReplace: assertCurrent })
+  const written = await readBoundedFileDigest(target, Math.max(content.length, 1), LABEL, 0, { originalPath: true, assertCurrent })
+  if (written.sha256 !== createHash('sha256').update(content).digest('hex')) {
+    refuse('有文件写好后核对不一致，已停止搬家。原来的文件夹照常可用。')
+  }
+  return written.sha256
 }
 
 function listDigest(files: readonly ListedFile[]): string {
@@ -656,33 +729,29 @@ async function buildStage(context: MoveContext): Promise<{
   const returning = await listReturning(session, context, to, listing, rows, lost, assertCurrent)
   for (const row of returning.rows) if (!row.deleted) saved.set(row.relativePath, row)
   assertUnchanged(returning.files)
-  await removeOutdated(stage, [...listing.files, ...returning.files], assertCurrent)
-  const totalBytes = listing.bytes + returning.files.reduce((total, file) => total + file.bytes, 0)
-  const progress = { files: 0, totalFiles: listing.files.length + returning.files.length, bytes: 0, totalBytes }
+  const { lists } = returning
+  const copies = [
+    ...listing.files.filter((file) => !lists.replaced.has(file.path)).map((file) => ({ ...file, source: path.join(source ?? unverifiable(), file.path) })),
+    // Their own disk is the one being written to, so an error there is not the old folder's.
+    ...returning.files.map((file) => ({ ...file, source: path.join(returning.directory, file.path) })),
+    ...lists.files,
+  ]
+  await removeOutdated(stage, copies, assertCurrent)
+  const totalBytes = copies.reduce((total, file) => total + file.bytes, 0)
+  const progress = { files: 0, totalFiles: copies.length, bytes: 0, totalBytes }
   options.onProgress?.({ ...progress })
   const files: ListedFile[] = []
   const folders = new Set<string>()
-  for (const file of listing.files) {
+  for (const { path: name, bytes, source: from } of copies) {
     assertCurrent()
-    const target = path.join(stage, file.path)
-    if (source === null) unverifiable()
-    const sha256 = await copyVerified(path.join(source, file.path), file.path, target, file.bytes, assertCurrent)
-    assertUnchanged([{ ...file, sha256 }])
+    const target = path.join(stage, name)
+    const sha256 = typeof from === 'string' ? await copyVerified(from, name, target, bytes, assertCurrent)
+      : await writeVerified(from, target, assertCurrent)
+    assertUnchanged([{ path: name, bytes, sha256 }])
     folders.add(path.dirname(target))
-    files.push({ ...file, sha256 })
+    files.push({ path: name, bytes, sha256 })
     progress.files++
-    progress.bytes += file.bytes
-    options.onProgress?.({ ...progress })
-  }
-  // Their own disk is the one being written to, so an error there is not the old folder's.
-  for (const file of returning.files) {
-    const target = path.join(stage, file.path)
-    const sha256 = await copyVerified(path.join(returning.directory, file.path), file.path, target, file.bytes, assertCurrent)
-    assertUnchanged([{ ...file, sha256 }])
-    folders.add(path.dirname(target))
-    files.push({ ...file, sha256 })
-    progress.files++
-    progress.bytes += file.bytes
+    progress.bytes += bytes
     options.onProgress?.({ ...progress })
   }
   rows.push(...returning.rows)
@@ -795,8 +864,8 @@ async function enterRows(session: RecoverySession, older: string, account: strin
 /**
  * After a new installation the customer first went on with an older folder and
  * then points at the one it had been moved to. What was made in the older one
- * since then goes along: its rows, and its files that the newer one never had.
- * Only adds. Caller holds the locks of the older folder and of the inbox.
+ * since then goes along: its rows, its files that the newer one never had, and
+ * what its lists say. Only adds. Caller holds the locks of the older folder and of the inbox.
  */
 export async function carryIntoNewerRoot(session: RecoverySession, older: string, newer: string, to: MediaRootManifest): Promise<void> {
   const [from, target] = [older, newer].map((custom) => path.join(custom, accountScope(session)))
@@ -807,15 +876,25 @@ export async function carryIntoNewerRoot(session: RecoverySession, older: string
 
 async function carry(session: RecoverySession, from: string, target: string, to: MediaRootManifest): Promise<void> {
   const since = fs.statSync(path.join(target, 'manifest.json')).mtimeMs
-  const present = new Set((await listSource(target, session.assertCurrent)).files.map((file) => file.path))
-  for (const file of (await listSource(from, session.assertCurrent)).files) {
-    const source = path.join(from, file.path)
-    if (present.has(file.path) || isBackupOfPresent(file.path, present) || fs.lstatSync(source).mtimeMs <= since) continue
+  const { files: current } = await listSource(target, session.assertCurrent)
+  const present = new Set(current.map((file) => file.path))
+  const later = (await listSource(from, session.assertCurrent)).files.filter((file) => fs.lstatSync(path.join(from, file.path)).mtimeMs > since)
+  const lists = await combineLists({ kept: { directory: target, files: current }, other: { directory: from, files: later } }, session.assertCurrent)
+  const add = async (file: { path: string; bytes: number }, source: string) => {
     const destination = path.join(target, file.path)
     const part = path.join(path.dirname(destination), randomUUID() + '.part')
     await copyVerified(source, file.path, part, file.bytes, session.assertCurrent)
     if (localPathPresentSync(destination)) unverifiable()
     fs.renameSync(part, destination)
+  }
+  for (const file of later) {
+    if (present.has(file.path) || isBackupOfPresent(file.path, present) || lists.shared.has(file.path)) continue
+    await add(file, path.join(from, file.path))
+  }
+  // Last, so that a list never names a work that is not there yet. Each one is replaced in one step.
+  for (const { source, ...file } of lists.files) {
+    if (typeof source === 'string') await add(file, source)
+    else await writeVerified(source, path.join(target, file.path), session.assertCurrent)
   }
   await enterRows(session, from, target, to)
 }
