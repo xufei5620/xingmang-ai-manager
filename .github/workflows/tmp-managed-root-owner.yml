@@ -1,4 +1,4 @@
-# 临时：核软件装工具用的公共文件夹在 Windows 上归谁、重开后为什么不认，核完就删
+# 临时：核装工具的公共文件夹被谁改了权限，核完就删
 name: tmp managed root owner
 on:
   push:
@@ -6,9 +6,39 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
+  vendor-orca-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install vendor/orca isolated dependencies
+        working-directory: vendor/orca
+        timeout-minutes: 10
+        run: npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts
+      - name: Build and verify declouded dist-orca/main bundle
+        timeout-minutes: 5
+        run: |
+          npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs
+          node scripts/ensure-orca-workbench.cjs
+          git diff --exit-code -- vendor/orca/pnpm-lock.yaml vendor/orca/pnpm-workspace.yaml vendor/orca/package.json
+      - name: Upload built Orca workbench runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    needs: vendor-orca-build
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -16,6 +46,62 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - run: npm ci --ignore-scripts --registry=https://registry.npmjs.org/
-      - run: node node_modules/typescript/bin/tsc -p tsconfig.electron.json
-      - run: node e2e/tmp-managed-root-owner.mjs
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org/
+      - name: Restore the Electron download for this version
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/electron/package.json') }}
+      - name: Install the Electron binary the walk drives
+        timeout-minutes: 20
+        run: node scripts/ci-ensure-electron-binary.cjs
+      - name: Stamp the test version
+        shell: bash
+        run: |
+          npm pkg set "version=0.9.$GITHUB_RUN_NUMBER"
+          echo "VERSION=0.9.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
+      - run: npm run compile
+        env:
+          XINGMANG_UI: '1.0'
+      - name: Build the unsigned NSIS test installer (never publishes)
+        run: npx --no-install electron-builder --config electron-builder.config.cjs --win --x64 --publish never
+        env:
+          XINGMANG_LOCAL_BUILD: '0'
+          XINGMANG_UNSIGNED_RELEASE: '1'
+          XINGMANG_TESTING_BUILD: '1'
+          XINGMANG_UI: '1.0'
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - run: node scripts/verify-packaged-hardening.cjs release/win-unpacked
+      # 对话那一步用真的命令行工具问假账号站，装的是客户默认装到的那一版。旁边放一份 node，
+      # 免得先找到机器自带的别的工具。
+      - name: Install the command line tools the chat step talks through
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          packages=$(node -p "const v = require('./dist-electron/cli-verified-versions.js').cliVerifiedVersions; '@openai/codex@' + v.codex.recommended.version + ' @anthropic-ai/claude-code@' + v.claude.recommended.version")
+          npm install -g --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$RUNNER_TEMP/walk-tools" $packages
+          cp "$(node -p process.execPath)" "$RUNNER_TEMP/walk-tools/"
+          # npm 装的 claude.exe 是个硬链接。runner 是管理员，星芒这时不认用户目录里的硬链接程序
+          # （trusted-native-cli.ts，不能放宽）；客户在星芒里装的在受保护的目录，碰不到这一条。
+          # 换成单独一份再测。
+          claude="$RUNNER_TEMP/walk-tools/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+          cp "$claude" "$claude.single"
+          mv -f "$claude.single" "$claude"
+      - name: Keep the launched client off the production servers
+        run: node scripts/ci-block-production-hosts.cjs
+      - name: Walk while watching the folder
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File e2e/tmp-managed-root-watch.ps1 > watch.txt 2>&1 &
+          node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require login,storage,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh || true
+          sleep 5
+          echo "== 公共文件夹怎么变的"
+          cat watch.txt
+          echo "== 重开以后"
+          node e2e/tmp-managed-root-owner.mjs again
