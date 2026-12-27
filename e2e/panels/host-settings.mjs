@@ -209,6 +209,7 @@ function installFakeBridge() {
           install: record('install', async () => ok({ started: true })),
           subscribe: listen('updates'),
         },
+        bots: { subscribe: quiet, getOverview: async () => ok((await import('/xingmang/panels/fixtures/bots.ts')).emptyOverview) },
       }),
     },
   }
@@ -482,6 +483,55 @@ export default function register({ check, open, visit }) {
     await page.getByRole('dialog', { name: '退出登录' }).getByRole('button', { name: '退出登录' }).click()
     await settings(page).waitFor({ state: 'detached' })
     assert.equal((await called(page, 'logout')).length, 1)
+  })
+
+  check('leaving for good from the settings also asks about the page underneath, once per place', async (page) => {
+    await openHost(page, { domains: ['avatars', 'bots', 'settings', 'updates'], failedDomains: ['access'] })
+    await page.getByRole('button', { name: /^Bot/ }).first().click()
+    const description = page.getByRole('textbox', { name: '描述 Bot 的任务' })
+    await description.fill('每周五把三张销售表合成一份')
+    const question = page.getByRole('dialog', { name: '有没保存的内容' })
+    const keep = async () => {
+      await question.getByRole('button', { name: '继续编辑' }).click()
+      await question.waitFor({ state: 'detached' })
+    }
+    const drop = async (text) => {
+      await question.getByText(text).waitFor()
+      await readTheQuestion(page)
+      await question.getByRole('button', { name: '不保存' }).click()
+    }
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    // 只关设置，底下那一页还在，不问。
+    await settings(page).getByRole('button', { name: '关闭', exact: true }).click()
+    await settings(page).waitFor({ state: 'detached' })
+    assert.equal(await question.count(), 0)
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '设置' }).click()
+
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    const leaving = [['账号资料', '退出登录'], ['版本更新', '重启更新'], [/API Key/, '重新打开星芒']]
+    for (const [section, button] of leaving) {
+      await settings(page).getByRole('button', { name: section }).first().click()
+      await settings(page).getByRole('button', { name: button, exact: true }).click()
+      await question.getByText('Bot 的描述还没保存').waitFor()
+      await keep()
+    }
+    for (const name of ['logout', 'install', 'restartApp']) assert.deepEqual(await called(page, name), [], name)
+
+    // 设置里也写了一半：两处各问一次，都答应了才走。
+    await settings(page).getByRole('button', { name: '对话偏好', exact: true }).click()
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    await page.getByRole('dialog', { name: '自定义指令' }).getByRole('textbox', { name: '自定义指令' }).fill('回答尽量简洁')
+    await page.keyboard.press('Escape')
+    await settings(page).getByRole('button', { name: '版本更新' }).click()
+    await settings(page).getByRole('button', { name: '重启更新' }).click()
+    await drop('自定义指令还没保存')
+    await drop('Bot 的描述还没保存')
+    await question.waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'install')).length, 1)
+    // 没真的走成，写的字都还在。
+    assert.equal(await description.inputValue(), '每周五把三张销售表合成一份')
   })
 
   check('changing an appearance setting applies it to the window', async (page) => {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { UiResult } from '../../../../core/common'
 import type { UiUpdateSnapshot, UiUpdateState } from '../../../../core/updates-contract'
 import { UpdatePage, type UpdateState } from '../../../pages/settings/UpdatePage'
+import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, type Loaded } from '../use-loaded'
 import { SettingsState } from './SettingsState'
@@ -25,6 +26,7 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
   const { updates } = domains
   const [update, setUpdate] = useState<Loaded<UiUpdateSnapshot>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  const leave = useLeaveGuard()
   const { data: settings, retry: retrySettings, change } = useSettings(domains.settings, showToast)
 
   useEffect(() => {
@@ -71,7 +73,7 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
       installNote={update.value.installNote}
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
-      onRestart={() => void start(() => updates.install())}
+      onRestart={() => leave(() => void start(() => updates.install()))}
       onPreferencesChange={({ checkOnStart, downloadAutomatically }) => change({
         ...(checkOnStart !== undefined ? { checkUpdatesOnStart: checkOnStart } : {}),
         ...(downloadAutomatically !== undefined ? { downloadUpdatesAutomatically: downloadAutomatically } : {}),

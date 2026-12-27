@@ -16,7 +16,7 @@ import type { MessageTarget } from '../../core/messages-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
-import { UnsavedTextProvider, useUnsavedTextGuard } from '../pages/shared/unsaved-text'
+import { joinLeaveGuards, UnsavedTextProvider, useUnsavedTextGuard } from '../pages/shared/unsaved-text'
 import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
 import { teamworkCard } from '../pages/app-center/app-presentation'
 import { FeatureUnavailable, unavailableAdvice } from '../pages/error/FeatureUnavailable'
@@ -149,6 +149,8 @@ export function HostApp(props: HostAppProps) {
   /** 写了一半的字：页面上的和设置里的分开问。 */
   const pageText = useUnsavedTextGuard()
   const settingsText = useUnsavedTextGuard()
+  /** 设置里的「退出登录」「重启更新」会把底下那一页也带走，两处都问。只关设置、换页面的各问各的。 */
+  const [leavingText] = useState(() => joinLeaveGuards(settingsText.tracker, pageText.tracker))
   const accountRef = useRef<HTMLButtonElement>(null)
   const agentsRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
@@ -292,6 +294,10 @@ export function HostApp(props: HostAppProps) {
   }
 
   function restartApp(): void {
+    leavingText.guard(restartNow)
+  }
+
+  function restartNow(): void {
     void activeBridge?.window.restartApp()
       .then((result) => { if (!result.ok) notify(result.error.customerMessage) })
       .catch(() => notify('星芒暂时无法重新打开，请完全退出后再打开'))
@@ -463,7 +469,7 @@ export function HostApp(props: HostAppProps) {
   }
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
-    <UnsavedTextProvider tracker={settingsText.tracker}><HostSettingsDialog
+    <UnsavedTextProvider tracker={leavingText}><HostSettingsDialog
       pages={settingsPages}
       open={openSettings}
       authenticated={hostState.authenticated}
