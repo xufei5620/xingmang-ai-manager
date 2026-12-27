@@ -194,6 +194,7 @@ describe('teamwork when the update was not installed', () => {
   /** 做事的第一轮写完文件就停在那里，等准备退出来停它；后面的照常做完。 */
   async function startWorking() {
     let works = 0
+    let written = 0
     const f = fixture(async (turn) => {
       const { text } = turn.input
       if (text.startsWith('请把下面这件事拆成')) return finish(turn, plan)
@@ -201,14 +202,17 @@ describe('teamwork when the update was not installed', () => {
       if (text.startsWith('几项任务都结束了')) return finish(turn, { summary: ['完成。'] })
       const nth = works += 1
       const answer = await turn.askApproval({ writeTargets: [{ absolutePath: file, change: 'create' }] })
-      if (answer?.decision === 'allow-once') fs.writeFileSync(file, `第 ${nth} 遍`)
+      if (answer?.decision === 'allow-once') {
+        fs.writeFileSync(file, `第 ${nth} 遍`)
+        written = nth
+      }
       if (nth > 1) finish(turn, { summary: '写好了' })
     })
     const file = path.join(folder, '甲.md')
     expect(await f.teamwork.service.create(request)).toMatchObject({ ok: true })
     const { teamworkId, revision } = await f.until('awaiting-start')
     await f.teamwork.service.start({ teamworkId, revision })
-    await vi.waitFor(() => expect(fs.existsSync(file)).toBe(true))
+    await vi.waitFor(() => expect(written).toBe(1), { timeout: 5_000 })
     expect(f.chats.turns).toHaveLength(2)
     return { ...f, file, teamworkId }
   }

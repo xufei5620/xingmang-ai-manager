@@ -114,13 +114,18 @@ interface LiveRound {
   readonly sessionId: string
   text: string
   readonly granted: Map<string, GrantedAction>
+  /** 对话那边最后说的：工具关掉了没有。还没说的没有这一项。 */
+  toolClosed?: boolean
 }
 
 /** 叫停了、却没能确认关掉的工具。 */
 interface UnclosedTool {
   readonly holder: string
   readonly teamworkId: string
+  readonly roundId: string
   readonly lease: UiAccountLease
+  /** 告诉过客户没有。 */
+  told: boolean
   timer: NodeJS.Timeout | null
 }
 
@@ -234,6 +239,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   const loadedOwners = new Map<string, Promise<void>>()
   const queues = new Map<string, Promise<unknown>>()
   const lives = new Map<string, LiveRound>()
+  /** 从上面那张表里拿掉了、正在等对话那边回话的。 */
+  const stopping = new Map<string, LiveRound>()
   const approvals = new Map<string, PendingApproval>()
   const questions = new Map<string, PendingQuestion>()
   /** 正停着等客户的那几组：是哪一次、在等哪几件。运行到一半的重新打开就算停止，不用存。 */
@@ -404,7 +411,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   /** 收尾和停下时把开过的都关掉，要接着做时再按编号接回来。 */
   function closeSessions(team: StoredTeamwork): void {
-    for (const [sessionId, { teamworkId, lease }] of sessions) if (teamworkId === team.teamworkId) closeSession(sessionId, lease)
+    for (const [sessionId, { teamworkId, lease }] of sessions) {
+      if (teamworkId !== team.teamworkId) continue
+      // 准备退出时关也没人答。这头先断开的话，工具关没关掉的那一声就再也听不到了。
+      if (suspended && unclosed.has(sessionId)) continue
+      closeSession(sessionId, lease)
+    }
   }
 
   // ---- 发一轮 ----
@@ -643,9 +655,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   async function stopSession(team: StoredTeamwork, live: LiveRound): Promise<void> {
+    stopping.set(live.sessionId, live)
     const result = await withTimeout(agents.stop({ lease: live.lease, sessionId: live.sessionId }), stopTimeoutMs)
+    stopping.delete(live.sessionId)
     // 没法证明工具关掉了，它就还可能在改文件：照实告诉客户，不说成已经停好。
-    if (!result?.toolClosed) noteUnclosed(team, live)
+    // 准备退出时对话已经先停了，叫停一律不答，工具其实是它自己在关。这时说「未能确认」多半是错的，
+    // 先只占着文件；等它说了、或者撤回以后问过了，真没关掉再说。
+    if (!result?.toolClosed && !live.toolClosed) noteUnclosed(team, live, !suspended || live.toolClosed === false)
   }
 
   /** 停住一轮。停之前先把它从表里拿掉，晚到的请求一律不认。 */
@@ -1308,7 +1324,20 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   // ---- 三家传回来的事 ----
 
+  /** 叫停没有人答的，工具关没关掉以这一轮最后来的这一声为准。 */
+  function noteEnding({ sessionId, roundId, toolClosed }: Extract<AgentEvent, { type: 'round-completed' | 'round-failed' }>): void {
+    for (const live of [lives.get(sessionId), stopping.get(sessionId)]) if (live?.round.roundId === roundId) live.toolClosed = toolClosed
+    const entry = unclosed.get(sessionId)
+    if (entry?.roundId !== roundId) return
+    void enqueue(entry.teamworkId, async () => {
+      if (unclosed.get(sessionId) !== entry) return
+      if (toolClosed) forgetUnclosed(sessionId)
+      else await tellUnclosed(entry)
+    }).catch((error) => report('teamwork-close-check-failed', error))
+  }
+
   function receive(event: AgentEvent): void {
+    if (event.type === 'round-completed' || event.type === 'round-failed') noteEnding(event)
     const live = lives.get(event.sessionId)
     if (!live || live.round.roundId !== event.roundId) {
       // 已经停掉的一轮还来要权限：一律拒绝，不留着让它等。
@@ -1352,7 +1381,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         await commit(team)
       } else if (event.type === 'round-completed' && (event.toolClosed || !mayWrite(live))) await finishRound(team, live, event.text)
       else {
-        if (!event.toolClosed && mayWrite(live)) noteUnclosed(team, live)
+        if (!event.toolClosed && mayWrite(live)) noteUnclosed(team, live, true)
         await retire(team, live)
         const task = taskOf(team, live.round.taskId)
         // 答应过改文件、跑命令的，不管工具怎么说都算做过事。
@@ -1382,15 +1411,29 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
    * A tool that was told to stop but never confirmed it may still be writing. Its files stay
    * reserved until it is known to be gone, or until the customer has looked and says go on.
    */
-  function noteUnclosed(team: StoredTeamwork, live: LiveRound): void {
-    addEntry(team, { kind: 'notice', icon: 'kept', text: unclosedNotice })
+  function noteUnclosed(team: StoredTeamwork, live: LiveRound, told: boolean): void {
+    if (told) addEntry(team, { kind: 'notice', icon: 'kept', text: unclosedNotice })
     const task = taskOf(team, live.round.taskId)
     if (!task || !mayWrite(live)) return
     forgetUnclosed(live.sessionId)
-    const entry: UnclosedTool = { holder: holderOf(team, task), teamworkId: team.teamworkId, lease: live.lease, timer: null }
+    const entry: UnclosedTool = { holder: holderOf(team, task), teamworkId: team.teamworkId, roundId: live.round.roundId, lease: live.lease, told, timer: null }
     unclosed.set(live.sessionId, entry)
     recorder.setMayStillWrite(team.teamworkId, true)
     scheduleCloseCheck(live.sessionId, entry, 0)
+  }
+
+  async function tellUnclosed(entry: UnclosedTool): Promise<void> {
+    const team = teams.get(entry.teamworkId)
+    if (entry.told || !team) return
+    entry.told = true
+    addEntry(team, { kind: 'notice', icon: 'kept', text: unclosedNotice })
+    await commit(team)
+  }
+
+  /** 以后再也问不到了：还没弄清楚的，照实说。 */
+  async function tellAllUnclosed(): Promise<void> {
+    await Promise.all([...unclosed.values()].filter(({ told }) => !told)
+      .map((entry) => enqueue(entry.teamworkId, () => tellUnclosed(entry)).catch((error) => report('teamwork-close-check-failed', error))))
   }
 
   function scheduleCloseCheck(sessionId: string, entry: UnclosedTool, attempt: number): void {
@@ -1399,14 +1442,18 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     entry.timer = setTimeout(() => {
       // 跟这一组的发送排同一条队：同一个对话正在跑新的一轮时，不能把它停掉。
       void enqueue(entry.teamworkId, async () => {
-        if (unclosed.get(sessionId) !== entry) return
+        // 准备退出时对话那边一律不答，问了等于没问。撤回以后 resume 会从头再问。
+        if (unclosed.get(sessionId) !== entry || suspended) return
         // 重新登录过的，要用现在这次登录去问，旧的会被拒绝。
         const current = options.getLease()
         const lease = current && ownerKey(current) === ownerKey(entry.lease) ? current : entry.lease
-        const result = lives.has(sessionId) ? null : await withTimeout(agents.stop({ lease, sessionId }), stopTimeoutMs)
+        const busy = lives.has(sessionId)
+        const result = busy ? null : await withTimeout(agents.stop({ lease, sessionId }), stopTimeoutMs)
         if (unclosed.get(sessionId) !== entry) return
-        if (result?.toolClosed) forgetUnclosed(sessionId)
-        else scheduleCloseCheck(sessionId, entry, attempt + 1)
+        if (result?.toolClosed) return forgetUnclosed(sessionId)
+        scheduleCloseCheck(sessionId, entry, attempt + 1)
+        // 问到一半又准备退出的，这次没答不算数。
+        if (!busy && !suspended) await tellUnclosed(entry)
       }).catch((error) => report('teamwork-close-check-failed', error))
     }, delays[Math.min(attempt, delays.length - 1)])
     entry.timer.unref()
@@ -1999,6 +2046,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     async handleAccountChange() {
       leaving = leaving.then(async () => {
         await stopEverything('stopped-by-customer')
+        await tellAllUnclosed()
         teams.clear()
         leases.clear()
         loadedOwners.clear()
@@ -2014,12 +2062,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     },
     resume() {
       suspended = false
-      // 停着的时候对话那边一律不答，问了等于没问。现在从头再问，关掉了的就把文件放开，不等下一次。
+      // 停着的时候一次都没问。现在从头问，关掉了的就把文件放开。
       for (const [sessionId, entry] of unclosed) scheduleCloseCheck(sessionId, entry, 0)
     },
     async dispose() {
       suspended = true
       await stopEverything(quitReason)
+      await tellAllUnclosed()
       for (const sessionId of [...unclosed.keys()]) forgetUnclosed(sessionId)
       unsubscribe()
       listeners.clear()

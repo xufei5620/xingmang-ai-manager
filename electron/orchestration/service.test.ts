@@ -1185,14 +1185,16 @@ describe('teamwork while the app gets ready to quit', () => {
       work: async (turn) => { await writeFile(turn, '甲.md', '写了一半') },
     }), { closeCheckDelaysMs: [20, 60_000] })
     const { teamworkId } = await start(world)
-    await until(world, () => read('甲.md') !== null)
+    await until(world, () => fs.existsSync(at('甲.md')))
     await settle()
     const preview = () => world.rollback.domain.previewRollback({ taskId: teamworkId, scope: 'whole-task' })
     world.control.toolCloses = false
     await world.service.suspend()
     await world.service.suspend()
-    // 停着的时候问过一次，没关掉。下一次本来要等一分钟。
+    // 停着的时候问了也没人答，就不问。
+    const before = world.stops.length
     await settle()
+    expect(world.stops).toHaveLength(before)
     expect(await preview()).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
     world.control.toolCloses = true
     world.service.resume()
@@ -1202,6 +1204,93 @@ describe('teamwork while the app gets ready to quit', () => {
     await settle()
     expect(world.stops).toHaveLength(asked)
     expect(rounds(world, 'work')).toHaveLength(1)
+  })
+
+  describe('and nobody answers whether the tool was closed', () => {
+    const notice = '未能确认程序已完全停止，继续前请先查看文件。'
+
+    function notices({ entries }: TeamworkSnapshot): number {
+      return entries.filter((entry) => entry.kind === 'notice' && entry.text === notice).length
+    }
+
+    async function quitWhileWriting(closeCheckDelaysMs = [60_000]) {
+      const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { work: async (turn) => { await writeFile(turn, '甲.md', '写了一半') } }), { closeCheckDelaysMs })
+      const { teamworkId } = await start(world)
+      await until(world, () => fs.existsSync(at('甲.md')))
+      await settle()
+      world.control.toolCloses = false
+      await world.service.suspend()
+      const [{ sessionId, roundId }] = rounds(world, 'work')
+      return {
+        world,
+        isHeld: async () => !(await world.rollback.domain.previewRollback({ taskId: teamworkId, scope: 'whole-task' })).ok,
+        end: (toolClosed: boolean) => world.emit({ type: 'round-failed', sessionId, roundId, failure: 'tool-exited', hasProgress: true, toolClosed }),
+      }
+    }
+
+    it('says nothing and gives the files back once the chat reports that it was', async () => {
+      const { world, isHeld, end } = await quitWhileWriting()
+      expect(notices(await current(world))).toBe(0)
+      expect(await isHeld()).toBe(true)
+      end(true)
+      await settle()
+      expect(await isHeld()).toBe(false)
+      world.service.resume()
+      await settle()
+      expect(notices(await current(world))).toBe(0)
+    })
+
+    it('says so once when the chat reports that it was not', async () => {
+      const { world, isHeld, end } = await quitWhileWriting([20])
+      end(false)
+      await settle()
+      expect(notices(await current(world))).toBe(1)
+      world.service.resume()
+      await vi.waitFor(() => expect(world.stops.length).toBeGreaterThan(2))
+      expect(notices(await current(world))).toBe(1)
+      expect(await isHeld()).toBe(true)
+    })
+
+    it('asks again when the app stays open, and says so if there is still no answer', async () => {
+      const { world, isHeld } = await quitWhileWriting([20])
+      world.service.resume()
+      await vi.waitFor(async () => expect(notices(await current(world))).toBe(1))
+      await vi.waitFor(() => expect(world.stops.length).toBeGreaterThan(3))
+      expect(notices(await current(world))).toBe(1)
+      expect(await isHeld()).toBe(true)
+    })
+
+    it('leaves the warning for the next start when the app really quits', async () => {
+      const { world } = await quitWhileWriting()
+      await world.service.dispose()
+      expect(notices(await current(create(behaveWell(null))))).toBe(1)
+    })
+
+    it('leaves the warning with the person who was signed in when somebody else signs in', async () => {
+      const { world } = await quitWhileWriting()
+      const before = lease
+      lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+      await world.service.handleAccountChange()
+      lease = before
+      expect(notices(await current(world))).toBe(1)
+    })
+
+    it('trusts a report that arrives before the refusal', async () => {
+      const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { work: async (turn) => { await writeFile(turn, '甲.md', '写了一半') } }))
+      await start(world)
+      await until(world, () => fs.existsSync(at('甲.md')))
+      await settle()
+      const [{ sessionId, roundId }] = rounds(world, 'work')
+      world.port.stop = async () => {
+        world.emit({ type: 'round-failed', sessionId, roundId, failure: 'tool-exited', hasProgress: true, toolClosed: true })
+        return { toolClosed: false }
+      }
+      await world.service.suspend()
+      await settle()
+      const stopped = await current(world)
+      expect({ notices: notices(stopped), status: stopped.status }).toEqual({ notices: 0, status: 'stopped' })
+      await world.service.dispose()
+    })
   })
 })
 
