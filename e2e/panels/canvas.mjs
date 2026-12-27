@@ -427,6 +427,8 @@ export default function register({ check, open }) {
     assert.equal(await page.locator('.canvas-unresolved').count(), 0)
     assert.equal(await page.locator('.xm-toast').count(), 0)
     await openExtra(page, 'unresolved', '.canvas-unresolved')
+    // 刚出来的头一秒点了不算，免得连点「重试」的第二下又花一次钱。
+    await page.waitForTimeout(1500)
     await page.getByRole('dialog').getByRole('button', { name: '重新生成' }).click()
     await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
     await openExtra(page, 'classic', '.canvas-classic')

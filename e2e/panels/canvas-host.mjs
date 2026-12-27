@@ -132,6 +132,36 @@ function installFakeBridge() {
       }),
     },
   }
+  /**
+   * 点了会花钱的画布，只给用得上的用例：`disk.paid.turns` 是早先那几次的记录，全都没查清，
+   * 没说「重新生成」的一次也不收。`asks` 是说了以后还要再问几遍。
+   */
+  const refusePaid = ({ startNew }) => {
+    if (startNew && !(disk.paid.asks > 0)) return false
+    if (startNew) change({ paid: { ...disk.paid, asks: disk.paid.asks - 1 } })
+    return true
+  }
+  const paidWork = (name, place, toOutputs) => record(name, async (input) => {
+    if (refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
+    const { clientRequestId, projectId, prompt = '', modelId, referenceAssetIds = [input.productAssetId] } = input
+    return ok({ turnId: clientRequestId, place, ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) })
+  })
+  const paidCanvas = {
+    getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
+    getGenerationOptions: async () => ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] }),
+    listTurns: async ({ place, projectId }) => ok(disk.paid.turns.filter((turn) => turn.place === place && turn.projectId === projectId)),
+    importPictures: async () => ok({ assets: [{ assetId: 'product', kind: 'image', title: '商品', origin: 'imported', width: 320, height: 320, createdAt: new Date().toISOString() }], skipped: 0 }),
+    getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。'),
+    generateImages: paidWork('generateImages', 'board', ({ count }) => Array.from({ length: count }, () => ({}))),
+    generateKit: paidWork('generateKit', 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
+  }
+  if (disk.paid) {
+    const { forSession } = window.xingmangUi.domains
+    window.xingmangUi.domains.forSession = () => {
+      const domains = forSession()
+      return { ...domains, canvas: { ...domains.canvas, ...paidCanvas } }
+    }
+  }
   const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   /** 在登录页登好了，还是原来那个人。 */
   const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
@@ -434,6 +464,199 @@ export default function register({ check, open }) {
     assert.equal(await dialog.count(), 0)
     assert.equal((await called(page, 'chooseFolder')).length, 1)
     assert.equal(await newBoard(page).count(), 0)
+  })
+
+  // ---- 「上一次的结果还没核对清楚」：「重新生成」会再扣一次，刚出来时手可能还在连点。 ----
+
+  /** 两张没做成的图，早先那一次扣没扣还说不准，所以点「重试」会先问。 */
+  function unclearWork(asks = 0) {
+    const place = 'C 盘 · 星芒AI素材'
+    const turn = { projectId: 'b1', place: 'board', createdAt: '2026-12-26T02:00:00.000Z', prompt: '一杯咖啡', modelId: 'gpt-image-2', modelName: 'GPT Image 2', referenceAssetIds: [] }
+    const { projectId, ...kitTurn } = turn
+    const node = { kind: 'image', y: 0, width: 240, height: 180, state: 'failed' }
+    return {
+      place,
+      projects: [{ projectId, place, name: '海报', updatedAt: turn.createdAt, document: { nodes: [{ ...node, id: 'n1', title: '左', x: 0, operationId: 'o1' }, { ...node, id: 'n2', title: '右', x: 400, operationId: 'o2' }], edges: [] } }],
+      paid: {
+        asks,
+        turns: [
+          { ...turn, turnId: 't1', outputs: [{ outputId: 'o1', status: 'failed', charge: 'unknown' }, { outputId: 'o2', status: 'failed', charge: 'unknown' }] },
+          { ...kitTurn, turnId: 't2', place: 'kit', referenceAssetIds: ['product'], outputs: [{ outputId: 'o3', status: 'failed', charge: 'unknown', kitItem: 'main' }] },
+        ],
+      },
+    }
+  }
+  const unclear = (page) => page.locator('.canvas-unresolved')
+  const startNew = (page) => unclear(page).getByRole('button', { name: '重新生成' })
+  const retryOf = (page, title) => page.locator('[data-node]', { hasText: title }).getByRole('button', { name: '重试' })
+  /** 真发出去、会扣费的那几次。 */
+  const paidFor = async (page) => [...await called(page, 'generateImages'), ...await called(page, 'generateKit')].filter(([input]) => input.startNew).length
+  async function centerOf(target) {
+    const { x, y, width, height } = await target.boundingBox()
+    return [Math.round(x + width / 2), Math.round(y + height / 2)]
+  }
+  /** 跟客户的手一样，两下隔 0.16 秒，鼠标不动。第二下要等弹窗在了再点，不然测不到它。 */
+  async function clickTwice(page, [x, y]) {
+    await page.mouse.click(x, y)
+    await page.waitForTimeout(160)
+    await unclear(page).waitFor()
+    await page.mouse.click(x, y)
+  }
+  /** 停手一秒，再多给一点：慢机器上弹窗画出来得晚。 */
+  const stopClicking = (page) => page.waitForTimeout(1500)
+  async function openUnclearBoard(page, asks) {
+    await openHost(page, unclearWork(asks))
+    await openCanvas(page)
+    await cards(page).first().click()
+    await retryOf(page, '左').waitFor()
+  }
+  /** `act` 里弹窗出来，又马上点了它。机器卡住、前后真的过了一秒的那次不算，重来。 */
+  async function withinOneSecond(prepare, act) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const ready = await prepare()
+      const began = performance.now()
+      await act(ready)
+      if (performance.now() - began < 1000) return
+    }
+    throw new Error('the machine was never quick enough to click within a second')
+  }
+
+  check('double clicking a retry on the board never pays, even with the paid button right under the mouse', async (page) => {
+    await withinOneSecond(async () => {
+      await openUnclearBoard(page)
+      await retryOf(page, '左').click()
+      const under = await centerOf(startNew(page))
+      await page.keyboard.press('Escape')
+      await unclear(page).waitFor({ state: 'detached' })
+      // 把画布滚到「重试」正好在那个位置。
+      const [x, y] = await centerOf(retryOf(page, '左'))
+      await page.locator('[data-node]', { hasText: '左' }).hover({ position: { x: 12, y: 12 } })
+      await page.mouse.wheel(x - under[0], y - under[1])
+      await page.waitForFunction(([left, top]) => document.elementFromPoint(left, top)?.closest('button')?.textContent === '重试', under)
+      await stopClicking(page)
+      return under
+    }, (under) => clickTwice(page, under))
+    assert.equal(await paidFor(page), 0)
+
+    // 停手看过了再点就算，只发一次。
+    await stopClicking(page)
+    await startNew(page).click()
+    await unclear(page).waitFor({ state: 'detached' })
+    assert.equal(await paidFor(page), 1)
+  })
+
+  check('a click made while the computer was stuck drawing the question does not pay when its turn comes', async (page) => {
+    let clicks = []
+    await withinOneSecond(async () => {
+      await Promise.all(clicks)
+      await openUnclearBoard(page)
+      await retryOf(page, '左').click()
+      const under = await centerOf(startNew(page))
+      await page.keyboard.press('Escape')
+      await unclear(page).waitFor({ state: 'detached' })
+      await stopClicking(page)
+      await page.evaluate(() => new MutationObserver((changes, observer) => {
+        if (!document.querySelector('.canvas-unresolved')) return
+        observer.disconnect()
+        const until = performance.now() + 1500
+        while (performance.now() < until);
+      }).observe(document.body, { childList: true, subtree: true }))
+      return [await centerOf(retryOf(page, '左')), under]
+    }, async ([retry, under]) => {
+      // 页面卡着就不回话，第一下不能等。
+      clicks = [page.mouse.click(...retry)]
+      await page.waitForTimeout(160)
+      clicks.push(page.mouse.click(...under))
+    })
+    await Promise.all(clicks)
+    assert.equal(await unclear(page).count(), 1)
+    assert.equal(await paidFor(page), 0)
+  })
+
+  check('the kit asks the same way, and a hurried click on the paid button does not count', async (page) => {
+    await withinOneSecond(async () => {
+      await openHost(page, unclearWork())
+      await openCanvas(page)
+      await page.locator('.xm-column').getByRole('button', { name: '商品套图' }).click()
+      await page.locator('.canvas-kit-form button').first().click()
+      await page.locator('.canvas-kit-result').getByRole('button', { name: '重试' }).waitFor()
+    }, async () => {
+      await page.locator('.canvas-kit-result').getByRole('button', { name: '重试' }).click()
+      await startNew(page).click()
+    })
+    assert.equal(await paidFor(page), 0)
+    await stopClicking(page)
+    await startNew(page).click()
+    await unclear(page).waitFor({ state: 'detached' })
+    assert.deepEqual((await called(page, 'generateKit')).map(([input]) => input.startNew), [undefined, true])
+  })
+
+  check('Enter on the paid button does not count either in the first second', async (page) => {
+    await withinOneSecond(() => openUnclearBoard(page), async () => {
+      await retryOf(page, '左').click()
+      await unclear(page).waitFor()
+      // 一出来停在「先不生成」上，要自己挪过去才按得到。
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), '先不生成')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), '重新生成')
+      await page.keyboard.press('Enter')
+    })
+    assert.equal(await paidFor(page), 0)
+    await stopClicking(page)
+    await page.keyboard.press('Enter')
+    await unclear(page).waitFor({ state: 'detached' })
+    assert.equal(await paidFor(page), 1)
+  })
+
+  check('each new question counts its own second, however long the one before was open', async (page) => {
+    await withinOneSecond(async () => {
+      await openUnclearBoard(page)
+      await retryOf(page, '左').click()
+      await unclear(page).waitFor()
+      await stopClicking(page)
+      await unclear(page).getByRole('button', { name: '先不生成' }).click()
+      await unclear(page).waitFor({ state: 'detached' })
+    }, async () => {
+      await retryOf(page, '右').click()
+      await startNew(page).click()
+    })
+    assert.equal(await paidFor(page), 0)
+  })
+
+  check('double clicking the paid button pays once when the same question comes straight back', async (page) => {
+    // 又问一遍的那个「重新生成」就在同一个地方。
+    await withinOneSecond(async () => {
+      await openUnclearBoard(page, 1)
+      await retryOf(page, '左').click()
+      await unclear(page).waitFor()
+      await stopClicking(page)
+      return centerOf(startNew(page))
+    }, (under) => clickTwice(page, under))
+    // 第一下算了，又问了一遍；第二下落在新出来的弹窗上，不算，弹窗还开着。
+    assert.equal(await paidFor(page), 1)
+    assert.equal(await unclear(page).count(), 1)
+  })
+
+  check('not generating again answers at once, by mouse, by Enter and by Escape', async (page) => {
+    const ways = {
+      '先不生成': () => unclear(page).getByRole('button', { name: '先不生成' }).click(),
+      Enter: () => page.keyboard.press('Enter'),
+      Escape: () => page.keyboard.press('Escape'),
+    }
+    await openUnclearBoard(page)
+    for (const [way, leave] of Object.entries(ways)) {
+      // 「重试」自己也数着一秒。
+      await page.waitForTimeout(1100)
+      await retryOf(page, '左').click()
+      await unclear(page).waitFor()
+      // 点外面不关，也不发。
+      await page.mouse.click(5, 300)
+      assert.equal(await unclear(page).count(), 1, way)
+      await leave()
+      await unclear(page).waitFor({ state: 'detached' })
+    }
+    assert.equal((await called(page, 'generateImages')).length, 3)
+    assert.equal(await paidFor(page), 0)
   })
 
   check('messages stay clear of the title, the search box, the save warning and the column in the smallest window', async (page) => {

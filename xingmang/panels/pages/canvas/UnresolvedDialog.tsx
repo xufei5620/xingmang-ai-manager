@@ -1,7 +1,7 @@
 import { Button } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { spendTitle } from './generation-options'
-import { useSubmitOnce } from './use-submit-once'
+import { useSubmitOnceShown } from './use-submit-once'
 
 interface UnresolvedDialogProps {
   onCancel(): void
@@ -11,7 +11,7 @@ interface UnresolvedDialogProps {
 
 /** 上一次可能已经扣了费还没查清，又点了生成：先问一句，不替客户决定再花一次钱。 */
 export function UnresolvedDialog({ onCancel, onStartNew }: UnresolvedDialogProps) {
-  const once = useSubmitOnce()
+  const once = useSubmitOnceShown()
   return (
     <Dialog label="上一次的结果还没核对清楚" width={420} className="canvas-unresolved" onClose={onCancel}>
       <h2>上一次的结果还没核对清楚</h2>
