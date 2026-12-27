@@ -160,6 +160,18 @@ fn knows_a_program_by_the_same_things() {
 }
 
 #[test]
+fn knows_what_is_only_the_word_on_a_button() {
+    for word in ["取消", "确 定", "保存(S)", "关闭", "返回", "×", "否", "刷新", "新增客户", "提交", "删除", "付款", "OK", "Cancel", "Delete", "Pay", "Refresh"] {
+        assert!(rules::is_button_word(word), "{word}");
+    }
+    // As soon as it says anything it is something the dialog says.
+    for said in ["", " ", "换个颜色", "处理好了", "提交了 3 张", "确定要删除这 3 条记录吗？", "要保存吗", "保存成功", "张三", "8", "Deleted 3 rows", "Pay now or later?"]
+    {
+        assert!(!rules::is_button_word(said), "{said}");
+    }
+}
+
+#[test]
 fn asks_about_the_same_formulas() {
     let rows: Vec<(String, Option<String>, bool, bool)> = examples("formulas");
     expect_none("formulas", rows.iter().filter(|(text, existing, replace, asks)| rules::may_reach_outside(text, existing.as_deref(), *replace) != *asks).map(|row| format!("{row:?}")).collect());
