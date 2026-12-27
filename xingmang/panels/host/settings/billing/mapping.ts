@@ -1,4 +1,4 @@
-import type { InvoiceOrder } from '../../../../core/invoice-contract'
+import type { InvoiceOrder, InvoiceOverview } from '../../../../core/invoice-contract'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import type { BillingCapabilities, SubscriptionPlan, SubscriptionRecord, TopupInfo, TopupOrder, TopupPaymentMethod } from '../../../../core/index'
 import { refundStatuses, type OrderKind, type OrderPaymentMethod, type OrderRecord, type OrderStatus } from '../../../pages/settings/orders/orders-view'
@@ -108,6 +108,13 @@ export function findInvoiceOrder(order: Pick<TopupOrder, 'id' | 'tradeNo'>, invo
 
 function isRefund(status: TopupOrder['status']): boolean {
   return refundStatuses.includes(orderStatusNames[status])
+}
+
+/** 开票服务不一定跟得上退款。订单已经在退、退过的，它说能开也不给开，「订单」「发票」两页才说得一致。 */
+export function withholdRefundedOrders(overview: InvoiceOverview, orders: readonly TopupOrder[]): InvoiceOverview {
+  const refunded = new Set(orders.filter(({ status }) => isRefund(status)).map((order) => findInvoiceOrder(order, overview.orders)?.orderRef))
+  if (!overview.orders.some(({ orderRef, state }) => state === 'available' && refunded.has(orderRef))) return overview
+  return { ...overview, orders: overview.orders.map((order) => (order.state === 'available' && refunded.has(order.orderRef) ? { ...order, state: 'unavailable', amountMinor: 0 } : order)) }
 }
 
 function describePaidTime({ createdAt, completedAt, status }: TopupOrder): string | null {
