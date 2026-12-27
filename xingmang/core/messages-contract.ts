@@ -1,0 +1,55 @@
+import type { UiResult, UiUnsubscribe } from './common'
+
+/** 消息从哪一块来。只有真接上的才会出现。 */
+export type MessageSource = 'automations' | 'bots' | 'teamwork' | 'groupChat' | 'chat' | 'announcements'
+
+/** waiting 是等客户回答、确认的；处理完就从列表里消失。 */
+export type MessageCenterCategory = 'waiting' | 'task' | 'announcement'
+
+/** 点开以后去哪里。 */
+export type MessageTarget =
+  | { readonly kind: 'conversation'; readonly conversationId: string }
+  | { readonly kind: 'teamwork'; readonly conversationId: string }
+  | { readonly kind: 'group-chat'; readonly groupId: string }
+  | { readonly kind: 'page'; readonly page: 'automations' | 'bots' }
+  | { readonly kind: 'announcement'; readonly announcementId: string }
+
+export interface MessageCenterItem {
+  readonly id: string
+  readonly source: MessageSource
+  readonly category: MessageCenterCategory
+  readonly title: string
+  readonly detail: string
+  /** ISO 时间。 */
+  readonly at: string
+  readonly unread: boolean
+  readonly target: MessageTarget
+}
+
+export interface MessageCenterSnapshot {
+  /** 现在有来源的几类，没有来源的不给客户看。 */
+  readonly categories: readonly MessageCenterCategory[]
+  /** 新的在前。 */
+  readonly items: readonly MessageCenterItem[]
+  readonly unreadCount: number
+}
+
+export type MessageCenterErrorCode = 'READ_FAILED' | 'WRITE_FAILED'
+
+export interface MessageCenterEvent {
+  readonly type: 'changed'
+  readonly sessionRevision: number
+  readonly snapshot: MessageCenterSnapshot
+}
+
+type Reply = Promise<UiResult<MessageCenterSnapshot, MessageCenterErrorCode>>
+
+/** 消息都从各块现有的记录里来，这里只另外记哪几条读过，不存标题和内容。 */
+export interface MessagesDomainService {
+  /** 有哪一块上次没读到，这时顺便再读一次。 */
+  getSnapshot(): Reply
+  /** 已经处理完、不在列表里的，当作读过。 */
+  markRead(input: { readonly id: string }): Reply
+  markAllRead(): Reply
+  subscribe(listener: (event: MessageCenterEvent) => void): UiUnsubscribe
+}

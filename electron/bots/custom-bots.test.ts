@@ -295,6 +295,18 @@ describe('asking the customer', () => {
     expect(sent().at(-1)).not.toContain('明天的')
   })
 
+  it('gives a second question of the same run its own number', async () => {
+    const { companionId, question: first } = await asked()
+    const summary = async () => unwrap(await service.getOverview()).companions[0]!
+    const before = await summary()
+    expect(before.waiting).toEqual({ id: first!.requestId, since: first!.createdAt })
+    unwrap(await service.answerQuestion({ companionId, requestId: first!.requestId, answers: { question: ['计入'] }, clientRequestId: requestId() }))
+    const { question: second } = await until(read(companionId), ({ question: next }) => next !== null && next.requestId !== first!.requestId)
+    const after = await summary()
+    expect(after.lastRun!.runId).toBe(before.lastRun!.runId)
+    expect(after.waiting!.id).toBe(second!.requestId)
+  })
+
   it('does not choose for the customer', async () => {
     const { companionId, question: prompt } = await asked()
     const base = { companionId, requestId: prompt!.requestId }

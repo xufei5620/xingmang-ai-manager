@@ -33,6 +33,8 @@ export { createTaskRollbackRuntime as taskRollback } from './teamwork'
 
 // 公告和通知（announcements）
 export { createAnnouncementsRuntime as announcements } from './announcements'
+// 消息中心（messages）
+export { createMessagesRuntime as messages } from './messages'
 
 // 用量（usage）
 export { createUsageRuntime as usage } from './usage'

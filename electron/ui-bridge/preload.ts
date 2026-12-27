@@ -172,6 +172,8 @@ const uiDomainMethods = {
 
   // 公告和通知（announcements）
   announcements: ['getSnapshot', 'refresh', 'open', 'markAllRead', 'setPromoReminder'],
+  // 消息中心（messages）
+  messages: ['getSnapshot', 'markRead', 'markAllRead'],
 
   // 用量（usage）
   usage: ['getOverview', 'listRequests', 'listConversations', 'exportRecords'],

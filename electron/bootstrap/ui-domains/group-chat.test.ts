@@ -114,6 +114,8 @@ describe('the group chat domain', () => {
     turn.complete('好了')
     turnOf('dsh').turn.fail()
     await vi.waitFor(async () => expect((await state()).members.map((member) => member.state)).toEqual(['failed', 'ready', 'running']))
+    const reported = await runtime.messages!.read()
+    expect(reported.map(({ detail, target }) => [detail, target])).toEqual([['dsh 未完成', { kind: 'group-chat', groupId }], ['codex 已完成', { kind: 'group-chat', groupId }]])
     const stopped = data(await runtime.service.stop({ groupId }))
     expect(stopped).toMatchObject({ stopped: ['claude'], unconfirmed: [] })
     expect(runtime.activeWork?.()).toEqual([])

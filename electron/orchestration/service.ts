@@ -18,6 +18,7 @@ import {
   type TeamworkEntry,
   type TeamworkErrorCode,
   type TeamworkEvent,
+  type TeamworkListItem,
   type TeamworkQuestion,
   type TeamworkSnapshot,
 } from '../ui-bridge/core/teamwork-contract'
@@ -44,7 +45,7 @@ import {
   type StoredTeamwork,
 } from './state'
 import { createTeamworkStore, type TeamworkStore } from './store'
-import { buildSnapshot, canWork, findStartBlock } from './view'
+import { buildSnapshot, canWork, findStartBlock, resolveTeamStatus, type OpenRequests } from './view'
 
 const unclosedNotice = '未能确认程序已完全停止，继续前请先查看文件。'
 const maximumListedFiles = 200
@@ -228,6 +229,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   const lives = new Map<string, LiveRound>()
   const approvals = new Map<string, PendingApproval>()
   const questions = new Map<string, PendingQuestion>()
+  /** 正停着等客户的那几组：是哪一次、在等哪几件。运行到一半的重新打开就算停止，不用存。 */
+  const waits = new Map<string, { readonly waitingId: string; readonly items: ReadonlySet<string> }>()
   const waitingWrites = new Set<WaitingWrite>()
   const listeners = new Set<(event: TeamworkEvent) => void>()
   /** 这边开过的对话属于哪一组。口子可能跟别的功能共用，不是自己开的一律不碰。 */
@@ -277,12 +280,38 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     await loading
   }
 
-  function snapshotOf(team: StoredTeamwork): TeamworkSnapshot {
+  function openRequestsOf(team: StoredTeamwork): OpenRequests {
     const belongs = (live: LiveRound): boolean => live.teamworkId === team.teamworkId
-    return buildSnapshot(team, {
+    return {
       approvals: [...approvals.values()].filter(({ live }) => belongs(live)).map(({ view }) => view),
       questions: [...questions.values()].filter(({ live }) => belongs(live)).map(({ view }) => view),
-    })
+    }
+  }
+
+  function snapshotOf(team: StoredTeamwork): TeamworkSnapshot {
+    return buildSnapshot(team, openRequestsOf(team))
+  }
+
+  /** 又有新的事要客户处理才换编号：时间变了、几件里处理掉一件，都还是同一次。 */
+  function resolveWaiting(team: StoredTeamwork): Pick<TeamworkListItem, 'status' | 'waitingId'> {
+    const open = openRequestsOf(team)
+    const status = resolveTeamStatus(team, open)
+    // 停在清单上的重新打开以后还在，编号要跟以前一样，用存着的那一轮。
+    if (status === 'awaiting-start' || status === 'plan-failed') return { status, waitingId: team.rounds.filter(({ purpose }) => purpose === 'plan').at(-1)?.roundId ?? team.teamworkId }
+    if (status !== 'awaiting-customer') {
+      waits.delete(team.teamworkId)
+      return { status }
+    }
+    const items = new Set([
+      ...open.approvals.map(({ approvalId }) => approvalId),
+      ...open.questions.map(({ questionId }) => questionId),
+      ...activeTasks(team).filter((task) => stuckStatuses.has(task.status))
+        .map(({ plan: { taskId }, status: stuck }) => `${taskId}:${stuck}:${team.rounds.filter((round) => round.taskId === taskId).length}`),
+    ])
+    const known = waits.get(team.teamworkId)
+    const waitingId = known && [...items].every((item) => known.items.has(item)) ? known.waitingId : randomUUID()
+    waits.set(team.teamworkId, { waitingId, items })
+    return { status, waitingId }
   }
 
   async function commit(team: StoredTeamwork): Promise<void> {
@@ -296,6 +325,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       report('teamwork-save-failed', error)
       failed = true
     }
+    // 客户答得快时，两次停下来之间没人来读，要在这里认出来。
+    resolveWaiting(team)
     const lease = options.getLease()
     if (lease && ownerKey(lease) === ownerKey(team.owner)) {
       const event: TeamworkEvent = { type: 'teamwork-updated', sessionRevision: lease.sessionRevision, snapshot: snapshotOf(team) }
@@ -1585,6 +1616,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
             await enqueue(team.teamworkId, () => launchPlan(team, null))
           } catch (error) {
             teams.delete(team.teamworkId)
+            waits.delete(team.teamworkId)
             throw error
           }
           return { ok: true, data: snapshotOf(team) }
@@ -1607,7 +1639,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         return refuse('STORAGE_FAILED', '记录未能读取，请重试。', { retryable: true, actionHint: 'retry' })
       }
       const items = [...teams.values()].filter(({ owner }) => ownerKey(owner) === ownerKey(lease))
-        .map(({ teamworkId, conversationId, title, status, coordinatorProviderId, folderName, updatedAt }) => ({ teamworkId, conversationId, title, status, coordinatorProviderId, folderName, updatedAt }))
+        .map((team) => {
+          const { teamworkId, conversationId, title, coordinatorProviderId, folderName, updatedAt } = team
+          return { teamworkId, conversationId, title, coordinatorProviderId, folderName, updatedAt, ...resolveWaiting(team) }
+        })
       return { ok: true, data: items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)) }
     },
 

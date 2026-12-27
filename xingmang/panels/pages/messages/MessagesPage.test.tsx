@@ -46,6 +46,13 @@ describe('message list', () => {
 })
 
 describe('message center', () => {
+  it('leaves out the kinds that nothing reports yet', () => {
+    expect(draw()).toContain('账单')
+    const html = draw({ categories: ['waiting', 'announcement'] })
+    for (const label of ['全部', '待确认', '公告']) expect(html).toContain(`>${label}<`)
+    for (const label of ['账单', '任务']) expect(html).not.toContain(`>${label}<`)
+  })
+
   it('tells a screen reader which rows are unread', () => {
     expect(draw().match(/未读/g)).toHaveLength(1)
   })

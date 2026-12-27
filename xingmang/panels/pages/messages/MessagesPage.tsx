@@ -7,7 +7,7 @@ import { Button, Segmented, type SegmentedOption } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { PageEmpty, PageStatus } from '../shared/PageStatus'
-import { groupMessages, type MessageEntry, type MessageFilter } from './message-list'
+import { groupMessages, type MessageCategory, type MessageEntry, type MessageFilter } from './message-list'
 import './message-center.css'
 
 export type MessagesState =
@@ -18,6 +18,8 @@ export type MessagesState =
 export interface MessagesPageProps {
   state: MessagesState
   back?: BackTarget
+  /** 现在有来源的几类。不给就全部显示。 */
+  categories?: ReadonlyArray<MessageCategory>
   /** 打开这条消息说的那件事，同时算已读。 */
   onOpen(id: string): void
   onReadAll(): void
@@ -36,8 +38,10 @@ const filters: ReadonlyArray<SegmentedOption<MessageFilter>> = [
   { value: 'announcement', label: '公告' },
 ]
 
-export function MessagesPage({ state, back, onOpen, onReadAll, onReload, onNotificationSettings, now = () => new Date() }: MessagesPageProps) {
-  const [filter, setFilter] = useState<MessageFilter>('all')
+export function MessagesPage({ state, back, categories, onOpen, onReadAll, onReload, onNotificationSettings, now = () => new Date() }: MessagesPageProps) {
+  const [chosen, setFilter] = useState<MessageFilter>('all')
+  const options = filters.filter(({ value }) => value === 'all' || !categories || categories.includes(value))
+  const filter = options.some(({ value }) => value === chosen) ? chosen : 'all'
   const entries = state.status === 'ready' ? state.entries : []
   const groups = groupMessages(entries, filter, now())
 
@@ -47,7 +51,7 @@ export function MessagesPage({ state, back, onOpen, onReadAll, onReload, onNotif
         {onNotificationSettings && <Button variant="quiet" onClick={onNotificationSettings}><Icon name="settings-2" size={16} />通知设置</Button>}
         <Button disabled={!entries.some(({ unread }) => unread)} onClick={onReadAll}>全部标为已读</Button>
       </PageHeader>
-      <div className="message-center-filters"><Segmented<MessageFilter> label="分类" options={filters} value={filter} onChange={setFilter} /></div>
+      <div className="message-center-filters"><Segmented<MessageFilter> label="分类" options={options} value={filter} onChange={setFilter} /></div>
       <div className="message-center-body">
         <ScrollArea>
           {state.status !== 'ready'
