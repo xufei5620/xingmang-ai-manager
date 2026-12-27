@@ -68,7 +68,7 @@ function isVideo(value: unknown): value is StoredTurn['video'] {
     && (value.lastFrameAssetId === undefined || isRecoveryUuid(value.lastFrameAssetId))
 }
 
-function isTurn(value: unknown): value is StoredTurn {
+export function isTurn(value: unknown): value is StoredTurn {
   return hasExactKeys(value, [
     'turnId', 'place', 'deskProjectId', 'projectId', 'createdAt', 'prompt', 'modelId', 'modelName', 'ratio', 'resolution',
     'referenceAssetIds', 'outputs',

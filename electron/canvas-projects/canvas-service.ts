@@ -784,7 +784,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     },
     activeCount: () => generation.activeCount() + localWork.size,
     /** 会扣费的跟本机处理分开报：退出时前一种要多提醒一句。 */
-    activeWork: () => ({ paid: generation.activeCount(), local: localWork.size, videos: generation.fetchingCount() }),
+    activeWork: () => ({ paid: generation.activeCount(), local: localWork.size, videos: generation.fetchingCount(), unwritten: generation.unwrittenCount() }),
     dispose(): void {
       listeners.clear()
       generation.stopAll()

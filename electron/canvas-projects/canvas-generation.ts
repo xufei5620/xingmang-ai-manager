@@ -9,6 +9,7 @@ import type { GenerationContent } from '../generation-results'
 import type { RecoveryRoot } from '../recovery-media-root'
 import { matchRelayQuotaFailureMessage } from '../relay-quota-failure'
 import type { CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
+import { buildAcceptedOrder, createAcceptedVideos } from './canvas-accepted-videos'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
 import type { CanvasLibrary } from './canvas-library'
@@ -28,7 +29,7 @@ export interface CanvasAccount {
   readonly userId: number
   readonly folder: CanvasFolder
   /** 这个账号自己的那一份。排队、等结果的时候换了账号，也不会记到别人那边。 */
-  readonly desk: Pick<GenerationDesk, 'generate' | 'recover' | 'list' | 'standaloneProject'>
+  readonly desk: Pick<GenerationDesk, 'generate' | 'recover' | 'restore' | 'list' | 'standaloneProject'>
   readonly download: (url: string) => Promise<Buffer>
   /** 等视频做完、取回来。这个账号的站上没有视频时是 null。 */
   readonly collectVideo: CanvasVideoSender['collect'] | null
@@ -67,6 +68,7 @@ interface Live {
 
 /** 服务端收下了、正在等它做完取回来的一段视频。只查只取，停在哪一步都不会多扣费。 */
 interface Fetching {
+  readonly turn: StoredTurn
   readonly operationId: string
   readonly controller: AbortController
   readonly done: Promise<void>
@@ -83,6 +85,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   const reserved = new Set<string>()
   let running = 0
   const fetching = new Map<string, Fetching>()
+  const accepted = createAcceptedVideos(options.log)
   /** 交出去了、服务端还没回话的视频单子。任务号没记下之前先别换账号、别退出，不然钱花了，片子取不回来。 */
   const ordering = new Set<Promise<void>>()
   /** 换账号、退出叫停以后，到 `resumeVideos` 之前，谁来叫都不开始取。 */
@@ -154,6 +157,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         // 刚登记就断电、一次都没发出去的，把这句话记下来：以后记录不见了也还说得清。
         ...(output.charge === 'not-charged' && !turn.outputs[index].ending ? { ending: 'not-sent' as const } : {}),
       }))
+      if (turn.video) await accepted.remove(account.folder, output.outputId)
     }
   }
 
@@ -258,7 +262,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
           if (!order) throw error
           return null
         })
-        order = facts?.requests.get(outputId) ?? order
+        const listed = facts?.requests.get(outputId)
+        // 收下那一刻文件夹没写上任务号的，用手上记着的。
+        if (listed && (listed.taskId || !order?.taskId)) order = listed
         let film: Promise<GenerationContent[]> | null = null
         if (order?.recovery === 'task' && order.taskId) {
           asked = true
@@ -315,7 +321,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       return
     }
     let finish!: () => void
-    const entry: Fetching = { operationId, controller: new AbortController(), done: new Promise((resolve) => { finish = resolve }), again: false }
+    const entry: Fetching = { turn, operationId, controller: new AbortController(), done: new Promise((resolve) => { finish = resolve }), again: false }
     fetching.set(outputId, entry)
     void (async () => {
       try {
@@ -329,6 +335,43 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         finish()
       }
     })()
+  }
+
+  /**
+   * 程序资料夹里还留着、这个素材文件夹却不认识的视频：原来的盘没了、换了新的，中间又重开过或者重新登录过。
+   * 补记进来，接着取，只查只取。编号都是原来的，那块盘再接回来也还是同一段。
+   */
+  async function regain(account: CanvasAccount, turns: readonly StoredTurn[] | null): Promise<boolean> {
+    const { collectVideo, desk, folder, userId } = account
+    let added = false
+    for (const video of collectVideo ? await accepted.list(folder) : []) {
+      const [output] = video.turn.outputs
+      const { outputId } = output
+      const known = turns?.find(({ turnId }) => turnId === video.turn.turnId)
+      if (live.has(outputId)) continue
+      if (known?.outputs[0].settled) {
+        await accepted.remove(folder, outputId)
+        continue
+      }
+      // 正在取的那一份还记着描述，留的这份没有。
+      const turn = known ?? fetching.get(outputId)?.turn ?? video.turn
+      let order = buildAcceptedOrder(folder.owner, video)
+      try {
+        if (turns) {
+          order = await desk.restore(userId, { projectId: turn.deskProjectId, requestId: outputId }, order)
+          if (!known) {
+            await keepTurn(account, turn)
+            added = true
+          }
+        }
+      } catch (error) {
+        if (!account.isCurrent()) return added
+        options.log?.('canvas.video.regain-failed', error)
+      }
+      // 素材文件夹这时用不了的也先问着服务端，等有地方存了再补记，见 takeVideo。
+      if (!known) fetchVideo(account, turn, output, order)
+    }
+    return added
   }
 
   function next(): void {
@@ -360,6 +403,19 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return order
   }
 
+  /** 任务号只写在素材文件夹里的话，那块盘没了、星芒又重开过，付过钱的这一段就找不回来了：一收下先在程序资料夹里留一份。 */
+  function keepingTaskId(account: CanvasAccount, turn: StoredTurn, context: GenerationSendContext): GenerationSendContext {
+    let gatewayRequestId: string | null = null
+    return {
+      ...context,
+      async note(ids) {
+        gatewayRequestId ??= ids.gatewayRequestId ?? null
+        if (ids.taskId) await accepted.keep(account.folder, { turn, taskId: ids.taskId, gatewayRequestId })
+        await context.note(ids)
+      },
+    }
+  }
+
   async function run(account: CanvasAccount, turn: StoredTurn, output: NewOutput, startNew: boolean): Promise<void> {
     const entry = live.get(output.outputId)!
     let ended: { readonly ending: OutputEnding; readonly message: string } | null = null
@@ -376,7 +432,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         const { request } = await whileOrdering(turn, account.desk.generate(account.userId, {
           projectId: turn.deskProjectId, requestId: output.outputId, operationId: output.operationId, trigger: 'manual', unitCount: 1, startNew,
         }, async (context) => {
-          const { reply, failure } = await output.send(context)
+          const { reply, failure } = await output.send(turn.video ? keepingTaskId(account, turn, context) : context)
           if (failure) ended = { ending: failure.kind === 'other' ? 'failed' : failure.kind, message: customerReason(failure.message) }
           return reply
         }, { signal: entry.controller.signal }))
@@ -448,7 +504,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
 
   return {
     async list(account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null): Promise<readonly CanvasTurn[]> {
-      const turns = await account.folder.read((root) => readTurns(root, place, projectId))
+      const readAgain = () => account.folder.read((root) => readTurns(root, place, projectId))
+      const listed = await readAgain()
+      const turns = place === 'video' && await regain(account, listed) ? await readAgain() : listed
       const byProject = new Map<string, Known>()
       const shown: CanvasTurn[] = []
       for (const turn of turns) {
@@ -518,10 +576,12 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     },
 
     async check(account: CanvasAccount, turnId: string, outputId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
-      const turn = (await account.folder.read((root) => readTurns(root, place, projectId))).find((entry) => entry.turnId === turnId)
+      const turns = await account.folder.read((root) => readTurns(root, place, projectId))
+      const turn = turns.find((entry) => entry.turnId === turnId)
       const stored = turn?.outputs.find((output) => output.outputId === outputId)
       if (!turn || !stored) throw new CanvasFailure('NOT_FOUND', '没有找到这一次的记录，请到用量明细里看有没有扣费。')
       if (turn.video) {
+        await regain(account, turns)
         // 服务端可能还要做几分钟，不在这里等：接着取，取到没取到都走事件。
         if (!live.has(outputId)) fetchVideo(account, turn, stored)
         return refresh(account, turnId, place, projectId)
@@ -549,7 +609,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     async resumeVideos(account: CanvasAccount): Promise<void> {
       videosPaused = false
       if (!account.collectVideo) return
-      const turns = (await account.folder.read((root) => readTurns(root, 'video', null))).filter(({ outputs }) => outputs.some(({ settled }) => !settled))
+      const readVideos = () => account.folder.read((root) => readTurns(root, 'video', null))
+      await regain(account, await readVideos().catch(() => null))
+      const turns = (await readVideos()).filter(({ outputs }) => outputs.some(({ settled }) => !settled))
       const byProject = new Map<string, Known>()
       for (const turn of turns) {
         let facts = byProject.get(turn.deskProjectId)
@@ -575,6 +637,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
 
     /** 正在等着取回来的视频。停下、关掉都不丢，下次接着取。 */
     fetchingCount: () => fetching.size,
+
+    /** 任务号还只在手上、没能在程序资料夹里留一份的视频。关掉就只剩素材文件夹里那一份了。 */
+    unwrittenCount: () => accepted.unwrittenCount(),
 
     /** 还在做的有几张。退出、换文件夹之前要问。 */
     activeCount: () => live.size + finishing,

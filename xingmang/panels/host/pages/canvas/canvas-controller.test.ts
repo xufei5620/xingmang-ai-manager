@@ -1587,6 +1587,17 @@ describe('canvas controller, video', () => {
     expect(new Set(sent.map(({ clientRequestId }) => clientRequestId)).size).toBe(3)
   })
 
+  it('orders nothing again for a clip whose description was not kept, and says what to do', async () => {
+    const { fake, controller, texts } = await openVideo()
+    controller.video.setPrompt('跑鞋')
+    await controller.video.submit()
+    const [turn] = fake.turns
+    fake.emit({ type: 'turn-changed', sessionRevision: 1, turn: { ...turn, prompt: '', outputs: [{ outputId: turn.outputs[0].outputId, status: 'done', assetId: 'film' }] } })
+    await controller.video.repeat(turn.turnId)
+    expect(texts().at(-1)).toBe('这一段原来的描述没有留下来，请在下面重新写一段。')
+    expect(fake.service.generateVideo).toHaveBeenCalledTimes(1)
+  })
+
   it('tells a clip that failed from one that is still unclear when it asks, and takes a finished one for a new order', async () => {
     const { fake, controller } = await openVideo()
     controller.video.setPrompt('跑鞋')

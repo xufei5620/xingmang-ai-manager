@@ -767,6 +767,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     const retryOutputId = earlier && !['done', 'queued', 'running'].includes(earlier.status) ? earlier.outputId : undefined
     const shape = turn?.video && resolveVideoShape(turn.ratio, turn.video.seconds)
     if (!turn?.video || !shape) return
+    // 原来的盘没了、从程序资料夹里补记回来的那一段，描述没有留。
+    if (!turn.prompt) return notify({ text: '这一段原来的描述没有留下来，请在下面重新写一段。' })
     const { firstFrameAssetId, lastFrameAssetId } = turn.video
     await payVideo({
       ...shape, prompt: turn.prompt, modelId: turn.modelId, ...(turn.resolution ? { resolution: turn.resolution } : {}),

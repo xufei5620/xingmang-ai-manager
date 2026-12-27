@@ -220,7 +220,7 @@ describe('canvas service: generating pictures', () => {
     const { service, host, events } = fixture.open()
     const { assetId } = dataOf(await service.importPictureBytes({ name: '杯子.png', bytes: await fixture.picture(20, 10) }))
     const { workId } = dataOf(await service.upscalePicture({ assetId, factor: 2 }))
-    expect(host.activeWork()).toEqual({ paid: 0, local: 1, videos: 0 })
+    expect(host.activeWork()).toEqual({ paid: 0, local: 1, videos: 0, unwritten: 0 })
     fixture.login.switching = true
     host.stop()
     await fixture.idle(host)

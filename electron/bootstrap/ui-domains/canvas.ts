@@ -170,11 +170,11 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
     online: resumeVideos,
     resumed: resumeVideos,
     activeWork() {
-      const { paid, local, videos } = host.activeWork()
+      const { paid, local, videos, unwritten } = host.activeWork()
       return [
         { label: '画布生成', count: paid, mayCost: true }, { label: '画布图片处理', count: local, mayCost: false },
-        // 服务端已经收下，关掉也不丢，下次打开接着取。
-        { label: '等待取回的视频', count: videos, mayCost: false },
+        // 服务端已经收下，关掉也不丢，下次打开接着取。系统盘满了、任务号没能留一份的，要多提醒一句。
+        { label: '等待取回的视频', count: Math.max(videos, unwritten), mayCost: unwritten > 0 },
       ]
     },
     prepareToQuit() {

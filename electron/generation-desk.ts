@@ -702,17 +702,34 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   }
 
   /**
-   * The disk with this record is gone for good and a new, empty folder took its
-   * place while the task was still being waited for. The ledger stayed on this
-   * computer and proves that the order is real, so its record is made again.
+   * The order as the folder has it. What the folder does not know is filled in
+   * from `remembered`: it may have taken no more records when the task number
+   * came, or the disk with the record is gone for good and a new, empty folder
+   * took its place while the task was still being waited for. The ledger stayed
+   * on this computer and proves that the order is real, so its record is made again.
    */
   async function reenter(desk: Desk, store: GenerationStore, key: GenerationKey, remembered: GenerationRequest | undefined): Promise<GenerationRequest> {
+    const saved = await store.readRequest(key)
+    if (saved && (saved.taskId || !remembered?.taskId || !OPEN_PHASES.has(saved.phase))) return saved
     requireEvidence(remembered?.taskId && keyOf(remembered) === keyOf(key))
+    if (saved) {
+      return saveRequest(desk, store, saved, {
+        ...saved, taskId: remembered.taskId, gatewayRequestId: saved.gatewayRequestId ?? remembered.gatewayRequestId,
+      })
+    }
     const entry = await store.readEntry(key)
     requireEvidence(entry?.phase === 'armed' || entry?.phase === 'settled')
     // It was counted as an order without a record. Count again.
     desk.settled = undefined
     return saveRequest(desk, store, null, { ...remembered, phase: 'pending_reconcile', recovery: 'task', assets: [] })
+  }
+
+  /** Puts an accepted order back into the folder, see reenter. Nothing is sent, asked or fetched here. */
+  async function restore(userId: number, key: GenerationKey, remembered: GenerationRequest): Promise<GenerationRequest> {
+    const desk = deskFor(userId)
+    await open(desk)
+    requireEvidence(!desk.active.has(keyOf(key)))
+    return effective(desk, await locked(desk, (store) => reenter(desk, store, key, remembered)))
   }
 
   /**
@@ -732,7 +749,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     const work = (async () => {
       await open(desk)
       requireEvidence(!desk.active.has(id))
-      const saved = await locked(desk, async (store) => await store.readRequest(key) ?? reenter(desk, store, key, remembered))
+      const saved = await locked(desk, (store) => reenter(desk, store, key, remembered))
       if (saved.phase === 'saved') return saved
       const request = effective(desk, saved)
       const held = desk.volatile.get(id)
@@ -843,7 +860,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   }
 
   return {
-    generate, recover, settle, noteRecheck, list,
+    generate, recover, restore, settle, noteRecheck, list,
     /** For works made outside a canvas project, such as the image page. */
     standaloneProject: (userId: number) => locked(deskFor(userId), (store) => store.standaloneProject()),
     inspectRun: (userId: number, runId: string) => locked(deskFor(userId), (store) => store.readRun(runId)),

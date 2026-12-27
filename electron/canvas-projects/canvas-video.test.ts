@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as recoveryFiles from '../recovery-files'
+import * as safeLocalData from '../safe-local-data'
 import type { CanvasDomainEvent, CanvasGenerateVideoInput, CanvasOutput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
 import { plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { canvasServiceFixture, dataOf, hold, relayAnswer } from './canvas-service.test-support'
@@ -55,6 +56,7 @@ async function videoFixture(options: Partial<CanvasServiceOptions> & { readonly 
   return { ...f, answers: relay, sent, asked: seen, input }
 }
 
+type Fixture = Awaited<ReturnType<typeof videoFixture>>
 type Opened = ReturnType<Awaited<ReturnType<typeof videoFixture>>['open']>
 
 async function listed({ service }: Opened): Promise<readonly CanvasOutput[]> {
@@ -428,10 +430,10 @@ describe('canvas video', () => {
       const other = path.join(f.base, '另一块盘', '素材')
       const clips = (root: string): number => found(path.join(f.account(root), 'assets')).filter((name) => name.endsWith('.mp4')).length
       /** One charge, one clip in the folder in use, one line on the page. */
-      async function once(root: string): Promise<void> {
-        await f.idle(opened.host)
-        expect(await listed(opened)).toMatchObject([{ status: 'done' }])
-        expect(dataOf(await opened.service.listAssets({ limit: 9 })).assets).toHaveLength(1)
+      async function once(root: string, page = opened): Promise<void> {
+        await f.idle(page.host)
+        expect(await listed(page)).toMatchObject([{ status: 'done' }])
+        expect(dataOf(await page.service.listAssets({ limit: 9 })).assets).toHaveLength(1)
         expect(clips(root)).toBe(1)
         expect(found(path.join(f.account(root), 'requests', 'v1'))).toHaveLength(1)
         expect(found(path.join(f.userData, 'budget', 'v1'), 'entries')).toHaveLength(1)
@@ -478,6 +480,194 @@ describe('canvas video', () => {
       await f.inbox.mediaRoots.move(7, f.mediaRoot)
       await opened.host.resumeVideos()
       await once(f.mediaRoot)
+    })
+  })
+
+  describe('when the disk of the media folder is gone and nothing is left in memory', () => {
+    const spares = (f: Fixture): string[] => found(path.join(f.userData, 'canvas-videos', 'v1'))
+
+    async function startAgain(f: Fixture, opened: Opened): Promise<Opened> {
+      opened.host.dispose()
+      const next = f.open()
+      await next.host.resumeVideos()
+      return next
+    }
+    async function signInAgain(f: Fixture, opened: Opened, userId?: number): Promise<Opened> {
+      f.login.switching = true
+      opened.host.stop()
+      await opened.host.ordersAnswered()
+      opened.host.forget()
+      await f.switchAccount(userId)
+      f.login.switching = false
+      await opened.host.transitionSettled()
+      await opened.host.resumeVideos()
+      return opened
+    }
+    /** The order is accepted, the clip is still being made, and the disk is pulled out. */
+    async function lost(options: Parameters<typeof videoFixture>[0] = {}) {
+      const f = await videoFixture(options)
+      f.answers.poll = working
+      const opened = f.open()
+      const turn = dataOf(await opened.service.generateVideo(f.input({ seconds: 10 })))
+      await f.seen(() => expect(f.asked.polls).toBeGreaterThan(1))
+      const unplugged = path.join(f.base, '拔下来的盘')
+      const other = path.join(f.base, '另一块盘', '素材')
+      const clips = (root: string): number => found(path.join(f.account(root), 'assets')).filter((name) => name.endsWith('.mp4')).length
+      return { f, opened, turn, unplugged, other, clips, pull: () => replug(f.mediaRoot, unplugged) }
+    }
+
+    it.each([
+      ['the app was started again', startAgain],
+      ['the same person signed in again', signInAgain],
+    ])('finds the paid clip after %s and a new folder was chosen, once and without a second order', async (_label, meanwhile) => {
+      const { f, opened, turn, unplugged, other, clips, pull } = await lost()
+      await pull()
+      const page = await meanwhile(f, opened)
+      expect(page.host.activeWork().videos).toBe(1)
+      await f.inbox.mediaRoots.replaceLost(7, other)
+      // It is on the page while it is still being made, not only once it is there.
+      expect(await listed(page)).toMatchObject([{ outputId: turn.outputs[0].outputId, status: 'running' }])
+      f.answers.poll = completed
+      await f.idle(page.host)
+      const [again] = dataOf(await page.service.listTurns({ place: 'video' }))
+      expect(again).toMatchObject({ turnId: turn.turnId, modelName: 'MiniMax H3 Base', video: { seconds: 10 }, outputs: [{ status: 'done' }] })
+      expect(f.sent).toHaveLength(1)
+      expect(f.asked.downloads).toBe(1)
+      expect(clips(other)).toBe(1)
+      expect(found(path.join(f.userData, 'budget', 'v1'), 'entries')).toHaveLength(1)
+      expect(spares(f)).toEqual([])
+
+      // The old disk comes back and is used again: still one clip, one record of the charge and one line on the page.
+      await replug(unplugged, f.mediaRoot)
+      await f.switchAccount()
+      await f.inbox.mediaRoots.move(7, f.mediaRoot)
+      await page.host.resumeVideos()
+      await f.idle(page.host)
+      expect(await listed(page)).toMatchObject([{ status: 'done' }])
+      expect(dataOf(await page.service.listAssets({ limit: 9 })).assets).toHaveLength(1)
+      expect(clips(f.mediaRoot)).toBe(1)
+      expect(found(path.join(f.account(), 'requests', 'v1'))).toHaveLength(1)
+      expect(found(path.join(f.userData, 'budget', 'v1'), 'entries')).toHaveLength(1)
+      expect(f.sent).toHaveLength(1)
+    })
+
+    it('goes on by itself when the same disk is plugged in again after a restart, with one clip', async () => {
+      const { f, opened, unplugged, clips, pull } = await lost()
+      await pull()
+      const page = await startAgain(f, opened)
+      f.answers.poll = completed
+      await replug(unplugged, f.mediaRoot)
+      await f.idle(page.host)
+      expect(await listed(page)).toMatchObject([{ status: 'done' }])
+      expect(clips(f.mediaRoot)).toBe(1)
+      expect(f.sent).toHaveLength(1)
+      expect(spares(f)).toEqual([])
+    })
+
+    it('knows the task number that the media folder would not take, even after quitting', async () => {
+      const f = await videoFixture()
+      const opened = f.open()
+      const answer = hold<Response>()
+      f.answers.submit = () => answer.promise
+      dataOf(await opened.service.generateVideo(f.input()))
+      await f.seen(() => expect(f.sent).toHaveLength(1))
+      // The disk is away in the very moment the number comes, and back after the restart.
+      const unplugged = path.join(f.base, '拔下来的盘')
+      await replug(f.mediaRoot, unplugged)
+      answer.release(relayAnswer({ id: task, status: 'queued' }))
+      await opened.host.ordersAnswered()
+      expect(opened.desk.countUnsavedResults()).toBe(1)
+      opened.host.dispose()
+      // Everything of the first run is over before the disk is back: nothing in memory can write the number down any more.
+      await f.idle(opened.host)
+      await replug(unplugged, f.mediaRoot)
+      const page = f.open()
+      await page.host.resumeVideos()
+      await f.idle(page.host)
+      expect(await listed(page)).toMatchObject([{ status: 'done' }])
+      expect(f.sent).toHaveLength(1)
+      expect(spares(f)).toEqual([])
+    })
+
+    it('keeps no description and no key in it, and drops it once the server says that the clip came to nothing', async () => {
+      const { f, opened } = await lost()
+      const [name] = spares(f)
+      const [folder] = fs.readdirSync(path.join(f.userData, 'canvas-videos', 'v1'), { recursive: true, encoding: 'utf8' }).filter((entry) => entry.endsWith('user-7'))
+      const text = fs.readFileSync(path.join(f.userData, 'canvas-videos', 'v1', folder, name), 'utf8')
+      expect(text).toContain(task)
+      expect(text).not.toContain('跑鞋')
+      expect(text).not.toContain('sk-unit-test')
+      expect(Object.keys(JSON.parse(text)).sort()).toEqual(['gatewayRequestId', 'siteId', 'taskId', 'turn', 'userId', 'version'])
+      f.answers.poll = () => relayAnswer({ id: task, status: 'failed', error: { message: 'x' } })
+      await f.idle(opened.host)
+      expect(await listed(opened)).toMatchObject([{ status: 'failed', charge: 'unknown' }])
+      expect(spares(f)).toEqual([])
+    })
+
+    it('shows it to nobody else and asks nothing for them', async () => {
+      const { f, opened, other, pull } = await lost()
+      await pull()
+      await signInAgain(f, opened, 8)
+      const { polls } = f.asked
+      f.answers.poll = completed
+      expect(await listed(opened)).toEqual([])
+      await opened.host.resumeVideos()
+      await f.idle(opened.host)
+      expect(f.asked).toEqual({ polls, downloads: 0 })
+      expect(spares(f)).toHaveLength(1)
+      await signInAgain(f, opened, 7)
+      await f.inbox.mediaRoots.replaceLost(7, other)
+      await f.idle(opened.host)
+      expect(await listed(opened)).toMatchObject([{ status: 'done' }])
+      expect(f.sent).toHaveLength(1)
+    })
+
+    it('keeps it in memory while the system disk is full, says so before quitting, and writes it later', async () => {
+      const real = safeLocalData.writeAtomicSafeUtf8File
+      const full = vi.spyOn(safeLocalData, 'writeAtomicSafeUtf8File').mockImplementation(async (file, ...rest) => {
+        if (file.includes('canvas-videos')) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+        return real(file, ...rest)
+      })
+      const { f, opened, other, pull } = await lost()
+      expect(spares(f)).toEqual([])
+      expect(opened.host.activeWork().unwritten).toBe(1)
+      await pull()
+      // Only in memory, and still enough for the same person signing in again.
+      await signInAgain(f, opened)
+      expect(opened.host.activeWork()).toMatchObject({ videos: 1, unwritten: 1 })
+      full.mockRestore()
+      await opened.host.resumeVideos()
+      expect(spares(f)).toHaveLength(1)
+      expect(opened.host.activeWork().unwritten).toBe(0)
+      await f.inbox.mediaRoots.replaceLost(7, other)
+      f.answers.poll = completed
+      await f.idle(opened.host)
+      expect(await listed(opened)).toMatchObject([{ status: 'done' }])
+      expect(f.sent).toHaveLength(1)
+      expect(spares(f)).toEqual([])
+    })
+
+    it.each([
+      ['damaged', () => '{"version":1,'],
+      ['written by a newer version', (text: string) => text.replace('"version":1', '"version":2')],
+      ['copied from someone else', (text: string) => text.replace('"userId":"7"', '"userId":"8"')],
+    ])('leaves one that is %s where it is, notes it once and works on', async (_label, change) => {
+      const { f, opened, other, pull } = await lost()
+      const folder = path.join(f.userData, 'canvas-videos', 'v1')
+      const [file] = fs.readdirSync(folder, { recursive: true, encoding: 'utf8' }).filter((entry) => entry.endsWith('.json')).map((entry) => path.join(folder, entry))
+      const text = change(fs.readFileSync(file, 'utf8'))
+      fs.writeFileSync(file, text)
+      await pull()
+      const page = await startAgain(f, opened)
+      await f.inbox.mediaRoots.replaceLost(7, other)
+      expect(await listed(page)).toEqual([])
+      f.answers.submit = () => relayAnswer({ id: 'task-unit-2', status: 'queued' })
+      f.answers.poll = completed
+      dataOf(await page.service.generateVideo(f.input()))
+      await f.idle(page.host)
+      expect(await listed(page)).toMatchObject([{ status: 'done' }])
+      expect(fs.readFileSync(file, 'utf8')).toBe(text)
+      expect(f.log.mock.calls.filter(([event]) => event === 'canvas.video.spare-unreadable')).toHaveLength(1)
     })
   })
 

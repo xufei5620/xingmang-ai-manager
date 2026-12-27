@@ -241,10 +241,10 @@ describe('canvas board', () => {
 })
 
 describe('canvas video page', () => {
-  function drawClip(output: GenerationOutput | null, unavailable?: string): string {
+  function drawClip(output: GenerationOutput | null, unavailable?: string, text = '跑鞋'): string {
     return draw(
       <VideoGenerationPage
-        turns={output ? [{ id: 'turn', prompt: '跑鞋', detail: '', durationLabel: '0:05', output }] : []} unavailable={unavailable} options={options}
+        turns={output ? [{ id: 'turn', prompt: text, detail: '', durationLabel: '0:05', output }] : []} unavailable={unavailable} options={options}
         prompt={{ text: '跑鞋', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }}
         actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }} onAddToBoard={nothing} onGrabFrame={nothing} onDownload={nothing}
       />,
@@ -261,6 +261,11 @@ describe('canvas video page', () => {
     expect(drawClip({ id: 'o', status: 'insufficient-balance', charge: 'unknown' })).toContain('已暂停生成（可能已扣费，请到用量明细核对）')
     expect(drawClip({ id: 'o', status: 'insufficient-balance', charge: 'not-charged' })).toContain('已暂停生成（未扣费）')
     expect(drawClip({ id: 'o', status: 'queued', ahead: 2 })).toContain('前面还有 2 段')
+  })
+
+  it('says so when the description of a clip was not kept', () => {
+    expect(drawClip({ id: 'o', status: 'running' }, undefined, '')).toContain('描述没有留下来</b>')
+    expect(drawClip({ id: 'o', status: 'running' })).toContain('跑鞋</b>')
   })
 
   // The main process names these buttons in what it tells the customer, see outputMessages in canvas-turns.ts.
