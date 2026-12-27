@@ -69,6 +69,8 @@ interface Slot {
   written: string | null | undefined
   /** What was put down beside a file that would neither change nor go away, and counts instead of it. Undefined without. */
   aside: string | null | undefined
+  /** Whether there are words in that second file. They count by themselves as soon as the file is gone. */
+  asideHasWords: boolean
   /** What is in the file was sent or deleted since, and must not be offered to be paid for again. */
   settled: boolean
   /** Whether the words of last time are known. Null until somebody asks, and again when they could not be read. */
@@ -175,7 +177,7 @@ function isKept(slot: Slot): boolean {
 
 function createSlot(folder: string, conversationId: string | null, hasFile: boolean): Slot {
   return {
-    conversationId, file: path.join(folder, fileNameOf(conversationId)), entry: null, written: hasFile ? undefined : null, aside: undefined, settled: false,
+    conversationId, file: path.join(folder, fileNameOf(conversationId)), entry: null, written: hasFile ? undefined : null, aside: undefined, asideHasWords: false, settled: false,
     filling: hasFile ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
   }
 }
@@ -228,19 +230,26 @@ async function store(file: string, content: string | null): Promise<void> {
   }
 }
 
+async function dropAside(slot: Slot): Promise<void> {
+  if (slot.aside !== undefined) await store(asideOf(slot.file), null)
+  slot.aside = undefined
+  slot.asideHasWords = false
+}
+
 /** True once the file says this, and nothing beside it says otherwise. */
 async function put(slot: Slot, content: string | null): Promise<boolean> {
   try {
-    if (content === null && slot.aside) {
-      // Without the file, the words that were put down beside it would count again.
-      if (slot.written !== noWords && await store(slot.file, noWords).then(() => true, () => false)) slot.written = noWords
-      await store(asideOf(slot.file), null)
-      slot.aside = undefined
+    if (content === null && slot.asideHasWords) {
+      // Whichever of the two goes first, the other one would count. So one of them says first that there is nothing.
+      await putAside(slot, null)
+      if (slot.asideHasWords) {
+        if (slot.written !== noWords && await store(slot.file, noWords).then(() => true, () => false)) slot.written = noWords
+        if (slot.written === noWords) await dropAside(slot)
+      }
     }
     if (content !== slot.written) await store(slot.file, content)
     slot.written = content
-    if (slot.aside !== undefined) await store(asideOf(slot.file), null)
-    slot.aside = undefined
+    await dropAside(slot)
     return true
   } catch {
     return false
@@ -250,10 +259,11 @@ async function put(slot: Slot, content: string | null): Promise<boolean> {
 /** Another program holds on to words that were sent. Until it lets go, a second file says what is true instead of exactly that content. */
 async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
   const content = contentOf({ entry })
-  if (typeof slot.written !== 'string' || content === slot.aside) return
+  if (typeof slot.written !== 'string' || (content === slot.aside && slot.asideHasWords === (entry !== null))) return
   try {
     await store(asideOf(slot.file), `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${digest(slot.written)}"}\n`)
     slot.aside = content
+    slot.asideHasWords = entry !== null
   } catch {
     // Neither works. It is tried again like any other write.
   }
@@ -273,13 +283,17 @@ async function fill(slot: Slot, limit: number): Promise<void> {
     slot.entry = unpack(beside.draft)
     slot.written = content ?? undefined
     slot.aside = contentOf(slot)
+    slot.asideHasWords = slot.entry !== null
     slot.settled = true
     return
   }
   slot.entry = unpack(parseFile(content)?.draft)
   slot.written = slot.entry || content === noWords ? content : undefined
   // It speaks of something the file no longer says. Left there, it would count again once the same words are typed again.
-  if (beside) slot.aside = contentOf(slot)
+  if (beside) {
+    slot.aside = contentOf(slot)
+    slot.asideHasWords = unpack(beside.draft) !== null
+  }
 }
 
 export function createNativeChatDrafts(root: string): NativeChatDrafts {
@@ -335,12 +349,13 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       // A file nobody could read may be from a newer version. It stays until there is something to put in its place.
       let done = (content === null && slot.written === undefined && !settled) || await put(slot, content)
       if (!done && settled && slot.written !== content) {
-        // Taking the old words away needs no room on the disk, and makes some.
-        if (await put(slot, null)) done = await put(slot, content)
-        else {
-          slot.settled = true
-          await putAside(slot, entry)
-        }
+        await putAside(slot, entry)
+        // Taking the old words away needs no room on the disk, and makes some. The new ones are safe beside them, if they fit there.
+        const emptied = content !== null && slot.aside === content
+          ? await store(slot.file, null).then(() => { slot.written = null; return true }, () => false)
+          : await put(slot, null)
+        if (emptied) done = await put(slot, content)
+        if (!done) slot.settled = true
       }
       // The words are still held here. The next change tries again, and so does leaving.
       if (!done) schedule(shelf, slot, retryDelay)

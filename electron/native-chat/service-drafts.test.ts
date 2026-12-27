@@ -200,6 +200,22 @@ describe('the files with unsent words', () => {
       return { drafts, held, release }
     }
 
+    /** The one beside it is held this time. */
+    function holdSecondFile(held: string) {
+      const [write, remove] = [vi.mocked(safeLocalData.writeAtomicSafeUtf8File), vi.mocked(safeLocalData.removeSafeDataFile)]
+      const [realWrite, realRemove] = [write.getMockImplementation()!, remove.getMockImplementation()!]
+      const inUse = () => Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+      write.mockImplementation(async (...input) => {
+        if (input[0] !== held) throw inUse()
+        return realWrite(...input)
+      })
+      remove.mockImplementation(async (...input) => {
+        if (input[0] !== held) throw inUse()
+        return realRemove(...input)
+      })
+      return { restore() { write.mockImplementation(realWrite); remove.mockImplementation(realRemove) } }
+    }
+
     it('are taken away as soon as it lets go', async () => {
       const { drafts, release } = await holdFile(3)
       expect(await drafts.save(owner, { conversationId: 'talk-1', text: '' })).toEqual({ kept: true })
@@ -248,19 +264,68 @@ describe('the files with unsent words', () => {
       expect(await restart()).toEqual([again])
     })
 
+    /** What a restart would find, had the app been killed at any of the moments when it was about to take a file away. */
+    async function killedWhileRemoving(work: () => Promise<unknown>): Promise<(readonly ChatDraft[])[]> {
+      const remove = vi.mocked(safeLocalData.removeSafeDataFile)
+      const real = remove.getMockImplementation()!
+      const copies: string[] = []
+      remove.mockImplementation(async (...input) => {
+        const copy = path.join(root, `killed-${copies.length}`)
+        fs.cpSync(path.join(root, 'native-chat'), path.join(copy, 'native-chat'), { recursive: true })
+        copies.push(copy)
+        return real(...input)
+      })
+      await work()
+      remove.mockImplementation(real)
+      expect(copies.length).toBeGreaterThan(0)
+      return Promise.all(copies.map((copy) => restart(owner, copy)))
+    }
+
+    it('are nowhere to be found again, wherever the app is killed on the way', async () => {
+      const { drafts } = await holdFile()
+      await drafts.save(owner, sent)
+      const found = await killedWhileRemoving(() => drafts.save(owner, { conversationId: 'talk-1', text: '' }))
+      expect(found).toEqual(found.map(() => []))
+    })
+
+    it('do not take what is typed next with them, wherever the app is killed on the way', async () => {
+      const { drafts } = await holdFile()
+      await drafts.save(owner, { conversationId: 'talk-1', text: '' })
+      await drafts.save(owner, { conversationId: 'talk-1', text: '下一句' })
+      const next = { conversationId: 'talk-1', text: '下一句写长一点' }
+      const found = await killedWhileRemoving(() => drafts.save(owner, next))
+      expect(found.flat().map(({ text }) => text).filter((text) => !text.startsWith('下一句'))).toEqual([])
+      expect(found.map((list) => list.length)).toEqual(found.map(() => 1))
+      expect(await restart()).toEqual([next])
+    })
+
+    it('do not come back from a second file that cannot be taken away, however often the app is opened', async () => {
+      const { drafts, held, release } = await holdFile()
+      await drafts.save(owner, sent)
+      release()
+      // Cleared in the first file, and killed before the second one was gone.
+      writeFileSync(held, '{"version":1,"draft":null}\n')
+      const { restore } = holdSecondFile(held)
+      for (let opened = 0; opened < 2; opened += 1) {
+        const next = createNativeChatDrafts(root)
+        expect(await next.read(owner)).toEqual({ drafts: [] })
+        await next.flush()
+      }
+      restore()
+      const last = createNativeChatDrafts(root)
+      expect(await last.read(owner)).toEqual({ drafts: [] })
+      await last.flush()
+      expect(readdirSync(folderOf(owner))).toEqual([])
+    })
+
     it('do not come back from the second file once the first one is gone', async () => {
       const { drafts, held, release } = await holdFile()
       await drafts.save(owner, sent)
       release()
-      const remove = vi.mocked(safeLocalData.removeSafeDataFile)
-      const real = remove.getMockImplementation()!
-      remove.mockImplementation(async (...input) => {
-        if (input[0] !== held) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
-        return real(...input)
-      })
+      const { restore } = holdSecondFile(held)
       await drafts.save(owner, { conversationId: 'talk-1', text: '' })
       expect(await restart()).toEqual([])
-      remove.mockImplementation(real)
+      restore()
       const next = createNativeChatDrafts(root)
       await next.read(owner)
       await next.flush()
