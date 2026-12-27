@@ -37,6 +37,42 @@ const overlays = [
 ]
 
 export default function register({ check, open }) {
+  check('small windows keep menus below the drag strip and their last action reachable', async (page) => {
+    const failures = []
+    // 960×560 的窗口调到 125% 后，主进程实际缩放 1.125，页面约 853×498。
+    for (const [width, height, scenario] of [
+      [960, 560, '首页4_账号菜单'], [1280, 560, '首页4_账号菜单'],
+      [960, 560, '首页2_选择厂商'], [853, 498, '菜单_添加内容'],
+      [1440, 900, '首页4_账号菜单'],
+    ]) {
+      await page.setViewportSize({ width, height })
+      await open(scenario, '.xm-popover')
+      await page.waitForTimeout(250)
+      const { top } = await page.evaluate(measure)
+      const problems = await page.evaluate(() => {
+        const menu = document.querySelector('.xm-popover')
+        const box = menu.getBoundingClientRect()
+        const strip = document.querySelector('.xm-drag-strip').getBoundingClientRect()
+        const actions = [...menu.querySelectorAll('button')]
+        function reachable(button) {
+          const rect = button.getBoundingClientRect()
+          return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+        }
+        const issues = []
+        if (box.top < strip.bottom || box.bottom > innerHeight) issues.push('outside menu area')
+        if (![...document.querySelectorAll('.xm-window-controls button')].every(reachable)) issues.push('blocked window controls')
+        if (!reachable(actions[0])) issues.push('first item hidden')
+        menu.scrollTop = menu.scrollHeight
+        if (!reachable(actions.at(-1))) issues.push('last item hidden')
+        if (innerHeight === 900 && menu.scrollTop) issues.push('unnecessary scrolling')
+        return issues
+      })
+      if (!top) problems.push('blocked drag strip')
+      if (problems.length) failures.push({ width, height, scenario, problems })
+    }
+    assert.deepEqual(failures, [])
+  })
+
   for (const [width, height] of [[1440, 900], [1280, 800], [960, 560]]) {
     check(`every control in menus, dialogs and notices gets its clicks at ${width}x${height}`, async (page) => {
       await page.setViewportSize({ width, height })
