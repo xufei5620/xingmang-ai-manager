@@ -126,6 +126,20 @@ describe('building a bot', () => {
       expect(unwrap(await service.enableDraft({ draftId, revision: draft.revision }))).toMatchObject({ state: 'idle', schedule: { time: '21:30' } })
     })
 
+    it('is still there when it could not be read at first, or the app was about to quit again before it was', async () => {
+      const { draftId } = await described()
+      await service.suspend()
+      kit.failingLoads = 1
+      await service.reopen()
+      kit.failingLoads = 0
+      expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, phase: 'configuring' })
+
+      await service.suspend()
+      await Promise.all([service.reopen(), service.suspend()])
+      await service.reopen()
+      expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, phase: 'configuring' })
+    })
+
     it('says the reply never came for what was on its way, and asks again only when told to', async () => {
       kit.answer = async (request) => {
         await request.onHandedOver({ group: 'g', model: 'm' })

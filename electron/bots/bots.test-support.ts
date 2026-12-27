@@ -93,6 +93,8 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
     watcherCount: () => accountListeners.size,
     userData: path.join(home, 'data'),
     elevated: false,
+    /** 接下来几次从盘上读都读不出来。 */
+    failingLoads: 0,
     chosen: null as string | null,
     /** 每一次请求怎么回。默认先交出，再回一份什么都不整理的方案。 */
     answer: (async () => '{"folders":[]}') as (request: UnattendedModelRequest) => Promise<string>,
@@ -115,7 +117,7 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
       const store = createBotStore({ userDataPath: kit.userData, storage })
       const service = createBotsService({
         store: {
-          load: (owner) => clock.track(store.load(owner)),
+          load: (owner) => clock.track((kit.failingLoads -= 1) >= 0 ? Promise.reject(new Error('读不出来')) : store.load(owner)),
           save: (owner, bot, isCurrent) => clock.track(store.save(owner, bot, isCurrent)),
           remove: (owner, botId) => clock.track(store.remove(owner, botId)),
         },
