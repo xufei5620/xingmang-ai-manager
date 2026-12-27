@@ -955,6 +955,12 @@ describe('codex-remote-service helpers', () => {
     expect(inspectCommandDisplay('command', { command: 'npm test', cwd: '/Users/alice/projects/demo' }, display)).toBe('full')
     expect(inspectCommandDisplay('command', { command: 'npm test', cwd: `/tmp/${apiKey}` }, display)).toBe('hidden')
     expect(inspectCommandDisplay('command', { command: 'npm test', cwd: `/tmp/${'d'.repeat(300)}` }, display)).toBe('too-long')
+    // Words that only look like a secret are shown as they are, in the check and on the card.
+    for (const command of ['rg "token:" /Users/alice/src', 'sort --key=2 a.csv', 'curl "https://a.example/list?page_token=2"']) {
+      expect(inspectCommandDisplay('command', { command }, display), command).toBe('full')
+      expect(buildApprovalRequest('9', 'nonce-nine', 'command', { command }, [], display).summary).toBe(command.replace('/Users/alice', '~'))
+      expect(inspectCommandDisplay('command', { command: `${command} && echo ${apiKey}` }, display), command).toBe('hidden')
+    }
     // The home folder written as ~ and ordinary escapes still mean the same thing.
     expect(inspectCommandDisplay('command', { command: `cat /Users/alice/a.txt | sed 's/a\\/b/c\\n/'` }, display)).toBe('full')
     expect(inspectCommandDisplay('network', { networkApprovalContext: npmRegistry }, display)).toBe('full')
@@ -980,6 +986,10 @@ describe('codex-remote-service helpers', () => {
     expect(buildFileChangeSummary({ grantRoot: `/${'deep/'.repeat(300)}` }, [], display)).toBeNull()
     // Nor does one with a part the phone has to hide.
     expect(buildFileChangeSummary({ grantRoot: `/Volumes/${apiKey}/demo` }, [], display)).toBeNull()
+    // Nor does a file whose name has to be hidden, listed or past the last line that fits.
+    expect(buildFileChangeSummary({}, pathsOnly(['/p/a.ts', `/p/${apiKey}.txt`]), display)).toBeNull()
+    expect(buildFileChangeSummary({}, pathsOnly([...files, `/p/${apiKey}.txt`]), display)).toBeNull()
+    expect(buildFileChangeSummary({}, [{ path: '/p/a.ts', kind: 'update', movePath: `/p/${apiKey}.txt` }], display)).toBeNull()
   })
 
   // D66 / YKS-10：删文件和改一行在手机上要看得出不一样。
@@ -3939,6 +3949,21 @@ describe('codex-remote-service approvals', () => {
     expect(channel.texts().filter((line) => line === commandRefusedText)).toHaveLength(2)
     channel.handlers?.onInbound(text(alice, '拒绝'))
     expect((await next).result).toEqual({ decision: 'decline' })
+  })
+
+  it('declines a file change that touches a name the phone has to hide and says so', async () => {
+    const s = await setup()
+    const channel = await enabledAndPaired(s)
+    const codex = await prompted(s, channel)
+    codex.notify('item/started', {
+      threadId: 'th-1',
+      turnId: 'tu-1',
+      item: { type: 'fileChange', id: 'f1', changes: ['/p/a.ts', '/p/sk-Zq8xW2mN4pR7tY1uZq8x.txt'].map((file) => ({ path: file, kind: { type: 'delete' }, diff: '' })) },
+    })
+    expect((await codex.ask('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'tu-1', itemId: 'f1', startedAtMs: 0 })).result)
+      .toEqual({ decision: 'decline' })
+    await vi.waitFor(() => expect(channel.texts().some((line) => line.startsWith('Codex 请求修改的文件中，有文件名含密钥等需要隐去的内容'))).toBe(true))
+    expect(approvalsSent(channel)).toHaveLength(0)
   })
 
   it('keeps the write scope on a file change card and declines one whose write scope cannot fit', async () => {
