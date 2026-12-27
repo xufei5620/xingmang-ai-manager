@@ -673,13 +673,21 @@ async function promptsSection() {
       return missing
     }
     await check('提示：断网时发一句', async () => {
+      // 先等 Codex 能用了再断：刚登录、密钥还没配好就断，走的是另一条路。
+      await openPage(page, '首页')
+      await pickProvider(page, 'Codex')
       await session.setFixture({ offline: true })
-      await send('断网时问一句')
-      const toasts = await collectToasts(page, 45_000)
-      const words = `${toasts.join('；')} 页面：${await wholePage()}`
-      await capture(page, '断网时发一句')
-      const missing = await findMissing(words)
-      await session.setFixture({ offline: false })
+      let words
+      let missing
+      try {
+        await send('断网时问一句')
+        const toasts = await collectToasts(page, 45_000)
+        words = `${toasts.join('；')} 页面：${await wholePage()}`
+        await capture(page, '断网时发一句')
+        missing = await findMissing(words)
+      } finally {
+        await session.setFixture({ offline: false })
+      }
       assert.deepEqual(missing, [], `点名了找不到的：${missing}；${words}`)
       return words
     })
@@ -709,6 +717,10 @@ async function promptsSection() {
       return '首页、应用中心、无限画布都没有电脑操控、语音听写、手机遥控、生成视频'
     })
   })
+}
+
+/** 排在最前面：Windows 上以管理员身份装的工具放在公共位置，装过以后这台机器就不再是没装过的电脑了。 */
+async function withoutToolsSection() {
   await withComputer('prompts-empty', {}, async ({ page }) => {
     await check('提示：工具没装时，首页带去的地方真的有', async () => {
       await openPage(page, '首页')
@@ -725,6 +737,7 @@ async function promptsSection() {
 
 async function main() {
   await fs.mkdir(out, { recursive: true })
+  if (!only || only.includes('prompts')) await withoutToolsSection()
   if (!only || only.includes('install')) await installSection()
   await draftsSection()
   await canvasSection()
