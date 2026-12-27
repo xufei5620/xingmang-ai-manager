@@ -136,7 +136,7 @@ describe('recovery media root', () => {
 
   it.runIf(process.platform === 'win32')('shares only a concurrent bounded local drive query, excluding untrusted paths from the command', async () => {
     const f = fixture()
-    const execute = vi.mocked(runCommand)
+    const execute = vi.mocked(runCommand).mockClear()
     execute.mockResolvedValueOnce({
       stdout: path.parse(f.userData).root[0].toUpperCase() + ' system\r\n', stderr: '', exitCode: 0,
       executable: '', argv: [], signal: null, outputBytes: 10, durationMs: 0,

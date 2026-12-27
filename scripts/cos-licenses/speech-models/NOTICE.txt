@@ -1,0 +1,19 @@
+Speech models mirrored for the XingMang AI manager. The files are unmodified copies.
+星芒AI管理工具的语音输入用的两个模型，原样转存，没有改动。
+
+SenseVoiceSmall (SenseVoiceSmall-Q8_0.gguf)
+  Model name: SenseVoiceSmall
+  Author: FunAudioLLM (Alibaba Group)
+  Original model: https://huggingface.co/FunAudioLLM/SenseVoiceSmall
+  Copied from: https://huggingface.co/handy-computer/SenseVoiceSmall-gguf (GGUF conversion, 8-bit)
+  Revision: 4a08b8e900b38a977e32eb08d5d0697d6e72ba04
+  License: FunASR Model Open Source License Agreement 1.1, see SenseVoiceSmall-MODEL_LICENSE.txt
+  License source: https://github.com/modelscope/FunASR/blob/a9eb1a7c89226118a09e79da4226585e601019bf/MODEL_LICENSE
+
+Silero VAD v6.2 (silero-vad-v6.2-F32.gguf)
+  Model name: Silero VAD v6.2
+  Author: Silero Team
+  Original model: https://github.com/snakers4/silero-vad
+  Copied from: https://huggingface.co/handy-computer/silero-vad-v6.2-gguf (GGUF conversion)
+  Revision: 97bbd75179f535e4708bccdf61e9278b8b60dfc7
+  License: MIT, see silero-vad-LICENSE.txt

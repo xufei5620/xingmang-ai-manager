@@ -2,6 +2,11 @@
 .xm-tooltip-anchor { display: inline-flex; }
 .xm-tooltip-panel { position: fixed; inset: auto; margin: 0; width: max-content; max-width: 260px; padding: 8px 10px; border: 1px solid var(--pop-line); border-radius: var(--radius-input); color: var(--text); background: var(--pop-translucent); backdrop-filter: var(--overlay-blur); font: var(--font-small-compact)/var(--line-body) var(--font); box-shadow: var(--surface-pop-shadow); opacity: 0; transform: translateY(-3px) scale(.97); transform-origin: top left; transition: opacity var(--motion-instant) var(--ease-exit), transform var(--motion-instant) var(--ease-exit), display var(--motion-instant) allow-discrete, overlay var(--motion-instant) allow-discrete; }
 .xm-tooltip-panel[data-placement='right'] { pointer-events: none; transform: translateX(-4px) scale(.97); transform-origin: left center; }
+/* 窄条的提示画在侧栏里，侧栏是拖窗口的地方。Electron 45 起这个性质会传给里面的元素，也传给浏览器垫在提示底下、
+   铺满窗口的那层 ::backdrop，提示一开整个窗口都只当是在拖窗口，按钮点不动。背板不画出来，不是改成不能拖：
+   改成不能拖，提示开着时顶栏就拖不动了。 */
+.xm-tooltip-panel { -webkit-app-region: no-drag; }
+.xm-tooltip-panel::backdrop { display: none; }
 .xm-tooltip-panel:popover-open { opacity: 1; transform: translate(0, 0) scale(1); transition: opacity var(--motion-fast) var(--ease-spring), transform var(--motion-fast) var(--ease-spring), display var(--motion-fast) allow-discrete, overlay var(--motion-fast) allow-discrete; }
 @starting-style {
   .xm-tooltip-panel:popover-open { opacity: 0; transform: translateY(-3px) scale(.97); }
