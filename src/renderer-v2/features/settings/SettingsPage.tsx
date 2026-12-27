@@ -48,7 +48,7 @@ import { shortcutTools } from '../../registry/tools'
 import { AppUninstallRow } from '../app/AppUninstall'
 import { BackupCard } from './BackupCard'
 import { StorageCard } from './StorageCard'
-import { StandingInstructionsField, standingInstructionsMissedLines } from './StandingInstructions'
+import { StandingInstructionsField, standingInstructionsMissedLines, type StandingInstructionsDraft } from './StandingInstructions'
 import { VersionCard } from './VersionCard'
 import { RelayRouteRestartNotice, RelayRouteRow } from '../app/RelayRouteSettings'
 import { ThemeCards, type ThemeCardValue } from '../app/ThemeCards'
@@ -590,6 +590,8 @@ export function SettingsPage({
   useBackgroundWork('data-transfer-works', worksBusy !== null)
   // 导入的长期嘱咐有工具没写上：「工具管理」那一格下面照样列出是哪家、为什么，保存按钮可以直接再点（第三轮复查第 7 条）。
   const [standingInstructionsMissed, setStandingInstructionsMissed] = useState<{ lines: string[] } | null>(null)
+  // 长期嘱咐写了还没存的字：那一格切走分组就卸下，放在这里才留得住。设置页随账号重挂，不会带到别的账号。
+  const [standingInstructionsDraft, setStandingInstructionsDraft] = useState<StandingInstructionsDraft | null>(null)
   // 对话先导入：它更可能出错，出错时设置还没动。作品最后导：最慢，也最可能缺空间，前面的不受它影响。
   const applyImport = async (
     preview: DataTransferImportPreview,
@@ -651,6 +653,7 @@ export function SettingsPage({
       resource.setData((previous) =>
         previous ? { ...previous, settings: { ...previous.settings, standingInstructions: saved.text || undefined } } : previous,
       )
+      setStandingInstructionsDraft(null)
       instructionsMissed = missed.length > 0
       setStandingInstructionsMissed(instructionsMissed ? { lines: missed } : null)
     }
@@ -1185,6 +1188,8 @@ export function SettingsPage({
         <StandingInstructionsField
           api={api}
           saved={settings.standingInstructions ?? ''}
+          draft={standingInstructionsDraft}
+          onDraft={setStandingInstructionsDraft}
           busy={Boolean(operation.busy)}
           missedAfterImport={standingInstructionsMissed}
           save={(run, done) =>

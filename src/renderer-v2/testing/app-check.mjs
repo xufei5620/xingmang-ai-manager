@@ -1097,6 +1097,30 @@ test('the standing instructions for the AI save through their own channel and cl
   } finally { await page.close() }
 })
 
+// 0.2.28：写了还没保存就切到别的分组，那一格卸下，字就没了。
+test('standing instructions typed but not saved survive a visit to another settings group', async () => {
+  const page = await open()
+  try {
+    const settings = await openSettingsGroup(page, '工具管理')
+    const text = settings.getByTestId('settings-standing-instructions-text')
+    const save = settings.getByTestId('settings-standing-instructions-save')
+    await text.fill('先说结论')
+    await openSettingsGroup(page, '外观显示')
+    await openSettingsGroup(page, '工具管理')
+    await expect(text).toHaveValue('先说结论')
+    await expect(save).toBeEnabled()
+    // 存上以后框里跟着存着的那段走，不留旧字。
+    await save.click()
+    await waitForToast(page, '已保存，下次打开工具时生效。')
+    await text.fill('')
+    await save.click()
+    await expect(save).toBeDisabled()
+    await openSettingsGroup(page, '外观显示')
+    await openSettingsGroup(page, '工具管理')
+    await expect(text).toHaveValue('')
+    await clean(page)
+  } finally { await page.close() }
+})
 test('the standing instructions say which tool they could not go into, and why', async () => {
   const page = await open('standingMissed=grok')
   try {
