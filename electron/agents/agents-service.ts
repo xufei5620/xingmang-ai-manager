@@ -33,6 +33,7 @@ import {
   type AgentToolId,
   type AgentToolProgress,
 } from '../ui-bridge/core/agents-contract'
+import { createDelegatedUninstallChecks } from './delegated-uninstall'
 import { connectExternalClient, connectsAutomatically, type ExternalConnectCredential } from './external-connect'
 import type { HostOperations } from './host-operations'
 import { customerSentence, describeInstallFailure, keepForward, progressChange } from './install-progress'
@@ -56,6 +57,8 @@ export interface AgentsServiceDependencies {
   readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount'>
   readonly system: {
     scan(force: boolean): Promise<Pick<SystemSnapshot, 'clis' | 'desktopApps'>>
+    /** 只读这一家的本机安装状态，不能执行 CLI、修复或写入配置。 */
+    cliInstalled?(provider: ActiveProviderId): Promise<boolean>
     officialProviders(): readonly string[]
     subscribeToolsChanged?(listener: () => void): UiUnsubscribe
     readonly harness: Pick<HarnessRuntimeService, 'inspect' | 'install'>
@@ -82,6 +85,8 @@ export interface AgentsServiceDependencies {
 export type ExpiredKeyChoice = 'replace' | 'keep' | 'cancel'
 
 export interface AgentsService extends AgentsDomainService {
+  foreground(): void
+  stopUninstallChecks(): void
   accountChanged(userChanged: boolean): void
   /** 登录、切换做完以后重新看一遍；配置和官方账号都跟着人走。 */
   accountSettled(): void
@@ -95,6 +100,19 @@ const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'ha
 const accountParts: readonly FactPart[] = ['externals', 'antigravity', 'config']
 /** 这么久没看过，再进这一页时重新看一遍。 */
 const factsExpireMs = 5 * 60_000
+
+function withoutCli(system: NonNullable<AgentToolFacts['system']>, provider: ActiveProviderId): NonNullable<AgentToolFacts['system']> {
+  return {
+    ...system,
+    clis: {
+      ...system.clis,
+      [provider]: {
+        installed: false, version: null, path: null, installDirectory: null, latestVersion: null, updateAvailable: false,
+        uninstall: { available: false, reason: null, manualCommand: null },
+      },
+    },
+  }
+}
 
 const accepted: UiResult<AgentsAccepted, never> = { ok: true, data: { accepted: true } }
 
@@ -170,6 +188,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   let lookSinceChange: Promise<void> | null = null
   let lastPublished = ''
   let disposed = false
+  // 检测串行执行。交给另窗时启动的检测可能晚回来，不能拿它覆盖后来已确认卸掉的那一家。
+  const removedDuringScan = new Set<ActiveProviderId>()
+  const delegated = createDelegatedUninstallChecks(deps.system.cliInstalled, (provider) => {
+    removedDuringScan.add(provider)
+    if (facts.system) facts = { ...facts, system: withoutCli(facts.system, provider) }
+    publishChange()
+  }, now)
 
   /** 首页正在装的这一页也照样显示，两边说的是同一次安装。 */
   function operations(): AgentOperations {
@@ -228,7 +253,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   async function load(part: FactPart, force: boolean): Promise<Partial<AgentToolFacts>> {
     switch (part) {
-      case 'system': return { system: await deps.system.scan(force) }
+      case 'system':
+        removedDuringScan.clear()
+        return { system: await deps.system.scan(force) }
       case 'externals': return { externals: await deps.operations.run('external-clients:scan', [force], silent) as ExternalClientStatus[] }
       case 'antigravity': return { antigravity: await deps.operations.run('antigravity:inspect', [], silent) as AntigravityStatus }
       case 'harness': return { harness: await deps.system.harness.inspect() }
@@ -249,9 +276,17 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       // 配置、来源跟着账号走，看的时候换了人就不要了。装没装跟账号没关系。
       if (disposed || (accountParts.includes(part) && !account?.isCurrent())) return
+      if (part === 'system' && loaded.system) {
+        let system = loaded.system
+        for (const provider of removedDuringScan) system = withoutCli(system, provider)
+        loaded = { system }
+      }
       facts = { ...facts, ...loaded, officialProviders: deps.system.officialProviders() }
       for (const id of AGENT_TOOL_IDS) {
-        if (detectedStatus(id, facts).kind !== 'installed') continue
+        const { kind } = detectedStatus(id, facts)
+        const { target } = agentTools[id]
+        if (part === 'system' && kind === 'not-installed' && target.kind === 'cli') delegated.stop(target.provider)
+        if (kind !== 'installed') continue
         deps.installs?.forget(id)
         // 这一页以前没装成、后来在首页装好了：那句失败已经不对，「重试」还会再装一遍。重新安装没做完的不算，原来那份本来就在。
         if (installingAtHome.has(id) && tasks.get(id)?.kind === 'failed') tasks.delete(id)
@@ -322,8 +357,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   /** `work` 在换好文件以后还有别的事要做的，换好时叫一声 `changed`：等看清楚只等那以后的一遍。 */
-  function begin(id: AgentToolId, task: AgentToolProgress['task'], work: (changed: () => void) => Promise<void>): void {
+  function begin(id: AgentToolId, task: AgentToolProgress['task'], work: (changed: () => void) => Promise<void | 'delegated'>): void {
     const { target } = agentTools[id]
+    if (target.kind === 'cli') delegated.stop(target.provider)
     const cancellable = task !== 'uninstall' && target.kind !== 'antigravity'
     tasks.set(id, { kind: 'waiting', task, step: 'runtime', percent: null, cancellable })
     aborts.set(id, new AbortController())
@@ -336,9 +372,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     publishChange()
     void (async () => {
       let done = false
+      let handedOff = false
       let look = null as Promise<void> | null
       try {
-        await work(() => { look = lookAfterChange(id) })
+        handedOff = await work(() => { look = lookAfterChange(id) }) === 'delegated'
         done = true
       } catch (error) {
         const cancelled = isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
@@ -360,7 +397,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (done) updateTask(id, { cancellable: false })
       else publishChange()
       try {
-        await (done ? look ?? lookAfterChange(id) : refresh(partsFor(id)))
+        // 另窗卸载这时只开了窗口。现在再扫一遍既看不到结果，还会挡住回到主窗口时的只读检测。
+        if (!handedOff) await (done ? look ?? lookAfterChange(id) : refresh(partsFor(id)))
       } finally {
         if (done) tasks.delete(id)
         publishChange()
@@ -689,8 +727,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (sharedRuns.has(id) || deps.installs?.current(id)?.page === 'agents') return
     const progress = homeProgress(id)
     const last = installingAtHome.get(id)
-    if (progress) installingAtHome.set(id, progress)
-    else if (last && stopped) installingAtHome.delete(id)
+    if (progress) {
+      const { target } = agentTools[id]
+      if (target.kind === 'cli') delegated.stop(target.provider)
+      installingAtHome.set(id, progress)
+    } else if (last && stopped) installingAtHome.delete(id)
     else if (last) {
       // 首页装好了，这一页先看清楚再换掉，免得又闪一下「安装」；这一会儿没有东西可以取消了。没装成、取消了的马上说。
       installingAtHome.set(id, { ...last, cancellable: false })
@@ -704,6 +745,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const unsubscribeTools = deps.system.subscribeToolsChanged?.(() => { lookSinceChange = refresh(['system', 'harness', 'config']) })
 
   return {
+    foreground: delegated.foreground,
+    stopUninstallChecks: delegated.stopAll,
     async getSnapshot() {
       if (refreshedAt === null || now() - refreshedAt > factsExpireMs) void refresh(allParts)
       return { ok: true, data: snapshot() }
@@ -774,14 +817,21 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       begin(toolId, 'uninstall', async () => {
         updateTask(toolId, { kind: 'running', step: 'install' })
+        const account = deps.captureAccount()
+        const onDelegated = target.kind === 'cli' && account ? delegated.beforeLaunch(target.provider, () => account.isCurrent()) : undefined
         const result = await (target.kind === 'cli'
           ? deps.operations.run('cli:uninstall', [target.provider], silent)
           : deps.operations.run('desktop:uninstall-codex', [], silent)) as ToolUninstallResult
         needsRestart.delete(toolId)
         if (result.outcome === 'manual-required') {
           notify(toolId, 'problem', `${spaced(toolId)}未能自动卸载：${customerSentence(result.manualHelp.reason, '请联系客服协助处理。')}`)
-        } else if (result.outcome === 'delegated') notify(toolId, 'success', '请在打开的窗口中完成卸载。退出并重新打开星芒后，工具状态会更新。')
-        else notify(toolId, 'success', `${spaced(toolId)}已卸载`)
+        } else if (result.outcome === 'delegated') {
+          if (account?.isCurrent()) {
+            onDelegated?.()
+            notify(toolId, 'success', '请在打开的窗口中完成卸载。返回星芒后会自动检查是否已卸载。')
+          }
+          return 'delegated' as const
+        } else notify(toolId, 'success', `${spaced(toolId)}已卸载`)
       })
       return accepted
     },
@@ -862,6 +912,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return () => { listeners.delete(listener) }
     },
     accountChanged(userChanged) {
+      delegated.stopAll()
       if (!userChanged) return
       facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined }
       needsRestart.clear()
@@ -875,6 +926,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     activeCount: () => [...tasks.values()].filter(({ kind }) => kind !== 'failed').length,
     dispose() {
       disposed = true
+      delegated.stopAll()
       unsubscribeTools?.()
       unsubscribeInstalls?.()
       for (const controller of aborts.values()) controller.abort()

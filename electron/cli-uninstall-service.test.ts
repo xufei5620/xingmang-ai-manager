@@ -202,10 +202,10 @@ describe('cli uninstall service', () => {
     expect(request.env?.PATH).not.toContain('Users\\alice')
   })
 
-  // 1.0 的「AI 智能体」页平时没有「重新检测」，在窗口里卸完也不会自己变：没卸成就再点一次「卸载」，那时会重新看一遍。
+  // 1.0 回到星芒会自动检测，经典版仍保留「重新检测」。
   it.each([
     ['classic', '卸载完成。现在可以关闭此窗口，返回星芒点击「重新检测」。', '卸载未完成（错误代码 {code}）。请关闭此窗口，返回星芒点击「重新检测」；如仍未卸载，请联系客服。'],
-    ['1.0', '卸载完成。现在可以关闭此窗口，退出并重新打开星芒后，工具状态会更新。', '卸载未完成（错误代码 {code}）。请关闭此窗口，返回星芒再次点击「卸载」；如仍未卸载，请联系客服。'],
+    ['1.0', '卸载完成。现在可以关闭此窗口，返回星芒后会自动检查是否已卸载。', '卸载未完成（错误代码 {code}）。请关闭此窗口，返回星芒再次点击「卸载」；如仍未卸载，请联系客服。'],
   ] as const)('says in the uninstall window what a customer of the %s interface can do next', async (ui, succeeded, failed) => {
     setPageNamesUi(ui)
     const installDirectory = 'D:\\npm\\node_modules\\@anthropic-ai\\claude-code'
