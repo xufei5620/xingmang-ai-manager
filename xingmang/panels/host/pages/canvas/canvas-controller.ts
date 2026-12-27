@@ -498,11 +498,20 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     if (text) notify({ text })
   }
 
+  // 选文件窗口还开着、或者选好的还没放完时再点不算：每点一下都会另开一个窗口，叠在一起。
+  let picking = false
+
   async function importTo(accept: AcceptPictures, multiple: boolean): Promise<void> {
-    await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped, skippedReason = '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。' }) => {
-      const left = accept(added)
-      tell(skipped > 0 ? describeSkipped(skipped, skippedReason) : undefined, left)
-    })
+    if (picking) return
+    picking = true
+    try {
+      await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped, skippedReason = '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。' }) => {
+        const left = accept(added)
+        tell(skipped > 0 ? describeSkipped(skipped, skippedReason) : undefined, left)
+      })
+    } finally {
+      picking = false
+    }
   }
 
   async function importFiles(files: readonly File[], accept: AcceptPictures): Promise<void> {

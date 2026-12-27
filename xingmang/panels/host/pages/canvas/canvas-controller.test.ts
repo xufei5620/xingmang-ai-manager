@@ -1640,6 +1640,27 @@ describe('canvas controller, single pages', () => {
     ])
   })
 
+  it('opens one file window however often the upload is pressed, and another once that one is closed', async () => {
+    const { fake, controller } = await open()
+    let close: () => void = () => undefined
+    fake.service.importPictures.mockImplementationOnce(() => new Promise((resolve) => { close = () => resolve(uiErr('CANCELLED', '没有选图片。')) }))
+    const first = controller.assets.upload()
+    await Promise.all([controller.assets.upload(), controller.edit.pick(), controller.image.addReference()])
+    expect(fake.service.importPictures).toHaveBeenCalledTimes(1)
+    close()
+    await first
+    await controller.edit.pick()
+    expect(fake.service.importPictures).toHaveBeenCalledTimes(2)
+  })
+
+  it('can pick again after reading the chosen files broke', async () => {
+    const { fake, controller } = await open()
+    fake.service.importPictures.mockRejectedValueOnce(new Error('broken'))
+    await controller.assets.upload()
+    await controller.assets.upload()
+    expect(fake.service.importPictures).toHaveBeenCalledTimes(2)
+  })
+
   // 拖进来一张空的图，以前说的是“图片太大了”。
   it('says which dropped picture is empty, too large or unreadable, and still takes in the others', async () => {
     const { fake, texts, controller } = await open()
