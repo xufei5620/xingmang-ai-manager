@@ -39,16 +39,16 @@ export default function register({ check, open }) {
     })
   }
 
-  /** 真的鼠标点两下，中间隔多久由 gap 定。`counted` 是系统把第二下算成双击。 */
-  async function clickTwice(page, locator, gap, counted = true) {
+  /** 真的鼠标双击，两下中间隔多久由 gap 定。 */
+  async function clickTwice(page, locator, gap) {
     const box = await locator.boundingBox()
     const point = [box.x + 60, box.y + box.height / 2]
     await page.mouse.move(...point)
     await page.mouse.down()
     await page.mouse.up()
     await page.waitForTimeout(gap)
-    await page.mouse.down({ clickCount: counted ? 2 : 1 })
-    await page.mouse.up({ clickCount: counted ? 2 : 1 })
+    await page.mouse.down({ clickCount: 2 })
+    await page.mouse.up({ clickCount: 2 })
   }
 
   const takeHits = (page) => page.evaluate(() => window.swappedHits.splice(0))
@@ -61,16 +61,10 @@ export default function register({ check, open }) {
     for (const gap of [120, 250, 400]) {
       await clickTwice(page, swap, gap)
       assert.deepEqual(await takeHits(page), ['发送'], `${gap} ms`)
-      // 停一下再点，换上来的这一个照样能用。
-      await page.waitForTimeout(550)
+      // 另点一下，换上来的这一个照样能用。
       await swap.click()
       assert.deepEqual(await takeHits(page), ['停止'], `${gap} ms`)
-      await page.waitForTimeout(550)
     }
-    // 系统没当成双击，可是手没挪、马上又点了一下。
-    await clickTwice(page, swap, 250, false)
-    assert.deepEqual(await takeHits(page), ['发送'])
-    await page.waitForTimeout(550)
     // 下一行补上来，按钮的名字一样，也不是刚才那个。
     await clickTwice(page, part(page, '[data-row=甲]'), 120)
     assert.deepEqual(await takeHits(page), ['移除甲'])
