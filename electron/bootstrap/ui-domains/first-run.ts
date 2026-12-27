@@ -78,7 +78,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     return createCliInstaller({
       provider,
       installCli: (id, target) => systemService.installCli(id, target),
-      cancel: (id) => { systemService.cancelCliInstall(id) },
+      cancel: (id) => systemService.cancelCliInstall(id),
       ...(confirmInstall ? { confirmInstall } : {}),
       // 只有 Windows 上还没有 Node.js 时才会弹系统授权窗口。
       needsElevation: async () => platform === 'win32' && (await harness.inspect()).nodeVersion === null,

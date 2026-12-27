@@ -15,7 +15,7 @@ import { classifyInstallFailure, describeDiskSpace, installFailureMessages } fro
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { UpgradeNoticeController } from './upgrade-notice'
-import type { ToolInstallEntry, ToolInstallRun } from '../tool-install-board'
+import type { ToolInstallCancel, ToolInstallEntry, ToolInstallRun } from '../tool-install-board'
 import type { ChatBillingSourceKind } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
 import type {
@@ -44,7 +44,7 @@ export interface FirstRunSharedInstalls {
   interrupted(providerId: string): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
   forget(providerId: string): void
-  start(providerId: string, cancel: () => void): ToolInstallRun | null
+  start(providerId: string, cancel: ToolInstallCancel): ToolInstallRun | null
   subscribe(listener: (providerId: string) => void): () => void
 }
 
@@ -596,15 +596,24 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         return
       }
       const shared = options.installs?.start(providerId, () => {
-        run.cancelled = true
-        run.controller.abort(new Error('客户取消了安装'))
+        const outcome = installer.cancel?.() ?? { cancelled: true, reason: null }
+        // 停不下来的接着装完，不能记成客户取消了。
+        if (outcome.cancelled) {
+          run.cancelled = true
+          run.controller.abort(new Error('客户取消了安装'))
+        }
+        return outcome
       })
       const installing = installer.install({
         signal: run.controller.signal,
         onProgress(progress) {
+          const { cancellable } = progress
           const percent = progress.percent ?? null
           // 首页改选了别家以后，那一页还看着这一次。
-          shared?.report({ kind: progress.phase === 'queued' ? 'waiting' : 'running', step: progress.step ?? 'runtime', percent })
+          shared?.report({
+            kind: progress.phase === 'queued' ? 'waiting' : 'running', step: progress.step ?? 'runtime', percent,
+            ...(cancellable === undefined ? {} : { cancellable }),
+          })
           if (!owns()) return
           if (target.install.phase === progress.phase && target.install.step === progress.step && target.install.progressPercent === percent) return
           setInstall(target, progressInstallState(providerId, progress))
