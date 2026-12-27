@@ -893,7 +893,7 @@ fn tells_of_the_button_around_what_is_pointed_at() {
             around: seen.around.as_ref(),
             around_unread: seen.around_unread,
             count: 1,
-            dialog: rules::Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog },
+            dialog: rules::Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog, title_bar: seen.control_in_title_bar },
         };
         let judged = rules::check_confirmation(rules::classify(&act), None).err();
         // What is judged there is what is judged here, and the nod it asks for is the one that opens it.
@@ -952,7 +952,7 @@ fn asks_about_what_is_on_a_button_the_way_it_asks_about_the_button() {
                 }
                 // Nothing to ask about the button, or nothing to say about it: then only its words count.
                 for name in ["刷新", "返回", ""] {
-                    let known = matches!(inside, ("text", "刷新" | "×") | ("image", "保存") | ("cell" | "edit", _));
+                    let known = matches!(inside, ("text", "刷新") | ("image", "保存") | ("cell" | "edit", _));
                     assert_eq!(click(desk(name), inside, json!(null)), if known { Ok(Payload::Ack) } else { ASKS }, "{button} {name} {between:?} {inside:?}");
                 }
             }
@@ -2251,6 +2251,63 @@ fn asks_about_every_button_of_a_dialog_it_did_not_read_in_full() {
                 _ => bench.run(op, true, json!({ "keys": "space", "expect": expect, "confirmed": confirmed })),
             };
             assert_eq!(answer, expected, "{op} {unread} {name} {confirmed}");
+        }
+    }
+}
+
+#[test]
+fn tells_the_close_button_of_the_window_from_one_that_is_drawn_somewhere() {
+    let crossed = |change: fn(&mut World)| {
+        let mut desk = world();
+        desk.control(2).name = "×".into();
+        change(&mut desk);
+        desk.focused = Some(2);
+        desk
+    };
+    type Change = fn(&mut World);
+    let cases: [(Change, bool); 5] = [
+        // On a page of the program, and on a line of a list.
+        (|_| {}, false),
+        (
+            |desk| {
+                let row = extra(json!({ "id": 40, "parent": 1, "role": "list-item", "name": "张三 816.00", "bounds": { "x": 110, "y": 90, "width": 400, "height": 40 } }));
+                desk.controls.insert(1, row);
+                desk.control(2).parent = Some(40);
+            },
+            false,
+        ),
+        (|desk| desk.control(2).title_bar = true, true),
+        // Under a dialog it is still that one.
+        (
+            |desk| {
+                desk.windows[0].window_class = "#32770".into();
+                desk.control(2).title_bar = true;
+            },
+            true,
+        ),
+        (|desk| desk.windows[0].window_class = "#32770".into(), false),
+    ];
+    for (index, (change, title_bar)) in cases.into_iter().enumerate() {
+        let desk = crossed(change);
+        let mut bench = Bench::begun(desk.clone());
+        let at = bench.find("×");
+        assert_eq!(bench.observe(at).control_in_title_bar, title_bar, "{index}");
+        assert!(!bench.observe(Value::Null).control_in_title_bar, "{index}");
+        assert_eq!(press_either_way(&desk, "click", "×", &Value::Null), if title_bar { Ok(Payload::Ack) } else { ASKS }, "{index}");
+        assert_eq!(press_either_way(&desk, "click", "×", &json!("unrecognized")), Ok(Payload::Ack), "{index}");
+        // Nobody puts the cursor on the title bar: a key is judged by itself.
+        assert_eq!(press_either_way(&desk, "hotkey", "×", &Value::Null), ASKS, "{index}");
+    }
+    // On the dialog itself it is a way back, on a card of it it is not.
+    for (name, expected) in [("", Ok(Payload::Ack)), ("张三 816.00", ASKS)] {
+        let mut desk = asking_with("×", &[json!({ "role": "text", "name": "换个颜色" })]);
+        desk.controls.insert(
+            desk.controls.len() - 2,
+            extra(json!({ "id": 80, "parent": 90, "window": "1009", "role": "container", "name": name, "bounds": { "x": 600, "y": 430, "width": 190, "height": 60 } })),
+        );
+        desk.control(93).parent = Some(80);
+        for op in ["click", "hotkey"] {
+            assert_eq!(press_either_way(&desk, op, "×", &Value::Null), expected, "{op} {name}");
         }
     }
 }

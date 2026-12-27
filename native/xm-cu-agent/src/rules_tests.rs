@@ -84,11 +84,11 @@ fn reads_buttons_the_same_way() {
     let rows: Vec<(String, bool)> = examples("statuses");
     assert!(rows.len() > 500);
     expect_none("statuses", rows.iter().filter(|(value, status)| rules::is_status_text(value) != *status).map(|row| format!("{row:?}")).collect());
-    type Row = (String, Option<String>, Option<Word>, bool, Option<Retreat>);
+    type Row = (String, Option<String>, Option<Word>, bool, bool, Option<Retreat>);
     let rows: Vec<Row> = examples("retreats");
     expect_none(
         "retreats",
-        rows.iter().filter(|(name, dialog, risk, inside, expected)| rules::read_retreat(name, dialog.as_deref(), *risk, *inside) != *expected).map(|row| format!("{row:?}")).collect(),
+        rows.iter().filter(|(name, dialog, risk, inside, title_bar, expected)| rules::read_retreat(name, dialog.as_deref(), *risk, *inside, *title_bar) != *expected).map(|row| format!("{row:?}")).collect(),
     );
 }
 
@@ -192,11 +192,13 @@ struct Asked {
     dialog_unread: bool,
     #[serde(default)]
     in_dialog: bool,
+    #[serde(default)]
+    in_title_bar: bool,
 }
 
 impl Asked {
     fn dialog(&self) -> Dialog<'_> {
-        Dialog { text: self.dialog_text.as_deref(), unread: self.dialog_unread, inside: self.in_dialog }
+        Dialog { text: self.dialog_text.as_deref(), unread: self.dialog_unread, inside: self.in_dialog, title_bar: self.in_title_bar }
     }
 }
 

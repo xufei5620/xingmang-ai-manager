@@ -239,7 +239,7 @@ fn dialog_window(seen: &Observation) -> Option<&Window> {
 
 /// 点的时候拿去判的弹窗。按键时要换成光标停着的那个在不在里面。
 fn dialog_of(seen: &Observation) -> Dialog<'_> {
-    Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog }
+    Dialog { text: seen.dialog_text.as_deref(), unread: seen.dialog_unread, inside: seen.control_in_dialog, title_bar: seen.control_in_title_bar }
 }
 
 /// 主进程核的是哪个控件，现在就得还是它。
@@ -686,6 +686,7 @@ impl<D: Desktop> Operator<D> {
             dialog_unread: false,
             control_in_dialog: false,
             focused_in_dialog: false,
+            control_in_title_bar: false,
         };
         if rules::check_outside(target, session, &seen.window, seen.popup.as_ref(), self.host_directory.as_deref()).is_err() {
             return Ok(Look::from_outside(seen));
@@ -727,6 +728,7 @@ impl<D: Desktop> Operator<D> {
             seen.row_digest = digest;
         }
         seen.control = aimed.and_then(|aimed| control.as_ref().map(|control| self.describe_shown(control, aimed.reference.clone(), itself.as_ref())));
+        seen.control_in_title_bar = control.as_ref().is_some_and(|control| control.title_bar);
         seen.focused = focused.as_ref().map(|focused| self.describe_shown(focused, "f1".into(), itself.as_ref()));
         // 读弹窗里的字可能要一两秒。这之后控件都要再读一遍才能动。
         if let Some((text, unread)) = self.read_dialog(&seen) {
@@ -1155,7 +1157,10 @@ impl<D: Desktop> Operator<D> {
         };
         let Look { seen, focused, .. } = self.verify(target, None, Aim::Input { pointed: false }, Some(&popup))?;
         check_expected(params.expect.as_ref(), seen.focused.as_ref())?;
-        rules::check_confirmation(rules::classify(&Act::Key { effect, focused: seen.focused.as_ref(), dialog: Dialog { inside: seen.focused_in_dialog, ..dialog_of(&seen) } }), params.confirmed)?;
+        rules::check_confirmation(
+            rules::classify(&Act::Key { effect, focused: seen.focused.as_ref(), dialog: Dialog { inside: seen.focused_in_dialog, title_bar: false, ..dialog_of(&seen) } }),
+            params.confirmed,
+        )?;
         self.gate.spend(seq)?;
         // 上面核的是哪个控件，按下去之前光标就还得在哪个上面。
         self.send(seq, target, &Last { layout: &Layout::of(&seen), point: None, cursor: Cursor::Still(focused.as_ref()) }, &press(&keys))?;

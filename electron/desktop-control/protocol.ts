@@ -288,6 +288,8 @@ export interface AgentObservation {
   readonly controlInDialog: boolean
   /** 光标停着的那个也一样。 */
   readonly focusedInDialog: boolean
+  /** 要点的是窗口标题栏上系统自己的那个关闭按钮。报上来的名字也是“×”，单子、卡片上自己画的“×”不算。 */
+  readonly controlInTitleBar: boolean
   /** 弹窗里的字没读全：控件太多、有一块对方软件不回话、有个框问不出写着什么、字太多，或者除了标题一句都没读到。`dialogText` 是读到了的那些。 */
   readonly dialogUnread: boolean
 }
