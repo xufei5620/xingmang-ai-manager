@@ -83,6 +83,8 @@ export interface GroupChatActions {
   onBrowseFolder(): void
   /** null 是加到新建的那一份，不然加到这个群聊接着改的那一份。 */
   onUpload(groupId: string | null): void
+  /** 粘贴的是图片或文件。内容由主进程去剪贴板取。 */
+  onPasteFiles(groupId: string | null): void
   onStart(): void
   onCancelStart(groupId: string): void
   onFollowUpDraftChange(groupId: string, change: Partial<GroupChatFollowUpDraft>): void

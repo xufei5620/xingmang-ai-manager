@@ -45,7 +45,8 @@ export interface ChatAttachmentServiceOptions {
 }
 
 export interface ChatAttachmentService {
-  pick(userId: number, remaining: number): Promise<AiStoredAsset[]>
+  /** pickFiles 换掉默认的选文件框：要贴在自己窗口上的那几处用。 */
+  pick(userId: number, remaining: number, pickFiles?: () => Promise<string[]>): Promise<AiStoredAsset[]>
   paste(userId: number, remaining: number): Promise<AiStoredAsset[]>
   readDataUri(userId: number, assetId: string): Promise<string>
 }
@@ -123,9 +124,9 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     return assets
   }
 
-  async function pick(userId: number, remaining: number): Promise<AiStoredAsset[]> {
+  async function pick(userId: number, remaining: number, pickFiles = options.pickFiles): Promise<AiStoredAsset[]> {
     assertRemaining(remaining)
-    const paths = await options.pickFiles()
+    const paths = await pickFiles()
     if (!paths.length) return []
     return storeFiles(userId, remaining, paths)
   }

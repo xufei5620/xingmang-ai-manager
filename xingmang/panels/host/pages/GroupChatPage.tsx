@@ -65,6 +65,7 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
       onDraftChange={store.changeDraft}
       onBrowseFolder={() => void store.browseFolder()}
       onUpload={(groupId) => void store.addImages(groupId)}
+      onPasteFiles={(groupId) => void store.addImages(groupId, 'paste')}
       onStart={() => void store.start()}
       onCancelStart={(groupId) => void store.cancelStart(groupId)}
       onFollowUpDraftChange={store.changeFollowUp}

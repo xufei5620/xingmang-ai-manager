@@ -209,6 +209,8 @@ export interface GroupChatFolder {
 export interface GroupChatChooseImagesInput {
   /** 已经加了几张，跟这次选的一起不超过上限。 */
   readonly attached: number
+  /** 客户在输入框里粘贴。图片由主进程去剪贴板取，不写就是打开选择窗口。 */
+  readonly source?: 'paste'
 }
 
 export interface GroupChatShowInFolderInput {
@@ -391,7 +393,7 @@ export interface GroupChatDomainService {
   listFolders(): Promise<UiResult<readonly GroupChatFolder[], GroupChatErrorCode>>
   /** 打开系统的文件夹选择窗口。取消是 null。 */
   chooseFolder(): Promise<UiResult<GroupChatFolder | null, GroupChatErrorCode>>
-  /** 打开系统的图片选择窗口。过大的缩小以后再存。取消是空的。 */
+  /** 打开系统的图片选择窗口，或者从剪贴板取。过大的缩小以后再存。取消、剪贴板里没有图片是空的。 */
   chooseImages(input: GroupChatChooseImagesInput): Promise<UiResult<readonly ChatMessageAttachmentInput[], GroupChatErrorCode>>
   /** 只在文件夹里指给客户看，不替客户打开 AI 写的文件。 */
   showInFolder(input: GroupChatShowInFolderInput): Promise<UiResult<{ readonly shown: true }, GroupChatErrorCode>>
