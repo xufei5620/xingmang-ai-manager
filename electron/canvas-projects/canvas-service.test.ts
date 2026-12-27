@@ -495,12 +495,17 @@ describe('canvas service: local work', () => {
 
   it('stores the enlarged picture and drops it when the account changed meanwhile', async () => {
     const gate = hold<Buffer>()
-    const upscale = vi.fn(() => gate.promise)
+    const started = hold<void>()
+    const upscale = vi.fn(() => {
+      started.release()
+      return gate.promise
+    })
     const fixture = await canvasServiceFixture({ upscale })
     const { service, host, events } = fixture.open()
     const source = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(20, 10) }))
     dataOf(await service.upscalePicture({ assetId: source.assetId, factor: 4 }))
-    await vi.waitFor(() => expect(upscale).toHaveBeenCalledWith(expect.any(Buffer), { width: 20, height: 10 }, 4, expect.any(AbortSignal)))
+    await started.promise
+    expect(upscale).toHaveBeenCalledWith(expect.any(Buffer), { width: 20, height: 10 }, 4, expect.any(AbortSignal))
     await fixture.switchAccount(8)
     const before = events.length
     gate.release(await solidPng(80, 40))
@@ -663,9 +668,13 @@ describe('canvas service: copying a classic canvas once', () => {
       workflow: { schemaVersion: 2, name: '老画布', nodes: [{ id: 'p', kind: 'image', position: { x: 0, y: 0 }, data: { prompt: '', result: { kind: 'image', assetId: 'kept', width: 7, height: 5 } } }], edges: [] },
     }])
     const gate = hold<Buffer>()
-    fixture.classic.readPicture.mockImplementationOnce(() => gate.promise)
+    const started = hold<void>()
+    fixture.classic.readPicture.mockImplementationOnce(() => {
+      started.release()
+      return gate.promise
+    })
     const calls = [service.importClassicProject({ classicId }), service.importClassicProject({ classicId })]
-    await vi.waitFor(() => expect(fixture.classic.readPicture).toHaveBeenCalled())
+    await started.promise
     gate.release(await solidPng(7, 5))
     const [first, second] = (await Promise.all(calls)).map(dataOf)
     expect(second).toEqual(first)
