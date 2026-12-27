@@ -60,6 +60,14 @@ interface Entry {
   readonly bytes: number
 }
 
+/** What a second file says, put down beside a file that would neither change nor go away. */
+interface Aside {
+  /** Undefined as long as it has not been read. */
+  readonly content: string | null | undefined
+  /** The digest of the one content it counts instead of. It counts by itself as well, as soon as the file is gone. */
+  readonly instead: string
+}
+
 interface Slot {
   readonly conversationId: string | null
   readonly file: string
@@ -67,14 +75,9 @@ interface Slot {
   entry: Entry | null
   /** What is in the file, null without one. Undefined when that is not known, or nothing this version can read. */
   written: string | null | undefined
-  /**
-   * What was put down beside a file that would neither change nor go away, and counts instead of it. Undefined without
-   * such a second file, null as well for one that has yet to be read.
-   */
-  aside: string | null | undefined
-  /** Whether there are words in that second file. They count by themselves as soon as the file is gone. */
-  asideHasWords: boolean
-  /** What is in the file was sent or deleted since, and must not be offered to be paid for again. */
+  /** Undefined without a second file. */
+  aside: Aside | undefined
+  /** What a restart would find was sent or deleted since, and must not be offered to be paid for again. */
   settled: boolean
   /** Whether the words of last time are known. Null until somebody asks, and again when they could not be read. */
   filling: Promise<boolean> | null
@@ -104,12 +107,12 @@ function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras
   return { draft, json, bytes: Buffer.byteLength(json) + 1 }
 }
 
-/** A conversation does not list its folder. */
-function hasArrived(typed: ChatDraft, { unconfirmedText, unconfirmedExtras }: ChatDraft): boolean {
+/** A conversation does not list its folder. One where something has been typed since was not just begun when the app was killed. */
+function hasArrived(typed: ChatDraft, { text, unconfirmedText, unconfirmedExtras }: ChatDraft): boolean {
   function listOf(extras: ChatDraft['extras']): string {
     return JSON.stringify((extras ?? []).flatMap(({ kind, name }) => kind === 'folder' ? [] : [[kind, name]]).sort())
   }
-  return unconfirmedText === typed.text && listOf(unconfirmedExtras) === listOf(typed.extras)
+  return text === '' && unconfirmedText === typed.text && listOf(unconfirmedExtras) === listOf(typed.extras)
 }
 
 function isText(value: unknown): value is string {
@@ -173,17 +176,34 @@ function contentOf({ entry }: Pick<Slot, 'entry'>): string | null {
   return entry && `{"version":1,"draft":${entry.json}}\n`
 }
 
-/** Whether a restart would find the newest words, and nothing else. */
+/** Whether it is the second file that counts. */
+function counts({ written, aside }: Slot): boolean {
+  return aside !== undefined && (written === null || (written !== undefined && aside.instead === digest(written)))
+}
+
+/** What a restart would find. Undefined when that is not known. */
+function foundIn(slot: Slot): string | null | undefined {
+  const found = counts(slot) ? slot.aside?.content : slot.written
+  return found === noWords ? null : found
+}
+
 function isKept(slot: Slot): boolean {
-  return (slot.aside === undefined ? slot.written : slot.aside) === contentOf(slot)
+  return foundIn(slot) === contentOf(slot)
+}
+
+/** Whether the words on their way are on the disk. What has been typed since does not matter here. */
+function isSentKept(slot: Slot): boolean {
+  const sent = slot.entry?.draft.unconfirmedText
+  return !sent || parseDraft(parseFile(foundIn(slot) ?? null)?.draft)?.unconfirmedText === sent
 }
 
 /** With the names of all files for one that has yet to be read. */
 function createSlot(folder: string, conversationId: string | null, files?: ReadonlySet<string>): Slot {
   const fileName = fileNameOf(conversationId)
   return {
-    conversationId, file: path.join(folder, fileName), entry: null, written: files ? undefined : null, aside: files?.has(asidePrefix + fileName) ? null : undefined,
-    asideHasWords: false, settled: false, filling: files ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
+    conversationId, file: path.join(folder, fileName), entry: null, written: files ? undefined : null,
+    aside: files?.has(asidePrefix + fileName) ? { content: undefined, instead: '' } : undefined,
+    settled: false, filling: files ? null : Promise.resolve(true), timer: null, due: 0, writing: Promise.resolve(), waiting: [],
   }
 }
 
@@ -236,21 +256,31 @@ async function store(file: string, content: string | null): Promise<void> {
 }
 
 async function dropAside(slot: Slot): Promise<void> {
-  if (slot.aside !== undefined) await store(asideOf(slot.file), null)
+  if (slot.aside) await store(asideOf(slot.file), null)
   slot.aside = undefined
-  slot.asideHasWords = false
 }
 
-/** True once the file says this, and nothing beside it says otherwise. */
+function asideHasWords({ aside }: Slot): boolean {
+  return aside !== undefined && aside.content !== null
+}
+
+/** True once the file says this, and nothing beside it says otherwise. The app may be killed after any step. */
 async function put(slot: Slot, content: string | null): Promise<boolean> {
   try {
-    if (content === null && slot.asideHasWords) {
+    if (content === null && asideHasWords(slot)) {
       // Whichever of the two goes first, the other one would count. So one of them says first that there is nothing.
       await putAside(slot, null)
-      if (slot.asideHasWords) {
+      if (asideHasWords(slot)) {
         if (slot.written !== noWords && await store(slot.file, noWords).then(() => true, () => false)) slot.written = noWords
-        if (slot.written === noWords) await dropAside(slot)
+        // The one that does not count goes first, also when there is no room to say anything.
+        if (!counts(slot)) await dropAside(slot)
       }
+    }
+    // The same words as back then, once more: the second file would count again.
+    if (content !== null && content !== slot.written && slot.aside?.instead === digest(content)) {
+      // The only one left has to say something newer first.
+      if (counts(slot)) return false
+      await dropAside(slot)
     }
     if (content !== slot.written) await store(slot.file, content)
     slot.written = content
@@ -264,11 +294,12 @@ async function put(slot: Slot, content: string | null): Promise<boolean> {
 /** Another program holds on to words that were sent. Until it lets go, a second file says what is true instead of exactly that content. */
 async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
   const content = contentOf({ entry })
-  if (typeof slot.written !== 'string' || (content === slot.aside && slot.asideHasWords === (entry !== null))) return
+  const { written } = slot
+  if (written === undefined || (counts(slot) && slot.aside?.content === content)) return
+  const instead = written === null ? '' : digest(written)
   try {
-    await store(asideOf(slot.file), `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${digest(slot.written)}"}\n`)
-    slot.aside = content
-    slot.asideHasWords = entry !== null
+    await store(asideOf(slot.file), `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${instead}"}\n`)
+    slot.aside = { content, instead }
   } catch {
     // Neither works. It is tried again like any other write.
   }
@@ -277,28 +308,24 @@ async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
 /** Throws while one of the two files cannot be read. */
 async function fill(slot: Slot, limit: number): Promise<void> {
   const content = await readFile(slot.file, limit)
-  const beside = slot.aside === undefined ? null : parseFile(await readFile(asideOf(slot.file), limit))
+  const beside = slot.aside ? parseFile(await readFile(asideOf(slot.file), limit)) : null
   const unpack = (value: unknown) => {
     const draft = parseDraft(value)
     return draft?.conversationId === slot.conversationId ? pack(draft) : null
   }
   // Forgotten while it was being read.
   if (slot.settled) return
-  if (beside && (content === null || beside.instead === digest(content))) {
-    slot.entry = unpack(beside.draft)
-    slot.written = content ?? undefined
-    slot.aside = contentOf(slot)
-    slot.asideHasWords = slot.entry !== null
-    slot.settled = true
-    return
+  if (slot.aside) {
+    const entry = unpack(beside?.draft)
+    slot.aside = { content: contentOf({ entry }), instead: typeof beside?.instead === 'string' ? beside.instead : '' }
+    if (beside && (content === null || slot.aside.instead === digest(content))) {
+      slot.entry = entry
+      slot.written = content
+      return
+    }
   }
   slot.entry = unpack(parseFile(content)?.draft)
   slot.written = slot.entry || content === noWords ? content : undefined
-  // It speaks of something the file no longer says. Left there, it would count again as soon as the file is gone or says the same once more.
-  if (slot.aside !== undefined) {
-    slot.aside = contentOf(slot)
-    slot.asideHasWords = beside !== null && unpack(beside.draft) !== null
-  }
 }
 
 /** False as well when nobody can tell. */
@@ -341,7 +368,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     const used = [...shelf.values()].reduce((sum, { entry }) => sum + (entry?.bytes ?? 0), 0)
     slot.filling ??= fill(slot, Math.max(1, maximumBytes - used)).then(() => {
       // Something is left to be tidied up beside it.
-      if (slot.aside !== undefined) schedule(shelf, slot, settledDelay)
+      if (slot.aside) schedule(shelf, slot, settledDelay)
       return true
     }, () => {
       slot.filling = null
@@ -359,22 +386,28 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const content = contentOf({ entry })
       slot.settled = false
       // Words that went from the home page into a conversation are on the disk there first.
-      if (slot.conversationId === null && content === null && slot.written !== null) {
-        await Promise.all([...shelf.values()].filter(other => other !== slot).map(other => other.timer ? write(shelf, other) : other.writing))
+      let mayGo = true
+      if (slot.conversationId === null && content === null && foundIn(slot) !== null) {
+        const others = [...shelf.values()].filter(other => other !== slot)
+        await Promise.all(others.map(other => other.timer ? write(shelf, other) : other.writing))
+        mayGo = others.every(isSentKept)
       }
       // A file nobody could read may be from a newer version. It stays until there is something to put in its place.
-      let done = (content === null && slot.written === undefined && !settled) || await put(slot, content)
-      if (!done && settled && slot.written !== content) {
+      let done = mayGo && ((content === null && slot.written === undefined && !settled) || await put(slot, content))
+      if (!done && mayGo && foundIn(slot) !== content && slot.written !== content && (settled || counts(slot))) {
         await putAside(slot, entry)
         // Taking the old words away needs no room on the disk, and makes some. The new ones are safe beside them, if they fit there.
-        const emptied = content !== null && slot.aside === content
+        const emptied = content !== null && foundIn(slot) === content
           ? await store(slot.file, null).then(() => { slot.written = null; return true }, () => false)
-          : await put(slot, null)
+          : settled && await put(slot, null)
         if (emptied) done = await put(slot, content)
-        if (!done) slot.settled = true
       }
+      if (settled && foundIn(slot) !== content) slot.settled = true
       // The words are still held here. The next change tries again, and so does leaving.
       if (!done) schedule(shelf, slot, retryDelay)
+      // The home page may have been waiting for this one.
+      const home = shelf.get(null)
+      if (home && home !== slot && home.settled && home.timer && isSentKept(slot)) schedule(shelf, home, settledDelay)
       for (const tell of waiting) tell()
     })
     return slot.writing
