@@ -9,6 +9,7 @@ import { MissingNotice } from '../home/MissingNotice'
 import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, VoiceMenu } from '../home/ComposerMenus'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip } from '../home/composer-state'
 import type { ComposerProvider, ComposerSelection } from '../home/types'
+import { SendOrStopButton } from './SendOrStopButton'
 import '../home/home.css'
 import './conversation.css'
 
@@ -162,9 +163,10 @@ export function ConversationComposer(props: ConversationComposerProps) {
         {voice.status === 'listening'
           ? <Listening elapsedSeconds={voice.elapsedSeconds} onFinish={props.onVoiceFinish} />
           : openFeatures.has('voice') && <IconButton {...trigger('voice')} icon="mic" iconSize={18} label="语音输入" onClick={voice.status === 'ready' ? props.onVoiceStart : trigger('voice').onClick} />}
-        {running
-          ? <button type="button" className="composer-send" title={stopping ? '正在停止' : '停止'} aria-label={stopping ? '正在停止' : '停止'} disabled={stopping} onClick={props.onStop}><i className="conversation-stop-mark" /></button>
-          : <button type="button" className="composer-send" title={sendBlock ?? '发送'} aria-label="发送" disabled={!ready} onClick={props.onSend}><Icon name="arrow-up" size={19} /></button>}
+        <SendOrStopButton
+          stop={running ? { label: stopping ? '正在停止' : '停止', disabled: stopping, onStop: props.onStop } : undefined}
+          send={{ title: sendBlock ?? '发送', disabled: !ready, onSend: props.onSend }}
+        />
       </div>
       {menu && (
         <Popover key={menu} compact anchor={anchor} boundary={container} width={menuWidths[menu]} label={menuLabels[menu]} onClose={() => setMenu(null)}>
