@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
+import { setPageNamesUi } from './ui-page-names'
 import { addCodexDesktopPackage } from './codex-desktop-appx'
 import { createCodexDesktopService } from './codex-desktop-service'
 import { desktopBucketIndexUrl, desktopPackageBucketOrigin } from './desktop-package-bucket'
@@ -40,7 +41,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 })
 })
 
-function firstInstall(head: () => Promise<Response>, officialVersion = version) {
+function firstInstall(head: () => Promise<Response>, officialVersion = version, processes: unknown[] = []) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-stale-'))
   roots.push(root)
   const steps: string[] = []
@@ -49,7 +50,7 @@ function firstInstall(head: () => Promise<Response>, officialVersion = version) 
   const absent = { packages: [], source: null, confirmedAbsent: true, error: null }
   probe.mockImplementation(script => {
     if (script.includes('Get-StartApps')) {
-      return { startApps: [], startAppsError: null, processes: [], processesError: null, package: absent, packageError: null }
+      return { startApps: [], startAppsError: null, processes, processesError: null, package: absent, packageError: null }
     }
     if (script.includes('AppxSignature.p7x')) {
       steps.push('verify ' + downloaded)
@@ -113,6 +114,22 @@ function firstInstall(head: () => Promise<Response>, officialVersion = version) 
 }
 
 describe('Windows Codex install when the bucket index has expired', () => {
+  it('names the workbench retry button when the installed version is unreadable', async () => {
+    setPageNamesUi('1.0')
+    try {
+      const head = vi.fn<() => Promise<Response>>()
+      const f = firstInstall(head, version, [{
+        ProcessId: 4242, ParentProcessId: 1, Name: 'ChatGPT.exe',
+        ExecutablePath: 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.721.4979.0_x64__abc123\\ChatGPT.exe',
+        OwnerSid: 'S-1-5-21-1234', CurrentOwnerSid: 'S-1-5-21-1234', SessionId: 2, CurrentSessionId: 2,
+        PackageFamilyName: 'OpenAI.Codex_abc123',
+      }])
+      await expect(f.install()).rejects.toThrow(/无法读取已安装的版本，请点击「重试」/)
+      expect(f.steps).toEqual([])
+      expect(head).not.toHaveBeenCalled()
+    } finally { setPageNamesUi('classic') }
+  })
+
   it('skips the official transfer for the same old MSIX and installs the independently verified bucket copy after Store failure', async () => {
     const f = firstInstall(async () => new Response(null, { headers: { ETag: etag, 'Content-Length': String(bytes.length) } }))
     await expect(f.install()).resolves.toEqual({ action: 'installed', installedVersion: version, previousVersion: null })

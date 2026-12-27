@@ -1,9 +1,9 @@
-import { Button } from '../../ui/controls'
+import { SettlingButton } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
 import { classNames } from '../../ui/class-names'
 import { chargeLabel, spendTitle } from './generation-options'
 import { Picture } from './Picture'
-import { useSubmitOnce } from './use-submit-once'
+import { useSubmitOnceShown, type SubmitOnceShown } from '../../ui/use-submit-once'
 import type { ChargeState, GenerationOutput } from './types'
 
 export interface OutputAction {
@@ -28,6 +28,8 @@ export interface OutputRecovery {
   blocked: boolean
   /** 只重做这一张，会再扣一次费。 */
   onRetry(): void
+  /** 已经重做了，新的在后面，这一张不再给「重试」。 */
+  redone?: boolean
   /** 没过审核时去改哪里。套图没有描述可改，按钮上的字要跟点了做的事对得上。 */
   editLabel?: string
   onEditPrompt(): void
@@ -69,9 +71,10 @@ export function describeProblem(output: GenerationOutput, recovery: OutputRecove
   }
 }
 
-export function ProblemButton({ problem, blocked }: { problem: Problem; blocked: boolean }) {
-  const once = useSubmitOnce()
-  return <Button title={problem.spends ? spendTitle('重做这一张') : undefined} disabled={problem.spends && blocked} onClick={() => once(problem.onAction)}>{problem.action}</Button>
+/** `shared` 由外面给的，几个按钮合着数：它们会挪到「停止」原来的位置上。只管会扣费的。 */
+export function ProblemButton({ problem, blocked, shared }: { problem: Problem; blocked: boolean; shared?: SubmitOnceShown }) {
+  const own = useSubmitOnceShown({ replaces: false })
+  return <SettlingButton guard={problem.spends && shared ? shared : own} title={problem.spends ? spendTitle('重做这一张') : undefined} disabled={problem.spends && blocked} onSubmit={problem.onAction}>{problem.action}</SettlingButton>
 }
 
 export function OutputTile({ output, highlighted, actions, label, ...recovery }: OutputTileProps) {
@@ -82,7 +85,7 @@ export function OutputTile({ output, highlighted, actions, label, ...recovery }:
   if (problem) {
     return (
       <div className="canvas-output waiting problem" role="status">
-        <Icon name={problem.icon} size={30} /><b>{problem.title}</b><span>{problem.detail}</span><ProblemButton problem={problem} blocked={recovery.blocked} />
+        <Icon name={problem.icon} size={30} /><b>{problem.title}</b><span>{problem.detail}</span>{!recovery.redone && <ProblemButton problem={problem} blocked={recovery.blocked} />}
       </div>
     )
   }

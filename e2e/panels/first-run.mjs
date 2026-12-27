@@ -35,4 +35,31 @@ export default function register({ check, open }) {
     await page.keyboard.press('Control+k')
     await page.getByRole('dialog').waitFor()
   })
+
+  check('short windows keep the home composer and both upgrade actions reachable', async (page) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await open('旧版升级1_提示安装配置的新位置', '.upgrade-notice')
+    const covered = []
+    // 窗口 1600×560 在默认缩放、放大到 125% 后，分别只剩下这两种页面高度。
+    for (const viewport of [{ width: 1280, height: 448 }, { width: 1024, height: 358 }]) {
+      await page.setViewportSize(viewport)
+      const blocked = await page.evaluate(async () => {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const input = document.querySelector('.composer-input textarea')
+        const buttons = document.querySelectorAll('.upgrade-notice-buttons button')
+        const missed = []
+        if (buttons.length !== 2) missed.push('missing upgrade actions')
+        for (const element of [input, document.querySelector('.composer-add'), document.querySelector('.composer-permission'), ...buttons]) {
+          const box = element.getBoundingClientRect()
+          const x = box.left + (element === input ? 8 : box.width / 2)
+          if (!element.contains(document.elementFromPoint(x, box.top + box.height / 2))) {
+            missed.push(element.getAttribute('aria-label') || element.textContent || element.className)
+          }
+        }
+        return missed
+      })
+      if (blocked.length) covered.push({ viewport, blocked })
+    }
+    assert.deepEqual(covered, [])
+  })
 }

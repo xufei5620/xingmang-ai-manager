@@ -327,6 +327,27 @@ export default function register({ check, open }) {
     assert.deepEqual([...new Set(order)].filter(Boolean).slice(0, 6), ['canvas-board-header', 'canvas-tools', 'canvas-node', 'canvas-node-tools', 'canvas-board-prompt', 'canvas-zoom'])
   })
 
+  check('double-clicking delete on an asset never takes the next one with it', async (page) => {
+    await open('应用2_我的素材', '.canvas-assets')
+    const tiles = page.locator('.canvas-assets > button')
+    const before = await tiles.count()
+    await tiles.first().click()
+    const name = page.locator('.canvas-viewer-bar b')
+    const first = await name.textContent()
+    const remove = page.getByRole('button', { name: '删除', exact: true })
+    const { x, y } = await middle(remove)
+    for (const gap of [20, 120, 300, 300]) {
+      await page.mouse.click(x, y)
+      await page.waitForTimeout(gap)
+    }
+    assert.equal(await tiles.count(), before - 1)
+    assert.notEqual(await name.textContent(), first)
+    assert.equal(await remove.getAttribute('aria-disabled'), 'true')
+    // 真的还要删下一张，等它变亮就行。
+    await remove.click()
+    assert.equal(await tiles.count(), before - 2)
+  })
+
   check('deleting a canvas node offers undo that keeps later edits', async (page) => {
     await openBoard()
     const count = await nodeCount(page)
@@ -459,6 +480,32 @@ export default function register({ check, open }) {
     await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
   })
 
+  check('stopping a queued edit never pays for a retry that takes its place', async (page) => {
+    await openExtra(page, 'editQueued', '.canvas-edit-result')
+    // 第二下在「重试」刚画出来的那一刻就点，跟机器快慢无关。
+    const covered = await page.locator('.canvas-edit-side').evaluate(async (side) => {
+      const find = (text) => [...side.querySelectorAll('button')].find((button) => button.textContent.trim() === text)
+      const box = find('停止').getBoundingClientRect()
+      find('停止').click()
+      for (let frame = 0; frame < 120 && !find('重试'); frame += 1) await new Promise((resolve) => { requestAnimationFrame(resolve) })
+      const under = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+      find('重试').click()
+      return under?.closest('button')?.textContent.trim()
+    })
+    assert.equal(covered, '重试')
+    await page.waitForTimeout(200)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    // 停手看过了再点就算，只发一次。
+    await page.waitForTimeout(1500)
+    await page.locator('.canvas-edit-result').getByRole('button', { name: '重试' }).dblclick()
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+
+    // 没有顶替谁的，一打开就能点。
+    await openExtra(page, 'editFailed', '.canvas-edit-result')
+    await page.locator('.canvas-edit-result').getByRole('button', { name: '重试' }).click()
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+  })
+
   check('canvas assets load page by page while scrolling, not all at once', async (page) => {
     await openExtra(page, 'pagedAssets', '.canvas-assets')
     const shown = () => page.locator('.canvas-assets > button').count()
@@ -481,6 +528,19 @@ export default function register({ check, open }) {
       // 示例画布里本来就有一格“短视频”，那是内容，不是入口。
       assert.doesNotMatch(words.replaceAll(/短视频\n/g, ''), /视频/, name)
     }
+  })
+
+  check('double-clicking to add the plan to the canvas never pays for the pictures', async (page) => {
+    await open('应用2_创作助手2_规划', '.canvas-assistant')
+    const assistant = page.locator('.canvas-assistant')
+    await assistant.getByRole('button', { name: '添加到画布' }).dblclick()
+    const generate = assistant.getByRole('button', { name: '生成 3 张' })
+    await generate.waitFor()
+    assert.equal(await generate.getAttribute('aria-disabled'), 'true')
+    assert.equal(await assistant.getByRole('img', { name: '正在生成' }).count(), 0)
+    // 满一秒变亮，Playwright 会等到它能点。
+    await generate.click()
+    await assistant.getByRole('img', { name: '正在生成' }).first().waitFor()
   })
 
   check('canvas pages fit 960x560, 1100x700 and 1920x1080 without sideways scrolling or lost buttons', async (page) => {

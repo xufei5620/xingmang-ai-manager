@@ -1,0 +1,171 @@
+import { libraryFormat, maximumListed, type StoredAsset } from './canvas-library'
+import { keptTurns, maximumTurns, turnsFormat, type StoredTurn } from './canvas-turns'
+import type { KeptJsonFormat } from './kept-json-file'
+
+/**
+ * 两个素材文件夹又合到一起时，「我的素材」清单和生成记录合成一份，不是谁盖掉谁。这里只算合好以后是什么样，
+ * 写盘在 media-root-move.ts。`kept` 是留下来用的那边：同一单的扣费记录也用它的，所以两边都有的以它为准。
+ * 不看钟、不用随机数：合到一半断电，重来一次算出来的还是同一份。
+ */
+export type ListSide = 'kept' | 'other'
+
+export interface ListFiles {
+  /** 文件夹里没有这个文件时是 undefined。 */
+  size(side: ListSide, file: string): number | undefined
+  /** 读硬盘出错照样抛出去，不能当成「坏了」。 */
+  read(side: ListSide, file: string, maximumBytes: number): Promise<Buffer>
+}
+
+export interface CombinedList {
+  /** 合好的内容，和写它之前的那一份。留下来用的那边不用动时没有。 */
+  readonly text?: string
+  readonly previous?: string
+  /** 合不进去的那份（坏了、更新的版本存的）：原样另放一份在旁边，不盖掉。 */
+  readonly aside?: { readonly side: ListSide; readonly file: string }
+}
+
+const listName = /^projects\/v1\/(?:library|turns-[a-z]+|[a-f0-9-]{36}\/turns)\.json$/
+
+function listOf(file: string): string | null {
+  const main = file.endsWith('.bak') ? file.slice(0, -'.bak'.length) : file
+  return listName.test(main) ? main : null
+}
+
+/** 两边都有的那几份。只有一边有的不用合，跟别的文件一样整份带走。 */
+export function findSharedLists(kept: Iterable<string>, other: Iterable<string>): string[] {
+  const [left, right] = [kept, other].map((files) => new Set([...files].flatMap((file) => listOf(file) ?? [])))
+  return [...left].filter((file) => right.has(file)).sort()
+}
+
+/** 旁边那份的名字按内容起：重来一次还是这个名字，不会越放越多。 */
+export function asideListName(file: string, sha256: string): string {
+  return `${file.replace(/\.json(?:\.bak)?$/, '')}.kept-${sha256.slice(0, 16)}.json`
+}
+
+/** 都是旧的在前。两边各自的先后不变，按时间穿插。 */
+function interleave<T extends { readonly createdAt: string }>(kept: readonly T[], added: readonly T[]): T[] {
+  const merged: T[] = []
+  let next = 0
+  for (const item of kept) {
+    while (next < added.length && added[next].createdAt < item.createdAt) {
+      merged.push(added[next])
+      next += 1
+    }
+    merged.push(item)
+  }
+  return [...merged, ...added.slice(next)]
+}
+
+/** 超出的从最早的丢起，先丢 `mayGo` 里排在前面的那一类。哪一类都不是的不丢。 */
+function trim<T>(oldestFirst: readonly T[], limit: number, mayGo: readonly ((item: T) => boolean)[]): readonly T[] {
+  let left = oldestFirst
+  for (const test of mayGo) {
+    let excess = left.length - limit
+    left = left.filter((item) => {
+      if (excess <= 0 || !test(item)) return true
+      excess -= 1
+      return false
+    })
+  }
+  return left
+}
+
+/**
+ * 只有一边移走了：分开用（`parted`）以后移走的就是移走了，不因为合到一起又冒出来。
+ * 比那还早的，说明另一边后来又放回来了；说不准的也宁可留着。
+ */
+function mergeRemoval(kept: string | null, other: string | null, parted: number): string | null {
+  if (kept && other) return kept
+  const removedAt = kept ?? other
+  return removedAt && Date.parse(removedAt) > parted ? removedAt : null
+}
+
+/** 新的在前，跟存着的次序一样。 */
+export function mergeAssets(kept: readonly StoredAsset[], other: readonly StoredAsset[], parted: number): readonly StoredAsset[] {
+  const known = new Set(kept.map(({ assetId }) => assetId))
+  const others = new Map(other.map((asset) => [asset.assetId, asset]))
+  const own = kept.map((asset) => {
+    const twin = others.get(asset.assetId)
+    return twin ? { ...asset, removedAt: mergeRemoval(asset.removedAt, twin.removedAt, parted) } : asset
+  })
+  const added = other.filter(({ assetId }) => !known.has(assetId))
+  return [...trim(interleave([...own].reverse(), [...added].reverse()), maximumListed, [
+    // 装不下时跟平时一样，先丢移走了的，再丢最早的。另一边还显示着的那条不能先丢，丢了再合一次它又冒出来。
+    ({ assetId, removedAt }) => removedAt !== null && others.get(assetId)?.removedAt !== null,
+    () => true,
+  ])].reverse()
+}
+
+function isDecided({ outputs }: StoredTurn): boolean {
+  return outputs.every(({ settled }) => settled)
+}
+
+/** 没做成、又没说清一定没扣费的。停下来的、没发出去的不算。 */
+function mayBeCharged({ outputs }: StoredTurn): boolean {
+  return outputs.some(({ ending }) => ending !== null && ending !== 'stopped' && ending !== 'not-sent')
+}
+
+/** 旧的在前。没查清的太多、一份放不下时回 null：哪一条都不能悄悄丢。 */
+export function mergeTurns(kept: readonly StoredTurn[], other: readonly StoredTurn[]): readonly StoredTurn[] | null {
+  const known = new Set(kept.map(({ turnId }) => turnId))
+  const others = new Map(other.map((turn) => [turn.turnId, turn]))
+  // 换到新文件夹以后重新记的那一轮没有描述，当时写了什么在原来那边。
+  const own = kept.map((turn) => turn.prompt ? turn : { ...turn, prompt: others.get(turn.turnId)?.prompt ?? '' })
+  const merged = trim(interleave(own, other.filter(({ turnId }) => !known.has(turnId))), keptTurns, [
+    (turn) => isDecided(turn) && !mayBeCharged(turn),
+    isDecided,
+  ])
+  return merged.length <= maximumTurns ? merged : null
+}
+
+interface ReadList<T> {
+  readonly text: string
+  readonly value: T
+  readonly file: string
+}
+
+/** 跟页面读的时候一样：正本坏了看上一份，更新的版本存的不碰（kept-json-file.ts）。 */
+async function readList<T>(format: KeptJsonFormat<T>, files: ListFiles, side: ListSide, main: string): Promise<ReadList<T> | null> {
+  for (const file of [main, main + '.bak']) {
+    const size = files.size(side, file)
+    if (size === undefined || size > format.maximumBytes) continue
+    const text = (await files.read(side, file, format.maximumBytes)).toString('utf8')
+    const reading = format.read(text)
+    if (reading.state === 'ready') return { text, value: reading.value, file }
+    if (reading.state === 'newer-version') return null
+  }
+  return null
+}
+
+async function combine<T>(
+  format: KeptJsonFormat<T>, merge: (kept: T, other: T) => T | null, files: ListFiles, main: string,
+): Promise<CombinedList | null> {
+  const kept = await readList(format, files, 'kept', main)
+  const other = await readList(format, files, 'other', main)
+  function original(side: ListSide) {
+    return { side, file: files.size(side, main) === undefined ? main + '.bak' : main }
+  }
+  if (!other) return { aside: original('other') }
+  // 留下来用的那边读不出：用读得出的这份，页面照样能用。
+  if (!kept) return { text: other.text, aside: original('kept') }
+  const merged = merge(kept.value, other.value)
+  const text = merged && JSON.stringify(merged)
+  if (!text || Buffer.byteLength(text) > format.maximumBytes || format.read(text).state !== 'ready') return { aside: original('other') }
+  if (kept.file === main) return text === kept.text ? null : { text, previous: kept.text }
+  const damaged = files.size('kept', main) !== undefined
+  return { text, previous: kept.text, ...(damaged ? { aside: original('kept') } : {}) }
+}
+
+/** 一份清单两边合起来。什么都不用动时回 null。 */
+export function combineCanvasList(main: string, files: ListFiles, parted: number): Promise<CombinedList | null> {
+  if (main.endsWith('/library.json')) {
+    return combine(libraryFormat, (kept, other) => ({
+      version: other.version > kept.version ? other.version : kept.version,
+      assets: mergeAssets(kept.assets, other.assets, parted),
+    }), files, main)
+  }
+  return combine(turnsFormat, (kept, other) => {
+    const turns = mergeTurns(kept.turns, other.turns)
+    return turns && { version: kept.version, turns }
+  }, files, main)
+}

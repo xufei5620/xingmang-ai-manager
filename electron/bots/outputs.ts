@@ -31,6 +31,23 @@ export function buildResultRows(blocks: readonly CompanionResultBlock[]): readon
   })
 }
 
+/** “文档”找不到，客户也没有另选能用的位置。 */
+export class OutputRootMissingError extends Error {
+  constructor() {
+    super('没有找到“文档”文件夹，请检查所在的硬盘是否接好')
+    this.name = 'OutputRootMissingError'
+  }
+}
+
+/** 现在能不能走到这个文件夹。搬过盘的会跟着联接看过去，盘没接上就是不在。 */
+export function isFolderThere(folder: string): boolean {
+  try {
+    return fs.statSync(folder).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 export function ensureOutputFolder(documents: string, botName: string): string {
   const directory = path.join(resolveRelocatedPath(documents), '星芒 Bot', toFileName(botName))
   ensureSafeDataDirectory(directory, 'Bot 输出文件夹')

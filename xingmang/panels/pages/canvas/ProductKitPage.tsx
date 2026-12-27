@@ -7,7 +7,7 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { BlockNotice, ModelBar, SpendButton } from './GenerationControls'
 import { OutputTile } from './OutputTile'
 import { spendTitle } from './generation-options'
-import { useSubmitOnce } from './use-submit-once'
+import { useSubmitOnce } from '../../ui/use-submit-once'
 import type { GenerationOptions, KitItem, KitItemId } from './types'
 
 const kitKinds: ReadonlyArray<{ id: KitItemId; label: string; ratio: string }> = [

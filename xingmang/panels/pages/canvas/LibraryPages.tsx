@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import templateCover from '../../assets/canvas/template-ecommerce.webp'
 import { PageHeader } from '../../app/PageHeader'
-import { Button, IconButton, Segmented } from '../../ui/controls'
+import { Button, IconButton, Segmented, SettlingButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Picture } from './Picture'
 import type { CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, PromptSample } from './types'
-import { useSubmitOnce } from './use-submit-once'
+import { useSubmitOnce, useSubmitOnceSettled } from '../../ui/use-submit-once'
 
 function SearchField({ label, value, onChange }: { label: string; value: string; onChange(value: string): void }) {
   return <label className="canvas-search"><Icon name="search" size={17} /><input aria-label={label} placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} /></label>
@@ -162,6 +162,9 @@ interface AssetViewerProps extends Pick<AssetsPageProps, 'onAddToBoard' | 'onEdi
 
 function AssetViewer({ asset, alone, onMove, onClose, onAddToBoard, onEdit, onDownload, onDelete }: AssetViewerProps) {
   const [playingId, setPlayingId] = useState<string>()
+  // 删掉这一张会换成下一张，「删除」还在原来的位置，手抖的第二下会把下一张也删了。
+  const [deletedId, setDeletedId] = useState<string>()
+  const deleteGuard = useSubmitOnceSettled(deletedId !== undefined && deletedId !== asset.id ? deletedId : '')
   const playable = asset.kind === 'video' || asset.kind === 'audio'
   return (
     <Dialog label="查看素材" width={1440} bare closeOnScrim className="canvas-viewer" onClose={onClose}>
@@ -180,7 +183,7 @@ function AssetViewer({ asset, alone, onMove, onClose, onAddToBoard, onEdit, onDo
           <Button data-autofocus onClick={() => onAddToBoard(asset.id)}><Icon name="workflow" size={16} />添加到画布</Button>
           {asset.kind === 'image' && <Button onClick={() => onEdit(asset.id)}><Icon name="brush" size={16} />修改</Button>}
           <Button onClick={() => onDownload(asset.id)}><Icon name="download" size={16} />下载</Button>
-          <Button className="canvas-viewer-delete" title="删除" aria-label="删除" onClick={() => onDelete(asset.id)}><Icon name="trash-2" size={16} /></Button>
+          <SettlingButton guard={deleteGuard} className="canvas-viewer-delete" title="删除" aria-label="删除" onSubmit={() => { setDeletedId(asset.id); onDelete(asset.id) }}><Icon name="trash-2" size={16} /></SettlingButton>
         </div>
       </div>
     </Dialog>

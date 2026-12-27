@@ -206,6 +206,7 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
       )}
       {choosing && (
         <ChooseFolderDialog
+          key={snapshot?.sessionRevision}
           service={service}
           isWindows={isWindows}
           replacing={snapshot?.state === 'ready'}

@@ -137,15 +137,30 @@ describe('settings domain', () => {
   it('reports what was really saved when one part fails, without the raw reason', async () => {
     const f = createFixture({ startupFails: true })
     const result = await f.service.updateSettings({ launchAtLogin: true, theme: 'dark' })
-    expect(result).toEqual({ ok: false, error: { code: 'SAVE_FAILED', customerMessage: '设置保存失败，请重试', retryable: true } })
+    expect(result).toEqual({ ok: false, error: { code: 'SAVE_FAILED', customerMessage: '“开机自动启动”没有保存成功，请重试', retryable: true } })
     expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({ snapshot: expect.objectContaining({ settings: expect.objectContaining({ theme: 'dark', launchAtLogin: false }) }) }))
+  })
+
+  it('names every setting that was not saved, and only those', async () => {
+    const f = createFixture()
+    f.updateStoredConfig.mockRejectedValue(new Error('disk'))
+    const messageOf = async (input: Parameters<typeof f.service.updateSettings>[0]) => {
+      const result = await f.service.updateSettings(input)
+      return result.ok ? null : result.error.customerMessage
+    }
+    await expect(messageOf({ route: 'route-2' })).resolves.toBe('“线路”没有保存成功，请重试')
+    await expect(messageOf({ largeText: true, scale: '110' })).resolves.toBe('“界面大小”“大字模式”没有保存成功，请重试')
+    // 本来就是这个值的不算没存上。
+    await expect(messageOf({ largeText: true, scale: '100' })).resolves.toBe('“大字模式”没有保存成功，请重试')
+    await expect(messageOf({ scale: '110', largeText: true, reduceMotion: true, hardwareAcceleration: false })).resolves.toBe('“界面大小”“大字模式”等 4 项没有保存成功，请重试')
   })
 
   it('lists what this computer cannot change', async () => {
     const f = createFixture({ withoutPlatform: true, service: { setClaudeCommitAttribution: undefined } })
     const result = await f.service.getSettings()
     expect(result).toMatchObject({ ok: true, data: { unavailable: expect.arrayContaining(['launchAtLogin', 'theme', 'highContrast', 'omitAiSignature', 'notifyAnnouncements']) } })
-    await expect(f.service.updateSettings({ theme: 'dark' })).resolves.toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    await expect(f.service.updateSettings({ theme: 'dark' })).resolves.toMatchObject({ ok: false, error: { code: 'SAVE_FAILED', customerMessage: '“主题”暂不可用' } })
+    await expect(f.service.updateSettings({ omitAiSignature: true })).resolves.toMatchObject({ ok: false, error: { customerMessage: '“提交代码时不添加 AI 署名”暂不可用' } })
   })
 
   it('marks display acceleration as waiting for a restart until it is changed back', async () => {

@@ -54,6 +54,48 @@ export default function register({ check, open }) {
     assert.equal(await cell(page, 'chat-1').getByText('之前的内容暂时无法显示').count(), 0)
   })
 
+  check('coding: a second click never takes up a conversation that has just come under the mouse', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await say(page, 'chat-1', '安装依赖')
+    await page.locator('.code-bar').getByRole('button', { name: '新建窗口' }).click()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+    await cell(page, 'chat-2').waitFor()
+    await say(page, 'chat-2', '写一份说明')
+    await page.locator('.code-app').getByRole('button', { name: '正在运行' }).click()
+    const cards = page.locator('.code-running-card')
+    // 换上来的按钮刚画出来就点，跟机器快慢无关。
+    const pressNext = (action) => page.evaluate(async ([kind, id]) => {
+      const card = (title) => [...document.querySelectorAll('.code-running-card')].find((element) => element.getAttribute('aria-label') === title)
+      const button = (label) => [...card('写一份说明').querySelectorAll('button')].find((element) => element.textContent === label)
+      const top = () => { const box = card('写一份说明').getBoundingClientRect(); return `${box.left},${box.top}` }
+      const before = top()
+      if (kind === 'stop') button('停止').click()
+      else window.codeHost.finish(id, '装好了')
+      for (let frame = 0; frame < 120 && !(kind === 'stop' ? button('重试') : top() !== before); frame += 1) await new Promise((resolve) => { requestAnimationFrame(resolve) })
+      if (kind !== 'stop' && top() === before) throw new Error('the card never moved')
+      button('重试').click()
+    }, action)
+    const nothingNew = async () => {
+      await page.waitForTimeout(300)
+      assert.deepEqual(await page.evaluate(() => window.codeHost.sent.map(({ text }) => text)), ['安装依赖', '写一份说明'])
+      assert.equal(await cards.first().isVisible(), true)
+    }
+    // 「停止」就地换成了「重试」。
+    await pressNext(['stop'])
+    await nothingNew()
+    // 前面那一张做完走了，后面这张挪到它的位置上。
+    await page.waitForTimeout(1500)
+    await pressNext(['finish', 'chat-1'])
+    await nothingNew()
+    // 停手看过了再点，照常发一次。
+    await page.waitForTimeout(1500)
+    await cards.getByRole('button', { name: '重试' }).click()
+    await page.waitForFunction(() => window.codeHost.sent.length === 3)
+    assert.equal(await page.evaluate(() => window.codeHost.sent[2].text), '写一份说明')
+  })
+
   check('coding: the running page only refuses what it shows or opens it, and takes up a stopped conversation once', async (page) => {
     await enter(page)
     await page.getByRole('button', { name: '打开 Codex' }).click()
@@ -64,6 +106,9 @@ export default function register({ check, open }) {
     async function takeUp(label, texts) {
       await running.click()
       await page.locator('.code-running-card').getByRole('button', { name: '停止' }).click()
+      await page.locator('.code-running-card').getByRole('button', { name: label }).waitFor()
+      // 列表刚变过的头一秒点了不算。
+      await page.waitForTimeout(1500)
       await page.locator('.code-running-card').getByRole('button', { name: label }).dblclick()
       await cell(page, 'chat-1').waitFor()
       await page.waitForFunction((count) => window.codeHost.sent.length >= count, texts.length)

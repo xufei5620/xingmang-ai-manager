@@ -503,6 +503,25 @@ describe('canvas service: asking before a kit picture is paid for twice', () => 
     expect(fixture.relay).toHaveBeenCalledTimes(3)
   })
 
+  it('still asks when the last one is filed under the number of another media folder', async () => {
+    const { fixture, service, host, kit } = await kitFixture()
+    fixture.relay.mockRejectedValueOnce(dropped())
+    dataOf(await service.generateKit(kit(['main'])))
+    await fixture.idle(host)
+    // 搬回原来的文件夹以后，记录合在一起，编号用的是后来那块盘的（media-root-move.ts）。
+    const standalone = path.join(fixture.account(), 'requests', 'standalone.json')
+    fs.writeFileSync(standalone, JSON.stringify({ ...JSON.parse(fs.readFileSync(standalone, 'utf8')), projectId: randomUUID() }) + '\n')
+    const again = fixture.open()
+    expect(await again.service.generateKit(kit(['main']))).toMatchObject(unresolved)
+    expect(await again.service.generateKit(kit(['poster', 'main']))).toMatchObject(unresolved)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+    dataOf(await again.service.generateKit(kit(['poster'])))
+    await fixture.idle(again.host)
+    dataOf(await again.service.generateKit(kit(['main'], { startNew: true })))
+    await fixture.idle(again.host)
+    expect(fixture.relay).toHaveBeenCalledTimes(3)
+  })
+
   it('recognises the same product picture when it was picked again', async () => {
     const { fixture, service, host, kit } = await kitFixture()
     fixture.relay.mockRejectedValueOnce(dropped())

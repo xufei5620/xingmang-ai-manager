@@ -23,7 +23,7 @@
 .xm-button.quiet:hover { background: var(--fill); color: var(--ink); transform: none; }
 .xm-button.danger { color: var(--danger); }
 .xm-button.small { height: 32px; }
-.xm-button[disabled] { background: var(--fill-2); color: var(--ink-3); box-shadow: none; filter: none; transform: none; cursor: default; }
+.xm-button:is([disabled], .settling) { background: var(--fill-2); color: var(--ink-3); box-shadow: none; filter: none; transform: none; cursor: default; }
 .xm-app[data-theme='dark'] .xm-button:not(.primary, .quiet) { background: #233149; }
 
 .xm-icon-button {
@@ -70,8 +70,11 @@ img.xm-avatar { object-fit: cover; }
 .xm-app[data-theme='dark'] .xm-provider-logo.monochrome.on-light { filter: none; }
 
 /* 弹出层 */
-.xm-popover-scrim { position: absolute; inset: 0; z-index: 59; }
-.xm-popover { position: absolute; z-index: 60; background: var(--popover); border-radius: 22px; padding: 8px; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); animation: xm-rise .16s ease-out; }
+/* 不能拖窗口的遮罩从顶栏下面开始。顶栏里点别的控件仍先关菜单，右边留出窗口按钮（8 + 10 + 3 × 42）。 */
+.xm-popover-scrim { position: absolute; inset: 64px 0 0; z-index: 59; }
+.xm-popover-scrim::before { content: ''; position: absolute; bottom: 100%; left: 0; right: 144px; height: 64px; }
+[data-platform='macos'] .xm-popover-scrim::before { right: 0; }
+.xm-popover { position: absolute; z-index: 60; overflow: hidden auto; background: var(--popover); border-radius: 22px; padding: 8px; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); animation: xm-rise .16s ease-out; }
 .xm-popover.compact { border-radius: 18px; padding: 6px; }
 .xm-popover-card { background: var(--card); border-radius: 15px; box-shadow: 0 0 0 1px var(--line); }
 .xm-popover.compact > .xm-popover-card { border-radius: 13px; padding: 5px; }

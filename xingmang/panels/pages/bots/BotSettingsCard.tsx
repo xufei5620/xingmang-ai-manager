@@ -2,6 +2,7 @@ import type { CompanionDetail } from '../../../core/companion-contract'
 import { useState, type FormEvent } from 'react'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
 import { limits, resolvePose, resolveTone } from './bot-state'
@@ -10,6 +11,7 @@ import type { BotsActions, SettingsChange } from './types'
 function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(text: string): unknown; onCancel(): void }) {
   const [text, setText] = useState(initial)
   const [pending, run] = usePending()
+  useUnsavedText('Bot 的记忆', !pending && text.trim() !== '' && text.trim() !== initial)
   function submit(event: FormEvent) {
     event.preventDefault()
     if (text.trim() === '' || text.trim() === initial) onCancel()
@@ -26,6 +28,7 @@ function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(t
 function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions }) {
   /** 正在改哪一条；'new' 是新加的那条。 */
   const [editing, setEditing] = useState<string | null>(null)
+  const leave = useLeaveGuard()
   const { memories, companionId } = bot
   const full = memories.length >= limits.maxMemories
   async function save(text: string, memoryId?: string) {
@@ -36,7 +39,7 @@ function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions
     <>
       <div className="bots-side-heading">
         <h3>记忆</h3>
-        <Button variant="quiet" disabled={full} title={full ? `最多 ${limits.maxMemories} 条，请先删除不用的` : undefined} onClick={() => setEditing('new')}><Icon name="plus" size={15} />添加记忆</Button>
+        <Button variant="quiet" disabled={full} title={full ? `最多 ${limits.maxMemories} 条，请先删除不用的` : undefined} onClick={() => { if (editing !== 'new') leave(() => setEditing('new')) }}><Icon name="plus" size={15} />添加记忆</Button>
       </div>
       <div className="bots-card bots-memories">
         {memories.map(({ memoryId, text }) => editing === memoryId
@@ -44,7 +47,7 @@ function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions
           : (
             <div key={memoryId}>
               <span>{text}</span>
-              <IconButton icon="pencil" iconSize={15} label="编辑" onClick={() => setEditing(memoryId)} />
+              <IconButton icon="pencil" iconSize={15} label="编辑" onClick={() => leave(() => setEditing(memoryId))} />
               <IconButton icon="x" iconSize={15} label="删除" onClick={(event) => { if (!isRepeatedClick(event)) void actions.onRemoveMemory(companionId, memoryId) }} />
             </div>
           ))}

@@ -1,9 +1,10 @@
 import type { KeyboardEvent, MouseEvent } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import { classNames } from '../../ui/class-names'
-import { Button } from '../../ui/controls'
+import { Button, SettlingButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { useSubmitOnceSettled, type SubmitOnceShown } from '../../ui/use-submit-once'
 import { resumeAction } from '../conversation/stop-notice'
 import { findTool } from './code-view'
 import { CodeLayout, type CodeFrameProps } from './CodeColumn'
@@ -34,14 +35,14 @@ function openable(onOpen: () => void) {
   } as const
 }
 
-function RunningCard({ work, tools, onOpen, onStop, onContinue }: { work: RunningWork; tools: ReadonlyArray<CodeTool>; onOpen(): void; onStop(): void; onContinue(): void }) {
+function RunningCard({ work, tools, onOpen, guard, onStop, onContinue }: { work: RunningWork; tools: ReadonlyArray<CodeTool>; guard: SubmitOnceShown; onOpen(): void; onStop(): void; onContinue(): void }) {
   const { title, projectName, state, detail, progress, toolId, hasProgress = true } = work
   const running = state === 'running'
   return (
     <article className={classNames('code-running-card', state)} aria-label={title} {...openable(onOpen)}>
       <div className="title"><ToolMark logo={findTool(tools, toolId).logo} size={42} /><span className="text"><b>{title}</b>{projectName !== title && <small>{projectName}</small>}</span></div>
       <div className={classNames('track', running && progress === undefined && 'unknown')}><i style={progress === undefined ? undefined : { width: `${Math.max(4, progress * 100)}%` }} /></div>
-      <div className="state"><span>{detail ?? (running ? '进行中' : '已停止')}</span>{running ? <Button className="stop" onClick={onStop}>停止</Button> : <Button onClick={onContinue}>{resumeAction(hasProgress) === 'continue' ? '继续' : '重试'}</Button>}</div>
+      <div className="state"><span>{detail ?? (running ? '进行中' : '已停止')}</span>{running ? <Button className="stop" onClick={onStop}>停止</Button> : <SettlingButton guard={guard} onSubmit={onContinue}>{resumeAction(hasProgress) === 'continue' ? '继续' : '重试'}</SettlingButton>}</div>
     </article>
   )
 }
@@ -52,6 +53,8 @@ export function RunningPage(props: RunningPageProps) {
   const approvals = works.filter(({ state }) => state === 'approval')
   const active = [...works.filter(({ state }) => state === 'running'), ...works.filter(({ state }) => state === 'failed' || state === 'stopped')]
   const done = works.filter(({ state }) => state === 'done')
+  // 点「停止」时，同一个位置会换成「继续」；前面那张做完走了，后面那张也会挪过来。连点的第二下落在上面就又花一次钱。
+  const guard = useSubmitOnceSettled([...approvals, ...active].map(({ id, state }) => `${id}:${state}`).join(' '))
   return (
     <CodeLayout {...props} section="running">
       <PageHeader title="正在运行"><Button onClick={() => props.onOpenSection('tools')}><Icon name="plus" size={17} />新建窗口</Button></PageHeader>
@@ -68,7 +71,7 @@ export function RunningPage(props: RunningPageProps) {
             </article>
           )
         })}
-        {active.length > 0 && <><h2>进行中</h2><div className="code-running-cards">{active.map((work) => <RunningCard key={work.id} work={work} tools={tools} onOpen={() => props.onOpenWork(work)} onStop={() => props.onStop(work)} onContinue={() => props.onContinue(work)} />)}</div></>}
+        {active.length > 0 && <><h2>进行中</h2><div className="code-running-cards">{active.map((work) => <RunningCard key={work.id} work={work} tools={tools} guard={guard} onOpen={() => props.onOpenWork(work)} onStop={() => props.onStop(work)} onContinue={() => props.onContinue(work)} />)}</div></>}
         {done.length > 0 && (
           <>
             <h2>已完成</h2>

@@ -31,6 +31,43 @@ const notificationKinds: Readonly<Record<NotificationSetting, readonly PlatformN
   notifyAnnouncements: ['announcement'],
 }
 const notificationSettings = Object.keys(notificationKinds) as readonly NotificationSetting[]
+/** 存在系统设置那一份里的。 */
+const platformSettings: ReadonlySet<UiSettingKey> = new Set<UiSettingKey>(['theme', 'highContrast', 'launchAtLogin', 'shareUsageStatistics', ...notificationSettings])
+
+/** 没存上时说是哪一项用的，跟设置页上写的名字一样，先后也照页面。 */
+const settingNames: Readonly<Record<UiSettingKey, string>> = {
+  launchAtLogin: '开机自动启动',
+  closeBehavior: '关闭窗口时',
+  checkEnvironmentOnStart: '启动时检查运行环境',
+  desktopNotifications: '桌面通知',
+  notifyTaskAttention: '任务完成或需要确认',
+  notifyTaskInterrupted: '任务中断',
+  notifyLowBalance: '余额不足',
+  notifyInstallResults: '安装与更新结果',
+  notifyAnnouncements: '公告与活动',
+  theme: '主题',
+  scale: '界面大小',
+  largeText: '大字模式',
+  reduceMotion: '减少动画',
+  highContrast: '增强对比度',
+  hardwareAcceleration: '硬件加速',
+  route: '线路',
+  remindRestart: '切换线路后提醒重启工具',
+  downloadSource: '下载源',
+  omitAiSignature: '提交代码时不添加 AI 署名',
+  autoUpdateTools: '命令行工具始终安装最新版本',
+  sendErrorReports: '自动发送错误报告',
+  shareUsageStatistics: '匿名使用统计',
+  checkUpdatesOnStart: '启动时检查更新',
+  downloadUpdatesAutomatically: '自动下载更新',
+}
+const settingKeys = Object.keys(settingNames) as readonly UiSettingKey[]
+const maximumNamed = 2
+
+function nameSettings(keys: ReadonlyArray<UiSettingKey>): string {
+  const named = (shown: ReadonlyArray<UiSettingKey>) => shown.map((key) => `“${settingNames[key]}”`).join('')
+  return keys.length > maximumNamed ? `${named(keys.slice(0, maximumNamed))}等 ${keys.length} 项` : named(keys)
+}
 
 const routeByEndpoint = { auto: 'auto', primary: 'route-1', direct: 'route-2' } as const
 const endpointByRoute = { auto: 'auto', 'route-1': 'primary', 'route-2': 'direct' } as const
@@ -192,7 +229,7 @@ export function createSettingsRuntime(
 
   /** 真要改 Claude Code 的配置才备份；备份不成就不改。 */
   async function changeCommitAttribution(hidden: boolean): Promise<void> {
-    if (!systemService.setClaudeCommitAttribution) throw new SettingsError('SAVE_FAILED', '此设置暂不可用')
+    if (!systemService.setClaudeCommitAttribution) throw new SettingsError('SAVE_FAILED', `${nameSettings(['omitAiSignature'])}暂不可用`)
     const context = await readCurrentBackupAccountContext(hostOptions, environment.accountClient)
     await systemService.setClaudeCommitAttribution(hidden, () => {
       try {
@@ -212,7 +249,7 @@ export function createSettingsRuntime(
     const wanted = input.theme !== undefined || input.highContrast !== undefined || input.launchAtLogin !== undefined
       || input.shareUsageStatistics !== undefined || notifications.length > 0
     if (!wanted) return
-    if (!service) throw new SettingsError('SAVE_FAILED', '此设置暂不可用')
+    if (!service) throw new SettingsError('SAVE_FAILED', `${nameSettings(settingKeys.filter((key) => input[key] !== undefined && platformSettings.has(key)))}暂不可用`)
     if (input.theme !== undefined) await service.setThemePreference(input.theme)
     if (input.highContrast !== undefined) await service.setHighContrast(input.highContrast)
     if (input.shareUsageStatistics !== undefined) await service.setPrivacyPreference('anonymousUsage', input.shareUsageStatistics)
@@ -220,13 +257,20 @@ export function createSettingsRuntime(
     if (input.launchAtLogin !== undefined) await service.setStartup(input.launchAtLogin)
   }
 
-  async function settle<T>(operation: () => Promise<T>, failedMessage: string): Promise<UiResult<T, UiSettingsErrorCode>> {
+  /** 一次改好几项时，前几项可能已经存下了，只说没存上的那几项。 */
+  function describeUnsaved(input: UiUpdateSettingsInput): string {
+    const { settings } = buildSnapshot()
+    const missed = settingKeys.filter((key) => input[key] !== undefined && settings[key] !== input[key])
+    return missed.length > 0 ? `${nameSettings(missed)}没有保存成功，请重试` : '设置保存失败，请重试'
+  }
+
+  async function settle<T>(operation: () => Promise<T>, describeFailure: () => string): Promise<UiResult<T, UiSettingsErrorCode>> {
     try {
       return { ok: true, data: await operation() }
     } catch (error) {
       if (error instanceof SettingsError) return { ok: false, error: { code: error.code, customerMessage: error.message, retryable: error.code === 'SAVE_FAILED' } }
       runtimeLog.exception('config', 'ui.settings.failed', error)
-      return { ok: false, error: { code: 'SAVE_FAILED', customerMessage: failedMessage, retryable: true } }
+      return { ok: false, error: { code: 'SAVE_FAILED', customerMessage: describeFailure(), retryable: true } }
     } finally {
       // 失败时前几项可能已经存下了，也要让界面照真正存下的显示。
       emit()
@@ -242,14 +286,14 @@ export function createSettingsRuntime(
         await changePlatform(input)
         if (input.omitAiSignature !== undefined) await changeCommitAttribution(input.omitAiSignature)
         return buildSnapshot()
-      }, '设置保存失败，请重试'),
+      }, () => describeUnsaved(input)),
       saveInstructions: ({ text }) => settle(async () => {
         if (!systemService.saveStandingInstructions) throw new SettingsError('SAVE_FAILED', '自定义指令暂不可用')
         const { tools } = await systemService.saveStandingInstructions(text)
         const missed = tools.filter(({ outcome }) => outcome === 'skipped' || outcome === 'failed')
         if (missed.length > 0) throw new SettingsError('PARTLY_APPLIED', `已保存，但未能写入 ${missed.map(({ provider }) => toolNames[provider]).join('、')}`)
         return buildSnapshot()
-      }, '自定义指令保存失败，请重试'),
+      }, () => '自定义指令保存失败，请重试'),
       chooseWorkFolder: () => settle(async () => {
         const chosen = await parts.chooseDirectory()
         if (!chosen) return { status: 'cancelled' as const }
@@ -259,7 +303,7 @@ export function createSettingsRuntime(
         }
         await save({ version: 2, workspace: chosen, workspaceChosenAt: Date.now() })
         return { status: 'chosen' as const, snapshot: buildSnapshot() }
-      }, '工作文件夹保存失败，请重试'),
+      }, () => '工作文件夹保存失败，请重试'),
       subscribe(listener) {
         listeners.add(listener)
         readPlatform()

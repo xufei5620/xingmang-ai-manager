@@ -17,6 +17,7 @@ import {
   summarizeToolResults,
   type InstalledCopy,
   type InstalledTools,
+  type SavedCodexConnection,
   type SkillsTable,
   type ToolReadings,
 } from './skills-model'
@@ -38,7 +39,7 @@ const projectChanged = '工作文件夹已更换，请核对新的列表'
 
 type ExtensionServices = {
   readonly codex: Pick<CodexExtensionService,
-    'addMcpServer' | 'removeMcpServer' | 'listSkills' | 'importSkill' | 'setSkillEnabled' | 'uninstallSkill' | 'setPluginEnabled'>
+    'listMcpServers' | 'addMcpServer' | 'removeMcpServer' | 'listSkills' | 'importSkill' | 'setSkillEnabled' | 'uninstallSkill' | 'setPluginEnabled'>
   readonly providers: Pick<ProviderExtensionService, 'list' | 'mutate' | 'getRepositoryRoot'>
 }
 
@@ -150,6 +151,7 @@ export function createSkillsRuntime(
   let catalog: readonly CuratedCatalogItem[] = []
   let tools: InstalledTools = { providers: [], pluginProviders: [] }
   let readings: ToolReadings = {}
+  let savedCodexConnections: readonly SavedCodexConnection[] = []
   let table: SkillsTable = buildSkillsTable({}, [], tools)
   let ready = false
   let readAt = 0
@@ -180,7 +182,7 @@ export function createSkillsRuntime(
   }
 
   function rebuild(): void {
-    table = buildSkillsTable(readings, catalog, tools, busy)
+    table = buildSkillsTable(readings, catalog, tools, busy, savedCodexConnections)
     emit({ type: 'changed', overview: overview() })
   }
 
@@ -204,6 +206,17 @@ export function createSkillsRuntime(
     }
   }
 
+  // 没有命令行也没有桌面端时，只看用户配置里的连接，不把 Codex 加进能写入的工具名单。
+  async function readSavedCodexConnections(): Promise<void> {
+    try {
+      const servers = await services.codex.listMcpServers()
+      savedCodexConnections = servers.filter(({ origin }) => origin === 'user').map(({ name, enabled }) => ({ name, enabled }))
+    } catch (error) {
+      runtimeLog.exception('main', 'skills.read-failed', error, { provider: 'codex' })
+      loadProblem = 'Codex 的连接没有读全'
+    }
+  }
+
   async function readAll(fresh: boolean): Promise<void> {
     loadProblem = null
     if (catalog.length === 0) {
@@ -221,7 +234,10 @@ export function createSkillsRuntime(
       return
     }
     readings = Object.fromEntries(Object.entries(readings).filter(([provider]) => tools.providers.some((id) => id === provider)))
-    await Promise.all(tools.providers.map(readTool))
+    savedCodexConnections = []
+    const reads = tools.providers.map(readTool)
+    if (!tools.providers.includes('codex')) reads.push(readSavedCodexConnections())
+    await Promise.all(reads)
   }
 
   /** 现在这张表里有在另一个工作文件夹里读的。 */
@@ -354,7 +370,9 @@ export function createSkillsRuntime(
     const copies = installIds.map((installId) => (
       item?.installs.some((install) => install.id === installId && install[allowed]) ? table.copies.get(installId) : undefined
     ))
-    return copies.every((copy) => copy !== undefined) ? copies : null
+    if (!copies.every((copy) => copy !== undefined)) return null
+    // 重新读取还没完成时，界面可能拿着卸载前的编号。
+    return copies.every(({ provider }) => tools.providers.includes(provider)) ? copies : null
   }
 
   /** 项目里的那份是在另一个文件夹里列出来的：不动它，重读一遍。排着队的时候才换的，由工具服务核对。 */
@@ -395,7 +413,7 @@ export function createSkillsRuntime(
         const curated = table.curated.get(itemId)
         const item = table.items.find(({ id }) => id === itemId)
         if (!curated || !item) return failure('NOT_FOUND', '列表已经变了，请重新读取')
-        const providers = providersByName(item.addsTo)
+        const providers = providersByName(item.addsTo).filter((provider) => tools.providers.includes(provider))
         if (providers.length === 0) return failure('NO_TOOL', '这台电脑上还没有能使用它的工具')
         let directory: string | null = null
         if (curated.needsFolder) {

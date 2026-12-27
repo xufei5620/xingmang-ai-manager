@@ -126,6 +126,9 @@ type AcceptPictures = (assets: readonly CanvasAssetSummary[]) => string | undefi
 export type CanvasController = ReturnType<typeof createCanvasController>
 
 /** 画布页面的数据和动作。界面只管画和点，真正的活全在主进程。 */
+/** 隔这么久以内接着删的算同一回。提示条显示四秒多，留出停在上面看、再点下一张的工夫。 */
+const removedTogetherMilliseconds = 10_000
+
 export function createCanvasController({ notify }: CanvasControllerOptions) {
   let state = startState()
   let api: CanvasApi | undefined
@@ -141,6 +144,8 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   const listeners = new Set<() => void>()
   /** 换画布时画板整个重来，复制的那几格放在这里才能贴到另一张上。换了账号这一份也跟着没了。 */
   const clipboard: BoardClipboard = { current: null }
+  /** 接连删掉的几张素材。后一条提示顶掉前一条，所以「撤销」要把它们一起拿回来。 */
+  let removedAssets: { readonly ids: readonly string[]; readonly at: number } = { ids: [], at: -Infinity }
   /** 改图没成要重做时，涂的位置只有这里还记着。 */
   const editRequests = new Map<string, { readonly assetId: string; readonly request: EditRequest }>()
 
@@ -939,6 +944,12 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
 
   // ---- 素材、模板 ----
 
+  async function restoreAssets(ids: readonly string[]): Promise<void> {
+    removedAssets = { ids: [], at: -Infinity }
+    for (const assetId of ids) await load((current) => current.restoreAsset({ assetId }), () => undefined)
+    await loadAssets()
+  }
+
   const assets = {
     open: (openAssetId: string | undefined) => set({ openAssetId }),
     upload: () => importTo(() => undefined, true),
@@ -951,7 +962,10 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
       await load((current) => current.removeAsset({ assetId }), () => {
         const left = state.assets.filter((asset) => asset.assetId !== assetId)
         set({ assets: left, ...(state.openAssetId === assetId ? { openAssetId: left[Math.min(index, left.length - 1)]?.assetId } : {}) })
-        notify({ text: '已删除', actionLabel: '撤销', onAction: () => void load((current) => current.restoreAsset({ assetId }), () => void loadAssets()) })
+        const at = performance.now()
+        const ids = [...(at - removedAssets.at < removedTogetherMilliseconds ? removedAssets.ids.filter((id) => id !== assetId) : []), assetId]
+        removedAssets = { ids, at }
+        notify({ text: ids.length > 1 ? `已删除 ${ids.length} 个素材` : '已删除', actionLabel: '撤销', onAction: () => void restoreAssets(ids) })
       })
     },
   }

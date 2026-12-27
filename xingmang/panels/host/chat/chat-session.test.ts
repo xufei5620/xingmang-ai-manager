@@ -231,7 +231,7 @@ describe('words that were not sent', () => {
       session.setText('talk-1', text)
       await settle()
     }
-    const said = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'
+    const said = '没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，可能是磁盘满了，或者有别的程序正占着星芒的文件'
     expect(notes).toEqual([said])
     expect(session.hasUnsentWords()).toBe(true)
     saveDraft.mockResolvedValue(uiOk({ kept: true }))
@@ -251,6 +251,17 @@ describe('words that were not sent', () => {
     session.setHomeText('还是满的')
     await settle()
     expect(notes).toEqual([said, said])
+  })
+
+  it.each([
+    ['disk-full', '磁盘满了，没发出去的文字存不进电脑，退出账号或关闭星芒后不会保留，请先清理磁盘'],
+    ['in-use', '没发出去的文字暂时存不进电脑，可能有别的程序正占着星芒的文件，退出账号或关闭星芒后不会保留'],
+  ] as const)('are said not to be kept with the reason when there is one: %s', async (cause, said) => {
+    const { session, notes, saveDraft } = await openWithDrafts()
+    saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'not-written', cause }))
+    session.setHomeText('写不进去')
+    await settle()
+    expect(notes).toEqual([said])
   })
 
   it('are said once not to be kept, even while a shorter one still fits', async () => {
@@ -392,7 +403,7 @@ describe('words that were not sent', () => {
     expect(notes).toEqual([])
     session.setText('talk-2', '另一句')
     await settle()
-    expect(notes).toEqual(['没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'])
+    expect(notes).toEqual(['没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，可能是磁盘满了，或者有别的程序正占着星芒的文件'])
   })
 
   it('are asked for again while they cannot be read, and nothing is handed over that would replace them', async () => {
@@ -771,6 +782,32 @@ describe('skills that go with one message', () => {
 })
 
 describe('chat session on the home page', () => {
+  it('opens a folder once per sign-in while pending, and never lets the old reply unlock the new one', async () => {
+    let finishOld: () => void = () => undefined
+    let finishNew: () => void = () => undefined
+    const old = new Promise<void>((resolve) => { finishOld = resolve })
+    const next = new Promise<void>((resolve) => { finishNew = resolve })
+    const openProjectFolder = vi.fn<ChatDomainService['openProjectFolder']>(async () => uiOk({ opened: true as const }))
+      .mockImplementationOnce(async () => { await old; return uiErr('PROJECT_FOLDER_NOT_FOUND', '上次登录的失败') })
+      .mockImplementationOnce(async () => { await next; return uiErr('PROJECT_FOLDER_NOT_FOUND', '请重新选择') })
+    const { session, notes } = await open({ openProjectFolder })
+    const first = session.openFolder('same')
+    const duplicate = session.openFolder('same')
+    expect(openProjectFolder).toHaveBeenCalledTimes(1)
+    session.signIn('xm:8')
+    const second = session.openFolder('same')
+    finishOld()
+    await Promise.all([first, duplicate])
+    const repeated = session.openFolder('same')
+    await session.openFolder('other')
+    expect(openProjectFolder.mock.calls.map(([input]) => input.folderId)).toEqual(['same', 'same', 'other'])
+    finishNew()
+    await Promise.all([second, repeated])
+    expect(notes).toEqual(['请重新选择'])
+    await session.openFolder('same')
+    expect(openProjectFolder).toHaveBeenCalledTimes(4)
+  })
+
   it('opens the chosen folder by its number, says why it could not, and keeps the choice', async () => {
     const openProjectFolder = vi.fn(async (_: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>> => uiOk({ opened: true }))
     const { session, notes } = await open({

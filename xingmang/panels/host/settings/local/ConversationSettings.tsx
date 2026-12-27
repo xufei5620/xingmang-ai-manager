@@ -33,7 +33,7 @@ function ConversationSettings({ domains, showToast }: HostSettingsProps<'setting
       onWorkChange={change}
       onPickFolder={() => void pickFolder()}
       instructionsDraft={draft}
-      onInstructionsDraftChange={setDraft}
+      onInstructionsDraftChange={(text) => setDraft(text, text !== undefined && text.trim() !== instructions.trim() ? '自定义指令' : undefined)}
       onSaveInstructions={async (text) => {
         const result = await settle(() => domains.settings.saveInstructions({ text }))
         if (result.ok) {
