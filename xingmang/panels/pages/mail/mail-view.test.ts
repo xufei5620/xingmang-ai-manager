@@ -22,6 +22,7 @@ describe('checkCredential', () => {
     expect(checkCredential('gmail', 'a@gmail.com', 'abcd efgh ijkl mnop')).toEqual({})
     expect(checkCredential('icloud', 'a@icloud.com', 'abcd-efgh-ijkl-mnop')).toEqual({})
     expect(checkCredential('netease', 'a@163.com', 'ABCD1234EFGH5678')).toEqual({})
+    for (const extra of [' ', '\u3000', '\r\n', '\u200b', '\u00ad', '\ufeff']) expect(checkCredential('qq', 'a@qq.com', `abcd${extra}efgh${extra}ijkl${extra}mnop`), JSON.stringify(extra)).toEqual({})
   })
 
   it('names the common mistake, a login password, before the length', () => {
