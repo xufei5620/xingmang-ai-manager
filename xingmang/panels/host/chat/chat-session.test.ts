@@ -162,7 +162,7 @@ describe('words that were not sent', () => {
     expect(handed).toEqual([{ conversationId: 'talk-1', text: '后面写的' }])
 
     handed.length = 0
-    sendMessage.mockResolvedValueOnce(uiErr('SERVER_ERROR', '没有发送'))
+    sendMessage.mockResolvedValueOnce(uiErr('BACKEND_GUARD_BLOCKED', '没有发送'))
     session.send('talk-1')
     await settle()
     session.setText('talk-1', '另一句')
