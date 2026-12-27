@@ -11,7 +11,7 @@ export interface ShortcutState {
   readonly phase: HostAccountPhase
   /** 登录着又去登录页加一个账号，这时左侧栏和菜单都不在。 */
   readonly signingIn: boolean
-  /** 打开着网页作品：去帮助会把它关掉，填了一半的字就没了。 */
+  /** 打开着网页作品：去帮助会把它关掉，填了一半的字就没了。返回也一样，见 HostApp 给外壳的 onBack。 */
   readonly webWorkOpen: boolean
 }
 
