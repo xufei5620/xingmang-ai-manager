@@ -9,6 +9,7 @@ import type {
   CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, ImageVersion, KitItem,
 } from '../../../pages/canvas/types'
 import type { UiDomainApi } from '../../bridge'
+import type { BoardSnapshot } from './board-session'
 
 /** 主进程的数据和画面要的样子之间来回换。全是纯函数，不碰接口。 */
 
@@ -42,12 +43,19 @@ function clockOf(date: Date): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
-/** `covers` 是前几个要配封面。 */
-export function toCanvasEntries(projects: readonly CanvasProjectSummary[], picture: PictureUrl, now: Date, covers = projects.length): CanvasEntry[] {
-  return projects.map(({ projectId, name, updatedAt, coverAssetId, problem }, index) => {
-    const cover = index < covers ? picture(coverAssetId) : undefined
-    return { id: projectId, name, editedLabel: describeDay(updatedAt, now), thumbnailUrl: cover, coverUrl: cover, problem }
-  })
+/** `covers` 是前几个要配封面。没存上的排最前面：盘上没有它，或者盘上是旧的，要一眼看见。 */
+export function toCanvasEntries(projects: readonly CanvasProjectSummary[], picture: PictureUrl, now: Date, covers = projects.length, unsaved: readonly BoardSnapshot[] = []): CanvasEntry[] {
+  const late = new Set(unsaved.map(({ projectId }) => projectId))
+  return [
+    ...unsaved.map(({ key, projectId, name }): CanvasEntry => {
+      const cover = picture(projects.find((project) => project.projectId === projectId)?.coverAssetId)
+      return { id: projectId ?? key, name, editedLabel: '还没存上', thumbnailUrl: cover, coverUrl: cover, unsaved: true }
+    }),
+    ...projects.filter(({ projectId }) => !late.has(projectId)).map(({ projectId, name, updatedAt, coverAssetId, problem }, index) => {
+      const cover = index < covers ? picture(coverAssetId) : undefined
+      return { id: projectId, name, editedLabel: describeDay(updatedAt, now), thumbnailUrl: cover, coverUrl: cover, problem }
+    }),
+  ]
 }
 
 /** 旧版画布里还没抄过来的。抄过的那份删掉以后会再列出来。 */

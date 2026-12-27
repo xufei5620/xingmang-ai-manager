@@ -5,6 +5,8 @@ import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, s
 import { ask, findOperationNode, findOutput, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
+/** 还没存过的叫这个，存的时候由主进程取一个不重的名字。 */
+const unnamed = '新画布'
 
 export interface BoardSnapshot {
   /** 只给界面当 key 用：新画布第一次存上、有了编号，也不重新打开一遍。 */
@@ -22,6 +24,8 @@ export interface BoardSessionOptions {
   changed(): void
   /** 再放就超过一张画布能存的数了，这一下没有算数。 */
   full(): void
+  /** 没存成是因为素材文件夹用不了。 */
+  folderLost(): void
   pictureSize(assetId: string): Promise<{ readonly width: number; readonly height: number } | null>
 }
 
@@ -29,6 +33,10 @@ export interface BoardSession {
   read(): BoardSnapshot
   /** 有没有往里放过东西。空的新画布不建文件。 */
   isEmpty(): boolean
+  /** 手上的样子还没到硬盘上，正在写的也算。关掉软件就没了。 */
+  isUnsaved(): boolean
+  /** 上一次没存成的原因。 */
+  saveFailure(): string | undefined
   update(change: (history: BoardHistory) => BoardHistory): void
   setPrompt(prompt: string): void
   rename(name: string): Promise<string | null>
@@ -57,15 +65,21 @@ export interface BoardSession {
  */
 export function createBoardSession(options: BoardSessionOptions, opened?: CanvasProjectSnapshot): BoardSession {
   let snapshot: BoardSnapshot = {
-    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? '新画布', prompt: '',
+    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? unnamed, prompt: '',
     history: startHistory(opened ? toBoardDocument(opened.document) : emptyBoard),
   }
   let revision = opened?.revision ?? 0
   let dirty = false
+  let writing = false
+  let failure: string | undefined
   let closed = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let queue: Promise<unknown> = Promise.resolve()
   let turns: readonly CanvasTurn[] = []
+
+  function isEmpty(): boolean {
+    return snapshot.projectId === undefined && snapshot.history.present.nodes.length === 0
+  }
 
   function set(change: Partial<BoardSnapshot>): void {
     snapshot = { ...snapshot, ...change }
@@ -83,14 +97,18 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     return next
   }
 
-  async function writeOnce(): Promise<string | null> {
+  function noteFailure({ code, customerMessage }: { readonly code: string; readonly customerMessage: string }): null {
+    failure = customerMessage
+    set({ saveProblem: code === 'CHANGED_ELSEWHERE' ? 'changed-elsewhere' : 'failed' })
+    if (code === 'FOLDER_NOT_READY') options.folderLost()
+    return null
+  }
+
+  async function writeOnce(again = false): Promise<string | null> {
     if (closed) return null
     if (!snapshot.projectId) {
-      const created = await ask(() => options.api().createProject({}))
-      if (!created.ok) {
-        set({ saveProblem: 'failed' })
-        return null
-      }
+      const created = await ask(() => options.api().createProject(snapshot.name === unnamed ? {} : { name: snapshot.name }))
+      if (!created.ok) return noteFailure(created.error)
       revision = created.data.revision
       set({ projectId: created.data.projectId, name: created.data.name })
     }
@@ -98,22 +116,30 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     if (!projectId) return null
     if (!dirty) return projectId
     dirty = false
+    writing = true
     const document = savedDocument(snapshot.history.present)
     const saved = await ask(() => options.api().saveProject({ projectId, baseRevision: revision, document }))
+    writing = false
     if (saved.ok) {
       revision = saved.data.revision
-      if (snapshot.saveProblem) set({ saveProblem: undefined })
+      failure = undefined
+      // 没有要改的也说一声：外面数着还有几个没存上的。
+      set({ saveProblem: undefined })
       return projectId
     }
     dirty = true
-    set({ saveProblem: saved.error.code === 'CHANGED_ELSEWHERE' ? 'changed-elsewhere' : 'failed' })
-    return null
+    // 原来的盘不在了、换了一个新的素材文件夹：新的里面没有这个画布，东西还在手上，不能一直存不上。
+    if (saved.error.code === 'NOT_FOUND' && !again && !closed) {
+      set({ projectId: undefined })
+      return writeOnce(true)
+    }
+    return noteFailure(saved.error)
   }
 
   function save(): Promise<string | null> {
     if (timer !== undefined) clearTimeout(timer)
     timer = undefined
-    return enqueue(writeOnce)
+    return enqueue(() => writeOnce())
   }
 
   function update(change: (history: BoardHistory) => BoardHistory, stored = true): void {
@@ -122,8 +148,9 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
     // 撤销、把删掉的拿回来也会变多。超过一格，主进程就整份不收，后面改的全都存不上。
     if (history.present.nodes.length > Math.max(maximumNodes, snapshot.history.present.nodes.length)) return options.full()
     const edited = history.present !== snapshot.history.present
-    set({ history })
+    // 先记下有没存的，再告诉外面变了：外面数着还有几个没存上。
     if (edited && stored) schedule()
+    set({ history })
   }
 
   /** 出来的图多半不是占位的那个形状，按图本来的比例改高，不裁掉一截。 */
@@ -153,7 +180,9 @@ export function createBoardSession(options: BoardSessionOptions, opened?: Canvas
 
   return {
     read: () => snapshot,
-    isEmpty: () => snapshot.projectId === undefined && snapshot.history.present.nodes.length === 0,
+    isEmpty,
+    isUnsaved: () => !closed && !isEmpty() && (dirty || writing),
+    saveFailure: () => failure,
     update: (change) => update(change),
     setPrompt: (prompt) => set({ prompt }),
     async rename(name) {

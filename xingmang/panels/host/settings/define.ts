@@ -4,6 +4,7 @@ import type { FeatureId } from '../../app/features'
 import { settingsSectionIds, settingsSections, type SettingsSectionId } from '../../app/settings'
 import type { UiDomainApis } from '../bridge'
 import type { HostPageProps, UiDomainId } from '../pages/define'
+import type { UnsavedWork } from '../unsaved-work'
 
 /** 从一页带到另一页的东西。只在那一页打开时用一次。 */
 export type SettingsIntent =
@@ -24,6 +25,8 @@ export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> exte
   readonly readyDomains: readonly string[]
   /** 正在答的对话有几段。退出登录、重启更新会把它们停掉，要先说。 */
   readonly runningTaskCount: number
+  /** 还没存上的画布，退出登录就没了，要先存一次、再说。 */
+  readonly unsaved: Pick<UnsavedWork, 'count' | 'save'>
   readonly intent: SettingsIntent | null
   openSection(section: SettingsSectionId, intent?: SettingsIntent): void
 }

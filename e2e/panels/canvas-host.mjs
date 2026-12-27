@@ -1,0 +1,336 @@
+import assert from 'node:assert/strict'
+
+// 画布接上真数据以后，做好的东西会不会丢。用的是假接口：不联网，不碰真文件夹。
+
+/**
+ * 在页面里跑。「硬盘」记在 sessionStorage 里，重新打开页面等于关掉星芒再打开：
+ * 硬盘上有的还在，只在手上的就没了。
+ */
+function installFakeBridge() {
+  if (!window.location.pathname.includes('/panels/host/')) return
+  const setup = JSON.parse(window.name || '{}')
+  if (setup.kind !== 'canvas-host') return
+  const ok = (data) => ({ ok: true, data })
+  const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: true } })
+  const disk = JSON.parse(sessionStorage.getItem('canvas-host-disk') ?? 'null') ?? { folder: 'ready', place: 'C 盘 · 星芒AI素材', full: false, refused: false, projects: [], ...setup.disk }
+  const change = (next) => { Object.assign(disk, next); sessionStorage.setItem('canvas-host-disk', JSON.stringify(disk)) }
+  change({})
+  const calls = []
+  const listeners = { account: new Set(), closeWindow: new Set(), storage: new Set() }
+  const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
+  const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
+  const quiet = () => () => undefined
+  const record = (name, act) => async (...args) => {
+    calls.push([name, ...args])
+    return act(...args)
+  }
+  const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsSavedAccountSwitch: true, passwordMinLength: 8, passwordMaxLength: 20 }
+  const session = (change) => ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup: false, account: { userId: 7, username: 'demo', displayName: '示例', group: null }, capabilities, ...change })
+  const folderSnapshot = () => ({ sessionRevision: 1, state: disk.folder, displayLocation: disk.folder === 'missing' ? null : disk.place, missingWorks: 0, createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 0 })
+  const setFolder = (next) => { change(next); emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folderSnapshot() }) }
+  /** 主进程真去读文件夹，读不了就都是这一句。 */
+  const onDisk = (act) => async (input) => disk.folder === 'ready' ? act(input) : fail('FOLDER_NOT_READY', '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。')
+  const writing = (act) => onDisk(async (input) => disk.full ? fail('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。') : act(input))
+  const summary = ({ projectId, name, updatedAt, document }) => ({ projectId, name, createdAt: updatedAt, updatedAt, nodeCount: document.nodes.length })
+  const find = (projectId) => disk.projects.find((project) => project.projectId === projectId && project.place === disk.place)
+  const missing = () => fail('NOT_FOUND', '没有找到这个画布，可能已经删掉了。')
+  let unsavedBoardCount = 0
+  window.xingmangUi = {
+    account: {
+      getSession: async () => ok(session()),
+      getProfile: async () => ok({ userId: 7, username: 'demo', displayName: '示例', email: null, group: null, updatedAt: new Date().toISOString() }),
+      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: false }),
+      listSavedAccounts: async () => ok([
+        { savedAccountId: 's7', username: 'demo', displayName: '示例', isCurrent: true, sessionExpired: false },
+        { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
+      ]),
+      switchSavedAccount: record('switchAccount', async () => {
+        emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null } }) })
+        return ok({ switched: true })
+      }),
+      reauthenticate: record('reauthenticate', async () => ok({ status: 'authenticated', session: session({ sessionRevision: 3 }) })),
+      logout: record('logout', async () => {
+        emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ authenticated: false, account: null, sessionRevision: 2 }) })
+        return ok({ loggedOut: true, sessionRevision: 2 })
+      }),
+      subscribe: listen('account'),
+    },
+    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), listConversations: async () => ok({ items: [], nextCursor: null }), subscribe: quiet },
+    window: {
+      getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }),
+      reportReady: async () => ok({ recorded: true }),
+      // 设置里选的是「每次询问」。
+      close: record('close', async () => {
+        emit('closeWindow', { type: 'close-asked', requestId: `close-${calls.length}`, runningTaskCount: 0, unsavedBoardCount })
+        return ok({ closed: true })
+      }),
+      subscribe: quiet,
+    },
+    billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
+    domains: {
+      list: async () => ok(['canvas', 'closeWindow', 'storage']),
+      forSession: () => ({
+        canvas: {
+          getOverview: async () => ok({ features: { image: true, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: disk.folder === 'ready', maximumNodes: 500 }),
+          getGenerationOptions: async () => ok({ image: [], video: [] }),
+          listProjects: onDisk(async () => ok(disk.projects.filter(({ place }) => place === disk.place).map(summary).reverse())),
+          listClassicProjects: async () => ok([]),
+          listTurns: async () => ok([]),
+          listTemplates: async () => ok([]),
+          listAssets: async () => ok({ assets: [] }),
+          createProject: writing(async ({ name }) => {
+            const project = { projectId: crypto.randomUUID(), place: disk.place, name: name ?? `画布 ${disk.projects.length + 1}`, updatedAt: new Date().toISOString(), revision: 1, document: { nodes: [], edges: [] } }
+            change({ projects: [...disk.projects, project] })
+            return ok(project)
+          }),
+          openProject: onDisk(async ({ projectId }) => find(projectId) ? ok(find(projectId)) : missing()),
+          saveProject: writing(async ({ projectId, baseRevision, document }) => {
+            const project = find(projectId)
+            if (!project) return missing()
+            const saved = { ...project, revision: baseRevision + 1, updatedAt: new Date().toISOString(), document }
+            change({ projects: disk.projects.map((other) => other.projectId === projectId ? saved : other) })
+            return ok({ projectId, revision: saved.revision, updatedAt: saved.updatedAt })
+          }),
+          subscribe: quiet,
+        },
+        closeWindow: {
+          confirmShown: record('confirmShown', async () => ok({ shown: true })),
+          answer: record('answerClose', async () => ok({ accepted: true })),
+          reportUnsaved: async ({ boardCount }) => { unsavedBoardCount = boardCount; return ok({ noted: true }) },
+          subscribe: listen('closeWindow'),
+        },
+        storage: {
+          getState: async () => ok(folderSnapshot()),
+          recheck: record('recheck', async () => { setFolder({}); return ok(folderSnapshot()) }),
+          listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
+          browseForPlace: async () => ok(null),
+          browseForExistingFolder: async () => ok(null),
+          chooseFolder: record('chooseFolder', async () => {
+            if (disk.refused) return fail('FOLDER_REJECTED', '素材位置或清单无法核实，请核对。')
+            setFolder({ folder: 'ready', place: 'D 盘 · 星芒AI素材' })
+            return ok(folderSnapshot())
+          }),
+          measureOlderCopies: async () => ok({ bytes: 0 }),
+          subscribe: listen('storage'),
+        },
+      }),
+    },
+  }
+  const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
+  window.fakeHost = { calls, change, setFolder, expire }
+}
+
+export default function register({ check, open }) {
+  let installed = false
+
+  /** `disk` 是打开星芒时硬盘的样子。 */
+  async function openHost(page, disk = {}) {
+    if (!installed) {
+      await page.addInitScript(installFakeBridge)
+      installed = true
+    }
+    await open('首页5_消息')
+    await page.evaluate((value) => {
+      sessionStorage.removeItem('canvas-host-disk')
+      window.name = value
+    }, JSON.stringify({ kind: 'canvas-host', disk }))
+    await page.goto(new URL('/xingmang/panels/host/index.html', page.url()).href)
+    await page.locator('.composer').waitFor()
+  }
+  /** 关掉星芒再打开，到画布里看看。 */
+  async function reopen(page) {
+    await page.reload()
+    await page.locator('.composer').waitFor()
+    await openCanvas(page)
+  }
+  const openCanvas = (page) => page.getByRole('button', { name: '无限画布' }).first().click()
+  const newBoard = (page) => page.getByRole('button', { name: '新建画布' })
+  const allBoards = (page) => page.locator('.xm-column').getByRole('button', { name: '全部画布' })
+  const folderPage = (page) => page.locator('.canvas-folder')
+  const saveFailed = (page) => page.getByRole('button', { name: '未能保存，点此重试' })
+  const cards = (page) => page.locator('.canvas-board-card')
+  const words = (page) => page.locator('[data-node] .canvas-node-text')
+  const closeWindow = (page) => page.locator('.xm-window-controls').getByRole('button', { name: '关闭' }).click()
+  const closeQuestion = (page) => page.getByRole('dialog', { name: '关闭窗口' })
+  const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
+  const setDisk = (page, change) => page.evaluate((next) => window.fakeHost.change(next), change)
+
+  async function write(page, text) {
+    await page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '文字' }).click()
+    const node = page.locator('[data-node]').last()
+    await node.dblclick()
+    await page.keyboard.type(text)
+    await page.keyboard.press('Escape')
+    await words(page).getByText(text).waitFor()
+  }
+
+  /** 新建一块、写几个字。 */
+  async function draw(page, text) {
+    await allBoards(page).click()
+    await newBoard(page).click()
+    await write(page, text)
+  }
+
+  async function savedWords(page) {
+    return page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects.map(({ document }) => document.nodes.map(({ text }) => text).join()))
+  }
+
+  check('the canvas asks for a folder before anything can be drawn, and opens once there is one', async (page) => {
+    await openHost(page, { folder: 'missing' })
+    await openCanvas(page)
+    await folderPage(page).getByRole('heading', { name: '先选好素材文件夹' }).waitFor()
+    assert.equal(await newBoard(page).count(), 0)
+    await folderPage(page).getByRole('button', { name: '选择位置' }).click()
+    await page.getByRole('dialog', { name: '选择素材文件夹' }).getByRole('button', { name: '使用此位置' }).click()
+    await newBoard(page).waitFor()
+    assert.equal(await folderPage(page).count(), 0)
+    await draw(page, '第一块')
+    await draw(page, '第二块')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects.every(({ document }) => document.nodes.length === 1))
+    await reopen(page)
+    await cards(page).nth(1).waitFor()
+    await cards(page).nth(1).click()
+    await words(page).getByText('第一块').waitFor()
+  })
+
+  check('boards that could not be saved are all kept, and closing the app asks first', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '第一块')
+    await saveFailed(page).waitFor()
+    await draw(page, '第二块')
+    await saveFailed(page).click()
+    await page.getByText('没有存上，请看看硬盘空间，再试一次。').waitFor()
+
+    await closeWindow(page)
+    await closeQuestion(page).getByText('有 2 个画布还没存上，退出星芒 AI 后就没了').waitFor()
+    await closeQuestion(page).getByRole('button', { name: '取消' }).click()
+    await closeQuestion(page).waitFor({ state: 'detached' })
+    assert.deepEqual((await called(page, 'answerClose')).map(([{ choice }]) => choice), ['cancel'])
+
+    await allBoards(page).click()
+    assert.deepEqual(await cards(page).locator('small').allTextContents(), ['还没存上', '还没存上'])
+    await cards(page).first().click()
+    await words(page).getByText('第一块').waitFor()
+
+    // 腾出地方，回到星芒：不用再点什么，两块都存上，再关就不问画布了。
+    await setDisk(page, { full: false })
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await saveFailed(page).waitFor({ state: 'detached' })
+    assert.deepEqual((await savedWords(page)).sort(), ['第一块', '第二块'])
+    await closeWindow(page)
+    await closeQuestion(page).waitFor()
+    assert.equal(await closeQuestion(page).getByText('还没存上').count(), 0)
+    await page.keyboard.press('Escape')
+    await reopen(page)
+    await cards(page).nth(1).waitFor()
+    assert.equal(await cards(page).count(), 2)
+  })
+
+  check('leaving the canvas page keeps an unsaved board and offers the way back', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    await page.getByRole('button', { name: '首页' }).first().click()
+    await page.locator('.composer').waitFor()
+    await page.getByText('有 1 个画布还没存上').waitFor()
+    await page.getByRole('button', { name: '回到画布' }).click()
+    await words(page).getByText('还没存').waitFor()
+    await setDisk(page, { full: false })
+    await saveFailed(page).click()
+    await saveFailed(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await savedWords(page), ['还没存'])
+  })
+
+  check('signing out and switching account say what would be lost and can be cancelled', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    const openAccount = () => page.getByRole('button', { name: '示例', exact: false }).first().click()
+    await openAccount()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const signOut = page.getByRole('dialog', { name: '退出登录' })
+    await signOut.getByText('有 1 个画布还没存上，退出登录后就没了').waitFor()
+    await signOut.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await called(page, 'logout'), [])
+
+    await openAccount()
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    const ask = page.getByRole('alertdialog', { name: '切换账号' })
+    await ask.getByText('有 1 个画布还没存上，切换账号后就没了').waitFor()
+    await ask.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await called(page, 'switchAccount'), [])
+    await page.keyboard.press('Escape')
+    await words(page).getByText('还没存').waitFor()
+
+    // 腾出地方以后，退出前先替他存好，不再问。
+    await setDisk(page, { full: false })
+    await openAccount()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'logout'))
+    assert.deepEqual(await savedWords(page), ['还没存'])
+  })
+
+  check('an expired sign-in keeps the board, and switching account from there asks first', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    await page.evaluate(() => window.fakeHost.expire())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.getByRole('button', { name: '切换账号' }).click()
+    const ask = page.getByRole('dialog', { name: '切换账号' })
+    await ask.getByText('有 1 个画布还没存上，切换账号后就没了').waitFor()
+    await ask.getByRole('button', { name: '取消' }).click()
+    await setDisk(page, { full: false })
+    await relogin.getByRole('textbox', { name: '密码' }).fill('demo-password')
+    await relogin.getByRole('button', { name: '登录', exact: true }).click()
+    await relogin.waitFor({ state: 'detached' })
+    await words(page).getByText('还没存').waitFor()
+    await saveFailed(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await savedWords(page), ['还没存'])
+  })
+
+  check('a computer that refuses every folder says why and does not keep asking', async (page) => {
+    await openHost(page, { folder: 'missing', refused: true })
+    await openCanvas(page)
+    await folderPage(page).getByRole('button', { name: '选择位置' }).click()
+    const dialog = page.getByRole('dialog', { name: '选择素材文件夹' })
+    await dialog.getByRole('button', { name: '使用此位置' }).click()
+    await dialog.getByText('素材位置或清单无法核实，请核对。').waitFor()
+    await dialog.getByRole('button', { name: '关闭' }).click()
+    await folderPage(page).getByRole('alert').getByText('素材位置或清单无法核实，请核对。').waitFor()
+    await folderPage(page).getByText('选好以前画布打不开').waitFor()
+    await allBoards(page).click()
+    assert.equal(await dialog.count(), 0)
+    assert.equal((await called(page, 'chooseFolder')).length, 1)
+    assert.equal(await newBoard(page).count(), 0)
+  })
+
+  check('a folder that disappears while drawing keeps the board, and it is saved into the next folder', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await draw(page, '早先存过')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes.length === 1)
+    await page.evaluate(() => window.fakeHost.setFolder({ folder: 'unavailable' }))
+    await write(page, '后来写的')
+    await saveFailed(page).click()
+    await folderPage(page).getByRole('heading', { name: '素材文件夹找不到了' }).waitFor()
+    await folderPage(page).getByRole('button', { name: '先回画布' }).click()
+    await words(page).getByText('后来写的').waitFor()
+
+    await allBoards(page).click()
+    await folderPage(page).getByText('还有 1 个画布没存上').waitFor()
+    await folderPage(page).getByRole('button', { name: '换新位置' }).click()
+    await page.getByRole('button', { name: '选择新位置' }).click()
+    await page.getByRole('button', { name: '确认更换' }).click()
+    await newBoard(page).waitFor()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects.length === 2)
+    const [, moved] = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects)
+    assert.deepEqual([moved.place, moved.name], ['D 盘 · 星芒AI素材', '画布 1'])
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[1].document.nodes.length === 2)
+  })
+}

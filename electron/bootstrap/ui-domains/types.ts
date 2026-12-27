@@ -154,6 +154,8 @@ export interface UiDomainActiveWork {
   readonly mayCost: boolean
   /** 客户写好的消息，不是在做的任务：`unsent` 退出就没了；`maybe-sent` 可能已经发出，不能叫他重发。 */
   readonly message?: 'unsent' | 'maybe-sent'
+  /** 客户做好了、还没存上的东西，退出就没了。`label` 是它叫什么，例如「画布」。 */
+  readonly unsaved?: true
 }
 
 export interface UiDomainRuntime<TService> {

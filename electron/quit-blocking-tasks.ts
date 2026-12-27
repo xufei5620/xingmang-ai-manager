@@ -95,15 +95,21 @@ export interface UnfinishedDomainWork {
   readonly mayCost: boolean
   /** 写好的消息，不是在做的任务，等不来「完成」：`unsent` 退出就没了；`maybe-sent` 可能已经发出，不能叫客户重发。 */
   readonly message?: 'unsent' | 'maybe-sent'
+  /** 客户做好了、还没存上的东西，也等不来「完成」，退出就没了。 */
+  readonly unsaved?: true
 }
 
 function describeDomainWork(work: Iterable<UnfinishedDomainWork>): string[] {
   const counts = new Map<string, number>()
-  for (const { label, count, message } of work) if (!message) counts.set(label, (counts.get(label) ?? 0) + count)
+  for (const { label, count, message, unsaved } of work) if (!message && !unsaved) counts.set(label, (counts.get(label) ?? 0) + count)
   return [...counts].map(([label, count]) => `${label}还有 ${count} 项未完成`)
 }
 
-function describePendingMessages(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string | null {
+function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string[] {
+  return work.flatMap(({ label, count, unsaved }) => unsaved && count > 0 ? [`有 ${count} 个${label}还没存上，${action}后就没了，请先回去存好。`] : [])
+}
+
+function describeNotKept(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string | null {
   function countMessages(message: UnfinishedDomainWork['message']): number {
     return work.reduce((total, entry) => total + (entry.message === message ? entry.count : 0), 0)
   }
@@ -112,6 +118,7 @@ function describePendingMessages(work: readonly UnfinishedDomainWork[], action: 
   const sentences = [
     ...(unsent > 0 ? [`还有 ${unsent} 条消息没有发送，${action}后不会保留，请先复制。`] : []),
     ...(maybeSent > 0 ? [`有 ${maybeSent} 条消息可能已经发出，请先查看对话。`] : []),
+    ...describeUnsaved(work, action),
   ]
   return sentences.length > 0 ? sentences.join('') : null
 }
@@ -121,14 +128,14 @@ export function buildUnfinishedRestartWorkPrompt(running: Iterable<UnfinishedRes
   const present = new Set(running)
   const listed = unfinishedRestartWorkPhrases.filter(([kind]) => present.has(kind))
   const phrases = [...listed.map(([, phrase]) => phrase), ...describeDomainWork(domainWork)]
-  const messages = describePendingMessages(domainWork, '重启')
-  if (phrases.length === 0) return messages === null ? null : { kinds: [], message: '仍有消息未处理', detail: messages, buttons: ['取消', '仍然重启'] }
+  const notKept = describeNotKept(domainWork, '重启')
+  if (phrases.length === 0) return notKept === null ? null : { kinds: [], message: domainWork.some(({ message }) => message) ? '仍有消息未处理' : '还有内容没存上', detail: notKept, buttons: ['取消', '仍然重启'] }
   const last = phrases[phrases.length - 1]
   const sentence = phrases.length === 1 ? last : `${phrases.slice(0, -1).join('，')}，或${last}`
   return {
     kinds: listed.map(([kind]) => kind),
     message: '仍有任务未完成',
-    detail: `${sentence}。现在重启将停止这些任务${listed.length > 0 ? '，生成中的图片可能已产生扣费' : domainWork.some(({ mayCost }) => mayCost) ? '，可能已产生扣费' : ''}。${messages ?? ''}`,
+    detail: `${sentence}。现在重启将停止这些任务${listed.length > 0 ? '，生成中的图片可能已产生扣费' : domainWork.some(({ mayCost }) => mayCost) ? '，可能已产生扣费' : ''}。${notKept ?? ''}`,
     buttons: ['等待完成', '仍然重启'],
   }
 }
@@ -208,10 +215,10 @@ export interface ChatReplyQuitPrompt {
  */
 export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>, domainWork: readonly UnfinishedDomainWork[] = []): ChatReplyQuitPrompt | null {
   const others = describeDomainWork(domainWork).join('，')
-  const messages = describePendingMessages(domainWork, '退出')
+  const notKept = describeNotKept(domainWork, '退出')
   const prompt = mergeQuitPrompt(buildRendererQuitPrompt(running), others, domainWork)
-  if (messages === null) return prompt
-  return prompt ? { ...prompt, message: `${prompt.message}\n${messages}` } : { message: messages, buttons: ['取消', '仍然退出'] }
+  if (notKept === null) return prompt
+  return prompt ? { ...prompt, message: `${prompt.message}\n${notKept}` } : { message: notKept, buttons: ['取消', '仍然退出'] }
 }
 
 function mergeQuitPrompt(prompt: ChatReplyQuitPrompt | null, others: string, domainWork: readonly UnfinishedDomainWork[]): ChatReplyQuitPrompt | null {

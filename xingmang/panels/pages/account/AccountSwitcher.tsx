@@ -12,8 +12,8 @@ interface AccountSwitcherProps {
   failure?: string
   /** 跟在那句失败后面的按钮。 */
   failureAction?: { readonly label: string; onSelect(): void }
-  /** 有对话正在回答，换账号会把它们停掉，先问一句。 */
-  asking?: { runningTaskCount: number; onConfirm(): void; onCancel(): void }
+  /** 有对话正在回答，换账号会把它们停掉；有画布还没存上，换了就没了。先问一句。 */
+  asking?: { runningTaskCount: number; unsavedBoardCount?: number; onConfirm(): void; onCancel(): void }
   onBack(): void
   onSwitch(id: string): void
   /** 当前这一个不能移除。 */
@@ -24,10 +24,14 @@ interface AccountSwitcherProps {
 /** 放在左下角的菜单里，跟账号菜单同一个位置。 */
 export function AccountSwitcher({ accounts, switchingId, failure, failureAction, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
   if (asking) {
+    const { runningTaskCount, unsavedBoardCount = 0 } = asking
     return (
       <PopoverCard>
         <div className="account-switcher-ask" role="alertdialog" aria-label="切换账号" aria-describedby="account-switcher-ask">
-          <p id="account-switcher-ask">{asking.runningTaskCount} 个对话正在进行，切换账号后将停止。</p>
+          <p id="account-switcher-ask">
+            {unsavedBoardCount > 0 && `有 ${unsavedBoardCount} 个画布还没存上，切换账号后就没了。`}
+            {runningTaskCount > 0 && `${runningTaskCount} 个对话正在进行，切换账号后将停止。`}
+          </p>
           <div><Button variant="quiet" autoFocus onClick={asking.onCancel}>取消</Button><Button variant="primary" onClick={asking.onConfirm}>继续切换</Button></div>
         </div>
       </PopoverCard>

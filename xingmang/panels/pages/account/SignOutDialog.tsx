@@ -10,13 +10,19 @@ interface SignOutDialogProps {
   name: string
   avatarUrl?: string
   runningTaskCount: number
+  /** 还没存上的画布，退出就没了。 */
+  unsavedBoardCount?: number
   onSignOut(): Promise<SettingsActionResult>
   onClose(): void
 }
 
-export function SignOutDialog({ name, avatarUrl, runningTaskCount, onSignOut, onClose }: SignOutDialogProps) {
+export function SignOutDialog({ name, avatarUrl, runningTaskCount, unsavedBoardCount = 0, onSignOut, onClose }: SignOutDialogProps) {
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
+  const lost = [
+    ...(unsavedBoardCount > 0 ? [`有 ${unsavedBoardCount} 个画布还没存上，退出登录后就没了，请先回去存好。`] : []),
+    ...(runningTaskCount > 0 ? [`${runningTaskCount} 个进行中的任务将停止，重新登录后需手动继续。`] : []),
+  ]
 
   async function signOut() {
     setFailure(undefined)
@@ -28,7 +34,7 @@ export function SignOutDialog({ name, avatarUrl, runningTaskCount, onSignOut, on
     <SettingsSubdialog label="退出登录" width={380} top={270} className="account-sign-out" closeOnScrim={false} onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant="danger" disabled={pending} onClick={() => void signOut()}>退出登录</Button></>}>
       <Avatar name={name} imageUrl={avatarUrl} size={56} />
       <h2>退出登录？</h2>
-      <p>{runningTaskCount > 0 ? `${runningTaskCount} 个进行中的任务将停止，重新登录后需手动继续。` : '对话和文件会保留在本机。'}</p>
+      <p>{lost.join('') || '对话和文件会保留在本机。'}</p>
       <FailureLine message={failure} />
     </SettingsSubdialog>
   )
