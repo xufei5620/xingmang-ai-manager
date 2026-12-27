@@ -117,6 +117,19 @@ describe('updates domain', () => {
 
 describe('update snapshot', () => {
   it.each([
+    ['downloaded', 'install', 'UPDATE_HANDOFF_BLOCKED'],
+    ['downloaded', 'install', 'UPDATE_SIGNATURE_REJECTED'],
+    ['error', 'download', 'UPDATE_SIGNATURE_REJECTED'],
+    ['error', 'download', 'UPDATE_SIGNATURE_UNCONFIGURED'],
+  ] as const)('marks %s/%s with %s as manual installation only', (phase, failedStep, code) => {
+    const message = '请联系客服获取新版本安装包。'
+    const { state } = buildUiUpdateSnapshot(updateSnapshot({
+      phase, failedStep, availableVersion: '1.0.1', error: { code, message },
+    }))
+    expect(state).toMatchObject({ status: 'failed', version: '1.0.1', message, manualInstallOnly: true })
+  })
+
+  it.each([
     [{ phase: 'not-available' }, { status: 'current' }],
     [{ phase: 'error', failedStep: 'check', error: { code: 'x', message: '网络异常' } }, { status: 'check-failed', message: '网络异常' }],
     [{ phase: 'error', failedStep: 'download', availableVersion: '1.0.1', error: { code: 'x', message: '网络异常' } }, { status: 'failed', version: '1.0.1', message: '网络异常' }],
