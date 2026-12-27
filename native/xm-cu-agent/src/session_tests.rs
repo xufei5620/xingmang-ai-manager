@@ -2096,13 +2096,24 @@ fn takes_a_dialog_for_unread_when_nothing_but_its_title_was_read() {
 fn tells_whether_the_button_and_the_cursor_are_in_the_dialog() {
     type Change = fn(&mut World);
     let none: Change = |_| {};
-    let cases: [(Change, bool); 5] = [
+    let cases: [(Change, bool); 6] = [
         (none, true),
         // A list in it, where each line has one.
         (
             |world| {
                 let row = extra(json!({ "id": 94, "parent": 90, "window": "1009", "role": "list-item", "name": "张三 816.00", "bounds": { "x": 420, "y": 440, "width": 370, "height": 50 } }));
                 world.controls.insert(world.controls.len() - 1, row);
+                world.control(93).parent = Some(94);
+            },
+            false,
+        ),
+        // Many a list has no name on the line itself, only on what is in it.
+        (
+            |world| {
+                let row = extra(json!({ "id": 94, "parent": 90, "window": "1009", "role": "list-item", "name": "", "bounds": { "x": 420, "y": 440, "width": 370, "height": 50 } }));
+                let words = extra(json!({ "id": 95, "parent": 94, "window": "1009", "role": "text", "name": "张三 816.00", "bounds": { "x": 430, "y": 450, "width": 200, "height": 24 } }));
+                let at = world.controls.len() - 1;
+                world.controls.splice(at..at, [row, words]);
                 world.control(93).parent = Some(94);
             },
             false,
@@ -2519,6 +2530,8 @@ fn stops_typing_into_a_cell_when_the_cursor_goes_to_another_one() {
     };
     let moved: Change = |world| world.control(82).bounds.as_mut().unwrap().x = 682;
     let table: Change = |world| world.focused = Some(1);
+    // The box was closed and the cell itself is only selected again: the next letters would start all over in it.
+    let closed: Change = |world| world.focused = Some(7);
     let nowhere: Change = |world| world.focused = None;
     // Something else that opens right there: a list to pick from, and a box for a password.
     let listed: Change = |world| {
@@ -2534,7 +2547,7 @@ fn stops_typing_into_a_cell_when_the_cursor_goes_to_another_one() {
     let long = "0123456789".repeat(4);
     // What happens right before the n-th letter, what is typed, and how many letters may be out by the time it stops.
     type Case<'a> = (&'a [(usize, Change)], &'a str, &'a Result<Payload, Failure>, usize);
-    let cases: [Case; 17] = [
+    let cases: [Case; 19] = [
         (&[], &long, &stays, 40),
         (&[(2, opened)], &long, &stays, 40),
         (&[(2, floating)], &long, &stays, 40),
@@ -2548,6 +2561,8 @@ fn stops_typing_into_a_cell_when_the_cursor_goes_to_another_one() {
         (&[(2, opened), (11, next)], &long, &stops, 16),
         (&[(2, opened), (20, next)], &long, &stops, 32),
         (&[(2, opened), (20, table)], &long, &stops, 32),
+        (&[(2, opened), (20, closed)], &long, &stops, 32),
+        (&[(0, table), (2, floating), (20, closed)], &long, &stops, 32),
         (&[(2, floating), (20, moved)], &long, &stops, 32),
         (&[(2, opened), (20, nowhere)], &long, &stops, 32),
         (&[(2, listed)], &long, &stops, 16),
