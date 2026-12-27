@@ -28,6 +28,18 @@ export default function register({ check, open }) {
     assert.equal(await page.getByText('核对同行价格').count(), 0)
   })
 
+  check('a double click on the cross leaves out one task, not the next one that moved up', async (page) => {
+    await openTeamwork('多AI分工02_任务清单')
+    const tasks = page.locator('.teamwork-plan-task')
+    const before = await tasks.count()
+    await tasks.first().getByRole('button', { name: /^移除/ }).dblclick()
+    await page.waitForFunction((count) => document.querySelectorAll('.teamwork-plan-task').length < count, before)
+    assert.equal(await tasks.count(), before - 1)
+    // 停一下再点，照样移得掉。
+    await tasks.first().getByRole('button', { name: /^移除/ }).click({ delay: 20 })
+    assert.equal(await tasks.count(), before - 2)
+  })
+
   check('starting hands the work out once, and stopping offers to continue', async (page) => {
     await openTeamwork('多AI分工02_任务清单')
     await page.getByRole('button', { name: '开始', exact: true }).click()

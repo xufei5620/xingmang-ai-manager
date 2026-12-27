@@ -1,4 +1,5 @@
 import { IconButton, Switch, Button } from '../../ui/controls'
+import { isRepeatedClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ProviderMenu, ProviderStack } from './ProviderMenu'
@@ -47,7 +48,7 @@ export function PlanCard({ teamwork, onChangeProvider, onRemoveTask, onReviewCha
                 >
                   {provider ? <><ProviderLogo name={provider.logo} size={18} />{provider.name}</> : '选择 AI'}
                 </ProviderMenu>
-                {count > 1 && <IconButton icon="x" iconSize={16} label={`移除 ${task.title}`} title="移除" onClick={() => onRemoveTask(task.id)} />}
+                {count > 1 && <IconButton icon="x" iconSize={16} label={`移除 ${task.title}`} title="移除" onClick={(event) => { if (!isRepeatedClick(event)) onRemoveTask(task.id) }} />}
               </div>
             )
           })}
