@@ -165,6 +165,8 @@ export interface CanvasAssetImage {
   /** 原图的像素，不是这一份的。裁剪、涂抹都按它算。 */
   readonly width: number
   readonly height: number
+  /** 只有视频才给。`mediaUrl` 是界面里播放用的地址，只认当前账号；要截画面，放片子的地方得带 `crossOrigin="anonymous"`。 */
+  readonly video?: { readonly mediaUrl: string; readonly durationSeconds?: number }
 }
 
 export interface CanvasAssetPage {

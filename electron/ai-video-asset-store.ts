@@ -329,8 +329,10 @@ async function readExactly(handle: fs.promises.FileHandle, position: number, len
 /**
  * The ranged counterpart of readBoundedVideo: the same checks, the same MP4
  * signature check on the file's first bytes, then only the selected range.
+ * The caller vouches for the handle: withVerifiedVideo here, withRecoveryFile
+ * for the 1.0 canvas.
  */
-async function readVideoRange(handle: fs.promises.FileHandle, totalBytes: number, select: (totalBytes: number) => ByteRange | null): Promise<AiVideoOwnedRangeRead> {
+export async function readVideoRange(handle: fs.promises.FileHandle, totalBytes: number, select: (totalBytes: number) => ByteRange | null): Promise<AiVideoOwnedRangeRead> {
   inspectMp4Video(await readExactly(handle, 0, Math.min(16, totalBytes)))
   const range = select(totalBytes)
   if (range && (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start || range.end >= totalBytes)) {

@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import type fs from 'node:fs'
 import path from 'node:path'
 import { inspectAiImage } from '../ai-asset-store'
-import { inspectMp4Video, inspectMp4VideoMetadataFromHandle } from '../ai-video-asset-store'
+import { inspectMp4Video, inspectMp4VideoMetadataFromHandle, readVideoRange, type AiVideoOwnedRangeRead } from '../ai-video-asset-store'
+import type { ByteRange } from '../byte-range'
 import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique } from '../cloud-config/shape'
 import { assetRelativePath, type GenerationKey } from '../generation-records'
 import { discardGenerationStash, publishGenerationResult, stashGenerationResult } from '../generation-results'
@@ -211,6 +212,11 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     })
   }
 
+  /** 播放用：只读要的那一段，几百 MB 的片子也不整段读进来。 */
+  function readRange(folder: CanvasFolder, assetId: string, select: (totalBytes: number) => ByteRange | null): Promise<AiVideoOwnedRangeRead> {
+    return openVideo(folder, assetId, (handle, bytes) => readVideoRange(handle, bytes, select))
+  }
+
   /** 量不出宽高的照样收：片子是付过钱的，只是清单上显示成方的。 */
   function measureVideo(folder: CanvasFolder, assetId: string): Promise<CanvasVideo> {
     return openVideo(folder, assetId, async (handle, bytes) => {
@@ -251,7 +257,7 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
   }
 
   return {
-    read, register, add, openVideo, measureVideo,
+    read, register, add, openVideo, readVideoRange: readRange, measureVideo,
     async list(folder: CanvasFolder, cursor: string | undefined, limit: number): Promise<CanvasAssetPage> {
       const { assets } = await folder.read(load)
       // 按整份清单数位置：翻页中间刚好把上一页最后那张移走了，也接着往下，不从头再来。

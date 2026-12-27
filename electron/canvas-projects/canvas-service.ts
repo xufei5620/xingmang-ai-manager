@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { buildCanvasVideoUrl } from '../ai-asset-protocol'
 import type { ImageResolution, MiniMaxVideoResolution } from '../ai-chat-protocol'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type {
@@ -349,9 +350,12 @@ export function createCanvasService(options: CanvasServiceOptions) {
   }
 
   async function renderVideoCover(account: Account, assetId: string): Promise<CanvasAssetImage> {
-    const { width, height } = await library.measureVideo(account.folder, assetId)
+    const { width, height, durationSeconds } = await library.measureVideo(account.folder, assetId)
     const cover = await library.openVideo(account.folder, assetId, (_handle, _bytes, filePath) => options.videoCover(filePath))
-    return { assetId, dataUrl: cover ? `data:${cover.mimeType};base64,${cover.bytes.toString('base64')}` : noCover, width, height }
+    return {
+      assetId, dataUrl: cover ? `data:${cover.mimeType};base64,${cover.bytes.toString('base64')}` : noCover, width, height,
+      video: { mediaUrl: buildCanvasVideoUrl(assetId), ...(durationSeconds ? { durationSeconds } : {}) },
+    }
   }
 
   async function renderAsset(account: Account, assetId: string, edge: number): Promise<CanvasAssetImage> {

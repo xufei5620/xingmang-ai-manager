@@ -386,6 +386,7 @@ describe('canvas video', () => {
     const [{ assetId }] = dataOf(await opened.service.listAssets({ limit: 9 })).assets
     expect(dataOf(await opened.service.getAssetImage({ assetId, size: 'thumbnail' }))).toEqual({
       assetId, dataUrl: `data:image/jpeg;base64,${Buffer.from('cover').toString('base64')}`, width: 1280, height: 720,
+      video: { mediaUrl: `xingmang-asset://canvas-video/${assetId}`, durationSeconds: 5 },
     })
     const source = f.videoCover.mock.calls[0][0]
     expect(fs.readFileSync(source)).toEqual(film)

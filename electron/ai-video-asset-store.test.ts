@@ -348,6 +348,7 @@ describe('read-only recovered videos', () => {
         assertCurrent: vi.fn(),
       },
       assets: { readOwned: vi.fn(), readOwnedVideoRange: store.readOwnedRange.bind(store) },
+      canvasVideos: { readOwnedRange: vi.fn() },
       thumbnails: { resolve: vi.fn() },
     })
     const url = `xingmang-asset://video/${assetId}`
