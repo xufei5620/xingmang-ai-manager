@@ -864,7 +864,7 @@ test('each platform runs every vitest file once, through npm test or its shards'
   // to be placed here too.
   assert.equal(packageJson.scripts.test, `npm run test:vitest && ${nodeHalfOfNpmTest}`)
   // The browser half is dealt on every platform. Each share exactly once and
-  // the whole nowhere: a share no runner names would drop a quarter of the 1.0
+  // the whole nowhere: a share no runner names would drop a sixth of the 1.0
   // pages with every check green.
   const browserShares = Object.keys(packageJson.scripts).filter((name) => /^test:browser:\d+$/.test(name)).map((name) => `npm run ${name}`).sort()
   assert.ok(browserShares.length >= 2)

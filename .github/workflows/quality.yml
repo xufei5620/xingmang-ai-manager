@@ -185,13 +185,15 @@ jobs:
           # e2e/panels brought it past five, and on 2026-12-26 #2719 ran out the
           # 10 minutes with every test passing.
           #
-          # The browser half is dealt to four since 2026-12-27: eight finished
-          # 1.0 areas landing together (#2725) took panels-overlays.test.mjs
-          # from 65 tests to 170, and its first run was cut off at 10 minutes
-          # with every test it reached passing. It deals its tests the way
-          # app-check does below; the other files run whole in one share each.
-          # When a share nears 10, deal to a fifth rather than raising the
-          # number.
+          # The browser half is dealt since 2026-12-27: eight finished 1.0
+          # areas landing together (#2725) took panels-overlays.test.mjs from
+          # 65 tests to 170, and its first run was cut off at 10 minutes with
+          # every test it reached passing. It deals its tests the way app-check
+          # does below; the other files run whole in one share each. Four
+          # shares lasted a day: at 300 tests (#2740) they took 6 to 9 minutes
+          # and the second was cut off at 10, again with nothing failing, so
+          # there are six. When a share nears 10, deal to a seventh rather
+          # than raising the number.
           - shard: node
             command: npm run test:scripts
             timeout: 10
@@ -206,6 +208,12 @@ jobs:
             timeout: 10
           - shard: node-browser-4
             command: npm run test:browser:4
+            timeout: 10
+          - shard: node-browser-5
+            command: npm run test:browser:5
+            timeout: 10
+          - shard: node-browser-6
+            command: npm run test:browser:6
             timeout: 10
           # test:v2's browser half stays on the shipping platform, split below;
           # the legacy test:ui suites live in linux-test, because they assert
@@ -693,7 +701,7 @@ jobs:
           path: dist-orca/main
       - run: npx --no-install playwright install chromium
       - run: npm run typecheck
-      # The rest of `npm test`; its vitest half and the other two browser shares
+      # The rest of `npm test`; its vitest half and the other four browser shares
       # run in macos-vitest below. The 1.0 pages had grown test:browser to 24 of
       # this job's 42 minutes (#2734), so it is dealt like the Windows shards.
       - run: npm run test:scripts && npm run test:browser:1 && npm run test:browser:2
@@ -789,10 +797,10 @@ jobs:
         include:
           - shard: 1
             command: npm run test:vitest -- --shard=1/2
-            browser: npm run test:browser:3
+            browser: npm run test:browser:3 && npm run test:browser:4
           - shard: 2
             command: npm run test:vitest -- --shard=2/2
-            browser: npm run test:browser:4
+            browser: npm run test:browser:5 && npm run test:browser:6
     name: macos-vitest (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -819,8 +827,8 @@ jobs:
       - run: npx --no-install playwright install chromium
       - name: Run vitest shard ${{ matrix.shard }}
         run: ${{ matrix.command }}
-      # The two browser shares macos-test leaves out.
-      - name: Run the browser share beside vitest shard ${{ matrix.shard }}
+      # The four browser shares macos-test leaves out.
+      - name: Run the browser shares beside vitest shard ${{ matrix.shard }}
         run: ${{ matrix.browser }}
       - name: Fail if the test run left files in the working tree
         shell: bash
@@ -1216,9 +1224,9 @@ jobs:
           # The browser half of `npm test`, which linux-test ran until the 1.0
           # pages outgrew it.
           - shard: node-1
-            command: npm run test:browser:1 && npm run test:browser:2
+            command: npm run test:browser:1 && npm run test:browser:2 && npm run test:browser:3
           - shard: node-2
-            command: npm run test:browser:3 && npm run test:browser:4
+            command: npm run test:browser:4 && npm run test:browser:5 && npm run test:browser:6
     name: linux-renderer-v2-browser (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
