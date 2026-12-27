@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ChatDraft, ChatDraftOwner } from '../ui-bridge/core/chat-contract'
 import * as safeLocalData from '../safe-local-data'
+import { until } from '../until.test-support'
 import { createNativeChatDrafts as createDrafts, type NativeChatDrafts } from './service-drafts'
 import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
@@ -634,13 +635,13 @@ describe('the files with unsent words', () => {
     expect(await restart()).toEqual([typed])
     // They arrived: nothing is left to be waited for.
     expect(await drafts.save(owner, { conversationId: 'talk-1', text: '' })).toEqual({ kept: true })
-    await vi.waitFor(async () => expect(await restart()).toEqual([]), 2_000)
+    await until(async () => expect(await restart()).toEqual([]))
     // The next ones go through as soon as the file can be written again.
     await drafts.save(owner, typed)
     await Promise.all([drafts.save(owner, { conversationId: null, text: '' }), drafts.save(owner, moved)])
     write.mockImplementation(real)
     await drafts.save(owner, { ...moved, text: '接着写' })
-    await vi.waitFor(async () => expect(await restart()).toEqual([{ ...moved, text: '接着写' }]), 2_000)
+    await until(async () => expect(await restart()).toEqual([{ ...moved, text: '接着写' }]))
   })
 
   it('leave the home page for the second file of the conversation when only the first one cannot be written', async () => {
