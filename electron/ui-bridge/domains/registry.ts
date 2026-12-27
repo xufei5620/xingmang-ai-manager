@@ -10,11 +10,13 @@ export { automationsDomain as automations } from './automations'
 export { mailDomain as mail } from './mail'
 
 // 手机遥控（remoteControl）
+export { remoteControlDomain as remoteControl } from './remote-control'
 
 // 多 AI 分工（teamwork）
 export { teamworkDomain as teamwork } from './teamwork'
 
 // AI 群聊（groupChat）
+export { groupChatDomain as groupChat } from './group-chat'
 
 // 机器人（bots）
 export { botsDomain as bots } from './bots'
@@ -53,8 +55,10 @@ export { worksDomain as works } from './works'
 export { skillsDomain as skills } from './skills'
 
 // 画布（canvas）
+export { canvasDomain as canvas } from './canvas'
 
 // 智能编程（coding）
+export { codingDomain as coding } from './coding'
 
 // 电脑操控（desktopControl）
 

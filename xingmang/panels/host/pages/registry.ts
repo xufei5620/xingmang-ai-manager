@@ -13,11 +13,13 @@ export { automationsPage } from './AutomationsPage'
 export { mailPage } from './MailPage'
 
 // 手机遥控（remoteControl）
+export { phonePage } from './PhoneHostPage'
 
 // 多 AI 分工（teamwork）
 export { teamworkPage } from './TeamworkPage'
 
 // AI 群聊（groupChat）
+export { groupChatPage } from './GroupChatPage'
 
 // 机器人（bots）
 export { botsPage } from './BotsPage'
@@ -49,8 +51,10 @@ export { invitePage } from './InvitePage'
 export { skillsPage } from './SkillsPage'
 
 // 画布（canvas）
+export { canvasPage } from './CanvasPage'
 
 // 智能编程（coding）
+export { codePage } from './CodePage'
 
 // 电脑操控（desktopControl）
 

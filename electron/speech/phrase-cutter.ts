@@ -17,7 +17,7 @@ const quietProbability = 0.35
 const pauseSeconds = 0.6
 /** 开口前多留一点，第一个字的声母轻，检测器往往慢半拍。 */
 const leadInSeconds = 0.35
-/** 人声不到这么多的是碰桌子、咳嗽，单独一段不识别，等后面真说话了一起算。 */
+/** 人声不到这么多的是碰桌子、咳嗽，单独一段不识别，等后面真说话了一起算；一直没等到就丢掉。 */
 const minimumSpeechSeconds = 0.25
 /** 一口气说得再长也到这里断开，不让一次识别越拖越久。 */
 const maximumPhraseSeconds = 20
@@ -66,7 +66,10 @@ export function createPhraseCutter({ sampleRate, frameSamples }: PhraseCutterOpt
   let speaking = false
   let phrase: Float32Array[] = []
   let phraseSamples = 0
-  let speechFrames = 0
+  /** 这一句里每一帧人声到哪为止。断开时要知道人声落在断口的哪一边。 */
+  let speechEnds: number[] = []
+  /** 前半句已经送去识别了，这是接着的后半句：人声再少也是真话，不当碰桌子。 */
+  let continued = false
   let quietFrames = 0
   let leadIn: Float32Array[] = []
 
@@ -82,6 +85,28 @@ export function createPhraseCutter({ sampleRate, frameSamples }: PhraseCutterOpt
     phraseSamples += frame.length
   }
 
+  function isSpeech(frames: number): boolean {
+    return continued || frames >= minimumSpeechFrames
+  }
+
+  /** 太长了，在最安静的地方断开。返回前半句；前半句里没人说话就丢掉，近乎无声的一大段送去识别会凭空冒出字来。 */
+  function split(audio: Float32Array): Float32Array[] {
+    const cut = findQuietCut(audio, sampleRate)
+    const later = speechEnds.filter((end) => end > cut).map((end) => end - cut)
+    const spoken = isSpeech(speechEnds.length - later.length)
+    speechEnds = later
+    continued = spoken
+    if (later.length > 0) append(audio.slice(cut))
+    else {
+      // 断口后面没人说话：回到没在说，只留末尾一小段，下一个字可能正好从这里开始。
+      speaking = false
+      for (let start = Math.max(cut, audio.length - leadInFrames * frameSamples); start < audio.length; start += frameSamples) {
+        leadIn.push(audio.slice(start, start + frameSamples))
+      }
+    }
+    return spoken ? [audio.slice(0, cut)] : []
+  }
+
   return {
     push(frame, probability) {
       if (frame.length === 0) return []
@@ -94,35 +119,33 @@ export function createPhraseCutter({ sampleRate, frameSamples }: PhraseCutterOpt
           return []
         }
         speaking = true
-        speechFrames = 0
+        speechEnds = []
+        continued = false
         quietFrames = 0
         for (const held of leadIn) append(held)
         leadIn = []
       }
       append(kept)
-      if (probability >= speechProbability) speechFrames += 1
+      if (probability >= speechProbability) speechEnds.push(phraseSamples)
       quietFrames = probability < quietProbability ? quietFrames + 1 : 0
-      if (quietFrames >= pauseFrames && speechFrames >= minimumSpeechFrames) {
+      if (quietFrames >= pauseFrames && isSpeech(speechEnds.length)) {
         speaking = false
         const finished = take()
         return finished ? [finished] : []
       }
       if (phraseSamples < maximumPhraseSamples) return []
       const audio = take()
-      if (!audio) return []
-      const cut = findQuietCut(audio, sampleRate)
-      if (cut < audio.length) append(audio.slice(cut))
-      return [audio.slice(0, cut)]
+      return audio ? split(audio) : []
     },
     current() {
-      if (!speaking || speechFrames < minimumSpeechFrames || phrase.length === 0) return null
+      if (!speaking || !isSpeech(speechEnds.length) || phrase.length === 0) return null
       // 合成一段留着：说得越久帧越多，下一次就不用从头再拼。
       const audio = joinAudio(phrase)
       phrase = [audio]
       return audio
     },
     flush() {
-      const rest = speaking && speechFrames > 0 ? take() : null
+      const rest = speaking && speechEnds.length > 0 ? take() : null
       speaking = false
       phrase = []
       phraseSamples = 0

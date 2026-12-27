@@ -51,7 +51,7 @@ export interface ToolInstallState {
   detectionFailed: boolean
 }
 
-/** login：重新核对已经接好的那几家；restore：接好的不动，只补缺的和换过密钥的。 */
+/** login：重新核对已经接好的那几家；restore：接好的不动，只补缺的，和配置里还留着被换掉那把的。 */
 export type ToolSetupMode = 'login' | 'restore'
 
 export interface ToolSetupPlanInput {
@@ -61,8 +61,6 @@ export interface ToolSetupPlanInput {
   mode: ToolSetupMode
   /** 缺省 = 全部还在管的工具。 */
   only?: readonly ActiveProviderId[]
-  /** 这一轮签发换过分组、正在用的那把刚被停用：接好了也要重写。 */
-  keyChanges?: readonly ProviderId[]
 }
 
 export interface ToolSetupPlan {
@@ -90,8 +88,9 @@ function planTool(input: ToolSetupPlanInput, provider: ActiveProviderId): ToolSe
     // 工具读不了的配置合并写不进去；来源也说不准，留给客户点「修复」。
     case 'missing': return config.configBroken || config.codexAuthBroken ? 'unconfirmed' : null
     case 'account':
+      // 换了分组、停用了密钥，只认配置里真是被换掉的那把：客户在密钥页自己挑的，来源也是当前账号，不能跟着换。
       return input.mode === 'restore' && toolConnectionConfigured(config, provider)
-        && config.configurationKeyReplaced !== true && !input.keyChanges?.includes(provider) ? 'configured' : null
+        && config.configurationKeyReplaced !== true ? 'configured' : null
   }
 }
 

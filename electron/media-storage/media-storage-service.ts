@@ -4,7 +4,7 @@ import {
   describeMediaRootFolder, detectSyncedFolder, listDefaultMediaRootFolders, mediaRootFolderName, suggestMediaRootFolders,
   type MediaRootChoiceContext, type MediaRootPlace,
 } from '../media-root-choice'
-import { MediaRootMoveUnsettled, MediaRootWorkChanged } from '../media-root-move'
+import { MediaRootMoveUnsettled, MediaRootWorkChanged, type MediaRootMoveResult } from '../media-root-move'
 import { RecoveryBusy } from '../recovery-account'
 import type { RecoveryInbox, RecoveryTakeoverReport } from '../recovery-inbox'
 import type {
@@ -48,17 +48,20 @@ interface Session {
   lastMove: StorageMoveOutcome | null
   waiting: number
   needsReview: number
+  missingWorks: number
   createdByDefault: boolean
   defaultTried: boolean
   earlier: StorageFoundFolder | null
   places: Map<string, MediaRootPlace>
-  found: Map<string, string>
+  found: Map<string, { directory: string; missingWorks: number }>
   move: { readonly controller: AbortController; readonly done: Promise<void> } | null
   /** Something was read or moved while the account was changing. Read again if it turns out to be the same login. */
   stale: boolean
   /** Choosing, adopting and cancelling change the same table, one at a time. */
   busy: boolean
   retry: ReturnType<typeof setTimeout> | null
+  /** How often a folder that cannot be found was looked for again on its own. */
+  searches: number
 }
 
 type Failure = UiResult<never, StorageErrorCode>
@@ -75,6 +78,7 @@ function fail(code: StorageErrorCode, customerMessage: string, retryable = false
 /** Our own refusals are plain Chinese sentences. Anything else may carry a path or system wording. */
 export function storageCustomerMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : ''
+  if (message.includes('符号链接或目录联接')) return '这只是个快捷入口，请选真正存放文件的那个文件夹。'
   return /^[\u4e00-\u9fff][^\\/:\n]{0,160}$/.test(message) ? message : generalMessage
 }
 
@@ -87,6 +91,16 @@ export function describeStorageLocation(directory: string, platform: NodeJS.Plat
   if (relative !== '' && relative.split(impl.sep)[0] !== '..' && !impl.isAbsolute(relative)) parts.push('个人文件夹')
   parts.push(impl.basename(directory))
   return parts.join(' · ')
+}
+
+/** Says what did not come along, so that nobody looks for it in the new folder or empties the old one too early. */
+function finishedMessage(moved: MediaRootMoveResult | null): string {
+  const gone = moved ? moved.missing - moved.differing : 0
+  return '已换到新的素材文件夹。原来的文件夹没有改动。'
+    + (moved?.changed ? '有 ' + moved.changed + ' 件改过的作品按现在的样子搬了过来。' : '')
+    + (moved?.differing ? '有 ' + moved.differing + ' 件作品只找到同名但大小不同的文件，没有采用，也没有删除。' : '')
+    + (gone ? '有 ' + gone + ' 件作品的文件在原来的文件夹里就找不到，没有搬过来。' : '')
+    + (moved?.leftBehind ? '另有 ' + moved.leftBehind + ' 项不是本软件创建的内容，仍留在原来的文件夹里。' : '')
 }
 
 function sameLease(left: UiAccountLease | null, right: UiAccountLease): boolean {
@@ -129,7 +143,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   function snapshot(session: Session): StorageSnapshot {
     return {
       sessionRevision: session.lease.sessionRevision, state: session.state, displayLocation: session.displayLocation,
-      createdByDefault: session.createdByDefault, earlierFolder: session.state === 'missing' ? session.earlier : null,
+      createdByDefault: session.createdByDefault, missingWorks: session.missingWorks, earlierFolder: session.state === 'missing' ? session.earlier : null,
       progress: session.progress, lastMove: session.lastMove,
       waitingWorks: session.waiting, needsReviewWorks: session.needsReview,
     }
@@ -139,10 +153,10 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     if (alive(session)) emit({ type: 'storage-changed', sessionRevision: session.lease.sessionRevision, snapshot: snapshot(session) })
   }
 
-  function found(session: Session, directory: string, works: number): StorageFoundFolder {
+  function found(session: Session, directory: string, works: number, missingWorks = 0): StorageFoundFolder {
     const foundId = randomUUID()
-    session.found.set(foundId, directory)
-    return { foundId, displayLocation: display(directory), works }
+    session.found.set(foundId, { directory, missingWorks })
+    return { foundId, displayLocation: display(directory), works, missingWorks }
   }
 
   function display(directory: string): string {
@@ -165,8 +179,8 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       report = await recovery.takeOver(userId)
     } catch (error) {
       if (!alive(session)) { session.stale = true; return }
-      session.state = 'checking'
       const waitingForWork = error instanceof RecoveryBusy
+      session.state = waitingForWork ? 'checking' : 'check-failed'
       if (!waitingForWork) options.log?.('warn', 'storage.takeover.failed', error)
       session.retry = setTimeout(() => { void refresh(session) }, (options.retryDelayMs ?? 30_000) * (waitingForWork ? 1 : 10))
       session.retry.unref()
@@ -182,9 +196,27 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     session.waiting = report.waiting
     session.needsReview = report.needsReview
     session.state = report.mediaRoot === 'moving' ? 'move-paused' : report.mediaRoot
+    session.missingWorks = session.state === 'unavailable' ? place?.missingWorks ?? 0 : 0
     session.displayLocation = place?.directory ? display(place.directory) : place?.name ?? null
     changed(session)
     if (session.state === 'ready') options.onFolderReady(userId)
+    if (session.state === 'unavailable') searchAgain(session)
+    else session.searches = 0
+  }
+
+  /** The disk may only have been slow, or be plugged in again. Less and less often, because every look starts a system tool. */
+  function searchAgain(session: Session): void {
+    const base = options.retryDelayMs ?? 30_000
+    session.retry = setTimeout(() => {
+      if (!alive(session)) return
+      if (session.busy || session.move) return searchAgain(session)
+      void exclusive(async () => {
+        await refresh(session)
+        return { ok: true, data: null }
+      })
+    }, base * Math.min(2 ** session.searches, 20))
+    session.searches++
+    session.retry.unref()
   }
 
   /**
@@ -228,8 +260,8 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     emit({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease })
     if (!lease) return
     const session: Session = {
-      lease, state: 'checking', displayLocation: null, progress: null, lastMove: null, waiting: 0, needsReview: 0,
-      createdByDefault: false, defaultTried: false, earlier: null, places: new Map(), found: new Map(), move: null, stale: false, busy: false, retry: null,
+      lease, state: 'checking', displayLocation: null, progress: null, lastMove: null, waiting: 0, needsReview: 0, missingWorks: 0,
+      createdByDefault: false, defaultTried: false, earlier: null, places: new Map(), found: new Map(), move: null, stale: false, busy: false, retry: null, searches: 0,
     }
     current = session
     await refresh(session)
@@ -269,7 +301,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   function startMove(session: Session, work: (options: {
     signal: AbortSignal
     onProgress(progress: StorageMoveProgress): void
-  }) => Promise<unknown>): void {
+  }) => Promise<MediaRootMoveResult | null>): void {
     const controller = new AbortController()
     session.createdByDefault = false
     session.state = 'moving'
@@ -279,7 +311,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     const done = (async () => {
       let outcome: StorageMoveOutcome
       try {
-        await work({
+        const moved = await work({
           signal: controller.signal,
           onProgress(progress) {
             session.progress = { ...progress }
@@ -289,7 +321,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
             changed(session)
           },
         })
-        outcome = { result: 'finished', customerMessage: '已换到新的素材文件夹。原来的文件夹没有改动。', finishedAt: now().toISOString(), changedWorkPlaceId: null }
+        outcome = { result: 'finished', customerMessage: finishedMessage(moved), finishedAt: now().toISOString(), changedWorkPlaceId: null }
       } catch (error) {
         const cancelled = controller.signal.aborted && !(error instanceof MediaRootMoveUnsettled)
         if (!cancelled) options.log?.('warn', 'storage.move.failed', error)
@@ -347,6 +379,8 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
         if (alive(session)) await refresh(session)
       } else if (session.state === 'move-paused') {
         return fail('MOVE_IN_PROGRESS', '上次换文件夹还没有完成，请先继续或取消那一次。')
+      } else if (session.state === 'check-failed') {
+        return fail('SERVER_ERROR', '素材文件夹检查失败，请先重新检查。', true)
       } else {
         return fail('SERVER_ERROR', '正在核对原来的作品，请稍候再试。', true)
       }
@@ -377,15 +411,23 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     browseForExistingFolder: () => exclusive<StorageFoundFolder | null>(async (session) => {
       const directory = await options.pickFolder('找回原来的素材文件夹')
       if (directory === null || !alive(session)) return { ok: true, data: null }
-      const { works } = await recovery.mediaRoots.inspect(session.lease.userId, directory)
-      return { ok: true, data: found(session, directory, works) }
+      const { works, missing } = await recovery.mediaRoots.inspect(session.lease.userId, directory)
+      return { ok: true, data: found(session, directory, works, missing) }
     }),
     useExistingFolder: (input) => exclusive<StorageSnapshot>(async (session) => {
-      const directory = isIdentifier(input?.foundId) ? session.found.get(input.foundId) : undefined
-      if (!directory) return fail('PLACE_NOT_FOUND', '请重新选择素材文件夹。')
-      await recovery.mediaRoots.adopt(session.lease.userId, directory)
+      const chosen = isIdentifier(input?.foundId) ? session.found.get(input.foundId) : undefined
+      if (!chosen) return fail('PLACE_NOT_FOUND', '请重新选择素材文件夹。')
+      await recovery.mediaRoots.adopt(session.lease.userId, chosen.directory, chosen.missingWorks)
       if (alive(session)) await refresh(session)
       return { ok: true, data: snapshot(session) }
+    }),
+    measureOlderCopies: () => run(async (session) => {
+      if (session.state !== 'ready' || session.move) return { ok: true, data: { bytes: 0 } }
+      return { ok: true, data: { bytes: await recovery.mediaRoots.measureOlderCopies(session.lease.userId) } }
+    }),
+    removeOlderCopies: () => exclusive<{ readonly freedBytes: number }>(async (session) => {
+      if (session.state !== 'ready') return fail('MOVE_IN_PROGRESS', '素材文件夹还没有就绪，请稍后再清理。')
+      return { ok: true, data: { freedBytes: await recovery.mediaRoots.removeOlderCopies(session.lease.userId) } }
     }),
     openFolder: () => run<null>(async (session) => {
       if (session.move) return fail('MOVE_IN_PROGRESS', '正在搬家，完成后再打开。')

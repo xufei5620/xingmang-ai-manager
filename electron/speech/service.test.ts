@@ -28,6 +28,7 @@ function setup(options: SetupOptions = {}) {
     shortage: null as string | null,
     askAnswer: Promise.resolve(true),
     settingsOpen: true,
+    visible: true,
   }
   const events: VoiceEvent[] = []
   const recorders: Array<{ events: RecorderEvents, stop: ReturnType<typeof vi.fn>, destroy: ReturnType<typeof vi.fn> }> = []
@@ -78,6 +79,7 @@ function setup(options: SetupOptions = {}) {
       ask: () => state.askAnswer,
       openSettings: async () => state.settingsOpen,
     },
+    isOwnerVisible: () => state.visible,
     createAudioChannel: () => ({ recorder: 'recorder', recognizer: 'recognizer' }),
     openRecorder(_audio, recorderEvents) {
       const recorder = { events: recorderEvents, stop: vi.fn(async () => undefined), destroy: vi.fn() }
@@ -344,6 +346,49 @@ describe('speech service', () => {
     expect(f.recorders[0].destroy).toHaveBeenCalledTimes(1)
     f.recorders[0].events.onStarted()
     expect((await f.currentState()).state).toBe('ready')
+  })
+
+  it('never opens the microphone when the window was put away while the system was still asking', async () => {
+    const f = setup({ permission: 'ask', platform: 'macos' })
+    let answer: (allowed: boolean) => void = () => undefined
+    f.state.askAnswer = new Promise((resolve) => { answer = resolve })
+    const starting = f.service.startVoiceInput()
+    await settle()
+    expect(f.watchers.size).toBe(1)
+    f.owner('away')
+    // 又打开了也一样：客户点允许的时候，这一次已经不算了。
+    answer(true)
+    await expect(starting).resolves.toMatchObject({ ok: false, error: { code: 'VOICE_INPUT_UNAVAILABLE', customerMessage: '星芒收起来了，听写已停下。' } })
+    expect([f.recorders.length, f.streams.length, f.watchers.size]).toEqual([0, 0, 0])
+    expect(await f.currentState()).toMatchObject({ state: 'ready', customerMessage: '星芒收起来了，听写已停下。' })
+    f.state.askAnswer = Promise.resolve(true)
+    await f.listen()
+  })
+
+  it('looks at the window itself right before the microphone opens, even when nobody told it', async () => {
+    const f = setup({ permission: 'ask', platform: 'macos' })
+    f.state.askAnswer = Promise.resolve().then(() => { f.state.visible = false; return true })
+    await expect(f.service.startVoiceInput()).resolves.toMatchObject({ ok: false, error: { code: 'VOICE_INPUT_UNAVAILABLE' } })
+    expect([f.recorders.length, f.watchers.size]).toEqual([0, 0])
+  })
+
+  it.each(['allowed', 'ask'] satisfies readonly MicrophonePermission[])('does not start behind a window that is already put away (permission: %s)', async (permission) => {
+    const f = setup({ permission })
+    f.state.visible = false
+    const ask = vi.fn(async () => true)
+    Object.defineProperty(f.state, 'askAnswer', { get: ask })
+    await expect(f.service.startVoiceInput()).resolves.toMatchObject({ ok: false, error: { code: 'VOICE_INPUT_UNAVAILABLE' } })
+    expect(ask).not.toHaveBeenCalled()
+    expect([f.recorders.length, f.watchers.size]).toEqual([0, 0])
+  })
+
+  it('stops opening when the window is put away before the microphone is on', async () => {
+    const f = setup({ microphone: 'waits' })
+    const starting = f.service.startVoiceInput()
+    await settle()
+    f.owner('away')
+    await expect(starting).resolves.toMatchObject({ ok: false, error: { customerMessage: '星芒收起来了，听写已停下。' } })
+    expect([f.recorders[0].destroy.mock.calls.length, f.watchers.size]).toEqual([1, 0])
   })
 
   it('keeps what was said when the window is hidden or the computer is locked', async () => {

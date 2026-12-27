@@ -16,6 +16,7 @@ import { spawnCodexAppServer } from '../codex-remote-process'
 import { CodexRemoteService } from '../codex-remote-service'
 import { CodexRemoteStore } from '../codex-remote-store'
 import { inspectProviderConfig } from '../config-files'
+import { sharedRemoteSystemLock } from '../remote-control/system-lock'
 import { codexRemoteOffMessage } from '../remote-features'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { WindowsCliExecutionMode, WindowsExecutionProbeFailure } from '../windows-elevation'
@@ -46,6 +47,11 @@ export interface CodexRemoteBootstrapOptions {
   readBalanceUsd?(): Promise<number | null>
   /** 现在登着哪个账号（`站点:用户编号`，没登录是 `站点:guest`）：「手机端的对话」选的那段只在同一个账号下接（#2375 R1）。 */
   currentAccount?(): string | null
+  /**
+   * 现在用的是不是新界面。是的话这一套不自动打开，手动打开、托盘那一行也打不开，并说明到哪里去开：
+   * 新界面有自己的手机遥控，两套都连着时手机上的一句话会做两遍、扣两次费。缺省 = 不是。
+   */
+  newInterface?: boolean
   /** 测试接缝：缺省取 process.platform。 */
   platform?: NodeJS.Platform
   /** 测试接缝：非 Windows 上核对当前进程是否为 root（uid 0），缺省取 process.getuid。 */
@@ -54,6 +60,9 @@ export interface CodexRemoteBootstrapOptions {
 
 const elevatedMessage = '星芒正以管理员身份运行，为保障安全，此时无法开启遥控。请以普通方式重新打开星芒。'
 const unconfirmedMessage = '无法确认星芒是否以管理员身份运行，为保障安全，此时无法开启遥控。请以普通方式重新打开星芒后重试。'
+
+const newInterfaceMessage = '当前使用的是新界面，请在新界面的「手机遥控」中开启。'
+const otherSystemOpenMessage = '新界面的手机遥控正开着，请先在那里关闭。'
 
 /**
  * Whether this Windows account runs every program at High integrity by itself: the
@@ -108,6 +117,7 @@ export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRe
   const env = commandEnvironment(options.codexEnv)
   const directory = path.join(options.managerDataDirectory, 'codex-remote')
   const store = new CodexRemoteStore(directory, safeStorage, platform)
+  const inspectElevation = () => resolveCodexRemoteAvailability(platform, options.windowsExecution, getuid)
   return new CodexRemoteService({
     store,
     imageStore: createRemoteImageStore(path.join(directory, 'images')),
@@ -128,8 +138,13 @@ export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRe
       return key ? [key] : []
     },
     // 管理员身份那句在前：那句告诉他自己能怎么办。
-    inspectAvailability: () => resolveCodexRemoteAvailability(platform, options.windowsExecution, getuid)
+    // 新的那套开着时不管是不是新界面都不许开：打开渠道时查这一句和算作开着在同一拍里，两套不会都连上。
+    inspectAvailability: () => inspectElevation()
+      ?? (options.newInterface ? newInterfaceMessage : null)
+      ?? (sharedRemoteSystemLock.holder() === 'current' ? otherSystemOpenMessage : null)
       ?? (options.suspended?.() ? codexRemoteOffMessage : null),
+    inspectElevation,
+    newInterface: options.newInterface === true,
     alwaysElevatedAccount: isAlwaysElevatedWindowsAccount(platform, options.windowsExecution),
     checkCodexReady: async () => (await isCodexCliInstalled(options.codexEnv)
       ? null

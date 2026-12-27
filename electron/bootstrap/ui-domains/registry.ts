@@ -7,12 +7,14 @@ export { createAutomationsRuntime as automations } from './automations'
 
 // 邮件（mail）
 
-// 手机遥控（remoteControl）
+// 手机遥控（remoteControl）。没在真手机上试过，先不给客户看：没开放时它回 null。
+export { createRemoteControlRuntime as remoteControl } from './remote-control'
 
 // 多 AI 分工（teamwork）
 export { createTeamworkRuntime as teamwork } from './teamwork'
 
 // AI 群聊（groupChat）
+export { createGroupChatRuntime as groupChat } from './group-chat'
 
 // 机器人（bots）
 export { createBotsRuntime as bots } from './bots'
@@ -51,8 +53,10 @@ export { createWorksRuntime as works } from './works'
 export { createSkillsRuntime as skills } from './skills'
 
 // 画布（canvas）
+export { createCanvasRuntime as canvas } from './canvas'
 
 // 智能编程（coding）
+export { createCodingRuntime as coding } from './coding'
 
 // 电脑操控（desktopControl）
 

@@ -18,12 +18,23 @@
          account session token and writes paid API keys into the CLI config
          files, so library validation - the hardened runtime's main defence
          against loading attacker-supplied dylibs into that process - must stay
-         on. This app bundles no third-party native module (every runtime
-         dependency is pure JavaScript) and the native helpers it ships are
-         spawned as separate processes, so nothing here needs to dlopen foreign
-         code. Grant a new key only together with the reason it became
-         unavoidable. -->
+         on. The one third-party native module this app bundles, the speech
+         recognizer in Contents/Resources/node_modules, is loaded by a utility
+         process of its own and never by this one. It is signed together with
+         the rest of the bundle, so it carries the same team identifier and
+         library validation accepts it. It needs no writable-and-executable
+         memory: koffi's call and callback code is compiled into its binary.
+         Every other native helper is spawned as a separate process. Grant a
+         new key only together with the reason it became unavoidable. -->
     <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <!-- Dictation records from the microphone, and the hardened runtime
+         refuses the device to a process without this key, before macOS even
+         asks the customer. It is only the right to ask: the customer still
+         answers the system prompt, whose text is NSMicrophoneUsageDescription
+         in electron-builder.config.cjs, and the session permission handlers
+         still decide which window may record at all. -->
+    <key>com.apple.security.device.audio-input</key>
     <true/>
   </dict>
 </plist>

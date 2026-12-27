@@ -85,6 +85,7 @@ const uiBridgeInvokeChannels = {
   chatStopVoiceInput: 'xingmang-ui:chat.stopVoiceInput',
   windowGetState: 'xingmang-ui:window.getState',
   windowMinimize: 'xingmang-ui:window.minimize',
+  windowRestartApp: 'xingmang-ui:window.restartApp',
   windowToggleMaximize: 'xingmang-ui:window.toggleMaximize',
   windowClose: 'xingmang-ui:window.close',
   windowSetThemeChoice: 'xingmang-ui:window.setThemeChoice',
@@ -120,6 +121,10 @@ const uiDomainMethods = {
   ],
 
   // 手机遥控（remoteControl）
+  remoteControl: [
+    'getSnapshot', 'startScan', 'submitScanCode', 'cancelScan', 'connectFeishuManually', 'openFeishuConsole', 'setEnabled',
+    'startPairing', 'cancelPairing', 'disconnect', 'reconnect', 'updatePreferences',
+  ],
 
   // 多 AI 分工（teamwork）
   teamwork: [
@@ -128,6 +133,11 @@ const uiDomainMethods = {
   ],
 
   // AI 群聊（groupChat）
+  groupChat: [
+    'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers', 'inspectFolder', 'start', 'cancelStart',
+    'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt',
+    'undoAdoption', 'previewDeletion', 'deleteGroup',
+  ],
 
   // 机器人（bots）
   bots: [
@@ -182,8 +192,20 @@ const uiDomainMethods = {
   skills: ['getOverview', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],
 
   // 画布（canvas）
+  canvas: [
+    'getOverview', 'listProjects', 'createProject', 'openProject', 'saveProject', 'renameProject', 'duplicateProject',
+    'deleteProject', 'restoreProject', 'listClassicProjects', 'importClassicProject', 'listAssets', 'getAssetImage',
+    'importPictures', 'importPictureBytes', 'exportPictures', 'removeAsset', 'restoreAsset', 'getGenerationOptions',
+    'listTurns', 'generateImages', 'editImage', 'generateKit', 'stopTurn', 'checkOutput', 'cropPicture',
+    'cutoutPicture', 'upscalePicture', 'listTemplates', 'useTemplate', 'saveTemplate', 'deleteTemplate', 'listPrompts',
+    'savePrompt', 'setPromptFavorite', 'deletePrompt', 'planPictures',
+  ],
 
   // 智能编程（coding）
+  coding: [
+    'getWorkspace', 'addProject', 'removeProject', 'restoreProject', 'createConversation', 'openConversation', 'saveLayout', 'openFolder',
+    'listChanges', 'setChangeViewed', 'addTask', 'setTaskDone', 'assignTask',
+  ],
 
   // 电脑操控（desktopControl）
 
@@ -207,7 +229,7 @@ const uiDomainMethods = {
   // 素材文件夹（storage）
   storage: [
     'getState', 'recheck', 'listPlaces', 'browseForPlace', 'chooseFolder', 'continueMove', 'cancelMove',
-    'browseForExistingFolder', 'useExistingFolder', 'openFolder',
+    'browseForExistingFolder', 'useExistingFolder', 'measureOlderCopies', 'removeOlderCopies', 'openFolder',
   ],
 
   // 软件更新（updates）
@@ -346,6 +368,7 @@ const api: XingmangUiApi = {
   window: {
     getState: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowGetState),
     minimize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowMinimize),
+    restartApp: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowRestartApp),
     toggleMaximize: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowToggleMaximize),
     close: () => ipcRenderer.invoke(uiBridgeInvokeChannels.windowClose),
     setThemeChoice: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.windowSetThemeChoice, input),

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { describeInsufficientDiskSpace, paidGenerationMinimumFreeBytes, readDiskSpace } from './disk-space'
 import { requireEvidence, RecoveryBusy, type RecoverySession } from './recovery-account'
@@ -366,11 +366,15 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     await locked(desk, (store) => countOutcome(store, runId, failure)).catch(() => desk.session.assertCurrent())
   }
 
-  /** A task that ended after its run had gone on. A run nobody started automatically has nothing to count. */
-  async function countTask(desk: Desk, key: GenerationKey, result: GenerationRequest): Promise<void> {
+  /**
+   * A task that was fetched after its run had gone on ends a row of failures.
+   * One that cannot be stored is not counted: it may have been when the answer
+   * broke off, and a disk that takes nothing stops the next order anyway.
+   */
+  async function countFetchedTask(desk: Desk, key: GenerationKey): Promise<void> {
     await locked(desk, async (store) => {
       const runId = (await store.readEntry(key))?.runId
-      if (runId) await countOutcome(store, runId, result.phase === 'saved' ? null : notStoredReason)
+      if (runId) await countOutcome(store, runId, null)
     }).catch(() => desk.session.assertCurrent())
   }
 
@@ -490,11 +494,20 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     const assets: GenerationAsset[] = []
     try {
       const root = await locked(desk, async (_store, current) => current)
-      for (const content of files) assets.push(await stashGenerationResult(root, key, content, assertCurrent))
+      // Kept in memory although some of it was already written: use that copy instead of leaving it behind.
+      const written = desk.volatile.get(keyOf(key))?.files ? await findStashedResults(desk.session, root, key, []) : []
+      for (const content of files) {
+        const sha256 = Buffer.isBuffer(content) ? createHash('sha256').update(content).digest('hex') : null
+        const at = written.findIndex((asset) => asset.sha256 === sha256)
+        assets.push(at >= 0 ? written.splice(at, 1)[0] : await stashGenerationResult(root, key, content, assertCurrent))
+      }
       await update(desk, key, () => ({ phase: 'save_failed_after_charge', recovery: 'disk', assets }))
     } catch {
-      assertCurrent()
       // The server has already done the work. These bytes may be the only copy.
+      try { assertCurrent() } catch (gone) {
+        hold(desk, keyOf(key), { kind: 'content', files }, {})
+        throw gone
+      }
       const buffers = files.every((content) => Buffer.isBuffer(content))
       if (buffers) desk.volatile.set(keyOf(key), { ...desk.volatile.get(keyOf(key)), files, url: undefined })
       return record(desk, base, (request) => ({
@@ -625,15 +638,20 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         hold(desk, id, reply, ids)
         throw error
       }
+      /** Signing out between the answer and its record must not cost the answer either. */
+      const noted = (change: Parameters<typeof record>[2]) => record(desk, known, change).catch((error: unknown) => {
+        hold(desk, id, reply, ids)
+        throw error
+      })
       let request: GenerationRequest
       if (reply.kind === 'content') {
-        known = await record(desk, known, withIds)
+        known = await noted(withIds)
         request = await keep(desk, known, reply.files)
       } else if (reply.kind === 'task') {
-        request = await record(desk, known, (before) => ({ ...withIds(before), phase: 'pending_reconcile', recovery: 'task' }))
+        request = await noted((before) => ({ ...withIds(before), phase: 'pending_reconcile', recovery: 'task' }))
       } else if (reply.kind === 'link') {
         desk.volatile.set(id, { ...desk.volatile.get(id), url: reply.url })
-        request = await record(desk, known, (before) => ({
+        request = await noted((before) => ({
           ...withIds(before), phase: 'save_failed_after_charge', recovery: 'temp-url',
         }))
       } else {
@@ -702,7 +720,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         desk.session.assertCurrent()
         const result = await keep(desk, request, files)
         // Its outcome was still open when the run went on. A result that is already there was counted then.
-        if (request.phase === 'pending_reconcile') await countTask(desk, key, result)
+        if (request.phase === 'pending_reconcile' && result.phase === 'saved') await countFetchedTask(desk, key)
         return result
       }
       if (request.recovery !== saved.recovery || request.phase !== saved.phase) {
@@ -714,17 +732,24 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     return work
   }
 
-  /** Complete evidence only: every charge and refund of this request, read back from the account. */
+  /**
+   * Complete evidence only: every charge and refund of this request, read back from the account.
+   * `ended` says that the order itself is over. One that is still running may show no charge yet.
+   */
   async function settle(
-    userId: number, key: GenerationKey, settlement: GenerationSettlement, charge: { source: string | null; micros: number },
+    userId: number, key: GenerationKey, settlement: GenerationSettlement, charge: { source: string | null; micros: number; ended: boolean },
   ): Promise<GenerationRequest> {
     const desk = deskFor(userId)
     await open(desk)
     return update(desk, key, (request) => {
       requireEvidence(!desk.active.has(keyOf(key)) && request.phase !== 'not_submitted' && request.phase !== 'unconfirmed'
+        && (charge.ended || request.phase !== 'pending_reconcile')
         && (!request.settlement || (request.settlement.debitQuota === settlement.debitQuota
           && request.settlement.refundQuota === settlement.refundQuota)))
-      const ended = request.phase.startsWith('failed_')
+      // An unclear order that brought nothing is over once it is proven to have cost nothing.
+      const held = desk.volatile.get(keyOf(key))
+      const empty = request.phase === 'pending_reconcile' && !request.assets.length && !held?.files && !held?.url
+      const ended = request.phase.startsWith('failed_') || empty
       return {
         settlement: request.settlement ?? settlement, chargeSource: charge.source, nextCheckAt: null,
         phase: ended && settlement.debitQuota === 0 ? 'failed_confirmed_zero'

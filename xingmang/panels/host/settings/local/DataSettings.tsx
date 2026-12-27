@@ -3,6 +3,8 @@ import type { UiResult } from '../../../../core/common'
 import type { UiStorageUsage, UiToolBackup, UiToolBackupList } from '../../../../core/device-data-contract'
 import type { ToolBackup } from '../../../pages/settings/BackupDialog'
 import { DataPage, type StorageSegment, type StorageUsage } from '../../../pages/settings/DataPage'
+import { settingsSections } from '../../../app/settings'
+import { StorageFolderSection } from '../../../pages/storage/StorageFolderSection'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { resolveProviderLogo } from '../../chat/provider-options'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
@@ -60,7 +62,7 @@ function toActionResult(result: UiResult<unknown, string>): SettingsActionResult
   return result.ok ? { ok: true } : { ok: false, message: result.error.customerMessage }
 }
 
-function DataSettings({ domains, showToast }: HostSettingsProps<'deviceData' | 'settings'>) {
+function DataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast }: HostSettingsProps<'deviceData' | 'settings' | 'storage'>) {
   const { deviceData } = domains
   const { data: settings, retry: retrySettings, change } = useSettings(domains.settings, showToast)
   const loadUsage = useCallback(() => deviceData.getStorageUsage(), [deviceData])
@@ -99,6 +101,13 @@ function DataSettings({ domains, showToast }: HostSettingsProps<'deviceData' | '
     <DataPage
       storage={usage.data.status === 'ready' ? toStorageUsage(usage.data.value) : null}
       storageFailure={usage.data.status === 'failed' ? usage.data.message : undefined}
+      storageFolder={readyDomains.includes('storage') && (
+        <StorageFolderSection
+          service={domains.storage}
+          isWindows={platform === 'windows'}
+          onViewUsage={openFeatures.has(settingsSections.usage.feature) ? () => openSection('usage') : undefined}
+        />
+      )}
       backups={shown}
       backupFailure={backups.data.status === 'failed' ? backups.data.message : backups.data.status === 'loading' ? '正在读取' : undefined}
       lastBackupLabel={shown[0]?.timeLabel}
@@ -113,4 +122,4 @@ function DataSettings({ domains, showToast }: HostSettingsProps<'deviceData' | '
   )
 }
 
-export const dataSettings = defineSettingsPage({ section: 'privacy', requires: ['deviceData', 'settings'], Page: DataSettings })
+export const dataSettings = defineSettingsPage<'deviceData' | 'settings' | 'storage'>({ section: 'privacy', requires: ['deviceData', 'settings'], Page: DataSettings })

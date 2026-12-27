@@ -146,6 +146,31 @@ describe('mail controller', () => {
     expect(fixture.inputsOf('runNow')).toHaveLength(1)
   })
 
+  it('drafts and translates only after a model or a filter changed just before was saved', async () => {
+    for (const isSaved of [true, false]) {
+      let finishSaving: (reply: unknown) => void = () => undefined
+      const fixture = createFixture({ updateSettings: () => new Promise((resolve) => { finishSaving = resolve }) })
+      await fixture.settle()
+      fixture.controller.actions.setAiFamily('claude')
+      const results = [fixture.controller.actions.draftReply({ reportId, mailId: 'mia' }, { instruction: '好的' }), fixture.controller.actions.translate({ reportId, mailId: 'mia' })]
+      await fixture.settle()
+      expect([...fixture.inputsOf('draftReply'), ...fixture.inputsOf('translateMail')]).toEqual([])
+      finishSaving(isSaved ? ok(mailState.settings) : fail('SERVER_ERROR', '保存失败'))
+      const notSent = { error: '设置未保存，本次未发送，请重试' }
+      expect(await Promise.all(results)).toEqual(isSaved ? [{ error: '未收到结果' }, { data: miaTranslation }] : [notSent, notSent])
+      expect(fixture.inputsOf('draftReply').length + fixture.inputsOf('translateMail').length).toBe(isSaved ? 2 : 0)
+    }
+  })
+
+  it('warns that a lost draft or translation may have been charged', async () => {
+    const lost = () => Promise.reject(new Error('C:\\Users'))
+    const fixture = createFixture({ draftReply: lost, translateMail: lost })
+    await fixture.settle()
+    const message = { error: '未收到结果，可能已扣费。再次点击将重新发送并扣费。' }
+    expect(await fixture.controller.actions.draftReply({ reportId, mailId: 'mia' }, { instruction: '好的' })).toEqual(message)
+    expect(await fixture.controller.actions.translate({ reportId, mailId: 'mia' })).toEqual(message)
+  })
+
   it('agrees to the model named on the page, and stays there when that has changed', async () => {
     const message = '分析模型已变更，请重新查看说明'
     const fixture = createFixture({ acceptAndStart: vi.fn<Handler>().mockResolvedValueOnce(fail('CONFIRMATION_REQUIRED', message)).mockResolvedValue(ok(report)) }, { ...mailState, enabled: false })

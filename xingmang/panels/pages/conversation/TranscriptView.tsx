@@ -142,7 +142,8 @@ function TurnContent(props: TurnViewProps) {
           {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => <Item key={item.key} item={item} actions={actions} canReopen={latest && !active} />)}
           {showsPlan && <Markdown text={planMarkdown} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />}
           {waiting === 'approval' && !waitingSubagent && <div className="conversation-step-row waiting"><Icon name="hand" size={16} />等待批准</div>}
-          {idle && <Shimmer>{items.length === 0 && process.length === 0 ? `正在启动 ${providerName}` : '正在处理'}</Shimmer>}
+          {/* 这里的每一轮都已经交给工具了，等的是回答；还在打开工具时显示的是没发完的那一条。 */}
+          {idle && <Shimmer>正在处理</Shimmer>}
           {fileChanges && <FileChanges changes={fileChanges} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} onRequestDiff={actions.onRequestDiff} onOpenFile={actions.onOpenFile} onRevealFile={actions.onRevealFile} onOpenFolder={actions.onOpenFolder} />}
           {/* 提问那张卡片上已经写明停下来了，也有接着做的按钮，不再重复一行。 */}
           {stop && !(unanswered && latest && (stop.byCustomer || !stop.code)) && (stop.byCustomer

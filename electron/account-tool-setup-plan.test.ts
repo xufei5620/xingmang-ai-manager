@@ -26,7 +26,6 @@ describe('account tool setup plan', () => {
 
   it('leaves a connected tool alone on restore, but rewrites it after its key changed or on login', () => {
     expect(plan(config())).toMatchObject({ targets: [], skipped: { claude: 'configured' } })
-    expect(plan(config(), { keyChanges: ['claude'] }).targets).toEqual(['claude'])
     expect(plan(config({ configurationKeyReplaced: true })).targets).toEqual(['claude'])
     expect(plan(config(), { mode: 'login' }).targets).toEqual(['claude'])
   })
@@ -40,7 +39,7 @@ describe('account tool setup plan', () => {
     ['an existing config without a key', config({ configurationOwnership: 'unknown', hasApiKey: false, actualBaseUrl: '' }), 'official'],
   ] as const)('never writes over %s', (_name, value, reason) => {
     for (const mode of ['login', 'restore'] as const) {
-      expect(plan(value, { mode, keyChanges: ['claude'] })).toMatchObject({ targets: [], skipped: { claude: reason } })
+      expect(plan(value, { mode })).toMatchObject({ targets: [], skipped: { claude: reason } })
     }
   })
 
@@ -54,7 +53,7 @@ describe('account tool setup plan', () => {
       configBroken: fc.boolean(), codexAuthBroken: fc.boolean(),
     }), fc.constantFrom(...activeProviderIds), fc.constantFrom('login', 'restore'), fc.boolean(), (raw, provider, mode, official) => {
       const value = config(raw as Partial<NativeConfigSummary>)
-      const { targets } = plan(value, { mode: mode as 'login' | 'restore', keyChanges: [...activeProviderIds], officialProviders: official ? [provider] : [] }, provider)
+      const { targets } = plan(value, { mode: mode as 'login' | 'restore', officialProviders: official ? [provider] : [] }, provider)
       if (!targets.length) return
       expect(official).toBe(false)
       const untouched = !raw.hasApiKey && resolveToolKeySource(value, provider) === 'missing'

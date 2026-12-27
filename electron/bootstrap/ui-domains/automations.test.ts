@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { safeStorage } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
 import type { CustomerNotification } from '../../desktop-notifications'
@@ -65,6 +66,17 @@ function hosted(chats: ReturnType<typeof createFakeHostedChatPort>): HostedChats
       return chats.port
     },
   } as HostedChats
+}
+
+function createRuntime(userDataDirectory: string) {
+  const environment: UiDomainEnvironment = {
+    ...createHostParts({ userDataDirectory }),
+    captureAccount: () => ({ lease: alice, isCurrent: () => true }),
+    readLaunchAtLogin: async () => null,
+    writeLaunchAtLogin: async () => undefined,
+    externalShell: { openPath: unused, openExternal: unused }, connectedDomainIds: unused, readAppActivity: unused,
+  }
+  return { runtime: createAutomationsRuntime(environment) }
 }
 
 async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userDataDirectory = createDirectory()) {
@@ -294,6 +306,34 @@ describe('automations runtime', () => {
       )
       await reopened.runtime.prepareToQuit?.()
     }
+  })
+
+  it('leaves every file as it is while a newer version owns the tasks, whatever the customer does', async () => {
+    const fixture = await createFixture()
+    await fixture.runtime.service.createTask({ draft })
+    await fixture.runtime.prepareToQuit?.()
+    const folder = path.join(fixture.userDataDirectory, 'automations', 'v1', 'xm-account', 'user-1')
+    const readFolder = () => fs.readdirSync(folder).sort().map((name) => [name, fs.readFileSync(path.join(folder, name), 'utf8')])
+    const file = path.join(folder, 'state.dat')
+    const ours = fs.readFileSync(file, 'utf8')
+    const saved = JSON.parse(safeStorage.decryptString(Buffer.from(ours, 'base64')))
+    fs.writeFileSync(file, safeStorage.encryptString(JSON.stringify({ ...saved, version: 2, tasks: { list: saved.tasks } })).toString('base64'))
+    const before = readFolder()
+
+    const { runtime } = createRuntime(fixture.userDataDirectory)
+    const { service } = runtime
+    await vi.waitFor(async () => expect(await service.getOverview()).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER' } }))
+    for (const reply of [
+      await service.startOver(), await service.createTask({ draft }), await service.tryTask({ clientRequestId: number, taskId: null, draft }),
+    ]) expect(reply).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER', customerMessage: expect.stringContaining('请更新星芒 AI') } })
+    await runtime.prepareToQuit?.()
+    expect(readFolder()).toEqual(before)
+
+    // 换上读得懂它的版本，什么都还在。
+    fs.writeFileSync(file, ours)
+    const updated = await createFixture({}, fixture.userDataDirectory)
+    expect(await updated.tasks()).toMatchObject({ tasks: [{ title: '日报', content: '做日报' }] })
+    expect((await updated.tasks()).restored).toBeUndefined()
   })
 
   it('leaves no timer behind after quitting', async () => {

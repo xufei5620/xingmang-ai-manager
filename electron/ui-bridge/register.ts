@@ -166,6 +166,7 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
 
   handle(uiBridgeInvokeChannels.windowGetState, () => windowService.getState())
   handle(uiBridgeInvokeChannels.windowMinimize, () => windowService.minimize())
+  handle(uiBridgeInvokeChannels.windowRestartApp, () => windowService.restartApp())
   handle(uiBridgeInvokeChannels.windowToggleMaximize, () => windowService.toggleMaximize())
   handle(uiBridgeInvokeChannels.windowClose, () => windowService.close())
   handle(uiBridgeInvokeChannels.windowSetThemeChoice, (input: Parameters<UiWindowService['setThemeChoice']>[0]) => windowService.setThemeChoice(input))

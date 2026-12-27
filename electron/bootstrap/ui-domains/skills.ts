@@ -1,9 +1,11 @@
+import fs from 'node:fs'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { app, dialog, type BrowserWindow, type OpenDialogOptions } from 'electron'
 import type { ActiveProviderId } from '../../catalog'
 import type { CodexExtensionService } from '../../codex-extensions'
 import { buildCuratedMcp, readBundledCuratedCatalog, type CuratedCatalogItem } from '../../curated-extension-catalog'
-import type { ProviderExtensionService, ProviderMcpInstallConfiguration } from '../../provider-extensions'
+import type { ProviderExtensionMutation, ProviderExtensionService, ProviderMcpInstallConfiguration } from '../../provider-extensions'
 import { discardSkillArchiveExtractions, extractSkillArchive } from '../../skill-archive'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { SkillsDomainEvent, SkillsDomainService, SkillsErrorCode, SkillsOverview } from '../../ui-bridge/core/skills-contract'
@@ -31,11 +33,12 @@ export interface SkillsDependencies {
 }
 
 const staleAfterMs = 30_000
+const projectChanged = '工作文件夹已更换，请核对新的列表'
 
 type ExtensionServices = {
   readonly codex: Pick<CodexExtensionService,
     'addMcpServer' | 'removeMcpServer' | 'listSkills' | 'importSkill' | 'setSkillEnabled' | 'uninstallSkill' | 'setPluginEnabled'>
-  readonly providers: Pick<ProviderExtensionService, 'list' | 'mutate'>
+  readonly providers: Pick<ProviderExtensionService, 'list' | 'mutate' | 'getRepositoryRoot'>
 }
 
 function failure(code: SkillsErrorCode, customerMessage: string, retryable = false): UiResult<never, SkillsErrorCode> {
@@ -72,17 +75,43 @@ function createDependencies(environment: UiDomainEnvironment): SkillsDependencie
 }
 
 /** 给 AI 读写的文件夹不许是整个盘、也不许是装着用户目录的那几层：里面什么都能删，而且不进回收站。 */
-export function isTooBroadFolder(directory: string, home: string, paths: Pick<typeof path, 'resolve' | 'parse' | 'relative' | 'isAbsolute'> = path): boolean {
+export function isTooBroadFolder(directory: string, home: string, paths: Pick<typeof path, 'resolve' | 'parse' | 'relative' | 'isAbsolute' | 'sep'> = path): boolean {
   if (!paths.isAbsolute(directory)) return true
   const resolved = paths.resolve(directory)
   if (resolved === paths.parse(resolved).root) return true
+  // Mac 上别的盘都挂在 /Volumes 下面。
+  if (paths.sep === '/' && /^\/Volumes(?:\/[^/]+)?$/.test(resolved)) return true
   const relative = paths.relative(resolved, paths.resolve(home))
   return relative === '' || (!relative.startsWith('..') && !paths.isAbsolute(relative))
+}
+
+// 不用 fs.promises.realpath：它会把映射出来的盘换成网络地址，在有些虚拟盘上还会直接报错。
+const readRealPath = promisify(fs.realpath)
+
+/** 同一个文件夹换几种写法，在盘上还是同一个编号。有的盘不给编号，那就只比路径。 */
+async function readFolderIdentity(directory: string): Promise<string | null> {
+  const stats = await fs.promises.stat(directory, { bigint: true }).catch(() => null)
+  return stats && stats.ino !== 0n ? `${stats.dev}:${stats.ino}` : null
+}
+
+/**
+ * 按真实位置判断能不能交给 AI：选的可能是个联接，用户文件夹也可能搬到了别的盘，只看路径会把整个用户文件夹放过去。
+ * 能交的给真实位置，判完以后联接再改指别处也不算数；不能交的、打不开的给 null。
+ */
+export async function resolveGrantedFolder(chosen: string, home: string): Promise<string | null> {
+  const [folder, realHome] = await Promise.all([readRealPath(chosen).catch(() => null), readRealPath(home).catch(() => home)])
+  if (folder === null || [chosen, folder].some((directory) => isTooBroadFolder(directory, home) || isTooBroadFolder(directory, realHome))) return null
+  const identity = await readFolderIdentity(folder)
+  for (let above = realHome; ; above = path.dirname(above)) {
+    if (identity !== null && identity === await readFolderIdentity(above)) return null
+    if (above === path.dirname(above)) return folder
+  }
 }
 
 /** 只认几种客户自己能处理的原因，别的不照搬原话：里面常有英文报错和本机路径。 */
 export function describeSkillFailure(error: unknown, fallback: string): string {
   const message = error instanceof Error ? error.message : ''
+  if (/工作文件夹已更换/.test(message)) return projectChanged
   if (/已存在|已有同名|already exists/i.test(message)) return '已经有同名的了，没有覆盖它'
   if (/缺少 SKILL\.md|未找到技能/.test(message)) return '这里面没有找到技能，需要有一个 SKILL.md 文件'
   if (/包含多个技能/.test(message)) return '压缩包里有多个技能，每次只能导入一个'
@@ -118,6 +147,8 @@ export function createSkillsRuntime(
   let disposed = false
   // 一件做完再做下一件：同时改一个工具的配置，后写的会盖掉先写的。
   let tail: Promise<void> = Promise.resolve()
+  /** 这次打开软件以来写进各个工具的连接：哪个工具的哪个名称，写的是哪个地址。 */
+  const written = new Map<string, string>()
 
   function emit(event: SkillsDomainEvent): void {
     if (disposed) return
@@ -142,6 +173,8 @@ export function createSkillsRuntime(
     // 装完之后读的那次可能比装之前就在读的先回来，旧的不能盖住新的。
     const epoch = (readEpochs.get(provider) ?? 0) + 1
     readEpochs.set(provider, epoch)
+    // 跟下面那一遍列表是同一刻的，中间换了文件夹，这一遍也还是照这个文件夹读的。
+    const projectRoot = services.providers.getRepositoryRoot()
     try {
       const [snapshot, nativeSkills] = await Promise.all([
         services.providers.list(provider),
@@ -149,7 +182,7 @@ export function createSkillsRuntime(
         provider === 'codex' ? services.codex.listSkills().catch(() => undefined) : undefined,
       ])
       if (readEpochs.get(provider) !== epoch) return
-      readings = { ...readings, [provider]: { snapshot, ...(nativeSkills ? { nativeSkills } : {}) } }
+      readings = { ...readings, [provider]: { snapshot, projectRoot, ...(nativeSkills ? { nativeSkills } : {}) } }
     } catch (error) {
       runtimeLog.exception('main', 'skills.read-failed', error, { provider })
       if (readEpochs.get(provider) === epoch) readings = { ...readings, [provider]: 'failed' }
@@ -176,9 +209,15 @@ export function createSkillsRuntime(
     await Promise.all(tools.providers.map(readTool))
   }
 
+  /** 现在这张表里有在另一个工作文件夹里读的。 */
+  function isAnotherProject(): boolean {
+    const projectRoot = services.providers.getRepositoryRoot()
+    return Object.values(readings).some((read) => read !== 'failed' && read.projectRoot !== projectRoot)
+  }
+
   function startReading(fresh: boolean): void {
     if (reading) {
-      readAgain ||= fresh
+      readAgain ||= fresh || isAnotherProject()
       return
     }
     reading = readAll(fresh)
@@ -229,11 +268,16 @@ export function createSkillsRuntime(
     event: string,
     words: { readonly done: string; readonly failed: string },
     run: (provider: ActiveProviderId) => Promise<unknown>,
+    alreadyDone: (provider: ActiveProviderId) => boolean = () => false,
   ): Promise<{ readonly ok: boolean; readonly message: string }> {
     const done: ActiveProviderId[] = []
     const failed: ActiveProviderId[] = []
     let reason = words.failed
     for (const provider of providers) {
+      if (alreadyDone(provider)) {
+        done.push(provider)
+        continue
+      }
       try {
         await run(provider)
         done.push(provider)
@@ -252,7 +296,18 @@ export function createSkillsRuntime(
     else await services.providers.mutate({ provider, kind: 'mcp', action: 'install', id: name, scope: 'user', mcp })
   }
 
-  async function removeCopy({ provider, item, nativeSkillPath }: InstalledCopy): Promise<void> {
+  /**
+   * 上次只连上了一部分工具时，窗口留着让客户再点一次。已经连好的要跳过，不然会撞上自己刚写的那一份，永远说没连上。
+   * 地址也要一样，而且还在：中间移除了的要重新加上。读不到的当作还在，再写一次也只会撞名。
+   */
+  function isConnected(provider: ActiveProviderId, name: string, url: string): boolean {
+    if (written.get(`${provider}:${name}`) !== url) return false
+    const read = readings[provider]
+    if (read === undefined || read === 'failed' || !read.snapshot.capabilities.mcp.list) return true
+    return read.snapshot.items.some((item) => item.kind === 'mcp' && item.id === name && item.scope !== 'project' && item.scope !== 'local')
+  }
+
+  async function removeCopy({ provider, item, nativeSkillPath, projectRoot }: InstalledCopy): Promise<void> {
     if (provider === 'codex' && item.kind === 'skill') {
       if (!nativeSkillPath) throw new Error('技能的位置已经变了')
       await services.codex.uninstallSkill(nativeSkillPath)
@@ -262,10 +317,10 @@ export function createSkillsRuntime(
       await services.codex.removeMcpServer(item.id)
       return
     }
-    await services.providers.mutate({ provider, kind: item.kind, action: 'uninstall', id: item.id, ...copyScope(item.scope) })
+    await services.providers.mutate({ provider, kind: item.kind, action: 'uninstall', id: item.id, ...copyPlace(item.scope, projectRoot) })
   }
 
-  async function toggleCopy({ provider, item, nativeSkillPath }: InstalledCopy, enabled: boolean): Promise<void> {
+  async function toggleCopy({ provider, item, nativeSkillPath, projectRoot }: InstalledCopy, enabled: boolean): Promise<void> {
     if (provider === 'codex' && item.kind === 'skill') {
       if (!nativeSkillPath) throw new Error('技能的位置已经变了')
       await services.codex.setSkillEnabled(nativeSkillPath, enabled)
@@ -275,7 +330,7 @@ export function createSkillsRuntime(
       await services.codex.setPluginEnabled(item.id, enabled)
       return
     }
-    await services.providers.mutate({ provider, kind: item.kind, action: enabled ? 'enable' : 'disable', id: item.id, ...copyScope(item.scope) })
+    await services.providers.mutate({ provider, kind: item.kind, action: enabled ? 'enable' : 'disable', id: item.id, ...copyPlace(item.scope, projectRoot) })
   }
 
   /** 编号要都属于这一条、而且真的能这样做；界面手里那份可能已经旧了。 */
@@ -287,6 +342,13 @@ export function createSkillsRuntime(
     return copies.every((copy) => copy !== undefined) ? copies : null
   }
 
+  /** 项目里的那份是在另一个文件夹里列出来的：不动它，重读一遍。排着队的时候才换的，由工具服务核对。 */
+  function refuseOtherProject(copies: readonly InstalledCopy[]): UiResult<never, SkillsErrorCode> | null {
+    if (copies.every(({ projectRoot }) => projectRoot === undefined || projectRoot === services.providers.getRepositoryRoot())) return null
+    startReading(false)
+    return failure('NOT_FOUND', projectChanged)
+  }
+
   function findIdle(itemId: string): UiResult<never, SkillsErrorCode> | null {
     if (!table.items.some(({ id }) => id === itemId)) return failure('NOT_FOUND', '列表已经变了，请重新读取')
     return busy.has(itemId) ? failure('BUSY', '这一项还在处理，请稍等') : null
@@ -296,7 +358,7 @@ export function createSkillsRuntime(
     service: {
       async getOverview() {
         // 客户可能刚在别处装了工具，隔一会儿再打开这一页时在后台重读一遍，屏幕上先留着原来的。
-        if (!ready || now() - readAt > staleAfterMs) startReading(false)
+        if (!ready || now() - readAt > staleAfterMs || isAnotherProject()) startReading(false)
         return { ok: true, data: overview() }
       },
       async refresh() {
@@ -321,7 +383,8 @@ export function createSkillsRuntime(
             choosing = false
           }
           if (directory === null) return { ok: true, data: { started: false } }
-          if (isTooBroadFolder(directory, dependencies.homeDirectory())) return failure('FAILED', '请选一个具体的文件夹，不要选整个磁盘或整个用户文件夹')
+          directory = await resolveGrantedFolder(directory, dependencies.homeDirectory())
+          if (directory === null) return failure('FAILED', '请选一个具体的文件夹，不要选整个磁盘或整个用户文件夹')
           if (busy.has(itemId)) return failure('BUSY', '这一项还在处理，请稍等')
         }
         const { plan } = curated
@@ -338,6 +401,8 @@ export function createSkillsRuntime(
         if (refused) return refused
         const copies = findCopies(itemId, installIds, 'canToggle')
         if (!copies) return failure('NOT_FOUND', '列表已经变了，请重新读取')
+        const elsewhere = refuseOtherProject(copies)
+        if (elsewhere) return elsewhere
         const name = table.items.find(({ id }) => id === itemId)?.name ?? ''
         report(schedule(itemId, [...new Set(copies.map(({ provider }) => provider))], () => eachCopy(copies, 'skills.toggle-failed', {
           done: enabled ? `已启用“${name}”，重新打开工具后生效` : `已停用“${name}”，重新打开工具后生效`,
@@ -350,6 +415,8 @@ export function createSkillsRuntime(
         if (refused) return refused
         const copies = findCopies(itemId, installIds, 'canRemove')
         if (!copies) return failure('NOT_FOUND', '列表已经变了，请重新读取')
+        const elsewhere = refuseOtherProject(copies)
+        if (elsewhere) return elsewhere
         const name = table.items.find(({ id }) => id === itemId)?.name ?? ''
         report(schedule(itemId, [...new Set(copies.map(({ provider }) => provider))], () => eachCopy(copies, 'skills.remove-failed', {
           done: `已移除“${name}”`,
@@ -398,7 +465,10 @@ export function createSkillsRuntime(
         const result = await schedule(null, targets, () => forEachTool(targets, 'skills.connect-failed', {
           done: '已连接',
           failed: '没有连接成功，请核对名称和地址',
-        }, (provider) => addConnection(provider, name, { type: 'http', url })))
+        }, async (provider) => {
+          await addConnection(provider, name, { type: 'http', url })
+          written.set(`${provider}:${name}`, url)
+        }, (provider) => isConnected(provider, name, url)))
         return result.ok ? { ok: true, data: { connected: true } } : failure('FAILED', result.message)
       },
       subscribe(listener) {
@@ -426,7 +496,10 @@ export function createSkillsRuntime(
   }
 }
 
-function copyScope(scope: InstalledCopy['item']['scope']): { readonly scope?: 'user' | 'project' | 'local' | 'workspace' } {
-  // 项目里那一份不带着它自己的范围回去，工具会按默认去改同名的全局那份。
-  return scope === 'user' || scope === 'project' || scope === 'local' || scope === 'workspace' ? { scope } : {}
+function copyPlace(scope: InstalledCopy['item']['scope'], projectRoot: string | null | undefined): Pick<ProviderExtensionMutation, 'scope' | 'expectedRepositoryRoot'> {
+  // 项目里那一份不带着它自己的范围回去，工具会按默认去改同名的全局那份；不带着文件夹，会改到另一个项目里同名的那份。
+  return {
+    ...(scope === 'user' || scope === 'project' || scope === 'local' || scope === 'workspace' ? { scope } : {}),
+    ...(projectRoot === undefined ? {} : { expectedRepositoryRoot: projectRoot }),
+  }
 }

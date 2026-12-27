@@ -19,6 +19,7 @@ export type UiActionHint =
   | 'choose-other-payment'
   | 'retry'
   | 'continue'
+  | 'restart-app'
   | 'none'
 
 export interface UiDomainError<TCode extends string = string> {
@@ -223,6 +224,19 @@ export interface NativeChatModelOption {
   /** 必须由工具动态读取；不支持或读取不到时为 null 或 undefined，绝不硬编码假值。 */
   readonly reasoningEfforts?: readonly NativeChatEffortOption[] | null
   readonly defaultReasoningEffort?: string | null
+}
+
+/**
+ * One stretch of the wait between pressing send and the first word. `find` to
+ * `launch` are of the tool itself; `prepare` and `open` contain them.
+ */
+export type NativeChatTimingStep = 'find' | 'version' | 'models' | 'launch' | 'prepare' | 'open' | 'first-output'
+
+/** For the log. Never add anything that comes from the customer, the project or the site. */
+export interface NativeChatTiming {
+  readonly providerId: string
+  readonly step: NativeChatTimingStep
+  readonly milliseconds: number
 }
 
 export interface NativeChatReadOptionsInput {

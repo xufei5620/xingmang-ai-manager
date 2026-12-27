@@ -7,13 +7,13 @@ const { spawnSync } = require('node:child_process')
 const test = require('node:test')
 const { API_SITE_UPDATE_URL, NEW_UPDATE_URL } = require('./update-release-utils.cjs')
 const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
-const { UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS } = require('./verify-macos-free-artifacts.cjs')
+const { MICROPHONE_USAGE_DESCRIPTION, UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS } = require('./verify-macos-free-artifacts.cjs')
 
 const root = path.resolve(__dirname, '..')
 const configPath = path.join(root, 'electron-builder.config.cjs')
 const packageJson = require(path.join(root, 'package.json'))
 
-const STRICT_ENTITLEMENT_KEYS = ['com.apple.security.cs.allow-jit']
+const STRICT_ENTITLEMENT_KEYS = ['com.apple.security.cs.allow-jit', 'com.apple.security.device.audio-input']
 const LIBRARY_VALIDATION_ESCAPE = 'com.apple.security.cs.disable-library-validation'
 
 // 这些用例靠 spawn 一个子进程加载 electron-builder.config.cjs 来观察它的判断，
@@ -138,15 +138,17 @@ test('every macOS build explains each privacy prompt in plain Chinese', () => {
     NSDownloadsFolderUsageDescription: '你放在“下载”里的项目，星芒要读得到才能帮你用 AI 工具打开。',
     NSRemovableVolumesUsageDescription: '你放在 U 盘、移动硬盘上的项目，星芒要读得到才能帮你用 AI 工具打开。',
     NSNetworkVolumesUsageDescription: '你放在共享盘上的项目，星芒要读得到才能帮你用 AI 工具打开。',
+    NSMicrophoneUsageDescription: MICROPHONE_USAGE_DESCRIPTION,
   }
+  assert.equal(MICROPHONE_USAGE_DESCRIPTION, '语音输入要用麦克风。你说的话只在这台 Mac 上识别，不会传出去。')
   for (const mode of everyMacBuildMode) {
     const described = Object.entries(loadConfig(mode).mac.extendInfo).filter(([, value]) => value !== null)
     assert.deepEqual(Object.fromEntries(described), expected)
   }
 })
 
-test('every macOS build deletes the English microphone, camera and audio capture descriptions Electron ships (SP-2)', () => {
-  // electron-builder deletes a key whose extendInfo value is null; these three
+test('every macOS build deletes the English camera and audio capture descriptions Electron ships (SP-2)', () => {
+  // electron-builder deletes a key whose extendInfo value is null; these two
   // are the ones the packaged-bundle verifier then requires to be gone.
   const expected = Object.fromEntries(UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS.map((key) => [key, null]))
   for (const mode of everyMacBuildMode) {
@@ -194,6 +196,8 @@ test('electron-builder turns the configured Info.plist into one without the unus
   assert.equal(plist.NSBluetoothAlwaysUsageDescription, electronDefaults.NSBluetoothAlwaysUsageDescription)
   assert.equal(plist.NSBluetoothPeripheralUsageDescription, electronDefaults.NSBluetoothPeripheralUsageDescription)
   assert.match(plist.NSDocumentsFolderUsageDescription, /星芒/)
+  // Dictation asks for the microphone, so Electron's sentence is replaced rather than deleted.
+  assert.equal(plist.NSMicrophoneUsageDescription, MICROPHONE_USAGE_DESCRIPTION)
 })
 
 test('macOS opens canvas project files in the app, named the way the import dialog names them', () => {
@@ -705,7 +709,7 @@ test('every macOS build this repository can sign grants the library validation e
 
   for (const file of ['build/entitlements.mac.adhoc.plist', 'build/entitlements.mac.adhoc.inherit.plist']) {
     const keys = entitlementKeys(file)
-    assert.deepEqual(keys, [...STRICT_ENTITLEMENT_KEYS, LIBRARY_VALIDATION_ESCAPE], file)
+    assert.deepEqual([...keys].sort(), [...STRICT_ENTITLEMENT_KEYS, LIBRARY_VALIDATION_ESCAPE].sort(), file)
   }
 })
 

@@ -18,8 +18,12 @@ interface AutomationsPreviewData {
 
 function AutomationsPreview({ data, context }: { data: AutomationsPreviewData; context: PreviewContext }) {
   const [overview, setOverview] = useState(data.overview)
-  // 界面稿里没有这一张：网址后面加 &damaged 看任务文件坏了的样子。
-  const [damaged, setDamaged] = useState(() => new URLSearchParams(window.location.search).has('damaged'))
+  // 界面稿里没有这两张：网址后面加 &damaged 看任务文件坏了的样子，加 &newer 看新版本写的。
+  const [loadError, setLoadError] = useState(() => {
+    const search = new URLSearchParams(window.location.search)
+    if (search.has('newer')) return { text: '自动任务由新版本的星芒 AI 保存，当前版本无法读取，请更新星芒 AI。原有内容未修改。', damaged: false, newer: true }
+    return search.has('damaged') ? { text: '自动任务读取失败，原有内容未修改。', damaged: true } : undefined
+  })
   const [unfinished, setUnfinished] = useState<AutomationTaskDraft | null>(null)
   const latest = useRef(data.overview)
   const [actions] = useState(() => createSampleActions(() => latest.current, (next) => {
@@ -32,8 +36,8 @@ function AutomationsPreview({ data, context }: { data: AutomationsPreviewData; c
   }, [data.scrolledToEnd])
   return (
     <AutomationsPage
-      overview={damaged ? null : overview}
-      loadError={damaged ? { text: '自动任务读取失败，原有内容未修改。', damaged } : undefined}
+      overview={loadError ? null : overview}
+      loadError={loadError}
       now={sampleNow}
       available={everythingAvailable}
       actions={actions}
@@ -42,9 +46,10 @@ function AutomationsPreview({ data, context }: { data: AutomationsPreviewData; c
       folders={data.folders}
       platform={data.platform}
       onUnfinishedChange={setUnfinished}
-      onReload={() => setDamaged(false)}
+      onReload={() => setLoadError(undefined)}
       onOpenConversation={() => context.goTo('conversation')}
       onAddPlugin={() => context.goTo('skills')}
+      onOpenUpdates={() => context.goTo('settings')}
       onNotify={context.notify}
     />
   )

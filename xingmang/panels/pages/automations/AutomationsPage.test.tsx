@@ -67,4 +67,14 @@ describe('automations page', () => {
     expect(html).toContain('重新开始')
     expect(html).not.toContain('重新读取')
   })
+
+  it('offers neither to start over nor to read again what a newer version wrote, only the update', () => {
+    const loadError = { text: '由新版本保存，请更新星芒 AI。', damaged: false, newer: true }
+    const html = render({ overview: null, loadError, onOpenUpdates: doNothing })
+    expect(html).toContain('由新版本保存，请更新星芒 AI。')
+    expect(html).toContain('前往更新')
+    for (const text of ['重新开始', '重新读取', '损坏']) expect(html).not.toContain(text)
+    // 设置里的「版本更新」没开放时，不放点了没反应的按钮。
+    expect(render({ overview: null, loadError })).not.toContain('前往更新')
+  })
 })

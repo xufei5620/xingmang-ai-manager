@@ -2,11 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { net, shell } from 'electron'
 import { createHostedAgents, createTeamworkService, type TeamworkService } from '../../orchestration'
-import { createExternalShellLauncher } from '../../system-shell'
 import { createTaskRollbackService, type TaskRollbackService } from '../../task-rollback'
 import type { TaskRollbackDomainService } from '../../ui-bridge/core/task-rollback-contract'
 import type { TeamworkDomainService } from '../../ui-bridge/core/teamwork-contract'
-import { resolveCodexRemoteAvailability } from '../codex-remote'
 import type { UiDomainAccountChange, UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const pruneIntervalMs = 24 * 60 * 60 * 1000
@@ -19,16 +17,12 @@ interface TeamworkParts {
 // 分工和撤销是两个领域，用的是同一份记录：谁先建，另一个就接着用。
 const built = new WeakMap<UiDomainEnvironment, TeamworkParts | null>()
 
-function createShowInFolder({ platform, windowsExecution }: UiDomainEnvironment) {
-  // 平常直接开；管理员身份或者说不清时交给资源管理器去开。
-  const direct = resolveCodexRemoteAvailability(platform, windowsExecution) === null
-  const folderShell = createExternalShellLauncher(direct ? { platform: 'linux' } : {})
-
+function createShowInFolder({ externalShell }: UiDomainEnvironment) {
   return async (folder: string, file: string | null): Promise<void> => {
     if (file !== null) return shell.showItemInFolder(file)
     // 遇到文件会直接运行它：交出去之前再看一眼，这个位置现在还是文件夹。
     if (!(await fs.promises.lstat(folder)).isDirectory()) throw new Error('这个位置已经不是文件夹。')
-    await folderShell.openPath(folder)
+    await externalShell.openPath(folder)
   }
 }
 

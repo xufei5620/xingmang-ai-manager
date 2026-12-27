@@ -338,7 +338,7 @@ describe('main process quit cleanup', () => {
         'desktopNotifications.dispose()',
       ],
       ipc: ['unregisterIpcHandlers()', 'uiServices?.dispose()'],
-      'codex-remote': ['unsubscribeRemoteFeatureFollowers()', 'codexRemote.dispose()'],
+      'codex-remote': ['unsubscribeRemoteFeatureFollowers()', 'unsubscribeRemoteSystemLock()', 'codexRemote.dispose()'],
       'business-services': [
         'systemService.antigravity?.dispose()',
         'accountRestoreRetry.dispose()',

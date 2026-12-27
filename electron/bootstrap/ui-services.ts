@@ -471,6 +471,15 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       ;(target as UiWindowTarget).minimize()
       return { ok: true, data: { minimized: true } }
     },
+    async restartApp() {
+      if (disposed) return unavailableWindowResult('星芒暂时无法重新打开，请完全退出后再打开')
+      try {
+        return { ok: true, data: { restarting: await options.relaunchApp() } }
+      } catch (error) {
+        options.runtimeLog.exception('window', 'ui-bridge.restart-failed', error)
+        return unavailableWindowResult('星芒暂时无法重新打开，请完全退出后再打开')
+      }
+    },
     async toggleMaximize() {
       const target = options.mainWindow()
       if (disposed || !isWindowTarget(target)) return unavailableWindowResult('主窗口当前不可用')

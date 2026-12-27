@@ -20,6 +20,7 @@ describe('work storage', () => {
   beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-work-storage-')) })
   afterEach(async () => {
     vi.useRealTimers()
+    vi.restoreAllMocks()
     await fs.promises.rm(root, { recursive: true, force: true })
   })
 
@@ -81,9 +82,11 @@ describe('work storage', () => {
     fs.writeFileSync(path.join(root, 'a', 'one'), Buffer.alloc(100))
     fs.writeFileSync(path.join(root, 'a', 'b', 'two'), Buffer.alloc(50))
     fs.symlinkSync(path.join(root, 'outside'), path.join(root, 'a', 'link'), 'junction')
-    expect(await measureWorkStorage(path.join(root, 'a'), 1_000)).toBe(150)
-    expect(await measureWorkStorage(root, 0)).toBeGreaterThan(0)
-    expect(await measureWorkStorage(path.join(root, 'missing'), 1_000)).toBe(0)
+    const enough = { bytes: 1_000, files: 1_000 }
+    expect(await measureWorkStorage(path.join(root, 'a'), enough)).toEqual({ bytes: 150, files: 4 })
+    expect(await measureWorkStorage(path.join(root, 'a'), { ...enough, files: 2 })).toEqual({ bytes: 0, files: 3 })
+    expect((await measureWorkStorage(root, { ...enough, bytes: 0 })).bytes).toBeGreaterThan(0)
+    expect(await measureWorkStorage(path.join(root, 'missing'), enough)).toEqual({ bytes: 0, files: 0 })
   })
 
   it('calls out once when a work writes too much, but still lets one that is already too big be opened', async () => {
@@ -107,5 +110,34 @@ describe('work storage', () => {
     await new Promise((resolve) => { setTimeout(resolve, 30) })
     expect(later).not.toHaveBeenCalled()
     expect(onFull).toHaveBeenCalledOnce()
+  })
+
+  it('lets a work that already has too many files be opened, and closes it only for what it adds', async () => {
+    let files = 100
+    vi.spyOn(fs.promises, 'readdir').mockImplementation((async () => Array.from({ length: files }, (_, index) => (
+      { name: `f${index}`, isDirectory: () => false, isFile: () => true }
+    ))) as never)
+    vi.spyOn(fs.promises, 'lstat').mockResolvedValue({ size: 1 } as never)
+    vi.useFakeTimers()
+
+    const flooding = vi.fn()
+    watchWorkStorage(root, flooding)
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(flooding).not.toHaveBeenCalled()
+    files = 20_500
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(flooding).toHaveBeenCalledOnce()
+
+    // 提示说内容都还在，那就得还打得开；再多写才关。
+    const reopened = vi.fn()
+    watchWorkStorage(root, reopened)
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(reopened).not.toHaveBeenCalled()
+    files += 1_000
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(reopened).not.toHaveBeenCalled()
+    files += 2_000
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(reopened).toHaveBeenCalledOnce()
   })
 })

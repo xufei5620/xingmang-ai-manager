@@ -26,7 +26,8 @@ export interface StoredMailbox {
 export interface StoredSender {
   readonly address: string
   readonly name: string
-  readonly count: number
+  /** 哪一天来了几封，天按 localDay 数。分开记才能把满 30 天的去掉。 */
+  readonly days: readonly (readonly [day: number, count: number])[]
 }
 
 export interface StoredProfile {
@@ -84,6 +85,8 @@ export interface StoredMail {
   readonly subject: string
   readonly text: string
   readonly truncated: boolean
+  /** 太大，当时就没下载全：再下载一次也一样，后面有没有客户的关键词永远查不了。 */
+  readonly isPartial?: true
   readonly linkCount: number
   /** 按没裁过的全文认出来的类别，以后收紧规则时照它核对。 */
   readonly matched: readonly MailSensitivity[]
@@ -109,6 +112,8 @@ export interface StoredFilteredMail {
   readonly reason: MailBlockReason
   /** 客户自己定的规则挡下来的，记着当时是哪一套：没变就不用重新下载。 */
   readonly customRules?: string
+  /** 挡下来以前已经交给过 AI。规则又放宽了，也不能当成没发过的自动再发。 */
+  readonly wasSent?: true
 }
 
 export interface StoredReport {
@@ -229,7 +234,10 @@ function readMailbox(value: unknown): StoredMailbox {
     ...(missedSince === undefined ? {} : { missedSince: moment(missedSince) }),
     senders: list(senders, 500, (item) => {
       const sender = record(item)
-      return { address: text(sender.address, 254), name: text(sender.name, 200), count: count(sender.count) }
+      return {
+        address: text(sender.address, 254), name: text(sender.name, 200),
+        days: list(sender.days, 60, (entry) => Array.isArray(entry) && entry.length === 2 ? [count(entry[0]), count(entry[1])] as const : fail()),
+      }
     }),
   }
 }
@@ -321,6 +329,7 @@ function readMail(value: unknown): StoredMail {
     subject: text(mail.subject, 1_000),
     text: text(mail.text, 10_000),
     truncated: flag(mail.truncated),
+    ...(mail.isPartial === true ? { isPartial: true as const } : {}),
     linkCount: count(mail.linkCount),
     matched: list(mail.matched, 4, (item) => oneOf(item, sensitivities)),
     checkedKeywords: list(mail.checkedKeywords, MAIL_LIMITS.maxBlockedKeywords, (keyword) => text(keyword, MAIL_LIMITS.maxKeywordLength)),
@@ -353,6 +362,7 @@ export function parseMailReport(value: unknown): StoredReport | null {
         return {
           mailId: identifier(mail.mailId), mailboxId: identifier(mail.mailboxId), reason: oneOf(mail.reason, blockReasons),
           ...(mail.customRules === undefined ? {} : { customRules: identifier(mail.customRules) }),
+          ...(mail.wasSent === true ? { wasSent: true as const } : {}),
         }
       }),
       skipped: Object.fromEntries(Object.entries(record(report.skipped)).slice(0, 100).map(([mailboxId, skipped]) => [identifier(mailboxId), count(skipped)])),

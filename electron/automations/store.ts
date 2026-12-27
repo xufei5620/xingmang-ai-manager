@@ -176,6 +176,7 @@ export function createAutomationStore({ userDataPath, storage }: {
     userDataPath, storage, name: 'state.dat', maxBytes, label: '自动任务',
     unavailableMessage: '系统安全存储不可用，无法使用自动任务。',
     readFailedMessage: '自动任务读取失败，原有内容未修改。',
+    newerMessage: '自动任务由新版本的星芒 AI 保存，当前版本无法读取，请更新星芒 AI。原有内容未修改。',
     writeFailedMessage: '自动任务保存失败，请检查磁盘空间后重试。',
   })
   return {

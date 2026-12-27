@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
 import type { CodexhostHost } from '../codexhost-host'
 import { createNativeChatService } from './service'
+import type { NativeChatTiming } from './types'
 import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { decodeNativeChatIndex } from './service-index-codec'
@@ -130,7 +131,9 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
   const models = [model]
   // Our relay asks for the line just before it lets a request out.
   const relay: { beforeRequest?: () => void } = {}
+  const timings: NativeChatTiming[] = []
   const build = () => createNativeChatService({
+    onTiming: timing => { timings.push(timing) },
     currentLease: () => lease, chooseFolder: async () => project, userDataPath: path.join(root, 'data'),
     accountService: {
       getActiveSiteId: () => 'solov', listUsableGroups: async () => [{ name: group }], listGroupModels: async () => models,
@@ -184,7 +187,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     const file = path.join(root, 'data', 'native-chat', 'v1', lease.siteId, `user-${lease.userId}`, 'index.json')
     return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations.find(item => item.conversationId === id)
   }
-  return { relay, chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
+  return { timings, relay, chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
 }
 
 describe.runIf(tools)('released tools against a model on this machine', () => {
@@ -217,6 +220,22 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         expect(earlier.messages.flatMap(said)).toEqual(messages.filter(([role]) => role === 'user' || role === 'assistant'))
         expect(earlier.title).toBe('你好')
         expect(f.requests).toHaveLength(3)
+      })
+
+      it('opens the tool once for a message, and logs how long each step took', async () => {
+        const f = await start(provider, [{ text: '好的' }])
+        // The home page has asked for the options by now. Nothing of that reaches the site.
+        expect(f.requests).toEqual([])
+        const id = await f.create()
+        f.timings.length = 0
+        await f.send(id)
+        await f.idle()
+        expect(f.timings.map(({ step }) => step).filter(step => step !== 'find'))
+          .toEqual(provider === 'claude' ? ['prepare', 'launch', 'open', 'first-output'] : ['prepare', 'open', 'first-output'])
+        for (const timing of f.timings) {
+          expect(timing).toEqual({ providerId: provider, step: timing.step, milliseconds: expect.any(Number) })
+        }
+        expect(f.requests).toHaveLength(1)
       })
 
       it('passes on a picture and a text file, and shows them again after a restart', async () => {

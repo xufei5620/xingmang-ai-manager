@@ -663,7 +663,10 @@ test('the Linux release checks run the whole of test:v2:browser, split across tw
   assert.deepEqual(shardCommands, linuxShares.map((name) => `npm run ${name}`))
   assert.deepEqual(linuxBrowserJob.strategy.matrix.include.map((entry) => entry.shard), linuxShares.map((_, index) => index + 1))
   const quality = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'quality.yml'), 'utf8'))
-  assert.deepEqual(shardCommands, quality.jobs['linux-renderer-v2-browser'].strategy.matrix.include.map((entry) => entry.command))
+  // PR 上同一个矩阵还跑 npm test 的浏览器那半（test:browser 的几份）；发版时它随 linux-checks 的 npm test 整跑。
+  assert.deepEqual(shardCommands, quality.jobs['linux-renderer-v2-browser'].strategy.matrix.include
+    .map((entry) => entry.command)
+    .filter((command) => !command.startsWith('npm run test:browser:')))
   const run = linuxBrowserJob.steps.find((step) => step.env?.FIXTURE_SCRIPT)
   assert.equal(run.env.FIXTURE_SCRIPT, '${{ matrix.script }}')
   assert.equal(String(run.run).trim(), 'npm run "$FIXTURE_SCRIPT"')

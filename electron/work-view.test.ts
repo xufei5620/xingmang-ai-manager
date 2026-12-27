@@ -55,7 +55,7 @@ describe('work responder', () => {
   })
 })
 
-function createFakes(load: () => Promise<void> = async () => undefined, content: WorkContent = page) {
+function createFakeSession() {
   const requests: Array<(details: { url: string }, callback: (answer: { cancel?: boolean }) => void) => void> = []
   const session = Object.assign(new EventEmitter(), {
     setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), setDevicePermissionHandler: vi.fn(), setDisplayMediaRequestHandler: vi.fn(),
@@ -63,6 +63,11 @@ function createFakes(load: () => Promise<void> = async () => undefined, content:
     protocol: { handle: vi.fn() },
     setProxy: vi.fn(async () => undefined), flushStorageData: vi.fn(), storagePath: null,
   })
+  return { requests, session }
+}
+
+function createFakes(load: () => Promise<void> = async () => undefined, content: WorkContent = page, shared = createFakeSession()) {
+  const { requests, session } = shared
   const contents = Object.assign(new EventEmitter(), {
     session, isDestroyed: () => false, close: vi.fn(), loadURL: vi.fn(load), setZoomFactor: vi.fn(),
     setWindowOpenHandler: vi.fn(), setWebRTCIPHandlingPolicy: vi.fn(),
@@ -106,13 +111,63 @@ describe('isolated work view', () => {
     expect(someoneElse.created[0].webPreferences!.partition).not.toBe(first.partition)
   })
 
-  it('keeps nothing of a picture or a video', () => {
-    const { created, open } = createFakes(undefined, { kind: 'image', title: '图', read: async () => ({ bytes: Buffer.alloc(0), totalBytes: 0, mimeType: 'image/png' }) })
-    open()
-    open()
-    const [first, second] = created.map(({ webPreferences }) => webPreferences!.partition)
-    expect(first).not.toMatch(/^persist:/)
-    expect(second).not.toBe(first)
+  it('uses one in-memory place for every picture and video, and takes nothing from one to the next', async () => {
+    const shared = createFakeSession()
+    const respond = (url: string) => (shared.session.protocol.handle.mock.calls[0][1] as (request: ReturnType<typeof get>) => Promise<Response>)(get(url))
+    const cancelled = (url: string) => {
+      let answer: boolean | undefined
+      shared.requests[0]({ url }, ({ cancel }) => { answer = cancel })
+      return answer
+    }
+    const allowed = () => {
+      const asked = vi.fn()
+      shared.session.setPermissionRequestHandler.mock.calls[0][0]({}, 'media', asked)
+      return [asked.mock.calls[0][0], shared.session.setPermissionCheckHandler.mock.calls[0][0](), shared.session.setDevicePermissionHandler.mock.calls[0][0]()]
+    }
+    const partitions = new Set<string | undefined>()
+    const addresses = new Set<string>()
+    let previous: string | null = null
+    for (let index = 0; index < 50; index += 1) {
+      const bytes = Buffer.from(`content ${index}`)
+      const { contents, created, open } = createFakes(undefined, {
+        kind: index % 2 ? 'video' : 'image', title: `第 ${index} 个`, read: async () => ({ bytes, totalBytes: bytes.length, mimeType: 'image/png' }),
+      }, shared)
+      const work = open()
+      await new Promise((resolve) => { setImmediate(resolve) })
+      const address = (contents.loadURL.mock.calls as unknown as string[][])[0][0]
+      partitions.add(created[0].webPreferences!.partition)
+      addresses.add(address)
+      expect([cancelled(address), await (await respond(`${address}media`)).text()]).toEqual([false, `content ${index}`])
+      expect(await (await respond(address)).text()).toContain(`第 ${index} 个`)
+      if (previous) expect([cancelled(previous), (await respond(`${previous}media`)).status]).toEqual([true, 404])
+      expect(cancelled('https://example.com/')).toBe(true)
+      expect(allowed()).toEqual([false, false, false])
+      work.close()
+      expect([cancelled(address), (await respond(`${address}media`)).status]).toEqual([true, 404])
+      previous = address
+    }
+    expect([partitions.size, addresses.size]).toEqual([1, 50])
+    // 锁只上一次；在内存里，跟网页作品按账号留存的那几份不是一处。
+    expect([shared.requests.length, shared.session.protocol.handle.mock.calls.length, shared.session.listenerCount('will-download')]).toEqual([1, 2, 1])
+    const [partition] = partitions
+    expect(partition).not.toMatch(/^persist:/)
+    const web = createFakes()
+    web.open()
+    expect(web.created[0].webPreferences!.partition).toBe(`persist:work-${(page as { storageKey: string }).storageKey}`)
+  })
+
+  it('stops serving a picture as soon as the next one is opened, and closing it late does not take the next one away', async () => {
+    const shared = createFakeSession()
+    const picture = (text: string) => createFakes(undefined, { kind: 'image', title: text, read: async () => ({ bytes: Buffer.from(text), totalBytes: text.length, mimeType: 'image/png' }) }, shared)
+    const [first, second] = [picture('first'), picture('second')]
+    const old = first.open()
+    second.open()
+    await vi.waitFor(() => expect(second.contents.loadURL).toHaveBeenCalledOnce())
+    const [oldAddress, address] = [first, second].map(({ contents }) => (contents.loadURL.mock.calls as unknown as string[][])[0][0])
+    const respond = (url: string) => (shared.session.protocol.handle.mock.calls[0][1] as (request: ReturnType<typeof get>) => Promise<Response>)(get(url))
+    expect([(await respond(`${oldAddress}media`)).status, await (await respond(`${address}media`)).text()]).toEqual([404, 'second'])
+    old.close()
+    expect(await (await respond(`${address}media`)).text()).toBe('second')
   })
 
   it('stays locked when the same work is opened again, and serves nothing once it is closed', async () => {

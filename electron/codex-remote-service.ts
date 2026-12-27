@@ -250,11 +250,18 @@ export interface CodexRemoteServiceOptions {
   readCodexSecrets(): Promise<readonly string[]>
   /** 这台电脑现在能不能开遥控；不能就给上屏的原因（比如星芒以管理员身份运行）。 */
   inspectAvailability(): string | null
+  /** 只看星芒是不是以管理员身份运行；是或者说不清就给上屏的原因。新界面的手机遥控也守这一条。缺省 = 同上一条。 */
+  inspectElevation?(): string | null
   /**
    * 这台 Windows 电脑登录的账号本身就带管理员权限（自带 Administrator、关了授权弹窗），能开遥控，卡片上多一句提醒。
    * 一次运行里不会变。缺省 = 不是。
    */
   alwaysElevatedAccount?: boolean
+  /**
+   * 现在用的是不是新界面。是的话打开星芒时不自动连：新界面有自己的手机遥控，两套不能都连着。
+   * 一次运行里不会变。缺省 = 不是。
+   */
+  newInterface?: boolean
   /** 打开渠道前看一眼 Codex 命令行工具在不在；不在就给上屏的原因。缺省 = 不看，等真用到时再报。 */
   checkCodexReady?(): Promise<string | null>
   /**
@@ -1415,6 +1422,11 @@ export class CodexRemoteService {
     }
   }
 
+  /** 这台电脑因为管理员身份不能开遥控的原因。跟是不是新界面、哪一套开着无关。 */
+  elevationReason(): string | null {
+    return (this.options.inspectElevation ?? this.options.inspectAvailability)()
+  }
+
   /** 有渠道开着。托盘那一项「关掉手机遥控」跟着它；闲时装更新看的是 idleInstallHold。 */
   hasEnabledChannel(): boolean {
     return remoteChannelIds.some((id) => this.runtimes[id].enabled)
@@ -2036,6 +2048,7 @@ export class CodexRemoteService {
    * 那一行下面说；过 autoStartRetryMs 再试一次，开机那一会儿没准备好的，这时多半好了。
    */
   async startOnLaunch(): Promise<void> {
+    if (this.options.newInterface) return
     await this.autoStart('remote.auto-started')
   }
 

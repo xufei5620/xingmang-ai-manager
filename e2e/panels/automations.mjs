@@ -1,5 +1,46 @@
 import assert from 'node:assert/strict'
 
+/** 正式入口用的假主程序：登录着谁、什么时候过期由用例说了算。不联网。 */
+function installFakeHost() {
+  const ok = (data) => ({ ok: true, data })
+  const refuse = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
+  const quiet = () => () => undefined
+  const listeners = new Set()
+  const emit = (event) => { for (const listener of [...listeners]) listener(event) }
+  /** 没写的方法一律回“不支持”。 */
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => refuse('UNSUPPORTED', '当前版本尚未接入')) })
+  const sessionOf = (userId, sessionRevision) => ({
+    authenticated: true, sessionRevision, lease: { siteId: 'xm', userId, sessionRevision }, account: { userId, username: `member-${userId}`, displayName: `客户 ${userId}`, group: 'default' },
+    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
+  })
+  const domainsOf = new Map()
+  window.signInAs = (userId, sessionRevision) => emit({ type: 'session-changed', sessionRevision, session: sessionOf(userId, sessionRevision) })
+  window.expireLogin = (sessionRevision) => emit({
+    type: 'session-expired', sessionRevision, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'expired', customerMessage: '登录已过期' },
+  })
+  window.xingmangUi = {
+    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({ getSession: async () => ok(sessionOf(7, 1)), subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }),
+    billing: service({ subscribe: quiet }), chat: service({ subscribe: quiet }), recovery: service({}),
+    domains: {
+      list: async () => ok(['automations', 'settings', 'updates']),
+      // 续上登录会换成新的一份，跟真的一样。
+      forSession: (revision) => {
+        if (!domainsOf.has(revision)) domainsOf.set(revision, {
+          automations: service({
+            subscribe: quiet,
+            getOverview: async () => window.newerFile
+              ? refuse('STORAGE_NEWER', '自动任务由新版本的星芒 AI 保存，当前版本无法读取，请更新星芒 AI。')
+              : ok((await import('/xingmang/panels/fixtures/automations.ts')).sampleOverview),
+          }),
+          settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }),
+        })
+        return domainsOf.get(revision)
+      },
+    },
+  }
+}
+
 export default function register({ check, open }) {
   const openPage = (scenario = '自动任务') => open(scenario, '.automations-card')
 
@@ -167,6 +208,77 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '重新开始' }).click()
     await page.getByText('暂无自动任务').waitFor()
   })
+
+  check('tasks that a newer version wrote can only be opened by updating', async (page) => {
+    await openPage()
+    await page.goto(`${page.url()}&newer`)
+    await page.getByRole('status').getByText('请更新星芒 AI').waitFor()
+    assert.deepEqual(await page.locator('.automations').getByRole('button').allInnerTexts(), ['前往更新'])
+  })
+
+  /** 用正式入口另开一页，用完关掉。 */
+  async function withHost(shared, run) {
+    await openPage()
+    const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
+    try {
+      await page.addInitScript(installFakeHost)
+      await page.goto(new URL('/xingmang/panels/host/index.html', shared.url()).href)
+      const entry = page.getByRole('button', { name: /^自动任务/ }).first()
+      await entry.waitFor()
+      await run(page, entry)
+    } finally {
+      await page.close()
+    }
+  }
+
+  check('the button beside a newer file opens the update page', (shared) => withHost(shared, async (page, entry) => {
+    await page.evaluate(() => { window.newerFile = true })
+    await entry.click()
+    await page.getByRole('button', { name: '前往更新' }).click()
+    await page.getByRole('dialog').getByText('版本更新').first().waitFor()
+  }))
+
+  check('a new task left unfinished survives a renewed or expired login of the same person, and never reaches another', (shared) => withHost(shared, async (page, entry) => {
+    const text = page.getByRole('dialog', { name: '新建任务' }).getByRole('textbox', { name: '任务内容' })
+    const openNew = async () => {
+      if (await page.locator('.automations-card').count() === 0) await entry.click()
+      await page.getByRole('button', { name: '新建任务', exact: true }).click()
+      await text.waitFor()
+    }
+    const close = async () => {
+      await page.keyboard.press('Escape')
+      await text.waitFor({ state: 'detached' })
+    }
+    const goHome = async () => {
+      await page.getByRole('button', { name: '首页' }).first().click()
+      await page.locator('.automations').waitFor({ state: 'detached' })
+    }
+    await openNew()
+    await text.fill('整理昨天的订单')
+    await close()
+    await goHome()
+    await page.evaluate(() => { window.signInAs(7, 2) })
+    await openNew()
+    assert.equal(await text.inputValue(), '整理昨天的订单')
+
+    // 填写窗口开着时过期，去登录页那边登回来，整页换过一次。
+    await text.fill('整理昨天和今天的订单')
+    await page.evaluate(() => { window.expireLogin(2) })
+    await page.getByRole('button', { name: /忘记密码/ }).click()
+    await page.locator('.automations').waitFor({ state: 'detached' })
+    await page.evaluate(() => { window.signInAs(7, 3) })
+    await openNew()
+    assert.equal(await text.inputValue(), '整理昨天和今天的订单')
+
+    await close()
+    await page.evaluate(() => { window.signInAs(8, 4) })
+    await openNew()
+    assert.equal(await text.inputValue(), '')
+    await close()
+    await page.evaluate(() => { window.signInAs(7, 5) })
+    await openNew()
+    assert.equal(await text.inputValue(), '')
+  }))
 
   check('a folder can be chosen and removed, and an AI that is not installed cannot be picked', async (page) => {
     await enterFromSidebar(page)

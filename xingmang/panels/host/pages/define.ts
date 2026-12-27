@@ -5,6 +5,7 @@ import type { DesktopPlatform, SidebarEntry } from '../../app/types'
 import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
+import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 
 export type UiDomainId = Extract<keyof UiDomainApis, string>
 
@@ -32,6 +33,9 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   fillComposer(text: string): void
   /** 打开某一条对话。对话页接上以前没有，页面先带客户去历史对话。 */
   openConversation?(conversationId: string): void
+  /** 首页和对话页用的那一份对话。要在自己页面里摆对话的（智能编程）用它，不另建一份。 */
+  readonly chat?: ChatSession | null
+  readonly chatState?: ChatSessionState
 }
 
 export interface HostPageDefinition<TDomain extends UiDomainId = UiDomainId> {

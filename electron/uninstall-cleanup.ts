@@ -181,8 +181,14 @@ async function removeOwnedTree(directory: string, depth: number, tree: OwnedTree
 export const codexRemoteDirectoryName = 'codex-remote'
 const codexRemoteTree: OwnedTree = { report: 'codex remote', label: '手机遥控记录', maxDepth: 2 }
 
+// 新界面的手机遥控另有一份：绑的是哪个账号、哪个人，在手机上开过哪些对话（ui-domains/remote-control.ts）。
+export const remoteControlDirectoryName = 'remote-control'
+const remoteControlTree: OwnedTree = { report: 'remote control', label: '手机遥控记录', maxDepth: 1 }
+
 export async function clearCodexRemoteRecords(dataDirectory: string, report?: (line: string) => void): Promise<boolean> {
-  return removeOwnedTree(path.join(dataDirectory, codexRemoteDirectoryName), 0, codexRemoteTree, report)
+  const codex = await removeOwnedTree(path.join(dataDirectory, codexRemoteDirectoryName), 0, codexRemoteTree, report)
+  const current = await removeOwnedTree(path.join(dataDirectory, remoteControlDirectoryName), 0, remoteControlTree, report)
+  return codex && current
 }
 
 // 两种凭据分别清理，一种失败仍尝试另一种。历史工程、聊天、剪辑和旧版 Local Storage

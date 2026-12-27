@@ -257,6 +257,8 @@ import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-fai
 import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
+import { isRemoteControlOffered } from './remote-control/offered'
+import { sharedRemoteSystemLock } from './remote-control/system-lock'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction, type CodexRemoteResetReason } from './codex-remote-service'
 import { feishuDeveloperConsoleUrl, type CodexRemoteSnapshot } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
@@ -3062,7 +3064,7 @@ if (!hasSingleInstanceLock) {
     // 遥控连不回去时不去探程序包，省得每条遥控消息都跟着试一次能不能写。
     // 状态文件关掉了闲时装（remote-features.ts）也不说，跳框器那边同一条（unattended）。
     const refreshIdleInstall = () => {
-      updaterService.setIdleInstall(codexRemote.idleInstallHold() !== 'drops' && !remoteFeatures.isOff('mac-idle-install')
+      updaterService.setIdleInstall(codexRemote.idleInstallHold() !== 'drops' && sharedRemoteSystemLock.holder() !== 'current' && !remoteFeatures.isOff('mac-idle-install')
         && installUnattended(updaterService.getState().installMethod))
     }
     // 托盘那一项「关掉手机遥控」跟着有没有渠道开着走，「打开手机遥控」跟着都关着时齐没齐走（YF-8）。
@@ -3086,6 +3088,7 @@ if (!hasSingleInstanceLock) {
       codexEnv: rootedOptions.codexExtensions.env,
       providerRoots: rootedOptions.system.providerRoots,
       windowsExecution: windowsCliExecution,
+      newInterface: uiShell.activeUi === '1.0' && isRemoteControlOffered(app.isPackaged),
       enqueueLaunch: (launch) => systemService.enqueueCodexRemoteLaunch(launch),
       onStateChanged: (snapshot) => {
         codexRemoteKeepAwake.observe(snapshot)
@@ -3117,6 +3120,11 @@ if (!hasSingleInstanceLock) {
     const unsubscribeRemoteFeatureFollowers = remoteFeatures.subscribe(() => {
       void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
       void orcaWorkbenchHost.syncRemoteFeatureEnabled().catch((cause: unknown) => runtimeLog.exception('workbench', 'workbench.feature-sync.failed', cause))
+      refreshIdleInstall()
+      applicationTray?.updateSnapshot()
+    })
+    // 1.0 的手机遥控开了、关了：托盘那一行、「下好了」那句跟着变。
+    const unsubscribeRemoteSystemLock = sharedRemoteSystemLock.subscribe(() => {
       refreshIdleInstall()
       applicationTray?.updateSnapshot()
     })
@@ -3459,6 +3467,7 @@ if (!hasSingleInstanceLock) {
       ...createChatFileHost(() => managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null),
       deepSeekStateDirectory: path.join(managerDataDirectory, 'codexhost'),
       log: (event, detail) => runtimeLog.log('warn', 'main', event, '对话记录读取失败', detail),
+      onTiming: (timing) => runtimeLog.log('info', 'main', 'native-chat.timing', '对话各步用时', timing),
       accountService,
       getAccountGroupHints: readAccountGroupHints,
       // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
@@ -3644,6 +3653,7 @@ if (!hasSingleInstanceLock) {
     // 等你同意的一律拒绝，停掉渠道连接和 Codex 进程；放在 IPC 之后，界面不会再点到它。
     quitCleanup.add('codex-remote', () => {
       unsubscribeRemoteFeatureFollowers()
+      unsubscribeRemoteSystemLock()
       codexRemote.dispose()
     })
     quitCleanup.add('business-services', () => {
@@ -3846,7 +3856,7 @@ if (!hasSingleInstanceLock) {
       toolsWorking: () => cliKeepAwake.tools().length > 0,
       accelerationActive: () => acceleration?.hasPossibleSession() === true,
       // 遥控开着、重开以后又不会自己连回去，就不在闲时重启：人在外面开不了（YK-2）。
-      remoteControlActive: () => codexRemote.idleInstallHold() === 'drops',
+      remoteControlActive: () => codexRemote.idleInstallHold() === 'drops' || sharedRemoteSystemLock.holder() === 'current',
       // 开了「打开星芒时自动打开遥控」的重开会自己连回去，只等手上没活、半小时没收到手机消息（YR-3）。
       remoteControlBusy: () => codexRemote.idleInstallHold() === 'busy',
       // 视频剪辑页、画布出的视频，连同登录时接着取回来的：重启会打断，交给服务端的照样扣钱。
@@ -4390,11 +4400,11 @@ if (!hasSingleInstanceLock) {
           acceleration: trayAcceleration?.entry() ?? null,
           keepAwakeLabel: trayKeepAwakeLabel({
             tools: cliKeepAwake.tools().map((tool) => isProviderId(tool) ? cliCatalog[tool].name : tool),
-            remoteControl: codexRemoteKeepAwake.holding(),
+            remoteControl: codexRemoteKeepAwake.holding() || sharedRemoteSystemLock.holder() === 'current',
             installing: installKeepAwake.reasons().includes('install'),
             downloadingUpdate: installKeepAwake.reasons().includes('update-download'),
           }),
-          remoteControlOn: codexRemote.hasEnabledChannel(),
+          remoteControlOn: codexRemote.hasEnabledChannel() || sharedRemoteSystemLock.holder() === 'current',
           remoteControlReady: trayRemoteControlReady,
         }
       },
@@ -4406,9 +4416,9 @@ if (!hasSingleInstanceLock) {
         if (id === 'codexDesktop' || isProviderId(id)) deliverToMainWindow('onLaunchTool', id)
       },
       onAccelerationToggle: () => trayAcceleration?.toggle(),
-      onRemoteControlOff: () => {
+      onRemoteControlOff: async () => {
         runtimeLog.log('info', 'codex-remote', 'remote.tray-off', '托盘里点了关掉手机遥控')
-        return codexRemote.disableAllChannels()
+        await Promise.all([codexRemote.disableAllChannels(), sharedRemoteSystemLock.turnOff()])
       },
       // 打不开时窗口多半缩在托盘里、没人看设置页：弹一条系统通知说原因；通知被关掉时 Windows 退到托盘气泡。
       onRemoteControlOn: async () => {

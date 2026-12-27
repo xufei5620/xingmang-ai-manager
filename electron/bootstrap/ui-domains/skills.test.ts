@@ -1,5 +1,7 @@
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ActiveProviderId } from '../../catalog'
 import type { SkillDto } from '../../codex-extensions'
 import { parseCuratedCatalog } from '../../curated-extension-catalog'
@@ -44,6 +46,7 @@ function createFixture(overrides: {
   mutate?: (input: ProviderExtensionMutation) => Promise<unknown>
   dependencies?: Partial<SkillsDependencies>
   now?: () => number
+  repositoryRoot?: () => string | null
 } = {}) {
   const lists: Record<ActiveProviderId, () => Promise<ProviderExtensionsSnapshot>> = {
     claude: async () => snapshot('claude', [extension('claude', 'mcp', 'github', { operations: { install: true, uninstall: true, enable: false, disable: false, update: false } })]),
@@ -71,7 +74,7 @@ function createFixture(overrides: {
   const list = vi.fn((provider: ActiveProviderId) => lists[provider]())
   const fixture = createDomainFixture({
     definition: skillsDomain,
-    parts: { hostOptions: { extensionService: codex, providerExtensionService: { list, mutate } } as never },
+    parts: { hostOptions: { extensionService: codex, providerExtensionService: { list, mutate, getRepositoryRoot: overrides.repositoryRoot ?? (() => null) } } as never },
     create: (environment) => createSkillsRuntime(environment, dependencies, overrides.now),
   })
   const events = () => fixture.events() as SkillsDomainEvent[]
@@ -147,6 +150,8 @@ describe('skills safety helpers', () => {
     for (const folder of ['C:\\Users\\demo\\资料', 'D:\\工作']) expect(isTooBroadFolder(folder, home, path.win32), folder).toBe(false)
     expect(isTooBroadFolder('/', '/home/demo', path.posix)).toBe(true)
     expect(isTooBroadFolder('/home/demo/a', '/home/demo', path.posix)).toBe(false)
+    for (const folder of ['/Volumes', '/Volumes/资料盘', '/Users']) expect(isTooBroadFolder(folder, '/Users/demo', path.posix), folder).toBe(true)
+    expect(isTooBroadFolder('/Volumes/资料盘/订单', '/Users/demo', path.posix)).toBe(false)
   })
 
   it('never repeats raw errors to the customer', () => {
@@ -195,7 +200,9 @@ describe('skills domain', () => {
   })
 
   it('asks for a folder first and adds nothing when the customer cancels or picks too much', async () => {
-    const chooseFolder = vi.fn<SkillsDependencies['chooseFolder']>().mockResolvedValueOnce(null).mockResolvedValueOnce(path.resolve('/')).mockResolvedValue(path.resolve('/home/demo/资料'))
+    // 选的文件夹要真的有，这里只借用一个现成的。
+    const folder = fs.realpathSync(os.tmpdir())
+    const chooseFolder = vi.fn<SkillsDependencies['chooseFolder']>().mockResolvedValueOnce(null).mockResolvedValueOnce(path.resolve('/')).mockResolvedValue(folder)
     const fixture = createFixture({ dependencies: { chooseFolder } })
     await fixture.open()
     const { id } = fixture.item('本地文件')
@@ -204,7 +211,7 @@ describe('skills domain', () => {
     expect(fixture.codex.addMcpServer).not.toHaveBeenCalled()
     expect(await fixture.call('addItem', { itemId: id })).toEqual({ ok: true, data: { started: true } })
     await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
-    expect(fixture.codex.addMcpServer).toHaveBeenCalledExactlyOnceWith({ name: 'files', type: 'stdio', command: 'npx', args: ['-y', 'server', path.resolve('/home/demo/资料')], env: {} })
+    expect(fixture.codex.addMcpServer).toHaveBeenCalledExactlyOnceWith({ name: 'files', type: 'stdio', command: 'npx', args: ['-y', 'server', folder], env: {} })
     expect(fixture.mutate.mock.calls.map(([input]) => [input.provider, input.kind, input.id, input.scope])).toEqual([['claude', 'mcp', 'files', 'user'], ['grok', 'mcp', 'files', 'user']])
   })
 
@@ -262,11 +269,12 @@ describe('skills domain', () => {
   })
 
   it('removes the project copy as a project copy', async () => {
-    const fixture = createFixture({ lists: { claude: async () => snapshot('claude', [extension('claude', 'plugin', 'mine@market', { scope: 'local' })]) } })
+    const project = path.resolve('/work/shop')
+    const fixture = createFixture({ repositoryRoot: () => project, lists: { claude: async () => snapshot('claude', [extension('claude', 'plugin', 'mine@market', { scope: 'local' })]) } })
     await fixture.open()
     const mine = fixture.item('mine@market')
     await fixture.call('removeItem', { itemId: mine.id, installIds: [mine.installs[0].id] })
-    await vi.waitFor(() => expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'plugin', action: 'uninstall', id: 'mine@market', scope: 'local' }))
+    await vi.waitFor(() => expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'plugin', action: 'uninstall', id: 'mine@market', scope: 'local', expectedRepositoryRoot: project }))
   })
 
   it('imports a zip into every tool and always throws away the unpacked copy', async () => {
@@ -296,6 +304,95 @@ describe('skills domain', () => {
     await taken.open()
     taken.codex.addMcpServer.mockRejectedValue(new Error('已有同名连接，未覆盖。请重新加载后核对。'))
     expect(await taken.call('connectServer', { name: 'shop', url: 'https://mcp.example.test/' })).toMatchObject({ ok: false, error: { customerMessage: '已经有同名的了，没有覆盖它' } })
+  })
+
+  it('finishes a half made connection when tried again, without being stopped by its own first half', async () => {
+    const connected = new Set<string>()
+    const own = (provider: ActiveProviderId) => async () => snapshot(provider, connected.has(provider) ? [extension(provider, 'mcp', 'shop')] : [])
+    let broken = true
+    const add = (provider: ActiveProviderId) => {
+      if (connected.has(provider)) throw new Error('MCP server shop already exists in user config')
+      if (provider === 'grok' && broken) throw new Error('ENOENT')
+      connected.add(provider)
+    }
+    const fixture = createFixture({
+      lists: { claude: own('claude'), codex: own('codex'), grok: own('grok') },
+      mutate: async ({ provider }) => { add(provider as ActiveProviderId) },
+    })
+    fixture.codex.addMcpServer.mockImplementation(async () => { add('codex'); return [] })
+    await fixture.open()
+    const shop = { name: 'shop', url: 'https://mcp.example.test/' }
+    const half = { ok: false, error: { customerMessage: 'Claude Code、Codex 已完成，Grok 没有成功，请稍后再试' } }
+    expect(await fixture.call('connectServer', shop)).toMatchObject(half)
+    expect(await fixture.call('connectServer', shop)).toMatchObject(half)
+
+    // 换了地址就是另一个连接，不能拿上次的当成连好了；换回来还认得。
+    expect(await fixture.call('connectServer', { ...shop, url: 'https://other.example.test/' })).toMatchObject({ ok: false, error: { customerMessage: '没有连接成功，请核对名称和地址' } })
+    expect(await fixture.call('connectServer', shop)).toMatchObject(half)
+
+    // 中间自己移除了的要重新加上。
+    connected.delete('codex')
+    await fixture.call('refresh')
+    await vi.waitFor(() => expect(fixture.item('shop').installs.map(({ toolName }) => toolName)).toEqual(['Claude Code']))
+    broken = false
+    expect(await fixture.call('connectServer', shop)).toEqual({ ok: true, data: { connected: true } })
+    expect([...connected].sort()).toEqual(['claude', 'codex', 'grok'])
+
+    const written = fixture.mutate.mock.calls.length
+    expect(await fixture.call('connectServer', shop)).toEqual({ ok: true, data: { connected: true } })
+    expect(fixture.mutate).toHaveBeenCalledTimes(written)
+    expect(await fixture.call('connectServer', { ...shop, url: 'https://other.example.test/' })).toMatchObject({ ok: false, error: { customerMessage: '已经有同名的了，没有覆盖它' } })
+  })
+
+  it('never touches the same name in another project after the work folder was changed', async () => {
+    const [shopProject, blogProject] = [path.resolve('/work/shop'), path.resolve('/work/blog')]
+    let root = shopProject
+    const adding = deferred<void>()
+    const fixture = createFixture({
+      repositoryRoot: () => root,
+      lists: {
+        claude: async () => snapshot('claude', [extension('claude', 'mcp', 'orders', { scope: 'project' }), extension('claude', 'mcp', 'mine')]),
+        codex: async () => snapshot('codex', []),
+      },
+      mutate: (input) => (input.action === 'install' ? adding.promise : Promise.resolve()),
+    })
+    await fixture.open()
+    const listed = fixture.item('orders')
+    const removal = { itemId: listed.id, installIds: [listed.installs[0].id] }
+
+    root = blogProject
+    expect(await fixture.call('removeItem', removal)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', customerMessage: '工作文件夹已更换，请核对新的列表' } })
+    // 自己重读一遍；另一个项目里同名的那份是另一个编号，界面手里的旧编号点不到它。
+    await vi.waitFor(() => expect(fixture.item('orders').installs[0].id).not.toBe(listed.installs[0].id))
+    expect(await fixture.call('removeItem', removal)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(await fixture.call('setEnabled', { ...removal, enabled: false })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(fixture.mutate).not.toHaveBeenCalled()
+
+    // 排着队的时候换了，轮到它时由工具服务按这个文件夹核对，不对就不做。
+    await fixture.call('addItem', { itemId: fixture.item('代码审查').id })
+    const waiting = fixture.item('orders')
+    await fixture.call('removeItem', { itemId: waiting.id, installIds: [waiting.installs[0].id] })
+    root = shopProject
+    adding.resolve()
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(2))
+    expect(fixture.mutate).toHaveBeenLastCalledWith({ provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'orders', scope: 'project', expectedRepositoryRoot: blogProject })
+
+    // 全局的那份跟项目没关系，换了文件夹照样能管。
+    const mine = fixture.item('mine')
+    root = blogProject
+    expect(await fixture.call('removeItem', { itemId: mine.id, installIds: [mine.installs[0].id] })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(fixture.mutate).toHaveBeenLastCalledWith({ provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'mine', scope: 'user' }))
+  })
+
+  it('reads the list again when the page is opened after the work folder was changed', async () => {
+    let root = path.resolve('/work/shop')
+    const fixture = createFixture({ repositoryRoot: () => root, now: () => 1_000 })
+    await fixture.open()
+    await fixture.call('getOverview')
+    expect(fixture.list).toHaveBeenCalledTimes(3)
+    root = path.resolve('/work/blog')
+    await fixture.call('getOverview')
+    await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledTimes(6))
   })
 
   it('does one change at a time and does not let an older read cover a newer one', async () => {
@@ -343,5 +440,51 @@ describe('skills domain', () => {
     await new Promise((resolve) => { setTimeout(resolve, 5) })
     expect(fixture.events()).toEqual([])
     expect(fixture.handlers.size).toBe(0)
+  })
+})
+
+describe('the folder handed to a tool', () => {
+  let root = ''
+  beforeEach(() => { root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-skills-folder-'))) })
+  afterEach(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
+
+  async function choose(chosen: string, home: string): Promise<string | null> {
+    const fixture = createFixture({ dependencies: { chooseFolder: async () => chosen, homeDirectory: () => home } })
+    await fixture.open()
+    const answer = await fixture.call('addItem', { itemId: fixture.item('本地文件').id })
+    if (!(answer as { ok: boolean }).ok) {
+      expect(answer).toMatchObject({ error: { code: 'FAILED' } })
+      expect(fixture.codex.addMcpServer).not.toHaveBeenCalled()
+      expect(fixture.mutate).not.toHaveBeenCalled()
+      return null
+    }
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    return (fixture.codex.addMcpServer.mock.calls as unknown as Array<[{ args: string[] }]>)[0][0].args[2]
+  }
+
+  it('is judged by where it really is, not by how it was reached', async () => {
+    const home = path.join(root, 'users', 'demo')
+    const notes = path.join(home, '资料')
+    fs.mkdirSync(notes, { recursive: true })
+    for (const [name, target] of [['to-home', home], ['to-users', path.join(root, 'users')], ['to-disk', path.parse(root).root], ['to-notes', notes]]) {
+      fs.symlinkSync(target, path.join(root, name), 'junction')
+    }
+    expect(await choose(path.join(root, 'to-home'), home)).toBeNull()
+    expect(await choose(path.join(root, 'to-users'), home)).toBeNull()
+    expect(await choose(path.join(root, 'to-disk'), home)).toBeNull()
+    // 用户文件夹搬到了别的盘，从新的位置选，或者从旧的位置选，都是整个用户文件夹。
+    expect(await choose(home, path.join(root, 'to-home'))).toBeNull()
+    expect(await choose(path.join(root, 'to-home'), path.join(root, 'to-home'))).toBeNull()
+    expect(await choose(path.join(root, 'gone'), home)).toBeNull()
+    // 能选的交出去的是真实位置：判完以后联接再改指别处，工具拿到的还是这一个。
+    expect(await choose(path.join(root, 'to-notes'), home)).toBe(notes)
+    expect(await choose(notes, path.join(root, 'to-home'))).toBe(notes)
+  })
+
+  it.runIf(process.platform === 'win32')('recognizes the home folder written another way', async () => {
+    const home = path.join(root, 'demo')
+    fs.mkdirSync(path.join(home, '资料'), { recursive: true })
+    expect(await choose(`\\\\?\\${home}`, home)).toBeNull()
+    expect(await choose(home.toUpperCase(), home)).toBeNull()
   })
 })

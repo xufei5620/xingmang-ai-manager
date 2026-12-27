@@ -36,6 +36,14 @@ describe('login actions', () => {
     expect(result).not.toHaveProperty('clearSavedPassword')
   })
 
+  it('offers to reopen the app when only a fresh start can read the saved accounts', async () => {
+    const refused = { ok: false as const, error: { code: 'SERVER_ERROR' as const, customerMessage: '钥匙串未授权', retryable: false, actionHint: 'restart-app' as const } }
+    const { actions } = open({ login: async () => refused, switchSavedAccount: async () => refused })
+    const expected = { error: { message: '钥匙串未授权', highlightBox: false, action: { kind: 'restart-app', label: '重新打开星芒' } } }
+    await expect(actions.onSubmit(typed)).resolves.toMatchObject(expected)
+    await expect(actions.onSelectSavedAccount('s8')).resolves.toMatchObject(expected)
+  })
+
   it('goes on to the second step and back to the password when it took too long', async () => {
     const submitTwoFactorCode = vi.fn(async () => uiErr('TWO_FACTOR_EXPIRED' as const, '两步验证已超时，请重新输入密码登录。') as never)
     const { actions, onSignedIn } = open({ login: async () => uiOk({ status: 'two-factor-required', expiresAt: '', customerMessage: '' }), submitTwoFactorCode })

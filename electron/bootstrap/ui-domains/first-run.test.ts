@@ -9,9 +9,12 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { FirstRunDomainEvent, FirstRunSnapshot } from '../../ui-bridge/core/first-run-contract'
 import { firstRunDomain } from '../../ui-bridge/domains/first-run'
 import { createFirstRunChatPorts, createFirstRunRuntime, createRegisteredFirstRunRuntime, type FirstRunPorts } from './first-run'
+import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { createUiDomainsHost } from './host'
 
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: { openPath: vi.fn(), showItemInFolder: vi.fn() } }))
+const showMessageBox = vi.hoisted(() => vi.fn())
+
+vi.mock('electron', () => ({ dialog: { showMessageBox }, ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: { openPath: vi.fn(), showItemInFolder: vi.fn() } }))
 
 const directories: string[] = []
 
@@ -19,7 +22,7 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
-function createFixture() {
+function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode: 'trusted-only' | 'same-user' = 'same-user') {
   const userDataDirectory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-first-run-'))
   directories.push(userDataDirectory)
   const world = {
@@ -38,6 +41,7 @@ function createFixture() {
   const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>()
   let cancelCurrent = vi.fn()
   const systemService = {
+    windowsExecutionMode,
     harnessRuntime: { inspect: async () => ({ installedVersion: null, nodeVersion: 'v24.22.3', ready: false }), install: vi.fn() },
     installCli: () => new Promise<void>((resolve, reject) => {
       cancelCurrent = vi.fn(() => reject(new Error('安装已取消')))
@@ -67,7 +71,7 @@ function createFixture() {
     },
   }
   const host = createUiDomainsHost({
-    userDataDirectory, platform: 'linux', runtimeLog: { log: vi.fn(), exception: vi.fn() },
+    userDataDirectory, platform, runtimeLog: { log: vi.fn(), exception: vi.fn() },
     accountWork: createAccountWorkGate({ assertReady: () => undefined, revision: () => world.lease?.sessionRevision ?? 0 }),
     accountSessionReady: Promise.resolve(), readAccountLease: () => world.lease,
     mainWindow: () => window as never, showMainWindow: vi.fn(), systemService: systemService as never,
@@ -96,7 +100,7 @@ function createFixture() {
     await host.prepareToQuit()
     host.dispose()
   }
-  return { world, host, call, state, close }
+  return { world, host, systemService, call, state, close }
 }
 
 describe('first run runtime', () => {
@@ -138,6 +142,32 @@ describe('first run runtime', () => {
     expect(world.sent).toEqual([])
     expect(world.events.length).toBeGreaterThan(0)
     expect(JSON.stringify(world.events)).not.toContain('上一个人的话')
+    await close()
+  })
+
+  it('asks before installing a command line tool while running as administrator, and takes no for an answer', async () => {
+    showMessageBox.mockReset().mockResolvedValueOnce({ response: 0 }).mockResolvedValueOnce({ response: 1 })
+    const { world, systemService, call, state, close } = createFixture('win32', 'trusted-only')
+    await state()
+    await vi.waitFor(async () => expect((await state()).defaultTool.showInstallAction).toBe(true))
+    expect(world.installs).toEqual([])
+    expect(await call('retryDefaultToolInstall')).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(world.installs).toHaveLength(1))
+    expect(showMessageBox).toHaveBeenCalledTimes(2)
+    // 「AI 智能体」那一页拿的是同一份，不再问第二遍。
+    const ask = vi.fn(async () => 0)
+    const elsewhere = resolveSharedElevatedInstallPrompt(systemService, { platform: 'win32', windowsExecutionMode: 'trusted-only', ask })!
+    expect(await elsewhere()).toBe(true)
+    expect(ask).not.toHaveBeenCalled()
+    await close()
+  })
+
+  it.each([['win32', 'same-user'], ['darwin', 'trusted-only']] as const)('asks nothing on %s with %s', async (platform, mode) => {
+    showMessageBox.mockReset()
+    const { world, state, close } = createFixture(platform, mode)
+    await state()
+    await vi.waitFor(() => expect(world.installs).toHaveLength(1))
+    expect(showMessageBox).not.toHaveBeenCalled()
     await close()
   })
 

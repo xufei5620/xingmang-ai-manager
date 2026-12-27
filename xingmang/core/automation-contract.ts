@@ -33,6 +33,8 @@ export type AutomationErrorCode =
   | 'STORAGE_FAILED'
   /** 任务文件坏了，留着的上一份也打不开。只有客户点「重新开始」才会好。 */
   | 'STORAGE_DAMAGED'
+  /** 任务文件是更新版本的星芒写的，这一版读不了。文件没坏，更新以后照常用，不能给「重新开始」。 */
+  | 'STORAGE_NEWER'
   | 'OPERATION_FAILED'
 
 export interface AutomationFolder {

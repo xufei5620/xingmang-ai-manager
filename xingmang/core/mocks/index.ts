@@ -2,6 +2,7 @@ import type { AccountDomainService } from '../account-contract'
 import type { AppCenterDomainService } from '../app-center-contract'
 import type { BillingDomainService } from '../billing-contract'
 import type { ChatConversationSummary, ChatDomainService, ChatPermissionSupport } from '../chat-contract'
+import type { CodeWorkbenchDomainService } from '../code-workbench-contract'
 import type { FirstRunDomainService, FirstRunPendingSendDraft } from '../first-run-contract'
 import type { OrchestrationDomainService } from '../orchestration-contract'
 import type { TaskRollbackDomainService } from '../task-rollback-contract'
@@ -15,6 +16,7 @@ import {
   type MockChatController,
   type MockChatScenarioId,
 } from './chat-mock'
+import { createMockCodeWorkbenchService, type MockCodeWorkbenchController } from './code-workbench-mock'
 import {
   createMockFirstRunService,
   type FirstRunDispatchOutcome,
@@ -56,12 +58,14 @@ export interface MockUiBackend {
   readonly taskRollback: TaskRollbackDomainService
   readonly account: AccountDomainService
   readonly firstRun: FirstRunDomainService
+  readonly coding: CodeWorkbenchDomainService
   readonly mockChat: MockChatController
   readonly mockAppCenter: MockAppCenterController
   readonly mockOrchestration: MockOrchestrationController
   readonly mockTaskRollback: MockTaskRollbackController
   readonly mockAccount: MockAccountController
   readonly mockFirstRun: MockFirstRunController
+  readonly mockCoding: MockCodeWorkbenchController
   getScenario(): MockUiScenarioId
   setScenario(next: MockUiScenarioId): void
   getSiteId(): UiSiteId
@@ -424,6 +428,7 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     getSessionRevision: () => revision,
     now: () => nowClock(),
   })
+  const codingController = createMockCodeWorkbenchService({ getLease: () => lease, now: () => nowClock(), chat: chatController.service })
   let accountTransitionSeq = 0
   let stateTransitionSeq = 0
 
@@ -479,6 +484,9 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
       taskRollbackController.broadcastAccountReset(targetLease, targetRevision)
     }
+    if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
+      codingController.broadcastAccountReset()
+    }
   }
 
   function runStateChangeTransition(): void {
@@ -500,12 +508,14 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     taskRollback: taskRollbackController.service,
     account: accountController.service,
     firstRun: firstRunController.service,
+    coding: codingController.service,
     mockChat: chatController,
     mockAppCenter: appCenterController,
     mockOrchestration: orchestrationController,
     mockTaskRollback: taskRollbackController,
     mockAccount: accountController,
     mockFirstRun: firstRunController,
+    mockCoding: codingController,
     getScenario: () => scenario,
     setScenario(next) {
       const wasAuthenticated = lease !== null
@@ -616,6 +626,7 @@ export {
   createMockAppCenterService,
   createMockBillingService,
   createMockChatService,
+  createMockCodeWorkbenchService,
   createMockFirstRunService,
   createMockOrchestrationService,
   createMockTaskRollbackService,
@@ -624,6 +635,7 @@ export type { AccountMockGateHook, AccountTransitionRequest, MockAccountControll
 export type { MockAppCenterController, MockAppCenterStateReader } from './app-center-mock'
 export type { MockBillingController, MockBillingFundsStatus, MockBillingStateReader } from './billing-mock'
 export type { ChatMockAsyncGateHook, MockChatController, MockChatScenarioId, MockChatStateReader } from './chat-mock'
+export type { MockCodeWorkbenchController, MockCodeWorkbenchStateReader } from './code-workbench-mock'
 export type {
   FirstRunCustomerProfileConfig,
   FirstRunDispatchOutcome,

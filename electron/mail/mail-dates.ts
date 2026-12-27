@@ -47,6 +47,8 @@ const weekdayDigits: Readonly<Record<string, number>> = { 一: 1, 二: 2, 三: 3
 const englishMonths = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
 const englishWeekdays = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
 const monthPattern = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?'
+const yearPattern = '(\\d{4}\\s*年|(?<!大)前年|去年|今年|本年|明年|(?<!大)后年)\\s*的?\\s*'
+const englishYear = '(?:\\s*,?\\s*(?:of\\s+)?(\\d{4}|(?:this|next|last)\\s+year))?'
 const weekdayPattern = '(mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?'
 const number = '(\\d{1,2}|[一二两三四五六七八九十]{1,3})'
 
@@ -62,6 +64,21 @@ function monthDay(received: number, month: number, day: number): number | null {
   return toDay(year + 1, month, day)
 }
 
+function lastDayOfMonth(year: number, month: number): number | null {
+  return month >= 1 && month <= 12 ? Date.UTC(year, month, 0) / dayMs : null
+}
+
+/** 写了年份的照写的算，哪怕已经过了：“今年 1 月 5 日”在年底收到，说的不是明年。 */
+function readYear(text: string, received: number): number {
+  const digits = /\d{4}/.exec(text)
+  if (digits) return Number(digits[0])
+  const { year } = fromDay(received)
+  if (/^前/.test(text)) return year - 2
+  if (/^(?:去|last)/.test(text)) return year - 1
+  if (/^(?:明|next)/.test(text)) return year + 1
+  return /^后/.test(text) ? year + 2 : year
+}
+
 interface DateRule {
   readonly pattern: RegExp
   /** undefined 是认出来了但算不准。 */
@@ -71,8 +88,10 @@ interface DateRule {
 // 从上到下试，认出来的那几个字先划掉，后面的规则就不会把“12 月 26 日”里的“26 日”再认一遍。
 const rules: readonly DateRule[] = [
   { pattern: /(\d{4})\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})\s*[日号]?/g, read: ([, year, month, day]) => toDay(Number(year), Number(month), Number(day)) },
-  { pattern: new RegExp(`明年\\s*${number}\\s*月\\s*${number}\\s*[日号]?`, 'g'), read: ([, month, day], received) => toDay(fromDay(received).year + 1, readChineseNumber(month) ?? 0, readChineseNumber(day) ?? 0) },
-  { pattern: new RegExp(`(?:今年)?\\s*${number}\\s*月\\s*${number}\\s*[日号]?`, 'g'), read: ([, month, day], received) => monthDay(received, readChineseNumber(month) ?? 0, readChineseNumber(day) ?? 0) },
+  { pattern: new RegExp(`${yearPattern}${number}\\s*[月/]\\s*${number}\\s*[日号]?`, 'g'), read: ([, year, month, day], received) => toDay(readYear(year, received), readChineseNumber(month) ?? 0, readChineseNumber(day) ?? 0) },
+  { pattern: new RegExp(`${yearPattern}${number}\\s*月\\s*(?:底|末)`, 'g'), read: ([, year, month], received) => lastDayOfMonth(readYear(year, received), readChineseNumber(month) ?? 0) },
+  { pattern: new RegExp(`${yearPattern}年?\\s*(?:底|末)`, 'g'), read: ([, year], received) => toDay(readYear(year, received), 12, 31) },
+  { pattern: new RegExp(`${number}\\s*月\\s*${number}\\s*[日号]?`, 'g'), read: ([, month, day], received) => monthDay(received, readChineseNumber(month) ?? 0, readChineseNumber(day) ?? 0) },
   {
     pattern: new RegExp(`(下个?月|本月|这个月|当月|上个?月|每个?月)?\\s*${number}\\s*[日号](?!内|之内|以内|起)`, 'g'),
     read([, which, text], received) {
@@ -110,12 +129,12 @@ const rules: readonly DateRule[] = [
       const { year, month } = fromDay(received)
       if (!name) return Date.UTC(year, month + (which?.startsWith('下') ? 1 : 0), 0) / dayMs
       const wanted = readChineseNumber(name) ?? 0
-      return wanted >= 1 && wanted <= 12 ? Date.UTC(wanted >= month ? year : year + 1, wanted, 0) / dayMs : null
+      return lastDayOfMonth(wanted >= month ? year : year + 1, wanted)
     },
   },
-  { pattern: /(?:(明年|今年)年?|年)(?:底|末)/g, read: ([, which], received) => toDay(fromDay(received).year + (which === '明年' ? 1 : 0), 12, 31) },
-  { pattern: new RegExp(`\\b${monthPattern}\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:\\s*,?\\s*(\\d{4}))?\\b`, 'g'), read: ([, month, day, year], received) => year ? toDay(Number(year), readEnglishMonth(month), Number(day)) : monthDay(received, readEnglishMonth(month), Number(day)) },
-  { pattern: new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?\\s+${monthPattern}(?:\\s*,?\\s*(\\d{4}))?\\b`, 'g'), read: ([, day, month, year], received) => year ? toDay(Number(year), readEnglishMonth(month), Number(day)) : monthDay(received, readEnglishMonth(month), Number(day)) },
+  { pattern: /(?<![前后])年(?:底|末)/g, read: (_match, received) => toDay(fromDay(received).year, 12, 31) },
+  { pattern: new RegExp(`\\b${monthPattern}\\s+(\\d{1,2})(?:st|nd|rd|th)?${englishYear}\\b`, 'g'), read: ([, month, day, year], received) => year ? toDay(readYear(year, received), readEnglishMonth(month), Number(day)) : monthDay(received, readEnglishMonth(month), Number(day)) },
+  { pattern: new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+of)?\\s+${monthPattern}${englishYear}\\b`, 'g'), read: ([, day, month, year], received) => year ? toDay(readYear(year, received), readEnglishMonth(month), Number(day)) : monthDay(received, readEnglishMonth(month), Number(day)) },
   // “next Friday” 有人指这周五，有人指下周五。
   { pattern: new RegExp(`\\b(?:next|last|every)\\s+${weekdayPattern}\\b`, 'g'), read: () => null },
   {
@@ -136,6 +155,9 @@ const bareWeekdays: readonly { readonly pattern: RegExp; readonly read: (name: s
   { pattern: new RegExp(`\\b(?:this\\s+)?${weekdayPattern}\\b`, 'g'), read: (name) => englishWeekdays.indexOf(name.slice(0, 3)) + 1 },
 ]
 
+/** 写了年份，却没跟哪个日期连在一起（“12 月 31 日（明年）”）：说不准是给谁的。 */
+const looseYear = /[前去今明后]年|\d{4}\s*年|\b(?:this|next|last)\s+year\b|\b20\d{2}\s*,?\s*\u0001/
+
 const uncertainWords = /左右|大约|大概|上下|前后|中旬|上旬|下旬|之间|至|到\s*\d|~|～|或者?|\bor\b|\bbetween\b|\baround\b|\babout\b/
 
 export function resolveDeadline(text: string, receivedAt: Date): string | null {
@@ -155,6 +177,7 @@ export function resolveDeadline(text: string, receivedAt: Date): string | null {
       return '\u0001'
     })
   }
+  if (looseYear.test(rest)) return null
   const weekdays = new Set<number>()
   for (const { pattern, read } of bareWeekdays) for (const match of rest.matchAll(pattern)) weekdays.add(read(match[1]))
   if (weekdays.size > 1 || weekdays.has(0)) return null

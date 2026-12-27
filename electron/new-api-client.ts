@@ -423,6 +423,10 @@ export interface NewApiTopupOrder {
   status: NewApiTopupOrderStatus
   /** 收款和到账分两步的账号才有：钱收到了、还没到账的停在哪一步。缺省 = 没有要另外说明的。 */
   settlement?: 'processing' | 'review'
+  /** 退款走到哪一步，只有历史账号会给。这时 status 仍是 unknown，旧界面照旧。 */
+  refund?: 'refunding' | 'partially-refunded' | 'refunded'
+  /** 充值还是买套餐，只有历史账号会给。 */
+  kind?: 'balance' | 'subscription'
 }
 
 export interface NewApiTopupOrdersPage {

@@ -20,7 +20,7 @@ function cli(installed: boolean, extra: object = {}) {
 
 type Handler = (args: readonly unknown[], target: RendererMessageTarget) => unknown
 
-function createFixture(overrides: Record<string, Handler> = {}, window: RendererMessageTarget | null = { isDestroyed: () => false, send: vi.fn() }) {
+function createFixture(overrides: Record<string, Handler> = {}, window: RendererMessageTarget | null = { isDestroyed: () => false, send: vi.fn() }, extra: Partial<Parameters<typeof createAgentsService>[0]> = {}) {
   const installed = new Set<string>(['claude'])
   const config = { workspace: '', providers: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, { hasApiKey: true, matchesRelay: true, configurationOwnership: 'account', model: 'model-a' }])) }
   const handlers: Record<string, Handler> = {
@@ -66,6 +66,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     beginAccountWork: vi.fn(),
     windowTarget: () => window,
     confirmExpiredKey,
+    ...extra,
     openDirectory: vi.fn(async () => undefined),
     runtimeLog,
   })
@@ -265,6 +266,35 @@ describe('agents service', () => {
     fixture.setupStates.grok = { kind: 'not-installed' }
     await fixture.service.recheck()
     await vi.waitFor(() => expect(fixture.retry.mock.calls.flat().sort()).toEqual(['claude', 'grok']))
+  })
+
+  it('asks once before installing command line tools with administrator rights, and installs nothing when refused', async () => {
+    const answers = [false, true]
+    const confirmElevatedInstall = vi.fn(async () => answers.shift() ?? false)
+    const fixture = createFixture({}, undefined, { confirmElevatedInstall })
+    await fixture.ready()
+    const installs = () => fixture.run.mock.calls.filter(([channel]) => channel === 'cli:install').map(([, args]) => args[0])
+    await fixture.service.install({ toolIds: ['codex'] })
+    await fixture.service.install({ toolIds: ['codex'] })
+    expect(confirmElevatedInstall).toHaveBeenCalledTimes(1)
+    await new Promise((resolve) => { setTimeout(resolve, 5) })
+    expect(installs()).toEqual([])
+    await fixture.service.install({ toolIds: ['codex'] })
+    await vi.waitFor(() => expect(installs()).toEqual(['codex']))
+    await fixture.service.install({ toolIds: ['grok'] })
+    await vi.waitFor(() => expect(installs()).toEqual(['codex', 'grok']))
+    expect(confirmElevatedInstall).toHaveBeenCalledTimes(2)
+  })
+
+  it('installs a desktop app without waiting for the administrator question', async () => {
+    const answer = deferred<boolean>()
+    const fixture = createFixture({ 'desktop:install-codex': () => undefined }, undefined, { confirmElevatedInstall: () => answer.promise })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['codex', 'codex-desktop'] })
+    await vi.waitFor(() => expect(fixture.run.mock.calls.map(([channel]) => channel)).toContain('desktop:install-codex'))
+    answer.resolve(false)
+    await new Promise((resolve) => { setTimeout(resolve, 5) })
+    expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:install')
   })
 
   it('says so when an opened tool may still spend another account, and changes nothing by itself', async () => {

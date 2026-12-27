@@ -124,11 +124,15 @@
 - `media-root-setup.ts` — 登记账号的第一个素材文件夹（标记、清单、根表，根表最后写）；格式与 0.2.28 的 `recovery-media-root.ts` 互读
 - `media-root-registry.ts` — 素材文件夹根表、账号清单、文件夹标记的读写格式，和按标记在本机内置盘里找文件夹
 - `media-root-move.ts` — 换素材文件夹：整份复制核对后一次改名、换根表；失败当场退回，断电后继续或取消；旧文件夹只读不改
+- `media-root-known-works.ts` — 记着在用的素材文件夹该有几件作品（`known-works.json`，跟根表放一起，只有 1.0 读），用来认出较早的备份；没有这份时照旧能用
+- `media-root-tidy.ts` — 算出并清理来回换素材文件夹留下的旧副本；要客户点头，只删旁边还有同名、内容完全相同的那一份
 - `media-root-find.ts` — 找回原来的素材文件夹：系统给硬盘换了编号时自动跟上，客户挪过位置、根表丢了时核对后重新登记
 - `media-root-choice.ts` — 推荐放素材的文件夹（最空的内置非系统盘），认出同步盘和系统盘好提醒
 - `media-storage/` — 素材文件夹给新界面用的主进程服务：登录后接管、选位置、搬家进度、继续或取消、找回；只把盘符和文件夹名给界面，契约在 `xingmang/core/storage-contract.ts`，接线在 `bootstrap/ui-domains/storage.ts`
 - `vault-copy-target.ts` — 历史保险箱「另存一份」接到真的素材文件夹，用同一把锁、同一份清单
 - `generation-desk.ts` — 1.0 扣费生图、生视频的唯一出口：先登记再发，一单只发一次；自动任务每分钟 12 次用共用的计数器排队、连败 3 次或满 1 小时停下；没存下的作品重新保存或取回，不重发
+- `canvas-projects/` — 1.0 画布的主进程（不是经典画布窗口）：`canvas-service.ts` 是界面用的服务；`canvas-board-store.ts` / `kept-json-file.ts` 存工程和模板，`canvas-library.ts` 管图片，`canvas-generation.ts` 排队和轮次、`canvas-picture-sender.ts` 把请求交给 `ai-image-service.ts`，`canvas-recipes.ts` / `canvas-pixels.ts` 做改图和本机像素处理，`canvas-classic-import.ts` 把旧画布抄过来。契约在 `xingmang/core/canvas-contract.ts`，接线在 `bootstrap/ui-domains/canvas.ts`
+- `cloud-config/` — 画布的模型能力表、模板表：`envelope.ts` 验签名，`model-capabilities.ts` / `canvas-templates.ts` 核对内容，`store.ts` 取、存、撤回，读不到用 `bundled-catalog/` 随包那份
 - `generation-records.ts` / `generation-store.ts` — 请求记录（跟素材文件夹走）、防重账本（留在应用数据里）、自动运行状态的格式和读写
 - `generation-results.ts` — 生成结果先暂存、再存进素材文件夹并登记；发请求前真写一次试目录能不能写
 - `canvas-node-executors.ts` — 把运行引擎的 text / image / video 节点接到主进程的文本补全、图片服务、视频服务上；漫剧解析节点用 `drama-parse-prompt.ts` 发提示、`drama-parse.ts` 校验结果
@@ -155,8 +159,8 @@
 - `drama-model.ts` / `drama-parse-prompt.ts` / `drama-parse.ts` — 漫剧节点的数据模型与上限、给模型的"把剧本解析成角色/场景/道具/镜头表"系统提示、对模型输出的容错解析与校验（剥控制字符、截断、去重）。三者与 `canvas-v2/src/library/` 下同名文件逐字相同，主进程不 import 画布源码所以各留一份；`scripts/verify-drama-parse-parity.test.cjs` 钉住两边逐字一致（画布那份 `drama-parse-prompt.ts` 没有 import，只为两边一致而留）
 
 ### 我的作品（1.0，AI 做的网页和生成的图片、视频）
-- `work-view.ts` — 打开一个作品的那一层（`WebContentsView`）：当成不可信的代码，没有 preload，断网、不能跳走、不能开新窗口，下载、权限、后台脚本全部拒绝；同一个作品再开时锁不拆，只换里面放着的是哪个
-- `work-storage.ts` — 在网页作品里填的内容留在这台电脑上：一个账号的一个作品一个本地分区，名字由主进程按站点、用户、作品算摘要；每份最多 200 MB（自己量文件夹）；删作品时清空并删文件夹
+- `work-view.ts` — 打开一个作品的那一层（`WebContentsView`）：当成不可信的代码，没有 preload，断网、不能跳走、不能开新窗口，下载、权限、后台脚本全部拒绝；同一个作品再开时锁不拆，只换里面放着的是哪个；图片和视频每次启动共用一个内存分区，地址每次换
+- `work-storage.ts` — 在网页作品里填的内容留在这台电脑上：一个账号的一个作品一个本地分区，名字由主进程按站点、用户、作品算摘要；每份最多 200 MB 或 20000 个文件（自己量文件夹），已经超的照样打得开，只按再多写了多少来关；删作品时清空并删文件夹
 - `work-package.ts` — 把客户选的网页文件或文件夹抄一份：文件数、大小、类型核对，拒绝链接，整份存成一个文件
 - `bootstrap/ui-domains/works.ts` / `works-store.ts` — 上面几样接到新界面（`works` 领域）：名单按账号分开，删掉没清干净的记在 `clearing` 里，下次启动接着清
 

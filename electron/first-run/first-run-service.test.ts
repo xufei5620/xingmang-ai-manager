@@ -34,6 +34,7 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     billing: { dsh: 'xingmang-account' } as Record<string, 'xingmang-account' | 'customer-own-credential'>,
     profile: { customerKind: 'new', explicitDefaultProviderId: null, lastUsedProviderId: null } as FirstRunCustomerProfile,
     needsElevation: false,
+    confirmInstall: undefined as FirstRunInstaller['confirmInstall'],
     installs: [] as Array<{ id: string; signal: AbortSignal; progress(value: FirstRunInstallProgress): void; done: ReturnType<typeof deferred<void>> }>,
     /** 站点真正收下、会扣钱的请求。 */
     paid: [] as Array<{ clientRequestId: string; text: string; attachments: string[] }>,
@@ -61,6 +62,7 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
   function installerFor(id: string): FirstRunInstaller {
     return {
       needsElevation: async () => world.needsElevation,
+      confirmInstall: world.confirmInstall,
       install({ signal, onProgress }) {
         const done = deferred<void>()
         world.installs.push({ id, signal, progress: onProgress, done })
@@ -212,6 +214,41 @@ describe('first run journey', () => {
     snapshot = await state()
     expect(snapshot.pendingSend.phase).toBe('dispatched')
     expect(world.paid).toHaveLength(1)
+  })
+
+  it('installs nothing after a refusal, keeps the message, and goes on once the customer asks for it', async () => {
+    const answer = deferred<boolean>()
+    const { world, host, service, state, enqueue, finishInstall } = createWorld()
+    world.confirmInstall = () => answer.promise
+    await state()
+    await enqueue()
+    answer.resolve(false)
+    await settle()
+    expect(await state()).toMatchObject({
+      defaultTool: { effectiveProviderId: 'dsh', autoInstallAllowed: false, showInstallAction: true },
+      installState: { phase: 'idle' },
+      pendingSend: { phase: 'paused-on-install-failed', canWithdraw: true, draft: { text: message.text } },
+    })
+    await host.onToolsChanged()
+    expect(world.installs).toEqual([])
+
+    world.confirmInstall = async () => true
+    expect((await service.retryDefaultToolInstall()).ok).toBe(true)
+    await settle()
+    await finishInstall()
+    expect((await state()).pendingSend.phase).toBe('dispatched')
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it('ignores an answer given after another customer signed in', async () => {
+    const answer = deferred<boolean>()
+    const { world, state, switchAccount } = createWorld()
+    world.confirmInstall = () => answer.promise
+    await state()
+    await switchAccount(null, true)
+    answer.resolve(true)
+    await settle()
+    expect(world.installs).toEqual([])
   })
 
   it('sends the paused message once the tool turns up installed from somewhere else', async () => {

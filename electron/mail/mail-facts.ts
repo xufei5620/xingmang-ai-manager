@@ -168,6 +168,16 @@ function onlyDigits(text: string): string {
   return text.replace(/\D/g, '')
 }
 
+/** 同一个号码写不写 +86、+1，中间有没有空格都算一样；别的一位都不能差，区号不同就是另一个人。 */
+function readPhone(text: string): string {
+  const all = onlyDigits(text)
+  const local = all.replace(/^(?:00)?86(?=\d{10})/, '')
+  // +86 755 写成平常的样子是 0755。
+  if (local !== all) return /^(?:0|1[3-9]\d{9}$|[48]00\d{7}$)/.test(local) ? local : `0${local}`
+  if (!text.startsWith('+')) return all
+  return /^1\d{10}$/.test(all) ? all.slice(1) : `+${all}`
+}
+
 /** `clock:<24 小时的几点，说不准就空着>:<原话的几点>:<分>` */
 function toClock(hour: number, minute: number, part: DayPart | null): string {
   return `clock:${toFullHour(hour, part) ?? ''}:${hour}:${minute}`
@@ -240,7 +250,7 @@ const rules: readonly FactRule[] = [
   { kind: 'link', pattern: /(?:https?:\/\/|www\.)[^\s<>"'“”，。；、！？（）【】]+|\[链接[^\]]{0,100}\]/gi, read: ([text]) => text.toLowerCase().replace(/^https?:\/\/|\/$/g, '') },
   { kind: 'account', pattern: /[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,5}/gi, read: ([text]) => text.toLowerCase() },
   { kind: 'link', pattern: /(?<![a-z0-9.-])(?:[a-z0-9-]{1,63}\.){1,5}(?:com|cn|net|org|io|cc|co|top|xyz|info|shop|site|app|dev|example|test|invalid|me|tv|vip|link|ltd|hk|tw|jp|uk|de|fr|eu)(?:\/[^\s<>"'“”，。；、！？（）]*)?(?![a-z0-9-])/gi, read: ([text]) => text.toLowerCase() },
-  { kind: 'phone', pattern: /(?<!\d)(?:\+?\d{1,3}[ -]?)?1[3-9]\d(?:[ -]?\d{4}){2}(?!\d)|(?<!\d)0\d{2,3}[ -]?\d{7,8}(?!\d)|(?<!\d)[48]00[ -]?\d{3}[ -]?\d{4}(?!\d)|(?<!\d)\+\d{1,3}(?:[ -]?\(?\d{1,5}\)?){2,5}(?!\d)|(?<!\d)\(?\d{3}\)?[ -]\d{3}[ -]\d{4}(?!\d)/g, read: ([text]) => onlyDigits(text).slice(-10) },
+  { kind: 'phone', pattern: /(?<![\d+])(?:(?:\+\d{1,3}|(?:00)?86)[ -]?)?1[3-9]\d(?:[ -]?\d{4}){2}(?!\d)|(?<!\d)0\d{2,3}[ -]?\d{7,8}(?!\d)|(?<!\d[ -]?)\(?0\d{2,3}\)?[ -]?\d{3,4}[ -]?\d{4}(?![ -]?\d)|(?<!\d)[48]00[ -]?\d{3}[ -]?\d{4}(?!\d)|(?<!\d)\+\d{1,3}(?:[ -]?\(?\d{1,5}\)?){2,5}(?!\d)|(?<!\d)\(?\d{3}\)?[ -]\d{3}[ -]\d{4}(?!\d)/g, read: ([text]) => readPhone(text) },
   { kind: 'account', pattern: /(?<!\d)\d{4}(?:[ -]?\d{4}){2,4}(?:[ -]?\d{1,3})?(?!\d)|(?<!\d)\d{9,24}(?!\d)/g, read: ([text]) => onlyDigits(text) },
   { kind: 'account', pattern: /(?:账号|帐号|账户|微信号?|qq号?|卡号|户名|account(?: number| no\.?)?|wechat(?: id)?)\s*(?:是|为|is)?\s*[:：]?\s*([a-z0-9][a-z0-9_-]{4,40})/gi, read: ([, value]) => /\d|_/.test(value) ? value.toLowerCase() : null },
   // 地址排在日期前面：“幸福路 18 号”的 18 号不是日子。
@@ -387,9 +397,8 @@ function isKnown(fact: Fact, known: KnownFacts): boolean {
       return known.facts.some((source) => (source.kind === 'price' || source.kind === 'quantity') && matchesAmount(fact, source, known.currencies))
     case 'account':
     case 'phone':
-      // 同一个号码，带不带区号、中间有没有空格，写法会不一样。
-      return known.facts.some((source) => (source.kind === 'account' || source.kind === 'phone')
-        && (source.value === fact.value || (Math.min(source.value.length, fact.value.length) >= 7 && (source.value.endsWith(fact.value) || fact.value.endsWith(source.value)))))
+      // 微信号常常就是手机号。少几位、多几位都是另一个账号，不能只比后半截。
+      return known.facts.some((source) => (source.kind === 'account' || source.kind === 'phone') && source.value === fact.value)
     default:
       return known.facts.some((source) => source.kind === fact.kind && source.value === fact.value)
   }
@@ -420,8 +429,11 @@ function findBlanks(text: string, sources: readonly string[]): readonly Blank[] 
     blanks.push({ kind: readBlankKind(first ?? second ?? ''), start, end: start + whole.length })
     return '\u0001'.repeat(whole.length)
   })
-  const known = collectKnownFacts(sources)
-  blanks.push(...findFacts(rest).filter((fact) => !isKnown(fact, known)))
+  const facts = findFacts(rest)
+  if (facts.length > 0) {
+    const known = collectKnownFacts(sources)
+    blanks.push(...facts.filter((fact) => !isKnown(fact, known)))
+  }
   const merged: Blank[] = []
   for (const blank of blanks.sort((left, right) => left.start - right.start)) {
     const previous = merged.at(-1)
@@ -429,6 +441,11 @@ function findBlanks(text: string, sources: readonly string[]): readonly Blank[] 
     else merged.push(blank)
   }
   return merged
+}
+
+/** 有没有哪一处是信里没有的。 */
+export function hasUnknownFacts(text: string, sources: readonly string[]): boolean {
+  return findBlanks(text, sources).length > 0
 }
 
 export function buildDraftParts(draft: string, sources: readonly string[]): readonly MailDraftPart[] {

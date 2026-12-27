@@ -3,10 +3,15 @@
 <plist version="1.0">
   <dict>
     <!-- Applied to every nested helper (renderer, GPU, utility). They run V8
-         as well, so they need the same MAP_JIT permission as the main app and
-         nothing more; see build/entitlements.mac.plist for why library
-         validation is left enabled. -->
+         as well, so they need the same MAP_JIT permission as the main app; see
+         build/entitlements.mac.plist for why library validation is left
+         enabled. -->
     <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <!-- Chromium opens the microphone from a helper (its audio service), not
+         from the main process, so the helpers need the key as much as the app
+         does. Reason and limits: build/entitlements.mac.plist. -->
+    <key>com.apple.security.device.audio-input</key>
     <true/>
   </dict>
 </plist>

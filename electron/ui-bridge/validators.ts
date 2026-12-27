@@ -966,6 +966,7 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
 
   'xingmang-ui:window.getState': assertNoArgs,
   'xingmang-ui:window.minimize': assertNoArgs,
+  'xingmang-ui:window.restartApp': assertNoArgs,
   'xingmang-ui:window.toggleMaximize': assertNoArgs,
   'xingmang-ui:window.close': assertNoArgs,
   'xingmang-ui:window.setThemeChoice': validateWindowThemeChoice,

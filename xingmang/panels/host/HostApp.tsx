@@ -44,6 +44,7 @@ import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
 import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
 import { useAvatar } from './settings/local/use-avatar'
 import { useDisplayPreferences } from './settings/local/use-display-preferences'
+import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
 import { useSidebarApps } from './use-sidebar-apps'
@@ -206,6 +207,12 @@ export function HostApp(props: HostAppProps) {
       .catch(() => notify('网页未能打开，请重试'))
   }
 
+  function restartApp(): void {
+    void activeBridge?.window.restartApp()
+      .then((result) => { if (!result.ok) notify(result.error.customerMessage) })
+      .catch(() => notify('星芒暂时无法重新打开，请完全退出后再打开'))
+  }
+
   function chooseTheme(choice: ThemeChoice): void {
     void activeBridge?.window.setThemeChoice({ choice })
       .then((result) => {
@@ -319,6 +326,7 @@ export function HostApp(props: HostAppProps) {
             onSignedIn={onSignedIn}
             onNotify={notify}
             onOpenLink={openLink}
+            onRestartApp={restartApp}
           />
         )}
       </SignedOutShell>
@@ -336,6 +344,7 @@ export function HostApp(props: HostAppProps) {
           onSignedIn={onSignedIn}
           onNotify={notify}
           onOpenLink={openLink}
+          onRestartApp={restartApp}
         />
       </SignedOutShell>
     )
@@ -378,6 +387,8 @@ export function HostApp(props: HostAppProps) {
           openPage('home', 'sidebar')
         },
         openConversation,
+        chat,
+        chatState,
       })
     }
     if (!chat) return null
@@ -450,7 +461,7 @@ export function HostApp(props: HostAppProps) {
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
-      onBack={trail.current === 'conversation' || trail.current === 'teamwork' ? goBack : undefined}
+      onBack={trail.current === 'conversation' || trail.current === 'teamwork' || activePage?.insideApp ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),
@@ -514,6 +525,7 @@ export function HostApp(props: HostAppProps) {
                   setPanel(null)
                   setSigningInTo(request)
                 }}
+                onRestartApp={restartApp}
               />
             </Popover>
           )}
@@ -562,6 +574,7 @@ export function HostApp(props: HostAppProps) {
               onTwoFactor={() => setLeftRelogin('code')}
               onForgotPassword={() => setLeftRelogin('forgot-password')}
               onSwitchAccount={() => setLeftRelogin('switch-account')}
+              onRestartApp={restartApp}
             />
           )}
           {hostState.authenticated && domains && readyDomains.includes('announcements') && (
@@ -571,6 +584,16 @@ export function HostApp(props: HostAppProps) {
               announcements={domains.announcements}
               canRecharge={isReady('recharge') || findSettingsPage(settingsPages, 'recharge') !== undefined}
               onRecharge={() => openPage('recharge', 'page')}
+            />
+          )}
+          {hostState.authenticated && domains && readyDomains.includes('storage') && findSettingsPage(settingsPages, 'privacy') && (
+            // 每个账号的素材文件夹是分开的，换了人重新提一次。
+            <StorageNotice
+              key={`storage:${owner ?? 'signed-out'}`}
+              storage={domains.storage}
+              quiet={openSettings !== null}
+              showToast={showToast}
+              onOpen={() => openSection('privacy')}
             />
           )}
           {closePrompt}

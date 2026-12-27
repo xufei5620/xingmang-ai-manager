@@ -125,6 +125,7 @@ export interface QueryClaudeVersionDependencies {
   cwd?: string
   timeoutMs?: number
   platform?: NodeJS.Platform
+  signal?: AbortSignal
   runVersionCommand?: (input: {
     executable: string
     argv: readonly string[]
@@ -466,6 +467,7 @@ export async function queryClaudeCliVersion(
         cwd: deps.cwd,
         timeoutMs,
         platform: deps.platform ?? process.platform,
+        signal: deps.signal,
       })
 
   const combined = `${output.stdout}\n${output.stderr}`
@@ -483,6 +485,7 @@ function runBoundedVersionProcess(input: {
   cwd?: string
   timeoutMs: number
   platform: NodeJS.Platform
+  signal?: AbortSignal
 }): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   return new Promise((resolve, reject) => {
     let stdoutBytes = 0
@@ -505,6 +508,7 @@ function runBoundedVersionProcess(input: {
         clearTimeout(timer)
         timer = undefined
       }
+      input.signal?.removeEventListener('abort', giveUp)
     }
 
     const finishError = (err: unknown) => {
@@ -572,7 +576,7 @@ function runBoundedVersionProcess(input: {
       })
     })
 
-    timer = setTimeout(() => {
+    function killAndFail(cause: string): void {
       try {
         if (input.platform === 'win32') {
           child.kill()
@@ -586,10 +590,18 @@ function runBoundedVersionProcess(input: {
         new NativeChatAdapterError(
           'PROVIDER_UNAVAILABLE',
           NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE,
-          { retryable: true, cause: 'version-check-timeout' },
+          { retryable: true, cause },
         ),
       )
-    }, input.timeoutMs)
+    }
+
+    function giveUp(): void {
+      killAndFail('version-check-stopped')
+    }
+
+    timer = setTimeout(() => killAndFail('version-check-timeout'), input.timeoutMs)
+    input.signal?.addEventListener('abort', giveUp, { once: true })
+    if (input.signal?.aborted) giveUp()
   })
 }
 
