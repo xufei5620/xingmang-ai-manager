@@ -1,0 +1,21 @@
+# 临时：核软件装工具用的公共文件夹在 Windows 上归谁、重开后为什么不认，核完就删
+name: tmp managed root owner
+on:
+  push:
+    branches: [claude/project-thread-odc615]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --registry=https://registry.npmjs.org/
+      - run: node node_modules/typescript/bin/tsc -p tsconfig.electron.json
+      - run: node e2e/tmp-managed-root-owner.mjs
