@@ -10,7 +10,7 @@ import { take } from './service-scope'
 
 vi.mock('../safe-local-data', async (load) => {
   const real = await load<typeof safeLocalData>()
-  return { ...real, writeAtomicSafeUtf8File: vi.fn(real.writeAtomicSafeUtf8File) }
+  return { ...real, writeAtomicSafeUtf8File: vi.fn(real.writeAtomicSafeUtf8File), readSafeUtf8File: vi.fn(real.readSafeUtf8File) }
 })
 
 const owner: ChatDraftOwner = { siteId: 'xm', userId: 314 }
@@ -86,6 +86,46 @@ describe('the file with unsent words', () => {
     await drafts.save(owner, { conversationId: null, text: '重新写的' })
     await drafts.flush()
     expect(await createNativeChatDrafts(root).read(owner)).toEqual([{ conversationId: null, text: '重新写的' }])
+  })
+
+  describe('while something else holds it', () => {
+    const inUse = () => Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' })
+
+    /** Another program has the file open for the next so many attempts. */
+    async function holdFile(times: number) {
+      const drafts = createNativeChatDrafts(root)
+      await drafts.save(owner, { conversationId: null, text: '上次写的' })
+      const read = vi.mocked(safeLocalData.readSafeUtf8File)
+      const real = read.getMockImplementation()!
+      let left = times
+      read.mockImplementation(async (...input) => {
+        if (left === 0) return real(...input)
+        left -= 1
+        throw inUse()
+      })
+      return () => { read.mockImplementation(real) }
+    }
+
+    it('is read a moment later', async () => {
+      const release = await holdFile(2)
+      expect(await createNativeChatDrafts(root).read(owner)).toEqual([{ conversationId: null, text: '上次写的' }])
+      release()
+    })
+
+    it('is neither taken for empty nor written over, and is read as soon as it is free', async () => {
+      const release = await holdFile(Number.POSITIVE_INFINITY)
+      const drafts = createNativeChatDrafts(root)
+      await expect(drafts.read(owner)).rejects.toThrow()
+      await expect(drafts.save(owner, { conversationId: 'talk-1', text: '新写的' })).rejects.toThrow()
+      // Neither removing a conversation nor closing the app may fail over it.
+      await drafts.forget(owner, ['talk-1'])
+      await drafts.flush()
+      expect(readSaved()).toEqual([{ conversationId: null, text: '上次写的' }])
+      release()
+      expect(await drafts.read(owner)).toEqual([{ conversationId: null, text: '上次写的' }])
+      await drafts.save(owner, { conversationId: 'talk-1', text: '新写的' })
+      expect(readSaved()).toEqual([{ conversationId: null, text: '上次写的' }, { conversationId: 'talk-1', text: '新写的' }])
+    })
   })
 
   it('says when there is no room and never keeps half of a text', async () => {
@@ -166,6 +206,19 @@ describe('unsent words in the chat service', () => {
     await chat.dispose()
     expect(readSaved(owner, base)).toEqual([{ conversationId: null, text: '自己写的，写完了' }])
     expect(readSaved(colleague, base)).toBeNull()
+  })
+
+  it('asks to come back later when they cannot be read at the moment', async () => {
+    const { chat } = fixture()
+    const read = vi.mocked(safeLocalData.readSafeUtf8File)
+    const real = read.getMockImplementation()!
+    read.mockImplementation(async (...input) => {
+      if (input[0].endsWith('drafts.json')) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+      return real(...input)
+    })
+    expect(await chat.listDrafts()).toMatchObject({ ok: false, error: { code: 'CONVERSATION_READ_FAILED', retryable: true } })
+    read.mockImplementation(real)
+    expect(take(await chat.listDrafts()).drafts).toEqual([])
   })
 
   it('has them on the disk before the next person is let in and before the app goes away', async () => {
