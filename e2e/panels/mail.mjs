@@ -63,7 +63,7 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     // 续上登录会换成新的一份，跟真的一样。
-    domains: { list: async () => ok(refusal === null ? ['mail'] : ['mail', 'appCenter']), forSession: () => ({ mail, appCenter }) },
+    domains: { list: async () => ok({ ready: refusal === null ? ['mail'] : ['mail', 'appCenter'], failed: [] }), forSession: () => ({ mail, appCenter }) },
   }
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AppCenterAppDescriptor, AppCenterAppId, AppCenterSetMyAppsInput } from '../../../core/app-center-contract'
 import type { UiResult } from '../../../core/common'
-import { appIdOfPage, attentionOf, createMyAppsSaver, openApps, sidebarIdsOf } from './app-center-model'
+import { appIdOfPage, attentionOf, createMyAppsSaver, keepFailedOpen, openApps, sidebarIdsOf } from './app-center-model'
 
 function app(appId: AppCenterAppId, inMyApps = false): AppCenterAppDescriptor {
   return {
@@ -17,6 +17,13 @@ describe('app center host model', () => {
   it('shows only apps whose page is open', () => {
     const apps = [app('chat'), app('mail'), app('compare'), app('tools')]
     expect(openApps(apps, new Set(['mail', 'history'])).map(({ appId }) => appId)).toEqual(['mail'])
+  })
+
+  it('lets a failed app be opened for its explanation, and leaves the others as reported', () => {
+    const unsupported = { status: 'unsupported-platform', reason: '当前版本暂不支持' } as const
+    const apps = [{ ...app('mail'), availability: unsupported }, { ...app('compare'), availability: unsupported }]
+    expect(keepFailedOpen(apps, new Set(['mail'])).map(({ availability }) => availability.status)).toEqual(['available', 'unsupported-platform'])
+    expect(keepFailedOpen(apps, undefined)).toEqual(apps)
   })
 
   it('says one thing per app: waiting first, then an unseen error', () => {

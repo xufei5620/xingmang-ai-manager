@@ -128,7 +128,7 @@ function installFakeBridge() {
       topup: { listTopupOrders: async () => fail('NETWORK_ERROR', '没有') },
     },
     domains: {
-      list: async () => ok(setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates']),
+      list: async () => ok({ ready: setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
         deviceData: {
           getStorageUsage: async () => ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),

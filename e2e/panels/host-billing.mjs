@@ -39,7 +39,7 @@ function installFakeBridge() {
   const api = {
     account: partly({ getSession: async () => ok(session), subscribe: listen('account') }),
     chat: partly({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), restartApp: record('restartApp', async () => ok({ restarting: true })), subscribe: quiet },
     billing: {
       getCapabilities: async () => ok({ siteId: 'xm', supportsTopup: true, supportsRedemption: true, supportsAffiliateTransfer: true, affiliateTransferFullBalanceOnly: false, supportsInvoicePortal: true, supportsSubscriptions: true, supportsSubscriptionPreference: true, supportsSubscriptionOnlinePayment: true, supportsSubscriptionBalancePurchase: true, supportedSubscriptionProviders: ['epay'] }),
       getBalance: async () => ok(snapshot()),
@@ -77,7 +77,7 @@ function installFakeBridge() {
       },
     },
     domains: {
-      list: async () => ok(setup.domains ?? ['payments', 'usage', 'invoice']),
+      list: async () => ok({ ready: setup.domains ?? ['payments', 'usage', 'invoice'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
         payments: {
           getCurrent: async () => ok(payment),
@@ -164,6 +164,24 @@ export default function register({ check, open }) {
     await payDialog(page).getByRole('button', { name: '完成' }).click()
     assert.equal(await payDialog(page).count(), 0)
     assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
+  check('a part that failed to start keeps its entry, says what to do, and still lets people pay on the website', async (page) => {
+    await openHost(page, { domains: ['usage'], failedDomains: ['payments', 'mail', 'appCenter', 'invites'] })
+    const sidebar = page.locator('.sidebar, .xm-sidebar, nav').first()
+    await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+    await page.getByRole('heading', { name: '邮件汇报暂时打不开' }).waitFor()
+    await page.getByText('请重新打开星芒，还不行请联系客服', { exact: true }).waitFor()
+    if (process.env.XINGMANG_SHOT_DIR) await page.screenshot({ path: `${process.env.XINGMANG_SHOT_DIR}/failed-page.png` })
+    // 说好了先不开放的，不在名单里，也不冒出来。
+    assert.equal(await page.getByRole('button', { name: '手机遥控' }).count(), 0)
+    await page.getByRole('button', { name: /充值/ }).first().click()
+    await settings(page).getByRole('heading', { name: '余额充值暂时打不开' }).waitFor()
+    await settings(page).getByRole('button', { name: '去官网充值' }).waitFor()
+    if (process.env.XINGMANG_SHOT_DIR) await page.waitForTimeout(400)
+    if (process.env.XINGMANG_SHOT_DIR) await page.screenshot({ path: `${process.env.XINGMANG_SHOT_DIR}/failed-settings.png` })
+    await settings(page).getByRole('button', { name: '重新打开星芒' }).click()
+    assert.equal((await called(page, 'restartApp')).length, 1)
   })
 
   check('each payment method keeps its own minimum amount', async (page) => {

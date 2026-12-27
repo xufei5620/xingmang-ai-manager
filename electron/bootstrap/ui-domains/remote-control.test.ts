@@ -192,7 +192,7 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
 describe('remote control in the 1.0 host', () => {
   it('connects, keeps the secret out of everything readable, and stays with the account', async () => {
     const fixture = createFixture()
-    expect(await fixture.offered()).toEqual({ ok: true, data: ['remoteControl'] })
+    expect(await fixture.offered()).toEqual({ ok: true, data: { ready: ['remoteControl'], failed: [] } })
     expect(await fixture.state()).toBe('not-connected')
     const connected = await fixture.connect()
     expect(connected).toMatchObject({ ok: true, data: { lease: xiaoming, feishuScanAvailable: false, credentialsSessionOnly: false } })
@@ -559,7 +559,7 @@ describe('the classic remote control and the 1.0 one', () => {
     vi.clearAllMocks()
     const classic = classicRemote(isRemoteControlOffered(isPackaged))
     const current = createFixture({ classic })
-    expect(await current.offered()).toEqual({ ok: true, data: [] })
+    expect(await current.offered()).toEqual({ ok: true, data: { ready: [], failed: [] } })
     for (const result of [await current.call('getSnapshot'), await current.connect(), await current.call('setEnabled', { channel: 'feishu', enabled: true })]) {
       expect(result).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
     }

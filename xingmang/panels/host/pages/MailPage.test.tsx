@@ -270,7 +270,7 @@ describe('mail controller', () => {
 })
 
 describe('mail page', () => {
-  const bridge = { domains: { list: async () => ok(['mail']), forSession: () => ({ mail: { getState: async () => ok(mailState), subscribe: () => () => undefined } }) as unknown as UiDomainApis } } as unknown as XingmangUiBridgeApi
+  const bridge = { domains: { list: async () => ok({ ready: ['mail'], failed: [] }), forSession: () => ({ mail: { getState: async () => ok(mailState), subscribe: () => () => undefined } }) as unknown as UiDomainApis } } as unknown as XingmangUiBridgeApi
   const signedIn = { ...createInitialHostState(), phase: 'signed-in' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
   const draw = (readyDomains: readonly string[], state: HostUiState = signedIn) => renderToStaticMarkup(<HostApp bridge={bridge} pages={[mailPage]} initialState={state} initialReadyDomains={readyDomains} initialPageId="mail" />)
 

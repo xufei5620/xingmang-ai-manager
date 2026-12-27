@@ -24,7 +24,7 @@ function installFakeHost() {
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     domains: {
-      list: async () => ok(['automations', 'settings', 'updates']),
+      list: async () => ok({ ready: ['automations', 'settings', 'updates'], failed: [] }),
       // 续上登录会换成新的一份，跟真的一样。
       forSession: (revision) => {
         if (!domainsOf.has(revision)) domainsOf.set(revision, {

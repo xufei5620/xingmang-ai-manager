@@ -16,6 +16,16 @@ export function openApps(apps: readonly AppCenterAppDescriptor[], openFeatures: 
   })
 }
 
+export function failedApps(apps: readonly AppCenterAppDescriptor[], failedFeatures: OpenFeatures | undefined): readonly AppCenterAppDescriptor[] {
+  return failedFeatures ? openApps(apps, failedFeatures) : []
+}
+
+/** 主程序说没起来的应用不可用，卡片会变成点不动的。改成点得开，去看那句说明。 */
+export function keepFailedOpen(apps: readonly AppCenterAppDescriptor[], failedFeatures: OpenFeatures | undefined): readonly AppCenterAppDescriptor[] {
+  const failed = new Set(failedApps(apps, failedFeatures))
+  return apps.map((app) => failed.has(app) ? { ...app, availability: { status: 'available', reason: null } } : app)
+}
+
 /** 卡片上只说一件事。有等客户点头的先说它，没有再说出了什么错；看过的错不再提。 */
 export function attentionOf({ pendingApprovals, recentAlerts }: Pick<AppCenterAppResumeSnapshot, 'pendingApprovals' | 'recentAlerts'>): AppAttention | undefined {
   if (pendingApprovals.length > 0) return { kind: 'waiting', count: pendingApprovals.length }

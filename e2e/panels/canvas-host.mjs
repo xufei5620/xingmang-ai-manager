@@ -83,7 +83,7 @@ function installFakeBridge() {
     },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
-      list: async () => ok(['canvas', 'closeWindow', 'storage']),
+      list: async () => ok({ ready: ['canvas', 'closeWindow', 'storage'], failed: [] }),
       forSession: () => ({
         canvas: {
           getOverview: async () => ok({ features: { image: true, video: false, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: disk.folder === 'ready', maximumNodes: 500 }),

@@ -18,9 +18,15 @@ export type UiDomainApi<TService> = {
 
 export type UiDomainApis = { readonly [TId in keyof UiDomainServices]: UiDomainApi<UiDomainServices[TId]> }
 
+export interface UiDomainNames {
+  readonly ready: readonly string[]
+  /** 该有、但这次打开没起来的。故意没开放的不在里面，界面不能替它们摆出入口。 */
+  readonly failed: readonly string[]
+}
+
 export interface UiDomainAccess {
-  /** 这次打开接好了的领域。名单里没有的，界面上不该有入口。 */
-  list(): Promise<UiResult<readonly string[]>>
+  /** 这次打开接好了的，和没起来的领域。两边都没有的，界面上不该有入口。 */
+  list(): Promise<UiResult<UiDomainNames>>
   /**
    * 拿到绑在这一次登录上的各领域。换了账号以后，用旧的这份发出去的请求一律回 `ACCOUNT_SWITCHED`，
    * 不会落到新账号上；事件也只收这一次登录的。没登录传 `null`。

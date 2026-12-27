@@ -11,7 +11,8 @@ import type { UiResult } from '../../../core/common'
 import type { UiDomainApi } from '../bridge'
 import { workLooks } from '../works/HostWork'
 import { workPageId, type WorksView } from '../works/use-works'
-import { attentionOf, createMyAppsSaver, openApps } from './app-center-model'
+import { unavailableAdvice } from '../../pages/error/FeatureUnavailable'
+import { attentionOf, createMyAppsSaver, failedApps, keepFailedOpen, openApps } from './app-center-model'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
@@ -45,7 +46,7 @@ async function importPage(api: WorksView['api'], from: 'file' | 'folder') {
   return workId === null ? { ok: false, canceled: true } as const : { ok: true, workId } as const
 }
 
-function AppCenterHostPage({ domains, openFeatures, showToast, navigate, works }: HostPageProps<'appCenter'>) {
+function AppCenterHostPage({ domains, openFeatures, failedFeatures, showToast, navigate, works, worksFailed }: HostPageProps<'appCenter'>) {
   const { appCenter } = domains
   const [apps, setApps] = useState<LoadState<readonly AppCenterAppDescriptor[]>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -103,6 +104,10 @@ function AppCenterHostPage({ domains, openFeatures, showToast, navigate, works }
     if (notice) attention[snapshot.appId] = notice
   }
 
+  // 没起来的也能点开，里面写着怎么办；这里先标出来。
+  const shownApps = apps.status !== 'ready' ? apps : { status: 'ready' as const, data: keepFailedOpen(openApps(apps.data, openFeatures), failedFeatures) }
+  for (const { appId } of failedApps(apps.status === 'ready' ? apps.data : [], failedFeatures)) attention[appId] = { kind: 'error', message: '暂时打不开' }
+
   function openApp(appId: AppCenterAppId) {
     const id = sidebarIdOf(appId)
     if (!id) return
@@ -116,14 +121,14 @@ function AppCenterHostPage({ domains, openFeatures, showToast, navigate, works }
   return (
     <AppCenterPage
       sessionRevision={0}
-      apps={apps.status === 'ready' ? { status: 'ready', data: openApps(apps.data, openFeatures) } : apps}
+      apps={shownApps}
       attention={attention}
-      works={works ? toPageWorks(works.overview) : undefined}
+      works={works ? toPageWorks(works.overview) : worksFailed ? { status: 'failed', message: `我的作品暂时打不开，${unavailableAdvice}` } : undefined}
       onReloadApps={() => {
         setApps({ status: 'loading' })
         setAttempt((count) => count + 1)
       }}
-      onReloadWorks={() => works?.reload()}
+      onReloadWorks={works ? () => works.reload() : undefined}
       onOpenApp={openApp}
       onOpenTeamwork={openFeatures.has('teamwork') ? () => navigate('teamwork') : undefined}
       onOpenWork={(workId) => navigate(workPageId(workId))}

@@ -96,7 +96,7 @@ async function installFakeHost() {
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => ok(await catalog()), setDefaultProvider: record('setDefaultProvider'),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    domains: { list: async () => ok(Object.keys(domains)), forSession: () => domains },
+    domains: { list: async () => ok({ ready: Object.keys(domains), failed: [] }), forSession: () => domains },
   }
 }
 

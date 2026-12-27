@@ -262,7 +262,7 @@ window.codeHost = {
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok(['coding']), forSession: () => ({ coding }) },
+  domains: { list: async () => ok({ ready: ['coding'], failed: [] }), forSession: () => ({ coding }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)

@@ -11,7 +11,7 @@ import * as registry from './registry'
 const signedIn = { ...createInitialHostState(), phase: 'signed-in' as const, siteId: 'xm' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
 
 function render(readyDomains: readonly string[], forSession = vi.fn((_revision: number | null) => ({ remoteControl: createSamplePhoneService().service }) as unknown as UiDomainApis)) {
-  const bridge = { domains: { list: async () => ({ ok: true, data: readyDomains }), forSession } } as unknown as XingmangUiBridgeApi
+  const bridge = { domains: { list: async () => ({ ok: true, data: { ready: readyDomains, failed: [] } }), forSession } } as unknown as XingmangUiBridgeApi
   return {
     forSession,
     html: renderToStaticMarkup(<HostApp bridge={bridge} pages={[phonePage]} initialState={signedIn} initialReadyDomains={readyDomains} initialPageId="phone" />),

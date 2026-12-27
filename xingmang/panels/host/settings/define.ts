@@ -3,7 +3,7 @@ import type { AccountDomainService, BillingDomainService } from '../../../core/i
 import type { FeatureId } from '../../app/features'
 import { settingsSectionIds, settingsSections, type SettingsSectionId } from '../../app/settings'
 import type { UiDomainApis } from '../bridge'
-import type { HostPageProps, UiDomainId } from '../pages/define'
+import { hasFailedToStart, type HostPageProps, type UiDomainId } from '../pages/define'
 import type { UnsavedWork } from '../unsaved-work'
 
 /** 从一页带到另一页的东西。只在那一页打开时用一次。 */
@@ -33,7 +33,7 @@ export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> exte
 
 export interface HostSettingsDefinition<TDomain extends UiDomainId = UiDomainId> {
   readonly section: SettingsSectionId
-  /** 要用到的领域。有一个没接通，左边就没有这一项。 */
+  /** 要用到的领域。有一个没接通，左边就没有这一项；出错没起来的，这一项留着，右边说明怎么办。 */
   readonly requires: readonly TDomain[]
   /** 只管这台电脑、跟账号没关系的，没登录、没有网络时也打得开。用到的方法在主进程那边都要是 `login: 'optional'`。 */
   readonly worksSignedOut?: boolean
@@ -54,6 +54,12 @@ export function defineSettingsPage<TDomain extends UiDomainId>(definition: HostS
 
 export function readySettingsPages(pages: Iterable<HostSettingsPage>, readyDomains: readonly string[]): HostSettingsPage[] {
   return [...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id)))
+}
+
+export function failedSettingsPages(pages: Iterable<HostSettingsPage>, readyDomains: readonly string[], failedDomains: readonly string[], explain: (section: SettingsSectionId) => ReactElement): HostSettingsPage[] {
+  return [...pages]
+    .filter(({ requires }) => hasFailedToStart(requires, readyDomains, failedDomains))
+    .map((page) => ({ ...page, render: () => explain(page.section) }))
 }
 
 /** 登录好之前能打开的那几页。 */
