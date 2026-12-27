@@ -54,7 +54,7 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
     )
     case 'failed': return (
       <>
-        {status.installed && <Button onClick={() => actions.onLaunch(tool.id)}>打开</Button>}
+        {status.installed && <Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button>}
         <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
         <span className="xm-spacer" />
         <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>
@@ -63,7 +63,7 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
     case 'not-installed': return <><Button variant="primary" onClick={() => actions.onInstall(tool.id)}>安装</Button><span className="xm-spacer" /><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
     case 'installed': return (
       <>
-        <Button onClick={() => actions.onLaunch(tool.id)}>打开</Button>
+        <Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button>
         {status.updateVersion && <Button variant="quiet" className="agents-update" title={`更新到 ${status.updateVersion}`} onClick={() => actions.onUpdate(tool.id)}>更新</Button>}
         <span className="xm-spacer" />
         <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />
@@ -92,10 +92,10 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
     case 'waiting':
     case 'running': return <CancelButton tool={tool} onCancel={actions.onCancel} />
     case 'failed': return status.installed
-      ? <><Button onClick={() => actions.onLaunch(tool.id)}>打开</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+      ? <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
       : <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
     case 'not-installed': return <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>安装</Button>
-    case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>打开</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+    case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
   }
 }
 

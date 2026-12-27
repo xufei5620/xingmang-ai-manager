@@ -605,7 +605,8 @@ export function createChatSession(options: ChatSessionOptions) {
       providerChosen = true
       update({ providerId })
       void loadDefaults(providerId)
-      void ask(() => chat.setDefaultProvider({ providerId }))
+      // 还没装的只是先看一眼，点了“安装”才由主程序记成默认。现在就记，下次打开会自己去装它。
+      if (!providerOf(providerId).installable) void ask(() => chat.setDefaultProvider({ providerId }))
     },
 
     changeHomeSelection(change: Partial<ComposerSelection>, providerId = store.getState().providerId) {

@@ -1560,6 +1560,12 @@ export function createSystemService(
     return result
   }
 
+  const harnessRuntime = createHarnessRuntimeService(context, {
+    userDataPath: serviceOptions.managerDataDirectory,
+    inspectNetworkRegion,
+    installNodeInQueue: installHarnessNodeInQueue,
+  })
+
   // 设置快照里那条「新开 Codex 对话」的提示（codex-payload-limit.ts）：只给眼下这一条，过了半小时那边自己收起。
   function codexPayloadSnapshotFields(): { codexPayloadNotice?: CodexPayloadNotice } {
     const notice = serviceOptions.codexPayloadNotice?.()
@@ -1615,11 +1621,8 @@ export function createSystemService(
     refreshNetworkLocation,
     refreshOfficialChatGptUsage,
     inspectCodexSetupStatus,
-    harnessRuntime: createHarnessRuntimeService(context, {
-      userDataPath: serviceOptions.managerDataDirectory,
-      inspectNetworkRegion,
-      installNodeInQueue: installHarnessNodeInQueue,
-    }),
+    // DeepSeek 装好也说一声：首页和「AI 智能体」页各装各的，不说的话另一页一直停在装之前的样子。
+    harnessRuntime: { ...harnessRuntime, install: (...request) => changingTools(harnessRuntime.install(...request)) },
     installNodeRuntime,
     inspectWindowsProcessor,
     restartWindows,

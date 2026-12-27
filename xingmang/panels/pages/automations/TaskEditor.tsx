@@ -136,10 +136,10 @@ export function TaskEditor(props: TaskEditorProps) {
         {restored && <span className="automations-restored">已恢复未完成的内容<button type="button" onClick={props.onClear}>清空</button></span>}
       </div>
       <div className="automations-editor-body">
-        <input className="automations-title" aria-label="任务名称" placeholder="任务名称" maxLength={titleLimit} value={draft.title} onChange={(event) => onChange({ title: event.target.value })} />
+        <input className="automations-title" aria-label="任务名称" placeholder="输入任务名称" maxLength={titleLimit} value={draft.title} onChange={(event) => onChange({ title: event.target.value })} />
         <span className="automations-label">任务内容</span>
         <div className="automations-content">
-          <textarea ref={content} aria-label="任务内容" placeholder="描述需要执行的任务" maxLength={contentLimit} value={draft.content} onChange={(event) => onChange({ content: event.target.value })} />
+          <textarea ref={content} aria-label="任务内容" placeholder="输入任务内容" maxLength={contentLimit} value={draft.content} onChange={(event) => onChange({ content: event.target.value })} />
           <div className="automations-content-tools">
             {props.folders && (folder
               ? <span className="automations-folder"><Icon name="folder" size={16} /><span title={folder.displayName}>{folder.displayName}</span><button type="button" title="移除文件夹" aria-label="移除文件夹" onClick={props.onRemoveFolder}><Icon name="x" size={14} /></button></span>

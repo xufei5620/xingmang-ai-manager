@@ -13,7 +13,7 @@ declare module '../bridge' {
 
 function doNothing() {}
 
-function AgentsHostPage({ domains, showToast, navigate }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, chat, showToast, navigate }: HostPageProps<'agents'>) {
   const { agents } = domains
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const [openToolId, setOpenToolId] = useState<string>()
@@ -73,9 +73,10 @@ function AgentsHostPage({ domains, showToast, navigate }: HostPageProps<'agents'
 
   const install = forTool((toolId) => send(agents.install({ toolIds: [toolId] })))
   const launch = forTool((toolId) => {
-    // DeepSeek 没有自己的窗口，在对话里用。
-    if (toolId === 'deepseek') navigate('home')
-    else send(agents.launch({ toolId }))
+    if (toolId !== 'deepseek') return send(agents.launch({ toolId }))
+    // DeepSeek 没有自己的窗口，在对话里用：首页选着别家时换成它。
+    chat?.selectProvider('dsh')
+    navigate('home')
   })
 
   async function saveOwnKey(toolId: AgentToolId, ownApiKey: string): Promise<string | undefined> {

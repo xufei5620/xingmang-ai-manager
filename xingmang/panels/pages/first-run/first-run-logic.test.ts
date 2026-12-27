@@ -63,6 +63,13 @@ describe('install wording', () => {
     expect(describeInstall({ status: 'authorizing' }, 'DeepSeek', 'windows').title).toBe('等待 Windows 授权')
   })
 
+  it('says why permission is needed and what happens without it', () => {
+    const { title, detail } = describeInstall({ status: 'needs-authorization' }, 'DeepSeek', 'windows')
+    expect(title).toBe('安装 DeepSeek 需要 Windows 授权')
+    expect(detail).toBe('要先装好运行环境。不安装时，仍可使用其他已安装的 AI。')
+    expect(describeInstall({ status: 'needs-authorization' }, 'DeepSeek', 'macos').title).toBe('安装 DeepSeek 需要系统授权')
+  })
+
   it('offers a retry instead of an install while a tool is only out of reach', () => {
     const view = readInstallView(installState({ phase: 'idle', retryable: true, actionHint: 'retry' }), false)
     expect(describeInstall(view!, 'DeepSeek', 'windows')).toMatchObject({ title: 'DeepSeek 暂时无法连接', actions: [{ id: 'install', label: '重试' }] })
