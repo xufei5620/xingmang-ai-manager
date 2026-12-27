@@ -1,4 +1,5 @@
-import { useLayoutEffect, useState, type RefObject } from 'react'
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { createPortal } from 'react-dom'
 import { Button } from '../../ui/controls'
 import './upgrade.css'
 
@@ -27,19 +28,28 @@ export function placeNotice(anchor: { right: number; top: number; height: number
 
 /** 老客户升级后第一次打开，告诉他原来的安装配置在哪。只出现一次，不抢正在打字的光标，也不拦后面的画面。 */
 export function UpgradeNotice({ anchor, toolCount, hasApiKey = false, onView, onDismiss }: UpgradeNoticeProps) {
-  const [place, setPlace] = useState<{ left: number; bottom: number }>()
+  const card = useRef<HTMLDivElement>(null)
+  const [place, setPlace] = useState<{ offset: ReturnType<typeof placeNotice>; inline: HTMLElement | null }>()
 
   useLayoutEffect(() => {
     const target = anchor.current
-    if (!target) return
+    if (!target || !card.current) return
     const measured = target
+    const composer = target.closest('.xm-app')?.querySelector('.home-composer')
+    // 始终按带箭头的原尺寸判断。收成一行后再量它自己，会在两种排法之间来回跳。
+    const { width, height } = card.current.getBoundingClientRect()
     function measure() {
-      const box = measured.getBoundingClientRect()
-      setPlace(placeNotice(box, window.innerHeight))
+      const offset = placeNotice(measured.getBoundingClientRect(), window.innerHeight)
+      const bottom = window.innerHeight - offset.bottom
+      const box = composer?.getBoundingClientRect()
+      const overlaps = box && offset.left < box.right && offset.left + width > box.left
+        && bottom > box.top && bottom - height < box.bottom
+      setPlace({ offset, inline: overlaps ? composer?.parentElement ?? null : null })
     }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(target)
+    if (composer) observer.observe(composer)
     window.addEventListener('resize', measure)
     return () => {
       observer.disconnect()
@@ -47,13 +57,15 @@ export function UpgradeNotice({ anchor, toolCount, hasApiKey = false, onView, on
     }
   }, [anchor])
 
-  return (
+  const inline = place?.inline
+  const notice = (
     <div
-      className="upgrade-notice"
+      ref={card}
+      className={inline ? 'upgrade-notice inline' : 'upgrade-notice'}
       role="region"
       // 看得见的人靠箭头知道“此处”是哪，听的人要念出名字。
       aria-label="安装配置已移至 AI 智能体"
-      style={place ?? { visibility: 'hidden' }}
+      style={inline ? undefined : place?.offset ?? { visibility: 'hidden' }}
       onKeyDown={(event) => {
         if (event.key !== 'Escape') return
         event.stopPropagation()
@@ -61,7 +73,7 @@ export function UpgradeNotice({ anchor, toolCount, hasApiKey = false, onView, on
       }}
     >
       <div>
-        <b>安装配置已移至此处</b>
+        <b>{inline ? '安装配置已移至 AI 智能体' : '安装配置已移至此处'}</b>
         <span>{describeKept(toolCount, hasApiKey)}</span>
       </div>
       <div className="upgrade-notice-buttons">
@@ -70,4 +82,6 @@ export function UpgradeNotice({ anchor, toolCount, hasApiKey = false, onView, on
       </div>
     </div>
   )
+  // 矮窗口里直接排在输入框下面，附件和安装进度撑高输入框时也能跟着往下走。
+  return inline ? createPortal(notice, inline) : notice
 }
