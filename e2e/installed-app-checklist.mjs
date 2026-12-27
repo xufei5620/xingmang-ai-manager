@@ -7,7 +7,7 @@
 // 账号站和模型都是假的（verify-app-fixture.cjs）。只有「装工具」那一段真连 npm 官方源和几个下载地址，
 // 所以那一段不放进随合并必过的检查里，只在手动点的那一次跑。
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import http from 'node:http'
@@ -69,7 +69,7 @@ async function describeScreen(page) {
 
 /** 运行日志本来就脱敏；只挑出错和装工具的几行。 */
 async function printLog(file) {
-  const lines = (await fs.readFile(file, 'utf8').catch(() => '')).split('\n').filter((line) => /"level":"(error|warn)"|cli\.install|agents\.|first_run|native-chat/.test(line))
+  const lines = (await fs.readFile(file, 'utf8').catch(() => '')).split('\n').filter((line) => /"level":"(error|warn)"|cli\.install|cli\.execution-mode|agents\.|first_run|native-chat/.test(line))
   for (const line of lines.slice(-60)) process.stderr.write(`日志 ${line.slice(0, 420)}\n`)
 }
 
@@ -478,6 +478,7 @@ async function canvasSection() {
       await computer.reopenAfterKill()
       page = computer.page
       await openPage(page, '无限画布')
+      assert.ok(await waitVisible(boards(page), 60_000), '等了一分钟，一张画布都没列出来')
       await boards(page).first().click()
       assert.ok(await waitVisible(page.locator('[data-node]').getByText('结果待核对')), `那一格写着：${(await readBoard(page)).join('；')}`)
       await capture(page, '结果待核对')
@@ -536,6 +537,7 @@ async function canvasSection() {
       await computer.reopenAfterKill()
       const after = computer.page
       await openPage(after, '无限画布')
+      assert.ok(await waitVisible(boards(after), 60_000), `等了一分钟，一张画布都没列出来：${oneLine(await after.evaluate(() => document.body.innerText))}`)
       const kept = []
       const total = await boards(after).count()
       for (let index = 0; index < total; index += 1) {
@@ -690,13 +692,27 @@ async function promptsSection() {
   })
 }
 
+/** 上一步装过、跑过的星芒留在公共位置的东西：写下归谁，再清掉，这样才是没装过的新电脑。 */
+async function resetSharedFolder(when, remove) {
+  if (process.platform !== 'win32' || process.env.CI !== 'true') return
+  const folder = path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'XingMangAI')
+  const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const list = `Get-Item -LiteralPath '${folder}' -ErrorAction SilentlyContinue; Get-ChildItem -LiteralPath '${folder}' -Recurse -Depth 4 -Force -ErrorAction SilentlyContinue | Select-Object -First 40`
+  const { stdout } = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `& { ${list} } | ForEach-Object { (Get-Acl -LiteralPath $_.FullName).Owner + '  ' + $_.CreationTime.ToString('HH:mm:ss') + '  ' + $_.FullName }`], { encoding: 'utf8', timeout: 60_000 })
+  process.stderr.write(`公共位置（${when}）：\n${stdout || '没有'}\n`)
+  if (remove) await fs.rm(folder, { recursive: true, force: true, maxRetries: 3 })
+}
+
 async function main() {
   await fs.mkdir(out, { recursive: true })
+  await resetSharedFolder('开始之前', true)
   if (!only || only.includes('install')) await installSection()
+  await resetSharedFolder('装完工具以后', false)
   await draftsSection()
   await canvasSection()
   await filesSection()
   if (!only || only.includes('prompts')) await promptsSection()
+  await resetSharedFolder('走完以后', false)
   const lines = results.map(({ name, passed, note }) => `- ${passed ? '过了' : '**没过**'}　${name}\n  ${note}`)
   const report = `# 照单子走一遍（${process.platform}）\n\n${lines.join('\n')}\n`
   await fs.writeFile(path.join(out, 'report.md'), report)

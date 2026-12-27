@@ -1,5 +1,6 @@
 // 「装上测」要点进界面的那几份脚本共用的一半：拿装好的 app.asar，用开发版 Electron 打开，账号站和模型都是假的。
 // 为什么不是直接点装好的那个程序，见 installed-app-walk.mjs 开头。
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import os from 'node:os'
@@ -13,6 +14,19 @@ export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.u
 export const { loginAccount, loginPassword } = require('./verify-app-fixture.cjs')
 export const greeting = '想做什么，交给星芒'
 
+/**
+ * 「新电脑」的 PowerShell 头一次用要把装着的模块全扫一遍。GitHub 的机器装了几百个，星芒查「是不是管理员」会等到超时，
+ * 就当成管理员了，跟客户的电脑走的不是一条路。先用同一个用户目录跑一次，让它把清单存好。
+ */
+function warmUpPowerShell(sandbox, userHome) {
+  if (process.platform !== 'win32') return
+  const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const env = { ...process.env, USERPROFILE: userHome, APPDATA: path.join(sandbox, 'appdata'), LOCALAPPDATA: path.join(sandbox, 'local-appdata') }
+  const startedAt = Date.now()
+  const { status } = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', 'Get-Module -ListAvailable | Out-Null; Get-Acl C:\\ | Out-Null; Get-CimInstance Win32_OperatingSystem | Out-Null'], { env, timeout: 120_000 })
+  process.stderr.write(`PowerShell 头一次：${Math.round((Date.now() - startedAt) / 1000)} 秒，退出码 ${status}\n`)
+}
+
 export async function prepareSandbox() {
   // The vault compares real paths, and macOS hands out /var/… for /private/var/….
   const sandbox = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-installed-walk-')))
@@ -22,12 +36,7 @@ export async function prepareSandbox() {
   await fs.mkdir(workspace, { recursive: true })
   await fs.mkdir(userData)
   await fs.mkdir(path.join(userHome, 'Desktop'))
-  // 「新电脑」的 PowerShell 没有模块清单缓存，GitHub 的机器装了几百个模块，每次重扫要十几秒，
-  // 星芒查「是不是管理员」会等到超时。把机器原有的缓存带过来，跟客户的电脑一样快。
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    const cache = path.join('Microsoft', 'Windows', 'PowerShell')
-    await fs.cp(path.join(process.env.LOCALAPPDATA, cache), path.join(sandbox, 'local-appdata', cache), { recursive: true }).catch(() => undefined)
-  }
+  warmUpPowerShell(sandbox, userHome)
   await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({
     version: 2, workspace, theme: 'light', closeBehavior: 'tray', checkUpdatesOnStartup: false,
     runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true,
