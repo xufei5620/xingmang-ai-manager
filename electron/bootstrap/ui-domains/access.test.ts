@@ -86,6 +86,12 @@ describe('access domain', () => {
     // 站点给账号自己那个分组的说明就是这几个字，不管分组叫什么。
     await expect(labelsOf([['default', 'User group'], ['图片模型', '仅图片']])).resolves.toEqual(['默认模型', '仅图片'])
     await expect(labelsOf([['member', '用户分组'], ['GPT', 'User group']])).resolves.toEqual(['默认模型', 'GPT 模型'])
+    // 说明里还写了别的，或者名字对得上两家、是专做图片视频的，都照原样，免得选错。
+    await expect(labelsOf([['gpt-image', 'Image only']])).resolves.toEqual(['Image only'])
+    await expect(labelsOf([['GPT', 'GPT for teams']])).resolves.toEqual(['GPT for teams'])
+    await expect(labelsOf([['claude-gpt', '']])).resolves.toEqual(['claude-gpt'])
+    await expect(labelsOf([['gpt-image', '']])).resolves.toEqual(['gpt-image'])
+    await expect(labelsOf([['default', 'Default group']])).resolves.toEqual(['默认模型'])
     await expect(labelsOf([['somewhere-else', '']])).resolves.toEqual(['somewhere-else'])
   })
 
