@@ -241,6 +241,62 @@ describe('words that were not sent', () => {
     session.setHomeText('又满了')
     await settle()
     expect(notes).toEqual([said, said])
+    // 清掉一段不用占地方，不算又写得进去了。
+    saveDraft.mockResolvedValue(uiOk({ kept: true }))
+    session.setText('talk-1', '')
+    await settle()
+    saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'not-written' }))
+    session.setHomeText('还是满的')
+    await settle()
+    expect(notes).toEqual([said, said])
+  })
+
+  it('stop holding the window open once a later try has written them down', async () => {
+    vi.useFakeTimers()
+    try {
+      const { session, handed, saveDraft, notes } = await openWithDrafts()
+      saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'not-written' }))
+      session.setHomeText('写了一半')
+      await settle()
+      expect(session.hasUnsentWords()).toBe(true)
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(handed).toHaveLength(2)
+      expect(session.hasUnsentWords()).toBe(true)
+      saveDraft.mockResolvedValue(uiOk({ kept: true }))
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(handed).toEqual(Array(3).fill({ conversationId: null, text: '写了一半' }))
+      expect(session.hasUnsentWords()).toBe(false)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(handed).toHaveLength(3)
+      expect(notes).toHaveLength(1)
+
+      saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'not-written' }))
+      session.setHomeText('又写了一半')
+      await settle()
+      session.signIn(null)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(handed, 'nobody is signed in any more').toHaveLength(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('say nothing about the disk right after a message was sent, unless something else is still unsent', async () => {
+    const { session, notes, saveDraft, stored, sendMessage } = await openWithDrafts()
+    for (const id of ['talk-1', 'talk-2']) stored.set(id, createFakeConversation(id))
+    session.open('talk-1')
+    session.open('talk-2')
+    await settle()
+    session.setText('talk-1', '发出去的一句')
+    await settle()
+    saveDraft.mockResolvedValue(uiOk({ kept: false, problem: 'not-written' }))
+    sendMessage.mockReturnValueOnce(new Promise(() => undefined))
+    session.send('talk-1')
+    await settle()
+    expect(notes).toEqual([])
+    session.setText('talk-2', '另一句')
+    await settle()
+    expect(notes).toEqual(['没发出去的文字没能存到电脑上，退出账号或关闭星芒后不会保留，请检查磁盘空间'])
   })
 
   it('are asked for again while they cannot be read, and nothing is handed over that would replace them', async () => {
@@ -252,12 +308,13 @@ describe('words that were not sent', () => {
       await vi.advanceTimersByTimeAsync(100)
       const { session, handed, notes } = await opening
       session.setHomeText('刚写的')
+      expect(notes).toEqual([])
       await vi.advanceTimersByTimeAsync(2_000)
       expect(listDrafts).toHaveBeenCalledTimes(2)
       expect(handed).toEqual([])
       expect(session.hasUnsentWords()).toBe(true)
-      expect(notes).toEqual([])
-      // 一直读不到，说一次，接着试。
+      expect(notes).toHaveLength(1)
+      // 第二次还读不到就说：这时候关了软件，刚写的就没了。说一次，接着试。
       await vi.advanceTimersByTimeAsync(120_000)
       expect(notes).toEqual(['上次没发出去的文字暂时读不出来，现在写的在退出账号或关闭星芒后不会保留'])
       const asked = listDrafts.mock.calls.length
@@ -369,6 +426,23 @@ describe('words that were not sent', () => {
       session.dismissMissing('talk-2')
       expect(view('talk-2')?.missing ?? []).toEqual([])
       expect(handed).toEqual([{ conversationId: 'talk-2', text: '接着问' }])
+    })
+
+    it('are known again by a name too long to be written down in full', async () => {
+      const long = `${'很长的文件名'.repeat(30)}.csv`
+      const { session, handed } = await openWithChoices([], {
+        selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: long, kind: 'text', sizeBytes: 1 }] } as never),
+      })
+      session.setHomeText('整理')
+      await session.addAttachments(null, 'dialog')
+      const kept = handed.at(-1)!
+      expect(kept.extras).toEqual([{ kind: 'attachment', name: long.slice(0, 120) }])
+      const again = await openWithChoices([kept], {
+        selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a2', name: long, kind: 'text', sizeBytes: 1 }] } as never),
+      })
+      expect(again.session.getState().homeMissing).toEqual(kept.extras)
+      await again.session.addAttachments(null, 'dialog')
+      expect(again.session.getState().homeMissing).toEqual([])
     })
 
     it('are of no interest once the words are sent or deleted', async () => {
