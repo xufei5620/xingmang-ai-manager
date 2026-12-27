@@ -15,10 +15,12 @@ export const macosFolderAccessHintLines = {
     '无法进入该文件夹：文件夹可能已被移动或删除，也可能是 Mac 未允许「终端」访问。',
     '如文件夹仍存在，请打开「系统设置 → 隐私与安全性 → 文件和文件夹」，在「终端」下开启项目所在的位置（「文稿」「桌面」或「下载」）；如文件夹已不存在，请返回星芒重新选择文件夹。',
   ],
-  unreadable: [
-    '无法读取该文件夹中的文件：Mac 未允许「终端」访问。',
-    '请打开「系统设置 → 隐私与安全性 → 文件和文件夹」，在「终端」下开启项目所在的位置（「文稿」「桌面」或「下载」），再返回星芒点击「打开」。',
-  ],
+  get unreadable() {
+    return [
+      '无法读取该文件夹中的文件：Mac 未允许「终端」访问。',
+      `请打开「系统设置 → 隐私与安全性 → 文件和文件夹」，在「终端」下开启项目所在的位置（「文稿」「桌面」或「下载」），再返回星芒${uiPageNames().openAgain}。`,
+    ]
+  },
 } as const
 
 // Linux 的命令窗口在启动脚本跑完时会跟着关掉（各家终端默认如此），上面那两行一闪就没了，
@@ -26,7 +28,8 @@ export const macosFolderAccessHintLines = {
 export const cliCloseWindowPrompt = '按回车键关闭此窗口。'
 
 // Linux 上命令窗口进不去项目文件夹时（被移走、删掉，或当前账号没权限），替掉 sh 那句英文。
+// 载入时就照正在用的界面定下来，同 account-key-quota.ts。
 export const linuxFolderAccessHintLines = [
   '无法进入该文件夹：文件夹可能已被移动或删除，也可能是当前系统用户没有访问权限。',
-  '请返回星芒重新选择文件夹，再点击「打开」。',
+  `${uiPageNames().changeFolder}，再${uiPageNames().openAgain}。`,
 ] as const
