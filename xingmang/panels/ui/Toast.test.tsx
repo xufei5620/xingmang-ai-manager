@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { dismissToast, receiveToast, shortenQuotedNames, Toast, type ToastLine } from './Toast'
+import { dismissToast, emptyToastLine, receiveToast, shortenQuotedNames, Toast } from './Toast'
 
 const longName = `${'第三季度各门店销售明细汇总'.repeat(8)}.xlsx`
 
@@ -18,21 +18,27 @@ describe('Toast', () => {
   it('never cuts an emoji in half', () => {
     expect(shortenQuotedNames(`“${'😀'.repeat(41)}”`)).toBe(`“${'😀'.repeat(24)}…${'😀'.repeat(12)}”`)
   })
-  it('keeps an undo until it goes away, then shows the message that came meanwhile', () => {
+
+  it('keeps an undo until it goes away, then shows what came meanwhile one after the other', () => {
     const undo = { key: 1, text: '画布已删除', actionLabel: '撤销' }
     const first = { key: 2, text: '没有存上' }
-    const last = { key: 3, text: '没有读到' }
-    const line = [undo, first, last].reduce<ToastLine>(receiveToast, {})
-    expect(line).toEqual({ shown: undo, waiting: last })
-    expect(dismissToast(line)).toEqual({ shown: last })
-    expect(dismissToast(dismissToast(line))).toEqual({ shown: undefined })
+    const second = { key: 3, text: '没有读到' }
+    const line = [undo, first, second, { key: 4, text: '没有存上' }].reduce(receiveToast, emptyToastLine)
+    expect(line).toEqual({ shown: undo, waiting: [first, second] })
+    const next = dismissToast(line)
+    expect(next).toEqual({ shown: first, waiting: [second] })
+    const last = { key: 5, text: '已保存' }
+    expect(receiveToast(next, last)).toEqual({ shown: first, waiting: [second, last] })
+    expect(dismissToast(dismissToast(next))).toEqual(emptyToastLine)
   })
 
   it('shows anything newer at once when nothing would be lost', () => {
     const saved = { key: 1, text: '已保存' }
-    const undo = { key: 2, text: '已删除', actionLabel: '撤销' }
-    const newerUndo = { key: 3, text: '画布已删除', actionLabel: '撤销' }
-    expect([saved, undo].reduce<ToastLine>(receiveToast, {}).shown).toBe(undo)
-    expect([undo, newerUndo].reduce<ToastLine>(receiveToast, {}).shown).toBe(newerUndo)
+    const copied = { key: 2, text: '已复制' }
+    const undo = { key: 3, text: '已删除', actionLabel: '撤销' }
+    const newerUndo = { key: 4, text: '画布已删除', actionLabel: '撤销' }
+    expect([saved, copied].reduce(receiveToast, emptyToastLine)).toEqual({ shown: copied, waiting: [] })
+    expect([saved, undo].reduce(receiveToast, emptyToastLine).shown).toBe(undo)
+    expect([undo, newerUndo].reduce(receiveToast, emptyToastLine).shown).toBe(newerUndo)
   })
 })
