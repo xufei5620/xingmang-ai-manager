@@ -126,6 +126,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
             <span key={chip.key}>
               <Icon name={chip.icon} size={15} />
               <span className="xm-nowrap">{chip.label}</span>
+              {chip.problem !== undefined && <em>{chip.problem}</em>}
               <button type="button" title="移除" aria-label={`移除 ${chip.label}`} onClick={() => removeChip(chip)}><Icon name="x" size={13} /></button>
             </span>
           ))}
@@ -179,6 +180,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
                 folderId={props.folderId}
                 skills={props.skills}
                 chosenSkillIds={props.chosenSkillIds}
+                skillMenu={props.skillMenu}
                 desktopControl={props.desktopControl}
                 planMode={provider.planModeLabel === undefined ? undefined : { label: provider.planModeLabel, enabled: Boolean(selection.planMode), onChange: (planMode) => props.onSelectionChange({ planMode }) }}
                 onUpload={onUpload && (() => act(onUpload))}

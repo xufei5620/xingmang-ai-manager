@@ -46,6 +46,15 @@ export interface SkillsOverview {
   readonly hasTools: boolean
 }
 
+/** 对话里能选的一个技能。名字和说明是写技能的人写的，当普通文字显示。 */
+export interface SkillForChat {
+  /** 随消息一起发的就是它，见 ChatSendMessageInput.skillIds。 */
+  readonly id: string
+  readonly name: string
+  /** 没写说明的是空的。 */
+  readonly summary: string
+}
+
 export type SkillsErrorCode = 'NOT_FOUND' | 'BUSY' | 'NO_TOOL' | 'FAILED'
 
 export type SkillsDomainEvent =
@@ -56,6 +65,8 @@ export type SkillsDomainEvent =
 export interface SkillsDomainService {
   /** 马上回手上有的；第一次会顺便去读，读完走 changed。 */
   getOverview(): Promise<UiResult<SkillsOverview, SkillsErrorCode>>
+  /** 客户自己装的、开着的技能里，这个 AI 在对话里用得了的。每次都现读一遍。 */
+  listForChat(input: { readonly providerId: string }): Promise<UiResult<{ readonly skills: readonly SkillForChat[] }, SkillsErrorCode>>
   /** 重新去读三个工具里装了什么，读完走 changed。 */
   refresh(): Promise<UiResult<{ readonly started: true }, SkillsErrorCode>>
   /** 登记好就回，做完走 finished。started 为 false 表示客户没选文件夹。 */

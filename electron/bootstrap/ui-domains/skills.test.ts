@@ -9,7 +9,7 @@ import type { ProviderExtensionItem, ProviderExtensionMutation, ProviderExtensio
 import type { SkillsDomainEvent, SkillsOverview } from '../../ui-bridge/core/skills-contract'
 import { skillsDomain } from '../../ui-bridge/domains/skills'
 import { createDomainFixture, deferred } from './domain-fixture.test-support'
-import { createSkillsRuntime, describeSkillFailure, isTooBroadFolder, type SkillsDependencies } from './skills'
+import { createSkillsRuntime, describeSkillFailure, isTooBroadFolder, listSkillsForChat, type SkillsDependencies } from './skills'
 import { buildSkillsTable, summarizeToolResults } from './skills-model'
 
 vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {}, app: {}, dialog: {} }))
@@ -140,6 +140,41 @@ describe('skills table', () => {
     expect(summarizeToolResults(['claude'], [], words)).toEqual({ ok: true, message: '已添加' })
     expect(summarizeToolResults([], ['codex'], words)).toEqual({ ok: false, message: '没有成功' })
     expect(summarizeToolResults(['claude'], ['codex', 'grok'], words)).toEqual({ ok: false, message: 'Claude Code 已完成，Codex、Grok 没有成功，请稍后再试' })
+  })
+})
+
+describe('skills for a conversation', () => {
+  const mine = (name: string, overrides: Partial<SkillDto> = {}): SkillDto => ({ ...nativeSkill, id: `/skills/${name}`, path: `/skills/${name}/SKILL.md`, name, ...overrides })
+
+  it('lists what the customer installed and turned on, once each, as plain words without a place', () => {
+    const listed = listSkillsForChat([
+      mine('周报整理', { description: '  第一行\n第二行\u202e\u0007 ' }),
+      mine('周报整理', { path: '/other/SKILL.md', description: '另一份' }),
+      mine('off', { enabled: false }),
+      mine('built-in', { scope: 'system', managed: false }),
+      mine('of-a-project', { scope: 'repo' }),
+      mine('a\nb'),
+      mine('../up'),
+      mine('long', { description: '🙂'.repeat(500) }),
+      mine('silent', { description: '' }),
+    ])
+    expect(listed.map(({ id, name, summary }) => [id, name, summary])).toEqual([
+      ['周报整理', '周报整理', '第一行 第二行'], ['long', 'long', '🙂'.repeat(200)], ['silent', 'silent', ''],
+    ])
+    expect(JSON.stringify(listed)).not.toContain('SKILL.md')
+  })
+
+  it('reads the list anew every time, only for Codex, and says when it cannot', async () => {
+    const fixture = createFixture()
+    expect(await fixture.call('listForChat', { providerId: 'codex' })).toEqual({ ok: true, data: { skills: [{ id: 'report', name: 'report', summary: '写周报' }] } })
+    fixture.codex.listSkills.mockResolvedValueOnce([])
+    expect(await fixture.call('listForChat', { providerId: 'codex' })).toEqual({ ok: true, data: { skills: [] } })
+    fixture.codex.listSkills.mockRejectedValueOnce(new Error('EACCES C:\\private'))
+    expect(await fixture.call('listForChat', { providerId: 'codex' })).toEqual({ ok: false, error: { code: 'FAILED', customerMessage: '技能没有读到，请稍后重试', retryable: true } })
+    fixture.codex.listSkills.mockClear()
+    expect(await fixture.call('listForChat', { providerId: 'claude' })).toMatchObject({ ok: false, error: { code: 'NO_TOOL' } })
+    expect(await fixture.call('listForChat', {})).toMatchObject({ ok: false })
+    expect(fixture.codex.listSkills).not.toHaveBeenCalled()
   })
 })
 

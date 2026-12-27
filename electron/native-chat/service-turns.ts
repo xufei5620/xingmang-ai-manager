@@ -356,6 +356,7 @@ function begin(
     const { providerId, projectPath } = record
     const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath)))
     check()
+    if (input.skillIds && !options.skillSupport.supported) reject('SKILL_UNSUPPORTED')
     const selection = preferences(options, scope.now())
     const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
     log = journal(store, scope, lease, room, request, selection, extras.keepPermission)
@@ -406,6 +407,7 @@ function begin(
       userMessage: {
         turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: scope.now(), status: 'completed',
         ...(request.attachmentIds.length ? { attachments: attachments.slice(-request.attachmentIds.length) } : {}),
+        ...(input.skillIds ? { skillIds: input.skillIds } : {}),
       },
     })
     prompts = createNativeChatPrompts({
@@ -428,7 +430,7 @@ function begin(
     unsubscribe = guard.subscribe(receive)
     dispatched = true
     stepStartedAt = performance.now()
-    const response = await guard.sendMessage({ ...params, nativeSessionId: sessionId, requestId, text: input.text, ...(attachments.length ? { attachments } : {}) })
+    const response = await guard.sendMessage({ ...params, nativeSessionId: sessionId, requestId, text: input.text, ...(attachments.length ? { attachments } : {}), ...(input.skillIds ? { skillIds: input.skillIds } : {}) })
     if (!response.ok || !response.data.accepted) {
       // A tool can disconnect after executing an action but before its RPC returns.
       if (!terminal || !stream.hasProgress()) {

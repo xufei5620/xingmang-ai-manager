@@ -111,6 +111,7 @@ export function toComposerProvider(option: ChatProviderOption): ComposerProvider
     permissions: listPermissions(option),
     ...(option.availability === 'ready' ? {} : { stateLabel: stateLabels[option.availability] ?? '暂不可用', unavailable: true }),
     ...(option.fastModeSupport.supported ? { fastMode: option.id === 'codex' ? { label: '速度', style: 'segmented' as const } : { label: '快速模式', style: 'switch' as const } } : {}),
+    ...(option.skillSupport.supported ? { usesSkills: { max: option.skillSupport.maxSkillsPerMessage } } : {}),
     ...(option.id !== 'claude' && supportsPlan(option) ? { planModeLabel: '先制定计划，确认后执行' } : {}),
   }
 }

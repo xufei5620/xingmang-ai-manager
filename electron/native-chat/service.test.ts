@@ -69,6 +69,65 @@ describe('M1-27 native chat service', () => {
     expect(f.operations[0].getCalls().sendMessage).toMatchObject([{ requestId: 'first', permissionMode: 'ask' }])
   })
 
+  it('opens a folder that was just chosen, only by its number, and never passes the reason of the system on', async () => {
+    const f = fixture()
+    const { chooseFolder, openFolder } = { chooseFolder: async () => f.root, openFolder: vi.fn(async (_: string) => {}) }
+    const chat = f.build({ chooseFolder, openFolder })
+    const { folderId } = take(await chat.selectProjectFolder()).folder!
+    const opened = await chat.openProjectFolder({ folderId })
+    expect(opened).toEqual({ ok: true, data: { opened: true } })
+    expect(openFolder.mock.calls).toEqual([[f.root]])
+    openFolder.mockRejectedValueOnce(new Error('Failed to open C:\\private'))
+    expect(await chat.openProjectFolder({ folderId })).toMatchObject({ ok: false, error: { customerMessage: '文件夹没有打开，请重试。' } })
+    openFolder.mockClear()
+    for (const input of [{ folderId: 'another' }, { folderId: f.root }, { folderId, path: f.root }, {}]) {
+      expect(await chat.openProjectFolder(input as never), JSON.stringify(input)).toMatchObject({ ok: false })
+    }
+    expect(openFolder).not.toHaveBeenCalled()
+    expect(await f.chat.openProjectFolder({ folderId })).toMatchObject({ error: { code: 'UNSUPPORTED' } })
+  })
+
+  it('passes chosen skills on once and shows them with the message', async () => {
+    const f = fixture()
+    const id = await f.create()
+    const request = { ...f.input(id), skillIds: ['周报整理', 'PDF 处理'] }
+    const [sent, again, changed] = await Promise.all([f.chat.sendMessage(request), f.chat.sendMessage(request), f.chat.sendMessage({ ...request, skillIds: ['周报整理'] })])
+    expect(sent).toMatchObject({ ok: true })
+    expect(again).toEqual(sent)
+    expect(changed).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    await f.idle()
+    expect(f.operations[0].getCalls().sendMessage).toMatchObject([{ text: request.text, skillIds: request.skillIds }])
+    expect((await f.read(id)).messages[0]).toMatchObject({ content: request.text, skillIds: request.skillIds })
+    expect(f.beginTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it('never sends without the skills instead: a bad name, too many, or a tool that cannot use them', async () => {
+    const f = fixture()
+    const id = await f.create()
+    for (const skillIds of [['../bad'], ['a', 'a'], ['a\nb'], Array.from({ length: 9 }, (_, i) => `skill-${i}`), 'code-review']) {
+      expect(await f.chat.sendMessage({ ...f.input(id), skillIds } as never), JSON.stringify(skillIds)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    for (const provider of ['claude', 'dsh'] as const) {
+      const other = await f.create(provider)
+      expect(await f.chat.sendMessage({ ...f.input(other), skillIds: ['code-review'] })).toMatchObject({ ok: false, error: { code: 'SKILL_UNSUPPORTED' } })
+    }
+    expect(f.operations).toHaveLength(0)
+  })
+
+  it('can send the same words again after a skill was not found any more', async () => {
+    let missing = true
+    const f = fixture({ async onSendMessage() { if (missing) throw new NativeChatAdapterError('SKILL_UNAVAILABLE', 'private-raw') } })
+    f.hasForwarded.mockReturnValue(false)
+    const id = await f.create()
+    const refused = await f.chat.sendMessage({ ...f.input(id), skillIds: ['周报整理'] })
+    expect(refused).toMatchObject({ ok: false, error: { code: 'SKILL_UNAVAILABLE', customerMessage: '没有找到所选的技能，可能已被移除、停用或改名。这条消息没有发出去，请重新选择技能。' } })
+    expect((await f.store.read(account)).conversations[0].receipts).toEqual([])
+    missing = false
+    take(await f.send(id, 'second'))
+    await f.idle()
+    expect((await f.read(id)).messages[0]).not.toHaveProperty('skillIds')
+  })
+
   it('refuses an ambiguous receipt after a crash and does not create a second worker', async () => {
     const f = fixture()
     const id = await f.create()

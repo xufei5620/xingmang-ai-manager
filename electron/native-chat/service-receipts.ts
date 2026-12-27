@@ -7,6 +7,7 @@ import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, Servic
 import type { ChatRoom } from './service-rooms'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
 import { previewOf, titleOf } from './service-text'
+import { isPlainSkillName, maxSkillsPerMessage } from './skill-names'
 
 export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
 
@@ -30,8 +31,9 @@ export function submission(value: ChatSendMessageInput, extra?: string): Submiss
   if (new Set(attachmentIds).size !== attachmentIds.length) reject('INVALID_INPUT')
   if (value.skillIds !== undefined) {
     if (!Array.isArray(value.skillIds)) reject('INVALID_INPUT')
-    if (value.skillIds.length) reject('SKILL_UNSUPPORTED')
+    if (value.skillIds.length > maxSkillsPerMessage || !value.skillIds.every(isPlainSkillName) || new Set(value.skillIds).size !== value.skillIds.length) reject('INVALID_INPUT')
   }
+  const skillIds = value.skillIds?.length ? [...value.skillIds] : undefined
   const { modelId, permissionMode, interactionMode, reasoningEffort, fastMode } = value
   for (const field of [modelId, permissionMode, interactionMode]) {
     if (field !== undefined && (typeof field !== 'string' || !field || field.length > 256)) reject('INVALID_INPUT')
@@ -45,10 +47,11 @@ export function submission(value: ChatSendMessageInput, extra?: string): Submiss
     text: value.text, modelId, reasoningEffort, permissionMode, interactionMode, fastMode,
   }
   const hash = createHash('sha256').update(JSON.stringify(input))
-  // A message without files keeps the fingerprint it always had.
+  // A message without files or skills keeps the fingerprint it always had.
   if (attachmentIds.length) hash.update('\0files' + JSON.stringify(attachmentIds))
+  if (skillIds) hash.update('\0skills' + JSON.stringify(skillIds))
   if (extra) hash.update('\0' + extra)
-  return { input, digest: hash.digest('hex'), attachmentIds }
+  return { input: { ...input, ...(skillIds ? { skillIds } : {}) }, digest: hash.digest('hex'), attachmentIds }
 }
 
 // Apart from every ordinary refusal: the message may or may not have reached

@@ -107,6 +107,7 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:chat.selectAttachments': [{ source: 'dialog', providerId: 'claude', allowedKinds: ['image', 'text'] }],
   'xingmang-ui:chat.removeAttachment': [{ attachmentId: 'att-1', conversationId: 'conv-1' }],
   'xingmang-ui:chat.selectProjectFolder': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.openProjectFolder': [{ folderId: 'folder-1' }],
   'xingmang-ui:chat.listConversations': [{ providerId: 'claude', limit: 20 }],
   'xingmang-ui:chat.getConversation': [{ conversationId: 'conv-1' }],
   'xingmang-ui:chat.getFileChangeDiff': [{ conversationId: 'conv-1', changeId: 'change-1' }],
@@ -264,6 +265,7 @@ function createBridgeFixture(overrides?: {
     selectAttachments: okAsync() as never,
     removeAttachment: okAsync() as never,
     selectProjectFolder: okAsync() as never,
+    openProjectFolder: okAsync() as never,
     listConversations: okAsync() as never,
     getConversation: okAsync() as never,
     getFileChangeDiff: okAsync() as never,
@@ -366,14 +368,14 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 8 window and 6 recovery methods (85 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 8 window and 6 recovery methods (86 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(85)
+    expect(registeredChannels).toHaveLength(86)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
       'xingmang-ui:recovery.exportReport',
@@ -404,7 +406,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(85)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(86)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)

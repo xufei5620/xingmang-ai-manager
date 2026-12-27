@@ -34,6 +34,11 @@ const iconsByExtension: Readonly<Record<string, IconName>> = {
   zip: 'package', rar: 'package', '7z': 'package', gz: 'package', tar: 'package',
 }
 
+/** 客户那句话上面的一格：这句话带了哪个技能。 */
+export function toSkillBubble(skillId: string): { key: string; name: string; icon: IconName } {
+  return { key: `skill:${skillId}`, name: skillId, icon: 'wand-sparkles' }
+}
+
 export function iconForFile(name: string): IconName {
   const dot = name.lastIndexOf('.')
   const extension = dot > 0 ? name.slice(dot + 1).toLowerCase() : ''

@@ -13,6 +13,7 @@ import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
+import { buildSkillProps } from './skill-props'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
 
 export interface HostHomeProps {
@@ -32,6 +33,9 @@ export interface HostHomeProps {
   /** 去看装好之前就点了发送的那一条。 */
   onOpenPending(): void
   onOpenTeamwork(conversationId: string): void
+  /** 去安装、配置 AI 的那一页。 */
+  onOpenAgents(): void
+  onOpenSkills(): void
   onNotify(text: string): void
 }
 
@@ -56,7 +60,7 @@ function readImage(file: File): Promise<string | undefined> {
   })
 }
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
@@ -79,6 +83,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
   }
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
+
+  const { block: skillBlock, ...skillProps } = buildSkillProps({
+    chat, state, provider, conversationId: null, onOpenAgents, onOpenSkills,
+    // 菜单不关，换好以后直接就能选。
+    switchTo: { label: (name) => `换用 ${name}`, onSelect: (id) => { chat.selectProvider(id); void chat.loadSkills(id) } },
+  })
 
   async function send() {
     if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
@@ -104,6 +114,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
       recentWorks={[]}
       composer={{
         ...unfinishedComposerProps,
+        ...skillProps,
         teamworkEnabled,
         onTeamworkChange: setTeamworkEnabled,
         text: homeText,
@@ -116,7 +127,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         selection: toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId] ?? defaultNotice),
         folders,
         folderId,
-        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined),
+        sendBlockedBy: blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (homeAttachments.length > 0 ? attachmentBlock : undefined) ?? (teamworkEnabled && state.homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : skillBlock),
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
@@ -132,6 +143,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, startT
         onSend: () => void send(),
         onFolderChange: chat.selectFolder,
         onBrowseFolder: () => void chat.browseFolder(),
+        onOpenFolder: (id) => void chat.openFolder(id),
       }}
       onHeroChange={onHeroChange}
       onHeroUpload={(file) => {

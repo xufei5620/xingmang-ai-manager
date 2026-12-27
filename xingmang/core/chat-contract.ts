@@ -734,6 +734,8 @@ export type ChatErrorCode =
   | 'ATTACHMENT_LIMIT_EXCEEDED'
   | 'ATTACHMENT_NOT_FOUND'
   | 'SKILL_UNSUPPORTED'
+  /** 选好的技能在发送之前被移除、停用或改名了。这一条没有发出去，也没有扣费。 */
+  | 'SKILL_UNAVAILABLE'
   | 'CONVERSATION_NOT_FOUND'
   | 'CONVERSATION_READ_FAILED'
   /** 本机的对话列表打不开。原样留着，客户可以用 `resetConversationRecords` 保留旧文件、重新开始。 */
@@ -1166,6 +1168,8 @@ export interface ChatDomainService {
   selectProjectFolder(
     input?: ChatSelectProjectFolderInput,
   ): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
+  /** 在系统的文件管理器里打开客户选好的文件夹。只收编号，位置由主程序自己找，也不还给界面。 */
+  openProjectFolder(input: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
   listConversations(input?: {
     readonly providerId?: string
     readonly cursor?: string

@@ -32,7 +32,7 @@ function startTimer(callback: () => void, delayMs: number): () => void {
 
 type View = { readonly section: CodeSectionId } | { readonly projectId: string }
 
-interface CellProps extends Pick<HostConversationProps, 'chat' | 'state' | 'conversationId' | 'openFeatures' | 'onNewConversation' | 'onRecharge' | 'onSignIn' | 'onOpenAgents' | 'onOpenFolder' | 'onNotify'> {
+interface CellProps extends Pick<HostConversationProps, 'chat' | 'state' | 'conversationId' | 'openFeatures' | 'onNewConversation' | 'onRecharge' | 'onSignIn' | 'onOpenAgents' | 'onOpenSkills' | 'onUseProvider' | 'onOpenFolder' | 'onNotify'> {
   readonly code: CodeSession
   readonly opened: CodeSessionState['opened'][string] | undefined
   readonly projectId: string
@@ -190,6 +190,11 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
             onRecharge={() => navigate('recharge')}
             onSignIn={() => notify(signInHint)}
             onOpenAgents={() => navigate('agents')}
+            onOpenSkills={() => navigate('skills')}
+            onUseProvider={(providerId) => {
+              const tool = tools.find(({ id }) => toProviderId(id) === providerId)
+              if (tool) void start(project.id, tool.id)
+            }}
             onOpenFolder={() => void code.openFolder(project.id)}
             onNotify={notify}
           />

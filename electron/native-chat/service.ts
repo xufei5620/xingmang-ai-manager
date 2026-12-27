@@ -90,6 +90,8 @@ export interface NativeChatService extends ChatDomainService {
 interface Host {
   currentLease(): UiAccountLease | null
   chooseFolder(): Promise<string | null>
+  /** Shows a folder in the file manager of the system. */
+  openFolder?(directory: string, windowsExecutionMode?: NativeChatRuntimeDependencies['windowsExecutionMode']): Promise<void>
   /** Shows the save dialog and writes the file. False if the customer changed their mind. */
   saveExport?(fileName: string, markdown: string): Promise<boolean>
   /** Without it no files can be added to a message. */
@@ -146,6 +148,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
   }).read(input)
   return createChatDomain({
     currentLease: options.currentLease, chooseFolder: options.chooseFolder, saveExport: options.saveExport,
+    openFolder: options.openFolder && (directory => options.openFolder!(directory, options.windowsExecutionMode)),
     attachments: options.attachments, history,
     questions: createNativeChatQuestionLog(options.hidden ? hiddenRoot : root), homeFolder: userHome,
     // Where a program of lower trust could edit the records, only a fresh
@@ -270,6 +273,17 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
     selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods,
+    openProjectFolder: input => scope.scoped(async lease => {
+      checkFields(input, ['folderId'])
+      if (!deps.openFolder) reject('UNSUPPORTED')
+      const directory = take(folders.locate(lease, validId(input.folderId) ? input.folderId : reject('INVALID_INPUT')))
+      try {
+        await deps.openFolder(directory)
+      } catch {
+        reject('BACKEND_GUARD_BLOCKED', '文件夹没有打开，请重试。')
+      }
+      return { opened: true as const }
+    }),
     exportConversation: input => scope.scoped(async lease => {
       checkFields(input, ['conversationId'])
       if (!deps.saveExport) reject('UNSUPPORTED')
