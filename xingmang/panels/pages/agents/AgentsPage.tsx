@@ -29,7 +29,7 @@ const moreToolsShown = 15
 /** 滚过多少以后，窗口按钮底下已经不是大图了。 */
 const heroLeftBehind = 20
 
-type CardActions = Pick<AgentsPageProps, 'onOpenTool' | 'onInstall' | 'onRetry' | 'onCancel' | 'onUpdate' | 'onLaunch' | 'onRecheck'>
+type CardActions = Pick<AgentsPageProps, 'onOpenTool' | 'onInstall' | 'onRetry' | 'onCancel' | 'onUpdate' | 'onLaunch' | 'onRecheck' | 'onRestartComputer'>
 
 function ManageButton({ tool, onOpenTool }: { tool: AgentTool } & Pick<CardActions, 'onOpenTool'>) {
   return <IconButton icon="ellipsis" label={`管理 ${tool.name}`} title="管理" onClick={() => onOpenTool(tool.id)} />
@@ -42,6 +42,7 @@ function CancelButton({ tool, onCancel }: { tool: AgentTool } & Pick<CardActions
 
 function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActions) {
   const { status } = tool
+  const restarts = status.kind === 'failed' && status.restartLabel !== undefined && actions.onRestartComputer !== undefined
   switch (status.kind) {
     case 'checking': return <span className="agents-note">正在检测</span>
     case 'unknown': return <><Button onClick={() => actions.onRecheck(tool.id)}>重新检测</Button><span className="xm-spacer" /><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
@@ -56,7 +57,8 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
       <>
         {status.installed && <Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button>}
         {status.retryLabel && <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>}
-        {(status.installed || status.retryLabel) && <span className="xm-spacer" />}
+        {restarts && <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={actions.onRestartComputer}>{status.restartLabel}</Button>}
+        {(status.installed || status.retryLabel || restarts) && <span className="xm-spacer" />}
         <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>
       </>
     )
@@ -102,7 +104,9 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
     case 'running': return <CancelButton tool={tool} onCancel={actions.onCancel} />
     case 'failed': return status.installed
       ? <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
-      : status.retryLabel && <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+      : status.retryLabel
+        ? <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+        : status.restartLabel && actions.onRestartComputer && <Button variant="primary" onClick={actions.onRestartComputer}>{status.restartLabel}</Button>
     case 'not-installed': return <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
     case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
   }

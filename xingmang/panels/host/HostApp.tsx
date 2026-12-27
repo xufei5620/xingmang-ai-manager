@@ -34,7 +34,7 @@ import { HostHome } from './chat/HostHome'
 import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
-import { useFirstRunHome } from './first-run/use-first-run'
+import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { countWaiting } from './messages/count-waiting'
 import { MessagesPopover } from './messages/MessagesPopover'
@@ -369,9 +369,10 @@ export function HostApp(props: HostAppProps) {
   }
 
   const showingPending = place.trail.current === 'conversation' && place.conversationId === pendingMessageId
+  const deviceNotices = readyDomains.includes('deviceNotices') ? domains?.deviceNotices : undefined
   const firstRun = useFirstRunHome({
     firstRun: hostState.phase === 'signed-in' && readyDomains.includes('firstRun') ? domains?.firstRun : undefined,
-    deviceNotices: readyDomains.includes('deviceNotices') ? domains?.deviceNotices : undefined,
+    deviceNotices,
     chat,
     chatState,
     balance: hostState.balance,
@@ -513,6 +514,7 @@ export function HostApp(props: HostAppProps) {
           chat?.setHomeText(addToDraft(chat.getState().homeText, offered))
           openPage('home', 'sidebar')
         },
+        restartComputer: deviceNotices && (() => void restartComputer(deviceNotices, notify)),
         openConversation,
         chat,
         chatState,
