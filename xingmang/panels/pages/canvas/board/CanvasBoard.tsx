@@ -156,6 +156,13 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const assistantOpen = props.assistantOpen && features.assistant
   const root = useRef<HTMLDivElement>(null)
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(props.initialSelection))
+  // 从提示词库点过来时，画板可能先开出来，那一格随后才放上：放上的那一刻也要替客户选中，不然「生成」是灰的。
+  const arrived = props.initialSelection?.join()
+  const [seenArrival, setSeenArrival] = useState(arrived)
+  if (arrived !== seenArrival) {
+    setSeenArrival(arrived)
+    if (arrived !== undefined) setSelected(new Set(props.initialSelection))
+  }
   const [focusedId, setFocusedId] = useState<string>()
   const [tool, setTool] = useState<BoardTool>('select')
   const [spaceHeld, setSpaceHeld] = useState(false)
