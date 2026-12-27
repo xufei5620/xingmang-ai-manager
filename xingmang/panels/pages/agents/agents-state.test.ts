@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { agentMoreTools, agentTools, withStatus } from '../../fixtures/agents'
-import { describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, spaceAfter } from './agents-state'
+import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, spaceAfter } from './agents-state'
 
 describe('agents state', () => {
   it('never invents a percentage when the main process cannot report one', () => {
@@ -9,6 +9,14 @@ describe('agents state', () => {
     expect(describeProgress({ kind: 'running', percent: null, step: 'install', updating: true })).toBe('正在更新')
     expect(describeProgress({ kind: 'waiting', percent: 0, step: 'runtime' })).toBe('等待安装')
     expect(describeProgress({ kind: 'running', percent: null, step: 'configure' })).toBe('正在配置 API Key')
+  })
+
+  it('has something to read out only when the step changes, not for every percent', () => {
+    const codex = { name: 'Codex', status: { kind: 'running', percent: 12, step: 'download' } } as const
+    expect(announceProgress([codex])).toBe('Codex 正在下载')
+    expect(announceProgress([{ ...codex, status: { ...codex.status, percent: 80 } }])).toBe('Codex 正在下载')
+    expect(announceProgress([codex, { name: 'Codex 桌面端', status: { kind: 'waiting', percent: null, step: 'runtime' } }, { name: 'Grok', status: { kind: 'installed' } }])).toBe('Codex 正在下载，Codex 桌面端等待安装')
+    expect(announceProgress([])).toBe('')
   })
 
   it('does not call an undetected tool uninstalled', () => {

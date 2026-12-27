@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { InstallAccountGateError } from '../install-account-gate'
 import { installationQueueWaitingMessage } from '../installation-queue-copy'
 import { classifyInstallFailure } from '../first-run/install-failure'
-import { customerSentence, describeInstallFailure, progressChange } from './install-progress'
+import type { AgentInstallStep } from '../ui-bridge/core/agents-contract'
+import { customerSentence, describeInstallFailure, keepForward, progressChange } from './install-progress'
 
 const codex = { kind: 'cli', provider: 'codex' } as const
 
@@ -14,6 +15,31 @@ describe('install progress', () => {
     expect(progressChange(codex, 'cli:install-progress', { provider: 'codex', stage: 'verify', message: '' })).toMatchObject({ step: 'install' })
     expect(progressChange({ kind: 'codex-desktop' }, 'desktop:codex-install-progress', { phase: 'installing', percent: 80 })).toMatchObject({ step: 'install', cancellable: false })
     expect(progressChange({ kind: 'antigravity', target: 'cli' }, 'antigravity:install-progress', { target: 'cli', phase: 'downloading', percent: 5 })).toMatchObject({ percent: 5, cancellable: false })
+  })
+
+  // 真的 Codex 安装就是这个顺序：查版本、装运行环境、下载、写入，第一个源不行时再换源下载一遍。
+  it('never goes back a step when an installer starts over with another source', () => {
+    const said = [
+      ['cli:install-progress', { provider: 'codex', stage: 'version' }],
+      ['runtime:node-install-progress', { phase: 'downloading', percent: 40 }],
+      ['runtime:node-install-progress', { phase: 'complete', percent: 100 }],
+      ['cli:install-progress', { provider: 'codex', stage: 'download' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'verify' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'switch-route' }],
+      ['cli:install-progress', { provider: 'codex', stage: 'download', percent: 12 }],
+      ['runtime:git-install-progress', { phase: 'downloading', percent: 80 }],
+      ['cli:install-progress', { provider: 'codex', stage: 'final-check' }],
+    ] as const
+    let step: AgentInstallStep = 'runtime'
+    const shown = said.map(([channel, payload]) => {
+      const change = keepForward(step, progressChange(codex, channel, payload)!)
+      step = change.step!
+      return [change.step, change.percent]
+    })
+    expect(shown).toEqual([
+      ['runtime', null], ['runtime', 40], ['runtime', null], ['download', null], ['install', null],
+      ['install', null], ['install', null], ['install', null], ['install', null],
+    ])
   })
 
   it('keeps the counted downloads of DeepSeek and writes no number for the steps that have none', () => {
