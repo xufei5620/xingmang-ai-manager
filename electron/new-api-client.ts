@@ -157,6 +157,8 @@ export interface NewApiClientOptions {
   // replacement only over that one, so a late refresh of an older login can
   // never overwrite a newer login of the same user.
   onCredentialRotation?: (persistable: NewApiPersistableSession, previous: NewApiPersistableSession) => void | Promise<void>
+  /** 主进程退出前等续期结果落库，不能只等发请求或只等写盘。 */
+  runRefresh?<T>(refresh: () => Promise<T>): Promise<T>
   // Main process only. Asked once after a request fails at the network layer
   // (timeout, proxy, connection failure): resolve true when the host has just
   // taken this client's requests off a system proxy that stopped forwarding,
@@ -3168,6 +3170,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
   let authAttemptGeneration = 0
   const sessionOwners = new WeakMap<InternalSession, number>()
   let refreshInFlight: { current: InternalSession; promise: Promise<InternalSession> } | null = null
+  const runRefresh = options.runRefresh ?? (<T>(refresh: () => Promise<T>) => refresh())
   // Every request that carries this login's credential goes through here; see
   // createSessionRequestGate for why a password change has to run alone.
   const requestGate = createSessionRequestGate()
@@ -3262,6 +3265,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
   // restoreAllowingOneTimeout）。
   const refreshAllowingLostAnswer = async (current: InternalSession): Promise<InternalSession> => {
     const sentAt = Date.now()
+    const started = performance.now()
     try {
       const refreshed = await performRefresh(current)
       lostRefresh = null
@@ -3272,7 +3276,8 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
       await new Promise<void>((resolve) => { setTimeout(resolve, lostRefreshRetryDelayMs) })
       if (session !== current) throw error
       const elapsedMs = Date.now() - sentAt
-      if (elapsedMs > lostRefreshRetryLatestMs) {
+      // 睡眠时单调时钟可能停走，系统时间又可能被校准。任一计时超限或系统时间倒退就不补发。
+      if (elapsedMs < 0 || elapsedMs > lostRefreshRetryLatestMs || performance.now() - started > lostRefreshRetryLatestMs) {
         lostRefresh = { sentAt, failure, retried: false }
         log('warn', 'session.refresh.lost', '续期没等到回话，已过补续时限，这次不补', { failure, elapsedMs })
         throw error
@@ -3325,7 +3330,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     assertCurrentOwner(current)
     if (session !== current) return requireSession()
     if (refreshInFlight?.current === current) return refreshInFlight.promise
-    const promise = (async () => {
+    const promise = runRefresh(async () => {
       try {
         const refreshed = await refreshAllowingLostAnswer(current)
         assertCurrentOwner(current)
@@ -3346,7 +3351,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         if (session !== current) return requireSession()
         throw error
       }
-    })()
+    })
     refreshInFlight = { current, promise }
     try { return await promise }
     finally { if (refreshInFlight?.promise === promise) refreshInFlight = null }
@@ -4683,12 +4688,15 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     }
     let refreshed: InternalSession
     try {
-      refreshed = await performRefresh(seed)
-      assertAuthAttempt(attempt, owner)
-      // The seed came from a validated main-process cookie envelope. The
-      // refresh response belongs to that cookie, but is not an active login
-      // until /self confirms its user below. Save rotation without promotion.
-      await persistRotation(refreshed, seed)
+      refreshed = await runRefresh(async () => {
+        const next = await performRefresh(seed)
+        assertAuthAttempt(attempt, owner)
+        // The seed came from a validated main-process cookie envelope. The
+        // refresh response belongs to that cookie, but is not an active login
+        // until /self confirms its user below. Save rotation without promotion.
+        await persistRotation(next, seed)
+        return next
+      })
       assertAuthAttempt(attempt, owner)
     } catch (error) {
       assertAuthAttempt(attempt, owner)

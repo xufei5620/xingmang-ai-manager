@@ -557,6 +557,8 @@ describe('main process update install handoff', () => {
     // Both failed updates and failed Mac uninstalls use this lifecycle callback.
     const aborted = lifecycle.match(/onUpdateQuitAborted: \(\) => \{([^}]*)\}/)?.[1]
     const prepare = lifecycle.slice(lifecycle.indexOf('prepareToQuit:'), lifecycle.indexOf('flushWindowState:'))
+    expect(prepare).toContain('createAccountClient.suspendForQuit()')
+    expect(aborted).toContain('createAccountClient.resumeAfterAbortedQuit()')
     for (const service of ['canvasProjectFileInbox', 'accountRestoreRetry']) {
       expect(prepare).toContain(service + '.suspendForQuit()')
       expect(aborted).toContain(service + '.resumeAfterAbortedQuit()')

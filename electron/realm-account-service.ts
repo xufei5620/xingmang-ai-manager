@@ -91,6 +91,8 @@ export interface RealmAccountService {
   switchSavedAccount(id: string): Promise<RealmAccountSessionState>
   removeSavedAccount(id: string): Promise<void>
   restoreActive(): Promise<boolean>
+  /** 本次启动时保存的登录被明确拒绝。只报状态，不把上次登录的身份交给未登录的页面。 */
+  hasExpiredRestore(): boolean
   /** 开机恢复进行中时，正在恢复的那个账号；本机账号库读出来之前与恢复结束之后都是 null。 */
   restoringAccount(): { siteId: RealmAccountSiteId; userId: number } | null
   /**
@@ -139,6 +141,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   let migration: Promise<void> | undefined
   let restoring: { siteId: RealmAccountSiteId; userId: number } | null = null
   let stalled: { siteId: RealmAccountSiteId; userId: number } | null = null
+  let expiredRestore = false
   // At most one password-verified login waits for its second factor. A new
   // login attempt, a sign-out or the flow's own expiry drops it.
   let twoFactor: { siteId: RealmAccountSiteId; identifier: string; flowToken: string; expiresAt: number; expectedUserId: number | undefined } | null = null
@@ -348,6 +351,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     handle.saved = saved
     active = handle
     stalled = null
+    expiredRestore = false
     if (fresh) {
       // The running client holds the freshest (possibly rotated) credential of
       // the replaced session; the vault copy only covers a signed-out or
@@ -443,6 +447,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       const previous = active
       active = replacement
       stalled = null
+      expiredRestore = false
       endServerSession(previous)
       dispose(previous)
       requestChanged()
@@ -463,6 +468,15 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       await promote(candidate, saved)
       return true
     } finally { if (active !== candidate) dispose(candidate) }
+  }
+  async function expireRestore(saved: RealmSavedAccount): Promise<void> {
+    await options.vault.signOut(saved)
+    // 自动重试的 transition 在外层 finally 之前就通知界面。这时还留着 restoring，
+    // 收到的最后一份快照就仍是「正在恢复」，直到客户下一次操作才知道已过期。
+    restoring = null
+    stalled = null
+    expiredRestore = true
+    requestChanged()
   }
   async function restoreActive(): Promise<boolean> {
     if (stalled && !busy) return retryStalled()
@@ -486,8 +500,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
             throw error
           }
         }
-        await options.vault.signOut(saved)
-        markStalled(null)
+        await expireRestore(saved)
         return false
       } finally { restoring = null }
     })
@@ -555,8 +568,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
           const current = await options.vault.active()
           if (revision !== epoch + 1 || stalled === null || !current || realmOwnerKey(current) !== realmOwnerKey(saved)) return false
           if (!restored) {
-            await options.vault.signOut(saved)
-            markStalled(null)
+            await expireRestore(saved)
             return false
           }
           await promote(candidate, saved)
@@ -670,6 +682,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   })
   return Object.freeze({ client, getSiteId: () => active.siteId, assertReady, getPublicClient, login, completeTwoFactorLogin, cancelTwoFactorLogin: () => { twoFactor = null }, logout, listSavedAccounts,
     switchSavedAccount, removeSavedAccount, restoreActive, migrateLegacy,
+    hasExpiredRestore: () => expiredRestore,
     restoringAccount: () => restoring ? { ...restoring } : null,
     stalledAccount: () => stalled ? { ...stalled } : null,
     latestLoginHint: async () => { await migrateLegacy(); return options.vault.latestLoginHint() },
