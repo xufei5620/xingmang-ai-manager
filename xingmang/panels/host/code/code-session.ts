@@ -55,7 +55,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
   /** 指派时要写进输入框的那句话，对话打开了才写得进去。 */
   const drafts = new Map<string, string>()
   /** 每个项目正在等的那一次读改动，只认最后一次，晚到的旧结果不要。 */
-  const changeReads = new Map<string, symbol>()
+  let changeReads = new Map<string, symbol>()
   let api: CodingApi | null = null
   const folders = createOpenActions()
   let reads = 0
@@ -148,18 +148,28 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     return run
   }
 
+  /** 同一时间只打开一个改动面板。关掉或换登录以后，旧内容和还没结束的读、标记一起作废。 */
+  function clearChanges() {
+    changeReads = new Map()
+    if (Object.keys(store.getState().changes).length) update({ changes: {} })
+  }
+
+  function putChanges(projectId: string, changes: ChangesState) {
+    store.setState((current) => ({ ...current, changes: { ...current.changes, [projectId]: changes } }))
+  }
+
   async function loadChanges(projectId: string): Promise<void> {
     const read = Symbol(projectId)
     changeReads.set(projectId, read)
-    const put = (changes: ChangesState) => store.setState((current) => ({ ...current, changes: { ...current.changes, [projectId]: changes } }))
     const before = store.getState().changes[projectId]
-    if (!before || before.status === 'failed') put({ status: 'loading' })
+    if (before?.status === 'ready' && before.files.length > 0) putChanges(projectId, { ...before, refreshing: true })
+    else putChanges(projectId, { status: 'loading' })
     const result = await ask((coding) => coding.listChanges({ projectId }))
     if (changeReads.get(projectId) !== read) return
     changeReads.delete(projectId)
-    if (result.ok) put(toChangesState(result.data))
-    // 已经画出来的，不因为后来一次没读到就收走。
-    else if (store.getState().changes[projectId]?.status !== 'ready') put({ status: 'failed' })
+    if (result.ok) putChanges(projectId, toChangesState(result.data))
+    else if (result.error.code === 'FOLDER_MISSING') putChanges(projectId, { status: 'failed', text: result.error.customerMessage })
+    else putChanges(projectId, { status: 'failed' })
   }
 
   return {
@@ -171,6 +181,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     prepare,
     reload,
     loadChanges,
+    clearChanges,
 
     /** 接上这一次登录的接口。同一个人重新登录会再来一次，已经打开的不动。 */
     connect(next: CodingApi): () => void {
@@ -189,6 +200,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         if (api === next) {
           api = null
           folders.reset()
+          clearChanges()
         }
       }
     },
@@ -246,7 +258,16 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     },
 
     openFolder(projectId: string): Promise<void> {
-      return folders.open(projectId, () => ask((coding) => coding.openFolder({ projectId })), notify)
+      return folders.open(projectId, async () => {
+        const before = store.getState().changes[projectId]
+        const result = await ask((coding) => coding.openFolder({ projectId }))
+        // 只收走点「打开文件夹」时的那一份，不能盖掉后来重新读到的内容。
+        if (before && before === store.getState().changes[projectId] && !result.ok && result.error.code === 'FOLDER_MISSING') {
+          changeReads.delete(projectId)
+          putChanges(projectId, { status: 'failed', text: result.error.customerMessage })
+        }
+        return result
+      }, notify)
     },
 
     async setViewed(projectId: string, changeId: string, viewed: boolean): Promise<void> {
@@ -257,9 +278,12 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       })
       mark(viewed)
       // 正在读的那一次可能是点之前的样子，拿来画会把刚点的盖回去：不要了，存好以后重新读。
-      const interrupted = changeReads.delete(projectId)
-      if (take(await ask((coding) => coding.setChangeViewed({ projectId, changeId, viewed }))) === undefined) mark(!viewed)
-      if (interrupted) await loadChanges(projectId)
+      const scope = changeReads
+      const interrupted = scope.delete(projectId)
+      const result = await ask((coding) => coding.setChangeViewed({ projectId, changeId, viewed }))
+      if (scope !== changeReads) return
+      if (take(result) === undefined) mark(!viewed)
+      if (interrupted && !scope.has(projectId) && store.getState().changes[projectId]?.status === 'ready') await loadChanges(projectId)
     },
 
     async addTask(projectId: string, title: string): Promise<boolean> {

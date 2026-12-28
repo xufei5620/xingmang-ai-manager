@@ -122,4 +122,15 @@ describe('the coding pages', () => {
     expect(changes({ status: 'ready', files })).not.toContain('还原此处')
     expect(changes({ status: 'ready', files }, doNothing)).toContain('还原此处')
   })
+
+  it('offers a refresh with a populated list, labels just the large entry and shows a missing-folder message', () => {
+    const file = { id: 'a', name: 'a.ts', added: 1, removed: 0, lines: [] }
+    const html = changes({ status: 'ready', files: [file, { ...file, id: 'b', name: 'b.ts', tooLarge: true, notice: '文件过大，无法显示改动' }] })
+    expect(html).toContain('重新读取')
+    expect(html.match(/>过大</g)).toHaveLength(1)
+    expect(html).not.toContain('文件过大，无法显示改动')
+    const moved = changes({ status: 'failed', text: '无法使用该文件夹，可能已被移动或删除。' })
+    expect(moved).toContain('可能已被移动或删除')
+    expect(moved).toContain('重新读取')
+  })
 })

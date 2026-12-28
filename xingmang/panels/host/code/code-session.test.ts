@@ -236,11 +236,85 @@ describe('coding page session', () => {
     expect(notify).toHaveBeenCalledExactlyOnceWith('项目里还有对话在进行')
   })
 
-  it('keeps the changes on screen when a later reading fails, and takes back a mark that was not saved', async () => {
+  it('clears stale changes after a failed refresh and explains a missing folder until the next successful read', async () => {
     const { session, api, notify } = createFixture()
     session.connect(api)
     await session.loadChanges('shop')
+    expect(session.getState().changes.shop).toMatchObject({ status: 'ready', files: [{ name: 'a.txt' }] })
+    const text = '无法使用该文件夹，可能已被移动或删除。'
+    vi.mocked(api.listChanges).mockResolvedValueOnce(refused('FOLDER_MISSING', text))
+    await session.loadChanges('shop')
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+    await session.loadChanges('shop')
+    expect(session.getState().changes.shop).toMatchObject({ status: 'ready', files: [{ name: 'a.txt' }] })
     vi.mocked(api.listChanges).mockResolvedValueOnce(refused('READ_FAILED', '读取失败'))
+    await session.loadChanges('shop')
+    expect(session.getState().changes.shop).toEqual({ status: 'failed' })
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('drops a late change read from the previous connection', async () => {
+    const { session, api } = createFixture()
+    const disconnect = session.connect(api)
+    await session.loadChanges('shop')
+    const old = session.loadChanges('shop')
+    disconnect()
+    session.connect(api)
+    await old
+    expect(session.getState().changes).toEqual({})
+  })
+
+  it('removes the diff when opening the folder detects its disappearance, even with an older read pending', async () => {
+    const { session, api, notify } = createFixture()
+    session.connect(api)
+    await session.loadChanges('shop')
+    let finish!: () => void
+    vi.mocked(api.listChanges).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(ok({ status: 'ready', truncated: false, files: [] }))
+    }))
+    const pending = session.loadChanges('shop')
+    const text = '无法使用该文件夹，可能已被移动或删除。'
+    vi.mocked(api.openFolder).mockResolvedValueOnce(refused('FOLDER_MISSING', text))
+    await session.openFolder('shop')
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+    expect(notify).toHaveBeenCalledExactlyOnceWith(text)
+    finish()
+    await pending
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+  })
+
+  it('keeps a newer successful read if a previous attempt to open the folder fails late', async () => {
+    const { session, api } = createFixture()
+    session.connect(api)
+    await session.loadChanges('shop')
+    let finish!: () => void
+    vi.mocked(api.openFolder).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(refused('FOLDER_MISSING', '无法使用该文件夹'))
+    }))
+    const pending = session.openFolder('shop')
+    await session.loadChanges('shop')
+    finish()
+    await pending
+    expect(session.getState().changes.shop).toMatchObject({ status: 'ready', files: [{ name: 'a.txt' }] })
+  })
+
+  it('does not restart a read or report a late failed mark after the panel closes', async () => {
+    const { session, api, notify } = createFixture()
+    session.connect(api)
+    await session.loadChanges('shop')
+    vi.mocked(api.setChangeViewed).mockResolvedValueOnce(refused('SAVE_FAILED', '保存失败'))
+    const reading = session.loadChanges('shop')
+    const marking = session.setViewed('shop', 'c1', true)
+    session.clearChanges()
+    await Promise.all([reading, marking])
+    expect(session.getState().changes).toEqual({})
+    expect(api.listChanges).toHaveBeenCalledTimes(2)
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('takes back a mark that was not saved and reports a failed first read', async () => {
+    const { session, api, notify } = createFixture()
+    session.connect(api)
     await session.loadChanges('shop')
     const viewed = () => {
       const changes = session.getState().changes.shop

@@ -160,11 +160,12 @@
 .code-changes-files button[aria-selected='true'] { background: var(--selected); }
 .code-changes-files button[aria-selected='true'] .name { font-weight: 600; }
 .code-changes-files .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.code-change-large { flex: none; color: var(--ink-3); }
 .code-changes-files :is(.added, .viewed) { color: var(--success); }
 .code-changes-files .removed { color: var(--danger); width: 34px; text-align: right; flex: none; }
 .code-changes-lines { position: relative; flex: 1; min-height: 0; padding: 10px 0; border-top: 1px solid var(--line); overflow: auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
-.code-changes-actions { height: 58px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-top: 1px solid var(--line); font-size: 14px; }
-.code-changes-actions > span { color: var(--ink-3); white-space: nowrap; }
+.code-changes-actions { min-height: 58px; flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); font-size: 14px; }
+.code-changes-actions > span { color: var(--ink-3); }
 .code-lines-more { margin: 0; padding: 10px 16px; color: var(--ink-3); font-size: 13px; }
 .code-lines { font: 12px/1.5 var(--font-mono); font-variant-ligatures: none; width: max-content; min-width: 100%; }
 .code-line { height: 23px; display: flex; align-items: center; padding-right: 16px; }

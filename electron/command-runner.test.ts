@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   CommandRunnerError,
@@ -10,6 +11,7 @@ import {
   commandEnvironment,
   findExecutable,
   parseWindowsNodeInstallPath,
+  readGitChangesOutput,
   redactCommandText,
   isTrustedHighIntegrityExecutable,
   isUserWritablePath,
@@ -91,6 +93,65 @@ function createFakeChild(pid: number) {
   child.unref = () => child
   return child
 }
+
+describe('private Git changes output', () => {
+  const spec = { executable: 'git', argv: ['--no-optional-locks', '--no-pager', '-C', 'diff', '-c', 'core.quotePath=false', 'diff', '--raw'] }
+  const patch = '+{"tokens": {"label": "panel-only"}}\n'
+
+  function output(exitCode: number) {
+    const spawnProcess = (() => {
+      const child = createFakeChild(123)
+      queueMicrotask(() => {
+        child.stdout.write(patch)
+        child.stderr.write('token=fixture-error\n')
+        child.emit('close', exitCode, null)
+      })
+      return child
+    }) as unknown as typeof import('node:child_process').spawn
+    return { platform: 'linux' as const, spawnProcess }
+  }
+
+  it('only gives the panel its original data, never a progress or normal command result', async () => {
+    const progress: string[] = []
+    const options = { maxOutputBytes: 256, onOutput: ({ text }: { text: string }) => progress.push(text) }
+    expect(await readGitChangesOutput(spec, options, output(0))).toEqual({ text: patch, truncated: false })
+    expect(progress).toEqual([])
+    const result = await runCommand(spec, options, output(0))
+    expect(result.stdout).toContain('[REDACTED]')
+    expect(JSON.stringify([result, progress])).not.toMatch(/panel-only|fixture-error/)
+  })
+
+  it('does not attach patch text to a failure or to its diagnostic export', async () => {
+    const retry = { executable: spec.executable, argv: [...spec.argv, '--', ':(literal)private-file.md'] }
+    const error = await readGitChangesOutput(retry, {}, output(7)).catch((reason: unknown) => reason)
+    expect(error).toBeInstanceOf(CommandRunnerError)
+    expect(error).toMatchObject({ code: 'EXIT_NON_ZERO', stdout: '', stderr: expect.stringContaining('[REDACTED]') })
+    expect(JSON.stringify(error)).not.toMatch(/panel-only|fixture-error|private-file/)
+  })
+
+  it('never interprets a project folder or setting value as the subcommand with random inputs', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom('diff', 'ls-files', '-C', '-c', '配置', '--no-pager')), async (values) => {
+      const argv = [...values.flatMap((value) => ['-c', value]), '-C', 'diff', 'config', '--', 'ls-files']
+      await expect(readGitChangesOutput({ executable: 'git', argv }, {}, output(0))).rejects.toMatchObject({ code: 'INVALID_COMMAND' })
+    }))
+  })
+
+  it('bounds even the private prefix and still rejects cancellation', async () => {
+    const list = { executable: 'git.exe', argv: ['ls-files', '--others'] }
+    expect(await readGitChangesOutput(list, { maxOutputBytes: 12 }, output(0))).toEqual({ text: patch.slice(0, 12), truncated: true })
+    const controller = new AbortController()
+    controller.abort()
+    await expect(readGitChangesOutput(list, { signal: controller.signal }, output(0))).rejects.toMatchObject({ code: 'ABORTED' })
+  })
+
+  it.each([
+    { executable: 'other', argv: ['diff'] },
+    { executable: 'git', argv: ['-C', 'diff', 'config', 'ls-files'] },
+    { executable: 'git', argv: ['log', '--', 'diff'] },
+  ])('does not enable a raw mode for other commands: $argv', async (command) => {
+    await expect(readGitChangesOutput(command, {}, output(0))).rejects.toMatchObject({ code: 'INVALID_COMMAND' })
+  })
+})
 
 describe('secure command runner', () => {
   it('keeps user-scoped tools discoverable but outside the high-integrity execution boundary', () => {

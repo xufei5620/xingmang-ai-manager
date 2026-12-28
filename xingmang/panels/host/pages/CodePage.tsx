@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import type { CodeWorkbenchDomainService } from '../../../core/code-workbench-contract'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import type { CodeWorkbenchDomainService, CodeWorkbenchProject } from '../../../core/code-workbench-contract'
 import { ChangesPanel } from '../../pages/code/ChangesPanel'
 import { CodeLayout, type CodeFrameProps } from '../../pages/code/CodeColumn'
 import { RunningPage } from '../../pages/code/RunningPage'
@@ -12,7 +12,7 @@ import { Icon } from '../../ui/Icon'
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 import { HostConversation, type HostConversationProps } from '../chat/HostConversation'
-import { findConversation, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from '../code/code-data'
+import { findConversation, shouldReloadChanges, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from '../code/code-data'
 import { createCodeSession, type CodeSession, type CodeSessionState } from '../code/code-session'
 import { defineHostPage, type HostPageProps } from './define'
 
@@ -60,14 +60,28 @@ function ConversationCell({ code, opened, projectId, used, ...conversation }: Ce
   )
 }
 
-function ProjectChanges({ code, projectId, state, settledAt }: { readonly code: CodeSession; readonly projectId: string; readonly state: CodeSessionState; readonly settledAt: string }) {
-  // 有一段对话做完或停下，改动就跟着重新读一遍。
+function ProjectChanges({ code, project, state }: { readonly code: CodeSession; readonly project: CodeWorkbenchProject; readonly state: CodeSessionState }) {
+  const { projectId, conversations } = project
+  const previous = useRef(conversations)
+  const changes = state.changes[projectId]
+  const firstRead = changes === undefined
   useEffect(() => {
-    void code.loadChanges(projectId)
-  }, [code, projectId, settledAt])
+    const before = previous.current
+    previous.current = conversations
+    if (firstRead || shouldReloadChanges(before, conversations)) void code.loadChanges(projectId)
+  }, [code, projectId, conversations, firstRead])
+  // 客户可能在别的窗口里改过文件。只有面板开着时才跟着读。
+  useEffect(() => {
+    const read = () => void code.loadChanges(projectId)
+    window.addEventListener('focus', read)
+    return () => {
+      window.removeEventListener('focus', read)
+      code.clearChanges()
+    }
+  }, [code, projectId])
   return (
     <ChangesPanel
-      state={state.changes[projectId] ?? { status: 'loading' }}
+      state={changes ?? { status: 'loading' }}
       onReload={() => void code.loadChanges(projectId)}
       onViewedChange={(changeId, viewed) => void code.setViewed(projectId, changeId, viewed)}
     />
@@ -167,7 +181,6 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
   if ('projectId' in view) {
     const project = projects.find(({ id }) => id === view.projectId) ?? projects[0]
     const source = snapshot.projects.find((candidate) => candidate.projectId === project.id) ?? snapshot.projects[0]
-    const settledAt = source.conversations.flatMap(({ state: doing, updatedAt }) => doing === 'done' || doing === 'stopped' || doing === 'failed' ? [updatedAt] : []).sort().at(-1) ?? ''
     return (
       <WorkspacePage
         key={project.id}
@@ -199,7 +212,7 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
             onNotify={notify}
           />
         )}
-        renderPanel={() => <ProjectChanges code={code} projectId={project.id} state={state} settledAt={settledAt} />}
+        renderPanel={() => <ProjectChanges code={code} project={source} state={state} />}
         onWorkspaceChange={(workspace) => code.setLayout(project.id, workspace)}
         onColumnCollapsedChange={setCollapsed}
         onOpenFolder={() => void code.openFolder(project.id)}

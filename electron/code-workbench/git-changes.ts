@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
-import { readBoundedFile } from '../bounded-file'
-import { CommandRunnerError, findExecutable, runCommand, trustedCommandEnvironment } from '../command-runner'
+import { readBoundedFilePrefix } from '../bounded-file'
+import { findExecutable, readGitChangesOutput, runCommand, trustedCommandEnvironment } from '../command-runner'
 import { inspectCommandLineToolsShim, isMacOsCommandLineToolsShim } from '../macos-command-line-tools'
 import {
   CODE_WORKBENCH_LIMITS as limits, type CodeWorkbenchChangedFile, type CodeWorkbenchChanges,
@@ -112,69 +112,122 @@ function hide(entry: DiffEntry, hidden: NonNullable<ProjectChange['hidden']>): P
   return { changeId: identify(entry, hidden), name: entry.name, kind: entry.kind, added: 0, removed: 0, lines: [], hidden }
 }
 
-function isOverLimit(error: unknown): error is CommandRunnerError {
-  return error instanceof CommandRunnerError && error.code === 'OUTPUT_LIMIT'
+interface GitOutput {
+  readonly text: string
+  readonly truncated: boolean
+}
+
+function completeLines(output: GitOutput): string {
+  return output.truncated ? output.text.slice(0, output.text.lastIndexOf('\n') + 1) : output.text
+}
+
+function describePatch({ section, ...entry }: DiffEntry & { readonly section: string | null }): ProjectChange {
+  return section === null ? hide(entry, 'unreadable') : describe(entry, section, parseFileDiff(section))
+}
+
+/** 多批加起来仍只留一份预览的大小。只在装不下时缩短长预览，行数和改动编号照全篇算。 */
+function limitPreviews(files: ProjectChange[], fileCount: number): void {
+  const share = Math.floor(maxPatchBytes / fileCount)
+  for (const [index, file] of files.entries()) {
+    let left = share
+    const cut = file.lines.findIndex(({ text }) => {
+      left -= Buffer.byteLength(text) + 1
+      return left < 0
+    })
+    if (cut >= 0) files[index] = { ...file, lines: file.lines.slice(0, cut), truncated: true }
+  }
+}
+
+/** 通常只跑一次。超限时只认前面的完整清单行，不把截断的补丁当作完整改动。 */
+async function trackedChanges(patch: (paths: string[]) => Promise<GitOutput>) {
+  const all = await patch(['.'])
+  if (!all.truncated) {
+    const entries = splitPatch(all.text)
+    return { files: entries.slice(0, limits.maxChangedFiles).map(describePatch), truncated: entries.length > limits.maxChangedFiles }
+  }
+
+  const end = all.text.indexOf('\n\n')
+  const names = parseNames(end < 0 ? completeLines(all) : all.text.slice(0, end + 1))
+  const visible = names.slice(0, limits.maxChangedFiles)
+  const files: ProjectChange[] = []
+  let previewBytes = 0
+  // Bisect only the batches that overflow. Literal pathspecs keep brackets,
+  // leading dashes and Git's own pathspec magic from selecting other files.
+  async function collect(batch: readonly DiffEntry[], overflow = false): Promise<void> {
+    if (!batch.length) return
+    const paths = batch.map(({ name }) => ':(literal)' + name)
+    // Leave room for Git settings and quoting on Windows.
+    if (!overflow && (paths.length === 1 || paths.join(' ').length <= 12_000)) {
+      const result = await patch(paths)
+      if (!result.truncated) {
+        const wanted = new Set(batch.map(({ name }) => name))
+        const next = splitPatch(result.text).filter(({ name }) => wanted.has(name)).map(describePatch)
+        if (previewBytes <= maxPatchBytes) {
+          for (const file of next) for (const line of file.lines) previewBytes += Buffer.byteLength(line.text) + 1
+          if (previewBytes > maxPatchBytes) limitPreviews(files, visible.length)
+        }
+        if (previewBytes > maxPatchBytes) limitPreviews(next, visible.length)
+        // A short substring alone can keep the entire original patch alive.
+        files.push(...structuredClone(next))
+        return
+      }
+    }
+    if (batch.length === 1) {
+      files.push(hide(batch[0], 'too-large'))
+      return
+    }
+    const mid = Math.floor(batch.length / 2)
+    await collect(batch.slice(0, mid))
+    await collect(batch.slice(mid))
+  }
+  await collect(visible, true)
+  return { files, truncated: names.length > limits.maxChangedFiles || end < 0 }
 }
 
 /** 跟项目自己的版本记录比，看改了哪些文件。只读，不联网，不运行项目里指定的任何命令。 */
 export function createProjectChangesReader(options: ProjectChangesOptions) {
-  const env = () => gitEnvironment(options.env)
-
   return async function readProjectChanges(projectPath: string, signal: AbortSignal): Promise<ProjectChanges> {
     if (!options.allowed()) return { status: 'unsupported', reason: 'elevated' }
     const executable = await (options.findGit ?? findUsableGit)()
     if (!executable) return { status: 'unsupported', reason: 'git-missing' }
     const settings = fixedSettings(projectPath)
 
-    async function git(argv: readonly string[], maxOutputBytes: number, acceptedExitCodes: readonly number[] = [0]) {
+    function command(argv: readonly string[]) {
       signal.throwIfAborted()
-      return runCommand({
+      return {
         executable: executable!,
         argv: ['--no-optional-locks', '--no-pager', '-C', projectPath, ...settings.flatMap((setting) => ['-c', setting]), ...argv],
-      }, {
-        // Never start a program with the project as its working directory:
-        // Windows looks there for libraries.
-        cwd: path.dirname(executable!), env: env(), timeoutMs, maxOutputBytes, acceptedExitCodes, signal,
-      })
+      }
     }
 
-    const inside = await git(['rev-parse', '--is-inside-work-tree'], maxListBytes, [0, 128])
+    // Never start a program with the project as its working directory:
+    // Windows looks there for libraries.
+    const gitOptions = { cwd: path.dirname(executable), env: gitEnvironment(options.env), timeoutMs, maxOutputBytes: maxListBytes, signal }
+    function git(argv: readonly string[], acceptedExitCodes: readonly number[] = [0]) {
+      return runCommand(command(argv), { ...gitOptions, acceptedExitCodes })
+    }
+
+    const inside = await git(['rev-parse', '--is-inside-work-tree'], [0, 128])
     if (inside.stdout.trim() !== 'true') return { status: 'unsupported', reason: 'no-history' }
 
     // A name cannot contain a line break. Everything else must have come
     // through the command runner untouched, or an override would miss.
-    const named = await git(['config', '--includes', '--name-only', '--get-regexp', '^(filter|protocol)\\.'], maxListBytes, [0, 1])
+    const named = await git(['config', '--includes', '--name-only', '--get-regexp', '^(filter|protocol)\\.'], [0, 1])
     if (Buffer.byteLength(named.stdout) + Buffer.byteLength(named.stderr) !== named.outputBytes) throw new Error('项目的 Git 设置读不完整')
     settings.push(...neutralise(named.stdout.split('\n').filter(Boolean)))
 
     // 一次都没保存过版本的项目，跟空的比。
-    const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], maxListBytes, [0, 1])
-    const base = head.stdout.trim() || (await git(['hash-object', '-t', 'tree', '--stdin'], maxListBytes)).stdout.trim()
+    const head = await git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], [0, 1])
+    const base = head.stdout.trim() || (await git(['hash-object', '-t', 'tree', '--stdin'])).stdout.trim()
 
     const compare = [
       'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=all', '--relative',
     ]
-    let files: ProjectChange[]
-    let truncated = false
-    try {
-      const patch = await git([...compare, '--patch-with-raw', '--unified=3', base, '--', '.'], maxPatchBytes)
-      files = splitPatch(patch.stdout).map(({ section, ...entry }) => section === null ? hide(entry, 'unreadable') : describe(entry, section, parseFileDiff(section)))
-    } catch (error) {
-      if (!isOverLimit(error)) throw error
-      // 改得太多，一次给不完：只列名字。
-      files = parseNames((await git([...compare, '--raw', base, '--', '.'], maxListBytes)).stdout).map((entry) => hide(entry, 'too-large'))
-    }
-
-    let listed: string
-    try {
-      listed = (await git(['ls-files', '--others', '--exclude-standard', '--', '.', ':(exclude,glob)**/node_modules/**'], maxListBytes)).stdout
-    } catch (error) {
-      if (!isOverLimit(error)) throw error
-      truncated = true
-      // 最后一个名字可能只有半截。
-      listed = error.stdout.slice(0, error.stdout.lastIndexOf('\n') + 1)
-    }
-    const added = listed.split('\n').map(unquoteName).filter(isInside)
+    const { files, truncated } = await trackedChanges((paths) => readGitChangesOutput(
+      command([...compare, '--patch-with-raw', '--unified=3', base, '--', ...paths]), { ...gitOptions, maxOutputBytes: maxPatchBytes },
+    ))
+    const listed = await readGitChangesOutput(command(['ls-files', '--others', '--exclude-standard', '--', '.', ':(exclude,glob)**/node_modules/**']), gitOptions)
+    const added = completeLines(listed).split('\n').map(unquoteName).filter(isInside)
     const room = Math.max(0, limits.maxChangedFiles - files.length)
     let remaining = maxNewFilesBytes
     for (const name of added.slice(0, room)) {
@@ -185,18 +238,21 @@ export function createProjectChangesReader(options: ProjectChangesOptions) {
         continue
       }
       try {
-        const content = await readBoundedFile(path.join(projectPath, name), maxNewFileBytes, '新文件')
+        const { bytes: content, complete } = await readBoundedFilePrefix(path.join(projectPath, name), Math.min(maxNewFileBytes, remaining), '新文件')
+        if (!complete) {
+          files.push(hide(entry, 'too-large'))
+          continue
+        }
         remaining -= content.length
         files.push(content.subarray(0, 8_000).includes(0)
           ? { ...hide(entry, 'binary'), changeId: identify(entry, content) }
           : describe(entry, content, describeNewFile(content.toString('utf8'))))
       } catch {
-        // 太大、是链接、正被占用：照样列出来，只是看不了内容。
+        // 是链接、正被占用：照样列出来，只是看不了内容。
         files.push(hide(entry, 'unreadable'))
       }
     }
-    truncated ||= files.length > limits.maxChangedFiles || added.length > room
-    return { status: 'ready', truncated, files: files.slice(0, limits.maxChangedFiles).sort((left, right) => left.name.localeCompare(right.name, 'zh-CN')) }
+    return { status: 'ready', truncated: truncated || listed.truncated || added.length > room, files: files.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN')) }
   }
 }
 
