@@ -27,7 +27,7 @@ import {
   type HistoryTurnBuilder,
   type HistoryTurnEnd,
 } from './transcript'
-import type { HistoryMessageRecord, NativeChatHistorySource } from './types'
+import type { HistoryFileChangeItem, HistoryMessageRecord, NativeChatHistorySource } from './types'
 import { ZstdOutputLimitError, decompressZstdFrames } from './zstd-frames'
 
 const WORKER_SESSION_ID_RE = /^xm-dsh-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -74,8 +74,12 @@ export function isDeepSeekWriteTool(name: string, args: Record<string, unknown>)
   return name === 'write' || name === 'edit' || name === 'apply_patch'
 }
 
+function toolFile(args: Record<string, unknown>): string {
+  return text(args.file_path) || text(args.path)
+}
+
 function describeDeepSeekTool(name: string, args: Record<string, unknown>): Omit<HistoryStepInput, 'id' | 'at'> {
-  const file = text(args.file_path) || text(args.path)
+  const file = toolFile(args)
   const files = file ? [file] : []
   const mcp = /^mcp__(.+?)__(.+)$/.exec(name)
   if (mcp) return { toolName: mcp[2]!, kind: 'connector', connectorName: mcp[1]! }
@@ -108,7 +112,7 @@ function describeDeepSeekTool(name: string, args: Record<string, unknown>): Omit
 }
 
 function readFileChanges(meta: unknown, args: Record<string, unknown>, project: string): Pick<HistoryStepResult, 'fileChanges' | 'incompleteFilePaths'> {
-  if (!isRecord(meta)) return { incompleteFilePaths: [null] }
+  if (!isRecord(meta)) return { incompleteFilePaths: [toolFile(args) || null] }
   const target = text(meta.path)
   const fragments = records(meta.diffs)
   const incompleteFilePaths: (string | null)[] = []
@@ -126,6 +130,8 @@ function readFileChanges(meta: unknown, args: Record<string, unknown>, project: 
       fragments.unshift(primary)
     }
   }
+  // 只有文件名的成功记录不能证明改成了什么，尤其不能把前一次的结果当成最终稿。
+  if (!fragments.length) incompleteFilePaths.push(target || toolFile(args) || null)
   const changes: HistoryFileChangeInput[] = []
   for (const fragment of fragments) {
     const { path: file, oldText, newText } = fragment
@@ -204,6 +210,7 @@ function deepSeekFileActionId(header: Record<string, unknown> | null, seq: unkno
 
 export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSeekTranscriptParser {
   const messages: HistoryMessageRecord[] = []
+  const latestFiles = new Map<string, HistoryFileChangeItem>()
   const writesByCall = new Map<string, { name: string; args: Record<string, unknown>; fileActionId?: string }>()
   const denied = new Set<string>()
   const approvals = new Map<string, string>()
@@ -215,7 +222,13 @@ export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSee
   let unrecognized = 0
 
   function closeTurn(end: HistoryTurnEnd): void {
-    if (turn) messages.push(...turn.finish(end, updatedAt ?? undefined))
+    if (turn) {
+      // 最后一段压缩记录截断时，只能读到调用。被明确拒绝的操作没有执行。
+      for (const [callId, write] of writesByCall) {
+        if (!denied.has(callId)) turn.markIncompleteFile(toolFile(write.args) || null)
+      }
+      messages.push(...turn.finish(end, updatedAt ?? undefined))
+    }
     turn = null
     writesByCall.clear()
     denied.clear()
@@ -315,7 +328,7 @@ export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSee
       switch (raw.type) {
         case 'turn/start':
           closeTurn({ kind: 'stopped', reason: 'app-restarted' })
-          turn = createHistoryTurn(`turn-${String(data.turn)}`, scope)
+          turn = createHistoryTurn(`turn-${String(data.turn)}`, scope, latestFiles)
           break
         case 'turn/end':
           updatedAt = at

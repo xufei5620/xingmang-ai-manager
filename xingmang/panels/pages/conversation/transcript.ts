@@ -213,7 +213,7 @@ export function buildTurn({ turnId, messages }: TurnGroup, { active, lastStop, q
   const base = {
     turnId,
     user,
-    fileChanges: fileChanges && fileChanges.totalCount > 0 && !active ? fileChanges : undefined,
+    fileChanges: fileChanges && (fileChanges.totalCount > 0 || !fileChanges.complete) && !active ? fileChanges : undefined,
     stop,
     answerText: answer.flatMap((item) => item.type === 'text' ? [item.text] : []).join('\n\n'),
   }

@@ -1130,6 +1130,19 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(lockedSend.ok && !lockedSend.data.accepted && lockedSend.data.blocked.code).toBe('TOOL_NOT_CONFIGURED')
   })
 
+  it('opens the folder belonging to the mock conversation and refuses a different selection', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready' })
+    const created = await backend.chat.createConversation({ providerId: 'dsh' })
+    const selection = await backend.chat.selectProjectFolder({ simulatedDisplayName: 'another' })
+    expect(created.ok && selection.ok && selection.data.folder).toBeTruthy()
+    if (!created.ok || !selection.ok || !selection.data.folder) return
+    const { conversationId, projectFolder } = created.data
+    const other = { folderId: selection.data.folder.folderId }
+    expect(await backend.chat.openProjectFolder({ conversationId, folderId: projectFolder.folderId })).toEqual({ ok: true, data: { opened: true } })
+    expect(await backend.chat.openProjectFolder({ ...other, conversationId })).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    expect(await backend.chat.openProjectFolder(other)).toEqual({ ok: true, data: { opened: true } })
+  })
+
   it('2620-12: stages/removes dialog/paste/drop attachments without paths, checks limits & model vision compatibility, and selects project folder', async () => {
     const backend = createMockUiBackend({ scenario: 'ready' })
     const catalog = await backend.chat.listProviders()

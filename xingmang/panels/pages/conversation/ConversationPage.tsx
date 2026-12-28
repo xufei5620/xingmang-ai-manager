@@ -208,8 +208,8 @@ export function ConversationPage(props: ConversationPageProps) {
   const folder = detail && !detail.projectFolder.isDefaultWorkspace ? { name: detail.projectFolder.displayName, onOpen: actions.onOpenFolder } : undefined
   const busy = promptId !== undefined && (props.answeringRequestId === promptId || stopping)
 
-  // 更早的还没读，里面可能改过文件，不能当作没改过。
-  const hasPanel = props.header !== undefined && (changes.items.length > 0 || hasEarlier)
+  // 更早的还没读，或本轮改动记录不全，都不能当作没改过。
+  const hasPanel = props.header !== undefined && (changes.items.length > 0 || !changes.complete || hasEarlier)
 
   function drawFooter(): ReactNode {
     if (!detail) return undefined

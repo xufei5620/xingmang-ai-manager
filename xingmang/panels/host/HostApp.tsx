@@ -616,7 +616,7 @@ export function HostApp(props: HostAppProps) {
           chat={chat}
           state={chatState}
           conversationId={conversationId}
-          onOpenFolder={folderId ? () => void chat.openFolder(folderId) : undefined}
+          onOpenFolder={folderId ? () => void chat.openFolder(folderId, conversationId) : undefined}
           openFeatures={workingFeatures}
           back={back}
           onNewConversation={() => {

@@ -551,6 +551,21 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('passes the conversation and folder ids together and refuses malformed targets or paths', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const open = fixture.handlers.get(uiBridgeInvokeChannels.chatOpenProjectFolder)!
+    const ref = { folderId: 'folder-1', conversationId: 'conv-1' }
+    for (const bad of [null, '', 1, '../other', 'a'.repeat(129)]) {
+      expect(await open(ev, { ...ref, conversationId: bad })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    }
+    expect(await open(ev, { ...ref, path: '/tmp' })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.openProjectFolder).not.toHaveBeenCalled()
+    expect(await open(ev, ref)).toEqual(uiOk({ ok: true }))
+    expect(fixture.chat.openProjectFolder).toHaveBeenCalledExactlyOnceWith(ref)
+    fixture.dispose()
+  })
+
   it('accepts plan answers and numbered file-change references but no file paths', async () => {
     const fixture = createBridgeFixture()
     const ev = fixture.trustedEvent()

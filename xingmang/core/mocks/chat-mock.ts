@@ -2670,9 +2670,17 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       })
     },
 
-    async openProjectFolder(input: { readonly folderId: string }) {
+    async openProjectFolder(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
+      if (input?.conversationId !== undefined) {
+        const owned = resolveOwnedConversation(input.conversationId, lease)
+        if (!owned.ok) return owned.error
+        if (owned.entry.detail.projectFolder.folderId !== input.folderId) {
+          return uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，请重新选择。')
+        }
+        return uiOk({ opened: true as const })
+      }
       const staged = stagedFolders.get(input?.folderId)
       if (!staged || staged.ownerSlot !== accountSlot(lease) || staged.sessionRevision !== lease.sessionRevision) {
         return uiErr('PROJECT_FOLDER_NOT_FOUND', '这次选择已过期，请重新选择文件夹。')

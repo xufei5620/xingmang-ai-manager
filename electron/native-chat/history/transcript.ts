@@ -162,11 +162,12 @@ export interface HistoryTurnBuilder {
   step(input: HistoryStepInput): void
   hasStep(id: string): boolean
   settleStep(id: string, result: HistoryStepResult): void
+  markIncompleteFile(file: string | null): void
   /** 收尾并返回这一轮的消息，从旧到新。 */
   finish(end: HistoryTurnEnd, at?: string): HistoryMessageRecord[]
 }
 
-type Draft = { -readonly [K in keyof HistoryMessageRecord]: HistoryMessageRecord[K] }
+type Draft<T = HistoryMessageRecord> = { -readonly [K in keyof T]: T[K] }
 
 function capText(text: string, maximum: number): string {
   return text.length > maximum ? text.slice(0, maximum) : text
@@ -293,7 +294,7 @@ export function mergeFileChange(
   return item
 }
 
-export function createHistoryTurn(turnId: string, scope: HistoryPathScope): HistoryTurnBuilder {
+export function createHistoryTurn(turnId: string, scope: HistoryPathScope, latestFiles?: Map<string, Draft<HistoryFileChangeItem>>): HistoryTurnBuilder {
   const messages: Draft[] = []
   const usedIds = new Set<string>()
   const steps = new Map<string, Draft>()
@@ -301,6 +302,10 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
   const incompleteFiles = new Set<string | null>()
   let sequence = 0
   let sawCommand = false
+
+  function markIncompleteFile(file: string | null): void {
+    incompleteFiles.add(file === null ? null : changeLocation(file, scope).key)
+  }
 
   // 工具给的编号会重复（Codex 的 msg_ 编号跨轮重复过），消息编号要当分页的锚点，必须唯一。
   function messageId(id: string): string {
@@ -334,6 +339,7 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
   }
 
   return {
+    markIncompleteFile,
     user(id, text, at, attachments, skillIds) {
       const draft = push(id, 'user', text, at)
       if (attachments && attachments.length > 0) draft.attachments = attachments
@@ -395,9 +401,7 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
       if (result.status === 'failed') draft.status = 'failed'
       if (result.status === 'completed' && draft.activity.kind === 'edit-file') {
         const actionId = result.fileActionId ?? id
-        for (const file of result.incompleteFilePaths ?? []) {
-          incompleteFiles.add(file === null ? null : changeLocation(file, scope).key)
-        }
+        for (const file of result.incompleteFilePaths ?? []) markIncompleteFile(file)
         for (const change of result.fileChanges ?? []) {
           const item = mergeFileChange(changes, change, scope)
           if (item && actionId) historyActions.set(item, actionId)
@@ -414,18 +418,28 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
       const last = messages.at(-1)
       let closing = last?.role === 'assistant' ? last : undefined
       if (!closing && end.kind === 'completed') closing = messages.filter((message) => message.role === 'assistant').pop()
-      if (!closing && (end.kind !== 'completed' || changes.size > 0)) {
+      const hasFileReport = changes.size > 0 || incompleteFiles.size > 0
+      if (!closing && (end.kind !== 'completed' || hasFileReport)) {
         closing = push('end', 'assistant', '', at ?? last?.createdAt ?? new Date(0).toISOString())
       }
       if (closing) {
-        if (changes.size > 0) {
+        if (hasFileReport) {
+          // 只标记同一文件上一次的原件，保留该轮的对比和操作凭据。残片自己不能新增可操作的文件。
+          for (const key of incompleteFiles) {
+            if (key === null || changes.has(key)) continue
+            const prior = latestFiles?.get(key)
+            if (prior) prior.hasLaterUnconfirmedEdit = true
+          }
           // 残缺的片段可能在另一条工具记录里，等整轮收齐再判断。新对象不带原来的预览。
           const items = [...changes].map(([key, item]) => {
-            if (!incompleteFiles.has(null) && !incompleteFiles.has(key)) return item
-            const { linesAdded, linesRemoved, ...rest } = item
-            const file = { ...rest, diffAvailable: false }
-            const action = historyActions.get(item)
-            if (action) historyActions.set(file, action)
+            let file = item
+            if (incompleteFiles.has(null) || incompleteFiles.has(key)) {
+              const { linesAdded, linesRemoved, ...rest } = item
+              file = { ...rest, diffAvailable: false }
+              const action = historyActions.get(item)
+              if (action) historyActions.set(file, action)
+            }
+            if (!file.outsideProjectFolder) latestFiles?.set(key, file)
             return file
           })
           // 命令改了哪些文件，工具的记录里没有，不能说这就是全部。

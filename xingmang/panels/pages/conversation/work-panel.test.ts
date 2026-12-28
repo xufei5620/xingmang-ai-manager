@@ -54,4 +54,19 @@ describe('changed files of a conversation', () => {
     expect(collectChanges([turn('1', [item('a')], { totalCount: 3 })]).complete).toBe(false)
     expect(collectChanges([])).toEqual({ items: [], complete: true })
   })
+
+  it('keeps only the confirmed name after an unconfirmed edit without changing the earlier turn', () => {
+    const old = { ...item('note.txt', 'old'), hasLaterUnconfirmedEdit: true as const }
+    const other = item('other.txt')
+    const messages = [turn('1', [old, other]), turn('2', [], { complete: false })]
+    const changes = collectChanges(messages)
+    expect(changes.complete).toBe(false)
+    expect(changes.items[0]).toMatchObject({ relativePath: 'note.txt', diffAvailable: false })
+    expect(changes.items[0]).not.toHaveProperty('linesAdded')
+    expect(changes.items[0]).not.toHaveProperty('linesRemoved')
+    expect(changes.items[1]).toEqual(other)
+    expect(old).toMatchObject({ diffAvailable: true, linesAdded: 1 })
+    const latest = item('note.txt', 'new')
+    expect(collectChanges([...messages, turn('3', [latest])]).items).toEqual([latest, other])
+  })
 })

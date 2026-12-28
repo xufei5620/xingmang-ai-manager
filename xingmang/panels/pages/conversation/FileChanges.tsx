@@ -129,6 +129,7 @@ export function ChangeRow({ item, diffs, isSystemOpenable, onRequestDiff, onOpen
 export const FileChanges = memo(function FileChanges({ changes, ...rest }: FileChangesProps) {
   const [showAll, setShowAll] = useState(false)
   const { items, totalCount, complete } = changes
+  const count = Math.max(totalCount, items.length)
   const shortened = !showAll && items.length > maximumRows
   const visible = shortened ? items.slice(0, shortenedRows) : items
   // 清单本身就给不全时，余下的点了也看不到，只写个数。
@@ -136,7 +137,7 @@ export const FileChanges = memo(function FileChanges({ changes, ...rest }: FileC
   return (
     <section className="conversation-files" aria-label="文件改动">
       <div className="conversation-files-title">
-        <b>已修改 {Math.max(totalCount, items.length)} 个文件</b>
+        <b>{count ? `已修改 ${count} 个文件` : '文件改动'}</b>
         {rest.onOpenFolder && <Button variant="quiet" onClick={rest.onOpenFolder}><Icon name="folder-open" size={16} />打开文件夹</Button>}
       </div>
       {visible.map((item) => <ChangeRow key={item.changeId} item={item} {...rest} />)}

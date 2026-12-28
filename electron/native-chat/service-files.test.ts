@@ -62,6 +62,60 @@ async function reopened(legacy = false, historyTurnId = 'past') {
 }
 
 describe('files changed by a home conversation', () => {
+  it.each(['xm', 'api'] as const)('confirms only the requested %s conversation when two legacy chats share a workspace', async siteId => {
+    const host = fileHost()
+    const f = fixture()
+    const lease = { ...account, siteId }
+    await f.switchTo(lease)
+    const first = await f.create()
+    const second = await f.create()
+    const { projectFolder: { folderId }, projectPath } = await f.store.update(lease, draft => {
+      for (const entry of draft.conversations) entry.folderIdentity = null
+      return draft.conversations[0]
+    })
+    const chooseFolder = vi.fn(async () => projectPath)
+    const chat = f.build({ ...host, chooseFolder })
+    const [other, selected] = siteId === 'xm' ? [first, second] : [second, first]
+    for (const conversationId of [other, selected]) {
+      expect(take(await chat.getConversation({ conversationId })).projectFolder.folderId).toBe(folderId)
+    }
+    const current = { conversationId: selected, folderId }
+    take(await chat.openProjectFolder(current))
+    const saved = (await f.store.read(lease)).conversations
+    expect(saved.find(item => item.conversationId === selected)?.folderIdentity).toEqual(expect.any(String))
+    expect(saved.find(item => item.conversationId === other)?.folderIdentity).toBeNull()
+    expect(chooseFolder).toHaveBeenCalledTimes(1)
+
+    const restarted = f.build({ ...host, chooseFolder })
+    for (const conversationId of [selected, other]) take(await restarted.getConversation({ conversationId }))
+    take(await restarted.openProjectFolder(current))
+    expect(chooseFolder).toHaveBeenCalledTimes(1)
+    const sibling = { folderId, conversationId: other }
+    take(await restarted.openProjectFolder(sibling))
+    expect(chooseFolder).toHaveBeenCalledTimes(2)
+    expect(host.openFolder.mock.calls).toEqual([[projectPath], [projectPath], [projectPath]])
+  })
+
+  it('never guesses a conversation from a shared folder id even with only one room loaded', async () => {
+    const host = fileHost()
+    const f = fixture()
+    const conversationId = await f.create()
+    const unopened = await f.create()
+    const { projectPath, projectFolder: { folderId } } = await f.store.update(account, draft => {
+      for (const entry of draft.conversations) entry.folderIdentity = null
+      return draft.conversations[0]
+    })
+    const chooseFolder = vi.fn(async () => projectPath)
+    const chat = f.build({ ...host, chooseFolder })
+    take(await chat.getConversation({ conversationId }))
+    for (const input of [{ folderId }, { folderId, conversationId: unopened }, { folderId: 'different', conversationId }]) {
+      expect(await chat.openProjectFolder(input)).toMatchObject({ ok: false })
+    }
+    expect(chooseFolder).not.toHaveBeenCalled()
+    expect(host.openFolder).not.toHaveBeenCalled()
+    expect((await f.store.read(account)).conversations.map(entry => entry.folderIdentity)).toEqual([null, null])
+  })
+
   it.each(['xm', 'api'] as const)('confirms the original %s workspace on the first open after an upgrade', async siteId => {
     const host = fileHost()
     const f = fixture({ defaultScript: { turnId: 'new-turn', actions: [{

@@ -7,7 +7,7 @@ import { isRecord } from '../input-guards'
 import { assertSafeDataFile, findReparseComponent, localPathPresentSync } from '../safe-local-data'
 import {
   isSafeSystemOpenFileName, type ChatDomainService, type ChatFileChangeItem, type ChatFileChangeRefInput,
-  type ChatMessageRecord, type ChatTurnFileChanges,
+  type ChatMessageRecord, type ChatOpenProjectFolderInput, type ChatTurnFileChanges,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { readLiveCodexFileChanges } from './events'
@@ -256,6 +256,24 @@ export function createChatFileMethods(deps: FileDependencies): FileMethods {
     return record
   }
 
+  async function projectDirectory(lease: UiAccountLease, { folderId, conversationId }: ChatOpenProjectFolderInput) {
+    if (!validId(folderId) || (conversationId !== undefined && !validId(conversationId))) reject('INVALID_INPUT')
+    if (conversationId === undefined) {
+      const selected = folders.locate(lease, folderId)
+      if (selected.ok) return selected.data
+      // Older callers only know a folder id. It must identify exactly one
+      // saved conversation, even when just one of several rooms is loaded.
+      const index = await store.read(lease)
+      scope.check(lease)
+      const matches = index.conversations.filter(entry => entry.projectFolder.folderId === folderId)
+      if (matches.length !== 1) throw new ServiceFault(selected.error)
+      conversationId = matches[0].conversationId
+    }
+    const room = rooms.rooms.get(conversationId)
+    if (!room || room.record.projectFolder.folderId !== folderId) reject('PROJECT_FOLDER_NOT_FOUND')
+    return (await confirmProject(lease, room)).projectPath
+  }
+
   function change(input: ChatFileChangeRefInput) {
     checkFields(input, ['conversationId', 'changeId'])
     const { conversationId, changeId } = input
@@ -312,20 +330,9 @@ export function createChatFileMethods(deps: FileDependencies): FileMethods {
       return { ...input, revealed: true as const }
     }),
     openProjectFolder: input => scope.scoped(async lease => {
-      checkFields(input, ['folderId'])
+      checkFields(input, ['folderId', 'conversationId'])
       if (!deps.openFolder) reject('UNSUPPORTED')
-      if (!validId(input.folderId)) reject('INVALID_INPUT')
-      // Before sending, the home page holds a temporary choice. Afterwards
-      // the room owns the grant, including the account's default workspace.
-      const selected = folders.locate(lease, input.folderId)
-      let directory: string
-      if (selected.ok) directory = selected.data
-      else {
-        const room = [...rooms.rooms.values()].find(({ record }) => record.projectFolder.folderId === input.folderId)
-        if (!room) throw new ServiceFault(selected.error)
-        await confirmProject(lease, room)
-        directory = room.record.projectPath
-      }
+      const directory = await projectDirectory(lease, input)
       scope.check(lease)
       try {
         if (findReparseComponent(directory) || !fs.lstatSync(directory).isDirectory()) throw new Error()

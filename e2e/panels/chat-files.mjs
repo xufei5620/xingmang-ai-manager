@@ -34,7 +34,9 @@ export default function register({ check, visit, open }) {
     await page.getByRole('menuitem', { name: '打开文件夹' }).click()
     await page.getByText(problem).waitFor()
     const opened = await page.evaluate(() => window.homeHost.calls.filter(([name]) => name === 'open-folder'))
-    assert.deepEqual(opened, [['open-folder', { folderId: 'default' }]])
+    const conversationId = await page.evaluate(() => window.homeHost.calls.find(([name]) => name === 'send')[1].conversationId)
+    assert.ok(conversationId)
+    assert.deepEqual(opened, [['open-folder', { folderId: 'default', conversationId }]])
     assert.equal(await draft.inputValue(), '下一句')
   })
 }

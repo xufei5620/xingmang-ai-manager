@@ -224,6 +224,12 @@ export interface ChatSelectProjectFolderResult {
   readonly folder: ChatProjectFolderRef | null
 }
 
+export interface ChatOpenProjectFolderInput {
+  readonly folderId: string
+  /** 对话页带上本段的编号。首页刚选好文件夹时还没有对话。 */
+  readonly conversationId?: string
+}
+
 export interface ChatProviderCatalogSnapshot {
   readonly lease: UiAccountLease | null
   readonly providers: readonly ChatProviderOption[]
@@ -478,6 +484,8 @@ export interface ChatFileChangeItem {
   readonly isText: boolean
   /** 若为 `false`（例如靠命令前后扫描发现、没有改前内容的文件），界面不展开对比，直接用系统软件打开或定位文件夹。 */
   readonly diffAvailable: boolean
+  /** 本轮的对比仍可查看，但后续修改记录不全，不能拿它代表最新改动。 */
+  readonly hasLaterUnconfirmedEdit?: true
   /** 主进程按共用名单给出的按钮提示。真正打开前仍须核对文件。 */
   readonly systemOpenable?: boolean
   readonly outsideProjectFolder: boolean
@@ -1219,7 +1227,7 @@ export interface ChatDomainService {
     input?: ChatSelectProjectFolderInput,
   ): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
   /** 在系统的文件管理器里打开客户选好的文件夹。只收编号，位置由主程序自己找，也不还给界面。 */
-  openProjectFolder(input: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
+  openProjectFolder(input: ChatOpenProjectFolderInput): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
   /** 这个账号上次没发出去的字。只存在这台电脑上，每个账号各存各的。文件坏了当没有；正被别的程序占着时报 `CONVERSATION_READ_FAILED`，过一会儿再读。 */
   listDrafts(): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>>
   /** 每改一次叫一次，由主程序攒着写盘，写过了才回话。两段都是空的就清掉。`no-room` 时以前存的那一份也不留，免得回来时少了半截。 */

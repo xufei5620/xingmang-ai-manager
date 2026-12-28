@@ -894,8 +894,9 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     /** 在系统的文件管理器里打开选好的文件夹。位置由主程序自己找，打不开的原因也由它说。 */
-    openFolder(folderId: string) {
-      return folders.open(folderId, () => chat.openProjectFolder({ folderId }), notify, unfinishedMessage)
+    openFolder(folderId: string, conversationId?: string) {
+      const target = conversationId === undefined ? { folderId } : { folderId, conversationId }
+      return folders.open(JSON.stringify(target), () => chat.openProjectFolder(target), notify, unfinishedMessage)
     },
 
     async browseFolder() {

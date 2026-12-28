@@ -1,7 +1,11 @@
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { describe, expect, it } from 'vitest'
+import { collectChanges } from '../../../xingmang/panels/pages/conversation/work-panel'
 import { createDeepSeekTranscriptParser } from './deepseek'
+import { forEachJsonLine } from './history-files'
 import { readChangePreview, readHistoryChangeAction } from './transcript'
+import { decompressZstdFrames } from './zstd-frames'
 
 function replay(name: string, args: object, meta: object, result: object = {}) {
   const parser = createDeepSeekTranscriptParser({ projectFolders: [path.resolve('project')], userHomes: [] })
@@ -167,6 +171,103 @@ describe('DeepSeek recorded file changes', () => {
       expect(changes).toMatchObject({ complete: false, items: [{ relativePath: 'note.txt', diffAvailable: false }] })
       expect(changes!.items.map(readChangePreview)).toEqual([undefined])
     }
+  })
+
+  describe('incomplete follow-up edits', () => {
+    const scope = { projectFolders: [path.resolve('project')], userHomes: [] }
+    const end = { type: 'turn/end', data: { reason: { kind: 'completed' } } }
+    const initial = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'tool/call', data: { callId: 'first', name: 'apply_patch', arguments: {} } },
+      { type: 'tool/result', data: { message: { toolCallId: 'first' }, meta: { diffs: [
+        { path: 'note.txt', oldText: 'before', newText: 'middle' },
+        { path: 'other.txt', oldText: 'one', newText: 'two' },
+      ] } } },
+    ]
+    const second = { type: 'tool/call', data: { callId: 'second', name: 'edit', arguments: {
+      file_path: './note.txt', old_string: 'middle', new_string: 'proposed',
+    } } }
+    const message = { toolCallId: 'second', isError: false }
+    const target = path.resolve('project', 'note.txt')
+
+    function replayRows(rows: readonly unknown[]) {
+      const parser = createDeepSeekTranscriptParser(scope)
+      for (const row of rows) parser.row(row)
+      return parser.finish().messages
+    }
+
+    it.each([
+      { label: 'missing diffs', tail: [{ type: 'tool/result', data: { message, meta: { path: target } } }] },
+      { label: 'empty diffs', tail: [{ type: 'tool/result', data: { message, meta: { path: target, diffs: [] } } }] },
+      { label: 'missing metadata', tail: [{ type: 'tool/result', data: { message } }] },
+      { label: 'missing result', tail: [] },
+    ])('withdraws the intermediate preview only for the affected file with $label', ({ tail }) => {
+      const messages = replayRows([...initial, second, ...tail, end])
+      const files = messages.at(-1)!.fileChanges!
+      expect(files).toMatchObject({
+        complete: false, totalCount: 2,
+        items: [{ relativePath: 'note.txt', diffAvailable: false }, { relativePath: 'other.txt', diffAvailable: true }],
+      })
+      expect(files.items[0]).not.toHaveProperty('linesAdded')
+      expect(files.items[0]).not.toHaveProperty('linesRemoved')
+      expect(files.items.map(readChangePreview)).toEqual([undefined, { diffText: '-one\n+two', truncated: false }])
+      expect(collectChanges(structuredClone(messages))).toEqual({ complete: false, items: files.items })
+    })
+
+    it('withdraws the intermediate preview when the last result frame is torn', async () => {
+      const result = { type: 'tool/result', data: { message, meta: { diffs: [{ path: 'note.txt', oldText: 'middle', newText: 'after' }] } } }
+      const frames = [...initial, second, result].map(row => zlib.zstdCompressSync(Buffer.from(JSON.stringify(row) + '\n')))
+      const record = await decompressZstdFrames(Buffer.concat(frames).subarray(0, -4), 64 * 1024)
+      expect(record.truncated).toBe(true)
+      const parser = createDeepSeekTranscriptParser(scope)
+      await forEachJsonLine(record.content, { maximumLineBytes: 4096 }, parser.row)
+      const files = parser.finish().messages.at(-1)!.fileChanges!
+      expect(files).toMatchObject({ complete: false, items: [{ diffAvailable: false }, { diffAvailable: true }] })
+      expect(files.items.map(readChangePreview)).toEqual([undefined, { diffText: '-one\n+two', truncated: false }])
+    })
+
+    it('leaves a confirmed preview intact after a failed or rejected edit', () => {
+      for (const tail of [
+        [{ type: 'tool/result', data: { message: { ...message, isError: true } } }],
+        [{ type: 'tool/result', data: { message, error: { code: 'WRITE_FAILED' } } }],
+        [{ type: 'approval/asked', data: { id: 'ask', callId: 'second' } }, { type: 'approval/decided', data: { id: 'ask', outcome: 'rejected' } }],
+      ]) {
+        const files = replayRows([...initial, second, ...tail, end]).at(-1)!.fileChanges!
+        expect(files.complete).toBe(true)
+        expect(readChangePreview(files.items[0])?.diffText).toBe('-before\n+middle')
+      }
+    })
+
+    it('reports a last turn with only a partial result without inventing a confirmed file', () => {
+      const partial = { type: 'tool/result', data: { message, meta: { diffs: [{ path: target, oldText: 'middle' }] } } }
+      const last = [{ type: 'turn/start', data: { turn: 2 } }, second, partial, end]
+      const messages = replayRows([...initial, end, ...last])
+      expect(messages.at(-1)?.fileChanges).toMatchObject({ turnId: 'turn-2', complete: false, totalCount: 0, items: [] })
+      const changes = collectChanges(structuredClone(messages))
+      expect(changes.complete).toBe(false)
+      expect(changes.items.find(item => item.relativePath === 'note.txt')).toMatchObject({ diffAvailable: false })
+      expect(changes.items.find(item => item.relativePath === 'other.txt')?.diffAvailable).toBe(true)
+      const old = messages.find(message => message.turnId === 'turn-1' && message.fileChanges)!.fileChanges!
+      expect(readChangePreview(old.items[0])?.diffText).toBe('-before\n+middle')
+      expect(collectChanges(structuredClone(replayRows(last)))).toEqual({ complete: false, items: [] })
+    })
+
+    it('matches earlier edits by project location without changing their native action or exposing a path', () => {
+      const first = { ...initial[1], seq: 12 }
+      const start = [{ type: 'session', version: 4, id: sessionId }, initial[0], first, initial[2], end]
+      const location = process.platform === 'win32' ? target.toUpperCase() : target
+      const partial = { type: 'tool/result', data: { message, meta: { path: location } } }
+      const messages = replayRows([...start, { type: 'turn/start', data: { turn: 2 } }, second, partial, end])
+      const files = messages.find(message => message.fileChanges)!.fileChanges!
+      expect(files.items[0]).toMatchObject({ hasLaterUnconfirmedEdit: true, diffAvailable: true })
+      expect(readHistoryChangeAction(files.items[0])).toBe('dsh-modern:' + sessionId + ':event:12:tool')
+      expect(readChangePreview(files.items[0])?.diffText).toBe('-before\n+middle')
+      expect(files.items[1]).not.toHaveProperty('hasLaterUnconfirmedEdit')
+      expect(JSON.stringify(messages)).not.toContain(JSON.stringify(location).slice(1, -1))
+      const outside = { type: 'tool/result', data: { message, meta: { path: '../elsewhere/note.txt' } } }
+      const isolated = replayRows([...start, { type: 'turn/start', data: { turn: 2 } }, second, outside, end])
+      expect(collectChanges(isolated).items[0].diffAvailable).toBe(true)
+    })
   })
 
   it('counts a single legacy replacement but never copies its preview across files', () => {
