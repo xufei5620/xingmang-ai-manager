@@ -706,6 +706,8 @@ export interface ChatMessageAttachmentInput {
   readonly sizeBytes: number
 }
 
+export const CHAT_CONVERSATION_IN_USE_MESSAGE = '这段对话正在 Codex 里打开着，请完全退出 Codex 后再试。'
+
 export type ChatErrorCode =
   | 'UNAUTHENTICATED'
   | 'ACCOUNT_SWITCHED'
@@ -737,6 +739,7 @@ export type ChatErrorCode =
   /** 选好的技能在发送之前被移除、停用或改名了。这一条没有发出去，也没有扣费。 */
   | 'SKILL_UNAVAILABLE'
   | 'CONVERSATION_NOT_FOUND'
+  | 'CONVERSATION_IN_USE'
   | 'CONVERSATION_READ_FAILED'
   /** 本机的对话列表打不开。原样留着，客户可以用 `resetConversationRecords` 保留旧文件、重新开始。 */
   | 'CONVERSATION_RECORDS_UNREADABLE'
@@ -1025,6 +1028,7 @@ export type ChatOpenInNativeAppResult =
 export type ChatForkToCliResult =
   | {
       readonly forked: true
+      /** 星芒里接着聊的新对话编号。工具自己的编号不传给界面。 */
       readonly forkedSessionRef: string
       readonly originalConversationId: string
       readonly originalUnchanged: true

@@ -14,6 +14,7 @@ import {
 } from './adapter'
 import type { SpawnAppServerProcess } from '../../codex-remote-process'
 import { createTempWorkDir, writeFakeCodexCliScript, type FakeCodexScenario } from './fake-codex-app-server.test-support'
+import * as standingApprovals from './standing-approvals'
 
 const tempDirs: string[] = []
 const openServers: http.Server[] = []
@@ -59,6 +60,7 @@ function makeAdapterForScenario(options: {
   closeGraceMs?: number
   resolveAttachment?: NativeChatAttachmentResolver
   getSensitiveValues?: () => readonly string[]
+  askBeforeEveryWrite?: boolean
   windowsExecutionMode?: 'trusted-only' | 'same-user'
   env?: NodeJS.ProcessEnv
 }) {
@@ -67,10 +69,16 @@ function makeAdapterForScenario(options: {
   const scriptPath = writeFakeCodexCliScript(workDir, logFile, options.scenario)
   const userHome = options.userHome ?? trackTempDir('xm-codex-user-')
   const realKey = options.realApiKey ?? 'sk-real-secret-upstream-key-999999'
+  const resolveUpstream = vi.fn(async () => ({
+    baseUrl: options.upstreamBaseUrl ?? 'https://api.example.com/v1',
+    apiKey: realKey,
+    allowLoopbackUpstream: true,
+  }))
 
   const adapter = createCodexNativeChatAdapter({
     userHome,
     isPackaged: true,
+    askBeforeEveryWrite: options.askBeforeEveryWrite,
     allowLoopbackUpstream: true,
     stopTimeoutMs: options.stopTimeoutMs ?? 500,
     closeGraceMs: options.closeGraceMs ?? 200,
@@ -87,14 +95,10 @@ function makeAdapterForScenario(options: {
       executable: process.execPath,
       argv: [scriptPath],
     }),
-    resolveUpstream: async () => ({
-      baseUrl: options.upstreamBaseUrl ?? 'https://api.example.com/v1',
-      apiKey: realKey,
-      allowLoopbackUpstream: true,
-    }),
+    resolveUpstream,
   })
 
-  return { adapter, logFile, userHome, realKey }
+  return { adapter, logFile, userHome, realKey, resolveUpstream }
 }
 
 afterEach(async () => {
@@ -463,6 +467,168 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(resumeBoots[1]?.activeModelProvider).toBe('legacy-relay')
 
     await guard.close()
+  })
+
+  describe('threads held by another writer', () => {
+    const source = '019acd7a-30aa-7b67-b031-9efb62c13910'
+    const busy = 'thread ' + source + ' already has an active writer'
+    const settings = { permissionMode: 'ask', modelId: 'o3-text', reasoningEffort: 'high' } as const
+
+    function requests(logFile: string) {
+      return readJsonLines(logFile).filter((line) => /^(thread|turn)\//.test(String(line.type)))
+    }
+
+    it.each([busy, 'resume: ' + busy.toUpperCase() + ' (model_provider "legacy-relay")'])(
+      'reports the writer on resume without provider recovery and redacts the diagnostic for %s',
+      async (message) => {
+        const projectFolder = trackTempDir('xm-codex-busy-')
+        const marker = 'private-writer-marker'
+        const { adapter, logFile, resolveUpstream } = makeAdapterForScenario({
+          scenario: { resumeError: { code: -32600, message: message + ' ' + marker } },
+        })
+        const log = vi.fn()
+        const guard = createNativeChatGuard(adapter, { log, sensitiveValues: [marker] })
+        try {
+          const result = await guard.openOrResumeSession({ projectFolder, permissionMode: 'ask', nativeSessionId: source })
+          expect(result).toMatchObject({ ok: false, error: { code: 'CONVERSATION_IN_USE', retryable: true } })
+          expect(JSON.stringify(result)).not.toMatch(/active writer|private-writer-marker/i)
+          const diagnostic = log.mock.calls.find(([, event]) => event === 'native-chat.open-session.failed')?.[2]
+          expect(diagnostic).toContain(message)
+          expect(diagnostic).not.toContain(marker)
+          expect(requests(logFile).map((line) => line.type)).toEqual(['thread/resume'])
+          expect(resolveUpstream).not.toHaveBeenCalled()
+        } finally {
+          await guard.close()
+        }
+      },
+    )
+
+    it.each([
+      { code: -32603, message: busy },
+      { code: -32600, message: 'thread another already has an active writer' },
+      { code: -32600, message: 'thread already has an active writer' },
+      { code: -32600, message: busy + 's' },
+    ])('leaves other resume failures unchanged for $code / $message', async (resumeError) => {
+      const projectFolder = trackTempDir('xm-codex-resume-')
+      const { adapter, logFile } = makeAdapterForScenario({ scenario: { resumeError } })
+      try {
+        await expect(adapter.openOrResumeSession({ ...settings, projectFolder, nativeSessionId: source }))
+          .rejects.toMatchObject({ code: 'PROVIDER_RESPONSE_FAILED', retryable: false })
+        expect(requests(logFile).map((line) => line.type)).toEqual(
+          resumeError.code === -32600 ? ['thread/resume', 'thread/list'] : ['thread/resume'],
+        )
+      } finally {
+        await adapter.close()
+      }
+    })
+
+    it('forks only on request, carries the model and permission settings and resumes both ids after release', async () => {
+      const projectFolder = trackTempDir('xm-codex-fork-')
+      const { adapter, logFile, resolveUpstream } = makeAdapterForScenario({
+        scenario: { resumeError: { code: -32600, message: busy } },
+      })
+      try {
+        const input = { ...settings, projectFolder }
+        await expect(adapter.openOrResumeSession({ ...input, nativeSessionId: source }))
+          .rejects.toMatchObject({ code: 'CONVERSATION_IN_USE', message: busy, retryable: true })
+        const copy = await adapter.openOrResumeSession({ ...input, forkFromNativeSessionId: source })
+        expect(copy).toMatchObject({ ...input, resumed: false, nativeSessionId: 'thr_fork' })
+        const calls = requests(logFile)
+        expect(calls.map((line) => line.type)).toEqual(['thread/resume', 'thread/fork'])
+        expect(calls[1]?.params).toEqual({
+          threadId: source, model: settings.modelId, approvalPolicy: 'on-request', approvalsReviewer: 'user',
+          sandbox: 'workspace-write', config: expect.objectContaining({ 'features.goals': false }),
+          excludeTurns: true, deferGoalContinuation: true,
+        })
+        await adapter.close()
+        writeFakeCodexCliScript(path.dirname(logFile), logFile, {})
+        for (const nativeSessionId of [source, copy.nativeSessionId]) {
+          expect(await adapter.openOrResumeSession({ ...input, nativeSessionId }))
+            .toMatchObject({ nativeSessionId, resumed: true })
+        }
+        expect(requests(logFile).slice(2)).toMatchObject([
+          { type: 'thread/resume', params: { threadId: source } },
+          { type: 'thread/resume', params: { threadId: copy.nativeSessionId } },
+        ])
+        expect(resolveUpstream).not.toHaveBeenCalled()
+      } finally {
+        await adapter.close()
+      }
+    })
+
+    it('keeps the strict read-only policy and disables hooks when forking', async () => {
+      const projectFolder = trackTempDir('xm-codex-fork-')
+      const { adapter, logFile } = makeAdapterForScenario({
+        askBeforeEveryWrite: true,
+        scenario: { openOverridePermission: { sandbox: { type: 'readOnly', networkAccess: false } } },
+      })
+      // A temporary project may live below the developer's real home and inherit its rules.
+      const approvals = vi.spyOn(standingApprovals, 'hasStandingCodexApprovals').mockReturnValue(false)
+      try {
+        const result = await adapter.openOrResumeSession({ ...settings, projectFolder, forkFromNativeSessionId: source })
+        expect(approvals).toHaveBeenCalledOnce()
+        expect(result).toMatchObject({ nativeSessionId: 'thr_fork', permissionMode: 'ask' })
+        expect(requests(logFile)).toMatchObject([{ type: 'thread/fork', params: {
+          approvalPolicy: process.platform === 'win32' ? 'untrusted' : 'on-request',
+          sandbox: 'read-only', config: { 'features.hooks': false, 'agents.enabled': false },
+        } }])
+      } finally {
+        approvals.mockRestore()
+        await adapter.close()
+      }
+    })
+
+    it('accepts a new id without source metadata but refuses a previously issued id', async () => {
+      const projectFolder = trackTempDir('xm-codex-fork-')
+      const { adapter, logFile } = makeAdapterForScenario({ scenario: { forkedFromId: null } })
+      const input = { ...settings, projectFolder, forkFromNativeSessionId: source }
+      try {
+        const copy = await adapter.openOrResumeSession(input)
+        expect(copy).toMatchObject({ nativeSessionId: 'thr_fork', resumed: false })
+        await adapter.close({ nativeSessionId: copy.nativeSessionId })
+        await expect(adapter.openOrResumeSession(input)).rejects.toMatchObject({ code: 'PROVIDER_RESPONSE_FAILED' })
+        expect(requests(logFile).map((line) => line.type)).toEqual(['thread/fork', 'thread/fork'])
+      } finally {
+        await adapter.close()
+      }
+    })
+
+    it.each([
+      { name: 'no id', scenario: { forkThreadId: null }, code: 'PROVIDER_RESPONSE_FAILED' },
+      { name: 'blank id', scenario: { forkThreadId: '  ' }, code: 'PROVIDER_RESPONSE_FAILED' },
+      { name: 'original id', scenario: { forkThreadId: source }, code: 'PROVIDER_RESPONSE_FAILED' },
+      { name: 'wrong parent', scenario: { forkedFromId: 'another' }, code: 'PROVIDER_RESPONSE_FAILED' },
+      { name: 'missing folder', scenario: { resumeCwd: null }, code: 'INVALID_INPUT' },
+      { name: 'wrong folder', scenario: { resumeCwd: os.tmpdir() }, code: 'INVALID_INPUT' },
+      { name: 'elevated access', scenario: { openOverridePermission: { approvalPolicy: 'never' } }, code: 'PERMISSION_MODE_UNSUPPORTED' },
+      { name: 'writer error on fork', scenario: { forkError: { code: -32600, message: busy } }, code: 'PROVIDER_RESPONSE_FAILED' },
+      { name: 'provider mismatch', scenario: { resumeExpectedProvider: 'legacy-relay' }, code: 'TOOL_NOT_CONFIGURED' },
+    ])('rejects a fork with $name without retry or empty thread', async ({ scenario, code }) => {
+      const projectFolder = trackTempDir('xm-codex-fork-')
+      const { adapter, logFile, resolveUpstream } = makeAdapterForScenario({ scenario })
+      try {
+        await expect(adapter.openOrResumeSession({ ...settings, projectFolder, forkFromNativeSessionId: source }))
+          .rejects.toMatchObject({ code })
+        expect(requests(logFile).map((line) => line.type)).toEqual(['thread/fork'])
+        expect(resolveUpstream).not.toHaveBeenCalled()
+      } finally {
+        await adapter.close()
+      }
+    })
+
+    it('rejects an empty or ambiguous fork before opening a thread', async () => {
+      const projectFolder = trackTempDir('xm-codex-fork-')
+      const { adapter, logFile } = makeAdapterForScenario({ scenario: {} })
+      try {
+        for (const ids of [{ forkFromNativeSessionId: ' ' }, { forkFromNativeSessionId: source, nativeSessionId: source }]) {
+          await expect(adapter.openOrResumeSession({ ...settings, projectFolder, ...ids }))
+            .rejects.toMatchObject({ code: 'INVALID_INPUT' })
+        }
+        expect(readJsonLines(logFile)).toEqual([])
+      } finally {
+        await adapter.close()
+      }
+    })
   })
 
   it('says exactly which folder and files a request is about, below the home directory too, but no secrets', async () => {
