@@ -1030,16 +1030,26 @@ export default function register({ check, open, visit }) {
     const box = await dialog.getByRole('button', { name: '还原 Codex 到', exact: false }).boundingBox()
     // 问的那一行高一些，里面的「还原」往下挪了一点：点在下半截，两下才都落在按钮上。
     const point = [box.x + box.width / 2, box.y + box.height - 6]
-    // 隔得久一点，系统不当成双击，两下都报「第一下」。隔多久由停住的时钟说了算：真等 200 毫秒，
-    // 检查机器卡一下就过了半秒，第二下算客户真点的，问的那句就关掉了。
-    await page.clock.install()
-    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000))
+    // 隔得久一点，系统不当成双击，两下都报「第一下」。第二下由页面自己在问的那句画出来以后马上点：从外面点，
+    // 检查机器卡一下就过了半秒，第二下算客户真点的，问的那句就关掉了。这一页大家共用，不能把它的时钟停住。
+    await page.evaluate(([x, y]) => {
+      window.secondClick = new Promise((resolve) => {
+        addEventListener('click', () => {
+          let frames = 4
+          const next = () => {
+            if (frames-- > 0) return requestAnimationFrame(next)
+            const target = document.elementFromPoint(x, y)?.closest('button')
+            target?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+            resolve(target?.textContent)
+          }
+          next()
+        }, { capture: true, once: true })
+      })
+    }, point)
     await page.mouse.click(...point)
+    assert.equal(await page.evaluate(() => window.secondClick), '还原')
     await dialog.getByText('此备份使用账号 lin 的 API Key').waitFor()
-    await page.clock.runFor(200)
-    assert.equal(await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('button')?.textContent, point), '还原')
-    await page.mouse.click(...point)
-    await page.clock.runFor(1000)
+    await readTheQuestion(page)
     assert.equal(await dialog.getByText('此备份使用账号 lin 的 API Key').count(), 1)
     assert.equal((await called(page, 'restoreBackup')).length, 0)
   })
