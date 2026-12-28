@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createBotsRuntime } from '../bootstrap/ui-domains/bots'
 import type { UiDomainEnvironment } from '../bootstrap/ui-domains/types'
 import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
+import * as bots from './bots-service'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionDetail, CompanionDomainEvent, CompanionTidyPlan, UiAccountLease } from './contract'
@@ -232,6 +233,49 @@ function editStored(botId: string, edit: (bot: Record<string, unknown>) => void)
 }
 
 describe('schedule', () => {
+  async function readyAtNoon() {
+    kit.write('a.pdf')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    await kit.clock.advance(2 * 3_600_000 - 1_000)
+    kit.clock.jump('2026-12-24T12:00:01')
+    // 走真实的系统事件入口，服务和定时器用这台假电脑上的。
+    const factory = vi.spyOn(bots, 'createBotsService').mockReturnValue(service)
+    try {
+      const runtime = createBotsRuntime({
+        platform: 'linux', userDataDirectory: kit.userData, accountSessionReady: Promise.resolve(),
+        runtimeLog: { log: vi.fn(), exception: vi.fn() }, hostOptions: {},
+      } as unknown as UiDomainEnvironment)
+      return { companionId, runtime }
+    } finally {
+      factory.mockRestore()
+    }
+  }
+
+  it('waits after a short nap even when the route listener reports online first', async () => {
+    const { runtime, companionId } = await readyAtNoon()
+    runtime.online?.()
+    runtime.resumed?.()
+    await kit.clock.advance(20_000)
+    runtime.online?.()
+    await kit.clock.advance(9_999)
+    await settle()
+    expect(kit.requests).toHaveLength(1)
+    await kit.clock.advance(1)
+    await until(read(companionId), ({ state }) => state === 'idle' && kit.requests.length === 2)
+    await kit.clock.advance(60_000)
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('checks due bots on reconnect without having to wait for a timer', async () => {
+    const { runtime, companionId } = await readyAtNoon()
+    runtime.online?.()
+    await until(read(companionId), ({ state }) => state === 'idle' && kit.requests.length === 2)
+    expect(kit.requests).toHaveLength(2)
+  })
+
   it('runs on time, then skips while the plan waits for the customer', async () => {
     const { companionId } = await planned()
     unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))

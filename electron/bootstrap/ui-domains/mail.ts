@@ -102,7 +102,7 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
       followAccount()
     },
     online: () => { service.wake() },
-    resumed: () => { service.wake() },
+    resumed: () => { service.resumed() },
     messages: {
       read: async () => buildMailMessages(await service.readNotices()),
       subscribe: (listener) => service.subscribe((event) => { if (event.type === 'state') listener(null) }),

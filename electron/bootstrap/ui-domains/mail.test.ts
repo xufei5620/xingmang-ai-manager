@@ -6,7 +6,8 @@ import tls from 'node:tls'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UI_DOMAIN_CAPABILITY_MATRIX } from '../../../xingmang/core/capability-matrix'
 import { createFakeMailbox } from '../../mail/mailbox-server.test-support'
-import { createFakeModel, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
+import * as mail from '../../mail/mail-service'
+import { createFakeModel, createMailBench, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
 import { RemoteFeatureOffError } from '../../remote-features'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MailEvent } from '../../ui-bridge/core/mail-contract'
@@ -115,6 +116,37 @@ afterEach(async () => {
 })
 
 describe('mail runtime', () => {
+  it('waits a full half minute after a short nap even when the route listener reports online first', async () => {
+    const bench = await createMailBench({ now: new Date(2026, 11, 27, 7, 59) })
+    const mailbox = bench.servers.qq
+    mailbox.options.mails.push(mailFrom(1, new Date(bench.clock.getTime() - 3_600_000)))
+    await bench.connect()
+    await bench.accept()
+    const factory = vi.spyOn(mail, 'createMailService').mockReturnValue(bench.service)
+    try {
+      const runtime = createMailRuntime({
+        userDataDirectory: '', runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(),
+        captureAccount: () => ({ lease: alice, isCurrent: () => true }), notifyCustomer: () => 'requested', hostOptions: {},
+      }, { model: bench.model, limiter: { acquire: async () => undefined } })
+      const visits = mailbox.hosts.length
+      mailbox.options.mails.push(mailFrom(2, bench.clock))
+      await bench.advance(59_000)
+      bench.clock = new Date(bench.clock.getTime() + 2_000)
+      runtime.online?.()
+      runtime.resumed?.()
+      await bench.advance(20_000)
+      runtime.online?.()
+      await bench.advance(9_999)
+      expect(mailbox.hosts).toHaveLength(visits)
+      await bench.advance(1)
+      expect(bench.model.calls).toHaveLength(2)
+      expect(mailbox.hosts).toHaveLength(visits + 1)
+      runtime.dispose?.()
+    } finally {
+      factory.mockRestore()
+    }
+  })
+
   it('sorts the mail out, keeps it over a restart and writes nothing readable to disk or log', async () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime

@@ -50,8 +50,10 @@ export interface MailService extends MailDomainService {
    * 不能加密的电脑上数据只在内存里，先留着；回来的还是同一个人就接着用，换了人、退出了就丢掉。
    */
   pause(): Promise<void>
-  /** 网络恢复、电脑唤醒：马上核对一遍时间，没收成的再收一次。 */
+  /** 网络恢复：马上核对一遍时间，没收成的再收一次。 */
   wake(): void
+  /** 电脑刚醒，等网络恢复以后再收。 */
+  resumed(): void
   /** 给消息中心：只有件数和状态，没有发件人、标题和正文。不联网。读不出来就抛错。 */
   readNotices(): Promise<MailNotices>
   countRunning(): number
@@ -99,6 +101,7 @@ interface Session {
   aiOptionsReadAt: number | null
   readingOptions: Promise<void> | null
   lastAttemptAt: number
+  cancelWakeRetry?: () => void
   /** 上次问的时候，邮件汇报是不是被远程停用了。 */
   isSwitchedOff: boolean
 }
@@ -398,6 +401,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   async function closeSession(session: Session, isPause: boolean): Promise<void> {
     session.isClosing = true
     scheduler.cancel(session.taskId)
+    session.cancelWakeRetry?.()
     cancelHeartbeat?.()
     cancelHeartbeat = null
     session.controller.abort()
@@ -787,6 +791,15 @@ export function createMailService(options: MailServiceOptions): MailService {
     if (session.profile.owed === null || await options.readFeatureOff() !== null) return
     const { owed, enabled, mailboxes } = session.profile
     if (owed === null || !enabled || mailboxes.length === 0 || session.run || session.isClosing || current !== session) return
+    // 上次已领号但没收到信，联网和五分钟心跳都会从这里补收，不能绕开刚睡醒的半分钟。
+    const grace = scheduler.wakeGraceLeft()
+    if (grace > 0) {
+      session.cancelWakeRetry ??= options.setTimer(() => {
+        session.cancelWakeRetry = undefined
+        if (current === session && !session.isClosing) retryOwed(session).catch(onError)
+      }, grace)
+      return
+    }
     const waited = now().getTime() - Date.parse(owed)
     if (waited > DAY_MS || waited < -DAY_MS) {
       await changeProfile(session, (profile) => ({ ...profile, owed: null }))
@@ -812,6 +825,16 @@ export function createMailService(options: MailServiceOptions): MailService {
     if (now().getTime() - session.lastAttemptAt >= RETRY_AFTER_MS) retryOwed(session).catch(onError)
     remind(session).catch(onError)
     pruneReports(session).catch(onError)
+  }
+
+  function wake(resumed: boolean): void {
+    if (!current || current.isClosing) return
+    if (resumed) scheduler.resumed()
+    else scheduler.wake()
+    if (current.isLoaded) {
+      retryOwed(current).catch(onError)
+      tick(current)
+    }
   }
 
   async function stopWhenOff(session: Session): Promise<void> {
@@ -1243,13 +1266,8 @@ export function createMailService(options: MailServiceOptions): MailService {
     },
     switchAccount: (lease) => changeAccount(lease, false),
     pause: () => changeAccount(null, true),
-    wake() {
-      scheduler.wake()
-      if (current?.isLoaded) {
-        retryOwed(current).catch(onError)
-        tick(current)
-      }
-    },
+    wake: () => wake(false),
+    resumed: () => wake(true),
     readNotices,
     countRunning: () => current ? (current.run ? 1 : 0) + current.requests.size : 0,
     mayHaveCharged: () => current !== null && (current.run?.phase === 'analyzing' || current.requests.size > 0),

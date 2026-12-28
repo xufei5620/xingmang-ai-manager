@@ -59,8 +59,9 @@ export interface BotsServiceOptions {
 export interface BotsService extends CompanionDomainService {
   /** 软件打开以后叫一次：把当前账号的 Bot 读出来，定时从这时起算。 */
   start(): Promise<void>
-  /** 电脑从睡眠里醒来，到点该做的补上。 */
+  /** 恢复联网就核对到点的任务。刚睡醒时还要等网络稳定。 */
   wake(): void
+  resumed(): void
   /** 正在用 AI 的、正在搬动文件的各几个，退出前告诉客户。 */
   activeWork(): { readonly asking: number; readonly moving: number }
   /** 准备退出，还不一定退得成：在做的停下、放好，谁来叫都不重新打开。听账号和消息的先留着。可以连着叫。 */
@@ -444,6 +445,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   return {
     wake() {
       current?.session.wake()
+    },
+    resumed() {
+      current?.session.resumed()
     },
     activeWork() {
       const steps = current ? [...current.session.list(), ...current.session.drafts()].flatMap(({ activity }) => activity?.step ?? []) : []

@@ -525,6 +525,7 @@ export function createBotSession(options: BotSessionOptions) {
       }
     },
     wake: (): void => scheduler.wake(),
+    resumed: (): void => scheduler.resumed(),
     list: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.removedAt === null && !bot.draft),
     drafts: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.draft !== null),
     peek: (botId: string): LiveBot | undefined => entries.get(botId),
