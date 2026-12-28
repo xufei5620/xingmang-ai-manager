@@ -988,6 +988,48 @@ describe('createAntigravityService workbench install', () => {
 })
 
 describe('createAntigravityService install', () => {
+  it('removes only the cancelled Antigravity install from the queue without configuring it', async () => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    let release!: () => void
+    const blocker = queue.enqueue('runtime:node', () => new Promise<void>((resolve) => { release = resolve }))
+    const h = harness({ overrides: { enqueue: (key, task, options) => queue.enqueue(key, task, options) } })
+    const request = new AbortController()
+    const resolve = vi.fn(resolveKey)
+    const result = h.service.install('desktop', resolve, undefined, request.signal).catch((error: unknown) => error)
+    expect(queue.snapshot().pendingKeys).toEqual([antigravityInstallQueueKey('desktop')])
+    request.abort(new Error('已取消安装'))
+    const afterCancel = queue.snapshot()
+    release()
+    await blocker
+    expect(await result).toBe(request.signal.reason)
+    expect(afterCancel.pendingKeys).toEqual([])
+    expect(afterCancel.activeKeys).toEqual(['runtime:node'])
+    expect(h.deps.installDesktopWindows).not.toHaveBeenCalled()
+    expect(resolve).not.toHaveBeenCalled()
+    expect(h.settingsWrites).toBe(0)
+  })
+
+  it.each(['win32', 'darwin'] as const)('isolates a cancelled CLI download from the desktop install on %s', async (platform) => {
+    const request = new AbortController()
+    const resolve = vi.fn(resolveKey)
+    const h = harness({
+      platform, overrides: {
+        accountSource: () => 'official',
+        installCli: async ({ signal }) => {
+          request.abort(new Error('已取消安装'))
+          signal?.throwIfAborted()
+          throw new Error('取消没有传到下载')
+        },
+      },
+    })
+    const desktop = h.service.install('desktop', resolve, undefined, new AbortController().signal)
+    await expect(h.service.install('cli', resolve, undefined, request.signal)).rejects.toBe(request.signal.reason)
+    await expect(desktop).resolves.toHaveProperty('status')
+    expect(resolve).not.toHaveBeenCalled()
+    expect(h.settingsWrites).toBe(0)
+    expect(h.profiles).toBe(0)
+  })
+
   for (const platform of ['win32', 'darwin'] as const) {
     it(`aborts Antigravity downloads and skips configuration at shutdown on ${platform}`, async () => {
       const signals: Array<AbortSignal | undefined> = []
