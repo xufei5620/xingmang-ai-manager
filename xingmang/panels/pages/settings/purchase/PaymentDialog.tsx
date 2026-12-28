@@ -3,6 +3,7 @@ import { classNames } from '../../../ui/class-names'
 import { Button } from '../../../ui/controls'
 import { Dialog } from '../../../ui/Dialog'
 import { Icon } from '../../../ui/Icon'
+import { readReducedMotion } from '../../../ui/reduced-motion'
 import { PaymentMark } from '../orders/PaymentMethod'
 import { formatMoney } from '../records/money'
 import { CopyableText, Working } from '../records/RecordParts'
@@ -38,7 +39,7 @@ const countingMilliseconds = 760
 function useCountedAmount(from: number | null, to: number): number {
   const [amount, setAmount] = useState(to)
   useEffect(() => {
-    if (from === null || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (from === null || readReducedMotion()) {
       setAmount(to)
       return undefined
     }

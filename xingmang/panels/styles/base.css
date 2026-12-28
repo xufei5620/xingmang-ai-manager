@@ -58,3 +58,15 @@ body { margin: 0; overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .xm-app *, .xm-app *::before, .xm-app *::after { animation: none !important; transition: none !important; }
 }
+
+/* 应用内也可以单独减少动画，关掉它时仍遵循系统偏好。 */
+[data-reduced-motion='true'] .xm-app {
+  & *, & *::before, & *::after { animation: none !important; transition: none !important; }
+  /* 画在画布上的天气和沿路径飞行的装饰不靠 CSS 动画。 */
+  & .home-weather, & .teamwork-flight { visibility: hidden; }
+  & .first-run-progress.indeterminate > i { width: 100%; opacity: .45; }
+  & :is(.first-run-sending, .conversation-shimmer, .teamwork-thinking, .group-chat-thinking, .group-chat-skeleton span) {
+    background: none;
+    color: var(--ink-2);
+  }
+}

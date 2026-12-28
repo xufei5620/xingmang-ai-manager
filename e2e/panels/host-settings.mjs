@@ -548,6 +548,31 @@ export default function register({ check, open, visit }) {
     assert.deepEqual((await called(page, 'updateSettings')).slice(0, 4), [[{ reduceMotion: true }], [{ largeText: true }], [{ highContrast: true }], [{ hardwareAcceleration: false }]])
   })
 
+  check('reducing motion stops window animations and resetting still respects the system', async (page) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await openSettings(page, {}, '外观设置')
+    const toggle = settings(page).getByRole('switch', { name: '减少动画' })
+    const motion = () => page.evaluate(() => {
+      const probe = document.createElement('div')
+      probe.style.cssText = 'animation: xm-rise 2s; transition: opacity 2s'
+      document.querySelector('.xm-app').append(probe)
+      const style = getComputedStyle(probe)
+      const result = [style.animationName, style.transitionProperty]
+      probe.remove()
+      return result
+    })
+    await toggle.waitFor()
+    assert.deepEqual(await motion(), ['xm-rise', 'opacity'])
+    await toggle.click()
+    await page.waitForFunction(() => document.documentElement.dataset.reducedMotion === 'true')
+    assert.deepEqual(await motion(), ['none', 'none'])
+    await settings(page).getByRole('button', { name: '恢复默认' }).click()
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-reduced-motion'))
+    assert.deepEqual(await motion(), ['xm-rise', 'opacity'])
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    assert.deepEqual(await motion(), ['none', 'none'])
+  })
+
   check('a setting that was not saved goes back and says so', async (page) => {
     await openSettings(page, { saveFails: true }, '网络设置')
     await settings(page).getByRole('radio', { name: '线路 2' }).click()
