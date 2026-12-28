@@ -279,7 +279,7 @@ test('the workflow isolates the api template and signs v2 for each output before
 
 const switchesBash = process.platform === 'win32' ? process.env.XINGMANG_TEST_GIT_BASH : '/bin/bash'
 
-test('a cached switch edit must still match the origin at both sites before the first upload', {
+test('every status edit checks all sources before the first upload', {
   skip: !switchesBash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH',
 }, () => {
   const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'service-status.yml'), 'utf8'))
@@ -296,45 +296,69 @@ test('a cached switch edit must still match the origin at both sites before the 
     's3api get-object')
       [[ "$*" = *"--range bytes=0-16384"* ]] || return 42
       case "$*" in
-        *"--key xm/service-status.json"*) printf xm-current > "\${!#}" ;;
-        *"--key api/service-status.json"*)
-          case "$ORIGIN" in
-            NoSuchKey|AccessDenied) echo "An error occurred ($ORIGIN) when calling the GetObject operation" >&2; return 254 ;;
-            *) printf '%s' "$ORIGIN" > "\${!#}" ;;
-          esac ;;
+        *"--key xm/service-status.json"*) origin=$XM_ORIGIN ;;
+        *"--key api/service-status.json"*) origin=$API_ORIGIN ;;
         *) return 43 ;;
+      esac
+      case "$origin" in
+        NoSuchKey|AccessDenied) echo "An error occurred ($origin) when calling the GetObject operation" >&2; return 254 ;;
+        16384|16385) printf '%0*d' "$origin" 0 > "\${!#}" ;;
+        *) printf '%s' "$origin" > "\${!#}" ;;
       esac ;;
-    's3 cp') echo write >> writes ;;
+    's3 cp') echo "$4" >> writes ;;
     *) return 44 ;;
   esac
 }
 ${upload.run}`
-    function attempt(origin, success, approval = 'yes') {
+    function attempt(api, success, { approval, sites = 'xm api', xm = 'xm-current' }) {
       const result = spawnSync(switchesBash, ['--noprofile', '--norc', '-c', offline], {
         cwd: root, encoding: 'utf8', env: {
-          PATH: process.env.PATH, HOME: root, RUNNER_TEMP: '.', SITES: 'xm api', R2_BUCKET: 'test', R2_ACCOUNT_ID: 'test',
-          OBJECT_PREFIX: 'xm', API_OBJECT_PREFIX: 'api', XM_SWITCHES_APPROVAL: approval, API_SWITCHES_APPROVAL: approval, ORIGIN: origin,
+          PATH: process.env.PATH, HOME: root, RUNNER_TEMP: '.', SITES: sites, R2_BUCKET: 'test', R2_ACCOUNT_ID: 'test',
+          OBJECT_PREFIX: 'xm', API_OBJECT_PREFIX: 'api', XM_SWITCHES_APPROVAL: approval, API_SWITCHES_APPROVAL: approval,
+          XM_ORIGIN: xm, API_ORIGIN: api,
         },
       })
       assert.ifError(result.error)
-      assert.equal(result.status === 0, success, result.stderr)
+      assert.equal(result.status === 0, success, [sites, approval, xm, api, result.stdout, result.stderr].join(' '))
       const writes = path.join(root, 'writes')
       if (success) {
-        assert.equal(fs.readFileSync(writes, 'utf8').trim(), 'write\nwrite')
+        assert.deepEqual(fs.readFileSync(writes, 'utf8').trim().split('\n'), sites.split(' ').map((site) => 's3://test/' + site + '/service-status.json'))
         fs.unlinkSync(writes)
       } else {
         assert.match(result.stdout, /::error::/)
         assert.equal(fs.existsSync(writes), false)
       }
     }
-    attempt('api-newer', false)
-    attempt('NoSuchKey', false)
-    attempt('api-current', true)
-    attempt('AccessDenied', true, '')
-    fs.unlinkSync(path.join(root, 'api', 'current.json'))
-    attempt('api-current', false)
-    attempt('AccessDenied', false)
-    attempt('NoSuchKey', true)
+    // Maintenance and rollout changes have no switch approval, but preserve fields from the same download.
+    for (const approval of ['yes', '']) {
+      attempt('api-newer', false, { approval })
+      attempt('NoSuchKey', false, { approval })
+      attempt('AccessDenied', false, { approval })
+      attempt('api-current', true, { approval })
+    }
+    const onlyXm = { approval: '', sites: 'xm' }
+    const onlyApi = { approval: '', sites: 'api' }
+    attempt('api-current', false, { ...onlyXm, xm: 'xm-newer' })
+    attempt('AccessDenied', true, onlyXm)
+    attempt('api-current', true, { ...onlyApi, xm: 'AccessDenied' })
+    const current = path.join(root, 'api', 'current.json')
+    fs.writeFileSync(current, '0'.repeat(16384))
+    attempt('16384', true, onlyApi)
+    fs.appendFileSync(current, '0')
+    attempt('16385', false, onlyApi)
+    fs.unlinkSync(current)
+    fs.writeFileSync(path.join(root, 'api', 'xm-template.json'), 'xm-current')
+    for (const approval of ['yes', '']) {
+      attempt('api-current', false, { approval })
+      attempt('AccessDenied', false, { approval })
+      attempt('NoSuchKey', true, { approval })
+    }
+    // The first api file can also inherit release fields from a separate xm download.
+    attempt('NoSuchKey', false, { ...onlyApi, xm: 'xm-newer' })
+    attempt('NoSuchKey', true, onlyApi)
+    fs.unlinkSync(path.join(root, 'api', 'xm-template.json'))
+    attempt('NoSuchKey', false, onlyApi)
+    attempt('NoSuchKey', true, { ...onlyApi, xm: 'NoSuchKey' })
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

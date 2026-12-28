@@ -494,27 +494,34 @@ jobs:
           SITES: ${{ steps.feed.outputs.sites }}
         run: |
           set -euo pipefail
-          # 预览和发布可能碰巧读到同一个缓存。改开关时先逐站和桶内原件核对，再开始第一笔上传。
-          # 上限比客户端的 16 KB 多一个字节，超长的原件不能因前面相同被误认。
-          if [ -n "$XM_SWITCHES_APPROVAL$API_SWITCHES_APPROVAL" ]; then
-            for site in $SITES; do
-              case "$site" in
-                xm) prefix=$OBJECT_PREFIX ;;
-                api) prefix=$API_OBJECT_PREFIX ;;
-                *) echo "::error::不认识的站：$site"; exit 1 ;;
-              esac
-              directory="$RUNNER_TEMP/$site"
-              if aws s3api get-object --bucket "$R2_BUCKET" --key "$prefix/service-status.json" \
-                --range bytes=0-16384 --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
-                "$directory/origin.json" >/dev/null 2>"$directory/origin-error.txt"; then
-                if cmp -s "$directory/current.json" "$directory/origin.json"; then continue; fi
-              elif [ ! -f "$directory/current.json" ] && grep -Fq '(NoSuchKey) when calling the GetObject operation' "$directory/origin-error.txt"; then
-                continue
-              fi
-              echo "::error::$site 的开关原件无法核对或已变化，两站均未上传，请重新预览"
-              exit 1
-            done
-          fi
+          # 即使只改维护或放量，也会把整份状态写回。预览和发布可能同样读到旧缓存，
+          # 所以先把每一份用到的原件都跟桶里核对完，再开始第一笔上传。
+          check_origin() {
+            local prefix="$1" current="$2" directory="${2%/*}"
+            # 多读一个字节，超长的原件不能因前面相同被误认。
+            if aws s3api get-object --bucket "$R2_BUCKET" --key "$prefix/service-status.json" \
+              --range bytes=0-16384 --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+              "$directory/origin.json" >/dev/null 2>"$directory/origin-error.txt"; then
+              if [ "$(wc -c < "$directory/origin.json")" -le 16384 ] && cmp -s "$current" "$directory/origin.json"; then return 0; fi
+            elif [ ! -f "$current" ] && grep -Fq '(NoSuchKey) when calling the GetObject operation' "$directory/origin-error.txt"; then
+              return 0
+            fi
+            echo "::error::$prefix 的状态文件原件无法核对或已变化，未上传任何文件，请重新预览"
+            exit 1
+          }
+          for site in $SITES; do
+            case "$site" in
+              xm) prefix=$OBJECT_PREFIX ;;
+              api) prefix=$API_OBJECT_PREFIX ;;
+              *) echo "::error::不认识的站：$site"; exit 1 ;;
+            esac
+            directory="$RUNNER_TEMP/$site"
+            check_origin "$prefix" "$directory/current.json"
+            if [ "$site" = api ] && [ ! -f "$directory/current.json" ]; then
+              # 历史站首次建文件时，另一次下载的星芒站模板也可能来自缓存。
+              check_origin "$OBJECT_PREFIX" "$directory/xm-template.json"
+            fi
+          done
           for site in $SITES; do
             case "$site" in
               xm) prefix=$OBJECT_PREFIX ;;

@@ -447,6 +447,23 @@ describe('signed service switches', () => {
     expect(parse(signSwitches(fields, 'api'), 'api')).toMatchObject(fields)
   })
 
+  it.each(['xm', 'api'] as const)('checks the %s switch clock independently of the release guard clock', (site) => {
+    const at = (offset: number) => new Date(now.getTime() + offset).toISOString()
+    const release = { ...guard, updatedAt: at(60_000) }
+    const document = (offset: number) => signGuard({
+      ...release, ...signSwitches({ ...fields, switchesUpdatedAt: at(offset) }, site),
+    })
+    expect(parse(document(0), site)).toMatchObject({ ...release, ...fields, switchesUpdatedAt: at(0) })
+    const check = (offset: number) => {
+      const status = parse(document(offset), site)
+      expect(status).toMatchObject(release)
+      expect(status).not.toHaveProperty('switchesUpdatedAt')
+      expect(status).not.toHaveProperty('featuresOff')
+    }
+    check(1)
+    fc.assert(fc.property(fc.integer({ min: 1, max: 86_400_000 }), check))
+  })
+
   it('rejects the whole snapshot instead of dropping one invalid item from a signed list', () => {
     for (const patch of [
       { switchesUpdatedAt: '2026-09-23T07:30:00Z' },

@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as safeData from './safe-local-data'
 import { buildServiceSwitchesPayload, createServiceStatusMonitor, parseServiceStatusDocument, parseServiceSwitches, readServiceStatus, resolveFeaturesOffFor, resolveHiddenPaymentMethodsFor, resolveKnownIssuesFor, type ServiceSwitches } from './service-status'
 import { applyStoredServiceSwitches, createServiceSwitchesStore, parseStoredServiceSwitches } from './service-switches-store'
 
@@ -15,6 +16,7 @@ function temporaryFile(): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -44,6 +46,60 @@ function storeAt(filePath: string) {
 }
 
 describe('service switches store', () => {
+  it.each(['xm', 'api'] as const)('retries a failed startup read before comparing the %s revision', async (site) => {
+    const filePath = temporaryFile()
+    const open = () => createServiceSwitchesStore({ ...options, filePath, site })
+    const recent = signed(switches, 2, site)
+    await open().write(recent)
+    const restarted = open()
+    vi.spyOn(safeData, 'readSafeUtf8FileSync').mockImplementationOnce(() => { throw new Error('busy') })
+    expect(restarted.read()).toBeNull()
+    const failure = vi.fn()
+    const status = await applyStoredServiceSwitches({ maintenance: null, ...signed({}, 1, site) }, restarted, failure)
+    expect(status).toEqual({ maintenance: null, ...recent })
+    expect(open().read()).toEqual(recent)
+    expect(failure).not.toHaveBeenCalled()
+  })
+
+  it('leaves the record untouched until it can be read and keeps the release guard independent', async () => {
+    const filePath = temporaryFile()
+    const recent = signed(switches, 2)
+    await storeAt(filePath).write(recent)
+    const original = fs.readFileSync(filePath, 'utf8')
+    const store = storeAt(filePath)
+    const failure = vi.fn()
+    const guard = { maintenance: null, badVersions: ['0.2.27'] }
+    const read = vi.spyOn(safeData, 'readSafeUtf8FileSync').mockImplementation(() => { throw new Error('busy') })
+    for (const revision of [1, 3]) {
+      expect(await applyStoredServiceSwitches({ ...guard, ...signed({}, revision) }, store, failure)).toEqual(guard)
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(original)
+    }
+    expect(failure).toHaveBeenCalledTimes(2)
+    read.mockRestore()
+    expect(store.read()).toEqual(recent)
+    await store.write(signed({}, 1))
+    expect(storeAt(filePath).read()).toEqual(recent)
+    await store.write(signed({}, 3))
+    expect(storeAt(filePath).read()).toEqual(signed({}, 3))
+  })
+
+  it('restores the verified revision across a clock change and accepts only a newer current snapshot', async () => {
+    const filePath = temporaryFile()
+    const recent = signed(switches, 2)
+    await storeAt(filePath).write(recent)
+    const twoDays = 2 * 24 * 60 * 60 * 1000
+    let clock = new Date(now().getTime() - twoDays)
+    const store = createServiceSwitchesStore({ ...options, filePath, now: () => clock })
+    expect(store.read()).toEqual(recent)
+    await store.write(signed({}, 1 - twoDays))
+    expect(storeAt(filePath).read()).toEqual(recent)
+    clock = now()
+    await store.write(signed({}, 1001))
+    expect(storeAt(filePath).read()).toEqual(recent)
+    await store.write(signed({}, 1000))
+    expect(storeAt(filePath).read()).toEqual(signed({}, 1000))
+  })
+
   it('does not let an older response that arrives last reopen a feature after a restart', async () => {
     const filePath = temporaryFile()
     const store = storeAt(filePath)
