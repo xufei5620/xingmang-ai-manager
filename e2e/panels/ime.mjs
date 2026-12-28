@@ -375,7 +375,10 @@ export default function register({ check, open }) {
           }
           render(function GuardedMemory() {
             const { tracker, question } = useUnsavedTextGuard()
+            const [left, setLeft] = React.useState(false)
+            if (left) return '已回到首页'
             return React.createElement(UnsavedTextProvider, { tracker },
+              React.createElement('button', { onClick: () => tracker.guard(() => setLeft(true)) }, '回到首页'),
               React.createElement(BotSettingsCard, { bot: salesDoneBot, actions: { onSaveMemory }, startsAtLogin: true }), question)
           })
         } else {
@@ -412,6 +415,41 @@ export default function register({ check, open }) {
 
     if (name !== 'Bot memory with unsaved changes') continue
     for (const mode of ['new', 'existing']) {
+      check(`leaving while saving the ${mode} Bot memory never promises to discard the write`, async (page) => {
+        const field = await openExample(page)
+        const card = page.locator('#ime-example')
+        const home = button(card, '回到首页')
+        const question = card.getByRole('dialog')
+        await button(card, mode === 'new' ? '添加记忆' : '编辑').first().press('Enter')
+        const draft = '每周五发汇总'
+        await field.fill(draft)
+        const save = button(card, '保存')
+        await save.press('Enter')
+        await home.press('Enter')
+        assert.equal(await question.locator('p').textContent(), '正在保存，离开后仍可能存上。')
+        assert.equal(await button(question, '不保存').count(), 0)
+        await button(question, '留在这里').press('Enter')
+        await page.evaluate(() => window.finishMemorySave(false))
+        await card.locator('.bots-memory-editor input:read-write').waitFor()
+        assert.equal(await field.inputValue(), draft)
+        await home.press('Enter')
+        assert.equal(await question.locator('p').textContent(), 'Bot 的记忆还没保存，现在离开就没了。')
+        assert.equal(await button(question, '不保存').count(), 1)
+        await button(question, '继续编辑').press('Enter')
+
+        // 第二次保存一直没有回话也能离开。等两帧和半秒，走正式的防双击保护。
+        await save.press('Enter')
+        await home.press('Enter')
+        const leave = button(question, '仍然离开')
+        await leave.waitFor()
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600)))))
+        await leave.press('Enter')
+        await card.getByText('已回到首页').waitFor()
+        await page.evaluate(() => window.finishMemorySave(true))
+        assert.equal(await field.count(), 0)
+        assert.equal(await page.evaluate(() => window.memorySaves.length), 2)
+      })
+
       check(`a slow save protects the ${mode} Bot memory and lets the user retry after failure`, async (page) => {
         const field = await openExample(page)
         const card = page.locator('#ime-example')

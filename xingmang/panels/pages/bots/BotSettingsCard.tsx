@@ -19,7 +19,7 @@ interface MemoryEditorProps {
 function MemoryEditor({ initial, pending, onSave, onCancel }: MemoryEditorProps) {
   const [text, setText] = useState(initial)
   const leave = useLeaveGuard()
-  useUnsavedText('Bot 的记忆', text.trim() !== '' && text.trim() !== initial)
+  useUnsavedText('Bot 的记忆', text.trim() !== '' && text.trim() !== initial, pending)
   function submit(event: FormEvent) {
     event.preventDefault()
     if (pending) return
