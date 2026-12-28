@@ -55,6 +55,16 @@ export function describeFailure(failure: InstallFailure, { platform, disk, netwo
       }
     case 'blocked':
       return { title: '安装文件被安全软件拦截', detail: '请在安全软件中允许星芒 AI，然后重试。', actions: [retry, { id: 'show-steps', label: '查看步骤' }] }
+    case 'file-busy':
+      return { title: '安装文件被占用', detail: '请关闭正在使用它的程序后重试。', actions: [retry] }
+    case 'file-access':
+      return { title: '无法访问安装文件', detail: '请检查文件夹权限后重试。', actions: [retry] }
+    case 'permission-check':
+      return { title: '无法确认安装目录权限', detail: '请检查文件夹权限后重试。', actions: [retry] }
+    case 'permission-timeout':
+      return { title: '核对安装权限超时', detail: '请稍后重试。', actions: [retry] }
+    case 'runtime-timeout':
+      return { title: '检查运行环境超时', detail: '请稍后重试。', actions: [retry] }
     case 'disk':
       return {
         title: disk?.volume ? appendToName(disk.volume, '空间不足') : '磁盘空间不足',
@@ -147,6 +157,11 @@ function countByPercent(percent: number): number {
 export const installFailures: Readonly<Record<NonNullable<FirstRunInstallState['failureKind']>, InstallFailure>> = {
   network: 'network',
   'antivirus-or-permission': 'blocked',
+  'file-busy': 'file-busy',
+  'file-access': 'file-access',
+  'permission-check': 'permission-check',
+  'permission-timeout': 'permission-timeout',
+  'runtime-timeout': 'runtime-timeout',
   'disk-space': 'disk',
   'elevation-declined': 'authorization',
   'integrity-or-trust': 'damaged',

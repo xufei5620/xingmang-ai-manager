@@ -16,7 +16,12 @@ export type FirstRunInstallFailure = { readonly restart: true } | {
 /** 客户看到的原因只从这里出：安装服务的原话可能带路径和错误码，只进本机日志。 */
 export const installFailureMessages: Readonly<Record<FirstRunInstallFailureKind, string>> = {
   network: '网络连接中断，恢复连接后可继续安装。',
-  'antivirus-or-permission': '安装文件被安全软件或系统权限拦截，请允许后重试。',
+  'antivirus-or-permission': '安装文件被安全软件拦截，请检查拦截记录后重试。',
+  'file-busy': '安装文件被占用，请关闭正在使用它的程序后重试。',
+  'file-access': '无法访问安装文件，请检查文件夹权限后重试。',
+  'permission-check': '无法确认安装目录权限，请检查文件夹权限后重试。',
+  'permission-timeout': '核对安装权限超时，请稍后重试。',
+  'runtime-timeout': '检查运行环境超时，请稍后重试。',
   'disk-space': '磁盘空间不足，清理后重试。',
   'elevation-declined': '未获得系统授权，运行环境尚未安装。',
   'integrity-or-trust': '安装文件不完整，已清理，请重试。',
@@ -50,8 +55,8 @@ function* failureTexts(error: unknown): Iterable<string> {
 
 /**
  * 现成的安装服务只抛一句中文，没有错误码可认，所以按句子归类；认不出的归 unknown，不硬猜。
- * 先后有讲究：授权窗口点了「否」排在网络前面，免得让客户去查网络；主程序装完对不上按被拦截算
- * （文件多半是被安全软件动了），下载下来就对不上的才算安装文件不完整。
+ * 先判本机的授权、目录和运行环境；同一个超时码放在下载阶段才是网络问题。
+ * 占用、访问失败、校验失败都不能证明安全软件拦截过文件。
  */
 export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
   let fetchFailed = false
@@ -73,10 +78,18 @@ function classifyFailureText(text: string): FirstRunInstallFailure {
     return { restart: false, kind: 'elevation-declined', message: administratorRequiredMessage, retryable: false }
   }
   if (/已取消管理员授权|未获得管理员权限|管理员授权使用了另一个|错误 1925/.test(text)) return { restart: false, kind: 'elevation-declined' }
-  if (/\bENOSPC\b|空间不足/.test(text)) return { restart: false, kind: 'disk-space' }
-  if (/\b(?:EPERM|EACCES|EBUSY|ETXTBSY)\b|拒绝访问|文件被占用|(?:主程序|聊天组件)校验失败|安装(?:位置安全|目录权限)|未找到可用的 Node\.js/.test(text)) {
-    return { restart: false, kind: 'antivirus-or-permission' }
+  if (text.includes('旧版本回滚失败')) {
+    return { restart: false, kind: 'unknown', message: '未能恢复旧版本，工具可能无法打开。请重新安装，如仍失败，请联系客服。' }
   }
+  if (/\bENOSPC\b|空间不足/.test(text)) return { restart: false, kind: 'disk-space' }
+  if (text.trim() === '安装文件被安全软件拦截') return { restart: false, kind: 'antivirus-or-permission' }
+  if (/安装目录权限核对超时|无法确认受保护目录.*的所有者.*\bETIMEDOUT\b/.test(text)) return { restart: false, kind: 'permission-timeout' }
+  if (/运行环境版本检查超时/.test(text)) return { restart: false, kind: 'runtime-timeout' }
+  if (/安装(?:位置安全|目录权限)|受保护目录.*(?:ACL|所有者|管理权限|非管理员身份写入)/.test(text)) return { restart: false, kind: 'permission-check' }
+  if (/\b(?:EBUSY|ETXTBSY)\b|文件被占用/.test(text)) return { restart: false, kind: 'file-busy' }
+  if (/\b(?:EPERM|EACCES)\b|拒绝访问/.test(text)) return { restart: false, kind: 'file-access' }
+  if (/未找到可用的 Node\.js/.test(text)) return { restart: false, kind: 'unknown', message: '未检测到可用的运行环境，请重试。' }
+  if (text === '安装后仍未检测到工具') return { restart: false, kind: 'unknown', message: '安装后仍未检测到工具，请重试。' }
   // 证书校验发生在获取安装包之前，不能说安装包已损坏或已清理。
   const connection = classifyNetworkFailure(text)
   if (connection === 'certDate') return { restart: false, kind: 'unknown', message: networkFailureMessages.certDate }

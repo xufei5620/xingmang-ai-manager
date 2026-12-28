@@ -585,8 +585,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   async function finishInstall(target: Session, providerId: string): Promise<void> {
     const provider = effectiveProvider(target)
     if (provider?.availability !== 'ready') {
-      // 安装服务说装好了、列表里却还是没有：多半是装完就被安全软件删了，绝不说「已就绪」。
-      throw new Error(provider?.availability === 'not-installed' ? 'EPERM' : '安装后仍不可用')
+      // 再次检测仍然找不到工具，不足以推断文件被删或操作系统拒绝了访问。
+      throw new Error(provider?.availability === 'not-installed' ? '安装后仍未检测到工具' : '安装后仍不可用')
     }
     target.run = null
     target.resolution = { ...target.resolution, autoInstallAllowed: false, showInstallAction: false }

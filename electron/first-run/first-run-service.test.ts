@@ -632,7 +632,9 @@ describe('first run journey', () => {
     await enqueue()
     world.installs[0].done.resolve()
     await settle()
-    expect((await state()).installState).toMatchObject({ phase: 'failed', failureKind: 'antivirus-or-permission' })
+    expect((await state()).installState).toMatchObject({
+      phase: 'failed', failureKind: 'unknown', customerMessage: '安装后仍未检测到工具，请重试。', retryable: true,
+    })
     expect(world.attempts).toEqual([])
   })
 
