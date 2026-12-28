@@ -252,7 +252,7 @@ const skills = {
 }
 
 /** 这台电脑上装着 Codex 桌面端，别的原版都没装。 */
-const agentsSnapshot = { accountLabel: '星芒账号', tools: [{ id: 'codex-desktop', status: { kind: 'installed', version: '1.0', updateVersion: null } }] } as unknown as AgentsSnapshot
+const agentsSnapshot = { accountLabel: '当前账号', tools: [{ id: 'codex-desktop', status: { kind: 'installed', version: '1.0', updateVersion: null } }] } as unknown as AgentsSnapshot
 const agents = {
   getSnapshot: async () => ok(agentsSnapshot),
   async launch(input: { readonly toolId: AgentToolId }) {
