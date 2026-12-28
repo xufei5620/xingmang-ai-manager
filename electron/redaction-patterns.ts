@@ -21,6 +21,15 @@ const KEY_TAIL = '(?![A-Za-z0-9_-])'
 // `\b[a-z]` could start; the part in front of that letter is kept in `$1`.
 const URL_USERINFO_WITH_PASSWORD = /(?<![a-z0-9+.-])(?=\b[a-z]|[a-z0-9+.-]*?[+.-][a-z])([a-z0-9+.-]+:\/\/)[^\s/?#@:]*:[^\s/?#@]*@/gi
 
+// A proxy, websocket or database may use the username slot alone for the
+// credential. Keep SSH's ordinary git@host spelling when there is no password.
+const URL_USERINFO = /\b((?:https?|wss?|socks(?:4a?|5h?)?|ftps?|sftp|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|imaps?|smtps?):\/\/)[^\s/?#@"'<>]+@/gi
+
+// Package registries, Slack, Hugging Face, Stripe, Google OAuth, Feishu and
+// Telegram. Keep the length floors: package names also start with npm_ or hf_.
+const SERVICE_TOKEN = /\b(?:npm_|hf_|xox[baprs]-|[sr]k_(?:test|live)_)[A-Za-z0-9_-]{20,}|\b(?:ya29\.|1\/\/)[A-Za-z0-9._~-]{20,}|\bcli_[a-fA-F0-9]{12,}\b|\b[tu]-[A-Za-z0-9._-]{24,}/g
+const BOT_TOKEN = /(?:(?<=\bbot)|\b)\d{6,12}:[A-Za-z0-9_-]{30,}/g
+
 // A JWT is three base64url segments. The first is a JSON header, and `{"`
 // followed by a letter always encodes to `eyJ`; the header has to name its
 // `alg`, so even `{"alg":"none"}` runs past the floor of ten after `eyJ`.
@@ -76,9 +85,8 @@ function redactPrivateKeyBlocks(value: string, replacement: string): string {
  *   `@xai-official/grok` in install logs readable
  * - `ghp_…` / `github_pat_…` / `glpat-…` GitHub and GitLab access tokens
  * - URL userinfo: private Git sources are pasted as
- *   `https://user:token@host/repo` (#537). Any userinfo on http(s) is a
- *   credential; other schemes only lose it when a password is present, so
- *   `ssh://git@host` stays readable.
+ *   `https://user:token@host/repo` (#537). Any userinfo on an authenticated
+ *   service above is a credential. Other schemes only lose it alongside a password.
  * - PEM private key blocks (`-----BEGIN … PRIVATE KEY-----` through the
  *   matching END line, or to the end of the text when the END line was cut
  *   off): Codex reads `~/.ssh` or a `.pem` on request and its answer goes to
@@ -98,13 +106,15 @@ export function redactSecretShapes(value: string, replacement = REDACTED): strin
   // caller's `$` is doubled to come out as a single `$`.
   const text = replacement.replaceAll('$', '$$$$')
   return redactPrivateKeyBlocks(value, replacement)
-    .replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, `$1${text}@`)
+    .replace(URL_USERINFO, `$1${text}@`)
     .replace(URL_USERINFO_WITH_PASSWORD, `$1${text}@`)
     .replace(new RegExp(`\\bgh[pousr]_[A-Za-z0-9]{20,}${KEY_TAIL}`, 'g'), text)
     .replace(new RegExp(`\\bgithub_pat_[A-Za-z0-9_]{20,}${KEY_TAIL}`, 'g'), text)
     .replace(new RegExp(`\\bglpat-[A-Za-z0-9_-]{20,}${KEY_TAIL}`, 'g'), text)
     .replace(JSON_WEB_TOKEN, text)
     .replace(CLOUD_ACCESS_KEY_ID, text)
+    .replace(SERVICE_TOKEN, text)
+    .replace(BOT_TOKEN, text)
     .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, `$1${text}`)
     .replace(new RegExp(`\\bsk-[A-Za-z0-9_-]{6,}${KEY_TAIL}`, 'gi'), text)
     .replace(new RegExp(`\\bAIza[A-Za-z0-9_-]{35,}${KEY_TAIL}`, 'g'), text)
@@ -117,11 +127,12 @@ export function redactSecretShapes(value: string, replacement = REDACTED): strin
 // `--bearer-token-env-var`, whose values are not secrets, readable. Each
 // segment of the name ends at its own separator, so a long flag name cannot
 // make the match backtrack badly.
-const CREDENTIAL_FLAG = '--?(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|key|token|secret|password|passwd|auth)'
+const CREDENTIAL_FLAG = '--?(?:[A-Za-z0-9]+[_-])*(?:(?:api|access|private|signing)?key|(?:api|bearer|access|refresh|id|auth)?token|(?:api|client)?secret|password|passwd|passphrase|pwd|auth(?:orization|[_-]?code)?|bearer|cookies?|credentials?|otp|totp|code[_-]?verifier)'
 const CREDENTIAL_FLAG_ARGUMENT = new RegExp(`^${CREDENTIAL_FLAG}$`, 'i')
-const CREDENTIAL_FLAG_ASSIGNMENT = new RegExp(`^${CREDENTIAL_FLAG}=([\\s\\S]+)$`, 'i')
+const CREDENTIAL_FLAG_ASSIGNMENT = new RegExp(`^${CREDENTIAL_FLAG}[:=]([\\s\\S]+)$`, 'i')
+const CREDENTIAL_FLAG_IN_JSON = new RegExp(`("${CREDENTIAL_FLAG}"\\s*,\\s*")(?!-)(?:[^"\\\\]|\\\\.)*"`, 'gi')
 const CREDENTIAL_FLAG_IN_TEXT = new RegExp(
-  `((?:^|[\\s"'])${CREDENTIAL_FLAG}(?:=|\\s+(?!-)))(?:"[^"]*"|'[^']*'|[^\\s"']+)`,
+  `((?:^|[\\s"'])${CREDENTIAL_FLAG}(?:[:=]|\\s+(?!-)))(?:"[^"]*"|'[^']*'|[^\\s"']+)`,
   'gi',
 )
 
@@ -136,10 +147,65 @@ const CREDENTIAL_FLAG_IN_TEXT = new RegExp(
 // a name starts: without it a long run of letters (a base64 blob, an 8 KB
 // filler value in a log detail) is rescanned from every position in it, which
 // is quadratic and timed out the runtime log's oversized-detail test.
-export const SECRET_FIELD_NAME = '(?:api[_-]?key|(?<![a-z0-9_-])(?:[a-z0-9]+[_-])+key|authorization|token|secret|password|passwd|cookies?|credentials?)'
-const DOUBLE_QUOTED_SECRET_FIELD = new RegExp(`(${SECRET_FIELD_NAME}"\\s*[:=]\\s*)"[^"]*"`, 'gi')
-const SINGLE_QUOTED_SECRET_FIELD = new RegExp(`(${SECRET_FIELD_NAME}'\\s*[:=]\\s*)'[^']*'`, 'gi')
-const SECRET_FIELD = new RegExp(`(${SECRET_FIELD_NAME}\\s*[:=]\\s*)(?:"[^"]*"|'[^']*'|[^\\s,;]+)`, 'gi')
+const KEY_NAME = /(?:api|access|private|signing|secret|auth|bot|webhook|ssh)[_ -]?key(?:[_-]?(?:id|value))?|(?<![a-z0-9_-])(?!has[_-])(?:[a-z0-9]+[_-])+key/.source
+const LOGIN_NAME = /authorization|(?:token|secret|password|cookie|credential)(?:[_-]?value)?|passwd|passphrase|cookies|credentials|bearer|(?<![a-z0-9])(?:auth|pwd|totp|otp)/.source
+const PROOF_NAME = /(?:auth(?:orization)?|verification|recovery|login)[_-]?code|session[_-]?id|code[_-]?verifier|security[_-]?proof|signature|授权码|验证码|密码|密钥|令牌/.source
+const NOT_PRESENCE_FLAG = /(?<!has(?:[_-]?(?:api|access|refresh|auth|private|client))?[_-]?)/.source
+const FIELD_NAME = `${NOT_PRESENCE_FLAG}(?:${KEY_NAME}|${LOGIN_NAME}|${PROOF_NAME})`
+const PRESENCE_NAME = /has[_-]?(?:(?:api|access|refresh|auth|private|client)[_-]?)?(?:key|token|secret|password|credentials?|cookies?)/.source
+const PRESENCE_FIELD = new RegExp(PRESENCE_NAME + '$', 'i')
+export const SECRET_FIELD_NAME = `(?:${FIELD_NAME}|${PRESENCE_NAME}(?!["']?\\s*[:=：]\\s*(?:true|false)\\b))`
+const SENSITIVE_FIELD = new RegExp(`(?:^keys?|^(?:api|secret|private|access)[_-]?keys|^(?:(?:access|auth|refresh|id|api)[_-]?)?tokens|^secrets|${FIELD_NAME})$`, 'i')
+
+/** Structured `key` holds credentials. In prose, `install.queued key=codex` is a queue entry. */
+export function isSensitiveFieldName(name: string): boolean {
+  const normalized = name.normalize('NFKC').trim().replace(/\p{Cf}/gu, '').replace(/[\s.]+/g, '_')
+  return SENSITIVE_FIELD.test(normalized)
+}
+
+export function isSensitiveField(name: string, value: unknown): boolean {
+  return isSensitiveFieldName(name) || (typeof value !== 'boolean' && PRESENCE_FIELD.test(name))
+}
+
+const QUOTED_FIELD_NAME = `(?:${SECRET_FIELD_NAME}|(?<=["'])keys?)`
+const DOUBLE_QUOTED_SECRET_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}"\\s*[:=：]\\s*)"[^"]*"`, 'gi')
+const SINGLE_QUOTED_SECRET_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}'\\s*[:=：]\\s*)'[^']*'`, 'gi')
+// Only spare a quote when it closes a JSON string. In mixed shell output a
+// quote can sit *inside* an unquoted credential, including an escaped tail.
+const SECRET_FIELD = new RegExp(`(${SECRET_FIELD_NAME}\\s*[:=：]\\s*)(?:"[^"]*"|'[^']*'|\\[REDACTED\\](?=[&#"'])|(?:[^\\s,;"'，；]|["'](?![}\\]]|,\\s*["']))+)`, 'gi')
+const STRUCTURED_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}["']\\s*[:=：]\\s*)(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|true\\b|false\\b|[\\[{])`, 'gi')
+
+// An OTP can be a number and credentials can be a whole object/array. Walk
+// nested values once, respecting quotes and escapes. Serialising the whole
+// input would discard formatting and cannot handle JSON embedded in a log.
+function redactStructuredFields(value: string): string {
+  if (!/["']\s*[:=：]\s*[-\dtf[{]/i.test(value)) return value
+  let output = ''
+  let copied = 0
+  STRUCTURED_FIELD.lastIndex = 0
+  for (let field = STRUCTURED_FIELD.exec(value); field; field = STRUCTURED_FIELD.exec(value)) {
+    const start = field.index + field[1].length
+    let end = STRUCTURED_FIELD.lastIndex
+    if (field[2] === '[' || field[2] === '{') {
+      if (value.startsWith(REDACTED, start) || value.startsWith('[已隐去]', start)) continue
+      let quote = ''
+      let depth = 1
+      while (end < value.length && depth > 0) {
+        const ch = value[end++]
+        if (quote) {
+          if (ch === '\\') end++
+          else if (ch === quote) quote = ''
+        } else if (ch === '"' || ch === "'") quote = ch
+        else if (ch === '[' || ch === '{') depth++
+        else if (ch === ']' || ch === '}') depth--
+      }
+    }
+    output += value.slice(copied, start) + `"${REDACTED}"`
+    copied = end
+    STRUCTURED_FIELD.lastIndex = end
+  }
+  return copied ? output + value.slice(copied) : value
+}
 
 // A quoted value printed the way JSON, JavaScript, Python and the shells
 // print one carries a quote of its own as `\"`. The field rules read a value
@@ -259,7 +325,7 @@ export function redactSecretFields(value: string): string {
 
 /** `redactSecretFields` with the marks of `escapedQuoteMark` and `escapedFlagQuoteMark` still in it. */
 function markSecretFields(value: string): string {
-  return value
+  return redactStructuredFields(value)
     // MCP servers are commonly launched as `npx some-server --token <value>`.
     // The `name=value` rules below never see the space-separated spelling, and
     // a bare `--key=` is not one of their names, so a failed `mcp add` printed
@@ -267,12 +333,13 @@ function markSecretFields(value: string): string {
     // A child that echoes its command line back escapes a quote inside a
     // quoted value (`--token "abc\"def"`), and the value read to its first
     // quote is marked like the field values below.
+    .replace(CREDENTIAL_FLAG_IN_JSON, `$1${REDACTED}"`)
     .replace(CREDENTIAL_FLAG_IN_TEXT, (argument, flag: string) => `${flag}${REDACTED}${escapedFlagQuoteMark(argument.slice(flag.length))}`)
     // An Authorization value is `<scheme> <credentials>`. The unquoted rule
     // below stops at the space and would hide only the scheme word, leaving a
     // `Basic` credential (base64 of user:password) readable. A `Bearer` value
     // the shape rules already turned into `[REDACTED]` cannot match again.
-    .replace(/(authorization\s*[:=]\s*)[A-Za-z][A-Za-z0-9-]*\s+[A-Za-z0-9._~+/=-]{6,}/gi, `$1${REDACTED}`)
+    .replace(/(authorization\s*[:=]\s*)[A-Za-z][A-Za-z0-9-]*\s+[A-Za-z0-9._~+/=-]+/gi, `$1${REDACTED}`)
     // A Cookie header joins its pairs with `; `, where the unquoted rule below
     // stops, so `Cookie: session=…; refresh=…` would lose only its first pair.
     // Only `name=value` segments are taken, which leaves `Set-Cookie` flags such
@@ -287,6 +354,8 @@ function markSecretFields(value: string): string {
     .replace(SINGLE_QUOTED_SECRET_FIELD, (field, name: string) => `${name}'${REDACTED}'${escapedQuoteMark(field.slice(name.length))}`)
     .replace(SECRET_FIELD, (field, name: string) => {
       const hiddenValue = field.slice(name.length)
+      // 诊断说明里环境变量名后接的是完整的中文说明，真正的赋值仍按字段处理。
+      if (/^[A-Z][A-Z0-9_]*_KEY：$/.test(name) && /^从[\u4e00-\u9fff]{1,16}打开(?:的工具|时)不受影响$/.test(hiddenValue)) return field
       return `${name}${REDACTED}${escapedQuoteMark(hiddenValue)}${flagMarkHiddenAgain(hiddenValue)}`
     })
 }
@@ -296,7 +365,12 @@ function markSecretFields(value: string): string {
  * Gemini REST API authenticates with `?key=AIza…`.
  */
 export function redactSecretQueryParameters(value: string): string {
-  return value.replace(/([?&](?:api[_-]?key|key|token)=)[^&\s]+/gi, `$1${REDACTED}`)
+  return value.replace(/([?#&]([\w.-]+)=)(?:[^&#\s"'<>]|["'](?![}\]]|,\s*["']|$))+/g, (parameter, prefix: string, name: string) => {
+    // OAuth and signed-link names are only unambiguous inside a URL. In
+    // particular, a diagnostic's `code=EACCES` must remain visible.
+    return isSensitiveFieldName(name) || /^(?:sig|sign|code|ticket|q-ak|sid|session|pass|pin)$/i.test(name)
+      ? prefix + REDACTED : parameter
+  })
 }
 
 /**
@@ -319,17 +393,22 @@ export function credentialArgumentValues(argv: readonly string[]): string[] {
 }
 
 export function redactSecretPatterns(value: string): string {
-  // The query rule runs before the rest of an escaped value is hidden: a
-  // parameter that starts in there can run past the value's closing quote.
-  return hideRestOfEscapedQuotedValues(redactSecretQueryParameters(markSecretFields(redactSecretShapes(value))))
+  // Identify URL value boundaries before the general unquoted name=value
+  // rule, which would otherwise consume the rest of the query as well.
+  return hideRestOfEscapedQuotedValues(markSecretFields(redactSecretQueryParameters(redactSecretShapes(value))))
 }
 
-// The address shape the crash reporter hides. The lookbehind lets a match start
-// only where a local part can start, so a long run of address characters with
-// no `@` in it (a base64 blob in a log line) is scanned once rather than once
-// per position. The domain has to end on a letters-only label, which keeps npm
-// pins such as `@openai/codex@0.130.0-alpha.12` readable.
-const EMAIL_ADDRESS = /(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9_-])/g
+// Match the printed separators instead of decoding or normalising the whole
+// line. Keep at least one domain dot and a non-numeric final label so npm
+// pins like `@openai/codex@0.130.0-alpha.12` stay readable. Starting only at
+// the beginning of a local part avoids repeatedly reading a long blob.
+const EMAIL_AT = /@|＠|%(?:25){0,3}40|\\{1,8}u0040|&#(?:64|x40);|&commat;|\[at\]|\(at\)/i
+const EMAIL_DOT = /\.|．|。|%(?:25){0,3}2e|\\{1,8}u002e|&#(?:46|x2e);|\[dot\]|\(dot\)/i
+const EMAIL_LOCAL = /[\p{L}\p{N}\p{M}\p{Cf}._%+-]/u.source
+const EMAIL_ADDRESS = new RegExp(
+  `(?<!${EMAIL_LOCAL})(${EMAIL_LOCAL})${EMAIL_LOCAL}*[ \\t]{0,8}(?:${EMAIL_AT.source})[ \\t]{0,8}` +
+  `((?:[\\p{L}\\p{N}-]+[ \\t]{0,8}(?:${EMAIL_DOT.source})[ \\t]{0,8})+(?:xn--[a-z0-9-]+|\\p{L}{2,}))(?![\\p{L}\\p{N}_-])`, 'giu',
+)
 
 /**
  * Half-hides email addresses: `alice@qq.com` becomes `a***@qq.com`. Support can
@@ -338,6 +417,53 @@ const EMAIL_ADDRESS = /(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@
  * the feedback exports apply this; the crash reporter hides the whole address,
  * and nothing on screen is masked.
  */
-export function maskEmailAddresses(value: string): string {
-  return value.replace(EMAIL_ADDRESS, '$1***@$2')
+export function maskEmailAddresses(value: string, replacement?: string): string {
+  if (!EMAIL_AT.test(value)) return value
+  return value.replace(EMAIL_ADDRESS, (_address, first: string, domain: string) => replacement ?? `${first}***@${domain}`)
+}
+
+const HIDDEN_VALUE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:\[(?:REDACTED(?:_EMAIL|_URL)?|已隐去|TRUNCATED)\]|\*{3,})$/i
+
+function isPlainSecretFree(value: string): boolean {
+  // Different outputs use different markers. A URL serializer percent-encodes
+  // the brackets in userinfo, and a header may keep its authentication scheme.
+  const shown = value
+    .replace(/%5BREDACTED%5D|\[已隐去\]/gi, REDACTED)
+    .replace(/(authorization\s*[:=]\s*)(?:Bearer|Basic|Token)\s+(?=\[REDACTED\])/gi, '$1')
+  return redactSecretPatterns(shown) === shown && maskEmailAddresses(shown) === shown
+}
+
+/**
+ * Last check on a redacted string or JSON document. Check decoded names and
+ * string values too: a field may itself hold another serialised log entry.
+ * Context-specific known values, paths and packed data belong to the caller.
+ */
+export function isSecretFree(value: string, checkText?: (text: string) => boolean): boolean {
+  const pending: unknown[] = [value]
+  while (pending.length) {
+    const current = pending.pop()
+    if (typeof current === 'string') {
+      if (HIDDEN_VALUE.test(current)) continue
+      if (/^\s*[\[{"]/.test(current) && /[\]}"]\s*$/.test(current)) {
+        try {
+          const parsed: unknown = JSON.parse(current)
+          pending.push(parsed)
+          continue
+        } catch {
+          // A stack trace or already masked value may look like partial JSON.
+        }
+      }
+      if (!isPlainSecretFree(current) || (checkText && !checkText(current))) return false
+    } else if (Array.isArray(current)) {
+      if (credentialArgumentValues(current.map((item) => typeof item === 'string' ? item : '')).some((item) => item && !HIDDEN_VALUE.test(item))) return false
+      for (const item of current) pending.push(item)
+    } else if (current && typeof current === 'object') {
+      for (const [name, entry] of Object.entries(current)) {
+        if (!isPlainSecretFree(name) || (checkText && !checkText(name))) return false
+        if (isSensitiveField(name, entry) && entry !== null && entry !== '' && !(typeof entry === 'string' && HIDDEN_VALUE.test(entry))) return false
+        pending.push(entry)
+      }
+    }
+  }
+  return true
 }

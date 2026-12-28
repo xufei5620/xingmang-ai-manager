@@ -4,7 +4,7 @@
 // 慢的电脑好几秒，这几秒切去微信等着粘，窗口没了焦点，页面写剪贴板被拒，复制失败、客服窗口也不开。
 // 现在拼和写都在主进程（ipc/handlers/runtime-logs.ts），页面只交客户填的那几样；留言类型的说法放这里，
 // 页面那一排选项和主进程拼的第一行用同一份，渲染层也就给不了这三样以外的第一行。
-import { redactSecretPatterns } from './redaction-patterns'
+import { maskEmailAddresses, redactSecretPatterns } from './redaction-patterns'
 
 export type FeedbackMessageType = 'bug' | 'idea' | 'other'
 
@@ -28,8 +28,7 @@ export function isFeedbackMessageType(value: unknown): value is FeedbackMessageT
 
 /**
  * v4 第 10 批按问 5：不往服务器提交，客户自己发给客服。类型、客户写的、联系方式、身份行、最近一次出错；
- * 勾了「附带反馈报告」再接上整份反馈报告（主进程已经脱敏）。
- * 客户自己写的那几行再过一遍打码表（I13）：描述里偶尔会贴上 sk-… 或 Bearer …。
+ * 主进程会用本机目录、登录名和当前配置复核整段。这里只依赖两端共用的文本规则（I6）。
  */
 export function buildFeedbackMessage(input: {
   type: FeedbackMessageType
@@ -47,6 +46,6 @@ export function buildFeedbackMessage(input: {
   if (input.identity) lines.push(input.identity)
   if (input.lastFailure) lines.push(input.lastFailure)
   if (input.reportMissing) lines.push('反馈报告：本次未能生成')
-  const head = redactSecretPatterns(lines.join('\n'))
-  return input.report ? `${head}\n\n${input.report}` : head
+  if (input.report) lines.push('', input.report)
+  return maskEmailAddresses(redactSecretPatterns(lines.join('\n')))
 }

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import fc from 'fast-check'
+import { describe, expect, it, vi } from 'vitest'
 import {
   buildCrashReportEnvelope,
   buildCrashReportEvent,
@@ -62,6 +63,17 @@ describe('redactCrashText', () => {
 
   it('removes the account email address', () => {
     expect(redactCrashText('登录失败：buyer@example.com', '')).toBe('登录失败：[REDACTED_EMAIL]')
+  })
+
+  it('applies the shared command, header and cookie rules before stack-specific fields', () => {
+    const text = redactCrashText([
+      'launch --token fake-flag-value --key=fake-assignment',
+      'Authorization: Basic fake-basic-value',
+      'Cookie: sid=fake-first; refresh=fake-second',
+    ].join('\n'), '')
+    expect(text).not.toContain('fake-')
+    expect(text).toContain('launch')
+    expect(text).toContain('Authorization:')
   })
 
   // The next search starts where the last address ended, not only after a
@@ -145,6 +157,35 @@ describe('parseCrashStackFrames', () => {
     expect(parseCrashStackFrames('Error: boom\n  caused by something', '')).toEqual([])
   })
 
+  it('never treats a line inside a multi-line secret as an application frame', () => {
+    const stack = [
+      '-----BEGIN PRIVATE KEY-----',
+      '    at fake-hidden (xingmang://app/assets/private-data.js:1:1)',
+      '-----END PRIVATE KEY-----',
+      '    at render (xingmang://app/assets/view.js:7:12)',
+    ].join('\n')
+    const frames = parseCrashStackFrames(stack, '')
+    expect(frames.map((frame) => frame.function)).toEqual(['render'])
+  })
+
+  it('bounds each serialized frame and the aggregate without losing the top application frame', () => {
+    const error = new Error('render')
+    error.stack = [
+      '    at render (xingmang://app/assets/view.js:7:12)',
+      '    at read (' + 'x'.repeat(12_000) + ':7:12)',
+      ...Array.from({ length: 80 }, () => '    at read (' + '文'.repeat(600) + ':1:2)'),
+    ].join('\n')
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error }, runtime, fixedNow)
+    const frames = event.exception.values[0].stacktrace?.frames ?? []
+    expect(frames.at(-1)).toMatchObject({ filename: 'app:///dist/assets/view.js', lineno: 7, colno: 12 })
+    for (const frame of frames) {
+      expect(frame.filename.length).toBeLessThanOrEqual(512)
+      expect(frame.abs_path).toBe(frame.filename)
+      expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(4 * 1024)
+    }
+    expect(Buffer.byteLength(buildCrashReportEnvelope(event, fixedNow))).toBeLessThanOrEqual(64 * 1024)
+  })
+
   it('files packaged frames under the address their source maps were uploaded to', () => {
     const stack = [
       'Error: boom',
@@ -194,6 +235,16 @@ describe('crashReportRelease and crashReportDist', () => {
 })
 
 describe('buildCrashReportEvent', () => {
+  it('keeps the source map release and distribution when a profile shares an application word', () => {
+    for (const account of ['manager', 'win32', 'x64']) {
+      const event = buildCrashReportEvent({
+        mechanism: 'renderer-error', source: 'renderer', error: '页面异常',
+      }, { ...runtime, homeDirectory: 'C:\\Users\\' + account }, fixedNow)
+      expect(event.release).toBe(runtime.release)
+      expect(event.dist).toBe(runtime.dist)
+    }
+  })
+
   it('carries only the redacted exception, never identity or request data', () => {
     const error = new Error('保存失败 C:\\Users\\yoyo\\.codex\\auth.json sk-abcdef123456')
     error.stack = `Error: ${error.message}\n    at write (C:\\Users\\yoyo\\app\\a.js:3:9)`
@@ -227,6 +278,64 @@ describe('buildCrashReportEvent', () => {
     expect(event.exception.values[0].stacktrace).toBeUndefined()
     expect(event.level).toBe('error')
   })
+
+  it('reads only diagnostic data fields from a rejected object, without running accessors or serializers', () => {
+    const read = vi.fn(() => 'private-body')
+    const error = {
+      name: 'StorageError',
+      message: '读取失败',
+      stack: '    at open (xingmang://app/assets/view.js:2:4)',
+      response: { data: 'private-reply' },
+      toJSON: read,
+      get code() { return read() },
+    }
+    const event = buildCrashReportEvent({ mechanism: 'unhandledRejection', source: 'main', error }, runtime, fixedNow)
+    expect(read).not.toHaveBeenCalled()
+    expect(event.exception.values[0]).toMatchObject({ type: 'StorageError', value: '读取失败' })
+    expect(event.exception.values[0].stacktrace?.frames[0].filename).toBe('app:///dist/assets/view.js')
+    expect(JSON.stringify(event)).not.toContain('private-')
+  })
+
+  it('never serializes object-valued fields, cycles or arbitrary rejection details', () => {
+    const error = {
+      name: ['private-name'],
+      message: { value: 'private-message' },
+      code: { value: 'private-code' },
+      body: 'private-body',
+      toString: () => 'private-string',
+    }
+    const cycle = { ...error }
+    Object.assign(cycle, { self: cycle })
+    for (const reason of [error, { ...error, cause: error }, cycle]) {
+      const event = buildCrashReportEvent({ mechanism: 'unhandledRejection', source: 'main', error: reason }, runtime, fixedNow)
+      expect(event.exception.values[0]).toMatchObject({ type: 'Error', value: '未知错误' })
+      expect(JSON.stringify(event)).not.toContain('private-')
+    }
+  })
+
+  it('protects wrapped values and private locations in all report text while preserving source maps', () => {
+    const packed = Buffer.from('password=fake-packed-data').toString('base64')
+    const error = new Error('读取失败 ' + packed + ' buyer%40example.test')
+    error.name = 'Error --token fake-name'
+    error.stack = [
+      '    at fetch --token fake-function (xingmang://app/assets/view.js?tab=details:4:5)',
+      '    at read (D:\\private-work\\private-file.ts:1:3)',
+    ].join('\n')
+    const event = buildCrashReportEvent({
+      mechanism: 'renderer-error --token fake-mechanism',
+      source: 'renderer',
+      error,
+      context: String.raw`打开 {\"password\":\"fake-escaped\"} \\private-machine\share\private-file.pdf 192.168.7.24 /Users/Other Name/private-file.csv`,
+    }, { ...runtime, osRelease: 'OS --token fake-release' }, fixedNow)
+    const body = buildCrashReportEnvelope(event, fixedNow)
+    for (const part of [packed, 'fake-', 'private-', '192.168.7.24', 'Other Name', 'buyer', 'example.test']) {
+      expect(body.includes(part), part).toBe(false)
+    }
+    expect(body).toContain('读取失败')
+    expect(body).toContain('app:///dist/assets/view.js')
+    expect(event.release).toBe(runtime.release)
+    expect(event.dist).toBe(runtime.dist)
+  })
 })
 
 describe('buildCrashReportEnvelope', () => {
@@ -243,6 +352,49 @@ describe('buildCrashReportEnvelope', () => {
     expect(itemHeader.type).toBe('event')
     expect(itemHeader.length).toBe(Buffer.byteLength(lines[2], 'utf8'))
     expect(JSON.parse(lines[2]).event_id).toBe('abcdef')
+  })
+
+  it('refuses residual credentials and oversized UTF-8 envelopes before they can reach the transport', () => {
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error: '页面异常' }, runtime, fixedNow)
+    for (const altered of [
+      { ...event, extra: { context: 'Authorization: Basic fake-residual' } },
+      { ...event, event_id: 'password=fake-id' },
+      { ...event, tags: { note: '文'.repeat(24_000) } },
+    ]) {
+      expect(() => buildCrashReportEnvelope(altered, fixedNow)).toThrow(/错误报告/)
+    }
+  })
+
+  it.each([
+    ['a wrapped value', Buffer.from('password=fake-packed-data').toString('base64')],
+    ['a private network address', '192.168.7.24'],
+    ['a private local path', '/Users/PrivatePerson/private-file.pdf'],
+  ])('rejects %s even when it was introduced after the event was built', (_kind, context) => {
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error: '页面异常' }, runtime, fixedNow)
+    event.extra = { context }
+    expect(() => buildCrashReportEnvelope(event, fixedNow)).toThrow(/^错误报告未通过发送前检查，已取消发送。$/)
+  })
+})
+
+describe('crash reporting with random inputs', () => {
+  it('redacts credentials spanning display limits before shortening any field', () => {
+    fc.assert(fc.property(fc.integer({ min: 4, max: 8 }), fc.integer({ min: 1, max: 999_999 }), (offset, suffix) => {
+      const crossing = (limit: number) => '字'.repeat(limit - offset) + 'sk-canary' + suffix
+      const error = new Error(crossing(2048))
+      error.name = crossing(200)
+      error.stack = '    at ' + crossing(200) + ' (xingmang://app/assets/view.js:2:1)'
+      const event = buildCrashReportEvent({
+        mechanism: crossing(200), source: 'renderer', error, context: crossing(1024),
+      }, runtime, fixedNow)
+      const exception = event.exception.values[0]
+      expect(JSON.stringify(event)).not.toContain('sk-c')
+      expect(JSON.stringify(event)).not.toMatch(/\[REDA?C?T?E?D?"/)
+      expect(exception.stacktrace?.frames[0].filename).toBe('app:///dist/assets/view.js')
+      expect(exception.type.length).toBeLessThanOrEqual(200)
+      expect(exception.value.length).toBeLessThanOrEqual(2048)
+      expect(exception.mechanism.type.length).toBeLessThanOrEqual(200)
+      expect(event.extra?.context.length).toBeLessThanOrEqual(1024)
+    }))
   })
 })
 

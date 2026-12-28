@@ -14,7 +14,7 @@ import { errors } from './registry/errors'
 import { presentOperationFailure, type OperationTarget } from './operation-error'
 import { formatCalendarTime, formatClockTime } from './calendar-time'
 import { matchAccountErrorMessage } from './features/auth/account-errors'
-import { redactSecretPatterns } from '../../electron/redaction-patterns'
+import { isSecretFree, maskEmailAddresses, redactSecretPatterns } from '../../electron/redaction-patterns'
 import { isChineseSentence } from '../../electron/chinese-sentence'
 import { isCodexDesktopProbeFailure, isCodexDesktopUnrecognizedProbeResult } from '../../electron/codex-desktop-probe-failure'
 import { stripIpcErrorPrefix } from './ipc-error-prefix'
@@ -73,13 +73,20 @@ export const redactedPathPlaceholder = '本机路径'
  * 文件名里的字符、引号和断句标点，所以不会一路吞进路径后面那句话或下一个带引号
  * 的路径。最后一节照旧到空格为止：过了最后一个分隔符，分不出哪是文件名、哪是句子。
  */
+export function redactReportText(value: string): string {
+  // Work on the whole field: cutting it first can leave half an address or
+  // key that no longer matches. A path must never consume the next stack frame.
+  const safe = maskEmailAddresses(redactSecretPatterns(value.replaceAll('\0', '')), '[REDACTED_EMAIL]')
+    .replace(/[A-Za-z]:\\(?=[^\s;；：，。！？])(?:[^\\/\r\n<>:"|?*';；：，。！？]*\\)*[^\s;；：，。！？]*/g, redactedPathPlaceholder)
+    .replace(/\\\\(?=[^\s;；：，。！？])(?:[^\\/\r\n<>:"|?*';；：，。！？]*\\)*[^\s;；：，。！？]*/g, redactedPathPlaceholder)
+    .replace(/(?:[A-Za-z]:)?\/(?:Users|home)\/(?=[^\s;；：，。！？])(?:[^\\/\r\n<>:"|?*';；：，。！？]*\/)*[^\s;；：，。！？]*/g, redactedPathPlaceholder)
+  return isSecretFree(safe) ? safe : '[REDACTED]'
+}
+
 export function userFacingErrorMessage(error: unknown) {
-  return rawErrorMessage(error)
+  return redactReportText(rawErrorMessage(error))
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .trim()
-    .replace(/[A-Za-z]:\\(?=[^\s;；，。！？])(?:[^\\/<>:"|?*';；，。！？]*\\)*[^\s;；，。！？]*/g, redactedPathPlaceholder)
-    .replace(/\\\\(?=[^\s;；，。！？])(?:[^\\/<>:"|?*';；，。！？]*\\)*[^\s;；，。！？]*/g, redactedPathPlaceholder)
-    .replace(/\/(?:Users|home)\/(?=[^\s;；，。！？])(?:[^\\/<>:"|?*';；，。！？]*\/)*[^\s;；，。！？]*/g, redactedPathPlaceholder)
     .slice(0, 1_000)
 }
 
@@ -156,7 +163,7 @@ export function errorMessage(error: unknown, fallback = genericFailure) {
   // 带路径的英文会被当成中文原样上屏（第三十批 A）。原样上屏的中文也过一遍 Key 打码表：
   // 主进程把第三方的原话拼在中文后面时，不能连 Key 一起端上屏（第三十批 B，I13）。
   const safe = userFacingErrorMessage(error)
-  if (speaksChinese(safe)) return redactSecretPatterns(safe)
+  if (speaksChinese(safe)) return safe
   // .NET 的 UnauthorizedAccessException 是文件拒绝访问，不是登录过期（#1095，同 detectionFailureMessage）。
   if (/401|unauthorized(?!access)/i.test(safe)) return `${errors.sessionExpired.title}，${errors.sessionExpired.body}。`
   // 限流与超时是两回事：超时让人去查网络，限流只需要等几秒。没有这条，new-api 的英文
@@ -251,7 +258,7 @@ export function failureWithDetail(error: unknown, fallback = genericFailure): { 
  * 错误框和新手引导的红字共用这一份，别各写一套打码。
  */
 export function supportDetailOf(error: unknown): string {
-  const raw = redactSecretPatterns(userFacingErrorMessage(error))
+  const raw = userFacingErrorMessage(error)
   return raw.length > 160 ? `${raw.slice(0, 159)}…` : raw
 }
 export function useResource<T>(load: () => Promise<T>) {

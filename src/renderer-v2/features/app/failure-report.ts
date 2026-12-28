@@ -1,4 +1,5 @@
 import type { RendererErrorPayload } from '../../../../electron/ipc-contract'
+import { redactReportText } from '../../business-common'
 
 // parseRendererError (electron/ipc/parsers/system.ts) refuses the whole report
 // once a field runs past its cap or carries a NUL. Sending React's component
@@ -6,13 +7,18 @@ import type { RendererErrorPayload } from '../../../../electron/ipc-contract'
 // full-page failure reached neither the runtime log nor Sentry: all that was
 // left was one "错误上下文格式错误" line. The caps stay in the main process (I5);
 // the report is fitted under them here instead.
-const contextLimit = 256
+export const rendererErrorLimits = { context: 256, message: 2000, stack: 6000 } as const
 const contextLabel = 'renderer-v2 error-boundary'
-const messageLimit = 2000
-const stackLimit = 6000
 
-function withoutNul(value: string): string {
-  return value.replaceAll('\0', '')
+export function describeRendererError(error: unknown, fallback: string): { message: string; stack?: string } {
+  const message = error instanceof Error ? error.message : error
+  const stack = error instanceof Error ? error.stack : undefined
+  const safeMessage = typeof message === 'string' ? redactReportText(message).trim() : ''
+  const safeStack = typeof stack === 'string' ? redactReportText(stack).slice(0, rendererErrorLimits.stack) : undefined
+  return {
+    message: (safeMessage || fallback).slice(0, rendererErrorLimits.message),
+    stack: safeStack?.trim() ? safeStack : undefined,
+  }
 }
 
 // React lists the component that threw first, so whole frames are kept from the
@@ -30,12 +36,9 @@ function compactComponentStack(componentStack: string, budget: number): string {
 }
 
 export function buildFailureBoundaryReport(error: unknown, componentStack?: string | null): RendererErrorPayload {
-  const message = withoutNul(error instanceof Error ? error.message : typeof error === 'string' ? error : '').trim()
-  const stack = error instanceof Error && error.stack ? withoutNul(error.stack).slice(0, stackLimit) : undefined
-  const frames = compactComponentStack(withoutNul(componentStack ?? ''), contextLimit - contextLabel.length - 1)
+  const frames = compactComponentStack(redactReportText(componentStack ?? ''), rendererErrorLimits.context - contextLabel.length - 1)
   return {
-    message: (message || '界面渲染发生异常').slice(0, messageLimit),
-    stack,
+    ...describeRendererError(error, '界面渲染发生异常'),
     context: frames ? `${contextLabel}\n${frames}` : contextLabel,
   }
 }

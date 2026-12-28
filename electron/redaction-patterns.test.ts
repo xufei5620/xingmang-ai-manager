@@ -5,6 +5,8 @@ import { redactCrashText } from './crash-report'
 import { redactDiagnosticText } from './diagnostics'
 import {
   credentialArgumentValues,
+  isSecretFree,
+  isSensitiveFieldName,
   maskEmailAddresses,
   redactSecretFields,
   redactSecretPatterns,
@@ -489,6 +491,145 @@ describe('maskEmailAddresses', () => {
   })
 })
 
+describe('shared privacy checks', () => {
+  it('distinguishes a localized diagnostic about a variable from an assigned value', () => {
+    const explanation = '终端设置中另行设置了 EXAMPLE_API_KEY：从工具打开时不受影响，请检查设置'
+    expect(redactSecretPatterns(explanation)).toBe(explanation)
+    expect(isSecretFree(explanation)).toBe(true)
+    expect(redactSecretPatterns('EXAMPLE_API_KEY：syntheticValue')).toBe('EXAMPLE_API_KEY：[REDACTED]')
+    expect(redactSecretPatterns('EXAMPLE_API_KEY：测试用的多字占位内容')).toBe('EXAMPLE_API_KEY：[REDACTED]')
+    expect(redactSecretPatterns('密码：示例内容')).toBe('密码：[REDACTED]')
+  })
+
+  it('only treats presence flags as public when they actually contain a boolean', () => {
+    const sample = JSON.stringify({ hasApiKey: 'fixtureText', hasToken: false })
+    expect(isSecretFree(sample)).toBe(false)
+    expect(JSON.parse(redactSecretPatterns(sample))).toEqual({ hasApiKey: '[REDACTED]', hasToken: false })
+  })
+
+  it('redacts additional vendor and bot credentials without consuming adjoining text', () => {
+    const body = 'FakeFiller'.repeat(4)
+    for (const prefix of ['npm_', 'xoxb-', 'xoxp-', 'hf_', 'sk_live_', 'rk_test_', 'ya29.', '1//', 'cli_', 't-', 'u-']) {
+      const key = prefix === 'cli_' ? prefix + 'cafebabe'.repeat(2) : prefix + body
+      expect(redactSecretShapes('before ' + key + ' after'), prefix).toBe('before [REDACTED] after')
+    }
+    const bot = '123456789:' + body
+    expect(redactSecretShapes('bot' + bot + '/sendMessage')).toBe('bot[REDACTED]/sendMessage')
+    expect(redactSecretShapes('npm_install hf_hub xoxb-test cli_demo t-123 u-config 2026:12:28'))
+      .toBe('npm_install hf_hub xoxb-test cli_demo t-123 u-config 2026:12:28')
+  })
+
+  it('redacts credentials from proxy and database URLs, leaving normal SSH names readable', () => {
+    for (const scheme of ['ws', 'wss', 'socks', 'socks5h', 'ftp', 'mongodb+srv', 'redis', 'postgresql', 'amqp']) {
+      expect(redactSecretShapes(scheme + '://fake-credential@host.invalid:123/path'))
+        .toBe(scheme + '://[REDACTED]@host.invalid:123/path')
+    }
+    expect(redactSecretShapes('ssh://git@host.invalid')).toBe('ssh://git@host.invalid')
+  })
+
+  const names = [
+    'privateKey', 'accessKeyId', 'secretAccessKey', 'clientSecret', 'apiKeyValue', 'signingKey', 'accessTokenValue',
+    'refreshCookieValue', 'X-Security-Proof', 'pwd', 'passphrase', 'auth', 'bearer', 'authCode', 'verification_code',
+    'sessionId', 'code_verifier', 'X-Amz-Signature', 'totp', 'otp', '邮箱授权码', '密码', '密钥', '令牌',
+  ]
+
+  it.each(names)('hides a sensitive field named %s in objects and text', (name) => {
+    const source = JSON.stringify({ [name]: 'fake-value', visible: 'ok' })
+    expect(redactSecretPatterns(source)).toBe(JSON.stringify({ [name]: '[REDACTED]', visible: 'ok' }))
+    expect(redactSecretPatterns(name + '=fake-value status=ok')).toBe(name + '=[REDACTED] status=ok')
+    expect(isSensitiveFieldName(name)).toBe(true)
+  })
+
+  it('distinguishes structured credentials from counts, configuration states and queue entries', () => {
+    for (const key of ['key', 'keys', 'X-Api-Key', 'accessTokens', 'refresh_token', 'credentials', 'secretKeys', 'bearerToken', 'api.secret', 'api key']) {
+      expect(isSensitiveFieldName(key), key).toBe(true)
+    }
+    for (const key of ['monkey', 'keyboard', 'cacheKey', 'queueKey', 'tokenCount', 'apiKeyConfigured', 'hasKey', 'hasApiKey', 'max_tokens', 'inputTokens', 'passwordHashRounds', 'session', 'authenticated', 'code']) {
+      expect(isSensitiveFieldName(key), key).toBe(false)
+    }
+    const safe = 'install.queued key=codex hasApiKey=true inputTokens=4 max_tokens=12 apiKeyConfigured=true code=EACCES'
+    expect(redactSecretPatterns(safe)).toBe(safe)
+  })
+
+  it('keeps JSON parseable for numeric or compound credentials and embedded URL parameters', () => {
+    const source = JSON.stringify({ password: 123456, credentials: [{ value: 'fake-inner' }], url: 'wss://host/?token=fake-query&mode=live', ok: true })
+    expect(JSON.parse(redactSecretPatterns(source))).toEqual({
+      password: '[REDACTED]', credentials: '[REDACTED]', url: 'wss://host/?token=[REDACTED]&mode=live', ok: true,
+    })
+    expect(redactSecretPatterns('{"pwd": "fake text", "otp": 123456, "ok": 1}'))
+      .toBe('{"pwd": "[REDACTED]", "otp": "[REDACTED]", "ok": 1}')
+    expect(redactSecretPatterns('密码：fake-value，状态正常')).toBe('密码：[REDACTED]，状态正常')
+  })
+
+  it('hides assigned, colon-delimited and separate credential options and argument lists', () => {
+    const argv = ['--passphrase', 'fake-pass', '--clientSecret=fake-secret', '--pwd:fake-pwd', '--accessToken', 'fake-token', '--auth-code', 'fake-code']
+    expect(credentialArgumentValues(argv)).toEqual(['fake-pass', 'fake-secret', 'fake-pwd', 'fake-token', 'fake-code'])
+    expect(redactSecretPatterns(argv.join(' '))).not.toContain('fake-')
+    expect(redactSecretPatterns(JSON.stringify(argv))).not.toContain('fake-')
+    expect(redactSecretPatterns('server --auth --verbose --password-store basic')).toBe('server --auth --verbose --password-store basic')
+  })
+
+  it('hides short auth values, signed links and fragments without dropping public query parameters', () => {
+    expect(redactSecretPatterns('Authorization: Basic YTpi')).toBe('Authorization: [REDACTED]')
+    expect(redactSecretPatterns('Proxy-Authorization: Bearer abc')).not.toContain('abc')
+    for (const name of ['sig', 'sign', 'signature', 'q-signature', 'X-Amz-Signature', 'access_token', 'refreshToken', 'auth', 'code', 'ticket', 'key', 'code_verifier']) {
+      const prefix = 'app://callback#' + name + '='
+      expect(redactSecretPatterns(prefix + 'fake-value&sort=asc'), name).toBe(prefix + '[REDACTED]&sort=asc')
+    }
+    expect(redactSecretPatterns('status=ok code=EACCES ?cacheKey=demo&monkey=ok')).toBe('status=ok code=EACCES ?cacheKey=demo&monkey=ok')
+  })
+
+  it('hides email variants as well as encoded and internationalised addresses', () => {
+    for (const address of [
+      'alice%40example.invalid', 'alice%2540example.invalid', 'alice＠example．invalid', 'alice @ example . invalid',
+      'alice [at] example [dot] invalid', 'alice(at)example(dot)invalid', 'alice&#64;example.invalid', 'alice\\u0040example.invalid',
+      'alice\u200b@example.invalid', '艾丽丝@例子.中国', 'alice@xn--fsqu00a.xn--fiqs8s', 'alice+work@sub.example.invalid',
+    ]) {
+      const masked = maskEmailAddresses(address)
+      expect(masked, address).not.toMatch(/alice|丽丝/)
+      expect(maskEmailAddresses(address, '[REDACTED_EMAIL]')).toBe('[REDACTED_EMAIL]')
+      expect(maskEmailAddresses(masked)).toBe(masked)
+      expect(isSecretFree(address)).toBe(false)
+      expect(isSecretFree(masked)).toBe(true)
+    }
+  })
+
+  it('accepts clean text and JSON, rejects leaks in text, object names and nested JSON', () => {
+    for (const text of [
+      'token=[REDACTED] api_key=[已隐去] 401', 'Authorization: [REDACTED]', 'Authorization: Bearer [REDACTED]',
+      'a***@example.invalid', '[REDACTED_EMAIL]', '{"password":[REDACTED]}', 'https://[REDACTED]@host.invalid/?key=[REDACTED]',
+      JSON.stringify({ token: '[REDACTED]', key: '[已隐去]', tokenCount: 3, hasKey: true, message: '完成' }),
+      JSON.stringify({ field: 'token', message: 'install.queued key=codex', value: '[TRUNCATED]' }),
+    ]) expect(isSecretFree(text), text).toBe(true)
+    for (const text of [
+      fakeRelayKey, 'Bearer fake-bearer', 'pwd=fake-data', 'a@example.invalid', 'token=[REDACTED]suffix',
+      JSON.stringify({ [fakeRelayKey]: 'ok' }), JSON.stringify({ authCode: 123456 }),
+      JSON.stringify({ credentials: ['fake-private'] }), JSON.stringify({ message: JSON.stringify({ token: 'fake-secret' }) }),
+    ]) expect(isSecretFree(text)).toBe(false)
+  })
+
+  it('keeps scrubbed crash fields and protocol metadata safe to export', () => {
+    for (const text of [
+      'xingmang-ai-manager@9.9.9', '10.0.22631', 'app:///dist/assets/main.js', '?token=[REDACTED]',
+      'Authorization: Bearer [已隐去]', 'user: [REDACTED_EMAIL]', 'https://%5BREDACTED%5D@host.invalid/',
+      JSON.stringify({ authorization: 'Bearer [REDACTED]', apiKey: '***', hasAccessToken: false, hasRefreshCookie: true }),
+    ]) expect(isSecretFree(text), text).toBe(true)
+  })
+
+  it('masks non-string credentials without altering nearby presence flags', () => {
+    const source = JSON.stringify({ credentials: false, hasAccessToken: true, hasRefreshCookie: false })
+    expect(redactSecretPatterns(source)).toBe(JSON.stringify({ credentials: '[REDACTED]', hasAccessToken: true, hasRefreshCookie: false }))
+    const flags = 'hasAccessToken=true hasRefreshCookie=false'
+    expect(redactSecretPatterns(flags)).toBe(flags)
+    expect(isSecretFree(flags)).toBe(true)
+  })
+
+  it('does not skip a second credential option when the first has no value', () => {
+    expect(redactSecretPatterns('["--auth","--token","fake-value","--verbose"]'))
+      .toBe('["--auth","--token","[REDACTED]","--verbose"]')
+  })
+})
+
 describe('shared redaction table', () => {
   const sample = [
     `Bearer ${fakeRelayKey}`,
@@ -597,6 +738,17 @@ describe('redaction with random inputs', () => {
   function textOf(characters: string, minLength: number, maxLength: number) {
     return fc.string({ unit: fc.constantFrom(...characters), minLength, maxLength })
   }
+
+  it('rejects credential-bearing JSON and accepts the same document after redaction', () => {
+    const name = fc.constantFrom('accessKey', 'authCode', 'pwd', 'passphrase', 'cookieValue', 'privateKey')
+    fc.assert(fc.property(name, textOf(alphanumeric, 8, 24), fc.nat(), (key, value, count) => {
+      const source = JSON.stringify({ [key]: value, tokenCount: count })
+      expect(isSecretFree(source)).toBe(false)
+      const shown = redactSecretPatterns(source)
+      expect(JSON.parse(shown)).toEqual({ [key]: '[REDACTED]', tokenCount: count })
+      expect(isSecretFree(shown)).toBe(true)
+    }))
+  })
 
   // Each entry is [what is written, the part that must not survive]. Bodies are
   // drawn from the vendor's own alphabet at the lengths its rule accepts,

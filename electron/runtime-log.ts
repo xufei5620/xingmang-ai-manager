@@ -1,10 +1,14 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { defaultProviderConfigRoots } from './codex-home'
 import { redactCommandText } from './command-runner'
+import { readReportIdentityNames } from './diagnostic-bundle/identity'
+import { createBundleRedactor, redactReportText, ReportPrivacyError, type BundleRedactor, type BundleRedactionContext } from './diagnostic-bundle/redactor'
 import { isRecord } from './input-guards'
-import { maskEmailAddresses } from './redaction-patterns'
+import { credentialArgumentValues, isSensitiveFieldName, maskEmailAddresses } from './redaction-patterns'
 import { drainStartupFailures, redactHomeDirectory, STARTUP_LOG_FILE_NAME } from './startup-log'
+import { cutAtBreak, redactWrappedSecrets } from './wrapped-secrets'
 import {
   appendSafeUtf8File,
   appendSafeUtf8FileSync,
@@ -80,7 +84,17 @@ export type RuntimeEnvironmentDescriber = () => Promise<readonly string[]>
  * 「最近一次自检」那几行，同样由 main.ts 接上。读的是主进程内存里已有的上一份
  * 结果，本模块不认识诊断项，也不会因为要生成报告而触发一次新的自检。
  */
-export type RuntimeSelfCheckDescriber = () => Promise<readonly string[]>
+export type RuntimeSelfCheckDescriber = (sensitiveValues?: readonly string[]) => Promise<readonly string[]>
+
+type FeedbackRedaction = (cachedOnly?: boolean) => Pick<BundleRedactionContext, 'userHome' | 'codexHome' | 'secrets'>
+
+/** 反馈、经典日志列表和恢复页共用。服务还没接好时，仍要遮住本机身份、目录和可识别的凭据。 */
+export function createRuntimeFeedbackRedactor(context?: ReturnType<FeedbackRedaction>, secrets = context?.secrets): BundleRedactor {
+  const roots = context ?? defaultProviderConfigRoots()
+  return createBundleRedactor({
+    userHome: roots.userHome, codexHome: roots.codexHome, identityNames: readReportIdentityNames(), secrets: secrets ?? [], classic: true,
+  })
+}
 
 /**
  * 「运行环境」那几行（系统里的 Node / npm / Python / Git、Codex 桌面端、网络
@@ -121,10 +135,8 @@ export function formatFeedbackLocalTime(at: Date, offsetMinutes = -at.getTimezon
 
 const ENVIRONMENT_TIMEOUT_MS = 2_000
 const ENVIRONMENT_UNREADABLE = '未能读取'
-// A field named exactly `key` (Gemini's `?key=` parameter parsed into an object,
-// MCP env entries) is a credential; `key` as a substring is not (`keyboard`,
-// `monkey`, `cacheKey`), hence the anchors on that one alternative only.
-const SENSITIVE_KEY = /(?:api[_-]?key|authorization|bearer|token|secret|password|credential|cookie)|^key$/i
+// 日志里还可能把字段名拼进错误属性名，保留原有的子串识别范围。
+const SENSITIVE_KEY = /api[_-]?key|authorization|bearer|token|secret|password|credential|cookie/i
 const MAX_TEXT_LENGTH = 8_192
 const MAX_DETAIL_DEPTH = 5
 const MAX_DETAIL_ITEMS = 128
@@ -139,12 +151,7 @@ const MAX_UNSAVED_ENTRIES = 200
 // so existing callers keep their import path.
 export { redactHomeDirectory }
 
-/**
- * 反馈页「运行日志」逐条显示，「复制这一条」把那一条原样复制出去，客户多半直接贴进客服群。
- * 落盘的日志只遮了密钥和邮箱，个人文件夹（带 Windows 用户名）要到生成反馈报告时才换成
- * %USERPROFILE%；列表这条路以前不换，复制一条就把用户名带出去了。这里按报告同一套换掉，
- * 文字和附带信息里每个字符串都换，结构和别的值不动。
- */
+/** 旧调用方只替换个人目录。实际交给反馈页前还要对整个快照做脱敏和复核。 */
 export function redactRuntimeLogEntriesHome(
   entries: readonly RuntimeLogEntry[],
   homeDirectory: string,
@@ -152,13 +159,19 @@ export function redactRuntimeLogEntriesHome(
 ): RuntimeLogEntry[] {
   return entries.map((entry) => ({
     ...entry,
+    id: redactHomeDirectory(entry.id, homeDirectory, platform),
+    timestamp: redactHomeDirectory(entry.timestamp, homeDirectory, platform),
+    source: redactHomeDirectory(entry.source, homeDirectory, platform),
+    event: redactHomeDirectory(entry.event, homeDirectory, platform),
     message: redactHomeDirectory(entry.message, homeDirectory, platform),
     detail: entry.detail ? redactHomeInDetail(entry.detail, homeDirectory, platform) : entry.detail,
   }))
 }
 
 function redactHomeInDetail(value: Record<string, unknown>, homeDirectory: string, platform: NodeJS.Platform): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactHomeInValue(entry, homeDirectory, platform)]))
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
+    redactHomeDirectory(key, homeDirectory, platform), redactHomeInValue(entry, homeDirectory, platform),
+  ]))
 }
 
 function redactHomeInValue(value: unknown, homeDirectory: string, platform: NodeJS.Platform): unknown {
@@ -168,25 +181,27 @@ function redactHomeInValue(value: unknown, homeDirectory: string, platform: Node
   return value
 }
 
-// 邮箱只留第一个字和 @ 后面（a***@qq.com）：客服让客户报一下邮箱就对得上，日志和
-// 反馈报告里却不再有完整地址（#1073 第 5 条 c）。读旧日志也过这里，老条目照样遮。
-function safeText(value: string): string {
-  return maskEmailAddresses(redactCommandText(value)).slice(0, MAX_TEXT_LENGTH)
+// 读取旧日志、写新日志时不访问配置。先遮住编码、转义过的凭据，再按字段预算取整段，
+// 不能把没有固定前缀的值从中间截断，否则导出时拿着完整值也认不出来。
+function safeText(value: string, limit = MAX_TEXT_LENGTH): string {
+  const shown = maskEmailAddresses(redactWrappedSecrets(value, { redactPlain: redactCommandText }))
+  return cutAtBreak(shown, limit) || (shown ? '[TRUNCATED]' : '')
 }
 
 function sanitizeValue(value: unknown, depth = 0, key = ''): unknown {
-  if (SENSITIVE_KEY.test(key)) return '[REDACTED]'
+  if (isSensitiveFieldName(key) || SENSITIVE_KEY.test(key)) return '[REDACTED]'
   if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') {
     return value ?? null
   }
   if (typeof value === 'string') return safeText(value)
   if (typeof value === 'bigint') return value.toString()
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return '[REDACTED]'
   if (depth >= MAX_DETAIL_DEPTH) return '[TRUNCATED]'
   if (value instanceof Error) {
     const metadata = Object.fromEntries(
       Object.entries(value)
         .slice(0, MAX_DETAIL_ITEMS)
-        .map(([name, entry]) => [name, sanitizeValue(entry, depth + 1, name)]),
+        .map(([name, entry]) => [safeText(name), sanitizeValue(entry, depth + 1, name)]),
     )
     // `new Error(message, { cause })` defines cause as non-enumerable, so the
     // entries above never reach it, and a wrapped failure would be logged as
@@ -205,13 +220,15 @@ function sanitizeValue(value: unknown, depth = 0, key = ''): unknown {
     }
   }
   if (Array.isArray(value)) {
-    return value.slice(0, MAX_DETAIL_ITEMS).map((entry) => sanitizeValue(entry, depth + 1))
+    const items = value.slice(0, MAX_DETAIL_ITEMS)
+    const credentials = new Set(credentialArgumentValues(items.map((item) => typeof item === 'string' ? item : '')))
+    return items.map((entry) => typeof entry === 'string' && credentials.has(entry) ? '[REDACTED]' : sanitizeValue(entry, depth + 1))
   }
   if (typeof value === 'object') {
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
         .slice(0, MAX_DETAIL_ITEMS)
-        .map(([name, entry]) => [name, sanitizeValue(entry, depth + 1, name)]),
+        .map(([name, entry]) => [safeText(name), sanitizeValue(entry, depth + 1, name)]),
     )
   }
   return safeText(String(value))
@@ -219,7 +236,8 @@ function sanitizeValue(value: unknown, depth = 0, key = ''): unknown {
 
 function sanitizeDetail(detail: unknown): Record<string, unknown> | null {
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return null
-  return sanitizeValue(detail) as Record<string, unknown>
+  const shown = sanitizeValue(detail)
+  return isRecord(shown) ? shown : null
 }
 
 function emptyCounts(): Record<RuntimeLogLevel, number> {
@@ -267,8 +285,8 @@ function normalizeEntry(value: RuntimeLogEntry): RuntimeLogEntry {
     level: value.level,
     id: safeText(value.id),
     timestamp: safeText(value.timestamp),
-    source: safeText(value.source).slice(0, 80),
-    event: safeText(value.event).slice(0, 120),
+    source: safeText(value.source, 80),
+    event: safeText(value.event, 120),
     message: safeText(value.message),
     detail: sanitizeDetail(value.detail),
   }
@@ -297,7 +315,7 @@ export function summarizeRuntimeLogFile(content: string): RuntimeLogFileSummary 
     if (!validEntry(value)) continue
     total += 1
     counts[value.level] += 1
-    sources.add(safeText(value.source).slice(0, 80))
+    sources.add(safeText(value.source, 80))
     recent.push(value)
     if (recent.length >= MAX_SNAPSHOT_LIMIT * 2) recent.splice(0, recent.length - MAX_SNAPSHOT_LIMIT)
     if (value.level !== 'debug') {
@@ -405,6 +423,7 @@ export class RuntimeLogStore {
   private readonly environmentTimeoutMs: number
   private describeEnvironment: RuntimeEnvironmentDescriber | null = null
   private describeSelfCheck: RuntimeSelfCheckDescriber | null = null
+  private describeRedaction?: FeedbackRedaction
   private describeHost: RuntimeHostDescriber | null = null
   private describeAccount: RuntimeAccountDescriber | null = null
   private writeQueue: Promise<void> = Promise.resolve()
@@ -442,6 +461,29 @@ export class RuntimeLogStore {
   /** 同上，接上「最近一次自检」那段。 */
   attachSelfCheckDescriber(describe: RuntimeSelfCheckDescriber): void {
     this.describeSelfCheck = describe
+  }
+
+  attachFeedbackRedaction(describe: FeedbackRedaction): void {
+    this.describeRedaction = describe
+  }
+
+  private feedbackContext(cachedOnly: boolean): ReturnType<FeedbackRedaction> | undefined {
+    try {
+      return this.describeRedaction?.(cachedOnly)
+    } catch {
+      // 不把配置读取错误里的路径或原值送回界面，也不能降级成“没附上报告”继续复制。
+      throw new ReportPrivacyError()
+    }
+  }
+
+  // 客服留言与附带报告必须用同一批值。等生成报告期间，另一笔请求可能已更换了缓存。
+  // 只交出去两个能力，配置值留在闭包里，不进入预览缓存和 IPC 返回值。
+  prepareFeedback(cachedOnly = false) {
+    const context = this.feedbackContext(cachedOnly)
+    return {
+      redactor: createRuntimeFeedbackRedactor(context),
+      capture: (limit: number, maxLength: number) => this.captureFeedbackReport(limit, maxLength, undefined, context?.secrets),
+    }
   }
 
   /** 同上，接上「运行环境」那段。 */
@@ -482,8 +524,8 @@ export class RuntimeLogStore {
       id: `${timestamp}:${process.pid}:${this.sequence += 1}`,
       timestamp,
       level,
-      source: safeText(source).slice(0, 80),
-      event: safeText(event).slice(0, 120),
+      source: safeText(source, 80),
+      event: safeText(event, 120),
       message: safeText(message),
       detail: sanitizeDetail(detail),
     }
@@ -537,7 +579,7 @@ export class RuntimeLogStore {
       reason: describeRuntimeLogWriteFailure(error),
       lostEntries: 1,
       firstFailedAt: this.now().toISOString(),
-      detail: safeText(message).slice(0, 300),
+      detail: safeText(message, 300),
     }
   }
 
@@ -756,15 +798,18 @@ export class RuntimeLogStore {
     maxLength = Number.POSITIVE_INFINITY,
     /** 一条日志怎么写成一行。不给就照原样写（经典界面的报告）。 */
     describeEntry?: (entry: RuntimeLogEntry) => string,
+    /** 1.0 生成同一份报告已读过配置，用同一批值复核。 */
+    knownSecrets?: readonly string[],
   ): Promise<{ text: string; entries: number }> {
     // 调试级主要是每次 IPC 读取的耗时记录，开着加速页一个下午就能有上千条，
     // 按条数取最近 600 条时会把登录、写 Key、拉起工具这些真正有用的记录挤出去。
-    // 报告里默认不附，本机日志文件照留，客服要查「为什么慢」时仍可以要文件。
+    // 报告里默认不附，本机日志文件照留。
     const snapshot = await this.snapshot(limit, { excludeDebug: true })
     const debugOmitted = snapshot.counts.debug > 0
     const writeFailure = this.writeFailure
-    const home = os.homedir()
-    const scrubHome = (value: string) => redactHomeDirectory(value, home)
+    const context = this.feedbackContext(knownSecrets !== undefined)
+    const secrets = knownSecrets ?? context?.secrets
+    const redactor = createRuntimeFeedbackRedactor(context, secrets)
     const accountLine = this.readAccountLine()
     const localGeneratedAt = formatFeedbackLocalTime(new Date(snapshot.generatedAt))
     const headLines = (attached: number, sizeTrimmed: boolean) => [
@@ -783,37 +828,40 @@ export class RuntimeLogStore {
       `日志条数: ${snapshot.total}${snapshot.truncated || sizeTrimmed
         ? `（附最近 ${attached} 条${debugOmitted ? `，调试级 ${snapshot.counts.debug} 条未附` : ''}）`
         : ''}`,
-      ...(sizeTrimmed ? [`日志已截断: 报告超过大小上限，只保留最近 ${attached} 条；完整日志在下面的日志目录里`] : []),
-      `日志目录: ${scrubHome(snapshot.directory)}`,
+      ...(sizeTrimmed ? [`日志已截断: 报告超过大小上限，只保留最近 ${attached} 条`] : []),
+      `日志目录: ${snapshot.directory}`,
       ...(writeFailure ? [
         `日志写入失败: 本次启动有 ${writeFailure.lostEntries} 条没写进日志文件（${writeFailure.reason}，`
-          + `${scrubHome(writeFailure.detail)}），下面附的是软件内存里留下的`,
+          + `${writeFailure.detail}），下面附的是软件内存里留下的`,
       ] : []),
     ]
     const sections: string[] = []
-    const host = await this.describeSectionLines(this.describeHost)
-    if (host.length) sections.push('', '运行环境:', ...host.map(scrubHome))
-    const environment = await this.describeSectionLines(this.describeEnvironment)
-    if (environment.length) sections.push('', '工具与配置:', ...environment.map(scrubHome))
-    const selfCheck = await this.describeSectionLines(this.describeSelfCheck)
-    if (selfCheck.length) sections.push('', '最近一次自检:', ...selfCheck.map(scrubHome))
+    const host = await this.describeSectionLines(this.describeHost, redactor)
+    if (host.length) sections.push('', '运行环境:', ...host)
+    const environment = await this.describeSectionLines(this.describeEnvironment, redactor)
+    if (environment.length) sections.push('', '工具与配置:', ...environment)
+    const selfCheck = await this.describeSectionLines(this.describeSelfCheck, redactor, secrets)
+    if (selfCheck.length) sections.push('', '最近一次自检:', ...selfCheck)
     sections.push('', '运行日志:')
     // Newest first, so trimming keeps a prefix; printed oldest first below.
     const logLines = snapshot.entries.map((entry) => {
-      if (describeEntry) return scrubHome(describeEntry(entry))
-      const detail = entry.detail ? ` ${JSON.stringify(entry.detail)}` : ''
-      return scrubHome(
-        `[${entry.timestamp}] [${entry.level.toUpperCase()}] [${entry.source}/${entry.event}] ${entry.message}${detail}`,
-      )
+      if (describeEntry) return redactor.text(describeEntry(entry))
+      // 来源和事件会用斜杠相连。先分开处理，避免拼好以后路径的开头已变成普通文字。
+      const source = redactor.text(entry.source)
+      const event = redactor.text(entry.event)
+      const detail = entry.detail ? ` ${JSON.stringify(redactor.value(entry.detail))}` : ''
+      return `[${redactor.text(entry.timestamp)}] [${entry.level.toUpperCase()}] [${source}/${event}] ${redactor.text(entry.message)}${detail}`
     })
-    const render = (head: string[], kept: string[]) => `${[...head, ...sections, ...[...kept].reverse()].join('\n')}\n`
+    // 恢复页直接把 feedbackReport 写进导出文件，不经过经典界面的预览和复制通道。
+    // 在这里核对整份成品，覆盖报告头、环境说明以及调用方提供的日志格式。
+    const render = (head: string[], kept: string[]) => redactReportText(redactor, `${[...head, ...sections, ...[...kept].reverse()].join('\n')}\n`)
     const full = render(headLines(logLines.length, false), logLines)
     if (full.length <= maxLength) return { text: full, entries: snapshot.total }
     // The notice's own digit count only shrinks as entries are dropped, so
     // sizing it with the untrimmed count keeps the budget conservative.
     const fixedLength = render(headLines(logLines.length, true), []).length
     if (fixedLength > maxLength) {
-      throw new Error('反馈报告中日志以外的部分已超过大小上限，无法生成；请在「反馈与客服」页点击「打开日志文件夹」，将其中的日志文件直接发送给客服')
+      throw new Error('反馈报告过大，请在「反馈与客服」页点击「打开日志文件夹」查看出错时间，只向客服描述问题和时间，请勿发送原始日志')
     }
     let budget = maxLength - fixedLength
     let kept = 0
@@ -841,20 +889,21 @@ export class RuntimeLogStore {
     }
   }
 
-  private async describeSectionLines(describe: RuntimeEnvironmentDescriber | null): Promise<string[]> {
+  private async describeSectionLines(describe: RuntimeSelfCheckDescriber | null, redactor: BundleRedactor, secrets?: readonly string[]): Promise<string[]> {
     if (!describe) return []
     let timer: NodeJS.Timeout | undefined
     try {
       const timedOut = Symbol('timeout')
       const lines = await Promise.race([
-        Promise.resolve().then(describe),
+        Promise.resolve().then(() => describe(secrets)),
         new Promise<typeof timedOut>((resolve) => {
           timer = setTimeout(() => resolve(timedOut), this.environmentTimeoutMs)
         }),
       ])
       if (lines === timedOut) return [`${ENVIRONMENT_UNREADABLE}（读取超时）`]
-      return lines.map((line) => safeText(line)).filter((line) => line.length > 0)
-    } catch {
+      return lines.map((line) => redactor.text(line, MAX_TEXT_LENGTH)).filter((line) => line.length > 0)
+    } catch (error) {
+      if (error instanceof ReportPrivacyError) throw error
       return [ENVIRONMENT_UNREADABLE]
     } finally {
       if (timer) clearTimeout(timer)

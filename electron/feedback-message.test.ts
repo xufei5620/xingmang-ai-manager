@@ -34,6 +34,20 @@ describe('buildFeedbackMessage', () => {
     const text = buildFeedbackMessage({ type: 'other', description: '我的 key 是 sk-abcdefghijklmnopqrstuvwxyz0123456789', contact: '' })
     expect(text).not.toContain('sk-abcdefghijklmnopqrstuvwxyz0123456789')
   })
+
+  it('protects the identity, contact and attached report along with the description', () => {
+    const shown = buildFeedbackMessage({
+      type: 'bug',
+      description: '打开软件失败',
+      contact: 'visitor@example.invalid',
+      identity: '账号 member@example.invalid · Windows',
+      lastFailure: '最近一次出错：授权失败',
+      report: '运行日志：token=reportMarker',
+    })
+    expect(shown).toContain('打开软件失败')
+    expect(shown).toContain('授权失败')
+    expect(shown).not.toMatch(/visitor@|member@|reportMarker/)
+  })
 })
 
 describe('feedbackMessageTypes', () => {

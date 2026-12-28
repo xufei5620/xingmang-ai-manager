@@ -11,7 +11,6 @@ import type { SetAsideMove } from '../../diagnostic-fixes'
 import type { DiagnosticItem, DiagnosticsRunOptions } from '../../diagnostics'
 import { isRecord } from '../../input-guards'
 import type { SourceMessage } from '../../message-center/types'
-import { redactSecretPatterns } from '../../redaction-patterns'
 import { privacyPolicyUrl, resolveSupportServiceUrl, userAgreementUrl } from '../../relay-sites'
 import { localPathPresentSync, writeAtomicSafeBinaryFile } from '../../safe-local-data'
 import type { RendererMessageTarget } from '../../system-service'
@@ -40,6 +39,15 @@ function ok<T>(data: T): Result<T> {
 
 function failed(code: DiagnosticsErrorCode, customerMessage: string, retryable = true): Result<never> {
   return { ok: false, error: { code, customerMessage, retryable } }
+}
+
+function privacyFailure(code: 'READ_FAILED' | 'WRITE_FAILED'): Result<never> {
+  return failed(code, '内容未通过隐私检查，已停止操作')
+}
+
+function isSafeLogReference(value: string, redactor: BundleRedactor): boolean {
+  // RuntimeLogStore 用 ISO 时间和“时间:进程号:序号”。进程号可能碰巧和数字用户名一样。
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z(?::\d+:\d+)?$/.test(value) || redactor.text(value) === value
 }
 
 /** 各种安装进度都带 percent，有就用，没有就是不知道（不写成 0）。 */
@@ -154,12 +162,12 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     changed()
   }
 
-  function createRedactor(): BundleRedactor {
+  function createRedactor(secrets = support.redactionSecrets()): BundleRedactor {
     return createBundleRedactor({
       userHome: support.userHome,
       codexHome: support.codexHome,
       identityNames: support.identityNames,
-      secrets: support.redactionSecrets(),
+      secrets,
     })
   }
 
@@ -395,9 +403,15 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
         }
       })
     },
-    listLogs: () => guarded('logs.read-failed', 'READ_FAILED', '日志读取失败，请重试', async () => (
-      ok(presentLogEntries(await support.readLogs(logViewLimit), createRedactor()))
-    )),
+    listLogs: () => guarded('logs.read-failed', 'READ_FAILED', '日志读取失败，请重试', async () => {
+      const entries = await support.readLogs(logViewLimit)
+      const redactor = createRedactor()
+      const logs = presentLogEntries(entries, redactor)
+      // 编号要原样交回来才能找到同一条日志，不能把不同编号换成同一个占位符。
+      if (logs.some(({ id, at }) => !isSafeLogReference(id, redactor) || !isSafeLogReference(at, redactor))
+        || !redactor.isClean(JSON.stringify(logs))) return privacyFailure('READ_FAILED')
+      return ok(logs)
+    }),
     openLogFolder: () => guarded('logs.open-failed', 'OPEN_FAILED', '日志文件夹打开失败', async () => {
       await support.openLogFolder()
       return ok({ opened: true })
@@ -406,13 +420,19 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       const wanted = new Set(entryIds)
       const entries = (await support.readLogs(2_000)).filter(({ id }) => wanted.has(id))
       if (!entries.length) return failed('NOT_FOUND', '这些日志已被清理，请刷新后重试', false)
+      const redactor = createRedactor()
+      const text = buildLogExport(entries, redactor)
+      if (!redactor.isClean(text)) return privacyFailure('WRITE_FAILED')
       const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
-      return writeExport(`xingmang-logs-${stamp}Z.txt`, Buffer.from(buildLogExport(entries, createRedactor()), 'utf8'), entries.length)
+      return writeExport(`xingmang-logs-${stamp}Z.txt`, Buffer.from(text, 'utf8'), entries.length)
     }),
     copyLog: ({ entryId }) => guarded('logs.copy-failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
       const entry = (await support.readLogs(2_000)).find(({ id }) => id === entryId)
       if (!entry) return failed('NOT_FOUND', '这条日志已被清理，请刷新后重试', false)
-      await support.copy(buildLogExport([entry], createRedactor()).trim())
+      const redactor = createRedactor()
+      const text = buildLogExport([entry], redactor).trim()
+      if (!redactor.isClean(text)) return privacyFailure('WRITE_FAILED')
+      await support.copy(text)
       return ok({ copied: true })
     }),
     exportBundle: () => guarded('bundle.failed', 'WRITE_FAILED', '诊断包生成失败，请重试', async () => {
@@ -451,9 +471,11 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     createSupportReport: () => guarded('support.report-failed', 'READ_FAILED', '报告生成失败，可以不带报告继续', async () => {
       const startedBy = person
       const request = reportRequests += 1
-      const redactor = createRedactor()
-      const text = redactor.text(await support.buildFeedbackReport((entry) => describeBundleLogEntry(entry, redactor)))
+      const secrets = support.redactionSecrets()
+      const redactor = createRedactor(secrets)
+      const text = redactor.text(await support.buildFeedbackReport((entry) => describeBundleLogEntry(entry, redactor), secrets))
       if (startedBy !== person) return failed('READ_FAILED', '账号已变化，请重新生成报告')
+      if (!redactor.isClean(text)) return privacyFailure('READ_FAILED')
       const created = { id: randomUUID(), text }
       if (request === reportRequests) report = created
       return ok({ reportId: created.id, report: text })
@@ -471,13 +493,19 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     copySupportMessage: ({ topic, text, reportId, screenshotId }) => guarded('support.copy-failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
       if (reportId !== null && report?.id !== reportId) return failed('NOT_FOUND', '诊断报告已过期，请重新生成')
       if (screenshotId !== null && screenshot?.id !== screenshotId) return failed('NOT_FOUND', '截图已过期，请重新截取')
-      const head = redactSecretPatterns(`${topicLabels[topic]}\n${text.trim()}`)
+      const redactor = createRedactor()
+      const head = redactor.text(`${topicLabels[topic]}\n${text.trim()}`)
+      // 报告必须和预览一致。预览后密钥可能变了，整份留言再核对一次，不改写客户看过的报告。
       const message = reportId !== null && report ? `${head}\n\n${report.text}` : head
+      if (!redactor.isClean(message)) return privacyFailure('WRITE_FAILED')
       const screenshotIncluded = await support.copy(message, screenshotId !== null ? screenshot?.png : undefined)
       return ok({ screenshotIncluded })
     }),
     copyText: ({ text }) => guarded('copy.failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
-      await support.copy(text)
+      const redactor = createRedactor()
+      const safe = redactor.text(text)
+      if (!redactor.isClean(safe)) return privacyFailure('WRITE_FAILED')
+      await support.copy(safe)
       return ok({ copied: true })
     }),
     openLink: ({ link }) => guarded('link.failed', 'OPEN_FAILED', '浏览器打开失败，请重试', async () => {

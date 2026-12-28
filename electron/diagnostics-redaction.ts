@@ -1,13 +1,14 @@
-// 检查报告的脱敏和导出（#1070 第 9 步，从 diagnostics.ts 原样搬来）：用户目录和 Codex 目录换成 ~、[CODEX_HOME]，
-// 别处的绝对路径只留文件名，去掉已知的 Key、密钥样式的串、网址里的账号密码和查询参数（I13）。各类检查在报告里
-// 写路径、网址也用这里的 pathForDisplay、safeUrlForDisplay。
+// 「检查」页的文字、路径和网址在这里处理。导出的 JSON 和诊断包共用更严格的脱敏规则（I13），
+// 包括遮住邮箱和客户自己起的文件名，不能改动页面还要用的原报告。
 //
 // 这里只 import diagnostics.ts 的类型：值要是也从那边拿，两个文件就互相 require 了。
 import os from 'node:os'
 import path from 'node:path'
+import { readReportIdentityNames } from './diagnostic-bundle/identity'
 import { defaultProviderConfigRoots, type ProviderConfigRoots } from './codex-home'
+import { createBundleRedactor, ReportPrivacyError } from './diagnostic-bundle/redactor'
 import type { DiagnosticRedactionOptions, DiagnosticsReport } from './diagnostics'
-import { maskEmailAddresses, redactSecretPatterns } from './redaction-patterns'
+import { redactSecretPatterns } from './redaction-patterns'
 import { pathRootSpellings } from './startup-log'
 
 function pathApiFor(value: string, ...roots: string[]): typeof path.win32 | typeof path.posix {
@@ -92,24 +93,6 @@ function redactRootPaths(value: string, roots: { userHome?: string, codexHome?: 
   return result
 }
 
-function redactStructuredAbsolutePaths(value: unknown, roots: ProviderConfigRoots): unknown {
-  if (typeof value === 'string') {
-    const redacted = redactRootPaths(value, roots)
-    if (redacted !== value) return redacted
-    return isAbsolutePathLike(value, roots) ? pathForDisplay(value, roots) : value
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => redactStructuredAbsolutePaths(entry, roots))
-  }
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
-      key,
-      redactStructuredAbsolutePaths(entry, roots),
-    ]))
-  }
-  return value
-}
-
 export function safeUrlForDisplay(value: string): string {
   if (!value) return ''
   try {
@@ -170,17 +153,21 @@ export function createDiagnosticsExport(
   const codexHome = resolvePathLike(
     options.codexHome ?? defaultProviderConfigRoots(userHome).codexHome,
   )
-  const roots = { userHome, codexHome }
+  const redactor = createBundleRedactor({
+    userHome,
+    codexHome,
+    identityNames: readReportIdentityNames(),
+    secrets: options.sensitiveValues ?? [],
+    classic: true,
+  })
+  // JSON escaping can split a known secret. Redact the original keys and values,
+  // then check the exact bytes about to leave the app without rewriting the JSON.
   const payload = {
     product: '星芒AI管理工具',
     exportedAt: new Date().toISOString(),
-    diagnostics: redactStructuredAbsolutePaths(report, roots),
+    diagnostics: redactor.value(report),
   }
-  // 邮箱半遮只在导出这一步做（#1073 第 5 条 c）：redactDiagnosticText 也给「检查」页
-  // 上的结论脱敏，屏幕上的字不跟着变。
-  return `${maskEmailAddresses(redactDiagnosticText(JSON.stringify(payload, null, 2), {
-    ...options,
-    userHome,
-    codexHome,
-  }))}\n`
+  const output = `${JSON.stringify(payload, null, 2)}\n`
+  if (!redactor.isClean(output)) throw new ReportPrivacyError()
+  return output
 }

@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { providerIds, type ProviderId } from '../catalog'
 import type { NativeConfigInspection } from '../config-files'
@@ -31,6 +32,7 @@ function create(overrides: Partial<DiagnosticsWiringOptions> = {}) {
     log: vi.fn(),
     exception: vi.fn(),
     attachEnvironmentDescriber: vi.fn(),
+    attachFeedbackRedaction: vi.fn(),
     attachHostDescriber: vi.fn(),
     attachSelfCheckDescriber: vi.fn(),
   }
@@ -193,6 +195,26 @@ describe('diagnostics export with an unreadable tool config', () => {
   beforeEach(() => {
     mocks.inspectProviderConfig.mockReset()
     mocks.runDiagnostics.mockReset()
+  })
+
+  it('supplies the report writer with a fresh privacy context only on demand', async () => {
+    const { diagnostics, runtimeLog } = create({ ...runnable(), codexContext: { ...roots, codexEnv: {} } })
+    await runOnce(diagnostics, [])
+    mocks.inspectProviderConfig.mockClear()
+    diagnostics.attachFeedbackDescribers({ latestTraySystem: () => null, readPrivacySwitches: () => ({ crashReporting: true, anonymousUsage: false }) })
+    expect(runtimeLog.attachFeedbackRedaction).toHaveBeenCalledOnce()
+    const [read] = runtimeLog.attachFeedbackRedaction.mock.calls[0] as [(cachedOnly?: boolean) => { secrets: readonly string[] }]
+    expect(read(true).secrets).toContain(keys.claude)
+    expect(mocks.inspectProviderConfig).not.toHaveBeenCalled()
+    fc.assert(fc.property(fc.nat(), (index) => {
+      const marker = 'synthetic-value-' + index
+      mocks.inspectProviderConfig.mockImplementation(() => ({ apiKey: marker }))
+      const context = read()
+      expect(context).toMatchObject(roots)
+      expect(context.secrets).toContain(marker)
+      expect(context.secrets).toContain(keys.claude)
+      expect(read(true).secrets).toContain(marker)
+    }), { numRuns: 20 })
   })
 
   it('keeps the other tools\' Keys when one tool\'s config cannot be read', () => {

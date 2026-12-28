@@ -3,7 +3,7 @@ import { Copy } from 'lucide-react'
 import { Button, Dialog } from '../../ui'
 import { operationFallbackActions, presentOperationFailure, type OperationAction, type OperationActionId, type OperationTarget } from '../../operation-error'
 import type { ToolId } from '../tools/model'
-import { buildSupportBundle, type SupportFailure, type SupportIdentityInput } from './SupportIdentity'
+import { buildSupportBundle, copySupportText, type SupportFailure, type SupportIdentityInput } from './SupportIdentity'
 
 export interface OperationFailure {
   message: string
@@ -75,7 +75,7 @@ export function OperationErrorDialog({ failure, installDirectory, canReplaceNode
   const showPath = actions.some((action) => action.id === 'copyPath')
   const copySupport = support && <Button key="copySupport" icon={Copy} testId="operation-error-copySupport" onClick={() => {
     const text = buildSupportBundle(support, supportFailureOf(failure, new Date()))
-    void navigator.clipboard.writeText(text)
+    void copySupportText(text)
       .then(() => setSupportCopy({ state: 'ok', text }), () => setSupportCopy({ state: 'failed', text }))
   }}>复制给客服</Button>
   const hasSupport = actions.some((action) => action.id === 'support')

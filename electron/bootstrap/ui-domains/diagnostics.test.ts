@@ -1,12 +1,14 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as bundleRedaction from '../../diagnostic-bundle/redactor'
 import type { DiagnosticItem, DiagnosticsProgress, DiagnosticsReport } from '../../diagnostics'
 import type { RuntimeLogEntry } from '../../runtime-log'
 import { sub2ApiSupportServiceUrl, supportServiceUrl } from '../../relay-sites'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
-import type { DiagnosticsDomainEvent } from '../../ui-bridge/core/diagnostics-contract'
+import type { DiagnosticsDomainEvent, DiagnosticsDomainService } from '../../ui-bridge/core/diagnostics-contract'
 import { diagnosticsDomain } from '../../ui-bridge/domains/diagnostics'
 import type { UiSupportHost } from '../ui-support-host'
 import { createDiagnosticsRuntime, readInstallPercent, resolveExportPath } from './diagnostics'
@@ -393,6 +395,134 @@ describe('diagnostics domain', () => {
     fixture.runtime.dispose?.()
     await fixture.service.startCheck()
     expect(fixture.events).toEqual([])
+  })
+})
+
+describe('diagnostic and support output privacy', () => {
+  it('uses the same in-memory snapshot when formatting and checking one report', async () => {
+    const known = ['syntheticValue']
+    const redactionSecrets = vi.fn(() => known)
+    const buildFeedbackReport = vi.fn(async () => '正常 syntheticValue')
+    const fixture = createFixture({ buildFeedbackReport, redactionSecrets })
+    const report = await fixture.service.createSupportReport()
+    expect(report).toMatchObject({ ok: true, data: { report: '正常 [REDACTED]' } })
+    expect(buildFeedbackReport).toHaveBeenCalledExactlyOnceWith(expect.any(Function), known)
+    expect(redactionSecrets).toHaveBeenCalledOnce()
+  })
+
+  afterEach(() => { vi.restoreAllMocks() })
+
+  function refuseOutput() {
+    const create = bundleRedaction.createBundleRedactor
+    const isClean = vi.fn((_value: string) => false)
+    vi.spyOn(bundleRedaction, 'createBundleRedactor').mockImplementationOnce((context) => ({ ...create(context), isClean }))
+    return isClean
+  }
+
+  it.each([
+    ['listLogs', (service: DiagnosticsDomainService) => service.listLogs(), 'READ_FAILED', /第 1 条/],
+    ['exportLogs', (service: DiagnosticsDomainService) => service.exportLogs({ entryIds: ['1'] }), 'WRITE_FAILED', /第 1 条\n$/],
+    ['copyLog', (service: DiagnosticsDomainService) => service.copyLog({ entryId: '1' }), 'WRITE_FAILED', /第 1 条$/],
+    ['createSupportReport', (service: DiagnosticsDomainService) => service.createSupportReport(), 'READ_FAILED', /报告.*\n.*略去 6 字/],
+    ['copyText', (service: DiagnosticsDomainService) => service.copyText({ text: '账号编号 7' }), 'WRITE_FAILED', /^账号编号 7$/],
+  ] as const)('withholds the finished output of %s if the final check fails', async (_action, invoke, code, expected) => {
+    const fixture = createFixture()
+    const isClean = refuseOutput()
+    const result = await invoke(fixture.service)
+    expect(isClean).toHaveBeenLastCalledWith(expect.stringMatching(expected))
+    expect(result).toMatchObject({ ok: false, error: { code } })
+    expect(JSON.stringify(result)).not.toMatch(/第 1 条|略去 6 字|Alice|账号编号 7/)
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+    expect(fs.readdirSync(fixture.downloads)).toEqual([])
+  })
+
+  it('checks the exact message including the preview before copying any text or picture', async () => {
+    const fixture = createFixture()
+    const info = await fixture.service.createSupportReport()
+    const shot = await fixture.service.captureWindow()
+    if (!info.ok || !shot.ok) throw new Error('missing preview')
+    const isClean = refuseOutput()
+    const result = await fixture.service.copySupportMessage({
+      topic: 'problem', text: '  打不开  ', reportId: info.data.reportId, screenshotId: shot.data.screenshotId,
+    })
+    expect(isClean).toHaveBeenLastCalledWith(`遇到问题\n打不开\n\n${info.data.report}`)
+    expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
+  it('rejects a report if a value in the preview has become sensitive since it was shown', async () => {
+    const secrets: string[] = []
+    const fixture = createFixture({ redactionSecrets: () => secrets, buildFeedbackReport: async () => '报告 containsFixtureMarker' })
+    const info = await fixture.service.createSupportReport()
+    if (!info.ok) throw new Error('missing preview')
+    expect(info.data.report).toContain('containsFixtureMarker')
+    secrets.push('containsFixtureMarker')
+    const result = await fixture.service.copySupportMessage({ topic: 'problem', text: '打不开', reportId: info.data.reportId, screenshotId: null })
+    expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
+  it('preserves ordinary account lines and checks any private text supplied to the same method', async () => {
+    const fixture = createFixture({ redactionSecrets: () => ['fixtureMarker'] })
+    const normal = '星芒 AI 1.0.0，Windows 11\n账号编号 7'
+    expect(await fixture.service.copyText({ text: normal })).toEqual({ ok: true, data: { copied: true } })
+    expect(fixture.support.copy).toHaveBeenCalledWith(normal)
+    expect(await fixture.service.copyText({ text: `${normal}\nC:\\Users\\Alice\\work.txt fixtureMarker` })).toMatchObject({ ok: true })
+    const [text] = vi.mocked(fixture.support.copy).mock.calls[1]
+    expect(text).toContain(normal)
+    expect(text).not.toMatch(/Alice|fixtureMarker/)
+  })
+
+  it.each([
+    { id: 'customer@example.test' },
+    { timestamp: 'C:\\Users\\Alice\\local.txt' },
+  ])('never sends private log metadata to the renderer: %o', async (metadata) => {
+    const fixture = createFixture({ readLogs: async () => [logEntry('1', metadata)] })
+    expect(await fixture.service.listLogs()).toMatchObject({ ok: false, error: { code: 'READ_FAILED' } })
+  })
+
+  it('keeps normal log references, API routes and status codes even when a PID looks like a login name', async () => {
+    const at = '2026-12-26T11:00:02.000Z'
+    const id = `${at}:12345:9`
+    const message = 'POST /v1/messages 502'
+    const entry = logEntry(id, { timestamp: at, level: 'warn', source: 'network', message, detail: { status: 502, attempts: 2 } })
+    const fixture = createFixture({
+      userHome: 'C:\\Users\\12345', codexHome: 'C:\\Users\\12345\\.codex', identityNames: ['12345'],
+      readLogs: async () => [entry],
+    })
+    expect(await fixture.service.listLogs()).toEqual({
+      ok: true, data: [{ id, at, level: 'warning', sourceId: 'network', message, detail: 'status: 502\nattempts: 2' }],
+    })
+    expect(await fixture.service.copyLog({ entryId: id })).toEqual({ ok: true, data: { copied: true } })
+    expect(fixture.support.copy).toHaveBeenCalledWith(`${at} WARN network/x ${message} {"status":502,"attempts":2}`)
+  })
+
+  it('redacts known values before clipping and keeps the original log intact with random inputs', async () => {
+    let secret = ''
+    let entry = logEntry('1')
+    const fixture = createFixture({ redactionSecrets: () => [secret], readLogs: async () => [entry] })
+    await fc.assert(fc.asyncProperty(fc.nat(), fc.integer({ min: 290, max: 299 }), async (number, length) => {
+      secret = `fixtureMarker-${number}`
+      const original = `${'测'.repeat(length)}${secret} 后续`
+      entry = logEntry('1', { message: original, detail: { reason: original } })
+      const logs = await fixture.service.listLogs()
+      if (!logs.ok) throw new Error('missing log')
+      const shown = logs.data[0]
+      for (const line of [shown.message, shown.detail]) {
+        expect(line).toContain('测'.repeat(length))
+        expect(line).not.toContain('f')
+      }
+      expect(entry).toMatchObject({ message: original, detail: { reason: original } })
+      const result = await fixture.service.copySupportMessage({
+        topic: 'suggestion', text: `请看 ${secret} C:\\Users\\Alice\\work.txt\n保留这行`, reportId: null, screenshotId: null,
+      })
+      expect(result).toEqual({ ok: true, data: { screenshotIncluded: false } })
+      const [message, image] = vi.mocked(fixture.support.copy).mock.calls.at(-1)!
+      expect(message).toContain('功能建议\n请看')
+      expect(message).toContain('保留这行')
+      expect(message).not.toMatch(/Alice|fixtureMarker|work\.txt/)
+      expect(image).toBeUndefined()
+    }))
   })
 })
 

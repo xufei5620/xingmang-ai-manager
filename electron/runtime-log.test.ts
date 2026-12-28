@@ -4,6 +4,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CommandRunnerError } from './command-runner'
+import * as redaction from './diagnostic-bundle/redactor'
 import {
   buildFeedbackAccountLine,
   describeRuntimeLogWriteFailure,
@@ -64,6 +65,43 @@ function writeArchive(store: RuntimeLogStore, index: number, message: string): v
 }
 
 describe('summarizeRuntimeLogFile', () => {
+  it('keeps ordinary arguments but removes values following credential flags from old logs', () => {
+    const [entry] = summarizeRuntimeLogFile(JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'system', event: 'failed',
+      message: '工具失败', detail: { argv: ['run', '--token', 'argumentMarker', '--verbose'] },
+    })).entries
+    expect(entry.detail?.argv).toEqual(['run', '--token', '[REDACTED]', '--verbose'])
+  })
+
+  it('protects dynamic field names and hides structured credentials before retaining old entries', () => {
+    const line = JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'system', event: 'failed',
+      message: '重试失败',
+      detail: {
+        'token=fieldMarker': 'ignored',
+        'signing_key': { value: 'nestedMarker' },
+        list: [{ passwd: [99007654, 'arrayMarker'] }],
+        keyboard: 'us',
+      },
+    })
+    const [entry] = summarizeRuntimeLogFile(line).entries
+    expect(JSON.stringify(entry)).not.toMatch(/fieldMarker|nestedMarker|99007654|arrayMarker/)
+    expect(entry.detail?.keyboard).toBe('us')
+  })
+
+  it('does not retain credentials in property names or non-string values with random inputs', () => {
+    fc.assert(fc.property(fc.integer({ min: 10000000, max: 99999999 }), fc.constantFrom('passwd', 'api_key', 'client_secret'), (number, field) => {
+      const marker = 'fieldMarker' + number
+      const line = JSON.stringify({
+        id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'system', event: 'failed',
+        message: '正常', detail: { ['token=' + marker]: 'ignored', [field]: [number, { marker }], attempts: 2 },
+      })
+      const { detail } = summarizeRuntimeLogFile(line).entries[0]
+      expect(JSON.stringify(detail)).not.toContain(String(number))
+      expect(detail?.attempts).toBe(2)
+    }))
+  })
+
   it('counts every line but only sanitizes the ones a snapshot can show', () => {
     const line = (index: number) => JSON.stringify({
       id: `id-${index}`, timestamp: '2026-09-22T00:00:00.000Z',
@@ -129,6 +167,86 @@ describe('summarizeRuntimeLogFile', () => {
 })
 
 describe('RuntimeLogStore', () => {
+  it('never turns binary content into a list of bytes on disk or in a report', async () => {
+    const store = createStore()
+    store.log('info', 'service', 'step', '收到附件', {
+      buffer: Buffer.from([177, 185, 193]), view: new Uint8Array([177, 185, 193]), attempts: 3,
+    })
+    const snapshot = await store.snapshot()
+    expect(snapshot.entries[0].detail?.attempts).toBe(3)
+    for (const output of [fs.readFileSync(store.filePath, 'utf8'), JSON.stringify(snapshot), await store.feedbackReport()]) {
+      expect(output).not.toContain('"0":177')
+    }
+  })
+
+  it('blocks the recovery report when the assembled output cannot be verified', async () => {
+    const create = redaction.createBundleRedactor
+    vi.spyOn(redaction, 'createBundleRedactor').mockImplementation((context) => ({
+      ...create(context), isClean: (value) => !value.includes('反馈与诊断') || !value.includes('运行日志:'),
+    }))
+    await expect(createStore().feedbackReport()).rejects.toThrow()
+  })
+
+  it('removes personal names and paths from recovery reports and custom descriptions without rewriting the log', async () => {
+    vi.spyOn(os, 'hostname').mockReturnValue('deskMarker')
+    const store = createStore()
+    const line = JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'deskMarker', event: 'failed',
+      message: '读取 D:\\workMarker\\notesMarker.txt 失败', detail: { '/Users/dirMarker/docs/fileMarker.json': '打开失败' },
+    }) + '\n'
+    fs.writeFileSync(store.filePath, line, 'utf8')
+    store.attachHostDescriber(async () => ['主机 deskMarker'])
+    store.attachEnvironmentDescriber(async () => ['安装于 /home/toolMarker/client/config.toml'])
+    store.attachSelfCheckDescriber(async () => ['检查失败 /Users/checkMarker/logs/config.toml'])
+    const recovery = await store.feedbackReport()
+    const custom = await store.captureFeedbackReport(200, 200_000, () => '打开失败 /Users/customMarker/notes.txt')
+    for (const output of [recovery, custom.text]) {
+      expect(output).not.toMatch(/(?:desk|work|notes|dir|file|tool|check|custom)Marker/)
+      expect(output).toContain('打开失败')
+    }
+    expect(fs.readFileSync(store.filePath, 'utf8')).toBe(line)
+  })
+
+  it('shares known values with the self-check, protects values crossing field limits and leaves local logging independent', async () => {
+    const store = createStore()
+    const sensitive = 'crossMarkerLongOpaqueValue'
+    const describe = vi.fn(() => ({ userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets: [sensitive] }))
+    store.attachFeedbackRedaction(describe)
+    const selfCheck = vi.fn(async () => ['检查完成 ' + sensitive])
+    store.attachSelfCheckDescriber(selfCheck)
+    store.attachHostDescriber(async () => ['字'.repeat(8_180) + ' ' + sensitive])
+    store.log('warn', '字'.repeat(68) + ' ' + sensitive, '字'.repeat(108) + ' ' + sensitive, '正常记录 ' + sensitive, {
+      [sensitive]: '普通内容',
+      nested: '字'.repeat(8_180) + ' ' + sensitive,
+    })
+    await store.idle()
+    expect(describe).not.toHaveBeenCalled()
+    const report = await store.feedbackReport()
+    expect(describe).toHaveBeenCalledOnce()
+    expect(selfCheck).toHaveBeenCalledWith([sensitive])
+    expect(report).not.toContain('crossMarker')
+    expect(report).toContain('正常记录')
+  })
+
+  it('uses an existing export context and preserves the end of long, safe reports', async () => {
+    const store = createStore()
+    const describe = vi.fn((cachedOnly?: boolean) => {
+      if (!cachedOnly) throw new Error('本轮已有配置，不应再次读取')
+      return { userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets: [] }
+    })
+    store.attachFeedbackRedaction(describe)
+    for (let index = 0; index < 34; index += 1) store.log('info', 'app', 'step', '正常信息 '.repeat(1_300))
+    store.log('info', 'app', 'step', '最后一条  longReportMarker')
+    const report = await store.captureFeedbackReport(100, 300_000, (entry) => entry.message, ['longReportMarker'])
+    expect(report.text.length).toBeGreaterThan(200_000)
+    expect(report.text).toContain('最后一条')
+    expect(report.text).not.toContain('longReportMarker')
+  })
+
+  it('does not suggest sending unfiltered files when feedback is too large', async () => {
+    await expect(createStore().captureFeedbackReport(1, 20)).rejects.not.toThrow('直接发送')
+  })
+
   it('redacts Windows home paths across casing, separators and JSON escaping', () => {
     const home = 'C:\\Users\\Peaker'
     const input = [
@@ -169,6 +287,19 @@ describe('RuntimeLogStore', () => {
     const entry: RuntimeLogEntry = { id: '1-2', timestamp: '2026-11-26T00:00:00.000Z', level: 'info', source: 'main', event: 'app.started', message: '启动于 /Users/alex/Applications', detail: null }
     expect(redactRuntimeLogEntriesHome([entry], '/Users/alex', 'darwin')).toEqual([{ ...entry, message: '启动于 %USERPROFILE%/Applications' }])
   })
+
+  it('also removes the home directory from legacy metadata and dynamic detail names', () => {
+    const location = '/Users/legacyMarker/.codex/config.toml'
+    const original: RuntimeLogEntry = {
+      id: location, timestamp: location, level: 'warn', source: location, event: location,
+      message: '打开失败', detail: { nested: { [location]: 1 } },
+    }
+    const [shown] = redactRuntimeLogEntriesHome([original], '/Users/legacyMarker', 'darwin')
+    expect(JSON.stringify(shown)).not.toContain('legacyMarker')
+    expect(shown.message).toBe('打开失败')
+    expect(original.detail?.nested).toEqual({ [location]: 1 })
+  })
+
 
   it('leaves no home folder in listed entries with random inputs', () => {
     const home = 'C:\\Users\\Peaker'

@@ -92,12 +92,13 @@ function plainNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
-function pickHealthItem(item: BundleHealthItem): Record<string, unknown> {
+function pickHealthItem(item: BundleHealthItem, redactor: BundleRedactor): Record<string, unknown> {
   const count = plainNumber(item.count)
   const durationMs = plainNumber(item.durationMs)
+  const id = plainToken(item.id)
   return {
     // 编号只留最后八位，够跟后台对上，又还原不出整个编号。
-    id: plainToken(item.id)?.slice(-8) ?? '[INVALID]',
+    id: id && redactor.text(id) === id ? id.slice(-8) : '[INVALID]',
     state: plainToken(item.state) ?? '[INVALID]',
     ...(item.code === undefined ? {} : { code: plainToken(item.code) }),
     ...(item.version === undefined ? {} : { version: plainToken(item.version) }),
@@ -120,8 +121,8 @@ function pickLogDetail(detail: RuntimeLogEntry['detail']): Record<string, string
 
 /** 一条日志变成一行。聊天、画布这几处只写“略去多少字”，不写内容。 */
 export function describeBundleLogEntry(entry: RuntimeLogEntry, redactor: BundleRedactor): string {
-  const source = plainToken(entry.source) ?? 'unknown'
-  const event = plainToken(entry.event) ?? 'unknown'
+  const source = redactor.text(plainToken(entry.source) ?? 'unknown')
+  const event = redactor.text(plainToken(entry.event) ?? 'unknown')
   const message = plainMessageSources.has(source)
     ? redactor.text(entry.message).replace(/\s+/g, ' ').trim()
     : `[略去 ${entry.message.length} 字]`
@@ -211,7 +212,7 @@ export async function buildDiagnosticBundle(
 
   function addHealth(name: string, result: SourceResult<readonly BundleHealthItem[]>): void {
     addJson(name, result.status, result.status === 'ready'
-      ? redactor.value(result.data.slice(-healthItemLimit).map(pickHealthItem))
+      ? redactor.value(result.data.slice(-healthItemLimit).map((item) => pickHealthItem(item, redactor)))
       : undefined)
   }
 
