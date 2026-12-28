@@ -1,14 +1,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import vm from 'node:vm'
 import ts from 'typescript'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
+import { LAUNCH_INSTALL_NOTICE_MS, buildAutoInstallNotice, decideLaunchInstall, resolvePreviousAutoInstallFailure, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, type PendingUpdateRecord } from './auto-update-install'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
 import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 import { ipcEventChannels } from './ipc-contract'
+import { isRollbackInstall } from './quit-blocking-tasks'
 import { isAllowedExternalUrl } from './security'
+import { selectQuitUpdate } from './update-install-prompt'
+import type { LaunchInstallNotice, UpdateSnapshot } from './updater'
+import { createWindowLifecycle } from './window-lifecycle'
 
 // main.ts boots the whole app on import, so these read its source instead.
 function mainSource() {
@@ -532,6 +538,13 @@ describe('main process launch install', () => {
     expect(variableInitializer('unfinishedRestartWork')).toContain('buildUnfinishedRestartWorkPrompt(runningRestartWork(), uiServices?.activeWork())')
   })
 
+  it('stops a pending launch install during quit cleanup before waiting on other work', () => {
+    const lifecycle = variableInitializer('lifecycle')
+    const cleanup = lifecycle.slice(lifecycle.indexOf('prepareToQuit:'), lifecycle.indexOf('flushWindowState:'))
+    expect(cleanup).toContain('await Promise.all([stopLaunchInstall(),')
+    expect(lifecycle).toContain("if (snapshot.launchInstallNotice || !resolveInstallableUpdateOnQuit(snapshot)) return 'quit'")
+  })
+
   it('takes back the attempt before clearing the notice when it backs off after the notice', () => {
     // 跳框看到预告卡收了就会再看这一版算不算打开时装接手的：要先撤「试过了」，它才会等聊天、画布做完接着问。
     const start = variableInitializer('startLaunchInstall')
@@ -543,7 +556,133 @@ describe('main process launch install', () => {
   })
 })
 
+describe('quitting during the launch install notice', () => {
+  // main.ts 一加载就启动 Electron。只执行它的启动安装闭包，倒计时和写盘分别由用例放行。
+  const { sourceText } = mainSource()
+  const source = sourceText.slice(sourceText.indexOf('let launchInstallAwaitingWindow:'), sourceText.indexOf('const considerLaunchInstall ='))
+  const program = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const version = '0.2.28'
+  const original = { downloadedVersion: version, attemptedVersion: '0.2.25', quitAttemptedVersion: null, backgroundInstall: null }
+
+  async function fixture(waitForWrite?: Promise<void>) {
+    const snapshot: UpdateSnapshot = {
+      phase: 'downloaded', currentVersion: '0.2.27', availableVersion: version, downloadId: 1,
+      releaseName: null, releaseNotesText: null, checkedAt: null, progress: null, error: null, development: false,
+    }
+    let saved: PendingUpdateRecord = { ...original }
+    const write = vi.fn(async (record: PendingUpdateRecord) => { await waitForWrite; saved = { ...record } })
+    const install = vi.fn(() => saved.attemptedVersion)
+    const quit = vi.fn()
+    const error = vi.fn()
+    const lifecycle = createWindowLifecycle({
+      readPreference: () => 'quit', trayAvailable: () => true, requestCloseDecision: async () => 'quit',
+      confirmQuit: () => selectQuitUpdate(() => snapshot) ? 'install-update' : 'quit',
+      installDownloadedUpdate: () => { install() },
+      prepareToQuit: async () => { await vm.runInContext('stopLaunchInstall()', context) },
+      flushWindowState: async () => {}, show: vi.fn(), hide: vi.fn(), quit, onError: error,
+    })
+    const context = vm.createContext({
+      lifecycle, LAUNCH_INSTALL_NOTICE_MS, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, buildAutoInstallNotice, isRollbackInstall,
+      launchInstallWork: () => [], mainWindowShown: true, acceleration: null, dropBackgroundInstall: vi.fn(),
+      process: { platform: 'win32' }, systemService: { inspectInstallationQueue: () => null }, resolveInterruptibleInstallTask: () => null,
+      windowsCliExecution: {}, desktopNotifications: { announce: vi.fn() }, runtimeLog: { log: vi.fn(), exception: error },
+      pendingUpdateRecord: { ...saved }, pendingUpdateStore: { write }, version, setTimeout,
+      updaterService: {
+        getState: () => ({ ...snapshot }), autoUpdateEnabled: () => true, install,
+        setLaunchInstallNotice(notice: LaunchInstallNotice | null) {
+          snapshot.launchInstallNotice = notice
+          snapshot.installHandoffLocked = Boolean(notice)
+        },
+      },
+    })
+    vm.runInContext(program, context)
+    vm.runInContext("startLaunchInstall(version, 'notice')", context)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(snapshot.launchInstallNotice?.version).toBe(version)
+    return { snapshot, write, install, quit, error, lifecycle, read: () => saved }
+  }
+
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  it.each(['requestQuit', 'requestClose'] as const)('allows the next launch to install after %s during the countdown', async (action) => {
+    const { lifecycle, snapshot, write, install, quit, read, error } = await fixture()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(await lifecycle[action]()).toBe('quit-requested')
+    expect(quit).toHaveBeenCalledOnce()
+    // 即使退出收尾拖到了倒计时之后，也不能再补记或启动安装器。
+    await vi.advanceTimersByTimeAsync(LAUNCH_INSTALL_NOTICE_MS)
+    expect(write).not.toHaveBeenCalled()
+    expect(install).not.toHaveBeenCalled()
+    expect(read()).toEqual(original)
+    expect(resolvePreviousAutoInstallFailure(version, snapshot.currentVersion, read())).toBeNull()
+    expect(decideLaunchInstall({
+      snapshot: { ...snapshot, launchInstallNotice: null, installHandoffLocked: false },
+      recordAtLaunch: read(), elapsedSinceLaunchMs: 500, autoUpdate: true, busy: false, working: false,
+    })).toBe(version)
+    expect(error).not.toHaveBeenCalled()
+  })
+
+  it('waits for the notice and the durable attempt before handing off once', async () => {
+    const { write, install, error } = await fixture()
+    await vi.advanceTimersByTimeAsync(LAUNCH_INSTALL_NOTICE_MS - 1)
+    expect(write).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(write).toHaveBeenCalledOnce()
+    expect(install).toHaveBeenCalledOnce()
+    expect(install).toHaveReturnedWith(version)
+    expect(error).not.toHaveBeenCalled()
+  })
+
+  it('waits for the pending write and restores the previous attempt if quitting while saving', async () => {
+    let release!: () => void
+    const { lifecycle, write, install, quit, read, error } = await fixture(new Promise<void>((resolve) => { release = resolve }))
+    await vi.advanceTimersByTimeAsync(LAUNCH_INSTALL_NOTICE_MS)
+    expect(write).toHaveBeenCalledOnce()
+    const quitting = lifecycle.requestQuit()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(quit).not.toHaveBeenCalled()
+    release()
+    expect(await quitting).toBe('quit-requested')
+    expect(write).toHaveBeenCalledTimes(2)
+    expect(read()).toEqual(original)
+    expect(install).not.toHaveBeenCalled()
+    expect(error).not.toHaveBeenCalled()
+  })
+})
+
 describe('main process update install handoff', () => {
+  it('pins the quit offer before the notice or dialog and verifies it again after cleanup', () => {
+    const { sourceText } = mainSource()
+    const quit = sourceText.slice(sourceText.indexOf('confirmQuit: async () => {'), sourceText.indexOf('onShutdownQuit: undoInterruptedQuitInstall'))
+    const selected = quit.indexOf('const update = selectQuitUpdate(')
+    const notice = quit.indexOf('desktopNotifications.announce(')
+    const record = quit.indexOf('await saveQuitInstallRecord(')
+    const dialog = quit.indexOf('await dialog.showMessageBox(')
+    const handoff = quit.indexOf('installDownloadedUpdate: () => {')
+    expect(selected).toBeGreaterThan(0)
+    expect(notice).toBeGreaterThan(selected)
+    expect(dialog).toBeGreaterThan(selected)
+    expect(quit.slice(notice, record)).toContain('if (!update.isCurrent())')
+    expect(quit.slice(record, dialog)).toContain('confirmedQuitUpdate = update')
+    expect(quit.slice(dialog, handoff)).toContain('confirmedQuitUpdate = update')
+    expect(quit.slice(handoff, quit.indexOf('updaterService.install()', handoff))).toContain('if (!confirmedQuitUpdate?.isCurrent()) return undoInterruptedQuitInstall()')
+  })
+
+  it('routes both manual install actions through the same confirmation of the selected download', () => {
+    const { source } = mainSource()
+    const actions: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isPropertyAssignment(node) && ['installNow', 'onInstallUpdate'].includes(node.name.getText(source))) {
+        actions.push(node.initializer.getText(source))
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    expect(actions).toEqual(['installSelectedUpdate', 'installSelectedUpdate'])
+    expect(source.getText()).toContain('await installAfterConfirmation(updaterService, confirmUpdateInstall)')
+  })
+
   // The object main.ts hands the updater as its quit handoff, keyed by property name.
   function updateQuitHandoff(): Record<string, string> {
     const { source } = mainSource()
@@ -563,6 +702,14 @@ describe('main process update install handoff', () => {
     expect(handoffs).toHaveLength(1)
     return handoffs[0]
   }
+
+  it('reuses unfinished host cleanup for an immediate retry', () => {
+    const { prepare } = updateQuitHandoff()
+    const reuse = prepare.indexOf('if (preparingUpdateQuit) return preparingUpdateQuit')
+    expect(reuse).toBeGreaterThan(0)
+    expect(prepare.indexOf('lifecycle.prepareUpdateQuit()')).toBeGreaterThan(reuse)
+    expect(prepare.indexOf('preparingUpdateQuit = undefined')).toBeGreaterThan(prepare.indexOf('canvasController.suspendForQuit()'))
+  })
 
   it('closes the canvas for the installer without tearing it down, and lets it open again when the installer never starts', () => {
     // 更新安装前把画布拆掉（dispose），安装程序没起来时星芒还开着，画布却再也打不开，只能重启星芒（11-18 复核 U02）。

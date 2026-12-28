@@ -41,6 +41,7 @@ export interface WindowsUpdateHandoffPackage {
   sha512: string
   size: number | null
   version: string
+  canLaunch?: () => boolean
 }
 
 export type WindowsUpdateHandoffOutcome =
@@ -257,7 +258,7 @@ export function createWindowsUpdateHandoff(dependencies: WindowsUpdateHandoffDep
         // 只影响下次打开时那句「上次未能安装完成」，这次照装。
       }
       // 还没发起时不要再弹授权框。已交给系统的脚本独立运行，只停止本进程里的等待。
-      if (signal?.aborted) return { kind: 'cancelled' }
+      if (signal?.aborted || updatePackage.canLaunch?.() === false) return { kind: 'cancelled' }
       let exitCode: number | null
       try {
         exitCode = await dependencies.launch(command.file, command.args)

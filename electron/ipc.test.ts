@@ -4151,6 +4151,7 @@ describe('registerIpcHandlers', () => {
   it('keeps the downloaded update when the user chooses to let a tool finish installing', async () => {
     // 已知31：更新页带着 askIfInstalling 来，还有工具在装时先问一句，点了「继续安装」就这次不装，新版本留着。
     const updaterService = updaterStub()
+    vi.mocked(updaterService.getState).mockReturnValue({ ...updaterService.getState(), phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     const confirmUpdateInstall = vi.fn(async () => false)
     const { runtimeLog } = register(serviceStub(), undefined, undefined, undefined, undefined, undefined, undefined, { updaterService, confirmUpdateInstall })
     const install = electronMocks.handlers.get('update:install')!
@@ -4162,6 +4163,23 @@ describe('registerIpcHandlers', () => {
     confirmUpdateInstall.mockResolvedValueOnce(true)
     await expect(Promise.resolve(install(trustedEvent(), { askIfInstalling: true }))).resolves.toEqual({ accepted: true })
     expect(updaterService.install).toHaveBeenCalledTimes(1)
+  })
+
+  it('requires a fresh confirmation when the classic window gets a replacement with the same version', async () => {
+    const updaterService = updaterStub()
+    const selected = { ...updaterService.getState(), phase: 'downloaded' as const, availableVersion: '1.0.1', downloadId: 1 }
+    vi.mocked(updaterService.getState).mockReturnValue(selected)
+    const confirmUpdateInstall = vi.fn(async () => {
+      vi.mocked(updaterService.getState).mockReturnValue({ ...selected, downloadId: 2 })
+      return true
+    })
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, undefined, { updaterService, confirmUpdateInstall })
+    const install = electronMocks.handlers.get('update:install')!
+    await expect(install(trustedEvent(), { askIfInstalling: true })).resolves.toEqual({ accepted: true, postponed: true })
+    expect(updaterService.install).not.toHaveBeenCalled()
+    await expect(install(trustedEvent(), { askIfInstalling: true })).resolves.toEqual({ accepted: true })
+    expect(confirmUpdateInstall).toHaveBeenCalledTimes(2)
+    expect(updaterService.install).toHaveBeenCalledOnce()
   })
 
   it('installs without asking when the caller does not ask, as the required-update gate and the rollback UI do', async () => {
