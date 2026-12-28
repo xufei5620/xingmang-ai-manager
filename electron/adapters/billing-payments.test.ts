@@ -956,10 +956,21 @@ describe('billing payments', () => {
   })
 
   it('still lets the customer pay when the record cannot be saved', async () => {
-    const f = fixture({ read: async () => { throw new Error('locked') }, write: async () => { throw new Error('locked') } })
+    // 先确认没有旧单，建单后保存才失败。
+    const write = vi.fn(async () => { throw new Error('locked') })
+    const f = fixture({ read: async () => [], write })
     expect(await f.pay()).toMatchObject({ ok: true })
+    expect(write).toHaveBeenCalledOnce()
     f.adapter.onPaymentTerminal({ status: 'success', tradeNo: 'order-1' })
     expect(await currentStage(f.payments)).toBe('success')
+    f.adapter.dispose()
+  })
+
+  it('blocks a direct checkout when the payment file is locked even before the first read', async () => {
+    const f = fixture({ read: async () => { throw new Error('locked') }, write: async () => { throw new Error('locked') } })
+    expect(await f.pay()).toMatchObject(blocked)
+    expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+    expect(f.window.openUrl).not.toHaveBeenCalled()
     f.adapter.dispose()
   })
 
@@ -1395,6 +1406,67 @@ describe('billing payment store', () => {
     }
     await store.write(mine, [{ ...payment, creditedUsd: null, bonusUsd: 2 }])
     expect(await store.read(mine)).toEqual([{ ...payment, creditedUsd: null }])
+  })
+
+  it.each(['restart', 'switch back'])('retries a busy receipt file after %s before allowing another payment', async scenario => {
+    const store = createBillingPaymentStore(path.join(root, 'payments'))
+    const mine = { siteId: 'xm', userId: 3 } as const
+    await store.write(mine, [{ ...payment, receipt: 'success' }])
+    const f = fixture(store)
+    try {
+      if (scenario === 'switch back') {
+        f.state.userId = 4
+        f.state.revision += 1
+        f.adapter.onSessionChanged()
+        expect(await f.payments.getCurrent()).toEqual({ ok: true, data: null })
+        f.state.userId = 3
+        f.state.revision += 1
+        f.adapter.onSessionChanged()
+      }
+      const read = vi.spyOn(store, 'read').mockRejectedValueOnce(new Error('EBUSY: private path'))
+      const first = await f.payments.getCurrent()
+      const retry = await f.pay()
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(first).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', retryable: true, customerMessage: expect.stringContaining('重试') } })
+      expect(JSON.stringify(first)).not.toContain('private path')
+      expect(retry).toMatchObject(blocked)
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(f.events.at(-1)?.payment).toMatchObject({ ...firstOrder, stage: 'success', acknowledged: false })
+      expect(await f.pay()).toMatchObject(blocked)
+      expect(f.readStatus).not.toHaveBeenCalled()
+      expect(f.window.openUrl).not.toHaveBeenCalled()
+      expect(await store.read(mine)).toEqual([{ ...payment, receipt: 'success' }])
+      expect(await f.payments.acknowledge(await receipt(f.payments))).toMatchObject({ ok: true })
+      expect(await store.read(mine)).toEqual([])
+      expect(await f.pay()).toMatchObject({ ok: true })
+      expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    } finally {
+      f.adapter.dispose()
+    }
+  })
+
+  it('shares a failed read without treating it as an empty payment history or retrying a purchase', async () => {
+    const store = memoryStore()
+    const read = vi.spyOn(store, 'read').mockRejectedValue(new Error('busy'))
+    const f = await balanceFixture(store)
+    try {
+      const [first, second, order] = await Promise.all([f.payments.getCurrent(), f.payments.getCurrent(), f.pay()])
+      expect(first).toMatchObject(blocked)
+      expect(second).toEqual(first)
+      expect(order).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', retryable: false } })
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(await f.adapter.service.subscription.createSubscriptionPayment(online)).toMatchObject(blocked)
+      expect(await f.buy()).toMatchObject(blocked)
+      expect(f.client.createSubscriptionPayment).not.toHaveBeenCalled()
+      expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+      read.mockRestore()
+      expect(await f.payments.getCurrent()).toEqual({ ok: true, data: null })
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(await f.pay()).toMatchObject({ ok: true })
+      expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    } finally {
+      f.adapter.dispose()
+    }
   })
 
   it('does not share an unfinished receipt load with a later login of the same owner', async () => {

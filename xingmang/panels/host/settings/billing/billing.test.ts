@@ -64,7 +64,9 @@ const payment: PaymentSnapshot = {
   planId: null, planTitle: null, createdAt: '2026-12-20T03:00:00Z', expiresAt: null, canReopen: true, acknowledged: false,
 }
 
-function controllerFixture(first: PaymentSnapshot | null = null, initialRead?: Promise<ReturnType<typeof uiOk<PaymentSnapshot | null>>>, dismissed: PaymentControllerOptions['dismissed'] = new Map()) {
+type PaymentRead = ReturnType<PaymentControllerOptions['payments']['getCurrent']>
+
+function controllerFixture(first: PaymentSnapshot | null = null, initialRead?: PaymentRead, dismissed: PaymentControllerOptions['dismissed'] = new Map()) {
   let current = first
   const listeners = new Set<(event: PaymentDomainEvent) => void>()
   function push(next: PaymentSnapshot | null, sessionRevision = 1) {
@@ -72,7 +74,7 @@ function controllerFixture(first: PaymentSnapshot | null = null, initialRead?: P
     for (const listener of listeners) listener({ type: 'payment-changed', sessionRevision, payment: next })
   }
   const payments = {
-    getCurrent: vi.fn(async () => uiOk(current)),
+    getCurrent: vi.fn(async (): PaymentRead => uiOk(current)),
     check: vi.fn(async () => uiOk(current ?? payment)),
     reopen: vi.fn(async () => uiOk(current ?? payment)),
     acknowledge: vi.fn(async () => {
@@ -580,6 +582,39 @@ describe('payment controller', () => {
     expect(f.payments.acknowledge).not.toHaveBeenCalled()
     expect(f.placed).not.toHaveBeenCalled()
     f.stop()
+  })
+
+  it('reports a failed initial receipt read and checks again before paying', async () => {
+    const message = '暂时读不到付款记录，请稍后重试。'
+    const failure = uiErr('BACKEND_GUARD_BLOCKED', message, { retryable: true })
+    const f = controllerFixture(arrived, Promise.resolve(failure))
+    await flush()
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(message)
+    f.payments.getCurrent.mockResolvedValueOnce(failure)
+    await f.controller.place(f.placed)
+    expect(f.notify).toHaveBeenCalledTimes(2)
+    expect(f.controller.getState()).toMatchObject({ placing: false, open: false })
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived })
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it.each(['event', 'preflight', 'disconnect'] as const)('ignores a late receipt read error after %s', async reason => {
+    let fail!: (result: Awaited<PaymentRead>) => void
+    const f = controllerFixture(arrived, new Promise(resolve => { fail = resolve }))
+    if (reason === 'event') f.push(arrived)
+    if (reason === 'preflight') await f.controller.place(f.placed)
+    if (reason === 'disconnect') f.stop()
+    fail(uiErr('BACKEND_GUARD_BLOCKED', '请稍后重试。', { retryable: true }))
+    await flush()
+    expect(f.notify).not.toHaveBeenCalled()
+    expect(f.placed).not.toHaveBeenCalled()
+    if (reason !== 'disconnect') {
+      expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived })
+      f.stop()
+    }
   })
 
   it('does not let a slow preflight overwrite a receipt from the initial read', async () => {

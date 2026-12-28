@@ -148,6 +148,9 @@ function installFakeBridge() {
       forSession: () => ({
         payments: {
           getCurrent: async () => {
+            if (setup.lockPaymentFile && !window.fakeHost.paymentFileReleased) {
+              return { ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: '暂时读不到付款记录，请稍后重试。', retryable: true } }
+            }
             if (pendingDismissals.length > 0) {
               setup.deferDismissal = false
               await Promise.resolve()
@@ -679,6 +682,27 @@ export default function register({ check, open, visit }) {
   })
 
   const priorOrder = { tradeNo: 'USR-prior', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: true, acknowledged: false, statusRevision: 1 }
+
+  check('recharge retries an unreadable receipt and shows success before a new order', async (page) => {
+    await openRecharge(page, { payment: { ...priorOrder, stage: 'success', canReopen: false }, lockPaymentFile: true })
+    await page.getByText('暂时读不到付款记录，请稍后重试。', { exact: true }).waitFor()
+    await option(page, '$20').click()
+    const pay = tier(page, '立即支付 ¥18')
+    await pay.click()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    assert.equal(await payDialog(page).count(), 0)
+    await page.evaluate(() => { window.fakeHost.paymentFileReleased = true })
+    await pay.click()
+    await payDialog(page).getByText('充值成功').waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    assert.deepEqual(await called(page, 'acknowledge'), [])
+    await payDialog(page).getByRole('button', { name: '完成' }).click()
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ tradeNo: priorOrder.tradeNo, stage: 'success', statusRevision: 1 }]])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    await pay.click()
+    await payDialog(page).getByText('等待支付宝付款').waitFor()
+    assert.equal((await called(page, 'createTopup')).length, 1)
+  })
 
   check('payment echoes allow the first checkout click during an ordered close and status read', async (page) => {
     await openRecharge(page, { payment: { ...priorOrder, stage: 'waiting' }, deferDismissal: true })

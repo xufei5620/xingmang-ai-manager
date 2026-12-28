@@ -4,7 +4,7 @@ import type { PaymentOrderProgress } from '../new-api-client'
 import { paymentFollowUpDelayMs, type PaymentWindowTerminalEvent } from '../payment-window'
 import type { PaymentSnapshot, PaymentStage as Stage } from '../ui-bridge/core/payment-contract'
 import { storedMethodNameLength, storedPaymentLifetimeMs, storedPlanTitleLength, type BillingPaymentStore, type PaymentOwner, type StoredPayment } from './billing-payment-store'
-import { parseBilling, rejectBilling, rejectChangedPayment, rejectReopen, rejectUnconfirmedPrice, rejectUnfinishedPayment, type BillingLease, type createBillingScope } from './billing-scope'
+import { parseBilling, rejectBilling, rejectChangedPayment, rejectPaymentRead, rejectReopen, rejectUnconfirmedPrice, rejectUnfinishedPayment, type BillingLease, type createBillingScope } from './billing-scope'
 
 /** 站点已经收到钱、还没入账的，过了平常的跟单时限以后隔这么久问一次。 */
 const creditingFollowUpMs = 5 * 60 * 1_000
@@ -265,8 +265,14 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     // 换人后马上切回来，先等上一次的回执写入或确认完毕。
     await storeTail
     if (disposed || !scope.active(lease)) return
-    let payments: StoredPayment[] = []
-    try { payments = await store.read(lease) } catch (error) { options.onStoreError?.(error) }
+    let payments: StoredPayment[]
+    try {
+      payments = await store.read(lease)
+    } catch (error) {
+      // 文件暂时被占用时，里面可能有尚未看过的到账回执。下次核对必须重读。
+      options.onStoreError?.(error)
+      rejectPaymentRead()
+    }
     if (disposed || !scope.active(lease) || tracked?.owner === owner) return
     const fresh = payments.filter(({ createdAt, kind, receipt, acknowledged }) =>
       (kind === 'topup' && receipt === 'success' && !acknowledged) || now() - Date.parse(createdAt) < storedPaymentLifetimeMs)
@@ -297,12 +303,13 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   async function ensureLoaded(lease: BillingLease) {
     const owner = ownerKey(lease)
     if (loadedOwner === owner) return
-    if (loading?.owner !== owner) {
-      const entry = { owner, done: load(lease) }
-      loading = entry
-      void entry.done.finally(() => { if (loading === entry) loading = null })
+    if (loading?.owner !== owner) loading = { owner, done: load(lease) }
+    const entry = loading
+    try {
+      await entry.done
+    } finally {
+      if (loading === entry) loading = null
     }
-    await loading.done
     scope.check(lease)
   }
 
