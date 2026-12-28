@@ -46,19 +46,21 @@ function describeDetail(detail: Record<string, unknown> | null, redactor: Bundle
 }
 
 export function presentLogEntries(entries: readonly RuntimeLogEntry[], redactor: BundleRedactor): DiagnosticsLogEntry[] {
+  const canHide = redactor.isClean('已隐去')
   return entries
     .filter(({ level }) => level !== 'debug')
     .sort((left, right) => right.timestamp.localeCompare(left.timestamp))
     .slice(0, logViewLimit)
     .map((entry) => {
       const detail = describeDetail(entry.detail, redactor)
+      const message = clip(redactor.text(entry.message).replace(/\s+/g, ' ').trim(), messageLimit)
+      const body = detail === undefined ? { message } : { message, detail }
       return {
         id: entry.id,
         at: entry.timestamp,
         level: entry.level === 'error' ? 'error' : entry.level === 'warn' ? 'warning' : 'info',
         sourceId: logSourceId(entry.source),
-        message: clip(redactor.text(entry.message).replace(/\s+/g, ' ').trim(), messageLimit),
-        ...(detail === undefined ? {} : { detail }),
+        ...(canHide && !redactor.isClean(JSON.stringify(body), Object.values(body)) ? { message: '已隐去' } : body),
       }
     })
 }

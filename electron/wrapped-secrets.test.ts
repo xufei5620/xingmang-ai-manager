@@ -1,6 +1,6 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { cutAtBreak, redactWrappedSecrets, unescapeOnce } from './wrapped-secrets'
+import { cutAtBreak, redactTruncatedSuffix, redactWrappedSecrets, unescapeOnce } from './wrapped-secrets'
 
 const value = 'Zq8xW2mN4pR7tY1u'
 const packed = (text: string) => Buffer.from(text).toString('base64')
@@ -87,6 +87,41 @@ describe('wrapped secrets', () => {
       const shown = cutAtBreak(cause + ' disk space low'.repeat(600), 8192, 'pending-secrets')
       expect(shown.startsWith(cause)).toBe(true)
     }
+  })
+
+  it('keeps punctuation, version pins and ordinary file names when a long log is still awaiting configuration', () => {
+    for (const reason of ['disk space low, ', 'disk space low,', '19.0.1 failed, ', 'missing: react@19.0.1, vite@8.0.3, ', 'Cannot load manifest.json, ']) {
+      const text = reason.repeat(600).slice(0, 8193)
+      expect(cutAtBreak(text, 8192, 'pending-secrets').startsWith(text.slice(0, 200)), reason).toBe(true)
+    }
+  })
+
+  it('removes every overlap at a persisted cut, even when later configuration is the only evidence', () => {
+    const tail = '[TRUNCATED]'
+    for (const value of ['marker. one two', 'marker。其余', 'marker，剩下', 'marker[文件]rest', 'abababababc']) {
+      for (let length = 1; length <= value.length; length++) {
+        const input = '正常记录 ' + value.slice(0, length) + tail
+        expect(redactTruncatedSuffix(input, [value])).toBe('正常记录 [REDACTED]' + tail)
+      }
+    }
+    expect(redactTruncatedSuffix('marker', ['marker. one two'])).toBe('marker')
+    expect(redactTruncatedSuffix('safe' + tail, ['marker. one two'])).toBe('safe' + tail)
+  })
+
+  it('never keeps even a single character of a matching clipped suffix with random inputs', () => {
+    const word = fc.string({ unit: fc.constantFrom(...'ababbg. 。甲,?éé'), minLength: 3, maxLength: 100 })
+    fc.assert(fc.property(word, fc.nat(), (secret, position) => {
+      const part = secret.slice(0, 1 + position % secret.length)
+      const input = 'ok|' + part + '[TRUNCATED]'
+      expect(redactTruncatedSuffix(input, [secret.slice(0, 3), secret])).toBe('ok|[REDACTED][TRUNCATED]')
+    }))
+  })
+
+  it('cannot expose another complete value by removing a partial value that overlaps it', () => {
+    const secrets = ['leftPartShared', 'SharedRightPart']
+    const shown = redactTruncatedSuffix('failed leftPartSharedRight[TRUNCATED]', secrets)
+    expect(shown).not.toMatch(/leftPart|Shared|Right/)
+    expect(shown).toContain('[REDACTED]')
   })
 
   it('keeps the prefix of long unbroken prose and redacts before cutting at a secret boundary', () => {

@@ -163,11 +163,23 @@ export function isSensitiveFieldName(name: string): boolean {
   return SENSITIVE_FIELD.test(normalized)
 }
 
+// Only the literal plural field can be a usage counter. Never infer that
+// "token", "accessTokens" or a nested credential is public from its type.
+function isTokenCount(value: unknown, depth = 0): boolean {
+  if (typeof value === 'number') return Number.isFinite(value)
+  if (typeof value === 'string') return /^\d+$/.test(value)
+  if (!value || typeof value !== 'object' || Array.isArray(value) || depth >= 8) return false
+  const entries = Object.entries(value)
+  return entries.length > 0 && entries.every(([key, count]) =>
+    !isSensitiveFieldName(key) && !PRESENCE_FIELD.test(key) && isTokenCount(count, depth + 1))
+}
+
 export function isSensitiveField(name: string, value: unknown): boolean {
+  if (/^tokens$/i.test(name) && isTokenCount(value)) return false
   return isSensitiveFieldName(name) || (typeof value !== 'boolean' && PRESENCE_FIELD.test(name))
 }
 
-const QUOTED_FIELD_NAME = `(?:${SECRET_FIELD_NAME}|(?<=["'])keys?)`
+const QUOTED_FIELD_NAME = `(?:${SECRET_FIELD_NAME}|(?<=["'])(?:keys?|(?:(?:access|auth|refresh|id|api)[_-]?)?tokens))`
 const DOUBLE_QUOTED_SECRET_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}"\\s*[:=：]\\s*)"[^"]*"`, 'gi')
 const SINGLE_QUOTED_SECRET_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}'\\s*[:=：]\\s*)'[^']*'`, 'gi')
 // Only spare a quote when it closes a JSON string. In mixed shell output a
@@ -178,7 +190,7 @@ const STRUCTURED_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}["']\\s*[:=：]\\s*)(-
 // A localized control name can be the subject of a fault description.
 // Only recognize complete phrases from a closed vocabulary. Arbitrary
 // Chinese text, quoted values, numeric suffixes and assignments stay private.
-const controlFailure = /^(?:按钮|页面|邮箱)?(?:(?:点击|点了|按了|点|按|输入|填写|发送|重置|修改|获取|更新|重试)(?:发送|获取|复制|保存|确认|重试|重置|登录)?(?:验证码|按钮)?(?:后|以后|之后)?)?(?:一直|还是|总是|完全|仍然|始终|都|就|也)?(?:没有反应|没反应|无反应|没响应|没有响应|(?:收不到|没收到|没有收到)(?:邮件|验证码)?|无法登录|登录失败|无法复制|复制失败|打不开|点不动|一直转圈|在转圈|不生效|无法保存|保存失败|发送失败|提示错误)$/
+const controlFailure = /^(?:按钮|页面|邮箱)?(?:(?:点击|点了|按了|点|按|输入|填写|发送|重置|修改|获取|更新|重试)(?:发送|获取|复制|保存|确认|重试|重置|登录)?(?:验证码|按钮)?(?:后|以后|之后)?)?(?:界面|页面)?(?:一直|还是|总是|完全|仍然|始终|都|就|也)?(?:卡住了?|没有反应|没反应|无反应|没响应|没有响应|(?:收不到|没收到|没有收到)(?:邮件|验证码)?|无法登录|登录失败|无法复制|复制失败|打不开|点不动|一直转圈|在转圈|不生效|无法保存|保存失败|发送失败|提示错误)$/
 const controlFollowUp = /^(?:(?:等了(?:好久|很久|一会儿|(?:好?几|半个|一两?|十几)(?:分钟|小时))|重试了几次)(?:也|还是|仍然|都)?(?:没收到|没有收到|收不到|没反应|没有反应|不行|没用)(?:验证码|邮件)?|请(?:帮忙|帮我)(?:看一下|看看|处理一下))$/
 
 // Never exempt an entire field just because it starts like a support
@@ -218,6 +230,14 @@ function redactStructuredFields(value: string): string {
         } else if (ch === '"' || ch === "'") quote = ch
         else if (ch === '[' || ch === '{') depth++
         else if (ch === ']' || ch === '}') depth--
+      }
+    }
+    if (/^tokens["']/i.test(field[1])) {
+      STRUCTURED_FIELD.lastIndex = end
+      try {
+        if (isTokenCount(JSON.parse(value.slice(start, end)))) continue
+      } catch {
+        // A truncated object cannot prove that every value is a counter.
       }
     }
     output += value.slice(copied, start) + `"${REDACTED}"`
@@ -370,8 +390,8 @@ function markSecretFields(value: string): string {
     // that closes the key name, so any CLI writing JSON to stderr leaked its
     // secrets verbatim into the runtime log and the feedback export. Redacting
     // between the existing quotes also keeps a JSON body parseable.
-    .replace(DOUBLE_QUOTED_SECRET_FIELD, (field, name: string) => `${name}"${REDACTED}"${escapedQuoteMark(field.slice(name.length))}`)
-    .replace(SINGLE_QUOTED_SECRET_FIELD, (field, name: string) => `${name}'${REDACTED}'${escapedQuoteMark(field.slice(name.length))}`)
+    .replace(DOUBLE_QUOTED_SECRET_FIELD, redactQuotedField)
+    .replace(SINGLE_QUOTED_SECRET_FIELD, redactQuotedField)
     .replace(SECRET_FIELD, (field, name: string, index: number, line: string) => {
       const hiddenValue = field.slice(name.length)
       const control = /^(?:验证码|API Key)：[ \t]*$/i.test(name)
@@ -384,6 +404,12 @@ function markSecretFields(value: string): string {
       if (/^[A-Z][A-Z0-9_]*_KEY：$/.test(name) && /^从[\u4e00-\u9fff]{1,16}打开(?:的工具|时)不受影响$/.test(hiddenValue)) return field
       return `${name}${REDACTED}${escapedQuoteMark(hiddenValue)}${flagMarkHiddenAgain(hiddenValue)}`
     })
+}
+
+function redactQuotedField(field: string, name: string): string {
+  const value = field.slice(name.length)
+  if (/^tokens["']/i.test(name) && isTokenCount(value.slice(1, -1))) return field
+  return name + value[0] + REDACTED + value[0] + escapedQuoteMark(value)
 }
 
 /**
@@ -456,14 +482,21 @@ export function maskEmailAddresses(value: string, replacement?: string): string 
 }
 
 const HIDDEN_VALUE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:\[(?:REDACTED(?:_EMAIL|_URL)?|已隐去|TRUNCATED)\]|\*{3,})$/i
+// Single-line log formatters collapse the line breaks inserted by
+// redactPrivateKeyBlocks. Only canonicalise an exact, already masked body.
+const MASKED_BLOCK = /-----BEGIN ((?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?)-----\s+\[REDACTED\]\s+-----END \1-----/g
+const ESCAPED_FIELD_START = new RegExp(
+  `${SECRET_FIELD_NAME}(\\\\+["'])\\s*[:=：]\\s*\\1(?!\\[REDACTED\\](?:\\1(?=[\\s,;)\\]}，。；]|$)|[\\r\\n]|$))`, 'i',
+)
 
 function isPlainSecretFree(value: string): boolean {
   // Different outputs use different markers. A URL serializer percent-encodes
   // the brackets in userinfo, and a header may keep its authentication scheme.
   const shown = value
     .replace(/%5BREDACTED%5D|\[已隐去\]/gi, REDACTED)
+    .replace(MASKED_BLOCK, '-----BEGIN $1-----\n[REDACTED]\n-----END $1-----')
     .replace(/(authorization\s*[:=]\s*)(?:Bearer|Basic|Token)\s+(?=\[REDACTED\])/gi, '$1')
-  return redactSecretPatterns(shown) === shown && maskEmailAddresses(shown) === shown
+  return !ESCAPED_FIELD_START.test(shown) && redactSecretPatterns(shown) === shown && maskEmailAddresses(shown) === shown
 }
 
 /**

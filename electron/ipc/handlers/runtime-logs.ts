@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { redactReportFields, redactReportText, ReportPrivacyError } from '../../diagnostic-bundle/redactor'
 import { ensureSafeDataDirectory, writeAtomicSafeUtf8File } from '../../safe-local-data'
 import { resolveRevealableExportedFile } from '../../exported-file'
-import { buildFeedbackMessage, hasFeedbackDescription } from '../../feedback-message'
+import { buildFeedbackMessage, hasFeedbackDescription, missingFeedbackDescription } from '../../feedback-message'
 import { createRuntimeFeedbackRedactor } from '../../runtime-log'
 import { isRecord } from '../../input-guards'
 import type { FeedbackMessageCopyRequest, FeedbackReportCopyResult } from '../../ipc-contract'
@@ -21,21 +21,26 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
   const revealInFolder = options.revealInFolder ?? ((filePath: string) => shell.showItemInFolder(filePath))
   const prepareFeedback = (cachedOnly = false) => options.runtimeLog.prepareFeedback?.(cachedOnly) ?? {
     redactor: createRuntimeFeedbackRedactor(),
+    snapshot: (limit?: number) => options.runtimeLog.snapshot(limit),
     capture: (limit: number, max: number) => options.runtimeLog.captureFeedbackReport(limit, max),
   }
   registerTrustedHandler('runtime-logs:list', async (_event, limit: unknown) => {
     if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 2_000)) {
       throw new Error('日志数量格式错误')
     }
-    const snapshot = await options.runtimeLog.snapshot(limit as number | undefined)
     // 列表会定时刷新，只用内存里的值，避免读配置失败又记一条日志。复制单条直接取这里的内容。
-    const { redactor } = prepareFeedback(true)
+    const { redactor, snapshot: readSnapshot } = prepareFeedback(true)
+    const snapshot = await readSnapshot(limit)
     const { entries, counts, writeFailure, generatedAt, directory, filePath, sizeBytes, total, truncated, sources, currentProcessId, startedAt } = snapshot
     const header = redactReportFields(redactor, { generatedAt, directory, filePath, sizeBytes, total, truncated, sources, currentProcessId, startedAt })
     const fields = Object.values(header)
     const rows = entries.map(({ level, id, timestamp, source, event, message, detail }) => {
       if (!['debug', 'info', 'warn', 'error'].includes(level)) throw new ReportPrivacyError()
       const row = redactReportFields(redactor, { id, timestamp, source, event, message, detail })
+      if (!redactor.isClean(JSON.stringify(row), Object.values(row))) {
+        row.message = '已隐去'
+        row.detail = null
+      }
       fields.push(...Object.values(row))
       return { ...row, level }
     })
@@ -98,7 +103,7 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
   const copyFeedbackMessage = async (senderId: number, request: FeedbackMessageCopyRequest): Promise<FeedbackReportCopyResult> => {
     const prepared = prepareFeedback()
     const description = prepared.redactor.text(request.description.trim())
-    if (!hasFeedbackDescription(description)) throw new ReportPrivacyError()
+    if (!hasFeedbackDescription(description)) throw new Error(missingFeedbackDescription)
     let report: { text: string; entries: number } | undefined
     let reportMissing = false
     if (request.attachReport) {

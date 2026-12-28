@@ -26,9 +26,12 @@ export function isFeedbackMessageType(value: unknown): value is FeedbackMessageT
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(feedbackMessageTypeLabels, value)
 }
 
+export const missingFeedbackDescription = '隐私检查后未能保留问题内容，请去掉敏感信息后重新描述'
+
 /** 标题、附件和联系方式都不能替代客户写的问题。只剩字段名和遮盖记号时提醒客户换句话写。 */
 export function hasFeedbackDescription(description: string): boolean {
-  return !/^(?:(?:(?:(?:忘记|找回|重置|修改)?密码|验证码|API Key|密钥)\s*[:：=]\s*)?\[(?:REDACTED(?:_URL|_EMAIL)?|USER|MEDIA|TRUNCATED|已隐去)\][\s，。！？；,;]*)+$/i.test(description.trim())
+  const text = description.trim()
+  return !!text && !/^(?:(?:(?:关于\s*)?(?:(?:忘记|找回|重置|修改)?密码|验证码|API Key|密钥)\s*[:：=]\s*)?\[(?:REDACTED(?:_URL|_EMAIL)?|USER|MEDIA|TRUNCATED|已隐去)\][\s，。！？；,;]*)+$/i.test(text)
 }
 
 /**

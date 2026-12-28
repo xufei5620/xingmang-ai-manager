@@ -123,8 +123,14 @@ export function describeBundleLogEntry(entry: RuntimeLogEntry, redactor: BundleR
     : `[略去 ${entry.message.length} 字]`
   const detail = pickLogDetail(entry.detail)
   const time = isoTime.test(entry.timestamp) ? entry.timestamp : '-'
-  const line = `${time} ${entry.level.toUpperCase()} ${source}/${event} ${message}${detail ? ` ${redactor.text(JSON.stringify(detail))}` : ''}`
-  return line.length > logLineLimit ? `${cutAtBreak(line, logLineLimit)}…` : line
+  const header = `${time} ${entry.level.toUpperCase()} ${source}/${event}`
+  const line = `${header} ${message}${detail ? ` ${redactor.text(JSON.stringify(detail))}` : ''}`
+  const shown = line.length > logLineLimit ? `${cutAtBreak(line, logLineLimit)}…` : line
+  if (redactor.isClean(shown, logReportFields(shown))) return shown
+  // A broken header cannot be repaired by hiding the message. Leave the
+  // complete record to the mandatory final check rather than hiding the failure.
+  const hidden = `${header} 已隐去`
+  return redactor.isClean(hidden, logReportFields(hidden)) ? hidden : shown
 }
 
 /** Only the leading timestamp and the finite set of log levels belong to
@@ -185,14 +191,18 @@ export async function buildDiagnosticBundle(
   if (environment.status !== 'ready') missing.push('manifest.json')
   const files: { name: string; content: Buffer }[] = []
 
+  function withhold(name: string): void {
+    missing.push(name)
+    files.push({ name, content: Buffer.from(name.endsWith('.json') ? '{"status":"withheld"}\n' : 'withheld\n', 'utf8') })
+  }
+
   function add(name: string, content: string, fields: readonly unknown[]): void {
     // 前面都过了还能找到密钥或个人目录，说明有一种写法没认出来：这一份整个不放，不冒险。
     if (redactor.isClean(content, fields)) {
       files.push({ name, content: Buffer.from(content, 'utf8') })
       return
     }
-    missing.push(name)
-    files.push({ name, content: Buffer.from(name.endsWith('.json') ? '{"status":"withheld"}\n' : 'withheld\n', 'utf8') })
+    withhold(name)
   }
 
   function addJson(name: string, status: SourceResult<unknown>['status'], payload: unknown, fields: readonly unknown[]): void {
@@ -208,6 +218,12 @@ export async function buildDiagnosticBundle(
   }
 
   function addLogs(name: string, entries: readonly RuntimeLogEntry[]): void {
+    // Logs may repeat the diagnostic report. A failed privacy check on
+    // that report is not a single bad log row. Withhold both in that case.
+    if (check && missing.includes('01-xingmang-core/system-diagnostics.json')) {
+      withhold(name)
+      return
+    }
     const content = `${entries.map((entry) => describeBundleLogEntry(entry, redactor)).join('\n')}\n`
     add(name, content, logReportFields(content))
   }

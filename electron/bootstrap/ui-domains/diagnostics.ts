@@ -10,7 +10,7 @@ import { buildLogExport, logViewLimit, presentLogEntries } from '../../diagnosti
 import { createBundleRedactor, type BundleRedactor } from '../../diagnostic-bundle/redactor'
 import type { SetAsideMove } from '../../diagnostic-fixes'
 import type { DiagnosticItem, DiagnosticsRunOptions } from '../../diagnostics'
-import { hasFeedbackDescription } from '../../feedback-message'
+import { hasFeedbackDescription, missingFeedbackDescription } from '../../feedback-message'
 import { isRecord } from '../../input-guards'
 import type { SourceMessage } from '../../message-center/types'
 import { privacyPolicyUrl, resolveSupportServiceUrl, userAgreementUrl } from '../../relay-sites'
@@ -408,8 +408,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       })
     },
     listLogs: () => guarded('logs.read-failed', 'READ_FAILED', '日志读取失败，请重试', async () => {
-      const entries = await support.readLogs(logViewLimit)
       const redactor = createRedactor()
+      const entries = await support.readLogs(logViewLimit, redactor)
       const logs = presentLogEntries(entries, redactor)
       // 编号要原样交回来才能找到同一条日志，不能把不同编号换成同一个占位符。
       if (logs.some(({ id, at }) => !isSafeLogReference(id, redactor) || !isSafeLogReference(at, redactor))
@@ -422,29 +422,30 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     }),
     exportLogs: ({ entryIds }) => guarded('logs.export-failed', 'WRITE_FAILED', '导出失败，请检查下载文件夹能否写入', async () => {
       const wanted = new Set(entryIds)
-      const entries = (await support.readLogs(2_000)).filter(({ id }) => wanted.has(id))
-      if (!entries.length) return failed('NOT_FOUND', '这些日志已被清理，请刷新后重试', false)
       const redactor = createRedactor()
+      const entries = (await support.readLogs(2_000, redactor)).filter(({ id }) => wanted.has(id))
+      if (!entries.length) return failed('NOT_FOUND', '这些日志已被清理，请刷新后重试', false)
       const text = buildLogExport(entries, redactor)
       if (!redactor.isClean(text, logReportFields(text))) return privacyFailure('WRITE_FAILED')
       const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
       return writeExport(`xingmang-logs-${stamp}Z.txt`, Buffer.from(text, 'utf8'), entries.length)
     }),
     copyLog: ({ entryId }) => guarded('logs.copy-failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
-      const entry = (await support.readLogs(2_000)).find(({ id }) => id === entryId)
-      if (!entry) return failed('NOT_FOUND', '这条日志已被清理，请刷新后重试', false)
       const redactor = createRedactor()
+      const entry = (await support.readLogs(2_000, redactor)).find(({ id }) => id === entryId)
+      if (!entry) return failed('NOT_FOUND', '这条日志已被清理，请刷新后重试', false)
       const text = buildLogExport([entry], redactor).trim()
       if (!redactor.isClean(text, logReportFields(text))) return privacyFailure('WRITE_FAILED')
       await support.copy(text)
       return ok({ copied: true })
     }),
     exportBundle: () => guarded('bundle.failed', 'WRITE_FAILED', '诊断包生成失败，请重试', async () => {
+      const redactor = createRedactor()
       const bundle = await buildDiagnosticBundle({
         environment: readEnvironment,
         diagnostics: async () => support.latestReport(),
-        logs: () => support.readLogs(2_000),
-      }, createRedactor())
+        logs: () => support.readLogs(2_000, redactor),
+      }, redactor)
       if (bundle.missing.length) return failed('WRITE_FAILED', `有 ${bundle.missing.length} 项未能收集，诊断包未保存，请重试`)
       return writeExport(bundle.fileName, bundle.content, 1)
     }),
@@ -522,7 +523,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       const image = screenshot?.id === screenshotId ? screenshot.png : undefined
       const redactor = createRedactor()
       const description = redactor.text(text.trim())
-      if (!hasFeedbackDescription(description)) return privacyFailure('WRITE_FAILED')
+      if (!hasFeedbackDescription(description)) return failed('WRITE_FAILED', missingFeedbackDescription)
       const head = redactor.text(`${topicLabels[topic]}\n${description}`)
       // 报告必须和预览一致。预览后密钥可能变了，整份留言再核对一次，不改写客户看过的报告。
       const message = reportId !== null && report ? `${head}\n\n${report.text}` : head

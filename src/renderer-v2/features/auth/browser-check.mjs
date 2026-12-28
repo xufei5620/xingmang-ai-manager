@@ -822,7 +822,7 @@ test('a withheld support copy never offers the blocked text for manual sending',
   } finally { await page.close() }
 })
 
-async function pendingGuideCopy(page) {
+async function holdGuideChecks(page) {
   await page.evaluate(() => {
     window.guideWrites = []
     window.guideChecks = []
@@ -831,11 +831,81 @@ async function pendingGuideCopy(page) {
       window.guideChecks.push((allowed) => resolve({ entries: 0, supportTextChecked: allowed }))
     })
   })
+}
+
+async function pendingGuideCopy(page) {
+  await holdGuideChecks(page)
   await page.getByTestId('guide-route-claude').check()
   await page.getByTestId('guide-next').click()
   await page.getByTestId('guide-install').click()
   await page.getByTestId('guide-copy-support').click()
 }
+
+// 用完整的离线界面，关掉登录或注册框后还是原来那一页引导。
+async function pendingGuestGuideCopy(page) {
+  await holdGuideChecks(page)
+  await page.getByTestId('welcome-steps').click()
+  await page.getByTestId('guide-route-codexDesktop').check()
+  await page.getByTestId('guide-next').click()
+  await page.getByTestId('guide-next').click()
+  if (await page.getByTestId('start-guide').getAttribute('data-guide-step') === 'connect') await page.getByTestId('guide-next').click()
+  await page.getByTestId('guide-open-tool').click()
+  await page.getByTestId('guide-error').filter({ hasText: 'Codex 打开失败' }).waitFor()
+  await page.getByTestId('guide-copy-support').click()
+  await page.getByTestId('guide-copy-support-status').filter({ hasText: '正在检查' }).waitFor()
+  assert.equal(await page.evaluate(() => window.guideChecks.length), 1)
+}
+
+for (const mode of ['login', 'register']) {
+  test('a guest guide copy is canceled when opening ' + mode + ' and stays canceled on return', async () => {
+    const page = await open('guest=1&existing=1&codexLaunchFailure=generic', true)
+    try {
+      await pendingGuestGuideCopy(page)
+      await page.getByTestId('guide-ready-' + mode).click()
+      await page.getByTestId(mode + '-cancel').click()
+      await page.getByTestId(mode + '-dialog').waitFor({ state: 'hidden' })
+      assert.equal(await page.getByTestId('start-guide').getAttribute('data-guide-step'), 'ready')
+      assert.equal(await page.getByTestId('guide-copy-support-status').count(), 0)
+      await page.evaluate(() => window.guideChecks[0](true))
+      assert.deepEqual(await page.evaluate(() => window.guideWrites), [])
+      assert.doesNotMatch(await page.locator('body').innerText(), /正在检查要复制|已复制|发送给客服/)
+      assert.equal(await page.getByTestId('guide-copy-support').isEnabled(), true)
+    } finally { await page.close() }
+  })
+}
+
+test('copying the first task supersedes a guest guide copy before a late approval', async () => {
+  const page = await open('guest=1&existing=1&codexLaunchFailure=generic', true)
+  try {
+    await pendingGuestGuideCopy(page)
+    const task = await page.getByTestId('guide-first-task-prompt').innerText()
+    await page.getByTestId('guide-first-task-copy').click()
+    await page.locator('.xm-toasts .xm-toast').filter({ hasText: '已复制，请粘贴到' }).waitFor()
+    await page.evaluate(() => window.guideChecks[0](true))
+    assert.equal(await page.evaluate(() => window.guideWrites.length), 1)
+    assert.equal(await page.evaluate(() => window.guideWrites[0]), task)
+    assert.equal(await page.getByTestId('guide-copy-support-status').count(), 0)
+    assert.doesNotMatch(await page.locator('body').innerText(), /正在检查要复制|发送给客服/)
+  } finally { await page.close() }
+})
+
+test('a guest guide copy omits the Codex sending advice while checking and after refusal', async () => {
+  const page = await open('guest=1&existing=1&codexLaunchFailure=generic&theme=dark', true)
+  try {
+    await pendingGuestGuideCopy(page)
+    const body = page.locator('body')
+    const checking = await body.innerText()
+    await page.evaluate(() => window.guideChecks[0](false))
+    await page.getByTestId('guide-copy-support-status').filter({ hasText: '隐私检查' }).waitFor()
+    assert.equal(await page.evaluate(() => window.guideWrites.length), 0)
+    assert.equal(await page.getByTestId('guide-copy-support-text').count(), 0)
+    assert.equal(await page.getByTestId('guide-copy-support').count(), 0)
+    for (const text of [checking, await body.innerText()]) {
+      assert.match(text, /Codex 打开失败/)
+      assert.doesNotMatch(text, /发送给客服|供客服查看|原始信息如下|手动选中/)
+    }
+  } finally { await page.close() }
+})
 
 for (const action of ['retry', 'back']) {
   test('a pending guide copy cannot write after ' + action, async () => {

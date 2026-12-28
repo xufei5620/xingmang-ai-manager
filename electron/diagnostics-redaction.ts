@@ -4,7 +4,8 @@
 // 这里只 import diagnostics.ts 的类型：值要是也从那边拿，两个文件就互相 require 了。
 import os from 'node:os'
 import path from 'node:path'
-import { providerIds, type ProviderId } from './catalog'
+import { providerIds } from './catalog'
+import type { inspectProviderConfig } from './config-files'
 import { readReportIdentityNames } from './diagnostic-bundle/identity'
 import { defaultProviderConfigRoots, type ProviderConfigRoots } from './codex-home'
 import { createBundleRedactor, redactReportFields, ReportPrivacyError, type BundleRedactor } from './diagnostic-bundle/redactor'
@@ -16,11 +17,11 @@ import { pathRootSpellings } from './startup-log'
 // bounded reader, so this module never imports the config or bootstrap graph.
 // Unlike a manual export, an automatic report must stop on any read failure.
 export function readCrashReportRedaction(
-  inspect: (provider: ProviderId, roots: ProviderConfigRoots) => { apiKey: string },
+  inspect: typeof inspectProviderConfig,
   roots = defaultProviderConfigRoots(),
   known: readonly string[] = [],
 ) {
-  const values = providerIds.map((provider) => inspect(provider, roots).apiKey).filter(Boolean)
+  const values = providerIds.map((provider) => inspect(provider, roots, undefined, { requireCompleteRead: true }).apiKey).filter(Boolean)
   return { userHome: roots.userHome, codexHome: roots.codexHome, secrets: [...known, ...values] }
 }
 

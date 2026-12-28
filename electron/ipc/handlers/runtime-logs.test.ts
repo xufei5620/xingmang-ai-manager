@@ -53,6 +53,30 @@ afterEach(() => {
 })
 
 describe('classic feedback privacy', () => {
+  it('keeps the other classic rows when a log body cannot be verified', async () => {
+    const { snapshot, invoke } = fixture()
+    const messages = ['前一条', '{"tokens":1200}', '中间一条', '{\\"password\\":\\"fixtureMarker',
+      '{"tokens":{"input":9}}', '-----BEGIN PRIVATE KEY----- fixtureMarker -----END PRIVATE KEY-----',
+      '{"\\u0070assword":"fixtureMarker"}', '后一条']
+    snapshot.entries = messages.map((message, index) => ({ ...snapshot.entries[0], id: String(index), message }))
+    const before = JSON.stringify(snapshot)
+    const listed = await invoke('list') as { entries: { message: string }[] }
+    const shown = listed.entries.map(({ message }) => message)
+    expect(shown).toHaveLength(messages.length)
+    expect(shown).toEqual(expect.arrayContaining(['前一条', '中间一条', '后一条', '{"tokens":1200}', '{"tokens":{"input":9}}']))
+    expect(JSON.stringify(listed)).not.toContain('fixtureMarker')
+    expect(JSON.stringify(snapshot)).toBe(before)
+  })
+
+  it('asks for a new description when only the subject remains, even with a report', async () => {
+    const { invoke } = fixture()
+    for (const attachReport of [true, false]) {
+      await expect(invoke('copy-feedback', { type: 'bug', description: '关于验证码：示例内容', attachReport }))
+        .rejects.toThrow(/隐私.*重新描述/)
+    }
+    expect(writes.clipboard).not.toHaveBeenCalled()
+  })
+
   it('preserves fixed snapshot fields without keeping the same text inside messages', async () => {
     vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
     const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })
@@ -66,7 +90,7 @@ describe('classic feedback privacy', () => {
   it('keeps ordinary Chinese failure descriptions on the clipboard with and without a report', async () => {
     const { invoke } = fixture()
     for (const attachReport of [true, false]) {
-      for (const description of ['重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
+      for (const description of ['关于验证码：点了发送以后界面一直卡住。', '重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
         '验证码：点击发送后没有反应。等了几分钟还是没收到。', '重置密码：一直收不到验证码。请帮忙看看。', 'API Key：点了复制按钮没反应，重试也一样。']) {
         await invoke('copy-feedback', { type: 'bug', description, attachReport })
         expect(writes.clipboard.mock.calls.at(-1)?.[0]).toContain(description)

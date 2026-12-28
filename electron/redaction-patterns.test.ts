@@ -527,6 +527,30 @@ describe('maskEmailAddresses', () => {
 })
 
 describe('shared privacy checks', () => {
+  it('preserves usage counts in tokens but checks every other token value', () => {
+    for (const tokens of [1200, '1200', { input: 5, output: 9 }, { cache: { hit: 4, miss: 0 } }]) {
+      const body = JSON.stringify({ tokens })
+      expect(redactSecretPatterns(body)).toBe(body)
+      expect(isSecretFree(body)).toBe(true)
+    }
+    for (const fields of [{ tokens: 'entered-value' }, { tokens: { input: 2, note: 'entered-value' } },
+      { tokens: { password: 1234 } }, { tokens: ['entered-value'] }, { accessTokens: '1234' }, { token: 1234 }]) {
+      const body = JSON.stringify(fields)
+      expect(isSecretFree(body)).toBe(false)
+      expect(JSON.parse(redactSecretPatterns(body))).toEqual({ [Object.keys(fields)[0]]: '[REDACTED]' })
+    }
+  })
+
+  it('accepts only completely masked single-line private blocks and escaped values', () => {
+    const block = '-----BEGIN PRIVATE KEY----- [REDACTED] -----END PRIVATE KEY-----'
+    const fragment = '{\\"password\\":\\"[REDACTED]'
+    for (const clean of [block, fragment]) {
+      expect(isSecretFree(clean)).toBe(true)
+      expect(isSecretFree(clean.replace('[REDACTED]', 'unmaskedValue'))).toBe(false)
+      expect(isSecretFree(clean.replace('[REDACTED]', '[REDACTED]suffix'))).toBe(false)
+    }
+  })
+
   it('distinguishes a localized diagnostic about a variable from an assigned value', () => {
     const explanation = '终端设置中另行设置了 EXAMPLE_API_KEY：从工具打开时不受影响，请检查设置'
     expect(redactSecretPatterns(explanation)).toBe(explanation)
