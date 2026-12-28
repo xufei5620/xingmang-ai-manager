@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 
 const compact = { width: 853, height: 498 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   check('the board and image prompt keep Generate inside the toolbar at minimum width', async (page) => {
     await page.setViewportSize(compact)
     for (const [scenario, ready] of [['应用2_无限画布', '.canvas-board'], ['应用2_生成图片', '.canvas-floating-prompt']]) {
@@ -174,4 +174,30 @@ export default function register({ check, open }) {
       }
     }
   })
+
+  // 960×560 的窗口，界面缩放调到 125%、110% 时，页面里差不多分别是这么大。
+  for (const [width, height] of [[853, 498], [960, 560]]) {
+    for (const platform of ['windows', 'macos']) {
+      check(`the smallest window shows the whole sidebar, account menu and canvas tools at ${width}x${height} on ${platform}`, async (page) => {
+        await page.setViewportSize({ width, height })
+        const show = async (scenario, ready) => {
+          await visit(page, `/xingmang/panels/preview/index.html?platform=${platform}&scenario=${encodeURIComponent(scenario)}`, ready)
+          await page.evaluate(() => { document.documentElement.dataset.largeText = 'true' })
+        }
+        const cut = (selector) => page.locator(selector).evaluate((element) => element.scrollHeight - element.clientHeight)
+        // 「重启更新」也占着一行的时候最挤。
+        await show('顶部栏2_公告和更新', '.xm-update')
+        assert.equal(await cut('.xm-sidebar-scroll'), 0)
+        await page.getByRole('button', { name: '邮件汇报' }).click({ trial: true })
+        await show('首页4_账号菜单', '.xm-popover')
+        assert.equal(await cut('.xm-popover'), 0)
+        const [menu, signOut] = [await page.locator('.xm-popover').boundingBox(), await page.getByRole('menuitem', { name: '退出登录' }).boundingBox()]
+        assert.ok(menu.y >= 40 && signOut.y + signOut.height <= menu.y + menu.height && menu.y + menu.height <= height, JSON.stringify({ menu, signOut }))
+        await show('应用2_无限画布', '.canvas-tools')
+        const [tools, board] = [await page.locator('.canvas-tools').boundingBox(), await page.locator('.canvas-board').boundingBox()]
+        assert.ok(tools.y + tools.height <= board.y + board.height - 8, JSON.stringify({ tools, board }))
+        for (const name of ['选择', '分组']) await page.locator('.canvas-tools').getByRole('button', { name }).click({ trial: true })
+      })
+    }
+  }
 }

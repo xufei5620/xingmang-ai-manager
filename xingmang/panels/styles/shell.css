@@ -177,6 +177,18 @@
 .xm-account-switch b { flex: 1; font-size: 16px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .xm-account-switch svg { color: var(--ink-3); }
 .xm-theme-row { height: 46px; }
+/* 最小的窗口再调大界面缩放时，页面里只有 853×498：整张菜单要一眼看完，「退出登录」不能要滚才看得见 */
+@media (max-height: 600px) {
+  .xm-account-switch { height: 56px; }
+  .xm-account-switch ~ .xm-popover-card .xm-menu-row { height: 36px; }
+  .xm-account-switch ~ .xm-popover-card .xm-theme-row { height: 42px; }
+}
+@media (max-height: 552px) {
+  .xm-account-switch { height: 48px; }
+  .xm-account-switch ~ .xm-popover-card .xm-menu-row { height: 31px; }
+  .xm-account-switch ~ .xm-popover-card .xm-theme-row { height: 37px; }
+  .xm-account-switch ~ .xm-popover-card .xm-menu-rule { margin-block: 4px; }
+}
 .xm-messages-title { height: 42px; padding: 0 4px 0 12px; display: flex; align-items: center; justify-content: space-between; }
 .xm-messages-title b { font-size: 16px; }
 .xm-messages-title .xm-button { font-size: 13px; }
@@ -201,4 +213,20 @@
   .collapsed .xm-app-tile { transform: scale(.87); }
   .collapsed .xm-update { height: 34px; margin-bottom: 4px; }
   .collapsed .xm-account-row { margin-top: 2px; }
+}
+/* 界面缩放调大、窗口又最小的时候再收一档，最底下的图标才不会只露一半 */
+@media (max-height: 604px) {
+  .xm-sidebar.collapsed { padding-bottom: 8px; }
+  .collapsed .xm-brand-row { height: 36px; margin-bottom: 0; }
+  .collapsed .xm-nav-item:not(.account) { height: 28px; }
+  .collapsed .xm-nav-item.app + .app { margin-top: 0; }
+  .collapsed .xm-nav-item.minor { margin-bottom: 2px; }
+  .collapsed .xm-nav-item.account { height: 44px; }
+  .collapsed .xm-sidebar-heading { height: 8px; }
+  .collapsed .xm-sidebar-heading::after { top: 3px; }
+  .collapsed .xm-app-tile { transform: scale(.8); }
+  .collapsed .xm-update { height: 32px; margin: 2px 0; }
+}
+@media (max-height: 530px) {
+  .collapsed .xm-nav-item:not(.account) { height: 26px; }
 }

@@ -47,7 +47,9 @@ export default function register({ check, open }) {
         const measured = JSON.stringify({ toast, action, controls })
         // 登录页的提示跟窗口按钮并排，让在它左边；别处在最上面那一条下面。
         assert.ok(toast.left >= contentLeft && toast.right <= width && (toast.right <= controls.left || toast.top >= controls.bottom), measured)
-        assert.ok(action.right <= toast.right && action.bottom <= toast.bottom && toast.bottom - toast.top <= 84, measured)
+        // 最上面那一条占 44，提示从它下面开始，最低也就跟着低这么多。
+        const lowest = attribute === 'data-signed-out' ? 96 : 96 + 44
+        assert.ok(action.right <= toast.right && action.bottom <= toast.bottom && toast.bottom - toast.top <= 84 && toast.bottom <= lowest, measured)
       })
     }
   }

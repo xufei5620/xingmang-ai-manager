@@ -68,6 +68,11 @@ textarea.canvas-node-text { resize: none; user-select: text; cursor: text; }
 .canvas-tools button:hover { background: var(--fill); }
 .canvas-tools button[aria-pressed='true'] { background: var(--selected); color: var(--blue); font-weight: 600; }
 .canvas-tools > i { height: 1px; background: var(--line); margin: 4px 8px; }
+/* 最小的窗口：靠到标题下面去，最底下那个工具才放得完整 */
+@container xm-main (max-height: 520px) {
+  .canvas-tools { top: 64px; }
+  .canvas-tools button { height: 42px; gap: 1px; }
+}
 .canvas-zoom { position: absolute; bottom: 18px; height: 38px; padding: 0 4px; border-radius: 12px; display: flex; align-items: center; }
 .canvas-zoom > span { width: 44px; text-align: center; font-weight: 500; font-size: 13px; }
 .canvas-zoom .xm-icon-button { width: 32px; height: 30px; }

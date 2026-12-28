@@ -26,7 +26,6 @@ export const agentCovers: Readonly<Record<AgentCover, string>> = {
 
 /** 收着时露三行。 */
 const moreToolsShown = 15
-/** 滚过多少以后，窗口按钮底下已经不是大图了。 */
 
 type CardActions = Pick<AgentsPageProps, 'onOpenTool' | 'onInstall' | 'onRetry' | 'onCancel' | 'onUpdate' | 'onLaunch' | 'onRecheck' | 'onRestartComputer'>
 
