@@ -12,6 +12,8 @@ export interface CodeWorkspaceState {
   panel?: CodePanelId
   panelFull?: boolean
   panelWidth?: number
+  /** 从别页点进来时还不知道可用宽度。实测一次就清掉，不写进保存的布局。 */
+  revealFocused?: boolean
 }
 
 const urgency = { answer: 0, approval: 0, running: 1, failed: 2, done: 3, idle: 3 } as const
@@ -55,7 +57,7 @@ export function openWindow(state: CodeWorkspaceState, id: string, { slots, conve
   const visible = windowIds.slice(0, slots)
   if (maximizedId !== undefined) maximizedId = id
   else if (!visible.includes(id)) windowIds = swapped(windowIds, id, visible.includes(state.focusedId ?? '') ? state.focusedId ?? '' : visible[0])
-  return { ...state, windowIds, maximizedId, focusedId: id, panelFull: false }
+  return { ...state, windowIds, maximizedId, focusedId: id, panelFull: false, revealFocused: Boolean(state.panel) }
 }
 
 /** 只是把窗口收走，对话还在左边，正在做的也不停。 */

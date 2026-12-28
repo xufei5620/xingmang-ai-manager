@@ -439,12 +439,86 @@ describe('code workbench tasks', () => {
     const fixture = createFixture()
     const { projectId } = await fixture.addProject()
     const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页颜色' }))
+    fixture.events.length = 0
     const { conversationId } = take(await fixture.service.assignTask({ taskId, providerId: 'claude' }))
     expect(fixture.fake.created).toMatchObject([{ providerId: 'claude', title: '改首页颜色' }])
+    expect(fixture.events).toMatchObject([{ snapshot: { projects: [{ conversations: [{ conversationId }] }], tasks: [{ taskId, conversationId }] } }])
     expect((await fixture.workspace()).tasks).toMatchObject([{ state: 'running', providerId: 'claude', conversationId }])
     expect(take(await fixture.service.setTaskDone({ taskId, done: true })).state).toBe('done')
     expect(take(await fixture.service.setTaskDone({ taskId, done: false })).state).toBe('running')
     expect(await fixture.service.setTaskDone({ taskId: 'nobody', done: true })).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
+  })
+
+  it('shares an in-flight assignment by task while opening other tasks independently', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const other = take(await fixture.service.addTask({ projectId, title: '改导航' }))
+    const [first, duplicate, second] = await Promise.all([
+      fixture.service.assignTask({ taskId, providerId: 'claude' }),
+      fixture.service.assignTask({ taskId, providerId: 'codex' }),
+      fixture.service.assignTask({ taskId: other.taskId, providerId: 'codex' }),
+    ])
+    expect(duplicate).toEqual(first)
+    expect(take(first).conversationId).not.toBe(take(second).conversationId)
+    expect(fixture.fake.created).toHaveLength(2)
+    await fixture.prepareToQuit()
+    const { projects, tasks } = await createFixture({ disk: fixture.disk }).workspace()
+    expect(tasks).toMatchObject([
+      { taskId: other.taskId, providerId: 'codex', conversationId: take(second).conversationId },
+      { taskId, providerId: 'claude', conversationId: take(first).conversationId },
+    ])
+    expect(projects[0].conversations).toHaveLength(2)
+  })
+
+  it('refuses a later assignment until the original conversation is gone', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const { conversationId } = take(await fixture.service.assignTask({ taskId, providerId: 'claude' }))
+    expect(await fixture.service.assignTask({ taskId, providerId: 'codex' })).toMatchObject({ ok: false, error: { code: 'OPEN_FAILED' } })
+    expect(fixture.fake.created).toHaveLength(1)
+    expect((await fixture.workspace()).tasks).toMatchObject([{ taskId, conversationId, providerId: 'claude' }])
+    fixture.fake.emit({ type: 'conversation-removed', sessionRevision: 1, conversationId })
+    expect(take(await fixture.service.assignTask({ taskId, providerId: 'codex' })).conversationId).not.toBe(conversationId)
+  })
+
+  it('leaves a completed task alone until the customer reopens it', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const done = take(await fixture.service.setTaskDone({ taskId, done: true }))
+    expect(await fixture.service.assignTask({ taskId, providerId: 'claude' })).toMatchObject({ ok: false, error: { code: 'OPEN_FAILED' } })
+    expect(fixture.fake.created).toEqual([])
+    expect((await fixture.workspace()).tasks).toEqual([done])
+    take(await fixture.service.setTaskDone({ taskId, done: false }))
+    take(await fixture.service.assignTask({ taskId, providerId: 'claude' }))
+  })
+
+  it('keeps a task checked off when it was completed while its conversation was opening', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const assigning = fixture.service.assignTask({ taskId, providerId: 'claude' })
+    take(await fixture.service.setTaskDone({ taskId, done: true }))
+    const { conversationId } = take(await assigning)
+    expect((await fixture.workspace()).tasks).toMatchObject([{ taskId, state: 'done', conversationId }])
+  })
+
+  it('releases a failed assignment so that the next attempt can succeed', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const open = vi.spyOn(fixture.fake.chat, 'createConversation')
+    fixture.fake.controls.refuseCreate = { ok: false, error: { code: 'TOOL_NOT_INSTALLED', customerMessage: '尚未安装 Codex', retryable: false } }
+    const assign = () => fixture.service.assignTask({ taskId, providerId: 'codex' })
+    const [first, duplicate] = await Promise.all([assign(), assign()])
+    expect(first).toMatchObject({ ok: false, error: { code: 'TOOL_UNAVAILABLE' } })
+    expect(duplicate).toEqual(first)
+    expect(open).toHaveBeenCalledTimes(1)
+    fixture.fake.controls.refuseCreate = null
+    take(await assign())
+    expect(fixture.fake.created).toHaveLength(1)
   })
 
   it('still opens the conversation when the task text cannot be used as its name', async () => {
@@ -457,6 +531,32 @@ describe('code workbench tasks', () => {
 })
 
 describe('code workbench account changes', () => {
+  it('does not share an in-flight assignment with the same task id on another account', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    fixture.disk.files.set('api:7', fixture.disk.files.get('xm:7')!)
+    const { chat } = fixture.fake
+    const readOptions = chat.getProviderOptions
+    let started!: () => void
+    const reading = new Promise<void>((resolve) => { started = resolve })
+    let release!: () => void
+    vi.spyOn(chat, 'getProviderOptions').mockImplementationOnce(async (input) => {
+      started()
+      await new Promise<void>((resolve) => { release = resolve })
+      return readOptions(input)
+    })
+    const first = fixture.service.assignTask({ taskId, providerId: 'claude' })
+    await reading
+    fixture.beginSwitch()
+    await fixture.finishSwitch({ siteId: 'api', userId: 7, sessionRevision: 2 })
+    const second = fixture.service.assignTask({ taskId, providerId: 'codex' })
+    release()
+    expect(await first).toMatchObject({ ok: false })
+    expect(await second).toMatchObject({ ok: true })
+    expect(fixture.fake.created).toMatchObject([{ providerId: 'codex' }])
+  })
+
   it('keeps each account to its own projects', async () => {
     const fixture = createFixture()
     await fixture.addProject()
