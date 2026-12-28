@@ -123,6 +123,9 @@ describe('why an answer stopped', () => {
     const gone = { code: 'PROJECT_FOLDER_NOT_FOUND', hasProgress: false, unsent: true, providerName: 'Codex' } as const
     expect(describeStop({ ...gone, canChooseFolder: true })).toMatchObject({ title: '找不到项目文件夹', actions: [{ id: 'choose-folder', label: '重新选择文件夹', primary: true }, { id: 'retry' }] })
     expect(describeStop(gone)).toMatchObject({ title: '找不到项目文件夹', actions: [{ id: 'retry', primary: true }] })
+    // 没选过文件夹的，不说“项目”，也不说“重新”。
+    expect(describeStop({ ...gone, canChooseFolder: true, inDefaultWorkspace: true })).toMatchObject({ title: '找不到默认工作文件夹', actions: [{ id: 'choose-folder', label: '选择文件夹', primary: true }, { id: 'retry', primary: false }] })
+    expect(describeStop({ ...gone, inDefaultWorkspace: true })).toMatchObject({ title: '找不到默认工作文件夹', actions: [{ id: 'retry', primary: true }] })
   })
 
   it('only offers a new conversation once this one no longer fits', () => {

@@ -45,9 +45,11 @@ export type ConversationOrder = 'project' | 'time'
 
 export type ToolConversations =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | { status: 'failed'; problem?: string }
   | {
       status: 'ready'
+      /** 后来再读没读成，列着的还是上一次的。没说原因时是空的。 */
+      problem?: string
       /** 置顶的只在最上面列一次，下面不再重复。 */
       pinned: ReadonlyArray<ToolConversation>
       projects: ReadonlyArray<ToolProject>

@@ -4,7 +4,7 @@ import type { ChatConversationSummary, ChatProjectSummary } from '../../../core/
 import { createFakeConversation, createFakeProvider } from '../fake-bridge'
 import { toComposerProvider } from '../chat/provider-options'
 import { findNativeTool } from './native-app'
-import { findProject, findSummary, pickConversation, searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
+import { findGroupId, findProject, findSummary, listProjectConversations, pickConversation, searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
 import type { ToolList } from './tool-lists'
 
 const loose = { folderId: 'w', displayName: '默认工作区', isDefaultWorkspace: true }
@@ -52,8 +52,8 @@ describe('one AI tool as its own column', () => {
   })
 
   it('never loses a conversation that no project claims', () => {
-    const drawn = draw(ready([inFolder('new', '账本'), talk('b'), talk('c')], [project('p0', '', ['c'], true)]))
-    expect(drawn.projects.map(({ id, conversations }) => [id, conversations.length])).toEqual([['folder:grant-new', 1], ['p0', 2]])
+    const drawn = draw(ready([inFolder('new', '账本'), talk('b'), talk('c'), inFolder('old', '账本')], [project('p0', '', ['c'], true)]))
+    expect(drawn.projects.map(({ id, conversations }) => [id, conversations.length])).toEqual([['folder:账本', 2], ['p0', 2]])
     expect(draw(ready([talk('b')])).projects).toMatchObject([{ name: '未选择文件夹', loose: true }])
   })
 
@@ -81,6 +81,16 @@ describe('one AI tool as its own column', () => {
     const list = ready([inFolder('a', '网店'), inFolder('b', '账本')], [project('p1', '网店', ['a']), project('p2', '账本', ['b'])])
     const drawn = toToolConversations(list, 50, new Set(['b']))
     expect(drawn.status === 'ready' && drawn.projects.map(({ missing }) => missing)).toEqual([false, true])
+  })
+
+  it('never calls the group without a folder missing, and knows which group a conversation is drawn in', () => {
+    const list = ready([talk('a'), inFolder('b', '网店'), inFolder('c', '对账')], [project('p0', '未选择文件夹', ['a'], true), project('p1', '网店', ['b'])])
+    const drawn = toToolConversations(list, 50, new Set(['a', 'c']))
+    expect(drawn.status === 'ready' && drawn.projects.map(({ id, missing }) => [id, missing])).toEqual([['p0', false], ['p1', false], ['folder:对账', true]])
+    const lists = { [list.conversations[0].providerId]: list, other: ready([], [project('p1', '网店', ['z'])]) }
+    expect(list.conversations.map((summary) => findGroupId(lists, summary))).toEqual(['p0', 'p1', 'folder:对账'])
+    // 只有真的项目能在原来的里面另选文件夹，几个工具里的对话都算。
+    expect(['p0', 'p1', 'folder:对账'].map((id) => listProjectConversations(lists, id))).toEqual([[], ['b', 'z'], []])
   })
 
   it('marks what waits, runs or broke off, and not what the customer stopped', () => {

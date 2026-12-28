@@ -66,6 +66,7 @@
 .tool-day h2 { padding: 10px 11px 4px; font-size: 13px; font-weight: 400; color: var(--ink-3); }
 .tool-day:first-child h2 { padding-top: 2px; }
 .tool-empty { margin: 0; padding: 8px 11px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; font-size: 13px; color: var(--ink-3); }
+.tool-empty small { display: block; margin-top: 2px; font-size: 13px; overflow-wrap: anywhere; }
 .tool-skeleton { padding: 6px 11px; display: grid; gap: 20px; }
 .tool-skeleton i { height: 12px; border-radius: 6px; background: var(--fill-2); }
 

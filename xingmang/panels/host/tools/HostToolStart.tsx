@@ -9,6 +9,7 @@ import { describeMissing, missingChoiceHint } from '../chat/draft-extras'
 import { emptyChoice, toSelection } from '../chat/provider-options'
 import { buildSkillProps } from '../chat/skill-props'
 import { useFreshSkills } from '../chat/use-fresh-skills'
+import { useLatestRequest } from '../latest-request'
 
 export interface HostToolStartProps {
   readonly chat: ChatSession
@@ -16,7 +17,7 @@ export interface HostToolStartProps {
   readonly provider: ComposerProvider
   readonly openFeatures: OpenFeatures
   readonly header: Pick<ConversationHeader, 'back' | 'media'>
-  /** 对话建好了就打开它，不等回答。 */
+  /** 对话建好了就打开它，不等回答。客户已经走开了就不叫，不把人拉回来。 */
   onOpenConversation(id: string): void
   onOpenAgents(): void
   onOpenSkills(): void
@@ -32,6 +33,7 @@ export function HostToolStart({ chat, state, provider, openFeatures, header, onO
   const providerId = provider.id
   const input = useRef<HTMLTextAreaElement>(null)
   useFreshSkills(chat, null, providerId)
+  const visit = useLatestRequest()
   const usable = !provider.unavailable
   useEffect(() => {
     if (usable) void chat.loadDefaults(providerId)
@@ -46,8 +48,9 @@ export function HostToolStart({ chat, state, provider, openFeatures, header, onO
 
   async function send() {
     if (missing) return
+    const stillHere = visit.capture()
     const id = await chat.sendFromHome(providerId)
-    if (id !== undefined) onOpenConversation(id)
+    if (id !== undefined && stillHere()) onOpenConversation(id)
   }
 
   return (

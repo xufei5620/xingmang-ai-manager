@@ -64,7 +64,7 @@ import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
 import { HostToolStart } from './tools/HostToolStart'
-import { findProject, findSummary, pickConversation } from './tools/to-tool-column'
+import { findGroupId, findProject, findSummary, listProjectConversations, pickConversation } from './tools/to-tool-column'
 import { ToolFrame, type ToolColumnView } from './tools/ToolFrame'
 import { useToolLists } from './tools/use-tool-lists'
 import { useAppUpdate } from './updates/use-app-update'
@@ -500,7 +500,9 @@ export function HostApp(props: HostAppProps) {
   })
 
   const strandedKey = Object.entries(chatState.conversations).filter(([, { outgoing }]) => outgoing?.status.kind === 'blocked' && outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND').map(([id]) => id).join('\n')
-  const strandedIds = useMemo(() => new Set(strandedKey === '' ? [] : strandedKey.split('\n')), [strandedKey])
+  /** 项目换到新文件夹以前就有的那几条。它们的文件夹不在了，不等于这个项目现在的文件夹也不在了。 */
+  const [movedIds, setMovedIds] = useState<ReadonlySet<string>>(() => new Set())
+  const strandedIds = useMemo(() => new Set(strandedKey.split('\n').filter((id) => id !== '' && !movedIds.has(id))), [strandedKey, movedIds])
 
   async function removeConversation(id: string, providerId: string): Promise<void> {
     if (await chat?.remove(id) && shownTalk.current === id) startConversation(providerId)
@@ -510,10 +512,24 @@ export function HostApp(props: HostAppProps) {
     if (shownTalk.current !== null && ids.includes(shownTalk.current)) startConversation(providerId)
   }
 
-  /** 项目原来的文件夹不在了，换一个，直接在这个工具里新建一条接着用。 */
-  async function chooseFolder(providerId: string, projectId: string | undefined, from: string | undefined): Promise<void> {
-    if (!await chat?.chooseProjectFolder(projectId, from)) return
+  /**
+   * 原来的文件夹不在了，换一个，在这个工具里新建一条接着用。没发出去的只带正开着的那一条，别的几条留在各自的对话里。
+   * 没选过文件夹的对话不属于哪个项目，没有原来的可换，只是另选一个。
+   */
+  async function chooseFolder(providerId: string, groupId: string | undefined): Promise<void> {
+    if (!chat || groupId === undefined) return
+    const lists = toolLists?.getState()
+    const members = listProjectConversations(lists, groupId)
+    const from = talk && strandedKey.split('\n').includes(talk.conversationId) && findGroupId(lists, talk) === groupId ? talk : undefined
+    const chosen = await chat.chooseProjectFolder(members.length > 0 ? groupId : undefined, from?.conversationId)
+    // 换过文件夹、对话却没建成的，项目也已经是新的了，都要重读。
     void toolLists?.rereadProjects()
+    if (!chosen) return
+    if (members.length > 0) setMovedIds((current) => new Set([...current, ...members]))
+    else if (from && !from.projectFolder.isDefaultWorkspace) notify('没有找到原来的项目，新对话将列在新项目中')
+    // 选文件夹的时候去了别处的，不拉回来。
+    if (shownTalk.current !== talkId) return
+    if (chosen.conversationId !== undefined) return openConversation(chosen.conversationId)
     startConversation(providerId)
   }
 
@@ -698,7 +714,7 @@ export function HostApp(props: HostAppProps) {
           conversationId={conversationId}
           summary={talk}
           projectName={project?.displayName}
-          onChooseFolder={() => chooseFolder(columnToolId ?? chatState.providerId, project?.projectId, conversationId)}
+          onChooseFolder={() => chooseFolder(columnToolId ?? chatState.providerId, talk && findGroupId(toolLists?.getState(), talk))}
           openFeatures={workingFeatures}
           header={header}
           onNewConversation={() => {
@@ -998,7 +1014,7 @@ export function HostApp(props: HostAppProps) {
               onOpen={openConversation}
               onRemove={(id) => void removeConversation(id, columnToolId)}
               onRemovedProject={(ids) => leaveRemoved(ids, columnToolId)}
-              onChooseFolder={(projectId, from) => void chooseFolder(columnToolId, projectId, from)}
+              onChooseFolder={(groupId) => void chooseFolder(columnToolId, groupId)}
               onShowAll={() => openPage('history', 'sidebar')}
               showToast={showToast}
             >

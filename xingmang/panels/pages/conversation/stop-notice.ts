@@ -22,6 +22,8 @@ export interface StopCause {
   canFork?: boolean
   /** 文件夹不在了，这里能重新指一个。智能编程的一格里不能。 */
   canChooseFolder?: boolean
+  /** 这段对话没选过文件夹，不在的是星芒 AI 给的默认工作文件夹。 */
+  inDefaultWorkspace?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -112,6 +114,12 @@ function describeCause(cause: StopCause): StopNotice {
       // 压缩也要把整段对话发一遍，一样发不出去，所以只给新建。
       return { tone: 'warning', icon: 'image', title: '对话里的图片或内容太多', detail: '无法继续发送，请新建对话继续', actions: actions('new-conversation') }
     case 'PROJECT_FOLDER_NOT_FOUND':
+      if (cause.inDefaultWorkspace) {
+        const notice = { tone: 'warning', icon: 'folder-search', title: '找不到默认工作文件夹' } as const
+        return cause.canChooseFolder
+          ? { ...notice, detail: '可能已改名、移走或删除，选择一个文件夹后在新对话中继续', actions: [{ id: 'choose-folder', label: '选择文件夹', primary: true }, { id: resume, label: actionLabels[resume], primary: false }] }
+          : { ...notice, detail: '可能已改名、移走或删除，恢复后可以重试', actions: actions(resume) }
+      }
       return cause.canChooseFolder
         ? { tone: 'warning', icon: 'folder-search', title: '找不到项目文件夹', detail: '可能已改名、移走或删除，重新选择后在新对话中继续', actions: actions('choose-folder', resume) }
         : { tone: 'warning', icon: 'folder-search', title: '找不到项目文件夹', detail: '可能已改名、移走或删除，恢复原来的文件夹后可以重试', actions: actions(resume) }

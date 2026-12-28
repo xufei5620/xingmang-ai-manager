@@ -718,26 +718,49 @@ describe('words that were not sent', () => {
       }
     })
 
-    it('go along to the folder chosen instead of one that is gone, and stay put when none is chosen', async () => {
+    it('go into a conversation of their own in the folder chosen instead, leaving the draft at home alone, and stay put otherwise', async () => {
       const reselectProjectFolder = vi.fn<ChatBridgeService['reselectProjectFolder']>()
-      const { session, sendMessage, stored } = await openWithChoices([], { reselectProjectFolder })
+      const createConversation = vi.fn<ChatBridgeService['createConversation']>()
+      const { session, sendMessage, stored } = await openWithChoices([], { reselectProjectFolder, createConversation })
+      session.setHomeText('首页写着的')
       stored.set('talk-2', { ...createFakeConversation('talk-2'), projectFolder: { folderId: 'f9', displayName: '网店', isDefaultWorkspace: false } })
       session.open('talk-2')
       await settle()
+      session.toggleSkill('talk-2', '周报整理')
       session.setText('talk-2', '整理')
       sendMessage.mockResolvedValue(uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹'))
       session.send('talk-2')
       await settle()
-      expect(session.getState().conversations['talk-2']?.outgoing).toMatchObject({ text: '整理', status: { kind: 'blocked', code: 'PROJECT_FOLDER_NOT_FOUND' } })
-      reselectProjectFolder.mockResolvedValueOnce(uiOk({ canceled: true, folder: null }))
-      expect(await session.chooseProjectFolder('p1', 'talk-2')).toBe(false)
-      expect(session.getState()).toMatchObject({ homeText: '', folderId: null })
-      reselectProjectFolder.mockResolvedValueOnce(uiOk({ canceled: false, folder: { folderId: 'f10', displayName: '网店（新）', isDefaultWorkspace: false } }))
-      expect(await session.chooseProjectFolder('p1', 'talk-2')).toBe(true)
+      session.setText('talk-2', '按月份')
+      const before = session.getState().conversations['talk-2']
+      expect(before?.outgoing).toMatchObject({ text: '整理', status: { kind: 'blocked', code: 'PROJECT_FOLDER_NOT_FOUND' } })
+      const folderChosen = uiOk({ canceled: false, folder: { folderId: 'f10', displayName: '网店（新）', isDefaultWorkspace: false } })
+      reselectProjectFolder.mockResolvedValueOnce(uiOk({ canceled: true, folder: null })).mockResolvedValue(folderChosen)
+      expect(await session.chooseProjectFolder('p1', 'talk-2')).toBeUndefined()
+      expect(createConversation).not.toHaveBeenCalled()
+      createConversation.mockResolvedValueOnce(uiErr('PROVIDER_UNAVAILABLE', '对话没有建成，请重试'))
+      expect(await session.chooseProjectFolder('p1', 'talk-2')).toBeUndefined()
+      expect(session.getState().conversations['talk-2']).toBe(before)
+      createConversation.mockImplementation(async ({ title }) => uiOk(createFakeConversation('talk-3', { title })))
+      expect(await session.chooseProjectFolder('p1', 'talk-2')).toEqual({ conversationId: 'talk-3' })
       expect(reselectProjectFolder).toHaveBeenLastCalledWith({ projectId: 'p1' })
-      // 新文件夹已经选好了，不再说少了原来的那个。
-      expect(session.getState()).toMatchObject({ homeText: '整理', folderId: 'f10', homeMissing: [] })
-      expect(session.getState().conversations['talk-2']?.outgoing).toBeUndefined()
+      expect(createConversation).toHaveBeenLastCalledWith(expect.objectContaining({ projectFolderId: 'f10', title: expect.stringContaining('整理') }))
+      // 放进输入框等客户自己发，没有替他发出去；首页的字和文件夹没有动。
+      expect(sendMessage).toHaveBeenCalledTimes(1)
+      expect(session.getState()).toMatchObject({ homeText: '首页写着的', folderId: null, homeMissing: [], homeSkills: [] })
+      expect(session.getState().conversations['talk-3']).toMatchObject({ text: '整理\n按月份', skills: [{ id: '周报整理' }] })
+      expect(session.getState().conversations['talk-3']?.outgoing).toBeUndefined()
+      expect(session.getState().conversations['talk-2']).toMatchObject({ text: '', skills: [], outgoing: undefined })
+    })
+
+    it('keep the folder for a new conversation when nothing was left unsent, and choose the ordinary way without a project', async () => {
+      const reselectProjectFolder = vi.fn<ChatBridgeService['reselectProjectFolder']>()
+      const createConversation = vi.fn<ChatBridgeService['createConversation']>()
+      const { session } = await openWithChoices([], { reselectProjectFolder, createConversation })
+      expect(await session.chooseProjectFolder(undefined, undefined)).toEqual({})
+      expect(session.getState().folderId).not.toBeNull()
+      expect(reselectProjectFolder).not.toHaveBeenCalled()
+      expect(createConversation).not.toHaveBeenCalled()
     })
 
     it('are written down by kind and name only, even before or after words', async () => {

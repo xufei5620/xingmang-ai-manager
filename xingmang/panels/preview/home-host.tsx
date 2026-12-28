@@ -24,6 +24,9 @@ declare global {
       refuseSkills: boolean
       /** 发送时主程序说没发出去。 */
       refuseSend: boolean
+      /** 新建对话时主程序先不回话，叫它才回。 */
+      holdCreate: boolean
+      releaseCreate(): void
       /** 主程序还没回话。放开以前，正在发的那一句停在那里。 */
       holdSend: boolean
       /** 这个名字的文件夹在电脑上被移走了，里面的旧对话发不出去。 */
@@ -124,6 +127,7 @@ function changePerson(next: number | null) {
   writeStored('person', person)
   conversations = loadConversations()
   fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: person, revision }) })
+  if (person !== null) fake.emit.chat({ type: 'account-scope-reset', sessionRevision: revision, lease: { siteId: 'xm', userId: person, sessionRevision: revision } })
 }
 
 function listProviders(codexInstalled: boolean): ChatProviderOption[] {
@@ -174,6 +178,9 @@ const fake = createFakeBridge({
     async reselectProjectFolder(input: { readonly projectId: string }) {
       calls.push(['reselect', input])
       const settings = readProjectSettings()
+      // 跟主程序一样只认真的项目，没选过文件夹的那一组不算。
+      const members = groupChatProjects([...conversations.values()], projectIdOf, settings).get(input.projectId)
+      if (!members || members[0].projectFolder.isDefaultWorkspace) return refused('INVALID_INPUT', '操作未完成，请重试。')
       const folder = chooseFolder('进货表整理（新）')
       settings[input.projectId] = { ...settings[input.projectId], linked: { ids: [projectIdOf({ projectFolder: folder })], displayName: folder.displayName } }
       writeStored(`projects:${person}`, settings)
@@ -190,7 +197,10 @@ const fake = createFakeBridge({
       fake.emit.chat({ type: 'conversation-removed', sessionRevision: revision, conversationId })
       return ok({ removed: true })
     },
-    selectProjectFolder: async () => ok({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } }),
+    async selectProjectFolder() {
+      calls.push(['select-folder', {}])
+      return ok({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } })
+    },
     async openProjectFolder(input: { readonly folderId: string }) {
       calls.push(['open-folder', input])
       const { folderProblem } = window.homeHost
@@ -198,6 +208,7 @@ const fake = createFakeBridge({
     },
     async createConversation(input: { readonly providerId: string; readonly title?: string; readonly projectFolderId?: string }) {
       calls.push(['create', input])
+      if (window.homeHost.holdCreate) await new Promise<void>((resolve) => { window.homeHost.releaseCreate = resolve })
       const { providerId, title = '新对话', projectFolderId } = input
       const now = new Date().toISOString()
       const detail = createFakeConversation(`chat-${conversations.size + 1}`, {
@@ -265,6 +276,8 @@ window.homeHost = {
   folderProblem: null,
   refuseSkills: false,
   refuseSend: false,
+  holdCreate: false,
+  releaseCreate: () => undefined,
   holdSend: false,
   goneFolder: null,
   refuseLists: new URLSearchParams(location.search).get('lists') === 'refused',

@@ -82,6 +82,70 @@ describe('the conversations of each AI tool', () => {
     expect(ids()).toHaveLength(249)
   })
 
+  const day = (index: number, folder: string) => talk(`t${index}`, -index, folder)
+  /** 前 199 个项目各一条，后面依次是甲一条、乙几条、甲一条。 */
+  const crowded = (middle = 2) => [...Array.from({ length: 199 }, (_, index) => day(index, `项目${index}`)), day(199, '甲'), ...Array.from({ length: middle }, (_, index) => day(200 + index, '乙')), day(200 + middle, '甲')]
+
+  it('reads projects and conversations again together when one was removed between two pages of either', async () => {
+    for (const which of ['listProjects', 'listConversations'] as const) {
+      for (const told of [true, false]) {
+        const opened = open(crowded())
+        const { lists, stored, emit, removed } = opened
+        const original = opened[which].getMockImplementation() as (input: unknown) => Promise<unknown>
+        opened[which].mockImplementationOnce(async (input: unknown) => {
+          const page = await original(input)
+          stored.delete('t199')
+          if (told) emit({ type: 'conversation-removed', conversationId: 't199' })
+          return page as never
+        })
+        lists.load('codex')
+        await settle()
+        const { conversations = [], projects = [] } = lists.getState().codex ?? {}
+        expect(projects).toHaveLength(201)
+        expect(projects.find(({ displayName }) => displayName === '乙')?.conversationIds).toEqual(['t200', 't201'])
+        expect(new Set(conversations.map(({ conversationId }) => conversationId)).size).toBe(202)
+        expect(conversations).toHaveLength(202)
+        expect(removed()).toEqual([])
+      }
+    }
+  })
+
+  it('keeps a large project listed when another one moves behind it between two pages', async () => {
+    const { lists, stored, listProjects, removed, ids } = open(crowded(1799))
+    const original = listProjects.getMockImplementation() as (input: unknown) => Promise<unknown>
+    listProjects.mockImplementationOnce(async (input: unknown) => {
+      const page = await original(input)
+      stored.delete('t199')
+      return page as never
+    })
+    lists.load('codex')
+    await vi.waitFor(() => expect(lists.getState().codex?.status).toBe('ready'))
+    expect([ids().length, new Set(ids()).size, removed().length, lists.getState().codex?.projects.length]).toEqual([1999, 1999, 0, 201])
+  })
+
+  it('misses nothing when the last one of a page moves elsewhere before the next page is read', async () => {
+    const many = Array.from({ length: 650 }, (_, index) => talk(`t${index}`, -index, '网店'))
+    const { lists, hooks, stored, ids } = open(many)
+    hooks.onceRead = () => {
+      const last = many[199]
+      stored.delete('t199')
+      stored.set('t199', last)
+    }
+    lists.load('codex')
+    await vi.waitFor(() => expect(ids()).toHaveLength(650))
+  })
+
+  it('keeps removed projects aside in a list of many pages', async () => {
+    const { lists, removed } = open(crowded())
+    lists.load('codex')
+    await settle()
+    await lists.updateProject({ projectId: 'p-乙', action: 'remove', providerId: 'codex' })
+    expect(removed()).toEqual(['t200', 't201'])
+    lists.reload('codex')
+    await settle()
+    expect(removed()).toEqual(['t200', 't201'])
+  })
+
   it('believes what happened while reading over the copy that comes back', async () => {
     let release: () => void = () => undefined
     const { lists, hooks, put, emit, stored } = open([talk('a', 1), talk('b', 2)])
@@ -180,10 +244,13 @@ describe('the conversations of each AI tool', () => {
     expect(lists.getState().codex?.status).toBe('loading')
     await settle()
     expect(ids()).toEqual(['a'])
-    listConversations.mockResolvedValueOnce(uiErr('CONVERSATION_RECORDS_UNREADABLE', ''))
+    listConversations.mockResolvedValueOnce(uiErr('CONVERSATION_RECORDS_UNREADABLE', '打不开'))
     reset()
     await settle()
-    expect(lists.getState().codex).toMatchObject({ status: 'ready', conversations: [{ conversationId: 'a' }] })
+    expect(lists.getState().codex).toMatchObject({ status: 'ready', conversations: [{ conversationId: 'a' }], problem: '打不开' })
+    lists.reload('codex')
+    await settle()
+    expect(lists.getState().codex?.problem).toBeUndefined()
   })
 
   it('waits for the new session instead of calling a switch a failure, then reads again', async () => {

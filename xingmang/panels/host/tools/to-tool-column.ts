@@ -38,13 +38,19 @@ export function toColumnTools(providers: ReadonlyArray<ComposerProvider>, lists:
   return providers.filter(({ id, unavailable }) => !unavailable || id === currentId).map(({ id, name, logo }) => ({ id, name, logo, status: readToolStatus(lists[id]) }))
 }
 
+/** 归组没读到的对话也要有地方列。每选一次文件夹编号都不一样，只能按名字放在一起。 */
+function spareGroupId(projects: ToolList['projects'], { projectFolder }: ChatConversationSummary): string {
+  return projectFolder.isDefaultWorkspace ? projects.find(({ isDefaultWorkspace }) => isDefaultWorkspace)?.projectId ?? 'loose' : `folder:${projectFolder.displayName}`
+}
+
 /**
  * 给的已经是最近用过的在前，项目的先后就是第一次碰到它的先后，置顶的排在最前面。
- * `strandedIds` 是发送时才知道文件夹不在了的那几条。
+ * `strandedIds` 是发送时才知道文件夹不在了的那几条。没选过文件夹的那一组不是哪个项目，不写它不存在。
  */
 export function toToolConversations(list: ToolList, recentCount: number, strandedIds: ReadonlySet<string> = new Set()): ToolConversations {
-  const { status, projects } = list
-  if (status !== 'ready') return { status }
+  const { status, projects, problem } = list
+  if (status === 'loading') return { status }
+  if (status === 'failed') return { status, problem }
   const projectOf = mapProjects(list)
   const conversations = list.conversations.filter((summary) => isListed(list, summary))
   const recent = conversations.filter(({ pinned }) => !pinned)
@@ -53,8 +59,7 @@ export function toToolConversations(list: ToolList, recentCount: number, strande
   for (const summary of recent) {
     const { projectFolder } = summary
     const project = projectOf.get(summary.conversationId)
-    // 归组没读到的也要列出来，按它自己记的文件夹放，不能悄悄少一条。
-    const id = project?.projectId ?? (projectFolder.isDefaultWorkspace ? projects.find(({ isDefaultWorkspace }) => isDefaultWorkspace)?.projectId ?? 'loose' : `folder:${projectFolder.folderId}`)
+    const id = project?.projectId ?? spareGroupId(projects, summary)
     const group = groups.get(id)
     if (group) group.conversations.push(draw(summary))
     else {
@@ -62,9 +67,10 @@ export function toToolConversations(list: ToolList, recentCount: number, strande
       groups.set(id, { id, name: loose ? looseProjectName : project?.displayName ?? projectFolder.displayName, loose, pinned: project?.pinned ?? false, conversations: [draw(summary)] })
     }
   }
-  const ordered = [...groups.values()].map((group) => ({ ...group, total: group.conversations.length, missing: group.conversations.some(({ id }) => strandedIds.has(id)) }))
+  const ordered = [...groups.values()].map((group) => ({ ...group, total: group.conversations.length, missing: !group.loose && group.conversations.some(({ id }) => strandedIds.has(id)) }))
   return {
     status,
+    problem,
     pinned: conversations.filter(({ pinned }) => pinned).map(draw),
     projects: [...ordered.filter(({ pinned }) => pinned), ...ordered.filter(({ pinned }) => !pinned)],
     recent: recent.slice(0, recentCount).map(draw),
@@ -93,4 +99,17 @@ export function findSummary(lists: ToolListsState | undefined, conversationId: s
 
 export function findProject(lists: ToolListsState | undefined, conversationId: string): ChatProjectSummary | undefined {
   return Object.values(lists ?? {}).flatMap(({ projects }) => projects).find(({ conversationIds }) => conversationIds.includes(conversationId))
+}
+
+/** 这条对话在左栏的哪一组里，跟 `toToolConversations` 分出来的编号是同一个。 */
+export function findGroupId(lists: ToolListsState | undefined, summary: ChatConversationSummary): string {
+  return findProject(lists, summary.conversationId)?.projectId ?? spareGroupId(lists?.[summary.providerId]?.projects ?? [], summary)
+}
+
+/**
+ * 能在原来的项目里另选文件夹的，给出里面的对话；同一个项目在几个工具里都有对话，这里是全部的。
+ * 没选过文件夹的那一组不是项目，归组没读到的不知道是哪个项目，都没有。
+ */
+export function listProjectConversations(lists: ToolListsState | undefined, groupId: string): ReadonlyArray<string> {
+  return Object.values(lists ?? {}).flatMap(({ projects }) => projects).filter(({ projectId, isDefaultWorkspace }) => projectId === groupId && !isDefaultWorkspace).flatMap(({ conversationIds }) => conversationIds)
 }

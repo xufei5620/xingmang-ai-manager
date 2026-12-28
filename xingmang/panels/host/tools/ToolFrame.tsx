@@ -1,4 +1,4 @@
-import { useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { AgentsDomainService } from '../../../core/agents-contract'
 import type { ChatUpdateProjectInput } from '../../../core/index'
 import type { ConversationHeader } from '../../pages/conversation/ConversationFrame'
@@ -40,8 +40,7 @@ export interface ToolFrameProps {
   onRemove(conversationId: string): void
   /** 项目从这一栏移除了，跟着不再列出来的是这几条。 */
   onRemovedProject(conversationIds: ReadonlyArray<string>): void
-  /** `from` 是没发出去、要带到新对话里的那一条。 */
-  onChooseFolder(projectId: string, from: string | undefined): void
+  onChooseFolder(projectId: string): void
   onShowAll(): void
   showToast(message: ToastMessage): void
   children(header: Pick<ConversationHeader, 'back' | 'media'>): ReactNode
@@ -55,6 +54,8 @@ export function ToolFrame({ chat, lists, provider, providers, activeId, stranded
   const state = useSyncExternalStore(lists.subscribe, lists.getState, lists.getState)
   const toolId = provider.id
   const list = state[toolId]
+  // 平时只先读用得了的那几个；没装的点开旧对话才来到这里。
+  useEffect(() => lists.load(toolId), [lists, toolId])
   const [searchText, setSearchText] = useState('')
   const [recent, setRecent] = useState({ toolId, count: recentStep })
   const recentCount = recent.toolId === toolId ? recent.count : recentStep
@@ -109,7 +110,7 @@ export function ToolFrame({ chat, lists, provider, providers, activeId, stranded
         onPin: (id, pinned) => void chat.pin(id, pinned),
         onExport: (id) => void chat.exportConversation(id),
         onRemove: actions.onRemove,
-        onChooseFolder: (projectId) => actions.onChooseFolder(projectId, idsIn(projectId).find((id) => strandedIds.has(id))),
+        onChooseFolder: actions.onChooseFolder,
         onRenameProject: (projectId, displayName) => void updateProject({ projectId, action: 'rename', displayName }),
         onPinProject: (projectId, pinned) => void updateProject({ projectId, action: 'pin', providerId: toolId, pinned }),
         onRemoveProject: removeProject,
