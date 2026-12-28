@@ -40,7 +40,7 @@ const guides: Record<string, Record<string, string[]>> = {
     [navigation]: ['应用中心'],
     [apps]: ['Bot'],
     'bots/BotOverview.tsx': ['新建 Bot', '生成配置', '文件整理'],
-    'bots/BotCreate.tsx': ['试运行', '确认并启用', '停止'],
+    'bots/BotCreate.tsx': ['权限', '选择', '允许访问此文件夹', '发送给 AI 的文件', '试运行', '确认并启用', '停止'],
     'bots/ResultCard.tsx': ['打开表格'],
     'bots/TidyBoard.tsx': ['确认整理'],
     'bots/BotDetail.tsx': ['暂停', '继续', '放弃本次'],

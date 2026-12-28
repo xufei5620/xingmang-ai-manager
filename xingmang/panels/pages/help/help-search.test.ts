@@ -17,6 +17,12 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('explains how to make the sales Bot example ready for a trial', () => {
+    const text = article('bots').steps.map(({ text }) => text).join(' ')
+    expect(text).toMatch(/“权限”.*“选择”.*允许访问此文件夹.*发送给 AI 的文件.*勾选.*“试运行”/)
+    expect(search('发送给 AI 的文件')).toContain('bots')
+  })
+
   it('locates interrupted tasks, files and billable requests in both task guides', () => {
     const text = article('teamwork').steps.map(({ text }) => text).join('\n')
     expect(text).toMatch(/右侧.*“文件”/)
