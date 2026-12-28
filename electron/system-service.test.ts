@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { buildCodexRelayDotenv } from './codex-relay-dotenv'
+import { relayDirectHosts } from './relay-sites'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -162,6 +164,7 @@ async function createDarwinService(options: {
   accountMode?: 'relay' | 'official' | 'unknown'
   codexHome?: string
   macosCodexAppDetector?: () => Promise<MacosCodexAppInspection>
+  proxy?: Pick<SystemServiceOptions, 'relayBehindSystemProxy' | 'relayReachableDirectly'>
 } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-darwin-desktop-'))
   temporaryDirectories.push(directory)
@@ -215,6 +218,7 @@ async function createDarwinService(options: {
     runCommand: execute,
     macosCodexAppDetector,
     findExecutable,
+    ...options.proxy,
   })
   return {
     service,
@@ -5054,6 +5058,29 @@ describe('Darwin Codex Desktop integration', () => {
     expect(release).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['writes the direct hosts for Codex when the proxy can be passed', true, true, true],
+    ['leaves Codex on the proxy when nothing else reaches Xingmang', true, false, false],
+    ['writes nothing on a computer without a proxy', false, true, false],
+  ])('%s', async (_name, proxied, direct, written) => {
+    for (const key of Object.keys(process.env)) if (/^(https?|all|no)_proxy$/i.test(key)) vi.stubEnv(key, undefined)
+    const { service, codexEnv, execute } = await createDarwinService({
+      proxy: { relayBehindSystemProxy: async () => proxied, relayReachableDirectly: async () => direct },
+    })
+    const dotenv = path.join(codexEnv.CODEX_HOME ?? '', '.env')
+    let presentAtLaunch: boolean | null = null
+    const launch = execute.getMockImplementation()
+    execute.mockImplementation(async (...args) => {
+      presentAtLaunch = fs.existsSync(dotenv)
+      return launch!(...args)
+    })
+
+    await service.launchCodexDesktop('open', { isDestroyed: () => false, send: vi.fn() })
+
+    expect(presentAtLaunch).toBe(written)
+    if (written) expect(fs.readFileSync(dotenv, 'utf8')).toContain(`NO_PROXY='${relayDirectHosts().join(',')},127.0.0.1`)
+  })
+
   it('opens the verified Darwin desktop app without CLI, Node, or npm installed', async () => {
     const { service, workspace, codexEnv, resolveCli, execute, findExecutable, release } = await createDarwinService()
     resolveCli.mockRejectedValue(new Error('未检测到 Codex CLI'))
@@ -6827,8 +6854,10 @@ describe('opening a CLI on Windows', () => {
     launchCliPowerShell: NonNullable<SystemServiceOptions['launchCliPowerShell']>,
     runtimeLog?: SystemServiceOptions['runtimeLog'],
     account: Partial<NativeConfigInspection> = {},
+    options: Partial<SystemServiceOptions> = {},
   ) {
     return createService({
+      ...options,
       platform: 'win32',
       windowsExecutionMode: 'same-user',
       ...(runtimeLog ? { runtimeLog } : {}),
@@ -6904,6 +6933,63 @@ describe('opening a CLI on Windows', () => {
     fs.mkdirSync(workspace)
     return { userHome, workspace }
   }
+
+  // 客户的代理软件开着、却不转发星芒：直接连得上星芒时，这一次让工具对星芒不走代理；连不上就照旧。
+  it.each([[true], [false]])('sends the tool straight to Xingmang past a running proxy only when that works (%s)', async (reachable) => {
+    vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:7890')
+    vi.stubEnv('no_proxy', undefined)
+    vi.stubEnv('NO_PROXY', 'corp.example')
+    const { userHome, workspace } = project('xingmang-windows-open-live-proxy-')
+    const launchCliPowerShell = vi.fn<NonNullable<SystemServiceOptions['launchCliPowerShell']>>(async () => undefined)
+    const relayReachableDirectly = vi.fn(async () => reachable)
+
+    await windowsLaunchService(userHome, launchCliPowerShell, undefined, {}, { relayReachableDirectly }).launchProvider('claude', workspace)
+
+    const env = launchCliPowerShell.mock.calls[0]?.[0].env ?? {}
+    expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
+    expect(env.NO_PROXY?.split(',')).toEqual(reachable ? ['corp.example', ...relayDirectHosts()] : ['corp.example'])
+    expect(relayReachableDirectly).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not wait for that question on a computer without a proxy', async () => {
+    for (const key of Object.keys(process.env)) if (/^(https?|all|no)_proxy$/i.test(key)) vi.stubEnv(key, undefined)
+    const { userHome, workspace } = project('xingmang-windows-open-no-proxy-')
+    const launchCliPowerShell = vi.fn<NonNullable<SystemServiceOptions['launchCliPowerShell']>>(async () => undefined)
+    const relayReachableDirectly = vi.fn(async () => true)
+
+    await windowsLaunchService(userHome, launchCliPowerShell, undefined, {}, { relayReachableDirectly }).launchProvider('claude', workspace)
+
+    expect(launchCliPowerShell).toHaveBeenCalledTimes(1)
+    expect(relayReachableDirectly).not.toHaveBeenCalled()
+  })
+
+  // 大多数 VPN 软件只改系统设置里的代理，不设环境变量；Codex 长连接关着的型号照样跟着它走。
+  it('counts a proxy that is only in the system settings', async () => {
+    for (const key of Object.keys(process.env)) if (/^(https?|all|no)_proxy$/i.test(key)) vi.stubEnv(key, undefined)
+    const { userHome, workspace } = project('xingmang-windows-open-system-proxy-')
+    const launchCliPowerShell = vi.fn<NonNullable<SystemServiceOptions['launchCliPowerShell']>>(async () => undefined)
+
+    await windowsLaunchService(userHome, launchCliPowerShell, undefined, {}, {
+      relayBehindSystemProxy: async () => true,
+      relayReachableDirectly: async () => true,
+    }).launchProvider('codex', workspace)
+
+    expect(launchCliPowerShell.mock.calls[0]?.[0].env?.NO_PROXY).toBe(relayDirectHosts().join(','))
+  })
+
+  it('takes the Codex desktop lines back out when only the proxy reaches Xingmang', async () => {
+    const { userHome, workspace } = project('xingmang-windows-open-proxy-only-')
+    const codexHome = path.join(userHome, '.codex')
+    fs.mkdirSync(codexHome, { recursive: true })
+    fs.writeFileSync(path.join(codexHome, '.env'), buildCodexRelayDotenv('MINE=1\n', true), 'utf8')
+
+    await windowsLaunchService(userHome, vi.fn(async () => undefined), undefined, {}, {
+      relayBehindSystemProxy: async () => true,
+      relayReachableDirectly: async () => false,
+    }).launchProvider('codex', workspace)
+
+    expect(fs.readFileSync(path.join(codexHome, '.env'), 'utf8')).toBe('MINE=1\n')
+  })
 
   // 已知45 跟进：用星芒账号时，客户环境里选型号的变量不交给 Claude Code；Windows 上变量名不分大小写。
   it('keeps the model choices in the environment away from Claude Code on the Xingmang account', async () => {

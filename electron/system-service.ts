@@ -900,6 +900,10 @@ export interface SystemServiceOptions {
   resolveSubprocessProxyEnvironment?: () => Promise<NodeJS.ProcessEnv>
   /** 试连电脑里代理设置指向的本机端口；缺省 = 真的去连（stale-proxy-environment.ts）。 */
   probeLoopbackProxy?: LoopbackProbe
+  /** 不经代理连不连得上这个星芒地址（relay-no-proxy.ts）。缺省 = 不问，打开工具时不动 NO_PROXY（旧行为）。 */
+  relayReachableDirectly?: (statusUrl: string) => Promise<boolean>
+  /** 系统设置里有没有给这个地址开代理（客户自己的 VPN、代理软件）。缺省 = 当没有。 */
+  relayBehindSystemProxy?: (statusUrl: string) => Promise<boolean>
   /**
    * 下载期间临时拉起加速（只开本机回环端口，不动系统代理）。缺省 = 不做，
    * 行为与从前一致。真正的路由由宿主实现，这里只需要知道它有没有生效——

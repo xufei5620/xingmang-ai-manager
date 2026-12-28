@@ -168,6 +168,8 @@ import {
   buildMacosInstallLocationNotice, buildMacosMoveFailureNotice, inspectMacosInstallLocation,
   moveMacosAppToApplications, type MacosInstallLocationChoice, type MacosInstallLocationNotice,
 } from './macos-install-location'
+import { probeRelayStatus } from './diagnostics-proxy-software-check'
+import { relayDirectProbeTimeoutMs } from './relay-no-proxy'
 import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, resolveRelaySite, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
 import { createChromiumSessionFetch } from './chromium-session-fetch'
 import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
@@ -1622,6 +1624,17 @@ if (!hasSingleInstanceLock) {
       // 查版本也走 Chromium：主进程自带的 Node fetch 不认公司或安全软件装在这台电脑
       // 上的证书，公司电脑装工具会卡在第一步（system-certificate-trust.ts）。
       registryFetch: downloadFetch,
+      relayReachableDirectly: async (url) => (
+        await probeRelayStatus(networkRoutes.siteDirectFetch, url, AbortSignal.timeout(relayDirectProbeTimeoutMs)) === 'ok'
+      ),
+      // 自动配置脚本卡住时 Chromium 一直不回话，等不到就当没开代理，不拖住打开。
+      relayBehindSystemProxy: async (url) => {
+        const result = await Promise.race([
+          networkRoutes.resolveSystemProxy(url),
+          new Promise<null>((resolve) => { setTimeout(() => resolve(null), relayDirectProbeTimeoutMs).unref() }),
+        ])
+        return parseChromiumProxyResult(result) !== null
+      },
       resolveSubprocessProxyEnvironment: async () => {
         // 临时线路本身就是回环端点，直接交给子进程；没有临时线路时仍然沿用
         // 系统代理那条老路（跨提权边界的过滤在 download-proxy.ts 里）。

@@ -64,6 +64,8 @@ import {
   installPythonRuntime as installPythonRuntime312,
 } from './python-runtime'
 import { modelProbeFailurePrefix } from './relay-quota-failure'
+import { environmentHasProxy } from './relay-no-proxy'
+import { relayStatusProbeUrl } from './relay-status-probe'
 import { createRelayEndpointRoutingSnapshot, relayApiProbeBaseUrl, relaySiteForProviderBaseUrl, type RelaySite } from './relay-sites'
 import { carryRequestDiagnostics, noteRequestDiagnostics, responseDiagnostics, type RequestDiagnostics } from './request-diagnostics'
 import { bypassClosedLoopbackProxies, describeDroppedProxies, probeLoopbackProxy } from './stale-proxy-environment'
@@ -246,6 +248,24 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
       })
     }
     return bypass.env
+  }
+  /** 电脑里有没有代理会管到星芒：环境里写的，或者系统设置里开的。 */
+  async function relayBehindProxy(env: NodeJS.ProcessEnv): Promise<boolean> {
+    if (environmentHasProxy(env)) return true
+    try { return await serviceOptions.relayBehindSystemProxy?.(relayStatusProbeUrl(activeRelaySite())) ?? false }
+    catch { return false }
+  }
+  /** 从星芒打开的工具能不能直接连星芒（relay-no-proxy.ts）：能才在 NO_PROXY 里写上它的地址。 */
+  async function relayReachableDirectly(provider: ProviderId): Promise<boolean> {
+    try {
+      const reachable = await serviceOptions.relayReachableDirectly?.(relayStatusProbeUrl(activeRelaySite())) ?? false
+      runtimeLog?.log('info', 'network', 'relay-no-proxy.checked', reachable
+        ? '不经代理连得上星芒，这一次让工具直接连'
+        : '不经代理连不上星芒，这一次照旧跟着电脑里的代理', { provider })
+      return reachable
+    } catch {
+      return false
+    }
   }
   // 有多少次下载正跑在加速线路上。只用来决定安装源顺序，所以是个计数而不是
   // 布尔：两个工具同时装时，先装完的那个不能把后一个的官方优先撤掉。
@@ -739,6 +759,8 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     registryMetadataFetch,
     resolveSubprocessProxyEnvironment,
     withoutDeadLoopbackProxies,
+    relayBehindProxy,
+    relayReachableDirectly,
     acceleratedDownloadCount,
     resolveWindowsMachinePathsForService,
     installing,

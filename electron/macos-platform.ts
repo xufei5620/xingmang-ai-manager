@@ -30,6 +30,8 @@ export interface MacosTerminalScriptPlan {
    * 先 unset，再写 env 里星芒自己的值。缺省 = 不 unset（旧行为）。
    */
   clearedEnvironmentKeys?: readonly string[]
+  /** 让工具不经代理直接连的主机（relay-no-proxy.ts）。缺省 = 不加（旧行为）。 */
+  noProxyHosts?: readonly string[]
 }
 
 export interface MacosTerminalLaunchPlan extends Omit<MacosTerminalScriptPlan, 'launcherPath'> {}
@@ -244,6 +246,18 @@ export function buildMacosClosedProxyGuard(probeExecutable = '/usr/bin/nc'): str
 }
 
 /**
+ * macOS 上代理和 NO_PROXY 都写在客户的 ~/.zshrc 里，本软件看不到，由启动脚本接在后面（同 buildMacosClosedProxyGuard）。
+ * 脚本开着 `set -u`，没设过的变量要写成 `${名字:+…}`。
+ */
+export function buildMacosRelayNoProxyLines(hosts: readonly string[]): string[] {
+  if (!hosts.length) return []
+  return [
+    `export NO_PROXY="\${NO_PROXY:+$NO_PROXY,}\${no_proxy:+$no_proxy,}"${quotePosixArgument(hosts.join(','))}`,
+    'export no_proxy="$NO_PROXY"',
+  ]
+}
+
+/**
  * 交给工具的 PATH 不再整份换成本软件那份（D73）。「终端」先起客户的登录 shell，读过 ~/.zprofile、
  * ~/.zshrc 才跑启动脚本，这时的 PATH 里有他用 nvm、pyenv、conda、Homebrew 装的 node、python；
  * 原样留在前面，本软件找程序用的目录（darwinCommandPathCandidates）只把还没有的补在后面，
@@ -338,6 +352,8 @@ export function buildMacosTerminalScript(plan: MacosTerminalScriptPlan): string 
     ...buildMacosAppendedPathLines(plan.env.PATH ?? ''),
     // ~/.zshrc 里留着、却已经没开的本机代理，这一次不带给工具（第三十四批 B）。
     ...buildMacosClosedProxyGuard(),
+    // 代理开着却不转发星芒时，工具照样直接连得上星芒（relay-no-proxy.ts）。
+    ...buildMacosRelayNoProxyLines(plan.noProxyHosts ?? []),
     // 不再 exec：工具退出后还要留在这个脚本里补一句中文，告诉用户下一步。
     // set -e 下工具非零退出会直接结束脚本，所以用 || 接住退出码。trap 让 zsh
     // 在用户按 Ctrl+C 时不跟着工具一起被打断；它是 shell 函数处理器不是忽略，
