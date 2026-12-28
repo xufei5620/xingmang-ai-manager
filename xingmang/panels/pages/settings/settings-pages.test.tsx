@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { ApiKeysPage } from './ApiKeysPage'
+import { ConversationPage } from './ConversationPage'
 import { DataPage, type DataDialog } from './DataPage'
 import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
 import { GeneralPage } from './GeneralPage'
@@ -52,11 +53,25 @@ function drawControl(state: DesktopControlState): string {
 
 const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
 
+function drawWork(unavailable: string[] = []): string {
+  return renderToStaticMarkup(<ConversationPage providers={[]} defaultCandidateIds={[]} defaultProviderId="" selections={{}}
+    work={{ folderLabel: '示例项目', instructions: '', omitAiSignature: false, autoUpdateTools: false }} unavailable={unavailable}
+    onDefaultProviderChange={doNothing} onSelectionChange={doNothing} onWorkChange={doNothing} onPickFolder={doNothing}
+    onInstructionsDraftChange={doNothing} onSaveInstructions={succeed} />)
+}
+
 function drawData(change: { onReadLicenses?: () => Promise<{ ok: true; text: string }>; initialDialog?: DataDialog }): string {
   return renderToStaticMarkup(<DataPage {...change} storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
 }
 
 describe('settings pages', () => {
+  it('distinguishes the command line and plugin folder from home chat and coding projects', () => {
+    const html = drawWork()
+    expect(html).toContain('示例项目')
+    expect(html).toContain('命令行工具和插件')
+    expect(html).toContain('首页对话和智能编程需单独选择')
+  })
+
   it('offers the open source licenses only when they can be read, and never through a dead dialog', () => {
     expect(drawData({ initialDialog: 'licenses' })).not.toContain('开源许可')
     expect(drawData({ onReadLicenses: async () => ({ ok: true, text: '' }) })).toContain('查看开源许可')
