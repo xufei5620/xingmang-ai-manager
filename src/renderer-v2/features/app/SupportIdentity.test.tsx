@@ -1,8 +1,26 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import fc from 'fast-check'
+import * as redaction from '../../../../electron/redaction-patterns'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { SupportIdentity, buildLastFailureLine, buildSupportBundle, buildSupportIdentityLine, linuxSystemDetail } from './SupportIdentity'
+import { SupportIdentity, buildLastFailureLine, buildSupportBundle, buildSupportIdentityLine, copySupportText, linuxSystemDetail } from './SupportIdentity'
 
 describe('SupportIdentity', () => {
+  it('never overwrites the clipboard when a support copy is withheld', async () => {
+    const writeText = vi.fn(async (_text: string) => undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    try {
+      await fc.assert(fc.asyncProperty(fc.nat(), async (n) => {
+        await expect(copySupportText('账号信息\npassword=simulated' + n)).rejects.toThrow('隐私')
+      }))
+      await expect(copySupportText('[REDACTED]')).rejects.toThrow('隐私')
+      expect(writeText).not.toHaveBeenCalled()
+      await copySupportText('安装失败\n[EACCES]')
+      expect(writeText).toHaveBeenCalledExactlyOnceWith('安装失败\n[EACCES]')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('lists account name, id, version and system for a signed-in user', () => {
     expect(buildSupportIdentityLine({ signedIn: true, account: { userId: 10086, username: '张三' }, version: '0.2.10', os: 'win' }))
       .toBe('账号 张三（ID 10086） · 星芒AI管理工具 0.2.10 · Windows')
@@ -49,12 +67,78 @@ describe('SupportIdentity', () => {
     expect(line).not.toMatch(/@|solov|xm\./)
   })
 
+  it('omits email-based names from both identity and failure copies with random inputs', () => {
+    fc.assert(fc.property(fc.nat(), fc.constantFrom('@', '%40', '＠'), (id, separator) => {
+      const username = 'sample' + id + separator + 'example.invalid'
+      const account = { userId: 7, username }
+      const input = { signedIn: true, account, version: '0.2.10', os: 'win' as const }
+      for (const value of [buildSupportIdentityLine(input), buildSupportBundle(input, { at: new Date(), message: '写入失败' })]) {
+        expect(/sample|@|example\.invalid|未登录/.test(value)).toBe(false)
+        expect(value).toContain('ID 7')
+        expect(value).toContain('0.2.10')
+      }
+    }))
+  })
+
+  it('sanitises every dynamic field of support copies and keeps surrounding diagnostics', () => {
+    const input = {
+      signedIn: true, account: { userId: 7, username: 'test' }, version: '0.2.10 token=fixtureValue',
+      os: 'linux' as const, systemDetail: 'Ubuntu /home/sample-person/files',
+    }
+    const failure = {
+      at: new Date(), action: '保存 /Users/sample-person/config.json', message: '写入失败 sample-person@example.invalid',
+      reason: 'EBUSY C:\\Users\\Sample Person\\data', detail: 'spawn ENOSYS Bearer fixtureValue',
+    }
+    const line = buildSupportIdentityLine(input)
+    const last = buildLastFailureLine(failure)
+    const bundle = buildSupportBundle(input, failure)
+    for (const value of [line, last, bundle]) expect(/sample-person|Sample Person|fixtureValue/.test(value)).toBe(false)
+    expect(line).toContain('Ubuntu')
+    expect(last).toContain('EBUSY')
+    expect(bundle).toContain('写入失败')
+    expect(bundle).toContain('spawn ENOSYS')
+  })
+
+  it('does not release a support copy when the final check rejects its assembled text', () => {
+    const guard = vi.spyOn(redaction, 'isSecretFree').mockReturnValue(false)
+    try {
+      const input = { signedIn: false, account: null, version: 'fixtureValue', os: 'win' as const }
+      const failure = { at: new Date(), message: 'fixtureValue' }
+      for (const text of [buildSupportIdentityLine(input), buildLastFailureLine(failure), buildSupportBundle(input, failure)]) {
+        expect(text.includes('fixtureValue')).toBe(false)
+      }
+      expect(guard).toHaveBeenCalled()
+    } finally {
+      guard.mockRestore()
+    }
+  })
+
+  it('checks nested JSON before a support label turns it into prose', () => {
+    const nested = JSON.stringify({ message: JSON.stringify({ token: 'fixtureValue' }) })
+    const input = { signedIn: true, account: { userId: 7, username: nested }, version: nested, os: 'linux' as const, systemDetail: nested }
+    const failure = { at: new Date(), message: nested, action: nested, reason: nested, detail: nested }
+    for (const value of [buildSupportIdentityLine(input), buildSupportBundle(input, failure), buildLastFailureLine(failure)]) {
+      expect(value.includes('fixtureValue')).toBe(false)
+    }
+  })
+
   it('renders the line with a copy button', () => {
     const markup = renderToStaticMarkup(<SupportIdentity line="未登录 · 星芒AI管理工具 0.2.10 · Windows" onCopy={() => undefined} />)
     expect(markup).toContain('联系客服时请一并提供：')
     expect(markup).toContain('data-testid="support-identity-line"')
     expect(markup).toContain('未登录 · 星芒AI管理工具 0.2.10 · Windows')
     expect(markup).toContain('复制')
+  })
+
+  it('blocks the help copy button if either part fails the final check', () => {
+    const markup = (line: string, lastFailure?: string) => renderToStaticMarkup(
+      <SupportIdentity line={line} lastFailure={lastFailure} onCopy={() => undefined} />,
+    )
+    expect(markup('账号 test', 'EBUSY')).not.toContain('disabled')
+    for (const rejected of ['[REDACTED]', 'token=fixtureValue', 'sample-person@example.invalid']) {
+      expect(markup(rejected, 'EBUSY').includes('disabled')).toBe(true)
+      expect(markup('账号 test', rejected).includes('disabled')).toBe(true)
+    }
   })
 
   it('bundles who, which version, when, what and why into one copy', () => {

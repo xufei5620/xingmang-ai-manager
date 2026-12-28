@@ -1,0 +1,129 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { IpcMainInvokeEvent } from 'electron'
+import * as redaction from '../../diagnostic-bundle/redactor'
+import { RuntimeLogStore } from '../../runtime-log'
+import * as startup from '../../startup-log'
+import type { IpcHandlerContext, TrustedIpcHandler } from './context'
+import { registerRuntimeLogHandlers } from './runtime-logs'
+
+const writes = vi.hoisted(() => ({ clipboard: vi.fn(), file: vi.fn() }))
+
+vi.mock('electron', () => ({
+  clipboard: { writeText: writes.clipboard },
+  dialog: { showSaveDialog: async () => ({ canceled: false, filePath: 'fixture.txt' }) },
+  shell: {},
+}))
+vi.mock('../../safe-local-data', () => ({ writeAtomicSafeUtf8File: writes.file }))
+
+function fixture(store?: RuntimeLogStore) {
+  const handlers = new Map<string, TrustedIpcHandler>()
+  const source = '/Users/sourceMarker/project/notes.txt'
+  const snapshot = {
+    generatedAt: '2026-12-27T00:00:00.000Z', directory: 'D:\\directoryMarker\\logs', filePath: '/home/fileMarker/logs/runtime.jsonl',
+    sizeBytes: 90, total: 1, truncated: false, counts: { info: 1, error: 0, debug: 0, warn: 0 }, sources: [source],
+    currentProcessId: 10, startedAt: '2026-12-27T00:00:00.000Z',
+    writeFailure: { reason: '/Users/reasonMarker/data', lostEntries: 1, firstFailedAt: '2026-12-27T00:00:00.000Z' },
+    entries: [{
+      id: '/Users/idMarker/docs', timestamp: '/Users/timeMarker/docs', level: 'info', source, event: 'D:\\eventMarker\\logs',
+      message: '读取 /Users/messageMarker/notes.txt 失败',
+      detail: { '/Users/propertyMarker/key.txt': '正常信息', nested: { passwd: ['nestedMarker'] }, attempts: 2 },
+    }],
+  }
+  const report = '自检正常 /Users/reportMarker/notes.txt\n'
+  const runtimeLog = {
+    snapshot: vi.fn(async () => snapshot),
+    captureFeedbackReport: vi.fn(async () => ({ text: report, entries: 1 })),
+    feedbackReport: vi.fn(async () => report),
+    log: vi.fn(),
+  }
+  const rememberExportedFile = vi.fn()
+  registerRuntimeLogHandlers({
+    options: { runtimeLog: store ?? runtimeLog, diagnosticsService: {} },
+    registerTrustedHandler(channel: string, handler: TrustedIpcHandler) { handlers.set(channel, handler) },
+    rememberExportedFile,
+  } as unknown as IpcHandlerContext)
+  const invoke = async (name: string, ...args: unknown[]) =>
+    handlers.get('runtime-logs:' + name)!({ sender: { id: 4 } } as IpcMainInvokeEvent, ...args)
+  return { runtimeLog, snapshot, invoke, rememberExportedFile }
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.clearAllMocks()
+})
+
+describe('classic feedback privacy', () => {
+  it('uses one fresh set of known values for the message and report even if another request replaces the cache', async () => {
+    vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
+    const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })
+    const { snapshot } = fixture()
+    vi.spyOn(store, 'snapshot').mockResolvedValue({ ...snapshot, entries: [], total: 0 })
+    const read = vi.fn((cachedOnly?: boolean) => ({
+      userHome: '/home/tester', codexHome: '/home/tester/.codex', secrets: cachedOnly ? [] : ['opaqueMarker'],
+    }))
+    store.attachFeedbackRedaction(read)
+    store.attachSelfCheckDescriber(async () => ['本次检查 opaqueMarker'])
+    const { invoke } = fixture(store)
+    await invoke('copy-feedback', {
+      type: 'bug', description: '读取失败 opaqueMarker', identity: '账号 opaqueMarker', attachReport: true,
+    })
+    expect(read.mock.calls.filter(([cachedOnly]) => !cachedOnly)).toHaveLength(1)
+    const copied = writes.clipboard.mock.calls[0][0]
+    expect(copied).toContain('本次检查')
+    expect(copied).not.toContain('opaqueMarker')
+  })
+
+  it('protects the entire snapshot including metadata and copyable entries without changing cached data', async () => {
+    const { snapshot, invoke } = fixture()
+    const original = JSON.stringify(snapshot)
+    const listed = await invoke('list', 1)
+    expect(JSON.stringify(listed)).not.toContain('Marker')
+    expect(listed).toMatchObject({ total: 1, entries: [{ level: 'info', detail: { attempts: 2 } }] })
+    expect(JSON.stringify(snapshot)).toBe(original)
+  })
+
+  it('protects reports in previews, direct copies, saved files and every part of support messages', async () => {
+    const { invoke } = fixture()
+    const preview = await invoke('preview-feedback') as { id: string; text: string }
+    await invoke('copy-feedback', preview.id)
+    await invoke('copy-feedback')
+    await invoke('export-feedback', preview.id)
+    await invoke('export-feedback')
+    await invoke('copy-feedback', {
+      type: 'bug', description: '打开失败 /Users/textMarker/config.json', identity: '账号 /home/userMarker/config.json',
+      contact: 'contactMarker@example.invalid', lastFailure: 'D:\\failureMarker\\notes.txt', attachReport: true,
+    })
+    expect(preview.text).toContain('自检正常')
+    expect(writes.clipboard).toHaveBeenCalledTimes(3)
+    expect(writes.file).toHaveBeenCalledTimes(2)
+    expect(writes.clipboard.mock.calls[0][0]).toBe(preview.text)
+    expect(writes.file.mock.calls[0][1]).toBe(preview.text)
+    expect(writes.clipboard.mock.calls[2][0]).toContain('打开失败')
+    expect(JSON.stringify([preview, writes.clipboard.mock.calls, writes.file.mock.calls])).not.toContain('Marker')
+  })
+
+  it('refuses every output on a failed final check, including previously approved previews and messages with attachments', async () => {
+    const { invoke, rememberExportedFile } = fixture()
+    const preview = await invoke('preview-feedback') as { id: string }
+    const create = redaction.createBundleRedactor
+    vi.spyOn(redaction, 'createBundleRedactor').mockImplementation((context) => ({ ...create(context), isClean: () => false }))
+    await expect(invoke('list')).rejects.toThrow()
+    await expect(invoke('preview-feedback')).rejects.toThrow()
+    await expect(invoke('copy-feedback', preview.id)).rejects.toThrow()
+    await expect(invoke('copy-feedback')).rejects.toThrow()
+    await expect(invoke('export-feedback', preview.id)).rejects.toThrow()
+    await expect(invoke('export-feedback')).rejects.toThrow()
+    for (const attachReport of [true, false]) {
+      await expect(invoke('copy-feedback', { type: 'idea', description: '功能建议', attachReport })).rejects.toThrow()
+    }
+    expect(writes.clipboard).not.toHaveBeenCalled()
+    expect(writes.file).not.toHaveBeenCalled()
+    expect(rememberExportedFile).not.toHaveBeenCalled()
+  })
+
+  it('does not send users to share raw files after a preview size error', async () => {
+    const { invoke, runtimeLog } = fixture()
+    runtimeLog.captureFeedbackReport.mockResolvedValue({ text: '字'.repeat(2_000_001), entries: 0 })
+    await expect(invoke('preview-feedback')).rejects.not.toThrow('直接发送')
+  })
+})

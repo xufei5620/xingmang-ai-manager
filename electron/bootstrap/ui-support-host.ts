@@ -2,6 +2,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { app, clipboard, ClipboardItem, dialog, shell, type BrowserWindow } from 'electron'
 import { CLIPBOARD_IMAGE_TYPE } from '../clipboard-image'
+import { readReportIdentityNames } from '../diagnostic-bundle/identity'
 import type { DiagnosticFixKind, SetAsideMove } from '../diagnostic-fixes'
 import type { DiagnosticsProgress, DiagnosticsReport, DiagnosticsRunOptions } from '../diagnostics'
 import { isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from '../command-runner'
@@ -37,7 +38,7 @@ export interface UiSupportHost {
   readonly restoreSetAside: (move: SetAsideMove) => Promise<void>
   readonly clearStaleProxy: () => Promise<StaleProxyClearResult>
   readonly readLogs: (limit: number) => Promise<readonly RuntimeLogEntry[]>
-  readonly buildFeedbackReport: (describeEntry: (entry: RuntimeLogEntry) => string) => Promise<string>
+  readonly buildFeedbackReport: (describeEntry: (entry: RuntimeLogEntry) => string, knownValues: readonly string[]) => Promise<string>
   readonly openLogFolder: () => Promise<void>
   readonly readServiceStatus: () => Promise<ServiceStatus | null>
   readonly openExternal: (url: string) => Promise<void>
@@ -70,16 +71,6 @@ export interface UiSupportHostOptions {
 
 const feedbackReportLimit = 200_000
 
-function readIdentityNames(): string[] {
-  const names = [os.hostname(), path.basename(os.homedir())]
-  try {
-    names.push(os.userInfo().username)
-  } catch {
-    // 有的 Linux 账号在用户表里查不到，目录名那一份还在。
-  }
-  return names
-}
-
 async function describeSystem(): Promise<string> {
   if (process.platform === 'win32') return Number(os.release().split('.')[2] ?? 0) >= 22_000 ? 'Windows 11' : 'Windows 10'
   if (process.platform === 'darwin') return `macOS ${process.getSystemVersion()}`
@@ -97,7 +88,7 @@ export function createUiSupportHost(options: UiSupportHostOptions): UiSupportHos
     arch: process.arch,
     userHome: codexContext.userHome,
     codexHome: codexContext.codexHome,
-    identityNames: readIdentityNames(),
+    identityNames: readReportIdentityNames(),
     redactionSecrets: diagnostics.redactionSecrets,
     runCheck: (runOptions, onProgress) => diagnostics.diagnosticsService.run(runOptions, onProgress),
     latestReport: diagnostics.latestReport,
@@ -112,7 +103,7 @@ export function createUiSupportHost(options: UiSupportHostOptions): UiSupportHos
       return clearStaleUserProxyVariables()
     },
     readLogs: async (limit) => (await runtimeLog.snapshot(limit, { excludeDebug: true })).entries,
-    buildFeedbackReport: async (describeEntry) => (await runtimeLog.captureFeedbackReport(200, feedbackReportLimit, describeEntry)).text,
+    buildFeedbackReport: async (describeEntry, knownValues) => (await runtimeLog.captureFeedbackReport(200, feedbackReportLimit, describeEntry, knownValues)).text,
     async openLogFolder() {
       ensureSafeDataDirectory(runtimeLog.directory, '运行日志目录')
       await launcher.openPath(runtimeLog.directory)

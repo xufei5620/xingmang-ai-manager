@@ -5,7 +5,7 @@ import { resolveSupportServiceUrl } from '../../../../electron/relay-sites'
 import type { FeedbackSupport } from '../../pages-maintenance'
 import { supportQrFallbackText } from './fallback-messages'
 import { supportFailureOf, type OperationFailure } from './OperationErrorDialog'
-import { buildLastFailureLine, buildSupportIdentityLine, linuxSystemDetail, type SupportFailure } from './SupportIdentity'
+import { buildLastFailureLine, buildSupportIdentityLine, copySupportText, linuxSystemDetail, type SupportFailure } from './SupportIdentity'
 import type { WindowOs } from './window-os'
 import type { AppApi, AppToast, Perform } from './runtime-context'
 
@@ -47,7 +47,7 @@ export function useSupportContact({ app, session, version, os, platform, systemL
   }, [supportUrl])
   // 帮助弹窗和反馈与客服页「联系客服」卡上的同一行身份，复制时连同最近一次出错一起带走。
   const copySupportIdentity = () => {
-    void navigator.clipboard.writeText(lastFailureLine ? `${supportIdentity}\n${lastFailureLine}` : supportIdentity)
+    void copySupportText(lastFailureLine ? `${supportIdentity}\n${lastFailureLine}` : supportIdentity)
       .then(() => toast.show('已复制，请发送给客服', 'ok'), () => toast.show('复制失败，请手动选中该行文字复制。', 'warn'))
   }
   const openSupport = () => void perform('打开帮助', () => app.openExternal(supportUrl))

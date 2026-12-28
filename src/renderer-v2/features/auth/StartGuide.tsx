@@ -16,7 +16,7 @@ import { classifyOperationError, operationTargetOf, presentOperationError, type 
 import { speaksChinese, supportDetailOf, userFacingErrorMessage } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
 import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
-import { buildSupportBundle, type SupportFailure, type SupportIdentityInput } from '../app/SupportIdentity'
+import { buildSupportBundle, copySupportText, type SupportFailure, type SupportIdentityInput } from '../app/SupportIdentity'
 import { errors } from '../../registry/errors'
 import { clearGuideLoginHandoff, clearGuideProgress, getGuideStorage, readGuideLoginHandoff, readGuideProgress, writeGuideLoginHandoff, writeGuideProgress } from './guide-progress'
 import { buildGuideSetupResult, walletEmptyLead, type GuideSetupResult } from './guide-result'
@@ -726,8 +726,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     const text = buildSupportBundle(support, failureNote)
     const ticket = owner.capture()
     // 剪贴板写不进时把同一份摆出来让他自己选中，和错误框一个处理。
-    if (!navigator.clipboard?.writeText) { setSupportCopy({ state: 'failed', text }); return }
-    void navigator.clipboard.writeText(text).then(
+    void copySupportText(text).then(
       () => { if (ticket()) setSupportCopy({ state: 'ok', text }) },
       () => { if (ticket()) setSupportCopy({ state: 'failed', text }) },
     )

@@ -83,6 +83,8 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   // 跑出 latestDiagnostics 的那一轮从各家配置里读到的 Key：导出或写反馈报告时哪家配置读不了了，照样按它遮。
   // 只在主进程内存里，不进报告、不过 IPC（I3）。
   let latestDiagnosticsKeys: string[] = []
+  // 列表刷新不读配置。每家只保留最近一次成功读到的值，供下一次读取旧日志时匹配。
+  const latestReportKeys = new Map<ProviderId, string>()
   /** 换了人就加一：上一个人开始的那次检测，查完也不留下。 */
   let reportOwner = 0
   // 停掉重新检测时，前一次还在后面跑。它比后一次晚查完，也不能盖掉新的那份。
@@ -146,14 +148,17 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   )
   // 诊断导出与反馈报告都要把本机真正写着的那几把 Key 当敏感值剔掉：现读一遍，再补上跑出这份报告那一轮读到的。
   function sensitiveKeyValues(purpose: 'export' | 'feedback'): string[] {
-    const { values, unreadable } = inspectConfiguredApiKeys(
-      (provider) => inspectProviderConfig(provider, rootedOptions.system.providerRoots).apiKey,
-    )
+    const previous = [...latestReportKeys.values()]
+    const { values, unreadable } = inspectConfiguredApiKeys((provider) => {
+      const key = inspectProviderConfig(provider, rootedOptions.system.providerRoots).apiKey
+      if (key) latestReportKeys.set(provider, key)
+      return key
+    })
     for (const { provider, error } of unreadable) {
       runtimeLog.log('warn', 'diagnostics', 'sensitive-keys.unreadable',
         '有一个工具的配置这次读不了，报告照常生成，这一家的 Key 按上一轮检查读到的遮', { provider, purpose, error })
     }
-    return [...latestDiagnosticsKeys, ...values]
+    return [...new Set([...latestDiagnosticsKeys, ...previous, ...values])]
   }
   const diagnosticsService = {
     run: async (options: DiagnosticsRunOptions = {}, onProgress?: (progress: DiagnosticsProgress) => void) => {
@@ -290,6 +295,11 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   }
   // 原来在启动回调后段才挂上（要读的扫描快照在那里才声明），由 main.ts 照旧在那个位置调用。
   function attachFeedbackDescribers({ latestTraySystem, readPrivacySwitches }: FeedbackDescriberOptions): void {
+    runtimeLog.attachFeedbackRedaction((cachedOnly) => ({
+      userHome: codexContext.userHome,
+      codexHome: codexContext.codexHome,
+      secrets: cachedOnly ? [...latestDiagnosticsKeys, ...latestReportKeys.values()] : sensitiveKeyValues('feedback'),
+    }))
     // 客服收到反馈报告的第一句总是「你的工具是什么版本、怎么装的、配置指向哪」。
     // 这几行就答这三件事：只读上一次扫描留下的快照（latestTraySystem），不为了
     // 生成一份报告再发一轮探测；配置按用户当前所在的站点对账（同上面的
@@ -342,9 +352,9 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
     // 客服的第二个问题是「到底能不能用」——这答案用户在「检查」页点过一次就有
     // 了，没必要再让他截图发过来。只读上一次的结果，生成报告不重跑自检、不发
     // 网络请求。
-    runtimeLog.attachSelfCheckDescriber(async () => {
+    runtimeLog.attachSelfCheckDescriber(async (knownValues) => {
       // 一份报告只读一遍各家配置，用到才读：读不了的那家只记一条日志，不是每行一条。
-      let sensitiveValues: string[] | undefined
+      let sensitiveValues = knownValues
       return buildFeedbackSelfCheckLines({
         report: latestDiagnostics,
         readConnection: (provider) => latestConnectionChecks.get(provider) ?? null,

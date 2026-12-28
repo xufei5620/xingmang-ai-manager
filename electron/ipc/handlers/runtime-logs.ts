@@ -2,11 +2,11 @@
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
 import { clipboard, dialog, shell } from 'electron'
 import { randomUUID } from 'node:crypto'
-import os from 'node:os'
+import { redactReportText, ReportPrivacyError } from '../../diagnostic-bundle/redactor'
 import { ensureSafeDataDirectory, writeAtomicSafeUtf8File } from '../../safe-local-data'
 import { resolveRevealableExportedFile } from '../../exported-file'
 import { buildFeedbackMessage } from '../../feedback-message'
-import { redactRuntimeLogEntriesHome } from '../../runtime-log'
+import { createRuntimeFeedbackRedactor } from '../../runtime-log'
 import { isRecord } from '../../input-guards'
 import type { FeedbackMessageCopyRequest, FeedbackReportCopyResult } from '../../ipc-contract'
 import { requiredString } from '../parsers/common'
@@ -19,24 +19,34 @@ const FEEDBACK_REPORT_MAX_LENGTH = 2_000_000
 export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
   const { options, registerTrustedHandler, externalShell, exportedFiles, rememberExportedFile } = ctx
   const revealInFolder = options.revealInFolder ?? ((filePath: string) => shell.showItemInFolder(filePath))
+  const prepareFeedback = (cachedOnly = false) => options.runtimeLog.prepareFeedback?.(cachedOnly) ?? {
+    redactor: createRuntimeFeedbackRedactor(),
+    capture: (limit: number, max: number) => options.runtimeLog.captureFeedbackReport(limit, max),
+  }
   registerTrustedHandler('runtime-logs:list', async (_event, limit: unknown) => {
     if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 2_000)) {
       throw new Error('日志数量格式错误')
     }
     const snapshot = await options.runtimeLog.snapshot(limit as number | undefined)
-    // 反馈页「复制这一条」原样复制列表里的那一条：个人文件夹在这里就换成 %USERPROFILE%，跟反馈报告一样。
-    return { ...snapshot, entries: redactRuntimeLogEntriesHome(snapshot.entries, os.homedir()) }
+    // 列表会定时刷新，只用内存里的值，避免读配置失败又记一条日志。复制单条直接取这里的内容。
+    const { redactor } = prepareFeedback(true)
+    const shown = redactor.value(snapshot)
+    if (!redactor.isClean(JSON.stringify(shown))) throw new ReportPrivacyError()
+    return shown
   })
   const feedbackPreviews = new Map<number, { id: string; text: string; entries: number; selfChecked?: boolean; expiresAt: number }>()
-  const captureFeedbackPreview = async (senderId: number) => {
-    const report = await options.runtimeLog.captureFeedbackReport(600, FEEDBACK_REPORT_MAX_LENGTH)
+  const captureFeedbackPreview = async (senderId: number, request = prepareFeedback()) => {
+    const report = await request.capture(600, FEEDBACK_REPORT_MAX_LENGTH)
     // captureFeedbackReport already trims the oldest log lines to fit; this
     // only guards a runtime log implementation that ignored the budget.
-    if (report.text.length > FEEDBACK_REPORT_MAX_LENGTH) throw new Error('反馈报告过大，请在「反馈与客服」页的「运行日志」中点击「打开日志文件夹」，将日志文件直接发送给客服')
+    if (report.text.length > FEEDBACK_REPORT_MAX_LENGTH) throw new Error('反馈报告过大，请点击「打开日志文件夹」查看出错时间，只向客服描述问题和时间，请勿发送原始日志')
+    const text = redactReportText(request.redactor, report.text)
+    if (text.length > FEEDBACK_REPORT_MAX_LENGTH) throw new Error('反馈报告过大，请向客服描述问题和出错时间')
     const selfChecked = options.diagnosticsService.hasSelfCheckResult?.()
     const preview = {
       id: randomUUID(),
-      ...report,
+      text,
+      entries: report.entries,
       ...(selfChecked === undefined ? {} : { selfChecked }),
       expiresAt: Date.now() + 30 * 60 * 1_000,
     }
@@ -68,19 +78,22 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
   // 每次都现取一份报告（几分钟前预览的那份里没有刚才那次出错），跟以前页面取的那次一样顶掉这个窗口
   // 上一份预览。报告生成不出来时照样把客户写的复制出去，不能让一份报告把整条留言卡住（#1104 第 1 条）。
   const copyFeedbackMessage = async (senderId: number, request: FeedbackMessageCopyRequest): Promise<FeedbackReportCopyResult> => {
+    const prepared = prepareFeedback()
     let report: { text: string; entries: number } | undefined
     let reportMissing = false
     if (request.attachReport) {
       try {
-        report = await captureFeedbackPreview(senderId)
+        report = await captureFeedbackPreview(senderId, prepared)
       } catch (error) {
+        // 普通读取失败仍能单独发留言，隐私检查没有通过则整次操作都不能交给剪贴板。
+        if (error instanceof ReportPrivacyError) throw error
         reportMissing = true
         // 以前页面单独调预览那条通道取报告，取不到时日志里记的就是这一行；挪进来以后照样记，客服看得到为什么没带上报告。
         const reason = error instanceof Error ? error.message : String(error)
         options.runtimeLog.log('error', 'ipc', 'runtime-logs:preview-feedback', `runtime-logs:preview-feedback失败：${reason || '未知错误'}`, { error })
       }
     }
-    await clipboard.writeText(buildFeedbackMessage({
+    const message = buildFeedbackMessage({
       type: request.type,
       description: request.description,
       contact: request.contact,
@@ -88,7 +101,8 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
       lastFailure: request.lastFailure,
       report: report?.text,
       reportMissing,
-    }))
+    })
+    await clipboard.writeText(redactReportText(prepared.redactor, message))
     return reportMissing ? { entries: 0, reportMissing: true } : { entries: report?.entries ?? 0 }
   }
   registerTrustedHandler('runtime-logs:preview-feedback', async (event) => {
@@ -98,6 +112,8 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
     if (isRecord(target)) return copyFeedbackMessage(event.sender.id, parseFeedbackMessageCopyRequest(target))
     if (target !== undefined) {
       const { preview, regenerated } = await resolveFeedbackPreview(event.sender.id, target)
+      // 预览可能已打开半小时，复制时重新核对。不能偷偷改掉用户已确认的内容。
+      if (!prepareFeedback().redactor.isClean(preview.text)) throw new ReportPrivacyError()
       await clipboard.writeText(preview.text)
       return regenerated
         ? { entries: preview.entries, regenerated: publicFeedbackPreview(preview) }
@@ -107,7 +123,7 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
       options.runtimeLog.feedbackReport(),
       options.runtimeLog.snapshot(),
     ])
-    await clipboard.writeText(report)
+    await clipboard.writeText(redactReportText(prepareFeedback(true).redactor, report))
     return { entries: snapshot.total }
   })
   registerTrustedHandler('runtime-logs:export-feedback', async (event, reportId?: unknown) => {
@@ -118,11 +134,9 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
       filters: [{ name: '文本文件', extensions: ['txt'] }],
     })
     if (result.canceled || !result.filePath) return null
-    await writeAtomicSafeUtf8File(
-      result.filePath,
-      captured?.preview.text ?? await options.runtimeLog.feedbackReport(),
-      '反馈报告导出文件',
-    )
+    const text = captured ? captured.preview.text : redactReportText(prepareFeedback(true).redactor, await options.runtimeLog.feedbackReport())
+    if (captured && !prepareFeedback().redactor.isClean(text)) throw new ReportPrivacyError()
+    await writeAtomicSafeUtf8File(result.filePath, text, '反馈报告导出文件')
     rememberExportedFile(result.filePath)
     return captured?.regenerated
       ? { outputPath: result.filePath, regenerated: publicFeedbackPreview(captured.preview) }
