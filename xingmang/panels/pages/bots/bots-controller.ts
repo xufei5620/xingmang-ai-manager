@@ -8,7 +8,7 @@ import type {
 } from '../../../core/companion-contract'
 import type { UiResult } from '../../../core/common'
 import type { ToastMessage } from '../../ui/Toast'
-import type { BotsActions, BotsView, DraftChange, NewsChange, SettingsChange } from './types'
+import type { BotsActions, BotsView, DraftChange, MemoryRetry, NewsChange, SettingsChange } from './types'
 
 type Reply<TData> = Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly code: string; readonly customerMessage: string } }>
 
@@ -25,11 +25,13 @@ export interface BotsState {
   readonly view: BotsView
   readonly loadFailed: string | null
   readonly newCompanionId: string | null
+  readonly memoryRetries: readonly MemoryRetry[]
 }
 
 export interface BotsControllerOptions {
   /** 同一个人续期后会换一份，所以每次现取。 */
   service(): BotsApi
+  memoryScope(): AbortSignal
   newId(): string
   showToast(message: ToastMessage): void
   onOpenMail(): void
@@ -57,9 +59,11 @@ type ShownBotChange = { readonly schedule?: CompanionSchedule; readonly ai?: Com
 const unsureCodes = new Set(['OPERATION_FAILED', 'UNAVAILABLE'])
 const failedToReach = '暂时无法完成，请重试'
 
+type RemovedMemory = Pick<MemoryRetry, 'companionId' | 'memoryId' | 'text'>
+
 interface MemoryUndo {
-  service: BotsApi
-  items: { companionId: string; text: string }[]
+  scope: AbortSignal
+  items: RemovedMemory[]
   pending: number
   timer?: ReturnType<typeof setTimeout>
 }
@@ -71,7 +75,7 @@ const memoryUndoGroupMs = 4200
 export function createBotsController(options: BotsControllerOptions): BotsController {
   const { newId, showToast } = options
   const listeners = new Set<() => void>()
-  let server: BotsState = { overview: null, view: { page: 'overview' }, loadFailed: null, newCompanionId: null }
+  let server: BotsState = { overview: null, view: { page: 'overview' }, loadFailed: null, newCompanionId: null, memoryRetries: [] }
   let state = server
   /** 点了还没存完的几样，先照客户点的显示，快点几下每一下都算数。 */
   const draftEdits: { readonly draftId: string; readonly change: ShownDraftChange }[] = []
@@ -96,6 +100,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     }
     if (view.page !== 'detail') return server
     let { bot } = view
+    const memoryRetries = server.memoryRetries.filter((item) => item.companionId === bot.companionId)
+    if (memoryRetries.length) bot = { ...bot, memoryRetries }
     for (const { companionId, change: { topics, ...rest } } of botEdits) {
       if (companionId === bot.companionId) bot = { ...bot, ...rest, ...(topics && bot.news && { news: { ...bot.news, topics } }) }
     }
@@ -108,20 +114,22 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     for (const listener of [...listeners]) listener()
   }
 
-  async function call<TData>(request: () => Reply<TData>, accept?: (data: TData) => void): Promise<{ readonly ok: boolean; readonly unsure: boolean }> {
+  async function call<TData>(request: () => Reply<TData>, accept?: (data: TData) => void, scope?: AbortSignal): Promise<{ readonly ok: boolean; readonly unsure: boolean }> {
+    if (scope?.aborted) return { ok: false, unsure: false }
     let reply: Awaited<Reply<TData>>
     try {
       reply = await request()
     } catch {
-      showToast({ text: failedToReach })
+      if (!scope?.aborted) showToast({ text: failedToReach, signal: scope })
       return { ok: false, unsure: true }
     }
+    if (scope?.aborted) return { ok: false, unsure: false }
     if (reply.ok) {
       accept?.(reply.data)
       return { ok: true, unsure: false }
     }
     // 换了账号，整页会重来，不用再说一句。
-    if (reply.error.code !== 'ACCOUNT_SWITCHED') showToast({ text: reply.error.customerMessage })
+    if (reply.error.code !== 'ACCOUNT_SWITCHED') showToast({ text: reply.error.customerMessage, signal: scope })
     if (reply.error.code === 'STALE_REVISION') refreshView()
     return { ok: false, unsure: unsureCodes.has(reply.error.code) }
   }
@@ -235,7 +243,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     return once(`${companionId}:${key}`, async () => (await call(request, showBot)).ok)
   }
 
-  function editBot(companionId: string, change: ShownBotChange, request: () => Reply<CompanionDetail>): Promise<boolean> {
+  function editBot(companionId: string, change: ShownBotChange, request: () => Reply<CompanionDetail>, scope?: AbortSignal): Promise<boolean> {
     const edit = { companionId, change }
     botEdits.push(edit)
     commit()
@@ -243,7 +251,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       const { ok } = await call(request, (bot) => {
         botEdits.splice(botEdits.indexOf(edit), 1)
         showBot(bot)
-      })
+      }, scope)
       return ok
     }, false).finally(() => {
       const index = botEdits.indexOf(edit)
@@ -253,19 +261,19 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   }
 
   async function removeMemory(companionId: string, memoryId: string): Promise<boolean> {
-    const service = options.service()
+    const scope = options.memoryScope()
     const text = currentBot(companionId)?.memories.find((memory) => memory.memoryId === memoryId)?.text
     // 按点击时刻合并。第二条已经点了，哪怕写盘慢到第一条提示消失，仍然要能撤销两条。
     clearTimeout(memoryUndo?.timer)
-    if (memoryUndo?.service !== service) memoryUndo = { service, items: [], pending: 0 }
+    if (memoryUndo?.scope !== scope) memoryUndo = { scope, items: [], pending: 0 }
     const group = memoryUndo
     group.pending += 1
-    const ok = await editBot(companionId, {}, () => service.removeMemory({ companionId, memoryId }))
+    const ok = await editBot(companionId, {}, () => options.service().removeMemory({ companionId, memoryId }), scope)
     group.pending -= 1
-    if (memoryUndo !== group) return ok
+    if (memoryUndo !== group || scope.aborted) return ok
     if (group.pending === 0) group.timer = setTimeout(() => { memoryUndo = undefined }, memoryUndoGroupMs)
-    if (ok && text !== undefined && service === options.service()) {
-      group.items.push({ companionId, text })
+    if (ok && text !== undefined) {
+      group.items.push({ companionId, memoryId, text })
       offerMemoryUndo(group)
     }
     return ok
@@ -273,18 +281,39 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
 
   function offerMemoryUndo(group: MemoryUndo) {
     // 带按钮的提示会替换前一条。把这一轮成功删除的记忆都交给最后一个按钮。
-    const { items, service } = group
+    const { items, scope } = group
     const botCount = new Set(items.map(({ companionId }) => companionId)).size
     showToast({
       text: items.length === 1 ? '已删除记忆' : botCount === 1 ? `已删除 ${items.length} 条记忆` : `已从 ${botCount} 个 Bot 删除 ${items.length} 条记忆`,
       actionLabel: '撤销',
+      signal: scope,
       onAction() {
-        if (group.items !== items || service !== options.service()) return
+        if (group.items !== items || scope.aborted) return
         // 先取走整批，重复点不会写两遍。还在等回话的删除会得到自己的撤销按钮。
         group.items = []
-        for (const item of items) void editBot(item.companionId, {}, () => service.saveMemory(item))
+        for (const item of items) void restoreMemory(item, scope)
       },
     })
+  }
+
+  async function restoreMemory(item: RemovedMemory, scope: AbortSignal): Promise<boolean> {
+    const { companionId, memoryId, text } = item
+    const ok = await editBot(companionId, {}, () => options.service().saveMemory({ companionId, restoreId: memoryId, text }), scope)
+    if (scope.aborted) return false
+    // 仅失败项留在原 Bot 里，提示过期或另一条记忆恢复成功都不影响它。
+    const remaining = server.memoryRetries.filter((entry) => entry.companionId !== companionId || entry.memoryId !== memoryId)
+    if (!ok) {
+      const entry: MemoryRetry = {
+        ...item,
+        retry: () => once(`${companionId}:restore:${memoryId}`, () => {
+          if (scope.aborted || !server.memoryRetries.includes(entry)) return Promise.resolve(false)
+          return restoreMemory(item, scope)
+        }),
+      }
+      remaining.push(entry)
+    }
+    if (!ok || remaining.length !== server.memoryRetries.length) commit({ memoryRetries: remaining })
+    return ok
   }
 
   function editPlan(companionId: string, change: Pick<Parameters<CompanionDomainService['updateTidyPlan']>[0], 'moveFile' | 'renameFolder'>): Promise<boolean> {

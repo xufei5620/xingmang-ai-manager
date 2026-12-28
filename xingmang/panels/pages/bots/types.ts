@@ -26,7 +26,7 @@ export type BotsView =
   | { readonly page: 'overview' }
   /** request 是刚停下的那句话，放回输入框。 */
   | { readonly page: 'create'; readonly draft: CompanionDraft | null; readonly request?: string }
-  | { readonly page: 'detail'; readonly bot: CompanionDetail }
+  | { readonly page: 'detail'; readonly bot: BotDetailView }
 
 export interface SettingsChange {
   readonly schedule?: CompanionSchedule
@@ -58,6 +58,17 @@ export type SuggestedKind = CompanionOverview['suggestedKinds'][number]
  * 保存类的也回结果：没存上的，输入框要变回原来的字。
  */
 export type ActionResult = Promise<boolean> | void
+
+export interface MemoryRetry {
+  readonly companionId: string
+  readonly memoryId: string
+  readonly text: string
+  retry(): Promise<boolean>
+}
+
+export interface BotDetailView extends CompanionDetail {
+  readonly memoryRetries?: readonly MemoryRetry[]
+}
 
 export interface BotsActions {
   onOpenOverview(): void

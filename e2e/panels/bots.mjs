@@ -13,20 +13,31 @@ function installBotsHost() {
   }
   const sample = () => import('/xingmang/panels/fixtures/bots.ts')
   let sales
+  const listeners = new Set()
+  window.changeBotSession = (userId, sessionRevision) => {
+    const next = { ...session, sessionRevision, account: { ...session.account, userId }, lease: { ...owner, userId, sessionRevision } }
+    for (const listener of listeners) listener({ type: 'session-changed', sessionRevision, session: next })
+  }
   window.botCalls = []
-  const bots = service({
+  const bots = (revision) => service({
     getOverview: async () => ok((await sample()).overview),
     getCompanion: async () => {
-      sales = (await sample()).salesDoneBot
+      sales ??= (await sample()).salesDoneBot
+      window.botRevision = revision
       return ok(sales)
     },
     removeMemory: async ({ memoryId }) => {
       sales = { ...sales, memories: sales.memories.filter((entry) => entry.memoryId !== memoryId) }
       return ok(sales)
     },
-    saveMemory: async ({ companionId, text }) => {
+    saveMemory: async ({ companionId, text, restoreId }) => {
       window.botCalls.push(['save', companionId, text])
-      sales = { ...sales, memories: [...sales.memories, { memoryId: crypto.randomUUID(), text }] }
+      window.savedAtRevision = revision
+      if (window.failOnce === text) {
+        window.failOnce = null
+        return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: '保存失败', retryable: true } }
+      }
+      sales = { ...sales, memories: [...sales.memories, { memoryId: restoreId ?? crypto.randomUUID(), text }] }
       return ok(sales)
     },
     remove: async ({ companionId }) => {
@@ -40,9 +51,10 @@ function installBotsHost() {
   })
   window.xingmangUi = {
     window: service({ getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
-    account: service({ getSession: async () => ok(session) }), billing: service({}), recovery: service({}),
+    account: service({ getSession: async () => ok(session), subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }),
+    billing: service({}), recovery: service({}),
     chat: service({ listDrafts: async () => ok({ owner, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    domains: { list: async () => ok({ ready: ['bots', 'settings'], failed: [] }), forSession: () => ({ bots, settings: service({}) }) },
+    domains: { list: async () => ok({ ready: ['bots', 'settings'], failed: [] }), forSession: (revision) => ({ bots: bots(revision), settings: service({}) }) },
   }
 }
 
@@ -98,6 +110,49 @@ export default function register({ check, open, visit }) {
     await list.locator('div > span').nth(1).waitFor()
     assert.deepEqual(await page.evaluate(() => window.botCalls), original.map((text) => ['save', 'sales', text]))
     assert.deepEqual(await list.locator('div > span').allTextContents(), original)
+  }))
+
+  check('bot memory undo follows the current login for the same owner and vanishes on a switch', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    const undo = page.getByRole('button', { name: '撤销' })
+    const original = await list.locator('div > span').allTextContents()
+    await remove.click()
+    await undo.waitFor()
+    await page.evaluate(() => window.changeBotSession(7, 2))
+    await page.waitForFunction(() => window.botRevision === 2)
+    await undo.click()
+    assert.equal(await page.evaluate(() => window.savedAtRevision), 2)
+    assert.deepEqual(await list.locator('div > span').allTextContents(), [original[1], original[0]])
+    await remove.click()
+    await undo.waitFor()
+    await undo.focus()
+    await page.evaluate(() => window.changeBotSession(8, 3))
+    await page.locator('.bots-page').waitFor({ state: 'detached' })
+    assert.equal(await undo.count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [['save', 'sales', original[0]]])
+  }))
+
+  check('a failed bot memory stays beside its own retry button until saved', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    const original = await list.locator('div > span').allTextContents()
+    await page.evaluate((text) => { window.failOnce = text }, original[1])
+    await remove.click()
+    await page.getByText('已删除记忆', { exact: true }).waitFor()
+    await page.waitForTimeout(550)
+    await remove.click()
+    await list.getByText('暂无记忆').waitFor()
+    await page.getByRole('button', { name: '撤销' }).click()
+    const retry = list.getByRole('button', { name: '重试' })
+    await page.getByText('保存失败', { exact: true }).waitFor()
+    assert.equal(await retry.count(), 1)
+    assert.ok((await list.getByRole('status').innerText()).includes(original[1]))
+    await page.locator('.xm-toast').waitFor({ state: 'hidden' })
+    await retry.click()
+    await retry.waitFor({ state: 'hidden' })
+    assert.deepEqual(await list.locator('div > span').allTextContents(), original)
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [...original, original[1]].map((text) => ['save', 'sales', text]))
   }))
 
   // 一种窗口一条，分得开，不挤在同一份里。

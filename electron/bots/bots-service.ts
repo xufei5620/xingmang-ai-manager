@@ -743,7 +743,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     saveMemory: (input) => act(input, async (session, botId, fields) => {
       const text = readLine(fields, 'text', COMPANION_LIMITS.maxMemoryLength, '记忆')
       const memoryId = fields.memoryId === undefined ? null : readId(fields, 'memoryId')
+      const restoreId = fields.restoreId === undefined ? null : readId(fields, 'restoreId')
+      if (memoryId !== null && restoreId !== null) throw invalid()
       await session.update(botId, (bot) => {
+        if (restoreId !== null) {
+          // 资讯用原编号认“减少此类内容”。写成后回话丢了，再试也不能多一条或覆盖后来的编辑。
+          return bot.memories.some((memory) => memory.memoryId === restoreId) ? bot : addMemory(bot, text, restoreId)
+        }
         if (memoryId !== null) {
           if (!bot.memories.some((memory) => memory.memoryId === memoryId)) throw new BotRequestError('REQUEST_NOT_FOUND', '这条记忆已删除')
           return { ...bot, memories: bot.memories.map((memory) => memory.memoryId === memoryId ? { memoryId, text } : memory) }

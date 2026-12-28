@@ -523,6 +523,41 @@ describe('news', () => {
     expect(kit.opened).toEqual([`${long}1`])
   })
 
+  it('restores the two original news preferences exactly once across retries and restart', async () => {
+    const companionId = await ready()
+    await kit.clock.advance(day)
+    const detail = await until(read(companionId), ({ result }) => result !== null)
+    const { items } = detail.result as CompanionNewsResult
+    const reduce = (index: number, reduced: boolean) => service.setNewsItemReduced({ companionId, itemId: items[index]!.itemId, reduced })
+    unwrap(await reduce(0, true))
+    const { memories } = unwrap(await reduce(1, true))
+    expect(memories).toHaveLength(2)
+    const edited = unwrap(await service.saveMemory({ companionId, memoryId: memories[1]!.memoryId, text: '少一些新品报道' }))
+    for (const { memoryId } of edited.memories) unwrap(await service.removeMemory({ companionId, memoryId }))
+    for (const { memoryId, text } of edited.memories) {
+      const undo = { companionId, restoreId: memoryId, text }
+      unwrap(await service.saveMemory(undo))
+      // 写成后回话丢了，客户再试一次。
+      unwrap(await service.saveMemory(undo))
+    }
+    await service.dispose()
+    service = start()
+    await service.start()
+    const reopened = unwrap(await service.getCompanion({ companionId }))
+    expect(reopened.memories).toEqual(edited.memories)
+    expect((reopened.result as CompanionNewsResult).items.map((item) => item.reduced)).toEqual([true, true, false])
+    expect(unwrap(await reduce(1, true)).memories).toEqual(edited.memories)
+    const { memoryId, text } = edited.memories[1]!
+    const updated = unwrap(await service.saveMemory({ companionId, memoryId, text: '新的偏好' }))
+    const replay = { companionId, restoreId: memoryId, text }
+    expect(unwrap(await service.saveMemory(replay)).memories).toEqual(updated.memories)
+    const conflict = { ...replay, memoryId: edited.memories[0]!.memoryId }
+    expect(await service.saveMemory(conflict)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(unwrap(await reduce(1, false)).memories).toEqual([edited.memories[0]])
+    expect(unwrap(await reduce(0, false)).memories).toEqual([])
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('runs once a day, does not repeat itself, and opens only what it recorded', async () => {
     const companionId = await ready()
     await kit.clock.advance(day)

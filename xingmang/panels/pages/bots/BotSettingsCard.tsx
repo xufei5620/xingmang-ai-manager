@@ -4,10 +4,10 @@ import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
-import { isRepeatedClick, usePending } from './ActionButton'
+import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
 import { limits, resolvePose, resolveTone } from './bot-state'
-import type { BotsActions, SettingsChange } from './types'
+import type { BotDetailView, BotsActions, SettingsChange } from './types'
 
 function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(text: string): unknown; onCancel(): void }) {
   const [text, setText] = useState(initial)
@@ -26,11 +26,11 @@ function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(t
   )
 }
 
-function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions }) {
+function Memories({ bot, actions }: { bot: BotDetailView; actions: BotsActions }) {
   /** 正在改哪一条；'new' 是新加的那条。 */
   const [editing, setEditing] = useState<string | null>(null)
   const leave = useLeaveGuard()
-  const { memories, companionId } = bot
+  const { memories, companionId, memoryRetries = [] } = bot
   const full = memories.length >= limits.maxMemories
   async function save(text: string, memoryId?: string) {
     // 没存上的留着输入框，不用再打一遍。
@@ -53,7 +53,13 @@ function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions
             </div>
           ))}
         {editing === 'new' && <MemoryEditor initial="" onSave={(text) => save(text)} onCancel={() => setEditing(null)} />}
-        {memories.length === 0 && editing === null && <p>暂无记忆</p>}
+        {memoryRetries.map(({ memoryId, text, retry }) => (
+          <div key={`retry:${memoryId}`} role="status">
+            <span>未恢复 · {text}</span>
+            <ActionButton variant="quiet" onAction={retry}>重试</ActionButton>
+          </div>
+        ))}
+        {memories.length === 0 && memoryRetries.length === 0 && editing === null && <p>暂无记忆</p>}
       </div>
     </>
   )
@@ -84,7 +90,7 @@ export function ScheduleCard({ bot, startsAtLogin, onChange, onStartAtLoginChang
 }
 
 /** 每个 Bot 右边那一栏：样子、时间、记住的、能碰的。 */
-export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: CompanionDetail; startsAtLogin: boolean; actions: BotsActions }) {
+export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: BotDetailView; startsAtLogin: boolean; actions: BotsActions }) {
   const [asking, setAsking] = useState(false)
   const [removing, run] = usePending()
   const pose = resolvePose(resolveTone(bot))

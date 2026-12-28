@@ -4,6 +4,8 @@ export interface ToastMessage {
   text: string
   actionLabel?: string
   onAction?(): void
+  /** 只有绑定了归属的操作才传。失效时收走这一条，不能连带关掉后来弹出的提示。 */
+  signal?: AbortSignal
 }
 
 const visibleMilliseconds = 4200
@@ -30,11 +32,13 @@ export const emptyToastLine: ToastLine = { waiting: [] }
  * 不然客户还没点到“撤销”就没了，“没有存上”这类也可能一次都没露面。同一句话只排一次。
  */
 export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
+  if (message.signal?.aborted) return line
   if (message.actionLabel || (!line.shown?.actionLabel && line.waiting.length === 0)) return { ...line, shown: message }
-  return [line.shown, ...line.waiting].some((toast) => toast?.text === message.text) ? line : { ...line, waiting: [...line.waiting, message] }
+  return [line.shown, ...line.waiting].some((toast) => toast?.text === message.text && !toast.signal?.aborted) ? line : { ...line, waiting: [...line.waiting, message] }
 }
 
-export function dismissToast({ waiting: [shown, ...waiting] }: ToastLine): ToastLine {
+export function dismissToast(line: ToastLine): ToastLine {
+  const [shown, ...waiting] = line.waiting.filter((toast) => !toast.signal?.aborted)
   return { shown, waiting }
 }
 
@@ -46,6 +50,15 @@ export function useToast() {
     setLine((current) => receiveToast(current, { ...message, key }))
   }, [])
   const dismiss = useCallback(() => setLine(dismissToast), [])
+  const { shown } = line
+  useEffect(() => {
+    const signal = shown?.signal
+    if (!signal) return
+    const discard = () => setLine((current) => current.shown === shown ? dismissToast(current) : current)
+    if (signal.aborted) return discard()
+    signal.addEventListener('abort', discard)
+    return () => signal.removeEventListener('abort', discard)
+  }, [shown])
   return { toast: line.shown, show, dismiss }
 }
 

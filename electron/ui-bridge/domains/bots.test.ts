@@ -61,6 +61,15 @@ describe('bots domain input', () => {
     }
   })
 
+  it('keeps the original memory ID for undo without allowing a simultaneous edit', () => {
+    const undo = { companionId: 'sales', restoreId: 'memory-1', text: '备注' }
+    expect(read('saveMemory', undo)).toEqual(undo)
+    expect(() => read('saveMemory', { ...undo, memoryId: 'other' })).toThrow()
+    for (const restoreId of ['', '../invalid', null, 7, 'a'.repeat(81)]) {
+      expect(() => read('saveMemory', { ...undo, restoreId })).toThrow()
+    }
+  })
+
   it('does not log what the customer wrote', () => {
     for (const name of ['describeDraft', 'updateDraft', 'tryDraft', 'updateSettings', 'updateNewsSettings', 'answerQuestion', 'saveMemory', 'updateTidyPlan'] as const) expect(botsDomain.methods[name].log, name).toBe('secret')
   })
@@ -77,7 +86,7 @@ describe('bots domain input', () => {
     fc.assert(fc.property(fc.constantFrom(...Object.keys(examples) as MethodName[]), fc.anything(), (name, value) => {
       let result: unknown
       try { result = read(name, value) } catch { return }
-      expect(Object.keys(result as object).every((key) => key in examples[name]!)).toBe(true)
+      expect(Object.keys(result as object).every((key) => key in examples[name]! || (name === 'saveMemory' && key === 'restoreId'))).toBe(true)
     }))
   })
 })

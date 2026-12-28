@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CompanionDomainService } from '../../../core/companion-contract'
 import { isPageOpen, type SidebarPageId } from '../../app/features'
 import { Button } from '../../ui/controls'
@@ -34,6 +34,13 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
   const { domains, openFeatures, accountScope, signedIn } = props
   const latest = useRef(props)
   latest.current = props
+  // 续期只换接口，不能把刚删的记忆当成另一个人的。页面换人或卸载时连同旧提示一起收走。
+  const memoryScope = useRef<AbortSignal | null>(null)
+  useLayoutEffect(() => {
+    const owner = new AbortController()
+    memoryScope.current = owner.signal
+    return () => owner.abort()
+  }, [accountScope])
   const [controller] = useState(() => {
     function open(id: SidebarPageId, missing: string) {
       const { navigate, showToast, openFeatures: opened } = latest.current
@@ -42,6 +49,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
     }
     return createBotsController({
       service: () => latest.current.domains.bots,
+      memoryScope: () => memoryScope.current ?? AbortSignal.abort(),
       newId: () => crypto.randomUUID(),
       showToast: (message) => latest.current.showToast(message),
       onOpenMail: () => open('mail', '邮件汇报暂未开放'),
