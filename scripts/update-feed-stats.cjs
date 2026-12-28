@@ -58,6 +58,20 @@ const USAGE_INSTALL_TARGETS = [
   ['cc', 'Claude Code'], ['cx', 'Codex'], ['gk', 'Grok'], ['cdx', 'Codex 桌面端'], ['cd', 'Claude 桌面端'],
   ['wb', 'WorkBuddy'], ['oc', 'OpenCode'], ['nd', 'Node.js'], ['gt', 'Git'], ['py', 'Python'],
 ]
+// 对应 electron/install-failure-codes.ts。旧路径只认识上面的工具，这张表只解可选明细。
+const INSTALL_DETAIL_TOOLS = new Map([...USAGE_INSTALL_TARGETS, ['ds', 'DeepSeek'], ['ag', 'Antigravity'], ['agd', 'Antigravity 桌面端']])
+const INSTALL_STEPS = new Map([
+  ['ck', '检查电脑'], ['dl', '下载'], ['vf', '核对'], ['in', '安装'], ['cf', '配置'], ['op', '打开'],
+])
+const INSTALL_REASONS = new Map([
+  ['net', '连不上下载地址'], ['cut', '下载中断'], ['perm', '没有权限'], ['blk', '被安全软件或系统策略拦截'],
+  ['disk', '磁盘空间不足'], ['hash', '核对未通过'], ['node', '缺少可用的 Node.js'], ['os', '系统版本不支持'],
+  ['time', '超时'], ['busy', '正在安装或文件被占用'], ['unk', '原因不明'],
+])
+// 与 electron/problem-reports/codes.ts 对齐。安装和更新工具仍只认 INSTALL_REASONS。
+const PROBLEM_REASONS = new Set([
+  ...INSTALL_REASONS.keys(), 'miss', 'cfg', 'auth', 'cert', 'proxy', 'store', 'lang', 'write', 'crash', 'hang',
+])
 const USAGE_UPDATE_STEPS = [['chk', '星芒更新：检查失败'], ['dl', '星芒更新：下载失败'], ['ins', '星芒更新：安装失败']]
 const USAGE_HANGS = [
   ['w', '窗口没响应'], ['s', '整个界面卡住 2 秒以上'], ['ps', '付款页 10 秒以上才打开'], ['pf', '付款页没打开'], ['e', '上次意外退出（闪退）'],
@@ -232,13 +246,13 @@ function hasField(fields, name) {
 
 // 套餐不同，能查多久以前、一次能查多长、能按哪些字段分组都不一样（免费版尤其短），
 // 每次都先问 Cloudflare，而不是在这里写死。
-async function readDatasetLimits(client, zoneTag) {
+async function readDatasetLimits(client, zoneTag, { requireUserAgent = true } = {}) {
   const zone = await queryGraphql(client, SETTINGS_QUERY, { zoneTag })
   const settings = isRecord(zone.settings) ? zone.settings.httpRequestsAdaptiveGroups : null
   if (!isRecord(settings)) throw new StatsError('Cloudflare 没告诉这个域名的统计能查多久，没法往下查')
   if (settings.enabled === false) throw new StatsError('这个域名的套餐不提供按请求分组的统计，版本分布查不了')
   const fields = Array.isArray(settings.availableFields) ? settings.availableFields : null
-  if (fields && !hasField(fields, 'userAgent')) {
+  if (requireUserAgent && fields && !hasField(fields, 'userAgent')) {
     // 字段名是 Cloudflare 的统计口径，不含任何访问数据；列出来才知道这个套餐还能按什么分。
     throw new StatsError(`这个域名的套餐不能按 User-Agent 分组，版本分布查不了。这个套餐能用的字段：${fields.filter((field) => typeof field === 'string').join(', ').slice(0, 3000)}`)
   }
@@ -252,6 +266,7 @@ async function readDatasetLimits(client, zoneTag) {
     withIp: !fields || hasField(fields, 'clientIP'),
     withHour: !fields || hasField(fields, 'datetimeHour'),
     withPath: !fields || hasField(fields, 'clientRequestPath'),
+    withQuery: Boolean(fields && hasField(fields, 'clientRequestQuery')),
     withStatus: !fields || hasField(fields, 'edgeResponseStatus'),
   }
 }
@@ -294,10 +309,11 @@ function buildGroupsQuery(pageSize, dimensions) {
 
 // 状态码 Cloudflare 给的是数字，别的维度都是字符串。
 function validDimension(name, value) {
+  if (name === 'clientRequestQuery' && value == null) return true
   return name === 'edgeResponseStatus' ? Number.isSafeInteger(value) && value >= 100 && value <= 599 : typeof value === 'string'
 }
 
-function parseGroupRows(zone, dimensionNames) {
+function parseGroupRows(zone, dimensionNames, includeProblems = false) {
   const groups = zone.httpRequestsAdaptiveGroups
   if (!Array.isArray(groups)) throw new StatsError('Cloudflare 统计接口返回的分组格式不对')
   return groups.map((group) => {
@@ -308,6 +324,12 @@ function parseGroupRows(zone, dimensionNames) {
     const time = dimensionNames.includes('datetimeHour') ? Date.parse(dimensions.datetimeHour) : null
     if (Number.isNaN(time)) throw new StatsError('Cloudflare 统计接口返回的分组格式不对')
     const sampleInterval = isRecord(group.avg) && typeof group.avg.sampleInterval === 'number' && group.avg.sampleInterval >= 1 ? group.avg.sampleInterval : 1
+    if (includeProblems) {
+      const { clientRequestPath: path, clientRequestQuery: query } = dimensions
+      // 与 reserveCounts 一样，1500 包括路径和问号。合法的路径和参数都只含 ASCII。
+      const fits = query && path.length + query.length + (query.startsWith('?') ? 0 : 1) <= 1500
+      return { count: group.count, sampleInterval, path, problemCounts: fits ? parseProblemCounts(query) : [] }
+    }
     return {
       count: group.count,
       sampleInterval,
@@ -363,12 +385,12 @@ function failedRequestQuery(feed = SITE_FEEDS.xm) {
 }
 
 // 每天打卡只按地址分：内容整个在地址里，一台电脑一天一条，不用 IP 也不用小时。
-function usageQuery(limits) {
+function usageQuery(limits, withDetails = false) {
   if (!limits.withPath) return null
   return {
     label: '每天打卡',
     filter: { clientRequestPath_like: USAGE_PATH_PATTERN },
-    dimensions: ['clientRequestPath'],
+    dimensions: withDetails && limits.withQuery ? ['clientRequestPath', 'clientRequestQuery'] : ['clientRequestPath'],
   }
 }
 
@@ -377,7 +399,7 @@ async function queryPiece(client, zoneTag, limits, piece, spec) {
   const zone = await queryGraphql(client, buildGroupsQuery(limits.pageSize, spec.dimensions), { zoneTag, filter })
   const rows = spec.feed
     ? parseGroupRows(zone, spec.dimensions).map((row) => ({ ...row, path: canonicalFeedPath(row.path, spec.feed) }))
-    : parseGroupRows(zone, spec.dimensions)
+    : parseGroupRows(zone, spec.dimensions, spec.includeProblems)
   if (rows.length < limits.pageSize) return [{ ...piece, rows }]
   // 分组顶到上限说明这一段没取全，对半拆开分别查，保持时间先后。
   const span = piece.end - piece.start
@@ -734,6 +756,81 @@ const USAGE_STEP_CODES = codesOf(USAGE_UPDATE_STEPS)
 const USAGE_HANG_CODES = codesOf(USAGE_HANGS)
 const USAGE_CATEGORY_CODES = codesOf(USAGE_CATEGORIES)
 
+// Never carry the raw query into the report. Old clients omit it, and a
+// malformed or future extension must not invalidate a valid daily check-in.
+function parseUsageQuery(query) {
+  if (typeof query !== 'string' || query.length > 1500) return null
+  const params = query.replace(/^\?/, '').split('&')
+  if (params.length > 2) return null
+  let installDetails
+  let problemCounts
+  for (const param of params) {
+    if (param.startsWith('j=') && !installDetails) {
+      installDetails = parseInstallTokens(param.slice(2))
+      if (!installDetails.length) return null
+    } else if (param.startsWith('p=') && !problemCounts) {
+      problemCounts = parseProblemTokens(param.slice(2))
+      if (!problemCounts.length) return null
+    } else return null
+  }
+  return { installDetails, problemCounts }
+}
+
+function parseInstallDetails(query) {
+  return parseUsageQuery(query)?.installDetails ?? []
+}
+
+function parseInstallTokens(value) {
+  if (!/^[a-z0-9~_]+$/.test(value)) return []
+  const details = []
+  const seen = new Set()
+  for (const token of value.split('_')) {
+    const parts = token.split('~')
+    const [tool, step, reason, count] = parts
+    if (parts.length !== 4 || !INSTALL_DETAIL_TOOLS.has(tool) || !INSTALL_STEPS.has(step)
+      || !INSTALL_REASONS.has(reason) || !/^[1-9]\d?$/.test(count)) return []
+    const label = [INSTALL_DETAIL_TOOLS.get(tool), INSTALL_STEPS.get(step), INSTALL_REASONS.get(reason)].join(' · ')
+    if (seen.has(label)) return []
+    seen.add(label)
+    details.push({ label, count: Number(count) })
+  }
+  return details
+}
+
+// OpenCode 只保留在旧安装明细里。P01、P02 必须有工具和步骤，其他编号允许 app。
+function validProblemCode(code) {
+  if (code.length > 16) return false
+  const parts = code.split('-')
+  const [kind, target, stepOrReason, reason] = parts
+  const tool = target !== 'oc' && INSTALL_DETAIL_TOOLS.has(target)
+  if (kind === 'P01' || kind === 'P02') {
+    return parts.length === 4 && tool && INSTALL_STEPS.has(stepOrReason) && INSTALL_REASONS.has(reason)
+  }
+  return parts.length === 3 && /^P(?:0[3-9]|1[0-7])$/.test(kind)
+    && (tool || target === 'app') && PROBLEM_REASONS.has(stepOrReason)
+}
+
+function parseProblemTokens(value) {
+  const counts = []
+  const seen = new Set()
+  for (const token of value.split('_')) {
+    const fields = token.split('~')
+    const [schema, day, version, os, code, count] = fields
+    if (fields.length !== 6 || schema !== '1' || count !== '1' || parseUsageDay(day) === null
+      || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version) || !['windows', 'macos', 'linux'].includes(os)
+      || !validProblemCode(code)) return []
+    const key = day + '~' + code
+    if (seen.has(key)) return []
+    seen.add(key)
+    counts.push({ schema: 1, day, version, os, code, count: 1 })
+  }
+  return counts
+}
+
+function parseProblemCounts(query) {
+  return parseUsageQuery(query)?.problemCounts ?? []
+}
+
 // 日期按 UTC：客户端按 UTC 分天，Cloudflare 也是。
 function parseUsageDay(value) {
   const match = /^(\d{4})(\d{2})(\d{2})$/.exec(value)
@@ -862,6 +959,13 @@ function summarizeUsage(usagePieces, window) {
     for (const row of piece.rows) {
       const weight = row.count * row.sampleInterval
       sampleInterval = Math.max(sampleInterval, row.sampleInterval)
+      if (row.problemCounts) {
+        // 本机排行不需要日报里的账号类型、线路、工具版本等字段。
+        const daily = parseUsagePath(row.path)
+        if (daily) records.push({ day: daily.day, dayStart: daily.dayStart, weight, problemCounts: row.problemCounts })
+        else unrecognized += weight
+        continue
+      }
       const record = parseUsagePath(row.path)
       if (record) records.push({ ...record, weight })
       else unrecognized += weight
@@ -1665,12 +1769,15 @@ async function collectUpdateFeedStats({ token, days, now = new Date(), fetchImpl
  * 放量体检（scripts/rollout-health.cjs）用：从 from 起到现在的每天打卡。这个套餐的统计不能按请求路径分时
  * usage 是 null，和 renderReport 的约定一样。
  */
-async function collectUsageSince({ token, from, now = new Date(), fetchImpl = fetch }) {
+async function collectUsageSince({ token, from, now = new Date(), fetchImpl = fetch, includeProblems = false }) {
   const client = createApiClient(validateToken(token), fetchImpl)
   const zoneTag = await resolveZoneId(client)
-  const limits = await readDatasetLimits(client, zoneTag)
+  const limits = await readDatasetLimits(client, zoneTag, { requireUserAgent: !includeProblems })
   const window = planWindowSince(now, from, limits)
-  const spec = usageQuery(limits)
+  // 本机问题排行只查日报的路径和参数。字段不可见时，不能把缺数据当成零次失败。
+  if (includeProblems && !limits.withQuery) return { window, usage: null }
+  const spec = usageQuery(limits, includeProblems)
+  if (spec && includeProblems) spec.includeProblems = true
   return { window, usage: spec ? summarizeUsage(await queryWindow(client, zoneTag, limits, window, spec), window) : null }
 }
 
@@ -1701,7 +1808,21 @@ if (require.main === module) {
     })
 }
 
+// 本机排行也沿用安装明细的编号和译名，不另抄一份工具和步骤表。
+function problemLabels(code) {
+  const [, target, stepOrReason, installReason] = code.split('-')
+  const reason = installReason ?? stepOrReason
+  return {
+    tool: target === 'app' ? '星芒' : INSTALL_DETAIL_TOOLS.get(target),
+    step: installReason ? INSTALL_STEPS.get(stepOrReason) : null,
+    reason: !installReason && reason === 'net' ? '无法连接服务' : INSTALL_REASONS.get(reason),
+  }
+}
+
 module.exports = {
+  problemLabels,
+  formatUsageDay,
+  formatShare,
   StatsError,
   aggregateStats,
   classifyUserAgent,
@@ -1710,6 +1831,8 @@ module.exports = {
   parseDays,
   networkOf,
   parseInstallerPath,
+  parseInstallDetails,
+  parseProblemCounts,
   parseUsagePath,
   planCountWindow,
   planWindow,
