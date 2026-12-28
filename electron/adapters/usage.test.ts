@@ -327,6 +327,101 @@ describe('usage adapter', () => {
       expect(page.requests.slice(0, 2).map((item) => item.requestId)).toEqual(['req-5050', 'first-call'])
     })
 
+    it.each([2, 5, 6])('keeps the newer type %i call just beyond the last full page of the older range', async (type) => {
+      const records = earlier(4_901).map((item) => ({ ...item, type, quota: type === 5 ? 0 : 500_000 }))
+      for (const item of records) item.createdAt = new Date(Date.parse(item.createdAt) - 60_000).toISOString()
+      const firstTime = records[0]!.createdAt
+      records[0]!.createdAt = records[1]!.createdAt
+      records[1]!.createdAt = firstTime
+      for (let id = 4_902; id <= 5_001; id += 1) records.push(record(id, now, { type, quota: type === 5 ? 0 : 500_000 }))
+      if (type === 2) records.push(record(0, new Date(firstTime), { type: 5, requestId: 'req-1', quota: 0 }))
+      const { service, saved } = setup({ records })
+      const page = valueOf(await service.listRequests(firstPage))
+      expect(page).toMatchObject({ total: 5_000, coveredFrom: records[0]!.createdAt })
+      const listed = await readAll(service, 5_000)
+      expect(listed.at(-1)).toBe('req-1')
+      expect(listed).not.toContain('req-2')
+      expect(new Set(listed).size).toBe(5_000)
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ rowCount: 5_000 })
+      expect(saved[0]!.content.toString('utf8').trim().endsWith(',req-1')).toBe(true)
+    })
+
+    it('keeps the newest calls even when the later timestamps alone hit the site count cap', async () => {
+      const records = Array.from({ length: 15_100 }, (_, index) => {
+        const secondsAgo = index < 10_100 ? (index < 200 ? 65 : 70) : 80
+        return record(index + 1, new Date(cutOff - secondsAgo * 1_000))
+      })
+      records.push(record(15_101, now))
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        return { ...result, total: Math.min(10_000, result.total) }
+      })
+      const listed = await readAll(service, 5_000)
+      expect(listed).toEqual([
+        'req-15101',
+        ...Array.from({ length: 200 }, (_, index) => `req-${200 - index}`),
+        ...Array.from({ length: 4_799 }, (_, index) => `req-${10_100 - index}`),
+      ])
+    })
+
+    it.each([1, 3])('rechecks a recent range that comes back one call short for %i reads', async (staleReads) => {
+      const records = earlier(100)
+      records.push(record(0, new Date(cutOff - 110_000), { type: 5, requestId: 'req-100', quota: 0 }))
+      const { service, getUsage, save, saved } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let reads = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type !== 2 || query.startTimestamp !== cutOff / 1000 - 60 || ++reads > staleReads) return result
+        return { ...result, total: result.total - 1, records: result.records.slice(1) }
+      })
+      if (staleReads === 3) {
+        expect(await service.exportRecords({ span: week })).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+        expect(save).not.toHaveBeenCalled()
+        expect(reads).toBe(3)
+      }
+      const latest = valueOf(await service.listRequests({ ...firstPage, search: 'req-100' }))
+      expect(latest.requests).toMatchObject([{ outcome: 'completed', amount: .2 }])
+      expect(reads).toBe(staleReads + 1)
+      expect(valueOf(await service.getOverview({ span: week })).totalAmount).toBeCloseTo(10.1)
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ rowCount: 100 })
+      expect(saved[0]!.content.toString('utf8')).toContain(',成功,0.2,req-100\r\n')
+    })
+
+    it('rechecks the split total when a stale tail still contains every row seen on the first page', async () => {
+      const { service, getUsage } = setup({ records: earlier(150) })
+      const answer = getUsage.getMockImplementation()!
+      let stale = true
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (!stale || query?.type !== 2 || query.endTimestamp !== cutOff / 1000 - 61) return result
+        stale = false
+        return { ...result, total: result.total - 1, records: result.records.slice(0, -1) }
+      })
+      expect(await readAll(service, 150)).toEqual(Array.from({ length: 150 }, (_, index) => `req-${150 - index}`))
+    })
+
+    it('remembers the higher recent count across retries of the older range', async () => {
+      const records = earlier(100)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let reads = 0
+      getUsage.mockImplementation(async (query) => {
+        if (query?.type !== 2) return answer(query)
+        const recent = query.startTimestamp === cutOff / 1000 - 60
+        if (recent && ++reads === 1) records.push(record(101, now))
+        const result = await answer(query)
+        if (recent && reads === 2) return { ...result, total: 60, records: result.records.slice(1) }
+        if (!recent && reads === 1) return { ...result, total: 39, records: result.records.slice(1) }
+        return result
+      })
+      const page = valueOf(await service.listRequests(firstPage))
+      expect(page.total).toBe(101)
+      expect(page.requests[0]?.requestId).toBe('req-101')
+    })
+
     it('accepts a single partial page when a new row already made it into the list but not the count', async () => {
       const records = earlier(201)
       const { service, getUsage } = setup({ records })
@@ -477,6 +572,49 @@ describe('usage adapter', () => {
     const overview = valueOf(await service.getOverview({ span: week }))
     expect(overview).toMatchObject({ totalAmount: 5_300, coveredFrom: null, bySource: [{ sourceId: 'codex', amount: 5_300 }] })
     expect(getDashboard).toHaveBeenCalledWith(expect.objectContaining({ hourly: true }))
+  })
+
+  it.each([
+    { earlier: 0, perSecond: 2, clock: '15:41:39', next: '16:42:10' },
+    { earlier: 4_881, perSecond: 1, clock: '15:02:00', next: '16:02:20' },
+    { earlier: 4_999, perSecond: 1, clock: '15:59:28', next: '16:00:01' },
+  ])('keeps the full selected day when call 5001 switches to site totals with the local clock at $clock', async ({ earlier, perSecond, clock, next }) => {
+    const at = (time: string) => new Date(`${week.to}T${time}`)
+    const records = Array.from({ length: 5_000 }, (_, index) => {
+      const time = index < earlier
+        ? new Date(2026, 11, 23, 13, 0, index)
+        : new Date(2026, 11, 23, 16, 0, Math.floor((index - earlier) / perSecond))
+      return record(index + 1, time)
+    })
+    const { service, state, getDashboard, getUsage, saved } = setup({ records })
+    state.now = at(clock).getTime()
+    expect(valueOf(await service.getOverview({ span: week })).totalAmount).toBe(5_000)
+    expect(getDashboard).not.toHaveBeenCalled()
+
+    records.push(record(5_001, at(next)))
+    state.now += 31_000
+    const overview = valueOf(await service.getOverview({ span: week }))
+    const page = valueOf(await service.listRequests(firstPage))
+    expect(page).toMatchObject({ total: 5_000, totalAmount: 5_000, coveredFrom: records[1]!.createdAt })
+    expect(page.requests[0]?.requestId).toBe('req-5001')
+    expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ rowCount: 5_000 })
+    const exported = saved[0]!.content.toString('utf8').trim().split('\r\n').slice(1)
+    expect(exported.map((line) => line.split(',').at(-1))).toEqual(records.slice(1).reverse().map(({ requestId }) => requestId))
+    expect(overview).toMatchObject({
+      totalAmount: 5_001, coveredFrom: null, daily: [{ day: week.to, amount: 5_001 }],
+      bySource: [{ sourceId: 'codex', amount: 5_001 }], byModel: [{ model: 'gpt-6.2-sol', amount: 5_001 }],
+    })
+    const endTimestamp = at('23:59:59').getTime() / 1000
+    expect(getDashboard).toHaveBeenCalledWith(expect.objectContaining({ endTimestamp }))
+    expect(getUsage).toHaveBeenCalledWith(expect.objectContaining({ statsOnly: true, endTimestamp }))
+  })
+
+  it('rejects a future end date before requesting chunks of site totals', async () => {
+    const { service, getUsage, getDashboard } = setup()
+    const span = { from: week.from, to: '9999-12-31' }
+    expect(await service.getOverview({ span })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(getUsage).not.toHaveBeenCalled()
+    expect(getDashboard).not.toHaveBeenCalled()
   })
 
   it('asks again in smaller pieces when the site totals come back cut short, and never reports a partial sum', async () => {

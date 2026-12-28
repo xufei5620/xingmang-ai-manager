@@ -3,7 +3,8 @@ import type { TopupOrder } from '../../../../core/billing-contract'
 import { uiErr, uiOk } from '../../../../core/common'
 import type { InvoiceOrder } from '../../../../core/invoice-contract'
 import type { PaymentDomainEvent, PaymentSnapshot } from '../../../../core/payment-contract'
-import { buildInvoiceOverview, sampleProfiles } from '../../../fixtures/billing'
+import type { UsageRecordsQuery, UsageRequest } from '../../../../core/usage-contract'
+import { buildInvoiceOverview, listUsageEntries, sampleProfiles } from '../../../fixtures/billing'
 import { createInvoiceDraft } from '../../../pages/settings/invoices/invoice-draft'
 import { createProfileDraft } from '../../../pages/settings/invoices/profile-draft'
 import { defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
@@ -14,7 +15,7 @@ import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecor
 import { createOperationIds, isOutcomeUnknown } from './operation-ids'
 import { findOlderOrders, readAllOrders, toOrderRecords } from './orders-source'
 import { balancePurchasesFor, createPaymentController, type PaymentControllerOptions } from './payment-controller'
-import { buildUsageQuery } from './usage-query'
+import { buildUsageQuery, findRecentRequestPage } from './usage-query'
 
 describe('recharge offer', () => {
   // 与经典界面 recharge.test.ts、topup-tier.test.ts 同一组样本，两边都不能从报价反推赠送。
@@ -1062,6 +1063,44 @@ describe('invoice details', () => {
     const rebased = rebaseInvoiceDraft(draft, latest)
     expect(rebased.selectedRefs).not.toContain(gone)
     expect(rebased).toMatchObject({ email: 'typed@example.com', profileId: null, type: 'ordinary' })
+  })
+})
+
+describe('recent usage', () => {
+  const query = buildUsageQuery(defaultUsageFilter, { from: '2026-12-01', to: '2026-12-02' })
+  const original = { ...listUsageEntries()[0]!.requests[0]!, requestId: null, occurredAt: '2026-12-02T00:00:00.000Z' }
+  function reader(rows: UsageRequest[]) {
+    return vi.fn(async ({ page, pageSize }: UsageRecordsQuery) => uiOk({
+      page, pageSize, total: rows.length, totalAmount: 0, conversationCount: null, requestCount: rows.length, imageCount: 0,
+      dayTotals: [], coveredFrom: null, requests: rows.slice((page - 1) * pageSize, page * pageSize),
+    }))
+  }
+
+  it.each([[19, 0, 20, 1], [20, 0, 20, 2], [19, 1, 20, 2], [1999, 6, 50, 41]])('locates a request without a number after %i arrivals at index %i with page size %i', async (added, index, pageSize, page) => {
+    const rows = Array.from({ length: added + 7 }, (_, i) => ({ ...original, recordId: String(i) }))
+    const read = reader(rows)
+    const target = { ...rows[added + index]!, index, total: 7 }
+    const result = await findRecentRequestPage(read, { ...query, pageSize }, target, () => true)
+    expect(result).toMatchObject({ ok: true, data: { page, requests: expect.arrayContaining([rows[added + index]]) } })
+    expect(read).toHaveBeenCalledTimes(page === 1 ? 1 : 2)
+  })
+
+  it('narrows the search by time when the number of available records stays capped', async () => {
+    const rows = Array.from({ length: 5000 }, (_, i) => ({ ...original, recordId: String(i), occurredAt: new Date(Date.parse(original.occurredAt) - i * 1000).toISOString() }))
+    const read = reader(rows)
+    const target = { ...rows[3876]!, index: 0, total: rows.length }
+    expect(await findRecentRequestPage(read, query, target, () => true)).toMatchObject({ ok: true, data: { page: 194 } })
+    expect(read.mock.calls.length).toBeLessThanOrEqual(10)
+  })
+
+  it('stops a superseded lookup and bounds the search for a missing record among same-second requests', async () => {
+    const read = reader(Array.from({ length: 5000 }, (_, i) => ({ ...original, recordId: String(i) })))
+    const target = { ...original, recordId: 'missing', index: 0, total: 5000 }
+    await findRecentRequestPage(read, query, target, () => false)
+    expect(read).toHaveBeenCalledTimes(1)
+    read.mockClear()
+    expect(await findRecentRequestPage(read, query, target, () => true)).toMatchObject({ ok: true, data: { page: 1 } })
+    expect(read.mock.calls.length).toBeLessThanOrEqual(13)
   })
 })
 

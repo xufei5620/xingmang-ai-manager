@@ -266,23 +266,65 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     return pages
   }
 
-  async function readXmRange(lease: BillingLease, query: NewApiAccountUsageQuery, limit: number, initial?: NewApiAccountUsagePage): Promise<UsagePart> {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const first = attempt === 0 && initial ? initial : await readPage(lease, query)
-      if (!isCompletePage(first, 0, first.total, query.type)) continue
-      const pages = await readPages(lease, query, first, limit)
-      if (pages.some((page, index) => index > 0 && !isCompletePage(page, index, first.total, query.type))) continue
-      // 站点先计数再取页。两步之间写入会把旧记录挤到下一页，哪怕每页总数都一样。刚好一整页也要回头核对。
-      if (first.records.length === serverPageSize) {
-        const check = await readPage(lease, query)
-        if (check.total !== first.total || !isDeepStrictEqual(check.records, first.records)) continue
+  // 写入顺序和时间相差很远时，补读范围本身也可能达到站点的计数上限。按秒二分找出第 limit 笔
+  // 所在的那一秒：更晚的全取，同一秒的按站点顺序取到够为止。比较的 limit 最多 5,000，计数封顶不影响判断。
+  async function readXmBySecond(lease: BillingLease, query: NewApiAccountUsageQuery, limit: number, low: number, high: number): Promise<NewApiAccountUsageRecord[] | null> {
+    let later: NewApiAccountUsagePage | undefined
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2)
+      const page = await readPage(lease, { ...query, startTimestamp: middle })
+      if (!isCompletePage(page, 0, page.total, query.type)) return null
+      if (Math.max(page.total, page.records.length) >= limit) low = middle
+      else {
+        high = middle - 1
+        later = page
       }
-      const records = pages.flatMap((page) => page.records)
-      // 时间相同时保留站点给的先后，读到上限时也按时间留下较新的。
-      records.sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-      return { records: records.slice(0, limit), truncated: first.total > limit || records.length > limit }
     }
-    throw new Error('读用量的时候记录一直在变')
+    const newer = later ? (await readXmRange(lease, { ...query, startTimestamp: low + 1 }, limit, later))?.records : []
+    if (!newer || newer.length >= limit) return null
+    const same = await readXmRange(lease, { ...query, startTimestamp: low, endTimestamp: low }, limit - newer.length)
+    if (!same || newer.length + same.records.length !== limit) return null
+    return [...newer, ...same.records]
+  }
+
+  // 站点按写入顺序翻页，末页以外也可能有时间更晚的记录。只查比入选末笔更新的那段。
+  // 已读过的在这段里仍排在最前面，直接从第一笔没读过的位置往后补。同秒时先写的排在后面，不会挤进来。
+  async function keepNewestXmRows(lease: BillingLease, query: NewApiAccountUsageQuery, records: NewApiAccountUsageRecord[], limit: number) {
+    const boundary = records[limit - 1]!.createdAt
+    const startTimestamp = Math.floor(Date.parse(boundary) / 1000) + 1
+    if (query.endTimestamp === undefined || startTimestamp > query.endTimestamp) return records
+    const seen = records.findIndex((record) => record.createdAt === boundary)
+    const newer = { ...query, startTimestamp }
+    const index = Math.floor(seen / serverPageSize)
+    const first = await readPage(lease, newer, index + 1)
+    if (first.total < seen || !isCompletePage(first, index, first.total, query.type)) return null
+    if (first.total >= limit && first.total - seen > serverPageSize) return readXmBySecond(lease, query, limit, startTimestamp, query.endTimestamp)
+    const missing = first.records.slice(seen % serverPageSize)
+    for (let i = index + 1; i * serverPageSize < first.total; i += 1) {
+      const page = await readPage(lease, newer, i + 1)
+      if (!isCompletePage(page, i, first.total, query.type)) return null
+      missing.push(...page.records)
+    }
+    if (!missing.length) return records
+    return [...records, ...missing].sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+  }
+
+  async function readXmRange(lease: BillingLease, query: NewApiAccountUsageQuery, limit: number, initial?: NewApiAccountUsagePage) {
+    const first = initial ?? await readPage(lease, query)
+    if (!isCompletePage(first, 0, first.total, query.type)) return null
+    const pages = await readPages(lease, query, first, limit)
+    if (pages.some((page, index) => index > 0 && !isCompletePage(page, index, first.total, query.type))) return null
+    const records = pages.flatMap((page) => page.records)
+    const total = Math.max(first.total, records.length)
+    records.sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+    const newest = limit > 0 && total > records.length ? await keepNewestXmRows(lease, query, records, limit) : records
+    if (!newest) return null
+    // 站点先计数再取页。两步之间写入会把旧记录挤到下一页，哪怕每页总数都一样。刚好一整页也要回头核对。
+    if (first.records.length === serverPageSize) {
+      const check = await readPage(lease, query)
+      if (check.total !== first.total || !isDeepStrictEqual(check.records, first.records)) return null
+    }
+    return { records: newest.slice(0, limit), truncated: total > limit, total }
   }
 
   async function readNewest(lease: BillingLease, query: NewApiAccountUsageQuery): Promise<UsagePart> {
@@ -292,16 +334,29 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
       return { records: pages.flatMap((page) => page.records), truncated: first.total > maxRowsPerKind }
     }
     // 站点先记时间再写入，第一页不一定收齐了最新那一秒。按站点的时间把最近一分钟单独读，避免新用量让旧页反复失效。
-    if (first.records.length !== serverPageSize) return readXmRange(lease, query, maxRowsPerKind, first)
     const newest = Math.max(...first.records.map((record) => Date.parse(record.createdAt)))
     const cut = Math.floor(newest / 1000) - 60
-    if (!Number.isFinite(cut) || cut < (query.startTimestamp ?? 0)) {
-      return readXmRange(lease, query, maxRowsPerKind, first)
+    const split = first.records.length === serverPageSize && Number.isFinite(cut) && cut >= (query.startTimestamp ?? 0)
+    let seenRecent = first.records.filter((record) => Date.parse(record.createdAt) / 1000 > cut).length
+    let seenOlder = first.records.length - seenRecent
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (!split) {
+        const part = await readXmRange(lease, query, maxRowsPerKind, attempt === 0 ? first : undefined)
+        if (part) return part
+        continue
+      }
+      // 两段各自页数正确也可能拿到更早的快照。已经见过的记录只会增加，分段和合计都不能变少。
+      const recent = await readXmRange(lease, { ...query, startTimestamp: cut + 1 }, maxRowsPerKind)
+      if (!recent || recent.total < seenRecent) continue
+      if (recent.truncated) return recent
+      seenRecent = recent.total
+      const older = await readXmRange(lease, { ...query, endTimestamp: cut }, maxRowsPerKind - recent.records.length)
+      if (!older || older.total < seenOlder) continue
+      seenOlder = older.total
+      if (recent.total + older.total < first.total) continue
+      return { records: [...recent.records, ...older.records], truncated: older.truncated }
     }
-    const recent = await readXmRange(lease, { ...query, startTimestamp: cut + 1 }, maxRowsPerKind)
-    if (recent.truncated) return recent
-    const older = await readXmRange(lease, { ...query, endTimestamp: cut }, maxRowsPerKind - recent.records.length)
-    return { records: [...recent.records, ...older.records], truncated: older.truncated }
+    throw new Error('读用量的时候记录一直在变')
   }
 
   async function scan(lease: BillingLease, span: Span): Promise<Scan> {
@@ -386,8 +441,8 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   /** 记录多到列不全时，总数改问站点自己的统计，不拿列出来的那部分当全部。 */
   async function summarizeFromServer(lease: BillingLease, span: Span) {
     const unit = await quotaPerUnit(lease)
-    const { startTimestamp, endTimestamp: dayEnd } = spanSeconds(span)
-    const endTimestamp = Math.min(dayEnd, Math.floor(now() / 1000))
+    // 与明细用同一段完整的本地日期。电脑时钟慢时，截到当前秒会漏掉站点已记入的整点用量。
+    const { startTimestamp, endTimestamp } = spanSeconds(span)
     const days = new Map<string, number>()
     const models = new Map<string, number>()
     const hourly = span.from === span.to ? Array.from({ length: 24 }, () => 0) : null
@@ -436,6 +491,8 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   const service = {
     getOverview: (query: unknown) => run(async (lease) => {
       const span = parseBilling(() => readSpan(readObject(query, ['span']).span))
+      // 日历只能选到今天。主进程也要守住上限，避免向未来逐月请求站点统计。
+      if (lease.siteId === 'xm' && span.to > toLocalDay(new Date(now()))) rejectBilling('INVALID_INPUT')
       const [earliestDay, { rows, coveredFrom }] = await Promise.all([getEarliestDay(lease), getScan(lease, span)])
       const fromServer = coveredFrom !== null && lease.siteId === 'xm'
       return {
