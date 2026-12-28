@@ -22,6 +22,8 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.listProjects',
   'chat.updateProject',
   'chat.reselectProjectFolder',
+  'chat.getConversationStatus',
+  'chat.markConversationRead',
   'chat.getConversation',
   'chat.getFileChangeDiff',
   'chat.openFileChangeInSystemApp',
@@ -237,6 +239,16 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '用系统选择框给项目重新选文件夹，保留旧对话原来的位置。',
+  },
+  'chat.getConversationStatus': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按工具和关键词找对话，同时列出每家最急的一件和安装状态。读不到的状态单列为未知。',
+  },
+  'chat.markConversationRead': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按当前账号在本机记下看到哪一次回答。更新的回答仍算未读。',
   },
   'chat.getConversation': {
     sites: { xm: 'supported', api: 'supported' },

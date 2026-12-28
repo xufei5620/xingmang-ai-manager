@@ -238,7 +238,8 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
+  // `waitForFunction` 不等 async 判断的结果，要等一项写进去就同步看这一份。
+  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open, visit }) {
@@ -878,7 +879,7 @@ export default function register({ check, open, visit }) {
     await usage.click()
     await privacy.getByText('问题自动上报已关闭').waitFor()
     await privacy.getByRole('button', { name: '关闭', exact: true }).click()
-    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.shareUsageStatistics)
+    await page.waitForFunction(() => !window.fakeHost.settings().shareUsageStatistics)
     await reminder.waitFor({ state: 'detached' })
     assert.equal(await problemNotice(page).count(), 0)
     assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: true }], [{ shareUsageStatistics: false }]])
@@ -944,9 +945,9 @@ export default function register({ check, open, visit }) {
     const errors = privacy.getByRole('switch', { name: '自动发送错误报告' })
     const usage = privacy.getByRole('switch', { name: '匿名使用统计' })
     await errors.click()
-    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.sendErrorReports)
+    await page.waitForFunction(() => !window.fakeHost.settings().sendErrorReports)
     await usage.click()
-    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.shareUsageStatistics)
+    await page.waitForFunction(() => !window.fakeHost.settings().shareUsageStatistics)
     assert.equal(await privacy.getByText('正在保存隐私设置').count(), 1)
     await page.evaluate(() => window.fakeHost.release())
     await privacy.getByText('问题自动上报已关闭').waitFor()

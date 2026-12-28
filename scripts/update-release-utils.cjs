@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto')
 const { gunzipSync } = require('node:zlib')
 const {
   ARCHITECTURES: MACOS_ARCHITECTURES,
+  builderArtifactNames,
   releaseArtifactNames,
 } = require('./macos-artifact-names.cjs')
 const {
@@ -332,6 +333,10 @@ function parseLatestMetadata(text, metadataFile = 'latest.yml') {
   } catch {
     throw validationError('METADATA_YAML_INVALID', `${label} 不是有效且唯一键的 YAML`)
   }
+  return validateLatestMetadata(value, label)
+}
+
+function validateLatestMetadata(value, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw validationError('METADATA_SHAPE_INVALID', `${label} 顶层必须是对象`)
   }
@@ -436,6 +441,26 @@ function assertLinuxUpdateArchitectureInventory(metadata, metadataFile) {
 function assertUpdateManifestInventory(metadata, metadataFile) {
   if (metadataFile === 'latest-mac.yml') assertMacosUpdateArchitectureInventory(metadata)
   if (UPDATE_MANIFESTS.linux.includes(metadataFile)) assertLinuxUpdateArchitectureInventory(metadata, metadataFile)
+}
+
+// 两站可能停在不同年代的版本。旧 Mac 还有单架构清单和改用芯片名之前的 ZIP，
+// 这里核对平台，不把当前出包要求倒推到旧清单上。
+function assertReleaseManifestPlatform(metadata, name) {
+  const { version, primaryPath, files } = metadata
+  if (UPDATE_MANIFESTS.linux.includes(name)) return assertLinuxUpdateArchitectureInventory(metadata, name)
+  if (name === 'latest.yml' && files.length === 1 && primaryPath === `XingMang-AI-Manager-${version}-Setup.exe`) return
+  if (name === 'latest-mac.yml' && primaryPath.endsWith('.zip')) {
+    const allowed = new Set()
+    for (const arch of MACOS_ARCHITECTURES) {
+      for (const { zip, dmg } of [releaseArtifactNames(version, arch), builderArtifactNames(version, arch)]) {
+        allowed.add(zip)
+        allowed.add(dmg)
+      }
+      allowed.add(`XingMang-AI-Manager-${version}-${arch}-mac.zip`)
+    }
+    if (files.every(file => allowed.has(file.relativePath))) return
+  }
+  throw validationError('METADATA_PLATFORM_INVALID', `${name} 与安装包的平台不符`)
 }
 
 async function sha512File(filePath) {
@@ -1072,6 +1097,7 @@ module.exports = {
   UPDATE_MANIFEST_NAMES,
   assertBlockmap,
   assertLinuxUpdateArchitectureInventory,
+  assertReleaseManifestPlatform,
   assertRemoteReleaseIsOlder,
   compareReleaseVersions,
   normalizeUpdateBaseUrl,
@@ -1083,6 +1109,7 @@ module.exports = {
   resolvePackageUpdateUrl,
   resolveUpdateUrlForVersion,
   sha512File,
+  validateLatestMetadata,
   validateLocalLinuxRelease,
   validateLocalRelease,
   validateReleaseEnvironment,

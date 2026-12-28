@@ -24,6 +24,7 @@ import type {
   ChatHeldQuestion,
   ChatInteractionMode,
   ChatInteractiveResponseInput,
+  ChatMarkReadInput,
   ChatMessageAttachmentInput,
   ChatPermissionMode,
   ChatPlanDecision,
@@ -34,6 +35,7 @@ import type {
   ChatSendMessageInput,
   ChatStagedAttachmentDraft,
   ChatStartVoiceInputInput,
+  ChatStatusInput,
   ChatStopVoiceInputInput,
   ChatUpdateConversationInput,
   ChatUpdateConversationOptionsInput,
@@ -677,6 +679,31 @@ function validateReselectProjectFolder(args: readonly unknown[]): { readonly pro
   return { projectId: requireChatProjectId(obj.projectId) }
 }
 
+function validateGetConversationStatus(args: readonly unknown[]): ChatStatusInput | undefined {
+  const raw = optionalSingleArg(args)
+  if (raw === undefined) return undefined
+  const { providerId, query } = requirePlainObject(raw, ['providerId', 'query'], '对话状态查询参数')
+  if (query !== undefined && (typeof query !== 'string' || query.length > 200 || /[\u0000-\u001f\u007f-\u009f]/.test(query))) {
+    fail('对话搜索内容格式错误')
+  }
+  return {
+    ...(providerId !== undefined ? { providerId: requireProviderId(providerId) } : {}),
+    ...(query !== undefined ? { query } : {}),
+  }
+}
+
+function validateMarkConversationRead(args: readonly unknown[]): ChatMarkReadInput {
+  const { conversationId, answeredAt, readSessionId } = requirePlainObject(
+    requireSingleArg(args), ['conversationId', 'answeredAt', 'readSessionId'], '对话已读参数',
+  )
+  if (answeredAt !== null) {
+    if (typeof answeredAt !== 'string' || answeredAt.length !== 24) fail('回答时间格式错误')
+    const date = new Date(answeredAt)
+    if (!Number.isFinite(date.getTime()) || date.toISOString() !== answeredAt) fail('回答时间格式错误')
+  }
+  return { conversationId: requireIdentifier(conversationId, '对话标识'), answeredAt, readSessionId: requireIdentifier(readSessionId, '登录标记') }
+}
+
 function validateConversationIdOnly(args: readonly unknown[]): { readonly conversationId: string } {
   const obj = requirePlainObject(requireSingleArg(args), ['conversationId'], '对话参数')
   return { conversationId: requireIdentifier(obj.conversationId, '对话标识') }
@@ -1059,6 +1086,8 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.listProjects': validateListConversations,
   'xingmang-ui:chat.updateProject': validateUpdateProject,
   'xingmang-ui:chat.reselectProjectFolder': validateReselectProjectFolder,
+  'xingmang-ui:chat.getConversationStatus': validateGetConversationStatus,
+  'xingmang-ui:chat.markConversationRead': validateMarkConversationRead,
   'xingmang-ui:chat.getConversation': validateGetConversation,
   'xingmang-ui:chat.getFileChangeDiff': validateFileChangeRef,
   'xingmang-ui:chat.openFileChangeInSystemApp': validateFileChangeRef,

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apiKeyDigest, classifyBackupKey, ConfigBackupStore, resolveBackupIdTime, type ConfigBackupAccountContext } from './backups'
 import type { ProviderId } from './catalog'
@@ -446,6 +447,63 @@ describe('ConfigBackupStore', () => {
     const manifest = fs.readFileSync(path.join(userData, 'backups', created.id, 'manifest.json'), 'utf8')
     expect(manifest).not.toContain(secret)
     expect(JSON.stringify(store.list(accountB))).not.toContain(apiKeyDigest(secret))
+  })
+
+  it('hides the other site owner in backup lists and previews without rewriting the manifest', () => {
+    const { home, userData } = fixture()
+    const [, authPath] = providerConfigPaths('codex', fixtureProviderRoots(home))
+    const sample = 'backup-fixture'
+    writeConfig(authPath, JSON.stringify({ OPENAI_API_KEY: sample }))
+    const store = new ConfigBackupStore({ userDataDirectory: userData, homeDirectory: home })
+    const { id } = store.create('codex', 'manual', undefined, {
+      accountId: '["solov-api",7]', accountName: 'other@example.test', keyDigests: new Set([apiKeyDigest(sample)]),
+    })
+    const file = path.join(userData, 'backups', id, 'manifest.json')
+    const before = fs.readFileSync(file, 'utf8')
+    expect(before).toContain('other@example.test')
+    const current = { accountId: '["solov",7]', accountName: 'here', keyDigests: new Set<string>() }
+    for (const context of [current, null, undefined]) {
+      const expected = { valid: true, keyOwnership: 'other', keyAccountName: null }
+      expect(store.list(context)).toMatchObject([{ id, ...expected }])
+      expect(store.inspect(id, context)).toMatchObject(expected)
+    }
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+  })
+
+  it.each([
+    ['xm', 'solov', 'solov-api'],
+    ['api', 'solov-api', 'solov'],
+  ] as const)('only names owners from the %s package even when names and numbers coincide', (site, here, away) => {
+    const digest = apiKeyDigest('backup-fixture')
+    const accountName = 'same@example.test'
+    const current = { accountId: JSON.stringify([here, 7]), accountName, keyDigests: new Set<string>() }
+    const foreign = { digest, accountId: JSON.stringify([away, 7]), accountName }
+    const local = { digest, accountId: JSON.stringify([here, 8]), accountName }
+    for (const context of [current, null, undefined]) {
+      expect(classifyBackupKey(foreign, context, site)).toEqual({ keyOwnership: 'other', keyAccountName: null })
+      expect(classifyBackupKey(local, context, site)).toEqual({ keyOwnership: 'other', keyAccountName: accountName })
+    }
+    expect(classifyBackupKey(local, { ...current, accountId: foreign.accountId }, site).keyAccountName).toBeNull()
+    current.keyDigests.add(digest)
+    expect(classifyBackupKey(foreign, current, site)).toEqual({ keyOwnership: 'current', keyAccountName: null })
+  })
+
+  it('withholds backup names when an owner cannot be verified', () => {
+    const current = { accountId: '["solov",7]', accountName: 'here', keyDigests: new Set<string>() }
+    const record = { digest: apiKeyDigest('backup-fixture'), accountName: 'unverified' }
+    for (const accountId of [undefined, 'bad', '["other",1]', '["solov"]', '["solov","1"]', '["solov",0]',
+      '["solov",1,2]', '["solov",9007199254740992]', '["solov",1.5]']) {
+      expect(classifyBackupKey({ ...record, accountId }, current).keyAccountName).toBeNull()
+      expect(classifyBackupKey({ ...record, accountId }, null).keyAccountName).toBeNull()
+      expect(classifyBackupKey({ ...record, accountId: current.accountId }, { ...current, accountId: accountId ?? '' }).keyAccountName).toBeNull()
+    }
+  })
+
+  it('never names a different site in backup summaries with random inputs', () => {
+    fc.assert(fc.property(fc.integer({ min: 1 }), fc.string({ minLength: 1 }), (userId, accountName) => {
+      const record = { digest: apiKeyDigest('backup-fixture'), accountId: JSON.stringify(['solov-api', userId]), accountName }
+      expect(classifyBackupKey(record, null)).toEqual({ keyOwnership: 'other', keyAccountName: null })
+    }))
   })
 
   it('marks a key the signed-in account did not issue without naming an account', () => {

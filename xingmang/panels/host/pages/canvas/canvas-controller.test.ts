@@ -3,7 +3,7 @@ import type {
   CanvasAssetSummary, CanvasBoardDocument, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasGenerationOptions, CanvasOutput, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import { uiErr, uiOk, type UiResult } from '../../../../core/common'
-import { restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
+import { redo, restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
 import { addNodes, createNode, removeNodes } from '../../../pages/canvas/board/board-model'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import type { ToastMessage } from '../../../ui/Toast'
@@ -135,7 +135,7 @@ function createFakeCanvas() {
     useTemplate: vi.fn<CanvasDomainService['useTemplate']>(async () => uiOk(snapshot(addProject('模板')))),
     saveTemplate: vi.fn<CanvasDomainService['saveTemplate']>(async ({ name }) => uiOk({ templateId: nextId('template'), origin: 'mine' as const, title: name })),
     deleteTemplate: vi.fn<CanvasDomainService['deleteTemplate']>(async () => uiOk(null)),
-    listPrompts: vi.fn<CanvasDomainService['listPrompts']>(async () => uiOk([])),
+    listPrompts: vi.fn<CanvasDomainService['listPrompts']>(async () => uiOk({ prompts: [] })),
     savePrompt: vi.fn<CanvasDomainService['savePrompt']>(async () => uiErr('READ_FAILED', '')),
     setPromptFavorite: vi.fn<CanvasDomainService['setPromptFavorite']>(async () => uiOk(null)),
     deletePrompt: vi.fn<CanvasDomainService['deletePrompt']>(async () => uiOk(null)),
@@ -1039,15 +1039,66 @@ describe('canvas controller, boards', () => {
     expect(toasts).toHaveLength(shown)
   })
 
+  it('keeps undo on the importing board safe through overlapping pastes and a failed import', async () => {
+    const { fake, controller, nodes } = await open()
+    const [first, second] = [fake.addProject('甲'), fake.addProject('乙')]
+    const paste = (name: string) => controller.board.importPictures([new File(['x'], name, { type: 'image/png' })], { x: 0, y: 0 })
+    controller.board.open(first)
+    await settleWork()
+    await paste('原图.png')
+    let refuse: () => void = () => undefined
+    fake.service.importPictureBytes.mockImplementationOnce(() => new Promise((resolve) => {
+      refuse = () => resolve(uiErr('PICTURE_UNSUPPORTED', '图片打不开。'))
+    }))
+    const pending = paste('损坏.png')
+    await settleWork()
+    await paste('后来.png')
+    controller.board.update(undo)
+    expect(nodes().map(({ title }) => title)).toEqual(['原图.png', '后来.png'])
+
+    controller.board.open(second)
+    await settleWork()
+    await paste('乙.png')
+    controller.board.update(undo)
+    expect(nodes()).toHaveLength(0)
+    controller.board.open(first)
+    controller.board.update(undo)
+    expect(nodes()).toHaveLength(2)
+    refuse()
+    await pending
+    controller.board.update(undo)
+    expect(nodes().map(({ title }) => title)).toEqual(['原图.png'])
+    controller.board.update(redo)
+    expect(nodes()).toHaveLength(2)
+  })
+
+  it('keeps an import started before a switch on its original board and undoes the batch together', async () => {
+    const { fake, controller, nodes } = await open()
+    const [first, second] = [fake.addProject('甲'), fake.addProject('乙')]
+    controller.board.open(first)
+    await settleWork()
+    const files = ['一.png', '二.png'].map((name) => new File(['x'], name, { type: 'image/png' }))
+    const pending = controller.board.importPictures(files, { x: 0, y: 0 })
+    controller.board.open(second)
+    await pending
+    await settleWork()
+    expect(shown(controller)).toEqual(['board', second])
+    expect(nodes()).toHaveLength(0)
+    controller.board.open(first)
+    expect(nodes()).toHaveLength(2)
+    controller.board.update(undo)
+    expect(nodes()).toHaveLength(0)
+  })
+
   describe('while an earlier board is still being read', () => {
     /** 「慢」点了还没读完，「快」早就打开过。 */
-    async function slowBoard() {
+    async function slowBoard(from: 'all' | 'board' = 'all') {
       const opened = await open()
       const { fake, controller } = opened
       const [slow, quick] = [fake.addProject('慢'), fake.addProject('快')]
       controller.board.open(quick)
       await settleWork()
-      controller.open('all')
+      if (from === 'all') controller.open('all')
       let answer: () => void = () => undefined
       const read = fake.service.openProject.getMockImplementation()!
       fake.service.openProject.mockImplementationOnce(async (input) => {
@@ -1075,6 +1126,32 @@ describe('canvas controller, boards', () => {
       controller.open('assets')
       await finish()
       expect(controller.getState().section).toBe('assets')
+    })
+
+    it('cancels a pending switch even when returning to the original page before the read ends', async () => {
+      const { controller, quick, finish } = await slowBoard('board')
+      const key = controller.getState().board!.key
+      expect(controller.board.canPaste(key)).toBe(false)
+      controller.open('all')
+      controller.open('board')
+      expect(controller.board.canPaste(key)).toBe(true)
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+    })
+
+    it('accepts a fresh paste after an open fails and rejects a stale board after a switch', async () => {
+      const { controller, quick, slow, finish } = await slowBoard('board')
+      const key = controller.getState().board!.key
+      controller.board.open('missing')
+      expect(controller.board.canPaste(key)).toBe(false)
+      await settleWork()
+      expect(controller.board.canPaste(key)).toBe(true)
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+      controller.board.open(slow)
+      await settleWork()
+      expect(controller.board.canPaste(key)).toBe(false)
+      expect(controller.board.canPaste(controller.getState().board!.key)).toBe(true)
     })
 
     it('stays on the board a picture was just put on', async () => {
@@ -1627,13 +1704,26 @@ describe('canvas controller, paid work on a board', () => {
     expect(nodes()).toEqual([expect.objectContaining({ state: 'running', operationId: fake.turns[0].outputs[0].outputId })])
   })
 
-  it('stores the board before paying and does not pay when that fails', async () => {
+  it.each(['没有存上，请看看硬盘空间，再试一次。', '画布没有存上，备份正被占用。'])('does not pay and shows the actual save failure: %s', async (reason) => {
     const { fake, texts, controller } = await openWithBoard()
     controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 })], []) }))
-    fake.service.saveProject.mockResolvedValue(uiErr('WRITE_FAILED', '没有存上'))
+    fake.service.saveProject.mockResolvedValue(uiErr('WRITE_FAILED', reason))
     await controller.board.generate(draw)
     expect(fake.service.generateImages).not.toHaveBeenCalled()
-    expect(texts()).toEqual(['画布没有存上，先不生成。请看看硬盘空间，再试一次。'])
+    expect(texts()).toEqual([reason + '这次没有生成。'])
+  })
+
+  it('offers to save an unlisted result without sending another generation request', async () => {
+    const { fake, controller, toasts } = await openWithBoard()
+    await controller.board.generate(draw)
+    const customerMessage = '图片已生成，暂时没有列入「我的素材」。图片清单的备份正被占用。'
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'made', customerMessage })
+    expect(toasts.at(-1)).toMatchObject({ text: customerMessage, actionLabel: '保存图片' })
+    expect(fake.service.exportPictures).not.toHaveBeenCalled()
+    toasts.at(-1)!.onAction!()
+    await settleWork()
+    expect(fake.service.exportPictures).toHaveBeenCalledWith({ assetIds: ['made'] })
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
   it('puts the picture in its place in its own shape, also after an undo', async () => {

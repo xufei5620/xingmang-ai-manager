@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import type { ExternalClientStatus } from '../external-client-contract'
+import type { SystemService, SystemSnapshot } from '../system-service'
 import type { AgentToolId } from '../ui-bridge/core/agents-contract'
-import { buildAgentsSnapshot, cliUpdateTarget, describeLocation, type AgentToolFacts } from './tool-facts'
+import type { ChatProviderAvailability, ChatProviderCatalogSnapshot } from '../ui-bridge/core/chat-contract'
+import { buildAgentsSnapshot, cliUpdateTarget, describeLocation, readChatToolInstallations, type AgentToolFacts } from './tool-facts'
 
 const home = 'C:\\Users\\zhang'
 
@@ -33,6 +36,131 @@ function tool(id: AgentToolId, given: AgentToolFacts, platform: NodeJS.Platform 
   const snapshot = buildAgentsSnapshot(given, { operations: new Map(), needsRestart: new Set(), homeDirectory: home, platform, accountLabel: '当前账号' })
   return snapshot.tools.find((entry) => entry.id === id)
 }
+
+describe('chat tool installations', () => {
+  function catalog(entries: Record<string, ChatProviderAvailability>) {
+    const providers = Object.entries(entries).map(([id, availability]) => ({ id, availability }))
+    return { providers } as unknown as ChatProviderCatalogSnapshot
+  }
+
+  function system() {
+    return {
+      recentScan: vi.fn<SystemService['recentScan']>(() => null),
+      cachedScan: vi.fn<SystemService['cachedScan']>(async () => null),
+      getLastExternalClients: vi.fn<SystemService['getLastExternalClients']>(() => null),
+      cachedExternalClients: vi.fn<SystemService['cachedExternalClients']>(async () => []),
+    }
+  }
+
+  function scan(overrides?: Parameters<typeof facts>[0]) {
+    return facts(overrides).system as SystemSnapshot
+  }
+
+  function claudeDesktop(installed: boolean, detectionError: string | null = null) {
+    return { tool: 'claudeDesktop', installed, detectionError } as ExternalClientStatus
+  }
+
+  const unknown = ['codex', 'claude', 'dsh'].map(providerId => ({ providerId, installed: null, desktopInstalled: null }))
+
+  it('reports the CLI and desktop independently and prefers in-memory detections over disk', async () => {
+    const service = system()
+    service.recentScan.mockResolvedValue(scan({ clis: { claude: cli({ installed: false }) } }))
+    service.getLastExternalClients.mockReturnValue([claudeDesktop(true)])
+    expect(await readChatToolInstallations(service, catalog({ dsh: 'ready' }), 'win32')).toEqual([
+      { providerId: 'codex', installed: true, desktopInstalled: false },
+      { providerId: 'claude', installed: false, desktopInstalled: true },
+      { providerId: 'dsh', installed: true, desktopInstalled: null },
+    ])
+    expect(service.cachedScan).not.toHaveBeenCalled()
+    expect(service.cachedExternalClients).not.toHaveBeenCalled()
+  })
+
+  it('reads only offline cache entries when there are no in-memory detections', async () => {
+    const service = system()
+    service.cachedScan.mockResolvedValue(scan({
+      clis: { codex: cli({ unrecognizedInstall: true }) }, codexDesktop: { installed: true },
+    }))
+    service.cachedExternalClients.mockResolvedValue([claudeDesktop(false)])
+    expect(await readChatToolInstallations(service, catalog({ dsh: 'not-installed' }), 'darwin')).toEqual([
+      { providerId: 'codex', installed: false, desktopInstalled: true },
+      { providerId: 'claude', installed: true, desktopInstalled: false },
+      { providerId: 'dsh', installed: false, desktopInstalled: null },
+    ])
+    expect(service.cachedScan).toHaveBeenCalledWith({ startScan: false })
+  })
+
+  it('prefers live detections over the catalog and explicit catalog evidence over stale disk results', async () => {
+    const service = system()
+    const providers = catalog({ codex: 'not-installed', claude: 'ready' })
+    const snapshot = scan({ clis: { claude: cli({ installed: false }) } })
+    service.recentScan.mockResolvedValueOnce(snapshot)
+    service.cachedScan.mockResolvedValue({ ...snapshot, cachedAt: '2026-12-01T00:00:00.000Z' })
+    const live = await readChatToolInstallations(service, providers, 'win32')
+    expect(live.map(item => item.installed)).toEqual([true, false, null])
+    const stale = await readChatToolInstallations(service, providers, 'win32')
+    expect(stale.map(item => item.installed)).toEqual([false, true, null])
+  })
+
+  it('does not infer absence from missing snapshots, failed probes or unavailable providers', async () => {
+    expect(await readChatToolInstallations(undefined, null, 'win32')).toEqual(unknown)
+    expect(await readChatToolInstallations(system(), null, 'win32')).toEqual(unknown)
+    const service = system()
+    service.recentScan.mockResolvedValue(scan({
+      clis: { codex: cli({ installed: false, detectionFailed: true }), claude: undefined },
+      codexDesktop: { installed: false, detectionFailed: true },
+    }))
+    service.getLastExternalClients.mockReturnValue([claudeDesktop(false, 'failed')])
+    const providers = catalog({ codex: 'not-configured', claude: 'unsupported-on-platform', dsh: 'unavailable' })
+    expect(await readChatToolInstallations(service, providers, 'win32')).toEqual(unknown)
+  })
+
+  it('takes explicit CLI evidence from the catalog and ignores unsupported desktops on Linux', async () => {
+    const service = system()
+    service.cachedScan.mockResolvedValue(scan({ clis: { codex: undefined, claude: undefined } }))
+    const providers = catalog({ codex: 'ready', claude: 'not-installed', other: 'ready' })
+    expect(await readChatToolInstallations(service, providers, 'linux')).toEqual([
+      { providerId: 'codex', installed: true, desktopInstalled: null },
+      { providerId: 'claude', installed: false, desktopInstalled: null },
+      unknown[2],
+    ])
+    expect(service.getLastExternalClients).not.toHaveBeenCalled()
+    expect(service.cachedExternalClients).not.toHaveBeenCalled()
+  })
+
+  it('keeps completed desktop and catalog facts when a scan is slow and later rejects', async () => {
+    vi.useFakeTimers()
+    try {
+      const service = system()
+      let rejectScan!: (error: Error) => void
+      service.recentScan.mockReturnValue(new Promise<SystemSnapshot>((_, reject) => { rejectScan = reject }))
+      service.cachedExternalClients.mockResolvedValue([claudeDesktop(true)])
+      const done = vi.fn()
+      void readChatToolInstallations(service, catalog({ codex: 'ready' }), 'win32').then(done)
+      await vi.advanceTimersByTimeAsync(35)
+      expect(done).toHaveBeenCalledWith([
+        { providerId: 'codex', installed: true, desktopInstalled: null },
+        { providerId: 'claude', installed: null, desktopInstalled: true },
+        unknown[2],
+      ])
+      rejectScan(new Error('late scan failure'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retains the system result if the external client cache fails', async () => {
+    const service = system()
+    service.recentScan.mockResolvedValue(scan())
+    service.cachedExternalClients.mockRejectedValue(new Error('cache failed'))
+    expect(await readChatToolInstallations(service, null, 'win32')).toEqual([
+      { providerId: 'codex', installed: true, desktopInstalled: false },
+      { providerId: 'claude', installed: true, desktopInstalled: null },
+      unknown[2],
+    ])
+  })
+})
 
 describe('agent tool facts', () => {
   it('keeps "not checked yet", "could not tell", and "not installed" apart', () => {

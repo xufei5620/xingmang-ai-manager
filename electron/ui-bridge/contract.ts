@@ -14,6 +14,8 @@ export type * from './core/chat-contract'
 export interface UiWindowState {
   readonly platform: UiPlatformId
   readonly maximized: boolean
+  /** 缺省为非全屏，与最大化分别判断。 */
+  readonly fullScreen?: boolean
   readonly theme: 'light' | 'dark'
   /** 客户选的外观；theme 是现在实际显示的那一种。 */
   readonly themeChoice: UiThemeChoice
@@ -145,6 +147,8 @@ export const uiBridgeInvokeChannels = {
   chatListProjects: 'xingmang-ui:chat.listProjects',
   chatUpdateProject: 'xingmang-ui:chat.updateProject',
   chatReselectProjectFolder: 'xingmang-ui:chat.reselectProjectFolder',
+  chatGetConversationStatus: 'xingmang-ui:chat.getConversationStatus',
+  chatMarkConversationRead: 'xingmang-ui:chat.markConversationRead',
   chatGetConversation: 'xingmang-ui:chat.getConversation',
   chatGetFileChangeDiff: 'xingmang-ui:chat.getFileChangeDiff',
   chatOpenFileChangeInSystemApp: 'xingmang-ui:chat.openFileChangeInSystemApp',

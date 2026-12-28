@@ -18,6 +18,8 @@ scripts/cos-transfer-retry.test.cjs
 scripts/electron-zip-checksums.test.cjs
 scripts/patch-builder-fetch-compat.test.cjs
 scripts/quality-main-alert.test.cjs
+scripts/release-sites-workflow.test.cjs
+scripts/release-sites.test.cjs
 scripts/self-check.test.cjs
 scripts/sync-antigravity-cli-cos.test.cjs
 scripts/sync-antigravity-desktop-cos.test.cjs

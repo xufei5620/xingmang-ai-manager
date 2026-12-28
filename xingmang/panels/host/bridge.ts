@@ -10,6 +10,8 @@ import type {
 export interface UiWindowState {
   readonly platform: UiPlatformId
   readonly maximized: boolean
+  /** 缺省为非全屏，与最大化分别判断。 */
+  readonly fullScreen?: boolean
   readonly theme: 'light' | 'dark'
   /** 客户选的外观；theme 是现在实际显示的那一种。 */
   readonly themeChoice: UiThemeChoice

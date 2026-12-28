@@ -1196,6 +1196,8 @@ export type ChatForkToCliResult =
     }
 
 export type ChatDomainEvent =
+  /** 只通知重新读这一条所在的列表，不携带工具的会话编号、问题或回答。 */
+  | { readonly type: 'conversation-status-changed'; readonly sessionRevision: number; readonly conversationId: string }
   | { readonly type: 'providers-changed'; readonly sessionRevision: number; readonly snapshot: ChatProviderCatalogSnapshot }
   | { readonly type: 'default-provider-changed'; readonly sessionRevision: number; readonly snapshot: ChatDefaultProviderSnapshot }
   | { readonly type: 'defaults-changed'; readonly sessionRevision: number; readonly defaults: ChatConversationDefaultsSnapshot }
@@ -1436,11 +1438,102 @@ export interface ChatDomainService {
   subscribe(listener: (event: ChatDomainEvent) => void): UiUnsubscribe
 }
 
-/** 只在主窗口的对话列表提供项目分组。内部托管的对话不进入这个列表。 */
+export interface ChatStatusInput {
+  readonly providerId?: string
+  /** 只匹配标题、列表摘要和文件夹显示名，不打开对话正文。 */
+  readonly query?: string
+}
+
+export interface ChatMarkReadInput {
+  readonly conversationId: string
+  /** 从该条状态原样带回，重新登录后旧标记失效。 */
+  readonly readSessionId: string
+  /** 原样带回看到的那一版。期间又有回答时不清掉新提示。 */
+  readonly answeredAt: string | null
+}
+
+export interface ChatConversationStatus {
+  readonly conversationId: string
+  readonly readSessionId: string
+  readonly providerId: string
+  /** 只认该工具对这一条的占用证据。未知时不要显示占用标记。 */
+  readonly nativeState: 'open' | 'closed' | 'unknown'
+  /** 只打开应用首页不算能打开这条对话。 */
+  readonly canOpenInNativeApp: boolean
+  readonly readAt: string | null
+  readonly answeredAt: string | null
+  /** null 表示读不到，不能当作已读。 */
+  readonly unread: boolean | null
+}
+
+export interface ChatToolInstallation {
+  readonly providerId: string
+  /** null 表示没有可靠的检测结果。 */
+  readonly installed: boolean | null
+  readonly desktopInstalled: boolean | null
+}
+
+export interface ChatToolStatus extends ChatToolInstallation {
+  readonly attention: {
+    readonly conversationId: string
+    readonly kind: 'pending' | 'unfinished' | 'running'
+  } | null
+}
+
+export interface ChatStatusSnapshot {
+  readonly items: readonly ChatConversationStatus[]
+  /** 每家最急的一条不受搜索条件影响。 */
+  readonly tools: readonly ChatToolStatus[]
+}
+
+type StatusRecord = ChatConversationStatus & Pick<ChatConversationSummary,
+  'title' | 'updatedAt' | 'projectFolder' | 'lastMessagePreview' | 'runState' | 'lastStopReason' | 'hasPendingRequest'>
+
+/** 工具可以只报告结束，没有留下可以查看的回答。 */
+export function hasCompletedChatAnswer(message: ChatMessageRecord, changes?: ChatTurnFileChanges): boolean {
+  return message.role === 'assistant' && message.status === 'completed' && (
+    !!message.content.trim() || !!message.attachments?.length
+    || [message.fileChanges, changes].some(files => files?.turnId === message.turnId && files.items.length > 0)
+  )
+}
+
+function attentionKind(record: StatusRecord): NonNullable<ChatToolStatus['attention']>['kind'] | null {
+  if (record.hasPendingRequest || record.runState === 'awaiting-answer') return 'pending'
+  if (record.runState === 'running' || record.runState === 'stopping') return 'running'
+  if (record.runState === 'failed' || (record.lastStopReason && record.lastStopReason !== 'user-stopped')) return 'unfinished'
+  return null
+}
+
+/** 预览与主程序都从完整列表选出每家最急的一件，同级取最近的一条。 */
+export function buildChatStatus(
+  records: readonly StatusRecord[],
+  installations: readonly ChatToolInstallation[],
+  { providerId, query }: ChatStatusInput,
+): ChatStatusSnapshot {
+  const priority = { pending: 3, unfinished: 2, running: 1 }
+  const attention = new Map<string, NonNullable<ChatToolStatus['attention']>>()
+  const needle = query?.trim().toLowerCase()
+  const items: ChatConversationStatus[] = []
+  for (const record of [...records].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))) {
+    const { conversationId, readSessionId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread } = record
+    const kind = attentionKind(record)
+    const previous = attention.get(record.providerId)
+    if (kind && (!previous || priority[kind] > priority[previous.kind])) attention.set(record.providerId, { conversationId, kind })
+    if (providerId !== undefined && providerId !== record.providerId) continue
+    if (needle && ![record.title, record.lastMessagePreview, record.projectFolder.displayName]
+      .some(value => value?.toLowerCase().includes(needle))) continue
+    items.push({ conversationId, providerId: record.providerId, readSessionId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread })
+  }
+  return { items, tools: installations.map(tool => ({ ...tool, attention: attention.get(tool.providerId) ?? null })) }
+}
+
+/** 只在主窗口提供项目和对话状态。内部托管的对话不进入这个列表。 */
 export interface ChatBridgeService extends ChatDomainService {
   listProjects(input?: ChatListProjectsInput): Promise<UiResult<ChatProjectListPage, ChatErrorCode>>
   /** 改名各工具共用，传 null 恢复文件夹名。移除只隐藏当前工具的项目，不删除对话。 */
   updateProject(input: ChatUpdateProjectInput): Promise<UiResult<{ readonly updated: true }, ChatErrorCode>>
   /** 只用系统选择框确认新目录。返回的临时选择可交给新对话，旧对话的目录和授权均不变。 */
   reselectProjectFolder(input: { readonly projectId: string }): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
+  getConversationStatus(input?: ChatStatusInput): Promise<UiResult<ChatStatusSnapshot, ChatErrorCode>>
+  markConversationRead(input: ChatMarkReadInput): Promise<UiResult<{ readonly marked: boolean }, ChatErrorCode>>
 }

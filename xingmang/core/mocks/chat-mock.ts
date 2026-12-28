@@ -2,6 +2,8 @@ import {
   applyChatProjectUpdate,
   buildChatProjectPage,
   groupChatProjects,
+  buildChatStatus,
+  hasCompletedChatAnswer,
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
   CHAT_CONVERSATION_TITLE_MAX_LENGTH,
   CHAT_FILE_CHANGE_SCAN_LIMITS,
@@ -23,6 +25,7 @@ import {
   type ChatConversationDetail,
   type ChatConversationDefaultsSnapshot,
   type ChatConversationListPage,
+  type ChatConversationStatus,
   type ChatConversationSummary,
   type ChatCreateConversationInput,
   type ChatDefaultProviderSnapshot,
@@ -74,6 +77,7 @@ import {
   type ChatStopTurnResult,
   type ChatStopVoiceInputInput,
   type ChatStopVoiceInputResult,
+  type ChatToolInstallation,
   type ChatTurnFileChanges,
   type ChatTurnStopReason,
   type ChatUpdateConversationOptionsInput,
@@ -142,6 +146,8 @@ interface StagedProjectFolderState {
 
 interface MutableConversationState {
   detail: ChatConversationDetail
+  readAt?: string
+  answeredAt?: string
 }
 
 interface StoredProviderDefaults {
@@ -170,6 +176,7 @@ interface ActiveTurnHandle {
 }
 
 const CONSERVATIVE_MAX_PERMISSION: ChatPermissionMode = 'ask'
+const STATUS_PROVIDERS = ['codex', 'claude', CHAT_BUILTIN_DEFAULT_PROVIDER_ID]
 
 const DEFAULT_PROJECT_FOLDER: ChatProjectFolderRef = {
   folderId: 'workspace-default',
@@ -744,6 +751,36 @@ function toSummary(detail: ChatConversationDetail): ChatConversationSummary {
     ...summary
   } = detail
   return summary
+}
+
+function mockPreview(text: string): string | undefined {
+  const line = text.replace(/\s+/g, ' ').trim()
+  if (!line || SENSITIVE_DISPLAY_PREFIX_PATTERN.test(line)) return undefined
+  return line.length > 80 ? line.slice(0, 79).replace(/[\ud800-\udbff]$/, '') + '…' : line
+}
+
+function indexSeedMessages(entry: MutableConversationState): void {
+  // 只有预置记录没有结束事件。正常回答按实际完成时刻记，不能把开始流式输出的时刻当成回答时间。
+  const latest = [...entry.detail.messages].reverse().filter(message => message.status === 'completed')
+  entry.answeredAt = latest.find(message => hasCompletedChatAnswer(message))?.createdAt
+  const last = latest.find(message => message.role === 'assistant' || message.role === 'user')
+  entry.detail = { ...entry.detail, lastMessagePreview: last && mockPreview(last.content) }
+}
+
+function latestReceiptTime({ readAt = '', answeredAt = '' }: MutableConversationState): string {
+  return readAt > answeredAt ? readAt : answeredAt
+}
+
+function recordAnswer(entry: MutableConversationState, completedAt: string): void {
+  // 预览时钟可以固定，两次回答不能让同一份旧回执生效。
+  const previous = latestReceiptTime(entry)
+  entry.answeredAt = completedAt > previous ? completedAt : new Date(Date.parse(previous) + 1).toISOString()
+}
+
+function validAnswerTime(value: unknown): boolean {
+  if (value === null) return true
+  return typeof value === 'string' && value.length === 24 && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString() === value
 }
 
 function scopedId(base: string, sessionRevision: number): string {
@@ -1657,6 +1694,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
 
     if (scenario !== 'unauthenticated' && lease) {
       for (const item of buildSeedConversations(scenario, lease, providers, nowIso())) {
+        indexSeedMessages(item)
         conversations.set(item.detail.conversationId, item)
       }
       if (scenario === 'stale-defaults') {
@@ -2751,6 +2789,66 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       return selection
     },
 
+    async getConversationStatus(input = {}) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      if (!isPlainObjectMap(input) || Object.keys(input).some(field => field !== 'providerId' && field !== 'query')
+        || (input.query !== undefined && (typeof input.query !== 'string' || input.query.length > 200 || /[\u0000-\u001f\u007f-\u009f]/.test(input.query)))
+        || (input.providerId !== undefined && (typeof input.providerId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,63}$/i.test(input.providerId)
+          || input.providerId.includes('..')))) return uiErr('INVALID_INPUT', '请检查对话状态查询参数。')
+      if (input.providerId !== undefined && !STATUS_PROVIDERS.includes(input.providerId)) return uiErr('UNSUPPORTED', '暂不支持这个工具。')
+      const catalog = currentCatalog()
+      const tools: ChatToolInstallation[] = STATUS_PROVIDERS.map(providerId => {
+        const provider = catalog.find(item => item.id === providerId)
+        const availability = provider?.availability
+        return {
+          providerId,
+          installed: availability === 'ready' ? true : availability === 'not-installed' ? false : null,
+          desktopInstalled: providerId === 'dsh' || reader.getPlatform() === 'linux'
+            ? null : provider?.nativeAppAccess.canOpenNativeDesktopApp ?? null,
+        }
+      })
+      const records = []
+      for (const entry of conversations.values()) {
+        const { owner, providerId, activeTurnId, runState } = entry.detail
+        if (owner.siteId !== lease.siteId || owner.userId !== lease.userId) continue
+        const tool = tools.find(item => item.providerId === providerId)
+        if (!tool) continue
+        const { readAt = null, answeredAt = null } = entry
+        const codex = providerId === 'codex'
+        const nativeState: ChatConversationStatus['nativeState'] = codex && activeTurnId ? 'closed' : 'unknown'
+        records.push({
+          ...toSummary(entry.detail),
+          readSessionId: `preview-${lease.sessionRevision}`,
+          nativeState,
+          canOpenInNativeApp: codex && tool.desktopInstalled === true && !!answeredAt && !activeTurnId && runState === 'idle',
+          readAt, answeredAt, unread: answeredAt !== null && (readAt === null || answeredAt > readAt),
+        })
+      }
+      return uiOk(buildChatStatus(records, tools, input))
+    },
+
+    async markConversationRead(input) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      if (!isPlainObjectMap(input) || Object.keys(input).some(field => !['conversationId', 'answeredAt', 'readSessionId'].includes(field))
+        || typeof input.readSessionId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,127}$/i.test(input.readSessionId)
+        || typeof input.conversationId !== 'string' || !/^[a-z0-9][a-z0-9._:@-]{0,127}$/i.test(input.conversationId)
+        || input.conversationId.includes('..') || !validAnswerTime(input.answeredAt)) return uiErr('INVALID_INPUT', '请检查对话已读参数。')
+      const { conversationId, answeredAt } = input
+      if (input.readSessionId !== `preview-${lease.sessionRevision}`) return uiErr('ACCOUNT_SWITCHED', '登录状态已变化，请重新查看对话。')
+      const lookup = resolveOwnedConversation(conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const { entry } = lookup
+      if (!STATUS_PROVIDERS.includes(entry.detail.providerId)) return uiErr('UNSUPPORTED', '暂不支持这个工具。')
+      if ((entry.answeredAt ?? null) !== answeredAt) return uiOk({ marked: false })
+      const previous = latestReceiptTime(entry)
+      const now = nowIso()
+      entry.readAt = now > previous ? now : previous
+      emit({ type: 'conversation-status-changed', sessionRevision: lease.sessionRevision, conversationId })
+      return uiOk({ marked: true })
+    },
+
     async listConversations(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
@@ -3446,6 +3544,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         fastMode: fastCheck.fastMode,
         contextUsage: switchedContextUsage,
         updatedAt: timestamp,
+        lastMessagePreview: mockPreview(userMessage.content),
         messages: [...entry.detail.messages, userMessage],
       }
 
@@ -3730,6 +3829,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           createdAt: doneAt,
           status: 'completed',
         }
+        if (hasCompletedChatAnswer(assistantMessage)) recordAnswer(entry, doneAt)
         const withoutStreaming = entry.detail.messages.filter((m) => m.messageId !== assistantId)
         const modelUnchanged = entry.detail.modelId === modelCheck.modelId
         const finalContext = modelUnchanged ? nextContext : entry.detail.contextUsage
@@ -3740,6 +3840,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           activeTurnId: null,
           contextUsage: finalContext,
           updatedAt: doneAt,
+          lastMessagePreview: mockPreview(assistantMessage.content),
           messages: [...withoutStreaming, assistantMessage],
         }
         emitSequence(rev, [
@@ -4019,6 +4120,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               createdAt: timestamp,
               status: 'completed',
             }
+        if (hasCompletedChatAnswer(completedPlanMessage)) recordAnswer(entry, timestamp)
         seededTurnFileChanges.delete(entry.detail.conversationId)
         entry.detail = {
           ...entry.detail,
@@ -4027,6 +4129,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           hasPendingRequest: false,
           pendingRequest: null,
           updatedAt: timestamp,
+          lastMessagePreview: mockPreview(completedPlanMessage.content),
           messages: existingAssistant ? updatedMessages : [...updatedMessages, completedPlanMessage],
         }
         emitSequence(rev, [
@@ -4091,6 +4194,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         status: 'completed',
       }
 
+      if (hasCompletedChatAnswer(assistantMessage)) recordAnswer(entry, timestamp)
       const prevCtx = entry.detail.contextUsage
       const contextChanged = prevCtx.status === 'unknown' && prevCtx.reason === 'before-first-reply'
       const targetProvider = findProvider(entry.detail.providerId)
@@ -4108,6 +4212,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         pendingRequest: null,
         contextUsage: nextContextUsage,
         updatedAt: timestamp,
+        lastMessagePreview: mockPreview(assistantMessage.content),
         messages: [...entry.detail.messages, assistantMessage],
       }
 
@@ -4825,6 +4930,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         messages: [...messages],
         updatedAt: nowIso(),
       }
+      indexSeedMessages(entry)
       if (fileDiffs) {
         const diffMap = new Map<string, SeededFileDiffEntry>()
         for (const [changeId, val] of Object.entries(fileDiffs)) {
