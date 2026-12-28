@@ -56,15 +56,18 @@ export function progressChange(target: AgentToolTarget, channel: string, payload
   if (channel === 'desktop:codex-install-progress') return target.kind === 'codex-desktop' ? phaseChange(payload.phase, payload.percent) : null
   if (channel === 'external-clients:install-progress') {
     if (target.kind !== 'external' || payload.tool !== target.tool) return null
+    // winget 接手后没有可以单独中断的下载。换回自己下载时，同一张卡片要重新允许取消。
+    if (payload.phase === 'downloading' && payload.cancellable === false) return phaseChange('installing', null)
     const change = phaseChange(payload.phase, payload.percent)
-    if (target.tool === 'claudeDesktop' && payload.switchedToOfficial === true && payload.phase === 'downloading'
-      && typeof change?.percent === 'number') return { ...change, step: 'official-download' }
+    if (target.tool === 'claudeDesktop' && payload.phase === 'downloading' && change) {
+      const download = payload.cancellable === true ? { ...change, cancellable: true } : change
+      if (payload.switchedToOfficial === true && typeof change.percent === 'number') return { ...download, step: 'official-download' }
+      return download
+    }
     return change
   }
   if (channel === 'antigravity:install-progress') {
-    // 它没有取消这回事，哪一步都停不下来。
-    const change = target.kind === 'antigravity' && payload.target === target.target ? phaseChange(payload.phase, payload.percent) : null
-    return change && { ...change, cancellable: false }
+    return target.kind === 'antigravity' && payload.target === target.target ? phaseChange(payload.phase, payload.percent) : null
   }
   return null
 }

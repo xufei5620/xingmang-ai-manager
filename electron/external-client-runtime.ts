@@ -136,6 +136,8 @@ class WorkbenchInstallStopped extends Error {
   }
 }
 
+type DownloadProgressFlags = Pick<ExternalClientInstallProgress, 'cancellable' | 'switchedToOfficial'>
+
 interface ClaudeDesktopDownload {
   signal: AbortSignal
   beforeDownload?: () => Promise<void>
@@ -1230,7 +1232,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
    * originalError 上进运行日志。
    */
   async function installClaudeDesktopOnWindows(
-    wingetFailure: unknown, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null, switchedToOfficial?: boolean) => void,
+    wingetFailure: unknown, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent: number | null) => void,
     cancellation: InstallCancellationHandle, { signal, beforeDownload, assertCurrent }: ClaudeDesktopDownload,
     installPackage?: typeof addWindowsDesktopAppxPackage,
   ): Promise<void> {
@@ -1247,8 +1249,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           architecture, wingetTried, fetch: guardedWorkbenchFetch(options.fetch ?? fetch, signal, beforeDownload, assertCurrent),
           windowsExecutionMode: options.windowsExecutionMode ?? 'trusted-only', runCommand: execute, env: options.env,
           resolveMachinePaths, resolvePowerShellExecutable: options.resolvePowerShellExecutable,
-          onProgress: (event) => report(event.phase, event.message, event.percent,
-            wingetTried && event.phase === 'downloading' && event.percent !== null),
+          onProgress: (event) => report(event.phase, event.message, event.percent),
           // 下载、核对安装包时点取消就停；交给 Windows 装的那一步不停，见 onInstallStarting。
           signal,
           onInstallStarting: installPackage ? undefined : () => cancellation.seal(installSealReason('claudeDesktop')),
@@ -1292,8 +1293,8 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     }
     const observers = new Set(onProgress ? [onProgress] : [])
     const job = { promise: null as unknown as Promise<ExternalClientRuntimeStatus>, observers, last: null as ExternalClientInstallProgress | null, workbench }
-    const report = (phase: ExternalClientInstallProgress['phase'], message: string, percent: number | null = null, switchedToOfficial = false) => {
-      job.last = { tool, phase, message, percent, ...(switchedToOfficial ? { switchedToOfficial: true } : {}) }
+    const report = (phase: ExternalClientInstallProgress['phase'], message: string, percent: number | null = null, flags?: DownloadProgressFlags) => {
+      job.last = { tool, phase, message, percent, ...flags }
       for (const observer of observers) { try { observer(job.last) } catch { /* UI failures cannot change an installer outcome. */ } }
     }
     // 句柄在入队之前登记：排在别的安装后面等待时也要能取消（同命令行工具）。重复点击
@@ -1304,8 +1305,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
       ? createWorkbenchDownloadGuard(signal, workbench.assertInstallAllowed, workbench.assertInstallCurrent)
       : { signal }
     // 取消是客户自己按的，不是装失败：换成统一的一句，界面认得出来，不弹错误框。
-    const cancelled = () => {
-      const error = new InstallCancelledError(`${definitions[tool].name} 安装已取消`)
+    const cancelled = (error = new InstallCancelledError(`${definitions[tool].name} 安装已取消`)) => {
       report('error', error.message)
       return error
     }
@@ -1377,7 +1377,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           // winget 自己又下载又安装，看不出哪一刻开始动这台电脑；结束它会连同它拉起的安装程序
           // 一起结束（Windows 上取消是结束整个进程树），所以整段都不接受取消。
           cancellation.seal(installSealReason(tool))
-          report('downloading', `正在下载并安装 ${definitions[tool].name}`)
+          report('downloading', `正在下载并安装 ${definitions[tool].name}`, null, { cancellable: false })
           try {
             await execute(buildExternalClientWingetInstall(tool, winget.executable), {
               env: environment(), trustedOnly: false, windowsHide: true,
@@ -1391,8 +1391,8 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           } catch (error) {
             // Claude 官网的离线安装包是 MSIX：Windows 的应用部署要么整个装上、要么什么都不留，
             // 前一路装到一半也不会和它打架，所以除了客户自己取消，怎么没装上都换它接着装。
-            const claudeFallback = tool === 'claudeDesktop' && !wingetCancelled(error)
-            if (!claudeFallback) throw installationError(wingetFailureMessage(error), error)
+            if (wingetCancelled(error)) throw new InstallCancelledError(wingetFailureMessage(error))
+            if (tool !== 'claudeDesktop') throw installationError(wingetFailureMessage(error), error)
             sourceFailure = error
             // 换星芒自己下官方安装包的那一路：下载时又能取消了。
             cancellation.unseal()
@@ -1407,7 +1407,13 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           // 桶失败时，客户可能已切号或自己装好。换到官网之前连本机状态一起现查。
           if (options.bucketDownloads && beforeNewInstall) await beforeNewInstall()
           assertCurrent?.()
-          await installClaudeDesktopOnWindows(sourceFailure, report, cancellation, download, installPackage)
+          // winget 和存储桶的安装都可能退回下载。首报 0% 就会覆盖上一条进度，换路前先记住。
+          const afterInstall = sourceFailure !== undefined || job.last?.phase === 'installing'
+          await installClaudeDesktopOnWindows(sourceFailure, (phase, message, percent) => {
+            const flags: DownloadProgressFlags = { cancellable: true }
+            if (afterInstall && percent !== null) flags.switchedToOfficial = true
+            report(phase, message, percent, phase === 'downloading' ? flags : undefined)
+          }, cancellation, download, installPackage)
         }
         report('checking', '正在验证安装结果')
         const after = status(tool, await inspect(scope), winget)
@@ -1415,7 +1421,8 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
         report('completed', `${definitions[tool].name} 安装完成`, 100)
         return after
       } catch (error) {
-        if (cancellation.cancelled || isInstallCancelledError(error)) throw cancelled()
+        if (cancellation.cancelled) throw cancelled()
+        if (isInstallCancelledError(error)) throw cancelled(error instanceof InstallCancelledError ? error : undefined)
         if (download.signal.aborted) error = download.signal.reason
         if (error instanceof WorkbenchInstallStopped) {
           if ('installed' in error.outcome) {
