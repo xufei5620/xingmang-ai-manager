@@ -48,6 +48,18 @@ export function describeTopupResult(quote: TopupQuote, creditedCurrency: Currenc
   return `支付 ${formatTidyMoney(quote.payable, 'CNY')}，到账 ${formatTidyMoney(quote.credited, creditedCurrency)}`
 }
 
+/** 一个档位读出来的话：付多少、到账多少、送多少。应付还没读到时先不说，说不准的照实说。 */
+export function describeTier(label: string, quote: TopupQuote | undefined, creditedCurrency: Currency): string {
+  if (!quote) return label
+  if (quote.payableUnknown) return `${label}，以付款页为准`
+  const { credited, bonus } = quote
+  return [
+    quote.status === 'ready' ? `支付 ${formatTidyMoney(quote.payable, 'CNY')}` : credited == null ? label : null,
+    credited == null ? null : `到账 ${formatTidyMoney(credited, creditedCurrency)}`,
+    bonus == null ? null : `送 ${formatTidyMoney(bonus, creditedCurrency)}`,
+  ].filter((part) => part !== null).join('，')
+}
+
 export type TopupStep =
   | { kind: 'enter-amount'; label: string }
   | { kind: 'blocked'; label: string }
@@ -74,7 +86,7 @@ export function resolveTopupStep({ amount, problem, minimum, method, quote, payi
   const least = Math.max(minimum, method?.minimum ?? 0)
   if (amount < least) return { kind: 'blocked', label: `最低充值 ${quote.payableUnknown ? least : formatTidyMoney(least, currency)}` }
   if (!method) return { kind: 'blocked', label: '请选择支付方式' }
-  if (quote.status === 'loading') return { kind: 'working', label: '立即支付' }
+  if (quote.status === 'loading') return { kind: 'working', label: '正在获取金额' }
   if (quote.status === 'failed') return { kind: 'retry-quote', label: '重新获取金额' }
   return { kind: 'pay', label: quote.payableUnknown ? '去付款页确认' : `立即支付 ${formatTidyMoney(quote.payable, 'CNY')}` }
 }

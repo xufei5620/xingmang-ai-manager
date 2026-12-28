@@ -35,38 +35,47 @@ export function MethodPicker<Id extends string>({ options, value, disabled, onCh
   )
 }
 
+export interface BillRow {
+  label: string
+  value: ReactNode
+  /** 白送的那一行，颜色跟左边的“送”一样。 */
+  gift?: boolean
+}
+
 interface PayPanelProps {
   title: string
   value: string
-  resultLabel: string
-  result: string
+  /** 一行一样，最后一行是结果，字大一点。 */
+  rows: ReadonlyArray<BillRow>
+  result: BillRow
+  /** 读屏时一句说完。 */
+  summary?: string | null
   /** 按钮上面的一句说明，没有就不画。 */
   note?: string | null
-  recharge?: { credited: string | null; bonus: string | null; payable: string; summary: string | null }
   disabled: boolean
   onPay(): void
   /** 按钮上的字。 */
   children: ReactNode
 }
 
-/** 右边那块：付之前是多少、付完是多少，下面一个按钮。 */
-export function PayPanel({ title, value, resultLabel, result, note, recharge, disabled, onPay, children }: PayPanelProps) {
+/** 右边那块：上面是现在的，下面一张小票，一行一行加到结果，最后一个按钮。 */
+export function PayPanel({ title, value, rows, result, summary, note, disabled, onPay, children }: PayPanelProps) {
   return (
     <div className="purchase-pay" style={{ backgroundImage: `url("${wave}")` }}>
       <span>{title}</span>
       <strong>{value}</strong>
-      {recharge
-        ? (
-            <section className="recharge-summary" role="group" aria-label={recharge.summary ?? '充值明细'} aria-live="polite">
-              <div>{recharge.credited && <><span>到账</span><b>{recharge.credited}</b></>}</div>
-              <small>{recharge.bonus && `其中赠送 ${recharge.bonus}`}</small>
-              <div><span>{resultLabel}</span><b>{result}</b></div>
-              <div><span>应付</span><b>{recharge.payable}</b></div>
-            </section>
-          )
-        : <div><span>{resultLabel}</span><b>{result}</b></div>}
-      {note && <p>{note}</p>}
-      <button type="button" disabled={disabled} onClick={(event) => { if (!isRepeatedClick(event)) onPay() }}>{children}</button>
+      <div className="purchase-bill">
+        <div role="group" aria-label={summary ?? '明细'}>
+          <dl>
+            {rows.map(({ label, value: amount, gift }) => <div key={label} className={gift ? 'gift' : undefined}><dt>{label}</dt><dd>{amount}</dd></div>)}
+            <div className="result"><dt>{result.label}</dt><dd>{result.value}</dd></div>
+          </dl>
+        </div>
+        {/* 数字会滚动，读屏只在换好以后念这一句。 */}
+        <p className="xm-visually-hidden" role="status">{summary}</p>
+        {note && <p>{note}</p>}
+        <button type="button" className="xm-button primary" disabled={disabled} onClick={(event) => { if (!isRepeatedClick(event)) onPay() }}>{children}</button>
+      </div>
     </div>
   )
 }

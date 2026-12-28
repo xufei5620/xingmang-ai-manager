@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react'
 import { classNames } from '../../../ui/class-names'
 import { Button } from '../../../ui/controls'
 import { isRepeatedClick } from '../../../ui/deliberate-click'
@@ -7,7 +6,8 @@ import { Icon } from '../../../ui/Icon'
 import { PaymentMark } from '../orders/PaymentMethod'
 import { formatMoney } from '../records/money'
 import { CopyableText, Working } from '../records/RecordParts'
-import { canPayAgain, describeConfirmation, describePayable, describePayment, type PaymentRecord } from './payment-view'
+import { useCountedAmount } from './use-counted-amount'
+import { canPayAgain, describeConfirmation, describeCredited, describePayable, describePayment, type PaymentRecord } from './payment-view'
 import '../records/records.css'
 import './payment.css'
 
@@ -37,29 +37,10 @@ interface PaymentDialogProps {
 
 const countingMilliseconds = 760
 
-function useCountedAmount(from: number | null, to: number): number {
-  const [amount, setAmount] = useState(to)
-  useEffect(() => {
-    if (from === null || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      setAmount(to)
-      return undefined
-    }
-    const start = from
-    const startedAt = performance.now()
-    let frame = requestAnimationFrame(function step(now: number) {
-      const progress = Math.min(1, Math.max(0, (now - startedAt) / countingMilliseconds))
-      setAmount(start + (to - start) * (1 - (1 - progress) ** 3))
-      if (progress < 1) frame = requestAnimationFrame(step)
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [from, to])
-  return amount
-}
-
 function PaidAmount({ payment, previousBalance }: { payment: PaymentRecord; previousBalance: number | null }) {
   const { purpose } = payment
   const target = purpose.kind === 'topup' ? purpose.newBalance ?? purpose.credited : 0
-  const amount = useCountedAmount(purpose.kind === 'topup' && purpose.newBalance !== null ? previousBalance : null, target ?? 0)
+  const amount = useCountedAmount(target ?? 0, countingMilliseconds, purpose.kind === 'topup' && purpose.newBalance !== null ? previousBalance : null)
   if (purpose.kind === 'subscription') return <b className="pay-amount">{purpose.quota}<small>{purpose.quotaLabel}</small></b>
   return (
     <b className="pay-amount">
@@ -70,7 +51,7 @@ function PaidAmount({ payment, previousBalance }: { payment: PaymentRecord; prev
 }
 
 export function PaymentDialog({ payment, previousBalance = null, canReopen, busy, onReturnToConversation, onOpenInvoice, onReopen, onConfirm, onCheckAgain, onPayAgain, onShowOrders, onContactSupport, onCopy, onClose }: PaymentDialogProps) {
-  const { stage, method, tradeNo } = payment
+  const { stage, method, tradeNo, purpose } = payment
   const confirm = stage === 'unconfirmed' && canReopen && payment.confirmation ? onConfirm : undefined
   const { title, description } = confirm ? describeConfirmation(payment) : describePayment(payment)
   const done = stage === 'success'
@@ -83,7 +64,7 @@ export function PaymentDialog({ payment, previousBalance = null, canReopen, busy
           ? <span className="pay-done"><Icon name="check" size={30} /></span>
           : <span className="pay-logo"><PaymentMark method={method} size={34} /></span>}
         <h2>{title}</h2>
-        {done ? <PaidAmount payment={payment} previousBalance={previousBalance} /> : <b className="pay-amount">{describePayable(payment)}{confirm && <small>现在应付</small>}</b>}
+        {done ? <PaidAmount payment={payment} previousBalance={previousBalance} /> : <b className="pay-amount">{describePayable(payment)}{confirm ? <small>现在应付</small> : payment.payable !== null && purpose.kind === 'topup' && purpose.credited !== null && <small>到账 {describeCredited(purpose.credited, purpose.currency, purpose.bonus)}</small>}</b>}
         {description && <p>{description}</p>}
         {inProgress && <i className="pay-progress" />}
         {!done && tradeNo && <div className="pay-number"><span>订单号</span><CopyableText text={tradeNo} onCopy={onCopy} /></div>}

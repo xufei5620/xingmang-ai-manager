@@ -27,6 +27,8 @@ export interface PaymentRecord {
         kind: 'topup'
         /** 到账多少。没读到是 null。 */
         credited: number | null
+        /** 到账里有多少是送的。没有送、没读到都不给。 */
+        bonus?: number
         currency: Currency
         /** 到账后重新读到的余额。还没读到是 null，不自己加。 */
         newBalance: number | null
@@ -37,6 +39,11 @@ export interface PaymentRecord {
 export interface PaymentText {
   title: string
   description: string
+}
+
+/** 到账多少、其中送了多少。 */
+export function describeCredited(credited: number, currency: Currency, bonus = 0): string {
+  return `${formatMoney(credited, currency)}${bonus > 0 ? `，含赠送 ${formatMoney(bonus, currency)}` : ''}`
 }
 
 export function describePayable({ method, payable, payableCurrency }: PaymentRecord): string {
@@ -83,7 +90,7 @@ export function describePayment({ stage, method, methodLabel, purpose, confirmat
     case 'failed': return { title: '支付失败', description: '如已扣款，请先联系客服，不要重复支付' }
     case 'expired': return { title: '支付已超时', description: '如已扣款，请先联系客服，不要重复支付' }
     case 'success': return purpose.kind === 'topup'
-      ? { title: '充值成功', description: purpose.newBalance === null ? '已到账，余额正在更新' : purpose.credited === null ? '余额已更新' : `已到账 ${formatMoney(purpose.credited, purpose.currency)}` }
+      ? { title: '充值成功', description: purpose.newBalance === null ? '已到账，余额正在更新' : purpose.credited === null ? '余额已更新' : `已到账 ${describeCredited(purpose.credited, purpose.currency, purpose.bonus)}` }
       : { title: `${purpose.planTitle} 已开通`, description: purpose.endsLabel ?? '' }
   }
 }

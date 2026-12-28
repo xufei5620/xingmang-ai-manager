@@ -84,6 +84,15 @@ describe('online payment amounts', () => {
     for (const html of renderDialogs({ ...payment, method: 'balance' })) expect(html).not.toContain('以付款页为准')
   })
 
+  it('says what arrives and how much of it was given, only when both are known', () => {
+    const topup = { kind: 'topup', credited: 220, currency: 'USD', newBalance: null } as const
+    const paid = { ...payment, payable: 200, payableCurrency: 'CNY' as const }
+    expect(renderDialogs({ ...paid, purpose: { ...topup, bonus: 20 } })[0]).toContain('到账 $220.00，含赠送 $20.00')
+    expect(renderDialogs({ ...paid, purpose: topup })[0]).toContain('到账 $220.00<')
+    expect(renderDialogs({ ...paid, purpose: { ...topup, credited: null } })[0]).not.toContain('到账')
+    expect(renderDialogs({ ...paid, stage: 'success', purpose: { ...topup, bonus: 20, newBalance: 230 } })[0]).toContain('已到账 $220.00，含赠送 $20.00')
+  })
+
   it.each([['USD', '$3.15'], ['CNY', '¥3.15']] as const)('shows the actual %s price in both dialogs', (payableCurrency, price) => {
     for (const html of renderDialogs({ ...payment, payable: 3.15, payableCurrency })) {
       expect(html).toContain(price)

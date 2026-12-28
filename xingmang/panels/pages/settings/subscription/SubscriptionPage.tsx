@@ -171,8 +171,8 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
         <PayPanel
           title={plan?.title ?? '请选择套餐'}
           value={plan ? formatPrice(plan) : '—'}
-          resultLabel="有效期至"
-          result={plan?.validUntil ? describeEndDay(plan.validUntil, today) : '—'}
+          rows={[]}
+          result={{ label: '有效期至', value: plan?.validUntil ? describeEndDay(plan.validUntil, today) : '—' }}
           disabled={!plan || !method || paying}
           note={missingPurchase && !paying ? '已购买此套餐，订阅列表暂未更新。' : undefined}
           onPay={() => {
