@@ -31,7 +31,6 @@ interface UpdatePageProps extends UpdateHandlers {
   currentVersion: string
   pausedAfterRollback?: boolean
   rollbackRecordUnreadable?: boolean
-  needsSystemInstaller?: boolean
   dark: boolean
   releases: ReadonlyArray<ReleaseNote>
   checkOnStart: boolean
@@ -65,14 +64,14 @@ export function describeUpdate(state: UpdateState, currentVersion: string, pause
   }
 }
 
-function UpdateAction({ state, onRestart, installLabel, ...handlers }: { state: UpdateState; installLabel: string; onRestart(): void } & Pick<UpdateHandlers, 'onCheck' | 'onDownload' | 'onCancelDownload'>) {
+function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; onRestart(): void } & Pick<UpdateHandlers, 'onCheck' | 'onDownload' | 'onCancelDownload'>) {
   switch (state.status) {
     case 'current':
     case 'check-failed': return <Button onClick={handlers.onCheck}>检查更新</Button>
     case 'checking': return <Button disabled>正在检查</Button>
     case 'available': return <Button variant="primary" onClick={handlers.onDownload}>下载更新</Button>
     case 'downloading': return handlers.onCancelDownload ? <Button onClick={handlers.onCancelDownload}>取消</Button> : <Button disabled>正在下载</Button>
-    case 'ready': return <Button variant="primary" onClick={onRestart}>{installLabel}</Button>
+    case 'ready': return <Button variant="primary" onClick={onRestart}>重启更新</Button>
     case 'failed':
       if (state.manualInstallOnly) return null
       return state.failedStep === 'install'
@@ -85,7 +84,6 @@ export function UpdatePage(props: UpdatePageProps) {
   const [dialog, setDialog] = useState<'notes' | 'restart' | 'uninstall'>()
   const { state, uninstall, pausedAfterRollback } = props
   const summary = describeUpdate(state, props.currentVersion, pausedAfterRollback)
-  const installLabel = pausedAfterRollback ? (props.needsSystemInstaller ? '安装新版本' : '重启并安装') : '重启更新'
   const closeDialog = () => setDialog(undefined)
   return (
     <SettingsPage section="updates">
@@ -94,7 +92,7 @@ export function UpdatePage(props: UpdatePageProps) {
           <img src={props.dark ? symbolDark : symbolStandard} height={62} alt="" />
           <div role="status"><b>{summary.title}</b><small className={summary.failed ? 'failed' : undefined}>{summary.detail}</small></div>
           <Button variant="quiet" onClick={() => setDialog('notes')}>更新内容</Button>
-          <UpdateAction state={state} installLabel={installLabel} onCheck={props.onCheck} onDownload={props.onDownload} onCancelDownload={props.onCancelDownload} onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()} />
+          <UpdateAction state={state} onCheck={props.onCheck} onDownload={props.onDownload} onCancelDownload={props.onCancelDownload} onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()} />
         </div>
         {pausedAfterRollback && <p className="settings-update-note">{props.rollbackRecordUnreadable ? '无法确认上次运行的版本' : '您已装回旧版'}，自动更新已暂停。您仍可手动更新。</p>}
         {state.status === 'ready' && props.installNote && <p className="settings-update-note">{props.installNote}</p>}

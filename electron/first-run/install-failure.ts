@@ -117,6 +117,9 @@ function classifyFailureText(text: string): FirstRunInstallFailure {
 export function resolveInstallFailureReason(kind: FirstRunInstallFailureKind, error: unknown): InstallFailureReason {
   if (kind === 'disk-space') return 'disk-full'
   if (kind === 'integrity-or-trust') return 'integrity'
+  if (kind === 'file-busy') return 'busy'
+  if (kind === 'file-access' || kind === 'permission-check') return 'permission'
+  if (kind === 'permission-timeout' || kind === 'runtime-timeout') return 'timeout'
   if (kind !== 'network' && kind !== 'antivirus-or-permission') return 'unknown'
   for (const text of failureTexts(error)) {
     const npm = npmFailureReasonFor(text)

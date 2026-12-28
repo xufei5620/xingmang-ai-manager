@@ -1063,7 +1063,7 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
     await panel.getByText('重启后可能弹出系统密码框').waitFor()
     assert.equal((await called(page, 'install')).length, 0)
-    await panel.getByRole('button', { name: '重启并安装' }).click()
+    await panel.getByRole('button', { name: '重启更新' }).click()
     assert.equal((await called(page, 'install')).length, 1)
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: false }))
     await automatic.waitFor()

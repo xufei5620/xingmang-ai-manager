@@ -13,9 +13,9 @@ import { settleAction } from './use-settings-action'
 function doNothing() {}
 
 describe('update actions', () => {
-  function drawPaused(state: UpdateState, needsSystemInstaller = false, rollbackRecordUnreadable = false) {
+  function drawPaused(state: UpdateState, rollbackRecordUnreadable = false) {
     return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
-      pausedAfterRollback needsSystemInstaller={needsSystemInstaller} rollbackRecordUnreadable={rollbackRecordUnreadable}
+      pausedAfterRollback rollbackRecordUnreadable={rollbackRecordUnreadable}
       installNote="安装时需要确认" checkOnStart downloadAutomatically runningTaskCount={0}
       onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
   }
@@ -31,7 +31,7 @@ describe('update actions', () => {
   })
 
   it('does not claim a rollback when the version history cannot be read', () => {
-    const html = drawPaused({ status: 'current' }, false, true)
+    const html = drawPaused({ status: 'current' }, true)
     expect(html).toContain('无法确认上次运行的版本')
     expect(html).not.toMatch(/装回旧版|最新版本/)
   })
@@ -43,10 +43,9 @@ describe('update actions', () => {
     const ready = drawPaused({ status: 'ready', version: '1.0.1' })
     expect(ready).toContain('更新已下载')
     expect(ready).toContain('1.0.1')
-    expect(ready).toContain('重启并安装')
+    expect(ready).toContain('重启更新')
     expect(ready).toContain('安装时需要确认')
     expect(ready).not.toMatch(/重启后完成|重启后生效/)
-    expect(drawPaused({ status: 'ready', version: '1.0.1' }, true)).toContain('安装新版本')
     expect(drawPaused({ status: 'check-failed', message: '网络中断' })).toContain('网络中断')
   })
 
