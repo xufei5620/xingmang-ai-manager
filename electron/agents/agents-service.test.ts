@@ -8,6 +8,7 @@ import { registerExternalClientHandlers } from '../ipc/handlers/external-clients
 import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { RendererMessageTarget } from '../system-service'
 import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
+import { createInstallFailureObserver } from '../usage-stats'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 
 function deferred<T>() {
@@ -97,6 +98,27 @@ afterEach(() => {
 })
 
 describe('agents service', () => {
+  it('counts a failed background install once, but never a cancellation or a successful retry', async () => {
+    const observe = vi.fn()
+    let failure: Error | null = new Error('EACCES in a private folder')
+    const fixture = createFixture({
+      'cli:install': (_args, target) => {
+        target.send('cli:install-progress', { provider: 'codex', stage: 'download', percent: 10 })
+        if (failure) throw failure
+        fixture.installed.add('codex')
+      },
+    }, undefined, { onInstallFailure: createInstallFailureObserver(observe) })
+    await fixture.ready()
+    for (const error of [failure, new InstallCancelledError(), null]) {
+      failure = error
+      expect(await fixture.service.install({ toolIds: ['codex'] })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(fixture.service.activeCount()).toBe(0))
+      await fixture.service.getSnapshot()
+    }
+    expect(observe.mock.calls).toEqual([[{ kind: 'install', target: 'codex', category: 'machine', detail: { step: 'download', reason: 'permission' } }]])
+    expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'installed' })
+  })
+
   it('installs, waits for the key to be written, then says it is done', async () => {
     const key = deferred<{ status: 'ready' }>()
     const fixture = createFixture({

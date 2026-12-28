@@ -9,6 +9,7 @@ import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { buildInstallNotice } from '../install-notice'
 import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
+import { createInstallFailureObserver } from '../../usage-stats'
 import { toolInstallWorkLabel, type UiDomainEnvironment, type UiDomainRuntime } from './types'
 
 // 顺序就是按钮的顺序；Esc、关掉弹框都算取消。
@@ -66,6 +67,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       await shell.openPath(directory)
     },
     onInstallFinished: (finished) => { environment.notifyWhenAway(buildInstallNotice(finished)) },
+    onInstallFailure: createInstallFailureObserver(hostOptions.observeOperation),
     runtimeLog: environment.runtimeLog,
   })
   let disposed = false
