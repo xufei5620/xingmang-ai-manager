@@ -348,7 +348,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
       </div>
       {editor && (
         <TaskEditor
-          mode={editor.task ? 'edit' : 'create'}
+          savedTitle={editor.task?.title ?? null}
           draft={editor.draft}
           folder={editor.folder}
           restored={editor.restored}
