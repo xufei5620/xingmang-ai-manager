@@ -1,10 +1,8 @@
 import path from 'node:path'
 import { readBoundedResponseText } from './bounded-response'
+import { isProxyConnectionFailure } from './network-failure'
 import {
-  appendSafeUtf8FileSync,
-  assertSafeDataFile,
   ensureSafeDataDirectory,
-  localPathPresentSync,
   readSafeUtf8File,
   removeSafeDataFile,
   writeAtomicSafeUtf8File,
@@ -14,9 +12,9 @@ import {
   buildUsageStatsPath,
   emptyUsageStatsState,
   isMainProcessStall,
+  parseUsageCounters,
   parseUsageStatsState,
   serializeUsageStatsState,
-  subtractUsageCounters,
   usageMaxAttemptsPerDay,
   usageStatsDay,
   usageStatsOrigins,
@@ -29,12 +27,14 @@ import {
 export interface UsageStatsReporterOptions {
   /** 本机计数文件，放在星芒自己的数据目录。 */
   filePath: string
-  /** 每次记数、每次发送前都现问一次，客户关掉开关后下一次就停。 */
-  isEnabled(): boolean
+  /** 从同一份设置读出已开启的批次号。关闭、读失败或无法确认批次都返回 null。 */
+  readBatch(): string | null
   /** 除计数以外的那些（版本、系统、装了哪些工具……）。只读手上现成的，不起新检测。 */
   collect(): Promise<UsageStatsSnapshot>
   /** 只会拿两个固定地址来调，所以比 typeof fetch 窄。 */
   fetchImpl(url: string, init: RequestInit): Promise<Response>
+  /** 仅系统代理没在听时，备用地址用现成的直连会话。 */
+  fetchDirect?(url: string, init: RequestInit): Promise<Response>
   now?(): Date
   /** 发送失败只记在本机日志，不重试到底、也不告诉客户。 */
   onSendFailure?(error: unknown): void
@@ -58,7 +58,7 @@ export interface UsageStatsReporter {
   stop(): void
   /** 跑一次「今天发了没有，没发就发」。定时器调它，测试也直接调。 */
   runOnce(): Promise<UsageStatsRunResult>
-  /** 关掉开关就作废全部计数，只保留上次成功的日期，避免当天重新打开后重复上报。 */
+  /** 关掉开关后中止本轮，清掉计数，但保留日期和重试限制。 */
   discard(): Promise<void>
   /** 已排队的读写都做完时兑现；测试用。 */
   idle(): Promise<void>
@@ -78,22 +78,23 @@ const redirectStatuses = new Set([301, 302, 303, 307, 308])
  * Whether one GET reached the place where it is counted. The primary origin
  * is Cloudflare itself, which logs every request it answers, so any response
  * there counts -- even the expected 404, since nothing is stored under
- * stats/. The fallback is a plain nginx forward, whose 5xx means the request
- * never got through to Cloudflare. A redirect is never followed: it would
+ * stats/. A 5xx from the forward does not confirm receipt. We cannot infer
+ * it was never sent, either. A redirect is never followed: it would
  * hand the record to a host neither origin named.
  */
 async function deliverOnce(
   origin: string,
   pathName: string,
-  options: UsageStatsReporterOptions,
+  fetchImpl: UsageStatsReporterOptions['fetchImpl'],
+  timeoutMs: number,
   primary: boolean,
   consent: AbortSignal,
 ): Promise<boolean> {
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? defaultTimeoutMs)
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
   timeout.unref?.()
   try {
-    const response = await options.fetchImpl(`${origin}${pathName}`, {
+    const response = await fetchImpl(`${origin}${pathName}`, {
       method: 'GET',
       redirect: 'manual',
       // The default session's cookie jar holds the account's refresh cookie
@@ -120,36 +121,84 @@ function sameOrigin(url: string, origin: string): boolean {
   }
 }
 
-async function deliver(pathName: string, options: UsageStatsReporterOptions, consent: AbortSignal): Promise<boolean> {
+// Only failures known to precede transmission allow another route or a
+// retry. A timeout, reset, cancellation or generic fetch error may arrive
+// after the server has already counted this machine.
+function definitelyUnsent(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const cause = error.cause ?? error
+  if (cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string') {
+    return /^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENETDOWN|UND_ERR_CONNECT_TIMEOUT)$/.test(cause.code)
+  }
+  return /^net::ERR_(NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|CONNECTION_REFUSED|ADDRESS_UNREACHABLE)$/.test(error.message)
+}
+
+async function deliver(
+  pathName: string,
+  options: UsageStatsReporterOptions,
+  consent: AbortSignal,
+  current: () => boolean,
+): Promise<'sent' | 'unsent' | 'unknown'> {
+  let fetchImpl = options.fetchImpl
   for (const [index, origin] of usageStatsOrigins.entries()) {
-    if (consent.aborted || !options.isEnabled()) return false
+    if (!current()) return 'unsent'
     try {
-      if (await deliverOnce(origin, pathName, options, index === 0, consent)) return true
-      // A response that does not count (a redirect, or the forward's 5xx) is
-      // not a reason to send the same day's record a second way.
-      return false
+      const sent = await deliverOnce(origin, pathName, fetchImpl, options.timeoutMs ?? defaultTimeoutMs, index === 0, consent)
+      return sent ? 'sent' : 'unknown'
     } catch (error) {
-      if (consent.aborted) return false
-      options.onSendFailure?.(error)
+      if (!consent.aborted) options.onSendFailure?.(error)
+      if (isProxyConnectionFailure(error)) fetchImpl = options.fetchDirect ?? fetchImpl
+      else if (!definitelyUnsent(error)) return 'unknown'
     }
   }
-  return false
+  return 'unsent'
+}
+
+function withoutCounters(state: UsageStatsState): UsageStatsState {
+  const clean = { ...emptyUsageStatsState(), lastSentDay: state.lastSentDay }
+  if (state.attemptDay && state.attemptDay !== state.lastSentDay) {
+    clean.attemptDay = state.attemptDay
+    clean.attempts = state.attempts
+  }
+  return clean
+}
+
+function forBatch(state: UsageStatsState, batch: string, at: number): UsageStatsState {
+  return state.usageBatch === batch ? withoutExpiredCounters(state, at) : withoutCounters(state)
+}
+
+function mergeCounters(state: UsageStatsState, additions: UsageStatsState): UsageStatsState {
+  const { usageBatch, countersSince } = additions
+  if (!usageBatch || countersSince === null) return state
+  const sameBatch = state.usageBatch === usageBatch
+  // The detail cap keeps the first combinations seen, just like addUsageEvent.
+  const counters = sameBatch ? { ...state.counters } : {}
+  for (const [key, count] of Object.entries(additions.counters)) counters[key] = (counters[key] ?? 0) + count
+  return {
+    ...state, usageBatch, counters: parseUsageCounters(counters),
+    countersSince: sameBatch && state.countersSince !== null ? Math.min(state.countersSince, countersSince) : countersSince,
+  }
+}
+
+function due(state: UsageStatsState, day: string): boolean {
+  // UTC dates sort chronologically. A clock rollback must not reopen a day
+  // already covered by a later reservation, including across New Year.
+  if (state.lastSentDay && state.lastSentDay >= day) return false
+  return !state.attemptDay || state.attemptDay < day ||
+    (state.attemptDay === day && state.attempts < usageMaxAttemptsPerDay)
 }
 
 export function createUsageStatsReporter(options: UsageStatsReporterOptions): UsageStatsReporter {
   if (!path.isAbsolute(options.filePath)) throw new Error('匿名使用统计记录必须使用绝对路径。')
   const now = options.now ?? (() => new Date())
   let cached: UsageStatsState | null = null
-  // Re-enabling never authorizes an earlier snapshot or lets a late response
-  // subtract counters collected under the new preference.
+  let pending: UsageStatsState | null = null
+  // Abort in-flight requests immediately. The persisted batch covers restarts.
   let consent = new AbortController()
-  const discardPath = `${options.filePath}.discard`
-  let reset: 'unchecked' | 'pending' | 'cleared' = 'unchecked'
   let checking = false
   let queue: Promise<unknown> = Promise.resolve()
   let timer: NodeJS.Timeout | null = null
   let running = false
-  // 退出时停下以后不再记：退出过程中各处收尾报的错不算客户碰到的。
   let stopped = false
 
   function serial<T>(task: () => Promise<T>): Promise<T> {
@@ -167,115 +216,109 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
   }
 
   async function persist(next: UsageStatsState): Promise<void> {
-    cached = next
-    if (reset === 'cleared') reset = 'unchecked'
     ensureSafeDataDirectory(path.dirname(options.filePath), storeLabel)
     await writeAtomicSafeUtf8File(options.filePath, serializeUsageStatsState(next), storeLabel)
+    cached = next
   }
 
-  // Run inside the disk queue, before either a new event or a send can use
-  // the old file. A failed replacement leaves both the marker and the
-  // in-memory veto in place. Retrying a completed reset is harmless.
-  async function finishDiscard(): Promise<boolean> {
-    try {
-      if (reset === 'cleared') return true
-      if (reset !== 'pending' && (cached || !assertSafeDataFile(discardPath, storeLabel))) return true
-      reset = 'pending'
-      if (cached || assertSafeDataFile(options.filePath, storeLabel)) {
-        const { lastSentDay } = await load()
-        await persist({ ...emptyUsageStatsState(), lastSentDay })
-        // With no successful day there is nothing to keep. Even if removal
-        // fails, the file already contains no counters.
-        if (!lastSentDay) await removeSafeDataFile(options.filePath, storeLabel)
-      }
-      await removeSafeDataFile(discardPath, storeLabel)
-      reset = 'cleared'
-      return true
-    } catch (error) {
-      options.onLocalFailure?.(error)
-      return false
+  // Even a first read can fail while the old file is locked. Keep bounded
+  // counts, never raw events, and wait for the previous date before writing.
+  async function flush(): Promise<UsageStatsState> {
+    const state = await load()
+    if (!pending?.usageBatch) return state
+    const batch = pending.usageBatch
+    if (batch !== options.readBatch()) {
+      pending = null
+      return state
     }
+    const at = now().getTime()
+    const next = mergeCounters(forBatch(state, batch, at), withoutExpiredCounters(pending, at))
+    await persist(next)
+    pending = null
+    return next
+  }
+
+  // Clearing the file is only housekeeping. The preference write already
+  // revoked its counters, even if the process never reached this function.
+  async function clearCounters(): Promise<void> {
+    pending = null
+    const state = await load()
+    cached = withoutCounters(state)
+    if (cached.lastSentDay || cached.attemptDay) await persist(cached)
+    else await removeSafeDataFile(options.filePath, storeLabel)
   }
 
   function discard(): Promise<void> {
     const previous = consent
     consent = new AbortController()
     previous.abort()
-    if (reset === 'unchecked') {
-      reset = 'pending'
-      // The settings listener is synchronous. Leave an empty, durable marker
-      // before returning to it, even if an earlier write is still in flight.
-      try {
-        if (cached || localPathPresentSync(options.filePath)) {
-          ensureSafeDataDirectory(path.dirname(options.filePath), storeLabel)
-          appendSafeUtf8FileSync(discardPath, '', storeLabel, { durable: true })
-        }
-      } catch (error) {
-        options.onLocalFailure?.(error)
-      }
-    }
-    return serial(async () => {
-      await finishDiscard()
-    })
+    return serial(clearCounters).catch((error: unknown) => { options.onLocalFailure?.(error) })
   }
 
   function record(event: UsageStatsEvent): void {
-    if (stopped || !options.isEnabled()) return
+    if (stopped) return
+    const batch = options.readBatch()
+    if (!batch) return
     const { signal } = consent
     void serial(async () => {
-      if (signal.aborted || !await finishDiscard()) return
-      const at = now().getTime()
-      const state = withoutExpiredCounters(await load(), at)
       if (signal.aborted) return
-      await persist({ ...state, counters: addUsageEvent(state.counters, event), countersSince: state.countersSince ?? at })
+      const at = now().getTime()
+      const state = pending ? forBatch(pending, batch, at) : emptyUsageStatsState()
+      pending = { ...state, usageBatch: batch, counters: addUsageEvent(state.counters, event), countersSince: state.countersSince ?? at }
+      await flush()
     }).catch((error: unknown) => { options.onLocalFailure?.(error) })
   }
 
   async function runOnce(): Promise<UsageStatsRunResult> {
-    if (!options.isEnabled()) {
+    const batch = options.readBatch()
+    if (!batch) {
       await discard()
       return 'disabled'
     }
-    // The disk queue is released during collection and delivery.
     if (checking) return 'skipped'
     checking = true
     try {
-      return await sendIfDue(consent.signal)
+      return await sendIfDue(consent.signal, batch)
+    } catch (error) {
+      options.onLocalFailure?.(error)
+      return 'failed'
     } finally {
       checking = false
     }
   }
 
-  async function sendIfDue(signal: AbortSignal): Promise<UsageStatsRunResult> {
+  async function sendIfDue(signal: AbortSignal, batch: string): Promise<UsageStatsRunResult> {
+    const current = () => !signal.aborted && options.readBatch() === batch
     const day = usageStatsDay(now())
+    const initial = await serial(flush)
+    if (!current()) return 'disabled'
+    if (!due(initial, day)) return 'skipped'
+    const snapshot = await options.collect()
+    if (!current()) return 'disabled'
     const prepared = await serial(async () => {
-      if (signal.aborted || !await finishDiscard()) return 'disabled'
-      const state = withoutExpiredCounters(await load(), now().getTime())
-      if (signal.aborted || state.lastSentDay === day) return null
-      const attempts = state.attemptDay === day ? state.attempts : 0
-      if (attempts >= usageMaxAttemptsPerDay) return null
-      // 先记下「今天又试了一次」再发：发到一半退出，下次打开也不会多试。
-      await persist({ ...state, attemptDay: day, attempts: attempts + 1 })
-      return state.counters
+      const stored = await flush()
+      if (!current() || usageStatsDay(now()) !== day || !due(stored, day)) return null
+      const state = forBatch(stored, batch, now().getTime())
+      const pathName = buildUsageStatsPath(day, snapshot, state.counters)
+      if (!pathName) return null
+      const attempts = (state.attemptDay === day ? state.attempts : 0) + 1
+      // Commit the date AND consume exactly this snapshot before dispatch.
+      // A crash or unreadable response needs no completion write. Events
+      // arriving during fetch start a fresh set of counters for tomorrow.
+      await persist({ ...emptyUsageStatsState(), lastSentDay: day, attemptDay: day, attempts })
+      return { pathName, state, attempts }
     })
-    if (signal.aborted || prepared === 'disabled') return 'disabled'
-    if (!prepared) return 'skipped'
-    const pathName = buildUsageStatsPath(day, await options.collect(), prepared)
-    if (!pathName) return 'skipped'
-    const delivered = await deliver(pathName, options, signal)
-    if (signal.aborted) return 'disabled'
-    if (!options.isEnabled()) {
-      await discard()
-      return 'disabled'
+    if (!prepared) return current() ? 'skipped' : 'disabled'
+    const outcome = await deliver(prepared.pathName, options, signal, () => current() && usageStatsDay(now()) === day)
+    if (outcome === 'unsent') {
+      await serial(async () => {
+        const state = await load()
+        const next = current() ? mergeCounters(prepared.state, state) : state
+        await persist({ ...next, lastSentDay: prepared.state.lastSentDay, attemptDay: day, attempts: prepared.attempts })
+      })
     }
-    if (!delivered) return 'failed'
-    return serial(async () => {
-      if (signal.aborted || !options.isEnabled()) return 'disabled'
-      const state = await load()
-      const counters = subtractUsageCounters(state.counters, prepared)
-      await persist({ ...state, lastSentDay: day, counters, countersSince: Object.keys(counters).length ? state.countersSince : null })
-      return 'sent'
-    })
+    if (!current()) return 'disabled'
+    return outcome === 'sent' ? 'sent' : 'failed'
   }
 
   function schedule(delayMs: number): void {
@@ -299,8 +342,12 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     start() {
       if (running || stopped) return
       running = true
-      if (!options.isEnabled()) void discard()
-      else void serial(finishDiscard)
+      const batch = options.readBatch()
+      if (!batch) void discard()
+      else void serial(async () => {
+        const state = await flush()
+        if (state.countersSince !== null && state.usageBatch !== batch && options.readBatch() === batch) await clearCounters()
+      }).catch((error: unknown) => { options.onLocalFailure?.(error) })
       schedule(options.initialDelayMs ?? defaultInitialDelayMs)
     },
     stop() {

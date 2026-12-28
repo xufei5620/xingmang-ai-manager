@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as localData from '../safe-local-data'
 import { PlatformSettingsStore } from './settings-store'
 
 const roots: string[] = []
@@ -16,6 +17,58 @@ const target = () => {
 }
 
 describe('isolated platform-settings.json', () => {
+  it('commits the usage batch with the switch without exposing it in public preferences', async () => {
+    const file = target()
+    const store = new PlatformSettingsStore(file)
+    const other = new PlatformSettingsStore(file)
+    const write = vi.spyOn(localData, 'writeAtomicSafeUtf8File')
+    try {
+      const prefs = await store.update({ privacy: { anonymousUsage: true } })
+      const initial = JSON.parse(fs.readFileSync(file, 'utf8')).usageBatch
+      expect(initial).toEqual(expect.any(String))
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(store.readUsageBatch()).toBe(initial)
+      expect(JSON.stringify([prefs, other.read()])).not.toContain(initial)
+      await Promise.all([store.update({ privacy: { anonymousUsage: false } }), other.update({ themePreference: 'dark' })])
+      expect(write).toHaveBeenCalledTimes(3)
+      expect(store.readUsageBatch()).toBeNull()
+      expect(fs.readFileSync(file, 'utf8')).not.toContain(initial)
+      expect(other.read().privacy?.anonymousUsage).toBe(false)
+      await other.update({ privacy: { anonymousUsage: true } })
+      const fresh = store.readUsageBatch()
+      expect(fresh).toEqual(expect.any(String))
+      expect(fresh).not.toBe(initial)
+      await store.update({ highContrast: true })
+      expect(other.readUsageBatch()).toBe(fresh)
+    } finally {
+      write.mockRestore()
+    }
+  })
+
+  it('initializes untouched and legacy preferences once and never repairs unreadable consent to on', async () => {
+    for (const enabled of [undefined, true, false]) {
+      const file = target()
+      const store = new PlatformSettingsStore(file, 'dark')
+      if (enabled !== undefined) {
+        fs.writeFileSync(file, JSON.stringify({ version: 1, themePreference: 'dark', highContrast: false, privacy: { anonymousUsage: enabled } }))
+      }
+      await store.initializeUsageBatch()
+      const batch = store.readUsageBatch()
+      if (enabled === false) expect(batch).toBeNull()
+      else expect(batch).toEqual(expect.any(String))
+      await store.initializeUsageBatch()
+      expect(store.readUsageBatch()).toBe(batch)
+      expect(store.read().themePreference).toBe('dark')
+      const valid = JSON.parse(fs.readFileSync(file, 'utf8'))
+      for (const invalid of [{ usageBatch: 'invalid' }, { privacy: {} }, { privacy: { anonymousUsage: 1 } }]) {
+        if (enabled === false && 'privacy' in invalid) continue
+        fs.writeFileSync(file, JSON.stringify({ ...valid, ...invalid }))
+        await store.initializeUsageBatch().catch(() => undefined)
+        expect(store.readUsageBatch()).toBeNull()
+      }
+    }
+  })
+
   it('serializes independent fields and writes valid UTF-8 without touching legacy settings', async () => {
     const file = target()
     const legacy = path.join(path.dirname(file), 'settings.json')
