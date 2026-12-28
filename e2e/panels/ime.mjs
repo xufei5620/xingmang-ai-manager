@@ -308,12 +308,24 @@ export default function register({ check, open }) {
     ['Bot free text', 'input[type=text]', '中'],
     ['Bot private answer', 'input[type=password]', '中'],
   ]) {
-    check('IME: ' + name, async (page) => {
-      await open('首页1_首页')
-      await page.evaluate(async (example) => {
-        const loaded = performance.getEntriesByType('resource').map(({ name }) => name)
-        const { default: React } = await import(loaded.find((name) => /\/deps\/react\.js/.test(name)))
-        const { default: ReactDom } = await import(loaded.find((name) => /\/deps\/react-dom_client\.js/.test(name)))
+    async function openExample(page) {
+      // 冷启动时 React 可能在前 250 条资源记录之外。跟着页面取同一份模块，保留 Vite 的版本参数。
+      const modules = {}
+      function capture(request) {
+        const url = request.url()
+        if (/\/deps\/react\.js(?:\?|$)/.test(url)) modules.react = url
+        if (/\/deps\/react-dom_client\.js(?:\?|$)/.test(url)) modules.client = url
+      }
+      page.on('request', capture)
+      try {
+        await open('首页1_首页')
+      } finally {
+        page.off('request', capture)
+      }
+      assert.ok(modules.react && modules.client, 'missing React modules for ' + name)
+      await page.evaluate(async ({ example, react, client }) => {
+        const { default: React } = await import(react)
+        const { default: ReactDom } = await import(client)
         const { OverlayRootContext } = await import('/xingmang/panels/ui/Popover.tsx')
         const mount = document.createElement('div')
         mount.id = 'ime-example'
@@ -354,18 +366,29 @@ export default function register({ check, open }) {
           const { BotSettingsCard } = await import('/xingmang/panels/pages/bots/BotSettingsCard.tsx')
           const { salesDoneBot } = await import('/xingmang/panels/fixtures/bots.ts')
           const { UnsavedTextProvider, useUnsavedTextGuard } = await import('/xingmang/panels/pages/shared/unsaved-text.tsx')
+          window.firstMemoryId = salesDoneBot.memories[0].memoryId
+          window.memorySaves = []
+          const onSaveMemory = (_bot, text, memoryId) => {
+            record()
+            window.memorySaves.push([text, memoryId ?? null])
+            return new Promise((resolve) => { window.finishMemorySave = resolve })
+          }
           render(function GuardedMemory() {
             const { tracker, question } = useUnsavedTextGuard()
             return React.createElement(UnsavedTextProvider, { tracker },
-              React.createElement(BotSettingsCard, { bot: salesDoneBot, actions: { onSaveMemory: record }, startsAtLogin: true }), question)
+              React.createElement(BotSettingsCard, { bot: salesDoneBot, actions: { onSaveMemory }, startsAtLogin: true }), question)
           })
         } else {
           const { QuestionCard } = await import('/xingmang/panels/pages/bots/QuestionCard.tsx')
           const question = { id: 'q', question: '补充内容', required: true, options: [], secretInput: example === 'Bot private answer' }
           render(QuestionCard, { request: { questions: [question] }, restored: false, onAnswer: record, onStop: record })
         }
-      }, name)
-      const field = page.locator('#ime-example ' + selector)
+      }, { example: name, ...modules })
+      return page.locator('#ime-example ' + selector)
+    }
+
+    check('IME: ' + name, async (page) => {
+      const field = await openExample(page)
       if (name === 'Bot memory with unsaved changes') {
         const add = button(page.locator('#ime-example'), '添加记忆')
         await add.press('Enter')
@@ -386,5 +409,51 @@ export default function register({ check, open }) {
         assert.equal(await page.evaluate(() => window.imeActions), 1)
       }
     })
+
+    if (name !== 'Bot memory with unsaved changes') continue
+    for (const mode of ['new', 'existing']) {
+      check(`a slow save protects the ${mode} Bot memory and lets the user retry after failure`, async (page) => {
+        const field = await openExample(page)
+        const card = page.locator('#ime-example')
+        const add = button(card, '添加记忆')
+        const edit = button(card, '编辑').first()
+        const save = button(card, '保存')
+        const question = page.getByRole('dialog', { name: '有没保存的内容' })
+        await (mode === 'new' ? add : edit).press('Enter')
+        const memoryId = mode === 'new' ? null : await page.evaluate(() => window.firstMemoryId)
+        const draft = '每周五发汇总'
+        await field.fill(draft)
+        const saves = []
+        for (const success of [false, true]) {
+          const text = await field.inputValue()
+          saves.push([text, memoryId])
+          await save.press('Enter')
+          assert.equal(await save.isDisabled(), true)
+          await field.press('End')
+          await field.press('x')
+          await field.press('Enter')
+          await field.press('Escape')
+          assert.equal(await field.count(), 1)
+          assert.equal(await question.count(), 0)
+          assert.equal(await field.inputValue(), text)
+          assert.equal(await add.isDisabled(), true)
+          assert.equal(await edit.isDisabled(), true)
+          assert.deepEqual(await page.evaluate(() => window.memorySaves), saves)
+          await page.evaluate((ok) => window.finishMemorySave(ok), success)
+          if (!success) {
+            await card.locator('.bots-memory-editor input:read-write').waitFor()
+            assert.equal(await field.inputValue(), draft)
+            await field.press('Escape')
+            await button(question, '继续编辑').press('Enter')
+            await compose(page, field, { text: '并标明合计', append: true })
+            assert.equal(await field.inputValue(), draft + '并标明合计')
+          }
+        }
+        await field.waitFor({ state: 'detached' })
+        assert.equal(await add.isEnabled(), true)
+        assert.equal(await edit.isEnabled(), true)
+        assert.deepEqual(await page.evaluate(() => window.memorySaves), saves)
+      })
+    }
   }
 }
