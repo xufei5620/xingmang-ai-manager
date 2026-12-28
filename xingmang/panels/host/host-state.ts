@@ -11,7 +11,7 @@ import type {
   BillingDomainEvent,
   UiSiteId,
 } from '../../core/index'
-import type { UiRequestedPage, UiThemeChoice, XingmangUiBridgeApi } from './bridge'
+import type { UiRequestedPage, UiThemeChoice, UiWindowState, XingmangUiBridgeApi } from './bridge'
 
 /**
  * starting：还没问到。restoring：正在恢复上次的登录，先进首页，不让客户对着登录页等。
@@ -22,6 +22,8 @@ export type HostAccountPhase = 'starting' | 'restoring' | 'signed-out' | 'signed
 export interface HostUiState {
   readonly platform: DesktopPlatform
   readonly maximized: boolean
+  /** Mac 的全屏：系统那三个按钮收起来了，不用再给它们让位置。 */
+  readonly fullScreen: boolean
   readonly theme: 'light' | 'dark'
   readonly themeChoice: UiThemeChoice
   readonly phase: HostAccountPhase
@@ -70,6 +72,7 @@ export function createInitialHostState(search = ''): HostUiState {
   return {
     platform: initialPlatformFromNavigator(),
     maximized: false,
+    fullScreen: false,
     theme: initialThemeFromLocation(search),
     themeChoice: 'auto',
     phase: 'starting',
@@ -90,6 +93,11 @@ export function createInitialHostState(search = ''): HostUiState {
 
 function displayNameOf(account: AccountBasicProfile): string {
   return account.displayName?.trim() || account.username
+}
+
+/** 没说是不是全屏的，就是没有全屏。 */
+function applyWindowState(current: HostUiState, state: UiWindowState): HostUiState {
+  return { ...current, fullScreen: false, ...state }
 }
 
 /** 上一个人的东西全部清掉。窗口和外观跟人没关系，留着。 */
@@ -277,7 +285,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
         return
       }
       windowUpdatedByEvent = true
-      apply((current) => ({ ...current, ...event.state }))
+      apply((current) => applyWindowState(current, event.state))
     }),
     bridge.account.subscribe((event: AccountDomainEvent) => {
       if (event.type === 'session-changed') {
@@ -311,7 +319,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   async function start(): Promise<void> {
     const windowRead = bridge.window.getState()
       .then((result) => {
-        if (!windowUpdatedByEvent && result.ok) apply((current) => ({ ...current, ...result.data }))
+        if (!windowUpdatedByEvent && result.ok) apply((current) => applyWindowState(current, result.data))
       })
       .catch(() => undefined)
     const sessionRead = bridge.account.getSession()

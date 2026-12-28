@@ -78,6 +78,23 @@ export default function register({ check, open, visit }) {
     }
   })
 
+  check('in full screen on a Mac the brand moves up to the top, where the window buttons used to be', async (page) => {
+    await open('首页1_首页')
+    await openFixturePage(page, new URL('/xingmang/panels/preview/home-host.html', page.url()).href,
+      (timeout) => page.locator('.xm-topbar').waitFor({ timeout }), { label: 'full screen host' })
+    for (const [width, height] of [[1440, 900], [960, 560]]) {
+      await page.setViewportSize({ width, height })
+      const tops = []
+      for (const fullScreen of [false, true, false]) {
+        await page.evaluate((value) => window.homeHost.setFullScreen(value), fullScreen)
+        await page.waitForFunction((value) => document.querySelector('.xm-app[data-platform="macos"]')?.hasAttribute('data-full-screen') === value, fullScreen)
+        tops.push((await boxOf(page.locator('.xm-brand-row'))).top)
+      }
+      const bar = await boxOf(page.locator('.xm-topbar'))
+      assert.deepEqual(tops, [bar.bottom, 0, bar.bottom], `${width}x${height}`)
+    }
+  })
+
   async function openHost(page) {
     await open('首页1_首页')
     await openFixturePage(page, new URL('/xingmang/panels/preview/apps-host.html', page.url()).href,

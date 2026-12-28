@@ -7,16 +7,22 @@ export interface ColumnTool {
   logo: ProviderLogoName
   /** 这个工具里最急的一件，换工具的菜单里看得到。 */
   status?: MarkStatus
+  /** 里面有新回答，还没点开看过。 */
+  unread?: boolean
 }
 
-export interface ToolConversation {
-  id: string
-  title: string
+/** 行尾的记号照这个先后只亮一个。说不准的不给，不猜。 */
+export interface TalkMarks {
   status?: MarkStatus
-  /** 正在原版里开着。读不到就不给，不猜。 */
+  /** 正在原版里开着。 */
   openInNativeApp?: boolean
   /** 有新回答，还没点开看过。 */
   unread?: boolean
+}
+
+export interface ToolConversation extends TalkMarks {
+  id: string
+  title: string
   updatedAt: string
   /** 在哪个文件夹里。没选文件夹的不给。 */
   projectName?: string

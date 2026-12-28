@@ -2,10 +2,10 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import type { AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
-import type { ChatConversationDetail, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
+import type { ChatConversationDetail, ChatConversationStatus, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatMarkReadInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
 import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../core/chat-contract'
 import { sampleTalks, toolNow, type SampleToolId } from '../fixtures/tool-talks'
-import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, createFakeSession } from '../host/fake-bridge'
+import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, createFakeSession, fakeWindowState } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
 import type { XingmangUiBridgeApi } from '../host/bridge'
 import type { HostPage } from '../host/pages/define'
@@ -33,6 +33,12 @@ declare global {
       goneFolder: string | null
       /** 读一个工具的对话名单时主程序说读不出来。地址里写 `lists=refused` 就一打开就是这样。 */
       refuseLists: boolean
+      /** 主程序说不出哪条看没看过、在不在原版里开着。 */
+      refuseStatus: boolean
+      /** 主程序那边正在做的一条做完了，有了新回答。 */
+      finish(conversationId: string): void
+      /** Mac 上进了、出了全屏。 */
+      setFullScreen(fullScreen: boolean): void
       signIn(userId: number): void
       setCodexInstalled(installed: boolean): void
     }
@@ -77,22 +83,43 @@ function toSampleConversation(providerId: string, { id, title, status, updatedAt
   })
 }
 
+interface Sample {
+  readonly detail: ChatConversationDetail
+  readonly status: TalkStatus
+}
+
+/** 主程序另外记着的：最后一次回答、什么时候看过、在不在原版里开着。 */
+type TalkStatus = Pick<ChatConversationStatus, 'nativeState' | 'answeredAt' | 'readAt'>
+
 /** 地址里写 `talks=sample` 时，一打开就有几个工具、十来个项目的对话。 */
-function loadSamples(): Array<[string, ChatConversationDetail]> {
+function listSamples(): ReadonlyArray<Sample> {
   if (new URLSearchParams(location.search).get('talks') !== 'sample') return []
-  const tools = Object.keys(sampleTalks) as SampleToolId[]
-  return tools.flatMap((tool) => {
+  return (Object.keys(sampleTalks) as SampleToolId[]).flatMap((tool) => {
     const { pinned, projects } = sampleTalks[tool]
-    const details = [...pinned.map((each) => toSampleConversation(sampleProviders[tool], each, true)), ...projects.flatMap(({ conversations: talks }) => talks.map((each) => toSampleConversation(sampleProviders[tool], each, false)))]
-    return details.map((detail) => [detail.conversationId, detail] as [string, ChatConversationDetail])
+    const draw = (talk: ToolConversation, isPinned: boolean): Sample => {
+      const detail = toSampleConversation(sampleProviders[tool], talk, isPinned)
+      return { detail, status: { nativeState: talk.openInNativeApp ? 'open' : 'unknown', answeredAt: talk.unread ? detail.updatedAt : null, readAt: null } }
+    }
+    return [...pinned.map((talk) => draw(talk, true)), ...projects.flatMap(({ conversations: talks }) => talks.map((talk) => draw(talk, false)))]
   })
 }
 
 function loadConversations() {
-  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, loadSamples()))
+  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, listSamples().map(({ detail }) => [detail.conversationId, detail])))
+}
+
+function loadStatuses() {
+  return new Map(readStored<Array<[string, TalkStatus]>>(`statuses:${person}`, listSamples().map(({ detail, status }) => [detail.conversationId, status])))
 }
 
 let conversations = loadConversations()
+let statuses = loadStatuses()
+
+function keepStatus(id: string, change: Partial<TalkStatus>) {
+  statuses.set(id, { nativeState: 'unknown', answeredAt: null, readAt: null, ...statuses.get(id), ...change })
+  writeStored(`statuses:${person}`, [...statuses])
+  fake.emit.chat({ type: 'conversation-status-changed', sessionRevision: revision, conversationId: id })
+}
 
 function projectIdOf({ projectFolder }: Pick<ChatConversationSummary, 'projectFolder'>): string {
   return projectFolder.isDefaultWorkspace ? 'loose' : `project-${projectFolder.displayName}`
@@ -126,6 +153,7 @@ function changePerson(next: number | null) {
   revision += 1
   writeStored('person', person)
   conversations = loadConversations()
+  statuses = loadStatuses()
   fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: person, revision }) })
   if (person !== null) fake.emit.chat({ type: 'account-scope-reset', sessionRevision: revision, lease: { siteId: 'xm', userId: person, sessionRevision: revision } })
 }
@@ -167,6 +195,20 @@ const fake = createFakeBridge({
       return ok({ items: items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)), nextCursor: null })
     },
     listProjects: async (input: ChatListProjectsInput = {}) => ok(buildChatProjectPage([...conversations.values()], input, projectIdOf, readProjectSettings())),
+    async getConversationStatus() {
+      if (window.homeHost.refuseStatus) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话状态读不出来')
+      const items = [...conversations.values()].map(({ conversationId, providerId }) => {
+        const { nativeState = 'unknown', answeredAt = null, readAt = null } = statuses.get(conversationId) ?? {}
+        return { conversationId, readSessionId: `session-${revision}`, providerId, nativeState, canOpenInNativeApp: false, readAt, answeredAt, unread: answeredAt !== null && (readAt === null || answeredAt > readAt) }
+      })
+      return ok({ items, tools: [] })
+    },
+    async markConversationRead(input: ChatMarkReadInput) {
+      calls.push(['read', input])
+      if ((statuses.get(input.conversationId)?.answeredAt ?? null) !== input.answeredAt) return ok({ marked: false })
+      keepStatus(input.conversationId, { readAt: new Date().toISOString() })
+      return ok({ marked: true })
+    },
     async updateProject(input: ChatUpdateProjectInput) {
       calls.push(['project', input])
       const settings = readProjectSettings()
@@ -281,6 +323,20 @@ window.homeHost = {
   holdSend: false,
   goneFolder: null,
   refuseLists: new URLSearchParams(location.search).get('lists') === 'refused',
+  refuseStatus: new URLSearchParams(location.search).get('status') === 'refused',
+  finish(id) {
+    const detail = conversations.get(id)
+    if (!detail) return
+    const turnId = `finished-${detail.messages.length}`
+    const message = createFakeMessage(`answer-${turnId}`, turnId, 'assistant', '全部做完了')
+    const now = new Date().toISOString()
+    fake.emit.chat({ type: 'turn-completed', sessionRevision: revision, conversationId: id, turnId, message, contextUsage: detail.contextUsage })
+    changeConversation(id, { messages: [...detail.messages, message], runState: 'idle', hasPendingRequest: false, pendingRequestKind: undefined, updatedAt: now })
+    keepStatus(id, { answeredAt: now })
+  },
+  setFullScreen(fullScreen) {
+    fake.emit.window({ type: 'state-changed', state: { ...fakeWindowState, platform: 'macos', fullScreen } })
+  },
   signIn: changePerson,
   setCodexInstalled(installed) {
     catalog = createFakeCatalog(listProviders(installed), 'dsh')

@@ -2,14 +2,14 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type RefObject 
 import { BackButton, type BackTarget } from '../../ui/BackButton'
 import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
-import { StatusMark } from '../../ui/marks'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { useLoadMore } from '../history/use-load-more'
 import { ConversationRow } from './ConversationRow'
 import { ProjectSection } from './ProjectSection'
-import { describeTime, findConversation, followOpenProjects, groupByTime, type OpenedProjects } from './tool-column-view'
+import { describeTime, findConversation, followOpenProjects, groupByTime, readOtherTools, type OpenedProjects } from './tool-column-view'
+import { TrailingMark } from './TrailingMark'
 import type { ColumnTool, ConversationOrder, ToolColumnActions, ToolConversation, ToolConversations, ToolProject } from './types'
 import { useHoverCard } from './use-hover-card'
 import './tool-column.css'
@@ -42,21 +42,24 @@ export interface ToolColumnProps {
 function ToolSwitcher({ tool, tools, actions }: Pick<ToolColumnProps, 'tool' | 'tools' | 'actions'>) {
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
+  const others = open ? undefined : readOtherTools(tools, tool.id)
+  const othersId = useId()
   function choose(action: () => void) {
     setOpen(false)
     action()
   }
   return (
     <>
-      <button ref={anchor} type="button" className="tool-switcher" title="切换 AI 工具" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button ref={anchor} type="button" className="tool-switcher" title="切换 AI 工具" aria-label={tool.name} aria-describedby={others && othersId} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="tool-tile"><ProviderLogo name={tool.logo} size={18} onLight /></span><b>{tool.name}</b><Icon name="chevron-down" size={15} />
+        {others && <span id={othersId} className="tool-switcher-others"><TrailingMark marks={others.marks} toolName={tool.name} label={others.label} /></span>}
       </button>
       {open && (
         <Popover compact anchor={anchor} width={228} label="切换 AI 工具" onClose={() => setOpen(false)}>
           <PopoverCard>
-            {tools.map(({ id, name, logo, status }) => (
-              <button key={id} type="button" role="menuitemradio" aria-checked={id === tool.id} className="xm-menu-row" onClick={() => choose(() => { if (id !== tool.id) actions.onSwitchTool(id) })}>
-                <ProviderLogo name={logo} size={18} /><span className="xm-nowrap">{name}</span><span className="xm-spacer" />{id === tool.id ? <Icon name="check" size={16} className="xm-menu-check" /> : status && <StatusMark status={status} />}
+            {tools.map(({ id, name, logo, status, unread }) => (
+              <button key={id} type="button" role="menuitemradio" aria-checked={id === tool.id} className="xm-menu-row tool-switcher-row" onClick={() => choose(() => { if (id !== tool.id) actions.onSwitchTool(id) })}>
+                <ProviderLogo name={logo} size={18} /><span className="xm-nowrap">{name}</span><span className="xm-spacer" />{id === tool.id ? <Icon name="check" size={16} className="xm-menu-check" /> : <TrailingMark marks={{ status, unread }} toolName={name} />}
               </button>
             ))}
             <div className="xm-menu-rule" />

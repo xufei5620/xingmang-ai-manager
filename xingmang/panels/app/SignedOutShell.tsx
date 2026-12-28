@@ -12,6 +12,7 @@ export interface SignedOutShellProps {
   overHero?: boolean
   windowActions: WindowActions
   maximized?: boolean
+  fullScreen?: boolean
   children: ReactNode
   overlays?: ReactNode
   toast?: ToastMessage & { key: number }
@@ -85,6 +86,7 @@ export function SignedOutShell(props: SignedOutShellProps) {
       overHero={props.overHero}
       windowActions={props.windowActions}
       maximized={props.maximized}
+      fullScreen={props.fullScreen}
       overlays={props.overlays}
       toast={props.toast}
       onToastDismiss={props.onToastDismiss}

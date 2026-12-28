@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentsSnapshot } from '../../../core/agents-contract'
-import type { ChatConversationSummary, ChatProjectSummary } from '../../../core/index'
+import type { ChatConversationStatus, ChatConversationSummary, ChatProjectSummary } from '../../../core/index'
 import { createFakeConversation, createFakeProvider } from '../fake-bridge'
 import { toComposerProvider } from '../chat/provider-options'
 import { findNativeTool } from './native-app'
 import { findGroupId, findProject, findSummary, listProjectConversations, pickConversation, searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
-import type { ToolList } from './tool-lists'
+import type { ToolList, ToolListsState } from './tool-lists'
 
 const loose = { folderId: 'w', displayName: '默认工作区', isDefaultWorkspace: true }
 
@@ -123,6 +123,25 @@ describe('one AI tool as its own column', () => {
     const providers = [createFakeProvider('codex'), createFakeProvider('claude'), createFakeProvider('dsh', { availability: 'not-installed' }), createFakeProvider('grok', { availability: 'not-installed' })].map(toComposerProvider)
     const lists = { codex: ready([talk('a', { lastStopReason: 'network-disconnected' })]), claude: ready([talk('b', { runState: 'running' }), talk('c', { hasPendingRequest: true })]) }
     expect(toColumnTools(providers, lists, 'grok').map(({ id, status }) => [id, status])).toEqual([['codex', undefined], ['claude', 'waiting'], ['grok', undefined]])
+  })
+
+  it('marks an answer nobody saw and one open in the original app only when the main process is sure', () => {
+    const known = (conversationId: string, change: Partial<ChatConversationStatus>): [string, ChatConversationStatus] => [conversationId, { conversationId, readSessionId: 's', providerId: 'codex', nativeState: 'unknown', canOpenInNativeApp: false, readAt: null, answeredAt: null, unread: false, ...change }]
+    const statuses = new Map([known('new', { unread: true }), known('unsure', { unread: null }), known('native', { nativeState: 'open' }), known('closed', { nativeState: 'closed' })])
+    const list = ready(['new', 'unsure', 'native', 'closed', 'unlisted'].map((id) => talk(id)))
+    const drawn = toToolConversations(list, 50, new Set(), statuses)
+    expect(drawn.status === 'ready' && drawn.recent.map(({ id, unread, openInNativeApp }) => [id, unread, openInNativeApp])).toEqual([['new', true, false], ['unsure', false, false], ['native', false, true], ['closed', false, false], ['unlisted', false, false]])
+    expect(searchConversations(list, 'new', statuses)).toMatchObject([{ id: 'new', unread: true }])
+  })
+
+  it('lights a tool for an answer nobody saw, but not for one the customer cannot find in its column', () => {
+    const providers = [createFakeProvider('codex'), createFakeProvider('claude')].map(toComposerProvider)
+    const unread = { readSessionId: 's', providerId: 'claude', nativeState: 'unknown', canOpenInNativeApp: false, readAt: null, answeredAt: '', unread: true } as const
+    const statuses = new Map([['b', { ...unread, conversationId: 'b' }]])
+    const claude = ready([talk('b', { providerId: 'claude' })])
+    const marked = (lists: ToolListsState) => toColumnTools(providers, lists, 'codex', statuses).map((tool) => tool.unread)
+    expect(marked({ claude })).toEqual([false, true])
+    expect(marked({ claude: { ...claude, removedIds: new Set(['b']) } })).toEqual([false, false])
   })
 
   it('finds conversations by name or by project, and says so while the list is still being read', () => {

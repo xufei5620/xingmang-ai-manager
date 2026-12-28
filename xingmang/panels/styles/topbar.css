@@ -27,4 +27,4 @@
 
 /* Mac：左侧栏收成图标时比系统那三个按钮还窄一点，从它们右边开始排 */
 [data-platform='macos'] .xm-topbar { padding-right: 12px; }
-[data-platform='macos'][data-collapsed='true'] .xm-topbar { padding-left: 16px; }
+[data-platform='macos'][data-collapsed='true']:not([data-full-screen]) .xm-topbar { padding-left: 16px; }

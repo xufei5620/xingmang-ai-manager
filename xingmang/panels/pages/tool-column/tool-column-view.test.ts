@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { describeTime, findConversation, followOpenProjects, groupByTime, isProjectBusy, pickShown, readBusy, readProjectStatus } from './tool-column-view'
-import type { ToolConversation, ToolConversations, ToolProject } from './types'
+import { describeTime, findConversation, followOpenProjects, groupByTime, isProjectBusy, pickShown, readBusy, readOtherTools, readProjectMarks } from './tool-column-view'
+import type { ColumnTool, ToolConversation, ToolConversations, ToolProject } from './types'
 
 const now = new Date(2025, 11, 26, 16, 20)
 
@@ -32,9 +32,15 @@ describe('which conversations a folder lists first', () => {
 describe('what a folded folder says about its conversations', () => {
   it('shows the most urgent one, including those that were not read yet', () => {
     const inside = [conversation('a', { status: 'running' }), conversation('b', { status: 'waiting' })]
-    expect(readProjectStatus(project('orders', inside))).toBe('waiting')
-    expect(readProjectStatus(project('orders', [conversation('a')], { status: 'running' }))).toBe('running')
-    expect(readProjectStatus(project('orders', [conversation('a')]))).toBeUndefined()
+    expect(readProjectMarks(project('orders', inside), undefined).status).toBe('waiting')
+    expect(readProjectMarks(project('orders', [conversation('a')], { status: 'running' }), undefined).status).toBe('running')
+    expect(readProjectMarks(project('orders', [conversation('a')]), undefined).status).toBeUndefined()
+  })
+
+  it('tells of an answer nobody saw and of one open in the original app, but not of the answer on screen', () => {
+    const inside = [conversation('a', { unread: true }), conversation('b', { openInNativeApp: true })]
+    expect(readProjectMarks(project('orders', inside), undefined)).toEqual({ status: undefined, openInNativeApp: true, unread: true })
+    expect(readProjectMarks(project('orders', inside), 'a')).toMatchObject({ openInNativeApp: true, unread: false })
   })
 
   it('blocks removing while anything inside is still running or waiting for the customer', () => {
@@ -42,6 +48,23 @@ describe('what a folded folder says about its conversations', () => {
     expect(isProjectBusy(project('orders', [conversation('a')], { status: 'waiting' }))).toBe(true)
     expect(isProjectBusy(project('orders', [conversation('a')]))).toBe(false)
     expect(readBusy(undefined)).toBeUndefined()
+  })
+})
+
+describe('what the name of the tool on screen says about the others', () => {
+  const tools: ReadonlyArray<ColumnTool> = [
+    { id: 'codex', name: 'Codex', logo: 'openai', status: 'waiting', unread: true },
+    { id: 'claude', name: 'Claude Code', logo: 'claude-code', unread: true },
+    { id: 'dsh', name: 'DeepSeek', logo: 'deepseek', unread: true },
+  ]
+
+  it('names the tools that wait for the customer first, then those with an answer nobody saw', () => {
+    expect(readOtherTools(tools, 'claude')).toEqual({ marks: { status: 'waiting' }, label: 'Codex 待确认' })
+    expect(readOtherTools(tools, 'codex')).toEqual({ marks: { unread: true }, label: 'Claude Code、DeepSeek 有新回答' })
+  })
+
+  it('stays quiet about its own tool and about others that are only at work', () => {
+    expect(readOtherTools([tools[0], { ...tools[1], unread: false, status: 'running' }], 'codex')).toBeUndefined()
   })
 })
 
