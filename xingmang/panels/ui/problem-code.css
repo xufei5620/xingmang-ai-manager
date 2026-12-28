@@ -23,4 +23,3 @@
 .xm-problem-code > button[type='button']:hover { background: var(--hover); text-decoration: none; }
 .xm-problem-code > button > span { user-select: all; }
 .xm-problem-code > [role='status'] { white-space: normal; }
-.account-switcher-failure:has(> .xm-problem-code) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }

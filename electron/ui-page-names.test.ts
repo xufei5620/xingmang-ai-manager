@@ -231,8 +231,11 @@ async function setupStops(ui: PackageUi) {
   }
 }
 
-/** 只有经典界面才有的页和按钮。1.0 也有首页，但工具、余额、检查都不在那里；工具那边也没有光叫“打开”的按钮。 */
-const classicPlaces = /首页|检查页|「检查」|工具卡片|个人中心|「运行环境」|「打开」/
+/**
+ * 只有经典界面才有的页和按钮。1.0 也有首页，但工具、余额、检查都不在那里。光叫“打开”的按钮 1.0 只有
+ * 首页对话用不了的工具才有（Grok），所以只放行说着 Grok 的，和两种按钮都点到的那半句。
+ */
+const classicPlaces = /首页|检查页|「检查」|工具卡片|个人中心|「运行环境」|(?<!「在终端中打开」或|Grok 的)「打开」/
 
 /** 不是星芒里的名字：历史账号官网和 Windows、Mac 自带的。 */
 const namesElsewhere = [
@@ -346,7 +349,7 @@ describe('page names in what the main process says', () => {
     expect(said.filter((sentence) => sentence.includes('自检未完成'))).toEqual([expect.stringContaining('检查网络和配置')])
     // 先去系统设置放行，再回来打开。
     const [denied] = said.filter((sentence) => sentence.startsWith('Mac 未允许星芒访问'))
-    expect(denied).toMatch(/请打开「系统设置 .+然后再次点击「在终端中打开」或「开始使用」。$/)
+    expect(denied).toMatch(/请打开「系统设置 .+然后再次点击「在终端中打开」或「打开」。$/)
     expect(missingFromNewInterface(said, namesElsewhere)).toEqual([])
     // 文件夹没了，要说清去哪里换一个，跟 Linux 上一样。
     expect(said.filter((sentence) => sentence.includes('如文件夹已不存在'))).toEqual([expect.stringMatching(/如文件夹已不存在，请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」。$/)])
@@ -363,7 +366,7 @@ describe('page names in what the main process says', () => {
     expect(missingFromNewInterface(said, namesElsewhere)).toEqual([])
     // 这几个名字 1.0 别处有，只是不在客户看到这句话的地方，对名字查不出来。
     for (const sentence of unfinishedChecks) expect(sentence).toMatch(/请稍后点击「重新检测」。?$/)
-    expect(openingCodexDesktop).toContain('请关闭所有 Codex 窗口后点击「开始使用」')
+    expect(openingCodexDesktop).toContain('请关闭所有 Codex 窗口后点击「打开原版」')
     // 太长或者带技术词，工具页就换成笼统的一句，等于没说。
     for (const sentence of [openingCodexDesktop, ...others]) expect(customerSentence(sentence, '没有显示原话')).toBe(sentence)
     // 画布上那颗按钮叫“查询结果”，图片页上叫“重新保存”，所以这一句不说按钮名。
@@ -379,7 +382,7 @@ describe('page names in what the main process says', () => {
 
   it('names the button that really asks about replacing an expired key, tool by tool', async () => {
     const { describeToolSetupFailure, expired } = await setupStops('1.0')
-    // Codex、Claude Code 的“开始使用”是去首页对话，不会问；Grok 和 Codex 桌面端没有“在终端中打开”。
+    // Codex、Claude Code 的“在星芒里用”是去首页对话，不会问；Grok 和 Codex 桌面端没有“在终端中打开”。
     const buttons = Object.fromEntries(activeProviderIds.map((provider) => {
       const { reason, action } = describeToolSetupFailure(`同步失败：${expired}`, provider)
       expect(action).toBe('confirm-key')
@@ -387,8 +390,8 @@ describe('page names in what the main process says', () => {
     }))
     expect(buttons).toEqual({
       claude: ['AI 智能体', '…（管理）', '在终端中打开'],
-      codex: ['AI 智能体', '…（管理）', '在终端中打开', '开始使用'],
-      grok: ['AI 智能体', '开始使用'],
+      codex: ['AI 智能体', '…（管理）', '在终端中打开', '打开原版'],
+      grok: ['AI 智能体', '打开'],
     })
     // 换账号来源没成时直接说的是这句，那时已经退回原来的来源，没有东西可以确认。
     expect(expired).toBe('原密钥已过有效期，本次未自动更换。如需继续使用，请联系客服。')
