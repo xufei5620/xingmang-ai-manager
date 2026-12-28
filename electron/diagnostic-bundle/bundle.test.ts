@@ -95,6 +95,32 @@ function sources(overrides: Partial<DiagnosticBundleSources> = {}): DiagnosticBu
 }
 
 describe('diagnostic bundle', () => {
+  it('keeps adjacent masked rows separate when the original quoted fields were incomplete', async () => {
+    const redactor = createBundleRedactor(windowsContext)
+    const messages = ['错误一 {\\"password\\":\\"fixtureMarker', '正常日志', '错误二 {\\"token\\":\\"fixtureMarker']
+    const result = await buildDiagnosticBundle(sources({ logs: async () => messages.map((message) => entry({ message })) }), redactor, now)
+    expect(result.missing).toEqual([])
+    const log = readZip(result.content).get('01-xingmang-core/main-runtime.log')!
+    expect(log).toContain('正常日志')
+    expect(log).not.toContain('fixtureMarker')
+    expect(log.match(/\[REDACTED\]/g)).toHaveLength(2)
+    expect(redactor.text(log)).toContain('正常日志')
+  })
+
+  it('retains three normal messages and replaces only the unverifiable entry in the actual zip', async () => {
+    const messages = ['第一条', '{"tokens":1200}', '{"tokens":{"input":900}}', '第二条', '未能核对',
+      '{\\"password\\":\\"fixtureMarker', '-----BEGIN PRIVATE KEY----- fixtureMarker -----END PRIVATE KEY-----', '第三条']
+    const redactor = createBundleRedactor(windowsContext)
+    const result = await buildDiagnosticBundle(sources({ logs: async () => messages.map((message) => entry({ message })) }), {
+      ...redactor, isClean: (value, fields) => !value.includes('未能核对') && redactor.isClean(value, fields),
+    }, now)
+    expect(result.missing).toEqual([])
+    const log = readZip(result.content).get('01-xingmang-core/main-runtime.log')!
+    expect(log.trimEnd().split('\n')).toHaveLength(messages.length)
+    for (const message of ['第一条', '第二条', '第三条', '已隐去', '{"tokens":1200}', '{"tokens":{"input":900}}']) expect(log).toContain(message)
+    expect(log).not.toMatch(/fixtureMarker|未能核对/)
+  })
+
   it('preserves permitted log bodies in the archive when a source also names a user', async () => {
     const redactor = createBundleRedactor({ ...windowsContext, identityNames: ['install', 'window', 'main', 'chat'] })
     const logs = ['install', 'main', 'window', 'chat', 'canvas', 'unknown'].map((source, index) =>
@@ -191,6 +217,17 @@ describe('diagnostic bundle', () => {
 })
 
 describe('bundle redactor', () => {
+  it('checks a cut-off masked field independently of the JSON container and its neighbours', () => {
+    const redactor = createBundleRedactor(windowsContext)
+    const masked = redactor.text('{\\"password\\":\\"fixtureMarker')
+    expect(masked).toContain('[REDACTED]')
+    expect(redactor.isClean(JSON.stringify([{ message: masked }, { message: '下一条' }]))).toBe(true)
+    for (const other of ['{\\"password\\":\\"fixtureMarker', masked + 'suffix', '{\\"password\\":\\"[REDACTED]suffix',
+      Buffer.from('pwd=fixtureMarker').toString('hex')]) {
+      expect(redactor.isClean(JSON.stringify([{ message: masked }, { message: other }]))).toBe(false)
+    }
+  })
+
   it('hides non-ASCII and spaced user names in every spelling', () => {
     const redactor = createBundleRedactor({ userHome: 'C:\\Users\\张三', codexHome: 'D:\\codex', identityNames: ['张三', 'zhangsan-pc'], secrets: [] })
     const text = redactor.text(`C:\\Users\\张三\\a.txt D:\\张三的资料\\b.txt ${encodeURIComponent('张三')} ZHANGSAN-PC /home/张三/x`)

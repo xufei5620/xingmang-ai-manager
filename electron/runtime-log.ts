@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { defaultProviderConfigRoots } from './codex-home'
-import { redactCommandText } from './command-runner'
+import { cleanCommandOutput, redactCommandText } from './command-runner'
 import { readReportIdentityNames } from './diagnostic-bundle/identity'
 import { canIncludeLogMessage, createBundleRedactor, redactReportText, ReportPrivacyError, type BundleRedactor, type BundleRedactionContext } from './diagnostic-bundle/redactor'
 import { isRecord } from './input-guards'
@@ -181,35 +181,76 @@ function redactHomeInValue(value: unknown, homeDirectory: string, platform: Node
   return value
 }
 
-// 读取旧日志、写新日志时不访问配置。先遮住编码、转义过的凭据，再按字段预算取整段，
-// 不能把没有固定前缀的值从中间截断，否则导出时拿着完整值也认不出来。
-function safeText(value: string, limit = MAX_TEXT_LENGTH): string {
-  const shown = maskEmailAddresses(redactWrappedSecrets(value, { redactPlain: redactCommandText }))
-  if (shown.length <= limit) return shown
-  // 目录、主机名和本地地址也可能跨过字段上限。只在需要缩短时做额外检查，
-  // 不在日志写入期间触发配置读取（读取失败本身会写日志）。
+type LogText = (value: string, limit?: number) => string
+const truncated = '[TRUNCATED]'
+
+function localText(value: string): string {
+  return maskEmailAddresses(redactWrappedSecrets(value, { redactPlain: redactCommandText }))
+}
+
+// 安装程序会在错误原因之前放整页依赖清单。只选取明文报错，解开的内容仍须完整脱敏。
+function diagnosticMessage(value: string): string {
+  if (!/^\s*\{/.test(value)) return value
   try {
-    const protectedText = createRuntimeFeedbackRedactor().text(shown, Number.POSITIVE_INFINITY)
-    return cutAtBreak(protectedText, limit, 'pending-secrets') || '[TRUNCATED]'
+    const parsed: unknown = JSON.parse(value)
+    if (isRecord(parsed)) {
+      if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message
+      if (isRecord(parsed.error) && typeof parsed.error.message === 'string' && parsed.error.message.trim()) return parsed.error.message
+    }
   } catch {
-    return '[TRUNCATED]'
+    // 一段普通报错也可能以左花括号开头。
+  }
+  return value
+}
+
+// 读旧日志时把需要缩短的字段留到快照阶段，再按该次请求的值保护。写入期间只用内存，
+// 绝不触发配置读取（读取失败本身会写日志）。同一条记录的各字段共用一份上下文。
+function createLogText(getRedactor: () => BundleRedactor = createRuntimeFeedbackRedactor, defer?: () => void): LogText {
+  let redactor: BundleRedactor | undefined
+  return (value, limit = MAX_TEXT_LENGTH) => {
+    if (value.length <= limit && !value.endsWith(truncated)) {
+      const shown = localText(value)
+      if (shown.length <= limit) return shown
+    }
+    if (defer) {
+      defer()
+      return value
+    }
+    try {
+      redactor ??= getRedactor()
+      // 去掉终端控制字符或解开 JSON 后，原来隔开的两段可能拼成一个完整的已知值。
+      const protectedText = redactor.text(cleanCommandOutput(value), Number.POSITIVE_INFINITY)
+      const source = value.length > limit ? diagnosticMessage(protectedText) : protectedText
+      const shown = localText(source === protectedText ? source : redactor.text(cleanCommandOutput(source), Number.POSITIVE_INFINITY))
+      if (shown.length <= limit) return shown
+      const head = cutAtBreak(shown, limit - truncated.length, 'pending-secrets')
+      return head + truncated
+    } catch {
+      return truncated
+    }
   }
 }
 
-function sanitizeValue(value: unknown, depth = 0, key = ''): unknown {
+function logSource(source: string, safeText: LogText): string {
+  const shown = safeText(source, 80)
+  // 不能让被改写的来源恰巧变成允许外带正文的分类。
+  return shown !== source && canIncludeLogMessage(shown) ? '[REDACTED]' : shown
+}
+
+function sanitizeValue(value: unknown, safeText: LogText, depth = 0, key = ''): unknown {
   if (isSensitiveFieldName(key) || SENSITIVE_KEY.test(key)) return '[REDACTED]'
   if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') {
     return value ?? null
   }
   if (typeof value === 'string') return safeText(value)
-  if (typeof value === 'bigint') return value.toString()
+  if (typeof value === 'bigint') return safeText(value.toString())
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return '[REDACTED]'
   if (depth >= MAX_DETAIL_DEPTH) return '[TRUNCATED]'
   if (value instanceof Error) {
     const metadata = Object.fromEntries(
       Object.entries(value)
         .slice(0, MAX_DETAIL_ITEMS)
-        .map(([name, entry]) => [safeText(name), sanitizeValue(entry, depth + 1, name)]),
+        .map(([name, entry]) => [safeText(name), sanitizeValue(entry, safeText, depth + 1, name)]),
     )
     // `new Error(message, { cause })` defines cause as non-enumerable, so the
     // entries above never reach it, and a wrapped failure would be logged as
@@ -218,7 +259,7 @@ function sanitizeValue(value: unknown, depth = 0, key = ''): unknown {
     // (RealmAccountError) already has it among the entries.
     const cause = value.cause === undefined || 'cause' in metadata
       ? {}
-      : { cause: sanitizeValue(value.cause, depth + 1, 'cause') }
+      : { cause: sanitizeValue(value.cause, safeText, depth + 1, 'cause') }
     return {
       ...metadata,
       name: safeText(value.name),
@@ -230,21 +271,21 @@ function sanitizeValue(value: unknown, depth = 0, key = ''): unknown {
   if (Array.isArray(value)) {
     const items = value.slice(0, MAX_DETAIL_ITEMS)
     const credentials = new Set(credentialArgumentValues(items.map((item) => typeof item === 'string' ? item : '')))
-    return items.map((entry) => typeof entry === 'string' && credentials.has(entry) ? '[REDACTED]' : sanitizeValue(entry, depth + 1))
+    return items.map((entry) => typeof entry === 'string' && credentials.has(entry) ? '[REDACTED]' : sanitizeValue(entry, safeText, depth + 1))
   }
   if (typeof value === 'object') {
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
         .slice(0, MAX_DETAIL_ITEMS)
-        .map(([name, entry]) => [safeText(name), sanitizeValue(entry, depth + 1, name)]),
+        .map(([name, entry]) => [safeText(name), sanitizeValue(entry, safeText, depth + 1, name)]),
     )
   }
   return safeText(String(value))
 }
 
-function sanitizeDetail(detail: unknown): Record<string, unknown> | null {
+function sanitizeDetail(detail: unknown, safeText: LogText): Record<string, unknown> | null {
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return null
-  const shown = sanitizeValue(detail)
+  const shown = sanitizeValue(detail, safeText)
   return isRecord(shown) ? shown : null
 }
 
@@ -288,15 +329,15 @@ function emptySummary(): RuntimeLogFileSummary {
   return { entries: [], nonDebugEntries: [], total: 0, counts: emptyCounts(), sources: [], sizeBytes: 0 }
 }
 
-function normalizeEntry(value: RuntimeLogEntry): RuntimeLogEntry {
+function normalizeEntry(value: RuntimeLogEntry, safeText: LogText): RuntimeLogEntry {
   return {
     level: value.level,
     id: safeText(value.id),
     timestamp: safeText(value.timestamp),
-    source: safeText(value.source, 80),
+    source: logSource(value.source, safeText),
     event: safeText(value.event, 120),
     message: safeText(value.message),
-    detail: sanitizeDetail(value.detail),
+    detail: sanitizeDetail(value.detail, safeText),
   }
 }
 
@@ -306,6 +347,12 @@ function normalizeEntry(value: RuntimeLogEntry): RuntimeLogEntry {
  * 的 sanitizeDetail 就此省掉了。
  */
 export function summarizeRuntimeLogFile(content: string): RuntimeLogFileSummary {
+  return parseRuntimeLogFile(content)
+}
+
+function parseRuntimeLogFile(content: string, pending?: WeakSet<RuntimeLogEntry>): RuntimeLogFileSummary {
+  let deferred = false
+  const safeText = createLogText(undefined, pending && (() => { deferred = true }))
   const counts = emptyCounts()
   const sources = new Set<string>()
   const recent: RuntimeLogEntry[] = []
@@ -323,7 +370,7 @@ export function summarizeRuntimeLogFile(content: string): RuntimeLogFileSummary 
     if (!validEntry(value)) continue
     total += 1
     counts[value.level] += 1
-    sources.add(safeText(value.source, 80))
+    sources.add(logSource(value.source, safeText))
     recent.push(value)
     if (recent.length >= MAX_SNAPSHOT_LIMIT * 2) recent.splice(0, recent.length - MAX_SNAPSHOT_LIMIT)
     if (value.level !== 'debug') {
@@ -336,7 +383,9 @@ export function summarizeRuntimeLogFile(content: string): RuntimeLogFileSummary 
   const normalize = (entry: RuntimeLogEntry) => {
     const existing = normalized.get(entry)
     if (existing) return existing
-    const next = normalizeEntry(entry)
+    deferred = false
+    const next = normalizeEntry(entry, safeText)
+    if (deferred) pending?.add(next)
     normalized.set(entry, next)
     return next
   }
@@ -432,6 +481,7 @@ export class RuntimeLogStore {
   private describeEnvironment: RuntimeEnvironmentDescriber | null = null
   private describeSelfCheck: RuntimeSelfCheckDescriber | null = null
   private describeRedaction?: FeedbackRedaction
+  private cachedRedaction?: () => ReturnType<FeedbackRedaction>
   private describeHost: RuntimeHostDescriber | null = null
   private describeAccount: RuntimeAccountDescriber | null = null
   private writeQueue: Promise<void> = Promise.resolve()
@@ -440,6 +490,8 @@ export class RuntimeLogStore {
   private writeSynchronously = false
   // 每个日志文件一份解析结果，键是文件路径，所以最多 archiveCount + 1 份，天然有界。
   private readonly parsedFiles = new Map<string, { fingerprint: string; summary: RuntimeLogFileSummary }>()
+  // 这里只标出需要按当前配置复核的记录，不另留一份日志或配置。轮转、清空后随缓存一起释放。
+  private readonly pendingEntries = new WeakSet<RuntimeLogEntry>()
   private sequence = 0
   private readonly unsavedEntries: RuntimeLogEntry[] = []
   private writeFailure: (RuntimeLogWriteFailure & { detail: string }) | null = null
@@ -471,8 +523,13 @@ export class RuntimeLogStore {
     this.describeSelfCheck = describe
   }
 
-  attachFeedbackRedaction(describe: FeedbackRedaction): void {
+  attachFeedbackRedaction(describe: FeedbackRedaction, cached?: () => ReturnType<FeedbackRedaction>): void {
     this.describeRedaction = describe
+    this.cachedRedaction = cached
+  }
+
+  private localLogText(): LogText {
+    return createLogText(() => createRuntimeFeedbackRedactor(this.cachedRedaction?.()))
   }
 
   private feedbackContext(cachedOnly: boolean): ReturnType<FeedbackRedaction> | undefined {
@@ -485,11 +542,13 @@ export class RuntimeLogStore {
   }
 
   // 客服留言与附带报告必须用同一批值。等生成报告期间，另一笔请求可能已更换了缓存。
-  // 只交出去两个能力，配置值留在闭包里，不进入预览缓存和 IPC 返回值。
+  // 快照和报告共用这次的核对范围，配置值留在闭包里，不进入预览缓存和 IPC 返回值。
   prepareFeedback(cachedOnly = false) {
     const context = this.feedbackContext(cachedOnly)
+    const redactor = createRuntimeFeedbackRedactor(context)
     return {
-      redactor: createRuntimeFeedbackRedactor(context),
+      redactor,
+      snapshot: (limit?: number) => this.snapshot(limit, { redactor }),
       capture: (limit: number, maxLength: number) => this.captureFeedbackReport(limit, maxLength, undefined, context?.secrets),
     }
   }
@@ -528,14 +587,15 @@ export class RuntimeLogStore {
     detail?: unknown,
   ): void {
     const timestamp = this.now().toISOString()
+    const safeText = this.localLogText()
     const entry: RuntimeLogEntry = {
       id: `${timestamp}:${process.pid}:${this.sequence += 1}`,
       timestamp,
       level,
-      source: safeText(source, 80),
+      source: logSource(source, safeText),
       event: safeText(event, 120),
       message: safeText(message),
-      detail: sanitizeDetail(detail),
+      detail: sanitizeDetail(detail, safeText),
     }
     let stored = entry
     let line = `${JSON.stringify(entry)}\n`
@@ -574,6 +634,7 @@ export class RuntimeLogStore {
    * 什么也看不出来，客服拿到的报告也是空的。现在记下原因，并把这条留在内存里。
    */
   private recordWriteFailure(entry: RuntimeLogEntry, error: unknown): void {
+    this.pendingEntries.add(entry)
     this.unsavedEntries.push(entry)
     if (this.unsavedEntries.length > MAX_UNSAVED_ENTRIES) {
       this.unsavedEntries.splice(0, this.unsavedEntries.length - MAX_UNSAVED_ENTRIES)
@@ -587,7 +648,7 @@ export class RuntimeLogStore {
       reason: describeRuntimeLogWriteFailure(error),
       lostEntries: 1,
       firstFailedAt: this.now().toISOString(),
-      detail: safeText(message, 300),
+      detail: this.localLogText()(message, 300),
     }
   }
 
@@ -708,7 +769,7 @@ export class RuntimeLogStore {
             this.parsedFiles.delete(filePath)
             continue
           }
-          const summary = summarizeRuntimeLogFile(content)
+          const summary = parseRuntimeLogFile(content, this.pendingEntries)
           // 读完再对一次指纹：只有确实没变过的那一份才值得留下来复用。
           if (await fingerprintLogFile(filePath) === fingerprint) {
             this.parsedFiles.set(filePath, { fingerprint, summary })
@@ -727,11 +788,12 @@ export class RuntimeLogStore {
             level: 'warn',
             source: 'runtime-log',
             event: 'read-failed',
-            message: safeText(`无法读取日志文件 ${path.basename(filePath)}：${
+            message: this.localLogText()(`无法读取日志文件 ${path.basename(filePath)}：${
               error instanceof Error ? error.message : String(error)
             }`),
             detail: null,
           }
+          this.pendingEntries.add(entry)
           parts.push({
             entries: [entry],
             nonDebugEntries: [entry],
@@ -756,11 +818,13 @@ export class RuntimeLogStore {
    * `excludeDebug` 只影响附带的条目：总数与分级计数照旧按全部日志算，文件里
    * 的调试级记录也照旧留着。
    */
-  async snapshot(limit = 1_000, options: { excludeDebug?: boolean } = {}): Promise<RuntimeLogSnapshot> {
+  async snapshot(limit = 1_000, options: { excludeDebug?: boolean; redactor?: BundleRedactor } = {}): Promise<RuntimeLogSnapshot> {
     const safeLimit = Number.isInteger(limit) ? Math.min(Math.max(limit, 1), MAX_SNAPSHOT_LIMIT) : 1_000
     const summary = await this.readSummary()
     const candidates = options.excludeDebug ? summary.nonDebugEntries : summary.entries
     const selected = candidates.slice(-safeLimit).reverse()
+    const safeText = createLogText(() => options.redactor ?? createRuntimeFeedbackRedactor(this.feedbackContext(true)))
+    const sources = new Set(summary.sources.map((source) => logSource(source, safeText)))
     return {
       generatedAt: this.now().toISOString(),
       directory: this.directory,
@@ -769,10 +833,10 @@ export class RuntimeLogStore {
       total: summary.total,
       truncated: summary.total > selected.length,
       counts: summary.counts,
-      sources: [...summary.sources].sort((left, right) => left.localeCompare(right)),
+      sources: [...sources].sort((left, right) => left.localeCompare(right)),
       currentProcessId: process.pid,
       startedAt: this.startedAt,
-      entries: selected,
+      entries: selected.map((entry) => this.pendingEntries.has(entry) ? normalizeEntry(entry, safeText) : entry),
       ...(this.writeFailure ? {
         writeFailure: {
           reason: this.writeFailure.reason,
@@ -812,12 +876,12 @@ export class RuntimeLogStore {
     // 调试级主要是每次 IPC 读取的耗时记录，开着加速页一个下午就能有上千条，
     // 按条数取最近 600 条时会把登录、写 Key、拉起工具这些真正有用的记录挤出去。
     // 报告里默认不附，本机日志文件照留。
-    const snapshot = await this.snapshot(limit, { excludeDebug: true })
-    const debugOmitted = snapshot.counts.debug > 0
-    const writeFailure = this.writeFailure
     const context = this.feedbackContext(knownSecrets !== undefined)
     const secrets = knownSecrets ?? context?.secrets
     const redactor = createRuntimeFeedbackRedactor(context, secrets)
+    const snapshot = await this.snapshot(limit, { excludeDebug: true, redactor })
+    const debugOmitted = snapshot.counts.debug > 0
+    const writeFailure = this.writeFailure
     const accountLine = this.readAccountLine()
     const localGeneratedAt = formatFeedbackLocalTime(new Date(snapshot.generatedAt))
     const headLines = (attached: number, sizeTrimmed: boolean) => [
@@ -840,7 +904,7 @@ export class RuntimeLogStore {
       `日志目录: ${snapshot.directory}`,
       ...(writeFailure ? [
         `日志写入失败: 本次启动有 ${writeFailure.lostEntries} 条没写进日志文件（${writeFailure.reason}，`
-          + `${writeFailure.detail}），下面附的是软件内存里留下的`,
+          + `${redactor.text(writeFailure.detail)}），下面附的是软件内存里留下的`,
       ] : []),
     ]
     const sections: string[] = []

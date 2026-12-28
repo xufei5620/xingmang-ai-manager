@@ -295,11 +295,13 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   }
   // 原来在启动回调后段才挂上（要读的扫描快照在那里才声明），由 main.ts 照旧在那个位置调用。
   function attachFeedbackDescribers({ latestTraySystem, readPrivacySwitches }: FeedbackDescriberOptions): void {
-    runtimeLog.attachFeedbackRedaction((cachedOnly) => ({
-      userHome: codexContext.userHome,
-      codexHome: codexContext.codexHome,
-      secrets: cachedOnly ? [...latestDiagnosticsKeys, ...latestReportKeys.values()] : sensitiveKeyValues('feedback'),
-    }))
+    // 写日志时绝不能读文件，读取失败本身就要写日志。只交给它一个读内存的入口。
+    const roots = { userHome: codexContext.userHome, codexHome: codexContext.codexHome }
+    const cachedRedaction = () => ({ ...roots, secrets: [...latestDiagnosticsKeys, ...latestReportKeys.values()] })
+    runtimeLog.attachFeedbackRedaction(
+      (cachedOnly) => cachedOnly ? cachedRedaction() : { ...roots, secrets: sensitiveKeyValues('feedback') },
+      cachedRedaction,
+    )
     // 客服收到反馈报告的第一句总是「你的工具是什么版本、怎么装的、配置指向哪」。
     // 这几行就答这三件事：只读上一次扫描留下的快照（latestTraySystem），不为了
     // 生成一份报告再发一轮探测；配置按用户当前所在的站点对账（同上面的

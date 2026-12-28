@@ -17,7 +17,7 @@ function closingQuoteAt(value: string, quote: string, from: number): number {
   return at
 }
 
-function redactEscapedFields(value: string): string {
+function redactEscapedFields(value: string, closeMaskedFields: boolean): string {
   const unclosed = new Set<string>()
   let result = ''
   let copied = 0
@@ -26,14 +26,18 @@ function redactEscapedFields(value: string): string {
     const start = wrappedSecretField.lastIndex
     const quote = field[1]
     // 从前面找不到的，从后面也找不到：记下来，免得每一处都读到头。
-    let end = unclosed.has(quote) ? -1 : closingQuoteAt(value, quote, start)
-    if (end < 0) {
+    const closing = unclosed.has(quote) ? -1 : closingQuoteAt(value, quote, start)
+    let end = closing
+    if (closing < 0) {
       // 没有收尾的（被截断的）只读到换行：再往后是别的话，一起遮掉就看不出后面写了什么。
       unclosed.add(quote)
       const rest = value.slice(start).search(/[\r\n]/)
       end = rest < 0 ? value.length : start + rest
     }
     result += `${value.slice(copied, start)}${redacted}`
+    // Formatting a report joins independently redacted records. A missing
+    // delimiter must not consume the next record during the final pass.
+    if (closing < 0 && closeMaskedFields) result += quote
     copied = end
     wrappedSecretField.lastIndex = end
   }
@@ -153,6 +157,7 @@ function hidesPacked(run: string, hideAll: boolean, sensitive: (text: string) =>
 }
 
 export interface WrappedSecretOptions {
+  readonly closeMaskedFields?: boolean
   /** 照原样打印时怎么遮。解开以后遮了跟没遮不一样，就是里面有要遮的。 */
   readonly redactPlain?: (value: string) => string
   /** 解开以后读得通的一律遮掉，不管里面是什么。诊断包用：里面可能是聊天内容。 */
@@ -163,6 +168,55 @@ export interface WrappedSecretOptions {
 
 const privacyMarkers = [redacted, '[已隐去]', '[REDACTED_EMAIL]', '[REDACTED_URL]', '[TRUNCATED]', '[ABSOLUTE_PATH]', '[USER]', '[CODEX_HOME]', '[MEDIA]', '[IP]', '[文件]', '%USERPROFILE%']
 
+// 启动早期还读不到配置。那时已缩短的字段，等有了配置再看一遍记号前的尾巴。
+// 只对单个字段做，不能在拼好的报告里跨行匹配。用前缀表避免遇到一长串重复字时反复回读。
+export function redactTruncatedSuffix(value: string, secretForms: readonly string[]): string {
+  const marker = '[TRUNCATED]'
+  if (!value.endsWith(marker)) return value
+  const end = value.length - marker.length
+  let longest = 0
+  for (const secret of secretForms) {
+    const size = Math.min(secret.length, end)
+    if (size <= longest || !secret.slice(0, size).includes(value[end - 1])) continue
+    const prefix = new Uint32Array(size)
+    function advance(matched: number, character: string): number {
+      while (matched && secret[matched] !== character) matched = prefix[matched - 1]
+      return secret[matched] === character ? matched + 1 : 0
+    }
+    for (let i = 1; i < size; i++) prefix[i] = advance(prefix[i - 1], secret[i])
+    let matched = 0
+    for (let i = end - size; i < end; i++) matched = advance(matched, value[i])
+    longest = Math.max(longest, matched)
+  }
+  if (!longest || (longest <= redacted.length && value.endsWith(redacted, end))) return value
+  const start = end - longest
+  // A different complete value may straddle the new boundary. Its exact
+  // match would be lost after replacing the suffix. Neither side of this
+  // window fits a whole value, so any hit crosses the proposed cut.
+  for (const secret of secretForms) {
+    if (secret.length < 2 || secret.length > end) continue
+    const window = value.slice(Math.max(0, start - secret.length + 1), Math.min(end, start + secret.length - 1))
+    if (window.includes(secret)) return redacted + marker
+  }
+  return value.slice(0, start) + redacted + marker
+}
+
+// Long installer output has no fixed sentence delimiter. Keep complete words,
+// version pins and file names in the leading diagnostic, stopping at an
+// assignment or an opaque run. Do not end inside a tag or an attribute.
+function diagnosticPrefix(prefix: string): string {
+  if (/^\s*(?:<!doctype\s+html\b|<(?:html|head|body|title|h[1-6]|div|p|pre)\b)/i.test(prefix)) {
+    const tag = prefix.lastIndexOf('<')
+    const closed = prefix.lastIndexOf('>')
+    const end = tag > closed ? tag : Math.max(closed + 1, prefix.lastIndexOf(' '), prefix.lastIndexOf('\t'))
+    return prefix.slice(0, Math.max(0, end)).trimEnd()
+  }
+  const word = /[ \t]*(?:\[(?:DEBUG|INFO|WARN|ERROR)\]|[A-Za-z]{1,32}|\d{3}|-|(?:[A-Za-z0-9_-]{1,48}@|v?)\d{1,8}(?:\.\d{1,8}){1,5}|[A-Za-z0-9_-]{1,48}(?:\.[A-Za-z0-9_-]{1,16}){1,4})(?:,|[:!]?[ \t]+)/y
+  let end = 0
+  while (word.test(prefix)) end = word.lastIndex
+  return prefix.slice(0, end).trimEnd()
+}
+
 /** 已脱敏的内容优先停在空白处。中文长段落没有空格时也要留出正文，别把记号或代理对切开。 */
 export function cutAtBreak(value: string, maximum: number, mode: 'protected' | 'pending-secrets' = 'protected'): string {
   if (maximum <= 0) return ''
@@ -171,15 +225,10 @@ export function cutAtBreak(value: string, maximum: number, mode: 'protected' | '
   const mark = Math.max(head.lastIndexOf('['), head.lastIndexOf('%'))
   if (mark >= 0 && privacyMarkers.some((text) => value.startsWith(text, mark) && mark + text.length > maximum)) return head.slice(0, mark)
   if (mode === 'pending-secrets') {
-    // Logging cannot open a config file. A value unrecognisable by shape
-    // may be joined to Chinese prose or span spaces. Do not persist a
-    // fragment that an exact match at export time could no longer find.
-    // An installer can emit pages of ordinary words with no sentence
-    // terminator. Keep whole words from the start, reserving the maximum
-    // configured key length (ipc/handlers/config.ts) before the cut. An
-    // opaque token or an assignment ends this fallback, not the whole log.
-    const prefix = head.slice(0, Math.max(0, maximum - 4_096))
-    const prose = /^(?:(?:\[(?:DEBUG|INFO|WARN|ERROR)\]|[A-Za-z]{1,32}[:!]?|\d{3}|-)[ \t]+)+/.exec(prefix)?.[0].trimEnd() ?? ''
+    // Reserve the maximum configured key length for the prose fallback.
+    // A value may also span punctuation or Chinese text. The caller marks
+    // the cut so a later context can check the exact overlap above.
+    const prose = diagnosticPrefix(head.slice(0, Math.max(0, maximum - 4_096)))
     for (let end = head.length; end > prose.length; end -= 1) {
       const last = head[end - 1]
       if (/[\p{Script=Han}。！？；\r\n]/u.test(last)
@@ -230,7 +279,7 @@ export function redactWrappedSecrets(value: string, options: WrappedSecretOption
   }
 
   function redactAt(text: string, depth: number): string {
-    const plain = redactEscapedFields(redactPlain(text))
+    const plain = redactEscapedFields(redactPlain(text), options.closeMaskedFields === true)
     if (depth >= maximumDepth) return plain
     return plain
       .replace(unbrokenRun, (run) => {

@@ -399,6 +399,55 @@ describe('diagnostics domain', () => {
 })
 
 describe('diagnostic and support output privacy', () => {
+  it('keeps usable records in a mixed log on screen and in all exports', async () => {
+    const messages = ['之前正常', '{"tokens":1200}', '{"tokens":{"input":1200}}', '中间正常',
+      '{\\"password\\":\\"fixtureMarker', '-----BEGIN PRIVATE KEY----- fixtureMarker -----END PRIVATE KEY-----', '最后正常']
+    const entries = messages.map((message, index) => logEntry(String(index), { message }))
+    const fixture = createFixture({ readLogs: async () => entries })
+    const listed = await fixture.service.listLogs()
+    expect(listed.ok).toBe(true)
+    if (!listed.ok) throw new Error('no logs')
+    expect(listed.data).toHaveLength(messages.length)
+    const exported = await fixture.service.exportLogs({ entryIds: entries.map(({ id }) => id) })
+    expect(exported).toMatchObject({ ok: true, data: { count: messages.length } })
+    const file = fs.readFileSync(path.join(fixture.downloads, fs.readdirSync(fixture.downloads)[0]), 'utf8')
+    for (const output of [listed.data.map(({ message }) => message).join('\n'), file]) {
+      for (const message of messages.slice(0, 4).concat('最后正常')) expect(output).toContain(message)
+      expect(output).not.toContain('fixtureMarker')
+    }
+    expect(await fixture.service.exportBundle()).toMatchObject({ ok: true })
+    expect(entries.map(({ message }) => message)).toEqual(messages)
+  })
+
+  it('isolates an unverifiable body without changing the other rows with random inputs', async () => {
+    let message = ''
+    const fixture = createFixture({ readLogs: async () => [logEntry('1'), logEntry('2', { message }), logEntry('3'), logEntry('4')] })
+    const create = bundleRedaction.createBundleRedactor
+    vi.spyOn(bundleRedaction, 'createBundleRedactor').mockImplementation((context) => {
+      const original = create(context)
+      return { ...original, isClean: (value, fields) => !value.includes('未能核对') && original.isClean(value, fields) }
+    })
+    await fc.assert(fc.asyncProperty(fc.string(), async (text) => {
+      message = '未能核对' + text
+      const result = await fixture.service.listLogs()
+      if (!result.ok) throw new Error('missing rows')
+      expect(result.data.map((row) => row.message)).toEqual(['第 4 条', '第 3 条', '已隐去', '第 1 条'])
+      expect(await fixture.service.copyLog({ entryId: '2' })).toMatchObject({ ok: true })
+      expect(vi.mocked(fixture.support.copy).mock.calls.at(-1)?.[0]).toMatch(/install\/x 已隐去$/)
+    }), { numRuns: 25 })
+  })
+
+  it('asks for a new support message if only a label survives privacy filtering', async () => {
+    const fixture = createFixture()
+    const preview = await fixture.service.createSupportReport()
+    if (!preview.ok) throw new Error('missing preview')
+    for (const reportId of [preview.data.reportId, null]) {
+      const result = await fixture.service.copySupportMessage({ topic: 'problem', text: '关于验证码：示例内容', reportId, screenshotId: null })
+      expect(result).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('重新描述') } })
+    }
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
   it.each(['install', 'main', 'window'])('preserves a permitted %s log body on every exit even for a matching identity', async (source) => {
     const entry = logEntry('1', { source, message: '空间不足 ' + source + ' ' + relayKey })
     const fixture = createFixture({ identityNames: [source], readLogs: async () => [entry, chatEntry] })
@@ -448,7 +497,7 @@ describe('diagnostic and support output privacy', () => {
     const preview = await fixture.service.createSupportReport()
     if (!preview.ok) throw new Error('missing preview')
     for (const reportId of [preview.data.reportId, null]) {
-      for (const text of ['重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
+      for (const text of ['关于验证码：点了发送以后界面一直卡住。', '重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
         '验证码：点击发送后没有反应。等了几分钟还是没收到。', '重置密码：一直收不到验证码。请帮忙看看。', 'API Key：点了复制按钮没反应，重试也一样。']) {
         const result = await fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: null })
         expect(result.ok).toBe(true)

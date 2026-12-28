@@ -1,10 +1,10 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 import { credentialArgumentValues, isSecretFree, isSensitiveField, maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
-import { cutAtBreak, decodePercent, redactWrappedSecrets, unescapeOnce } from '../wrapped-secrets'
+import { cutAtBreak, decodePercent, redactTruncatedSuffix, redactWrappedSecrets, unescapeOnce } from '../wrapped-secrets'
 
 // 崩溃报告也会在启动时用到这里。只依赖文本规则，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 6
+export const bundleRedactorVersion = 7
 
 // 正文能否外带由原始分类决定。分类显示时仍要脱敏，不能用遮过的名字反推权限。
 const plainMessageSources: ReadonlySet<string> = new Set([
@@ -266,12 +266,14 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
   function protect(value: string): string {
     return redactWrappedSecrets(value, {
       redactPlain: (plain) => redactPlainSecrets(hideKnownSecrets(plain)),
+      closeMaskedFields: true,
       hideAllPacked: true,
       mentions,
     })
   }
 
   function text(value: string, limit = maximumValue): string {
+    value = redactTruncatedSuffix(value, secretForms)
     // 先在有界输入上认完跨越显示上限的字段，再决定展示多少字。
     const source = value.slice(0, limit + Math.max(4096, secretForms[0]?.length ?? 0))
     let result = protect(source.replace(embeddedMedia, '[MEDIA]'))

@@ -1,13 +1,18 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import fc from 'fast-check'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { providerIds, type ProviderId } from '../catalog'
 import type { NativeConfigInspection } from '../config-files'
+import { MAX_NATIVE_CONFIG_BYTES } from '../config-files-context'
+import { providerRoots, removeTemporaryHomes, temporaryHome } from '../config-files.test-support'
 import { buildCrashReportEnvelope, buildCrashReportEvent } from '../crash-report'
 import { createCrashReporter } from '../crash-reporter'
 import { createBundleRedactor } from '../diagnostic-bundle/redactor'
 import type { DiagnosticsDependencies, DiagnosticsReport } from '../diagnostics'
 import { readCrashReportRedaction, redactDiagnosticText } from '../diagnostics-redaction'
 import { buildFeedbackSelfCheckLines } from '../feedback-self-check'
+import { rootedMainServiceOptions } from '../main-service-options'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { SystemSnapshot } from '../system-service'
 import { createDiagnostics, inspectConfiguredApiKeys, type DiagnosticsWiringOptions } from './diagnostics'
@@ -206,6 +211,90 @@ describe('diagnostics export with an unreadable tool config', () => {
   }
   const input = { mechanism: 'renderer-error', source: 'renderer', error: '读取失败 ' + keys.claude } as const
 
+  describe.each(['startup', 'running'] as const)('automatic reports during %s', (stage) => {
+    afterEach(removeTemporaryHomes)
+
+    async function fixture() {
+      const { inspectProviderConfig, providerConfigPaths } = await vi.importActual<typeof import('../config-files')>('../config-files')
+      const home = providerRoots(fs.realpathSync.native(temporaryHome()))
+      const codexContext = { ...home, codexEnv: {} }
+      mocks.inspectProviderConfig.mockImplementation(inspectProviderConfig)
+      const readRedaction = stage === 'startup'
+        ? () => readCrashReportRedaction(inspectProviderConfig, home)
+        : create({ codexContext, rootedOptions: rootedMainServiceOptions(codexContext) }).diagnostics.crashReportRedaction
+      const environment = { ...runtime, homeDirectory: home.userHome, readRedaction }
+      const sent: string[] = []
+      const failures: string[] = []
+      const reporter = createCrashReporter({
+        runtime: environment, dsn: 'https://example123@o88.ingest.sentry.io/88', clientName: 'fixture', isEnabled: () => true,
+        fetchImpl: async (_, init) => { sent.push(String(init.body)); return new Response('') },
+        onSendFailure: (error) => failures.push(String(error)),
+      })
+      function write(provider: ProviderId, content: string | Buffer, index = 0): void {
+        const file = providerConfigPaths(provider, home)[index]
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, content)
+      }
+      return { environment, reporter, sent, failures, write, inspect: (provider: ProviderId) => inspectProviderConfig(provider, home) }
+    }
+
+    it('allows absent and readable keyless files and masks a configured value', async () => {
+      const { reporter, sent, failures, write } = await fixture()
+      reporter.report({ ...input, error: '首次启动' })
+      await reporter.flush()
+      write('codex', '{"auth_mode":"chatgpt"}', 1)
+      write('grok', '[cli]\ninstaller = "npm"\n')
+      write('gemini', 'OTHER=1\n', 1)
+      write('claude', JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: keys.claude } }))
+      reporter.report(input)
+      await reporter.flush()
+      expect(failures).toEqual([])
+      expect(sent).toHaveLength(2)
+      expect(sent[1]).toContain('读取失败 [REDACTED]')
+      expect(sent[1]).not.toContain(keys.claude)
+    })
+
+    it('rejects an oversized file at assembly even if it is repaired before sending', async () => {
+      const { reporter, sent, failures, write, inspect } = await fixture()
+      write('claude', JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: keys.claude } }) + ' '.repeat(MAX_NATIVE_CONFIG_BYTES))
+      // Manual diagnostics stay best-effort, so an empty API key alone cannot authorize a send.
+      expect(inspect('claude')).toMatchObject({ exists: true, apiKey: '' })
+      reporter.report(input)
+      write('claude', '{}')
+      await reporter.flush()
+      expect(sent.length).toBe(0)
+      expect(failures).toEqual(['Error: 错误报告未通过发送前检查，已取消发送。'])
+    })
+
+    it('rejects a broken auth file appearing between assembly and send', async () => {
+      const { reporter, sent, failures, write } = await fixture()
+      reporter.report(input)
+      expect(failures).toEqual([])
+      write('codex', '{"OPENAI_API_KEY":"' + keys.claude + '"', 1)
+      await reporter.flush()
+      expect(sent.length).toBe(0)
+      expect(failures).toEqual(['Error: 错误报告未通过发送前检查，已取消发送。'])
+    })
+
+    it('stops on invalid bytes even when another tool has a readable key', async () => {
+      const { environment, write } = await fixture()
+      write('claude', JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: keys.claude } }))
+      write('gemini', Buffer.from([0xff]), 1)
+      expect(() => buildCrashReportEvent(input, environment, new Date())).toThrow(/发送前检查/)
+    })
+
+    it('rejects unreadable TOML with random inputs even without a tool-specific syntax warning', async () => {
+      const { environment, write, inspect } = await fixture()
+      fc.assert(fc.property(fc.nat(), (number) => {
+        // Mixed arrays are newer TOML syntax. The local parser cannot recover the configured value.
+        const marker = 'fixture' + number
+        write('grok', 'mix = [1, "x"]\n[models]\ndefault = "fixture"\n[model.fixture]\napi_key = "' + marker + '"\n')
+        expect(inspect('grok').configBroken).toBeUndefined()
+        expect(() => buildCrashReportEvent({ ...input, error: marker }, environment, new Date())).toThrow(/发送前检查/)
+      }), { numRuns: 8 })
+    })
+  })
+
   it('uses the startup reader before the diagnostics service exists and stops on unavailable checks', () => {
     const environment = { ...runtime, readRedaction: () => readCrashReportRedaction(mocks.inspectProviderConfig, roots) }
     useConfigs([])
@@ -268,6 +357,9 @@ describe('diagnostics export with an unreadable tool config', () => {
     diagnostics.attachFeedbackDescribers({ latestTraySystem: () => null, readPrivacySwitches: () => ({ crashReporting: true, anonymousUsage: false }) })
     expect(runtimeLog.attachFeedbackRedaction).toHaveBeenCalledOnce()
     const [read] = runtimeLog.attachFeedbackRedaction.mock.calls[0] as [(cachedOnly?: boolean) => { secrets: readonly string[] }]
+    const cached = runtimeLog.attachFeedbackRedaction.mock.calls[0][1]
+    expect(cached).toBeTypeOf('function')
+    expect(cached()).toEqual(read(true))
     expect(read(true).secrets).toContain(keys.claude)
     expect(mocks.inspectProviderConfig).not.toHaveBeenCalled()
     fc.assert(fc.property(fc.nat(), (index) => {
@@ -277,6 +369,9 @@ describe('diagnostics export with an unreadable tool config', () => {
       expect(context).toMatchObject(roots)
       expect(context.secrets).toContain(marker)
       expect(context.secrets).toContain(keys.claude)
+      const reads = mocks.inspectProviderConfig.mock.calls.length
+      expect(cached()).toEqual(read(true))
+      expect(mocks.inspectProviderConfig).toHaveBeenCalledTimes(reads)
       expect(read(true).secrets).toContain(marker)
     }), { numRuns: 20 })
   })

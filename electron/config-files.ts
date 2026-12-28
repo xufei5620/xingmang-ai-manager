@@ -2702,6 +2702,16 @@ export function takeBackCodexModelCatalog(
   return executeFilePlans(plans, hooks, providerRoot)
 }
 
+// The UI tolerates a failed read and only identifies syntax the CLI itself is
+// known to reject. Automatic reports need a stronger guarantee: the same bytes
+// used for key extraction were available and understood by our own parser.
+function completeConfigRead(file: NativeConfigFile): boolean {
+  if (!file.exists) return inspectionReads?.stamps.get(file.path) === 'missing'
+  const bytes = inspectionReads?.files.get(file.path)
+  if (!bytes || file.notUtf8) return false
+  return !file.path.endsWith('.toml') || parseTomlOrNull(withoutByteOrderMark(bytes.toString('utf8'))) !== null
+}
+
 export function inspectProviderConfig(
   provider: ProviderId,
   rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
@@ -2712,8 +2722,15 @@ export function inspectProviderConfig(
   // active site passes its RelaySite.providerBaseUrls (see system-service.ts's
   // inspectNativeProviderConfig).
   siteBaseUrlsInput: Record<ProviderId, string> = providerBaseUrls,
+  options?: { requireCompleteRead?: boolean },
 ): NativeConfigInspection {
-  return withSharedConfigReads(() => inspectProviderConfigFiles(provider, rootsInput, siteBaseUrlsInput))
+  return withSharedConfigReads(() => {
+    const result = inspectProviderConfigFiles(provider, rootsInput, siteBaseUrlsInput)
+    if (options?.requireCompleteRead && (result.configBroken || result.codexAuthBroken || !result.files.every(completeConfigRead))) {
+      throw new Error('未能完整核对工具配置')
+    }
+    return result
+  })
 }
 
 function inspectProviderConfigFiles(

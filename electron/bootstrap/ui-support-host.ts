@@ -3,6 +3,7 @@ import path from 'node:path'
 import { app, clipboard, ClipboardItem, dialog, shell, type BrowserWindow } from 'electron'
 import { CLIPBOARD_IMAGE_TYPE } from '../clipboard-image'
 import { readReportIdentityNames } from '../diagnostic-bundle/identity'
+import type { BundleRedactor } from '../diagnostic-bundle/redactor'
 import type { DiagnosticFixKind, SetAsideMove } from '../diagnostic-fixes'
 import type { DiagnosticsProgress, DiagnosticsReport, DiagnosticsRunOptions } from '../diagnostics'
 import { isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from '../command-runner'
@@ -37,7 +38,7 @@ export interface UiSupportHost {
   readonly fix: (kind: DiagnosticFixKind, onMoved?: (move: SetAsideMove) => void) => Promise<{ fixed: number; machineRemaining: boolean }>
   readonly restoreSetAside: (move: SetAsideMove) => Promise<void>
   readonly clearStaleProxy: () => Promise<StaleProxyClearResult>
-  readonly readLogs: (limit: number) => Promise<readonly RuntimeLogEntry[]>
+  readonly readLogs: (limit: number, redactor: BundleRedactor) => Promise<readonly RuntimeLogEntry[]>
   readonly buildFeedbackReport: (describeEntry: (entry: RuntimeLogEntry) => string, knownValues: readonly string[]) => Promise<string>
   readonly openLogFolder: () => Promise<void>
   readonly readServiceStatus: () => Promise<ServiceStatus | null>
@@ -102,7 +103,7 @@ export function createUiSupportHost(options: UiSupportHostOptions): UiSupportHos
       const { clearStaleUserProxyVariables } = await import('../stale-proxy-environment')
       return clearStaleUserProxyVariables()
     },
-    readLogs: async (limit) => (await runtimeLog.snapshot(limit, { excludeDebug: true })).entries,
+    readLogs: async (limit, redactor) => (await runtimeLog.snapshot(limit, { excludeDebug: true, redactor })).entries,
     buildFeedbackReport: async (describeEntry, knownValues) => (await runtimeLog.captureFeedbackReport(200, feedbackReportLimit, describeEntry, knownValues)).text,
     async openLogFolder() {
       ensureSafeDataDirectory(runtimeLog.directory, '运行日志目录')
