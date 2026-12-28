@@ -93,7 +93,7 @@ const references: Record<string, Record<string, string[]>> = {
     'conversation/QuestionCard.tsx': ['跳过'],
   },
   interrupted: {
-    'conversation/stop-notice.ts': ['继续', '重试', '模型暂不可用', '发送结果未确认'],
+    'conversation/stop-notice.ts': ['继续', '重试', '发送结果未确认'],
     [navigation]: ['历史对话'],
   },
   'history-manage': {
@@ -219,6 +219,8 @@ describe('help guides', () => {
     const text = (id: string) => guide(id).steps.map((step) => step.text).join(' ')
     expect(text('attach')).toMatch(/开始后.*新建对话/)
     expect(text('interrupted')).toMatch(/两种都会.*可能再次扣费/)
+    expect(text('interrupted')).not.toContain('“模型暂不可用”')
+    expect(text('tool-manage')).toMatch(/始终安装最新版本.*还没经星芒验证/)
     expect(text('recharge')).toMatch(/以页面显示为准/)
     expect(text('edit-image')).toMatch(/抠图.*裁剪.*放大.*不扣费/)
     expect(helpArticles.map(({ steps }) => steps.map((step) => step.text).join()).join()).not.toMatch(/在命令行中继续|企业网络证书|更多工具|任务完成后更新|验证码登录/)

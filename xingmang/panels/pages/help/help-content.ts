@@ -13,6 +13,11 @@ export const helpCategories: ReadonlyArray<HelpCategory> = [
 // 和主进程 checkItemId 给出的检测编号对应，不能把所有代理问题都当成可清除的设置。
 const proxyIssues = ['proxy', 'system-proxy-software', 'claude-settings-proxy', 'clash-verge-tun']
 
+/** 只有当前账号用得上的说法才能搜到，不然点进去找不到要的那一步。 */
+export function helpKeywordsForAccount({ id, keywords }: HelpArticle, kind?: AccountKind): string {
+  return id === 'sign-in-expired' && kind === 'xingmang' ? `${keywords} 两步验证 验证器 备用码` : keywords
+}
+
 /** 没读到账号类型时只给通用步骤，不能先闪出另一个登录入口。 */
 export function helpStepsForAccount(article: HelpArticle, kind?: AccountKind): readonly HelpStep[] {
   if (article.id === 'subscription' && kind) {
@@ -349,7 +354,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     steps: [
       { text: '停止或中断前已经生成的内容会留在对话里，已经改过的文件不会自动还原。' },
       { text: '有进展的回答可以点“继续”，还没有进展的可以点“重试”。两种都会发出新请求，可能再次扣费。' },
-      { text: '提示“模型暂不可用”时，换一个模型再试。提示“发送结果未确认”时，先在“历史对话”里核对有没有回复，不要急着重发。', action: { label: '历史对话', target: 'history' } },
+      { text: '提示某个模型暂不可用时，换一个模型再试。提示“发送结果未确认”时，先在“历史对话”里核对有没有回复，不要急着重发。', action: { label: '历史对话', target: 'history' } },
     ],
   },
   {
@@ -392,7 +397,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     id: 'sign-in-expired',
     categoryId: 'account',
     title: '登录已过期或需要重新登录',
-    keywords: '登录失效 掉线 退出登录 注销 重新登录 两步验证 验证器 备用码 对话会丢吗',
+    keywords: '登录失效 掉线 退出登录 注销 重新登录 对话会丢吗',
     steps: [
       { text: '弹出“登录已过期”时，输入密码，点“登录”。当前页面和没发送的内容会保留。' },
       { text: '需要“退出登录”时，先等任务做完并存好画布。对话和文件会保留在本机。' },
@@ -417,7 +422,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     keywords: '升级 新版本 自动更新 删除 移除 Codex Claude Grok 卸载后配置',
     steps: [
       { text: '在“AI 智能体”里，工具卡片上出现“更新”时，点它就能更新。', action: { label: 'AI 智能体', target: 'agents' } },
-      { text: '想让命令行工具一直使用新版本，可以在设置的“对话偏好”里打开“命令行工具始终安装最新版本”。' },
+      { text: '想让命令行工具一直使用新版本，可以在设置的“对话偏好”里打开“命令行工具始终安装最新版本”。刚发布的版本可能还没经星芒验证，遇到问题可以先关掉这一项。' },
       { text: '要卸载时，点工具卡片上的三个点（管理），再点“卸载”并确认。配置和历史对话会保留在本机。没有这个按钮的工具，请在电脑系统里卸载。' },
     ],
   },

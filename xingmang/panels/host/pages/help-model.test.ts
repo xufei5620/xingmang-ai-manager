@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { helpArticles } from '../../pages/help/help-content'
+import { findArticles } from '../../pages/help/help-search'
 import { articlesForOpenFeatures, createActionWaiter, presentRun, summarizeCheck, timeLabel } from './help-model'
 
 const started = (actionId: string) => Promise.resolve({ ok: true as const, data: { actionId } })
@@ -36,6 +37,12 @@ describe('help host model', () => {
     expect(signIn('legacy')).toContain('登录已过期')
     expect(signIn('legacy')).not.toMatch(/两步验证|备用码/)
     expect(signIn()).not.toMatch(/两步验证|备用码/)
+    const found = (query: string, kind?: 'legacy' | 'xingmang') => findArticles({ categories: [], articles: articlesForOpenFeatures(helpArticles, new Set(), kind) }, { query, categoryId: null }).map(({ id }) => id)
+    for (const query of ['两步验证', '备用码']) {
+      expect(found(query, 'xingmang')).toContain('sign-in-expired')
+      expect(found(query, 'legacy')).not.toContain('sign-in-expired')
+      expect(found(query)).not.toContain('sign-in-expired')
+    }
   })
 
   it('matches a finished action to its request whichever arrives first', async () => {
