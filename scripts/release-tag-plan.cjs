@@ -27,9 +27,8 @@
 // （GitHub 上有它的 Release，或者线上清单已经是它）。哪一样查不清，都当成「不能动」，
 // 不当成「没有」。
 //
-// 0.2.27 起每一版出两套包（yoyo 2026-12-03 选「两包」），历史站那套有自己的更新目录、清单和状态文件。
-// 这一版只要在任何一个站上被撤回过、清单已经更高或者已经是它，就照上面一样停下：两套包是同一个
-// tag、同一个提交出的，哪个站上过都算发过。
+// 只检查本次出包的站。单发历史站急修时，星芒站可能已升到下一大版。
+// 两站都发时仍检查两份清单和撤回名单，tag 和提交只有一份。
 const fs = require('node:fs')
 const path = require('node:path')
 const { UPDATE_MANIFEST_NAMES, compareReleaseVersions } = require('./update-release-utils.cjs')
@@ -98,8 +97,10 @@ function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = f
     throw new ReleaseTagPlanError(`读不出 v${version} 指向哪个提交（${tagTarget}）；tag 没动`)
   }
   const tag = `v${version}`
-  const sites = [{ where: '', liveManifests, statusText }]
+  const sites = []
+  if (liveManifests !== null) sites.push({ where: '', liveManifests, statusText })
   if (apiLiveManifests !== null) sites.push({ where: '历史站', liveManifests: apiLiveManifests, statusText: apiStatusText })
+  if (!sites.length) throw new ReleaseTagPlanError('未指定要检查的站；tag 没动')
   // #548：撤回的版本不论从哪个提交都不能再发。上传前那道关也会拦，这里早一个多小时拦下。
   for (const site of sites) {
     if (isWithdrawn(version, site.statusText, site.where)) {
@@ -165,10 +166,11 @@ function readLiveManifests(directory) {
 
 function main(argv) {
   const options = parseArguments(argv)
-  if (!options.version || !options.shipped || !options['live-dir'] || options['tag-target'] === undefined
+  if (!options.version || !options.shipped || (!options['live-dir'] && !options['api-live-dir']) || options['tag-target'] === undefined
     || !['true', 'false'].includes(options['release-exists'])) {
-    throw new ReleaseTagPlanError('用法：release-tag-plan.cjs --version <x.y.z> --shipped <commit> --tag-target <commit 或空串> --release-exists <true|false> --live-dir <目录> [--status <文件>] [--api-live-dir <目录> [--api-status <文件>]]')
+    throw new ReleaseTagPlanError('用法：release-tag-plan.cjs --version <x.y.z> --shipped <commit> --tag-target <commit 或空串> --release-exists <true|false> [--live-dir <目录> [--status <文件>]] [--api-live-dir <目录> [--api-status <文件>]]，至少给一站')
   }
+  if (options.status !== undefined && !options['live-dir']) throw new ReleaseTagPlanError('--status 要和 --live-dir 一起给')
   if (options['api-status'] !== undefined && options['api-live-dir'] === undefined) {
     throw new ReleaseTagPlanError('--api-status 要和 --api-live-dir 一起给')
   }
@@ -177,7 +179,7 @@ function main(argv) {
     shippedSha: options.shipped,
     tagTarget: options['tag-target'],
     releaseExists: options['release-exists'] === 'true',
-    liveManifests: readLiveManifests(options['live-dir']),
+    liveManifests: options['live-dir'] === undefined ? null : readLiveManifests(options['live-dir']),
     statusText: options.status ? fs.readFileSync(options.status, 'utf8') : null,
     apiLiveManifests: options['api-live-dir'] === undefined ? null : readLiveManifests(options['api-live-dir']),
     apiStatusText: options['api-status'] ? fs.readFileSync(options['api-status'], 'utf8') : null,

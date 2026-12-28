@@ -336,6 +336,21 @@ function applyMinimumVersion(current, input, publishedVersions = []) {
   return version
 }
 
+function assertMinimumReleaseSite(site, current, input, seeded) {
+  // 本站留空沿用不拦维护、撤回等操作。首次从另一站复制则是在本站新设最低版本。
+  if (!seeded && !input?.trim()) return
+  const { value } = splitReleasePlatforms(input)
+  const version = clientVersion(value || current.minimumVersion)
+  // 与客户端 readMinimumVersion 一致，取消或客户端不认的旧值不会触发强制更新。
+  if (!version || !PLAIN_VERSION.test(version)) return
+  const { assertReleaseSite } = require('./release-sites.cjs')
+  try {
+    assertReleaseSite(site, version)
+  } catch (error) {
+    throw new StatusInputError(error.message)
+  }
+}
+
 /** 「0.2.23|0.2.24」这样的版本表：只能写认这一项的版本，写早了等于这一条谁也管不到。 */
 function switchVersions(value, context) {
   const versions = [...new Set(String(value ?? '').split(/[|｜]/).map((entry) => plainVersion(entry)))]
@@ -1077,6 +1092,7 @@ function main(argv) {
     const template = options['api-template']
     const seeded = site === 'api' && currentText === null && template && fs.existsSync(template)
     const current = seeded ? withoutSwitches(parseCurrentStatus(fs.readFileSync(template, 'utf8'))) : parseCurrentStatus(currentText)
+    assertMinimumReleaseSite(site, current, options['minimum-version'], seeded)
     const pinnedKeys = readPinnedPublicKeys()
     const next = prepareStatusForSite(current, options, now, site, pinnedKeys)
     writeStatusFile(options.output, next)

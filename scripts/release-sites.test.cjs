@@ -1,0 +1,160 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
+const test = require('node:test')
+const YAML = require('yaml')
+const { liveNodesUrl } = require('./acceleration-nodes.cjs')
+const { assertReleaseSite, buildReleasePlan } = require('./release-sites.cjs')
+const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '../.github/workflows/publish-release.yml'), 'utf8'))
+
+test('the repository selects the Windows matrix before building and dispatch has no site override', () => {
+  assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs).filter(key => /site/i.test(key)), [])
+  assert.equal(workflow.jobs['windows-build'].strategy.matrix, '${{ fromJSON(needs.release-tag.outputs.windows_matrix) }}')
+  const tag = workflow.jobs['release-tag']
+  const targets = tag.steps.find(step => step.id === 'targets')
+  assert.match(targets.run, /node scripts\/release-sites\.cjs >> "\$GITHUB_OUTPUT"/)
+  for (const name of ['windows_matrix', 'sites', 'xm', 'api']) {
+    assert.equal(tag.outputs[name], '${{ steps.targets.outputs.' + name + ' }}')
+  }
+  for (const platforms of ['all', 'both', 'windows', 'macos', 'linux']) {
+    const plan = buildReleasePlan('1.0.0', platforms)
+    assert.deepEqual(JSON.parse(plan.windows_matrix), { include: [{ site: 'xm', artifact: 'windows-release' }] })
+    assert.equal(plan.sites, 'xm')
+    assert.equal(plan.xm, true)
+    assert.equal(plan.api, false)
+  }
+  assert.equal(buildReleasePlan('1.0.0-rc.1', 'both').sites, 'xm')
+  assert.equal(buildReleasePlan('0.2.28', 'both', true).sites, 'xm api')
+  assert.throws(() => buildReleasePlan('1.0.0', 'both', true), /只存档/)
+  assert.throws(() => buildReleasePlan('0.2.28', 'all', true), /只存档/)
+  assert.throws(() => buildReleasePlan('1.0.0', 'unknown'), /平台/)
+  assert.throws(() => assertReleaseSite(undefined, '1.0.0'), /未指定站点/)
+  assert.throws(() => assertReleaseSite('api', '1.0.0+rebuild'), /未列入/)
+  assert.throws(() => assertReleaseSite('api', 'not-a-version'), /版本号无效/)
+})
+
+test('the pre-build node check follows the package site instead of always checking xm', () => {
+  assert.match(liveNodesUrl({ XINGMANG_PACKAGE_SITE: 'api' }), /\/xingmang-manager-api\/acceleration-nodes\.json$/)
+  assert.match(liveNodesUrl({ XINGMANG_PACKAGE_SITE: 'xm' }), /\/xingmang-manager\/acceleration-nodes\.json$/)
+  assert.throws(() => liveNodesUrl({ XINGMANG_PACKAGE_SITE: 'other' }), /XINGMANG_PACKAGE_SITE/)
+})
+
+test('a classic api-only hotfix checks its own feed and still honors withdrawals', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'api-tag-plan-'))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  const status = path.join(directory, 'service-status.json')
+  const args = [path.join(__dirname, 'release-tag-plan.cjs'), '--version', '0.2.29', '--shipped', 'a'.repeat(40), '--tag-target', '', '--release-exists', 'false']
+  const run = (...extra) => spawnSync(process.execPath, [...args, ...extra], { encoding: 'utf8' })
+  assert.notEqual(run().status, 0)
+  const api = ['--api-live-dir', directory, '--api-status', status]
+  fs.writeFileSync(status, '{}')
+  fs.writeFileSync(path.join(directory, 'latest.yml'), 'version: 0.2.28\n')
+  const first = run(...api)
+  assert.equal(first.status, 0, first.stderr)
+  assert.match(first.stdout, /action=create/)
+  fs.writeFileSync(status, '{"badVersions":["0.2.29"]}')
+  assert.match(run(...api).stderr, /历史站.*撤回/)
+})
+
+function installerManifest(version, bytes) {
+  const name = `XingMang-AI-Manager-${version}-Setup.exe`
+  const sha512 = createHash('sha512').update(bytes).digest('base64')
+  return YAML.stringify({ version, files: [{ url: name, sha512, size: Buffer.byteLength(bytes) }], path: name, sha512, releaseDate: '2026-12-01T00:00:00.000Z' })
+}
+
+test('the publish guard refuses even a first 1.0 release to the excluded site', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'release-sites-'))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  const file = path.join(directory, 'latest.yml')
+  function guard(site, version) {
+    fs.writeFileSync(file, installerManifest(version, 'setup'))
+    return spawnSync(process.execPath, [path.join(__dirname, 'publish-guard.cjs'), '--site', site, '--local', file, '--name', 'latest.yml'], { encoding: 'utf8' })
+  }
+  assert.equal(guard('xm', '1.0.0').status, 0)
+  assert.equal(guard('api', '0.2.28').status, 0)
+  for (const version of ['1.0.0', '1.0.1', '2.0.0']) {
+    const refused = guard('api', version)
+    assert.equal(refused.status, 1, refused.stdout)
+    assert.match(refused.stderr, /未列入/)
+  }
+})
+
+function runMinimumChange(t, { site, minimum, preview, current, template, published = '2.0.0' }) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-status-minimum-'))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  const live = path.join(directory, 'current.json')
+  const seed = path.join(directory, 'xm-template.json')
+  const output = path.join(directory, 'service-status.json')
+  const summary = path.join(directory, 'summary.md')
+  if (current) fs.writeFileSync(live, JSON.stringify(current))
+  if (template) fs.writeFileSync(seed, JSON.stringify(template))
+  const result = spawnSync(process.execPath, [
+    path.join(__dirname, 'service-status.cjs'), ...(site ? ['--site', site] : []), '--current', live, '--api-template', seed,
+    '--output', output, '--minimum-version', minimum, '--published-versions', published,
+    '--switches-approval', preview ? 'preview' : '', ...(preview ? ['--summary', summary] : []),
+  ], { encoding: 'utf8', env: { PATH: process.env.PATH } })
+  if (result.status !== 0) {
+    assert.equal(fs.existsSync(output), false)
+    assert.equal(fs.existsSync(summary), false)
+  }
+  return { ...result, draft: fs.existsSync(output) ? JSON.parse(fs.readFileSync(output, 'utf8')) : null }
+}
+
+test('both preview and publish refuse a 1.0 minimum on an excluded site even with matching feeds', (t) => {
+  for (const preview of [true, false]) {
+    for (const minimum of ['1.0.0', ' v1.0.1@mac-x64 ', 'V02.0.0＠windows｜mac']) {
+      const refused = runMinimumChange(t, { site: 'api', minimum, preview })
+      assert.equal(refused.status, 1, refused.stdout)
+      assert.match(refused.stderr, /::error::历史站：.*未列入/)
+    }
+  }
+})
+
+test('a new api status cannot inherit an excluded minimum from the xm template', (t) => {
+  const template = { minimumVersion: 'v1.0.0', minimumVersionPlatforms: ['mac'] }
+  const refused = runMinimumChange(t, { site: 'api', minimum: '', template })
+  assert.equal(refused.status, 1, refused.stdout)
+  assert.match(refused.stderr, /::error::历史站：.*未列入/)
+  const cleared = runMinimumChange(t, { site: 'api', minimum: 'none', template })
+  assert.equal(cleared.status, 0, cleared.stderr)
+  assert.equal(cleared.draft.minimumVersion, undefined)
+  assert.equal(cleared.draft.minimumVersionPlatforms, undefined)
+})
+
+test('a legacy caller without a site can set only a minimum allowed on both sites', (t) => {
+  const older = runMinimumChange(t, { minimum: '0.2.19' })
+  assert.equal(older.status, 0, older.stderr)
+  assert.equal(older.draft.minimumVersion, '0.2.19')
+  const refused = runMinimumChange(t, { minimum: '1.0.0' })
+  assert.equal(refused.status, 1, refused.stdout)
+  assert.match(refused.stderr, /未列入/)
+})
+
+test('site checks preserve allowed minimums, feed checks and unrelated edits', (t) => {
+  const allowed = runMinimumChange(t, { site: 'xm', minimum: '1.0.0@mac-x64', preview: true })
+  assert.equal(allowed.status, 0, allowed.stderr)
+  assert.equal(allowed.draft.minimumVersion, '1.0.0')
+  assert.deepEqual(allowed.draft.minimumVersionPlatforms, ['mac-x64'])
+  const older = runMinimumChange(t, { site: 'api', minimum: '0.2.28' })
+  assert.equal(older.status, 0, older.stderr)
+  assert.equal(older.draft.minimumVersion, '0.2.28')
+  const missing = runMinimumChange(t, { site: 'xm', minimum: '1.0.0', published: '1.0.0 0.2.28' })
+  assert.equal(missing.status, 1)
+  assert.match(missing.stderr, /比线上正在发的/)
+  const keep = runMinimumChange(t, { site: 'api', minimum: '', current: { minimumVersion: '1.0.0' } })
+  assert.equal(keep.status, 0, keep.stderr)
+  assert.equal(keep.draft.minimumVersion, '1.0.0')
+})
+
+test('both status workflow phases pass the target site to the minimum version check', () => {
+  const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '../.github/workflows/service-status.yml'), 'utf8'))
+  // 默认两站都改，预览和正式写入都要把实际目标站交给最低版本校验。
+  for (const job of [workflow.jobs.preview, workflow.jobs.publish]) {
+    const step = job.steps.find((entry) => entry.run?.includes('--minimum-version'))
+    assert.match(step.run, /for site in \$SITES; do/)
+    assert.match(step.run, /--site "\$site"/)
+  }
+})

@@ -1,0 +1,285 @@
+const assert = require('node:assert/strict')
+const { spawnSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const test = require('node:test')
+const YAML = require('yaml')
+
+const bash = process.platform === 'win32' ? process.env.XINGMANG_TEST_GIT_BASH : '/bin/bash'
+const needsBash = { skip: !bash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH' }
+const { jobs } = YAML.parse(fs.readFileSync(path.join(__dirname, '../.github/workflows/publish-release.yml'), 'utf8'))
+const publish = jobs.publish
+const protectedFiles = ['latest.yml', 'latest-mac.yml', 'service-status.json']
+const prefixes = { xm: 'xingmang-manager', api: 'xingmang-manager-api' }
+const stages = [
+  'Refuse to overwrite a version that already shipped',
+  'protected',
+  'Upload the installers and their blockmaps',
+  'Verify the uploaded files are downloadable and byte-identical',
+  'rollout',
+  'Upload the rollout before the manifests switch',
+  'Publish the update manifests',
+  'protected-check',
+]
+
+// 只执行真实作业里读写更新目录的步骤。每步独立子 shell，保留工作流顺序；不给子进程继承任何凭据。
+// 显式用函数挡住 Git Bash 自带的 curl。Node 只许本地检查、计算放量、读取清单版本，不签名。
+const offline = `
+set -euo pipefail
+gh() { echo "refs/tags/v$PACKAGE_VERSION commit $SHIPPED_SHA"; }
+node() {
+  case "$1 $2" in
+    'scripts/publish-guard.cjs --site'|'scripts/release-rollout.cjs plan'|'scripts/rollback-release.cjs version')
+      "$TEST_NODE" "$SCRIPTS/\${1#scripts/}" "\${@:2}" ;;
+    *) echo "Unexpected node invocation: $*" >&2; return 90 ;;
+  esac
+}
+aws() {
+  [[ "$1 $2" == 's3 cp' && "$4" == s3://test/* ]] || return 91
+  local key="\${4#s3://test/}"
+  echo "put $key" >> operations
+  mkdir -p "served/\${key%/*}"
+  cp "$3" "served/$key"
+}
+curl() {
+  local output='' code=false
+  while [ "$#" -gt 1 ]; do
+    case "$1" in
+      --output) output=$2; shift ;;
+      --write-out) code=true; shift ;;
+    esac
+    shift
+  done
+  [[ "$1" == https://updates.test/* && -n "$output" ]] || return 92
+  local key="\${1#https://updates.test/}"
+  echo "get $PHASE $key" >> operations
+  if [ "$FAULT" = "unreadable $PHASE $key" ]; then printf 503; return; fi
+  if [ "$FAULT" = "missing $PHASE $key" ] || [ ! -f "served/$key" ]; then
+    [ "$code" = true ] || return 22
+    printf 404
+    return
+  fi
+  cp "served/$key" "$output"
+  if [ "$FAULT" = "change $PHASE $key" ]; then printf '\\n' >> "$output"; fi
+  if [ "$code" = true ]; then printf 200; fi
+}
+`
+
+function snapshot(directory) {
+  return Object.fromEntries(fs.readdirSync(directory, { recursive: true })
+    .filter((name) => fs.statSync(path.join(directory, name)).isFile())
+    .map((name) => [name, fs.readFileSync(path.join(directory, name))]))
+}
+
+function artifacts(site, version) {
+  const name = `XingMang-AI-Manager-${version}-Setup.exe`
+  const bytes = Buffer.from(`${site}\0${version}`)
+  const sha512 = createHash('sha512').update(bytes).digest('base64')
+  const manifest = YAML.stringify({ version, files: [{ url: name, sha512, size: bytes.length }], path: name, sha512 })
+  return { [name]: bytes, [`${name}.blockmap`]: Buffer.from(`map ${site} ${version}`), 'latest.yml': Buffer.from(manifest) }
+}
+
+function fixture(t, sites) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-sites-'))
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
+  const version = sites === 'xm' ? '1.0.0' : sites === 'api' ? '0.2.29' : '0.2.27'
+  const selected = sites.split(' ')
+  const feed = (site) => path.join(cwd, 'served', prefixes[site])
+  const before = {}
+  for (const site of Object.keys(prefixes)) {
+    const live = sites === 'api' && site === 'xm' ? '1.0.0' : '0.2.26'
+    const files = artifacts(site, live)
+    files['latest-mac.yml'] = files['latest.yml'].toString().replaceAll('Setup.exe', 'arm64.zip')
+    files['service-status.json'] = JSON.stringify({ badVersions: [site === 'xm' ? '0.2.6' : '0.2.7'] })
+    fs.mkdirSync(feed(site), { recursive: true })
+    for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(feed(site), name), content)
+    before[site] = snapshot(feed(site))
+    if (!selected.includes(site)) continue
+    const dir = path.join(cwd, site === 'xm' ? 'release-artifacts' : 'release-artifacts-api')
+    fs.mkdirSync(dir)
+    for (const [name, content] of Object.entries(artifacts(site, version))) fs.writeFileSync(path.join(dir, name), content)
+  }
+
+  function run(fault = '', only = stages) {
+    const steps = publish.steps.filter((step) => only.includes(step.id || step.name))
+    assert.deepEqual(steps.map((step) => step.id || step.name), only)
+    // 与 Actions 的 always() 一样，快照成功以后，中途停下也要执行末次复核。
+    const check = steps.pop()
+    assert.match(check.if, /always\(\).*steps\.protected\.outcome == 'success'/)
+    const shell = (step) => `(\nPHASE=${step.env.PHASE ?? 'publish'}\n${step.run}\n)\n`
+    const input = offline + 'finalCheck() ' + shell(check) + steps.map((step) =>
+      shell(step) + (step.id === 'protected' ? 'trap finalCheck EXIT\n' : '')).join('')
+    fs.writeFileSync(path.join(cwd, 'operations'), '')
+    const result = spawnSync(bash, ['--noprofile', '--norc', '-s'], {
+      cwd, input, encoding: 'utf8',
+      env: {
+        PATH: process.platform === 'win32' ? path.resolve(path.dirname(bash), '../usr/bin') : '/usr/bin:/bin',
+        TEST_NODE: process.execPath.replaceAll('\\', '/'), SCRIPTS: __dirname.replaceAll('\\', '/'),
+        HOME: cwd, RUNNER_TEMP: path.basename(fs.mkdtempSync(path.join(cwd, 'run-'))),
+        SITES: sites, PACKAGE_VERSION: version, ROLLOUT: '20', FAULT: fault,
+        OBJECT_PREFIX: publish.env.OBJECT_PREFIX, API_OBJECT_PREFIX: publish.env.API_OBJECT_PREFIX,
+        PUBLIC_BASE: `https://updates.test/${prefixes.xm}`, API_PUBLIC_BASE: `https://updates.test/${prefixes.api}`,
+        GITHUB_OUTPUT: 'out', GITHUB_STEP_SUMMARY: 'summary', GITHUB_REPOSITORY: 'test/fixture',
+        SHIPPED_SHA: 'a'.repeat(40), R2_ACCOUNT_ID: 'test', R2_BUCKET: 'test',
+      },
+    })
+    if (result.error) throw result.error
+    const operations = fs.readFileSync(path.join(cwd, 'operations'), 'utf8').trim().split('\n')
+    const writes = operations.filter((line) => line.startsWith('put '))
+    for (const put of writes) assert.ok(selected.some((site) => put.startsWith(`put ${prefixes[site]}/`)), put)
+    for (const site of Object.keys(prefixes)) {
+      if (selected.includes(site)) continue
+      assert.deepEqual(snapshot(feed(site)), before[site])
+    }
+    return { status: result.status, output: result.stdout + result.stderr, operations, writes }
+  }
+
+  function verify() {
+    const { status, output, operations, writes } = run()
+    assert.equal(status, 0, output)
+    for (const site of Object.keys(prefixes)) {
+      const prefix = prefixes[site]
+      if (!selected.includes(site)) {
+        for (const name of protectedFiles) {
+          const first = operations.indexOf(`get before ${prefix}/${name}`)
+          assert.ok(first >= 0 && first < operations.indexOf(writes[0]), `missing preflight for ${prefix}/${name}`)
+          assert.ok(operations.indexOf(`get after ${prefix}/${name}`) > operations.indexOf(writes.at(-1)), `missing final check for ${prefix}/${name}`)
+        }
+        continue
+      }
+      const actual = snapshot(feed(site))
+      const expected = artifacts(site, version)
+      for (const [name, bytes] of Object.entries(expected)) {
+        assert.deepEqual(actual[name], bytes)
+        if (name !== 'latest.yml') assert.ok(operations.includes(`get publish ${prefix}/${name}`))
+      }
+      assert.deepEqual(actual[path.join('manifests', '0.2.26', 'latest.yml')], before[site]['latest.yml'])
+      assert.deepEqual(actual[path.join('manifests', version, 'latest.yml')], expected['latest.yml'])
+      assert.deepEqual(actual['latest-mac.yml'], before[site]['latest-mac.yml'])
+      const statusFile = JSON.parse(actual['service-status.json'])
+      assert.deepEqual(statusFile.rollout, { version, percent: 20 })
+      assert.deepEqual(statusFile.badVersions, JSON.parse(before[site]['service-status.json']).badVersions)
+      const put = operations.indexOf(`put ${prefix}/service-status.json`)
+      const checked = operations.indexOf(`get publish ${prefix}/service-status.json`, put + 1)
+      assert.ok(put >= 0 && checked > put && checked < operations.indexOf(`put ${prefix}/latest.yml`))
+    }
+  }
+  return { run, verify, feed, before }
+}
+
+for (const sites of ['xm', 'api', 'xm api']) {
+  test(`publishes and verifies only the selected Windows feeds (${sites})`, needsBash, (t) => fixture(t, sites).verify())
+}
+
+test('a failed installer readback stops before switching feeds and can be retried in place', needsBash, (t) => {
+  const job = fixture(t, 'xm')
+  const result = job.run('change publish xingmang-manager/XingMang-AI-Manager-1.0.0-Setup.exe')
+  assert.equal(result.status, 1, result.output)
+  assert.match(result.output, /上传后的内容与本地产物不一致/)
+  const interrupted = snapshot(job.feed('xm'))
+  for (const name of protectedFiles) {
+    assert.deepEqual(interrupted[name], job.before.xm[name])
+    assert.ok(result.operations.includes(`get after xingmang-manager-api/${name}`))
+  }
+  job.verify()
+})
+
+for (const name of protectedFiles) {
+  test(`refuses to write if the excluded feed lacks ${name}`, needsBash, (t) => {
+    const result = fixture(t, 'xm').run(`missing before xingmang-manager-api/${name}`)
+    assert.equal(result.status, 1, result.output)
+    assert.ok(result.operations.includes(`get before xingmang-manager-api/${name}`))
+    assert.match(result.output, /HTTP 404/)
+    assert.deepEqual(result.writes, [])
+  })
+
+  for (const [fault, reason] of [['unreadable', 'an HTTP error'], ['change', 'an extra newline']]) {
+    test(`rejects ${reason} when rechecking the excluded ${name}`, needsBash, (t) => {
+      const result = fixture(t, 'api').run(`${fault} after xingmang-manager/${name}`, ['protected', 'protected-check'])
+      assert.equal(result.status, 1, result.output)
+      assert.ok(result.operations.includes(`get after xingmang-manager/${name}`))
+      assert.match(result.output, fault === 'change' ? /内容发生变化/ : /HTTP 503/)
+    })
+  }
+}
+
+// 演练修改仓库配置的热修分支，不给生产命令增加站点参数。未选的站只允许在保护步骤读取。
+for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '0.2.27']]) {
+  test(`selects, preflights and routes both desktop manifests for ${sites}`, needsBash, (t) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-scope-'))
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
+    const scripts = path.join(cwd, 'scripts')
+    fs.mkdirSync(scripts)
+    fs.mkdirSync(path.join(cwd, 'changes/unreleased'), { recursive: true })
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ version }))
+    for (const name of [
+      'release-sites', 'update-release-utils', 'macos-artifact-names', 'linux-artifact-names', 'changelog-collect',
+      'bundle-release-notes', 'extract-release-notes', 'release-tag-plan', 'service-status', 'service-status-signature',
+      'update-manifest-signature',
+    ]) fs.copyFileSync(path.join(__dirname, name + '.cjs'), path.join(scripts, name + '.cjs'))
+    const config = path.join(scripts, 'release-sites.cjs')
+    // 即使把 1.0 误记成经典版急修也不能送到历史站。
+    fs.writeFileSync(config, fs.readFileSync(config, 'utf8').replace(/^const apiOnlyHotfixes = .*$/m,
+      "const apiOnlyHotfixes = new Set(['0.2.29', '1.0.0'])"))
+    const selected = sites.split(' ')
+    const expected = []
+    for (const site of selected) {
+      const directory = site === 'xm' ? 'release-artifacts' : 'release-artifacts-api'
+      fs.mkdirSync(path.join(cwd, directory))
+      for (const name of ['latest.yml', 'latest-mac.yml']) {
+        fs.writeFileSync(path.join(cwd, directory, name), `version: ${version}\n`)
+        expected.push(`sign --manifest ${directory}/${name} --site ${site}`)
+      }
+    }
+    const tag = jobs['release-tag']
+    const plan = tag.steps.find(step => step.id === 'plan')
+    assert.equal(plan.env.SITES, '${{ steps.targets.outputs.sites }}')
+    const targets = tag.steps.find(step => step.id === 'targets')
+    const feed = publish.steps.find(step => step.id === 'feed')
+    const sign = publish.steps.filter(step => /^Sign the (Windows|macOS) update manifest/.test(step.name))
+    const input = `
+      set -euo pipefail
+      gh() { [[ "$*" == *matching-refs* ]]; }
+      curl() { echo "\${@: -1}" >> reads; printf 404; }
+      node() {
+        case "$1" in
+          scripts/update-manifest-signature.cjs) shift; echo "$*" >> routed ;;
+          -p|scripts/release-sites.cjs|scripts/changelog-collect.cjs|scripts/release-tag-plan.cjs) "$TEST_NODE" "$@" ;;
+          *) return 90 ;;
+        esac
+      }
+      ${targets.run}
+      SITES=$(sed -n 's/^sites=//p' targets)
+      export SITES GITHUB_OUTPUT=plan
+      ( ${plan.run} )
+      export GITHUB_OUTPUT=feed
+      ( ${feed.run} )
+      SITES=$(sed -n 's/^sites=//p' feed)
+      ${sign.map(step => step.run).join('\n')}
+    `
+    const result = spawnSync(bash, ['--noprofile', '--norc', '-s'], {
+      cwd, input, encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TEST_NODE: process.execPath.replaceAll('\\', '/'),
+        HOME: cwd, RUNNER_TEMP: '.', GITHUB_OUTPUT: 'targets', GITHUB_REPOSITORY: 'test/fixture',
+        DISPATCH_REF: 'refs/heads/main', SHIPPED_SHA: 'a'.repeat(40), CONFIRM_VERSION: version,
+        PLATFORMS: 'both', PUBLISH_LINUX: 'true', ARCHIVE_ONLY: 'false',
+        OBJECT_PREFIX: publish.env.OBJECT_PREFIX, API_OBJECT_PREFIX: publish.env.API_OBJECT_PREFIX,
+      },
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    const lines = file => fs.readFileSync(path.join(cwd, file), 'utf8').trim().split(/\r?\n/)
+    const matrix = lines('targets').find(line => line.startsWith('windows_matrix='))
+    assert.deepEqual(JSON.parse(matrix.slice('windows_matrix='.length)).include.map(entry => entry.site), selected)
+    assert.ok(lines('plan').includes('action=create'))
+    assert.ok(lines('feed').includes('sites=' + sites))
+    assert.deepEqual(lines('routed').sort(), expected.sort())
+    for (const [site, prefix] of Object.entries(prefixes)) {
+      const reads = lines('reads').filter(url => url.includes('/' + prefix + '/'))
+      assert.equal(reads.length, selected.includes(site) ? 5 : 0)
+    }
+  })
+}
