@@ -17,6 +17,13 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('explains how to take notes to a new chat when compression is unavailable', () => {
+    const guide = article('context-full')
+    expect(guide.steps[0]?.text).toMatch(/复制.*新建对话.*粘贴/)
+    expect(guide.steps[0]?.text).not.toMatch(/选择携带摘要|压缩并继续/)
+    expect(guide.steps[0]?.action?.target).toBe('new-conversation')
+  })
+
   it('takes the customer to history without promising cross-tool continuation', () => {
     const guide = article('native-app')
     expect(guide.steps[0]?.action?.target).toBe('history')

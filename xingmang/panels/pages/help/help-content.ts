@@ -259,7 +259,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     categoryId: 'chat',
     title: '上下文已满',
     keywords: '圆圈 忘记 对话过长 压缩',
-    steps: [{ text: '输入框右侧的圆圈表示已使用的上下文。接近用满时，建议新建对话，并选择携带摘要。', action: { label: '新建对话', target: 'new-conversation' } }],
+    steps: [{ text: '先复制原对话中需要保留的目标、结论和待办。点“新建对话”回到首页，粘贴这些内容，核对后再发送。新对话不会自动带上旧对话的摘要。', action: { label: '新建对话', target: 'new-conversation' } }],
   },
   {
     id: 'image-failed',
