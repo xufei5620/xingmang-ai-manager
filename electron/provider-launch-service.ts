@@ -42,6 +42,9 @@ import { errorCodeOf, toolLaunchFailureMessage } from './failure-wording'
 import { type LinuxTerminalAttempt, LinuxTerminalLaunchError } from './linux-terminal'
 import { type MacosTerminalLaunchPlan, MacosTerminalNotStartedError } from './macos-platform'
 import { ensureProjectInstructions, readProjectInstructionsTemplate } from './project-instructions'
+import { syncCodexRelayDotenv } from './codex-relay-dotenv'
+import { withRelayNoProxy } from './relay-no-proxy'
+import { relayDirectHosts } from './relay-sites'
 import { redactHomeDirectory } from './startup-log'
 import { withSystemCertificateTrust } from './system-certificate-trust'
 import type {
@@ -153,6 +156,7 @@ export function buildDarwinCliLaunchPlan(
   workspace: string,
   env: NodeJS.ProcessEnv,
   clearedEnvironmentKeys: readonly string[] = [],
+  noProxyHosts: readonly string[] = [],
 ): MacosTerminalLaunchPlan {
   if (!path.isAbsolute(command.executable)) {
     throw new Error('macOS CLI executable must be an absolute resolved path')
@@ -164,6 +168,7 @@ export function buildDarwinCliLaunchPlan(
     workspace,
     env,
     ...(clearedEnvironmentKeys.length ? { clearedEnvironmentKeys: [...clearedEnvironmentKeys] } : {}),
+    ...(noProxyHosts.length ? { noProxyHosts: [...noProxyHosts] } : {}),
   }
 }
 
@@ -326,7 +331,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
   const {
     store, serviceOptions, windowsExecutionMode, platform, providerRoots, runtimeLog, projectInstructionsState,
     serializeConfigWrite, inspectNativeProviderConfig, resolveVerifiedCliCommand, launchLinuxTerminalForService,
-    launchCliPowerShellForService, launchMacosTerminalForService, withoutDeadLoopbackProxies, installationQueue,
+    launchCliPowerShellForService, launchMacosTerminalForService, withoutDeadLoopbackProxies, relayBehindProxy, relayReachableDirectly, installationQueue,
     findInstalledExecutable, preferredNodeDirectories, resolveServiceNpmGlobalRoot, currentWindowsLivePath,
     toolLaunchedAt, toolRouteRestartPending,
   } = context
@@ -373,6 +378,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
       // The launch path remains available; malformed configs are reported by
       // Codex itself and by the dedicated permission inspection below.
     }
+    await prepareCodexDesktopNetwork()
     let effectiveLaunchMode = mode
     let repairPermissionModeVisibility = false
     if (platform === 'win32') {
@@ -438,6 +444,37 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
       ...(patchByDefault && !chineseOff ? { chineseByDefault: true } : {}),
       repairPermissionModeVisibility,
     })
+  }
+
+  /** Windows、Linux：去掉没开的本机代理以后还剩着代理，就让工具直接连星芒（relay-no-proxy.ts）。 */
+  async function toolNetworkEnvironment(env: NodeJS.ProcessEnv, provider: ProviderId): Promise<NodeJS.ProcessEnv> {
+    const live = await withoutDeadLoopbackProxies(env, provider)
+    return await relayBehindProxy(live) && await toolReachesRelayDirectly(provider) ? withRelayNoProxy(live, platform) : live
+  }
+
+  /**
+   * 直接连不上时，把以前给 Codex 桌面端写下的那几行撤掉：Codex 命令行也读那份 `.env`，而且盖过这里给的环境，
+   * 留着就会绕开这台电脑唯一能用的代理。
+   */
+  async function toolReachesRelayDirectly(provider: ProviderId): Promise<boolean> {
+    const direct = await relayReachableDirectly(provider)
+    if (!direct && provider === 'codex') await writeCodexRelayDotenv(false)
+    return direct
+  }
+
+  async function writeCodexRelayDotenv(direct: boolean): Promise<void> {
+    try {
+      await writeBeforeLaunch(() => syncCodexRelayDotenv(providerRoots.codexHome, direct, process.env))
+    } catch (error) {
+      // 写不进去不挡打开，跟以前一样跟着电脑里的代理走。
+      runtimeLog?.log('warn', 'network', 'codex-relay-dotenv.failed', '没能让 Codex 直接连接星芒', { error: errorCodeOf(error) ?? 'unknown' })
+    }
+  }
+
+  /** Codex 桌面端：电脑里开着代理时，直接连得上就写进它的 `.env`，连不上就撤掉。没开代理不动，那几行这时不起作用。 */
+  async function prepareCodexDesktopNetwork(): Promise<void> {
+    if (!inspectNativeProviderConfig('codex').matchesRelay || !await relayBehindProxy(process.env)) return
+    await writeCodexRelayDotenv(await relayReachableDirectly('codex'))
   }
 
   async function launchProviderOperation(
@@ -597,7 +634,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           // run attacker code as administrator. assertTrustedElevatedCliCommand
           // only vets the executable path and cannot see the environment.
           // Python 输出按 UTF-8 只在 Windows 上补（D77）：Mac、Linux 上它跟着系统语言走，那边一般本来就是 UTF-8。
-          env: await withoutDeadLoopbackProxies(withPythonUtf8Output(interactiveTerminalEnvironment(
+          env: await toolNetworkEnvironment(withPythonUtf8Output(interactiveTerminalEnvironment(
             providerEnv,
             windowsExecutionMode === 'trusted-only' ? trustedCommandEnvironment : sameUserTerminalEnvironment,
           )), provider),
@@ -635,6 +672,8 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           workspace,
           withSystemCertificateTrust(providerEnv),
           macosShellOverrideVariables(provider, accountMode),
+          // 客户写在 ~/.zshrc 里的代理这里看不到，所以每次都问；脚本里才接到 NO_PROXY 后面。
+          await toolReachesRelayDirectly(provider) ? relayDirectHosts() : [],
         ))
       } catch (error) {
         // open 交回来的退出码和原话挂在 cause 上，随这次失败一起进运行日志。窗口开了、工具没起来的，
@@ -654,7 +693,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     // （linux-terminal.ts，Linux 版拆分 ⑤）。
     try {
       // 打开的工具同样带不上一个没开的本机代理，否则连不上中转（Linux 版拆分 ②，与上面 Windows 那条同理）。
-      const environment = await withoutDeadLoopbackProxies(
+      const environment = await toolNetworkEnvironment(
         interactiveTerminalEnvironment(providerEnv, sameUserTerminalEnvironment),
         provider,
       )

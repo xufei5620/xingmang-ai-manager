@@ -9,6 +9,7 @@ import path from 'node:path'
 import { mapWithConcurrency } from './async-map'
 import { readBoundedFile, readBoundedUtf8FileSync } from './bounded-file'
 import { activeProviderIds, cliCatalog, isRetiredProviderId, providerConfigDirectoryNames, type ProviderId } from './catalog'
+import { codexDotenvIsOnlyRelayBlock } from './codex-relay-dotenv'
 import type { IgnoredCodexHome, ProviderConfigRoots } from './codex-home'
 import { inspectHomeFolderTrust, providerAccountMode, type HomeFolderTrustProvider, type NativeConfigInspection } from './config-files'
 import type { CheckDefinition, CheckOutcome, DiagnosticsRelayRoute } from './diagnostics'
@@ -627,6 +628,14 @@ function withIgnoredCodexHome(outcome: CheckOutcome, finding: IgnoredCodexHomeFi
  * （用户手改过、别的工具写的、没登录、指纹对不上的 `changed`）时照旧提醒，因为那种
  * 情况下用户确实可能不知道自己的 AI 正在不打招呼地执行命令。
  */
+async function holdsOnlyRelayBlock(envPath: string): Promise<boolean> {
+  try {
+    return codexDotenvIsOnlyRelayBlock(await readSafeUtf8File(envPath, 'Codex 文件夹中的额外设置', 256 * 1024) ?? '')
+  } catch {
+    return false
+  }
+}
+
 function readClaudeBypass(homeDirectory: string, ownership: ToolConfigOwnership | null): CheckOutcome {
   const configPath = path.join(homeDirectory, '.claude', 'settings.json')
   if (!fs.existsSync(configPath)) return { state: 'pass', summary: '执行命令前将先征求您的确认' }
@@ -777,9 +786,10 @@ export function buildOverrideChecks(context: DiagnosticsContext): CheckDefinitio
     {
       code: 'CODEX_DOTENV',
       title: 'Codex 文件夹中的额外设置',
-      run: () => {
+      run: async () => {
         const envPath = path.join(codexHome, '.env')
-        const exists = fs.existsSync(envPath)
+        // 只有星芒自己加的那几行（codex-relay-dotenv.ts）不算客户的额外设置；读不出来照旧提醒。
+        const exists = fs.existsSync(envPath) && !await holdsOnlyRelayBlock(envPath)
         const details: Record<string, boolean | number | string | null> = { exists, path: pathForDisplay(envPath, displayRoots) }
         // 有这份文件时给「停用此设置」：改个名留在原处，不删（diagnostic-fixes.ts）。
         if (exists) details.fix = 'set-aside-codex-dotenv'

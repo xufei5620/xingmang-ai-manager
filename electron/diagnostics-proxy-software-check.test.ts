@@ -117,8 +117,8 @@ describe('proxySoftwareOutcome', () => {
     const result = proxySoftwareOutcome({ kind: 'blocking', port: 7890 }, 'win32')
     expect(result).toEqual({
       state: 'warn',
-      summary: '已开启其他代理软件（本机 7890 端口），但通过该代理无法连接星芒。星芒将自动改为直接连接，无需处理；'
-        + 'Codex（命令行和桌面端）、Claude 桌面端会使用该代理，将无法连接。使用这几个工具时，请在代理软件中将星芒设为直连，或先退出代理软件。',
+      summary: '已开启其他代理软件（本机 7890 端口），但通过该代理无法连接星芒。星芒以及从星芒打开的 Codex 和命令行工具将自动改为直接连接，无需处理；'
+        + 'Claude 桌面端会使用该代理，将无法连接。使用 Claude 桌面端时，请在代理软件中将星芒设为直连，或先退出代理软件。',
       details: { systemProxy: 'blocking', proxyPort: 7890, fix: 'open-proxy-settings' },
     })
     expect(proxySoftwareOutcome({ kind: 'blocking', port: null }, 'darwin').details).toEqual({ systemProxy: 'blocking', proxyHost: 'remote', fix: 'open-proxy-settings' })
@@ -127,8 +127,8 @@ describe('proxySoftwareOutcome', () => {
   it('warns about a proxy that is set but not running and offers the settings page', () => {
     expect(proxySoftwareOutcome({ kind: 'dead', port: 7890 }, 'darwin')).toEqual({
       state: 'warn',
-      summary: '系统设置中仍开启着代理（本机 7890 端口），但该代理软件未在运行。星芒将自动改为直接连接；'
-        + 'Codex（命令行和桌面端）、Claude 桌面端仍会尝试使用该代理，将无法连接。请打开该代理软件，或点击「打开系统代理设置」关闭代理。',
+      summary: '系统设置中仍开启着代理（本机 7890 端口），但该代理软件未在运行。星芒以及从星芒打开的 Codex 和命令行工具将自动改为直接连接；'
+        + 'Claude 桌面端仍会尝试使用该代理，将无法连接。请打开该代理软件，或点击「打开系统代理设置」关闭代理。',
       details: { systemProxy: 'dead', proxyPort: 7890, fix: 'open-proxy-settings' },
     })
     expect(proxySoftwareOutcome({ kind: 'dead', port: null }, 'win32').summary).toMatch(/^系统设置中仍开启着代理（使用其他机器上的代理），但该代理无法连接。/)
