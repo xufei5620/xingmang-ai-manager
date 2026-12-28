@@ -9,6 +9,7 @@ import {
   commandTimeoutMs,
   deepVerificationTimeoutMs,
   inspectMacosCodexApp,
+  probeMacosCodexLaunchTime,
   probeMacosCodexRunning,
   resetMacosCodexAppVerificationCache,
   resolveSystemCommandTimeoutMs,
@@ -1342,6 +1343,24 @@ describe('inspectMacosCodexApp', () => {
 })
 
 describe('macOS Codex running probe', () => {
+  it('reads the launch time of the running desktop bundle without opening it', async () => {
+    const command = vi.fn(async (_executable: string, _argv: readonly string[]) => '1798437600123\n')
+    await expect(probeMacosCodexLaunchTime(command)).resolves.toBe(1798437600123)
+    expect(command).toHaveBeenCalledTimes(1)
+    expect(command).toHaveBeenCalledWith('/usr/bin/osascript', ['-l', 'JavaScript', '-e', expect.stringContaining('com.openai.codex')])
+    const script = command.mock.calls[0][1][3]
+    expect(script).toContain('runningApplicationsWithBundleIdentifier')
+    expect(script).toContain('launchDate')
+  })
+
+  it('keeps a closed app distinct from an unreadable or ambiguous launch time', async () => {
+    await expect(probeMacosCodexLaunchTime(async () => 'stopped\n')).resolves.toBe('stopped')
+    for (const output of ['', 'unknown', 'NaN', '0', '-1', '1.2', '123\n456', '1e12', '9007199254740992']) {
+      await expect(probeMacosCodexLaunchTime(async () => output)).resolves.toBeNull()
+    }
+    await expect(probeMacosCodexLaunchTime(async () => { throw new Error('timed out') })).resolves.toBeNull()
+  })
+
   it('answers yes, no, or unknown instead of folding failures into not running', async () => {
     await expect(probeMacosCodexRunning(async () => 'true\n')).resolves.toBe(true)
     await expect(probeMacosCodexRunning(async () => 'false\n')).resolves.toBe(false)

@@ -477,6 +477,31 @@ export async function probeMacosCodexRunning(command: SystemCommandRunner = runS
   }
 }
 
+// 一次只读查询同时认应用和启动时间。多个同名实例时不知道 open 会唤起哪一个，
+// 不能拿其中最老的一份要求客户退出。不是 LaunchServices 启动的也可能没有日期。
+const codexLaunchTimeScript = `
+ObjC.import('AppKit')
+function run() {
+  const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('${bundleIdentifier}')
+  if (apps.count === 0) return 'stopped'
+  if (apps.count !== 1) return 'unknown'
+  const date = apps.objectAtIndex(0).launchDate
+  if (date.isNil()) return 'unknown'
+  return String(Math.floor(date.timeIntervalSince1970 * 1000))
+}`
+
+/** 毫秒时间戳；查不准时只提醒，不拦住打开。 */
+export async function probeMacosCodexLaunchTime(command: SystemCommandRunner = runSystemCommand): Promise<number | 'stopped' | null> {
+  try {
+    const output = (await command('/usr/bin/osascript', ['-l', 'JavaScript', '-e', codexLaunchTimeScript])).trim()
+    if (output === 'stopped') return output
+    const time = Number(output)
+    return /^[1-9]\d*$/.test(output) && Number.isSafeInteger(time) ? time : null
+  } catch {
+    return null
+  }
+}
+
 export async function inspectMacosCodexApp(
   options: MacosCodexAppInspectionOptions = {},
 ): Promise<MacosCodexAppInspection> {

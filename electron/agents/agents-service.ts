@@ -53,6 +53,8 @@ import {
 
 export interface AgentsServiceDependencies {
   readonly platform: NodeJS.Platform
+  /** Mac 当前这次启动的毫秒时间戳。没开与查不清分开处理。 */
+  macCodexLaunchTime(): Promise<number | 'stopped' | null>
   readonly homeDirectory: string
   readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount'>
   readonly system: {
@@ -187,8 +189,6 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   /** 到期以后客户选了「直接打开」的，这次登录里不再问。 */
   const keptExpiredKeys = new Set<ActiveProviderId>()
   const needsRestart = new Set<AgentToolId>()
-  // Mac 不能代为重启。只在改配置时可能还开着的情况下，打开前再看一次，平常照常唤起窗口。
-  let checkMacCodexOnOpen = false
   const connectAfterLogin = new Set<ExternalClientStatus['tool']>()
   const connectAttempts = new Set<string>()
   let facts: AgentToolFacts = { officialProviders: [] }
@@ -550,12 +550,17 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     return (deps.operations.run('tools:inspect-running', [[provider]], silent) as Promise<RunningToolsReport>).catch(() => null)
   }
 
-  async function markRunning(provider: ActiveProviderId, known?: RunningToolsReport): Promise<void> {
+  async function afterConfigChange(provider: ActiveProviderId, message = '', known?: RunningToolsReport): Promise<string> {
     const report = known ?? await inspectRunning(provider)
     if (report?.running.includes(provider)) needsRestart.add(provider)
-    if (provider !== 'codex') return
-    if (deps.platform === 'darwin') checkMacCodexOnOpen = report?.codexDesktopRunning !== false
-    else if (offersCodexDesktopRestart(report)) needsRestart.add('codex-desktop')
+    if (provider !== 'codex') return message
+    if (deps.platform === 'darwin') {
+      // 只解释本次改动。客户可以在星芒以外重开应用，不能据此拦住下一次打开。
+      if (message && report?.codexDesktopRunning !== false && !message.includes('⌘Q')) {
+        return `${message.replace(/。$/, '')}。如果 Codex 桌面端还开着，${quitMacCodex}`
+      }
+    } else if (offersCodexDesktopRestart(report)) needsRestart.add('codex-desktop')
+    return message
   }
 
   async function changeSource(id: AgentToolId, source: AgentSourceId): Promise<string> {
@@ -563,8 +568,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const provider = configProvider(id)
     if (provider) {
       const result = await deps.operations.run('config:switch-account-source', [provider, source], silent) as AccountSourceSwitchResult
-      await markRunning(provider, result.runningTools)
-      return result.message
+      return afterConfigChange(provider, result.message, result.runningTools)
     }
     if (target.kind === 'antigravity') {
       return (await deps.operations.run('antigravity:switch-source', [source], silent) as AntigravitySourceSwitchResult).message
@@ -597,10 +601,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       try {
         const message = await work()
         await refresh(partsFor(id))
-        const text = customerSentence(message, '已切换')
-        // 切换账号那条路可能已经带了退出说明，改默认模型没有。
-        const explainQuit = key === 'codex' && checkMacCodexOnOpen && !text.includes('⌘Q')
-        notify(id, 'success', explainQuit ? `${text.replace(/。$/, '')}。如果 Codex 桌面端还开着，${quitMacCodex}` : text)
+        notify(id, 'success', customerSentence(message, '已切换'))
       } catch (error) {
         deps.runtimeLog.exception('config', 'agents.change-failed', error, { tool: id })
         await refresh(partsFor(id))
@@ -629,7 +630,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       // 核对时账号换了，这把是给上一个账号那边填的，不能写到新账号名下。
       if (!account.isCurrent()) return refused('CREDENTIAL_NOT_SAVED', '账号已更换，请重新填写。')
       await deps.operations.run('config:save', [{ provider, apiKey, model, mode: 'merge' }], silent)
-      await markRunning(provider)
+      await afterConfigChange(provider)
       return accepted
     } catch (error) {
       deps.runtimeLog.log('warn', 'config', 'agents.own-key-failed', '客户自己填的密钥没有保存', { tool: id, network: classifyNetworkFailure(error) ?? 'none' })
@@ -698,6 +699,19 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     return await deps.operations.run('workspace:choose', [{ createStarter: true, firstOpen: true }], target) as string | null
   }
 
+  async function inspectMacCodexSettings(assertSameAccount: () => void): Promise<'current' | 'outdated' | 'unknown'> {
+    const started = await deps.macCodexLaunchTime().catch(() => null)
+    assertSameAccount()
+    if (started === 'stopped') return 'current'
+    if (started === null) return 'unknown'
+    // 工具页的快照可以留五分钟。用配置服务这一次核过的修改时间，不能把旧快照
+    // 或读不到的日期当成必须退出的依据。
+    const config = await load('config', false).then((loaded) => loaded.config, () => null)
+    const changed = Date.parse(config?.providers.codex?.updatedAt ?? '')
+    if (!Number.isFinite(changed) || changed > now()) return 'unknown'
+    return started < changed ? 'outdated' : 'current'
+  }
+
   /** 真打开了回一句要说的话；客户自己选了不打开回 null。需要手动退出不算启动异常。 */
   async function openTool(
     id: AgentToolId, window: RendererMessageTarget, account: ReturnType<AgentsServiceDependencies['captureAccount']>,
@@ -728,12 +742,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       case 'codex-desktop': {
         let hint = ''
-        if (checkMacCodexOnOpen) {
-          const report = await inspectRunning('codex')
+        if (deps.platform === 'darwin') {
+          const settings = await inspectMacCodexSettings(assertSameAccount)
           assertSameAccount()
-          if (report?.codexDesktopRunning === true) return { problem: `Codex 桌面端仍在运行。${quitMacCodex}` }
-          if (report?.codexDesktopRunning === false) checkMacCodexOnOpen = false
-          else hint = `。如果新设置未生效，${quitMacCodex}`
+          if (settings === 'outdated') return { problem: `Codex 桌面端仍在运行。${quitMacCodex}` }
+          if (settings === 'unknown') hint = `。如果新设置未生效，${quitMacCodex}`
         }
         await deps.operations.run('desktop:launch-codex', [needsRestart.has(id) ? 'restart' : 'open'], window)
         rememberSuccessfulOpen()
@@ -966,8 +979,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           providers: [provider], preferredModels: { [provider]: modelId }, keepKeys: [provider],
         }], silent) as { configured: string[]; failed: { message: string }[] }
         if (!outcome.configured.includes(provider)) throw new Error(outcome.failed[0]?.message ?? '')
-        await markRunning(provider)
-        return '默认模型已更改'
+        return afterConfigChange(provider, '默认模型已更改')
       })
     },
     async openLocation({ toolId }) {
@@ -990,7 +1002,6 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (!userChanged) return
       facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined }
       needsRestart.clear()
-      checkMacCodexOnOpen = false
       keptExpiredKeys.clear()
       connectAfterLogin.add('claudeDesktop')
     },

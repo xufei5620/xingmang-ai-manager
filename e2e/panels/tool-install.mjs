@@ -64,10 +64,18 @@ async function installFakeHost() {
   }
   world.addDesktop = () => { desktopTools.push(['codex-desktop', 'codex-desktop']) }
   world.agentListeners = agentEvents.size
+  world.accountListeners = accountEvents.size
+  world.launchSucceeded = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'success', message })
   world.launchFailed = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'problem', message })
   world.cancelOpen = (toolId) => agentEvents.emit({ type: 'launch-cancelled', sessionRevision: 1, toolId })
   world.sourceChanged = (toolId) => agentEvents.emit({ type: 'notice', sessionRevision: 1, toolId, tone: 'success', message: '账号已切换' })
   world.signOut = () => accountEvents.emit({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+  world.switchAccount = () => {
+    const lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    const account = { userId: 8, username: 'member-8', displayName: '客户 8', group: 'default' }
+    accountEvents.emit({ type: 'account-scope-reset', sessionRevision: 2, lease })
+    accountEvents.emit({ type: 'session-changed', sessionRevision: 2, session: { ...session, sessionRevision: 2, lease, account } })
+  }
   world.grokUpdateFailed = () => {
     agentIds.grok = 'grok'
     world.showAgent('grok', { kind: 'failed', task: 'update', installed: true, shortLabel: '更新失败', title: '未能更新', detail: '稍后再试' })
@@ -423,6 +431,46 @@ export default function register({ check, open, visit }) {
         assert.deepEqual(home, [['setDefaultProvider', { providerId: id }]])
       }
     }
+  }))
+
+  async function launchOriginalAndGoHome(page) {
+    await page.evaluate(() => window.world.finish('claude'))
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'Claude Code', exact: true })
+    await card.getByRole('button', { name: '打开原版', exact: true }).click()
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    assert.deepEqual(await calls(page), [['launch', { toolId: 'claude' }]])
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+    return before
+  }
+
+  const accountWarning = '已打开 Claude Code。该工具可能未使用当前账号，请在「…」（管理）中确认「账号来源」'
+  for (const [warning, message] of [
+    ['account', accountWarning],
+    ['read-only folder', '已打开 Claude Code，所选文件夹为只读，AI 无法修改其中的文件'],
+  ]) {
+    check(`an agent launch shows the ${warning} warning once on home after a successful open`, (shared) => withHost(shared, async (page) => {
+      const before = await launchOriginalAndGoHome(page)
+      await page.evaluate((text) => window.world.launchSucceeded('claude', text), message)
+      const notice = page.getByText(message, { exact: true })
+      await notice.waitFor({ timeout: 3000 })
+      assert.equal(await notice.count(), 1)
+      assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    }))
+  }
+
+  check('an agent launch drops the previous account warning after switching accounts on home', (shared) => withHost(shared, async (page) => {
+    const before = await launchOriginalAndGoHome(page)
+    await page.evaluate(() => window.world.switchAccount())
+    await page.getByRole('button', { name: '客户 8 的账号', exact: true }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    await page.evaluate((text) => window.world.launchSucceeded('claude', text), accountWarning)
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await page.getByText(accountWarning, { exact: true }).count(), 0)
   }))
 
   check('an agent launch failure follows the customer home once and releases its listener', (shared) => withHost(shared, async (page) => {

@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-service'
 import { createHostOperations } from '../../agents/host-operations'
+import { probeMacosCodexLaunchTime } from '../../macos-codex-app'
 import { createExternalShellLauncher } from '../../system-shell'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { buildInstallNotice } from '../install-notice'
@@ -30,6 +31,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   const installs = resolveToolInstalls(environment)
   const agents = createAgentsService({
     platform: environment.platform,
+    macCodexLaunchTime: probeMacosCodexLaunchTime,
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
     operations,
     system: {

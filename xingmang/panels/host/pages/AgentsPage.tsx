@@ -29,20 +29,21 @@ function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: HostPageP
   const unsubscribe = agents.subscribe((event) => {
     if (event.type === 'snapshot-changed' || event.toolId !== toolId) return
     if (event.type === 'launch-cancelled') finish()
-    else if (event.action === 'launch') finish(event.tone === 'problem' ? event.message : undefined)
+    // 打开成功也可能附带账号来源或只读文件夹提醒，切页不能把它丢掉。
+    else if (event.action === 'launch') finish(event.message)
   })
   // 旧登录收不到新登录的事件，不能一直等下去。
   const unsubscribeAccount = readXingmangUiBridge()?.account.subscribe((event) => {
     if (event.type === 'account-scope-reset' || event.type === 'session-expired') finish()
   })
   let done = false
-  function finish(problem?: string): void {
+  function finish(message?: string): void {
     if (done) return
     done = true
     unsubscribe()
     unsubscribeAccount?.()
     pending.delete(toolId)
-    if (problem) showToast({ text: problem })
+    if (message) showToast({ text: message })
   }
 
   void agents.launch({ toolId }).then(
@@ -71,7 +72,7 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
     const unsubscribe = agents.subscribe((event) => {
       if (!current) return
       if (event.type === 'notice') {
-        if (event.action === 'launch' && event.tone === 'problem') return
+        if (event.action === 'launch') return
         // 通知没有单独的安装事件类型，只替换装好的那一句，保留主程序的其他提示。
         const installed = event.toolId === 'deepseek' && event.tone === 'success' && event.message.includes('已装好')
         toast.current({ text: installed ? `${agentLooks.deepseek.name} ${deepSeekInstalled}` : event.message })

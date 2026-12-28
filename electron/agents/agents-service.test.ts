@@ -57,6 +57,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
   const confirmExpiredKey = vi.fn<(name: string) => Promise<ExpiredKeyChoice>>(async () => 'cancel')
   const service = createAgentsService({
     platform: 'win32',
+    macCodexLaunchTime: async () => 'stopped',
     homeDirectory: '/home/x',
     operations: { run: run as never, assertInstallAccount: vi.fn(async () => undefined) },
     system: {
@@ -531,17 +532,24 @@ describe('agents service', () => {
 
   describe('opening Codex Desktop after a settings change', () => {
     const desktop = { toolId: 'codex-desktop' } as const
+    const changedAt = Date.parse('2026-12-28T06:00:00.000Z')
 
-    async function changed(platform: 'win32' | 'darwin', change: 'model' | 'source', running = true) {
+    async function changed(platform: 'win32' | 'darwin', change: 'model' | 'source', running: boolean | null = true) {
       const report = { running: ['codex'], unknown: [], codexDesktopRunning: running, canRestartCodexDesktop: platform === 'win32' }
       const launch = vi.fn<Handler>()
       const inspect = vi.fn(async () => report)
+      const startedAt = vi.fn<() => Promise<number | 'stopped' | null>>(async () => {
+        const { codexDesktopRunning } = await inspect()
+        if (codexDesktopRunning === null) return null
+        return codexDesktopRunning ? changedAt + (running ? -1 : 1) : 'stopped'
+      })
       const app = createFixture({
         'tools:inspect-running': inspect,
         'account:configure-managed-clis': () => ({ configured: ['codex'], failed: [] }),
         'config:switch-account-source': () => ({ message: '已切换到官方账号', runningTools: report }),
         'desktop:launch-codex': launch,
-      }, undefined, { platform })
+      }, undefined, { platform, macCodexLaunchTime: startedAt, now: () => changedAt + 60_000 })
+      Object.assign(app.config.providers.codex, { updatedAt: new Date(changedAt).toISOString() })
       app.installed.add('codex')
       app.installed.add('codex-desktop')
       await app.ready()
@@ -552,8 +560,83 @@ describe('agents service', () => {
       await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
       const snapshot = await app.service.getSnapshot()
       const restart = (id: AgentToolId) => snapshot.ok && snapshot.data.tools.find((tool) => tool.id === id)?.needsRestart
-      return { ...app, report, launch, inspect, restart }
+      return { ...app, report, launch, inspect, restart, startedAt }
     }
+
+    it.each(['model', 'source'] as const)('activates a Mac app relaunched outside Xingmang after the change (%s)', async (change) => {
+      const app = await changed('darwin', change)
+      app.report.codexDesktopRunning = false
+      await app.service.recheck()
+      app.report.codexDesktopRunning = true
+      app.startedAt.mockResolvedValue(changedAt + 1)
+      for (const count of [2, 3]) {
+        await app.service.launch(desktop)
+        await vi.waitFor(() => expect(app.notices()).toHaveLength(count))
+      }
+      expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['open'], ['open']])
+      expect(app.notices().slice(1)).toEqual(Array(2).fill('已打开 Codex 桌面端'))
+    })
+
+    it.each(['model', 'source'] as const)('checks again after an inconclusive first Mac launch (%s)', async (change) => {
+      const app = await changed('darwin', change, null)
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(2))
+      expect(app.notices()[1]).toMatch(/已打开.*如果.*⌘Q.*完全退出/)
+      app.report.codexDesktopRunning = true
+      app.startedAt.mockResolvedValue(changedAt + 1)
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(3))
+      expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['open'], ['open']])
+      expect(app.notices()[2]).toBe('已打开 Codex 桌面端')
+    })
+
+    it('only asks a Mac user to quit when a running copy demonstrably predates the settings', async () => {
+      const app = await changed('darwin', 'model')
+      app.startedAt.mockResolvedValueOnce(null).mockResolvedValueOnce(changedAt).mockResolvedValueOnce(changedAt - 1)
+      for (const count of [2, 3, 4]) {
+        await app.service.launch(desktop)
+        await vi.waitFor(() => expect(app.notices()).toHaveLength(count))
+      }
+      expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['open'], ['open']])
+      expect(app.notices()[1]).toMatch(/已打开.*如果.*⌘Q/)
+      expect(app.notices()[3]).toMatch(/仍在运行.*⌘Q/)
+    })
+
+    it('checks the current settings on each Mac open even without a change in this session', async () => {
+      const launch = vi.fn<Handler>()
+      const startedAt = vi.fn(async () => changedAt)
+      let updatedAt: string | null = new Date(changedAt - 1).toISOString()
+      const app = createFixture({
+        'desktop:launch-codex': launch,
+        'config:get': () => ({ ...app.config, providers: { ...app.config.providers, codex: { ...app.config.providers.codex, updatedAt } } }),
+      }, undefined, { platform: 'darwin', macCodexLaunchTime: startedAt, now: () => changedAt + 60_000 })
+      await app.ready()
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()).toEqual(['已打开 Codex 桌面端']))
+      updatedAt = new Date(changedAt + 1).toISOString()
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()[1]).toMatch(/仍在运行.*⌘Q/))
+      updatedAt = null
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()[2]).toMatch(/已打开.*如果.*⌘Q/))
+      expect(startedAt).toHaveBeenCalledTimes(3)
+      expect(launch.mock.calls.map(([args]) => args)).toEqual([['open'], ['open']])
+    })
+
+    it('does not open Codex after an account change during the Mac timestamp check', async () => {
+      const app = await changed('darwin', 'model')
+      const reading = deferred<typeof app.config>()
+      app.startedAt.mockResolvedValueOnce(changedAt + 1)
+      app.run.mockImplementationOnce(() => reading.promise)
+      const reads = app.run.mock.calls.length
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.run.mock.calls.length).toBeGreaterThan(reads))
+      expect(app.run.mock.calls.at(-1)?.[0]).toBe('config:get')
+      app.switchUser()
+      reading.resolve(app.config)
+      await vi.waitFor(() => expect(app.notices().at(-1)).toContain('账号已更换'))
+      expect(app.launch).not.toHaveBeenCalled()
+    })
 
     it.each(['model', 'source'] as const)('explains how to quit on macOS and opens once after quitting (%s)', async (change) => {
       const app = await changed('darwin', change)
@@ -588,6 +671,7 @@ describe('agents service', () => {
       await app.service.launch(desktop)
       await vi.waitFor(() => expect(app.notices()).toHaveLength(3))
       expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['restart'], ['open']])
+      expect(app.startedAt).not.toHaveBeenCalled()
     })
 
     it('can still bring an up-to-date Mac app to the front', async () => {
@@ -616,6 +700,20 @@ describe('agents service', () => {
       app.switchUser()
       check.resolve({ ...app.report, codexDesktopRunning: false })
       await vi.waitFor(() => expect(app.notices().at(-1)).toContain('账号已更换'))
+      expect(app.launch).not.toHaveBeenCalled()
+    })
+
+    it('does not read the next account settings if the Mac launch date arrives late', async () => {
+      const app = await changed('darwin', 'model')
+      const clock = deferred<number>()
+      app.startedAt.mockReturnValueOnce(clock.promise)
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.startedAt).toHaveBeenCalledOnce())
+      app.switchUser()
+      const reads = app.run.mock.calls.length
+      clock.resolve(changedAt + 1)
+      await vi.waitFor(() => expect(app.notices().at(-1)).toContain('账号已更换'))
+      expect(app.run.mock.calls.slice(reads)).toEqual([])
       expect(app.launch).not.toHaveBeenCalled()
     })
   })
