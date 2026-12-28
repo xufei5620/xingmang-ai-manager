@@ -151,7 +151,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     // 晚到的旧一版不盖住新的。
     if (kept?.draftId !== draft.draftId || draft.revision < kept.revision) return
     kept = draft
-    if (server.view.page === 'create') commit({ view: { page: 'create', draft } })
+    // 留住这次点生成时的原话，写到一半才失败也能找回。重新进页时只读实际保存的描述。
+    if (server.view.page === 'create') commit({ view: { ...server.view, draft } })
   }
 
   function openDetail(bot: CompanionDetail, isNew = false): void {
@@ -283,17 +284,18 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
         kept = draft
         draftKnown = true
         // 首次打开那一页也能直接描述；这时已经去看别的 Bot 的，不拉回来。
-        if (server.view.page !== 'detail') commit({ view: { page: 'create', draft } })
+        if (server.view.page !== 'detail') commit({ view: { page: 'create', draft, request } })
       })
     }),
     onDiscardDraft: () => once('draft:cancel', async () => {
       const draft = currentDraft()
       if (!draft) return false
-      const { ok } = await call(() => options.service().discardDraft({ draftId: draft.draftId }))
-      if (!ok) return false
-      kept = null
-      if (server.view.page === 'create') commit({ view: { page: 'create', draft: null, request: draft.request } })
-      return true
+      const { ok } = await call(() => options.service().discardDraft({ draftId: draft.draftId }), (result) => {
+        if (kept?.draftId !== draft.draftId) return
+        kept = null
+        if (server.view.page === 'create') commit({ view: { page: 'create', draft: null, ...(!result?.useSavedRequest && { request: draft.request }) } })
+      })
+      return ok
     }),
     onChangeDraft(change: DraftChange) {
       const { draftId } = currentDraft() ?? {}

@@ -11,12 +11,13 @@ import { BotRequestError, BotStepError } from './bot-errors'
 import { cleanLine, invalid, readFamily, readFields, readId, readIds, readLine, readRevision, readSchedule, readSwitch } from './bot-input'
 import { type StoredBot, type StoredCustomResult, type StoredSite, type StoredTidy } from './bot-schema'
 import { createBotSession, type BotSession, type LiveBot } from './bot-session'
-import type { BotStore } from './bot-store'
+import { isRequestText, type BotStore } from './bot-store'
 import { buildDetail, buildDraft, buildSummary, findNewFiles, listRecentRuns, resolveState, type ViewContext } from './bot-view'
 import { COMPANION_LIMITS, type ChatQuestionItem, type CompanionAvatar, type CompanionDetail, type CompanionDomainEvent, type CompanionDomainService, type CompanionDraft, type CompanionErrorCode, type CompanionOverview, type CompanionResultBlock, type CompanionSourceFile, type UiAccountLease, type UiResult } from './contract'
 import { appendAnswer, createCustomEngine, createDescribeEngine } from './custom-engine'
 import { createNewsEngine } from './news-engine'
 import { buildPrintPage, ensureOutputFolder, isFolderThere, isSavedOutput, OutputRootMissingError, saveOutput } from './outputs'
+import { createRequestDrafts } from './request-draft'
 import { listSourceFiles } from './source-files'
 import { createTidyEngine, isEmptyTidyChoice } from './tidy-engine'
 import { countTidyFiles, isRealFolder, listTidyFiles, normalizeFolderName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
@@ -116,7 +117,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   const scans = new Map<string, readonly CompanionSourceFile[]>()
   /** 建草稿时还没有编号可记，先在这里认重复点的那一下。 */
   const describing = new Map<string, Promise<string>>()
-  let current: { readonly key: string; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
+  const requests = createRequestDrafts(store)
+  let current: { readonly key: string; readonly owner: RealmAccountOwner; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
   let aiOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
   let tidyPlaces: CompanionDetail['tidyPlaces'] = shortcuts.map((place) => ({ place, fileCount: null }))
   let placesRevision = 0
@@ -172,12 +174,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       },
       onChange: (botId) => announce(session, botId),
     })
-    current = { key: key!, lease, session, ready: session.load() }
+    current = { key: key!, owner, lease, session, ready: session.load() }
     current.ready.then(() => { if (current?.session === session) keptDrafts = null }, onError)
     return current
   }
 
-  async function open(): Promise<{ session: BotSession; lease: UiAccountLease }> {
+  async function open(): Promise<{ session: BotSession; lease: UiAccountLease; owner: RealmAccountOwner }> {
     const opened = sync()
     if (!opened) throw new BotRequestError('UNAUTHENTICATED', '请先登录')
     try {
@@ -240,9 +242,14 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   }
 
   function announce(session: BotSession, botId: string): void {
-    if (current?.session !== session || listeners.size === 0) return
+    if (current?.session !== session) return
     const { sessionRevision } = current.lease
     const live = session.peek(botId)
+    // 界面可能已离开，仍由主程序在配置写好后收掉原稿。接单、失败、停止都不算成功。
+    if (live?.bot.draft?.phase === 'configuring') {
+      void requests.configured(current.owner, botId, live.bot.draft.request).catch(onError)
+    }
+    if (listeners.size === 0) return
     if (live?.bot.draft) {
       emit({ type: 'draft-changed', sessionRevision, draft: draftOf(live) })
       return
@@ -256,7 +263,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     const session = current?.session
     current = null
     session?.dispose()
-    closing = Promise.all([closing, session?.idle()])
+    closing = Promise.all([closing, session?.idle(), requests.idle()])
     await closing
   }
 
@@ -509,6 +516,21 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     },
 
     getOverview,
+    getRequestDraft: () => reply(async () => {
+      const opened = sync()
+      if (!opened) throw new BotRequestError('UNAUTHENTICATED', '请先登录')
+      const text = await requests.read(opened.owner)
+      if (opened !== current) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
+      return text
+    }),
+    saveRequestDraft: (input) => reply(async () => {
+      const { text } = readFields(input)
+      if (!isRequestText(text)) throw invalid()
+      const opened = sync()
+      if (!opened) throw new BotRequestError('UNAUTHENTICATED', '请先登录')
+      await requests.save(opened.owner, text)
+      return null
+    }),
     getCompanion: (input) => act(input, async (session, botId) => {
       const { bot } = session.find(botId)
       const showPlaces = bot.kind === 'tidy' && (bot.folder === null || isEmptyTidyChoice(bot.last))
@@ -534,19 +556,22 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const fields = readFields(input)
       const requestId = readId(fields, 'clientRequestId')
       const request = readLine(fields, 'request', COMPANION_LIMITS.maxRequestLength, '要做的事')
-      const { session } = await open()
+      const atClick = requests.revision()
+      const { session, owner } = await open()
       const known = describing.get(requestId)
       if (known) return draftOf(findDraft(session, await known))
       // 连点两下、换个按钮再点，都不多花一次钱：上一份还在写就先等它。
       if (describing.has('') || session.drafts().some(({ bot }) => bot.draft!.phase === 'writing')) throw new BotRequestError('ALREADY_RUNNING', '正在生成配置，请稍候')
       requireRoom(session)
       const creating = (async () => {
+        const original = await requests.prepare(owner, request, atClick)
         const drafts = session.drafts()
         const bot: StoredBot = {
           ...newBot('custom', await pickFamily(), { name: '新的 Bot', avatar: draftAvatars[session.list().length % draftAvatars.length]!, description: request }),
           draft: { revision: 1, phase: 'writing', request, needsFolder: false, failedAt: null, failureMessage: null },
         }
         await session.create(bot)
+        requests.submitted(bot.botId, atClick, original)
         // 没启用的旧草稿不留。
         for (const old of drafts) await session.discard(old.bot.botId).catch(onError)
         await session.start(bot.botId, requestId, 'describe')
@@ -650,11 +675,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }),
     discardDraft: (input) => reply(async () => {
       const draftId = readId(readFields(input), 'draftId')
-      const { session } = await open()
-      findDraft(session, draftId)
+      const { session, owner } = await open()
+      const draft = findDraft(session, draftId).bot.draft!
+      // 「重新描述」必须先存好原话再丢配置。
+      await requests.restore(owner, draftId, draft.request, draft.phase === 'writing')
       await session.discard(draftId)
       scans.delete(draftId)
-      return null
+      return requests.discarded(draftId) ? { useSavedRequest: true as const } : null
     }),
 
     updateSettings: (input) => act(input, async (session, botId, fields) => {
