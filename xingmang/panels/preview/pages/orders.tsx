@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useContext, useState } from 'react'
+import { settingTarget } from '../../app/settings-search-context'
 import type { InvoiceOverview, InvoiceProfile, InvoiceRequest } from '../../../core/invoice-contract'
 import { billingToday, buildInvoiceOverview, buildTodayInvoice, issuedInvoices, ordersEarliest, sampleOrders } from '../../fixtures/billing'
 import { InvoiceEmailDialog, InvoiceProfileDialog, InvoiceProfilesDialog, InvoiceRequestDialog } from '../../pages/settings/invoices/InvoiceDialogs'
@@ -34,7 +35,8 @@ export interface BillingLook {
 
 /** 订单和发票是同一页的两半，从哪边打开都能切过去。 */
 export function BillingPreview({ look, context }: { look: BillingLook; context: PreviewContext }) {
-  const [tab, setTab] = useState(look.tab ?? 'orders')
+  const search = useContext(settingTarget)
+  const [tab, setTab] = useState(search?.tab === 'invoices' ? 'invoices' : look.tab ?? 'orders')
   const [ordersFilter, setOrdersFilter] = useState(look.ordersFilter ?? defaultOrdersFilter)
   const [expandedOrderId, setExpandedOrderId] = useState(look.expandedOrderId ?? null)
   const [phase, setPhase] = useState(look.loading)

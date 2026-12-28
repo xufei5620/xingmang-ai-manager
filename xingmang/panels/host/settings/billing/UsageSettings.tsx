@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { settingTarget } from '../../../app/settings-search-context'
 import { uiOk } from '../result'
 import type { UsageConversationsPage, UsageRequestsPage, UsageSourceId } from '../../../../core/usage-contract'
 import { addDays, resolveDayRange } from '../../../pages/settings/records/calendar'
@@ -31,7 +32,8 @@ function useDelayed<T>(value: T, milliseconds: number): T {
 function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
   const { usage } = domains
   const today = useToday()
-  const [state, setState] = useState(defaultState)
+  const target = useContext(settingTarget)
+  const [state, setState] = useState<UsagePageState>(target?.tab === 'records' ? { ...defaultState, tab: 'records' } : defaultState)
   const [earliest, setEarliest] = useState<string | null>(null)
   const range = resolveDayRange(state.range, today)
   const from = range?.from ?? earliest ?? addDays(today, -89)

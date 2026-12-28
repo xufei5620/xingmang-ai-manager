@@ -31,7 +31,11 @@ export const featureIds = [
 ] as const
 
 export type FeatureId = typeof featureIds[number]
-export type OpenFeatures = ReadonlySet<FeatureId>
+export interface OpenFeatures extends ReadonlySet<FeatureId> {
+  /** 外观、账号等共用 settings。接入主程序时还要按实际开放的页筛选。 */
+  readonly settingsSections?: ReadonlySet<string>
+  readonly unavailableSettings?: ReadonlySet<string>
+}
 
 /** 首页不在名单里，什么都没开放时也有它。 */
 export type SidebarPageId = 'home' | FeatureId

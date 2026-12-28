@@ -240,6 +240,48 @@ export default function register({ check, open, visit }) {
   const readTheQuestion = (page) => page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600))) }))
   const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
 
+  check('global search opens a loaded setting without changing it and excludes unavailable settings', async (page) => {
+    await openHost(page, { unavailable: ['launchAtLogin'], capabilities: { supportsLoginDevices: false } })
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('dialog', { name: '搜索' })
+    const input = search.getByRole('combobox')
+    await input.fill('记住密码')
+    assert.equal(await search.getByRole('option', { name: /记住密码/ }).count(), 1)
+    for (const query of ['电脑操控', '开机启动', '登录设备', '企业网络证书']) {
+      await input.fill(query)
+      assert.equal(await search.getByRole('option').count(), 0, query)
+    }
+    await input.fill('记住密码')
+    await input.press('Enter')
+    const hit = settings(page).locator('.xm-setting-hit')
+    await hit.waitFor()
+    assert.match(await hit.innerText(), /记住密码/)
+    assert.equal(await hit.getByRole('switch').getAttribute('aria-checked'), 'true')
+    assert.deepEqual(await called(page, 'clearRemembered'), [])
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Control+,')
+    await settings(page).getByRole('heading', { name: '账号资料' }).waitFor()
+    assert.equal(await hit.count(), 0)
+  })
+
+  check('settings search excludes unregistered domains and disabled notification details', async (page) => {
+    await openHost(page, { domains: ['settings', 'deviceData'] })
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('dialog', { name: '搜索' })
+    const input = search.getByRole('combobox')
+    for (const query of ['账号资料', '记住密码', 'API Key', '发票抬头', '素材文件夹', '版本更新', '余额充值']) {
+      await input.fill(query)
+      assert.equal(await search.getByRole('option').count(), 0, query)
+    }
+    await input.fill('桌面通知')
+    await input.press('Enter')
+    const dialog = settings(page)
+    await dialog.getByRole('switch', { name: '桌面通知' }).click()
+    await dialog.getByRole('switch', { name: '任务中断' }).waitFor({ state: 'detached' })
+    await dialog.getByPlaceholder('搜索设置').fill('任务中断')
+    await dialog.getByText('没有相关设置').waitFor()
+  })
+
   check('the profile shows the account and renames it', async (page) => {
     await openSettings(page)
     await settings(page).getByText('demo@example.com').waitFor()

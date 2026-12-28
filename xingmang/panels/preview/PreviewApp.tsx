@@ -10,7 +10,8 @@ import { firstVisit, goToPage, markPageFailed } from '../app/page-visit'
 import { PageBoundary } from '../app/PageBoundary'
 import { ReloginDialog } from '../app/ReloginDialog'
 import { SearchDialog } from '../app/SearchDialog'
-import { settingsSectionIds } from '../app/settings'
+import { settingsSectionIds, type SettingsSectionId } from '../app/settings'
+import type { SettingMatch } from '../app/settings-search'
 import { SettingsDialog } from '../app/SettingsDialog'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
@@ -116,6 +117,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
   const [messages, setMessages] = useState(scenario.messages ?? sampleMessages)
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)
+  const [searchTarget, setSearchTarget] = useState<SettingMatch>()
   const [loginError, setLoginError] = useState<string>()
   const [teamworkEnabled, setTeamworkEnabled] = useState(true)
   const [folderId, setFolderId] = useState(scenario.folderId ?? null)
@@ -219,8 +221,15 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
   }
   const closeDialog = () => setDialog(undefined)
   const pageLabel = searchEntries.find(({ id }) => id === activeId)?.label ?? ''
-  const openFromSearch = (id: string) => {
+  function openSettings(section: SettingsSectionId, target?: SettingMatch) {
+    setSearchTarget(target)
+    // 预览里素材和发票各有一张独立画面，点“订单”时不能误进共用同一导航项的“发票”。
+    if (target?.requires === 'storage') return goTo('storage')
+    goTo(section === 'orders' ? 'orders' : findSettingsPageId(section))
+  }
+  const openFromSearch = (id: string, target?: SettingMatch) => {
     closeDialog()
+    if (id === 'settings') return openSettings(target?.section ?? 'general', target)
     goTo(id, 'sidebar')
   }
   const goBack = () => move(leavePage(trail))
@@ -313,7 +322,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
       />}
       </PageBoundary>
       {overId !== undefined && (settingsSection
-        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={(section) => goTo(findSettingsPageId(section))} onInvite={() => goTo('invite')} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
+        ? <SettingsDialog section={settingsSection} initialTarget={searchTarget} openFeatures={openFeatures} account={account} onOpen={openSettings} onInvite={() => goTo('invite')} onClose={() => { setSearchTarget(undefined); context.close() }}><Fragment key={`${overId}:${searchTarget?.tab ?? ''}`}>{drawPage(overId)}</Fragment></SettingsDialog>
         : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
       {dialog === 'search' && <SearchDialog entries={searchEntries} openFeatures={openFeatures} onOpen={openFromSearch} onClose={closeDialog} />}

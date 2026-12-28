@@ -42,6 +42,8 @@ export interface HostSettingsDefinition<TDomain extends UiDomainId = UiDomainId>
 
 export interface HostSettingsPage {
   readonly section: SettingsSectionId
+  readonly unavailableSettings?: readonly string[]
+  readonly failed?: boolean
   readonly requires: readonly string[]
   readonly worksSignedOut: boolean
   render(props: HostSettingsProps): ReactElement
@@ -53,13 +55,17 @@ export function defineSettingsPage<TDomain extends UiDomainId>(definition: HostS
 }
 
 export function readySettingsPages(pages: Iterable<HostSettingsPage>, readyDomains: readonly string[]): HostSettingsPage[] {
-  return [...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id)))
+  return [...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id))).map((page) => {
+    // 订单和隐私即使没有这些子功能也能打开。搜索不能把客户带到未开放的子页。
+    const optional = page.section === 'orders' ? 'invoice' : page.section === 'privacy' ? 'storage' : null
+    return optional && !readyDomains.includes(optional) ? { ...page, unavailableSettings: [optional] } : page
+  })
 }
 
 export function failedSettingsPages(pages: Iterable<HostSettingsPage>, readyDomains: readonly string[], failedDomains: readonly string[], explain: (section: SettingsSectionId) => ReactElement): HostSettingsPage[] {
   return [...pages]
     .filter(({ requires }) => hasFailedToStart(requires, readyDomains, failedDomains))
-    .map((page) => ({ ...page, render: () => explain(page.section) }))
+    .map((page) => ({ ...page, failed: true, render: () => explain(page.section) }))
 }
 
 /** 登录好之前能打开的那几页。 */

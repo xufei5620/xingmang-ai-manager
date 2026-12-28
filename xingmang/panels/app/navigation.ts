@@ -36,6 +36,8 @@ function toSearchEntry({ id, label, icon }: SidebarEntry): SearchEntry {
   return { id, label, icon, page: id }
 }
 
+export const settingsEntry: SearchEntry = { id: 'settings', label: '设置', icon: 'settings-2', page: 'settings' }
+
 /** 搜索里能找到的页面。对话由接主程序的那一层接在后面。 */
 export const pageSearchEntries: ReadonlyArray<SearchEntry> = [
   ...sidebarEntries.filter(({ id }) => id !== 'history').map(toSearchEntry),
@@ -45,4 +47,5 @@ export const pageSearchEntries: ReadonlyArray<SearchEntry> = [
   { id: 'messages', label: '消息中心', icon: 'bell', page: 'messages' },
   { id: 'invite', label: '邀请好友', icon: 'gift', keywords: '返利', page: 'invite' },
   { id: 'history', label: '历史对话', icon: 'history', page: 'history' },
+  settingsEntry,
 ]

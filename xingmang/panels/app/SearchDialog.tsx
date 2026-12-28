@@ -1,9 +1,13 @@
-import { useState, type KeyboardEvent } from 'react'
+import { useContext, useState, type KeyboardEvent } from 'react'
 import emptyBird from '../assets/illustrations/empty-bird.png'
 import { classNames } from '../ui/class-names'
 import { Dialog } from '../ui/Dialog'
 import { Icon, type IconName } from '../ui/Icon'
 import { isPageOpen, type OpenFeatures, type SidebarPageId } from './features'
+import { settingsEntry } from './navigation'
+import { settingsSections } from './settings'
+import { matchSettingTargets, type SettingMatch } from './settings-search'
+import { settingsSearch } from './settings-search-context'
 
 export interface SearchEntry {
   id: string
@@ -13,43 +17,66 @@ export interface SearchEntry {
   page: SidebarPageId
   /** 名字里没有、但客户可能会搜的词。 */
   keywords?: string
+  setting?: SettingMatch
 }
 
 const maximumResults = 7
 
-export function matchSearchEntries(allEntries: ReadonlyArray<SearchEntry>, openFeatures: OpenFeatures, query: string): ReadonlyArray<SearchEntry> {
-  const entries = allEntries.filter(({ page }) => isPageOpen(page, openFeatures))
+function canSearchSettings(features: OpenFeatures): boolean {
+  return features.settingsSections ? features.settingsSections.size > 0 : features.has('settings')
+}
+
+export function matchSearchEntries(allEntries: ReadonlyArray<SearchEntry>, openFeatures: OpenFeatures, query: string, unavailable: ReadonlySet<string> = new Set()): ReadonlyArray<SearchEntry> {
+  const entries = allEntries.filter(({ page }) => page === 'settings' ? canSearchSettings(openFeatures) : isPageOpen(page, openFeatures))
   const wanted = query.trim().toLowerCase()
   if (!wanted) return entries.slice(0, maximumResults)
-  return entries.filter(({ label, keywords }) => label.toLowerCase().includes(wanted) || keywords?.toLowerCase().includes(wanted)).slice(0, maximumResults)
+  const pages = entries.filter(({ label, keywords }) => label.toLowerCase().includes(wanted) || keywords?.toLowerCase().includes(wanted))
+  // 保留明确的页面别名，例如搜“安装”仍然只到智能体。
+  if (!canSearchSettings(openFeatures) || pages.some(({ keywords }) => keywords?.toLowerCase().split(' ').includes(wanted))) return pages.slice(0, maximumResults)
+  // 主窗口传进来的是普通页面和对话，设置的入口单独挂在账号菜单里。
+  if (wanted === settingsEntry.label && !pages.some(({ id }) => id === settingsEntry.id)) pages.unshift(settingsEntry)
+  const settings: SearchEntry[] = matchSettingTargets(openFeatures, wanted, unavailable).map((setting) => ({
+    id: `setting:${setting.section}:${setting.label.replaceAll(' ', '')}`,
+    label: setting.label, page: 'settings', icon: settingsSections[setting.section].icon, setting,
+  }))
+  // 页面全名优先，但同名的历史对话再多也不能把设置淹没。
+  const exact = pages.filter(({ id, label }) => !id.startsWith('conversation:') && label.toLowerCase() === wanted)
+  return [...exact, ...settings, ...pages.filter((entry) => !exact.includes(entry))].slice(0, maximumResults)
 }
 
 export function describeSearch(openFeatures: OpenFeatures): string {
-  const parts = ['页面', ...(openFeatures.has('settings') ? ['设置'] : []), ...(openFeatures.has('history') ? ['对话'] : [])]
+  const parts = ['页面', ...(canSearchSettings(openFeatures) ? ['设置'] : []), ...(openFeatures.has('history') ? ['对话'] : [])]
   return `搜索${parts.length > 2 ? `${parts[0]}、${parts.slice(1).join('和')}` : parts.join('和')}`
 }
 
 interface SearchDialogProps {
   entries: ReadonlyArray<SearchEntry>
   openFeatures: OpenFeatures
-  onOpen(id: string): void
+  onOpen(id: string, setting?: SettingMatch): void
   onClose(): void
 }
 
 export function SearchDialog({ entries, openFeatures, onOpen, onClose }: SearchDialogProps) {
   const [query, setQuery] = useState('')
   const [highlighted, setHighlighted] = useState(0)
-  const matches = matchSearchEntries(entries, openFeatures, query)
+  const search = useContext(settingsSearch)
+  const matches = matchSearchEntries(entries, openFeatures, query, search.unavailable)
   const current = Math.min(highlighted, matches.length - 1)
 
+  function choose(entry: SearchEntry) {
+    if (entry.setting) search.request(entry.setting)
+    onOpen(entry.setting ? 'settings' : entry.id, entry.setting)
+  }
+
   function chooseByKeyboard(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing || matches.length === 0) return
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || matches.length === 0) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       setHighlighted((current + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length)
     } else if (event.key === 'Enter') {
       const chosen = matches[current]
-      if (chosen) onOpen(chosen.id)
+      event.preventDefault()
+      if (chosen && !event.repeat) choose(chosen)
     }
   }
 
@@ -83,9 +110,10 @@ export function SearchDialog({ entries, openFeatures, onOpen, onClose }: SearchD
             tabIndex={-1}
             className={classNames('xm-menu-row', index === current && 'highlighted')}
             onMouseMove={() => setHighlighted(index)}
-            onClick={() => onOpen(entry.id)}
+            onClick={() => choose(entry)}
           >
             <Icon name={entry.icon} size={18} />{entry.label}
+            {entry.setting && <small className="xm-setting-path">{entry.label === settingsSections[entry.setting.section].label ? '设置' : settingsSections[entry.setting.section].label}</small>}
           </button>
         ))}
         {matches.length === 0 && <div className="xm-search-empty"><img src={emptyBird} alt="" /><b>没有与“<span>{query.trim()}</span>”相关的结果</b></div>}

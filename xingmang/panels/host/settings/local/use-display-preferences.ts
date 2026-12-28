@@ -1,5 +1,6 @@
-import { useEffect } from 'react'
-import type { UiSettings } from '../../../../core/settings-contract'
+import { useContext, useEffect } from 'react'
+import type { UiSettings, UiSettingsSnapshot } from '../../../../core/settings-contract'
+import { settingsSearch } from '../../../app/settings-search-context'
 import type { UiDomainApis } from '../../bridge'
 import { settle } from '../use-loaded'
 import type {} from './domains'
@@ -19,20 +20,27 @@ export function applyDisplayPreferences(root: Pick<HTMLElement, 'setAttribute' |
 }
 
 export function useDisplayPreferences(service: UiDomainApis['settings'] | null): void {
+  const { setHiddenPreferences } = useContext(settingsSearch)
   useEffect(() => {
     if (!service) return undefined
+    function apply(snapshot: UiSettingsSnapshot) {
+      applyDisplayPreferences(document.documentElement, snapshot.settings)
+      const hidden = [...snapshot.unavailable]
+      if (!snapshot.settings.desktopNotifications) hidden.push('notifyTaskAttention', 'notifyTaskInterrupted', 'notifyLowBalance', 'notifyInstallResults', 'notifyAnnouncements')
+      setHiddenPreferences(hidden)
+    }
     let current = true
     let updated = false
     const unsubscribe = service.subscribe(({ snapshot }) => {
       updated = true
-      applyDisplayPreferences(document.documentElement, snapshot.settings)
+      apply(snapshot)
     })
     void settle(() => service.getSettings()).then((result) => {
-      if (current && !updated && result.ok) applyDisplayPreferences(document.documentElement, result.data.settings)
+      if (current && !updated && result.ok) apply(result.data)
     })
     return () => {
       current = false
       unsubscribe()
     }
-  }, [service])
+  }, [service, setHiddenPreferences])
 }
