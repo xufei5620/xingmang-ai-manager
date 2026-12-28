@@ -419,7 +419,7 @@ describe('drawn QR payment page wording', () => {
     const loaded = harness.window.loadURL.mock.calls[0]![0]
     const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
     expect(html).toContain('微信扫码支付')
-    expect(html).toContain('到账 $220.00，含赠送 $20.00')
+    expect(html).toContain('预计到账 $220.00，含赠送 $20.00')
     expect(vi.mocked(QRCode.toDataURL).mock.calls[0]?.[1]).toMatchObject({ margin: 4, errorCorrectionLevel: 'M' })
     harness.controller.destroy()
   })
@@ -946,6 +946,118 @@ describe('authenticated payment order monitoring', () => {
       { afterClose: false, autoClosed: 'time-limit' },
     )
     expect(harness.window.destroy).toHaveBeenCalledOnce()
+    harness.controller.destroy()
+  })
+
+  it('never opens an already expired QR page and still accepts a late settlement', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    await harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now()).toISOString() })
+    expect(harness.createWindow).not.toHaveBeenCalled()
+    expect(harness.controller.isOpen()).toBe(false)
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1', confirming: true },
+      { afterClose: false, autoClosed: 'time-limit' },
+    )
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
+  })
+
+  it('does not load a QR page that expired during proxy setup', async () => {
+    const harness = createHarness()
+    const expiry = Date.now() + 125
+    harness.session.setProxy.mockImplementationOnce(async () => {
+      vi.setSystemTime(expiry)
+      return undefined
+    })
+    await harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(expiry).toISOString() })
+    expect(harness.window.loadURL).not.toHaveBeenCalled()
+    expect(harness.window.show).not.toHaveBeenCalled()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1' }, { afterClose: false, autoClosed: 'time-limit' },
+    )
+  })
+
+  it('does not leave an expired QR order waiting on a stalled proxy setup', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    const started = deferred<void>()
+    const proxy = deferred<undefined>()
+    harness.session.setProxy.mockImplementationOnce(() => {
+      started.resolve()
+      return proxy.promise
+    })
+    const settled = vi.fn()
+    const opening = harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now() + 200).toISOString() }).then(settled)
+    await started.promise
+    await vi.advanceTimersByTimeAsync(200)
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(settled).toHaveBeenCalledOnce()
+    proxy.resolve(undefined)
+    await opening
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(harness.window.loadURL).not.toHaveBeenCalled()
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
+  })
+
+  it.each(['ready-to-show', 'fallback'])('rechecks QR expiry at %s even if the clock jumped past a pending timer', async (signal) => {
+    const harness = createHarness()
+    const expiry = Date.now() + 60_000
+    harness.window.loadURL.mockImplementationOnce(async () => {
+      if (signal === 'ready-to-show') {
+        vi.setSystemTime(expiry)
+        harness.windowEvents.get('ready-to-show')!()
+      }
+    })
+    await harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(expiry).toISOString() })
+    if (signal === 'fallback') {
+      await vi.advanceTimersByTimeAsync(paymentWindowShowFallbackMs - 1)
+      vi.setSystemTime(expiry)
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    expect(harness.window.show).not.toHaveBeenCalled()
+    expect(harness.window.focus).not.toHaveBeenCalled()
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1' }, { afterClose: false, autoClosed: 'time-limit' },
+    )
+  })
+
+  it('closes a visible QR page between inspection ticks and keeps confirming the same order', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    const expiry = Date.now() + 1_375
+    await harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(expiry).toISOString() })
+    expect(harness.window.show).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1_374)
+    expect(harness.window.destroy).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1', confirming: true },
+      { afterClose: false, autoClosed: 'time-limit' },
+    )
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
+    expect(harness.onTerminalState).toHaveBeenCalledTimes(2)
+  })
+
+  it('finishes opening at QR expiry even if the first navigation is still waiting', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'pending' })
+    const load = deferred<void>()
+    const started = deferred<void>()
+    harness.window.loadURL.mockImplementationOnce(() => {
+      started.resolve()
+      return load.promise
+    })
+    const opening = harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now() + 300).toISOString() })
+    await started.promise
+    await vi.advanceTimersByTimeAsync(300)
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(harness.window.show).not.toHaveBeenCalled()
+    load.reject(new Error('ERR_ABORTED'))
+    await expect(opening).resolves.toBeUndefined()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1', confirming: true },
+      { afterClose: false, autoClosed: 'time-limit' },
+    )
     harness.controller.destroy()
   })
 

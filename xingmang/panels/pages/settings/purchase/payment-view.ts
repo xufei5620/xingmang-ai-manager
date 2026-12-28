@@ -41,9 +41,18 @@ export interface PaymentText {
   description: string
 }
 
+function describeBonus(currency: Currency, bonus = 0): string {
+  return bonus > 0 ? `，含赠送 ${formatMoney(bonus, currency)}` : ''
+}
+
 /** 到账多少、其中送了多少。 */
 export function describeCredited(credited: number, currency: Currency, bonus = 0): string {
-  return `${formatMoney(credited, currency)}${bonus > 0 ? `，含赠送 ${formatMoney(bonus, currency)}` : ''}`
+  return `${formatMoney(credited, currency)}${describeBonus(currency, bonus)}`
+}
+
+export function describeExpectedCredit({ stage, payable, payableCurrency, purpose }: PaymentRecord): string | null {
+  if (stage !== 'waiting' || payable === null || payableCurrency === null || purpose.kind !== 'topup' || purpose.credited === null) return null
+  return `预计到账 ${describeCredited(purpose.credited, purpose.currency, purpose.bonus)}`
 }
 
 export function describePayable({ method, payable, payableCurrency }: PaymentRecord): string {
@@ -89,9 +98,16 @@ export function describePayment({ stage, method, methodLabel, purpose, confirmat
     }
     case 'failed': return { title: '支付失败', description: '如已扣款，请先联系客服，不要重复支付' }
     case 'expired': return { title: '支付已超时', description: '如已扣款，请先联系客服，不要重复支付' }
-    case 'success': return purpose.kind === 'topup'
-      ? { title: '充值成功', description: purpose.newBalance === null ? '已到账，余额正在更新' : purpose.credited === null ? '余额已更新' : `已到账 ${describeCredited(purpose.credited, purpose.currency, purpose.bonus)}` }
-      : { title: `${purpose.planTitle} 已开通`, description: purpose.endsLabel ?? '' }
+    case 'success': {
+      if (purpose.kind === 'subscription') return { title: `${purpose.planTitle} 已开通`, description: purpose.endsLabel ?? '' }
+      const { credited, currency, bonus, newBalance } = purpose
+      const title = '充值成功'
+      if (newBalance === null) {
+        const gift = credited === null ? '' : describeBonus(currency, bonus)
+        return { title, description: gift ? `已到账${gift}。余额正在更新` : '已到账，余额正在更新' }
+      }
+      return { title, description: credited === null ? '余额已更新' : `已到账 ${describeCredited(credited, currency, bonus)}` }
+    }
   }
 }
 

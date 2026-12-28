@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 
 /** 数字从上一次的数走到新的数。刚出现时从 `from` 走起，不给就直接写。 */
 export function useCountedAmount(to: number, milliseconds: number, from: number | null = null): number {
-  const [amount, setAmount] = useState(to)
-  const shown = useRef(from ?? to)
-  useEffect(() => {
+  const [amount, setAmount] = useState(from ?? to)
+  const shown = useRef(amount)
+  // 减少动态效果时，在第一帧画出来前就换成最终数值。
+  useLayoutEffect(() => {
     const start = shown.current
     if (start === to || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       shown.current = to

@@ -87,7 +87,7 @@ function formatUsd(value: number): string {
 export function buildPaymentQrPage({ image, size, amount, receipt, tradeNo, deadline }: PaymentQrPageInput): string {
   const { method, creditedUsd, bonusUsd } = cleanPaymentQrReceipt(receipt)
   const { title, mark } = method ? methods[method] : { title: '扫码支付', mark: '' }
-  const credited = creditedUsd === undefined ? '' : `到账 ${formatUsd(creditedUsd)}${bonusUsd === undefined ? '' : `，含赠送 ${formatUsd(bonusUsd)}`}`
+  const credited = creditedUsd === undefined ? '' : `预计到账 ${formatUsd(creditedUsd)}${bonusUsd === undefined ? '' : `，含赠送 ${formatUsd(bonusUsd)}`}`
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><title>安全支付 - 星芒AI</title><style>
 *{box-sizing:border-box;margin:0}
 body{min-height:100vh;display:grid;place-items:center;padding:24px;font:15px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#16243d;background:#8fa9bd url("${paymentQrBackground}") 50% 50%/cover fixed;font-variant-numeric:tabular-nums}
@@ -102,6 +102,6 @@ strong.unsure{font-size:24px;letter-spacing:0;line-height:1.6}
 .until b{font-weight:600}
 footer{display:flex;justify-content:space-between;gap:16px;margin-top:20px;padding-top:14px;border-top:1px solid #14284a17;font-size:13px;color:#5d6d87;text-align:right}
 footer span:first-child{flex:none}
-footer span:last-child{overflow-wrap:anywhere;user-select:text}
+footer span:last-child{min-width:0;word-break:break-all;overflow-wrap:anywhere;text-wrap:balance;user-select:text}
 </style></head><body><main><h1>${mark}${title}</h1>${amount === null ? '<strong class="unsure">以付款页为准</strong>' : `<strong>${escapeHtml(amount)}</strong>`}${credited ? `<p class="credited">${escapeHtml(credited)}</p>` : ''}<img class="code" alt="支付二维码" src="${escapeHtml(image)}">${deadline ? `<p class="until">请在 <b>${escapeHtml(deadline)}</b> 前完成付款</p>` : ''}${tradeNo ? `<footer><span>订单号</span><span>${escapeHtml(tradeNo)}</span></footer>` : ''}</main></body></html>`
 }

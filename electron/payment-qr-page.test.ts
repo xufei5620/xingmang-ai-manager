@@ -20,12 +20,12 @@ function readText(html: string): string {
 
 describe('scan-to-pay page', () => {
   it('says how to pay, how much, what arrives and until when', () => {
-    expect(readText(buildPaymentQrPage(page))).toBe('微信扫码支付 ¥200.00 到账 $220.00，含赠送 $20.00 请在 今天 14:35 前完成付款 订单号 ORDER1')
+    expect(readText(buildPaymentQrPage(page))).toBe('微信扫码支付 ¥200.00 预计到账 $220.00，含赠送 $20.00 请在 今天 14:35 前完成付款 订单号 ORDER1')
   })
 
   it('leaves out every line it has no certain number for', () => {
     expect(readText(buildPaymentQrPage({ ...page, amount: null, tradeNo: null, deadline: null, receipt: {} }))).toBe('扫码支付 以付款页为准')
-    expect(readText(buildPaymentQrPage({ ...page, receipt: { method: 'alipay', creditedUsd: 1200 } }))).toContain('支付宝扫码支付 ¥200.00 到账 $1,200.00 请在')
+    expect(readText(buildPaymentQrPage({ ...page, receipt: { method: 'alipay', creditedUsd: 1200 } }))).toContain('支付宝扫码支付 ¥200.00 预计到账 $1,200.00 请在')
   })
 
   it('keeps the policy closed and carries no script, link, form or outside address', () => {
@@ -53,6 +53,16 @@ describe('scan-to-pay page', () => {
   it('draws a long payload larger so that its squares stay readable', () => {
     expect(choosePaymentQrSize('weixin://wxpay/bizpayurl?pr=AbCdEfG')).toBe(264)
     expect(choosePaymentQrSize(`https://pay.example.com/?order=${'x'.repeat(200)}`)).toBe(360)
+  })
+
+  it.each([264, 360])('balances long order numbers without splitting the selectable text on the %dpx page', (size) => {
+    const tradeNo = '2026122812345678901234567890123456789'
+    const html = buildPaymentQrPage({ ...page, size, tradeNo })
+    expect(html).toContain(`<span>订单号</span><span>${tradeNo}</span>`)
+    const numberStyle = html.match(/footer span:last-child\{([^}]*)\}/u)?.[1]
+    expect(numberStyle).toContain('user-select:text')
+    expect(numberStyle).toContain('word-break:break-all')
+    expect(numberStyle).toContain('text-wrap:balance')
   })
 })
 

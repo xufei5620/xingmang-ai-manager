@@ -1,10 +1,10 @@
-import { useRef } from 'react'
+import { useRef, type CSSProperties } from 'react'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { Button } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
 import { RecentOrders } from '../orders/OrderRow'
 import type { OrderRecord } from '../orders/orders-view'
-import { MethodPicker, PayPanel, type BillRow } from '../purchase/PurchaseParts'
+import { estimateTextWidth, MethodPicker, PayPanel, type BillRow } from '../purchase/PurchaseParts'
 import { useCountedAmount } from '../purchase/use-counted-amount'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
@@ -63,6 +63,9 @@ export function RechargePage(props: RechargePageProps) {
   if (data.status === 'failed') return <SettingsPage section="recharge"><RecordsFailed onRetry={props.onRetry} /></SettingsPage>
 
   const { amounts, minimum, methods, supportsCodes, recentOrders } = data
+  // 按档位预留千分位和两位小数，不能等报价陆续回来才换列、把鼠标下面的档位换掉。
+  const largest = amounts.reduce((max, value) => Math.max(max, value), 0)
+  const tierWidth = estimateTextWidth(formatMoney(largest, amountCurrency))
   const method = methods.find(({ id }) => id === methodId) ?? null
   const amount = resolveTopupAmount(choice, customAmount)
   const problem = findCustomAmountProblem(choice, customAmount)
@@ -95,15 +98,15 @@ export function RechargePage(props: RechargePageProps) {
             <div className="purchase topup">
               <div className="rec-card purchase-choices">
                 <b id="recharge-amount">充值金额</b>
-                <div className="recharge-amounts" role="group" aria-labelledby="recharge-amount">
+                <div className="recharge-amounts" role="group" aria-labelledby="recharge-amount" style={{ '--tier-width': tierWidth } as CSSProperties}>
                   {amounts.map((option) => {
                     const tier = data.tiers?.get(option)
                     const label = tier?.payableUnknown ? `档位 ${option}` : formatTidyMoney(option, amountCurrency)
+                    const price = tier?.status === 'ready' && !tier.payableUnknown ? formatTidyMoney(tier.payable, 'CNY')
+                      : tier?.status === 'failed' && !tier.payableUnknown && tier.credited != null ? '—' : label
                     return (
-                      <button key={option} type="button" aria-label={describeTier(label, tier, balanceCurrency)} aria-pressed={option === choice} disabled={paying} onClick={() => props.onChoose(option)}>
-                        {tier?.status === 'loading' && !tier.payableUnknown
-                          ? <i className="recharge-price-loading" />
-                          : <b>{tier?.status === 'ready' && !tier.payableUnknown ? formatTidyMoney(tier.payable, 'CNY') : tier?.status === 'failed' && !tier.payableUnknown && tier.credited != null ? '—' : label}</b>}
+                      <button key={option} type="button" style={{ '--price-width': estimateTextWidth(price) } as CSSProperties} aria-label={describeTier(label, tier, balanceCurrency)} aria-pressed={option === choice} disabled={paying} onClick={() => props.onChoose(option)}>
+                        {tier?.status === 'loading' && !tier.payableUnknown ? <i className="recharge-price-loading" /> : <b>{price}</b>}
                         {tier && <span>{tier.payableUnknown ? '以付款页为准' : tier.credited == null ? '' : `到账 ${formatTidyMoney(tier.credited, balanceCurrency)}`}</span>}
                         {tier?.bonus != null && <span className="recharge-gift">送 {formatTidyMoney(tier.bonus, balanceCurrency)}</span>}
                       </button>

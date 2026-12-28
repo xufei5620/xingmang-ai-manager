@@ -506,6 +506,7 @@ export function createPaymentWindowController(
   let monitorTimer: NodeJS.Timeout | null = null
   let orderMonitorTimer: NodeJS.Timeout | null = null
   let showFallbackTimer: NodeJS.Timeout | null = null
+  let qrExpiryTimer: NodeJS.Timeout | null = null
   let monitorGeneration = 0
   let openRequestGeneration = 0
   let followUpTimer: NodeJS.Timeout | null = null
@@ -601,9 +602,11 @@ export function createPaymentWindowController(
     if (monitorTimer) clearInterval(monitorTimer)
     if (orderMonitorTimer) clearInterval(orderMonitorTimer)
     if (showFallbackTimer) clearTimeout(showFallbackTimer)
+    if (qrExpiryTimer) clearTimeout(qrExpiryTimer)
     monitorTimer = null
     orderMonitorTimer = null
     showFallbackTimer = null
+    qrExpiryTimer = null
     monitorGeneration += 1
   }
 
@@ -636,6 +639,12 @@ export function createPaymentWindowController(
     suspended = null
     if (paymentWindow && !paymentWindow.isDestroyed()) destroySilently(paymentWindow)
     const orderStatusReader = tradeNo ? options.createOrderStatusReader?.(tradeNo) : undefined
+    const qrDeadline = expiresAt ? Date.parse(expiresAt) : Infinity
+    // 生成二维码也要时间。到这里已经过期的单子不再建窗口，照常等账号后端确认。
+    if (Date.now() >= qrDeadline) {
+      reportClosed(tradeNo && orderStatusReader ? { tradeNo, reader: orderStatusReader } : null, tradeNo, 'time-limit')
+      return
+    }
     const generation = monitorGeneration
     let windowTitle = buildPaymentWindowTitle(targetUrl)
     const window = createWindow({
@@ -676,16 +685,50 @@ export function createPaymentWindowController(
     window.webContents.session.setDevicePermissionHandler(() => false)
     window.webContents.session.on('will-download', (event) => event.preventDefault())
 
+    const closeWindow = (): boolean => {
+      if (!isCurrent()) return false
+      stopMonitoring()
+      // BrowserWindow.close() can be cancelled by a third-party beforeunload
+      // handler. Destroy first so the UI never reports a window still open.
+      destroySilently(window)
+      release(window)
+      return true
+    }
+    // 到了时限、付款页上显示超时、关闭或失败，只说明这个窗口用不着了，不说明钱没扣：客户第 9 分钟扫了码、
+    // 第 10 分钟以后才在手机上输完密码，或者付款页先显示「交易已关闭」、支付商的到账通知晚一步到，
+    // 钱都已经扣了。以前这里直接报「支付已超时，不会再扣钱」并且不再查，晚到的钱就没人管。
+    // 现在照客户自己关窗那样处理：关窗，接着在后台确认这笔订单。
+    const closeAndKeepConfirming = (reason: PaymentWindowAutoCloseReason) => {
+      const order = activeOrder?.window === window ? activeOrder : null
+      if (closeWindow()) reportClosed(order, tradeNo, reason)
+    }
+    let endPageWait = () => {}
+    const committedOrExpired = new Promise<void>((resolve) => { endPageWait = resolve })
+    const closeIfQrExpired = () => {
+      if (Date.now() < qrDeadline) return false
+      // 首次导航还在等时，先结束等待。销毁窗口引起的 ERR_ABORTED 不能再报一次「打开失败」。
+      endPageWait()
+      closeAndKeepConfirming('time-limit')
+      return true
+    }
+    // 整秒巡检可能晚近一秒。按到期时间单独定时，休眠恢复或时钟调整后，亮窗前也再看一眼。
+    const scheduleQrExpiry = () => {
+      if (!isCurrent() || closeIfQrExpired()) return
+      qrExpiryTimer = setTimeout(scheduleQrExpiry, Math.min(qrDeadline - Date.now(), paymentWindowMaxLifetimeMs))
+      qrExpiryTimer.unref?.()
+    }
     let shown = false
     const reveal = () => {
-      if (shown || window.isDestroyed()) return
+      if (shown || !isCurrent() || closeIfQrExpired()) return
       shown = true
       window.center()
       window.show()
       window.focus()
     }
     window.once('ready-to-show', reveal)
+    let endProxyWait = () => {}
     window.on('closed', () => {
+      endProxyWait()
       const wasActive = paymentWindow === window
       const wasSilent = silentClosures.delete(window)
       const order = activeOrder?.window === window ? activeOrder : null
@@ -696,11 +739,9 @@ export function createPaymentWindowController(
       event.preventDefault()
       if (!window.isDestroyed()) window.setTitle(windowTitle)
     })
-    let markCommitted = () => {}
-    const committed = new Promise<void>((resolve) => { markCommitted = resolve })
     // 跳转、重定向落地以后按实际地址换标题。同一个网页里改地址（did-navigate-in-page）换不了域名，不用听。
     window.webContents.on('did-navigate', (_event, url) => {
-      markCommitted()
+      endPageWait()
       windowTitle = buildPaymentWindowTitle(url)
       if (!window.isDestroyed()) window.setTitle(windowTitle)
     })
@@ -719,39 +760,30 @@ export function createPaymentWindowController(
     try {
       // 付款窗口每次一个新分区，不照着设就跟系统代理走：下单成功、付款页打不开（代理 PX-2）。
       // 只换连法，导航白名单、权限、下载照旧全拦。
-      await applyPageProxyMode(window.webContents.session, options.proxyMode?.() ?? 'system')
+      const proxySetup = applyPageProxyMode(window.webContents.session, options.proxyMode?.() ?? 'system')
+      if (expiresAt) {
+        // 设置代理没有固定耗时。二维码到期时直接收窗、接着查单，不等代理返回。
+        const closed = new Promise<void>((resolve) => { endProxyWait = resolve })
+        scheduleQrExpiry()
+        await Promise.race([proxySetup, closed])
+      } else {
+        await proxySetup
+      }
       // 设连法这一下里客户又点了一次付款、或者换了账号：这个窗口已经作废，交给新的那次。
-      if (!isCurrent()) return
-      await waitForPaymentPage(window.loadURL(targetUrl, loadOptions), committed)
-      if (!isCurrent()) return
+      if (!isCurrent() || closeIfQrExpired()) return
+      await waitForPaymentPage(window.loadURL(targetUrl, loadOptions), committedOrExpired)
+      if (!isCurrent() || closeIfQrExpired()) return
       showFallbackTimer = setTimeout(reveal, paymentWindowShowFallbackMs)
       showFallbackTimer.unref?.()
 
       const openedAt = Date.now()
-      const deadline = Math.min(openedAt + paymentWindowMaxLifetimeMs, expiresAt ? Date.parse(expiresAt) : Infinity)
+      const deadline = Math.min(openedAt + paymentWindowMaxLifetimeMs, qrDeadline)
       let inspectionInFlight = false
       let orderQueryInFlight = false
       let terminalDetectionArmed = false
-      const closeWindow = (): boolean => {
-        if (!isCurrent()) return false
-        stopMonitoring()
-        // BrowserWindow.close() can be cancelled by a third-party beforeunload
-        // handler. Destroy first so the UI never reports a window still open.
-        destroySilently(window)
-        release(window)
-        return true
-      }
       // 只有账号后端查到的订单结果走这里：到账、失败、过期都由它说了算。
       const finish = (status: PaymentWindowTerminalStatus) => {
         if (closeWindow()) emit({ status, tradeNo })
-      }
-      // 到了时限、付款页上显示超时、关闭或失败，只说明这个窗口用不着了，不说明钱没扣：客户第 9 分钟扫了码、
-      // 第 10 分钟以后才在手机上输完密码，或者付款页先显示「交易已关闭」、支付商的到账通知晚一步到，
-      // 钱都已经扣了。以前这里直接报「支付已超时，不会再扣钱」并且不再查，晚到的钱就没人管。
-      // 现在照客户自己关窗那样处理：关窗，接着在后台确认这笔订单。
-      const closeAndKeepConfirming = (reason: PaymentWindowAutoCloseReason) => {
-        const order = activeOrder?.window === window ? activeOrder : null
-        if (closeWindow()) reportClosed(order, tradeNo, reason)
       }
       const inspect = async () => {
         if (!isCurrent()) return

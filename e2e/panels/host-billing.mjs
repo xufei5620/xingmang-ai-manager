@@ -64,7 +64,12 @@ function installFakeBridge() {
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), restartApp: record('restartApp', async () => ok({ restarting: true })), subscribe: quiet },
     billing: {
       getCapabilities: async () => ok({ siteId: setup.siteId ?? 'xm', supportsTopup: true, supportsRedemption: true, supportsAffiliateTransfer: true, affiliateTransferFullBalanceOnly: false, supportsInvoicePortal: true, supportsSubscriptions: true, supportsSubscriptionPreference: true, supportsSubscriptionOnlinePayment: true, supportsSubscriptionBalancePurchase: true, supportedSubscriptionProviders: ['epay'] }),
-      getBalance: async () => ok(snapshot()),
+      getBalance: async () => {
+        if (setup.holdPaidBalance && payment?.stage === 'success') {
+          await new Promise((resolve) => { window.fakeHost.showBalance = resolve })
+        }
+        return ok(snapshot())
+      },
       subscribe: listen('billing'),
       topup: {
         getTopupInfo: async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {}, ...window.fakeHost.offer }),
@@ -74,7 +79,7 @@ function installFakeBridge() {
             window.fakeHost.quotedAt = performance.now()
             window.fakeHost.quotes.push((payableAmount) => resolve(payableAmount === null ? fail('NETWORK_ERROR', '报价失败') : ok({ amount, payableAmount })))
           })
-          return ok({ amount, payableAmount: window.fakeHost.price ?? amount * 0.9 })
+          return ok({ amount, payableAmount: setup.prices?.[amount] ?? window.fakeHost.price ?? amount * 0.9 })
         }),
         createTopupPayment: record('createTopup', async ({ amount }) => {
           await new Promise((resolve) => setTimeout(resolve, 80))
@@ -276,7 +281,7 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await panel.locator('button').boundingBox(), before)
     await option(page, '$20').click()
     assert.equal(await tier(page, '立即支付 ¥18').isEnabled(), true)
-    assert.doesNotMatch(await panel.innerText(), /赠送/)
+    assert.doesNotMatch(await panel.innerText(), /送/)
     await option(page, '$60').click()
     assert.equal(await tier(page, '立即支付 ¥54').isEnabled(), true)
     assert.deepEqual(await called(page, 'quote'), [[{ amount: 20 }], [{ amount: 60 }]])
@@ -297,6 +302,77 @@ export default function register({ check, open, visit }) {
       })
       assert.ok(visible, name)
     }
+  })
+
+  for (const [width, height, large] of [[960, 560, false], [853, 498, true]]) {
+    check('long recharge prices keep both ends clickable on their own tier at ' + width, async (page) => {
+      const offer = { amountOptions: [10, 20, 50, 100, 200, 500, 1000, 2000, 5000], creditMultiplier: 1 }
+      const price = { amount: 1023.45, currency: 'CNY' }
+      await openRecharge(page, { siteId: 'api', offer, prices: { 1000: price.amount }, orderPrice: price })
+      await page.setViewportSize({ width, height })
+      const card = option(page, '$1,000')
+      const amount = card.locator('b')
+      await card.getByText('¥1,023.45', { exact: true }).waitFor()
+      await page.evaluate(async (large) => {
+        document.documentElement.dataset.largeText = String(large)
+        await document.fonts.ready
+      }, large)
+      await card.evaluate((button) => button.scrollIntoView({ block: 'center' }))
+      // 点真的数字，不点卡片中心。字伸进相邻的卡片时，末位会选中另一档。
+      for (const end of ['first', 'last']) {
+        if (end === 'last') await option(page, '$2,000').click()
+        assert.equal(await card.getAttribute('aria-pressed'), 'false')
+        const point = await amount.evaluate((element, end) => {
+          const text = element.firstChild
+          const offset = end === 'first' ? 1 : text.length - 1
+          const range = document.createRange()
+          range.setStart(text, offset)
+          range.setEnd(text, offset + 1)
+          const box = range.getBoundingClientRect()
+          return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+        }, end)
+        await page.mouse.click(point.x, point.y)
+        assert.equal(await card.getAttribute('aria-pressed'), 'true', end)
+      }
+      assert.deepEqual(await called(page, 'createTopup'), [])
+      const pay = tier(page, '立即支付 ¥1,023.45')
+      for (const element of [amount, pay]) {
+        assert.ok(await element.evaluate((node) => {
+          const box = node.closest('button').getBoundingClientRect()
+          const range = document.createRange()
+          range.selectNodeContents(node)
+          const text = range.getBoundingClientRect()
+          return text.left >= box.left && text.right <= box.right && text.top >= box.top && text.bottom <= box.bottom
+        }), await element.innerText())
+      }
+      await pay.click()
+      await payDialog(page).waitFor()
+      assert.match(await payDialog(page).innerText(), /¥1,023\.45[\s\S]*预计到账 \$1,000\.00/)
+      assert.deepEqual((await called(page, 'quote')).at(-1), [{ amount: 1000 }])
+      assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 1000, paymentMethod: 'alipay' }]])
+    })
+  }
+
+  check('large recharge tiers leave separate space for the gift, price and credit', async (page) => {
+    const offer = { amountOptions: [99999, 180000, 1000000], creditMultiplier: 1.2 }
+    await openRecharge(page, { siteId: 'api', offer, prices: { 99999: 102343.98, 180000: 184222.8, 1000000: 1023456.78 } })
+    await page.setViewportSize({ width: 960, height: 560 })
+    await settings(page).getByText('¥1,023,456.78', { exact: true }).waitFor()
+    const overlaps = await settings(page).locator('.recharge-amounts > button[aria-pressed]').evaluateAll(async (cards) => {
+      document.documentElement.dataset.largeText = 'true'
+      await document.fonts.ready
+      return cards.filter((card) => {
+        const range = document.createRange()
+        const lines = [...card.children].map((item) => {
+          range.selectNodeContents(item)
+          return range.getBoundingClientRect()
+        }).sort((a, b) => a.top - b.top)
+        const bounds = card.getBoundingClientRect()
+        return lines.some((line, index) => line.left < bounds.left || line.right > bounds.right
+          || line.top < (lines[index - 1]?.bottom ?? bounds.top) || line.bottom > bounds.bottom)
+      }).map((card) => card.innerText)
+    })
+    assert.deepEqual(overlaps, [])
   })
 
   check('recharge waits for a fresh price and keeps a changed amount for a new click', async (page) => {
@@ -506,11 +582,37 @@ export default function register({ check, open, visit }) {
     await option(page, '$60').click()
     await settings(page).getByRole('button', { name: '立即支付 ¥54' }).click()
     await payDialog(page).waitFor()
-    assert.match(await payDialog(page).innerText(), /等待支付宝付款[\s\S]*¥54\.00[\s\S]*到账 \$60\.00，含赠送 \$12\.00/)
+    assert.match(await payDialog(page).innerText(), /等待支付宝付款[\s\S]*¥54\.00[\s\S]*预计到账 \$60\.00，含赠送 \$12\.00/)
     await push(page, { stage: 'success' })
     await payDialog(page).getByText('已到账 $60.00，含赠送 $12.00').waitFor()
     // 金额加上赠送比原来长，最窄的弹窗里也要写得全。
     assert.equal(await payDialog(page).evaluate((dialog) => [...dialog.querySelectorAll('*')].every((element) => element.scrollWidth <= element.clientWidth + 1 || getComputedStyle(element).display === 'inline')), true)
+  })
+
+  check('a late balance counts from the previous balance, not the recharge amount', async (page) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await openRecharge(page, { holdPaidBalance: true, gifts: { 60: 12 }, offer: { discounts: { 60: 0.8 } } })
+    await settings(page).getByText('$12.50', { exact: true }).first().waitFor()
+    await option(page, '$60').click()
+    await tier(page, '立即支付 ¥54').click()
+    await payDialog(page).waitFor()
+    await push(page, { stage: 'success' })
+    const amount = payDialog(page).locator('.pay-amount')
+    await amount.getByText('到账金额').waitFor()
+    assert.match(await payDialog(page).innerText(), /含赠送 \$12\.00[\s\S]*余额正在更新/)
+    await page.waitForFunction(() => window.fakeHost.showBalance)
+    await amount.evaluate((element) => {
+      const observer = new MutationObserver(() => {
+        const current = document.querySelector('.pay-amount')
+        if (current?.querySelector('small')?.textContent !== '当前余额') return
+        observer.disconnect()
+        window.fakeHost.firstBalance = current.firstChild.textContent
+      })
+      observer.observe(element.parentElement, { childList: true, characterData: true, subtree: true })
+      window.fakeHost.showBalance()
+    })
+    await payDialog(page).getByText('$72.50').waitFor()
+    assert.equal(await page.evaluate(() => window.fakeHost.firstBalance), '$12.50')
   })
 
   check('recharge shows what the account offers and places exactly one order for a double click', async (page) => {

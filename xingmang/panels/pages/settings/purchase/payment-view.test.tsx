@@ -15,9 +15,9 @@ const payment: PaymentRecord = {
 
 function noop() {}
 
-function renderDialogs(record: PaymentRecord, canReopen = true) {
+function renderDialogs(record: PaymentRecord, canReopen = true, previousBalance: number | null = null) {
   return [
-    renderToStaticMarkup(<PaymentDialog payment={record} canReopen={canReopen} busy={false} onClose={noop} onCopy={noop} onReopen={noop} onConfirm={noop} onPayAgain={noop} onCheckAgain={noop} onShowOrders={noop} />),
+    renderToStaticMarkup(<PaymentDialog payment={record} previousBalance={previousBalance} canReopen={canReopen} busy={false} onClose={noop} onCopy={noop} onReopen={noop} onConfirm={noop} onPayAgain={noop} onCheckAgain={noop} onShowOrders={noop} />),
     renderToStaticMarkup(<PayTwiceDialog payment={record} onCopy={noop} onCancel={noop} onPayAnyway={noop} />),
   ]
 }
@@ -30,6 +30,8 @@ describe('online payment amounts', () => {
   ] as const)('shows the actual price and compares only like currencies with %s %s', (amount, currency, quote, difference) => {
     const [html] = renderDialogs({ ...payment, stage: 'unconfirmed', payable: 18, payableCurrency: 'CNY', confirmation: { quoted: { amount, currency } } })
     expect(html).toContain('应付金额已变化')
+    expect(html).toContain('现在应付')
+    expect(html).not.toContain('到账 $')
     expect(html).toContain(quote)
     expect(html).toContain('¥18.00')
     expect(html).toContain(difference)
@@ -49,6 +51,17 @@ describe('online payment amounts', () => {
     expect(html).toContain('确认并打开支付窗口')
     expect(html).toContain('暂不支付')
     expect(html).not.toMatch(/变化|已变|多付|少付/)
+  })
+
+  it('keeps the plan quota and end date on a successful subscription', () => {
+    const [html] = renderDialogs({
+      ...payment, stage: 'success',
+      purpose: { kind: 'subscription', planTitle: '套餐一', quotaLabel: '每月额度', quota: '不限', endsLabel: '明天到期' },
+    })
+    expect(html).toContain('套餐一 已开通')
+    expect(html).toContain('不限<small>每月额度</small>')
+    expect(html).toContain('明天到期')
+    expect(html).not.toMatch(/余额|到账|赠送/)
   })
 
   it('explains why a new order is on hold and never invents a quote or a currency', () => {
@@ -85,20 +98,58 @@ describe('online payment amounts', () => {
     for (const html of renderDialogs({ ...payment, method: 'balance' })) expect(html).not.toContain('以付款页为准')
   })
 
-  it('says what arrives and how much of it was given, only when both are known', () => {
-    const topup = { kind: 'topup', credited: 220, currency: 'USD', newBalance: null } as const
-    const paid = { ...payment, payable: 200, payableCurrency: 'CNY' as const }
-    expect(renderDialogs({ ...paid, purpose: { ...topup, bonus: 20 } })[0]).toContain('到账 $220.00，含赠送 $20.00')
-    expect(renderDialogs({ ...paid, purpose: topup })[0]).toContain('到账 $220.00<')
-    expect(renderDialogs({ ...paid, purpose: { ...topup, credited: null } })[0]).not.toContain('到账')
-    expect(renderDialogs({ ...paid, stage: 'success', purpose: { ...topup, bonus: 20, newBalance: 230 } })[0]).toContain('已到账 $220.00，含赠送 $20.00')
-  })
-
   it.each([['USD', '$3.15'], ['CNY', '¥3.15']] as const)('shows the actual %s price in both dialogs', (payableCurrency, price) => {
     for (const html of renderDialogs({ ...payment, payable: 3.15, payableCurrency })) {
       expect(html).toContain(price)
       expect(html).not.toContain('以付款页为准')
     }
+  })
+})
+
+describe('top-up credit in the payment dialog', () => {
+  const topup = { kind: 'topup', credited: 220, currency: 'USD', newBalance: null } as const
+  const order = { ...payment, payable: 200, payableCurrency: 'CNY', purpose: { ...topup, bonus: 20 } } as const
+  const success = { ...order, stage: 'success' } as const
+
+  it('labels the credit as an estimate while waiting and only shows known amounts', () => {
+    expect(renderDialogs(order)[0]).toContain('预计到账 $220.00，含赠送 $20.00')
+    expect(renderDialogs({ ...order, purpose: topup })[0]).toContain('预计到账 $220.00<')
+    expect(renderDialogs({ ...order, purpose: { ...topup, credited: null } })[0]).not.toContain('到账')
+    expect(renderDialogs({ ...order, payableCurrency: null })[0]).not.toMatch(/到账|赠送/)
+  })
+
+  it.each(['confirming', 'crediting', 'unconfirmed', 'review', 'failed', 'expired'] as const)('hides the credit and gift at stage %s', (stage) => {
+    const [html] = renderDialogs({ ...order, stage })
+    expect(html).toContain('¥200.00')
+    expect(html).not.toMatch(/到账 \$|已到账|预计到账|赠送|\$220\.00/)
+  })
+
+  it('keeps the gift alongside the credited amount while the new balance is unavailable', () => {
+    const [html] = renderDialogs(success, true, 10)
+    expect(html).toContain('$220.00<small>到账金额</small>')
+    expect(html).toContain('已到账')
+    expect(html).toContain('含赠送 $20.00')
+    expect(html).toContain('余额正在更新')
+    expect(html).not.toMatch(/当前余额|预计到账|\$230\.00/)
+    expect(renderDialogs({ ...success, purpose: topup })[0]).not.toContain('赠送')
+  })
+
+  it('never infers a missing credit or gift from the updated balance', () => {
+    const unknown = { ...order.purpose, credited: null }
+    expect(renderDialogs({ ...success, purpose: unknown })[0]).not.toMatch(/赠送|\$/)
+    const [html] = renderDialogs({ ...success, purpose: { ...unknown, newBalance: 230 } })
+    expect(html).toContain('$230.00<small>当前余额</small>')
+    expect(html).toContain('余额已更新')
+    expect(html).not.toMatch(/赠送|到账 \$/)
+  })
+
+  it('starts at the pre-payment balance and shows the confirmed credit separately', () => {
+    const settled = { ...success, purpose: { ...order.purpose, newBalance: 230 } }
+    const [first] = renderDialogs(settled, true, 10)
+    expect(first).toContain('$10.00<small>当前余额</small>')
+    expect(first).toContain('已到账 $220.00，含赠送 $20.00')
+    expect(renderDialogs(settled, true, 0)[0]).toContain('$0.00<small>当前余额</small>')
+    expect(renderDialogs(settled)[0]).toContain('$230.00<small>当前余额</small>')
   })
 })
 
