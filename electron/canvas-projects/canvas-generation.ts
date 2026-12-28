@@ -159,14 +159,25 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   /** 做好了、还没记进素材清单的补记一次，例如存完图就断电。记不上不影响图本身。 */
-  async function settle(account: CanvasAccount, turn: StoredTurn, shown: CanvasTurn): Promise<void> {
+  async function settle(account: CanvasAccount, turn: StoredTurn, shown: CanvasTurn): Promise<CanvasTurn> {
+    let outputs: CanvasOutput[] | undefined
     for (const [index, output] of shown.outputs.entries()) {
       if (turn.outputs[index].settled || isOpenStatus(output)) continue
       if (output.status === 'done' && output.assetId) {
         const asset = await (turn.video ? options.library.measureVideo : options.library.read)(account.folder, output.assetId)
-        await options.library.register(account.folder, asset, {
-          title: turn.prompt, origin: turn.place === 'edit' ? 'edited' : 'generated', modelName: turn.modelName,
-        })
+        try {
+          await options.library.register(account.folder, asset, {
+            title: turn.prompt, origin: turn.place === 'edit' ? 'edited' : 'generated', modelName: turn.modelName,
+          })
+        } catch (error) {
+          if (!(error instanceof CanvasFailure) || error.code !== 'WRITE_FAILED') throw error
+          account.folder.assertCurrent()
+          options.log?.('canvas.turn.settle-failed', error)
+          // 原图已经存好。保留完成状态和编号供客户另存，清单能写后重读记录会再补登记。
+          outputs ??= [...shown.outputs]
+          outputs[index] = { ...output, customerMessage: `${turn.video ? '视频' : '图片'}已生成，暂时没有列入「我的素材」。${error.message}` }
+          continue
+        }
         if (account.isCurrent()) account.assetsChanged()
       }
       await changeTurns(account, turn.place, turn.projectId, (turns) => updateOutput(turns, turn.turnId, output.outputId, {
@@ -176,17 +187,23 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       }))
       if (turn.video) await accepted.remove(account.folder, output.outputId)
     }
+    return outputs ? { ...shown, outputs } : shown
+  }
+
+  async function showTurn(account: CanvasAccount, turn: StoredTurn, facts: Known): Promise<CanvasTurn> {
+    const shown = view(turn, facts)
+    if (turn.outputs.every(({ settled }) => settled)) return shown
+    return settle(account, turn, shown).catch((error: unknown) => {
+      account.folder.assertCurrent()
+      options.log?.('canvas.turn.settle-failed', error)
+      return shown
+    })
   }
 
   async function refresh(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
     const turn = (await account.folder.read((root) => readTurns(root, place, projectId))).find((entry) => entry.turnId === turnId)
     if (!turn) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
-    const shown = view(turn, await shownFacts(account, turn))
-    await settle(account, turn, shown).catch((error: unknown) => {
-      account.folder.assertCurrent()
-      options.log?.('canvas.turn.settle-failed', error)
-    })
-    return shown
+    return showTurn(account, turn, await shownFacts(account, turn))
   }
 
   /** 没查清的那一张，把这次为什么没查到写上去。 */
@@ -551,14 +568,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       for (const turn of turns) {
         let facts = byProject.get(turn.deskProjectId)
         if (!facts) byProject.set(turn.deskProjectId, facts = await shownFacts(account, turn))
-        const current = view(turn, facts)
-        shown.push(current)
-        if (turn.outputs.some(({ settled }) => !settled)) {
-          await settle(account, turn, current).catch((error: unknown) => {
-            account.folder.assertCurrent()
-            options.log?.('canvas.turn.settle-failed', error)
-          })
-        }
+        shown.push(await showTurn(account, turn, facts))
       }
       return shown
     },

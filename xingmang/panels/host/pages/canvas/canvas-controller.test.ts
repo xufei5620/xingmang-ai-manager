@@ -1163,13 +1163,26 @@ describe('canvas controller, paid work on a board', () => {
     expect(nodes()).toEqual([expect.objectContaining({ state: 'running', operationId: fake.turns[0].outputs[0].outputId })])
   })
 
-  it('stores the board before paying and does not pay when that fails', async () => {
+  it.each(['没有存上，请看看硬盘空间，再试一次。', '画布没有存上，备份正被占用。'])('does not pay and shows the actual save failure: %s', async (reason) => {
     const { fake, texts, controller } = await openWithBoard()
     controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 })], []) }))
-    fake.service.saveProject.mockResolvedValue(uiErr('WRITE_FAILED', '没有存上'))
+    fake.service.saveProject.mockResolvedValue(uiErr('WRITE_FAILED', reason))
     await controller.board.generate(draw)
     expect(fake.service.generateImages).not.toHaveBeenCalled()
-    expect(texts()).toEqual(['画布没有存上，先不生成。请看看硬盘空间，再试一次。'])
+    expect(texts()).toEqual([reason + '这次没有生成。'])
+  })
+
+  it('offers to save an unlisted result without sending another generation request', async () => {
+    const { fake, controller, toasts } = await openWithBoard()
+    await controller.board.generate(draw)
+    const customerMessage = '图片已生成，暂时没有列入「我的素材」。图片清单的备份正被占用。'
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'made', customerMessage })
+    expect(toasts.at(-1)).toMatchObject({ text: customerMessage, actionLabel: '保存图片' })
+    expect(fake.service.exportPictures).not.toHaveBeenCalled()
+    toasts.at(-1)!.onAction!()
+    await settleWork()
+    expect(fake.service.exportPictures).toHaveBeenCalledWith({ assetIds: ['made'] })
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
   it('puts the picture in its place in its own shape, also after an undo', async () => {

@@ -75,17 +75,20 @@ export function createCanvasPrompts(options: { now?(): number } = {}) {
     return path.join(root.directory, 'projects', 'v1', 'prompts.json')
   }
 
-  async function load(root: RecoveryRoot): Promise<{ stored: StoredPrompts; recovery?: CanvasPromptList['recovery'] }> {
+  async function load(root: RecoveryRoot, saving = false): Promise<{ stored: StoredPrompts; recovery?: CanvasPromptList['recovery'] }> {
     const kept = await readKeptJson(filePath(root), promptsFormat)
     if (kept.state === 'ready') return { stored: kept.value, recovery: kept.fromBackup ? 'backup' : undefined }
-    if (kept.state === 'newer-version') throw new CanvasFailure('NEWER_VERSION', '提示词收藏是用更新的版本存的，请先更新星芒。')
+    // 查看收藏时仍要说明旧内容读不出。另加一条时才让写入方把新版备份改名留好。
+    if (kept.state === 'newer-version' && !(saving && kept.fromBackup)) {
+      throw new CanvasFailure('NEWER_VERSION', '提示词收藏是用更新的版本存的，请先更新星芒。')
+    }
     // 坏了的从空的重新记，下次存的时候坏的那份改名留着（kept-json-file.ts）。
     return { stored: { version: 1, favorites: [], own: [] }, recovery: kept.state === 'damaged' ? 'damaged' : undefined }
   }
 
   async function update<T>(folder: CanvasFolder, change: (stored: StoredPrompts) => { readonly next: StoredPrompts; readonly answer: T }): Promise<T> {
     return folder.change(async (root) => {
-      const { stored } = await load(root)
+      const { stored } = await load(root, true)
       const { next, answer } = change(stored)
       if (next !== stored) await writeKeptJson(filePath(root), next, promptsFormat, folder.assertCurrent)
       return answer

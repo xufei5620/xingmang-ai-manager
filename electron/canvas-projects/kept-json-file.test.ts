@@ -48,7 +48,9 @@ describe('kept JSON recovery', () => {
     const aside = fs.readdirSync(directory).filter((name) => name.startsWith('prompts.damaged-'))
     expect(aside).toHaveLength(1)
     expect(fs.readFileSync(path.join(directory, aside[0]), 'utf8')).toBe(tooLarge)
-    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(tooLarge)
+    const backups = fs.readdirSync(directory).filter((name) => name.startsWith('prompts.json.damaged-') && name.endsWith('.bak'))
+    expect(backups).toHaveLength(1)
+    expect(fs.readFileSync(path.join(directory, backups[0]), 'utf8')).toBe(tooLarge)
     expect(fs.readFileSync(file, 'utf8')).toBe(previous)
   })
 
@@ -99,13 +101,41 @@ describe('kept JSON recovery', () => {
     }), { numRuns: 12 })
   })
 
-  it.each([previous, '{', undefined])('refuses a direct write over a newer backup with primary %s', async (original) => {
+  it.each([previous, '{', undefined])('sets a newer backup aside before saving with primary %s', async (original) => {
     if (original !== undefined) fs.writeFileSync(file, original)
-    const newer = '{"version":2}'
+    const newer = '{"version":2,"title":"新版原件"}'
     fs.writeFileSync(file + '.bak', newer)
-    await expect(writeKeptJson(file, withFavorite, format, () => {})).rejects.toThrow('更新的版本存的')
-    expect(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined).toBe(original)
-    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(newer)
+    await writeKeptJson(file, withFavorite, format, () => {})
+    if (original === previous) expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(previous)
+    const saved = fs.readdirSync(directory).filter((name) => name.startsWith('prompts.json.newer-') && name.endsWith('.bak'))
+    expect(saved).toHaveLength(1)
+    await writeKeptJson(file, empty, format, () => {})
+    expect(fs.readFileSync(path.join(directory, saved[0]), 'utf8')).toBe(newer)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(JSON.stringify(withFavorite))
+    expect(fs.readFileSync(file, 'utf8')).toBe(previous)
+  })
+
+  it('never moves a newer primary or its backup on a direct write', async () => {
+    const newer = '{"version":2}'
+    fs.writeFileSync(file, newer)
+    fs.writeFileSync(file + '.bak', '{')
+    await expect(writeKeptJson(file, empty, format, () => {})).rejects.toThrow('更新的版本存的')
+    expect(fs.readFileSync(file, 'utf8')).toBe(newer)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe('{')
+    expect(fs.readdirSync(directory)).toHaveLength(2)
+  })
+
+  it('does not replace a newer backup changed during the rename retry', async () => {
+    fs.writeFileSync(file, previous)
+    fs.writeFileSync(file + '.bak', '{"version":2}')
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce((source) => {
+      fs.writeFileSync(source, '{"version":123}')
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    })
+    await expect(writeKeptJson(file, withFavorite, format, () => {})).rejects.toThrow('没有存上')
+    expect(rename).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(file, 'utf8')).toBe(previous)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe('{"version":123}')
   })
 
   it.each([previous, '{', undefined])('does not overwrite a backup replaced during a retry, starting with %s', async (backup) => {

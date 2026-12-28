@@ -110,6 +110,61 @@ describe('kept prompts', () => {
     expect(fs.readFileSync(file + '.bak')).toEqual(previous)
   })
 
+  it.each(['ready', 'missing', 'damaged'])('keeps broken bytes inside prompt text across two saves with a %s primary', async (primary) => {
+    const { file, folder, prompts } = await opened()
+    const saved = await prompts.save(folder, wanted)
+    const bytes = fs.readFileSync(file)
+    const start = bytes.indexOf(wanted.text)
+    expect(start).toBeGreaterThan(0)
+    // 删掉「暖」的第三个字节，宽松解码后仍然是合法的提示词文件。
+    const broken = Buffer.concat([bytes.subarray(0, start + 2), bytes.subarray(start + 3)])
+    expect(promptsFormat.read(broken.toString('utf8')).state).toBe('ready')
+    await prompts.remove(folder, saved.promptId)
+    fs.writeFileSync(file + '.bak', broken)
+    if (primary === 'missing') fs.unlinkSync(file)
+    if (primary === 'damaged') fs.writeFileSync(file, '{')
+
+    const listed = await prompts.list(folder)
+    expect(listed.recovery).toBe(primary === 'ready' ? undefined : 'damaged')
+    expect(listed.prompts.some(({ origin }) => origin === 'mine')).toBe(false)
+    await prompts.save(folder, { ...wanted, text: '重新写的' })
+    await prompts.save(folder, { ...wanted, text: '第二条' })
+    const directory = path.dirname(file)
+    const kept = fs.readdirSync(directory).filter((name) => name.startsWith('prompts.json.damaged-'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(directory, kept[0]))).toEqual(broken)
+    const again = await createCanvasPrompts().list(folder)
+    expect(again.prompts.filter(({ origin }) => origin === 'mine').map(({ text }) => text)).toEqual(['第二条', '重新写的'])
+  })
+
+  it.each(['missing', 'damaged'])('can add a new prompt without losing the only newer backup with a %s primary', async (primary) => {
+    const { file, folder, prompts } = await opened()
+    const directory = path.dirname(file)
+    fs.mkdirSync(directory, { recursive: true })
+    const newer = '{"version":3,"text":"较新版本的收藏"}'
+    if (primary === 'damaged') fs.writeFileSync(file, '{')
+    fs.writeFileSync(file + '.bak', newer)
+    await expect(prompts.list(folder)).rejects.toMatchObject({ code: 'NEWER_VERSION' })
+    const saved = await prompts.save(folder, wanted)
+    const kept = fs.readdirSync(directory).filter((name) => name.startsWith('prompts.json.newer-'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(directory, kept[0]), 'utf8')).toBe(newer)
+    expect((await createCanvasPrompts().list(folder)).prompts[0]).toEqual(saved)
+  })
+
+  it('treats an intentionally saved replacement character as valid in both copies', async () => {
+    const { file, folder, prompts } = await opened()
+    const saved = await prompts.save(folder, { ...wanted, text: '用户输入的\uFFFD符号' })
+    const bytes = fs.readFileSync(file)
+    fs.renameSync(file, file + '.bak')
+    expect((await prompts.list(folder)).prompts[0]).toEqual(saved)
+    await prompts.setFavorite(folder, 'food-cream-cake', true)
+    expect(fs.readFileSync(file + '.bak')).toEqual(bytes)
+    await prompts.setFavorite(folder, 'food-cream-cake', false)
+    expect(fs.readdirSync(path.dirname(file)).filter((name) => name.includes('.damaged-'))).toEqual([])
+    expect((await prompts.list(folder)).prompts[0]).toEqual(saved)
+  })
+
   it('distinguishes a new shelf from two unreadable copies and leaves the originals for recovery', async () => {
     const { file, folder, prompts } = await opened()
     expect((await prompts.list(folder)).recovery).toBeUndefined()

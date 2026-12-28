@@ -26,6 +26,20 @@ describe('canvas library', () => {
     expect(libraryFormat.read('{"version":1.5}').state).toBe('damaged')
   })
 
+  it('can register a picture while keeping the only newer backup of the asset list', async () => {
+    const { fixture, folder, library, projectId } = await opened()
+    const directory = path.join(fixture.account(), 'projects', 'v1')
+    fs.mkdirSync(directory, { recursive: true })
+    const newer = '{"version":3,"title":"原清单"}'
+    fs.writeFileSync(path.join(directory, 'library.json.bak'), newer)
+    await expect(library.list(folder, undefined, 9)).rejects.toMatchObject({ code: 'NEWER_VERSION' })
+    const asset = await library.add(folder, projectId, await solidPng(10, 10), { title: '杯子', origin: 'imported' })
+    expect((await library.list(folder, undefined, 9)).assets).toEqual([asset])
+    const kept = fs.readdirSync(directory).filter((name) => name.startsWith('library.json.newer-'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(directory, kept[0]), 'utf8')).toBe(newer)
+  })
+
   it('stores an imported picture and reads back the same bytes by its number', async () => {
     const { fixture, folder, library, projectId } = await opened()
     const bytes = await solidPng(30, 20)

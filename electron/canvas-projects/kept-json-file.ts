@@ -1,8 +1,10 @@
+import { isUtf8 } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { assertRecoveryPath, ensureRecoveryDirectory } from '../recovery-files'
-import { localPathPresentSync, readSafeUtf8File, renameWithTransientRetrySync, SafeDataReadLimitError, writeAtomicSafeUtf8File } from '../safe-local-data'
+import { localPathPresentSync, readSafeFileBytes, renameWithTransientRetrySync, SafeDataReadLimitError, writeAtomicSafeUtf8File } from '../safe-local-data'
+import { CanvasFailure } from './canvas-failure'
 
 export type KeptReading<T> =
   | { readonly state: 'ready'; readonly value: T }
@@ -21,11 +23,12 @@ function backupPath(file: string): string {
   return file + '.bak'
 }
 
-/** 只有已核实大小超限的文件才按损坏处理。权限、路径和读盘异常仍然阻止写入。 */
+/** 解码会把坏字节换成合法的替代字符，正文里的损坏仍可能通过 JSON 校验。权限、路径和读盘异常仍然阻止写入。 */
 async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<string | { state: 'missing' } | { state: 'damaged' }> {
   try {
-    const text = await readSafeUtf8File(file, format.label, format.maximumBytes)
-    return text === null ? { state: 'missing' } : text
+    const bytes = await readSafeFileBytes(file, format.label, format.maximumBytes)
+    if (bytes === null) return { state: 'missing' }
+    return isUtf8(bytes) ? bytes.toString('utf8') : { state: 'damaged' }
   } catch (error) {
     if (error instanceof SafeDataReadLimitError) return { state: 'damaged' }
     throw error
@@ -45,8 +48,7 @@ export async function readKeptJson<T>(file: string, format: KeptJsonFormat<T>): 
   const latest = await readOne(file, format)
   if (latest.state === 'ready' || latest.state === 'newer-version') return latest
   const previous = await readOne(backupPath(file), format)
-  if (previous.state === 'ready') return { ...previous, fromBackup: true }
-  if (previous.state === 'newer-version') return previous
+  if (previous.state === 'ready' || previous.state === 'newer-version') return { ...previous, fromBackup: true }
   return latest.state === 'missing' && previous.state === 'missing' ? latest : { state: 'damaged' }
 }
 
@@ -59,10 +61,11 @@ function assertSameSource(file: string, label: string, before: fs.BigIntStats | 
   }
 }
 
-/** 坏了的那份改个名字留在原处，客服还能帮着看，不会被新内容盖掉。 */
-function setAside(file: string, label: string, before: fs.BigIntStats | undefined, assertCurrent: () => void): void {
+/** 新版备份不是坏文件，留给能读它的版本时要分得清。 */
+function setAside(file: string, label: string, before: fs.BigIntStats | undefined, assertCurrent: () => void, reason: 'damaged' | 'newer-version'): void {
   const parsed = path.parse(file)
-  const target = path.join(parsed.dir, `${parsed.name}.damaged-${randomUUID()}${parsed.ext}`)
+  const suffix = reason === 'newer-version' ? 'newer' : 'damaged'
+  const target = path.join(parsed.dir, `${parsed.name}.${suffix}-${randomUUID()}${parsed.ext}`)
   renameWithTransientRetrySync(file, target, () => {
     assertCurrent()
     assertRecoveryPath(file)
@@ -71,9 +74,18 @@ function setAside(file: string, label: string, before: fs.BigIntStats | undefine
   })
 }
 
+function backupRenameProblem(error: unknown): string {
+  const code = error instanceof Error && 'code' in error ? error.code : undefined
+  if (code === 'EBUSY' || code === 'EAGAIN') return '备份正被占用，请关闭使用它的程序后重试。'
+  if (code === 'EACCES' || code === 'EPERM') return '备份无法改名，请检查文件夹的写入权限或文件是否被占用。'
+  if (code === 'EROFS') return '备份所在的文件夹只读，请改为可写后重试。'
+  if (code === 'ENOSPC' || code === 'EDQUOT') return '没有足够空间给备份改名，请腾出空间后重试。'
+  return '未能给备份改名，请检查素材文件夹后重试。'
+}
+
 /**
  * 先把盘上好的那份留成上一份，再整份换上新的（先写旁边、落盘、再改名）。写到一半断电，盘上不是旧的就是新的。
- * 调用方拿着文件夹的锁。盘上是更新版本存的，不碰。
+ * 调用方拿着文件夹的锁。新版主文件不碰；读不懂的备份先原样另存，不能让它挡住后续每一次保存。
  */
 export async function writeKeptJson<T>(
   file: string, value: T, format: KeptJsonFormat<T>, assertCurrent: () => void,
@@ -88,25 +100,32 @@ export async function writeKeptJson<T>(
   const reading = typeof present === 'string' ? format.read(present) : present
   if (reading.state === 'newer-version') throw new Error(`${format.label}是更新的版本存的`)
 
-  // 读到可用的主文件时不会读备份。写入前两份都要确认版本，确认完才允许挪动任何一份。
+  // 先查完两份再动手。备份改名不成时，主文件还在原处。
   const backup = backupPath(file)
   const backupBefore = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false })
   const previous = await readOne(backup, format)
-  if (previous.state === 'newer-version') throw new Error(`${format.label}是更新的版本存的`)
+  if (previous.state === 'damaged' || previous.state === 'newer-version') {
+    try {
+      setAside(backup, format.label, backupBefore, assertCurrent, previous.state)
+    } catch (error) {
+      assertCurrent()
+      throw new CanvasFailure('WRITE_FAILED', `${format.label}没有存上，${backupRenameProblem(error)}`)
+    }
+  }
 
-  function replace(target: string, content: string, state: 'ready' | 'damaged' | 'missing', snapshot: fs.BigIntStats | undefined) {
-    if (state === 'damaged') setAside(target, format.label, snapshot, assertCurrent)
+  function replace(target: string, content: string, ready: boolean, snapshot: fs.BigIntStats | undefined) {
     return writeAtomicSafeUtf8File(target, content, format.label, {
       beforeReplace() {
         assertCurrent()
-        if (state === 'ready') assertSameSource(target, format.label, snapshot)
+        if (ready) assertSameSource(target, format.label, snapshot)
         else if (localPathPresentSync(target)) throw new Error(`${format.label}没有存上`)
       },
     })
   }
 
   if (reading.state === 'ready' && typeof present === 'string') {
-    await replace(backup, present, previous.state, backupBefore)
+    await replace(backup, present, previous.state === 'ready', backupBefore)
   }
-  await replace(file, text, reading.state, before)
+  if (reading.state === 'damaged') setAside(file, format.label, before, assertCurrent, 'damaged')
+  await replace(file, text, reading.state === 'ready', before)
 }
