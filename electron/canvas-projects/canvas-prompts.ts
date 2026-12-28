@@ -44,7 +44,12 @@ export const promptsFormat: KeptJsonFormat<StoredPrompts> = {
   maximumBytes: 10 * 1024 * 1024,
   read(text) {
     let value: unknown
-    try { value = JSON.parse(text) } catch { return { state: 'damaged' } }
+    try { value = JSON.parse(text) } catch {
+      // 收藏文件先写版本。正文的转义坏了也不能把能认出的新版当坏文件移走。
+      const header = /^\s*\{\s*"version"\s*:\s*([1-9]\d{0,15})\s*[,}]/.exec(text)
+      return header && isIntegerBetween(Number(header[1]), 2, Number.MAX_SAFE_INTEGER)
+        ? { state: 'newer-version' } : { state: 'damaged' }
+    }
     if (typeof value === 'object' && value !== null && 'version' in value && isIntegerBetween(value.version, 2, Number.MAX_SAFE_INTEGER)) {
       return { state: 'newer-version' }
     }

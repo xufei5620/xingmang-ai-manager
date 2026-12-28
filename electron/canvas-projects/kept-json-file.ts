@@ -21,6 +21,8 @@ export interface KeptJsonFormat<T> {
   read(text: string): KeptReading<T>
   /** 仅用于正文损坏但结构、编号仍完整的生成记录。其他文件不能把替代字符当成原文。 */
   canRecoverText?(value: T): boolean
+  /** 轮换备份会抹掉两份记录之间的分歧。持锁核对后才能替换任意一份。 */
+  assertConsistent?(current: T, previous: T): void
 }
 
 function backupPath(file: string): string {
@@ -32,6 +34,23 @@ type Source<T> = string | { state: 'missing' } | { state: 'newer-version' } | {
   recoverable?: { value: T; bytes: Buffer }
 }
 
+/**
+ * 汉字缺了首字节时，解码器会为剩下的每个字节各补一个字符，写满的描述就超长了。
+ * 只合并解码时补的字符。原文中真的有替代字符时，以它的完整字节为界分开解码。
+ */
+function decodeBrokenText(bytes: Buffer): string {
+  const literal = Buffer.from('\ufffd')
+  let text = ''
+  let start = 0
+  for (;;) {
+    const at = bytes.indexOf(literal, start)
+    text += bytes.toString('utf8', start, at < 0 ? bytes.length : at).replace(/\ufffd{2,}/g, '\ufffd')
+    if (at < 0) return text
+    text += '\ufffd'
+    start = at + literal.length
+  }
+}
+
 async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<Source<T>> {
   try {
     const bytes = await readSafeFileBytes(file, format.label, format.maximumBytes)
@@ -39,7 +58,10 @@ async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<S
     const text = bytes.toString('utf8')
     if (isUtf8(bytes)) return text
     // 正文缺字节时仍可能认出新版。读和写都要优先保护新版，不能退回旧备份覆盖它。
-    const decoded = format.read(text)
+    let decoded = format.read(text)
+    if (decoded.state === 'damaged' && format.canRecoverText && text.includes('\ufffd\ufffd')) {
+      decoded = format.read(decodeBrokenText(bytes))
+    }
     if (decoded.state !== 'ready') return decoded
     return format.canRecoverText?.(decoded.value)
       ? { state: 'damaged', recoverable: { value: decoded.value, bytes } }
@@ -50,12 +72,16 @@ async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<S
   }
 }
 
-async function readOne<T>(file: string, format: KeptJsonFormat<T>): Promise<KeptFile<T>> {
-  const source = await readSource(file, format)
-  if (typeof source !== 'string' && source.state === 'damaged' && source.recoverable) {
+function readable<T>(source: KeptReading<T> | Exclude<Source<T>, string>): KeptFile<T> {
+  if ('recoverable' in source && source.recoverable) {
     return { state: 'ready', value: source.recoverable.value }
   }
-  return typeof source === 'string' ? format.read(source) : source
+  return source
+}
+
+async function readOne<T>(file: string, format: KeptJsonFormat<T>): Promise<KeptFile<T>> {
+  const source = await readSource(file, format)
+  return typeof source === 'string' ? format.read(source) : readable(source)
 }
 
 /**
@@ -127,6 +153,11 @@ export async function writeKeptJson<T>(
   const backupBefore = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false })
   const prior = await readSource(backup, format)
   const previous = typeof prior === 'string' ? format.read(prior) : prior
+  if (format.assertConsistent) {
+    const current = readable(reading)
+    const earlier = readable(previous)
+    if (current.state === 'ready' && earlier.state === 'ready') format.assertConsistent(current.value, earlier.value)
+  }
   if (previous.state === 'damaged' || previous.state === 'newer-version') {
     try {
       setAside(backup, format.label, backupBefore, assertCurrent, previous.state)

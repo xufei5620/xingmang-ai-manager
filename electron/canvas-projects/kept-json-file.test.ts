@@ -138,6 +138,26 @@ describe('kept JSON recovery', () => {
     }), { numRuns: 12 })
   })
 
+  it('protects a complete newer version header before a broken JSON body on direct writes', async () => {
+    fs.writeFileSync(file + '.bak', previous)
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 2 }), fc.string({ maxLength: 10 }), async (version, tail) => {
+      const newer = Buffer.from(' { "version" : ' + version + ', "text":"\\q' + tail + '"}')
+      fs.writeFileSync(file, newer)
+      await expect(writeKeptJson(file, withFavorite, format, () => {})).rejects.toThrow('更新的版本')
+      expect(await readKeptJson(file, format)).toEqual({ state: 'newer-version' })
+      expect(fs.readFileSync(file)).toEqual(newer)
+      expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(previous)
+      expect(fs.readdirSync(directory).sort()).toEqual(['prompts.json', 'prompts.json.bak'])
+    }), { numRuns: 12 })
+  })
+
+  it('does not infer a newer prompt version from a nested, partial or invalid header', () => {
+    for (const header of ['{"meta":{"version":2}', '{"version":2', '{"version":1,', '{"version":2.5,', '{"version":"2",',
+      '{"version":02,', '{"version":9007199254740992,', '{"text":"\\"version\\":2,']) {
+      expect(promptsFormat.read(header).state).toBe('damaged')
+    }
+  })
+
   it('does not replace a newer backup changed during the rename retry', async () => {
     fs.writeFileSync(file, previous)
     fs.writeFileSync(file + '.bak', '{"version":2}')

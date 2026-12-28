@@ -110,6 +110,19 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       ...turnsFormat,
       // 通过完整的轮次校验，点击、图片和操作编号都在。另存过的画布仍要按原来的 deskProjectId 查账。
       canRecoverText: ({ turns }) => turns.every((turn) => turn.place === place && turn.projectId === projectId),
+      assertConsistent(current, previous) {
+        // 重做可以共用操作编号，但每张图只属于一次点击。账本没有点击编号，不能猜哪份是对的。
+        const clicks = new Map<string, string>()
+        for (const { turnId, outputs } of [...previous.turns, ...current.turns]) {
+          for (const { outputId } of outputs) {
+            const known = clicks.get(outputId)
+            if (known && known !== turnId) {
+              throw new CanvasFailure('DAMAGED', '生成记录和备份不一致。为避免重复扣费，这次没有重新发送，请联系客服。')
+            }
+            clicks.set(outputId, turnId)
+          }
+        }
+      },
     }
   }
 
