@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import type { StorageFoundFolder, StorageSnapshot } from '../../../core/storage-contract'
+import type { StorageFolderState, StorageFoundFolder, StorageSnapshot } from '../../../core/storage-contract'
 import type { UiResult } from '../../../core/common'
 import { Button } from '../../ui/controls'
+import { readResult } from '../shared/read-result'
 import { SettingsCard, SettingsHeading, SettingsRow } from '../settings/SettingsLayout'
 import { FailureLine, ProgressBar } from '../settings/SettingsParts'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
@@ -13,6 +14,8 @@ import './storage.css'
 interface StorageFolderSectionProps {
   service: StorageFolderService
   isWindows: boolean
+  /** 画布的标题和这里的操作要用同一次读取结果。 */
+  onStateChange?(state: StorageFolderState | 'read-failed'): void
   /** 结果待核对的作品，去用量明细看有没有扣费。那一页没接通就不给按钮。 */
   onViewUsage?(): void
 }
@@ -86,8 +89,10 @@ export function StorageFolderCard(props: StorageFolderCardProps) {
 }
 
 /** 设置里“数据与隐私”的一段：作品放在哪、换地方、找回、搬到一半怎么办。 */
-export function StorageFolderSection({ service, isWindows, onViewUsage }: StorageFolderSectionProps) {
+export function StorageFolderSection({ service, isWindows, onViewUsage, onStateChange }: StorageFolderSectionProps) {
   const [snapshot, setSnapshot] = useState<StorageSnapshot>()
+  const [readFailure, setReadFailure] = useState<string>()
+  const [attempt, setAttempt] = useState(0)
   const [failure, setFailure] = useState<string>()
   const [choosing, setChoosing] = useState<'choose' | 'lost'>()
   const [askingLost, setAskingLost] = useState(false)
@@ -97,6 +102,8 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
   const { pending, run } = useSettingsAction()
   const ready = snapshot?.state === 'ready'
   const lastMoveAt = snapshot?.lastMove?.finishedAt
+  const state = snapshot?.state ?? (readFailure === undefined ? 'checking' : 'read-failed')
+  useEffect(() => { onStateChange?.(state) }, [onStateChange, state])
 
   // 换完一次会多出一份，所以每次换完都再看一眼。读不到就不提，不影响别的。
   useEffect(() => {
@@ -112,24 +119,25 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
   useEffect(() => {
     let current = true
     let newer = false
+    setSnapshot(undefined)
+    setReadFailure(undefined)
     const unsubscribe = service.subscribe((event) => {
-      if (event.type !== 'storage-changed') return
+      if (!current || event.type !== 'storage-changed') return
       newer = true
+      setReadFailure(undefined)
       setSnapshot(event.snapshot)
     })
-    service.getState().then((result) => {
+    void readResult(() => service.getState(), '暂时无法读取素材文件夹，请稍后重试').then((result) => {
       // 事件比第一次读到的新，别让晚到的旧状态盖回去。
       if (!current || newer) return
       if (result.ok) setSnapshot(result.data)
-      else setFailure(result.error.customerMessage)
-    }, () => {
-      if (current && !newer) setFailure('暂时无法读取素材文件夹，请稍后重试')
+      else setReadFailure(result.error.customerMessage)
     })
     return () => {
       current = false
       unsubscribe()
     }
-  }, [service])
+  }, [service, attempt])
 
   async function act<TData>(work: () => Promise<UiResult<TData>>, onDone?: (data: TData) => void) {
     setFailure(undefined)
@@ -176,7 +184,13 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
             onCleanCopies={() => setAskingCopies(true)}
           />
         )
-        : <><SettingsCard><SettingsRow title="正在读取" /></SettingsCard><FailureLine message={failure} /></>}
+        : (
+          <SettingsCard>
+            {readFailure === undefined
+              ? <SettingsRow title={<span role="status">正在读取</span>} />
+              : <SettingsRow className="wraps" title={<span role="alert">{readFailure}</span>}><Button onClick={() => setAttempt((value) => value + 1)}>重试</Button></SettingsRow>}
+          </SettingsCard>
+        )}
       {copies.message && <p className="storage-outcome" role="status">{copies.message}</p>}
       {askingCopies && (
         <SettingsSubdialog

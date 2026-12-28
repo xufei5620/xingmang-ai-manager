@@ -196,7 +196,10 @@ function installFakeBridge() {
           subscribe: listen('settings'),
         },
         storage: {
-          getState: async () => ok(folder),
+          getState: async () => {
+            if (!setup.folderReadFails || setup.networkBack) return ok(folder)
+            return fail('UNAVAILABLE', '暂时读不到素材目录')
+          },
           listPlaces: async () => ok([
             { placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null },
             { placeId: 'place-c', displayLocation: 'C 盘 · 个人文件夹 · 星芒AI素材', availableBytes: 38 * 1024 ** 3, onSystemDisk: true, syncedBy: null, current: folder.state === 'ready' },
@@ -692,6 +695,26 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '删除', exact: true }).click()
     await settings(page).getByText('暂未删除').waitFor()
     assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
+  })
+
+  check('a failed folder read stops loading and retries just the folder', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'], folderReadFails: true }, '数据隐私')
+    const view = settings(page)
+    await view.getByText('暂时读不到素材目录').waitFor()
+    assert.equal(await view.getByText('正在读取', { exact: true }).count(), 0)
+    await page.evaluate(() => window.fakeHost.networkBack())
+    await view.getByRole('button', { name: '重试', exact: true }).click()
+    await view.getByRole('button', { name: '打开素材文件夹' }).waitFor()
+    assert.equal(await view.getByText('暂时读不到素材目录').count(), 0)
+    assert.equal((await called(page, 'chooseStorage')).length, 0)
+  })
+
+  check('a newer folder event clears an earlier read failure without a retry', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'], folderReadFails: true }, '数据隐私')
+    await settings(page).getByText('暂时读不到素材目录').waitFor()
+    await page.evaluate(() => window.fakeHost.setFolder({ state: 'ready' }))
+    await settings(page).getByRole('button', { name: '打开素材文件夹' }).waitFor()
+    assert.equal(await settings(page).getByText('暂时读不到素材目录').count(), 0)
   })
 
   check('duplicate copies in the media folder are only removed after the customer agreed', async (page) => {

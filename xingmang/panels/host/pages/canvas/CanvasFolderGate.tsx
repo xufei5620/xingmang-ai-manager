@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { PageHeader } from '../../../app/PageHeader'
 import type { StorageDomainService, StorageFolderState } from '../../../../core/storage-contract'
 import { StorageFolderSection } from '../../../pages/storage/StorageFolderSection'
@@ -19,7 +19,8 @@ interface CanvasFolderGateProps {
   onSupport?(): void
 }
 
-const titles: Readonly<Record<StorageFolderState, string>> = {
+const titles: Readonly<Record<StorageFolderState | 'read-failed', string>> = {
+  'read-failed': '未能读取素材文件夹',
   checking: '正在检查素材文件夹',
   'check-failed': '素材文件夹还用不了',
   missing: '先选好素材文件夹',
@@ -29,24 +30,9 @@ const titles: Readonly<Record<StorageFolderState, string>> = {
   'move-paused': '先把素材文件夹换完',
 }
 
-function useFolderState(storage: CanvasFolderGateProps['storage']): StorageFolderState | undefined {
-  const [state, setState] = useState<StorageFolderState>()
-  useEffect(() => {
-    let current = true
-    const unsubscribe = storage.subscribe((event) => { if (event.type === 'storage-changed') setState(event.snapshot.state) })
-    // 事件比第一次读到的新，别让晚到的旧状态盖回去。
-    void storage.getState().then((result) => { if (current && result.ok) setState((known) => known ?? result.data.state) }, () => undefined)
-    return () => {
-      current = false
-      unsubscribe()
-    }
-  }, [storage])
-  return state
-}
-
 /** 素材文件夹没选好之前，画布没有地方存。先在这里选好，不让客户画了存不下来。选不成的说清楚为什么，不替他反复弹选择框。 */
 export function CanvasFolderGate({ storage, isWindows, unsavedCount, onRecheck, onBackToBoard, onSupport }: CanvasFolderGateProps) {
-  const state = useFolderState(storage)
+  const [state, setState] = useState<keyof typeof titles>('checking')
   const [refused, setRefused] = useState<string>()
   // 选择框关掉以后，没选成的原因还要看得见。
   const service = useMemo(() => ({
@@ -65,9 +51,9 @@ export function CanvasFolderGate({ storage, isWindows, unsavedCount, onRecheck, 
         <ScrollArea>
           <div className="canvas-folder">
             <Icon name="folder" size={34} />
-            <h2>{titles[state ?? 'checking']}</h2>
+            <h2>{titles[state]}</h2>
             <p>画布和图片都存在素材文件夹里，没有它就存不下来。{unsavedCount > 0 && `还有 ${unsavedCount} 个画布没存上，文件夹能用以后会接着存。`}</p>
-            <StorageFolderSection service={service} isWindows={isWindows} />
+            <StorageFolderSection service={service} isWindows={isWindows} onStateChange={setState} />
             {refused && (
               <div className="canvas-folder-refused" role="alert">
                 <Icon name="circle-alert" size={16} />
