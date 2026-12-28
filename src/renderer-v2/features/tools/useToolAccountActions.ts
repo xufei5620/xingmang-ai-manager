@@ -115,11 +115,9 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
     })
   }, [accountEpoch, mounted, toast, toolbox.refreshConfig, toolbox.run, toolsApi])
   /**
-   * 首页「配置文件坏了」的「立即修复」：工具自己都读不了它的配置（Codex 的 config.toml、auth.json，
-   * Claude Code 的 settings.json）。主进程先备份，再按现在用的账号把读不了的那份重新生成，跟配置里「高级」的
-   * 「重置为初始状态」一样；只有 Codex 只坏了 auth.json 时不一样：config.toml 只改账号几处，客户自己加的连接、
-   * 信任过的文件夹照留（repair，X-1）。看得出原来用官方登录的照旧用官方账号，其余按当前账号
-   * （brokenConfigRepairTarget）；没登录就先去登录。
+   * 首页「立即修复」：主进程先备份，再按原来源重建工具读不了的文件。Grok 在写入前会复核
+   * config.toml，已经修好的按合并处理；Codex 只坏了 auth.json 时保留 config.toml 里的自定义设置。
+   * 看得出用官方登录的照旧用官方账号，其余按当前账号（brokenConfigRepairTarget），没登录就先去登录。
    */
   const repairBrokenToolConfig = useCallback(async (tool: ToolId): Promise<boolean> => {
     const provider = providerFor(tool)

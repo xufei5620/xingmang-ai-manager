@@ -71,6 +71,8 @@ export interface AgentToolSnapshot {
   readonly status: AgentToolStatus
   readonly sources: readonly AgentSourceId[]
   readonly source: AgentSourceId | null
+  /** 仅提示客户重新选择来源，不传文件内容。 */
+  readonly configIssue?: 'broken' | 'incomplete'
   /** 改过来源或型号时工具还开着，重新打开才生效。 */
   readonly needsRestart: boolean
   /** 当前型号；这里改不了的工具是 null。 */

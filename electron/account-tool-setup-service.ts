@@ -9,6 +9,7 @@ import {
   blockedByNetwork,
   buildToolSetupPlan,
   configReadFailure,
+  configRepairAttention,
   describeToolSetupFailure,
   describeToolSetupSkip,
   toolConnectionConfigured,
@@ -408,13 +409,16 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
         continue
       }
       const state = states[provider]
-      if (state.kind === 'needs-attention') return { status: 'needs-attention', reason: state.reason, action: state.action }
+      // 刚在智能体页修复过的配置不必等下一轮登录；到期确认等其他状态仍要保留。
+      if (state.kind === 'needs-attention' && !state.blockLaunch) return { status: 'needs-attention', reason: state.reason, action: state.action }
       // 客户可能刚在别处改过配置，发之前以文件里眼下的为准。
       const bound = ports
       const owner = bound.account()?.scope
       const config = await bound.readConfig()
       if (bound.account()?.scope !== owner) continue
       if (config.providers[provider].configReadFailed) return { status: 'needs-attention', ...configReadFailure }
+      const repair = configRepairAttention(config.providers[provider])
+      if (repair) return { status: 'needs-attention', ...repair }
       if (options.officialProviders().includes(provider) || toolConnectionConfigured(config.providers[provider], provider)) return { status: 'ready' }
       return { status: 'needs-attention', reason: '工具尚未接好账号，请重试。', action: 'retry' }
     }

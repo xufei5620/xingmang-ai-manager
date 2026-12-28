@@ -1,6 +1,7 @@
 // 九个工具各是哪一家、眼下装没装、用的是哪种账号。只读检测和配置的结果，拼成界面要的样子，不碰文件和网络。
 import type { AntigravityStatus } from '../antigravity-service'
 import type { ActiveProviderId } from '../catalog'
+import { configRepairIssue } from '../account-tool-setup-plan'
 import type { ActiveExternalToolId, ExternalClientStatus } from '../external-client-contract'
 import type { HarnessRuntimeStatus } from '../harness-runtime-service'
 import type { AppConfigSummary, CliStatus, DesktopAppStatus, SystemSnapshot, ToolStatus } from '../system-service'
@@ -150,7 +151,7 @@ export function detectedStatus(id: AgentToolId, facts: AgentToolFacts): AgentToo
 
 function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): AgentSourceId | null {
   const config = facts.config?.providers[provider]
-  if (!config || facts.config?.ownershipPending) return null
+  if (!config || config.configReadFailed || facts.config?.ownershipPending) return null
   // 已选中的来源不能再点。Grok 主配置确实坏了时，允许重新选同一来源来修复。
   if (provider === 'grok' && config.configBroken) return null
   if (facts.officialProviders.includes(provider) || (provider === 'codex' && config.codexAuthMode === 'chatgpt')) return 'official'
@@ -243,13 +244,15 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
   const locationLabel = directory ? describeLocation(directory, options.homeDirectory, options.platform) : null
   const provider = configProvider(id)
   const source = installed ? currentSource(id, facts) : null
+  const configIssue = installed && provider ? configRepairIssue(facts.config?.providers[provider]) : undefined
   return {
     id,
     status,
     sources,
     source,
     needsRestart: installed && options.needsRestart.has(id),
-    modelId: provider && source === 'account' ? facts.config?.providers[provider]?.model || null : null,
+    ...(configIssue ? { configIssue } : {}),
+    modelId: provider && !configIssue && source === 'account' ? facts.config?.providers[provider]?.model || null : null,
     locationLabel,
     canOpenLocation: locationLabel !== null,
     canReinstall: installed && canReinstall(id, facts),

@@ -10,12 +10,14 @@
  * 主进程测试会引 operation-error，tsconfig.electron.test.json 不认 .tsx，顺着 model.ts 摸到
  * business-common.tsx 就编译不过。所以 BrokenConfig 定在这里，model.ts 反过来从这里取。
  */
-export type BrokenConfig = 'codexConfig' | 'codexAuth' | 'claudeSettings'
+export type BrokenConfig = 'codexConfig' | 'codexAuth' | 'claudeSettings' | 'grokConfig' | 'grokModel'
 
 export const brokenConfigLaunchMessages: Record<BrokenConfig, string> = {
   codexConfig: 'Codex 无法读取此配置，打开时将报错。',
   codexAuth: 'Codex 无法读取登录信息，打开时将要求重新登录。',
   claudeSettings: 'Claude Code 无法读取此配置，打开时将报错。',
+  grokConfig: 'Grok CLI 无法读取此配置，打开时将报错。',
+  grokModel: 'Grok CLI 的默认模型设置不完整。',
 }
 
 const launchMessages: ReadonlySet<string> = new Set(Object.values(brokenConfigLaunchMessages))

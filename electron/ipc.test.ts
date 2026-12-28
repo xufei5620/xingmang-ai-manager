@@ -9771,6 +9771,19 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         }
       })
 
+      it.each([
+        ['codex', { codexAuthBroken: true }],
+        ['claude', { configBroken: true }],
+        ['grok', { grokModelIncomplete: true }],
+      ] as const)('backs up before repairing %s for an explicit switch to official', async (provider, config) => {
+        const options = sourceSwitchOptions()
+        const { service } = setup(accountKey({}), undefined, false, options)
+        vi.mocked(service.getConfig).mockReturnValue({ workspace: '', providers: { [provider]: config } } as never)
+        await electronMocks.handlers.get('config:switch-account-source')!(trustedEvent(), provider, 'official')
+        expect(service.switchToOfficialAccount).toHaveBeenCalledWith(provider, 'repair')
+        expect(vi.mocked(options.backupStore!.create).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(service.switchToOfficialAccount).mock.invocationCallOrder[0])
+      })
+
       it.each(['account', 'official'] as const)('chooses repair only for a broken Grok config when switching to %s', async (target) => {
         for (const [current, mode] of [[{ configBroken: true }, 'repair'], [{}, 'merge']] as const) {
           electronMocks.handlers.clear()

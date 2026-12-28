@@ -7,6 +7,7 @@ import { validateStandingInstructions } from '../../standing-instructions'
 import { apiKeyDigest } from '../../backups'
 import { isActiveProviderId, type ProviderId } from '../../catalog'
 import { configureManagedClis, type ManagedCliKeyStoreLike } from '../../account-cli-provisioner'
+import { configRepairIssue } from '../../account-tool-setup-plan'
 import { AccountSourceServiceUnavailableError, accountSourcePreferredModel, switchAccountSource } from '../../account-source-switch'
 import { emptyRunningToolsReport } from '../../running-tools'
 import { redactHomeDirectory } from '../../startup-log'
@@ -22,7 +23,7 @@ import { deepSeekKeyMessages } from '../../deepseek-platform'
 import { parseLegacyManualSourceMarkers } from '../../tool-route-source-marker'
 import type { IpcHandlerContext } from './context'
 
-export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
+export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 'agents' = 'main'): () => void {
   const {
     options, registerTrustedHandler, startupGate, service, accountService, externalShell,
     logManagedCliFailures, automaticProvisioning, currentBackupAccountId, readBackupAccountContext,
@@ -78,7 +79,10 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     const check = () => {
       if (revision !== undefined && accountService.getSessionRevision?.() !== revision) throw new Error('账号已变化，请重新配置')
     }
-    const request = parseConfigSaveRequest(payload)
+    // 只有主进程内部的智能体服务能申请修复，渲染端的 config:save 契约仍只收 merge 和 reset。
+    const repair = caller === 'agents' && typeof payload === 'object' && payload !== null
+      && !Array.isArray(payload) && !('source' in payload) && 'mode' in payload && payload.mode === 'repair'
+    const request = parseConfigSaveRequest(repair ? { ...payload, mode: 'merge' } : payload)
     if ('source' in request) {
       // 密钥怎么收拾、空着时沿用哪一把、先问 DeepSeek 再写，都在 saveCodexDeepSeek 里（config-save-service.ts）。
       const saveDeepSeek = service.saveCodexDeepSeek
@@ -94,9 +98,17 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     const apiKey = normalizePastedApiKey(input.apiKey)
     if (!apiKey && input.apiKey.trim()) throw new Error(pastedApiKeyFormatMessage)
     if (isMaskedApiKey(apiKey)) throw new Error(maskedApiKeyMessage)
-    const parsed = { ...input, apiKey }
+    const parsed: typeof input = { ...input, apiKey, mode: repair ? 'repair' : input.mode }
     const save = () => options.realmAccounts ? service.saveConfig(parsed, options.previewOnboarding, check)
       : service.saveConfig(parsed, options.previewOnboarding)
+    if (repair) {
+      return backupBeforeReset(parsed.provider).then(() => {
+        check()
+        const current = service.getConfig(options.previewOnboarding).providers[parsed.provider]
+        if (!configRepairIssue(current)) throw new Error('配置已经变化，请重新检测后再试。')
+        return save()
+      })
+    }
     if (parsed.mode !== 'reset') return save()
     return backupBeforeReset(parsed.provider).then(save)
   })
@@ -289,7 +301,8 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
         // 那份重建，Codex 只坏了 auth.json 时 config.toml 里客户自己的设置照留（X-1）。这次切换开头已经在
         //「备份」页留过一份，切不成照样从它恢复。
         const current = service.getConfig(options.previewOnboarding).providers[id]
-        const mode = current?.configBroken === true || current?.codexAuthBroken === true ? 'repair' : 'merge'
+        if (current?.configReadFailed) throw new Error('未能读取工具配置，请重新检测。')
+        const mode = configRepairIssue(current) ? 'repair' : 'merge'
         // 客户原来选的型号带上，账号还列着就留着；以前这里什么都不带，切回过官方再切回来就回到默认（N5）。
         const model = accountSourcePreferredModel(current, () => service.relayModelBeforeOfficial?.(id))
         // 用户亲手点的切换：intent 'explicit' 才穿得过「来源未确认不自动改写」那道闸。
@@ -311,9 +324,10 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
         if (!outcome.configured.includes(id)) throw new Error('工具没有返回配置写入结果')
       },
       writeOfficialConfig: async (id) => {
-        const repairGrok = id === 'grok' && service.getConfig(options.previewOnboarding).providers.grok?.configBroken === true
+        const current = service.getConfig(options.previewOnboarding).providers[id]
+        if (current?.configReadFailed) throw new Error('未能读取工具配置，请重新检测。')
         saveStarted = true
-        await service.switchToOfficialAccount(id, repairGrok ? 'repair' : 'merge')
+        await service.switchToOfficialAccount(id, configRepairIssue(current) ? 'repair' : 'merge')
       },
       setOfficialPreference: async (id, official) => { await service.setOfficialSourcePreference?.(id, official) },
       restoreOfficialCredentials: async (id) => { await service.restoreOfficialCredentials?.(id) },

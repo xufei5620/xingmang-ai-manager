@@ -24,6 +24,17 @@ describe('account tool setup plan', () => {
     expect(plan(missing).targets).toEqual(['claude'])
   })
 
+  it('never configures unreadable or damaged files in the background regardless of the previous login', () => {
+    fc.assert(fc.property(fc.record({
+      hasApiKey: fc.boolean(), exists: fc.boolean(), matchesRelay: fc.boolean(),
+      grokLoginMode: fc.constantFrom(null, 'oidc'), configurationAccountMatched: fc.boolean(),
+    }), fc.constantFrom('configBroken', 'configReadFailed', 'grokModelIncomplete'), fc.boolean(), (fields, problem, official) => {
+      const value = config({ ...fields, [problem]: true })
+      expect(plan(value, { mode: 'login', officialProviders: official ? ['grok'] : [] }, 'grok').targets).toEqual([])
+      expect(toolConnectionConfigured(value, 'grok')).toBe(false)
+    }))
+  })
+
   it('leaves a connected tool alone on restore, but rewrites it after its key changed or on login', () => {
     expect(plan(config())).toMatchObject({ targets: [], skipped: { claude: 'configured' } })
     expect(plan(config({ configurationKeyReplaced: true })).targets).toEqual(['claude'])

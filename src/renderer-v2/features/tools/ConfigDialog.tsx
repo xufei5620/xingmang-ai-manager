@@ -143,7 +143,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
   // 工具自己读不了的文件，星芒读不出 Key 时会认成官方账号（已知44）。这时先选上首页「立即修复」
   // 会用的那边，展开「高级」点重置就和点「立即修复」一样；读得出官方登录的照旧是官方账号。
   const broken = brokenConfigOf(native, provider)
-  const initialSource = currentSource === 'official' && broken && brokenConfigRepairTarget(broken, native) === 'account' ? 'account' : currentSource
+  const initialSource = broken && (currentSource === 'official' || provider === 'grok') ? brokenConfigRepairTarget(broken, native) : currentSource
   // DeepSeek 开放平台只有 Codex 有。它的型号和另外几种来源不通用：进这张卡用 Codex 里现在的 DeepSeek 型号或默认的，
   // 离开这张卡回到当前账号那边的型号。
   const offersDeepSeek = provider === 'codex'

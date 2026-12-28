@@ -4,6 +4,7 @@ import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-ser
 import type { ActiveProviderId } from '../catalog'
 import { InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
 import type { IpcHandlerContext } from '../ipc/handlers/context'
+import { registerConfigHandlers } from '../ipc/handlers/config'
 import { registerExternalClientHandlers } from '../ipc/handlers/external-clients'
 import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { RendererMessageTarget } from '../system-service'
@@ -524,6 +525,25 @@ describe('agents service', () => {
     expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')?.needsRestart).toBe(true)
   })
 
+  it('still opens a readable customer configuration when only its source is unconfirmed', async () => {
+    const fixture = createFixture()
+    fixture.config.providers.claude.configurationOwnership = 'unknown'
+    await fixture.ready()
+    fixture.whenReady.mockResolvedValue({ status: 'needs-attention', action: 'switch-source', reason: '来源尚未确认' })
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()[0]).toContain('已打开'))
+    expect(fixture.run.mock.calls.map(([channel]) => channel)).toContain('cli:launch')
+  })
+
+  it('does not open when a fresh read finds damage after the last snapshot', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    fixture.whenReady.mockResolvedValue({ status: 'needs-attention', action: 'switch-source', blockLaunch: true, reason: '配置文件已损坏' })
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()[0]).toContain('配置文件已损坏'))
+    expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:launch')
+  })
+
   it('does not open, switch or probe a credential for an unreadable Grok', async () => {
     const fixture = createFixture()
     fixture.installed.add('grok')
@@ -534,6 +554,62 @@ describe('agents service', () => {
     await fixture.service.launch({ toolId: 'grok' })
     await vi.waitFor(() => expect(fixture.notices()[0]).toContain('读取'))
     expect(fixture.run.mock.calls.map(([channel]) => channel).filter((name) => ['config:switch-account-source', 'config:save', 'models:list', 'workspace:choose', 'cli:launch'].includes(name))).toEqual([])
+  })
+
+  it.each([
+    ['grok', { configBroken: true, grokLoginMode: 'oidc' }],
+    ['grok', { grokModelIncomplete: true }],
+    ['codex', { codexAuthBroken: true }],
+    ['claude', { configBroken: true }],
+  ] as const)('requires an explicit repair of %s even with an existing login or key (%#)', async (toolId, problem) => {
+    const fixture = createFixture({
+      'config:switch-account-source': () => ({ message: '已修复' }),
+      'models:list': () => ['grok-4.6', 'claude-a', 'gpt-6-astra'],
+      'config:save': () => ({}),
+    })
+    fixture.installed.add(toolId)
+    Object.assign(fixture.config.providers[toolId], problem, { officialLoginPresent: true })
+    await fixture.ready()
+    await fixture.service.launch({ toolId })
+    await vi.waitFor(() => expect(fixture.notices()[0]).toMatch(/配置.*账号来源/))
+    expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('workspace:choose')
+    const snapshot = await fixture.service.getSnapshot()
+    expect(snapshot.ok && snapshot.data.tools.find(({ id }) => id === toolId)).toMatchObject({
+      configIssue: 'grokModelIncomplete' in problem ? 'incomplete' : 'broken', modelId: null,
+    })
+    expect((await fixture.service.setSource({ toolId, source: 'account' })).ok).toBe(true)
+    await vi.waitFor(() => expect(fixture.notices()).toContain('已修复'))
+    expect(fixture.run).toHaveBeenCalledWith('config:switch-account-source', [toolId, 'account'], expect.anything())
+    expect((await fixture.service.saveOwnKey({ toolId, ownApiKey: 'local-fixture-only' })).ok).toBe(true)
+    expect(fixture.run).toHaveBeenCalledWith('config:save', [expect.objectContaining({ provider: toolId, mode: 'repair' })], expect.anything())
+  })
+
+  it('backs up before an internal repair with a customer key and keeps the public save contract unchanged', async () => {
+    const saveConfig = vi.fn(async () => ({}))
+    const backupBeforeReset = vi.fn(async () => {})
+    const config = { configBroken: true }
+    let save!: (payload: unknown) => Promise<unknown>
+    const registerTrustedHandler: IpcHandlerContext['registerTrustedHandler'] = (channel, handler) => {
+      if (channel === 'config:save') save = async (value) => handler({} as Parameters<typeof handler>[0], value)
+    }
+    const ctx = {
+      registerTrustedHandler, options: { previewOnboarding: false }, accountService: {}, backupBeforeReset,
+      service: { saveConfig, getConfig: () => ({ providers: { grok: config } }) },
+    } as unknown as IpcHandlerContext
+    const input = { provider: 'grok', mode: 'repair', apiKey: 'local-fixture-only', model: 'grok-4.6' }
+    registerConfigHandlers(ctx)
+    await expect(save(input)).rejects.toThrow('配置保存方式错误')
+    registerConfigHandlers(ctx, 'agents')
+    backupBeforeReset.mockRejectedValueOnce(new Error('备份失败'))
+    await expect(save(input)).rejects.toThrow('备份失败')
+    expect(saveConfig).not.toHaveBeenCalled()
+    await save(input)
+    expect(backupBeforeReset).toHaveBeenCalledTimes(2)
+    expect(backupBeforeReset.mock.invocationCallOrder[1]).toBeLessThan(saveConfig.mock.invocationCallOrder[0])
+    expect(saveConfig).toHaveBeenCalledWith(input, false)
+    config.configBroken = false
+    await expect(save(input)).rejects.toThrow('重新检测')
+    expect(saveConfig).toHaveBeenCalledOnce()
   })
 
   it('leaves a customer-owned key alone when asked to change the model', async () => {

@@ -76,6 +76,34 @@ describe('Grok config repair on source changes', () => {
     expect(TOML.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ preferences: { color: 'keep' } })
   })
 
+  it.each(['account', 'official'] as const)('distinguishes a missing default table and keeps a backup on explicit %s repair', (target) => {
+    const original = '[models]\ndefault = "missing"\n' + custom
+    const config = grok(original)
+    expect(config.inspect().configBroken).toBeUndefined()
+    expect(config.inspect().grokModelIncomplete).toBe(true)
+    expect(config.merge).toThrow()
+    expect(fs.readFileSync(config.file, 'utf8')).toBe(original)
+    const result = config.repair(target)
+    expect(fs.readFileSync(result.backups[0], 'utf8')).toBe(original)
+    expect(config.inspect().grokModelIncomplete).toBeUndefined()
+    expect(config.inspect().hasApiKey).toBe(target === 'account')
+    expect(TOML.parse(fs.readFileSync(config.file, 'utf8'))).toMatchObject({ preferences: { color: 'keep' } })
+  })
+
+  it.each(['account', 'official'] as const)('repairs only the malformed Grok model entry for %s', (target) => {
+    const original = '[models]\ndefault = "chosen"\n[model]\nchosen = false\n[model.other]\nmodel = "keep"\n' + custom
+    const config = grok(original)
+    expect(config.inspect().grokModelIncomplete).toBe(true)
+    expect(config.merge).toThrow()
+    const result = config.repair(target)
+    expect(fs.readFileSync(result.backups[0], 'utf8')).toBe(original)
+    expect(config.inspect().grokModelIncomplete).toBeUndefined()
+    const value = TOML.parse(fs.readFileSync(config.file, 'utf8'))
+    expect(value).toMatchObject({ model: { other: { model: 'keep' } }, preferences: { color: 'keep' } })
+    if (target === 'official') expect(value.model).not.toHaveProperty('chosen')
+    else expect(value.model).toMatchObject({ chosen: { model: testModels.grok } })
+  })
+
   it('still adds a missing default on merge without replacing unrelated settings', () => {
     const config = grok(custom)
     expect(config.inspect().configBroken).toBeUndefined()

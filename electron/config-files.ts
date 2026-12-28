@@ -179,11 +179,13 @@ export interface NativeConfigInspection {
    * 工具自己也读不了它的主配置（Codex 的 config.toml、Claude Code 与 Gemini CLI 的 settings.json；
    * 判定见 codex-config-syntax.ts、cli-config-health.ts）：Codex 桌面端停在「无法加载组织设置」、
    * 命令行报错，Claude Code 弹「Settings Error」整份不用，Gemini CLI 报错退出。这时读出来的 Key、
-   * 地址都不作数，首页据此说「配置文件坏了」并给「立即修复」。Grok 不判；缺省 = 没发现。
+   * 地址都不作数，首页据此说「配置文件坏了」并给「立即修复」。Grok 也只判断明确损坏的写法。
    */
   configBroken?: boolean
   /** Grok 配置或登录记录无法安全读取。不能当作未配置、文件损坏或允许覆盖，恢复后重新检测。 */
   configReadFailed?: boolean
+  /** Grok 能读懂这份配置，但默认型号缺少对应的表。修复只补这一处，不重置整份。 */
+  grokModelIncomplete?: boolean
   /**
    * Codex 读不了 auth.json（判定见 cli-config-health.ts）。它不报错，当成没登录：打开就要重新
    * 登录。只给 Codex；缺省 = 没发现。
@@ -780,11 +782,19 @@ function turnOffGrokVideoTools(parsed: Record<string, unknown>): void {
   if (features && features.video_gen === undefined) features.video_gen = false
 }
 
-function addManagedGrokModel(parsed: Record<string, unknown>): void {
+function missingGrokModel(parsed: Record<string, unknown> | null): string | null {
+  const name = nestedString(parsed, ['models', 'default'])
+  if (!parsed || !name || Object.hasOwn(Object.prototype, name)) return null
+  const entries = parsed.model
+  if (entries === undefined || (isJsonRecord(entries) && (!Object.hasOwn(entries, name) || !isJsonRecord(entries[name])))) return name
+  return null
+}
+
+function addManagedGrokModel(parsed: Record<string, unknown>, name = 'grok'): void {
   const models = ensureRecord(parsed, 'models')
-  models.default = 'grok'
-  if (!nestedString(parsed, ['models', 'web_search'])) models.web_search = 'grok'
-  const table = ensureRecord(ensureRecord(parsed, 'model'), 'grok')
+  models.default = name
+  if (!nestedString(parsed, ['models', 'web_search'])) models.web_search = name
+  const table = ensureRecord(ensureRecord(parsed, 'model'), name)
   table.api_backend ??= 'responses'
   table.context_window ??= 1000000
   table.supports_backend_search ??= true
@@ -800,15 +810,17 @@ function addManagedGrokModel(parsed: Record<string, unknown>): void {
 // 对话表、出图地址、多出来的表可能分别停在不同线路或旧别名上（客户或别的软件改过、换线时某一处没跟上），
 // 只删跟传进来地址一模一样的，别的线路上那几处原样留着，切回官方以后 Grok 照样去请求中转、扣当前账号的钱，
 // 出图工具还会带着官方登录的令牌过去。别的站的地址不在这里认（relayProviderBaseUrlMatches 不跨站）。
-function removeGrokRelayConfig(parsed: Record<string, unknown>, relayBaseUrl: string): void {
+function removeGrokRelayConfig(parsed: Record<string, unknown>, relayBaseUrl: string, missingModel: string | null): void {
   const relay = normalizeUrl(relayBaseUrl)
   function pointsAtRelay(value: unknown): boolean {
     return typeof value === 'string' && (normalizeUrl(value) === relay || relayProviderBaseUrlMatches('grok', value, relayBaseUrl))
   }
   const removed = new Set<string>()
+  if (missingModel) removed.add(missingModel)
   const modelTables = parsed.model
   if (modelTables && typeof modelTables === 'object' && !Array.isArray(modelTables)) {
     const tables = modelTables as Record<string, unknown>
+    if (missingModel && !isJsonRecord(tables[missingModel])) delete tables[missingModel]
     for (const [name, table] of Object.entries(tables)) {
       if (!table || typeof table !== 'object' || Array.isArray(table)) continue
       if (pointsAtRelay((table as Record<string, unknown>).base_url)) {
@@ -2813,6 +2825,7 @@ function inspectProviderConfigFiles(
     ...readConfigFilesBroken(provider, paths),
     ...(provider === 'grok' ? {
       grokLoginMode: readGrokLogin(path.dirname(paths[0]))?.mode ?? null,
+      ...(missingGrokModel(readToml(paths[0])) ? { grokModelIncomplete: true } : {}),
       ...(readGrokInstallerOnly(files[0]) ? { grokInstallerOnly: true } : {}),
     } : {}),
     ...(configurationConflict ? { configurationConflict } : {}),
@@ -3858,6 +3871,7 @@ function createMergePlans(
   cliHook?: CliHookInvocation,
   codexModelCatalog?: string | null,
   seeded: SeededToolDefaults = {},
+  repairGrokModel = false,
 ): FilePlan[] {
   const paths = providerConfigPaths(provider, roots)
   if (seeded.routeMergeSiteId !== undefined) {
@@ -3946,7 +3960,9 @@ function createMergePlans(
       const parsed = requireToml(paths[0], '现有 Grok config.toml', 'Grok CLI')
       // 切回官方时整张中转模型表连同 models.default 一起拿掉（createOfficialAccountPlans）。
       // 再切回当前账号时按初始模板补回，不让用户去点「重置为初始状态」。
-      if (!nestedString(parsed, ['models', 'default'])) addManagedGrokModel(parsed)
+      const missing = repairGrokModel ? missingGrokModel(parsed) : null
+      if (missing) addManagedGrokModel(parsed, missing)
+      else if (!nestedString(parsed, ['models', 'default'])) addManagedGrokModel(parsed)
       const defaultModel = nestedString(parsed, ['models', 'default'])
       const models = ensureRecord(parsed, 'model')
       const target = models[defaultModel]
@@ -4356,6 +4372,7 @@ export function saveProviderConfig(
 
   const statusLineCommand = claudeStatusLineCommand?.trim() || undefined
   if (statusLineCommand && /\r|\n/.test(statusLineCommand)) throw new Error('状态行命令不能包含换行符')
+  const repairGrokModel = provider === 'grok' && mode === 'repair'
   if (provider === 'grok') mode = grokWriteMode(configuredPaths[0], mode)
   // 客户自己的设置跟当前账号冲突时一个字不写（#2375 C3、G1）：那几项是客户设的，不替他改；写了也不走当前账号。
   // 只拦合并：重置、立即修复是客户点了按模板重建，原来那几项不会留下。
@@ -4368,7 +4385,7 @@ export function saveProviderConfig(
   const codexSalvaged = mode === 'repair' && provider === 'codex' && !codexAuthOnlyRepair ? salvagedCodexConfigForRepair(roots) : null
   const plans = [
     ...(mode === 'merge'
-      ? createMergePlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
+      ? createMergePlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded, repairGrokModel)
       : codexAuthOnlyRepair || codexSalvaged !== null
         ? createCodexRelayRepairPlans(apiKey, model, roots, siteBaseUrlsInput, cliHook, codexModelCatalog, codexSalvaged ?? undefined)
         : createPlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)),
@@ -5394,6 +5411,7 @@ function createOfficialAccountPlans(
   roots: ProviderConfigRoots,
   siteBaseUrls: Record<ProviderId, string>,
   mode: NativeConfigSaveMode,
+  repairGrokModel: boolean,
 ): FilePlan[] {
   const paths = providerConfigPaths(provider, roots)
   switch (provider) {
@@ -5482,7 +5500,7 @@ function createOfficialAccountPlans(
       if (mode === 'reset') return [{ path: paths[0], content: ['[cli]', 'auto_update = false', ''].join('\n') }]
       if (!fs.existsSync(paths[0])) return []
       const parsed = requireToml(paths[0], '现有 Grok config.toml', brokenConfigToolNames.grok)
-      removeGrokRelayConfig(parsed, siteBaseUrls.grok)
+      removeGrokRelayConfig(parsed, siteBaseUrls.grok, repairGrokModel ? missingGrokModel(parsed) : null)
       disableGrokSelfUpdate(parsed)
       // 与 Claude / Gemini 同理钩子跟着收回；[compat.claude] 那一行留着，Claude Code 可能还接着当前账号。
       removeGrokCliHooks(parsed)
@@ -5511,6 +5529,7 @@ export function switchProviderToOfficialAccount(
 
   // 「立即修复」照重置的口子过（它本来就是给坏文件用的），只在 Codex 的 config.toml 读得懂、坏的只有 auth.json 时
   // 换一份计划（X-1）。
+  const repairGrokModel = provider === 'grok' && writeMode === 'repair'
   if (provider === 'grok') writeMode = grokWriteMode(configuredPaths[0], writeMode)
   const saveMode: NativeConfigSaveMode = writeMode === 'merge' ? 'merge' : 'reset'
   const codexAuthOnlyRepair = writeMode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'
@@ -5536,7 +5555,10 @@ export function switchProviderToOfficialAccount(
   if (mode !== 'relay' && saveMode !== 'reset' && (inspection.configBroken === true || inspection.codexAuthBroken === true)) {
     throw new Error(describeBrokenConfig(brokenConfigToolNames[provider]))
   }
-  if (mode === 'official' && saveMode !== 'reset') throw new Error('当前已在使用您自己的官方订阅账号，无需切换')
+  if (mode === 'official' && saveMode !== 'reset' && !(repairGrokModel && inspection.grokModelIncomplete)) {
+    if (inspection.grokModelIncomplete) throw new Error(describeConfigReset('Grok CLI', 'Grok CLI 配置文件中的默认模型部分有误'))
+    throw new Error('当前已在使用您自己的官方订阅账号，无需切换')
+  }
   if (mode === 'unknown') {
     throw new Error('当前配置不是星芒中转（可能是您自行填写的第三方地址），为避免损坏配置，已取消切换')
   }
@@ -5545,7 +5567,7 @@ export function switchProviderToOfficialAccount(
     ? createCodexOfficialRepairPlans(roots, siteBaseUrlsInput)
     : codexSalvaged !== null
       ? createCodexOfficialSalvagePlans(roots, siteBaseUrlsInput, codexSalvaged)
-      : createOfficialAccountPlans(provider, roots, siteBaseUrlsInput, saveMode)
+      : createOfficialAccountPlans(provider, roots, siteBaseUrlsInput, saveMode, repairGrokModel)
   if (plans.length === 0) throw new Error('没有找到可切换的配置文件')
 
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')

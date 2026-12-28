@@ -1405,6 +1405,26 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
       expect(markup).not.toContain('Gemini')
     })
 
+    it.each(['oidc', null])('offers repair for a broken Grok file even with a separate login (%s)', (grokLoginMode) => {
+      const broken = withConfig({ grok: { ...unreadable, configBroken: true, grokLoginMode } })
+      const row = toolRow(render({}, undefined, { snapshot: broken, onRepairConfig: () => undefined }), 'grok')
+      expect(row).toContain('配置已损坏')
+      expect(row).toContain('>Grok CLI 无法读取此配置，打开时将报错。修复前将先备份，历史会话保留<')
+      expect(row).not.toContain('data-testid="tool-grok-source"')
+      expect(row).not.toContain('data-testid="tool-grok-primary"')
+      const button = rowButton(row, 'tool-grok-repair-config')
+      expect(button).toContain('title="修改前将自动备份原设置"')
+      expect(button).toContain('立即修复')
+    })
+
+    it('offers a targeted repair when Grok can read the file but the selected model is absent', () => {
+      const broken = withConfig({ grok: { ...unreadable, grokModelIncomplete: true, grokLoginMode: 'oidc' } })
+      const row = toolRow(render({}, undefined, { snapshot: broken, onRepairConfig: () => undefined }), 'grok')
+      expect(row).toContain('默认模型设置不完整')
+      expect(row).not.toContain('打开时将报错')
+      expect(rowButton(row, 'tool-grok-repair-config')).toContain('立即修复')
+    })
+
     it('says Codex cannot read its login on both Codex rows', () => {
       const markup = render({}, undefined, { snapshot: withConfig({ codex: { ...unreadable, codexAuthBroken: true } }), onRepairConfig: () => undefined })
       for (const tool of ['codex', 'codexDesktop']) {

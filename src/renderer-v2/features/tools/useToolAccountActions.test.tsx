@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccountSessionState, AccountSourceSwitchResult, AccountSourceTarget, ProviderConfigSummary, ProviderId } from '../../../../electron/ipc-contract'
 import { createLatestRequest } from '../../latest-request'
 import type { AppToast, Toolbox, ToolsApi } from '../app/runtime-context'
+import { ConfigDialog } from './ConfigDialog'
 import { applyManualSourceMarker, manualSourceMarkerKey, type SourceMarkerStorage } from './source-marker'
 import { useToolAccountActions } from './useToolAccountActions'
 
@@ -51,6 +52,7 @@ function providerSummary(patch: Partial<ProviderConfigSummary> = {}): ProviderCo
 function createHarness(options: {
   claudePatch?: Partial<ProviderConfigSummary>
   codexPatch?: Partial<ProviderConfigSummary>
+  grokPatch?: Partial<ProviderConfigSummary>
   switchSource?: ToolsApi['switchSource']
   repairHooks?: ToolsApi['repairHooks']
   configureManaged?: ToolsApi['configureManaged']
@@ -75,7 +77,7 @@ function createHarness(options: {
     claude: providerSummary(options.claudePatch),
     codex: providerSummary({ model: 'gpt-5.5', ...options.codexPatch }),
     gemini: providerSummary(),
-    grok: providerSummary(),
+    grok: providerSummary({ model: 'grok-4', ...options.grokPatch }),
   }
 
   const toolbox = {
@@ -241,6 +243,49 @@ describe('useToolAccountActions account epoch and mount guards', () => {
 
     expect(harness.toasts).toEqual([])
     expect(harness.getRefreshConfigCount()).toBe(0)
+  })
+
+  it.each(['oidc', null])('repairs only Grok using the original source (%s)', async (grokLoginMode) => {
+    const official = vi.fn<ToolsApi['official']>().mockResolvedValue({ backups: ['backup'], files: ['config.toml'] })
+    const configureManaged = vi.fn<ToolsApi['configureManaged']>().mockResolvedValue({ configured: ['grok'], failed: [] })
+    const harness = createHarness({
+      grokPatch: { configBroken: true, grokLoginMode, hasApiKey: false, actualBaseUrl: '', matchesRelay: false, configurationOwnership: 'missing' },
+      official, configureManaged,
+    })
+    await expect(harness.actions.repairBrokenToolConfig('grok')).resolves.toBe(true)
+    expect(official.mock.calls).toEqual(grokLoginMode ? [['grok', 'repair']] : [])
+    expect(configureManaged.mock.calls).toEqual(grokLoginMode ? [] : [['grok', 'grok-4', 'repair']])
+    expect(harness.settled).toEqual(['grok'])
+    expect(harness.getRefreshCount()).toBe(1)
+  })
+
+  it('keeps the Grok login selected in the repair dialog even without an email address', () => {
+    const blank = providerSummary({ hasApiKey: false, actualBaseUrl: '', matchesRelay: false, configurationOwnership: 'missing' })
+    const grok = { ...blank, configBroken: true, grokLoginMode: 'api_key' }
+    const noop = () => undefined
+    const markup = renderToStaticMarkup(<ConfigDialog tool="grok" signedIn={false} api={{} as ToolsApi}
+      config={{ workspace: '', providers: { claude: blank, codex: blank, gemini: blank, grok } }}
+      onClose={noop} onRepair={noop} onRefresh={async () => undefined} onSaved={noop} onLogin={noop} onKeys={noop} onHelp={noop} />)
+    expect(markup).toContain('data-testid="tool-broken-config-note"')
+    expect(markup).toContain('data-testid="tool-repair-config"')
+    expect(markup).not.toContain('data-testid="tool-foreign-key-note"')
+    expect(markup).toMatch(/aria-checked="true"[^>]*data-testid="tool-source-official"/)
+    expect(markup).toContain('已登录')
+    expect(markup).not.toContain('尚未登录')
+  })
+
+  it('does not fall back to a managed key after a failed Grok backup', async () => {
+    const official = vi.fn<ToolsApi['official']>().mockRejectedValue(new Error('备份失败'))
+    const configureManaged = vi.fn<ToolsApi['configureManaged']>()
+    const harness = createHarness({
+      grokPatch: { configBroken: true, grokLoginMode: 'oidc', hasApiKey: false, actualBaseUrl: '', matchesRelay: false, configurationOwnership: 'missing' },
+      official, configureManaged,
+    })
+    await expect(harness.actions.repairBrokenToolConfig('grok')).rejects.toThrow('备份失败')
+    expect(official.mock.calls).toEqual([['grok', 'repair']])
+    expect(configureManaged).not.toHaveBeenCalled()
+    expect(harness.settled).toEqual([])
+    expect(harness.toasts).toEqual([])
   })
 
   it('returns false from repairBrokenToolConfig and preserves markers when the account changes mid-flight', async () => {

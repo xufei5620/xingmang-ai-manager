@@ -74,6 +74,21 @@ describe('account tool setup service', () => {
     f.setup.dispose()
   })
 
+  it.each([true, false])('does not mark a damaged Grok ready or try to replace it on login (official %s)', async (official) => {
+    const f = fixture()
+    f.installed.add('grok')
+    if (official) f.official.push('grok')
+    f.configs.grok = { ...summary('missing'), exists: true, configBroken: true, grokLoginMode: official ? 'oidc' : null }
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    expect(f.written).not.toContain('a:grok')
+    expect(await f.setup.whenReady('grok')).toMatchObject({ status: 'needs-attention', reason: expect.stringMatching(/配置.*账号来源/), action: 'switch-source' })
+    f.configs.grok = summary('account')
+    expect(await f.setup.whenReady('grok')).toEqual({ status: 'ready' })
+    f.setup.dispose()
+  })
+
   it('stays silent until the new interface starts it', async () => {
     const f = fixture()
     f.setup.bind(f.ports)

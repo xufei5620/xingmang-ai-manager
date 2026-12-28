@@ -33,7 +33,7 @@ export function createHostOperations(options: IpcRegistrationOptions, accountSes
     },
   })
   // 换线路要的备份和密钥核对、自动写密钥、Antigravity 跟账号，也是在这几个登记的时候接上的。
-  const disposers = [registerConfigHandlers(context)]
+  const disposers = [registerConfigHandlers(context, 'agents')]
   registerExternalClientHandlers(context)
   disposers.push(registerAntigravityHandlers(context, registerLaunchHandlers(context)))
   registerToolHandlers(context)

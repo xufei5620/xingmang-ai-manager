@@ -3,7 +3,7 @@
 import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityStatus } from '../antigravity-service'
 import type { AccountSourceSwitchResult } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
-import { configReadFailure } from '../account-tool-setup-plan'
+import { configReadFailure, configRepairAttention, configRepairIssue } from '../account-tool-setup-plan'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
@@ -648,7 +648,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (!model) return refused('CREDENTIAL_NOT_SAVED', `该 API Key 没有适用于 ${agentTools[id].name} 的模型。`)
       // 核对时账号换了，这把是给上一个账号那边填的，不能写到新账号名下。
       if (!account.isCurrent()) return refused('CREDENTIAL_NOT_SAVED', '账号已更换，请重新填写。')
-      await deps.operations.run('config:save', [{ provider, apiKey, model, mode: 'merge' }], silent)
+      const mode = configRepairIssue(facts.config?.providers[provider]) ? 'repair' : 'merge'
+      await deps.operations.run('config:save', [{ provider, apiKey, model, mode }], silent)
       await markRunning(provider)
       return accepted
     } catch (error) {
@@ -681,6 +682,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   /** 只给这一次的决定。等工具打开成功，才记住沿用过期密钥。 */
   async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<'ready' | 'keep' | 'cancel'> {
     if (facts.config?.providers[provider]?.configReadFailed) throw new Error(configReadFailure.reason)
+    const repair = configRepairAttention(facts.config?.providers[provider])
+    if (repair) throw new Error(repair.reason)
     const setup = deps.system.toolSetup
     if (!setup) return 'ready'
     let readiness = await setup.whenReady(provider)
@@ -709,6 +712,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       assertSameAccount()
     }
     if (readiness.status === 'ready') return 'ready'
+    if (readiness.blockLaunch) throw new Error(readiness.reason)
     // 客户自己接的、用官方登录的照样能打开，只拦真的什么账号都没有的。
     const config = facts.config?.providers[provider]
     if (config?.hasApiKey || config?.officialLoginPresent) return readiness.action === 'confirm-key' ? 'keep' : 'ready'
@@ -937,7 +941,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
       const provider = configProvider(toolId)
       if (provider && facts.config?.providers[provider]?.configReadFailed) return refused('READ_FAILED', configReadFailure.reason, true)
-      if (currentSource(toolId, facts) === source) return accepted
+      if (currentSource(toolId, facts) === source && !(provider && configRepairIssue(facts.config?.providers[provider]))) return accepted
       return change(toolId, '账号未能切换。', () => changeSource(toolId, source))
     },
     async saveOwnKey({ toolId, ownApiKey }) {
