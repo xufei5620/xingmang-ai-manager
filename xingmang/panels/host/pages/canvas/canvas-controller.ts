@@ -623,7 +623,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     },
     async saveTemplate() {
       const current = session
-      if (!current || current.isEmpty()) return notify({ text: '先在画布里放点内容，再保存为模板。' })
+      if (!current || current.read().history.present.nodes.length === 0) return notify({ text: '先在画布里放点内容，再保存为模板。' })
       const projectId = await current.save()
       if (!projectId) return current.read().saveProblem === 'changed-elsewhere' ? notify({ text: saveApartFirst('再保存为模板') }) : explainUnsaved(current)
       await load((latest) => latest.saveTemplate({ projectId, name: current.read().name }), () => notify({ text: '已保存为模板' }))
@@ -680,11 +680,14 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       let retryOutputId = unclear ? earlier?.outputId : undefined
       const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: '上一次的结果还没核对清楚。', retryable: false } } as const
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
+      const followPrompt = current.capturePrompt(prompt)
       await pay(
         // 先存画布也算在「正在提交」里：存得慢的时候再点一下，不能变成两次。
         async (latest, ticket) => {
           // 那一次的记录不在手上，主进程认不出是重做，也就不会先问：在这里问过客户再发。
           if (unclear && !retryOutputId && !ticket.startNew) return unresolved
+          // 主进程把请求编号用作生成编号。先随画布存下，错过回话也能从记录里认出结果。
+          followPrompt(ticket.clientRequestId)
           const projectId = await current.save()
           if (!projectId) {
             const customerMessage = current.read().saveProblem === 'changed-elsewhere' ? saveApartFirst('再生成') : '画布没有存上，先不生成。请看看硬盘空间，再试一次。'
@@ -703,7 +706,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const current = session
       const found = current?.findTurn(nodeId)
       if (!current || !found) return notify({ text: '没有找到上次的描述，请重新写一句再生成。' })
-      await pay(repeat(found.turn, 1, found.outputId), (turn) => current.retryNode(nodeId, turn))
+      await pay(repeat(found.turn, 1, found.outputId), (turn) => current.retryNode(nodeId, found.turn.turnId, turn))
     },
     async checkNode(nodeId: string) {
       const current = session

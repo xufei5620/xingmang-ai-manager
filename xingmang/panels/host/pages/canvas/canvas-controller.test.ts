@@ -1153,6 +1153,162 @@ describe('canvas controller, paid work on a board', () => {
     return { ...opened, projectId }
   }
 
+  async function reopenBoard(fake: ReturnType<typeof createFakeCanvas>, projectId: string) {
+    const next = createCanvasController({ notify: vi.fn() })
+    next.connect(fake.service)
+    await settleWork()
+    next.board.open(projectId)
+    await settleWork()
+    return next
+  }
+
+  it('flushes board prompt drafts on leaving and restores the right one even with no nodes', async () => {
+    const { fake, controller, projectId, disconnect } = await openWithBoard()
+    controller.board.setPrompt('  画到一半 ☕  ')
+    controller.board.create()
+    controller.board.setPrompt('另一张')
+    expect(controller.countUnsaved()).toBe(2)
+    disconnect()
+    await controller.saveAll()
+    const other = controller.getState().board!.projectId!
+    expect(other).toBeDefined()
+    expect(other).not.toBe(projectId)
+    const next = await reopenBoard(fake, other)
+    expect(next.getState().board?.prompt).toBe('另一张')
+    next.board.open(projectId)
+    await settleWork()
+    expect(next.getState().board?.prompt).toBe('  画到一半 ☕  ')
+    next.board.setPrompt('')
+    await next.saveAll()
+    expect(fake.snapshot(projectId).document).toEqual({ nodes: [], edges: [] })
+    next.board.open(other)
+    expect(next.getState().board?.prompt).toBe('另一张')
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
+  it('keeps the prompt while a board generation is running or fails and clears it only on success', async () => {
+    const { fake, controller, projectId, disconnect } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    fake.settle(fake.turns[0].turnId, { status: 'failed' })
+    await settleWork()
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    disconnect()
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.prompt).toBe(draw.prompt)
+    await next.board.generate({ ...draw, linkedTexts: ['雪地'] })
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'coffee' })
+    expect(next.getState().board?.prompt).toBe('')
+    await next.saveAll()
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('promptDraft')
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a board prompt when only part of the requested batch succeeds', async () => {
+    const { fake, controller, projectId } = await openWithBoard()
+    controller.select('image', { ...controller.getState().selections.image, amount: 2 })
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    const [{ turnId, outputs }] = fake.turns
+    expect(outputs).toHaveLength(2)
+    fake.settle(turnId, { status: 'done', assetId: 'first' })
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    fake.settle(turnId, { status: 'failed' }, 1)
+    await controller.saveAll()
+    expect(fake.snapshot(projectId).document.promptDraft?.text).toBe(draw.prompt)
+  })
+
+  it('clears the submitted prompt when a completed turn is first seen after reopening', async () => {
+    const { fake, controller, projectId, disconnect } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    await controller.saveAll()
+    const { turnId } = fake.turns[0]
+    expect(fake.snapshot(projectId).document).toMatchObject({ promptDraft: { text: draw.prompt, turnId } })
+    disconnect()
+    fake.settle(turnId, { status: 'done', assetId: 'coffee' })
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.prompt).toBe('')
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('promptDraft')
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+  })
+
+  it('does not clear retyped text or a different board when a late result arrives', async () => {
+    const { fake, controller, projectId, disconnect } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    const request = controller.board.generate(draw)
+    controller.board.setPrompt('')
+    controller.board.setPrompt(draw.prompt)
+    await request
+    controller.board.create()
+    controller.board.setPrompt('第二张')
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'coffee' })
+    expect(controller.getState().board?.prompt).toBe('第二张')
+    await controller.saveAll()
+    disconnect()
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.prompt).toBe(draw.prompt)
+  })
+
+  it('clears just the submitted draft even if the picture beats the registration reply', async () => {
+    const { fake, controller } = await openWithBoard()
+    const answer = fake.service.generateImages.getMockImplementation()!
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      const result = await answer(input)
+      fake.settle(input.clientRequestId, { status: 'done', assetId: 'early' })
+      return result
+    })
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    expect(controller.getState().board?.prompt).toBe('')
+  })
+
+  it('keeps a prompt when registration is refused and follows the matching retry to completion', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('WRITE_FAILED', '没有存上'))
+    await controller.board.generate(draw)
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed' })
+    await controller.board.retryNode(nodes()[0].id)
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'coffee' })
+    expect(controller.getState().board?.prompt).toBe('')
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(3)
+  })
+
+  it('matches a finished generation even if the window missed its registration reply', async () => {
+    const { fake, controller, projectId, disconnect } = await openWithBoard()
+    const answer = fake.service.generateImages.getMockImplementation()!
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      await answer(input)
+      throw new Error('no reply')
+    })
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    disconnect()
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'coffee' })
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.prompt).toBe('')
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+  })
+
+  it('does not create an empty template or a blank project for a discarded prompt', async () => {
+    const { fake, controller } = await open()
+    controller.board.create()
+    controller.board.setPrompt('待定')
+    await controller.board.saveTemplate()
+    expect(fake.service.saveTemplate).not.toHaveBeenCalled()
+    controller.board.setPrompt('')
+    await settleWork()
+    await controller.saveAll()
+    expect(controller.countUnsaved()).toBe(0)
+    expect(fake.projects.size).toBe(0)
+  })
+
   it('sends one request for one click, however often it is pressed while registering', async () => {
     const { fake, controller, nodes, projectId } = await openWithBoard()
     await Promise.all([controller.board.generate(draw), controller.board.generate(draw)])

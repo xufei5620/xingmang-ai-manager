@@ -122,7 +122,7 @@ export function createCanvasBoardStore(options: { readonly shelf: CanvasShelf; n
       if (!isCanvasProjectName(name) || !isCanvasBoardDocument(document)) throw new CanvasFailure('WRITE_FAILED', canvasMessages.writeFailed)
       const createdAt = timestamp()
       const project: StoredCanvasProject = {
-        version: 1, projectId: randomUUID(), revision: 1, name, createdAt, updatedAt: createdAt, deletedAt: null,
+        version: document.promptDraft ? 2 : 1, projectId: randomUUID(), revision: 1, name, createdAt, updatedAt: createdAt, deletedAt: null,
         classicId: classicId ?? null, document,
       }
       await writeKeptJson(filePath(root, project.projectId), project, format(project.projectId), folder.assertCurrent)
@@ -164,7 +164,7 @@ export function createCanvasBoardStore(options: { readonly shelf: CanvasShelf; n
       return change(folder, projectId, (project) => {
         live({ project, fromBackup: false })
         if (canvasRevision(project.document) !== baseRevision) throw new CanvasFailure('CHANGED_ELSEWHERE', canvasMessages.projectChanged)
-        return { document }
+        return { document, version: document.promptDraft ? 2 : 1 }
       })
     },
     rename: (folder: CanvasFolder, projectId: string, name: string) => change(folder, projectId, (project) => {

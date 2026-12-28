@@ -45,6 +45,35 @@ describe('canvas board store', () => {
     expect((await again.list(folder)).map((entry) => entry.state)).toEqual(['ready', 'ready'])
   })
 
+  it('round-trips a board prompt only in its account and omits it from copies and cleared boards', async () => {
+    const { fixture, folder, store } = await opened()
+    const { projectId } = await store.create(folder, '海报', empty)
+    const document = { ...empty, promptDraft: { text: '  星光 🌃  ', turnId: randomUUID() } }
+    await store.save(folder, projectId, canvasRevision(empty), document)
+    const readVersion = () => JSON.parse(fs.readFileSync(projectFile(fixture, projectId), 'utf8')).version
+    expect(readVersion()).toBe(2)
+    expect((await store.duplicate(folder, projectId)).document).toEqual(empty)
+    await fixture.switchAccount(8)
+    expect(await store.list(fixture.folder())).toEqual([])
+    await expect(store.open(fixture.folder(), projectId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await fixture.switchAccount(7)
+    const back = fixture.folder()
+    expect((await store.open(back, projectId)).project.document).toEqual(document)
+    await expect(store.save(back, projectId, canvasRevision(empty), empty)).rejects.toMatchObject({ code: 'CHANGED_ELSEWHERE' })
+    await store.save(back, projectId, canvasRevision(document), empty)
+    expect(readVersion()).toBe(1)
+    expect((await store.open(back, projectId)).project.document).toEqual(empty)
+  })
+
+  it('accepts only a bounded board prompt and an optional turn id', () => {
+    const valid = (promptDraft: unknown) => isCanvasBoardDocument({ ...empty, promptDraft })
+    expect(valid({ text: '字'.repeat(8000) })).toBe(true)
+    expect(valid({ text: '一杯茶', turnId: randomUUID() })).toBe(true)
+    for (const bad of [null, '', {}, { text: '' }, { text: 'a\0b' }, { text: '字'.repeat(8001) }, { text: 'a', turnId: 'test' }, { text: 'a', other: true }]) {
+      expect(valid(bad)).toBe(false)
+    }
+  })
+
   it('refuses to save over a newer copy and leaves that copy alone', async () => {
     const { folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', empty)

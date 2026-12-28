@@ -89,6 +89,8 @@ export interface CanvasBoardEdge {
 export interface CanvasBoardDocument {
   readonly nodes: readonly CanvasBoardNode[]
   readonly edges: readonly CanvasBoardEdge[]
+  /** 这张画布底部还没用完的描述。登记了生成也先留着，收到这一轮的结果再清。 */
+  readonly promptDraft?: { readonly text: string; readonly turnId?: string }
 }
 
 export interface CanvasProjectSummary {

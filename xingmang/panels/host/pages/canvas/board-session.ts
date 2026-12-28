@@ -53,6 +53,8 @@ export interface BoardSession {
   saveFailure(): string | undefined
   update(change: (history: BoardHistory) => BoardHistory): void
   setPrompt(prompt: string): void
+  /** 点生成时认准手上这份草稿，真的要发了才记下这一轮。 */
+  capturePrompt(prompt: string): (turnId: string) => void
   rename(name: string): Promise<string | null>
   /** 现在就存，等它存完。交回画布编号；没存上回 null。 */
   save(): Promise<string | null>
@@ -66,7 +68,7 @@ export interface BoardSession {
   place(placement: Omit<PicturePlacement, 'pictures'> & { readonly pictures: readonly NewPicture[] }): number
   /** 登记好的一轮放上画布：每张图一格。交回有几张放不下。 */
   placeTurn(turn: CanvasTurn, placement: Omit<PicturePlacement, 'pictures'>, ratio: string | undefined): number
-  retryNode(nodeId: string, turn: CanvasTurn): void
+  retryNode(nodeId: string, previousTurnId: string, turn: CanvasTurn): void
   applyTurn(turn: CanvasTurn): void
   /** 手上的几轮。 */
   turns(): readonly CanvasTurn[]
@@ -85,8 +87,9 @@ export interface BoardSession {
  * 还没存过的先叫 `draftName`，存的时候由主进程取一个不重的名字。
  */
 export function createBoardSession(options: BoardSessionOptions, draftName: string, opened?: CanvasProjectSnapshot): BoardSession {
+  let promptDraft = opened?.document.promptDraft
   let snapshot: BoardSnapshot = {
-    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? draftName, prompt: '',
+    key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? draftName, prompt: promptDraft?.text ?? '',
     history: startHistory(opened ? toBoardDocument(opened.document) : emptyBoard),
   }
   let revision = opened?.revision ?? 0
@@ -104,7 +107,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   let turns: readonly CanvasTurn[] = []
 
   function isEmpty(): boolean {
-    return snapshot.projectId === undefined && snapshot.history.present.nodes.length === 0
+    return snapshot.projectId === undefined && snapshot.history.present.nodes.length === 0 && !promptDraft
   }
 
   function set(change: Partial<BoardSnapshot>): void {
@@ -115,6 +118,18 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   function schedule(): void {
     dirty = true
     if (timer === undefined && !closed) timer = setTimeout(() => void save(), saveDelay)
+  }
+
+  function setPrompt(text: string): void {
+    if (text === snapshot.prompt) return
+    promptDraft = text ? { text } : undefined
+    // 在空白新画布上打了几个字又删掉，别为它建空文件。
+    if (isEmpty()) {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = undefined
+      dirty = false
+    } else schedule()
+    set({ prompt: text })
   }
 
   function enqueue<T>(work: () => Promise<T>): Promise<T> {
@@ -161,7 +176,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     // 主进程写之前那一刻按内容对。
     dirty = false
     writing = true
-    const document = savedDocument(snapshot.history.present)
+    const document = { ...savedDocument(snapshot.history.present), ...(promptDraft ? { promptDraft } : {}) }
     const saved = await ask(() => options.api().saveProject({ projectId, baseRevision: revision, document }))
     writing = false
     if (saved.ok) {
@@ -213,7 +228,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
       noteFailure(found)
       return
     }
-    if (found === 'missing' && snapshot.history.present.nodes.length > 0) dirty = true
+    if (found === 'missing' && (snapshot.history.present.nodes.length > 0 || promptDraft)) dirty = true
     if (dirty) await writeOnce()
   }
 
@@ -275,6 +290,8 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
 
   function applyTurn(turn: CanvasTurn): void {
     turns = putTurn(turns, turn)
+    // 登记成功不代表出图成功。切走后才完成的，重开时也只认草稿自己那一轮。
+    if (promptDraft?.turnId === turn.turnId && turn.outputs.length > 0 && turn.outputs.every((output) => output.status === 'done')) setPrompt('')
     for (const output of turn.outputs) {
       const node = findOperationNode(snapshot.history, output.outputId)
       if (node) applyTo(node, toNodeResult(output))
@@ -287,7 +304,17 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     isUnsaved: () => !closed && !isEmpty() && (dirty || writing),
     saveFailure: () => failure,
     update: (change) => update(change),
-    setPrompt: (prompt) => set({ prompt }),
+    setPrompt,
+    capturePrompt(prompt) {
+      // 等确认时可能已经改过，删了再写成同一句也算新稿。确认重新生成时会换一个编号。
+      let submitted = promptDraft
+      return (turnId) => {
+        if (!submitted || submitted !== promptDraft || !prompt || submitted.text.trim() !== prompt) return
+        promptDraft = { text: submitted.text, turnId }
+        submitted = promptDraft
+        schedule()
+      }
+    },
     async rename(name) {
       if (!await save()) return '没有存上，名字没有改，请稍后再试。'
       return enqueue(async () => {
@@ -321,9 +348,13 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
       void save()
       return left
     },
-    retryNode(nodeId, turn) {
+    retryNode(nodeId, previousTurnId, turn) {
       const [output] = turn.outputs
       if (!output) return
+      if (promptDraft?.turnId === previousTurnId) {
+        promptDraft = { text: promptDraft.text, turnId: turn.turnId }
+        schedule()
+      }
       update((history) => applyResult(history, nodeId, { state: 'running', charge: undefined, unsaved: undefined, operationId: output.outputId }))
       applyTurn(turns.find(({ turnId }) => turnId === turn.turnId) ?? turn)
       void save()
