@@ -57,7 +57,9 @@ const worked = new Set<string>()
 let release: () => void = () => undefined
 /** Claude Code 装着但开不了。 */
 const claudeDown = new URLSearchParams(location.search).has('claude-down')
-const released = new URLSearchParams(location.search).has('slow') ? new Promise<void>((resolve) => { release = resolve }) : Promise.resolve()
+const slowRead = new URLSearchParams(location.search).has('slow')
+const slowAssign = new URLSearchParams(location.search).has('slow-assign')
+const released = slowRead || slowAssign ? new Promise<void>((resolve) => { release = resolve }) : Promise.resolve()
 
 function ok<T>(data: T) {
   return { ok: true, data } as const
@@ -147,7 +149,7 @@ function emitChat(event: ChatDomainEvent) {
 
 const coding: CodingApi = {
   getWorkspace: async () => {
-    await released
+    if (slowRead) await released
     return ok(structuredClone({ projects: saved.projects, tasks: saved.tasks }))
   },
   addProject: async () => {
@@ -216,6 +218,7 @@ const coding: CodingApi = {
     return ok(saved.tasks.find((task) => task.taskId === taskId)!)
   },
   assignTask: async ({ taskId, providerId }) => {
+    if (slowAssign) await released
     const task = saved.tasks.find((candidate) => candidate.taskId === taskId)!
     const conversationId = create(task.projectId, providerId, task.title)
     saved.tasks = saved.tasks.map((candidate) => candidate === task ? { ...task, state: 'running', providerId, conversationId } : candidate)

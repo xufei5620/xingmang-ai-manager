@@ -64,6 +64,7 @@ interface Session {
   /** 对话服务已经认得的。true 是以前开的、这次接回来的。 */
   readonly opened: Map<string, boolean>
   readonly reads: Map<string, ChangesRead>
+  readonly assigning: Map<string, Promise<StoredConversation>>
   version: number
   savedVersion: number
   saving: Promise<void>
@@ -151,7 +152,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       return session
     }
     session = {
-      owner: { siteId, userId }, account, data: null, loading: null, opened: new Map(), reads: new Map(),
+      owner: { siteId, userId }, account, data: null, loading: null, opened: new Map(), reads: new Map(), assigning: new Map(),
       version: 0, savedVersion: 0, saving: Promise.resolve(), choosing: false,
     }
     return session
@@ -280,7 +281,8 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     emit(target)
   }
 
-  async function startConversation(target: Session, project: StoredProject, providerId: CodeWorkbenchProviderId, title?: string): Promise<StoredConversation> {
+  async function startConversation(target: Session, project: StoredProject, providerId: CodeWorkbenchProviderId, task?: StoredTask): Promise<StoredConversation> {
+    const title = task ? deriveTitle(task.title) ?? undefined : undefined
     // 对话服务不替客户定权限：客户在首页定过的用那一个，没定过的用这个工具最稳妥的一档，开出来以后格子里能改。
     const options = await chat.getProviderOptions({ providerId })
     if (!options.ok) refuseChat(options.error)
@@ -304,6 +306,8 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     project.conversations.push(conversation)
     project.lastUsedAt = time
     target.opened.set(conversationId, false)
+    // 对话和任务一起保存、通知，不能让界面先看到一段没有任务的对话，也不能改掉等待期间勾上的完成状态。
+    if (task) Object.assign(task, { providerId, conversationId, updatedAt: time })
     // 对话已经开好了，写不进文件也照样能用，下一次改动会再写。
     touch(target)
     emit(target)
@@ -565,10 +569,18 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     assignTask: ({ taskId, providerId }) => using(async (data, target) => {
       const task = findTask(data, taskId)
       const { projectId } = task
-      const { conversationId } = await startConversation(target, findProject(data, projectId), providerId, deriveTitle(task.title) ?? undefined)
-      Object.assign(task, { providerId, conversationId, done: false, updatedAt: now() })
-      touch(target)
-      emit(target)
+      const project = findProject(data, projectId)
+      // 迟到的指派不能再开一段，也不能把旧对话当成新开的交给界面填草稿。
+      if (task.done || task.conversationId !== undefined) {
+        const customerMessage = task.done ? '该任务已完成。' : '该任务已指派，请查看已有对话。'
+        throw new Refusal({ code: 'OPEN_FAILED', customerMessage, retryable: false })
+      }
+      let opening = target.assigning.get(taskId)
+      if (!opening) {
+        opening = startConversation(target, project, providerId, task).finally(() => target.assigning.delete(taskId))
+        target.assigning.set(taskId, opening)
+      }
+      const { conversationId } = await opening
       return { projectId, conversationId }
     }),
 

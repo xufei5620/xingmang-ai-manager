@@ -13,6 +13,7 @@ import type { CodeTask, CodeTool, CodeToolId } from './types'
 
 export interface TasksPageProps extends CodeFrameProps {
   tasks: ReadonlyArray<CodeTask>
+  assigning?: ReadonlySet<string>
   projectId?: string
   onProjectChange(projectId: string): void
   onAddFolder(): void
@@ -91,7 +92,9 @@ export function TasksPage(props: TasksPageProps) {
                       {state === 'running' && tool && <span className="tool"><ToolMark logo={tool.logo} size={26} />{tool.name}</span>}
                       {done && <time>{task.timeLabel}</time>}
                       {state === 'running' && <Button className="code-assign" onClick={() => props.onOpenTask(task.id)}>查看</Button>}
-                      {state === 'todo' && <AssignButton task={task} tools={tools} onAssign={(toolId) => props.onAssign(task.id, toolId)} />}
+                      {state === 'todo' && (props.assigning?.has(task.id)
+                        ? <Button className="code-assign" disabled aria-busy="true" aria-label={`指派中：${task.title}`}>指派中</Button>
+                        : <AssignButton task={task} tools={tools} onAssign={(toolId) => props.onAssign(task.id, toolId)} />)}
                     </div>
                   )
                 })}

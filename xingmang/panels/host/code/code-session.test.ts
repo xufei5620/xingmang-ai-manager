@@ -177,6 +177,72 @@ describe('coding page session', () => {
     expect(chat.retry).toHaveBeenCalledTimes(1)
   })
 
+  it('assigns once per task until its draft opens, without blocking other tasks', async () => {
+    const { session, api, chat } = createFixture({
+      projects: [project('shop')], tasks: ['a', 'b'].map((taskId) => ({ taskId, projectId: 'shop', title: taskId, state: 'todo', updatedAt: time })),
+    })
+    vi.mocked(api.assignTask).mockImplementation(async ({ taskId }) => ok({ projectId: 'shop', conversationId: taskId }))
+    let finish!: () => void
+    vi.mocked(api.openConversation).mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(ok({ resumed: false })) }))
+    session.connect(api)
+    await settle()
+    const first = session.assignTask('a', 'claude')
+    const second = session.assignTask('a', 'codex')
+    const other = session.assignTask('b', 'codex')
+    await settle()
+    const whileOpening = session.assignTask('a', 'claude')
+    finish()
+    await Promise.all([first, second, other, whileOpening])
+    expect(api.assignTask).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(api.assignTask).mock.calls).toEqual([[{ taskId: 'a', providerId: 'claude' }], [{ taskId: 'b', providerId: 'codex' }]])
+    expect(await second).toBeUndefined()
+    expect(await whileOpening).toBeUndefined()
+    expect(chat.setText.mock.calls).toEqual([['b', 'b'], ['a', 'a']])
+    expect(chat.say).not.toHaveBeenCalled()
+  })
+
+  it('lets a failed assignment be retried but ignores stale clicks on completed or assigned tasks', async () => {
+    const task = { taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo' as const, updatedAt: time }
+    const projects = [project('shop')]
+    const { session, api, emit, notify } = createFixture({ projects, tasks: [task] })
+    session.connect(api)
+    await settle()
+    vi.mocked(api.assignTask).mockResolvedValueOnce(refused('SAVE_FAILED', '保存失败'))
+    expect(await session.assignTask('t1', 'claude')).toBeUndefined()
+    expect(notify).toHaveBeenCalledExactlyOnceWith('保存失败')
+    expect(await session.assignTask('t1', 'claude')).toBe('shop')
+    for (const state of ['done', 'running'] as const) {
+      emit({ projects, tasks: [{ ...task, state, conversationId: 'fresh', providerId: 'claude' }] })
+      expect(await session.assignTask('t1', 'codex')).toBeUndefined()
+    }
+    expect(api.assignTask).toHaveBeenCalledTimes(2)
+  })
+
+  it('drops an assignment reply from the previous sign-in without unlocking the new one', async () => {
+    const { session, api, chat, notify } = createFixture({
+      projects: [project('shop')], tasks: [{ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }],
+    })
+    const replies: Array<(conversationId: string) => void> = []
+    vi.mocked(api.assignTask).mockImplementation(() => new Promise((resolve) => {
+      replies.push((conversationId) => resolve(ok({ projectId: 'shop', conversationId })))
+    }))
+    const disconnect = session.connect(api)
+    await settle()
+    const old = session.assignTask('t1', 'claude')
+    disconnect()
+    session.connect({ ...api })
+    await settle()
+    const current = session.assignTask('t1', 'codex')
+    replies[0]('old')
+    expect(await old).toBeUndefined()
+    expect(session.getState().assigning.has('t1')).toBe(true)
+    replies[1]('new')
+    expect(await current).toBe('shop')
+    expect(session.getState().assigning.size).toBe(0)
+    expect(chat.setText).toHaveBeenCalledExactlyOnceWith('new', '改首页颜色')
+    expect(notify).not.toHaveBeenCalled()
+  })
+
   it('writes an assigned task into the composer without sending it', async () => {
     const { session, api, chat, layout } = createFixture({
       projects: [project('shop')], tasks: [{ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }],

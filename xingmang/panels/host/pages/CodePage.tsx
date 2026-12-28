@@ -230,6 +230,7 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
       <TasksPage
         {...frame}
         tasks={toCodeTasks(snapshot, now)}
+        assigning={state.assigning}
         projectId={projectId}
         onProjectChange={setChosenProjectId}
         onAddFolder={() => void addFolder()}
