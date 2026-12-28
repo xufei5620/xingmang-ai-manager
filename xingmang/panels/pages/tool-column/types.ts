@@ -1,0 +1,87 @@
+import type { MarkStatus } from '../../ui/marks'
+import type { ProviderLogoName } from '../../ui/ProviderLogo'
+
+export interface ColumnTool {
+  id: string
+  name: string
+  logo: ProviderLogoName
+  /** 这个工具里最急的一件，换工具的菜单里看得到。 */
+  status?: MarkStatus
+}
+
+export interface ToolConversation {
+  id: string
+  title: string
+  status?: MarkStatus
+  /** 正在原版里开着。读不到就不给，不猜。 */
+  openInNativeApp?: boolean
+  /** 有新回答，还没点开看过。 */
+  unread?: boolean
+  updatedAt: string
+  /** 在哪个文件夹里。没选文件夹的不给。 */
+  projectName?: string
+}
+
+export interface ToolProject {
+  id: string
+  name: string
+  /** 完整位置，停在这一行上时写出来。 */
+  path?: string
+  /** 没选文件夹的那些对话，不是真的文件夹，没有菜单。 */
+  loose?: boolean
+  /** 文件夹已经不在了。 */
+  missing?: boolean
+  pinned?: boolean
+  /** 最近用过的在前，可能还没读全。 */
+  conversations: ReadonlyArray<ToolConversation>
+  total: number
+  /** 正在读没读下来的那些。读不到就放下，界面上还能再点。 */
+  loadingRest?: boolean
+  /** 没读下来的那些里最急的一件。都读下来了就不用给。 */
+  status?: MarkStatus
+}
+
+export type ConversationOrder = 'project' | 'time'
+
+export type ToolConversations =
+  | { status: 'loading' }
+  | { status: 'failed' }
+  | {
+      status: 'ready'
+      /** 置顶的只在最上面列一次，下面不再重复。 */
+      pinned: ReadonlyArray<ToolConversation>
+      projects: ReadonlyArray<ToolProject>
+      /** 按时间排的，不分文件夹。 */
+      recent: ReadonlyArray<ToolConversation>
+      hasMoreRecent?: boolean
+    }
+
+/** 没给的那几样不显示，不留着点了没反应。 */
+export interface ToolColumnActions {
+  onSwitchTool(id: string): void
+  onStart(): void
+  onOpen(conversationId: string): void
+  onShowAll(): void
+  onReload(): void
+  onOrderChange(order: ConversationOrder): void
+  /** 每改一个字叫一次，空的就是不找了。结果从 `found` 传回来。 */
+  onSearch(text: string): void
+  onLoadMoreRecent?(): void
+  onOpenNativeApp?(): void
+  onRename?(id: string, title: string): void
+  onPin?(id: string, pinned: boolean): void
+  onOpenInNativeApp?(id: string): void
+  onExport?(id: string): void
+  /** 确认框由这一栏给，点了确认才叫。 */
+  onRemove?(id: string): void
+  /** 文件夹里还有没读下来的，点开“其余”时叫。 */
+  onLoadProject?(projectId: string): void
+  onStartInProject?(projectId: string): void
+  onOpenFolder?(projectId: string): void
+  /** 文件夹不在了，重新指一个。 */
+  onChooseFolder?(projectId: string): void
+  /** 只改显示的名字，不改电脑上的文件夹。 */
+  onRenameProject?(projectId: string, name: string): void
+  onPinProject?(projectId: string, pinned: boolean): void
+  onRemoveProject?(projectId: string): void
+}

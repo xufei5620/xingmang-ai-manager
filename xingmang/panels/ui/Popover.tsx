@@ -18,7 +18,7 @@ interface PopoverProps {
   width: number
   label: string
   compact?: boolean
-  /** 固定从左下角往上开，左侧栏的账号菜单和消息用。收成图标时开在图标右边。 */
+  /** 固定从左下角往上开，左侧栏的账号菜单用。收成图标时开在图标右边。 */
   fromSidebar?: 'expanded' | 'collapsed'
   onClose(): void
   children: ReactNode

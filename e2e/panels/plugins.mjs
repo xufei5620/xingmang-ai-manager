@@ -14,7 +14,9 @@ export default function register({ check, open }) {
         assert.equal(sideways <= 0, true, `${tab} @ ${viewport.width} scrolls sideways`)
       }
       const customize = await button(page, '自定义').boundingBox()
-      assert.equal(customize.x + customize.width < viewport.width - 100, true, `the button is under the window controls @ ${viewport.width}`)
+      // 窗口按钮在最上面单独一条里，页面自己的按钮要整个在它下面。
+      const strip = await page.locator('.xm-topbar').boundingBox()
+      assert.equal(customize.y >= strip.y + strip.height, true, `the button is under the window controls @ ${viewport.width}`)
     }
   })
 

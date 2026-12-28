@@ -119,9 +119,21 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
     await updater.download({ ignoreDiskSpace: false })
   }
 
+  /** 有没做完的活要先问客户；问着的时候又点，不再问第二遍。 */
+  let asking = false
+
   async function install(): Promise<void> {
-    if (hostOptions.confirmUpdateInstall && !await hostOptions.confirmUpdateInstall()) return
-    if (disposed || updater.getState().phase !== 'downloaded') return
+    if (asking) return
+    const { availableVersion } = updater.getState()
+    asking = true
+    try {
+      if (hostOptions.confirmUpdateInstall && !await hostOptions.confirmUpdateInstall()) return
+    } finally {
+      asking = false
+    }
+    // 答完时那一版可能已经撤回、换成了别的，客户答应的不是它。
+    const current = updater.getState()
+    if (disposed || current.phase !== 'downloaded' || current.availableVersion !== availableVersion) return
     updater.install()
   }
 

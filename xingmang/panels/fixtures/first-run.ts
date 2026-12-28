@@ -20,7 +20,7 @@ export interface FirstRunFixture {
 }
 
 export const deepseekTarget: InstallTarget = { id: 'deepseek', name: 'DeepSeek', logo: 'deepseek' }
-export const newAccount: SidebarAccount = { ...sidebarAccount, balance: '0.00', neverRecharged: true, unreadCount: 0 }
+export const newAccount: SidebarAccount = { ...sidebarAccount, balance: '0.00', neverRecharged: true }
 const rechargedAccount: SidebarAccount = { ...newAccount, balance: '100.00', neverRecharged: false }
 
 const sampleTask = '每周一汇总上周的订单、评价和同行价格，生成经营周报'

@@ -52,7 +52,6 @@ function InvitePreview({ data: { summary: initialSummary, ...page }, context }: 
 export default definePreviewPage<InvitePreviewData>({
   id: 'invite',
   place: 'main',
-  overHero: true,
   data: { summary: invitedSummary },
   scenarios: {
     邀请好友1_首页: {},

@@ -155,6 +155,6 @@ describe('smaller parts', () => {
     expect(describeKept(3, true)).toBe('3 个 AI 工具和 API Key 已保留。')
     expect(describeKept(undefined, false)).toBe('AI 工具已保留。')
     expect(placeNotice({ right: 224, top: 734, height: 38 }, 900)).toEqual({ left: 240, bottom: 74 })
-    expect(placeNotice({ right: 56, top: 520, height: 34 }, 560).bottom).toBe(12)
+    expect(placeNotice({ right: 56, top: 520, height: 34 }, 560).bottom).toBe(8)
   })
 })

@@ -305,9 +305,10 @@ describe('SignedOutShell', () => {
         platform="windows"
         theme="light"
         insideApp
-        overHero
         windowActions={windowActions}
         toast={{ key: 1, text: '已保存' }}
+        topBar={{}}
+        version={{ onOpen: () => undefined }}
         sidebar={{
           openFeatures: allFeatures,
           entries: sidebarEntries,
@@ -320,7 +321,6 @@ describe('SignedOutShell', () => {
           onRecharge: doNothing,
           onReloadBalance: doNothing,
           onOpenAccount: doNothing,
-          onOpenMessages: doNothing,
         }}
       >
         <div>工作区</div>
@@ -328,7 +328,7 @@ describe('SignedOutShell', () => {
     )
 
     expect(appHtml).toContain('class="xm-sidebar collapsed"')
-    expect(appHtml).toContain('<main class="xm-main wide over-hero">')
+    expect(appHtml).toContain('<main class="xm-main wide">')
     expect(appHtml).toContain('class="xm-overlay-root" data-collapsed="true"')
     expect(appHtml).not.toContain('data-signed-out')
   })
@@ -386,6 +386,8 @@ describe('SignedOutShell', () => {
         platform="windows"
         theme="light"
         windowActions={windowActions}
+        topBar={{}}
+        version={{ onOpen: () => undefined }}
         sidebar={{
           openFeatures: allFeatures,
           entries: sidebarEntries,
@@ -398,7 +400,6 @@ describe('SignedOutShell', () => {
           onRecharge: doNothing,
           onReloadBalance: doNothing,
           onOpenAccount: doNothing,
-          onOpenMessages: doNothing,
         }}
       >
         <div>首页</div>

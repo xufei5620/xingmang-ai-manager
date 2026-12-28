@@ -13,15 +13,19 @@
 @keyframes home-lantern { 0%, 100% { transform: rotate(-1.7deg); } 50% { transform: rotate(1.7deg); } }
 .home-weather { position: absolute; left: 0; top: 0; width: 100%; height: 560px; pointer-events: none; z-index: 3; }
 
-.xm-icon-button.home-background-button { position: absolute; right: 152px; top: 16px; z-index: 8; color: #fff; opacity: 0; filter: drop-shadow(0 1px 3px #0b2a5e80); }
+.xm-icon-button.home-background-button { position: absolute; right: 16px; top: 16px; z-index: 8; color: #fff; opacity: 0; filter: drop-shadow(0 1px 3px #0b2a5e80); }
 .home-background-button:hover { background: #fff3; }
 .xm-main:hover .home-background-button, .home-background-button:is(:focus-visible, [aria-expanded='true']) { opacity: 1; }
-[data-platform='macos'] .xm-icon-button.home-background-button { right: 16px; }
 
 /* 标题到顶上的距离跟着窗口高度变，884 高的主面板里正好 94 */
 .home-lead { position: relative; min-height: calc(var(--home-top) + 314px); padding: var(--home-top) 24px 28px; --home-top: round(clamp(44px, 10.6335cqb, 120px), 1px); }
 .home-lead h1 { height: 86px; text-align: center; font-size: 44px; letter-spacing: 1px; color: #fff; text-shadow: 0 2px 26px #0a2a6659; }
 .xm-app[data-theme='dark'] .home-lead h1 { text-shadow: 0 2px 24px #0a1430; }
+/* 矮窗口再放大页面，主面板只剩三百来高：标题收小，输入框和它下面的提示才都露得出来 */
+@container xm-main (max-height: 330px) {
+  .home-lead { --home-top: 18px; }
+  .home-lead h1 { height: 58px; font-size: 34px; }
+}
 
 .home-section { position: relative; padding: 0 24px; }
 .home-section + .home-section { margin-top: 32px; }

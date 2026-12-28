@@ -1,11 +1,4 @@
 .agents-page { position: absolute; inset: 0; }
-/* 窗口按钮浮在大图上时是白的，滚过大图以后换回平常的样子 */
-.xm-main:has(.agents-page) .xm-window-controls { background: #0c2a5847; border-radius: 11px; }
-.xm-main:has(.agents-page) .xm-window-controls button:not(:hover) { color: #fff; }
-.xm-main:has(.agents-page) .xm-window-controls button:not(.close):hover { background: #fff3; color: #fff; }
-.xm-main:has(.agents-page[data-scrolled='true']) .xm-window-controls { background: var(--panel); border-radius: 12px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
-.xm-main:has(.agents-page[data-scrolled='true']) .xm-window-controls button:not(.close:hover) { color: var(--ink-2); }
-.xm-main:has(.agents-page[data-scrolled='true']) .xm-window-controls button:not(.close):hover { background: var(--hover); }
 
 .agents-page > .xm-scroll > .xm-scroll-view > div { position: relative; }
 .agents-hero { position: absolute; left: 0; right: 0; top: 0; height: 300px; background-repeat: no-repeat; background-size: auto, max(1230px, 102.9cqi) auto; background-position: 0 0, -17px -74px; mask: linear-gradient(#000 46%, #0000 90%); }

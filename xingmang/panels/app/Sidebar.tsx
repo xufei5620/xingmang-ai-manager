@@ -7,16 +7,16 @@ import { Avatar } from '../ui/Avatar'
 import { AppTile } from '../ui/AppTile'
 import { classNames } from '../ui/class-names'
 import { Button, IconButton } from '../ui/controls'
+import { useDeliberateClick } from '../ui/deliberate-click'
 import { Icon } from '../ui/Icon'
 import { CountBadge } from '../ui/marks'
 import { formatBalance } from './balance'
 import { isPageOpen, type SidebarAppId } from './features'
 import { useSidebarTooltip } from './use-sidebar-tooltip'
-import type { SidebarApp, SidebarEntry, SidebarNotice, SidebarProps } from './types'
+import type { SidebarApp, SidebarEntry, SidebarNotice, SidebarProps, SidebarUpdate } from './types'
 
 interface SidebarRefs {
   accountRef?: RefObject<HTMLButtonElement | null>
-  messagesRef?: RefObject<HTMLButtonElement | null>
   /** “AI 智能体”那一行，升级提示的箭头要指着它。 */
   agentsRef?: RefObject<HTMLButtonElement | null>
 }
@@ -42,8 +42,19 @@ function Notice({ notice, collapsed, onAction }: { notice: SidebarNotice; collap
   )
 }
 
+/** 收成图标时只剩那个圆角方块，停上去写着是哪一版。它是自己冒出来的，刚出来那半秒的点击是冲着别处去的，不能把软件重启了。 */
+function UpdateRow({ update }: { update: SidebarUpdate }) {
+  const press = useDeliberateClick()
+  const label = `重启更新到 ${update.version}`
+  return (
+    <button type="button" className="xm-update" aria-label={label} data-tip={label} onClick={(event) => press(event, update.onRestart)}>
+      <span className="mark"><Icon name="refresh-cw" size={16} /></span><b>重启更新</b><small>{update.version}</small>
+    </button>
+  )
+}
+
 export function Sidebar(props: SidebarProps & SidebarRefs) {
-  const { openFeatures, account, activeId, collapsed, theme, notice, openPanel } = props
+  const { openFeatures, account, activeId, collapsed, theme, notice } = props
   const entries = props.entries.filter(({ id }) => isPageOpen(id, openFeatures))
   const apps = props.apps.filter(({ id }) => isPageOpen(id, openFeatures))
   const tooltip = useSidebarTooltip(collapsed)
@@ -58,7 +69,6 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   const countOf = (id: SidebarAppId) => props.counts?.[id] ?? 0
   const describeEntry = ({ id, label }: SidebarEntry | SidebarApp) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
   const needsRecharge = balanceLow || (account.balance !== null && account.neverRecharged)
-  const unread = account.unreadCount > 99 ? '99+' : String(account.unreadCount)
   return (
     <aside className={classNames('xm-sidebar', collapsed && 'collapsed')} {...tooltip.handlers}>
       <div className="xm-brand-row">
@@ -108,6 +118,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
       </div>
       <span className="xm-spacer" />
       {notice && <Notice notice={notice} collapsed={collapsed} onAction={props.onNoticeAction} />}
+      {props.update && <UpdateRow update={props.update} />}
       {openFeatures.has('agents') && (
         <button
           ref={props.agentsRef}
@@ -142,29 +153,13 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
           type="button"
           className="xm-nav-item account"
           aria-haspopup="menu"
-          aria-expanded={openPanel === 'account'}
+          aria-expanded={props.accountOpen ?? false}
           aria-label={`${account.name} 的账号`}
           data-tip={`${account.name} 的账号`}
           onClick={props.onOpenAccount}
         >
           <Avatar name={account.name} size={36} imageUrl={account.avatarUrl} /><b className="xm-nav-label">{account.name}</b>
         </button>
-        {openFeatures.has('messages') && (
-          <button
-            ref={props.messagesRef}
-            type="button"
-            className="xm-icon-button messages"
-            title={collapsed ? undefined : '消息'}
-            aria-haspopup="menu"
-            aria-expanded={openPanel === 'messages'}
-            aria-label={account.unreadCount ? `消息，${account.unreadCount} 条未读` : '消息'}
-            data-tip="消息"
-            onClick={props.onOpenMessages}
-          >
-            <Icon name="bell" />
-            {account.unreadCount > 0 && <i className="xm-unread">{unread}</i>}
-          </button>
-        )}
       </div>
       {tooltip.element}
     </aside>

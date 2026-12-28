@@ -25,10 +25,11 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
       return () => listeners.delete(listener)
     },
   }
+  const confirm = vi.fn(async () => confirmed)
   const broadcastUpdate = vi.fn()
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const environment = {
-    hostOptions: { updaterService: updater, broadcastUpdate, confirmUpdateInstall: vi.fn(async () => confirmed) },
+    hostOptions: { updaterService: updater, broadcastUpdate, confirmUpdateInstall: confirm },
     runtimeLog,
     accountSessionReady: Promise.resolve(),
   } as unknown as UiDomainEnvironment
@@ -39,7 +40,7 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
     current = updateSnapshot(change)
     for (const listener of listeners) listener(current)
   }
-  return { ...runtime, updater, events, push, listeners, broadcastUpdate, runtimeLog }
+  return { ...runtime, updater, confirm, events, push, listeners, broadcastUpdate, runtimeLog }
 }
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -112,6 +113,34 @@ describe('updates domain', () => {
     await ready.service.install()
     await settled()
     expect(ready.updater.install).toHaveBeenCalledOnce()
+  })
+
+  it('asks once however often the restart is pressed, and asks again next time', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    let answer: (confirmed: boolean) => void = () => undefined
+    f.confirm.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+    for (let press = 0; press < 12; press += 1) await expect(f.service.install()).resolves.toMatchObject({ ok: true })
+    expect(f.confirm).toHaveBeenCalledOnce()
+    answer(false)
+    await settled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    await f.service.install()
+    expect(f.confirm).toHaveBeenCalledTimes(2)
+    answer(true)
+    await settled()
+    expect(f.updater.install).toHaveBeenCalledOnce()
+  })
+
+  it('does not install a version that replaced the one the customer was asked about', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    let answer: (confirmed: boolean) => void = () => undefined
+    f.confirm.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+    await f.service.install()
+    f.push({ phase: 'not-available' })
+    f.push({ phase: 'downloaded', availableVersion: '1.0.2' })
+    answer(true)
+    await settled()
+    expect(f.updater.install).not.toHaveBeenCalled()
   })
 
   it('checks again before it downloads what has failed or was cancelled, and stops there when nothing newer is left', async () => {
