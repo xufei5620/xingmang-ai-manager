@@ -17,6 +17,13 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('distinguishes exit-time updates from a successful switch', () => {
+    const text = article('classic').steps.map(({ text }) => text).join(' ')
+    expect(text).toMatch(/等待完成.*继续安装.*仍然退出/)
+    expect(text).toMatch(/退出，下次再安装.*更新后.*切换/)
+    expect(text).toMatch(/重新加载.*取消.*切回并重新启动/)
+  })
+
   it('explains how to take notes to a new chat when compression is unavailable', () => {
     const guide = article('context-full')
     expect(guide.steps[0]?.text).toMatch(/复制.*新建对话.*粘贴/)

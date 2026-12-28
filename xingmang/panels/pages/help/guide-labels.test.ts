@@ -75,6 +75,7 @@ const guides: Record<string, Record<string, string[]>> = {
     '../../../electron/bootstrap/ui-services.ts': ['切回经典界面', '切回 1.0 新界面'],
     '../../../electron/quit-blocking-tasks.ts': ['等待完成', '仍然退出'],
     '../../../electron/main.ts': ['继续安装'],
+    '../../../electron/auto-update-install.ts': ['退出，下次再安装'],
     'crash/crash-state.ts': ['重新加载', '切回经典界面', '取消', '切回并重新启动'],
   },
 }
