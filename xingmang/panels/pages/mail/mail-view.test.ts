@@ -33,6 +33,21 @@ describe('needsGoogleConfirmation', () => {
     }
     expect(needsGoogleConfirmation('gmail', 'lin@gmail.com.example')).toBe(true)
   })
+
+  it('defers a partial known suffix only while typing, never when connecting', () => {
+    for (const domain of ['gmail.com', 'GoogleMail.COM', 'vip.qq.com']) {
+      for (let length = 1; length <= domain.length; length++) {
+        const address = `lin@${domain.slice(0, length)}`
+        expect(needsGoogleConfirmation('gmail', address, 'typing'), address).toBe(false)
+      }
+    }
+    for (const address of ['lin@gmail.c', 'lin@GoogleMail.co']) {
+      expect(needsGoogleConfirmation('gmail', address), address).toBe(true)
+    }
+    for (const address of ['lin@company.co', 'lin@gmail.com.example', 'lin@notgmail.co']) {
+      expect(needsGoogleConfirmation('gmail', address, 'typing'), address).toBe(true)
+    }
+  })
 })
 
 describe('checkCredential', () => {
