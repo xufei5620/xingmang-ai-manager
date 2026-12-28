@@ -19,7 +19,8 @@ param(
 #      the all-users folders still refuse writes: that pair is all there is.
 #   2. moved back with the all-users folders writable again, the app's own
 #      start menu entry, a customized desktop one, and customer files around.
-#   3. reinstalled in place after a legacy launch, then with a customized link.
+#   3. reinstalled in place with a plain duplicate, customized links and a
+#      per-user notification registration (which is not a plain duplicate).
 #
 # The unit tests replace the Win32 and COM calls with fakes; this is the only
 # place that runs them. CI only. It changes the ACLs of the two all-users
@@ -87,16 +88,30 @@ namespace XingmangMoveSmoke {
     }
 
     public static void Create(string link, string target, string args, string appId) {
+      Create(link, target, args, appId, "", false);
+    }
+
+    public static void Create(string link, string target, string args, string appId, string description, bool toast) {
       var shell = (IShellLinkW)new ShellLinkObject();
       shell.SetPath(target);
       if (args != "") shell.SetArguments(args);
+      if (description != "") shell.SetDescription(description);
+      if (toast) shell.SetWorkingDirectory(System.IO.Path.GetDirectoryName(target));
       if (appId != "") {
         var key = AppIdKey();
         var value = new PropVariant { Type = 31, Value = Marshal.StringToCoTaskMemUni(appId) };
         var store = (IPropertyStore)shell;
-        store.SetValue(ref key, ref value);
+        try { store.SetValue(ref key, ref value); }
+        finally { Marshal.FreeCoTaskMem(value.Value); }
+        if (toast) {
+          key.Id = 26; // PKEY_AppUserModel_ToastActivatorCLSID, VT_CLSID
+          value = new PropVariant { Type = 72, Value = Marshal.AllocCoTaskMem(16) };
+          try {
+            Marshal.Copy(Guid.NewGuid().ToByteArray(), 0, value.Value, 16);
+            store.SetValue(ref key, ref value);
+          } finally { Marshal.FreeCoTaskMem(value.Value); }
+        }
         store.Commit();
-        Marshal.FreeCoTaskMem(value.Value);
       }
       ((IPersistFile)shell).Save(link, true);
     }
@@ -214,7 +229,7 @@ try {
   foreach ($dir in $publicDirs) { Set-AddFileDenied $dir $false }
   $denied = @()
   Remove-Item -LiteralPath $desktopLink, $menuLink -Force
-  # Written by the app itself once it has run, so notifications can find it.
+  # App ID only, without a per-user toast activator.
   [XingmangMoveSmoke.Link]::Create($menuLink, $secondExe, '', $appId)
   [XingmangMoveSmoke.Link]::Create($desktopLink, $secondExe, '--customer', $appId)
   $customized = (Get-FileHash -LiteralPath $desktopLink).Hash
@@ -245,7 +260,7 @@ try {
   Check (($folders -join '|') -eq ($expected -join '|')) "only the folders that are not ours, and what holds them, are left (left: $($folders -join ', '))"
 
   Write-Output '--- 3. reinstalling in place'
-  # W28: launching the old version put its own link next to the public one.
+  # A plain duplicate can be removed. A toast shortcut must survive below.
   [XingmangMoveSmoke.Link]::Create($menuLink, $firstExe, '', $appId)
   $renamed = Join-Path $userPrograms ($suffix + '-' + $name)
   $leftovers += $renamed
@@ -255,6 +270,25 @@ try {
   Assert-Opens 'upgrading in place' $commonMenu $firstExe
   Check (!(Test-Path -LiteralPath $menuLink)) 'upgrading in place left just the public entry under the default name'
   Check ((Get-FileHash -LiteralPath $renamed).Hash -eq $renamedBefore) 'the renamed copy was left alone'
+
+  $product = [IO.Path]::GetFileNameWithoutExtension($name)
+  foreach ($kind in 'case-only rename', 'case-only description', 'hidden user entry', 'toast registration') {
+    $leaf = if ($kind -eq 'case-only rename') { $name.ToLowerInvariant() } else { $name }
+    $description = if ($kind -eq 'case-only description') { $product.ToLowerInvariant() } else { $product }
+    $candidate = Join-Path $userPrograms $leaf
+    [XingmangMoveSmoke.Link]::Create($candidate, $firstExe, '', $appId, $description, ($kind -eq 'toast registration'))
+    if ($kind -eq 'hidden user entry') { [IO.File]::SetAttributes($candidate, [IO.FileAttributes]::Hidden) }
+    $before = (Get-FileHash -LiteralPath $candidate).Hash
+    Install-App $kind $Installer $firstDir
+    Assert-Opens $kind $commonMenu $firstExe
+    $actual = @(Get-ChildItem -LiteralPath $userPrograms -Force -File | Where-Object { $_.Name -ceq $leaf })
+    Check ($actual.Count -eq 1) "$kind kept the original spelling"
+    Check ((Get-FileHash -LiteralPath $candidate).Hash -eq $before) "$kind kept the original contents"
+    if ($kind -eq 'hidden user entry') {
+      Check (($actual[0].Attributes -band [IO.FileAttributes]::Hidden) -ne 0) "$kind stayed hidden"
+    }
+    Remove-Item -LiteralPath $candidate -Force
+  }
 
   [XingmangMoveSmoke.Link]::Create($menuLink, $firstExe, '--customer', $appId)
   $menuBefore = (Get-FileHash -LiteralPath $menuLink).Hash

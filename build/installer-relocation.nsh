@@ -43,12 +43,14 @@ Function xingmangFinishRelocation
           StrCpy $R0 "$SMPROGRAMS\${SHORTCUT_NAME}.lnk"
         !endif
         !insertmacro xingmangRestoreShellVarContext
+        StrCpy $9 "menu"
         Call xingmangRetargetUserShortcut
       !endif
       !ifndef DO_NOT_CREATE_DESKTOP_SHORTCUT
         SetShellVarContext current
         StrCpy $R0 "$DESKTOP\${SHORTCUT_NAME}.lnk"
         !insertmacro xingmangRestoreShellVarContext
+        StrCpy $9 "desktop"
         Call xingmangRetargetUserShortcut
       !endif
     ${EndIf}
@@ -136,18 +138,19 @@ Function xingmangOpenRelocationPath
   ${If} $R4 > 0
   ${AndIf} $R4 < ${NSIS_MAX_STRLEN}
   ${AndIf} $R3 == "\\?\$R0"
+    # 保留同一把句柄给出的真实路径 $R3 和完整属性 $R6，菜单入口还要逐字核对。
     # BY_HANDLE_FILE_INFORMATION：属性、长度高低位、硬链接数量。
     System::Alloc 52
     Pop $R8
     ${If} $R8 <> 0
       System::Call 'kernel32::GetFileInformationByHandle(p R1, p R8) i .R7'
-      System::Call '*$R8(i .R6, i, i, i, i, i, i, i, i .R5, i .R4, i .R3)'
+      System::Call '*$R8(i .R6, i, i, i, i, i, i, i, i .R5, i .R4, i .R9)'
       System::Free $R8
-      IntOp $R6 $R6 & 0x410
+      IntOp $R8 $R6 & 0x410
       ${If} $R7 <> 0
-      ${AndIf} $R6 = $R2
+      ${AndIf} $R8 = $R2
         ${If} $R2 = 16
-        ${OrIf} $R3 = 1
+        ${OrIf} $R9 = 1
           Return
         ${EndIf}
       ${EndIf}
@@ -321,6 +324,11 @@ FunctionEnd
 # 保存同一个对象，保留通知注册等附加属性。
 Function xingmangUpdateShellLink
   Call xingmangReadShellLink
+  !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+    ${If} $9 == "menu"
+      Call xingmangCheckMenuDescription
+    ${EndIf}
+  !endif
   ${If} $R9 = 0
     Return
   ${EndIf}
@@ -438,6 +446,7 @@ Function xingmangWriteShortcutBytes
   StrCpy $R4 0
 FunctionEnd
 
+# $9 标明菜单或桌面，直到 xingmangIsManagedUserShortcut 用它装入旧目录。
 Function xingmangRetargetUserShortcut
   Push $R0
   StrCpy $R0 $appExe
@@ -450,6 +459,11 @@ Function xingmangRetargetUserShortcut
   StrCpy $1 $R1
   StrCpy $R2 0
   Call xingmangOpenRelocationPath
+  !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+    ${If} $9 == "menu"
+      Call xingmangCheckMenuFile
+    ${EndIf}
+  !endif
   ${If} $R1 <> -1
     Call xingmangLoadShortcut
     ${If} $2 <> 0
@@ -477,6 +491,31 @@ Function xingmangRetargetUserShortcut
 FunctionEnd
 
 !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+# Electron 45.7.0 的 EnsureShortcut 只查当前用户的 Programs，并从那份入口
+# 取回通知用的 CLSID。公共入口带同一 AppUserModelID 也不能代替它。
+# $4 只在成功读取 PKEY_AppUserModel_ToastActivatorCLSID 时返回属性类型。
+# 仅 VT_EMPTY 视为普通快捷方式。不要把用户的通知登记复制到全机。
+Function xingmangReadMenuActivation
+  StrCpy $4 -1
+  ${IUnknown::QueryInterface} $5 '("${IID_IPropertyStore}",.r8).R7'
+  ${If} $R7 <> 0
+    Return
+  ${EndIf}
+  System::Call '*${SYSSTRUCT_PROPERTYKEY}("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}",26)p.R0'
+  System::Call '*${SYSSTRUCT_PROPVARIANT}(0,0,0)p.R1'
+  ${If} $R0 <> 0
+  ${AndIf} $R1 <> 0
+    ${IPropertyStore::GetValue} $8 '(R0,R1).R7'
+    ${If} $R7 = 0
+      System::Call '*$R1(&i2 .r4)'
+    ${EndIf}
+    System::Call 'ole32::PropVariantClear(p R1)'
+  ${EndIf}
+  System::Free $R1
+  System::Free $R0
+  ${IUnknown::Release} $8 ""
+FunctionEnd
+
 # 去重比改目标更谨慎，用户设过快捷键、启动方式或兼容选项的也保留。
 Function xingmangReadDefaultMenuLink
   ${IUnknown::QueryInterface} $5 '("${IID_IShellLinkDataList}",.r8).R7'
@@ -497,6 +536,7 @@ Function xingmangReadDefaultMenuLink
   ${AndIf} $R8 = 0
   ${AndIf} $R0 = 0
   ${AndIf} $R1 = 1
+    Call xingmangReadMenuActivation
     Call xingmangReadShellLink
   ${EndIf}
 FunctionEnd
@@ -510,24 +550,57 @@ Function xingmangReadMenuShortcut
   ${EndIf}
 FunctionEnd
 
+# 换目录先改目标，再做去重。两步都要先排除客户改过的菜单入口。
+Function xingmangCheckMenuFile
+  ${If} $R1 = -1
+    Return
+  ${EndIf}
+  # Windows 按原名也能打开只改过大小写的文件。只比最终路径的末段，
+  # 目录名大小写差异不影响判断。隐藏或系统入口不能当作可见的默认入口。
+  StrLen $R7 "\${SHORTCUT_NAME}.lnk"
+  StrCpy $R3 $R3 "" -$R7
+  System::Call 'kernel32::CompareStringOrdinal(w R3, i -1, w "\${SHORTCUT_NAME}.lnk", i -1, i 0) i .R7'
+  IntOp $R6 $R6 & 0x6
+  ${If} $R7 <> 2
+  ${OrIf} $R6 <> 0
+    System::Call 'kernel32::CloseHandle(p R1)'
+    StrCpy $R1 -1
+  ${EndIf}
+FunctionEnd
+
+# 只收紧 xingmangReadShellLink 的成功标记。普通入口有两种原始备注，
+# 空字符串或安装包的原文；没有应用标识的旧补建件还要过 xingmangMatchShortcut。
+Function xingmangCheckMenuDescription
+  StrLen $R8 $R3
+  ${If} $R8 = 0
+  ${OrIf} $R9 = 0
+    Return
+  ${EndIf}
+  !ifdef APP_DESCRIPTION
+    System::Call 'kernel32::CompareStringOrdinal(w R3, i -1, w "${APP_DESCRIPTION}", i -1, i 0) i .R8'
+    ${If} $R8 = 2
+      Return
+    ${EndIf}
+  !endif
+  StrCpy $R9 0
+FunctionEnd
+
 # $R0 是默认入口的完整路径。只有内容也与当前安装匹配才交回句柄。
 Function xingmangOpenMenuShortcut
   Call xingmangOpenRelocationPath
+  Call xingmangCheckMenuFile
   ${If} $R1 = -1
     Return
   ${EndIf}
   Push $R1
   Call xingmangReadMenuShortcut
+  Call xingmangCheckMenuDescription
   StrCpy $R7 0
   ${If} $R9 == "1"
-    ${If} $R3 == ""
-    !ifdef APP_DESCRIPTION
-    ${OrIf} $R3 == "${APP_DESCRIPTION}"
-    !endif
-      StrCpy $8 $appExe
-      StrCpy $9 $INSTDIR
-      Call xingmangMatchShortcut
-    ${EndIf}
+  ${AndIf} $4 = 0
+    StrCpy $8 $appExe
+    StrCpy $9 $INSTDIR
+    Call xingmangMatchShortcut
   ${EndIf}
   Pop $R1
   ${If} $R7 != "1"
@@ -563,6 +636,12 @@ Function xingmangRemoveDuplicateStartMenu
   StrCpy $R2 "publicMenu"
   Call xingmangOpenMenuShortcut
   ${If} $R1 <> -1
+    # 旧的公共补建件可能根本没有应用标识。未确认公共入口接得住就不收。
+    ${If} $R2 != "${APP_ID}"
+      System::Call 'kernel32::CloseHandle(p R1)'
+      System::Call 'kernel32::CloseHandle(p r1)'
+      Return
+    ${EndIf}
     StrCpy $3 $R1
     # CSIDL_PROGRAMS | CSIDL_FLAG_DONT_VERIFY，SHGFP_TYPE_DEFAULT。
     # 不跟随重定向的用户菜单，更不枚举桌面、固定项或其他账号的目录。

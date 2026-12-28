@@ -1000,6 +1000,14 @@ Var xingmangManifestUninstaller
     !else
       CreateShortCut "${LinkPath}" "$appExe" "" "$appExe" 0
     !endif
+    # 跟模板的 addStartMenuLink 一致。只标记这次成功补建的公共入口，
+    # 不给已有文件或个人目录里的快捷方式补写属性。
+    !if "${LinkPath}" == "$newStartMenuLink"
+      ${IfNot} ${Errors}
+      ${AndIf} $installMode == "all"
+        WinShell::SetLnkAUMI "${LinkPath}" "${APP_ID}"
+      ${EndIf}
+    !endif
     ClearErrors
   ${EndIf}
 !macroend
@@ -1058,8 +1066,8 @@ Var xingmangManifestUninstaller
     !endif
   ${EndIf}
 
-  # 0.2.27 首次打开后可能另留一个用户入口。原地覆盖和静默更新也要核对，
-  # 但绝不为此重建已经删掉的入口，也不调用会影响用户固定项的卸载逻辑。
+  # 原地覆盖和静默更新也核对。只收普通重复件，保留 Electron 另行登记通知的入口。
+  # 不为此重建已经删掉的入口，也不调用会影响用户固定项的卸载逻辑。
   !ifdef INSTALL_MODE_PER_ALL_USERS
     !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
       System::Store "S"
