@@ -1,8 +1,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { chooseEntryPage, cleanWorkTitle, collectWorkFile, collectWorkFolder, describeWorkFile, parseWorkPackage, readPageTitle, serializeWorkPackage, usesOnlineContent, WorkPackageRejected, type WorkPackage } from './work-package'
+import { chooseEntryPage, cleanWorkTitle, collectWorkFile, collectWorkFolder, createWebFileResolver, describeWorkFile, parseWorkPackage, readPageTitle, serializeWorkPackage, usesOnlineContent, WorkPackageRejected, type WorkPackage } from './work-package'
 
 describe('work package', () => {
   let root = ''
@@ -46,6 +47,17 @@ describe('work package', () => {
     await expect(collectWorkFolder(root)).rejects.toThrow('没有找到要打开的网页')
     expect(chooseEntryPage(['a.html', 'Index.HTML', 'sub/index.html'])).toBe('Index.HTML')
     expect(chooseEntryPage(['sub/index.html'])).toBeNull()
+  })
+
+  it('keeps the spelling of imported names and resolves only files collected from that folder', async () => {
+    write('index.html', '<img src="img/logo.png">')
+    write('Img/Logo.PNG')
+    write('.hidden/Logo.PNG')
+    const copy = parseWorkPackage(serializeWorkPackage(await collectWorkFolder(root)))
+    const resolve = createWebFileResolver(copy.files)
+    expect(resolve('img/logo.png')).toBe('Img/Logo.PNG')
+    expect(resolve('.HIDDEN/logo.png')).toBeNull()
+    expect(copy.files.has('img/logo.png')).toBe(false)
   })
 
   it('refuses links that would bring in files from somewhere else', async () => {
@@ -332,5 +344,18 @@ describe('work package', () => {
     expect(cleanWorkTitle(' a\u202Eb\n\tc ', '网页')).toBe('a b c')
     expect(cleanWorkTitle('\u0000', '网页')).toBe('网页')
     expect([...cleanWorkTitle('字'.repeat(80), '网页')]).toHaveLength(40)
+  })
+})
+
+describe('web file names with random inputs', () => {
+  it('returns only exact or unique case-insensitive matches from the current list', () => {
+    const variants = fc.subarray(['logo.png', 'Logo.png', 'LOGO.PNG', 'logo.PNG'])
+    fc.assert(fc.property(fc.string(), variants, (directory, names) => {
+      const files = new Map(names.map((name) => [`${directory}/${name}`, true] as const))
+      const resolve = createWebFileResolver(files)
+      for (const name of files.keys()) expect(resolve(name)).toBe(name)
+      expect(resolve(`${directory}/LoGo.PnG`)).toBe(names.length === 1 ? `${directory}/${names[0]}` : null)
+      expect(resolve(`${directory}/other/logo.png`)).toBeNull()
+    }))
   })
 })

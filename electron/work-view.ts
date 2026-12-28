@@ -4,7 +4,7 @@ import { parseSingleByteRange, type ByteRange } from './byte-range'
 import { isolatedWindowArguments, isolatedWindowPreload, removeRealtimeCalls } from './isolated-window'
 import type { WorkShortcut } from './ui-bridge/core/works-contract'
 import { silenceLabel, takeOverWorkDialogs } from './work-dialogs'
-import { describeWorkFile, type WorkPackage } from './work-package'
+import { createWebFileResolver, describeWorkFile, type WorkPackage } from './work-package'
 import { readWorkShortcut } from './work-shortcuts'
 import { watchWorkStorage, workHost, workPartition } from './work-storage'
 
@@ -99,6 +99,7 @@ function mediaPage(kind: 'image' | 'video', title: string): string {
 
 /** 这一层里发出的每个请求都到这里：只有作品自己那个地址有东西，别的一律没有。 */
 export function createWorkResponder(host: string, content: WorkContent): (request: Pick<Request, 'url' | 'method' | 'headers'>) => Promise<Response> {
+  const resolveFile = content.kind === 'web' ? createWebFileResolver(content.work.files) : null
   return async (request) => {
     // 后台脚本装上以后会一直留着，还能自己拼一个不带下面那些规定的网页出来，所以不给它拿到脚本。
     if (!URL.canParse(request.url) || request.headers.has('service-worker')) return respond(404, null)
@@ -111,7 +112,8 @@ export function createWorkResponder(host: string, content: WorkContent): (reques
       } catch {
         return respond(404, null)
       }
-      const found = name === '' ? content.work.entry : name.endsWith('/') ? `${name}index.html` : name
+      const found = resolveFile?.(name === '' ? content.work.entry : name.endsWith('/') ? `${name}index.html` : name)
+      if (!found) return respond(404, null)
       const bytes = content.work.files.get(found)
       const type = bytes && describeWorkFile(found, bytes)
       return bytes && type ? respond(200, bytes, { 'Content-Type': type, 'Content-Security-Policy': webPolicy }) : respond(404, null)
