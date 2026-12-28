@@ -268,6 +268,32 @@ describe('code workbench conversations', () => {
     expect(await state()).toMatchObject({ state: 'failed', detail: '网络连接中断' })
   })
 
+  it('leaves a stop without a known reason for the customer to check', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const id = await fixture.open(projectId)
+    fixture.fake.start(id, '写一份说明')
+    fixture.fake.finish('turn-stopped', id, { hasProgress: true })
+    expect((await fixture.workspace()).projects[0].conversations[0]).not.toHaveProperty('hasProgress')
+  })
+
+  it('does not offer a paid action for an unconfirmed send even after reloading the project', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const id = await fixture.open(projectId)
+    fixture.fake.start(id, '写一份说明')
+    fixture.fake.finish('turn-failed', id, { error: { code: 'SEND_UNCONFIRMED', customerMessage: '请先核对对话内容', retryable: false }, hasProgress: true, requestSent: true })
+    const [entry] = (await fixture.workspace()).projects[0].conversations
+    expect(entry).toMatchObject({ state: 'failed', detail: '请先核对对话内容' })
+    expect(entry).not.toHaveProperty('hasProgress')
+    await fixture.prepareToQuit()
+    fixture.dispose()
+    fixture.fake.restart()
+    const again = createFixture({ disk: fixture.disk, fake: fixture.fake })
+    await again.followAccount()
+    expect((await again.workspace()).projects[0].conversations[0]).not.toHaveProperty('hasProgress')
+  })
+
   it('follows a name that was changed on the home page, and lets go of a conversation that was removed there', async () => {
     const fixture = createFixture()
     const { projectId } = await fixture.addProject()

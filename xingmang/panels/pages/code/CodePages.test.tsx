@@ -67,10 +67,11 @@ describe('the coding pages', () => {
   })
 
   it('offers to try again only when nothing had been done before it stopped', () => {
-    const again = (work: Partial<RunningWork>) => [...running(work).matchAll(/继续|重试/g)].map(([label]) => label)
+    const again = (work: Partial<RunningWork>) => [...running(work).matchAll(/继续|重试|查看对话/g)].map(([label]) => label)
     expect(again({ state: 'failed', hasProgress: false })).toEqual(['重试'])
     expect(again({ state: 'stopped', hasProgress: true })).toEqual(['继续'])
-    expect(again({ state: 'failed' })).toEqual(['继续'])
+    expect(again({ state: 'failed' })).toEqual(['查看对话'])
+    expect(again({ state: 'stopped' })).toEqual(['查看对话'])
   })
 
   it('names what keeps a project in the list, what waits for the customer first', () => {

@@ -36,13 +36,17 @@ function openable(onOpen: () => void) {
 }
 
 function RunningCard({ work, tools, onOpen, guard, onStop, onContinue }: { work: RunningWork; tools: ReadonlyArray<CodeTool>; guard: SubmitOnceShown; onOpen(): void; onStop(): void; onContinue(): void }) {
-  const { title, projectName, state, detail, progress, toolId, hasProgress = true } = work
+  const { title, projectName, state, detail, progress, toolId, hasProgress } = work
   const running = state === 'running'
+  const action = hasProgress === undefined ? '查看对话' : resumeAction(hasProgress) === 'continue' ? '继续' : '重试'
   return (
     <article className={classNames('code-running-card', state)} aria-label={title} {...openable(onOpen)}>
       <div className="title"><ToolMark logo={findTool(tools, toolId).logo} size={42} /><span className="text"><b>{title}</b>{projectName !== title && <small>{projectName}</small>}</span></div>
       <div className={classNames('track', running && progress === undefined && 'unknown')}><i style={progress === undefined ? undefined : { width: `${Math.max(4, progress * 100)}%` }} /></div>
-      <div className="state"><span>{detail ?? (running ? '进行中' : '已停止')}</span>{running ? <Button className="stop" onClick={onStop}>停止</Button> : <SettlingButton guard={guard} onSubmit={onContinue}>{resumeAction(hasProgress) === 'continue' ? '继续' : '重试'}</SettlingButton>}</div>
+      <div className="state">
+        <span>{detail ?? (running ? '进行中' : '已停止')}</span>
+        {running ? <Button className="stop" onClick={onStop}>停止</Button> : <SettlingButton guard={guard} onSubmit={hasProgress === undefined ? onOpen : onContinue}>{action}</SettlingButton>}
+      </div>
     </article>
   )
 }
@@ -54,7 +58,7 @@ export function RunningPage(props: RunningPageProps) {
   const active = [...works.filter(({ state }) => state === 'running'), ...works.filter(({ state }) => state === 'failed' || state === 'stopped')]
   const done = works.filter(({ state }) => state === 'done')
   // 点「停止」时，同一个位置会换成「继续」；前面那张做完走了，后面那张也会挪过来。连点的第二下落在上面就又花一次钱。
-  const guard = useSubmitOnceSettled([...approvals, ...active].map(({ id, state }) => `${id}:${state}`).join(' '))
+  const guard = useSubmitOnceSettled([...approvals, ...active].map(({ id, state, hasProgress }) => `${id}:${state}:${hasProgress}`).join(' '))
   return (
     <CodeLayout {...props} section="running">
       <PageHeader title="正在运行"><Button onClick={() => props.onOpenSection('tools')}><Icon name="plus" size={17} />新建窗口</Button></PageHeader>

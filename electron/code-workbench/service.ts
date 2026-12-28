@@ -385,11 +385,13 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         settle(conversation, 'done')
         break
       case 'turn-stopped':
-        if (event.reason === undefined || event.reason === 'user-stopped') settle(conversation, 'stopped', undefined, event.hasProgress)
+        if (event.reason === undefined) settle(conversation, 'stopped')
+        else if (event.reason === 'user-stopped') settle(conversation, 'stopped', undefined, event.hasProgress)
         else settle(conversation, 'failed', stopTexts[event.reason], event.hasProgress)
         break
       case 'turn-failed':
-        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength), event.hasProgress)
+        // 发送未确认也可能标有进度，用来防止重发原话。列表里不能据此给出“继续”。
+        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength), event.error.code === 'SEND_UNCONFIRMED' ? undefined : event.hasProgress)
         break
       default:
         return

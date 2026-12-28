@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CodeWorkbenchChanges, CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
+import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
 import { createFakeConversation, createFakeMessage, settle } from '../fake-bridge'
 import { createCodeSession, type CodingApi } from './code-session'
 
@@ -41,7 +42,7 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
     subscribe: vi.fn((listener: typeof emit) => { emit = listener; return unsubscribe }),
     ...change,
   } satisfies CodingApi
-  const conversations: Record<string, { status: string; detail?: ReturnType<typeof createFakeConversation> }> = {}
+  const conversations: Record<string, { status: string; detail?: ReturnType<typeof createFakeConversation>; outgoing?: OutgoingMessage }> = {}
   const chat = {
     open: vi.fn((id: string) => { conversations[id] = { status: 'ready', detail: createFakeConversation(id) } }),
     reload: vi.fn(async () => undefined),
@@ -148,10 +149,61 @@ describe('coding page session', () => {
     expect(await session.prepare('shop', 'b')).toBe(true)
   })
 
+  it('opens the interrupted conversation without sending a new or repeated message on an empty restart', async () => {
+    const { session, api, chat, conversations, layout } = createFixture({
+      projects: [project('shop', [conversation('a', { state: 'failed' }), conversation('b', { state: 'failed', hasProgress: true })])], tasks: [],
+    })
+    session.connect(api)
+    await settle()
+    chat.open.mockImplementationOnce((id) => {
+      conversations[id] = { status: 'ready', detail: createFakeConversation(id, { lastStopReason: 'app-restarted', lastStopHasProgress: true, lastStopRequestSent: true }) }
+    })
+    for (const id of ['a', 'b']) {
+      await session.resume('shop', id)
+      expect(layout().focusedId).toBe(id)
+      expect(chat.reload).toHaveBeenCalledWith(id)
+    }
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+  })
+
+  it('does not act on an unconfirmed send that disappears while reading the conversation', async () => {
+    const { session, api, chat, conversations } = createFixture()
+    session.connect(api)
+    await settle()
+    const messages = [createFakeMessage('m1', 't1', 'user', '改首页'), createFakeMessage('m2', 't1', 'assistant', '改了导航')]
+    const detail = createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true })
+    const outgoing: OutgoingMessage = { text: '改首页', attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } }
+    chat.open.mockImplementationOnce((id) => { conversations[id] = { status: 'ready', detail, outgoing } })
+    chat.reload.mockImplementationOnce(async () => { conversations.a = { status: 'ready', detail: { ...detail } } })
+    await session.resume('shop', 'a')
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+  })
+
+  it('does not use a previously displayed interruption if reloading leaves the old detail in place', async () => {
+    const { session, api, chat, conversations } = createFixture()
+    session.connect(api)
+    await settle()
+    await session.prepare('shop', 'a')
+    const messages = [createFakeMessage('m1', 't1', 'user', '改首页'), createFakeMessage('m2', 't1', 'assistant', '改了导航')]
+    conversations.a = { status: 'ready', detail: createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true }) }
+    // A failed refresh intentionally keeps the last readable detail on screen.
+    await session.resume('shop', 'a')
+    expect(chat.reload).toHaveBeenCalledExactlyOnceWith('a')
+    expect(chat.say).not.toHaveBeenCalled()
+  })
+
   it('says continue exactly once per click, and nothing when the conversation cannot be read', async () => {
     const { session, api, chat, conversations, notify } = createFixture()
     session.connect(api)
     await settle()
+    chat.open.mockImplementationOnce((id) => {
+      const messages = [createFakeMessage('m1', 't1', 'user', '改首页'), createFakeMessage('m2', 't1', 'assistant', '改了导航')]
+      conversations[id] = { status: 'ready', detail: createFakeConversation(id, { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true }) }
+    })
     await Promise.all([session.resume('shop', 'a'), session.resume('shop', 'a')])
     expect(chat.say.mock.calls).toEqual([['a', '继续']])
     chat.open.mockImplementation((id) => { conversations[id] = { status: 'failed' } })
