@@ -4,6 +4,7 @@ import path from 'node:path'
 import { safeStorage } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
+import { ownerOfLease } from '../../automations/conversation-port'
 import { createAutomationStore } from '../../automations/store'
 import type { CustomerNotification } from '../../desktop-notifications'
 import { createFakeNativeChatAdapter } from '../../native-chat/fake-adapter.test-support'
@@ -125,8 +126,9 @@ async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userData
       // 续期被拒时只报账号变化，不走主动切换的 quiesce 和 transitionSettled。
       runtime.accountChanged?.({ lease, previous, userChanged: previous !== null })
     },
-    async switchTo(next: UiAccountLease | null) {
+    async switchTo(next: UiAccountLease | null, stopChat?: () => Promise<void>) {
       await runtime.quiesce?.()
+      await stopChat?.()
       lease = next
       chats.accountSwitched(next)
       runtime.accountChanged?.({ lease: next, previous: alice, userChanged: true })
@@ -209,6 +211,32 @@ describe('automations runtime', () => {
     await until(async () => expect(await fixture.tasks()).toMatchObject({ tasks: [{ title: '日报' }], runs: [{ status: 'stopped' }] }))
   })
 
+  it('opens the next account without waiting for a missing receipt once the switch has settled', async () => {
+    const fixture = await createFixture()
+    const { service } = fixture.runtime
+    const trial = await service.tryTask({ clientRequestId: number, taskId: null, draft })
+    if (!trial.ok) throw new Error(trial.error.customerMessage)
+    await until(() => expect(fixture.chats.turns).toHaveLength(1))
+    fixture.chats.changeLease(null)
+    // 不发最后的停止回执，模拟这一次没有可以匹配的轮次。
+    const reset = vi.spyOn(fixture.chats, 'accountSwitched').mockImplementation(fixture.chats.changeLease)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await fixture.switchTo(bob)
+      await until(async () => expect((await fixture.tasks()).runs).toEqual([]))
+      reset.mockRestore()
+      await fixture.switchTo({ ...alice, sessionRevision: 3 })
+      await until(async () => expect((await fixture.tasks()).runs).toMatchObject([
+        { runId: trial.data.runId, status: 'unconfirmed', resume: null },
+      ]))
+      expect(fixture.chats.turns).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+      await fixture.runtime.prepareToQuit?.()
+      fixture.runtime.dispose?.()
+    }
+  })
+
   it('goes on after the same customer renews the sign-in or a switch falls through', async () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime
@@ -225,8 +253,12 @@ describe('automations runtime', () => {
     await until(async () => expect((await service.getOverview()).ok).toBe(true))
   })
 
-  it('keeps a completed hosted answer when sign-in expires while the adapter is closing', async () => {
-    let lease: UiAccountLease | null = alice
+  it.each([
+    ['expiry', 'xm'], ['switch after completion', 'xm'], ['switch while running', 'xm'], ['switch while running', 'api'],
+  ] as const)('keeps the hosted receipt on %s (%s)', async (action, siteId) => {
+    const owner = { ...alice, siteId }
+    const running = action === 'switch while running'
+    let lease: UiAccountLease | null = owner
     const root = createDirectory()
     let closing = false
     let sent = 0
@@ -244,6 +276,7 @@ describe('automations runtime', () => {
             providerId: providerId === 'dsh' ? 'deepseek' : providerId,
             onSendMessage() {
               sent += 1
+              if (running && sent === 1) return { deltas: [], delayMs: 15_000 }
               return { deltas: ['日报完成'], completionText: '日报完成' }
             },
           })
@@ -261,23 +294,62 @@ describe('automations runtime', () => {
     }
     const home = domain('home')
     const chats = connectHostedChats({ currentLease: () => lease, home, hidden: domain('hidden') })
-    const fixture = await createFixture({ hostedChats: () => chats }, root)
+    const fixture = await createFixture({ hostedChats: () => chats }, root, owner)
     const { service } = fixture.runtime
+    async function switchTo(next: UiAccountLease) {
+      // 账号服务先换代次。和主窗口一样，等各领域都停下才能叫对话收尾。
+      if (!lease) throw new Error('expected an active account')
+      lease = { ...lease, sessionRevision: next.sessionRevision }
+      await fixture.switchTo(next, async () => {
+        const stopped = Promise.all([home.quiesce(), chats.quiesce()])
+        release()
+        await stopped
+        lease = next
+        await chats.accountSwitched(home.accountSwitched())
+      })
+    }
     try {
       const trial = await service.tryTask({ clientRequestId: number, taskId: null, draft })
       if (!trial.ok) throw new Error(trial.error.customerMessage)
-      await until(() => expect(closing).toBe(true))
-      lease = null
-      fixture.expire()
-      const stopped = Promise.all([home.quiesce(), chats.quiesce()])
-      release()
-      await stopped
-      lease = { ...alice, sessionRevision: 2 }
-      await chats.accountSwitched(home.accountSwitched())
-      await fixture.switchTo(lease)
-      await until(async () => expect(await fixture.tasks()).toMatchObject({
+      if (running) {
+        // 概览把发送中也显示成运行中，等真正接下这一轮再换人。
+        const store = createAutomationStore({ userDataPath: root, storage: safeStorage })
+        await until(async () => expect((await store.read(ownerOfLease(owner))).runs[0].status).toBe('running'))
+      } else await until(() => expect(closing).toBe(true))
+      if (action === 'expiry') {
+        lease = null
+        fixture.expire()
+        const stopped = Promise.all([home.quiesce(), chats.quiesce()])
+        release()
+        await stopped
+        lease = { ...owner, sessionRevision: 2 }
+        await chats.accountSwitched(home.accountSwitched())
+        await fixture.switchTo(lease)
+      } else {
+        await switchTo({ ...bob, siteId })
+        await until(async () => expect((await fixture.tasks()).runs).toEqual([]))
+        await switchTo({ ...owner, sessionRevision: 3 })
+        await until(async () => expect((await fixture.tasks()).runs).toHaveLength(1))
+        expect(fixture.notices).toEqual([])
+        expect(sent).toBe(1)
+      }
+      if (running) {
+        expect((await fixture.tasks()).runs[0]).toMatchObject({
+          runId: trial.data.runId, status: 'stopped', resume: 'continue', requestCount: 1,
+        })
+        const request = { runId: trial.data.runId, clientRequestId: 'continue' }
+        expect(await service.continueRun(request)).toMatchObject({ ok: true })
+        expect(await service.continueRun(request)).toMatchObject({ ok: true })
+        await until(async () => expect((await fixture.tasks()).runs[0]).toMatchObject({
+          status: 'completed', summary: '日报完成', resume: null, requestCount: 2,
+        }))
+        expect(sent).toBe(2)
+        return
+      }
+      await until(async () => expect((await fixture.tasks()).runs).toHaveLength(1))
+      expect(await fixture.tasks()).toMatchObject({
         runs: [{ status: 'completed', summary: '日报完成', resume: null, requestCount: 1 }],
-      }))
+      })
       expect(await service.continueRun({ runId: trial.data.runId, clientRequestId: 'again' }))
         .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
       expect(sent).toBe(1)

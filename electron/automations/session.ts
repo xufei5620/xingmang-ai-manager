@@ -66,7 +66,7 @@ export interface AutomationSession {
   /** 唤醒、网络恢复以后可以叫一下。 */
   wake(): void
   resumed(): void
-  close(reason: 'app-restarted' | 'account-switched' | 'account-expired'): Promise<void>
+  close(reason: 'app-restarted' | 'account-switched' | 'account-expired', transitionSettled?: Promise<void>): Promise<void>
 }
 
 type TurnEndEvent = Extract<AutomationConversationEvent, { type: 'stopped' | 'failed' }>
@@ -848,6 +848,27 @@ export function createAutomationSession(
 
   const closingReceipts = new Map<string, TurnReceipt>()
   const waitingForReceipt = new Map<string, () => void>()
+
+  async function stopForAccountChange(
+    conversationId: string, flight: Flight, expired: boolean, transitionSettled?: Promise<void>,
+  ): Promise<boolean> {
+    if (!closingReceipts.has(conversationId)) {
+      // 换人和过期都会先让原登录失效。停止请求被拒时仍要收原来那一轮的回执，
+      // 对话可能已经答完，只是在等工具关掉。两边合用原来的停止时限。
+      const stopping = new Promise<boolean>(resolve => {
+        waitingForReceipt.set(conversationId, () => resolve(false))
+        void conversations.stop({ lease, conversationId }).then(result => {
+          if (!expired && result !== 'unconfirmed') resolve(true)
+        }).catch(environment.onError)
+      })
+      // 主动切换结束时对话已经收尾。没收到回执也不能再挡着下一个账号。
+      const settled = transitionSettled ? Promise.race([stopping, transitionSettled]) : stopping
+      if (await withDeadline(settled, STOP_TIMEOUT_MS, false)) return true
+    }
+    const receipt = closingReceipts.get(conversationId)
+    return receipt?.type === 'stopped' && !receipt.stillOpen && flight.outcome === 'accepted'
+  }
+
   const unsubscribe = conversations.subscribe((event) => {
     // 收尾本身就在写盘队列里等。回执得直接交给它，不能排在它后面。
     if (closing) {
@@ -1027,7 +1048,7 @@ export function createAutomationSession(
     }),
     wake: () => scheduler.wake(),
     resumed: () => scheduler.resumed(),
-    async close(cause) {
+    async close(cause, transitionSettled) {
       if (closing) return
       // 立即挡住新的发送，已在队列里的回执仍要记完，免得把已完成的任务当成可以重试。
       closing = true
@@ -1045,17 +1066,11 @@ export function createAutomationSession(
         const stopped = new Set<string>()
         await Promise.all(active.map(async (run) => {
           const { conversationId, runId } = run
-          if (cause === 'account-expired' && conversationId && run.status !== 'queued' && flights.has(runId)) {
-            // 对话答完到工具关掉之间，登录可能已经过期。停止请求会被直接拒绝，
-            // 但原来那一轮照样会报结果。只等到原来的停止时限，到时仍没收到就不能给「继续」。
-            if (!closingReceipts.has(conversationId)) {
-              const received = new Promise<void>(resolve => { waitingForReceipt.set(conversationId, resolve) })
-              void conversations.stop({ lease, conversationId }).catch(environment.onError)
-              await withDeadline(received, STOP_TIMEOUT_MS, null)
-            }
-            const receipt = closingReceipts.get(conversationId)
-            if (receipt?.type === 'stopped' && !receipt.stillOpen && flights.get(runId)?.outcome === 'accepted') stopped.add(runId)
-          } else if (await stopConversation(conversationId)) stopped.add(runId)
+          const flight = flights.get(runId)
+          const confirmed = cause !== 'app-restarted' && conversationId && run.status !== 'queued' && flight
+            ? await stopForAccountChange(conversationId, flight, cause === 'account-expired', transitionSettled)
+            : await stopConversation(conversationId)
+          if (confirmed) stopped.add(runId)
         }))
         unsubscribe()
         const endedAt = isoNow()
@@ -1080,7 +1095,7 @@ export function createAutomationSession(
                 return { ...run, status: 'stopped', failureReason: reason, hasProgress: true, endedAt }
               }
               // 批准跟着进程失效，但仅凭批准消失还不能说工具已经关掉。
-              if (cause === 'account-expired' && run.status === 'awaiting-confirmation' && !stopped.has(run.runId)) {
+              if (cause !== 'app-restarted' && run.status === 'awaiting-confirmation' && !stopped.has(run.runId)) {
                 return { ...run, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt }
               }
               return interruptRun(run, reason, endedAt)

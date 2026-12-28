@@ -21,7 +21,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
   let disposed = false
   /** 准备退出以后，到退出、或者没退成为止：谁来叫都不重新打开。 */
   let suspended = false
-  let transitioning = false
+  let finishTransition: (() => void) | null = null
 
   async function chooseFolder(): Promise<string | null> {
     const window = environment.mainWindow()
@@ -57,7 +57,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
 
   /** 打开软件、换好账号、没换成都叫它：按现在登录的是谁来。同一个人续期只换登录代次，在跑的不停。 */
   function followAccount(): void {
-    if (disposed || suspended || transitioning) return
+    if (disposed || suspended || finishTransition) return
     const account = environment.captureAccount()
     // 正在换的时候也是 null，那时 quiesce 已经停好了。
     void service.switchAccount(account?.lease ?? null)
@@ -71,11 +71,14 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
   return {
     service,
     quiesce() {
-      transitioning = true
-      return service.switchAccount(null)
+      if (finishTransition) return
+      const settled = new Promise<void>(resolve => { finishTransition = resolve })
+      // 主窗口要等各领域返回才会停对话。这里同步停调度和新发送，不能等对话回执。
+      // switchAccount 自己排队，旧账号的回执收完、写完，才会打开下一份任务。
+      void service.switchAccount(null, settled)
     },
     accountChanged({ lease, previous, userChanged }) {
-      if (disposed || transitioning) return
+      if (disposed || finishTransition) return
       // 主动退出会先 quiesce。准备退出软件时仍会收到失效通知，取消退出后也不能补跑。
       if (!lease) {
         void service.expireAccount(previous ? ownerOfLease(previous) : undefined)
@@ -86,7 +89,8 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
       void service.switchAccount(userChanged ? null : lease)
     },
     transitionSettled() {
-      transitioning = false
+      finishTransition?.()
+      finishTransition = null
       followAccount()
     },
     online: () => service.wake(),

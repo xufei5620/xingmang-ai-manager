@@ -8,7 +8,7 @@ import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCod
 
 export interface AutomationMainService extends AutomationDomainService {
   /** 登录、续期、换账号、退出登录都叫它。换了人先把旧账号正在跑的停下、记好，再换。 */
-  switchAccount(lease: UiAccountLease | null): Promise<void>
+  switchAccount(lease: UiAccountLease | null, transitionSettled?: Promise<void>): Promise<void>
   /** 开机或准备退出时可能没有正在运行的会话，仍要记住失效的是哪个账号。 */
   expireAccount(owner?: RealmAccountOwner): Promise<void>
   /** 退出软件前问客户用：还有几件在跑。等客户回答的不算。 */
@@ -112,13 +112,15 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     })
   }
 
-  function replaceSession(lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched' | 'account-expired'): Promise<void> {
+  function replaceSession(
+    lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched' | 'account-expired', transitionSettled?: Promise<void>,
+  ): Promise<void> {
     switchCount += 1
     const own = switchCount
     target = lease
     const previous = session
     session = null
-    const closing = previous?.close(reason).catch(environment.onError)
+    const closing = previous?.close(reason, transitionSettled).catch(environment.onError)
     switching = switching.then(() => closing).then(() => {
       // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
       if (disposed || !target || own !== switchCount) return
@@ -166,14 +168,14 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       listeners.add(listener)
       return () => listeners.delete(listener)
     },
-    switchAccount(lease) {
+    switchAccount(lease, transitionSettled) {
       // 同一个账号重新登录、续期，正在跑的不用停。
       if (lease && target && lease.siteId === target.siteId && lease.userId === target.userId) {
         target = lease
         session?.renew(lease)
         return switching
       }
-      return replaceSession(lease, 'account-switched')
+      return replaceSession(lease, 'account-switched', transitionSettled)
     },
     expireAccount(owner) {
       const expired = owner ?? (target && ownerOfLease(target))

@@ -58,6 +58,40 @@ async function startTrial() {
 
 afterEach(() => { vi.useRealTimers() })
 
+describe('automation receipts during an account switch', () => {
+  it.each(['running', 'approval'])('refuses to continue while the tool is still open (%s)', async (phase) => {
+    const { chats, service, turn, signIn, runId } = await startTrial()
+    if (phase === 'approval') {
+      void turn.askApproval()
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    chats.loseTool()
+    chats.changeLease(null)
+    const switching = service.switchAccount(null)
+    await vi.advanceTimersByTimeAsync(700)
+    chats.accountSwitched(null)
+    await switching
+    expect(await signIn()).toMatchObject({
+      data: { runs: [{ runId, status: 'unconfirmed', pendingRequestId: null, resume: null }] },
+    })
+    expect(await service.continueRun({ runId, clientRequestId: 'again' })).toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    expect(chats.turns).toHaveLength(1)
+    await service.dispose()
+  })
+
+  it('keeps a missing switch receipt unconfirmed and ignores it after the stop deadline', async () => {
+    const { chats, service, signIn, runId } = await startTrial()
+    chats.changeLease(null)
+    const switching = service.switchAccount(null)
+    await vi.advanceTimersByTimeAsync(20_000)
+    await switching
+    chats.accountSwitched(null)
+    expect(await signIn()).toMatchObject({ data: { runs: [{ runId, status: 'unconfirmed', resume: null }] } })
+    expect(chats.turns).toHaveLength(1)
+    await service.dispose()
+  })
+})
+
 describe('automation receipts at sign-in expiry', () => {
   it.each(['before', 'after'])('keeps a trial completed when sign-in expires %s the receipt', async (when) => {
     const { chats, notify, service, turn, signIn, runId } = await startTrial()
