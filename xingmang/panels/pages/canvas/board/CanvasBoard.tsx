@@ -133,6 +133,18 @@ function isTyping(target: EventTarget): boolean {
   return target instanceof Element && target.closest('input, textarea') !== null
 }
 
+function clipText(content: BoardDocument): string {
+  return content.nodes.map(({ text, title }) => text ?? title).join('\n')
+}
+
+function matchesClip(data: DataTransfer, copied: BoardClip): boolean {
+  const token = data.getData(clipType)
+  if (token) return token === copied.token
+  // 有的剪贴板只带回标准格式。只认本次复制的标记和原文，不解析外来的 HTML，也不靠文字猜。
+  return data.files.length === 0 && data.getData('text/html').includes(`data-xingmang-board="${copied.token}"`)
+    && data.getData('text/plain').replace(/\r\n/g, '\n') === clipText(copied.content).replace(/\r\n/g, '\n')
+}
+
 function sameIds(first: ReadonlySet<string>, second: ReadonlySet<string>): boolean {
   return first.size === second.size && [...first].every((id) => second.has(id))
 }
@@ -234,6 +246,14 @@ export function CanvasBoard(props: CanvasBoardProps) {
     // 只在内容变了的那一次看；视角、大小用当时的就行。
   }, [nodes])
 
+  function replay(step: typeof undo) {
+    const target = step === undo ? history.past.at(-1) : history.future[0]
+    if (!target) return
+    // 历史里找回来的格子不算新导入。只记这些编号，同一帧真的来了新图仍要让人看见。
+    for (const { id } of target.nodes) seenIds.current.add(id)
+    onHistoryChange(step)
+  }
+
   /** 菜单画在别处，但事件会顺着组件传回来；那些不是点在画板上的。 */
   function onBoard(event: SyntheticEvent): boolean {
     return event.target instanceof Element && root.current?.contains(event.target) === true
@@ -296,7 +316,14 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const paid = existing.some(({ state }) => state === 'running' || state === 'unconfirmed')
     edit((current) => removeNodes(current, selected))
     select(nothing)
-    if (removed.size > 0) onNotify({ text: paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除', actionLabel: '撤销', onAction: () => onHistoryChange((current) => restoreRemoved(current, removed)) })
+    if (removed.size > 0) onNotify({
+      text: paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除',
+      actionLabel: '撤销',
+      onAction: () => {
+        for (const id of removed) seenIds.current.add(id)
+        onHistoryChange((current) => restoreRemoved(current, removed))
+      },
+    })
   }
 
   function paste(content: BoardDocument, offset: number) {
@@ -341,6 +368,21 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (nodeId && ids.has(nodeId)) setGesture({ kind: 'move', from: at, offset: { x: 0, y: 0 }, ids, clickedId: nodeId, adding, moved: false })
   }
 
+  function connectionTarget(event: PointerEvent<HTMLDivElement>, at: Point, source: string): string | undefined {
+    // 拖动时画板捕获了指针。先看松手处实际露出来的格子（包括右侧圆点），不能穿过上层格子连到底下。
+    const hit = event.currentTarget.ownerDocument.elementFromPoint(event.clientX, event.clientY)
+    if (!hit || !event.currentTarget.contains(hit) || hit.closest('[data-board-control]')) return undefined
+    const visible = hit.closest<HTMLElement>('.canvas-node:not(.group)')
+    if (visible) return visible.dataset.node
+    // 只有空白处才用左侧入口的容错范围。
+    for (let index = nodes.length - 1; index >= 0; index -= 1) {
+      const node = nodes[index]
+      if (node.kind === 'group' || node.id === source) continue
+      if (at.x >= node.x - 12 && at.x < node.x && at.y >= node.y && at.y <= node.y + node.height + titleHeight) return node.id
+    }
+    return undefined
+  }
+
   /** 鼠标到了这里，这次拖动变成什么样。松手时也用它算一次，最后那一小段不会丢。 */
   function track(current: Gesture, event: PointerEvent<HTMLDivElement>): Gesture {
     const at = toBoard(view, localPoint(event))
@@ -348,8 +390,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
       case 'pan': return current
       case 'marquee': return { ...current, to: at }
       case 'connect': {
-        const target = [...nodes].reverse().find((node) => node.kind !== 'group' && at.x >= node.x - 12 && at.x <= node.x + node.width && at.y >= node.y && at.y <= node.y + node.height + titleHeight)
-        return { ...current, to: at, targetId: target && canConnect(board, current.id, target.id) ? target.id : undefined }
+        const targetId = connectionTarget(event, at, current.id)
+        return { ...current, to: at, targetId: targetId && canConnect(board, current.id, targetId) ? targetId : undefined }
       }
       case 'resize': return { ...current, offset: { x: at.x - current.from.x, y: at.y - current.from.y } }
       case 'move': {
@@ -404,8 +446,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (gesture) {
       if (key === 'escape') cancelGesture()
       else if (key !== ' ') return
-    } else if (command && key === 'z') onHistoryChange(event.shiftKey ? redo : undo)
-    else if (command && key === 'y') onHistoryChange(redo)
+    } else if (command && key === 'z') replay(event.shiftKey ? redo : undo)
+    else if (command && key === 'y') replay(redo)
     else if (command && key === 'a') select(new Set(nodes.map(({ id }) => id)))
     else if (command && key === 'd') paste(pickNodes(board, selected), 28)
     else if (command && key === 'g') addNode('group')
@@ -451,7 +493,13 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const content = pickNodes(board, selected)
     const token = newId()
     clipboard.current = { token, content, from: boardToken, pasted: 0 }
-    event.clipboardData.setData('text/plain', content.nodes.map(({ text, title }) => text ?? title).join('\n'))
+    const text = clipText(content)
+    const span = document.createElement('span')
+    span.dataset.xingmangBoard = token
+    span.style.whiteSpace = 'pre-wrap'
+    span.textContent = text
+    event.clipboardData.setData('text/plain', text)
+    event.clipboardData.setData('text/html', span.outerHTML)
     event.clipboardData.setData(clipType, token)
     if (cut) removeSelected()
   }
@@ -460,7 +508,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (!onBoard(event) || isTyping(event.target)) return
     event.preventDefault()
     const copied = clipboard.current
-    if (copied && event.clipboardData.getData(clipType) === copied.token) {
+    if (copied && matchesClip(event.clipboardData, copied)) {
       const here = copied.from === boardToken
       const content = here ? copied.content : bringNodes(copied.content, centerPoint())
       const pasted = here ? copied.pasted + 1 : 0
@@ -592,7 +640,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         onSaveTemplate={features.templates ? props.onSaveTemplate : undefined}
         onDelete={props.onDelete}
         onRetrySave={props.onRetrySave}
-        onUndo={() => onHistoryChange(undo)}
+        onUndo={() => replay(undo)}
         onAssistantToggle={features.assistant ? toggleAssistant : undefined}
         onExport={() => props.onExport(existing.map(({ id }) => id))}
       />

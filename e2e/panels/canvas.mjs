@@ -47,6 +47,38 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByRole('button', { name: '撤销' }).getAttribute('aria-disabled'), 'true')
   })
 
+  check('canvas history keeps the chosen view when offscreen nodes return', async (page) => {
+    await openExtra(page, 'crowded')
+    await page.locator('.canvas-board').focus()
+    await page.keyboard.press('Control+=')
+    await page.keyboard.press('Control+=')
+    const view = await worldOf(page)
+    assert.ok(view.scale > .25)
+    const positions = () => page.locator('[data-node]').evaluateAll((items) => items.map(({ style, dataset }) => [dataset.node, style.left, style.top]))
+    const before = await positions()
+    await page.keyboard.press('Control+a')
+    await page.keyboard.press('Delete')
+    assert.equal(await nodeCount(page), 0)
+    await page.locator('.canvas-board').getByRole('button', { name: '撤销', exact: true }).click()
+    assert.deepEqual(await positions(), before)
+    assert.deepEqual(await worldOf(page), view)
+    await page.keyboard.press('Control+Shift+z')
+    assert.equal(await nodeCount(page), 0)
+    await page.keyboard.press('Control+z')
+    assert.deepEqual(await positions(), before)
+    assert.deepEqual(await worldOf(page), view)
+    await page.keyboard.press('Control+Shift+z')
+    await page.locator('.xm-toast').getByRole('button', { name: '撤销' }).click()
+    assert.deepEqual(await positions(), before)
+    assert.deepEqual(await worldOf(page), view)
+    await page.locator('.canvas-board').focus()
+    await page.keyboard.press('Control+z')
+    assert.equal(await nodeCount(page), 0)
+    await page.keyboard.press('Control+y')
+    assert.deepEqual(await positions(), before)
+    assert.deepEqual(await worldOf(page), view)
+  })
+
   check('a text box opens for typing when the mouse slips a pixel during a double click, at any zoom', async (page) => {
     await openBoard()
     const slip = async (id, distance) => {
@@ -137,6 +169,33 @@ export default function register({ check, open, visit }) {
     await page.mouse.click(point.x, point.y)
     await page.keyboard.press('Delete')
     assert.equal(await page.locator('[data-edge="product-poster"]').count(), 0)
+  })
+
+  check('canvas lines reach the outer half of a visible port at minimum zoom', async (page) => {
+    await openExtra(page, 'crowded')
+    assert.equal((await worldOf(page)).scale, .25)
+    const before = await lineCount(page)
+    const from = await middle(page.locator('[data-port="node-262"]'))
+    const to = await middle(page.locator('[data-port="node-237"]'))
+    await drag(page, from, { x: to.x + 1, y: to.y }, false)
+    const receiving = await page.locator('.canvas-node.receiving').evaluateAll((items) => items.map((item) => item.dataset.node))
+    await page.mouse.up()
+    assert.deepEqual(receiving, ['node-237'])
+    assert.equal(await lineCount(page), before + 1)
+    await page.keyboard.press('Control+z')
+    assert.equal(await lineCount(page), before)
+  })
+
+  check('canvas lines reach a visible strip of a node partly covered by the source', async (page) => {
+    await openExtra(page, 'crowded')
+    const source = node(page, 'node-262')
+    const target = await middle(node(page, 'node-237'))
+    await drag(page, await middle(source), { x: target.x + 18, y: target.y })
+    const drop = { x: (await source.boundingBox()).x - 1.5, y: target.y }
+    assert.equal(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('[data-node]')?.dataset.node, drop), 'node-237')
+    const before = await lineCount(page)
+    await drag(page, await middle(source.locator('[data-port]')), drop)
+    assert.equal(await lineCount(page), before + 1)
   })
 
   check('canvas zoom keeps the point under the mouse, space pans, and an unsaved view does not run away while dragging', async (page) => {
@@ -298,6 +357,33 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('ControlOrMeta+v')
     assert.equal(await nodeCount(page), count + 1)
     assert.equal(await pictures(page.locator('[data-node].selected')), 1)
+  })
+
+  check('canvas copies keep their shape between boards when only standard clipboard formats survive', async (page) => {
+    await openBoard()
+    await node(page, 'product').click({ modifiers: ['Shift'] })
+    const standard = await page.locator('.canvas-board').evaluate((board) => {
+      const clipboardData = new DataTransfer()
+      board.dispatchEvent(new ClipboardEvent('copy', { bubbles: true, cancelable: true, clipboardData }))
+      return { text: clipboardData.getData('text/plain'), html: clipboardData.getData('text/html') }
+    })
+    assert.equal(standard.text, '商品照\n海报')
+    await page.locator('.canvas-recent', { hasText: '护肤套装' }).click()
+    const paste = (data) => page.locator('.canvas-board').evaluate((board, { text, html }) => {
+      const clipboardData = new DataTransfer()
+      clipboardData.setData('text/plain', text)
+      if (html) clipboardData.setData('text/html', html)
+      board.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
+    }, data)
+    const before = await lineCount(page)
+    await paste({ ...standard, text: standard.text.replace('\n', '\r\n') })
+    assert.equal(await page.locator('.canvas-node.image.selected').count(), 2)
+    assert.equal(await lineCount(page), before + 1)
+    // 另一个地方复制的文字即使完全一样，也只贴文字。
+    await paste({ text: standard.text })
+    assert.equal(await page.locator('.canvas-node.selected .canvas-node-text').textContent(), standard.text)
+    await paste({ ...standard, text: '改过的字' })
+    assert.equal(await page.locator('.canvas-node.selected .canvas-node-text').textContent(), '改过的字')
   })
 
   check('canvas can be used without a mouse and Tab stops once for all nodes', async (page) => {
