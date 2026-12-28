@@ -145,8 +145,8 @@ function TurnContent(props: TurnViewProps) {
           {/* 这里的每一轮都已经交给工具了，等的是回答；还在打开工具时显示的是没发完的那一条。 */}
           {idle && <Shimmer>正在处理</Shimmer>}
           {fileChanges && <FileChanges changes={fileChanges} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} onRequestDiff={actions.onRequestDiff} onOpenFile={actions.onOpenFile} onRevealFile={actions.onRevealFile} onOpenFolder={actions.onOpenFolder} />}
-          {/* 提问那张卡片上已经写明停下来了，也有接着做的按钮，不再重复一行。 */}
-          {stop && !(unanswered && latest && (stop.byCustomer || !stop.code)) && (stop.byCustomer
+          {/* 主动停止时提问卡已有按钮。意外中断仍需说明原因和重试风险。 */}
+          {stop && !(unanswered && latest && stop.byCustomer) && (stop.byCustomer
             ? <Stopped stop={stop} latest={latest} turnId={turnId} onAction={actions.onNoticeAction} />
             : latest
               ? <StopCard cause={{ ...stop, providerName, modelName: props.modelName }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />

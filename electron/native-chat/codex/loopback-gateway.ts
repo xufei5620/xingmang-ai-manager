@@ -315,12 +315,13 @@ function buildUpstreamErrorRecord(
   const rec = isPlainObject(errorObj) ? errorObj : undefined
   const code = typeof rec?.code === 'string' && rec.code.trim() ? redactSecret(rec.code.trim(), apiKey) : undefined
   const kind = typeof rec?.type === 'string' && rec.type.trim() ? redactSecret(rec.type.trim(), apiKey) : undefined
-  const detail = redactSecret(extractRelayErrorDetail(redactedParsed) || safeBody.slice(0, 512).trim(), apiKey)
+  const detail = redactSecret(extractRelayErrorDetail(redactedParsed) || safeBody.trim().slice(0, 512), apiKey)
   return {
     statusCode,
     ...(code ? { code } : {}),
     ...(kind ? { kind } : {}),
-    message: detail || `Upstream returned HTTP ${String(statusCode)}`,
+    // “Upstream” is evidence of a forwarded refusal only when the site supplied it.
+    message: detail || `HTTP ${String(statusCode)}`,
     ...(isPlainObject(redactedParsed) ? { errorObject: redactedParsed } : {}),
   }
 }

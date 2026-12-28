@@ -88,6 +88,9 @@ function describeCause(cause: StopCause): StopNotice {
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
     case 'TOOL_NOT_CONFIGURED':
+      if (cause.customerMessage === '当前账号的密钥已失效，重新发送后将自动更换新密钥') {
+        return { tone: 'warning', icon: 'settings', title: '当前账号的密钥已失效', detail: '重新发送后将自动更换新密钥', actions: actions(resume) }
+      }
       return { tone: 'warning', icon: 'settings', title: `${providerName} 未完成配置`, detail: '配置后可继续此对话', actions: actions('configure') }
     case 'UNAUTHENTICATED':
       return { tone: 'warning', icon: 'log-in', title: '登录已失效', detail: '重新登录后可继续此对话', actions: actions('sign-in') }

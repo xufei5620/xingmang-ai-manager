@@ -5,10 +5,11 @@ import type { ChatConversationDetail, ChatMessageRecord, ChatQuestionItem, ChatQ
 import { askQuestions, questionScenarios } from '../../fixtures/questions'
 import { buildConversationFixture } from '../../fixtures/conversation'
 import { buildRecordEntries, buildQuestionResponse, canAnswerLater, chooseOption, findNextQuestion, skipQuestion, writeLateAnswer, writeText, type QuestionAnswers } from './question-draft'
-import { logQuestionEvent, logQuestionResponse, settleQuestion } from './question-log'
+import { logQuestionEvent, logQuestionResponse, mergeQuestionRecords, settleQuestion } from './question-log'
 import { QuestionCard } from './QuestionCard'
 import { QuestionRecord } from './QuestionRecord'
 import { buildTurn, splitAtRecords } from './transcript'
+import { TurnView } from './TranscriptView'
 
 const single: ChatQuestionItem = { id: 'format', header: '格式', question: '使用哪种格式？', multiSelect: false, allowFreeText: true, options: [{ label: 'Word', recommended: true }, { label: 'PDF' }] }
 const multiple: ChatQuestionItem = { id: 'content', header: '内容', question: '包含哪些内容？', multiSelect: true, allowFreeText: true, options: [{ label: '日期' }, { label: '值班' }] }
@@ -89,6 +90,32 @@ function conversation(change: Partial<ChatConversationDetail> = {}): ChatConvers
 }
 
 describe('question log', () => {
+  it('keeps the stop reason and the relevant action beside an expired question', () => {
+    function render(reason: 'app-restarted' | 'network-disconnected' | 'user-stopped', hasProgress: boolean) {
+      const messages: ChatMessageRecord[] = [user, {
+        ...user, messageId: 'note', role: 'system', content: '',
+        question: { requestId: 'ask', state: 'expired', items: [{ question: single.question, selected: [] }] },
+      }, { ...reply, content: '', status: 'stopped', stopReason: reason, hasProgress, requestSent: true }]
+      const actions = {
+        onCopy: vi.fn(), onOpenLink: vi.fn(), onRequestDiff: vi.fn(), onOpenFile: vi.fn(),
+        onRevealFile: vi.fn(), onNoticeAction: vi.fn(), onReopenQuestion: vi.fn(),
+      }
+      return renderToStaticMarkup(<TurnView turnId={user.turnId} messages={messages} active={false} latest
+        providerName="Codex" providerLogo="openai" questions={mergeQuestionRecords(messages)}
+        actions={actions} diffs={{}} isSystemOpenable={() => false} />)
+    }
+    const restarted = render('app-restarted', true)
+    expect(restarted).toContain('回答并继续')
+    expect(restarted).toContain('回答已中断')
+    expect(restarted).toContain('>继续<')
+    expect(restarted).not.toContain('重试')
+    const disconnected = render('network-disconnected', false)
+    expect(disconnected).toContain('网络连接已断开')
+    expect(disconnected).toContain('重试可能再次扣费')
+    expect(disconnected).toContain('>重试<')
+    expect(render('user-stopped', true)).not.toContain('>继续<')
+  })
+
   it('remembers an answer after the reply it came from, and splits the transcript there', () => {
     const log = logQuestionResponse([], conversation(), request, { answers: { format: ['PDF'] } })
     expect(log[0]).toMatchObject({ afterMessageId: 'reply', result: { kind: 'answered', entries: [{ answer: 'PDF' }] } })

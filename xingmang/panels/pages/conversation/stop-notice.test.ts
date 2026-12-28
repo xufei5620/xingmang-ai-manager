@@ -7,6 +7,20 @@ function buttons(code: ChatErrorCode, hasProgress: boolean): ReadonlyArray<strin
 }
 
 describe('why an answer stopped', () => {
+  it('distinguishes an invalid chat key from other missing configuration', () => {
+    const cause = { providerName: 'Codex', code: 'TOOL_NOT_CONFIGURED', requestSent: true, hasProgress: false } as const
+    const customerMessage = '当前账号的密钥已失效，重新发送后将自动更换新密钥'
+    const notice = describeStop({ ...cause, customerMessage })
+    expect(notice.title).toContain('密钥已失效')
+    expect(notice.detail).toContain('重试可能再次扣费')
+    expect(notice.actions.map(action => action.id)).toEqual(['retry'])
+    expect(describeStop({ ...cause, customerMessage, hasProgress: true }).actions.map(action => action.id)).toEqual(['continue'])
+    const other = describeStop({ ...cause, customerMessage: customerMessage + ' private' })
+    expect(other.title).toBe('Codex 未完成配置')
+    expect(other.actions.map(action => action.id)).toEqual(['configure'])
+    expect(JSON.stringify(other)).not.toContain('private')
+  })
+
   it.each(['5小时', '每日', '每周', '每月'])('shows when a %s key cap recovers instead of raising the total', period => {
     const customerMessage = '对话密钥（尾号 X7a9）的' + period + '限额已用完，下一周期开始时自动恢复。'
     const notice = describeStop({ code: 'CHAT_KEY_LIMIT', hasProgress: false, requestSent: true, providerName: 'Codex', customerMessage })

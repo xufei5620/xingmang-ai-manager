@@ -2,6 +2,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { startClaudeLoopbackGateway } from './claude/loopback-gateway'
+import { startCodexLoopbackGateway } from './codex/loopback-gateway'
+import { startDeepSeekLoopbackGateway } from './deepseek/loopback-gateway'
+import { createLoopbackTurnGate } from './loopback-turn-gate'
 import { restoreQuotaFailure, toStoredQuotaFailure } from './types'
 import {
   CHAT_INTERACTION_MODES,
@@ -108,6 +113,61 @@ afterEach(() => {
 })
 
 describe('electron/native-chat shared contract, guard, and fake adapter', () => {
+  it('preserves only the fixed invalid-key message when normalizing a tool error again', () => {
+    const invalid = mapErrorToNativeChatError({ statusCode: 401 })
+    expect(invalid).toMatchObject({
+      code: 'TOOL_NOT_CONFIGURED', customerMessage: relayQuotaFailureMessages.keyInvalid, actionHint: 'retry',
+    })
+    expect(mapErrorToNativeChatError(invalid)).toEqual(invalid)
+    const generic = mapErrorToNativeChatError({ code: 'TOOL_NOT_CONFIGURED' })
+    expect(generic).toMatchObject({
+      customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.TOOL_NOT_CONFIGURED, actionHint: 'configure-tool',
+    })
+    expect(mapErrorToNativeChatError({ ...generic, customerMessage: invalid.customerMessage + ' private-detail' })).toEqual(generic)
+    expect(mapErrorToNativeChatError({ ...invalid, message: 'provider: invalid api key', statusCode: 401 }).code)
+      .toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+  })
+
+  it.each(['codex', 'deepseek', 'claude'])('keeps bare 401s out of quota receipts in the %s gateway', async provider => {
+    const turnGate = createLoopbackTurnGate()
+    turnGate.openTurn('bare-401')
+    const fetchImpl = vi.fn<typeof fetch>()
+    const resolveUpstream = async () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'fixture-only' })
+    const options = { turnGate, allowLoopbackUpstream: true, fetchImpl }
+    const quotaContext = { siteId: 'xm' } as const
+    const gateway = provider === 'codex' ? await startCodexLoopbackGateway({ ...options, resolveUpstream })
+      : provider === 'deepseek' ? await startDeepSeekLoopbackGateway({ ...options, resolveUpstream })
+        : await startClaudeLoopbackGateway({ ...options, resolveCredentials: resolveUpstream, getQuotaContext: () => quotaContext })
+    const route = provider === 'codex' ? '/responses' : provider === 'deepseek' ? '/chat/completions' : '/v1/messages'
+    try {
+      const marker = 'Upstream returned HTTP 401'
+      for (const body of ['', ' \r\n\t', marker, ' '.repeat(513) + marker]) {
+        fetchImpl.mockResolvedValueOnce(new Response(body, { status: 401 }))
+        const response = await fetch(gateway.baseUrl + route, {
+          method: 'POST', headers: { Authorization: 'Bearer ' + gateway.token, 'content-type': 'application/json' }, body: '{}',
+        })
+        await response.text()
+        expect(response.status).toBe(401)
+        const recorded = 'getLastUpstreamError' in gateway
+          ? gateway.getLastUpstreamError() : gateway.getLastObservedFailure('message')
+        expect(recorded?.statusCode).toBe(401)
+        const failure = mapErrorToNativeChatError(recorded && 'detail' in recorded
+          ? new NativeChatAdapterError(recorded.code, recorded.detail, { statusCode: recorded.statusCode })
+          : recorded, { quotaContext })
+        if (body.trim()) {
+          expect(failure.code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+        } else {
+          expect.soft(failure).toMatchObject({ code: 'TOOL_NOT_CONFIGURED', retryable: false, actionHint: 'retry' })
+          expect.soft(mapErrorToNativeChatError(failure).customerMessage).toBe(relayQuotaFailureMessages.keyInvalid)
+          expect.soft(toStoredQuotaFailure(failure)).toBeUndefined()
+        }
+      }
+      expect(fetchImpl).toHaveBeenCalledTimes(4)
+    } finally {
+      await gateway.close()
+    }
+  })
+
   it('round-trips only quota choices and a safe display tail, never the relay reply', () => {
     for (const [siteId, error] of [
       ['api', { type: 'billing_error', message: 'api key 5小时限额已用完' }],

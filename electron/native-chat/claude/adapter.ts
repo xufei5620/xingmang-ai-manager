@@ -2178,16 +2178,15 @@ export function createClaudeNativeChatAdapter(
             ...session.observedCredentialsSecrets,
           ]
           const gatewayFailure = session.gateway.getLastObservedFailure('message')
-          const safeText = redactClaudeDiagnosticString(
-            syntheticText || gatewayFailure?.detail || 'Provider synthetic error',
-            secrets,
-          )
+          // A local "Provider" placeholder would look like a forwarded refusal.
+          const safeText = redactClaudeDiagnosticString(syntheticText.trim() || gatewayFailure?.detail || '', secrets)
+          const statusCode = gatewayFailure?.statusCode ?? frame.apiErrorStatus
           const classifiedCode =
             gatewayFailure?.code ?? classifySyntheticOrResultTextCode(safeText, frame, deps.getQuotaContext?.())
           turn.pendingSyntheticError = {
             message: safeText,
             ...(classifiedCode ? { code: classifiedCode } : {}),
-            ...(gatewayFailure?.statusCode !== undefined ? { statusCode: gatewayFailure.statusCode } : {}),
+            ...(typeof statusCode === 'number' ? { statusCode } : {}),
           }
         } else if (!isQuietSyntheticRepairText(syntheticText)) {
           const secrets = [
@@ -2407,7 +2406,7 @@ export function createClaudeNativeChatAdapter(
           turn,
           rawErrText,
           fallbackClassifiedCode,
-          turn.pendingSyntheticError?.statusCode,
+          turn.pendingSyntheticError?.statusCode ?? (typeof frame.apiErrorStatus === 'number' ? frame.apiErrorStatus : undefined),
         )
         return
       }
