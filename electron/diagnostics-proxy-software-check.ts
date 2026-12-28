@@ -127,12 +127,13 @@ export function proxySoftwareOutcome(finding: ProxySoftwareFinding, platform: No
       details: { ...details, ...fix },
     }
   }
+  // 代理没在运行时没再试直接连（inspectProxySoftware），所以只说「能够直接连接时」。
   const lead = port === null
     ? '系统设置中仍开启着代理（使用其他机器上的代理），但该代理无法连接。'
     : `系统设置中仍开启着代理（本机 ${port} 端口），但该代理软件未在运行。`
   return {
     state: 'warn',
-    summary: `${lead}${bypassed}；Claude 桌面端仍会尝试使用该代理，将无法连接。`
+    summary: `${lead}能够直接连接时，${bypassed}；Claude 桌面端仍会尝试使用该代理，将无法连接。`
       + `请打开该代理软件，或${button ? uiPageNames().checkItems.systemProxy : '在系统设置中'}关闭代理。`,
     details: { ...details, ...fix },
   }
