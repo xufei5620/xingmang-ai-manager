@@ -838,18 +838,20 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }
 
   function viewMember(member: StoredMember, live: LiveMember): GroupChatMemberView {
+    // 部分回复也可能没存上。只暂时盖住状态，补存后仍然能区分「停止」和「重试」。
+    const pending = member.pendingAnswerDigest !== undefined && !busyStates.has(member.state)
     return {
       providerId: member.providerId,
       displayName: member.displayName,
       round: member.round ?? 1,
-      state: member.state,
+      state: pending ? 'failed' : member.state,
       preparePercent: live.preparePercent,
       activity: live.activity,
       versions: [...member.versions],
       currentVersion: member.currentVersion,
       answer: live.answer,
-      failure: member.failure,
-      hasProgress: member.hasProgress,
+      failure: pending ? groupChatFailure(unsavedAnswerError()) : member.failure,
+      hasProgress: pending || member.hasProgress,
       stopUnconfirmed: live.stopUnconfirmed,
       pendingRequest: live.requests[0] ?? null,
       ...(member.finishedAt === undefined ? {} : { finishedAt: member.finishedAt }),
@@ -1134,25 +1136,54 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
   /**
    * 把这一轮的回复存下来：工具那边只读得到最近一次的，问了下一句，付过钱的上一份就再也看不到。
-   * 停下以后又继续的，接在这一轮已经说过的后面。存不下来不影响这一轮算不算做完。
+   * 停下以后又继续的，接在这一轮已经说过的后面。写失败时不能丢掉内存里的那份。
    */
   function keepAnswer(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
     const { groupId } = group.record
     const { providerId, round = 1 } = member
     const { answer: added } = live
-    if (!live.answerUnsaved || !added) return live.keeping
-    live.answerUnsaved = false
+    if (!live.answerUnsaved || added === null) return live.keeping
     live.keeping = live.keeping.then(async () => {
+      if (!live.answerUnsaved || live.answer !== added || member.round !== round) return
       try {
         const said = await scope.store.readAnswer(groupId, providerId, round)
         const text = (said === null ? added : `${said}\n\n${added}`).slice(0, maximumAnswerLength)
         await scope.store.writeAnswer(groupId, providerId, round, text)
-        if (live.answer === added && member.round === round) live.answer = text
+        live.answer = text
+        live.answerUnsaved = false
+        delete member.pendingAnswerDigest
       } catch (error) {
         log('save-answer', error)
+        member.pendingAnswerDigest = digestOf(added)
+        if (!member.resultUnsaved) {
+          void save(scope, group).catch((error: unknown) => log('save', error))
+          emit(scope, group)
+        }
       }
     })
     return live.keeping
+  }
+
+  function unsavedAnswerError(): GroupChatError {
+    return new GroupChatError('STORAGE_FAILED', '回复没有保存，请检查磁盘空间后点「继续」重新保存，不会再次发送')
+  }
+
+  async function retryAnswer(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
+    if (!member.pendingAnswerDigest) return
+    if (live.answer === null) {
+      // 工具只记得最近一次，不能把上一次的回复冒充这次的，也不能为了找回来自动再发一次。
+      const lease = assertCurrent(scope)
+      const text = member.conversationId && await port.readAnswer(conversationInput(scope, group, member, member.conversationId, lease))
+      assertSameLogin(lease)
+      const added = text?.slice(0, maximumAnswerLength)
+      if (added === undefined || digestOf(added) !== member.pendingAnswerDigest) {
+        throw new GroupChatError('STORAGE_FAILED', '暂时找不到这轮未保存的回复，请稍后重试')
+      }
+      live.answer = added
+      live.answerUnsaved = true
+    }
+    await keepAnswer(scope, group, member, live)
+    if (live.answerUnsaved) throw unsavedAnswerError()
   }
 
   /** 这一轮到此为止。钱花没花、事做没做，都落在记录里。 */
@@ -1171,7 +1202,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     live.stopUnconfirmed = false
     live.controller = null
     for (const waiter of [...live.waiters]) waiter()
-    track(group, keepAnswer(scope, group, member, live))
+    if (!member.resultUnsaved) track(group, keepAnswer(scope, group, member, live))
     void save(scope, group).catch((error: unknown) => log('save', error))
     emit(scope, group)
   }
@@ -1238,7 +1269,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       return
     }
     live.answer = null
-    live.answerUnsaved = true
+    live.answerUnsaved = false
     live.answering = false
     live.earlyEvents = []
     live.listening = true
@@ -1355,8 +1386,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function finishTurn(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
     // 先记下已经做完了。存到一半退出的话，「继续」只重新存，不再发一轮。
     member.resultUnsaved = true
-    await keepAnswer(scope, group, member, live)
     try {
+      await keepAnswer(scope, group, member, live)
+      if (live.answerUnsaved) throw unsavedAnswerError()
       await save(scope, group)
       await saveVersion(scope, group, member, live)
       member.resultUnsaved = false
@@ -1428,6 +1460,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     switch (event.type) {
       case 'text':
         live.answer = `${live.answer ?? ''}${event.delta}`.slice(0, maximumAnswerLength)
+        live.answerUnsaved = true
         emitSoon(scope, group)
         return
       case 'activity':
@@ -1447,6 +1480,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     live.listening = false
     if (event.type === 'completed') {
       live.answer = event.answer.slice(0, maximumAnswerLength)
+      live.answerUnsaved = true
       live.requests = []
       if (member.state === 'awaiting') member.state = 'running'
       track(group, finishTurn(scope, group, member, live))
@@ -1616,11 +1650,17 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const lease = assertCurrent(scope)
     // 原来就在群里的也要核一遍：可能已经卸掉了。
     const optionsById = new Map((await pickMembers(lease, input.providerIds)).map((option) => [option.providerId, option]))
+    await Promise.all(input.providerIds.map((id) => group.live.get(id)?.keeping))
     assertSameLogin(lease)
     assertOpen()
     findGroup(scope, group.record.groupId)
     assertIdle(group, input.providerIds)
     const { record } = group
+    for (const member of record.members) {
+      if (!optionsById.has(member.providerId)) continue
+      if (member.pendingAnswerDigest) throw unsavedAnswerError()
+      if (member.resultUnsaved) throw new GroupChatError('STORAGE_FAILED', '请先点「继续」保存上一轮的结果')
+    }
     // 还没看过第一句话的，两次的图片一起发给它，合起来也不能超过一次能发的。发之前就说，不然只有它一家失败。
     for (const [providerId, option] of optionsById) {
       if (record.members.find((candidate) => candidate.providerId === providerId)?.sent) continue
@@ -1966,18 +2006,39 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       return viewGroup(await once(scope, input.clientRequestId, digest, async () => {
         const member = findMember(group, input.providerId)
         const lease = assertCurrent(scope)
-        await pickMembers(lease, [input.providerId])
+        const live = liveOf(group, member)
+        await live.keeping
+        if (!member.resultUnsaved && !member.pendingAnswerDigest) await pickMembers(lease, [input.providerId])
         assertSameLogin(lease)
         assertOpen()
         findGroup(scope, input.groupId)
         assertIdle(group, [input.providerId])
-        if (!['failed', 'stopped', 'interrupted'].includes(member.state)) throw new GroupChatError('MEMBER_BUSY')
+        if (!member.pendingAnswerDigest && !['failed', 'stopped', 'interrupted'].includes(member.state)) throw new GroupChatError('MEMBER_BUSY')
+        if (member.pendingAnswerDigest) {
+          const previous = member.state
+          member.state = 'running'
+          try {
+            await retryAnswer(scope, group, member, live)
+          } finally {
+            member.state = previous
+            for (const waiter of [...live.waiters]) waiter()
+          }
+          assertSameLogin(lease)
+          assertOpen()
+          if (!member.resultUnsaved) {
+            // 只补存之前停下的片段。是否要继续问，等客户再点一次。
+            group.record.requests.push({ id: input.clientRequestId, digest })
+            void save(scope, group).catch((error: unknown) => log('save', error))
+            emit(scope, group)
+            return group
+          }
+        }
         group.record.requests.push({ id: input.clientRequestId, digest })
         if (member.resultUnsaved) {
           // 工具那边已经做完、钱也花过了，只是没存下来。把现成的再存一次就行。
           member.state = 'running'
           member.failure = null
-          track(group, finishTurn(scope, group, member, liveOf(group, member)))
+          track(group, finishTurn(scope, group, member, live))
           emit(scope, group)
           return group
         }
@@ -2037,7 +2098,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       await Promise.all(group.record.members.map(async (member) => {
         const live = liveOf(group, member)
         const { conversationId, providerId, round = 1 } = member
-        if (conversationId === null || live.answer !== null || busyStates.has(member.state)) return
+        if (conversationId === null || live.answer !== null || member.pendingAnswerDigest || busyStates.has(member.state)) return
         const kept = await findAnswer(scope, group, providerId, round)
         // 没存过的才去问工具：它只记得最近一次，没做完的那一轮问到的可能是上一轮的。
         const text = kept ?? (member.state !== 'ready' ? null : await port.readAnswer(conversationInput(scope, group, member, conversationId, lease)).catch((error: unknown) => {
@@ -2258,6 +2319,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       closed = true
       dropPictures()
       await Promise.all(runningMembers().map(({ scope, group, member }) => stopMember(scope, group, member)))
+      await Promise.all(allGroups().flatMap((group) => [...group.live.values()].map((live) => live.keeping)))
       await Promise.allSettled(allGroups().flatMap((group) => [group.exclusive, group.saving]))
       dropEmitTimers()
     },

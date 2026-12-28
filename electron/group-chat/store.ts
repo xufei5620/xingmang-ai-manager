@@ -30,6 +30,8 @@ export interface StoredMember {
   hasProgress: boolean
   /** 工具做完了，可这一版没存下来（例如磁盘满）。「继续」时只重新存，不再发一轮。 */
   resultUnsaved: boolean
+  /** 回复没能写进本轮文件。重启后只接受工具里与这次相同的内容。 */
+  pendingAnswerDigest?: string
   /** 最近一次要说的话。「重试」要原样再发一遍，只在客户点了以后。 */
   lastPrompt: string
   lastAttachments: readonly ChatMessageAttachmentInput[]
@@ -145,6 +147,7 @@ function isStoredMember(value: unknown): value is StoredMember {
     && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number))
     && isNullableVersion(value.currentVersion) && isNullableVersion(value.workVersion) && isNullableVersion(value.restoreVersion)
     && [value.workReady, value.sent, value.hasProgress, value.resultUnsaved].every((flag) => typeof flag === 'boolean')
+    && (value.pendingAnswerDigest === undefined || (typeof value.pendingAnswerDigest === 'string' && /^[a-f0-9]{64}$/.test(value.pendingAnswerDigest)))
     && (value.round === undefined || (value.round !== null && isNullableVersion(value.round)))
     && (value.finishedAt === undefined || typeof value.finishedAt === 'string')
     && (value.sendUnsettled === undefined || value.sendUnsettled === true)

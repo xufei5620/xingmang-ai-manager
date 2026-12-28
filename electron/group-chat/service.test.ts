@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createGroupChatService, listPreviewPages, type GroupChatService, type GroupChatServiceOptions } from './service'
-import type { StoredGroup } from './store'
+import { GroupChatStore, type StoredGroup } from './store'
 import type { GroupChatLease, GroupChatResult, GroupChatView } from './types'
 
 let root: string
@@ -556,6 +556,66 @@ describe('versions', () => {
   async function answersOf(groupId: string, round: number) {
     return Object.fromEntries(data(await service.readRound({ groupId, round })).answers.map(({ providerId, text }) => [providerId, text]))
   }
+
+  it('keeps a paid answer until it is saved, and only retries saving on continue', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.finish('codex', { 'a.txt': '作品' }, '已经付费的回答')
+      const group = await untilStates(groupId, { codex: 'failed' })
+      expect(group.members[0]).toMatchObject({
+        answer: '已经付费的回答', hasProgress: true, failure: { code: 'STORAGE_FAILED', customerMessage: expect.stringContaining('回复') },
+      })
+      expect(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '第二句', providerIds: ['codex'] })).toMatchObject({ ok: false })
+      expect((await view(groupId)).rounds).toHaveLength(1)
+      expect(write).toHaveBeenCalledTimes(1)
+    } finally {
+      write.mockRestore()
+    }
+    const resume = { groupId, providerId: 'codex', clientRequestId: nextRequest() }
+    await Promise.all([service.resume(resume), service.resume(resume)]).then((results) => results.forEach(data))
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].versions).toHaveLength(1)
+    await reopen(groupId)
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '已经付费的回答' })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('can recover an unsaved completed answer after restarting without asking the AI again', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.finish('codex', {}, '仍然能找回的回复')
+      await untilStates(groupId, { codex: 'failed' })
+      await reopen(groupId)
+    } finally {
+      write.mockRestore()
+    }
+    port.storedAnswers.set(port.last('codex').conversationId, '上次的回复')
+    expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: null })
+    port.storedAnswers.set(port.last('codex').conversationId, '仍然能找回的回复')
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await untilStates(groupId, { codex: 'ready' })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '仍然能找回的回复' })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('offers to save a stopped fragment before continuing and preserves the stop', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.emit(port.last('codex'), { type: 'text', delta: '先到这里' })
+      data(await service.stop({ groupId }))
+      expect(await answersOf(groupId, 1)).toEqual({ codex: null })
+      expect((await view(groupId)).members[0]).toMatchObject({ state: 'failed', failure: { code: 'STORAGE_FAILED' }, answer: '先到这里' })
+    } finally {
+      write.mockRestore()
+    }
+    const resumed = data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    expect(resumed.members[0]).toMatchObject({ state: 'stopped', failure: null })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '先到这里' })
+    expect(port.sends).toHaveLength(1)
+  })
 
   it('keeps every question with the answers it got, also after a restart', async () => {
     const { groupId } = await startRunning({ providerIds: ['dsh', 'codex'], folder: { kind: 'none' } })
