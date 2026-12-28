@@ -3,7 +3,7 @@ import type {
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
-import { record } from '../../../pages/canvas/board/board-history'
+import { record, redo, undo } from '../../../pages/canvas/board/board-history'
 import { boardFullText, maximumNodes, placeText, type NewPicture, type Point } from '../../../pages/canvas/board/board-model'
 import { findProvider, maximumPrompt, settleGeneration } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
@@ -146,6 +146,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   let api: CanvasApi | undefined
   let session: BoardSession | undefined
   let opening = 0
+  let readingBoard: (() => boolean) | undefined
+  const importing = new Map<BoardSession, number>()
   let assetReads = 0
   let readingMore = false
   /** 客户点了「重新生成」才走的那一次。 */
@@ -165,6 +167,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const editRequests = new Map<string, { readonly assetId: string; readonly request: EditRequest }>()
 
   function set(change: Partial<CanvasViewState>): void {
+    // 切到别的画布或离开当前页，之前点开的画布就作废。回到原页也不能让它接走粘贴。
+    if (change.section !== undefined && (change.section !== state.section || change.section === 'board')) opening += 1
     state = { ...state, ...change }
     for (const listener of listeners) listener()
   }
@@ -403,12 +407,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   function claimOpening(): () => boolean {
     opening += 1
     const ticket = opening
-    const { section } = state
-    return () => ticket === opening && state.section === section
+    return () => ticket === opening
   }
 
   function openSession(next: BoardSession, arrivedNodeId?: string): void {
-    opening += 1
     session = next
     set({ section: 'board', board: next.read(), choosingFolder: false, unsaved: listUnsaved(), arrivedNodeId })
   }
@@ -451,7 +453,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     for (const [oldId, old] of sessions) {
       if (sessions.size <= keptSessions) break
       // 没存上的不能放掉，盘上没有它。
-      if (old === session || old === board || old.isUnsaved() || old.pendingTurns().length) continue
+      if (old === session || old === board || old.isUnsaved() || old.pendingTurns().length || importing.has(old)) continue
       sessions.delete(oldId)
     }
   }
@@ -488,6 +490,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       return 'opened'
     }
     const stillWanted = claimOpening()
+    readingBoard = stillWanted
     let left = false
     const read = await load((current) => current.openProject({ projectId: id }), (project) => {
       if (!stillWanted()) {
@@ -499,6 +502,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (project.restoredFromBackup) notify({ text: '最近一次的内容没有读出来，打开的是上一次存的。' })
       void refreshBoardTurns(id, board)
     })
+    if (readingBoard === stillWanted) readingBoard = undefined
     if (read && !left) return 'opened'
     return stillWanted() ? 'failed' : 'left'
   }
@@ -640,7 +644,16 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     create: newBoard,
     open: (id: string) => void openBoard(id),
     importClassic,
-    update: (change: Parameters<BoardSession['update']>[0]) => session?.update(change),
+    // 等待读盘时旧画板仍显示着，读完后也要等新画板接手键盘。
+    canPaste: (key: string) => !readingBoard?.() && state.section === 'board' && session?.read().key === key,
+    update(change: Parameters<BoardSession['update']>[0]) {
+      if (!session) return
+      // 导入完才记一步。在这之前撤销会退掉上一笔，随后图片落下又会清空重做记录。
+      if (importing.has(session) && (change === undo || change === redo)) {
+        return notify({ text: change === undo ? '图片正在导入，请等导入完成后再撤销。' : '图片正在导入，请等导入完成后再重做。' })
+      }
+      session.update(change)
+    },
     setPrompt: (prompt: string) => session?.setPrompt(prompt),
     async rename(name: string) {
       const problem = await session?.rename(name.trim())
@@ -786,7 +799,16 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (!files) return importTo(accept, true)
       const images = files.filter(({ type }) => type.startsWith('image/'))
       if (images.length < files.length) notify({ text: '画布里现在只能放图片。' })
-      if (images.length > 0) await importFiles(images, accept)
+      if (images.length === 0) return
+      // 连续粘贴可能后发先到，切去另一张又切回来也要等这一张的所有批次都结束。
+      importing.set(current, (importing.get(current) ?? 0) + 1)
+      try {
+        await importFiles(images, accept)
+      } finally {
+        const left = (importing.get(current) ?? 1) - 1
+        if (left > 0) importing.set(current, left)
+        else importing.delete(current)
+      }
     },
     async exportPictures(nodeIds: readonly string[]) {
       const wanted = new Set(nodeIds)

@@ -3,7 +3,7 @@ import type {
   CanvasAssetSummary, CanvasBoardDocument, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasGenerationOptions, CanvasOutput, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import { uiErr, uiOk, type UiResult } from '../../../../core/common'
-import { restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
+import { redo, restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
 import { addNodes, createNode, removeNodes } from '../../../pages/canvas/board/board-model'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import type { ToastMessage } from '../../../ui/Toast'
@@ -1039,15 +1039,66 @@ describe('canvas controller, boards', () => {
     expect(toasts).toHaveLength(shown)
   })
 
+  it('keeps undo on the importing board safe through overlapping pastes and a failed import', async () => {
+    const { fake, controller, nodes } = await open()
+    const [first, second] = [fake.addProject('甲'), fake.addProject('乙')]
+    const paste = (name: string) => controller.board.importPictures([new File(['x'], name, { type: 'image/png' })], { x: 0, y: 0 })
+    controller.board.open(first)
+    await settleWork()
+    await paste('原图.png')
+    let refuse: () => void = () => undefined
+    fake.service.importPictureBytes.mockImplementationOnce(() => new Promise((resolve) => {
+      refuse = () => resolve(uiErr('PICTURE_UNSUPPORTED', '图片打不开。'))
+    }))
+    const pending = paste('损坏.png')
+    await settleWork()
+    await paste('后来.png')
+    controller.board.update(undo)
+    expect(nodes().map(({ title }) => title)).toEqual(['原图.png', '后来.png'])
+
+    controller.board.open(second)
+    await settleWork()
+    await paste('乙.png')
+    controller.board.update(undo)
+    expect(nodes()).toHaveLength(0)
+    controller.board.open(first)
+    controller.board.update(undo)
+    expect(nodes()).toHaveLength(2)
+    refuse()
+    await pending
+    controller.board.update(undo)
+    expect(nodes().map(({ title }) => title)).toEqual(['原图.png'])
+    controller.board.update(redo)
+    expect(nodes()).toHaveLength(2)
+  })
+
+  it('keeps an import started before a switch on its original board and undoes the batch together', async () => {
+    const { fake, controller, nodes } = await open()
+    const [first, second] = [fake.addProject('甲'), fake.addProject('乙')]
+    controller.board.open(first)
+    await settleWork()
+    const files = ['一.png', '二.png'].map((name) => new File(['x'], name, { type: 'image/png' }))
+    const pending = controller.board.importPictures(files, { x: 0, y: 0 })
+    controller.board.open(second)
+    await pending
+    await settleWork()
+    expect(shown(controller)).toEqual(['board', second])
+    expect(nodes()).toHaveLength(0)
+    controller.board.open(first)
+    expect(nodes()).toHaveLength(2)
+    controller.board.update(undo)
+    expect(nodes()).toHaveLength(0)
+  })
+
   describe('while an earlier board is still being read', () => {
     /** 「慢」点了还没读完，「快」早就打开过。 */
-    async function slowBoard() {
+    async function slowBoard(from: 'all' | 'board' = 'all') {
       const opened = await open()
       const { fake, controller } = opened
       const [slow, quick] = [fake.addProject('慢'), fake.addProject('快')]
       controller.board.open(quick)
       await settleWork()
-      controller.open('all')
+      if (from === 'all') controller.open('all')
       let answer: () => void = () => undefined
       const read = fake.service.openProject.getMockImplementation()!
       fake.service.openProject.mockImplementationOnce(async (input) => {
@@ -1075,6 +1126,32 @@ describe('canvas controller, boards', () => {
       controller.open('assets')
       await finish()
       expect(controller.getState().section).toBe('assets')
+    })
+
+    it('cancels a pending switch even when returning to the original page before the read ends', async () => {
+      const { controller, quick, finish } = await slowBoard('board')
+      const key = controller.getState().board!.key
+      expect(controller.board.canPaste(key)).toBe(false)
+      controller.open('all')
+      controller.open('board')
+      expect(controller.board.canPaste(key)).toBe(true)
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+    })
+
+    it('accepts a fresh paste after an open fails and rejects a stale board after a switch', async () => {
+      const { controller, quick, slow, finish } = await slowBoard('board')
+      const key = controller.getState().board!.key
+      controller.board.open('missing')
+      expect(controller.board.canPaste(key)).toBe(false)
+      await settleWork()
+      expect(controller.board.canPaste(key)).toBe(true)
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+      controller.board.open(slow)
+      await settleWork()
+      expect(controller.board.canPaste(key)).toBe(false)
+      expect(controller.board.canPaste(controller.getState().board!.key)).toBe(true)
     })
 
     it('stays on the board a picture was just put on', async () => {
