@@ -1208,9 +1208,14 @@ describe('codexhost-host', () => {
     const fixture = createWindowsCleanupFixture({})
     try {
       await fixture.start()
-      await fixture.host.dispose()
-      expect(fixture.host.getState().lastError).toBeNull()
+      // 这一条开的是真的 PowerShell，机器忙时头一次常常超过收尾的总时限（CI 上红过）。来不及认准的留着下次再收，
+      // 是定好的做法，总时限由上面几条看；这里认的是最后真的收掉了。12 秒比子进程自己退出的 15 秒短。
+      await vi.waitFor(async () => {
+        await fixture.host.dispose()
+        expect(fixture.host.getState().lastError).toBeNull()
+      }, { timeout: 12_000 })
       await vi.waitFor(() => expect(fixture.child.exitCode ?? fixture.child.signalCode).not.toBeNull())
+      expect(fixture.child.exitCode).not.toBe(0)
     } finally {
       fixture.child.kill()
     }
