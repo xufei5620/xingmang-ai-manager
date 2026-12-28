@@ -28,6 +28,13 @@ function fingerprint(requestId: string): string {
   return createHash('sha256').update(requestId).digest('hex').slice(0, fingerprintLength)
 }
 
+/** A fork already has history even before its first new message. Keep only
+ * fingerprints of inherited turns, never replay a receipt from the source. */
+export function inheritedRequests(item: IndexedConversation): string {
+  return (item.retiredRequests + item.receipts.filter(r => r.status === 'accepted').map(r => fingerprint(r.requestId)).join(''))
+    .slice(-recentReceipts * fingerprintLength)
+}
+
 /** This number was accepted long ago. All that is left to say is that it must not be sent again. */
 export function isRetired(item: IndexedConversation, requestId: string): boolean {
   const { retiredRequests } = item

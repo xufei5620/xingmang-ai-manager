@@ -157,7 +157,7 @@ export function journal(
           // Before that the number leads nowhere and would block this
           // conversation for good. The same goes for one it cannot open, if
           // all it could hold is a message nobody can confirm.
-          if (!item.receipts.length || (details.unopened && !item.receipts.some(r => r.status === 'accepted'))) {
+          if (!item.retiredRequests && (!item.receipts.length || (details.unopened && !item.receipts.some(r => r.status === 'accepted')))) {
             item.nativeSessionId = null
           }
         } else {
