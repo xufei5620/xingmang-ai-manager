@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { crashReportDsn, type CrashReportEnvironment } from './crash-report'
-import { createCrashReporter, type CrashReporterOptions } from './crash-reporter'
+import { createCrashReporter, createReportBudget, type CrashReporterOptions } from './crash-reporter'
+import { postProblemReport } from './problem-reports/sender'
+import type { ProblemReport } from './problem-reports/types'
 
 const runtime: CrashReportEnvironment = {
   release: 'xingmang-ai-manager@9.9.9',
@@ -40,6 +42,96 @@ function setup(
   })
   return { reporter, harness }
 }
+
+describe('shared report budget', () => {
+  const finding: ProblemReport = {
+    schema: 1, version: '9.9.9', os: 'linux', code: 'P05-app-auth', day: '20261228', count: 1,
+    checks: { auth: 'bad' }, changes: [],
+  }
+  const transport = {
+    dsn: crashReportDsn, now: () => new Date('2026-12-28T00:01:00Z'), signal: new AbortController().signal,
+  }
+
+  it('allows at most twenty attempts across both reporters even with a queued burst', async () => {
+    const budget = createReportBudget()
+    const { reporter, harness } = setup({ budget })
+    const fetchImpl = vi.fn(async () => new Response(null))
+    const details = Array.from({ length: 12 }, () => postProblemReport(finding, { ...transport, budget, fetchImpl }))
+    for (let index = 0; index < 12; index++) {
+      reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('crash ' + index) })
+    }
+    await Promise.all([...details, reporter.flush()])
+    expect(harness.calls.length + fetchImpl.mock.calls.length).toBe(20)
+    expect(budget.available()).toBe(false)
+    expect(await postProblemReport(finding, { ...transport, budget, fetchImpl })).toBe('unsent')
+    expect(harness.calls.length + fetchImpl.mock.calls.length).toBe(20)
+  })
+
+  it('does not dispatch queued details after a crash response stops reporting', async () => {
+    const budget = createReportBudget()
+    const { reporter } = setup({ budget }, () => new Response(null, { status: 429 }))
+    reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('crash') })
+    const fetchImpl = vi.fn(async () => new Response(null))
+    expect(await postProblemReport(finding, { ...transport, budget, fetchImpl })).toBe('unsent')
+    await reporter.flush()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('flushes only through the last crash and bounds stalled requests and bodies in the shared queue', async () => {
+    vi.useFakeTimers()
+    try {
+      const budget = createReportBudget()
+      const { reporter } = setup({ budget })
+      reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('crash') })
+      const finished = vi.fn()
+      const fetchImpl = vi.fn(async () => new Response(null))
+        .mockImplementationOnce(() => new Promise<Response>(() => {}))
+        .mockImplementationOnce(async () => new Response(new ReadableStream()))
+      const details = Array.from({ length: 3 }, () => postProblemReport(finding, { ...transport, budget, fetchImpl }))
+      const flushed = reporter.flush().then(finished)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(finished).toHaveBeenCalledTimes(1)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(16_000)
+      expect(fetchImpl).toHaveBeenCalledTimes(3)
+      expect(await Promise.all(details)).toEqual(['unknown', 'sent', 'sent'])
+      await flushed
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not dispatch queued crashes after a rejected detail and resets only on a fresh budget', async () => {
+    const budget = createReportBudget()
+    const { reporter, harness } = setup({ budget })
+    const sent = postProblemReport(finding, { ...transport, budget, fetchImpl: async () => new Response(null, { status: 413 }) })
+    reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('crash') })
+    expect(await sent).toBe('unknown')
+    await reporter.flush()
+    expect(harness.calls).toEqual([])
+    expect(budget.available()).toBe(false)
+    expect(createReportBudget().available()).toBe(true)
+  })
+
+  it('keeps the local crash limit and charges neither duplicates nor disabled sends to the shared budget', async () => {
+    const budget = createReportBudget(2)
+    const { reporter, harness } = setup({ budget, maxEventsPerSession: 1 })
+    const crash = { mechanism: 'uncaughtException', source: 'main', error: new Error('crash') } as const
+    reporter.report(crash)
+    reporter.report(crash)
+    reporter.report({ ...crash, error: new Error('another crash') })
+    await reporter.flush()
+    expect(harness.calls).toHaveLength(1)
+    const disabled = setup({ budget })
+    disabled.reporter.report(crash)
+    disabled.harness.enabled = false
+    await disabled.reporter.flush()
+    expect(budget.available()).toBe(true)
+    const fetchImpl = vi.fn(async () => new Response(null))
+    expect(await postProblemReport(finding, { ...transport, budget, fetchImpl })).toBe('sent')
+    expect(budget.available()).toBe(false)
+  })
+})
 
 describe('createCrashReporter', () => {
   it('posts one sentry envelope per distinct crash', async () => {
@@ -129,6 +221,14 @@ describe('createCrashReporter', () => {
     })
     reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('one') })
     await reporter.flush()
+    reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('two') })
+    await reporter.flush()
+    expect(harness.calls).toHaveLength(1)
+  })
+
+  it('stops on an already followed redirect even when the destination has the same origin', async () => {
+    const { reporter, harness } = setup({}, () => Object.defineProperty(new Response(null), 'redirected', { value: true }))
+    reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('one') })
     reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('two') })
     await reporter.flush()
     expect(harness.calls).toHaveLength(1)

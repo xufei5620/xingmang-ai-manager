@@ -9,6 +9,7 @@ import {
   offeredModelUpgradeKey,
   onAppSettingsWritten,
   readAppSettings,
+  readProblemReportingBatch,
   setOfficialProvider,
   updateAppSettings,
   writeAppSettings,
@@ -645,6 +646,24 @@ describe('field-wise settings updates (①栏11)', () => {
     expect(readAppSettings(filePath).crashReporting).toBe(false)
     await updateAppSettings(filePath, { version: 2, crashReporting: true })
     expect(readAppSettings(filePath)).not.toHaveProperty('crashReporting')
+  })
+
+  it('rotates the private problem batch with opt-out and never exposes it through the settings model', async () => {
+    const filePath = temporarySettingsPath()
+    const batch = '7b28b724-39c9-4ef9-8c2d-42aeb55ad090'
+    fs.writeFileSync(filePath, JSON.stringify({ ...settings(), problemReportingNoticeShown: true }))
+    expect(readProblemReportingBatch(filePath, batch)).toBe(batch)
+    await updateAppSettings(filePath, { version: 2, crashReporting: false })
+    expect(readProblemReportingBatch(filePath, batch)).toBeNull()
+    await updateAppSettings(filePath, { version: 2, crashReporting: true })
+    const renewed = readProblemReportingBatch(filePath, batch)
+    expect(renewed).toBeTruthy()
+    expect(renewed).not.toBe(batch)
+    await updateAppSettings(filePath, { version: 2, theme: 'dark' })
+    expect(readProblemReportingBatch(filePath, batch)).toBe(renewed)
+    expect(readAppSettings(filePath)).not.toHaveProperty('problemReportingBatch')
+    expect((await normalizeAppSettings(filePath)).written).toBe(false)
+    expect(readProblemReportingBatch(filePath, 'bad')).toBeNull()
   })
 
   it('reads a malformed crash-reporting value as "reporting on"', () => {

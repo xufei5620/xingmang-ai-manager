@@ -1,4 +1,4 @@
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText, requestWithAbort } from './bounded-response'
 import {
   buildCrashReportEnvelope,
   buildCrashReportEvent,
@@ -8,6 +8,7 @@ import {
   type CrashReportEnvironment,
   type CrashReportInput,
 } from './crash-report'
+import { classifyNetworkFailure } from './network-failure'
 
 export interface CrashReporterOptions {
   dsn: string
@@ -22,6 +23,7 @@ export interface CrashReporterOptions {
   now?: () => Date
   /** Send failures are recorded locally; they are never retried or surfaced. */
   onSendFailure?: (error: unknown) => void
+  budget?: ReportBudget
   maxEventsPerSession?: number
   timeoutMs?: number
 }
@@ -39,6 +41,62 @@ const DEFAULT_TIMEOUT_MS = 8_000
 const MAX_RESPONSE_BYTES = 16 * 1024
 const redirectStatuses = new Set([301, 302, 303, 307, 308])
 
+type ReportOutcome = 'sent' | 'unsent' | 'unknown'
+
+export interface ReportBudget {
+  available(): boolean
+  send(current: () => boolean, attempt: () => Promise<ReportOutcome | 'stop'>): Promise<ReportOutcome>
+}
+
+// Both reporters use the same ingest project. Serialize attempts so a refusal
+// also covers work already queued by the other reporter. Charge only once,
+// immediately before dispatch, even if the proxy needs a direct fallback.
+export function createReportBudget(maxEvents = DEFAULT_MAX_EVENTS): ReportBudget {
+  let remaining = maxEvents
+  let queue = Promise.resolve()
+  function available() { return remaining > 0 }
+  return {
+    available,
+    send(current, attempt) {
+      const result = queue.then(async (): Promise<ReportOutcome> => {
+        if (!available() || !current()) return 'unsent'
+        remaining -= 1
+        const outcome = await attempt()
+        if (outcome !== 'stop') return outcome
+        remaining = 0
+        return 'unknown'
+      }).catch(error => {
+        // Electron can reject a manual redirect without exposing a Response.
+        if (classifyNetworkFailure(error) === 'intercepted') remaining = 0
+        throw error
+      })
+      queue = result.then(() => undefined, () => undefined)
+      return result
+    },
+  }
+}
+
+function shouldStopReporting(response: Response, origin: string): boolean {
+  if (response.status === 429 || response.status === 413) return true
+  if (response.redirected || response.type === 'opaqueredirect' || redirectStatuses.has(response.status)) return true
+  try {
+    return !!response.url && new URL(response.url).origin !== origin
+  } catch {
+    return true
+  }
+}
+
+export async function readReportResponse(response: Response, origin: string, signal: AbortSignal): Promise<'stop' | 'sent' | 'unknown'> {
+  if (shouldStopReporting(response, origin)) {
+    discardResponseBody(response.body)
+    return 'stop'
+  }
+  // Only the status is a receipt. Bound draining the body as well, since a
+  // stalled stream would otherwise block both reporters for the whole session.
+  await readBoundedResponseText(response, MAX_RESPONSE_BYTES, '问题报告', { guard: { signal } }).catch(() => '')
+  return response.ok ? 'sent' : 'unknown'
+}
+
 export function inactiveCrashReporter(): CrashReporter {
   return { configured: false, report: () => undefined, flush: () => Promise.resolve() }
 }
@@ -47,12 +105,12 @@ async function postEnvelope(
   endpoint: CrashReportEndpoint,
   body: string,
   options: CrashReporterOptions,
-): Promise<'sent' | 'stop'> {
+): Promise<'sent' | 'stop' | 'unknown'> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   timeout.unref?.()
   try {
-    const response = await options.fetchImpl(endpoint.envelopeUrl, {
+    const response = await requestWithAbort(controller.signal, () => options.fetchImpl(endpoint.envelopeUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-sentry-envelope' },
       body,
@@ -62,23 +120,8 @@ async function postEnvelope(
       // A redirect would carry the stack trace to a host the DSN never named.
       redirect: 'manual',
       signal: controller.signal,
-    })
-    if (redirectStatuses.has(response.status)) return 'stop'
-    if (response.url) {
-      let responseOrigin = ''
-      try {
-        responseOrigin = new URL(response.url).origin
-      } catch {
-        return 'stop'
-      }
-      if (responseOrigin !== endpoint.origin) return 'stop'
-    }
-    // Read the body so the connection can close, but never act on it: nothing
-    // the ingest endpoint answers changes what this process does next.
-    await readBoundedResponseText(response, MAX_RESPONSE_BYTES, '崩溃上报').catch(() => '')
-    // 429 (rate limited) and 413 (too large) mean the project is refusing this
-    // client for a while. Retrying inside a crash loop only makes it worse.
-    return response.status === 429 || response.status === 413 ? 'stop' : 'sent'
+    }))
+    return await readReportResponse(response, endpoint.origin, controller.signal)
   } finally {
     clearTimeout(timeout)
   }
@@ -90,15 +133,14 @@ export function createCrashReporter(options: CrashReporterOptions): CrashReporte
 
   const now = options.now ?? (() => new Date())
   const maxEvents = options.maxEventsPerSession ?? DEFAULT_MAX_EVENTS
+  const budget = options.budget ?? createReportBudget(maxEvents)
   const seen = new Set<string>()
-  let sent = 0
-  let stopped = false
-  let queue: Promise<void> = Promise.resolve()
+  let lastCrash = Promise.resolve()
 
   return {
     configured: true,
     report(input: CrashReportInput): void {
-      if (stopped || sent >= maxEvents || !options.isEnabled()) return
+      if (seen.size >= maxEvents || !budget.available() || !options.isEnabled()) return
       let body: string
       let signature: string
       try {
@@ -111,20 +153,11 @@ export function createCrashReporter(options: CrashReporterOptions): CrashReporte
         return
       }
       seen.add(signature)
-      sent += 1
-      queue = queue.then(async () => {
-        // Re-checked inside the queued slot: the user may have switched the
-        // reporter off while an earlier envelope was still in flight.
-        if (stopped || !options.isEnabled()) return
-        try {
-          if (await postEnvelope(endpoint, body, options) === 'stop') stopped = true
-        } catch (error) {
-          options.onSendFailure?.(error)
-        }
-      })
+      lastCrash = budget.send(options.isEnabled, () => postEnvelope(endpoint, body, options))
+        .then(() => undefined, error => options.onSendFailure?.(error))
     },
     flush(): Promise<void> {
-      return queue.then(() => undefined, () => undefined)
+      return lastCrash.then(() => undefined, () => undefined)
     },
   }
 }

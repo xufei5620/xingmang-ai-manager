@@ -4,8 +4,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { updateAppSettings } from '../app-settings'
+import { readAppSettings, updateAppSettings } from '../app-settings'
+import { problemReasonCodes } from '../problem-reports/codes'
 import * as localData from '../safe-local-data'
+import { createInstallFailureObserver, usageEventForOperation } from '../usage-stats'
 import { createUsageStatsReporter } from '../usage-stats-reporter'
 import { createProblemReports, type ProblemReports } from './problem-reports'
 
@@ -16,13 +18,13 @@ let batch: string | null
 const reporters: ProblemReports[] = []
 const now = () => new Date('2026-12-28T00:05:00Z')
 const metadata = { xingmangProblemReports: true, xingmangLocalBuild: false, xingmangTestingBuild: false, version: '0.9.58' }
-const shown = { version: 2, problemReportingNoticeShown: true }
+const shown = { version: 2, workspace: 'test', problemReportingNoticeShown: true }
 const hang = { kind: 'hang', hang: 'unexpectedExit' } as const
 const install = { kind: 'install', target: 'codex', detail: { step: 'download', reason: 'interrupted' }, category: 'network' } as const
 
-function open(fetchImpl: (url: string, init: RequestInit) => Promise<Response>) {
+function open(fetchImpl: (url: string, init: RequestInit) => Promise<Response>, crashReportingEnabled?: () => boolean) {
   const reports = createProblemReports({
-    directory, readBatch: () => batch, fetchImpl, now, platform: 'win32', metadata,
+    directory, readBatch: () => batch, fetchImpl, now, platform: 'win32', metadata, crashReportingEnabled,
     env: {}, dsn: 'https://example123@demo.ingest.sentry.io/123',
   })!
   reporters.push(reports)
@@ -76,6 +78,113 @@ describe('problem report bootstrap', () => {
     await reports.idle()
     expect(fetchImpl).not.toHaveBeenCalled()
     expect(existsSync(file)).toBe(false)
+  })
+
+  it('requires the entire primary settings record even if a notice flag can be read', async () => {
+    await writeFile(settings + '.bak', JSON.stringify({ ...shown, crashReporting: false }))
+    const send = vi.fn(async () => new Response(null))
+    const reports = open(send)
+    for (const text of [
+      JSON.stringify({ ...shown, workspace: undefined }),
+      JSON.stringify({ ...shown, workspace: '  ' }),
+      JSON.stringify({ ...shown, workspace: 1 }),
+      JSON.stringify(shown).replace('{', '{"crashReporting":false,"crashReporting":true,'),
+    ]) {
+      await writeFile(settings, text)
+      reports.record(install)
+      await reports.idle()
+      expect(send).not.toHaveBeenCalled()
+      expect(await reports.prepareCounts('/stats')).toBeNull()
+      expect(existsSync(file)).toBe(false)
+    }
+  })
+
+  it('honors the live crash switch even when the primary record looks enabled', async () => {
+    const send = vi.fn(async () => new Response(null))
+    const reports = open(send, () => false)
+    reports.start()
+    reports.record(hang)
+    await reports.idle()
+    expect(send).not.toHaveBeenCalled()
+    expect(await reports.prepareCounts('/stats')).toBeNull()
+    expect(existsSync(file)).toBe(false)
+  })
+
+  it('does not retry a queued report if the application has fallen back to a disabled backup', async () => {
+    const first = open(async () => { throw new Error('net::ERR_INTERNET_DISCONNECTED') })
+    first.record(install)
+    await first.idle()
+    first.stop()
+    await writeFile(settings + '.bak', JSON.stringify({ ...shown, crashReporting: false }))
+    await writeFile(settings, JSON.stringify({ ...shown, workspace: null }))
+    expect(readAppSettings(settings).crashReporting).toBe(false)
+    const send = vi.fn(async () => new Response(null))
+    const next = open(send)
+    next.start()
+    await next.idle()
+    expect(send).not.toHaveBeenCalled()
+    expect(await next.prepareCounts('/stats')).toBeNull()
+    expect(existsSync(file)).toBe(false)
+  })
+
+  it('keeps installation and update failures distinct on both problem channels', async () => {
+    const sent: string[] = []
+    const reports = open(async (_url, init) => {
+      sent.push(JSON.parse(String(init.body).split('\n')[2]).message)
+      return new Response(null)
+    })
+    const observe = createInstallFailureObserver(operation => {
+      const event = usageEventForOperation(operation)
+      if (event) reports.record(event)
+    })
+    for (const task of ['install', 'update', 'update'] as const) {
+      observe('codex', new Error('read ECONNRESET'), 'download', task)
+    }
+    await reports.idle()
+    expect(sent).toEqual(['P01-cx-dl-cut', 'P02-cx-dl-cut'])
+    expect((await reports.prepareCounts('/stats'))?.pathName)
+      .toBe('/stats?p=1~20261228~0.9.58~windows~P01-cx-dl-cut~1_1~20261228~0.9.58~windows~P02-cx-dl-cut~1')
+  })
+
+  it('reports only the actual UTC days of pending exits within the last seven days', async () => {
+    const sent: string[] = []
+    const reports = open(async (_url, init) => {
+      sent.push(JSON.parse(String(init.body).split('\n')[2]).extra.problem.day)
+      return new Response(null)
+    })
+    const exitTimes = ['2026-12-18', '2026-12-21', '2026-12-22', '2026-12-27T23:59:59Z',
+      '2026-12-27T23:59:59.500Z', '2026-12-29'].map(Date.parse)
+    reports.record({ ...hang, exitTimes })
+    await reports.idle()
+    expect(sent).toEqual(['20261222', '20261227'])
+    reports.record({ ...hang, exitTimes: [Date.parse('2026-12-28T00:01Z')] })
+    await reports.idle()
+    const counts = await reports.prepareCounts('/stats')
+    expect(counts?.pathName.match(/2026\d{4}/g)).toEqual(['20261222', '20261227', '20261228'])
+    await counts!.settle('sent')
+    reports.record({ ...hang, exitTimes })
+    await reports.idle()
+    expect(sent).toEqual(['20261222', '20261227', '20261228'])
+    expect(await reports.prepareCounts('/stats')).toBeNull()
+  })
+
+  it.each([429, 413, 302, 202])('leaves unscheduled details for the next launch after status %i or the delivery limit', async (status) => {
+    const send = vi.fn(async () => new Response(null, { status }))
+    const reports = open(send)
+    const limit = status === 202 ? 20 : 1
+    for (const reason of Object.values(problemReasonCodes).slice(0, limit + 1)) {
+      reports.record({ code: `P03-cx-${reason}`, checks: {}, changes: [] })
+    }
+    reports.record(install)
+    reports.retry()
+    await reports.idle()
+    expect(send).toHaveBeenCalledTimes(limit)
+    reports.stop()
+    const resumed = vi.fn(async () => new Response(null))
+    const next = open(resumed)
+    next.start()
+    await next.idle()
+    expect(resumed).toHaveBeenCalledTimes(2)
   })
 
   it('writes before dispatch, retries offline details on restart and keeps counts on the original daily request', async () => {
@@ -168,6 +277,122 @@ describe('problem report bootstrap', () => {
     await reports.idle()
     expect(offline).toHaveBeenCalledTimes(1)
     expect(existsSync(file)).toBe(false)
+  })
+
+  it.each(['marker', 'baseline', 'shutdown'])('revokes both channels and the baseline across an interrupted opt-out (%s)', async (failure) => {
+    const baseline = join(directory, 'problem-baseline.json')
+    const first = open(async () => { throw new Error('net::ERR_INTERNET_DISCONNECTED') })
+    first.start()
+    first.record(install)
+    await first.idle()
+    expect(await readFile(file, 'utf8')).toContain('P01-cx-dl-cut')
+    await writeFile(baseline, 'old')
+    if (failure === 'shutdown') first.stop()
+    const write = localData.writeAtomicSafeUtf8File
+    const remove = localData.removeSafeDataFile
+    const removeSync = localData.removeSafeDataFileSync
+    const blocked = (name: string) => {
+      if ((failure === 'marker' && name.endsWith('.discard')) || (failure === 'baseline' && name === baseline)) {
+        throw new Error('busy')
+      }
+    }
+    const mockWrite = vi.spyOn(localData, 'writeAtomicSafeUtf8File').mockImplementation(async (...args) => {
+      blocked(args[0])
+      return write(...args)
+    })
+    const mockRemove = vi.spyOn(localData, 'removeSafeDataFile').mockImplementation(async (...args) => {
+      blocked(args[0])
+      return remove(...args)
+    })
+    const mockRemoveSync = vi.spyOn(localData, 'removeSafeDataFileSync').mockImplementation((...args) => {
+      blocked(args[0])
+      return removeSync(...args)
+    })
+    try {
+      await updateAppSettings(settings, { version: 2, crashReporting: false })
+      await first.idle()
+      first.stop()
+    } finally {
+      mockWrite.mockRestore()
+      mockRemove.mockRestore()
+      mockRemoveSync.mockRestore()
+    }
+    await updateAppSettings(settings, { version: 2, crashReporting: true })
+    // This base predates the UI that records the notice.
+    await writeFile(settings, JSON.stringify({ ...JSON.parse(await readFile(settings, 'utf8')), problemReportingNoticeShown: true }))
+    const send = vi.fn(async () => new Response(null))
+    const next = open(send)
+    next.start()
+    await next.idle()
+    expect(send).not.toHaveBeenCalled()
+    expect(await next.prepareCounts('/stats')).toBeNull()
+    expect(existsSync(baseline)).toBe(false)
+    next.record(hang)
+    await next.idle()
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['usage', 'crashes'])('keeps only deduplication for a delivered code when %s is disabled and re-enabled', async (kind) => {
+    const send = vi.fn(async () => new Response(null))
+    const reports = open(send)
+    reports.start()
+    reports.record(install)
+    await reports.idle()
+    await (await reports.prepareCounts('/stats'))!.settle('sent')
+    if (kind === 'crashes') {
+      await updateAppSettings(settings, { version: 2, crashReporting: false })
+      await reports.idle()
+      await updateAppSettings(settings, { version: 2, crashReporting: true })
+    } else {
+      batch = null
+      await reports.discard()
+      batch = randomUUID()
+    }
+    reports.stop()
+    const next = open(send)
+    next.start()
+    next.record(install)
+    next.record(hang)
+    await next.idle()
+    expect(send).toHaveBeenCalledTimes(2)
+    expect((await next.prepareCounts('/stats'))?.pathName).toBe('/stats?p=1~20261228~0.9.58~windows~P12-app-crash~1')
+  })
+
+  it('forgets a baseline even if the previous consent had no pending reports to clear', async () => {
+    const baseline = join(directory, 'problem-baseline.json')
+    const first = open(vi.fn())
+    first.start()
+    await first.idle()
+    await writeFile(baseline, 'old')
+    first.stop()
+    batch = randomUUID()
+    const next = open(vi.fn())
+    next.start()
+    await next.idle()
+    expect(existsSync(baseline)).toBe(false)
+  })
+
+  it('discards old data even if the marker cannot be created before shutdown', async () => {
+    const first = open(async () => { throw new Error('net::ERR_INTERNET_DISCONNECTED') })
+    first.record(install)
+    await first.idle()
+    const write = localData.writeAtomicSafeUtf8File
+    const denied = vi.spyOn(localData, 'writeAtomicSafeUtf8File').mockImplementation(async (...args) => {
+      if (args[0].endsWith('.discard')) throw new Error('busy')
+      return write(...args)
+    })
+    try {
+      await first.discard()
+      first.stop()
+    } finally {
+      denied.mockRestore()
+    }
+    const send = vi.fn(async () => new Response(null))
+    const next = open(send)
+    next.start()
+    await next.idle()
+    expect(send).not.toHaveBeenCalled()
+    expect(await next.prepareCounts('/stats')).toBeNull()
   })
 
   it('keeps a reserved count recoverable when only the details handoff was uncertain', async () => {

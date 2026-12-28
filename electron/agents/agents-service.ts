@@ -402,7 +402,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         } else {
           const progress = tasks.get(id)
           const failed = await describeFailure(error, task, id)
-          if (failed.reason !== 'needs-restart') deps.onInstallFailure?.(id, error, progress?.kind !== 'failed' ? progress?.step : undefined)
+          if (failed.reason !== 'needs-restart') deps.onInstallFailure?.(id, error, progress?.kind !== 'failed' ? progress?.step : undefined, task)
           tasks.set(id, failed)
           failure = failed
           deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: false })

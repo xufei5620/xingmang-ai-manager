@@ -9,7 +9,7 @@ import { assertRecoveryPath, ownershipProbeRoot, readRecoveryFile, syncRecoveryD
 import { isRecoveryUuid, parseStrictJson } from '../recovery-inbox-v1'
 import { tryRecoveryLock } from '../recovery-lock'
 import {
-  ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFileSync, writeAtomicSafeUtf8File
+  appendSafeUtf8FileSync, ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFileSync, writeAtomicSafeUtf8File
 } from '../safe-local-data'
 import { usageStatsDay } from '../usage-stats'
 import type { ProblemCode, ProblemCount, ProblemReport } from './types'
@@ -43,6 +43,13 @@ interface Queue {
 const label = '问题报告'
 const maxBytes = 128 * 1024
 const maxRows = 100
+const exitCode = 'P12-app-crash'
+
+function validBatch(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const parts = value.split(':')
+  return parts.length <= 2 && parts.every(isRecoveryUuid)
+}
 
 function invalid(): never {
   throw new Error('问题报告记录无效。')
@@ -60,7 +67,7 @@ function parseSlot<T extends ProblemCount>(value: unknown, parse: (raw: unknown)
 // Never turn malformed storage into a fresh queue or a retryable delivery.
 function parseQueue(raw: Buffer): Queue {
   const value = parseStrictJson(raw, maxBytes)
-  if (!isRecord(value) || !isRecoveryUuid(value.batch) || !validReportDay(value.day)
+  if (!isRecord(value) || !validBatch(value.batch) || !validReportDay(value.day)
     || !Array.isArray(value.rows) || value.rows.length > maxRows) invalid()
   const seen = new Set<string>()
   const rows: Row[] = []
@@ -98,43 +105,84 @@ async function locked<T>(directory: string, run: (file: string, root: string) =>
   throw new Error('问题报告正在保存。')
 }
 
-// Crash reporting may be re-enabled without rotating the anonymous usage
-// batch. Persist revocation separately so a locked queue cannot be replayed
-// after a restart. Clear the marker last, with both removals under the lock.
-function finishDiscard(file: string, root: string) {
+// A delivered channel is already counted. Retain only its day and code,
+// never the pending body or anything that could be dispatched after opt-in.
+function receiptsOnly(queue: Queue): Row[] {
+  return queue.rows
+    .filter(row => (row.day === queue.day || row.code === exitCode) && (!row.detail || !row.count))
+    .map(({ day, code }) => ({ day, code, detail: null, count: null }))
+}
+
+function clearBaseline(root: string) {
+  const file = join(root, 'problem-baseline.json')
+  assertRecoveryPath(file)
+  removeSafeDataFileSync(file, '问题自查基线')
+}
+
+// The marker covers both files. A failed cleanup must be finished under
+// the same lock on the next launch, before either channel can reserve.
+async function finishDiscard(file: string, root: string) {
   const marker = file + '.discard'
   if (readSafeUtf8FileSync(marker, label, 16) === null) return
-  assertRecoveryPath(file)
-  removeSafeDataFileSync(file, label)
+  const raw = await readRecoveryFile(file, maxBytes)
+  let queue: Queue | null = null
+  if (raw) {
+    try {
+      queue = parseQueue(raw)
+    } catch {
+      // A damaged queue cannot supply receipts. Opt-out still removes it.
+    }
+  }
+  const rows = queue && receiptsOnly(queue)
+  if (queue && rows?.length) {
+    await writeAtomicSafeUtf8File(file, JSON.stringify({ ...queue, rows }), label, {
+      beforeReplace() {
+        if (readSafeUtf8FileSync(file, label, maxBytes) !== raw?.toString('utf8')) invalid()
+      }
+    })
+  } else {
+    assertRecoveryPath(file)
+    removeSafeDataFileSync(file, label)
+  }
+  clearBaseline(root)
   syncRecoveryDirectory(root)
   removeSafeDataFileSync(marker, label)
   syncRecoveryDirectory(root)
 }
 
 export function createProblemStore(options: StoreOptions) {
-  async function update<T>(change: (queue: Queue) => T, receiptBatch?: string): Promise<T | null> {
+  async function update<T>(change: (queue: Queue, oldest: string) => T, receiptBatch?: string): Promise<T | null> {
     const batch = options.readBatch()
-    if (!isRecoveryUuid(batch) || (receiptBatch && receiptBatch !== batch)) return null
+    if (!validBatch(batch) || (receiptBatch && receiptBatch !== batch)) return null
     return locked(options.directory, async (file, root) => {
       if (options.readBatch() !== batch) return null
-      finishDiscard(file, root)
+      await finishDiscard(file, root)
       const raw = await readRecoveryFile(file, maxBytes)
       const previous = raw && parseQueue(raw)
       if (receiptBatch && previous?.batch !== receiptBatch) return null
       const now = options.now?.() ?? new Date()
       const today = usageStatsDay(now)
-      const queue: Queue = previous?.batch === batch ? previous : { batch, day: today, rows: [] }
+      const queue: Queue = previous ?? { batch, day: today, rows: [] }
+      // The preferences may have been committed just before shutdown,
+      // before the opt-out listener could even write its discard marker.
+      if (!previous || queue.batch !== batch) {
+        clearBaseline(root)
+        queue.batch = batch
+        queue.rows = receiptsOnly(queue)
+      }
       // A clock rollback must not reopen a pruned day or lose a known receipt.
       if (!validReportDay(today) || (!receiptBatch && today < queue.day) || options.readBatch() !== batch) return null
       if (today > queue.day) queue.day = today
       const oldest = usageStatsDay(new Date(now.getTime() - 6 * 86_400_000))
-      const keep = (row: Row) => row.day >= oldest && (row.day === queue.day || row.detail || row.count)
+      const keep = (row: Row) => row.day >= oldest && (row.day === queue.day || row.code === exitCode || row.detail || row.count)
       if (!receiptBatch) queue.rows = queue.rows.filter(keep)
-      const result = change(queue)
+      const result = change(queue, oldest)
       if (receiptBatch) queue.rows = queue.rows.filter(keep)
       const before = raw?.toString('utf8') ?? null
       const content = JSON.stringify(queue)
-      if (before !== content && (before !== null || queue.rows.length > 0)) {
+      // Even an empty queue binds the baseline to both switches. Otherwise
+      // a session without a single failure leaves no way to detect opt-out.
+      if (before !== content) {
         await writeAtomicSafeUtf8File(file, content, label, {
           beforeReplace() {
             if (options.readBatch() !== batch || ownershipProbeRoot(options.directory) !== root
@@ -173,8 +221,9 @@ export function createProblemStore(options: StoreOptions) {
       const count = parseProblemCount(detail)
       if (!detail || !count) return false
       const { day, code } = detail
-      return await update(queue => {
-        if (day !== queue.day || queue.rows.length >= maxRows
+      return await update((queue, oldest) => {
+        // Only the startup exit log can supply earlier occurrence days.
+        if (day > queue.day || day < oldest || (day !== queue.day && code !== exitCode) || queue.rows.length >= maxRows
           || queue.rows.some(row => row.day === day && row.code === code)) return false
         queue.rows.push({ day, code, detail: { body: detail, attempt: null }, count: { body: count, attempt: null } })
         return true
@@ -210,9 +259,16 @@ export function createProblemStore(options: StoreOptions) {
     async clear(): Promise<void> {
       const root = ownershipProbeRoot(options.directory)
       ensureSafeDataDirectory(root, label)
-      await writeAtomicSafeUtf8File(join(root, 'problem-reports.json.discard'), '1', label)
+      const marker = join(root, 'problem-reports.json.discard')
+      try {
+        await writeAtomicSafeUtf8File(marker, '1', label)
+      } catch {
+        // The presence of the marker alone revokes the queue, even when
+        // the filesystem cannot stage or rename a temporary file.
+        if (readSafeUtf8FileSync(marker, label, 16) === null) appendSafeUtf8FileSync(marker, '1', label, { durable: true })
+      }
       syncRecoveryDirectory(root)
-      await locked(options.directory, async (file, lockedRoot) => finishDiscard(file, lockedRoot))
+      await locked(options.directory, finishDiscard)
     }
   }
 }
