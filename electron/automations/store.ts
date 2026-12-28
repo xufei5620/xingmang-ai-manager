@@ -67,6 +67,8 @@ export interface StoredRun {
 }
 
 export interface AutomationState {
+  /** 登录过期停下的，下一次登录只排以后的时段。普通关机、休眠仍会补跑。 */
+  readonly skipCatchUp?: true
   readonly tasks: readonly StoredTask[]
   /** 最近的在前。 */
   readonly runs: readonly StoredRun[]
@@ -181,13 +183,15 @@ export function createAutomationStore({ userDataPath, storage }: {
   })
   return {
     async read(owner) {
-      const loaded = await file.read(owner, ({ tasks, runs }) => (
-        Array.isArray(tasks) && tasks.every(isStoredTask) && Array.isArray(runs) && runs.every(isStoredRun) ? { tasks, runs } : null
-      ))
+      const loaded = await file.read<AutomationState>(owner, ({ tasks, runs, skipCatchUp }) => {
+        if (skipCatchUp !== undefined && skipCatchUp !== true) return null
+        if (!Array.isArray(tasks) || !tasks.every(isStoredTask) || !Array.isArray(runs) || !runs.every(isStoredRun)) return null
+        return skipCatchUp ? { tasks, runs, skipCatchUp } : { tasks, runs }
+      })
       if (!loaded) return { tasks: [], runs: [] }
       return loaded.restored ? { ...loaded.value, restored: true } : loaded.value
     },
-    write: (owner, { tasks, runs }) => file.write(owner, { tasks, runs }),
+    write: (owner, { tasks, runs, skipCatchUp }) => file.write(owner, { tasks, runs, skipCatchUp }),
     refreshPrevious: (owner) => file.refreshPrevious(owner),
   }
 }

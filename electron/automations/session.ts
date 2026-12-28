@@ -66,7 +66,7 @@ export interface AutomationSession {
   /** 唤醒、网络恢复以后可以叫一下。 */
   wake(): void
   resumed(): void
-  close(reason: 'app-restarted' | 'account-switched'): Promise<void>
+  close(reason: 'app-restarted' | 'account-switched' | 'account-expired'): Promise<void>
 }
 
 type TurnEndEvent = Extract<AutomationConversationEvent, { type: 'stopped' | 'failed' }>
@@ -136,10 +136,13 @@ export function createAutomationSession(
   // 只在登录、续期时记下，到点时不去读当前登录：那时可能已经换了人。
   initialLease: UiAccountLease,
   onChange: () => void,
+  afterExpiry = false,
 ): AutomationSession {
   const { store, conversations, host, limiter, now, setTimer } = environment
+  const signedInAt = localSlot(now())
   let state: AutomationState = { tasks: [], runs: [] }
   let chain: Promise<unknown> = Promise.resolve()
+  let closing = false
   let closed = false
   let lease = initialLease
   const flights = new Map<string, Flight>()
@@ -217,6 +220,7 @@ export function createAutomationSession(
   }
 
   function notify(run: StoredRun, kind: AutomationNotice['kind'], body: string, requestId?: string): void {
+    if (closing) return
     try {
       // 接着做以后又停下来，是另一件事，要再提醒。
       const key = [run.runId, run.requestIds.length, kind, requestId ?? ''].join(':')
@@ -290,7 +294,7 @@ export function createAutomationSession(
   function claimDue(due: DueTask): Promise<DueTaskOutcome> {
     return enqueue(async () => {
       const task = state.tasks.find((item) => item.taskId === due.taskId)
-      if (closed || !task?.enabled) return 'claimed'
+      if (closing || !task?.enabled) return 'claimed'
       // 到点那一刻客户刚好在保存：定时器手里可能还是旧的。领过的、时间已经改掉的都不再跑。
       if (due.slot <= task.after || JSON.stringify(due.schedule) !== JSON.stringify(task.schedule)) return 'claimed'
       await settleAnswered((run) => run.taskId === task.taskId)
@@ -355,6 +359,7 @@ export function createAutomationSession(
   }
 
   function launch(run: StoredRun, requestedByCustomer: boolean): void {
+    if (closing) return
     const held = flights.get(run.runId)
     const flight = addFlight(run, requestedByCustomer)
     if (held) {
@@ -374,7 +379,7 @@ export function createAutomationSession(
   function pump(): void {
     const occupied = [...flights.values()].filter((flight) => flight.occupying)
     for (const runId of [...waiting]) {
-      if (closed || occupied.length >= MAX_CONCURRENT_RUNS) return
+      if (closing || occupied.length >= MAX_CONCURRENT_RUNS) return
       const flight = flights.get(runId)
       if (flight && occupied.some((other) => other.folderKey === flight.folderKey)) continue
       waiting.splice(waiting.indexOf(runId), 1)
@@ -518,6 +523,7 @@ export function createAutomationSession(
         return
       }
     }
+    if (closed || signal.aborted) return
     // 重新打开软件、重新登录以后，要先把原来的对话接上，可能要等一会儿。这时还没记成「已经交出去」：
     // 客户点停止、停用、删除，换账号、准备退出，都停在这里，接上了也不发。
     const reconnecting = conversations.reconnect({ lease, conversationId, folderId: queued.folderId })
@@ -616,7 +622,7 @@ export function createAutomationSession(
    */
   async function settleAnswered(match: (run: StoredRun) => boolean): Promise<void> {
     for (const run of state.runs.filter((item) => item.status === 'awaiting-answer' && item.pendingRequestId === null && match(item))) {
-      if (closed || run.conversationId === null) continue
+      if (closing || run.conversationId === null) continue
       const text = await withDeadline(conversations.readNewAnswer({ lease, conversationId: run.conversationId }), READ_ANSWER_TIMEOUT_MS, null)
         .catch((error: unknown) => {
           environment.onError(error)
@@ -767,7 +773,13 @@ export function createAutomationSession(
     }
     const endedAt = isoNow()
     const { tasks, runs } = loaded.restored ? settleRestored(loaded, now()) : loaded
-    await record({ tasks, runs: runs.map((run) => interruptRun(run, 'app-restarted', endedAt)) })
+    // 过期期间错过的时间点不补发。和清掉标记一起保存，原来已经领过的时间点不能往回拨。
+    await record({
+      tasks: afterExpiry || loaded.skipCatchUp
+        ? tasks.map((task) => task.enabled && task.after < signedInAt ? { ...task, after: signedInAt } : task)
+        : tasks,
+      runs: runs.map((run) => interruptRun(run, 'app-restarted', endedAt)),
+    })
     if (loaded.restored && !restored) {
       restored = true
       announceFile('restored', '任务文件损坏，已恢复上一次保存的内容')
@@ -783,7 +795,7 @@ export function createAutomationSession(
     loading = own
     own.catch((error: unknown) => {
       loading = null
-      if (closed) return
+      if (closing) return
       environment.onError(error)
       loadFailures += 1
       // 新版本写的，更新以前再读多少次也一样：马上说一次，不再每分钟读。
@@ -995,8 +1007,10 @@ export function createAutomationSession(
     }),
     wake: () => scheduler.wake(),
     resumed: () => scheduler.resumed(),
-    async close(reason) {
-      if (closed) return
+    async close(cause) {
+      if (closing) return
+      // 立即挡住新的发送，已在队列里的回执仍要记完，免得把已完成的任务当成可以重试。
+      closing = true
       scheduler.dispose()
       cancelReload()
       for (const flight of flights.values()) {
@@ -1007,6 +1021,7 @@ export function createAutomationSession(
       await enqueue(async () => {
         closed = true
         unsubscribe()
+        for (const flight of flights.values()) stopClock(flight)
         const active = state.runs.filter(isActive)
         const stopped = new Set<string>()
         await Promise.all(active.map(async (run) => {
@@ -1014,9 +1029,12 @@ export function createAutomationSession(
         }))
         const endedAt = isoNow()
         // 确认停下的写「已停止」，没等到回应的才写「结果未确认」。
-        if (active.length > 0) {
+        const skipCatchUp = cause === 'account-expired' && state.tasks.some((task) => task.enabled)
+        const reason = cause === 'account-expired' ? 'account-switched' : cause
+        if (active.length > 0 || skipCatchUp) {
           await record({
             ...state,
+            ...(skipCatchUp ? { skipCatchUp } : {}),
             runs: state.runs.map((run) => (run.status === 'running' && stopped.has(run.runId)
               ? { ...run, status: 'stopped', failureReason: reason, hasProgress: true, endedAt }
               : interruptRun(run, reason, endedAt))),

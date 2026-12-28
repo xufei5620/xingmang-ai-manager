@@ -110,6 +110,13 @@ async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userData
       if (!reply.ok) throw new Error(reply.error.customerMessage)
       return reply.data
     },
+    expire() {
+      const previous = lease
+      lease = null
+      chats.changeLease(null)
+      // 续期被拒时只报账号变化，不走主动切换的 quiesce 和 transitionSettled。
+      runtime.accountChanged?.({ lease, previous, userChanged: previous !== null })
+    },
     async switchTo(next: UiAccountLease | null) {
       await runtime.quiesce?.()
       lease = next
@@ -208,6 +215,59 @@ describe('automations runtime', () => {
     expect((await service.getOverview()).ok).toBe(false)
     fixture.runtime.transitionSettled?.()
     await until(async () => expect((await service.getOverview()).ok).toBe(true))
+  })
+
+  it('stops the scheduler on expiry alone and runs only the next slot after signing back in', async () => {
+    const fixture = await createFixture()
+    const { runtime, chats, notices } = fixture
+    const open = vi.spyOn(chats.port, 'open')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, 8) })
+    try {
+      expect(await runtime.service.createTask({ draft })).toMatchObject({ ok: true })
+      fixture.expire()
+      fixture.expire()
+      runtime.online?.()
+      runtime.resumed?.()
+      await vi.advanceTimersByTimeAsync(26 * 3_600_000)
+      expect(open).not.toHaveBeenCalled()
+      expect(await runtime.service.getOverview()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+      expect(vi.getTimerCount()).toBe(0)
+
+      const renewed = { ...alice, sessionRevision: 3 }
+      await fixture.switchTo(renewed)
+      await until(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(await fixture.tasks()).toMatchObject({ tasks: [{ title: draft.title, enabled: true }], runs: [] })
+      expect(notices).toEqual([])
+      expect(open).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(23 * 3_600_000 + 4 * 60_000)
+      await until(() => expect(chats.turns).toHaveLength(1))
+      expect(chats.turns[0].input.lease).toEqual(renewed)
+      expect(open).toHaveBeenCalledOnce()
+    } finally {
+      await runtime.prepareToQuit?.()
+      vi.useRealTimers()
+    }
+  })
+
+  it('remembers an expired schedule across a restart without replaying a missed turn', async () => {
+    const fixture = await createFixture()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, 8) })
+    try {
+      await fixture.runtime.service.createTask({ draft })
+      fixture.expire()
+      await fixture.runtime.prepareToQuit?.()
+      fixture.runtime.dispose?.()
+      vi.setSystemTime(new Date(2026, 11, 26, 10))
+      const reopened = await createFixture({}, fixture.userDataDirectory)
+      const open = vi.spyOn(reopened.chats.port, 'open')
+      await vi.advanceTimersByTimeAsync(60_000)
+      await reopened.runtime.prepareToQuit?.()
+      expect(open).not.toHaveBeenCalled()
+      expect(reopened.chats.turns).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('runs once at the next time after a wrong password, with the sign-in of now', async () => {

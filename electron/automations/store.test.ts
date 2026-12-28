@@ -56,6 +56,18 @@ describe('automation store', () => {
     expect(await store.read({ ...owner, userId: '8' })).toEqual({ tasks: [], runs: [] })
   })
 
+  it('keeps a one-time expiry marker with the scheduled tasks of just that account', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    const state = { tasks: [task], runs: [], skipCatchUp: true } as const
+    await store.write(owner, state)
+    const reopened = createAutomationStore({ userDataPath, storage })
+    expect(await reopened.read(owner)).toEqual(state)
+    expect(await reopened.read({ ...owner, userId: '8' })).toEqual({ tasks: [], runs: [] })
+    await reopened.write(owner, { tasks: [task], runs: [] })
+    expect(await reopened.read(owner)).toEqual({ tasks: [task], runs: [] })
+  })
+
   it('refuses a file that belongs to another account, is damaged or comes from a newer version', async () => {
     const storage = createStorage()
     const store = createAutomationStore({ userDataPath, storage })

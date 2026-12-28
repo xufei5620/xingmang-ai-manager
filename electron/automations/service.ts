@@ -1,4 +1,5 @@
 import { ownerOfLease } from './conversation-port'
+import { realmOwnerKey } from '../realm-account'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
 import { countAttention, countBusy, createAutomationSession, AutomationError, type AutomationEnvironment, type AutomationSession } from './session'
 import { toRunView, toTaskView } from './run-state'
@@ -8,6 +9,8 @@ import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCod
 export interface AutomationMainService extends AutomationDomainService {
   /** 登录、续期、换账号、退出登录都叫它。换了人先把旧账号正在跑的停下、记好，再换。 */
   switchAccount(lease: UiAccountLease | null): Promise<void>
+  /** 收到登录失效的通知。主动切换前已经收过尾的，仍按原来的方式恢复。 */
+  expireAccount(): Promise<void>
   /** 退出软件前问客户用：还有几件在跑。等客户回答的不算。 */
   countRunning(): number
   /** 断网恢复以后叫一下，不叫也会在一分钟内发现错过的。 */
@@ -32,6 +35,8 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
   let version = 0
   let target: UiAccountLease | null = null
   let switchCount = 0
+  // 过期那次可能还没读完，或写盘暂时失败；本次打开期间仍不能在重登时补发。
+  const expiredOwners = new Set<string>()
 
   function requireSession(): AutomationSession {
     if (!session) throw new AutomationError('UNAUTHENTICATED', '请先登录。')
@@ -62,6 +67,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
 
   async function buildOverview(current: AutomationSession): Promise<AutomationOverview> {
     await current.ready()
+    if (session !== current) throw new AutomationError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试。')
     const [aiOptions, launchAtLogin] = await Promise.all([
       environment.conversations.listAiOptions(current.getLease()).catch((error: unknown) => {
         environment.onError(error)
@@ -100,12 +106,16 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
   }
 
   function announceChange(): void {
-    void publish().catch(environment.onError)
+    const current = session
+    void publish().catch((error: unknown) => {
+      if (current === session) environment.onError(error)
+    })
   }
 
-  function replaceSession(lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched'): Promise<void> {
+  function replaceSession(lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched' | 'account-expired'): Promise<void> {
     switchCount += 1
     const own = switchCount
+    if (reason === 'account-expired' && target) expiredOwners.add(realmOwnerKey(ownerOfLease(target)))
     target = lease
     const previous = session
     session = null
@@ -113,7 +123,14 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     switching = switching.then(() => closing).then(() => {
       // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
       if (disposed || !target || own !== switchCount) return
-      session = createAutomationSession(environment, ownerOfLease(target), target, announceChange)
+      const owner = ownerOfLease(target)
+      const key = realmOwnerKey(owner)
+      const expired = expiredOwners.has(key)
+      const current = createAutomationSession(environment, owner, target, announceChange, expired)
+      session = current
+      if (expired) void current.ready().then(() => {
+        if (session === current) expiredOwners.delete(key)
+      }, () => undefined)
       announceChange()
     })
     return switching
@@ -160,6 +177,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       }
       return replaceSession(lease, 'account-switched')
     },
+    expireAccount: () => replaceSession(null, 'account-expired'),
     countRunning: () => (session ? countBusy(session.getState()) : 0),
     wake: () => session?.wake(),
     resumed: () => session?.resumed(),

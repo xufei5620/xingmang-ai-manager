@@ -68,8 +68,14 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
     service,
     quiesce: () => service.switchAccount(null),
     accountChanged({ lease, userChanged }) {
+      if (disposed || suspended) return
+      // 登录过期只报变化，没走换账号前的 quiesce。主动退出时旧会话已停，这里不会再停一次。
+      if (!lease) {
+        void service.expireAccount()
+        return
+      }
       // 续期不停正在跑的，马上换成新的代次，不然接下来几步会被当成旧账号拒绝。
-      if (!disposed && !suspended && !userChanged && lease) void service.switchAccount(lease)
+      void service.switchAccount(userChanged ? null : lease)
     },
     transitionSettled: followAccount,
     online: () => service.wake(),
