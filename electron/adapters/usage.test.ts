@@ -35,7 +35,9 @@ function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', uni
         && (!day || (day >= query.startDate! && day <= query.endDate!))
     }).sort((left, right) => right.id - left.id)
     const quota = matching.reduce((total, item) => total + item.quota, 0)
-    return { page, pageSize, total: matching.length, records: query.statsOnly ? [] : matching.slice((page - 1) * pageSize, page * pageSize), stats: { quota, rpm: null, tpm: null } }
+    // 跟真站点一样：给的编号只是这次查询里的第几条，每换一种查法都从 1 数起。
+    const listed = matching.slice((page - 1) * pageSize, page * pageSize).map((item, index) => ({ ...item, id: site === 'solov' ? (page - 1) * pageSize + index + 1 : item.id }))
+    return { page, pageSize, total: matching.length, records: query.statsOnly ? [] : listed, stats: { quota, rpm: null, tpm: null } }
   })
   const getBalance = vi.fn(async () => ({ quota: 1, usedQuota: 0, quotaPerUnit: unit, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 1 }))
   const getDashboard = vi.fn(async ({ startTimestamp, endTimestamp }: { startTimestamp: number; endTimestamp: number }) => {
@@ -113,18 +115,47 @@ describe('usage adapter', () => {
       record(7, new Date(2026, 11, 23, 12), { type: 7 }),
     ] })
     const page = valueOf(await service.listRequests(firstPage))
-    expect(page.requests.map(({ recordId, billing, outcome, amount }) => [recordId, billing, outcome, amount])).toEqual([
-      ['5', { kind: 'unknown' }, 'completed', 1],
-      ['4', { kind: 'free' }, 'refunded', -.5],
-      ['3', { kind: 'free' }, 'failed', 0],
-      ['2', { kind: 'subscription', planTitle: '示例套餐' }, 'completed', 1],
-      ['1', { kind: 'balance' }, 'completed', 1],
+    expect(page.requests.map(({ requestId, billing, outcome, amount }) => [requestId, billing, outcome, amount])).toEqual([
+      ['req-5', { kind: 'unknown' }, 'completed', 1],
+      ['req-4', { kind: 'free' }, 'refunded', -.5],
+      ['req-3', { kind: 'free' }, 'failed', 0],
+      ['req-2', { kind: 'subscription', planTitle: '示例套餐' }, 'completed', 1],
+      ['req-1', { kind: 'balance' }, 'completed', 1],
     ])
     expect(page.requests[0]).toMatchObject({ origin: 'external-app', keyName: '网站后台', sourceId: 'external-app' })
     expect(page.requests[4]).toMatchObject({ origin: 'unmatched', keyName: null, sourceId: 'codex', durationMs: 4000, firstResponseMs: 600 })
     expect(page.requests[2]).toMatchObject({ inputTokens: null, outputTokens: null, cachedTokens: null })
     expect(page).toMatchObject({ total: 5, totalAmount: 2.5, requestCount: 5, conversationCount: null, coveredFrom: null })
     expect(JSON.stringify(page)).not.toContain('upstream-secret')
+  })
+
+  // 真站点把每一类的编号都从 1 数起。照编号去重时，一次失败会顶掉一次成功，客户看到的条数和金额都少了。
+  it('keeps every call when failures and refunds carry the same row numbers', async () => {
+    const at = (second: number) => new Date(2026, 11, 23, 11, 38, second)
+    const { service } = setup({ records: [
+      ...[1, 2, 3, 4].map((id) => record(id, at(id))),
+      ...[5, 6, 7, 8, 9].map((id) => record(id, at(29), { type: 5, quota: 0, tokenName: 'demo-GPT-对话' })),
+      record(10, at(40), { type: 6, quota: 250_000 }),
+    ] })
+    const page = valueOf(await service.listRequests(firstPage))
+    expect(page.requests.map(({ requestId }) => requestId)).toEqual(['req-10', 'req-9', 'req-8', 'req-7', 'req-6', 'req-5', 'req-4', 'req-3', 'req-2', 'req-1'])
+    expect(page).toMatchObject({ total: 10, totalAmount: 3.5 })
+    expect(new Set(page.requests.map(({ recordId }) => recordId)).size).toBe(10)
+    expect(valueOf(await service.getOverview({ span: week }))).toMatchObject({ totalAmount: 3.5 })
+  })
+
+  it('lists one failure for a request the site retried, and none when a retry got through', async () => {
+    const at = (second: number) => new Date(2026, 11, 23, 11, 38, second)
+    const failed = { type: 5, quota: 0 }
+    const { service } = setup({ records: [
+      record(1, at(1), { ...failed, requestId: 'retried' }), record(2, at(2), { ...failed, requestId: 'retried' }), record(3, at(3), { requestId: 'retried' }),
+      record(4, at(4), { ...failed, requestId: 'refused' }), record(5, at(5), { ...failed, requestId: 'refused' }),
+      record(6, at(6), { ...failed, requestId: '' }), record(7, at(7), { ...failed, requestId: '' }),
+    ] })
+    const page = valueOf(await service.listRequests(firstPage))
+    expect(page.requests.map(({ requestId, outcome }) => [requestId, outcome])).toEqual([[null, 'failed'], [null, 'failed'], ['refused', 'failed'], ['retried', 'completed']])
+    expect(page).toMatchObject({ total: 4, requestCount: 4, totalAmount: 1 })
+    expect(page.requests[2]?.occurredAt).toBe(at(5).toISOString())
   })
 
   it('sums the whole filtered set, not just the visible page', async () => {

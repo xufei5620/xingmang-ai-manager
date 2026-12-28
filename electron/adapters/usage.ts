@@ -29,6 +29,8 @@ interface Filter {
 }
 interface RecordsQuery extends Filter { page: number; pageSize: number }
 
+interface NumberedRecord { record: NewApiAccountUsageRecord; position: number }
+
 interface Scan {
   rows: readonly UsageRow[]
   coveredFrom: string | null
@@ -120,6 +122,17 @@ function matches(row: UsageRow, { sourceId, model, billing, outcome, search, con
     && (outcome === undefined || row.outcome === outcome)
     && (search === undefined || row.requestId?.toLowerCase().includes(search) === true)
     && conversationId === undefined
+}
+
+/** 站点换线路重试时，同一个请求每失败一次就记一条。客户只发了一次：后来成了的只列成的那条，都没成的只列最后一条。 */
+function dropRetries(rows: readonly UsageRow[]): UsageRow[] {
+  const listed = new Set(rows.filter(({ outcome }) => outcome === 'completed').map(({ requestId }) => requestId))
+  return rows.filter(({ outcome, requestId, amount }) => {
+    if (outcome !== 'failed' || requestId === null || amount !== 0) return true
+    if (listed.has(requestId)) return false
+    listed.add(requestId)
+    return true
+  })
 }
 
 function sum(rows: readonly { amount: number }[]): number {
@@ -218,10 +231,15 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
 
   /** 从新到旧读，读满上限就停。中途换了账号，剩下的页不再问。 */
   async function readNewest(lease: BillingLease, query: NewApiAccountUsageQuery) {
-    const readPage = (page: number) => read(lease, () => client.getUsage({ ...query, page, pageSize: serverPageSize }))
+    const readPage = async (page: number) => {
+      const { total, records } = await read(lease, () => client.getUsage({ ...query, page, pageSize: serverPageSize }))
+      // 星芒站给的编号只是这次查询里的第几条，每一类都从 1 数起，拿它认记录会把别的类顶掉。
+      // 从最早那条往回数才固定：读的时候又来了新记录，后面几页往后错一位，这个数也不变。
+      return { total, records: records.map((record) => ({ record, position: lease.siteId === 'xm' ? total - record.id : record.id })) }
+    }
     const first = await readPage(1)
     const pageCount = Math.ceil(Math.min(first.total, maxRowsPerKind) / serverPageSize)
-    const pages: NewApiAccountUsageRecord[][] = [first.records]
+    const pages: NumberedRecord[][] = [first.records]
     let next = 2
     async function work() {
       while (next <= pageCount) {
@@ -240,16 +258,21 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     const parts = await Promise.all(kinds.map((kind) => readNewest(lease, kind)))
     const who = owner(lease)
     // 哪一类没读完，就从它读到的最早那一刻算起；更早的别的几类也不列，免得只剩出错和退款。
-    const oldestRead = parts.filter(({ truncated }) => truncated).map(({ records }) => records.at(-1)?.createdAt ?? '')
+    const oldestRead = parts.filter(({ truncated }) => truncated).map(({ records }) => records.at(-1)?.record.createdAt ?? '')
     const coveredFrom = oldestRead.length ? oldestRead.reduce((latest, at) => at > latest ? at : latest) : null
-    const rows = new Map<string, UsageRow>()
+    const rows = new Map<string, { row: UsageRow; position: number }>()
     // 读的时候又来了新记录，后面几页会往后错一位，同一条可能出现两次。
-    for (const record of parts.flatMap(({ records }) => records)) {
+    for (const { record, position } of parts.flatMap(({ records }) => records)) {
       const row = toUsageRow(record, who, unit)
-      if (row && (coveredFrom === null || row.occurredAt >= coveredFrom)) rows.set(row.recordId, row)
+      if (!row || (coveredFrom !== null && row.occurredAt < coveredFrom)) continue
+      const recordId = `${record.type}-${position}`
+      rows.set(recordId, { row: { ...row, recordId }, position })
     }
+    const sorted = [...rows.values()]
+      .sort((left, right) => right.row.occurredAt.localeCompare(left.row.occurredAt) || right.position - left.position)
+      .map(({ row }) => row)
     return {
-      rows: [...rows.values()].sort((left, right) => right.occurredAt.localeCompare(left.occurredAt) || Number(right.recordId) - Number(left.recordId)),
+      rows: dropRetries(sorted),
       coveredFrom,
     }
   }
