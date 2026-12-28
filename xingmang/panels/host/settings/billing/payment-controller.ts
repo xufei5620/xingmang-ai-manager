@@ -331,7 +331,8 @@ export function createPaymentController(options: PaymentControllerOptions) {
   // 余额购买和在线付款共用同一次占位，从查上一单一直到这次提交结束。
   // 不让第二次点击替换确认框的回答，也不把第一笔的同意交给两个调用者。
   async function clearPrevious(proceed?: () => Promise<void>): Promise<boolean> {
-    if (disposed || store.getState().placing || store.getState().busy) return false
+    // 切回旧单时要先等查单。已点“暂不支付”的确认查询仍可能在路上，它不能再拦着另选一档。
+    if (disposed || store.getState().placing || resumingTradeNo !== null) return false
     patch({ placing: true })
     const before = changes
     try {

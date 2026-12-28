@@ -706,6 +706,25 @@ describe('payment controller', () => {
     f.stop()
   })
 
+  it('still allows the other tier after declining during a slow confirmation check', async () => {
+    const f = controllerFixture(held)
+    await flush()
+    let finish!: () => void
+    f.payments.reopen.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { finish = resolve })
+      return uiOk(held)
+    })
+    const confirming = f.controller.confirm(held)
+    f.controller.close(held)
+    const other = vi.fn(async () => uiOk({ opened: true as const, tradeNo: 'USR11' }))
+    await f.controller.place(other)
+    finish()
+    await confirming
+    expect(other).toHaveBeenCalledTimes(1)
+    expect(f.payments.reopen).toHaveBeenCalledExactlyOnceWith({ tradeNo: held.tradeNo, confirm: true })
+    f.stop()
+  })
+
   it('checks the selected earlier quote before showing it, without automatically confirming either order', async () => {
     const f = controllerFixture({ ...held, acknowledged: true, otherConfirmableTradeNos: ['USR9'] })
     await flush()
