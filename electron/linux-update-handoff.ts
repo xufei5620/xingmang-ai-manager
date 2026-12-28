@@ -23,7 +23,7 @@ import { posix as path } from 'node:path'
 import { isRecord } from './input-guards'
 import { assertHandoffPackage, systemInstallerFailureMessage, type SystemInstallerError } from './linux-deb-update'
 import { isLinuxForeignWritablePath } from './linux-path-trust'
-import type { LinuxTerminalLaunchPlan, LinuxTerminalMessages } from './linux-terminal'
+import { LinuxTerminalLaunchCancelledError, type LinuxTerminalLaunchPlan, type LinuxTerminalMessages } from './linux-terminal'
 import { ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 import { uiPageNames } from './ui-page-names'
 import { updatePackageChangedMessage } from './updater'
@@ -412,6 +412,7 @@ export interface LinuxUpdatePackage {
   /** 签过名的清单里写的 SHA-512：下载完成时已经核过签名，跟它对上就是跟签名对上。 */
   sha512: string
   version: string
+  canLaunch?: () => boolean
 }
 
 export interface LinuxUpdateHandoffDependencies {
@@ -436,7 +437,7 @@ export interface LinuxUpdateHandoffDependencies {
 }
 
 export interface LinuxUpdateHandoffError extends Error {
-  code: SystemInstallerError['code'] | 'UPDATE_PACKAGE_CHANGED'
+  code: SystemInstallerError['code'] | 'UPDATE_PACKAGE_CHANGED' | 'UPDATE_HANDOFF_CANCELLED'
   /** 只进日志。 */
   detail?: string
 }
@@ -467,13 +468,14 @@ async function verifyHandoffCopy(packagePath: string, sha512: string, verifyDige
 /**
  * 把核过的安装包交出去（见文件头）。resolve＝安装窗口或命令窗口已经出来了，返回走的哪条路；
  * reject 带 LinuxUpdateHandoffError：UPDATE_PACKAGE_PATH_MISSING / UPDATE_PACKAGE_CHANGED 要重新下载，
- * 别的已经是给客户看的那句（多半是替他打开了文件夹）。
+ * UPDATE_HANDOFF_CANCELLED 是交出去前取消了，别的已经是给客户看的那句（多半是替他打开了文件夹）。
  */
 export async function handOffLinuxUpdatePackage(
   updatePackage: LinuxUpdatePackage,
   dependencies: LinuxUpdateHandoffDependencies,
 ): Promise<LinuxUpdateHandoffRoute> {
   const { log } = dependencies
+  const { canLaunch } = updatePackage
   assertHandoffPackage(updatePackage.path, dependencies.lstat ?? fs.lstatSync)
 
   let staged: string | null = null
@@ -487,12 +489,18 @@ export async function handOffLinuxUpdatePackage(
     log('warn', 'install.handoff.stage-unavailable', '「下载」和家目录都不能放安装包，改交原来那一份、走命令窗口')
   }
   const packagePath = staged ?? updatePackage.path
+  async function cancelHandoff(): Promise<never> {
+    if (staged) await fs.promises.rm(staged, { force: true }).catch(() => undefined)
+    throw handoffError('UPDATE_HANDOFF_CANCELLED', '已取消安装新版本。')
+  }
+
   try {
     await verifyHandoffCopy(packagePath, updatePackage.sha512, dependencies.verifyDigest)
   } catch (error) {
     if (staged) await fs.promises.rm(staged, { force: true }).catch(() => undefined)
     throw error
   }
+  if (canLaunch?.() === false) return cancelHandoff()
 
   async function remember(route: LinuxUpdateHandoffRoute): Promise<LinuxUpdateHandoffRoute> {
     try {
@@ -511,6 +519,7 @@ export async function handOffLinuxUpdatePackage(
     const kind = classifyDebDefaultHandler(handler)
     log('info', 'install.handoff.default-handler', kind === 'installer' ? '系统默认用安装程序打开安装包' : '系统默认打开安装包的不是安装程序，改走命令窗口', { handler: handler ?? 'unknown' })
     if (kind === 'installer') {
+      if (canLaunch?.() === false) return cancelHandoff()
       try {
         await dependencies.openWithInstaller(packagePath)
         return await remember('installer')
@@ -524,21 +533,26 @@ export async function handOffLinuxUpdatePackage(
   }
 
   if (dependencies.terminalCommands) {
+    if (canLaunch?.() === false) return cancelHandoff()
     try {
-      await dependencies.launchTerminal(buildLinuxUpdateTerminalPlan({
+      const plan = buildLinuxUpdateTerminalPlan({
         packagePath,
         version: updatePackage.version,
         commands: dependencies.terminalCommands,
         env: dependencies.env,
-      }))
+      })
+      if (canLaunch) plan.canLaunch = canLaunch
+      await dependencies.launchTerminal(plan)
       return await remember('terminal')
     } catch (error) {
+      if (error instanceof LinuxTerminalLaunchCancelledError) return cancelHandoff()
       log('warn', 'install.handoff.terminal-failed', '命令窗口没打开，改为打开安装包所在文件夹', { reason: errorText(error) })
     }
   } else {
     log('warn', 'install.handoff.terminal-unavailable', '本机找不到 sudo 或 apt，改为打开安装包所在文件夹')
   }
 
+  if (canLaunch?.() === false) return cancelHandoff()
   let revealed = false
   try {
     revealed = dependencies.revealInFolder(packagePath)

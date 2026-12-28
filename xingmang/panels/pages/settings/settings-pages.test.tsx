@@ -73,6 +73,35 @@ describe('update actions', () => {
     expect(html).not.toContain('aria-label="启动时检查更新"')
   })
 
+  it('does not call a candidate already downloaded or offer to download it when it is too old', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'outdated', version: '1.2.0' }}
+      currentVersion="1.1.0" dark={false} releases={[]} downloadAutomatically
+      runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('低于最低版本要求')
+    expect(html).toContain('>重新检查</button>')
+    expect(html).not.toMatch(/已下载|可更新|>下载更新<|重新下载|重新安装|重启更新/)
+  })
+
+  it('shows the recovery instructions without an ineffective action during a locked handoff', () => {
+    const blockedMessage = '系统未能准备好安装包，请完全退出星芒后重新打开。'
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'outdated', version: '1.2.0', blockedMessage }}
+      currentVersion="1.1.0" dark={false} releases={[]} installNote="重启提示" downloadAutomatically
+      runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('1.2.0')
+    expect(html).toContain(blockedMessage)
+    expect(html).not.toMatch(/重新检查|>检查更新<|>下载更新<|重新下载|重新安装|重启/)
+  })
+
+  it('offers only a fresh check when the downloaded version is too old to install', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'outdated', version: '1.0.1' }}
+      currentVersion="1.0.0" dark={false} releases={[]} installNote="重启提示" downloadAutomatically
+      runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('1.0.1')
+    expect(html).toContain('低于最低版本要求')
+    expect(html).toContain('重新检查')
+    expect(html).not.toMatch(/重启|重新安装|重新下载/)
+  })
+
   it.each(['install', 'download'] as const)('hides the %s retry only for manual installation', step => {
     function draw(manualInstallOnly: boolean) {
       const state = {

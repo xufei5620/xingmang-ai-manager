@@ -6,12 +6,14 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { UpdateInfo } from 'builder-util-runtime'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createLastRunVersionStore, rememberManualUpgrade } from './installed-release'
 import { updateNetworkFailureMessages } from './network-failure'
 import { parseServiceStatus, type ServiceStatus } from './service-status'
 import { setPageNamesUi } from './ui-page-names'
 import { verifyUpdatePackageDigest } from './update-package-digest'
+import { createWindowLifecycle } from './window-lifecycle'
 import { UPDATE_SITE_SIGNATURE_FIELD, buildUpdateSiteSignaturePayload, shouldVerifyUpdateSignature, verifyUpdateEntrySignature } from './update-package-signature'
 import { buildMacUpdateInfo, createSharedDirectRetry, createUpdaterService, decideUpdateOffer, resolveDownloadedPackageBytes, resolveGatedRequiredVersion, downloadRateWindowMs, recordDownloadProgressSample, resolveAverageDownloadRate, resolveDownloadRateAt, resolveDownloadSecondsRemaining, describeUnrecognizedUpdateFailure, isMacUpdateSignatureRejection, isOlderVersion, isTransientDownloadFailure, requiredUpdateDiskBytes, resolveDownloadRetryDelay, rollbackFloorVersion, resolveRequiredVersion, resolveUpdateDiskShortfall, resolveUpdatePackageBytes, updateDiskFallbackBytes, updateDiskMinimumBytes, updateCheckStallMs, updateDownloadCancelWaitMs, updateDownloadRetryStallMs, updateDownloadSettleMs, updateDownloadStallMs, updateDownloadRetryDelaysMs, updateDownloadWatchMs, updateHandoffBlockedCode, updateHandoffBlockedMessage, updateHandoffQuitTimeoutCode, updateInstallCancelledMessage, updateInstallNotQuitMessage, updatePackageChangedMessage, updatePreviousInstallFailedMessage, systemInstallerNotQuitMessage, updateSignatureRejectedCode, type UpdateClient, type UpdateDownloadCancellation, type UpdateDownloadMeasure, type UpdateDownloadRetry, type UpdateDownloadStall, type UpdaterRuntime, type UpdaterService } from './updater'
 
@@ -1693,6 +1695,41 @@ describe('update package on the default feed after the direct feed fails', () =>
     service.dispose()
   })
 
+  it('does not start a second download when only the fallback offer is below the minimum', async () => {
+    const client = new FakeUpdater()
+    client.downloadUpdate.mockImplementationOnce(failingDownload(client, new Error('net::ERR_CONNECTION_RESET')))
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      client.emit('update-available', updateInfo('1.0.1'))
+    })
+    const { service } = feedService(client, () => true)
+    try {
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.1.0' })
+      await service.download()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+      expect(service.getState()).toMatchObject({ phase: 'available', availableBelowMinimum: true, availableVersion: '1.0.1' })
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('rechecks the minimum after switching off a proxy for a download retry', async () => {
+    const client = new FakeUpdater()
+    client.downloadUpdate.mockRejectedValueOnce(proxyConnectionError())
+    const restoreProxy = vi.fn(async () => {})
+    const { service } = feedService(client, () => false, {
+      retryWithoutProxy: async () => { service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0' }) },
+      restoreProxy,
+    })
+    try {
+      await service.download()
+      expect(restoreProxy).toHaveBeenCalledOnce()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+      expect(service.getState()).toMatchObject({ phase: 'available', availableBelowMinimum: true, availableVersion: '1.1.0' })
+    } finally {
+      service.dispose()
+    }
+  })
+
   it('reports the download failure as before when the host keeps the feed', async () => {
     const client = new FakeUpdater()
     const failure = new Error('net::ERR_CONNECTION_RESET')
@@ -2345,6 +2382,63 @@ describe('withdrawn versions and staged rollout', () => {
     await flush()
     expect(rememberReleaseGuard).toHaveBeenLastCalledWith({ badVersions: [], rollout: null })
     service.dispose()
+  })
+
+  it('uses the same status revision for the minimum and withdrawals without persisting the minimum', () => {
+    const client = new FakeUpdater()
+    const updatedAt = '2026-12-02T00:00:00Z'
+    const older = '2026-12-01T00:00:00Z'
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0', isPackaged: true, platform: 'win32',
+      releaseGuardAtLaunch: { badVersions: [], rollout: null, updatedAt },
+    })
+    try {
+      client.emit('update-downloaded', updateInfo('1.3.0'))
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0', updatedAt: older })
+      expect(service.getState().requiredVersion).toBeNull()
+      // The first live copy can have the same revision as the guard restored at launch.
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0', updatedAt })
+      expect(service.getState().requiredVersion).toBe('1.2.0')
+      service.setServiceStatus({ maintenance: { message: '维护中' }, minimumVersion: null, updatedAt: older })
+      expect(service.getState()).toMatchObject({ requiredVersion: '1.2.0', serviceMaintenance: { message: '维护中' } })
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.1.0', updatedAt: '2026-12-03T00:00:00Z' })
+      expect(service.getState().requiredVersion).toBe('1.1.0')
+      service.setServiceStatus({ maintenance: null, updatedAt: '2026-12-04T00:00:00Z' })
+      expect(service.getState().requiredVersion).toBeNull()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('keeps the minimum from the newest accepted status with random inputs', () => {
+    const statuses = fc.array(fc.record({
+      revision: fc.integer({ min: 1, max: 20 }),
+      minimumVersion: fc.constantFrom(null, '1.1.0', '1.2.0'),
+      rejected: fc.boolean(),
+    }), { minLength: 3, maxLength: 20 })
+    fc.assert(fc.property(statuses, (updates) => {
+      const client = new FakeUpdater()
+      const service = createUpdaterService(client, { currentVersion: '1.0.0', platform: 'win32', isPackaged: true })
+      try {
+        client.emit('update-downloaded', updateInfo('1.3.0'))
+        let latest = 0
+        let expected: string | null = null
+        for (const { revision, minimumVersion, rejected } of updates) {
+          service.setServiceStatus({
+            maintenance: null, minimumVersion,
+            updatedAt: new Date(Date.UTC(2026, 11, revision)).toISOString(),
+            releaseGuardRejected: rejected ? 'signature' : undefined,
+          })
+          if (!rejected && revision >= latest) {
+            latest = revision
+            expected = minimumVersion
+          }
+          expect(service.getState().requiredVersion).toBe(expected)
+        }
+      } finally {
+        service.dispose()
+      }
+    }))
   })
 
   it('keeps the remembered withdrawals and the minimum when the status file guard is unsigned or tampered (D85)', async () => {
@@ -5101,7 +5195,7 @@ describe('system installer channel (Linux .deb)', () => {
     expect(prepareInstallQuit).toHaveBeenCalledOnce()
     // The host re-verifies whatever copy it hands over against the digest the
     // publisher signed, so it gets that digest along with the path (S1).
-    expect(openSystemInstaller).toHaveBeenCalledWith({ path: debFile, sha512: 'deb-digest', version: '1.1.0' })
+    expect(openSystemInstaller).toHaveBeenCalledWith({ path: debFile, sha512: 'deb-digest', version: '1.1.0', canLaunch: expect.any(Function) })
     expect(client.quitAndInstall).not.toHaveBeenCalled()
     expect(client.autoInstallOnAppQuit).toBe(false)
     service.dispose()
@@ -5545,6 +5639,338 @@ describe('downloaded package publisher signature', () => {
   })
 })
 
+describe('update approval before system handoff', () => {
+  const platforms = ['darwin', 'win32', 'linux'] as const
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
+  let service: UpdaterService
+  afterEach(() => service.dispose())
+
+  function pause() {
+    let resume!: () => void
+    const pending = new Promise<void>((resolve) => { resume = resolve })
+    return { pending, resume }
+  }
+
+  async function setup(platform: typeof platforms[number], version = '1.1.0') {
+    const client = new FakeUpdater()
+    const prepare = vi.fn<NonNullable<UpdaterRuntime['prepareInstallQuit']>>()
+    const abort = vi.fn()
+    const quit = vi.fn()
+    const digest = vi.fn(async () => true)
+    const windows = vi.fn<NonNullable<UpdaterRuntime['windowsInstallHandoff']>>(async () => ({ kind: 'verified' }))
+    const linux = vi.fn<NonNullable<UpdaterRuntime['openSystemInstaller']>>(async () => undefined)
+    service = createUpdaterService(client, {
+      currentVersion: '1.0.0', isPackaged: true, platform,
+      verifyPackageSignature: () => ({ ok: true }),
+      verifyPackageDigest: digest,
+      prepareInstallQuit: prepare,
+      installQuitAborted: abort,
+      windowsInstallHandoff: windows, quitForInstall: quit,
+      installMethod: platform === 'linux' ? 'system-installer' : undefined,
+      openSystemInstaller: linux, quitAfterSystemInstaller: quit,
+    })
+    function download(target: string, sha512 = 'first') {
+      client.emit('update-downloaded', {
+        ...updateInfo(target), downloadedFile: 'package.zip', files: [{ url: 'package.zip', sha512, size: 42 }],
+      })
+    }
+    if (version === '0.2.28') service.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] })
+    download(version)
+    await flush()
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: version })
+    function expectStopped() {
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+      expect(windows).not.toHaveBeenCalled()
+      expect(linux).not.toHaveBeenCalled()
+      expect(quit).not.toHaveBeenCalled()
+      expect(abort).toHaveBeenCalledOnce()
+      expect(service.getState().installHandoffLocked).toBeUndefined()
+    }
+    const handoff = platform === 'darwin' ? client.quitAndInstall : platform === 'win32' ? windows : linux
+    return { client, prepare, digest, download, expectStopped, handoff, windows, linux, abort, quit }
+  }
+
+  it.each(platforms)('identifies the selected download independently of its version and unrelated status on %s', async (platform) => {
+    const { download } = await setup(platform)
+    const selected = service.getState().downloadId
+    expect(selected).toBeDefined()
+    service.setServiceStatus({ maintenance: { message: '正在维护' } })
+    expect(service.getState().downloadId).toBe(selected)
+    download('1.1.0', 'second')
+    expect(service.getState().downloadId).toBeUndefined()
+    await flush()
+    expect(service.getState().downloadId).toBeDefined()
+    expect(service.getState().downloadId).not.toBe(selected)
+  })
+
+  it.each(platforms)('restores the window after preparation when the download is cancelled on %s', async (platform) => {
+    const { client, prepare, expectStopped, abort } = await setup(platform)
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    client.emit('update-cancelled', updateInfo('1.1.0'))
+    expect(abort).not.toHaveBeenCalled()
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState().phase).toBe('cancelled')
+  })
+
+  it.each(platforms)('waits for quit preparation before recovering from an updater error on %s', async (platform) => {
+    const { client, prepare, abort, expectStopped } = await setup(platform)
+    const { pending, resume } = pause()
+    const confirmQuit = vi.fn(() => 'cancel' as const)
+    const restored = vi.fn()
+    const window = createWindowLifecycle({
+      readPreference: () => 'quit', trayAvailable: () => false, requestCloseDecision: async () => 'cancel',
+      prepareToQuit: () => pending, flushWindowState: async () => {}, onUpdateQuitAborted: restored,
+      confirmQuit, show: vi.fn(), hide: vi.fn(), quit: vi.fn(), onError: vi.fn(),
+    })
+    prepare.mockImplementation(() => window.prepareUpdateQuit())
+    abort.mockImplementation(() => window.abortUpdateQuit())
+    service.install()
+    client.emit('error', new Error('interrupted before launch'))
+    const callsBeforeCleanup = abort.mock.calls.length
+    resume()
+    await flush()
+    expect(restored).toHaveBeenCalledOnce()
+    expect(callsBeforeCleanup).toBe(0)
+    expectStopped()
+    expect(window.isQuitting).toBe(false)
+    expect(await window.requestClose()).toBe('cancelled')
+    expect(confirmQuit).toHaveBeenCalledOnce()
+    window.dispose()
+  })
+
+  it('restores the window once when a replacement download reports an error during preparation', async () => {
+    const { client, prepare, expectStopped, abort } = await setup('win32')
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    client.emit('update-available', updateInfo('1.2.0'))
+    client.emit('error', new Error('download failed'))
+    expect(abort).not.toHaveBeenCalled()
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'error', availableVersion: '1.2.0' })
+  })
+
+  it.each(['win32', 'linux'] as const)('checks the selection at actual dispatch and restores the window only once on %s', async (platform) => {
+    for (const change of ['minimum', 'withdrawal', 'replacement'] as const) {
+      const { windows, linux, download, abort, quit } = await setup(platform)
+      const ready = pause()
+      const dispatch = vi.fn()
+      async function launch(update: { canLaunch?: () => boolean }) {
+        await ready.pending
+        if (update.canLaunch && !update.canLaunch()) return false
+        dispatch()
+        return true
+      }
+      windows.mockImplementationOnce(async (update) => await launch(update) ? { kind: 'verified' } : { kind: 'cancelled' })
+      linux.mockImplementationOnce(async (update) => {
+        if (!await launch(update)) throw new Error('安装已取消')
+      })
+      service.install()
+      await flush()
+      expect(platform === 'win32' ? windows : linux).toHaveBeenCalledOnce()
+      if (change === 'minimum') service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0' })
+      if (change === 'withdrawal') service.setServiceStatus({ maintenance: null, badVersions: ['1.1.0'] })
+      if (change === 'replacement') download('1.1.0', 'second')
+      await flush()
+      ready.resume()
+      await flush()
+      expect(dispatch).not.toHaveBeenCalled()
+      expect(abort).toHaveBeenCalledOnce()
+      expect(quit).not.toHaveBeenCalled()
+      expect(service.getState().installHandoffLocked).toBeUndefined()
+      if (change === 'minimum') {
+        expect(service.getState()).toMatchObject({ downloadedBelowMinimum: true, error: { code: 'UPDATE_BELOW_MINIMUM' } })
+        service.setServiceStatus({ maintenance: null })
+        expect(service.getState().downloadedBelowMinimum).toBeUndefined()
+        expect(service.getState().error).toBeNull()
+      }
+      if (change === 'withdrawal') expect(service.getState().phase).toBe('idle')
+      if (change === 'replacement') expect(service.getState()).toMatchObject({ phase: 'downloaded', error: null })
+      service.dispose()
+    }
+  })
+
+  it.each(platforms)('keeps the latest minimum through quit preparation on %s', async (platform) => {
+    const { prepare, expectStopped, handoff } = await setup(platform)
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    service.setServiceStatus({ maintenance: null, updatedAt: '2026-12-02T00:00:00Z', minimumVersion: '1.2.0' })
+    service.setServiceStatus({ maintenance: null, updatedAt: '2026-12-01T00:00:00Z', minimumVersion: null })
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', error: { code: 'UPDATE_BELOW_MINIMUM' } })
+    expect(() => service.install()).toThrow(/最低版本/)
+    service.setServiceStatus({ maintenance: null, updatedAt: '2026-12-03T00:00:00Z' })
+    service.install()
+    await flush()
+    expect(handoff).toHaveBeenCalledOnce()
+  })
+
+  it.each(platforms)('requires fresh approval for a replacement during quit preparation on %s', async (platform) => {
+    const { prepare, download, expectStopped, handoff } = await setup(platform)
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    download('1.1.0', 'second')
+    await flush()
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.1.0', error: null })
+    service.install()
+    await flush()
+    expect(handoff).toHaveBeenCalledOnce()
+  })
+
+  it.each(['darwin', 'win32'] as const)('unlocks a replacement after a late final check on %s', async (platform) => {
+    const { digest, download, expectStopped, handoff } = await setup(platform)
+    const { pending, resume } = pause()
+    digest.mockReturnValueOnce(pending.then(() => false))
+    service.install()
+    download('1.2.0', 'new')
+    await flush()
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.2.0', error: null })
+    service.install()
+    await flush()
+    expect(handoff).toHaveBeenCalledOnce()
+  })
+
+  it('waits for a replacement to be checked and ignores an earlier download result', async () => {
+    const { prepare, digest, download, expectStopped, handoff } = await setup('darwin')
+    const preparation = pause()
+    prepare.mockReturnValueOnce(preparation.pending)
+    service.install()
+    const first = pause()
+    const last = pause()
+    digest.mockReturnValueOnce(first.pending.then(() => false)).mockReturnValueOnce(last.pending.then(() => true))
+    download('1.2.0', 'second')
+    download('1.3.0', 'third')
+    preparation.resume()
+    await flush()
+    expectStopped()
+    expect(() => service.install()).toThrow(/尚未下载/)
+    last.resume()
+    await flush()
+    first.resume()
+    await flush()
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.3.0', error: null })
+    service.install()
+    await flush()
+    expect(handoff).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a replacement verification failure and restores the window once', async () => {
+    const { prepare, download, digest, expectStopped } = await setup('win32')
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    digest.mockResolvedValueOnce(false)
+    download('1.2.0')
+    await flush()
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'error', failedStep: 'download', error: { code: 'UPDATE_PACKAGE_DIGEST_MISMATCH' } })
+  })
+
+  it.each(['win32', 'darwin'] as const)('discards a failed integrity check even when the minimum also changed on %s', async (platform) => {
+    const { digest, expectStopped } = await setup(platform)
+    digest.mockImplementationOnce(async () => {
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0' })
+      return false
+    })
+    service.install()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'error', failedStep: 'download', error: { code: 'UPDATE_PACKAGE_CHANGED' } })
+    service.setServiceStatus({ maintenance: null })
+    expect(() => service.install()).toThrow(/尚未下载/)
+  })
+
+  it.each(['win32', 'darwin'] as const)('keeps the latest minimum during the final check on %s', async (platform) => {
+    const { digest, expectStopped } = await setup(platform)
+    digest.mockImplementationOnce(async () => {
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0', updatedAt: '2026-12-02T00:00:00Z' })
+      service.setServiceStatus({ maintenance: null, updatedAt: '2026-12-01T00:00:00Z' })
+      return true
+    })
+    service.install()
+    await flush()
+    expectStopped()
+    expect(service.getState().error?.code).toBe('UPDATE_BELOW_MINIMUM')
+  })
+
+  it.each(['win32', 'linux'] as const)('does not quit for an obsolete handoff result on %s', async (platform) => {
+    const { windows, linux, quit, abort, download } = await setup(platform)
+    const { pending, resume } = pause()
+    windows.mockReturnValueOnce(pending.then(() => ({ kind: 'verified' as const })))
+    linux.mockReturnValueOnce(pending)
+    service.install()
+    await flush()
+    expect(platform === 'win32' ? windows : linux).toHaveBeenCalledOnce()
+    download('1.2.0')
+    await flush()
+    resume()
+    await flush()
+    expect(quit).not.toHaveBeenCalled()
+    expect(abort).toHaveBeenCalledOnce()
+    expect(service.getState().installHandoffLocked).toBeUndefined()
+    expect(service.getState().availableVersion).toBe('1.2.0')
+  })
+
+  it('preserves the committed install while waiting for the app to exit', async () => {
+    const { quit, download, digest } = await setup('win32')
+    service.install()
+    await flush()
+    expect(quit).toHaveBeenCalledOnce()
+    digest.mockResolvedValueOnce(false)
+    download('1.2.0')
+    await flush()
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.1.0', installHandoffLocked: true })
+  })
+
+  it.each(platforms)('honours a withdrawal while preparing to quit on %s', async (platform) => {
+    const { prepare, expectStopped } = await setup(platform)
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    service.setServiceStatus({ maintenance: null, badVersions: ['1.1.0'] })
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'idle', availableVersion: null })
+  })
+
+  it.each(platforms)('only hands off a rollback while it is still authorised on %s', async (platform) => {
+    const { prepare, download, expectStopped, handoff } = await setup(platform, '0.2.28')
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    service.setServiceStatus({ maintenance: null, badVersions: [] })
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'idle', availableVersion: null })
+    service.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] })
+    download('0.2.28')
+    await flush()
+    service.install()
+    await flush()
+    expect(handoff).toHaveBeenCalledOnce()
+  })
+})
+
 // What electron-updater's doCheckForUpdates does against a feed that lists `feed.version`: it says it is
 // checking, runs the version through the rollout hook, then reports it available or not. A download lands
 // the version the feed lists at that moment.
@@ -5573,6 +5999,38 @@ describe('automatic updates after returning to the classic app', () => {
     isPackaged: true, currentVersion: '0.2.28', rollbackFromVersion: '1.0.0',
     platform: 'win32', unsignedChannel: true, unsignedAutoUpdate: true,
   } as const
+
+  it('does not let stale status clear a raised minimum during a manual install after rollback', async () => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    let release!: () => void
+    const installQuitAborted = vi.fn()
+    const service = createUpdaterService(client, {
+      ...classic, installQuitAborted,
+      prepareInstallQuit: () => new Promise<void>((resolve) => { release = resolve }),
+    })
+    try {
+      await service.startup()
+      expect(service.autoUpdateEnabled()).toBe(false)
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      await service.check({ manual: true })
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0' })
+      expect(service.install()).toEqual({ accepted: true })
+      service.setServiceStatus({ maintenance: null, updatedAt: '2026-12-02T00:00:00Z', minimumVersion: '1.0.1' })
+      service.setServiceStatus({ maintenance: null, updatedAt: '2026-12-01T00:00:00Z', minimumVersion: null })
+      release()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+      expect(installQuitAborted).toHaveBeenCalledOnce()
+      expect(service.getState()).toMatchObject({ requiredVersion: '1.0.1', error: { code: 'UPDATE_BELOW_MINIMUM' } })
+      service.setServiceStatus({ maintenance: null, updatedAt: '2026-12-03T00:00:00Z', minimumVersion: null })
+      expect(service.getState()).toMatchObject({ pausedAfterRollback: true, requiredVersion: null })
+      expect(service.autoUpdateEnabled()).toBe(false)
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
 
   it('holds automatic updates when the previous version cannot be established, but permits manual installation', async () => {
     const client = new FakeUpdater()
@@ -6401,6 +6859,92 @@ describe('a downloaded version the feed has moved past', () => {
     service.dispose()
   })
 
+  it('keeps a failed background probe separate from a pending install and restores only after cleanup', async () => {
+    const client = new FakeUpdater()
+    let disconnect!: () => void
+    let finishCleanup!: () => void
+    const abort = vi.fn()
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0', isPackaged: true, readAutoUpdate: () => true,
+      prepareInstallQuit: () => new Promise<void>((resolve) => { finishCleanup = resolve }),
+      installQuitAborted: abort,
+    })
+    try {
+      client.emit('update-downloaded', updateInfo())
+      const offline = new Error('feed offline')
+      let checking!: () => void
+      const started = new Promise<void>((resolve) => { checking = resolve })
+      client.checkForUpdates.mockImplementationOnce(() => new Promise((_, reject) => {
+        client.emit('checking-for-update')
+        disconnect = () => {
+          client.emit('error', offline)
+          reject(offline)
+        }
+        checking()
+      }))
+      const probe = service.scheduledCheck()
+      await started
+      service.install()
+      disconnect()
+      await expect(probe).rejects.toThrow('feed offline')
+      expect(abort).not.toHaveBeenCalled()
+      expect(service.getState()).toMatchObject({ phase: 'downloaded', error: null, installHandoffLocked: true })
+      client.emit('update-cancelled', updateInfo())
+      finishCleanup()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+      expect(abort).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it.each(['win32', 'darwin', 'linux'] as const)('refuses a newer but still insufficient offer before downloading on %s', async (platform) => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.2.0' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0', isPackaged: true, platform, readAutoUpdate: () => false,
+      installMethod: platform === 'linux' ? 'system-installer' : undefined,
+    })
+    try {
+      client.emit('update-downloaded', updateInfo('1.1.0'))
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.3.0' })
+      await service.scheduledCheck()
+      expect(service.getState()).toMatchObject({ phase: 'available', availableVersion: '1.2.0' })
+      await service.download({ ignoreDiskSpace: true })
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      expect(service.getState()).toMatchObject({ availableBelowMinimum: true, requiredVersion: platform === 'linux' ? null : '1.3.0' })
+      feed.version = '1.3.0'
+      await service.check({ manual: true })
+      expect(service.getState().availableBelowMinimum).toBeUndefined()
+      await service.download()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('does not auto-download a Linux offer below the minimum even with the usage gate open', async () => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.2.0' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0', isPackaged: true, platform: 'linux', installMethod: 'system-installer',
+      readAutoUpdate: () => true, refreshServiceStatus: async () => ({ maintenance: null, minimumVersion: '1.3.0' }),
+    })
+    try {
+      await service.scheduledCheck()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      expect(service.getState()).toMatchObject({ phase: 'available', availableBelowMinimum: true, requiredVersion: null })
+      feed.version = '1.3.0'
+      await service.scheduledCheck()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
   it('leaves it and its install button alone when the feed has nothing newer or cannot be reached', async () => {
     const client = new FakeUpdater()
     const feed: { version: string; error?: Error } = { version: '1.1.0' }
@@ -6542,6 +7086,31 @@ describe('a downloaded version the feed has moved past', () => {
     expect(client.quitAndInstall).not.toHaveBeenCalled()
     expect(service.getState()).toMatchObject({ phase: 'downloaded', failedStep: 'install', requiredVersion: '1.0.3' })
     service.dispose()
+  })
+
+  it('exposes a stale Linux download without locking the app and finds a replacement on manual recheck', async () => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.0.2' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0', isPackaged: true, platform: 'linux', installMethod: 'system-installer',
+      readAutoUpdate: () => false,
+    })
+    try {
+      client.emit('update-downloaded', updateInfo(feed.version))
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.0.3' })
+      expect(service.getState()).toMatchObject({ requiredVersion: null, checkingMinimumVersion: true })
+      await vi.waitFor(() => expect(service.getState().checkingMinimumVersion).not.toBe(true))
+      expect(service.getState()).toMatchObject({ downloadedBelowMinimum: true, requiredVersion: null })
+      expect(() => service.install()).toThrow(/最低版本/)
+      feed.version = '1.0.3'
+      await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'available', availableVersion: '1.0.3' })
+      expect(service.getState().downloadedBelowMinimum).toBeUndefined()
+      expect(service.getState().downloadId).toBeUndefined()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+    }
   })
 
   it('checks once for a replacement before allowing use and reopens the gate when the feed catches up', async () => {
@@ -7100,7 +7669,7 @@ describe('Windows install handoff (S01)', () => {
     await vi.waitFor(() => expect(runtime.quitForInstall).toHaveBeenCalledOnce())
     expect(runtime.verifyPackageDigest).toHaveBeenNthCalledWith(2, setupFile, digest)
     expect(runtime.windowsInstallHandoff).toHaveBeenCalledWith(
-      { path: setupFile, sha512: digest, size: 4242, version: '1.1.0' },
+      { path: setupFile, sha512: digest, size: 4242, version: '1.1.0', canLaunch: expect.any(Function) },
       expect.any(AbortSignal),
     )
     expect(client.quitAndInstall).not.toHaveBeenCalled()
