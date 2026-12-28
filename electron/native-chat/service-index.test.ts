@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -7,7 +8,12 @@ import { setRelocatedFolderPolicy } from '../relocated-folders'
 import * as safeData from '../safe-local-data'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
+import { decodeNativeChatIndex, encodeNativeChatIndex } from './service-index-codec'
+import { tidyNativeChatIndex } from './service-index-tidy'
 import type { IndexedConversation, NativeChatIndex, ServicePreferences } from './service-model'
+import { journal, submission } from './service-receipts'
+import { newRoom } from './service-rooms'
+import { createChatScope } from './service-scope'
 
 const xm: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 const api: UiAccountLease = { ...xm, siteId: 'api' }
@@ -51,6 +57,133 @@ afterEach(() => {
   vi.restoreAllMocks()
   setRelocatedFolderPolicy(null)
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+})
+
+describe('file change proofs in the private chat index', () => {
+  function proof(n: number): string {
+    return n.toString(16).padStart(64, '0')
+  }
+
+  function file(version: number, index: NativeChatIndex): string {
+    const payload = { version, siteId: xm.siteId, userId: xm.userId, index }
+    return JSON.stringify({ ...payload, checksum: createHash('sha256').update(JSON.stringify(payload)).digest('hex') }) + '\n'
+  }
+
+  it('adds only finished proofs to the right conversation and preserves the outcome of every send', async () => {
+    const { store, open, current } = fixture()
+    const item = conversation()
+    item.activeTurnId = null
+    item.receipts = []
+    await store.update(xm, draft => {
+      draft.conversations.push(item, { ...item, conversationId: 'other', nativeSessionId: null })
+    })
+    const scope = createChatScope(() => xm)
+    const room = newRoom(structuredClone(item))
+    const start = async (clientRequestId: string) => {
+      const request = submission({ clientRequestId, conversationId: item.conversationId, text: '模拟请求' })
+      const log = journal(store, scope, scope.getLease()!, room, request, preferences)
+      expect(await log.reserve()).toBeNull()
+      return log
+    }
+    for (const status of ['unused', 'unknown'] as const) {
+      const log = await start(status)
+      await log.write(status, { fileChangeProofs: [proof(7)] })
+    }
+    const first = await start('first')
+    await first.write('opened', { nativeSessionId: item.nativeSessionId!, fileChangeProofs: [proof(8)] })
+    await first.write('accepted', { fileChangeProofs: [proof(9)] })
+    expect(fs.readFileSync(current, 'utf8')).not.toContain('fileChangeProofs')
+    await first.write('finished', { fileChangeProofs: [proof(1), proof(2), proof(1)] })
+    expect(room.record.fileChangeProofs).toEqual([proof(2), proof(1)])
+    const second = await start('second')
+    await second.write('accepted')
+    await second.write('finished', { fileChangeProofs: [proof(3), proof(2), '/private/path', '模拟正文'] })
+    const third = await start('third')
+    await third.write('accepted')
+    await third.write('finished', { fileChangeProofs: [] })
+    const [saved, other] = (await open().read(xm)).conversations
+    expect(saved.fileChangeProofs).toEqual([proof(1), proof(3), proof(2)])
+    expect(other).not.toHaveProperty('fileChangeProofs')
+    expect(saved.receipts.map(({ status }) => status)).toEqual(['interrupted', 'accepted', 'accepted', 'accepted'])
+    expect(saved.activeTurnId).toBeNull()
+    expect(fs.readFileSync(current, 'utf8')).not.toMatch(/private\/path|模拟正文/)
+  })
+
+  it('requires at least one canonical proof for version five and none for version four', () => {
+    const item = conversation()
+    const index = { ...empty, conversations: [item, { ...item, conversationId: 'other', nativeSessionId: null }] }
+    expect(encodeNativeChatIndex(xm, index)).toBe(file(4, index))
+    expect(decodeNativeChatIndex(xm, file(4, index))).toStrictEqual(index)
+    expect(() => decodeNativeChatIndex(xm, file(5, index))).toThrow()
+    item.fileChangeProofs = [proof(1), proof(2)]
+    expect(encodeNativeChatIndex(xm, index)).toBe(file(5, index))
+    expect(decodeNativeChatIndex(xm, file(5, index))).toStrictEqual(index)
+    for (const version of [1, 2, 3, 4, 6]) expect(() => decodeNativeChatIndex(xm, file(version, index))).toThrow()
+    expect(() => decodeNativeChatIndex(api, file(5, index))).toThrow()
+    for (const wrong of [null, [], [null], [1], [proof(1), proof(1)], [proof(1) + '0'], ['a'.repeat(63)], ['A'.repeat(64)],
+      ['g'.repeat(64)], ['filename'], [{ path: 'secret' }], Array.from({ length: 513 }, (_, i) => proof(i))]) {
+      Object.assign(item, { fileChangeProofs: wrong })
+      expect(() => encodeNativeChatIndex(xm, index)).toThrow()
+      expect(() => decodeNativeChatIndex(xm, file(5, index))).toThrow()
+    }
+  })
+
+  it('rejects sparse arrays, accessors and arbitrary strings without persisting them', async () => {
+    const { store, data } = fixture()
+    const getter = vi.fn(() => [proof(1)])
+    const reject = (item: IndexedConversation) => expect(store.update(xm, draft => { draft.conversations.push(item) })).rejects.toThrow()
+    await reject({ ...conversation(), fileChangeProofs: new Array(1) })
+    await reject(Object.defineProperty(conversation(), 'fileChangeProofs', { enumerable: true, get: getter }))
+    await reject({ ...conversation(), fileChangeProofs: Object.assign([proof(1)], { path: 'secret' }) })
+    expect(getter).not.toHaveBeenCalled()
+    await fc.assert(fc.asyncProperty(fc.string({ maxLength: 63 }), async text => {
+      await reject({ ...conversation(), fileChangeProofs: [proof(1), text] })
+    }), { numRuns: 12 })
+    expect(fs.existsSync(data)).toBe(false)
+  })
+
+  it('drops the oldest proofs per conversation and then in the least recently updated conversations', () => {
+    const index: NativeChatIndex = { ...empty, conversations: Array.from({ length: 10 }, (_, i) => ({
+      ...conversation(), conversationId: 'c' + i, nativeSessionId: null, updatedAt: new Date(i).toISOString(),
+      fileChangeProofs: Array.from({ length: i === 9 ? 520 : i === 8 ? 510 : 512 }, (_, n) => proof(n)),
+    })) }
+    expect(() => encodeNativeChatIndex(xm, index)).toThrow()
+    expect(() => decodeNativeChatIndex(xm, file(5, index))).toThrow()
+    tidyNativeChatIndex(index)
+    expect(index.conversations[0]).not.toHaveProperty('fileChangeProofs')
+    expect(index.conversations[1].fileChangeProofs).toEqual([proof(510), proof(511)])
+    expect(index.conversations[9].fileChangeProofs?.[0]).toBe(proof(8))
+    expect(index.conversations.flatMap(item => item.fileChangeProofs ?? [])).toHaveLength(4096)
+    expect(decodeNativeChatIndex(xm, encodeNativeChatIndex(xm, index))).toStrictEqual(index)
+  })
+
+  it('evicts only the oldest proofs at the UTF-8 limit, including the last proof if necessary', () => {
+    const index: NativeChatIndex = { ...empty, conversations: Array.from({ length: 700 }, (_, i) => ({
+      ...conversation(), conversationId: 'c' + i, nativeSessionId: null, updatedAt: new Date(i).toISOString(), projectPath: '/',
+    })) }
+    const room = Buffer.byteLength(',"fileChangeProofs":' + JSON.stringify([proof(3)]))
+    let left = nativeChatIndexLimits.bytes - room - Buffer.byteLength(encodeNativeChatIndex(xm, index))
+    for (const item of index.conversations) {
+      const wide = Math.min(Math.floor(left / 3), nativeChatIndexLimits.projectPath - 1)
+      const narrow = Math.min(left - 3 * wide, nativeChatIndexLimits.projectPath - 1 - wide)
+      item.projectPath += '文'.repeat(wide) + 'a'.repeat(narrow)
+      left -= 3 * wide + narrow
+    }
+    expect(left).toBe(0)
+    index.conversations[0].fileChangeProofs = [proof(1)]
+    index.conversations[1].fileChangeProofs = [proof(2), proof(3)]
+    const content = encodeNativeChatIndex(xm, index)
+    expect(Buffer.byteLength(content)).toBe(nativeChatIndexLimits.bytes)
+    const loaded = decodeNativeChatIndex(xm, content)
+    expect(loaded.conversations.flatMap(item => item.fileChangeProofs ?? [])).toEqual([proof(3)])
+    expect(loaded.conversations.map(item => item.receipts)).toEqual(index.conversations.map(item => item.receipts))
+    index.conversations.at(-1)!.projectPath += 'a'.repeat(room)
+    const full = encodeNativeChatIndex(xm, index)
+    expect(full.startsWith('{"version":4,')).toBe(true)
+    expect(Buffer.byteLength(full)).toBe(nativeChatIndexLimits.bytes)
+    index.conversations.at(-1)!.projectPath += 'a'
+    expect(() => encodeNativeChatIndex(xm, index)).toThrow()
+  })
 })
 
 describe('native chat index', () => {

@@ -14,9 +14,32 @@ vi.mock('./ai-services', () => ({ nativeChatImageCodec: {} }))
 vi.mock('./ui-domains/external-shell', () => ({ createDomainExternalShell }))
 
 describe('opening the chosen folder', () => {
+  beforeEach(() => { vi.clearAllMocks() })
+
+  it('uses measured integrity even when the CLI mode is same-user', async () => {
+    for (const highIntegrity of [true, undefined, false]) {
+      const parts = { platform: 'win32' as const, windowsExecution: { mode: 'same-user' as const, highIntegrity } }
+      const { openFile, openFolder } = createChatFileHost(() => null, parts)
+      await openFile('C:\\work\\note.txt', 'same-user')
+      await openFolder('C:\\work', 'same-user')
+      expect(createDomainExternalShell).toHaveBeenLastCalledWith(parts)
+    }
+  })
+
+  it('selects a Mac package in Finder instead of opening the application', async () => {
+    const { openFolder } = createChatFileHost(() => null, { platform: 'darwin', windowsExecution: { mode: 'same-user' } })
+    await openFolder('/work/demo.app')
+    expect(showItemInFolder).toHaveBeenCalledWith('/work/demo.app')
+    expect(openPath).not.toHaveBeenCalled()
+  })
+
   it('opens it directly only when this is known to run as an ordinary user', async () => {
-    const { openFolder } = createChatFileHost(() => null)
-    for (const mode of ['same-user', 'trusted-only', undefined] as const) await openFolder('/work/shop', mode)
+    for (const mode of ['same-user', 'trusted-only', undefined] as const) {
+      const { openFolder } = createChatFileHost(() => null, mode && {
+        platform: 'win32', windowsExecution: { mode, highIntegrity: mode === 'trusted-only' },
+      })
+      await openFolder('/work/shop', mode)
+    }
     expect(createDomainExternalShell.mock.calls.map(([parts]) => (parts as { windowsExecution: { highIntegrity: boolean } }).windowsExecution.highIntegrity)).toEqual([false, true, true])
     expect(openPath.mock.calls).toEqual([['/work/shop'], ['/work/shop'], ['/work/shop']])
   })

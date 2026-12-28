@@ -23,6 +23,21 @@ describe('changed files of a conversation', () => {
     expect(items.map(({ changeId }) => changeId)).toEqual(['x2', 'x1', 'a1'])
   })
 
+  it('drops the old name on rename, even if the new name was then deleted', () => {
+    const moved = { ...item('b', 'move'), previousRelativePath: 'a', kind: 'renamed' as const }
+    const deleted = { ...item('b', 'end'), kind: 'deleted' as const }
+    for (const changes of [[moved], [moved, deleted], [{ ...deleted, previousRelativePath: 'a' }]]) {
+      const { items } = collectChanges([turn('1', [item('a')]), turn('2', changes)])
+      expect(items).toEqual([changes.at(-1)])
+    }
+  })
+
+  it('keeps the last write within a turn and any later creation at the former name', () => {
+    const moved = { ...item('b', 'move'), previousRelativePath: 'a', kind: 'renamed' as const }
+    const { items } = collectChanges([turn('1', [item('a')]), turn('2', [moved, item('b', 'last'), item('a', 'new')])])
+    expect(items.map(({ changeId }) => changeId)).toEqual(['last', 'new'])
+  })
+
   it('says so when any turn could not list everything', () => {
     expect(collectChanges([turn('1', [item('a')], { complete: false }), turn('2', [])]).complete).toBe(false)
     expect(collectChanges([turn('1', [item('a')], { totalCount: 3 })]).complete).toBe(false)

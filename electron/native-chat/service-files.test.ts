@@ -7,6 +7,7 @@ import { createClaudeTranscriptParser } from './history/claude'
 import { readCodexTurn } from './history/codex'
 import { createDeepSeekTranscriptParser } from './history/deepseek'
 import { readChangePreview } from './history/transcript'
+import { createLiveFileChanges } from './service-files'
 import type { NativeChatHistory } from './service-rooms'
 import { take } from './service-scope'
 import { account, cleanUpServices, fixture } from './service.test-support'
@@ -21,17 +22,25 @@ function fileHost() {
   }
 }
 
-async function reopened() {
+async function reopened(legacy = false, historyTurnId = 'past') {
   const host = fileHost()
-  const f = fixture()
+  const f = fixture({ defaultScript: { turnId: 'past', actions: [{
+    actionId: 'change', actionType: 'file_change', toolName: 'fileChange', title: 'edit',
+    arguments: { changes: [{ path: '文 档.txt', kind: { type: 'update' } }, { path: 'build.cmd', kind: { type: 'add' } }] },
+  }] } })
   const conversationId = await f.create()
-  await f.store.update(account, draft => { draft.conversations[0].nativeSessionId = 'historical' })
+  if (legacy) await f.store.update(account, draft => { draft.conversations[0].nativeSessionId = 'historical' })
   const { projectPath, projectFolder } = (await f.store.read(account)).conversations[0]
   const target = path.join(projectPath, '文 档.txt')
   fs.writeFileSync(target, 'newer than the answer')
+  fs.writeFileSync(path.join(projectPath, 'build.cmd'), '')
+  if (!legacy) {
+    take(await f.send(conversationId))
+    await f.idle()
+  }
   const history: NativeChatHistory = async () => {
     const { messages } = readCodexTurn({
-      id: 'past', status: 'completed', items: [
+      id: historyTurnId, status: 'completed', items: [
         { type: 'fileChange', id: 'change', status: 'completed', changes: [
           { path: target, kind: { type: 'update' }, diff: '@@ -1 +1 @@\n-before\n+after\n' },
           { path: 'build.cmd', kind: { type: 'add' } },
@@ -53,6 +62,111 @@ async function reopened() {
 }
 
 describe('files changed by a home conversation', () => {
+  it('does not transfer a Codex file grant to a different turn with the same item id', async () => {
+    const { chat, host, refs } = await reopened(false, 'different-turn')
+    expect(await chat.revealFileChangeInFolder(refs[0])).toMatchObject({ ok: false })
+    expect(host.revealFile).not.toHaveBeenCalled()
+  })
+
+  it('reports a missing file when an intermediate directory is no longer a directory', async () => {
+    const { chat, host, refs, projectPath } = await reopened()
+    fs.writeFileSync(path.join(projectPath, 'sub'), 'replaced')
+    expect(await chat.revealFileChangeInFolder(refs[4])).toMatchObject({ error: { code: 'FILE_CHANGE_NOT_FOUND' } })
+    expect(host.revealFile).not.toHaveBeenCalled()
+  })
+
+  it('keeps previews but never grants a newly seen file from a legacy record', async () => {
+    const { chat, host, refs } = await reopened(true)
+    expect(await chat.openFileChangeInSystemApp(refs[0])).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('核对') } })
+    expect(await chat.revealFileChangeInFolder(refs[0])).toMatchObject({ ok: false })
+    expect(take(await chat.getFileChangeDiff(refs[0])).diffText).toContain('-before')
+    expect(host.openFile).not.toHaveBeenCalled()
+    expect(host.revealFile).not.toHaveBeenCalled()
+  })
+
+  it.each(['live', 'reopened'] as const)('keeps the original file identity with a %s change', async state => {
+    const host = fileHost()
+    const changes = [{ path: '结果.txt', kind: { type: 'add' }, diff: '原文' }]
+    const f = fixture({ defaultScript: { turnId: 'native-turn', actions: [
+      { actionId: 'write-1', title: 'write', actionType: 'file_change', toolName: 'fileChange', arguments: { changes } },
+    ] } }, host)
+    const conversationId = await f.create()
+    const { projectPath } = (await f.store.read(account)).conversations[0]
+    const target = path.join(projectPath, '结果.txt')
+    fs.writeFileSync(target, '原文')
+    take(await f.send(conversationId))
+    await f.idle()
+    const history: NativeChatHistory = async () => {
+      const { messages } = readCodexTurn({
+        id: 'native-turn', status: 'completed', items: [{ type: 'fileChange', id: 'write-1', status: 'completed', changes }],
+      }, { projectFolders: [projectPath], userHomes: [] })
+      return { ok: true, data: { messages, hasEarlier: false, nextBeforeMessageId: null, incomplete: false, title: null, modelId: null, updatedAt: null } }
+    }
+    async function reference(chat: typeof f.chat) {
+      const detail = take(await chat.getConversation({ conversationId }))
+      const item = detail.messages.find(message => message.fileChanges)!.fileChanges!.items[0]
+      return { conversationId, changeId: item.changeId }
+    }
+    const original = state === 'live' ? f.chat : f.build({ history })
+    const ref = await reference(original)
+    take(await original.openFileChangeInSystemApp(ref))
+    fs.renameSync(target, target + '.original')
+    fs.writeFileSync(target, '原文')
+    const chat = state === 'live' ? original : f.build({ history })
+    const after = await reference(chat)
+    expect(await chat.openFileChangeInSystemApp(after)).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('核对') } })
+    expect(await chat.revealFileChangeInFolder(after)).toMatchObject({ ok: false })
+    expect(take(await chat.getFileChangeDiff(after)).diffText).toBe('+原文')
+    expect(host.openFile.mock.calls).toEqual([[target]])
+    expect(host.revealFile).not.toHaveBeenCalled()
+    expect(JSON.stringify(await f.store.read(account))).not.toContain('结果.txt')
+  })
+
+  it('never grants a workspace replacement the original default folder id after a restart', async () => {
+    const { f, projectPath, folderId, host, refs } = await reopened()
+    fs.renameSync(projectPath, projectPath + '.original')
+    fs.mkdirSync(projectPath)
+    const restarted = f.build(host)
+    take(await restarted.getConversation({ conversationId: refs[0].conversationId }))
+    expect(await restarted.openProjectFolder({ folderId })).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    expect(host.openFolder).not.toHaveBeenCalled()
+  })
+
+  it('does not grant an open when a file was absent at the time of the change', async () => {
+    const { chat, projectPath, refs, host } = await reopened()
+    fs.mkdirSync(path.join(projectPath, 'sub'))
+    fs.writeFileSync(path.join(projectPath, 'sub', 'note.md'), 'later')
+    expect(await chat.openFileChangeInSystemApp(refs[4])).toMatchObject({ ok: false })
+    expect(host.openFile).not.toHaveBeenCalled()
+  })
+
+  it('checks that the conversation still belongs to the account before returning the saved preview', async () => {
+    const { chat, f, refs } = await reopened()
+    await f.store.update(account, index => { index.conversations = [] })
+    expect(await chat.getFileChangeDiff(refs[0])).toMatchObject({ error: { code: 'CONVERSATION_NOT_FOUND' } })
+  })
+
+  it('previews a new write without treating a whole-file overwrite as a creation', async () => {
+    const f = fixture()
+    await f.create()
+    const { projectPath } = (await f.store.read(account)).conversations[0]
+    const live = createLiveFileChanges(projectPath, 'turn-1')
+    fs.writeFileSync(path.join(projectPath, 'old.md'), 'original')
+    for (const file of ['old.md', 'new.md']) {
+      const common = { nativeSessionId: 's', turnId: 't', actionType: 'write', actionId: file, toolName: 'Write' }
+      const args = { file_path: file, content: 'one\ntwo\n' }
+      live.accept({ ...common, type: 'action-started', title: 'write', arguments: args })
+      fs.writeFileSync(path.join(projectPath, file), args.content)
+      live.accept({ ...common, type: 'action-completed', status: 'completed' })
+    }
+    const items = live.finish()?.items
+    expect(items).toMatchObject([
+      { relativePath: 'old.md', kind: 'modified', diffAvailable: false },
+      { relativePath: 'new.md', kind: 'added', diffAvailable: true, linesAdded: 2, linesRemoved: 0 },
+    ])
+    expect(readChangePreview(items![1])?.diffText).toBe('+one\n+two')
+  })
+
   it('gets the original edit from the history only on request, without reading back newer file contents', async () => {
     const { chat, refs, detail, items } = await reopened()
     expect(JSON.stringify(detail)).not.toContain('-before')
@@ -68,7 +182,6 @@ describe('files changed by a home conversation', () => {
   it('opens allowed documents, reveals programs and opens the bound default directory by id', async () => {
     const { chat, host, target, projectPath, refs, folderId } = await reopened()
     const script = path.join(projectPath, 'build.cmd')
-    fs.writeFileSync(script, '')
     expect(take(await chat.openFileChangeInSystemApp(refs[0]))).toEqual({ ...refs[0], action: 'opened-in-system-app' })
     expect(take(await chat.openFileChangeInSystemApp(refs[1]))).toMatchObject({ ...refs[1], action: 'revealed-in-folder' })
     expect(take(await chat.revealFileChangeInFolder(refs[0]))).toEqual({ ...refs[0], revealed: true })
@@ -205,6 +318,38 @@ describe('files changed by a home conversation', () => {
 
 describe('change previews retained only in the main process', () => {
   const paths = { projectFolders: [path.resolve('project')], userHomes: [] }
+
+  function completedTools(tools: Array<[string, string, unknown]>) {
+    const live = createLiveFileChanges(paths.projectFolders[0], 'turn-1')
+    for (const [index, [actionType, toolName, args]] of tools.entries()) {
+      const common = { actionType, toolName, actionId: String(index), nativeSessionId: 's', turnId: 't' }
+      live.accept({ ...common, type: 'action-started', title: toolName, arguments: args })
+      live.accept({ ...common, type: 'action-completed', status: 'completed' })
+    }
+    return live.finish()
+  }
+
+  it('only includes confirmed edits and never a view or a tool name without write arguments', () => {
+    const result = completedTools([
+      ['toolExecution', 'str_replace_editor', { command: 'view', path: 'read.md' }],
+      ['toolExecution', 'str_replace_editor', { path: 'unknown.md' }],
+      ['tool', 'Edit', { file_path: 'missing.txt' }],
+      ['tool', 'Write', { file_path: 'no-content.txt' }],
+      ['tool', 'NotebookEdit', { notebook_path: 'notebook.ipynb', new_source: 'hello' }],
+      ['toolExecution', 'str_replace_editor', { command: 'str_replace', path: 'yes.md', old_str: 'a', new_str: 'b' }],
+    ])
+    expect(result?.items.map(item => item.relativePath)).toEqual(['notebook.ipynb', 'yes.md'])
+  })
+
+  it.each(['bash', 'pwsh', 'PowerShell'])('counts a successful patch but cannot account for changes made by %s', command => {
+    const result = completedTools([
+      ['toolExecution', 'apply_patch', { input: '*** Begin Patch\n*** Add File: a.txt\n+ok\n*** Update File: b.txt\n@@\n-old\n+new\n*** End Patch' }],
+      [command === 'PowerShell' ? 'tool' : 'toolExecution', command, { command: 'echo' }],
+    ])
+    expect(result?.items.map(item => [item.relativePath, item.kind])).toEqual([['a.txt', 'added'], ['b.txt', 'modified']])
+    expect(result?.items.map(item => readChangePreview(item)?.diffText)).toEqual(['+ok', '@@\n-old\n+new'])
+    expect(result?.complete).toBe(false)
+  })
 
   it('uses the saved hunks for Claude and the recorded creation for DeepSeek', () => {
     const claude = createClaudeTranscriptParser(() => paths)

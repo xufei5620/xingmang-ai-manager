@@ -1,6 +1,26 @@
 import assert from 'node:assert/strict'
 
-export default function register({ check, visit }) {
+export default function register({ check, visit, open }) {
+  check('file previews and open buttons work independently by keyboard in the transcript and side panel', async (page) => {
+    await open('对话状态08_回答完成', '.conversation-files')
+    await page.getByRole('button', { name: '文件和过程' }).click()
+    for (const list of [page.locator('.conversation-files'), page.locator('.conversation-panel')]) {
+      const preview = list.getByRole('button', { name: /客户名单\.csv/ })
+      const launch = list.getByTitle('打开 客户名单.csv', { exact: true })
+      assert.equal(await launch.count(), 1)
+      await preview.press('Enter')
+      await list.getByText('小满工作室').waitFor()
+      assert.equal(await list.locator('.conversation-diff i').first().innerText(), '41')
+      await page.keyboard.press('Tab')
+      assert.ok(await launch.evaluate((element) => element === document.activeElement))
+      await page.keyboard.press('Enter')
+      await page.getByText('示例数据，不会真的执行').first().waitFor()
+      assert.equal(await preview.getAttribute('aria-expanded'), 'true')
+      await preview.press('Space')
+      assert.equal(await preview.getAttribute('aria-expanded'), 'false')
+    }
+  })
+
   check('home chat opens its own folder by id and shows a failure without losing the draft', async (page) => {
     await visit(page, '/xingmang/panels/preview/home-host.html', '.composer-model-bar .model')
     await page.locator('.composer textarea').fill('整理文件')

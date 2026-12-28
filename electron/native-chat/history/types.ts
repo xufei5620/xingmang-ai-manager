@@ -58,6 +58,7 @@ export interface HistoryFileChangeItem {
   readonly isText: boolean
   readonly diffAvailable: boolean
   readonly outsideProjectFolder: boolean
+  readonly systemOpenable?: boolean
   readonly sizeBytes?: number
 }
 

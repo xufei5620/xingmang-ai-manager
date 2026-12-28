@@ -478,6 +478,8 @@ export interface ChatFileChangeItem {
   readonly isText: boolean
   /** 若为 `false`（例如靠命令前后扫描发现、没有改前内容的文件），界面不展开对比，直接用系统软件打开或定位文件夹。 */
   readonly diffAvailable: boolean
+  /** 主进程按共用名单给出的按钮提示。真正打开前仍须核对文件。 */
+  readonly systemOpenable?: boolean
   readonly outsideProjectFolder: boolean
   readonly sizeBytes?: number
 }

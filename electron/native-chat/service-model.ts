@@ -49,7 +49,7 @@ export interface IndexedConversation extends ServicePreferences {
   projectLabel: string | null
   projectFolder: ChatProjectFolderRef
   projectPath: string
-  /** Tells the folder the customer chose from another one put in its place. Null for the default workspace. */
+  /** Tells the original folder from another one put in its place. Older records may have no identity. */
   folderIdentity: string | null
   createdAt: string
   activeTurnId: string | null
@@ -62,6 +62,8 @@ export interface IndexedConversation extends ServicePreferences {
   retiredRequests: string
   /** The messages that went out with skills, oldest first. */
   skillTurns: ChatSkillTurn[]
+  /** SHA-256 digests only, oldest first. Never store file names or contents here. */
+  fileChangeProofs?: string[]
 }
 
 export interface NativeChatIndex {

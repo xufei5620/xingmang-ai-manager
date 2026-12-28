@@ -1,58 +1,139 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { isRunnableFileName } from '../first-run/artifacts'
 import { isRecord } from '../input-guards'
-import { assertSafeDataFile, findReparseComponent } from '../safe-local-data'
+import { assertSafeDataFile, findReparseComponent, localPathPresentSync } from '../safe-local-data'
 import {
-  isSafeSystemOpenFileName, type ChatDomainService, type ChatFileChangeItem, type ChatFileChangeRefInput, type ChatTurnFileChanges,
+  isSafeSystemOpenFileName, type ChatDomainService, type ChatFileChangeItem, type ChatFileChangeRefInput,
+  type ChatMessageRecord, type ChatTurnFileChanges,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
+import { readLiveCodexFileChanges } from './events'
 import { readCodexFileChanges } from './history/codex'
+import { isDeepSeekWriteTool } from './history/deepseek'
 import { isPathInside } from './history/history-files'
 import {
-  buildHistoryPathScope, countDiffLines, describeReplacement, mergeFileChange, readChangePreview, type HistoryFileChangeInput,
+  buildHistoryPathScope, countDiffLines, countLines, describeHistoryFile, describeReplacement, isSafeHistoryRelativePath,
+  mergeFileChange, readChangePreview, readHistoryChangeAction, type HistoryFileChangeInput, type HistoryPathScope,
 } from './history/transcript'
 import { checkRoom } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
-import type { NativeChatIndexStore } from './service-model'
+import { patchChanges } from './service-interactive-approval'
+import type { IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { ChatRoom, ChatRooms } from './service-rooms'
 import { checkFields, reject, ServiceFault, validId, type ChatScope } from './service-scope'
 import type { NativeChatActionCompletedEvent, NativeChatActionStartedEvent } from './types'
 
-function startedChanges(event: NativeChatActionStartedEvent): HistoryFileChangeInput[] {
+function replacement(args: Record<string, unknown>): boolean {
+  return typeof args.old_string === 'string' && typeof args.new_string === 'string' && args.old_string !== args.new_string
+}
+
+function missingBeforeWrite(file: string, paths: HistoryPathScope): boolean {
+  const relative = describeHistoryFile(file, paths)
+  if (relative.outside || !isSafeHistoryRelativePath(relative.name)) return false
+  const target = path.join(paths.projectFolders[0], relative.name)
+  return !findReparseComponent(target) && !localPathPresentSync(target)
+}
+
+function startedChanges(event: NativeChatActionStartedEvent, paths: HistoryPathScope): HistoryFileChangeInput[] {
   const args = event.arguments
-  if (event.server !== undefined || event.detailsTruncated || !isRecord(args)) return []
+  if (event.server !== undefined || event.detailsTruncated) return []
   const name = event.toolName?.toLowerCase()
-  if (event.actionType === 'file_change' && name === 'filechange') return readCodexFileChanges(args)
-  if (!name || !['write', 'write_file', 'edit', 'edit_file', 'multiedit', 'str_replace_editor', 'delete', 'delete_file'].includes(name)) return []
-  const names = [args.file_path, args.path, args.filePath].filter(value => value !== undefined)
+  if (event.actionType === 'file_change' && name === 'filechange') {
+    return readLiveCodexFileChanges(event) ?? (isRecord(args) ? readCodexFileChanges(args) : [])
+  }
+  if (!name || !isRecord(args) || !['tool', 'toolExecution', 'write'].includes(event.actionType)) return []
+  if (name === 'apply_patch') {
+    const changes = patchChanges(args.input)
+    return changes ? readCodexFileChanges({ changes }) : []
+  }
+  const names = [args.file_path, args.path, args.filePath, args.notebook_path].filter(value => value !== undefined)
   const file = names[0]
-  if (names.length !== 1 || typeof file !== 'string' || !file) return []
-  if (name.startsWith('delete')) return [{ path: file, kind: 'deleted' }]
-  // Write can overwrite an existing file. Its new contents alone cannot
-  // tell us what was added, so only an actual edit offers a comparison.
-  const diff = name === 'edit' || name === 'edit_file' ? describeReplacement(args) : undefined
+  if (names.length !== 1 || typeof file !== 'string' || !file.trim()) return []
+  let diff: string | undefined
+  switch (name) {
+    case 'delete':
+    case 'delete_file':
+      return [{ path: file, kind: 'deleted' }]
+    case 'write':
+    case 'write_file':
+      // A write can replace a previous file. Only a known creation has a full preview.
+      if (typeof args.content !== 'string') return []
+      if (missingBeforeWrite(file, paths)) {
+        return [{ path: file, kind: 'added', diff: args.content, linesAdded: countLines(args.content), linesRemoved: 0 }]
+      }
+      break
+    case 'edit':
+    case 'edit_file':
+      if (!replacement(args)) return []
+      diff = describeReplacement(args)
+      break
+    case 'multiedit':
+      if (!Array.isArray(args.edits) || !args.edits.some(edit => isRecord(edit) && replacement(edit))) return []
+      break
+    case 'notebookedit':
+      if (!args.notebook_path || (typeof args.new_source !== 'string' && args.edit_mode !== 'delete')) return []
+      break
+    case 'str_replace_editor': {
+      if (!isDeepSeekWriteTool(name, args)) return []
+      if (args.command === 'str_replace') {
+        const edit = { old_string: args.old_str, new_string: args.new_str }
+        if (!replacement(edit)) return []
+        diff = describeReplacement(edit)
+      }
+      if (args.command === 'create' && typeof args.file_text !== 'string') return []
+      if (args.command === 'insert' && typeof args.new_str !== 'string') return []
+      break
+    }
+    default: return []
+  }
   return [{ path: file, kind: 'modified', ...(diff ? { diff, ...countDiffLines(diff) } : {}) }]
 }
 
+// The renderer knows a random change id only. A history replay can recover
+// the tool's call id, but must never grant the file currently at that path.
+interface FileObservation {
+  actionId: string
+  turnId: string
+  identity: string
+}
+
+const liveFiles = new WeakMap<ChatFileChangeItem, FileObservation>()
+
 export function createLiveFileChanges(projectPath: string, turnId: string) {
-  const pending = new Map<string, HistoryFileChangeInput[]>()
+  const pending = new Map<string, { type: string; tool?: string; files: HistoryFileChangeInput[] }>()
   const changes = new Map<string, ChatFileChangeItem>()
   const paths = buildHistoryPathScope([projectPath], os.homedir())
   let complete = true
   return {
+    markIncomplete() { complete = false },
     accept(event: NativeChatActionStartedEvent | NativeChatActionCompletedEvent) {
+      const name = event.toolName?.toLowerCase()
+      if (event.actionType === 'command' || event.actionType === 'commandExecution' || event.detailsTruncated ||
+          (name && ['powershell', 'pwsh', 'bash', 'shell', 'cmd'].includes(name))) complete = false
       if (event.type === 'action-started') {
-        const files = startedChanges(event)
-        if (files.length) pending.set(event.actionId, files)
-        if (event.actionType === 'command' || event.detailsTruncated) complete = false
+        const files = startedChanges(event, paths)
+        if (!files.length && name === 'apply_patch') complete = false
+        if (files.length) pending.set(event.actionId, { type: event.actionType, tool: name, files })
         return
       }
-      const files = pending.get(event.actionId)
+      const started = pending.get(event.actionId)
       pending.delete(event.actionId)
-      if (!files || event.status !== 'completed') return
-      for (const file of files) mergeFileChange(changes, file, paths)
+      if (event.status !== 'completed' || event.error || event.detailsTruncated ||
+          (started && (started.type !== event.actionType || (name && name !== started.tool)))) return
+      const files = readLiveCodexFileChanges(event) ?? started?.files
+      for (const file of files ?? []) {
+        const item = mergeFileChange(changes, file, paths)
+        if (!item || item.outsideProjectFolder || item.kind === 'deleted') continue
+        try {
+          const { identity } = checkedTarget(projectPath, item.relativePath)
+          liveFiles.set(item, { actionId: event.actionId, turnId: event.turnId, identity })
+        } catch {
+          // A preview is still useful. Never bind a later file on first click.
+        }
+      }
     },
     finish(): ChatTurnFileChanges | undefined {
       if (!changes.size) return
@@ -73,41 +154,70 @@ interface FileDependencies {
 
 type FileMethods = Pick<ChatDomainService, 'getFileChangeDiff' | 'openFileChangeInSystemApp' | 'revealFileChangeInFolder' | 'openProjectFolder'>
 
-function findChange(room: ChatRoom, changeId: string): ChatFileChangeItem {
-  let found: ChatFileChangeItem | undefined
+function findChange(room: ChatRoom, changeId: string) {
+  let found: { item: ChatFileChangeItem; turnId: string } | undefined
   const messages = room.live ? room.messages.concat(room.live.stream.messages()) : room.messages
   for (const message of messages) {
     for (const item of message.fileChanges?.items ?? []) {
       if (item.changeId !== changeId) continue
       if (found) reject('FILE_CHANGE_NOT_FOUND')
-      found = item
+      found = { item, turnId: message.turnId }
     }
   }
   if (!found) reject('FILE_CHANGE_NOT_FOUND')
-  if (found.kind === 'deleted') reject('FILE_CHANGE_DELETED')
-  if (found.outsideProjectFolder) reject('BACKEND_GUARD_BLOCKED', '只能打开这段对话的项目文件夹里的文件。')
+  if (found.item.kind === 'deleted') reject('FILE_CHANGE_DELETED')
+  if (found.item.outsideProjectFolder) reject('BACKEND_GUARD_BLOCKED', '只能打开这段对话的项目文件夹里的文件。')
   return found
 }
 
-function checkedTarget(root: string, relative: string): string {
-  const parts = relative.split('/')
-  if (!relative || relative.length > 4096 || parts.length > 64 || parts.some(part =>
-    !part || part === '.' || part === '..' || part.length > 255 || /[\\<>:"|?*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|[. ]$/.test(part)
-    || /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(part.split('.')[0].trim()))) {
-    reject('BACKEND_GUARD_BLOCKED', '无法确认这个文件的位置，请在项目文件夹里查看。')
-  }
-  const file = path.join(root, ...parts)
-  let exists: boolean
+function checkedTarget(root: string, relative: string) {
+  if (!isSafeHistoryRelativePath(relative)) reject('BACKEND_GUARD_BLOCKED', '无法确认这个文件的位置，请在项目文件夹中核对。')
+  const file = path.join(root, relative)
   try {
-    // A grant is for the exact folder picked. Do not follow even a same-user
-    // relocation under it, and do not trust the last component from a listing.
-    if (!isPathInside(root, file) || findReparseComponent(file)) throw new Error()
-    exists = assertSafeDataFile(file, '改动文件')
-  } catch {
-    reject('BACKEND_GUARD_BLOCKED', '无法确认这个文件的位置，请在项目文件夹里查看。')
+    if (!isPathInside(root, file)) throw new Error()
+    const blocked = findReparseComponent(file)
+    if (blocked) {
+      // On POSIX a non-directory parent is reported as an uninspectable
+      // component. Recover ENOTDIR for the message only. Always refuse it.
+      if (blocked.target === null && process.platform !== 'win32') fs.lstatSync(blocked.component)
+      throw new Error()
+    }
+    if (assertSafeDataFile(file, '改动文件')) {
+      const stat = fs.lstatSync(file, { bigint: true })
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || !stat.ino) throw new Error()
+      // A later save can also replace the document without renaming it.
+      const identity = [stat.dev, stat.ino, stat.birthtimeNs, stat.mtimeNs, stat.size].join(':')
+      return { file, identity }
+    }
+  } catch (error) {
+    if (!isRecord(error) || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) {
+      reject('BACKEND_GUARD_BLOCKED', '无法确认这个文件的位置，请在项目文件夹中核对。')
+    }
   }
-  if (!exists) reject('FILE_CHANGE_NOT_FOUND', '文件已不在原位置，可能已被移动或删除。')
-  return file
+  reject('FILE_CHANGE_NOT_FOUND', '文件已不在原位置，可能已被移动或删除。')
+}
+
+// Deliberately independent of the UI change id: it is reissued on each read.
+// No filenames, contents or native action ids are written to the index.
+function fileProof(record: IndexedConversation, item: ChatFileChangeItem, observed: FileObservation): string {
+  const name = process.platform === 'win32' ? item.relativePath.toLowerCase() : item.relativePath
+  // Codex exposes a stable native turn id. Claude and DeepSeek assign
+  // transient turn ids, but keep the tool call or event id across restarts.
+  const turn = record.providerId === 'codex' ? observed.turnId : null
+  return createHash('sha256').update(JSON.stringify([
+    record.conversationId, record.nativeSessionId, record.projectFolder.folderId, turn, observed.actionId, name, observed.identity,
+  ])).digest('hex')
+}
+
+export function fileChangeProofs(record: IndexedConversation, messages: readonly ChatMessageRecord[]): string[] {
+  const proofs: string[] = []
+  for (const message of messages) {
+    for (const item of message.fileChanges?.items ?? []) {
+      const live = liveFiles.get(item)
+      if (live) proofs.push(fileProof(record, item, live))
+    }
+  }
+  return proofs
 }
 
 function canOpen(file: string): boolean {
@@ -119,19 +229,26 @@ function canOpen(file: string): boolean {
 export function createChatFileMethods(deps: FileDependencies): FileMethods {
   const { scope, rooms, folders, store } = deps
 
-  async function confirmProject(lease: UiAccountLease, room: ChatRoom): Promise<void> {
+  async function confirmRoom(lease: UiAccountLease, room: ChatRoom): Promise<IndexedConversation> {
     const { conversationId } = room.record
     const record = (await store.read(lease)).conversations.find(item => item.conversationId === conversationId)
     scope.check(lease)
     if (!record || rooms.rooms.get(conversationId) !== room) reject('CONVERSATION_NOT_FOUND')
     checkRoom(record, room)
+    return record
+  }
+
+  async function confirmProject(lease: UiAccountLease, room: ChatRoom): Promise<IndexedConversation> {
+    const record = await confirmRoom(lease, room)
+    const { conversationId } = record
     await folders.confirm(lease, record, { existingOnly: true })
     scope.check(lease)
     if (rooms.rooms.get(conversationId) !== room) reject('CONVERSATION_NOT_FOUND')
     checkRoom(record, room)
+    return record
   }
 
-  async function change(lease: UiAccountLease, input: ChatFileChangeRefInput) {
+  function change(input: ChatFileChangeRefInput) {
     checkFields(input, ['conversationId', 'changeId'])
     const { conversationId, changeId } = input
     if (!validId(conversationId) || typeof changeId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$/.test(changeId)
@@ -140,15 +257,19 @@ export function createChatFileMethods(deps: FileDependencies): FileMethods {
     // tool or search the disk to resolve a renderer-supplied identifier.
     const room = rooms.rooms.get(conversationId)
     if (!room) reject('CONVERSATION_NOT_FOUND')
-    const item = findChange(room, changeId)
-    await confirmProject(lease, room)
-    return { item, root: room.record.projectPath }
+    return { ...findChange(room, changeId), room }
   }
 
   async function show(lease: UiAccountLease, input: ChatFileChangeRefInput, open: boolean) {
-    const { item, root } = await change(lease, input)
+    const { item, room, turnId } = change(input)
+    const record = await confirmProject(lease, room)
     scope.check(lease)
-    const file = checkedTarget(root, item.relativePath)
+    const { file, identity } = checkedTarget(record.projectPath, item.relativePath)
+    const live = liveFiles.get(item)
+    const actionId = readHistoryChangeAction(item)
+    const original = live ? live.identity === identity
+      : actionId && record.fileChangeProofs?.includes(fileProof(record, item, { turnId, actionId, identity }))
+    if (!original) reject('BACKEND_GUARD_BLOCKED', '无法确认这还是当时改动的文件，请在项目文件夹中核对。')
     const direct = open && canOpen(file)
     const launch = direct ? deps.openFile : deps.revealFile
     if (!launch) reject('UNSUPPORTED')
@@ -163,7 +284,9 @@ export function createChatFileMethods(deps: FileDependencies): FileMethods {
 
   return {
     getFileChangeDiff: input => scope.scoped(async lease => {
-      const { item } = await change(lease, input)
+      // The immutable preview requires the current room, never a disk grant.
+      const { item, room } = change(input)
+      await confirmRoom(lease, room)
       if (!item.isText) reject('FILE_CHANGE_NOT_TEXT')
       const preview = readChangePreview(item)
       if (!preview) reject('FILE_CHANGE_DIFF_UNAVAILABLE')

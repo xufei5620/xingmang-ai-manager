@@ -1,3 +1,4 @@
+import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatStream } from './service-stream'
@@ -38,6 +39,23 @@ function fixture(providerId: ServiceProviderId = 'codex', message = userMessage,
 describe('createNativeChatStream', () => {
   beforeEach(() => { vi.useFakeTimers() })
   afterEach(() => { vi.useRealTimers() })
+
+  it('marks the file list incomplete when there is no more room for tool actions', () => {
+    const stream = createNativeChatStream({
+      lease: { siteId: 'xm', userId: 42, sessionRevision: 19 }, conversationId: 'conversation',
+      turnId: userMessage.turnId, userMessage, providerId: 'codex', projectPath: path.resolve('project'),
+      now: () => userMessage.createdAt, isCurrent: () => true, emit() {},
+    })
+    stream.start()
+    const patch = { ...scope, actionType: 'file_change', actionId: 'patch', toolName: 'fileChange' }
+    stream.accept({ ...patch, type: 'action-started', title: 'edit', arguments: { changes: [{ path: 'gone.txt', kind: { type: 'delete' } }] } })
+    stream.accept({ ...patch, type: 'action-completed', status: 'completed' })
+    for (let i = 1; i <= 1024; i++) {
+      stream.accept({ ...scope, type: 'action-started', actionType: 'read', actionId: String(i), title: 'read' })
+    }
+    stream.finish({ status: 'completed' })
+    expect(stream.messages().at(-1)?.fileChanges).toMatchObject({ complete: false, totalCount: 1 })
+  })
 
   it('coalesces each channel on a fixed 50 ms window and flushes the unsent suffix before completion', () => {
     const { stream, events, delta } = fixture()

@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { redactSecretPatterns } from '../../redaction-patterns'
 import { resolveRelocatedPath } from '../../relocated-folders'
-import { CHAT_FILE_CHANGE_SCAN_LIMITS } from '../../ui-bridge/core/chat-contract'
+import { CHAT_FILE_CHANGE_SCAN_LIMITS, isSafeSystemOpenFileName } from '../../ui-bridge/core/chat-contract'
 import { redactChatContentText } from '../events'
 import { mapErrorToNativeChatError, type ChatMessageAttachmentInput, type ChatErrorCode, type UiDomainError } from '../types'
-import { isPathInside } from './history-files'
+import { isPathInside, stripVerbatimPrefix } from './history-files'
 import type {
   HistoryActivityKind,
   HistoryActivityRecord,
@@ -20,6 +20,13 @@ const MAX_COMMAND_LENGTH = 8_000
 const MAX_OUTPUT_LENGTH = 32_000
 const MAX_LABEL_LENGTH = 500
 const MAX_FILE_NAMES = 50
+const { maxDiffPreviewLines, maxDiffPreviewBytes } = CHAT_FILE_CHANGE_SCAN_LIMITS
+const binaryExtensions = new Set([
+  'png', 'jpeg', 'jpg', 'gif', 'webp', 'bmp', 'ico', 'tif', 'tiff', 'heic', 'heif', 'avif',
+  'mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac', 'mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v',
+  'pdf', 'doc', 'docx', 'odt', 'xls', 'xlsx', 'ods', 'ppt', 'pptx', 'odp',
+  'zip', 'gz', 'tar', '7z', 'rar', 'bz2', 'xz', 'exe', 'dll', 'bin', 'wasm', 'sqlite', 'db', 'woff', 'woff2', 'ttf', 'otf',
+])
 
 export interface HistoryPathScope {
   /** 项目文件夹，以及工具记下来的同一个文件夹的另一种写法。 */
@@ -73,18 +80,38 @@ export interface HistoryFileName {
   readonly outside: boolean
 }
 
+/** The displayed path must round-trip to exactly the same file in the open/reveal handler. */
+export function isSafeHistoryRelativePath(relative: string): boolean {
+  if (!relative || relative.length > 4096 || relative !== relative.trim()
+    || /\[(?:REDACTED|TRUNCATED|CIRCULAR|CODEX_HOME|HOME)\]|%\w+%/i.test(relative)
+    || /^(?:~[^/]*|\$(?:\{[^}]+\}|\w+))(?:\/|$)/.test(relative)) return false
+  const parts = relative.split('/')
+  return parts.length <= 64 && parts.every(part =>
+    !!part && part.length <= 255 && !/[\\<>:"|?*\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]|[. ]$/.test(part)
+    && !/^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(part.split('.')[0].trim()))
+}
+
 /** 项目里的给相对位置，项目外的只给文件名。 */
 export function describeHistoryFile(filePath: string, scope: HistoryPathScope): HistoryFileName {
-  const base = scope.projectFolders[0]!
-  const absolute = path.resolve(base, filePath)
-  for (const folder of scope.projectFolders) {
+  const windows = process.platform === 'win32'
+  const file = windows ? stripVerbatimPrefix(filePath) : filePath
+  const folders = windows ? scope.projectFolders.map(stripVerbatimPrefix) : scope.projectFolders
+  const base = folders[0]
+  const outside = { name: file.split(/[\\/]/).filter(Boolean).pop() ?? '', outside: true }
+  // Reject ambiguous input before resolve can turn a drive-relative path or
+  // a traversal through an unknown directory into a different, local file.
+  if (!base || !path.isAbsolute(base) || !file || file !== file.trim() || /^[\\/]{2}|[\\/]\.?$|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(file)
+    || (windows ? /^(?:[\\/]|[a-z]:(?![\\/]))/i.test(file) : file.includes('\\'))) return outside
+  const absolute = path.resolve(base, file)
+  for (const folder of folders) {
+    if (!path.isAbsolute(folder)) continue
     if (isPathInside(folder, absolute)) {
-      return { name: path.relative(folder, absolute).split(path.sep).join('/'), outside: false }
+      const name = path.relative(folder, absolute).split(path.sep).join('/')
+      return isSafeHistoryRelativePath(name) ? { name, outside: false } : outside
     }
     if (path.relative(folder, absolute) === '') return { name: '.', outside: false }
   }
-  // Windows 的记录里可能混着 /，两种分隔都切，别把整条路径当成文件名交出去。
-  return { name: absolute.split(/[\\/]/).filter(Boolean).pop() ?? '', outside: true }
+  return outside
 }
 
 export interface HistoryFileChangeInput {
@@ -113,6 +140,8 @@ export interface HistoryStepResult {
   readonly status: Exclude<HistoryActivityStatus, 'running'>
   readonly output?: string | null
   readonly durationMs?: number | null
+  /** 工具记下的步骤编号跟实时上报的不同，按实时编号核对原件。空串表示无法核实。 */
+  readonly fileActionId?: string
   /** 只有做成了的才算改动。 */
   readonly fileChanges?: readonly HistoryFileChangeInput[]
 }
@@ -156,59 +185,98 @@ interface ChangePreview {
 // Only the original item kept by the main process can retrieve its preview.
 // Cloning a message for IPC copies neither a patch nor a pointer to its contents.
 const previews = new WeakMap<HistoryFileChangeItem, ChangePreview>()
+const historyActions = new WeakMap<HistoryFileChangeItem, string>()
 
 export function readChangePreview(item: HistoryFileChangeItem): ChangePreview | undefined {
   return previews.get(item)
+}
+
+export function readHistoryChangeAction(item: HistoryFileChangeItem): string | undefined {
+  return historyActions.get(item)
 }
 
 /** For tools which report a single replacement instead of a unified patch. */
 export function describeReplacement(args: Record<string, unknown>): string | undefined {
   const { old_string: before, new_string: after } = args
   if (typeof before !== 'string' || typeof after !== 'string' || before === after || args.replace_all === true) return
-  function mark(text: string, sign: string): string[] {
-    return text ? text.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n').map(line => sign + line) : []
+  // A prefix of either side cannot establish the extent of a replacement.
+  if (before.length + after.length > 2 * maxDiffPreviewBytes) return
+  function lines(text: string): string[] {
+    // The shared lines may be the only markers of a multiline secret.
+    return text ? redactSecretPatterns(text).replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n') : []
   }
-  return [...mark(before, '-'), ...mark(after, '+')].join('\n')
+  const old = lines(before)
+  const next = lines(after)
+  let start = 0
+  while (start < old.length && start < next.length && old[start] === next[start]) start++
+  while (old.length > start && next.length > start && old.at(-1) === next.at(-1)) {
+    old.pop()
+    next.pop()
+  }
+  if (start === old.length && start === next.length) return
+  return [...old.slice(start).map(line => '-' + line), ...next.slice(start).map(line => '+' + line)].join('\n')
 }
 
 function makePreview(diff: string, added: boolean, scope: HistoryPathScope): ChangePreview | undefined {
-  const { maxDiffPreviewLines, maxDiffPreviewBytes } = CHAT_FILE_CHANGE_SCAN_LIMITS
-  const safe = redactSecretPatterns(hideLocalPaths(diff, scope)).replace(/\r\n?/g, '\n')
-    .replace(/[\x01-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '\ufffd')
-  const lines = safe.replace(/\n$/, '').split('\n', maxDiffPreviewLines + 1)
+  // Bound the work of path and credential matching too. Never feed them a
+  // partial line: e.g. a URL missing its final @ no longer looks sensitive.
+  let raw = diff.slice(0, maxDiffPreviewBytes).replace(/\r\n?/g, '\n')
+  let truncated = diff.length > maxDiffPreviewBytes
+  if (truncated) raw = raw.slice(0, raw.lastIndexOf('\n') + 1)
+  if (!raw) return
+  const source = raw.replace(/\n$/, '').split('\n', maxDiffPreviewLines + 1)
+  if (source.length > maxDiffPreviewLines) truncated = true
+  const visible = hideLocalPaths(source.slice(0, maxDiffPreviewLines).join('\n'), scope)
+  // A quoted credential can span lines. Supply both possible closing
+  // quotes at the cut so the redactor can still recognise its entire body.
+  const safe = truncated ? redactSecretPatterns(visible + '\n"\'').replace(/\n"'$|'$/, '') : redactSecretPatterns(visible)
+  const lines = safe.replace(/[\x01-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '\ufffd')
+    .split('\n', maxDiffPreviewLines + 1)
   const text = lines.slice(0, maxDiffPreviewLines).map(line => added ? '+' + line : line).join('\n')
   if (!text) return
   const bytes = Buffer.from(text.slice(0, maxDiffPreviewBytes + 1))
   let end = Math.min(bytes.length, maxDiffPreviewBytes)
   while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--
-  return { diffText: bytes.toString('utf8', 0, end), truncated: end < bytes.length || lines.length > maxDiffPreviewLines }
+  return { diffText: bytes.toString('utf8', 0, end), truncated: truncated || end < bytes.length || lines.length > maxDiffPreviewLines }
+}
+
+function changeLocation(filePath: string, scope: HistoryPathScope) {
+  const { name, outside } = describeHistoryFile(filePath, scope)
+  // Outside entries disclose only the basename. Using it as an identity
+  // would let unrelated files erase each other or a real project change.
+  if (outside || name === '.') return { name, outside: true, key: 'outside:' + filePath }
+  return { name, outside: false, key: 'inside:' + (process.platform === 'win32' ? name.toLowerCase() : name) }
 }
 
 export function mergeFileChange(
   changes: Map<string, HistoryFileChangeItem>,
   change: HistoryFileChangeInput,
   scope: HistoryPathScope,
-): void {
-  const file = describeHistoryFile(change.path, scope)
-  const previous = change.previousPath ? describeHistoryFile(change.previousPath, scope) : null
-  const existing = changes.get(change.path)
+): HistoryFileChangeItem | undefined {
+  const file = changeLocation(change.path, scope)
+  const previous = change.previousPath ? changeLocation(change.previousPath, scope) : null
+  const source = previous && changes.get(previous.key)
+  const existing = source ?? changes.get(file.key)
+  if (previous && previous.key !== file.key) changes.delete(previous.key)
   if (existing?.kind === 'added' && change.kind === 'deleted') {
     // 同一轮里建了又删，对客户来说什么都没留下。
-    changes.delete(change.path)
+    changes.delete(file.key)
     return
   }
-  const kind = existing?.kind === 'added'
-    ? 'added'
-    : existing?.kind === 'deleted' && change.kind === 'added' ? 'modified' : change.kind
+  let kind = change.kind
+  if (existing?.kind === 'added') kind = 'added'
+  else if (existing?.kind === 'deleted' && kind === 'added') kind = 'modified'
+  else if (existing?.kind === 'renamed' && kind === 'modified') kind = 'renamed'
+  const previousRelativePath = existing?.previousRelativePath ?? (previous && !previous.outside ? previous.name : undefined)
   // A later edit does not describe the whole turn. Keep the filename but
   // never offer only the last patch as a complete comparison.
-  const isText = !change.diff?.includes('\0') && !/\.(?:png|jpe?g|gif|webp|pdf|docx?|xlsx?|pptx?|zip|exe|mp[34])$/i.test(file.name)
+  const isText = !change.diff?.includes('\0') && !binaryExtensions.has(path.extname(file.name).slice(1).toLowerCase())
   const preview = !existing && isText && !file.outside && !previous?.outside && kind !== 'deleted' && change.diff
     ? makePreview(change.diff, kind === 'added', scope) : undefined
   const item: HistoryFileChangeItem = {
     changeId: existing?.changeId ?? randomUUID(),
     relativePath: file.name,
-    ...(previous ? { previousRelativePath: previous.name } : {}),
+    ...(previousRelativePath ? { previousRelativePath } : {}),
     kind,
     // 改过几次的行数不能相加（后一次可能改掉前一次加的行），算不准就不给。
     ...(!existing && change.linesAdded !== undefined ? { linesAdded: change.linesAdded } : {}),
@@ -216,9 +284,11 @@ export function mergeFileChange(
     isText,
     diffAvailable: !!preview,
     outsideProjectFolder: file.outside,
+    systemOpenable: !file.outside && kind !== 'deleted' && isSafeSystemOpenFileName(file.name),
   }
   if (preview) previews.set(item, preview)
-  changes.set(change.path, item)
+  changes.set(file.key, item)
+  return item
 }
 
 export function createHistoryTurn(turnId: string, scope: HistoryPathScope): HistoryTurnBuilder {
@@ -320,8 +390,12 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
         ...(typeof result.durationMs === 'number' && result.durationMs >= 0 ? { durationMs: result.durationMs } : {}),
       }
       if (result.status === 'failed') draft.status = 'failed'
-      if (result.status === 'completed') {
-        for (const change of result.fileChanges ?? []) mergeFileChange(changes, change, scope)
+      if (result.status === 'completed' && draft.activity.kind === 'edit-file') {
+        const actionId = result.fileActionId ?? id
+        for (const change of result.fileChanges ?? []) {
+          const item = mergeFileChange(changes, change, scope)
+          if (item && actionId) historyActions.set(item, actionId)
+        }
       }
     },
     finish(end, at) {
@@ -363,15 +437,24 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
 
 export function countLines(text: string): number {
   if (!text) return 0
-  return text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+  // Count the whole file without allocating a line array for a large patch.
+  let lines = /[\r\n]$/.test(text) ? 0 : 1
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n' || (text[i] === '\r' && text[i + 1] !== '\n')) lines++
+  }
+  return lines
 }
 
 export function countDiffLines(diff: string): { linesAdded: number; linesRemoved: number } {
   let linesAdded = 0
   let linesRemoved = 0
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('+') && !line.startsWith('+++')) linesAdded += 1
-    else if (line.startsWith('-') && !line.startsWith('---')) linesRemoved += 1
+  // Match the viewer: after a hunk starts, even "--- " is changed text.
+  const hunk = diff.search(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m)
+  const headerEnd = hunk >= 0 ? hunk : /^--- (?:\/dev\/null|a\/[^\r\n]+)\r?\n\+\+\+ (?:\/dev\/null|b\/[^\r\n]+)(?:\r?\n|$)/.exec(diff)?.[0].length ?? 0
+  for (const match of diff.matchAll(/^[+-]/gm)) {
+    if (match.index < headerEnd && (diff.startsWith('+++ ', match.index) || diff.startsWith('--- ', match.index))) continue
+    if (match[0] === '+') linesAdded += 1
+    else linesRemoved += 1
   }
   return { linesAdded, linesRemoved }
 }

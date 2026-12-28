@@ -287,7 +287,13 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
       const saved = await lookup(scope, conversationId)
       if (current() !== scope || !saved || conversationId !== conversation.conversationId
         || !sameProject(saved, conversation)) return false
-      if (saved.projectFolder.isDefaultWorkspace) return workspace(scope, createWorkspace) === saved.projectPath
+      if (saved.projectFolder.isDefaultWorkspace) {
+        if (workspace(scope, createWorkspace) !== saved.projectPath) return false
+        // Old records had only a name. It cannot authorize a file operation
+        // after a restart, even when another folder now has that name.
+        if (!createWorkspace) return !!saved.folderIdentity && lastingIdentity(directoryIdentity(saved.projectPath)) === saved.folderIdentity
+        return true
+      }
       const fingerprint = directoryIdentity(saved.projectPath)
       const grant = scope.bound.get(saved.projectFolder.folderId)
       if (!grant) {
@@ -326,7 +332,8 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
       try {
         if (folderId === undefined || folderId === null || folderId === scope.defaultRef.folderId) {
           const projectPath = workspace(scope, true)
-          return { ok: true, data: { projectPath, projectFolder: scope.defaultRef, folderIdentity: null } }
+          const folderIdentity = lastingIdentity(directoryIdentity(projectPath))
+          return { ok: true, data: { projectPath, projectFolder: scope.defaultRef, folderIdentity } }
         }
         const grant = scope.staged.get(folderId)
         if (!grant || (grant.conversationId && grant.conversationId !== conversationId)) return invalid()

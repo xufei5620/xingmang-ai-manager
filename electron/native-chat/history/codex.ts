@@ -2,6 +2,7 @@ import path from 'node:path'
 import type { SpawnAppServerProcess } from '../../codex-remote-process'
 import { spawnCodexAppServer } from '../../codex-remote-process'
 import { AppServerMethodError, AppServerRequestError, CodexAppServerClient } from '../../codex-remote-app-server'
+import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { isRecord } from '../../input-guards'
 import { resolveCliCommand, type ResolvedCliCommand } from '../../tool-installation'
 import type { WindowsCliExecutionMode } from '../../windows-elevation'
@@ -112,17 +113,28 @@ function describeCommand(item: Record<string, unknown>): string {
   return (only?.type === 'unknown' && text(only.command)) || text(item.command)
 }
 
+function fileName(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0') || redactDiagnosticText(value) !== value) return null
+  return value
+}
+
 export function readCodexFileChanges(item: Record<string, unknown>): HistoryFileChangeInput[] {
   const changes: HistoryFileChangeInput[] = []
   for (const change of list(item.changes)) {
-    if (!isRecord(change) || !text(change.path)) continue
-    const kind = isRecord(change.kind) ? change.kind : {}
+    if (!isRecord(change) || !isRecord(change.kind)) continue
+    const file = fileName(change.path)
+    if (!file) continue
+    const kind = change.kind
+    if (kind.move_path != null && kind.movePath != null && kind.move_path !== kind.movePath) continue
+    const movedTo = kind.move_path ?? kind.movePath
+    if (movedTo != null && kind.type !== 'update') continue
     const diff = text(change.diff)
-    if (kind.type === 'add') changes.push({ path: text(change.path), kind: 'added', diff, linesAdded: countLines(diff), linesRemoved: 0 })
-    else if (kind.type === 'delete') changes.push({ path: text(change.path), kind: 'deleted', linesAdded: 0, linesRemoved: countLines(diff) })
-    else if (text(kind.move_path)) {
-      changes.push({ path: text(kind.move_path), previousPath: text(change.path), kind: 'renamed', diff, ...countDiffLines(diff) })
-    } else changes.push({ path: text(change.path), kind: 'modified', diff, ...countDiffLines(diff) })
+    if (kind.type === 'add') changes.push({ path: file, kind: 'added', diff, linesAdded: countLines(diff), linesRemoved: 0 })
+    else if (kind.type === 'delete') changes.push({ path: file, kind: 'deleted', linesAdded: 0, linesRemoved: countLines(diff) })
+    else if (kind.type === 'update' && movedTo != null) {
+      const destination = fileName(movedTo)
+      if (destination) changes.push({ path: destination, previousPath: file, kind: 'renamed', diff, ...countDiffLines(diff) })
+    } else if (kind.type === 'update') changes.push({ path: file, kind: 'modified', diff, ...countDiffLines(diff) })
   }
   return changes
 }
@@ -179,6 +191,7 @@ function addCodexItem(turn: HistoryTurnBuilder, item: unknown, turnTime: string)
       return step(
         { toolName: 'fileChange', kind: 'edit-file', files: fileChanges.map((change) => change.path) },
         { fileChanges },
+        item.error != null && status === 'completed' ? 'failed' : status,
       )
     }
     case 'mcpToolCall':

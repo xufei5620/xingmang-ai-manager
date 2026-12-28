@@ -487,7 +487,11 @@ describe('keeping the index small', () => {
     const old = { ...second, conversations: second.conversations.map(({
       titleSource: _a, pinned: _b, preview: _c, folderIdentity: _d, lastStopRequestSent: _e, ...item
     }) => item) }
-    expect(decodeNativeChatIndex(account, file(1, old))).toEqual(index)
+    // A v1 fixture predates the folder identity, even for a default workspace.
+    expect(index.conversations[0].folderIdentity).toMatch(/^\d+:\d+$/)
+    expect(decodeNativeChatIndex(account, file(1, old))).toEqual({
+      ...index, conversations: index.conversations.map(item => ({ ...item, folderIdentity: null })),
+    })
     expect(() => decodeNativeChatIndex(account, file(1, index))).toThrow()
     expect(() => decodeNativeChatIndex(account, file(5, index))).toThrow()
   })

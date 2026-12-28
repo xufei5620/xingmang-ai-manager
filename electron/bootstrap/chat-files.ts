@@ -24,14 +24,20 @@ export function buildAttachmentFilters(kinds: readonly ChatAttachmentKind[]): Ar
 }
 
 /** 首页对话要用的系统对话框、文件管理器和剪贴板：加附件、导出对话、打开选好的文件夹。路径只在主进程里，不给界面。 */
-export function createChatFileHost(parentWindow: () => BrowserWindow | null): Required<Pick<NativeChatServiceOptions, 'attachments' | 'saveExport' | 'openFolder' | 'openFile' | 'revealFile'>> {
-  // 跟别处的“打开文件夹”同一种办法。没确认是平常权限的，一律交给资源管理器。
-  const open: NonNullable<NativeChatServiceOptions['openFolder']> = (target, mode) => createDomainExternalShell({
-    platform: process.platform, windowsExecution: { mode: mode ?? 'trusted-only', highIntegrity: mode !== 'same-user' },
-  }).openPath(target)
+export function createChatFileHost(
+  parentWindow: () => BrowserWindow | null,
+  environment: Parameters<typeof createDomainExternalShell>[0] = {
+    platform: process.platform, windowsExecution: { mode: 'trusted-only', highIntegrity: true },
+  },
+): Required<Pick<NativeChatServiceOptions, 'attachments' | 'saveExport' | 'openFolder' | 'openFile' | 'revealFile'>> {
+  // The CLI execution mode alone does not establish the integrity of this process.
+  const externalShell = createDomainExternalShell(environment)
   return {
-    openFolder: open,
-    openFile: open,
+    async openFolder(directory) {
+      if (environment.platform === 'darwin' && path.extname(directory)) shell.showItemInFolder(directory)
+      else await externalShell.openPath(directory)
+    },
+    openFile: file => externalShell.openPath(file),
     revealFile: file => shell.showItemInFolder(file),
     attachments: {
       codec: nativeChatImageCodec,

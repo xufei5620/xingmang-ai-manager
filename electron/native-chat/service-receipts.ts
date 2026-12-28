@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, indexEntry, optionFields } from './service-conversations'
-import { isRetired } from './service-index-tidy'
+import { isRetired, noteFileChangeProofs } from './service-index-tidy'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
 import type { ChatRoom } from './service-rooms'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
@@ -127,7 +127,10 @@ export function journal(
   // As soon as dispatch becomes ambiguous, the pending receipt must survive.
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
-    details: { nativeSessionId?: string; nativeTurnId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
+    details: {
+      nativeSessionId?: string; nativeTurnId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null
+      progress?: boolean; requestSent?: boolean; answer?: string; fileChangeProofs?: readonly string[]
+    } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
       if (status === 'opened') scope.check(lease)
@@ -167,6 +170,7 @@ export function journal(
           item.lastStopRequestSent = !!item.lastStopReason && !!details.requestSent
           item.preview = previewOf(details.answer ?? '') ?? item.preview
           item.updatedAt = scope.now()
+          if (status === 'finished') noteFileChangeProofs(item, details.fileChangeProofs)
         }
         item.activeTurnId = null
       }

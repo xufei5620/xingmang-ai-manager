@@ -14,16 +14,21 @@ function fileKey({ changeId, relativePath, outsideProjectFolder }: ChatFileChang
 
 /** 整段对话改过的文件。同一个文件改过几轮只留最近那一次，点开看到的也是那一次。 */
 export function collectChanges(messages: ReadonlyArray<ChatMessageRecord>): CollectedChanges {
-  const latest = new Map<string, ChatFileChangeItem>()
+  const seen = new Set<string>()
+  const items: ChatFileChangeItem[] = []
   let complete = true
-  for (const { fileChanges } of messages) {
+  for (const { fileChanges } of [...messages].reverse()) {
     if (!fileChanges) continue
     if (!fileChanges.complete || fileChanges.totalCount > fileChanges.items.length) complete = false
-    // 先删再放，次序才跟着最近那一次走。
+    // 从最后一次往前找，改名也要遮住旧位置。旧位置若后来又建了文件，已经收进来了。
+    const turn: ChatFileChangeItem[] = []
     for (const item of [...fileChanges.items].reverse()) {
-      latest.delete(fileKey(item))
-      latest.set(fileKey(item), item)
+      const key = fileKey(item)
+      if (!seen.has(key)) turn.push(item)
+      seen.add(key)
+      if (!item.outsideProjectFolder && item.previousRelativePath) seen.add(`inside:${item.previousRelativePath}`)
     }
+    items.push(...turn.reverse())
   }
-  return { items: [...latest.values()].reverse(), complete }
+  return { items, complete }
 }

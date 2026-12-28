@@ -257,7 +257,10 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       case 'action-completed': {
         progress = true
         const prior = actions.get(event.actionId)
-        if (event.actionId.length > 1024 || (!prior && actions.size >= MAX_ACTIONS)) return
+        if (event.actionId.length > 1024 || (!prior && actions.size >= MAX_ACTIONS)) {
+          changes?.markIncomplete()
+          return
+        }
         const sequence = prior ?? actions.size + 1
         const previous = messages.get(`${turnId}-activity-${sequence}`)
         if (previous && (event.type === 'action-started' || previous.status !== 'streaming')) return
