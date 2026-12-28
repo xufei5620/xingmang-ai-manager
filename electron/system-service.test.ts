@@ -6981,7 +6981,7 @@ describe('opening a CLI on Windows', () => {
     const { userHome, workspace } = project('xingmang-windows-open-proxy-only-')
     const codexHome = path.join(userHome, '.codex')
     fs.mkdirSync(codexHome, { recursive: true })
-    fs.writeFileSync(path.join(codexHome, '.env'), buildCodexRelayDotenv('MINE=1\n', true), 'utf8')
+    fs.writeFileSync(path.join(codexHome, '.env'), buildCodexRelayDotenv('MINE=1\n', true) ?? '', 'utf8')
 
     await windowsLaunchService(userHome, vi.fn(async () => undefined), undefined, {}, {
       relayBehindSystemProxy: async () => true,

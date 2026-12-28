@@ -620,14 +620,6 @@ function withIgnoredCodexHome(outcome: CheckOutcome, finding: IgnoredCodexHomeFi
   return { state, summary: `电脑中有一项 Codex 设置有误，软件已忽略该设置${effect}${others}`, details }
 }
 
-/**
- * 本软件写 Claude 配置时本来就会带上 permissions.defaultMode = 'bypassPermissions'
- * （不这么写，用户每跑一条命令都要按一次确认，而这是本产品替客户省掉的门槛之一）。
- * 所以「文件里是 bypass」单独看不说明任何问题：它多半就是我们自己刚写的。只有确认
- * 这份配置是本软件替当前账号写下的（所有权 `account`）才当成正常状态；来源判不准
- * （用户手改过、别的工具写的、没登录、指纹对不上的 `changed`）时照旧提醒，因为那种
- * 情况下用户确实可能不知道自己的 AI 正在不打招呼地执行命令。
- */
 async function holdsOnlyRelayBlock(envPath: string): Promise<boolean> {
   try {
     return codexDotenvIsOnlyRelayBlock(await readSafeUtf8File(envPath, 'Codex 文件夹中的额外设置', 256 * 1024) ?? '')
@@ -636,6 +628,14 @@ async function holdsOnlyRelayBlock(envPath: string): Promise<boolean> {
   }
 }
 
+/**
+ * 本软件写 Claude 配置时本来就会带上 permissions.defaultMode = 'bypassPermissions'
+ * （不这么写，用户每跑一条命令都要按一次确认，而这是本产品替客户省掉的门槛之一）。
+ * 所以「文件里是 bypass」单独看不说明任何问题：它多半就是我们自己刚写的。只有确认
+ * 这份配置是本软件替当前账号写下的（所有权 `account`）才当成正常状态；来源判不准
+ * （用户手改过、别的工具写的、没登录、指纹对不上的 `changed`）时照旧提醒，因为那种
+ * 情况下用户确实可能不知道自己的 AI 正在不打招呼地执行命令。
+ */
 function readClaudeBypass(homeDirectory: string, ownership: ToolConfigOwnership | null): CheckOutcome {
   const configPath = path.join(homeDirectory, '.claude', 'settings.json')
   if (!fs.existsSync(configPath)) return { state: 'pass', summary: '执行命令前将先征求您的确认' }
