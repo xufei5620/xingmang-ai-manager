@@ -6,7 +6,7 @@ import type { ChangedFile } from './types'
 
 export type ChangesState =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | { status: 'failed'; message?: string }
   /** 不是 Git 项目，电脑上没有 Git，或者以管理员身份运行着，看不了改动。 */
   | { status: 'unsupported'; reason: 'no-history' | 'git-missing' | 'elevated' }
   /** truncated：改动的文件太多，没有列全。 */
@@ -34,7 +34,7 @@ function PanelNote({ text, onReload }: { text: string; onReload?(): void }) {
 export function ChangesPanel({ state, onReload, onRevert, onViewedChange }: ChangesPanelProps) {
   const [selectedId, setSelectedId] = useState<string>()
   if (state.status === 'loading') return <PanelNote text="正在读取改动" />
-  if (state.status === 'failed') return <PanelNote text="改动读取失败" onReload={onReload} />
+  if (state.status === 'failed') return <PanelNote text={state.message?.trim() || '改动读取失败'} onReload={onReload} />
   if (state.status === 'unsupported') return <PanelNote text={unsupportedTexts[state.reason]} onReload={onReload} />
   const { files } = state
   const selected = files.find(({ id }) => id === selectedId) ?? files[0]

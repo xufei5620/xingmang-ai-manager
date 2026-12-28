@@ -1,4 +1,5 @@
 import type { OrderPaymentMethod } from '../orders/orders-view'
+import type { RecordsFailure } from '../records/RecordParts'
 import { formatMoney, type Currency } from '../records/money'
 
 export type AmountChoice = number | 'custom'
@@ -13,7 +14,7 @@ export interface TopupMethod {
 /** 站点按这个金额算出来的实付和到账。到账算不准是 null。金额一改就要重新问，不沿用上一次的。 */
 export type TopupQuote =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | RecordsFailure
   | { status: 'ready'; payable: number; credited: number | null }
 
 const mostCustomDigits = 5

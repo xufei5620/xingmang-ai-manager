@@ -6,6 +6,7 @@ import { RechargeCodeDialog } from '../../../pages/settings/recharge/RechargeCod
 import { RechargePage, type RechargeData } from '../../../pages/settings/recharge/RechargePage'
 import { resolveTopupAmount, type AmountChoice, type TopupQuote } from '../../../pages/settings/recharge/recharge-view'
 import { formatMoney } from '../../../pages/settings/records/money'
+import { readResult } from '../../../pages/shared/read-result'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 import { accountCurrency, resolveCreditedUsd, resolveTopupCurrency, toTopupMethods } from './mapping'
@@ -49,17 +50,17 @@ function useQuote(billing: HostSettingsProps['billing'], info: TopupInfo | null,
   const [attempt, setAttempt] = useState(0)
   const minimum = info?.minTopup ?? 0
   useEffect(() => {
+    setAnswer(null)
     if (amount === null || amount < minimum || info === null) return undefined
     let current = true
-    setAnswer(null)
     const timer = setTimeout(() => {
-      void settle(() => billing.topup.quoteTopupAmount({ amount })).then((result) => {
+      void readResult(() => billing.topup.quoteTopupAmount({ amount })).then((result) => {
         if (!current) return
         setAnswer({
           amount,
           quote: result.ok && result.data.amount === amount
             ? { status: 'ready', payable: result.data.payableAmount, credited: resolveCreditedUsd(amount, info) }
-            : { status: 'failed' },
+            : { status: 'failed', message: result.ok ? undefined : result.error.customerMessage },
         })
       })
     }, quoteDelayMs)
@@ -116,7 +117,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
     [orders, siteId, flow.openTradeNo],
   )
   const data: RechargeData = !info || !siteId
-    ? { status: loaded.status === 'failed' ? 'failed' : 'loading' }
+    ? loaded.status === 'failed' ? loaded : { status: 'loading' }
     : { status: 'ready', amounts: info.amountOptions, minimum: info.minTopup, methods, supportsCodes: info.redemptionEnabled, recentOrders }
 
   async function redeem() {

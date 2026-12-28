@@ -116,6 +116,12 @@ describe('the coding pages', () => {
     expect(changes({ status: 'unsupported', reason: 'no-history' })).toContain('未启用版本记录')
     expect(changes({ status: 'unsupported', reason: 'git-missing' })).toContain('未安装 Git')
     expect(changes({ status: 'failed' })).toContain('重新读取')
+    expect(changes({ status: 'failed' })).toContain('改动读取失败')
+    const message = '不能使用该文件夹，请选择其他文件夹。'
+    const failed = changes({ status: 'failed', message })
+    expect(failed).toContain(message)
+    expect(failed).not.toContain('改动读取失败')
+    expect(failed).toContain('重新读取')
     expect(changes({ status: 'ready', files: [] })).toContain('暂无改动')
     const files = [{ id: 'a', name: 'a.ts', added: 1, removed: 0, lines: [], notice: '文件过大，无法显示改动' }]
     expect(changes({ status: 'ready', files })).toContain('文件过大')

@@ -8,7 +8,7 @@ import { DayRangeChip } from '../records/DayRangeMenu'
 import { ChoiceMenu, FilterChip } from '../records/FilterMenu'
 import { formatCount, formatMoney, formatSpent, type Currency } from '../records/money'
 import { Pager } from '../records/Pager'
-import { EmptyRecords, ExportButton, RecordTableHead, RecordsFailed, RecordsSkeleton, SearchBox } from '../records/RecordParts'
+import { EmptyRecords, ExportButton, RecordTableHead, RecordsFailed, RecordsSkeleton, SearchBox, type RecordsFailure } from '../records/RecordParts'
 import { billingFilterLabels, clearUsageFilter, describePartialUsage, describeUsageAmount, describeUsageTitle, isUsageFiltered, refineUsageFilter, type UsageBillingFilter, type UsageRecordsFilter } from './usage-view'
 import { UsageConversationRow, UsageRequestRow } from './UsageRows'
 import { UsageCircle, UsageMark, describeUsageSource } from './UsageSource'
@@ -17,7 +17,7 @@ type UsageRecordsPage = UsageConversationsPage | UsageRequestsPage
 
 export type UsageRecordsData =
   /** known 是同一批筛选条件下已经知道的合计；不知道就传 null，写“—”。 */
-  | { status: 'loading' | 'failed'; known: UsageRecordsPage | null }
+  | (({ status: 'loading' } | RecordsFailure) & { known: UsageRecordsPage | null })
   | { status: 'ready'; page: UsageRecordsPage }
 
 interface UsageRecordsProps {
@@ -131,7 +131,7 @@ export function UsageRecords({ data, filter, sources, supportsConversations, cur
       </div>
       {page?.coveredFrom && <p className="usage-partial">{describePartialUsage(page.coveredFrom, today)}</p>}
       {data.status === 'loading' && <RecordsSkeleton rows={8} />}
-      {data.status === 'failed' && <RecordsFailed onRetry={onRetry} />}
+      {data.status === 'failed' && <RecordsFailed message={data.message} onRetry={onRetry} />}
       {page?.total === 0 && <EmptyRecords title="没有符合条件的记录">{filtered && <Button onClick={clear}>清除筛选</Button>}</EmptyRecords>}
       {page && page.total > 0 && (
         <div className={classNames('rec-card rec-table', 'conversations' in page ? 'usage-conversations' : 'usage-requests')}>

@@ -114,7 +114,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   }
 
   const data: SubscriptionData = !value
-    ? { status: loaded.status === 'failed' ? 'failed' : 'loading' }
+    ? loaded.status === 'failed' ? loaded : { status: 'loading' }
     : {
         status: 'ready',
         plans,

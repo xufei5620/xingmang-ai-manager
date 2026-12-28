@@ -75,13 +75,14 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
   const totalsKey = JSON.stringify([span, { ...state.filter, page: 1, pageSize: 1 }])
   const settledFilter = filter === state.filter
   if (settledFilter && records.status === 'ready' && records.value) known.current = { key: totalsKey, page: records.value }
+  const totals = known.current?.key === totalsKey ? known.current.page : null
   const recordsData: UsageRecordsData = settledFilter && records.status === 'ready' && records.value
     ? { status: 'ready', page: records.value }
-    : { status: records.status === 'failed' ? 'failed' : 'loading', known: known.current?.key === totalsKey ? known.current.page : null }
+    : settledFilter && records.status === 'failed' ? { ...records, known: totals } : { status: 'loading', known: totals }
 
   const overviewState: UsageOverviewState = overview.status === 'ready'
     ? { status: 'ready', overview: overview.value.overview, recent: overview.value.recent }
-    : { status: overview.status }
+    : overview
 
   async function exportRecords() {
     const { page: _page, pageSize: _pageSize, ...query } = buildUsageQuery(state.filter, span)

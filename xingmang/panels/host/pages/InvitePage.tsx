@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { InvitesDomainService, InvitesSummary } from '../../../core/invites-contract'
 import { imageNotCopied, imageNotSaved, InvitePage as InviteView } from '../../pages/invite/InvitePage'
 import type { InviteSummary, TransferOutcome, TransferRequest } from '../../pages/invite/types'
 import type { UiDomainApi } from '../bridge'
+import { useLatestRequest } from '../latest-request'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
@@ -10,7 +11,10 @@ declare module '../bridge' {
 }
 
 type InvitesApi = UiDomainApi<InvitesDomainService>
-type LoadState = { readonly status: 'loading' | 'failed' } | { readonly status: 'ready'; readonly summary: InvitesSummary }
+type LoadState =
+  | { readonly status: 'loading' }
+  | { readonly status: 'failed'; readonly message?: string }
+  | { readonly status: 'ready'; readonly summary: InvitesSummary }
 
 function joinedLabel(joinedAt: string | null, now: Date): string | undefined {
   const joined = joinedAt === null ? null : new Date(joinedAt)
@@ -62,30 +66,33 @@ function InviteHostPage({ domains, dark, showToast, navigate }: HostPageProps<'i
   const api = domains.invites
   const [state, setState] = useState<LoadState>({ status: 'loading' })
   const [justJoined, setJustJoined] = useState(false)
-  const latest = useRef(0)
+  const latest = useLatestRequest()
 
   // 已经有数字时后台再读，屏幕上留着原来的；读失败也不清空，只在第一次读不到时才画失败。
-  const reload = useCallback(() => {
-    const request = latest.current += 1
-    void api.getSummary()
-      .then((result) => {
-        if (request !== latest.current) return
-        if (result.ok) {
-          setState({ status: 'ready', summary: result.data })
-          if (result.data.joinedSinceLastVisit) setJustJoined(true)
-        } else setState((shown) => (shown.status === 'ready' ? shown : { status: 'failed' }))
-      })
-      .catch(() => { if (request === latest.current) setState((shown) => (shown.status === 'ready' ? shown : { status: 'failed' })) })
-  }, [api])
+  const reload = useCallback(async () => {
+    const current = latest.begin()
+    function failed(message?: string) {
+      if (current()) setState((shown) => shown.status === 'ready' ? shown : { status: 'failed', message })
+    }
+    try {
+      const result = await api.getSummary()
+      if (!result.ok) return failed(result.error.customerMessage)
+      if (!current()) return
+      setState({ status: 'ready', summary: result.data })
+      if (result.data.joinedSinceLastVisit) setJustJoined(true)
+    } catch {
+      failed()
+    }
+  }, [api, latest])
 
   useEffect(() => {
     const unsubscribe = api.subscribe(reload)
-    reload()
+    void reload()
     return () => {
-      latest.current += 1
+      latest.invalidate()
       unsubscribe()
     }
-  }, [api, reload])
+  }, [api, latest, reload])
 
   async function share(send: Parameters<typeof shareResult>[0], done: string | null, failed: string) {
     const text = await shareResult(send, done, failed)
@@ -121,11 +128,11 @@ function InviteHostPage({ domains, dark, showToast, navigate }: HostPageProps<'i
       onTransfer={(request) => requestTransfer(api, request, (text) => showToast({ text }))}
       onTransferLost={() => {
         showToast({ text: '没收到结果，返利可能已经转入，请核对余额' })
-        reload()
+        void reload()
       }}
       onReload={() => {
         setState({ status: 'loading' })
-        reload()
+        void reload()
       }}
     />
   )

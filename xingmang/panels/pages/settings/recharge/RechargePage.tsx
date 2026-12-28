@@ -7,14 +7,14 @@ import type { OrderRecord } from '../orders/orders-view'
 import { MethodPicker, PayPanel } from '../purchase/PurchaseParts'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
-import { EmptyRecords, RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
+import { EmptyRecords, RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
 import { cleanCustomAmount, describeTopupResult, findCustomAmountProblem, formatTidyMoney, resolveTopupAmount, resolveTopupStep, type AmountChoice, type TopupMethod, type TopupQuote } from './recharge-view'
 import '../records/records.css'
 import './recharge.css'
 
 export type RechargeData =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | RecordsFailure
   | {
       status: 'ready'
       /** 金额选项、最低金额和支付方式都照站点返回的写。一种支付方式都没有就是暂时不能充值。 */
@@ -54,7 +54,7 @@ export function RechargePage(props: RechargePageProps) {
   const { data, today, amountCurrency, balance, balanceCurrency, choice, customAmount, methodId, quote, paying } = props
   const customInput = useRef<HTMLInputElement>(null)
   if (data.status === 'loading') return <SettingsPage section="recharge"><RecordsSkeleton rows={6} /></SettingsPage>
-  if (data.status === 'failed') return <SettingsPage section="recharge"><RecordsFailed onRetry={props.onRetry} /></SettingsPage>
+  if (data.status === 'failed') return <SettingsPage section="recharge"><RecordsFailed message={data.message} onRetry={props.onRetry} /></SettingsPage>
 
   const { amounts, minimum, methods, supportsCodes, recentOrders } = data
   const method = methods.find(({ id }) => id === methodId) ?? null
@@ -100,7 +100,7 @@ export function RechargePage(props: RechargePageProps) {
                 value={balance === null ? '—' : formatMoney(balance, balanceCurrency)}
                 resultLabel="充值后余额"
                 result={balance !== null && credited !== null ? formatMoney(balance + credited, balanceCurrency) : balance !== null && amount === null ? formatMoney(balance, balanceCurrency) : '—'}
-                note={quoted && describeTopupResult(quoted, balanceCurrency)}
+                note={step.kind === 'retry-quote' && quote.status === 'failed' ? quote.message : quoted && describeTopupResult(quoted, balanceCurrency)}
                 disabled={step.kind === 'blocked' || step.kind === 'working'}
                 onPay={act}
               >

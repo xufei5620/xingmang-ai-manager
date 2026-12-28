@@ -33,7 +33,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
     return (
       <div className="teamwork planning">
         <PageHeader title="多 AI 分工" back={back} />
-        {failed && <><EmptyResult label="未能读取此任务" /><div className="teamwork-reload"><Button onClick={session?.reload}>重新读取</Button></div></>}
+        {failed && <><EmptyResult label={state.readError?.trim() || '未能读取此任务'} /><div className="teamwork-reload"><Button onClick={session?.reload}>重新读取</Button></div></>}
         {(!session || state?.status === 'missing') && <EmptyResult label="没有找到此任务" />}
       </div>
     )

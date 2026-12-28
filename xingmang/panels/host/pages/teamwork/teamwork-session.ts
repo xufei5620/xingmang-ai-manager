@@ -1,6 +1,7 @@
 import type { TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import type { UiDomainApis } from '../../bridge'
+import { createLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
 import { findRestorable } from './to-teamwork'
 
@@ -8,6 +9,7 @@ export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
 
 export interface TeamworkSessionState {
   readonly status: 'loading' | 'failed' | 'missing' | 'ready'
+  readonly readError?: string
   readonly snapshot: TeamworkSnapshot | null
   readonly rollback: TaskRollbackSnapshot | null
   /** 打开撤销那张清单时定下的，照它撤，撤的就是客户看到的那几个。 */
@@ -27,11 +29,12 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
   const store = createObservable<TeamworkSessionState>({ status: 'loading', snapshot: null, rollback: null, preview: null })
   let open = false
   const busy = new Set<string>()
+  const latestRead = createLatestRequest()
 
   function showSnapshot(next: TeamworkSnapshot): void {
     if (!open || next.conversationId !== conversationId) return
     // 回复和事件谁先到都不一定，旧的不能盖掉新的。
-    store.setState((current) => current.snapshot && current.snapshot.teamworkId === next.teamworkId && current.snapshot.revision > next.revision ? current : { ...current, status: 'ready', snapshot: next })
+    store.setState((current) => current.snapshot && current.snapshot.teamworkId === next.teamworkId && current.snapshot.revision > next.revision ? current : { ...current, status: 'ready', snapshot: next, readError: undefined })
   }
 
   function showRollback(next: TaskRollbackSnapshot): void {
@@ -69,13 +72,21 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
   }
 
   async function read(): Promise<void> {
-    const reply = await teamwork.getByConversation({ conversationId }).catch(() => undefined)
-    if (!open) return
+    const currentRead = latestRead.begin()
+    let reply
+    try {
+      reply = await teamwork.getByConversation({ conversationId })
+    } catch {
+      // 请求中断时只给页面的兜底文案。
+      reply = undefined
+    }
+    if (!open || !currentRead()) return
     if (reply?.ok && reply.data) {
       showSnapshot(reply.data)
       await readRollback()
     } else {
-      store.setState((current) => current.snapshot ? current : { ...current, status: reply?.ok ? 'missing' : 'failed' })
+      const failure = reply?.ok ? { status: 'missing' as const, readError: undefined } : { status: 'failed' as const, readError: reply?.error.customerMessage }
+      store.setState((current) => current.snapshot ? current : { ...current, ...failure })
     }
   }
 
@@ -103,12 +114,13 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
       void read()
       return () => {
         open = false
+        latestRead.invalidate()
         for (const stop of stops) stop()
       }
     },
 
     reload(): void {
-      store.setState((current) => ({ ...current, status: 'loading' }))
+      store.setState((current) => current.snapshot ? current : { ...current, status: 'loading', readError: undefined })
       void read()
     },
 

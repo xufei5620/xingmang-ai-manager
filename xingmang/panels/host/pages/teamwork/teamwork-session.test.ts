@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { TaskRollbackDomainEvent } from '../../../../core/task-rollback-contract'
 import type { TeamworkEvent, TeamworkSnapshot } from '../../../../core/teamwork-contract'
+import { settle } from '../../fake-bridge'
 import { createTeamworkSession, type TeamworkDomains } from './teamwork-session'
 
 function snapshot(revision: number, change: Partial<TeamworkSnapshot> = {}): TeamworkSnapshot {
@@ -50,6 +51,28 @@ describe('teamwork page session', () => {
   it('tells a teamwork that is not there from one that could not be read', async () => {
     expect((await fixture({ getByConversation: async () => ({ ok: true, data: null }) })).session.getState().status).toBe('missing')
     expect((await fixture({ getByConversation: async () => { throw new Error('gone') } })).session.getState().status).toBe('failed')
+  })
+
+  it('keeps the customer guidance until retry and ignores an older read after retry', async () => {
+    const message = '任务暂时无法读取，请检查磁盘空间后重试。'
+    const getByConversation = vi.fn<TeamworkDomains['teamwork']['getByConversation']>()
+      .mockResolvedValueOnce({ ok: false, error: { code: 'STORAGE_FAILED', customerMessage: message, retryable: true } })
+    let finish!: () => void
+    getByConversation.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ok: false, error: { code: 'STORAGE_FAILED', customerMessage: '旧错误', retryable: true } })
+    })).mockResolvedValueOnce({ ok: true, data: null })
+    const f = await fixture({ getByConversation })
+    expect(f.session.getState()).toMatchObject({ status: 'failed', readError: message })
+    f.session.reload()
+    expect(f.session.getState().readError).toBeUndefined()
+    f.session.reload()
+    await vi.waitFor(() => expect(f.session.getState().status).toBe('missing'))
+    finish()
+    await settle()
+    expect(f.session.getState().status).toBe('missing')
+    expect(f.session.getState().readError).toBeUndefined()
+    expect(f.notify).not.toHaveBeenCalled()
+    f.stop()
   })
 
   it('does one thing once, but does not make an approval wait for a message', async () => {

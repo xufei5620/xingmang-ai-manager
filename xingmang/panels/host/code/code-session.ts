@@ -19,6 +19,7 @@ export type OpenedConversation =
 
 export interface CodeSessionState {
   readonly status: 'loading' | 'failed' | 'ready'
+  readonly workspaceError?: string
   readonly snapshot: CodeWorkbenchSnapshot
   /** 这次打开以后摆过的。没有的照存着的那一份。 */
   readonly layouts: Readonly<Record<string, CodeWorkspaceState>>
@@ -86,11 +87,13 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
   async function reload(): Promise<void> {
     const read = reads += 1
-    if (store.getState().status === 'failed') update({ status: 'loading' })
+    if (store.getState().status === 'failed') update({ status: 'loading', workspaceError: undefined })
     const result = await ask((coding) => coding.getWorkspace())
     if (read !== reads) return
-    if (result.ok) update({ status: 'ready', snapshot: result.data })
-    else if (store.getState().status !== 'ready' && result.error.code !== 'ACCOUNT_SWITCHED') update({ status: 'failed' })
+    if (result.ok) update({ status: 'ready', snapshot: result.data, workspaceError: undefined })
+    else if (store.getState().status !== 'ready' && result.error.code !== 'ACCOUNT_SWITCHED') {
+      update({ status: 'failed', workspaceError: result.error.code === 'NO_ANSWER' ? undefined : result.error.customerMessage })
+    }
   }
 
   function findProject(projectId: string): CodeWorkbenchProject | undefined {
@@ -159,7 +162,9 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     changeReads.delete(projectId)
     if (result.ok) put(toChangesState(result.data))
     // 已经画出来的，不因为后来一次没读到就收走。
-    else if (store.getState().changes[projectId]?.status !== 'ready') put({ status: 'failed' })
+    else if (store.getState().changes[projectId]?.status !== 'ready' && result.error.code !== 'ACCOUNT_SWITCHED') {
+      put({ status: 'failed', message: result.error.code === 'NO_ANSWER' ? undefined : result.error.customerMessage })
+    }
   }
 
   return {
@@ -179,15 +184,20 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       const unsubscribe = next.subscribe(({ snapshot }) => {
         // 比正在读的那一份新。
         reads += 1
-        update({ status: 'ready', snapshot })
+        update({ status: 'ready', snapshot, workspaceError: undefined })
       })
       void reload()
+      // 续上登录时面板还在，不会重新挂载。把上一份接口没读完的改动接着读完。
+      for (const [id, changes] of Object.entries(store.getState().changes)) {
+        if (changes.status === 'loading') void loadChanges(id)
+      }
       return () => {
         unsubscribe()
         for (const projectId of [...pendingSaves.keys()]) void save(projectId)
         reads += 1
         if (api === next) {
           api = null
+          changeReads.clear()
           folders.reset()
         }
       }
