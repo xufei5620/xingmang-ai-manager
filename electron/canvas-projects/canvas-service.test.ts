@@ -46,6 +46,29 @@ describe('canvas service: generating pictures', () => {
     expect(fixture.limiter.acquire).not.toHaveBeenCalled()
   })
 
+  it('waits for registration on the same board before reporting a missing ticket to a reopened window', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const { projectId } = dataOf(await service.createProject({}))
+    const other = dataOf(await service.createProject({}))
+    const started = hold<void>()
+    const resume = hold<string[]>()
+    vi.mocked(fixture.modelSource.listModels).mockImplementationOnce(() => {
+      started.release()
+      return resume.promise
+    })
+    const input = draw({ projectId })
+    const sending = service.generateImages(input)
+    await started.promise
+    const reading = service.listTurns({ place: 'board', projectId })
+    expect(dataOf(await service.listTurns({ place: 'board', projectId: other.projectId }))).toEqual([])
+    resume.release([input.modelId])
+    dataOf(await sending)
+    await fixture.idle(host)
+    expect(dataOf(await reading).map(({ turnId }) => turnId)).toEqual([input.clientRequestId])
+    expect(fixture.relay).toHaveBeenCalledOnce()
+  })
+
   it('answers a repeated click with the first round instead of sending again', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host } = fixture.open()

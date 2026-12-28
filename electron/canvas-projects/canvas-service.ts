@@ -135,6 +135,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   /** 正在换账号时停下来的本机处理。没换成的话，界面还等着一句话。 */
   const interruptedWork: { readonly account: Account; readonly workId: string }[] = []
   const generation = createCanvasGeneration({ library, now, log: options.log, renew, folderRetryMs: options.folderRetryMs })
+  const registering = new Set<{ account: Account; projectId: string; result: Promise<CanvasTurn> }>()
 
   interface Account extends CanvasAccount {
     readonly lease: UiAccountLease
@@ -220,6 +221,20 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
   const read = <T>(action: string, work: (account: Account) => Promise<T>) => answer(action, 'READ_FAILED', work)
   const write = <T>(action: string, work: (account: Account) => Promise<T>) => answer(action, 'WRITE_FAILED', work)
+
+  // 窗口可能在读型号、参考图时重开。此时盘上还没有这次重试，不能让新窗口据此判定未受理。
+  function registerImages(projectId: string | undefined, work: (account: Account) => Promise<CanvasTurn>) {
+    return write('generate', async (account) => {
+      if (!projectId) return work(account)
+      const entry = { account, projectId, result: work(account) }
+      registering.add(entry)
+      try {
+        return await entry.result
+      } finally {
+        registering.delete(entry)
+      }
+    })
+  }
 
   function summarize(board: ListedBoard): CanvasProjectSummary {
     if (board.state !== 'ready') {
@@ -606,9 +621,14 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }),
     listTurns: ({ place, projectId }) => read('turns', async (account) => {
       if (place === 'board' && !projectId) throw new CanvasFailure('NOT_FOUND', canvasMessages.projectMissing)
+      if (place === 'board') {
+        // 只等查询前已经开始的登记，不等出图。登记失败也要读回原来那一格。
+        const earlier = [...registering].filter((entry) => entry.projectId === projectId && isSameUser(entry.account, account))
+        await Promise.allSettled(earlier.map((entry) => entry.result))
+      }
       return generation.list(account, place, place === 'board' ? projectId! : null)
     }),
-    generateImages: (input) => write('generate', async (account) => {
+    generateImages: (input) => registerImages(input.projectId, async (account) => {
       const { clientRequestId, projectId, prompt, count, referenceAssetIds } = input
       const place = projectId ? 'board' : 'image'
       const before = await startedBefore(account, clientRequestId, place, projectId ?? null)

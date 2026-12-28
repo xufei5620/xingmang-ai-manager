@@ -147,7 +147,7 @@ export interface GroupChatService {
   subscribe(listener: (event: GroupChatEvent) => void): () => void
   /** 要换账号了：正在跑的全部停下。这时旧的登录还在，停得下来。以后照样能接着用。 */
   stopAll(): Promise<void>
-  /** 换完账号调一次。换了人，还没停下的再停一次；同一个人续期的不动。 */
+  /** 登录过期或换完账号时清掉旧的预览，还没停下的再停一次。 */
   handleAccountChange(): Promise<void>
   /** 换账号的那几秒界面收不到的变化，这时补上。 */
   announceMissed(): void
@@ -1230,7 +1230,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     } catch (error) {
       member.sent = wasSent
       const failure = toGroupChatError(error)
-      if (failure.code === 'CANCELLED' || failure.code === 'ACCOUNT_SWITCHED') settle(scope, group, member, live, { state: closed ? 'interrupted' : 'stopped', hasProgress: false })
+      // 登录过期时对话那边可能先拒绝打开。还没发出去，别给每一家都记一次失败。
+      const expired = failure.code === 'UNAUTHENTICATED' && !isSameLease(turn.lease, options.currentLease())
+      if (expired || failure.code === 'CANCELLED' || failure.code === 'ACCOUNT_SWITCHED') settle(scope, group, member, live, { state: closed ? 'interrupted' : 'stopped', hasProgress: false })
       else {
         log('prepare', error)
         settle(scope, group, member, live, { state: 'failed', hasProgress: false, failure: groupChatFailure(failure) })
@@ -1280,8 +1282,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       live.listening = false
       // 确定没送到。下一句要把这之前没送到的补上，也不能说成已经发出去了。
       member.sent = wasSent
-      // 是自己叫停的，不说成失败。准备退出时对话那边报的是「账号已切换」，照着写客户会以为账号出了事。
-      if (signal.aborted) settle(scope, group, member, live, { state: closed ? 'interrupted' : 'stopped', hasProgress: false })
+      // 读图时登录失效，对话可能先拒绝发送或取消读图，群聊稍后才收到通知。
+      // 要核对这一轮的登录，避免把工具自己的鉴权失败也当成叫停。
+      const { code } = outcome.failure
+      const expired = (code === 'UNAUTHENTICATED' || code === 'ACCOUNT_SWITCHED' || code === 'CANCELLED')
+        && !isSameLease(turn.lease, options.currentLease())
+      if (signal.aborted || expired) settle(scope, group, member, live, { state: closed ? 'interrupted' : 'stopped', hasProgress: false })
       else settle(scope, group, member, live, { state: 'failed', hasProgress: false, failure: outcome.failure })
       return
     }
@@ -1743,9 +1749,11 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     return { writes: [...files.values()].map((file) => ({ path: file.path, file, before: null })), conflicts: [], deletions: [] }
   }
 
-  async function openPreview(scope: Scope, group: LiveGroup, ref: GroupChatVersionRef, destination: Destination): Promise<GroupChatAdoptionPreview> {
+  async function openPreview(scope: Scope, group: LiveGroup, ref: GroupChatVersionRef, destination: Destination, lease: GroupChatLease): Promise<GroupChatAdoptionPreview> {
     const folder = destination.kind === 'folder' ? await resolveFolder(destination.folderId, scope.owner) : null
     const plan = folder ? await planFor(scope, group, ref, folder.path) : await planForNewFolder(scope, group, ref)
+    // 读文件期间可能已经清过预览，同一个人重新登录也得重新确认。
+    assertSameLogin(lease)
     const previewId = shortId()
     previews.set(previewId, { scopeKey: scope.key, groupId: group.record.groupId, ref, destination, fingerprint: planFingerprint(plan) })
     for (const stale of [...previews.keys()].slice(0, -previewLimit)) previews.delete(stale)
@@ -2130,11 +2138,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     previewAdoption: (value) => answer('preview-adoption', async () => {
       const input = parsePreviewAdoptionInput(value)
       const scope = await openScope()
+      const lease = assertCurrent(scope)
       const group = findGroup(scope, input.groupId)
       // 先让界面知道文件夹还在不在：不在了，它下一次会来要新的文件夹。
       await refreshFolder(scope, group)
       const destination = await chooseDestination(scope, group, input.destination)
-      return openPreview(scope, group, { providerId: input.providerId, version: input.version }, destination)
+      return openPreview(scope, group, { providerId: input.providerId, version: input.version }, destination, lease)
     }),
 
     adopt: (value) => answer('adopt', async () => {
@@ -2248,6 +2257,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     handleAccountChange: async () => {
       dropPictures()
       const key = currentKey()
+      for (const [id, preview] of previews) if (preview.scopeKey !== key) previews.delete(id)
       await Promise.all(runningMembers().filter(({ scope }) => scope.key !== key)
         .map(({ scope, group, member }) => stopMember(scope, group, member)))
     },

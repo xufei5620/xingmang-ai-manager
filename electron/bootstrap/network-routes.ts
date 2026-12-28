@@ -4,6 +4,7 @@
 import path from 'node:path'
 import { app, net, powerMonitor, session } from 'electron'
 import type { AppSettings, AppSettingsStore } from '../app-settings'
+import { createDirectFirstFetch } from '../direct-first-fetch'
 import { relaySiteStatusProbeUrls, relayStatusProbeUrl } from '../relay-status-probe'
 import { parseChromiumProxyResult } from '../download-proxy'
 import { createSiteRouting } from '../proxy-bypass'
@@ -135,6 +136,13 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const routedRelayFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, relayFetch, { log: logRelayLine }))
   const routedAccountRelayFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, relayFetch, { ...noAnswer, log: logRelayLine }), noAnswer)
   const routedAccountFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, accountFetch, { ...noAnswer, log: logRelayLine }), noAnswer)
+  // 1.0 首页对话（会扣费）：先直接连，连不出去才跟随系统代理（direct-first-fetch.ts）。线路由对话服务自己按
+  // relayRouting 挑好了，这里用不换线路、不重发的 relayFetch。
+  const chatFetch = createDirectFirstFetch({
+    direct: (input, init) => fetch(input, init),
+    session: (input, init) => relayFetch(input, { ...init, credentials: 'omit' }),
+    log: logRelayLine,
+  })
   // 公告里官网自己的图（announcement-image.ts，决定单 D89 a）：跟着线路走、照样换线路重发，下不下来不报给线路那边。
   const announcementImageFetch = createRelayLineFetch(relayRouteController, relayFetch, { unreported: true, log: logRelayLine })
   // 历史账号要 Codex 中文启动通行票（codex-startup-ticket.ts）：历史站那边的服务没上线时回的是网页，不能叫线路
@@ -272,6 +280,7 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     routedRelayFetch,
     routedAccountRelayFetch,
     routedAccountFetch,
+    chatFetch,
     announcementImageFetch,
     codexStartupTicketFetch,
     observedRelayFetch,

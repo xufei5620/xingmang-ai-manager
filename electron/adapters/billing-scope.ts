@@ -42,7 +42,7 @@ type Result<T> =
   | { ok: false; error: { code: Code; customerMessage: string; retryable: boolean } }
 
 class BillingError extends Error {
-  constructor(readonly code: Code, message = messages[code]) { super(message) }
+  constructor(readonly code: Code, message = messages[code], readonly retryable = false) { super(message) }
 }
 export function rejectBilling(code: Code): never { throw new BillingError(code) }
 export function rejectChangedPlan(): never {
@@ -65,6 +65,9 @@ export function rejectUnidentifiedOrder(): never {
 }
 export function rejectUnfinishedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
+}
+export function rejectPaymentRead(): never {
+  throw new BillingError('BACKEND_GUARD_BLOCKED', '暂时读不到付款记录，请稍后重试。', true)
 }
 export function rejectReopen(): never {
   throw new BillingError('PAYMENT_WINDOW_REJECTED', '这一单不能继续付款，请在订单里查看。')
@@ -94,7 +97,8 @@ export function toBillingFailure(cause: unknown, readOnly = false): {
 } {
   const code = mapBillingError(cause)
   const customerMessage = cause instanceof BillingError && cause.code === code ? cause.message : messages[code]
-  return { ok: false, error: { code, customerMessage, retryable: readOnly && code === 'NETWORK_ERROR' } }
+  const retryable = readOnly && (code === 'NETWORK_ERROR' || (cause instanceof BillingError && cause.retryable))
+  return { ok: false, error: { code, customerMessage, retryable } }
 }
 
 export function parseBilling<T>(read: () => T): T {

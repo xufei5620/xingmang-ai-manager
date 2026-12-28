@@ -69,7 +69,8 @@ export interface UiRecoveryService {
   /** 客户在保存框里点了取消，folderName 是 null。 */
   exportReport(): Promise<UiResult<{ readonly folderName: string | null }, 'UNAVAILABLE'>>
   openReportFolder(): Promise<UiResult<{ readonly opened: true }, 'UNAVAILABLE'>>
-  returnToClassic(): Promise<UiResult<{ readonly restarting: true }, 'UNAVAILABLE'>>
+  /** 从登录页切换时，取消退出会返回 restarting: false。 */
+  returnToClassic(): Promise<UiResult<{ readonly restarting: boolean }, 'UNAVAILABLE'>>
 }
 
 /** 公用部分给每个方法都加的错误码，跟 electron/ui-bridge/domains/define.ts 一样。 */

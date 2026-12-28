@@ -21,7 +21,7 @@ interface UpdatesScene {
 
 function UpdatesPreview({ data, context }: { data: UpdatesScene; context: PreviewContext }) {
   const [update, setUpdate] = useState<UpdateState>(data.update ?? { status: 'available', version: '1.0.1' })
-  const [updatePreferences, setUpdatePreferences] = useState({ checkOnStart: true, downloadAutomatically: true })
+  const [updatePreferences, setUpdatePreferences] = useState({ downloadAutomatically: true })
   const [updating, setUpdating] = useState(data.updating ?? false)
   useSteps(data.steps)
   return (

@@ -19,6 +19,7 @@ import { hostNotifier } from './host-notification-bridge'
 import { platformSystemService } from './system-service-bridge'
 import { attachRendererDelivery, detachRendererDelivery } from './renderer-delivery-bridge'
 import { ipcEventChannels } from '../ipc-contract'
+import { watchMainWindowRecovery } from '../window-recovery'
 
 const roots: string[] = []
 afterEach(() => {
@@ -235,7 +236,9 @@ describe('host activity notifications', () => {
     const notifications = notificationRuntimeFixture()
     const { app, window, contents, dispose } = installFixture(notifications.runtime)
     const shown = vi.fn()
-    Object.assign(window, { isMinimized: () => false, restore: vi.fn(), show: shown, focus: vi.fn() })
+    Object.assign(window, { isMinimized: () => false, isVisible: () => true, restore: vi.fn(), show: shown, focus: vi.fn() })
+    const recover = vi.fn()
+    watchMainWindowRecovery(window as unknown as BrowserWindow, recover)
     app.emit('browser-window-created', {}, window as unknown as BrowserWindow)
     await Promise.resolve()
     const held: (() => void)[] = []
@@ -246,6 +249,8 @@ describe('host activity notifications', () => {
       expect(notifications.created).toEqual([expect.objectContaining({ title: '余额不足提醒' })])
       notifications.created[0]!.click!()
       expect(shown).toHaveBeenCalledOnce()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(recover).toHaveBeenCalledOnce()
       expect(contents.send).not.toHaveBeenCalledWith(ipcEventChannels.onNavigate, 'topup')
       for (const send of held) send()
       expect(contents.send).toHaveBeenCalledWith(ipcEventChannels.onNavigate, 'topup')

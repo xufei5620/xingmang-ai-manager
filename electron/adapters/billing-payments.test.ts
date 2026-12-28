@@ -8,7 +8,7 @@ import { BillingRejection } from '../billing-rejection'
 import { noteRequestDiagnostics } from '../request-diagnostics'
 import { NewApiNetworkError, type NewApiSubscriptionSelf, type NewApiTopupInfo, type PaymentOrderProgress } from '../new-api-client'
 import { checkoutPayable, createBillingAdapter } from './billing'
-import { createBillingPaymentStore, parseStoredPayment, type BillingPaymentStore, type StoredPayment } from './billing-payment-store'
+import { createBillingPaymentStore, parseStoredPayment, storedPaymentLifetimeMs, type BillingPaymentStore, type StoredPayment } from './billing-payment-store'
 
 const startedAt = Date.parse('2026-12-26T10:00:00.000Z')
 
@@ -229,6 +229,8 @@ describe('payment confirmation across the final order boundary', () => {
     if (point !== 'session') expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
     expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success', acknowledged: false } })
     await vi.advanceTimersByTimeAsync(0)
+    expect(f.store.files.get('xm-3')).toMatchObject([{ ...firstOrder, receipt: 'success', acknowledged: false }])
+    await f.payments.acknowledge(await receipt(f.payments))
     expect(f.store.files.get('xm-3')).toEqual([])
     f.adapter.dispose()
   })
@@ -694,6 +696,29 @@ describe('billing payments', () => {
     f.adapter.dispose()
   })
 
+  it('says how much of the arrived amount is a gift, also after a restart', async () => {
+    const store = memoryStore()
+    const f = fixture(store)
+    Object.assign(f.info, { discounts: { 10: 0.8 } })
+    await f.pay()
+    expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { creditedUsd: 10, bonusUsd: 2 } })
+    f.adapter.dispose()
+    const after = fixture(store)
+    expect(await after.payments.getCurrent()).toMatchObject({ ok: true, data: { tradeNo: 'order-1', creditedUsd: 10, bonusUsd: 2 } })
+    after.adapter.dispose()
+  })
+
+  it('leaves the gift out when there is none or the arrived amount is not known', async () => {
+    for (const change of [{}, { creditMultiplier: 2, creditUnknownFrom: 10 }]) {
+      const f = fixture()
+      Object.assign(f.info, change)
+      await f.pay()
+      const current = await f.payments.getCurrent()
+      expect(current.ok && current.data).not.toHaveProperty('bonusUsd')
+      f.adapter.dispose()
+    }
+  })
+
   it('refuses a second order while the first has no result, until the customer has seen it', async () => {
     const f = fixture()
     await f.pay()
@@ -726,6 +751,8 @@ describe('billing payments', () => {
     f.readStatus.mockResolvedValue('success')
     expect(await f.payments.reopen({ tradeNo: 'order-1' })).toMatchObject({ ok: true, data: { stage: 'success', canReopen: false } })
     expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    expect(await f.store.read({ siteId: 'xm', userId: 3 })).toMatchObject([{ ...firstOrder, receipt: 'success', acknowledged: false }])
+    await f.payments.acknowledge(await receipt(f.payments))
     expect(await f.store.read({ siteId: 'xm', userId: 3 })).toEqual([])
     f.adapter.dispose()
   })
@@ -855,10 +882,67 @@ describe('billing payments', () => {
     expect(await currentStage(after.payments)).toBe('success')
     expect(after.events.at(-1)).toMatchObject({ payment: { stage: 'success' } })
     expect(after.client.createTopupPayment).not.toHaveBeenCalled()
-    expect(store.files.get('xm-3')).toEqual([])
+    expect(store.files.get('xm-3')).toMatchObject([{ ...firstOrder, receipt: 'success', acknowledged: false }])
     await after.payments.acknowledge(await receipt(after.payments))
+    expect(store.files.get('xm-3')).toEqual([])
     expect(await currentStage(after.payments)).toBeNull()
     after.adapter.dispose()
+  })
+
+  it('restores an unread top-up only to its owner and rejects the old dismissal after switching back', async () => {
+    const f = fixture(memoryStore(), 'solov-api')
+    const signIn = (userId: number) => { f.state.userId = userId; f.state.revision += 1; f.adapter.onSessionChanged() }
+    try {
+      await f.pay()
+      f.closeWindow(firstOrder.tradeNo)
+      const confirming = await receipt(f.payments)
+      await f.payments.acknowledge(confirming)
+      f.adapter.onPaymentTerminal({ ...firstOrder, status: 'success' })
+      f.readStatus.mockRejectedValue(new Error('offline'))
+      signIn(4)
+      expect(await currentStage(f.payments)).toBeNull()
+      signIn(3)
+      expect(await f.pay()).toMatchObject(blocked)
+      expect(f.client.createTopupPayment).toHaveBeenCalledOnce()
+      expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success', acknowledged: false } })
+      expect(await f.payments.acknowledge(confirming)).toMatchObject(blocked)
+      await f.payments.acknowledge(await receipt(f.payments))
+      signIn(4)
+      signIn(3)
+      expect(await currentStage(f.payments)).toBeNull()
+      expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
+    } finally {
+      f.adapter.dispose()
+    }
+  })
+
+  it('waits for an unread top-up being saved when switching straight back to its owner', async () => {
+    const store = memoryStore()
+    const f = fixture(store)
+    try {
+      await f.pay()
+      f.closeWindow(firstOrder.tradeNo)
+      await f.payments.acknowledge(await receipt(f.payments))
+      let finish!: () => void
+      const saving = new Promise<void>(resolve => { finish = resolve })
+      const write = store.write
+      store.write = async (owner, orders) => { await saving; await write(owner, orders) }
+      f.adapter.onPaymentTerminal({ ...firstOrder, status: 'success' })
+      f.state.userId = 4
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+      f.state.userId = 3
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+      const retry = f.pay()
+      await vi.advanceTimersByTimeAsync(0)
+      finish()
+      expect(await retry).toMatchObject(blocked)
+      expect(f.client.createTopupPayment).toHaveBeenCalledOnce()
+      expect(await currentStage(f.payments)).toBe('success')
+    } finally {
+      f.adapter.dispose()
+    }
   })
 
   it('stops asking after the usual time and says unconfirmed, never failed', async () => {
@@ -895,10 +979,21 @@ describe('billing payments', () => {
   })
 
   it('still lets the customer pay when the record cannot be saved', async () => {
-    const f = fixture({ read: async () => { throw new Error('locked') }, write: async () => { throw new Error('locked') } })
+    // 先确认没有旧单，建单后保存才失败。
+    const write = vi.fn(async () => { throw new Error('locked') })
+    const f = fixture({ read: async () => [], write })
     expect(await f.pay()).toMatchObject({ ok: true })
+    expect(write).toHaveBeenCalledOnce()
     f.adapter.onPaymentTerminal({ status: 'success', tradeNo: 'order-1' })
     expect(await currentStage(f.payments)).toBe('success')
+    f.adapter.dispose()
+  })
+
+  it('blocks a direct checkout when the payment file is locked even before the first read', async () => {
+    const f = fixture({ read: async () => { throw new Error('locked') }, write: async () => { throw new Error('locked') } })
+    expect(await f.pay()).toMatchObject(blocked)
+    expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+    expect(f.window.openUrl).not.toHaveBeenCalled()
     f.adapter.dispose()
   })
 
@@ -1321,6 +1416,120 @@ describe('billing payment store', () => {
     await store.write(mine, [])
     expect(fs.readdirSync(path.join(root, 'payments'))).toEqual([])
     await expect(store.read({ siteId: 'xm', userId: 0 })).rejects.toThrow()
+  })
+
+  it('reads records written before gifts were kept, and drops a gift that cannot be true instead of the order', async () => {
+    const store = createBillingPaymentStore(path.join(root, 'payments'))
+    const mine = { siteId: 'xm', userId: 3 } as const
+    await store.write(mine, [payment, { ...payment, tradeNo: 'order-2', bonusUsd: 2 }])
+    expect(await store.read(mine)).toEqual([payment, { ...payment, tradeNo: 'order-2', bonusUsd: 2 }])
+    for (const bonusUsd of [10, 11, 0, -1, '2', null]) {
+      await store.write(mine, [{ ...payment, bonusUsd } as StoredPayment])
+      expect(await store.read(mine)).toEqual([payment])
+    }
+    await store.write(mine, [{ ...payment, creditedUsd: null, bonusUsd: 2 }])
+    expect(await store.read(mine)).toEqual([{ ...payment, creditedUsd: null }])
+  })
+
+  it.each(['restart', 'switch back'])('retries a busy receipt file after %s before allowing another payment', async scenario => {
+    const store = createBillingPaymentStore(path.join(root, 'payments'))
+    const mine = { siteId: 'xm', userId: 3 } as const
+    await store.write(mine, [{ ...payment, receipt: 'success' }])
+    const f = fixture(store)
+    try {
+      if (scenario === 'switch back') {
+        f.state.userId = 4
+        f.state.revision += 1
+        f.adapter.onSessionChanged()
+        expect(await f.payments.getCurrent()).toEqual({ ok: true, data: null })
+        f.state.userId = 3
+        f.state.revision += 1
+        f.adapter.onSessionChanged()
+      }
+      const read = vi.spyOn(store, 'read').mockRejectedValueOnce(new Error('EBUSY: private path'))
+      const first = await f.payments.getCurrent()
+      const retry = await f.pay()
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(first).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', retryable: true, customerMessage: expect.stringContaining('重试') } })
+      expect(JSON.stringify(first)).not.toContain('private path')
+      expect(retry).toMatchObject(blocked)
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(f.events.at(-1)?.payment).toMatchObject({ ...firstOrder, stage: 'success', acknowledged: false })
+      expect(await f.pay()).toMatchObject(blocked)
+      expect(f.readStatus).not.toHaveBeenCalled()
+      expect(f.window.openUrl).not.toHaveBeenCalled()
+      expect(await store.read(mine)).toEqual([{ ...payment, receipt: 'success' }])
+      expect(await f.payments.acknowledge(await receipt(f.payments))).toMatchObject({ ok: true })
+      expect(await store.read(mine)).toEqual([])
+      expect(await f.pay()).toMatchObject({ ok: true })
+      expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    } finally {
+      f.adapter.dispose()
+    }
+  })
+
+  it('shares a failed read without treating it as an empty payment history or retrying a purchase', async () => {
+    const store = memoryStore()
+    const read = vi.spyOn(store, 'read').mockRejectedValue(new Error('busy'))
+    const f = await balanceFixture(store)
+    try {
+      const [first, second, order] = await Promise.all([f.payments.getCurrent(), f.payments.getCurrent(), f.pay()])
+      expect(first).toMatchObject(blocked)
+      expect(second).toEqual(first)
+      expect(order).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', retryable: false } })
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(await f.adapter.service.subscription.createSubscriptionPayment(online)).toMatchObject(blocked)
+      expect(await f.buy()).toMatchObject(blocked)
+      expect(f.client.createSubscriptionPayment).not.toHaveBeenCalled()
+      expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+      read.mockRestore()
+      expect(await f.payments.getCurrent()).toEqual({ ok: true, data: null })
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(await f.pay()).toMatchObject({ ok: true })
+      expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    } finally {
+      f.adapter.dispose()
+    }
+  })
+
+  it('does not share an unfinished receipt load with a later login of the same owner', async () => {
+    const store = memoryStore()
+    store.files.set('xm-3', [{ ...payment, createdAt: new Date().toISOString(), receipt: 'success' }])
+    const f = fixture(store)
+    try {
+      const stale = f.payments.getCurrent()
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+      const retry = f.pay()
+      expect(await stale).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(await retry).toMatchObject(blocked)
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(await currentStage(f.payments)).toBe('success')
+    } finally {
+      f.adapter.dispose()
+    }
+  })
+
+  it('keeps an unread top-up on disk past the follow-up limit without reviving stale pending orders', async () => {
+    const directory = path.join(root, 'payments')
+    const store = createBillingPaymentStore(directory)
+    const mine = { siteId: 'xm', userId: 3 } as const
+    const createdAt = new Date(Date.now() - storedPaymentLifetimeMs - 1).toISOString()
+    await store.write(mine, [
+      { ...payment, createdAt, tradeNo: 'unpaid' },
+      { ...payment, createdAt, receipt: 'success' },
+    ])
+    const after = fixture(createBillingPaymentStore(directory))
+    try {
+      expect(await after.pay()).toMatchObject(blocked)
+      expect(after.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(await after.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success', canReopen: false } })
+      expect(after.readStatus).not.toHaveBeenCalled()
+      await after.payments.acknowledge(await receipt(after.payments))
+      expect(await store.read(mine)).toEqual([])
+    } finally {
+      after.adapter.dispose()
+    }
   })
 
   it('retains the unopened checkout and the earlier receipt in the account file without saving the form', async () => {

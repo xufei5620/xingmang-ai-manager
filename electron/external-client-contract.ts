@@ -169,6 +169,8 @@ export function isActiveExternalToolId(value: unknown): value is ActiveExternalT
 
 export interface ExternalClientInstallProgress {
   tool: ExternalToolId
+  /** 同样在下载，系统安装程序接手时不能取消，换回应用自己下载时又可以。 */
+  cancellable?: boolean
   /** 先前安装方式未成功，已收到官网下载的实际进度。 */
   switchedToOfficial?: true
   phase: 'queued' | 'checking' | 'downloading' | 'installing' | 'completed' | 'error'

@@ -1,9 +1,10 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { collectFrequentSenders, collectMailbox, countSenders, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, readSenderCount, resolveMissedSince, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
 import { localDay } from './mail-dates'
 import type { MailRuleSettings } from './mail-rules'
 import { canReuseMail, reviewMail } from './mail-run'
-import { createFakeMailbox, type FakeMail } from './mailbox-server.test-support'
+import { createFakeMailbox, type FakeMail, type FakeMailboxOptions } from './mailbox-server.test-support'
 
 const mailbox: MailboxAccess = { mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'code-123456' }
 const now = new Date('2026-12-26T08:00:00Z')
@@ -14,8 +15,8 @@ function mail(uid: number, minutesAgo: number, text = '请提供报价。', extr
   return { uid, receivedAt: new Date(now.getTime() - minutesAgo * 60_000), from: '陈越 <chen@example.test>', subject: '茶杯', text, ...extra }
 }
 
-async function collect(mails: FakeMail[], isKnown: (mailId: string) => boolean = () => false) {
-  const server = createFakeMailbox({ mails, credential: 'code-123456' })
+async function collect(mails: FakeMail[], isKnown: (mailId: string) => boolean = () => false, answer?: FakeMailboxOptions['answer']) {
+  const server = createFakeMailbox({ mails, credential: 'code-123456', answer })
   const received: ReceivedMail[] = []
   const result = await collectMailbox({ mailbox, since, isKnown, onMail: (item) => received.push(item), signal: new AbortController().signal, openSocket: server.openSocket, budget: createRunBudget() })
   return { ...result, received, server }
@@ -61,11 +62,105 @@ describe('collectMailbox', () => {
     expect(skipped).toBe(2_300 - MAX_NEW_MAILS)
   })
 
+  it('never lets failed reads crowd out untried messages or counts a mail twice', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 51, max: 100 }), fc.integer({ min: 1, max: 9 }), async (size, step) => {
+      const mails = Array.from({ length: size }, (_, i) => mail(i + 1, i))
+      const known = new Set<string>()
+      const retryQueue = new Set<string>()
+      let recovered = false
+      const server = createFakeMailbox({
+        mails, credential: mailbox.credential,
+        answer(command, parameters) {
+          if (!recovered && command === 'UID FETCH' && parameters.includes('BODY.PEEK[1]') && Number(parameters.split(' ')[0]) % step === 0) return 'OK done'
+        },
+      })
+      for (let round = 0; round < 5; round += 1) {
+        server.commands.length = 0
+        recovered = round >= 3
+        const result = await collectMailbox({
+          mailbox: round === 0 ? mailbox : { ...mailbox, missedSince: since.toISOString() }, retryQueue, since, signal: new AbortController().signal, openSocket: server.openSocket,
+          isKnown: (id) => known.has(id), onMail: ({ mailId }) => {
+            expect(known.has(mailId)).toBe(false)
+            known.add(mailId)
+          },
+        })
+        const requests = server.commands.filter((line) => line.includes('BODYSTRUCTURE')).flatMap((line) => line.split(' ')[2]!.split(','))
+        expect(requests.length).toBeLessThanOrEqual(MAX_NEW_MAILS)
+        expect(new Set(requests).size).toBe(requests.length)
+        expect(known.size + result.skipped).toBe(size)
+        if (round === 2) expect(known.size).toBe(size - Math.floor(size / step))
+      }
+      expect(known.size).toBe(size)
+      expect(retryQueue.size).toBe(0)
+    }), { numRuns: 10 })
+  })
+
   it('uses the page when the plain text is empty and masks every link', async () => {
     const { received } = await collect([mail(1, 5, '', { subject: '看 https://a.test/x', html: `<p>打开<a href="https://phish.test/login">这里</a>${'。'.repeat(40)}</p><img src="https://track.bad/1.gif">` })])
     expect(received[0]!.subject).toBe('看 [链接：a.test]')
     expect(received[0]!.fullText).toContain('这里[链接：phish.test]')
     expect(received[0]!.linkCount).toBe(2)
+  })
+
+  it('uses a readable alternative, but does not mistake missing data for a legitimate empty message', async () => {
+    const { received, skipped } = await collect([
+      mail(1, 1, '备选正文', { html: '<p>首选正文</p>' }),
+      mail(2, 2, '', { html: '<p>没有取到的正文</p>' }),
+      mail(3, 3, ''),
+      mail(4, 4, '漏掉的正文'),
+    ], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      if (parameters.includes('BODY.PEEK[2]')) return 'OK done'
+      if (parameters.startsWith('4 (UID BODY.PEEK[1]')) return '* 4 FETCH (UID 4 BODY[1]<0> NIL)\r\nOK done'
+    })
+    expect(received.map(({ fullText }) => fullText)).toEqual(['备选正文', ''])
+    expect(received[1]!.mailId).toBe(createMailId(mailbox.mailboxId, '7', 3))
+    expect(skipped).toBe(2)
+  })
+
+  it.each(['short', 'corrupt'])('prefers an intact alternative over a %s body and leaves unresolved mail for retry', async (mode) => {
+    const text = '完整的邮件正文内容'
+    const html = '<p>完整的网页正文内容</p>'
+    const result = await collect([mail(1, 1, text, { html }), mail(2, 2, text), mail(3, 3, ''), mail(4, 4, '正常')], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      const match = /^([12]) \(UID BODY\.PEEK\[(\d)\]/.exec(parameters)
+      if (!match || match[1] === '1' && match[2] !== '2') return
+      const encoded = Buffer.from(match[1] === '1' ? html : text).toString('base64')
+      const content = mode === 'short' ? encoded.slice(0, 8) : '!'.repeat(encoded.length)
+      return `* ${match[1]} FETCH (UID ${match[1]} BODY[${match[2]}]<0> {${content.length}}\r\n${content})\r\nOK done`
+    })
+    expect(result.received.map(({ fullText }) => fullText)).toEqual([text, '', '正常'])
+    expect(result.skipped).toBe(1)
+  })
+
+  it('counts only unknown messages when the date response is incomplete', async () => {
+    const known = createMailId(mailbox.mailboxId, '7', 1)
+    const result = await collect([mail(1, 1), mail(2, 2), mail(3, 3)], (id) => id === known, (command, parameters) => {
+      if (command === 'UID FETCH' && parameters.endsWith('(UID INTERNALDATE)')) return '* 2 FETCH (UID 2 INTERNALDATE NIL)\r\nOK done'
+    })
+    expect(result).toMatchObject({ received: [], skipped: 2, undated: 2 })
+    expect(result.server.commands.some((command) => command.includes('BODY.PEEK'))).toBe(false)
+  })
+
+  it('tries the other part after a refusal for one section without swallowing connection failures', async () => {
+    const messages = [mail(1, 1, '另一份', { html: '<p>首选</p>' }), mail(2, 2, '单份'), mail(3, 3, '正常')]
+    const read = (reply: string) => collect(messages, undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      if (parameters.startsWith('1 (UID BODY.PEEK[2]') || parameters.startsWith('2 (UID BODY.PEEK[1]')) return reply
+    })
+    const partial = await read('NO requested section unavailable')
+    expect(partial.received.map(({ fullText }) => fullText)).toEqual(['另一份', '正常'])
+    expect(partial.skipped).toBe(1)
+    for (const reply of ['close', 'NO [UNAVAILABLE] busy', 'BAD syntax']) await expect(read(reply)).rejects.toMatchObject({ failure: 'unreachable' })
+  })
+
+  it('does not count an impossible date rolled forward by the calendar as new mail', async () => {
+    const result = await collect([mail(1, 1), mail(2, 2)], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH' || !parameters.endsWith('(UID INTERNALDATE)')) return
+      return '* 1 FETCH (UID 1 INTERNALDATE "26-Dec-2026 03:00:00 +0000")\r\n* 2 FETCH (UID 2 INTERNALDATE "25-Dec-2026 27:00:00 +0000")\r\nOK done'
+    })
+    expect(result.received.map(({ mailId }) => mailId)).toEqual([createMailId(mailbox.mailboxId, '7', 1)])
+    expect(result).toMatchObject({ skipped: 1, undated: 1 })
   })
 
   it('keeps what it has when the time is up, and counts the rest', async () => {
@@ -107,6 +202,81 @@ describe('collectMailbox', () => {
     const server = createFakeMailbox({ mails: [], credential: 'x' })
     expect(() => openMailbox({ ...mailbox, address: 'lin@evil.test' }, { signal: new AbortController().signal, openSocket: server.openSocket })).toThrow()
     expect(server.hosts).toEqual([])
+  })
+})
+
+describe('collecting alternative mail bodies', () => {
+  const limit = 256 * 1024
+
+  function part(kind: string, size: number, encoding = '8BIT') {
+    return `("TEXT" "${kind}" ("CHARSET" "UTF-8") NIL NIL "${encoding}" ${size} 1)`
+  }
+
+  function collectParts(structure: string, data: Readonly<Record<string, string>>) {
+    return collect([mail(1, 1)], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      if (parameters.includes('BODYSTRUCTURE')) return `* 1 FETCH (UID 1 BODYSTRUCTURE ${structure} BODY[HEADER.FIELDS (FROM SUBJECT)]<0> "Subject: Mail")\r\nOK done`
+      const section = /BODY\.PEEK\[([\d.]+)\]/.exec(parameters)?.[1]
+      if (!section) return
+      const bytes = data[section]
+      if (bytes === undefined) return 'NO missing section'
+      return `* 1 FETCH (UID 1 BODY[${section}]<0> {${bytes.length}}\r\n${bytes})\r\nOK done`
+    })
+  }
+
+  describe.each(['PLAIN', 'HTML'])('second %s part', (kind) => {
+    const alternative = kind === 'HTML' ? '<p>Agenda</p>' : 'Agenda'
+    const attachment = '("TEXT" "PLAIN" ("NAME" "notes.txt") NIL NIL "8BIT" 3 1)'
+    it.each([
+      ['empty', '', 0, '8BIT'],
+      ['blank', '  ', 2, '8BIT'],
+      ['damaged', '!!!!', 4, 'BASE64'],
+      ['short', 'ab', 4, '8BIT'],
+    ] as const)('skips attachments and uses the original section when the first is %s', async (_reason, bytes, size, encoding) => {
+      const structure = `(${part(kind, size, encoding)}${attachment}(${part(kind, alternative.length)} "ALTERNATIVE") "MIXED")`
+      const { received, skipped, server } = await collectParts(structure, { 1: bytes, 2: 'bad', '3.1': alternative })
+      expect(received.map(({ fullText }) => fullText)).toEqual(['Agenda'])
+      expect(skipped).toBe(0)
+      expect(server.commands.filter((line) => /BODY\.PEEK\[\d/.test(line))).toEqual([
+        'UID FETCH 1 (UID BODY.PEEK[1]<0.262144>)', 'UID FETCH 1 (UID BODY.PEEK[3.1]<0.262144>)',
+      ])
+      expect(server.forbidden).toEqual([])
+    })
+  })
+
+  it('does not infer an empty message from two blank parts while another is unchecked', async () => {
+    const plain = part('PLAIN', 4)
+    const { received, skipped, server } = await collectParts(`(${plain.repeat(3)} "ALTERNATIVE")`, { 1: '    ', 2: '    ', 3: 'more' })
+    expect(received).toEqual([])
+    expect(skipped).toBe(1)
+    expect(server.commands.filter((line) => /BODY\.PEEK\[\d/.test(line))).toHaveLength(2)
+  })
+
+  it('accepts an empty first part only after a second part is also confirmed empty', async () => {
+    const pair = `(${part('PLAIN', 0)}${part('PLAIN', 4)} "ALTERNATIVE")`
+    const absent = await collectParts(pair, { 1: '' })
+    expect(absent).toMatchObject({ received: [], skipped: 1 })
+    const blank = await collectParts(pair, { 1: '', 2: '    ' })
+    expect(blank).toMatchObject({ received: [{ fullText: '', truncated: false }], skipped: 0 })
+  })
+
+  it('does not flag a complete body at the byte limit as partial', async () => {
+    const valid = 'Mail'.padStart(limit)
+    const complete = await collectParts(part('PLAIN', limit), { 1: valid })
+    expect(complete.received).toMatchObject([{ fullText: 'Mail', truncated: false }])
+  })
+
+  it('only tolerates an unfinished escape at the byte limit when more bytes were declared', async () => {
+    const cut = 'Mail=E'.padStart(limit)
+    const damaged = await collectParts(part('PLAIN', limit, 'QUOTED-PRINTABLE'), { 1: cut })
+    expect(damaged).toMatchObject({ received: [], skipped: 1 })
+    const partial = await collectParts(part('PLAIN', limit + 1, 'QUOTED-PRINTABLE'), { 1: cut })
+    expect(partial.received).toMatchObject([{ fullText: 'Mail', truncated: true }])
+  })
+
+  it('does not infer a completely blank message from a capped prefix', async () => {
+    const blank = await collectParts(part('PLAIN', limit + 1), { 1: ' '.repeat(limit) })
+    expect(blank).toMatchObject({ received: [], skipped: 1 })
   })
 })
 

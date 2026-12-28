@@ -6,6 +6,7 @@ import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
+import { readReducedMotion } from '../../ui/reduced-motion'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { EmptyResult, FileChangeList } from './FileChanges'
 import { PlanCard, type PlanActions } from './PlanCard'
@@ -115,7 +116,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
     }
     const rows = planRows.current
     planRows.current = new Map()
-    if (rows.size === 0 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    if (rows.size === 0 || readReducedMotion(root)) return
     root.querySelectorAll<HTMLElement>('.teamwork-node').forEach((node, index) => {
       const from = rows.get(node.dataset['taskId'] ?? '')
       if (!from) return

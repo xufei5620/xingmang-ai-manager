@@ -1,7 +1,7 @@
 import type { BrowserWindow } from 'electron'
 import type { AccountWorkGate } from '../account-work-gate'
 import { BillingRejection } from '../billing-rejection'
-import { openSubscriptionCheckout, openTopupCheckout, type BillingPaymentWindow } from '../billing-checkout'
+import { openSubscriptionCheckout, openTopupCheckout, resolveTopupReceipt, type BillingPaymentWindow } from '../billing-checkout'
 import { isRecord } from '../input-guards'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import {
@@ -14,6 +14,7 @@ import {
   NewApiAuthenticationError, NewApiNetworkError,
   type NewApiSubscriptionCheckout, type NewApiSubscriptionPaymentProvider, type NewApiTopupInfo, type NewApiTopupPaymentMethod, type PaymentOrderProgress,
 } from '../new-api-client'
+import { resolvePaymentQrMethod } from '../payment-qr-page'
 import { requestDiagnosticsOf } from '../request-diagnostics'
 import { subscriptionPaymentType, withoutHiddenPaymentMethods } from '../payment-methods-off'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
@@ -42,6 +43,7 @@ export interface BillingAdapterOptions extends BillingReadObservers {
   assertReady(): void
   accountWork: Pick<AccountWorkGate, 'run'>
   paymentWindow: BillingPaymentWindow & Pick<PaymentWindowController, 'close' | 'isOpen'>
+    & Partial<Pick<PaymentWindowController, 'hasPendingQrCheck'>>
   invoicePortalWindow?: Pick<InvoicePortalWindowController, 'open'>
   hiddenPaymentMethods?(): Promise<readonly string[]>
   parent?(): BrowserWindow | undefined
@@ -246,7 +248,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   let windowOwner: object | null = null
   function mutate<T>(work: (lease: BillingLease) => Promise<T>, checkout = false) {
     return run(async lease => {
-      if (writing || (checkout && ((pending && !pending.closed) || paymentWindow.isOpen()))) {
+      // 码已到期也可能已付款。不能让新订单顶掉这次还在途的查单。
+      if (writing || (checkout && ((pending && !pending.closed) || paymentWindow.isOpen() || paymentWindow.hasPendingQrCheck?.()))) {
         rejectBilling('BACKEND_GUARD_BLOCKED')
       }
       const token = writing = {}
@@ -402,13 +405,16 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       const priced = !byStripe && (lease.siteId === 'xm' || (method.currency === 'CNY' && info.creditMultiplier !== undefined
         && parsed.amount < (info.creditUnknownFrom ?? Infinity)))
       const quoted = price && priced ? { amount: price.payableAmount, currency: 'CNY' } : null
+      // 扫码页和付款弹窗说的到账、赠送是同一份。
+      const receipt = resolveTopupReceipt(parsed.amount, method.type, info)
       return openOrder(lease, attempt, checkout, {
         kind: 'topup', methodType: method.type, methodName: method.name,
         payable: checkoutPayable(checkout),
         topupAmount: parsed.amount,
         creditedUsd: byStripe || parsed.amount >= (info.creditUnknownFrom ?? Infinity) ? null : info.creditMultiplier === undefined ? parsed.amount : Math.round(parsed.amount * info.creditMultiplier * 100) / 100,
+        ...(!byStripe && receipt.bonusUsd !== undefined && { bonusUsd: receipt.bonusUsd }),
         planId: null, planTitle: null,
-      }, quoted, () => openTopupCheckout(checkout, paymentWindow, options.parent?.()))
+      }, quoted, () => openTopupCheckout(checkout, paymentWindow, options.parent?.(), receipt))
     }, true),
     closePaymentWindow,
     listTopupOrders: (query?: unknown) => run(async lease => {
@@ -496,7 +502,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         kind: 'subscription', methodType: method.type, methodName: method.name,
         payable: checkoutPayable(checkout),
         topupAmount: null, creditedUsd: null, planId: plan.id, planTitle: plan.title || null,
-      }, { amount: plan.priceAmount, currency: plan.currency.toUpperCase() }, () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.()))
+      }, { amount: plan.priceAmount, currency: plan.currency.toUpperCase() }, () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.(), { method: resolvePaymentQrMethod(method.type) }))
     }, true),
     purchaseWithBalance: (input: unknown) => mutate(async lease => {
       if (!capabilities(lease.siteId).supportsSubscriptionBalancePurchase) rejectBilling('UNSUPPORTED')

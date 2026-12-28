@@ -300,6 +300,9 @@ export type CompanionDomainEvent =
 
 export interface CompanionDomainService {
   getOverview(): Reply<CompanionOverview>
+  /** 只存「描述 Bot 的任务」里的字。没点生成时不建 Bot，也不调用 AI。 */
+  getRequestDraft(): Reply<string | null>
+  saveRequestDraft(input: { readonly text: string }): Reply<null>
   getCompanion(input: Target): Reply<CompanionDetail>
 
   /** 加一个现成的。只建卡片，不用 AI。邮件助手由邮件应用自己管，不走这里。 */
@@ -328,7 +331,8 @@ export interface CompanionDomainService {
   printDraft(input: { readonly draftId: string }): Reply<null>
   /** 停下试运行，配置和上一次满意的结果都留着。正在生成配置的用 discardDraft。 */
   stopDraft(input: { readonly draftId: string }): Reply<CompanionDraft>
-  discardDraft(input: { readonly draftId: string }): Reply<null>
+  /** 点生成后又改过或清空了输入框时，重读当前草稿，不能用旧配置里的原话盖掉它。 */
+  discardDraft(input: { readonly draftId: string }): Reply<null | { readonly useSavedRequest: true }>
 
   updateSettings(input: Target & {
     readonly schedule?: CompanionSchedule

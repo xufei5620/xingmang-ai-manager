@@ -10,7 +10,7 @@ import { AiLogo, Bird, FrequencyMenu, Notice, SettingRow, SiteRows, TimeStepper 
 import { BotScene, type PerchedBird } from './BotScene'
 import { avatars, formatFileSize, limits, resolveSteps, resolveTrialReadiness, summarizeFiles, type BirdPose } from './bot-state'
 import { ResultCard } from './ResultCard'
-import type { BotsActions, DraftChange, SuggestedKind } from './types'
+import type { BotsActions, DraftChange, RequestDraft, SuggestedKind } from './types'
 
 const describeBirds = (['owl', 'crane', 'pink'] as const).map((avatar): PerchedBird => ({ id: avatar, avatar, pose: 'rest', name: '', tone: 'quiet', statusLabel: '' }))
 
@@ -19,6 +19,7 @@ function resolveDescribeScale(avatar: CompanionAvatar): number {
 }
 
 interface DescribePageProps {
+  requestDraft?: RequestDraft
   failed: CompanionDraft | null
   request?: string
   suggestedKinds: ReadonlyArray<SuggestedKind>
@@ -26,7 +27,7 @@ interface DescribePageProps {
   actions: BotsActions
 }
 
-function DescribePage({ failed, request, suggestedKinds, voiceButton, actions }: DescribePageProps) {
+function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, requestDraft }: DescribePageProps) {
   return (
     <ScrollArea>
       <div className="bots-describe-page">
@@ -34,7 +35,7 @@ function DescribePage({ failed, request, suggestedKinds, voiceButton, actions }:
         <div className="bots-own">
           <h1>新建 Bot</h1>
           {failed && <Notice tone="failed" icon="triangle-alert" title="没有生成配置" detail={failed.failureMessage ?? '请稍后重试。'} />}
-          <DescribeBox key={failed?.draftId} initialRequest={failed?.request ?? request} voiceButton={voiceButton} onDescribe={actions.onDescribe} />
+          <DescribeBox key={failed?.draftId} initialRequest={request} failedRequest={failed?.request} voiceButton={voiceButton} onDescribe={actions.onDescribe} requestDraft={requestDraft} />
           {suggestedKinds.length > 0 && <><h2 className="bots-heading spacious">推荐模板</h2><SuggestedBots kinds={suggestedKinds} onAdd={actions.onAddSuggested} /></>}
         </div>
       </div>
@@ -196,6 +197,7 @@ function Review({ draft, actions }: { draft: CompanionDraft; actions: BotsAction
 const pageTitles: Readonly<Record<CompanionDraft['phase'], string>> = { writing: '', configuring: '确认配置', trying: '试运行', reviewing: '确认结果', failed: '确认配置' }
 
 interface BotCreateProps {
+  requestDraft?: RequestDraft
   draft: CompanionDraft | null
   request?: string
   suggestedKinds: ReadonlyArray<SuggestedKind>
@@ -204,9 +206,9 @@ interface BotCreateProps {
 }
 
 /** 新建：说一句话，写成一张工牌；权限由客户自己点开；试运行满意了再启用。 */
-export function BotCreate({ draft, request, suggestedKinds, voiceButton, actions }: BotCreateProps) {
+export function BotCreate({ draft, request, suggestedKinds, voiceButton, actions, requestDraft }: BotCreateProps) {
   if (draft === null || (draft.phase === 'failed' && draft.failedAt === 'writing')) {
-    return <DescribePage failed={draft} request={request} suggestedKinds={suggestedKinds} voiceButton={voiceButton} actions={actions} />
+    return <DescribePage failed={draft} request={request} suggestedKinds={suggestedKinds} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} />
   }
   return (
     <ScrollArea>
