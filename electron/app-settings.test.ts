@@ -1,8 +1,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  AppSettingsStore,
   defaultAppSettings,
   mergeAppSettings,
   normalizeAppSettings,
@@ -1009,6 +1011,101 @@ describe('UI and window preferences', () => {
 })
 
 describe('startup settings normalization', () => {
+  it.each([
+    ['incomplete JSON', '{"version":2,"crashReporting":f', undefined],
+    ['empty files', '', ''],
+    ['a newer primary', JSON.stringify({ ...settings({ largeText: true, uiScale: '110' }), version: 3 }), undefined],
+    ['a newer primary and an old backup', '{"version":3}', JSON.stringify(settings())],
+    ['a damaged primary and an old backup', '{', JSON.stringify(settings({ problemReportingNoticeShown: true }))],
+    ['an unreadable backup alone', undefined, '{'],
+    ['an old backup alone', undefined, JSON.stringify(settings())],
+  ])('keeps %s untouched at startup and when recording a notice', async (_name, primary, backup) => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    if (primary !== undefined) fs.writeFileSync(filePath, primary)
+    if (backup !== undefined) fs.writeFileSync(filePath + '.bak', backup)
+    const snapshot = () => fs.readdirSync(path.dirname(filePath)).map((name) => [name, fs.readFileSync(path.join(path.dirname(filePath), name), 'utf8')])
+    const before = snapshot()
+    expect((await store.normalize()).written).toBe(false)
+    expect(store.read().crashReporting).toBe(false)
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    await expect(store.update({ version: 2, windowState: null })).rejects.toThrow()
+    await expect(store.setOfficialProvider('codex', true)).rejects.toThrow()
+    expect(snapshot()).toEqual(before)
+  })
+
+  it('never rewrites unreadable settings from defaults and resumes after the primary is repaired', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    await fc.assert(fc.asyncProperty(fc.string({ maxLength: 48 }), async (tail) => {
+      const broken = '{"version":2,"workspace":' + JSON.stringify(tail)
+      fs.writeFileSync(filePath, broken)
+      await expect(store.update({ version: 2, largeText: true })).rejects.toThrow()
+      await expect(store.write(settings())).rejects.toThrow()
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(broken)
+      expect(fs.existsSync(filePath + '.bak')).toBe(false)
+    }), { numRuns: 12 })
+    fs.writeFileSync(filePath, JSON.stringify(settings({ largeText: true })))
+    expect(store.read().crashReporting).toBeUndefined()
+    await store.update({ version: 2, problemReportingNoticeShown: true })
+    expect(store.read()).toEqual(settings({ largeText: true, problemReportingNoticeShown: true }))
+  })
+
+  it('refuses to restore a stale backup on a temporary primary read failure', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const primary = JSON.stringify(settings({ crashReporting: false, largeText: true }))
+    const backup = JSON.stringify(settings())
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', backup)
+    vi.spyOn(fs, 'readSync').mockImplementationOnce(() => { throw new Error('busy') })
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(primary)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+  })
+
+  it('does not let automatic text size or tray updates restore an old reporting choice', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const backup = JSON.stringify(settings({ problemReportingNoticeShown: true }))
+    fs.writeFileSync(filePath, '{')
+    fs.writeFileSync(filePath + '.bak', backup)
+    await expect(store.update({ version: 2, largeText: true })).rejects.toThrow()
+    await expect(store.update({ version: 2, trayHintShown: true })).rejects.toThrow()
+    expect(store.read().crashReporting).toBe(false)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+  })
+
+  it('keeps both files when the primary cannot be verified for backup during a notice write', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const primary = JSON.stringify(settings({ crashReporting: false }))
+    const backup = JSON.stringify(settings())
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', backup)
+    const originalWrite = fs.promises.open.bind(fs.promises)
+    vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await originalWrite(...args)
+      vi.spyOn(fs, 'readSync').mockImplementationOnce(() => { throw new Error('busy') })
+      return handle
+    })
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(primary)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+  })
+
+  it('does not acknowledge the notice over a changed privacy decision during replacement', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    await store.write(settings())
+    const changed = JSON.stringify(settings({ crashReporting: false }))
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true }, {
+      beforeReplace: () => { fs.writeFileSync(filePath, changed) },
+    })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(changed)
+  })
+
   it('writes once when the file is missing and leaves an already-normalized file untouched', async () => {
     const filePath = temporarySettingsPath()
     const first = await normalizeAppSettings(filePath, 'D:\\Workspace')

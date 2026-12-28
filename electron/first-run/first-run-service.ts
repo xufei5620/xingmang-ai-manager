@@ -4,8 +4,6 @@ import { isActiveProviderId } from '../catalog'
 import type { DiskSpaceReading } from '../disk-space'
 import { isInstallCancelledError } from '../install-cancellation'
 import type { InstallFailureReason, InstallFailureStep } from '../install-failure-codes'
-import { classifyNetworkFailure, networkFailureCode } from '../network-failure'
-import { npmFailureReasonFor } from '../npm-failure-reasons'
 import { buildProblemCode } from '../problem-reports/codes'
 import type { FirstRunArtifacts } from './artifacts'
 import {
@@ -18,7 +16,7 @@ import {
 } from './default-tool'
 import { dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest } from './dispatch'
 import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
-import { classifyInstallFailure, installFailureMessages, measureDiskShortage, restartMessage } from './install-failure'
+import { classifyInstallFailure, installFailureMessages, measureDiskShortage, resolveInstallFailureReason, restartMessage } from './install-failure'
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { FirstRunUnsentStore, UnsentMessage } from './unsent-store'
@@ -160,34 +158,17 @@ function resolveInstallProblemCode(
   providerId: string,
   progress: FirstRunInstallProgress['step'] | 'check',
   kind: FirstRunInstallFailureKind,
-  error?: unknown,
+  reason: InstallFailureReason,
 ): string | undefined {
   const target = providerId === builtinDefaultProviderId ? 'deepseek' : providerId
   if (target !== 'deepseek' && !isActiveProviderId(target)) return
-  if (progress === 'cancelling' || isInstallCancelledError(error) || kind === 'elevation-declined' || kind === 'unknown') return
-
-  let reason: InstallFailureReason = 'unknown'
-  if (kind === 'disk-space') reason = 'disk-full'
-  else if (kind === 'integrity-or-trust') reason = 'integrity'
-  else {
-    const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
-    const code = networkFailureCode(error) ?? npmFailureReasonFor(raw.slice(0, 4000))?.code
-    if (kind === 'network') {
-      const network = classifyNetworkFailure(error)
-      if (network === 'timeout') reason = 'timeout'
-      else if (network === 'dns' || network === 'offline' || code === 'ECONNREFUSED' || code === 'ERR_CONNECTION_REFUSED') reason = 'unreachable'
-      // refused 还包括握手失败，只有明确的中断才给 cut。
-      else if (code && ['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE',
-        'ERR_CONNECTION_RESET', 'ERR_CONNECTION_CLOSED', 'ERR_CONNECTION_ABORTED'].includes(code)) reason = 'interrupted'
-    } else if (code === 'EPERM' || code === 'EACCES') reason = 'permission'
-    else if (code === 'EBUSY' || code === 'ETXTBSY') reason = 'busy'
-  }
+  if (!progress || progress === 'cancelling' || kind === 'elevation-declined' || kind === 'unknown') return
 
   let step: InstallFailureStep
   if (progress === 'check' || progress === 'configure') step = progress
   else if (reason === 'integrity') step = 'verify'
-  else if (progress === 'download' || progress === 'official-download' || reason === 'interrupted' || reason === 'unreachable'
-    || (reason === 'timeout' && progress !== 'install')) step = 'download'
+  // 运行环境的下载和系统安装共用 runtime 进度，网络故障发生在取安装包时。
+  else if (progress === 'download' || progress === 'official-download' || (progress === 'runtime' && kind === 'network')) step = 'download'
   else if (progress === 'install' || progress === 'runtime') step = 'install'
   else return
   return buildProblemCode({ kind: 'install', target, step, reason }) ?? undefined
@@ -354,7 +335,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     phase: FirstRunInstallPhase,
     customerMessage: string,
     extra: {
-      failureKind?: FirstRunInstallFailureKind; problemCode?: string; retryable?: boolean; actionHint?: UiActionHint
+      failureKind?: FirstRunInstallFailureKind; problemCode?: string; networkTimeout?: true; retryable?: boolean; actionHint?: UiActionHint
       step?: FirstRunInstallState['step']; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace; interrupted?: boolean
       retryPage?: FirstRunInstallState['retryPage']
     } = {},
@@ -364,6 +345,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       providerId,
       phase,
       failureKind: extra.failureKind ?? null,
+      ...(extra.networkTimeout ? { networkTimeout: true } : {}),
       ...(extra.problemCode ? { problemCode: extra.problemCode } : {}),
       requiresElevationConfirmation: waitingElevation,
       elevationPrompt: waitingElevation ? elevationPrompt : null,
@@ -573,7 +555,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
 
   function failInstall(
     target: Session, providerId: string, error: unknown,
-    failure = classifyInstallFailure(error), details: Pick<FirstRunInstallState, 'diskSpace' | 'problemCode'> = {},
+    failure = classifyInstallFailure(error), details: Pick<FirstRunInstallState, 'diskSpace' | 'problemCode' | 'networkTimeout'> = {},
   ): void {
     options.log?.('warn', 'first_run.install_failed', '默认工具未能装好', {
       providerId, kind: failure.restart ? 'needs-restart' : failure.kind, error,
@@ -582,7 +564,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       restartRequired = true
       setInstall(target, buildInstallState(providerId, 'needs-restart', restartMessage))
     } else {
-      setInstall(target, buildInstallState(providerId, 'failed', failure.message ?? installFailureMessages[failure.kind], {
+      const message = details.networkTimeout ? '网络连接超时，请检查网络后重试。' : failure.message ?? installFailureMessages[failure.kind]
+      setInstall(target, buildInstallState(providerId, 'failed', message, {
         failureKind: failure.kind, retryable: failure.retryable ?? true, ...details,
       }))
     }
@@ -704,7 +687,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       if (diskSpace) {
         target.run = null
         setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], {
-          failureKind: 'disk-space', diskSpace, problemCode: resolveInstallProblemCode(providerId, 'check', 'disk-space'),
+          failureKind: 'disk-space', diskSpace, problemCode: resolveInstallProblemCode(providerId, 'check', 'disk-space', 'disk-full'),
         }))
         pausePending(target)
         return
@@ -784,10 +767,13 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       if (!owns()) return
       target.run = null
       // 授权确认、排队和装好后重新读列表时也可能抛错，不能当成安装器在上一步失败了。
-      const problemCode = inInstaller && target.install.phase !== 'queued' && !failure.restart
-        ? resolveInstallProblemCode(providerId, target.install.step, failure.kind, error)
+      const reason = failure.restart ? 'unknown' : resolveInstallFailureReason(failure.kind, error)
+      const problemCode = inInstaller && target.install.phase !== 'queued' && !failure.restart && !isInstallCancelledError(error)
+        ? resolveInstallProblemCode(providerId, target.install.step, failure.kind, reason)
         : undefined
-      failInstall(target, providerId, error, failure, { problemCode, ...(diskSpace ? { diskSpace } : {}) })
+      failInstall(target, providerId, error, failure, {
+        problemCode, ...(reason === 'timeout' ? { networkTimeout: true } : {}), ...(diskSpace ? { diskSpace } : {}),
+      })
     }
   }
 

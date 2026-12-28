@@ -887,7 +887,7 @@ function crashReportingEnabled(): boolean {
     // The fallback is the opt-out, not the default: if the preference cannot
     // be read at all, staying silent is the answer the user cannot object to.
     crashReporting: appValue(
-      () => readAppSettings(path.join(app.getPath('userData'), 'settings.json')).crashReporting,
+      () => new AppSettingsStore(path.join(app.getPath('userData'), 'settings.json')).read().crashReporting,
       false,
     ),
     env: process.env,

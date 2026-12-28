@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import { InstallCancelledError } from '../install-cancellation'
+import { npmDownloadTimedOutReason } from '../npm-failure-reasons'
 import type { FirstRunCustomerProfile, FirstRunProvider } from './default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome } from './dispatch'
 import { createFirstRunService, type FirstRunServiceOptions } from './first-run-service'
-import type { FirstRunInstaller, FirstRunInstallProgress } from './installers'
+import { createCliInstaller, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { FirstRunDomainEvent, FirstRunEnqueuePendingSendInput } from '../ui-bridge/core/first-run-contract'
 
@@ -219,15 +220,58 @@ describe('first run journey', () => {
   })
 
   it.each([
+    'Codex CLI 安装失败：安装前需先在 npm 官方源核对安装清单，此步骤连接失败（错误码 ETIMEDOUT）。请更换网络（如手机热点）后重试。',
+    'ETIMEDOUT',
+    npmDownloadTimedOutReason,
+    'npm error code ERESPONSETIMEOUT',
+  ])('reports a Codex download timeout without claiming files were damaged or cleaned up (%#)', async (message) => {
+    const installer = createCliInstaller({
+      provider: 'codex', needsElevation: async () => false, cancel: () => ({ cancelled: true, reason: null }),
+      installCli: async (provider, target) => {
+        target.send('cli:install-progress', { provider, state: 'output', stage: 'download' })
+        throw new Error(message)
+      },
+    })
+    const { world, state } = createWorld({ installerFor: (id) => id === 'codex' ? installer : null })
+    world.profile = { ...world.profile, explicitDefaultProviderId: 'codex' }
+    await state()
+    const { installState } = await state()
+    expect(world.events).toContainEqual(expect.objectContaining({
+      type: 'install-state-changed', installState: expect.objectContaining({ providerId: 'codex', step: 'download' }),
+    }))
+    expect(installState).toMatchObject({
+      phase: 'failed', providerId: 'codex', failureKind: 'network', problemCode: 'P01-cx-dl-time', retryable: true,
+    })
+    expect(installState.customerMessage).toContain('网络')
+    expect(installState).toHaveProperty('networkTimeout', true)
+    expect(installState.customerMessage).toContain('连接超时')
+    expect(installState.customerMessage).not.toMatch(/不完整|清理|ETIMEDOUT|npm/)
+    expect(world.events).toContainEqual(expect.objectContaining({ type: 'install-state-changed', installState }))
+  })
+
+  it.each([
     ['dsh', 'download', new Error('ECONNRESET private-registry'), 'P01-ds-dl-cut'],
     ['dsh', 'download', new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }), 'P01-ds-dl-cut'],
     ['codex', 'download', new Error('net::ERR_CONNECTION_RESET'), 'P01-cx-dl-cut'],
     ['codex', 'download', new Error('getaddrinfo ENOTFOUND private-registry'), 'P01-cx-dl-net'],
     ['codex', 'download', new Error('ETIMEDOUT'), 'P01-cx-dl-time'],
+    ['codex', 'download', new Error('下载的文件未通过校验，已丢弃（错误码 EINTEGRITY）', { cause: new Error('ETIMEDOUT') }), 'P01-cx-vf-hash'],
     ['codex', 'install', new Error('EINTEGRITY private-file'), 'P01-cx-vf-hash'],
     ['claude', 'install', new Error('EPERM private-file'), 'P01-cc-in-perm'],
     ['claude', 'install', new Error('EBUSY private-file'), 'P01-cc-in-busy'],
     ['claude', 'configure', new Error('ENOSPC private-file'), 'P01-cc-cf-disk'],
+    ['claude', 'install', { stderr: 'npm error code EPERM private-file' }, 'P01-cc-in-perm'],
+    ['claude', 'install', new Error('安装未完成', { cause: new Error('EACCES private-file') }), 'P01-cc-in-perm'],
+    ['codex', 'install', new Error('安装未完成', { cause: { stderr: 'EBUSY private-file' } }), 'P01-cx-in-busy'],
+    ['codex', 'install', { stderr: 'npm error code ETXTBSY private-file' }, 'P01-cx-in-busy'],
+    ['codex', 'download', { stderr: 'npm error code ETIMEDOUT private-file' }, 'P01-cx-dl-time'],
+    ['codex', 'download', new Error('安装未完成', { cause: { stderr: 'ENOTFOUND private-host' } }), 'P01-cx-dl-net'],
+    ['codex', 'download', new Error('安装未完成', { cause: { stderr: 'net::ERR_CONNECTION_RESET private-host' } }), 'P01-cx-dl-cut'],
+    ['codex', 'download', new TypeError('fetch failed', { cause: new Error('ECONNRESET private-host') }), 'P01-cx-dl-cut'],
+    ['codex', 'install', new Error('ECONNRESET'), 'P01-cx-in-cut'],
+    ['dsh', 'configure', new Error('EPERM', { cause: { code: 'EBUSY' } }), 'P01-ds-cf-perm'],
+    ['codex', 'download', new Error('npm 官方源：下载源出错（错误码 E503）', { cause: { code: 'ETIMEDOUT' } }), 'P01-cx-dl-unk'],
+    ['claude', 'install', new Error('文件被占用', { cause: { code: 'EPERM' } }), 'P01-cc-in-busy'],
   ] as const)('uses the same short problem code in events and snapshots for %s at %s (%#)', async (providerId, step, error, problemCode) => {
     const { world, service, state } = createWorld()
     world.profile = { ...world.profile, explicitDefaultProviderId: providerId }
@@ -241,6 +285,39 @@ describe('first run journey', () => {
     expect(world.events).toContainEqual(expect.objectContaining({ type: 'install-state-changed', installState }))
     expect((await service.retryDefaultToolInstall()).ok).toBe(true)
     expect((await state()).installState).not.toHaveProperty('problemCode')
+  })
+
+  it('keeps the outer network error ahead of an earlier timeout in the cause', async () => {
+    const { world, state } = createWorld()
+    await state()
+    world.installs[0].progress({ phase: 'installing-tool', step: 'download' })
+    world.installs[0].done.reject(new Error('ECONNRESET', { cause: { code: 'ETIMEDOUT' } }))
+    await settle()
+    const { installState } = await state()
+    expect(installState).toMatchObject({ failureKind: 'network', problemCode: 'P01-ds-dl-cut' })
+    expect(installState).not.toHaveProperty('networkTimeout')
+    expect(installState.customerMessage).not.toContain('超时')
+  })
+
+  it('does not attribute a runtime network failure to running the system installer', async () => {
+    const { world, state } = createWorld()
+    await state()
+    world.installs[0].progress({ phase: 'installing-runtime', step: 'runtime' })
+    world.installs[0].done.reject(new Error('Node.js 自动安装失败：下载安装包时网络不通。请检查网络后点击「重试」。'))
+    await settle()
+    expect((await state()).installState).toMatchObject({ failureKind: 'network', problemCode: 'P01-ds-dl-unk' })
+  })
+
+  it.each(['ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EINTEGRITY'])('does not guess an unreported install step from %s', async (message) => {
+    const { world, state } = createWorld()
+    await state()
+    world.installs[0].progress({ phase: 'installing-tool' })
+    world.installs[0].done.reject(new Error(message))
+    await settle()
+    const { installState } = await state()
+    expect(installState.phase).toBe('failed')
+    expect(installState).not.toHaveProperty('problemCode')
+    if (message === 'ETIMEDOUT') expect(installState.customerMessage).toContain('连接超时')
   })
 
   it.each([

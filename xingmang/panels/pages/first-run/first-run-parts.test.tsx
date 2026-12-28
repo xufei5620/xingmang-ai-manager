@@ -46,6 +46,18 @@ describe('install bar', () => {
     expect(renderConversation({ install: view, message: { text: '周报', attachments: [], failure: 'network' } })).not.toContain(view.problemCode)
   })
 
+  it('shows connection timeouts with retry and network checks on the home bar and waiting card', () => {
+    const view = { status: 'failed', failure: 'network', networkTimeout: true, percent: null, problemCode: 'P01-cx-dl-time' } as const
+    const installActions = { ...actions, onCheckNetwork: nothing }
+    const codex = { id: 'codex', name: 'Codex', logo: 'openai' } as const
+    const bar = renderToStaticMarkup(<InstallBar target={codex} view={view} platform="windows" actions={installActions} />)
+    const card = renderConversation({ target: codex, install: view, installActions })
+    for (const html of [bar, card]) {
+      for (const text of ['连接超时', '重试', '检测网络', view.problemCode, 'aria-label="复制问题编号"']) expect(html).toContain(text)
+      expect(html).not.toMatch(/网络连接中断|安装文件不完整|已清理/)
+    }
+  })
+
   it('keeps the copy action hidden when an older host returns only the failure reason', () => {
     const view = { status: 'failed', failure: 'network', percent: null } as const
     const bar = renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={actions} />)

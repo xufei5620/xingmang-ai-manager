@@ -1,6 +1,9 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
-import type { AppSettings, AppSettingsUpdate } from '../../app-settings'
+import { AppSettingsStore, type AppSettings, type AppSettingsUpdate } from '../../app-settings'
 import type { PlatformPreferences, PlatformSystemState } from '../../platform/contract'
 import { settingsDomain, uiSettingKeys } from '../../ui-bridge/domains/settings'
 import { createSettingsRuntime } from './settings'
@@ -88,6 +91,46 @@ function createFixture(options: { stored?: Partial<AppSettings>; site?: 'xm' | '
 }
 
 describe('settings domain', () => {
+  it('marks unreadable error reporting unavailable and never accepts a notice from an older backup', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-reporting-settings-'))
+    try {
+      const filePath = path.join(directory, 'settings.json')
+      const store = new AppSettingsStore(filePath)
+      const f = createFixture({ service: { readStoredConfig: () => store.read(), updateStoredConfig: (update) => store.update(update) } })
+      await store.update({ version: 2, problemReportingNoticeShown: true })
+      await store.update({ version: 2, crashReporting: false })
+      fs.writeFileSync(filePath, '{')
+      await expect(f.service.getSettings()).resolves.toMatchObject({
+        ok: true, data: { settings: { sendErrorReports: false }, unavailable: expect.arrayContaining(['sendErrorReports']) },
+      })
+      await expect(f.service.updateSettings({ problemReportingNoticeShown: true })).resolves.toMatchObject({
+        ok: false, error: { code: 'SAVE_FAILED' },
+      })
+      expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps local settings usable when platform preferences become unreadable', async () => {
+    const f = createFixture()
+    vi.spyOn(f.platform, 'getState').mockImplementation(() => { throw new Error('malformed preferences') })
+    await expect(f.service.getSettings()).resolves.toMatchObject({
+      ok: true, data: { unavailable: expect.arrayContaining(['shareUsageStatistics']), settings: { shareUsageStatistics: false } },
+    })
+    await expect(f.messages!.read()).resolves.toMatchObject([{ key: 'sending:errors' }])
+    await expect(f.service.updateSettings({ sendErrorReports: false })).resolves.toMatchObject({
+      ok: true, data: { settings: { sendErrorReports: false } },
+    })
+  })
+
+  it.each(['sendErrorReports', 'shareUsageStatistics'] as const)('does not confirm %s if the saved value cannot be verified', async (key) => {
+    const f = createFixture()
+    f.updateStoredConfig.mockResolvedValue(f.environment.systemService.readStoredConfig())
+    f.platform.setPrivacyPreference.mockResolvedValue(f.platform.getState())
+    await expect(f.service.updateSettings({ [key]: false })).resolves.toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+  })
+
   it('tells the message centre when a tool has something to say or a switch changed', async () => {
     const f = createFixture()
     const seen = vi.fn()

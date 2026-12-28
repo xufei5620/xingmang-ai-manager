@@ -5,6 +5,7 @@ import { administratorRequiredMessage, classifyInstallFailure, describeDiskSpace
 describe('classifyInstallFailure', () => {
   it.each([
     ['network', new Error('npm 官方源：无法解析下载源地址（错误码 ENOTFOUND）')],
+    ['network', new Error('Claude Code 安装失败：安装前需先在 npm 官方源核对安装清单，此步骤连接失败。请更换网络（如手机热点）后重试。')],
     ['network', new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } })],
     ['network', new Error('Node.js 自动安装失败：下载安装包时网络不通。请检查网络后点击「重试」。')],
     ['elevation-declined', new Error(`Node.js 自动安装失败：${windowsElevationCancelledMessage('Node.js ', 'administrator')}`)],
@@ -15,6 +16,7 @@ describe('classifyInstallFailure', () => {
     ['antivirus-or-permission', Object.assign(new Error('rename'), { code: 'EPERM' })],
     ['antivirus-or-permission', new Error('DeepSeek Harness 主程序校验失败，请重新安装')],
     ['integrity-or-trust', new Error('DeepSeek Harness 官方安装包校验失败，已停止安装')],
+    ['integrity-or-trust', new Error('DeepSeek Harness 安装清单发生变化，已停止安装', { cause: new Error('ETIMEDOUT') })],
     ['integrity-or-trust', new Error('Node.js 自动安装失败：下载的安装包未通过校验，已删除。')],
     ['unknown', new Error('something else')],
     ['unknown', null],

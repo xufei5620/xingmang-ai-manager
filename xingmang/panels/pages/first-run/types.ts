@@ -29,6 +29,7 @@ export type InstallView =
   | {
       status: 'failed'
       failure: InstallFailure
+      networkTimeout?: true
       percent: number | null
       disk?: InstallDiskSpace
       problemCode?: string

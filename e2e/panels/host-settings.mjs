@@ -181,12 +181,17 @@ function installFakeBridge() {
           getSettings: async () => ok(snapshot),
           updateSettings: record('updateSettings', async (input) => {
             await new Promise((resolve) => setTimeout(resolve, 60))
-            if (setup.saveFails) return fail('SAVE_FAILED', '设置未能保存，请稍后重试。')
+            if (setup.saveFails) return fail('SAVE_FAILED', setup.saveFailureMessage ?? '设置未能保存，请稍后重试。')
             if (input.problemReportingNoticeShown === true) {
               setSnapshot({ ...snapshot, problemReportingNoticeShown: true })
               return ok(snapshot)
             }
             setSnapshot({ ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: 'hardwareAcceleration' in input && !input.hardwareAcceleration ? ['hardwareAcceleration'] : [] })
+            if (setup.delayReportReply && 'sendErrorReports' in input) {
+              const saved = snapshot
+              await new Promise((resolve) => { release = resolve })
+              return ok(saved)
+            }
             return ok(snapshot)
           }),
           saveInstructions: record('saveInstructions', async ({ text }) => { setSnapshot({ ...snapshot, instructions: text }); return ok(snapshot) }),
@@ -748,7 +753,7 @@ export default function register({ check, open, visit }) {
     assert.equal(await errors.getAttribute('aria-checked'), 'false')
     await errors.click()
     await privacy.getByText('问题自动上报', { exact: true }).waitFor()
-    // 开关先改变画面，写完才通知外壳。弹窗还在时说明隐藏着，不能把“看不见”当作已经移除。
+    // 弹窗还在时说明隐藏着，不能把“看不见”当作已经移除。
     const reminder = page.locator('.xm-problem-notice')
     await reminder.waitFor({ state: 'attached' })
     assert.equal(await reminder.isVisible(), false)
@@ -759,6 +764,90 @@ export default function register({ check, open, visit }) {
     await reminder.waitFor({ state: 'detached' })
     assert.equal(await problemNotice(page).count(), 0)
     assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: true }], [{ shareUsageStatistics: false }]])
+  })
+
+  async function reopenPrivacy(page) {
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    await settings(page).getByRole('button', { name: '数据隐私', exact: true }).click()
+  }
+
+  for (const [key, label] of [['sendErrorReports', '自动发送错误报告'], ['shareUsageStatistics', '匿名使用统计']]) {
+    check(`privacy save keeps ${key} unconfirmed until the write finishes, even after reopening`, async (page) => {
+      await openSettings(page, { held: 'updateSettings' }, '数据隐私')
+      const privacy = settings(page)
+      const toggle = privacy.getByRole('switch', { name: label })
+      await toggle.click()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+      assert.equal(await toggle.isDisabled(), true)
+      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
+      await privacy.getByText('正在保存隐私设置').waitFor()
+      await privacy.getByRole('button', { name: '关闭', exact: true }).click()
+      await reopenPrivacy(page)
+      await privacy.getByText('正在保存隐私设置').waitFor()
+      assert.equal(await toggle.isDisabled(), true)
+      await toggle.evaluate((button) => button.click())
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ [key]: false }]])
+      await page.evaluate(() => window.fakeHost.release())
+      await privacy.getByText('问题自动上报已关闭').waitFor()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+      assert.equal(await toggle.isEnabled(), true)
+    })
+
+    check(`privacy save warns if ${key} fails after the settings have closed`, async (page) => {
+      await openSettings(page, { held: 'updateSettings', saveFails: true }, '数据隐私')
+      const privacy = settings(page)
+      const toggle = privacy.getByRole('switch', { name: label })
+      await toggle.click()
+      await privacy.getByRole('button', { name: '关闭', exact: true }).click()
+      await privacy.waitFor({ state: 'detached' })
+      await page.evaluate(() => window.fakeHost.release())
+      await page.getByRole('status').getByText(`“${label}”未能保存`).waitFor()
+      await reopenPrivacy(page)
+      await privacy.getByText('问题自动上报', { exact: true }).waitFor()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+      assert.equal(await toggle.isEnabled(), true)
+      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
+    })
+
+    check(`privacy save hides unreadable ${key} and explains the pause`, async (page) => {
+      await openSettings(page, { unavailable: [key], privacy: { [key]: false } }, '数据隐私')
+      const privacy = settings(page)
+      await privacy.getByText('隐私', { exact: true }).waitFor()
+      assert.equal(await privacy.getByRole('switch', { name: label }).count(), 0)
+      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
+      await privacy.getByText('设置恢复前不会自动发送问题报告。').waitFor()
+    })
+  }
+
+  check('privacy save ignores a late reply after the other switch has already changed', async (page) => {
+    await openSettings(page, { delayReportReply: true }, '数据隐私')
+    const privacy = settings(page)
+    const errors = privacy.getByRole('switch', { name: '自动发送错误报告' })
+    const usage = privacy.getByRole('switch', { name: '匿名使用统计' })
+    await errors.click()
+    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.sendErrorReports)
+    await usage.click()
+    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.shareUsageStatistics)
+    assert.equal(await privacy.getByText('正在保存隐私设置').count(), 1)
+    await page.evaluate(() => window.fakeHost.release())
+    await privacy.getByText('问题自动上报已关闭').waitFor()
+    for (const toggle of [errors, usage]) {
+      assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+      assert.equal(await toggle.isEnabled(), true)
+    }
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: false }], [{ shareUsageStatistics: false }]])
+  })
+
+  check('privacy save keeps a specific warning when the host cannot confirm the write', async (page) => {
+    const warning = '“自动发送错误报告”未能确认保存，请重新检查'
+    await openSettings(page, { saveFails: true, saveFailureMessage: warning }, '数据隐私')
+    const errors = settings(page).getByRole('switch', { name: '自动发送错误报告' })
+    await errors.click()
+    await page.locator('.xm-toast').waitFor()
+    assert.equal(await page.locator('.xm-toast').innerText(), warning)
+    await settings(page).getByText('问题自动上报', { exact: true }).waitFor()
+    assert.equal(await errors.getAttribute('aria-checked'), 'true')
   })
 
   check('a sign-in problem copies its short code and offers a manual fallback', async (page) => {

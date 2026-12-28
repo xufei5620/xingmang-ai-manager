@@ -1,5 +1,5 @@
 import type { AccountDomainService, AccountLoginError, AccountLoginOutcome, AccountSessionSnapshot } from '../../../core/account-contract'
-import { buildPasswordMismatchError, deriveUsernameFromEmail, offlineFailureMessage } from '../../pages/login/login-state'
+import { buildPasswordMismatchError, deriveUsernameFromEmail, requestFailureMessage } from '../../pages/login/login-state'
 import type { LoginActionResult, LoginErrorState, LoginPageProps, LoginSite } from '../../pages/login/types'
 
 export interface LoginActionsOptions {
@@ -19,7 +19,7 @@ export function describeFailure({ code, customerMessage, actionHint, problemCode
   switch (code) {
     // 连不上不是客户填错了，不标红，填好的和存好的密码都留着。
     case 'NETWORK_ERROR':
-      return { error: { ...error, message: offlineFailureMessage, highlightBox: false } }
+      return { error: { ...error, message: customerMessage || requestFailureMessage, highlightBox: false } }
     case 'SERVER_ERROR':
     case 'BUSY':
     case 'ACCOUNT_SWITCHED':
@@ -72,6 +72,9 @@ export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn
         })
         if (result.ok) return settleLogin(result.data)
         if (result.error.code !== 'INVALID_CREDENTIALS') return describeFailure(result.error, 'pwd')
+        if (result.error.storedCredentialUnavailable) {
+          return { error: { message: result.error.customerMessage, field: 'pwd', highlightBox: false }, clearSavedPassword: true, focusField: 'pwd' }
+        }
         const { problemCode } = result.error
         return payload.useSavedPassword
           ? { error: { message: '已保存的密码不正确，请重新输入', field: 'pwd', problemCode }, clearSavedPassword: true, focusField: 'pwd' }

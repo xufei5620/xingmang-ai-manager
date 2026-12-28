@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import type { AccountDomainService, AccountSessionSnapshot } from '../../../core/index'
 import { ReloginDialog } from '../../app/ReloginDialog'
-import { offlineFailureMessage } from '../../pages/login/login-state'
 import { restartAppLabel } from './login-actions'
 
 export interface HostReloginProps {
@@ -29,7 +28,7 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
     else if (!result.ok) {
       const { code, customerMessage, actionHint, problemCode } = result.error
       setError({
-        message: code === 'INVALID_CREDENTIALS' ? '密码错误' : code === 'NETWORK_ERROR' ? offlineFailureMessage : customerMessage,
+        message: code === 'INVALID_CREDENTIALS' ? '密码错误' : customerMessage,
         problemCode,
         restartNeeded: actionHint === 'restart-app',
       })

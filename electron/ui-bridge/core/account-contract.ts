@@ -314,6 +314,8 @@ export type AccountDomainEvent =
     }
 
 export interface AccountLoginError extends UiDomainError<AccountErrorCode> {
+  /** 本机没读到当前账号的登录信息，还没有向服务提交密码。 */
+  readonly storedCredentialUnavailable?: true
   /** 主进程按固定表生成的可复制短编号，不含原始错误或账号信息。 */
   readonly problemCode?: string
 }

@@ -36,6 +36,16 @@ describe('reading the install state', () => {
     expect(describeStage('cancelling')).toBe('已取消，正在等待系统安装结束')
   })
 
+  it('uses only a host timeout flag for the network timeout wording', () => {
+    const failed = installState({ phase: 'failed', failureKind: 'network', retryable: true, networkTimeout: true })
+    const view = readInstallView(failed, false)
+    expect(view).toMatchObject({ status: 'failed', failure: 'network', networkTimeout: true })
+    expect(describeInstall(view!, 'Codex', 'windows').title).toContain('连接超时')
+    const older = installState({ phase: 'failed', failureKind: 'network', problemCode: 'P01-cx-dl-time', customerMessage: 'ETIMEDOUT 连接超时' })
+    expect(describeInstall(readInstallView(older, false)!, 'Codex', 'windows').title).toBe('网络连接中断')
+    expect(readInstallView({ ...failed, phase: 'ready' }, false)).toEqual({ status: 'ready' })
+  })
+
   it('shows a percentage only when the main process really has one', () => {
     expect(readInstallView(installState({}), false)).toEqual({ status: 'installing', stage: 'download', percent: null })
     expect(readInstallView(installState({ progressPercent: Number.NaN }), false)).toMatchObject({ percent: null })

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import './problem-code.css'
 
@@ -10,6 +10,8 @@ function isShortCode(code: string): boolean {
 }
 
 function CopyCode({ code }: { code: string }) {
+  const codeId = useId()
+  const codeText = useRef<HTMLSpanElement>(null)
   const [state, setState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle')
 
   useEffect(() => {
@@ -26,13 +28,16 @@ function CopyCode({ code }: { code: string }) {
       setState('copied')
     } catch {
       setState('failed')
+      // 用键盘或点图标时，浏览器不会选中编号。等待期间焦点移走了就不再改选区。
+      const text = codeText.current
+      if (text && text.parentElement === document.activeElement) window.getSelection()?.selectAllChildren(text)
     }
   }
 
   return (
     <span className="xm-problem-code">
-      <button type="button" aria-label="复制问题编号" title="复制问题编号" onClick={() => void copy()}>
-        <span>{code}</span>
+      <button type="button" aria-label="复制问题编号" aria-describedby={codeId} title="复制问题编号" onClick={() => void copy()}>
+        <span id={codeId} ref={codeText}>{code}</span>
         <Icon name={state === 'copied' ? 'check' : 'copy'} size={14} />
       </button>
       <span role="status">{state === 'failed' ? '复制失败，请手动复制' : state === 'copied' ? '已复制' : null}</span>

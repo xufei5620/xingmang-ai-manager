@@ -84,6 +84,8 @@ export interface FirstRunInstallState {
   readonly providerId: string | null
   readonly phase: FirstRunInstallPhase
   readonly failureKind: FirstRunInstallFailureKind | null
+  /** 仅在安装器确认连接超时时给。没有问题编号也能说清超时。 */
+  readonly networkTimeout?: true
   /** 仅在主进程能确定这次安装失败的编号时提供，界面不从提示语推断。 */
   readonly problemCode?: string
   readonly requiresElevationConfirmation: boolean

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { ApiKeysPage } from './ApiKeysPage'
-import { DataPage, type DataDialog } from './DataPage'
+import { DataPage } from './DataPage'
 import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
 import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
@@ -44,7 +44,7 @@ function drawControl(state: DesktopControlState): string {
 
 const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
 
-function drawData(change: { onReadLicenses?: () => Promise<{ ok: true; text: string }>; initialDialog?: DataDialog; usageUnavailable?: boolean; shareUsageStatistics?: boolean; sendErrorReports?: boolean }): string {
+function drawData(change: Partial<Parameters<typeof DataPage>[0]>): string {
   return renderToStaticMarkup(<DataPage storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} {...change} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
 }
 
@@ -63,6 +63,30 @@ describe('settings pages', () => {
     expect(html).toContain('暂时读不到匿名使用统计设置')
     expect(html).not.toContain('aria-label="匿名使用统计"')
     expect(html).toContain('aria-label="自动发送错误报告"')
+  })
+
+  it('never shows a fallback value as a readable error reporting preference', () => {
+    for (const usageUnavailable of [false, true]) {
+      const html = drawData({ reportsUnavailable: true, usageUnavailable, sendErrorReports: false, shareUsageStatistics: true })
+      expect(html).not.toContain('aria-label="自动发送错误报告"')
+      expect(html.includes('aria-label="匿名使用统计"')).toBe(!usageUnavailable)
+      expect(html).toContain('暂时读不到')
+      expect(html).toContain('设置恢复前不会自动发送问题报告。')
+      expect(html).not.toContain('问题自动上报已关闭')
+    }
+  })
+
+  it.each(['sendErrorReports', 'shareUsageStatistics'] as const)('waits for confirmation before saying reporting is off while saving %s', (key) => {
+    const html = drawData({ savingPrivacy: [key] })
+    expect(html).toContain('正在保存隐私设置')
+    expect(html).not.toContain('问题自动上报已关闭')
+  })
+
+  it('shows the progress of a readable switch even if the other one is unavailable', () => {
+    const html = drawData({ usageUnavailable: true, savingPrivacy: ['sendErrorReports'] })
+    expect(html).toContain('正在保存')
+    expect(html).toContain('暂时读不到匿名使用统计设置')
+    expect(html).toContain('设置恢复前不会自动发送问题报告。')
   })
 
   it('offers the open source licenses only when they can be read, and never through a dead dialog', () => {

@@ -64,7 +64,7 @@ function toActionResult(result: UiResult<unknown, string>): SettingsActionResult
 
 function DataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast }: HostSettingsProps<'deviceData' | 'settings' | 'storage'>) {
   const { deviceData } = domains
-  const { data: settings, retry: retrySettings, change } = useSettings(domains.settings, showToast)
+  const { data: settings, retry: retrySettings, change, savingPrivacy } = useSettings(domains.settings, showToast)
   const loadUsage = useCallback(() => deviceData.getStorageUsage(), [deviceData])
   const loadBackups = useCallback(() => deviceData.listBackups(), [deviceData])
   const usage = useLoaded<UiStorageUsage, string>(loadUsage)
@@ -114,6 +114,8 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
       backupLimit={listed?.limit ?? 0}
       sendErrorReports={sendErrorReports}
       shareUsageStatistics={shareUsageStatistics}
+      savingPrivacy={savingPrivacy}
+      reportsUnavailable={settings.value.unavailable.includes('sendErrorReports')}
       usageUnavailable={settings.value.unavailable.includes('shareUsageStatistics')}
       onCleanUp={cleanUp}
       onPrivacyChange={change}

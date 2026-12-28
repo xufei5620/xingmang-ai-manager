@@ -647,6 +647,12 @@ describe('main process application protocol', () => {
 })
 
 describe('main process hang reports', () => {
+  it('uses the current settings store privacy decision even before startup normalization', () => {
+    const { source } = mainSource()
+    const body = moduleFunction(source, 'crashReportingEnabled').getText(source)
+    expect(body).toContain("new AppSettingsStore(path.join(app.getPath('userData'), 'settings.json')).read().crashReporting")
+  })
+
   // 卡住时上报卡在哪（hang-report.ts）：跟着「自动发送错误报告」开关走、只在抽中的那部分打开里抓、一次打开各报一回。
   it('asks the renderer where it is stuck only when sampled, switched on and not asked yet', () => {
     const { source } = mainSource()
