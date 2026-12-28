@@ -160,6 +160,13 @@ jobs:
           # every test it reached passing. Dealt from the table re-measured on
           # twelve green main / main-PR runs from 2026-12-24, each sixth plans
           # at 7.3 minutes and the same twelve runs replay to 5.3 to 9.5.
+          #
+          # Dealt to a seventh on 2026-12-28: the 1.0 suites had brought the
+          # suite to 1,906 files and some 63 runner-minutes, the sixth runner
+          # took 13.4 and 15.6 minutes on #2752 and was then killed at 15 with
+          # every test it reached passing. Dealt from the table re-measured on
+          # those three rounds, each seventh plans at 9 minutes and the same
+          # rounds replay to 7.8 to 10.2.
           - shard: vitest-1
             command: npm run test:vitest:1
             timeout: 15
@@ -182,6 +189,10 @@ jobs:
             electron: true
           - shard: vitest-6
             command: npm run test:vitest:6
+            timeout: 15
+            electron: true
+          - shard: vitest-7
+            command: npm run test:vitest:7
             timeout: 15
             electron: true
           # The node --test half of `npm test`, one runner for the build and
@@ -235,7 +246,7 @@ jobs:
           # test:v2's vitest half and test:canvas need no runner of their own:
           # vitest keeps every file whose path contains one of its arguments,
           # so the `src` in test:vitest already takes in src/renderer-v2 and
-          # canvas-v2/src, and the six shards above run all of them. A
+          # canvas-v2/src, and the seven shards above run all of them. A
           # renderer-v2 shard here ran its 152 files a second time until #1066.
           #
           # The fixture browser-checks, cut in three. app-check.mjs is two
@@ -793,7 +804,7 @@ jobs:
   # The vitest half of `npm test`, which macos-test used to run in front of
   # everything else it does. On the four green runs of 2026-12-26 it took 17 to
   # 18 of that job's ~31 minutes, and that job was the pipeline's wall clock.
-  # Dealt to three runners by scripts/vitest-shards.mjs like the Windows sixths,
+  # Dealt to three runners by scripts/vitest-shards.mjs like the Windows sevenths,
   # it needs nothing that is built first, so it starts right after `changes`
   # while macos-test waits for the Orca bundle. The shards are a partition of
   # the very files the whole command runs; ci-workflow-config.test.cjs pins

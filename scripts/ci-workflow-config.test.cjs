@@ -439,7 +439,7 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   assert.equal(scripts['test:windows'], undefined,
     'test:windows became a duplicate of npm test and must stay deleted')
 
-  for (const [script, count] of [['test:vitest', 6]]) {
+  for (const [script, count] of [['test:vitest', 7]]) {
     for (let index = 1; index <= count; index += 1) {
       assert.ok(shardCommands.includes(`npm run ${script}:${index}`), `the matrix must dispatch ${script}:${index}`)
     }
@@ -447,15 +447,16 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
       `${script} declares a shard the matrix never dispatches`)
   }
 
-  // The vitest sixths are the same command plus the flag that selects the
-  // sixth, so the suite, its serialisation and its 30s timeout cannot drift
+  // The vitest sevenths are the same command plus the flag that selects the
+  // seventh, so the suite, its serialisation and its 30s timeout cannot drift
   // between them.
-  assert.equal(scripts['test:vitest:1'], 'npm run test:vitest -- --shard=1/6')
-  assert.equal(scripts['test:vitest:2'], 'npm run test:vitest -- --shard=2/6')
-  assert.equal(scripts['test:vitest:3'], 'npm run test:vitest -- --shard=3/6')
-  assert.equal(scripts['test:vitest:4'], 'npm run test:vitest -- --shard=4/6')
-  assert.equal(scripts['test:vitest:5'], 'npm run test:vitest -- --shard=5/6')
-  assert.equal(scripts['test:vitest:6'], 'npm run test:vitest -- --shard=6/6')
+  assert.equal(scripts['test:vitest:1'], 'npm run test:vitest -- --shard=1/7')
+  assert.equal(scripts['test:vitest:2'], 'npm run test:vitest -- --shard=2/7')
+  assert.equal(scripts['test:vitest:3'], 'npm run test:vitest -- --shard=3/7')
+  assert.equal(scripts['test:vitest:4'], 'npm run test:vitest -- --shard=4/7')
+  assert.equal(scripts['test:vitest:5'], 'npm run test:vitest -- --shard=5/7')
+  assert.equal(scripts['test:vitest:6'], 'npm run test:vitest -- --shard=6/7')
+  assert.equal(scripts['test:vitest:7'], 'npm run test:vitest -- --shard=7/7')
 
   // quality.yml runs test:v2:browser whole nowhere (the release gates run it
   // whole after npm test). The two suites that bring a Vite cacheDir of their own get
@@ -624,8 +625,8 @@ test('the vitest shards deal every file to one shard and the slow suites apart',
   assert.match(vitestConfigSource, /import \{ dealTestFiles \} from '\.\/scripts\/vitest-shards\.mjs'/)
   assert.match(vitestConfigSource, /sequence: \{ sequencer: MeasuredShardSequencer \}/)
 
-  // The files test:vitest resolves: every *.test.ts(x) under electron/, src/
-  // and canvas-v2/src/, which is what its three projects include.
+  // The files test:vitest resolves: every *.test.ts(x) under electron/, src/,
+  // canvas-v2/src/ and xingmang/panels/, which is what its projects include.
   function testFiles(directory) {
     return fs.readdirSync(path.join(root, directory), { withFileTypes: true }).flatMap((entry) => {
       const relative = `${directory}/${entry.name}`
@@ -633,7 +634,7 @@ test('the vitest shards deal every file to one shard and the slow suites apart',
       return /\.test\.tsx?$/.test(entry.name) ? [relative] : []
     })
   }
-  const files = ['electron', 'src', 'canvas-v2/src'].flatMap(testFiles).sort()
+  const files = ['electron', 'src', 'canvas-v2/src', 'xingmang/panels'].flatMap(testFiles).sort()
   assert.ok(files.length > 500, 'the walk must still find the vitest suites')
 
   // A renamed or deleted suite must not leave a weight behind that no longer
@@ -847,9 +848,9 @@ test('each platform runs every vitest file once, through npm test or its shards'
   assertVitestRunCovers('test:vitest', 'test:canvas')
   assert.equal(packageJson.scripts.test.split('&&')[0].trim(), 'npm run test:vitest')
 
-  // Each platform runs the whole of test:vitest: Windows as the six shards the
+  // Each platform runs the whole of test:vitest: Windows as the seven shards the
   // split test above pins, Linux in one piece, macOS as three shards.
-  for (let index = 1; index <= 6; index += 1) {
+  for (let index = 1; index <= 7; index += 1) {
     assert.ok(windowsShardCommands().includes(`npm run test:vitest:${index}`), `Windows must dispatch test:vitest:${index}`)
   }
   assert.equal(runSteps('linux-vitest').filter((command) => /\bvitest\b/.test(command)).join(), 'npm run test:vitest')

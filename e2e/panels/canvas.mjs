@@ -518,7 +518,8 @@ export default function register({ check, open, visit }) {
     const first = await shown()
     assert.ok(first < 80)
     for (let step = 0; step < 30 && await shown() < 80; step += 1) {
-      await page.locator('.canvas-more-below').evaluate((mark) => mark.scrollIntoView())
+      // 数完到滚之间最后一页可能正好出来，那条记号就没了，不能等它。
+      await page.evaluate(() => document.querySelector('.canvas-more-below')?.scrollIntoView())
       await page.waitForTimeout(50)
     }
     assert.equal(await shown(), 80)
