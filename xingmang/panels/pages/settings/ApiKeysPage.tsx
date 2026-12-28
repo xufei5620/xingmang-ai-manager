@@ -15,6 +15,7 @@ export interface AccessKeySummary {
   tail: string
   /** 没读到就不给。 */
   usedLabel?: string
+  usedAmount?: number | null
   remainingLabel?: string
   enabled: boolean
   /** 不能用的原因，不给写“已停用”。 */
@@ -40,6 +41,7 @@ interface ApiKeysPageProps extends AccessKeyHandlers {
   onDisable?(id: string): Promise<SettingsActionResult>
   quota?: {
     sessionRevision: number
+    rules?: { readonly unit: number | null; readonly historical: boolean }
     save(request: KeyQuota & { entryId: string; sessionRevision: number }): Promise<SettingsActionResult>
   }
   onDelete(id: string): Promise<SettingsActionResult>
@@ -160,6 +162,8 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
         <KeyQuotaDialog
           name={editing.name}
           current={describeKey(editing)}
+          rules={quota.rules}
+          usedAmount={editing.usedAmount}
           onSave={(value) => quota.save({ entryId: dialog.id, sessionRevision: dialog.sessionRevision, ...value })}
           onClose={() => setDialog(undefined)}
         />

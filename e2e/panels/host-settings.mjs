@@ -141,7 +141,7 @@ function installFakeBridge() {
           subscribe: listen('deviceData'),
         },
         access: {
-          list: async () => ok({ entries, sessionRevision: 1, incomplete: false, canEnable: true }),
+          list: async () => ok({ entries, sessionRevision: 1, incomplete: false, canEnable: true, quotaRules: setup.quotaRules ?? { unit: 500000, historical: false } }),
           changeQuota: record('changeQuota', async ({ entryId, remainingAmount, unlimited }) => {
             setEntries(entries.map((item) => item.entryId === entryId ? { ...item, remainingAmount, unlimited } : item))
             return ok({ outcome: setup.exhaustedKey ? 'needs-enable' : 'saved' })
@@ -615,6 +615,14 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '保存' }).click()
     await dialog.getByText('请输入大于 0 的美元金额').waitFor()
     assert.deepEqual(await called(page, 'changeQuota'), [])
+    await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('0.0000001')
+    await dialog.getByText(/金额过小/).waitFor()
+    await dialog.getByRole('button', { name: '保存' }).click()
+    assert.deepEqual(await called(page, 'changeQuota'), [])
+    await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('1000000001')
+    await dialog.getByText('剩余额度不能超过 10 亿美元').waitFor()
+    await dialog.getByRole('button', { name: '保存' }).click()
+    assert.deepEqual(await called(page, 'changeQuota'), [])
     await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('2.25')
     await dialog.getByRole('button', { name: '保存' }).click()
     await page.getByText('额度已改，还没启用').waitFor()
@@ -622,6 +630,25 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '启用 Codex（自动创建）' }).waitFor()
     assert.deepEqual(await called(page, 'changeQuota'), [[{ entryId: '1', sessionRevision: 1, unlimited: false, remainingAmount: 2.25 }]])
     assert.deepEqual(await called(page, 'enableAccess'), [])
+  })
+
+  check('historical API key edits account for usage and reject fractional overflow without sending changes', async (page) => {
+    await openSettings(page, { quotaRules: { historical: true, unit: 1 } }, 'API Key')
+    await settings(page).getByRole('button', { name: '更多 编辑器' }).click()
+    await page.getByRole('menuitem', { name: '改额度' }).click()
+    const dialog = page.getByRole('dialog', { name: '改额度' })
+    const amount = dialog.getByRole('textbox', { name: '新的剩余额度（美元）' })
+    await amount.fill('0.000000001')
+    await dialog.getByText('金额最多支持 8 位小数').waitFor()
+    await amount.press('Enter')
+    await amount.fill('999999999999')
+    await dialog.getByText('已用金额与剩余额度之和须小于 1 万亿美元', { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '保存' }).click()
+    assert.deepEqual(await called(page, 'changeQuota'), [])
+    await amount.fill('0.00000001')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'changeQuota'), [[{ entryId: '1', sessionRevision: 1, unlimited: false, remainingAmount: 1e-8 }]])
   })
 
   check('an API key is created, copied and tested without ever being shown', async (page) => {

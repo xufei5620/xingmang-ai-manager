@@ -1,10 +1,10 @@
 import { clipboard } from 'electron'
-import { accountKeyAmount, accountKeyQuota } from '../../account-key-quota'
+import { accountKeyAmount, accountKeyQuota, resolveHistoricalKeyTotal } from '../../account-key-quota'
 import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
 import { accountKeyNameMaxBytes, cliCatalog, accountKeyNameTooLongMessage, managedCliKeyProfiles, providerIds, utf8Length, type ProviderId } from '../../catalog'
 import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
 import type { NewApiAccountKey } from '../../new-api-client'
-import type { RelayBackendClient } from '../../relay-backend'
+import { KeyQuotaReadError, type RelayBackendClient } from '../../relay-backend'
 import { createSensitiveClipboard } from '../../sensitive-clipboard'
 import type {
   AccessDomainService,
@@ -197,7 +197,15 @@ export function createAccessRuntime(
           client.getBalance().then((balance) => balance.quotaPerUnit, () => null),
         ])
         account.assertCurrent()
-        return { sessionRevision: account.sessionRevision, entries: entries.map((entry) => toAccessEntry(entry, quotaPerUnit)), incomplete, canEnable: client.enableKey !== undefined }
+        const historical = client.getActiveSiteId?.() === 'solov-api'
+        const unit = historical ? 1 : quotaPerUnit
+        return {
+          sessionRevision: account.sessionRevision,
+          entries: entries.map((entry) => toAccessEntry(entry, unit)),
+          incomplete,
+          canEnable: client.enableKey !== undefined,
+          quotaRules: { unit, historical },
+        }
       }),
       listModelScopes: () => settle('scopes', new AccessError('UNAVAILABLE', '暂时无法读取可用模型，请稍后重试', true), async () => {
         const account = requireAccount()
@@ -238,23 +246,37 @@ export function createAccessRuntime(
         try {
           // 不用刚打开列表时的换算比例。历史账号的额度本来就是美元。
           const siteId = client.getActiveSiteId?.() ?? 'solov'
+          // new-api 的 maxTokenQuota 按十亿美元乘以当次的换算比例计算。
+          if (siteId === 'solov' && !unlimited && remainingAmount !== null && remainingAmount > 1_000_000_000) {
+            throw new AccessError('REFUSED', '剩余额度不能超过 10 亿美元')
+          }
           const ratio = siteId === 'solov-api' || unlimited ? 1 : await client.getBalance().then((balance) => balance.quotaPerUnit, () => null)
           account.assertCurrent()
           if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) throw new AccessError('UNAVAILABLE', '暂时无法换算额度，请稍后重试', true)
+          if (siteId === 'solov-api' && !unlimited && resolveHistoricalKeyTotal(remainingAmount ?? 0, 0) === null) {
+            throw new AccessError('REFUSED', '金额须小于一万亿美元，最多填写 8 位小数')
+          }
           let remainQuota: number
           try {
             remainQuota = accountKeyQuota(remainingAmount ?? 0, ratio, siteId, unlimited)
           } catch {
             throw new AccessError('REFUSED', '请填写大于 0 且在可用范围内的金额')
           }
+          let notify = true
           try {
             const outcome = await client.changeKeyQuota({ id: Number(entryId), remainQuota, unlimitedQuota: unlimited }, account.assertCurrent)
             account.assertCurrent()
             if (outcome === 'refused') throw new AccessError('REFUSED', '未能安全修改这把 API Key 的额度，请刷新列表后核对')
             if (outcome === 'unconfirmed') throw new AccessError('UNCONFIRMED', '未能确认额度是否已改，请查看列表后再决定是否重试')
             return { outcome }
+          } catch (error) {
+            if (!(error instanceof KeyQuotaReadError)) throw error
+            notify = false
+            account.assertCurrent()
+            runtimeLog.exception('account', 'access-change-quota', error.cause)
+            throw new AccessError('UNAVAILABLE', error.message, true)
           } finally {
-            account.announce()
+            if (notify) account.announce()
           }
         } finally {
           pendingQuotaChanges.delete(pending)

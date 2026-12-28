@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { NewApiAccountKey } from '../../new-api-client'
+import { KeyQuotaReadError } from '../../relay-backend'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { accessDomain } from '../../ui-bridge/domains/access'
 import { createAccessRuntime, readMaskedTail } from './access'
@@ -56,6 +57,44 @@ function createFixture({ keys = [accountKey()], cached = [] as unknown[], backen
 
 describe('access domain', () => {
   const change = { entryId: '11', sessionRevision: 3, remainingAmount: 2.25, unlimited: false }
+
+  it('distinguishes a failed preflight from an uncertain write on both sites', async () => {
+    for (const site of ['solov', 'solov-api']) {
+      const error = new Error('offline')
+      const changeKeyQuota = vi.fn(async () => { throw new KeyQuotaReadError(error) })
+      const f = createFixture({ backend: { changeKeyQuota, getActiveSiteId: () => site } })
+      const result = await f.service.changeQuota(change)
+      expect(result).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE', retryable: true, customerMessage: expect.stringContaining('尚未修改') } })
+      expect(JSON.stringify(result)).not.toContain(error.message)
+      expect(f.exception).toHaveBeenCalledWith('account', 'access-change-quota', error)
+      expect(changeKeyQuota).toHaveBeenCalledOnce()
+      expect(f.events).not.toHaveBeenCalled()
+    }
+  })
+
+  it('reports quota rules from the existing balance read and rejects invalid historical precision before a write', async () => {
+    const xm = createFixture()
+    await expect(xm.service.list()).resolves.toMatchObject({ ok: true, data: { quotaRules: { unit: 500_000, historical: false } } })
+    expect(xm.client.getBalance).toHaveBeenCalledOnce()
+    const changeKeyQuota = vi.fn(async () => 'saved')
+    const history = createFixture({ backend: { getActiveSiteId: () => 'solov-api', changeKeyQuota } })
+    await expect(history.service.list()).resolves.toMatchObject({ ok: true, data: { quotaRules: { unit: 1, historical: true } } })
+    for (const remainingAmount of [1e12, 0.000000001, 1.000000001]) {
+      await expect(history.service.changeQuota({ ...change, remainingAmount })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED' } })
+    }
+    expect(changeKeyQuota).not.toHaveBeenCalled()
+  })
+
+  it('limits only the current site to its maximum dollar allowance', async () => {
+    const changeKeyQuota = vi.fn(async () => 'saved')
+    const xm = createFixture({ backend: { changeKeyQuota } })
+    const historical = createFixture({ backend: { getActiveSiteId: () => 'solov-api', changeKeyQuota } })
+    const large = { ...change, remainingAmount: 1_000_000_001 }
+    await expect(xm.service.changeQuota(large)).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED' } })
+    expect(changeKeyQuota).not.toHaveBeenCalled()
+    await expect(historical.service.changeQuota(large)).resolves.toMatchObject({ ok: true })
+    await expect(xm.service.changeQuota({ ...large, remainingAmount: 1_000_000_000 })).resolves.toMatchObject({ ok: true })
+  })
 
   it('lists remaining dollars separately from spending, unlimited and unknown amounts', async () => {
     const keys = [
@@ -141,6 +180,7 @@ describe('access domain', () => {
       incomplete: false,
       sessionRevision: 3,
       canEnable: true,
+      quotaRules: { unit: 500_000, historical: false },
     } })
     expect(JSON.stringify(result)).not.toContain('sk-')
   })

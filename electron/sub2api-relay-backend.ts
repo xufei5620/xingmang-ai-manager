@@ -1,4 +1,4 @@
-import type { RelayBackendCapabilities, RelayBackendClient } from './relay-backend'
+import { KeyQuotaReadError, type RelayBackendCapabilities, type RelayBackendClient } from './relay-backend'
 import type {
   NewApiAccountKeyCreateInput, NewApiAccountProfile, NewApiAccountProfileDetail,
   NewApiCliKeyResult, NewApiProvisionCliKeyInput,
@@ -10,7 +10,7 @@ import type {
 import { usageDateRange } from './usage-date-range'
 import { parseUsageBillingSource } from './usage-pricing-parser'
 import { sub2ApiManagedCliKeyProfiles } from './catalog'
-import { managedKeyQuotaExhaustedMessage, sub2ApiManagedKeyStoppedMessage } from './account-key-quota'
+import { managedKeyQuotaExhaustedMessage, resolveHistoricalKeyTotal, sub2ApiManagedKeyStoppedMessage } from './account-key-quota'
 import { summarizeKeySecret } from './key-secret-summary'
 import { sub2ApiAnnouncementNotice } from './sub2api-announcements'
 import { isRealmRecord, parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
@@ -559,14 +559,19 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       const { remainQuota, unlimitedQuota } = input
       const id = String(input.id)
       const scope = capture()
-      const read = () => call(scope, (saved, abort) => native.getKey(saved, id, abort, 'require-quota')).catch(() => null)
+      const read = () => call(scope, (saved, abort) => native.getKey(saved, id, abort, 'require-quota'))
       assertAccount()
-      const before = await read()
+      const before = await read().catch((cause: unknown) => {
+        assertAccount()
+        if (cause instanceof RealmAccountError && cause.code === 'PROTOCOL') return null
+        if (cause instanceof RealmAccountError && ['NETWORK', 'TIMEOUT', 'UNAVAILABLE'].includes(cause.code)) throw new KeyQuotaReadError(cause)
+        throw cause
+      })
       assertAccount()
       if (!before || before.quotaUsed === undefined) return 'refused'
       // quota 和 quota_used 都是 decimal(20,8)。有限额舍入到 0 在本站会变成不限。
-      const quota = unlimitedQuota ? 0 : Number((before.quotaUsed + remainQuota).toFixed(8))
-      if (quota >= 1e12 || (!unlimitedQuota && Number((quota - before.quotaUsed).toFixed(8)) !== remainQuota)) return 'refused'
+      const quota = unlimitedQuota ? 0 : resolveHistoricalKeyTotal(remainQuota, before.quotaUsed)
+      if (quota === null) return 'refused'
       const exhausted = before.status === 'quota_exhausted'
       let submitted = false
       try {
@@ -584,7 +589,7 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       }
       assertAccount()
       if (!submitted) return 'refused'
-      const after = await read()
+      const after = await read().catch(() => null)
       assertAccount()
       if (!after || after.quota !== quota) return 'unconfirmed'
       if (!exhausted || after.status === 'inactive' || after.status === 'expired') return 'saved'

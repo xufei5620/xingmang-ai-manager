@@ -31,6 +31,8 @@ export interface UiAccessList {
   readonly incomplete: boolean
   /** 停用、到期的能不能在这里重新启用。 */
   readonly canEnable: boolean
+  /** 仅作输入提示，保存时主进程会按当前账号重新核对。 */
+  readonly quotaRules?: { readonly unit: number | null; readonly historical: boolean }
 }
 
 export interface UiChangeQuotaInput {

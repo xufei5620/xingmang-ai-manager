@@ -28,11 +28,9 @@
 // which backend produced a value. A backend-neutral vocabulary for every
 // field is a larger refactor nothing has needed yet. That reuse makes this
 // file's type imports circular with new-api-client.ts's own `import type` of
-// RelayBackendClient/RelayBackendCapabilities (see that file). Both sides
-// import only *types*, which TypeScript erases completely at compile time --
-// there is no runtime require() cycle, and interface declarations (unlike
-// const/class) have no temporal-dead-zone ordering constraint, so this is
-// safe.
+// RelayBackendClient/RelayBackendCapabilities. Keep the imports below
+// type-only so the clients can share KeyQuotaReadError without introducing
+// a runtime require() cycle.
 
 import type {
   NewApiAccountKeyCreateInput,
@@ -184,6 +182,14 @@ export interface KeyQuotaChangeInput {
 }
 
 export type KeyQuotaChangeResult = 'saved' | 'enabled' | 'needs-enable' | 'unconfirmed' | 'refused'
+
+/** 仅用于写入前未能读取的情况。发出写请求后，即便读取失败也不能提示直接重试。 */
+export class KeyQuotaReadError extends Error {
+  constructor(cause: unknown) {
+    super('暂时无法读取额度，尚未修改，请稍后重试', { cause })
+    this.name = 'KeyQuotaReadError'
+  }
+}
 
 /**
  * The subset of a relay backend's account client that today's real callers

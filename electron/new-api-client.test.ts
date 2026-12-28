@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BillingRejection } from './billing-rejection'
+import { KeyQuotaReadError } from './relay-backend'
 import {
   buildCliKeyName,
   computeBalanceDisplay,
@@ -3290,6 +3291,96 @@ describe('changeKeyQuota', () => {
       .map(([url, init]) => [new URL(String(url)).search, JSON.parse(String(init?.body))])
     return { fetchImpl, change: client.changeKeyQuota!, writes }
   }
+
+  it('keeps pre-write network failures distinguishable from an uncertain PUT, with the cause for diagnostics', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    const failure = new Error('read failed')
+    fetchImpl.mockRejectedValueOnce(failure).mockResolvedValueOnce(failureResponse('unavailable', 503))
+    const error = await change(input, vi.fn()).catch((cause: unknown) => cause)
+    expect(error).toHaveProperty('cause', failure)
+    expect(error).toBeInstanceOf(KeyQuotaReadError)
+    await expect(change(input, vi.fn())).rejects.toMatchObject({ cause: { reason: 'serviceUnavailable' } })
+    expect(writes()).toEqual([])
+  })
+
+  it('allows the pre-write GET to refresh once while never retrying a PUT', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockResolvedValueOnce(reply({ access_token: 'refreshed' }))
+      .mockResolvedValueOnce(reply(record)).mockResolvedValueOnce(refreshRejectedResponse())
+    await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST', 'GET', 'PUT'])
+    expect(writes()).toHaveLength(1)
+  })
+
+  it('preserves the network failure when a pre-write 401 needs a refresh but cannot reach the service', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    const failure = new NewApiNetworkError('offline')
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockRejectedValueOnce(failure)
+    await expect(change(input, vi.fn())).rejects.toMatchObject({ name: 'KeyQuotaReadError', cause: failure })
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST'])
+    expect(writes()).toEqual([])
+  })
+
+  it('refuses a missing success flag or an explicit rejection before writing', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ data: record })).mockResolvedValueOnce(failureResponse('refused'))
+    await expect(change(input, vi.fn())).resolves.toBe('refused')
+    await expect(change(input, vi.fn())).resolves.toBe('refused')
+    expect(writes()).toEqual([])
+  })
+
+  it.each([1, 125])('confirms an exact concurrent spend of %i units without sending the usage counter back', async (spent) => {
+    const { fetchImpl, change, writes } = await prepare()
+    const before = { ...record, status: 1, used_quota: 500 }
+    for (const data of [before, {}, { ...before, remain_quota: 125 - spent, used_quota: 500 + spent }]) {
+      fetchImpl.mockResolvedValueOnce(reply(data))
+    }
+    await expect(change(input, vi.fn())).resolves.toBe('saved')
+    expect(writes()).toEqual([['', { ...fields, id: 42, remain_quota: 125, unlimited_quota: false }]])
+  })
+
+  it('never enables or reports recovery when verified concurrent usage leaves no quota', async () => {
+    for (const status of [1, 4]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, used_quota: 0 }, {}, { ...record, status, used_quota: 125 }]) fetchImpl.mockResolvedValueOnce(reply(data))
+      await expect(change(input, vi.fn())).resolves.toBe('saved')
+      expect(writes()).toHaveLength(1)
+    }
+  })
+
+  it('requires matching units, owner, overwrite fields and valid counters before accepting a reduced balance', async () => {
+    for (const patch of [{ used_quota: undefined }, { used_quota: '105' }, { used_quota: 104 }, { used_quota: 106 },
+      { used_quota: 95 }, { remain_quota: 130 }, { remain_quota: -1, used_quota: 226 }, { unlimited_quota: true },
+      { user_id: 99 }, { id: 99 }, { group: 'different' }, { status: 9 }, { model_limits: null }]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, used_quota: 100 }, {}, { ...record, remain_quota: 120, used_quota: 105, ...patch }]) {
+        fetchImpl.mockResolvedValueOnce(reply(data))
+      }
+      await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+      expect(writes()).toHaveLength(1)
+    }
+  })
+
+  it('does not invent the initial usage counter or round an unsafe counter into an exact spend', async () => {
+    for (const used_quota of [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, used_quota }, {}, { ...record, remain_quota: 124, used_quota: (used_quota ?? 0) + 1 }]) {
+        fetchImpl.mockResolvedValueOnce(reply(data))
+      }
+      await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+      expect(writes()).toHaveLength(1)
+    }
+  })
+
+  it('requires proof of additional spending between the quota and enable readbacks', async () => {
+    for (const used_quota of [102, 103]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, used_quota: 100 }, {}, { ...updated, used_quota: 102 }, {},
+        { ...updated, status: 1, used_quota, remain_quota: 124 }]) fetchImpl.mockResolvedValueOnce(reply(data))
+      await expect(change(input, vi.fn())).resolves.toBe(used_quota === 103 ? 'enabled' : 'needs-enable')
+      expect(writes()).toHaveLength(2)
+    }
+  })
 
   it('preserves the latest overwrite fields verbatim and verifies each write before reporting recovery', async () => {
     const { fetchImpl, change, writes } = await prepare()

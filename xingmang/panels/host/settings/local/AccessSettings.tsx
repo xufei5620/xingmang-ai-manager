@@ -14,6 +14,7 @@ const daysByLifetime = { forever: null, 30: 30, 90: 90, 365: 365 } as const
 function describeRemaining(amount: number | null, unlimited: boolean): string {
   if (unlimited) return '不限额'
   if (amount === null || !Number.isFinite(amount)) return '剩余额度未读到'
+  if (amount < 0) return amount > -0.01 ? '超出额度不到 $0.01' : `剩余 -$${Math.abs(amount).toFixed(2)}`
   // 很小的余额也要和已用完区分开；用过的几乎都带六位小数，跟「已使用」一样只写到分。
   return amount > 0 && amount < 0.01 ? '剩余不到 $0.01' : `剩余 $${amount.toFixed(2)}`
 }
@@ -24,6 +25,7 @@ export function toAccessSummary({ entryId, name, tail, usedAmount, remainingAmou
     id: entryId,
     name,
     tail,
+    usedAmount,
     usedLabel: usedAmount === null ? undefined : `$${usedAmount.toFixed(2)}`,
     remainingLabel: describeRemaining(remainingAmount, unlimited),
     enabled: status === 'enabled',
@@ -121,7 +123,7 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
       }}
       onReload={retry}
       onCreate={create}
-      quota={list ? { sessionRevision: list.sessionRevision, save: changeQuota } : undefined}
+      quota={list ? { sessionRevision: list.sessionRevision, rules: list.quotaRules, save: changeQuota } : undefined}
       onEnable={list?.canEnable ? (entryId) => act(() => access.enable({ entryId })) : undefined}
       onDelete={(entryId) => act(() => access.remove({ entryId }))}
       onCopySecret={(entryId) => copy(() => access.copyContent({ entryId }), '已复制，1 分钟后从剪贴板清除')}

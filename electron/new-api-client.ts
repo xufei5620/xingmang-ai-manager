@@ -8,6 +8,7 @@ import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, buildAccountKeyNa
 import { resolveChineseServerMessage } from './new-api-messages'
 import { classifyNetworkFailure, isProxyAuthFailure, isServiceUnavailableResponse, networkFailureCode, networkFailureMessages, proxyAuthRequiredMessage, proxyAuthRequiredStatus, type NetworkFailureReason } from './network-failure'
 import type { KeyQuotaChangeInput, KeyQuotaChangeResult, RelayBackendCapabilities, RelayBackendClient, RelayNotice, RelayNoticeBulletin, RelayNoticeBulletinType, RelayNoticeReadMode } from './relay-backend'
+import { KeyQuotaReadError } from './relay-backend'
 import { relaySites } from './relay-sites'
 import { carryRequestDiagnostics, noteRequestDiagnostics, requestDiagnosticsOf, responseDiagnostics, type RequestDiagnostics } from './request-diagnostics'
 import { parseNewApiUsagePricing, parseUsageBillingSource } from './usage-pricing-parser'
@@ -2479,7 +2480,7 @@ function parseMaskedTokenKey(value: unknown): string {
     : ''
 }
 
-// 编辑不能用列表的展示默认值。只取 UpdateToken 会覆盖的字段和恢复判断用的状态，不复制 key。
+// 编辑不能用列表的展示默认值。已用量只供读回核对，缺失时不能假定为零。
 function quotaChangeRecord(data: unknown, id: number, owner: number) {
   if (!isRecord(data) || data.id !== id || (data.user_id !== undefined && data.user_id !== owner)
     || typeof data.status !== 'number' || ![1, 2, 3, 4].includes(data.status)
@@ -2492,10 +2493,25 @@ function quotaChangeRecord(data: unknown, id: number, owner: number) {
     || typeof data.cross_group_retry !== 'boolean') return null
   return {
     id, status: data.status, name: data.name, group: data.group, expired_time: data.expired_time,
+    used_quota: typeof data.used_quota === 'number' && Number.isSafeInteger(data.used_quota) && data.used_quota >= 0 ? data.used_quota : null,
     remain_quota: data.remain_quota, unlimited_quota: data.unlimited_quota,
     model_limits_enabled: data.model_limits_enabled, model_limits: data.model_limits,
     allow_ips: data.allow_ips, cross_group_retry: data.cross_group_retry,
   }
+}
+
+type QuotaChangeRecord = NonNullable<ReturnType<typeof quotaChangeRecord>>
+
+function matchesQuotaReadback(before: QuotaChangeRecord, after: QuotaChangeRecord, remaining: number, unlimited: boolean): boolean {
+  if (after.unlimited_quota !== unlimited || after.name !== before.name || after.group !== before.group
+    || after.expired_time !== before.expired_time || after.allow_ips !== before.allow_ips
+    || after.model_limits_enabled !== before.model_limits_enabled || after.model_limits !== before.model_limits
+    || after.cross_group_retry !== before.cross_group_retry) return false
+  if (unlimited || after.remain_quota === remaining) return true
+  // 写完到读回之间还可能消费。只认已用量刚好增加的那一笔；比较差值，以免合计超出安全整数。
+  return after.remain_quota >= 0 && after.remain_quota < remaining
+    && before.used_quota !== null && after.used_quota !== null
+    && after.used_quota - before.used_quota === remaining - after.remain_quota
 }
 
 export function parseAccountKey(payload: unknown): NewApiAccountKey | null {
@@ -4337,9 +4353,12 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     if (!input || !Number.isSafeInteger(input.id) || input.id <= 0 || typeof input.unlimitedQuota !== 'boolean'
       || !Number.isSafeInteger(input.remainQuota) || (input.unlimitedQuota ? input.remainQuota !== 0 : input.remainQuota <= 0)) return 'refused'
     const { id, remainQuota, unlimitedQuota } = input
+    // 首次读取遇到 401 时，续期在回调外执行。把这段也计入写前读取，读到结果即结束。
+    let readingBeforeWrite = false
     return withReadSession(async (current): Promise<KeyQuotaChangeResult> => {
       const read = async () => {
         const raw = await performRequest(ctx, tokenIdPath(id), { method: 'GET', headers: authHeaders(current) }, '密钥读取')
+        if (raw.ok && isRecord(raw.payload) && raw.payload.success !== true) return null
         return quotaChangeRecord(unwrapEnvelope(raw, '密钥读取', [current.accessToken]), id, current.userId)
       }
       // 只有写入前的读取能走登录续期重试。写入和后续确认都必须就地收口，不能让一次 401 重跑整个操作。
@@ -4352,26 +4371,35 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         return raw.payload.success === true ? 'saved' : 'unconfirmed'
       }
       assertCurrent()
+      readingBeforeWrite = true
       const before = await read()
+      readingBeforeWrite = false
       assertCurrent()
       if (!before) return 'refused'
-      const { status, ...fields } = before
+      const { status, used_quota: _used, ...fields } = before
       const result = await write(tokenCollectionPath, {
         ...fields, remain_quota: unlimitedQuota ? fields.remain_quota : remainQuota, unlimited_quota: unlimitedQuota,
       })
       if (result !== 'saved') return result
       const after = await read().catch(() => null)
       assertCurrent()
-      if (!after || after.unlimited_quota !== unlimitedQuota || (!unlimitedQuota && after.remain_quota !== remainQuota)) return 'unconfirmed'
+      if (!after || !matchesQuotaReadback(before, after, remainQuota, unlimitedQuota)) return 'unconfirmed'
       const expired = (seconds: number) => seconds !== -1 && seconds <= Math.floor(Date.now() / 1000)
+      if (!after.unlimited_quota && after.remain_quota <= 0) return 'saved'
       if (status !== 4 || after.status === 2 || after.status === 3 || expired(fields.expired_time) || expired(after.expired_time)) return 'saved'
       if (after.status === 1) return 'enabled'
       // 通用 enableKey 也能开启用户手动停用的密钥。这里只接受两次读取都仍为额度用完。
       if (await write(`${tokenCollectionPath}?status_only=true`, { id, status: 1 }) !== 'saved') return 'needs-enable'
       const final = await read().catch(() => null)
       assertCurrent()
-      return final?.status === 1 && !expired(final.expired_time) && (final.unlimited_quota || final.remain_quota > 0)
+      return final?.status === 1 && matchesQuotaReadback(after, final, after.remain_quota, unlimitedQuota)
+        && !expired(final.expired_time) && (final.unlimited_quota || final.remain_quota > 0)
         ? 'enabled' : 'needs-enable'
+    }).catch((cause: unknown) => {
+      if (!readingBeforeWrite || cause instanceof NewApiAuthenticationError || cause instanceof NewApiSessionChangedError
+        || cause instanceof NewApiCredentialPersistenceError || requestDiagnosticsOf(cause)?.status === 401) throw cause
+      assertCurrent()
+      throw new KeyQuotaReadError(cause)
     })
   }
 

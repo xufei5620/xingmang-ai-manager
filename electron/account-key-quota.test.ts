@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   accountKeyAmount,
@@ -12,6 +13,7 @@ import {
   isKeyQuotaExhaustedMessage,
   loadManagedCliKeys,
   parseManagedCliKeyLimitAmount,
+  resolveHistoricalKeyTotal,
   resolveManagedCliKeyLimits,
   searchAccountKeys,
   accountKeySearchTooLongMessage,
@@ -44,6 +46,56 @@ describe('account key quota conversion', () => {
     expect(() => accountKeyQuota(0, 1, 'solov-api', false)).toThrow('大于 0')
     expect(() => accountKeyQuota(0.0000001, 500_000, 'solov', false)).toThrow('范围')
     expect(() => accountKeyQuota(1, 0, 'solov', false)).toThrow('大于 0')
+  })
+
+  it('rounds decimal products at the exact half quota unit without nudging lower amounts up', () => {
+    expect(accountKeyQuota(0.000249, 500_000, 'solov', false)).toBe(125)
+    expect(accountKeyQuota(0.0002489999999999999, 500_000, 'solov', false)).toBe(124)
+    expect(accountKeyQuota(1.005, 100, 'solov', false)).toBe(101)
+    expect(accountKeyQuota(1e-8, 50_000_000, 'solov', false)).toBe(1)
+    expect(accountKeyQuota(2, 0.25, 'solov', false)).toBe(1)
+    expect(accountKeyQuota(Number.MAX_SAFE_INTEGER, 1, 'solov', false)).toBe(Number.MAX_SAFE_INTEGER)
+  })
+
+  it('rejects unsafe operands as well as unsafe converted amounts', () => {
+    for (const invalid of [NaN, Infinity, -Infinity, 0, -1, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => accountKeyQuota(invalid, 0.5, 'solov', false)).toThrow()
+      expect(() => accountKeyQuota(0.5, invalid, 'solov', false)).toThrow()
+    }
+    expect(() => accountKeyQuota(Number.MAX_SAFE_INTEGER, 2, 'solov', false)).toThrow('范围')
+    expect(() => accountKeyQuota(9.999999999999997e-9, 50_000_000, 'solov', false)).toThrow('范围')
+    expect(accountKeyQuota(NaN, 0, 'solov', true)).toBe(0)
+  })
+
+  it('adds historical dollars exactly even when binary subtraction would lose precision', () => {
+    expect(resolveHistoricalKeyTotal(0.1, 0.2)).toBe(0.3)
+    expect(resolveHistoricalKeyTotal(1e-8, 0)).toBe(1e-8)
+    expect(resolveHistoricalKeyTotal(0.1, 999_999_999_999)).toBe(999_999_999_999.1)
+    expect(resolveHistoricalKeyTotal(0.9999, 999_999_999_999)).toBe(999_999_999_999.9999)
+  })
+
+  it('refuses invalid historical decimals, totals at the limit and totals that would change in JSON', () => {
+    for (const invalid of [NaN, Infinity, -Infinity, -1, 1e-9, 1.000000001, 1e12]) {
+      expect(resolveHistoricalKeyTotal(invalid, 0)).toBeNull()
+      expect(resolveHistoricalKeyTotal(1, invalid)).toBeNull()
+    }
+    expect(resolveHistoricalKeyTotal(0, 5)).toBeNull()
+    expect(resolveHistoricalKeyTotal(1, 999_999_999_999)).toBeNull()
+    expect(resolveHistoricalKeyTotal(1e-8, 999_999_999_999)).toBeNull()
+    expect(resolveHistoricalKeyTotal(0.12345678, 999_999_999_999)).toBeNull()
+  })
+
+  it('rounds whole millionths of a dollar exactly and preserves historical amounts with random inputs', () => {
+    const units = fc.integer({ min: 1, max: 1_000_000_000 })
+    fc.assert(fc.property(units, fc.integer({ min: 1, max: 500_000 }), (millionths, ratio) => {
+      const expected = Math.floor((millionths * ratio + 500_000) / 1_000_000)
+      const convert = () => accountKeyQuota(millionths / 1_000_000, ratio, 'solov', false)
+      if (expected === 0) expect(convert).toThrow('范围')
+      else expect(convert()).toBe(expected)
+    }))
+    fc.assert(fc.property(units, units, (remaining, used) => {
+      expect(resolveHistoricalKeyTotal(remaining / 1e8, used / 1e8)).toBe((remaining + used) / 1e8)
+    }))
   })
 
   it('converts a backend quota back into a display amount and reports unusable input as unknown', () => {
