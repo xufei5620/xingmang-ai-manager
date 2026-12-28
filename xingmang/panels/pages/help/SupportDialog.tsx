@@ -24,7 +24,7 @@ export function SupportDialog(props: SupportDialogProps) {
   const textBox = useRef<HTMLTextAreaElement>(null)
   const copiedNotice = useRef<HTMLDivElement>(null)
   const switched = useRef(false)
-  const edited = useRef(false)
+  const edited = useRef(props.draftKept ?? false)
   const showingCopied = copied !== undefined
   const copying = actions.isBusy('copy')
   const capturing = actions.isBusy('capture')
@@ -49,7 +49,7 @@ export function SupportDialog(props: SupportDialogProps) {
   async function capture(take: NonNullable<SupportDialogProps['onCaptureScreenshot']>) {
     const result = await actions.run('capture', take, '截取失败，请重试')
     if (!result) return
-    if (result.ok) props.onDraftChange({ screenshot: result.screenshot })
+    if (result.ok) change({ screenshot: result.screenshot })
     else onNotify({ text: result.message })
   }
 
@@ -66,7 +66,7 @@ export function SupportDialog(props: SupportDialogProps) {
       setError(result.message)
       return
     }
-    edited.current = false
+    edited.current = message.screenshotId !== null && !result.screenshotIncluded
     setCopied(describeCopied(message, result.screenshotIncluded))
   }
 
@@ -81,7 +81,7 @@ export function SupportDialog(props: SupportDialogProps) {
   }
 
   function close() {
-    props.onClose(edited.current && draft.text.trim() !== '')
+    props.onClose(edited.current && (draft.text.trim() !== '' || draft.screenshot !== undefined))
   }
 
   function renderReport() {
@@ -132,7 +132,7 @@ export function SupportDialog(props: SupportDialogProps) {
           {error !== undefined && <div className="support-error" role="alert">{error}</div>}
           {renderReport()}
         </div>
-        <Button variant="primary" className="support-submit" disabled={copying || reportPending} onClick={() => void copy()}>
+        <Button variant="primary" className="support-submit" disabled={copying || capturing || reportPending} onClick={() => void copy()}>
           {copying ? '正在复制' : reportPending ? '正在生成诊断报告' : '复制并联系客服'}
         </Button>
       </>

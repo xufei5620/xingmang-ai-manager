@@ -135,8 +135,8 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
   }
 
   function openSupport(request: SupportRequest) {
-    // 上次写到一半的还留着，这次又没带新内容，就接着上次的写。
-    if (!draftKept || request.text) setDraft(buildSupportDraft(request))
+    // 文章标题、搜索词和检测结果只是建议，不能盖掉客户留在这页的草稿。
+    if (!draftKept) setDraft(buildSupportDraft(request))
     setSupportOpen(true)
   }
 
@@ -261,6 +261,7 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
         <SupportDialog
           sessionRevision={0}
           draft={draft}
+          draftKept={draftKept}
           report={report}
           accountLines={contact.lines}
           {...(contact.qrUrl ? { qrUrl: contact.qrUrl } : {})}

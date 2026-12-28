@@ -147,6 +147,8 @@ export interface SupportDialogProps {
   readonly sessionRevision: number
   /** 草稿由外面存着，写到一半关掉，再打开还在。 */
   readonly draft: SupportDraft
+  /** 再次打开后即使没接着写，原来的草稿也仍是未复制的。 */
+  readonly draftKept?: boolean
   /** 诊断报告全文，已经去掉密钥和个人路径。没有这个能力就不传。 */
   readonly report?: LoadState<string>
   /** 版本、系统、账号，一行一条。 */
