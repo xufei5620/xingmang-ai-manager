@@ -40,6 +40,7 @@ import {
 } from '../../business-common'
 import { feedbackTabs, type FeedbackTabValue } from '../../registry/business'
 import { useBackgroundWork } from '../../background-work'
+import { useLatestRequest } from '../../latest-request'
 import { feedbackMessageTypes, isFeedbackMessageType, type FeedbackMessageType } from '../../../../electron/feedback-message'
 import { subscribeFeedbackDraftIntent, takeFeedbackDraftIntent } from '../app/feedback-draft-intent'
 import {
@@ -94,16 +95,24 @@ function FeedbackSupportIdentity({
 }: {
   line: string
   lastFailure?: string | undefined
-  onCopy: () => void
+  onCopy: () => Promise<boolean> | void
 }) {
   const [copied, setCopied] = useState(false)
+  const copies = useLatestRequest()
   const timer = useRef<number | null>(null)
-  useEffect(() => () => {
+  useEffect(() => {
+    setCopied(false)
+    return () => {
+      copies.invalidate()
+      if (timer.current !== null) window.clearTimeout(timer.current)
+    }
+  }, [copies, line, lastFailure])
+  const copy = async () => {
+    const current = copies.begin()
     if (timer.current !== null) window.clearTimeout(timer.current)
-  }, [])
-  const copy = () => {
-    onCopy()
-    if (timer.current !== null) window.clearTimeout(timer.current)
+    setCopied(false)
+    // 只有剪贴板确认成功才切换按钮。未回报结果的调用也不能当成成功。
+    if (!await onCopy() || !current()) return
     setCopied(true)
     timer.current = window.setTimeout(() => {
       timer.current = null
@@ -338,7 +347,8 @@ export function FeedbackPage({
           <Input
             label="联系方式（可选）"
             value={contact}
-            placeholder="微信号或邮箱（将一并复制，便于客服联系您）"
+            placeholder="微信号"
+            hint="建议填写微信号。无论是否附带报告，复制时都会隐藏部分邮箱地址，客服无法据此回信。"
             onChange={(event) => setContact(event.target.value)}
             testId="feedback-contact"
           />

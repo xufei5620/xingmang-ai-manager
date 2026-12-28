@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { readReportIdentityNames } from './diagnostic-bundle/identity'
 import { defaultProviderConfigRoots, type ProviderConfigRoots } from './codex-home'
-import { createBundleRedactor, ReportPrivacyError } from './diagnostic-bundle/redactor'
+import { createBundleRedactor, redactReportFields, ReportPrivacyError, type BundleRedactor } from './diagnostic-bundle/redactor'
 import type { DiagnosticRedactionOptions, DiagnosticsReport } from './diagnostics'
 import { redactSecretPatterns } from './redaction-patterns'
 import { pathRootSpellings } from './startup-log'
@@ -145,6 +145,22 @@ export function redactDiagnosticText(
   })
 }
 
+/** Both report formats have the same schema. Only these keys are fixed.
+ * A probe's own detail keys and values remain untrusted. */
+export function redactDiagnosticsReport(report: DiagnosticsReport, redactor: BundleRedactor) {
+  const { pass, warn, fail, error } = report.counts
+  const header = redactReportFields(redactor, { version: report.version, generatedAt: report.generatedAt, durationMs: report.durationMs })
+  const counts = { pass, warn, fail, error }
+  const fields = [...Object.values(header), ...Object.values(counts)]
+  const items = report.items.map(({ code, title, state, summary, details, durationMs }) => {
+    const row = redactReportFields(redactor, { code, title, summary, durationMs, ...(details ? { details } : {}) })
+    if (!['pass', 'warn', 'fail', 'error'].includes(state)) throw new ReportPrivacyError()
+    fields.push(...Object.values(row))
+    return { ...row, state }
+  })
+  return { data: { ...header, counts, items }, fields }
+}
+
 export function createDiagnosticsExport(
   report: DiagnosticsReport,
   options: DiagnosticRedactionOptions = {},
@@ -162,12 +178,13 @@ export function createDiagnosticsExport(
   })
   // JSON escaping can split a known secret. Redact the original keys and values,
   // then check the exact bytes about to leave the app without rewriting the JSON.
+  const { data, fields } = redactDiagnosticsReport(report, redactor)
   const payload = {
     product: '星芒AI管理工具',
     exportedAt: new Date().toISOString(),
-    diagnostics: redactor.value(report),
+    diagnostics: data,
   }
   const output = `${JSON.stringify(payload, null, 2)}\n`
-  if (!redactor.isClean(output)) throw new ReportPrivacyError()
+  if (!redactor.isClean(output, fields)) throw new ReportPrivacyError()
   return output
 }

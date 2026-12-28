@@ -11,7 +11,7 @@ import type {
   PlatformSystemState,
   XingmangPlatformApi,
 } from '../electron/platform/contract'
-import type { AccountPaymentWindowTerminalEvent, AccountSubscriptionPlan, FeedbackMessageCopyRequest, ProviderId } from '../electron/ipc-contract'
+import type { AccountPaymentWindowTerminalEvent, AccountSubscriptionPlan, FeedbackMessageCopyRequest, ProviderId, SupportTextCheckRequest } from '../electron/ipc-contract'
 import { usageBillingFixtures, usageDetailFixture } from '../src/renderer-v2/testing/usage-fixture'
 import { platformCapabilitiesFor } from '../electron/platform-capabilities'
 import { accountKeyEnableExpiredMessage, inheritedKeyExpiredMessage } from '../electron/account-key-quota'
@@ -1817,9 +1817,10 @@ const apiMethods = {
       selfChecked: !query.has('selfCheckMissing'),
     }
   },
-  copyFeedbackReport: async (target?: string | FeedbackMessageCopyRequest) => {
+  copyFeedbackReport: async (target?: string | FeedbackMessageCopyRequest | SupportTextCheckRequest) => {
     // 「复制给客服」交的是留言（J1）：拼好、现取报告、写剪贴板都在主进程，夹具只记下页面交过来的那几样。
     if (typeof target === 'object') {
+      if ('verifySupportText' in target) return { entries: 0, supportTextChecked: true as const }
       record('copy-feedback-message', target)
       return fail === 'feedbackReport' && target.attachReport ? { entries: 0, reportMissing: true as const } : { entries: 1 }
     }

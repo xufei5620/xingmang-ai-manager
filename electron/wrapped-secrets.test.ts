@@ -56,6 +56,20 @@ describe('wrapped secrets', () => {
     }
   })
 
+  it('keeps a long opaque run and the remaining privacy labels intact at a display boundary', () => {
+    expect(cutAtBreak('Zq8x'.repeat(100), 300)).toBe('')
+    for (const marker of ['[IP]', '[文件]', '%USERPROFILE%']) {
+      expect(cutAtBreak('正文' + marker + '后面', 2 + marker.length - 1)).toBe('正文')
+    }
+  })
+
+  it('retains complete sentences and labels while a log is waiting for configured values', () => {
+    const prose = 'Reading local configuration. '.repeat(100)
+    expect(cutAtBreak(prose + 'opaqueMarker word two', prose.length + 18, 'pending-secrets')).toBe(prose.trimEnd())
+    expect(cutAtBreak('正文[文件]opaqueMarker', 10, 'pending-secrets')).toBe('正文[文件]')
+    expect(cutAtBreak('正文opaqueMarker word two', 20, 'pending-secrets')).toBe('正文')
+  })
+
   it('keeps the prefix of long unbroken prose and redacts before cutting at a secret boundary', () => {
     const prose = '无需分隔的普通说明'.repeat(10_000)
     expect(cutAtBreak(prose, 120)).toBe(prose.slice(0, 120))

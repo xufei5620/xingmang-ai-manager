@@ -608,6 +608,10 @@ const methods = {
   openNetworkSettings: async () => true,
   getWindowCapabilities: async () => ({ tray: true, notifications: true, ...(query.has('lowEnd') ? { lowEndDevice: true } : {}), ...(query.has('displayCompat') && settings.hardwareAcceleration === undefined ? { displayCompat: 'auto' as const } : {}), ...(query.has('claudeDesktopRepaired') ? { claudeDesktopRepaired: true as const } : {}), ...(query.has('rendererRestored') ? { rendererRestored: true as const } : {}) }),
   reportWindowActivity: async () => undefined,
+  copyFeedbackReport: async (target) => {
+    if (typeof target === 'object' && target && 'verifySupportText' in target) return { entries: 0, supportTextChecked: true }
+    throw new Error('未配置反馈报告夹具')
+  },
   relaunchApp: async () => true,
   uninstallApp: async () => ({ trashed: true, leftovers: [] }),
   // 设置 › 工具管理里的「手机遥控 Codex」只读一次状态；操作的界面测在 e2e/v2-business 里。

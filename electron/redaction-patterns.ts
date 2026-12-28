@@ -175,6 +175,11 @@ const SINGLE_QUOTED_SECRET_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}'\\s*[:=：]
 const SECRET_FIELD = new RegExp(`(${SECRET_FIELD_NAME}\\s*[:=：]\\s*)(?:"[^"]*"|'[^']*'|\\[REDACTED\\](?=[&#"'])|(?:[^\\s,;"'，；]|["'](?![}\\]]|,\\s*["']))+)`, 'gi')
 const STRUCTURED_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}["']\\s*[:=：]\\s*)(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|true\\b|false\\b|[\\[{])`, 'gi')
 
+// A localized control name can be the subject of a fault description.
+// Only recognize complete phrases from a closed vocabulary. Arbitrary
+// Chinese text, quoted values, numeric suffixes and assignments stay private.
+const controlFailure = /^(?:按钮|页面|邮箱)?(?:(?:点击|点了|按了|点|按|输入|填写|发送|重置|修改|获取|更新)(?:发送|获取|复制|保存|确认|重试|重置|登录)?(?:后|以后)?)?(?:一直|还是|总是|完全|仍然|始终|都|就)?(?:没有反应|没反应|无反应|没响应|没有响应|收不到(?:邮件|验证码)|无法登录|登录失败|无法复制|复制失败|打不开|点不动|一直转圈|在转圈|不生效|无法保存|保存失败|发送失败|提示错误)[。！？]?$/
+
 // An OTP can be a number and credentials can be a whole object/array. Walk
 // nested values once, respecting quotes and escapes. Serialising the whole
 // input would discard formatting and cannot handle JSON embedded in a log.
@@ -352,8 +357,11 @@ function markSecretFields(value: string): string {
     // between the existing quotes also keeps a JSON body parseable.
     .replace(DOUBLE_QUOTED_SECRET_FIELD, (field, name: string) => `${name}"${REDACTED}"${escapedQuoteMark(field.slice(name.length))}`)
     .replace(SINGLE_QUOTED_SECRET_FIELD, (field, name: string) => `${name}'${REDACTED}'${escapedQuoteMark(field.slice(name.length))}`)
-    .replace(SECRET_FIELD, (field, name: string) => {
+    .replace(SECRET_FIELD, (field, name: string, index: number, line: string) => {
       const hiddenValue = field.slice(name.length)
+      const control = /^(?:验证码|API Key)：[ \t]*$/i.test(name)
+        || (/^密码：[ \t]*$/.test(name) && /(?:忘记|找回|重置|修改)$/.test(line.slice(Math.max(0, index - 2), index)))
+      if (control && controlFailure.test(hiddenValue)) return field
       // 诊断说明里环境变量名后接的是完整的中文说明，真正的赋值仍按字段处理。
       if (/^[A-Z][A-Z0-9_]*_KEY：$/.test(name) && /^从[\u4e00-\u9fff]{1,16}打开(?:的工具|时)不受影响$/.test(hiddenValue)) return field
       return `${name}${REDACTED}${escapedQuoteMark(hiddenValue)}${flagMarkHiddenAgain(hiddenValue)}`
@@ -419,7 +427,14 @@ const EMAIL_ADDRESS = new RegExp(
  */
 export function maskEmailAddresses(value: string, replacement?: string): string {
   if (!EMAIL_AT.test(value)) return value
-  return value.replace(EMAIL_ADDRESS, (_address, first: string, domain: string) => replacement ?? `${first}***@${domain}`)
+  return value.replace(EMAIL_ADDRESS, (address: string, first: string, domain: string) => {
+    // The ideographic stop is also a domain separator. Only disambiguate
+    // mention-related prose. Keep IDNs and obfuscated addresses masked.
+    if (/^[\p{Script=Han}]+[ \t]*[@＠][ \t]*[\p{Script=Han}]+。[\p{Script=Han}]+$/u.test(address)
+      && /(?:输入|群聊里?|聊天里?|对话中|消息里|发送|使用|回复|点了?)[ \t]*[@＠]/.test(address)
+      && /(?:没有反应|没反应|不显示|没有候选|请帮|打不开|无法|不能|失败|怎么|点击|点了|没有提示|没有弹出|没有出现)/.test(domain)) return address
+    return replacement ?? `${first}***@${domain}`
+  })
 }
 
 const HIDDEN_VALUE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:\[(?:REDACTED(?:_EMAIL|_URL)?|已隐去|TRUNCATED)\]|\*{3,})$/i

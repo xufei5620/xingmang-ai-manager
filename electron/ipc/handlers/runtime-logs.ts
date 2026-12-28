@@ -2,7 +2,7 @@
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
 import { clipboard, dialog, shell } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { redactReportText, ReportPrivacyError } from '../../diagnostic-bundle/redactor'
+import { redactReportFields, redactReportText, ReportPrivacyError } from '../../diagnostic-bundle/redactor'
 import { ensureSafeDataDirectory, writeAtomicSafeUtf8File } from '../../safe-local-data'
 import { resolveRevealableExportedFile } from '../../exported-file'
 import { buildFeedbackMessage } from '../../feedback-message'
@@ -10,7 +10,7 @@ import { createRuntimeFeedbackRedactor } from '../../runtime-log'
 import { isRecord } from '../../input-guards'
 import type { FeedbackMessageCopyRequest, FeedbackReportCopyResult } from '../../ipc-contract'
 import { requiredString } from '../parsers/common'
-import { parseFeedbackMessageCopyRequest, parseRendererError } from '../parsers/system'
+import { parseFeedbackMessageCopyRequest, parseRendererError, parseSupportTextCheck } from '../parsers/system'
 import type { IpcHandlerContext } from './context'
 
 // The preview travels whole to the renderer and into a read-only textarea.
@@ -30,8 +30,26 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
     const snapshot = await options.runtimeLog.snapshot(limit as number | undefined)
     // 列表会定时刷新，只用内存里的值，避免读配置失败又记一条日志。复制单条直接取这里的内容。
     const { redactor } = prepareFeedback(true)
-    const shown = redactor.value(snapshot)
-    if (!redactor.isClean(JSON.stringify(shown))) throw new ReportPrivacyError()
+    const { entries, counts, writeFailure, generatedAt, directory, filePath, sizeBytes, total, truncated, sources, currentProcessId, startedAt } = snapshot
+    const header = redactReportFields(redactor, { generatedAt, directory, filePath, sizeBytes, total, truncated, sources, currentProcessId, startedAt })
+    const fields = Object.values(header)
+    const rows = entries.map(({ level, id, timestamp, source, event, message, detail }) => {
+      if (!['debug', 'info', 'warn', 'error'].includes(level)) throw new ReportPrivacyError()
+      const row = redactReportFields(redactor, { id, timestamp, source, event, message, detail })
+      fields.push(...Object.values(row))
+      return { ...row, level }
+    })
+    const loss = writeFailure && redactReportFields(redactor, {
+      reason: writeFailure.reason, lostEntries: writeFailure.lostEntries, firstFailedAt: writeFailure.firstFailedAt,
+    })
+    const shown = {
+      ...header,
+      counts: { debug: counts.debug, info: counts.info, warn: counts.warn, error: counts.error },
+      entries: rows,
+      ...(loss ? { writeFailure: loss } : {}),
+    }
+    fields.push(...Object.values(loss ?? {}), ...Object.values(shown.counts))
+    if (!redactor.isClean(JSON.stringify(shown), fields)) throw new ReportPrivacyError()
     return shown
   })
   const feedbackPreviews = new Map<number, { id: string; text: string; entries: number; selfChecked?: boolean; expiresAt: number }>()
@@ -109,6 +127,12 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
     return publicFeedbackPreview(await captureFeedbackPreview(event.sender.id))
   })
   registerTrustedHandler('runtime-logs:copy-feedback', async (event, target?: unknown) => {
+    if (isRecord(target) && Object.hasOwn(target, 'verifySupportText')) {
+      const text = parseSupportTextCheck(target)
+      const { redactor } = prepareFeedback()
+      if (/^\[REDACTED\]$/m.test(text) || redactor.text(text) !== text || !redactor.isClean(text)) throw new ReportPrivacyError()
+      return { entries: 0, supportTextChecked: true }
+    }
     if (isRecord(target)) return copyFeedbackMessage(event.sender.id, parseFeedbackMessageCopyRequest(target))
     if (target !== undefined) {
       const { preview, regenerated } = await resolveFeedbackPreview(event.sender.id, target)

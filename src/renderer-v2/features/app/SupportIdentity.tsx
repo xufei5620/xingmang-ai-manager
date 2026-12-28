@@ -1,11 +1,17 @@
 import type { AccountSessionState } from '../../../../electron/ipc-contract'
-import { isSecretFree } from '../../../../electron/redaction-patterns'
-import { redactReportText } from '../../business-common'
+import { createBundleRedactor, ReportPrivacyError } from '../../../../electron/diagnostic-bundle/redactor'
+import { redactReportText as redactDisplayText } from '../../business-common'
 import { calendarDaysBefore, formatClockTime } from '../../calendar-time'
 import { Button } from '../../ui'
 import type { WindowOs } from './window-os'
 
 const osLabels: Record<WindowOs, string> = { win: 'Windows', mac: 'macOS', linux: 'Linux' }
+const supportGuard = createBundleRedactor({ userHome: '', codexHome: '', identityNames: [], secrets: [] })
+
+function redactReportText(text: string): string {
+  const safe = supportGuard.text(redactDisplayText(text))
+  return supportGuard.isClean(safe) ? safe : '[REDACTED]'
+}
 
 export interface SupportIdentityInput {
   signedIn: boolean
@@ -17,13 +23,32 @@ export interface SupportIdentityInput {
 }
 
 /** 只检查即将写入的完整客服文本。检查没过时，保留用户剪贴板原来的内容。 */
-export async function copySupportText(text: string): Promise<void> {
-  if (!canCopySupportText(text)) throw new Error('内容没有通过隐私检查，已停止复制')
+export async function copySupportText(text: string, current?: () => boolean): Promise<void> {
+  if (!canCopySupportText(text)) throw new ReportPrivacyError()
+  // Only the main process knows the current machine and configured values.
+  // A missing acknowledgement or a change of owner must not allow a write.
+  if (typeof window !== 'undefined') {
+    let checked = false
+    try {
+      const result = await window.xingmang?.copyFeedbackReport({ verifySupportText: text })
+      checked = result?.supportTextChecked === true
+    } catch {
+      // A bridge failure must take the private path, never the manual-copy fallback.
+    }
+    if (!checked) throw new ReportPrivacyError()
+  }
+  if (current && !current()) throw new ReportPrivacyError()
   await navigator.clipboard.writeText(text)
 }
 
 function canCopySupportText(text: string): boolean {
-  return !/^\[REDACTED\]$/m.test(text) && isSecretFree(text)
+  return !!text.trim() && !/^\[REDACTED\]$/m.test(text) && supportGuard.text(text) === text && supportGuard.isClean(text)
+}
+
+export function supportCopyFailure(error: unknown, text: string) {
+  return error instanceof ReportPrivacyError
+    ? { state: 'withheld' as const, text: '内容未通过隐私检查，已停止复制。' }
+    : { state: 'failed' as const, text }
 }
 
 /** 「复制给客服」里 Linux 后面括号那一段，和检查页「操作系统」一项同一套叫法。 */

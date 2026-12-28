@@ -335,7 +335,9 @@ export interface FeedbackReportPreview {
 // the main process captured a fresh one; the renderer swaps its dialog text.
 // reportMissing: the 「复制给客服」 copy asked for the report but it could not be
 // made, so only what the customer wrote went onto the clipboard.
-export interface FeedbackReportCopyResult { entries: number; regenerated?: FeedbackReportPreview; reportMissing?: true }
+export interface FeedbackReportCopyResult { entries: number; regenerated?: FeedbackReportPreview; reportMissing?: true; supportTextChecked?: true }
+/** 经典界面的客服信息只核对，不由主进程写入或返回原文。 */
+export interface SupportTextCheckRequest { verifySupportText: string }
 /**
  * 「复制给客服」交给主进程的那几样（J1）：客户在留言框里选的、写的，加上「找客服」卡上那行身份和最近一次出错。
  * 主进程按 feedback-message.ts 的固定格式拼好，勾了 attachReport 再现生成一份反馈报告接在后面，然后自己写剪贴板：
@@ -1576,7 +1578,7 @@ export interface XingmangInvokeContract {
    * 给预览里那份报告的标识 = 复制那份（过期了就地重生成）；不给 = 复制一份最新的；给留言 = 「复制给客服」，
    * 留言加现生成的报告由主进程拼好再复制（J1）。三种都只往剪贴板写反馈内容，不读剪贴板。
    */
-  copyFeedbackReport: IpcInvokeDefinition<'runtime-logs:copy-feedback', [target?: string | FeedbackMessageCopyRequest], FeedbackReportCopyResult>
+  copyFeedbackReport: IpcInvokeDefinition<'runtime-logs:copy-feedback', [target?: string | FeedbackMessageCopyRequest | SupportTextCheckRequest], FeedbackReportCopyResult>
   exportFeedbackReport: IpcInvokeDefinition<'runtime-logs:export-feedback', [reportId?: string], FeedbackReportExportResult | null>
   /** 只认本次运行里导出过的文件路径（主进程记着），渲染层给别的路径会被拒。 */
   revealExportedFile: IpcInvokeDefinition<'exports:reveal-file', [filePath: string], boolean>

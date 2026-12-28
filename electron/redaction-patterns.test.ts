@@ -464,6 +464,28 @@ describe('redactSecretQueryParameters', () => {
 })
 
 describe('maskEmailAddresses', () => {
+  it('keeps Chinese descriptions of mentions and preserves privacy for actual addresses', () => {
+    for (const sentence of ['群聊里输入@助手。没有反应', '在群聊里@小明没有反应。请帮我看一下', '输入 @ 后没有候选。请帮忙看看']) {
+      expect(maskEmailAddresses(sentence)).toBe(sentence)
+      expect(isSecretFree(sentence)).toBe(true)
+    }
+    for (const address of ['顾客@公司.中国', '顾客@公司。中国', '顾客@公司。中国登录失败', 'customer @ example . invalid']) {
+      expect(isSecretFree(address)).toBe(false)
+    }
+  })
+
+  it('keeps fault descriptions distinct from actual values with random inputs', () => {
+    expect(redactSecretPatterns('密码：登录失败')).toBe('密码：[REDACTED]')
+    expect(redactSecretPatterns('密钥：登录失败')).toBe('密钥：[REDACTED]')
+    fc.assert(fc.property(fc.constantFrom('重置密码', '验证码', 'API Key'), fc.nat(), (label, n) => {
+      const phrase = label + '：点击后没有反应'
+      expect(redactSecretPatterns(phrase)).toBe(phrase)
+      for (const value of ['示例内容', '点击后没有反应' + n, 'fake-' + n]) {
+        expect(redactSecretPatterns(label + '：' + value)).toBe(label + '：[REDACTED]')
+      }
+    }))
+  })
+
   it('keeps the first character and the domain of every address', () => {
     expect(maskEmailAddresses('登录 alice@qq.com 失败，换 Bob.Smith+tag@mail.example.co.uk 试试'))
       .toBe('登录 a***@qq.com 失败，换 B***@mail.example.co.uk 试试')

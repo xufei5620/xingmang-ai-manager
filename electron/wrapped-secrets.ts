@@ -1,3 +1,4 @@
+// @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 import { maskEmailAddresses, redactSecretPatterns, SECRET_FIELD_NAME } from './redaction-patterns'
 
 // 公用那张表（redaction-patterns.ts）认的是照原样打印的密钥。这里补外面又包了一层的：转义过的 JSON、
@@ -93,31 +94,60 @@ function hasHugePack(run: string): boolean {
   return false
 }
 
+// A binary string keeps one character per byte for readableBytes. A browser's
+// "latin1" decoder would reinterpret UTF-8 continuation bytes as Windows-1252.
+function hexBytes(digits: string): string {
+  let bytes = ''
+  for (let at = 0; at + 1 < digits.length; at += 2) {
+    bytes += String.fromCharCode(Number.parseInt(digits.slice(at, at + 2), 16))
+  }
+  return bytes
+}
+
+// Preserve an initial U+FEFF even when an encoded run starts mid-sentence.
+const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })
+
+function decodeBytes(bytes: string): string {
+  const data = new Uint8Array(bytes.length)
+  for (let i = 0; i < bytes.length; i++) data[i] = bytes.charCodeAt(i)
+  return utf8.decode(data)
+}
+
 export function decodePercent(value: string): string {
-  return value.replace(encodedByte, (bytes) => Buffer.from(bytes.replaceAll('%', ''), 'hex').toString('utf8'))
+  return value.replace(encodedByte, (bytes) => decodeBytes(hexBytes(bytes.replaceAll('%', ''))))
 }
 
 /** 前后可能粘着别的字，所以每种对齐都试。短片段必须整段可读，或者确实带着敏感值。 */
 function hidesPacked(run: string, hideAll: boolean, sensitive: (text: string) => boolean): boolean {
   if (run === 'REDACTED' || run === 'REDACTED_EMAIL' || run === 'TRUNCATED') return false
-  function check(body: Buffer, complete: boolean): boolean {
-    for (const [piece] of body.toString('latin1').matchAll(readableBytes)) {
+  function check(body: string, complete: boolean): boolean {
+    for (const [piece] of body.matchAll(readableBytes)) {
       const whole = complete && piece.length === body.length
       if (piece.length < (whole ? 3 : minimumReadableBytes)) continue
-      if (hideAll && (piece.length >= minimumOpaqueBytes || (whole && piece.length >= minimumReadableBytes))) return true
-      if (sensitive(Buffer.from(piece, 'latin1').toString('utf8'))) return true
+      if (hideAll && piece.length >= minimumOpaqueBytes) return true
+      // A short identifier can round-trip to just a few punctuation marks.
+      // Always inspect the decoded bytes against the actual sensitive values.
+      if (hideAll && whole && piece.length >= minimumReadableBytes) {
+        const label = /^(?:[a-zA-Z][a-z]+(?:[A-Z][a-z]+)?|\d{10})$/.test(run)
+        if (!label || !/^[\x20-\x7e]{5,7}$/.test(piece) || /[a-z0-9]{4}/i.test(piece)) return true
+      }
+      if (sensitive(decodeBytes(piece))) return true
     }
     return false
   }
+  const base64 = run.replace(/={1,2}$/, '').replaceAll('-', '+').replaceAll('_', '/')
   for (let offset = 0; offset < 4 && (!offset || run.length - offset >= 7); offset++) {
-    const body = Buffer.from(run.slice(offset), 'base64')
+    // packedRun guarantees the alphabet. A lone trailing sextet cannot form
+    // a byte, but must not prevent inspection of earlier complete bytes.
+    const part = base64.slice(offset)
+    const body = atob(part.length % 4 === 1 ? part.slice(0, -1) : part)
     const complete = offset === 0 && body.length < minimumOpaqueBytes &&
-      body.toString('base64url') === run.replace(/={1,2}$/, '').replaceAll('+', '-').replaceAll('/', '_')
+      btoa(body).replace(/={1,2}$/, '') === base64
     if (check(body, complete)) return true
   }
   for (const [digits] of run.matchAll(hexRun)) {
-    if (check(Buffer.from(digits, 'hex'), digits.length === run.length && digits.length % 2 === 0)) return true
-    if (digits.length > 10 && check(Buffer.from(digits.slice(1), 'hex'), false)) return true
+    if (check(hexBytes(digits), digits.length === run.length && digits.length % 2 === 0)) return true
+    if (digits.length > 10 && check(hexBytes(digits.slice(1)), false)) return true
   }
   return false
 }
@@ -131,19 +161,32 @@ export interface WrappedSecretOptions {
   readonly mentions?: (decoded: string) => boolean
 }
 
-const privacyMarkers = [redacted, '[已隐去]', '[REDACTED_EMAIL]', '[REDACTED_URL]', '[TRUNCATED]', '[ABSOLUTE_PATH]', '[USER]', '[CODEX_HOME]', '[MEDIA]']
+const privacyMarkers = [redacted, '[已隐去]', '[REDACTED_EMAIL]', '[REDACTED_URL]', '[TRUNCATED]', '[ABSOLUTE_PATH]', '[USER]', '[CODEX_HOME]', '[MEDIA]', '[IP]', '[文件]', '%USERPROFILE%']
 
 /** 已脱敏的内容优先停在空白处。中文长段落没有空格时也要留出正文，别把记号或代理对切开。 */
-export function cutAtBreak(value: string, maximum: number): string {
+export function cutAtBreak(value: string, maximum: number, mode: 'protected' | 'pending-secrets' = 'protected'): string {
   if (maximum <= 0) return ''
   if (value.length <= maximum) return value
   const head = value.slice(0, maximum)
-  const boundary = Math.max(head.lastIndexOf(' '), head.lastIndexOf('\n'), head.lastIndexOf('\t'))
-  if (boundary > 0) return head.slice(0, boundary)
-  // Keep the original fail-closed behaviour for a single short opaque token.
-  if (value.length <= 256 && /^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9+/_=-]+$/.test(value)) return ''
-  const mark = head.lastIndexOf('[')
+  const mark = Math.max(head.lastIndexOf('['), head.lastIndexOf('%'))
   if (mark >= 0 && privacyMarkers.some((text) => value.startsWith(text, mark) && mark + text.length > maximum)) return head.slice(0, mark)
+  if (mode === 'pending-secrets') {
+    // Logging cannot open a config file. A value unrecognisable by shape
+    // may be joined to Chinese prose or span spaces. Do not persist a
+    // fragment that an exact match at export time could no longer find.
+    for (let end = head.length; end > 0; end -= 1) {
+      const last = head[end - 1]
+      if (/[\p{Script=Han}。！？；\r\n]/u.test(last)
+        || (/[.!?;]/.test(last) && /\s/.test(value[end]))
+        || ((last === ']' || last === '%') && privacyMarkers.some((text) => head.endsWith(text, end)))) {
+        return head.slice(0, end)
+      }
+    }
+    return ''
+  }
+  const boundary = Math.max(head.lastIndexOf(' '), head.lastIndexOf('\n'), head.lastIndexOf('\t'))
+  if (boundary > 0 && !/\p{Script=Han}/u.test(head.slice(boundary))) return head.slice(0, boundary)
+  if (/^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9+/_=-]+$/.test(value)) return ''
   return /[\uD800-\uDBFF]$/.test(head) ? head.slice(0, -1) : head
 }
 

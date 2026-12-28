@@ -39,6 +39,13 @@ function reportWith(input: Record<string, unknown>): DiagnosticsReport {
 }
 
 describe('classic diagnostics export', () => {
+  it('keeps the check schema and hides local names in details even when they match field names', () => {
+    vi.spyOn(os, 'hostname').mockReturnValue('diagnostics')
+    vi.spyOn(os, 'userInfo').mockReturnValue({ ...os.userInfo(), username: 'items' })
+    const output = createDiagnosticsExport(reportWith({ local: '电脑 diagnostics，用户 items' }))
+    expect(JSON.parse(output).diagnostics.items[0].details.local).toBe('电脑 [USER]，用户 [USER]')
+  })
+
   it('redacts both field names and values before JSON escaping without touching the report', () => {
     const known = 'Test"Sample\\Value'
     const report = reportWith({

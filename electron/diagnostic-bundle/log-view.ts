@@ -2,6 +2,7 @@ import type { RuntimeLogEntry } from '../runtime-log'
 import type { DiagnosticsLogEntry, DiagnosticsLogSourceId } from '../ui-bridge/core/diagnostics-contract'
 import { describeBundleLogEntry } from './bundle'
 import type { BundleRedactor } from './redactor'
+import { cutAtBreak } from '../wrapped-secrets'
 
 /** 页面一次最多画这么多条，导出也只到这里。 */
 export const logViewLimit = 500
@@ -29,7 +30,7 @@ export function logSourceId(source: string): DiagnosticsLogSourceId {
 }
 
 function clip(value: string, limit: number): string {
-  return value.length > limit ? `${value.slice(0, limit)}…` : value
+  return value.length > limit ? `${cutAtBreak(value, limit)}…` : value
 }
 
 function describeDetail(detail: Record<string, unknown> | null, redactor: BundleRedactor): string | undefined {
