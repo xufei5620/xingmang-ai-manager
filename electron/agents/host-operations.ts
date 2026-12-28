@@ -17,7 +17,7 @@ import type { RendererMessageTarget } from '../system-service'
 export interface HostOperations {
   /** `target` 收进度；要弹系统对话框的给主窗口的，对话框才有归属。 */
   run(channel: IpcInvokeChannel, args: readonly unknown[], target: RendererMessageTarget): Promise<unknown>
-  assertInstallAccount(target: string): Promise<void>
+  assertInstallAccount(target: string, signal?: AbortSignal): Promise<void>
   dispose(): void
 }
 

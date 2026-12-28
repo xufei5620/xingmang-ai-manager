@@ -172,6 +172,60 @@ describe('createInstallAccountCheck', () => {
     expect(readBalance).toHaveBeenCalledTimes(2)
   })
 
+  it('does not start a cancelled check after the startup session settles', async () => {
+    const restore = deferred<void>()
+    const deps = dependencies({ sessionSettled: () => restore.promise })
+    const check = createInstallAccountCheck(deps)
+    const controller = new AbortController()
+    const first = check.assertCanInstall(controller.signal)
+    controller.abort()
+    restore.resolve()
+    await expect(first).rejects.toBe(controller.signal.reason)
+    expect(deps.readBalance).not.toHaveBeenCalled()
+    await check.assertCanInstall()
+    expect(deps.readBalance).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a fresh approval cached when a detached balance check finishes last', async () => {
+    const old = deferred<{ quota: number; quotaPerUnit: number }>()
+    const readBalance = vi.fn(async () => ({ quota: 1, quotaPerUnit: 500_000 })).mockReturnValueOnce(old.promise)
+    const check = createInstallAccountCheck(dependencies({ readBalance }))
+    const controller = new AbortController()
+    const first = check.assertCanInstall(controller.signal)
+    controller.abort()
+    const retry = check.assertCanInstall()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    old.resolve({ quota: 0, quotaPerUnit: 500_000 })
+    const [cancelled, installed] = await Promise.allSettled([first, retry])
+    expect(cancelled).toEqual({ status: 'rejected', reason: controller.signal.reason })
+    expect(installed.status).toBe('fulfilled')
+    expect(await check.allowsBucketObjects()).toBe(true)
+    expect(readBalance).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not let a second cancellation of an older shared read detach the next read', async () => {
+    const old = deferred<{ quota: number; quotaPerUnit: number }>()
+    const fresh = deferred<{ quota: number; quotaPerUnit: number }>()
+    const readBalance = vi.fn(() => fresh.promise).mockReturnValueOnce(old.promise)
+    const check = createInstallAccountCheck(dependencies({ readBalance }))
+    const a = new AbortController()
+    const b = new AbortController()
+    const cancelled = Promise.allSettled([check.assertCanInstall(a.signal), check.assertCanInstall(b.signal)])
+    a.abort()
+    const retry = check.assertCanInstall()
+    b.abort()
+    const download = check.allowsBucketObjects()
+    old.resolve({ quota: 1, quotaPerUnit: 500_000 })
+    fresh.resolve({ quota: 1, quotaPerUnit: 500_000 })
+    await retry
+    expect(await download).toBe(true)
+    expect(readBalance).toHaveBeenCalledTimes(2)
+    expect(await cancelled).toEqual([
+      { status: 'rejected', reason: a.signal.reason },
+      { status: 'rejected', reason: b.signal.reason },
+    ])
+  })
+
   it('does not carry one account\'s balance over to the next', async () => {
     let scope = 'solov:7'
     const readBalance = vi.fn(async () => ({ quota: scope === 'solov:7' ? 1 : 0, quotaPerUnit: 500_000 }))

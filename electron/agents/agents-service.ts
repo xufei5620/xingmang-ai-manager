@@ -478,11 +478,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       // 只在安装器接手前允许立即结束。更新可能先卸后装，Antigravity 不支持取消。
       const checksInHandler = task === 'install' && target.kind !== 'deepseek' && target.kind !== 'antigravity'
       if (target.kind === 'deepseek') {
-        await raceAbort(deps.operations.assertInstallAccount(id), signal)
+        await raceAbort(deps.operations.assertInstallAccount(id, signal), signal)
         signal.throwIfAborted()
       } else if (checksInHandler) {
         // 账号检查可能供多次安装共用。取消只结束本次等待，迟到的答复不能启动安装器。
-        onInstallReady(progress, () => {
+        onInstallReady(progress, signal, () => {
           if (signal.aborted || aborts.get(id)?.signal !== signal) throw new InstallCancelledError()
           aborts.delete(id)
         })

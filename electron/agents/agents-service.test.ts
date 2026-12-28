@@ -6,14 +6,17 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
 import { createAccountWorkGate } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
+import { createInstallAccountCheck, type InstallAccountCheckDependencies } from '../install-account-gate'
 import { handOffInstallCancellation, InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
-import type { IpcHandlerContext } from '../ipc/handlers/context'
+import { createIpcHandlerContext, type IpcHandlerContext } from '../ipc/handlers/context'
 import { registerExternalClientHandlers } from '../ipc/handlers/external-clients'
 import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { RendererMessageTarget } from '../system-service'
 import { createToolInstallBoard } from '../tool-install-board'
 import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
+
+vi.mock('electron', () => ({ clipboard: {}, shell: {} }))
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -60,7 +63,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
   const confirmReplacement = vi.fn<AccountToolSetup['confirmReplacement']>(async () => undefined)
   const setupStates: Record<ActiveProviderId, ToolSetupState> = { claude: { kind: 'ready' }, codex: { kind: 'ready' }, grok: { kind: 'ready' } }
   const confirmExpiredKey = vi.fn<(name: string) => Promise<ExpiredKeyChoice>>(async () => 'cancel')
-  const assertInstallAccount = vi.fn(() => Promise.resolve())
+  const assertInstallAccount = vi.fn<IpcHandlerContext['assertInstallAccount']>(async () => {})
   const installHarness = vi.fn()
   const service = createAgentsService({
     platform: 'win32',
@@ -96,6 +99,37 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     await vi.waitFor(() => expect(run.mock.calls.map(([channel]) => channel)).toContain('config:get'))
   }
   return { service, runtimeLog, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, assertInstallAccount, installHarness, installed, config, scan, cliInstalled, toolsChanged: () => toolsChanged(), switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
+}
+
+function createCheckedInstallFixture(reads: Pick<InstallAccountCheckDependencies, 'readBalance' | 'readSubscription'>) {
+  const install = vi.fn()
+  const installAccountCheck = createInstallAccountCheck({
+    accountScope: () => 'xm:7', supportsSubscriptions: () => true, sessionSettled: async () => {}, ...reads,
+  })
+  const handlers: Record<string, Handler> = {
+    'external-clients:scan': () => ['claudeDesktop', 'workbuddy'].map((tool) => ({ tool, installed: false })),
+  }
+  const ctx = createIpcHandlerContext({
+    options: {
+      installAccountCheck, runtimeLog: { log: vi.fn(), exception: vi.fn() },
+      accountService: { getSessionState: vi.fn(), listUsableGroups: vi.fn(), getSubscriptionSelf: vi.fn(), listKeys: vi.fn() },
+      systemService: { installCli: install, installCodexDesktop: install, installExternalClient: install },
+    } as unknown as IpcHandlerContext['options'],
+    startupGate: undefined, accountSessionReady: Promise.resolve(),
+    registerTrustedHandler(channel, handler) {
+      if (channel === 'cli:install' || channel === 'desktop:install-codex' || channel === 'external-clients:install') {
+        handlers[channel] = (args, target) => handler({ sender: target } as Parameters<typeof handler>[0], ...args)
+      }
+    },
+  })
+  registerToolHandlers(ctx)
+  registerExternalClientHandlers(ctx)
+  const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
+  const app = createFixture(handlers, undefined, { beginAccountWork: gate.queue })
+  app.assertInstallAccount.mockImplementation(ctx.assertInstallAccount)
+  app.installHarness.mockImplementation(install)
+  onTestFinished(() => { app.service.dispose(); ctx.sensitiveClipboard.dispose() })
+  return { ...app, install, installAccountCheck }
 }
 
 afterEach(() => {
@@ -238,6 +272,64 @@ describe('agents service', () => {
     },
   )
 
+  it.each(['claude', 'codex', 'grok', 'codex-desktop', 'claude-desktop', 'workbuddy', 'deepseek'] as const)(
+    'checks the balance again for %s when the cancelled refusal arrives during the retry',
+    async (toolId) => {
+      const old = deferred<number>()
+      const fresh = deferred<number>()
+      const readBalance = vi.fn(async () => ({ quota: await fresh.promise, quotaPerUnit: 500_000 }))
+        .mockImplementationOnce(async () => ({ quota: await old.promise, quotaPerUnit: 500_000 }))
+      const app = createCheckedInstallFixture({ readBalance, readSubscription: async () => ({ billingPreference: null, activeSubscriptions: [] }) })
+      app.installed.delete('claude')
+      await app.service.getSnapshot()
+      await vi.waitFor(async () => expect(await app.statusOf(toolId)).toEqual({ kind: 'not-installed' }))
+      expect(await app.service.install({ toolIds: [toolId] })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(readBalance).toHaveBeenCalledTimes(1))
+      expect(await app.service.cancelInstall({ toolId })).toMatchObject({ ok: true })
+      expect(await app.service.install({ toolIds: [toolId] })).toMatchObject({ ok: true })
+      old.resolve(0)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(app.install).not.toHaveBeenCalled()
+      expect(app.service.activeCount()).toBe(1)
+      fresh.resolve(1)
+      await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+      expect(readBalance).toHaveBeenCalledTimes(2)
+      expect(app.install).toHaveBeenCalledTimes(1)
+      expect(await app.statusOf(toolId)).not.toMatchObject({ kind: 'failed' })
+    },
+  )
+
+  it('keeps a shared subscription check for the other tool without reusing its late approval for a retry', async () => {
+    const old = deferred<void>()
+    const readBalance = vi.fn(async () => ({ quota: 0, quotaPerUnit: 500_000 }))
+    const readSubscription = vi.fn<InstallAccountCheckDependencies['readSubscription']>(async () => ({ billingPreference: null, activeSubscriptions: [] }))
+      .mockImplementationOnce(async () => {
+        await old.promise
+        return { billingPreference: null, activeSubscriptions: [{
+          id: 1, planId: 3, status: 'active', source: 'order', startedAt: '2026-01-01T00:00:00Z',
+          endsAt: '2099-01-01T00:00:00Z', amountTotal: 500_000, amountUsed: 0, nextResetAt: null,
+        }] }
+      })
+    const app = createCheckedInstallFixture({ readBalance, readSubscription })
+    await app.ready()
+    await app.service.install({ toolIds: ['grok', 'codex'] })
+    await vi.waitFor(() => expect(readSubscription).toHaveBeenCalledTimes(1))
+    expect(await app.service.cancelInstall({ toolId: 'codex' })).toMatchObject({ ok: true })
+    await app.service.install({ toolIds: ['codex'] })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const retried = await app.statusOf('codex')
+    expect(app.install).not.toHaveBeenCalled()
+    old.resolve()
+    await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+    expect(retried).toMatchObject({ kind: 'failed', title: '余额不足' })
+    expect(await app.statusOf('codex')).toEqual(retried)
+    expect(app.install).toHaveBeenCalledTimes(1)
+    expect(app.install.mock.calls[0][0]).toBe('grok')
+    expect(readBalance).toHaveBeenCalledTimes(2)
+    expect(readSubscription).toHaveBeenCalledTimes(2)
+    expect(await app.installAccountCheck.allowsBucketObjects()).toBe(false)
+  })
+
   describe.each(['codex', 'deepseek'] as const)('cancelling the account check for %s', (toolId) => {
     async function startCheck() {
       const first = deferred<void>()
@@ -249,7 +341,7 @@ describe('agents service', () => {
       const installs = createToolInstallBoard({ filePath: path.join(root, 'unfinished.json') })
       const app = createFixture({
         'cli:install': async (_args, target) => {
-          await app.assertInstallAccount()
+          await app.assertInstallAccount(toolId)
           handOffInstallCancellation(target)
           install()
           app.installed.add(toolId)

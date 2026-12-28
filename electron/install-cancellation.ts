@@ -50,18 +50,22 @@ export interface InstallCancellationHandle {
 
 // 智能体页给每次安装单独建一个进度接收器。只在这次调用的前置检查与安装器
 // 登记之间交接取消权，不按工具名给还没开始的下一次安装留下取消请求。
-const beforeInstall = new WeakMap<object, () => void>()
+const beforeInstall = new WeakMap<object, { signal: AbortSignal; check: () => void }>()
 
-export function onInstallReady(target: object, check: () => void): void {
-  beforeInstall.set(target, check)
+export function onInstallReady(target: object, signal: AbortSignal, check: () => void): void {
+  beforeInstall.set(target, { signal, check })
+}
+
+export function installCheckSignal(target: object): AbortSignal | undefined {
+  return beforeInstall.get(target)?.signal
 }
 
 /** 所有异步检查通过后、调用安装器前同步执行。普通窗口没有登记，照旧由安装器处理。 */
 export function handOffInstallCancellation(target: object): void {
-  const check = beforeInstall.get(target)
-  if (!check) return
+  const entry = beforeInstall.get(target)
+  if (!entry) return
   beforeInstall.delete(target)
-  check()
+  entry.check()
 }
 
 const noActiveInstallReason = '该工具当前没有正在进行的安装。'
