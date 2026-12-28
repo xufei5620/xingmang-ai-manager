@@ -279,6 +279,21 @@ describe('automation service', () => {
     expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'failed', failureReason: 'network', resume: 'continue' })
   })
 
+  it('explains a blocked Codex continuation without counting or resending it', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'failed', reason: 'network', hasProgress: true })
+    const { runs: [{ runId }] } = await fixture.overview()
+    fixture.conversations.behavior.send = async () => ({ outcome: 'not-sent', reason: 'conversation-in-use' })
+    expect(await fixture.service.continueRun({ runId, clientRequestId: requestId(1) })).toMatchObject({ ok: true })
+    expect((await fixture.overview()).runs[0]).toMatchObject({
+      status: 'failed', failureReason: 'conversation-in-use', resume: 'continue', requestCount: 1, conversationId: 'conversation-1',
+    })
+    expect(fixture.notices.at(-1)).toMatchObject({ kind: 'failed', body: expect.stringContaining('完全退出 Codex') })
+    expect(fixture.conversations.sent).toHaveLength(2)
+    expect(fixture.conversations.opened).toHaveLength(1)
+  })
+
   it('keeps the folder and offers no retry while the tool may still be writing', async () => {
     for (const type of ['stopped', 'failed'] as const) {
       const { fixture } = await createWithTask()

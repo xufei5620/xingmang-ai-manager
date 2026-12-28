@@ -127,6 +127,12 @@ describe('hosted conversations for scheduled tasks', () => {
     await expect(port.stop({ lease: alice, conversationId })).rejects.toThrow('没有确认停下')
   })
 
+  it('identifies an unsent continuation when the conversation is open in Codex', async () => {
+    const { chats, open, send } = createFixture()
+    chats.port.send = async () => ({ outcome: 'not-sent', error: failure('CONVERSATION_IN_USE') })
+    expect(await send(await open())).toEqual({ outcome: 'not-sent', reason: 'conversation-in-use' })
+  })
+
   it('keeps an unclear send unclear, and names why others failed', async () => {
     const { chats, events, open, send } = createFixture()
     chats.failNextSend('unknown')

@@ -70,6 +70,7 @@ export type AutomationFailureReason =
   | 'insufficient-balance'
   | 'ai-unavailable'
   | 'ai-busy'
+  | 'conversation-in-use'
   | 'tool-exited'
   | 'folder-unavailable'
   | 'app-restarted'

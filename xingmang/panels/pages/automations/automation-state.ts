@@ -106,6 +106,7 @@ const failureLabels: Readonly<Record<AutomationFailureReason, string>> = {
   'insufficient-balance': '余额不足',
   'ai-unavailable': '所选 AI 暂不可用',
   'ai-busy': '所选 AI 繁忙',
+  'conversation-in-use': '这段对话正在 Codex 里打开着，请完全退出 Codex 后再试。',
   'tool-exited': 'AI 工具意外退出',
   'folder-unavailable': '找不到文件夹',
   'app-restarted': '星芒 AI 已重新打开',

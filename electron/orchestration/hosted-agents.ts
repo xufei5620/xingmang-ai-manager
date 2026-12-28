@@ -12,6 +12,7 @@ function isHostedProvider(providerId: string): providerId is HostedChatProviderI
 }
 
 export function classifyChatFailure(code: ChatErrorCode, online: boolean): AgentFailureKind {
+  if (code === 'CONVERSATION_IN_USE') return 'conversation-in-use'
   if (!online) return 'local-network-offline'
   if (code === 'INSUFFICIENT_BALANCE') return 'insufficient-balance'
   if (code === 'NETWORK_ERROR' || code === 'PROVIDER_RESPONSE_FAILED') return 'service-unreachable'
