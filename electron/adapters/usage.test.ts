@@ -158,6 +158,62 @@ describe('usage adapter', () => {
     expect(page.requests[2]?.occurredAt).toBe(at(5).toISOString())
   })
 
+  describe('while new records keep arriving', () => {
+    const cutOff = Math.floor(now.getTime() / 1000) * 1000
+    const earlier = (count: number) => Array.from({ length: count }, (_, index) => record(index + 1, new Date(cutOff - (count - index) * 1000), { quota: (index + 1) * 1000 }))
+    async function readAll(service: UsageDomainService, count: number) {
+      const pages = await Promise.all(Array.from({ length: Math.ceil(count / 100) }, (_, index) => service.listRequests({ span: week, page: index + 1, pageSize: 100 })))
+      return pages.flatMap((page) => valueOf(page).requests.map(({ requestId }) => requestId))
+    }
+
+    it.each([[200, 1], [250, 1], [250, 2]])('lists each of %i calls once when more come in after reading page %i', async (count, arrivesAfter) => {
+      const records = earlier(count)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let reads = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type === 2 && (reads += 1) === arrivesAfter) records.push(record(9_001, new Date(cutOff)))
+        return result
+      })
+      const listed = await readAll(service, count + 1)
+      expect(new Set(listed).size).toBe(listed.length)
+      expect(listed.filter((id) => id !== 'req-9001')).toEqual(records.slice(0, count).reverse().map(({ requestId }) => requestId))
+      const { totalAmount } = valueOf(await service.listRequests(firstPage))
+      expect(totalAmount).toBeCloseTo(count * (count + 1) / 2 * 1000 / 500_000 + (listed.length - count))
+    })
+
+    // 站点先数总数、再取这一页，两步中间来的那条在列表里，不在总数里。
+    it('keeps both calls when one lands between the count and the list', async () => {
+      const records = earlier(150)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let isFirst = true
+      getUsage.mockImplementation(async (query) => {
+        if (query?.type !== 2 || !isFirst) return answer(query)
+        isFirst = false
+        records.push(record(9_001, new Date(cutOff)))
+        return { ...await answer(query), total: 150 }
+      })
+      const listed = await readAll(service, 151)
+      expect(listed).toEqual(['req-9001', ...records.slice(0, 150).reverse().map(({ requestId }) => requestId)])
+    })
+
+    it('says it could not read rather than showing a short list when the total never settles', async () => {
+      const records = earlier(250)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let extra = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        return query?.type === 2 ? { ...result, total: result.total + (extra += 1) } : result
+      })
+      expect(await service.listRequests(firstPage)).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+      getUsage.mockImplementation(answer)
+      expect(valueOf(await service.listRequests(firstPage)).total).toBe(250)
+    })
+  })
+
   it('sums the whole filtered set, not just the visible page', async () => {
     const { service, getUsage } = setup({ records: Array.from({ length: 250 }, (_, index) => record(index + 1, new Date(2026, 11, 22, 1, 0, index))) })
     const page = valueOf(await service.listRequests({ ...firstPage, page: 3 }))

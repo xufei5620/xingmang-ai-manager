@@ -135,6 +135,11 @@ function dropRetries(rows: readonly UsageRow[]): UsageRow[] {
   })
 }
 
+/** 从最早那条往回数第几条：以后再来新记录，这个数也不变。 */
+function countFromOldest(records: readonly NewApiAccountUsageRecord[], older: number): NumberedRecord[] {
+  return records.map((record, index) => ({ record, position: older + records.length - 1 - index }))
+}
+
 function sum(rows: readonly { amount: number }[]): number {
   return rows.reduce((total, { amount }) => total + amount, 0)
 }
@@ -230,25 +235,49 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   }
 
   /** 从新到旧读，读满上限就停。中途换了账号，剩下的页不再问。 */
-  async function readNewest(lease: BillingLease, query: NewApiAccountUsageQuery) {
-    const readPage = async (page: number) => {
-      const { total, records } = await read(lease, () => client.getUsage({ ...query, page, pageSize: serverPageSize }))
-      // 星芒站给的编号只是这次查询里的第几条，每一类都从 1 数起，拿它认记录会把别的类顶掉。
-      // 从最早那条往回数才固定：读的时候又来了新记录，后面几页往后错一位，这个数也不变。
-      return { total, records: records.map((record) => ({ record, position: lease.siteId === 'xm' ? total - record.id : record.id })) }
-    }
+  async function readPages(lease: BillingLease, query: NewApiAccountUsageQuery) {
+    const readPage = (page: number) => read(lease, () => client.getUsage({ ...query, page, pageSize: serverPageSize }))
     const first = await readPage(1)
     const pageCount = Math.ceil(Math.min(first.total, maxRowsPerKind) / serverPageSize)
-    const pages: NumberedRecord[][] = [first.records]
+    const pages = [first]
     let next = 2
     async function work() {
       while (next <= pageCount) {
         const page = next++
-        pages[page - 1] = (await readPage(page)).records
+        pages[page - 1] = await readPage(page)
       }
     }
     await Promise.all(Array.from({ length: Math.min(parallelReads, pageCount - 1) }, work))
-    return { records: pages.flat(), truncated: first.total > maxRowsPerKind }
+    return pages
+  }
+
+  /**
+   * 星芒站给的编号只是这次查询里的第几条，每一类都从 1 数起，不能拿来认记录。读到一半又来了新记录，后面几页还会往后错一位，
+   * 有的列两次，有的漏掉。所以不止一页的，先看最新那条是几点，再读它前一秒为止的：那以前不会再多出来，编号也就不变了。
+   */
+  async function readNewest(lease: BillingLease, query: NewApiAccountUsageQuery): Promise<{ records: NumberedRecord[]; truncated: boolean }> {
+    if (lease.siteId !== 'xm') {
+      const pages = await readPages(lease, query)
+      return { records: pages.flatMap(({ records }) => records.map((record) => ({ record, position: record.id }))), truncated: pages[0]!.total > maxRowsPerKind }
+    }
+    const { total, records: latest } = await read(lease, () => client.getUsage({ ...query, page: 1, pageSize: serverPageSize }))
+    if (total < serverPageSize && latest.length < serverPageSize) return { records: countFromOldest(latest, 0), truncated: false }
+    const seconds = latest.map(({ createdAt }) => Math.floor(Date.parse(createdAt) / 1000)).filter(Number.isFinite)
+    if (seconds.length === 0) throw new Error('账号服务返回的用量时间不对')
+    const newest = Math.max(...seconds)
+    // 整页都是同一秒的，前一秒为止会漏掉这一秒里翻页以后的，就读到这一秒为止。
+    const isOneSecond = seconds.every((second) => second === newest)
+    const head = isOneSecond ? [] : latest.filter(({ createdAt }) => Math.floor(Date.parse(createdAt) / 1000) === newest)
+    const settled = { ...query, endTimestamp: isOneSecond ? newest : newest - 1 }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const pages = await readPages(lease, settled)
+      const settledTotal = pages[0]!.total
+      // 总数还在变，说明有记录晚到，可能漏了一条。再读一遍，还不行就当没读到，不给客户看少算的数。
+      if (pages.some((page) => page.total !== settledTotal)) continue
+      const settledRecords = pages.flatMap(({ records }) => records.map((record) => ({ record, position: settledTotal - record.id })))
+      return { records: [...countFromOldest(head, settledTotal), ...settledRecords].slice(0, maxRowsPerKind), truncated: head.length + settledTotal > maxRowsPerKind }
+    }
+    throw new Error('读用量的时候记录一直在变')
   }
 
   async function scan(lease: BillingLease, span: Span): Promise<Scan> {
@@ -261,7 +290,6 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     const oldestRead = parts.filter(({ truncated }) => truncated).map(({ records }) => records.at(-1)?.record.createdAt ?? '')
     const coveredFrom = oldestRead.length ? oldestRead.reduce((latest, at) => at > latest ? at : latest) : null
     const rows = new Map<string, { row: UsageRow; position: number }>()
-    // 读的时候又来了新记录，后面几页会往后错一位，同一条可能出现两次。
     for (const { record, position } of parts.flatMap(({ records }) => records)) {
       const row = toUsageRow(record, who, unit)
       if (!row || (coveredFrom !== null && row.occurredAt < coveredFrom)) continue
