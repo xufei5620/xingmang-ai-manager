@@ -41,6 +41,23 @@ function index(...conversations: IndexedConversation[]): NativeChatIndex {
   return { conversations, defaults: {}, defaultProviderId: null }
 }
 
+async function startProjectChat(chat: ReturnType<typeof chatFixture>['chat']) {
+  const folder = take(await chat.selectProjectFolder()).folder!
+  return take(await chat.createConversation({ providerId: 'codex', projectFolderId: folder.folderId, permissionMode: 'ask' })).conversationId
+}
+
+async function writeVersionOneIndex(root: string, original: NativeChatIndex) {
+  const file = path.join(root, 'native-chat', 'v1', 'xm', 'user-314', 'index.json')
+  const laterFields = ['titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent', 'retiredRequests', 'skillTurns']
+  const conversations = original.conversations.map(record =>
+    Object.fromEntries(Object.entries(record).filter(([field]) => !laterFields.includes(field))))
+  const payload = { version: 1, siteId: account.siteId, userId: account.userId, index: { ...original, conversations } }
+  const checksum = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+  const old = JSON.stringify({ ...payload, checksum }) + '\n'
+  await fs.writeFile(file, old)
+  return { file, old }
+}
+
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xm-chat-projects-'))
   roots.push(root)
@@ -113,25 +130,14 @@ describe('chat projects in the main window', () => {
     chosen = path.join(root, 'demo')
     await fs.mkdir(chosen)
     const codex = { providerId: 'codex' }
-    async function start() {
-      const folder = take(await chat.selectProjectFolder()).folder!
-      return take(await chat.createConversation({ ...codex, projectFolderId: folder.folderId, permissionMode: 'ask' })).conversationId
-    }
-    const first = await start()
-    const file = path.join(root, 'native-chat', 'v1', 'xm', 'user-314', 'index.json')
-    const original = await store.read(account)
-    const laterFields = ['titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent', 'retiredRequests', 'skillTurns']
-    const legacy = Object.fromEntries(Object.entries(original.conversations[0]).filter(([field]) => !laterFields.includes(field)))
-    const payload = { version: 1, siteId: account.siteId, userId: account.userId, index: { ...original, conversations: [legacy] } }
-    const checksum = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
-    const old = JSON.stringify({ ...payload, checksum }) + '\n'
-    await fs.writeFile(file, old)
+    const first = await startProjectChat(chat)
+    const { file, old } = await writeVersionOneIndex(root, await store.read(account))
     const open = () => createChatProjects(store, () => account, { dataDirectory: root, nativeChat: chat })
     const { projectId } = take(await open().listProjects(codex)).items[0]
     take(await open().updateProject({ projectId, action: 'remove', ...codex }))
     expect(take(await open().listProjects(codex)).items).toEqual([])
     expect(await fs.readFile(file, 'utf8')).toBe(old)
-    const second = await start()
+    const second = await startProjectChat(chat)
     const before = await fs.readFile(file)
     const restored = take(await open().listProjects(codex)).items
     expect(restored).toMatchObject([{ projectId, conversationIds: [second, first], pinned: false }])
@@ -140,6 +146,33 @@ describe('chat projects in the main window', () => {
     take(await chat.removeConversation({ conversationId: second }))
     expect(take(await open().listProjects(codex)).items).toMatchObject([{ projectId, pinned: true, conversationIds: [first] }])
     expect((await store.read(account)).conversations[0].folderIdentity).toBeNull()
+  })
+
+  it.each(['folder', 'parent'])('isolates an older replacement before the first legacy edit when moving the %s', async target => {
+    let chosen = ''
+    const { chat, store, root } = chatFixture({}, { chooseFolder: async () => chosen })
+    const other = path.join(root, 'other')
+    const previous = path.join(root, 'demo')
+    const project = (base: string) => target === 'parent' ? path.join(base, 'nested') : base
+    await fs.mkdir(project(other), { recursive: true })
+    chosen = project(previous)
+    await fs.mkdir(chosen, { recursive: true })
+    const codex = { providerId: 'codex' }
+    const first = await startProjectChat(chat)
+    const { file, old } = await writeVersionOneIndex(root, await store.read(account))
+    await fs.rename(previous, path.join(root, 'moved'))
+    await fs.rename(other, previous)
+    const open = () => createChatProjects(store, () => account, { dataDirectory: root, nativeChat: chat })
+    const { projectId } = take(await open().listProjects(codex)).items[0]
+    take(await open().updateProject({ action: 'rename', projectId, displayName: '原项目' }))
+    take(await open().updateProject({ action: 'remove', projectId, ...codex }))
+    expect(await fs.readFile(file, 'utf8')).toBe(old)
+    const second = await startProjectChat(chat)
+    const visible = take(await open().listProjects(codex)).items
+    expect(visible).toMatchObject([{ displayName: path.basename(chosen), conversationIds: [second], pinned: false }])
+    expect(visible[0].projectId).not.toBe(projectId)
+    take(await chat.removeConversation({ conversationId: first }))
+    expect(take(await open().listProjects(codex)).items).toEqual(visible)
   })
 
   it.each([false, true])('keeps a replacement out of a removed legacy group even when older (delete original: %s)', async deleteOriginal => {

@@ -112,6 +112,9 @@ function resolveOldProjectIds(settings: Preferences, records: readonly IndexedCo
   }
   if (!resolved.size) return
   for (const [old, item] of Object.entries(settings)) {
+    // An explicit empty link is a checked but unverified legacy group.
+    // Removing its last chat does not make the remaining directory its owner.
+    if (item.linked?.ids.length === 0) continue
     // A link already bound to a disk ID can outlive every original chat.
     // Never transfer its settings to a new occupant of the same path.
     const hasUnresolvedLink = item.linked?.ids.some(id => !resolved.get(id))
@@ -129,7 +132,28 @@ function inspectProjectDirectory(directory: string) {
   if (findReparseComponent(directory)) reject('PROJECT_FOLDER_NOT_FOUND')
   const info = lstatSync(directory, { bigint: true })
   if (!info.isDirectory() || info.isSymbolicLink() || !info.ino) reject('PROJECT_FOLDER_NOT_FOUND')
-  return { folderIdentity: [info.ino, info.birthtimeNs].join(':'), birthtimeNs: info.birthtimeNs }
+  return { folderIdentity: [info.ino, info.birthtimeNs].join(':'), birthtimeNs: info.birthtimeNs, ctimeNs: info.ctimeNs }
+}
+
+function legacyFolderIdentity(directory: string, firstChat: number): string | null {
+  const { folderIdentity, birthtimeNs, ctimeNs } = inspectProjectDirectory(directory)
+  if (realpathSync.native(directory) !== directory) return null
+  const created = Number(birthtimeNs / 1_000_000n)
+  if (created <= 0 || created > firstChat || ctimeNs < birthtimeNs) return null
+  // A rename preserves birth time. If a later change falls in the same
+  // millisecond as the chat, its order is unknown too.
+  if (ctimeNs !== birthtimeNs && Number(ctimeNs / 1_000_000n) >= firstChat) return null
+
+  // Moving a whole tree leaves the project directory itself untouched.
+  // A metadata change after the last entry edit can indicate an ancestor
+  // rename. Ordinary sibling creation updates the entry time as well.
+  const root = path.parse(directory).root
+  for (let parent = path.dirname(directory); parent !== root; parent = path.dirname(parent)) {
+    const info = lstatSync(parent, { bigint: true })
+    if (!info.isDirectory() || info.isSymbolicLink() || Number(info.birthtimeNs / 1_000_000n) > firstChat
+      || (info.ctimeNs > info.mtimeNs && Number(info.ctimeNs / 1_000_000n) >= firstChat)) return null
+  }
+  return folderIdentity
 }
 
 // Version-one chats have no disk identity. Only on an explicit edit of
@@ -143,24 +167,24 @@ function rememberLegacyFolder(
   const first = members[0]
   if (!item || item.linked || first.projectFolder.isDefaultWorkspace) return
   const directory = first.projectPath
-  if (members.some(record => record.folderIdentity || record.projectPath !== directory)
-    || records.some(record => record.folderIdentity && identify(record, true) === projectId)) return
+  if (members.some(record => record.folderIdentity || record.projectPath !== directory)) return
+  const linked: NonNullable<ChatProjectPreference['linked']> = { ids: [], displayName: first.projectFolder.displayName }
+  if (!isPreference({ linked })) return
+  item.linked = linked
+  if (records.some(record => record.folderIdentity && identify(record, true) === projectId)) return
   if (!path.isAbsolute(directory) || path.resolve(directory) !== directory || directory === path.parse(directory).root
     || (process.platform === 'win32' && !/^[a-z]:\\/i.test(directory))) return
-  let current: ReturnType<typeof inspectProjectDirectory>
+  let folderIdentity: string | null
   try {
-    current = inspectProjectDirectory(directory)
-    if (realpathSync.native(directory) !== directory) return
+    folderIdentity = legacyFolderIdentity(directory, Math.min(...members.map(record => Date.parse(record.createdAt))))
   } catch {
     // An unplugged drive must not prevent hiding, naming or pinning a project.
     return
   }
-  const created = Number(current.birthtimeNs / 1_000_000n)
-  if (created <= 0 || members.some(record => created > Date.parse(record.createdAt))) return
-  const id = identify({ ...first, folderIdentity: current.folderIdentity })
+  if (!folderIdentity) return
+  const id = identify({ ...first, folderIdentity })
   if (settings[id] || Object.values(settings).some(entry => entry.linked?.ids.includes(id))) return
-  const linked = { ids: [id], displayName: first.projectFolder.displayName }
-  if (isPreference({ linked })) item.linked = linked
+  linked.ids.push(id)
 }
 
 export function createChatProjects(
