@@ -434,6 +434,33 @@ describe('billing adapter in an account-scoped host', () => {
     expect(client.createTopupPayment).toHaveBeenCalledExactlyOnceWith(topup)
   })
 
+  it.each(['processing', 'review', 'success'] as const)('keeps the previous %s result when it arrives on the last top-up read', async (status) => {
+    const { client, window, accountWork, info } = fixture()
+    const readStatus = vi.fn(async () => status)
+    const adapter = createBillingAdapter({
+      client, assertReady: () => {}, accountWork, paymentWindow: window,
+      payments: { store: { read: async () => [], write: vi.fn() }, readStatus },
+    })
+    const { service, paymentService } = adapter
+    const previous = { tradeNo: checkout.tradeNo }
+    try {
+      expect(await service.topup.createTopupPayment(topup)).toMatchObject({ ok: true })
+      adapter.onPaymentTerminal({ ...previous, status: 'closed' })
+      expect(await paymentService?.acknowledge(previous)).toMatchObject({ ok: true })
+      await service.topup.getTopupInfo()
+      await service.topup.quoteTopupAmount({ amount: topup.amount })
+      client.getTopupInfo.mockImplementationOnce(async () => {
+        await paymentService?.check(previous)
+        return info
+      })
+      client.createTopupPayment.mockResolvedValueOnce({ ...checkout, tradeNo: 'other-order' })
+      expect(await service.topup.createTopupPayment(topup)).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+      expect(client.createTopupPayment).toHaveBeenCalledTimes(1)
+      expect(window.openUrl).toHaveBeenCalledTimes(1)
+      expect(await paymentService?.getCurrent()).toMatchObject({ data: { ...previous, stage: status === 'processing' ? 'crediting' : status } })
+    } finally { adapter.dispose() }
+  })
+
   it('never uses another display read or an earlier account to confirm the current charge', async () => {
     const { service, client, state, adapter } = fixture()
     await service.topup.getTopupInfo()

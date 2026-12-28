@@ -24,6 +24,10 @@ function installFakeBridge() {
     { id: 9, amount: 20, paidAmount: 18, tradeNo: 'USR900', paymentMethod: 'alipay', paymentProvider: 'epay', createdAt: '2026-12-20T03:00:00Z', completedAt: '2026-12-20T03:01:00Z', status: 'success' },
     { id: 8, amount: 50, paidAmount: 45, tradeNo: 'USR800', paymentMethod: 'wxpay', paymentProvider: 'epay', createdAt: '2026-12-18T03:00:00Z', completedAt: null, status: 'expired' },
   ]
+  if (setup.historicalOrders) {
+    orders[0] = { ...orders[0], paidAmount: 7.15, paidCurrency: 'USD' }
+    orders[1] = { ...orders[1], paidCurrency: null }
+  }
   const request = (index, change = {}) => ({ requestId: `req-${index}`, recordId: `r-${index}`, occurredAt: new Date(Date.now() - index * 60_000).toISOString(), sourceId: 'codex', origin: 'unmatched', conversationId: null, conversationTitle: null, keyName: null, model: 'gpt-demo', billing: { kind: 'balance' }, outcome: 'completed', amount: 0.5, inputTokens: 10, outputTokens: 20, cachedTokens: 0, imageCount: null, firstResponseMs: 100, durationMs: 1000, reasoningEffort: null, ...change })
   const usagePage = (query) => ({ page: query.page, pageSize: query.pageSize, total: 2, totalAmount: 1, conversationCount: null, requestCount: 2, imageCount: 0, dayTotals: [], coveredFrom: null, requests: [request(0), request(1, { billing: { kind: 'unknown' } })] })
   const profile = { id: 'p1', kind: 'business', title: '示例工作室', taxId: '91360200MA0000000X', email: 'demo@example.com', address: '', phone: '', bankName: '', bankAccount: '', revision: 1 }
@@ -260,6 +264,40 @@ export default function register({ check, open, visit }) {
     await payDialog(page).waitFor()
     assert.match(await payDialog(page).innerText(), /\$8\.50/)
     assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'alipay' }]])
+  })
+
+  check('recharge asks again when the selected currency changes between two uncertain offers', async (page) => {
+    const offer = {
+      creditMultiplier: 1.2, creditUnknownFrom: 0, amountOptions: [20],
+      paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 1, currency: 'USD' }],
+    }
+    await openRecharge(page, { siteId: 'api', offer })
+    await tier(page, '档位 20').click()
+    await page.evaluate(() => {
+      const current = window.fakeHost.offer
+      window.fakeHost.offer = { ...current, paymentMethods: [{ ...current.paymentMethods[0], currency: 'EUR' }] }
+    })
+    await tier(page, '去付款页确认').click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'createTopup') || document.body.innerText.includes('充值信息已变化'))
+    assert.equal((await called(page, 'createTopup')).length, 0)
+    await tier(page, '去付款页确认').click()
+    await payDialog(page).waitFor()
+    assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
+  check('recharge history and the order list show only the actual price of each historical order', async (page) => {
+    await openRecharge(page, { siteId: 'api', historicalOrders: true })
+    await page.setViewportSize({ width: 960, height: 560 })
+    const rows = settings(page).locator('.order-table .rec-row')
+    for (const section of ['充值记录', '订单发票']) {
+      if (section === '订单发票') await settings(page).getByRole('button', { name: section }).click()
+      await rows.nth(1).waitFor()
+      assert.match(await rows.first().innerText(), /\$7\.15/)
+      const missing = rows.nth(1)
+      assert.match(await missing.innerText(), /以付款页为准/)
+      assert.doesNotMatch(await missing.innerText(), /¥|\$/)
+      assert.equal(await missing.locator('.order-price-note').evaluate((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1), false)
+    }
   })
 
   check('recharge does not guess a currency in the custom field or below a method minimum', async (page) => {

@@ -7,7 +7,9 @@ import {
   paymentQrLimits,
   validatePaymentForm,
   validatePaymentQrCode,
+  validatePaymentQrCurrency,
   validatePaymentUrl,
+  type PaymentQrCodeInput,
   type PaymentWindowController,
 } from './payment-window'
 import type { RelayTopupCheckout } from './relay-backend'
@@ -43,8 +45,19 @@ async function openCheckout(
     const { url } = validatePaymentUrl(checkout.url)
     await paymentWindow.openUrl(url, parent, tradeNo)
   } else if (checkout.kind === 'qrcode') {
-    const { code, amount, currency } = checkout
-    const validated = validatePaymentQrCode({ code, amount, currency, tradeNo, expiresAt })
+    const { code, payable } = checkout
+    let validated: PaymentQrCodeInput
+    if (checkout.priceUnknown === true) {
+      // 缺价和有价是两种互斥的结果。不能靠加一个标记跳过已有价格的核对。
+      if ('amount' in checkout || 'currency' in checkout || 'payable' in checkout) throw new PaymentCheckoutRejected('二维码金额信息冲突')
+      validated = validatePaymentQrCode({ code, tradeNo, expiresAt, priceUnknown: true })
+    } else {
+      const { amount, currency } = checkout
+      validated = validatePaymentQrCode({ code, amount, currency, tradeNo, expiresAt })
+      if (payable !== undefined && (payable?.amount !== amount || validatePaymentQrCurrency(payable.currency) !== validated.currency)) {
+        throw new PaymentCheckoutRejected('二维码金额与订单不匹配')
+      }
+    }
     if (!paymentWindow.openQrCode) throw new PaymentCheckoutRejected('当前版本不支持二维码支付')
     await paymentWindow.openQrCode(validated, parent)
   } else {

@@ -15,7 +15,7 @@ const quotaPerUsd = 500_000
 
 const methodMarks: Readonly<Record<string, OrderPaymentMethod>> = { alipay: 'alipay', wxpay: 'wechat', wechat: 'wechat', wechatpay: 'wechat', balance: 'balance' }
 const methodLabels: Readonly<Record<string, string>> = { alipay: '支付宝', wxpay: '微信支付', wechat: '微信支付', wechatpay: '微信支付', qqpay: 'QQ 钱包' }
-/** 这几种收的是人民币。别的渠道没说收什么，不乱标。 */
+/** 仅星芒账号的这几种渠道确定收人民币。历史账号要看每一单。 */
 const yuanChannels: ReadonlySet<string> = new Set(['epay', 'alipay', 'wxpay', 'wechat', 'wechatpay', 'qqpay'])
 
 function normalizeMethod(type: string): string {
@@ -95,15 +95,19 @@ export interface PaymentContext {
   readonly today: Day
 }
 
+function resolvePaidCurrency(amount: number, currency: string | null | undefined): Currency | null {
+  return Number.isFinite(amount) && amount > 0 ? toCurrency(currency ?? '') : null
+}
+
 export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, today }: PaymentContext): PaymentRecord {
-  const currency = payment.payable && toCurrency(payment.payable.currency)
+  const currency = payment.payable && resolvePaidCurrency(payment.payable.amount, payment.payable.currency)
   return {
     stage: payment.stage,
     method: resolveMethodMark(payment.methodType),
     methodLabel: resolveMethodLabel(payment.methodType, payment.methodName),
     // 不认得的货币不写数，写成 ¥ 会看错。
     payable: payment.payable && currency ? payment.payable.amount : null,
-    payableCurrency: currency || 'CNY',
+    payableCurrency: currency,
     // 用余额买的没有订单号，手上那个只是主进程用来认的。
     tradeNo: payment.methodType === 'balance' ? null : payment.tradeNo,
     purpose: payment.kind === 'topup'
@@ -151,19 +155,28 @@ function describePaidTime({ createdAt, completedAt, status }: TopupOrder): strin
   return day === toLocalDay(createdAt) ? time : `${day} ${time}`
 }
 
+function resolveOrderPrice(order: TopupOrder, siteId: BillingCapabilities['siteId'], mark: OrderPaymentMethod): Pick<OrderRecord, 'amount' | 'currency'> {
+  if (siteId === 'api') {
+    const currency = resolvePaidCurrency(order.paidAmount, order.paidCurrency)
+    return { amount: currency ? order.paidAmount : null, currency }
+  }
+  const inYuan = yuanChannels.has(normalizeMethod(order.paymentProvider || order.paymentMethod))
+  return {
+    amount: order.paidAmount > 0 && (inYuan || mark === 'balance') ? order.paidAmount : null,
+    currency: mark === 'balance' ? accountCurrency : 'CNY',
+  }
+}
+
 export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['siteId'], invoiceOrders: readonly InvoiceOrder[], openTradeNo: string | null): OrderRecord {
   const kind = resolveOrderKind(order, siteId)
   const mark = resolveMethodMark(order.paymentMethod)
-  const inYuan = yuanChannels.has(normalizeMethod(order.paymentProvider || order.paymentMethod))
   const invoiceOrder = findInvoiceOrder(order, invoiceOrders)
   return {
     id: order.tradeNo || String(order.id),
     kind,
     planTitle: invoiceOrder?.planTitle ?? null,
     method: mark,
-    // 用余额买的扣的是余额；其余渠道没说货币的不写数。
-    amount: order.paidAmount > 0 && (inYuan || mark === 'balance') ? order.paidAmount : null,
-    currency: mark === 'balance' ? accountCurrency : 'CNY',
+    ...resolveOrderPrice(order, siteId, mark),
     creditCurrency: accountCurrency,
     status: orderStatusNames[order.status],
     canContinue: order.status === 'pending' && openTradeNo !== null && order.tradeNo === openTradeNo,
@@ -171,7 +184,7 @@ export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['si
     time: toLocalTime(order.createdAt),
     paidTime: describePaidTime(order),
     number: order.tradeNo || String(order.id),
-    // 历史账号的订单只记了付的那一档，倍数可能早就改过，不拿现在的去乘。
+    // 历史账号的到账倍数可能早就改过，不拿现在的去乘。
     creditedAmount: siteId === 'xm' && kind === 'topup' && order.status === 'success' && order.amount > 0 ? order.amount : null,
     monthlyQuota: null,
     invoice: invoiceOrder?.state === 'available' ? isRefund(order.status) ? 'none' : 'available' : invoiceOrder?.state === 'issued' || invoiceOrder?.state === 'held' ? 'issued' : 'none',

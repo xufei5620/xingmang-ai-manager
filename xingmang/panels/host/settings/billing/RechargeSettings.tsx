@@ -200,8 +200,10 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         if (state.open || state.payment !== previous) return stopPayment('订单状态已变化，请先核对上一笔付款。')
         if (!fresh.ok) return stopPayment('暂时无法核对充值金额，请稍后重试。')
         const method = toTopupMethods(fresh.data).find((item) => item.id === paymentMethod)
+        const currency = (offer: TopupInfo) => offer.paymentMethods.find((item) => item.provider === 'epay' && item.type === paymentMethod)?.currency
         const next = toTopupQuote(value, fresh.data, price, siteId)
         if (!method || value < Math.max(fresh.data.minTopup, method.minimum)
+          || currency(info) !== currency(fresh.data)
           || resolveTopupCurrency(info) !== resolveTopupCurrency(fresh.data)
           || next.credited !== quote.credited || next.bonus !== quote.bonus || next.payableUnknown !== quote.payableUnknown) {
           setPicked(pickAmount(value, fresh.data.amountOptions))

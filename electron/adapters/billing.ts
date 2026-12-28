@@ -18,7 +18,7 @@ import { requestDiagnosticsOf } from '../request-diagnostics'
 import { subscriptionPaymentType, withoutHiddenPaymentMethods } from '../payment-methods-off'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
 import type { RelayBackendClient, RelayBackendCapabilities, RelayTopupCheckout } from '../relay-backend'
-import { withSub2ApiBillingCheck } from '../sub2api-billing-check'
+import { sub2ApiPayable, withSub2ApiBillingCheck } from '../sub2api-billing-check'
 import type { BillingPaymentStore } from './billing-payment-store'
 import { createBillingPayments, type PaymentDraft } from './billing-payments'
 import { createBillingBalance, type BillingReadObservers } from './billing-balance'
@@ -83,8 +83,8 @@ function topupInfo(info: NewApiTopupInfo) {
     amountOptions: [...info.amountOptions], discounts: { ...info.discounts },
     ...(info.creditMultiplier !== undefined ? { creditMultiplier: info.creditMultiplier } : {}),
     ...(info.creditUnknownFrom !== undefined ? { creditUnknownFrom: info.creditUnknownFrom } : {}),
-    paymentMethods: info.paymentMethods.map(({ type, name, provider, minTopup }) => ({
-      type, displayName: name, provider, minTopup,
+    paymentMethods: info.paymentMethods.map(({ type, name, provider, minTopup, currency }) => ({
+      type, displayName: name, provider, minTopup, ...(currency !== undefined ? { currency } : {}),
     })),
   }
 }
@@ -351,28 +351,40 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       const parsed = parseBilling(() => parseAccountTopupPaymentInput(input))
       const offer = shownTopup
       const price = shownPrice
-      await payments?.assertCanStart(lease)
+      const confirmPrevious = await payments?.assertCanStart(lease)
       check(lease)
-      if (price) {
-        if (!scope.active(price.lease) || price.amount !== parsed.amount) rejectChangedTopup()
+      if (price && (!scope.active(price.lease) || price.amount !== parsed.amount)) rejectChangedTopup()
+      // 星芒站有单独的报价接口。历史站的报价和规则来自同一个接口，不能分两次取。
+      if (price && lease.siteId === 'xm') {
         const latest = await client.quoteTopupAmount({ amount: parsed.amount })
         check(lease)
         if (latest.amount !== parsed.amount || latest.payableAmount !== price.payableAmount) rejectChangedTopup()
       }
       const info = await paymentInfo(lease)
-      if (price !== shownPrice || offer !== shownTopup) rejectChangedTopup()
-      if (offer && (!scope.active(offer.lease)
+      // 余额试算和下单只走易支付。其余渠道供支持它们的订阅套餐使用。
+      const method = info.paymentMethods.find(m => m.provider === 'epay' && m.type === parsed.paymentMethod)
+      if (!method) return rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
+      if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
+      const previousMethod = offer?.info.paymentMethods.find(m => m.provider === 'epay' && m.type === parsed.paymentMethod)
+      if (offer && (!scope.active(offer.lease) || !previousMethod || previousMethod.currency !== method.currency
         || offer.info.discounts[parsed.amount] !== info.discounts[parsed.amount]
         || offer.info.creditMultiplier !== info.creditMultiplier
         || (parsed.amount >= (offer.info.creditUnknownFrom ?? Infinity)) !== (parsed.amount >= (info.creditUnknownFrom ?? Infinity)))) {
         rejectChangedTopup()
       }
-      // 余额试算和下单只走易支付。其余渠道供支持它们的订阅套餐使用。
-      const method = info.paymentMethods.find(m => m.provider === 'epay' && m.type === parsed.paymentMethod)
-      if (!method) return rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
-      if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
-      check(lease)
-      const checkout = await client.createTopupPayment(parsed)
+      if (lease.siteId === 'api' && price && (info.rechargeFeeRate === undefined
+        || sub2ApiPayable(parsed.amount, info.rechargeFeeRate) !== price.payableAmount)) rejectChangedTopup()
+
+      const beforeOrder = () => {
+        check(lease)
+        if (price !== shownPrice || offer !== shownTopup) rejectChangedTopup()
+        confirmPrevious?.()
+      }
+      beforeOrder()
+      // 主进程跟单开启时，客户端若先等了登录续期，也必须在真正发送前再看一次。
+      const checkout = confirmPrevious
+        ? await client.createTopupPayment(parsed, beforeOrder)
+        : await client.createTopupPayment(parsed)
       check(lease)
       const tradeNo = checkoutTradeNo(checkout)
       const open = () => openTopupCheckout(checkout, paymentWindow, options.parent?.())
@@ -386,14 +398,16 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       return presentTracked(lease, tradeNo, open)
     }, true),
     closePaymentWindow,
-    listTopupOrders: (query?: unknown) => run(async () => {
+    listTopupOrders: (query?: unknown) => run(async lease => {
       requireBilling()
       const input = parseBilling(() => parseAccountTopupOrdersQuery(
         query === undefined ? undefined : fields(query, ['page', 'pageSize', 'keyword']),
       ))
       const { page, pageSize, total, orders } = await client.listTopupOrders(input)
       return { page, pageSize, total, orders: orders.map(order => ({
-        id: order.id, amount: order.amount, paidAmount: order.money,
+        id: order.id, amount: order.amount,
+        paidAmount: lease.siteId === 'api' && !order.paidCurrency ? 0 : order.money,
+        ...(lease.siteId === 'api' ? { paidCurrency: order.paidCurrency ?? null } : {}),
         tradeNo: order.tradeNo, paymentMethod: order.paymentMethod, paymentProvider: order.paymentProvider,
         createdAt: order.createdAt, completedAt: order.completedAt,
         // 钱收到了还没到账的，不能写成待支付或支付失败，客户会再付一次。

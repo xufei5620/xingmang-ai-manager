@@ -1,4 +1,5 @@
 import type { RelayBackendCapabilities, RelayBackendClient } from './relay-backend'
+import { sub2ApiPayable } from './sub2api-billing-check'
 import type {
   NewApiAccountKeyCreateInput, NewApiAccountProfile, NewApiAccountProfileDetail,
   NewApiCliKeyResult, NewApiProvisionCliKeyInput,
@@ -135,12 +136,27 @@ function parseUsage(payload: unknown): NewApiAccountUsagePage {
   })
   const s = record(p.stats); return { page: num(p.page, 1), pageSize: num(p.page_size, 20), total: num(p.total, records.length), records, stats: { quota: num(s.total_actual_cost ?? s.total_cost), rpm: num(s.rpm), tpm: num(s.tpm) } }
 }
+function currencyCode(value: unknown): string | null {
+  return typeof value === 'string' && /^[a-zA-Z]{3}$/.test(value) ? value.toUpperCase() : null
+}
+
 function parseTopupInfo(payload: unknown): NewApiTopupInfo {
-  const p = record(payload); const methods = record(p.methods); const paymentMethods = Object.entries(methods).filter(([, value]) => record(value).available !== false).map(([type, value]) => { const x = record(value); return { name: str(x.display_name, type), type, provider: 'epay' as const, color: null, icon: null, minTopup: num(x.single_min) } })
+  const p = record(payload)
+  const paymentMethods = Object.entries(record(p.methods)).filter(([, value]) => record(value).available !== false).map(([type, value]) => {
+    const x = record(value)
+    return { name: str(x.display_name, type), type, provider: 'epay' as const, color: null, icon: null, minTopup: num(x.single_min), currency: currencyCode(x.currency) }
+  })
   const rawOptions = Array.isArray(p.amount_options) ? p.amount_options.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0) : []
   const amountOptions = rawOptions.length ? rawOptions.slice(0, 12) : [10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
   const unknownFrom = creditUnknownFrom(p)
-  return { onlineTopupEnabled: Boolean(p.payment_enabled ?? paymentMethods.length), stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods, minTopup: num(p.global_min ?? p.min_amount), amountOptions, discounts: {}, creditMultiplier: creditMultiplier(p.balance_recharge_multiplier), ...(unknownFrom === null ? {} : { creditUnknownFrom: unknownFrom }), topupLink: null }
+  return {
+    onlineTopupEnabled: Boolean(p.payment_enabled ?? paymentMethods.length), stripeTopupEnabled: false,
+    creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true,
+    paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods,
+    minTopup: num(p.global_min ?? p.min_amount), amountOptions, discounts: {}, topupLink: null,
+    rechargeFeeRate: num(p.recharge_fee_rate), creditMultiplier: creditMultiplier(p.balance_recharge_multiplier),
+    ...(unknownFrom === null ? {} : { creditUnknownFrom: unknownFrom }),
+  }
 }
 // 对照 Wei-Shaw/sub2api c14f577 的 payment_recharge_bonus.go：配了阶梯以后，够得上档位的金额会多送余额或少收钱，
 // 档位以下的不受影响。读不懂的档位当作从 0 起都说不准。
@@ -162,32 +178,37 @@ function creditUnknownFrom(p: Record<string, unknown>): number | null {
   return starts.length ? Math.min(...starts) : null
 }
 
-// 对齐 sub2api c14f577 的 payment/fee.go。整元档位乘费率百分数，单独把手续费向上取整到分。
-function rechargeFeeCents(amount: number, rate: number): number {
-  const [decimal, exponent = '0'] = rate.toString().split('e')
-  const [whole, fraction = ''] = decimal.split('.')
-  const places = fraction.length - Number(exponent)
-  if (places <= 0) return amount * rate
-  const scale = 10n ** BigInt(places)
-  return Number((BigInt(amount) * BigInt(whole + fraction) + scale - 1n) / scale)
-}
-
 // 保留旧版返回的默认倍数，无法确认的档位由 creditUnknownFrom 标记。
 function creditMultiplier(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 100 ? value : 1
 }
+// amount 是档位或到账金额，不是扣款。只认同一笔订单报出的实付和币种。
+function orderPrice(order: Record<string, unknown>) {
+  const currency = currencyCode(order.currency)
+  const paid = amount(order.pay_amount)
+  return currency && paid !== null && paid > 0 && Number(paid.toFixed(2)) === paid ? { amount: paid, currency } : null
+}
+
 // 充值和订阅走同一张下单接口，回来的也是同一种支付信息。
-function orderCheckout(payload: Record<string, unknown>, requestedAmount: number): Extract<NewApiSubscriptionCheckout, { kind: 'url' | 'qrcode' }> {
+function orderCheckout(payload: Record<string, unknown>): Extract<NewApiSubscriptionCheckout, { kind: 'url' | 'qrcode' }> {
   const tradeNo = str(payload.out_trade_no) || null
   const expiresAt = iso(payload.expires_at) || null
-  const currency = str(payload.currency)
-  const payable = typeof payload.pay_amount === 'number' && Number.isFinite(payload.pay_amount) && payload.pay_amount >= 0 && currency
-    ? { amount: payload.pay_amount, currency } : null
+  const payable = orderPrice(payload)
   const payUrl = str(payload.pay_url)
   if (payUrl) return { kind: 'url', url: payUrl, tradeNo, expiresAt, ...(payable ? { payable } : {}) }
   const qrCode = str(payload.qr_code)
-  if (qrCode) return { kind: 'qrcode', code: qrCode, tradeNo, expiresAt,
-    amount: num(payload.pay_amount ?? payload.amount, requestedAmount), currency: str(payload.currency, 'CNY'), ...(payable ? { payable } : {}) }
+  if (qrCode) {
+    const qr = { kind: 'qrcode' as const, code: qrCode, tradeNo, expiresAt }
+    if (payable) return { ...qr, ...payable, payable }
+    // 缺字段才显示待确认。非法字段仍交给支付窗口的原校验拦截。
+    const paid = num(payload.pay_amount)
+    const currency = str(payload.currency)
+    if ((payload.pay_amount != null && (paid <= 0 || paid > 1_000_000))
+      || (payload.currency != null && !currencyCode(currency))) {
+      return { ...qr, amount: 0, currency: '' }
+    }
+    return { ...qr, priceUnknown: true }
+  }
   throw new Error('账号服务未返回支付地址，请稍后重试或联系客服')
 }
 function orderStatus(value: unknown): NewApiTopupOrder['status'] {
@@ -217,7 +238,20 @@ function orderKind(value: unknown): NewApiTopupOrder['kind'] {
   return value === 'balance' || value === 'subscription' ? value : undefined
 }
 function parseOrders(payload: unknown): NewApiTopupOrdersPage {
-  const p = record(payload); const items = Array.isArray(p.items) ? p.items : []; const orders: NewApiTopupOrder[] = items.slice(0, 100).map((v) => { const x = record(v); const status = orderStatus(x.status); const settlement = orderSettlement(x.status); const refund = orderRefund(x.status); const kind = orderKind(x.order_type); return { id: num(x.id), amount: num(x.amount), money: num(x.pay_amount ?? x.amount), tradeNo: str(x.out_trade_no), paymentMethod: str(x.payment_type), paymentProvider: str(x.payment_type), createdAt: iso(x.created_at), completedAt: iso(x.completed_at) || null, status, ...(settlement ? { settlement } : {}), ...(refund ? { refund } : {}), ...(kind ? { kind } : {}) } })
+  const p = record(payload)
+  const items = Array.isArray(p.items) ? p.items : []
+  const orders = items.slice(0, 100).map((v) => {
+    const x = record(v)
+    const settlement = orderSettlement(x.status)
+    const refund = orderRefund(x.status)
+    const kind = orderKind(x.order_type)
+    return {
+      id: num(x.id), amount: num(x.amount), money: num(x.pay_amount), paidCurrency: orderPrice(x)?.currency ?? null,
+      tradeNo: str(x.out_trade_no), paymentMethod: str(x.payment_type), paymentProvider: str(x.payment_type),
+      createdAt: iso(x.created_at), completedAt: iso(x.completed_at) || null, status: orderStatus(x.status),
+      ...(settlement ? { settlement } : {}), ...(refund ? { refund } : {}), ...(kind ? { kind } : {}),
+    }
+  })
   return { page: num(p.page, 1), pageSize: num(p.page_size, 10), total: num(p.total, orders.length), orders }
 }
 function parsePlans(payload: unknown): NewApiSubscriptionPlan[] {
@@ -649,21 +683,22 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
     quoteTopupAmount: async (input) => {
       if (!Number.isSafeInteger(input.amount) || input.amount <= 0) throw new RealmAccountError('INVALID')
       const raw = record(await call(capture(), (saved, abort) => native.getPaymentCheckoutInfo(saved, abort)))
-      const feeRate = num(raw.recharge_fee_rate)
-      const cents = input.amount * 100 + rechargeFeeCents(input.amount, Math.max(0, feeRate))
-      if (!Number.isSafeInteger(cents)) throw new RealmAccountError('PROTOCOL')
-      const payableAmount = cents / 100
+      const payableAmount = sub2ApiPayable(input.amount, num(raw.recharge_fee_rate))
       return { amount: input.amount, payableAmount }
     },
-    createTopupPayment: async (input) => {
+    createTopupPayment: async (input, beforeOrder) => {
       if (!Number.isSafeInteger(input.amount) || input.amount <= 0 || typeof input.paymentMethod !== 'string' || !input.paymentMethod.trim()) throw new RealmAccountError('INVALID')
       const scope = capture()
       const amount = input.amount
       const paymentMethod = input.paymentMethod.trim()
       // Sub2API applies its balance multiplier and fee when creating the order.
       // Send the user's amount unchanged and keep this write in the captured account.
-      const payload = record(await call(scope, (saved, abort) => native.createPaymentOrder(saved, { amount, payment_type: paymentMethod, order_type: 'balance', is_mobile: false }, abort), true))
-      return orderCheckout(payload, amount)
+      const payload = record(await call(scope, (saved, abort) => {
+        // 等登录续期期间，上一笔也可能已经到账。
+        beforeOrder?.()
+        return native.createPaymentOrder(saved, { amount, payment_type: paymentMethod, order_type: 'balance', is_mobile: false }, abort)
+      }, true))
+      return orderCheckout(payload)
     },
     listTopupOrders: async (input = {}) => parseOrders(await call(capture(), (saved, abort) => native.listPaymentOrders(saved, { page: input.page, page_size: input.pageSize, keyword: input.keyword }, abort))),
     getTopupOrderStatus: async (tradeNo) => {
@@ -705,7 +740,7 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       const planId = input.planId
       const paymentMethod = input.paymentMethod.trim()
       const payload = record(await call(capture(), (saved, abort) => native.createPaymentOrder(saved, { plan_id: planId, payment_type: paymentMethod, order_type: 'subscription', is_mobile: false }, abort), true))
-      return orderCheckout(payload, 0)
+      return orderCheckout(payload)
     },
     purchaseSubscriptionWithBalance: unsupported,
     getUsage: async (input = {}) => {

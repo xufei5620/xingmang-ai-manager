@@ -397,6 +397,37 @@ describe('drawn QR payment page wording', () => {
     harness.controller.destroy()
   })
 
+  it('keeps the QR code and order number but shows no guessed amount or currency for an unpriced order', async () => {
+    const harness = createHarness()
+    const { code, tradeNo, expiresAt } = qrPayment()
+    await harness.controller.openQrCode({ code, tradeNo, expiresAt, priceUnknown: true })
+    const loaded = harness.window.loadURL.mock.calls[0]![0]
+    const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
+    expect(html).toContain('<p>金额：<strong>以付款页为准</strong></p>')
+    expect(html).toContain('<p>订单号：sub2-qr-1</p>')
+    expect(html).toContain('<img alt="支付二维码" src="data:image/png;base64,AA==">')
+    expect(html).not.toMatch(/0\.00|CNY|元/)
+    expect(html).not.toContain(code)
+    harness.controller.destroy()
+  })
+
+  it('does not accept prices mixed with the missing-price flag or an unsafe unpriced QR code', async () => {
+    const harness = createHarness()
+    const { code, tradeNo, expiresAt } = qrPayment()
+    const unknown = { code, tradeNo, expiresAt, priceUnknown: true }
+    for (const invalid of [
+      { ...unknown, amount: 0 },
+      { ...unknown, currency: 'USD' },
+      { ...qrPayment(), priceUnknown: true },
+      { ...unknown, code: 'file:///payment.html' },
+      { ...unknown, tradeNo: 'x'.repeat(256) },
+      { ...unknown, expiresAt: 'bad-date' },
+    ]) {
+      await expect(harness.controller.openQrCode(invalid as never)).rejects.toBeInstanceOf(PaymentCheckoutRejected)
+    }
+    expect(harness.createWindow).not.toHaveBeenCalled()
+  })
+
   it('does not mistake a midnight deadline line for a finished countdown', () => {
     const page = ['安全支付 - 星芒AI', '扫码支付', '金额：12.00 元', '订单号：sub2-qr-1', '请在今天 00:00 前完成付款'].join('\n')
     expect(detectPaymentWindowTerminalStatus(page)).toBeNull()

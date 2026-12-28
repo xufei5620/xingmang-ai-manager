@@ -6,7 +6,7 @@ import { Icon } from '../../../ui/Icon'
 import { PaymentMark } from '../orders/PaymentMethod'
 import { formatMoney } from '../records/money'
 import { CopyableText, Working } from '../records/RecordParts'
-import { canPayAgain, describePayment, type PaymentRecord } from './payment-view'
+import { canPayAgain, describePayable, describePayment, type PaymentRecord } from './payment-view'
 import '../records/records.css'
 import './payment.css'
 
@@ -68,7 +68,7 @@ function PaidAmount({ payment, previousBalance }: { payment: PaymentRecord; prev
 }
 
 export function PaymentDialog({ payment, previousBalance = null, canReopen, busy, onReturnToConversation, onOpenInvoice, onReopen, onCheckAgain, onPayAgain, onShowOrders, onContactSupport, onCopy, onClose }: PaymentDialogProps) {
-  const { stage, method, payable, payableCurrency, tradeNo } = payment
+  const { stage, method, tradeNo } = payment
   const { title, description } = describePayment(payment)
   const done = stage === 'success'
   const inProgress = stage === 'waiting' || stage === 'confirming' || stage === 'crediting'
@@ -80,7 +80,7 @@ export function PaymentDialog({ payment, previousBalance = null, canReopen, busy
           ? <span className="pay-done"><Icon name="check" size={30} /></span>
           : <span className="pay-logo"><PaymentMark method={method} size={34} /></span>}
         <h2>{title}</h2>
-        {done ? <PaidAmount payment={payment} previousBalance={previousBalance} /> : <b className="pay-amount">{payable === null ? '—' : formatMoney(payable, payableCurrency)}</b>}
+        {done ? <PaidAmount payment={payment} previousBalance={previousBalance} /> : <b className="pay-amount">{describePayable(payment)}</b>}
         {description && <p>{description}</p>}
         {inProgress && <i className="pay-progress" />}
         {!done && tradeNo && <div className="pay-number"><span>订单号</span><CopyableText text={tradeNo} onCopy={onCopy} /></div>}

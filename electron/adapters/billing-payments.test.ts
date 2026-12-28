@@ -307,6 +307,78 @@ describe('billing payments that are not simply unpaid', () => {
     f.adapter.dispose()
   })
 
+  it('keeps a credited order visible until the customer acknowledges its result', async () => {
+    const f = fixture()
+    const first = { tradeNo: 'order-1' }
+    await f.pay()
+    f.closeWindow(first.tradeNo)
+    await f.payments.acknowledge(first)
+    f.adapter.onPaymentTerminal({ status: 'success', ...first })
+    expect(await f.pay()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { ...first, stage: 'success', acknowledged: false } })
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    await f.payments.acknowledge(first)
+    expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
+    f.adapter.dispose()
+  })
+
+  it.each([['processing', 'review', 'review'], ['review', 'processing', 'crediting']] as const)(
+    'asks for fresh consent when %s changes to %s during a top-up',
+    async (before, after, stage) => {
+      const f = fixture(memoryStore(), 'solov-api')
+      const first = { tradeNo: 'order-1' }
+      await f.pay()
+      f.closeWindow(first.tradeNo)
+      f.readStatus.mockResolvedValue(before)
+      await f.payments.check(first)
+      await f.payments.acknowledge(first)
+      f.client.getTopupInfo.mockImplementationOnce(async () => {
+        f.readStatus.mockResolvedValue(after)
+        await f.payments.check(first)
+        return f.info
+      })
+      expect(await f.pay()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+      expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { ...first, stage, acknowledged: false } })
+      expect((await f.pay()).ok).toBe(false)
+      expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+      await f.payments.acknowledge(first)
+      expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
+      f.adapter.dispose()
+    },
+  )
+
+  it('does not block a new account on an unseen payment result from the previous account', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    f.adapter.onPaymentTerminal({ status: 'success', tradeNo: 'order-1' })
+    f.state.userId += 1
+    f.state.revision += 1
+    f.adapter.onSessionChanged()
+    expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
+    expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { tradeNo: 'order-2', stage: 'waiting' } })
+    f.adapter.dispose()
+  })
+
+  it('never resumes the old attempt after the customer dismisses a new success before the final check', async () => {
+    const f = fixture()
+    const first = { tradeNo: 'order-1' }
+    await f.pay()
+    f.closeWindow(first.tradeNo)
+    await f.payments.acknowledge(first)
+    f.client.getTopupInfo.mockImplementationOnce(async () => {
+      f.adapter.onPaymentTerminal({ status: 'success', ...first })
+      await f.payments.acknowledge(first)
+      return f.info
+    })
+    expect(await f.pay()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    expect(await currentStage(f.payments)).toBeNull()
+    expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
+    f.adapter.dispose()
+  })
+
   it('asks a historical site as soon as the window closes and never takes back that the money arrived', async () => {
     const f = fixture(memoryStore(), 'solov-api')
     await f.pay()

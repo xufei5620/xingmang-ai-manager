@@ -856,6 +856,90 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(await topup.createTopupPayment(input)).toMatchObject({ ok: true, data: { tradeNo: 'trade-new' } })
     expect(orders().map(({ body }) => body)).toEqual([{ amount: 10, payment_type: 'alipay', order_type: 'balance', is_mobile: false }])
   })
+  it.each([
+    [2, 3, 'CNY', 'CNY'], [2, 1, 'CNY', 'CNY'], [2, 2, 'USD', 'EUR'],
+  ] as const)('checks the last rules as one offer (fee %s to %s, currency %s to %s)', async (before, after, first, last) => {
+    const f = fixture()
+    let changed = false
+    let reads = 0
+    const submitted = vi.fn()
+    f.state.override = ({ url }) => {
+      if (url.pathname.endsWith('/payment/checkout-info')) return json({
+        balance_recharge_multiplier: 1.5, recharge_fee_rate: changed ? after : before,
+        methods: { alipay: { currency: changed ? last : first } },
+      })
+      if (url.pathname.endsWith('/payment/orders')) {
+        submitted()
+        return json({ pay_url: 'https://pay.example.test/recharge', out_trade_no: 'trade-confirmed' })
+      }
+    }
+    await f.client.login(loginInput)
+    const topup = workbench({
+      ...f.client,
+      getTopupInfo: () => {
+        // Only the final rules read sees the change. All preceding quotes still agree.
+        if (++reads === 2) changed = true
+        return f.client.getTopupInfo()
+      },
+    }).topup
+    const input = { amount: 10, paymentMethod: 'alipay' }
+    await topup.quoteTopupAmount({ amount: input.amount })
+    await topup.getTopupInfo()
+    expect(await topup.createTopupPayment(input)).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(submitted).not.toHaveBeenCalled()
+    await topup.quoteTopupAmount({ amount: input.amount })
+    await topup.getTopupInfo()
+    expect(await topup.createTopupPayment(input)).toMatchObject({ ok: true })
+    expect(submitted).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    [{ pay_amount: 7.15, currency: 'usd' }, { amount: 7.15, currency: 'USD' }],
+    [{ pay_amount: 9.8, currency: 'CNY' }, { amount: 9.8, currency: 'CNY' }],
+    [{ currency: 'USD' }, null], [{ pay_amount: 7.15 }, null], [{}, null],
+  ] as const)('keeps the same real price through QR, payment tracking and order history: %j', async (price, expected) => {
+    const f = fixture()
+    const order = { id: 9, amount: 16, out_trade_no: 'qr-order', payment_type: 'alipay', ...price }
+    f.state.override = ({ url }) => {
+      if (url.pathname.endsWith('/payment/checkout-info')) return json({
+        balance_recharge_multiplier: 1.6, methods: { alipay: { currency: 'CNY' } },
+      })
+      if (url.pathname.endsWith('/payment/orders')) return json({ ...order, qr_code: 'weixin://wxpay/bizpayurl?pr=test' })
+      if (url.pathname.endsWith('/payment/orders/my')) return json({ items: [order] })
+    }
+    await f.client.login(loginInput)
+    const openQrCode = vi.fn()
+    const assertReady = () => {}
+    const adapter = createBillingAdapter({
+      client: f.client, assertReady, accountWork: createAccountWorkGate({ assertReady, revision: () => f.client.getSessionRevision!() }),
+      paymentWindow: { open: vi.fn(), openUrl: vi.fn(), openQrCode, close: vi.fn(), isOpen: () => false },
+      payments: { store: { read: async () => [], write: vi.fn() }, readStatus: async () => 'pending' },
+    })
+    try {
+      const { topup } = adapter.service
+      await topup.getTopupInfo()
+      await topup.quoteTopupAmount({ amount: 10 })
+      expect(await topup.createTopupPayment({ amount: 10, paymentMethod: 'alipay' })).toMatchObject({ ok: true })
+      expect(openQrCode).toHaveBeenCalledTimes(1)
+      expect(openQrCode.mock.calls[0][0]).toMatchObject(expected ?? { priceUnknown: true })
+      expect(await adapter.paymentService?.getCurrent()).toMatchObject({ data: { tradeNo: 'qr-order', payable: expected } })
+      const result = await topup.listTopupOrders()
+      expect(result).toMatchObject({ ok: true, data: { orders: [{
+        tradeNo: 'qr-order', paidAmount: expected?.amount ?? 0, paidCurrency: expected?.currency ?? null,
+      }] } })
+    } finally { adapter.dispose() }
+  })
+
+  it('checks a delayed historical order again inside the session operation without sending it', async () => {
+    const f = fixture()
+    const stop = new Error('previous order changed')
+    const refused = vi.fn(() => { throw stop })
+    await f.client.login(loginInput)
+    await expect(f.client.createTopupPayment({ amount: 10, paymentMethod: 'alipay' }, refused)).rejects.toBe(stop)
+    expect(refused).toHaveBeenCalledOnce()
+    expect(f.calls.some(({ url }) => url.pathname.endsWith('/payment/orders'))).toBe(false)
+  })
+
   it('creates a Sub2API recharge order and supports QR-only providers', async () => {
     const f = fixture()
     f.state.override = ({ url, init, body }) => {

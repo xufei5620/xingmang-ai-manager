@@ -2099,6 +2099,24 @@ describe('billing and subscription requests', () => {
     await expect(client.quoteTopupAmount({ amount: 10 })).rejects.toThrow('[REDACTED]')
   })
 
+  it('rechecks permission to place the order before every top-up request leaves the client', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    let changed = false
+    const client = await authenticatedClient(fetchImpl, { retryOffProxy: async () => { changed = true; return true } })
+    fetchImpl.mockRejectedValueOnce(new Error('net::ERR_PROXY_CONNECTION_FAILED')).mockResolvedValueOnce(jsonResponse({
+      message: 'success', data: { out_trade_no: 'new', type: 'alipay' }, url: 'https://pay.example.com/submit',
+    }))
+    const input = { amount: 20, paymentMethod: 'alipay' }
+    const stop = new Error('previous order changed')
+    const beforeOrder = vi.fn(() => { if (changed) throw stop })
+    await expect(client.createTopupPayment(input, beforeOrder)).rejects.toBe(stop)
+    expect(beforeOrder).toHaveBeenCalledTimes(2)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body))).toEqual({ amount: 20, payment_method: 'alipay' })
+    await expect(client.createTopupPayment(input, beforeOrder)).rejects.toBe(stop)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
   it('creates a bounded payment form without exposing the upstream response envelope', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)

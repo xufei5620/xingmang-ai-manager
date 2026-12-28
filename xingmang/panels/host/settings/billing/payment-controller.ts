@@ -70,10 +70,13 @@ export function createPaymentController(options: PaymentControllerOptions) {
     if (disposed) return
     const previous = store.getState().payment
     // 问着的这一会儿有了结果，或者换了一单，就不用再问了。
-    if (answerPayTwice && (payment?.tradeNo !== store.getState().payTwice?.tradeNo || (payment && isPaymentSettled(payment.stage)))) answerPayTwice(false)
+    const asked = store.getState().payTwice
+    if (answerPayTwice && (payment?.tradeNo !== asked?.tradeNo || payment?.stage !== asked?.stage)) answerPayTwice(false)
     if (!payment) return patch({ payment: null, open: false, busy: false })
     const isNew = previous?.tradeNo !== payment.tradeNo
     const settled = isPaymentSettled(payment.stage)
+    // 之前关掉的是未付款提示，不能顺带关掉后来才收到的收款结果。
+    if (!isNew && previous.stage !== payment.stage && mayBePaid(payment.stage)) dismissed.delete(payment.tradeNo)
     const seen = payment.acknowledged || dismissed.has(payment.tradeNo)
     const wasOpen = !isNew && store.getState().open
     // 关掉弹窗以后到账的，重新摆出来：客户等的就是它。没付、过期的不再打扰，直接收起。
@@ -139,14 +142,19 @@ export function createPaymentController(options: PaymentControllerOptions) {
 
   /** 上一单还没有结果、客户也没看过，就把它摆出来，不往下走。 */
   async function clearPrevious(): Promise<boolean> {
+    const before = changes
     const current = await settle(() => payments.getCurrent())
-    if (disposed) return false
+    if (disposed || before !== changes) return false
     if (!current.ok) {
       options.notify(current.error.customerMessage)
       return false
     }
     let unfinished = current.data
     if (!unfinished) return true
+    if (unfinished.stage === 'success') {
+      show(unfinished)
+      return false
+    }
     if (!isPaymentSettled(unfinished.stage)) {
       const { tradeNo } = unfinished
       if (!unfinished.acknowledged && !dismissed.has(tradeNo)) {
@@ -155,10 +163,8 @@ export function createPaymentController(options: PaymentControllerOptions) {
       }
       // 客户关掉以后可能刚好付成了，另下一单之前再问一次站点。问不到就照手上的来。
       const latest = await settle(() => payments.check({ tradeNo }))
-      if (disposed) return false
-      // 问的这一会儿已经报了到账，晚回来的旧结果不能当成还没付，再往下下一单。
-      const shown = store.getState().payment
-      if (shown?.tradeNo === tradeNo && shown.stage === 'success') return false
+      // 主进程已推送新结果，查询的旧回话不能代替客户确认这一笔。
+      if (disposed || before !== changes) return false
       if (latest.ok) unfinished = latest.data
       if (unfinished.stage === 'success') {
         show(unfinished)

@@ -14,9 +14,9 @@ export interface OrderRecord {
   planTitle: string | null
   /** 用充值码兑换的没有支付方式，是 null。 */
   method: OrderPaymentMethod | null
-  /** 实际付的钱。站点没给是 null，写“—”。 */
+  /** 实付和币种不齐的历史订单以付款页为准。 */
   amount: number | null
-  currency: Currency
+  currency: Currency | null
   status: OrderStatus
   /** 待支付的这一单还能不能回到原来的付款页。不能的不出“继续支付”。 */
   canContinue: boolean
@@ -80,15 +80,25 @@ export function describeOrderTime({ day, time }: Pick<OrderRecord, 'day' | 'time
 }
 
 export interface OrdersSummary {
-  /** 真正从支付宝、微信付出去的钱。充值码和用余额买的不算，免得同一笔钱算两遍。 */
-  paidAmount: number
+  /** 在线支付的实付合计。充值码和用余额买的不算，免得同一笔钱算两遍。 */
+  paidAmount: number | null
+  /** 原来的汇总只记人民币。混合币种或缺实付时不报合计。 */
+  paidCurrency?: Currency
   paidCount: number
 }
 
 export function summarizeOrders(orders: ReadonlyArray<OrderRecord>): OrdersSummary {
-  const paid = orders.filter(({ status }) => status === 'paid')
-  return {
-    paidCount: paid.length,
-    paidAmount: paid.filter(({ method, currency }) => method !== null && method !== 'balance' && currency === 'CNY').reduce((sum, { amount }) => sum + (amount ?? 0), 0),
+  const paidCount = orders.filter(({ status }) => status === 'paid').length
+  // 渠道没有对应的图标，也可能是有实付金额的在线订单。
+  const online = orders.filter(({ kind, method }) => kind !== 'code' && method !== 'balance')
+  const paid = online.filter(({ status }) => status === 'paid')
+  // 全是未付款的订单时，也不能替未知币种或美元订单写出 ¥0.00。
+  if (paid.length === 0) return { paidCount, paidAmount: online.every(({ currency }) => currency === 'CNY') ? 0 : null }
+  const currency = paid[0].currency
+  let paidAmount = 0
+  for (const order of paid) {
+    if (!currency || order.currency !== currency || order.amount === null) return { paidCount, paidAmount: null }
+    paidAmount += order.amount
   }
+  return { paidCount, paidAmount, ...(currency === 'USD' && { paidCurrency: currency }) }
 }

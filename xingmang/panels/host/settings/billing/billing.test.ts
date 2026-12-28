@@ -110,6 +110,32 @@ describe('order mapping', () => {
     expect(toPaymentRecord({ ...payment, payable: { amount: 10, currency: 'usd' } }, { newBalance: null, plan: null, today: '2026-12-20' })).toMatchObject({ payable: 10, payableCurrency: 'USD' })
   })
 
+  it('uses the currency of each historical order even when its channel suggests another one', () => {
+    const usd = { ...order, paidCurrency: ' usd ', paidAmount: 3.15, status: 'success' } as const
+    const cny = { ...order, paymentMethod: 'stripe', paymentProvider: 'stripe', paidCurrency: 'CNY', paidAmount: 21.5 }
+    expect(toOrderRecord(usd, 'api', [], null)).toMatchObject({ amount: 3.15, currency: 'USD', creditedAmount: null })
+    expect(toOrderRecord(cny, 'api', [], null)).toMatchObject({ amount: 21.5, currency: 'CNY' })
+  })
+
+  it('does not infer an actual price from a tier, provider or method on the historical site', () => {
+    for (const paymentMethod of ['alipay', 'wxpay', 'balance', 'stripe']) {
+      expect(toOrderRecord({ ...order, paymentMethod }, 'api', [], null).amount).toBeNull()
+    }
+    for (const paidCurrency of [null, '', 'EUR']) {
+      expect(toOrderRecord({ ...order, paidCurrency }, 'api', [], null)).toMatchObject({ amount: null, currency: null })
+    }
+    for (const paidAmount of [0, -1, NaN, Infinity]) {
+      expect(toOrderRecord({ ...order, paidAmount, paidCurrency: 'USD' }, 'api', [], null)).toMatchObject({ amount: null, currency: null })
+    }
+  })
+
+  it('does not substitute a selected amount or a credited balance for an incomplete payment price', () => {
+    const context = { newBalance: 32, plan: null, today: '2026-12-20' } as const
+    for (const payable of [null, { amount: 18, currency: 'EUR' }, { amount: 0, currency: 'CNY' }, { amount: Infinity, currency: 'USD' }]) {
+      expect(toPaymentRecord({ ...payment, payable }, context)).toMatchObject({ payable: null, payableCurrency: null })
+    }
+  })
+
   it('matches an invoice by trade number first', () => {
     const invoiceOrder: InvoiceOrder = { orderRef: 'o', kind: 'topup', state: 'available', planTitle: null, amountMinor: 1800, occurredAt: order.createdAt, tradeNo: 'USR9', topupOrderId: null }
     expect(toOrderRecord({ ...order, status: 'success' }, 'xm', [invoiceOrder], null).invoice).toBe('available')
@@ -181,6 +207,30 @@ describe('payment controller', () => {
     await f.controller.place(f.placed)
     expect(f.placed).not.toHaveBeenCalled()
     expect(f.controller.getState()).toMatchObject({ open: true, placing: false, payment: { tradeNo: 'USR9' } })
+    f.stop()
+  })
+
+  it('does not dismiss a success first read at the start of another payment', async () => {
+    const f = controllerFixture()
+    await flush()
+    f.payments.getCurrent.mockResolvedValueOnce(uiOk({ ...payment, stage: 'success' }))
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: { stage: 'success' } })
+    f.stop()
+  })
+
+  it.each(['crediting', 'review'] as const)('keeps a newer %s notice when an earlier check answers unpaid', async (stage) => {
+    const f = controllerFixture({ ...payment, acknowledged: true })
+    await flush()
+    f.payments.check.mockImplementationOnce(async () => {
+      f.push({ ...payment, stage })
+      return uiOk({ ...payment, acknowledged: true })
+    })
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: { stage } })
     f.stop()
   })
 

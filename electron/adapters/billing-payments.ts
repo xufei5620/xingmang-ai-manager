@@ -3,7 +3,7 @@ import { isRecord } from '../input-guards'
 import type { PaymentOrderProgress } from '../new-api-client'
 import { paymentFollowUpDelayMs, type PaymentWindowTerminalEvent } from '../payment-window'
 import { storedMethodNameLength, storedPaymentLifetimeMs, storedPlanTitleLength, type BillingPaymentStore, type PaymentOwner, type StoredPayment } from './billing-payment-store'
-import { parseBilling, rejectBilling, rejectReopen, rejectUnfinishedPayment, type BillingLease, type createBillingScope } from './billing-scope'
+import { parseBilling, rejectBilling, rejectChangedPayment, rejectReopen, rejectUnfinishedPayment, type BillingLease, type createBillingScope } from './billing-scope'
 
 /** 站点已经收到钱、还没入账的，过了平常的跟单时限以后隔这么久问一次。 */
 const creditingFollowUpMs = 5 * 60 * 1_000
@@ -64,6 +64,8 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   const now = options.now ?? Date.now
   const listeners = new Set<(event: PaymentEvent) => void>()
   let tracked: Tracked | null = null
+  /** 即使客户在核价期间又收起了到账提示，之前点的那次付款也要作废。只记当前单，不算后台的旧单。 */
+  let paidRevision = 0
   /** 客户看过以后又另下了一单，前面那几单还没有结果的，不显示，但照样查到底。 */
   const background = new Set<Tracked>()
   /** 已经把盘上那份读进来的账号。 */
@@ -112,9 +114,11 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   }
   function move(target: Tracked, stage: Stage, lease: BillingLease, refreshes = true) {
     if (!live(target) || target.stage === stage || settled(target.stage)) return
-    if (mayBePaid(stage)) {
-      // 关掉弹窗时还不知道钱已经收到，那次不算同意再付一次。
-      if (!mayBePaid(target.stage)) setAcknowledged(target, lease, false)
+    if (mayBePaid(stage) || stage === 'success') {
+      if (tracked === target) paidRevision += 1
+      // 之前的确认只算当时看到的状态。已到账的马上要从盘上移除，只更新给客户看的那份。
+      if (stage === 'success') target.payment = { ...target.payment, acknowledged: false }
+      else setAcknowledged(target, lease, false)
     } else if (mayBePaid(target.stage) && !settled(stage)) return // 说过钱可能已收到的，不往回改口。
     target.stage = stage
     if (settled(stage) || stage === 'review') stopTimer(target)
@@ -246,11 +250,22 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   }
 
   return {
-    /** 下单之前问一句：上一单没有结果、客户也没看过，就不再下新的。 */
+    /** 先拦住没确认的旧单。充值还要核价、查规则，发出建单请求前用返回的函数同步再核对一次。 */
     async assertCanStart(lease: BillingLease) {
+      const owner = ownerKey(lease)
+      const revision = paidRevision
+      const arrived = tracked?.owner === owner && tracked.stage === 'success'
       await ensureLoaded(lease)
-      if (spending.has(ownerKey(lease))) rejectUnfinishedPayment()
-      if (tracked && tracked.owner === ownerKey(lease) && !settled(tracked.stage) && !tracked.payment.acknowledged) rejectUnfinishedPayment()
+      function checkPrevious() {
+        if (spending.has(owner)) rejectUnfinishedPayment()
+        if (tracked?.owner === owner && !settled(tracked.stage) && !tracked.payment.acknowledged) rejectUnfinishedPayment()
+      }
+      checkPrevious()
+      return () => {
+        scope.check(lease)
+        if (arrived || paidRevision !== revision) rejectChangedPayment()
+        checkPrevious()
+      }
     },
     /** 订单已经在站点建好、付款窗口还没打开时调用：先记下来，中途断电也找得回这一单。 */
     async begin(lease: BillingLease, tradeNo: string, expiresAt: string | null, draft: PaymentDraft, reopen: (lease: BillingLease) => Promise<unknown>) {

@@ -16,9 +16,9 @@ export interface PaymentRecord {
   method: OrderPaymentMethod
   /** 付款方式的名字，照站点返回的写。 */
   methodLabel: string
-  /** 实付多少。没读到是 null，写“—”，不猜。 */
+  /** 实付和币种要一起读到，缺一就以付款页为准。 */
   payable: number | null
-  payableCurrency: Currency
+  payableCurrency: Currency | null
   tradeNo: string | null
   purpose:
     | {
@@ -35,6 +35,11 @@ export interface PaymentRecord {
 export interface PaymentText {
   title: string
   description: string
+}
+
+export function describePayable({ method, payable, payableCurrency }: PaymentRecord): string {
+  if (payable === null || payableCurrency === null) return method === 'balance' ? '—' : '以付款页为准'
+  return formatMoney(payable, payableCurrency)
 }
 
 /** 只有站点明确说没付成，才写失败、才给“重新支付”，不然客户会多付一次。 */

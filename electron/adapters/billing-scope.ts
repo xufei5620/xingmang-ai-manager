@@ -52,6 +52,9 @@ export function rejectChangedTopup(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '充值信息已变化，请核对后重新付款。')
 }
 
+export function rejectChangedPayment(): never {
+  throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款状态已变化，请先查看那一单。')
+}
 export function rejectUnfinishedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
 }

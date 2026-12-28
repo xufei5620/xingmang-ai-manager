@@ -351,6 +351,8 @@ export interface NewApiTopupPaymentMethod {
   color: string | null
   icon: string | null
   minTopup: number
+  /** 仅历史站。付款前用本次读到的币种跟先前显示的规则核对。 */
+  currency?: string | null
 }
 
 export interface NewApiTopupInfo {
@@ -368,6 +370,8 @@ export interface NewApiTopupInfo {
   // Set only by accounts whose tiers are the amount paid: the balance credited is
   // amount × creditMultiplier. Absent = the tier is the amount credited (new-api).
   creditMultiplier?: number
+  /** 历史站在同一份规则里给出的手续费率。 */
+  rechargeFeeRate?: number
   /** 从这个金额起，按倍数算不出准确的实付或到账。缺省 = 都算得准。 */
   creditUnknownFrom?: number
   topupLink: string | null
@@ -417,6 +421,8 @@ export interface NewApiTopupOrder {
   id: number
   amount: number
   money: number
+  /** 历史站每笔订单自己的实付币种。实付资料不完整时为 null。 */
+  paidCurrency?: string | null
   tradeNo: string
   paymentMethod: string
   paymentProvider: string
@@ -504,15 +510,15 @@ export type NewApiSubscriptionCheckout =
     }
   // Only the history-account backend answers some channels (WeChat Native)
   // with a code to scan; new-api subscription checkout never does.
-  | {
+  | ({
       kind: 'qrcode'
       code: string
       tradeNo: string | null
       expiresAt: string | null
-      amount: number
-      currency: string
-      payable?: CheckoutPayable
-    }
+    } & (
+      | { amount: number; currency: string; payable?: CheckoutPayable; priceUnknown?: never }
+      | { priceUnknown: true; amount?: never; currency?: never; payable?: never }
+    ))
 
 export interface SubscriptionQuotaPeriod {
   period: 'daily' | 'weekly' | 'monthly'
@@ -974,7 +980,7 @@ export interface NewApiClientService extends RelayBackendClient {
   getBalance(): Promise<NewApiBalance>
   getTopupInfo(): Promise<NewApiTopupInfo>
   quoteTopupAmount(input: NewApiTopupAmountInput): Promise<NewApiTopupAmountQuote>
-  createTopupPayment(input: NewApiTopupPaymentInput): Promise<NewApiPaymentForm>
+  createTopupPayment(input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<NewApiPaymentForm>
   listTopupOrders(input?: NewApiTopupOrdersQuery): Promise<NewApiTopupOrdersPage>
   redeemTopupCode(code: string): Promise<NewApiRedemptionResult>
   transferAffiliateQuota(input: NewApiAffiliateTransferInput): Promise<void>
@@ -1223,6 +1229,8 @@ interface RequestContext {
 
 interface PerformRequestInit {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE'
+  /** 只供充值在排队、续期或线路切换后重验。不能随请求发送。 */
+  beforeOrder?: () => void
   headers?: Record<string, string>
   body?: unknown
   maxResponseBytes?: number
@@ -1358,6 +1366,7 @@ async function performRequestOnce(
   init: PerformRequestInit,
   label: string,
 ): Promise<NewApiRawResponse> {
+  init.beforeOrder?.()
   const url = new URL(pathName, ctx.origin)
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), ctx.timeoutMs)
@@ -3826,7 +3835,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     })
   )
 
-  const createTopupPayment = (input: NewApiTopupPaymentInput): Promise<NewApiPaymentForm> => (
+  const createTopupPayment = (input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<NewApiPaymentForm> => (
     withSession(async (current) => {
       const amount = validateTopupAmount(input.amount)
       const paymentMethod = input.paymentMethod.trim()
@@ -3836,6 +3845,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         topupPaymentPath,
         {
           method: 'POST',
+          beforeOrder,
           body: { amount, payment_method: paymentMethod },
           headers: authHeaders(current),
         },
