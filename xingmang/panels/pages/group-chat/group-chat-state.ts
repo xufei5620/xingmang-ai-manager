@@ -214,6 +214,11 @@ export function latestRoundOf(group: GroupChatView): GroupChatRoundView {
   return group.rounds[group.rounds.length - 1]
 }
 
+/** 有些成员后来没再被问到，它的最新回复也是历史。打开时没读到的，仍能按这一轮补读。 */
+export function needsRoundRead(group: GroupChatView, member: GroupChatMemberView, round: number): boolean {
+  return member.round !== round || (round < group.rounds.length && member.state === 'ready' && member.answer === null)
+}
+
 /** 卡片上那一版、那段回复是照哪句话做的。只问过一句的，页面上已经写着，不再写一遍。 */
 export function requestOf(group: GroupChatView, member: GroupChatMemberView): string {
   const { rounds } = group

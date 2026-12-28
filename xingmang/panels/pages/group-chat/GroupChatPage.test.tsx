@@ -4,7 +4,7 @@ import { emptyFollowUpDraft, groupChatFixtures, groupChatMembers, groupChatProje
 import { allFeatures } from '../../fixtures/open-features'
 import { UndoReport } from './GroupChatDialogs'
 import { GroupChatPage } from './GroupChatPage'
-import type { GroupChatActions, GroupChatFollowUpDraft } from './types'
+import type { GroupChatActions, GroupChatFollowUpDraft, GroupChatPageProps } from './types'
 
 function doNothing() {}
 
@@ -15,9 +15,9 @@ const actions: GroupChatActions = {
   onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,
 }
 
-function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0): string {
+function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0, answersOf: GroupChatPageProps['answersOf'] = (_groupId, round) => sampleRoundTexts[round]): string {
   return renderToStaticMarkup(
-    <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} answersOf={(_groupId, round) => sampleRoundTexts[round]} />,
+    <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} answersOf={answersOf} />,
   )
 }
 
@@ -42,6 +42,72 @@ describe('GroupChatPage', () => {
     expect(rounds[1]).toMatch(/改短一些，不超过 20 个字.*妈，花会谢，我常回来。.*已停止/s)
     expect(rounds[1]).not.toContain('Claude Code')
     expect(rounds[2]).toMatch(/再写一句适合发朋友圈的.*DeepSeek 的第三轮回复.*Claude Code 的第三轮回复/s)
+  })
+
+  it('offers one read retry per failed round, without retrying empty, pending or current replies', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.rounds
+    const members = group.members.map((member, index) => ({ ...member, answer: index === 0 ? '' : index === 1 ? null : '这次的回复' }))
+    const html = draw({ ...rest, groups: [{ ...group, members }] }, emptyFollowUpDraft, 0, (_groupId, round) => round === 1
+      ? { dsh: '', codex: null, claude: null }
+      : { codex: '停下前的回复' })
+    const [first, second, last] = html.split('class="group-chat-round"').slice(1)
+    expect(first.match(/aria-label="重新读取第 1 轮回复"/g)).toHaveLength(1)
+    expect(first).toContain('没有文字回复')
+    expect(first).not.toContain('aria-label="复制"')
+    expect(second).toContain('正在读取回复')
+    expect(second).toContain('停下前的回复')
+    expect(second).toContain('已停止')
+    expect(second).not.toContain('重新读取')
+    expect(last).toContain('没有文字回复')
+    expect(last).toContain('未读取到回复')
+    expect(last.match(/aria-label="复制"/g)).toHaveLength(1)
+    expect(last).not.toContain('重新读取')
+  })
+
+  it('keeps partial answers visible and lets the customer stop or answer an individual member', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.awaiting
+    const members = group.members.map((member) => ({ ...member, answer: `${member.displayName} 已写下的文字` }))
+    const html = draw({ ...rest, groups: [{ ...group, presentation: 'answers', members }] })
+    const round = html.split('class="group-chat-round"')[1]
+    for (const { displayName } of members) {
+      expect(round).toContain(`${displayName} 已写下的文字`)
+      expect(round).toContain(`aria-label="停止 ${displayName}"`)
+    }
+    expect(round).toContain('正在排版')
+    expect(round).toContain('等待确认')
+    expect(round).toContain('aria-label="查看 Codex 的请求"')
+    expect(html).toContain('aria-label="DeepSeek 待确认"')
+  })
+
+  it('shows the file preparation status and never offers a second stop while stopping', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.rounds
+    const [first, second, third] = group.members
+    const members = [{ ...first, state: 'preparing' as const, preparePercent: 48, answer: null }, { ...second, state: 'stopping' as const, answer: '还未停下' }, third]
+    const html = draw({ ...rest, groups: [{ ...group, members }] })
+    expect(html).toContain('准备文件中 48%')
+    expect(html).toContain('aria-label="停止 DeepSeek"')
+    expect(html).toContain('还未停下')
+    expect(html).toContain('正在停止')
+    expect(html).not.toContain('aria-label="停止 Codex"')
+  })
+
+  it('can reread an earlier answer even if this member skipped every later question', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const members = group.members.map((member) => member.providerId === 'claude' ? { ...member, state: 'ready' as const, answer: null } : member)
+    const current = { ...rest, groups: [{ ...group, members, presentation: 'answers' as const }] }
+    const show = (claude: string | null) => draw(current, emptyFollowUpDraft, 0, (_id, round) => ({ ...sampleRoundTexts[round], claude }))
+    expect(show(null)).toContain('重新读取第 1 轮回复')
+    expect(show('补回的第一轮内容')).toContain('补回的第一轮内容')
+  })
+
+  it('marks the latest answer of each member, even if they skipped the final round', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const html = draw({ ...rest, groups: [{ ...group, presentation: 'answers' }] })
+    const [first, second, last] = html.split('class="group-chat-round"').slice(1)
+    expect(first).toContain('data-provider="claude" data-latest="true"')
+    expect(first).not.toContain('data-provider="codex" data-latest')
+    expect(second).not.toContain('data-latest')
+    expect(last).toContain('data-provider="codex" data-latest="true"')
   })
 
   it('writes the question that the versions shown were made for, and offers the earlier ones', () => {

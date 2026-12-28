@@ -49,6 +49,30 @@ function later(change: Partial<GroupChatView>, updatedAt = '2030-01-01T00:00:00.
   return { ...group, ...change, updatedAt }
 }
 
+function historyGroup(latest: number, codexRound = latest): GroupChatView {
+  const members = [createMockGroupChatMember('dsh', { round: latest }), createMockGroupChatMember('codex', { round: codexRound })]
+  const rounds = Array.from({ length: latest }, (_, i) => ({
+    number: i + 1, text: String(i + 1), attachments: [], askedAt: group.createdAt,
+    members: members.filter(({ round }) => round > i).map(({ providerId, round }) => ({ providerId, end: round === i + 1 ? null : 'ready' as const })),
+  }))
+  return createMockGroupChatView({ members, rounds })
+}
+
+function roundResult(dsh: string | null, codex: string | null) {
+  return ok({ answers: [{ providerId: 'dsh', text: dsh }, { providerId: 'codex', text: codex }] })
+}
+
+async function openHistory(history: GroupChatView, readRound: GroupChatDomain['readRound'], other: Partial<GroupChatDomain> = {}) {
+  const events = createDomain({ readRound, readAnswers: async () => ok(history), getSnapshot: async () => ok({ lease, groups: [history], unreadable: 0 }), ...other })
+  const live = await open(events.domain)
+  live.openGroup(history.groupId)
+  return { live, emit: events.emit }
+}
+
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
 afterEach(() => store?.dispose())
 
 const notice = { noticeId: 'e1e1e1e1e1e1', reason: 'busy' as const, earlierFolder: true }
@@ -363,6 +387,148 @@ describe('the group chat page on real data', () => {
     expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '一甲', codex: null })
     await vi.waitFor(() => expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '一甲', codex: '一乙' }))
     expect(readRound).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries a missed earlier reply even if the member skipped all following rounds', async () => {
+    const history = historyGroup(2, 1)
+    const missing = { ...history, members: history.members.map((member) => ({ ...member, answer: null })) }
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('甲', '补回了'))
+      .mockResolvedValueOnce(roundResult('甲', null))
+    const { live } = await openHistory(missing, readRound)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    live.answersOf(group.groupId, 1, true)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '补回了' })
+    expect(readRound.mock.calls.map(([input]) => input.round)).toEqual([1, 1])
+  })
+
+  it('does not reuse a pending read when a missing current answer is restored and then becomes history', async () => {
+    const history = historyGroup(2, 1)
+    const missing = { ...history, members: history.members.map((member) => ({ ...member, answer: null })) }
+    let finish: (value: ReturnType<typeof roundResult>) => void = () => undefined
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('甲', '乙'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const { live, emit } = await openHistory(missing, readRound)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    emit({ type: 'group-updated', sessionRevision: 1, group: later(history) })
+    finish(roundResult('甲', null))
+    await nextTask()
+    emit({ type: 'group-updated', sessionRevision: 1, group: later(historyGroup(2), '2031-01-01T00:00:00.000Z') })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '乙' })
+  })
+
+  it('ignores a late answer from before another member moved on', async () => {
+    let finish: (value: ReturnType<typeof roundResult>) => void = () => undefined
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('甲', '乙'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const { live, emit } = await openHistory(historyGroup(2, 1), readRound)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(readRound).toHaveBeenCalledTimes(1)
+    emit({ type: 'group-updated', sessionRevision: 1, group: { ...historyGroup(2), updatedAt: '2030-01-01T00:00:00.000Z' } })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '乙' })
+    finish(roundResult('旧的', null))
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '乙' })
+  })
+
+  it.each(['reopen', 'account change'])('discards reads from a previous visit after %s even for the same group id', async (mode) => {
+    let finish: (value: ReturnType<typeof roundResult>) => void = () => undefined
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('新的', '乙'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const history = historyGroup(2)
+    let userId = 7
+    const { live } = await openHistory(history, readRound, { getSnapshot: async () => ok({ lease: { ...lease, userId }, groups: [history], unreadable: 0 }) })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    if (mode === 'account change') {
+      userId += 1
+      await live.load()
+    } else live.openNew()
+    live.openGroup(group.groupId)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    finish(roundResult('旧的', null))
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '新的', codex: '乙' })
+  })
+
+  it('drops cached replies and late reads when a group is removed', async () => {
+    let finish: (value: ReturnType<typeof ok<GroupChatView>>) => void = () => undefined
+    const history = historyGroup(2)
+    const { live, emit } = await openHistory(history, async () => roundResult('甲', '乙'), {
+      readAnswers: () => new Promise((resolve) => { finish = resolve }),
+    })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '乙' })
+    emit({ type: 'group-removed', sessionRevision: 1, groupId: group.groupId })
+    finish(ok(history))
+    await nextTask()
+    expect(live.getState()).toMatchObject({ groups: [], currentGroupId: null })
+    expect(live.getState().rounds).toEqual({})
+  })
+
+  it('retries only the requested failed round, keeping valid and empty replies', async () => {
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult(null, '补回'))
+      .mockResolvedValueOnce(roundResult('', null))
+      .mockResolvedValueOnce(roundResult('甲', '乙'))
+      .mockRejectedValueOnce(new Error('failed'))
+    const { live } = await openHistory(historyGroup(3), readRound)
+    live.answersOf(group.groupId, 1)
+    live.answersOf(group.groupId, 2)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '', codex: null })
+    expect(live.answersOf(group.groupId, 2, true)).toEqual({ dsh: '甲', codex: '乙' })
+    live.answersOf(group.groupId, 1, true)
+    live.answersOf(group.groupId, 1, true)
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '' })
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '', codex: null })
+    expect(toasts).toEqual([])
+    live.answersOf(group.groupId, 1, true)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '', codex: '补回' })
+    expect(readRound.mock.calls.map(([input]) => input.round)).toEqual([1, 2, 1, 1])
+  })
+
+  it('defers and bounds history reads, drains the queue and cancels unopened rounds when leaving', async () => {
+    let release: () => void = () => undefined
+    let gate = new Promise<void>((resolve) => { release = resolve })
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => {
+      await gate
+      return roundResult('甲', '乙')
+    })
+    const { live } = await openHistory(historyGroup(13), readRound)
+    const readAll = () => {
+      for (let round = 1; round <= 12; round += 1) {
+        live.answersOf(group.groupId, round)
+        live.answersOf(group.groupId, round)
+      }
+    }
+    readAll()
+    expect(readRound).not.toHaveBeenCalled()
+    await nextTask()
+    expect(readRound).toHaveBeenCalledTimes(4)
+    release()
+    await nextTask()
+    expect(readRound).toHaveBeenCalledTimes(12)
+    expect(Object.keys(live.getState().rounds)).toHaveLength(12)
+    live.openGroup(group.groupId)
+    gate = new Promise<void>((resolve) => { release = resolve })
+    readAll()
+    await nextTask()
+    live.openNew()
+    release()
+    await nextTask()
+    expect(readRound).toHaveBeenCalledTimes(16)
+    expect(live.getState().rounds).toEqual({})
   })
 
   it('takes pasted pictures from the clipboard, and says so when there is none', async () => {

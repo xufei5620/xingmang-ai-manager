@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict'
+
+export default function register({ check, open }) {
+  async function showHistory(page, scenario) {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    // 冷启动时预览页会加载几百份资源，性能记录可能已写满。直接记下这一页实际拿到的 React 地址。
+    const modules = {}
+    function rememberModule(response) {
+      if (!response.ok()) return
+      const url = response.url()
+      if (/\/deps\/react\.js(?:\?|$)/.test(url)) modules.react = url
+      if (/\/deps\/react-dom_client\.js(?:\?|$)/.test(url)) modules.dom = url
+    }
+    page.on('response', rememberModule)
+    try {
+      await open('应用3_AI群聊_5已完成', '.group-chat-main')
+    } finally {
+      page.off('response', rememberModule)
+    }
+    // 预览页一次给齐所有回复。换成同一个页面配可分批送入的假数据，按操作顺序交回历史和实时文字。
+    await page.evaluate(async ({ mode, react, dom }) => {
+      const { default: React } = await import(react)
+      const { default: ReactDom } = await import(dom)
+      const { GroupChatPage } = await import('/xingmang/panels/pages/group-chat/GroupChatPage.tsx')
+      const { groupChatUndrawnFixtures, groupChatMembers, groupChatProjects, emptyFollowUpDraft, sampleRoundTexts, samplePicture, sampleVersionFiles } = await import('/xingmang/panels/fixtures/group-chat.ts')
+      const fixture = groupChatUndrawnFixtures.versionRounds
+      const [group, other] = fixture.groups
+      const place = document.createElement('div')
+      document.querySelector('.group-chat-main').closest('.xm-app-layout').replaceWith(place)
+      const root = ReactDom.createRoot(place)
+      const adopted = mode === 'adopted'
+      const adoption = adopted ? { providerId: 'codex', version: 2 } : null
+      let currentGroupId = group.groupId
+      let members = group.members.map((member) => !adopted && member.round === 3 ? { ...member, state: 'running', answer: null } : member)
+      const texts = adopted ? { ...sampleRoundTexts } : {}
+      const drafts = new Map()
+      const calls = { retries: [], stops: [], sent: [] }
+      function draw() {
+        root.render(React.createElement(GroupChatPage, {
+          ...fixture, groups: [{ ...group, members, adoption }, other], currentGroupId, members: groupChatMembers, projects: groupChatProjects,
+          openFeatures: new Set(), back: { label: '应用中心', onBack: () => {} },
+          pictureOf: (_id, version, device) => samplePicture(version.providerId, device),
+          filesOf: () => sampleVersionFiles,
+          onOpenGroup(id) {
+            currentGroupId = id
+            draw()
+          },
+          followUpDraftOf: (id) => drafts.get(id) ?? emptyFollowUpDraft,
+          onFollowUpDraftChange(id, change) {
+            drafts.set(id, { ...drafts.get(id) ?? emptyFollowUpDraft, ...change })
+            draw()
+          },
+          onFollowUp(id, { text, providerIds }) {
+            calls.sent.push({ id, text, providerIds })
+            drafts.delete(id)
+            draw()
+          },
+          answersOf(id, round, retry) {
+            if (retry) {
+              calls.retries.push([id, round])
+              texts[round] = { ...texts[round], codex: '停止前的第二轮回复' }
+              draw()
+            }
+            return texts[round]
+          },
+          onStop(id, providerId) {
+            calls.stops.push([id, providerId])
+            members = members.map((member) => member.providerId === providerId ? { ...member, state: 'stopped' } : member)
+            draw()
+          },
+        }))
+      }
+      window.groupHistory = {
+        groupId: group.groupId, calls,
+        load() { Object.assign(texts, sampleRoundTexts); draw() },
+        stream() {
+          members = members.map((member) => member.providerId === 'codex' ? { ...member, answer: '还在写的第三轮回复' } : member)
+          draw()
+        },
+      }
+      draw()
+    }, { mode: scenario, ...modules })
+  }
+
+  check('late group answers respect scroll position, retry one round and keep live member controls in reach', async (page) => {
+    await showHistory(page, 'running')
+    await page.getByRole('radio', { name: '全部问答' }).click()
+    const view = page.locator('.group-chat-answers .xm-scroll-view')
+    const first = view.getByRole('group', { name: '第 1 轮' })
+    const second = view.getByRole('group', { name: '第 2 轮' })
+    const last = view.getByRole('group', { name: '第 3 轮' })
+    const id = await page.evaluate(() => window.groupHistory.groupId)
+    await first.getByText('正在读取回复').first().waitFor()
+    assert.ok(await view.evaluate((element) => element.scrollTop > 0))
+    await view.evaluate((element) => { element.scrollTop = 0 })
+    await page.evaluate(() => window.groupHistory.load())
+    await first.getByText('妈，花会谢，我会常回来。', { exact: true }).waitFor()
+    assert.equal(await view.evaluate((element) => element.scrollTop), 0)
+    assert.equal(await view.getByRole('button', { name: /^重新读取/ }).count(), 1)
+    await second.getByRole('button', { name: '重新读取第 2 轮回复' }).click()
+    await second.getByText('停止前的第二轮回复').waitFor()
+    assert.equal(await view.getByRole('button', { name: /^重新读取/ }).count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.groupHistory.calls.retries), [[id, 2]])
+
+    await view.evaluate((element) => { element.scrollTop = 0 })
+    await page.evaluate(() => window.groupHistory.stream())
+    await last.getByText('还在写的第三轮回复').waitFor()
+    assert.equal(await view.evaluate((element) => element.scrollTop), 0)
+    await page.getByRole('button', { name: '展开 花店官网' }).click()
+    await page.getByTitle('查看 Codex', { exact: true }).first().click()
+    const stop = last.getByRole('button', { name: '停止 Codex', exact: true })
+    // click 自带滚动，会掩盖点左栏仍然跳到第一轮、或误开成品全屏的问题。
+    assert.equal(await page.locator('.group-chat-card.zoomed').count(), 0)
+    assert.ok(await stop.evaluate((button) => {
+      const box = button.getBoundingClientRect()
+      const area = button.closest('.xm-scroll-view').getBoundingClientRect()
+      return box.top >= area.top && box.bottom <= area.bottom
+    }))
+    await stop.click()
+    await stop.waitFor({ state: 'detached' })
+    await last.getByRole('button', { name: '停止 DeepSeek' }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.groupHistory.calls.stops), [[id, 'codex']])
+  })
+}

@@ -189,7 +189,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
     )
   }
 
-  const roundList = <GroupChatRounds group={group} covered={covered} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={(providerId) => props.onResume(groupId, providerId)} />
+  const roundList = <GroupChatRounds group={group} covered={covered} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={(providerId) => props.onResume(groupId, providerId)} onShowRequest={setPromptId} />
   const showsRounds = content === 'rounds' && group.rounds.length > 1
 
   if (isPreparing(group)) return <PreparingGroup group={group} inspection={props.inspection} onCancel={() => props.onCancelStart(groupId)} />
@@ -252,6 +252,8 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
 export function GroupChatPage(props: GroupChatPageProps) {
   const { groups, projects, currentGroupId, dialog, back } = props
   const [zoomedId, setZoomedId] = useState<string | null>(null)
+  const [jump, setJump] = useState<{ groupId: string; providerId: string } | null>(null)
+  const main = useRef<HTMLDivElement>(null)
   const current = groups.find(({ groupId }) => groupId === currentGroupId)
 
   function open(groupId: string) {
@@ -260,11 +262,22 @@ export function GroupChatPage(props: GroupChatPageProps) {
   }
 
   function openMember(groupId: string, providerId: string) {
-    if (groupId !== currentGroupId) props.onOpenGroup(groupId)
-    const member = groups.find((group) => group.groupId === groupId)?.members.find((item) => item.providerId === providerId)
-    setZoomedId(member && member.currentVersion !== null ? providerId : null)
-    requestAnimationFrame(() => document.querySelector(`.group-chat-main [data-provider="${CSS.escape(providerId)}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
+    open(groupId)
+    setJump({ groupId, providerId })
   }
+
+  // 同一家可能回答过多轮。等目标群渲染后再找它最近回答的那一轮，只有看成品时才全屏。
+  useLayoutEffect(() => {
+    if (!jump || current?.groupId !== jump.groupId) return
+    const { providerId } = jump
+    const selector = `[data-provider="${CSS.escape(providerId)}"]`
+    const answer = main.current?.querySelector(`${selector}[data-latest]`)
+    const member = current.members.find((item) => item.providerId === providerId)
+    if (answer) answer.scrollIntoView({ block: 'start' })
+    else if (member && member.currentVersion !== null) setZoomedId(providerId)
+    else main.current?.querySelector(selector)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    setJump(null)
+  }, [current, jump])
 
   return (
     <AppLayout
@@ -272,7 +285,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
       back={back}
       column={<GroupChatColumn groups={groups} projects={projects} currentGroupId={currentGroupId} zoomedId={zoomedId} onOpenGroup={open} onOpenMember={openMember} unreadable={props.unreadable} onUndo={props.onUndo} onRequestDelete={props.onRequestDelete} />}
     >
-      <div className="group-chat-main">
+      <div className="group-chat-main" ref={main}>
         {current
           ? (
             <>
