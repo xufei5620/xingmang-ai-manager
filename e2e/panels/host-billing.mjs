@@ -546,6 +546,40 @@ export default function register({ check, open, visit }) {
     assert.equal(await payDialog(page).count(), 0)
   })
 
+  check('same-frame recharge code submissions keep the first request busy until it returns', async (page) => {
+    await openRecharge(page, { hold: 'redeem' })
+    await tier(page, '使用充值码').click()
+    const dialog = page.getByRole('dialog', { name: '使用充值码' })
+    await dialog.getByRole('textbox', { name: '充值码' }).fill('GOOD')
+    await dialog.locator('form').evaluate((form) => { form.requestSubmit(); form.requestSubmit() })
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    assert.deepEqual(await called(page, 'redeem'), [[{ code: 'GOOD' }]])
+    assert.equal(await dialog.getByRole('button', { name: '取消' }).isDisabled(), true)
+    await page.keyboard.press('Escape')
+    await dialog.getByText('正在使用').waitFor()
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText('$5.00 已到账，当前余额 $17.50').waitFor()
+    assert.equal(await dialog.getByText('上一笔操作还在处理').count(), 0)
+  })
+
+  check('a late redemption cannot reopen a dialog dismissed during submission', async (page) => {
+    await openRecharge(page, { hold: 'redeem' })
+    await tier(page, '使用充值码').click()
+    const dialog = page.getByRole('dialog', { name: '使用充值码' })
+    await dialog.getByRole('textbox', { name: '充值码' }).fill('GOOD')
+    const reads = (await called(page, 'listOrders')).length
+    await dialog.getByRole('button', { name: '取消' }).evaluate((cancel) => {
+      cancel.form.requestSubmit()
+      cancel.click()
+    })
+    await dialog.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.release())
+    await page.waitForFunction((before) => window.fakeHost.calls.filter(([name]) => name === 'listOrders').length > before, reads)
+    await tier(page, '使用充值码').click()
+    assert.equal(await dialog.getByRole('textbox', { name: '充值码' }).inputValue(), '')
+    assert.equal((await called(page, 'redeem')).length, 1)
+  })
+
   check('a recharge code reports why it failed and how much arrived', async (page) => {
     await openRecharge(page)
     await settings(page).getByRole('button', { name: '使用充值码' }).click()
