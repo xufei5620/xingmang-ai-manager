@@ -12,10 +12,23 @@ function installBotsHost() {
     restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
   }
   const sample = () => import('/xingmang/panels/fixtures/bots.ts')
+  let sales
   window.botCalls = []
   const bots = service({
     getOverview: async () => ok((await sample()).overview),
-    getCompanion: async () => ok((await sample()).salesDoneBot),
+    getCompanion: async () => {
+      sales = (await sample()).salesDoneBot
+      return ok(sales)
+    },
+    removeMemory: async ({ memoryId }) => {
+      sales = { ...sales, memories: sales.memories.filter((entry) => entry.memoryId !== memoryId) }
+      return ok(sales)
+    },
+    saveMemory: async ({ companionId, text }) => {
+      window.botCalls.push(['save', companionId, text])
+      sales = { ...sales, memories: [...sales.memories, { memoryId: crypto.randomUUID(), text }] }
+      return ok(sales)
+    },
     remove: async ({ companionId }) => {
       window.botCalls.push(['remove', companionId])
       return ok({ undoToken: 'restore-sales' })
@@ -67,6 +80,24 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '撤销' }).click()
     await remove.waitFor()
     assert.deepEqual(await page.evaluate(() => window.botCalls), [['remove', 'sales'], ['undo', 'restore-sales']])
+  }))
+
+  check('deleting two bot memories leaves both recoverable from the visible undo button', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    const original = await list.locator('div > span').allTextContents()
+    assert.equal(original.length, 2)
+    await remove.click()
+    await page.getByText('已删除记忆', { exact: true }).waitFor()
+    // 两次各自独立的点击，第二次不会被当作双击。
+    await page.waitForTimeout(550)
+    await remove.click()
+    await list.getByText('暂无记忆').waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await page.getByRole('button', { name: '撤销' }).click()
+    await list.locator('div > span').nth(1).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.botCalls), original.map((text) => ['save', 'sales', text]))
+    assert.deepEqual(await list.locator('div > span').allTextContents(), original)
   }))
 
   // 一种窗口一条，分得开，不挤在同一份里。

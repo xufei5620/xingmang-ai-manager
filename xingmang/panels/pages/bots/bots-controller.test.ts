@@ -24,10 +24,12 @@ function setUp(methods: Partial<Record<keyof CompanionDomainService, (input: nev
       return Promise.resolve(methods[name]?.(input))
     },
   }) as CompanionDomainService
-  const controller = createBotsController({ service: () => service, newId: () => `id-${id += 1}`, showToast: (toast) => { toasts.push(toast) }, onOpenMail: vi.fn(), onRecharge: vi.fn(), onChangeStartAtLogin: vi.fn() })
+  let active = service
+  const switchSession = () => { active = new Proxy(service, {}) }
+  const controller = createBotsController({ service: () => active, newId: () => `id-${id += 1}`, showToast: (toast) => { toasts.push(toast) }, onOpenMail: vi.fn(), onRecharge: vi.fn(), onChangeStartAtLogin: vi.fn() })
   controller.connect()
   const names = () => calls.map(([name]) => name)
-  return { controller, actions: controller.actions, calls, names, toasts, emit: (event: CompanionDomainEvent) => emit(event) }
+  return { controller, actions: controller.actions, calls, names, toasts, switchSession, emit: (event: CompanionDomainEvent) => emit(event) }
 }
 
 async function openBot(bot: CompanionDetail, methods: Parameters<typeof setUp>[0]) {
@@ -150,6 +152,116 @@ describe('createBotsController', () => {
     toasts[0]?.onAction?.()
     await settle()
     expect(calls.at(-1)).toEqual(['saveMemory', { companionId: 'sales', text: memory!.text }])
+  })
+
+  it('restores both queued memory deletions once, even when undo is clicked twice', async () => {
+    const { actions, calls, toasts } = await openBot(salesDoneBot, {
+      removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot),
+    })
+    await Promise.all(salesDoneBot.memories.map(({ memoryId }) => actions.onRemoveMemory('sales', memoryId)))
+    const undo = toasts.at(-1)
+    expect(undo?.text).toContain('2 条记忆')
+    undo?.onAction?.()
+    undo?.onAction?.()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory')).toEqual(salesDoneBot.memories.map(({ text }) => ['saveMemory', { companionId: 'sales', text }]))
+  })
+
+  it('does not restore a refused deletion or a memory already put back', async () => {
+    const [first, second] = salesDoneBot.memories
+    let refuse = true
+    const { actions, calls, toasts } = await openBot(salesDoneBot, {
+      removeMemory: () => refuse ? refused('UNAVAILABLE', '删除失败') : ok(salesDoneBot),
+      saveMemory: () => ok(salesDoneBot),
+    })
+    await actions.onRemoveMemory('sales', first!.memoryId)
+    refuse = false
+    await actions.onRemoveMemory('sales', second!.memoryId)
+    toasts.at(-1)?.onAction?.()
+    await settle()
+    await actions.onRemoveMemory('sales', first!.memoryId)
+    toasts.at(-1)?.onAction?.()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([second!.text, first!.text])
+  })
+
+  it('restores each memory to its own bot after a quick switch', async () => {
+    const other = { ...salesDoneBot, companionId: 'other' }
+    const { actions, calls, toasts } = await openBot(salesDoneBot, {
+      getCompanion: ({ companionId }: { companionId: string }) => ok(companionId === 'sales' ? salesDoneBot : other),
+      removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot),
+    })
+    const memory = salesDoneBot.memories[0]!
+    await actions.onRemoveMemory('sales', memory.memoryId)
+    await actions.onOpenBot('other')
+    await actions.onRemoveMemory('other', memory.memoryId)
+    toasts.at(-1)?.onAction?.()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory').map(([, { companionId }]) => companionId)).toEqual(['sales', 'other'])
+  })
+
+  it('starts a fresh undo after the previous deletion notice has expired', async () => {
+    vi.useFakeTimers()
+    try {
+      const { actions, calls, toasts } = await openBot(salesDoneBot, {
+        removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot),
+      })
+      const [first, second] = salesDoneBot.memories
+      await actions.onRemoveMemory('sales', first!.memoryId)
+      await vi.advanceTimersByTimeAsync(5000)
+      await actions.onRemoveMemory('sales', second!.memoryId)
+      toasts.at(-1)?.onAction?.()
+      await vi.runAllTimersAsync()
+      expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([second!.text])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the first undo when the next click is prompt but its reply is late', async () => {
+    vi.useFakeTimers()
+    try {
+      const [first, second] = salesDoneBot.memories
+      const { actions, calls, toasts } = await openBot(salesDoneBot, {
+        async removeMemory({ memoryId }: { memoryId: string }) {
+          if (memoryId === second!.memoryId) await new Promise((resolve) => setTimeout(resolve, 6000))
+          return ok(salesDoneBot)
+        },
+        saveMemory: () => ok(salesDoneBot),
+      })
+      await actions.onRemoveMemory('sales', first!.memoryId)
+      await vi.advanceTimersByTimeAsync(600)
+      const pending = actions.onRemoveMemory('sales', second!.memoryId)
+      await vi.advanceTimersByTimeAsync(6100)
+      await pending
+      toasts.at(-1)?.onAction?.()
+      await vi.runAllTimersAsync()
+      expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([first!.text, second!.text])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores old undo buttons and timers after a session switch', async () => {
+    vi.useFakeTimers()
+    try {
+      const [first, second] = salesDoneBot.memories
+      const { actions, calls, toasts, switchSession } = await openBot(salesDoneBot, {
+        removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot),
+      })
+      await actions.onRemoveMemory('sales', first!.memoryId)
+      await vi.advanceTimersByTimeAsync(3000)
+      switchSession()
+      toasts.at(-1)?.onAction?.()
+      await actions.onRemoveMemory('sales', second!.memoryId)
+      await vi.advanceTimersByTimeAsync(2000)
+      await actions.onRemoveMemory('sales', first!.memoryId)
+      toasts.at(-1)?.onAction?.()
+      await vi.runAllTimersAsync()
+      expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([second!.text, first!.text])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('never saves a waiting edit of a discarded draft into the next one', async () => {

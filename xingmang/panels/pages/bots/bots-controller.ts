@@ -57,6 +57,16 @@ type ShownBotChange = { readonly schedule?: CompanionSchedule; readonly ai?: Com
 const unsureCodes = new Set(['OPERATION_FAILED', 'UNAVAILABLE'])
 const failedToReach = '暂时无法完成，请重试'
 
+interface MemoryUndo {
+  service: BotsApi
+  items: { companionId: string; text: string }[]
+  pending: number
+  timer?: ReturnType<typeof setTimeout>
+}
+
+// 跟 Toast 普通显示的时长一致。鼠标停在提示上时，过了合并期仍能点原来的撤销。
+const memoryUndoGroupMs = 4200
+
 /** Bot 页面的数据和动作。画面只管画，先后、重试、撤销都在这里。 */
 export function createBotsController(options: BotsControllerOptions): BotsController {
   const { newId, showToast } = options
@@ -70,6 +80,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const lanes = new Map<string, Promise<boolean>>()
   const running = new Map<string, Promise<boolean>>()
   const attempts = new Map<string, string>()
+  let memoryUndo: MemoryUndo | undefined
   let visit = 0
   /** 离开新建那一页再回来，还是原来那张。 */
   let kept: CompanionDraft | null = null
@@ -241,6 +252,41 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     })
   }
 
+  async function removeMemory(companionId: string, memoryId: string): Promise<boolean> {
+    const service = options.service()
+    const text = currentBot(companionId)?.memories.find((memory) => memory.memoryId === memoryId)?.text
+    // 按点击时刻合并。第二条已经点了，哪怕写盘慢到第一条提示消失，仍然要能撤销两条。
+    clearTimeout(memoryUndo?.timer)
+    if (memoryUndo?.service !== service) memoryUndo = { service, items: [], pending: 0 }
+    const group = memoryUndo
+    group.pending += 1
+    const ok = await editBot(companionId, {}, () => service.removeMemory({ companionId, memoryId }))
+    group.pending -= 1
+    if (memoryUndo !== group) return ok
+    if (group.pending === 0) group.timer = setTimeout(() => { memoryUndo = undefined }, memoryUndoGroupMs)
+    if (ok && text !== undefined && service === options.service()) {
+      group.items.push({ companionId, text })
+      offerMemoryUndo(group)
+    }
+    return ok
+  }
+
+  function offerMemoryUndo(group: MemoryUndo) {
+    // 带按钮的提示会替换前一条。把这一轮成功删除的记忆都交给最后一个按钮。
+    const { items, service } = group
+    const botCount = new Set(items.map(({ companionId }) => companionId)).size
+    showToast({
+      text: items.length === 1 ? '已删除记忆' : botCount === 1 ? `已删除 ${items.length} 条记忆` : `已从 ${botCount} 个 Bot 删除 ${items.length} 条记忆`,
+      actionLabel: '撤销',
+      onAction() {
+        if (group.items !== items || service !== options.service()) return
+        // 先取走整批，重复点不会写两遍。还在等回话的删除会得到自己的撤销按钮。
+        group.items = []
+        for (const item of items) void editBot(item.companionId, {}, () => service.saveMemory(item))
+      },
+    })
+  }
+
   function editPlan(companionId: string, change: Pick<Parameters<CompanionDomainService['updateTidyPlan']>[0], 'moveFile' | 'renameFolder'>): Promise<boolean> {
     return enqueue(companionId, async () => {
       const plan = currentBot(companionId)?.result
@@ -359,12 +405,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     },
     onChangeNews: (companionId, change: NewsChange) => editBot(companionId, change.topics ? { topics: change.topics } : {}, () => options.service().updateNewsSettings({ companionId, ...change })),
     onSaveMemory: (companionId, text, memoryId) => editBot(companionId, {}, () => options.service().saveMemory({ companionId, text, ...(memoryId !== undefined && { memoryId }) })),
-    onRemoveMemory: (companionId, memoryId) => once(`${companionId}:memory:${memoryId}`, async () => {
-      const text = currentBot(companionId)?.memories.find((memory) => memory.memoryId === memoryId)?.text
-      const ok = await editBot(companionId, {}, () => options.service().removeMemory({ companionId, memoryId }))
-      if (ok && text !== undefined) showToast({ text: '已删除记忆', actionLabel: '撤销', onAction: () => void actions.onSaveMemory(companionId, text) })
-      return ok
-    }),
+    onRemoveMemory: (companionId, memoryId) => once(`${companionId}:memory:${memoryId}`, () => removeMemory(companionId, memoryId)),
     onDecideNewFiles: (companionId, decision) => onBot(companionId, 'files', async () => {
       const files = currentBot(companionId)?.newFiles ?? server.overview?.companions.find((bot) => bot.companionId === companionId)?.newFiles ?? []
       return (await call(() => options.service().decideNewFiles({ companionId, fileIds: files.map(({ fileId }) => fileId), decision }), showBot)).ok
