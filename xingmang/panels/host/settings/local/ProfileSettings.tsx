@@ -60,7 +60,7 @@ function useLoginDevices(account: AccountDomainService, supported: boolean, syst
 function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved, showToast }: HostSettingsProps<'avatars'>) {
   const loadLocal = useCallback(() => readLocalAccount(account), [account])
   const loadProfile = useCallback(() => account.getProfile(), [account])
-  const { data: local, retry: retryLocal, refresh: refreshLocal } = useLoaded(loadLocal)
+  const { data: local, retry: retryLocal, refresh: refreshLocal, refreshAfterWrite } = useLoaded(loadLocal)
   const clearing = useSettingsAction()
   const { data, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
   const refresh = useCallback(() => {
@@ -109,8 +109,8 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   async function clearRemembered() {
     const result = await clearing.run(() => toAction(() => account.clearRememberedLogin()))
     if (!result) return
-    // 只在后台重读本机状态，避免卸载资料页并重新请求登录设备。
-    if (result.ok) refreshLocal()
+    // 清除已经成功，不等本机状态回读，也不卸载资料页或重读登录设备。
+    if (result.ok) refreshAfterWrite((shown) => ({ ...shown, remembered: false }))
     else showToast({ text: result.message })
   }
 

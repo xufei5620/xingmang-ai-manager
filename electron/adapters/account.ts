@@ -1,6 +1,6 @@
 import type { AccountCredentialStore } from '../account-credential-store'
 import { NewApiLoginRejectedError, NewApiTwoFactorExpiredError, NewApiTwoFactorRequiredError, validateLoginSessionId, type NewApiLoginInput, type NewApiPasswordChangeOutcome } from '../new-api-client'
-import { accountRealms, RealmAccountError, realmForExplicitSite, type RealmAccountOwner } from '../realm-account'
+import { accountRealms, RealmAccountError, realmForExplicitSite } from '../realm-account'
 import type { RealmAccountLoginResult, RealmAccountService, RealmAccountSiteId } from '../realm-account-service'
 import { normalizeRealmLoginIdentifier, type RealmLoginHintSummary } from '../realm-account-vault'
 import type { RelayBackendCapabilities, RelayBackendClient } from '../relay-backend'
@@ -84,7 +84,7 @@ export type AccountRealmPort = Pick<RealmAccountService, 'getSiteId' | 'assertRe
   restoringAccount?(): { siteId: RealmAccountSiteId; userId: number } | null
   stalledAccount?(): { siteId: RealmAccountSiteId; userId: number } | null
   latestLoginHint?(): Promise<RealmLoginHintSummary | null>
-  loginHintOwner?(identifier: string): Promise<RealmAccountOwner | null>
+  loginHintOwner?: RealmAccountService['loginHintOwner']
 }
 
 type RememberedCredentialStore = Pick<AccountCredentialStore, 'read' | 'save' | 'clear'>
@@ -830,20 +830,31 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     return buildCapabilitiesFor(siteId, readSessionFlags(realmAccounts.client.getSessionState()).sessionOnly)
   }
 
-  // 记住的登录可能是用户名也可能是邮箱，光看名字分不清；说不准的一律当作不是这个账号的，不去动别人的那份。
-  async function rememberedLoginMatches(siteId: RealmAccountSiteId, identifier: string, userId: number, username: string | null): Promise<boolean> {
+  // 只有改密后更新旧记录时才传入用户名作兼容。资料页必须查到本站的归属，不能靠名字推断。
+  async function rememberedLoginMatches(siteId: RealmAccountSiteId, identifier: string, userId: number, legacyUsername: string | null): Promise<boolean | null> {
     const normalized = normalizeRealmLoginIdentifier(identifier)
-    if (username !== null && normalizeRealmLoginIdentifier(username) === normalized) return true
-    const owner = await realmAccounts.loginHintOwner?.(normalized)
-    return Boolean(owner && owner.realmId === realmForExplicitSite(siteId) && Number(owner.userId) === userId)
+    const realmId = realmForExplicitSite(siteId)
+    const owner = await realmAccounts.loginHintOwner?.(normalized, realmId)
+    if (owner) return owner.realmId === realmId && owner.userId === String(userId)
+    return legacyUsername === null ? null : normalizeRealmLoginIdentifier(legacyUsername) === normalized
+  }
+
+  function unknownRememberedLogin(): never {
+    return rejectAccount('SERVER_ERROR', '暂时无法确认是否已记住密码，请重新打开账号资料。')
+  }
+
+  async function matchesProfile(owner: ActiveOwner, identifier: string): Promise<boolean> {
+    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, null).catch(() => null)
+    assertCurrentOwner(owner)
+    return matches ?? unknownRememberedLogin()
   }
 
   async function readRememberedIdentifier(store: RememberedCredentialStore | undefined, owner: ActiveOwner | null): Promise<string | null> {
-    const identifier = (await store?.read().catch(() => null))?.identifier ?? null
-    // 只有未登录时才为登录页回填上一份；资料页和清除操作都必须认准归属。
-    if (!identifier || !owner) return identifier
-    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, owner.username).catch(() => false)
-    return matches ? identifier : null
+    if (!owner) return (await store?.read().catch(() => null))?.identifier ?? null
+    if (!store) return unknownRememberedLogin()
+    const remembered = await store.read('profile').catch(unknownRememberedLogin)
+    if (!remembered) return null
+    return await matchesProfile(owner, remembered.identifier) ? remembered.identifier : null
   }
 
   // 密码已经改了（或可能改了）才走到这里，所以不抛错：记住密码没跟上，不能把改成了说成没改成。
@@ -1405,9 +1416,10 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         if (!identifier) {
           return accountErr('ACCOUNT_SWITCHED', '无法确认当前账号记住的密码，请重新打开账号资料。')
         }
-        await store.clear(current => {
+        await store.clear(async current => {
           assertCurrentOwner(owner)
-          if (current !== identifier) rejectAccount('ACCOUNT_SWITCHED')
+          // 排到这次清除时，同一个登录名对应的账号也可能已经变了。
+          if (current !== identifier || !await matchesProfile(owner, current)) rejectAccount('ACCOUNT_SWITCHED')
         })
         assertCurrentOwner(owner)
         return accountOk({ cleared: true })
