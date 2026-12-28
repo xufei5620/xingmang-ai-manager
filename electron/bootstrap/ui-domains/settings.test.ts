@@ -107,6 +107,18 @@ describe('settings domain', () => {
         ok: false, error: { code: 'SAVE_FAILED' },
       })
       expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+      await store.normalize()
+      const recovered = await f.service.getSettings()
+      expect(recovered).toMatchObject({
+        ok: true, data: { settings: { sendErrorReports: false }, problemReportingNoticeShown: false },
+      })
+      if (recovered.ok) expect(recovered.data.unavailable).not.toContain('sendErrorReports')
+      await expect(f.service.updateSettings({ sendErrorReports: true })).resolves.toMatchObject({
+        ok: true, data: { settings: { sendErrorReports: true }, problemReportingNoticeShown: false },
+      })
+      await expect(f.service.updateSettings({ problemReportingNoticeShown: true })).resolves.toMatchObject({
+        ok: true, data: { problemReportingNoticeShown: true },
+      })
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }

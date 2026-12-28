@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, type ReactNode } from 'react'
 import { Button } from '../ui/controls'
 import { Icon } from '../ui/Icon'
+import { problemReportingExplanation } from './problem-reporting-copy'
 import './problem-reporting-notice.css'
 
 interface Notice {
@@ -43,7 +44,7 @@ function NoticeCard({ onRead }: { onRead(): void }) {
   return (
     <section className="xm-problem-notice" aria-label="问题报告说明">
       <Icon name="shield-check" size={20} />
-      <p role="status">出错时，星芒会自动告诉我们是哪一步没成、用的什么版本和系统，不含账号、对话和文件。可以在「设置 › 数据隐私」里关掉。</p>
+      <p role="status">{problemReportingExplanation}可以在「设置 › 数据隐私」里关掉。</p>
       <Button small onClick={onRead}>知道了</Button>
     </section>
   )

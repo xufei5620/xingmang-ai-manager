@@ -52,7 +52,7 @@ describe('settings pages', () => {
   it('explains which two existing switches control automatic problem reports', () => {
     const html = drawData({ sendErrorReports: true, shareUsageStatistics: true })
     expect(html).toContain('两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。')
-    expect(html).toContain('不含账号、对话和文件')
+    expect(html).toContain('出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。')
     expect(html.match(/role="switch"/g)).toHaveLength(2)
     expect(drawData({ sendErrorReports: true })).toContain('问题自动上报已关闭')
     expect(drawData({ shareUsageStatistics: true })).toContain('问题自动上报已关闭')

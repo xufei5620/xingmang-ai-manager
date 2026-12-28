@@ -681,13 +681,15 @@ export default function register({ check, open, visit }) {
   })
 
   const problemNotice = (page) => page.getByRole('region', { name: '问题报告说明' })
+  const reportingExplanation = '出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。'
 
   for (const signedOut of [true, false]) {
     check(`problem reporting is explained once ${signedOut ? 'on the sign-in screen' : 'after restoring a session'}`, async (page) => {
       await page.setViewportSize({ width: 960, height: 560 })
       await openHost(page, { signedOut, problemReportingNoticeShown: false })
       const notice = problemNotice(page)
-      await notice.getByText('出错时，星芒会自动告诉我们是哪一步没成、用的什么版本和系统，不含账号、对话和文件。可以在「设置 › 数据隐私」里关掉。').waitFor()
+      assert.ok((await notice.getByRole('status').innerText()).includes(reportingExplanation))
+      await notice.getByText('可以在「设置 › 数据隐私」里关掉。').waitFor()
       assert.deepEqual(await called(page, 'updateSettings'), [])
       assert.equal(await notice.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight), true)
       if (signedOut) {
@@ -747,6 +749,7 @@ export default function register({ check, open, visit }) {
     await openSettings(page, { problemReportingNoticeShown: false, privacy: { sendErrorReports: false } }, '数据隐私')
     const privacy = settings(page)
     await privacy.getByText('问题自动上报已关闭').waitFor()
+    await privacy.getByText(reportingExplanation).waitFor()
     assert.equal(await problemNotice(page).count(), 0)
     const errors = privacy.getByRole('switch', { name: '自动发送错误报告' })
     const usage = privacy.getByRole('switch', { name: '匿名使用统计' })

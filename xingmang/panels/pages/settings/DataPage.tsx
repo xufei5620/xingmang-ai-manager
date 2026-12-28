@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react'
+import { problemReportingExplanation } from '../../app/problem-reporting-copy'
 import { LoginLegalDialog } from '../login/LoginLegalDialog'
 import type { LoginLegalDocument } from '../login/types'
 import { Button, Switch } from '../../ui/controls'
@@ -114,7 +115,7 @@ function PrivacyRows(props: DataPageProps) {
       )}
       <SettingsRow
         title={<span role="status">{status}</span>}
-        description={unavailable ? '设置恢复前不会自动发送问题报告。' : '两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。报告包含版本和系统，不含账号、对话和文件。'}
+        description={unavailable ? '设置恢复前不会自动发送问题报告。' : `两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。${problemReportingExplanation}`}
       />
     </>
   )

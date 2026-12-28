@@ -3,6 +3,7 @@ import { promises as fsPromises } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
+import { copyBoundedFileExclusive } from './bounded-file'
 import { relayRoutePreferenceAllowed, relayRouteSiteIds, relaySites, type RelayRouteLine, type RelayRouteLines, type RelayRoutePreferences } from './relay-sites'
 import { providerIds, type ProviderId } from './catalog'
 import type { CodexPayloadNotice, ToolRouteRestartHint } from './running-tools'
@@ -172,7 +173,7 @@ export interface AppSettings {
   /**
    * 崩溃与未捕获异常自动上报。缺省 = 开启——和 alwaysInstallLatestCli 一样,
    * 这是有意的默认行为选择而不是「缺省 = 旧行为」的漏写:一个没人报的崩溃
-   * 等于没修。只有显式关闭才落盘,所以文件里出现这个字段就代表用户亲手关过。
+   * 等于没修。只有关闭才落盘，包括设置损坏后无法确认客户选择时的保护性关闭。
    */
   crashReporting?: boolean
   /** 仅运行时。原件读不准时暂用备份或默认外观，不能把临时值当成客户的上报选择。 */
@@ -617,10 +618,16 @@ function tryReadSettings(filePath: string): SettingsFileRead {
   try {
     const content = readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
     if (content === null) return 'missing'
-    return parseSettingsValue(JSON.parse(content) as unknown)
-  } catch (error) {
-    // 只有确定是残缺的 JSON 才能按旧规则从备份恢复。读不到和不认识的版本都不能降级重写。
-    return error instanceof SyntaxError ? 'malformed' : 'unavailable'
+    let value: unknown
+    try {
+      value = JSON.parse(content)
+    } catch (error) {
+      // 只有完整读到、语法确实损坏的 JSON 才能恢复。读失败和不认识的格式不能降级重写。
+      return error instanceof SyntaxError ? 'malformed' : 'unavailable'
+    }
+    return parseSettingsValue(value)
+  } catch {
+    return 'unavailable'
   }
 }
 
@@ -647,10 +654,8 @@ function settingsFileIdentity(filePath: string): string | null {
   }
 }
 
-function readPrimarySettings(filePath: string): SettingsFileRead {
+function readPrimarySettings(filePath: string, identity: string | null): SettingsFileRead {
   const key = path.resolve(filePath)
-  // 身份要在读之前取：读完才取的话，读到一半被改掉的内容会配上改完以后的身份，下次就当没变了。
-  const identity = settingsFileIdentity(filePath)
   const cached = identity === null ? undefined : settingsReadCache.get(key)
   if (cached && cached.identity === identity) return structuredClone(cached.settings)
   const settings = tryReadSettings(filePath)
@@ -659,18 +664,35 @@ function readPrimarySettings(filePath: string): SettingsFileRead {
   return settings
 }
 
-interface SettingsRead {
-  readonly source: 'primary' | 'new' | 'backup' | 'unavailable'
-  readonly settings: AppSettings
+interface SettingsRecovery {
+  readonly primaryIdentity: string
+  readonly backupIdentity: string | null
+  readonly damagedBackup: boolean
 }
 
+type SettingsRead = {
+  readonly settings: AppSettings
+} & (
+  | { readonly source: 'primary' | 'new' | 'unavailable'; readonly recovery?: never }
+  | { readonly source: 'damaged'; readonly recovery: SettingsRecovery }
+)
+
 function readSettingsRecord(filePath: string, homeDirectory: string): SettingsRead {
-  const primary = readPrimarySettings(filePath)
+  // 在读之前记身份，避免把刚换进去的文件当成缓存或恢复时用过的那一份。
+  const primaryIdentity = settingsFileIdentity(filePath)
+  const primary = readPrimarySettings(filePath, primaryIdentity)
   if (typeof primary === 'object') return { source: 'primary', settings: primary }
+  const backupIdentity = settingsFileIdentity(`${filePath}.bak`)
   const backup = tryReadSettings(`${filePath}.bak`)
-  if (primary === 'missing' && backup === 'missing') return { source: 'new', settings: defaultAppSettings(homeDirectory) }
-  if (primary === 'malformed' && typeof backup === 'object') return { source: 'backup', settings: backup }
-  return { source: 'unavailable', settings: typeof backup === 'object' ? backup : defaultAppSettings(homeDirectory) }
+  const settings = typeof backup === 'object' ? backup : defaultAppSettings(homeDirectory)
+  if (primary === 'missing' && backup === 'missing' && primaryIdentity === null && backupIdentity === null) {
+    return { source: 'new', settings }
+  }
+  if (primary === 'malformed' && primaryIdentity !== null && backup !== 'unavailable'
+    && (backup === 'missing') === (backupIdentity === null)) {
+    return { source: 'damaged', settings, recovery: { primaryIdentity, backupIdentity, damagedBackup: backup === 'malformed' } }
+  }
+  return { source: 'unavailable', settings }
 }
 
 /** 只取可供显示的偏好。上报和保存需要区分是否读到了原件。 */
@@ -679,12 +701,21 @@ export function readAppSettings(filePath: string, homeDirectory = os.homedir()):
 }
 
 function runtimeSettings({ source, settings }: SettingsRead): AppSettings {
-  return source === 'new' || source === 'primary' ? settings : { ...settings, crashReporting: false, settingsUnavailable: true }
+  return source === 'new' || source === 'primary' ? settings : { ...recoveredSettings(settings), settingsUnavailable: true }
 }
 
-function requireCurrentSettings(record: SettingsRead): AppSettings {
-  if (record.source === 'unavailable' || record.source === 'backup') throw new Error('无法读取当前设置，原文件已保留。请检查后重试。')
-  return record.settings
+function recoveredSettings(settings: AppSettings): AppSettings {
+  // 备份可能早于客户最后一次关闭上报。恢复时先关，客户重新打开后还要再看到说明。
+  const { problemReportingNoticeShown: _shown, ...preferences } = settings
+  return { ...preferences, crashReporting: false }
+}
+
+function settingsForWrite(record: SettingsRead, update: AppSettingsUpdate, requireCurrent = false): AppSettings {
+  if (record.source === 'unavailable' || (requireCurrent && record.source === 'damaged')) {
+    throw new Error('无法读取当前设置，原文件已保留。请检查后重试。')
+  }
+  const merged = mergeAppSettings(record.settings, update)
+  return record.recovery ? recoveredSettings(merged) : merged
 }
 
 function settingsContent(settings: AppSettings): string {
@@ -705,10 +736,18 @@ async function removeIfPresent(filePath: string): Promise<void> {
   await removeSafeDataFile(filePath, '应用设置临时文件')
 }
 
+function assertSettingsIdentity(target: string, expected: string | null): void {
+  const present = assertSafeDataFile(target, '应用设置文件')
+  if (present !== (expected !== null) || settingsFileIdentity(target) !== expected) {
+    throw new Error('保存期间设置发生变化，请重试。')
+  }
+}
+
 async function performAtomicSettingsWrite(
   filePath: string,
   settings: AppSettings,
   hooks: AppSettingsWriteHooks,
+  recovery?: SettingsRecovery,
 ): Promise<void> {
   const directory = path.dirname(filePath)
   const temporaryPath = path.join(directory, `.${path.basename(filePath)}.${randomUUID()}.tmp`)
@@ -717,12 +756,20 @@ async function performAtomicSettingsWrite(
   const content = settingsContent(settings)
 
   ensureSafeDataDirectory(directory, '应用设置目录')
-  const identity = settingsFileIdentity(filePath)
+  const identity = recovery?.primaryIdentity ?? settingsFileIdentity(filePath)
+  const kept: Array<{ path: string; identity: string }> = []
+
+  async function preserveDamaged(original: string): Promise<void> {
+    const target = `${filePath}.corrupt-${randomUUID()}.bak`
+    await copyBoundedFileExclusive(original, target, MAX_SETTINGS_BYTES, '损坏的应用设置')
+    const copyIdentity = settingsFileIdentity(target)
+    if (!copyIdentity) throw new Error('无法确认损坏设置的副本，原文件已保留。')
+    kept.push({ path: target, identity: copyIdentity })
+  }
   function assertUnchanged(): void {
-    const present = assertSafeDataFile(filePath, '应用设置文件')
-    if (present !== (identity !== null) || settingsFileIdentity(filePath) !== identity) {
-      throw new Error('保存期间设置发生变化，请重试。')
-    }
+    assertSettingsIdentity(filePath, identity)
+    if (recovery) assertSettingsIdentity(backupPath, recovery.backupIdentity)
+    for (const copy of kept) assertSettingsIdentity(copy.path, copy.identity)
   }
   try {
     await writeDurableUtf8(temporaryPath, content)
@@ -730,10 +777,16 @@ async function performAtomicSettingsWrite(
     // A damaged primary must never replace the last known-good backup.
     assertUnchanged()
     const primary = tryReadSettings(filePath)
-    if (primary === 'unavailable' || (primary === 'missing' && identity !== null)) {
+    if (primary === 'unavailable' || (primary === 'missing' && identity !== null)
+      || (primary === 'malformed') !== Boolean(recovery)) {
       throw new Error('无法核对当前设置，原文件已保留。请重试。')
     }
-    if (typeof primary === 'object') {
+    if (recovery) {
+      // Keep the original bytes (even invalid UTF-8) durably before the atomic
+      // replacement. Never rotate a damaged primary into the recovery source.
+      await preserveDamaged(filePath)
+      if (recovery.damagedBackup) await preserveDamaged(backupPath)
+    } else if (typeof primary === 'object') {
       assertSafeDataFile(backupPath, '应用设置备份')
       await fsPromises.copyFile(filePath, backupTemporaryPath, fs.constants.COPYFILE_EXCL)
       await renameWithTransientRetry(backupTemporaryPath, backupPath, () => {
@@ -765,10 +818,11 @@ async function writeSettingsIfChanged(
   filePath: string,
   settings: AppSettings,
   hooks: AppSettingsWriteHooks,
+  recovery?: SettingsRecovery,
 ): Promise<boolean> {
   const current = readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
   if (current === settingsContent(settings)) return false
-  await performAtomicSettingsWrite(filePath, settings, hooks)
+  await performAtomicSettingsWrite(filePath, settings, hooks, recovery)
   return true
 }
 
@@ -791,8 +845,10 @@ export function writeAppSettings(
 ): Promise<void> {
   return enqueueSettingsOperation(filePath, () => {
     assertSafeDataFile(filePath, '应用设置文件')
-    requireCurrentSettings(readSettingsRecord(filePath, settings.workspace))
-    return performAtomicSettingsWrite(filePath, settings, hooks)
+    const record = readSettingsRecord(filePath, settings.workspace)
+    // 整份保存也可能是损坏后的第一次操作。此时要留住备份里这次没有带来的偏好。
+    const next = record.source === 'primary' || record.source === 'new' ? settings : settingsForWrite(record, settings)
+    return performAtomicSettingsWrite(filePath, next, hooks, record.recovery)
   })
 }
 
@@ -904,10 +960,9 @@ export function updateAppSettings(
   // window.
   return enqueueSettingsOperation(filePath, async () => {
     const record = readSettingsRecord(filePath, homeDirectory)
-    // 保留单独更新文件时从完好备份恢复残缺 JSON 的能力。记告知不能替客户选择恢复旧设置。
-    const recover = recovery === 'allow-backup' && record.source === 'backup' && update.problemReportingNoticeShown !== true
-    const merged = mergeAppSettings(recover ? record.settings : requireCurrentSettings(record), update)
-    await writeSettingsIfChanged(filePath, merged, hooks)
+    // 不能靠一次迟到的「知道了」恢复旧设置或重新开启上报。
+    const merged = settingsForWrite(record, update, recovery === 'require-current' || update.problemReportingNoticeShown === true)
+    await writeSettingsIfChanged(filePath, merged, hooks, record.recovery)
     return merged
   })
 }
@@ -924,9 +979,9 @@ export function normalizeAppSettings(
 ): Promise<{ settings: AppSettings; written: boolean }> {
   return enqueueSettingsOperation(filePath, async () => {
     const record = readSettingsRecord(filePath, homeDirectory)
-    if (record.source === 'unavailable' || record.source === 'backup') return { settings: runtimeSettings(record), written: false }
-    const settings = mergeAppSettings(record.settings, { version: 2 })
-    return { settings, written: await writeSettingsIfChanged(filePath, settings, {}) }
+    if (record.source === 'unavailable') return { settings: runtimeSettings(record), written: false }
+    const settings = settingsForWrite(record, { version: 2 })
+    return { settings, written: await writeSettingsIfChanged(filePath, settings, {}, record.recovery) }
   })
 }
 
@@ -944,15 +999,15 @@ export function setOfficialProvider(
   homeDirectory = os.homedir(),
 ): Promise<AppSettings> {
   return enqueueSettingsOperation(filePath, async () => {
-    const current = requireCurrentSettings(readSettingsRecord(filePath, homeDirectory))
-    const providers = new Set(current.officialProviders ?? [])
+    const record = readSettingsRecord(filePath, homeDirectory)
+    const providers = new Set(record.settings.officialProviders ?? [])
     if (official) providers.add(provider)
     else providers.delete(provider)
-    const merged = mergeAppSettings(current, {
+    const merged = settingsForWrite(record, {
       version: 2,
       officialProviders: providerIds.filter((entry) => providers.has(entry)),
     })
-    await performAtomicSettingsWrite(filePath, merged, hooks)
+    await performAtomicSettingsWrite(filePath, merged, hooks, record.recovery)
     return merged
   })
 }
@@ -974,8 +1029,7 @@ export class AppSettingsStore {
   }
 
   update(update: AppSettingsUpdate, hooks: AppSettingsWriteHooks = {}): Promise<AppSettings> {
-    // 启动时跟随系统字号、记托盘提示等也走这里，都不能把旧备份当作客户当前的选择。
-    return updateAppSettings(this.filePath, update, hooks, this.homeDirectory, 'require-current')
+    return updateAppSettings(this.filePath, update, hooks, this.homeDirectory)
   }
 
   setOfficialProvider(provider: ProviderId, official: boolean, hooks: AppSettingsWriteHooks = {}): Promise<AppSettings> {
