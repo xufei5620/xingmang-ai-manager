@@ -166,6 +166,211 @@ describe('usage adapter', () => {
       return pages.flatMap((page) => valueOf(page).requests.map(({ requestId }) => requestId))
     }
 
+    it.each([2, 5, 6])('keeps type %i rows from the newest second even when an older timestamp interrupts them', async (type) => {
+      const records = Array.from({ length: 101 }, (_, index) => record(index + 1, new Date(cutOff - (index === 1 ? 1000 : 0)), {
+        type, quota: type === 5 ? 0 : 500_000,
+      }))
+      records[0]!.requestId = 'first-call'
+      if (type === 2) records.push(record(102, new Date(cutOff - 2000), { type: 5, quota: 0, requestId: 'first-call' }))
+      const { service, saved } = setup({ records })
+      const outcome = type === 2 ? 'completed' : type === 5 ? 'failed' : 'refunded'
+      const amount = type === 2 ? 1 : type === 5 ? 0 : -1
+      const found = valueOf(await service.listRequests({ ...firstPage, search: 'first-call' }))
+      expect(found.requests).toMatchObject([{ outcome, amount }])
+      expect(await readAll(service, 101)).toEqual([...records.slice(2, 101).reverse().map(({ requestId }) => requestId), 'first-call', 'req-2'])
+      expect(valueOf(await service.getOverview({ span: week })).totalAmount).toBe(101 * amount)
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ rowCount: 101 })
+      expect(saved[0]!.content.toString('utf8')).toContain(`,${amount},first-call\r\n`)
+    })
+
+    it.each([[201, 2], [200, 2], [200, 1], [300, 2]])('reads all %i original calls when a late write lands after counting page %i', async (count, page) => {
+      const records = earlier(count)
+      const arrival = new Date(cutOff - (count === 201 ? 2000 : 0))
+      if (count !== 201) for (const item of records) item.createdAt = now.toISOString()
+      const { service, getUsage, saved } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let inserted = false
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (inserted || query?.type !== 2 || query.page !== page) return result
+        inserted = true
+        records.push(record(9_001, arrival))
+        return { ...await answer(query), total: result.total }
+      })
+      const listed = await readAll(service, count + 1)
+      expect(inserted).toBe(true)
+      expect(listed.filter((id) => id !== 'req-9001')).toEqual(records.slice(0, count).reverse().map(({ requestId }) => requestId))
+      expect(new Set(listed).size).toBe(listed.length)
+      const amount = count * (count + 1) / 2 / 500 + (listed.length - count)
+      expect(valueOf(await service.listRequests(firstPage)).totalAmount).toBeCloseTo(amount)
+      expect(valueOf(await service.getOverview({ span: week })).totalAmount).toBeCloseTo(amount)
+      expect(valueOf(await service.listRequests({ ...firstPage, search: 'req-101' })).total).toBe(1)
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ rowCount: listed.length })
+      const lines = saved[0]!.content.toString('utf8').trim().split('\r\n').slice(1).map((line) => line.split(','))
+      expect(lines.map((cells) => cells.at(-1))).toEqual(listed)
+      expect(lines.reduce((sum, cells) => sum + Number(cells.at(-2)), 0)).toBeCloseTo(amount)
+    })
+
+    it.each([2, 5, 6])('opens the same recent type %i request after a refresh changes the newest second', async (type) => {
+      const records = earlier(100).map((item) => ({ ...item, type }))
+      records[99]!.createdAt = records[97]!.createdAt
+      const { service, state } = setup({ records })
+      const recent = valueOf(await service.listRequests(firstPage)).requests[0]!
+      expect(recent.requestId).toBe('req-99')
+      records.push(record(101, new Date(cutOff), { type }))
+      state.now += 31_000
+      const page = valueOf(await service.listRequests(firstPage))
+      expect(page.requests.find((item) => item.recordId === recent.recordId)).toEqual(recent)
+    })
+
+    it.each([100, 101])('keeps the oldest successful request when the first page changes during the reread of %i calls', async (count) => {
+      const records = earlier(count)
+      if (count === 100) for (const item of records) item.createdAt = now.toISOString()
+      records[0]!.requestId = 'first-call'
+      records.push(record(0, new Date(cutOff - 200_000), { type: 5, quota: 0, requestId: 'first-call' }))
+      const { service, getUsage, saved } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let reads = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type !== 2 || query.page !== 1 || ++reads !== 2) return result
+        records.push(record(9_001, new Date(cutOff - (count === 100 ? 0 : 2000))))
+        return { ...await answer(query), total: result.total }
+      })
+      const found = valueOf(await service.listRequests({ ...firstPage, search: 'first-call' }))
+      expect(found.requests).toMatchObject([{ outcome: 'completed', amount: .002 }])
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ saved: true })
+      expect(saved[0]!.content.toString('utf8')).toContain(',成功,0.002,first-call\r\n')
+    })
+
+    it.each(['', 'same'])('keeps equal calls with request id "%s" numbered from the oldest across date changes', async (requestId) => {
+      const records = [record(1, new Date(2026, 11, 21)), record(2, now, { requestId }), record(3, now, { requestId })]
+      const { service, state } = setup({ records })
+      const recent = valueOf(await service.listRequests(firstPage)).requests.slice(0, 2)
+      expect(recent[0]!.recordId).not.toBe(recent[1]!.recordId)
+      records.push(record(4, now, { requestId, quota: 250_000 }))
+      state.now += 31_000
+      const page = valueOf(await service.listRequests({ ...firstPage, span: { from: week.to, to: week.to } }))
+      expect(page.requests.slice(1)).toEqual(recent)
+      expect(page.totalAmount).toBe(2.5)
+    })
+
+    it('detects a shifted page and keeps the right selection even when the count is capped', async () => {
+      const records = earlier(10_100)
+      const { service, state, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let inserted = false
+      getUsage.mockImplementation(async (query) => {
+        if (!inserted && query?.page === 2) {
+          inserted = true
+          records.push(record(10_101, new Date(cutOff - 90_000)))
+        }
+        const result = await answer(query)
+        return { ...result, total: Math.min(10_000, result.total) }
+      })
+      const listed = await readAll(service, 5_000)
+      expect(new Set(listed).size).toBe(5_000)
+      expect(listed).toContain('req-10101')
+      const recent = valueOf(await service.listRequests(firstPage)).requests[0]!
+      records.push(record(10_102, now))
+      state.now += 31_000
+      const page = valueOf(await service.listRequests(firstPage))
+      expect(page.requests.find((item) => item.recordId === recent.recordId)).toEqual(recent)
+    })
+
+    it('uses the latest server second minus a minute and finishes while newer calls keep arriving', async () => {
+      const records = earlier(201)
+      records[200]!.createdAt = new Date(cutOff - 90_000).toISOString()
+      const { service, getUsage, state } = setup({ records })
+      state.now -= 3_600_000
+      const answer = getUsage.getMockImplementation()!
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type === 2) records.push(record(records.length + 1, now))
+        return result
+      })
+      const pivot = cutOff / 1000 - 62
+      const listed = await readAll(service, 202)
+      expect(listed).toHaveLength(202)
+      expect(new Set(listed).size).toBe(202)
+      const calls = getUsage.mock.calls.map(([query]) => query).filter((query) => query?.type === 2)
+      expect(calls.filter((query) => query?.startTimestamp === pivot + 1)).toHaveLength(1)
+      expect(calls.filter((query) => query?.endTimestamp === pivot).map((query) => query?.page)).toEqual([1, 2, 1])
+    })
+
+    it.each([2, 3])('checks the head after the last page and stops after three attempts with %i shifts', async (shifts) => {
+      const records = Array.from({ length: 200 }, (_, index) => record(index + 1, now))
+      const { service, getUsage, save } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let lastPages = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.page === Math.ceil(result.total / 100) && ++lastPages <= shifts) records.push(record(records.length + 1, now))
+        return result
+      })
+      const exported = await service.exportRecords({ span: week })
+      if (shifts === 2) expect(valueOf(exported)).toMatchObject({ saved: true, rowCount: 202 })
+      else {
+        expect(exported).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+        expect(save).not.toHaveBeenCalled()
+      }
+      expect(lastPages).toBe(3)
+    })
+
+    it('keeps the newest 5000 calls even when an early write belongs in the latest minute', async () => {
+      const records = earlier(5_050)
+      records[0]!.createdAt = records[5_049]!.createdAt
+      records[0]!.requestId = 'first-call'
+      const { service } = setup({ records })
+      const page = valueOf(await service.listRequests(firstPage))
+      expect(page).toMatchObject({ total: 5_000, coveredFrom: records[51]!.createdAt })
+      expect(page.requests.slice(0, 2).map((item) => item.requestId)).toEqual(['req-5050', 'first-call'])
+    })
+
+    it('accepts a single partial page when a new row already made it into the list but not the count', async () => {
+      const records = earlier(201)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let shortReads = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type !== 2 || result.total >= 100) return result
+        shortReads += 1
+        records.push(record(records.length + 1, now))
+        return { ...await answer(query), total: result.total }
+      })
+      expect(valueOf(await service.listRequests(firstPage))).toMatchObject({ total: 202 })
+      expect(shortReads).toBe(1)
+    })
+
+    it('does not save or cache a scan with a short middle page even if all totals agree', async () => {
+      const { service, getUsage, save } = setup({ records: earlier(301) })
+      const answer = getUsage.getMockImplementation()!
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        return query?.page === 2 ? { ...result, records: result.records.slice(1) } : result
+      })
+      expect(await service.exportRecords({ span: week })).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+      expect(save).not.toHaveBeenCalled()
+      getUsage.mockImplementation(answer)
+      expect(valueOf(await service.listRequests(firstPage)).total).toBe(301)
+    })
+
+    it('discards a shared scan when the account changes during the final first-page check', async () => {
+      const { service, getUsage, state, save } = setup({ records: earlier(201) })
+      const answer = getUsage.getMockImplementation()!
+      let readLaterPage = false
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.page === 2) readLaterPage = true
+        if (readLaterPage && query?.page === 1) state.revision += 1
+        return result
+      })
+      const results = await Promise.all([service.listRequests(firstPage), service.exportRecords({ span: week })])
+      for (const result of results) expect(result).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(save).not.toHaveBeenCalled()
+    })
+
     it.each([[200, 1], [250, 1], [250, 2]])('lists each of %i calls once when more come in after reading page %i', async (count, arrivesAfter) => {
       const records = earlier(count)
       const { service, getUsage } = setup({ records })
