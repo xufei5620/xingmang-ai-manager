@@ -68,7 +68,10 @@ describe('reading the install state', () => {
 })
 
 describe('install wording', () => {
-  const failures: InstallFailure[] = ['network', 'blocked', 'disk', 'authorization', 'administrator', 'damaged', 'unknown']
+  const failures: InstallFailure[] = [
+    'network', 'blocked', 'disk', 'authorization', 'administrator', 'damaged', 'unknown',
+    'file-busy', 'file-access', 'permission-check', 'permission-timeout', 'runtime-timeout',
+  ]
   const views: InstallView[] = [
     { status: 'missing' }, { status: 'queued' }, { status: 'installing', stage: 'runtime', percent: null }, { status: 'needs-authorization' },
     { status: 'authorizing' }, { status: 'restart' }, { status: 'ready' }, ...failures.map((failure) => ({ status: 'failed', failure, percent: null }) as const),

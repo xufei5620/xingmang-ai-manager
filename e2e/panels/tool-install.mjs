@@ -332,6 +332,11 @@ export default function register({ check, open, visit }) {
       ['elevation-declined', { failureKind: 'elevation-declined' }, '未获得 Windows 授权', '重新授权'],
       ['disk-space', { failureKind: 'disk-space', diskSpace: spaceless }, 'C 盘空间不足', '重试'],
       ['antivirus-or-permission', { failureKind: 'antivirus-or-permission' }, '安装文件被安全软件拦截', '重试'],
+      ['file-access', { failureKind: 'file-access' }, '无法访问安装文件', '重试'],
+      ['file-busy', { failureKind: 'file-busy' }, '安装文件被占用', '重试'],
+      ['permission-check', { failureKind: 'permission-check' }, '无法确认安装目录权限', '重试'],
+      ['permission-timeout', { failureKind: 'permission-timeout' }, '核对安装权限超时', '重试'],
+      ['runtime-timeout', { failureKind: 'runtime-timeout' }, '检查运行环境超时', '重试'],
       ['needs-restart', { phase: 'needs-restart' }, '需要重启电脑', undefined],
     ]
     const buttons = (box) => box.getByRole('button').evaluateAll((all) => all.map((button) => button.textContent).filter((text) => ['重试', '重新授权', '安装', '继续安装'].includes(text)))

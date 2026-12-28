@@ -174,6 +174,16 @@ function buildFailureCopy(failureKind: FirstRunInstallFailureKind): {
         actionHint: 'retry',
         customerMessage: '安装被安全软件或系统权限拦截，文件未能正常写入或核验未通过；放行后再试即可。',
       }
+    case 'file-busy':
+      return { actionHint: 'retry', customerMessage: '安装文件被占用，请关闭正在使用它的程序后重试。' }
+    case 'file-access':
+      return { actionHint: 'retry', customerMessage: '无法访问安装文件，请检查文件夹权限后重试。' }
+    case 'permission-check':
+      return { actionHint: 'retry', customerMessage: '无法确认安装目录权限，请检查文件夹权限后重试。' }
+    case 'permission-timeout':
+      return { actionHint: 'retry', customerMessage: '核对安装权限超时，请稍后重试。' }
+    case 'runtime-timeout':
+      return { actionHint: 'retry', customerMessage: '检查运行环境超时，请稍后重试。' }
     case 'disk-space':
       return {
         actionHint: 'retry',

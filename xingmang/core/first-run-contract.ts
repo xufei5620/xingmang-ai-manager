@@ -62,6 +62,11 @@ export type FirstRunInstallPhase = (typeof FIRST_RUN_INSTALL_PHASES)[number]
 export type FirstRunInstallFailureKind =
   | 'network'
   | 'antivirus-or-permission'
+  | 'file-busy'
+  | 'file-access'
+  | 'permission-check'
+  | 'permission-timeout'
+  | 'runtime-timeout'
   | 'disk-space'
   | 'elevation-declined'
   | 'integrity-or-trust'
