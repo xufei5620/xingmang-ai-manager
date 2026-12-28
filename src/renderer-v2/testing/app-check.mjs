@@ -7639,6 +7639,38 @@ test('an unsent feedback message keeps the renderer from being released until it
   } finally { await page.close() }
 })
 
+test('feedback protects the draft again when a later copy fails its privacy check', async () => {
+  const page = await open()
+  try {
+    await page.evaluate(() => {
+      window.xingmang.getRuntimeLogs = async () => ({ generatedAt: new Date().toISOString(), directory: 'C:/logs', filePath: 'C:/logs/runtime.log', sizeBytes: 0,
+        total: 0, truncated: false, counts: { debug: 0, info: 0, warn: 0, error: 0 }, sources: [], currentProcessId: 4242, startedAt: '2026-10-06T00:00:00.000Z', entries: [] })
+      let first = true
+      window.xingmang.copyFeedbackReport = async () => {
+        if (!first) throw new Error('隐私检查后未能保留问题内容，请去掉敏感信息后重新描述')
+        first = false
+        return { entries: 0 }
+      }
+    })
+    const busy = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'reportWindowActivity').at(-1)?.args[0].busy)
+    await page.getByTestId('nav-feedback').click()
+    const description = page.getByTestId('feedback-description')
+    const send = page.getByTestId('feedback-send')
+    await description.fill('无法登录，收不到验证码')
+    await expect.poll(busy).toBe(true)
+    await send.click()
+    await expect.poll(busy).toBe(false)
+    // 这次的核对结果可能已经改变，不能沿用上次成功时的草稿状态。
+    await page.getByTestId('feedback-attach').getByRole('switch').click()
+    await send.click()
+    await page.getByText(/请去掉敏感信息后重新描述/).first().waitFor()
+    assert.equal(await description.inputValue(), '无法登录，收不到验证码')
+    assert.equal(await send.getByText('已复制', { exact: true }).getAttribute('aria-hidden'), 'true')
+    await expect.poll(busy).toBe(true)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('startup environment findings are a notice with a way in, not an error and not a dialog', async () => {
   const page = await open('diagnostics=1&diagnosticIssues=2&diagnosticWarnings=3')
   try {

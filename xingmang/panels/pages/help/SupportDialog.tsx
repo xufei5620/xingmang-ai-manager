@@ -59,6 +59,8 @@ export function SupportDialog(props: SupportDialogProps) {
       setError('请输入问题描述')
       return
     }
+    // 重新打开草稿后可能一次也没改过。复制没成功就关窗，仍要保留这份内容。
+    edited.current = true
     setError(undefined)
     const result = await actions.run('copy', () => props.onCopyMessage(message), '复制失败，请重试')
     if (!result) return

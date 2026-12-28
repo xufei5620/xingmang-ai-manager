@@ -485,8 +485,10 @@ const HIDDEN_VALUE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:\[(?:REDACTED(?:_EMAIL|_
 // Single-line log formatters collapse the line breaks inserted by
 // redactPrivateKeyBlocks. Only canonicalise an exact, already masked body.
 const MASKED_BLOCK = /-----BEGIN ((?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?)-----\s+\[REDACTED\]\s+-----END \1-----/g
+// A pretty-printed JSON object inside a log string has escaped whitespace
+// after the closing quote. Never accept it inside the masked value itself.
 const ESCAPED_FIELD_START = new RegExp(
-  `${SECRET_FIELD_NAME}(\\\\+["'])\\s*[:=：]\\s*\\1(?!\\[REDACTED\\](?:\\1(?=[\\s,;)\\]}，。；]|$)|[\\r\\n]|$))`, 'i',
+  `${SECRET_FIELD_NAME}(\\\\+["'])\\s*[:=：]\\s*\\1(?!\\[REDACTED\\](?:\\1(?=[\\s,;)\\]}，。；]|\\\\[nrt]|$)|[\\r\\n]|$))`, 'i',
 )
 
 function isPlainSecretFree(value: string): boolean {

@@ -4,7 +4,7 @@
 // 慢的电脑好几秒，这几秒切去微信等着粘，窗口没了焦点，页面写剪贴板被拒，复制失败、客服窗口也不开。
 // 现在拼和写都在主进程（ipc/handlers/runtime-logs.ts），页面只交客户填的那几样；留言类型的说法放这里，
 // 页面那一排选项和主进程拼的第一行用同一份，渲染层也就给不了这三样以外的第一行。
-import { maskEmailAddresses, redactSecretPatterns } from './redaction-patterns'
+import { isSensitiveFieldName, maskEmailAddresses, redactSecretPatterns } from './redaction-patterns'
 
 export type FeedbackMessageType = 'bug' | 'idea' | 'other'
 
@@ -28,10 +28,31 @@ export function isFeedbackMessageType(value: unknown): value is FeedbackMessageT
 
 export const missingFeedbackDescription = '隐私检查后未能保留问题内容，请去掉敏感信息后重新描述'
 
+const feedbackMask = /\[(?:REDACTED(?:_URL|_EMAIL)?|USER|MEDIA|TRUNCATED|IP|ABSOLUTE_PATH|CODEX_HOME|已隐去)\]|\[文件\](?:\.[a-z0-9]{1,8})?|%USERPROFILE%|[\p{L}\p{N}._%+-]\*{3}@[\p{L}\p{N}.-]+|\*{3,}|~/iu
+const feedbackHeading = /^(?:(?:问题|留言|反馈)(?:描述|内容|标题|反馈)?|描述|联系方式|(?:电子)?邮箱|账号|标题|遇到问题|充值与账单|功能建议|其他)$/
+const credentialHeading = /^(?:(?:用户|客户|账号|账户|设备|手机|短信|邮件|邮箱|登录|注册|安全|身份|动态|图形|忘记|找回|重置密码|重置|修改|确认|重复|当前|原|新|旧|API ?)(?:的)?)*(?:验证码|密码|授权码|令牌|密钥|API Key|Access Token|Refresh Token|Basic)$/i
+
 /** 标题、附件和联系方式都不能替代客户写的问题。只剩字段名和遮盖记号时提醒客户换句话写。 */
 export function hasFeedbackDescription(description: string): boolean {
-  const text = description.trim()
-  return !!text && !/^(?:(?:(?:关于\s*)?(?:(?:忘记|找回|重置|修改)?密码|验证码|API Key|密钥)\s*[:：=]\s*)?\[(?:REDACTED(?:_URL|_EMAIL)?|USER|MEDIA|TRUNCATED|已隐去)\][\s，。！？；,;]*)+$/i.test(text)
+  const parts = description.split(feedbackMask)
+  if (parts.length === 1) return !!description.trim()
+  for (const part of parts) {
+    for (const clause of part.split(/[\r\n，。！？；、,;!?：:=&·]+/)) {
+      const label = clause.match(/[\p{L}\p{N}]+(?:[_.-][\p{L}\p{N}]+)*/gu)?.join(' ').replace(/^(?:关于|有关|我的)\s*/, '')
+      if (!label || feedbackHeading.test(label) || credentialHeading.test(label)) continue
+      // 字段名规则按后缀匹配。只用它识别单个标识符，不能把「收不到验证码」或英文句子也当成字段名。
+      if (/^[\w.-]+$/.test(label) && isSensitiveFieldName(label)) continue
+      return true
+    }
+  }
+  return false
+}
+
+/** 两种留言都把正文紧接在第一行标题后。整段再次脱敏后，不能在附件或错误记录里找同样的字来算成功。 */
+export function retainsFeedbackDescription(message: string, description: string): boolean {
+  const start = message.indexOf('\n') + 1
+  const end = start + description.length
+  return start > 0 && message.startsWith(description, start) && (end === message.length || message[end] === '\n')
 }
 
 /**

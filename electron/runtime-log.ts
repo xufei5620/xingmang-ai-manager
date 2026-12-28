@@ -194,8 +194,13 @@ function diagnosticMessage(value: string): string {
   try {
     const parsed: unknown = JSON.parse(value)
     if (isRecord(parsed)) {
-      if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message
-      if (isRecord(parsed.error) && typeof parsed.error.message === 'string' && parsed.error.message.trim()) return parsed.error.message
+      // 外层常常只有「安装失败」。先留具体原因和编号，免得短一些的列表再次截掉它们。
+      const error = isRecord(parsed.error) ? parsed.error : undefined
+      const messages = [error?.message, parsed.message].filter((item): item is string => typeof item === 'string' && !!item.trim())
+      if (!messages.length) return value
+      const code = error?.code ?? parsed.code
+      if (typeof code === 'number' || (typeof code === 'string' && /^[\w.:+-]{1,64}$/.test(code))) messages.unshift(String(code))
+      return [...new Set(messages)].join(' ')
     }
   } catch {
     // 一段普通报错也可能以左花括号开头。
@@ -915,6 +920,9 @@ export class RuntimeLogStore {
     const selfCheck = await this.describeSectionLines(this.describeSelfCheck, redactor, secrets)
     if (selfCheck.length) sections.push('', '最近一次自检:', ...selfCheck)
     sections.push('', '运行日志:')
+    // 详情序列化、各段拼接后还可能有单条记录过不了复核。只替换这一条，
+    // 不能跳过下面对完整报告（含报告头、自检、截断后版本）的核对。
+    const checkedLine = (line: string) => redactor.isClean(line) ? line : '已隐去'
     // Newest first, so trimming keeps a prefix; printed oldest first below.
     const logLines = snapshot.entries.map((entry) => {
       // 来源和事件会用斜杠相连。先分开处理，避免拼好以后路径的开头已变成普通文字。
@@ -925,13 +933,14 @@ export class RuntimeLogStore {
       const detail = entry.detail ? redactor.value(entry.detail) : null
       if (describeEntry) {
         // 格式化函数也会缩短日志。不能把缓存里的原文交给它，也不能让改写过的来源碰巧进入正文白名单。
-        return redactor.text(describeEntry({
+        const formatted = describeEntry({
           ...entry, id: redactor.text(entry.id), timestamp, event, message,
           source: canIncludeLogMessage(entry.source) || source === entry.source ? entry.source : '[REDACTED]',
           detail: isRecord(detail) ? detail : null,
-        }))
+        })
+        return checkedLine(redactor.text(formatted))
       }
-      return `[${timestamp}] [${entry.level.toUpperCase()}] [${source}/${event}] ${message}${detail ? ` ${JSON.stringify(detail)}` : ''}`
+      return checkedLine(`[${timestamp}] [${entry.level.toUpperCase()}] [${source}/${event}] ${message}${detail ? ` ${JSON.stringify(detail)}` : ''}`)
     })
     // 恢复页直接把 feedbackReport 写进导出文件，不经过经典界面的预览和复制通道。
     // 在这里核对整份成品，覆盖报告头、环境说明以及调用方提供的日志格式。

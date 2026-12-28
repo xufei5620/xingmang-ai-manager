@@ -10,7 +10,7 @@ import { buildLogExport, logViewLimit, presentLogEntries } from '../../diagnosti
 import { createBundleRedactor, type BundleRedactor } from '../../diagnostic-bundle/redactor'
 import type { SetAsideMove } from '../../diagnostic-fixes'
 import type { DiagnosticItem, DiagnosticsRunOptions } from '../../diagnostics'
-import { hasFeedbackDescription, missingFeedbackDescription } from '../../feedback-message'
+import { hasFeedbackDescription, missingFeedbackDescription, retainsFeedbackDescription } from '../../feedback-message'
 import { isRecord } from '../../input-guards'
 import type { SourceMessage } from '../../message-center/types'
 import { privacyPolicyUrl, resolveSupportServiceUrl, userAgreementUrl } from '../../relay-sites'
@@ -525,6 +525,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       const description = redactor.text(text.trim())
       if (!hasFeedbackDescription(description)) return failed('WRITE_FAILED', missingFeedbackDescription)
       const head = redactor.text(`${topicLabels[topic]}\n${description}`)
+      if (!retainsFeedbackDescription(head, description)) return failed('WRITE_FAILED', missingFeedbackDescription)
       // 报告必须和预览一致。预览后密钥可能变了，整份留言再核对一次，不改写客户看过的报告。
       const message = reportId !== null && report ? `${head}\n\n${report.text}` : head
       if (!redactor.isClean(message)) return privacyFailure('WRITE_FAILED')
