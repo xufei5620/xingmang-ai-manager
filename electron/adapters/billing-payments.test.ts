@@ -146,6 +146,29 @@ describe('payment confirmation across the final order boundary', () => {
     f.adapter.dispose()
   })
 
+  it.each([['alipay', 'stripe'], ['stripe', 'alipay']])('checks an unfinished %s order before a %s top-up', async (first, second) => {
+    const f = fixture()
+    f.info.stripeTopupEnabled = true
+    f.info.paymentMethods.push({ name: 'Stripe', type: 'stripe', provider: 'stripe', color: null, icon: '', minTopup: 1 })
+    const pay = (paymentMethod: string) => f.adapter.service.topup.createTopupPayment({ amount: 10, paymentMethod })
+    expect(await pay(first)).toMatchObject({ ok: true })
+    f.closeWindow(firstOrder.tradeNo)
+    expect(await pay(second)).toMatchObject(blocked)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    f.adapter.dispose()
+  })
+
+  it('leaves the paid and credited amounts of a Stripe top-up to its own page', async () => {
+    const f = fixture()
+    f.info.stripeTopupEnabled = true
+    f.info.paymentMethods.push({ name: 'Stripe', type: 'stripe', provider: 'stripe', color: null, icon: '', minTopup: 1 })
+    f.client.createTopupPayment.mockResolvedValueOnce({ kind: 'url', url: 'https://checkout.stripe.com/c/pay/cs', tradeNo: 'order-1', expiresAt: null } as never)
+    await f.adapter.service.topup.quoteTopupAmount({ amount: 10 })
+    expect(await f.adapter.service.topup.createTopupPayment({ amount: 10, paymentMethod: 'stripe' })).toMatchObject({ ok: true })
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { tradeNo: 'order-1', stage: 'waiting', payable: null, creditedUsd: null } })
+    f.adapter.dispose()
+  })
+
   it('requires the customer to see a completed order before starting any more price or plan reads', async () => {
     const f = await repeatFixture()
     f.paid()

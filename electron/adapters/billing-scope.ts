@@ -60,6 +60,9 @@ export function rejectUnconfirmedPrice(saved: boolean): never {
     ? '订单已保留，请先核对实付金额。'
     : '未收到订单号，无法核对实付金额。请先查看订单，避免重复付款。')
 }
+export function rejectUnidentifiedOrder(): never {
+  throw new BillingError('PAYMENT_WINDOW_REJECTED', '没能确认订单号，付款页没有打开，本次没有扣款。请到「订单发票」查看，或换一种付款方式。')
+}
 export function rejectUnfinishedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
 }

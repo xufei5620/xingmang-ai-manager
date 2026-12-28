@@ -93,6 +93,7 @@ const maximumPricingGroups = 64
 const topupInfoPath = '/api/user/topup/info'
 const topupAmountPath = '/api/user/amount'
 const topupPaymentPath = '/api/user/pay'
+const stripeTopupPaymentPath = '/api/user/stripe/pay'
 const topupOrdersPath = '/api/user/topup/self'
 const redemptionPath = '/api/user/topup'
 // 星芒服务器上「只代取 Codex 启动时那一个请求」的小服务（issue #977）发通行票的地方。它不是 new-api 的
@@ -405,6 +406,9 @@ export interface NewApiPaymentForm {
   fields: NewApiPaymentFormField[]
   tradeNo: string | null
 }
+
+/** Stripe 充值只有付款链接。tradeNo 是 null = 没认出是哪一单，查不了结果，不能打开付款页。 */
+export type NewApiStripeTopupCheckout = Extract<NewApiSubscriptionCheckout, { kind: 'url' }>
 
 export interface NewApiTopupOrdersQuery {
   page?: number
@@ -983,7 +987,7 @@ export interface NewApiClientService extends RelayBackendClient {
   getBalance(): Promise<NewApiBalance>
   getTopupInfo(): Promise<NewApiTopupInfo>
   quoteTopupAmount(input: NewApiTopupAmountInput): Promise<NewApiTopupAmountQuote>
-  createTopupPayment(input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<NewApiPaymentForm>
+  createTopupPayment(input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<NewApiPaymentForm | NewApiStripeTopupCheckout>
   listTopupOrders(input?: NewApiTopupOrdersQuery): Promise<NewApiTopupOrdersPage>
   redeemTopupCode(code: string): Promise<NewApiRedemptionResult>
   transferAffiliateQuota(input: NewApiAffiliateTransferInput): Promise<void>
@@ -1870,6 +1874,22 @@ export function parsePaymentForm(payload: LegacyBusinessEnvelope): NewApiPayment
     fields,
     tradeNo: tradeNo && tradeNo.length <= 255 ? tradeNo : null,
   }
+}
+
+/**
+ * Stripe 下单只回付款链接、不回单号，只能拿下单前后的订单对一对。正好多出一笔还没付、渠道和数量都
+ * 对得上的才算认出来；一笔没有、不止一笔都回 null，猜错了会去查别的单，客户就可能付两次。
+ */
+export function findNewStripeTopup(
+  before: readonly NewApiTopupOrder[],
+  after: readonly NewApiTopupOrder[],
+  amount: number,
+): string | null {
+  const latestId = Math.max(0, ...before.map(({ id }) => id))
+  const added = after.filter((order) => order.id > latestId && (order.paymentProvider || order.paymentMethod) === 'stripe')
+  if (added.length !== 1) return null
+  const [order] = added
+  return order.status === 'pending' && order.amount === amount ? order.tradeNo : null
 }
 
 export function parseAccountStatus(payload: unknown): NewApiAccountStatus {
@@ -3842,7 +3862,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     })
   )
 
-  const createTopupPayment = (input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<NewApiPaymentForm> => (
+  const createEpayTopup = (input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<NewApiPaymentForm> => (
     withSession(async (current) => {
       const amount = validateTopupAmount(input.amount)
       const paymentMethod = input.paymentMethod.trim()
@@ -3893,6 +3913,38 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
       )
       return parseTopupOrdersPage(unwrapEnvelope(raw, '充值订单查询', [current.accessToken]))
     })
+  )
+
+  const createStripeTopup = async (
+    input: NewApiTopupPaymentInput,
+    beforeOrder?: () => void,
+  ): Promise<NewApiStripeTopupCheckout> => {
+    const amount = validateTopupAmount(input.amount)
+    const recent = { page: 1, pageSize: 100 }
+    // 先读一次再下单：读不到就到此为止，这时还没有订单。
+    const before = await listTopupOrders(recent)
+    const checkout = await withSession(async (current) => {
+      const raw = await performRequest(
+        ctx,
+        stripeTopupPaymentPath,
+        { method: 'POST', beforeOrder, body: { amount, payment_method: 'stripe' }, headers: authHeaders(current) },
+        '充值订单创建',
+      )
+      return parseSubscriptionCheckout('stripe', unwrapLegacyBusinessEnvelope(raw, '充值订单创建', [current.accessToken]))
+    })
+    if (checkout.kind !== 'url') throw new Error('充值支付响应格式异常')
+    // 订单已经建好，读不到也不能重下，当作没认出来。
+    const after = await listTopupOrders(recent).catch(() => null)
+    return { ...checkout, tradeNo: after && findNewStripeTopup(before.orders, after.orders, amount) }
+  }
+
+  const createTopupPayment = async (
+    input: NewApiTopupPaymentInput,
+    beforeOrder?: () => void,
+  ): Promise<NewApiPaymentForm | NewApiStripeTopupCheckout> => (
+    paymentProvider(input.paymentMethod.trim()) === 'stripe'
+      ? createStripeTopup(input, beforeOrder)
+      : createEpayTopup(input, beforeOrder)
   )
 
   const redeemTopupCode = (value: string): Promise<NewApiRedemptionResult> => (

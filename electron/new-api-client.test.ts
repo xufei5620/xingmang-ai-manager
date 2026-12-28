@@ -2184,6 +2184,72 @@ describe('billing and subscription requests', () => {
     })
   })
 
+  describe('Stripe top-ups', () => {
+    const wireOrder = (id: number, over: Record<string, unknown> = {}) => ({
+      id, amount: 20, money: 20, trade_no: `ref_${id}`, payment_method: 'stripe', payment_provider: 'stripe',
+      create_time: 1_700_000_000, complete_time: 0, status: 'pending', ...over,
+    })
+    const ordersResponse = (...items: unknown[]) => jsonResponse({
+      success: true, message: '', data: { page: 1, page_size: 100, total: items.length, items },
+    })
+    const linkResponse = () => jsonResponse({ message: 'success', data: { pay_link: 'https://checkout.stripe.com/c/pay/cs_test' } })
+    const input = { amount: 20, paymentMethod: 'stripe' }
+
+    it('matches the link with the single order that appeared', async () => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(ordersResponse(wireOrder(7))).mockResolvedValueOnce(linkResponse())
+        .mockResolvedValueOnce(ordersResponse(wireOrder(9), wireOrder(8, { payment_method: 'alipay', payment_provider: 'epay' }), wireOrder(7)))
+      const beforeOrder = vi.fn()
+      expect(await client.createTopupPayment(input, beforeOrder)).toMatchObject({
+        kind: 'url', url: 'https://checkout.stripe.com/c/pay/cs_test', tradeNo: 'ref_9',
+      })
+      expect(beforeOrder).toHaveBeenCalledTimes(1)
+      expect(fetchImpl.mock.calls.map(([url]) => String(url).slice(testBaseUrl.length))).toEqual([
+        '/api/user/topup/self?p=1&page_size=100', '/api/user/stripe/pay', '/api/user/topup/self?p=1&page_size=100',
+      ])
+      expect(JSON.parse(String(fetchImpl.mock.calls[1][1]?.body))).toEqual({ amount: 20, payment_method: 'stripe' })
+    })
+
+    it('never orders when the existing orders cannot be read', async () => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValue(failureResponse('busy', 500))
+      await expect(client.createTopupPayment(input)).rejects.toThrow()
+      expect(fetchImpl.mock.calls.some(([url]) => String(url).includes('/stripe/pay'))).toBe(false)
+    })
+
+    it('sends the order once when its answer is lost', async () => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(ordersResponse()).mockRejectedValue(new Error('net::ERR_TIMED_OUT'))
+      await expect(client.createTopupPayment(input)).rejects.toThrow()
+      expect(fetchImpl.mock.calls.filter(([url]) => String(url).includes('/stripe/pay'))).toHaveLength(1)
+    })
+
+    it.each([
+      ['nothing new', [wireOrder(7)]],
+      ['two new orders', [wireOrder(9), wireOrder(8, { amount: 50 }), wireOrder(7)]],
+      ['another amount', [wireOrder(8, { amount: 50 }), wireOrder(7)]],
+      ['another channel', [wireOrder(8, { payment_method: 'alipay', payment_provider: 'epay' }), wireOrder(7)]],
+      ['an order that is already paid', [wireOrder(8, { status: 'success' }), wireOrder(7)]],
+    ])('does not guess the order when it finds %s', async (_name, after) => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(ordersResponse(wireOrder(7))).mockResolvedValueOnce(linkResponse())
+        .mockResolvedValueOnce(ordersResponse(...after))
+      expect(await client.createTopupPayment(input)).toMatchObject({ kind: 'url', tradeNo: null })
+    })
+
+    it('leaves the order unnamed when the second read fails', async () => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(ordersResponse()).mockResolvedValueOnce(linkResponse()).mockResolvedValue(failureResponse('busy', 500))
+      expect(await client.createTopupPayment(input)).toMatchObject({ kind: 'url', tradeNo: null })
+      expect(fetchImpl.mock.calls.filter(([url]) => String(url).includes('/stripe/pay'))).toHaveLength(1)
+    })
+  })
+
   it('bounds order queries and parses only known order fields', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)
