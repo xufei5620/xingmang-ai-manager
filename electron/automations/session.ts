@@ -70,6 +70,7 @@ export interface AutomationSession {
 }
 
 type TurnEndEvent = Extract<AutomationConversationEvent, { type: 'stopped' | 'failed' }>
+type TurnReceipt = TurnEndEvent | Extract<AutomationConversationEvent, { type: 'completed' }>
 
 interface Flight {
   readonly controller: AbortController
@@ -115,6 +116,15 @@ function assertRequestId(clientRequestId: string): void {
   if (!REQUEST_ID_PATTERN.test(clientRequestId)) throw new AutomationError('INVALID_INPUT', '操作已失效，请重试。')
 }
 
+function buildCompletedState(
+  state: AutomationState, run: StoredRun, text: string, costLabel: string | null, endedAt: string,
+): AutomationState {
+  return replaceTask(replaceRun(state, run.runId, (item) => ({
+    ...item, status: 'completed', summary: item.askedSecret ? '' : summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
+    costLabel: costLabel ?? item.costLabel, endedAt,
+  })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 }))
+}
+
 function assertDraft(draft: AutomationTaskDraft): void {
   if (!draft.content.trim()) throw new AutomationError('INVALID_INPUT', '请输入任务内容。')
   if (draft.content.length > AUTOMATION_LIMITS.contentLength) {
@@ -136,7 +146,7 @@ export function createAutomationSession(
   // 只在登录、续期时记下，到点时不去读当前登录：那时可能已经换了人。
   initialLease: UiAccountLease,
   onChange: () => void,
-  afterExpiry = false,
+  onExpirySaved?: () => void,
 ): AutomationSession {
   const { store, conversations, host, limiter, now, setTimer } = environment
   const signedInAt = localSlot(now())
@@ -177,6 +187,9 @@ export function createAutomationSession(
     }
     await store.write(owner, pruned)
     state = pruned
+    // record 写不进去也会在内存里继续。直到这份进度真的写成，换回账号仍要跳过过期时段。
+    onExpirySaved?.()
+    onExpirySaved = undefined
     onChange()
   }
 
@@ -460,7 +473,7 @@ export function createAutomationSession(
   async function stopConversation(conversationId: string | null): Promise<boolean> {
     if (!conversationId) return true
     try {
-      return await withDeadline(conversations.stop({ lease, conversationId }).then(() => true), STOP_TIMEOUT_MS, false)
+      return await withDeadline(conversations.stop({ lease, conversationId }).then(result => result !== 'unconfirmed'), STOP_TIMEOUT_MS, false)
     } catch (error) {
       environment.onError(error)
       return false
@@ -608,10 +621,7 @@ export function createAutomationSession(
   }
 
   async function finishCompleted(run: StoredRun, text: string, costLabel: string | null, stillOpen = false): Promise<void> {
-    await record(replaceTask(replaceRun(state, run.runId, (item) => ({
-      ...item, status: 'completed', summary: item.askedSecret ? '' : summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
-      costLabel: costLabel ?? item.costLabel, endedAt: isoNow(),
-    })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
+    await record(buildCompletedState(state, run, text, costLabel, isoNow()))
     if (stillOpen) holdPlace(run.runId, flights.get(run.runId))
     else land(run.runId)
   }
@@ -775,7 +785,7 @@ export function createAutomationSession(
     const { tasks, runs } = loaded.restored ? settleRestored(loaded, now()) : loaded
     // 过期期间错过的时间点不补发。和清掉标记一起保存，原来已经领过的时间点不能往回拨。
     await record({
-      tasks: afterExpiry || loaded.skipCatchUp
+      tasks: onExpirySaved || loaded.skipCatchUp
         ? tasks.map((task) => task.enabled && task.after < signedInAt ? { ...task, after: signedInAt } : task)
         : tasks,
       runs: runs.map((run) => interruptRun(run, 'app-restarted', endedAt)),
@@ -836,7 +846,17 @@ export function createAutomationSession(
     })
   }
 
+  const closingReceipts = new Map<string, TurnReceipt>()
+  const waitingForReceipt = new Map<string, () => void>()
   const unsubscribe = conversations.subscribe((event) => {
+    // 收尾本身就在写盘队列里等。回执得直接交给它，不能排在它后面。
+    if (closing) {
+      if (event.type === 'completed' || event.type === 'failed' || event.type === 'stopped') {
+        closingReceipts.set(event.conversationId, event)
+        waitingForReceipt.get(event.conversationId)?.()
+      }
+      return
+    }
     void enqueue(() => applyEvent(event)).catch(environment.onError)
   })
 
@@ -1020,24 +1040,51 @@ export function createAutomationSession(
       waiting.length = 0
       await enqueue(async () => {
         closed = true
-        unsubscribe()
         for (const flight of flights.values()) stopClock(flight)
         const active = state.runs.filter(isActive)
         const stopped = new Set<string>()
         await Promise.all(active.map(async (run) => {
-          if (await stopConversation(run.conversationId)) stopped.add(run.runId)
+          const { conversationId, runId } = run
+          if (cause === 'account-expired' && conversationId && run.status !== 'queued' && flights.has(runId)) {
+            // 对话答完到工具关掉之间，登录可能已经过期。停止请求会被直接拒绝，
+            // 但原来那一轮照样会报结果。只等到原来的停止时限，到时仍没收到就不能给「继续」。
+            if (!closingReceipts.has(conversationId)) {
+              const received = new Promise<void>(resolve => { waitingForReceipt.set(conversationId, resolve) })
+              void conversations.stop({ lease, conversationId }).catch(environment.onError)
+              await withDeadline(received, STOP_TIMEOUT_MS, null)
+            }
+            const receipt = closingReceipts.get(conversationId)
+            if (receipt?.type === 'stopped' && !receipt.stillOpen && flights.get(runId)?.outcome === 'accepted') stopped.add(runId)
+          } else if (await stopConversation(conversationId)) stopped.add(runId)
         }))
+        unsubscribe()
         const endedAt = isoNow()
+        // 跟其余收尾状态一次写盘，沿用平时的摘要和保密规则。
+        let settled = state
+        for (const run of active) {
+          if (!run.conversationId || run.status === 'queued') continue
+          const receipt = closingReceipts.get(run.conversationId)
+          if (receipt?.type === 'completed') settled = buildCompletedState(settled, run, receipt.text, receipt.costLabel ?? null, endedAt)
+        }
+        closingReceipts.clear()
+        waitingForReceipt.clear()
         // 确认停下的写「已停止」，没等到回应的才写「结果未确认」。
         const skipCatchUp = cause === 'account-expired' && state.tasks.some((task) => task.enabled)
         const reason = cause === 'account-expired' ? 'account-switched' : cause
         if (active.length > 0 || skipCatchUp) {
           await record({
-            ...state,
+            ...settled,
             ...(skipCatchUp ? { skipCatchUp } : {}),
-            runs: state.runs.map((run) => (run.status === 'running' && stopped.has(run.runId)
-              ? { ...run, status: 'stopped', failureReason: reason, hasProgress: true, endedAt }
-              : interruptRun(run, reason, endedAt))),
+            runs: settled.runs.map((run) => {
+              if (run.status === 'running' && stopped.has(run.runId)) {
+                return { ...run, status: 'stopped', failureReason: reason, hasProgress: true, endedAt }
+              }
+              // 批准跟着进程失效，但仅凭批准消失还不能说工具已经关掉。
+              if (cause === 'account-expired' && run.status === 'awaiting-confirmation' && !stopped.has(run.runId)) {
+                return { ...run, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt }
+              }
+              return interruptRun(run, reason, endedAt)
+            }),
           })
         }
         flights.clear()

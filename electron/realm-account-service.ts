@@ -91,6 +91,8 @@ export interface RealmAccountService {
   switchSavedAccount(id: string): Promise<RealmAccountSessionState>
   removeSavedAccount(id: string): Promise<void>
   restoreActive(): Promise<boolean>
+  /** 只供主进程的后台任务跳过登录失效期间的计划。开机恢复可能早于任务注册。 */
+  onSessionExpired?(listener: (owner: RealmAccountOwner) => void): () => void
   /** 开机恢复进行中时，正在恢复的那个账号；本机账号库读出来之前与恢复结束之后都是 null。 */
   restoringAccount(): { siteId: RealmAccountSiteId; userId: number } | null
   /**
@@ -139,6 +141,8 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   let migration: Promise<void> | undefined
   let restoring: { siteId: RealmAccountSiteId; userId: number } | null = null
   let stalled: { siteId: RealmAccountSiteId; userId: number } | null = null
+  let expired: RealmAccountOwner | null = null
+  const expiryListeners = new Set<(owner: RealmAccountOwner) => void>()
   // At most one password-verified login waits for its second factor. A new
   // login attempt, a sign-out or the flow's own expiry drops it.
   let twoFactor: { siteId: RealmAccountSiteId; identifier: string; flowToken: string; expiresAt: number; expectedUserId: number | undefined } | null = null
@@ -191,6 +195,18 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     if (busy) notifyPending = true
     else changed()
   }
+  function noteExpiry({ realmId, userId }: RealmAccountOwner): void {
+    // 恢复被拒时还没有登录中的账号，普通的账号变化通知无法告诉定时任务该跳过谁。
+    expired = Object.freeze({ realmId, userId })
+    for (const listener of expiryListeners) {
+      try { listener(expired) } catch { /* One domain must not prevent sign-out or stop the others. */ }
+    }
+  }
+  function onSessionExpired(listener: (owner: RealmAccountOwner) => void): () => void {
+    if (expired) listener(expired)
+    expiryListeners.add(listener)
+    return () => { expiryListeners.delete(listener) }
+  }
   async function prepare<T>(operation: () => Promise<T>): Promise<T> {
     const remaining = prepareDeadline - Date.now()
     if (remaining <= 0) throw new RealmAccountError('TIMEOUT')
@@ -217,15 +233,22 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
         const previous = captured.saved
         const saved = value === null ? null : validate(captured, value, previous ?? undefined)
         captured.saved = saved
-        if (saved) captured.persistence = options.vault.updateSession(saved)
-        else {
+        if (saved) {
+          const write = options.vault.updateSession(saved)
+          captured.persistence = write
+          void write.then(() => { if (active === captured && captured.persistence === write) requestChanged() }, () => undefined)
+        } else {
           advance()
           captured.expiredAtRevision = revision
-          captured.persistence = previous ? options.vault.signOut(previous) : Promise.resolve()
+          // 服务端已确认失效。本机删记录可能很慢或失败，不能等它写完才停收信和调度。
+          try {
+            captured.persistence = previous ? options.vault.signOut(previous) : Promise.resolve()
+            void captured.persistence.catch(() => undefined)
+          } finally {
+            if (previous) noteExpiry(previous)
+            requestChanged()
+          }
         }
-        // The callback is synchronous. Forward storage failures through the
-        // originating business promise rather than making them unhandled.
-        void captured.persistence.then(() => { if (active === captured) requestChanged() }, () => undefined)
       } catch (error) {
         captured.persistence = Promise.reject(error)
         void captured.persistence.catch(() => undefined)
@@ -348,6 +371,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     handle.saved = saved
     active = handle
     stalled = null
+    expired = null
     if (fresh) {
       // The running client holds the freshest (possibly rotated) credential of
       // the replaced session; the vault copy only covers a signed-out or
@@ -486,8 +510,9 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
             throw error
           }
         }
-        await options.vault.signOut(saved)
+        noteExpiry(saved)
         markStalled(null)
+        await options.vault.signOut(saved)
         return false
       } finally { restoring = null }
     })
@@ -555,8 +580,9 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
           const current = await options.vault.active()
           if (revision !== epoch + 1 || stalled === null || !current || realmOwnerKey(current) !== realmOwnerKey(saved)) return false
           if (!restored) {
-            await options.vault.signOut(saved)
+            noteExpiry(saved)
             markStalled(null)
+            await options.vault.signOut(saved)
             return false
           }
           await promote(candidate, saved)
@@ -669,7 +695,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     },
   })
   return Object.freeze({ client, getSiteId: () => active.siteId, assertReady, getPublicClient, login, completeTwoFactorLogin, cancelTwoFactorLogin: () => { twoFactor = null }, logout, listSavedAccounts,
-    switchSavedAccount, removeSavedAccount, restoreActive, migrateLegacy,
+    switchSavedAccount, removeSavedAccount, restoreActive, onSessionExpired, migrateLegacy,
     restoringAccount: () => restoring ? { ...restoring } : null,
     stalledAccount: () => stalled ? { ...stalled } : null,
     latestLoginHint: async () => { await migrateLegacy(); return options.vault.latestLoginHint() },

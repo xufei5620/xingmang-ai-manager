@@ -21,6 +21,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
   let disposed = false
   /** 准备退出以后，到退出、或者没退成为止：谁来叫都不重新打开。 */
   let suspended = false
+  let transitioning = false
 
   async function chooseFolder(): Promise<string | null> {
     const window = environment.mainWindow()
@@ -56,28 +57,38 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
 
   /** 打开软件、换好账号、没换成都叫它：按现在登录的是谁来。同一个人续期只换登录代次，在跑的不停。 */
   function followAccount(): void {
-    if (disposed || suspended) return
+    if (disposed || suspended || transitioning) return
     const account = environment.captureAccount()
     // 正在换的时候也是 null，那时 quiesce 已经停好了。
     void service.switchAccount(account?.lease ?? null)
   }
 
+  const unsubscribeExpiry = environment.hostOptions.realmAccounts?.onSessionExpired?.((owner) => {
+    void service.expireAccount(owner)
+  })
   void environment.accountSessionReady.then(followAccount, () => undefined)
 
   return {
     service,
-    quiesce: () => service.switchAccount(null),
-    accountChanged({ lease, userChanged }) {
-      if (disposed || suspended) return
-      // 登录过期只报变化，没走换账号前的 quiesce。主动退出时旧会话已停，这里不会再停一次。
+    quiesce() {
+      transitioning = true
+      return service.switchAccount(null)
+    },
+    accountChanged({ lease, previous, userChanged }) {
+      if (disposed || transitioning) return
+      // 主动退出会先 quiesce。准备退出软件时仍会收到失效通知，取消退出后也不能补跑。
       if (!lease) {
-        void service.expireAccount()
+        void service.expireAccount(previous ? ownerOfLease(previous) : undefined)
         return
       }
+      if (suspended) return
       // 续期不停正在跑的，马上换成新的代次，不然接下来几步会被当成旧账号拒绝。
       void service.switchAccount(userChanged ? null : lease)
     },
-    transitionSettled: followAccount,
+    transitionSettled() {
+      transitioning = false
+      followAccount()
+    },
     online: () => service.wake(),
     resumed: () => service.resumed(),
     messages: {
@@ -95,6 +106,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
     },
     dispose() {
       disposed = true
+      unsubscribeExpiry?.()
       void service.dispose()
     },
   }

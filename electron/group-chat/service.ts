@@ -1282,8 +1282,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       live.listening = false
       // 确定没送到。下一句要把这之前没送到的补上，也不能说成已经发出去了。
       member.sent = wasSent
-      // 是自己叫停的，不说成失败。准备退出时对话那边报的是「账号已切换」，照着写客户会以为账号出了事。
-      if (signal.aborted) settle(scope, group, member, live, { state: closed ? 'interrupted' : 'stopped', hasProgress: false })
+      // 读图时登录失效，对话可能先拒绝发送或取消读图，群聊稍后才收到通知。
+      // 要核对这一轮的登录，避免把工具自己的鉴权失败也当成叫停。
+      const { code } = outcome.failure
+      const expired = (code === 'UNAUTHENTICATED' || code === 'ACCOUNT_SWITCHED' || code === 'CANCELLED')
+        && !isSameLease(turn.lease, options.currentLease())
+      if (signal.aborted || expired) settle(scope, group, member, live, { state: closed ? 'interrupted' : 'stopped', hasProgress: false })
       else settle(scope, group, member, live, { state: 'failed', hasProgress: false, failure: outcome.failure })
       return
     }

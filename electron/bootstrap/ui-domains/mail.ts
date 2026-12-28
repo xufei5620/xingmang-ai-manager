@@ -3,6 +3,7 @@ import { parseDayText } from '../../mail/mail-dates'
 import { createMailService, type MailService, type MailServiceOptions } from '../../mail/mail-service'
 import { buildMailMessages } from '../../mail/mail-notices'
 import { createMailStore } from '../../mail/mail-store'
+import type { RealmAccountService } from '../../realm-account-service'
 import { mailWebUrls } from '../../mail/providers'
 import type { OpenMailSocket } from '../../mail/imap-session'
 import { mailDigestOffMessage } from '../../remote-features'
@@ -20,7 +21,9 @@ export interface MailRuntimeParts extends Pick<MailServiceOptions, 'model' | 'li
 }
 
 export interface MailRuntimeEnvironment extends Pick<UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'notifyCustomer'> {
-  readonly hostOptions: Pick<UiDomainEnvironment['hostOptions'], 'remoteFeatures' | 'externalShell'>
+  readonly hostOptions: Pick<UiDomainEnvironment['hostOptions'], 'remoteFeatures' | 'externalShell'> & {
+    readonly realmAccounts?: Pick<RealmAccountService, 'onSessionExpired'>
+  }
 }
 
 function startTimer(callback: () => void, delayMs: number): () => void {
@@ -95,6 +98,9 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
     applyAccount(environment.captureAccount()?.lease ?? null)
   }
 
+  const unsubscribeExpiry = hostOptions.realmAccounts?.onSessionExpired?.((owner) => {
+    void service.pause('expired', owner)
+  })
   void environment.accountSessionReady.then(followAccount, () => undefined)
 
   return {
@@ -135,6 +141,7 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
     },
     dispose() {
       disposed = true
+      unsubscribeExpiry?.()
       void service.dispose()
     },
   }

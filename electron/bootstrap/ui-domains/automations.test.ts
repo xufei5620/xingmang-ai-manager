@@ -4,9 +4,17 @@ import path from 'node:path'
 import { safeStorage } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
+import { createAutomationStore } from '../../automations/store'
 import type { CustomerNotification } from '../../desktop-notifications'
+import { createFakeNativeChatAdapter } from '../../native-chat/fake-adapter.test-support'
 import { createFakeHostedChatPort } from '../../native-chat/internal/fake.test-support'
+import { connectHostedChats } from '../../native-chat/internal/hosted-chats'
 import type { HostedChats } from '../../native-chat/internal/types'
+import { createChatDomain } from '../../native-chat/service'
+import { createNativeChatIndexStore } from '../../native-chat/service-index'
+import { accountRealms } from '../../realm-account'
+import { createRealmAccountService } from '../../realm-account-service'
+import { createSessionRealmAccountVault } from '../../realm-account-vault'
 import type { AutomationDomainEvent, AutomationTaskDraft } from '../../ui-bridge/core/automation-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { automationsDomain } from '../../ui-bridge/domains/automations'
@@ -80,8 +88,8 @@ function createRuntime(userDataDirectory: string) {
   return { runtime: createAutomationsRuntime(environment) }
 }
 
-async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userDataDirectory = createDirectory()) {
-  let lease: UiAccountLease | null = alice
+async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userDataDirectory = createDirectory(), initial: UiAccountLease = alice) {
+  let lease: UiAccountLease | null = initial
   const chats = createFakeHostedChatPort({ origin: 'automation', lease })
   const notices: CustomerNotification[] = []
   const log = vi.fn()
@@ -217,6 +225,71 @@ describe('automations runtime', () => {
     await until(async () => expect((await service.getOverview()).ok).toBe(true))
   })
 
+  it('keeps a completed hosted answer when sign-in expires while the adapter is closing', async () => {
+    let lease: UiAccountLease | null = alice
+    const root = createDirectory()
+    let closing = false
+    let sent = 0
+    let release!: () => void
+    const hold = new Promise<void>(resolve => { release = resolve })
+    function domain(folder: string) {
+      return createChatDomain({
+        currentLease: () => lease,
+        store: createNativeChatIndexStore(path.join(root, folder)),
+        chooseFolder: async () => null,
+        listAccountModels: async () => ['fake-model-standard'],
+        defaultProjectPath: () => path.join(root, 'workspace'),
+        createRuntime({ providerId, conversationId }) {
+          const adapter = createFakeNativeChatAdapter({
+            providerId: providerId === 'dsh' ? 'deepseek' : providerId,
+            onSendMessage() {
+              sent += 1
+              return { deltas: ['日报完成'], completionText: '日报完成' }
+            },
+          })
+          const close = adapter.close
+          adapter.close = async (options) => {
+            if (conversationId && sent) {
+              closing = true
+              await hold
+            }
+            return close(options)
+          }
+          return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => true, getSensitiveValues: () => [] }
+        },
+      })
+    }
+    const home = domain('home')
+    const chats = connectHostedChats({ currentLease: () => lease, home, hidden: domain('hidden') })
+    const fixture = await createFixture({ hostedChats: () => chats }, root)
+    const { service } = fixture.runtime
+    try {
+      const trial = await service.tryTask({ clientRequestId: number, taskId: null, draft })
+      if (!trial.ok) throw new Error(trial.error.customerMessage)
+      await until(() => expect(closing).toBe(true))
+      lease = null
+      fixture.expire()
+      const stopped = Promise.all([home.quiesce(), chats.quiesce()])
+      release()
+      await stopped
+      lease = { ...alice, sessionRevision: 2 }
+      await chats.accountSwitched(home.accountSwitched())
+      await fixture.switchTo(lease)
+      await until(async () => expect(await fixture.tasks()).toMatchObject({
+        runs: [{ status: 'completed', summary: '日报完成', resume: null, requestCount: 1 }],
+      }))
+      expect(await service.continueRun({ runId: trial.data.runId, clientRequestId: 'again' }))
+        .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+      expect(sent).toBe(1)
+    } finally {
+      release()
+      await fixture.runtime.prepareToQuit?.()
+      fixture.runtime.dispose?.()
+      await chats.dispose()
+      await home.dispose()
+    }
+  })
+
   it('stops the scheduler on expiry alone and runs only the next slot after signing back in', async () => {
     const fixture = await createFixture()
     const { runtime, chats, notices } = fixture
@@ -246,6 +319,54 @@ describe('automations runtime', () => {
       expect(open).toHaveBeenCalledOnce()
     } finally {
       await runtime.prepareToQuit?.()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    ['xm-account', 'xm'], ['api-account', 'api'], ['api-account', 'xm'],
+  ] as const)('scopes a rejected %s startup to its own site on %s sign-in', async (realmId, siteId) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, 7) })
+    const signedIn = { ...alice, siteId }
+    const fixture = await createFixture({}, createDirectory(), signedIn)
+    try {
+      expect(await fixture.runtime.service.createTask({ draft })).toMatchObject({ ok: true })
+      await fixture.runtime.prepareToQuit?.()
+      fixture.runtime.dispose?.()
+      vi.setSystemTime(new Date(2026, 11, 26, 7, 15))
+      const vault = createSessionRealmAccountVault()
+      await vault.activate({
+        version: 2, realmId, userId: '1', username: 'owner', origin: accountRealms[realmId].origin,
+        credential: realmId === 'xm-account' ? { kind: 'new-api', cookies: ['session=test'] }
+          : { kind: 'sub2api', accessToken: 'test-access', refreshToken: 'test-refresh', expiresAt: null },
+      })
+      const realmAccounts = createRealmAccountService({
+        vault, quiesce: async () => {},
+        createClient: () => ({ client: unused, restore: async () => false, getSavedAccount: () => null }),
+      })
+      expect(await realmAccounts.restoreActive()).toBe(false)
+      const hostOptions = { ...fixture.environment.hostOptions, realmAccounts }
+      vi.setSystemTime(new Date(2026, 11, 26, 10))
+      const reopened = await createFixture({ hostOptions }, fixture.userDataDirectory, signedIn)
+      try {
+        await vi.advanceTimersByTimeAsync(60_000)
+        if (realmId === 'api-account' && siteId === 'xm') {
+          // 同一编号的星芒账号这次只是关机，正常补跑。
+          await until(() => expect(reopened.chats.turns).toHaveLength(1))
+        } else {
+          const store = createAutomationStore({ userDataPath: fixture.userDataDirectory, storage: safeStorage })
+          const saved = await store.read({ realmId, userId: '1' })
+          expect(saved.tasks[0].after).toBe('2026-12-26 10:00')
+          expect(saved.runs).toHaveLength(0)
+          await vi.advanceTimersByTimeAsync(23 * 3_600_000 + 3 * 60_000)
+          await until(() => expect(reopened.chats.turns).toHaveLength(1))
+          expect((await reopened.tasks()).runs).toMatchObject([{ trigger: 'schedule' }])
+        }
+      } finally {
+        await reopened.runtime.prepareToQuit?.()
+        reopened.runtime.dispose?.()
+      }
+    } finally {
       vi.useRealTimers()
     }
   })
@@ -485,6 +606,28 @@ describe('automations after a quit that was called off', () => {
     await vi.advanceTimersByTimeAsync(12 * 3_600_000)
     expect(chats.turns).toHaveLength(2)
     await runtime.prepareToQuit?.()
+  })
+
+  it('remembers expiry while suspended if quitting is called off', async () => {
+    const fixture = await openAt(8)
+    const { runtime, chats } = fixture
+    try {
+      await runtime.service.createTask({ draft })
+      await runtime.prepareToQuit?.()
+      fixture.expire()
+      await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+      runtime.quitAborted?.()
+      await fixture.switchTo({ ...alice, sessionRevision: 3 })
+      await until(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
+      const store = createAutomationStore({ userDataPath: fixture.userDataDirectory, storage: safeStorage })
+      const saved = await store.read({ realmId: 'xm-account', userId: '1' })
+      expect(saved.tasks[0].after).toBe('2026-12-26 10:00')
+      await vi.advanceTimersByTimeAsync(60_000)
+      await runtime.prepareToQuit?.()
+      expect(chats.turns).toHaveLength(0)
+    } finally {
+      runtime.dispose?.()
+    }
   })
 
   it('leaves the run it stopped to the customer', async () => {

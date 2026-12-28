@@ -49,7 +49,7 @@ export interface MailService extends MailDomainService {
    * 要换账号了，还不知道换不换得成：在做的立即中止。接着一定会再叫一次 `switchAccount`。
    * 不能加密的电脑上数据只在内存里，先留着；回来的还是同一个人就接着用，换了人、退出了就丢掉。
    */
-  pause(reason?: 'expired'): Promise<void>
+  pause(reason?: 'expired', owner?: RealmAccountOwner): Promise<void>
   /** 网络恢复、电脑唤醒：马上核对一遍时间，没收成的再收一次。 */
   wake(): void
   /** 给消息中心：只有件数和状态，没有发件人、标题和正文。不联网。读不出来就抛错。 */
@@ -156,6 +156,7 @@ function toFailure({ kind, reason }: MailModelFailure): MailFailure {
 export function createMailService(options: MailServiceOptions): MailService {
   const { model, now, onError } = options
   const listeners = new Set<(event: MailEvent) => void>()
+  const expiredOwners = new Set<string>()
   let current: Session | null = null
   let switching: Promise<void> = Promise.resolve()
   let pauseRevision = 0
@@ -388,6 +389,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     session.reminders = reminders.filter(({ mailboxId }) => connected.has(mailboxId))
     for (const mailboxId of connected) session.mailboxControllers.set(mailboxId, new AbortController())
     session.isLoaded = true
+    expiredOwners.delete(session.ownerKey)
     armSchedule(session)
     if (needsOptions(session)) void refreshOptions(session)
     tick(session)
@@ -408,7 +410,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     const restored = kept?.ownerKey === ownerKey ? kept.data : null
     const session: Session = {
       lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session), kept: restored, isProfileLost: false,
-      resumeAfter: skipMissed ? localSlot(now()) : null,
+      resumeAfter: skipMissed || expiredOwners.has(ownerKey) ? localSlot(now()) : null,
       profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
       mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY, isSwitchedOff: false,
     }
@@ -1282,8 +1284,14 @@ export function createMailService(options: MailServiceOptions): MailService {
       return () => { listeners.delete(listener) }
     },
     switchAccount: (lease, skipMissed) => changeAccount(lease, false, skipMissed),
-    pause(reason) {
+    pause(reason, owner) {
       const session = current
+      if (reason === 'expired') {
+        // 开机恢复失败时邮箱还没打开。只记这个账号，不停别人的收信。
+        const key = owner ? realmOwnerKey(owner) : session?.ownerKey
+        if (key) expiredOwners.add(key)
+        if (owner && session?.ownerKey !== key) return switching
+      }
       if (reason === 'expired' && session && !session.isClosing && !session.store.sessionOnly) {
         // 排在已有的设置写入之后，收尾仍受原来的时限约束。没有读到设置不能拿默认值盖掉它。
         void change(session, async () => {

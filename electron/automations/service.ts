@@ -1,5 +1,5 @@
 import { ownerOfLease } from './conversation-port'
-import { realmOwnerKey } from '../realm-account'
+import { realmOwnerKey, type RealmAccountOwner } from '../realm-account'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
 import { countAttention, countBusy, createAutomationSession, AutomationError, type AutomationEnvironment, type AutomationSession } from './session'
 import { toRunView, toTaskView } from './run-state'
@@ -9,8 +9,8 @@ import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCod
 export interface AutomationMainService extends AutomationDomainService {
   /** 登录、续期、换账号、退出登录都叫它。换了人先把旧账号正在跑的停下、记好，再换。 */
   switchAccount(lease: UiAccountLease | null): Promise<void>
-  /** 收到登录失效的通知。主动切换前已经收过尾的，仍按原来的方式恢复。 */
-  expireAccount(): Promise<void>
+  /** 开机或准备退出时可能没有正在运行的会话，仍要记住失效的是哪个账号。 */
+  expireAccount(owner?: RealmAccountOwner): Promise<void>
   /** 退出软件前问客户用：还有几件在跑。等客户回答的不算。 */
   countRunning(): number
   /** 断网恢复以后叫一下，不叫也会在一分钟内发现错过的。 */
@@ -115,7 +115,6 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
   function replaceSession(lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched' | 'account-expired'): Promise<void> {
     switchCount += 1
     const own = switchCount
-    if (reason === 'account-expired' && target) expiredOwners.add(realmOwnerKey(ownerOfLease(target)))
     target = lease
     const previous = session
     session = null
@@ -125,12 +124,11 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       if (disposed || !target || own !== switchCount) return
       const owner = ownerOfLease(target)
       const key = realmOwnerKey(owner)
-      const expired = expiredOwners.has(key)
-      const current = createAutomationSession(environment, owner, target, announceChange, expired)
-      session = current
-      if (expired) void current.ready().then(() => {
+      const current = createAutomationSession(environment, owner, target, announceChange, expiredOwners.has(key) ? () => {
+        // 旧会话的写入可能晚于下一次过期，不能抹掉新标记。
         if (session === current) expiredOwners.delete(key)
-      }, () => undefined)
+      } : undefined)
+      session = current
       announceChange()
     })
     return switching
@@ -177,7 +175,14 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       }
       return replaceSession(lease, 'account-switched')
     },
-    expireAccount: () => replaceSession(null, 'account-expired'),
+    expireAccount(owner) {
+      const expired = owner ?? (target && ownerOfLease(target))
+      if (!expired) return switching
+      const key = realmOwnerKey(expired)
+      expiredOwners.add(key)
+      if (!target || realmOwnerKey(ownerOfLease(target)) !== key) return switching
+      return replaceSession(null, 'account-expired')
+    },
     countRunning: () => (session ? countBusy(session.getState()) : 0),
     wake: () => session?.wake(),
     resumed: () => session?.resumed(),

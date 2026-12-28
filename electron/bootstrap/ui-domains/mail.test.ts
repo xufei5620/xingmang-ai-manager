@@ -9,6 +9,7 @@ import { UI_DOMAIN_CAPABILITY_MATRIX } from '../../../xingmang/core/capability-m
 import { createFakeMailbox } from '../../mail/mailbox-server.test-support'
 import { createMailStore } from '../../mail/mail-store'
 import { createFakeModel, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
+import type { RealmAccountOwner } from '../../realm-account'
 import { RemoteFeatureOffError } from '../../remote-features'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MailEvent } from '../../ui-bridge/core/mail-contract'
@@ -36,7 +37,7 @@ const alice: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision: 1 }
 const bob: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
 const directories: string[] = []
 
-async function createFixture(savedDirectory?: string) {
+async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccountOwner) {
   const userDataDirectory = savedDirectory ?? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
   if (!savedDirectory) directories.push(userDataDirectory)
   let lease: UiAccountLease | null = alice
@@ -47,6 +48,7 @@ async function createFixture(savedDirectory?: string) {
   const model = createFakeModel()
   const log = vi.fn()
   const notifyCustomer = vi.fn(() => 'requested' as const)
+  let rejectSession: ((owner: RealmAccountOwner) => void) | null = null
   const openExternal = vi.fn(async () => undefined)
   const runtime = createMailRuntime({
     userDataDirectory,
@@ -55,6 +57,13 @@ async function createFixture(savedDirectory?: string) {
     captureAccount: () => (lease && !isSwitching ? { lease, isCurrent: () => true } : null),
     notifyCustomer,
     hostOptions: {
+      realmAccounts: {
+        onSessionExpired(listener: (owner: RealmAccountOwner) => void) {
+          rejectSession = listener
+          if (expiredOwner) listener(expiredOwner)
+          return () => { rejectSession = null }
+        },
+      },
       externalShell: { openExternal, openPath: vi.fn() },
       remoteFeatures: { assertOn(_feature, message) { if (isOff) throw new RemoteFeatureOffError(message); return undefined } },
     },
@@ -94,6 +103,9 @@ async function createFixture(savedDirectory?: string) {
       expect((await runtime.service.getState()).ok).toBe(false)
     },
     switchOff() { isOff = true },
+    rejectSession(owner: RealmAccountOwner) {
+      rejectSession?.(owner)
+    },
     expire() {
       // A rejected session outside a login transition only notifies accountChanged.
       const previous = lease
@@ -369,6 +381,60 @@ describe('mail after a pause', () => {
     expect(mailbox.hosts).toHaveLength(visits + 2)
     expect(model.calls).toHaveLength(2)
     runtime.dispose?.()
+  })
+
+  it('hangs up as soon as the account rejects this owner, even before the next window event', async () => {
+    const fixture = await openConnected()
+    const { runtime, mailbox, sockets } = fixture
+    try {
+      await fixture.finish()
+      mailbox.options.answer = (command) => command === 'UID SEARCH' ? 'silent' : undefined
+      const visits = mailbox.hosts.length
+      unwrap(await runtime.service.runNow({ clientRequestId: 'pending' }))
+      await until(() => expect(mailbox.hosts).toHaveLength(visits + 1))
+      await until(() => expect(mailbox.commands.at(-1)).toContain('UID SEARCH'))
+      const socket = sockets.at(-1)!
+      fixture.rejectSession({ realmId: 'api-account', userId: '1' })
+      expect(socket.destroyed).toBe(false)
+      fixture.rejectSession({ realmId: 'xm-account', userId: '1' })
+      expect(socket.destroyed).toBe(true)
+      runtime.online?.()
+      runtime.resumed?.()
+      await fixture.finish()
+      expect(fixture.model.calls).toHaveLength(1)
+    } finally {
+      await runtime.prepareToQuit?.()
+      runtime.dispose?.()
+    }
+  })
+
+  it('skips a digest when the session was rejected before the mail service started', async () => {
+    const fixture = await openConnected()
+    await fixture.finish()
+    await fixture.runtime.prepareToQuit?.()
+    fixture.runtime.dispose?.()
+    vi.setSystemTime(new Date(2026, 11, 27, 10))
+    const owner = { realmId: 'xm-account', userId: '1' } as const
+    const reopened = await createFixture(fixture.userDataDirectory, owner)
+    try {
+      const store = createMailStore({
+        userDataDirectory: reopened.userDataDirectory, storage: safeStorage, owner, isCurrent: () => true,
+      })
+      expect((await store.load()).profile).toMatchObject({ after: '2026-12-27 10:00', owed: null })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(reopened.mailbox.hosts).toHaveLength(0)
+      expect(reopened.model.calls).toHaveLength(0)
+      reopened.mailbox.options.mails.push(mailFrom(3, new Date()))
+      await waitForMorningRun(reopened)
+      // 定时器响了要先写盘，写完才收信。还没开始收时 activeWork 也是零。
+      await until(() => expect(reopened.mailbox.hosts).toHaveLength(1))
+      await reopened.finish()
+      expect(reopened.mailbox.hosts).toHaveLength(1)
+      expect(reopened.model.calls).toHaveLength(1)
+    } finally {
+      await reopened.runtime.prepareToQuit?.()
+      reopened.runtime.dispose?.()
+    }
   })
 
   it('skips a missed digest even when restarted between expiry and signing back in', async () => {

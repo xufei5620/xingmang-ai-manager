@@ -16,8 +16,8 @@ export interface AutomationConversationPort {
   reconnect(input: AutomationReconnectInput): Promise<AutomationReconnectResult>
   /** 同一个 clientRequestId 只会送到 AI 一次。叫它的时候就交出去了，要等的都放在 reconnect 里。 */
   send(input: AutomationSendInput): Promise<AutomationSendResult>
-  /** 返回时已经停下，不会再继续扣费。登录换了人的，对话服务自己已经全部停下，也算停下。 */
-  stop(input: AutomationConversationRef): Promise<void>
+  /** 登录已失效时停止请求可能直接被拒绝。此时只能等这一轮的回执，不能认定它已停止。 */
+  stop(input: AutomationConversationRef): Promise<void | 'unconfirmed'>
   /** 打开软件以后客户自己在这条对话里得到的完整回答；没有为 null。那是客户发的，事件里不报。 */
   readNewAnswer(input: AutomationConversationRef): Promise<string | null>
   /** 拒绝一项批准；已经不在等了返回 false。 */

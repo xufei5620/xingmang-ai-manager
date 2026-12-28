@@ -2,8 +2,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
+import { createHostedGroupChatPort } from './hosted-port'
 import { createGroupChatService, listPreviewPages, type GroupChatService, type GroupChatServiceOptions } from './service'
 import type { StoredGroup } from './store'
 import { GroupChatError, type GroupChatLease, type GroupChatResult, type GroupChatView } from './types'
@@ -364,6 +366,61 @@ describe('sending to several AIs at once', () => {
     expect(log).not.toHaveBeenCalled()
     lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
     expect(states(await view(groupId))).toEqual({ dsh: 'stopped', codex: 'stopped', claude: 'stopped' })
+  })
+
+  it.each(['group notified first', 'send rejected first', 'chat reset first', 'login renewed first'])('keeps an unsent request when sign-in expires mid-picture: %s', async (order) => {
+    const renewed = { ...lease!, sessionRevision: 2 }
+    const chats = createFakeHostedChatPort({ origin: 'group', lease })
+    const send = vi.spyOn(chats.port, 'send')
+    const attachments = [1, 2, 3].map((n) => ({ attachmentId: `photo-${n}`, kind: 'image', name: `图片 ${n}`, sizeBytes: 1 }))
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => { finish = resolve })
+    const readImage = vi.fn(async (_lease: GroupChatLease, id: string) => {
+      if (id === 'photo-2') await pending
+      return { bytes: new Uint8Array([Number(id.at(-1))]) }
+    })
+    const hosted = createHostedGroupChatPort({ port: chats.port, readImage })
+    service.dispose()
+    // 托管对话的假服务只给名字，借群聊的名单补上是否可用；读图和发送走真的转接。
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() } })
+    const input = startInput({ providerIds: ['codex'], attachments })
+    const { groupId } = data(await service.start(input))
+    await until(() => expect(readImage).toHaveBeenCalledTimes(2))
+    lease = order === 'login renewed first' ? renewed : null
+    chats.changeLease(lease)
+    if (order === 'group notified first') await service.handleAccountChange()
+    if (order === 'chat reset first') chats.accountSwitched(null)
+    finish()
+    await until(() => expect(service.runningCount()).toBe(0))
+    if (order !== 'group notified first') await service.handleAccountChange()
+    expect(send).toHaveBeenCalledTimes(order === 'send rejected first' || order === 'login renewed first' ? 1 : 0)
+    expect(chats.turns).toEqual([])
+    lease = renewed
+    chats.accountSwitched(lease)
+    await service.handleAccountChange()
+    service.announceMissed()
+    const group = await view(groupId)
+    expect(group.members[0]).toMatchObject({ state: 'stopped', failure: null, hasProgress: false })
+    expect(group.requestText).toBe(input.text)
+    expect(group.attachments).toEqual(attachments.map(({ name, kind }) => ({ name, kind })))
+    expect(chats.turns).toEqual([])
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(chats.turns).toHaveLength(1))
+    expect(chats.turns[0].input).toMatchObject({ lease, text: input.text, images: [1, 2, 3].map((n) => ({ bytes: new Uint8Array([n]) })) })
+    data(await service.stop({ groupId }))
+    hosted.dispose()
+  })
+
+  it.each(['UNAUTHENTICATED', 'ACCOUNT_SWITCHED', 'NETWORK_ERROR'])('keeps a genuine %s rejection visible', async (code) => {
+    const failure = { code, customerMessage: '请稍后重试', retryable: true }
+    port.outcome = () => {
+      if (code === 'NETWORK_ERROR') lease = null
+      return { status: 'rejected', failure }
+    }
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'] })))
+    await until(() => expect(service.runningCount()).toBe(0))
+    lease ??= { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    expect((await view(groupId)).members[0]).toMatchObject({ state: 'failed', failure, hasProgress: false })
   })
 
   it.each(['creating', 'preparing', 'recording'])('never sends when the login changes while %s', async (moment) => {

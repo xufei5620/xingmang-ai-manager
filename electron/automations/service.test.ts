@@ -592,6 +592,31 @@ describe('automation service', () => {
     expect(fixture.conversations.sent).toHaveLength(1)
   })
 
+  it('keeps the expiry mark until the first successful save after signing back in', async () => {
+    const { fixture } = await createWithTask()
+    fixture.disk.failing = true
+    await fixture.service.expireAccount()
+    await fixture.advanceTo(new Date(2026, 11, 26, 10))
+    await fixture.service.switchAccount({ ...alice, sessionRevision: 2 })
+    await fixture.settle()
+    expect(fixture.errors).toHaveLength(2)
+    await fixture.service.switchAccount(null)
+    fixture.disk.failing = false
+    await fixture.service.switchAccount({ ...alice, sessionRevision: 3 })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(2026, 11, 26, 11))
+    expect(fixture.conversations.sent).toHaveLength(0)
+    expect((await fixture.overview()).runs).toEqual([])
+
+    // 写成以后再正常关掉一夜，第二天错过的那次仍应补跑。
+    await fixture.service.switchAccount(null)
+    await fixture.advanceTo(new Date(2026, 11, 27, 10))
+    await fixture.service.switchAccount({ ...alice, sessionRevision: 4 })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(2026, 11, 27, 11))
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
   it('does not report a failed publish or read providers for a session that expired while loading', async () => {
     const fixture = createFixture()
     let lookups = 0
