@@ -22,6 +22,9 @@ import {
   type CodexhostWorkerProcess,
 } from './codexhost-host'
 
+// Give the inspector test a writable copy of the built-in module for its scoped spy.
+vi.mock('node:child_process', async (original) => ({ ...await original<typeof import('node:child_process')>() }))
+
 const tempDirs: string[] = []
 
 function makeTempDir(prefix = 'codexhost-host-test-'): string {
@@ -1201,6 +1204,30 @@ describe('codexhost-host', () => {
       } finally {
         fixture.child.kill()
       }
+    }
+  })
+
+  it.runIf(process.platform === 'win32')('checks, stops and confirms a fixture child without loading PowerShell modules or relying on taskkill (X-26-4)', async () => {
+    const childProcess = await import('node:child_process')
+    const fixture = createWindowsCleanupFixture({})
+    const run = childProcess.execFile
+    const blocked = "$PSModuleAutoLoadingPreference = 'None'\nfunction Import-Module { throw 'modules unavailable' }\n"
+    const commands = vi.spyOn(childProcess, 'execFile').mockImplementation((file, args, options, callback) => {
+      if (path.basename(file).toLowerCase() === 'taskkill.exe') throw new Error('tree command unavailable')
+      if (path.basename(file).toLowerCase() === 'powershell.exe' && args?.at(-2) === '-Command') {
+        return run(file, [...args.slice(0, -1), blocked + args.at(-1)], options, callback)
+      }
+      return run(file, args, options, callback)
+    })
+    try {
+      await fixture.start()
+      await expect(fixture.host.forceTerminateSession('cleanup')).resolves.toBeUndefined()
+      expect(commands.mock.calls.some(([file]) => path.basename(file).toLowerCase() === 'taskkill.exe')).toBe(true)
+      await vi.waitFor(() => expect(fixture.child.exitCode ?? fixture.child.signalCode).not.toBeNull())
+    } finally {
+      commands.mockRestore()
+      fixture.child.kill()
+      await fixture.host.dispose()
     }
   })
 

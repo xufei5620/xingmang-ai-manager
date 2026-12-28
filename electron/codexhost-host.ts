@@ -1614,30 +1614,52 @@ async function inspectWindowsProcessIdentitiesBatch(
   // Keep the OS handles open while the host checks the snapshot and tries
   // taskkill /T. Only the verified subset may receive the handle fallback.
   // No command line or path from a worker is ever evaluated by PowerShell.
+  // Loading even the standard cmdlets can exhaust the shutdown deadline.
+  // Only load them under application control, where PowerShell forbids
+  // calling Process.GetProcessById and Kill directly.
   const script = [
     powerShellUtf8OutputStatement,
-    buildPowerShellModuleImportStatement(['Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Management']),
+    "$restricted = $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage'",
+    `if ($restricted) { ${buildPowerShellModuleImportStatement(['Microsoft.PowerShell.Management'])} }`,
     "$ErrorActionPreference = 'Stop'",
     '$handles = @{}',
     `$out = foreach ($id in @(${validPids.join(',')})) {`,
+    `  $gone = '{"pid":' + $id + ',"exists":false}'`,
     '  try {',
-    '    $p = Get-Process -Id $id -ErrorAction Stop',
+    '    if ($restricted) {',
+    '      try { $p = Get-Process -Id $id -ErrorAction Stop } catch {',
+    "        if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*') { $gone }",
+    '        continue',
+    '      }',
+    '    } else {',
+    // An ArgumentException from any later read does not establish absence.
+    '      try { $p = [System.Diagnostics.Process]::GetProcessById($id) }',
+    '      catch [System.ArgumentException] { $gone; continue }',
+    '    }',
     '    $null = $p.Handle',
+    '    if ($p.HasExited) { $gone; continue }',
     '    $handles[$id] = $p',
     '    $ticks = $p.StartTime.ToUniversalTime().Ticks - 621355968000000000L',
     '    $ms = [long](($ticks - $ticks % 10000) / 10000)',
-    '    @{ pid = $id; exists = !$p.HasExited; startTimeId = [string]$ms; commandLine = $p.MainModule.FileName }',
-    '  } catch {',
-    "    if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*') { @{ pid = $id; exists = $false } }",
-    '  }',
+    // Reject characters that cannot occur in a Windows image path before
+    // escaping its backslashes for the single-line JSON snapshot.
+    '    $image = $p.MainModule.FileName',
+    String.raw`    if (!$image -or $image -match '["\x00-\x1f]') { continue }`,
+    String.raw`    $image = $image.Replace('\', '\\')`,
+    `    '{"pid":' + $id + ',"exists":true,"startTimeId":"' + $ms + '","commandLine":"' + $image + '"}'`,
+    '  } catch {}',
     '}',
-    ...buildPowerShellJsonOutputStatements('ConvertTo-Json -InputObject @($out) -Compress'),
+    ...buildPowerShellJsonOutputStatements("'[' + ($out -join ',') + ']'"),
     ...(shouldStop ? [
       'foreach ($line in $input) {',
       '  foreach ($id in ($line -split ",")) {',
       '    if (!$id) { continue }',
       '    $p = $handles[[int]$id]',
-      '    try { if ($p -and !$p.HasExited) { Stop-Process -InputObject $p -Force -ErrorAction Stop } } catch {}',
+      '    try {',
+      '      if (!$p -or $p.HasExited) { continue }',
+      '      if ($restricted) { Stop-Process -InputObject $p -Force -ErrorAction Stop }',
+      '      else { $p.Kill() }',
+      '    } catch {}',
       '  }',
       '}',
     ] : []),
