@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { redactReportFields, redactReportText, ReportPrivacyError } from '../../diagnostic-bundle/redactor'
 import { ensureSafeDataDirectory, writeAtomicSafeUtf8File } from '../../safe-local-data'
 import { resolveRevealableExportedFile } from '../../exported-file'
-import { buildFeedbackMessage } from '../../feedback-message'
+import { buildFeedbackMessage, hasFeedbackDescription } from '../../feedback-message'
 import { createRuntimeFeedbackRedactor } from '../../runtime-log'
 import { isRecord } from '../../input-guards'
 import type { FeedbackMessageCopyRequest, FeedbackReportCopyResult } from '../../ipc-contract'
@@ -97,6 +97,8 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
   // 上一份预览。报告生成不出来时照样把客户写的复制出去，不能让一份报告把整条留言卡住（#1104 第 1 条）。
   const copyFeedbackMessage = async (senderId: number, request: FeedbackMessageCopyRequest): Promise<FeedbackReportCopyResult> => {
     const prepared = prepareFeedback()
+    const description = prepared.redactor.text(request.description.trim())
+    if (!hasFeedbackDescription(description)) throw new ReportPrivacyError()
     let report: { text: string; entries: number } | undefined
     let reportMissing = false
     if (request.attachReport) {
@@ -113,7 +115,7 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
     }
     const message = buildFeedbackMessage({
       type: request.type,
-      description: request.description,
+      description,
       contact: request.contact,
       identity: request.identity,
       lastFailure: request.lastFailure,

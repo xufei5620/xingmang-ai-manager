@@ -6,6 +6,16 @@ import { cutAtBreak, decodePercent, redactWrappedSecrets, unescapeOnce } from '.
 
 export const bundleRedactorVersion = 6
 
+// 正文能否外带由原始分类决定。分类显示时仍要脱敏，不能用遮过的名字反推权限。
+const plainMessageSources: ReadonlySet<string> = new Set([
+  'main', 'window', 'config', 'updater', 'install', 'maintenance', 'system', 'network', 'account', 'display',
+  'security', 'diagnostics', 'client-version', 'payment', 'invoice',
+])
+
+export function canIncludeLogMessage(source: string): boolean {
+  return plainMessageSources.has(source)
+}
+
 export interface BundleRedactionContext {
   readonly userHome: string
   readonly codexHome: string

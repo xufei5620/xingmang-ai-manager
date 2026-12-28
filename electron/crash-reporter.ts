@@ -6,6 +6,7 @@ import {
   parseCrashReportDsn,
   type CrashReportEndpoint,
   type CrashReportEnvironment,
+  type CrashReportEvent,
   type CrashReportInput,
 } from './crash-report'
 
@@ -99,13 +100,12 @@ export function createCrashReporter(options: CrashReporterOptions): CrashReporte
     configured: true,
     report(input: CrashReportInput): void {
       if (stopped || sent >= maxEvents || !options.isEnabled()) return
-      let body: string
+      let event: CrashReportEvent
       let signature: string
       try {
-        const event = buildCrashReportEvent(input, options.runtime, now())
+        event = buildCrashReportEvent(input, options.runtime, now())
         signature = crashReportSignature(event)
         if (seen.has(signature)) return
-        body = buildCrashReportEnvelope(event, now())
       } catch (error) {
         options.onSendFailure?.(error)
         return
@@ -117,6 +117,7 @@ export function createCrashReporter(options: CrashReporterOptions): CrashReporte
         // reporter off while an earlier envelope was still in flight.
         if (stopped || !options.isEnabled()) return
         try {
+          const body = buildCrashReportEnvelope(event, now())
           if (await postEnvelope(endpoint, body, options) === 'stop') stopped = true
         } catch (error) {
           options.onSendFailure?.(error)

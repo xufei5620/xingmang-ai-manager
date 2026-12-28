@@ -4,7 +4,7 @@ import path from 'node:path'
 import { defaultProviderConfigRoots } from './codex-home'
 import { redactCommandText } from './command-runner'
 import { readReportIdentityNames } from './diagnostic-bundle/identity'
-import { createBundleRedactor, redactReportText, ReportPrivacyError, type BundleRedactor, type BundleRedactionContext } from './diagnostic-bundle/redactor'
+import { canIncludeLogMessage, createBundleRedactor, redactReportText, ReportPrivacyError, type BundleRedactor, type BundleRedactionContext } from './diagnostic-bundle/redactor'
 import { isRecord } from './input-guards'
 import { credentialArgumentValues, isSensitiveFieldName, maskEmailAddresses } from './redaction-patterns'
 import { drainStartupFailures, redactHomeDirectory, STARTUP_LOG_FILE_NAME } from './startup-log'
@@ -863,7 +863,7 @@ export class RuntimeLogStore {
         // 格式化函数也会缩短日志。不能把缓存里的原文交给它，也不能让改写过的来源碰巧进入正文白名单。
         return redactor.text(describeEntry({
           ...entry, id: redactor.text(entry.id), timestamp, event, message,
-          source: source === entry.source ? source : '[REDACTED]',
+          source: canIncludeLogMessage(entry.source) || source === entry.source ? entry.source : '[REDACTED]',
           detail: isRecord(detail) ? detail : null,
         }))
       }

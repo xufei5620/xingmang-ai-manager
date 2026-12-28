@@ -399,6 +399,28 @@ describe('diagnostics domain', () => {
 })
 
 describe('diagnostic and support output privacy', () => {
+  it.each(['install', 'main', 'window'])('preserves a permitted %s log body on every exit even for a matching identity', async (source) => {
+    const entry = logEntry('1', { source, message: '空间不足 ' + source + ' ' + relayKey })
+    const fixture = createFixture({ identityNames: [source], readLogs: async () => [entry, chatEntry] })
+    expect(await fixture.service.listLogs()).toMatchObject({ ok: true, data: expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining('空间不足 [USER]') })]) })
+    expect(await fixture.service.copyLog({ entryId: entry.id })).toMatchObject({ ok: true })
+    expect(await fixture.service.exportLogs({ entryIds: [entry.id, chatEntry.id] })).toMatchObject({ ok: true })
+    const file = fs.readFileSync(path.join(fixture.downloads, fs.readdirSync(fixture.downloads)[0]), 'utf8')
+    for (const text of [file, vi.mocked(fixture.support.copy).mock.calls[0][0]]) {
+      expect(text).toContain('空间不足 [USER]')
+      expect(text).not.toContain(relayKey)
+      expect(text).not.toContain(chatEntry.message)
+    }
+    expect(await fixture.service.exportBundle()).toMatchObject({ ok: true })
+  })
+
+  it('refuses a support message reduced to a field label and a mask', async () => {
+    const fixture = createFixture()
+    const result = await fixture.service.copySupportMessage({ topic: 'problem', text: '验证码：示例内容', reportId: null, screenshotId: null })
+    expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
   it('distinguishes generated log fields from the same words in user content on every exit', async () => {
     const at = '2026-12-28T01:02:03.456Z'
     const id = at + ':3456:12'
@@ -426,7 +448,8 @@ describe('diagnostic and support output privacy', () => {
     const preview = await fixture.service.createSupportReport()
     if (!preview.ok) throw new Error('missing preview')
     for (const reportId of [preview.data.reportId, null]) {
-      for (const text of ['重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应']) {
+      for (const text of ['重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
+        '验证码：点击发送后没有反应。等了几分钟还是没收到。', '重置密码：一直收不到验证码。请帮忙看看。', 'API Key：点了复制按钮没反应，重试也一样。']) {
         const result = await fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: null })
         expect(result.ok).toBe(true)
         expect(vi.mocked(fixture.support.copy).mock.calls.at(-1)?.[0]).toContain(text)

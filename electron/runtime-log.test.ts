@@ -252,6 +252,27 @@ describe('RuntimeLogStore', () => {
     expect(detail.nested[0][clipped(8_192)]).toBe(clipped(8_192))
   })
 
+  it('retains readable long installation errors in fresh and archived logs, previews and recovery exports', async () => {
+    const store = createStore()
+    const message = 'Cannot find the installation directory ' + 'disk space low '.repeat(600)
+    writeArchive(store, 1, message.slice(0, 8193))
+    const original = fs.readFileSync(store.filePath + '.1', 'utf8')
+    store.log('error', 'install', 'failed', message, { reason: message })
+    await store.idle()
+    const entries = (await store.snapshot()).entries
+    expect(entries).toHaveLength(2)
+    for (const entry of entries) {
+      expect(entry.message.startsWith(message.slice(0, 200))).toBe(true)
+      expect(entry.message.length).toBeLessThanOrEqual(8192)
+    }
+    expect(String(entries.find((row) => row.source === 'install')?.detail?.reason).startsWith(message.slice(0, 200))).toBe(true)
+    const preview = await store.prepareFeedback().capture(600, 2_000_000)
+    for (const text of [preview.text, await store.feedbackReport()]) {
+      expect(text.match(/Cannot find the installation directory/g)).toHaveLength(3)
+    }
+    expect(fs.readFileSync(store.filePath + '.1', 'utf8')).toBe(original)
+  })
+
   it('never retains a partial opaque field at a log boundary with random inputs', () => {
     const suffix = fc.string({ unit: fc.constantFrom(...'aB89_-'), minLength: 12, maxLength: 32 })
     fc.assert(fc.property(suffix, fc.integer({ min: 3, max: 12 }), (value, left) => {

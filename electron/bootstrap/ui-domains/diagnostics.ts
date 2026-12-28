@@ -9,6 +9,7 @@ import { buildLogExport, logViewLimit, presentLogEntries } from '../../diagnosti
 import { createBundleRedactor, type BundleRedactor } from '../../diagnostic-bundle/redactor'
 import type { SetAsideMove } from '../../diagnostic-fixes'
 import type { DiagnosticItem, DiagnosticsRunOptions } from '../../diagnostics'
+import { hasFeedbackDescription } from '../../feedback-message'
 import { isRecord } from '../../input-guards'
 import type { SourceMessage } from '../../message-center/types'
 import { privacyPolicyUrl, resolveSupportServiceUrl, userAgreementUrl } from '../../relay-sites'
@@ -495,7 +496,9 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       if (reportId !== null && report?.id !== reportId) return failed('NOT_FOUND', '诊断报告已过期，请重新生成')
       if (screenshotId !== null && screenshot?.id !== screenshotId) return failed('NOT_FOUND', '截图已过期，请重新截取')
       const redactor = createRedactor()
-      const head = redactor.text(`${topicLabels[topic]}\n${text.trim()}`)
+      const description = redactor.text(text.trim())
+      if (!hasFeedbackDescription(description)) return privacyFailure('WRITE_FAILED')
+      const head = redactor.text(`${topicLabels[topic]}\n${description}`)
       // 报告必须和预览一致。预览后密钥可能变了，整份留言再核对一次，不改写客户看过的报告。
       const message = reportId !== null && report ? `${head}\n\n${report.text}` : head
       if (!redactor.isClean(message)) return privacyFailure('WRITE_FAILED')

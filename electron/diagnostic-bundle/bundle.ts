@@ -2,7 +2,7 @@ import type { DiagnosticsReport } from '../diagnostics'
 import { redactDiagnosticsReport } from '../diagnostics-redaction'
 import { isRecord } from '../input-guards'
 import type { RuntimeLogEntry } from '../runtime-log'
-import { bundleRedactorVersion, redactReportFields, type BundleRedactor } from './redactor'
+import { bundleRedactorVersion, canIncludeLogMessage, redactReportFields, type BundleRedactor } from './redactor'
 import { cutAtBreak } from '../wrapped-secrets'
 import { buildZip } from './zip'
 
@@ -69,13 +69,6 @@ const logLineLimit = 600
 const healthItemLimit = 200
 const sourceTimeoutMs = 8_000
 
-// 日志里的一句话只有这几处写的是固定的中文；聊天、画布、浏览器界面、手机遥控那几处的报错里可能夹着客户写的字，
-// 只留事件名和错误码。新加的来源不在名单上，缺省就是只留事件名。
-const plainMessageSources: ReadonlySet<string> = new Set([
-  'main', 'window', 'config', 'updater', 'install', 'maintenance', 'system', 'network', 'account', 'display',
-  'security', 'diagnostics', 'client-version', 'payment', 'invoice',
-])
-
 // 日志细节里只留说明“发生了什么”的几个键，而且值得是编号样子的短串、数字或真假。
 const plainDetailKeys: ReadonlySet<string> = new Set([
   'code', 'status', 'statusCode', 'httpStatus', 'errorCode', 'exitCode', 'signal', 'durationMs', 'elapsedMs', 'timeoutMs',
@@ -125,7 +118,7 @@ function pickLogDetail(detail: RuntimeLogEntry['detail']): Record<string, string
 export function describeBundleLogEntry(entry: RuntimeLogEntry, redactor: BundleRedactor): string {
   const source = redactor.text(plainToken(entry.source) ?? 'unknown')
   const event = redactor.text(plainToken(entry.event) ?? 'unknown')
-  const message = plainMessageSources.has(source)
+  const message = canIncludeLogMessage(entry.source)
     ? redactor.text(entry.message).replace(/\s+/g, ' ').trim()
     : `[略去 ${entry.message.length} 字]`
   const detail = pickLogDetail(entry.detail)

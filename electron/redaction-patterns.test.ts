@@ -474,6 +474,19 @@ describe('maskEmailAddresses', () => {
     }
   })
 
+  it('keeps multi-sentence control failures but never accepts an arbitrary continuation as safe', () => {
+    fc.assert(fc.property(fc.constantFrom('重置密码', '验证码', 'API Key'), fc.nat(), (label, n) => {
+      const problem = label + '：点击发送后没有反应。等了几分钟还是没收到。'
+      expect(redactSecretPatterns(problem)).toBe(problem)
+      expect(isSecretFree(problem)).toBe(true)
+      for (const suffix of ['示例内容', '没反应' + n, 'private-' + n]) {
+        const mixed = problem + suffix
+        expect(redactSecretPatterns(mixed)).not.toContain(suffix)
+        expect(isSecretFree(mixed)).toBe(false)
+      }
+    }))
+  })
+
   it('keeps fault descriptions distinct from actual values with random inputs', () => {
     expect(redactSecretPatterns('密码：登录失败')).toBe('密码：[REDACTED]')
     expect(redactSecretPatterns('密钥：登录失败')).toBe('密钥：[REDACTED]')

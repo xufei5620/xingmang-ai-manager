@@ -12,7 +12,7 @@ import { buildConnectionProbe, runConnectionCheck } from '../connection-check'
 // 到那时再 import()，开机不加载；这里只拿它们的类型。导出和脱敏另在 diagnostics-redaction.ts，照旧直接用。
 import type { DiagnosticFixKind, SetAsideMove } from '../diagnostic-fixes'
 import type { DiagnosticsDependencies, DiagnosticsProgress, DiagnosticsRelayRoute, DiagnosticsReport, DiagnosticsRunOptions } from '../diagnostics'
-import { createDiagnosticsExport, redactDiagnosticText } from '../diagnostics-redaction'
+import { createDiagnosticsExport, readCrashReportRedaction, redactDiagnosticText } from '../diagnostics-redaction'
 import type { ExternalToolId } from '../external-tool-config'
 import { buildFeedbackEnvironmentLines, buildFeedbackRuntimeLines, pickFeedbackRuntimeSnapshot, resolveFeedbackRelayRoute, resolveFeedbackToolRoute, type FeedbackPrivacySwitches } from '../feedback-environment'
 import { buildFeedbackSelfCheckLines, hasFeedbackSelfCheck, type FeedbackConnectionRecord } from '../feedback-self-check'
@@ -381,5 +381,8 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
     },
     /** 脱敏要认的真密钥，只在主进程里用（I3）。 */
     redactionSecrets: () => sensitiveKeyValues('export'),
+    crashReportRedaction: () => readCrashReportRedaction(inspectProviderConfig, rootedOptions.system.providerRoots, [
+      ...latestDiagnosticsKeys, ...latestReportKeys.values(),
+    ]),
   }
 }

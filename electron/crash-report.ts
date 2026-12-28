@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { defaultProviderConfigRoots } from './codex-home'
 import { readReportIdentityNames } from './diagnostic-bundle/identity'
-import { createBundleRedactor, redactReportNetwork } from './diagnostic-bundle/redactor'
+import { createBundleRedactor, redactReportNetwork, type BundleRedactionContext } from './diagnostic-bundle/redactor'
 import {
   SECRET_FIELD_NAME,
   escapedQuoteMark,
@@ -71,6 +71,8 @@ export interface CrashReportInput {
 }
 
 export interface CrashReportEnvironment {
+  /** 主程序按需提供诊断用的本机上下文，组装和实际发送时各核对一次。 */
+  readRedaction?: () => Pick<BundleRedactionContext, 'userHome' | 'codexHome' | 'secrets'>
   release: string
   /** Which build of the release this is, see crashReportDist. */
   dist: string
@@ -96,8 +98,26 @@ const MAX_ENVELOPE_BYTES = 64 * 1024
 // Protocol keys and product identifiers can coincide with a login name.
 // Check identity on the actual fields, then bind that decision to the exact
 // serialized bytes. Never attach a user's identity to a serializable event.
-const checkedEvents = new WeakMap<CrashReportEvent, { payload: string; eventId: string }>()
-const formatGuard = createBundleRedactor({ userHome: '', codexHome: '', identityNames: [], secrets: [] })
+const checkedEvents = new WeakMap<CrashReportEvent, {
+  payload: string
+  eventId: string
+  fields: string[]
+  readGuard: () => ReturnType<typeof createBundleRedactor>
+}>()
+
+function crashReportGuard(homeDirectory: string, readRedaction?: CrashReportEnvironment['readRedaction']) {
+  try {
+    const context = readRedaction?.()
+    return createBundleRedactor({
+      userHome: context?.userHome ?? homeDirectory,
+      codexHome: context?.codexHome ?? defaultProviderConfigRoots(homeDirectory).codexHome,
+      identityNames: readReportIdentityNames(),
+      secrets: context?.secrets ?? [],
+    })
+  } catch {
+    refuseCrashReport()
+  }
+}
 
 function refuseCrashReport(): never {
   throw new Error('错误报告未通过发送前检查，已取消发送。')
@@ -167,13 +187,7 @@ export function redactCrashText(value: string, homeDirectory: string): string {
   return hideRestOfEscapedQuotedValues(maskEmailAddresses(redactCrashEmailAddresses(redacted), '[REDACTED_EMAIL]'))
 }
 
-function createCrashFieldRedactor(homeDirectory: string) {
-  const personal = createBundleRedactor({
-    userHome: homeDirectory,
-    codexHome: defaultProviderConfigRoots(homeDirectory).codexHome,
-    identityNames: readReportIdentityNames(),
-    secrets: [],
-  })
+function createCrashFieldRedactor(homeDirectory: string, personal = crashReportGuard(homeDirectory), fields?: string[]) {
   function redactPlain(value: string): string {
     return redactReportNetwork(redactCrashText(value, homeDirectory))
   }
@@ -190,6 +204,7 @@ function createCrashFieldRedactor(homeDirectory: string) {
       : shown
     const field = cutAtBreak(paths, limit)
     if (!personal.isClean(field)) refuseCrashReport()
+    fields?.push(field)
     return field
   }
 }
@@ -357,7 +372,11 @@ export function buildCrashReportEvent(
   eventId = randomUUID().replaceAll('-', ''),
 ): CrashReportEvent {
   const described = describeError(input.error)
-  const redact = createCrashFieldRedactor(runtime.homeDirectory)
+  const { homeDirectory, readRedaction } = runtime
+  const readGuard = () => crashReportGuard(homeDirectory, readRedaction)
+  const guard = readGuard()
+  const fields: string[] = []
+  const redact = createCrashFieldRedactor(runtime.homeDirectory, guard, fields)
   const { source, level = 'error' } = input
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(eventId) || redact(eventId) !== eventId) refuseCrashReport()
   if (!['main', 'renderer'].includes(source) || !['fatal', 'error', 'warning'].includes(level)) refuseCrashReport()
@@ -404,8 +423,8 @@ export function buildCrashReportEvent(
     ...(context ? { extra: { context } } : {}),
   }
   const payload = JSON.stringify(event)
-  if (!formatGuard.isClean(payload)) refuseCrashReport()
-  checkedEvents.set(event, { payload, eventId })
+  if (!guard.isClean(payload, fields)) refuseCrashReport()
+  checkedEvents.set(event, { payload, eventId, fields, readGuard })
   return event
 }
 
@@ -425,9 +444,11 @@ export function buildCrashReportEnvelope(event: CrashReportEvent, sentAt: Date):
     length: Buffer.byteLength(payload, 'utf8'),
   })
   const envelope = `${header}\n${itemHeader}\n${payload}\n`
-  // createCrashReporter catches this before queuing a network request.
+  // The reporter calls this inside the queue, just before the network request.
   // Never include the rejected content in the local failure log.
-  if (Buffer.byteLength(envelope, 'utf8') > MAX_ENVELOPE_BYTES || !formatGuard.isClean(header) || !formatGuard.isClean(payload)) {
+  const guard = checked.readGuard()
+  if (Buffer.byteLength(envelope, 'utf8') > MAX_ENVELOPE_BYTES
+    || !guard.isClean(header, [eventId]) || !guard.isClean(itemHeader, []) || !guard.isClean(payload, checked.fields)) {
     refuseCrashReport()
   }
   return envelope

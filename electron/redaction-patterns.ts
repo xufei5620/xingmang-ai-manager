@@ -178,7 +178,22 @@ const STRUCTURED_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}["']\\s*[:=：]\\s*)(-
 // A localized control name can be the subject of a fault description.
 // Only recognize complete phrases from a closed vocabulary. Arbitrary
 // Chinese text, quoted values, numeric suffixes and assignments stay private.
-const controlFailure = /^(?:按钮|页面|邮箱)?(?:(?:点击|点了|按了|点|按|输入|填写|发送|重置|修改|获取|更新)(?:发送|获取|复制|保存|确认|重试|重置|登录)?(?:后|以后)?)?(?:一直|还是|总是|完全|仍然|始终|都|就)?(?:没有反应|没反应|无反应|没响应|没有响应|收不到(?:邮件|验证码)|无法登录|登录失败|无法复制|复制失败|打不开|点不动|一直转圈|在转圈|不生效|无法保存|保存失败|发送失败|提示错误)[。！？]?$/
+const controlFailure = /^(?:按钮|页面|邮箱)?(?:(?:点击|点了|按了|点|按|输入|填写|发送|重置|修改|获取|更新|重试)(?:发送|获取|复制|保存|确认|重试|重置|登录)?(?:验证码|按钮)?(?:后|以后|之后)?)?(?:一直|还是|总是|完全|仍然|始终|都|就|也)?(?:没有反应|没反应|无反应|没响应|没有响应|(?:收不到|没收到|没有收到)(?:邮件|验证码)?|无法登录|登录失败|无法复制|复制失败|打不开|点不动|一直转圈|在转圈|不生效|无法保存|保存失败|发送失败|提示错误)$/
+const controlFollowUp = /^(?:(?:等了(?:好久|很久|一会儿|(?:好?几|半个|一两?|十几)(?:分钟|小时))|重试了几次)(?:也|还是|仍然|都)?(?:没收到|没有收到|收不到|没反应|没有反应|不行|没用)(?:验证码|邮件)?|请(?:帮忙|帮我)(?:看一下|看看|处理一下))$/
+
+// Never exempt an entire field just because it starts like a support
+// request. Keep only complete, recognized sentences up to the first
+// unknown one. Leave that remainder masked even on subsequent passes.
+function controlDescription(value: string): string | undefined {
+  let kept = 0
+  for (const sentence of value.split(/(?<=[。！？])/)) {
+    const text = sentence.replace(/[。！？]$/, '')
+    if (!controlFailure.test(text) && !(kept && controlFollowUp.test(text))) break
+    kept += sentence.length
+  }
+  if (!kept) return undefined
+  return kept === value.length ? value : value.slice(0, kept) + REDACTED
+}
 
 // An OTP can be a number and credentials can be a whole object/array. Walk
 // nested values once, respecting quotes and escapes. Serialising the whole
@@ -361,7 +376,10 @@ function markSecretFields(value: string): string {
       const hiddenValue = field.slice(name.length)
       const control = /^(?:验证码|API Key)：[ \t]*$/i.test(name)
         || (/^密码：[ \t]*$/.test(name) && /(?:忘记|找回|重置|修改)$/.test(line.slice(Math.max(0, index - 2), index)))
-      if (control && controlFailure.test(hiddenValue)) return field
+      if (control && !/["'\\]/.test(hiddenValue)) {
+        const description = controlDescription(hiddenValue)
+        if (description) return name + description
+      }
       // 诊断说明里环境变量名后接的是完整的中文说明，真正的赋值仍按字段处理。
       if (/^[A-Z][A-Z0-9_]*_KEY：$/.test(name) && /^从[\u4e00-\u9fff]{1,16}打开(?:的工具|时)不受影响$/.test(hiddenValue)) return field
       return `${name}${REDACTED}${escapedQuoteMark(hiddenValue)}${flagMarkHiddenAgain(hiddenValue)}`
