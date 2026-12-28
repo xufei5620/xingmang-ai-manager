@@ -314,8 +314,15 @@ export type NativeConfigWriteMode = NativeConfigSaveMode | 'repair'
 
 export interface NativeConfigWriteHooks {
   beforeReplace?: (targetPath: string, index: number) => void
+  onReplaced?: () => void
+  /** Check each destination again before undoing a partial batch, including retries. */
+  beforeRollback?: (plan: FilePlan) => void
   /** Only a fully committed batch can authorize a later rollback over the bytes we wrote. */
   onCommitted?: (plans: readonly FilePlan[]) => void
+}
+
+export interface AccountSwitchWrite extends NativeConfigWriteHooks {
+  assertOriginal(): void
 }
 
 export type FilePlan = FileWritePlan | FileRemovePlan
@@ -513,9 +520,9 @@ function parseTomlOrNull(content: string): Record<string, unknown> | null {
 
 // `brokenTool`：读不懂时指给客户去哪重置（broken-config-advice.ts），传首页那一行的工具名。只有保存、
 // 写 Key（merge）那几处传；不传照旧报 label 那句，开机核对、画图登记这些多半只进日志（第三十批 C）。
-function requireJson(filePath: string, label: string, brokenTool?: string): Record<string, unknown> {
+function requireJson(filePath: string, label: string, brokenTool?: string, blank: 'reject' | 'empty-object' = 'reject'): Record<string, unknown> {
   const content = requireConfigText(filePath, label)
-  if (content === null) return {}
+  if (content === null || (blank === 'empty-object' && !content.trim())) return {}
   try {
     const parsed = JSON.parse(content) as unknown
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -797,9 +804,16 @@ function isGrokModelTable(value: unknown): value is Record<string, unknown> {
 
 function missingGrokModel(parsed: Record<string, unknown> | null): string | null {
   const name = nestedString(parsed, ['models', 'default'])
-  if (!parsed || !name.trim() || Object.hasOwn(Object.prototype, name)) return null
+  if (!parsed || !name || Object.hasOwn(Object.prototype, name)) return null
   const entries = parsed.model
   return isGrokModelTable(entries) && Object.hasOwn(entries, name) && isGrokModelTable(entries[name]) ? null : name
+}
+
+// 没有对应表的纯空白名字也要客户确认修复，但补表时用缺省名。已有表和非空别名按 TOML 原名匹配。
+function grokModelNameForSave(parsed: Record<string, unknown> | null): string {
+  const name = nestedString(parsed, ['models', 'default'])
+  if (!name || (!name.trim() && missingGrokModel(parsed))) return 'grok'
+  return name
 }
 
 // 只在客户点了修复后、按落盘前重读的内容处理。总表能用就只清坏的那一项，别的型号原样留着。
@@ -811,7 +825,8 @@ function removeInvalidGrokModel(parsed: Record<string, unknown>): string | null 
   return missing
 }
 
-function addManagedGrokModel(parsed: Record<string, unknown>, name = 'grok'): void {
+function addManagedGrokModel(parsed: Record<string, unknown>): void {
+  const name = grokModelNameForSave(parsed)
   const models = fillableRecord(parsed, 'models')
   const entries = fillableRecord(parsed, 'model')
   const table = isGrokModelTable(entries) ? fillableRecord(entries, name) : null
@@ -1111,7 +1126,7 @@ export function claudeCloudBackendSwitchedOn(settings: Record<string, unknown> |
 export function grokModelListLeavesOutDefault(config: Record<string, unknown> | null): boolean {
   const models = config && isJsonRecord(config.models) ? config.models : null
   if (!models || models.allowed_models === undefined) return false
-  const alias = nestedString(config, ['models', 'default']) || 'grok'
+  const alias = grokModelNameForSave(config)
   return !Array.isArray(models.allowed_models) || !models.allowed_models.includes(alias)
 }
 
@@ -3920,7 +3935,8 @@ function createMergePlans(
     case 'claude': {
       // 还没有 settings.json 时整份用模板；模板补的「不逐条确认」要记进快照，那份计划一起带上。
       if (!fs.existsSync(paths[0])) return [...initialPlans.values()]
-      const parsed = requireJson(paths[0], '现有 Claude settings.json', 'Claude Code')
+      // Claude Code accepts an empty file just like {}, as does isClaudeSettingsBroken.
+      const parsed = requireJson(paths[0], '现有 Claude settings.json', 'Claude Code', 'empty-object')
       // 下面就要换掉 env 和 model，先看清原来是不是官方账号的样子。
       const officialModel = claudeOfficialModelToKeep(parsed)
       const wasOfficial = claudeSettingsLookOfficial(parsed)
@@ -3985,8 +4001,7 @@ function createMergePlans(
       // 切回官方时整张中转模型表连同 models.default 一起拿掉（createOfficialAccountPlans）。
       // 再切回当前账号时按初始模板补回，不让用户去点「重置为初始状态」。
       const missing = repairGrokModel ? removeInvalidGrokModel(parsed) : null
-      if (missing) addManagedGrokModel(parsed, missing)
-      else if (!nestedString(parsed, ['models', 'default'])) addManagedGrokModel(parsed)
+      if (missing || !nestedString(parsed, ['models', 'default'])) addManagedGrokModel(parsed)
       const defaultModel = nestedString(parsed, ['models', 'default'])
       const models = parsed.model
       const targetModel = isGrokModelTable(models) && Object.hasOwn(models, defaultModel) ? models[defaultModel] : undefined
@@ -4418,9 +4433,7 @@ export function saveProviderConfig(
 
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
   ensureSafeDataDirectory(providerRoot, 'Provider 配置根目录')
-  const result = executeFilePlans(plans, hooks, providerRoot)
-  hooks.onCommitted?.(plans)
-  return result
+  return executeFilePlans(plans, hooks, providerRoot)
 }
 
 /**

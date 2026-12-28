@@ -708,25 +708,31 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   /** 只给这一次的决定。等工具打开成功，才记住沿用过期密钥。 */
   async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<'ready' | 'keep' | 'cancel'> {
-    if (!configReadable(provider)) {
-      await retryConfigRead()
+    function assertUsableConfig(): void {
       assertSameAccount()
       if (!configReadable(provider)) throw new Error(unreadableConfigMessage)
+      const repair = configRepairAttention(facts.config?.providers[provider])
+      if (repair) throw new Error(repair.reason)
     }
-    const repair = configRepairAttention(facts.config?.providers[provider])
-    if (repair) throw new Error(repair.reason)
+    // 客户可能在页面打开后改了文件。只更新配置，让「管理」在收到打开失败的提示前就能重新选择原来的来源。
+    if (configReadable(provider)) await refresh(['config'])
+    else await retryConfigRead()
+    assertUsableConfig()
     const setup = deps.system.toolSetup
     if (!setup) return 'ready'
     let readiness = await setup.whenReady(provider)
     assertSameAccount()
     // 上一次没写成，或者登录以后客户自己才装上：先补一次，别把旧的结果交给客户。
-    if (readiness.status === 'needs-attention' && readiness.action === 'retry') {
+    const retry = readiness.status === 'needs-attention' && readiness.action === 'retry'
+    if (retry) {
       await setup.retry(provider)
+      assertSameAccount()
       readiness = await setup.whenReady(provider)
       assertSameAccount()
-      await refresh(['config'])
     }
-    assertSameAccount()
+    // 等账号接好期间文件也可能变坏。即使重读时已经恢复，这次也仍按 whenReady 的结论拦下。
+    if (retry || (readiness.status === 'needs-attention' && readiness.blockLaunch)) await retryConfigRead()
+    assertUsableConfig()
     // 上次已经打开过也只沿用到本次结束。失败或取消后，下次再给客户更换的机会。
     const kept = keptExpiredKeys.delete(provider)
     if (readiness.status === 'needs-attention' && readiness.action === 'confirm-key') {
@@ -735,12 +741,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (choice === 'cancel') return 'cancel'
       if (choice === 'replace') {
         await setup.confirmReplacement(provider)
+        assertSameAccount()
         readiness = await setup.whenReady(provider)
+        assertSameAccount()
+        await retryConfigRead()
+        assertUsableConfig()
         // 客户点了更换却没换成，不能当没事一样用旧的打开。
         if (readiness.status === 'needs-attention') throw new Error(customerSentence(readiness.reason, '密钥未能更换，请重试。'))
-        await refresh(['config'])
       }
-      assertSameAccount()
     }
     if (readiness.status === 'ready') return 'ready'
     if (readiness.blockLaunch) throw new Error(readiness.reason)

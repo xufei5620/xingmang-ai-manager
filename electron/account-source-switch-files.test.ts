@@ -1,15 +1,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import * as TOML from '@iarna/toml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configureManagedClis } from './account-cli-provisioner'
 import { AppSettingsStore } from './app-settings'
 import { ConfigBackupStore } from './backups'
 import { providerBaseUrls } from './catalog'
-import { fillRelayTemplateDefaults, providerConfigPaths, saveProviderConfig } from './config-files'
+import { codexImagegenSkillPath } from './codex-builtin-imagegen'
+import { fillRelayTemplateDefaults, inspectProviderConfig, providerConfigPaths, saveProviderConfig } from './config-files'
 import { providerRoots, removeTemporaryHomes, temporaryHome, testModels } from './config-files.test-support'
 import { registerConfigHandlers } from './ipc/handlers/config'
 import type { IpcHandlerContext, TrustedIpcHandler } from './ipc/handlers/context'
+import { relayProviderBaseUrls } from './relay-sites'
 import { createSystemService } from './system-service'
+import { ToolConfigOwnershipStore } from './tool-config-ownership'
+import { resolveXingmangAiCodexSkillPath, XINGMANG_AI_LEGACY_SKILL_DIRECTORY } from './xingmang-ai-skill'
 
 vi.mock('electron', () => ({}))
 vi.mock('./account-cli-provisioner', async (importOriginal) => ({
@@ -25,16 +30,18 @@ afterEach(() => {
 const original = '[preferences]\ncolor = "blue"\n'
 const edited = '[preferences]\ncolor = "green"\n'
 
-function fixture(provider: 'claude' | 'grok' = 'grok') {
+function fixture(provider: 'claude' | 'grok' | 'codex' = 'grok', site = 'solov') {
   const root = temporaryHome()
   const roots = providerRoots(path.join(root, 'home'))
   const [file] = providerConfigPaths(provider, roots)
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, provider === 'grok' ? original : '{')
+  fs.writeFileSync(file, provider === 'claude' ? '{' : original)
   const duringSave = vi.fn()
-  const service = createSystemService(new AppSettingsStore(path.join(root, 'settings.json'), root), {
+  const store = new AppSettingsStore(path.join(root, 'settings.json'), root)
+  const service = createSystemService(store, {
     providerRoots: roots,
     managerDataDirectory: root,
+    getRelaySiteId: () => site,
     getExternalClientAccountId: () => 'fixture-owner',
     relayFetch: async () => {
       duringSave()
@@ -72,11 +79,192 @@ function fixture(provider: 'claude' | 'grok' = 'grok') {
       return { configured: [], failed: [{ provider, message: (error as Error).message }] }
     }
   })
-  const run = async () => handlers.get('config:switch-account-source')!({} as never, provider, 'account')
-  return { service, roots, file, beforeSave, duringSave, beforeBackupFile, checkConnection, restore, preference, credentials, run }
+  const run = async (target: 'account' | 'official' = 'account') => handlers.get('config:switch-account-source')!({} as never, provider, target)
+  return { service, store, root, roots, file, beforeSave, duringSave, beforeBackupFile, checkConnection, restore, preference, credentials, run }
 }
 
+describe.each(['solov', 'solov-api'])('source switch file versions on %s', (site) => {
+  it.each(['imagegen', 'skill', 'both', 'migration'])('rolls back Codex after automatic edits (%s) and a failed connection check', async (change) => {
+    const f = fixture('codex', site)
+    const skill = resolveXingmangAiCodexSkillPath(f.roots.userHome)
+    const imagegen = codexImagegenSkillPath(f.roots.codexHome)
+    const explicitImagegen = change === 'skill' || change === 'migration'
+    if (explicitImagegen) fs.appendFileSync(f.file, '[[skills.config]]\nname = "imagegen"\nenabled = true\n')
+    if (change === 'migration') {
+      const old = path.join(path.dirname(path.dirname(skill)), XINGMANG_AI_LEGACY_SKILL_DIRECTORY, 'SKILL.md')
+      fs.appendFileSync(f.file, `[[skills.config]]\npath = ${JSON.stringify(old)}\nenabled = true\n`)
+    }
+    if (change === 'imagegen' || change === 'migration') await f.store.setOfficialProvider('codex', true)
+    else await f.service.setOfficialSourcePreference!('codex', true)
+    const before = fs.readFileSync(f.file, 'utf8')
+    let atCheck = ''
+    f.checkConnection.mockImplementation(async () => {
+      atCheck = fs.readFileSync(f.file, 'utf8')
+      return { ok: false, layer: 'model', summary: '测试失败' }
+    })
+    const outcome = await f.run().catch((error: Error) => error.message)
+    const entries = [explicitImagegen ? { name: 'imagegen', enabled: true } : { path: imagegen, enabled: false }]
+    if (change !== 'imagegen') entries.push({ path: skill, enabled: true })
+    expect(TOML.parse(atCheck)).toMatchObject({ skills: { config: expect.arrayContaining(entries) } })
+    expect(outcome).toMatch(/已恢复到切换前的配置/)
+    expect(f.restore).toHaveBeenCalledOnce()
+    expect(f.store.read().officialProviders).toContain('codex')
+    expect(fs.existsSync(providerConfigPaths('codex', f.roots)[1])).toBe(false)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(before)
+  })
+
+  it.each(['replace', 'create'])('keeps both external Codex edits after the first %s in a batch', async (operation) => {
+    const f = fixture('codex', site)
+    if (operation === 'create') fs.unlinkSync(f.file)
+    const auth = providerConfigPaths('codex', f.roots)[1]
+    const otherAuth = '{"preference":"new"}'
+    const rename = fs.renameSync
+    let editedBoth = false
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      rename(from, to)
+      if (String(to) !== f.file || editedBoth) return
+      editedBoth = true
+      fs.writeFileSync(f.file, edited)
+      fs.writeFileSync(auth, otherAuth)
+    })
+    await expect(f.run()).rejects.toThrow(/变化.*保留/)
+    expect(editedBoth).toBe(true)
+    expect(fs.readFileSync(auth, 'utf8')).toBe(otherAuth)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(edited)
+    expect(f.checkConnection).not.toHaveBeenCalled()
+    expect(f.preference).not.toHaveBeenCalled()
+  })
+
+  it('keeps Claude settings repaired while the switch to official is queued', async () => {
+    const f = fixture('claude', site)
+    const repaired = '{"language":"French","custom_title":"keep"}'
+    // Queue the real writer first. The pending operation saves the customer's
+    // changes before the switch can take its turn, without polling a timer.
+    let queued!: () => void
+    const entered = new Promise<void>((resolve) => { queued = resolve })
+    const pending = f.service.serializeToolConfigWrite!(async () => {
+      await entered
+      fs.writeFileSync(f.file, repaired)
+    })
+    const switchToOfficial = f.service.switchToOfficialAccount
+    vi.spyOn(f.service, 'switchToOfficialAccount').mockImplementationOnce((...args) => {
+      const result = switchToOfficial(...args)
+      queued()
+      return result
+    })
+    const message = await f.run('official').catch((error: Error) => error.message).finally(queued)
+    await pending
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(repaired)
+    expect(message).toMatch(/变化.*重新检测.*原配置未改动/)
+    expect(f.restore).not.toHaveBeenCalled()
+    expect(f.preference).not.toHaveBeenCalled()
+  })
+
+  it('merges an empty Claude file when switching to the current account', async () => {
+    const f = fixture('claude', site)
+    fs.writeFileSync(f.file, '')
+    await expect(f.run()).resolves.toMatchObject({ target: 'account', verified: true })
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toMatchObject({ model: testModels.claude })
+  })
+
+  it('confirms the saved Grok source when reusing a padded credential', async () => {
+    const f = fixture('grok', site)
+    const urls = relayProviderBaseUrls(site)
+    saveProviderConfig('grok', 'fixture', testModels.grok, 'merge', f.roots, {}, urls)
+    fs.writeFileSync(f.file, fs.readFileSync(f.file, 'utf8').replace('fixture', '  fixture  '))
+    const inspect = () => inspectProviderConfig('grok', f.roots, urls)
+    const ownership = new ToolConfigOwnershipStore(path.join(f.root, 'tool-config-ownership'))
+    await ownership.write('grok', inspect(), 'manual')
+    await f.service.saveConfig({ provider: 'grok', apiKey: '', model: testModels.grok, mode: 'merge' }, false)
+    expect(inspect().apiKey).toBe('fixture')
+    expect(f.service.getConfig(false).providers.grok.configurationOwnership).toBe('manual')
+    expect(TOML.parse(fs.readFileSync(f.file, 'utf8'))).toMatchObject({ preferences: { color: 'blue' } })
+  })
+})
+
 describe('account source switch with concurrent local edits', () => {
+  it('restores an actual official write if recording the new source fails', async () => {
+    const f = fixture('claude')
+    const setOfficial = vi.spyOn(f.store, 'setOfficialProvider').mockRejectedValueOnce(new Error('record failed'))
+    await expect(f.run('official')).rejects.toThrow(/record failed.*已恢复到切换前的配置/)
+    expect(setOfficial).toHaveBeenCalledWith('claude', true)
+    expect(f.restore).toHaveBeenCalledOnce()
+    expect(setOfficial).toHaveBeenLastCalledWith('claude', false)
+    expect(f.store.read().officialProviders ?? []).not.toContain('claude')
+    expect(fs.readFileSync(f.file, 'utf8')).toBe('{')
+  })
+
+  it('keeps a customer edit made while the automatic Codex toggle is waiting to retry', async () => {
+    const f = fixture('codex')
+    const rename = fs.renameSync
+    let busy = false
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (!busy && String(to) === f.file && path.basename(String(from)).startsWith('.config.toml.')) {
+        busy = true
+        fs.writeFileSync(f.file, edited)
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      rename(from, to)
+    })
+    f.checkConnection.mockResolvedValue({ ok: false, layer: 'model', summary: '测试失败' })
+    await expect(f.run()).rejects.toThrow(/变化.*保留/)
+    expect(busy).toBe(true)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(edited)
+    expect(f.preference).not.toHaveBeenCalled()
+  })
+
+  it('does not adopt a later Codex edit after automatically updating imagegen', async () => {
+    const f = fixture('codex')
+    const rename = fs.renameSync
+    const note = '\n# just saved by the customer\n'
+    let changed = false
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      rename(from, to)
+      if (String(to) === f.file && !changed && fs.readFileSync(f.file, 'utf8').includes('imagegen')) {
+        fs.appendFileSync(f.file, note)
+        changed = true
+      }
+    })
+    f.checkConnection.mockResolvedValue({ ok: false, layer: 'model', summary: '测试失败' })
+    await expect(f.run()).rejects.toThrow(/变化.*保留/)
+    expect(changed).toBe(true)
+    expect(fs.readFileSync(f.file, 'utf8').endsWith(note)).toBe(true)
+    expect(f.preference).not.toHaveBeenCalled()
+  })
+
+  it('checks the previous Grok replacement again on every rollback retry', async () => {
+    const f = fixture()
+    const rename = fs.renameSync
+    let busy = false
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to) === path.join(path.dirname(f.file), 'AGENTS.md')) throw new Error('second replacement failed')
+      if (!busy && String(to) === f.file && String(from).includes('.xingmang-rollback-')) {
+        busy = true
+        fs.writeFileSync(f.file, edited)
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      rename(from, to)
+    })
+    const result = await f.run().catch((error: Error) => error.message)
+    expect(busy).toBe(true)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(edited)
+    expect(result).toMatch(/变化.*保留/)
+    expect(f.preference).not.toHaveBeenCalled()
+  })
+
+  it('does not restore a backup when the first official replacement never succeeded', async () => {
+    const f = fixture('claude')
+    const rename = fs.renameSync
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to) === f.file) throw new Error('first replacement failed')
+      rename(from, to)
+    })
+    await expect(f.run('official')).rejects.toThrow(/first replacement failed.*原配置未改动/)
+    expect(f.restore).not.toHaveBeenCalled()
+    expect(f.preference).not.toHaveBeenCalled()
+    expect(fs.readFileSync(f.file, 'utf8')).toBe('{')
+  })
+
   it('does not restore the old backup over a change detected during model verification', async () => {
     const f = fixture()
     f.duringSave.mockImplementation(() => fs.writeFileSync(f.file, edited))
@@ -144,7 +332,7 @@ describe('account source switch with concurrent local edits', () => {
     const f = fixture('claude')
     const repaired = { language: 'French', custom_title: 'keep this setting' }
     f.beforeSave.mockImplementation(() => fs.writeFileSync(f.file, JSON.stringify(repaired)))
-    await f.run().catch((error: Error) => expect(error.message).toMatch(/变化.*重新检测/))
+    await expect(f.run()).rejects.toThrow(/变化.*重新检测/)
     expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toMatchObject(repaired)
     expect(f.restore).not.toHaveBeenCalled()
   })
@@ -155,6 +343,19 @@ describe('account source switch with concurrent local edits', () => {
     saveProviderConfig('claude', 'fixture', testModels.claude, 'repair', f.roots, {}, providerBaseUrls)
     fillRelayTemplateDefaults('claude', f.roots, providerBaseUrls)
     expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toMatchObject({ custom_title: 'keep' })
+  })
+
+  it.each(['merge', 'repair'] as const)('treats whitespace-only Claude settings as empty during %s and backs up the original', (mode) => {
+    for (const text of ['', ' \t\r\n ', '\uFEFF\r\n']) {
+      const f = fixture('claude')
+      fs.writeFileSync(f.file, text)
+      expect(inspectProviderConfig('claude', f.roots).configBroken).toBeUndefined()
+      const result = saveProviderConfig('claude', 'fixture', testModels.claude, mode, f.roots, {}, providerBaseUrls)
+      const backup = result.backups.find(file => file.startsWith(f.file))
+      expect(backup).toBeDefined()
+      expect(fs.readFileSync(backup!, 'utf8')).toBe(text)
+      expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toMatchObject({ model: testModels.claude })
+    }
   })
 })
 
@@ -179,6 +380,17 @@ function blockReadback(target: string, once: boolean) {
 }
 
 describe('Grok configuration ownership after saving', () => {
+  it('rejects a blank saved Grok credential before looking up models or changing the file', async () => {
+    const f = fixture()
+    saveProviderConfig('grok', 'fixture', testModels.grok, 'merge', f.roots, {}, providerBaseUrls)
+    const text = fs.readFileSync(f.file, 'utf8').replace('fixture', '   ')
+    fs.writeFileSync(f.file, text)
+    await expect(f.service.saveConfig({ provider: 'grok', apiKey: '', model: testModels.grok, mode: 'merge' }, false))
+      .rejects.toThrow('请先填写密钥')
+    expect(f.duringSave).not.toHaveBeenCalled()
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(text)
+  })
+
   it.each(['account', 'manual'] as const)('reports a blocked confirmation and recognizes only the %s write when readable again', async (source) => {
     const f = fixture()
     const lock = blockReadback(f.file, false)

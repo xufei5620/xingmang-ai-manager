@@ -1,6 +1,7 @@
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { editTomlArrayTableText, mutateCodexConfigToml } from './codex-config-toml'
+import type { AccountSwitchWrite } from './config-files'
 import { isRecord } from './input-guards'
 import { relayProviderBaseUrlMatches, relaySites } from './relay-sites'
 import { ensureSafeDataDirectory, readSafeUtf8File, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
@@ -169,6 +170,7 @@ export interface CodexImagegenSyncResult {
 export async function syncCodexImagegenForAccount(options: {
   codexHome: string
   officialCodex: boolean
+  switchWrite?: AccountSwitchWrite
 }): Promise<CodexImagegenSyncResult> {
   if (options.officialCodex) return { changed: false }
   const codexHome = path.resolve(options.codexHome)
@@ -195,6 +197,7 @@ export async function syncCodexImagegenForAccount(options: {
   // 先记再写：写进了配置、记录却没写成，切到 ChatGPT 账号时就认不出这条是星芒的，imagegen 会一直关着。
   if (!offByXingmang) await writeRecord(codexHome, true)
   const result = mutateCodexConfigToml(configPath, {
+    switchWrite: options.switchWrite,
     label: 'Codex config.toml',
     unreadable: 'skip',
     mutate: (config) => usesXingmangRelay(config) && applyCodexImagegenOff(config, codexHome),

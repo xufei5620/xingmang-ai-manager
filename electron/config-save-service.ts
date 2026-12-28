@@ -68,7 +68,7 @@ import {
   managedGlobalResponseLanguagePresent,
   type NativeConfigInspection,
   type NativeConfigSummary,
-  type NativeConfigWriteHooks,
+  type AccountSwitchWrite,
   planProviderModelReplace,
   planProviderPickerRefresh,
   planProviderRouteFollow,
@@ -129,7 +129,7 @@ import { applyStandingInstructions, type StandingInstructionsSaveResult } from '
 export interface AccountSave {
   source: 'account'
   automatic: boolean
-  switchWrite?: NativeConfigWriteHooks & { assertOriginal(): void }
+  switchWrite?: AccountSwitchWrite
 }
 
 /** Grok 的对话已在目标线路上时，出图地址还停在本站另一条线路的两种：定点改得了的，和写法特别、只能整份合并的。 */
@@ -375,7 +375,7 @@ export interface ConfigSaveServiceDependencies {
   restoreOfficialCredentialsNow: () => boolean
   moveOfficialCredentialsAside: () => boolean
   withCredentialUndo: (error: unknown, undo: () => unknown, leftover: string) => unknown
-  applyXingmangAiSkillForCodexAccount: (official: boolean) => Promise<void>
+  applyXingmangAiSkillForCodexAccount: (official: boolean, switchWrite?: AccountSwitchWrite) => Promise<void>
   /**
    * 线路跟随那边：配置里那把是不是当前账号签给这个工具、本机缓存着的那把（读不到缓存、没接上账号 = 不是）。
    * 「保持当前」重置读不了的配置时，来源记录对不上就靠它认人。缺省 = 不认（旧行为）。
@@ -1378,7 +1378,10 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
           by: recovered === 'cached' ? 'cache' : 'record',
         })
       }
-      const apiKey = payload.apiKey.trim() || configured?.apiKey || ''
+      // Grok saves a trimmed value. Use those same bytes for verification and
+      // ownership without changing the original snapshot used to detect edits.
+      const savedKey = configured?.apiKey ?? ''
+      const apiKey = payload.apiKey.trim() || (payload.provider === 'grok' ? savedKey.trim() : savedKey)
       if (!apiKey) throw new Error('请先填写密钥')
       const availableModels = await fetchAvailableModels(apiKey, { site: activeSite, bypassCache: !!lockedRoute })
       if (!availableModels.includes(model)) throw new Error(`当前密钥不支持模型 ${model}，请重新检测并选择可用模型`)
@@ -1500,7 +1503,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       }
       assertOwner()
       await store.setOfficialProvider(payload.provider, false)
-      if (payload.provider === 'codex') await applyXingmangAiSkillForCodexAccount(false)
+      if (payload.provider === 'codex') await applyXingmangAiSkillForCodexAccount(false, switchWrite)
       await notifyRemoteCodexConfigChanged(payload.provider)
       if (unconfirmed) throw new GrokWriteUnconfirmedError()
       managedKeyReplaced = ownership?.source === 'account' && apiKey !== before.apiKey

@@ -3,9 +3,10 @@ import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { configRepairAttention } from './account-tool-setup-plan'
 import { ConfigBackupStore } from './backups'
 import { providerBaseUrls } from './catalog'
-import { inspectProviderConfig, providerConfigPaths, saveProviderConfig, switchProviderToOfficialAccount, type NativeConfigWriteHooks } from './config-files'
+import { inspectProviderConfig, providerConfigPaths, saveProviderConfig, switchProviderToOfficialAccount, toNativeConfigSummary, type NativeConfigWriteHooks } from './config-files'
 import { providerRoots, removeTemporaryHomes, temporaryHome, testModels } from './config-files.test-support'
 import { setPageNamesUi } from './ui-page-names'
 
@@ -89,6 +90,64 @@ describe('Grok config repair on source changes', () => {
     expect(config.inspect().grokModelIncomplete).toBeUndefined()
     expect(config.inspect().hasApiKey).toBe(target === 'account')
     expect(TOML.parse(fs.readFileSync(config.file, 'utf8'))).toMatchObject({ preferences: { color: 'keep' } })
+  })
+
+  it.each(['account', 'official'] as const)('requires confirmation and backs up a whitespace-only default before %s repair', (target) => {
+    for (const blank of ['   ', '\u3000', '\t']) {
+      const original = '[models]\ndefault = ' + JSON.stringify(blank) + '\n' + custom
+      const config = grok(original)
+      const inspection = config.inspect()
+      expect(inspection.configBroken).toBeUndefined()
+      expect.soft(inspection.grokModelIncomplete).toBe(true)
+      expect.soft(configRepairAttention(toNativeConfigSummary(inspection))).toMatchObject({
+        action: 'switch-source', reason: expect.stringMatching(/账号来源.*先备份再修复/),
+      })
+      expect(config.merge).toThrow(/默认模型/)
+      expect.soft(() => switchProviderToOfficialAccount('grok', config.roots)).toThrow(/默认模型/)
+      expect(fs.readFileSync(config.file, 'utf8')).toBe(original)
+      let filesBeforeReplace: string[] = []
+      const result = config.repair(target, { beforeReplace: (file) => {
+        if (file === config.file) filesBeforeReplace = fs.readdirSync(path.dirname(file))
+      } })
+      expect(filesBeforeReplace).toContain(path.basename(result.backups[0]))
+      expect(fs.readFileSync(result.backups[0], 'utf8')).toBe(original)
+      expect(config.inspect().grokModelIncomplete).toBeUndefined()
+      expect(config.inspect().hasApiKey).toBe(target === 'account')
+      const value = TOML.parse(fs.readFileSync(config.file, 'utf8'))
+      expect(value.preferences).toEqual({ color: 'keep' })
+      if (target === 'official') {
+        expect(value.models).toBeUndefined()
+        expect(value.model).toBeUndefined()
+      } else {
+        expect(value.models).toMatchObject({ default: 'grok', allowed_models: ['grok'] })
+        expect(value.model).toMatchObject({ grok: { model: testModels.grok, base_url: providerBaseUrls.grok } })
+        expect(value.model).not.toHaveProperty(blank)
+      }
+    }
+  })
+
+  it('checks the allowed list against the model actually chosen for a blank default', () => {
+    const config = grok('[models]\ndefault = "  "\nallowed_models = ["personal", "grok"]\n' + custom)
+    config.repair('account')
+    expect(TOML.parse(fs.readFileSync(config.file, 'utf8'))).toMatchObject({
+      models: { default: 'grok', allowed_models: ['personal', 'grok'] }, preferences: { color: 'keep' },
+    })
+    const restricted = grok('[models]\ndefault = "  "\nallowed_models = ["  "]\n' + custom)
+    expect(() => restricted.repair('account')).toThrow(/冲突/)
+  })
+
+  it('preserves exact aliases with surrounding spaces and existing quoted model tables', () => {
+    const named = grok('[models]\ndefault = " user "\nallowed_models = [" user "]\n' + custom)
+    named.repair('account')
+    expect(TOML.parse(fs.readFileSync(named.file, 'utf8'))).toMatchObject({
+      models: { default: ' user ' }, model: { ' user ': { model: testModels.grok } },
+    })
+    const existing = grok('[models]\ndefault = "  "\nallowed_models = ["  "]\n[model."  "]\nmodel = "existing"\n')
+    expect(existing.inspect().grokModelIncomplete).toBeUndefined()
+    existing.merge()
+    expect(TOML.parse(fs.readFileSync(existing.file, 'utf8'))).toMatchObject({
+      models: { default: '  ' }, model: { '  ': { model: testModels.grok } },
+    })
   })
 
   it.each(['account', 'official'] as const)('repairs only the malformed Grok model entry for %s', (target) => {

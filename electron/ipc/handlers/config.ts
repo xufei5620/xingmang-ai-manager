@@ -14,9 +14,9 @@ import { emptyRunningToolsReport } from '../../running-tools'
 import { redactHomeDirectory } from '../../startup-log'
 import { isActiveExternalToolId, parseExternalClientConfigRequest } from '../../external-client-contract'
 import { assertOpenableConfigDirectory } from '../../config-directory'
+import type { AccountSwitchWrite, FilePlan } from '../../config-files'
 import { assertSafeConfigPath, providerConfigPaths, requireRawConfigBytes, resolveConfigWriteBlocker } from '../../config-files-context'
 import { defaultProviderConfigRoots, providerConfigRoot, type ProviderConfigRoots } from '../../codex-home'
-import type { AccountSave } from '../../config-save-service'
 import { resolveRelocatedPath } from '../../relocated-folders'
 import type { CliModelHints } from '../../cli-model-defaults'
 import type { ToolModelCheck, ToolTemplateFillResult } from '../../ipc-contract'
@@ -38,21 +38,29 @@ function observeAccountSwitch(provider: ProviderId, roots: ProviderConfigRoots, 
     return content === null ? null : createHash('sha256').update(content).digest('hex')
   }
   const versions = new Map(paths.map(file => [resolveRelocatedPath(file), version(file)]))
+  function writtenVersion(plan: FilePlan) {
+    return 'remove' in plan ? null : createHash('sha256').update(plan.content).digest('hex')
+  }
   function assertOriginalFile(file: string) {
     if (versions.get(resolveRelocatedPath(file)) !== version(file)) {
       throw new Error('工具配置在切换期间发生变化，已保留现有配置，请重新检测')
     }
   }
-  const write: NonNullable<AccountSave['switchWrite']> = {
+  const write: AccountSwitchWrite = {
     assertOriginal() { paths.forEach(assertOriginalFile) },
     beforeReplace(file) {
       if (paths.includes(file)) assertOriginalFile(file)
-      started()
+    },
+    onReplaced: started,
+    beforeRollback(plan) {
+      // The batch has not committed yet. The outer backup still expects the
+      // originals, so check the individual replacement against its own plan.
+      if (version(plan.path) !== writtenVersion(plan)) throw new AccountSourceConfigChangedError()
     },
     onCommitted(plans) {
       for (const plan of plans) {
         if (!paths.includes(plan.path)) continue
-        versions.set(resolveRelocatedPath(plan.path), 'remove' in plan ? null : createHash('sha256').update(plan.content).digest('hex'))
+        versions.set(resolveRelocatedPath(plan.path), writtenVersion(plan))
       }
     },
   }
@@ -293,7 +301,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
     const identity = currentBackupAccountId()
     const context = await readBackupAccountContext()
     let saveStarted = false
-    let switchWrite: AccountSave['switchWrite']
+    let switchWrite: AccountSwitchWrite | undefined
     let restoreGuard: ConfigRestoreGuard | undefined
     const result = await switchAccountSource({
       writeStarted: () => saveStarted,
@@ -326,7 +334,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
       },
       wasOfficial: (id) => (service.readStoredConfig().officialProviders ?? []).includes(id),
       createBackup: (id) => {
-        const files = target === 'account' && options.providerRoots && !options.previewOnboarding
+        const files = options.providerRoots && !options.previewOnboarding
           ? observeAccountSwitch(id, options.providerRoots, () => { saveStarted = true }) : undefined
         const backup = options.backupStore.create(id, 'pre-save', undefined, context)
         if (files) {
@@ -400,10 +408,15 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
       writeOfficialConfig: async (id) => {
         const current = service.getConfig(options.previewOnboarding).providers[id]
         if (current?.configReadFailed) throw new Error('未能读取工具配置，请重新检测。')
+        const mode = configRepairIssue(current) ? 'repair' : 'merge'
+        if (switchWrite) {
+          await service.switchToOfficialAccount(id, mode, switchWrite)
+          return
+        }
         saveStarted = true
-        await service.switchToOfficialAccount(id, configRepairIssue(current) ? 'repair' : 'merge')
+        await service.switchToOfficialAccount(id, mode)
       },
-      setOfficialPreference: async (id, official) => { await service.setOfficialSourcePreference?.(id, official) },
+      setOfficialPreference: async (id, official) => { await service.setOfficialSourcePreference?.(id, official, 'restore') },
       restoreOfficialCredentials: async (id) => { await service.restoreOfficialCredentials?.(id) },
       checkConnection: (id) => options.diagnosticsService.checkConnection(id),
       officialLoginPresent: (id) => service.inspectOfficialLogin?.(id) ?? null,

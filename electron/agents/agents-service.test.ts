@@ -315,6 +315,7 @@ describe('agents service', () => {
     const key = deferred<{ status: 'ready' }>()
     waiting.whenReady.mockReturnValueOnce(key.promise)
     await waiting.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(waiting.whenReady).toHaveBeenCalledWith('claude'))
     waiting.switchUser()
     key.resolve({ status: 'ready' })
     await vi.waitFor(() => expect(waiting.notices()).toEqual([expect.stringContaining('账号已更换，请重新打开')]))
@@ -337,9 +338,8 @@ describe('agents service', () => {
     fixture.whenReady.mockResolvedValueOnce({ status: 'needs-attention', reason: '文件被占用，请重试。', action: 'retry' })
     const reading = deferred<unknown>()
     fixture.retry.mockImplementationOnce(async () => { fixture.run.mockImplementationOnce(() => reading.promise as never) })
-    const reads = fixture.run.mock.calls.length
     await fixture.service.launch({ toolId: 'codex-desktop' })
-    await vi.waitFor(() => expect(fixture.run.mock.calls.length).toBeGreaterThan(reads))
+    await vi.waitFor(() => expect(fixture.run.mock.results.at(-1)?.value).toBe(reading.promise))
     expect(fixture.run.mock.calls.at(-1)?.[0]).toBe('config:get')
     fixture.switchUser()
     reading.resolve(fixture.config)
@@ -543,6 +543,65 @@ describe('agents service', () => {
     await fixture.service.launch({ toolId: 'claude' })
     await vi.waitFor(() => expect(fixture.notices()[0]).toContain('配置文件已损坏'))
     expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:launch')
+  })
+
+  it.each(['before launch', 'during setup'] as const)('publishes damage found %s and allows repair using the same source', async (when) => {
+    const read = vi.fn<() => unknown>()
+    const fixture = createFixture({
+      'config:get': read,
+      'config:switch-account-source': () => { read.mockReturnValue(fixture.config); return { message: '已修复' } },
+    })
+    read.mockReturnValue(fixture.config)
+    await fixture.ready()
+    const before = await fixture.service.getSnapshot()
+    expect(before.ok && before.data.tools.find(({ id }) => id === 'claude')).toMatchObject({ source: 'account', modelId: 'model-a' })
+    fixture.events.length = 0
+    // The last snapshot still has a good config, even though the next disk read will not.
+    const broken = structuredClone(fixture.config)
+    Object.assign(broken.providers.claude, { configBroken: true })
+    if (when === 'before launch') read.mockReturnValue(broken)
+    else fixture.whenReady.mockImplementationOnce(async () => {
+      read.mockReturnValue(broken)
+      return { status: 'needs-attention', action: 'switch-source', blockLaunch: true, reason: '配置文件已损坏' }
+    })
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()).toHaveLength(1))
+    expect(fixture.notices()[0]).toContain('配置文件已损坏')
+    expect(fixture.events[0]).toMatchObject({
+      type: 'snapshot-changed',
+      snapshot: { tools: expect.arrayContaining([expect.objectContaining({ id: 'claude', configIssue: 'broken', modelId: null })]) },
+    })
+    expect(fixture.scan).toHaveBeenCalledTimes(1)
+    expect(fixture.whenReady).toHaveBeenCalledTimes(when === 'before launch' ? 0 : 1)
+    expect(fixture.run.mock.calls.filter(([channel]) => ['workspace:choose', 'cli:launch', 'config:switch-account-source'].includes(channel))).toEqual([])
+    expect((await fixture.service.setSource({ toolId: 'claude', source: 'account' })).ok).toBe(true)
+    await vi.waitFor(() => expect(fixture.notices()).toContain('已修复'))
+    expect(fixture.run).toHaveBeenCalledWith('config:switch-account-source', ['claude', 'account'], expect.anything())
+    const after = await fixture.service.getSnapshot()
+    expect(after.ok && after.data.tools.find(({ id }) => id === 'claude')?.configIssue).toBeUndefined()
+  })
+
+  it('discards the blocked launch check if the account changes during the reread', async () => {
+    const read = vi.fn<() => unknown>()
+    const fixture = createFixture({ 'config:get': read })
+    read.mockReturnValue(fixture.config)
+    await fixture.ready()
+    const pending = deferred<unknown>()
+    fixture.whenReady.mockImplementationOnce(async () => {
+      read.mockReturnValueOnce(pending.promise)
+      return { status: 'needs-attention', action: 'switch-source', blockLaunch: true, reason: '配置文件已损坏' }
+    })
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(read.mock.results.at(-1)?.value).toBe(pending.promise))
+    fixture.switchUser()
+    fixture.service.accountSettled()
+    pending.resolve({ providers: { claude: { configBroken: true } } })
+    await vi.waitFor(() => expect(fixture.notices()).toEqual([expect.stringContaining('账号已更换')]))
+    const snapshots = fixture.events.flatMap((event) => event.type === 'snapshot-changed' && event.sessionRevision === 2
+      ? event.snapshot.tools.filter(({ id }) => id === 'claude') : [])
+    expect(snapshots.at(-1)?.source).toBe('account')
+    expect(snapshots.some((tool) => tool.configIssue)).toBe(false)
+    expect(fixture.run).not.toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything())
   })
 
   async function unreadableGrok() {
