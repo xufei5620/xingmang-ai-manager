@@ -131,4 +131,21 @@ export default function register({ check, open }) {
     assert.ok((await types.count()) > 1)
     assert.deepEqual(await types.evaluateAll((cells) => cells.filter((cell) => cell.scrollWidth > cell.clientWidth + 1).map((cell) => cell.textContent)), [])
   })
+
+  check('the remove action does not cover a long account name or email', async (page) => {
+    await open('账号5_切换账号', '.account-switcher-row')
+    const row = page.locator('.account-switcher-row:has(> .xm-icon-button)').first()
+    await row.evaluate((item) => {
+      item.querySelector('b').textContent = '很长的账号名'.repeat(8)
+      item.querySelector('small').textContent = 'a'.repeat(50) + '@example.invalid'
+    })
+    const remove = row.locator('.xm-icon-button')
+    await row.hover()
+    const button = await remove.boundingBox()
+    for (const selector of ['b', 'small']) {
+      const text = await row.locator(selector).boundingBox()
+      assert.ok(text.x + text.width <= button.x)
+    }
+    await remove.click({ trial: true })
+  })
 }
