@@ -20,19 +20,29 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   const mailConnections = []
   window.mailConnections = mailConnections
   let connected
+  let loseNextState = false
   const mail = new Proxy(service({
     subscribe: quiet,
     getState: async () => {
+      if (loseNextState) {
+        loseNextState = false
+        throw new Error('Lost state reply')
+      }
       const { mailState } = await fixtures()
       if (connected) return ok({ ...mailState, enabled: false, mailboxes: [connected], reports: [], reminders: [], nextRunAt: null })
       return ok(agreed && refusal === null ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null, ...(refusal === null ? {} : { mailboxes: [], aiOptions: [] }) })
     },
     connectMailbox: async ({ providerId, address }) => {
       mailConnections.push(`${providerId} ${address}`)
-      if (holdConnection && await new Promise((resolve) => { window.finishConnection = resolve })) {
+      const outcome = holdConnection && await new Promise((resolve) => { window.finishConnection = resolve })
+      if (outcome === true || outcome === 'lost-connected') {
         connected = (await fixtures()).mailState.mailboxes.find((mailbox) => mailbox.providerId === providerId)
-        return ok(connected)
       }
+      if (outcome === 'lost-connected' || outcome === 'lost-disconnected') {
+        loseNextState = true
+        throw new Error('Lost connection reply')
+      }
+      if (outcome === true) return ok(connected)
       return { ok: false, error: { code, customerMessage: refusal, retryable: false } }
     },
     getReport: async () => ok((await fixtures()).todayReport),
@@ -412,10 +422,10 @@ export default function register({ check, open, visit }) {
     await page.waitForFunction(() => typeof window.finishConnection === 'function')
   }
 
-  async function expectPrivacy(page) {
+  async function expectPrivacy(page, connections = ['gmail lin@gmail.com']) {
     await page.getByRole('heading', { name: '隐私过滤' }).waitFor()
     assert.equal(await page.getByRole('button', { name: '同意并开始' }).isVisible(), true)
-    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), connections)
     assert.deepEqual(await page.evaluate(() => [...new Set(window.mailCalls)].sort()), ['connectMailbox', 'getState', 'subscribe'])
   }
 
@@ -506,6 +516,113 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com', 'qq 12345@qq.com'])
     await page.evaluate(() => window.finishConnection(true))
     await page.getByRole('heading', { name: '隐私过滤' }).waitFor()
+  })
+
+  async function switchToQQWhileConnecting(page, address, credential) {
+    await beginConnection(page, address, credential)
+    await page.locator('.mail-setup-back').getByRole('button', { name: '返回' }).click()
+    await page.locator('.mail-providers').getByRole('button', { name: 'QQ 邮箱' }).click()
+    const code = page.getByPlaceholder('16 位授权码')
+    await address.fill('12345@qq.com')
+    await code.fill('ponmlkjihgfedcba')
+    assert.equal(await page.locator('.mail-connect button[type=submit]').isDisabled(), true)
+    return code
+  }
+
+  for (const outcome of ['lost-disconnected', 'lost-connected']) {
+    checkGmail(`first mailbox setup protects the new form until a manual reread resolves ${outcome}`, async (page, address, credential) => {
+      const code = await switchToQQWhileConnecting(page, address, credential)
+      await page.evaluate((result) => window.finishConnection(result), outcome)
+      const reload = page.getByRole('button', { name: '重新读取', exact: true })
+      await reload.waitFor()
+      const submit = page.locator('.mail-connect button[type=submit]:enabled')
+      assert.equal(await submit.count(), 0)
+      await page.evaluate(() => document.querySelector('.mail-connect')?.requestSubmit())
+      assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+      await reload.click()
+      if (outcome === 'lost-connected') {
+        await expectPrivacy(page)
+        return
+      }
+      await submit.waitFor()
+      assert.equal(await address.inputValue(), '12345@qq.com')
+      assert.equal(await code.inputValue(), 'ponmlkjihgfedcba')
+      assert.equal(await address.isEditable(), true)
+      assert.equal(await code.isEditable(), true)
+      await submit.click()
+      await page.evaluate(() => window.finishConnection(true))
+      await expectPrivacy(page, ['gmail lin@gmail.com', 'qq 12345@qq.com'])
+    })
+  }
+
+  checkGmail('retrying after going back clears the previous refusal everywhere during and after connection', async (page, address, credential) => {
+    await switchToQQWhileConnecting(page, address, credential)
+    await page.evaluate(() => window.finishConnection(false))
+    const oldError = page.getByText('授权码不正确')
+    await oldError.waitFor()
+    await page.getByRole('button', { name: '连接', exact: true }).click()
+    await page.waitForFunction(() => window.mailConnections.length === 2)
+    assert.equal(await oldError.count(), 0)
+    await page.evaluate(() => window.finishConnection(true))
+    await expectPrivacy(page, ['gmail lin@gmail.com', 'qq 12345@qq.com'])
+    assert.equal(await oldError.count(), 0)
+  })
+
+  checkGmail('a new submission to the same provider replaces the last refusal even when stopped locally', async (page, address, credential) => {
+    await beginConnection(page, address, credential)
+    await page.locator('.mail-setup-back').getByRole('button', { name: '返回' }).click()
+    await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
+    await address.fill('mei@gmail.com')
+    await credential.fill('abc')
+    await page.evaluate(() => window.finishConnection(false))
+    const oldError = page.getByText('授权码不正确')
+    await oldError.waitFor()
+    await page.getByRole('button', { name: '连接', exact: true }).click()
+    await page.getByText('当前 3 位').waitFor()
+    assert.equal(await oldError.count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+    await credential.fill('ponmlkjihgfedcba')
+    await page.getByRole('button', { name: '连接', exact: true }).click()
+    await page.waitForFunction(() => window.mailConnections.length === 2)
+    await page.evaluate(() => window.finishConnection(true))
+    await expectPrivacy(page, ['gmail lin@gmail.com', 'gmail mei@gmail.com'])
+    assert.equal(await oldError.count(), 0)
+  })
+
+  checkGmail('leaving an unconfirmed setup discards both fields before reopening or changing customer', async (page, address, credential) => {
+    const code = await switchToQQWhileConnecting(page, address, credential)
+    await page.evaluate(() => window.finishConnection('lost-disconnected'))
+    await page.getByRole('button', { name: '重新读取', exact: true }).waitFor()
+    const sidebar = page.locator('.xm-sidebar')
+    await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+    await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+    await code.waitFor()
+    assert.equal(await address.inputValue(), '')
+    assert.equal(await code.inputValue(), '')
+    await address.fill('12345@qq.com')
+    await code.fill('ponmlkjihgfedcba')
+    await page.evaluate(() => window.signInAs(8, 2))
+    await code.waitFor({ state: 'detached' })
+    await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+    await page.locator('.mail-providers').getByRole('button', { name: 'QQ 邮箱' }).click()
+    assert.equal(await address.inputValue(), '')
+    assert.equal(await code.inputValue(), '')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+  })
+
+  checkGmail('finishing a short code by hand clears the stale length error on Tab', async (page, address, credential) => {
+    await address.fill('lin@gmail.com')
+    await credential.fill('abc')
+    await page.getByRole('button', { name: '连接', exact: true }).click()
+    const short = page.getByText('当前 3 位')
+    await short.waitFor()
+    await credential.press('End')
+    await credential.pressSequentially('defghijklmnop')
+    await credential.press('Tab')
+    assert.equal(await credential.inputValue(), 'abcdefghijklmnop')
+    assert.equal(await short.count(), 0)
+    assert.equal(await credential.getAttribute('aria-invalid'), 'false')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
   })
 
   for (const method of ['key by key', 'in one go']) {
