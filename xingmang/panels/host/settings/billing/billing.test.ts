@@ -99,6 +99,13 @@ function controllerFixture(first: PaymentSnapshot | null = null, initialRead?: P
 const flush = () => new Promise((resolve) => { setTimeout(resolve, 0) })
 
 describe('order mapping', () => {
+  it('only continues pending orders listed for the signed-in session', () => {
+    const orders = [order, { ...order, id: 8, tradeNo: 'USR8' }, { ...order, id: 7, tradeNo: 'USR7' },
+      { ...order, id: 6, tradeNo: 'USR6', status: 'success' as const }]
+    expect(toOrderRecords(orders, 'xm', new Set(['USR8', 'USR9', 'USR6'])).filter(row => row.canContinue)
+      .map(row => row.number)).toEqual(['USR9', 'USR8'])
+  })
+
   it('only lets the tracked order continue', () => {
     expect(toOrderRecord(order, 'xm', [], 'USR9').canContinue).toBe(true)
     expect(toOrderRecord(order, 'xm', [], 'USR8').canContinue).toBe(false)
@@ -696,6 +703,39 @@ describe('payment controller', () => {
     await f.controller.place(f.placed)
     expect(f.placed).not.toHaveBeenCalled()
     expect(f.controller.getState()).toMatchObject({ open: true, payment: next })
+    f.stop()
+  })
+
+  it('checks the selected earlier quote before showing it, without automatically confirming either order', async () => {
+    const f = controllerFixture({ ...held, acknowledged: true, otherConfirmableTradeNos: ['USR9'] })
+    await flush()
+    const earlier = { ...held, tradeNo: 'USR9', statusRevision: 7, acknowledged: true }
+    f.payments.reopen.mockImplementationOnce(async () => {
+      f.push(earlier)
+      return uiOk(earlier)
+    })
+    f.controller.resume('USR9')
+    f.controller.resume('USR9')
+    await flush()
+    expect(f.payments.reopen).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9' })
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: earlier })
+    expect(f.placed).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('keeps the selected expiry visible when the status event beats the resume response', async () => {
+    const f = controllerFixture({ ...held, acknowledged: true, otherConfirmableTradeNos: ['USR9'] })
+    await flush()
+    const expired = { ...payment, stage: 'expired' as const, canReopen: false, acknowledged: true, statusRevision: 8 }
+    f.payments.reopen.mockImplementationOnce(async () => {
+      f.push(expired)
+      return uiOk(expired)
+    })
+    f.controller.resume(expired.tradeNo)
+    await flush()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: expired })
+    expect(f.controller.canRetry(expired)).toBe(false)
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
     f.stop()
   })
 

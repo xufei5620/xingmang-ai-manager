@@ -167,17 +167,21 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
     balance,
     today,
     readBalance,
-    onPayAgainFrom(payment) {
+    onPayAgainFrom(payment, canRetry) {
       if (payment.kind === 'subscription') return openSection('subscription')
+      if (canRetry && payment.topupAmount !== null && payment.topupAmount === amount && payment.methodType === methodId && quote.status === 'ready') {
+        return pay(payment.topupAmount, payment.methodType)
+      }
       if (payment.topupAmount !== null && info) setPicked(pickAmount(payment.topupAmount, info.amountOptions))
       setPickedMethodId(payment.methodType)
+      props.showToast({ text: '请重新选择充值金额和付款方式，核对后再付款。' })
     },
     onSettled: refreshOrders,
   })
 
   const recentOrders = useMemo(
-    () => (orders.status === 'ready' && siteId ? toOrderRecords(orders.value, siteId, flow.openTradeNo).filter(({ kind }) => kind !== 'subscription') : []),
-    [orders, siteId, flow.openTradeNo],
+    () => (orders.status === 'ready' && siteId ? toOrderRecords(orders.value, siteId, flow.openTradeNos).filter(({ kind }) => kind !== 'subscription') : []),
+    [orders, siteId, flow.openTradeNos],
   )
   const data: RechargeData = !info || !siteId
     ? { status: loaded.status === 'failed' ? 'failed' : 'loading' }

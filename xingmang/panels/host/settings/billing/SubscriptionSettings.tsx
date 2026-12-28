@@ -93,10 +93,15 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
     today,
     readBalance,
     findPlan: ({ planId }) => plans.find(({ id }) => id === String(planId)) ?? null,
-    onPayAgainFrom(payment) {
+    onPayAgainFrom(payment, canRetry) {
       if (payment.kind === 'topup') {
-        openSection('recharge', payment.topupAmount === null ? undefined : { kind: 'prefill-topup', amount: payment.topupAmount, methodId: payment.methodType })
-      } else if (payment.planId !== null) setPickedPlanId(String(payment.planId))
+        return openSection('recharge', payment.topupAmount === null ? undefined : { kind: 'prefill-topup', amount: payment.topupAmount, methodId: payment.methodType })
+      }
+      const method = value?.methods.find(item => planMethodId(item) === methodId)
+      if (canRetry && plan && Number(plan.id) === payment.planId && methodId && methodId !== balancePaymentId
+        && method?.type === payment.methodType && !paying) return pay(plan, methodId)
+      if (payment.planId !== null) setPickedPlanId(String(payment.planId))
+      showToast({ text: '请重新选择套餐和付款方式，核对后再付款。' })
     },
     onSettled() {
       refresh()
@@ -154,7 +159,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         plans,
         subscriptions,
         preference: value.capabilities.supportsSubscriptionPreference ? preference ?? value.self?.billingPreference ?? null : null,
-        recentOrders: orders.status === 'ready' ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNo).filter(({ kind }) => kind === 'subscription') : [],
+        recentOrders: orders.status === 'ready' ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNos).filter(({ kind }) => kind === 'subscription') : [],
       }
   return (
     <>

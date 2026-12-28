@@ -14,7 +14,7 @@ import { copyText } from './copy'
 import type {} from './domains'
 import { InvoicesTab } from './InvoicesTab'
 import { findInvoiceOrder, withholdRefundedOrders } from './mapping'
-import { readAllOrders, toOrderRecords } from './orders-source'
+import { openTradeNos, readAllOrders, toOrderRecords } from './orders-source'
 import { useToday } from './today'
 import { useOlderOrders } from './use-older-orders'
 import { revealPayment } from './use-payment'
@@ -31,8 +31,8 @@ const settledStages: ReadonlySet<PaymentSnapshot['stage']> = new Set(['success',
 
 const noTarget: InvoiceTarget = { startOrderRef: null, showOrderRef: null }
 
-/** 还能回到付款页的那一单。付款在别处有了结果，这里跟着变，订单也要重新读。 */
-function useOpenTradeNo(payments: UiDomainApis['payments'] | null, onSettled: () => void): string | null {
+/** 付款在别处有了结果，这里跟着变，订单也要重新读。 */
+function useOpenTradeNos(payments: UiDomainApis['payments'] | null, onSettled: () => void) {
   const [payment, setPayment] = useState<PaymentSnapshot | null>(null)
   useEffect(() => {
     if (!payments) return undefined
@@ -50,7 +50,7 @@ function useOpenTradeNo(payments: UiDomainApis['payments'] | null, onSettled: ()
       unsubscribe()
     }
   }, [payments, onSettled])
-  return payment?.canReopen ? payment.tradeNo : null
+  return useMemo(() => openTradeNos(payment), [payment])
 }
 
 function OrdersSettings(props: HostSettingsProps) {
@@ -93,7 +93,7 @@ function OrdersSettings(props: HostSettingsProps) {
     refreshOrders()
     void refreshOverview()
   }, [refreshOrders, refreshOverview])
-  const openTradeNo = useOpenTradeNo(payments, onSettled)
+  const resumable = useOpenTradeNos(payments, onSettled)
   const reopening = useRef(false)
   const latestReopen = useLatestRequest()
   // 客户又下了一单以后，前一单在后台到账不会再报付款变动，只有余额会变。
@@ -107,13 +107,13 @@ function OrdersSettings(props: HostSettingsProps) {
   const [filter, setFilter] = useState(intent?.kind === 'show-order' ? { ...defaultOrdersFilter, search: intent.tradeNo } : defaultOrdersFilter)
   const [expandedId, setExpandedId] = useState(intent?.kind === 'show-order' ? intent.tradeNo : null)
 
-  const orders = useMemo(() => (value ? toOrderRecords(value.orders, value.siteId, openTradeNo, overview?.orders) : []), [value, overview, openTradeNo])
+  const orders = useMemo(() => (value ? toOrderRecords(value.orders, value.siteId, resumable, overview?.orders) : []), [value, overview, resumable])
   const nearby = filterOrders(orders, filter, today)
   const search = filter.search.trim()
   // 手上只有最近的那些，搜的单号又不在里面，才去站点找。历史账号的站点不认单号搜索，问了也没用。
   const wanted = value?.partial && value.siteId === 'xm' && search !== '' && !orders.some(({ number }) => number.toUpperCase().includes(search.toUpperCase())) ? search : null
   const older = useOlderOrders(billing, wanted, (text) => showToast({ text }))
-  const filtered = wanted !== null && value ? filterOrders(toOrderRecords(older.orders, value.siteId, openTradeNo, overview?.orders), filter, today) : nearby
+  const filtered = wanted !== null && value ? filterOrders(toOrderRecords(older.orders, value.siteId, resumable, overview?.orders), filter, today) : nearby
   // 重新读过以后可能少了几笔，停在没有的那一页会是空的，退到最后一页。
   const start = (Math.min(filter.page, countPages(filtered.length, filter.pageSize)) - 1) * filter.pageSize
   const data: OrdersData = value && !older.searching
@@ -151,6 +151,7 @@ function OrdersSettings(props: HostSettingsProps) {
     reopening.current = false
     if (!current()) return
     if (!reopened.ok) return showToast({ text: reopened.error.customerMessage })
+    if (reopened.data.tradeNo !== order.number) return showToast({ text: '订单已变化，请重新选择。' })
     revealPayment(payments, reopened.data.tradeNo)
     openSection(reopened.data.kind === 'subscription' ? 'subscription' : 'recharge')
   }

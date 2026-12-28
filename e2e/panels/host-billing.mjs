@@ -13,6 +13,7 @@ function installFakeBridge() {
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
+  let previousQuote = null
   let payment = setup.payment ? { statusRevision: 1, ...setup.payment } : null
   // 模拟桥按发送顺序处理关窗和查询。客户连着点时，关窗的通知会在下一次查询途中才送达。
   const pendingDismissals = []
@@ -68,6 +69,7 @@ function installFakeBridge() {
       topup: {
         getTopupInfo: async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {}, ...window.fakeHost.offer }),
         quoteTopupAmount: record('quote', async ({ amount }) => {
+          if (window.fakeHost.failQuote === amount) return fail('NETWORK_ERROR', '报价失败')
           if (setup.holdQuotes) return new Promise((resolve) => {
             window.fakeHost.quotedAt = performance.now()
             window.fakeHost.quotes.push((payableAmount) => resolve(payableAmount === null ? fail('NETWORK_ERROR', '报价失败') : ok({ amount, payableAmount })))
@@ -78,6 +80,19 @@ function installFakeBridge() {
           await new Promise((resolve) => setTimeout(resolve, 80))
           if (setup.createFails) return fail('NETWORK_ERROR', '暂时连不上服务，请恢复连接后核对结果。')
           orderNumber += 1
+          const changed = setup.changedPrices?.[amount]
+          if (changed) {
+            if (payment?.confirmation && payment.acknowledged) previousQuote = payment
+            const next = newPayment({
+              kind: 'topup', stage: 'unconfirmed', topupAmount: amount, creditedUsd: amount,
+              confirmation: { quoted: { amount: amount * 0.9, currency: 'CNY' } }, payable: { amount: changed, currency: 'CNY' },
+              expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+              otherConfirmableTradeNos: previousQuote ? [previousQuote.tradeNo] : [],
+            })
+            orders.unshift({ ...orders[0], id: 9 + orderNumber, tradeNo: next.tradeNo, amount, paidAmount: changed, createdAt: next.createdAt, status: 'pending', completedAt: null })
+            setPayment(next)
+            return fail('BACKEND_GUARD_BLOCKED', '请先核对这笔订单')
+          }
           const held = setup.confirmation ? { stage: 'unconfirmed', confirmation: setup.confirmation } : {}
           setPayment(newPayment({ kind: 'topup', payable: setup.orderPrice ?? { amount: window.fakeHost.price ?? amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount, ...held }))
           if (setup.confirmation) return fail('BACKEND_GUARD_BLOCKED', '请先核对这笔订单')
@@ -149,8 +164,17 @@ function installFakeBridge() {
             return ok(latest)
           }),
           reopen: record('reopen', async ({ tradeNo, confirm }) => {
+            if (previousQuote && previousQuote.tradeNo === tradeNo && !confirm) {
+              const selected = previousQuote
+              previousQuote = payment
+              setPayment({ ...selected, otherConfirmableTradeNos: [previousQuote.tradeNo] })
+            }
             if (tradeNo !== payment?.tradeNo) return fail('INVALID_INPUT', '订单已变')
             if (payment.confirmation && confirm !== true) return ok(payment)
+            if (setup.expireOnConfirm && confirm) {
+              setPayment({ ...payment, stage: 'expired', canReopen: false, confirmation: undefined })
+              return ok(payment)
+            }
             setPayment({ ...payment, stage: 'waiting', acknowledged: false, confirmation: undefined })
             return ok(payment)
           }),
@@ -659,6 +683,88 @@ export default function register({ check, open, visit }) {
     await dialog.getByText('等待支付宝付款').waitFor()
     assert.deepEqual(await called(page, 'reopen'), [same, same, [{ tradeNo: 'USR1', confirm: true }]])
     assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+  })
+
+  check('retrying an expired checkout never repeats a different tier whose final quote failed', async (page) => {
+    await openRecharge(page, { changedPrices: { 20: 19.35 }, expireOnConfirm: true })
+    const dialog = payDialog(page)
+    const original = [{ amount: 20, paymentMethod: 'alipay' }]
+    await tier(page, '$20').click()
+    await tier(page, '立即支付 ¥18').click()
+    await dialog.getByText('应付金额已变化').waitFor()
+    await dialog.getByRole('button', { name: '暂不支付' }).click()
+    await tier(page, '$60').click()
+    await tier(page, '立即支付 ¥54').waitFor()
+    await page.evaluate(() => { window.fakeHost.failQuote = 60 })
+    await tier(page, '立即支付 ¥54').click()
+    await tier(page, '重新获取金额').waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [original])
+    assert.deepEqual(await called(page, 'reopen'), [])
+    await page.evaluate(() => { window.fakeHost.failQuote = null })
+    await tier(page, '$20').click()
+    await tier(page, '立即支付 ¥18').waitFor()
+    await tier(page, '继续支付').click()
+    await dialog.getByRole('button', { name: '确认并打开支付窗口' }).click()
+    await dialog.getByText('支付已超时').waitFor()
+    assert.match(await dialog.innerText(), /¥19\.35[\s\S]*USR1/)
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: 'USR1' }], [{ tradeNo: 'USR1', confirm: true }]])
+    const quotes = (await called(page, 'quote')).length
+    await dialog.getByRole('button', { name: '重新支付' }).evaluate(button => {
+      for (let click = 0; click < 12; click += 1) button.click()
+    })
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'createTopup').length > 1)
+    assert.deepEqual((await called(page, 'quote'))[quotes], [{ amount: 20 }])
+    assert.deepEqual(await called(page, 'createTopup'), [original, original])
+  })
+
+  check('retrying an expired checkout with a different selection only restores the original choice', async (page) => {
+    await openRecharge(page, { changedPrices: { 20: 19.35 }, expireOnConfirm: true })
+    const dialog = payDialog(page)
+    await tier(page, '$20').click()
+    await tier(page, '立即支付 ¥18').click()
+    await dialog.getByRole('button', { name: '暂不支付' }).click()
+    await tier(page, '$60').click()
+    await tier(page, '立即支付 ¥54').waitFor()
+    await tier(page, '继续支付').click()
+    await dialog.getByRole('button', { name: '确认并打开支付窗口' }).click()
+    await dialog.getByText('支付已超时').waitFor()
+    const quotes = await called(page, 'quote')
+    await dialog.getByRole('button', { name: '重新支付' }).click()
+    await page.getByText('请重新选择充值金额和付款方式，核对后再付款。').waitFor()
+    await tier(page, '立即支付 ¥18').waitFor()
+    assert.deepEqual(await called(page, 'quote'), quotes)
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+  })
+
+  check('two declined checkout quotes remain resumable and the earlier one requires its own confirmation', async (page) => {
+    await openRecharge(page, { changedPrices: { 20: 19.35, 60: 56.7 }, hold: 'reopen' })
+    const dialog = payDialog(page)
+    for (const [amount, quote, charge] of [[20, 18, '19.35'], [60, 54, '56.70']]) {
+      await tier(page, `$${amount}`).click()
+      await tier(page, `立即支付 ¥${quote}`).click()
+      await dialog.getByText('应付金额已变化').waitFor()
+      assert.ok((await dialog.innerText()).includes(`¥${charge}`))
+      await dialog.getByRole('button', { name: '暂不支付' }).click()
+    }
+    await tier(page, '订单发票').click()
+    const resume = (price) => settings(page).locator('.rec-row').filter({ hasText: price }).getByRole('button', { name: '继续支付' })
+    await resume('¥56.70').waitFor()
+    assert.equal(await tier(page, '继续支付').count(), 2)
+    assert.deepEqual(await called(page, 'reopen'), [])
+    await resume('¥19.35').click()
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    assert.equal(await dialog.count(), 0)
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: 'USR1' }]])
+    await page.evaluate(() => window.fakeHost.release())
+    const confirm = dialog.getByRole('button', { name: '确认并打开支付窗口' })
+    await confirm.waitFor()
+    assert.match(await dialog.innerText(), /¥19\.35[\s\S]*原报价 ¥18\.00[\s\S]*USR1/)
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: 'USR1' }]])
+    await confirm.click()
+    await dialog.getByText('等待支付宝付款').waitFor()
+    assert.match(await dialog.innerText(), /¥19\.35[\s\S]*USR1/)
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: 'USR1' }], [{ tradeNo: 'USR1', confirm: true }]])
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }], [{ amount: 60, paymentMethod: 'alipay' }]])
   })
 
   check('a receipt arriving during a slow acknowledgement remains visible and stops the balance purchase', async (page) => {

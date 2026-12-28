@@ -392,6 +392,103 @@ describe('payment confirmation across the final order boundary', () => {
     f.adapter.dispose()
   })
 
+  async function twoDeclinedQuotes(site: 'solov' | 'solov-api' = 'solov') {
+    const f = fixture(memoryStore(), site)
+    if (site === 'solov-api') {
+      Object.assign(f.info, { rechargeFeeRate: 0, creditMultiplier: 1 })
+      Object.assign(f.info.paymentMethods[0], { currency: 'CNY' })
+      f.client.quoteTopupAmount.mockImplementation(async ({ amount }) => ({ amount, payableAmount: amount }))
+    }
+    await f.adapter.service.topup.getTopupInfo()
+    for (const amount of [10, 20]) {
+      await f.adapter.service.topup.quoteTopupAmount({ amount })
+      expect(await f.adapter.service.topup.createTopupPayment({ amount, paymentMethod: 'alipay' })).toMatchObject(blocked)
+      expect(await f.payments.getCurrent()).toMatchObject({ data: { topupAmount: amount, stage: 'unconfirmed', canReopen: true } })
+      await f.payments.acknowledge(await receipt(f.payments))
+    }
+    return f
+  }
+
+  it.each(['solov', 'solov-api'] as const)('checks either unopened %s order by number before a separate confirmation', async site => {
+    const f = await twoDeclinedQuotes(site)
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { tradeNo: 'order-2', otherConfirmableTradeNos: ['order-1'] } })
+    expect(JSON.stringify(f.events)).not.toContain('secret-token')
+    expect((await f.payments.reopen({ ...firstOrder, confirm: true })).ok).toBe(false)
+    for (const [index, tradeNo] of ['order-1', 'order-2', 'order-1'].entries()) {
+      const selected = await f.payments.reopen({ tradeNo })
+      expect(f.readStatus).toHaveBeenLastCalledWith(tradeNo)
+      expect(selected).toMatchObject({ ok: true, data: {
+        tradeNo, topupAmount: tradeNo === 'order-1' ? 10 : 20, stage: 'unconfirmed',
+        confirmation: { quoted: { currency: 'CNY' } }, otherConfirmableTradeNos: [tradeNo === 'order-1' ? 'order-2' : 'order-1'],
+      } })
+      expect(await receipt(f.payments)).toMatchObject({ tradeNo })
+      if (index < 2) await f.payments.acknowledge(await receipt(f.payments))
+    }
+    expect(f.window.openUrl).not.toHaveBeenCalled()
+    const results = await Promise.all(Array.from({ length: 12 }, () => f.payments.reopen({ ...firstOrder, confirm: true })))
+    expect(results.every(result => result.ok && result.data.tradeNo === firstOrder.tradeNo && result.data.stage === 'waiting')).toBe(true)
+    expect(f.readStatus).toHaveBeenCalledTimes(4)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    expect(f.window.openUrl).toHaveBeenCalledWith(expect.any(String), undefined, firstOrder.tradeNo)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
+  it('shows the earlier receipt instead of opening it and leaves the other quote available', async () => {
+    const f = await twoDeclinedQuotes()
+    f.readStatus.mockResolvedValueOnce('success')
+    f.events.length = 0
+    expect(await f.payments.reopen(firstOrder)).toMatchObject({ data: { ...firstOrder, stage: 'success', canReopen: false } })
+    expect(f.events.map(event => event.payment?.stage)).toEqual(['success'])
+    expect(f.window.openUrl).not.toHaveBeenCalled()
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success' } })
+    await f.payments.acknowledge(await receipt(f.payments))
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { tradeNo: 'order-2', acknowledged: true, canReopen: true } })
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
+  it.each(['session', 'receipt', 'offline', 'unknown'] as const)('does not switch to a deferred quote after %s during selection', async reason => {
+    const f = await twoDeclinedQuotes()
+    let finish!: (status: PaymentOrderProgress) => void
+    let fail!: (error: Error) => void
+    f.readStatus.mockReturnValueOnce(new Promise((resolve, reject) => { finish = resolve; fail = reject }))
+    const selecting = f.payments.reopen(firstOrder)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.readStatus).toHaveBeenCalledExactlyOnceWith(firstOrder.tradeNo)
+    if (reason === 'session') {
+      f.state.userId += 1
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+    } else if (reason === 'receipt') {
+      f.readStatus.mockResolvedValueOnce('success')
+      await f.payments.check({ tradeNo: 'order-2' })
+    }
+    if (reason === 'offline') fail(new Error('offline'))
+    else finish(reason === 'unknown' ? 'unknown' : 'pending')
+    expect((await selecting).ok).toBe(false)
+    expect(await f.payments.getCurrent()).toMatchObject({ data: reason === 'session' ? null : {
+      tradeNo: 'order-2', stage: reason === 'receipt' ? 'success' : 'unconfirmed',
+    } })
+    expect(f.window.openUrl).not.toHaveBeenCalled()
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
+  it('restores the quote actually confirmed last without reviving any checkout material', async () => {
+    const f = await twoDeclinedQuotes()
+    await f.payments.reopen(firstOrder)
+    await f.payments.reopen({ ...firstOrder, confirm: true })
+    f.adapter.dispose()
+    const restarted = fixture(f.store)
+    const current = await restarted.payments.getCurrent()
+    expect(current).toMatchObject({ data: { ...firstOrder, stage: 'confirming', acknowledged: false, canReopen: false } })
+    expect(current.ok && current.data).not.toHaveProperty('otherConfirmableTradeNos')
+    expect((await restarted.payments.reopen({ tradeNo: 'order-2' })).ok).toBe(false)
+    expect(restarted.window.openUrl).not.toHaveBeenCalled()
+    restarted.adapter.dispose()
+  })
+
   it('reserves an explicitly resumed epay order while checking its status', async () => {
     const f = await epayFixture()
     await f.payments.acknowledge(await receipt(f.payments))

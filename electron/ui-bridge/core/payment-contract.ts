@@ -42,6 +42,8 @@ export interface PaymentSnapshot {
   readonly expiresAt: string | null
   /** 能不能回到这一单原来的付款页。软件重启过就不能了。 */
   readonly canReopen: boolean
+  /** 同一账号暂不支付、还可找回原报价的其他订单号。只能先核对，不能凭此开窗。 */
+  readonly otherConfirmableTradeNos?: readonly string[]
   /** 客户看过、自己关掉的。重启以后不再弹出来。后来发现钱可能已经收到，会变回 false。 */
   readonly acknowledged: boolean
 }

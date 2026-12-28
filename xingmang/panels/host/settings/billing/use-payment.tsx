@@ -9,7 +9,8 @@ import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import type { HostSettingsProps } from '../define'
 import { copyText } from './copy'
 import { toPaymentRecord } from './mapping'
-import { createPaymentController, isPaymentSettled, type PaymentController, type PaymentControllerOptions, type PaymentState, type PlaceOrder } from './payment-controller'
+import { openTradeNos } from './orders-source'
+import { createPaymentController, type PaymentController, type PaymentControllerOptions, type PaymentState, type PlaceOrder } from './payment-controller'
 
 type Payments = PaymentControllerOptions['payments']
 const dismissedPayments = new WeakMap<Payments, PaymentControllerOptions['dismissed']>()
@@ -33,8 +34,8 @@ interface PaymentFlowOptions {
   readonly today: Day
   readBalance(): Promise<number | null>
   findPlan?(payment: PaymentSnapshot): PlanOption | null
-  /** 重启以后不知道上次怎么下的单，把金额和方式先选好，客户看过再付。 */
-  onPayAgainFrom(payment: PaymentSnapshot): void
+  /** 认得订单也要再核对当前选项。对不上时只能帮客户填回原来的选择。 */
+  onPayAgainFrom(payment: PaymentSnapshot, canRetry: boolean): void
   onSettled(payment: PaymentSnapshot): void
 }
 
@@ -42,8 +43,7 @@ export interface PaymentFlow {
   readonly state: PaymentState
   readonly controller: PaymentController
   readonly dialog: ReactElement | null
-  /** 还能回到付款页的那一单；订单列表只给它出“继续支付”。 */
-  readonly openTradeNo: string | null
+  readonly openTradeNos: ReadonlySet<string>
   pay(order: PlaceOrder): void
   resume(order: Pick<OrderRecord, 'number'>): void
 }
@@ -58,7 +58,6 @@ export function minutesUntil(expiresAt: string | null, now: number): number | nu
 export function usePaymentFlow({ domains, billing, readyDomains, showToast, openSection }: HostSettingsProps<'payments'>, options: PaymentFlowOptions): PaymentFlow {
   const latest = useRef(options)
   latest.current = options
-  const lastOrder = useRef<PlaceOrder | null>(null)
   const controller = useMemo(() => {
     const created: PaymentController = createPaymentController({
       payments: domains.payments,
@@ -76,10 +75,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
 
   function pay(order: PlaceOrder) {
-    void controller.place(() => {
-      lastOrder.current = order
-      return order()
-    })
+    void controller.place(order)
   }
 
   const { payment } = state
@@ -106,9 +102,9 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
           onCheckAgain={() => void controller.checkAgain()}
           onPayAgain={() => {
             if (controller.getState().payment !== payment) return
+            const canRetry = controller.canRetry(payment)
             controller.close(payment)
-            if (lastOrder.current && isPaymentSettled(payment.stage)) pay(lastOrder.current)
-            else options.onPayAgainFrom(payment)
+            options.onPayAgainFrom(payment, canRetry)
           }}
           onShowOrders={() => {
             // 切到订单页后从订单行继续，不能留下指向已卸载弹窗的提示按钮。
@@ -124,7 +120,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
     state,
     controller,
     dialog,
-    openTradeNo: payment?.canReopen ? payment.tradeNo : null,
+    openTradeNos: useMemo(() => openTradeNos(payment), [payment]),
     pay,
     resume({ number }) {
       controller.resume(number)
