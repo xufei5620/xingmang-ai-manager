@@ -27,8 +27,8 @@
 // （GitHub 上有它的 Release，或者线上清单已经是它）。哪一样查不清，都当成「不能动」，
 // 不当成「没有」。
 //
-// 只检查本次出包的站。单发历史站急修时，星芒站可能已升到下一大版。
-// 两站都发时仍检查两份清单和撤回名单，tag 和提交只有一份。
+// 两站共用 tag，必须都查过。单发历史站急修时，星芒站可能已升到下一大版，
+// 不妨碍使用新版本号，但也不能据此断定它从未发过一个已经占用的旧版本号。
 const fs = require('node:fs')
 const path = require('node:path')
 const { UPDATE_MANIFEST_NAMES, compareReleaseVersions } = require('./update-release-utils.cjs')
@@ -80,13 +80,16 @@ function isWithdrawn(version, statusText, where = '') {
  * releaseExists：GitHub 上有没有这个 tag 的 Release（草稿也算）。
  * liveManifests：{ 清单名: 线上那一份的文本 }，线上没有（404）的不放进来。
  * statusText：线上的 service-status.json，没有（404）时传 null。
- * apiLiveManifests / apiStatusText：历史站目录里的同样两样。apiLiveManifests 不传（null）表示这次不出历史站
- * 那套、不看它；传了空对象是看过、一份都没有。
+ * apiLiveManifests / apiStatusText：历史站目录里的同样两样。空对象表示查过、没有清单。
+ * selectedSites：出包的站。未选站的 Windows、Mac 清单和状态文件同样必须读得到。
  *
  * 返回 { action: 'create' } / { action: 'keep' } / { action: 'move', from }；不能动时抛
  * ReleaseTagPlanError。
  */
-function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = false, liveManifests = {}, statusText = null, apiLiveManifests = null, apiStatusText = null }) {
+function planReleaseTag({
+  version, shippedSha, tagTarget = '', releaseExists = false, selectedSites = 'xm api',
+  liveManifests = {}, statusText = null, apiLiveManifests = {}, apiStatusText = null,
+}) {
   if (typeof version !== 'string' || !VERSION_PATTERN.test(version)) {
     throw new ReleaseTagPlanError(`${version} 不是有效的版本号；tag 没动`)
   }
@@ -97,12 +100,18 @@ function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = f
     throw new ReleaseTagPlanError(`读不出 v${version} 指向哪个提交（${tagTarget}）；tag 没动`)
   }
   const tag = `v${version}`
-  const sites = []
-  if (liveManifests !== null) sites.push({ where: '', liveManifests, statusText })
-  if (apiLiveManifests !== null) sites.push({ where: '历史站', liveManifests: apiLiveManifests, statusText: apiStatusText })
-  if (!sites.length) throw new ReleaseTagPlanError('未指定要检查的站；tag 没动')
+  if (!['xm', 'api', 'xm api'].includes(selectedSites) || !liveManifests || !apiLiveManifests) {
+    throw new ReleaseTagPlanError('必须指定发布站点并检查两个站的更新目录；tag 没动')
+  }
+  const sites = [
+    { selected: selectedSites !== 'api', where: '', liveManifests, statusText },
+    { selected: selectedSites !== 'xm', where: '历史站', liveManifests: apiLiveManifests, statusText: apiStatusText },
+  ]
   // #548：撤回的版本不论从哪个提交都不能再发。上传前那道关也会拦，这里早一个多小时拦下。
   for (const site of sites) {
+    if (!site.selected && (!site.liveManifests['latest.yml'] || !site.liveManifests['latest-mac.yml'] || !site.statusText)) {
+      throw new ReleaseTagPlanError(`${site.where || '星芒站'}的清单或状态文件缺失，确认不了 ${tag} 有没有发过；tag 没动`)
+    }
     if (isWithdrawn(version, site.statusText, site.where)) {
       throw new ReleaseTagPlanError(`${version} 已经${site.where ? `在${site.where}` : ''}被撤回，不能再发；修好的版本请提升版本号再发；tag 没动`)
     }
@@ -114,8 +123,11 @@ function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = f
       if (text === undefined || text === null) continue
       const live = manifestVersion(text, name, site.where)
       const comparison = compareReleaseVersions(live, version)
-      if (comparison > 0) {
+      if (comparison > 0 && site.selected) {
         throw new ReleaseTagPlanError(`${site.where}线上的 ${name} 已经是更高的 ${live}，不能再发 ${version}；tag 没动`)
+      }
+      if (comparison > 0 && tagTarget && tagTarget !== shippedSha) {
+        throw new ReleaseTagPlanError(`${site.where || '星芒站'}的 ${name} 已是 ${live}，无法确认旧的 ${tag} 没有发过，请使用新版本号；tag 没动`)
       }
       if (comparison === 0) shipped.push(`${site.where}线上的 ${name}`)
     }
@@ -123,7 +135,10 @@ function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = f
   // 同一个提交上重跑、补发另一个平台：线上已经是这一版、也有 Release，照样放行。
   if (tagTarget === shippedSha) return { action: 'keep' }
 
-  if (tagTarget && releaseExists) {
+  if (releaseExists && !tagTarget) {
+    throw new ReleaseTagPlanError(`GitHub 上已有 ${tag} 的 Release，仓库里却没有这个 tag，无法确认原提交；tag 没动`)
+  }
+  if (releaseExists) {
     throw new ReleaseTagPlanError(`${tag} 已经从 ${shortCommit(tagTarget)} 发过（GitHub 上有这个版本的 Release），同一个版本号不能从别的提交再发，请先提升版本号；tag 没动`)
   }
   if (shipped.length > 0) {
@@ -166,22 +181,19 @@ function readLiveManifests(directory) {
 
 function main(argv) {
   const options = parseArguments(argv)
-  if (!options.version || !options.shipped || (!options['live-dir'] && !options['api-live-dir']) || options['tag-target'] === undefined
+  if (!options.version || !options.shipped || !options.sites || !options['live-dir'] || !options['api-live-dir'] || options['tag-target'] === undefined
     || !['true', 'false'].includes(options['release-exists'])) {
-    throw new ReleaseTagPlanError('用法：release-tag-plan.cjs --version <x.y.z> --shipped <commit> --tag-target <commit 或空串> --release-exists <true|false> [--live-dir <目录> [--status <文件>]] [--api-live-dir <目录> [--api-status <文件>]]，至少给一站')
-  }
-  if (options.status !== undefined && !options['live-dir']) throw new ReleaseTagPlanError('--status 要和 --live-dir 一起给')
-  if (options['api-status'] !== undefined && options['api-live-dir'] === undefined) {
-    throw new ReleaseTagPlanError('--api-status 要和 --api-live-dir 一起给')
+    throw new ReleaseTagPlanError('用法：release-tag-plan.cjs --version <x.y.z> --shipped <commit> --tag-target <commit 或空串> --release-exists <true|false> --sites <xm|api|"xm api"> --live-dir <目录> [--status <文件>] --api-live-dir <目录> [--api-status <文件>]')
   }
   const plan = planReleaseTag({
     version: options.version,
     shippedSha: options.shipped,
     tagTarget: options['tag-target'],
     releaseExists: options['release-exists'] === 'true',
-    liveManifests: options['live-dir'] === undefined ? null : readLiveManifests(options['live-dir']),
+    selectedSites: options.sites,
+    liveManifests: readLiveManifests(options['live-dir']),
     statusText: options.status ? fs.readFileSync(options.status, 'utf8') : null,
-    apiLiveManifests: options['api-live-dir'] === undefined ? null : readLiveManifests(options['api-live-dir']),
+    apiLiveManifests: readLiveManifests(options['api-live-dir']),
     apiStatusText: options['api-status'] ? fs.readFileSync(options['api-status'], 'utf8') : null,
   })
   // 原样追加进 $GITHUB_OUTPUT：只有这两行，取值都已经在上面对过格式。

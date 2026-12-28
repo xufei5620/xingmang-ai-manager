@@ -19,6 +19,7 @@ const stages = [
   'Upload the installers and their blockmaps',
   'Verify the uploaded files are downloadable and byte-identical',
   'rollout',
+  'Sign the release guard before it goes up',
   'Upload the rollout before the manifests switch',
   'Publish the update manifests',
   'protected-check',
@@ -31,6 +32,10 @@ set -euo pipefail
 gh() { echo "refs/tags/v$PACKAGE_VERSION commit $SHIPPED_SHA"; }
 node() {
   case "$1 $2" in
+    'scripts/service-status-signature.cjs sign')
+      [[ "$3" == --file && "$#" == 4 && -f "$4" ]] || return 93
+      echo "sign \${4##*/}" >> operations
+      cp "$4" "$4.signed" ;;
     'scripts/publish-guard.cjs --site'|'scripts/release-rollout.cjs plan'|'scripts/rollback-release.cjs version')
       "$TEST_NODE" "$SCRIPTS/\${1#scripts/}" "\${@:2}" ;;
     *) echo "Unexpected node invocation: $*" >&2; return 90 ;;
@@ -39,6 +44,9 @@ node() {
 aws() {
   [[ "$1 $2" == 's3 cp' && "$4" == s3://test/* ]] || return 91
   local key="\${4#s3://test/}"
+  if [[ "$key" == *'/service-status.json' ]]; then
+    cmp -s "$3" "$3.signed" || return 94
+  fi
   echo "put $key" >> operations
   mkdir -p "served/\${key%/*}"
   cp "$3" "served/$key"
@@ -62,6 +70,9 @@ curl() {
     return
   fi
   cp "served/$key" "$output"
+  if [ "$FAULT" = "html $key" ]; then printf '<html>maintenance</html>' > "$output"; fi
+  if [ "$FAULT" = "broken $PHASE $key" ]; then printf '{"version":"0.2.27"}' > "$output"; fi
+  if [ "$FAULT" = "truncated $PHASE $key" ]; then printf '{"badVersions":' > "$output"; fi
   if [ "$FAULT" = "change $PHASE $key" ]; then printf '\\n' >> "$output"; fi
   if [ "$code" = true ]; then printf 200; fi
 }
@@ -112,12 +123,17 @@ function fixture(t, sites) {
     const input = offline + 'finalCheck() ' + shell(check) + steps.map((step) =>
       shell(step) + (step.id === 'protected' ? 'trap finalCheck EXIT\n' : '')).join('')
     fs.writeFileSync(path.join(cwd, 'operations'), '')
+    // 即使另一站的临时文件还在，也不许签它或上传它。
+    const temp = fs.mkdtempSync(path.join(cwd, 'run-'))
+    if (sites !== 'xm api') {
+      fs.writeFileSync(path.join(temp, sites === 'xm' ? 'rollout-status-api.json' : 'rollout-status.json'), '{}')
+    }
     const result = spawnSync(bash, ['--noprofile', '--norc', '-s'], {
       cwd, input, encoding: 'utf8',
       env: {
         PATH: process.platform === 'win32' ? path.resolve(path.dirname(bash), '../usr/bin') : '/usr/bin:/bin',
         TEST_NODE: process.execPath.replaceAll('\\', '/'), SCRIPTS: __dirname.replaceAll('\\', '/'),
-        HOME: cwd, RUNNER_TEMP: path.basename(fs.mkdtempSync(path.join(cwd, 'run-'))),
+        HOME: cwd, RUNNER_TEMP: path.basename(temp),
         SITES: sites, PACKAGE_VERSION: version, ROLLOUT: '20', FAULT: fault,
         OBJECT_PREFIX: publish.env.OBJECT_PREFIX, API_OBJECT_PREFIX: publish.env.API_OBJECT_PREFIX,
         PUBLIC_BASE: `https://updates.test/${prefixes.xm}`, API_PUBLIC_BASE: `https://updates.test/${prefixes.api}`,
@@ -139,6 +155,8 @@ function fixture(t, sites) {
   function verify() {
     const { status, output, operations, writes } = run()
     assert.equal(status, 0, output)
+    const signatures = selected.map(site => site === 'xm' ? 'sign rollout-status.json' : 'sign rollout-status-api.json')
+    assert.deepEqual(operations.filter(line => line.startsWith('sign ')), signatures)
     for (const site of Object.keys(prefixes)) {
       const prefix = prefixes[site]
       if (!selected.includes(site)) {
@@ -162,6 +180,7 @@ function fixture(t, sites) {
       assert.deepEqual(statusFile.rollout, { version, percent: 20 })
       assert.deepEqual(statusFile.badVersions, JSON.parse(before[site]['service-status.json']).badVersions)
       const put = operations.indexOf(`put ${prefix}/service-status.json`)
+      assert.ok(operations.indexOf(signatures.at(-1)) < put)
       const checked = operations.indexOf(`get publish ${prefix}/service-status.json`, put + 1)
       assert.ok(put >= 0 && checked > put && checked < operations.indexOf(`put ${prefix}/latest.yml`))
     }
@@ -187,6 +206,24 @@ test('a failed installer readback stops before switching feeds and can be retrie
 })
 
 for (const name of protectedFiles) {
+  test(`rejects identical HTTP 200 maintenance pages for the excluded ${name} before any upload`, needsBash, (t) => {
+    const result = fixture(t, 'xm').run(`html xingmang-manager-api/${name}`)
+    assert.equal(result.status, 1, result.output)
+    assert.deepEqual(result.writes, [])
+    assert.match(result.output, /无法解析未发布站点 api/)
+    assert.doesNotMatch(result.output, /maintenance/)
+  })
+
+  for (const phase of ['before', 'after']) {
+    test(`rejects a malformed excluded ${name} during ${phase} validation`, needsBash, (t) => {
+      const fault = name === 'service-status.json' ? 'truncated' : 'broken'
+      const result = fixture(t, 'api').run(`${fault} ${phase} xingmang-manager/${name}`, ['protected', 'protected-check'])
+      assert.equal(result.status, 1, result.output)
+      assert.match(result.output, /无法解析未发布站点 xm/)
+      assert.ok(result.output.includes(name))
+    })
+  }
+
   test(`refuses to write if the excluded feed lacks ${name}`, needsBash, (t) => {
     const result = fixture(t, 'xm').run(`missing before xingmang-manager-api/${name}`)
     assert.equal(result.status, 1, result.output)
@@ -205,7 +242,7 @@ for (const name of protectedFiles) {
   }
 }
 
-// 演练修改仓库配置的热修分支，不给生产命令增加站点参数。未选的站只允许在保护步骤读取。
+// 演练修改仓库配置的热修分支。两个站共用一个 tag，占它之前也要只读核对未选站。
 for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '0.2.27']]) {
   test(`selects, preflights and routes both desktop manifests for ${sites}`, needsBash, (t) => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-scope-'))
@@ -241,8 +278,30 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
     const sign = publish.steps.filter(step => /^Sign the (Windows|macOS) update manifest/.test(step.name))
     const input = `
       set -euo pipefail
-      gh() { [[ "$*" == *matching-refs* ]]; }
-      curl() { echo "\${@: -1}" >> reads; printf 404; }
+      gh() {
+        case "$*" in
+          *matching-refs*) if [ -n "$OLD_TAG" ]; then echo "refs/tags/v$CONFIRM_VERSION commit $OLD_TAG"; fi ;;
+          *'/releases?'*) if [ "$HAS_RELEASE" = yes ]; then echo "v$CONFIRM_VERSION"; fi ;;
+          *) return 90 ;;
+        esac
+      }
+      curl() {
+        local url="\${@: -1}" site=xm output
+        echo "$url" >> reads
+        if [[ "$url" == *'/xingmang-manager-api/'* ]]; then site=api; fi
+        while [ "$1" != --output ]; do shift; done
+        output=$2
+        case "$url" in
+          *'/latest-linux'*) printf 404; return ;;
+          *'/service-status.json') echo '{}' > "$output" ;;
+          *) if [[ " $SITES " != *" $site "* ]]; then
+               echo "version: $OTHER_VERSION" > "$output"
+             else
+               echo 'version: 0.2.26' > "$output"
+             fi ;;
+        esac
+        printf 200
+      }
       node() {
         case "$1" in
           scripts/update-manifest-signature.cjs) shift; echo "$*" >> routed ;;
@@ -259,16 +318,18 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
       SITES=$(sed -n 's/^sites=//p' feed)
       ${sign.map(step => step.run).join('\n')}
     `
-    const result = spawnSync(bash, ['--noprofile', '--norc', '-s'], {
+    const run = (oldTag, otherVersion, hasRelease = 'no') => spawnSync(bash, ['--noprofile', '--norc', '-s'], {
       cwd, input, encoding: 'utf8',
       env: {
         PATH: '/usr/bin:/bin', TEST_NODE: process.execPath.replaceAll('\\', '/'),
+        OLD_TAG: oldTag, OTHER_VERSION: otherVersion, HAS_RELEASE: hasRelease,
         HOME: cwd, RUNNER_TEMP: '.', GITHUB_OUTPUT: 'targets', GITHUB_REPOSITORY: 'test/fixture',
         DISPATCH_REF: 'refs/heads/main', SHIPPED_SHA: 'a'.repeat(40), CONFIRM_VERSION: version,
         PLATFORMS: 'both', PUBLISH_LINUX: 'true', ARCHIVE_ONLY: 'false',
         OBJECT_PREFIX: publish.env.OBJECT_PREFIX, API_OBJECT_PREFIX: publish.env.API_OBJECT_PREFIX,
       },
     })
+    const result = run('', sites === 'api' ? '1.0.0' : '0.2.26')
     assert.ifError(result.error)
     assert.equal(result.status, 0, result.stdout + result.stderr)
     const lines = file => fs.readFileSync(path.join(cwd, file), 'utf8').trim().split(/\r?\n/)
@@ -279,7 +340,18 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
     assert.deepEqual(lines('routed').sort(), expected.sort())
     for (const [site, prefix] of Object.entries(prefixes)) {
       const reads = lines('reads').filter(url => url.includes('/' + prefix + '/'))
-      assert.equal(reads.length, selected.includes(site) ? 5 : 0)
+      assert.equal(reads.length, 5, site)
+      assert.deepEqual(reads.map(url => path.basename(url)).sort(), [...protectedFiles, 'latest-linux.yml', 'latest-linux-arm64.yml'].sort())
+    }
+    if (sites !== 'xm api') {
+      for (const [oldTag, otherVersion, release] of [['', version], ['b'.repeat(40), version], ['', '0.2.26', 'yes']]) {
+        for (const file of ['targets', 'plan', 'routed']) fs.writeFileSync(path.join(cwd, file), '')
+        const conflict = run(oldTag, otherVersion, release)
+        assert.equal(conflict.status, 1, conflict.stdout + conflict.stderr)
+        assert.match(conflict.stderr, release ? /Release.*tag 没动/ : /上过更新源|仓库里却没有/)
+        assert.doesNotMatch(lines('plan').join('\n'), /action=/)
+        assert.equal(fs.readFileSync(path.join(cwd, 'routed'), 'utf8'), '')
+      }
     }
   })
 }

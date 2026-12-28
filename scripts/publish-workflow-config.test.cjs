@@ -1218,7 +1218,9 @@ function runPlanStep({
   live = {},
   liveCodes = {},
   // 历史站目录（0.2.27 起）里线上的文件。
-  historyLive = {},
+  historyLive = sites === 'xm' ? {
+    'latest.yml': 'version: 0.2.14\n', 'latest-mac.yml': 'version: 0.2.14\n', 'service-status.json': '{}',
+  } : {},
   fragments = [],
 } = {}) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-publish-plan-'))
@@ -1559,10 +1561,15 @@ test('the tag plan step reads the history-site directory on a two-site Windows o
   assert.equal(first.outputs.action, 'create')
   assert.match(first.log, /xingmang-manager-api\/service-status\.json/)
 
-  // 只出 Linux：没有历史站那套，不读它的目录。
-  const linux = runPlanStep({ version: '0.2.26', platforms: 'linux', publishLinux: 'true', historyLive: { 'service-status.json': JSON.stringify({ badVersions: ['0.2.26'] }) } })
-  assert.equal(linux.status, 0, linux.output)
-  assert.doesNotMatch(linux.log, /xingmang-manager-api/)
+  // 只出 Linux 也共用同一个 tag。历史站撤回过它时不能当新版本重新占用。
+  const linux = runPlanStep({ version: '0.2.26', platforms: 'linux', publishLinux: 'true', historyLive: {
+    'latest.yml': 'version: 0.2.25\n', 'latest-mac.yml': 'version: 0.2.25\n',
+    'service-status.json': JSON.stringify({ badVersions: ['0.2.26'] }),
+  } })
+  assert.notEqual(linux.status, 0, linux.output)
+  assert.match(linux.output, /0\.2\.26 已经在历史站被撤回/)
+  assert.match(linux.log, /xingmang-manager-api\/service-status\.json/)
+  assert.doesNotMatch(linux.log, /--method/)
 })
 
 // 动手的那一步：gh 桩记着 tag 现在指向哪里（空串是没有），建、删都会改它，后面的查询

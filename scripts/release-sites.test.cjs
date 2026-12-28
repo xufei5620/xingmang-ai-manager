@@ -8,6 +8,7 @@ const test = require('node:test')
 const YAML = require('yaml')
 const { liveNodesUrl } = require('./acceleration-nodes.cjs')
 const { assertReleaseSite, buildReleasePlan } = require('./release-sites.cjs')
+const { planReleaseTag } = require('./release-tag-plan.cjs')
 const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '../.github/workflows/publish-release.yml'), 'utf8'))
 
 test('the repository selects the Windows matrix before building and dispatch has no site override', () => {
@@ -49,14 +50,50 @@ test('a classic api-only hotfix checks its own feed and still honors withdrawals
   const args = [path.join(__dirname, 'release-tag-plan.cjs'), '--version', '0.2.29', '--shipped', 'a'.repeat(40), '--tag-target', '', '--release-exists', 'false']
   const run = (...extra) => spawnSync(process.execPath, [...args, ...extra], { encoding: 'utf8' })
   assert.notEqual(run().status, 0)
-  const api = ['--api-live-dir', directory, '--api-status', status]
+  const api = ['--sites', 'api', '--api-live-dir', directory, '--api-status', status]
   fs.writeFileSync(status, '{}')
   fs.writeFileSync(path.join(directory, 'latest.yml'), 'version: 0.2.28\n')
+  assert.notEqual(run(...api).status, 0, 'the shared tag cannot be checked with only one feed')
+  const xm = path.join(directory, 'xm')
+  fs.mkdirSync(xm)
+  for (const name of ['latest.yml', 'latest-mac.yml']) fs.writeFileSync(path.join(xm, name), 'version: 1.0.0\n')
+  fs.writeFileSync(path.join(xm, 'service-status.json'), '{}')
+  api.push('--live-dir', xm, '--status', path.join(xm, 'service-status.json'))
   const first = run(...api)
   assert.equal(first.status, 0, first.stderr)
   assert.match(first.stdout, /action=create/)
   fs.writeFileSync(status, '{"badVersions":["0.2.29"]}')
   assert.match(run(...api).stderr, /历史站.*撤回/)
+})
+
+test('an unselected feed cannot lose its shared tag or have it recreated on another commit', () => {
+  const shippedSha = 'a'.repeat(40)
+  const earlier = 'b'.repeat(40)
+  const previous = { 'latest.yml': 'version: 0.2.28\n', 'latest-mac.yml': 'version: 0.2.27\n' }
+  for (const selectedSites of ['xm', 'api']) {
+    const plan = (tagTarget, other, status = '{}', releaseExists = false) => planReleaseTag({
+      version: '0.2.29', shippedSha, tagTarget, selectedSites, releaseExists,
+      liveManifests: selectedSites === 'xm' ? previous : other,
+      apiLiveManifests: selectedSites === 'api' ? previous : other,
+      statusText: selectedSites === 'xm' ? '{}' : status,
+      apiStatusText: selectedSites === 'api' ? '{}' : status,
+    })
+    for (const tagTarget of ['', earlier]) {
+      for (const name of ['latest.yml', 'latest-mac.yml', 'latest-linux.yml', 'latest-linux-arm64.yml']) {
+        assert.throws(() => plan(tagTarget, { ...previous, [name]: 'version: 0.2.29\n' }), /tag 没动/)
+      }
+      assert.throws(() => plan(tagTarget, {}, '{}'), /tag 没动/)
+      assert.throws(() => plan(tagTarget, previous, null), /tag 没动/)
+      assert.throws(() => plan(tagTarget, previous, '{"badVersions":["0.2.29"]}'), /撤回/)
+      assert.throws(() => plan(tagTarget, previous, '{}', true), /Release/)
+      assert.throws(() => plan(tagTarget, { ...previous, 'latest.yml': '<html>maintenance</html>' }), /读回来看不懂/)
+    }
+    const newer = { ...previous, 'latest.yml': 'version: 1.0.0\n' }
+    assert.deepEqual(plan('', newer), { action: 'create' })
+    assert.deepEqual(plan(shippedSha, newer), { action: 'keep' })
+    assert.throws(() => plan(earlier, newer), /tag 没动/)
+    assert.deepEqual(plan(earlier, previous), { action: 'move', from: earlier })
+  }
 })
 
 function installerManifest(version, bytes) {

@@ -109,6 +109,25 @@ function assertSitesDiffer(localText, otherSiteText, name) {
   }
 }
 
+// 两次快照必须是真能读的文件。解析只为核对格式，工作流仍然比较原始字节。
+function checkExcludedFile(site, name, file) {
+  siteLabel(site)
+  try {
+    const text = fs.readFileSync(file, 'utf8')
+    if (name === 'latest.yml' || name === 'latest-mac.yml') {
+      parseLatestMetadata(text, name)
+      return
+    }
+    if (name === 'service-status.json' && Buffer.byteLength(text) <= 16 * 1024) {
+      const { badVersions } = parseCurrentStatus(text)
+      if (badVersions === undefined || Array.isArray(badVersions)) return
+    }
+  } catch {
+    // 远端响应和解析器附带的原文都不能写入工作流日志。
+  }
+  throw new PublishGuardError(`无法解析未发布站点 ${site} 的 ${name}，不能确认原件`)
+}
+
 function parseArguments(argv) {
   const options = {}
   for (let index = 0; index < argv.length; index += 2) {
@@ -121,6 +140,12 @@ function parseArguments(argv) {
 
 function main(argv) {
   const options = parseArguments(argv)
+  if (options.excluded !== undefined) {
+    if (!options.site || !options.name || Object.keys(options).length !== 3) {
+      throw new PublishGuardError('--excluded 只和 --site、--name 一起用')
+    }
+    return checkExcludedFile(options.site, options.name, options.excluded)
+  }
   if (!options.local || !options.name) {
     throw new PublishGuardError(`用法：publish-guard.cjs --local <file> --name <${UPDATE_MANIFEST_NAMES.join('|')}> [--live <file>] [--status <file>] [--site xm|api] [--other-site <file>]`)
   }

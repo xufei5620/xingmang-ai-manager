@@ -263,7 +263,8 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           release_exists=false
-          if [ -n "$existing" ] && [ "$existing" != "$SHIPPED_SHA" ]; then
+          # tag 不见了也要查 Release，不能把发过的版本重新占到另一个提交上。
+          if [ "$existing" != "$SHIPPED_SHA" ]; then
             # 列表没有这个版本时回空，和「查不了」分得开。这个作业有写权限，草稿也看得见：
             # 草稿只会出现在上过更新源之后的收尾那一步，算「发过」。
             if ! releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name'); then
@@ -279,7 +280,7 @@ jobs:
             local base=$1 directory=$2 where=$3 manifest code
             mkdir -p "$directory"
             for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-              code=$(curl --silent --show-error --max-time 60 --output "$directory/$manifest" \
+              code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$directory/$manifest" \
                 --write-out '%{http_code}' "$base/$manifest")
               case "$code" in
                 200) ;;
@@ -287,7 +288,7 @@ jobs:
                 *) echo "::error::读取${where}线上 $manifest 失败（HTTP $code），确认不了这个版本有没有发过；什么都没动"; exit 1 ;;
               esac
             done
-            code=$(curl --silent --show-error --max-time 30 --output "$directory/service-status.json" \
+            code=$(curl --silent --show-error --max-time 30 --max-filesize 16384 --output "$directory/service-status.json" \
               --write-out '%{http_code}' "$base/service-status.json")
             case "$code" in
               200) ;;
@@ -295,8 +296,9 @@ jobs:
               *) echo "::error::读取${where}线上 service-status.json 失败（HTTP $code），确认不了这个版本有没有被撤回；什么都没动"; exit 1 ;;
             esac
           }
+          # tag 是两站共用的。单发时也读另一站，只有所选站参与本次升级的版本高低判断。
           feeds=()
-          for site in $SITES; do
+          for site in xm api; do
             case "$site" in
               xm) where=''; flag='' ;;
               api) where=历史站; flag='api-' ;;
@@ -308,7 +310,7 @@ jobs:
             if [ -f "$live/service-status.json" ]; then feeds+=("--${flag}status" "$live/service-status.json"); fi
           done
           plan=$(node scripts/release-tag-plan.cjs --version "$version" --shipped "$SHIPPED_SHA" \
-            --tag-target "$existing" --release-exists "$release_exists" "${feeds[@]}")
+            --tag-target "$existing" --release-exists "$release_exists" --sites "$SITES" "${feeds[@]}")
           # 仍检查两站已发版本和撤回名单。存档不建、不挪 tag，也不展示放量计划。
           if [ "${ARCHIVE_ONLY:-}" = true ]; then
             if [ -n "$existing" ] && [ "$existing" != "$SHIPPED_SHA" ]; then
@@ -1649,7 +1651,7 @@ jobs:
             echo "$tag 不在了，已补建在本次出包的 $SHIPPED_SHA 上"
           fi
 
-      # 不能把读不到或 404 当成「没有变化」。只留原始字节供同一个作业比较，不打印文件内容。
+      # 维护页也可能两次都回 HTTP 200。两次都先解析，比较用原始字节，不打印文件内容。
       - name: Snapshot the excluded feed before the first upload
         id: protected
         env:
@@ -1671,6 +1673,7 @@ jobs:
             if [ "$code" != 200 ] || [ ! -s "$file" ]; then
               echo "::error::无法读取未发布站点 $site 的 $name（HTTP $code），不能确认原件"; exit 1
             fi
+            node scripts/publish-guard.cjs --site "$site" --excluded "$file" --name "$name"
             if [ "$PHASE" = after ] && ! cmp -s "$RUNNER_TEMP/excluded-$site-before-$name" "$file"; then
               echo "::error::未发布站点 $site 的 $name 内容发生变化，请立即核对"; exit 1
             fi
