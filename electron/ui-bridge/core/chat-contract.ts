@@ -1357,12 +1357,15 @@ export interface ChatStatusInput {
 
 export interface ChatMarkReadInput {
   readonly conversationId: string
+  /** 从该条状态原样带回，重新登录后旧标记失效。 */
+  readonly readSessionId: string
   /** 原样带回看到的那一版。期间又有回答时不清掉新提示。 */
   readonly answeredAt: string | null
 }
 
 export interface ChatConversationStatus {
   readonly conversationId: string
+  readonly readSessionId: string
   readonly providerId: string
   /** 只认该工具对这一条的占用证据。未知时不要显示占用标记。 */
   readonly nativeState: 'open' | 'closed' | 'unknown'
@@ -1397,6 +1400,14 @@ export interface ChatStatusSnapshot {
 type StatusRecord = ChatConversationStatus & Pick<ChatConversationSummary,
   'title' | 'updatedAt' | 'projectFolder' | 'lastMessagePreview' | 'runState' | 'lastStopReason' | 'hasPendingRequest'>
 
+/** 工具可以只报告结束，没有留下可以查看的回答。 */
+export function hasCompletedChatAnswer(message: ChatMessageRecord, changes?: ChatTurnFileChanges): boolean {
+  return message.role === 'assistant' && message.status === 'completed' && (
+    !!message.content.trim() || !!message.attachments?.length
+    || [message.fileChanges, changes].some(files => files?.turnId === message.turnId && files.items.length > 0)
+  )
+}
+
 function attentionKind(record: StatusRecord): NonNullable<ChatToolStatus['attention']>['kind'] | null {
   if (record.hasPendingRequest || record.runState === 'awaiting-answer') return 'pending'
   if (record.runState === 'running' || record.runState === 'stopping') return 'running'
@@ -1415,14 +1426,14 @@ export function buildChatStatus(
   const needle = query?.trim().toLowerCase()
   const items: ChatConversationStatus[] = []
   for (const record of [...records].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))) {
-    const { conversationId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread } = record
+    const { conversationId, readSessionId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread } = record
     const kind = attentionKind(record)
     const previous = attention.get(record.providerId)
     if (kind && (!previous || priority[kind] > priority[previous.kind])) attention.set(record.providerId, { conversationId, kind })
     if (providerId !== undefined && providerId !== record.providerId) continue
     if (needle && ![record.title, record.lastMessagePreview, record.projectFolder.displayName]
       .some(value => value?.toLowerCase().includes(needle))) continue
-    items.push({ conversationId, providerId: record.providerId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread })
+    items.push({ conversationId, providerId: record.providerId, readSessionId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread })
   }
   return { items, tools: installations.map(tool => ({ ...tool, attention: attention.get(tool.providerId) ?? null })) }
 }
