@@ -268,6 +268,25 @@ describe('createNativeChatStream', () => {
     expect(stream.messages().filter(message => message.role !== 'system')).toEqual([userMessage])
   })
 
+  it.each(['text', 'reasoning'] as const)('preserves %s spacing across flushes without counting whitespace alone as progress', channel => {
+    const { stream, delta, events } = fixture()
+    delta('\n', channel)
+    vi.advanceTimersByTime(50)
+    delta('  ', channel)
+    expect(stream.hasProgress()).toBe(false)
+    delta('第一行', channel)
+    expect(stream.hasProgress()).toBe(true)
+    delta('\n  ', channel)
+    vi.advanceTimersByTime(50)
+    delta('第二行', channel)
+    delta(' ', channel)
+    stream.finish(disconnected)
+    const text = '\n  第一行\n  第二行 '
+    expect(stream.messages()[1].content).toBe(text)
+    expect(events.filter(e => e.type === 'message-delta' || e.type === 'reasoning-delta').map(e => e.delta).join('')).toBe(text)
+    expect(events.at(-1)).toMatchObject({ type: 'turn-failed', hasProgress: true })
+  })
+
   it('preserves final-only text and actual Codex usage while excluding unreported subagents', () => {
     const { stream, events } = fixture()
     expect(stream.usage()).toEqual({ status: 'unknown', reason: 'before-first-reply' })

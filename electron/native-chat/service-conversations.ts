@@ -74,7 +74,10 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
   const quota = r.receipts.at(-1)?.quota
   const last = room.messages.at(-1)
-  const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true)
+  // A completed step may carry progress across a page boundary. It is not
+  // itself a stop, and may belong to a different turn in the native tool.
+  const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true
+    && (last.status === 'failed' || last.status === 'stopped'))
   const expected = lastStopHasProgress && quota?.failure.code === 'INSUFFICIENT_BALANCE'
     ? 'MODEL_TEMPORARILY_UNAVAILABLE' : quota?.failure.code
   // Only the live stream and a matched receipt supply requestSent. A tool's

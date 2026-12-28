@@ -293,6 +293,10 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
       if (!closing && (end.kind !== 'completed' || changes.size > 0)) {
         closing = push('end', 'assistant', '', at ?? last?.createdAt ?? new Date(0).toISOString())
       }
+      // 整轮标成完成却只留下步骤时，切页前记下这轮没有正文。单看末页的一步，
+      // 分不出之前是否已给过答复。是否真的中断仍要由同一轮的拒绝记录确认。
+      const tail = closing ?? last
+      if (end.kind === 'completed' && hasProgress && tail && !closing?.content) tail.hasProgress = true
       if (closing) {
         if (changes.size > 0) {
           const items = [...changes.values()]

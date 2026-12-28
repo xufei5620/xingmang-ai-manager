@@ -195,6 +195,20 @@ describe('claude loopback-gateway', () => {
     expect(failure).toMatchObject({ code, statusCode: status, retryable: code === 'MODEL_TEMPORARILY_UNAVAILABLE' })
   })
 
+  it.each(['用户额度不足, 剩余额度: 0', '预扣费额度失败, 剩余额度: 0'])(
+    'recognizes the code-free Claude error envelope without exposing the wallet detail: %s', message => {
+      const body = { type: 'error', error: { type: 'new_api_error', message } }
+      const failure = classifyUpstreamError(403, body, '', [], { siteId: 'xm' })
+      expect(failure).toMatchObject({ code: 'INSUFFICIENT_BALANCE', retryable: false })
+      expect(failure.message).toContain('充值')
+      expect(JSON.stringify(failure)).not.toContain('剩余额度')
+      for (const type of ['upstream_error', 'subscription_quota_exceeded', 'pre_consume_token_quota_failed']) {
+        expect(classifyUpstreamError(403, { ...body, type }, '', [], { siteId: 'xm' }).code)
+          .toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+      }
+    },
+  )
+
   it('keeps a message refusal separate from auxiliary requests and forgets it on a later successful message', async () => {
     const turnGate = createLoopbackTurnGate()
     turnGate.openTurn('empty-result')

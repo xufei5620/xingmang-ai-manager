@@ -559,8 +559,12 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     adapter.subscribe((event) => events.push(event))
     const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
     const billing = { type: 'billing_error', message: 'insufficient balance' }
-    for (const [site, status, error, code, actionHint] of [
+    for (const [site, status, error, code, actionHint, outerType] of [
       ['api', 403, billing, 'INSUFFICIENT_BALANCE', 'topup'],
+      ['xm', 403, { type: 'new_api_error', message: '用户额度不足, 剩余额度: private-detail' }, 'INSUFFICIENT_BALANCE', 'topup', 'error'],
+      ['xm', 403, { type: 'new_api_error', message: '预扣费额度失败, 剩余额度: 0' }, 'INSUFFICIENT_BALANCE', 'topup', 'error'],
+      ['xm', 403, { type: 'subscription_quota_exceeded', code: 'insufficient_user_quota', message: '用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry', 'error'],
+      ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry', 'API_KEY_QUOTA_EXHAUSTED'],
       ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'API key 额度已用完' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['xm', 403, { code: 'pre_consume_token_quota_failed', message: '用户额度不足, 剩余额度: 0' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['xm', 403, billing, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
@@ -572,7 +576,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       ['api', 403, { code: 'API_KEY_EXPIRED', message: 'private-detail' }, 'TOOL_NOT_CONFIGURED', 'retry'],
     ] as const) {
       siteId = site
-      fetchImpl.mockResolvedValueOnce(Response.json({ error }, { status }))
+      fetchImpl.mockResolvedValueOnce(Response.json({ type: outerType, error }, { status }))
       const requestId = `quota-${code}-${fetchImpl.mock.calls.length}`
       await adapter.sendMessage({ nativeSessionId, requestId, permissionMode: 'ask', text: 'hi' })
       await vi.waitFor(() => expect(events.at(-1)).toMatchObject({
@@ -584,7 +588,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       if (error.message.includes('no active subscription')) expect(last.error.customerMessage).toContain('没有生效的订阅')
     }
     expect(JSON.stringify(events)).not.toMatch(/insufficient balance|private-detail/)
-    expect(fetchImpl).toHaveBeenCalledTimes(10)
+    expect(fetchImpl).toHaveBeenCalledTimes(14)
   })
 
   it('checks an empty Claude success against the refused message but keeps a real answer', async () => {

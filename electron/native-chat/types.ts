@@ -1110,7 +1110,12 @@ function confirmsWalletRefusal(
   if (typeof source !== 'object' || Array.isArray(source)) return false
   const { code, message, type } = source as Record<string, unknown>
   if (typeof message !== 'string') return false
-  if (typeof type === 'string' && type !== code && classifyRelayQuotaFailure(403, type)) return false
+  // A second error type can refer to a key or subscription even when the
+  // nested code and message agree. Only accept the site's own envelope.
+  const siteType = site === 'xm' ? 'new_api_error' : 'billing_error'
+  for (const value of [type, outer.type]) {
+    if (value != null && value !== 'error' && value !== siteType && value !== code) return false
+  }
   if (source !== outer) {
     if (outer.code != null && outer.code !== code) return false
     // A gateway record can repeat the exact detail it extracted from this same envelope.
@@ -1124,9 +1129,13 @@ function confirmsWalletRefusal(
   }
   if (status !== 403) return false
   if (site === 'api') return code === 'INSUFFICIENT_BALANCE' && /^insufficient account balance$/i.test(message.trim())
-  return code === 'insufficient_user_quota' && type !== 'billing_error'
-    && /^(?:用户额度不足|预扣费额度失败|user quota is not enough)(?:$|[,，:：\s])/i.test(message.trim())
-    && !/token quota|令牌额度|密钥额度|api key|subscription|订阅/i.test(message)
+  if (/token[_ ]quota|TokenStatusExhausted|令牌|密钥|api[_ ]key|subscription|订阅|insufficient_quota/i.test(message)) return false
+  // The Claude envelope drops the new-api code. Its type must be on the
+  // refusal itself, and only the two original wallet messages qualify.
+  const original = /^(?:用户额度不足|预扣费额度失败)(?:$|[,，:：\s])/.test(message.trim())
+  if (code == null) return type === 'new_api_error' && original
+  return code === 'insufficient_user_quota'
+    && (original || /^user quota is not enough(?:$|[,，:：\s])/i.test(message.trim()))
 }
 
 // A relay can forward the model provider's own billing error verbatim. Only the
@@ -1161,8 +1170,9 @@ export function classifyChatQuotaError(
   // new-api also uses insufficient_user_quota for a subscription. Its own
   // subscription wording is actionable unless a wallet refusal contradicts it.
   if (kind === 'balance' || classifySub2apiBillingFailure(payload) === 'balance') {
-    if (subscription && !/用户额度不足|预扣费额度失败|user quota is not enough|insufficient[_ ](?:account )?balance/i.test(text)) {
-      return 'SUBSCRIPTION_LIMIT'
+    if (subscription) {
+      return /用户额度不足|预扣费额度失败|user quota is not enough|insufficient[_ ](?:account )?balance/i.test(text)
+        ? unavailable : 'SUBSCRIPTION_LIMIT'
     }
     return confirmsWalletRefusal(context?.siteId, statusCode, payload) ? wallet : unavailable
   }

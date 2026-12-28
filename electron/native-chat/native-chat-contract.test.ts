@@ -144,6 +144,13 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     ['api', 403, { type: 'API_KEY_QUOTA_EXHAUSTED', code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }],
     ['xm', 403, { type: 'pre_consume_token_quota_failed', code: 'insufficient_user_quota', message: '用户额度不足' }],
     ['xm', 403, { code: 'insufficient_user_quota', message: '用户额度不足, token quota is not enough' }],
+    ['xm', 403, { code: 'insufficient_user_quota', message: '用户额度不足, API_KEY_QUOTA_EXHAUSTED' }],
+    ['xm', 403, { code: 'insufficient_user_quota', message: '预扣费额度失败, pre_consume_token_quota_failed' }],
+    ['xm', 403, { type: 'new_api_error', message: '用户额度不足, 来自上游' }],
+    ['xm', 403, { type: 'new_api_error', code: 'insufficient_quota', message: '用户额度不足' }],
+    ['xm', 403, { type: 'new_api_error', message: 'user quota is not enough' }],
+    ['xm', 403, { type: 'new_api_error', message: '用户额度不足, 订阅额度不足' }],
+    ['xm', 403, { type: 'new_api_error', message: '预扣费额度失败, API_KEY_QUOTA_EXHAUSTED' }],
     ['xm', 403, { code: 'insufficient_user_quota', message: '用户额度不足, 订阅额度不足' }],
     ['xm', 403, { message: '用户额度不足, 剩余额度: 0' }],
     ['api', 403, { message: 'Insufficient account balance' }],
@@ -193,6 +200,39 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(key.customerMessage).toContain('改额度')
     const subscription = mapErrorToNativeChatError({ statusCode: 403, error: { message: '订阅额度已用完' } }, { quotaContext: { siteId: 'xm' } })
     expect(subscription.customerMessage).toContain('订阅额度已用完')
+  })
+
+  it.each(['用户额度不足, 剩余额度: 0', '预扣费额度失败, 剩余额度: 0'])(
+    'recognizes the typed Claude wallet refusal without a code only on the matching site and status: %s', message => {
+      const reply = { type: 'error', error: { type: 'new_api_error', message } }
+      const quotaContext = { siteId: 'xm' } as const
+      const failure = mapErrorToNativeChatError({ statusCode: 403, ...reply }, { quotaContext })
+      expect(failure).toMatchObject({ code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' })
+      expect(mapErrorToNativeChatError(failure)).toEqual(failure)
+      for (const [statusCode, context] of [
+        [403, undefined], [403, { siteId: 'api' }], [403, { ...quotaContext, hasBalance: true }],
+        [200, quotaContext], [401, quotaContext], [429, quotaContext], [undefined, quotaContext],
+      ] as const) {
+        expect(mapErrorToNativeChatError({ statusCode, ...reply }, { quotaContext: context })).toMatchObject({
+          code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry',
+        })
+      }
+    },
+  )
+
+  it.each([
+    ['xm', 'insufficient_user_quota', '用户额度不足', 'pre_consume_token_quota_failed'],
+    ['api', 'INSUFFICIENT_BALANCE', 'Insufficient account balance', 'API_KEY_QUOTA_EXHAUSTED'],
+  ] as const)('rejects contradictory inner and outer quota types on %s', (siteId, code, message, keyType) => {
+    for (const type of [keyType, 'subscription_quota_exceeded']) {
+      for (const reply of [
+        { type, error: { code, message } },
+        { type: 'error', error: { code, message, type } },
+      ]) {
+        const failure = mapErrorToNativeChatError({ statusCode: 403, ...reply }, { quotaContext: { siteId } })
+        expect(failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
+      }
+    }
   })
 
   it('does not lose conflicting origin evidence outside a nested error', () => {

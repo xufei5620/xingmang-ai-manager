@@ -73,11 +73,13 @@ function withQuotaFailures(
   const receipts = record.receipts.flatMap(({ quota, turnId }) => quota ? [{ quota, turnId }] : [])
   if (!receipts.length || !messages.length) return messages
   const last = new Map<string, number>()
+  const answered = new Set<string>()
   const targets = new Map<string, ChatMessageRecord[]>()
   for (const [index, message] of messages.entries()) {
     const { turnId, role, content } = message
     const first = !last.has(turnId)
     last.set(turnId, index)
+    if (role === 'assistant' && content.trim()) answered.add(turnId)
     if (record.providerId === 'codex' ? !first : role !== 'user') continue
     const digest = quotaFingerprint(record.conversationId, record.providerId === 'codex' ? turnId : content)
     const list = targets.get(digest) ?? []
@@ -106,7 +108,12 @@ function withQuotaFailures(
     // The transcript marks the ending before pagination. Work seen there may
     // never have reached the live stream. A later refusal cannot undo it.
     const { requestSent } = receipt.quota
-    const hasProgress = receipt.quota.hasProgress || message.hasProgress === true
+    // A completed step is not a completed answer. If the question is on an
+    // earlier page, only the whole-turn marker can rule out an earlier answer.
+    const wholeTurn = !from || messages[0].turnId !== message.turnId || messages[0].role === 'user'
+    const workOnly = record.providerId === 'codex' && message.status === 'completed' && !answered.has(message.turnId)
+      && (message.hasProgress === true || (wholeTurn && !!(message.activity || message.fileChanges)))
+    const hasProgress = receipt.quota.hasProgress || message.hasProgress === true || workOnly
     const restored = hasProgress && stored.code === 'INSUFFICIENT_BALANCE'
       ? failure('MODEL_TEMPORARILY_UNAVAILABLE') : toChatUiError(stored)
     const end = {
@@ -115,7 +122,7 @@ function withQuotaFailures(
     }
     // A provider may have saved just the question. Give the notice its own
     // local ID, never change the question, a completed answer or an individual step.
-    if (message.role === 'user') return [message, {
+    if (message.role === 'user' || workOnly) return [message, {
       messageId: receipt.turnId + '-failure', turnId: message.turnId, role: 'system', createdAt: message.createdAt,
       content: restored.customerMessage, ...end,
     }]

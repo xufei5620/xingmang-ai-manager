@@ -6,6 +6,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatGuard } from '../guard'
 import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
+import { account, cleanUpServices, fixture as chatFixture } from '../service.test-support'
+import { take } from '../service-scope'
 import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatAdapterEvent, type NativeChatGuardEvent, type NativeChatQuotaContext } from '../types'
 import {
   CODEX_PERMISSION_BOUNDARIES,
@@ -100,6 +102,7 @@ function makeAdapterForScenario(options: {
 }
 
 afterEach(async () => {
+  await cleanUpServices()
   await Promise.all(
     openServers.splice(0).map((s) => new Promise<void>((resolve) => s.close(() => resolve()))),
   )
@@ -1173,6 +1176,54 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     } finally {
       await guard.close()
     }
+  })
+
+  it.each([
+    ['xm', 'a newline', { streamDeltas: [{ channel: 'text', delta: '\n' }] }, false],
+    ['api', 'a space', { streamDeltas: [{ channel: 'text', delta: ' ' }] }, false],
+    ['xm', 'a blank final answer', { streamDeltas: [], finalMessage: ' \t\n' }, false],
+    ['api', 'blank reasoning', { streamDeltas: [{ channel: 'reasoning', delta: '　\n' }] }, false],
+    ['xm', 'a command then a blank answer', { streamDeltas: [], emitActionItem: true, finalMessage: ' ' }, true],
+    ['api', 'actual reasoning', { streamDeltas: [{ channel: 'reasoning', delta: '已分析' }] }, true],
+    ['xm', 'a partial reply', { streamDeltas: [{ channel: 'text', delta: '第一步' }], failTurnError: { message: 'failed' } }, true],
+  ] as const)('reports the %s wallet refusal to the chat service according to progress after %s', async (siteId, _name, scenario, hasProgress) => {
+    let hits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      hits++
+      res.writeHead(403, { 'content-type': 'application/json' })
+      const error = siteId === 'xm'
+        ? { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }
+        : { type: 'billing_error', message: 'insufficient balance' }
+      res.end(JSON.stringify({ error }))
+    })
+    const f = chatFixture({}, {
+      listAccountModels: async () => ['gpt-5'],
+      createRuntime: ({ lease }) => {
+        const { adapter } = makeAdapterForScenario({
+          upstreamBaseUrl, getQuotaContext: () => ({ siteId: lease.siteId }),
+          scenario: { ...scenario, hitGatewayOnTurn: true },
+        })
+        return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => hits > 0, getSensitiveValues: () => [] }
+      },
+    })
+    if (siteId !== account.siteId) await f.switchTo({ ...account, siteId })
+    const id = await f.create()
+    const receipt = take(await f.send(id))
+    await f.idle()
+    const error = hasProgress
+      ? { code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' }
+      : { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' }
+    expect(f.events.filter(event => event.type === 'turn-failed' || event.type === 'turn-completed')).toMatchObject([
+      { type: 'turn-failed', error, hasProgress, requestSent: true },
+    ])
+    const detail = await f.read(id)
+    expect(detail).toMatchObject({
+      runState: 'failed', lastStopHasProgress: hasProgress, lastStopRequestSent: true,
+      lastStopReason: hasProgress ? null : 'insufficient-balance',
+    })
+    expect(detail.messages.at(-1)).toMatchObject({ status: 'failed', failure: error, hasProgress, requestSent: true })
+    expect(take(await f.send(id))).toEqual(receipt)
+    expect(hits).toBe(1)
   })
 
   it.each([

@@ -1,3 +1,5 @@
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ChatMessageRecord } from '../ui-bridge/core/chat-contract'
@@ -47,6 +49,18 @@ function history(messages: readonly HistoryMessageRecord[]): NativeChatHistory {
       incomplete: false, title: null, modelId: null, updatedAt: null,
     } }
   }
+}
+
+function completedWithStep(id: string, answer?: 'before' | 'after') {
+  const step = { type: 'commandExecution', id: 'step', status: 'completed', aggregatedOutput: '已检查' }
+  const reply = { type: 'agentMessage', id: 'a', text: '已经做完' }
+  return readCodexTurn({
+    id, status: 'completed', startedAt: 1_700_000_000,
+    items: [
+      { type: 'userMessage', id: 'u', content: [{ type: 'text', text: words }] },
+      ...(answer === 'before' ? [reply] : []), step, ...(answer === 'after' ? [reply] : []),
+    ],
+  }, scope).messages
 }
 
 describe('verified chat failures after restarting the service', () => {
@@ -120,6 +134,72 @@ describe('verified chat failures after restarting the service', () => {
     expect(take(await again.listConversations()).items).toMatchObject([summary])
     expect(take(await again.sendMessage(input))).toEqual(receipt)
     expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the interruption after a completed Codex step without an answer, even across pages', async () => {
+    const f = fixture({ defaultScript: {
+      turnId: 'alpha', deltas: [], emitTurnFailed: balance,
+      actions: [{ actionId: 'step', actionType: 'commandExecution', title: '检查文件', status: 'completed' }],
+    } })
+    const conversationId = await f.create()
+    const input = { ...f.input(conversationId), text: words }
+    const receipt = take(await f.chat.sendMessage(input))
+    await f.idle()
+    const live = await f.read(conversationId)
+    const failure = {
+      role: 'system', status: 'failed', failure: toChatUiError(unavailable), hasProgress: true, requestSent: true,
+    }
+    expect(live.messages.at(-1)).toMatchObject(failure)
+    await f.chat.dispose()
+    const messages = completedWithStep('alpha')
+    expect(messages).toMatchObject([
+      { role: 'user', content: words }, { role: 'tool', status: 'completed', activity: { status: 'completed', output: '已检查' } },
+    ])
+    const again = f.build({ history: history(messages) })
+    const opened = take(await again.getConversation({ conversationId, limit: 1 }))
+    const summary = { runState: 'failed', lastStopReason: null, lastStopHasProgress: true, lastStopRequestSent: true }
+    expect(opened.messages).toMatchObject([{ ...failure, turnId: 'alpha' }])
+    expect(opened).toMatchObject(summary)
+    expect(take(await again.listConversations()).items).toMatchObject([summary])
+    const earlier = take(await again.getConversation({ conversationId, beforeMessageId: opened.messages[0].messageId }))
+    expect(earlier.messages).toEqual(messages)
+    const all = take(await again.getConversation({ conversationId }))
+    expect(all.messages).toEqual([...messages, ...opened.messages])
+    // The window has its own JSX type check. Use its actual stop and action policy here.
+    const page = path.join(__dirname, '../../xingmang/panels/pages/conversation')
+    const { buildTurn } = await import(/* @vite-ignore */ pathToFileURL(path.join(page, 'transcript.ts')).href)
+    const { describeStop } = await import(/* @vite-ignore */ pathToFileURL(path.join(page, 'stop-notice.ts')).href)
+    const turn = buildTurn({ turnId: 'alpha', messages: all.messages }, { active: false, lastStop: all })
+    expect(turn.finishedAt).toBeUndefined()
+    expect(describeStop({ ...turn.stop, providerName: 'Codex' })).toMatchObject({
+      title: '回答已中断', actions: [{ id: 'continue', label: '继续' }],
+    })
+    const plain = messages.map(({ hasProgress: _progress, ...message }) => message)
+    const next = codex('beta', 'completed')
+    const later = f.build({ history: history([...plain, ...next]) })
+    const detail = take(await later.getConversation({ conversationId }))
+    expect(detail.messages).toMatchObject([...plain, { ...failure, turnId: 'alpha' }, ...next])
+    expect(detail.runState).toBe('idle')
+    expect(take(await again.sendMessage(input))).toEqual(receipt)
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it('leaves a real Codex answer and an unrelated turn alone even if only the last step is on the page', async () => {
+    const f = fixture({ defaultScript: { turnId: 'alpha', deltas: [], emitTurnFailed: unavailable } })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    await f.chat.dispose()
+    for (const messages of [
+      completedWithStep('alpha', 'before'), completedWithStep('alpha', 'after'), completedWithStep('elsewhere'),
+    ]) {
+      const again = f.build({ history: history(messages) })
+      const opened = take(await again.getConversation({ conversationId, limit: 1 }))
+      expect(opened).toMatchObject({ runState: 'idle', lastStopReason: null, lastStopHasProgress: false })
+      expect(opened.messages).toEqual(messages.slice(-1))
+      const earlier = take(await again.getConversation({ conversationId, beforeMessageId: opened.messages[0].messageId }))
+      expect([...earlier.messages, ...opened.messages]).toEqual(messages)
+    }
   })
 
   it('keeps older failures on their own turns across pages and never marks a later success', async () => {
