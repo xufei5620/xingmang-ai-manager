@@ -50,6 +50,15 @@ export async function readKeptJson<T>(file: string, format: KeptJsonFormat<T>): 
   return latest.state === 'missing' && previous.state === 'missing' ? latest : { state: 'damaged' }
 }
 
+/** 占用解除前，原件或备份可能已被修复或换走。每次改名、替换前都要核对读过的那一份。 */
+function assertSameSource(file: string, label: string, before: fs.BigIntStats | undefined): void {
+  const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
+  if (!before || !current || !current.isFile() || current.nlink !== 1n || current.dev !== before.dev || current.ino !== before.ino
+    || current.size !== before.size || current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs) {
+    throw new Error(`${label}没有存上`)
+  }
+}
+
 /** 坏了的那份改个名字留在原处，客服还能帮着看，不会被新内容盖掉。 */
 function setAside(file: string, label: string, before: fs.BigIntStats | undefined, assertCurrent: () => void): void {
   const parsed = path.parse(file)
@@ -57,11 +66,8 @@ function setAside(file: string, label: string, before: fs.BigIntStats | undefine
   renameWithTransientRetrySync(file, target, () => {
     assertCurrent()
     assertRecoveryPath(file)
-    // 占用解除前，原文件可能已经修好或被换走，不能把新文件当作坏的挪走。
-    const current = fs.lstatSync(file, { bigint: true })
-    if (!before || !current.isFile() || current.nlink !== 1n || current.dev !== before.dev || current.ino !== before.ino
-      || current.size !== before.size || current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs
-      || localPathPresentSync(target)) throw new Error(`${label}没有存上`)
+    assertSameSource(file, label, before)
+    if (localPathPresentSync(target)) throw new Error(`${label}没有存上`)
   })
 }
 
@@ -81,15 +87,26 @@ export async function writeKeptJson<T>(
   if (present === text) return
   const reading = typeof present === 'string' ? format.read(present) : present
   if (reading.state === 'newer-version') throw new Error(`${format.label}是更新的版本存的`)
-  if (reading.state === 'ready' && typeof present === 'string') {
-    await writeAtomicSafeUtf8File(backupPath(file), present, format.label, { beforeReplace: assertCurrent })
-  } else if (reading.state === 'damaged') {
-    setAside(file, format.label, before, assertCurrent)
+
+  // 读到可用的主文件时不会读备份。写入前两份都要确认版本，确认完才允许挪动任何一份。
+  const backup = backupPath(file)
+  const backupBefore = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false })
+  const previous = await readOne(backup, format)
+  if (previous.state === 'newer-version') throw new Error(`${format.label}是更新的版本存的`)
+
+  function replace(target: string, content: string, state: 'ready' | 'damaged' | 'missing', snapshot: fs.BigIntStats | undefined) {
+    if (state === 'damaged') setAside(target, format.label, snapshot, assertCurrent)
+    return writeAtomicSafeUtf8File(target, content, format.label, {
+      beforeReplace() {
+        assertCurrent()
+        if (state === 'ready') assertSameSource(target, format.label, snapshot)
+        else if (localPathPresentSync(target)) throw new Error(`${format.label}没有存上`)
+      },
+    })
   }
-  await writeAtomicSafeUtf8File(file, text, format.label, {
-    beforeReplace() {
-      assertCurrent()
-      if (reading.state !== 'ready' && localPathPresentSync(file)) throw new Error(`${format.label}没有存上`)
-    },
-  })
+
+  if (reading.state === 'ready' && typeof present === 'string') {
+    await replace(backup, present, previous.state, backupBefore)
+  }
+  await replace(file, text, reading.state, before)
 }

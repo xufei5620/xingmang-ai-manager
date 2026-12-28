@@ -9,6 +9,7 @@ import { readKeptJson, writeKeptJson } from './kept-json-file'
 
 const format = { ...promptsFormat, maximumBytes: 128 }
 const empty: StoredPrompts = { version: 1, favorites: [], own: [] }
+const withFavorite: StoredPrompts = { ...empty, favorites: ['food-cream-cake'] }
 const previous = JSON.stringify(empty)
 const tooLarge = 'x'.repeat(format.maximumBytes + 1)
 
@@ -65,6 +66,73 @@ describe('kept JSON recovery', () => {
     fs.writeFileSync(file + '.bak', '{"version":2}')
     expect(await readKeptJson(file, format)).toMatchObject({ state: 'newer-version' })
     expect(fs.readFileSync(file + '.bak', 'utf8')).toBe('{"version":2}')
+  })
+
+  it.each([
+    { primary: 'missing', original: undefined, backup: '{' },
+    { primary: 'damaged', original: '[', backup: tooLarge },
+    { primary: 'ready', original: previous, backup: '{"version":1}' },
+  ])('preserves damaged copies across two saves with a $primary primary', async ({ primary, original, backup }) => {
+    if (original !== undefined) fs.writeFileSync(file, original)
+    fs.writeFileSync(file + '.bak', backup)
+    await writeKeptJson(file, withFavorite, format, () => {})
+    await writeKeptJson(file, empty, format, () => {})
+
+    const saved = fs.readdirSync(directory).filter((name) => name.includes('.damaged-'))
+      .map((name) => fs.readFileSync(path.join(directory, name), 'utf8'))
+    expect(saved.sort()).toEqual(primary === 'damaged' ? [original, backup].sort() : [backup])
+    expect(fs.readFileSync(file, 'utf8')).toBe(previous)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(JSON.stringify(withFavorite))
+  })
+
+  it('keeps damaged backup bytes intact even when they are not valid UTF-8', async () => {
+    await fc.assert(fc.asyncProperty(fc.uint8Array({ maxLength: 256 }), async (bytes) => {
+      const folder = fs.mkdtempSync(path.join(directory, 'case-'))
+      const target = path.join(folder, 'prompts.json')
+      const damaged = Buffer.from([0xff, ...bytes])
+      fs.writeFileSync(target, previous)
+      fs.writeFileSync(target + '.bak', damaged)
+      await writeKeptJson(target, withFavorite, format, () => {})
+      const kept = fs.readdirSync(folder).filter((name) => name.startsWith('prompts.json.damaged-') && name.endsWith('.bak'))
+      expect(kept).toHaveLength(1)
+      expect(fs.readFileSync(path.join(folder, kept[0]))).toEqual(damaged)
+    }), { numRuns: 12 })
+  })
+
+  it.each([previous, '{', undefined])('refuses a direct write over a newer backup with primary %s', async (original) => {
+    if (original !== undefined) fs.writeFileSync(file, original)
+    const newer = '{"version":2}'
+    fs.writeFileSync(file + '.bak', newer)
+    await expect(writeKeptJson(file, withFavorite, format, () => {})).rejects.toThrow('更新的版本存的')
+    expect(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined).toBe(original)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(newer)
+  })
+
+  it.each([previous, '{', undefined])('does not overwrite a backup replaced during a retry, starting with %s', async (backup) => {
+    fs.writeFileSync(file, previous)
+    if (backup !== undefined) fs.writeFileSync(file + '.bak', backup)
+    const rename = vi.spyOn(fs.promises, 'rename').mockImplementationOnce(async () => {
+      fs.writeFileSync(file + '.bak', '{"version":3}')
+      throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+    })
+    await expect(writeKeptJson(file, withFavorite, format, () => {})).rejects.toThrow('没有存上')
+    expect(rename).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(file, 'utf8')).toBe(previous)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe('{"version":3}')
+  })
+
+  it('stops before moving either copy if the backup cannot be read', async () => {
+    fs.writeFileSync(file, '[')
+    fs.writeFileSync(file + '.bak', previous)
+    const denied = Object.assign(new Error('denied'), { code: 'EACCES' })
+    const open = fs.promises.open.bind(fs.promises)
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...parameters) => {
+      if (parameters[0] === file + '.bak') throw denied
+      return open(...parameters)
+    })
+    await expect(writeKeptJson(file, withFavorite, format, () => {})).rejects.toBe(denied)
+    expect(fs.readFileSync(file, 'utf8')).toBe('[')
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(previous)
   })
 
   it('preserves a replacement saved after the damaged file was moved', async () => {
