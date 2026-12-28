@@ -85,7 +85,14 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
     setEditTool(tool)
     setSection('edit')
   }
-  const promptList: PromptListProps = { prompts, onFavorite: ({ id }, favorite) => setPrompts(prompts.map((item) => item.id === id ? { ...item, favorite } : item)) }
+  const promptList: PromptListProps = {
+    prompts,
+    onFavorite: ({ id }, favorite) => setPrompts((current) => current.map((item) => item.id === id ? { ...item, favorite } : item)),
+    onDeletePrompt(prompt) {
+      setPrompts((current) => current.filter(({ id }) => id !== prompt.id))
+      notify({ text: '已删除提示词', actionLabel: '撤销', onAction: () => setPrompts((current) => [prompt, ...current]) })
+    },
+  }
   const [unresolved, setUnresolved] = useState(Boolean(screen.unresolved))
   /** 演示里不真的发，只让点了几次看得出来。 */
   function submitted() {
@@ -122,7 +129,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         assistantOpen={assistantOpen}
         onAssistantToggle={setAssistantOpen}
         assistant={promptList}
-        onSavePrompt={(text) => { setPrompts([{ id: `own-${prompts.length}`, category: '我的', title: text.slice(0, 16), text, favorite: true }, ...prompts]); notify({ text: '已存进我的收藏' }) }}
+        onSavePrompt={(text) => { setPrompts([{ id: crypto.randomUUID(), origin: 'mine', category: '我的', title: text.slice(0, 16), text, favorite: true }, ...prompts]); notify({ text: '已存进我的收藏' }) }}
         onRetrySave={notYet}
         onRename={(name) => setBoards((current) => current.map((item) => item.id === boardId ? { ...item, name } : item))}
         onDuplicate={notYet}

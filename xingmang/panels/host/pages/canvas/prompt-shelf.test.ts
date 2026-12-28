@@ -19,8 +19,9 @@ function setup() {
   }
   const toasts: ToastMessage[] = []
   let state: PromptShelfState = { prompts: [] }
-  const shelf = createPromptShelf({ api: () => service as unknown as CanvasApi, changed: (next) => { state = next }, notify: (message) => toasts.push(message) })
-  return { service, toasts, shelf, read: () => state, favorites: () => state.prompts.filter(({ favorite }) => favorite).map(({ promptId }) => promptId) }
+  let current = service
+  const shelf = createPromptShelf({ api: () => current as unknown as CanvasApi, changed: (next) => { state = next }, notify: (message) => toasts.push(message) })
+  return { service, toasts, shelf, reconnect: () => { current = { ...service } }, read: () => state, favorites: () => state.prompts.filter(({ favorite }) => favorite).map(({ promptId }) => promptId) }
 }
 
 describe('prompt shelf', () => {
@@ -43,15 +44,90 @@ describe('prompt shelf', () => {
     expect(favorites()).toContain(cake.promptId)
   })
 
-  it('deletes an own prompt and brings it back with undo', async () => {
-    const { service, shelf, toasts, favorites } = setup()
+  it('never deletes saved words through a favorite change', async () => {
+    const { service, shelf, read } = setup()
     await shelf.load()
     await shelf.setFavorite(mine.promptId, false)
+    expect(service.deletePrompt).not.toHaveBeenCalled()
+    expect(service.setPromptFavorite).not.toHaveBeenCalled()
+    expect(read().prompts).toEqual([mine, cake])
+  })
+
+  it('deletes only an own prompt and brings it back with undo even after reloading', async () => {
+    const { service, shelf, toasts, favorites, read } = setup()
+    await shelf.load()
+    await shelf.remove(cake.promptId)
+    await Promise.all([shelf.remove(mine.promptId), shelf.remove(mine.promptId)])
+    expect(service.deletePrompt).toHaveBeenCalledTimes(1)
     expect(service.deletePrompt).toHaveBeenCalledWith({ promptId: mine.promptId })
-    expect(toasts[0]).toMatchObject({ text: '已从我的收藏删除', actionLabel: '撤销' })
+    expect(read().prompts).toEqual([cake])
+    expect(toasts[0]).toMatchObject({ text: '已删除提示词', actionLabel: '撤销' })
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [cake] })
+    await shelf.load()
     toasts[0].onAction?.()
     await vi.waitFor(() => expect(favorites()).toEqual(['own-2']))
     expect(service.savePrompt).toHaveBeenCalledWith({ title: '橙香', text: '橙香，夏日', category: '我的' })
+    expect(read().prompts).toEqual([{ ...mine, promptId: 'own-2' }, cake])
+  })
+
+  it('keeps saved words in view on a failed deletion and offers a retry on a failed undo', async () => {
+    const { service, shelf, toasts, read } = setup()
+    await shelf.load()
+    service.deletePrompt.mockResolvedValueOnce(refused)
+    await shelf.remove(mine.promptId)
+    expect(read().prompts).toEqual([mine, cake])
+    expect(toasts[0]).toEqual({ text: '没有存上' })
+    await shelf.remove(mine.promptId)
+    service.savePrompt.mockResolvedValueOnce(refused)
+    toasts[1].onAction?.()
+    await vi.waitFor(() => expect(toasts[2]).toMatchObject({ text: '没有存上', actionLabel: '重试' }))
+    toasts[2].onAction?.()
+    await vi.waitFor(() => expect(read().prompts).toEqual([{ ...mine, promptId: 'own-2' }, cake]))
+  })
+
+  it('brings back both texts if the second undo notice replaced the first', async () => {
+    const { service, shelf, toasts, read } = setup()
+    const other = { ...mine, promptId: 'other', title: '长文', text: '夏'.repeat(8000) }
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [mine, other, cake] })
+    service.savePrompt.mockResolvedValueOnce({ ok: true, data: { ...mine, promptId: 'again' } })
+    await shelf.load()
+    await shelf.remove(mine.promptId)
+    const dismissFirst = toasts[0].until?.(vi.fn())
+    await shelf.remove(other.promptId)
+    dismissFirst?.()
+    expect(toasts.at(-1)).toMatchObject({ text: '已删除 2 条提示词', actionLabel: '撤销' })
+    toasts.at(-1)?.onAction?.()
+    await vi.waitFor(() => expect(read().prompts.map(({ text }) => text)).toEqual([other.text, mine.text, cake.text]))
+  })
+
+  it('does not restore a prompt whose undo notice already expired', async () => {
+    const { service, shelf, toasts } = setup()
+    const other = { ...mine, promptId: 'other', text: '冬天' }
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [mine, other] })
+    await shelf.load()
+    await shelf.remove(mine.promptId)
+    const expire = toasts[0].until?.(vi.fn())
+    expire?.()
+    await shelf.remove(other.promptId)
+    toasts[1].onAction?.()
+    await vi.waitFor(() => expect(service.savePrompt).toHaveBeenCalled())
+    expect(service.savePrompt).toHaveBeenCalledTimes(1)
+    expect(service.savePrompt).toHaveBeenCalledWith(expect.objectContaining({ text: other.text }))
+  })
+
+  it('does not carry a queued deletion or undo over to a different session', async () => {
+    const { service, shelf, toasts, reconnect } = setup()
+    await shelf.load()
+    const queued = shelf.remove(mine.promptId)
+    reconnect()
+    await queued
+    expect(service.deletePrompt).not.toHaveBeenCalled()
+    await shelf.remove(mine.promptId)
+    expect(toasts[0].actionLabel).toBe('撤销')
+    reconnect()
+    toasts[0].onAction?.()
+    await shelf.load()
+    expect(service.savePrompt).not.toHaveBeenCalled()
   })
 
   it('keeps words from the board under their first line, once, and refuses too many', async () => {

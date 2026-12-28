@@ -1244,6 +1244,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const prompts = {
     reload: () => void promptShelf.load(),
     setFavorite: (id: string, favorite: boolean) => void promptShelf.setFavorite(id, favorite),
+    remove: (id: string) => void promptShelf.remove(id),
     save: (text: string) => void promptShelf.save(text),
     /** 放到正开着的、或者最近一张画布上。只放文字，不生成。 */
     async use(text: string) {

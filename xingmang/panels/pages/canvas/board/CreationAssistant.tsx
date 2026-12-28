@@ -2,7 +2,7 @@ import { useRef } from 'react'
 import { Button, IconButton } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
 import { ScrollArea } from '../../../ui/ScrollArea'
-import { FavoriteButton, usePromptList, type PromptListProps } from '../prompt-list'
+import { usePromptList, type PromptListProps } from '../prompt-list'
 import type { PromptSample } from '../types'
 import { acceptSubmit } from '../../../ui/use-submit-once'
 
@@ -16,7 +16,7 @@ export interface CreationAssistantProps extends PromptListProps {
 
 /** 现成的提示词：搜一搜，点一下放到画布上。要出图，客户得再去点「生成」。 */
 export function CreationAssistant({ onAdd, onSaveSelected, onClose, ...list }: CreationAssistantProps) {
-  const { options, category, setCategory, search, setSearch, shown, toggleFavorite, emptyText } = usePromptList(list)
+  const { options, category, setCategory, search, setSearch, shown, actionFor, emptyText } = usePromptList(list)
   const last = useRef({ id: '', at: -Infinity })
   /** 双击同一条只放一份；接着点另一条照样收。 */
   function add(prompt: PromptSample) {
@@ -40,7 +40,7 @@ export function CreationAssistant({ onAdd, onSaveSelected, onClose, ...list }: C
                 <button type="button" aria-label={`添加到画布，${prompt.title}`} title="添加到画布" onClick={() => add(prompt)}>
                   <b>{prompt.title}</b><small>{prompt.text}</small>
                 </button>
-                <FavoriteButton prompt={prompt} onToggle={toggleFavorite} />
+                {actionFor(prompt)}
               </div>
             ))
             : <div className="canvas-nothing-found" role="status">{emptyText}{list.status === 'failed' && <Button small onClick={list.onReload}>重试</Button>}</div>}
