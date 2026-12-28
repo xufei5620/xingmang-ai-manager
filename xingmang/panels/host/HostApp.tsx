@@ -64,7 +64,7 @@ import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
 import { HostToolStart } from './tools/HostToolStart'
-import { findSummary, pickConversation } from './tools/to-tool-column'
+import { findProject, findSummary, pickConversation } from './tools/to-tool-column'
 import { ToolFrame, type ToolColumnView } from './tools/ToolFrame'
 import { useToolLists } from './tools/use-tool-lists'
 import { useAppUpdate } from './updates/use-app-update'
@@ -499,8 +499,22 @@ export function HostApp(props: HostAppProps) {
     if (talk) lastOpened.current[talk.providerId] = talk.conversationId
   })
 
+  const strandedKey = Object.entries(chatState.conversations).filter(([, { outgoing }]) => outgoing?.status.kind === 'blocked' && outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND').map(([id]) => id).join('\n')
+  const strandedIds = useMemo(() => new Set(strandedKey === '' ? [] : strandedKey.split('\n')), [strandedKey])
+
   async function removeConversation(id: string, providerId: string): Promise<void> {
     if (await chat?.remove(id) && shownTalk.current === id) startConversation(providerId)
+  }
+
+  function leaveRemoved(ids: ReadonlyArray<string>, providerId: string): void {
+    if (shownTalk.current !== null && ids.includes(shownTalk.current)) startConversation(providerId)
+  }
+
+  /** 项目原来的文件夹不在了，换一个，直接在这个工具里新建一条接着用。 */
+  async function chooseFolder(providerId: string, projectId: string | undefined, from: string | undefined): Promise<void> {
+    if (!await chat?.chooseProjectFolder(projectId, from)) return
+    void toolLists?.rereadProjects()
+    startConversation(providerId)
   }
 
   // 正开着的作品没了（在别处移除、换了一份名单），回应用中心，不留一页空白。
@@ -676,12 +690,15 @@ export function HostApp(props: HostAppProps) {
       )
     }
     if (trail.current === 'conversation' && conversationId !== null) {
+      const project = findProject(toolLists?.getState(), conversationId)
       return (
         <HostConversation
           chat={chat}
           state={chatState}
           conversationId={conversationId}
           summary={talk}
+          projectName={project?.displayName}
+          onChooseFolder={() => chooseFolder(columnToolId ?? chatState.providerId, project?.projectId, conversationId)}
           openFeatures={workingFeatures}
           header={header}
           onNewConversation={() => {
@@ -970,6 +987,7 @@ export function HostApp(props: HostAppProps) {
               provider={findProvider(columnToolId)}
               providers={chatState.providers}
               activeId={talk?.conversationId}
+              strandedIds={strandedIds}
               starting={startingTool !== undefined}
               back={back}
               view={toolColumn}
@@ -979,6 +997,8 @@ export function HostApp(props: HostAppProps) {
               onStart={() => startConversation(columnToolId)}
               onOpen={openConversation}
               onRemove={(id) => void removeConversation(id, columnToolId)}
+              onRemovedProject={(ids) => leaveRemoved(ids, columnToolId)}
+              onChooseFolder={(projectId, from) => void chooseFolder(columnToolId, projectId, from)}
               onShowAll={() => openPage('history', 'sidebar')}
               showToast={showToast}
             >

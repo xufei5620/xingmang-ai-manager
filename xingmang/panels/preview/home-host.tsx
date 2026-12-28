@@ -2,8 +2,8 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import type { AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
-import type { ChatConversationDetail, ChatDraft, ChatListProjectsInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput } from '../../core/index'
-import { buildChatProjectPage } from '../../core/chat-contract'
+import type { ChatConversationDetail, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
+import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../core/chat-contract'
 import { sampleTalks, toolNow, type SampleToolId } from '../fixtures/tool-talks'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
@@ -26,6 +26,8 @@ declare global {
       refuseSend: boolean
       /** 主程序还没回话。放开以前，正在发的那一句停在那里。 */
       holdSend: boolean
+      /** 这个名字的文件夹在电脑上被移走了，里面的旧对话发不出去。 */
+      goneFolder: string | null
       /** 读一个工具的对话名单时主程序说读不出来。地址里写 `lists=refused` 就一打开就是这样。 */
       refuseLists: boolean
       signIn(userId: number): void
@@ -89,6 +91,19 @@ function loadConversations() {
 
 let conversations = loadConversations()
 
+function projectIdOf({ projectFolder }: Pick<ChatConversationSummary, 'projectFolder'>): string {
+  return projectFolder.isDefaultWorkspace ? 'loose' : `project-${projectFolder.displayName}`
+}
+
+function readProjectSettings() {
+  return readStored<Record<string, ChatProjectPreference>>(`projects:${person}`, {})
+}
+
+/** 选文件夹的窗口里选中的那个，每次都是新的一次选择。 */
+function chooseFolder(displayName: string) {
+  return { folderId: `folder-${displayName}`, displayName, isDefaultWorkspace: false }
+}
+
 function keepConversation(detail: ChatConversationDetail) {
   conversations.set(detail.conversationId, detail)
   writeStored(`conversations:${person}`, [...conversations])
@@ -147,7 +162,23 @@ const fake = createFakeBridge({
       const items = [...conversations.values()].filter((detail) => providerId === undefined || detail.providerId === providerId)
       return ok({ items: items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)), nextCursor: null })
     },
-    listProjects: async (input: ChatListProjectsInput = {}) => ok(buildChatProjectPage([...conversations.values()], input, ({ projectFolder }) => projectFolder.isDefaultWorkspace ? 'loose' : `project-${projectFolder.displayName}`)),
+    listProjects: async (input: ChatListProjectsInput = {}) => ok(buildChatProjectPage([...conversations.values()], input, projectIdOf, readProjectSettings())),
+    async updateProject(input: ChatUpdateProjectInput) {
+      calls.push(['project', input])
+      const settings = readProjectSettings()
+      const members = groupChatProjects([...conversations.values()], projectIdOf, settings).get(input.projectId)
+      if (!members || !applyChatProjectUpdate(settings, members, input)) return refused('INVALID_INPUT', '操作未完成，请重试。')
+      writeStored(`projects:${person}`, settings)
+      return ok({ updated: true as const })
+    },
+    async reselectProjectFolder(input: { readonly projectId: string }) {
+      calls.push(['reselect', input])
+      const settings = readProjectSettings()
+      const folder = chooseFolder('进货表整理（新）')
+      settings[input.projectId] = { ...settings[input.projectId], linked: { ids: [projectIdOf({ projectFolder: folder })], displayName: folder.displayName } }
+      writeStored(`projects:${person}`, settings)
+      return ok({ canceled: false, folder })
+    },
     async updateConversation({ conversationId, ...change }: { readonly conversationId: string; readonly title?: string; readonly pinned?: boolean }) {
       calls.push(['update', { conversationId, ...change }])
       return changeConversation(conversationId, change)
@@ -171,7 +202,7 @@ const fake = createFakeBridge({
       const now = new Date().toISOString()
       const detail = createFakeConversation(`chat-${conversations.size + 1}`, {
         providerId, title, createdAt: now, updatedAt: now,
-        ...(projectFolderId === undefined ? {} : { projectFolder: { folderId: projectFolderId, displayName: '网店', isDefaultWorkspace: false } }),
+        ...(projectFolderId === undefined ? {} : { projectFolder: { folderId: projectFolderId, displayName: projectFolderId.startsWith('folder-1') ? '网店' : projectFolderId.slice('folder-'.length), isDefaultWorkspace: false } }),
       })
       keepConversation(detail)
       fake.emit.chat({ type: 'conversation-created', sessionRevision: revision, conversation: detail })
@@ -191,7 +222,9 @@ const fake = createFakeBridge({
     async sendMessage(input: ChatSendMessageInput) {
       calls.push(['send', input])
       if (window.homeHost.holdSend) return new Promise(() => undefined)
-      if (window.homeHost.refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
+      const { goneFolder, refuseSend } = window.homeHost
+      if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
+      if (refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')
       return answer(input)
     },
@@ -233,6 +266,7 @@ window.homeHost = {
   refuseSkills: false,
   refuseSend: false,
   holdSend: false,
+  goneFolder: null,
   refuseLists: new URLSearchParams(location.search).get('lists') === 'refused',
   signIn: changePerson,
   setCodexInstalled(installed) {

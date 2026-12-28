@@ -21,6 +21,10 @@ export interface HostConversationProps {
   readonly header?: Pick<ConversationHeader, 'back' | 'media'>
   /** 左边那一栏里已经知道的。内容读回来以前先写上名称，不会先是“对话”再跳成别的。 */
   readonly summary?: ChatConversationSummary
+  /** 客户给这个项目改过名的，标题旁边写改过的那个。 */
+  readonly projectName?: string
+  /** 文件夹不在了，重新指一个，在新对话里接着用。 */
+  onChooseFolder?(): Promise<void>
   onNewConversation(): void
   onRecharge(): void
   onSignIn(): void
@@ -100,7 +104,7 @@ function ConversationVisit(props: HostConversationProps) {
     <ConversationPage
       key={id}
       state={detail ? { status: 'ready', detail } : view?.status === 'failed' ? { status: 'failed', customerMessage: view.failedMessage } : { status: 'loading' }}
-      header={props.header && { ...props.header, title: known?.title ?? '对话', folder: known && !known.projectFolder.isDefaultWorkspace ? { name: known.projectFolder.displayName } : undefined }}
+      header={props.header && { ...props.header, title: known?.title ?? '对话', folder: known && !known.projectFolder.isDefaultWorkspace ? { name: props.projectName ?? known.projectFolder.displayName } : undefined }}
       outgoing={view?.outgoing}
       retry={view && canHoldQuestion(view) ? retryControls() : undefined}
       heldQuestions={view?.heldQuestions?.map(item => ({
@@ -152,6 +156,7 @@ function ConversationVisit(props: HostConversationProps) {
             case 'configure': return props.onOpenAgents()
             case 'sign-in': return props.onSignIn()
             case 'new-conversation': return props.onNewConversation()
+            case 'choose-folder': return submitOnce(async () => props.onChooseFolder?.())
             case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
           }
         },

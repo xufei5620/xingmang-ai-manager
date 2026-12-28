@@ -2,9 +2,10 @@ import type {
   ChatConversationDetail,
   ChatConversationSummary,
   ChatDomainEvent,
-  ChatDomainService,
+  ChatBridgeService,
   ChatDraft,
   ChatErrorCode,
+  ChatProjectFolderRef,
   ChatInteractiveResponseInput,
   ChatMessageAttachmentInput,
   ChatPlanDecision,
@@ -107,7 +108,7 @@ export interface ChatSessionState {
 }
 
 export interface ChatSessionOptions {
-  readonly chat: ChatDomainService
+  readonly chat: ChatBridgeService
   createId(): string
   now(): Date
   notify(text: string): void
@@ -146,8 +147,10 @@ const noticeCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
   'CONVERSATION_IN_USE',
   'PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'TOOL_EXITED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_INSTALLED',
   'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'ATTACHMENT_LIMIT_EXCEEDED', 'MODEL_UNAVAILABLE',
-  'CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE',
+  'CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE', 'PROJECT_FOLDER_NOT_FOUND',
 ])
+/** 这个对话再也发不出去的原因。 */
+const deadEndCodes: ReadonlySet<string> = new Set<ChatErrorCode>(['ATTACHMENT_LIMIT_EXCEEDED', 'PROJECT_FOLDER_NOT_FOUND'])
 
 /** 跟着每条事件记提问的下场。`detail` 是改之前的那一份。 */
 function followQuestion(view: OpenConversation, detail: ChatConversationDetail, event: ChatDomainEvent): Pick<OpenConversation, 'questionLog' | 'closedQuestion'> {
@@ -993,6 +996,38 @@ export function createChatSession(options: ChatSessionOptions) {
     if (!known && customerMessage) notify(customerMessage)
   }
 
+  /** 这个对话再也发不出去时，没发成的那一句连附件和技能带到首页，新对话里不用重打、重新加。工作文件夹带不过去，写明少了它。 */
+  function carryUnsentHome(id: string) {
+    const view = conversation(id)
+    const status = view?.outgoing?.status
+    if (!view?.outgoing || status?.kind !== 'blocked' || !deadEndCodes.has(status.code)) return
+    const { text, attachments, skills, detail, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
+    const folder = detail && !detail.projectFolder.isDefaultWorkspace ? toExtras([], [], detail.projectFolder.displayName) : noExtras
+    store.setState((current) => ({
+      ...current,
+      homeText: joinWords(text, current.homeText),
+      homeAttachments: [...attachments, ...current.homeAttachments],
+      homeSkills: joinSkills(skills, current.homeSkills),
+      homeMissing: joinExtras(joinExtras(missing, folder), current.homeMissing),
+    }))
+    forgetChosen(null)
+    patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, text: '', attachments: [], skills: [], missing: undefined }))
+  }
+
+  async function pickFolder(open: () => ReturnType<typeof chat.selectProjectFolder>): Promise<ChatProjectFolderRef | null> {
+    const started = generation
+    const result = await ask(open)
+    if (started !== generation) return null
+    if (result.ok) return result.data.folder
+    notify(result.error.customerMessage)
+    return null
+  }
+
+  function useFolder({ folderId, displayName }: ChatProjectFolderRef) {
+    store.setState((current) => ({ ...current, folderId, folders: [...current.folders.filter(({ id }) => id !== folderId), { id: folderId, name: displayName }] }))
+    forgetChosen(null)
+  }
+
   function leaveStopping(current: OpenConversation): OpenConversation {
     return current.detail?.runState === 'stopping' && current.detail.activeTurnId == null ? { ...current, detail: { ...current.detail, runState: 'idle' } } : current
   }
@@ -1267,39 +1302,25 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     async browseFolder() {
-      const started = generation
-      const result = await ask(() => chat.selectProjectFolder())
-      if (started !== generation) return
-      if (!result.ok) return notify(result.error.customerMessage)
-      const { folder } = result.data
-      if (!folder) return
-      store.setState((current) => ({
-        ...current,
-        folderId: folder.folderId,
-        folders: [...current.folders.filter(({ id }) => id !== folder.folderId), { id: folder.folderId, name: folder.displayName }],
-      }))
-      forgetChosen(null)
+      const folder = await pickFolder(() => chat.selectProjectFolder())
+      if (folder) useFolder(folder)
+    },
+
+    /**
+     * 项目原来的文件夹不在了，重新指一个，在新对话里接着用；`from` 里没发出去的那一句跟着过去。
+     * 不知道是哪个项目时只是另选一个文件夹。选好了才是 true。
+     */
+    async chooseProjectFolder(projectId: string | undefined, from: string | undefined): Promise<boolean> {
+      const folder = await pickFolder(() => projectId === undefined ? chat.selectProjectFolder() : chat.reselectProjectFolder({ projectId }))
+      if (!folder) return false
+      if (from !== undefined) carryUnsentHome(from)
+      useFolder(folder)
+      return true
     },
 
     hasUnsentWords: () => hasUnsentWords(store.getState()),
 
-    /** 这个对话再也发不出去时，没发成的那一句连附件和技能带到首页，新对话里不用重打、重新加。工作文件夹带不过去，写明少了它。 */
-    carryUnsentHome(id: string) {
-      const view = conversation(id)
-      const status = view?.outgoing?.status
-      if (!view?.outgoing || status?.kind !== 'blocked' || status.code !== 'ATTACHMENT_LIMIT_EXCEEDED') return
-      const { text, attachments, skills, detail, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
-      const folder = detail && !detail.projectFolder.isDefaultWorkspace ? toExtras([], [], detail.projectFolder.displayName) : noExtras
-      store.setState((current) => ({
-        ...current,
-        homeText: joinWords(text, current.homeText),
-        homeAttachments: [...attachments, ...current.homeAttachments],
-        homeSkills: joinSkills(skills, current.homeSkills),
-        homeMissing: joinExtras(joinExtras(missing, folder), current.homeMissing),
-      }))
-      forgetChosen(null)
-      patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, text: '', attachments: [], skills: [], missing: undefined }))
-    },
+    carryUnsentHome,
 
     /**
      * 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。

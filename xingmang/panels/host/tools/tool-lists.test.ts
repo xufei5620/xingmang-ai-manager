@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { buildChatProjectPage } from '../../../core/chat-contract'
+import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../../core/chat-contract'
 import { uiErr, uiOk, type ChatBridgeService, type ChatConversationDetail, type ChatDomainEvent } from '../../../core/index'
 import { createFakeBridge, createFakeConversation, settle } from '../fake-bridge'
 import { createToolLists } from './tool-lists'
@@ -28,21 +28,32 @@ function open(talks: ReadonlyArray<ChatConversationDetail>, chat: Partial<ChatBr
     await onceRead?.()
     return uiOk({ items, hasMore, nextCursor: hasMore ? items.at(-1)?.conversationId ?? null : null })
   })
+  const settings: Record<string, ChatProjectPreference> = {}
+  const projectIdOf = ({ projectFolder }: Pick<ChatConversationDetail, 'projectFolder'>) => projectFolder.isDefaultWorkspace ? 'loose' : `p-${projectFolder.displayName}`
   const listProjects = vi.fn<ChatBridgeService['listProjects']>(async (input = {}) => {
-    const page = buildChatProjectPage([...stored.values()], input, ({ projectFolder }) => projectFolder.isDefaultWorkspace ? 'loose' : `p-${projectFolder.displayName}`)
+    const page = buildChatProjectPage([...stored.values()], input, projectIdOf, settings)
     return page ? uiOk(page) : uiErr('INVALID_INPUT', '')
   })
-  const fake = createFakeBridge({ chat: { listConversations, listProjects, ...chat } })
+  const updateProject = vi.fn<ChatBridgeService['updateProject']>(async (input) => {
+    const members = groupChatProjects([...stored.values()], projectIdOf, settings).get(input.projectId) ?? []
+    return applyChatProjectUpdate(settings, members, input) ? uiOk({ updated: true }) : uiErr('INVALID_INPUT', '')
+  })
+  const fake = createFakeBridge({ chat: { listConversations, listProjects, updateProject, ...chat } })
   const lists = createToolLists(fake.bridge.chat)
   const stop = lists.connect()
-  const emit = (event: Omit<Extract<ChatDomainEvent, { type: 'conversation-updated' }>, 'sessionRevision'> | Omit<Extract<ChatDomainEvent, { type: 'conversation-removed' }>, 'sessionRevision'>) => fake.emit.chat({ ...event, sessionRevision: 1 } as ChatDomainEvent)
+  const emit = (event: Omit<Extract<ChatDomainEvent, { type: 'conversation-created' | 'conversation-updated' }>, 'sessionRevision'> | Omit<Extract<ChatDomainEvent, { type: 'conversation-removed' }>, 'sessionRevision'>) => fake.emit.chat({ ...event, sessionRevision: 1 } as ChatDomainEvent)
   const put = (detail: ChatConversationDetail) => {
     stored.set(detail.conversationId, detail)
     emit({ type: 'conversation-updated', conversation: detail })
   }
+  const create = (detail: ChatConversationDetail) => {
+    stored.set(detail.conversationId, detail)
+    emit({ type: 'conversation-created', conversation: detail })
+  }
   const reset = () => fake.emit.chat({ type: 'account-scope-reset', sessionRevision: 2, lease: { siteId: 'xm', userId: 7, sessionRevision: 2 } } as ChatDomainEvent)
   const ids = (toolId = 'codex') => lists.getState()[toolId]?.conversations.map(({ conversationId }) => conversationId)
-  return { lists, hooks, listConversations, listProjects, stored, emit, put, reset, stop, ids }
+  const removed = (toolId = 'codex') => [...lists.getState()[toolId]?.removedIds ?? []]
+  return { lists, hooks, listConversations, listProjects, stored, emit, put, create, reset, stop, ids, removed }
 }
 
 describe('the conversations of each AI tool', () => {
@@ -111,6 +122,52 @@ describe('the conversations of each AI tool', () => {
     put(talk('new', 5, '账本'))
     await settle()
     expect(ids()).toEqual(['new', 'a'])
+  })
+
+  it('sets a removed project aside until something new is started in it', async () => {
+    const { lists, put, create, removed, listProjects } = open([talk('a', 1, '网店'), talk('b', 2, '网店'), talk('c', 3, '账本')])
+    lists.load('codex')
+    await settle()
+    expect(removed()).toEqual([])
+    await expect(lists.updateProject({ projectId: 'p-网店', action: 'remove', providerId: 'codex' })).resolves.toMatchObject({ ok: true })
+    expect(removed()).toEqual(['b', 'a'])
+    // 从历史对话里接着聊旧的那条，不算新的，也不用每次都重读。
+    const calls = listProjects.mock.calls.length
+    put(talk('a', 5, '网店'))
+    await settle()
+    expect(removed()).toEqual(['b', 'a'])
+    expect(listProjects).toHaveBeenCalledTimes(calls)
+    create(talk('d', 6, '网店'))
+    await settle()
+    expect(removed()).toEqual([])
+  })
+
+  it('does not take a conversation started while reading for one of a removed project', async () => {
+    let release: () => void = () => undefined
+    const { lists, hooks, create, ids, removed } = open([talk('a', 1, '网店')])
+    hooks.onceRead = () => new Promise((resolve) => { release = resolve })
+    lists.load('codex')
+    await settle()
+    create(talk('new', 5, '账本'))
+    release()
+    await settle()
+    expect(ids()).toEqual(['new', 'a'])
+    expect(removed()).toEqual([])
+    expect(lists.getState().codex?.projects.map(({ displayName }) => displayName)).toEqual(['账本', '网店'])
+  })
+
+  it('shows a new project name in every tool, a pin only in its own, and says what was refused', async () => {
+    const { lists } = open([talk('a', 1, '网店'), talk('b', 2, '网店', { providerId: 'claude' })])
+    lists.load('codex')
+    lists.load('claude')
+    await settle()
+    await lists.updateProject({ projectId: 'p-网店', action: 'rename', displayName: '陶艺课' })
+    await lists.updateProject({ projectId: 'p-网店', action: 'pin', providerId: 'codex', pinned: true })
+    const shown = () => ['codex', 'claude'].map((toolId) => lists.getState()[toolId]?.projects.map(({ displayName, pinned }) => [displayName, pinned]))
+    expect(shown()).toEqual([[['陶艺课', true]], [['陶艺课', false]]])
+    await expect(lists.updateProject({ projectId: 'p-网店', action: 'rename', displayName: 'a/b' })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    await lists.updateProject({ projectId: 'p-网店', action: 'rename', displayName: null })
+    expect(shown()).toEqual([[['网店', true]], [['网店', false]]])
   })
 
   it('says when reading failed, reads again on request, and never empties a list that was there', async () => {

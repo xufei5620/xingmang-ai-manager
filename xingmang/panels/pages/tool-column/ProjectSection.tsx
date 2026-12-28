@@ -14,7 +14,7 @@ function RemoveProjectDialog({ project: { name, total }, toolName, busy, onClose
   return (
     <Dialog label="从列表移除" width={420} className="history-remove-dialog" onClose={onClose}>
       <h2>从列表移除“{name}”？</h2>
-      <p>其中 {total} 条 {toolName} 对话会从星芒 AI 的列表中移除。文件夹中的文件和 {toolName} 中的记录不会删除。</p>
+      <p>其中 {total} 条对话不再显示在 {toolName} 的侧栏中，历史对话中仍可查看。文件夹和 {toolName} 中的记录不会删除。</p>
       {busy && <p className="history-remove-blocked" role="status"><Icon name="info" size={15} />有对话正在进行或等待处理，完成后才能移除。</p>}
       <div className="xm-dialog-actions"><Button data-autofocus onClick={onClose}>取消</Button><Button variant="danger" disabled={busy} onClick={onConfirm}>移除</Button></div>
     </Dialog>
@@ -54,9 +54,9 @@ export function ProjectSection({ project, tool, open, activeId, onToggle, action
     <section className={classNames('tool-project', missing && 'missing')} aria-label={name}>
       <div className={classNames('tool-project-row', !open && conversations.some((conversation) => conversation.id === activeId) && 'selected', menu.open && 'menu-open')} data-card={renaming || menu.open ? undefined : `project:${id}`} onContextMenu={menu.onContextMenu}>
         {renaming
-          ? <span className="tool-project-name"><RenameInput title={name} label="项目名称" className="tool-rename" onFinish={(renamed) => {
+          ? <span className="tool-project-name"><RenameInput title={name} label="项目名称" className="tool-rename" whenEmpty="恢复文件夹名称" onFinish={(renamed) => {
             setRenaming(false)
-            if (renamed !== undefined) onRenameProject?.(id, renamed)
+            if (renamed !== undefined) onRenameProject?.(id, renamed || null)
           }} /></span>
           : (
             <button ref={opener} type="button" className="tool-project-name" aria-expanded={open} onClick={onToggle}>

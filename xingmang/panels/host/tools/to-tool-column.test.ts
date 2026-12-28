@@ -4,7 +4,7 @@ import type { ChatConversationSummary, ChatProjectSummary } from '../../../core/
 import { createFakeConversation, createFakeProvider } from '../fake-bridge'
 import { toComposerProvider } from '../chat/provider-options'
 import { findNativeTool } from './native-app'
-import { findSummary, pickConversation, searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
+import { findProject, findSummary, pickConversation, searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
 import type { ToolList } from './tool-lists'
 
 const loose = { folderId: 'w', displayName: '默认工作区', isDefaultWorkspace: true }
@@ -18,11 +18,11 @@ function inFolder(id: string, displayName: string, change: Partial<ChatConversat
 }
 
 function project(projectId: string, displayName: string, conversationIds: ReadonlyArray<string>, isDefaultWorkspace = false): ChatProjectSummary {
-  return { projectId, displayName, isDefaultWorkspace, conversationCount: conversationIds.length, updatedAt: '', conversationIds }
+  return { projectId, displayName, pinned: false, isDefaultWorkspace, conversationCount: conversationIds.length, updatedAt: '', conversationIds }
 }
 
-function ready(conversations: ReadonlyArray<ChatConversationSummary>, projects: ReadonlyArray<ChatProjectSummary> = []): ToolList {
-  return { status: 'ready', conversations, projects }
+function ready(conversations: ReadonlyArray<ChatConversationSummary>, projects: ReadonlyArray<ChatProjectSummary> = [], removedIds: ReadonlyArray<string> = []): ToolList {
+  return { status: 'ready', conversations, projects, removedIds: new Set(removedIds) }
 }
 
 function draw(list: ToolList, recentCount = 50) {
@@ -55,6 +55,32 @@ describe('one AI tool as its own column', () => {
     const drawn = draw(ready([inFolder('new', '账本'), talk('b'), talk('c')], [project('p0', '', ['c'], true)]))
     expect(drawn.projects.map(({ id, conversations }) => [id, conversations.length])).toEqual([['folder:grant-new', 1], ['p0', 2]])
     expect(draw(ready([talk('b')])).projects).toMatchObject([{ name: '未选择文件夹', loose: true }])
+  })
+
+  it('leaves the conversations of a removed project out, except pinned ones, and still finds them by name', () => {
+    const list = ready([inFolder('a', '网店'), inFolder('keep', '网店', { pinned: true }), talk('b')], [project('p0', '', ['b'], true)], ['a', 'keep'])
+    const drawn = draw(list)
+    expect(drawn.projects.map(({ id }) => id)).toEqual(['p0'])
+    expect(drawn.recent.map(({ id }) => id)).toEqual(['b'])
+    expect(drawn.pinned.map(({ id }) => id)).toEqual(['keep'])
+    expect(searchConversations(list, '网店')).toHaveLength(2)
+    expect(pickConversation(list, 'a')).toBe('keep')
+  })
+
+  it('puts pinned projects first and writes the name the customer gave everywhere', () => {
+    const list = ready([inFolder('a', '账本'), inFolder('b', '网店'), inFolder('c', '网店', { pinned: true })], [project('p1', '账本', ['a']), { ...project('p2', '陶艺课', ['b', 'c']), pinned: true }])
+    const drawn = draw(list)
+    expect(drawn.projects.map(({ name, pinned }) => [name, pinned])).toEqual([['陶艺课', true], ['账本', false]])
+    expect([...drawn.pinned, ...drawn.recent].map(({ projectName }) => projectName)).toEqual(['陶艺课', '账本', '陶艺课'])
+    expect(searchConversations(list, '陶艺')).toHaveLength(2)
+    expect(findProject({ codex: list }, 'c')?.projectId).toBe('p2')
+    expect(findProject({ codex: list }, 'gone')).toBeUndefined()
+  })
+
+  it('says a folder is gone once sending in it was refused for that', () => {
+    const list = ready([inFolder('a', '网店'), inFolder('b', '账本')], [project('p1', '网店', ['a']), project('p2', '账本', ['b'])])
+    const drawn = toToolConversations(list, 50, new Set(['b']))
+    expect(drawn.status === 'ready' && drawn.projects.map(({ missing }) => missing)).toEqual([false, true])
   })
 
   it('marks what waits, runs or broke off, and not what the customer stopped', () => {

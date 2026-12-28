@@ -80,8 +80,8 @@ export interface ToolColumnActions {
   onOpenFolder?(projectId: string): void
   /** 文件夹不在了，重新指一个。 */
   onChooseFolder?(projectId: string): void
-  /** 只改显示的名字，不改电脑上的文件夹。 */
-  onRenameProject?(projectId: string, name: string): void
+  /** 只改显示的名字，不改电脑上的文件夹。null 是用回文件夹自己的名字。 */
+  onRenameProject?(projectId: string, name: string | null): void
   onPinProject?(projectId: string, pinned: boolean): void
   onRemoveProject?(projectId: string): void
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { uiErr, uiOk, type ChatDraft, type ChatDraftsSnapshot, type ChatSaveDraftInput, type ChatSaveDraftResult, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatDomainService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
+import { uiErr, uiOk, type ChatDraft, type ChatDraftsSnapshot, type ChatSaveDraftInput, type ChatSaveDraftResult, type SkillForChat, type SkillsErrorCode, type ChatConversationDetail, type ChatBridgeService, type ChatErrorCode, type ChatSendMessageInput, type ChatSendMessageResult, type UiResult } from '../../../core/index'
 import { findSendBlock } from '../../pages/home/composer-state'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { createChatSession, deriveTitle } from './chat-session'
@@ -11,7 +11,7 @@ function accepted({ conversationId }: ChatSendMessageInput, turnId = 'turn-1'): 
   return uiOk({ accepted: true, conversationId, turnId, userMessageId: `${turnId}:user` })
 }
 
-async function open(chat: Partial<ChatDomainService> = {}, owner: string | null = 'xm:7') {
+async function open(chat: Partial<ChatBridgeService> = {}, owner: string | null = 'xm:7') {
   const sent: ChatSendMessageInput[] = []
   const stored = new Map<string, ChatConversationDetail>()
   const sendMessage = vi.fn(async (input: ChatSendMessageInput): Promise<SendResult> => accepted(input))
@@ -60,7 +60,7 @@ describe('words that were not sent', () => {
   const owner = { siteId: 'xm', userId: 7 } as const
 
   async function openWithDrafts(
-    saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {},
+    saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatBridgeService> = {},
     saveDraft = vi.fn(async (_: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>> => uiOk({ kept: true })),
   ) {
     const handed: ChatDraft[] = []
@@ -648,7 +648,7 @@ describe('words that were not sent', () => {
     const folder = { kind: 'folder', name: '网店' } as const
     const file = { kind: 'attachment', name: '表.csv' } as const
 
-    async function openWithChoices(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatDomainService> = {}) {
+    async function openWithChoices(saved: ReadonlyArray<ChatDraft> = [], chat: Partial<ChatBridgeService> = {}) {
       const opened = await openWithDrafts(saved, {
         listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 8 } })])),
         selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } as never),
@@ -716,6 +716,28 @@ describe('words that were not sent', () => {
         expect(session.getState()).toMatchObject({ homeText: '整理', homeMissing: chosen ? [] : [folder] })
         expect(handed.filter(({ conversationId }) => conversationId === null).at(-1)).toEqual({ conversationId: null, text: '整理', extras: [folder] })
       }
+    })
+
+    it('go along to the folder chosen instead of one that is gone, and stay put when none is chosen', async () => {
+      const reselectProjectFolder = vi.fn<ChatBridgeService['reselectProjectFolder']>()
+      const { session, sendMessage, stored } = await openWithChoices([], { reselectProjectFolder })
+      stored.set('talk-2', { ...createFakeConversation('talk-2'), projectFolder: { folderId: 'f9', displayName: '网店', isDefaultWorkspace: false } })
+      session.open('talk-2')
+      await settle()
+      session.setText('talk-2', '整理')
+      sendMessage.mockResolvedValue(uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹'))
+      session.send('talk-2')
+      await settle()
+      expect(session.getState().conversations['talk-2']?.outgoing).toMatchObject({ text: '整理', status: { kind: 'blocked', code: 'PROJECT_FOLDER_NOT_FOUND' } })
+      reselectProjectFolder.mockResolvedValueOnce(uiOk({ canceled: true, folder: null }))
+      expect(await session.chooseProjectFolder('p1', 'talk-2')).toBe(false)
+      expect(session.getState()).toMatchObject({ homeText: '', folderId: null })
+      reselectProjectFolder.mockResolvedValueOnce(uiOk({ canceled: false, folder: { folderId: 'f10', displayName: '网店（新）', isDefaultWorkspace: false } }))
+      expect(await session.chooseProjectFolder('p1', 'talk-2')).toBe(true)
+      expect(reselectProjectFolder).toHaveBeenLastCalledWith({ projectId: 'p1' })
+      // 新文件夹已经选好了，不再说少了原来的那个。
+      expect(session.getState()).toMatchObject({ homeText: '整理', folderId: 'f10', homeMissing: [] })
+      expect(session.getState().conversations['talk-2']?.outgoing).toBeUndefined()
     })
 
     it('are written down by kind and name only, even before or after words', async () => {
@@ -951,7 +973,7 @@ describe('skills that go with one message', () => {
   const table = { id: 'table', name: 'table', summary: '' }
   const canUseSkills = { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 2 } } as const
 
-  async function openWithSkills(chat: Partial<ChatDomainService> = {}) {
+  async function openWithSkills(chat: Partial<ChatBridgeService> = {}) {
     const opened = await open({ listProviders: async () => uiOk(createFakeCatalog([createFakeProvider('codex', canUseSkills), createFakeProvider('claude')])), ...chat })
     const listForChat = vi.fn(async (_: { readonly providerId: string }): Promise<UiResult<{ readonly skills: readonly SkillForChat[] }, SkillsErrorCode>> => uiOk({ skills: [report, table] }))
     opened.session.connectSkills({ listForChat })
@@ -1097,7 +1119,7 @@ describe('chat session on the home page', () => {
     let finishNew: () => void = () => undefined
     const old = new Promise<void>((resolve) => { finishOld = resolve })
     const next = new Promise<void>((resolve) => { finishNew = resolve })
-    const openProjectFolder = vi.fn<ChatDomainService['openProjectFolder']>(async () => uiOk({ opened: true as const }))
+    const openProjectFolder = vi.fn<ChatBridgeService['openProjectFolder']>(async () => uiOk({ opened: true as const }))
       .mockImplementationOnce(async () => { await old; return uiErr('PROJECT_FOLDER_NOT_FOUND', '上次登录的失败') })
       .mockImplementationOnce(async () => { await next; return uiErr('PROJECT_FOLDER_NOT_FOUND', '请重新选择') })
     const { session, notes } = await open({ openProjectFolder })
@@ -1275,7 +1297,7 @@ describe('chat session on the home page', () => {
 })
 
 describe('chat session in a conversation', () => {
-  async function openTalk(parts?: Partial<ChatDomainService>) {
+  async function openTalk(parts?: Partial<ChatBridgeService>) {
     const context = await open(parts)
     context.stored.set('talk-1', createFakeConversation('talk-1'))
     context.session.open('talk-1')
@@ -1285,7 +1307,7 @@ describe('chat session in a conversation', () => {
 
   const fork = { forked: true, originalUnchanged: true, originalConversationId: 'talk-1', forkedSessionRef: 'talk-2' } as const
 
-  async function occupied(parts: Partial<ChatDomainService> = {}) {
+  async function occupied(parts: Partial<ChatBridgeService> = {}) {
     const context = await openTalk({ forkConversationToCli: async () => uiOk(fork), ...parts })
     context.sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '这段对话正在 Codex 里打开着'))
     context.session.setText('talk-1', '接着写')
@@ -1463,7 +1485,7 @@ describe('chat session in a conversation', () => {
   })
 
   it('keeps both messages and allows the original retry if the fork or its detail is unusable', async () => {
-    const failures: ReadonlyArray<Partial<ChatDomainService>> = [
+    const failures: ReadonlyArray<Partial<ChatBridgeService>> = [
       { forkConversationToCli: async () => uiErr('CONVERSATION_READ_FAILED', '对话没有读到') },
       { forkConversationToCli: async () => uiOk({ forked: false, reasonCode: 'SESSION_NOT_READY', customerMessage: '对话还没准备好' }) },
       { forkConversationToCli: async () => uiOk({ ...fork, originalConversationId: 'elsewhere' }) },
@@ -1832,7 +1854,7 @@ describe('attachments', () => {
 
   const report = { id: '周报整理', name: '周报整理', summary: '' }
 
-  async function openWithPicture(change: Partial<ChatDomainService> = {}) {
+  async function openWithPicture(change: Partial<ChatBridgeService> = {}) {
     const selectAttachments = vi.fn(async () => uiOk({ canceled: false, added: [picture], limits }))
     return { selectAttachments, ...await open({ selectAttachments, removeAttachment: async ({ attachmentId }) => uiOk({ attachmentId, removed: true as const }), ...change }) }
   }

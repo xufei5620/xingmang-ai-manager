@@ -119,6 +119,12 @@ describe('why an answer stopped', () => {
     expect(buttons('CONVERSATION_IN_USE', false)).toEqual([])
   })
 
+  it('offers another folder when the project folder is gone, and only a retry where none can be chosen', () => {
+    const gone = { code: 'PROJECT_FOLDER_NOT_FOUND', hasProgress: false, unsent: true, providerName: 'Codex' } as const
+    expect(describeStop({ ...gone, canChooseFolder: true })).toMatchObject({ title: '找不到项目文件夹', actions: [{ id: 'choose-folder', label: '重新选择文件夹', primary: true }, { id: 'retry' }] })
+    expect(describeStop(gone)).toMatchObject({ title: '找不到项目文件夹', actions: [{ id: 'retry', primary: true }] })
+  })
+
   it('only offers a new conversation once this one no longer fits', () => {
     for (const hasProgress of [true, false]) expect(buttons('ATTACHMENT_LIMIT_EXCEEDED', hasProgress)).toEqual(['new-conversation'])
   })
