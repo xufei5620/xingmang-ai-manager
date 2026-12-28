@@ -17,6 +17,12 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('only suggests reinstalling when the managed tool offers that command', () => {
+    expect(article('tool-crash').steps[1]?.text).toMatch(/三个点.*部分.*重新安装/)
+    expect(article('antivirus').steps.at(-1)?.text).toMatch(/“重试”.*“安装”/)
+    expect(article('antivirus').steps.map(({ text }) => text).join('')).not.toContain('添加到信任区')
+  })
+
   it('distinguishes exit-time updates from a successful switch', () => {
     const text = article('classic').steps.map(({ text }) => text).join(' ')
     expect(text).toMatch(/等待完成.*继续安装.*仍然退出/)

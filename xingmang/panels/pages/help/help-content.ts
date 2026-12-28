@@ -160,9 +160,8 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     title: '安装文件被安全软件拦截',
     keywords: '杀毒 误报 病毒 隔离 拦截 360 火绒',
     steps: [
-      { text: '打开安全软件的隔离区或拦截记录，找到星芒 AI，选择“恢复”或“允许”。' },
-      { text: '将星芒 AI 的安装目录添加到信任区。' },
-      { text: '返回 AI 智能体，重新安装。', action: { label: 'AI 智能体', target: 'agents' } },
+      { text: '先查看安全软件的拦截记录，核对文件名称、来源和拦截原因。来源不明或不确定是否安全时，请停止安装并联系客服。' },
+      { text: '处理好拦截后，在“AI 智能体”找到工具。安装失败时按卡片提示点“重试”，尚未安装时点“安装”。', action: { label: 'AI 智能体', target: 'agents' } },
     ],
   },
   {
@@ -173,7 +172,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     issueIds: ['node'],
     steps: [
       { text: '运行检测修复，检查运行环境与配置文件。', action: { label: '检测修复', target: 'diagnosis' } },
-      { text: '在 AI 智能体中打开该工具的详情，选择“重新安装”。原有配置会保留。', action: { label: 'AI 智能体', target: 'agents' } },
+      { text: '在“AI 智能体”点工具卡片上的三个点（管理）。只有部分由星芒安装的命令行工具提供“重新安装”。如果没有这个按钮，请记下闪退时的提示并联系客服。', action: { label: 'AI 智能体', target: 'agents' } },
     ],
   },
   {
