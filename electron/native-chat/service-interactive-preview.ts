@@ -13,7 +13,7 @@ function lines(text: string): string[] {
   return all
 }
 
-function marked(text: string, mark: '+' | '-'): string[] {
+function marked(text: string, mark: '+' | '-' | ' '): string[] {
   return lines(text).map(line => mark + line)
 }
 
@@ -77,6 +77,11 @@ export function createApprovalPreviews() {
       if (typeof diff !== 'string') return null
       if (type === 'add') return write(diff, target)
       return publish(type === 'delete' ? marked(diff, '-') : lines(diff))
+    },
+    // The tool gives only the new cell. Never compare it with the entire
+    // notebook or present a replacement as a complete, additions-only diff.
+    notebook(source: string, mode: 'insert' | 'replace' | 'delete'): ApprovalPreview | null {
+      return mode === 'delete' ? null : publish(marked(source, mode === 'insert' ? '+' : ' '))
     },
     edit(args: Record<string, unknown>, writes: boolean, target: string): ApprovalPreview | null {
       const { content, old_string: before, new_string: after } = args
