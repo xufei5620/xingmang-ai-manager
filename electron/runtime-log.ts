@@ -9,10 +9,13 @@ import {
   appendSafeUtf8File,
   appendSafeUtf8FileSync,
   assertSafeDataFile,
+  createUnchangedFileCheck,
   ensureSafeDataDirectory,
   readSafeUtf8File,
   removeSafeDataFile,
   removeSafeDataFileSync,
+  renameWithTransientRetry,
+  renameWithTransientRetrySync,
 } from './safe-local-data'
 
 export type RuntimeLogLevel = 'debug' | 'info' | 'warn' | 'error'
@@ -363,16 +366,30 @@ async function removeIfPresent(filePath: string): Promise<void> {
   await removeSafeDataFile(filePath, '运行日志文件')
 }
 
+function prepareLogRotation(source: string, destination: string): (() => void) | null {
+  const sourcePresent = createUnchangedFileCheck(source, '运行日志文件')
+  if (!sourcePresent()) return null
+  // Only the original archive may be removed. Never clear a new destination
+  // or move a changed source after waiting for a lock.
+  return () => {
+    if (!sourcePresent() || assertSafeDataFile(destination, '运行日志文件')) {
+      throw new Error('运行日志文件在轮转前发生变化')
+    }
+  }
+}
+
 async function renameIfPresent(source: string, destination: string): Promise<void> {
-  if (!assertSafeDataFile(source, '运行日志文件')) return
+  const check = prepareLogRotation(source, destination)
+  if (!check) return
   await removeIfPresent(destination)
-  await fs.promises.rename(source, destination)
+  await renameWithTransientRetry(source, destination, check)
 }
 
 function renameIfPresentSync(source: string, destination: string): void {
-  if (!assertSafeDataFile(source, '运行日志文件')) return
+  const check = prepareLogRotation(source, destination)
+  if (!check) return
   removeSafeDataFileSync(destination, '运行日志文件')
-  fs.renameSync(source, destination)
+  renameWithTransientRetrySync(source, destination, check)
 }
 
 /**
