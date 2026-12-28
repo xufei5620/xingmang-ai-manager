@@ -22,13 +22,6 @@ export interface ServiceSwitchesStore {
   write(switches: SignedServiceSwitches): Promise<void>
 }
 
-function verified(value: Record<string, unknown>, options: ServiceSwitchesOptions): SignedServiceSwitches | null {
-  return parseSignedServiceSwitches(value, options.now?.() ?? new Date(), {
-    packageSite: options.site,
-    publicKeys: options.publicKeys,
-  })
-}
-
 export function parseStoredServiceSwitches(content: string, options: ServiceSwitchesOptions): SignedServiceSwitches | null {
   let value: unknown
   try {
@@ -37,7 +30,7 @@ export function parseStoredServiceSwitches(content: string, options: ServiceSwit
     return null
   }
   if (!isRecord(value) || value.version !== 2 || value.site !== options.site) return null
-  return verified(value, options)
+  return parseSignedServiceSwitches(value, 'stored', { packageSite: options.site, publicKeys: options.publicKeys })
 }
 
 export function createServiceSwitchesStore(options: ServiceSwitchesOptions & {
@@ -48,25 +41,34 @@ export function createServiceSwitchesStore(options: ServiceSwitchesOptions & {
   let queue: Promise<void> = Promise.resolve()
   let stored: SignedServiceSwitches | null | undefined
 
-  function read(): SignedServiceSwitches | null {
+  // A failed read leaves the revision unknown. Retry it in the write queue
+  // and let the write fail if the previous revision is still unavailable.
+  function load(): SignedServiceSwitches | null {
     if (stored === undefined) {
-      try {
-        const content = readSafeUtf8FileSync(options.filePath, storeLabel, maxStoreBytes)
-        stored = content === null ? null : parseStoredServiceSwitches(content, options)
-      } catch {
-        stored = null
-      }
+      const content = readSafeUtf8FileSync(options.filePath, storeLabel, maxStoreBytes)
+      stored = content === null ? null : parseStoredServiceSwitches(content, options)
     }
-    return stored ? structuredClone(stored) : null
+    return stored
+  }
+
+  function read(): SignedServiceSwitches | null {
+    try {
+      return structuredClone(load())
+    } catch {
+      return null
+    }
   }
 
   function write(switches: SignedServiceSwitches): Promise<void> {
-    const next = verified(switches, options)
+    const next = parseSignedServiceSwitches(switches, options.now?.() ?? new Date(), {
+      packageSite: options.site,
+      publicKeys: options.publicKeys,
+    })
     if (!next) return queue
     // Compare inside the queue, not when scheduling. A failed write never
     // advances the clock, and a caller can safely retry the same snapshot.
     const result = queue.then(async () => {
-      const current = read()
+      const current = load()
       if (current && next.switchesUpdatedAt <= current.switchesUpdatedAt) {
         if (next.switchesUpdatedAt === current.switchesUpdatedAt
           && buildServiceSwitchesPayload(next, options.site) !== buildServiceSwitchesPayload(current, options.site)) {

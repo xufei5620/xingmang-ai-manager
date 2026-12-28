@@ -5,6 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { emptyPendingUpdateRecord } from '../auto-update-install'
 import type { PackageSite } from '../package-site'
+import * as safeData from '../safe-local-data'
 import { buildServiceSwitchesPayload } from '../service-status'
 import { createUpdateFeed, type UpdateFeedOptions, type UpdaterWiringOptions } from './updates'
 
@@ -94,6 +95,25 @@ describe('service switch wiring', () => {
     await open('xm', false)
     response = '{}'
     await open('api', true)
+    // The first successful read can be during refresh or while opening billing.
+    response = ''
+    const read = safeData.readSafeUtf8FileSync
+    for (const failures of [1, 2]) {
+      let remaining = failures
+      const reads = vi.spyOn(safeData, 'readSafeUtf8FileSync').mockImplementation((file, ...args) => {
+        if (remaining && file === path.join(fixture.root, 'service-switches-api.json')) {
+          remaining--
+          throw new Error('busy')
+        }
+        return read(file, ...args)
+      })
+      try {
+        await open('api', true)
+        expect(remaining).toBe(0)
+      } finally {
+        reads.mockRestore()
+      }
+    }
     response = snapshot(3, false)
     await open('api', false)
     expect(fs.readFileSync(legacyPath, 'utf8')).toBe(legacy)

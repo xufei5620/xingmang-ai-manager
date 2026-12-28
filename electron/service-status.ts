@@ -381,8 +381,7 @@ export function resolveMinimumVersionFor(
   return minimum && appliesTo(status?.minimumVersionPlatforms, here) ? minimum : null
 }
 
-// 时间写在未来太远的当没写：不然一份手误写到明年的文件，会让之后每一份都显得比它旧、谁也盖不掉它。
-// 留一天给两边时钟的偏差。
+// 仅发布保护的 updatedAt 留一天给两边时钟的偏差。
 const maxUpdatedAtLeadMs = 24 * 60 * 60 * 1000
 
 function readUpdatedAt(value: unknown, now: Date): string | null {
@@ -695,14 +694,18 @@ export function buildServiceSwitchesPayload(switches: Required<ServiceSwitches>,
 
 export function parseSignedServiceSwitches(
   value: Record<string, unknown>,
-  now: Date,
+  clock: Date | 'stored',
   options: ServiceStatusParseOptions,
 ): SignedServiceSwitches | null {
   const { switchesUpdatedAt, serviceSwitchesSignature, featuresOff, paymentMethodsOff, knownIssues } = value
   if (typeof serviceSwitchesSignature !== 'string' || typeof switchesUpdatedAt !== 'string'
     || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(switchesUpdatedAt)
-    || readUpdatedAt(switchesUpdatedAt, now) !== switchesUpdatedAt
     || !Array.isArray(featuresOff) || !Array.isArray(paymentMethodsOff) || !Array.isArray(knownIssues)) return null
+  const at = Date.parse(switchesUpdatedAt)
+  if (!Number.isFinite(at) || new Date(at).toISOString() !== switchesUpdatedAt) return null
+  // Only incoming snapshots need a current clock. A previously accepted
+  // revision still sets the lower bound after a clock change or a restart.
+  if (clock !== 'stored' && !(at <= clock.getTime())) return null
   const normalized = parseServiceSwitches(value)
   const snapshot = {
     switchesUpdatedAt,

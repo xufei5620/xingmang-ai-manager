@@ -619,6 +619,8 @@ function withoutSwitches(status) {
 
 function prepareStatusForSite(current, changes, now, site, pinnedKeys) {
   const inputs = SWITCH_INPUTS.map((key) => String(changes[key] ?? '').trim())
+  // No switch edit means no v2 approval or new signature. The upload step still checks
+  // the entire source file against the bucket, independently of that approval.
   if (!inputs.some(Boolean)) return applyStatusChanges(current, changes, now)
   if (!site) throw new StatusInputError('修改功能开关必须指定 --site xm 或 api')
 

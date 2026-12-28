@@ -390,8 +390,13 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       filePath: path.join(managerDataDirectory, `service-switches-${packageSite}.json`),
       onConflict: () => runtimeLog.log('warn', 'updater', 'service-switches.conflict', '同一时间的远程开关内容不一致，已保留原记录'),
     })
-    const serviceSwitchesAtLaunch = serviceStatusUrl ? serviceSwitchesStore.read() : null
-    if (serviceSwitchesAtLaunch) updaterService.restoreServiceSwitches(serviceSwitchesAtLaunch)
+    // 首次读到本地记录的也可能是充值页。更新器只在还没采用过开关时恢复一次。
+    function restoreSavedSwitches() {
+      const saved = serviceSwitchesStore.read()
+      if (saved) updaterService.restoreServiceSwitches(saved)
+      return saved
+    }
+    const serviceSwitchesAtLaunch = serviceStatusUrl ? restoreSavedSwitches() : null
     const serviceStatusMonitor = serviceStatusUrl
       ? createServiceStatusMonitor({
         // 状态文件和更新目录在一起：更新走直连那份时，状态文件也读直连上的那份。
@@ -404,7 +409,9 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
             retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,
             restoreProxy: updateSessionDirectRetry.restoreProxy,
           })
-          // 刷新和订阅都能把开关交给更新器，充值又读 lastKnown，所以要在监视器分发之前确认落盘。
+          // 开机没能读出本机记录时，离线也要再试。不要把本地开关当成读到了整份线上状态。
+          if (!status && !serviceSwitchesAtLaunch) restoreSavedSwitches()
+          // 刷新和订阅都能把开关交给更新器，所以要在监视器分发之前确认落盘。
           return applyStoredServiceSwitches(status, serviceSwitchesStore, (cause) => {
             runtimeLog.exception('updater', 'service-switches.save-failed', cause)
           })
@@ -432,9 +439,7 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       })
       : null
     serviceStatusMonitor?.start()
-    // 充值方式开关跟分组对照一样搭启动那次读的便车，这次没读到就用上一次读成功的那份：一次定时读失败
-    // 不该把刚藏掉的那种付款方式又放出来。这次打开以后一次也没读成功过，就用记在本地的那份（D83）。
-    // 版本和平台按更新服务的同一套写法去对。
+    // 充值和更新器共用落盘的那一份，包含启动后才恢复可读的本地记录。
     const releasePlatforms = resolveReleasePlatforms({
       platform: process.platform,
       arch: process.arch,
@@ -443,7 +448,9 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
     async function hiddenPaymentMethods(): Promise<string[]> {
       if (!serviceStatusMonitor) return []
       await serviceStatusMonitor.settled()
-      return resolveHiddenPaymentMethodsFor(serviceStatusMonitor.lastKnown() ?? serviceSwitchesAtLaunch, app.getVersion(), releasePlatforms)
+      const latest = serviceStatusMonitor.lastKnown()
+      const switches = latest?.switchesUpdatedAt ? latest : serviceSwitchesAtLaunch ?? restoreSavedSwitches()
+      return resolveHiddenPaymentMethodsFor(switches, app.getVersion(), releasePlatforms)
     }
     // 在线换节点（acceleration-online-nodes.ts）：节点文件跟状态文件放在一起，读法也一样，只有能加速的平台读。
     // 一律读包里那份更新目录：直连那份只放行白名单里的文件。日志里只有发布时间和线路条数，不写节点内容（I13）。
