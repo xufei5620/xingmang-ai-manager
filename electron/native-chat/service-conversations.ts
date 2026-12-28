@@ -172,12 +172,24 @@ export function createConversations({
   async function fork(lease: UiAccountLease, room: ChatRoom): Promise<string> {
     const source = forkSource(lease, room)
     const original = room.record
+    const index = await store.read(lease)
+    scope.check(lease)
+    checkRoom(indexEntry(index, original.conversationId), room)
+    if (forkSource(lease, room) !== source) reject('BACKEND_GUARD_BLOCKED')
     // A lost response or a failed first read must not turn a second click into another copy.
     if (source.forkedId) {
-      await opened(lease, source.forkedId)
-      return source.forkedId
+      const copy = index.conversations.find(item => item.conversationId === source.forkedId)
+      if (copy) {
+        if (copy.providerId !== 'codex' || copy.nativeSessionId !== source.copy?.nativeSessionId ||
+            copy.receipts.length || copy.activeTurnId || busy(copy.conversationId) || rooms.rooms.get(copy.conversationId)?.editing) {
+          reject('BACKEND_GUARD_BLOCKED', '接续的对话已在使用，请先在历史对话里查看。原消息还在这里。')
+        }
+        return copy.conversationId
+      }
+      // Only an explicit new click after removal can start another fork.
+      source.forkedId = undefined
+      source.copy = undefined
     }
-    checkRoom(indexEntry(await store.read(lease), original.conversationId), room)
     await folders.confirm(lease, original)
     scope.check(lease)
     const conversationId = source.copy?.conversationId ?? scope.nextId()

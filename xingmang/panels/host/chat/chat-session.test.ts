@@ -997,6 +997,74 @@ describe('chat session in a conversation', () => {
     expect(view('talk-1')?.text).toBe('刚刚打的字')
   })
 
+  it('keeps the model and permission used for the original question even if the next draft has other choices', async () => {
+    const { session, stored, sent } = await occupied()
+    stored.set('talk-2', createFakeConversation('talk-2'))
+    session.changeSelection('talk-1', { modelId: 'codex-small', permissionId: 'auto' })
+    expect(await session.forkAndResend('talk-1', () => true)).toBe('talk-2')
+    expect(sent[1]).toEqual({ ...sent[0], conversationId: 'talk-2', clientRequestId: sent[1].clientRequestId })
+    expect(session.choiceFor('talk-1')).toMatchObject({ modelId: 'codex-small', permissionMode: 'auto' })
+  })
+
+  it('lets the customer reuse an idle copy opened from history after its first read failed', async () => {
+    const { session, stored, sent, view } = await occupied()
+    expect(await session.forkAndResend('talk-1', () => true)).toBeUndefined()
+    stored.set('talk-2', createFakeConversation('talk-2'))
+    session.open('talk-2')
+    await settle()
+    expect(view('talk-2')?.status).toBe('ready')
+    expect(await session.forkAndResend('talk-1', () => true)).toBe('talk-2')
+    expect(sent.map(input => input.conversationId)).toEqual(['talk-1', 'talk-2'])
+    expect(view('talk-1')?.text).toBe('刚刚打的字')
+  })
+
+  it('never replaces another draft or resends into it when reopening a copy', async () => {
+    const { session, stored, sent, view } = await occupied()
+    stored.set('talk-2', createFakeConversation('talk-2'))
+    session.open('talk-2')
+    await settle()
+    session.setText('talk-2', '另一份草稿')
+    expect(await session.forkAndResend('talk-1', () => true)).toBeUndefined()
+    expect(sent).toHaveLength(1)
+    expect(view('talk-2')?.text).toBe('另一份草稿')
+    expect(view('talk-1')?.outgoing?.text).toBe('接着写')
+  })
+
+  it('offers an explicit retry of the blocked question after signing back in, not an expired fork', async () => {
+    const forkConversationToCli = vi.fn(async () => uiOk(fork))
+    const { session, sent, view } = await occupied({ forkConversationToCli })
+    session.signIn('xm:7')
+    await settle()
+    expect(view('talk-1')).toMatchObject({ text: '刚刚打的字', outgoing: { text: '接着写', status: { kind: 'unsent' } } })
+    await session.forkAndResend('talk-1', () => true)
+    expect(forkConversationToCli).not.toHaveBeenCalled()
+    expect(sent).toHaveLength(1)
+    session.resend('talk-1')
+    expect(sent).toEqual([sent[0], sent[0]])
+  })
+
+  it('returns a stale fork to a manual retry even if the account change notification is late', async () => {
+    const { session, view, sent, notes } = await occupied({ forkConversationToCli: async () => uiErr('UNSUPPORTED', '当前工具暂不支持该操作') })
+    expect(await session.forkAndResend('talk-1', () => true)).toBeUndefined()
+    expect(view('talk-1')?.outgoing).toMatchObject({ text: '接着写', status: { kind: 'unsent' } })
+    expect(notes.at(-1)).toContain('重新发送')
+    expect(sent).toHaveLength(1)
+  })
+
+  it('cannot dispatch a late copy after a fresh login, even to the same account', async () => {
+    let finish!: () => void
+    const { session, sent, view } = await occupied({
+      forkConversationToCli: () => new Promise(resolve => { finish = () => resolve(uiOk(fork)) }),
+    })
+    const opening = session.forkAndResend('talk-1', () => true)
+    session.signIn('xm:7')
+    finish()
+    await settle()
+    expect(await opening).toBeUndefined()
+    expect(sent).toHaveLength(1)
+    expect(view('talk-1')).toMatchObject({ text: '刚刚打的字', outgoing: { text: '接着写', status: { kind: 'unsent' } } })
+  })
+
   it('keeps both messages and allows the original retry if the fork or its detail is unusable', async () => {
     const failures: ReadonlyArray<Partial<ChatDomainService>> = [
       { forkConversationToCli: async () => uiErr('CONVERSATION_READ_FAILED', '对话没有读到') },
@@ -1359,6 +1427,71 @@ describe('attachments', () => {
     const selectAttachments = vi.fn(async () => uiOk({ canceled: false, added: [picture], limits }))
     return { selectAttachments, ...await open({ selectAttachments, removeAttachment: async ({ attachmentId }) => uiOk({ attachmentId, removed: true as const }), ...change }) }
   }
+
+  it('waits for explicit model selection if the chosen model disappears while reading the copy', async () => {
+    const provider = createFakeProvider('codex')
+    let finish!: () => void
+    const { session, sendMessage, sent, view, emit, notes } = await openWithPicture({
+      forkConversationToCli: async () => uiOk({ forked: true, originalConversationId: 'talk-1', originalUnchanged: true, forkedSessionRef: 'talk-2' }),
+      getConversation: ({ conversationId }) => conversationId === 'talk-1'
+        ? Promise.resolve(uiOk(createFakeConversation(conversationId)))
+        : new Promise(resolve => { finish = () => resolve(uiOk(createFakeConversation(conversationId))) }),
+    })
+    session.open('talk-1')
+    await settle()
+    await session.addAttachments('talk-1', 'dialog')
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.setText('talk-1', '看图')
+    session.send('talk-1')
+    await settle()
+    session.setText('talk-1', '另一个问题')
+    const opening = session.forkAndResend('talk-1', () => true)
+    await settle()
+    const replacement = { ...provider.models[0], id: 'other' }
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([{ ...provider, models: [replacement] }]) })
+    finish()
+    expect(await opening).toBe('talk-2')
+    expect(sent).toHaveLength(1)
+    expect(view('talk-1')?.text).toBe('另一个问题')
+    expect(view('talk-2')).toMatchObject({ text: '看图', attachments: [{ attachmentId: picture.attachmentId }] })
+    expect(notes.at(-1)).toContain('重新选择模型')
+    expect(session.choiceFor('talk-2').modelId).toBeNull()
+    session.changeSelection('talk-2', { permissionId: 'ask' })
+    session.send('talk-2')
+    expect(sent).toHaveLength(1)
+    expect(view('talk-2')?.text).toBe('看图')
+    session.changeSelection('talk-2', { modelId: 'other' })
+    expect(sent).toHaveLength(1)
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([provider]) })
+    session.send('talk-2')
+    expect(sent).toHaveLength(1)
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([{ ...provider, models: [replacement] }]) })
+    session.changeSelection('talk-2', { modelId: 'other' })
+    session.send('talk-2')
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toMatchObject({ conversationId: 'talk-2', text: '看图', modelId: 'other', attachments: sent[0].attachments })
+  })
+
+  it('keeps the attached question editable if the tool first reports a missing model at dispatch', async () => {
+    const { session, stored, sent, view, sendMessage } = await openWithPicture({
+      forkConversationToCli: async () => uiOk({ forked: true, originalConversationId: 'talk-1', originalUnchanged: true, forkedSessionRef: 'talk-2' }),
+    })
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    stored.set('talk-2', createFakeConversation('talk-2'))
+    session.open('talk-1')
+    await settle()
+    await session.addAttachments('talk-1', 'dialog')
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用')).mockResolvedValueOnce(uiErr('MODEL_UNAVAILABLE', '模型不可用'))
+    session.setText('talk-1', '看图')
+    session.send('talk-1')
+    await settle()
+    expect(await session.forkAndResend('talk-1', () => true)).toBe('talk-2')
+    await settle()
+    expect(view('talk-2')).toMatchObject({ text: '看图', attachments: [{ attachmentId: picture.attachmentId }], outgoing: undefined })
+    expect(session.choiceFor('talk-2').modelId).toBeNull()
+    session.send('talk-2')
+    expect(sent).toHaveLength(2)
+  })
 
   it('forks once, waits for the new conversation and sends only the blocked message with all its choices', async () => {
     const provider = createFakeProvider('codex', {

@@ -46,6 +46,8 @@ export interface OpenConversation {
   missing?: DraftExtras
   /** 客户在这条对话里改过的选项。没改过就照对话自己记的。 */
   choice?: ChatChoice
+  /** 接续的问题还在输入框，不能按默认模型发出去。 */
+  forkDraft?: boolean
   outgoing?: OutgoingMessage
   /** 正在为未发出的这句新开对话，原处仍可接着写下一句。 */
   forking?: boolean
@@ -224,7 +226,7 @@ export function createChatSession(options: ChatSessionOptions) {
   const { chat, notify, now } = options
   const store = createObservable<ChatSessionState>(emptyChatState)
   const folders = createOpenActions()
-  const ledgers = new Map<string, SendLedger>()
+  const ledgers = new Map<string, SendLedger & { choice: ChatChoice }>()
   const loads = new Map<string, { events: ChatDomainEvent[] }>()
   /** 新对话读好前还不在 conversations 里，仍要听它被移除、被别处用上的事件。 */
   const pendingForks = new Set<{ source: string; target?: string }>()
@@ -414,9 +416,22 @@ export function createChatSession(options: ChatSessionOptions) {
     return buffer
   }
 
+  // 占用的判断只在这一次登录里有效。保留原句和编号，等客户重试后再判断能不能接续。
+  function expireFork(id: string) {
+    const outgoing = conversation(id)?.outgoing
+    if (outgoing?.status.kind === 'blocked' && outgoing.status.code === 'CONVERSATION_IN_USE') {
+      patch(id, current => ({ ...current, outgoing: { ...outgoing, status: { kind: 'unsent' } } }))
+    }
+  }
+
+  function expireForks() {
+    pendingForks.clear()
+    for (const id of Object.keys(store.getState().conversations)) expireFork(id)
+  }
+
   function receive(event: ChatDomainEvent) {
     if (event.type === 'account-scope-reset') {
-      pendingForks.clear()
+      expireForks()
       // 换登录时对话服务是停着的，放开以后再读一遍。换没换人由外面说，这里不清东西。
       if (event.lease && owner !== null) refresh()
       return
@@ -541,7 +556,23 @@ export function createChatSession(options: ChatSessionOptions) {
   function choiceFor(id: string): ChatChoice {
     const view = conversation(id)
     if (!view?.detail) return emptyChoice
-    return settleChoice(providerOf(view.detail.providerId), view.choice ?? choiceOf(view.detail))
+    const provider = providerOf(view.detail.providerId)
+    const selected = view.choice ?? choiceOf(view.detail)
+    // 等重选时保留原来的强度，选定后才按新模型支持的档位核对。
+    if (view.forkDraft && !hasModel(provider, selected)) return { ...selected, modelId: null }
+    return settleChoice(provider, selected)
+  }
+
+  function hasModel(provider: ComposerProvider, choice: ChatChoice) {
+    return !provider.unavailable && provider.models.some(model => model.id === choice.modelId)
+  }
+
+  function keepForkDraft(id: string, choice: ChatChoice, text: string, attachments: ReadonlyArray<ChatMessageAttachmentInput> = [], skills: ReadonlyArray<SkillForChat> = []) {
+    patch(id, current => ({
+      ...current, forkDraft: true, choice: { ...choice, modelId: null }, outgoing: undefined,
+      text: joinWords(text, current.text), attachments: [...attachments, ...current.attachments], skills: joinSkills(skills, current.skills),
+    }))
+    notify('原来的模型已不可用，消息未发送，请重新选择模型后发送')
   }
 
   /** 只有新对话确实能打开，才把未发的那一句交过去。新写的字和后来改的选项仍属于原对话。 */
@@ -553,7 +584,9 @@ export function createChatSession(options: ChatSessionOptions) {
     const started = generation
     const source = view.detail
     if (owner !== `${source.owner.siteId}:${source.owner.userId}`) return
-    const choice = choiceFor(id)
+    // 正在写的下一句可能已经换了模型和权限。接续只认原问题交出去的那一份。
+    const choice = ledgers.get(id)?.choice
+    if (!choice) return
     const fork: { source: string; target?: string } = { source: id }
     const current = () => pendingForks.has(fork) && isCurrent() && conversation(id)?.outgoing === outgoing
     const failed = (message?: string) => {
@@ -567,11 +600,21 @@ export function createChatSession(options: ChatSessionOptions) {
     try {
       const result = await ask(() => chat.forkConversationToCli({ conversationId: id }))
       if (!current()) return
+      if (!result.ok && result.error.code === 'UNSUPPORTED') {
+        expireFork(id)
+        return failed('请在原对话点「重新发送」，确认是否仍被占用')
+      }
       if (!result.ok) return failed(result.error.customerMessage)
       if (!result.data.forked) return failed(result.data.customerMessage)
       const { originalConversationId, originalUnchanged, forkedSessionRef: next } = result.data
-      if (originalConversationId !== id || !originalUnchanged || !next.trim() || next === id || conversation(next)) return failed()
+      if (originalConversationId !== id || !originalUnchanged || !next.trim() || next === id) return failed()
 
+      // 主程序只交回还没用过的副本。可能已经从历史页看过它，读的过程中又动过就停下。
+      const previous = conversation(next)
+      if (previous && (isBusy(previous) || previous.status === 'loading' || previous.outgoing || previous.text ||
+          previous.attachments.length || previous.skills.length || previous.missing || previous.choice)) {
+        return failed('新对话里已有内容，请先在历史对话里查看。原消息还在这里。')
+      }
       fork.target = next
       const read = await ask(() => chat.getConversation({ conversationId: next }))
       if (!current()) return
@@ -580,12 +623,15 @@ export function createChatSession(options: ChatSessionOptions) {
       if (detail.conversationId !== next || detail.providerId !== source.providerId || detail.billingSourceKind !== source.billingSourceKind
         || detail.owner.siteId !== source.owner.siteId || detail.owner.userId !== source.owner.userId
         || detail.runState !== 'idle' || detail.activeTurnId !== null || detail.hasPendingRequest || detail.pendingRequest
-        || conversation(next) || inFlight.has(next)) return failed()
+        || conversation(next) !== previous || inFlight.has(next) || loads.has(next)) return failed()
 
       show(next, detail)
+      const copy = conversation(next)
+      if (!copy || copy.text || copy.outgoing || copy.missing) return failed()
       noteSummary(detail)
-      patch(next, (previous) => ({ ...previous, choice }))
-      void submit(next, outgoing.text, false, view.outgoingAttachments, view.outgoingSkills)
+      patch(next, current => ({ ...current, status: 'ready', detail, choice }))
+      if (!hasModel(providerOf(detail.providerId), choice)) keepForkDraft(next, choice, outgoing.text, view.outgoingAttachments, view.outgoingSkills)
+      else void submit(next, outgoing.text, false, view.outgoingAttachments, view.outgoingSkills, choice)
       ledgers.delete(id)
       askedBefore.delete(id)
       patch(id, (previous) => ({ ...previous, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined }))
@@ -600,11 +646,12 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 唯一往外发一句话的地方。编号先记下再发；结果说不准时停下来，不自己再发一次。 */
-  async function submit(id: string, text: string, keepsNumber: boolean, attachments: ReadonlyArray<ChatMessageAttachmentInput> = [], skills: ReadonlyArray<SkillForChat> = []): Promise<void> {
+  async function submit(id: string, text: string, keepsNumber: boolean, attachments: ReadonlyArray<ChatMessageAttachmentInput> = [], skills: ReadonlyArray<SkillForChat> = [], forkChoice?: ChatChoice): Promise<void> {
     const view = conversation(id)
     if (!view?.detail || text.trim() === '' || isBusy(view) || inFlight.has(id)) return
     const started = generation
-    const choice = choiceFor(id)
+    const choice = forkChoice ?? choiceFor(id)
+    if (view.forkDraft && !choice.modelId) return
     const skillIds = skills.map((skill) => skill.id)
     const ledger = prepareSend(keepsNumber ? ledgers.get(id) ?? null : null, {
       conversationId: id,
@@ -621,7 +668,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const sameNumber = ledgers.get(id)?.clientRequestId === ledger.clientRequestId
     if (!sameNumber) askedBefore.set(id, lastAsked(view.detail)?.messageId)
     const outgoingRepeats = sameNumber ? view.outgoingRepeats : countRepeats(view.detail, text)
-    ledgers.set(id, ledger)
+    ledgers.set(id, { ...ledger, choice })
     inFlight.add(id)
     if (keepUnsent(view, text, attachments, skills)) {
       // 说不准的那一句可能已经到了、扣过钱，不能说成没发送，客户会照着再发一遍。
@@ -641,6 +688,10 @@ export function createChatSession(options: ChatSessionOptions) {
       return
     }
     const failure = result.ok ? { code: result.data.accepted ? 'SEND_UNCONFIRMED' as const : result.data.blocked.code, customerMessage: result.data.accepted ? undefined : result.data.blocked.customerMessage } : result.error
+    if (forkChoice && failure.code === 'MODEL_UNAVAILABLE') {
+      keepForkDraft(id, forkChoice, text, attachments, skills)
+      return
+    }
     settleFailure(id, text, failure)
   }
 
@@ -766,7 +817,7 @@ export function createChatSession(options: ChatSessionOptions) {
      */
     signIn(next: string | null) {
       if (next === owner && next !== null) {
-        pendingForks.clear()
+        expireForks()
         folders.reset()
         // 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。字还在屏幕上，少了文件夹要写明。
         store.setState((current) => ({ ...current, folders: [], folderId: null, homeMissing: joinExtras(current.homeMissing, toExtras([], [], folderNameOf(current))) }))
@@ -1037,16 +1088,25 @@ export function createChatSession(options: ChatSessionOptions) {
       const providerId = conversation(id)?.detail?.providerId
       if (providerId === undefined) return
       // 只改这一边：每次发送都把选项写全，主程序照着用，也照着记。
-      const choice = applySelectionChange(providerOf(providerId), choiceFor(id), change)
-      patch(id, (current) => ({ ...current, choice }))
+      const provider = providerOf(providerId)
+      const before = choiceFor(id)
+      const choice = applySelectionChange(provider, before, change)
+      // 改权限或思考强度不等于同意使用默认模型。
+      patch(id, current => {
+        if (!current.forkDraft) return { ...current, choice }
+        const modelId = change.modelId ?? before.modelId
+        return { ...current, choice: { ...choice, modelId, reasoningEffort: modelId ? choice.reasoningEffort : before.reasoningEffort } }
+      })
     },
 
     send(id: string) {
       const view = conversation(id)
       if (!view || view.text.trim() === '' || isBusy(view) || inFlight.has(id)) return
+      const forkChoice = view.forkDraft ? choiceFor(id) : undefined
+      if (forkChoice && !forkChoice.modelId) return
       const { text, attachments, skills } = view
-      patch(id, (current) => ({ ...current, text: '', attachments: [], skills: [], missing: undefined }))
-      void submit(id, text, true, attachments, skills)
+      patch(id, (current) => ({ ...current, text: '', attachments: [], skills: [], missing: undefined, forkDraft: false }))
+      void submit(id, text, true, attachments, skills, forkChoice)
     },
 
     /** 没发出去的那一句再发一次，编号不变：主程序认得出是同一句，不会发成两句。 */

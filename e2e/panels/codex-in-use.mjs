@@ -22,7 +22,16 @@ function installChat(mode) {
     listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
     saveDraft: async () => ok({ kept: true }),
     listConversations: async () => ok({ items: [await original, state.next].filter(Boolean), nextCursor: null }),
-    getConversation: async ({ conversationId }) => ok(conversationId === 'original' ? await original : state.next),
+    async getConversation({ conversationId }) {
+      if (conversationId === 'original') return ok(await original)
+      if (mode === 'model') {
+        const { createFakeProvider, createFakeCatalog } = await setup
+        const provider = createFakeProvider('codex')
+        const snapshot = createFakeCatalog([{ ...provider, models: [{ ...provider.models[0], id: 'another', displayName: 'Another' }] }])
+        for (const listener of listeners) listener({ type: 'providers-changed', sessionRevision: 1, snapshot })
+      }
+      return ok(state.next)
+    },
     selectAttachments: async () => ok({ added: [{ attachmentId: 'file1', kind: 'text', name: '清单.txt', sizeBytes: 10 }] }),
     async sendMessage(input) {
       state.sends.push(input)
@@ -49,7 +58,7 @@ function installChat(mode) {
 }
 
 export default function register({ check, visit }) {
-  for (const mode of ['fork', 'failed', 'retry']) {
+  for (const mode of ['fork', 'failed', 'retry', 'search', 'model']) {
     check(`Codex busy history: ${mode} preserves the question, attachment and selected options`, async (shared) => {
       const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
       try {
@@ -77,7 +86,21 @@ export default function register({ check, visit }) {
         await retry.waitFor()
         if (mode === 'retry') await retry.click()
         else await copy.evaluate((target) => { target.click(); target.click() })
-        if (mode === 'failed') {
+        if (mode === 'model') {
+          await button('选择模型').waitFor()
+          assert.equal(await editor.inputValue(), '请接着整理')
+          assert.equal(await page.getByText('清单.txt').count(), 1)
+          assert.equal(await button('发送').isDisabled(), true)
+          await button('选择模型').click()
+          await page.getByText('Another', { exact: true }).click()
+          assert.equal(await page.evaluate(() => window.busyChat.sends.length), 1)
+          await editor.press('Enter')
+          await page.getByText('已经收到').waitFor()
+          const after = await page.evaluate(() => window.busyChat.sends)
+          assert.equal(after.length, 2)
+          assert.deepEqual(after[1], { ...after[0], modelId: 'another', conversationId: 'copy', clientRequestId: after[1].clientRequestId })
+          await openSource()
+        } else if (mode === 'failed') {
           await page.getByText('副本未打开').waitFor()
           await page.getByText('请接着整理').waitFor()
           await page.getByText('清单.txt').waitFor()
@@ -91,6 +114,34 @@ export default function register({ check, visit }) {
         assert.equal(sends.length, mode === 'failed' ? 1 : 2)
         assert.equal(sends[0].attachments[0].attachmentId, 'file1')
         if (mode === 'retry') assert.deepEqual(sends[1], sends[0])
+        if (mode === 'search') {
+          const search = async (title, enter) => {
+            await page.keyboard.press('Control+k')
+            const query = page.locator('.xm-search-input input')
+            await query.fill(title)
+            const match = page.getByRole('option', { name: title })
+            await match.waitFor()
+            if (enter) await query.press('Enter')
+            else await match.click()
+            await query.waitFor({ state: 'hidden' })
+            assert.equal(await page.getByText(title, { exact: true }).count(), 1)
+            assert.equal(await page.getByText('保留的前文').count(), 1)
+          }
+          await editor.fill('副本里的草稿')
+          await search('当前记录', true)
+          assert.equal(await editor.inputValue(), '下一句还没写完')
+          assert.equal(await page.getByText('已经收到').count(), 0)
+          await search('新开的记录', false)
+          assert.equal(await editor.inputValue(), '副本里的草稿')
+          assert.equal(await page.getByText('已经收到').count(), 1)
+          await search('当前记录', false)
+          assert.equal(await editor.inputValue(), '下一句还没写完')
+          await editor.press('Enter')
+          await page.getByText('这段对话正在 Codex 里打开着').waitFor()
+          assert.deepEqual(await page.evaluate(() => window.busyChat.sends.map(({ conversationId }) => conversationId)), ['original', 'copy', 'original'])
+          assert.equal(await page.evaluate(() => window.busyChat.sends[2].text), '下一句还没写完')
+          return
+        }
         if (mode === 'fork') {
           assert.notEqual(sends[1].clientRequestId, sends[0].clientRequestId)
           assert.deepEqual(sends[1], { ...sends[0], conversationId: 'copy', clientRequestId: sends[1].clientRequestId })

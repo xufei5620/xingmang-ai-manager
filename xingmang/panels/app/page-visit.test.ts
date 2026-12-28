@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { firstVisit, goToPage, markPageFailed } from './page-visit'
 
 describe('page visits', () => {
+  it('reopens the requested conversation even when that visit continued in a copy', () => {
+    const original = firstVisit('conversation:original')
+    expect(goToPage(original, 'conversation:original').visit).toBe(original.visit + 1)
+    const team = firstVisit('teamwork:original')
+    expect(goToPage(team, 'teamwork:original')).toBe(team)
+  })
+
   it('stays put when the customer clicks the page that is already open', () => {
     const home = firstVisit('home')
     expect(goToPage(home, 'home')).toBe(home)

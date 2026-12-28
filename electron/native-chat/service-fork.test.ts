@@ -31,6 +31,50 @@ async function occupied(pickProject = false) {
 }
 
 describe('continuing a busy Codex conversation', () => {
+  it.each([false, true])('resumes copied history even when the original first receipt was lost (restart: %s)', async restart => {
+    const prior = { messageId: 'prior', turnId: 'first-turn', role: 'user', content: '已有的前文', status: 'completed', createdAt: '2026-12-26T00:00:00.000Z' } as const
+    const f = fixture({ scriptsByRequestId: { first: { rejectWith: new Error('lost reply') } } }, {
+      history: async () => ({ ok: true, data: { messages: [prior], hasEarlier: false, nextBeforeMessageId: null, incomplete: false, title: null, modelId: null, updatedAt: null } }),
+    })
+    const conversationId = await f.create()
+    expect(await f.send(conversationId)).toMatchObject({ error: { code: 'SEND_UNCONFIRMED' } })
+    const original = (await f.store.read(account)).conversations[0]
+    expect(original.receipts.map(r => r.status)).toEqual(['interrupted'])
+    f.beginTurn.mockImplementationOnce(async () => {
+      f.operations.at(-1)!.setOpenError(new NativeChatAdapterError('CONVERSATION_IN_USE', 'busy'))
+    })
+    expect(await f.send(conversationId, 'follow-up')).toMatchObject({ error: { code: 'CONVERSATION_IN_USE' } })
+    const fork = take(await f.chat.forkConversationToCli({ conversationId }))
+    if (!fork.forked) throw new Error('missing fork')
+    const id = fork.forkedSessionRef
+    expect((await f.read(id)).messages).toContainEqual(prior)
+    const request = f.input(id, 'retry')
+    f.beginTurn.mockRejectedValueOnce(new Error('offline'))
+    expect(await f.chat.sendMessage(request)).toMatchObject({ ok: false })
+    const chat = restart ? f.build() : f.chat
+    expect(take(await chat.getConversation({ conversationId: id })).messages).toContainEqual(prior)
+    const accepted = take(await chat.sendMessage(request))
+    expect(f.resumedIds.at(-1)).toBe('native-' + id)
+    expect(take(await chat.sendMessage(request))).toEqual(accepted)
+    expect(f.operations.flatMap(tool => tool.getCalls().sendMessage).filter(call => call.requestId === 'retry')).toHaveLength(1)
+    expect((await f.store.read(account)).conversations[0]).toEqual(original)
+  })
+
+  it('replaces a removed copy only on another explicit fork and never reuses a copy that took a turn', async () => {
+    const { f, fork, original } = await occupied()
+    const first = take(await fork())
+    if (!first.forked) throw new Error('missing fork')
+    take(await f.chat.removeConversation({ conversationId: first.forkedSessionRef }))
+    const next = take(await fork())
+    if (!next.forked) throw new Error('missing replacement')
+    expect(next.forkedSessionRef).not.toBe(first.forkedSessionRef)
+    expect(take(await fork())).toEqual(next)
+    take(await f.send(next.forkedSessionRef, 'other'))
+    await f.idle()
+    expect(await fork()).toMatchObject({ ok: false })
+    expect((await f.store.read(account)).conversations[0]).toEqual(original)
+  })
+
   it('keeps the original and its request number available for an explicit retry, logging only a redacted error', async () => {
     const { f, log, original, refused, input } = await occupied()
     expect(refused).toMatchObject({ ok: false, error: { code: 'CONVERSATION_IN_USE', customerMessage: expect.stringContaining('完全退出 Codex') } })
