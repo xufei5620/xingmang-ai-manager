@@ -17,6 +17,15 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('locates interrupted tasks, files and billable requests in both task guides', () => {
+    const text = article('teamwork').steps.map(({ text }) => text).join('\n')
+    expect(text).toMatch(/右侧.*“文件”/)
+    expect(text).toMatch(/右上角.*“继续”.*所有/)
+    expect(text).toMatch(/没有进展.*“重试”.*再次扣费/)
+    expect(text).toMatch(/“由另一个 AI 检查”默认开启.*按实际用量计费.*关闭/)
+    expect(article('automations').steps.at(-1)?.text).toMatch(/已有进展.*“继续”.*“重试”.*再次扣费/)
+  })
+
   it('separates stopping a run, disabling a schedule and pending requests', () => {
     const text = article('automations').steps.map(({ text }) => text).join('\n')
     expect(text).toMatch(/开关.*排队.*尝试停止.*已发出.*仍可能扣费/)

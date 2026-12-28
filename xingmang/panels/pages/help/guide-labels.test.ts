@@ -22,7 +22,8 @@ const guides: Record<string, Record<string, string[]>> = {
     'home/Composer.tsx': ['开始'],
     'teamwork/PlanCard.tsx': ['任务清单', '开始', '由另一个 AI 检查'],
     '../host/pages/teamwork/TeamworkComposer.tsx': ['停止'],
-    'teamwork/TeamworkPage.tsx': ['继续', '重新生成'],
+    'teamwork/TeamworkPage.tsx': ['文件', '继续', '重新生成'],
+    '../host/pages/teamwork/to-teamwork.ts': ['继续', '重试'],
   },
   'group-chat': {
     [navigation]: ['应用中心'],
