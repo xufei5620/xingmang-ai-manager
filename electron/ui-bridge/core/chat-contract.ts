@@ -880,6 +880,8 @@ export interface ChatProjectSummary {
   /** 同一账号各工具共用的列表编号。不能用它打开目录或创建对话。 */
   readonly projectId: string
   readonly displayName: string
+  /** 仅在指定工具的一栏置顶，合并搜索仍按最近时间。 */
+  readonly pinned: boolean
   readonly isDefaultWorkspace: boolean
   readonly conversationCount: number
   /** 筛选后最近一条对话的更新时间。 */
@@ -894,35 +896,116 @@ export interface ChatProjectListPage {
   readonly hasMore: boolean
 }
 
-/** 主程序和预览共用分页规则。先筛工具、归组，再分页，避免一组被对话分页截断。 */
-export function buildChatProjectPage<T extends Pick<ChatConversationSummary, 'providerId' | 'conversationId' | 'updatedAt' | 'projectFolder'>>(
+export type ChatUpdateProjectInput =
+  | { readonly projectId: string; readonly action: 'rename'; readonly displayName: string | null }
+  | { readonly projectId: string; readonly action: 'pin'; readonly providerId: string; readonly pinned: boolean }
+  | { readonly projectId: string; readonly action: 'remove'; readonly providerId: string }
+
+export function isChatProjectDisplayName(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 256 || /[\\/\x00-\x1f\x7f-\x9f\p{Bidi_Control}\u2028\u2029\ufffd\ud800-\udfff]/u.test(value)) return false
+  const name = value.trim()
+  return name.length > 0 && name.length <= 80 && !/^(?:[a-z]:|file:|\.{1,2}$)/i.test(name)
+    && !/\b(?:sk-|gh[pousr]_|AKIA|Bearer\s+)/i.test(name)
+}
+
+// Only the host and mock hold this state. Folder aliases are opaque group IDs,
+// never paths, grants, or permission to reopen an old native session elsewhere.
+export interface ChatProjectPreference {
+  displayName?: string
+  pinned?: string[]
+  removed?: Record<string, string[]>
+  linked?: { ids: string[]; displayName: string }
+}
+
+type ProjectMember = Pick<ChatConversationSummary, 'providerId' | 'conversationId' | 'updatedAt' | 'projectFolder'>
+
+export function groupChatProjects<T extends ProjectMember>(
+  records: readonly T[],
+  projectIdFor: (record: T) => string,
+  preferences: Readonly<Record<string, ChatProjectPreference>>,
+): Map<string, T[]> {
+  const links = new Map<string, string>()
+  for (const [id, settings] of Object.entries(preferences)) {
+    for (const linked of settings.linked?.ids ?? []) links.set(linked, id)
+  }
+  const groups = new Map<string, T[]>()
+  for (const record of records) {
+    const id = projectIdFor(record)
+    const projectId = links.get(id) ?? id
+    const group = groups.get(projectId)
+    if (group) group.push(record)
+    else groups.set(projectId, [record])
+  }
+  return groups
+}
+
+/** 移除记住当时的对话编号。旧对话收到回答、更新时间变化都不算新建。 */
+export function applyChatProjectUpdate(
+  preferences: Record<string, ChatProjectPreference>,
+  members: readonly ProjectMember[],
+  input: ChatUpdateProjectInput,
+): boolean {
+  if (!members.length) return false
+  const settings = preferences[input.projectId] ?? {}
+  if (input.action === 'rename') {
+    if (members[0].projectFolder.isDefaultWorkspace) return false
+    if (input.displayName === null) delete settings.displayName
+    else if (isChatProjectDisplayName(input.displayName)) settings.displayName = input.displayName.trim()
+    else return false
+  } else {
+    const { providerId } = input
+    const ids = members.filter(item => item.providerId === providerId).map(item => item.conversationId)
+    if (!ids.length) return false
+    const pins = new Set(settings.pinned)
+    if (input.action === 'remove') {
+      settings.removed = { ...settings.removed, [providerId]: ids }
+      pins.delete(providerId)
+    } else if (input.action === 'pin' && typeof input.pinned === 'boolean') {
+      if (input.pinned) pins.add(providerId)
+      else pins.delete(providerId)
+    } else return false
+    if (pins.size) settings.pinned = [...pins]
+    else delete settings.pinned
+  }
+  if (Object.keys(settings).length) preferences[input.projectId] = settings
+  else delete preferences[input.projectId]
+  return true
+}
+
+/** 主程序和预览共用分页规则。先按工具隐藏整组、置顶，再分页。 */
+export function buildChatProjectPage<T extends ProjectMember>(
   records: readonly T[],
   { providerId, cursor, limit = 50 }: ChatListProjectsInput,
   projectIdFor: (record: T) => string,
+  preferences: Readonly<Record<string, ChatProjectPreference>> = {},
 ): ChatProjectListPage | null {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) return null
-  type Group = Omit<ChatProjectSummary, 'conversationCount' | 'conversationIds'> & { conversationIds: string[] }
-  const groups = new Map<string, Group>()
-  const ordered = records.filter(record => providerId === undefined || record.providerId === providerId)
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))
-  for (const record of ordered) {
-    const projectId = projectIdFor(record)
-    const group = groups.get(projectId)
-    if (group) {
-      group.conversationIds.push(record.conversationId)
-    } else {
-      const { displayName, isDefaultWorkspace } = record.projectFolder
-      groups.set(projectId, {
-        projectId, isDefaultWorkspace, displayName: isDefaultWorkspace ? '未选择文件夹' : displayName,
-        updatedAt: record.updatedAt, conversationIds: [record.conversationId],
-      })
+  const filtered = records.filter(record => providerId === undefined || record.providerId === providerId)
+  const projects: ChatProjectSummary[] = []
+  for (const [projectId, group] of groupChatProjects(filtered, projectIdFor, preferences)) {
+    const settings = preferences[projectId]
+    const hidden = new Set<string>()
+    for (const [tool, ids] of Object.entries(settings?.removed ?? {})) {
+      const removed = new Set(ids)
+      if (!group.some(item => item.providerId === tool && !removed.has(item.conversationId))) hidden.add(tool)
     }
+    const visible = group.filter(item => !hidden.has(item.providerId))
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))
+    if (!visible.length) continue
+    const { displayName, isDefaultWorkspace } = visible[0].projectFolder
+    projects.push({
+      projectId, isDefaultWorkspace,
+      displayName: isDefaultWorkspace ? '未选择文件夹' : settings?.displayName ?? settings?.linked?.displayName ?? displayName,
+      pinned: providerId !== undefined && !!settings?.pinned?.includes(providerId),
+      updatedAt: visible[0].updatedAt, conversationCount: visible.length, conversationIds: visible.map(item => item.conversationId),
+    })
   }
-  const projects = [...groups.values()]
-  const pageCursor = (item: Group) => (providerId ?? 'all') + '.' + item.projectId
+  projects.sort((a, b) => Number(b.pinned) - Number(a.pinned)
+    || Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.conversationIds[0].localeCompare(a.conversationIds[0]))
+  const pageCursor = (item: ChatProjectSummary) => (providerId ?? 'all') + '.' + item.projectId
   const start = cursor === undefined ? 0 : projects.findIndex(item => pageCursor(item) === cursor) + 1
   if (cursor !== undefined && !start) return null
-  const items = projects.slice(start, start + limit).map(item => ({ ...item, conversationCount: item.conversationIds.length }))
+  const items = projects.slice(start, start + limit)
   const hasMore = start + items.length < projects.length
   return { items, hasMore, nextCursor: hasMore ? pageCursor(items[items.length - 1]) : null }
 }
@@ -1350,4 +1433,8 @@ export interface ChatDomainService {
 /** 只在主窗口的对话列表提供项目分组。内部托管的对话不进入这个列表。 */
 export interface ChatBridgeService extends ChatDomainService {
   listProjects(input?: ChatListProjectsInput): Promise<UiResult<ChatProjectListPage, ChatErrorCode>>
+  /** 改名各工具共用，传 null 恢复文件夹名。移除只隐藏当前工具的项目，不删除对话。 */
+  updateProject(input: ChatUpdateProjectInput): Promise<UiResult<{ readonly updated: true }, ChatErrorCode>>
+  /** 只用系统选择框确认新目录。返回的临时选择可交给新对话，旧对话的目录和授权均不变。 */
+  reselectProjectFolder(input: { readonly projectId: string }): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
 }

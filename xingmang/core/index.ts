@@ -218,6 +218,7 @@ export {
   type ChatPlanPromptRequest,
   type ChatProjectFolderRef,
   type ChatListProjectsInput,
+  type ChatUpdateProjectInput,
   type ChatProjectListPage,
   type ChatProjectSummary,
   type ChatProviderAvailability,
