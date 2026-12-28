@@ -852,7 +852,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const stopped = { cancelled: true, reason: null }
     if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]
-    if (!task.cancellable) return { cancelled: false, reason: task.step === 'install' ? '正在安装，请稍等。' : null }
+    // Antigravity 写程序要一阵子，不能说「即将完成」；别的工具到这一步只差核对装没装上。
+    if (!task.cancellable) return { cancelled: false, reason: target.kind === 'antigravity' && task.step === 'install' ? '正在安装，请稍等。' : null }
     const owner = aborts.get(toolId)
     let outcome: InstallCancellationOutcome
     if (target.kind === 'antigravity' || target.kind === 'deepseek' || (task.task === 'install' && aborts.has(toolId))) {

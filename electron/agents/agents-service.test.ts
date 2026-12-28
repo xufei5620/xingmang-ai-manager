@@ -346,7 +346,7 @@ describe('agents service', () => {
       expect(app.notices()).toEqual([])
       await app.service.install({ toolIds: [toolId] })
       await vi.waitFor(async () => expect(await app.statusOf(toolId)).toMatchObject({ step: 'install', cancellable: false }))
-      expect(await app.service.cancelInstall({ toolId })).toMatchObject({ ok: false, error: { code: 'NOT_CANCELLABLE' } })
+      expect(await app.service.cancelInstall({ toolId })).toMatchObject({ ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '正在安装，请稍等。' } })
       expect(signals[1].aborted).toBe(false)
       writing.resolve()
       await vi.waitFor(async () => expect(await app.statusOf(toolId)).toMatchObject({ kind: 'failed', detail: '安装程序出现错误' }))
