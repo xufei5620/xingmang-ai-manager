@@ -68,6 +68,7 @@ export type AutomationFailureReason =
   | 'network'
   | 'insufficient-balance'
   | 'ai-unavailable'
+  | 'model-unavailable'
   | 'ai-busy'
   | 'conversation-in-use'
   | 'tool-exited'

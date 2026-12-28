@@ -26,6 +26,7 @@ export type AgentFailureKind =
   | 'conversation-in-use'
   | 'insufficient-balance'
   | 'no-available-account'
+  | 'model-unavailable'
   | 'tool-exited'
   | 'unknown-error'
 
@@ -83,7 +84,7 @@ export type AgentEvent =
   | { readonly type: 'action-finished'; readonly sessionId: string; readonly roundId: string; readonly approvalId: string }
   /** text 是这一轮最后的回答，不含中途说的话和工具输出。toolClosed 不是 true 时，工具可能还在写文件。 */
   | { readonly type: 'round-completed'; readonly sessionId: string; readonly roundId: string; readonly text: string; readonly toolClosed: boolean }
-  | { readonly type: 'round-failed'; readonly sessionId: string; readonly roundId: string; readonly failure: AgentFailureKind; readonly hasProgress: boolean; readonly toolClosed: boolean }
+  | { readonly type: 'round-failed'; readonly sessionId: string; readonly roundId: string; readonly failure: AgentFailureKind; readonly hasProgress: boolean; readonly toolClosed: boolean; readonly requestSent?: boolean }
 
 export interface AgentPort {
   listProviders(): Promise<ReadonlyArray<AgentProvider>>

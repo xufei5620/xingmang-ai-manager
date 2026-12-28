@@ -95,6 +95,7 @@ export type TeamworkInterruptionKind =
   | 'conversation-in-use'
   | 'insufficient-balance'
   | 'no-available-account'
+  | 'model-unavailable'
   | 'tool-exited'
   | 'app-restarted'
   | 'unknown-error'
@@ -195,6 +196,10 @@ export interface TeamworkSnapshot {
   /** 主 AI 正在处理或回话：先不能再发，能停。都做完以后又问一句时，status 还是 completed，只能看这里。 */
   readonly coordinatorBusy?: boolean
   readonly coordinatorProviderId: string
+  /** 最近列清单时被拒绝的主 AI 不作为下一组分工的默认选择。 */
+  readonly coordinatorRejected?: boolean
+  /** 只表示这次失败的清单可能已扣费，不代表确认扣费。 */
+  readonly planMayHaveCharged?: boolean
   readonly permissionMode: ChatPermissionMode
   readonly reviewEnabled: boolean
   /** 只有一家能用时为 false。 */
@@ -257,6 +262,7 @@ export interface TeamworkListItem {
   readonly title: string
   readonly status: TeamworkStatus
   readonly coordinatorProviderId: string
+  readonly coordinatorRejected?: boolean
   readonly folderName: string
   readonly updatedAt: string
   /** 停下来等客户、或者做完了，是哪一次：时间变了不变，又停下来、又做完才换一个。消息中心靠它分辨读没读过，还在做的不写。 */
@@ -277,8 +283,8 @@ export interface TeamworkDomainService {
     readonly permissionMode: ChatPermissionMode
     readonly text: string
   }): TeamworkReply
-  /** 清单读不出来时，客户点了才再列一次。 */
-  regeneratePlan(input: TeamworkTarget): TeamworkReply
+  /** 客户点了才再列一次。指定另一家时，用它自己的默认模型重新列原来的要求。 */
+  regeneratePlan(input: TeamworkTarget & { readonly coordinatorProviderId?: string }): TeamworkReply
   getByConversation(input: { readonly conversationId: string }): Promise<UiResult<TeamworkSnapshot | null, TeamworkErrorCode>>
   /** 当前账号的全部分工，不发任何请求。 */
   list(): Promise<UiResult<readonly TeamworkListItem[], TeamworkErrorCode>>
