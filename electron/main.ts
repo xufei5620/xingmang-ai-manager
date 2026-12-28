@@ -699,11 +699,18 @@ function isUiCrashPageUrl(address: string): boolean {
   return URL.canParse(address) && new URL(address).pathname.endsWith(`/${uiCrashPageFile}`)
 }
 
+function setWindowAppearanceQuery(url: URL, initial: ReturnType<typeof resolveInitialWindowAppearance>): void {
+  url.searchParams.set('theme', initial.theme)
+  if (initial.highContrast) url.searchParams.set('hc', '1')
+  if (initial.largeText) url.searchParams.set('largeText', '1')
+  if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
+}
+
 // 整个界面画不出来时换上的那一页。只靠地址带这几样，不等它再来问。
-function resolveUiCrashPageUrl(theme: 'light' | 'dark', query: UiCrashPageQuery): string {
+function resolveUiCrashPageUrl(initial: ReturnType<typeof resolveInitialWindowAppearance>, query: UiCrashPageQuery): string {
   const devServerUrl = !app.isPackaged ? process.env.XINGMANG_PANELS_DEV_SERVER_URL?.trim() : undefined
   const url = new URL(uiCrashPageFile, devServerUrl || packagedApplicationBaseUrl)
-  url.searchParams.set('theme', theme)
+  setWindowAppearanceQuery(url, initial)
   url.searchParams.set('platform', process.platform === 'darwin' ? 'macos' : process.platform === 'linux' ? 'linux' : 'windows')
   if (query.failedAgain) url.searchParams.set('again', '1')
   if (query.canReturnToClassic) url.searchParams.set('classic', '1')
@@ -726,10 +733,7 @@ function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, ui
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
   const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
-  url.searchParams.set('theme', initial.theme)
-  if (initial.highContrast) url.searchParams.set('hc', '1')
-  if (initial.largeText) url.searchParams.set('largeText', '1')
-  if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
+  setWindowAppearanceQuery(url, initial)
   if (previewOnboarding) url.searchParams.set('onboardingPreview', '1')
   if (previewDashboard) url.searchParams.set('dashboardPreview', '1')
   if (recovered) url.searchParams.set('recovered', recovered)
@@ -3418,7 +3422,7 @@ if (!hasSingleInstanceLock) {
     const uiRecovery = uiShell.activeUi === '1.0' ? createUiRecovery({
       runtimeLog,
       loadInterface: async () => { await managedMainWindow?.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, undefined, uiShell)) },
-      loadCrashPage: async (query) => { await managedMainWindow?.loadURL(resolveUiCrashPageUrl(readActiveTheme(), query)) },
+      loadCrashPage: async (query) => { await managedMainWindow?.loadURL(resolveUiCrashPageUrl(resolveInitialWindowAppearance(systemService.readStoredConfig().theme), query)) },
       isInterfaceEmpty: async () => {
         if (!managedMainWindow || managedMainWindow.isDestroyed() || managedMainWindow.webContents.isCrashed()) return false
         return await managedMainWindow.webContents.executeJavaScript(`!document.getElementById('xm-root')?.childElementCount`) === true

@@ -7,12 +7,21 @@ function bridgeWith(getInfo: () => Promise<unknown>): XingmangUiBridgeApi {
 }
 
 describe('host crash page', () => {
+  it('takes only explicitly enabled display preferences before recovery starts', () => {
+    expect(readCrashAddress('?hc=1&largeText=1&reducedMotion=1')).toMatchObject({
+      highContrast: true, largeText: true, reducedMotion: true,
+    })
+    expect(readCrashAddress('?largeText=yes&hc=0&reducedMotion=false')).toMatchObject({
+      highContrast: false, largeText: false, reducedMotion: false,
+    })
+  })
+
   it('reads everything it needs to draw from its own address', () => {
-    expect(readCrashAddress('?theme=dark&platform=macos&again=1&classic=1')).toEqual({ platform: 'macos', theme: 'dark', failedAgain: true, canReturnToClassic: true })
+    expect(readCrashAddress('?theme=dark&platform=macos&again=1&classic=1')).toEqual({ platform: 'macos', theme: 'dark', failedAgain: true, canReturnToClassic: true, largeText: false, highContrast: false, reducedMotion: false })
   })
 
   it('falls back to safe values when the address is damaged', () => {
-    expect(readCrashAddress('?theme=pink&platform=beos&again=yes')).toEqual({ platform: 'windows', theme: undefined, failedAgain: false, canReturnToClassic: false })
+    expect(readCrashAddress('?theme=pink&platform=beos&again=yes')).toEqual({ platform: 'windows', theme: undefined, failedAgain: false, canReturnToClassic: false, largeText: false, highContrast: false, reducedMotion: false })
   })
 
   it('still draws when the main process never answers, answers with an error, or is not there', async () => {

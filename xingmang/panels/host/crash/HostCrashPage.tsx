@@ -11,6 +11,9 @@ const platforms: ReadonlyArray<DesktopPlatform> = ['windows', 'macos', 'linux']
 export interface CrashAddress {
   readonly platform: DesktopPlatform
   readonly theme: 'light' | 'dark' | undefined
+  readonly largeText: boolean
+  readonly highContrast: boolean
+  readonly reducedMotion: boolean
   readonly failedAgain: boolean
   readonly canReturnToClassic: boolean
 }
@@ -21,6 +24,9 @@ export function readCrashAddress(search: string): CrashAddress {
   return {
     platform: platforms.find((id) => id === query.get('platform')) ?? 'windows',
     theme: theme === 'light' || theme === 'dark' ? theme : undefined,
+    largeText: query.get('largeText') === '1',
+    highContrast: query.get('hc') === '1',
+    reducedMotion: query.get('reducedMotion') === '1',
     failedAgain: query.get('again') === '1',
     canReturnToClassic: query.get('classic') === '1',
   }
@@ -38,9 +44,8 @@ export async function readRecoveryInfo(bridge: XingmangUiBridgeApi | undefined, 
 }
 
 /** 主界面坏了才打开，所以只用地址里带的几样和 recovery、window 两组通道，不碰账号、对话那一套。 */
-export function HostCrashPage({ search }: { search: string }) {
+export function HostCrashPage({ address }: { address: CrashAddress }) {
   const bridge = window.xingmangUi
-  const [address] = useState(() => readCrashAddress(search))
   const [info, setInfo] = useState<UiRecoveryInfo>()
   const [maximized, setMaximized] = useState(false)
   const theme = address.theme ?? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')

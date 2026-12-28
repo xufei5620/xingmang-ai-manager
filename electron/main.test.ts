@@ -1128,6 +1128,15 @@ describe('main process orca workbench wiring', () => {
 })
 
 describe('main process 1.0 UI shell wiring', () => {
+  it('includes current accessibility settings in the independent crash page URL', () => {
+    const { source } = mainSource()
+    expect(moduleFunction(source, 'resolveUiCrashPageUrl').getText(source)).toContain('setWindowAppearanceQuery(url, initial)')
+    const appearance = moduleFunction(source, 'setWindowAppearanceQuery').getText(source)
+    for (const [setting, flag] of [['largeText', 'largeText'], ['highContrast', 'hc'], ['reducedMotion', 'reducedMotion']]) {
+      expect(appearance).toContain(`if (initial.${setting}) url.searchParams.set('${flag}', '1')`)
+    }
+  })
+
   it('isolates classic IPC handlers, suppresses native titleBarOverlay, and forwards billing lifecycle hooks before payment suspend/resume', () => {
     const sourceText = readMainWiringSource()
     expect(sourceText).toContain("uiShell.activeUi === 'classic'\n      ? registerIpcHandlers(")
