@@ -63,6 +63,7 @@ export type AutomationSendResult =
 
 /** 停下来的那一刻是什么样。 */
 interface AutomationTurnEnd {
+  readonly clientRequestId?: string
   /** 出过字、做过事。客户再点时是接着做，不从头来。 */
   readonly hasProgress?: boolean
   /** 没能确认工具已经关掉：可能还在写文件、还在扣费。 */
@@ -85,8 +86,8 @@ export type AutomationConversationEvent = { readonly conversationId: string } & 
     }
   /** 客户答了或批准了，AI 接着做。 */
   | { readonly type: 'resolved' }
-  | { readonly type: 'completed'; readonly text: string; readonly costLabel?: string | null; readonly stillOpen?: boolean }
-  | ({ readonly type: 'stopped'; readonly clientRequestId?: string } & AutomationTurnEnd)
+  | { readonly type: 'completed'; readonly clientRequestId?: string; readonly text: string; readonly costLabel?: string | null; readonly stillOpen?: boolean }
+  | ({ readonly type: 'stopped' } & AutomationTurnEnd)
   | ({ readonly type: 'failed'; readonly reason: AutomationFailureReason } & AutomationTurnEnd)
 )
 

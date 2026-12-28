@@ -4,8 +4,8 @@ import type {
   AutomationConversationEvent, AutomationConversationPort, AutomationHostPort, AutomationNotice, AutomationSendResult,
 } from './conversation-port'
 import {
-  CONTINUE_TEXT, failRun, interruptRun, isActive, isAwaiting, isBusy, markUnconfirmed, needsCustomer, rememberedLine,
-  reopenRun, replaceRun, replaceTask, resolveResume, resolveSkipReason, settleRestored, summarizeAnswer, toRunView, toTaskView,
+  completeRun, CONTINUE_TEXT, failRun, interruptRun, isActive, isAwaiting, isBusy, markUnconfirmed, needsCustomer, rememberedLine,
+  reopenRun, replaceRun, replaceTask, resolveResume, resolveSkipReason, settleRestored, toRunView, toTaskView,
 } from './run-state'
 import { correctMark, isAutomationSchedule, localSlot, type SlotMark } from './schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskScheduler } from './scheduler'
@@ -119,30 +119,35 @@ function isShortId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 200
 }
 
-/** 对话和各领域一起停。只等自动任务自己的结果，不让其他对话拖住写盘。 */
-function collectQuitStops() {
-  const results = new Map<string, Extract<AutomationConversationEvent, { type: 'stopped' }>>()
+/** 工具关完才会报本轮的结果。收尾期间先收回执，等齐或到时后一起写盘。 */
+function collectQuitResults() {
+  type Result = Extract<AutomationConversationEvent, { type: 'completed' | 'stopped' | 'failed' }>
+  const results = new Map<string, Result>()
+  const privateAnswers = new Set<string>()
   let check = (): void => undefined
   function resultFor(run: StoredRun) {
     const id = run.requestIds.at(-1)
-    const result = id ? results.get(id) : undefined
-    return result?.conversationId === run.conversationId ? result : undefined
+    return id && run.conversationId ? results.get(`${id}:${run.conversationId}`) : undefined
   }
   return {
     receive(event: AutomationConversationEvent) {
-      if (event.type !== 'stopped' || !event.clientRequestId) return
-      results.set(event.clientRequestId, event)
+      if (event.type === 'waiting' && event.kind === 'answer' && !event.canRemember) privateAnswers.add(event.conversationId)
+      if (event.type !== 'completed' && event.type !== 'stopped' && event.type !== 'failed') return
+      if (!event.clientRequestId) return
+      const key = `${event.clientRequestId}:${event.conversationId}`
+      if (results.has(key)) return
+      results.set(key, event.type === 'completed' && privateAnswers.has(event.conversationId) ? { ...event, text: '' } : event)
       check()
     },
     finished(runs: readonly StoredRun[]): Promise<void> {
       return new Promise((resolve) => {
         check = () => {
-          if (runs.every((run) => run.status === 'queued' || resultFor(run))) resolve()
+          if (runs.every(resultFor)) resolve()
         }
         check()
       })
     },
-    confirmed: (run: StoredRun) => resultFor(run)?.stillOpen === false,
+    resultFor,
   }
 }
 
@@ -637,10 +642,7 @@ export function createAutomationSession(
   }
 
   async function finishCompleted(run: StoredRun, text: string, costLabel: string | null, stillOpen = false): Promise<void> {
-    await record(replaceTask(replaceRun(state, run.runId, (item) => ({
-      ...item, status: 'completed', summary: item.askedSecret ? '' : summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
-      costLabel: costLabel ?? item.costLabel, endedAt: isoNow(),
-    })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
+    await record(completeRun(state, run, text, costLabel, isoNow()))
     if (stillOpen) holdPlace(run.runId, flights.get(run.runId))
     else land(run.runId)
   }
@@ -670,6 +672,7 @@ export function createAutomationSession(
   async function applyEvent(event: AutomationConversationEvent): Promise<void> {
     const run = state.runs.find((item) => item.conversationId === event.conversationId)
     if (closed || !run) return
+    if ('clientRequestId' in event && event.clientRequestId != null && event.clientRequestId !== run.requestIds.at(-1)) return
     const { runId } = run
     const flight = flights.get(runId)
     const inTurn = run.status === 'sending' || run.status === 'running' || isAwaiting(run) || run.status === 'unconfirmed'
@@ -860,9 +863,9 @@ export function createAutomationSession(
   }
 
   // 退出时对话服务和自动任务同时停。对话服务已不接新调用，但仍会给当轮送来最后一次通知。
-  let quitStops: ReturnType<typeof collectQuitStops> | undefined
+  let quitResults: ReturnType<typeof collectQuitResults> | undefined
   const unsubscribe = conversations.subscribe((event) => {
-    if (quitStops) return quitStops.receive(event)
+    if (quitResults) return quitResults.receive(event)
     void enqueue(() => applyEvent(event)).catch(environment.onError)
   })
 
@@ -1035,7 +1038,7 @@ export function createAutomationSession(
     resumed: () => scheduler.resumed(),
     async close(reason, quit) {
       if (closed) return
-      if (quit?.chatStopped) quitStops = collectQuitStops()
+      if (reason === 'app-restarted') quitResults = collectQuitResults()
       scheduler.dispose()
       cancelReload()
       for (const flight of flights.values()) {
@@ -1046,32 +1049,35 @@ export function createAutomationSession(
       await enqueue(async () => {
         closed = true
         const active = state.runs.filter(isActive)
+        const running = active.filter((run) => run.status !== 'queued' && !(run.status === 'awaiting-answer' && run.pendingRequestId === null))
         const stopped = new Set<string>()
         try {
-          if (quit?.chatStopped && quitStops) {
-            const done = Promise.race([quit.chatStopped, quitStops.finished(active)])
-            await withDeadline(done, QUIT_STOP_TIMEOUT_MS, undefined).catch(environment.onError)
+          if (quit?.chatStopped && quitResults) {
+            // 对话服务整体的收尾不能代替某一轮的回执，也不必等其他对话。
+            void quit.chatStopped.catch(environment.onError)
+            await withDeadline(quitResults.finished(running), QUIT_STOP_TIMEOUT_MS, undefined)
+          } else {
+            await Promise.all(running.map(async (run) => {
+              if (await stopConversation(run.conversationId, reason === 'app-restarted')) stopped.add(run.runId)
+            }))
           }
         } finally {
           unsubscribe()
         }
-        await Promise.all(active.map(async (run) => {
-          if (run.status === 'queued') {
-            stopped.add(run.runId)
-            return
-          }
-          const confirmed = quitStops ? quitStops.confirmed(run) : await stopConversation(run.conversationId, reason === 'app-restarted')
-          // 收到开始事件时发送的回执可能还没回来，关掉工具不能证明这次交接的结果。
-          if (confirmed && (reason !== 'app-restarted' || flights.get(run.runId)?.outcome === 'accepted')) stopped.add(run.runId)
-        }))
         const endedAt = isoNow()
-        // 确认停下的写「已停止」，没等到回应的才写「结果未确认」。
-        if (active.length > 0) {
-          await record({
-            ...state,
-            runs: state.runs.map((run) => interruptRun(run, reason, endedAt, { confirmed: stopped.has(run.runId), updateFrom: quit?.updateFrom })),
-          })
+        let next = state
+        for (const run of active) {
+          const result = quitResults?.resultFor(run)
+          if (result?.type === 'completed') {
+            next = completeRun(next, run, result.text, result.costLabel ?? null, endedAt)
+            continue
+          }
+          // 收到开始事件时发送的回执可能还没回来，关掉工具不能证明这次交接的结果。
+          const closedTool = result ? result.type === 'stopped' && result.stillOpen === false : stopped.has(run.runId)
+          const confirmed = run.status === 'queued' || (closedTool && (reason !== 'app-restarted' || flights.get(run.runId)?.outcome === 'accepted'))
+          next = replaceRun(next, run.runId, (item) => interruptRun(item, reason, endedAt, { confirmed, updateFrom: quit?.updateFrom }))
         }
+        await record(next)
         flights.clear()
       })
     },
