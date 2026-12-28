@@ -255,9 +255,11 @@ describe('host activity notifications', () => {
         expect(hostNotifier()(request)).toBe('requested')
         notifications.created.at(-1)!.click!()
       }
+      expect(hostNotifier()({ terminal: { tool: 'claude', event: 'failed', reason: 'auth' }, eventKey: 'trouble' })).toBe('requested')
+      notifications.created.at(-1)!.click!()
       expect(open).not.toHaveBeenCalled()
       for (const send of held) send()
-      expect(open.mock.calls).toEqual([['recharge'], ['messages'], ['home'], ['agents'], ['agents'], ['usage']])
+      expect(open.mock.calls).toEqual([['recharge'], ['messages'], ['home'], ['agents'], ['agents'], ['usage'], ['help']])
       expect(contents.send).not.toHaveBeenCalled()
     } finally {
       detachRendererDelivery(hold)

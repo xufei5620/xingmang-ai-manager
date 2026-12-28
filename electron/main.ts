@@ -1909,7 +1909,7 @@ if (!hasSingleInstanceLock) {
     // 界面最后一次读到的公告：界面关着时主进程拿它比对有没有新公告（released-renderer-watch.ts）。
     let lastRendererNotice: string | null = null
     // 跳页、打开工具、外部链接要界面接住才算数：界面关着、正在重新加载时先存着，好了再发。
-    const requestedPages: Partial<Record<RendererNavigationTarget, UiRequestedPage>> = { topup: 'recharge', settings: 'settings', updates: 'updates' }
+    const requestedPages: Partial<Record<RendererNavigationTarget, UiRequestedPage>> = { topup: 'recharge', settings: 'settings', updates: 'updates', health: 'help' }
     const deliverToMainWindow = <Event extends 'onNavigate' | 'onLaunchTool' | 'onExternalDeepLink'>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
       const send = () => {
         if (uiShell.activeUi === 'classic') return sendToMainWindow(event, payload)

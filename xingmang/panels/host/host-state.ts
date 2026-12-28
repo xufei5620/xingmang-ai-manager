@@ -12,6 +12,7 @@ import type {
   UiSiteId,
 } from '../../core/index'
 import type { UiRequestedPage, UiThemeChoice, XingmangUiBridgeApi } from './bridge'
+import { diagnosisRequest } from './page-request'
 
 /**
  * starting：还没问到。restoring：正在恢复上次的登录，先进首页，不让客户对着登录页等。
@@ -268,6 +269,8 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   const unsubscribes = [
     bridge.window.subscribe((event) => {
       if (event.type === 'page-requested') {
+        // 系统通知里的「查看原因」要落在帮助里的检测修复，普通的帮助入口不走这条通道。
+        if (event.page === 'help' && options.onPageRequested) diagnosisRequest.ask(true)
         options.onPageRequested?.(event.page)
         return
       }
