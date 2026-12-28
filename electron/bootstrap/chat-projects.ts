@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { lstatSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { isRecord, isStringArray } from '../input-guards'
 import type { NativeChatService } from '../native-chat/service'
@@ -112,21 +112,55 @@ function resolveOldProjectIds(settings: Preferences, records: readonly IndexedCo
   }
   if (!resolved.size) return
   for (const [old, item] of Object.entries(settings)) {
+    // A link already bound to a disk ID can outlive every original chat.
+    // Never transfer its settings to a new occupant of the same path.
+    const hasUnresolvedLink = item.linked?.ids.some(id => !resolved.get(id))
     if (item.linked) item.linked.ids = item.linked.ids.map(id => resolved.get(id) ?? id)
     const next = resolved.get(old)
-    if (!next) continue
+    if (!next || hasUnresolvedLink) continue
     delete settings[old]
     settings[next] = item
   }
 }
 
-// Only for a fresh selection verified by the native service. Match the
-// lasting identity stored by service-folders, without consuming the grant.
-function selectedFolderIdentity(directory: string): string {
+// Match the lasting identity stored by service-folders without creating
+// or consuming a grant. The directory is never opened for a conversation here.
+function inspectProjectDirectory(directory: string) {
   if (findReparseComponent(directory)) reject('PROJECT_FOLDER_NOT_FOUND')
   const info = lstatSync(directory, { bigint: true })
   if (!info.isDirectory() || info.isSymbolicLink() || !info.ino) reject('PROJECT_FOLDER_NOT_FOUND')
-  return [info.ino, info.birthtimeNs].join(':')
+  return { folderIdentity: [info.ino, info.birthtimeNs].join(':'), birthtimeNs: info.birthtimeNs }
+}
+
+// Version-one chats have no disk identity. Only on an explicit edit of
+// that project, remember the current directory's opaque ID while it is
+// still there. Looking it up later could silently bind a replacement.
+function rememberLegacyFolder(
+  settings: Preferences, projectId: string, members: readonly IndexedConversation[],
+  records: readonly IndexedConversation[], identify: ReturnType<typeof projectIds>,
+): void {
+  const item = settings[projectId]
+  const first = members[0]
+  if (!item || item.linked || first.projectFolder.isDefaultWorkspace) return
+  const directory = first.projectPath
+  if (members.some(record => record.folderIdentity || record.projectPath !== directory)
+    || records.some(record => record.folderIdentity && identify(record, true) === projectId)) return
+  if (!path.isAbsolute(directory) || path.resolve(directory) !== directory || directory === path.parse(directory).root
+    || (process.platform === 'win32' && !/^[a-z]:\\/i.test(directory))) return
+  let current: ReturnType<typeof inspectProjectDirectory>
+  try {
+    current = inspectProjectDirectory(directory)
+    if (realpathSync.native(directory) !== directory) return
+  } catch {
+    // An unplugged drive must not prevent hiding, naming or pinning a project.
+    return
+  }
+  const created = Number(current.birthtimeNs / 1_000_000n)
+  if (created <= 0 || members.some(record => created > Date.parse(record.createdAt))) return
+  const id = identify({ ...first, folderIdentity: current.folderIdentity })
+  if (settings[id] || Object.values(settings).some(entry => entry.linked?.ids.includes(id))) return
+  const linked = { ids: [id], displayName: first.projectFolder.displayName }
+  if (isPreference({ linked })) item.linked = linked
 }
 
 export function createChatProjects(
@@ -181,6 +215,7 @@ export function createChatProjects(
           resolveOldProjectIds(settings, conversations, identify)
           const members = groupChatProjects(conversations, identify, settings).get(input.projectId)
           if (!members || !applyChatProjectUpdate(settings, members, input)) reject('INVALID_INPUT')
+          rememberLegacyFolder(settings, input.projectId, members, conversations, identify)
         }, () => scope.check(lease))
         return { updated: true as const }
       })
@@ -198,7 +233,7 @@ export function createChatProjects(
         scope.check(lease)
         resolveOldProjectIds(before, initial.conversations, identify)
         const original = groupChatProjects(initial.conversations, identify, before).get(projectId)
-        if (!original || original[0].projectFolder.isDefaultWorkspace) reject('INVALID_INPUT')
+        if (!original) reject('INVALID_INPUT')
         // A fresh, unbound grant is for a future chat only. The native service
         // validates each path component and verifies the same directory again
         // when the grant is inspected, then once more when it is consumed.
@@ -208,9 +243,12 @@ export function createChatProjects(
         if (selection.canceled) return selection
         const folder = selection.folder
         if (!folder || folder.isDefaultWorkspace) reject('INVALID_INPUT')
+        // The default group contains unrelated chats. Let the customer start
+        // a new one in the chosen folder without linking the whole group to it.
+        if (original[0].projectFolder.isDefaultWorkspace) return selection
         const selected = take(await chat.hosted.inspectFolder(folder.folderId))
         scope.check(lease)
-        const folderIdentity = selectedFolderIdentity(selected.projectPath)
+        const { folderIdentity } = inspectProjectDirectory(selected.projectPath)
         const target = identify({ ...selected, folderIdentity })
         await preferences.update(lease, settings => {
           resolveOldProjectIds(settings, initial.conversations, identify)
@@ -232,7 +270,7 @@ export function createChatProjects(
           // Check the latest index against the links before this edit, on every retry.
           const { conversations } = await store.read(lease)
           scope.check(lease)
-          if (verified.projectPath !== selected.projectPath || selectedFolderIdentity(verified.projectPath) !== folderIdentity) {
+          if (verified.projectPath !== selected.projectPath || inspectProjectDirectory(verified.projectPath).folderIdentity !== folderIdentity) {
             reject('PROJECT_FOLDER_NOT_FOUND')
           }
           const groups = groupChatProjects(conversations, identify, before)
