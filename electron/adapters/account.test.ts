@@ -184,7 +184,8 @@ function createAccountFixture(initialSite: RealmAccountSiteId = 'solov') {
       storeCalls.save(siteId, identifier, password)
       state.remembered[siteId] = { identifier, password }
     },
-    clear: async () => {
+    clear: async (assertCurrent?: (identifier: string | null) => void | Promise<void>) => {
+      await assertCurrent?.(state.remembered[siteId]?.identifier ?? null)
       storeCalls.clear(siteId)
       state.remembered[siteId] = null
     },
@@ -339,6 +340,8 @@ describe('M1-03b part1 main-process account adapter', () => {
   it('supports plaintext login, rememberLogin persistence, useStoredCredential without leaking passwords, and credential-store tolerance', async () => {
     const f = createAccountFixture('solov')
     adaptersToDispose.push(() => f.adapter.dispose())
+    // 真实登录会把邮箱与账号的对应关系交给账号库，夹具里的用户名与邮箱不同。
+    f.state.hints.set('user@example.test', { realmId: 'xm-account', userId: '101' })
 
     const logged = await f.service.login({
       identifier: '  user@example.test  ',
@@ -388,6 +391,124 @@ describe('M1-03b part1 main-process account adapter', () => {
     await expect(f.service.getRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } })
     await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } })
     await expect(f.service.login({ useStoredCredential: true })).resolves.toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } })
+  })
+
+  it('keeps signed-out autofill but never lets a signed-out profile clear a remembered login', async () => {
+    const f = createAccountFixture()
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.remembered.solov = { identifier: 'alice', password: 'local-only' }
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: 'alice', hasStoredCredential: true } })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+  })
+
+  it('requires the right realm and owner for an email alias and keeps unknown credentials intact', async () => {
+    const f = createAccountFixture('solov-api')
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username: 'alice', group: null, role: 1, quota: 10, usedQuota: 0 }
+    const identifier = 'Alice@example.test'
+    f.state.remembered['solov-api'] = { identifier, password: 'local-only' }
+    f.state.hints.set(identifier.toLowerCase(), { realmId: 'xm-account', userId: '7' })
+    const hidden = { ok: true, data: { identifier: null, hasStoredCredential: false } }
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(hidden)
+    f.state.hints.clear()
+    await expect(f.service.getRememberedLogin()).resolves.toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('暂时无法确认') } })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+    f.state.hints.set(identifier.toLowerCase(), { realmId: 'api-account', userId: '7' })
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier, hasStoredCredential: true } })
+    await expect(f.service.clearRememberedLogin()).resolves.toEqual({ ok: true, data: { cleared: true } })
+    expect(f.storeCalls.clear).toHaveBeenCalledExactlyOnceWith('solov-api')
+  })
+
+  it.each(['solov', 'solov-api'] as const)('requires a matching owner even for the current profile name on %s', async siteId => {
+    const f = createAccountFixture(siteId)
+    adaptersToDispose.push(() => f.adapter.dispose())
+    const identifier = 'alias@example.test'
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username: identifier, group: null, role: 1, quota: 10, usedQuota: 0 }
+    f.state.remembered[siteId] = { identifier, password: 'local-only' }
+    f.state.hints.set(identifier, { realmId: siteId === 'solov' ? 'xm-account' : 'api-account', userId: '8' })
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: null, hasStoredCredential: false } })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+    expect(f.state.remembered[siteId]?.identifier).toBe(identifier)
+  })
+
+  it('distinguishes a failed owner lookup or credential read from an empty store without disclosing the record', async () => {
+    const f = createAccountFixture()
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username: 'alice', group: null, role: 1, quota: 10, usedQuota: 0 }
+    f.state.remembered.solov = { identifier: 'alice', password: 'local-only' }
+    const failure = new Error('alice local-only')
+    f.realmAccounts.loginHintOwner.mockRejectedValue(failure)
+    const unknown = { ok: false, error: { customerMessage: expect.stringContaining('暂时无法确认') } }
+    const result = await f.service.getRememberedLogin()
+    expect(result).toMatchObject(unknown)
+    expect(JSON.stringify(result)).not.toMatch(/alice|local-only/)
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+    f.storeCalls.read.mockImplementation(() => { throw failure })
+    await expect(f.service.getRememberedLogin()).resolves.toMatchObject(unknown)
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+  })
+
+  it('checks the owner again inside the removal queue even if the identifier stays the same', async () => {
+    const f = createAccountFixture()
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username: 'alice', group: null, role: 1, quota: 10, usedQuota: 0 }
+    f.state.remembered.solov = { identifier: 'alice@example.test', password: 'local-only' }
+    f.realmAccounts.loginHintOwner.mockResolvedValueOnce({ realmId: 'xm-account', userId: '7' })
+      .mockResolvedValue({ realmId: 'xm-account', userId: '8' })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+  })
+
+  it('does not infer ownership from the profile name alone when the site has no record', async () => {
+    const f = createAccountFixture()
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username: 'alice', group: null, role: 1, quota: 10, usedQuota: 0 }
+    f.state.remembered.solov = { identifier: 'alice', password: 'local-only' }
+    await expect(f.service.getRememberedLogin()).resolves.toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('暂时无法确认') } })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+  })
+
+  it('does not clear a different credential saved during the owner check', async () => {
+    const f = createAccountFixture()
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username: 'alice', group: null, role: 1, quota: 10, usedQuota: 0 }
+    f.state.remembered.solov = { identifier: 'alice@example.test', password: 'local-only' }
+    f.realmAccounts.loginHintOwner.mockImplementationOnce(async () => {
+      f.state.remembered.solov = { identifier: 'bob', password: 'new-login' }
+      return { realmId: 'xm-account', userId: '7' }
+    })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+    expect(f.state.remembered.solov?.identifier).toBe('bob')
+  })
+
+  it('checks the session again before clearing when the owner changes during lookup', async () => {
+    const f = createAccountFixture()
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username: 'alice', group: null, role: 1, quota: 10, usedQuota: 0 }
+    f.state.remembered.solov = { identifier: 'alice@example.test', password: 'local-only' }
+    f.realmAccounts.loginHintOwner.mockImplementationOnce(async () => {
+      f.state.revision += 1
+      f.state.account = { userId: 8, username: 'bob', group: null, role: 1, quota: 10, usedQuota: 0 }
+      f.state.remembered.solov = { identifier: 'bob', password: 'new-login' }
+      f.state.hints.set('bob', { realmId: 'xm-account', userId: '8' })
+      return { realmId: 'xm-account', userId: '7' }
+    })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: 'bob', hasStoredCredential: true } })
   })
 
   it('handles two-factor login challenges, retries on invalid codes, expiry cleanup, and commits rememberLogin on completion', async () => {
@@ -887,7 +1008,8 @@ function createRealServiceAdapterFixture() {
         }
         remembered[siteId] = { identifier, password }
       },
-      clear: async () => {
+      clear: async assertCurrent => {
+        await assertCurrent?.(remembered[siteId]?.identifier ?? null)
         remembered[siteId] = null
       },
     }),
@@ -927,6 +1049,49 @@ describe('M1-03b part1 real RealmAccountService regressions (2692-1..2692-3)', (
   const cleanups: Array<() => void> = []
   afterEach(() => {
     while (cleanups.length) cleanups.pop()?.()
+  })
+
+  it('keeps a remembered login private and intact across saved-account switches', async () => {
+    const f = createRealServiceAdapterFixture()
+    cleanups.push(() => { f.unsubscribe(); f.adapter.dispose() })
+    await expect(f.service.login({ identifier: 'b@example.test', loginPassword: 'pw' })).resolves.toMatchObject({ ok: true })
+    await expect(f.service.login({ identifier: 'a@example.test', loginPassword: 'pw', rememberLogin: true })).resolves.toMatchObject({ ok: true })
+    const saved = await f.service.listSavedAccounts()
+    if (!saved.ok) throw new Error('Expected saved accounts')
+    const alice = saved.data.find(entry => entry.username === 'alice')!
+    const bob = saved.data.find(entry => entry.username === 'bob')!
+    const own = { ok: true, data: { identifier: 'a@example.test', hasStoredCredential: true } }
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(own)
+    await expect(f.service.switchSavedAccount({ savedAccountId: bob.savedAccountId })).resolves.toMatchObject({ ok: true, data: { account: { userId: 8 } } })
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: null, hasStoredCredential: false } })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+    await expect(f.service.switchSavedAccount({ savedAccountId: alice.savedAccountId })).resolves.toMatchObject({ ok: true, data: { account: { userId: 7 } } })
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(own)
+    await expect(f.service.clearRememberedLogin()).resolves.toEqual({ ok: true, data: { cleared: true } })
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: null, hasStoredCredential: false } })
+  })
+
+  it('can return to either site and clear its own remembered login independently', async () => {
+    const f = createRealServiceAdapterFixture()
+    cleanups.push(() => { f.unsubscribe(); f.adapter.dispose() })
+    const identifier = 'a@example.test'
+    const input = { identifier, loginPassword: 'pw', rememberLogin: true }
+    const own = { ok: true, data: { identifier, hasStoredCredential: true } }
+    const empty = { ok: true, data: { identifier: null, hasStoredCredential: false } }
+    await expect(f.service.login(input)).resolves.toMatchObject({ ok: true })
+    const [xm] = await f.realmService.listSavedAccounts()
+    await f.realmService.login({ siteId: 'solov-api', username: identifier, password: 'pw' })
+    await expect(f.service.login(input)).resolves.toMatchObject({ ok: true })
+    const api = (await f.realmService.listSavedAccounts()).find(entry => entry.id !== xm.id)!
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(own)
+    await f.realmService.switchSavedAccount(xm.id)
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(own)
+    await expect(f.service.clearRememberedLogin()).resolves.toEqual({ ok: true, data: { cleared: true } })
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(empty)
+    await f.realmService.switchSavedAccount(api.id)
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(own)
+    await expect(f.service.clearRememberedLogin()).resolves.toEqual({ ok: true, data: { cleared: true } })
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(empty)
   })
 
   it('2692-1: publishes new sessionRevision after failed auth transitions, detects mid-transition expiry, and emits account-scope-reset on online 2FA', async () => {

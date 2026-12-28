@@ -4,7 +4,8 @@ import coral from '../../assets/login/lp_coral.webp'
 import gold from '../../assets/login/lp_gold.webp'
 import navy from '../../assets/login/lp_navy.webp'
 import { classNames } from '../../ui/class-names'
-import { palSpecs, readReducedMotion } from '../login/LoginPals'
+import { readReducedMotion, reducedMotionAttributes } from '../../ui/reduced-motion'
+import { palSpecs } from '../login/LoginPals'
 import { advanceBird, aimBird, hiddenBird, jumpHeight, resolveBirdOffset, type BirdMood, type BirdPose } from './bird-motion'
 import './first-run.css'
 
@@ -131,11 +132,15 @@ export function FirstRunBirds({ count, mood, layout }: FirstRunBirdsProps) {
     }
 
     const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
+    // 静止时没有下一帧来读设置，关掉「减少动画」也要能恢复。
+    const observer = new MutationObserver(restart)
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: reducedMotionAttributes })
     motion.addEventListener('change', restart)
     window.addEventListener('pointermove', followPointer)
     restart()
     return () => {
       motion.removeEventListener('change', restart)
+      observer.disconnect()
       window.removeEventListener('pointermove', followPointer)
       window.cancelAnimationFrame(frame)
       window.clearTimeout(leaving)

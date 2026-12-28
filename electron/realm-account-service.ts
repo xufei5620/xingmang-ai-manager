@@ -103,7 +103,7 @@ export interface RealmAccountService {
   stalledAccount(): { siteId: RealmAccountSiteId; userId: number } | null
   migrateLegacy(): Promise<void>
   latestLoginHint(): Promise<RealmLoginHintSummary | null>
-  loginHintOwner(identifier: string): Promise<RealmAccountOwner | null>
+  loginHintOwner(identifier: string, realmId?: AccountRealmId): Promise<RealmAccountOwner | null>
   /**
    * 主进程专用：当前登录的那个账号的凭证借给发往星芒自己另一个服务的一次请求（存储桶临时地址）。
    * 没登录、正在换账号、这种账号借不了都抛错；借的途中换了人也抛（STALE），借到的结果不算数。
@@ -686,7 +686,10 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     restoringAccount: () => restoring ? { ...restoring } : null,
     stalledAccount: () => stalled ? { ...stalled } : null,
     latestLoginHint: async () => { await migrateLegacy(); return options.vault.latestLoginHint() },
-    loginHintOwner: async (identifier: string) => { await migrateLegacy(); return options.vault.loginHintOwner(identifier) },
+    loginHintOwner: async (identifier: string, realmId?: AccountRealmId) => {
+      await migrateLegacy()
+      return options.vault.loginHintOwner(identifier, realmId)
+    },
     withServiceAuthorization })
 
   async function withServiceAuthorization<T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean): Promise<T> {

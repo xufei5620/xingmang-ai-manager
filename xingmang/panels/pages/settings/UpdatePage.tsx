@@ -33,14 +33,13 @@ interface UpdatePageProps extends UpdateHandlers {
   rollbackRecordUnreadable?: boolean
   dark: boolean
   releases: ReadonlyArray<ReleaseNote>
-  checkOnStart: boolean
   downloadAutomatically: boolean
   runningTaskCount: number
   /** 装之前要说的一句，下载好了、能点“重启更新”时才显示。 */
   installNote?: string | null
   /** 各系统卸载时能选什么不一样，不给就不显示卸载。 */
   uninstall?: { dataSizeLabel?: string; toolsSizeLabel?: string; onUninstall(choice: UninstallChoice): Promise<SettingsActionResult> }
-  onPreferencesChange(change: { checkOnStart?: boolean; downloadAutomatically?: boolean }): void
+  onPreferencesChange(change: { downloadAutomatically: boolean }): void
 }
 
 interface UpdateSummary {
@@ -98,11 +97,16 @@ export function UpdatePage(props: UpdatePageProps) {
         {state.status === 'ready' && props.installNote && <p className="settings-update-note">{props.installNote}</p>}
         {state.status === 'downloading' && <ProgressBar percent={state.percent} label="下载进度" />}
       </SettingsCard>
-      <SettingsHeading>更新</SettingsHeading>
-      <SettingsCard>
-        <SettingsRow title="启动时检查更新"><Switch label="启动时检查更新" checked={props.checkOnStart} onChange={(checkOnStart) => props.onPreferencesChange({ checkOnStart })} /></SettingsRow>
-        {!pausedAfterRollback && <SettingsRow title="自动下载更新"><Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} /></SettingsRow>}
-      </SettingsCard>
+      {!pausedAfterRollback && (
+        <>
+          <SettingsHeading>更新</SettingsHeading>
+          <SettingsCard>
+            <SettingsRow title="自动下载更新" description="星芒启动时会检查更新。开启后会自动下载，并可能在启动、空闲或退出时自动安装。">
+              <Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} />
+            </SettingsRow>
+          </SettingsCard>
+        </>
+      )}
       {uninstall && (
         <>
           <SettingsHeading>其他</SettingsHeading>

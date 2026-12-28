@@ -87,7 +87,7 @@ export function AppearancePage({ theme, preferences, background, unavailable = [
       </SettingsCard>
       <SettingsHeading>显示</SettingsHeading>
       <SettingsCard>
-        <SettingsRow title="减少动画"><Switch label="减少动画" checked={preferences.reduceMotion} onChange={(reduceMotion) => onChange({ reduceMotion })} /></SettingsRow>
+        <SettingsRow title="减少动画" description="关闭后仍跟随系统的动画设置"><Switch label="减少动画" checked={preferences.reduceMotion} onChange={(reduceMotion) => onChange({ reduceMotion })} /></SettingsRow>
         {!unavailable.includes('highContrast') && <SettingsRow title="增强对比度"><Switch label="增强对比度" checked={preferences.highContrast} onChange={(highContrast) => onChange({ highContrast })} /></SettingsRow>}
         <SettingsRow title="硬件加速" description={accelerationPending ? '重启星芒后生效' : '出现黑屏或花屏时请关闭'}><Switch label="硬件加速" checked={preferences.hardwareAcceleration} onChange={(hardwareAcceleration) => onChange({ hardwareAcceleration })} /></SettingsRow>
       </SettingsCard>

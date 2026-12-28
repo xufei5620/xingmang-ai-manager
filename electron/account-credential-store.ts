@@ -75,11 +75,20 @@ export class AccountCredentialStore {
     private readonly storage: SafeStorageLike,
   ) {}
 
-  async read(): Promise<PersistedAccountCredentials | null> {
-    if (!isSafeStorageUsable(this.storage)) return null
-    const content = await readSafeUtf8File(this.filePath, FILE_LABEL, MAX_FILE_BYTES).catch(() => null)
-    if (!content) return null
-    return decodePersistedAccountCredentials(content, this.storage)
+  async read(purpose: 'login' | 'profile' = 'login'): Promise<PersistedAccountCredentials | null> {
+    // Autofill can open empty on failure. The profile must distinguish a
+    // missing file from one that exists but could not be checked.
+    try {
+      if (!isSafeStorageUsable(this.storage)) throw new Error()
+      const content = await readSafeUtf8File(this.filePath, FILE_LABEL, MAX_FILE_BYTES)
+      if (content === null) return null
+      const record = decodePersistedAccountCredentials(content, this.storage)
+      if (!record) throw new Error()
+      return record
+    } catch {
+      if (purpose === 'profile') throw new Error('暂时无法确认是否已记住密码。')
+      return null
+    }
   }
 
   save(identifier: string, password: string): Promise<void> {
@@ -101,8 +110,13 @@ export class AccountCredentialStore {
     })
   }
 
-  clear(): Promise<void> {
-    return this.enqueue(() => removeSafeDataFile(this.filePath, FILE_LABEL))
+  clear(assertCurrent?: (identifier: string | null) => void | Promise<void>): Promise<void> {
+    return this.enqueue(async () => {
+      // A save already in the queue may replace the credential after the
+      // profile checked ownership. Recheck inside the same queue as removal.
+      if (assertCurrent) await assertCurrent((await this.read())?.identifier ?? null)
+      await removeSafeDataFile(this.filePath, FILE_LABEL)
+    })
   }
 
   private enqueue(operation: () => Promise<void>): Promise<void> {
