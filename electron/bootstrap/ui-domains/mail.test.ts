@@ -3,9 +3,11 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import tls from 'node:tls'
+import { safeStorage } from 'electron'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UI_DOMAIN_CAPABILITY_MATRIX } from '../../../xingmang/core/capability-matrix'
 import { createFakeMailbox } from '../../mail/mailbox-server.test-support'
+import { createMailStore } from '../../mail/mail-store'
 import { createFakeModel, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
 import { RemoteFeatureOffError } from '../../remote-features'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -34,9 +36,9 @@ const alice: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision: 1 }
 const bob: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
 const directories: string[] = []
 
-async function createFixture() {
-  const userDataDirectory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
-  directories.push(userDataDirectory)
+async function createFixture(savedDirectory?: string) {
+  const userDataDirectory = savedDirectory ?? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
+  if (!savedDirectory) directories.push(userDataDirectory)
   let lease: UiAccountLease | null = alice
   let isSwitching = false
   let isOff = false
@@ -92,6 +94,12 @@ async function createFixture() {
       expect((await runtime.service.getState()).ok).toBe(false)
     },
     switchOff() { isOff = true },
+    expire() {
+      // A rejected session outside a login transition only notifies accountChanged.
+      const previous = lease
+      lease = null
+      runtime.accountChanged?.({ lease, previous, userChanged: previous !== null })
+    },
     connect: async () => unwrap(await runtime.service.connectMailbox({ providerId: 'qq', address: 'lin@qq.com', credential })),
     async switchTo(next: UiAccountLease | null) {
       await beginSwitch()
@@ -300,8 +308,7 @@ describe('mail runtime', () => {
   })
 })
 
-/** 点了「重启并安装」，新版本没装上，星芒还开着。 */
-describe('mail after a quit that was called off', () => {
+describe('mail after a pause', () => {
   beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 27, 7, 0) }) })
   afterEach(() => { vi.useRealTimers() })
 
@@ -323,6 +330,116 @@ describe('mail after a quit that was called off', () => {
       await waitForDisk()
     }
   }
+
+  it('hangs up on expiry without quiesce and skips a missed morning when the same customer signs back in', async () => {
+    system.canEncrypt = false
+    const fixture = await openConnected()
+    const { runtime, mailbox, model, sockets, log } = fixture
+    await fixture.finish()
+    mailbox.options.answer = (command) => command === 'UID SEARCH' ? 'silent' : undefined
+    const visits = mailbox.hosts.length
+    unwrap(await runtime.service.runNow({ clientRequestId: 'click-2' }))
+    await until(() => expect(mailbox.hosts).toHaveLength(visits + 1))
+    await until(() => expect(mailbox.commands.at(-1)).toContain('UID SEARCH'))
+    fixture.expire()
+    expect(sockets.at(-1)?.destroyed).toBe(true)
+    fixture.expire()
+    runtime.online?.()
+    runtime.resumed?.()
+    await waitForDisk()
+    mailbox.options.answer = undefined
+    mailbox.options.mails.push(mailFrom(3, new Date()))
+    await vi.advanceTimersByTimeAsync(2 * 3_600_000)
+    expect(await runtime.service.getState()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    expect(vi.getTimerCount()).toBe(0)
+    expect(mailbox.hosts).toHaveLength(visits + 1)
+    expect(model.calls).toHaveLength(1)
+    expect(log.mock.calls.filter(([level]) => level === 'error')).toEqual([])
+
+    // 第一次密码输错，仍然没有登录。
+    await fixture.switchTo(null)
+    await fixture.switchTo({ ...alice, sessionRevision: 3 })
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(unwrap(await runtime.service.getState())).toMatchObject({ enabled: true, mailboxes: [{ health: 'ok' }], reports: [{ status: 'ready' }] })
+    expect(mailbox.hosts).toHaveLength(visits + 1)
+    expect(model.calls).toHaveLength(1)
+    mailbox.options.mails.push(mailFrom(4, new Date()))
+    await waitForMorningRun(fixture)
+    await fixture.finish()
+    expect(mailbox.hosts).toHaveLength(visits + 2)
+    expect(model.calls).toHaveLength(2)
+    runtime.dispose?.()
+  })
+
+  it('skips a missed digest even when restarted between expiry and signing back in', async () => {
+    const fixture = await openConnected()
+    await fixture.finish()
+    fixture.expire()
+    await fixture.runtime.prepareToQuit?.()
+    fixture.runtime.dispose?.()
+    vi.setSystemTime(new Date(2026, 11, 27, 10))
+    const reopened = await createFixture(fixture.userDataDirectory)
+    try {
+      const store = createMailStore({
+        userDataDirectory: reopened.userDataDirectory, storage: safeStorage, owner: { realmId: 'xm-account', userId: '1' }, isCurrent: () => true,
+      })
+      // 收信前还要异步写盘，单看模拟邮箱的访问次数会漏掉已经排上队的补跑。
+      const { profile } = await store.load()
+      expect([profile?.after, profile?.owed]).toEqual(['2026-12-27 10:00', null])
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(unwrap(await reopened.runtime.service.getState())).toMatchObject({
+        enabled: true, mailboxes: [{ health: 'ok' }], reports: [{ status: 'ready' }],
+      })
+      expect(reopened.mailbox.hosts).toHaveLength(0)
+      expect(reopened.model.calls).toHaveLength(0)
+    } finally {
+      await reopened.runtime.prepareToQuit?.()
+      reopened.runtime.dispose?.()
+    }
+  })
+
+  it('does not retry an interrupted scheduled collection after expiry or give its mailbox to another account', async () => {
+    system.canEncrypt = false
+    const fixture = await openConnected()
+    const { runtime, mailbox, model } = fixture
+    await fixture.finish()
+    mailbox.options.answer = (command) => command === 'UID SEARCH' ? 'silent' : undefined
+    await waitForMorningRun(fixture)
+    await until(() => expect(mailbox.commands.at(-1)).toContain('UID SEARCH'))
+    const visits = mailbox.hosts.length
+    fixture.expire()
+    await waitForDisk()
+    expect(await runtime.service.getState()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    mailbox.options.answer = undefined
+    await fixture.switchTo({ ...alice, sessionRevision: 3 })
+    runtime.online?.()
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(unwrap(await runtime.service.getState())).toMatchObject({ enabled: true, mailboxes: [{ health: 'ok' }] })
+    expect(mailbox.hosts).toHaveLength(visits)
+    expect(model.calls).toHaveLength(1)
+    fixture.expire()
+    await fixture.switchTo(bob)
+    expect(unwrap(await runtime.service.getState())).toMatchObject({ mailboxes: [], reports: [], enabled: false })
+    runtime.dispose?.()
+  })
+
+  it('does not send an already dispatched batch again after expiry and a fresh login', async () => {
+    const fixture = await openConnected()
+    const { runtime, model, mailbox } = fixture
+    await fixture.finish()
+    model.answer = () => 'hang'
+    mailbox.options.mails.push(mailFrom(3, new Date()))
+    await waitForMorningRun(fixture)
+    await until(() => expect(model.calls).toHaveLength(2))
+    fixture.expire()
+    await waitForDisk()
+    expect(runtime.activeWork?.()).toMatchObject([{ count: 0, mayCost: false }])
+    await fixture.switchTo({ ...alice, sessionRevision: 3 })
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(unwrap(await runtime.service.getState()).reports[0]).toMatchObject({ status: 'result-unknown' })
+    expect(model.calls).toHaveLength(2)
+    runtime.dispose?.()
+  })
 
   it('collects the mail every morning again, asked nobody in between, and makes up once what came due in between', async () => {
     const fixture = await openConnected()

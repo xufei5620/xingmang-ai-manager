@@ -8,6 +8,7 @@ import type { OpenMailSocket } from '../../mail/imap-session'
 import { mailDigestOffMessage } from '../../remote-features'
 import { resolveAllowedExternalUrl } from '../../security'
 import { createExternalShellLauncher } from '../../system-shell'
+import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MailDomainService } from '../../ui-bridge/core/mail-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveUnattendedParts } from './unattended'
@@ -42,6 +43,7 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
   /** 准备退出以后，到退出、或者没退成为止：谁来叫都不重新打开。 */
   let suspended = false
   let transitioning = false
+  let expired: UiAccountLease | null = null
 
   async function openUrl(url: string): Promise<boolean> {
     const allowed = resolveAllowedExternalUrl(url, mailWebUrls)
@@ -78,11 +80,19 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
     ...(parts.openSocket ? { openSocket: parts.openSocket } : {}),
   })
 
+  function applyAccount(lease: UiAccountLease | null): void {
+    // 过期后密码输错了还没登上，继续停着，不能把同一个人的内存邮箱当成主动退出清掉。
+    if (!lease && expired) return
+    const skipMissed = expired !== null && lease?.siteId === expired.siteId && lease.userId === expired.userId
+    expired = null
+    void service.switchAccount(lease, skipMissed)
+  }
+
   /** 打开软件、换好账号、没换成、没退成都叫它：按现在登录的是谁来。 */
   function followAccount(): void {
     // 正在换的时候问不出是谁，跟没登录分不开：那时叫下去，不能加密的电脑上会把邮箱忘掉。
     if (disposed || suspended || transitioning) return
-    void service.switchAccount(environment.captureAccount()?.lease ?? null)
+    applyAccount(environment.captureAccount()?.lease ?? null)
   }
 
   void environment.accountSessionReady.then(followAccount, () => undefined)
@@ -93,9 +103,16 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
       transitioning = true
       return service.pause()
     },
-    accountChanged({ lease, userChanged }) {
-      // 同一个人续期不停在做的，马上换成新的代次，不然接下来发的事件界面收不到。
-      if (!disposed && !suspended && !userChanged && lease) void service.switchAccount(lease)
+    accountChanged({ lease, previous, userChanged }) {
+      if (disposed || transitioning) return
+      // 请求遇到 401 时只有这次通知，不经过 quiesce，也不会再有 transitionSettled。
+      if (!lease && userChanged) {
+        expired = previous
+        void service.pause('expired')
+      } else if (lease && !suspended) {
+        // 同一个人续期只换代次，不停在做的。
+        applyAccount(lease)
+      }
     },
     transitionSettled() {
       transitioning = false
