@@ -152,6 +152,78 @@ describe('unsent bot requests', () => {
     expect(unwrap(await service.getOverview()).draft).toBeNull()
   })
 
+  it.each(['周五记账', ''])('cancels the old request if the customer edits it to "%s" while choosing an AI', async (edit) => {
+    await service.dispose()
+    let release!: () => void
+    let choosing!: () => void
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    const started = new Promise<void>((resolve) => { choosing = resolve })
+    const listOptions = async () => { choosing(); await waiting; return [] }
+    const complete = vi.fn(async () => '不是配置')
+    service = kit.createService({ model: { listOptions, complete } })
+    await keep('上次的旧稿')
+    kit.signIn('7')
+    await keep(text)
+    const starting = service.describeDraft({ request: text.trim(), clientRequestId: requestId() })
+    await started
+    await keep(edit)
+    release()
+    const result = await starting
+    expect(result).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+    expect(complete).not.toHaveBeenCalled()
+    await service.dispose()
+    service = start()
+    expect(await readRequest()).toBe(edit || null)
+  })
+
+  it('checks for a newer edit at the last handoff before sending the description', async () => {
+    let release!: () => void
+    let preparing!: () => void
+    const ready = new Promise<void>((resolve) => { preparing = resolve })
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    const dispatch = vi.fn(() => config)
+    kit.answer = async (request) => {
+      preparing()
+      await waiting
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      return dispatch()
+    }
+    await keep(text)
+    const { draftId } = unwrap(await service.describeDraft({ request: text.trim(), clientRequestId: requestId() }))
+    await ready
+    await keep('周五记账')
+    release()
+    const draft = await untilDraft(draftId, ({ phase }) => phase !== 'writing')
+    expect(dispatch).not.toHaveBeenCalled()
+    expect(draft).toMatchObject({ phase: 'failed', failureMessage: expect.stringContaining('已取消生成配置') })
+    await service.dispose()
+    service = start()
+    expect(await readRequest()).toBe('周五记账')
+  })
+
+  it('keeps a paid answer and the next request when the edit comes after the handoff', async () => {
+    let finish!: (answer: string) => void
+    let sent!: () => void
+    const handedOver = new Promise<void>((resolve) => { sent = resolve })
+    const answer = new Promise<string>((resolve) => { finish = resolve })
+    kit.answer = async (request) => {
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      sent()
+      return answer
+    }
+    await keep(text)
+    const { draftId } = unwrap(await service.describeDraft({ request: text.trim(), clientRequestId: requestId() }))
+    await handedOver
+    await keep('周五记账')
+    finish(config)
+    await untilDraft(draftId, ({ phase }) => phase === 'configuring')
+    expect(kit.requests).toHaveLength(1)
+    await service.dispose()
+    service = start()
+    expect(await readRequest()).toBe('周五记账')
+  })
+
   it('keeps the renewed session input across a failed generation and restart', async () => {
     await keep('上次的旧稿')
     kit.signIn('7')

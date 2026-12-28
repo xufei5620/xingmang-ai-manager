@@ -1,7 +1,7 @@
 import type { ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
 import type { CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
 import type { UiDomainError } from '../../../core/common'
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
@@ -26,6 +26,7 @@ interface DescribeBoxProps {
   requestDraft?: RequestDraft
   voiceButton?: ReactNode
   onDescribe(request: string): ActionResult
+  onNotify: BotsActions['onNotify']
 }
 
 type RequestStatus =
@@ -49,13 +50,15 @@ function sameRequest(text: string, returned: string): boolean {
 }
 
 /** 用一句话说清让 Bot 做什么。 */
-export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDescribe, requestDraft }: DescribeBoxProps) {
+export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDescribe, onNotify, requestDraft }: DescribeBoxProps) {
   // 旧失败回执里的字可能已被清空。只有没接主程序的预览用它代替实际保存的描述。
   const [returned] = useState(initialRequest ?? (requestDraft ? undefined : failedRequest))
   const [request, setRequest] = useState(returned ?? '')
   const [status, setStatus] = useState<RequestStatus>({ kind: requestDraft ? 'reading' : 'editing' })
   const [readAttempt, setReadAttempt] = useState(0)
   const latestWrite = useRef<Promise<boolean> | null>(null)
+  const cancelSubmit = useRef<(() => void) | null>(null)
+  useLayoutEffect(() => () => { cancelSubmit.current?.() }, [])
   const input = useRef<HTMLInputElement>(null)
   const [pending, run] = usePending()
   const empty = request.trim() === ''
@@ -129,7 +132,15 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
       // 续期时最后一笔可能根本没到 Bot 服务。只补存输入框里的原文，不重发生成请求。
       if (requestDraft && status.kind !== 'saved') {
         const writing = latestWrite.current ?? save(requestDraft, request)
-        if (!await writing) return
+        // 切页仍然保存原文，但不能等到客户已经离开才开始生成。
+        cancelSubmit.current = () => {
+          cancelSubmit.current = null
+          onNotify({ text: '已取消生成配置，未发送请求。' })
+        }
+        const saved = await writing
+        if (!cancelSubmit.current) return
+        cancelSubmit.current = null
+        if (!saved) return
       }
       await onDescribe(request.trim())
     })
@@ -201,7 +212,7 @@ export function BotWelcome({ kinds, voiceButton, actions, requestDraft }: { kind
         </div>
         <div className="bots-own">
           <p>自定义 Bot</p>
-          <DescribeBox voiceButton={voiceButton} onDescribe={actions.onDescribe} requestDraft={requestDraft} />
+          <DescribeBox voiceButton={voiceButton} onDescribe={actions.onDescribe} onNotify={actions.onNotify} requestDraft={requestDraft} />
         </div>
       </div>
     </ScrollArea>
