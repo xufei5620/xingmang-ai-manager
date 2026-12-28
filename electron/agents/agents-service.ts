@@ -3,10 +3,11 @@
 import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityStatus } from '../antigravity-service'
 import type { AccountSourceSwitchResult } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
-import { configReadFailure, configRepairAttention, configRepairIssue } from '../account-tool-setup-plan'
+import { configRepairAttention, configRepairIssue } from '../account-tool-setup-plan'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
+import { noteToolConfigWrite } from '../config-read-cache'
 import { configWriteBlockerIn } from '../config-write-blocker'
 import type { DiskSpaceReading } from '../disk-space'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
@@ -106,11 +107,13 @@ export interface AgentsService extends AgentsDomainService {
 }
 
 type FactPart = 'system' | 'externals' | 'antigravity' | 'harness' | 'config'
+type AgentActionResult = UiResult<AgentsAccepted, AgentsErrorCode>
 
 const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'harness', 'config']
 const accountParts: readonly FactPart[] = ['externals', 'antigravity', 'config']
 /** 这么久没看过，再进这一页时重新看一遍。 */
 const factsExpireMs = 5 * 60_000
+const unreadableConfigMessage = '未能读取工具配置，请检查文件权限后重试。'
 
 function withoutCli(system: NonNullable<AgentToolFacts['system']>, provider: ActiveProviderId): NonNullable<AgentToolFacts['system']> {
   return {
@@ -611,7 +614,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   /** 改配置的活一个工具一次只做一件；Codex 两端共用一份配置，算同一个。 */
-  function change(id: AgentToolId, fallback: string, work: () => Promise<string>): UiResult<AgentsAccepted, AgentsErrorCode> {
+  function change(id: AgentToolId, fallback: string, work: () => Promise<string>): AgentActionResult {
     const key = configProvider(id) ?? agentTools[id].target.kind
     if (isBusy(id) || changing.has(key)) return refused('TOOL_BUSY', `${spaced(id)}正在处理上一项操作，请稍后再试。`, true)
     if (detectedStatus(id, facts).kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[id].name}。`)
@@ -638,7 +641,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
    * 走配置窗口那条现成的保存：核对密钥、先备份再写、写坏了退回，并记成客户自己填的，以后自动写密钥时不动它。
    * 明文只交给那两条，失败的原因也不原样记日志：服务器的回话里可能带着它。
    */
-  async function saveOwnKey(id: AgentToolId, provider: ActiveProviderId, apiKey: string): Promise<UiResult<AgentsAccepted, AgentsErrorCode>> {
+  async function saveOwnKey(id: AgentToolId, provider: ActiveProviderId, apiKey: string): Promise<AgentActionResult> {
     const account = deps.captureAccount()
     if (!account) return refused('CREDENTIAL_NOT_SAVED', '请先登录账号。')
     changing.add(provider)
@@ -679,9 +682,37 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     await refresh(['config'])
   }
 
+  function configReadable(provider: ActiveProviderId): boolean {
+    const config = facts.config?.providers[provider]
+    return !!config && !config.configReadFailed
+  }
+
+  function retryConfigRead(): Promise<void> {
+    // 文件解除占用时，大小、时间可能都没变。让 config:get 的短时缓存也作废，只重读配置，不重新扫描安装状态。
+    noteToolConfigWrite()
+    return refresh(['config'])
+  }
+
+  async function withReadableConfig(
+    provider: ActiveProviderId | null,
+    work: () => AgentActionResult | Promise<AgentActionResult>,
+  ): Promise<AgentActionResult> {
+    if (provider && !configReadable(provider)) {
+      const account = deps.captureAccount()
+      await retryConfigRead()
+      if (!account?.isCurrent()) return refused('READ_FAILED', '账号已更换，请重试。', true)
+      if (!configReadable(provider)) return refused('READ_FAILED', unreadableConfigMessage, true)
+    }
+    return work()
+  }
+
   /** 只给这一次的决定。等工具打开成功，才记住沿用过期密钥。 */
   async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<'ready' | 'keep' | 'cancel'> {
-    if (facts.config?.providers[provider]?.configReadFailed) throw new Error(configReadFailure.reason)
+    if (!configReadable(provider)) {
+      await retryConfigRead()
+      assertSameAccount()
+      if (!configReadable(provider)) throw new Error(unreadableConfigMessage)
+    }
     const repair = configRepairAttention(facts.config?.providers[provider])
     if (repair) throw new Error(repair.reason)
     const setup = deps.system.toolSetup
@@ -940,21 +971,23 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     async setSource({ toolId, source }) {
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
       const provider = configProvider(toolId)
-      if (provider && facts.config?.providers[provider]?.configReadFailed) return refused('READ_FAILED', configReadFailure.reason, true)
-      if (currentSource(toolId, facts) === source && !(provider && configRepairIssue(facts.config?.providers[provider]))) return accepted
-      return change(toolId, '账号未能切换。', () => changeSource(toolId, source))
+      return withReadableConfig(provider, () => {
+        if (currentSource(toolId, facts) === source && !(provider && configRepairIssue(facts.config?.providers[provider]))) return accepted
+        return change(toolId, '账号未能切换。', () => changeSource(toolId, source))
+      })
     },
     async saveOwnKey({ toolId, ownApiKey }) {
       const provider = configProvider(toolId)
       if (!provider || !agentTools[toolId].sources.includes('customer-own-credential')) return refused('NOT_SUPPORTED', '该工具不支持自有 API Key。')
-      if (facts.config?.providers[provider]?.configReadFailed) return refused('READ_FAILED', configReadFailure.reason, true)
-      if (isBusy(toolId) || changing.has(provider)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
-      if (detectedStatus(toolId, facts).kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[toolId].name}。`)
-      // 空的不能往下传：保存那边把空当成“沿用已保存的那把”。
-      const key = normalizePastedApiKey(ownApiKey)
-      if (!key) return refused('CREDENTIAL_NOT_SAVED', pastedApiKeyFormatMessage)
-      if (isMaskedApiKey(key)) return refused('CREDENTIAL_NOT_SAVED', maskedApiKeyMessage)
-      return saveOwnKey(toolId, provider, key)
+      return withReadableConfig(provider, () => {
+        if (isBusy(toolId) || changing.has(provider)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
+        if (detectedStatus(toolId, facts).kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[toolId].name}。`)
+        // 空的不能往下传：保存那边把空当成“沿用已保存的那把”。
+        const key = normalizePastedApiKey(ownApiKey)
+        if (!key) return refused('CREDENTIAL_NOT_SAVED', pastedApiKeyFormatMessage)
+        if (isMaskedApiKey(key)) return refused('CREDENTIAL_NOT_SAVED', maskedApiKeyMessage)
+        return saveOwnKey(toolId, provider, key)
+      })
     },
     async listModels({ toolId }) {
       const provider = configProvider(toolId)

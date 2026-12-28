@@ -149,7 +149,7 @@ import {
   scanReuseMs,
 } from './system-service-context'
 import { createCliInstallService } from './cli-install-service'
-import { createConfigSaveService } from './config-save-service'
+import { createConfigSaveService, type AccountSave } from './config-save-service'
 import type { StandingInstructionsSaveResult } from './standing-instructions'
 import { createOfficialCredentialService, type RestoreConfigBackupInput } from './official-credential-service'
 import { createToolRouteFollowService } from './tool-route-follow-service'
@@ -487,7 +487,7 @@ export interface SystemService {
     payload: ConfigSavePayload,
     previewOnboarding: boolean,
     assertBeforeWrite?: () => void,
-    ownership?: { source: 'account'; automatic: boolean },
+    ownership?: AccountSave,
   ): Promise<ReturnType<typeof saveProviderConfig>>
   switchToOfficialAccount(provider: ProviderId, mode?: ConfigSavePayload['mode']): ReturnType<typeof switchProviderToOfficialAccount> | Promise<ReturnType<typeof switchProviderToOfficialAccount>>
   /** 「验证密钥」：替客户问一次 DeepSeek 这把密钥能不能用（deepseek-key-check.ts）。可选 = 旧实现不提供。 */

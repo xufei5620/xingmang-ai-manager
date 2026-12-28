@@ -1,3 +1,5 @@
+import type { AppConfigSummary } from '../../../../electron/ipc-contract'
+
 /**
  * 打开工具时碰上工具自己都读不了的配置文件（model.ts 的 brokenConfigOf）。以前跟「还没连上账号」
  * 混在一起，一律说「请先确认账号连接，再打开工具。」还顺手弹出配置窗口；客户在里面怎么点都修不好
@@ -24,4 +26,11 @@ const launchMessages: ReadonlySet<string> = new Set(Object.values(brokenConfigLa
 
 export function isBrokenConfigLaunchMessage(message: string): boolean {
   return launchMessages.has(message.trim())
+}
+
+/** 暂时读不到时既不能判断要修哪一项，也不能把它当成还没连接账号。 */
+export async function readGrokConfigForLaunch(readConfig: () => Promise<AppConfigSummary>): Promise<AppConfigSummary> {
+  const config = await readConfig().catch(() => null)
+  if (!config || config.providers.grok.configReadFailed) throw new Error('未能读取工具配置，请重新检测。')
+  return config
 }

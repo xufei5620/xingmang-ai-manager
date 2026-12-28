@@ -1,20 +1,23 @@
 // 主窗口业务通道的处理器：工具配置的读写、切换账号来源、修提醒设置、补模板缺省项、查型号。
 // 换线路定点改写要的账号信息也在这里交给 system-service，撤销时一并收回。
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import { validateStandingInstructions } from '../../standing-instructions'
-import { apiKeyDigest } from '../../backups'
+import { apiKeyDigest, type ConfigRestoreGuard } from '../../backups'
 import { isActiveProviderId, type ProviderId } from '../../catalog'
 import { configureManagedClis, type ManagedCliKeyStoreLike } from '../../account-cli-provisioner'
 import { configRepairIssue } from '../../account-tool-setup-plan'
-import { AccountSourceServiceUnavailableError, accountSourcePreferredModel, switchAccountSource } from '../../account-source-switch'
+import { AccountSourceConfigChangedError, AccountSourceServiceUnavailableError, GrokWriteUnconfirmedError, accountSourcePreferredModel, switchAccountSource } from '../../account-source-switch'
 import { emptyRunningToolsReport } from '../../running-tools'
 import { redactHomeDirectory } from '../../startup-log'
 import { isActiveExternalToolId, parseExternalClientConfigRequest } from '../../external-client-contract'
 import { assertOpenableConfigDirectory } from '../../config-directory'
-import { assertSafeConfigPath, providerConfigPaths, resolveConfigWriteBlocker } from '../../config-files-context'
-import { defaultProviderConfigRoots, providerConfigRoot } from '../../codex-home'
+import { assertSafeConfigPath, providerConfigPaths, requireRawConfigBytes, resolveConfigWriteBlocker } from '../../config-files-context'
+import { defaultProviderConfigRoots, providerConfigRoot, type ProviderConfigRoots } from '../../codex-home'
+import type { AccountSave } from '../../config-save-service'
+import { resolveRelocatedPath } from '../../relocated-folders'
 import type { CliModelHints } from '../../cli-model-defaults'
 import type { ToolModelCheck, ToolTemplateFillResult } from '../../ipc-contract'
 import { isMaskedApiKey, maskedApiKeyMessage, normalizePastedApiKey, pastedApiKeyFormatMessage } from '../../pasted-api-key'
@@ -22,6 +25,51 @@ import { parseConfigSaveRequest, parseRunningToolsProviders } from '../parsers/t
 import { deepSeekKeyMessages } from '../../deepseek-platform'
 import { parseLegacyManualSourceMarkers } from '../../tool-route-source-marker'
 import type { IpcHandlerContext } from './context'
+
+// The backup predates two model lookups. Compare the actual bytes, including preferences
+// outside the provider summary. After commit use the write plan, never a later disk read
+// that might already contain another editor's work. Digests stay in this invocation.
+function observeAccountSwitch(provider: ProviderId, roots: ProviderConfigRoots, started: () => void) {
+  const sourceRoot = providerConfigRoot(provider, roots)
+  const paths = providerConfigPaths(provider, roots)
+  function version(file: string) {
+    assertSafeConfigPath(file, sourceRoot, 'file')
+    const content = requireRawConfigBytes(file, '工具配置')
+    return content === null ? null : createHash('sha256').update(content).digest('hex')
+  }
+  const versions = new Map(paths.map(file => [resolveRelocatedPath(file), version(file)]))
+  function assertOriginalFile(file: string) {
+    if (versions.get(resolveRelocatedPath(file)) !== version(file)) {
+      throw new Error('工具配置在切换期间发生变化，已保留现有配置，请重新检测')
+    }
+  }
+  const write: NonNullable<AccountSave['switchWrite']> = {
+    assertOriginal() { paths.forEach(assertOriginalFile) },
+    beforeReplace(file) {
+      if (paths.includes(file)) assertOriginalFile(file)
+      started()
+    },
+    onCommitted(plans) {
+      for (const plan of plans) {
+        if (!paths.includes(plan.path)) continue
+        versions.set(resolveRelocatedPath(plan.path), 'remove' in plan ? null : createHash('sha256').update(plan.content).digest('hex'))
+      }
+    },
+  }
+  function restoreGuard(preSaveFingerprint: string): ConfigRestoreGuard {
+    return {
+      provider, sourceRoot, preSaveFingerprint,
+      assertCurrent() {
+        if (paths.some(file => !versions.has(resolveRelocatedPath(file)))) throw new AccountSourceConfigChangedError()
+      },
+      assertFileVersion(target) {
+        const file = paths.find(candidate => resolveRelocatedPath(candidate) === target)
+        if (!file || version(file) !== versions.get(target)) throw new AccountSourceConfigChangedError()
+      },
+    }
+  }
+  return { write, restoreGuard, sourceRoot }
+}
 
 export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 'agents' = 'main'): () => void {
   const {
@@ -245,6 +293,8 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
     const identity = currentBackupAccountId()
     const context = await readBackupAccountContext()
     let saveStarted = false
+    let switchWrite: AccountSave['switchWrite']
+    let restoreGuard: ConfigRestoreGuard | undefined
     const result = await switchAccountSource({
       writeStarted: () => saveStarted,
       configWriteBlocker: (id) => {
@@ -275,11 +325,24 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
         return null
       },
       wasOfficial: (id) => (service.readStoredConfig().officialProviders ?? []).includes(id),
-      createBackup: (id) => options.backupStore.create(id, 'pre-save', undefined, context),
+      createBackup: (id) => {
+        const files = target === 'account' && options.providerRoots && !options.previewOnboarding
+          ? observeAccountSwitch(id, options.providerRoots, () => { saveStarted = true }) : undefined
+        const backup = options.backupStore.create(id, 'pre-save', undefined, context)
+        if (files) {
+          files.write.assertOriginal()
+          switchWrite = files.write
+          const fingerprint = options.backupStore.preSaveFingerprint?.(backup.id, id, files.sourceRoot)
+          if (fingerprint) restoreGuard = files.restoreGuard(fingerprint)
+        }
+        return backup
+      },
       restoreBackup: async (id) => {
         let stillCurrent = false
         const restore = () => {
-          const restored = options.backupStore.restore(id, context)
+          const restored = restoreGuard
+            ? options.backupStore.restore(id, context, restoreGuard)
+            : options.backupStore.restore(id, context)
           stillCurrent = context !== null && currentBackupAccountId() === identity
           return restored
         }
@@ -307,18 +370,29 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
         const model = accountSourcePreferredModel(current, () => service.relayModelBeforeOfficial?.(id))
         // 用户亲手点的切换：intent 'explicit' 才穿得过「来源未确认不自动改写」那道闸。
         // 切换来源没有确认丢弃读坏的额度记录；签发仍走保留限制、读坏就停止的入口。
-        // 签发、查型号和保存都会报「服务暂时不可用」。进入保存后就不能再保证配置和官方凭据都没动过。
+        // 保存内部还要等型号和工具检测。能跟踪写入时以首次替换为界，旧调用仍按进入保存处理。
+        let unconfirmed: GrokWriteUnconfirmedError | undefined
         const outcome = await configureManagedClis(
           automaticProvisioning, {
             fetchAvailableModels: (...args) => service.fetchAvailableModels(...args),
             noteRouteFollowRestart: service.noteRouteFollowRestart?.bind(service),
-            saveConfig: (...args) => {
-              saveStarted = true
-              return service.saveConfig(...args)
+            saveConfig: async (...args) => {
+              const [payload, preview, check, ownership] = args
+              try {
+                if (switchWrite && ownership) return await service.saveConfig(payload, preview, check, { ...ownership, switchWrite })
+                saveStarted = true
+                return await service.saveConfig(...args)
+              } catch (error) {
+                // configureManagedClis only carries the message back. Preserve this result
+                // separately so a server message cannot opt a failed write out of rollback.
+                if (error instanceof GrokWriteUnconfirmedError) unconfirmed = error
+                throw error
+              }
             },
           }, [id], model ? { [id]: model } : {}, options.previewOnboarding, options.managedCliKeys, mode, 'explicit',
         )
         logManagedCliFailures(outcome)
+        if (unconfirmed) throw unconfirmed
         if (!saveStarted && outcome.failed.some((item) => item.serviceUnavailable)) throw new AccountSourceServiceUnavailableError()
         if (outcome.failed.length) throw new Error(outcome.failed.map((item) => item.message).join('；'))
         if (!outcome.configured.includes(id)) throw new Error('工具没有返回配置写入结果')

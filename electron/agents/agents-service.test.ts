@@ -2,6 +2,7 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
 import type { ActiveProviderId } from '../catalog'
+import { createConfigReadCache } from '../config-read-cache'
 import { InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
 import type { IpcHandlerContext } from '../ipc/handlers/context'
 import { registerConfigHandlers } from '../ipc/handlers/config'
@@ -542,6 +543,88 @@ describe('agents service', () => {
     await fixture.service.launch({ toolId: 'claude' })
     await vi.waitFor(() => expect(fixture.notices()[0]).toContain('配置文件已损坏'))
     expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:launch')
+  })
+
+  async function unreadableGrok() {
+    // A temporary lock can clear without changing the file stamp or expiring the read cache.
+    const cache = createConfigReadCache<unknown>({ now: () => 1 })
+    const read = vi.fn<() => unknown>(() => ({ providers: { grok: { configReadFailed: true } } }))
+    const fixture = createFixture({
+      'config:get': () => cache.read('same-account', [], () => ({ value: read(), stamps: new Map() })),
+      'config:switch-account-source': () => ({ message: '已切换到官方账号' }),
+      'models:list': () => ['grok-4.6'],
+      'config:save': () => ({}),
+    })
+    fixture.installed.add('grok')
+    await fixture.ready()
+    expect(read).toHaveBeenCalledTimes(1)
+    function expectNoAction() {
+      expect(fixture.whenReady).not.toHaveBeenCalled()
+      const actions = ['config:switch-account-source', 'config:save', 'models:list', 'workspace:choose', 'cli:launch']
+      expect(fixture.run.mock.calls.filter(([channel]) => actions.includes(channel))).toEqual([])
+    }
+    return { ...fixture, read, expectNoAction }
+  }
+
+  it('rechecks Grok on the same page and launches only once for twelve concurrent clicks', async () => {
+    const fixture = await unreadableGrok()
+    fixture.read.mockReturnValue(fixture.config)
+    await Promise.all(Array.from({ length: 12 }, () => fixture.service.launch({ toolId: 'grok' })))
+    await vi.waitFor(() => expect(fixture.notices()).toHaveLength(1))
+    expect(fixture.read).toHaveBeenCalledTimes(2)
+    expect(fixture.notices()).toEqual(['已打开 Grok'])
+    expect(fixture.run.mock.calls.filter(([channel]) => channel === 'cli:launch')).toHaveLength(1)
+    expect(fixture.scan).toHaveBeenCalledTimes(1)
+    const snapshot = await fixture.service.getSnapshot()
+    expect(snapshot.ok && snapshot.data.tools.find(({ id }) => id === 'grok')?.source).toBe('account')
+  })
+
+  it('rechecks Grok before switching and skips a switch if the recovered source already matches', async () => {
+    const fixture = await unreadableGrok()
+    fixture.read.mockReturnValue(fixture.config)
+    expect(await fixture.service.setSource({ toolId: 'grok', source: 'account' })).toMatchObject({ ok: true })
+    expect(fixture.read).toHaveBeenCalledTimes(2)
+    expect(fixture.run).not.toHaveBeenCalledWith('config:switch-account-source', expect.anything(), expect.anything())
+    const other = await unreadableGrok()
+    other.read.mockReturnValue(other.config)
+    expect(await other.service.setSource({ toolId: 'grok', source: 'official' })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(other.notices()).toEqual(['已切换到官方账号']))
+    expect(other.run).toHaveBeenCalledWith('config:switch-account-source', ['grok', 'official'], expect.anything())
+  })
+
+  it('allows a customer credential after Grok becomes readable again', async () => {
+    const fixture = await unreadableGrok()
+    fixture.read.mockReturnValue(fixture.config)
+    expect(await fixture.service.saveOwnKey({ toolId: 'grok', ownApiKey: 'local-fixture-only' })).toMatchObject({ ok: true })
+    expect(fixture.run).toHaveBeenCalledWith('config:save', [expect.objectContaining({ provider: 'grok', mode: 'merge' })], expect.anything())
+  })
+
+  it.each(['launch', 'switch', 'save'])('stops a Grok %s if the account changes during a reread', async (action) => {
+    const fixture = await unreadableGrok()
+    const pending = deferred<unknown>()
+    fixture.read.mockReturnValue(pending.promise)
+    const result = action === 'launch' ? fixture.service.launch({ toolId: 'grok' })
+      : action === 'switch' ? fixture.service.setSource({ toolId: 'grok', source: 'official' })
+        : fixture.service.saveOwnKey({ toolId: 'grok', ownApiKey: 'local-fixture-only' })
+    await vi.waitFor(() => expect(fixture.read).toHaveBeenCalledTimes(2))
+    fixture.switchUser()
+    pending.resolve(fixture.config)
+    if (action === 'launch') await vi.waitFor(() => expect(fixture.notices()[0]).toContain('账号已更换'))
+    else expect(await result).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('账号已更换') } })
+    fixture.expectNoAction()
+  })
+
+  it('keeps blocking actions if the config reread throws and retries on the next click', async () => {
+    const fixture = await unreadableGrok()
+    fixture.read.mockImplementation(() => { throw new Error('read failed') })
+    await fixture.service.launch({ toolId: 'grok' })
+    await vi.waitFor(() => expect(fixture.notices()[0]).toContain('读取'))
+    expect(await fixture.service.setSource({ toolId: 'grok', source: 'official' })).toMatchObject({ ok: false, error: { code: 'READ_FAILED' } })
+    expect(await fixture.service.saveOwnKey({ toolId: 'grok', ownApiKey: 'local-fixture-only' })).toMatchObject({ ok: false, error: { code: 'READ_FAILED' } })
+    fixture.expectNoAction()
+    fixture.read.mockReturnValue(fixture.config)
+    await fixture.service.launch({ toolId: 'grok' })
+    await vi.waitFor(() => expect(fixture.notices()[1]).toBe('已打开 Grok'))
   })
 
   it('does not open, switch or probe a credential for an unreadable Grok', async () => {

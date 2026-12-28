@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ConfigBackupStore } from './backups'
 import { providerBaseUrls } from './catalog'
@@ -102,6 +103,60 @@ describe('Grok config repair on source changes', () => {
     expect(value).toMatchObject({ model: { other: { model: 'keep' } }, preferences: { color: 'keep' } })
     if (target === 'official') expect(value.model).not.toHaveProperty('chosen')
     else expect(value.model).toMatchObject({ chosen: { model: testModels.grok } })
+  })
+
+  it.each(['account', 'official'] as const)('keeps unknown model settings with the same value as a missing alias on %s repair', (target) => {
+    fc.assert(fc.property(fc.stringMatching(/^[a-z0-9_]{1,12}$/), (suffix) => {
+      const other = { custom_title: 'missing', ['other_' + suffix]: 'missing', image_description: 'personal' }
+      const references = { default: 'missing', web_search: 'missing', session_summary: 'missing', allowed_models: ['missing', 'personal'] }
+      const original = TOML.stringify({ models: { ...references, ...other }, model: { personal: { model: 'keep' } } })
+      const config = grok(original)
+      const result = config.repair(target)
+      expect(fs.readFileSync(result.backups[0], 'utf8')).toBe(original)
+      const value = TOML.parse(fs.readFileSync(config.file, 'utf8'))
+      expect(value.models).toEqual(target === 'official'
+        ? { ...other, allowed_models: ['personal'] }
+        : { ...other, ...references })
+      expect(value.model).toMatchObject({ personal: { model: 'keep' } })
+    }), { numRuns: 8 })
+  })
+
+  it.each(['account', 'official'] as const)('repairs a non-table Grok model collection only on explicit %s repair', (target) => {
+    for (const invalid of ['"custom"', '["custom"]', 'false', '2026-01-01']) {
+      const original = 'model = ' + invalid + '\n[models]\ndefault = "chosen"\ncustom_title = "keep"\n' + custom
+      const config = grok(original)
+      expect(config.inspect().configBroken).toBeUndefined()
+      expect(config.inspect().grokModelIncomplete).toBe(true)
+      expect(config.merge).toThrow()
+      expect(fs.readFileSync(config.file, 'utf8')).toBe(original)
+      let filesBeforeReplace: string[] = []
+      const result = config.repair(target, { beforeReplace: (file) => {
+        if (file === config.file) filesBeforeReplace = fs.readdirSync(path.dirname(file))
+      } })
+      expect(filesBeforeReplace).toContain(path.basename(result.backups[0]))
+      expect(fs.readFileSync(result.backups[0], 'utf8')).toBe(original)
+      expect(config.inspect().grokModelIncomplete).toBeUndefined()
+      expect(config.inspect().hasApiKey).toBe(target === 'account')
+      const value = TOML.parse(fs.readFileSync(config.file, 'utf8'))
+      expect(value).toMatchObject({ models: { custom_title: 'keep' }, preferences: { color: 'keep' } })
+      if (target === 'official') {
+        expect(value.model).toBeUndefined()
+        expect(value.models).not.toHaveProperty('default')
+      } else {
+        expect(value.models).toMatchObject({ default: 'chosen' })
+        expect(value.model).toMatchObject({ chosen: { model: testModels.grok, base_url: providerBaseUrls.grok } })
+      }
+    }
+  })
+
+  it('does not infer a missing model from a custom value without a named default', () => {
+    const original = 'model = "custom"\n' + custom
+    const config = grok(original)
+    expect(config.inspect().grokModelIncomplete).toBeUndefined()
+    expect(config.merge).toThrow()
+    expect(() => config.repair('account')).toThrow()
+    expect(() => config.repair('official')).toThrow()
+    expect(fs.readFileSync(config.file, 'utf8')).toBe(original)
   })
 
   it('still adds a missing default on merge without replacing unrelated settings', () => {

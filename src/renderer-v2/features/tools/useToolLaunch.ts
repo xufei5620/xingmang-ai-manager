@@ -6,7 +6,7 @@ import type { AccountBootstrapView } from '../app/useAccountBootstrap'
 import type { AppApi, AppToast, Perform, Toolbox, ToolsApi } from '../app/runtime-context'
 import type { WindowOs } from '../app/window-os'
 import { accountKeyChangeInProgress } from './account-bootstrap'
-import { brokenConfigLaunchMessages } from './broken-config-launch'
+import { brokenConfigLaunchMessages, readGrokConfigForLaunch } from './broken-config-launch'
 import { offersCodexDesktopRestartOnOpen } from './codex-desktop-open'
 import { resolveToolKeySyncFailure } from './key-sync-failure'
 import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchDeclined, launchWaitLabel, launchWarning } from './launch-notice'
@@ -116,7 +116,8 @@ export function useToolLaunch(options: ToolLaunchOptions) {
       if (!launchIsCurrent(epoch)) return null
       const current = toolbox.snapshot
       if (!current) throw new Error('请先完成工具检测')
-      let config = await toolsApi.readConfig()
+      const readConfig = () => id === 'grok' ? readGrokConfigForLaunch(toolsApi.readConfig) : toolsApi.readConfig()
+      let config = await readConfig()
       if (!launchIsCurrent(epoch)) return null
       let tool = presentTools({ ...current, config }).find((entry) => entry.id === id)
       if (!tool) throw new Error('本机无法打开该工具')
@@ -128,7 +129,7 @@ export function useToolLaunch(options: ToolLaunchOptions) {
       if (waited === 'stop') return null
       if (waited === 'waited') {
         // 那一轮刚写进去的密钥要读进来，接下去修配置、核对模型看的才是新的那份。
-        config = await toolsApi.readConfig()
+        config = await readConfig()
         if (!launchIsCurrent(epoch)) return null
         tool = presentTools({ ...current, config }).find((entry) => entry.id === id) ?? tool
       }

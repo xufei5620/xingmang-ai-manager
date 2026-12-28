@@ -17,6 +17,19 @@ import { uiPageNames } from './ui-page-names'
  */
 export type AccountSourceTarget = 'account' | 'official'
 
+/** 配置已经另存过时，来源标记和官方凭据也不能再按旧备份写回。 */
+export class AccountSourceConfigChangedError extends Error {
+  constructor() {
+    super('工具配置在切换后发生变化，已保留现有配置，未自动恢复。请重新检测。')
+  }
+}
+
+export class GrokWriteUnconfirmedError extends Error {
+  constructor() {
+    super('Grok 配置已写入，但暂时无法确认，请重新检测。')
+  }
+}
+
 export interface AccountSourceSwitchResult {
   provider: ProviderId
   target: AccountSourceTarget
@@ -178,7 +191,10 @@ export async function switchAccountSource(
 
   async function rollBack(): Promise<string | null> {
     const failures: string[] = []
-    try { await deps.restoreBackup(backupId) } catch (error) { failures.push(errorText(error)) }
+    try { await deps.restoreBackup(backupId) } catch (error) {
+      if (error instanceof AccountSourceConfigChangedError) throw error
+      failures.push(errorText(error))
+    }
     if (target === 'account') {
       try { await deps.restoreOfficialCredentials(provider) } catch (error) { failures.push(errorText(error)) }
     }
@@ -227,6 +243,8 @@ export async function switchAccountSource(
   try {
     await deps.writeAccountConfig(provider)
   } catch (error) {
+    // 只有完整写入并登记来源后才会报这条。读回遇到占用不代表写坏，不能拿旧配置盖过去。
+    if (error instanceof GrokWriteUnconfirmedError) throw error
     if (error instanceof AccountSourceServiceUnavailableError && deps.writeStarted?.() !== true) {
       deps.log?.('warn', 'account-source.service-unavailable', `${toolName(provider)} 切到当前账号时服务暂时不可用，配置没有改动`, { provider, backupId })
       throw new Error(`改用当前账号未完成：${error.message}原配置未改动。`)
