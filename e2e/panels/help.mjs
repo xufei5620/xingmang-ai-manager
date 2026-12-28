@@ -59,6 +59,22 @@ export default function register({ check, open, visit }) {
   const description = (page) => page.getByRole('textbox', { name: '问题描述' })
   const screenshot = (page) => page.getByRole('img', { name: '已附上的截图' })
 
+  checkHelp('opens network and update settings at their own sections', async (page) => {
+    for (const [title, target] of [
+      ['AI 工具安装失败', '网络设置'], ['AI 响应慢或长时间无响应', '网络设置'],
+      ['无法连接网络', '网络设置'], ['更新失败或无法重启更新', '版本更新'],
+    ]) {
+      await button(page, title).click()
+      await button(page.locator('article'), target).click()
+      const settings = page.getByRole('dialog', { name: '设置' })
+      await settings.waitFor()
+      assert.equal(await settings.locator('nav [aria-current=page]').innerText(), target)
+      await page.keyboard.press('Escape')
+      await settings.waitFor({ state: 'detached' })
+      await button(page, '返回帮助与客服').click()
+    }
+  })
+
   checkHelp('keeps edits across article, search and diagnosis suggestions until copied', async (page) => {
     await button(page, '提交问题').click()
     await description(page).fill('我的草稿')

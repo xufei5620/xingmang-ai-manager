@@ -13,7 +13,7 @@ import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
 import type { UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
-import { diagnosisRequest } from '../page-request'
+import { diagnosisRequest, settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 import {
   articlesForOpenFeatures, createActionWaiter, failureOf, logSources, pageOfTarget, presentLogs, presentRun, presentServices,
@@ -168,6 +168,7 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
         onOpenTarget={(target) => {
           if (target === 'diagnosis') return open({ id: 'diagnosis' })
           const id = pageOfTarget(target, openFeatures)
+          if (id === 'settings' && target === 'network-settings') settingsRequest.ask('network')
           if (id) navigate(id)
         }}
         onOpenDiagnosis={() => open({ id: 'diagnosis' })}

@@ -268,7 +268,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     issueId: 'proxy',
     steps: [
       { text: '运行检测修复，检查网络、代理与证书。', action: { label: '检测修复', target: 'diagnosis' } },
-      { text: '在公司网络中使用时，可能需要添加企业网络证书。', action: { label: '网络设置', target: 'network-settings' } },
+      { text: '在“网络设置”里把“线路”设为“自动”，或换一条线路再试。若提示重启后完全生效，先保存工作再重启星芒。', action: { label: '网络设置', target: 'network-settings' } },
     ],
   },
   {
