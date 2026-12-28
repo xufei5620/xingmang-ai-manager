@@ -67,17 +67,13 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
       currentVersion={update.value.currentVersion}
       dark={dark}
       releases={update.value.releases}
-      checkOnStart={settings.value.settings.checkUpdatesOnStart}
       downloadAutomatically={settings.value.settings.downloadUpdatesAutomatically}
       runningTaskCount={runningTaskCount}
       installNote={update.value.installNote}
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
       onRestart={() => leave(() => void start(() => updates.install()))}
-      onPreferencesChange={({ checkOnStart, downloadAutomatically }) => change({
-        ...(checkOnStart !== undefined ? { checkUpdatesOnStart: checkOnStart } : {}),
-        ...(downloadAutomatically !== undefined ? { downloadUpdatesAutomatically: downloadAutomatically } : {}),
-      })}
+      onPreferencesChange={({ downloadAutomatically }) => change({ downloadUpdatesAutomatically: downloadAutomatically })}
     />
   )
 }

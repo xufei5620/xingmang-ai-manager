@@ -12,6 +12,14 @@ import { settleAction } from './use-settings-action'
 function doNothing() {}
 
 describe('update actions', () => {
+  it('keeps manual checks and automatic downloads without offering to disable startup checks', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
+      downloadAutomatically={false} runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('检查更新</button>')
+    expect(html).toContain('aria-label="自动下载更新"')
+    expect(html).not.toContain('aria-label="启动时检查更新"')
+  })
+
   it.each(['install', 'download'] as const)('hides the %s retry only for manual installation', step => {
     function draw(manualInstallOnly: boolean) {
       const state = {
@@ -19,7 +27,7 @@ describe('update actions', () => {
         failedStep: step === 'install' ? 'install' as const : undefined,
       }
       return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
-        checkOnStart downloadAutomatically runningTaskCount={0} onCancelDownload={doNothing} onCheck={doNothing}
+        downloadAutomatically runningTaskCount={0} onCancelDownload={doNothing} onCheck={doNothing}
         onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     }
     const html = draw(true)

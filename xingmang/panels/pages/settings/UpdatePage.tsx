@@ -31,14 +31,13 @@ interface UpdatePageProps extends UpdateHandlers {
   currentVersion: string
   dark: boolean
   releases: ReadonlyArray<ReleaseNote>
-  checkOnStart: boolean
   downloadAutomatically: boolean
   runningTaskCount: number
   /** 装之前要说的一句，下载好了、能点“重启更新”时才显示。 */
   installNote?: string | null
   /** 各系统卸载时能选什么不一样，不给就不显示卸载。 */
   uninstall?: { dataSizeLabel?: string; toolsSizeLabel?: string; onUninstall(choice: UninstallChoice): Promise<SettingsActionResult> }
-  onPreferencesChange(change: { checkOnStart?: boolean; downloadAutomatically?: boolean }): void
+  onPreferencesChange(change: { downloadAutomatically: boolean }): void
 }
 
 interface UpdateSummary {
@@ -95,7 +94,6 @@ export function UpdatePage(props: UpdatePageProps) {
       </SettingsCard>
       <SettingsHeading>更新</SettingsHeading>
       <SettingsCard>
-        <SettingsRow title="启动时检查更新"><Switch label="启动时检查更新" checked={props.checkOnStart} onChange={(checkOnStart) => props.onPreferencesChange({ checkOnStart })} /></SettingsRow>
         <SettingsRow title="自动下载更新"><Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} /></SettingsRow>
       </SettingsCard>
       {uninstall && (
