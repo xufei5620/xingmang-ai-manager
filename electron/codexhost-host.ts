@@ -1431,9 +1431,9 @@ function windowsChildStatus(
     || !Number.isSafeInteger(child.startedAtMs) || child.startedAtMs <= 0
     || !/^\d+$/u.test(identity.startTimeId ?? '') || !Number.isSafeInteger(started) || started <= 0
   ) return 'unknown'
-  // The reported spawn time is approximate, but an image created after
-  // the host already received the spawn event cannot be the same process.
-  if (child.recordedAtMs !== undefined && started > child.recordedAtMs) return 'mismatch'
+  // For worker reports both timestamps are upper bounds. The worker samples
+  // its clock after spawn returns, before the host receives the message.
+  if (child.recordedAtMs !== undefined && started > Math.min(child.startedAtMs, child.recordedAtMs)) return 'mismatch'
   if (Math.abs(started - child.startedAtMs) > PROCESS_IDENTITY_TIME_TOLERANCE_MS) return 'mismatch'
   if (actual === expected) return 'match'
   // Custom inspectors can report a bare launcher followed by its arguments.
@@ -1721,12 +1721,13 @@ async function defaultKillTrackedChild(
   platform: NodeJS.Platform,
   identity: CodexhostProcessIdentity,
   deadline: number,
+  isCurrent: () => boolean,
 ): Promise<void> {
   if (!Number.isSafeInteger(child.pid) || child.pid <= 0) return
 
   if (platform === 'win32') {
     await inspectWindowsProcessIdentitiesBatch([child.pid], deadline, (current) =>
-      windowsChildStatus(child, current) === 'match'
+      isCurrent() && windowsChildStatus(child, current) === 'match'
       && current.startTimeId === identity.startTimeId
       && current.commandLine === identity.commandLine,
     )
@@ -1807,7 +1808,11 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   const sessionReleasers = new Map<string, () => Promise<void>>()
   const sessionAttachmentDirs = new Map<string, HostAttachmentRoot>()
   const sensitiveSecrets = new Set<string>()
-  const trackedChildren = new Map<number, { readonly workerEpoch: number; readonly info: CodexhostTrackedChildProcess }>()
+  const trackedChildren = new Map<number, {
+    readonly workerEpoch: number
+    readonly info: CodexhostTrackedChildProcess
+    windowsStartTimeId?: string
+  }>()
   const pendingCrashCleanups = new Set<Promise<void>>()
   const pendingWindowsWorkers = new Set<CodexhostWorkerProcess>()
 
@@ -1869,10 +1874,31 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     }
 
     const existing = trackedChildren.get(pid)
-    if (existing && existing.workerEpoch === epoch && existing.info.startedAtMs <= startedAtMs) {
-      trackedChildren.delete(pid)
-    }
+    if (!existing || existing.workerEpoch !== epoch) return true
+    // The Windows adapters echo the original spawn stamp on exit.
+    if (platform === 'win32'
+      ? startedAtMs > 0 && existing.info.startedAtMs === startedAtMs && existing.info.sessionId === msg.sessionId
+      : existing.info.startedAtMs <= startedAtMs) trackedChildren.delete(pid)
     return true
+  }
+
+  function trackedChildStatus(
+    entry: CodexhostTrackedChildProcess,
+    identity: CodexhostProcessIdentity | null | undefined,
+  ): WindowsChildStatus {
+    if (platform !== 'win32') {
+      if (!identity) return 'unknown'
+      return matchesTrackedChildIdentity(entry, identity, platform) ? 'match' : 'gone'
+    }
+    const tracked = trackedChildren.get(entry.pid)
+    if (tracked?.info !== entry) return 'gone'
+    const status = windowsChildStatus(entry, identity)
+    if (status !== 'match' || !identity) return status
+    // Spawn time is approximate. Once the OS supplies a creation time for
+    // this record, every retry must identify that exact process.
+    if (tracked.windowsStartTimeId !== undefined && tracked.windowsStartTimeId !== identity.startTimeId) return 'mismatch'
+    tracked.windowsStartTimeId = identity.startTimeId
+    return 'match'
   }
 
   async function inspectIdentitiesOnce(
@@ -1975,28 +2001,30 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     const identities = useWindowsHandles
       ? await inspectWindowsProcessIdentitiesBatch(pids, deadline, (identity) => {
           const child = trackedChildren.get(identity.pid)?.info
-          return !!child && entries.includes(child) && windowsChildStatus(child, identity) === 'match'
+          return !!child && entries.includes(child) && trackedChildStatus(child, identity) === 'match'
         })
       : await inspectIdentitiesOnce(pids, deadline)
     await Promise.allSettled(entries.map(async (entry) => {
       if (windows && trackedChildren.get(entry.pid)?.info !== entry) return
       const identity = identities.get(entry.pid)
-      if (!identity || (windows && windowsChildStatus(entry, identity) === 'unknown')) return
-      if (!matchesTrackedChildIdentity(entry, identity, platform)) {
+      if (!identity) return
+      const status = trackedChildStatus(entry, identity)
+      if (status === 'unknown') return
+      if (status !== 'match') {
         if (identity.exists) {
           options.log?.('warn', 'codexhost.child.cleanup.skipped-mismatch', '进程身份校验未通过（疑似 PID 复用），已跳过强杀', {
             pid: entry.pid,
             engine: entry.engine,
           })
         }
-        if (windows) forgetChild(entry)
+        if (windows && status === 'gone') forgetChild(entry)
         return
       }
       if (useWindowsHandles) return
       try {
         const kill = options.killTrackedChild
         if (!kill) {
-          await defaultKillTrackedChild(entry, platform, identity, deadline)
+          await defaultKillTrackedChild(entry, platform, identity, deadline, () => trackedChildren.get(entry.pid)?.info === entry)
         } else if (windows) {
           await withWindowsDeadline(deadline, () => kill(entry))
         } else {
@@ -2281,7 +2309,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     if (expectedGeneration !== undefined && expectedGeneration !== hostGeneration) {
       return Promise.reject(new CodexhostHostError('accountSwitched', '账号已切换，已中止本次 CodexHost 启动'))
     }
-    if (activeWorker) {
+    if (activeWorker && !shutdownPromise) {
       return Promise.resolve(activeWorker)
     }
     if (startPromise) {
@@ -2584,12 +2612,15 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       return
     }
 
+    // A start requested during a retry waits for this shutdown itself.
+    // Only a start already in flight when shutdown began can be awaited.
+    const priorStart = startPromise
     const run = (async () => {
       if (pendingWindowsWorkers.size) {
         await Promise.all([...pendingWindowsWorkers].map((child) => finishWindowsWorker(child, deadline)))
       }
-      if (startPromise) {
-        await startPromise.catch(() => undefined)
+      if (priorStart) {
+        await priorStart.catch(() => undefined)
       }
       const worker = activeWorker
       if (!worker) {
@@ -3272,9 +3303,18 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     })
   }
 
+  function hasPendingWindowsChild(sessionId?: string): boolean {
+    if (platform !== 'win32') return false
+    for (const { info } of trackedChildren.values()) {
+      if (sessionId === undefined || info.sessionId === sessionId) return true
+    }
+    return false
+  }
+
   async function close(sessionId?: string, timeoutMs = controlCommandTimeoutMs): Promise<{ readonly sessionId?: string; readonly closed: boolean }> {
+    let result: { readonly sessionId?: string; readonly closed: boolean }
     try {
-      return await sendCommand({
+      result = await sendCommand({
         command: 'close',
         sessionId,
         payload: sessionId ? { sessionId } : {},
@@ -3283,6 +3323,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     } finally {
       await releaseSessionResources(sessionId)
     }
+    return hasPendingWindowsChild(sessionId) ? { ...result, closed: false } : result
   }
 
   async function deleteSession(sessionId: string, timeoutMs = controlCommandTimeoutMs): Promise<{ readonly sessionId: string; readonly deleted: boolean }> {
@@ -3343,12 +3384,13 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       const unconfirmedPids: number[] = []
       for (const entry of entries) {
         const identity = initialIdentities.get(entry.pid) ?? null
-        if (identity === null) {
-          unconfirmedPids.push(entry.pid)
-        } else if (matchesTrackedChildIdentity(entry, identity, platform)) {
+        const status = trackedChildStatus(entry, identity)
+        if (status === 'match') {
           liveTargets.push(entry)
-        } else {
+        } else if (status === 'gone') {
           confirmedGonePids.add(entry.pid)
+        } else {
+          unconfirmedPids.push(entry.pid)
         }
       }
       if (unconfirmedPids.length > 0) {
@@ -3366,7 +3408,8 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           const kill = options.killTrackedChild
           const deadline = performance.now() + 1_500
           if (!kill) {
-            await defaultKillTrackedChild(entry, platform, initialIdentities.get(entry.pid)!, deadline)
+            await defaultKillTrackedChild(entry, platform, initialIdentities.get(entry.pid)!, deadline,
+              () => trackedChildren.get(entry.pid)?.info === entry)
           } else if (platform === 'win32') {
             await withWindowsDeadline(deadline, () => kill(entry))
           } else {
@@ -3383,7 +3426,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         let unresolvedTargets: CodexhostTrackedChildProcess[] = []
         for (const entry of killedTargets) {
           const identity = recheckIdentities.get(entry.pid) ?? null
-          if (identity === null || matchesTrackedChildIdentity(entry, identity, platform)) {
+          if (trackedChildStatus(entry, identity) !== 'gone') {
             unresolvedTargets.push(entry)
           } else {
             confirmedGonePids.add(entry.pid)
@@ -3398,7 +3441,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           const stillRemaining: CodexhostTrackedChildProcess[] = []
           for (const entry of unresolvedTargets) {
             const identity = recheckIdentities.get(entry.pid) ?? null
-            if (identity === null || matchesTrackedChildIdentity(entry, identity, platform)) {
+            if (trackedChildStatus(entry, identity) !== 'gone') {
               stillRemaining.push(entry)
             } else {
               confirmedGonePids.add(entry.pid)
@@ -3424,7 +3467,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       throw firstFailure
     }
 
-    await releaseSessionResources(sessionId)
+    // A worker may have reported another child during inspection or while
+    // asynchronous resource release was in progress. Leave it for a retry.
+    if (!hasPendingWindowsChild(sessionId)) await releaseSessionResources(sessionId)
+    if (hasPendingWindowsChild(sessionId)) {
+      throw new CodexhostHostError('workerTimeout', '仍有会话关联进程未确认退出，请重试', { sessionId })
+    }
   }
 
   async function quiesce(): Promise<void> {
