@@ -3,3 +3,9 @@
 @container (max-width: 800px) {
   .rec-row:has(> .order-continue) .rec-state { opacity: 0; }
 }
+@container (max-width: 580px) {
+  .order-table :is(.rec-head, .rec-line) { --record-narrow-columns: 128px minmax(0, 1fr) 60px 72px 82px 16px; padding-inline: 10px; column-gap: 5px; }
+  .order-table .marked > :first-child { display: none; }
+  .order-table .rec-details { padding-left: 143px; }
+  .order-table .order-continue { right: 31px; padding-inline: 8px; }
+}

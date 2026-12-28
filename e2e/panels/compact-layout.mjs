@@ -106,4 +106,29 @@ export default function register({ check, open }) {
       }
     }
   })
+
+  check('plan prices and payment summaries fit their cards at the smallest size', async (page) => {
+    await page.setViewportSize(compact)
+    for (const screen of ['设置_订阅套餐_2使用中', '设置_余额充值']) {
+      await open(screen, '.purchase-pay')
+      await page.evaluate(() => { document.documentElement.dataset.largeText = 'true' })
+      const cards = page.locator('.plan-option, .purchase-pay > div')
+      const outside = await cards.evaluateAll((items) => items.flatMap((card) => {
+        const rect = card.getBoundingClientRect()
+        return [...card.children].filter((item) => {
+          const box = item.getBoundingClientRect()
+          return box.right > rect.right + 1 || box.bottom > rect.bottom + 1 || box.top < rect.top - 1 || item.scrollWidth > item.clientWidth + 1
+        }).map((item) => item.textContent)
+      }))
+      assert.deepEqual(outside, [], screen)
+    }
+  })
+
+  check('the narrow orders table has room for the type heading and subscription names', async (page) => {
+    await page.setViewportSize(compact)
+    await open('设置_订单发票_1订单', '.order-table .rec-line')
+    const types = page.locator('.order-table .rec-head > span:nth-child(2), .order-table .rec-line > .title')
+    assert.ok((await types.count()) > 1)
+    assert.deepEqual(await types.evaluateAll((cells) => cells.filter((cell) => cell.scrollWidth > cell.clientWidth + 1).map((cell) => cell.textContent)), [])
+  })
 }
