@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { installMinimumFreeBytes, paidGenerationMinimumFreeBytes, readDiskSpace } from '../disk-space'
 import { installReasonCodes, type InstallFailureReason } from '../install-failure-codes'
@@ -11,7 +12,7 @@ import type { ProblemCheck, ProblemCheckResult, ProblemIdentity, ProblemKind, Pr
 type Reason = Exclude<ProblemIdentity['reason'], 'cancelled'>
 type Collection = Pick<ProblemReport, 'code' | 'checks'>
 type Runtime = keyof SystemSnapshot['runtime']
-type Detection = Pick<ToolStatus, 'installed' | 'detectionFailed' | 'tooOld'>
+type Detection = Pick<ToolStatus, 'installed' | 'detectionFailed' | 'tooOld' | 'unrecognizedInstall'>
 
 interface Scan extends Pick<SystemSnapshot, 'checkedAt' | 'cachedAt'> {
   readonly runtime?: Partial<Record<Runtime, Detection>>
@@ -53,8 +54,9 @@ function networkFinding(result: ProblemEvidence['network']): Finding {
     case 'certDate': return { result: 'bad', reason: 'certificate' }
     case 'proxy': return { result: 'bad', reason: 'proxy' }
     case 'timeout': return { result: 'bad', reason: 'timeout' }
+    // 已确认网络有另一种故障，不能因没有对应的编号就只归因于认证等其他检查。
     case 'intercepted':
-    case 'serviceUnavailable': return { result: 'bad' }
+    case 'serviceUnavailable': return { result: 'bad', reason: 'unknown' }
     default: return { result: 'na' }
   }
 }
@@ -77,7 +79,7 @@ async function readScan(evidence: ProblemEvidence): Promise<Scan | null> {
 function detected(status: Detection | undefined, reason?: Reason): Finding {
   if (!status || status.detectionFailed || typeof status.installed !== 'boolean') return { result: 'na' }
   if (!status.installed) return { result: 'bad', reason }
-  return { result: status.tooOld ? 'bad' : 'ok' }
+  return { result: status.tooOld || status.unrecognizedInstall ? 'bad' : 'ok' }
 }
 
 async function toolFinding(problem: ProblemIdentity, scan: () => Promise<Scan | null>): Promise<Finding> {
@@ -96,13 +98,26 @@ async function toolFinding(problem: ProblemIdentity, scan: () => Promise<Scan | 
   }
 }
 
-async function diskFinding(kind: ProblemKind, disk: ProblemEvidence['disk']): Promise<Finding> {
+async function diskFinding(kind: ProblemKind, disk: ProblemEvidence['disk'], stopped: () => boolean): Promise<Finding> {
   if (!disk || typeof disk.directory !== 'string' || !path.isAbsolute(disk.directory)
     || /^[\\/]{2}/.test(disk.directory) || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(disk.directory))) return { result: 'na' }
   const minimum = disk.minimumBytes ?? (kind === 'install' || kind === 'toolUpdate' ? installMinimumFreeBytes
     : kind === 'image' || kind === 'video' ? paidGenerationMinimumFreeBytes : undefined)
   if (minimum === undefined || !Number.isSafeInteger(minimum) || minimum <= 0) return { result: 'na' }
-  const reading = await readDiskSpace(disk.directory)
+  // 余量查询可能逐级回退，再查设备号。外层竞速只丢弃结果，每次实际读取前还要核对本轮是否结束。
+  function ensureActive() {
+    if (stopped()) throw new Error('本次自查已结束')
+  }
+  const reading = await readDiskSpace(disk.directory, {
+    statfs(target) {
+      ensureActive()
+      return fs.promises.statfs(target)
+    },
+    stat(target) {
+      ensureActive()
+      return fs.promises.stat(target)
+    },
+  })
   if (!reading || !Number.isFinite(reading.availableBytes) || reading.availableBytes < 0) return { result: 'na' }
   return flag(reading.availableBytes >= minimum, 'disk-full')
 }
@@ -112,7 +127,7 @@ function updateFinding(update: ProblemEvidence['update']): Finding {
   // 安装失败也会保留已下载状态。仅有版本变化或正在下载，不能证明升级出了问题。
   if ('state' in update) {
     if (update.state === 'install-failed') return { result: 'bad' }
-    return { result: update.state === 'current' ? 'ok' : 'na' }
+    return { result: update.state === 'current' || update.state === 'downloaded' ? 'ok' : 'na' }
   }
   if (update.failedStep || update.phase === 'error') return { result: 'bad' }
   switch (update.phase) {
@@ -125,6 +140,7 @@ function updateFinding(update: ProblemEvidence['update']): Finding {
 
 async function inspectCheck(
   check: ProblemCheck, problem: ProblemIdentity, evidence: ProblemEvidence, scan: () => Promise<Scan | null>,
+  stopped: () => boolean,
 ): Promise<Finding> {
   switch (check) {
     case 'os': return flag(evidence.osSupported, 'unsupported-os')
@@ -134,7 +150,7 @@ async function inspectCheck(
       return detected((await scan())?.runtime?.[runtime], runtime === 'node' ? 'missing-node' : 'missing')
     }
     case 'tool': return toolFinding(problem, scan)
-    case 'disk': return diskFinding(problem.kind, evidence.disk)
+    case 'disk': return diskFinding(problem.kind, evidence.disk, stopped)
     case 'config': return flag(evidence.configValid, 'configuration')
     case 'network': return networkFinding(evidence.network)
     case 'route': return networkFinding(evidence.route)
@@ -144,7 +160,8 @@ async function inspectCheck(
     case 'update': return updateFinding(evidence.update)
     case 'exit':
       if (evidence.exit === 'crash' || evidence.exit === 'hang') return { result: 'bad', reason: evidence.exit }
-      return { result: evidence.exit === 'clean' ? 'ok' : 'na' }
+      if (evidence.exit !== 'clean') return { result: 'na' }
+      return { result: 'ok', reason: problem.reason === 'crash' || problem.reason === 'hang' ? 'unknown' : undefined }
     case 'write':
       switch (evidence.write) {
         case 'ok': return { result: 'ok' }
@@ -170,6 +187,10 @@ function isInstallation(problem: ProblemIdentity): problem is Extract<ProblemIde
 async function collectChecks(problem: ProblemIdentity, evidence: ProblemEvidence, signal?: AbortSignal): Promise<Finding[]> {
   const { checks, timeoutMs } = problemPlans[problem.kind]
   const deadline = performance.now() + timeoutMs
+  let closed = false
+  function stopped() {
+    return closed || signal?.aborted === true || performance.now() >= deadline
+  }
   let recent: Promise<Scan | null> | undefined
   function scan() {
     return recent ??= readScan(evidence)
@@ -178,19 +199,23 @@ async function collectChecks(problem: ProblemIdentity, evidence: ProblemEvidence
   let timer: NodeJS.Timeout | undefined
   let stop: () => void = () => undefined
   const limit = new Promise<Finding>((resolve) => {
-    stop = () => resolve(timedOut)
+    stop = () => {
+      closed = true
+      resolve(timedOut)
+    }
     timer = setTimeout(stop, timeoutMs)
     timer.unref()
     signal?.addEventListener('abort', stop, { once: true })
   })
   try {
     return await Promise.all(checks.map(async (check): Promise<Finding> => {
-      if (signal?.aborted || performance.now() >= deadline) return timedOut
-      const result = inspectCheck(check, problem, evidence, scan).catch((): Finding => ({ result: 'na' }))
+      if (stopped()) return timedOut
+      const result = inspectCheck(check, problem, evidence, scan, stopped).catch((): Finding => ({ result: 'na' }))
       const finding = await Promise.race([limit, result])
-      return performance.now() >= deadline ? timedOut : finding
+      return stopped() ? timedOut : finding
     }))
   } finally {
+    closed = true
     clearTimeout(timer)
     signal?.removeEventListener('abort', stop)
   }

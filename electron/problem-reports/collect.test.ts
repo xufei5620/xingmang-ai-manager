@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as space from '../disk-space'
@@ -38,6 +39,31 @@ describe('collectProblem', () => {
       code: 'P05-app-unk',
       checks: { network: 'bad', route: 'na', auth: 'bad' },
     })
+  })
+
+  it('does not blame authentication when another failure has no matching reason code', async () => {
+    const problem = { kind: 'login', target: 'app', reason: 'unknown' } as const
+    expect(await collectProblem(problem, { authenticated: false })).toEqual({
+      code: 'P05-app-auth', checks: { network: 'na', route: 'na', auth: 'bad' },
+    })
+    expect(await collectProblem(problem, { network: 'serviceUnavailable', authenticated: false })).toEqual({
+      code: 'P05-app-unk', checks: { network: 'bad', route: 'na', auth: 'bad' },
+    })
+    expect(await collectProblem({ ...problem, reason: 'authentication' }, { route: 'intercepted' })).toEqual({
+      code: 'P05-app-unk', checks: { network: 'na', route: 'bad', auth: 'na' },
+    })
+  })
+
+  it('preserves a clean exit check without repeating a contradictory crash or hang diagnosis', async () => {
+    const problem = { kind: 'exit', target: 'app', reason: 'crash' } as const
+    expect(await collectProblem(problem, { exit: 'crash' })).toEqual({
+      code: 'P12-app-crash', checks: { exit: 'bad', update: 'na' },
+    })
+    for (const reason of ['crash', 'hang'] as const) {
+      expect(await collectProblem({ ...problem, reason }, { exit: 'clean' })).toEqual({
+        code: 'P12-app-unk', checks: { exit: 'ok', update: 'na' },
+      })
+    }
   })
 
   it('returns the exact plan with inconclusive results when no evidence exists', async () => {
@@ -96,6 +122,25 @@ describe('collectProblem', () => {
       code: 'P02-cx-dl-unk', checks: { os: 'na', tool: 'na', network: 'bad', disk: 'na' },
     })
     expect((await collectProblem(failure('payment'), { network: 'serviceUnavailable' }))?.code).toBe('P16-cx-unk')
+  })
+
+  it('agrees on a pending download and a failed install across both update sources', async () => {
+    const problem = failure('appUpdate')
+    for (const attempted of [false, true]) {
+      const snapshot = await collectProblem(problem, { update: { phase: 'downloaded', failedStep: attempted ? 'install' : null } })
+      const usage = await collectProblem(problem, { update: { state: attempted ? 'install-failed' : 'downloaded', version: '1.0.1' } })
+      expect(snapshot?.checks.update).toBe(attempted ? 'bad' : 'ok')
+      expect(usage).toEqual(snapshot)
+    }
+  })
+
+  it.each(['codex', 'grok'] as const)('does not report an unrecognized %s installation as usable', async (target) => {
+    const recentScan = async () => ({
+      checkedAt: new Date().toISOString(),
+      clis: { [target]: { installed: true, unrecognizedInstall: true } },
+    })
+    const problem = { kind: 'launch', target, reason: 'unknown' } as const
+    expect((await collectProblem(problem, { recentScan }))?.checks.tool).toBe('bad')
   })
 
   it('reuses one successful, fresh scan, without assuming that a first install needed the tool beforehand', async () => {
@@ -159,7 +204,7 @@ describe('collectProblem', () => {
     const disk = { directory: process.cwd() }
     const read = vi.spyOn(space, 'readDiskSpace').mockResolvedValue(reading(space.paidGenerationMinimumFreeBytes))
     expect((await collectProblem(failure('install'), { disk }))?.code).toBe('P01-cx-dl-disk')
-    expect(read).toHaveBeenCalledExactlyOnceWith(disk.directory)
+    expect(read).toHaveBeenCalledExactlyOnceWith(disk.directory, { statfs: expect.any(Function), stat: expect.any(Function) })
     expect((await collectProblem(failure('image'), { disk }))?.checks.disk).toBe('ok')
     read.mockResolvedValue(reading(space.paidGenerationMinimumFreeBytes - 1))
     expect((await collectProblem(failure('video'), { disk }))?.code).toBe('P09-cx-disk')
@@ -243,6 +288,39 @@ describe('collectProblem', () => {
     await pending
     expect(await collectProblem(failure('image'), evidence, controller.signal)).toBeNull()
     expect(read).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([
+    ['opt-out', 'missing'], ['opt-out', 'found'],
+    ['deadline', 'missing'], ['deadline', 'found'],
+  ])('starts no more disk reads after %s when the pending path is %s', async (stop, pathResult) => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const delay = stop === 'opt-out' ? 1 : 1501
+    const statfs = vi.spyOn(fs.promises, 'statfs').mockRejectedValue(new Error('unexpected retry'))
+      .mockImplementationOnce(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, delay))
+        if (pathResult === 'missing') throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+        return { type: 0, bsize: 1, blocks: 1, bfree: 0, bavail: 0, files: 0, ffree: 0 }
+      })
+    const stat = vi.spyOn(fs.promises, 'stat').mockRejectedValue(new Error('unexpected device lookup'))
+    const settled = vi.fn()
+    const pending = collectProblem(failure('image'), {
+      disk: { directory: process.cwd() }, authenticated: true,
+    }, controller.signal).then(settled)
+    expect(statfs).toHaveBeenCalledExactlyOnceWith(process.cwd())
+    if (stop === 'opt-out') controller.abort()
+    await vi.advanceTimersByTimeAsync(delay - 1)
+    const expected = stop === 'opt-out' ? null : {
+      code: 'P08-cx-unk', checks: { network: 'na', auth: 'ok', disk: 'time' },
+    }
+    expect(settled).toHaveBeenCalledExactlyOnceWith(expected)
+    await vi.advanceTimersByTimeAsync(1)
+    await pending
+    expect(statfs).toHaveBeenCalledTimes(1)
+    expect(stat).not.toHaveBeenCalled()
+    expect(settled).toHaveBeenCalledExactlyOnceWith(expected)
     expect(vi.getTimerCount()).toBe(0)
   })
 
