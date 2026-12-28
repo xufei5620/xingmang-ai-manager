@@ -1378,6 +1378,154 @@ describe('canvas controller, paid work on a board', () => {
     expect(controller.getState().board?.prompt).toBe('')
   })
 
+  it.each(['linked', 'retyped', 'edited'])('checks the board ticket before paying again (%s prompt)', async (kind) => {
+    const { fake, controller, nodes, projectId } = await openWithBoard()
+    const request = kind === 'linked' ? { ...draw, linkedTexts: [draw.prompt], prompt: '' } : draw
+    controller.board.setPrompt(request.prompt)
+    loseReplyAndFirstLookup(fake)
+    await controller.board.generate(request)
+    const [hidden] = fake.turns
+    fake.turns[0] = { ...hidden, outputs: [{ ...hidden.outputs[0], status: 'done', assetId: 'found' }] }
+    const prompt = kind === 'edited' ? '后来写的' : request.prompt
+    controller.board.setPrompt('')
+    controller.board.setPrompt(prompt)
+    await controller.board.generate({ ...request, prompt })
+    await controller.saveAll()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(nodes().map((node) => node.assetId)).toEqual(['found'])
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('pendingTurns')
+    expect(controller.getState().board?.prompt).toBe(prompt)
+  })
+
+  it('still asks about the first ticket after an explicitly requested replacement was refused', async () => {
+    const { fake, controller } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    fake.service.generateImages.mockRejectedValueOnce(new Error('no reply'))
+    await controller.board.generate(draw)
+    await controller.board.generate(draw)
+    expect(controller.getState().unresolved).toBe(true)
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('WRITE_FAILED', '没有存上'))
+    controller.answerUnresolved(true)
+    await settleWork()
+    await controller.board.generate(draw)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(controller.getState().unresolved).toBe(true)
+  })
+
+  it('retires a missing ticket only after a checked and confirmed replacement is registered', async () => {
+    const { fake, controller, projectId } = await openWithBoard()
+    fake.service.generateImages.mockRejectedValueOnce(new Error('no reply'))
+    const linked = { ...draw, linkedTexts: [draw.prompt], prompt: '' }
+    await controller.board.generate(linked)
+    await controller.board.generate(linked)
+    expect(controller.getState().unresolved).toBe(true)
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('pendingTurns')
+  })
+
+  it('finds a second missing ticket even if the first one is still unknown', async () => {
+    const { fake, controller, projectId, nodes } = await openWithBoard()
+    fake.service.generateImages.mockRejectedValueOnce(new Error('no reply'))
+    await controller.board.generate(draw)
+    const first = fake.service.generateImages.mock.calls[0][0].clientRequestId
+    await controller.board.generate(draw)
+    loseReplyAndFirstLookup(fake)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.snapshot(projectId).document.pendingTurns).toHaveLength(2)
+    const [second] = fake.turns
+    fake.turns[0] = { ...second, outputs: [{ ...second.outputs[0], status: 'done', assetId: 'second' }] }
+    await controller.board.generate(draw)
+    await controller.saveAll()
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(nodes().map(({ assetId }) => assetId)).toEqual(['second'])
+    expect(fake.snapshot(projectId).document.pendingTurns).toEqual([{ turnId: first }])
+  })
+
+  it('does not treat a lookup during a retry as proof that it was refused', async () => {
+    const { fake, controller, projectId, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'not-charged' })
+    const [{ id }] = nodes()
+    let send!: () => void
+    const register = fake.service.generateImages.getMockImplementation()!
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { send = resolve })
+      return register(input)
+    })
+    const retry = controller.board.retryNode(id)
+    await settleWork()
+    await controller.board.checkNode(id)
+    await controller.saveAll()
+    expect(fake.snapshot(projectId).document.pendingTurns).toHaveLength(1)
+    expect(nodes()[0].state).toBe('unconfirmed')
+    send()
+    await retry
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'late' })
+    expect(nodes()).toMatchObject([{ id, assetId: 'late' }])
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a retry pending through unreadable or incomplete history and restores only the recorded charge', async () => {
+    const { fake, controller, projectId, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'unknown' })
+    const [{ id }] = nodes()
+    fake.service.generateImages.mockRejectedValueOnce(new Error('no reply'))
+    fake.service.listTurns.mockRejectedValueOnce(new Error('busy')).mockResolvedValueOnce(uiOk([]))
+    await controller.board.retryNode(id)
+    expect(nodes()[0].state).toBe('unconfirmed')
+    await controller.board.checkNode(id)
+    expect(nodes()[0].state).toBe('unconfirmed')
+    controller.board.setPrompt('后来写的')
+    await controller.board.checkNode(id)
+    await controller.saveAll()
+    expect(nodes()).toMatchObject([{ id, state: 'failed', charge: 'unknown' }])
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('pendingTurns')
+    expect(controller.getState().board?.prompt).toBe('后来写的')
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(fake.service.checkOutput).not.toHaveBeenCalled()
+  })
+
+  it('does not warn of an extra submission when the original failure was just restored', async () => {
+    const { fake, controller, nodes, texts, projectId } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    const { turnId } = fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'not-charged' })
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('UNAVAILABLE', '请先核对结果。'))
+    await controller.board.retryNode(nodes()[0].id)
+    await controller.saveAll()
+    expect(nodes()).toMatchObject([{ state: 'failed', charge: 'not-charged' }])
+    expect(fake.snapshot(projectId).document.promptDraft).toEqual({ text: draw.prompt, turnId })
+    expect(texts().at(-1)).not.toContain('可能已经提交')
+  })
+
+  it('restores the original uncharged slot when the retry was never registered', async () => {
+    const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    const original = fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'not-charged' })
+    const [{ id }] = nodes()
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '请先核对结果。'))
+    await controller.board.retryNode(id)
+    await controller.saveAll()
+    disconnect()
+    const next = await reopenBoard(fake, projectId)
+    const operationId = original.outputs[0].outputId
+    expect(next.getState().board?.history.present.nodes).toMatchObject([{ id, operationId, state: 'failed', charge: 'not-charged' }])
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('pendingTurns')
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    await next.board.retryNode(id)
+    expect(fake.service.generateImages.mock.lastCall![0].retryOutputId).toBe(operationId)
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'recovered' })
+    expect(next.getState().board?.history.present.nodes).toMatchObject([{ id, assetId: 'recovered' }])
+    expect(next.getState().board?.prompt).toBe('')
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(3)
+  })
+
   it('only checks the missing retry and does not describe a recovered picture as missing', async () => {
     const { fake, controller, nodes, texts } = await openWithBoard()
     controller.board.setPrompt(draw.prompt)

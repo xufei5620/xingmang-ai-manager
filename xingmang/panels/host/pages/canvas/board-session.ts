@@ -75,13 +75,12 @@ export interface BoardSession {
   prepareTurn(turnId: string, target: Placement | { turn: CanvasTurn; outputId: string }): Promise<string | null>
   cancelTurn(turnId: string): void
   acceptTurn(turn: CanvasTurn): void
-  hasPendingTurns(): boolean
-  pendingPrompt(prompt: string): string | undefined
+  pendingTurns(): readonly PendingTurn[]
   applyTurn(turn: CanvasTurn): void
   /** 手上的几轮。 */
   turns(): readonly CanvasTurn[]
   /** 从记录里读回来的。`before` 是开始读的时候手上的样子：之后变过的是刚收到的，比读回来的新，不用它盖。 */
-  applyTurns(loaded: readonly CanvasTurn[], before: readonly CanvasTurn[]): void
+  applyTurns(loaded: readonly CanvasTurn[], before: readonly CanvasTurn[], checked?: readonly PendingTurn[]): void
   findTurn(nodeId: string): { readonly turn: CanvasTurn; readonly outputId: string } | null
   /** 删掉以后不再存，不然刚删的又写回去。 */
   close(): void
@@ -414,19 +413,28 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
       return id
     },
     cancelTurn,
-    hasPendingTurns: () => pending.length > 0,
-    pendingPrompt(prompt) {
-      if (!promptDraft || promptDraft.text.trim() !== prompt) return undefined
-      const { turnId, remainingOutputIds } = promptDraft
-      return pending.find((item) => item.turnId === turnId || (item.retryOutputId && remainingOutputIds?.includes(item.retryOutputId)))?.turnId
-    },
+    pendingTurns: () => pending,
     acceptTurn(turn) {
       // 迟到的受理回话可能还写着排队，不能再放一遍，也不能盖掉已经收到的结果。
       if (pending.some((item) => item.turnId === turn.turnId)) applyTurn(turn)
     },
     applyTurn,
     turns: () => turns,
-    applyTurns(loaded, before) {
+    applyTurns(loaded, before, checked = []) {
+      // 先核对重试，再回放原格。只认查询前已交出去、原记录还在而重试没有登记的那一笔。
+      // 读失败、整份记录找不到、查询期间才发出的重试都不能据此断定没扣费。
+      for (const item of checked) {
+        if (!item.retryOutputId || !pending.includes(item) || loaded.some((turn) => turn.turnId === item.turnId)) continue
+        const original = findOutput(loaded, item.retryOutputId)
+        if (!original) continue
+        cancelTurn(item.turnId)
+        const waiting = promptDraft?.remainingOutputIds
+        if (promptDraft && waiting?.includes(item.retryOutputId)
+          && original.turn.outputs.every((output) => output.status === 'done' || waiting.includes(output.outputId))
+          && waiting.every((id) => !waitingForRetry(id) && original.turn.outputs.some((output) => output.outputId === id))) {
+          promptDraft = { text: promptDraft.text, turnId: original.turn.turnId }
+        }
+      }
       for (const turn of loaded) {
         const held = turns.find(({ turnId }) => turnId === turn.turnId)
         if (!held || before.includes(held)) applyTurn(turn)
