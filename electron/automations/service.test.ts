@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { connectHostedChats } from '../native-chat/internal/hosted-chats'
+import { mapErrorToNativeChatError } from '../native-chat/types'
 import { account, cleanUpServices, fixture as createChatFixture } from '../native-chat/service.test-support'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { AutomationConversationPort, AutomationNotice } from './conversation-port'
@@ -125,6 +126,152 @@ async function createWithTask(overrides: Partial<AutomationTaskDraft> = {}, star
 const nine = new Date(2026, 11, 26, 9, 0)
 
 describe('automation service', () => {
+  it('keeps a stop without a matching turn receipt view-only even if stopping returned successfully', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    const [run] = (await fixture.overview()).runs
+    fixture.conversations.behavior.stop = async () => {
+      fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId: 'older', stillOpen: false })
+      fixture.conversations.emit(conversationId, { type: 'completed', clientRequestId: undefined, text: '别的回答' })
+    }
+    const { runId } = run
+    await fixture.service.stopRun({ runId })
+    await fixture.service.suspend({ updateFrom: '1.0.0' })
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'unconfirmed', resume: null, summary: '' })
+    expect(await fixture.service.continueRun({ runId, clientRequestId: requestId(40) }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    expect(fixture.conversations.sent).toHaveLength(1)
+    fixture.conversations.emit(conversationId, { type: 'failed', reason: 'network', stillOpen: false, clientRequestId })
+    await fixture.settle()
+    expect(JSON.parse(fixture.files.get('1')!)).toMatchObject({ tasks: [{ failures: 1 }], runs: [{ status: 'failed', failureReason: 'network' }] })
+  })
+
+  it.each(['completed', 'failed', 'stopped'] as const)('uses one matching %s receipt across randomized stop and quit orders', async (type) => {
+    // 固定种子，保证普通退出和安装更新都覆盖两种顺序，失败时能逐个重放。
+    let seed = 784
+    for (let index = 0; index < 24; index += 1) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      const { fixture } = await createWithTask()
+      await fixture.advanceTo(nine)
+      const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+      const [{ runId }] = (await fixture.overview()).runs
+      const receipt = () => fixture.conversations.emit(conversationId, {
+        type, clientRequestId, text: '整理完了。下一句。', reason: 'network', stillOpen: false, hasProgress: true,
+      })
+      let release = (): void => undefined
+      fixture.conversations.behavior.stop = () => new Promise((resolve) => { release = resolve })
+      const stopping = fixture.service.stopRun({ runId })
+      await fixture.settle()
+      if (index % 2 === 0) receipt()
+      if (seed & 256) release()
+      if (seed & 512) await fixture.settle()
+      const quitting = fixture.service.suspend({ chatStopped: Promise.resolve(), updateFrom: index % 4 < 2 ? '1.0.0' : undefined })
+      if (seed & 1024) release()
+      await fixture.settle()
+      await fixture.advanceTo(new Date(nine.getTime() + seed % 995))
+      receipt()
+      release()
+      await fixture.advanceTo(new Date(nine.getTime() + 1_001))
+      await Promise.all([stopping, quitting])
+      await fixture.service.switchAccount(alice)
+      expect((await fixture.overview()).runs[0].status, String(index)).toBe(type)
+      receipt()
+      fixture.conversations.emit(conversationId, { type: 'failed', reason: 'other', clientRequestId, stillOpen: true })
+      const [run] = (await fixture.overview()).runs
+      expect(run, String(index)).toMatchObject({
+        status: type, summary: type === 'completed' ? '整理完了' : '', requestCount: 1,
+        ...(type === 'failed' ? { failureReason: 'network' } : {}),
+      })
+      if (type === 'completed') {
+        expect(run.resume).toBeNull()
+        expect(await fixture.service.continueRun({ runId, clientRequestId: requestId(2) })).toMatchObject({ ok: false })
+      }
+      expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(type === 'failed' ? 1 : 0)
+      expect(fixture.conversations.sent).toHaveLength(1)
+    }
+  })
+
+  it.each(['before', 'during', 'after'] as const)('counts a closed failure %s exit once and skips the fourth day', async (when) => {
+    const { fixture } = await createWithTask()
+    for (let day = 26; day <= 28; day += 1) {
+      const due = new Date(2026, 11, day, 9)
+      await fixture.advanceTo(due)
+      const { conversationId, clientRequestId } = fixture.conversations.sent.at(-1)!
+      const fail = () => fixture.conversations.emit(conversationId, { type: 'failed', clientRequestId, reason: 'network', stillOpen: false })
+      if (when === 'before') fail()
+      const quitting = fixture.service.suspend({ chatStopped: Promise.resolve(), updateFrom: '1.0.0' })
+      if (when === 'during') fail()
+      await fixture.settle()
+      await fixture.advanceTo(new Date(due.getTime() + 1_001))
+      await quitting
+      if (when === 'after') fail()
+      await fixture.service.switchAccount(alice)
+      const [run] = (await fixture.overview()).runs
+      expect(run).toMatchObject({ status: day === 28 ? 'paused' : 'failed', failureReason: 'network' })
+      fail()
+      await fixture.settle()
+      expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(day - 25)
+    }
+    await fixture.advanceTo(new Date(2026, 11, 29, 9))
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'skipped', skipReason: 'paused' })
+    expect(fixture.conversations.sent).toHaveLength(3)
+  })
+
+  it('counts three missing receipts once across restarts and only allows viewing the paused attempt', async () => {
+    const { fixture } = await createWithTask()
+    for (let day = 26; day <= 28; day += 1) {
+      await fixture.advanceTo(new Date(2026, 11, day, 9))
+      await fixture.crash()
+      await fixture.crash()
+      expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(day - 25)
+    }
+    const { runs: [last], tasks: [task] } = await fixture.overview()
+    expect(last).toMatchObject({ status: 'unconfirmed', pauseReason: 'failed-repeatedly', resume: null })
+    expect(task.attentionRunId).toBe(last.runId)
+    expect(await fixture.service.continueRun({ runId: last.runId, clientRequestId: requestId(3) }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    await fixture.advanceTo(new Date(2026, 11, 29, 9))
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'skipped', skipReason: 'paused' })
+    expect(fixture.conversations.sent).toHaveLength(3)
+  })
+
+  it('keeps only later failures when an earlier missing answer arrives, without counting duplicates', async () => {
+    const { fixture } = await createWithTask()
+    for (let day = 26; day <= 28; day += 1) {
+      await fixture.advanceTo(new Date(2026, 11, day, 9))
+      const { conversationId, clientRequestId } = fixture.conversations.sent.at(-1)!
+      const result = { type: 'failed', clientRequestId, reason: 'network', stillOpen: day === 27 } as const
+      fixture.conversations.emit(conversationId, result)
+      fixture.conversations.emit(conversationId, result)
+      await fixture.settle()
+      expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(day - 25)
+    }
+    const { conversationId, clientRequestId } = fixture.conversations.sent[1]
+    fixture.conversations.emit(conversationId, { type: 'completed', clientRequestId, text: '已经做好。' })
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    const overview = await fixture.overview()
+    expect(overview.runs).toMatchObject([{ status: 'failed' }, { status: 'completed', summary: '已经做好' }, { status: 'failed' }])
+    expect(overview.attentionCount).toBe(0)
+    expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(1)
+  })
+
+  it('accepts a late closed stop once and ignores a late question or an unnumbered end', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: true })
+    fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'answer', canRemember: false, requestId: 'late' })
+    fixture.conversations.emit(conversationId, { type: 'completed', clientRequestId: undefined, text: '不应记下' })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'unconfirmed', resume: null, pendingRequestId: null })
+    expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(1)
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    fixture.conversations.emit(conversationId, { type: 'failed', clientRequestId, stillOpen: false, reason: 'network' })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', summary: '' })
+    expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(0)
+  })
+
   it('sends nothing until the time comes, then exactly one request', async () => {
     const { fixture, taskId } = await createWithTask()
     await fixture.overview()
@@ -313,7 +460,7 @@ describe('automation service', () => {
     expect(fixture.conversations.sent).toHaveLength(2)
   })
 
-  it('keeps the folder when the customer continues while the last tool may still be open', async () => {
+  it('holds the folder until closure is confirmed and again while the customer continues', async () => {
     const { fixture } = await createWithTask()
     fixture.conversations.behavior.send = async () => ({ outcome: 'not-sent', reason: 'network' })
     await fixture.advanceTo(new Date(2026, 11, 27, 9, 0))
@@ -321,15 +468,28 @@ describe('automation service', () => {
     await fixture.advanceTo(new Date(2026, 11, 28, 9, 0))
     const { conversationId } = fixture.conversations.sent.at(-1)!
     fixture.conversations.emit(conversationId, { type: 'failed', reason: 'tool-exited', hasProgress: true, stillOpen: true })
-    const { runs: [{ runId, status }] } = await fixture.overview()
-    expect(status).toBe('paused')
+    const { runs: [pending] } = await fixture.overview()
+    const { runId } = pending
+    expect(pending).toMatchObject({ status: 'unconfirmed', pauseReason: 'failed-repeatedly', resume: null })
     await fixture.service.createTask({ draft: { ...draft, title: '另一个', schedule: { frequency: 'daily', time: '09:20' } } })
-    // 旧的关不掉，这一条没发出去：位置还得占着。
+    expect(await fixture.service.continueRun({ clientRequestId: requestId(1), runId }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    await fixture.advanceTo(new Date(2026, 11, 28, 9, 25))
+    expect(fixture.conversations.sent).toHaveLength(3)
+    // 收到原来那一轮确实关掉的回执，排队的另一项才拿到文件夹。
+    fixture.conversations.emit(conversationId, { type: 'failed', reason: 'tool-exited', hasProgress: true, stillOpen: false })
+    await fixture.settle()
+    expect((await fixture.overview()).runs.find((run) => run.runId === runId)?.status).toBe('paused')
+    const other = fixture.conversations.sent.at(-1)!
+    expect(other.conversationId).not.toBe(conversationId)
+    fixture.conversations.emit(other.conversationId, { type: 'completed', text: '做好了' })
+    await fixture.settle()
     fixture.conversations.behavior.send = async () => ({ outcome: 'not-sent', reason: 'other' })
     expect(await fixture.service.continueRun({ clientRequestId: requestId(1), runId })).toMatchObject({ ok: true })
     await fixture.advanceTo(new Date(2026, 11, 28, 9, 30))
     expect(fixture.conversations.sent.at(-1)).toMatchObject({ conversationId, clientRequestId: requestId(1) })
-    // 再点一次，旧的关掉了：做的时候照样占着，不受先前那一小时影响，做完才让出来。
+    // 再点一次，做的时候照样占着，不受先前那一小时影响，做完才让出来。
+    await fixture.service.createTask({ draft: { ...draft, title: '再一个', schedule: { frequency: 'daily', time: '09:45' } } })
     fixture.conversations.behavior.send = async () => ({ outcome: 'accepted' })
     expect(await fixture.service.continueRun({ clientRequestId: requestId(2), runId })).toMatchObject({ ok: true })
     await fixture.advanceTo(new Date(2026, 11, 28, 10, 20))
@@ -360,20 +520,67 @@ describe('automation service', () => {
     expect(JSON.stringify([...fixture.files, fixture.notices, fixture.errors, overview])).not.toContain('hunter2')
   })
 
-  it('waits for the outcome of the send before it believes a failure that comes first', async () => {
+  it.each([false, true])('keeps the failure and blocks an uncertain retry (receipt after send: %s)', async (afterSend) => {
     for (const outcome of ['unknown', 'accepted'] as const) {
       const { fixture } = await createWithTask()
       let reply = (_result: { outcome: 'unknown' | 'accepted' }): void => undefined
       fixture.conversations.behavior.send = () => new Promise((resolve) => { reply = resolve })
       await fixture.advanceTo(nine)
       fixture.conversations.emit('conversation-1', { type: 'turn-started', clientRequestId: fixture.conversations.sent[0].clientRequestId })
+      if (afterSend) {
+        reply({ outcome })
+        await fixture.settle()
+      }
       fixture.conversations.emit('conversation-1', { type: 'failed', reason: 'tool-exited', hasProgress: false, stillOpen: false })
-      expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'running', resume: null })
-      reply({ outcome })
-      expect((await fixture.overview()).runs[0]).toMatchObject(outcome === 'unknown'
-        ? { status: 'unconfirmed', resume: null } : { status: 'failed', failureReason: 'tool-exited', resume: 'retry' })
+      if (!afterSend) {
+        expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'running', resume: null })
+        reply({ outcome })
+      }
+      const [run] = (await fixture.overview()).runs
+      expect(run).toMatchObject({ status: 'failed', failureReason: 'tool-exited', resume: outcome === 'unknown' ? null : 'retry' })
+      if (outcome === 'unknown') {
+        await fixture.crash()
+        expect(await fixture.service.continueRun({ runId: run.runId, clientRequestId: requestId(7) }))
+          .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+      }
+      expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(1)
       expect(fixture.service.countRunning()).toBe(0)
     }
+  })
+
+  it.each(['before', 'after'])('redacts a private question %s the quit deadline even with a late answer', async (when) => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ clientRequestId, conversationId }] = fixture.conversations.sent
+    const quit = fixture.service.suspend({ chatStopped: Promise.resolve() })
+    const ask = () => fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'answer', requestId: 'q', canRemember: false })
+    if (when === 'before') ask()
+    await fixture.settle()
+    await fixture.advanceTo(new Date(nine.getTime() + 1_001))
+    await quit
+    if (when === 'after') ask()
+    fixture.conversations.emit(conversationId, { type: 'completed', clientRequestId, text: '不进入摘要' })
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'completed', summary: '', resume: null })
+    expect(JSON.stringify([...fixture.files, fixture.notices])).not.toContain('不进入摘要')
+  })
+
+  it('restores the update reason only after a late receipt confirms that the tool stopped', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ clientRequestId, conversationId }] = fixture.conversations.sent
+    const quit = fixture.service.suspend({ chatStopped: Promise.resolve(), updateFrom: '1.0.0' })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(nine.getTime() + 1_001))
+    await quit
+    const disk = () => JSON.parse(fixture.files.get('1')!)
+    expect(disk().runs[0]).toMatchObject({ status: 'unconfirmed' })
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    await fixture.settle()
+    expect(disk().runs[0]).toMatchObject({ status: 'stopped', failureReason: 'app-restarted', pendingUpdateFrom: '1.0.0' })
+    expect(disk().tasks[0].failures).toBe(0)
+    await fixture.service.dispose()
+    expect(fixture.conversations.listenerCount()).toBe(0)
   })
 
   it('drops an unanswered approval after a restart', async () => {
@@ -650,7 +857,7 @@ describe('automation service', () => {
     expect(fixture.conversations.listenerCount()).toBe(1)
   })
 
-  it('retains the real chat answer when quitting between the last token and tool closure', async () => {
+  it.each(['update', 'stop then quit', 'stop then update', 'network failure'] as const)('retains the real chat receipt during tool closure: %s', async (order) => {
     let release = (): void => undefined
     const closing = new Promise<void>((resolve) => { release = resolve })
     let reportClosing = (): void => undefined
@@ -664,6 +871,7 @@ describe('automation service', () => {
           await closing
           return close(options)
         }
+        if (order === 'network failure') return { deltas: [], emitTurnFailed: mapErrorToNativeChatError({ code: 'ECONNRESET' }) }
         return { deltas: ['做好了'], completionText: '做好了。请查看。' }
       },
     })
@@ -675,18 +883,27 @@ describe('automation service', () => {
       expect(await fixture.service.tryTask({ taskId: null, draft, clientRequestId: requestId(1) })).toMatchObject({ ok: true })
       // 真对话索引需要写盘，等工具自己进入关闭流程再让退出与它交错。
       await startedClosing
+      const [{ runId }] = (await fixture.overview()).runs
+      const stopping = order.startsWith('stop') ? fixture.service.stopRun({ runId }) : undefined
+      await fixture.settle()
       const chatStopped = home.chat.quiesce()
-      const quitting = fixture.service.suspend({ chatStopped, updateFrom: '1.0.0' })
+      const quitting = fixture.service.suspend({ chatStopped, updateFrom: order === 'stop then quit' ? undefined : '1.0.0' })
       await fixture.settle()
       await fixture.advanceTo(new Date(nine.getTime() + 380))
       release()
       await chatStopped
       await fixture.advanceTo(new Date(nine.getTime() + 1_001))
-      await quitting
+      await Promise.all([stopping, quitting])
       await fixture.service.switchAccount(account)
-      expect((await fixture.overview()).runs).toMatchObject([
-        { status: 'completed', summary: '做好了', requestCount: 1, resume: null },
-      ])
+      const [saved] = (await fixture.overview()).runs
+      if (order === 'network failure') {
+        expect(saved).toMatchObject({ status: 'failed', failureReason: 'network', requestCount: 1 })
+      } else {
+        expect(saved).toMatchObject({ status: 'completed', summary: '做好了', requestCount: 1, resume: null })
+        const retries = await Promise.all(Array.from({ length: 5 }, (_, index) =>
+          fixture.service.continueRun({ runId, clientRequestId: requestId(index + 2) })))
+        for (const reply of retries) expect(reply).toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+      }
       expect(home.beginTurn).toHaveBeenCalledTimes(1)
     } finally {
       release()
@@ -725,9 +942,12 @@ describe('automation service', () => {
     await fixture.settle()
     await fixture.advanceTo(new Date(nine.getTime() + 1_001))
     await quitting
-    fixture.conversations.emit(conversationId, { ...other, clientRequestId })
+    fixture.conversations.emit(conversationId, other)
+    fixture.conversations.emit('different', { ...other, clientRequestId })
     await fixture.service.switchAccount(alice)
     expect((await fixture.overview()).runs).toMatchObject([{ status: 'unconfirmed', summary: '', resume: null }])
+    fixture.conversations.emit(conversationId, { ...other, clientRequestId, text: '本轮结果' })
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'completed', summary: '本轮结果', resume: null }])
     expect(fixture.conversations.sent).toHaveLength(1)
   })
 
@@ -797,13 +1017,16 @@ describe('automation service', () => {
     })
   })
 
-  it('records running work as stopped when the sign-in had already changed', async () => {
+  it('does not treat an account change without a receipt as a confirmed stop', async () => {
     const { fixture } = await createWithTask()
     await fixture.advanceTo(nine)
     fixture.conversations.signIn.current = bob
     await fixture.service.switchAccount(bob)
     expect(fixture.conversations.stopped).toHaveLength(0)
-    expect(JSON.parse(fixture.files.get('1')!).runs).toMatchObject([{ status: 'stopped', failureReason: 'account-switched' }])
+    expect(JSON.parse(fixture.files.get('1')!).runs).toMatchObject([{ status: 'unconfirmed' }])
+    expect((await fixture.overview()).runs).toHaveLength(0)
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'unconfirmed', resume: null })
   })
 
   it('refuses a conversation that was opened just before the account changed', async () => {
