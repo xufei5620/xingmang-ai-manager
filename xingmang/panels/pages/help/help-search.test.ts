@@ -124,6 +124,16 @@ describe('help content', () => {
 })
 
 describe('findArticles', () => {
+  it('also finds visible steps and actions while keeping title and keyword matches first', () => {
+    expect(search('权限')).toContain('home-chat')
+    expect(search('发送结果未确认')).toEqual(['home-chat'])
+    expect(search('隐私过滤 立即更新')).toContain('mail-report')
+    expect(search('群聊 未确认停止')).toEqual(['group-chat'])
+    expect(search('没有存下来')).toEqual(expect.arrayContaining(['canvas', 'image-failed']))
+    expect(search('用量明细')[0]).toBe('usage')
+    expect(search('试运行')).toEqual(expect.arrayContaining(['bots', 'automations']))
+  })
+
   it('lists everything or one category when nothing is typed', () => {
     expect(search('')).toHaveLength(helpArticles.length)
     expect(search('   ', 'network')).toEqual(['offline', 'proxy'])

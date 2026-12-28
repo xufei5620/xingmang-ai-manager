@@ -50,7 +50,7 @@ const guides: Record<string, Record<string, string[]>> = {
     [apps]: ['邮件汇报'],
     'mail/MailSetup.tsx': ['选择邮箱', '连接', '隐私过滤', '每日更新时间', '分析模型', '同意并开始'],
     'mail/MailApp.tsx': ['立即更新'],
-    'mail/MailColumn.tsx': ['每日汇报', '汇报设置'],
+    'mail/MailColumn.tsx': ['每日汇报', '汇报设置', '分析中'],
     'mail/MailReportPage.tsx': ['重新分析'],
     'mail/MailSettings.tsx': ['断开'],
   },
@@ -87,6 +87,20 @@ function guide(id: string) {
 }
 
 describe('help guides', () => {
+  it('describes icon-only buttons by appearance and visible controls by their text', () => {
+    const steps = (id: string) => guide(id).steps.map(({ text }) => text).join(' ')
+    expect(steps('home-chat')).toMatch(/当前模式.*移上去.*“权限”.*向上箭头.*“开始”.*方块.*“停止”/)
+    expect(steps('teamwork')).toMatch(/向上箭头.*“开始”.*清单里的“开始”.*方块.*“停止”/)
+    expect(steps('group-chat')).toMatch(/文件夹按钮.*“新建文件夹”.*“项目文件夹”.*向上箭头.*“发送”.*方块.*“全部停止”/)
+    expect(steps('bots')).toMatch(/向上箭头.*“生成配置”/)
+  })
+
+  it('explains when the first report can incur a charge', () => {
+    const text = guide('mail-report').steps.map(({ text }) => text).join(' ')
+    expect(text).toMatch(/“同意并开始”.*立即整理首份汇报.*通过过滤.*可能.*扣费/)
+    expect(text).toMatch(/“分析中”.*等待.*列表为空.*没有.*整理.*“立即更新”/)
+  })
+
   it('explains when a Bot result becomes a file before the user enables it', () => {
     const steps = guide('bots').steps.map(({ text }) => text)
     const preview = steps.findIndex((text) => text.includes('“打开表格”'))
