@@ -64,9 +64,10 @@ const guides: Record<string, Record<string, string[]>> = {
     'storage/StorageFolderSection.tsx': ['选择位置'],
     'storage/ChooseFolderDialog.tsx': ['使用此位置'],
     'canvas/LibraryPages.tsx': ['全部画布', '新建画布'],
-    'canvas/GenerationPages.tsx': ['生成图片', '停止', '添加到画布'],
+    'canvas/board/BoardHeader.tsx': ['重命名', '创建副本'],
+    'canvas/GenerationPages.tsx': ['生成图片', '停止', '添加到画布', '重新生成'],
     'canvas/GenerationControls.tsx': ['生成'],
-    'canvas/OutputTile.tsx': ['结果待核对', '查询结果', '图片没有存下来', '重新保存'],
+    'canvas/OutputTile.tsx': ['结果待核对', '查询结果', '图片没有存下来', '重新保存', '重试'],
   },
   classic: {
     '../../../electron/bootstrap/ui-services.ts': ['切回经典界面', '切回 1.0 新界面'],
@@ -117,7 +118,9 @@ describe('help guides', () => {
             const problem = describeProblem({ id: 'image', status }, recovery)
             return [problem?.title, problem?.action]
           })
-          expect(labels).toEqual(names)
+          const failed = describeProblem({ id: 'image', status: 'failed', charge: 'unknown' }, recovery)
+          expect([...labels, failed?.action]).toEqual(names)
+          expect(failed?.spends).toBe('重做这一张')
           continue
         }
         const source = readFileSync(resolve(import.meta.dirname, '..', file), 'utf8')

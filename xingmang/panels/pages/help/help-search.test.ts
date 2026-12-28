@@ -17,6 +17,13 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('explains what checking a picture can recover before asking again', () => {
+    const text = article('canvas').steps.map(({ text }) => text).join('\n')
+    expect(text).toMatch(/查询结果.*本机.*链接/)
+    expect(text).toMatch(/没找回.*用量明细/)
+    expect(text).toMatch(/重试.*重新生成.*扣费/)
+  })
+
   it('separates possible image charges, recovery and a new paid attempt', () => {
     const steps = article('image-failed').steps
     const text = steps.map((step) => step.text).join('\n')
