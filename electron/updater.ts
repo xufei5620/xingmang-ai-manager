@@ -1195,6 +1195,8 @@ export function createUpdaterService(
   // 下载后 SHA-512（和发布者签名）核对通过的那个安装包，连同核对用的校验值。'system-installer' 通道
   // 把它原样交给系统安装程序；Windows 的交接（S01）按这个校验值在安装前再核一次，并交给提权脚本去核。
   let verifiedPackage: WindowsUpdateHandoffPackage | null = null
+  // Track the event, not just the version. A new download can reuse both the version and the cache path.
+  let latestDownload = 0
   // 正在下载的那一次的看门狗（见 downloadWatched）；没在下载时为 null。
   let downloadWatch: { observe(percent: number): void; stop(): void } | null = null
   // 正在等的那一次检查和盯着它的看门狗（见 checkWatched）；没在检查时为 null。
@@ -1261,11 +1263,13 @@ export function createUpdaterService(
       && resolveReleaseGuardFor(releaseGuard, releasePlatforms).badVersions.includes(String(version).trim().replace(/^v/i, ''))
   }
 
-  function shouldWithdrawOffer(version: string | null): boolean {
+  const verifyRollback = verifyMacInstall || systemInstaller || Boolean(windowsInstallHandoff)
+  function shouldWithdrawOffer(version: string | null, checkRollback = verifyRollback): boolean {
     if (!version) return false
     if (isWithdrawn(version)) return true
-    // Mac 回退的许可跟着本机版本的撤回状态走，不能沿用查更新时的 allowDowngrade。
-    return verifyMacInstall && isOlderVersion(version, runtime.currentVersion) && !isWithdrawn(runtime.currentVersion)
+    // 回退许可跟着本机版本的撤回状态走，不能沿用查更新时的 allowDowngrade。
+    return checkRollback && isOlderVersion(version, runtime.currentVersion)
+      && (!isWithdrawn(runtime.currentVersion) || isOlderVersion(version, rollbackFloorVersion))
   }
 
   // 撤回名单与分批放量都在 electron-updater 判断「有没有可用更新」的那一步生效：
@@ -1408,7 +1412,8 @@ export function createUpdaterService(
   }
 
   // 手里下好的那一版够不上状态文件定的最低版本：装上它也过不了「必须更新」那道门，还得再升一轮。
-  const downloadedBelowMinimum = () => candidateBelowMinimum()
+  // Linux 没有达标的包时不挡住客户使用软件，但不能把手里的旧包交给系统。
+  const downloadedBelowMinimum = () => isUpdateBelowRequiredVersion(snapshot) || candidateBelowMinimum()
 
   const belowMinimumMessage = '更新包低于最低版本要求，请重新检查更新。'
 
@@ -1435,8 +1440,6 @@ export function createUpdaterService(
   }
 
   const adoptReleaseGuard = (guard: ReleaseGuard) => {
-    // 某条线路、某个 CDN 节点给了一份比手上旧的状态文件：撤回名单和放量不跟着它退回去（#1157 第 10 条）。
-    if (isOlderReleaseGuard(guard, releaseGuard)) return
     releaseGuard = guard
     const remember = runtime.rememberReleaseGuard
     const key = JSON.stringify(guard)
@@ -1458,8 +1461,8 @@ export function createUpdaterService(
   }
 
   const applyServiceStatus = (status: ServiceStatus | null) => {
-    // 撤回名单、放量、最低版本没签名或签名不对（D85）：这几项照「这一次没读到」办，别的项照常用这一份。
-    const guardRead = status !== null && !status.releaseGuardRejected
+    // 撤回、放量和最低版本共用一份发布保护。验签没过或比手上旧时三项都沿用，维护提示和开关单独处理。
+    const guardRead = status !== null && !status.releaseGuardRejected && !isOlderReleaseGuard(status, releaseGuard)
     if (status && guardRead) {
       adoptReleaseGuard({
         badVersions: status.badVersions ?? [],
@@ -1594,7 +1597,7 @@ export function createUpdaterService(
 
   // 等待退出清理或安装前复核的过程中，最低版本可能又提高了。交给系统前再看一次。
   const abortBelowMinimumInstall = (): boolean => {
-    if (!isUpdateBelowRequiredVersion(snapshot)) return false
+    if (!downloadedBelowMinimum()) return false
     failInstall({ code: 'UPDATE_BELOW_MINIMUM', message: belowMinimumMessage })
     return true
   }
@@ -1604,19 +1607,39 @@ export function createUpdaterService(
     clearInstallWatchdog()
     installRequest = new AbortController()
     const { signal } = installRequest
+    const download = latestDownload
+    const selected = verifiedPackage
+    // Approval belongs to the download selected before quit preparation. Recheck after each
+    // asynchronous step, without letting an obsolete callback cancel a newer install attempt.
+    const stopIfSuperseded = () => {
+      if (signal.aborted) return true
+      if (download !== latestDownload || selected !== verifiedPackage || snapshot.phase !== 'downloaded') {
+        abortInstallQuit()
+        emit({ launchInstallNotice: null })
+        return true
+      }
+      if (!shouldWithdrawOffer(snapshot.availableVersion, true)) return false
+      abortInstallQuit()
+      withdrawOffer()
+      return true
+    }
+    const launch = () => {
+      if (stopIfSuperseded() || abortBelowMinimumInstall()) return false
+      if (systemInstaller) return launchSystemInstaller(stopIfSuperseded)
+      if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal, stopIfSuperseded)
+      return launchNativeInstaller()
+    }
     emit({ error: null })
     let preparation: Promise<void> | void
     try {
       preparation = runtime.prepareInstallQuit?.()
     } catch (error) {
-      reportInstallFailure(error)
+      if (!stopIfSuperseded()) reportInstallFailure(error)
       return false
     }
-    if (!preparation) return launchInstaller(signal)
-    void preparation.then(() => {
-      launchInstaller(signal)
-    }, (error: unknown) => {
-      if (!signal.aborted) reportInstallFailure(error)
+    if (!preparation) return launch()
+    void preparation.then(launch, (error: unknown) => {
+      if (!stopIfSuperseded()) reportInstallFailure(error)
     })
     return true
   }
@@ -1635,11 +1658,11 @@ export function createUpdaterService(
   // back to a root `apt-get install -f -y` (摸底明细 U4). The verified package is
   // handed to the desktop's own package installer instead, which owns the
   // password prompt and the privilege boundary; this process stays unprivileged.
-  const launchSystemInstaller = (signal: AbortSignal): boolean => {
+  const launchSystemInstaller = (stopIfSuperseded: () => boolean): boolean => {
     const updatePackage = verifiedPackage
     // 安装包没了要重来的是下载：停在「已下载」只会让「重新安装」一遍遍撞同一堵墙。
     const packageMissing = () => {
-      try { runtime.installQuitAborted?.() } catch { /* The rejection below is what the user needs to see. */ }
+      abortInstallQuit()
       rejectDownloadedUpdate('UPDATE_PACKAGE_PATH_MISSING', updatePackageMissingMessage)
     }
     if (!updatePackage) {
@@ -1651,6 +1674,7 @@ export function createUpdaterService(
       return false
     }
     const failed = (error: unknown) => {
+      if (stopIfSuperseded()) return
       const code = (error as { code?: unknown } | null)?.code
       if (code === 'UPDATE_PACKAGE_PATH_MISSING') {
         packageMissing()
@@ -1658,7 +1682,7 @@ export function createUpdaterService(
       }
       // 交出去之前复核没过（S1 复制出来的那份跟签过名的 SHA-512 对不上）：跟 Windows 一样回到重新下载。
       if (code === 'UPDATE_PACKAGE_CHANGED') {
-        try { runtime.installQuitAborted?.() } catch { /* The rejection below is what the user needs to see. */ }
+        abortInstallQuit()
         const detail = (error as { detail?: unknown } | null)?.detail
         rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, typeof detail === 'string' ? detail : undefined)
         return
@@ -1673,13 +1697,10 @@ export function createUpdaterService(
       return false
     }
     void opening.then(() => {
-      if (signal.aborted) return
+      if (stopIfSuperseded() || abortBelowMinimumInstall()) return
       startInstallWatchdog(systemInstallerNotQuitMessage)
       runtime.quitAfterSystemInstaller?.()
-    }, (error: unknown) => {
-      if (signal.aborted) return
-      failed(error)
-    })
+    }, failed)
     return true
   }
 
@@ -1689,37 +1710,21 @@ export function createUpdaterService(
     try { runtime.installQuitAborted?.() } catch { /* The rejection that follows is what the user needs to see. */ }
   }
 
-  // applyServiceStatus 不抢正在安装的包。等退出清理完成、以及复核返回时，
-  // 只有尚未交给系统的这次请求能撤销退出，恢复窗口并收起已失效的更新。
-  const abortWithdrawnMacInstall = (): boolean => {
-    if (!verifyMacInstall || !verifiedPackage || !shouldWithdrawOffer(verifiedPackage.version)) return false
-    abortInstallQuit()
-    withdrawOffer()
-    return true
-  }
-
   // 下载好到重启可能隔很久。交给 Squirrel.Mac 或 Windows 提权脚本之前，再核一次已验签的摘要。
   // Windows（S01）仍由脚本在只有管理员能改的位置复制、核对、执行。
-  const launchVerifiedHandoff = (signal: AbortSignal): boolean => {
+  const launchVerifiedHandoff = (signal: AbortSignal, stopIfSuperseded: () => boolean): boolean => {
     const updatePackage = verifiedPackage
     if (!updatePackage || !verifyPackageDigest) {
       abortInstallQuit()
       rejectDownloadedUpdate('UPDATE_PACKAGE_PATH_MISSING', updatePackageMissingMessage)
       return false
     }
-    // 等的这段时间里这一版被撤回、被顶掉，或者安装请求已经被别处收尾：不再往下交。
-    const superseded = () => {
-      if (signal.aborted) return true
-      if (verifiedPackage === updatePackage) return abortWithdrawnMacInstall()
-      abortInstallQuit()
-      return true
-    }
     void (async () => {
       let unchanged: boolean
       try {
         unchanged = await verifyPackageDigest(updatePackage.path, updatePackage.sha512)
       } catch (error) {
-        if (superseded()) return
+        if (stopIfSuperseded()) return
         abortInstallQuit()
         if ((error as { code?: unknown } | null)?.code === 'ENOENT') {
           rejectDownloadedUpdate('UPDATE_PACKAGE_PATH_MISSING', updatePackageMissingMessage)
@@ -1728,7 +1733,7 @@ export function createUpdaterService(
         }
         return
       }
-      if (superseded()) return
+      if (stopIfSuperseded()) return
       if (!unchanged) {
         abortInstallQuit()
         rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, '安装前复核时安装包与下载时核对的 SHA-512 不一致')
@@ -1745,8 +1750,9 @@ export function createUpdaterService(
       } catch (error) {
         outcome = { kind: 'failed', reason: digestFailureDetail(error) }
       }
-      if (signal.aborted) return
+      if (stopIfSuperseded()) return
       if (outcome.kind === 'verified') {
+        if (abortBelowMinimumInstall()) return
         // 跟「安装器迟迟没接手」的超时不是一个码：报出这句时脚本已经放弃了这一次，之后不会再装。
         startInstallWatchdog(updateInstallNotQuitMessage, windowsHandoffQuitTimeoutMs, updateHandoffQuitTimeoutCode)
         try {
@@ -1773,14 +1779,6 @@ export function createUpdaterService(
       failInstall({ code: 'UPDATE_HANDOFF_FAILED', message: windowsInstallLaunchFailedMessage, detail: outcome.reason.slice(0, 500) })
     })()
     return true
-  }
-
-  const launchInstaller = (signal: AbortSignal): boolean => {
-    if (signal.aborted) return false
-    if (abortWithdrawnMacInstall() || abortBelowMinimumInstall()) return false
-    if (systemInstaller) return launchSystemInstaller(signal)
-    if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal)
-    return launchNativeInstaller()
   }
 
   const launchNativeInstaller = (): boolean => {
@@ -1841,7 +1839,8 @@ export function createUpdaterService(
   // 安装包校验不过时要重来的是下载，不是安装：本地这一份已经不可信了。
   const rejectDownloadedUpdate = (code: string, message: string, detail?: string) => {
     clearInstallWatchdog()
-    endInstallRequest()
+    // A new download can fail while an earlier install is still preparing to quit.
+    // Let that attempt unwind on completion, after its host cleanup has actually finished.
     verifiedPackage = null
     // 核对不过不是网络的事，排着的补试也不再跑：同一次运行里再下多半拿回的还是这一份。
     clearDownloadRetry()
@@ -1854,7 +1853,7 @@ export function createUpdaterService(
     })
   }
 
-  const verifyDownloadedUpdate = async (event: DownloadedUpdateEvent) => {
+  const verifyDownloadedUpdate = async (event: DownloadedUpdateEvent, download: number) => {
     // A signature only covers the manifest's digest; without recomputing the
     // digest it would vouch for nothing, so that pairing is refused outright.
     if (!verifyPackageDigest) {
@@ -1887,7 +1886,7 @@ export function createUpdaterService(
     try {
       matched = await verifyPackageDigest(downloadedFile, expected)
     } catch (error) {
-      if (disposed) return
+      if (disposed || download !== latestDownload) return
       rejectDownloadedUpdate(
         'UPDATE_PACKAGE_DIGEST_FAILED',
         '已下载的安装包未能完成校验，为确保安全已停止安装。请点击「重新下载」重试。',
@@ -1895,7 +1894,7 @@ export function createUpdaterService(
       )
       return
     }
-    if (disposed) return
+    if (disposed || download !== latestDownload) return
     if (!matched) {
       rejectDownloadedUpdate(
         'UPDATE_PACKAGE_DIGEST_MISMATCH',
@@ -1994,14 +1993,21 @@ export function createUpdaterService(
       applyInfo(feedRecheck ? 'downloading' : 'available', info, { diskShortfall: null })
     },
     'update-downloaded': (event) => {
-      if (disposed || blockIncompatibleMacUpdate(event)) return
+      // 系统已接手，只等退出。迟到的下载不能替换交出去的那一份或清掉退出超时检查。
+      if (disposed || (installRequest && installWatchdogTimer)) return
+      const download = ++latestDownload
+      if (blockIncompatibleMacUpdate(event)) return
       const manifest = localManifest(event)
       downloadedPackageBytes = resolveDownloadedPackageBytes(manifest, event.downloadedFile)
       if (!verifyPackageDigest && !verifyPackageSignature) {
         acceptDownloadedUpdate(event)
         return
       }
-      void verifyDownloadedUpdate(manifest)
+      if (snapshot.phase === 'downloaded') {
+        verifiedPackage = null
+        emit({ phase: 'downloading', progress: null, error: null })
+      }
+      void verifyDownloadedUpdate(manifest, download)
     },
     'update-cancelled': (info) => {
       // 取消下载的只有看门狗（autoDownload 关着，electron-updater 不会自己起一次带令牌的
@@ -2239,7 +2245,7 @@ export function createUpdaterService(
     requireEnabled()
     // 手动检查也能找替代包，沿用定时复查对安装交接和 Mac 已接手包的保护。
     // Linux system-installer 在旧候选下 requiredVersion 为 null，也须沿用 downloadedBelowMinimum 进入复查，避免丢掉检查入口。
-    if (snapshot.phase === 'downloaded' && (isUpdateBelowRequiredVersion(snapshot) || downloadedBelowMinimum())) {
+    if (snapshot.phase === 'downloaded' && downloadedBelowMinimum()) {
       return refreshDownloaded()
     }
     if (
@@ -2816,8 +2822,8 @@ export function createUpdaterService(
       requireEnabled()
       if (development) throw new Error('开发环境禁止执行安装更新')
       if (snapshot.phase !== 'downloaded') throw new Error('更新尚未下载并校验完成')
-      if (shouldWithdrawOffer(snapshot.availableVersion)) throw new Error('该版本已被撤回，请重新检查更新')
-      if (isUpdateBelowRequiredVersion(snapshot)) throw new Error(belowMinimumMessage)
+      if (shouldWithdrawOffer(snapshot.availableVersion, true)) throw new Error('该版本已被撤回，请重新检查更新')
+      if (downloadedBelowMinimum()) throw new Error(belowMinimumMessage)
       if (!installRequest && !requestInstall()) {
         throw new Error(snapshot.error?.message || '更新程序未能启动')
       }
