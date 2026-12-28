@@ -2737,13 +2737,13 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (!lease) return unauthenticatedErr()
       const { records, identify, preferences } = projectView(lease)
       const group = groupChatProjects(records, identify, preferences).get(input?.projectId)
-      if (!group || group[0].projectFolder.isDefaultWorkspace) return uiErr('INVALID_INPUT', '请选择有文件夹的项目。')
+      if (!group) return uiErr('INVALID_INPUT', '请选择有效的项目。')
       const selection = await service.selectProjectFolder()
       const active = requireAuthenticated()
       if (!active || active.sessionRevision !== lease.sessionRevision || accountSlot(active) !== accountSlot(lease)) {
         return uiErr('ACCOUNT_SWITCHED', '账号已变化，请重新选择。')
       }
-      if (!selection.ok || !selection.data.folder) return selection
+      if (!selection.ok || !selection.data.folder || group[0].projectFolder.isDefaultWorkspace) return selection
       const { folder } = selection.data
       const current = preferences[input.projectId] ?? {}
       const ids = [...(current.linked?.ids ?? []), identify({ projectFolder: folder })]
