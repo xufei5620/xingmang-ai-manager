@@ -34,6 +34,13 @@ describe('FeedbackPage two-step diagnostic pack', () => {
     expect(feedbackCopyFlashMs).toBe(1500)
   })
 
+  it('explains the contact redaction beside the field before the customer copies the message', () => {
+    const html = renderToStaticMarkup(createElement(FeedbackPage, { api: {} as V2Bridge, support }))
+    expect(html).toContain('placeholder="微信号"')
+    expect(html).toContain('建议填写微信号。无论是否附带报告，复制时都会隐藏部分邮箱地址，客服无法据此回信。')
+    expect(html).not.toContain('将一并复制，便于客服联系您')
+  })
+
   it('replaces recursive feedback-page fallback wording with direct support guidance', () => {
     expect(feedbackOperationError('操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。')).toBe(
       '操作失败，请重试；如仍失败，请截图当前界面，并扫描右侧二维码联系客服。',

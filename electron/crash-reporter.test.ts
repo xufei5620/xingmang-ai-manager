@@ -208,6 +208,30 @@ describe('shared report budget', () => {
 })
 
 describe('createCrashReporter', () => {
+  it('rechecks queued crash data immediately before dispatch without affecting unrelated reports', async () => {
+    let secrets: string[] = []
+    const readRedaction = () => ({ userHome: runtime.homeDirectory, codexHome: '/tmp/fixture', secrets })
+    const { reporter, harness } = setup({ runtime: { ...runtime, readRedaction } })
+    reporter.report({ mechanism: 'renderer-error', source: 'renderer', error: '读取失败 queueFixtureText' })
+    reporter.report({ mechanism: 'renderer-error', source: 'renderer', error: '窗口已关闭' })
+    secrets = ['queueFixtureText']
+    await reporter.flush()
+    expect(harness.calls).toHaveLength(1)
+    expect(harness.calls[0].init.body).toContain('窗口已关闭')
+    expect(harness.failures).toHaveLength(1)
+    expect(String(harness.failures[0])).not.toContain('queueFixtureText')
+  })
+
+  it('does not dispatch a crash when its privacy context is unavailable', async () => {
+    const readRedaction = () => { throw new Error('unavailableFixture') }
+    const { reporter, harness } = setup({ runtime: { ...runtime, readRedaction } })
+    reporter.report({ mechanism: 'uncaughtException', source: 'main', error: '启动失败' })
+    await reporter.flush()
+    expect(harness.calls).toEqual([])
+    expect(harness.failures).toHaveLength(1)
+    expect(String(harness.failures[0])).not.toContain('unavailableFixture')
+  })
+
   it('posts one sentry envelope per distinct crash', async () => {
     const { reporter, harness } = setup()
     reporter.report({ mechanism: 'uncaughtException', source: 'main', error: new Error('boom') })

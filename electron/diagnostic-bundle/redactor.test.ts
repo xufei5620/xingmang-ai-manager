@@ -1,0 +1,175 @@
+import fc from 'fast-check'
+import { describe, expect, it } from 'vitest'
+import { createBundleRedactor, redactReportText } from './redactor'
+
+const context = {
+  userHome: '/home/ExamplePerson',
+  codexHome: '/home/ExamplePerson/.codex',
+  identityNames: ['FixtureHost'],
+  secrets: ['samplePrefix', 'samplePrefixLonger', 'a1b2'],
+}
+
+describe('outgoing diagnostic text', () => {
+  const redactor = createBundleRedactor(context)
+
+  it('preserves the useful part of long Chinese log messages after a short prefix', () => {
+    const text = 'Error: ' + '找不到安装位置'.repeat(120)
+    expect(redactor.text(text, 80)).toContain('找不到安装位置')
+  })
+
+  it('recognizes a short public counter or a field name without exempting encoded credentials', () => {
+    for (const label of ['fileType', 'fileList', 'Systems', '3141592653', '2026304050']) {
+      expect(redactor.text(label)).toBe(label)
+      expect(redactor.isClean(label)).toBe(true)
+      const known = Buffer.from(label, /^\d+$/.test(label) ? 'hex' : 'base64').toString('utf8')
+      const guarded = createBundleRedactor({ ...context, secrets: [known] })
+      expect(guarded.isClean(label)).toBe(false)
+      expect(guarded.text(label)).toBe('[REDACTED]')
+    }
+    for (const raw of ['pwd=x', 'abcde', '短语', 'samplePrefix']) {
+      const encoded = Buffer.from(raw).toString('base64')
+      expect(redactor.isClean(encoded)).toBe(false)
+      expect(redactor.text(encoded)).toBe('[REDACTED]')
+    }
+  })
+
+  it('treats every known value as a whole, including overlapping entries', () => {
+    expect(redactor.text('start samplePrefixLonger a1b2 end')).toBe('start [REDACTED] [REDACTED] end')
+  })
+
+  it('retains a long ordinary sentence while applying the display limit after privacy checks', () => {
+    const shown = redactor.text('内容'.repeat(100_010))
+    expect(shown.length).toBeGreaterThan(199_990)
+    expect(shown.endsWith(' [TRUNCATED]')).toBe(true)
+  })
+
+  it('processes a multiword field across the display limit before clipping', () => {
+    const value = 'fixtureRecord one two three'
+    const scrub = createBundleRedactor({ ...context, secrets: [value] })
+    const result = scrub.text('好'.repeat(199_980) + ' ' + value)
+    expect(result.includes('fixtureRecord')).toBe(false)
+    expect(result).toContain('[REDACTED]')
+  })
+
+  it('preserves long reports and refuses to release unchecked text', () => {
+    const report = '正常记录\n'.repeat(40_001) + '最后一行 samplePrefix'
+    expect(redactReportText(redactor, report).endsWith('最后一行 [REDACTED]')).toBe(true)
+    expect(() => redactReportText({ ...redactor, isClean: () => false }, '正常')).toThrow('检查')
+  })
+
+  it('checks identity, known values, path, network and plain text at the final boundary', () => {
+    for (const raw of ['FixtureHost', 'samplePrefixLonger', 'a1b2', '/home/Other/Documents/fixture.pdf', 'person@example.org',
+      '192.168.8.9', 'access_token=sampleValue', Buffer.from('samplePrefix').toString('base64')]) {
+      expect(redactor.isClean(raw)).toBe(false)
+      const shown = redactor.text(raw)
+      expect(redactor.isClean(JSON.stringify({ shown }))).toBe(true)
+    }
+  })
+
+  it('keeps service errors readable without machine-specific network information', () => {
+    const shown = redactor.text('连接 192.168.10.18:8080 失败，10.0.0.11、[fd00::2]，服务 https://example.org/api/x')
+    expect(shown).not.toMatch(/192\.168|10\.0\.0\.11|fd00/i)
+    expect(shown).toContain('连接')
+    expect(shown).toContain('https://example.org/api/x')
+    expect(redactor.text('10.0.26100 10.2.17 v1.2.3 127.0.0.1 502')).toBe('10.0.26100 10.2.17 v1.2.3 127.0.0.1 502')
+  })
+
+  it('keeps adjacent labelled paths and repeated formatting stable', () => {
+    expect(redactor.isClean(JSON.stringify({ input: '\n:\\:' }))).toBe(true)
+    const first = redactor.text('/home/ExamplePerson/.claude/settings.json /home/ExamplePerson/.codex/config.toml')
+    expect(first).toBe('~/.claude/settings.json [CODEX_HOME]/config.toml')
+    const note = redactor.text('/home/ExamplePerson/Desktop/Content.pdf')
+    expect(redactor.text(note)).toBe(note)
+  })
+
+  it('checks escaped lines separately and recognises an identity after encoded text', () => {
+    const line = '/\n=/K|m2&qiC8=q8yb'
+    expect(redactor.isClean(JSON.stringify({ line }))).toBe(true)
+    const shown = redactor.text('记录 %bfExamplePerson 结束')
+    expect(shown).not.toContain('ExamplePerson')
+    expect(shown).toContain('记录')
+    expect(redactor.isClean(JSON.stringify({ shown }))).toBe(true)
+  })
+
+  it('checks the presented text when a path was next to punctuation or a JSON line break', () => {
+    for (const input of ['#C:\\Users\\Somebody]=', 'step b:\nnext', 'text "B:\\Local\\file"']) {
+      const shown = redactor.text(input)
+      expect(redactor.isClean(JSON.stringify({ shown }))).toBe(true)
+    }
+    for (const path of ['C:\\new\\test', 'Z:/folder/doc.txt']) {
+      expect(redactor.isClean(JSON.stringify({ path }))).toBe(false)
+      expect(redactor.isClean(path)).toBe(false)
+    }
+  })
+
+  it('refuses unchecked Windows paths and callbacks and accepts their protected forms', () => {
+    for (const raw of ['C:\\Data\\Sample\\doc.txt', 'file:///D:/Data/Sample.txt', 'app://callback?code=sample&state=1']) {
+      expect(redactor.isClean(raw)).toBe(false)
+      expect(redactor.isClean(redactor.text(raw))).toBe(true)
+    }
+  })
+
+  it('keeps an ordinary unbroken sentence up to the display limit', () => {
+    const shown = redactor.text('a'.repeat(280_000))
+    expect(shown.length).toBeGreaterThanOrEqual(200_000)
+    expect(shown.endsWith('[TRUNCATED]')).toBe(true)
+  })
+
+  it('keeps public health counters and stable event names intact', () => {
+    for (const label of ['2026-12-25T10:11:12.234Z:12345:2', 'apiKeyConfigured', 'login.completed', 'node --version', '系统检测正常']) {
+      expect(redactor.text(label)).toBe(label)
+      expect(redactor.isClean(label)).toBe(true)
+    }
+  })
+
+  it('treats private object entries and bytes atomically, without touching the original', () => {
+    const data = { samplePrefixLonger: true, accessToken: { nested: 451 }, cookie: 1337, record: Buffer.from('example'), ok: true }
+    const safe = redactor.value(data)
+    expect(safe).toMatchObject({ accessToken: '[REDACTED]', cookie: '[REDACTED]', record: '[REDACTED]', ok: true })
+    expect(JSON.stringify(safe)).not.toContain('samplePrefix')
+    expect(data.cookie).toBe(1337)
+    expect(data.record.toString()).toBe('example')
+  })
+
+  it('stops cycles at their first repeated node without dropping detached siblings', () => {
+    const shared = { value: '原样' }
+    const data: Record<string, unknown> = { first: shared, second: shared }
+    data.loop = data
+    expect(redactor.value(data)).toEqual({ first: shared, second: shared, loop: '[TRUNCATED]' })
+  })
+
+  it('retains ordinary arguments and withholds private ones before final verification', () => {
+    const body = redactor.value({ argv: ['run', '--token', 'fixtureValue', '--verbose'] })
+    expect(body).toEqual({ argv: ['run', '--token', '[REDACTED]', '--verbose'] })
+    expect(redactor.isClean(JSON.stringify(body))).toBe(true)
+  })
+
+  it('does not treat an arbitrary value as a presence flag', () => {
+    const shown = redactor.value({ hasAccessToken: true, hasApiKey: 'syntheticValue', hasToken: 2299 })
+    expect(shown).toEqual({ hasAccessToken: true, hasApiKey: '[REDACTED]', hasToken: '[REDACTED]' })
+  })
+
+  it('protects diagnostic metadata before shortening identifiers', async () => {
+    const { buildDiagnosticBundle } = await import('./bundle')
+    const checked: string[] = []
+    await buildDiagnosticBundle({
+      environment: async () => ({ appVersion: '1.0.0', site: null, platform: 'win32', arch: 'x64', osRelease: '10.0.26100' }),
+      diagnostics: async () => null,
+      logs: async () => [{ id: '1', timestamp: '2026-01-01T00:00:00Z', level: 'info', source: 'install', event: 'samplePrefixLonger', message: 'ok', detail: null }],
+      billing: async () => [{ id: 'samplePrefixLonger', state: 'open' }],
+    }, { ...redactor, isClean: (value) => { checked.push(value); return redactor.isClean(value) } })
+    expect(checked.join('\n')).not.toContain('ixLonger')
+  })
+
+  it('protects structured fields and dynamic names with random inputs', () => {
+    fc.assert(fc.property(fc.integer({ min: 1, max: 999_999 }), fc.constantFrom('password', 'refreshToken', 'authorization'), (n, field) => {
+      const mark = 'fixture' + n
+      const scrub = createBundleRedactor({ ...context, secrets: [mark, mark + ' private'] })
+      const body = { [field]: [n], [mark]: new Uint8Array([1, 2]), ordinary: '可读' }
+      const output = scrub.value(body)
+      expect(output).toMatchObject({ [field]: '[REDACTED]', ordinary: '可读' })
+      expect(JSON.stringify(output)).not.toContain(mark)
+      expect(scrub.isClean(JSON.stringify(output))).toBe(true)
+    }))
+  })
+})

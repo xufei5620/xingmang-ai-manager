@@ -160,7 +160,8 @@ import { macosAppManagementSettingsUrl } from './macos-desktop-app-update'
 import { attachPlatformAuditLog } from './platform/runtime-log-bridge'
 import { migrateLegacyWindowsLoginItem } from './platform/system-service'
 import { recordStartupFailure, redactHomeDirectory } from './startup-log'
-import { syncXingmangImageMcpConfigs } from './config-files'
+import { inspectProviderConfig, syncXingmangImageMcpConfigs } from './config-files'
+import { readCrashReportRedaction } from './diagnostics-redaction'
 import { attachNotUtf8ConfigRewriteLog } from './config-files-context'
 import { configReadCacheMaxAgeMs } from './config-read-cache'
 import { rootedMainServiceOptions } from './main-service-options'
@@ -904,11 +905,13 @@ function crashReportingEnabled(): boolean {
  * supplies the runtime facts and answers "is the switch on".
  */
 const reportBudget = createReportBudget()
+let crashReportRedaction = () => readCrashReportRedaction(inspectProviderConfig)
 const crashReporter = createCrashReporter({
   budget: reportBudget,
   dsn: crashReportDsn,
   clientName: `xingmang-ai-manager/${appValue(() => app.getVersion(), '0.0.0')}`,
   runtime: {
+    readRedaction: () => crashReportRedaction(),
     release: crashReportRelease(appValue(() => app.getVersion(), '0.0.0')),
     dist: crashReportDist(process.platform, process.arch),
     environment: crashReportEnvironmentName({
@@ -1755,6 +1758,7 @@ if (!hasSingleInstanceLock) {
       readBillingAccountScope: () => readBillingAccountScope(),
     })
     const { diagnosticsService } = diagnostics
+    crashReportRedaction = diagnostics.crashReportRedaction
     const updateFeed = createUpdateFeed({ applicationPackage, routes: networkRoutes, runtimeLog })
     // Builds made with XINGMANG_UNSIGNED_RELEASE=1 carry no publisherName, so
     // electron-updater returns from verifySignature before the strict verifier

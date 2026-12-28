@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import fc from 'fast-check'
 import { detectionFailureMessage, dollars, errorMessage, failureWithDetail, operationFailureFrom, overflowedPage, rawErrorMessage, snapshotErrorMessage, speaksChinese, userFacingErrorMessage } from './business-common'
 
 describe('rawErrorMessage', () => {
@@ -89,6 +90,28 @@ describe('rawErrorMessage', () => {
 })
 
 describe('userFacingErrorMessage', () => {
+  it('protects snapshots and the original error before a support copy is built', () => {
+    const error = 'EPERM token=fixtureValue sample-person@example.invalid'
+    for (const text of [snapshotErrorMessage(error), operationFailureFrom(error).detail]) {
+      expect(/fixtureValue|sample-person/.test(text ?? '')).toBe(false)
+      expect(text).toContain('EPERM')
+    }
+  })
+
+  it('hides addresses straddling either display cap with random inputs', () => {
+    fc.assert(fc.property(fc.integer({ min: 7, max: 14 }), fc.nat(), (room, id) => {
+      const field = (limit: number) => 'x'.repeat(limit - room - 1) + ' sample' + id + '@example.invalid'
+      const shown = userFacingErrorMessage(field(1000))
+      const detail = operationFailureFrom(field(160)).detail!
+      expect(shown.length).toBeLessThanOrEqual(1000)
+      expect(detail.length).toBeLessThanOrEqual(160)
+      for (const text of [shown, detail]) {
+        expect(text).toMatch(/^x+/)
+        expect(text.includes('sample')).toBe(false)
+      }
+    }))
+  })
+
   it('redacts the Windows config path the main process names, account name included', () => {
     // electron/config-files.ts and electron/backups.ts put the failing path in
     // the message. On Windows that path carries the account name (I13).

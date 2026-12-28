@@ -62,6 +62,7 @@ function installSupportHost() {
     },
     copySupportMessage: async (message) => {
       window.outgoing.push(message)
+      if (window.rejectDescription) return { ok: false, error: { code: 'WRITE_FAILED', customerMessage: '请去掉敏感信息后重新描述' } }
       if (message.screenshotId && !window.shotAvailable) return ok({ screenshotIncluded: false, screenshotMissing: true })
       return window.copyFails ? { ok: false, error: { customerMessage: '复制失败' } } : ok({ screenshotIncluded: !!message.screenshotId })
     },
@@ -471,6 +472,20 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '返回修改' }).click()
     assert.equal(await text.evaluate((element) => element === document.activeElement && element.selectionStart === element.value.length), true)
     await page.keyboard.press('Escape')
+  })
+
+  checkDraft('a restored support draft survives a rejected copy without being edited again', async ({ page, dialog, text, reopen }) => {
+    await page.evaluate(() => { window.rejectDescription = true })
+    await text.fill('登录验证码：示例内容')
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '继续编辑' }).click()
+    await dialog.getByRole('button', { name: '复制并联系客服' }).click()
+    await dialog.getByRole('alert').waitFor()
+    assert.equal(await dialog.getByRole('alert').textContent(), '请去掉敏感信息后重新描述')
+    assert.equal(await dialog.locator('.support-copied').count(), 0)
+    await page.keyboard.press('Escape')
+    await reopen()
+    assert.equal(await text.inputValue(), '登录验证码：示例内容')
   })
 
   check('leaving the diagnosis page stops the remaining repairs, and a repaired item can be undone', async (page) => {
