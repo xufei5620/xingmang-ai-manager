@@ -167,7 +167,7 @@ const placeNames = { downloads: '下载', desktop: '桌面' } as const
 export function TidyStart({ bot, notice, history, actions }: { bot: CompanionDetail; notice?: ReactNode; history?: ReactNode; actions: BotsActions }) {
   const [pending, run] = usePending()
   const listing = bot.state === 'running' || bot.state === 'queued'
-  const choiceHint = bot.state === 'idle' && bot.currentRun?.outcome === 'completed' && bot.currentRun.scheduledFor === null && bot.tidyPlaces.length > 0
+  const choiceHint = (bot.state === 'idle' || bot.state === 'paused') && bot.currentRun?.outcome === 'completed' && bot.currentRun.scheduledFor === null && bot.tidyPlaces.length > 0
     ? bot.currentRun.summary
     : null
   const ai = bot.aiOptions.find(({ family }) => family === bot.ai)?.displayName ?? '所选 AI'

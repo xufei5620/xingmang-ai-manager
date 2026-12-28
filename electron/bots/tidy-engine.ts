@@ -11,15 +11,24 @@ export function isEmptyTidyChoice(run: CompanionRunRecord | null): boolean {
   return run?.outcome === 'completed' && run.scheduledFor === null && run.summary === emptyChoiceSummary
 }
 
-export function createTidyEngine({ folders, now, isElevated }: { folders: FolderGuardContext; now: () => number; isElevated: () => boolean }): BotEngine {
+interface TidyEngineOptions {
+  folders: FolderGuardContext
+  now(): number
+  isElevated(): boolean
+  onEmptyChoice(folder: string): void
+}
+
+export function createTidyEngine({ folders, now, isElevated, onEmptyChoice }: TidyEngineOptions): BotEngine {
   return {
-    async prepare(bot) {
+    async prepare(bot, { signal }) {
       if (!bot.folder?.allowed) throw new BotStepError('folder-unavailable', '读取文件夹', '请先选择文件夹')
       if (isElevated()) throw new BotStepError('folder-not-allowed', '读取文件夹', '请不要用管理员身份打开星芒，再使用文件整理')
       const { files, remaining } = await listTidyFiles(bot.folder.path, folders, now())
+      signal.throwIfAborted()
       if (files.length === 0) {
         // 手动操作随本次运行一起登记，定时任务不登记，不能把上次的选择当成本次操作。
         const choosing = bot.run?.trigger === 'customer' && bot.requests.at(-1)?.action.startsWith('folder:')
+        if (choosing) onEmptyChoice(bot.folder.path)
         return { outcome: 'completed', summary: choosing ? emptyChoiceSummary : '没有需要整理的文件', changes: { tidy: null } }
       }
       const stored = files.map((file, index) => ({ fileId: `file-${index + 1}`, ...file }))
