@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import type { SystemService, SystemSnapshot, ToolRouteAccountHooks } from './system-service'
@@ -79,7 +80,9 @@ import { describeImageSkillUpdate, staleImageSkillMark } from './ipc/handlers/ac
 import { createRemoteFeatureGate } from './remote-feature-gate'
 import { InstallAccountGateError } from './install-account-gate'
 import type { InstallAccountGate } from './install-account-gate-copy'
-import type { AntigravityKeyResolver, AntigravityService } from './antigravity-service'
+import { InstallCancelledError } from './install-cancellation'
+import { addUsageEvent, buildUsageStatsPath, usageEventForOperation, type UsageOperation, type UsageStatsCounters } from './usage-stats'
+import { createAntigravityService, type AntigravityKeyResolver, type AntigravityService } from './antigravity-service'
 import { parseAntigravitySourceTarget, parseAntigravityTarget } from './ipc/handlers/antigravity'
 
 // cli:launch、settings:save 只收这台电脑认得的完整路径。用例沿用 Windows 的写法；在 Windows 上原样不动，照样按
@@ -13007,6 +13010,102 @@ describe('Antigravity channels', () => {
     service.antigravity = antigravity
     return { service, antigravity }
   }
+
+  function installReport() {
+    const { parseInstallDetails } = createRequire(__filename)('../scripts/update-feed-stats.cjs') as {
+      parseInstallDetails(query: string): { label: string; count: number }[]
+    }
+    let counters: UsageStatsCounters = {}
+    return {
+      observeOperation(operation: UsageOperation) {
+        const event = usageEventForOperation(operation)
+        if (event) counters = addUsageEvent(counters, event)
+      },
+      details() {
+        const report = buildUsageStatsPath('20261228', {
+          appVersion: '0.2.27', os: 'w11', arch: 'x64', account: 'xm', route: null,
+          autoUpdate: true, update: { state: 'current' }, tools: { clis: {}, gemini: null, desktops: {} },
+        }, counters)
+        expect(report).not.toBeNull()
+        return parseInstallDetails(report!.split('?')[1] ?? '')
+      },
+    }
+  }
+
+  it.each([
+    ['disabled', /已暂时停用/],
+    ['login', /请先登录账号/],
+    ['recharge', /当前账号余额/],
+  ] as const)('keeps %s refusals out of the daily Antigravity install report', async (gate, message) => {
+    const { service, antigravity } = withAntigravity()
+    const remoteFeatures = createRemoteFeatureGate()
+    if (gate === 'disabled') remoteFeatures.update(['install:antigravityCli', 'install:antigravityDesktop'])
+    const installAccountCheck = { assertCanInstall: vi.fn(async () => {
+      if (gate !== 'disabled') throw new InstallAccountGateError(gate)
+    }) }
+    const report = installReport()
+    register(service, undefined, undefined, undefined, undefined, undefined, {}, {
+      remoteFeatures, installAccountCheck, observeOperation: report.observeOperation,
+    })
+    const install = electronMocks.handlers.get('antigravity:install')!
+    for (const target of ['cli', 'desktop']) {
+      await expect(async () => install(trustedEvent(), target)).rejects.toThrow(message)
+    }
+    expect(installAccountCheck.assertCanInstall).toHaveBeenCalledTimes(gate === 'disabled' ? 0 : 2)
+    expect(antigravity.install).not.toHaveBeenCalled()
+    expect(report.details()).toEqual([])
+  })
+
+  it('keeps successful Antigravity installs out of the daily failure report', async () => {
+    const { service, antigravity } = withAntigravity()
+    const report = installReport()
+    register(service, undefined, undefined, undefined, undefined, undefined, {}, { observeOperation: report.observeOperation })
+    const install = electronMocks.handlers.get('antigravity:install')!
+    await install(trustedEvent(), 'cli')
+    await install(trustedEvent(), 'desktop')
+    expect(antigravity.install).toHaveBeenCalledTimes(2)
+    expect(report.details()).toEqual([])
+  })
+
+  it('counts each failed Antigravity task once and excludes rejected and cancelled tasks', async () => {
+    let blocked = true
+    const fail = vi.fn(async () => { throw new Error('ENOSPC') })
+    const { service } = withAntigravity(createAntigravityService({
+      platform: 'win32', architecture: 'x64', env: {}, userHome: nativeFolder('C:\\test'), executionMode: 'same-user',
+      enqueue: async (_key, task) => {
+        if (blocked) throw new Error('queue closed')
+        return task()
+      },
+      serializeSettingsWrite: (write) => write(),
+      gatewayBaseUrl: () => 'https://example.invalid',
+      terminalEnvironment: (env) => env,
+      fetch: vi.fn(async () => { throw new Error('unexpected request') }),
+      installCli: fail, installDesktopWindows: fail,
+    }))
+    const report = installReport()
+    register(service, undefined, undefined, undefined, undefined, undefined, {}, { observeOperation: report.observeOperation })
+    const install = electronMocks.handlers.get('antigravity:install')!
+    for (const target of ['cli', 'desktop']) {
+      await expect(install(trustedEvent(), target)).rejects.toThrow('queue closed')
+    }
+    expect(fail).not.toHaveBeenCalled()
+    expect.soft(report.details()).toEqual([])
+    blocked = false
+    for (const target of ['cli', 'desktop']) {
+      fail.mockRejectedValueOnce(new InstallCancelledError())
+      await expect(install(trustedEvent(), target)).rejects.toThrow('安装已取消')
+    }
+    expect(fail).toHaveBeenCalledTimes(2)
+    expect.soft(report.details()).toEqual([])
+    for (const target of ['cli', 'desktop']) {
+      await Promise.all([1, 2].map(() => expect(install(trustedEvent(), target)).rejects.toThrow('ENOSPC')))
+    }
+    expect(fail).toHaveBeenCalledTimes(4)
+    expect(report.details()).toEqual([
+      { label: 'Antigravity 桌面端 · 安装 · 磁盘空间不足', count: 1 },
+      { label: 'Antigravity · 安装 · 磁盘空间不足', count: 1 },
+    ])
+  })
 
   it('accepts only the two install targets', () => {
     expect(parseAntigravityTarget('cli')).toBe('cli')

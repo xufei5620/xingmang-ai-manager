@@ -6,6 +6,7 @@ import type { QueuedAccountWork } from '../../account-work-gate'
 import type { AntigravityProgress, AntigravityService, AntigravityTarget } from '../../antigravity-service'
 import { runWhenOn } from '../../remote-feature-gate'
 import { toolInstallOffMessage, toolLaunchOffMessage } from '../../remote-features'
+import { createInstallFailureObserver } from '../../usage-stats'
 import { parseWorkspace } from '../parsers/tools'
 import type { IpcHandlerContext } from './context'
 import type { LaunchWorkspaceGuard } from './launch'
@@ -25,6 +26,7 @@ export function parseAntigravitySourceTarget(value: unknown): AccountSourceTarge
 
 export function registerAntigravityHandlers(ctx: IpcHandlerContext, workspaceGuard: LaunchWorkspaceGuard): () => void {
   const { options, registerTrustedHandler, service, accountService, automaticProvisioning, explicitProvisioning } = ctx
+  const recordInstallFailure = createInstallFailureObserver(options.observeOperation)
 
   function antigravity(): AntigravityService {
     if (!service.antigravity) throw new Error('当前版本不支持 Antigravity')
@@ -66,7 +68,11 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext, workspaceGua
     const feature = parsed === 'cli' ? 'install:antigravityCli' : 'install:antigravityDesktop'
     return runWhenOn(options.remoteFeatures, feature, toolInstallOffMessage(antigravityNames[parsed]), async () => {
       await ctx.assertInstallAccount(parsed === 'cli' ? 'antigravityCli' : 'antigravityDesktop')
-      return antigravity().install(parsed, resolveKey, report)
+      const installer = antigravity()
+      if (!options.observeOperation) return installer.install(parsed, resolveKey, report)
+      return installer.install(parsed, resolveKey, report, (error) => {
+        recordInstallFailure(parsed === 'cli' ? 'antigravity' : 'antigravity-desktop', error)
+      })
     })
   })
 
