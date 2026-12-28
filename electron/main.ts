@@ -243,6 +243,7 @@ import {
   titleBarOverlayHeight,
   v1WindowChrome,
   windowIconFileName,
+  type MacMenuUiSwitch,
 } from './window-presentation'
 import { uiPageNames } from './ui-page-names'
 import { createUiSupportHost } from './bootstrap/ui-support-host'
@@ -737,6 +738,7 @@ function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, ui
     const devServerUrl = !app.isPackaged ? process.env.XINGMANG_PANELS_DEV_SERVER_URL?.trim() : undefined
     const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
     url.searchParams.set('theme', initial.theme)
+    if (uiShell.trayUiSwitch?.targetUi === 'classic') url.searchParams.set('classic', '1')
     return url.toString()
   }
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
@@ -1094,6 +1096,15 @@ if (!hasSingleInstanceLock) {
     // Mac 菜单要在建主窗口之前设上，「设置…」（⌘,）点下去时才去找主窗口；主窗口建好之前点了不做事。
     let navigateFromAppMenu: ((target: RendererNavigationTarget) => void) | null = null
     let uiScaleFromAppMenu: ((shortcut: UiScaleShortcut, focusedWindow: BaseWindow | undefined) => void) | null = null
+    function installMacMenu(uiSwitch?: MacMenuUiSwitch): void {
+      const template = buildMacApplicationMenuTemplate(
+        '星芒AI管理工具',
+        (target) => navigateFromAppMenu?.(target),
+        (shortcut, focusedWindow) => uiScaleFromAppMenu?.(shortcut, focusedWindow),
+        uiSwitch,
+      )
+      Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+    }
     if (process.platform === 'win32') {
       app.setAppUserModelId(windowsAppUserModelId)
       Menu.setApplicationMenu(null)
@@ -1108,12 +1119,7 @@ if (!hasSingleInstanceLock) {
     } else if (process.platform === 'darwin') {
       // BrowserWindow.icon does not control the Dock, especially under electron . in development.
       app.dock?.setIcon(path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'))
-      const template = buildMacApplicationMenuTemplate(
-        '星芒AI管理工具',
-        (target) => navigateFromAppMenu?.(target),
-        (shortcut, focusedWindow) => uiScaleFromAppMenu?.(shortcut, focusedWindow),
-      )
-      Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+      installMacMenu()
     } else {
       // Linux 窗口和 Windows 一样自己画标题栏；Electron 默认那套英文 File / Edit / View
       // 菜单会在按 Alt 时从窗口顶上冒出来，里面还有「强制重新加载」「开发者工具」。
@@ -1802,7 +1808,7 @@ if (!hasSingleInstanceLock) {
     // 窗口生命周期在主窗口建好后才有；更新在那之前不会下载完，这里先占个位。
     let updateQuitHandoff: { prepare(): Promise<void> | undefined; abort(): void } | null = null
     // 退出流程（窗口生命周期）在 IPC 注册之后才建好，先占个位。
-    let requestRelaunch: (() => Promise<boolean>) | null = null
+    let requestRelaunch: ((options?: { throwOnFailure: boolean }) => Promise<boolean>) | null = null
     // 更新页「确认重启安装」、托盘「重启并安装」前问那一句（主窗口建好后接上）；true = 照常装。
     let confirmUpdateInstall: (() => Promise<boolean>) | null = null
     // 「立即重启」电脑前问「创作」里还有没有在做的事（D10 那一问，主窗口建好后接上）；true = 照常重启。
@@ -3454,7 +3460,10 @@ if (!hasSingleInstanceLock) {
         return await managedMainWindow.webContents.executeJavaScript(`!document.getElementById('xm-root')?.childElementCount`) === true
       },
       canReturnToClassic: uiShell.trayUiSwitch?.targetUi === 'classic',
-      returnToClassic: async () => {
+      isSignedOut: () => !accountStartupGate.pending() && !accounts.restoringAccount() && !accounts.stalledAccount()
+        && !accountService.getSessionState().authenticated,
+      returnToClassic: async (from) => {
+        if (from === 'interface') return await uiServices?.switchTrialUi() ?? false
         // 兜底页上已经问过要停掉几个任务，退出时不再问第二遍。
         runningWorkConfirmed = true
         try { return await uiServices?.switchTrialUi() ?? false } finally { runningWorkConfirmed = false }
@@ -3558,7 +3567,7 @@ if (!hasSingleInstanceLock) {
         ))
         mainRendererRelease?.reportActivity(activity.busy, work)
       },
-      relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      relaunchApp: async () => await requestRelaunch?.({ throwOnFailure: true }) ?? false,
       retrySignIn: () => accountRestoreRetry.retryNow(),
       account: {
         realmAccounts: accounts,
@@ -4277,12 +4286,23 @@ if (!hasSingleInstanceLock) {
       powerMonitor.on('shutdown', onPowerOff)
       quitCleanup.add('power-off-watch', () => { powerMonitor.off('shutdown', onPowerOff) })
     }
-    requestRelaunch = async () => {
+    requestRelaunch = async (options) => {
       relaunchRequested = true
       runtimeLog.log('info', 'window', 'relaunch.requested', '用户要求重开软件')
       const result = await lifecycle.requestQuit()
       if (result !== 'quit-requested') relaunchRequested = false
+      // 试用界面用 false 表示客户取消。系统重开失败时要还原偏好并让登录页提示重试。
+      if (result === 'failed' && options?.throwOnFailure) throw new Error('星芒未能重新打开，请重试')
       return result === 'quit-requested' && relaunchRequested
+    }
+    // 菜单栏右侧的图标可能看不到。等重开流程接好，应用名菜单里也给同一个切换入口。
+    if (process.platform === 'darwin' && uiShell.trayUiSwitch) {
+      installMacMenu({
+        label: uiShell.trayUiSwitch.label,
+        onSwitch: () => {
+          void uiServices?.switchTrialUi().catch((error) => runtimeLog.exception('window', 'ui.menu-switch.failed', error))
+        },
+      })
     }
     // 运行中没人接住的异常：不让 Electron 弹那个英文框、带着坏状态接着跑，而是记一笔、
     // 收拾好加速和聊天记录后退出，10 分钟内头一次就自动重开（见 unexpected-exit.ts）。
