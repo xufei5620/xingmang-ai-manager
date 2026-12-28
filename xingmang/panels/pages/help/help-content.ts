@@ -210,7 +210,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     title: '已付款但余额未到账',
     keywords: '充值 没到 支付宝 微信 订单',
     steps: [
-      { text: '付款完成后通常 1 分钟内到账，可在订单发票中查看订单状态。', action: { label: '订单发票', target: 'orders' } },
+      { text: '付款完成后通常很快到账，可在订单发票中查看订单状态。', action: { label: '订单发票', target: 'orders' } },
       { text: '订单显示“待支付”但已扣款时，请联系客服，并说明订单号和付款时间。', action: { label: '联系客服', target: 'support' } },
     ],
   },

@@ -25,6 +25,11 @@ describe('help content', () => {
     expect(steps.map(({ text }) => text).join(' ')).not.toContain('“图片”文件夹')
   })
 
+  it('does not promise how many minutes a payment takes to arrive', () => {
+    expect(article('payment').steps[0]?.text).toContain('通常很快到账')
+    expect(helpArticles.flatMap(({ steps }) => steps).map(({ text }) => text).join('\n')).not.toMatch(/分钟内?到账/)
+  })
+
   it('directs usage questions to individual requests, not a conversation rollup', () => {
     const text = article('usage').steps.map(({ text }) => text).join(' ')
     expect(text).toMatch(/使用记录.*请求编号.*扣费方式/)
