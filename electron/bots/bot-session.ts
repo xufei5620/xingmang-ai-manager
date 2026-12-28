@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { localSlot, type SlotMark } from '../automations/schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskSchedulerOptions } from '../automations/scheduler'
 import type { UnattendedRateLimiter } from '../automations/unattended-rate-limiter'
+import { matchNetworkFailureMessage } from '../network-failure'
 import type { RealmAccountOwner } from '../realm-account'
 import { UnattendedModelError, type UnattendedModelClient } from '../unattended-model/client'
 import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
@@ -78,6 +79,28 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 
 function isFinished(value: object): value is FinishedRun {
   return 'outcome' in value
+}
+
+/** 这里只处理确定没发出或被明确拒绝的请求。摘要会进历史和通知，只用认得出的本地提示。 */
+function describeRequestFailure(error: UnattendedModelError): string {
+  if (error.reason === 'signed-out') return '请求未发出，请重新登录后重试'
+  if (error.reason === 'canceled') return '请求已取消，如需继续请重新运行'
+  const network = matchNetworkFailureMessage(error.message)
+  if (network) return network
+  if (error.kind === 'rejected') return 'AI 服务未接受请求，请稍后重试'
+  switch (error.message) {
+    case '暂时无法连接 AI 服务，请稍后重试':
+    case '无法连接 AI 服务，请检查网络后重试':
+      return '未能连接 AI 服务，请检查网络后重试'
+    case '无法准备所选分组，请检查登录状态和密钥':
+      return '请求未发出，请检查登录状态后重试'
+    case '无法保存运行记录，本次未发送':
+      return '运行记录未能保存，请检查磁盘空间后重试'
+    case '材料过长，请减少':
+      return '请求未发出，请减少材料后重试'
+    default:
+      return '请求未发出，请稍后重试'
+  }
 }
 
 /** 客户还没处理完眼前这一份，到点了也先不跑。 */
@@ -319,7 +342,7 @@ export function createBotSession(options: BotSessionOptions) {
       if (error.kind === 'unknown') return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
       if (error.reason === 'insufficient-balance') return { stopReason: 'insufficient-balance', step: '请求 AI', summary: '余额不足' }
       if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '所选 AI 暂不可用' }
-      return { stopReason: null, step: '请求 AI', summary: 'AI 没有回复' }
+      return { stopReason: null, step: '请求 AI', summary: describeRequestFailure(error) }
     }
     if (error instanceof BotStepError) return { stopReason: error.reason === 'folder-unavailable' ? 'folder-unavailable' : null, step: error.step, summary: error.message }
     onError(error)

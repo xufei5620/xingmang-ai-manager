@@ -3,6 +3,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createBotsRuntime } from '../bootstrap/ui-domains/bots'
 import type { UiDomainEnvironment } from '../bootstrap/ui-domains/types'
+import { networkFailureMessages } from '../network-failure'
 import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
@@ -424,6 +425,25 @@ describe('a quit that was called off', () => {
 })
 
 describe('stopping', () => {
+  it('keeps a paused folder analysis paused when its model request fails late', async () => {
+    kit.write('a.pdf')
+    let fail!: (error: Error) => void
+    kit.answer = () => new Promise((_, reject) => { fail = reject })
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await until(read(companionId), () => fail !== undefined)
+    const paused = { state: 'paused', statusLabel: '已暂停', stopDetail: null, currentRun: { outcome: 'stopped' } }
+    expect(unwrap(await service.pause({ companionId }))).toMatchObject(paused)
+    expect(kit.requests[0]?.signal.aborted).toBe(true)
+    fail(new UnattendedModelError('not-sent', 'other', networkFailureMessages.offline))
+    await settle()
+    expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject(paused)
+    await restart()
+    await kit.clock.advance(8 * day)
+    expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject(paused)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('pauses at once and drops the late answer', async () => {
     const { companionId, release } = await waiting()
     expect(unwrap(await service.pause({ companionId })).state).toBe('paused')
@@ -490,8 +510,29 @@ describe('stopping', () => {
 
 describe('failures', () => {
   it.each([
+    [new UnattendedModelError('not-sent', 'other', networkFailureMessages.offline), networkFailureMessages.offline],
+    [new UnattendedModelError('not-sent', 'other', '暂时无法连接 AI 服务，请稍后重试'), '未能连接 AI 服务，请检查网络后重试'],
+    [new UnattendedModelError('not-sent', 'signed-out', '请先登录'), '请求未发出，请重新登录后重试'],
+    [new UnattendedModelError('not-sent', 'other', '无法准备所选分组，请检查登录状态和密钥'), '请求未发出，请检查登录状态后重试'],
+    [new UnattendedModelError('not-sent', 'other', '无法保存运行记录，本次未发送'), '运行记录未能保存，请检查磁盘空间后重试'],
+    [new UnattendedModelError('not-sent', 'other', '材料过长，请减少'), '请求未发出，请减少材料后重试'],
+    [new UnattendedModelError('not-sent', 'canceled', '已停止'), '请求已取消，如需继续请重新运行'],
+    [new UnattendedModelError('not-sent', 'other', '内部详情 /private/notes'), '请求未发出，请稍后重试'],
+    [new UnattendedModelError('rejected', 'other', '内部详情 /private/notes'), 'AI 服务未接受请求，请稍后重试'],
+  ] as const)('explains a failed request without exposing private details: %s', async (error, summary) => {
+    kit.write('a.pdf')
+    kit.answer = () => Promise.reject(error)
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const failed = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
+    expect(failed).toMatchObject({ stopReason: null, stopDetail: `请求 AI：${summary}`, currentRun: { outcome: 'failed', summary } })
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it.each([
     [new UnattendedModelError('rejected', 'insufficient-balance', '余额不足'), 'insufficient-balance'],
     [new UnattendedModelError('not-sent', 'unavailable', '没有型号'), 'ai-unavailable'],
+    [new UnattendedModelError('unknown', 'other', 'AI 没有给出回答'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', '断了'), 'result-unknown'],
   ] as const)('stops at once and keeps the material: %s', async (error, stopReason) => {
     kit.write('a.pdf')
