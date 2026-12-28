@@ -72,4 +72,17 @@ export default function register({ check, open }) {
       assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1))
     }
   })
+
+  check('the invite code switches to a dark surface with light text in dark mode', async (page) => {
+    const colors = async (screen) => {
+      await open(screen, '.invite-code')
+      return page.locator('.invite-code').evaluate((code) => {
+        const style = getComputedStyle(code)
+        const brightness = (color) => color.match(/\d+/g).slice(0, 3).reduce((sum, value) => sum + Number(value), 0)
+        return brightness(style.backgroundColor) - brightness(style.color)
+      })
+    }
+    assert.ok(await colors('邀请好友1_首页') > 0)
+    assert.ok(await colors('邀请好友_深色') < 0)
+  })
 }
