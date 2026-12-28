@@ -2074,5 +2074,81 @@
   "先开放_深色": {
     "page": "home",
     "script": "S.theme='dark';S.fw=[];"
+  },
+  "工具对话01_Codex": {
+    "page": "tool",
+    "script": "S.tool='01'"
+  },
+  "工具对话02_Claude_Code": {
+    "page": "tool",
+    "script": "S.tool='02'"
+  },
+  "工具对话03_DeepSeek": {
+    "page": "tool",
+    "script": "S.tool='03'"
+  },
+  "工具对话04_切换工具": {
+    "page": "tool",
+    "script": "S.tool='04'"
+  },
+  "工具对话05_新建对话": {
+    "page": "tool",
+    "script": "S.tool='05'"
+  },
+  "工具对话06_侧栏收起": {
+    "page": "tool",
+    "script": "S.tool='06'"
+  },
+  "工具对话07_按时间": {
+    "page": "tool",
+    "script": "S.tool='07'"
+  },
+  "工具对话08_搜索": {
+    "page": "tool",
+    "script": "S.tool='08'"
+  },
+  "工具对话09_10个项目各30条": {
+    "page": "tool",
+    "script": "S.tool='09'"
+  },
+  "工具对话10_名称很长": {
+    "page": "tool",
+    "script": "S.tool='10'"
+  },
+  "工具对话11_文件夹不存在": {
+    "page": "tool",
+    "script": "S.tool='11'"
+  },
+  "工具对话12_对话菜单": {
+    "page": "tool",
+    "script": "S.tool='12'"
+  },
+  "工具对话13_项目菜单": {
+    "page": "tool",
+    "script": "S.tool='13'"
+  },
+  "工具对话14_重命名": {
+    "page": "tool",
+    "script": "S.tool='14'"
+  },
+  "工具对话15_从列表移除": {
+    "page": "tool",
+    "script": "S.tool='15'"
+  },
+  "工具对话16_正在读取": {
+    "page": "tool",
+    "script": "S.tool='16'"
+  },
+  "工具对话17_读取失败": {
+    "page": "tool",
+    "script": "S.tool='17'"
+  },
+  "工具对话18_暂无对话": {
+    "page": "tool",
+    "script": "S.tool='18'"
+  },
+  "工具对话19_深色": {
+    "page": "tool",
+    "script": "S.tool='19'"
   }
 }

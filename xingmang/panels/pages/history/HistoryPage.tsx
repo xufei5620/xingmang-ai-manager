@@ -1,14 +1,16 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import emptyPicture from '../../assets/illustrations/empty-bird.png'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, MenuRow, Segmented, type SegmentedOption } from '../../ui/controls'
-import { Dialog } from '../../ui/Dialog'
 import { Icon, type IconName } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { formatUpdatedAt, maximumTitleLength, readNewTitle, selectEntries, type HistoryEntry, type HistoryFilter, type HistoryStatus } from './history-list'
+import { formatUpdatedAt, selectEntries, type HistoryEntry, type HistoryFilter, type HistoryStatus } from './history-list'
+import { RemoveConversationDialog } from './RemoveConversationDialog'
+import { RenameInput } from './RenameInput'
+import { useLoadMore } from './use-load-more'
 import './history.css'
 
 export type HistoryState =
@@ -59,29 +61,6 @@ function StatusLabel({ status }: { status: HistoryStatus }) {
   return <span className={classNames('history-status', status.kind)}><Icon name={status.kind === 'waiting' && status.answer ? 'message-circle-question-mark' : statusIcons[status.kind]} size={16} />{status.label}</span>
 }
 
-function RenameInput({ title, onFinish }: { title: string; onFinish(title: string | undefined): void }) {
-  const [text, setText] = useState(title)
-  const input = useRef<HTMLInputElement>(null)
-  const finished = useRef(false)
-  useEffect(() => input.current?.focus(), [])
-
-  // 回车以后输入框会消失，又来一次失去焦点，只算第一次。
-  function finish(result: string | undefined) {
-    if (finished.current) return
-    finished.current = true
-    onFinish(result)
-  }
-
-  function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return
-    event.preventDefault()
-    event.stopPropagation()
-    finish(event.key === 'Enter' ? readNewTitle(text, title) : undefined)
-  }
-
-  return <input ref={input} className="history-rename" aria-label="对话名称" maxLength={maximumTitleLength} value={text} onChange={(event) => setText(event.target.value)} onKeyDown={onKeyDown} onBlur={() => finish(readNewTitle(text, title))} />
-}
-
 interface RowProps {
   entry: HistoryEntry
   updatedLabel: string
@@ -93,8 +72,8 @@ interface RowProps {
 }
 
 /** 等客户回答的那一轮也还没完，移走以后就没地方回答了。 */
-function isUnfinished(status: HistoryEntry['status']): boolean {
-  return status?.kind === 'running' || status?.kind === 'waiting'
+function readBusy(status: HistoryEntry['status']): 'waiting' | 'running' | undefined {
+  return status?.kind === 'running' || status?.kind === 'waiting' ? status.kind : undefined
 }
 
 function RowMenu({ entry: { id, title, pinned, status, menu }, onRenamingChange, onRemoving, actions }: Omit<RowProps, 'updatedLabel' | 'renaming'>) {
@@ -117,7 +96,7 @@ function RowMenu({ entry: { id, title, pinned, status, menu }, onRenamingChange,
             {onExport && <MenuRow icon="download" label="导出对话" onSelect={() => choose(() => onExport(id))} />}
             {onRemove && (
               <div className="history-remove">
-                <MenuRow icon="trash-2" label="从列表移除" disabled={isUnfinished(status)} hint={isUnfinished(status) ? status?.label : undefined} onSelect={() => choose(onRemoving)} />
+                <MenuRow icon="trash-2" label="从列表移除" disabled={readBusy(status) !== undefined} hint={readBusy(status) && status?.label} onSelect={() => choose(onRemoving)} />
               </div>
             )}
           </PopoverCard>
@@ -145,7 +124,7 @@ function Row(props: RowProps) {
       <span className="history-tile" style={{ background }}><Icon name={icon} size={22} /><i title={provider.name}><ProviderLogo name={provider.logo} size={13} /></i></span>
       <span className="history-name">
         {renaming
-          ? <RenameInput title={title} onFinish={(renamed) => {
+          ? <RenameInput title={title} label="对话名称" className="history-rename" onFinish={(renamed) => {
             onRenamingChange(false)
             if (renamed !== undefined) actions.onRename?.(id, renamed)
           }} />
@@ -196,40 +175,8 @@ function ProviderMenu({ providers, providerId, onChange }: ProviderMenuProps) {
   )
 }
 
-function RemoveDialog({ entry: { title, provider, status }, onClose, onConfirm }: { entry: HistoryEntry; onClose(): void; onConfirm(): void }) {
-  // 确认框开着的时候，这段对话可能又开始回答，或者停下来等客户。
-  const blocked = status?.kind === 'waiting' ? '该对话正在等待处理，完成后才能移除。' : isUnfinished(status) ? '该对话正在回答，停止后才能移除。' : undefined
-  return (
-    <Dialog label="从列表移除" width={420} className="history-remove-dialog" onClose={onClose}>
-      <h2>从列表移除“{title}”？</h2>
-      <p>仅从星芒 AI 的列表中移除，不会删除 {provider.name} 中的记录。</p>
-      {blocked && <p className="history-remove-blocked" role="status"><Icon name="info" size={15} />{blocked}</p>}
-      <div className="xm-dialog-actions">
-        <Button data-autofocus onClick={onClose}>取消</Button>
-        <Button variant="danger" disabled={blocked !== undefined} onClick={onConfirm}>移除</Button>
-      </div>
-    </Dialog>
-  )
-}
-
 function Empty({ label, onStart }: { label: string; onStart?(): void }) {
   return <div className="history-empty"><img src={emptyPicture} height={150} alt="" /><b>{label}</b>{onStart && <><small>在首页写下想做的事，发送后会保存在这里</small><Button onClick={onStart}>开始对话</Button></>}</div>
-}
-
-/** 列表末尾露出来就接着读下一批。筛完剩得少时末尾一直露着，会一直读到有结果或者读完。 */
-function useLoadMore(end: RefObject<HTMLElement | null>, enabled: boolean, onLoadMore: (() => void) | undefined) {
-  const latest = useRef(onLoadMore)
-  useEffect(() => {
-    latest.current = onLoadMore
-  })
-  useEffect(() => {
-    if (!enabled || !end.current) return undefined
-    const observer = new IntersectionObserver((records) => {
-      if (records.some(({ isIntersecting }) => isIntersecting)) latest.current?.()
-    }, { rootMargin: '200px' })
-    observer.observe(end.current)
-    return () => observer.disconnect()
-  }, [enabled, end])
 }
 
 const skeletonRows = 6
@@ -250,6 +197,7 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
   const hasMore = state.status === 'ready' && Boolean(state.hasMore)
   useLoadMore(end, hasMore && !loadingMore, actions.onLoadMore)
   const current = now()
+  const beingRemoved = removing && (entries?.find(({ id }) => id === removing.id) ?? removing)
 
   return (
     <div className="history">
@@ -278,9 +226,9 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
           </div>
         </ScrollArea>
       </div>
-      {removing && <RemoveDialog entry={entries?.find(({ id }) => id === removing.id) ?? removing} onClose={() => setRemoving(undefined)} onConfirm={() => {
+      {beingRemoved && <RemoveConversationDialog title={beingRemoved.title} toolName={beingRemoved.provider.name} busy={readBusy(beingRemoved.status)} onClose={() => setRemoving(undefined)} onConfirm={() => {
         setRemoving(undefined)
-        actions.onRemove?.(removing.id)
+        actions.onRemove?.(beingRemoved.id)
       }} />}
     </div>
   )

@@ -1,5 +1,10 @@
 .conversation { position: absolute; inset: 0; container: conversation / size; }
 .conversation > .xm-page-header > .xm-icon-button + .xm-icon-button { margin-left: 0; }
+.conversation > .xm-page-header:has(> .conversation-folder) > h1 { flex: 0 1 auto; }
+.conversation-folder { display: flex; align-items: center; gap: 6px; height: 28px; flex: 0 1 auto; min-width: 44px; max-width: 300px; margin-left: 4px; padding: 0 9px; border-radius: 8px; font-size: 13px; color: var(--ink-3); transition: background .14s, color .14s; }
+button.conversation-folder:hover { background: var(--hover); color: var(--ink); }
+.conversation-folder svg { flex: none; }
+.conversation-folder span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .conversation-column { position: absolute; top: 64px; bottom: 20px; left: 50%; width: min(800px, 100% - 32px); translate: -50% 0; display: flex; flex-direction: column; }
 /* 右边摊开“文件、过程”时，对话让到左半边 */

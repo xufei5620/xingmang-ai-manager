@@ -35,6 +35,7 @@ const overlays = [
   ['提示条', '.xm-toast'], ['首页3_公告', '.xm-announcement'], ['设置_外观设置', '.xm-settings'], ['设置_数据隐私_用户协议', '.login-legal-dialog'],
   ['状况4_登录过期', '.xm-dialog'], ['灵感广场_详情', '.xm-dialog'], ['返回8_付款中关闭', '.xm-toast'],
   ['应用2_我的素材_查看大图', '.canvas-viewer'],
+  ['工具对话01_Codex', '.tool-column'], ['工具对话04_切换工具', '.xm-popover'], ['工具对话06_侧栏收起', '.tool-expand'], ['工具对话12_对话菜单', '.xm-popover'], ['工具对话15_从列表移除', '.xm-dialog'],
 ]
 
 export default function register({ check, open }) {
