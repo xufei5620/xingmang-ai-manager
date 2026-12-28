@@ -617,6 +617,94 @@ describe('versions', () => {
     expect(port.sends).toHaveLength(1)
   })
 
+  it('rejects an unrecorded follow-up without changing the group, then accepts the same request once', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '原先的回复')
+    const before = await untilStates(groupId, { codex: 'ready' })
+    const input = { groupId, clientRequestId: nextRequest(), text: '改成蓝色\n再写一行', providerIds: ['codex', 'claude'] }
+    const save = GroupChatStore.prototype.save
+    const blocked = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, record) {
+      if (record.rounds?.length === 2) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      await save.call(this, record)
+    })
+    try {
+      expect(await service.followUp(input)).toMatchObject({ ok: false, error: { code: 'INSUFFICIENT_SPACE' } })
+      expect(await view(groupId)).toEqual(before)
+      expect(port.sends).toHaveLength(1)
+    } finally {
+      blocked.mockRestore()
+    }
+    await Promise.all([service.followUp(input), service.followUp(input)]).then((results) => results.forEach(data))
+    await until(() => expect(port.sends).toHaveLength(3))
+    port.finish('codex', {}, '新回复')
+    port.finish('claude', {}, '也收到了')
+    await untilStates(groupId, { codex: 'ready', claude: 'ready' })
+    await reopen(groupId)
+    expect(data(await service.followUp(input)).rounds.map(({ text }) => text)).toEqual([before.requestText, input.text])
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '原先的回复' })
+    expect(port.sends).toHaveLength(3)
+  })
+
+  it('keeps a parallel member update while a follow-up is being saved', async () => {
+    service.dispose()
+    let day = 1
+    service = createService({ now: () => new Date(Date.UTC(2026, 11, day)) })
+    const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
+    port.finish('codex', {}, '甲')
+    await untilStates(groupId, { codex: 'ready' })
+    const save = GroupChatStore.prototype.save
+    const interleaved = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, record) {
+      if (day === 1 && record.rounds?.length === 2) {
+        day = 2
+        port.emit(port.last('claude'), { type: 'stopped', hasProgress: true })
+      }
+      await save.call(this, record)
+    })
+    try {
+      const group = data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '第二轮', providerIds: ['codex'] }))
+      expect(group.members[1]).toMatchObject({ round: 1, state: 'stopped' })
+      expect(group.updatedAt).toBe('2026-12-02T00:00:00.000Z')
+    } finally {
+      interleaved.mockRestore()
+    }
+  })
+
+  it('does not publish a follow-up or start a turn before its write is confirmed', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '已写入')
+    const before = await untilStates(groupId, { codex: 'ready' })
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let writing = false
+    const save = GroupChatStore.prototype.save
+    const slow = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, record) {
+      if (record.rounds?.length === 2) {
+        writing = true
+        await gate
+      }
+      await save.call(this, record)
+    })
+    const input = { groupId, clientRequestId: nextRequest(), text: '第二句', providerIds: ['codex'] }
+    let acknowledged = false
+    const pending = service.followUp(input).then((result) => { acknowledged = true; return result })
+    try {
+      await until(() => expect(writing).toBe(true))
+      expect(acknowledged).toBe(false)
+      expect(await view(groupId)).toEqual(before)
+      expect(port.sends).toHaveLength(1)
+      lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+      await service.handleAccountChange()
+    } finally {
+      release()
+      slow.mockRestore()
+    }
+    expect(await pending).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(data(await service.getSnapshot()).groups).toEqual([])
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    expect((await view(groupId)).members[0]).toMatchObject({ state: 'interrupted', round: 2 })
+    expect(port.sends).toHaveLength(1)
+  })
+
   it('keeps every question with the answers it got, also after a restart', async () => {
     const { groupId } = await startRunning({ providerIds: ['dsh', 'codex'], folder: { kind: 'none' } })
     port.finish('dsh', {}, '一甲')

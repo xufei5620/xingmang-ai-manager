@@ -400,11 +400,13 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     }, false),
 
     followUp: (groupId, followUp) => once(`send/${groupId}`, async () => {
+      const draft = store.getState().followUps[groupId]
       const input = { groupId, text: followUp.text, providerIds: followUp.providerIds, references: followUp.references, attachments: imagesOf(followUp.attachments) }
       const result = await ask(() => domain.followUp({ clientRequestId: requestIdFor(groupId, input), ...input }), '发送失败，请重试')
       if (!result) return
       keeper.requests.delete(groupId)
-      changeFollowUp(groupId, emptyFollowUp)
+      // 发送期间还可以写下一句。只清掉刚才交出去的那份。
+      if (store.getState().followUps[groupId] === draft) changeFollowUp(groupId, emptyFollowUp)
       place(result.data)
     }),
 

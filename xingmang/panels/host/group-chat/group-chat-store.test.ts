@@ -96,6 +96,40 @@ describe('the group chat page on real data', () => {
     expect(start.mock.calls.map(([input]) => input.clientRequestId)).toEqual(['request-1', 'request-1', 'request-2', 'request-3'])
   })
 
+  it('keeps the follow-up text and pictures on failure and retries the same submission', async () => {
+    const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image', sizeBytes: 3 } as const
+    const followUp = vi.fn(async (): Promise<unknown> => ok(group))
+      .mockResolvedValueOnce(failed('STORAGE_FAILED'))
+      .mockRejectedValueOnce(new Error('failed'))
+    const live = await open(createDomain({ followUp, chooseImages: async () => ok([image]) }).domain)
+    live.changeFollowUp(group.groupId, { text: '保留这张图片' })
+    await live.addImages(group.groupId)
+    const draft = live.getState().followUps[group.groupId]
+    const input = { ...draft, providerIds: ['codex'], references: [] }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await live.followUp(group.groupId, input)
+      expect(live.getState().followUps[group.groupId]).toEqual(draft)
+      expect(live.getState().busy).toBe(false)
+    }
+    await live.followUp(group.groupId, input)
+    expect(followUp).toHaveBeenCalledTimes(3)
+    for (const attempt of [1, 2, 3]) {
+      expect(followUp).toHaveBeenNthCalledWith(attempt, { ...input, groupId: group.groupId, clientRequestId: 'request-1', attachments: [image] })
+    }
+    expect(live.getState().followUps[group.groupId]).toEqual({ text: '', attachments: [] })
+  })
+
+  it('does not erase a newer draft when an earlier follow-up is accepted', async () => {
+    let accept: (result: unknown) => void = () => undefined
+    const live = await open(createDomain({ followUp: () => new Promise((resolve) => { accept = resolve }) }).domain)
+    live.changeFollowUp(group.groupId, { text: '已发送' })
+    const pending = live.followUp(group.groupId, { text: '已发送', attachments: [], providerIds: ['codex'], references: [] })
+    live.changeFollowUp(group.groupId, { text: '下一句' })
+    accept(ok(group))
+    await pending
+    expect(live.getState().followUps[group.groupId]?.text).toBe('下一句')
+  })
+
   it('counts a double click once', async () => {
     const start = vi.fn(async () => ok(group))
     const live = await open(createDomain({ start }).domain)
