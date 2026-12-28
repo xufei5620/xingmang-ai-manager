@@ -5,8 +5,8 @@ import type {
 } from './conversation-port'
 import {
   clearFailures, completeRun, CONTINUE_TEXT, describeAutomationPause, failRun, interruptRun, isActive, isAwaiting, isBusy, isPaused, markUnconfirmed,
-  needsCustomer, pauseTask, rememberedLine, reopenRun, replaceRun, replaceTask, resolveResume, resolveSkipReason, restoreTaskPauses, resumeTask, settleRestored,
-  settleTurn, toRunView, toTaskView, type TurnReceipt,
+  needsCustomer, pauseTask, rememberedLine, reopenRun, replaceRun, replaceTask, resolveResume, resolveSkipReason, restartRun,
+  restoreTaskPauses, resumeTask, settleRestored, settleTurn, toRunView, toTaskView, type TurnReceipt,
 } from './run-state'
 import { correctMark, isAutomationSchedule, localSlot, type SlotMark } from './schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskScheduler } from './scheduler'
@@ -197,7 +197,7 @@ export function createAutomationSession(
   let lease = initialLease
   const flights = new Map<string, Flight>()
   const waiting: string[] = []
-  const removed = new Map<string, { readonly task: StoredTask; readonly index: number }>()
+  const removed = new Map<string, { readonly task: StoredTask; readonly index: number; readonly restoreRunPause: boolean }>()
   const scheduler: TaskScheduler = createTaskScheduler({
     now, setTimer, startDelay: environment.startDelay, onDue: claimDue, onClockCorrected: saveMark, onError: environment.onError,
   })
@@ -667,15 +667,14 @@ export function createAutomationSession(
   }
 
   async function finishCompleted(run: StoredRun, text: string, costLabel: string | null, stillOpen = false): Promise<void> {
-    const answered = replaceTask(state, run.taskId, (task) => resumeTask(task, run, true))
-    await record(completeRun(answered, run, text, costLabel, isoNow()))
+    await record(completeRun(state, run, text, costLabel, isoNow()))
     if (stillOpen) holdPlace(run.runId, flights.get(run.runId))
     else land(run.runId)
   }
 
   /**
    * 重新打开软件以后还在等客户回答的，客户是在对话里另发一条，对话那边只报自动任务自己发的。
-   * 不去问一句，这个任务会一直写着「待回答」，到点也不再运行。
+   * 补记这次的结果，让客户可以单独继续以后的计划。
    */
   async function settleAnswered(match: (run: StoredRun) => boolean): Promise<void> {
     for (const run of state.runs.filter((item) => item.status === 'awaiting-answer' && item.pendingRequestId === null && match(item))) {
@@ -710,9 +709,9 @@ export function createAutomationSession(
           await record(replaceRun(state, runId, (item) => ({ ...item, status: 'running' })))
           if (flight) startClock(runId, flight)
         } else if (!closed && event.clientRequestId === null && canRejoin(run)) {
-          await record(replaceTask(replaceRun(state, runId, (item) => ({
+          await record(restartRun(state, run, (item) => ({
             ...item, status: 'running', failureReason: null, pauseReason: null, pendingRequestId: null, endedAt: null, updateInterrupted: undefined,
-          })), run.taskId, (task) => resumeTask(task, run, true)))
+          })))
           resumeFlight(run, true)
         }
         return
@@ -750,8 +749,8 @@ export function createAutomationSession(
       case 'resolved':
         if (closing || flight?.controller.signal.aborted || !isAwaiting(run) || run.pendingRequestId === null) return
         if (event.requestId !== run.pendingRequestId) return
-        const answered = run.status === 'awaiting-answer' ? replaceTask(state, run.taskId, (task) => resumeTask(task, run, true)) : state
-        await record(replaceRun(answered, runId, (item) => ({ ...item, status: 'running', pendingRequestId: null })))
+        // 停止和断线也会收起问题，只结束本轮的等待，不代表客户要恢复计划。
+        await record(replaceRun(state, runId, (item) => ({ ...item, status: 'running', pendingRequestId: null })))
         resumeFlight(run, false).attended = true
         return
       case 'completed':
@@ -972,11 +971,8 @@ export function createAutomationSession(
           throw new AutomationError('ALREADY_RUNNING', '上一次还没结束，请先进入对话处理。')
         }
         // 继续计划只从下一个时间点开始。未确认的记录依然只许查看，不走重新发送。
-        const next = { ...clearFailures(task), pause: undefined, after: localSlot(now()), before: undefined }
-        await save(replaceRun(replaceTask(state, taskId, () => next), pause.runId, (run) => ({
-          ...run, pauseReason: null, status: run.status === 'paused' ? run.failureReason ? 'failed' : 'stopped' : run.status,
-        })))
-        armTask(next)
+        await save(resumeTask(state, taskId, now()))
+        armTask(findTask(taskId))
       } else if (task.enabled !== enabled) {
         const next: StoredTask = { ...(task.pause ? task : clearFailures(task)), enabled, revision: task.revision + 1, after: localSlot(now()), before: undefined }
         await (enabled ? save : saveHalted)(replaceTask(state, taskId, () => next))
@@ -988,9 +984,13 @@ export function createAutomationSession(
     removeTask: (taskId) => mutate(async () => {
       const task = findTask(taskId)
       const index = state.tasks.indexOf(task)
+      // 计划一直保留最初的暂停原因，撤销时只还原删除前仍待处理的执行记录。
+      const pause = task.pause
+      const restoreRunPause = !!pause && state.runs.some((run) => run.runId === pause.runId
+        && (pause.reason === 'awaiting-answer' ? run.status === 'awaiting-answer' : isPaused(run)))
       await saveHalted({ ...state, tasks: state.tasks.filter((item) => item !== task) })
       scheduler.cancel(taskId)
-      removed.set(taskId, { task, index })
+      removed.set(taskId, { task, index, restoreRunPause })
       await haltTask(taskId, (run) => isActive(run) || isPaused(run))
       return null
     }),
@@ -1000,7 +1000,7 @@ export function createAutomationSession(
       const task = { ...entry.task, after: localSlot(now()), before: undefined }
       const tasks = [...state.tasks]
       tasks.splice(entry.index, 0, task)
-      const pause = task.pause
+      const pause = entry.restoreRunPause ? task.pause : undefined
       const restored = pause ? replaceRun({ ...state, tasks }, pause.runId, (run) => {
         if (pause.reason === 'awaiting-answer') {
           return run.status === 'stopped' ? { ...run, status: 'awaiting-answer', pendingRequestId: null, endedAt: null } : run
@@ -1048,10 +1048,10 @@ export function createAutomationSession(
       if (state.runs.some((item) => item !== run && item.taskId === run.taskId && isActive(item))) {
         throw new AutomationError('ALREADY_RUNNING', '这个任务正在运行。')
       }
-      await save(replaceTask(replaceRun(state, runId, (item) => ({
+      await save(restartRun(state, run, (item) => ({
         ...item, status: 'queued', failureReason: null, pauseReason: null, endedAt: null, updateInterrupted: undefined, settledRequestId: undefined,
         requestIds: [...item.requestIds, clientRequestId],
-      })), run.taskId, (task) => resumeTask(task, run)))
+      })))
       launch(findRun(runId), true)
       return viewRun(runId)
     }),
