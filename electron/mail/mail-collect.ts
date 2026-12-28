@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
+import { MailConnectionError, openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
 import { localDay } from './mail-dates'
 import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
 import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
@@ -87,6 +87,13 @@ export interface MailboxCollection {
   readonly undated?: number
 }
 
+/** 连接断了仍要报错，但已经逐封核对完的信和还欠的数量不能一起丢掉。 */
+export class InterruptedCollection extends MailConnectionError {
+  constructor(readonly partial: MailboxCollection) {
+    super('unreachable')
+  }
+}
+
 export interface CollectMailboxOptions extends MailConnection {
   readonly mailbox: MailboxAccess
   readonly since: Date
@@ -125,9 +132,9 @@ async function readText(session: ReadOnlyMailSession, { uid, parts, incompleteSt
       continue
     }
     const cleaned = part.kind === 'html' ? cleanHtmlText(decoded) : cleanPlainText(decoded)
-    // 有的信纯文字那份是空的，字都在网页那份里。
+    // 同一种格式也可能有多份。只取到开头的空白时，后面仍可能有字。
     if (cleaned.text) return { ...cleaned, truncated: body.truncated }
-    if (/\ufffd|&#(?:x0*fffd|0*65533);/i.test(decoded)) missing = true
+    if (body.truncated || /\ufffd|&#(?:x0*fffd|0*65533);/i.test(decoded)) missing = true
   }
   // 备用那份也空时，不能用它证明没拿到的正文是空的。只有附件的信照旧收下。
   return missing ? null : { text: '', linkCount: 0, truncated: false }
@@ -163,6 +170,9 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
       return mailId
     }
     let downloaded = 0
+    function counts(): MailboxCollection {
+      return { knownIds, skipped: fresh.size - downloaded + undated, ...(undated ? { undated } : {}) }
+    }
     try {
       for (let start = 0; start < wanted.length; start += HEADER_BATCH) {
         const batch = wanted.slice(start, start + HEADER_BATCH)
@@ -188,9 +198,10 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
         }
       }
     } catch (error) {
-      if (downloaded === 0 || !timeUp?.aborted || signal.aborted) throw error
+      if (signal.aborted || !(error instanceof MailConnectionError) || error.failure !== 'unreachable') throw error
+      if (downloaded === 0 || !timeUp?.aborted) throw new InterruptedCollection(counts())
     }
-    return { knownIds, skipped: fresh.size - downloaded + undated, ...(undated ? { undated } : {}) }
+    return counts()
   } finally {
     session.close()
   }

@@ -55,6 +55,33 @@ beforeEach(async () => {
 afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
 
 describe('mail store', () => {
+  it('keeps a charged recheck visible to a reader that only knows filtered mail, without counting it twice', async () => {
+    const recheck = { mailId: 'e'.repeat(32), mailboxId: mail.mailboxId, wasSent: true }
+    const retrying = { ...report, rechecks: [recheck] }
+    await open().saveReport(retrying)
+    const [file] = await listFiles()
+    const plain = fakeStorage().decryptString(Buffer.from(await readFile(file!, 'utf8'), 'base64'))
+    const old = JSON.parse(plain)
+    expect(old.content.filtered).toContainEqual(expect.objectContaining(recheck))
+    expect((await open().load()).reports).toEqual([retrying])
+    // 旧版写回时不认识 rechecks，只保留原有的 filtered 字段。
+    delete old.content.rechecks
+    await writeFile(file!, fakeStorage().encryptString(JSON.stringify(old)).toString('base64'))
+    expect((await open().load()).reports).toEqual([retrying])
+  })
+
+  it('rejects unreadable handover history without replacing it, even when the reports are readable', async () => {
+    await open().saveProfile(profile)
+    await open().saveReport(report)
+    const directory = path.dirname((await listFiles()).find((file) => file.endsWith('profile.dat'))!)
+    const history = path.join(directory, 'history.dat')
+    for (const content of ['broken', fakeStorage().encryptString(JSON.stringify({ version: 1, ...owner, content: { version: 2 } })).toString('base64')]) {
+      await writeFile(history, content)
+      await expect(open().load()).rejects.toBeInstanceOf(MailStoreError)
+      expect(await readFile(history, 'utf8')).toBe(content)
+    }
+  })
+
   it('gives back exactly what was saved', async () => {
     const store = open()
     expect(await store.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })

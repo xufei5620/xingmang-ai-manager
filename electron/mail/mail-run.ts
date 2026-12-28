@@ -20,7 +20,7 @@ export function reviewMail(mail: StoredMail, rules: MailRuleSettings): 'allowed'
 export type KnownMail = StoredMail | StoredFilteredMail | StoredRecheck
 
 /** 已经交给过 AI，钱可能花了。这样的信只有客户点了“重新分析”才能再发。 */
-function wasHandedOver(mail: KnownMail): boolean {
+export function wasHandedOver(mail: KnownMail): boolean {
   return isKept(mail) ? mail.state !== 'waiting' && mail.state !== 'unsent' : mail.wasSent === true
 }
 
@@ -114,7 +114,7 @@ export function mergeReceived(
     const result: Record<string, number> = {}
     for (const outcome of outcomes) {
       const { mailboxId, failure } = outcome
-      const amount = failure === null ? outcome[key] : previous?.[key]?.[mailboxId]
+      const amount = failure === null || outcome.skipped > 0 ? outcome[key] : previous?.[key]?.[mailboxId]
       if (amount) result[mailboxId] = amount
     }
     return result
@@ -272,6 +272,6 @@ export function removeMailbox(report: StoredReport, mailboxId: string): StoredRe
   return settle({ ...report, mails: others(report.mails), filtered: others(report.filtered), rechecks: report.rechecks && others(report.rechecks), skipped, undated, failedMailboxIds: report.failedMailboxIds.filter((id) => id !== mailboxId) })
 }
 
-export function isEmptyReport({ mails, filtered, failedMailboxIds, skipped }: StoredReport): boolean {
-  return mails.length + filtered.length + failedMailboxIds.length === 0 && !Object.values(skipped).some((amount) => amount > 0)
+export function isEmptyReport({ mails, filtered, rechecks, failedMailboxIds, skipped }: StoredReport): boolean {
+  return mails.length + filtered.length + (rechecks?.length ?? 0) + failedMailboxIds.length === 0 && !Object.values(skipped).some((amount) => amount > 0)
 }

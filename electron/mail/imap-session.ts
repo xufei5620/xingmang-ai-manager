@@ -32,7 +32,7 @@ export interface MailHeader {
   /** 标题栏太长，没拿全。 */
   readonly truncated: boolean
   readonly parts: readonly MailTextPart[]
-  /** 有一段无法识别。备用正文也空时，不能当作整封信都是空的。 */
+  /** 有一段无法识别或超出尝试次数。备用正文也空时，不能当作整封信都是空的。 */
   readonly incompleteStructure?: boolean
 }
 
@@ -358,7 +358,8 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
         const fields = await fetchItems([uid], `UID BODY.PEEK[${part.section}]<0.${MAX_TEXT_BYTES}>`, part)
         const bytes = toBuffer(fields.get(uid)?.get(`BODY[${part.section}]`))
         if (!bytes) return null
-        return { bytes: bytes.subarray(0, MAX_TEXT_BYTES), truncated: part.size > MAX_TEXT_BYTES || bytes.length >= MAX_TEXT_BYTES }
+        // fetchItems 已核对字节数。刚好取全时仍要严格检查末尾的编码。
+        return { bytes: bytes.subarray(0, MAX_TEXT_BYTES), truncated: part.size > MAX_TEXT_BYTES }
       },
       close() {
         if (!closed) socket.write('X0 LOGOUT\r\n')

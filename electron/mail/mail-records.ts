@@ -130,6 +130,26 @@ export interface StoredRecheck {
   readonly wasSent: boolean
 }
 
+/** 只留编号和日期，不随七天的汇报轮换。明确未扣费和客户主动断开都另记，不删交接凭据。 */
+export interface StoredHandover {
+  readonly mailId: string
+  readonly mailboxId: string
+  readonly day: number
+  readonly status: 'sent' | 'not-charged' | 'disconnected'
+}
+
+/** 不复制原信。只有同一份内容才能沿用以前的回信、翻译和未决请求。 */
+export interface StoredMailEdit extends Pick<StoredMail, 'mailId' | 'mailboxId' | 'done' | 'bucketOverride' | 'important' | 'drafts' | 'translation' | 'pendingRequests'> {
+  readonly day: number
+  readonly fingerprint: string
+}
+
+export interface StoredMailHistory {
+  readonly version: 1
+  readonly handovers: readonly StoredHandover[]
+  readonly edits: readonly StoredMailEdit[]
+}
+
 export interface StoredReport {
   readonly reportId: string
   readonly date: string
@@ -338,6 +358,40 @@ function readTranslation(value: unknown): MailTranslation {
   }
 }
 
+function readEdits(mail: Record<string, unknown>) {
+  return {
+    done: flag(mail.done),
+    bucketOverride: optional(mail.bucketOverride, (bucket) => oneOf(bucket, buckets)),
+    important: flag(mail.important),
+    drafts: list(mail.drafts, MAX_DRAFTS, readDraft),
+    translation: optional(mail.translation, readTranslation),
+    pendingRequests: list(mail.pendingRequests, 50, (key) => text(key, 300)),
+  }
+}
+
+export function parseMailHistory(value: unknown): StoredMailHistory | null {
+  return parse(() => {
+    const history = record(value)
+    if (history.version !== 1) fail()
+    const handovers = list(history.handovers, 300_000, (item): StoredHandover => {
+      const entry = record(item)
+      return {
+        mailId: identifier(entry.mailId), mailboxId: identifier(entry.mailboxId), day: count(entry.day),
+        status: oneOf(entry.status, ['sent', 'not-charged', 'disconnected'] as const),
+      }
+    })
+    const edits = list(history.edits, 35_000, (item): StoredMailEdit => {
+      const entry = record(item)
+      return {
+        mailId: identifier(entry.mailId), mailboxId: identifier(entry.mailboxId), day: count(entry.day),
+        fingerprint: identifier(entry.fingerprint), ...readEdits(entry),
+      }
+    })
+    if (new Set(handovers.map(({ mailId }) => mailId)).size !== handovers.length || new Set(edits.map(({ mailId }) => mailId)).size !== edits.length) fail()
+    return { version: 1, handovers, edits }
+  })
+}
+
 function readMail(value: unknown): StoredMail {
   const mail = record(value)
   return {
@@ -358,12 +412,7 @@ function readMail(value: unknown): StoredMail {
     impersonation: optional(mail.impersonation, (note) => text(note, 200)),
     state: oneOf(mail.state, states),
     conclusion: optional(mail.conclusion, readConclusion),
-    done: flag(mail.done),
-    bucketOverride: optional(mail.bucketOverride, (bucket) => oneOf(bucket, buckets)),
-    important: flag(mail.important),
-    drafts: list(mail.drafts, MAX_DRAFTS, readDraft),
-    translation: optional(mail.translation, readTranslation),
-    pendingRequests: list(mail.pendingRequests, 50, (key) => text(key, 300)),
+    ...readEdits(mail),
   }
 }
 
@@ -373,12 +422,47 @@ function readMailboxCounts(value: unknown): Record<string, number> {
   return Object.fromEntries(Object.entries(record(value)).slice(0, 100).map(([mailboxId, amount]) => [identifier(mailboxId), count(amount)]))
 }
 
+// 早于 rechecks 的版本只认识 filtered。真实规则是十六进制摘要，这个保留值永远不会命中，
+// 旧版会重新下载、核对过滤规则，但仍认得 wasSent。新版读回不能把同一封又算成被过滤。
+const pendingRules = 'pending-recheck'
+
+export function reportForStorage(report: StoredReport): StoredReport {
+  const markers = report.rechecks?.filter(({ wasSent }) => wasSent)
+  if (!markers?.length) return report
+  return {
+    ...report,
+    filtered: [...report.filtered, ...markers.map(({ mailId, mailboxId }): StoredFilteredMail => ({
+      mailId, mailboxId, reason: 'custom', customRules: pendingRules, wasSent: true,
+    }))],
+  }
+}
+
 export function parseMailReport(value: unknown): StoredReport | null {
   return parse(() => {
     const report = record(value)
     const skipped = readMailboxCounts(report.skipped)
     const undated = report.undated === undefined ? undefined : readMailboxCounts(report.undated)
     if (undated && Object.entries(undated).some(([id, amount]) => !Object.hasOwn(skipped, id) || amount > skipped[id])) fail()
+    const rechecks = new Map<string, StoredRecheck>()
+    for (const entry of list(report.rechecks === undefined ? [] : report.rechecks, 25_000, record)) {
+      const mailId = identifier(entry.mailId)
+      rechecks.set(mailId, { mailId, mailboxId: identifier(entry.mailboxId), wasSent: flag(entry.wasSent) })
+    }
+    const filtered: StoredFilteredMail[] = []
+    for (const mail of list(report.filtered, 20_000, record)) {
+      const mailId = identifier(mail.mailId)
+      const mailboxId = identifier(mail.mailboxId)
+      if (mail.reason === 'custom' && mail.customRules === pendingRules && mail.wasSent === true) {
+        rechecks.set(mailId, { mailId, mailboxId, wasSent: true })
+      } else {
+        filtered.push({
+          mailId, mailboxId, reason: oneOf(mail.reason, blockReasons),
+          ...(mail.customRules === undefined ? {} : { customRules: identifier(mail.customRules) }),
+          ...(mail.wasSent === true ? { wasSent: true as const } : {}),
+        })
+      }
+    }
+    if (rechecks.size > 25_000) fail()
     return {
       reportId: identifier(report.reportId),
       date: day(report.date),
@@ -386,18 +470,8 @@ export function parseMailReport(value: unknown): StoredReport | null {
       ...(report.rerunAt === undefined ? {} : { rerunAt: moment(report.rerunAt) }),
       status: oneOf(report.status, statuses),
       mails: list(report.mails, 5_000, readMail),
-      filtered: list(report.filtered, 20_000, (item) => {
-        const mail = record(item)
-        return {
-          mailId: identifier(mail.mailId), mailboxId: identifier(mail.mailboxId), reason: oneOf(mail.reason, blockReasons),
-          ...(mail.customRules === undefined ? {} : { customRules: identifier(mail.customRules) }),
-          ...(mail.wasSent === true ? { wasSent: true as const } : {}),
-        }
-      }),
-      ...(report.rechecks === undefined ? {} : { rechecks: list(report.rechecks, 25_000, (item) => {
-        const mail = record(item)
-        return { mailId: identifier(mail.mailId), mailboxId: identifier(mail.mailboxId), wasSent: flag(mail.wasSent) }
-      }) }),
+      filtered,
+      ...(report.rechecks !== undefined || rechecks.size ? { rechecks: [...rechecks.values()] } : {}),
       skipped,
       ...(undated && { undated }),
       failedMailboxIds: list(report.failedMailboxIds, 100, identifier),

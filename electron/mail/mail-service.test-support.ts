@@ -5,7 +5,7 @@ import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { MailAiFamily, MailEvent, MailProviderId, MailReminder, MailReport } from '../ui-bridge/core/mail-contract'
 import { createFakeMailbox, type FakeMail, type FakeMailbox } from './mailbox-server.test-support'
 import type { MailModelClient } from './mail-ai'
-import { parseMailProfile, parseMailReminders, parseMailReport } from './mail-records'
+import { parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, reportForStorage } from './mail-records'
 import { createMailService, type MailService } from './mail-service'
 import { MailStoreError, type MailStore } from './mail-store'
 
@@ -120,13 +120,14 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
       await Promise.resolve()
       if (disk.isBroken) throw new MailStoreError('邮件汇报读取失败')
       const reports = [...disk.files.keys()].filter((name) => name.startsWith(`${owner}/reports/`)).map((name) => read(name.slice(owner.length + 1), parseMailReport)!)
-      return { profile: disk.isProfileLost ? null : read('profile', parseMailProfile), isProfileLost: disk.isProfileLost, reports, reminders: read('reminders', parseMailReminders) ?? [] }
+      return { profile: disk.isProfileLost ? null : read('profile', parseMailProfile), isProfileLost: disk.isProfileLost, reports, reminders: read('reminders', parseMailReminders) ?? [], history: read('history', parseMailHistory) ?? undefined }
     },
     async saveProfile(profile) {
       await write('profile', profile)
       disk.isProfileLost = false
     },
-    saveReport: (report) => write(`reports/${report.reportId}`, report),
+    saveHistory: (history) => write('history', history),
+    saveReport: (report) => write(`reports/${report.reportId}`, reportForStorage(report)),
     removeReport: (reportId) => run(() => { disk.files.delete(`${owner}/reports/${reportId}`) }),
     saveReminders: (reminders) => reminders.length === 0 ? run(() => { disk.files.delete(`${owner}/reminders`) }) : write('reminders', { reminders }),
   }

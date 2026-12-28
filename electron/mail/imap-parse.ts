@@ -191,9 +191,11 @@ export function findMailTextParts(structure: ImapValue | undefined, onIncomplete
   }
 
   visit(structure, '', 1)
+  // 一封最多取两份。还有没试到的正文时，前两份空也不能断定是空信。
+  if (parts.length > 2) onIncomplete?.()
   const plain = parts.find(({ kind }) => kind === 'plain')
   const html = parts.find(({ kind }) => kind === 'html')
-  const found = [plain, html].filter((part) => part !== undefined)
+  if (!plain || !html) return parts.slice(0, 2)
   // 纯文字那份常常只有一句“请用支持网页的软件查看”，太短的先看网页那份。
-  return plain && html && plain.size < 80 ? [html, plain] : found
+  return plain.size < 80 ? [html, plain] : [plain, html]
 }

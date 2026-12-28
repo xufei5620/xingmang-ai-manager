@@ -205,6 +205,81 @@ describe('collectMailbox', () => {
   })
 })
 
+describe('collecting alternative mail bodies', () => {
+  const limit = 256 * 1024
+
+  function part(kind: string, size: number, encoding = '8BIT') {
+    return `("TEXT" "${kind}" ("CHARSET" "UTF-8") NIL NIL "${encoding}" ${size} 1)`
+  }
+
+  function collectParts(structure: string, data: Readonly<Record<string, string>>) {
+    return collect([mail(1, 1)], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      if (parameters.includes('BODYSTRUCTURE')) return `* 1 FETCH (UID 1 BODYSTRUCTURE ${structure} BODY[HEADER.FIELDS (FROM SUBJECT)]<0> "Subject: Mail")\r\nOK done`
+      const section = /BODY\.PEEK\[([\d.]+)\]/.exec(parameters)?.[1]
+      if (!section) return
+      const bytes = data[section]
+      if (bytes === undefined) return 'NO missing section'
+      return `* 1 FETCH (UID 1 BODY[${section}]<0> {${bytes.length}}\r\n${bytes})\r\nOK done`
+    })
+  }
+
+  describe.each(['PLAIN', 'HTML'])('second %s part', (kind) => {
+    const alternative = kind === 'HTML' ? '<p>Agenda</p>' : 'Agenda'
+    const attachment = '("TEXT" "PLAIN" ("NAME" "notes.txt") NIL NIL "8BIT" 3 1)'
+    it.each([
+      ['empty', '', 0, '8BIT'],
+      ['blank', '  ', 2, '8BIT'],
+      ['damaged', '!!!!', 4, 'BASE64'],
+      ['short', 'ab', 4, '8BIT'],
+    ] as const)('skips attachments and uses the original section when the first is %s', async (_reason, bytes, size, encoding) => {
+      const structure = `(${part(kind, size, encoding)}${attachment}(${part(kind, alternative.length)} "ALTERNATIVE") "MIXED")`
+      const { received, skipped, server } = await collectParts(structure, { 1: bytes, 2: 'bad', '3.1': alternative })
+      expect(received.map(({ fullText }) => fullText)).toEqual(['Agenda'])
+      expect(skipped).toBe(0)
+      expect(server.commands.filter((line) => /BODY\.PEEK\[\d/.test(line))).toEqual([
+        'UID FETCH 1 (UID BODY.PEEK[1]<0.262144>)', 'UID FETCH 1 (UID BODY.PEEK[3.1]<0.262144>)',
+      ])
+      expect(server.forbidden).toEqual([])
+    })
+  })
+
+  it('does not infer an empty message from two blank parts while another is unchecked', async () => {
+    const plain = part('PLAIN', 4)
+    const { received, skipped, server } = await collectParts(`(${plain.repeat(3)} "ALTERNATIVE")`, { 1: '    ', 2: '    ', 3: 'more' })
+    expect(received).toEqual([])
+    expect(skipped).toBe(1)
+    expect(server.commands.filter((line) => /BODY\.PEEK\[\d/.test(line))).toHaveLength(2)
+  })
+
+  it('accepts an empty first part only after a second part is also confirmed empty', async () => {
+    const pair = `(${part('PLAIN', 0)}${part('PLAIN', 4)} "ALTERNATIVE")`
+    const absent = await collectParts(pair, { 1: '' })
+    expect(absent).toMatchObject({ received: [], skipped: 1 })
+    const blank = await collectParts(pair, { 1: '', 2: '    ' })
+    expect(blank).toMatchObject({ received: [{ fullText: '', truncated: false }], skipped: 0 })
+  })
+
+  it('does not flag a complete body at the byte limit as partial', async () => {
+    const valid = 'Mail'.padStart(limit)
+    const complete = await collectParts(part('PLAIN', limit), { 1: valid })
+    expect(complete.received).toMatchObject([{ fullText: 'Mail', truncated: false }])
+  })
+
+  it('only tolerates an unfinished escape at the byte limit when more bytes were declared', async () => {
+    const cut = 'Mail=E'.padStart(limit)
+    const damaged = await collectParts(part('PLAIN', limit, 'QUOTED-PRINTABLE'), { 1: cut })
+    expect(damaged).toMatchObject({ received: [], skipped: 1 })
+    const partial = await collectParts(part('PLAIN', limit + 1, 'QUOTED-PRINTABLE'), { 1: cut })
+    expect(partial.received).toMatchObject([{ fullText: 'Mail', truncated: true }])
+  })
+
+  it('does not infer a completely blank message from a capped prefix', async () => {
+    const blank = await collectParts(part('PLAIN', limit + 1), { 1: ' '.repeat(limit) })
+    expect(blank).toMatchObject({ received: [], skipped: 1 })
+  })
+})
+
 describe('resolveWindowStart', () => {
   it('closes a small gap but does not go back days', () => {
     const startAfter = (receivedUntil: string | null) => resolveWindowStart(now, { receivedUntil })

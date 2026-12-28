@@ -392,6 +392,43 @@ describe('a normal day', () => {
 })
 
 describe('retrying individual unreadable messages', () => {
+  it('keeps complete messages on a broken connection and retries only the missing bodies', async () => {
+    const bench = await createConnected(3)
+    const box = unwrap(await bench.service.getState()).mailboxes[0]!
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command === 'UID FETCH' && parameters.startsWith('2 (UID BODY.PEEK[1]')) return 'close'
+    }
+    expect(await bench.accept()).toMatchObject({ receivedCount: 1, skippedCount: 2, failedMailboxIds: [box.mailboxId] })
+    expect((await bench.runNow()).items.map(({ subject }) => subject)).toEqual(['茶杯 1', '茶杯 3'])
+    await bench.runNow()
+    expect(unwrap(await bench.service.getState()).mailboxes[0]!.health).toBe('unreachable')
+    delete bench.servers.qq.options.answer
+    expect(await bench.runNow()).toMatchObject({ receivedCount: 3, skippedCount: 0, failedMailboxIds: [] })
+    expect(bench.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))).toEqual(['茶杯 1', '茶杯 3', '茶杯 2'])
+  })
+
+  it.each(['close', 'silent'])('rechecks a previously filtered message after a %s body read across restart and midnight', async (failure) => {
+    const bench = await createConnected(1)
+    await allow(bench, { blockedKeywords: ['茶杯'] })
+    expect(await bench.accept()).toMatchObject({ filtered: { custom: 1 } })
+    await allow(bench, { blockedKeywords: [] })
+    let attempted = false
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command !== 'UID FETCH' || !parameters.startsWith('1 (UID BODY.PEEK[1]')) return
+      attempted = true
+      return failure
+    }
+    unwrap(await bench.service.runNow({ clientRequestId: nextRequestId() }))
+    await bench.until(() => attempted)
+    await bench.advance(60_000)
+    await bench.service.dispose()
+    delete bench.servers.qq.options.answer
+    const next = await createMailBench({ disk: bench.disk, servers: bench.servers, now: bench.clock })
+    await next.advance(DAY)
+    await next.runNow()
+    expect(next.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))).toEqual(['茶杯 1'])
+  })
+
   function hideBodies(bench: MailBench, limit: number) {
     const attempts: number[] = []
     bench.servers.qq.options.answer = (command, parameters) => {
@@ -1004,6 +1041,38 @@ describe('when the model does not answer', () => {
 })
 
 describe('closing and opening the app', () => {
+  it('records the handover before calling the model even if every report is later lost', async () => {
+    const bench = await createConnected()
+    let atHandover: Map<string, string> | undefined
+    bench.model.answer = (call) => {
+      atHandover = new Map(bench.disk.files)
+      return answerNormally(call)
+    }
+    await bench.accept()
+    expect(atHandover).toBeDefined()
+    await bench.service.dispose()
+    const files = new Map([...atHandover!].filter(([name]) => !name.includes('/reports/')))
+    const next = await createMailBench({ disk: { ...createFakeDisk(), files }, now: bench.clock, servers: bench.servers })
+    const recovered = await next.runNow()
+    expect(next.model.calls).toHaveLength(0)
+    expect(recovered).toMatchObject({ receivedCount: 2, rerun: { mayHaveCharged: true } })
+  })
+
+  it('does not send when only the independent handover file cannot be saved', async () => {
+    const bench = await createConnected()
+    const { files } = bench.disk
+    const set = files.set.bind(files)
+    files.set = (name, data) => {
+      if (name.endsWith('/history')) throw new Error('history write failed')
+      return set(name, data)
+    }
+    await bench.accept()
+    expect(bench.model.calls).toHaveLength(0)
+    files.set = set
+    await bench.runNow()
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
   it('says "may have been charged" for a batch that was on its way', async () => {
     const bench = await createConnected()
     bench.model.answer = () => 'hang'

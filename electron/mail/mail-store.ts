@@ -7,12 +7,13 @@ import { requireAccountRealm, requireRealmUserId, type RealmAccountOwner } from 
 import { resolveRelocatedPath } from '../relocated-folders'
 import { ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from '../safe-local-data'
 import { isSafeStorageUsable } from '../safe-storage-backend'
-import { isMailRecordId, parseMailProfile, parseMailReminders, parseMailReport, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
+import { isMailRecordId, parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, reportForStorage, type StoredMailHistory, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
 
 const label = '邮件汇报数据'
 const MAX_PROFILE_BYTES = 4 * 1024 * 1024
 const MAX_REMINDERS_BYTES = 4 * 1024 * 1024
 const MAX_REPORT_BYTES = 64 * 1024 * 1024
+const MAX_HISTORY_BYTES = 64 * 1024 * 1024
 
 /** 系统和 JSON 的报错里会带路径和内容，不往外带（I13）。 */
 export class MailStoreError extends Error {
@@ -26,6 +27,7 @@ export interface StoredMailData {
   readonly profile: StoredProfile | null
   /** 有这份设置，但解不开、读不懂。跟从来没连过邮箱不是一回事。 */
   readonly isProfileLost: boolean
+  readonly history?: StoredMailHistory
   readonly reports: readonly StoredReport[]
   readonly reminders: readonly StoredReminder[]
 }
@@ -37,6 +39,7 @@ export interface MailStore {
   /** 解不开、读不懂的汇报和提醒当没有，设置读不懂要说出来；硬盘读不出来就报错，不能当成空的又写回去。 */
   load(): Promise<StoredMailData>
   saveProfile(profile: StoredProfile): Promise<void>
+  saveHistory(history: StoredMailHistory): Promise<void>
   saveReport(report: StoredReport): Promise<void>
   removeReport(reportId: string): Promise<void>
   /** 空的就把文件删掉。 */
@@ -60,6 +63,8 @@ export function createMailStore(options: MailStoreOptions): MailStore {
   const directory = path.join(resolveRelocatedPath(options.userDataDirectory), 'mail-digest', 'v1', owner.realmId, `user-${owner.userId}`)
   const reportsDirectory = path.join(directory, 'reports')
   const profileFile = path.join(directory, 'profile.dat')
+  // 不放在 reports 里，旧版清理汇报或重写设置时不能碰到它。
+  const historyFile = path.join(directory, 'history.dat')
   const remindersFile = path.join(directory, 'reminders.dat')
   const sessionOnly = !isSafeStorageUsable(storage)
 
@@ -144,13 +149,16 @@ export function createMailStore(options: MailStoreOptions): MailStore {
       if (sessionOnly) return Promise.resolve({ profile: null, isProfileLost: false, reports: [], reminders: [] })
       return guard('邮件汇报读取失败', async () => {
         if (findReparseComponent(directory)) throw new MailStoreError('邮件汇报读取失败')
+        const history = await read(historyFile, MAX_HISTORY_BYTES, parseMailHistory)
+        if (history?.value === null) throw new MailStoreError('无法核对邮件分析记录，已暂停整理，请更新软件后重试')
         const profile = await read(profileFile, MAX_PROFILE_BYTES, parseMailProfile)
         const reminders = await read(remindersFile, MAX_REMINDERS_BYTES, parseMailReminders)
-        return { profile: profile?.value ?? null, isProfileLost: profile !== null && profile.value === null, reports: await loadReports(), reminders: reminders?.value ?? [] }
+        return { profile: profile?.value ?? null, isProfileLost: profile !== null && profile.value === null, reports: await loadReports(), reminders: reminders?.value ?? [], ...(history && { history: history.value }) }
       })
     },
     saveProfile: (profile) => write(profileFile, profile, MAX_PROFILE_BYTES, parseMailProfile),
-    saveReport: (report) => write(reportFile(report.reportId), report, MAX_REPORT_BYTES, parseMailReport),
+    saveHistory: (history) => write(historyFile, history, MAX_HISTORY_BYTES, parseMailHistory),
+    saveReport: (report) => write(reportFile(report.reportId), reportForStorage(report), MAX_REPORT_BYTES, parseMailReport),
     removeReport: (reportId) => remove(reportFile(reportId)),
     saveReminders: (reminders) => reminders.length === 0 ? remove(remindersFile) : write(remindersFile, { reminders }, MAX_REMINDERS_BYTES, parseMailReminders),
   }
