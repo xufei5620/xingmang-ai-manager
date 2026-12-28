@@ -134,7 +134,7 @@ export function ToolPreview({ scene, openFeatures, back, onShowAll, onNotify }: 
         onStartInProject: start,
         onOpenFolder: notYet,
         onChooseFolder: (id) => changeProject(id, { missing: false }),
-        onRenameProject: (id, name) => changeProject(id, { name }),
+        onRenameProject: (id, name) => changeProject(id, { name: name ?? sampleTalks[toolId].projects.find((project) => project.id === id)?.name ?? '' }),
         onPinProject: (id, pinned) => {
           changeProject(id, { pinned })
           change((current) => ({ ...current, projects: [...current.projects].sort((left, right) => Number(right.pinned ?? false) - Number(left.pinned ?? false)) }))

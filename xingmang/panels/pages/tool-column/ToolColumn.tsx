@@ -29,6 +29,8 @@ export interface ToolColumnProps {
   startingIn?: string
   /** 搜到的，还在找时给 `searching`。 */
   found?: 'searching' | ReadonlyArray<ToolConversation>
+  /** 正在给哪个项目换文件夹。一次只换一个，这时候菜单里那一行点不动。 */
+  choosingFolder?: boolean
   actions: ToolColumnActions
   /** 收起按钮在 `ToolLayout` 里接。 */
   collapseRef?: RefObject<HTMLButtonElement | null>
@@ -153,10 +155,14 @@ function CardForProject({ project: { name, path, loose, missing, total } }: { pr
   )
 }
 
+function ReadProblem({ title, reason, onReload }: { title: string; reason?: string; onReload(): void }) {
+  return <div className="tool-empty" role="alert"><div>{title}{reason && <small>{reason}</small>}</div><Button small onClick={onReload}>重新读取</Button></div>
+}
+
 const skeletonRows = [128, 156, 104, 140, 92]
 
 export function ToolColumn(props: ToolColumnProps) {
-  const { tool, list, order, activeId, startingIn, found, actions, now = () => new Date() } = props
+  const { tool, list, order, activeId, startingIn, found, choosingFolder, actions, now = () => new Date() } = props
   const [searchText, setSearchText] = useState<string | null>(null)
   const [opened, setOpened] = useState<{ toolId: string; projects?: OpenedProjects }>({ toolId: tool.id })
   // 换了工具，展开过的、正在找的都跟着换掉。
@@ -166,7 +172,8 @@ export function ToolColumn(props: ToolColumnProps) {
   if (opened.toolId !== tool.id && searchText !== null) setSearchText(null)
   const end = useRef<HTMLDivElement>(null)
   const current = now()
-  const searching = searchText !== null && searchText.trim() !== ''
+  // 名单没读到就没有可搜的，照样说没读到、给重新读取。
+  const searching = searchText !== null && searchText.trim() !== '' && list.status !== 'failed'
   const results = found === undefined || found === 'searching' ? [] : found
   const hasMoreRecent = list.status === 'ready' && order === 'time' && !searching && Boolean(list.hasMoreRecent)
   useLoadMore(end, hasMoreRecent, actions.onLoadMoreRecent)
@@ -196,13 +203,13 @@ export function ToolColumn(props: ToolColumnProps) {
       return results.length > 0 ? results.map((conversation) => drawFlat(conversation, pinnedIds.has(conversation.id))) : <p className="tool-empty">未找到相关对话</p>
     }
     if (list.status === 'loading') return <div className="tool-skeleton" role="status" aria-label="正在读取对话">{skeletonRows.map((width) => <i key={width} style={{ width }} />)}</div>
-    if (list.status === 'failed') return <div className="tool-empty" role="alert">对话读取失败<Button small onClick={actions.onReload}>重新读取</Button></div>
+    if (list.status === 'failed') return <ReadProblem title="对话读取失败" reason={list.problem} onReload={actions.onReload} />
     if (list.pinned.length + list.projects.length + list.recent.length === 0) return <p className="tool-empty">暂无对话</p>
     return (
       <>
         {list.pinned.length > 0 && <div className="tool-pinned">{list.pinned.map((conversation) => drawFlat(conversation, true))}</div>}
         {order === 'project'
-          ? list.projects.map((project) => <ProjectSection key={project.id} project={project} tool={tool} open={projects?.ids.includes(project.id) ?? false} activeId={activeId} onToggle={() => toggle(project.id)} actions={actions} />)
+          ? list.projects.map((project) => <ProjectSection key={project.id} project={project} tool={tool} open={projects?.ids.includes(project.id) ?? false} activeId={activeId} choosingFolder={choosingFolder} onToggle={() => toggle(project.id)} actions={actions} />)
           : groupByTime(list.recent.filter(({ id }) => !pinnedIds.has(id)), current).map(({ label, conversations }) => <section key={label} className="tool-day" aria-label={label}><h2>{label}</h2>{conversations.map((conversation) => drawFlat(conversation))}</section>)}
         {hasMoreRecent && <div ref={end} className="tool-reading" role="status"><Icon name="loader-circle" size={14} />正在读取</div>}
       </>
@@ -219,7 +226,7 @@ export function ToolColumn(props: ToolColumnProps) {
         <span>{searching ? '搜索结果' : '对话'}</span>
         {!searching && list.status === 'ready' && <OrderMenu order={order} onOrderChange={actions.onOrderChange} onFoldAll={order === 'project' && projects && projects.ids.length > 0 ? () => setOpened({ toolId: tool.id, projects: { ...projects, ids: [] } }) : undefined} />}
       </div>
-      <div className="tool-column-list" {...handlers}><ScrollArea>{drawList()}</ScrollArea></div>
+      <div className="tool-column-list" {...handlers}><ScrollArea>{list.status === 'ready' && list.problem !== undefined && <ReadProblem title="对话未能更新" reason={list.problem} onReload={actions.onReload} />}{drawList()}</ScrollArea></div>
       {actions.onOpenNativeApp && <button type="button" className="xm-nav-item tool-column-native" onClick={actions.onOpenNativeApp}><Icon name="external-link" /><span className="xm-column-label">打开原版 {tool.name}</span></button>}
       {card}
     </aside>

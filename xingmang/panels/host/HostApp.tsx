@@ -21,7 +21,8 @@ import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
 import { teamworkCard } from '../pages/app-center/app-presentation'
 import { FeatureUnavailable, unavailableAdvice } from '../pages/error/FeatureUnavailable'
 import { PageError } from '../pages/error/PageError'
-import type { HeroPreferences } from '../pages/home/types'
+import type { ConversationHeader } from '../pages/conversation/ConversationFrame'
+import type { ComposerProvider, HeroPreferences } from '../pages/home/types'
 import { RestartNoteDialog } from '../pages/settings/UpdateDialogs'
 import type { SettingsActionResult } from '../pages/settings/use-settings-action'
 import { Popover } from '../ui/Popover'
@@ -36,6 +37,7 @@ import { createChatSession, emptyChatState } from './chat/chat-session'
 import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
+import { describeMissingProvider } from './chat/provider-options'
 import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
@@ -61,6 +63,10 @@ import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
+import { HostToolStart } from './tools/HostToolStart'
+import { findGroupId, findProject, findSummary, listProjectConversations, pickConversation } from './tools/to-tool-column'
+import { ToolFrame, type ToolColumnView } from './tools/ToolFrame'
+import { useToolLists } from './tools/use-tool-lists'
 import { useAppUpdate } from './updates/use-app-update'
 import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSwappedClicks } from './use-swapped-clicks'
@@ -116,6 +122,8 @@ function visitKeyOf(trail: PageTrail, conversationId: string | null): string {
 const pendingFeatureText = '该功能正在接入中'
 /** 装好之前就点了发送的那一条，还没有对话编号，先占对话页的位置。 */
 const pendingMessageId = 'pending-message'
+/** 正在某个工具里新建，也占对话页的位置，后面跟着是哪一家。 */
+const newConversationPrefix = 'new-conversation:'
 const conversationSearchPrefix = 'conversation:'
 
 function noSubscription() {
@@ -141,6 +149,9 @@ export function HostApp(props: HostAppProps) {
   const [failedDomains, setFailedDomains] = useState<readonly string[]>(props.initialFailedDomains ?? [])
   const [switchingAccount, setSwitchingAccount] = useState(false)
   const [panel, setPanel] = useState<'account' | 'switch-account' | 'messages' | 'search' | null>(null)
+  const [toolColumn, setToolColumn] = useState<ToolColumnView>({ order: 'project', collapsed: false })
+  /** 每个工具这次最后看的是哪条，切回去时还在那里。 */
+  const lastOpened = useRef<Record<string, string>>({})
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
   const settingsKey = useRef(0)
   /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
@@ -180,6 +191,7 @@ export function HostApp(props: HostAppProps) {
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = resolvePlace(savedPlace, owner, hostState.phase)
   const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
+  const toolLists = useToolLists(activeBridge?.chat, owner, chatState.providers.filter(({ unavailable }) => !unavailable).map(({ id }) => id))
   if (place !== savedPlace) {
     setPlace(place)
     setPanel(null)
@@ -432,6 +444,21 @@ export function HostApp(props: HostAppProps) {
     moveTo((trail) => enterPage(trail, 'conversation'), id)
   }
 
+  /** 直接用这个工具新建对话。还没装好、名单还没读到的，在首页选中它，那里能装。 */
+  function startConversation(providerId: string): void {
+    const provider = chatState.providers.find(({ id }) => id === providerId)
+    if (provider && !provider.unavailable) return moveTo((trail) => enterPage(trail, 'conversation'), `${newConversationPrefix}${providerId}`)
+    // 只选中，不记成默认。
+    chat?.selectProvider(providerId, true)
+    openPage('home', 'sidebar')
+  }
+
+  function switchTool(providerId: string): void {
+    const id = pickConversation(toolLists?.getState()[providerId], lastOpened.current[providerId])
+    if (id === undefined) startConversation(providerId)
+    else openConversation(id)
+  }
+
   /** 首页点「去安装」：停在那一家的卡片上。 */
   function openAgents(toolId?: string): void {
     if (toolId === undefined || !isReady('agents')) openPage('agents', 'page')
@@ -460,6 +487,51 @@ export function HostApp(props: HostAppProps) {
     onLeavePending: () => { if (showingPending) openPage('home', 'sidebar') },
   })
   const pendingSend = firstRun?.snapshot.pendingSend
+
+  const talkId = place.trail.current === 'conversation' ? place.conversationId : null
+  const startingTool = talkId?.startsWith(newConversationPrefix) ? talkId.slice(newConversationPrefix.length) : undefined
+  const talk = talkId === null ? undefined : chatState.conversations[talkId]?.detail ?? chatState.list.items.find(({ conversationId: id }) => id === talkId) ?? findSummary(toolLists?.getState(), talkId)
+  /** 对话页左边是哪个工具的一栏。从通知点开、还没读到的，读到以前不知道。 */
+  const columnToolId = startingTool ?? (showingPending ? pendingSend?.draft?.providerId : talk?.providerId)
+  const shownTalk = useRef(talkId)
+  useEffect(() => {
+    shownTalk.current = talkId
+    if (talk) lastOpened.current[talk.providerId] = talk.conversationId
+  })
+
+  const strandedKey = Object.entries(chatState.conversations).filter(([, { outgoing }]) => outgoing?.status.kind === 'blocked' && outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND').map(([id]) => id).join('\n')
+  /** 项目换到新文件夹以前就有的那几条。它们的文件夹不在了，不等于这个项目现在的文件夹也不在了。 */
+  const [movedIds, setMovedIds] = useState<ReadonlySet<string>>(() => new Set())
+  const strandedIds = useMemo(() => new Set(strandedKey.split('\n').filter((id) => id !== '' && !movedIds.has(id))), [strandedKey, movedIds])
+
+  async function removeConversation(id: string, providerId: string): Promise<void> {
+    if (await chat?.remove(id) && shownTalk.current === id) startConversation(providerId)
+  }
+
+  function leaveRemoved(ids: ReadonlyArray<string>, providerId: string): void {
+    if (shownTalk.current !== null && ids.includes(shownTalk.current)) startConversation(providerId)
+  }
+
+  /**
+   * 原来的文件夹不在了，换一个，在这个工具里新建一条接着用。没发出去的只带正开着的那一条，别的几条留在各自的对话里。
+   * 没选过文件夹的对话不属于哪个项目，没有原来的可换，只是另选一个。
+   */
+  async function chooseFolder(providerId: string, groupId: string | undefined): Promise<void> {
+    if (!chat || groupId === undefined) return
+    const lists = toolLists?.getState()
+    const members = listProjectConversations(lists, groupId)
+    const from = talk && strandedKey.split('\n').includes(talk.conversationId) && findGroupId(lists, talk) === groupId ? talk : undefined
+    const chosen = await chat.chooseProjectFolder(members.length > 0 ? groupId : undefined, from?.conversationId)
+    // 换过文件夹、对话却没建成的，项目也已经是新的了，都要重读。
+    void toolLists?.rereadProjects()
+    if (!chosen) return
+    if (members.length > 0) setMovedIds((current) => new Set([...current, ...members]))
+    else if (from && !from.projectFolder.isDefaultWorkspace) notify('没有找到原来的项目，新对话将列在新项目中')
+    // 选文件夹的时候去了别处的，不拉回来。
+    if (shownTalk.current !== talkId) return
+    if (chosen.conversationId !== undefined) return openConversation(chosen.conversationId)
+    startConversation(providerId)
+  }
 
   // 正开着的作品没了（在别处移除、换了一份名单），回应用中心，不留一页空白。
   const workGone = isWorkPage(place.trail.current) && works?.overview.status === 'ready' && !findOpenWork(works, place.trail.current)
@@ -550,7 +622,7 @@ export function HostApp(props: HostAppProps) {
   const { trail, conversationId, visit } = place
   const activePage = pages.find(({ id }) => id === trail.current)
   const openWork = findOpenWork(works, trail.current)
-  const insideApp = activePage?.insideApp || isWorkPage(trail.current)
+  const insideApp = activePage?.insideApp || isWorkPage(trail.current) || trail.current === 'conversation'
   // 首页自己写了断网和「重试」，这里管别的页。
   const waitingForSignIn = hostState.phase === 'restoring' && trail.current !== 'home' && !activePage?.worksSignedOut
   const atHome = !activePage && trail.current === 'home'
@@ -570,7 +642,7 @@ export function HostApp(props: HostAppProps) {
   const upgradeNotice = atHome && panel === null && openSettings === null && firstRun?.snapshot.upgradeNotice.visible === true && workingFeatures.has('agents')
   const narrow = panel === 'account' && readNarrow()
 
-  function drawPage(): ReactNode {
+  function drawPage(header: Pick<ConversationHeader, 'back' | 'media'>): ReactNode {
     if (waitingForSignIn) return <WaitingForSignIn offline={notice && signInRetry} />
     if (activePage) {
       return domains && activePage.render({
@@ -591,6 +663,7 @@ export function HostApp(props: HostAppProps) {
         },
         restartComputer: deviceNotices && (() => void restartComputer(deviceNotices, notify)),
         openConversation,
+        startConversation,
         chat,
         chatState,
         works,
@@ -611,33 +684,50 @@ export function HostApp(props: HostAppProps) {
           state={chatState}
           platform={hostState.platform}
           openFeatures={workingFeatures}
-          back={back}
+          header={header}
           onRecharge={() => openPage('recharge', 'page')}
           onOpenConversation={openConversation}
         />
       )
     }
+    if (startingTool !== undefined) {
+      return (
+        <HostToolStart
+          chat={chat}
+          state={chatState}
+          provider={findProvider(startingTool)}
+          openFeatures={workingFeatures}
+          header={header}
+          onOpenConversation={openConversation}
+          onOpenAgents={() => openPage('agents', 'page')}
+          onOpenSkills={() => openPage('skills', 'page')}
+          onUseProvider={startConversation}
+        />
+      )
+    }
     if (trail.current === 'conversation' && conversationId !== null) {
+      const project = findProject(toolLists?.getState(), conversationId)
       return (
         <HostConversation
           chat={chat}
           state={chatState}
           conversationId={conversationId}
+          summary={talk}
+          projectName={project?.displayName}
+          onChooseFolder={() => chooseFolder(columnToolId ?? chatState.providerId, talk && findGroupId(toolLists?.getState(), talk))}
           openFeatures={workingFeatures}
-          back={back}
+          header={header}
           onNewConversation={() => {
             chat.carryUnsentHome(conversationId)
-            openPage('home', 'sidebar')
+            if (columnToolId === undefined) openPage('home', 'sidebar')
+            else startConversation(columnToolId)
           }}
           onRecharge={() => openPage('recharge', 'page')}
           // 过期时“登录已过期”的卡片已经在上面了；软件还没发现过期的，请客户自己退出再登。
           onSignIn={() => hostState.phase !== 'expired' && notify('请在账号菜单中退出登录，然后重新登录')}
           onOpenAgents={() => openPage('agents', 'page')}
           onOpenSkills={() => openPage('skills', 'page')}
-          onUseProvider={(providerId) => {
-            chat.selectProvider(providerId)
-            openPage('home', 'sidebar')
-          }}
+          onUseProvider={startConversation}
           onNotify={notify}
         />
       )
@@ -661,6 +751,28 @@ export function HostApp(props: HostAppProps) {
         onOpenSkills={() => openPage('skills', 'page')}
         onNotify={notify}
       />
+    )
+  }
+
+  function findProvider(providerId: string): ComposerProvider {
+    return chatState.providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
+  }
+
+  function drawVisit(header: Pick<ConversationHeader, 'back' | 'media'>): ReactNode {
+    return (
+      <PageBoundary
+        key={`${visit.pageId}:${visit.visit}`}
+        onFail={() => setPlace((current) => ({ ...current, visit: markPageFailed(current.visit, visit.visit) }))}
+        failure={(
+          <PageError
+            onReload={() => moveTo((current) => current)}
+            onHome={() => openPage('home', 'sidebar')}
+            onSupport={() => openLink('support')}
+          />
+        )}
+      >
+        <UnsavedTextProvider tracker={pageText.tracker}><PageContent draw={() => drawPage(header)} /></UnsavedTextProvider>
+      </PageBoundary>
     )
   }
 
@@ -882,19 +994,35 @@ export function HostApp(props: HostAppProps) {
     >
       {/* 换了人整页重来，上一个人的内容不留在屏幕上；同一个人续期不重来。 */}
       <Fragment key={owner ?? 'signed-out'}>
-        <PageBoundary
-          key={`${visit.pageId}:${visit.visit}`}
-          onFail={() => setPlace((current) => ({ ...current, visit: markPageFailed(current.visit, visit.visit) }))}
-          failure={(
-            <PageError
-              onReload={() => moveTo((current) => current)}
-              onHome={() => openPage('home', 'sidebar')}
-              onSupport={() => openLink('support')}
-            />
-          )}
-        >
-          <UnsavedTextProvider tracker={pageText.tracker}><PageContent draw={drawPage} /></UnsavedTextProvider>
-        </PageBoundary>
+        {chat && toolLists && columnToolId !== undefined ? (
+          // 在一个工具里换着看对话，左边那一栏不跟着重来。那一栏自己坏了就只剩对话，照样能聊。
+          <PageBoundary key="tool-column" onFail={() => undefined} failure={drawVisit({ back })}>
+            <ToolFrame
+              chat={chat}
+              lists={toolLists}
+              provider={findProvider(columnToolId)}
+              providers={chatState.providers}
+              activeId={talk?.conversationId}
+              strandedIds={strandedIds}
+              choosingFolder={chatState.folderMove !== null}
+              starting={startingTool !== undefined}
+              back={back}
+              view={toolColumn}
+              agents={domains && hostState.authenticated && readyDomains.includes('agents') ? domains.agents : undefined}
+              onViewChange={(change) => setToolColumn((current) => ({ ...current, ...change }))}
+              onSwitchTool={switchTool}
+              onStart={() => startConversation(columnToolId)}
+              onOpen={openConversation}
+              onRemove={(id) => void removeConversation(id, columnToolId)}
+              onRemovedProject={(ids) => leaveRemoved(ids, columnToolId)}
+              onChooseFolder={(groupId) => void chooseFolder(columnToolId, groupId)}
+              onShowAll={() => openPage('history', 'sidebar')}
+              showToast={showToast}
+            >
+              {drawVisit}
+            </ToolFrame>
+          </PageBoundary>
+        ) : drawVisit({ back })}
       </Fragment>
     </AppShell>
   )

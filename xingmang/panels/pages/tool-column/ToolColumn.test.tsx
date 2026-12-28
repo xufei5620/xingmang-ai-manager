@@ -73,9 +73,14 @@ describe('the column of one AI tool', () => {
 
   it('tells reading, a failed read and an empty list apart, and offers to read again only after a failure', () => {
     expect(render({ list: { status: 'loading' } })).toContain('正在读取对话')
-    const failed = render({ list: { status: 'failed' } })
+    const failed = render({ list: { status: 'failed', problem: '本机的对话列表无法打开' } })
     expect(failed).toContain('对话读取失败')
+    expect(failed).toContain('本机的对话列表无法打开')
     expect(failed).toContain('重新读取')
+    const stale = render({ order: 'time', activeId: undefined, list: { status: 'ready', problem: '', pinned: [], projects: [], recent: [conversation] } })
+    expect(stale).toContain('对话未能更新')
+    expect(stale).toContain('重新读取')
+    expect(stale).toContain('整理报价单')
     const empty = render({ activeId: undefined, list: { status: 'ready', pinned: [], projects: [], recent: [] } })
     expect(empty).toContain('暂无对话')
     expect(empty).not.toContain('重新读取')
