@@ -276,15 +276,33 @@ function windowControlsVisible(bounds: WindowBounds, displays: readonly WindowDi
   return isCoveredByWorkAreas({ x: right - 138, y: bounds.y, width: 138, height: 36 * zoom }, areas)
 }
 
-// 三键可用时只收回超出整块工作区高度的窗口，避免对话输入框被挡在任务栏下面。
-// 两块屏顶边不一定齐。按三键所在的屏限制高度，三键横跨屏缝或多屏合起来已经够高的都不挪。
+// 三键可用时尽量保留横向位置。窗口本身放得下，底部的对话输入区也可能在任务栏下面。
 export function fitMainWindowHeight(bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout): WindowBounds | null {
   const occupied = displays.filter(({ workArea }) => parseBounds(workArea) && intersectionArea(bounds, workArea) > 0)
   if (occupied.length === 0) return null
-  const area = occupied.find((display) => windowControlsVisible(bounds, [display], controls))?.workArea
-  if (!area || bounds.height <= area.height) return bounds
   if (occupied.length > 1 && isCoveredByWorkAreas(bounds, occupied.map((display) => display.workArea))) return bounds
-  return { ...bounds, y: area.y, height: area.height }
+  // 三键横跨接缝时，逐块排除不影响按钮的屏，避免把下方的第三块屏算进共同高度。
+  const single = occupied.find((display) => windowControlsVisible(bounds, [display], controls))
+  let carrying = single ? [single] : occupied
+  if (!single) {
+    for (const display of occupied) {
+      const rest = carrying.filter((other) => other !== display)
+      if (windowControlsVisible(bounds, rest, controls)) carrying = rest
+    }
+  }
+  const bottom = Math.min(...carrying.map(({ workArea }) => workArea.y + workArea.height))
+  if (bounds.y + bounds.height <= bottom) return bounds
+  const top = Math.max(...carrying.map(({ workArea }) => workArea.y))
+  if (carrying.some(({ workArea }) => workArea.y !== top || workArea.y + workArea.height !== bottom)) {
+    // 错开的屏只重叠一小条时，移到能放下的那块。两边都放不下的超宽跨屏布局照旧保留。
+    const fallback = mostVisibleDisplay(bounds, carrying.filter(({ workArea }) => workArea.width >= bounds.width))
+    if (!fallback) return bounds
+    if (bottom - top < mainWindowMinimumSize(fallback.workArea).height) {
+      return positionInWorkArea(fallback.workArea, bounds.width, Math.min(bounds.height, fallback.workArea.height), bounds)
+    }
+  }
+  const height = Math.min(bounds.height, bottom - top)
+  return { ...bounds, y: bottom - height, height }
 }
 
 /**

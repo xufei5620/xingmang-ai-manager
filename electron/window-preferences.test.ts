@@ -269,6 +269,46 @@ describe('main window controls', () => {
     expect(resolveRecoveredWindowBounds(right, right, [small], 3, mac)).toBeNull()
   })
 
+  it('fits the bottom on restart without changing the width or the horizontal placement', () => {
+    const area = { id: 1, workArea: { x: -1093, y: 40, width: 1093, height: 582 } }
+    const bounds = { x: -1059, y: 190, width: 1080, height: 570 }
+    for (const platform of ['win32', 'linux', 'darwin']) {
+      const controls = { ...windows, platform, zoom: calculateUiZoom(bounds.width) }
+      expect(resolveWindowPlacement(state({ bounds }), [area], 1, controls).bounds).toEqual({ ...bounds, y: 52 })
+    }
+  })
+
+  it('fits a window with controls on both sides of a seam on restart', () => {
+    const left = { id: 2, workArea: { x: -1093, y: 0, width: 1093, height: 582 } }
+    const right = { id: 1, workArea: { x: 0, y: 0, width: 1093, height: 582 } }
+    const bounds = { x: -1010, y: 10, width: 1080, height: 710 }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width) }
+    expect(resolveWindowPlacement(state({ bounds }), [left, right], 1, controls).bounds).toEqual({
+      ...bounds, y: 0, height: 582,
+    })
+  })
+
+  it('uses only the row carrying the controls, even when the window is wider than either display', () => {
+    const top = { id: 1, workArea: { x: 0, y: 0, width: 1024, height: 565 } }
+    const left = { id: 2, workArea: { ...top.workArea, x: -1024 } }
+    const below = { id: 3, workArea: { ...top.workArea, y: 565 } }
+    const bounds = { x: -1010, y: 0, width: 1080, height: 710 }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width) }
+    for (const displays of [[left, top], [below, top, left]]) {
+      expect(resolveWindowPlacement(state({ bounds }), displays, 1, controls).bounds).toEqual({ ...bounds, height: 565 })
+    }
+  })
+
+  it('never shrinks the window into a thin overlap between staggered displays', () => {
+    const left = { id: 2, workArea: { x: -1093, y: -550, width: 1093, height: 600 } }
+    const right = { id: 1, workArea: { x: 0, y: 0, width: 1093, height: 600 } }
+    const bounds = { x: -1010, y: 0, width: 1080, height: 710 }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width) }
+    const placement = resolveWindowPlacement(state({ bounds }), [left, right], 1, controls)
+    expect(placement.minimumSize.height).toBe(560)
+    expect(placement.bounds).toEqual({ ...bounds, x: -1080, y: -550, height: 600 })
+  })
+
   it('respects the taskbar, UI zoom and button insets without pulling a visible edge back', () => {
     const raised = { x: 120, y: -4, width: 1152, height: 640 }
     expect(resolveRecoveredWindowBounds(raised, raised, [small], 3, windows)).toEqual({ ...raised, y: 32 })

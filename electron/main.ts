@@ -448,12 +448,18 @@ function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButt
   windowPreferenceAppliers.get(contents)?.()
 }
 
-function recoverWindowPlacement(window: BrowserWindow, runtimeLog: RuntimeLogStore, mainUi?: UiShellSelection): void {
+function recoverWindowPlacement(
+  window: BrowserWindow,
+  runtimeLog: RuntimeLogStore,
+  systemService: Pick<SystemService, 'readStoredConfig'>,
+  mainUi?: UiShellSelection,
+): void {
   try {
     const controls = mainUi && {
       platform: process.platform,
       customWindowButtons: mainUi.customWindowButtons,
       zoom: window.webContents.getZoomFactor(),
+      readUiScale: () => systemService.readStoredConfig().uiScale,
     }
     const moved = recoverOffscreenWindow(window, screen, controls)
     if (moved) {
@@ -528,7 +534,7 @@ function createWindow(
     if (placement.maximized) window.maximize()
     window.show()
   })
-  watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, uiShell))
+  watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, systemService, uiShell))
   const applyPreferences = () => {
     if (window.isDestroyed() || window.webContents.isDestroyed()) return
     const current = systemService.readStoredConfig()
@@ -3758,7 +3764,7 @@ if (!hasSingleInstanceLock) {
       displayChangeTimer = setTimeout(() => {
         displayChangeTimer = undefined
         for (const window of BrowserWindow.getAllWindows()) {
-          if (!window.isDestroyed() && window.isVisible()) recoverWindowPlacement(window, runtimeLog, window === mainWindow ? uiShell : undefined)
+          if (!window.isDestroyed() && window.isVisible()) recoverWindowPlacement(window, runtimeLog, systemService, window === mainWindow ? uiShell : undefined)
         }
       }, 500)
     }

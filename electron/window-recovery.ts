@@ -1,5 +1,8 @@
 import type { BrowserWindow } from 'electron'
-import { fitMainWindowHeight, mainWindowMinimumSize, resolveFittedWindowBounds, resolveRecoveredWindowBounds, type WindowBounds, type WindowControlLayout } from './window-preferences'
+import {
+  calculateUiZoom, fitMainWindowHeight, mainWindowMinimumSize, resolveFittedWindowBounds, resolveRecoveredWindowBounds,
+  type AppUiScale, type WindowBounds, type WindowControlLayout,
+} from './window-preferences'
 
 export type RecoverableWindow = Pick<
   BrowserWindow,
@@ -19,7 +22,7 @@ export interface DisplayScreen {
 // 只在这些明确的入口补一次，不监听普通 focus，否则客户在屏幕边上点一下也会挪。
 const revealChecks = new WeakMap<BrowserWindow, () => void>()
 
-// 系统缩放时暂借一个小尺寸。自动调整也会触发 move、resize 和退出时的保存，
+// 系统缩放时可能只要挪位置，宽高恢复了也可能还放不回原处。自动调整也会触发保存，
 // 只有还在这个位置和大小时才沿用原值；客户自己拖过以后就以新摆法为准。
 const windowFits = new WeakMap<RecoverableWindow, { preferred: WindowBounds; fitted: WindowBounds }>()
 
@@ -28,7 +31,8 @@ function sameBounds(a: WindowBounds, b: WindowBounds): boolean {
 }
 
 export function rememberWindowFit(window: RecoverableWindow, preferred: WindowBounds | undefined, fitted: WindowBounds): void {
-  if (preferred && (preferred.width > fitted.width || preferred.height > fitted.height)) {
+  // 旧引导页留下的小窗口被扩大到下限时，应当保存补足后的尺寸。
+  if (preferred && preferred.width >= fitted.width && preferred.height >= fitted.height && !sameBounds(preferred, fitted)) {
     windowFits.set(window, { preferred, fitted })
   } else {
     windowFits.delete(window)
@@ -75,14 +79,22 @@ export function revealMainWindow(window: BrowserWindow): void {
  * 只在窗口马上要被看见（`show` / `restore`）或者正在被看见时调用：对隐藏窗口
  * `unmaximize()` 在 Windows 上会顺手把它显示出来。全屏窗口不动，那是系统在管。
  */
-export function recoverOffscreenWindow(window: RecoverableWindow, screen: DisplayScreen, controls?: WindowControlLayout): WindowBounds | null {
+export function recoverOffscreenWindow(
+  window: RecoverableWindow,
+  screen: DisplayScreen,
+  controls?: WindowControlLayout & { readUiScale?: () => AppUiScale | undefined },
+): WindowBounds | null {
   if (window.isDestroyed() || window.isFullScreen() || window.isMinimized()) return null
   const displays = screen.getAllDisplays().map((display) => ({ id: display.id, workArea: display.workArea }))
   const maximized = window.isMaximized()
   const bounds = window.getBounds()
   // 最大化边框可以在工作区外，仍只救拔屏后够不着的窗口，还原时再看按钮。
-  const mainControls = maximized ? undefined : controls
+  let mainControls = maximized ? undefined : controls
   const preferred = mainControls ? preferredWindowBounds(window, bounds) : bounds
+  // 还原前网页仍按小窗缩放。用小窗的比例去算大窗按钮，会把本来可用的贴边位置判成出屏。
+  if (mainControls && preferred.width !== bounds.width) {
+    mainControls = { ...mainControls, zoom: calculateUiZoom(preferred.width, mainControls.readUiScale?.()) }
+  }
   let target = resolveRecoveredWindowBounds(
     preferred,
     maximized ? window.getNormalBounds() : preferred,

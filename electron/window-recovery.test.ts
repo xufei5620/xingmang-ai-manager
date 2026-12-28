@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import type { BrowserWindow } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
-import type { WindowBounds } from './window-preferences'
+import { calculateUiZoom, resolveWindowPlacement, type WindowBounds } from './window-preferences'
 import { fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery, type DisplayScreen, type FittableWindow, type RecoverableWindow } from './window-recovery'
 
 const laptop = { id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }
@@ -53,6 +53,76 @@ describe('recoverOffscreenWindow', () => {
   const full = fakeScreen([{ id: 1, workArea: { x: 0, y: 0, width: 1366, height: 728 } }])
   const scaled = fakeScreen([{ id: 1, workArea: { x: 0, y: 0, width: 1093, height: 582 } }])
   const original = { x: 8, y: 10, width: 1080, height: 710 }
+
+  it.each([
+    { x: 35, y: 150, width: 1080, height: 560 },
+    { x: 34, y: 150, width: 1080, height: 570 },
+  ])('temporarily lifts a window that fits in height but starts too low at $x, $y', (bounds) => {
+    const main = fakeWindow({ bounds })
+    const fitted = { ...bounds, y: 582 - bounds.height }
+    expect(recoverOffscreenWindow(main.window, scaled, controls)).toEqual(fitted)
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
+    expect(recoverOffscreenWindow(main.window, scaled, controls)).toBeNull()
+    expect(recoverOffscreenWindow(main.window, full, controls)).toEqual(bounds)
+  })
+
+  it('keeps the bottom reachable when the controls straddle two scaled displays', () => {
+    const bounds = { ...original, x: -1010, y: 0 }
+    const main = fakeWindow({ bounds })
+    const left = { id: 2, workArea: { x: -1093, y: 0, width: 1093, height: 582 } }
+    const both = fakeScreen([...scaled.getAllDisplays(), left])
+    expect(recoverOffscreenWindow(main.window, both, controls)).toEqual({ ...bounds, height: 582 })
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
+  })
+
+  it.each([100, 400])('keeps the original x=$0 and y through an intermediate position-only fit', (x) => {
+    const bounds = { x, y: 200, width: 1280, height: 800 }
+    const main = fakeWindow({ bounds })
+    const layout = { ...controls, zoom: 1 }
+    const small = fakeScreen([{ id: 1, workArea: { x: 0, y: 0, width: 1280, height: 672 } }])
+    const medium = fakeScreen([{ id: 1, workArea: { x: 0, y: 0, width: 1536, height: 832 } }])
+    recoverOffscreenWindow(main.window, small, layout)
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
+    expect(recoverOffscreenWindow(main.window, medium, layout)).toEqual({ ...bounds, x: Math.min(x, 256), y: 32 })
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
+    expect(recoverOffscreenWindow(main.window, fakeScreen(), layout)).toEqual(bounds)
+  })
+
+  it.each([
+    { x: 350, y: 100, width: 1600, height: 900, second: false, uiScale: 'auto' },
+    { x: -100, y: -32, width: 1680, height: 900, second: true, uiScale: 'auto' },
+    { x: 517, y: 50, width: 1440, height: 890, second: false, uiScale: '125' },
+  ] as const)('uses the destination zoom to restore x=$x after a resize and a cold start', ({ second, uiScale, ...bounds }) => {
+    const left = { id: 2, workArea: { x: -1920, y: -312, width: 1920, height: 1040 } }
+    const originalScreens = second ? [left, laptop] : [laptop]
+    const small = { id: 1, workArea: { x: 0, y: 0, width: 1097, height: second ? 578 : 594 } }
+    const screens = second ? [left, small] : [small]
+    const layout = (width: number) => ({ ...controls, readUiScale: () => uiScale, zoom: calculateUiZoom(width, uiScale) })
+    const main = fakeWindow({ bounds })
+    expect(recoverOffscreenWindow(main.window, fakeScreen(screens), layout(bounds.width))).toEqual(small.workArea)
+    const saved = preferredWindowBounds(main.window, main.bounds())
+    expect(saved).toEqual(bounds)
+    const placement = resolveWindowPlacement({ bounds: saved, maximized: false }, screens, 1, layout(saved.width))
+    const reopened = fakeWindow(placement)
+    rememberWindowFit(reopened.window, saved, placement.bounds)
+    for (const current of [main, reopened]) {
+      const smaller = layout(current.bounds().width)
+      expect(recoverOffscreenWindow(current.window, fakeScreen(screens), smaller)).toBeNull()
+      expect(recoverOffscreenWindow(current.window, fakeScreen(originalScreens), smaller)).toEqual(bounds)
+      expect(preferredWindowBounds(current.window, current.bounds())).toEqual(bounds)
+    }
+  })
+
+  it('saves a manual move after a position-only fit and leaves it there when the work area grows', () => {
+    const bounds = { x: 35, y: 150, width: 1080, height: 560 }
+    const main = fakeWindow({ bounds })
+    recoverOffscreenWindow(main.window, scaled, controls)
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
+    const moved = { ...bounds, x: 5, y: 16 }
+    main.window.setBounds(moved)
+    expect(recoverOffscreenWindow(main.window, full, controls)).toBeNull()
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(moved)
+  })
 
   it.each([
     { bounds: original, expected: { x: 8, y: 0, width: 1080, height: 582 } },

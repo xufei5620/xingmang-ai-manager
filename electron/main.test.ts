@@ -76,8 +76,9 @@ describe('main process window events', () => {
     expect(startup).toMatch(/focusMainWindow: \(\) => \{[^}]*revealMainWindow\(managedMainWindow\)/)
     expect(startup).toContain("screen.on('display-removed', onDisplaysChanged)")
     expect(startup).toContain("screen.on('display-metrics-changed', onDisplaysChanged)")
-    expect(startup).toContain('recoverWindowPlacement(window, runtimeLog, window === mainWindow ? uiShell : undefined)')
-    expect(moduleFunction(source, 'createWindow').getText(source)).toContain('watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, uiShell))')
+    expect(startup).toContain('recoverWindowPlacement(window, runtimeLog, systemService, window === mainWindow ? uiShell : undefined)')
+    expect(moduleFunction(source, 'createWindow').getText(source)).toContain('watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, systemService, uiShell))')
+    expect(moduleFunction(source, 'recoverWindowPlacement').getText(source)).toContain('readUiScale: () => systemService.readStoredConfig().uiScale')
   })
 
   it('keeps the preferred normal bounds across cold starts while the display is smaller', () => {
