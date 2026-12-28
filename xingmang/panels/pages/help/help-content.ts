@@ -1,4 +1,5 @@
-import type { HelpArticle, HelpCategory } from './types'
+import type { AccountKind } from '../../../core/account-contract'
+import type { HelpArticle, HelpCategory, HelpStep } from './types'
 
 export const helpCategories: ReadonlyArray<HelpCategory> = [
   { id: 'install', icon: 'download', label: '安装与更新' },
@@ -11,6 +12,20 @@ export const helpCategories: ReadonlyArray<HelpCategory> = [
 
 // 和主进程 checkItemId 给出的检测编号对应，不能把所有代理问题都当成可清除的设置。
 const proxyIssues = ['proxy', 'system-proxy-software', 'claude-settings-proxy', 'clash-verge-tun']
+
+/** 没读到账号类型时只给通用步骤，不能先闪出另一个登录入口。 */
+export function helpStepsForAccount(article: HelpArticle, kind?: AccountKind): readonly HelpStep[] {
+  if (article.id === 'password' && kind) {
+    return kind === 'legacy' ? [
+      { text: '在登录页点“在官网重置密码”，按网页提示用注册邮箱找回密码。' },
+      { text: '重置完成后回到登录页，输入新密码登录。' },
+    ] : [
+      { text: '在密码登录页点“忘记密码？”，填入注册邮箱，点“发送邮件”。没收到邮件时，先检查垃圾邮件。' },
+      { text: '复制邮件里的重置链接，不要直接打开。回到星芒粘贴链接或邮件全文，设置新密码，点“保存并登录”。' },
+    ]
+  }
+  return article.steps
+}
 
 /** 随软件带着的常见问题，断网时也看得到。编号会被别处引用，改字不改编号。 */
 export const helpArticles: ReadonlyArray<HelpArticle> = [
@@ -206,7 +221,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     title: '忘记密码或无法登录',
     keywords: '找回 重置 验证码 邮箱',
     steps: [
-      { text: '在登录页选择“忘记密码”，按邮件中的重置链接设置新密码。' },
+      { text: '在登录页找到密码找回入口，按页面提示操作。' },
       { text: '未收到邮件时，请确认填写的是注册邮箱，并检查垃圾邮件。' },
     ],
   },

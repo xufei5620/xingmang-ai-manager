@@ -75,6 +75,21 @@ export default function register({ check, open, visit }) {
     }
   })
 
+  for (const kind of ['xingmang', 'legacy']) {
+    checkHelp('shows only the current password recovery route for ' + kind, async (page) => {
+      await button(page, '忘记密码或无法登录').click()
+      const text = await page.locator('article').innerText()
+      if (kind === 'legacy') {
+        assert.match(text, /在官网重置密码/)
+        assert.doesNotMatch(text, /忘记密码？|粘贴|发送邮件/)
+      } else {
+        assert.match(text, /忘记密码？.*发送邮件/s)
+        assert.match(text, /不要直接打开.*粘贴.*保存并登录/s)
+        assert.doesNotMatch(text, /在官网重置密码|历史账号/)
+      }
+    }, kind)
+  }
+
   checkHelp('keeps edits across article, search and diagnosis suggestions until copied', async (page) => {
     await button(page, '提交问题').click()
     await description(page).fill('我的草稿')

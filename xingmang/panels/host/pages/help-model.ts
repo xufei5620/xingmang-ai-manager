@@ -1,7 +1,9 @@
+import type { AccountKind } from '../../../core/account-contract'
 import type { DiagnosticsCheckRun, DiagnosticsCheckState, DiagnosticsDomainEvent, DiagnosticsErrorCode, DiagnosticsLogEntry, DiagnosticsServiceStatus } from '../../../core/diagnostics-contract'
 import type { UiResult } from '../../../core/common'
 import { isPageOpen, type OpenFeatures, type SidebarPageId } from '../../app/features'
 import type { DiagnosisRun } from '../../pages/diagnosis/types'
+import { helpStepsForAccount } from '../../pages/help/help-content'
 import type { DiagnosisSummary, HelpArticle, HelpServiceStatus, HelpTarget } from '../../pages/help/types'
 import type { LogEntry, LogSource } from '../../pages/logs/types'
 import type { HostActionFailure, HostActionResult } from '../../pages/shared/host-action'
@@ -123,10 +125,10 @@ export function pageOfTarget(target: HelpTarget, openFeatures: OpenFeatures): Si
 }
 
 /** 去不了的按钮不给，步骤的字照样留着。 */
-export function articlesForOpenFeatures(articles: ReadonlyArray<HelpArticle>, openFeatures: OpenFeatures): HelpArticle[] {
+export function articlesForOpenFeatures(articles: ReadonlyArray<HelpArticle>, openFeatures: OpenFeatures, kind?: AccountKind): HelpArticle[] {
   return articles.map((article) => ({
     ...article,
-    steps: article.steps.map(({ action, ...step }) => (
+    steps: helpStepsForAccount(article, kind).map(({ action, ...step }) => (
       action && (action.target === 'diagnosis' || action.target === 'support' || pageOfTarget(action.target, openFeatures)) ? { ...step, action } : step
     )),
   }))

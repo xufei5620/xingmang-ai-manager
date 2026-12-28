@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import type { AccountKind } from '../../../core/account-contract'
 import type { DiagnosticsCheckState, DiagnosticsDomainService } from '../../../core/diagnostics-contract'
 import { DiagnosisPage } from '../../pages/diagnosis/DiagnosisPage'
 import { helpArticles, helpCategories } from '../../pages/help/help-content'
@@ -11,7 +12,7 @@ import { LogsPage } from '../../pages/logs/LogsPage'
 import type { LogEntry } from '../../pages/logs/types'
 import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
-import type { UiDomainApi } from '../bridge'
+import { readXingmangUiBridge, type UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
 import { diagnosisRequest, settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
@@ -57,7 +58,8 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
   const exportId = useRef<string | null>(null)
   const screen = trail.at(-1) ?? homeScreen
   const previous = trail.at(-2)
-  const articles = articlesForOpenFeatures(helpArticles, openFeatures)
+  const [account, setAccount] = useState<{ source: typeof diagnostics; kind: AccountKind }>()
+  const articles = articlesForOpenFeatures(helpArticles, openFeatures, account?.source === diagnostics ? account.kind : undefined)
 
   useEffect(() => {
     let current = true
@@ -68,6 +70,10 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
       if (event.type === 'check-changed') accept(event.state)
       else waiter.settle(event)
     })
+    // 只取本机登录快照的账号类型。换了登录代次就丢弃旧回话，读不到仍能离线看帮助。
+    void readXingmangUiBridge()?.account.getSession().then((result) => {
+      if (current && result.ok) setAccount({ source: diagnostics, kind: result.data.capabilities.accountKind })
+    }).catch(() => undefined)
     void diagnostics.getCheckState().then((result) => { if (result.ok) accept(result.data) }).catch(() => undefined)
     void diagnostics.getSupportContact().then((result) => {
       if (current && result.ok) setContact({ lines: result.data.accountLines, ...(result.data.qrDataUrl ? { qrUrl: result.data.qrDataUrl } : {}) })

@@ -5,6 +5,16 @@ import { articlesForOpenFeatures, createActionWaiter, presentRun, summarizeCheck
 const started = (actionId: string) => Promise.resolve({ ok: true as const, data: { actionId } })
 
 describe('help host model', () => {
+  it('keeps recovery instructions specific to the current account, even while loading', () => {
+    const password = (kind?: 'legacy' | 'xingmang') => articlesForOpenFeatures(helpArticles, new Set(), kind)
+      .find(({ id }) => id === 'password')?.steps.map(({ text }) => text).join(' ')
+    expect(password()).not.toMatch(/重置链接|在官网重置密码|发送邮件/)
+    expect(password('legacy')).toContain('在官网重置密码')
+    expect(password('legacy')).not.toMatch(/粘贴|发送邮件/)
+    expect(password('xingmang')).toMatch(/忘记密码？.*发送邮件.*不要直接打开.*粘贴.*保存并登录/)
+    expect(password('xingmang')).not.toMatch(/在官网重置密码|历史账号/)
+  })
+
   it('matches a finished action to its request whichever arrives first', async () => {
     const waiter = createActionWaiter()
     waiter.settle({ type: 'action-settled', actionId: 'early', ok: false, customerMessage: '原因' })
