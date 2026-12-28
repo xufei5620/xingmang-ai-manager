@@ -2,6 +2,7 @@ import { Avatar } from '../ui/Avatar'
 import { MenuRow, Segmented, type SegmentedOption } from '../ui/controls'
 import { Icon, type IconName } from '../ui/Icon'
 import { PopoverCard } from '../ui/Popover'
+import { useAccountLeave } from './account-leave'
 import { formatBalance } from './balance'
 import type { FeatureId, OpenFeatures } from './features'
 import type { SidebarAccount, ThemeChoice } from './types'
@@ -40,6 +41,8 @@ interface AccountMenuEntry {
 
 export function AccountMenu(props: AccountMenuProps) {
   const { account, openFeatures } = props
+  const { guard, question } = useAccountLeave('after-menu')
+  if (question) return question
 
   function renderRows(entries: ReadonlyArray<AccountMenuEntry>) {
     return entries.filter(({ target }) => openFeatures.has(target)).map(({ target, icon, label, hint = '', accentHint }) => (
@@ -73,7 +76,7 @@ export function AccountMenu(props: AccountMenuProps) {
           { target: 'updates', icon: 'refresh-cw', label: '版本更新', hint: props.updateLabel, accentHint: Boolean(props.updateLabel) },
         ])}
         <div className="xm-menu-rule" />
-        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={props.onSignOut} />
+        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={() => guard(props.onSignOut)} />
       </PopoverCard>
     </>
   )

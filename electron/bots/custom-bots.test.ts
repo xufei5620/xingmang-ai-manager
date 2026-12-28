@@ -141,6 +141,30 @@ describe('unsent bot requests', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
+  it.each(['改成下周汇总', ''])('does not start a stale generation when a later edit (%s) wins before preparation', async (edit) => {
+    await keep(text)
+    answers('不是配置')
+    const starting = service.describeDraft({ request: text.trim(), clientRequestId: requestId() })
+    await keep(edit)
+    expect(await starting).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
+    expect(kit.requests).toHaveLength(0)
+    expect(await readRequest()).toBe(edit || null)
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+  })
+
+  it('keeps the renewed session input across a failed generation and restart', async () => {
+    await keep('上次的旧稿')
+    kit.signIn('7')
+    await keep(text)
+    answers('不是配置')
+    const failed = unwrap(await service.describeDraft({ request: text.trim(), clientRequestId: requestId() }))
+    await untilDraft(failed.draftId, ({ phase }) => phase === 'failed')
+    await service.dispose()
+    service = start()
+    expect(await readRequest()).toBe(text)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('keeps the submitted words when generation is stopped before the editor reopens', async () => {
     kit.answer = async () => new Promise(() => undefined)
     const pending = unwrap(await service.describeDraft({ request: '每周核对报表', clientRequestId: requestId() }))

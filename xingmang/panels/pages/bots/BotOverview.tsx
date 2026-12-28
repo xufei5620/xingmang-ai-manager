@@ -55,7 +55,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
   const [request, setRequest] = useState(returned ?? '')
   const [status, setStatus] = useState<RequestStatus>({ kind: requestDraft ? 'reading' : 'editing' })
   const [readAttempt, setReadAttempt] = useState(0)
-  const latestWrite = useRef<ReturnType<RequestDraft['save']> | null>(null)
+  const latestWrite = useRef<Promise<boolean> | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const [pending, run] = usePending()
   const empty = request.trim() === ''
@@ -93,32 +93,45 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
     }
   }, [requestDraft, returned, readAttempt])
 
+  function save(drafts: RequestDraft, text: string): Promise<boolean> {
+    setStatus({ kind: 'editing' })
+    const writing = drafts.save(text)
+    const saved = writing.then((reply): boolean => {
+      if (latestWrite.current !== saved) return false
+      latestWrite.current = null
+      setStatus(reply.ok ? { kind: 'saved' } : { kind: 'failed', reason: requestFailure(reply.error), writing })
+      return reply.ok
+    })
+    latestWrite.current = saved
+    return saved
+  }
+
   function change(text: string) {
     setRequest(text)
     if (!requestDraft || (status.kind === 'unreadable' && text.trim() === '' && returned === undefined)) return
-    setStatus({ kind: 'editing' })
-    const writing = requestDraft.save(text)
-    latestWrite.current = writing
-    void writing.then((reply) => {
-      if (latestWrite.current !== writing) return
-      latestWrite.current = null
-      setStatus(reply.ok ? { kind: 'saved' } : { kind: 'failed', reason: requestFailure(reply.error), writing })
-    })
+    void save(requestDraft, text)
   }
 
   // 已经在写的不能承诺「不保存」。确定失败了再问，清空没成功也要问。
   const unsaved = status.kind === 'failed' || (status.kind === 'unreadable' && returned !== undefined) || (!requestDraft && !empty && request !== returned)
-  useUnsavedText(request === '' ? '清空 Bot 描述的操作' : 'Bot 的描述', unsaved && (request === returned || !examples.includes(request)))
+  const askBeforeLeaving = unsaved && (request === returned || !examples.includes(request))
+  useUnsavedText(request === '' ? '清空 Bot 描述的操作' : 'Bot 的描述', askBeforeLeaving)
   useEffect(() => {
-    // 失败提示真正显示后才交给这一页处理。收到回执时已经切页的，下次回来仍可重试。
-    if (status.kind === 'failed') requestDraft?.handled(status.writing)
-  }, [requestDraft, status])
+    if (status.kind !== 'failed' || !requestDraft) return
+    if (!askBeforeLeaving) return requestDraft.handled(status.writing)
+    // 切换账号的菜单可能已经打开。失败提示在页面上时，菜单仍要等客户决定。
+    return requestDraft.showFailure(status.writing)
+  }, [askBeforeLeaving, requestDraft, status])
 
   function submit(event: FormEvent) {
     event.preventDefault()
     if (!busy && !empty) run(async () => {
-      const writing = latestWrite.current
-      if (await onDescribe(request.trim()) && writing) requestDraft?.handled(writing)
+      // 续期时最后一笔可能根本没到 Bot 服务。只补存输入框里的原文，不重发生成请求。
+      if (requestDraft && status.kind !== 'saved') {
+        const writing = latestWrite.current ?? save(requestDraft, request)
+        if (!await writing) return
+      }
+      await onDescribe(request.trim())
     })
   }
   return (

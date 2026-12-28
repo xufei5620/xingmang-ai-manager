@@ -1,6 +1,8 @@
-import { useEffect, useRef } from 'react'
+import { useContext, useEffect, useLayoutEffect, useRef } from 'react'
 import type { CloseWindowDomainService } from '../../core/close-window-contract'
+import { AccountLeaveContext } from '../app/account-leave'
 import type { ToastMessage } from '../ui/Toast'
+import { pendingBotSave } from './bot-request-draft'
 import type { UiDomainApi } from './bridge'
 import { unsavedWorkOf, type UnsavedWork } from './unsaved-work'
 
@@ -21,6 +23,12 @@ export function describeUnsavedBoards(count: number): string {
 /** 没存上的画布：数一变就告诉主进程，关软件之前由它来问；离开画布页还没存上的提醒一声；回到窗口时再存一次。 */
 export function useUnsavedWork({ accountScope, closeWindow, atCanvas, showToast, onBackToCanvas }: UnsavedWorkOptions): UnsavedWork {
   const work = unsavedWorkOf(accountScope)
+  const accountLeave = useContext(AccountLeaveContext)
+  useLayoutEffect(() => {
+    if (!accountLeave) return
+    accountLeave.current = () => pendingBotSave(accountScope)
+    return () => { delete accountLeave.current }
+  }, [accountLeave, accountScope])
   const latest = useRef({ showToast, onBackToCanvas })
   useEffect(() => { latest.current = { showToast, onBackToCanvas } })
   /** 主进程手上记着的数。界面刚打开时是 0，不用报。 */

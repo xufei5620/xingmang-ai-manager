@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CompanionDomainService } from '../../../core/companion-contract'
-import type { UiResult } from '../../../core/common'
 import { isPageOpen, type SidebarPageId } from '../../app/features'
 import { Button } from '../../ui/controls'
 import { createBotsController } from '../../pages/bots/bots-controller'
 import { BotsPage } from '../../pages/bots/BotsPage'
 import { resolveMailEntry } from '../../pages/bots/mail-bot'
-import type { BotsActions, BotsPageProps, RequestDraft } from '../../pages/bots/types'
+import type { BotsActions, BotsPageProps } from '../../pages/bots/types'
 import { useLeaveGuard } from '../../pages/shared/unsaved-text'
+import { createRequestDraft } from '../bot-request-draft'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
 import { useMailReading } from './use-mail-reading'
@@ -18,34 +18,6 @@ declare module '../bridge' {
 
 /** 跨过半夜，“昨天”“今天”要跟着变。 */
 const clockMilliseconds = 60_000
-
-// 主程序按账号排队写。离开这一页不撤销已经交过去的字，失败且客户还没看见的那一笔，下次进来再提示。
-const pendingRequests = new WeakMap<object, NonNullable<RequestDraft['pending']>>()
-
-async function draftReply<T>(call: () => Promise<UiResult<T>>): Promise<UiResult<T>> {
-  try {
-    return await call()
-  } catch {
-    return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: '请稍后重试。', retryable: true } }
-  }
-}
-
-function createRequestDraft(scope: object, service: () => UiDomainApis['bots']): RequestDraft {
-  function handled(done: Promise<UiResult<null>>): void {
-    if (pendingRequests.get(scope)?.done === done) pendingRequests.delete(scope)
-  }
-  return {
-    read: () => draftReply(() => service().getRequestDraft()),
-    save(text) {
-      const done = draftReply(() => service().saveRequestDraft({ text }))
-      pendingRequests.set(scope, { text, done })
-      void done.then((reply) => { if (reply.ok) handled(done) })
-      return done
-    },
-    get pending() { return pendingRequests.get(scope) },
-    handled,
-  }
-}
 
 /** 描述、记忆写了一半时去看别的，先问一句；还是这一页的不问。 */
 function askBeforeLeaving(actions: BotsActions, view: BotsPageProps['view'], leave: ReturnType<typeof useLeaveGuard>): BotsActions {

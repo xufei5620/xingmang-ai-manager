@@ -1,4 +1,5 @@
 import { realmOwnerKey, type RealmAccountOwner } from '../realm-account'
+import { BotRequestError } from './bot-errors'
 import { cleanLine } from './bot-input'
 import type { BotStore } from './bot-store'
 
@@ -64,7 +65,8 @@ export function createRequestDrafts(store: Pick<BotStore, 'readRequest' | 'write
     /** 输入框交来的原文可能还没写完。只有这次输入没存成时，才拿它替换不相符的旧稿。 */
     prepare(owner: RealmAccountOwner, request: string, atClick: number): Promise<string> {
       return enqueue(async () => {
-        if (revision !== atClick) return request
+        // 等待登录或排队期间已改写、清空，不能再拿旧输入开始生成。
+        if (revision !== atClick) throw new BotRequestError('STALE_REVISION', '任务描述已更改，请确认后再生成配置')
         if (failed?.key === realmOwnerKey(owner) && cleanLine(failed.text) === request) {
           const original = failed.text
           await write(owner, original)

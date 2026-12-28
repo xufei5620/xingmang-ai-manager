@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { UiActionHint } from '../../../core/index'
 import type { AccountDomainService, AccountSavedEntry } from '../../../core/account-contract'
+import { useAccountLeave } from '../../app/account-leave'
 import { AccountSwitcher } from '../../pages/account/AccountSwitcher'
 import type { SavedAccount } from '../../pages/account/types'
 import { useSettingsAction } from '../../pages/settings/use-settings-action'
@@ -69,6 +70,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
   /** 等客户点头以后再做的那一步。 */
   const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly unsavedBoardCount: number; readonly proceed: () => void }>()
   const { run } = useSettingsAction()
+  const { guard, question } = useAccountLeave('before-open')
 
   // 去登录页登别的账号，登成了一样会停掉正在答的，所以走之前也问。
   function askFirst(proceed: () => void): void {
@@ -118,6 +120,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
     else setFailure({ message: result.message, actionHint })
   }
 
+  if (question) return question
   return (
     <AccountSwitcher
       accounts={entries.map((entry) => toSavedAccount(entry, urls.get(entry.savedAccountId)))}
@@ -136,10 +139,10 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
       onBack={onBack}
       onSwitch={(id) => {
         const entry = entries.find(({ savedAccountId }) => savedAccountId === id)
-        if (entry) askFirst(() => void switchTo(entry))
+        if (entry) guard(() => askFirst(() => void switchTo(entry)))
       }}
       onRemove={(id) => void remove(id)}
-      onAdd={() => askFirst(() => onSignIn({ kind: 'add' }))}
+      onAdd={() => guard(() => askFirst(() => onSignIn({ kind: 'add' })))}
     />
   )
 }
