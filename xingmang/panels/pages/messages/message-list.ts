@@ -5,7 +5,8 @@ export type MessageFilter = 'all' | MessageCategory
 
 /** 一条消息只存一份，铃铛里的小面板和消息中心都从这里取，时间怎么写由各自算。 */
 export interface MessageEntry extends Omit<MessageItem, 'timeLabel'> {
-  category: MessageCategory
+  /** 没有单独分类的提醒只在「全部」和铃铛里显示。 */
+  category: MessageCategory | null
   at: string
 }
 
