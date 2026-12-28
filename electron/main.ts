@@ -2041,18 +2041,31 @@ if (!hasSingleInstanceLock) {
     // Windows 上开机自启、窗口没打开过、开机时没装的那一版（'window'）：等第一次打开窗口再装。
     // 电脑闲下来时跳框先问了的，就撤下（withdrawLaunchInstall）。
     let launchInstallAwaitingWindow: string | null = null
+    let launchInstallStopped = false
+    let launchInstallWrite: Promise<void> | undefined
+    const stopLaunchInstall = () => {
+      // 关窗和托盘退出都走这里。预告不用等，已经开始写的要等它撤回，不能留下「试过了」。
+      launchInstallStopped = true
+      return launchInstallWrite
+    }
     const startLaunchInstall = (version: string, mode: Exclude<LaunchInstallMode, 'skip'>) => {
+      if (launchInstallStopped || lifecycle.isSystemShuttingDown) return
       const background = mode === 'background'
-      const stillInstallable = () => shouldStillInstallAtLaunch({
-        version,
-        autoUpdate: updaterService.autoUpdateEnabled(),
-        snapshot: updaterService.getState(),
-        busy: resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) !== null,
-        working: launchInstallWork().length > 0,
-        mode,
-        windowShown: mainWindowShown,
-        accelerationActive: acceleration?.hasPossibleSession() === true,
-      })
+      const downloadId = updaterService.getState().downloadId
+      const stillInstallable = () => {
+        if (launchInstallStopped || lifecycle.isSystemShuttingDown) return false
+        const snapshot = updaterService.getState()
+        return snapshot.downloadId === downloadId && shouldStillInstallAtLaunch({
+          version,
+          autoUpdate: updaterService.autoUpdateEnabled(),
+          snapshot,
+          busy: resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) !== null,
+          working: launchInstallWork().length > 0,
+          mode,
+          windowShown: mainWindowShown,
+          accelerationActive: acceleration?.hasPossibleSession() === true,
+        })
+      }
       // 等到第一次打开窗口才装的，离开机可能已经过了几个小时，预告之前先看一眼。
       if (mode === 'window' && !stillInstallable()) {
         runtimeLog.log('info', 'updater', 'install.on-launch.skipped', `第一次打开窗口时先不装 ${version}，留到退出时再装`, {
@@ -2069,48 +2082,63 @@ if (!hasSingleInstanceLock) {
       } else {
         runtimeLog.log('info', 'updater', 'install.on-launch', `上次已下载好 ${version}，启动时自动安装`)
       }
-      // 后台装的另记一笔：安装器装好重新拉起新版本时，照它认出那一次，照旧待在后台。
-      const attempt: LaunchInstallAttempt = { version, previous: pendingUpdateRecord.attemptedVersion }
-      pendingUpdateRecord = {
-        ...pendingUpdateRecord,
-        attemptedVersion: version,
-        ...(background ? { backgroundInstall: { version, startedAt: Date.now() } } : {}),
-      }
-      // 先把「试过了」写稳再装：安装器起不来时，下次打开不会再试同一个版本。装之前先发
-      // 一条系统通知、等几秒：窗口刚出来就自己关掉、再凭空弹出授权窗口，看着像闪退中毒。
-      // 后台装的没人在看，不预告也不等。
-      void pendingUpdateStore.write(pendingUpdateRecord).then(async () => {
-        if (!background) {
-          const notice = buildAutoInstallNotice(version, 'launch', process.platform, windowsCliExecution.highIntegrity === true, isRollbackInstall(updaterService.getState(), version))
-          desktopNotifications.announce(notice)
-          // 系统通知在专注助手、关了通知的电脑上会被静默吞掉，窗口里同时摆一张同样说法的卡。
-          updaterService.setLaunchInstallNotice({ version, ...notice, installAt: Date.now() + LAUNCH_INSTALL_NOTICE_MS })
-          await new Promise((resolve) => { setTimeout(resolve, LAUNCH_INSTALL_NOTICE_MS).unref() })
+      // 看到预告不代表试过安装。倒计时里退出，下次打开仍要能自动装这一版。
+      const announce = async () => {
+        if (!stillInstallable()) return
+        const notice = buildAutoInstallNotice(version, 'launch', process.platform, windowsCliExecution.highIntegrity === true, isRollbackInstall(updaterService.getState(), version))
+        desktopNotifications.announce(notice)
+        // 系统通知在专注助手、关了通知的电脑上会被静默吞掉，窗口里同时摆一张同样说法的卡。
+        updaterService.setLaunchInstallNotice({ version, ...notice, installAt: Date.now() + LAUNCH_INSTALL_NOTICE_MS })
+        await new Promise((resolve) => { setTimeout(resolve, LAUNCH_INSTALL_NOTICE_MS).unref() })
+        if (launchInstallStopped) return
+        if (updaterService.getState().launchInstallNotice?.version !== version || !stillInstallable()) {
+          updaterService.setLaunchInstallNotice(null)
+          logSkipped()
+          return
         }
+        begin()
+      }
+      const logSkipped = () => {
+        runtimeLog.log('info', 'updater', 'install.on-launch.skipped', `启动时自动安装 ${version} 前情况变了，这次不装，交给跳框或退出时再装`, {
+          work: launchInstallWork(),
+        })
+      }
+      const recordAndInstall = async () => {
+        // 交给安装器前仍要先写稳，避免启动失败后反复自动安装。写盘期间也可能收到退出。
+        const attempt: LaunchInstallAttempt = { version, previous: pendingUpdateRecord.attemptedVersion }
+        pendingUpdateRecord = {
+          ...pendingUpdateRecord,
+          attemptedVersion: version,
+          ...(background ? { backgroundInstall: { version, startedAt: Date.now() } } : {}),
+        }
+        await pendingUpdateStore.write(pendingUpdateRecord)
         if (!stillInstallable()) {
           // 没装就不算试过：先撤「试过了」再收预告卡，跳框看到卡收了时这一版已经不算打开时装接手的，
           // 等聊天、画布这些做完会接着问。
           const undone = undoLaunchInstallAttempt(pendingUpdateRecord, attempt)
           if (undone) {
             pendingUpdateRecord = undone
-            void pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
+            await pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
               runtimeLog.exception('updater', 'pending.record-failed', cause)
             })
           } else {
             dropBackgroundInstall()
           }
           updaterService.setLaunchInstallNotice(null)
-          runtimeLog.log('info', 'updater', 'install.on-launch.skipped', `启动时自动安装 ${version} 前情况变了，这次不装，交给跳框或退出时再装`, {
-            work: launchInstallWork(),
-          })
+          logSkipped()
           return
         }
         updaterService.install()
-      }).catch((cause: unknown) => {
+      }
+      const failed = (cause: unknown) => {
         updaterService.setLaunchInstallNotice(null)
         dropBackgroundInstall()
         runtimeLog.exception('updater', 'install.on-launch.failed', cause)
-      })
+      }
+      const begin = () => { launchInstallWrite = recordAndInstall().catch(failed) }
+      if (background) begin()
+      // 先让「已下载」通知完所有订阅者，避免旧快照盖掉预告卡。
+      else void Promise.resolve().then(announce).catch(failed)
     }
     const considerLaunchInstall = (state: UpdateSnapshot) => {
       // 退出交接还没接上时（主窗口没建好）不装：那时安装器发起的退出会被当成用户关窗。
@@ -3887,7 +3915,8 @@ if (!hasSingleInstanceLock) {
       rendererBusy: () => mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0,
       // 跳框时会把主窗口叫到最前面，点了「现在安装」付款页跟着关掉；付款窗口开着就先不问（同托盘省内存那条）。
       paymentWindowOpen: () => paymentWindow.isOpen(),
-      attempted: (version) => pendingUpdateRecord.attemptedVersion === version || pendingUpdateRecord.quitAttemptedVersion === version,
+      attempted: (version) => updaterService.getState().launchInstallNotice?.version === version
+        || pendingUpdateRecord.attemptedVersion === version || pendingUpdateRecord.quitAttemptedVersion === version,
       ask: async (prompt, signal) => {
         if (mainWindow.isDestroyed()) return 'later'
         // 先撤，再叫出窗口：窗口第一次显示时会把等着开窗口的那一版交给打开时装。
@@ -4027,7 +4056,8 @@ if (!hasSingleInstanceLock) {
         })
         // 刚劝过一次的人不该紧接着再被问一句更新，这次退出就干净地退出。
         if (interruption !== 'none') return interruption
-        if (!resolveInstallableUpdateOnQuit(updaterService.getState())) return 'quit'
+        const snapshot = updaterService.getState()
+        if (snapshot.launchInstallNotice || !resolveInstallableUpdateOnQuit(snapshot)) return 'quit'
         // 账号不是管理员时退出不装也不问（decideQuitInstall），下面的撤回名单也就不用等。账号是不是
         // 管理员一般早问出来了，刚打开就退出时最多再等几秒。
         const standardAccount = updaterService.autoUpdateEnabled() && (updateAccount ?? await updateAccountProbe) === 'standard'
@@ -4147,7 +4177,7 @@ if (!hasSingleInstanceLock) {
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit()])
+        await Promise.all([stopLaunchInstall(), acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit()])
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,
