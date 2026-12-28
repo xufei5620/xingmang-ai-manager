@@ -5,7 +5,7 @@ import { refundStatuses, type OrderKind, type OrderPaymentMethod, type OrderReco
 import type { PaymentRecord } from '../../../pages/settings/purchase/payment-view'
 import { toLocalDay, toLocalTime, type Day } from '../../../pages/settings/records/calendar'
 import { formatMoney, type Currency } from '../../../pages/settings/records/money'
-import type { TopupMethod } from '../../../pages/settings/recharge/recharge-view'
+import type { TopupMethod, TopupQuote } from '../../../pages/settings/recharge/recharge-view'
 import { balancePaymentId, type PlanOption, type PlanPaymentMethod } from '../../../pages/settings/subscription/SubscriptionPage'
 import { describeEndDay, describePlanPeriod, quotaPeriodNames, type CurrentSubscription, type PlanQuota } from '../../../pages/settings/subscription/subscription-view'
 
@@ -51,8 +51,31 @@ export function resolveTopupCurrency(info: Pick<TopupInfo, 'creditMultiplier'>):
 
 /** 算不准的给 null，不拿估的数当承诺。 */
 export function resolveCreditedUsd(amount: number, { creditMultiplier, creditUnknownFrom }: Pick<TopupInfo, 'creditMultiplier' | 'creditUnknownFrom'>): number | null {
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null
   if (creditUnknownFrom !== undefined && amount >= creditUnknownFrom) return null
-  return creditMultiplier === undefined ? amount : Math.round(amount * creditMultiplier * 100) / 100
+  if (creditMultiplier === undefined) return amount
+  const cents = Math.round(amount * creditMultiplier * 100)
+  return Number.isSafeInteger(cents) && cents > 0 ? cents / 100 : null
+}
+
+type TopupOffer = Pick<TopupInfo, 'discounts' | 'creditMultiplier' | 'creditUnknownFrom'>
+
+/** 同经典界面的 topupGift、buildTopupBonus。折扣是按到账打折，赠送比例的分母是打折后的数。 */
+function resolveTopupBonus(amount: number, { discounts, creditMultiplier }: TopupOffer): number | null {
+  const ratio = discounts[String(amount)]
+  if (creditMultiplier === undefined && (!Number.isFinite(ratio) || ratio <= 0 || ratio >= 1)) return null
+  const extra = creditMultiplier === undefined ? 1 - ratio : creditMultiplier - 1
+  const percent = Math.round((creditMultiplier === undefined ? extra / ratio : extra) * 100)
+  const bonus = Math.round(amount * extra * 100) / 100
+  return percent > 0 && bonus > 0 ? bonus : null
+}
+
+export function toTopupQuote(amount: number, offer: TopupOffer, price?: number | 'failed'): TopupQuote {
+  const credited = resolveCreditedUsd(amount, offer)
+  const bonus = credited === null ? null : resolveTopupBonus(amount, offer)
+  return typeof price === 'number'
+    ? { status: 'ready', payable: price, credited, bonus }
+    : { status: price ?? 'loading', credited, bonus }
 }
 
 const paymentPurposeFallback = '订阅'

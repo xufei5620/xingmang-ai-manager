@@ -9,11 +9,53 @@ import { createProfileDraft } from '../../../pages/settings/invoices/profile-dra
 import { defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
 import { defineSettingsPage, findSettingsPage, readySettingsPages } from '../define'
 import { buildProfileInput, rebaseInvoiceDraft } from './InvoicesTab'
-import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord, withholdRefundedOrders } from './mapping'
+import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord, toTopupQuote, withholdRefundedOrders } from './mapping'
 import { createOperationIds, isOutcomeUnknown } from './operation-ids'
 import { findOlderOrders, readAllOrders, toOrderRecords } from './orders-source'
 import { createPaymentController } from './payment-controller'
 import { buildUsageQuery } from './usage-query'
+
+describe('recharge offer', () => {
+  // 与经典界面 recharge.test.ts、topup-tier.test.ts 同一组样本，两边都不能从报价反推赠送。
+  it.each([
+    [20, undefined, 20, null],
+    [20, 1.1, 22, 2],
+    [15, 1 / 3, 5, null],
+    [15, 1.1, 16.5, 1.5],
+    [100, 1.2, 120, 20],
+    [100, 0.14, 14, null],
+    [10, 1, 10, null],
+    [0, 1.2, null, null],
+  ] as const)('matches the classic credit and gift for %s at multiplier %s', (amount, creditMultiplier, credited, bonus) => {
+    expect(toTopupQuote(amount, { discounts: {}, creditMultiplier })).toMatchObject({ credited, bonus })
+  })
+
+  it('uses the exact tier discount, never the difference between the price and credit', () => {
+    expect(toTopupQuote(110, { discounts: { 110: 100 / 110 } }, 100)).toEqual({ status: 'ready', payable: 100, credited: 110, bonus: 10 })
+    expect(toTopupQuote(240, { discounts: { 240: 200 / 240 } }, 'failed')).toEqual({ status: 'failed', credited: 240, bonus: 40 })
+    const offer = { discounts: { 20: 0.8, 25: 0.915 } }
+    expect(toTopupQuote(20, offer, 13)).toEqual({ status: 'ready', payable: 13, credited: 20, bonus: 4 })
+    expect(toTopupQuote(25, offer)).toEqual({ status: 'loading', credited: 25, bonus: 2.12 })
+    expect(toTopupQuote(21, offer, 12).bonus).toBeNull()
+    for (const ratio of [0, 1, 2, -0.5, NaN, Infinity, 0.9999]) {
+      expect(toTopupQuote(100, { discounts: { 100: ratio } }).bonus).toBeNull()
+    }
+  })
+
+  it('uses the multiplier instead of a discount, including while the quote is pending or failed', () => {
+    const offer = { creditMultiplier: 1.15, discounts: { 12: 0.5 } }
+    expect(toTopupQuote(12, offer)).toEqual({ status: 'loading', credited: 13.8, bonus: 1.8 })
+    expect(toTopupQuote(12, offer, 'failed')).toEqual({ status: 'failed', credited: 13.8, bonus: 1.8 })
+    expect(toTopupQuote(10, { ...offer, creditMultiplier: 0.143 }, 12)).toEqual({ status: 'ready', payable: 12, credited: 1.43, bonus: null })
+  })
+
+  it('never projects a credit or a gift for an uncertain tier, even with a price', () => {
+    const offer = { discounts: {}, creditMultiplier: 1.2, creditUnknownFrom: 20 }
+    expect(toTopupQuote(19, offer).credited).toBe(22.8)
+    expect(toTopupQuote(20, offer, 20)).toEqual({ status: 'ready', payable: 20, credited: null, bonus: null })
+    expect(toTopupQuote(1, { ...offer, creditUnknownFrom: 0 }).credited).toBeNull()
+  })
+})
 
 const order: TopupOrder = { id: 9, amount: 20, paidAmount: 18, tradeNo: 'USR9', paymentMethod: 'alipay', paymentProvider: 'epay', createdAt: '2026-12-20T03:00:00Z', completedAt: null, status: 'pending' }
 const payment: PaymentSnapshot = {

@@ -19,6 +19,7 @@ export type RechargeData =
       status: 'ready'
       /** 金额选项、最低金额和支付方式都照站点返回的写。一种支付方式都没有就是暂时不能充值。 */
       amounts: ReadonlyArray<number>
+      tiers?: ReadonlyMap<number, TopupQuote>
       minimum: number
       methods: ReadonlyArray<TopupMethod>
       supportsCodes: boolean
@@ -61,8 +62,9 @@ export function RechargePage(props: RechargePageProps) {
   const amount = resolveTopupAmount(choice, customAmount)
   const problem = findCustomAmountProblem(choice, customAmount)
   const step = resolveTopupStep({ amount, problem, minimum, method, quote, paying, currency: amountCurrency })
-  const quoted = quote.status === 'ready' && (step.kind === 'pay' || paying) ? quote : null
-  const credited = quoted?.credited ?? null
+  const selected = amount !== null && step.kind !== 'blocked'
+  const credited = selected ? quote.credited ?? null : null
+  const payable = !selected ? '—' : quote.status === 'ready' ? formatTidyMoney(quote.payable, 'CNY') : quote.status === 'failed' ? '获取失败' : '正在计算'
 
   function act() {
     if (step.kind === 'pay' && amount !== null && method) return props.onPay(amount, method.id)
@@ -81,30 +83,49 @@ export function RechargePage(props: RechargePageProps) {
               <div className="rec-card purchase-choices">
                 <b id="recharge-amount">充值金额</b>
                 <div className="recharge-amounts" role="group" aria-labelledby="recharge-amount">
-                  {amounts.map((option) => (
-                    <button key={option} type="button" aria-pressed={option === choice} disabled={paying} onClick={() => props.onChoose(option)}>{formatTidyMoney(option, amountCurrency)}</button>
-                  ))}
+                  {amounts.map((option) => {
+                    const tier = data.tiers?.get(option)
+                    const label = formatTidyMoney(option, amountCurrency)
+                    return (
+                      <button key={option} type="button" aria-label={label} aria-describedby={tier ? `tier-${option}` : undefined} aria-pressed={option === choice} disabled={paying} onClick={() => props.onChoose(option)}>
+                        {tier
+                          ? (
+                              <span className="recharge-tier" id={`tier-${option}`}>
+                                <b>{tier.credited == null ? label : `到账 ${formatTidyMoney(tier.credited, balanceCurrency)}`}</b>
+                                {tier.bonus != null && <small>送 {formatTidyMoney(tier.bonus, balanceCurrency)}</small>}
+                                <span>{tier.status === 'ready' ? `实付 ${formatTidyMoney(tier.payable, 'CNY')}` : '实付 —'}</span>
+                              </span>
+                            )
+                          : label}
+                      </button>
+                    )
+                  })}
                   {choice === 'custom'
                     ? (
                         <label className="recharge-custom">
                           <span>{amountCurrency === 'CNY' ? '¥' : '$'}</span>
-                          <input ref={customInput} autoFocus inputMode="numeric" autoComplete="off" aria-label="自定义金额" aria-invalid={problem !== null} placeholder="输入金额" value={customAmount} disabled={paying} onChange={(event) => props.onCustomAmountChange(cleanCustomAmount(event.target.value))} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && step.kind !== 'enter-amount') act() }} />
+                          <input ref={customInput} autoFocus inputMode="numeric" autoComplete="off" aria-label="自定义金额" aria-invalid={problem !== null} placeholder="输入金额" value={customAmount} disabled={paying} onChange={(event) => props.onCustomAmountChange(cleanCustomAmount(event.target.value))} onKeyDown={(event) => { if (event.key === 'Enter' && !event.repeat && !event.nativeEvent.isComposing && step.kind !== 'enter-amount') act() }} />
                         </label>
                       )
                     : <button type="button" className="other" disabled={paying} onClick={() => props.onChoose('custom')}>自定义金额</button>}
                 </div>
-                <MethodPicker options={methods} value={method?.id ?? null} onChange={props.onSelectMethod} />
+                <MethodPicker options={methods} value={method?.id ?? null} disabled={paying} onChange={props.onSelectMethod} />
               </div>
               <PayPanel
                 title="当前余额"
                 value={balance === null ? '—' : formatMoney(balance, balanceCurrency)}
                 resultLabel="充值后余额"
                 result={balance !== null && credited !== null ? formatMoney(balance + credited, balanceCurrency) : balance !== null && amount === null ? formatMoney(balance, balanceCurrency) : '—'}
-                note={quoted && describeTopupResult(quoted, balanceCurrency)}
+                recharge={{
+                  credited: credited === null ? null : formatTidyMoney(credited, balanceCurrency),
+                  bonus: credited !== null && quote.bonus != null ? formatTidyMoney(quote.bonus, balanceCurrency) : null,
+                  payable,
+                  summary: selected ? describeTopupResult(quote, balanceCurrency) : null,
+                }}
                 disabled={step.kind === 'blocked' || step.kind === 'working'}
                 onPay={act}
               >
-                {step.kind === 'working' ? <Working label={step.label} /> : step.label}
+                {step.kind === 'working' && paying ? <Working label={step.label} /> : step.label}
               </PayPanel>
             </div>
           )}

@@ -10,11 +10,12 @@ export interface TopupMethod {
   minimum: number
 }
 
-/** 站点按这个金额算出来的实付和到账。到账算不准是 null。金额一改就要重新问，不沿用上一次的。 */
-export type TopupQuote =
-  | { status: 'loading' }
-  | { status: 'failed' }
+/** 实付只能等报价。到账和其中的赠送按充值规则算，不用等实付，也不能从实付倒推。 */
+export type TopupQuote = { bonus?: number | null } & (
+  | { status: 'loading'; credited?: number | null }
+  | { status: 'failed'; credited?: number | null }
   | { status: 'ready'; payable: number; credited: number | null }
+)
 
 const mostCustomDigits = 5
 
@@ -73,7 +74,7 @@ export function resolveTopupStep({ amount, problem, minimum, method, quote, payi
   const least = Math.max(minimum, method?.minimum ?? 0)
   if (amount < least) return { kind: 'blocked', label: `最低充值 ${formatTidyMoney(least, currency)}` }
   if (!method) return { kind: 'blocked', label: '请选择支付方式' }
-  if (quote.status === 'loading') return { kind: 'working', label: '正在计算' }
+  if (quote.status === 'loading') return { kind: 'working', label: '立即支付' }
   if (quote.status === 'failed') return { kind: 'retry-quote', label: '重新获取金额' }
   return { kind: 'pay', label: `立即支付 ${formatTidyMoney(quote.payable, 'CNY')}` }
 }

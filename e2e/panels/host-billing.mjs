@@ -45,13 +45,19 @@ function installFakeBridge() {
       getBalance: async () => ok(snapshot()),
       subscribe: listen('billing'),
       topup: {
-        getTopupInfo: async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {} }),
-        quoteTopupAmount: record('quote', async ({ amount }) => ok({ amount, payableAmount: amount * 0.9 })),
+        getTopupInfo: async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {}, ...window.fakeHost.offer }),
+        quoteTopupAmount: record('quote', async ({ amount }) => {
+          if (setup.holdQuotes) return new Promise((resolve) => {
+            window.fakeHost.quotedAt = performance.now()
+            window.fakeHost.quotes.push((payableAmount) => resolve(payableAmount === null ? fail('NETWORK_ERROR', '报价失败') : ok({ amount, payableAmount })))
+          })
+          return ok({ amount, payableAmount: window.fakeHost.price ?? amount * 0.9 })
+        }),
         createTopupPayment: record('createTopup', async ({ amount }) => {
           await new Promise((resolve) => setTimeout(resolve, 80))
           if (setup.createFails) return fail('NETWORK_ERROR', '暂时连不上服务，请恢复连接后核对结果。')
           orderNumber += 1
-          setPayment(newPayment({ kind: 'topup', payable: { amount: amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount }))
+          setPayment(newPayment({ kind: 'topup', payable: { amount: window.fakeHost.price ?? amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount }))
           return ok({ opened: true, tradeNo: payment.tradeNo })
         }),
         closePaymentWindow: record('closeWindow', async () => { if (payment?.stage === 'waiting') setPayment({ ...payment, stage: 'confirming' }); return ok({ closed: true }) }),
@@ -120,7 +126,7 @@ function installFakeBridge() {
   }
   if (setup.invoicePages === 'issued') overview.orders[0].state = 'issued'
   window.xingmangUi = api
-  window.fakeHost = { calls, session, orders, overview, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost = { calls, session, orders, overview, quotes: [], offer: setup.offer, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
 }
 
 export default function register({ check, open, visit }) {
@@ -144,10 +150,144 @@ export default function register({ check, open, visit }) {
     await settings(page).waitFor()
   }
 
+  const tier = (page, name) => settings(page).getByRole('button', { name, exact: true })
+  const answerQuote = async (page, price) => {
+    await page.waitForFunction(() => window.fakeHost.quotes.length > 0)
+    await page.evaluate((value) => window.fakeHost.quotes.shift()(value), price)
+  }
+
+  check('recharge presets are serial, cached and independent of the current selection', async (page) => {
+    await openRecharge(page, { holdQuotes: true, offer: { discounts: { 60: 0.8 } } })
+    await page.setViewportSize({ width: 960, height: 560 })
+    await tier(page, '$60').waitFor()
+    assert.deepEqual(await called(page, 'quote'), [[{ amount: 20 }]])
+    await tier(page, '$60').click()
+    const panel = settings(page).locator('.purchase-pay')
+    assert.match(await panel.innerText(), /到账[\s\S]*\$60[\s\S]*送 \$12[\s\S]*\$72\.50[\s\S]*应付[\s\S]*正在计算/)
+    const before = await panel.locator('button').boundingBox()
+    await answerQuote(page, 18)
+    await page.waitForFunction(() => window.fakeHost.quotes.length > 0)
+    assert.equal(await panel.getByText('正在计算').count(), 1)
+    assert.match(await tier(page, '$20').innerText(), /实付 ¥18/)
+    await answerQuote(page, 54)
+    await tier(page, '立即支付 ¥54').waitFor()
+    assert.match(await tier(page, '$60').innerText(), /到账 \$60[\s\S]*送 \$12[\s\S]*实付 ¥54/)
+    assert.deepEqual(await panel.locator('button').boundingBox(), before)
+    await tier(page, '$20').click()
+    assert.equal(await tier(page, '立即支付 ¥18').isEnabled(), true)
+    assert.doesNotMatch(await panel.innerText(), /送/)
+    await tier(page, '$60').click()
+    assert.equal(await tier(page, '立即支付 ¥54').isEnabled(), true)
+    assert.deepEqual(await called(page, 'quote'), [[{ amount: 20 }], [{ amount: 60 }]])
+  })
+
+  check('recharge keeps the payment details visible while scrolling through many tiers', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [10, 20, 60, 110, 500, 1000, 7500, 99000, 100000, 120000, 150000, 180000], discounts: { 20: 0.8, 99000: 0.8 } } })
+    await page.setViewportSize({ width: 960, height: 560 })
+    const panel = settings(page).locator('.purchase-pay')
+    for (const name of ['$20', '$180,000']) {
+      await tier(page, name).click()
+      await panel.getByRole('button', { name: /立即支付 ¥/ }).waitFor()
+      const visible = await panel.evaluate((element) => {
+        const header = document.querySelector('.xm-settings-header').getBoundingClientRect()
+        const view = element.closest('.xm-scroll-view').getBoundingClientRect()
+        const { top, bottom } = element.getBoundingClientRect()
+        return top >= header.bottom && bottom <= view.bottom && element.scrollWidth <= element.clientWidth
+      })
+      assert.ok(visible, name)
+    }
+  })
+
+  check('recharge waits for a fresh price and keeps a changed amount for a new click', async (page) => {
+    await openRecharge(page)
+    await tier(page, '$20').click()
+    await tier(page, '立即支付 ¥18').waitFor()
+    await page.evaluate(() => { window.fakeHost.price = 19 })
+    await tier(page, '立即支付 ¥18').dblclick()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'createTopup') || document.body.innerText.includes('立即支付 ¥19'))
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    await page.getByText(/应付金额已变/).waitFor()
+    await tier(page, '立即支付 ¥19').click()
+    await payDialog(page).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+    assert.equal((await called(page, 'quote')).filter(([{ amount }]) => amount === 20).length, 3)
+  })
+
+  check('recharge rechecks the gift even when the payable amount has not changed', async (page) => {
+    await openRecharge(page)
+    await tier(page, '$20').click()
+    await tier(page, '立即支付 ¥18').waitFor()
+    await page.evaluate(() => { window.fakeHost.offer = { discounts: { 20: 0.75 } } })
+    await tier(page, '立即支付 ¥18').click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'createTopup') || document.body.innerText.includes('送 $5'))
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    await settings(page).locator('.purchase-pay').getByText(/送 \$5/).waitFor()
+  })
+
+  check('recharge debounces custom amounts, caches them and respects uncertain tiers', async (page) => {
+    await openRecharge(page, { holdQuotes: true, offer: { amountOptions: [], creditMultiplier: 1.25, creditUnknownFrom: 50 } })
+    await tier(page, '自定义金额').click()
+    const input = settings(page).getByRole('textbox', { name: '自定义金额' })
+    const panel = settings(page).locator('.purchase-pay')
+    await input.evaluate((field) => {
+      field.addEventListener('input', () => { window.fakeHost.typedAt = performance.now() })
+      for (const value of ['4', '40']) {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value)
+        field.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+    })
+    assert.match(await panel.innerText(), /到账[\s\S]*\$50[\s\S]*送 \$10[\s\S]*\$62\.50/)
+    await answerQuote(page, 42)
+    assert.ok(await page.evaluate(() => window.fakeHost.quotedAt - window.fakeHost.typedAt >= 500))
+    await tier(page, '立即支付 ¥42').waitFor()
+    await input.fill('50')
+    await answerQuote(page, 52)
+    await tier(page, '立即支付 ¥52').waitFor()
+    assert.doesNotMatch(await panel.innerText(), /到账|赠送|\$75\.00/)
+    await input.fill('40')
+    assert.equal(await tier(page, '立即支付 ¥42').isEnabled(), true)
+    assert.deepEqual(await called(page, 'quote'), [[{ amount: 40 }], [{ amount: 50 }]])
+  })
+
+  check('recharge never pays a failed or invalid quote and discards late confirmation on sign-out', async (page) => {
+    await openRecharge(page, { holdQuotes: true, offer: { amountOptions: [20] } })
+    await tier(page, '$20').click()
+    await answerQuote(page, 18)
+    await tier(page, '立即支付 ¥18').click()
+    await answerQuote(page, null)
+    await tier(page, '重新获取金额').click()
+    await answerQuote(page, -1)
+    await tier(page, '重新获取金额').click()
+    await answerQuote(page, 18)
+    await tier(page, '立即支付 ¥18').click()
+    await page.waitForFunction(() => window.fakeHost.quotes.length === 1)
+    assert.ok(await settings(page).getByRole('radio', { name: /微信支付/ }).isDisabled())
+    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'account-scope-reset', sessionRevision: 2, lease: null }))
+    await settings(page).waitFor({ state: 'detached' })
+    await answerQuote(page, 18)
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  check('recharge stops if an earlier payment settles during the final quote', async (page) => {
+    const payment = { tradeNo: 'USR-earlier', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20, planId: null, planTitle: null, canReopen: false, acknowledged: true }
+    await openRecharge(page, { holdQuotes: true, offer: { amountOptions: [20] }, payment })
+    await tier(page, '$20').click()
+    await answerQuote(page, 18)
+    await tier(page, '立即支付 ¥18').click()
+    await page.waitForFunction(() => window.fakeHost.quotes.length === 1)
+    await push(page, { stage: 'success' })
+    await payDialog(page).getByText('充值成功').waitFor()
+    await answerQuote(page, 18)
+    await payDialog(page).getByRole('button', { name: '完成' }).click()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
   check('recharge shows what the account offers and places exactly one order for a double click', async (page) => {
     await openRecharge(page)
     await settings(page).getByRole('button', { name: '$20', exact: true }).click()
-    await settings(page).getByText('支付 ¥18，到账 $20', { exact: true }).waitFor()
+    const detail = settings(page).getByRole('group', { name: '支付 ¥18，到账 $20', exact: true })
+    await detail.waitFor()
+    assert.match(await detail.innerText(), /到账[\s\S]*\$20[\s\S]*充值后余额[\s\S]*\$32\.50[\s\S]*应付[\s\S]*¥18/)
     await settings(page).getByRole('button', { name: '立即支付 ¥18' }).dblclick()
     await payDialog(page).waitFor()
     assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])

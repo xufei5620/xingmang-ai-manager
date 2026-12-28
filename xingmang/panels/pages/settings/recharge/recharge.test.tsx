@@ -67,6 +67,24 @@ describe('recharge amount', () => {
 })
 
 describe('recharge page', () => {
+  it('shows the credit, gift and resulting balance before the payable price arrives', () => {
+    const tier = { status: 'loading', credited: 120, bonus: 20 } as const
+    const html = draw({ data: { ...ready, tiers: new Map([[100, tier]]) }, balanceCurrency: 'USD', quote: tier })
+    expect(html).toContain('$248.50')
+    expect(html.match(/送 \$20/g)).toHaveLength(2)
+    expect(html).toMatch(/当前余额[\s\S]*到账[\s\S]*\$120[\s\S]*送 \$20[\s\S]*充值后余额[\s\S]*应付[\s\S]*正在计算/)
+    expect(html.match(/正在计算/g)).toHaveLength(1)
+    expect(html).not.toContain('立即支付 ¥')
+  })
+
+  it('keeps a known balance projection on price failure and never invents a gift', () => {
+    const html = draw({ balanceCurrency: 'USD', quote: { status: 'failed', credited: 100 } })
+    expect(html).toContain('$228.50')
+    expect(html).toContain('重新获取金额')
+    expect(html).not.toContain('送')
+    expect(html).not.toContain('立即支付')
+  })
+
   it('shows what the site returned and the price on the button', () => {
     const html = draw()
     expect(html).toContain('¥228.50')
