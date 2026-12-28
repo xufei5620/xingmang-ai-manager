@@ -824,6 +824,38 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(f.calls.filter(({ url }) => url.pathname.endsWith('/user/aff/transfer'))).toHaveLength(1)
   })
 
+  it.each([[100, 10, 110], [100, 0.07, 100.07], [7, 1.25, 7.09]])('rounds the fee up only for a fractional cent on %s at %s percent', async (amount, rate, payableAmount) => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/checkout-info')
+      ? json({ balance_recharge_multiplier: 1, recharge_fee_rate: rate, methods: { alipay: { currency: 'CNY' } } }) : undefined
+    await f.client.login(loginInput)
+    expect(await f.client.quoteTopupAmount({ amount })).toEqual({ amount, payableAmount })
+  })
+  it('stops at the last checkout read and sends only the newly confirmed historical order', async () => {
+    const f = fixture()
+    let currency = 'CNY'
+    f.state.override = ({ url, init }) => {
+      if (url.pathname.endsWith('/payment/checkout-info')) return json({
+        balance_recharge_multiplier: 1.2, recharge_fee_rate: 2, methods: { alipay: { currency } },
+      })
+      if (url.pathname.endsWith('/payment/orders') && init.method === 'POST') return json({
+        pay_url: 'https://pay.example.test/recharge', out_trade_no: 'trade-new', pay_amount: 7.5, currency,
+      })
+    }
+    await f.client.login(loginInput)
+    const { topup } = workbench(f.client)
+    const input = { amount: 10, paymentMethod: 'alipay' }
+    const orders = () => f.calls.filter(({ url, init }) => url.pathname.endsWith('/payment/orders') && init.method === 'POST')
+    await topup.quoteTopupAmount({ amount: input.amount })
+    await topup.getTopupInfo()
+    currency = 'USD'
+    expect(await topup.createTopupPayment(input)).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(orders()).toHaveLength(0)
+    await topup.quoteTopupAmount({ amount: input.amount })
+    expect(await topup.getTopupInfo()).toMatchObject({ ok: true, data: { creditUnknownFrom: 0 } })
+    expect(await topup.createTopupPayment(input)).toMatchObject({ ok: true, data: { tradeNo: 'trade-new' } })
+    expect(orders().map(({ body }) => body)).toEqual([{ amount: 10, payment_type: 'alipay', order_type: 'balance', is_mobile: false }])
+  })
   it('creates a Sub2API recharge order and supports QR-only providers', async () => {
     const f = fixture()
     f.state.override = ({ url, init, body }) => {
@@ -855,6 +887,12 @@ describe('Sub2API RelayBackend adapter', () => {
     [{ recharge_bonus_tiers: [{ bonus_percent: 5 }] }, 0],
     [{ recharge_bonus_tiers: 'later' }, 0],
     [{ balance_recharge_multiplier: undefined }, 0],
+    [{ balance_recharge_multiplier: -1 }, 0],
+    [{ recharge_fee_rate: 'invalid' }, 0],
+    [{ recharge_fee_rate: 101 }, 0],
+    [{ methods: { alipay: { currency: 'CNY' }, other: { currency: 'USD', available: false } } }, undefined],
+    [{ methods: { other: { currency: 'USD' }, alipay: { currency: 'CNY' } } }, 0],
+    [{ methods: { other: {} } }, 0],
     [{ methods: { stripe: { currency: 'USD' } } }, 0],
     [{ methods: { alipay: { currency: 'CNY' } } }, undefined],
   ])('says from which amount the credited balance cannot be worked out: %j', async (change, from) => {

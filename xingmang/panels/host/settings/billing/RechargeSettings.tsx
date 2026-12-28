@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import type { TopupInfo } from '../../../../core/billing-contract'
+import type { BillingCapabilities, TopupInfo } from '../../../../core/billing-contract'
 import { useLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
 import { uiOk } from '../result'
@@ -47,32 +47,46 @@ interface CodeState {
 const emptyCode: CodeState = { code: '', busy: false, error: null, done: null }
 
 /** 预取、自己填的金额和付款前复核排同一队。一次只排下一档，刚选中的金额不必等整排。 */
-function createQuoteQueue(billing: HostSettingsProps['billing']) {
-  const prices = createObservable<ReadonlyMap<number, number | 'failed'>>(new Map())
+function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupInfo | null) {
+  const store = createObservable<{ info: TopupInfo | null; prices: ReadonlyMap<number, number | 'failed'> }>({ info: initial, prices: new Map() })
   let tail = Promise.resolve()
 
-  function read(amount: number, current: () => boolean, fresh = false) {
-    const result = tail.then(async () => {
-      if (!current()) return null
-      const cached = prices.getState().get(amount)
-      if (!fresh && cached !== undefined) return cached
-      const answer = await settle(() => billing.topup.quoteTopupAmount({ amount }))
-      if (!current()) return null
-      const value = answer.ok && answer.data.amount === amount ? answer.data.payableAmount : null
-      const price = value !== null && Number.isFinite(value) && value >= 0.01 ? value : 'failed'
-      prices.setState((old) => new Map(old).set(amount, price))
-      return price
+  function setPrice(amount: number, price: number | 'failed' | undefined) {
+    store.setState(({ info, prices }) => {
+      const next = new Map(prices)
+      if (price === undefined) next.delete(amount)
+      else next.set(amount, price)
+      return { info, prices: next }
     })
-    tail = result.then(() => undefined)
+  }
+
+  function enqueue<T>(request: () => Promise<T>) {
+    const result = tail.then(request)
+    tail = result.then(() => undefined, () => undefined)
     return result
   }
-  return { prices, read }
+  async function fetchPrice(amount: number, current: () => boolean) {
+    const answer = await settle(() => billing.topup.quoteTopupAmount({ amount }))
+    if (!current()) return null
+    const value = answer.ok && answer.data.amount === amount ? answer.data.payableAmount : null
+    if (value !== null && Number.isFinite(value) && value >= 0.01) return value
+    setPrice(amount, 'failed')
+    return null
+  }
+  function read(amount: number, current: () => boolean) {
+    return enqueue(async () => {
+      if (!current() || store.getState().prices.has(amount)) return
+      const price = await fetchPrice(amount, current)
+      if (current() && price !== null) setPrice(amount, price)
+    })
+  }
+  return { store, read, setPrice, enqueue, fetchPrice }
 }
 
-function useQuotes(billing: HostSettingsProps['billing'], info: TopupInfo | null, amount: number | null, custom: boolean) {
+function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | null, siteId: BillingCapabilities['siteId'] | null, amount: number | null, custom: boolean) {
   const latest = useLatestRequest()
-  const queue = useMemo(() => createQuoteQueue(billing), [billing, info])
-  const prices = useSyncExternalStore(queue.prices.subscribe, queue.prices.getState, queue.prices.getState)
+  const queue = useMemo(() => createQuoteQueue(billing, initial), [billing, initial])
+  const { info, prices } = useSyncExternalStore(queue.store.subscribe, queue.store.getState, queue.store.getState)
   const methods = useMemo(() => info ? toTopupMethods(info) : [], [info])
   // 报价不分渠道，但所有渠道都不收的金额（包括没有渠道时）不用问。
   const minimum = Math.max(info?.minTopup ?? 0, Math.min(...methods.map((method) => method.minimum)))
@@ -90,7 +104,7 @@ function useQuotes(billing: HostSettingsProps['billing'], info: TopupInfo | null
     return latest.invalidate
   }, [amounts, minimum, queue, latest])
   useEffect(() => {
-    if (amount === null || amount < minimum || queue.prices.getState().has(amount)) return
+    if (amount === null || amount < minimum || queue.store.getState().prices.has(amount)) return
     const current = latest.capture()
     if (!custom) {
       void queue.read(amount, current)
@@ -98,27 +112,25 @@ function useQuotes(billing: HostSettingsProps['billing'], info: TopupInfo | null
     }
     const timer = setTimeout(() => void queue.read(amount, current), quoteDelayMs)
     return () => clearTimeout(timer)
-  }, [amount, minimum, custom, queue, latest])
+  }, [amount, minimum, custom, queue, latest, info])
 
   const tiers = new Map<number, TopupQuote>()
   if (info) {
-    for (const value of amounts) tiers.set(value, toTopupQuote(value, info, prices.get(value)))
+    for (const value of amounts) tiers.set(value, toTopupQuote(value, info, prices.get(value), siteId))
   }
-  const quote: TopupQuote = info && amount !== null ? toTopupQuote(amount, info, prices.get(amount)) : { status: 'loading' }
+  const quote: TopupQuote = info && amount !== null
+    ? toTopupQuote(amount, info, prices.get(amount), siteId)
+    : { status: 'loading', payableUnknown: siteId === 'api' && (info?.creditMultiplier === undefined || info.creditUnknownFrom === 0) }
   function retryQuote() {
-    if (amount === null || queue.prices.getState().get(amount) !== 'failed') return
-    queue.prices.setState((old) => {
-      const next = new Map(old)
-      next.delete(amount)
-      return next
-    })
+    if (amount === null || queue.store.getState().prices.get(amount) !== 'failed') return
+    queue.setPrice(amount, undefined)
     void queue.read(amount, latest.capture())
   }
-  function recheck(value: number) {
-    const current = latest.capture()
-    return { current, readPrice: () => queue.read(value, current, true) }
+  function updateOffer(next: TopupInfo, value: number, price: number) {
+    latest.invalidate()
+    queue.store.setState(() => ({ info: next, prices: new Map([[value, price]]) }))
   }
-  return { amounts, methods, tiers, quote, retryQuote, recheck }
+  return { info, amounts, methods, tiers, quote, retryQuote, queue, latest, updateOffer }
 }
 
 function stopPayment(customerMessage: string) {
@@ -139,16 +151,16 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
   const { data: orders, refresh: refreshOrders } = useLoaded(loadOrders)
 
-  const info = loaded.status === 'ready' ? loaded.value.info : null
+  const initial = loaded.status === 'ready' ? loaded.value.info : null
   const siteId = loaded.status === 'ready' ? loaded.value.capabilities.siteId : null
   const prefill = intent?.kind === 'prefill-topup' ? intent : null
   const [picked, setPicked] = useState<PickedAmount | null>(null)
   const [pickedMethodId, setPickedMethodId] = useState(prefill?.methodId ?? null)
   const [code, setCode] = useState<CodeState | null>(null)
 
-  const { choice, customAmount } = picked ?? (prefill && info ? pickAmount(prefill.amount, info.amountOptions) : { choice: null, customAmount: '' })
+  const { choice, customAmount } = picked ?? (prefill && initial ? pickAmount(prefill.amount, initial.amountOptions) : { choice: null, customAmount: '' })
   const amount = resolveTopupAmount(choice, customAmount)
-  const { amounts, methods, tiers, quote, retryQuote, recheck } = useQuotes(billing, info, amount, choice === 'custom')
+  const { info, amounts, methods, tiers, quote, retryQuote, queue, latest, updateOffer } = useQuotes(billing, initial, siteId, amount, choice === 'custom')
   const methodId = methods.some(({ id }) => id === pickedMethodId) ? pickedMethodId : methods[0]?.id ?? null
   const flow = usePaymentFlow(props, {
     balance,
@@ -172,30 +184,38 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
 
   function pay(value: number, paymentMethod: string) {
     if (!info || quote.status !== 'ready' || value !== amount || paymentMethod !== methodId) return
-    const { current, readPrice } = recheck(value)
-    // 旧单确认、重新支付也要走到这一步才核价。报价只负责人民币，赠送变化可能不影响它。
-    flow.pay(async () => {
-      if (!current()) return stopPayment('充值信息已更新，请重新选择金额。')
+    const current = latest.capture()
+    // 旧单确认、重新支付也要走到这一步才核价。赠送变化可能不影响报价。
+    flow.pay(() => {
+      // 排队期间上一单也可能到账并被关掉，入队前就要记下它。
       const previous = flow.controller.getState().payment
-      const [fresh, price] = await Promise.all([
-        settle(() => billing.topup.getTopupInfo()),
-        readPrice(),
-      ])
-      if (!current()) return stopPayment('充值信息已更新，请重新选择金额。')
-      const state = flow.controller.getState()
-      if (state.open || state.payment !== previous) return stopPayment('订单状态已变化，请先核对上一笔付款。')
-      if (!fresh.ok || typeof price !== 'number') return stopPayment('暂时无法核对充值金额，请稍后重试。')
-      const method = toTopupMethods(fresh.data).find((item) => item.id === paymentMethod)
-      const next = toTopupQuote(value, fresh.data, price)
-      if (!method || value < Math.max(fresh.data.minTopup, method.minimum)
-        || resolveTopupCurrency(info) !== resolveTopupCurrency(fresh.data)
-        || next.credited !== quote.credited || next.bonus !== quote.bonus) {
-        setPicked(pickAmount(value, fresh.data.amountOptions))
-        retry()
-        return stopPayment('充值信息已变化，请核对后重新付款。')
-      }
-      if (price !== quote.payable) return stopPayment('应付金额已变，请核对后重新付款。')
-      return billing.topup.createTopupPayment({ amount: value, paymentMethod })
+      return queue.enqueue(async () => {
+        if (!current()) return stopPayment('充值信息已更新，请重新选择金额。')
+        // 报价可能排在其他档位后面，等这一档回来了再取规则。
+        const price = await queue.fetchPrice(value, current)
+        if (!current() || typeof price !== 'number') return stopPayment('暂时无法核对充值金额，请稍后重试。')
+        const fresh = await settle(() => billing.topup.getTopupInfo())
+        if (!current()) return stopPayment('充值信息已更新，请重新选择金额。')
+        const state = flow.controller.getState()
+        if (state.open || state.payment !== previous) return stopPayment('订单状态已变化，请先核对上一笔付款。')
+        if (!fresh.ok) return stopPayment('暂时无法核对充值金额，请稍后重试。')
+        const method = toTopupMethods(fresh.data).find((item) => item.id === paymentMethod)
+        const next = toTopupQuote(value, fresh.data, price, siteId)
+        if (!method || value < Math.max(fresh.data.minTopup, method.minimum)
+          || resolveTopupCurrency(info) !== resolveTopupCurrency(fresh.data)
+          || next.credited !== quote.credited || next.bonus !== quote.bonus || next.payableUnknown !== quote.payableUnknown) {
+          setPicked(pickAmount(value, fresh.data.amountOptions))
+          updateOffer(fresh.data, value, price)
+          return stopPayment('充值信息已变化，请核对后重新付款。')
+        }
+        if (price !== quote.payable) {
+          queue.setPrice(value, price)
+          return stopPayment('应付金额已变，请核对后重新付款。')
+        }
+        const result = await billing.topup.createTopupPayment({ amount: value, paymentMethod })
+        if (current() && !result.ok && (result.error.code === 'BACKEND_GUARD_BLOCKED' || result.error.code === 'PAYMENT_METHOD_UNAVAILABLE')) retry()
+        return result
+      })
     })
   }
 

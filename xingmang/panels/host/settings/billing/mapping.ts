@@ -70,12 +70,14 @@ function resolveTopupBonus(amount: number, { discounts, creditMultiplier }: Topu
   return percent > 0 && bonus > 0 ? bonus : null
 }
 
-export function toTopupQuote(amount: number, offer: TopupOffer, price?: number | 'failed'): TopupQuote {
-  const credited = resolveCreditedUsd(amount, offer)
+export function toTopupQuote(amount: number, offer: TopupOffer, price?: number | 'failed', siteId?: BillingCapabilities['siteId'] | null): TopupQuote {
+  const credited = siteId === 'api' && offer.creditMultiplier === undefined ? null : resolveCreditedUsd(amount, offer)
   const bonus = credited === null ? null : resolveTopupBonus(amount, offer)
+  // 星芒站的报价就是实付。历史站只有按手续费试算的数，阶梯优惠和其他币种并没有算进去。
+  const details = siteId === 'api' && credited === null ? { credited, bonus, payableUnknown: true } : { credited, bonus }
   return typeof price === 'number'
-    ? { status: 'ready', payable: price, credited, bonus }
-    : { status: price ?? 'loading', credited, bonus }
+    ? { status: 'ready', payable: price, ...details }
+    : { status: price ?? 'loading', ...details }
 }
 
 const paymentPurposeFallback = '订阅'

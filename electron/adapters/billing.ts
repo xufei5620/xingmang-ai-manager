@@ -22,7 +22,7 @@ import { withSub2ApiBillingCheck } from '../sub2api-billing-check'
 import type { BillingPaymentStore } from './billing-payment-store'
 import { createBillingPayments, type PaymentDraft } from './billing-payments'
 import { createBillingBalance, type BillingReadObservers } from './billing-balance'
-import { createBillingScope, parseBilling, rejectBilling, rejectChangedPlan, toBillingFailure, type BillingLease, type BillingSite } from './billing-scope'
+import { createBillingScope, parseBilling, rejectBilling, rejectChangedPlan, rejectChangedTopup, toBillingFailure, type BillingLease, type BillingSite } from './billing-scope'
 import { toUiSubscriptionPlans, toUiSubscriptionSelf } from './billing-subscriptions'
 
 type BillingClient = Pick<RelayBackendClient,
@@ -327,26 +327,50 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       return { closed: true as const }
     })
   }
+  // 充值页把最后一次报价、查看规则和下单串行。只留本次登录最近的一份，不把预取的其他档位当成确认。
+  let shownTopup: { lease: BillingLease; info: ReturnType<typeof topupInfo> } | undefined
+  let shownPrice: { lease: BillingLease; amount: number; payableAmount: number } | undefined
   const topup = {
     getTopupInfo: () => run(async lease => {
       requireBilling()
-      return topupInfo(await paymentInfo(lease))
+      const info = topupInfo(await paymentInfo(lease))
+      check(lease)
+      shownTopup = { lease, info }
+      return info
     }, true),
-    quoteTopupAmount: (input: unknown) => run(async () => {
+    quoteTopupAmount: (input: unknown) => run(async lease => {
       requireBilling()
       const amount = parseBilling(() => parseAccountTopupAmountInput(fields(input, ['amount'])))
       const quote = await client.quoteTopupAmount(amount)
+      check(lease)
+      shownPrice = { lease, amount: quote.amount, payableAmount: quote.payableAmount }
       return { amount: quote.amount, payableAmount: quote.payableAmount }
     }, true),
     createTopupPayment: (input: unknown) => mutate(async lease => {
       requireBilling()
       const parsed = parseBilling(() => parseAccountTopupPaymentInput(input))
+      const offer = shownTopup
+      const price = shownPrice
+      await payments?.assertCanStart(lease)
+      check(lease)
+      if (price) {
+        if (!scope.active(price.lease) || price.amount !== parsed.amount) rejectChangedTopup()
+        const latest = await client.quoteTopupAmount({ amount: parsed.amount })
+        check(lease)
+        if (latest.amount !== parsed.amount || latest.payableAmount !== price.payableAmount) rejectChangedTopup()
+      }
       const info = await paymentInfo(lease)
+      if (price !== shownPrice || offer !== shownTopup) rejectChangedTopup()
+      if (offer && (!scope.active(offer.lease)
+        || offer.info.discounts[parsed.amount] !== info.discounts[parsed.amount]
+        || offer.info.creditMultiplier !== info.creditMultiplier
+        || (parsed.amount >= (offer.info.creditUnknownFrom ?? Infinity)) !== (parsed.amount >= (info.creditUnknownFrom ?? Infinity)))) {
+        rejectChangedTopup()
+      }
       // 余额试算和下单只走易支付。其余渠道供支持它们的订阅套餐使用。
       const method = info.paymentMethods.find(m => m.provider === 'epay' && m.type === parsed.paymentMethod)
       if (!method) return rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
       if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
-      await payments?.assertCanStart(lease)
       check(lease)
       const checkout = await client.createTopupPayment(parsed)
       check(lease)
@@ -485,6 +509,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   }
 
   function clear() {
+    shownTopup = undefined
+    shownPrice = undefined
     catalogRead = undefined
     shown = undefined
     writing = pending = null

@@ -104,6 +104,14 @@ describe('recharge page', () => {
     expect(draw({ ...dollars, choice: null })).not.toContain('到账')
   })
 
+  it('leaves an unconfirmed charge and its currency to the payment page everywhere', () => {
+    const tier = { status: 'ready', payable: 103, payableUnknown: true, credited: null, bonus: null } as const
+    const html = draw({ data: { ...ready, amounts: [100], tiers: new Map([[100, tier]]) }, balanceCurrency: 'USD', quote: tier })
+    expect(html.match(/以付款页为准/g)).toHaveLength(2)
+    expect(html).toContain('去付款页确认')
+    expect(html).not.toMatch(/¥|103|到账|赠送/)
+  })
+
   it('does not invent numbers when the balance or the price is unknown', () => {
     expect(draw({ balance: null })).not.toContain('¥128.50')
     expect(draw({ quote: { status: 'loading' } })).not.toContain('¥228.50')

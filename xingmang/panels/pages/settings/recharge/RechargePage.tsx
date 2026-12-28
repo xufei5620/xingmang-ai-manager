@@ -29,7 +29,7 @@ export type RechargeData =
 export interface RechargePageProps {
   data: RechargeData
   today: Day
-  /** 充值金额用的货币；实付一律是人民币。 */
+  /** 充值档位的单位。历史账号实付币种不明时不标货币。 */
   amountCurrency: Currency
   balance: number | null
   balanceCurrency: Currency
@@ -64,7 +64,9 @@ export function RechargePage(props: RechargePageProps) {
   const step = resolveTopupStep({ amount, problem, minimum, method, quote, paying, currency: amountCurrency })
   const selected = amount !== null && step.kind !== 'blocked'
   const credited = selected ? quote.credited ?? null : null
-  const payable = !selected ? '—' : quote.status === 'ready' ? formatTidyMoney(quote.payable, 'CNY') : quote.status === 'failed' ? '获取失败' : '正在计算'
+  const payable = !selected ? '—' : quote.status === 'ready'
+    ? quote.payableUnknown ? '以付款页为准' : formatTidyMoney(quote.payable, 'CNY')
+    : quote.status === 'failed' ? '获取失败' : '正在计算'
 
   function act() {
     if (step.kind === 'pay' && amount !== null && method) return props.onPay(amount, method.id)
@@ -85,7 +87,7 @@ export function RechargePage(props: RechargePageProps) {
                 <div className="recharge-amounts" role="group" aria-labelledby="recharge-amount">
                   {amounts.map((option) => {
                     const tier = data.tiers?.get(option)
-                    const label = formatTidyMoney(option, amountCurrency)
+                    const label = tier?.payableUnknown ? `档位 ${option}` : formatTidyMoney(option, amountCurrency)
                     return (
                       <button key={option} type="button" aria-label={label} aria-describedby={tier ? `tier-${option}` : undefined} aria-pressed={option === choice} disabled={paying} onClick={() => props.onChoose(option)}>
                         {tier
@@ -93,7 +95,7 @@ export function RechargePage(props: RechargePageProps) {
                               <span className="recharge-tier" id={`tier-${option}`}>
                                 <b>{tier.credited == null ? label : `到账 ${formatTidyMoney(tier.credited, balanceCurrency)}`}</b>
                                 {tier.bonus != null && <small>送 {formatTidyMoney(tier.bonus, balanceCurrency)}</small>}
-                                <span>{tier.status === 'ready' ? `实付 ${formatTidyMoney(tier.payable, 'CNY')}` : '实付 —'}</span>
+                                <span>{tier.payableUnknown ? '以付款页为准' : tier.status === 'ready' ? `实付 ${formatTidyMoney(tier.payable, 'CNY')}` : '实付 —'}</span>
                               </span>
                             )
                           : label}
@@ -103,7 +105,7 @@ export function RechargePage(props: RechargePageProps) {
                   {choice === 'custom'
                     ? (
                         <label className="recharge-custom">
-                          <span>{amountCurrency === 'CNY' ? '¥' : '$'}</span>
+                          <span>{quote.payableUnknown ? '' : amountCurrency === 'CNY' ? '¥' : '$'}</span>
                           <input ref={customInput} autoFocus inputMode="numeric" autoComplete="off" aria-label="自定义金额" aria-invalid={problem !== null} placeholder="输入金额" value={customAmount} disabled={paying} onChange={(event) => props.onCustomAmountChange(cleanCustomAmount(event.target.value))} onKeyDown={(event) => { if (event.key === 'Enter' && !event.repeat && !event.nativeEvent.isComposing && step.kind !== 'enter-amount') act() }} />
                         </label>
                       )

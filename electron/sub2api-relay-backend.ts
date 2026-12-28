@@ -145,16 +145,34 @@ function parseTopupInfo(payload: unknown): NewApiTopupInfo {
 // 对照 Wei-Shaw/sub2api c14f577 的 payment_recharge_bonus.go：配了阶梯以后，够得上档位的金额会多送余额或少收钱，
 // 档位以下的不受影响。读不懂的档位当作从 0 起都说不准。
 function creditUnknownFrom(p: Record<string, unknown>): number | null {
-  if (typeof p.balance_recharge_multiplier !== 'number') return 0
-  if (Object.values(record(p.methods)).some((method) => { const currency = str(record(method).currency); return currency !== '' && currency.toUpperCase() !== 'CNY' })) return 0
+  const multiplier = num(p.balance_recharge_multiplier)
+  const feeRate = p.recharge_fee_rate === undefined ? 0 : num(p.recharge_fee_rate, -1)
+  if (multiplier <= 0 || multiplier > 100 || feeRate < 0 || feeRate > 100) return 0
+  // 报价没有渠道参数。只有全部可选渠道都按人民币收，才能把试算标成人民币。
+  for (const [type, method] of Object.entries(record(p.methods))) {
+    const { available, currency } = record(method)
+    if (available === false) continue
+    if (currency === undefined && /^(alipay|wxpay|wechat|wechatpay|qqpay)$/i.test(type)) continue
+    if (str(currency).toUpperCase() !== 'CNY') return 0
+  }
   const tiers = p.recharge_bonus_tiers
   if (tiers === undefined || tiers === null) return null
   if (!Array.isArray(tiers)) return 0
   const starts = tiers.map(record).filter((tier) => tier.bonus_percent !== 0).map((tier) => typeof tier.min_amount === 'number' && Number.isFinite(tier.min_amount) ? Math.max(0, tier.min_amount) : 0)
   return starts.length ? Math.min(...starts) : null
 }
-// Sub2API credits amount × balance_recharge_multiplier for every tier (no per-tier
-// bonus). Mirror its own page: anything not a finite positive number counts as 1.
+
+// 对齐 sub2api c14f577 的 payment/fee.go。整元档位乘费率百分数，单独把手续费向上取整到分。
+function rechargeFeeCents(amount: number, rate: number): number {
+  const [decimal, exponent = '0'] = rate.toString().split('e')
+  const [whole, fraction = ''] = decimal.split('.')
+  const places = fraction.length - Number(exponent)
+  if (places <= 0) return amount * rate
+  const scale = 10n ** BigInt(places)
+  return Number((BigInt(amount) * BigInt(whole + fraction) + scale - 1n) / scale)
+}
+
+// 保留旧版返回的默认倍数，无法确认的档位由 creditUnknownFrom 标记。
 function creditMultiplier(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 100 ? value : 1
 }
@@ -632,7 +650,9 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       if (!Number.isSafeInteger(input.amount) || input.amount <= 0) throw new RealmAccountError('INVALID')
       const raw = record(await call(capture(), (saved, abort) => native.getPaymentCheckoutInfo(saved, abort)))
       const feeRate = num(raw.recharge_fee_rate)
-      const payableAmount = Math.ceil(input.amount * (1 + Math.max(0, feeRate) / 100) * 100) / 100
+      const cents = input.amount * 100 + rechargeFeeCents(input.amount, Math.max(0, feeRate))
+      if (!Number.isSafeInteger(cents)) throw new RealmAccountError('PROTOCOL')
+      const payableAmount = cents / 100
       return { amount: input.amount, payableAmount }
     },
     createTopupPayment: async (input) => {
