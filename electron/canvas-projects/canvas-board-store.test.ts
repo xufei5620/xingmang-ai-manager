@@ -45,6 +45,68 @@ describe('canvas board store', () => {
     expect((await again.list(folder)).map((entry) => entry.state)).toEqual(['ready', 'ready'])
   })
 
+  it('round-trips a board prompt only in its account and omits it from copies and cleared boards', async () => {
+    const { fixture, folder, store } = await opened()
+    const { projectId } = await store.create(folder, '海报', empty)
+    const document = { ...empty, promptDraft: { text: '  星光 🌃  ', turnId: randomUUID() } }
+    await store.save(folder, projectId, canvasRevision(empty), document)
+    const readVersion = () => JSON.parse(fs.readFileSync(projectFile(fixture, projectId), 'utf8')).version
+    expect(readVersion()).toBe(2)
+    expect((await store.duplicate(folder, projectId)).document).toEqual(empty)
+    await fixture.switchAccount(8)
+    expect(await store.list(fixture.folder())).toEqual([])
+    await expect(store.open(fixture.folder(), projectId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await fixture.switchAccount(7)
+    const back = fixture.folder()
+    expect((await store.open(back, projectId)).project.document).toEqual(document)
+    await expect(store.save(back, projectId, canvasRevision(empty), empty)).rejects.toMatchObject({ code: 'CHANGED_ELSEWHERE' })
+    await store.save(back, projectId, canvasRevision(document), empty)
+    expect(readVersion()).toBe(1)
+    expect((await store.open(back, projectId)).project.document).toEqual(empty)
+  })
+
+  it('accepts only a bounded board prompt and an optional turn id', () => {
+    const valid = (promptDraft: unknown) => isCanvasBoardDocument({ ...empty, promptDraft })
+    expect(valid({ text: '字'.repeat(8000) })).toBe(true)
+    expect(valid({ text: '一杯茶', turnId: randomUUID() })).toBe(true)
+    for (const bad of [null, '', {}, { text: '' }, { text: 'a\0b' }, { text: '字'.repeat(8001) }, { text: 'a', turnId: 'test' }, { text: 'a', other: true }]) {
+      expect(valid(bad)).toBe(false)
+    }
+  })
+
+  it('keeps pending board requests and unfinished outputs out of copies and older formats', async () => {
+    const { folder, store } = await opened()
+    const { projectId } = await store.create(folder, '海报', empty)
+    const retryOutputId = randomUUID()
+    const document = {
+      ...empty,
+      pendingTurns: [{ turnId: randomUUID() }, { turnId: randomUUID(), retryOutputId }],
+      promptDraft: { text: '两张', remainingOutputIds: [retryOutputId, randomUUID()] },
+    }
+    const saved = await store.save(folder, projectId, canvasRevision(empty), document)
+    expect(saved.version).toBe(3)
+    expect((await store.open(folder, projectId)).project.document).toEqual(document)
+    expect((await store.duplicate(folder, projectId)).document).toEqual(empty)
+    const waiting = { ...empty, pendingTurns: document.pendingTurns }
+    expect((await store.save(folder, projectId, canvasRevision(document), waiting)).version).toBe(3)
+    expect((await store.save(folder, projectId, canvasRevision(waiting), empty)).version).toBe(1)
+  })
+
+  it('bounds registration and retry tracking to unique known identifiers', () => {
+    const turnId = randomUUID()
+    const ticket = { turnId, retryOutputId: randomUUID() }
+    expect(isCanvasBoardDocument({ ...empty, pendingTurns: [ticket] })).toBe(true)
+    for (const pendingTurns of [[], new Array(1), [ticket, ticket], [{ turnId: 'bad' }], [{ turnId, extra: 1 }], [{ turnId, retryOutputId: 'bad' }], Array.from({ length: maximumCanvasNodes + 1 }, () => ({ turnId: randomUUID() }))]) {
+      expect(isCanvasBoardDocument({ ...empty, pendingTurns })).toBe(false)
+    }
+    const valid = (promptDraft: unknown) => isCanvasBoardDocument({ ...empty, promptDraft })
+    expect(valid({ text: '四张', remainingOutputIds: Array.from({ length: 4 }, () => randomUUID()) })).toBe(true)
+    expect(valid({ text: '两张', turnId, remainingOutputIds: [randomUUID()] })).toBe(false)
+    for (const remainingOutputIds of [[], new Array(1), ['bad'], [turnId, turnId], Array.from({ length: 5 }, () => randomUUID())]) {
+      expect(valid({ text: '两张', remainingOutputIds })).toBe(false)
+    }
+  })
+
   it('refuses to save over a newer copy and leaves that copy alone', async () => {
     const { folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', empty)
