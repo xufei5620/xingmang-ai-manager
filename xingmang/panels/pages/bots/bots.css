@@ -71,6 +71,8 @@ button.bots-perch:hover { transform: scale(1.05); }
 
 /* 全部 Bot */
 .bots-overview { padding-bottom: 28px; }
+/* 按钮底边 52px，飞起 26px，最高再上移 9px，给旋转和悬停放大留 10px。 */
+.bots-overview .bots-scene-stage { margin-top: max(0px, 97px - var(--bots-flight-top, 97px)); }
 .bots-create { position: absolute; right: 150px; top: 16px; z-index: 3; }
 [data-platform='macos'] .bots-create { right: 24px; }
 .bots-lists { display: flex; align-items: flex-start; gap: 20px; padding: 22px 24px 0; }
