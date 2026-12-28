@@ -116,6 +116,9 @@ describe('order mapping', () => {
   it('leaves an amount blank when nobody said which currency it is', () => {
     expect(toOrderRecord(order, 'xm', [], null)).toMatchObject({ amount: 18, currency: 'CNY' })
     expect(toOrderRecord({ ...order, paymentMethod: 'stripe', paymentProvider: 'stripe' }, 'xm', [], null).amount).toBeNull()
+    const paid = { newBalance: null, plan: null, today: '2026-12-20' } as const
+    expect(toPaymentRecord({ ...payment, bonusUsd: 2 }, paid).purpose).toMatchObject({ credited: 20, bonus: 2 })
+    expect(toPaymentRecord(payment, paid).purpose).not.toHaveProperty('bonus')
     expect(toPaymentRecord({ ...payment, payable: { amount: 18, currency: 'EUR' } }, { newBalance: null, plan: null, today: '2026-12-20' }).payable).toBeNull()
     expect(toPaymentRecord({ ...payment, payable: { amount: 10, currency: 'usd' } }, { newBalance: null, plan: null, today: '2026-12-20' })).toMatchObject({ payable: 10, payableCurrency: 'USD' })
   })

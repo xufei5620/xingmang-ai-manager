@@ -398,13 +398,16 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       const priced = lease.siteId === 'xm' || (method.currency === 'CNY' && info.creditMultiplier !== undefined
         && parsed.amount < (info.creditUnknownFrom ?? Infinity))
       const quoted = price && priced ? { amount: price.payableAmount, currency: 'CNY' } : null
+      // 扫码页和付款弹窗说的到账、赠送是同一份。
+      const receipt = resolveTopupReceipt(parsed.amount, method.type, info)
       return openOrder(lease, attempt, checkout, {
         kind: 'topup', methodType: method.type, methodName: method.name,
         payable: checkoutPayable(checkout),
         topupAmount: parsed.amount,
         creditedUsd: parsed.amount >= (info.creditUnknownFrom ?? Infinity) ? null : info.creditMultiplier === undefined ? parsed.amount : Math.round(parsed.amount * info.creditMultiplier * 100) / 100,
+        ...(receipt.bonusUsd !== undefined && { bonusUsd: receipt.bonusUsd }),
         planId: null, planTitle: null,
-      }, quoted, () => openTopupCheckout(checkout, paymentWindow, options.parent?.(), resolveTopupReceipt(parsed.amount, method.type, info)))
+      }, quoted, () => openTopupCheckout(checkout, paymentWindow, options.parent?.(), receipt))
     }, true),
     closePaymentWindow,
     listTopupOrders: (query?: unknown) => run(async lease => {

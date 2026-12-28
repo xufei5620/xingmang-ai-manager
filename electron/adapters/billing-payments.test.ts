@@ -671,6 +671,29 @@ describe('billing payments', () => {
     f.adapter.dispose()
   })
 
+  it('says how much of the arrived amount is a gift, also after a restart', async () => {
+    const store = memoryStore()
+    const f = fixture(store)
+    Object.assign(f.info, { discounts: { 10: 0.8 } })
+    await f.pay()
+    expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { creditedUsd: 10, bonusUsd: 2 } })
+    f.adapter.dispose()
+    const after = fixture(store)
+    expect(await after.payments.getCurrent()).toMatchObject({ ok: true, data: { tradeNo: 'order-1', creditedUsd: 10, bonusUsd: 2 } })
+    after.adapter.dispose()
+  })
+
+  it('leaves the gift out when there is none or the arrived amount is not known', async () => {
+    for (const change of [{}, { creditMultiplier: 2, creditUnknownFrom: 10 }]) {
+      const f = fixture()
+      Object.assign(f.info, change)
+      await f.pay()
+      const current = await f.payments.getCurrent()
+      expect(current.ok && current.data).not.toHaveProperty('bonusUsd')
+      f.adapter.dispose()
+    }
+  })
+
   it('refuses a second order while the first has no result, until the customer has seen it', async () => {
     const f = fixture()
     await f.pay()
@@ -1298,6 +1321,19 @@ describe('billing payment store', () => {
     await store.write(mine, [])
     expect(fs.readdirSync(path.join(root, 'payments'))).toEqual([])
     await expect(store.read({ siteId: 'xm', userId: 0 })).rejects.toThrow()
+  })
+
+  it('reads records written before gifts were kept, and drops a gift that cannot be true instead of the order', async () => {
+    const store = createBillingPaymentStore(path.join(root, 'payments'))
+    const mine = { siteId: 'xm', userId: 3 } as const
+    await store.write(mine, [payment, { ...payment, tradeNo: 'order-2', bonusUsd: 2 }])
+    expect(await store.read(mine)).toEqual([payment, { ...payment, tradeNo: 'order-2', bonusUsd: 2 }])
+    for (const bonusUsd of [10, 11, 0, -1, '2', null]) {
+      await store.write(mine, [{ ...payment, bonusUsd } as StoredPayment])
+      expect(await store.read(mine)).toEqual([payment])
+    }
+    await store.write(mine, [{ ...payment, creditedUsd: null, bonusUsd: 2 }])
+    expect(await store.read(mine)).toEqual([{ ...payment, creditedUsd: null }])
   })
 
   it('retains the unopened checkout and the earlier receipt in the account file without saving the form', async () => {

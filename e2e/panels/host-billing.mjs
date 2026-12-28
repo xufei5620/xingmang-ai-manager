@@ -94,7 +94,7 @@ function installFakeBridge() {
             return fail('BACKEND_GUARD_BLOCKED', '请先核对这笔订单')
           }
           const held = setup.confirmation ? { stage: 'unconfirmed', confirmation: setup.confirmation } : {}
-          setPayment(newPayment({ kind: 'topup', payable: setup.orderPrice ?? { amount: window.fakeHost.price ?? amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount, ...held }))
+          setPayment(newPayment({ kind: 'topup', payable: setup.orderPrice ?? { amount: window.fakeHost.price ?? amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount, ...(setup.gifts?.[amount] && { bonusUsd: setup.gifts[amount] }), ...held }))
           if (setup.confirmation) return fail('BACKEND_GUARD_BLOCKED', '请先核对这笔订单')
           return ok({ opened: true, tradeNo: payment.tradeNo })
         }),
@@ -483,6 +483,18 @@ export default function register({ check, open, visit }) {
     await answerQuote(page, 18)
     await payDialog(page).getByRole('button', { name: '完成' }).click()
     assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  check('the payment window says how much of the recharge is a gift, from waiting until it arrived', async (page) => {
+    await openRecharge(page, { offer: { discounts: { 60: 0.8 } }, gifts: { 60: 12 } })
+    await option(page, '$60').click()
+    await settings(page).getByRole('button', { name: '立即支付 ¥54' }).click()
+    await payDialog(page).waitFor()
+    assert.match(await payDialog(page).innerText(), /等待支付宝付款[\s\S]*¥54\.00[\s\S]*到账 \$60\.00，含赠送 \$12\.00/)
+    await push(page, { stage: 'success' })
+    await payDialog(page).getByText('已到账 $60.00，含赠送 $12.00').waitFor()
+    // 金额加上赠送比原来长，最窄的弹窗里也要写得全。
+    assert.equal(await payDialog(page).evaluate((dialog) => [...dialog.querySelectorAll('*')].every((element) => element.scrollWidth <= element.clientWidth + 1 || getComputedStyle(element).display === 'inline')), true)
   })
 
   check('recharge shows what the account offers and places exactly one order for a double click', async (page) => {

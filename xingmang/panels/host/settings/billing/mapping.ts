@@ -115,7 +115,7 @@ export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, to
     // 用余额买的没有订单号，手上那个只是主进程用来认的。
     tradeNo: payment.methodType === 'balance' ? null : payment.tradeNo,
     purpose: payment.kind === 'topup'
-      ? { kind: 'topup', credited: payment.creditedUsd, currency: accountCurrency, newBalance }
+      ? { kind: 'topup', credited: payment.creditedUsd, ...(payment.bonusUsd !== undefined && { bonus: payment.bonusUsd }), currency: accountCurrency, newBalance }
       : {
           kind: 'subscription',
           planTitle: payment.planTitle ?? plan?.title ?? paymentPurposeFallback,
