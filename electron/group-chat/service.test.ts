@@ -705,6 +705,57 @@ describe('versions', () => {
     expect(port.sends).toHaveLength(1)
   })
 
+  it('uses the full question that produced each version even when the first turn had no file', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '先来讨论一下')
+    await untilStates(groupId, { codex: 'ready' })
+    const first = '第一版\n' + '甲'.repeat(230) + '保留第一版的结尾'
+    const second = '下一版\n' + '乙'.repeat(230) + '保留这一次的结尾'
+    for (const text of [first, second]) {
+      await followUp(groupId, text, ['codex'])
+      port.finish('codex', { 'text.txt': text })
+      await untilStates(groupId, { codex: 'ready' })
+    }
+    await reopen(groupId)
+    expect((await view(groupId)).members[0].versions.map(({ request }) => request)).toEqual([first, second])
+    const record = JSON.parse(fs.readFileSync(path.join(root, 'data', 'xm-7', groupId, 'group.json'), 'utf8'))
+    expect(record.members[0].versions).toMatchObject([{ round: 2 }, { round: 3 }])
+  })
+
+  it('replaces a failed fragment on a fresh retry instead of appending it to the new reply', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.emit(port.last('codex'), { type: 'text', delta: '这次失败了' })
+    port.emit(port.last('codex'), { type: 'failed', hasProgress: false, failure: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } })
+    await untilStates(groupId, { codex: 'failed' })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '这次失败了' })
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(2))
+    port.finish('codex', {}, '新的回复')
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].answer).toBe('新的回复')
+    await reopen(groupId)
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '新的回复' })
+  })
+
+  it('keeps a chat layout when only a member without an answer is asked again', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
+    port.finish('codex', {}, '')
+    port.emit(port.last('claude'), { type: 'stopped', hasProgress: false })
+    expect((await untilStates(groupId, { codex: 'ready', claude: 'stopped' })).presentation).toBe('answers')
+    await followUp(groupId, '接着问', ['claude'])
+    expect((await view(groupId)).presentation).toBe('answers')
+  })
+
+  it('keeps an empty answer distinct from an unreadable one after another round and a restart', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '')
+    await untilStates(groupId, { codex: 'ready' })
+    await followUp(groupId, '下一句', ['codex'])
+    port.finish('codex', {}, '新回复')
+    await untilStates(groupId, { codex: 'ready' })
+    await reopen(groupId)
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '' })
+  })
+
   it('keeps every question with the answers it got, also after a restart', async () => {
     const { groupId } = await startRunning({ providerIds: ['dsh', 'codex'], folder: { kind: 'none' } })
     port.finish('dsh', {}, '一甲')

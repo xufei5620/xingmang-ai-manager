@@ -251,6 +251,7 @@ type Destination = { readonly kind: 'folder'; readonly folderId: string } | { re
 
 interface TurnRequest {
   readonly lease: GroupChatLease
+  readonly appendAnswer?: boolean
   readonly clientRequestId: string
   readonly prompt: string
   readonly attachments: readonly ChatMessageAttachmentInput[]
@@ -843,7 +844,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     })
   }
 
-  function viewMember(member: StoredMember, live: LiveMember): GroupChatMemberView {
+  function viewMember(member: StoredMember, live: LiveMember, rounds: readonly StoredRound[]): GroupChatMemberView {
     // 部分回复也可能没存上。只暂时盖住状态，补存后仍然能区分「停止」和「重试」。
     const pending = member.pendingAnswerDigest !== undefined && !busyStates.has(member.state)
     return {
@@ -853,7 +854,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       state: pending ? 'failed' : member.state,
       preparePercent: live.preparePercent,
       activity: live.activity,
-      versions: [...member.versions],
+      versions: member.versions.map(({ round, ...version }) => round && round > 1
+        ? { ...version, request: rounds[round - 1]?.text ?? version.request }
+        : version),
       currentVersion: member.currentVersion,
       answer: live.answer,
       failure: pending ? groupChatFailure(unsavedAnswerError()) : member.failure,
@@ -872,6 +875,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const working = record.members.some((member) => busyStates.has(member.state))
     // 前几轮就只回了话的，接着问的时候还按聊天排，不先换成空卡片。
     const answered = rounds.some(({ members }) => members.some(({ end }) => end === 'ready'))
+      || record.members.some((member) => member.state === 'ready' && (member.round ?? 1) < rounds.length)
     const answersOnly = record.members.every((member) => member.versions.length === 0)
       && (record.folderKind === 'none' || answered || (!working && record.members.some((member) => member.state === 'ready')))
     return {
@@ -886,7 +890,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       omitted: record.omitted,
       secretFilesIncluded: record.includeSecretFiles,
       presentation: answersOnly ? 'answers' : 'versions',
-      members: record.members.map((member) => viewMember(member, liveOf(group, member))),
+      members: record.members.map((member) => viewMember(member, liveOf(group, member), rounds)),
       adoption: adoption ? { providerId: adoption.providerId, version: adoption.version } : null,
       unrestoredFiles: group.unrestored,
       unrestoredReason: notice?.reason ?? null,
@@ -1152,12 +1156,13 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     live.keeping = live.keeping.then(async () => {
       if (!live.answerUnsaved || live.answer !== added || member.round !== round) return
       try {
-        const said = await scope.store.readAnswer(groupId, providerId, round)
-        const text = (said === null ? added : `${said}\n\n${added}`).slice(0, maximumAnswerLength)
+        const said = member.appendAnswer ? await scope.store.readAnswer(groupId, providerId, round) : null
+        const text = (said && added ? `${said}\n\n${added}` : said || added).slice(0, maximumAnswerLength)
         await scope.store.writeAnswer(groupId, providerId, round, text)
         live.answer = text
         live.answerUnsaved = false
         delete member.pendingAnswerDigest
+        delete member.appendAnswer
       } catch (error) {
         log('save-answer', error)
         member.pendingAnswerDigest = digestOf(added)
@@ -1214,6 +1219,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }
 
   function prepareTurnRecord(member: StoredMember, turn: TurnRequest): void {
+    if (turn.appendAnswer) member.appendAnswer = true
+    else delete member.appendAnswer
     member.state = 'preparing'
     member.failure = null
     delete member.finishedAt
@@ -1385,6 +1392,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }
     member.versions.push({
       number,
+      round: member.round ?? 1,
       request: previous ? member.lastRequest : null,
       createdAt: now().toISOString(),
       ...countDelta(base, delta),
@@ -2096,6 +2104,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         const repeats = unconfirmed || !member.hasProgress
         beginTurn(scope, group, member, {
           lease,
+          appendAnswer: !repeats,
           clientRequestId: input.clientRequestId,
           prompt: unconfirmed ? buildUnconfirmedPrompt(member.lastPrompt) : repeats ? member.lastPrompt : continuePrompt,
           attachments: repeats ? member.lastAttachments : [],

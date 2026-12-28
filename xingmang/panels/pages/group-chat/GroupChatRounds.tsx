@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import type { GroupChatMemberState, GroupChatMemberView, GroupChatRoundView, GroupChatView } from '../../../core/group-chat-contract'
 import { Button, IconButton } from '../../ui/controls'
 import { PendingTag } from '../../ui/marks'
@@ -8,10 +8,33 @@ import { UserBubble } from '../conversation/Bubbles'
 import { describeUnfinished, isBusy, logoOf, needsRoundRead } from './group-chat-state'
 import type { GroupChatPageProps } from './types'
 
+export interface ReadingPosition {
+  rounds: number
+  number: number
+  offset: number
+  height: number
+}
+
+/** 重读前面几轮时高度会变。记住屏幕上第一轮和它离上沿的距离，不依赖前面的高度。 */
+function readingPosition(view: HTMLDivElement): ReadingPosition | undefined {
+  const rows = view.querySelectorAll('.group-chat-round')
+  const top = view.getBoundingClientRect().top
+  let first = 0
+  let last = rows.length - 1
+  while (first < last) {
+    const middle = Math.floor((first + last) / 2)
+    if (rows[middle].getBoundingClientRect().bottom <= top) first = middle + 1
+    else last = middle
+  }
+  const row = rows[first]?.getBoundingClientRect()
+  return row && { rounds: rows.length, number: first + 1, offset: row.top - top, height: row.height }
+}
+
 interface GroupChatRoundsProps {
   group: GroupChatView
   /** 上面盖着全屏预览。 */
   covered: boolean
+  positions: RefObject<Map<string, ReadingPosition>>
   answersOf: GroupChatPageProps['answersOf']
   onCopy(text: string): void
   onStop(providerId: string): void
@@ -92,17 +115,24 @@ function LatestAnswer({ member, onCopy, onStop, onResume, onShowRequest }: { mem
 }
 
 /** 从第一句到最近一句，每一轮的问和答都在，往上翻就能看到。 */
-export function GroupChatRounds({ group, covered, answersOf, onCopy, onStop, onResume, onShowRequest }: GroupChatRoundsProps) {
+export function GroupChatRounds({ group, covered, positions, answersOf, onCopy, onStop, onResume, onShowRequest }: GroupChatRoundsProps) {
   const { groupId, rounds, members } = group
   const view = useRef<HTMLDivElement>(null)
-  const latest = useRef<HTMLDivElement>(null)
+  const target = useRef<HTMLDivElement>(null)
+  const [saved] = useState(() => positions.current.get(groupId))
+  const returning = saved?.rounds === rounds.length ? saved : undefined
   const byId = new Map(members.map((member) => [member.providerId, member]))
 
-  // 只在打开或新问了一句时定位。旧回复分批读回来时让浏览器保持阅读位置。
+  // 只在打开或新问了一句时定位。无论是切到成品还是切到别的群，都在内容卸载前记住阅读位置。
   useLayoutEffect(() => {
-    const [element, last] = [view.current, latest.current]
-    if (element && last && rounds.length > 1) element.scrollTop += last.getBoundingClientRect().top - element.getBoundingClientRect().top - 14
-  }, [rounds.length])
+    const [element, row] = [view.current, target.current]
+    if (!element) return
+    if (row && (returning || rounds.length > 1)) element.scrollTop += row.getBoundingClientRect().top - element.getBoundingClientRect().top - (returning?.offset ?? 14)
+    return () => {
+      const position = readingPosition(element)
+      if (position) positions.current.set(groupId, position)
+    }
+  }, [groupId, positions, returning, rounds.length])
 
   function drawRound(round: GroupChatRoundView) {
     const earlier = round.members.filter(({ providerId }) => {
@@ -111,8 +141,10 @@ export function GroupChatRounds({ group, covered, answersOf, onCopy, onStop, onR
     })
     const texts = earlier.length > 0 ? answersOf(groupId, round.number) : undefined
     const failed = earlier.some(({ providerId }) => texts?.[providerId] === null)
+    // 只给正在重读的那一轮占位，否则长回复还没回来时，浏览器会把滚动距离截短。
+    const reserve = returning?.number === round.number && earlier.length > 0 && !texts
     return (
-      <div key={round.number} ref={round.number === rounds.length ? latest : undefined} className="group-chat-round" role="group" aria-label={`第 ${round.number} 轮`}>
+      <div key={round.number} ref={round.number === (returning?.number ?? rounds.length) ? target : undefined} className="group-chat-round" style={reserve ? { minHeight: returning.height } : undefined} role="group" aria-label={`第 ${round.number} 轮`}>
         <UserBubble text={round.text} attachments={round.attachments.map(({ name, kind }, index) => ({ key: `${index}`, icon: kind === 'image' ? 'image' : 'paperclip', name }))} />
         {round.members.map(({ providerId, end }) => {
           const member = byId.get(providerId)

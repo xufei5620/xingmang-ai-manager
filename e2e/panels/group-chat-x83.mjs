@@ -122,4 +122,50 @@ export default function register({ check, open }) {
     await last.getByRole('button', { name: '停止 DeepSeek' }).waitFor()
     assert.deepEqual(await page.evaluate(() => window.groupHistory.calls.stops), [[id, 'codex']])
   })
+
+  check('an adopted group restores its reading position and sends unmodified code to the selected members', async (page) => {
+    await showHistory(page, 'adopted')
+    const id = await page.evaluate(() => window.groupHistory.groupId)
+    const sent = () => page.evaluate(() => window.groupHistory.calls.sent)
+    const picker = page.getByRole('group', { name: '选择 AI' })
+    const view = page.locator('.group-chat-answers .xm-scroll-view')
+    const input = page.locator('.group-chat-composer textarea')
+    await page.getByPlaceholder('继续让 Codex 修改').waitFor()
+    await page.locator('.group-chat-bar').getByRole('radio', { name: '手机' }).click()
+    await page.getByRole('radio', { name: '全部问答' }).click()
+    await picker.getByRole('checkbox', { name: 'Codex', checked: true }).click()
+    await view.evaluate((element) => { element.scrollTop = 93 })
+    await page.getByRole('button', { name: '市集海报', exact: true }).click()
+    await page.getByRole('heading', { name: '市集海报' }).waitFor()
+    assert.equal(await picker.count(), 0)
+    await page.getByRole('button', { name: '花店官网', exact: true }).click()
+    await page.getByRole('radio', { name: '全部问答', checked: true }).waitFor()
+    assert.equal(await view.evaluate((element) => element.scrollTop), 93)
+    assert.equal(await picker.getByRole('checkbox', { checked: true }).count(), 2)
+    assert.equal(await picker.getByRole('checkbox', { name: 'Codex', checked: false }).count(), 1)
+
+    const code = '  if (ready) {\n    draw()\n  }\n'
+    await input.fill(code)
+    await input.press('ControlOrMeta+a')
+    await input.press('ControlOrMeta+x')
+    assert.equal(await input.inputValue(), '')
+    await input.press('ControlOrMeta+v')
+    assert.equal(await input.inputValue(), code)
+    await input.press('Shift+Enter')
+    assert.equal(await input.inputValue(), code + '\n')
+    await input.evaluate((element) => {
+      for (const ime of [{ isComposing: true, keyCode: 13 }, { isComposing: false, keyCode: 229 }]) {
+        element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ...ime, bubbles: true, cancelable: true }))
+      }
+    })
+    assert.deepEqual(await sent(), [])
+    await input.press('Enter')
+    const first = { id, text: code + '\n', providerIds: ['dsh', 'claude'] }
+    assert.deepEqual(await sent(), [first])
+    await page.getByRole('radio', { name: '成品' }).click()
+    await page.locator('.group-chat-bar').getByRole('radio', { name: '手机', checked: true }).waitFor()
+    await page.getByPlaceholder('继续让 Codex 修改').fill('再改一版')
+    await input.press('Enter')
+    assert.deepEqual(await sent(), [first, { id, text: '再改一版', providerIds: ['codex'] }])
+  })
 }

@@ -4,6 +4,7 @@ import { emptyFollowUpDraft, groupChatFixtures, groupChatMembers, groupChatProje
 import { allFeatures } from '../../fixtures/open-features'
 import { UndoReport } from './GroupChatDialogs'
 import { GroupChatPage } from './GroupChatPage'
+import { GroupChatRounds } from './GroupChatRounds'
 import type { GroupChatActions, GroupChatFollowUpDraft, GroupChatPageProps } from './types'
 
 function doNothing() {}
@@ -110,6 +111,20 @@ describe('GroupChatPage', () => {
     expect(last).toContain('data-provider="codex" data-latest="true"')
   })
 
+  it('reserves the saved space for a returning group only while its earlier replies are loading', () => {
+    const [group] = groupChatUndrawnFixtures.rounds.groups
+    const saved = { rounds: 3, number: 1, offset: -675, height: 790 }
+    const render = (groupId: string, rounds = saved.rounds, number = saved.number) => renderToStaticMarkup(
+      <GroupChatRounds group={group} covered={false} positions={{ current: new Map([[groupId, { ...saved, rounds, number }]]) }}
+        answersOf={(_id, round) => round === 1 ? undefined : sampleRoundTexts[round]}
+        onCopy={doNothing} onStop={doNothing} onResume={doNothing} onShowRequest={doNothing} />,
+    )
+    expect(render(group.groupId).match(/min-height:790px/g)).toHaveLength(1)
+    expect(render(group.groupId, 3, 2)).not.toContain('min-height:')
+    expect(render('other')).not.toContain('min-height:')
+    expect(render(group.groupId, 2)).not.toContain('min-height:')
+  })
+
   it('writes the question that the versions shown were made for, and offers the earlier ones', () => {
     const html = draw(groupChatUndrawnFixtures.versionRounds)
     expect(html).toContain('<span class="group-chat-request" title="再写一句适合发朋友圈的">')
@@ -182,7 +197,32 @@ describe('GroupChatPage', () => {
   it('shows what is attached to a follow-up, and keeps the words the page was given', () => {
     const html = draw(groupChatFixtures.done, { text: '换成蓝色', attachments: [{ id: 'one', name: '门头.jpg', icon: 'image' }] })
     expect(html).toContain('aria-label="移除 门头.jpg"')
-    expect(html).toContain('value="换成蓝色"')
+    expect(html).toMatch(/<textarea\b[^>]*>换成蓝色<\/textarea>/)
+    expect(draw(groupChatFixtures.done, { text: '换成蓝色\n  保留留白\n', attachments: [] })).toMatch(/<textarea\b[^>]*>换成蓝色\n  保留留白\n<\/textarea>/)
+  })
+
+  it('limits the follow-up to an adopted member only while showing the featured version', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const adopted = { ...group, adoption: { providerId: 'codex', version: 2 } }
+    const featured = draw({ ...rest, groups: [adopted] })
+    expect(featured).toContain('继续让 Codex 修改')
+    expect(featured).not.toContain('aria-label="选择 AI"')
+    const answers = draw({ ...rest, groups: [{ ...adopted, presentation: 'answers' }] })
+    expect(answers).toContain('aria-label="选择 AI"')
+    expect(answers).toContain('3 个 AI 分别计费')
+    expect(answers).not.toContain('继续让 Codex 修改')
+    expect(draw(groupChatUndrawnFixtures.versionRounds)).toContain('aria-label="选择 AI"')
+  })
+
+  it('distinguishes an empty reply from an unreadable one on an answer-only version card', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.mixed
+    const drawCard = (answer: string | null) => card(draw({ ...rest, groups: [{ ...group, members: group.members.map((member) => member.providerId === 'dsh' ? { ...member, answer } : member) }] }), 'DeepSeek')
+    const empty = drawCard('')
+    expect(empty).toContain('没有文字回复')
+    expect(empty).not.toMatch(/未读取到回复|复制/)
+    const failed = drawCard(null)
+    expect(failed).toContain('未读取到回复')
+    expect(failed).not.toMatch(/没有文字回复|复制/)
   })
 
   it('bills only the members that will really be asked', () => {

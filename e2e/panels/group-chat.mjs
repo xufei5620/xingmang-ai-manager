@@ -125,7 +125,7 @@ export default function register({ check, open }) {
   check('keeps every character of a long paste, and passes a pasted picture on instead of ignoring it', async (page) => {
     for (const [scenario, label] of [['1新建', '输入你的需求'], ['5已完成', null]]) {
       await openGroupChat(scenario)
-      const box = label ? page.getByLabel(label) : page.locator('.group-chat-composer input')
+      const box = label ? page.getByLabel(label) : page.locator('.group-chat-composer textarea')
       await box.fill('测'.repeat(5000))
       await box.press('ControlOrMeta+a')
       await box.press('ControlOrMeta+x')
@@ -309,7 +309,7 @@ export default function register({ check, open }) {
       document.body.append(place)
       ReactDom.createRoot(place).render(React.createElement(Host))
     })
-    const input = page.locator('#follow-up input')
+    const input = page.locator('#follow-up textarea')
     const press = page.locator('#follow-up .composer-send')
     const read = () => page.evaluate(() => window.followUp)
     async function clickTwice() {
