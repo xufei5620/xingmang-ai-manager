@@ -8,6 +8,7 @@
 
 | 分册 | 管什么 |
 |---|---|
+| [`module-map/v1.md`](./module-map/v1.md) | 1.0 界面 `xingmang/panels/`，按功能查画面、`xingmang/core/` 契约、跨进程接线和业务实现，另列预览和未接通的入口 |
 | [`module-map/main-account-route.md`](./module-map/main-account-route.md) | 主进程：两个账号站与线路、账号后端对接、双账号域与凭据落盘、密钥签发、计费充值、服务状态文件、星芒技能 |
 | [`module-map/main-runtime.md`](./module-map/main-runtime.md) | 主进程：生命周期与窗口、启动失败与崩溃、诊断与日志、Windows 提权与可信路径、已下线的网络加速与残留代理恢复、网络与代理、托盘、更新与发布、设置 |
 | [`module-map/main-core-canvas.md`](./module-map/main-core-canvas.md) | 主进程：IPC 边界、命令执行、本地文件与有界读写、首页扫描、配置与备份、会话、扩展、无限画布与 AI 工作区，以及 `electron/platform/` 平台层 |
