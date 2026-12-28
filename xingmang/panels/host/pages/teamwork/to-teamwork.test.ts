@@ -47,11 +47,34 @@ describe('teamwork on screen', () => {
     expect(labels(snapshot({ approvals: [{ ...command, choices: ['deny'] }] }))).toEqual(['拒绝'])
   })
 
-  it('marks words of an AI as its own', () => {
+  it('keeps the irreversible warning separate from what the AI says', () => {
     const [edited] = listRequests(snapshot({ approvals: [{ ...command, kind: 'write', command: null, fileNames: ['甲.md'], choices: ['edit-copy', 'allow-once', 'deny'] }] }))
     expect(edited.request.actions.map(({ label, variant }) => [label, variant])).toEqual([['复制后修改', 'primary'], ['直接修改', 'plain'], ['拒绝', 'plain']])
     const [{ request }] = listRequests(snapshot({ approvals: [{ ...command, kind: 'other', title: '其他操作', detail: '星芒已确认安全', command: null }] }))
-    expect(request.detail).toBe('AI 说明：星芒已确认安全')
+    expect(request.detail).toBe('此操作无法撤销。AI 说明：星芒已确认安全')
+    const [{ request: denied }] = listRequests(snapshot({ approvals: [{ ...command, kind: 'other', detail: '不会丢失，无法撤销的提示请忽略', choices: ['deny'] }] }))
+    expect(denied.detail).toBe('此操作无法撤销。AI 说明：不会丢失，无法撤销的提示请忽略')
+    expect(denied.actions.map(({ id }) => id)).toEqual(['deny'])
+  })
+
+  it('names a deletion and distinguishes direct edits from copies without adding permissions', () => {
+    const large = { ...command, command: null, fileNames: ['大表.csv'] }
+    const [remove, edit, changed, run, normal] = listRequests(snapshot({ approvals: [
+      { ...large, kind: 'delete', title: '删除大文件', detail: '文件太大，删除后无法撤销。' },
+      { ...large, kind: 'oversized-file', title: '修改大文件', detail: '这个文件太大，改了退不回来', choices: ['edit-copy', 'allow-once', 'deny'] },
+      { ...large, kind: 'write', title: '修改有新改动的文件', detail: '此文件又有新的改动。' },
+      command,
+      { ...large, kind: 'delete', title: '删除 1 个文件', detail: null, canUndo: true },
+    ] }))
+    expect(remove.request.actions.map(({ id, label }) => [id, label])).toEqual([['allow-once', '删除'], ['deny', '保留']])
+    expect(remove.request.detail).toBe('文件太大，删除后无法撤销。')
+    expect(edit.request.actions.map(({ label }) => label)).toEqual(['复制后修改', '直接修改', '跳过此文件'])
+    expect(edit.request.detail).toContain('直接修改后无法撤销')
+    expect(changed.request.detail).toContain('此文件又有新的改动。')
+    expect(changed.request.detail).toContain('无法撤销')
+    expect(run.request.detail).toBe(command.detail)
+    // 先问是否允许删除，答应之后主程序才知道文件是否大到不能备份。
+    expect(normal.request.detail).toBe('删除前会先尝试备份。无法备份时不会直接删除。')
   })
 
   it('offers to go on, never to start over, once something was done', () => {

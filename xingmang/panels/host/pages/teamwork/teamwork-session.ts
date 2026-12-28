@@ -31,7 +31,12 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
   function showSnapshot(next: TeamworkSnapshot): void {
     if (!open || next.conversationId !== conversationId) return
     // 回复和事件谁先到都不一定，旧的不能盖掉新的。
-    store.setState((current) => current.snapshot && current.snapshot.teamworkId === next.teamworkId && current.snapshot.revision > next.revision ? current : { ...current, status: 'ready', snapshot: next })
+    store.setState((current) => {
+      const previous = current.snapshot
+      if (previous?.teamworkId === next.teamworkId && previous.revision > next.revision) return current
+      const resumed = previous?.status === 'stopped' && next.status !== 'stopped'
+      return { ...current, status: 'ready', snapshot: next, preview: resumed ? null : current.preview }
+    })
   }
 
   function showRollback(next: TaskRollbackSnapshot): void {
@@ -61,11 +66,13 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
   }
 
   async function readRollback(): Promise<void> {
-    const taskId = store.getState().snapshot?.teamworkId
+    const { snapshot, rollback } = store.getState()
+    const taskId = snapshot?.teamworkId
     if (taskId === undefined) return
     // 还没动过文件时没有这一份，不用告诉客户。
     const reply = await taskRollback.getTaskSnapshot({ taskId }).catch(() => undefined)
-    if (reply?.ok) showRollback(reply.data)
+    // 停止时推来的文件清单不能被还在进行中的那次读取盖掉。
+    if (reply?.ok && store.getState().rollback === rollback) showRollback(reply.data)
   }
 
   async function read(): Promise<void> {
@@ -131,9 +138,16 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
 
     async openUndo(): Promise<void> {
       await once('undo', async () => {
-        const taskId = store.getState().snapshot?.teamworkId
-        const preview = taskId !== undefined && await look(() => taskRollback.previewRollback({ taskId, scope: 'whole-task' }))
-        if (preview) store.setState((current) => ({ ...current, preview }))
+        const { snapshot } = store.getState()
+        if (!snapshot) return
+        const preview = await look(() => taskRollback.previewRollback({ taskId: snapshot.teamworkId, scope: 'whole-task' }))
+        if (!preview) return
+        // 等预览时客户可能已经继续，甚至又停了一次。
+        store.setState((current) => {
+          if (current.snapshot?.teamworkId !== snapshot.teamworkId) return current
+          if (snapshot.status === 'stopped' && current.snapshot.revision !== snapshot.revision) return current
+          return { ...current, preview }
+        })
       })
     },
 

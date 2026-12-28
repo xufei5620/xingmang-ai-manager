@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { TaskRollbackDomainEvent } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackDomainEvent, TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkEvent, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { createTeamworkSession, type TeamworkDomains } from './teamwork-session'
 
@@ -78,6 +78,47 @@ describe('teamwork page session', () => {
     expect(await f.session.act('resume', async () => { revision = 5; throw new Error('gone') })).toBe(false)
     expect(f.notify).toHaveBeenCalledExactlyOnceWith('未能确认是否已完成，请以页面显示为准')
     expect(f.session.getState().snapshot?.revision).toBe(5)
+  })
+
+  it('keeps the stopped task changes when the initial read arrives after the stop event', async () => {
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const f = await fixture({}, {
+      getTaskSnapshot: async () => {
+        await pending
+        return { ok: true, data: { taskId: 't', taskStatus: 'running', changedFileCount: 0 } as TaskRollbackSnapshot }
+      },
+    })
+    const stopped = { taskId: 't', taskStatus: 'interrupted', changedFileCount: 1 } as TaskRollbackSnapshot
+    for (const receive of f.undoListeners) receive({ type: 'task-updated', sessionRevision: 1, snapshot: stopped })
+    f.emit(snapshot(3, { status: 'stopped' }))
+    release()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(f.session.getState().rollback).toEqual(stopped)
+    f.stop()
+  })
+
+  it('does not open a late undo preview after the stopped team has resumed', async () => {
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const previewRollback = vi.fn<TeamworkDomains['taskRollback']['previewRollback']>(async () => {
+      await pending
+      return { ok: true, data: { taskId: 't', previewId: 'p' } as TaskRollbackPreviewResult }
+    })
+    const f = await fixture({}, { previewRollback })
+    f.emit(snapshot(3, { status: 'stopped' }))
+    const opening = f.session.openUndo()
+    expect(previewRollback).toHaveBeenCalledExactlyOnceWith({ taskId: 't', scope: 'whole-task' })
+    f.emit(snapshot(4))
+    release()
+    await opening
+    expect(f.session.getState().preview).toBeNull()
+    f.emit(snapshot(5, { status: 'stopped' }))
+    await f.session.openUndo()
+    expect(f.session.getState().preview?.previewId).toBe('p')
+    f.emit(snapshot(6))
+    expect(f.session.getState().preview).toBeNull()
+    f.stop()
   })
 
   it('undoes exactly what was chosen from the list on screen', async () => {
