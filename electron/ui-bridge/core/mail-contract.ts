@@ -229,8 +229,10 @@ export interface MailReport {
   readonly phase: MailRunPhase | null
   /** 收到的总数，等于 `items` 加上 `filtered` 各项。 */
   readonly receivedCount: number
-  /** 超过一次能读的封数、或者一分钟内没收完的。再点“立即更新”会接着收。 */
+  /** 本次还没收到的总数，包括没读懂的邮件。再点“立即更新”会接着收。 */
   readonly skippedCount: number
+  /** 未处理的邮件中，收信日期待确认的数量。不能算作新邮件。 */
+  readonly undatedCount?: number
   readonly items: readonly MailItem[]
   readonly filtered: MailFilteredCounts
   readonly failedMailboxIds: readonly string[]
@@ -282,6 +284,10 @@ export interface MailAppState {
   /** 客户点过“同意并开始”才会定时整理。 */
   readonly enabled: boolean
   readonly nextRunAt: string | null
+  /** 交接记录暂时无法核对时，说明手动整理的扣费风险。 */
+  readonly historyNotice?: string
+  /** 邮箱已断开，仍有本机文件需要清理。重新读取时重试，不妨碍使用其他邮箱。 */
+  readonly cleanupNotice?: string
   /** 系统没有可用的密钥保管：授权码和汇报只留在内存，退出就没了。 */
   readonly sessionOnly: boolean
   /** 存着的邮箱和过滤设置读不出来了，每日汇报停着：要重新连接、重新设过滤。以前的汇报没有删。 */

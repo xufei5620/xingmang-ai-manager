@@ -16,7 +16,7 @@ const actions: MailActions = {
 const reportView: MailView = { screen: 'report', reportId: null, mailId: null }
 
 function draw(view: MailView = reportView, change: Partial<MailData> = {}, replyWork: ReplyWorkStore = createReplyWorkStore()): string {
-  return renderToStaticMarkup(<MailApp data={{ state: mailState, report: todayReport, reportFailure: null, body: null, bodyFailure: null, now: mailNow, disclosure: (model) => `发送给 ${model}`, ...change }} view={view} actions={actions} replyWork={replyWork} back={{ label: '应用中心', onBack: nothing }} onView={nothing} notify={nothing} />)
+  return renderToStaticMarkup(<MailApp data={{ state: mailState, report: todayReport, reportFailure: null, body: null, bodyFailure: null, now: mailNow, disclosure: (model) => `发送给 ${model}`, ...change }} view={view} actions={actions} replyWork={replyWork} back={{ label: '应用中心', onBack: nothing }} onView={nothing} notify={nothing} onRetryCleanup={nothing} />)
 }
 
 function drawStopped(change: Partial<MailReport>): string {
@@ -50,6 +50,40 @@ describe('settleMailView', () => {
 })
 
 describe('MailApp', () => {
+  it('offers cleanup retry in reports, settings and setup after the last mailbox leaves', () => {
+    const cleanupNotice = '邮箱已断开，部分本机记录未能清理'
+    const state = { ...mailState, cleanupNotice }
+    const empty = { ...state, mailboxes: [], reports: [], enabled: false }
+    for (const html of [draw(reportView, { state }), draw({ screen: 'settings' }, { state }), draw(reportView, { state: empty, report: null })]) {
+      expect(html).toContain(cleanupNotice)
+      expect(html).toMatch(/<button[^>]*>重试清理<\/button>/)
+    }
+    expect(draw()).not.toContain('重试清理')
+  })
+
+  it('hides the previous cleanup action until the first connection is confirmed', () => {
+    const state = { ...mailState, enabled: false, mailboxes: [], reports: [], cleanupNotice: '清理未完成' }
+    const view = { screen: 'setup', step: 'credential', providerId: 'qq', from: 'setup' } as const
+    const checking = draw(view, { state, report: null, connectionCheck: { failure: '未能读取', reload: nothing } })
+    expect(checking).toContain('重新读取')
+    expect(checking).not.toContain('重试清理')
+    expect(checking).not.toContain(state.cleanupNotice)
+    expect(draw(view, { state, report: null })).toContain('重试清理')
+  })
+
+  it('warns before manual analysis when the automatic run has been paused for today', () => {
+    const historyNotice = '今天已暂停自动整理。手动整理可能重复扣费。'
+    const state = { ...mailState, historyNotice }
+    const empty = draw(reportView, { state: { ...state, reports: [] }, report: null })
+    expect(empty).toContain(historyNotice)
+    expect(empty).not.toContain('首份汇报将于')
+    expect(empty).toContain('立即更新')
+    expect(draw(reportView, { state })).toContain(historyNotice)
+    expect(draw({ screen: 'settings' }, { state })).toContain(historyNotice)
+    expect(draw(reportView, { state: { ...state, enabled: false } })).toContain(historyNotice)
+    expect(draw()).not.toContain(historyNotice)
+  })
+
   it('shows neither the source nor the reply area for a mail nobody opened', () => {
     const html = draw()
     expect(html).toContain('23 封新邮件，3 封待回复')
@@ -109,6 +143,13 @@ describe('MailApp', () => {
     const busy = drawStopped({ status: 'model-busy', rerun: { kind: 'any-model', mayHaveCharged: false } })
     expect(busy).toContain('重试')
     expect(busy).not.toContain('扣费')
+  })
+
+  it('shows analyzed mail alongside the manual retry and charge warning for an uncertain batch', () => {
+    const html = draw(reportView, { report: { ...todayReport, status: 'result-unknown', rerun: { kind: 'any-model', mayHaveCharged: true } } })
+    expect(html).toContain('杂志申请刊登茶碗照片')
+    expect(html).toContain('上次分析可能已扣费，重新分析会再次扣费。')
+    expect(html).toMatch(/<button[^>]*>重新分析<\/button>/)
   })
 
   it('lets a mail be marked as answered without writing a draft first', () => {
