@@ -6,6 +6,7 @@ import type {
   CompanionOverview,
   CompanionSchedule,
 } from '../../../core/companion-contract'
+import type { UiResult } from '../../../core/common'
 import type { ReactNode } from 'react'
 import type { ToastMessage } from '../../ui/Toast'
 import type { BackTarget } from '../../ui/BackButton'
@@ -24,7 +25,7 @@ export interface MailBot {
 
 export type BotsView =
   | { readonly page: 'overview' }
-  /** request 是刚停下的那句话，放回输入框。 */
+  /** 只在刚提交或主动点「重新描述」「停止」时带上原话。 */
   | { readonly page: 'create'; readonly draft: CompanionDraft | null; readonly request?: string }
   | { readonly page: 'detail'; readonly bot: CompanionDetail }
 
@@ -113,8 +114,11 @@ export interface BotsActions {
 }
 
 export interface RequestDraft {
-  read(): Promise<string | null>
-  save(text: string): Promise<boolean>
+  read(): Promise<UiResult<string | null>>
+  save(text: string): Promise<UiResult<null>>
+  /** 上一页离开时还没写完的那一笔，在这个账号下等它回来。 */
+  readonly pending?: { readonly text: string; readonly done: Promise<UiResult<null>> }
+  handled(done: Promise<UiResult<null>>): void
 }
 
 export interface BotsPageProps {

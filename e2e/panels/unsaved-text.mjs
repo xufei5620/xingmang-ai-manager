@@ -14,29 +14,54 @@ function installFakeHost() {
   }
   const bots = () => import('/xingmang/panels/fixtures/bots.ts')
   const botRequest = `test-bot-request-${userId}`
+  let notifyBot = () => undefined
+  window.botWrites = []
   const domains = {
     automations: service({ subscribe: quiet, getOverview: async () => ok((await import('/xingmang/panels/fixtures/automations.ts')).sampleOverview) }),
     bots: service({
-      subscribe: quiet,
+      subscribe: (listener) => {
+        notifyBot = listener
+        return () => { notifyBot = () => undefined }
+      },
       getOverview: async () => {
         const sample = await bots()
+        if (window.botPhase) return ok({
+          ...sample.emptyOverview,
+          draft: { ...sample.salesDraft, phase: window.botPhase, request: '每周五合并报表' },
+        })
         if (window.failedRequest) return ok({
           ...sample.emptyOverview,
           draft: { ...sample.salesDraft, phase: 'failed', failedAt: 'writing', request: window.failedRequest },
         })
         return ok(window.noBots ? sample.emptyOverview : sample.overview)
       },
-      getRequestDraft: async () => ok(sessionStorage.getItem(botRequest)),
+      getRequestDraft: async () => {
+        if (window.rejectRead) throw new Error('private read exception')
+        if (window.readError) return { ok: false, error: window.readError }
+        return ok(sessionStorage.getItem(botRequest))
+      },
       saveRequestDraft: async ({ text }) => {
+        window.botWrites.push(text)
+        const failure = window.saveError
+        if (window.delaySave) await new Promise((resolve) => { window.finishSave = resolve })
+        if (failure) return { ok: false, error: failure }
         if (!window.canKeepRequest) return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '没有存好' } }
         if (text) sessionStorage.setItem(botRequest, text)
         else sessionStorage.removeItem(botRequest)
         return ok(null)
       },
-      describeDraft: async () => {
+      describeDraft: async ({ request }) => {
         sessionStorage.setItem('test-bot-submitted', 'yes')
-        return ok((await bots()).salesDraft)
+        const draft = { ...(await bots()).salesDraft, request }
+        if (!window.writeLater) return ok(draft)
+        window.failWriting = () => {
+          window.failedRequest = request
+          notifyBot({ type: 'draft-changed', sessionRevision: 1, draft: { ...draft, revision: 2, phase: 'failed', failedAt: 'writing' } })
+        }
+        return ok({ ...draft, phase: 'writing' })
       },
+      // 模拟停下来的那一步成功了，但主程序没能把原话写回。
+      discardDraft: async () => { window.botPhase = null; return ok(window.newerRequest ? { useSavedRequest: true } : null) },
       updateDraft: async ({ description }) => { calls.push(['updateDraft', description]); return ok({ ...(await bots()).salesDraft, description }) },
       getCompanion: async ({ companionId }) => {
         const { newsBot, salesDoneBot } = await bots()
@@ -195,6 +220,203 @@ export default function register({ check, open, visit }) {
     await page.locator('.bots-describe input:enabled:not([readonly])').waitFor()
     assert.equal(await input.inputValue(), '')
   }, () => { window.canKeepRequest = true; window.failedRequest = '上次生成失败' })
+
+  const editableRequest = (page) => page.locator('.bots-describe input:enabled:not([readonly])')
+  const storedRequest = (page) => page.evaluate(() => sessionStorage.getItem('test-bot-request-7'))
+  const requestStatus = (page) => page.locator('.bots-own [role="status"]')
+  const leaveBots = async (page) => {
+    await goTo(page, '首页')
+    await page.locator('.bots-page').waitFor({ state: 'detached' })
+  }
+
+  for (const [phase, button, previous] of [['configuring', '重新描述', null], ['writing', '停止', '更早的描述']]) {
+    checkHost(`bot request recovery saves the returned words after leaving ${phase}`, async (page) => {
+      await page.evaluate(({ phase, previous }) => {
+        window.botPhase = phase
+        if (previous) sessionStorage.setItem('test-bot-request-7', previous)
+      }, { phase, previous })
+      await goTo(page, /^Bot/)
+      await goTo(page, button)
+      await editableRequest(page).waitFor()
+      assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
+      assert.equal(await storedRequest(page), '每周五合并报表')
+      await leaveBots(page)
+      await goTo(page, /^Bot/)
+      assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('test-bot-submitted')), null)
+    }, () => { window.noBots = true; window.canKeepRequest = true })
+  }
+
+  checkHost('bot request recovery keeps the original spacing and invisible marks of the same saved line', async (page) => {
+    const original = '\u200b每周五合并报表\u200f  '
+    await page.evaluate((text) => sessionStorage.setItem('test-bot-request-7', text), original)
+    await goTo(page, /^Bot/)
+    await goTo(page, '重新描述')
+    assert.equal(await editableRequest(page).inputValue(), original)
+    assert.deepEqual(await page.evaluate(() => window.botWrites), [])
+  }, () => { window.botPhase = 'configuring'; window.canKeepRequest = true })
+
+  checkHost('bot request recovery accepts a newer edit from the host without writing over it', async (page) => {
+    await goTo(page, /^Bot/)
+    await page.getByRole('button', { name: '重新描述' }).waitFor()
+    await page.evaluate(() => sessionStorage.setItem('test-bot-request-7', '改为汇总下周的订单'))
+    await goTo(page, '重新描述')
+    assert.equal(await editableRequest(page).inputValue(), '改为汇总下周的订单')
+    assert.deepEqual(await page.evaluate(() => window.botWrites), [])
+  }, () => { window.botPhase = 'configuring'; window.newerRequest = true })
+
+  checkHost('bot request recovery guards the returned words if saving them fails and lets the customer retry', async (page) => {
+    await goTo(page, /^Bot/)
+    await goTo(page, '重新描述')
+    await editableRequest(page).waitFor()
+    assert.match(await page.locator('.bots-own').innerText(), /没有保存/)
+    await goTo(page, '首页')
+    await question(page).getByText('Bot 的描述还没保存').waitFor()
+    await keep(page)
+    assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
+    await page.evaluate(() => { window.canKeepRequest = true })
+    await goTo(page, '重试保存')
+    await requestStatus(page).waitFor({ state: 'detached' })
+    assert.equal(await storedRequest(page), '每周五合并报表')
+    await leaveBots(page)
+  }, () => { window.botPhase = 'configuring' })
+
+  checkHost('bot request recovery after a writing failure keeps the new submission once and respects later edits', async (page) => {
+    await goTo(page, /^Bot/)
+    await editableRequest(page).fill('每天  统计出货量')
+    await goTo(page, '生成配置')
+    await page.getByRole('button', { name: '停止' }).waitFor()
+    await page.evaluate(() => {
+      sessionStorage.setItem('test-bot-request-7', '以前的草稿')
+      window.failWriting()
+    })
+    await page.getByText('没有生成配置').waitFor()
+    assert.equal(await editableRequest(page).inputValue(), '每天  统计出货量')
+    assert.equal(await storedRequest(page), '每天  统计出货量')
+    await editableRequest(page).fill('改成每周统计')
+    await leaveBots(page)
+    await goTo(page, /^Bot/)
+    assert.equal(await editableRequest(page).inputValue(), '改成每周统计')
+    await editableRequest(page).fill('')
+    await leaveBots(page)
+    await goTo(page, /^Bot/)
+    assert.equal(await editableRequest(page).inputValue(), '')
+  }, () => { window.noBots = true; window.writeLater = true; window.canKeepRequest = true })
+
+  checkHost('bot request recovery guards a fresh failed submission when the saved line is missing and the repair fails', async (page) => {
+    await goTo(page, /^Bot/)
+    await editableRequest(page).fill('周末提醒我核对账单')
+    await goTo(page, '生成配置')
+    await page.getByRole('button', { name: '停止' }).waitFor()
+    await page.evaluate(() => {
+      sessionStorage.removeItem('test-bot-request-7')
+      window.canKeepRequest = false
+      window.failWriting()
+    })
+    await requestStatus(page).filter({ hasText: '没有保存' }).waitFor()
+    assert.equal(await editableRequest(page).inputValue(), '周末提醒我核对账单')
+    assert.equal(await storedRequest(page), null)
+    await goTo(page, '首页')
+    await keep(page)
+    assert.equal(await editableRequest(page).inputValue(), '周末提醒我核对账单')
+  }, () => { window.noBots = true; window.writeLater = true; window.canKeepRequest = true })
+
+  checkHost('bot request recovery explains read failures, hides exceptions and retries reading without writing', async (page) => {
+    await page.evaluate(() => sessionStorage.setItem('test-bot-request-7', '保留的草稿'))
+    await goTo(page, /^Bot/)
+    await editableRequest(page).waitFor()
+    assert.match(await requestStatus(page).innerText(), /登录/)
+    for (const [code, customerMessage, expected] of [
+      ['ACCOUNT_SWITCHED', '账号刚刚切换，请重试', /账号.*切换|切换.*账号/],
+      ['SECURE_STORAGE_UNAVAILABLE', '系统安全存储不可用', /安全存储/],
+      ['OPERATION_FAILED', '原来的任务描述已损坏', /损坏/],
+    ]) {
+      await page.evaluate((error) => { window.readError = error }, { code, customerMessage })
+      await goTo(page, '重新读取')
+      await requestStatus(page).filter({ hasText: expected }).waitFor()
+    }
+    await page.evaluate(() => { window.readError = null; window.rejectRead = true })
+    await goTo(page, '重新读取')
+    await editableRequest(page).waitFor()
+    assert.doesNotMatch(await requestStatus(page).innerText(), /private read exception|损坏/)
+    await page.evaluate(() => { window.rejectRead = false })
+    await goTo(page, '重新读取')
+    assert.equal(await editableRequest(page).inputValue(), '保留的草稿')
+    assert.deepEqual(await page.evaluate(() => window.botWrites), [])
+  }, () => { window.noBots = true; window.readError = { code: 'UNAUTHENTICATED', customerMessage: '请先登录' } })
+
+  checkHost('bot request recovery still saves new words after reading failed', async (page) => {
+    await goTo(page, /^Bot/)
+    await editableRequest(page).fill('改用这句话')
+    assert.equal(await storedRequest(page), '改用这句话')
+    await page.evaluate(() => { window.rejectRead = false })
+    await leaveBots(page)
+    await goTo(page, /^Bot/)
+    assert.equal(await editableRequest(page).inputValue(), '改用这句话')
+  }, () => { window.noBots = true; window.canKeepRequest = true; window.rejectRead = true })
+
+  checkHost('bot request recovery ignores an older failed write after a newer edit succeeded', async (page) => {
+    await goTo(page, /^Bot/)
+    await editableRequest(page).fill('没写完')
+    await page.evaluate(() => { window.delaySave = false; window.saveError = null })
+    await editableRequest(page).fill('最后的描述')
+    await page.evaluate(() => window.finishSave())
+    await leaveBots(page)
+    await goTo(page, /^Bot/)
+    assert.equal(await editableRequest(page).inputValue(), '最后的描述')
+    assert.equal(await requestStatus(page).count(), 0)
+  }, () => {
+    window.noBots = true
+    window.canKeepRequest = true
+    window.delaySave = true
+    window.saveError = { code: 'OPERATION_FAILED', customerMessage: '刚才的描述没存好' }
+  })
+
+  checkHost('bot request recovery guards a failed clear and can retry the deletion without retyping', async (page) => {
+    await page.evaluate(() => sessionStorage.setItem('test-bot-request-7', '要清除的旧稿'))
+    await goTo(page, /^Bot/)
+    await editableRequest(page).fill('')
+    assert.match(await requestStatus(page).innerText(), /旧.*没有清除|旧.*未清除/)
+    assert.match(await requestStatus(page).innerText(), /安全存储/)
+    assert.equal(await storedRequest(page), '要清除的旧稿')
+    await goTo(page, '首页')
+    await keep(page)
+    assert.equal(await editableRequest(page).inputValue(), '')
+    await page.evaluate(() => { window.saveError = null })
+    await goTo(page, '重试清除')
+    await requestStatus(page).waitFor({ state: 'detached' })
+    assert.equal(await storedRequest(page), null)
+    await leaveBots(page)
+  }, () => {
+    window.noBots = true
+    window.canKeepRequest = true
+    window.saveError = { code: 'SECURE_STORAGE_UNAVAILABLE', customerMessage: '系统安全存储不可用' }
+  })
+
+  for (const kept of [true, false]) {
+    checkHost(`bot request recovery leaves once while saving and handles a late ${kept ? 'success' : 'failure'}`, async (page) => {
+      await goTo(page, /^Bot/)
+      await editableRequest(page).fill('还在保存的请求')
+      await goTo(page, '首页')
+      await page.locator('.bots-page').waitFor({ state: 'detached', timeout: 3000 })
+      assert.equal(await question(page).count(), 0)
+      await goTo(page, /^Bot/)
+      await page.locator('.bots-describe input').waitFor()
+      await page.evaluate((canKeep) => { window.canKeepRequest = canKeep; window.finishSave() }, kept)
+      assert.equal(await editableRequest(page).inputValue(), '还在保存的请求')
+      if (kept) {
+        assert.equal(await storedRequest(page), '还在保存的请求')
+        await leaveBots(page)
+      } else {
+        assert.match(await requestStatus(page).innerText(), /没有保存/)
+        await goTo(page, '首页')
+        await drop(page)
+        await page.locator('.bots-page').waitFor({ state: 'detached' })
+        await goTo(page, /^Bot/)
+        assert.equal(await editableRequest(page).inputValue(), '')
+      }
+    }, () => { window.noBots = true; window.delaySave = true })
+  }
 
   checkHost('a half-written bot description is asked about, an example is not', async (page) => {
     await goTo(page, /^Bot/)

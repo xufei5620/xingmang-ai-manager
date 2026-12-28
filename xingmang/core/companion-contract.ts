@@ -330,7 +330,8 @@ export interface CompanionDomainService {
   printDraft(input: { readonly draftId: string }): Reply<null>
   /** 停下试运行，配置和上一次满意的结果都留着。正在生成配置的用 discardDraft。 */
   stopDraft(input: { readonly draftId: string }): Reply<CompanionDraft>
-  discardDraft(input: { readonly draftId: string }): Reply<null>
+  /** 点生成后又改过或清空了输入框时，重读当前草稿，不能用旧配置里的原话盖掉它。 */
+  discardDraft(input: { readonly draftId: string }): Reply<null | { readonly useSavedRequest: true }>
 
   updateSettings(input: Target & {
     readonly schedule?: CompanionSchedule

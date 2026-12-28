@@ -97,6 +97,162 @@ describe('unsent bot requests', () => {
   const text = '  每天  核对销售表 📊  '
   const keep = async (value: string) => unwrap(await service.saveRequestDraft({ text: value }))
   const readRequest = async () => unwrap(await service.getRequestDraft())
+  const requestFile = () => path.join(kit.userData, 'companions', 'v1', 'xm-account', 'user-7', 'request.dat')
+
+  it('puts the original request back on disk before leaving configuration, including after a second failed generation', async () => {
+    await keep('每天核对销售表')
+    const { draftId, request } = await described()
+    expect(await readRequest()).toBeNull()
+    unwrap(await service.discardDraft({ draftId }))
+    const restarted = start()
+    try {
+      expect(unwrap(await restarted.getRequestDraft())).toBe(request)
+    } finally {
+      await restarted.dispose()
+    }
+    answers('不是配置')
+    const again = unwrap(await service.describeDraft({ request, clientRequestId: requestId() }))
+    await untilDraft(again.draftId, ({ phase }) => phase === 'failed')
+    expect(await readRequest()).toBe(request)
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('keeps the config available if the request cannot be restored yet', async () => {
+    const { draftId, request } = await described()
+    expect(await readRequest()).toBeNull()
+    kit.storage.available = false
+    expect(await service.discardDraft({ draftId })).toMatchObject({ ok: false, error: { code: 'SECURE_STORAGE_UNAVAILABLE' } })
+    kit.storage.available = true
+    expect(unwrap(await service.getOverview()).draft?.draftId).toBe(draftId)
+    unwrap(await service.discardDraft({ draftId }))
+    expect(await readRequest()).toBe(request)
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('keeps a new submission through generation failure after the autosave was rejected', async () => {
+    await keep('上次的旧稿')
+    kit.storage.available = false
+    expect(await service.saveRequestDraft({ text })).toMatchObject({ ok: false })
+    kit.storage.available = true
+    answers('不是配置')
+    const failed = unwrap(await service.describeDraft({ request: text.trim(), clientRequestId: requestId() }))
+    await untilDraft(failed.draftId, ({ phase }) => phase === 'failed')
+    expect(await readRequest()).toBe(text)
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('keeps the submitted words when generation is stopped before the editor reopens', async () => {
+    kit.answer = async () => new Promise(() => undefined)
+    const pending = unwrap(await service.describeDraft({ request: '每周核对报表', clientRequestId: requestId() }))
+    expect(pending.phase).toBe('writing')
+    unwrap(await service.discardDraft({ draftId: pending.draftId }))
+    await service.dispose()
+    service = start()
+    expect(await readRequest()).toBe('每周核对报表')
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+  })
+
+  it.each(['下一份任务', ''])('preserves a later edit (%s) instead of returning stale words from configuration', async (edit) => {
+    const { draftId } = await described()
+    await keep(edit)
+    expect(unwrap(await service.discardDraft({ draftId }))).toEqual({ useSavedRequest: true })
+    expect(await readRequest()).toBe(edit || null)
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+  })
+
+  it('moves the damaged original aside only for a new nonempty edit and can reopen it', async () => {
+    await keep('以前的任务')
+    const file = requestFile()
+    const original = Buffer.from([0x80, 0x00, 0xfe, 0x63])
+    fs.writeFileSync(file, original)
+    expect(await service.getRequestDraft()).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('任务描述') } })
+    expect(await service.saveRequestDraft({ text: '' })).toMatchObject({ ok: false })
+    expect(await service.saveRequestDraft({ text: '  ' })).toMatchObject({ ok: false })
+    expect(fs.readFileSync(file)).toEqual(original)
+    await keep(text)
+    expect(await readRequest()).toBe(text)
+    const other = fs.readdirSync(path.dirname(file)).filter((name) => name !== 'request.dat')
+    expect(other).toHaveLength(1)
+    expect(fs.readFileSync(path.join(path.dirname(file), other[0]!))).toEqual(original)
+    expect(fs.readFileSync(file, 'utf8')).not.toContain(text)
+    expect(kit.logs.join()).not.toContain(text)
+  })
+
+  it('retries a busy request read and removal without retrying generation', async () => {
+    await keep('每天核对销售表')
+    const file = requestFile()
+    const rm = fs.promises.rm
+    const reading = vi.spyOn(fs.promises, 'open').mockRejectedValueOnce(Object.assign(new Error(), { code: 'EAGAIN' }))
+    try {
+      expect(await readRequest()).toBe('每天核对销售表')
+    } finally {
+      reading.mockRestore()
+    }
+    let attempts = 0
+    const removing = vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
+      if (target === file && ++attempts <= 2) throw Object.assign(new Error(), { code: attempts === 1 ? 'EBUSY' : 'EPERM' })
+      return rm(target, options)
+    })
+    try {
+      await described()
+      expect(await readRequest()).toBeNull()
+      expect(attempts).toBe(3)
+      expect(kit.requests).toHaveLength(1)
+    } finally {
+      removing.mockRestore()
+    }
+  })
+
+  it('does not bring a configured request back after a failed cleanup and a restart', async () => {
+    await keep('每天核对销售表')
+    const file = requestFile()
+    const rm = fs.promises.rm
+    const removing = vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
+      if (target === file) throw Object.assign(new Error(), { code: 'EACCES' })
+      return rm(target, options)
+    })
+    try {
+      await described()
+      await service.dispose()
+    } finally {
+      removing.mockRestore()
+    }
+    service = start()
+    expect(await readRequest()).toBeNull()
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('finishes a deferred cleanup on the next read without affecting another account', async () => {
+    const request = '每天核对销售表'
+    kit.signIn('8')
+    await keep(request)
+    kit.signIn('7')
+    await keep(request)
+    let finish!: (answer: string) => void
+    const pending = new Promise<string>((resolve) => { finish = resolve })
+    kit.answer = async () => pending
+    const { draftId } = unwrap(await service.describeDraft({ request, clientRequestId: requestId() }))
+    const file = requestFile()
+    const open = fs.promises.open
+    let blocked = true
+    const reading = vi.spyOn(fs.promises, 'open').mockImplementation(async (target, flags, mode) => {
+      if (blocked && target === file) throw Object.assign(new Error(), { code: 'EIO' })
+      return open(target, flags, mode)
+    })
+    try {
+      finish(config)
+      await untilDraft(draftId, ({ phase }) => phase === 'configuring')
+      expect(await service.getRequestDraft()).toMatchObject({ ok: false })
+      blocked = false
+      kit.signIn('8')
+      expect(await readRequest()).toBe(request)
+      kit.signIn('7')
+      expect(await readRequest()).toBeNull()
+      expect(kit.requests).toHaveLength(1)
+    } finally {
+      reading.mockRestore()
+    }
+  })
 
   it('recovers the exact input from disk without a shutdown hook, a new bot or an AI call', async () => {
     await keep(text)
@@ -170,7 +326,7 @@ describe('unsent bot requests', () => {
 
   it('uses encrypted bounded storage and leaves an unreadable future version intact', async () => {
     await keep(text)
-    const file = path.join(kit.userData, 'companions', 'v1', 'xm-account', 'user-7', 'request.dat')
+    const file = requestFile()
     const stored = fs.readFileSync(file, 'utf8')
     expect(stored).not.toContain(text)
     expect(JSON.parse(kit.storage.decryptString(Buffer.from(stored, 'base64')))).toEqual({ version: 1, text })
@@ -180,6 +336,7 @@ describe('unsent bot requests', () => {
     fs.writeFileSync(file, future)
     expect(await service.getRequestDraft()).toMatchObject({ ok: false })
     expect(await service.saveRequestDraft({ text: '' })).toMatchObject({ ok: false })
+    expect(await service.saveRequestDraft({ text: '不能替换新版本' })).toMatchObject({ ok: false })
     expect(fs.readFileSync(file, 'utf8')).toBe(future)
   })
 

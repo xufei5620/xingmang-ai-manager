@@ -1,5 +1,6 @@
 import type { ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
 import type { CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
+import type { UiDomainError } from '../../../core/common'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
@@ -27,47 +28,98 @@ interface DescribeBoxProps {
   onDescribe(request: string): ActionResult
 }
 
+type RequestStatus =
+  | { kind: 'reading' | 'editing' | 'saved' }
+  | { kind: 'unreadable'; reason: string }
+  | { kind: 'failed'; reason: string; writing: ReturnType<RequestDraft['save']> }
+
+function requestFailure({ code, customerMessage }: UiDomainError): string {
+  switch (code) {
+    case 'UNAUTHENTICATED': return '请先登录，再重试。'
+    case 'ACCOUNT_SWITCHED': return '账号已切换，请确认当前账号后重试。'
+    case 'SECURE_STORAGE_UNAVAILABLE': return '系统安全存储不可用，请恢复后重试。'
+    default: return customerMessage || '请稍后重试。'
+  }
+}
+
+/** 与主程序 bot-input.ts 的 cleanLine 一致。生成配置用整理后的一行，输入框保留原来的写法。 */
+function sameRequest(text: string, returned: string): boolean {
+  const line = (value: string) => value.normalize('NFC').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()
+  return line(text) === line(returned)
+}
+
 /** 用一句话说清让 Bot 做什么。 */
-export function DescribeBox({ initialRequest = '', failedRequest, voiceButton, onDescribe, requestDraft }: DescribeBoxProps) {
-  const [request, setRequest] = useState(failedRequest ?? initialRequest)
-  const [status, setStatus] = useState<'reading' | 'unreadable' | 'editing' | 'failed' | 'saved'>(requestDraft ? 'reading' : 'editing')
-  const latestWrite = useRef<Promise<boolean> | null>(null)
+export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDescribe, requestDraft }: DescribeBoxProps) {
+  // 旧失败回执里的字可能已被清空。只有没接主程序的预览用它代替实际保存的描述。
+  const [returned] = useState(initialRequest ?? (requestDraft ? undefined : failedRequest))
+  const [request, setRequest] = useState(returned ?? '')
+  const [status, setStatus] = useState<RequestStatus>({ kind: requestDraft ? 'reading' : 'editing' })
+  const [readAttempt, setReadAttempt] = useState(0)
+  const latestWrite = useRef<ReturnType<RequestDraft['save']> | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const [pending, run] = usePending()
   const empty = request.trim() === ''
-  const busy = pending || status === 'reading'
+  const busy = pending || status.kind === 'reading'
   useEffect(() => {
     if (!requestDraft) return
     let current = true
-    void requestDraft.read().then((text) => {
+    async function restore(drafts: RequestDraft) {
+      const previous = drafts.pending
+      if (previous) {
+        const reply = await previous.done
+        if (!current) return
+        if (!reply.ok && returned === undefined) {
+          setRequest(previous.text)
+          setStatus({ kind: 'failed', reason: requestFailure(reply.error), writing: previous.done })
+          return
+        }
+        drafts.handled(previous.done)
+      }
+      const reply = await drafts.read()
       if (!current) return
-      // 失败回执里的原话可能已被客户清空。只有主动点「重新描述」或「停止」才还原那一句。
-      setRequest(text ?? initialRequest)
-      setStatus('saved')
-    }, () => { if (current) setStatus('unreadable') })
+      if (!reply.ok) {
+        setStatus({ kind: 'unreadable', reason: requestFailure(reply.error) })
+      } else if (returned !== undefined && (reply.data === null || !sameRequest(reply.data, returned))) {
+        change(returned)
+      } else {
+        setRequest(reply.data ?? '')
+        setStatus({ kind: 'saved' })
+      }
+    }
+    void restore(requestDraft)
     return () => {
       current = false
       latestWrite.current = null
     }
-  }, [requestDraft, initialRequest])
+  }, [requestDraft, returned, readAttempt])
 
   function change(text: string) {
     setRequest(text)
-    if (!requestDraft || status === 'unreadable') return
-    setStatus('editing')
+    if (!requestDraft || (status.kind === 'unreadable' && text.trim() === '' && returned === undefined)) return
+    setStatus({ kind: 'editing' })
     const writing = requestDraft.save(text)
     latestWrite.current = writing
-    function finish(saved: boolean) {
-      if (latestWrite.current === writing) setStatus(saved ? 'saved' : 'failed')
-    }
-    void writing.then(finish, () => finish(false))
+    void writing.then((reply) => {
+      if (latestWrite.current !== writing) return
+      latestWrite.current = null
+      setStatus(reply.ok ? { kind: 'saved' } : { kind: 'failed', reason: requestFailure(reply.error), writing })
+    })
   }
 
-  // 只有主程序还没留住的字，离开时才需要问。
-  useUnsavedText('Bot 的描述', status !== 'saved' && !busy && !empty && request.trim() !== initialRequest.trim() && !examples.includes(request))
+  // 已经在写的不能承诺「不保存」。确定失败了再问，清空没成功也要问。
+  const unsaved = status.kind === 'failed' || (status.kind === 'unreadable' && returned !== undefined) || (!requestDraft && !empty && request !== returned)
+  useUnsavedText(request === '' ? '清空 Bot 描述的操作' : 'Bot 的描述', unsaved && (request === returned || !examples.includes(request)))
+  useEffect(() => {
+    // 失败提示真正显示后才交给这一页处理。收到回执时已经切页的，下次回来仍可重试。
+    if (status.kind === 'failed') requestDraft?.handled(status.writing)
+  }, [requestDraft, status])
+
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (!busy && !empty) run(() => onDescribe(request.trim()))
+    if (!busy && !empty) run(async () => {
+      const writing = latestWrite.current
+      if (await onDescribe(request.trim()) && writing) requestDraft?.handled(writing)
+    })
   }
   return (
     <>
@@ -76,8 +128,18 @@ export function DescribeBox({ initialRequest = '', failedRequest, voiceButton, o
         {voiceButton}
         <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy}><Icon name="arrow-up" size={20} /></button>
       </form>
-      {status === 'unreadable' && <p role="status">上次的描述暂时读不出来，请先复制新写的内容，退出后不会保留。</p>}
-      {status === 'failed' && <p role="status">任务描述没有保存，请先复制要保留的内容。</p>}
+      {status.kind === 'unreadable' && (
+        <p role="status">上次的描述没有读出来。{status.reason} <Button disabled={busy} onClick={() => {
+          setStatus({ kind: 'reading' })
+          setReadAttempt((attempt) => attempt + 1)
+        }}>重新读取</Button></p>
+      )}
+      {status.kind === 'failed' && (
+        <p role="status">
+          {request === '' ? '旧的任务描述没有清除，下次打开时可能还会出现。' : '任务描述没有保存。'}{status.reason}{' '}
+          <Button disabled={busy} onClick={() => change(request)}>{request === '' ? '重试清除' : '重试保存'}</Button>
+        </p>
+      )}
       <div className="bots-examples">
         {examples.map((example) => <button key={example} type="button" className="bots-chip" disabled={busy} onClick={() => {
           // 只填进输入框，客户看过、点了生成才用 AI。

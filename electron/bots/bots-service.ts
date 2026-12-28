@@ -173,7 +173,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     return current
   }
 
-  async function open(): Promise<{ session: BotSession; lease: UiAccountLease }> {
+  async function open(): Promise<{ session: BotSession; lease: UiAccountLease; owner: RealmAccountOwner }> {
     const opened = sync()
     if (!opened) throw new BotRequestError('UNAUTHENTICATED', '请先登录')
     try {
@@ -517,20 +517,21 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const requestId = readId(fields, 'clientRequestId')
       const request = readLine(fields, 'request', COMPANION_LIMITS.maxRequestLength, '要做的事')
       const atClick = requests.revision()
-      const { session } = await open()
+      const { session, owner } = await open()
       const known = describing.get(requestId)
       if (known) return draftOf(findDraft(session, await known))
       // 连点两下、换个按钮再点，都不多花一次钱：上一份还在写就先等它。
       if (describing.has('') || session.drafts().some(({ bot }) => bot.draft!.phase === 'writing')) throw new BotRequestError('ALREADY_RUNNING', '正在生成配置，请稍候')
       requireRoom(session)
       const creating = (async () => {
+        const original = await requests.prepare(owner, request, atClick)
         const drafts = session.drafts()
         const bot: StoredBot = {
           ...newBot('custom', await pickFamily(), { name: '新的 Bot', avatar: draftAvatars[session.list().length % draftAvatars.length]!, description: request }),
           draft: { revision: 1, phase: 'writing', request, needsFolder: false, failedAt: null, failureMessage: null },
         }
         await session.create(bot)
-        requests.submitted(bot.botId, atClick)
+        requests.submitted(bot.botId, atClick, original)
         // 没启用的旧草稿不留。
         for (const old of drafts) await session.discard(old.bot.botId).catch(onError)
         await session.start(bot.botId, requestId, 'describe')
@@ -634,11 +635,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }),
     discardDraft: (input) => reply(async () => {
       const draftId = readId(readFields(input), 'draftId')
-      const { session } = await open()
-      findDraft(session, draftId)
+      const { session, owner } = await open()
+      const draft = findDraft(session, draftId).bot.draft!
+      // 「重新描述」必须先存好原话再丢配置。
+      await requests.restore(owner, draftId, draft.request, draft.phase === 'writing')
       await session.discard(draftId)
       scans.delete(draftId)
-      return null
+      return requests.discarded(draftId) ? { useSavedRequest: true as const } : null
     }),
 
     updateSettings: (input) => act(input, async (session, botId, fields) => {
