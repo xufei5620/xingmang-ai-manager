@@ -3503,7 +3503,8 @@ if (!hasSingleInstanceLock) {
       onTiming: (timing) => runtimeLog.log('info', 'main', 'native-chat.timing', '对话各步用时', timing),
       accountService,
       getAccountGroupHints: readAccountGroupHints,
-      // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
+      // 会扣费：直接连不出去才跟随系统代理，一句话只送到一次（direct-first-fetch.ts）。
+      fetchImpl: networkRoutes.chatFetch,
       routes: networkRoutes.relayRouting,
       coordinator: chatCredentials,
       codexhostHost,
