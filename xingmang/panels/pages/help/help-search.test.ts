@@ -17,6 +17,13 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('distinguishes the group stop icon from stopping just one waiting member', () => {
+    const text = article('group-chat').steps.map(({ text }) => text).join('\n')
+    expect(text).toMatch(/方块.*全部停止/)
+    expect(text).toMatch(/待确认.*“停止”只停.*一家/)
+    expect(text).toMatch(/未确认停止.*再次停止/)
+  })
+
   it('explains what checking a picture can recover before asking again', () => {
     const text = article('canvas').steps.map(({ text }) => text).join('\n')
     expect(text).toMatch(/查询结果.*本机.*链接/)

@@ -30,9 +30,10 @@ const guides: Record<string, Record<string, string[]>> = {
     'group-chat/GroupChatPage.tsx': ['新建群聊', '正在准备项目文件', '取消'],
     'group-chat/NewGroupChat.tsx': ['新建文件夹', '项目文件夹', '发送'],
     'group-chat/FolderMenu.tsx': ['不使用文件夹'],
-    'group-chat/group-chat-state.ts': ['采用此版本', '继续', '重试'],
+    'group-chat/group-chat-state.ts': ['采用此版本', '继续', '重试', '未确认停止', '再次停止'],
     'group-chat/GroupChatDialogs.tsx': ['写入', '采用'],
     'group-chat/FollowUpComposer.tsx': ['全部停止'],
+    'conversation/ApprovalCard.tsx': ['停止'],
   },
   bots: {
     [navigation]: ['应用中心'],
