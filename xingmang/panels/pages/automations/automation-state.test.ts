@@ -178,6 +178,38 @@ describe('automation drafts', () => {
     expect(findDraftProblem({ ...draft, providerId: 'grok' }, sampleOverview.aiOptions)).toEqual({ field: 'ai', text: '未安装' })
   })
 
+  it('offers installation for a missing or broken tool even when another one has no model', () => {
+    const noModel = { providerId: 'codex', displayName: 'Codex', available: false, unavailableReason: '当前账号没有可供这个工具使用的模型。' }
+    for (const [unavailableReason, expected] of [
+      ['未安装', '未安装'],
+      ['当前对话工具尚未安装或缺少运行文件，请先完成安装。', '未安装或缺少运行文件'],
+      ['请在星芒里重新安装 DeepSeek。', '需要重新安装'],
+    ] as const) {
+      const aiOptions = [noModel, { providerId: 'dsh', displayName: 'DeepSeek', available: false, unavailableReason }]
+      const draft = { ...createBlankDraft({ aiOptions }), content: '整理周报' }
+      for (const providerId of [draft.providerId, 'codex']) {
+        const problem = findDraftProblem({ ...draft, providerId }, aiOptions)
+        expect(problem?.field).toBe('install')
+        expect(problem?.text).toContain(`DeepSeek ${expected}`)
+        expect(problem?.text).toContain('Codex 在当前账号下没有可用模型')
+      }
+    }
+  })
+
+  it('gives reasons without prescribing installation or a disabled choice for other failures', () => {
+    const aiOptions = [
+      { providerId: 'codex', displayName: 'Codex', available: false, unavailableReason: '网络中断' },
+      { providerId: 'claude', displayName: 'Claude Code', available: false, unavailableReason: null },
+    ]
+    const draft = { ...createBlankDraft({ aiOptions }), content: '整理周报' }
+    const problem = findDraftProblem(draft, aiOptions)
+    expect(problem?.text).toContain('Codex 网络中断')
+    expect(problem?.text).toContain('Claude Code 暂不可用')
+    expect(problem?.text).not.toMatch(/安装|请选择 AI/)
+    expect(problem?.field).toBe('tools')
+    expect(findDraftProblem({ ...draft, content: ' ' }, aiOptions)?.field).toBe('content')
+  })
+
   it('counts a run as underway until it has ended or been paused', () => {
     const statuses: AutomationRunStatus[] = ['queued', 'running', 'awaiting-answer', 'awaiting-confirmation', 'completed', 'stopped', 'failed', 'paused', 'unconfirmed', 'skipped']
     expect(statuses.filter((status) => isUnderway(run(status)))).toEqual(['queued', 'running', 'awaiting-answer', 'awaiting-confirmation'])

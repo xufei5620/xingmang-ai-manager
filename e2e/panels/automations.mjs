@@ -33,13 +33,15 @@ function installFakeHost() {
             getOverview: async () => {
               if (window.newerFile) return refuse('STORAGE_NEWER', '自动任务由新版本的星芒 AI 保存，当前版本无法读取，请更新星芒 AI。')
               const { sampleOverview, emptyOverview } = await import('/xingmang/panels/fixtures/automations.ts')
-              if (!window.missingTools) return ok(sampleOverview)
-              const aiOptions = sampleOverview.aiOptions.slice(0, 3).map((tool) => ({
-                ...tool, available: false, unavailableReason: '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
+              if (!window.missingTools && !window.toolProblems) return ok(sampleOverview)
+              const aiOptions = sampleOverview.aiOptions.slice(0, 3).map((tool, index) => ({
+                ...tool, available: false,
+                unavailableReason: window.toolProblems ? window.toolProblems[index] : '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
               }))
               return ok({ ...emptyOverview, aiOptions })
             },
             createTask: async () => { window.triedToCreate = true; return refuse('UNSUPPORTED', '无法创建') },
+            tryTask: async () => { window.triedToRun = true; return refuse('UNSUPPORTED', '无法试运行') },
           }),
           agents: service({ subscribe: quiet }),
           settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }),
@@ -331,6 +333,61 @@ export default function register({ check, open, visit }) {
     await dialog.getByText('9:30', { exact: true }).waitFor()
     assert.equal(await dialog.getByRole('button', { name: '去安装' }).count(), 0)
     assert.equal(await page.evaluate(() => !!window.triedToCreate), false)
+  }))
+
+  check('mixed AI failures explain what to install without creating or running the draft', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => {
+      window.toolProblems = ['当前对话工具尚未安装或缺少运行文件，请先完成安装。', '当前账号没有可供这个工具使用的模型。', '请在星芒里重新安装 Claude Code。']
+    })
+    await entry.click()
+    const open = page.getByRole('button', { name: '新建任务', exact: true }).first()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    await open.click()
+    await content.fill('整理本周订单')
+    await dialog.getByRole('button', { name: '试运行' }).click()
+    const notice = dialog.getByRole('status')
+    assert.equal(await notice.count(), 1)
+    const details = await notice.innerText()
+    assert.match(details, /DeepSeek 未安装或缺少运行文件/)
+    assert.match(details, /Codex 在当前账号下没有可用模型/)
+    assert.match(details, /Claude Code 需要重新安装/)
+    assert.equal(await page.getByText('请选择 AI', { exact: true }).count(), 0)
+    await dialog.getByRole('button', { name: '暂无可用 AI' }).click()
+    const tools = page.getByRole('menuitemradio')
+    assert.equal(await tools.count(), 3)
+    assert.equal(await tools.evaluateAll((items) => items.every((item) => item.disabled)), true)
+    await page.keyboard.press('Escape')
+    const install = notice.getByRole('button', { name: '去安装' })
+    await install.click()
+    await page.locator('.agents-page').waitFor()
+    await entry.click()
+    await open.click()
+    assert.equal(await content.inputValue(), '整理本周订单')
+    await dialog.getByRole('button', { name: '创建' }).click()
+    await install.waitFor()
+    assert.equal(await page.evaluate(() => !!(window.triedToCreate || window.triedToRun)), false)
+  }))
+
+  check('unavailable AI without an installation problem leads to tool details instead', (shared) => withHost(shared, async (page, entry) => {
+    await page.evaluate(() => {
+      window.toolProblems = ['网络中断', '当前账号与这个工具没有共同可用的模型。', null]
+    })
+    await entry.click()
+    await page.locator('.automations-empty').getByRole('button', { name: '新建任务' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    await dialog.getByRole('textbox', { name: '任务内容' }).fill('整理周报')
+    await dialog.getByRole('button', { name: '创建' }).click()
+    assert.equal(await dialog.getByRole('status').count(), 1)
+    const details = await dialog.getByRole('status').innerText()
+    assert.match(details, /DeepSeek 网络中断/)
+    assert.match(details, /Codex 在当前账号下没有可用模型/)
+    assert.match(details, /Claude Code 暂不可用/)
+    assert.equal(await dialog.getByRole('button', { name: '去安装' }).count(), 0)
+    await dialog.getByRole('button', { name: '查看工具' }).click()
+    await page.locator('.agents-page').waitFor()
+    assert.equal(await page.evaluate(() => !!(window.triedToCreate || window.triedToRun)), false)
   }))
 
   check('the button beside a newer file opens the update page', (shared) => withHost(shared, async (page, entry) => {

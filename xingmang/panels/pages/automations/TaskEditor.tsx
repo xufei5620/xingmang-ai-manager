@@ -71,14 +71,15 @@ function AiPicker({ options, providerId, onSelect }: AiPickerProps) {
   const anchor = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const current = findAi(options, providerId)
+  const placeholder = options.some(({ available }) => available) ? '选择 AI' : '暂无可用 AI'
   const logo = resolveAiLogo(providerId)
   return (
     <>
       <button ref={anchor} type="button" className="automations-chip" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(true)}>
-        {current && logo && <ProviderLogo name={logo} size={17} />}{current?.displayName ?? '选择 AI'}<Icon name="chevron-down" size={15} />
+        {current && logo && <ProviderLogo name={logo} size={17} />}{current?.displayName ?? placeholder}<Icon name="chevron-down" size={15} />
       </button>
       {open && (
-        <Popover anchor={anchor} width={260} label="选择 AI" compact onClose={() => setOpen(false)}>
+        <Popover anchor={anchor} width={260} label={placeholder} compact onClose={() => setOpen(false)}>
           <PopoverCard>
             {options.length === 0 && <p className="automations-menu-empty">暂无可用的 AI</p>}
             {options.map((option) => {
@@ -111,6 +112,7 @@ export function TaskEditor(props: TaskEditorProps) {
   const content = useRef<HTMLTextAreaElement>(null)
   const [submitted, setSubmitted] = useState(false)
   const problem = findDraftProblem(draft, aiOptions)
+  const toolProblem = problem?.field === 'install' || problem?.field === 'tools' ? problem : null
   const { schedule } = draft
   const template = findTemplate(draft.templateId)
   const waiting = describeWaiting(props.platform, draft.providerId)
@@ -127,7 +129,7 @@ export function TaskEditor(props: TaskEditorProps) {
       run()
       return
     }
-    if (problem.field === 'install') {
+    if (toolProblem) {
       setSubmitted(true)
       return
     }
@@ -198,10 +200,14 @@ export function TaskEditor(props: TaskEditorProps) {
         </div>
       </div>
       <div className="automations-editor-actions">
-        {submitted && problem?.field === 'install' && (
+        {submitted && toolProblem && (
           <div className="automations-install" role="status">
-            <span>{problem.text}</span>
-            {props.onOpenAgents && <button type="button" className="xm-link" disabled={busy} onClick={props.onOpenAgents}>去安装</button>}
+            <span>{toolProblem.text}</span>
+            {props.onOpenAgents && (
+              <button type="button" className="xm-link" disabled={busy} onClick={props.onOpenAgents}>
+                {toolProblem.field === 'install' ? '去安装' : '查看工具'}
+              </button>
+            )}
           </div>
         )}
         {mode === 'edit' && <Button variant="quiet" className="automations-remove" disabled={busy} onClick={props.onRemove}>删除</Button>}
