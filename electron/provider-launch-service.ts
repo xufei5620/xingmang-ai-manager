@@ -44,7 +44,6 @@ import { type MacosTerminalLaunchPlan, MacosTerminalNotStartedError } from './ma
 import { ensureProjectInstructions, readProjectInstructionsTemplate } from './project-instructions'
 import { syncCodexRelayDotenv } from './codex-relay-dotenv'
 import { withRelayNoProxy } from './relay-no-proxy'
-import { relayDirectHosts } from './relay-sites'
 import { redactHomeDirectory } from './startup-log'
 import { withSystemCertificateTrust } from './system-certificate-trust'
 import type {
@@ -331,7 +330,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
   const {
     store, serviceOptions, windowsExecutionMode, platform, providerRoots, runtimeLog, projectInstructionsState,
     serializeConfigWrite, inspectNativeProviderConfig, resolveVerifiedCliCommand, launchLinuxTerminalForService,
-    launchCliPowerShellForService, launchMacosTerminalForService, withoutDeadLoopbackProxies, relayBehindProxy, relayReachableDirectly, installationQueue,
+    launchCliPowerShellForService, launchMacosTerminalForService, withoutDeadLoopbackProxies, relayHostPastProxy, installationQueue,
     findInstalledExecutable, preferredNodeDirectories, resolveServiceNpmGlobalRoot, currentWindowsLivePath,
     toolLaunchedAt, toolRouteRestartPending,
   } = context
@@ -449,22 +448,24 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
   /** Windows、Linux：去掉没开的本机代理以后还剩着代理，就让工具直接连星芒（relay-no-proxy.ts）。 */
   async function toolNetworkEnvironment(env: NodeJS.ProcessEnv, provider: ProviderId): Promise<NodeJS.ProcessEnv> {
     const live = await withoutDeadLoopbackProxies(env, provider)
-    return await relayBehindProxy(live) && await toolReachesRelayDirectly(provider) ? withRelayNoProxy(live, platform) : live
+    const hosts = await toolDirectHosts(provider, live)
+    return hosts.length ? withRelayNoProxy(live, platform, hosts) : live
   }
 
   /**
-   * 直接连不上时，把以前给 Codex 桌面端写下的那几行撤掉：Codex 命令行也读那份 `.env`，而且盖过这里给的环境，
-   * 留着就会绕开这台电脑唯一能用的代理。
+   * 这次打开时能直接连的那条线路，没有就是空的。以前给 Codex 桌面端写下的那几行要跟着改：Codex 命令行也读那份
+   * `.env`，而且盖过这里给的环境，留着旧的不是绕开这台电脑唯一能用的代理，就是漏掉现在这条线路。
    */
-  async function toolReachesRelayDirectly(provider: ProviderId): Promise<boolean> {
-    const direct = await relayReachableDirectly(provider)
-    if (!direct && provider === 'codex') await writeCodexRelayDotenv(false)
-    return direct
+  async function toolDirectHosts(provider: ProviderId, env: NodeJS.ProcessEnv | null): Promise<string[]> {
+    const host = await relayHostPastProxy(provider, env)
+    if (host === undefined) return []
+    if (provider === 'codex') await writeCodexRelayDotenv(host, true)
+    return host === null ? [] : [host]
   }
 
-  async function writeCodexRelayDotenv(direct: boolean): Promise<void> {
+  async function writeCodexRelayDotenv(host: string | null, existingOnly = false): Promise<void> {
     try {
-      await writeBeforeLaunch(() => syncCodexRelayDotenv(providerRoots.codexHome, direct, process.env))
+      await writeBeforeLaunch(() => syncCodexRelayDotenv(providerRoots.codexHome, host, process.env, existingOnly))
     } catch (error) {
       // 写不进去不挡打开，跟以前一样跟着电脑里的代理走。
       runtimeLog?.log('warn', 'network', 'codex-relay-dotenv.failed', '没能让 Codex 直接连接星芒', { error: errorCodeOf(error) ?? 'unknown' })
@@ -472,9 +473,10 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
   }
 
   /** Codex 桌面端：电脑里开着代理时，直接连得上就写进它的 `.env`，连不上就撤掉。没开代理不动，那几行这时不起作用。 */
-  async function prepareCodexDesktopNetwork(): Promise<void> {
-    if (!inspectNativeProviderConfig('codex').matchesRelay || !await relayBehindProxy(process.env)) return
-    await writeCodexRelayDotenv(await relayReachableDirectly('codex'))
+  async function prepareCodexDesktopNetwork(existingOnly = false): Promise<void> {
+    if (!inspectNativeProviderConfig('codex').matchesRelay) return
+    const host = await relayHostPastProxy('codex', process.env)
+    if (host !== undefined) await writeCodexRelayDotenv(host, existingOnly)
   }
 
   async function launchProviderOperation(
@@ -673,7 +675,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           withSystemCertificateTrust(providerEnv),
           macosShellOverrideVariables(provider, accountMode),
           // 客户写在 ~/.zshrc 里的代理这里看不到，所以每次都问；脚本里才接到 NO_PROXY 后面。
-          await toolReachesRelayDirectly(provider) ? relayDirectHosts() : [],
+          await toolDirectHosts(provider, null),
         ))
       } catch (error) {
         // open 交回来的退出码和原话挂在 cause 上，随这次失败一起进运行日志。窗口开了、工具没起来的，
@@ -945,5 +947,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     inspectCodexWorkspacePermissionsForService,
     trustCodexWorkspaceForService,
     setCodexDesktopLocale,
+    /** Codex 换了线路：写过那几行的，按新线路再试再写。 */
+    followCodexRelayDotenv: () => prepareCodexDesktopNetwork(true),
   }
 }

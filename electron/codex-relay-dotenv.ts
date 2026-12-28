@@ -9,7 +9,6 @@
  * 只加、只删自己这几行，客户写的一个字不动；客户自己在里面写过 NO_PROXY 的，听他的，不加。
  */
 import path from 'node:path'
-import { relayDirectHosts } from './relay-sites'
 import { mergeNoProxy } from './relay-no-proxy'
 import { ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 
@@ -29,27 +28,37 @@ const loopbackHosts = ['127.0.0.1', 'localhost', '::1']
 // 值原样放进单引号里。带引号、换行、反斜杠这类能跑出引号外面的一律不写，宁可这次不加。
 const plainNoProxyPattern = /^[\w.\-*:/[\]%, ]+$/
 
+const ownVariablePattern = /^(?:NO_PROXY|no_proxy)='[^']*'$/
+
 /**
- * 去掉星芒加的那几行，回到加之前的样子；null = 原来没有这份文件，客户后来也没往里写东西。开头那行后面找不到
- * 结尾的（客户删过一半）只认开头那一行，不往下吞客户的内容。
+ * 去掉星芒加的那几行，回到加之前的样子；null = 原来没有这份文件，客户后来也没往里写东西。客户加在这几行中间的
+ * 留下；结尾那行被客户删了的，只去掉开头和紧跟着的那两行，不往下吞客户的内容。
  */
 export function stripCodexRelayDotenv(content: string): string | null {
   const lines = content.split('\n')
   const kept: string[] = []
   let created = false
+  let unterminatedAt = -1
   for (let index = 0; index < lines.length; index++) {
     if (lines[index].trimEnd() !== blockStart) {
       kept.push(lines[index])
       continue
     }
-    const end = lines.findIndex((line, at) => at > index && at <= index + 3 && blockEnds.includes(line.trimEnd()))
-    if (end === -1) continue
+    const nextStart = lines.findIndex((line, at) => at > index && line.trimEnd() === blockStart)
+    let end = lines.findIndex((line, at) => at > index && blockEnds.includes(line.trimEnd()))
+    if (nextStart !== -1 && end > nextStart) end = -1
+    if (end === -1) {
+      while (index + 1 < lines.length && ownVariablePattern.test(lines[index + 1].trimEnd())) index++
+      continue
+    }
     const marker = lines[end].trimEnd()
     if (marker === blockEndCreated) created = true
-    // 后面没有客户新加的内容时，连补上的那个换行一起拿掉。
-    if (marker === blockEndUnterminated && kept.length && end === lines.length - 2 && !lines[end + 1]) return kept.join('\n')
+    if (marker === blockEndUnterminated) unterminatedAt = kept.length
+    kept.push(...lines.slice(index + 1, end).filter((line) => !ownVariablePattern.test(line.trimEnd())))
     index = end
   }
+  // 客户没有在后面新加内容时，连当初补上的那个换行一起拿掉。
+  if (unterminatedAt > 0 && kept.length === unterminatedAt + 1 && !kept[unterminatedAt]) kept.pop()
   const own = kept.join('\n')
   return created && !own ? null : own
 }
@@ -60,31 +69,40 @@ export function codexDotenvIsOnlyRelayBlock(content: string): boolean {
 }
 
 /**
- * 改好以后的整份内容，null = 不该有这份文件。inheritedNoProxy = 电脑里原来的 NO_PROXY：`.env` 会盖过它，得一起带上。
+ * 改好以后的整份内容，null = 不该有这份文件。host 是刚试过能直接连的那条线路，null = 直接连不上，撤掉。
+ * inheritedNoProxy = 电脑里原来的 NO_PROXY：`.env` 会盖过它，得一起带上。
  */
 export function buildCodexRelayDotenv(
   current: string | null,
-  direct: boolean,
+  host: string | null,
   inheritedNoProxy: readonly (string | undefined)[] = [],
-  hosts: readonly string[] = relayDirectHosts(),
 ): string | null {
   const own = current === null ? null : stripCodexRelayDotenv(current)
-  if (!direct || (own !== null && /^\s*(?:export\s+)?no_proxy\s*=/im.test(own))) return own
-  const merged = mergeNoProxy(inheritedNoProxy, [...hosts, ...loopbackHosts])
+  if (host === null || (own !== null && /^\s*(?:export\s+)?no_proxy\s*=/im.test(own))) return own
+  const merged = mergeNoProxy(inheritedNoProxy, [host, ...loopbackHosts])
   if (!plainNoProxyPattern.test(merged)) return own
   const unterminated = Boolean(own) && !own?.endsWith('\n')
   const end = own === null ? blockEndCreated : unterminated ? blockEndUnterminated : blockEnd
   return `${own ?? ''}${unterminated ? '\n' : ''}${blockStart}\nNO_PROXY='${merged}'\nno_proxy='${merged}'\n${end}\n`
 }
 
-/** 按这一次直接连不连得上星芒改 `.env`，没变化不写盘；原来没有这份文件的，撤的时候删掉。 */
-export async function syncCodexRelayDotenv(codexHome: string, direct: boolean, env: NodeJS.ProcessEnv): Promise<boolean> {
+/**
+ * 按这一次试出来的线路改 `.env`，没变化不写盘；原来没有这份文件的，撤的时候删掉。existingOnly = 只改已经写过的，
+ * 没写过的不新加。
+ */
+export async function syncCodexRelayDotenv(
+  codexHome: string,
+  host: string | null,
+  env: NodeJS.ProcessEnv,
+  existingOnly = false,
+): Promise<boolean> {
   const file = path.join(codexHome, '.env')
   const current = await readSafeUtf8File(file, label, maximumDotenvBytes)
+  if ((existingOnly || host === null) && !current?.includes(blockStart)) return false
   // 老记事本存的 GBK、UTF-16：按 UTF-8 读进来已经丢了原来的字节，再整份写回客户的中文就永久成了乱码。一个字节都不写。
   if (current !== null && /[\0\uFFFD]/.test(current)) throw new Error(`${label}不是 UTF-8 编码，未作修改`)
   const inherited = Object.entries(env).filter(([key]) => key.toUpperCase() === 'NO_PROXY').map(([, value]) => value)
-  const next = buildCodexRelayDotenv(current, direct, inherited)
+  const next = buildCodexRelayDotenv(current, host, inherited)
   if (next === current) return false
   if (next === null) {
     await removeSafeDataFile(file, label)

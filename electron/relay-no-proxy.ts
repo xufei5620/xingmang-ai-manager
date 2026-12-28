@@ -9,9 +9,9 @@
  * 大多数 VPN 软件不设环境变量，改的是系统设置里的代理。Claude Code、Grok 不看它；Codex 在长连接关着的时候看
  * （非 GPT 型号都是），所以系统设置里开着代理也算。
  *
- * 只加星芒自己的几个地址，别的照旧走客户的代理。直接连不上星芒的电脑（公司网络只许走代理）什么都不加。
+ * 只加这个工具正在用的、刚试过能直接连的那条线路，没试过的线路不写，别的照旧走客户的代理。直接连不上的电脑
+ * （公司网络只许走代理）什么都不加。
  */
-import { relayDirectHosts } from './relay-sites'
 import { staleProxyVariableNames } from './stale-proxy-environment'
 
 /** 打开工具时最多为这一问等这么久；直接连得上时一般一两百毫秒。没问出来就照旧，不加。 */
@@ -37,7 +37,7 @@ export function mergeNoProxy(existing: readonly (string | undefined)[], hosts: r
 export function withRelayNoProxy(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
-  hosts: readonly string[] = relayDirectHosts(),
+  hosts: readonly string[],
 ): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {}
   const existing: (string | undefined)[] = []

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { buildCodexRelayDotenv } from './codex-relay-dotenv'
-import { relayDirectHosts } from './relay-sites'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -5078,7 +5077,7 @@ describe('Darwin Codex Desktop integration', () => {
     await service.launchCodexDesktop('open', { isDestroyed: () => false, send: vi.fn() })
 
     expect(presentAtLaunch).toBe(written)
-    if (written) expect(fs.readFileSync(dotenv, 'utf8')).toContain(`NO_PROXY='${relayDirectHosts().join(',')},127.0.0.1`)
+    if (written) expect(fs.readFileSync(dotenv, 'utf8')).toContain("NO_PROXY='xm.solov.cc,127.0.0.1")
   })
 
   it('opens the verified Darwin desktop app without CLI, Node, or npm installed', async () => {
@@ -6947,7 +6946,7 @@ describe('opening a CLI on Windows', () => {
 
     const env = launchCliPowerShell.mock.calls[0]?.[0].env ?? {}
     expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
-    expect(env.NO_PROXY?.split(',')).toEqual(reachable ? ['corp.example', ...relayDirectHosts()] : ['corp.example'])
+    expect(env.NO_PROXY?.split(',')).toEqual(reachable ? ['corp.example', 'xm.solov.cc'] : ['corp.example'])
     expect(relayReachableDirectly).toHaveBeenCalledTimes(1)
   })
 
@@ -6969,21 +6968,21 @@ describe('opening a CLI on Windows', () => {
     const { userHome, workspace } = project('xingmang-windows-open-system-proxy-')
     const launchCliPowerShell = vi.fn<NonNullable<SystemServiceOptions['launchCliPowerShell']>>(async () => undefined)
 
-    await windowsLaunchService(userHome, launchCliPowerShell, undefined, {}, {
+    await windowsLaunchService(userHome, launchCliPowerShell, undefined, { actualBaseUrl: 'https://xm.solov.cc/v1' }, {
       relayBehindSystemProxy: async () => true,
       relayReachableDirectly: async () => true,
     }).launchProvider('codex', workspace)
 
-    expect(launchCliPowerShell.mock.calls[0]?.[0].env?.NO_PROXY).toBe(relayDirectHosts().join(','))
+    expect(launchCliPowerShell.mock.calls[0]?.[0].env?.NO_PROXY).toBe('xm.solov.cc')
   })
 
   it('takes the Codex desktop lines back out when only the proxy reaches Xingmang', async () => {
     const { userHome, workspace } = project('xingmang-windows-open-proxy-only-')
     const codexHome = path.join(userHome, '.codex')
     fs.mkdirSync(codexHome, { recursive: true })
-    fs.writeFileSync(path.join(codexHome, '.env'), buildCodexRelayDotenv('MINE=1\n', true) ?? '', 'utf8')
+    fs.writeFileSync(path.join(codexHome, '.env'), buildCodexRelayDotenv('MINE=1\n', 'xm.solov.cc') ?? '', 'utf8')
 
-    await windowsLaunchService(userHome, vi.fn(async () => undefined), undefined, {}, {
+    await windowsLaunchService(userHome, vi.fn(async () => undefined), undefined, { actualBaseUrl: 'https://xm.solov.cc/v1' }, {
       relayBehindSystemProxy: async () => true,
       relayReachableDirectly: async () => false,
     }).launchProvider('codex', workspace)
