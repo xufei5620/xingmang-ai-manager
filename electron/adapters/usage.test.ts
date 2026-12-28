@@ -35,7 +35,9 @@ function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', uni
         && (!day || (day >= query.startDate! && day <= query.endDate!))
     }).sort((left, right) => right.id - left.id)
     const quota = matching.reduce((total, item) => total + item.quota, 0)
-    return { page, pageSize, total: matching.length, records: query.statsOnly ? [] : matching.slice((page - 1) * pageSize, page * pageSize), stats: { quota, rpm: null, tpm: null } }
+    // 跟真站点一样：给的编号只是这次查询里的第几条，每换一种查法都从 1 数起。
+    const listed = matching.slice((page - 1) * pageSize, page * pageSize).map((item, index) => ({ ...item, id: site === 'solov' ? (page - 1) * pageSize + index + 1 : item.id }))
+    return { page, pageSize, total: matching.length, records: query.statsOnly ? [] : listed, stats: { quota, rpm: null, tpm: null } }
   })
   const getBalance = vi.fn(async () => ({ quota: 1, usedQuota: 0, quotaPerUnit: unit, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 1 }))
   const getDashboard = vi.fn(async ({ startTimestamp, endTimestamp }: { startTimestamp: number; endTimestamp: number }) => {
@@ -113,18 +115,308 @@ describe('usage adapter', () => {
       record(7, new Date(2026, 11, 23, 12), { type: 7 }),
     ] })
     const page = valueOf(await service.listRequests(firstPage))
-    expect(page.requests.map(({ recordId, billing, outcome, amount }) => [recordId, billing, outcome, amount])).toEqual([
-      ['5', { kind: 'unknown' }, 'completed', 1],
-      ['4', { kind: 'free' }, 'refunded', -.5],
-      ['3', { kind: 'free' }, 'failed', 0],
-      ['2', { kind: 'subscription', planTitle: '示例套餐' }, 'completed', 1],
-      ['1', { kind: 'balance' }, 'completed', 1],
+    expect(page.requests.map(({ requestId, billing, outcome, amount }) => [requestId, billing, outcome, amount])).toEqual([
+      ['req-5', { kind: 'unknown' }, 'completed', 1],
+      ['req-4', { kind: 'free' }, 'refunded', -.5],
+      ['req-3', { kind: 'free' }, 'failed', 0],
+      ['req-2', { kind: 'subscription', planTitle: '示例套餐' }, 'completed', 1],
+      ['req-1', { kind: 'balance' }, 'completed', 1],
     ])
     expect(page.requests[0]).toMatchObject({ origin: 'external-app', keyName: '网站后台', sourceId: 'external-app' })
     expect(page.requests[4]).toMatchObject({ origin: 'unmatched', keyName: null, sourceId: 'codex', durationMs: 4000, firstResponseMs: 600 })
     expect(page.requests[2]).toMatchObject({ inputTokens: null, outputTokens: null, cachedTokens: null })
     expect(page).toMatchObject({ total: 5, totalAmount: 2.5, requestCount: 5, conversationCount: null, coveredFrom: null })
     expect(JSON.stringify(page)).not.toContain('upstream-secret')
+  })
+
+  // 真站点把每一类的编号都从 1 数起。照编号去重时，一次失败会顶掉一次成功，客户看到的条数和金额都少了。
+  it('keeps every call when failures and refunds carry the same row numbers', async () => {
+    const at = (second: number) => new Date(2026, 11, 23, 11, 38, second)
+    const { service } = setup({ records: [
+      ...[1, 2, 3, 4].map((id) => record(id, at(id))),
+      ...[5, 6, 7, 8, 9].map((id) => record(id, at(29), { type: 5, quota: 0, tokenName: 'demo-GPT-对话' })),
+      record(10, at(40), { type: 6, quota: 250_000 }),
+    ] })
+    const page = valueOf(await service.listRequests(firstPage))
+    expect(page.requests.map(({ requestId }) => requestId)).toEqual(['req-10', 'req-9', 'req-8', 'req-7', 'req-6', 'req-5', 'req-4', 'req-3', 'req-2', 'req-1'])
+    expect(page).toMatchObject({ total: 10, totalAmount: 3.5 })
+    expect(new Set(page.requests.map(({ recordId }) => recordId)).size).toBe(10)
+    expect(valueOf(await service.getOverview({ span: week }))).toMatchObject({ totalAmount: 3.5 })
+  })
+
+  it('lists one failure for a request the site retried, and none when a retry got through', async () => {
+    const at = (second: number) => new Date(2026, 11, 23, 11, 38, second)
+    const failed = { type: 5, quota: 0 }
+    const { service } = setup({ records: [
+      record(1, at(1), { ...failed, requestId: 'retried' }), record(2, at(2), { ...failed, requestId: 'retried' }), record(3, at(3), { requestId: 'retried' }),
+      record(4, at(4), { ...failed, requestId: 'refused' }), record(5, at(5), { ...failed, requestId: 'refused' }),
+      record(6, at(6), { ...failed, requestId: '' }), record(7, at(7), { ...failed, requestId: '' }),
+    ] })
+    const page = valueOf(await service.listRequests(firstPage))
+    expect(page.requests.map(({ requestId, outcome }) => [requestId, outcome])).toEqual([[null, 'failed'], [null, 'failed'], ['refused', 'failed'], ['retried', 'completed']])
+    expect(page).toMatchObject({ total: 4, requestCount: 4, totalAmount: 1 })
+    expect(page.requests[2]?.occurredAt).toBe(at(5).toISOString())
+  })
+
+  describe('while new records keep arriving', () => {
+    const cutOff = Math.floor(now.getTime() / 1000) * 1000
+    const earlier = (count: number) => Array.from({ length: count }, (_, index) => record(index + 1, new Date(cutOff - (count - index) * 1000), { quota: (index + 1) * 1000 }))
+    async function readAll(service: UsageDomainService, count: number) {
+      const pages = await Promise.all(Array.from({ length: Math.ceil(count / 100) }, (_, index) => service.listRequests({ span: week, page: index + 1, pageSize: 100 })))
+      return pages.flatMap((page) => valueOf(page).requests.map(({ requestId }) => requestId))
+    }
+
+    it.each([2, 5, 6])('keeps type %i rows from the newest second even when an older timestamp interrupts them', async (type) => {
+      const records = Array.from({ length: 101 }, (_, index) => record(index + 1, new Date(cutOff - (index === 1 ? 1000 : 0)), {
+        type, quota: type === 5 ? 0 : 500_000,
+      }))
+      records[0]!.requestId = 'first-call'
+      if (type === 2) records.push(record(102, new Date(cutOff - 2000), { type: 5, quota: 0, requestId: 'first-call' }))
+      const { service, saved } = setup({ records })
+      const outcome = type === 2 ? 'completed' : type === 5 ? 'failed' : 'refunded'
+      const amount = type === 2 ? 1 : type === 5 ? 0 : -1
+      const found = valueOf(await service.listRequests({ ...firstPage, search: 'first-call' }))
+      expect(found.requests).toMatchObject([{ outcome, amount }])
+      expect(await readAll(service, 101)).toEqual([...records.slice(2, 101).reverse().map(({ requestId }) => requestId), 'first-call', 'req-2'])
+      expect(valueOf(await service.getOverview({ span: week })).totalAmount).toBe(101 * amount)
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ rowCount: 101 })
+      expect(saved[0]!.content.toString('utf8')).toContain(`,${amount},first-call\r\n`)
+    })
+
+    it.each([[201, 2], [200, 2], [200, 1], [300, 2]])('reads all %i original calls when a late write lands after counting page %i', async (count, page) => {
+      const records = earlier(count)
+      const arrival = new Date(cutOff - (count === 201 ? 2000 : 0))
+      if (count !== 201) for (const item of records) item.createdAt = now.toISOString()
+      const { service, getUsage, saved } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let inserted = false
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (inserted || query?.type !== 2 || query.page !== page) return result
+        inserted = true
+        records.push(record(9_001, arrival))
+        return { ...await answer(query), total: result.total }
+      })
+      const listed = await readAll(service, count + 1)
+      expect(inserted).toBe(true)
+      expect(listed.filter((id) => id !== 'req-9001')).toEqual(records.slice(0, count).reverse().map(({ requestId }) => requestId))
+      expect(new Set(listed).size).toBe(listed.length)
+      const amount = count * (count + 1) / 2 / 500 + (listed.length - count)
+      expect(valueOf(await service.listRequests(firstPage)).totalAmount).toBeCloseTo(amount)
+      expect(valueOf(await service.getOverview({ span: week })).totalAmount).toBeCloseTo(amount)
+      expect(valueOf(await service.listRequests({ ...firstPage, search: 'req-101' })).total).toBe(1)
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ rowCount: listed.length })
+      const lines = saved[0]!.content.toString('utf8').trim().split('\r\n').slice(1).map((line) => line.split(','))
+      expect(lines.map((cells) => cells.at(-1))).toEqual(listed)
+      expect(lines.reduce((sum, cells) => sum + Number(cells.at(-2)), 0)).toBeCloseTo(amount)
+    })
+
+    it.each([2, 5, 6])('opens the same recent type %i request after a refresh changes the newest second', async (type) => {
+      const records = earlier(100).map((item) => ({ ...item, type }))
+      records[99]!.createdAt = records[97]!.createdAt
+      const { service, state } = setup({ records })
+      const recent = valueOf(await service.listRequests(firstPage)).requests[0]!
+      expect(recent.requestId).toBe('req-99')
+      records.push(record(101, new Date(cutOff), { type }))
+      state.now += 31_000
+      const page = valueOf(await service.listRequests(firstPage))
+      expect(page.requests.find((item) => item.recordId === recent.recordId)).toEqual(recent)
+    })
+
+    it.each([100, 101])('keeps the oldest successful request when the first page changes during the reread of %i calls', async (count) => {
+      const records = earlier(count)
+      if (count === 100) for (const item of records) item.createdAt = now.toISOString()
+      records[0]!.requestId = 'first-call'
+      records.push(record(0, new Date(cutOff - 200_000), { type: 5, quota: 0, requestId: 'first-call' }))
+      const { service, getUsage, saved } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let reads = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type !== 2 || query.page !== 1 || ++reads !== 2) return result
+        records.push(record(9_001, new Date(cutOff - (count === 100 ? 0 : 2000))))
+        return { ...await answer(query), total: result.total }
+      })
+      const found = valueOf(await service.listRequests({ ...firstPage, search: 'first-call' }))
+      expect(found.requests).toMatchObject([{ outcome: 'completed', amount: .002 }])
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ saved: true })
+      expect(saved[0]!.content.toString('utf8')).toContain(',成功,0.002,first-call\r\n')
+    })
+
+    it.each(['', 'same'])('keeps equal calls with request id "%s" numbered from the oldest across date changes', async (requestId) => {
+      const records = [record(1, new Date(2026, 11, 21)), record(2, now, { requestId }), record(3, now, { requestId })]
+      const { service, state } = setup({ records })
+      const recent = valueOf(await service.listRequests(firstPage)).requests.slice(0, 2)
+      expect(recent[0]!.recordId).not.toBe(recent[1]!.recordId)
+      records.push(record(4, now, { requestId, quota: 250_000 }))
+      state.now += 31_000
+      const page = valueOf(await service.listRequests({ ...firstPage, span: { from: week.to, to: week.to } }))
+      expect(page.requests.slice(1)).toEqual(recent)
+      expect(page.totalAmount).toBe(2.5)
+    })
+
+    it('detects a shifted page and keeps the right selection even when the count is capped', async () => {
+      const records = earlier(10_100)
+      const { service, state, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let inserted = false
+      getUsage.mockImplementation(async (query) => {
+        if (!inserted && query?.page === 2) {
+          inserted = true
+          records.push(record(10_101, new Date(cutOff - 90_000)))
+        }
+        const result = await answer(query)
+        return { ...result, total: Math.min(10_000, result.total) }
+      })
+      const listed = await readAll(service, 5_000)
+      expect(new Set(listed).size).toBe(5_000)
+      expect(listed).toContain('req-10101')
+      const recent = valueOf(await service.listRequests(firstPage)).requests[0]!
+      records.push(record(10_102, now))
+      state.now += 31_000
+      const page = valueOf(await service.listRequests(firstPage))
+      expect(page.requests.find((item) => item.recordId === recent.recordId)).toEqual(recent)
+    })
+
+    it('uses the latest server second minus a minute and finishes while newer calls keep arriving', async () => {
+      const records = earlier(201)
+      records[200]!.createdAt = new Date(cutOff - 90_000).toISOString()
+      const { service, getUsage, state } = setup({ records })
+      state.now -= 3_600_000
+      const answer = getUsage.getMockImplementation()!
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type === 2) records.push(record(records.length + 1, now))
+        return result
+      })
+      const pivot = cutOff / 1000 - 62
+      const listed = await readAll(service, 202)
+      expect(listed).toHaveLength(202)
+      expect(new Set(listed).size).toBe(202)
+      const calls = getUsage.mock.calls.map(([query]) => query).filter((query) => query?.type === 2)
+      expect(calls.filter((query) => query?.startTimestamp === pivot + 1)).toHaveLength(1)
+      expect(calls.filter((query) => query?.endTimestamp === pivot).map((query) => query?.page)).toEqual([1, 2, 1])
+    })
+
+    it.each([2, 3])('checks the head after the last page and stops after three attempts with %i shifts', async (shifts) => {
+      const records = Array.from({ length: 200 }, (_, index) => record(index + 1, now))
+      const { service, getUsage, save } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let lastPages = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.page === Math.ceil(result.total / 100) && ++lastPages <= shifts) records.push(record(records.length + 1, now))
+        return result
+      })
+      const exported = await service.exportRecords({ span: week })
+      if (shifts === 2) expect(valueOf(exported)).toMatchObject({ saved: true, rowCount: 202 })
+      else {
+        expect(exported).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+        expect(save).not.toHaveBeenCalled()
+      }
+      expect(lastPages).toBe(3)
+    })
+
+    it('keeps the newest 5000 calls even when an early write belongs in the latest minute', async () => {
+      const records = earlier(5_050)
+      records[0]!.createdAt = records[5_049]!.createdAt
+      records[0]!.requestId = 'first-call'
+      const { service } = setup({ records })
+      const page = valueOf(await service.listRequests(firstPage))
+      expect(page).toMatchObject({ total: 5_000, coveredFrom: records[51]!.createdAt })
+      expect(page.requests.slice(0, 2).map((item) => item.requestId)).toEqual(['req-5050', 'first-call'])
+    })
+
+    it('accepts a single partial page when a new row already made it into the list but not the count', async () => {
+      const records = earlier(201)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let shortReads = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type !== 2 || result.total >= 100) return result
+        shortReads += 1
+        records.push(record(records.length + 1, now))
+        return { ...await answer(query), total: result.total }
+      })
+      expect(valueOf(await service.listRequests(firstPage))).toMatchObject({ total: 202 })
+      expect(shortReads).toBe(1)
+    })
+
+    it('does not save or cache a scan with a short middle page even if all totals agree', async () => {
+      const { service, getUsage, save } = setup({ records: earlier(301) })
+      const answer = getUsage.getMockImplementation()!
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        return query?.page === 2 ? { ...result, records: result.records.slice(1) } : result
+      })
+      expect(await service.exportRecords({ span: week })).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+      expect(save).not.toHaveBeenCalled()
+      getUsage.mockImplementation(answer)
+      expect(valueOf(await service.listRequests(firstPage)).total).toBe(301)
+    })
+
+    it('discards a shared scan when the account changes during the final first-page check', async () => {
+      const { service, getUsage, state, save } = setup({ records: earlier(201) })
+      const answer = getUsage.getMockImplementation()!
+      let readLaterPage = false
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.page === 2) readLaterPage = true
+        if (readLaterPage && query?.page === 1) state.revision += 1
+        return result
+      })
+      const results = await Promise.all([service.listRequests(firstPage), service.exportRecords({ span: week })])
+      for (const result of results) expect(result).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(save).not.toHaveBeenCalled()
+    })
+
+    it.each([[200, 1], [250, 1], [250, 2]])('lists each of %i calls once when more come in after reading page %i', async (count, arrivesAfter) => {
+      const records = earlier(count)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let reads = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        if (query?.type === 2 && (reads += 1) === arrivesAfter) records.push(record(9_001, new Date(cutOff)))
+        return result
+      })
+      const listed = await readAll(service, count + 1)
+      expect(new Set(listed).size).toBe(listed.length)
+      expect(listed.filter((id) => id !== 'req-9001')).toEqual(records.slice(0, count).reverse().map(({ requestId }) => requestId))
+      const { totalAmount } = valueOf(await service.listRequests(firstPage))
+      expect(totalAmount).toBeCloseTo(count * (count + 1) / 2 * 1000 / 500_000 + (listed.length - count))
+    })
+
+    // 站点先数总数、再取这一页，两步中间来的那条在列表里，不在总数里。
+    it('keeps both calls when one lands between the count and the list', async () => {
+      const records = earlier(150)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let isFirst = true
+      getUsage.mockImplementation(async (query) => {
+        if (query?.type !== 2 || !isFirst) return answer(query)
+        isFirst = false
+        records.push(record(9_001, new Date(cutOff)))
+        return { ...await answer(query), total: 150 }
+      })
+      const listed = await readAll(service, 151)
+      expect(listed).toEqual(['req-9001', ...records.slice(0, 150).reverse().map(({ requestId }) => requestId)])
+    })
+
+    it('says it could not read rather than showing a short list when the total never settles', async () => {
+      const records = earlier(250)
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let extra = 0
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        return query?.type === 2 ? { ...result, total: result.total + (extra += 1) } : result
+      })
+      expect(await service.listRequests(firstPage)).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+      getUsage.mockImplementation(answer)
+      expect(valueOf(await service.listRequests(firstPage)).total).toBe(250)
+    })
   })
 
   it('sums the whole filtered set, not just the visible page', async () => {
