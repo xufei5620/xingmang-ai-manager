@@ -257,6 +257,16 @@ describe('decideIdleInstall', () => {
 })
 
 describe('the download selected for quit', () => {
+  it('drops a pending automatic quit install when the rollback pause resumes, but allows a new manual choice', () => {
+    let state = snapshot({ downloadId: 7, requiredVersion: '0.2.22', pausedAfterRollback: false })
+    const automatic = selectQuitUpdate(() => state)
+    expect(automatic?.isCurrent()).toBe(true)
+    state = { ...state, requiredVersion: null, pausedAfterRollback: true }
+    expect(automatic?.isCurrent()).toBe(false)
+    const manual = selectQuitUpdate(() => state)
+    expect(manual?.isCurrent()).toBe(true)
+  })
+
   it('keeps approval across unrelated notifications but never transfers it to a different download', () => {
     const original = snapshot({ downloadId: 7 })
     let state = original

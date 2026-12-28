@@ -4110,8 +4110,7 @@ if (!hasSingleInstanceLock) {
         }
         const update = selectQuitUpdate(() => updaterService.getState())
         if (!update) return 'quit'
-        const { version, installMethod } = update
-        const { pausedAfterRollback } = updaterService.getState()
+        const { version, installMethod, pausedAfterRollback } = update
         // 上面等的那几秒里系统可能已经开始关机：不装、不问，也不记「退出时试过了」。
         const decision = decideQuitInstall({ autoUpdate: updaterService.autoUpdateEnabled(), version, record: pendingUpdateRecord, installMethod, systemShuttingDown: lifecycle.isSystemShuttingDown, standardAccount })
         if (decision === 'later') {

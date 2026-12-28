@@ -247,8 +247,11 @@ export function selectQuitUpdate(getState: () => UpdateSnapshot) {
   return {
     ...offer,
     installMethod: selected.installMethod,
+    pausedAfterRollback: selected.pausedAfterRollback,
     isCurrent(): boolean {
       const current = getState()
+      // 退出预告或写记录期间紧急更新可能已解除。同一份包也要等客户重新确认。
+      if (current.pausedAfterRollback && !selected.pausedAfterRollback) return false
       return current.downloadId === selected.downloadId && current.availableVersion === offer.version
         && current.installMethod === selected.installMethod && quitOffer(current) !== null
     },
