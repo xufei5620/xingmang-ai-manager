@@ -39,8 +39,17 @@ export function runPageShortcut(event: KeyPress, state: ShortcutState, dialogOpe
   if (!event.repeat && !dialogOpen) open(page)
 }
 
-export function hasOpenDialog(): boolean {
-  return document.querySelector('.xm-overlay-root [role="dialog"]') !== null
+export function hasOpenDialog(except?: 'settings'): boolean {
+  const dialog = except === 'settings' ? '[role="dialog"]:not(.xm-settings)' : '[role="dialog"]'
+  return document.querySelector(`.xm-overlay-root ${dialog}, .xm-overlay-root [role="alertdialog"]`) !== null
+}
+
+/** 关窗确认、设置里的二级弹窗各自管理开关，关掉时外壳不一定会重新渲染。 */
+export function watchDialogs(changed: () => void): () => void {
+  const overlays = document.querySelector('.xm-overlay-root')
+  const observer = new MutationObserver(changed)
+  if (overlays) observer.observe(overlays, { childList: true, subtree: true })
+  return () => observer.disconnect()
 }
 
 export function useHostShortcuts(state: ShortcutState, open: (page: ShortcutPage) => void): void {

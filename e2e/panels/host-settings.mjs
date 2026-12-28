@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), chat: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), storage: new Set(), updates: new Set(), window: new Set() }
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), chat: new Set(), closeWindow: new Set(), deviceData: new Set(), messages: new Set(), settings: new Set(), storage: new Set(), updates: new Set(), window: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -36,6 +36,11 @@ function installFakeBridge() {
   let offline = setup.offline ?? false
   const restoring = () => ({ authenticated: false, sessionRevision: 0, account: null, restoring: { siteId: 'xm', accountUserId: 7, retrying: true, customerMessage: '暂时连不上账号服务' }, pendingTwoFactor: null, expiredNotice: null, capabilities })
   let signedOut = setup.signedOut ?? false
+  let requested = null
+  function requestConversation(conversationId) {
+    requested = { kind: 'conversation', conversationId }
+    emit('messages', { type: 'open-requested', sessionRevision: 1 })
+  }
   const session = () => signedOut ? { ...restoring(), restoring: null } : offline ? restoring() : ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
@@ -123,6 +128,10 @@ function installFakeBridge() {
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }),
       saveDraft: async () => ok({ kept: true }),
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
+      getConversation: record('getConversation', async ({ conversationId }) => {
+        const { createFakeConversation, createFakeMessage } = await import('/xingmang/panels/host/fake-bridge.ts')
+        return ok(createFakeConversation(conversationId, { messages: [createFakeMessage('answer', 'turn', 'assistant', '通知里的回复')] }))
+      }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
     window: { getState: async () => ok({ platform: setup.platform ?? 'windows', maximized: false, theme: setup.theme ?? 'light' }), retrySignIn: record('retrySignIn', async () => {
@@ -180,7 +189,15 @@ function installFakeBridge() {
           setAvatar: record('setAvatar', async (next) => { if (setup.avatarFails) { setup.avatarFails = false; return fail('UNAVAILABLE', '头像未能保存') } avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
           subscribe: listen('avatars'),
         },
-        messages: { getMessages: async () => fail('UNAUTHENTICATED', '请先登录。'), subscribe: quiet },
+        messages: {
+          getSnapshot: async () => ok({ categories: [], items: [], unreadCount: 0 }),
+          takeRequested: record('takeRequested', async () => {
+            const target = requested
+            requested = null
+            return ok({ target })
+          }),
+          subscribe: listen('messages'),
+        },
         automations: {
           getOverview: record('readAutomations', async () => fail(offline ? 'UNAUTHENTICATED' : 'UNAVAILABLE', offline ? '请先登录。' : '自动任务读取失败')),
           subscribe: quiet,
@@ -238,7 +255,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, requestConversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open, visit }) {
@@ -550,6 +567,119 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Escape')
     await confirm.waitFor({ state: 'detached' })
     await settings(page).waitFor()
+  })
+
+  const notificationSetup = { domains: ['avatars', 'settings', 'messages', 'closeWindow', 'updates'] }
+  const settle = (page) => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+
+  async function clickConversationNotice(page) {
+    await page.evaluate(() => window.fakeHost.requestConversation('finished'))
+    await settle(page)
+    // 启动时空取一次，点击时再取一次。取走以后主程序不会重发。
+    assert.equal((await called(page, 'takeRequested')).length, 2)
+    assert.deepEqual(await called(page, 'getConversation'), [])
+  }
+
+  async function expectRequestedConversation(page) {
+    await page.getByText('通知里的回复', { exact: true }).waitFor()
+    assert.deepEqual(await called(page, 'getConversation'), [[{ conversationId: 'finished' }]])
+    assert.equal((await called(page, 'takeRequested')).length, 2)
+  }
+
+  check('a tray update request changes the current settings window but leaves a confirmation alone', async (page) => {
+    for (const platform of ['windows', 'macos']) {
+      await openSettings(page, { platform }, '通用设置')
+      const original = await settings(page).elementHandle()
+      const updates = () => page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'updates' }))
+      await askToClose(page, 'before-updates')
+      const closing = page.getByRole('dialog', { name: '关闭窗口' })
+      await closing.waitFor()
+      await updates()
+      await settle(page)
+      assert.equal(await closing.count(), 1)
+      await page.keyboard.press('Escape')
+      await closing.waitFor({ state: 'detached' })
+      await settings(page).getByRole('heading', { name: '通用设置' }).waitFor()
+      await updates()
+      await settle(page)
+      assert.equal(await settings(page).getByRole('button', { name: '检查更新' }).count(), 1)
+      assert.equal(await page.getByRole('dialog').count(), 1)
+      assert.equal(await original.evaluate(element => element.isConnected), true)
+    }
+  })
+
+  check('a conversation notice waits for a sign-out confirmation before opening the reply', async (page) => {
+    await openSettings(page, notificationSetup)
+    await settings(page).getByRole('button', { name: '退出登录' }).click()
+    const confirm = page.getByRole('dialog', { name: '退出登录' })
+    await confirm.waitFor()
+    await clickConversationNotice(page)
+    assert.equal(await confirm.count(), 1)
+    await confirm.getByRole('button', { name: '取消' }).click()
+    await expectRequestedConversation(page)
+    assert.deepEqual(await called(page, 'logout'), [])
+  })
+
+  check('a conversation notice waits for the close question without switching the page underneath', async (page) => {
+    await openHost(page, notificationSetup)
+    await askToClose(page, 'before-reply')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await clickConversationNotice(page)
+    assert.equal(await closing.count(), 1)
+    await page.keyboard.press('Escape')
+    await expectRequestedConversation(page)
+    assert.deepEqual(await called(page, 'answerClose'), [[{ requestId: 'before-reply', choice: 'cancel', remember: false }]])
+  })
+
+  check('a conversation notice arriving together with a close question waits until it is withdrawn', async (page) => {
+    await openHost(page, notificationSetup)
+    await page.evaluate(() => {
+      window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: 'together', runningTaskCount: 2 })
+      window.fakeHost.requestConversation('finished')
+    })
+    await page.getByRole('dialog', { name: '关闭窗口' }).waitFor()
+    await settle(page)
+    assert.deepEqual(await called(page, 'getConversation'), [])
+    await page.evaluate(() => window.fakeHost.emit('closeWindow', { type: 'close-withdrawn', requestId: 'together' }))
+    await expectRequestedConversation(page)
+  })
+
+  check('a conversation notice keeps an unfinished nickname across settings tabs until saved or cancelled', async (page) => {
+    for (const action of ['保存', '取消']) {
+      await openSettings(page, notificationSetup)
+      await settings(page).getByRole('button', { name: '修改昵称' }).click()
+      const name = settings(page).getByRole('textbox', { name: '昵称' })
+      await name.fill('新昵称')
+      if (action === '保存') await settings(page).getByRole('button', { name: '通用设置' }).click()
+      await clickConversationNotice(page)
+      if (action === '保存') await settings(page).getByRole('button', { name: /账号资料/ }).click()
+      assert.equal(await name.inputValue(), '新昵称')
+      await settings(page).getByRole('button', { name: action, exact: true }).click()
+      await expectRequestedConversation(page)
+      assert.deepEqual(await called(page, 'rename'), action === '保存' ? [[{ displayName: '新昵称' }]] : [])
+    }
+  })
+
+  check('a conversation notice held for a dialog expires on account change', async (page) => {
+    await openHost(page, notificationSetup)
+    await askToClose(page, 'change-account')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await clickConversationNotice(page)
+    await page.evaluate(async () => {
+      const session = (await window.xingmangUi.account.getSession()).data
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 2, session: {
+        ...session, sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null },
+      } })
+    })
+    await settle(page)
+    await page.keyboard.press('Escape')
+    await closing.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: /小林/ }).first().waitFor()
+    await settle(page)
+    assert.deepEqual(await called(page, 'getConversation'), [])
+    assert.equal((await called(page, 'takeRequested')).length, 3)
   })
 
   check('closing the window asks once, over the settings too, and passes the answer on', async (page) => {
