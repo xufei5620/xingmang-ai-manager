@@ -72,7 +72,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
   const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly unsavedBoardCount: number; readonly proceed: () => void }>()
   const { run } = useSettingsAction()
   const { pending } = useSupportWarning()
-  const { guard, question } = useAccountLeave('before-open')
+  const { guard, question, savingFor } = useAccountLeave('before-open')
   // 这一次只为草稿询问，等候时已经存好就撤掉询问，不替客户点继续。
   if (waiting && !pending && !waiting.runningTaskCount && !waiting.unsavedBoardCount) setWaiting(undefined)
 
@@ -131,6 +131,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
     <AccountSwitcher
       accounts={entries.map((entry) => toSavedAccount(entry, urls.get(entry.savedAccountId)))}
       switchingId={switchingId}
+      savingFor={savingFor}
       failure={shownFailure?.message}
       problemCode={failure?.problemCode}
       failureAction={shownFailure?.actionHint === 'restart-app' ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
@@ -146,10 +147,10 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
       onBack={onBack}
       onSwitch={(id) => {
         const entry = entries.find(({ savedAccountId }) => savedAccountId === id)
-        if (entry) guard(() => askFirst(() => void switchTo(entry)))
+        if (entry) guard(() => askFirst(() => void switchTo(entry)), id)
       }}
       onRemove={(id) => void remove(id)}
-      onAdd={() => guard(() => askFirst(() => onSignIn({ kind: 'add' })))}
+      onAdd={() => guard(() => askFirst(() => onSignIn({ kind: 'add' })), null)}
     />
   )
 }

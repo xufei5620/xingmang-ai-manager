@@ -1,7 +1,11 @@
 import { realmOwnerKey, type RealmAccountOwner } from '../realm-account'
-import { BotRequestError } from './bot-errors'
+import type { UnattendedModelClient } from '../unattended-model/client'
+import type { BotEngine } from './bot-engine'
+import { BotRequestError, BotStepError } from './bot-errors'
 import { cleanLine } from './bot-input'
 import type { BotStore } from './bot-store'
+
+const changedRequest = '任务描述已更改，已取消生成配置。请确认后再生成。'
 
 /** 交过来的字按当时的账号排队。切页再读、退出、切回同一账号，都要等前面的写入。 */
 export function createRequestDrafts(store: Pick<BotStore, 'readRequest' | 'writeRequest'>) {
@@ -59,14 +63,60 @@ export function createRequestDrafts(store: Pick<BotStore, 'readRequest' | 'write
     return batch.done
   }
 
+  function assertCurrent(atClick: number): void {
+    if (revision !== atClick) throw new BotRequestError('STALE_REVISION', changedRequest)
+  }
+
+  /** 每次运行的 signal 贯穿准备和发送。只标记生成配置的这一次，不影响已经启用的 Bot 和试运行。 */
+  function guardGeneration(describe: BotEngine, client: Pick<UnattendedModelClient, 'complete'>) {
+    const generations = new WeakMap<AbortSignal, number>()
+    const engine: BotEngine = {
+      ...describe,
+      prepare(bot, context) {
+        if (submitted?.draftId !== bot.botId) throw new BotStepError('other', '生成配置', changedRequest)
+        generations.set(context.signal, submitted.revision)
+        return describe.prepare(bot, context)
+      },
+    }
+    const model: Pick<UnattendedModelClient, 'complete'> = {
+      async complete(input) {
+        const atClick = generations.get(input.signal)
+        if (atClick === undefined) return client.complete(input)
+        // 选好 AI 之后还要等材料写盘、查型号、记录交接。只在交出前拦，已发出的照常接收结果。
+        let canceled: BotStepError | undefined
+        function check() {
+          if (atClick === revision) return
+          canceled = new BotStepError('other', '生成配置', changedRequest)
+          throw canceled
+        }
+        try {
+          return await client.complete({
+            ...input,
+            async onHandedOver(target) {
+              check()
+              await input.onHandedOver(target)
+              check()
+            },
+          })
+        } catch (error) {
+          // 模型客户端会把交接回调的异常统一翻译成「无法保存运行记录」。
+          throw canceled ?? error
+        }
+      },
+    }
+    return { engine, model }
+  }
+
   return {
     read: (owner: RealmAccountOwner) => enqueue(() => read(owner)),
     save,
+    assertCurrent,
+    guardGeneration,
     /** 输入框交来的原文可能还没写完。只有这次输入没存成时，才拿它替换不相符的旧稿。 */
     prepare(owner: RealmAccountOwner, request: string, atClick: number): Promise<string> {
       return enqueue(async () => {
         // 等待登录或排队期间已改写、清空，不能再拿旧输入开始生成。
-        if (revision !== atClick) throw new BotRequestError('STALE_REVISION', '任务描述已更改，请确认后再生成配置')
+        assertCurrent(atClick)
         if (failed?.key === realmOwnerKey(owner) && cleanLine(failed.text) === request) {
           const original = failed.text
           await write(owner, original)

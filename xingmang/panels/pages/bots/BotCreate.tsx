@@ -35,7 +35,7 @@ function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, r
         <div className="bots-own">
           <h1>新建 Bot</h1>
           {failed && <Notice tone="failed" icon="triangle-alert" title="没有生成配置" detail={failed.failureMessage ?? '请稍后重试。'} />}
-          <DescribeBox key={failed?.draftId} initialRequest={request} failedRequest={failed?.request} voiceButton={voiceButton} onDescribe={actions.onDescribe} requestDraft={requestDraft} />
+          <DescribeBox key={failed?.draftId} initialRequest={request} failedRequest={failed?.request} voiceButton={voiceButton} onDescribe={actions.onDescribe} onNotify={actions.onNotify} requestDraft={requestDraft} />
           {suggestedKinds.length > 0 && <><h2 className="bots-heading spacious">推荐模板</h2><SuggestedBots kinds={suggestedKinds} onAdd={actions.onAddSuggested} /></>}
         </div>
       </div>

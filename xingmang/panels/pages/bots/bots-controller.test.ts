@@ -211,6 +211,20 @@ describe('createBotsController', () => {
     expect(controller.getState().view).toEqual({ page: 'create', draft: null, request: writing.request })
   })
 
+  it('keeps a reopened editor separate from a late generation and its failure', async () => {
+    const writing = { ...allowedDraft, phase: 'writing' as const, revision: 1 }
+    const { controller, actions, emit } = setUp({ describeDraft: () => ok(writing) })
+    await settle()
+    actions.onCreate()
+    const first = actions.onDescribe('原来每天汇总')
+    actions.onOpenOverview()
+    actions.onCreate()
+    await first
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: { ...writing, phase: 'failed', failedAt: 'writing', revision: 2 } })
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+  })
+
   it('lets the editor read a newer request instead of restoring the discarded one', async () => {
     const { controller, actions } = await openDraft(allowedDraft, { discardDraft: () => ok({ useSavedRequest: true }) })
     await actions.onDiscardDraft()

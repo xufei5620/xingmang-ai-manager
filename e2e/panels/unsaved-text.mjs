@@ -61,6 +61,7 @@ function installFakeHost() {
       describeDraft: async ({ request }) => {
         window.submissions = [...(window.submissions ?? []), { request, stored: sessionStorage.getItem(botRequest) }]
         sessionStorage.setItem('test-bot-submitted', 'yes')
+        if (window.delayDraft) await new Promise((resolve) => { window.finishDescribe = resolve })
         const draft = { ...(await bots()).salesDraft, request }
         if (!window.writeLater) return ok(draft)
         window.failWriting = () => {
@@ -99,8 +100,11 @@ function installFakeHost() {
       getSession: async () => ok(session), getProfile: async () => ok(session.account),
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
       logout: async () => { calls.push('logout'); return ok(session) },
-      listSavedAccounts: async () => ok([{ savedAccountId: 'other', username: '另一位', isCurrent: false, sessionExpired: false }]),
-      switchSavedAccount: async () => { calls.push('switch'); return ok(session) },
+      listSavedAccounts: async () => ok([
+        { savedAccountId: 'other', username: '另一位', isCurrent: false, sessionExpired: false },
+        { savedAccountId: 'third', username: '第三位', isCurrent: false, sessionExpired: false },
+      ]),
+      switchSavedAccount: async ({ savedAccountId }) => { window.switchedTo = savedAccountId; calls.push('switch'); return ok(session) },
     }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
@@ -488,6 +492,68 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.calls), [])
     await confirm.getByRole('button', { name: '取消' }).click()
   }, () => { window.noBots = true; window.delaySave = true })
+
+  for (const route of ['overview', 'home']) {
+    for (const edit of ['周五记账', '']) {
+      checkHost(`bot draft keeps a later ${edit ? 'edit' : 'clear'} through ${route} when the first generation replies late`, async (page) => {
+        await goTo(page, /^Bot/)
+        await goTo(page, '新建 Bot')
+        await editableRequest(page).fill(draftText)
+        await goTo(page, '生成配置')
+        await page.waitForFunction(() => Boolean(window.finishDescribe))
+        if (route === 'home') {
+          await leaveBots(page)
+          await goTo(page, /^Bot/)
+        } else {
+          await goTo(page, '全部 Bot')
+        }
+        await goTo(page, '新建 Bot')
+        assert.equal(await editableRequest(page).inputValue(), draftText)
+        await editableRequest(page).fill(edit)
+        assert.equal(await storedRequest(page), edit || null)
+        await page.evaluate(() => window.finishDescribe())
+        await page.waitForFunction(() => Boolean(window.failWriting))
+        await page.evaluate(() => window.failWriting())
+        await editableRequest(page).waitFor()
+        assert.equal(await editableRequest(page).inputValue(), edit)
+        assert.equal(await storedRequest(page), edit || null)
+        await leaveBots(page)
+        await goTo(page, /^Bot/)
+        assert.equal(await editableRequest(page).inputValue(), edit)
+        assert.deepEqual(await page.evaluate(() => window.botWrites), [draftText, edit])
+      }, () => { window.delayDraft = true; window.writeLater = true; window.canKeepRequest = true })
+    }
+  }
+
+  checkHost('bot draft identifies the chosen account and blocks another choice during a slow save', async (page) => {
+    await goTo(page, /^Bot/)
+    await editableRequest(page).fill(draftText)
+    await leaveAccount(page, 'switch')
+    const chosen = page.getByRole('menuitemradio', { name: /另一位/ })
+    const third = page.getByRole('menuitemradio', { name: /第三位/ })
+    assert.match(await chosen.innerText(), /正在保存/)
+    assert.equal(await chosen.getAttribute('aria-busy'), 'true')
+    assert.equal(await third.isDisabled(), true)
+    await third.evaluate((button) => button.click())
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+    await page.evaluate(() => window.finishSave())
+    await page.waitForFunction(() => window.calls.includes('switch'))
+    assert.equal(await page.evaluate(() => window.switchedTo), 'other')
+    assert.deepEqual(await page.evaluate(() => window.calls), ['switch'])
+  }, () => { window.noBots = true; window.delaySave = true; window.canKeepRequest = true })
+
+  checkHost('bot draft explains a canceled generation when leaving during the save', async (page) => {
+    await goTo(page, /^Bot/)
+    await editableRequest(page).fill(draftText)
+    await goTo(page, '生成配置')
+    await leaveBots(page)
+    await page.evaluate(() => window.finishSave())
+    await page.waitForFunction(() => sessionStorage.hasOwnProperty('test-bot-request-7'))
+    assert.equal(await page.evaluate(() => window.submissions), undefined)
+    assert.match(await page.locator('body').innerText(), /已取消生成配置/)
+    await goTo(page, /^Bot/)
+    assert.equal(await editableRequest(page).inputValue(), draftText)
+  }, () => { window.noBots = true; window.delaySave = true; window.canKeepRequest = true })
 
   checkHost('bot draft saves the actual input after a session renewal before generating once', async (page) => {
     const original = '  现在  每周五汇总  '

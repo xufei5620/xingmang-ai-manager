@@ -151,8 +151,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     // 晚到的旧一版不盖住新的。
     if (kept?.draftId !== draft.draftId || draft.revision < kept.revision) return
     kept = draft
-    // 留住这次点生成时的原话，写到一半才失败也能找回。重新进页时只读实际保存的描述。
-    if (server.view.page === 'create') commit({ view: { ...server.view, draft } })
+    // 新打开的输入框可能已写了下一句，上一份的进度只更新它自己的配置页。
+    if (server.view.page === 'create' && server.view.draft?.draftId === draft.draftId) commit({ view: { ...server.view, draft } })
   }
 
   function openDetail(bot: CompanionDetail, isNew = false): void {
@@ -280,11 +280,12 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onNotify: showToast,
 
     onDescribe: (request) => once('describe', async () => {
+      const from = visit
       return pay(`describe:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId }), (draft) => {
         kept = draft
         draftKnown = true
-        // 首次打开那一页也能直接描述；这时已经去看别的 Bot 的，不拉回来。
-        if (server.view.page !== 'detail') commit({ view: { page: 'create', draft, request } })
+        // 只有发起这次生成的页面才能用原话补回没存好的描述。
+        if (visit === from && server.view.page !== 'detail') commit({ view: { page: 'create', draft, request } })
       })
     }),
     onDiscardDraft: () => once('draft:cancel', async () => {
