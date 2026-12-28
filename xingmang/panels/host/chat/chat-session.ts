@@ -47,6 +47,8 @@ export interface OpenConversation {
   /** 客户在这条对话里改过的选项。没改过就照对话自己记的。 */
   choice?: ChatChoice
   outgoing?: OutgoingMessage
+  /** 正在为未发出的这句新开对话，原处仍可接着写下一句。 */
+  forking?: boolean
   /** 跟着 `outgoing` 一起的附件，再点一次发送还是这几个。 */
   outgoingAttachments?: ReadonlyArray<ChatMessageAttachmentInput>
   outgoingSkills?: ReadonlyArray<SkillForChat>
@@ -125,6 +127,7 @@ const maximumTitleLength = 40
 
 /** 停下来的卡片认得的原因；别的只写“未发送”，原因放在提示条里。 */
 const noticeCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
+  'CONVERSATION_IN_USE',
   'PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'TOOL_EXITED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_INSTALLED',
   'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'ATTACHMENT_LIMIT_EXCEEDED', 'MODEL_UNAVAILABLE',
 ])
@@ -223,6 +226,8 @@ export function createChatSession(options: ChatSessionOptions) {
   const folders = createOpenActions()
   const ledgers = new Map<string, SendLedger>()
   const loads = new Map<string, { events: ChatDomainEvent[] }>()
+  /** 新对话读好前还不在 conversations 里，仍要听它被移除、被别处用上的事件。 */
+  const pendingForks = new Set<{ source: string; target?: string }>()
   const buffers = new Map<string, ReturnType<typeof createEventBuffer>>()
   /** 换人、退出就加一：上一个人还没回来的结果一律不要。 */
   let generation = 0
@@ -411,11 +416,17 @@ export function createChatSession(options: ChatSessionOptions) {
 
   function receive(event: ChatDomainEvent) {
     if (event.type === 'account-scope-reset') {
+      pendingForks.clear()
       // 换登录时对话服务是停着的，放开以后再读一遍。换没换人由外面说，这里不清东西。
       if (event.lease && owner !== null) refresh()
       return
     }
     if (owner === null) return
+    if (event.type === 'conversation-removed' || event.type === 'turn-started') {
+      for (const fork of pendingForks) {
+        if (event.conversationId === fork.source || event.conversationId === fork.target) pendingForks.delete(fork)
+      }
+    }
     if (event.type === 'providers-changed') {
       catalogRead += 1
       applyCatalog(event.snapshot)
@@ -531,6 +542,61 @@ export function createChatSession(options: ChatSessionOptions) {
     const view = conversation(id)
     if (!view?.detail) return emptyChoice
     return settleChoice(providerOf(view.detail.providerId), view.choice ?? choiceOf(view.detail))
+  }
+
+  /** 只有新对话确实能打开，才把未发的那一句交过去。新写的字和后来改的选项仍属于原对话。 */
+  async function forkAndResend(id: string, isCurrent: () => boolean): Promise<string | undefined> {
+    const view = conversation(id)
+    const outgoing = view?.outgoing
+    if (view?.detail?.providerId !== 'codex' || outgoing?.status.kind !== 'blocked' || outgoing.status.code !== 'CONVERSATION_IN_USE'
+      || !isCurrent() || isBusy(view) || inFlight.has(id)) return
+    const started = generation
+    const source = view.detail
+    if (owner !== `${source.owner.siteId}:${source.owner.userId}`) return
+    const choice = choiceFor(id)
+    const fork: { source: string; target?: string } = { source: id }
+    const current = () => pendingForks.has(fork) && isCurrent() && conversation(id)?.outgoing === outgoing
+    const failed = (message?: string) => {
+      notify(message || '新对话没能打开，原来的消息还在，请重试')
+      return undefined
+    }
+    // 跟原地重试、发送框共用同一把锁。即使页面还来不及收起按钮，也只能选一条路。
+    pendingForks.add(fork)
+    inFlight.add(id)
+    patch(id, (previous) => ({ ...previous, forking: true }))
+    try {
+      const result = await ask(() => chat.forkConversationToCli({ conversationId: id }))
+      if (!current()) return
+      if (!result.ok) return failed(result.error.customerMessage)
+      if (!result.data.forked) return failed(result.data.customerMessage)
+      const { originalConversationId, originalUnchanged, forkedSessionRef: next } = result.data
+      if (originalConversationId !== id || !originalUnchanged || !next.trim() || next === id || conversation(next)) return failed()
+
+      fork.target = next
+      const read = await ask(() => chat.getConversation({ conversationId: next }))
+      if (!current()) return
+      if (!read.ok) return failed(read.error.customerMessage)
+      const detail = read.data
+      if (detail.conversationId !== next || detail.providerId !== source.providerId || detail.billingSourceKind !== source.billingSourceKind
+        || detail.owner.siteId !== source.owner.siteId || detail.owner.userId !== source.owner.userId
+        || detail.runState !== 'idle' || detail.activeTurnId !== null || detail.hasPendingRequest || detail.pendingRequest
+        || conversation(next) || inFlight.has(next)) return failed()
+
+      show(next, detail)
+      noteSummary(detail)
+      patch(next, (previous) => ({ ...previous, choice }))
+      void submit(next, outgoing.text, false, view.outgoingAttachments, view.outgoingSkills)
+      ledgers.delete(id)
+      askedBefore.delete(id)
+      patch(id, (previous) => ({ ...previous, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined }))
+      return next
+    } finally {
+      pendingForks.delete(fork)
+      if (started === generation) {
+        inFlight.delete(id)
+        patch(id, (previous) => ({ ...previous, forking: false }))
+      }
+    }
   }
 
   /** 唯一往外发一句话的地方。编号先记下再发；结果说不准时停下来，不自己再发一次。 */
@@ -679,6 +745,7 @@ export function createChatSession(options: ChatSessionOptions) {
     for (const buffer of buffers.values()) buffer.clear()
     buffers.clear()
     loads.clear()
+    pendingForks.clear()
     ledgers.clear()
     askedBefore.clear()
     inFlight.clear()
@@ -699,6 +766,7 @@ export function createChatSession(options: ChatSessionOptions) {
      */
     signIn(next: string | null) {
       if (next === owner && next !== null) {
+        pendingForks.clear()
         folders.reset()
         // 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。字还在屏幕上，少了文件夹要写明。
         store.setState((current) => ({ ...current, folders: [], folderId: null, homeMissing: joinExtras(current.homeMissing, toExtras([], [], folderNameOf(current))) }))
@@ -986,6 +1054,8 @@ export function createChatSession(options: ChatSessionOptions) {
       const view = conversation(id)
       if (view?.outgoing) void submit(id, view.outgoing.text, true, view.outgoingAttachments, view.outgoingSkills)
     },
+
+    forkAndResend,
 
     /** 在这条对话里发一句新的话，算新的一轮。 */
     say(id: string, text: string) {

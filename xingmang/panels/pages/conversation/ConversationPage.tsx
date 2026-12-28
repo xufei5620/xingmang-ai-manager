@@ -61,6 +61,7 @@ export interface ConversationPageProps extends StopProgress {
   state: ConversationState
   composer: Omit<ConversationComposerProps, 'running' | 'stopping' | 'textareaRef' | 'menu' | 'onMenuChange' | 'usageExcludesSubagents'>
   outgoing?: OutgoingMessage
+  forking?: boolean
   earlier: 'idle' | 'loading' | 'failed'
   compacting?: boolean
   /** 正在交上去的那一条批准。这时再点不算。 */
@@ -115,7 +116,7 @@ function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; o
   )
 }
 
-function Outgoing({ message, providerName, providerLogo, modelName, onResend, onNoticeAction, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction'] } & StopProgress) {
+function Outgoing({ message, providerName, providerLogo, modelName, canFork, onResend, onNoticeAction, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction'] } & StopProgress) {
   const { status, text, attachments } = message
   return (
     <div className="conversation-turn">
@@ -124,7 +125,7 @@ function Outgoing({ message, providerName, providerLogo, modelName, onResend, on
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
-            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
         </AssistantRow>
       )}
     </div>
@@ -174,6 +175,7 @@ export function ConversationPage(props: ConversationPageProps) {
   const request = detail?.pendingRequest ?? undefined
   const stopping = detail?.runState === 'stopping'
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
+  const canFork = props.header !== undefined && detail?.providerId === 'codex' && !props.forking && !running && !request
   const questionLog = useMemo(() => mergeQuestionRecords(detail?.messages ?? [], props.questionLog), [detail?.messages, props.questionLog])
   const questionsByTurn = useMemo(() => groupQuestions(questionLog), [questionLog])
   // 补答的卡片也占输入框的位置；又来了要客户处理的事，或者又开始做事了，就先让开。
@@ -274,7 +276,7 @@ export function ConversationPage(props: ConversationPageProps) {
           )
         })}
         {detail && props.compacting && <div className="conversation-earlier"><Shimmer>正在压缩上下文</Shimmer></div>}
-        {detail && outgoing && <Outgoing message={outgoing} {...identity} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
+        {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
       </ConversationFrame>
     </ClockContext>
   )

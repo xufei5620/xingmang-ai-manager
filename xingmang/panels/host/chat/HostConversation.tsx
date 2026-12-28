@@ -1,7 +1,9 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
+import { useSubmitOnce } from '../../ui/use-submit-once'
+import { useLatestRequest } from '../latest-request'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing } from './draft-extras'
@@ -32,7 +34,16 @@ export interface HostConversationProps {
 const openableExtensions = /\.(?:xlsx?|csv|md|txt|png|jpe?g|gif|webp|pdf|docx?|pptx?)$/i
 
 export function HostConversation(props: HostConversationProps) {
-  const { chat, state, conversationId: id, onNotify } = props
+  // 新开的对话只接管这一次打开的页面。回到历史再点原记录，仍然打开原记录。
+  return <ConversationVisit key={props.conversationId} {...props} />
+}
+
+function ConversationVisit(props: HostConversationProps) {
+  const { chat, state, onNotify } = props
+  const [forkedId, setForkedId] = useState<string>()
+  const id = props.back && forkedId ? forkedId : props.conversationId
+  const visit = useLatestRequest()
+  const submitOnce = useSubmitOnce()
   const view = state.conversations[id]
   const detail = view?.detail
 
@@ -52,6 +63,18 @@ export function HostConversation(props: HostConversationProps) {
     switchTo: onUseProvider && { label: (name) => `用 ${name} 新建对话`, onSelect: onUseProvider },
   })
 
+  async function fork() {
+    if (!props.back) return
+    const current = visit.capture()
+    const next = await chat.forkAndResend(id, current)
+    if (next && current()) setForkedId(next)
+  }
+
+  function newConversation() {
+    if (id !== props.conversationId) chat.carryUnsentHome(id)
+    props.onNewConversation()
+  }
+
   async function copy(text: string, done: string) {
     try {
       await navigator.clipboard.writeText(text)
@@ -63,9 +86,11 @@ export function HostConversation(props: HostConversationProps) {
 
   return (
     <ConversationPage
+      key={id}
       state={detail ? { status: 'ready', detail } : view?.status === 'failed' ? { status: 'failed', customerMessage: view.failedMessage } : { status: 'loading' }}
       header={props.back && { title: detail?.title ?? '对话', back: props.back }}
       outgoing={view?.outgoing}
+      forking={view?.forking}
       earlier={view?.earlier ?? 'idle'}
       answeringRequestId={view?.answeringRequestId}
       questionLog={view?.questionLog}
@@ -75,7 +100,7 @@ export function HostConversation(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: skillBlock,
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : skillBlock,
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',
@@ -96,13 +121,17 @@ export function HostConversation(props: HostConversationProps) {
         onNoticeAction(action, turnId) {
           switch (action) {
             case 'continue': return chat.say(id, '继续')
+            case 'fork': return submitOnce(() => void fork())
             // 没发成的那一句还用原来的编号；已经开始过又什么都没做的，按客户的原话重来一轮。
-            case 'retry': return turnId === undefined ? chat.resend(id) : chat.retry(id, turnId)
+            case 'retry':
+              if (turnId !== undefined) return chat.retry(id, turnId)
+              if (view?.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'CONVERSATION_IN_USE') return submitOnce(() => chat.resend(id))
+              return chat.resend(id)
             case 'recharge': return props.onRecharge()
             case 'install':
             case 'configure': return props.onOpenAgents()
             case 'sign-in': return props.onSignIn()
-            case 'new-conversation': return props.onNewConversation()
+            case 'new-conversation': return newConversation()
             case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
           }
         },
@@ -113,7 +142,7 @@ export function HostConversation(props: HostConversationProps) {
         onPlanDecision: (requestId, decision) => void chat.decidePlan(id, requestId, decision),
         onQuestion: (requestId, response) => void chat.answerQuestion(id, requestId, response),
         onLateAnswer: (text, requestId) => chat.answerLate(id, text, requestId),
-        onNewConversation: props.onNewConversation,
+        onNewConversation: newConversation,
         onOpenFolder: props.onOpenFolder,
         // AI 写的网址不在允许打开的名单里，先给客户复制。
         onOpenLink: (url) => void copy(url, '链接已复制，请在浏览器中打开'),

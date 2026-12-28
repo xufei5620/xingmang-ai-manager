@@ -20,6 +20,22 @@ describe('why an answer stopped', () => {
     expect(buttons('SEND_UNCONFIRMED', true)).toEqual([])
   })
 
+  it('only offers to fork an unsent message in a standalone Codex conversation', () => {
+    const cause = { code: 'CONVERSATION_IN_USE', providerName: 'Codex', hasProgress: false, unsent: true, canFork: true } as const
+    expect(describeStop(cause)).toMatchObject({
+      title: '这段对话正在 Codex 里打开着',
+      detail: '完全退出 Codex 后可以重试，也可以接着这些内容新开一条',
+      actions: [
+        { id: 'fork', label: '新开一条接着聊', primary: true },
+        { id: 'retry', label: '重试', primary: false },
+      ],
+    })
+    for (const change of [{ canFork: false }, { unsent: false }, { requestSent: true }, { hasProgress: true }]) {
+      expect(describeStop({ ...cause, ...change })).toMatchObject({ title: '这段对话正在 Codex 里打开着', actions: [] })
+    }
+    expect(buttons('CONVERSATION_IN_USE', false)).toEqual([])
+  })
+
   it('only offers a new conversation once this one no longer fits', () => {
     for (const hasProgress of [true, false]) expect(buttons('ATTACHMENT_LIMIT_EXCEEDED', hasProgress)).toEqual(['new-conversation'])
   })

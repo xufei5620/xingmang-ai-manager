@@ -973,6 +973,92 @@ describe('chat session in a conversation', () => {
     return context
   }
 
+  const fork = { forked: true, originalUnchanged: true, originalConversationId: 'talk-1', forkedSessionRef: 'talk-2' } as const
+
+  async function occupied(parts: Partial<ChatDomainService> = {}) {
+    const context = await openTalk({ forkConversationToCli: async () => uiOk(fork), ...parts })
+    context.sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '这段对话正在 Codex 里打开着'))
+    context.session.setText('talk-1', '接着写')
+    context.session.send('talk-1')
+    await settle()
+    context.session.setText('talk-1', '刚刚打的字')
+    return context
+  }
+
+  it('keeps a blocked Codex question and reuses its number on retry without also forking', async () => {
+    const forkConversationToCli = vi.fn(async () => uiOk(fork))
+    const { session, sent, view, notes } = await occupied({ forkConversationToCli })
+    expect(view('talk-1')?.outgoing).toMatchObject({ text: '接着写', status: { kind: 'blocked', code: 'CONVERSATION_IN_USE' } })
+    expect(notes).toEqual([])
+    session.resend('talk-1')
+    await session.forkAndResend('talk-1', () => true)
+    expect(forkConversationToCli).not.toHaveBeenCalled()
+    expect(sent).toEqual([sent[0], sent[0]])
+    expect(view('talk-1')?.text).toBe('刚刚打的字')
+  })
+
+  it('keeps both messages and allows the original retry if the fork or its detail is unusable', async () => {
+    const failures: ReadonlyArray<Partial<ChatDomainService>> = [
+      { forkConversationToCli: async () => uiErr('CONVERSATION_READ_FAILED', '对话没有读到') },
+      { forkConversationToCli: async () => uiOk({ forked: false, reasonCode: 'SESSION_NOT_READY', customerMessage: '对话还没准备好' }) },
+      { forkConversationToCli: async () => uiOk({ ...fork, originalConversationId: 'elsewhere' }) },
+      { forkConversationToCli: async () => uiOk({ ...fork, forkedSessionRef: 'talk-1' }) },
+      {},
+      ...[
+        createFakeConversation('wrong-id'),
+        createFakeConversation('talk-2', { owner: { siteId: 'xm', userId: 8 } }),
+        createFakeConversation('talk-2', { providerId: 'claude' }),
+        createFakeConversation('talk-2', { runState: 'running' }),
+      ].map((detail) => ({ getConversation: async ({ conversationId }: { conversationId: string }) => uiOk(conversationId === 'talk-1' ? createFakeConversation('talk-1') : detail) })),
+    ]
+    for (const failure of failures) {
+      const { session, view, sent, notes } = await occupied(failure)
+      expect(await session.forkAndResend('talk-1', () => true)).toBeUndefined()
+      expect(view('talk-1')).toMatchObject({ text: '刚刚打的字', outgoing: { text: '接着写', status: { code: 'CONVERSATION_IN_USE' } } })
+      expect(notes).toHaveLength(1)
+      expect(sent).toHaveLength(1)
+      session.resend('talk-1')
+      expect(sent).toEqual([sent[0], sent[0]])
+    }
+  })
+
+  it('ignores a late fork detail when the page, either record or the account scope changes', async () => {
+    for (const stop of ['navigate', 'remove', 'switch', 'reset', 'remove-copy', 'start-copy']) {
+      let finish!: () => void
+      let current = true
+      const { session, sent, view, emit } = await occupied({
+        getConversation: ({ conversationId }) => conversationId === 'talk-1'
+          ? Promise.resolve(uiOk(createFakeConversation(conversationId)))
+          : new Promise((resolve) => { finish = () => resolve(uiOk(createFakeConversation(conversationId))) }),
+      })
+      const opening = session.forkAndResend('talk-1', () => current)
+      await settle()
+      if (stop === 'navigate') current = false
+      if (stop === 'remove') emit({ type: 'conversation-removed', conversationId: 'talk-1', sessionRevision: 1 })
+      if (stop === 'switch') session.signIn('xm:8')
+      if (stop === 'reset') emit({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+      if (stop === 'remove-copy') emit({ type: 'conversation-removed', conversationId: 'talk-2', sessionRevision: 1 })
+      if (stop === 'start-copy') emit({ type: 'turn-started', conversationId: 'talk-2', sessionRevision: 1, turnId: 'turn', message: createFakeMessage('other', 'turn', 'user', '另一句') })
+      finish()
+      expect(await opening, stop).toBeUndefined()
+      expect(sent).toHaveLength(1)
+      expect(view('talk-2')).toBeUndefined()
+      if (stop === 'remove' || stop === 'switch') expect(view('talk-1')).toBeUndefined()
+      else expect(view('talk-1')).toMatchObject({ text: '刚刚打的字', outgoing: { text: '接着写' } })
+    }
+  })
+
+  it('never resends a message automatically after an uncertain response from the new conversation', async () => {
+    const { session, view, sent, stored, sendMessage } = await occupied()
+    stored.set('talk-2', createFakeConversation('talk-2'))
+    sendMessage.mockResolvedValueOnce(uiErr('SEND_UNCONFIRMED', '请先核对对话内容'))
+    expect(await session.forkAndResend('talk-1', () => true)).toBe('talk-2')
+    await settle()
+    expect(view('talk-1')).toMatchObject({ text: '刚刚打的字', outgoing: undefined })
+    expect(view('talk-2')?.outgoing).toMatchObject({ text: '接着写', status: { code: 'SEND_UNCONFIRMED' } })
+    expect(sent.map(({ conversationId }) => conversationId)).toEqual(['talk-1', 'talk-2'])
+  })
+
   it('shows the answer as it is written', async () => {
     const { session, start, emit, view } = await openTalk()
     session.setText('talk-1', '你好')
@@ -1273,6 +1359,53 @@ describe('attachments', () => {
     const selectAttachments = vi.fn(async () => uiOk({ canceled: false, added: [picture], limits }))
     return { selectAttachments, ...await open({ selectAttachments, removeAttachment: async ({ attachmentId }) => uiOk({ attachmentId, removed: true as const }), ...change }) }
   }
+
+  it('forks once, waits for the new conversation and sends only the blocked message with all its choices', async () => {
+    const provider = createFakeProvider('codex', {
+      skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 2 },
+      fastModeSupport: { supported: true, defaultEnabled: false, perModel: true },
+    })
+    const forkConversationToCli = vi.fn(async () => uiOk({ forked: true, originalConversationId: 'talk-1', originalUnchanged: true, forkedSessionRef: 'talk-2' } as const))
+    let finish!: () => void
+    const { session, sendMessage, sent, view } = await openWithPicture({
+      listProviders: async () => uiOk(createFakeCatalog([provider])),
+      forkConversationToCli,
+      getConversation: ({ conversationId }) => conversationId === 'talk-1'
+        ? Promise.resolve(uiOk(createFakeConversation(conversationId)))
+        : new Promise((resolve) => { finish = () => resolve(uiOk(createFakeConversation(conversationId, { title: '接着聊' }))) }),
+    })
+    session.open('talk-1')
+    await settle()
+    session.connectSkills({ listForChat: async () => uiOk({ skills: [report] }) })
+    await session.loadSkills('codex')
+    session.toggleSkill('talk-1', report.id)
+    session.changeSelection('talk-1', { modelId: 'codex-large', effortId: 'high', permissionId: 'auto', fast: true, planMode: true })
+    await session.addAttachments('talk-1', 'dialog')
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '对话正打开着'))
+    sendMessage.mockReturnValueOnce(new Promise(() => undefined))
+    session.setText('talk-1', '看图')
+    session.send('talk-1')
+    await settle()
+    const opening = session.forkAndResend('talk-1', () => true)
+    void session.forkAndResend('talk-1', () => true)
+    session.resend('talk-1')
+    await settle()
+    expect(forkConversationToCli).toHaveBeenCalledTimes(1)
+    expect(forkConversationToCli).toHaveBeenCalledWith({ conversationId: 'talk-1' })
+    expect(sent).toHaveLength(1)
+    session.setText('talk-1', '后来打的')
+    session.changeSelection('talk-1', { effortId: 'medium' })
+    session.send('talk-1')
+    finish()
+    expect(await opening).toBe('talk-2')
+    expect(sent[0]).toMatchObject({ modelId: 'codex-large', reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: true, attachments: [picture], skillIds: [report.id] })
+    expect(sent).toEqual([sent[0], { ...sent[0], conversationId: 'talk-2', clientRequestId: 'id-2' }])
+    expect(view('talk-1')).toMatchObject({ text: '后来打的', outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined })
+    expect(view('talk-2')).toMatchObject({ status: 'ready', detail: { title: '接着聊' }, outgoing: { text: '看图', status: { kind: 'sending' } } })
+    expect(session.getState().list.items.some(({ conversationId }) => conversationId === 'talk-2')).toBe(true)
+    session.resend('talk-1')
+    expect(sent).toHaveLength(2)
+  })
 
   it('takes the unsent message home when its conversation can take no more, and leaves any other unsent one where it is', async () => {
     const canUseSkills = { skillSupport: { supported: true, invocationPrefix: '$', maxSkillsPerMessage: 2 } } as const
