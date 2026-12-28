@@ -21,6 +21,7 @@ import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
 import type { ToolInstallBoard, ToolInstallFailure, ToolInstallRun } from '../tool-install-board'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
+import type { InstallFailureObserver } from '../usage-stats'
 import {
   AGENT_TOOL_IDS,
   type AgentsAccepted,
@@ -80,6 +81,7 @@ export interface AgentsServiceDependencies {
   openDirectory(directory: string): Promise<void>
   /** 安装、更新有结果了；客户自己取消的不叫。不在这一页也要让他知道，页面上那句只有看着这一页的人看得到。 */
   onInstallFinished?(finished: InstallFinished): void
+  readonly onInstallFailure?: InstallFailureObserver
   readonly runtimeLog: Pick<RuntimeLogStore, 'log' | 'exception'>
   now?(): number
 }
@@ -398,6 +400,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           tasks.delete(id)
           notify(id, 'problem', customerSentence(error, `${spaced(id)}未能卸载，请重试或联系客服。`))
         } else {
+          const progress = tasks.get(id)
+          deps.onInstallFailure?.(id, error, progress?.kind !== 'failed' ? progress?.step : undefined)
           const failed = await describeFailure(error, task, id)
           tasks.set(id, failed)
           failure = failed

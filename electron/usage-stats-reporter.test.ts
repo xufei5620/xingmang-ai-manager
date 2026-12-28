@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { usageMaxAttemptsPerDay, type UsageStatsSnapshot } from './usage-stats'
+import { usageEventForOperation, usageMaxAttemptsPerDay, type UsageStatsSnapshot } from './usage-stats'
 import { createMainStallMonitor, createUsageStatsReporter, type UsageStatsReporterOptions } from './usage-stats-reporter'
 
 let directory = ''
@@ -72,6 +72,28 @@ function readState(filePath: string): Record<string, unknown> {
 }
 
 describe('usage stats reporter', () => {
+  it('only persists and delivers install codes and ignores them entirely when disabled', async () => {
+    const fetch = fakeFetch()
+    let enabled = false
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, isEnabled: () => enabled })
+    const event = usageEventForOperation({
+      channel: 'cli:install', args: ['codex'], durationMs: 10, failed: true,
+      error: new Error('EACCES C:\\Users\\example-person\\tool https://private.invalid/ npm output'),
+    })!
+    reporter.record(event)
+    await expect(reporter.runOnce()).resolves.toBe('disabled')
+    expect(fs.existsSync(filePath)).toBe(false)
+    expect(fetch.calls).toHaveLength(0)
+    enabled = true
+    reporter.record(event)
+    await reporter.idle()
+    expect(readState(filePath).counters).toEqual({ 'i~cx~mac': 1, 'j~cx~in~perm': 1 })
+    await expect(reporter.runOnce()).resolves.toBe('sent')
+    expect(fetch.calls).toHaveLength(1)
+    expect(fetch.calls[0].url).toMatch(/\/i-cx~mac~1\/f-0\/h-0\?j=cx~in~perm~1$/)
+    expect(JSON.stringify(fetch.calls)).not.toMatch(/example-person|Users|private\.invalid|EACCES|npm|output/)
+  })
+
   it('sends one plain GET a day to the primary origin, without cookies, cache or redirects', async () => {
     const fetch = fakeFetch()
     const { reporter, setNow } = reporterWith({ fetchImpl: fetch.fetchImpl })

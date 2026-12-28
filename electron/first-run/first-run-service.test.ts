@@ -5,6 +5,7 @@ import { createFirstRunService, type FirstRunServiceOptions } from './first-run-
 import type { FirstRunInstaller, FirstRunInstallProgress } from './installers'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { FirstRunDomainEvent, FirstRunEnqueuePendingSendInput } from '../ui-bridge/core/first-run-contract'
+import { createInstallFailureObserver } from '../usage-stats'
 
 const gib = 1024 ** 3
 const message: FirstRunEnqueuePendingSendInput = {
@@ -721,7 +722,9 @@ describe('first run journey', () => {
   })
 
   it('stops before downloading when the disk is too full and shows no path', async () => {
+    const observe = vi.fn()
     const { world, state } = createWorld({
+      onInstallFailure: createInstallFailureObserver(observe),
       readInstallDiskSpace: async () => ({ availableBytes: gib / 4, totalBytes: 10 * gib, measuredPath: 'C:\\Users\\someone', deviceId: 1 }),
     })
     await state()
@@ -730,6 +733,19 @@ describe('first run journey', () => {
     expect(installState).toMatchObject({ phase: 'failed', failureKind: 'disk-space', diskSpace: { requiredBytes: gib, availableBytes: gib / 4, volumeLabel: 'C 盘' } })
     expect(JSON.stringify(installState)).not.toContain('someone')
     expect(world.installs).toEqual([])
+    expect(observe.mock.calls).toEqual([[{
+      kind: 'install', target: 'deepseek', category: 'machine', detail: { step: 'check', reason: 'disk-full' },
+    }]])
+  })
+
+  it('does not treat a required restart as a failed installation', async () => {
+    const observe = vi.fn()
+    const { world, state } = createWorld({ onInstallFailure: createInstallFailureObserver(observe) })
+    await state()
+    world.installs[0].done.reject(new Error('请重启电脑后再安装 DeepSeek Harness'))
+    await settle()
+    expect((await state()).installState.phase).toBe('needs-restart')
+    expect(observe).not.toHaveBeenCalled()
   })
 
   it('never downloads for a returning customer who already has a tool', async () => {
