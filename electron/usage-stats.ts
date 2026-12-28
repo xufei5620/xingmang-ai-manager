@@ -162,11 +162,13 @@ export function parseUsageCounters(value: unknown): UsageStatsCounters {
 }
 
 export interface UsageStatsState {
-  /** 哪一天（UTC，YYYYMMDD）已经发成了。 */
+  /** 最晚已发送或无法排除已送达的日期（UTC，YYYYMMDD）。 */
   lastSentDay: string | null
   /** 当天试过几次；一天最多试 usageMaxAttemptsPerDay 次。 */
   attemptDay: string | null
   attempts: number
+  /** Only local. Counters without the current batch must never enter a report. */
+  usageBatch?: string
   counters: UsageStatsCounters
   /** 现在这批计数里最早那条是什么时候记的；超过 usageCounterMaxAgeMs 整批丢掉。 */
   countersSince: number | null
@@ -199,6 +201,7 @@ export function parseUsageStatsState(content: string): UsageStatsState {
     lastSentDay: day(record.lastSentDay),
     attemptDay: day(record.attemptDay),
     attempts,
+    ...(typeof record.usageBatch === 'string' && record.usageBatch.length === 36 ? { usageBatch: record.usageBatch } : {}),
     counters,
     countersSince: Object.keys(counters).length ? since : null,
   }
