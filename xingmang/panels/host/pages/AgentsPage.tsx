@@ -4,7 +4,7 @@ import type { UiResult } from '../../../core/common'
 import { AgentsPage } from '../../pages/agents/AgentsPage'
 import { agentChatProvider, deepSeekInstalled } from '../../pages/agents/agents-state'
 import { OwnKeyDialog } from '../../pages/agents/OwnKeyDialog'
-import type { UiDomainApi } from '../bridge'
+import { readXingmangUiBridge, type UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
 import { agentLooks, blankSnapshot, isAgentToolId, toAgentTools } from './agents-view'
 import { defineHostPage, type HostPageProps } from './define'
@@ -14,6 +14,42 @@ declare module '../bridge' {
 }
 
 function doNothing() {}
+
+type AgentsApi = UiDomainApi<AgentsDomainService>
+
+// 打开先回「已受理」，真正的结果可能在切页以后才到。同一次登录、同一工具只等一份。
+const opening = new WeakMap<AgentsApi, Set<AgentToolId>>()
+
+function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: HostPageProps['showToast']): void {
+  const pending = opening.get(agents) ?? new Set<AgentToolId>()
+  if (pending.has(toolId)) return
+  opening.set(agents, pending)
+  pending.add(toolId)
+
+  const unsubscribe = agents.subscribe((event) => {
+    if (event.type === 'snapshot-changed' || event.toolId !== toolId) return
+    if (event.type === 'launch-cancelled') finish()
+    else if (event.action === 'launch') finish(event.tone === 'problem' ? event.message : undefined)
+  })
+  // 旧登录收不到新登录的事件，不能一直等下去。
+  const unsubscribeAccount = readXingmangUiBridge()?.account.subscribe((event) => {
+    if (event.type === 'account-scope-reset' || event.type === 'session-expired') finish()
+  })
+  let done = false
+  function finish(problem?: string): void {
+    if (done) return
+    done = true
+    unsubscribe()
+    unsubscribeAccount?.()
+    pending.delete(toolId)
+    if (problem) showToast({ text: problem })
+  }
+
+  void agents.launch({ toolId }).then(
+    (result) => { if (!result.ok) finish(result.error.code === 'ACCOUNT_SWITCHED' ? undefined : result.error.customerMessage) },
+    () => finish('操作未完成，请重试'),
+  )
+}
 
 function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToast, navigate, restartComputer }: HostPageProps<'agents'>) {
   const { agents } = domains
@@ -35,10 +71,11 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
     const unsubscribe = agents.subscribe((event) => {
       if (!current) return
       if (event.type === 'notice') {
+        if (event.action === 'launch' && event.tone === 'problem') return
         // 通知没有单独的安装事件类型，只替换装好的那一句，保留主程序的其他提示。
         const installed = event.toolId === 'deepseek' && event.tone === 'success' && event.message.includes('已装好')
         toast.current({ text: installed ? `${agentLooks.deepseek.name} ${deepSeekInstalled}` : event.message })
-      } else {
+      } else if (event.type === 'snapshot-changed') {
         pushed = true
         setSnapshot(event.snapshot)
       }
@@ -78,7 +115,7 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
   }
 
   const install = forTool((toolId) => send(agents.install({ toolIds: [toolId] })))
-  const openOwnWindow = forTool((toolId) => send(agents.launch({ toolId })))
+  const openOwnWindow = forTool((toolId) => launchTool(agents, toolId, showToast))
   const openInChat = forTool((toolId) => {
     const providerId = agentChatProvider(toolId)
     if (!providerId || !chat) return toast.current({ text: '暂时无法打开对话，请稍后重试' })

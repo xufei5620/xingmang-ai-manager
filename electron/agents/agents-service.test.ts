@@ -26,7 +26,7 @@ type Handler = (args: readonly unknown[], target: RendererMessageTarget) => unkn
 function createFixture(overrides: Record<string, Handler> = {}, window: RendererMessageTarget | null = { isDestroyed: () => false, send: vi.fn() }, extra: Partial<Parameters<typeof createAgentsService>[0]> = {}) {
   const installed = new Set<string>(['claude'])
   const cliInstalled = vi.fn(async (provider: ActiveProviderId) => installed.has(provider))
-  const scan = vi.fn(async () => ({ clis: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, cli(installed.has(id))])), desktopApps: { codex: cli(false) } }) as never)
+  const scan = vi.fn(async () => ({ clis: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, cli(installed.has(id))])), desktopApps: { codex: cli(installed.has('codex-desktop')) } }) as never)
   let toolsChanged = () => {}
   const config = { workspace: '', providers: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, { hasApiKey: true, matchesRelay: true, configurationOwnership: 'account', model: 'model-a' }])) }
   const handlers: Record<string, Handler> = {
@@ -302,9 +302,38 @@ describe('agents service', () => {
     await vi.waitFor(() => expect(declined.run).toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything()))
     await Promise.resolve()
     expect(declined.notices()).toEqual([])
+    await vi.waitFor(() => expect(declined.events).toContainEqual({ type: 'launch-cancelled', toolId: 'claude', sessionRevision: 1 }))
     const noWindow = createFixture({}, null)
     await noWindow.ready()
     expect(await noWindow.service.launch({ toolId: 'claude' })).toMatchObject({ ok: false })
+  })
+
+  it('distinguishes the launch result from other notices for the same tool', async () => {
+    const app = createFixture({ 'cli:launch': () => { throw new Error('请检查安装位置。') } })
+    await app.ready()
+    await app.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(app.notices()).toEqual(['请检查安装位置。']))
+    expect(app.events.filter((event) => event.type === 'notice')).toEqual([
+      { type: 'notice', action: 'launch', toolId: 'claude', sessionRevision: 1, tone: 'problem', message: '请检查安装位置。' },
+    ])
+  })
+
+  it('does not attach a new account to an unfinished launch or pass it the previous failure', async () => {
+    const first = deferred<void>()
+    const launch = vi.fn<Handler>().mockReturnValueOnce(first.promise)
+    const app = createFixture({ 'cli:launch': launch })
+    await app.ready()
+    const input = { toolId: 'claude' } as const
+    await app.service.launch(input)
+    await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1))
+    app.switchUser()
+    const next = await app.service.launch(input)
+    first.reject(new Error('前一个账号的项目无法打开。'))
+    await vi.waitFor(() => expect(app.runtimeLog.exception).toHaveBeenCalled())
+    expect(next).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+    expect(app.notices().join('')).not.toContain('前一个账号')
+    await app.service.launch(input)
+    await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(2))
   })
 
   it('opens nothing once the account changed while the key or the folder was still being settled', async () => {
@@ -498,6 +527,97 @@ describe('agents service', () => {
     await vi.waitFor(() => expect(fixture.notices()).toEqual(['已切换到官方账号']))
     const result = await fixture.service.getSnapshot()
     expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')?.needsRestart).toBe(true)
+  })
+
+  describe('opening Codex Desktop after a settings change', () => {
+    const desktop = { toolId: 'codex-desktop' } as const
+
+    async function changed(platform: 'win32' | 'darwin', change: 'model' | 'source', running = true) {
+      const report = { running: ['codex'], unknown: [], codexDesktopRunning: running, canRestartCodexDesktop: platform === 'win32' }
+      const launch = vi.fn<Handler>()
+      const inspect = vi.fn(async () => report)
+      const app = createFixture({
+        'tools:inspect-running': inspect,
+        'account:configure-managed-clis': () => ({ configured: ['codex'], failed: [] }),
+        'config:switch-account-source': () => ({ message: '已切换到官方账号', runningTools: report }),
+        'desktop:launch-codex': launch,
+      }, undefined, { platform })
+      app.installed.add('codex')
+      app.installed.add('codex-desktop')
+      await app.ready()
+      const result = change === 'model'
+        ? await app.service.setModel({ toolId: 'codex', modelId: 'model-b' })
+        : await app.service.setSource({ ...desktop, source: 'official' })
+      expect(result.ok).toBe(true)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      const snapshot = await app.service.getSnapshot()
+      const restart = (id: AgentToolId) => snapshot.ok && snapshot.data.tools.find((tool) => tool.id === id)?.needsRestart
+      return { ...app, report, launch, inspect, restart }
+    }
+
+    it.each(['model', 'source'] as const)('explains how to quit on macOS and opens once after quitting (%s)', async (change) => {
+      const app = await changed('darwin', change)
+      expect(app.restart('codex')).toBe(true)
+      expect(app.restart('codex-desktop')).toBe(false)
+      expect(app.notices()[0]).toMatch(/Codex.*⌘Q.*完全退出/)
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(2))
+      expect(app.notices()[1]).toMatch(/Codex.*⌘Q.*完全退出/)
+      expect(app.launch).not.toHaveBeenCalled()
+      app.report.codexDesktopRunning = false
+      await Promise.all([app.service.launch(desktop), app.service.launch(desktop)])
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(3))
+      expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['open']])
+      expect(app.notices()[2]).toContain('已打开 Codex 桌面端')
+    })
+
+    it.each(['model', 'source'] as const)('opens on the first click if the Mac app already quit (%s)', async (change) => {
+      const app = await changed('darwin', change)
+      app.report.codexDesktopRunning = false
+      await app.service.recheck()
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(2))
+      expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['open']])
+    })
+
+    it.each(['model', 'source'] as const)('keeps a single Windows restart and clears it on success (%s)', async (change) => {
+      const app = await changed('win32', change)
+      expect(app.restart('codex-desktop')).toBe(true)
+      await Promise.all([app.service.launch(desktop), app.service.launch(desktop)])
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(2))
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(3))
+      expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['restart'], ['open']])
+    })
+
+    it('can still bring an up-to-date Mac app to the front', async () => {
+      const app = await changed('darwin', 'model', false)
+      app.report.codexDesktopRunning = true
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(2))
+      expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['open']])
+    })
+
+    it('allows an ordinary Mac open with conditional advice when the process check fails', async () => {
+      const app = await changed('darwin', 'model')
+      app.inspect.mockRejectedValueOnce(new Error('检测失败'))
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(2))
+      expect(app.launch.mock.calls.map(([args]) => args)).toEqual([['open']])
+      expect(app.notices().at(-1)).toMatch(/如果.*⌘Q.*完全退出/)
+    })
+
+    it('does not launch with the next account while checking whether the Mac app quit', async () => {
+      const app = await changed('darwin', 'source')
+      const check = deferred<typeof app.report>()
+      app.inspect.mockReturnValueOnce(check.promise)
+      await app.service.launch(desktop)
+      await vi.waitFor(() => expect(app.inspect).toHaveBeenCalledTimes(1))
+      app.switchUser()
+      check.resolve({ ...app.report, codexDesktopRunning: false })
+      await vi.waitFor(() => expect(app.notices().at(-1)).toContain('账号已更换'))
+      expect(app.launch).not.toHaveBeenCalled()
+    })
   })
 
   it('leaves a customer-owned key alone when asked to change the model', async () => {

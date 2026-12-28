@@ -8,11 +8,12 @@ async function installFakeHost() {
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入', retryable: false } })) })
   function channel() {
     const listeners = new Set()
-    return { emit: (event) => { for (const listener of [...listeners]) listener(event) }, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }
+    return { size: () => listeners.size, emit: (event) => { for (const listener of [...listeners]) listener(event) }, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }
   }
   const chatEvents = channel()
   const firstRunEvents = channel()
   const agentEvents = channel()
+  const accountEvents = channel()
   const session = {
     authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 },
     account: { userId: 7, username: 'member-7', displayName: '客户 7', group: 'default' },
@@ -62,6 +63,15 @@ async function installFakeHost() {
     firstRunEvents.emit({ type: 'account-scope-reset' })
   }
   world.addDesktop = () => { desktopTools.push(['codex-desktop', 'codex-desktop']) }
+  world.agentListeners = agentEvents.size
+  world.launchFailed = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'problem', message })
+  world.cancelOpen = (toolId) => agentEvents.emit({ type: 'launch-cancelled', sessionRevision: 1, toolId })
+  world.sourceChanged = (toolId) => agentEvents.emit({ type: 'notice', sessionRevision: 1, toolId, tone: 'success', message: '账号已切换' })
+  world.signOut = () => accountEvents.emit({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+  world.grokUpdateFailed = () => {
+    agentIds.grok = 'grok'
+    world.showAgent('grok', { kind: 'failed', task: 'update', installed: true, shortLabel: '更新失败', title: '未能更新', detail: '稍后再试' })
+  }
   world.showAgent = (id, status) => {
     agentStatus[id] = status
     agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
@@ -94,7 +104,7 @@ async function installFakeHost() {
   }
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
-    account: service({ getSession: async () => ok(session), subscribe: quiet }),
+    account: service({ getSession: async () => ok(session), subscribe: accountEvents.subscribe }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => ok(await catalog()), setDefaultProvider: record('setDefaultProvider'),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
@@ -413,6 +423,52 @@ export default function register({ check, open, visit }) {
         assert.deepEqual(home, [['setDefaultProvider', { providerId: id }]])
       }
     }
+  }))
+
+  check('an agent launch failure follows the customer home once and releases its listener', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => window.world.grokUpdateFailed())
+    const agents = page.getByRole('button', { name: 'AI 智能体' }).first()
+    const open = page.getByRole('article', { name: 'Grok', exact: true }).getByRole('button', { name: '打开', exact: true })
+    const home = page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true })
+    const reason = '未能打开 Grok，请检查安装位置。'
+    await agents.click()
+    await open.click()
+    await home.click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    assert.deepEqual(await calls(page), [['launch', { toolId: 'grok' }]])
+    await page.evaluate((text) => {
+      window.world.launchFailed('claude', '其他工具的结果')
+      window.world.sourceChanged('grok')
+      window.world.launchFailed('grok', text)
+    }, reason)
+    await page.getByText(reason, { exact: true }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    await agents.click()
+    await open.waitFor()
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+    await open.click()
+    await page.evaluate(() => window.world.launchFailed('grok', '第二次打开也未成功'))
+    await page.getByText('第二次打开也未成功', { exact: true }).waitFor()
+    await home.click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+  }))
+
+  check('an agent launch keeps one listener across repeat clicks and clears it on cancellation or sign-out', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => window.world.finish('codex'))
+    const agents = page.getByRole('button', { name: 'AI 智能体' }).first()
+    const open = page.getByRole('article', { name: 'Codex', exact: true }).getByRole('button', { name: '打开原版', exact: true })
+    for (const cancel of [true, false]) {
+      await agents.click()
+      await open.dblclick()
+      await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+      await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+      assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+      if (cancel) await page.evaluate(() => window.world.cancelOpen('codex'))
+      else await page.evaluate(() => window.world.signOut())
+      assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    }
+    assert.deepEqual(await calls(page), Array(2).fill(['launch', { toolId: 'codex' }]))
   }))
 
   check('both pages name the same step of an install and write a number only when there is one', (shared) => withHost(shared, async (page) => {

@@ -127,11 +127,19 @@ export type AgentsDomainEvent =
       readonly sessionRevision: number
       readonly snapshot: AgentsSnapshot
     }
+  /** 客户取消打开时只结束等待，不显示提示。 */
+  | {
+      readonly type: 'launch-cancelled'
+      readonly sessionRevision: number
+      readonly toolId: AgentToolId
+    }
   /** 做完了、没做成，或者要客户自己动手的一句话。 */
   | {
       readonly type: 'notice'
       readonly sessionRevision: number
       readonly toolId: AgentToolId
+      /** 打开可能比页面停留得久，要与同一工具的安装、切换等通知分开。 */
+      readonly action?: 'launch'
       readonly tone: 'success' | 'problem'
       readonly message: string
     }
