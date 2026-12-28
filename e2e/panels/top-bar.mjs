@@ -94,9 +94,11 @@ export default function register({ check, open, visit }) {
     const dialog = page.getByRole('dialog')
     await dialog.getByText('活动到 1 月 3 日截止。').waitFor()
     assert.deepEqual(await opened(page), ['系统维护通知'])
-    await dialog.getByRole('button', { name: '知道了' }).click()
+    await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'detached' })
     assert.equal(await news(page).count(), 0)
+    // 那一行没了，键盘接着从旁边的铃铛走，不从窗口左上角重新开始。
+    assert.equal(await page.locator('.xm-topbar-bell').evaluate((bell) => bell === document.activeElement), true)
   })
 
   check('closing an announcement counts as read and does not open it or bring up an older one', async (page) => {
@@ -111,6 +113,47 @@ export default function register({ check, open, visit }) {
     // 又来一条新的，照样摆出来。
     await announce(page, '更新的公告')
     await news(page).getByRole('button', { name: '更新的公告' }).waitFor()
+  })
+
+  const withdraw = (page) => page.evaluate(() => window.appsHost.withdraw())
+  const hangPicture = (page, hangs) => page.evaluate(async (value) => {
+    window.appsHost.pictureHangs(value)
+    await new Promise((resolve) => { setTimeout(resolve, 50) })
+  }, hangs)
+
+  check('an announcement that was taken down closes itself, and a late picture does not bring it back', async (page) => {
+    await openHost(page)
+    await announce(page, '充值活动')
+    await hangPicture(page, true)
+    await news(page).getByRole('button', { name: '充值活动' }).click()
+    await withdraw(page)
+    await page.getByText('这条公告已经撤下').waitFor()
+    await hangPicture(page, false)
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    // 正在看的时候撤下也一样。
+    for (const popup of [false, true]) {
+      await announce(page, '充值活动', popup)
+      if (!popup) await news(page).getByRole('button', { name: '充值活动' }).click()
+      await page.getByRole('dialog').getByText('活动到 1 月 3 日截止。').waitFor()
+      await withdraw(page)
+      await page.getByRole('dialog').waitFor({ state: 'detached' })
+    }
+    // 撤下以后又发的新公告照样看得到。
+    await announce(page, '新的活动')
+    await news(page).getByRole('button', { name: '新的活动' }).click()
+    await page.getByRole('dialog').getByText('活动到 1 月 3 日截止。').waitFor()
+  })
+
+  check('an announcement closed while it is still loading does not open later', async (page) => {
+    await openHost(page)
+    await announce(page, '充值活动')
+    await page.evaluate(() => { window.appsHost.readMarkHangs = true })
+    await hangPicture(page, true)
+    await news(page).getByRole('button', { name: '充值活动' }).click()
+    await news(page).getByRole('button', { name: '关闭这条公告' }).click()
+    await news(page).waitFor({ state: 'detached' })
+    await hangPicture(page, false)
+    assert.equal(await page.getByRole('dialog').count(), 0)
   })
 
   check('an announcement that opens by itself is not repeated on the top bar', async (page) => {

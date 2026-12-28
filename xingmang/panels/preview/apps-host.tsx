@@ -20,6 +20,12 @@ declare global {
       setWaiting(bots: number): void
       /** 来了一条新公告；`popup` 是主程序要它自己弹出来。 */
       announce(title: string, popup?: boolean): void
+      /** 站点把公告全撤下了。 */
+      withdraw(): void
+      /** 公告的配图还在下，正文先不给；换回 false 就到了。 */
+      pictureHangs(hangs: boolean): void
+      /** 点叉以后还没记成看过。 */
+      readMarkHangs: boolean
       /** 点了一条桌面通知。 */
       clickNotice(target: MessageTarget): void
       failView(message: string): void
@@ -163,6 +169,8 @@ const teamwork = {
 }
 const announcementListeners = new Set<(event: AnnouncementsDomainEvent) => void>()
 let announced: AnnouncementsSnapshot | null = null
+let picture: Promise<void> = Promise.resolve()
+let pictureArrived: () => void = () => undefined
 
 function publishAnnouncements(next: AnnouncementsSnapshot) {
   announced = next
@@ -175,7 +183,8 @@ const announcements = {
     calls.push(['announcement', id])
     const announcement = announced?.items.find((item) => item.id === id)
     // 跟主程序一样：打开就记成看过。
-    if (announced) publishAnnouncements({ ...announced, items: announced.items.map((item) => item.id === id ? { ...item, unread: false } : item), popupId: null })
+    if (announced && !window.appsHost.readMarkHangs) publishAnnouncements({ ...announced, items: announced.items.map((item) => item.id === id ? { ...item, unread: false } : item), popupId: null })
+    await picture
     return ok({ announcement, sections: [{ title: null, text: '活动到 1 月 3 日截止。' }], image: null })
   },
   subscribe(listener: (event: AnnouncementsDomainEvent) => void) {
@@ -253,6 +262,12 @@ window.appsHost = {
     const items = [{ id: title, kind: 'announcement' as const, title, preview: '', publishedAt: new Date().toISOString(), endsAt: null, unread: true, muted: false }, ...announced?.items ?? []]
     publishAnnouncements({ loaded: true, items, unreadCount: items.filter(({ unread }) => unread).length, popupId: popup ? title : null })
   },
+  withdraw: () => publishAnnouncements({ loaded: true, items: [], unreadCount: 0, popupId: null }),
+  pictureHangs(hangs) {
+    pictureArrived()
+    if (hangs) picture = new Promise((resolve) => { pictureArrived = resolve })
+  },
+  readMarkHangs: false,
   clickNotice(target) {
     requested = target
     for (const listener of messageListeners) listener({ type: 'open-requested', sessionRevision: 1 })

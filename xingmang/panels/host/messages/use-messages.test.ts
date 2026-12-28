@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { AnnouncementDetail } from '../../../core/announcements-contract'
 import type { MessageCenterEvent, MessageCenterSnapshot, MessageTarget } from '../../../core/messages-contract'
-import { createLatestRequest } from '../latest-request'
 import { diagnosisRequest, groupRequest, settingsRequest } from '../page-request'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 import { toMessageEntry } from './message-view'
-import { openMessageTarget, readAnnouncement, watchMessages, watchRequestedMessage } from './use-messages'
+import { openMessageTarget, watchMessages, watchRequestedMessage } from './use-messages'
 
 const empty: MessageCenterSnapshot = { categories: ['waiting'], items: [], unreadCount: 0 }
 
@@ -118,44 +116,5 @@ describe('opening what a notice leads to', () => {
     expect(openConversation.mock.calls).toEqual([[`${teamworkEntryPrefix}c2`], ['c1']])
     openMessageTarget({ kind: 'conversation', conversationId: 'c1' }, { navigate })
     expect(navigate).toHaveBeenLastCalledWith('history')
-  })
-})
-
-describe('opening an announcement', () => {
-  function createReader() {
-    const pending = new Map<string, () => void>()
-    const latest = createLatestRequest()
-    const shown: string[] = []
-    const onError = vi.fn()
-    const api = {
-      open: ({ id }: { id: string }) => new Promise<{ ok: true; data: AnnouncementDetail }>((resolve) => {
-        pending.set(id, () => resolve({ ok: true, data: { announcement: { id } } as AnnouncementDetail }))
-      }),
-    }
-    return {
-      latest, shown, onError,
-      read: (id: string) => readAnnouncement(api, latest, id, ({ announcement }) => shown.push(announcement.id), onError),
-      async arrive(id: string) {
-        pending.get(id)!()
-        await new Promise((resolve) => { setTimeout(resolve, 0) })
-      },
-    }
-  }
-
-  it('shows only the one clicked last, whichever arrives first', async () => {
-    const { read, arrive, shown } = createReader()
-    read('with-picture')
-    read('short')
-    await arrive('short')
-    await arrive('with-picture')
-    expect(shown).toEqual(['short'])
-  })
-
-  it('does not pop up after the customer closed it or opened something else', async () => {
-    const { read, arrive, shown, latest } = createReader()
-    read('slow')
-    latest.invalidate()
-    await arrive('slow')
-    expect(shown).toEqual([])
   })
 })

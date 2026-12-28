@@ -28,6 +28,10 @@ describe('the announcement on the top bar', () => {
     expect(pick([item('new'), item('old')], null, 'new')).toBeUndefined()
   })
 
+  it('leaves out an activity that is already over, without bringing up an older one', () => {
+    expect(pick([item('sale', { ended: true }), item('old')])).toBeUndefined()
+  })
+
   it('waits while the same announcement is about to open by itself', () => {
     expect(pick([item('new')], 'new')).toBeUndefined()
     expect(pick([item('new'), item('old')], 'old')).toBe('new')
