@@ -27,6 +27,22 @@ export default function register({ check, open, visit }) {
     if (release) await page.mouse.up()
   }
 
+  async function zoomBoard(page, direction) {
+    const before = (await worldOf(page)).scale
+    await page.getByRole('button', { name: direction, exact: true }).click()
+    await page.waitForFunction((scale) => new DOMMatrix(document.querySelector('.canvas-world').style.transform).a !== scale, before)
+    await page.waitForFunction(() => document.querySelector('.canvas-world').className === 'canvas-world')
+  }
+
+  async function addText(page, text) {
+    await page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '文字' }).click()
+    const editor = page.locator('textarea.canvas-node-text')
+    await editor.fill(text)
+    await editor.press('Escape')
+    await editor.waitFor({ state: 'detached' })
+    return node(page, (await selectedIds(page))[0])
+  }
+
   check('canvas nodes can be dragged, undone and redone, and Escape cancels a drag halfway', async (page) => {
     await openBoard()
     const start = await placeOf(page, 'product')
@@ -58,12 +74,7 @@ export default function register({ check, open, visit }) {
     }
     const typing = node(page, 'text').locator('textarea')
     for (const zoom of [undefined, '放大', '缩小', '缩小']) {
-      if (zoom) {
-        const before = (await worldOf(page)).scale
-        await page.getByRole('button', { name: zoom, exact: true }).click()
-        await page.waitForFunction((scale) => new DOMMatrix(document.querySelector('.canvas-world').style.transform).a !== scale, before)
-        await page.waitForFunction(() => document.querySelector('.canvas-world').className === 'canvas-world')
-      }
+      if (zoom) await zoomBoard(page, zoom)
       const place = await placeOf(page, 'text')
       await slip('text', 2)
       await typing.waitFor()
@@ -138,6 +149,83 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Delete')
     assert.equal(await page.locator('[data-edge="product-poster"]').count(), 0)
   })
+
+  for (const [direction, label] of [['缩小', 'out'], ['放大', 'in']]) {
+    check(`canvas text ports snap just outside a second text box when zoomed ${label}`, async (page) => {
+      await openBoard('应用2_新建画布')
+      await zoomBoard(page, direction)
+      const first = await addText(page, '第一格')
+      const start = await middle(first)
+      await drag(page, start, { x: start.x - 310, y: start.y })
+      const second = await addText(page, '第二格')
+      const box = await second.boundingBox()
+      const end = { x: box.x + box.width / 2, y: box.y - 8 }
+      await drag(page, await middle(first.locator('[data-port]')), end, false)
+      try {
+        await page.locator('.canvas-node.selected.receiving').waitFor()
+      } finally {
+        await page.mouse.up()
+      }
+      assert.equal(await lineCount(page), 1)
+      await drag(page, await middle(second.locator('[data-port]')), await middle(first))
+      assert.equal(await lineCount(page), 1)
+      assert.match(await page.locator('.xm-toast').innerText(), /绕圈/)
+      await page.keyboard.press('Control+z')
+      assert.equal(await lineCount(page), 0)
+    })
+
+    check(`canvas adds text in visible free space after a drag when zoomed ${label}`, async (page) => {
+      await openBoard('应用2_新建画布')
+      await zoomBoard(page, direction)
+      const first = await addText(page, '保留这段文字')
+      const start = await middle(first)
+      await drag(page, start, { x: start.x - 30, y: start.y + 10 })
+      const before = await first.boundingBox()
+      const second = await addText(page, '新文字')
+      const after = await second.boundingBox()
+      const board = await page.locator('.canvas-board').boundingBox()
+      assert.deepEqual(await first.boundingBox(), before)
+      assert.ok(after.x >= before.x + before.width || after.x + after.width <= before.x ||
+        after.y >= before.y + before.height || after.y + after.height <= before.y)
+      assert.ok(after.x >= board.x && after.y >= board.y && after.x + after.width <= board.x + board.width && after.y + after.height <= board.y + board.height)
+      assert.equal(await first.locator('.canvas-node-text').textContent(), '保留这段文字')
+    })
+  }
+
+  check('canvas keeps the port easy to grab at minimum zoom', async (page) => {
+    await openBoard('应用2_新建画布')
+    const smaller = page.getByRole('button', { name: '缩小', exact: true })
+    for (let step = 0; step < 8 && await smaller.isEnabled(); step += 1) await zoomBoard(page, '缩小')
+    assert.equal(await smaller.isEnabled(), false)
+    const first = await addText(page, '甲')
+    const second = await addText(page, '乙')
+    const start = await middle(first.locator('[data-port]'))
+    await drag(page, { x: start.x + 6, y: start.y }, await middle(second))
+    assert.equal(await lineCount(page), 1)
+  })
+
+  for (const zoomed of [false, true]) {
+    check(`canvas keeps both text boxes clear of the prompt in a small window ${zoomed ? 'after zooming in' : 'at default zoom'}`, async (page) => {
+      await page.setViewportSize({ width: 960, height: 560 })
+      await openBoard('应用2_新建画布')
+      if (zoomed) {
+        await zoomBoard(page, '放大')
+        await zoomBoard(page, '放大')
+      }
+      const first = await addText(page, '原来的文字')
+      const second = await addText(page, '新格子')
+      await page.waitForFunction(() => document.querySelector('.canvas-world').className === 'canvas-world')
+      const prompt = await page.locator('.canvas-board-prompt').boundingBox()
+      for (const item of [first, second]) {
+        const box = await item.boundingBox()
+        assert.ok(box.y + box.height <= prompt.y)
+        assert.ok(await item.locator('.canvas-node-text').evaluate((body) => {
+          const bounds = body.getBoundingClientRect()
+          return body.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2))
+        }))
+      }
+    })
+  }
 
   check('canvas zoom keeps the point under the mouse, space pans, and an unsaved view does not run away while dragging', async (page) => {
     await openBoard()
