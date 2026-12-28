@@ -1,7 +1,9 @@
 import type { DiagnosticsReport } from '../diagnostics'
+import { redactDiagnosticsReport } from '../diagnostics-redaction'
 import { isRecord } from '../input-guards'
 import type { RuntimeLogEntry } from '../runtime-log'
-import { bundleRedactorVersion, type BundleRedactor } from './redactor'
+import { bundleRedactorVersion, redactReportFields, type BundleRedactor } from './redactor'
+import { cutAtBreak } from '../wrapped-secrets'
 import { buildZip } from './zip'
 
 // 一键导出的诊断包（docs/1.0/06-mcp-and-remote-control.md 第 6 节，M1-17a）。
@@ -129,19 +131,13 @@ export function describeBundleLogEntry(entry: RuntimeLogEntry, redactor: BundleR
   const detail = pickLogDetail(entry.detail)
   const time = isoTime.test(entry.timestamp) ? entry.timestamp : '-'
   const line = `${time} ${entry.level.toUpperCase()} ${source}/${event} ${message}${detail ? ` ${redactor.text(JSON.stringify(detail))}` : ''}`
-  return line.length > logLineLimit ? `${line.slice(0, logLineLimit)}…` : line
+  return line.length > logLineLimit ? `${cutAtBreak(line, logLineLimit)}…` : line
 }
 
-function pickDiagnostics(report: DiagnosticsReport, redactor: BundleRedactor): unknown {
-  return redactor.value({
-    version: report.version,
-    generatedAt: report.generatedAt,
-    durationMs: report.durationMs,
-    counts: report.counts,
-    items: report.items.map(({ code, title, state, summary, details, durationMs }) => ({
-      code, title, state, summary, durationMs, ...(details ? { details } : {}),
-    })),
-  })
+/** Only the leading timestamp and the finite set of log levels belong to
+ * the formatter. Check all other text, including lines without that prefix. */
+export function logReportFields(text: string): string[] {
+  return text.split('\n').map((line) => line.replace(/^(?:-|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)) (?:INFO|WARN|ERROR|DEBUG) /, ''))
 }
 
 export function diagnosticBundleFileName(at: Date): string {
@@ -193,11 +189,12 @@ export async function buildDiagnosticBundle(
     readSource(sources.canvasConfig), readSource(sources.speechAndUpscale),
   ])
   const missing: string[] = []
+  if (environment.status !== 'ready') missing.push('manifest.json')
   const files: { name: string; content: Buffer }[] = []
 
-  function add(name: string, content: string): void {
+  function add(name: string, content: string, fields: readonly unknown[]): void {
     // 前面都过了还能找到密钥或个人目录，说明有一种写法没认出来：这一份整个不放，不冒险。
-    if (redactor.isClean(content)) {
+    if (redactor.isClean(content, fields)) {
       files.push({ name, content: Buffer.from(content, 'utf8') })
       return
     }
@@ -205,51 +202,57 @@ export async function buildDiagnosticBundle(
     files.push({ name, content: Buffer.from(name.endsWith('.json') ? '{"status":"withheld"}\n' : 'withheld\n', 'utf8') })
   }
 
-  function addJson(name: string, status: SourceResult<unknown>['status'], payload?: unknown): void {
+  function addJson(name: string, status: SourceResult<unknown>['status'], payload: unknown, fields: readonly unknown[]): void {
     if (status === 'failed') missing.push(name)
-    add(name, `${JSON.stringify({ status, ...(payload === undefined ? {} : { data: payload }) }, null, 2)}\n`)
+    add(name, `${JSON.stringify({ status, ...(payload === undefined ? {} : { data: payload }) }, null, 2)}\n`, fields)
   }
 
   function addHealth(name: string, result: SourceResult<readonly BundleHealthItem[]>): void {
-    addJson(name, result.status, result.status === 'ready'
-      ? redactor.value(result.data.slice(-healthItemLimit).map((item) => pickHealthItem(item, redactor)))
-      : undefined)
+    const rows = result.status === 'ready'
+      ? result.data.slice(-healthItemLimit).map((item) => redactReportFields(redactor, pickHealthItem(item, redactor)))
+      : undefined
+    addJson(name, result.status, rows, rows?.flatMap((row) => Object.values(row)) ?? [])
+  }
+
+  function addLogs(name: string, entries: readonly RuntimeLogEntry[]): void {
+    const content = `${entries.map((entry) => describeBundleLogEntry(entry, redactor)).join('\n')}\n`
+    add(name, content, logReportFields(content))
   }
 
   const recentLogs = logs.status === 'ready' ? sortedLogs(logs.data) : []
   if (logs.status !== 'ready') missing.push('01-xingmang-core/main-runtime.log')
   const canvasLogs = recentLogs.filter(({ source, level }) => source === 'canvas' && level !== 'info')
 
-  addJson('01-xingmang-core/system-diagnostics.json', diagnostics.status, diagnostics.status === 'ready'
-    ? (diagnostics.data ? pickDiagnostics(diagnostics.data, redactor) : null)
-    : undefined)
-  add('01-xingmang-core/main-runtime.log', `${recentLogs.map((entry) => describeBundleLogEntry(entry, redactor)).join('\n')}\n`)
+  const check = diagnostics.status !== 'ready' ? undefined : diagnostics.data && redactDiagnosticsReport(diagnostics.data, redactor)
+  addJson('01-xingmang-core/system-diagnostics.json', diagnostics.status, check && check.data, check?.fields ?? [])
+  addLogs('01-xingmang-core/main-runtime.log', recentLogs)
   addHealth('01-xingmang-core/billing-reconcile-meta.json', billing)
   addHealth('02-orca-daemon-mcp/daemon-lifecycle.json', daemon)
   addHealth('02-orca-daemon-mcp/mcp-relay-health.json', mcpRelay)
   addHealth('02-orca-daemon-mcp/event-loop-stalls.json', eventLoop)
   addHealth('03-canvas-runtime/canvas-config-verdicts.json', canvasConfig)
-  add('03-canvas-runtime/canvas-protocol-errors.log', `${canvasLogs.map((entry) => describeBundleLogEntry(entry, redactor)).join('\n')}\n`)
+  addLogs('03-canvas-runtime/canvas-protocol-errors.log', canvasLogs)
   addHealth('03-canvas-runtime/speech-and-upscale-health.json', speechAndUpscale)
 
   const system = environment.status === 'ready' ? environment.data : null
+  const systemFields = system && redactReportFields(redactor, {
+    appVersion: system.appVersion,
+    site: system.site,
+    platform: system.platform,
+    arch: system.arch,
+    osRelease: system.osRelease,
+    ...(system.linux ? { linux: system.linux } : {}),
+  })
   const manifest = `${JSON.stringify({
     formatVersion: diagnosticBundleFormatVersion,
     redactorVersion: bundleRedactorVersion,
     generatedAt: now.toISOString(),
-    environment: redactor.value(system ? {
-      appVersion: system.appVersion,
-      site: system.site,
-      platform: system.platform,
-      arch: system.arch,
-      osRelease: system.osRelease,
-      ...(system.linux ? { linux: system.linux } : {}),
-    } : null),
+    environment: systemFields,
     hardExclusions: bundleHardExclusions,
     missing,
     files: files.map(({ name }) => name),
   }, null, 2)}\n`
-  if (!redactor.isClean(manifest)) throw new Error('诊断包没有通过检查，没有生成')
+  if (!redactor.isClean(manifest, Object.values(systemFields ?? {}))) throw new Error('诊断包没有通过检查，没有生成')
 
   return {
     fileName: diagnosticBundleFileName(now),

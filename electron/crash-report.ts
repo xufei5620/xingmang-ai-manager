@@ -3,6 +3,8 @@ import { isRecord } from './input-guards'
 import { installReasonCodes, installStepCodes, installTargetCodes } from './install-failure-codes'
 import { problemPlans, problemReasonCodes } from './problem-reports/codes'
 import type { ProblemChange, ProblemCheckResult, ProblemCode, ProblemCount, ProblemReport } from './problem-reports/types'
+import { defaultProviderConfigRoots } from './codex-home'
+import { readReportIdentityNames } from './diagnostic-bundle/identity'
 import { createBundleRedactor, redactReportNetwork } from './diagnostic-bundle/redactor'
 import {
   SECRET_FIELD_NAME,
@@ -95,9 +97,15 @@ const MAX_FRAME_BYTES = 4 * 1024
 const MAX_STACK_BYTES = 40 * 1024
 const MAX_ENVELOPE_BYTES = 64 * 1024
 
-// The serialized envelope has no access to runtime identity. Check the
-// remaining path, network, credential and packed-data shapes on the wire.
-const envelopeGuard = createBundleRedactor({ userHome: '', codexHome: '', identityNames: [], secrets: [] })
+// Protocol keys and product identifiers can coincide with a login name.
+// Check identity on the actual fields, then bind that decision to the exact
+// serialized bytes. Never attach a user's identity to a serializable event.
+const checkedEvents = new WeakMap<CrashReportEvent, { payload: string; eventId: string }>()
+const formatGuard = createBundleRedactor({ userHome: '', codexHome: '', identityNames: [], secrets: [] })
+
+function refuseCrashReport(): never {
+  throw new Error('错误报告未通过发送前检查，已取消发送。')
+}
 
 // The same names the shared table recognises; the value here also stops at a
 // closing bracket, since a stack trace wraps payloads in `(…)` and `{…}`.
@@ -164,24 +172,29 @@ export function redactCrashText(value: string, homeDirectory: string): string {
 }
 
 function createCrashFieldRedactor(homeDirectory: string) {
-  const personal = homeDirectory
-    ? createBundleRedactor({ userHome: homeDirectory, codexHome: '', identityNames: [], secrets: [] })
-    : envelopeGuard
+  const personal = createBundleRedactor({
+    userHome: homeDirectory,
+    codexHome: defaultProviderConfigRoots(homeDirectory).codexHome,
+    identityNames: readReportIdentityNames(),
+    secrets: [],
+  })
   function redactPlain(value: string): string {
     return redactReportNetwork(redactCrashText(value, homeDirectory))
   }
   return (value: string, limit = MAX_LABEL_LENGTH, sourceFrame = false): string => {
     const text = redactWrappedSecrets(value, { redactPlain, hideAllPacked: true })
-    // Keep source map URLs and frames from the application's own code tree.
-    // Other paths can contain customer-chosen project and document names.
-    if (sourceFrame && /^(?:app:\/\/\/|node:|(?:~|%USERPROFILE%)[\\/]app[\\/])/i.test(text)) {
-      return cutAtBreak(text, limit)
-    }
-    const shown = personal.text(text)
+    // Keep the project's source paths useful without exempting the whole
+    // frame from identity, path and credential checks.
+    const localApp = sourceFrame && /^((?:~|%USERPROFILE%)[\\/]app[\\/])((?:(?:dist(?:-electron)?|node_modules)[\\/](?:[\w@.$-]+[\\/])*)?[\w$.-]+\.[cm]?js)$/i.exec(text)
+    const shown = localApp
+      ? localApp[1] + personal.text(localApp[2], Number.POSITIVE_INFINITY)
+      : personal.text(text, Number.POSITIVE_INFINITY)
     const paths = text.includes('%USERPROFILE%\\')
       ? shown.replace(/%USERPROFILE%(?:\/[\w.-]+)+/g, (path) => path.replaceAll('/', '\\'))
       : shown
-    return cutAtBreak(paths, limit)
+    const field = cutAtBreak(paths, limit)
+    if (!personal.isClean(field)) refuseCrashReport()
+    return field
   }
 }
 
@@ -310,7 +323,8 @@ function collectCrashStackFrames(stack: string, redact: ReturnType<typeof create
   let bytes = 0
   // A multiline value can itself contain lines shaped like V8 frames. Mask
   // it before splitting, then check each extracted field independently.
-  for (const [line] of redactSecretPatterns(stack).matchAll(/[^\r\n]+/g)) {
+  const protectedStack = redactWrappedSecrets(stack, { hideAllPacked: true })
+  for (const [line] of protectedStack.matchAll(/[^\r\n]+/g)) {
     // Discard a pathological line whole. Trimming it ahead of the redactor
     // could turn a recognizable credential into an unrecognizable fragment.
     if (line.length > 32 * 1024) continue
@@ -348,26 +362,30 @@ export function buildCrashReportEvent(
 ): CrashReportEvent {
   const described = describeError(input.error)
   const redact = createCrashFieldRedactor(runtime.homeDirectory)
-  // A profile called "manager" or "x64" must not rewrite the source map
-  // identifiers. Build metadata still goes through the same text rules.
-  const redactBuild = createCrashFieldRedactor('')
+  const { source, level = 'error' } = input
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(eventId) || redact(eventId) !== eventId) refuseCrashReport()
+  if (!['main', 'renderer'].includes(source) || !['fatal', 'error', 'warning'].includes(level)) refuseCrashReport()
   const frames = collectCrashStackFrames(described.stack, redact)
   const context = input.context ? redact(input.context, MAX_CONTEXT_LENGTH) : ''
   const mechanism = redact(input.mechanism)
-  const appVersion = redactBuild(runtime.appVersion)
-  const osPlatform = redactBuild(runtime.osPlatform)
-  const arch = redactBuild(runtime.arch)
-  return {
+  // Only exact product metadata is independent of local identity. A login
+  // such as "manager" or "x64" must not change the source map lookup key.
+  const appVersion = redact(runtime.appVersion)
+  const osPlatform = /^(?:win32|darwin|linux)$/.test(runtime.osPlatform) ? runtime.osPlatform : redact(runtime.osPlatform)
+  const arch = /^(?:x64|arm64|ia32)$/.test(runtime.arch) ? runtime.arch : redact(runtime.arch)
+  const release = crashReportRelease(appVersion)
+  const dist = crashReportDist(osPlatform, arch)
+  const event: CrashReportEvent = {
     event_id: eventId,
     timestamp: Math.floor(now.getTime() / 1000),
     platform: 'node',
-    level: input.level ?? 'error',
-    logger: input.source,
-    release: redactBuild(runtime.release),
-    dist: redactBuild(runtime.dist),
-    environment: redactBuild(runtime.environment),
+    level,
+    logger: source,
+    release: runtime.release === release && release.length <= MAX_LABEL_LENGTH ? release : redact(runtime.release),
+    dist: runtime.dist === dist && dist.length <= MAX_LABEL_LENGTH ? dist : redact(runtime.dist),
+    environment: redact(runtime.environment),
     tags: {
-      process: input.source,
+      process: source,
       mechanism,
       'app.version': appVersion,
       'os.platform': osPlatform,
@@ -376,7 +394,7 @@ export function buildCrashReportEvent(
     contexts: {
       app: { app_version: appVersion },
       os: { name: osPlatform, version: redact(runtime.osRelease) },
-      runtime: { name: 'electron', version: redactBuild(runtime.electronVersion) },
+      runtime: { name: 'electron', version: redact(runtime.electronVersion) },
       device: { arch },
     },
     exception: {
@@ -389,6 +407,10 @@ export function buildCrashReportEvent(
     },
     ...(context ? { extra: { context } } : {}),
   }
+  const payload = JSON.stringify(event)
+  if (!formatGuard.isClean(payload)) refuseCrashReport()
+  checkedEvents.set(event, { payload, eventId })
+  return event
 }
 
 /**
@@ -397,8 +419,10 @@ export function buildCrashReportEvent(
  * request item — the payload is exactly the event built above.
  */
 export function buildCrashReportEnvelope(event: CrashReportEvent, sentAt: Date): string {
-  const payload = JSON.stringify(event)
-  const header = JSON.stringify({ event_id: event.event_id, sent_at: sentAt.toISOString() })
+  const checked = checkedEvents.get(event)
+  if (!checked || JSON.stringify(event) !== checked.payload) refuseCrashReport()
+  const { payload, eventId } = checked
+  const header = JSON.stringify({ event_id: eventId, sent_at: sentAt.toISOString() })
   const itemHeader = JSON.stringify({
     type: 'event',
     content_type: 'application/json',
@@ -407,8 +431,8 @@ export function buildCrashReportEnvelope(event: CrashReportEvent, sentAt: Date):
   const envelope = `${header}\n${itemHeader}\n${payload}\n`
   // createCrashReporter catches this before queuing a network request.
   // Never include the rejected content in the local failure log.
-  if (Buffer.byteLength(envelope, 'utf8') > MAX_ENVELOPE_BYTES || !envelopeGuard.isClean(header) || !envelopeGuard.isClean(payload)) {
-    throw new Error('错误报告未通过发送前检查，已取消发送。')
+  if (Buffer.byteLength(envelope, 'utf8') > MAX_ENVELOPE_BYTES || !formatGuard.isClean(header) || !formatGuard.isClean(payload)) {
+    refuseCrashReport()
   }
   return envelope
 }

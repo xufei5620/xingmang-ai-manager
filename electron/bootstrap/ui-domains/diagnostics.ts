@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { safeStorage } from 'electron'
-import { buildDiagnosticBundle, describeBundleLogEntry, type BundleEnvironment } from '../../diagnostic-bundle/bundle'
+import { buildDiagnosticBundle, describeBundleLogEntry, logReportFields, type BundleEnvironment } from '../../diagnostic-bundle/bundle'
 import {
   checkFixCopies, checkItemId, presentCheckItems, resolveCheckFix, resolveOptionalInstall,
   type CheckFixKind, type OptionalInstallId,
@@ -412,7 +412,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       const logs = presentLogEntries(entries, redactor)
       // 编号要原样交回来才能找到同一条日志，不能把不同编号换成同一个占位符。
       if (logs.some(({ id, at }) => !isSafeLogReference(id, redactor) || !isSafeLogReference(at, redactor))
-        || !redactor.isClean(JSON.stringify(logs))) return privacyFailure('READ_FAILED')
+        || !redactor.isClean(JSON.stringify(logs), logs.flatMap(({ id, at, message, detail }) => [id, at, message, detail]))) return privacyFailure('READ_FAILED')
       return ok(logs)
     }),
     openLogFolder: () => guarded('logs.open-failed', 'OPEN_FAILED', '日志文件夹打开失败', async () => {
@@ -425,7 +425,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       if (!entries.length) return failed('NOT_FOUND', '这些日志已被清理，请刷新后重试', false)
       const redactor = createRedactor()
       const text = buildLogExport(entries, redactor)
-      if (!redactor.isClean(text)) return privacyFailure('WRITE_FAILED')
+      if (!redactor.isClean(text, logReportFields(text))) return privacyFailure('WRITE_FAILED')
       const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
       return writeExport(`xingmang-logs-${stamp}Z.txt`, Buffer.from(text, 'utf8'), entries.length)
     }),
@@ -434,7 +434,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       if (!entry) return failed('NOT_FOUND', '这条日志已被清理，请刷新后重试', false)
       const redactor = createRedactor()
       const text = buildLogExport([entry], redactor).trim()
-      if (!redactor.isClean(text)) return privacyFailure('WRITE_FAILED')
+      if (!redactor.isClean(text, logReportFields(text))) return privacyFailure('WRITE_FAILED')
       await support.copy(text)
       return ok({ copied: true })
     }),
@@ -444,6 +444,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
         diagnostics: async () => support.latestReport(),
         logs: () => support.readLogs(2_000),
       }, createRedactor())
+      if (bundle.missing.length) return failed('WRITE_FAILED', `有 ${bundle.missing.length} 项未能收集，诊断包未保存，请重试`)
       return writeExport(bundle.fileName, bundle.content, 1)
     }),
     revealExport: ({ exportId }) => guarded('export.reveal-failed', 'OPEN_FAILED', '导出的文件已不在原位置', async () => {

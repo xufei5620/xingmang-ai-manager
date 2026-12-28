@@ -228,6 +228,59 @@ describe('RuntimeLogStore', () => {
     expect(report).toContain('正常记录')
   })
 
+  it('protects unseparated values before clipping fresh and archived fields in previews and recovery reports', async () => {
+    const store = createStore()
+    const sensitive = 'edgeMarkerOpaqueValue'
+    const context = { userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets: [sensitive] }
+    const clipped = (limit: number) => '字'.repeat(limit - 10) + sensitive
+    const detail = { nested: [{ [clipped(8_192)]: clipped(8_192) }], attempts: 2 }
+    store.attachFeedbackRedaction(() => context)
+    writeArchive(store, 1, clipped(8_192))
+    store.log('warn', clipped(80), clipped(120), clipped(8_192), detail)
+    await store.idle()
+    const originals = [store.filePath, store.filePath + '.1'].map((file) => fs.readFileSync(file, 'utf8'))
+    const request = store.prepareFeedback()
+    const preview = await request.capture(600, 2_000_000)
+    const recovery = await store.feedbackReport()
+    for (const text of [preview.text, recovery]) {
+      expect(text.includes('edgeMarker')).toBe(false)
+      expect(text).toContain('字'.repeat(8_000))
+      expect(text).toContain('"attempts":2')
+      expect(request.redactor.isClean(text)).toBe(true)
+    }
+    expect([store.filePath, store.filePath + '.1'].map((file) => fs.readFileSync(file, 'utf8'))).toEqual(originals)
+    expect(detail.nested[0][clipped(8_192)]).toBe(clipped(8_192))
+  })
+
+  it('never retains a partial opaque field at a log boundary with random inputs', () => {
+    const suffix = fc.string({ unit: fc.constantFrom(...'aB89_-'), minLength: 12, maxLength: 32 })
+    fc.assert(fc.property(suffix, fc.integer({ min: 3, max: 12 }), (value, left) => {
+      const content = (limit: number) => '字'.repeat(limit - left) + 'ZqX' + value
+      const summary = summarizeRuntimeLogFile(JSON.stringify({
+        id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: content(80),
+        event: content(120), message: content(8_192), detail: { info: content(8_192) },
+      }))
+      expect(JSON.stringify(summary).includes('ZqX')).toBe(false)
+      expect(summary.entries[0].message.length).toBeGreaterThan(8_000)
+    }))
+  })
+
+  it('gives a formatter a protected copy before it can shorten any field', async () => {
+    const store = createStore()
+    const value = 'formatterMarkerWithoutShape'
+    store.log('warn', 'chat', 'error', value, { raw: value })
+    const original = (await store.snapshot()).entries[0]
+    const report = await store.captureFeedbackReport(1, 200_000, (entry) => {
+      expect(entry.source).toBe('chat')
+      expect(JSON.stringify(entry)).not.toContain(value)
+      return '错误 ' + entry.message.slice(0, 15)
+    }, [value])
+    expect(report.text).not.toContain('formatterMarker')
+    expect(report.text).toContain('错误')
+    expect(original.message).toBe(value)
+    expect(original.detail).toEqual({ raw: value })
+  })
+
   it('uses an existing export context and preserves the end of long, safe reports', async () => {
     const store = createStore()
     const describe = vi.fn((cachedOnly?: boolean) => {

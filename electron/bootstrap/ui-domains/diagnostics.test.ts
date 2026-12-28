@@ -556,6 +556,41 @@ describe('local support drafts', () => {
 })
 
 describe('diagnostic and support output privacy', () => {
+  it('distinguishes generated log fields from the same words in user content on every exit', async () => {
+    const at = '2026-12-28T01:02:03.456Z'
+    const id = at + ':3456:12'
+    const entry = logEntry(id, { timestamp: at, level: 'error', message: '操作失败 error' })
+    const fixture = createFixture({ identityNames: ['error', 'level', 'message', 'sourceId'], readLogs: async () => [entry] })
+    expect(await fixture.service.listLogs()).toMatchObject({ ok: true, data: [{ id, at, level: 'error', message: '操作失败 [USER]' }] })
+    expect(await fixture.service.copyLog({ entryId: id })).toMatchObject({ ok: true })
+    expect(fixture.support.copy).toHaveBeenCalledWith(expect.stringContaining('ERROR install/x 操作失败 [USER]'))
+    expect(await fixture.service.exportLogs({ entryIds: [id] })).toMatchObject({ ok: true })
+    expect(fs.readFileSync(path.join(fixture.downloads, fs.readdirSync(fixture.downloads)[0]), 'utf8')).toContain('ERROR install/x 操作失败 [USER]')
+    expect(entry.message).toBe('操作失败 error')
+  })
+
+  it('tells the customer when a required part could not be collected instead of saving silently', async () => {
+    const fixture = createFixture({ latestReport: () => { throw new Error('fixture') } })
+    expect(await fixture.service.exportBundle()).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringMatching(/未能|未保存/) } })
+    expect(fs.readdirSync(fixture.downloads)).toHaveLength(0)
+    const noSystem = createFixture({ systemName: async () => { throw new Error('fixture') } })
+    expect(await noSystem.service.exportBundle()).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringContaining('未保存') } })
+    expect(fs.readdirSync(noSystem.downloads)).toHaveLength(0)
+  })
+
+  it('keeps a Chinese problem description on the clipboard with and without the report', async () => {
+    const fixture = createFixture()
+    const preview = await fixture.service.createSupportReport()
+    if (!preview.ok) throw new Error('missing preview')
+    for (const reportId of [preview.data.reportId, null]) {
+      for (const text of ['重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应']) {
+        const result = await fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: null })
+        expect(result.ok).toBe(true)
+        expect(vi.mocked(fixture.support.copy).mock.calls.at(-1)?.[0]).toContain(text)
+      }
+    }
+  })
+
   it('uses the same in-memory snapshot when formatting and checking one report', async () => {
     const known = ['syntheticValue']
     const redactionSecrets = vi.fn(() => known)
@@ -586,7 +621,11 @@ describe('diagnostic and support output privacy', () => {
     const fixture = createFixture()
     const isClean = refuseOutput()
     const result = await invoke(fixture.service)
-    expect(isClean).toHaveBeenLastCalledWith(expect.stringMatching(expected))
+    if (_action === 'listLogs' || _action === 'exportLogs' || _action === 'copyLog') {
+      expect(isClean).toHaveBeenLastCalledWith(expect.stringMatching(expected), expect.arrayContaining([expect.stringContaining('第 1 条')]))
+    } else {
+      expect(isClean).toHaveBeenLastCalledWith(expect.stringMatching(expected))
+    }
     expect(result).toMatchObject({ ok: false, error: { code } })
     expect(JSON.stringify(result)).not.toMatch(/第 1 条|略去 6 字|Alice|账号编号 7/)
     expect(fixture.support.copy).not.toHaveBeenCalled()

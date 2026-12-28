@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { buildFeedbackMessage, feedbackMessageTypes, isFeedbackMessageType } from './feedback-message'
 
@@ -47,6 +48,19 @@ describe('buildFeedbackMessage', () => {
     expect(shown).toContain('打开软件失败')
     expect(shown).toContain('授权失败')
     expect(shown).not.toMatch(/visitor@|member@|reportMarker/)
+  })
+
+  it('keeps a regular WeChat contact but masks email for every report choice with random inputs', () => {
+    fc.assert(fc.property(fc.nat(), (n) => {
+      for (const attachment of [{}, { report: '报告' }, { reportMissing: true }]) {
+        const message = (contact: string) => buildFeedbackMessage({ type: 'bug', description: '打不开', contact, ...attachment })
+        expect(message(`wx-test${n}`)).toContain(`联系方式：wx-test${n}`)
+        const email = `visitor${n}@example.invalid`
+        const shown = message(email)
+        expect(shown).not.toContain(email)
+        expect(shown).toContain('联系方式：v***@example.invalid')
+      }
+    }))
   })
 })
 

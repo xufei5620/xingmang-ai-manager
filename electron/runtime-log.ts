@@ -185,7 +185,15 @@ function redactHomeInValue(value: unknown, homeDirectory: string, platform: Node
 // 不能把没有固定前缀的值从中间截断，否则导出时拿着完整值也认不出来。
 function safeText(value: string, limit = MAX_TEXT_LENGTH): string {
   const shown = maskEmailAddresses(redactWrappedSecrets(value, { redactPlain: redactCommandText }))
-  return cutAtBreak(shown, limit) || (shown ? '[TRUNCATED]' : '')
+  if (shown.length <= limit) return shown
+  // 目录、主机名和本地地址也可能跨过字段上限。只在需要缩短时做额外检查，
+  // 不在日志写入期间触发配置读取（读取失败本身会写日志）。
+  try {
+    const protectedText = createRuntimeFeedbackRedactor().text(shown, Number.POSITIVE_INFINITY)
+    return cutAtBreak(protectedText, limit, 'pending-secrets') || '[TRUNCATED]'
+  } catch {
+    return '[TRUNCATED]'
+  }
 }
 
 function sanitizeValue(value: unknown, depth = 0, key = ''): unknown {
@@ -845,12 +853,21 @@ export class RuntimeLogStore {
     sections.push('', '运行日志:')
     // Newest first, so trimming keeps a prefix; printed oldest first below.
     const logLines = snapshot.entries.map((entry) => {
-      if (describeEntry) return redactor.text(describeEntry(entry))
       // 来源和事件会用斜杠相连。先分开处理，避免拼好以后路径的开头已变成普通文字。
       const source = redactor.text(entry.source)
       const event = redactor.text(entry.event)
-      const detail = entry.detail ? ` ${JSON.stringify(redactor.value(entry.detail))}` : ''
-      return `[${redactor.text(entry.timestamp)}] [${entry.level.toUpperCase()}] [${source}/${event}] ${redactor.text(entry.message)}${detail}`
+      const timestamp = redactor.text(entry.timestamp)
+      const message = redactor.text(entry.message)
+      const detail = entry.detail ? redactor.value(entry.detail) : null
+      if (describeEntry) {
+        // 格式化函数也会缩短日志。不能把缓存里的原文交给它，也不能让改写过的来源碰巧进入正文白名单。
+        return redactor.text(describeEntry({
+          ...entry, id: redactor.text(entry.id), timestamp, event, message,
+          source: source === entry.source ? source : '[REDACTED]',
+          detail: isRecord(detail) ? detail : null,
+        }))
+      }
+      return `[${timestamp}] [${entry.level.toUpperCase()}] [${source}/${event}] ${message}${detail ? ` ${JSON.stringify(detail)}` : ''}`
     })
     // 恢复页直接把 feedbackReport 写进导出文件，不经过经典界面的预览和复制通道。
     // 在这里核对整份成品，覆盖报告头、环境说明以及调用方提供的日志格式。

@@ -12,6 +12,10 @@ import { ToastProvider } from '../../ui'
 import './auth.css'
 
 const query = new URLSearchParams(location.search)
+// The guide fixture only supplies the read-only approval used before a support copy.
+Object.defineProperty(window, 'xingmang', { configurable: true, value: {
+  copyFeedbackReport: async (target: { verifySupportText: string }) => ({ entries: 0, supportTextChecked: !!target.verifySupportText && !query.has('withholdSupport') }),
+} })
 // `packageSite=api` 演历史站那套包（只认历史账号、不能注册）；缺省是星芒站那套。
 const packageSite = query.get('packageSite') === 'api' ? 'api' as const : undefined
 const packageAccounts = packageAccountCopy(packageSite)

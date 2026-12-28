@@ -765,10 +765,13 @@ function RuntimeApp({ native, accelerationPreview = false, workbenchHostMode }: 
       ]}
       onOpen={(id, action) => {
         if ('supportFailure' in action) {
-          // 复制上了才收起卡片；没复制上就打开帮助框，那里的文字能手动选中复制。
+          // 核对未通过时保留卡片，不把客户引到手动发送的路径。
           const text = buildSupportBundle(supportInput, action.supportFailure)
-          void copySupportText(text).then(() => { dismissStartupNotice(id); toast.show('已复制，请发送给客服', 'ok') },
-            () => { setHelp(true); toast.show('复制失败，请在「帮助与客服」中手动选中文字复制。', 'warn') })
+          const current = accountEpoch.capture()
+          void copySupportText(text, current).then(
+            () => { if (current()) { dismissStartupNotice(id); toast.show('已复制，请发送给客服', 'ok') } },
+            () => { if (current()) toast.show('复制失败，请重试。', 'warn') },
+          )
           return
         }
         dismissStartupNotice(id)

@@ -1,9 +1,10 @@
+// @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 import { credentialArgumentValues, isSecretFree, isSensitiveField, maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
 import { cutAtBreak, decodePercent, redactWrappedSecrets, unescapeOnce } from '../wrapped-secrets'
 
 // 崩溃报告也会在启动时用到这里。只依赖文本规则，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 5
+export const bundleRedactorVersion = 6
 
 export interface BundleRedactionContext {
   readonly userHome: string
@@ -20,8 +21,8 @@ export interface BundleRedactor {
   text(value: string, limit?: number): string
   /** 整个对象过一遍：键名像密钥的值整个拿掉，其余字符串逐个过 text。普通单词的键名是代码写死的，原样留着。 */
   value(value: unknown): unknown
-  /** 对即将交出去的成品复核，失败时不得交付原文。 */
-  isClean(value: string): boolean
+  /** 仅固定格式的成品可分开提供全部动态字段，防止协议字样和本机名相撞。 */
+  isClean(value: string, fields?: readonly unknown[]): boolean
 }
 
 const redacted = '[REDACTED]'
@@ -40,6 +41,14 @@ export function redactReportText(redactor: BundleRedactor, value: string): strin
   const result = redactor.text(value, Number.POSITIVE_INFINITY)
   if (!redactor.isClean(result)) throw new ReportPrivacyError()
   return result
+}
+
+/** Only for a record built here with literal keys. Unknown objects, including
+ * nested log details, must still go through value() with their keys intact. */
+export function redactReportFields(redactor: BundleRedactor, record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).map(([name, value]) => [
+    name, isSensitiveField(name, value) ? redacted : redactor.value(value),
+  ]))
 }
 
 const localAddress = /(?<![\w.])(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168|169\.254)\.\d{1,3}\.\d{1,3}(?![\w.])/g
@@ -303,7 +312,11 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     }
   }
 
-  function isClean(value: string): boolean {
+  function isClean(value: string, fields?: readonly unknown[]): boolean {
+    // A local name like "status" must not invalidate the schema. Only the
+    // identity check is scoped to data supplied by the formatter. Credentials,
+    // paths, network data and encoded content still cover the whole output.
+    if (fields && !isClean(JSON.stringify(fields.filter((field) => typeof field !== 'number')))) return false
     if (!isSecretFree(value, isSafeReportField) || gluedLabelLeft.test(value) || redactReportNetwork(value) !== value) return false
     // JSON 会再包一层转义。逐层检查而不把解开的内容写回成品。
     const unescaped = value.replaceAll('\\\\', '\\')
@@ -316,7 +329,8 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
       current = decoded
     }
     for (const form of forms) {
-      if (secretForms.some((secret) => form.includes(secret)) || mentions(form) || form.search(posixPath) !== -1) return false
+      if (secretForms.some((secret) => form.includes(secret)) || form.search(posixPath) !== -1) return false
+      if (fields ? homes.some(({ pattern }) => form.search(pattern) !== -1) : mentions(form)) return false
     }
     return redactWrappedSecrets(value, { redactPlain: hideKnownSecrets, mentions, hideAllPacked: true }) === value
   }

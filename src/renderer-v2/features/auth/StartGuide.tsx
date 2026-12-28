@@ -16,7 +16,7 @@ import { classifyOperationError, operationTargetOf, presentOperationError, type 
 import { speaksChinese, supportDetailOf, userFacingErrorMessage } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
 import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
-import { buildSupportBundle, copySupportText, type SupportFailure, type SupportIdentityInput } from '../app/SupportIdentity'
+import { buildSupportBundle, copySupportText, supportCopyFailure, type SupportFailure, type SupportIdentityInput } from '../app/SupportIdentity'
 import { errors } from '../../registry/errors'
 import { clearGuideLoginHandoff, clearGuideProgress, getGuideStorage, readGuideLoginHandoff, readGuideProgress, writeGuideLoginHandoff, writeGuideProgress } from './guide-progress'
 import { buildGuideSetupResult, walletEmptyLead, type GuideSetupResult } from './guide-result'
@@ -599,7 +599,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const [failureExits, setFailureExits] = useState<OperationAction[]>([])
   // 这次失败交给客服的那份（原因、原话、哪一步）；复制的是出错那一刻的内容。
   const [failureNote, setFailureNote] = useState<SupportFailure | null>(null)
-  const [supportCopy, setSupportCopy] = useState<{ state: 'ok' | 'failed'; text: string } | null>(null)
+  const [supportCopy, setSupportCopy] = useState<{ state: 'ok' | 'failed' | 'withheld'; text: string } | null>(null)
   // 这一轮引导里改用过的是哪个工具、结果如何：第 4 步据此说「已改用」还是「没能确认能用」。
   const [switched, setSwitched] = useState<{ route: GuideRoute; result: AccountSourceSwitchResult } | null>(null)
   // 改用、重新同步成功后替用户点「下一步」；还没登录时先去登录，登好了接着改。
@@ -726,9 +726,9 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     const text = buildSupportBundle(support, failureNote)
     const ticket = owner.capture()
     // 剪贴板写不进时把同一份摆出来让他自己选中，和错误框一个处理。
-    void copySupportText(text).then(
+    void copySupportText(text, ticket).then(
       () => { if (ticket()) setSupportCopy({ state: 'ok', text }) },
-      () => { if (ticket()) setSupportCopy({ state: 'failed', text }) },
+      (error) => { if (ticket()) setSupportCopy(supportCopyFailure(error, text)) },
     )
   }
   const switchAccount = () => {
@@ -915,7 +915,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
             <Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-ready-rescan">重新检测</Button>
           </div>
         </>}
-        {!showInstallStepper && pending && <p className="auth-hint" role="status">正在{pending}，请稍候</p>}{!showInstallStepper && progress && locked && (typeof progress.percent === 'number' ? <Progress value={progress.percent} label={progress.label} testId="guide-progress" /> : <p className="auth-hint" role="status" data-testid="guide-progress-text">{progress.label}</p>)}{error && <p className="auth-error" role="alert" data-testid="guide-error">{error}</p>}{error && failureNote?.detail && <details className="auth-guide-raw" open={!failureNote.reason} data-testid="guide-error-raw"><summary>原始信息（供客服查看）</summary><pre>{failureNote.detail}</pre></details>}{error && (replaceFirst || failed || (support && failureNote) || (onFailureAction && failureExits.some((action) => action.id !== 'replaceNode'))) && <div className="auth-form-actions auth-guide-exits">{error && replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}{error && failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}{error && support && failureNote && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}{error && onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}{error && supportCopy && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}{error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}{storageWarning && <p className="auth-hint" role="status">{storageWarning}</p>}
+        {!showInstallStepper && pending && <p className="auth-hint" role="status">正在{pending}，请稍候</p>}{!showInstallStepper && progress && locked && (typeof progress.percent === 'number' ? <Progress value={progress.percent} label={progress.label} testId="guide-progress" /> : <p className="auth-hint" role="status" data-testid="guide-progress-text">{progress.label}</p>)}{error && <p className="auth-error" role="alert" data-testid="guide-error">{error}</p>}{error && failureNote?.detail && <details className="auth-guide-raw" open={!failureNote.reason} data-testid="guide-error-raw"><summary>原始信息（供客服查看）</summary><pre>{failureNote.detail}</pre></details>}{error && (replaceFirst || failed || (support && failureNote) || (onFailureAction && failureExits.some((action) => action.id !== 'replaceNode'))) && <div className="auth-form-actions auth-guide-exits">{error && replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}{error && failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}{error && support && failureNote && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}{error && onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}{error && supportCopy && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'withheld' ? supportCopy.text : supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}{error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}{storageWarning && <p className="auth-hint" role="status">{storageWarning}</p>}
       </div>
     </div>
   </Dialog>

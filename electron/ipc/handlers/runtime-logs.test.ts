@@ -53,6 +53,40 @@ afterEach(() => {
 })
 
 describe('classic feedback privacy', () => {
+  it('preserves fixed snapshot fields without keeping the same text inside messages', async () => {
+    vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
+    const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })
+    const { snapshot } = fixture()
+    store.attachFeedbackRedaction(() => ({ userHome: '/home/info', codexHome: '/home/info/.codex', secrets: [] }))
+    vi.spyOn(store, 'snapshot').mockResolvedValue({ ...snapshot, entries: [{ ...snapshot.entries[0], level: 'info', message: '电脑名 info' }] })
+    const { invoke } = fixture(store)
+    expect(await invoke('list')).toMatchObject({ counts: { info: 1 }, entries: [{ level: 'info', message: '电脑名 [USER]' }] })
+  })
+
+  it('keeps ordinary Chinese failure descriptions on the clipboard with and without a report', async () => {
+    const { invoke } = fixture()
+    for (const attachReport of [true, false]) {
+      for (const description of ['重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应']) {
+        await invoke('copy-feedback', { type: 'bug', description, attachReport })
+        expect(writes.clipboard.mock.calls.at(-1)?.[0]).toContain(description)
+      }
+    }
+  })
+
+  it('checks an exact support copy against local context without writing or returning the text', async () => {
+    vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
+    const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })
+    store.attachFeedbackRedaction(() => ({ userHome: '/home/FixturePerson', codexHome: '/home/FixturePerson/.codex', secrets: ['opaqueMarker'] }))
+    const { invoke } = fixture(store)
+    const verify = (verifySupportText: unknown) => invoke('copy-feedback', { verifySupportText })
+    expect(await verify('安装失败，磁盘已满')).toEqual({ entries: 0, supportTextChecked: true })
+    for (const input of ['电脑 FixturePerson', '结果 opaqueMarker', '[REDACTED]', '读取 192.168.1.2 失败', 'a\0b', '', true, 'a'.repeat(200_001)]) {
+      await expect(verify(input)).rejects.toThrow()
+    }
+    await expect(invoke('copy-feedback', { verifySupportText: '正常', type: 'bug' })).rejects.toThrow()
+    expect(writes.clipboard).not.toHaveBeenCalled()
+  })
+
   it('uses one fresh set of known values for the message and report even if another request replaces the cache', async () => {
     vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
     const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })

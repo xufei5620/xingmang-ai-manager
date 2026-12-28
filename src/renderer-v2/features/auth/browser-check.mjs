@@ -801,6 +801,26 @@ test('an unrecognised install failure keeps the raw text and copies it for suppo
   } finally { await page.close() }
 })
 
+test('a withheld support copy never offers the blocked text for manual sending', async () => {
+  const page = await open('scenario=guide&auto=1&switchable=1&oddFail=1&withholdSupport=1')
+  try {
+    await page.evaluate(() => {
+      window.guideWrites = 0
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => { window.guideWrites++ } } })
+    })
+    await page.getByTestId('guide-route-claude').check()
+    await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-install').click()
+    await page.getByTestId('guide-copy-support').click()
+    const status = page.getByTestId('guide-copy-support-status')
+    await status.waitFor()
+    assert.match(await status.innerText(), /隐私检查/)
+    assert.doesNotMatch(await status.innerText(), /手动|发送/)
+    assert.equal(await page.getByTestId('guide-copy-support-text').count(), 0)
+    assert.equal(await page.evaluate(() => window.guideWrites), 0)
+  } finally { await page.close() }
+})
+
 test('a support copy that cannot reach the clipboard lays the lines out to select', async () => {
   const page = await open('scenario=guide&auto=1&switchable=1&oddFail=1')
   try {

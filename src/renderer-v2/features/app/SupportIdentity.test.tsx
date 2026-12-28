@@ -5,6 +5,65 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { SupportIdentity, buildLastFailureLine, buildSupportBundle, buildSupportIdentityLine, copySupportText, linuxSystemDetail } from './SupportIdentity'
 
 describe('SupportIdentity', () => {
+  it('checks the entire support copy under the report rules before writing to the clipboard', async () => {
+    const writeText = vi.fn()
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    try {
+      const input = { signedIn: false, account: null, os: 'win' as const, version: '1.0.0' }
+      await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 250 }), async (n) => {
+        const raw = '192.168.10.' + n
+        await expect(copySupportText('打开失败 ' + raw)).rejects.toThrow('隐私')
+        const message = buildSupportBundle(input, { message: '打开失败 ' + raw, at: new Date() })
+        expect(message).not.toContain(raw)
+        expect(message).toContain('打开失败')
+      }))
+      for (const raw of ['/mnt/fixture/file.txt', 'app://callback?code=fixture', btoa('fixture-only-encoded-message')]) {
+        await expect(copySupportText('失败 ' + raw)).rejects.toThrow('隐私')
+      }
+      expect(writeText).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('requires an affirmative main-process check in the application before copying the same text', async () => {
+    const copyFeedbackReport = vi.fn()
+    const writeText = vi.fn()
+    vi.stubGlobal('window', { xingmang: { copyFeedbackReport } })
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    try {
+      const text = '安装失败，磁盘已满'
+      copyFeedbackReport.mockRejectedValueOnce(new Error('fixture')).mockResolvedValueOnce({ entries: 0 })
+      await expect(copySupportText(text)).rejects.toThrow('隐私')
+      await expect(copySupportText(text)).rejects.toThrow('隐私')
+      copyFeedbackReport.mockImplementationOnce(() => { throw new Error('not ready') })
+      await expect(copySupportText(text)).rejects.toThrow('隐私')
+      expect(writeText).not.toHaveBeenCalled()
+      copyFeedbackReport.mockResolvedValueOnce({ entries: 0, supportTextChecked: true })
+      await copySupportText(text)
+      expect(copyFeedbackReport).toHaveBeenLastCalledWith({ verifySupportText: text })
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(text)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('drops a late approval when the originating page or account has changed', async () => {
+    const writeText = vi.fn()
+    let current = true
+    const copyFeedbackReport = async () => ({ entries: 0, supportTextChecked: true })
+    vi.stubGlobal('window', { xingmang: { copyFeedbackReport } })
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    try {
+      const pending = copySupportText('安装失败', () => current)
+      current = false
+      await expect(pending).rejects.toThrow()
+      expect(writeText).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('never overwrites the clipboard when a support copy is withheld', async () => {
     const writeText = vi.fn(async (_text: string) => undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })

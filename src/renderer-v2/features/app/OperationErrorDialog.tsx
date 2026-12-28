@@ -1,9 +1,10 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import { Copy } from 'lucide-react'
 import { Button, Dialog } from '../../ui'
+import { useLatestRequest } from '../../latest-request'
 import { operationFallbackActions, presentOperationFailure, type OperationAction, type OperationActionId, type OperationTarget } from '../../operation-error'
 import type { ToolId } from '../tools/model'
-import { buildSupportBundle, copySupportText, type SupportFailure, type SupportIdentityInput } from './SupportIdentity'
+import { buildSupportBundle, copySupportText, supportCopyFailure, type SupportFailure, type SupportIdentityInput } from './SupportIdentity'
 
 export interface OperationFailure {
   message: string
@@ -65,7 +66,12 @@ export function OperationErrorDialog({ failure, installDirectory, canReplaceNode
 }) {
   const [copied, setCopied] = useState<'ok' | 'failed' | null>(null)
   // 复制下来的是点按钮那一刻的内容，剪贴板写不进时把同一份摆出来让用户自己选中。
-  const [supportCopy, setSupportCopy] = useState<{ state: 'ok' | 'failed'; text: string } | null>(null)
+  const [supportCopy, setSupportCopy] = useState<{ state: 'ok' | 'failed' | 'withheld'; text: string } | null>(null)
+  const copies = useLatestRequest()
+  useEffect(() => {
+    setSupportCopy(null)
+    return copies.invalidate
+  }, [copies, failure, support?.account?.userId, support?.account?.username, support?.signedIn])
   const hint = presentOperationFailure(failure)
   const actions = operationErrorActions(failure, installDirectory, canReplaceNode)
   // 有「更新 Node.js」「立即修复」时它才是出路，重试只会撞同一个错，所以它当主按钮。
@@ -75,8 +81,12 @@ export function OperationErrorDialog({ failure, installDirectory, canReplaceNode
   const showPath = actions.some((action) => action.id === 'copyPath')
   const copySupport = support && <Button key="copySupport" icon={Copy} testId="operation-error-copySupport" onClick={() => {
     const text = buildSupportBundle(support, supportFailureOf(failure, new Date()))
-    void copySupportText(text)
-      .then(() => setSupportCopy({ state: 'ok', text }), () => setSupportCopy({ state: 'failed', text }))
+    const current = copies.begin()
+    setSupportCopy(null)
+    void copySupportText(text, current).then(
+      () => { if (current()) setSupportCopy({ state: 'ok', text }) },
+      (error) => { if (current()) setSupportCopy(supportCopyFailure(error, text)) },
+    )
   }}>复制给客服</Button>
   const hasSupport = actions.some((action) => action.id === 'support')
   return <Dialog open title={hint?.title ?? '操作未完成'} onClose={onClose} testId="operation-error" footer={<>
@@ -95,7 +105,7 @@ export function OperationErrorDialog({ failure, installDirectory, canReplaceNode
     {!hasSupport && copySupport}
   </>}>
     {hint && hint.body && <p data-testid="operation-error-body">{hint.body}</p>}
-    {!hint && failure.detail && <p data-testid="operation-error-reason">原因：未能识别问题类型，原始信息如下。请点击「复制给客服」并发送给客服。</p>}
+    {!hint && failure.detail && <p data-testid="operation-error-reason">原因：未能识别问题类型，原始信息如下。{supportCopy?.state !== 'withheld' && '请点击「复制给客服」并发送给客服。'}</p>}
     {/* 路径只上屏、只进剪贴板：剪贴板写不进去时用户还能自己选中它（I13 管的是日志与导出，不是这里）。 */}
     {showPath && <pre className="v2-business-code" data-testid="operation-error-path">{installDirectory}</pre>}
     {copied && <p role="status" data-testid="operation-error-copied">{copied === 'ok' ? '路径已复制' : '复制失败，请手动选中上方路径复制'}</p>}
@@ -106,7 +116,7 @@ export function OperationErrorDialog({ failure, installDirectory, canReplaceNode
       <summary>给客服看的原话</summary>
       <pre className="v2-business-code">{failure.detail}</pre>
     </details>}
-    {supportCopy && <p role="status" data-testid="operation-error-support-copied">{supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}
+    {supportCopy && <p role="status" data-testid="operation-error-support-copied">{supportCopy.state === 'withheld' ? supportCopy.text : supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}
     {supportCopy?.state === 'failed' && <pre className="v2-business-code" data-testid="operation-error-support-text">{supportCopy.text}</pre>}
   </Dialog>
 }

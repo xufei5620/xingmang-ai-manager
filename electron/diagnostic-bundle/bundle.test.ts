@@ -95,6 +95,24 @@ function sources(overrides: Partial<DiagnosticBundleSources> = {}): DiagnosticBu
 }
 
 describe('diagnostic bundle', () => {
+  it('keeps the manifest, check schema and log levels independent of local identities', async () => {
+    const identities = ['main', 'status', 'data', 'error', 'version', 'state', 'items', 'generatedAt', 'diagnostics', 'counts']
+    const redactor = createBundleRedactor({ ...windowsContext, identityNames: identities })
+    const report = poisonedReport()
+    report.items[0].summary = '磁盘不足，电脑名 main'
+    const bundle = await buildDiagnosticBundle(sources({
+      diagnostics: async () => report,
+      logs: async () => [entry({ message: '磁盘不足，电脑名 main' })],
+    }), redactor, now)
+    const files = readZip(bundle.content)
+    expect(bundle.missing).toEqual([])
+    const result = JSON.parse(files.get('01-xingmang-core/system-diagnostics.json')!)
+    expect(result).toMatchObject({ status: 'ready', data: { version: 1, counts: { error: 0 }, items: [{ state: 'warn', summary: '磁盘不足，电脑名 [USER]' }] } })
+    expect(files.get('01-xingmang-core/main-runtime.log')).toContain('ERROR install/install.failed 磁盘不足，电脑名 [USER]')
+    expect(redactor.isClean('磁盘不足，电脑名 main')).toBe(false)
+    expect(redactor.isClean(JSON.stringify({ status: 'main' }))).toBe(false)
+  })
+
   it('leaks no key, prompt, media, signed URL or user name into any file (M06-T08)', async () => {
     const bundle = await buildDiagnosticBundle(sources(), createBundleRedactor(windowsContext), now)
     const files = readZip(bundle.content)

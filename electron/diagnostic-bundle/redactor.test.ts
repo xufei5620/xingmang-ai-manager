@@ -12,6 +12,27 @@ const context = {
 describe('outgoing diagnostic text', () => {
   const redactor = createBundleRedactor(context)
 
+  it('preserves the useful part of long Chinese log messages after a short prefix', () => {
+    const text = 'Error: ' + '找不到安装位置'.repeat(120)
+    expect(redactor.text(text, 80)).toContain('找不到安装位置')
+  })
+
+  it('recognizes a short public counter or a field name without exempting encoded credentials', () => {
+    for (const label of ['fileType', 'fileList', 'Systems', '3141592653', '2026304050']) {
+      expect(redactor.text(label)).toBe(label)
+      expect(redactor.isClean(label)).toBe(true)
+      const known = Buffer.from(label, /^\d+$/.test(label) ? 'hex' : 'base64').toString('utf8')
+      const guarded = createBundleRedactor({ ...context, secrets: [known] })
+      expect(guarded.isClean(label)).toBe(false)
+      expect(guarded.text(label)).toBe('[REDACTED]')
+    }
+    for (const raw of ['pwd=x', 'abcde', '短语', 'samplePrefix']) {
+      const encoded = Buffer.from(raw).toString('base64')
+      expect(redactor.isClean(encoded)).toBe(false)
+      expect(redactor.text(encoded)).toBe('[REDACTED]')
+    }
+  })
+
   it('treats every known value as a whole, including overlapping entries', () => {
     expect(redactor.text('start samplePrefixLonger a1b2 end')).toBe('start [REDACTED] [REDACTED] end')
   })
