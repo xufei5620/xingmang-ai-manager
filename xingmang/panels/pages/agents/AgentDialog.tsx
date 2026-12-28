@@ -4,7 +4,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ChoiceButton, ProgressBar } from './AgentParts'
-import { describeProgress, describeStatus, installLabel, installStepsFor, isBusy, spaceAfter } from './agents-state'
+import { describeProgress, describeStatus, installLabel, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -26,7 +26,7 @@ function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccoun
   const steps = installStepsFor(ownAccount)
   const stage = status.step === 'cancelling' ? 'runtime' : status.step === 'official-download' ? 'download' : status.step
   const current = steps.findIndex(({ id }) => id === stage)
-  const title = status.step === 'cancelling' || status.step === 'official-download'
+  const title = status.step === 'cancelling' || status.step === 'official-download' || (status.step === 'install' && status.uncancellable)
     ? describeProgress({ ...status, percent: null })
     : status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
   return (
@@ -112,6 +112,12 @@ export function AgentDialog(props: AgentDialogProps) {
       case 'unknown': return <div className="agents-card agents-message"><Icon name="circle-alert" size={21} /><div><b>未能检测安装状态</b><p>现有的安装和配置没有改动</p></div></div>
       case 'failed': return <div className="agents-card agents-message failed" role="alert"><Icon name="circle-alert" size={21} /><div><b>{status.title}</b><p>{status.detail}</p></div></div>
       case 'not-installed': {
+        if (requiresManualInstall(tool.id)) return (
+          <div className="agents-card agents-message">
+            <Icon name="info" size={21} />
+            <div><b>请自行安装 WorkBuddy</b><p>安装完成后，点「重新检测」查看是否已识别。</p></div>
+          </div>
+        )
         if (!managed) return <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row><Row title="费用"><Plain>由服务商收取，不使用星芒余额</Plain></Row></div>
         const source = managed.sources.find(({ id }) => id === 'account')
         return (
@@ -132,7 +138,9 @@ export function AgentDialog(props: AgentDialogProps) {
       case 'checking': return null
       case 'unknown': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
       case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && <>{openInTerminal}<Button onClick={() => props.onLaunch(tool.id)}>开始使用</Button></>}{status.retryLabel && <Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button>}{status.restartLabel && props.onRestartComputer && <Button variant="primary" onClick={props.onRestartComputer}>{status.restartLabel}</Button>}</>
-      case 'not-installed': return <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />{installLabel(status)}</Button></>
+      case 'not-installed': return requiresManualInstall(tool.id)
+        ? <><Button variant="quiet" onClick={close}>取消</Button><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
+        : <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />{installLabel(status)}</Button></>
       case 'installed': return (
         <>
           {!confirming && managed?.canUninstall && <Button variant="quiet" className="agents-uninstall-button" onClick={() => setConfirming(true)}>卸载</Button>}

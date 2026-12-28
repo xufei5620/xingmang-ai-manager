@@ -11,7 +11,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { AgentDialog } from './AgentDialog'
 import { AgentTile, MoreToolTile, ProgressBar } from './AgentParts'
-import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, isBusy, isPaused, missingToolIds } from './agents-state'
+import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, isBusy, isPaused, missingToolIds, requiresManualInstall } from './agents-state'
 import { moreToolCatalog } from './more-tools'
 import type { AgentCover, AgentsPageProps, AgentStatus, AgentTool, MoreTool } from './types'
 import './agents.css'
@@ -107,7 +107,9 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
       : status.retryLabel
         ? <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
         : status.restartLabel && actions.onRestartComputer && <Button variant="primary" onClick={actions.onRestartComputer}>{status.restartLabel}</Button>
-    case 'not-installed': return <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
+    case 'not-installed': return requiresManualInstall(tool.id)
+      ? <Button variant="primary" onClick={() => actions.onOpenTool(tool.id)}>安装</Button>
+      : <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
     case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
   }
 }
@@ -120,7 +122,9 @@ function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
       <div className="agents-desktop-name">
         <b>{tool.shortName ?? tool.name}</b>
         {isBusy(status) && <div className="agents-desktop-progress"><ProgressBar label={`${tool.name} 安装进度`} percent={status.percent} /><span className="agents-percent">{describeProgress(status)}</span></div>}
-        {isPaused(status) && <span className="agents-note">{describeStatus(status)}</span>}
+        {status.kind === 'not-installed' && requiresManualInstall(tool.id)
+          ? <span className="agents-note">需自行安装</span>
+          : isPaused(status) && <span className="agents-note">{describeStatus(status)}</span>}
         {status.kind === 'checking' && <span className="agents-note">正在检测</span>}
         {status.kind === 'failed' && <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>}
       </div>

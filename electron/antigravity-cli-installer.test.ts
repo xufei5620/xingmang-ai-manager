@@ -406,6 +406,34 @@ describe('Antigravity CLI install on Windows', () => {
     expect(leftovers()).toEqual([])
   })
 
+  it('reports the non-cancellable phase only after checking the copy and before replacing agy', async () => {
+    const item = artifact('windows_amd64')
+    const boundary = vi.fn(() => {
+      expect(fs.existsSync(target.executablePath)).toBe(false)
+      expect(leftovers()).toHaveLength(1)
+    })
+    await installAntigravityCli(windowsOptions(item, { onInstallStarting: boundary }))
+    expect(boundary).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(target.executablePath)).toEqual(item.installed)
+    expect(leftovers()).toEqual([])
+    expect(fs.existsSync(temporaryDirectory)).toBe(false)
+  })
+
+  it('keeps the old executable and cleans the pending copy if shutdown races the last CLI handoff', async () => {
+    const controller = new AbortController()
+    const reason = new Error('正在退出')
+    fs.mkdirSync(target.directory, { recursive: true })
+    fs.writeFileSync(target.executablePath, 'old build')
+    const options = windowsOptions(artifact('windows_amd64'), {
+      signal: controller.signal, onInstallStarting: () => controller.abort(reason),
+    })
+    await expect(installAntigravityCli(options)).rejects.toBe(reason)
+    expect(fs.readFileSync(target.executablePath, 'utf8')).toBe('old build')
+    expect(leftovers()).toEqual([])
+    expect(fs.existsSync(temporaryDirectory)).toBe(false)
+    expect(options.ensureWindowsUserPath).not.toHaveBeenCalled()
+  })
+
   it('passes the customer cancel through without falling back or installing', async () => {
     const item = artifact('windows_amd64')
     const controller = new AbortController()

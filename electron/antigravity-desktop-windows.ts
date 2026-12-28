@@ -336,6 +336,8 @@ export async function installAntigravityDesktopWindows(input: InstallAntigravity
       : undefined
     if (!assertCurrent && await hashFile(installerPath, 'sha256') !== sha256Hex) throw new Error(changedMessage)
     options.onProgress?.({ phase: 'installing', percent: null })
+    // 最后一次核对文件也在等磁盘，期间点过取消就不能再启动安装程序。
+    options.signal?.throwIfAborted()
     if (assertCurrent) {
       if (assertSafeDataFile(executablePath, 'Antigravity 程序')) throw new Error('Antigravity 已安装，请重新检测')
       assertCurrent()

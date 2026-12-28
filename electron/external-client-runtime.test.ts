@@ -1358,6 +1358,15 @@ describe('Windows Claude Desktop official package route', () => {
   }
   const noWinget = { resolveWingetExecutable: async () => ({ executable: null, reason: 'missing' }) }
 
+  it('reports that only the app download can be cancelled when winget falls back to the website', async () => {
+    const f = claudeFixture()
+    f.failWinget(wingetError({ exitCode: 1 }))
+    const progress: ExternalClientInstallProgress[] = []
+    await f.runtime.install('claudeDesktop', (event) => progress.push(event))
+    expect(progress.filter((event) => event.phase === 'downloading').map(({ percent, cancellable }) => [percent, cancellable]))
+      .toEqual([[null, false], [0, true], [42, true]])
+  })
+
   it('marks real Claude Desktop fallback progress after switching away from the system installer', async () => {
     const f = claudeFixture()
     f.failWinget(wingetError({ exitCode: 1 }))
@@ -1482,7 +1491,9 @@ describe('Windows Claude Desktop official package route', () => {
   it.each([{ code: 'ABORTED' }, { exitCode: 1223 }, { exitCode: 0x800704c7 }] satisfies Partial<CommandErrorDetails>[])('never replaces a cancelled winget installation: %j', async (details) => {
     const f = claudeFixture()
     f.failWinget(wingetError(details))
-    await expect(f.runtime.install('claudeDesktop')).rejects.toThrow('安装已取消。')
+    const install = f.runtime.install('claudeDesktop')
+    await expect(install).rejects.toThrow('安装已取消。')
+    expect(isInstallCancelledError(await install.catch((error: unknown) => error))).toBe(true)
     expect(f.claudeOfficial).not.toHaveBeenCalled()
   })
 

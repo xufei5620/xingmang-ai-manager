@@ -406,6 +406,20 @@ describe('installAntigravityDesktopWindows', () => {
     expect(fs.existsSync(cache)).toBe(false)
   })
 
+  it('checks cancellation once more at the final handoff before running the installer', async () => {
+    const controller = new AbortController()
+    const reason = new Error('已取消安装')
+    const h = harness('windows-x64', {
+      signal: controller.signal,
+      onProgress: ({ phase }) => {
+        if (phase === 'installing') controller.abort(reason)
+      },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toBe(reason)
+    expect(h.ran).toEqual([])
+    expect(fs.existsSync(cache)).toBe(false)
+  })
+
   it('does not hand the cancel signal to a running installer', async () => {
     const controller = new AbortController()
     const h = harness('windows-x64', { signal: controller.signal })
