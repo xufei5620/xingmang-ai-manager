@@ -1951,23 +1951,17 @@ if (!hasSingleInstanceLock) {
         reducedMotion: storedAppearance.reducedMotion === true,
       }
     }
-    const usageStatsEnabled = (): boolean => {
-      let preference: boolean | undefined
-      try {
-        preference = new PlatformSettingsStore(platformPreferencesPath).read().privacy?.anonymousUsage
-      } catch {
-        return false
-      }
-      return shouldSendUsageStats({
-        packaged: app.isPackaged,
-        localBuild: applicationPackage.xingmangLocalBuild === true,
-        env: process.env,
-        preference,
-      })
-    }
+    const usagePreferences = new PlatformSettingsStore(platformPreferencesPath, storedSettings.theme)
+    const usageAllowed = () => shouldSendUsageStats({
+      packaged: app.isPackaged,
+      localBuild: applicationPackage.xingmangLocalBuild === true,
+      env: process.env,
+      preference: undefined,
+    })
+    const readUsageBatch = () => usageAllowed() ? usagePreferences.readUsageBatch() : null
     diagnostics.attachFeedbackDescribers({
       latestTraySystem: () => latestTraySystem,
-      readPrivacySwitches: () => ({ crashReporting: crashReportingEnabled(), anonymousUsage: usageStatsEnabled() }),
+      readPrivacySwitches: () => ({ crashReporting: crashReportingEnabled(), anonymousUsage: readUsageBatch() !== null }),
     })
     const desktopNotifications = createDesktopNotificationController({
       readEnabled: () => systemService.readStoredConfig().desktopNotifications !== false,
@@ -2466,10 +2460,15 @@ if (!hasSingleInstanceLock) {
         : null
     }
     // 匿名使用统计（usage-stats.ts，yoyo 10-26 选的「推荐档」）：每天最多发成一次版本、系统、装了哪些工具、
-    // 更新和安装成没成功、卡住几次，不带账号和电脑编号。开关 usageStatsEnabled 在上面接反馈报告那里。
+    // 更新和安装成没成功、卡住几次，不带账号、电脑编号或隐私开关的批次号。
+    if (usageAllowed()) {
+      await usagePreferences.initializeUsageBatch().catch((error: unknown) => {
+        runtimeLog.exception('usage-stats', 'local.failed', error)
+      })
+    }
     const usageStats = createUsageStatsReporter({
       filePath: path.join(managerDataDirectory, 'usage-stats.json'),
-      isEnabled: usageStatsEnabled,
+      readBatch: readUsageBatch,
       collect: async () => {
         const siteId = accounts.getSiteId()
         const accountState = accountService.getSessionState()
@@ -2492,10 +2491,11 @@ if (!hasSingleInstanceLock) {
           tools: usageToolInventory(scan, externalClients),
         }
       },
-      fetchImpl: (url, init) => chromiumSessionFetch(session.defaultSession)(url, init),
+      fetchImpl: sessionFetch,
+      fetchDirect: networkRoutes.siteDirectFetch,
       onSendFailure: (error) => {
         const reason = classifyNetworkFailure(error)
-        runtimeLog.log('info', 'usage-stats', 'send.failed', '匿名使用统计这次没发出去，过一会儿再试', reason ? { networkFailure: reason } : undefined)
+        runtimeLog.log('info', 'usage-stats', 'send.failed', '匿名使用统计这次未能确认送达', reason ? { networkFailure: reason } : undefined)
       },
       onLocalFailure: (error) => { runtimeLog.exception('usage-stats', 'local.failed', error) },
     })
@@ -2537,7 +2537,7 @@ if (!hasSingleInstanceLock) {
       noteAccountChangedForVersionReport = () => { clientVersionReporter.accountChanged() }
       clientVersionReporter.start()
     }
-    // 设置里一关就停发、清空计数，不等定时检查。保留上次成功的日期，免得同一天重新打开又报一次。
+    // 开关落盘时旧批次已作废。这里立刻中断请求，清理本机计数，保留日报日期和尝试次数。
     const detachPrivacyListener = attachPrivacyChangeListener((kind, enabled) => {
       if (kind === 'anonymousUsage' && !enabled) void usageStats.discard()
     })
