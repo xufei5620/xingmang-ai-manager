@@ -21,6 +21,11 @@
 .home-lead { position: relative; min-height: calc(var(--home-top) + 314px); padding: var(--home-top) 24px 28px; --home-top: round(clamp(44px, 10.6335cqb, 120px), 1px); }
 .home-lead h1 { height: 86px; text-align: center; font-size: 44px; letter-spacing: 1px; color: #fff; text-shadow: 0 2px 26px #0a2a6659; }
 .xm-app[data-theme='dark'] .home-lead h1 { text-shadow: 0 2px 24px #0a1430; }
+/* 矮窗口再放大页面，主面板只剩三百来高：标题收小，输入框和它下面的提示才都露得出来 */
+@container xm-main (max-height: 330px) {
+  .home-lead { --home-top: 18px; }
+  .home-lead h1 { height: 58px; font-size: 34px; }
+}
 
 .home-section { position: relative; padding: 0 24px; }
 .home-section + .home-section { margin-top: 32px; }

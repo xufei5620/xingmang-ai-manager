@@ -209,6 +209,9 @@ button.conversation-prompt-folder:hover { background: var(--fill); }
 @container conversation (max-height: 600px) {
   .conversation-transcript { padding-top: 10px; gap: 18px; }
   .conversation-column { top: 58px; bottom: 14px; }
+  /* 前一个文件的改动收矮一点，底下露出下一个文件，看得出还有 */
+  .conversation-prompt-files { max-height: 35cqb; }
+  .conversation-prompt-files .conversation-diff { max-height: 23cqb; }
 }
 /* 只占一格的时候：没有标题栏，两边少留一点，按钮只剩图标 */
 .conversation.headless > .conversation-column { top: 0; bottom: 10px; width: min(800px, 100% - 20px); }

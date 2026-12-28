@@ -318,6 +318,8 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
   .mail-connect { padding-inline: 16px; }
 }
 @container xm-main (max-height: 560px) {
+  /* 返回和三个步骤排成一行，省下的高度留给填写的卡片 */
+  .mail-setup { padding-top: 16px; }
   .mail-credential { padding-top: 10px; }
   .mail-credential-side { padding-top: 0; }
   .mail-connect { padding-block: 12px; }

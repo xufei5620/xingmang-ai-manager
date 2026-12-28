@@ -423,3 +423,7 @@
   .canvas-mask-tools.compact { gap: 2px; padding: 5px; }
   .canvas-mask-tools.compact > i { margin: 1px 6px; }
 }
+/* 最小的窗口：图标和名字排成一行，省出两排的高 */
+@container xm-main (max-height: 520px) {
+  .canvas-edit-tools button { flex-direction: row; height: 42px; gap: 6px; }
+}

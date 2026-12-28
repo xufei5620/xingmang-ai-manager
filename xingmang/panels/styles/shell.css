@@ -15,7 +15,8 @@
 .xm-sidebar :is(button, .xm-wallet, .xm-notice, .xm-sidebar-scroll) { -webkit-app-region: no-drag; }
 
 .xm-brand-row { height: 46px; padding: 0 4px 0 6px; margin-bottom: 10px; display: flex; align-items: center; flex: none; overflow: hidden; }
-.xm-brand { display: flex; align-items: center; border-radius: 12px; margin: -4px -8px -4px -6px; padding: 4px 8px 4px 6px; transition: background .15s; }
+/* 贴着窗口最上面，比那一行矮一点：停上去的底色不会被窗口边切掉 */
+.xm-brand { height: calc(100% - 6px); display: flex; align-items: center; border-radius: 12px; margin: 0 -8px 0 -6px; padding: 0 8px 0 6px; transition: background .15s; }
 .xm-brand:hover { background: var(--hover-soft); }
 .xm-brand img { flex: none; }
 .xm-wordmark { margin-left: -1px; transition: opacity .2s .06s; }
@@ -97,6 +98,7 @@
 .xm-sidebar.collapsed { width: 68px; }
 .collapsed :is(.xm-nav-label, .xm-wordmark, .xm-brand-row > .xm-icon-button, .xm-sidebar-heading span) { opacity: 0; visibility: hidden; transition: opacity .1s; }
 .collapsed .xm-brand-row { padding: 0; }
+.collapsed .xm-brand { width: 100%; margin: 0; padding: 0; flex: none; }
 .collapsed .xm-brand img:first-child { transform: scale(.88); margin-left: -2px; }
 .collapsed .xm-nav-item { padding: 0 12px; }
 .collapsed .xm-nav-item.app { padding: 0 7px; }

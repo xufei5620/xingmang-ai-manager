@@ -510,7 +510,10 @@ export default function register({ check, open, visit }) {
   check('canvas assets load page by page while scrolling, not all at once', async (page) => {
     await openExtra(page, 'pagedAssets', '.canvas-assets')
     const shown = () => page.locator('.canvas-assets > button').count()
-    await page.waitForFunction(() => document.querySelector('.canvas-more-below').getBoundingClientRect().top > innerHeight + 600)
+    await page.waitForFunction(() => {
+      const mark = document.querySelector('.canvas-more-below')
+      return mark.getBoundingClientRect().top > mark.closest('.xm-scroll-view').getBoundingClientRect().bottom + 600
+    })
     await page.waitForTimeout(200)
     const first = await shown()
     assert.ok(first < 80)

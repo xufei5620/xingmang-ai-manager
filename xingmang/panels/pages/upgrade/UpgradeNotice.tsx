@@ -23,7 +23,7 @@ export function describeKept(toolCount: number | undefined, hasApiKey: boolean):
 
 /** 左侧栏会收成图标，窗口矮的时候行高也会变，所以量出来再放，不写死。 */
 export function placeNotice(anchor: { right: number; top: number; height: number }, rootHeight: number): { left: number; bottom: number } {
-  return { left: Math.round(anchor.right + 16), bottom: Math.max(12, Math.round(rootHeight - anchor.top - anchor.height / 2 - arrowHeight)) }
+  return { left: Math.round(anchor.right + 16), bottom: Math.max(8, Math.round(rootHeight - anchor.top - anchor.height / 2 - arrowHeight)) }
 }
 
 /** 老客户升级后第一次打开，告诉他原来的安装配置在哪。只出现一次，不抢正在打字的光标，也不拦后面的画面。 */
