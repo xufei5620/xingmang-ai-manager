@@ -48,7 +48,18 @@ export function rejectBilling(code: Code): never { throw new BillingError(code) 
 export function rejectChangedPlan(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '请刷新套餐列表，核对金额和权益后再确认购买。')
 }
+export function rejectChangedTopup(): never {
+  throw new BillingError('BACKEND_GUARD_BLOCKED', '充值信息已变化，请核对后重新付款。')
+}
 
+export function rejectChangedPayment(): never {
+  throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款状态已变化，请先查看那一单。')
+}
+export function rejectUnconfirmedPrice(saved: boolean): never {
+  throw new BillingError('BACKEND_GUARD_BLOCKED', saved
+    ? '订单已保留，请先核对实付金额。'
+    : '未收到订单号，无法核对实付金额。请先查看订单，避免重复付款。')
+}
 export function rejectUnfinishedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
 }

@@ -33,6 +33,23 @@ export function sub2ApiBillingPlans(owner: RealmAccountOwner, raw: unknown): unk
     ? { ...item, name: '' } : item)
 }
 
+// 对齐 sub2api c14f577 的 payment/fee.go。整元档位乘费率百分数，单独把手续费向上取整到分。
+function rechargeFeeCents(amount: number, rate: number): number {
+  const [decimal, exponent = '0'] = rate.toString().split('e')
+  const [whole, fraction = ''] = decimal.split('.')
+  const places = fraction.length - Number(exponent)
+  if (places <= 0) return amount * rate
+  const scale = 10n ** BigInt(places)
+  return Number((BigInt(amount) * BigInt(whole + fraction) + scale - 1n) / scale)
+}
+
+/** 试算和最后核价用同一算法，核价的费率必须来自核对到账和赠送的那次读取。 */
+export function sub2ApiPayable(amount: number, rate: number): number {
+  const cents = amount * 100 + rechargeFeeCents(amount, Math.max(0, rate))
+  if (!Number.isSafeInteger(cents)) throw new RealmAccountError('PROTOCOL')
+  return cents / 100
+}
+
 export function checkSub2ApiTransfer(owner: RealmAccountOwner, raw: unknown): void {
   const request = current(owner, 'transfer')
   if (request?.kind !== 'transfer') return

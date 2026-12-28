@@ -57,6 +57,51 @@ describe('billing checkout', () => {
     expect(window.open).not.toHaveBeenCalled()
   })
 
+  it.each(['topup', 'subscription'])('keeps a %s unknown price absent all the way to the QR window', async (flow) => {
+    const open = flow === 'topup' ? openTopupCheckout : openSubscriptionCheckout
+    const window = windowStub()
+    const checkout = { ...metadata, kind: 'qrcode' as const, code: qr.code, priceUnknown: true as const, extra: 'ignored' }
+    await expect(open(checkout, window, parent)).resolves.toStrictEqual(
+      flow === 'topup' ? { opened: true, tradeNo: form.tradeNo } : { opened: true, ...metadata },
+    )
+    expect(window.openQrCode).toHaveBeenCalledExactlyOnceWith({ ...metadata, code: qr.code, priceUnknown: true }, parent)
+  })
+
+  it('only normalizes valid currency letters when matching the QR price with the order', async () => {
+    const window = windowStub()
+    const checkout = { ...qr, currency: 'usd', payable: { amount: qr.amount, currency: 'USD' } }
+    await openTopupCheckout(checkout, window, parent)
+    expect(window.openQrCode).toHaveBeenCalledExactlyOnceWith({
+      ...metadata, code: qr.code, amount: qr.amount, currency: 'USD',
+    }, parent)
+    // The long s also uppercases to S but is not a valid currency letter.
+    const invalid = { ...checkout, payable: { ...checkout.payable, currency: 'uſd' } }
+    await expect(openSubscriptionCheckout(invalid, window)).rejects.toBeInstanceOf(PaymentCheckoutRejected)
+    expect(window.openQrCode).toHaveBeenCalledOnce()
+  })
+
+  it.each(['topup', 'subscription'])('rejects contradictory or malformed %s QR prices even with a missing-price flag', async (flow) => {
+    const open = flow === 'topup' ? openTopupCheckout : openSubscriptionCheckout
+    const window = windowStub()
+    const unknown = { ...metadata, kind: 'qrcode' as const, code: qr.code, priceUnknown: true as const }
+    const payable = { amount: qr.amount, currency: 'CNY' }
+    for (const checkout of [
+      { ...qr, amount: 0, currency: '' },
+      { ...qr, priceUnknown: true as const },
+      { ...unknown, amount: 0, currency: '' },
+      { ...unknown, amount: Number.NaN },
+      { ...unknown, amount: -1 },
+      { ...unknown, currency: 'USD' },
+      { ...unknown, code: 'file:///payment.html' },
+      { ...unknown, payable },
+      { ...qr, payable: { ...payable, currency: 'USD' } },
+      { ...qr, payable: { ...payable, amount: qr.amount + 1 } },
+    ]) {
+      await expect(open(checkout as never, window)).rejects.toBeInstanceOf(PaymentCheckoutRejected)
+    }
+    expectNoWindow(window)
+  })
+
   it('rejects different form origins and inconsistent subscription order numbers', async () => {
     const window = windowStub()
     const invalid = { ...form, allowedOrigin: 'https://pay.example.com.evil.example' }

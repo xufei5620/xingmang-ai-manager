@@ -56,6 +56,8 @@ export interface TopupPaymentMethod {
   readonly displayName: string
   readonly provider: TopupPaymentProvider
   readonly minTopup: number
+  /** 历史站声明的渠道币种，只用于下单前核对。 */
+  readonly currency?: string | null
 }
 
 export interface TopupInfo {
@@ -105,6 +107,8 @@ export interface TopupOrder {
   readonly id: number
   readonly amount: number
   readonly paidAmount: number
+  /** 这一单返回的实付币种。历史站缺少完整实付时为 null。 */
+  readonly paidCurrency?: string | null
   readonly tradeNo: string
   readonly paymentMethod: string
   readonly paymentProvider: string

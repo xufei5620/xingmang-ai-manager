@@ -1,11 +1,40 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
-import type { AccountBalance, AccountSessionState, AccountTopupInfo } from '../../../../electron/ipc-contract'
+import { describe, expect, it, vi } from 'vitest'
+import type { AccountBalance, AccountSessionState, AccountTopupInfo, AccountTopupOrdersPage } from '../../../../electron/ipc-contract'
+import * as business from '../../business-common'
 import type { V2Bridge } from '../../types'
-import { AccountRecharge, PaymentMethodIcon, SuccessCheckBadge, topupCreditedDecimals } from './AccountRecharge'
+import { AccountOrders, AccountRecharge, PaymentMethodIcon, SuccessCheckBadge, topupCreditedDecimals } from './AccountRecharge'
 import { evaluateTopupCheckout } from './recharge'
+import * as tiers from './topup-tier'
 
 type Method = Pick<AccountTopupInfo['paymentMethods'][number], 'provider' | 'type'>
+
+describe('renderer-v2 order history', () => {
+  it('shows the same dollar price as the QR checkout without assigning a currency to the historical tier', () => {
+    const order = {
+      id: 9, tradeNo: 'qr-order', amount: 16, money: 7.15, paidCurrency: 'USD',
+      paymentMethod: 'alipay', paymentProvider: 'alipay', status: 'success',
+      createdAt: '2026-12-20T12:00:00Z', completedAt: null,
+    } satisfies AccountTopupOrdersPage['orders'][number]
+    const data: AccountTopupOrdersPage = {
+      page: 1, pageSize: 20, total: 2,
+      orders: [order, { ...order, id: 10, tradeNo: 'incomplete', money: 8, paidCurrency: null }],
+    }
+    const resource = vi.spyOn(business, 'useResource').mockReturnValueOnce({
+      data, setData: vi.fn(), loading: false, error: '', detail: '', reload: vi.fn(),
+    })
+    try {
+      const html = renderToStaticMarkup(<AccountOrders api={{} as V2Bridge} multiplierAccount />)
+      expect(html).toContain('qr-order')
+      expect(html).toContain('实付 $7.15')
+      expect(html).toContain('incomplete')
+      expect(html).not.toContain('¥')
+      expect(html).not.toContain('8.00')
+    } finally {
+      resource.mockRestore()
+    }
+  })
+})
 
 describe('renderer-v2 recharge payment method icon', () => {
   it('draws the channel mark for alipay, wechat pay and stripe', () => {
@@ -41,6 +70,54 @@ describe('renderer-v2 recharge payment method icon', () => {
 })
 
 describe('renderer-v2 recharge conversion upgrades', () => {
+  function renderQuote(siteId: 'solov' | 'solov-api', currencies: Array<string | null | undefined>, creditUnknownFrom?: number) {
+    const data: AccountTopupInfo = {
+      onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false,
+      waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true,
+      paymentComplianceTermsVersion: null, minTopup: 1, amountOptions: [10, 20], discounts: {}, topupLink: null,
+      creditMultiplier: siteId === 'solov-api' ? 1.2 : undefined, creditUnknownFrom,
+      paymentMethods: currencies.map((currency, index) => ({
+        name: index ? '微信' : '支付宝', type: index ? 'wxpay' : 'alipay',
+        provider: 'epay', minTopup: 1, color: null, icon: null, currency,
+      })),
+    }
+    const resource = vi.spyOn(business, 'useResource').mockReturnValueOnce({
+      data, setData: vi.fn(), loading: false, error: '', detail: '', reload: vi.fn(),
+    })
+    const quotes = vi.spyOn(tiers, 'useTopupQuotes').mockReturnValueOnce(new Map([[10, 10.1], [20, 20.2]]))
+    try {
+      return renderToStaticMarkup(
+        <AccountRecharge api={{} as V2Bridge} session={{ siteId } as AccountSessionState} balance={null} changed={vi.fn()} refresh={vi.fn()} />,
+      )
+    } finally {
+      quotes.mockRestore()
+      resource.mockRestore()
+    }
+  }
+
+  it('keeps historical tiers selectable without inventing a yuan quote or a credit for unknown currencies', () => {
+    for (const currencies of [[undefined], [null], ['USD'], ['CNY', 'USD']]) {
+      const html = renderQuote('solov-api', currencies)
+      expect(html).not.toContain('¥')
+      expect(html).not.toContain('人民币')
+      expect(html).not.toContain('10.10')
+      expect(html).not.toContain('$12')
+      expect(html).not.toContain('送 20%')
+      expect(html).toContain('aria-label="充值金额 10"')
+      expect(html).toMatch(/<button(?![^>]*disabled)[^>]*data-testid="account-recharge-submit"/)
+    }
+  })
+
+  it('suppresses uncertain tiers starting at the inclusive threshold without changing established quotes', () => {
+    const historical = renderQuote('solov-api', ['CNY'], 20)
+    expect(historical).toContain('到账 $12，实付 ¥10.10，送 20%')
+    expect(historical).toContain('aria-label="充值金额 20"')
+    expect(historical).not.toContain('¥20.20')
+    expect(historical).not.toContain('$24')
+    expect(renderQuote('solov-api', ['CNY'], 0)).not.toContain('¥10.10')
+    expect(renderQuote('solov', [undefined])).toContain('到账 $10，实付 ¥10.10')
+  })
+
   it('proceeds straight to payment when the refreshed quote matches what the summary showed', () => {
     expect(evaluateTopupCheckout({
       shownPayable: 100,

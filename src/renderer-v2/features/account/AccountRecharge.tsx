@@ -32,7 +32,7 @@ import {
   useResource,
 } from '../../business-common'
 import { billingOptions } from '../../registry/business'
-import { accountSupports } from '../../account-context'
+import { accountSiteId, accountSupports } from '../../account-context'
 import type { V2Bridge } from '../../types'
 import type {
   AccountBalance,
@@ -56,6 +56,7 @@ import {
   balancePurchaseShortfallUsd,
   billingPreferenceNote,
   buildSubscriptionPaymentInput,
+  canShowTopupEstimate,
   evaluateTopupCheckout,
   followPurchasePlan,
   invoicePortalOpenedText,
@@ -162,11 +163,11 @@ function PayChoices({ name, choices, value, onChange, stacked }: { name: string;
   )
 }
 
-function channelChoice(method: PaymentMethod): PayChoice {
+function channelChoice(method: PaymentMethod, showCurrency: boolean): PayChoice {
   return {
     value: method.type,
     label: paymentMethodLabel(method),
-    description: method.provider === 'epay' ? '人民币支付，实付以渠道页面为准' : '支付金额以渠道页面为准',
+    description: showCurrency && method.provider === 'epay' ? '人民币支付，实付以渠道页面为准' : '支付金额以渠道页面为准',
     leading: <PaymentMethodIcon method={method} />,
   }
 }
@@ -299,7 +300,7 @@ export function AccountRecharge({
   // 报价连同同一时刻读到的优惠一起记：仅当实时复核发现金额/汇率或活动变动，或此前未展示出实付时才弹确认框。
   // offer 为 null = 这次没读到充值信息，确认框不写赠送，不报一个可能已经没有的赠送。
   const [quote, setQuote] = useState<(AccountTopupAmountQuote & {
-    offer: Pick<AccountTopupInfo, 'discounts' | 'creditMultiplier'> | null
+    offer: AccountTopupInfo | null
     changeReason: string | null
   }) | null>(null)
   // 每问一次价开一轮，换档位、金额、渠道就把手上那轮作废：问价途中金额被换掉（停在这页时从活动卡片
@@ -436,6 +437,8 @@ export function AccountRecharge({
   const presetAmounts = info.data?.amountOptions ?? [10, 20, 50, 100, 200, 500, 1000, 2000]
   const amountText = custom !== '' ? custom : String(presetValue)
   const amountValue = isQuotableAmount(Number(amountText), topupMinimum) ? Number(amountText) : null
+  const historical = accountSiteId(session) === 'solov-api'
+  const showEstimate = canShowTopupEstimate(amountValue ?? topupMinimum, info.data, historical)
   // 框里填的不对，或者没填而默认那档低于这个渠道的最低额（渠道是自动选上的，没走下面换渠道时的重置），
   // 都在框下面说清楚，不然「充值」灰着没有一句话。
   const amountBad = Boolean(info.data) && amountValue === null
@@ -449,6 +452,9 @@ export function AccountRecharge({
     resetKey: info.data,
   })
   function tierView(value: number) {
+    if (!canShowTopupEstimate(value, info.data, historical)) {
+      return { credited: null, paid: null, bonus: null, quoting: false, label: `充值金额 ${value}` }
+    }
     const state = tierQuotes.get(value)
     return describeTopupTier({
       amount: value,
@@ -461,13 +467,13 @@ export function AccountRecharge({
   }
   const multiplier = info.data?.creditMultiplier
   const chosenTier = amountValue === null || !info.data ? null : tierView(amountValue)
-  const chosenQuoteState = amountValue === null || !info.data ? undefined : tierQuotes.get(amountValue)
+  const chosenQuoteState = amountValue === null || !info.data || !showEstimate ? undefined : tierQuotes.get(amountValue)
   const chosenPayable = typeof chosenQuoteState === 'number' && Number.isFinite(chosenQuoteState) ? chosenQuoteState : null
   const chosenPayablePrefix = payableSymbol(paymentMethod?.provider) || undefined
-  const rawCredited = amountValue === null ? null : topupCreditedUsd(amountValue, multiplier)
+  const rawCredited = amountValue === null || !showEstimate ? null : topupCreditedUsd(amountValue, multiplier)
   const chosenCredited = rawCredited !== null && Number.isFinite(rawCredited) ? rawCredited : null
-  const chosenGift = amountValue === null || !info.data ? null : topupGift(amountValue, info.data)
-  const bonusNext = amountValue !== null && info.data ? nextTopupBonusIncentive(amountValue, info.data) : null
+  const chosenGift = amountValue === null || !info.data || !showEstimate ? null : topupGift(amountValue, info.data)
+  const bonusNext = amountValue !== null && info.data && showEstimate ? nextTopupBonusIncentive(amountValue, info.data) : null
   const customConversionHint = !amountBad && custom !== '' && amountValue !== null
     ? (multiplier !== undefined && chosenCredited !== null ? `预计到账 ${creditedMoney(chosenCredited)}` : chosenTier?.paid ? `预计实付 ${chosenTier.paid}` : undefined)
     : undefined
@@ -480,18 +486,20 @@ export function AccountRecharge({
     subscriptionOnly: summary?.subscriptionOnly,
     weekUsageUsd: summary?.weekUsageUsd ?? null,
   })
-  const quoteCredited = quote ? topupCreditedUsd(quote.amount, quote.offer?.creditMultiplier ?? multiplier) : null
-  const quoteGift = quote?.offer ? topupGift(quote.amount, quote.offer) : null
+  // 确认框打开后可能又重读了渠道。任一份规则不完整都不能拿旧试算当实付。
+  const quoteCredited = quote && canShowTopupEstimate(quote.amount, quote.offer, historical) && canShowTopupEstimate(quote.amount, info.data, historical)
+    ? topupCreditedUsd(quote.amount, quote.offer?.creditMultiplier ?? multiplier) : null
+  const quoteGift = quote?.offer && quoteCredited !== null ? topupGift(quote.amount, quote.offer) : null
   async function openTopupPayment(
     targetQuote: AccountTopupAmountQuote,
     targetMethod: PaymentMethod,
-    credited: number,
+    credited: number | null,
   ) {
     const opened: Omit<PendingPayment, 'tradeNo'> = {
       kind: 'topup',
       expiresAt: null,
-      amount: `${payableSymbol(targetMethod.provider)}${targetQuote.payableAmount.toFixed(2)}`,
-      detail: creditedMoney(credited),
+      amount: credited === null ? '—' : `${payableSymbol(targetMethod.provider)}${targetQuote.payableAmount.toFixed(2)}`,
+      detail: credited === null ? '—' : creditedMoney(credited),
       method: paymentMethodLabel(targetMethod),
       planName: null,
     }
@@ -515,7 +523,7 @@ export function AccountRecharge({
         const value = validateTopupAmount(Number(amountText), topupMinimum)
         if (!paymentMethod) throw new Error('暂时没有可用的支付渠道。')
         const shownState = tierQuotes.get(value)
-        const shownPayable = typeof shownState === 'number' ? shownState : null
+        const shownPayable = showEstimate && typeof shownState === 'number' ? shownState : null
         const shownCredited = topupCreditedUsd(value, info.data?.creditMultiplier)
         const shownGift = info.data ? topupGift(value, info.data) : null
         const hadMultiplier = info.data?.creditMultiplier !== undefined
@@ -535,7 +543,7 @@ export function AccountRecharge({
         // 页面摆着的这段时间后台可能调高了最低充值额：按刚读到的那份再核一遍，不再按旧额度下单（M4，接手 #2375）。
         // 上面已经把新的一份换进页面，金额框下面同时写出这一句。
         if (fresh) validateTopupAmount(value, Math.max(fresh.minTopup ?? 1, activeMethod.minTopup ?? 0))
-        const freshOffer = fresh ? { discounts: fresh.discounts, creditMultiplier: fresh.creditMultiplier } : null
+        const freshKnown = canShowTopupEstimate(next.amount, fresh, historical)
         const freshCredited = topupCreditedUsd(next.amount, fresh?.creditMultiplier ?? info.data?.creditMultiplier)
         const freshGift = fresh ? topupGift(next.amount, fresh) : null
         const decision = evaluateTopupCheckout({
@@ -548,11 +556,11 @@ export function AccountRecharge({
           freshInfoAvailable: Boolean(fresh),
           hasMultiplier: hadMultiplier,
         })
-        if (decision.action === 'direct') {
+        if (decision.action === 'direct' && freshKnown) {
           await openTopupPayment(next, activeMethod, freshCredited)
           return true
         }
-        setQuote({ ...next, offer: freshOffer, changeReason: decision.reason })
+        setQuote({ ...next, offer: fresh, changeReason: decision.action === 'confirm' ? decision.reason : null })
         return false
       },
       (opened) => (opened ? '已打开支付窗口' : null),
@@ -563,7 +571,7 @@ export function AccountRecharge({
     void operation.execute(
       'payment',
       async () => {
-        await openTopupPayment(quote, paymentMethod, quoteCredited ?? quote.amount)
+        await openTopupPayment(quote, paymentMethod, quoteCredited)
         setQuote(null)
       },
       '已打开支付窗口',
@@ -736,7 +744,7 @@ export function AccountRecharge({
       leading: <Wallet size={16} />,
       disabled: purchaseLine?.short,
     }] : []),
-    ...subscriptionPaymentMethods(purchase, methods, info.data ?? undefined).map(channelChoice),
+    ...subscriptionPaymentMethods(purchase, methods, info.data ?? undefined).map((item) => channelChoice(item, !historical || item.currency === 'CNY')),
   ] : []
   return (
     <>
@@ -862,7 +870,7 @@ export function AccountRecharge({
                         onClick={() => { setPresetValue(value); setCustom(''); dropQuote() }}
                       >
                         {tier.bonus && <span className="v2-recharge-tier-gift">{tier.bonus}</span>}
-                        <span className="v2-recharge-tier-credited"><small>到账</small>{tier.credited}</span>
+                        <span className="v2-recharge-tier-credited"><small>{tier.credited === null ? '充值金额' : '到账'}</small>{tier.credited ?? value}</span>
                         {tier.paid !== null ? (
                           <span className="v2-recharge-tier-paid">实付 {tier.paid}</span>
                         ) : tier.quoting && (
@@ -874,8 +882,8 @@ export function AccountRecharge({
                 </div>
                 <div className="v2-recharge-custom-amount">
                   <Input
-                    label={multiplier !== undefined ? '自定义金额（人民币）' : '自定义金额（美元）'}
-                    leading={multiplier !== undefined ? '¥' : '$'}
+                    label={!showEstimate ? '自定义金额' : multiplier !== undefined ? '自定义金额（人民币）' : '自定义金额（美元）'}
+                    leading={!showEstimate ? undefined : multiplier !== undefined ? '¥' : '$'}
                     type="number"
                     min={topupMinimum}
                     step="1"
@@ -897,7 +905,7 @@ export function AccountRecharge({
                     <h3 className="v2-recharge-heading">支付方式</h3>
                     <PayChoices
                       name="account-payment"
-                      choices={topupMethods.map(channelChoice)}
+                      choices={topupMethods.map((item) => channelChoice(item, showEstimate))}
                       value={paymentMethod?.type ?? ''}
                       onChange={(next) => {
                         const nextMethod = topupMethods.find((item) => item.type === next)
@@ -1160,13 +1168,15 @@ export function AccountRecharge({
         )}
         {quote && (
           <div className="v2-recharge-quote">
-            <Row label="到账"><b>{creditedMoney(quoteCredited ?? quote.amount)}</b></Row>
+            {quoteCredited === null
+              ? <Row label="充值金额"><b>{quote.amount}</b></Row>
+              : <Row label="到账"><b>{creditedMoney(quoteCredited)}</b></Row>}
             {quoteGift && (
               <Row label="其中活动赠送" testId="account-recharge-quote-bonus">
                 <span className="v2-recharge-gift">{creditedMoney(quoteGift.bonus)}（多送 {quoteGift.percent}%）</span>
               </Row>
             )}
-            <Row label="应付金额"><b>{payableSymbol(paymentMethod?.provider)}{quote.payableAmount.toFixed(2)}</b></Row>
+            <Row label="应付金额"><b>{quoteCredited === null ? '—' : `${payableSymbol(paymentMethod?.provider)}${quote.payableAmount.toFixed(2)}`}</b></Row>
             <Row label="支付方式"><span>{paymentMethod ? paymentMethodLabel(paymentMethod) : ''}</span></Row>
           </div>
         )}
@@ -1298,7 +1308,7 @@ export function AccountOrders({
   refreshRequest?: number
   /** 支付窗口开着的那一单；缺省 = 没有。 */
   openTradeNo?: string | null
-  /** 历史账号：订单上记的是人民币那一档。 */
+  /** 历史账号的实付币种由每笔订单给出。 */
   multiplierAccount?: boolean
   /** 这个账号有没有开票中心；缺省 = 没有，不出「开发票」。 */
   invoicePortal?: boolean
@@ -1386,7 +1396,7 @@ export function AccountOrders({
           <div className="v2-recharge-orders" role="list" aria-label="我的订单">
             {orders.map((order) => {
               const state = orderStateFor(order.status)
-              const paid = orderPaidText(order)
+              const paid = orderPaidText(order, multiplierAccount)
               return (
                 <div className="v2-recharge-order" role="listitem" key={order.id}>
                   <span className="v2-acct-tile" aria-hidden="true"><CreditCard size={15} /></span>

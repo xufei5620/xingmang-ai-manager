@@ -2099,6 +2099,66 @@ describe('billing and subscription requests', () => {
     await expect(client.quoteTopupAmount({ amount: 10 })).rejects.toThrow('[REDACTED]')
   })
 
+  it('rechecks permission to place the order before every top-up request leaves the client', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    let changed = false
+    const client = await authenticatedClient(fetchImpl, { retryOffProxy: async () => { changed = true; return true } })
+    fetchImpl.mockRejectedValueOnce(new Error('net::ERR_PROXY_CONNECTION_FAILED')).mockResolvedValueOnce(jsonResponse({
+      message: 'success', data: { out_trade_no: 'new', type: 'alipay' }, url: 'https://pay.example.com/submit',
+    }))
+    const input = { amount: 20, paymentMethod: 'alipay' }
+    const stop = new Error('previous order changed')
+    const beforeOrder = vi.fn(() => { if (changed) throw stop })
+    await expect(client.createTopupPayment(input, beforeOrder)).rejects.toBe(stop)
+    expect(beforeOrder).toHaveBeenCalledTimes(2)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body))).toEqual({ amount: 20, payment_method: 'alipay' })
+    await expect(client.createTopupPayment(input, beforeOrder)).rejects.toBe(stop)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['online', 'balance'] as const)('rechecks the %s subscription before the first write and after a session refresh', async method => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    let changed = false
+    fetchImpl.mockResolvedValueOnce(failureResponse('AuthVersion 已变化', 401)).mockImplementationOnce(async () => {
+      changed = true
+      return jsonResponse({ success: true, message: '', data: { access_token: 'rotated-token', access_expires_at: null } })
+    }).mockResolvedValueOnce(jsonResponse({
+      success: true, message: 'success', data: { out_trade_no: 'stale', sign: 'signed' }, url: 'https://pay.example.com/submit',
+    }))
+    const stop = new Error('previous order changed')
+    const beforeOrder = vi.fn(() => { if (changed) throw stop })
+    const purchase = () => method === 'online'
+      ? client.createSubscriptionPayment({ planId: 3, provider: 'epay', paymentMethod: 'alipay' }, beforeOrder)
+      : client.purchaseSubscriptionWithBalance(3, beforeOrder)
+    await expect(purchase()).rejects.toBe(stop)
+    expect(beforeOrder).toHaveBeenCalledTimes(2)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body))).toEqual(method === 'online'
+      ? { plan_id: 3, payment_method: 'alipay' } : { plan_id: 3 })
+    expect(String(fetchImpl.mock.calls[1][0])).toBe(`${testBaseUrl}/api/user/auth/refresh`)
+    await expect(purchase()).rejects.toBe(stop)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['online', 'balance'] as const)('never replays a stale %s subscription after changing the proxy route', async method => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    let changed = false
+    const client = await authenticatedClient(fetchImpl, { retryOffProxy: async () => { changed = true; return true } })
+    fetchImpl.mockRejectedValueOnce(new Error('net::ERR_PROXY_CONNECTION_FAILED')).mockResolvedValueOnce(jsonResponse({
+      success: true, message: 'success', data: { pay_link: 'https://checkout.stripe.com/stale' },
+    }))
+    const stop = new Error('previous order changed')
+    const beforeOrder = vi.fn(() => { if (changed) throw stop })
+    const purchase = method === 'online'
+      ? client.createSubscriptionPayment({ planId: 3, provider: 'stripe' }, beforeOrder)
+      : client.purchaseSubscriptionWithBalance(3, beforeOrder)
+    await expect(purchase).rejects.toBe(stop)
+    expect(beforeOrder).toHaveBeenCalledTimes(2)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
   it('creates a bounded payment form without exposing the upstream response envelope', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)

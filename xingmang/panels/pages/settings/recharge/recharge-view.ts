@@ -10,11 +10,12 @@ export interface TopupMethod {
   minimum: number
 }
 
-/** 站点按这个金额算出来的实付和到账。到账算不准是 null。金额一改就要重新问，不沿用上一次的。 */
-export type TopupQuote =
-  | { status: 'loading' }
-  | { status: 'failed' }
+/** 实付只能等报价。到账和其中的赠送按充值规则算，不用等实付，也不能从实付倒推。 */
+export type TopupQuote = { bonus?: number | null; payableUnknown?: boolean } & (
+  | { status: 'loading'; credited?: number | null }
+  | { status: 'failed'; credited?: number | null }
   | { status: 'ready'; payable: number; credited: number | null }
+)
 
 const mostCustomDigits = 5
 
@@ -43,7 +44,7 @@ export function formatTidyMoney(value: number, currency: Currency): string {
 
 /** 付多少、到账多少。到账算不准就不写，不拿估的数给客户看。 */
 export function describeTopupResult(quote: TopupQuote, creditedCurrency: Currency): string | null {
-  if (quote.status !== 'ready' || quote.credited === null) return null
+  if (quote.status !== 'ready' || quote.payableUnknown || quote.credited === null) return null
   return `支付 ${formatTidyMoney(quote.payable, 'CNY')}，到账 ${formatTidyMoney(quote.credited, creditedCurrency)}`
 }
 
@@ -65,15 +66,15 @@ export interface TopupStepInput {
   currency: Currency
 }
 
-/** 按钮上写什么、点了做什么。只有报价读到了才能付，按钮上写的就是要付的数。 */
+/** 历史账号有些档位只能试算，真正的币种和金额要到付款页才知道。 */
 export function resolveTopupStep({ amount, problem, minimum, method, quote, paying, currency }: TopupStepInput): TopupStep {
   if (paying) return { kind: 'working', label: '正在下单' }
   if (problem !== null) return { kind: 'blocked', label: problem }
   if (amount === null) return { kind: 'enter-amount', label: '请输入金额' }
   const least = Math.max(minimum, method?.minimum ?? 0)
-  if (amount < least) return { kind: 'blocked', label: `最低充值 ${formatTidyMoney(least, currency)}` }
+  if (amount < least) return { kind: 'blocked', label: `最低充值 ${quote.payableUnknown ? least : formatTidyMoney(least, currency)}` }
   if (!method) return { kind: 'blocked', label: '请选择支付方式' }
-  if (quote.status === 'loading') return { kind: 'working', label: '正在计算' }
+  if (quote.status === 'loading') return { kind: 'working', label: '立即支付' }
   if (quote.status === 'failed') return { kind: 'retry-quote', label: '重新获取金额' }
-  return { kind: 'pay', label: `立即支付 ${formatTidyMoney(quote.payable, 'CNY')}` }
+  return { kind: 'pay', label: quote.payableUnknown ? '去付款页确认' : `立即支付 ${formatTidyMoney(quote.payable, 'CNY')}` }
 }
