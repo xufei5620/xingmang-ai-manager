@@ -981,7 +981,9 @@ describe('main process startup order', () => {
     const feed = moduleFunction(source, 'createUpdateFeed')
     const orders: Array<[ts.FunctionDeclaration, string[]]> = [
       [feed, ['installStrictUpdateCodeSignatureVerifier', 'locateDirectUpdateFeed', 'useUpdateFeedLine']],
-      [innerFunction(feed, 'createUpdater'), ['createUpdateRequestGuard', 'createUpdaterService', 'updaterService.restoreServiceSwitches', 'createServiceStatusMonitor', 'serviceStatusMonitor?.start']],
+      // 摆开关那一步自己是个小函数（开机没读出来时还要再摆一次），里面确实交给了更新服务才算数。
+      [innerFunction(innerFunction(feed, 'createUpdater'), 'restoreSavedSwitches'), ['serviceSwitchesStore.read', 'updaterService.restoreServiceSwitches']],
+      [innerFunction(feed, 'createUpdater'), ['createUpdateRequestGuard', 'createUpdaterService', 'restoreSavedSwitches', 'createServiceStatusMonitor', 'serviceStatusMonitor?.start']],
     ]
     for (const [owner, order] of orders) {
       const calls = directCallPositions(source, owner, order)
@@ -1145,7 +1147,7 @@ describe('main process 1.0 UI shell wiring', () => {
     expect(sourceText).toContain('uiServices?.onOnline()')
     // 1.0 各领域：换账号要等它们停下，退出、重启、闲时安装都看它们还有没有活。
     expect(sourceText).toContain('Promise.all([accountWork.whenIdle(), uiServices?.domainsQuiesced(),')
-    expect(sourceText).toContain('uiServices?.prepareToQuit()])')
+    expect(sourceText).toContain('uiServices?.prepareToQuit(reason)])')
     expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork())')
     expect(sourceText).toContain('mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0')
     // 关窗口时的系统框选了退出就不再问第二遍，会没的东西要在这个框里说。
