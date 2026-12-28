@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readAppSettings, updateAppSettings } from '../app-settings'
+import { createReportBudget, type ReportBudget } from '../crash-reporter'
 import { problemReasonCodes } from '../problem-reports/codes'
 import * as localData from '../safe-local-data'
 import { createInstallFailureObserver, usageEventForOperation } from '../usage-stats'
@@ -22,9 +23,9 @@ const shown = { version: 2, workspace: 'test', problemReportingNoticeShown: true
 const hang = { kind: 'hang', hang: 'unexpectedExit' } as const
 const install = { kind: 'install', target: 'codex', detail: { step: 'download', reason: 'interrupted' }, category: 'network' } as const
 
-function open(fetchImpl: (url: string, init: RequestInit) => Promise<Response>, crashReportingEnabled?: () => boolean) {
+function open(fetchImpl: (url: string, init: RequestInit) => Promise<Response>, crashReportingEnabled?: () => boolean, budget?: ReportBudget) {
   const reports = createProblemReports({
-    directory, readBatch: () => batch, fetchImpl, now, platform: 'win32', metadata, crashReportingEnabled,
+    directory, readBatch: () => batch, fetchImpl, now, platform: 'win32', metadata, crashReportingEnabled, budget,
     env: {}, dsn: 'https://example123@demo.ingest.sentry.io/123',
   })!
   reporters.push(reports)
@@ -185,6 +186,75 @@ describe('problem report bootstrap', () => {
     next.start()
     await next.idle()
     expect(resumed).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers a detail queued behind a stalled crash exactly once without waiting for the old process', async () => {
+    const budget = createReportBudget()
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const crash = budget.send(() => true, async () => {
+      await pending
+      return 'sent'
+    })
+    let enqueued!: () => void
+    const queued = new Promise<void>(resolve => { enqueued = resolve })
+    const sendReport = budget.send
+    budget.send = (...args) => {
+      const result = sendReport(...args)
+      enqueued()
+      return result
+    }
+    const original = vi.fn(async () => new Response(null))
+    const first = open(original, undefined, budget)
+    try {
+      first.record(install)
+      await queued
+      expect(await readFile(file, 'utf8')).toContain('P01-cx-dl-cut')
+      first.stop()
+      // A fresh process sees only the durable state, never a late cleanup by the old sender.
+      const send = vi.fn(async () => new Response(null))
+      const next = open(send)
+      next.start()
+      await next.idle()
+      expect(send).toHaveBeenCalledTimes(1)
+      next.retry()
+      await next.idle()
+      expect(send).toHaveBeenCalledTimes(1)
+      expect((await next.prepareCounts('/stats'))?.pathName).toContain('P01-cx-dl-cut')
+    } finally {
+      release()
+      await crash
+      await first.idle()
+    }
+    expect(original).not.toHaveBeenCalled()
+  })
+
+  it('releases a detail overtaken by a fatal send during its durable reservation', async () => {
+    const budget = createReportBudget(2)
+    const send = vi.fn(async () => new Response(null))
+    const reports = open(send, undefined, budget)
+    const write = localData.writeAtomicSafeUtf8File
+    const urgent = vi.fn(async () => 'sent' as const)
+    const slow = vi.spyOn(localData, 'writeAtomicSafeUtf8File').mockImplementation(async (...args) => {
+      await write(...args)
+      if (args[0] === file && JSON.parse(args[1]).rows[0]?.detail?.attempt) {
+        await budget.send(() => true, urgent, 'fatal')
+      }
+    })
+    try {
+      reports.record(install)
+      await reports.idle()
+      expect(urgent).toHaveBeenCalledOnce()
+      expect(send).not.toHaveBeenCalled()
+      expect(budget.available()).toBe(true)
+    } finally {
+      slow.mockRestore()
+      reports.stop()
+    }
+    const next = open(send)
+    next.start()
+    await next.idle()
+    expect(send).toHaveBeenCalledOnce()
   })
 
   it('writes before dispatch, retries offline details on restart and keeps counts on the original daily request', async () => {

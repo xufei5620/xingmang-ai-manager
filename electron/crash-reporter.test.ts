@@ -43,6 +43,24 @@ function setup(
   return { reporter, harness }
 }
 
+function pendingRequest() {
+  let started!: () => void
+  const dispatched = new Promise<void>(resolve => { started = resolve })
+  let respond!: (response: Response) => void
+  let fail!: (error: Error) => void
+  const response = new Promise<Response>((resolve, reject) => {
+    respond = resolve
+    fail = reject
+  })
+  return {
+    dispatched, respond, fail,
+    fetchImpl() {
+      started()
+      return response
+    },
+  }
+}
+
 describe('shared report budget', () => {
   const finding: ProblemReport = {
     schema: 1, version: '9.9.9', os: 'linux', code: 'P05-app-auth', day: '20261228', count: 1,
@@ -98,6 +116,62 @@ describe('shared report budget', () => {
       await flushed
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('dispatches and flushes a fatal main crash before the exit deadline even when a detail stalls', async () => {
+    vi.useFakeTimers()
+    try {
+      const budget = createReportBudget(2)
+      const { reporter, harness } = setup({ budget })
+      const fetchImpl = vi.fn(() => new Promise<Response>(() => {}))
+      const detail = postProblemReport(finding, { ...transport, budget, fetchImpl })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledOnce()
+      reporter.report({ mechanism: 'uncaughtException', source: 'main', level: 'fatal', error: new Error('fatal') })
+      const finished = vi.fn()
+      const flushed = reporter.flush().then(finished)
+      await vi.advanceTimersByTimeAsync(2_999)
+      expect(harness.calls).toHaveLength(1)
+      expect(finished).toHaveBeenCalledOnce()
+      expect(budget.available()).toBe(false)
+      await vi.advanceTimersByTimeAsync(8_000)
+      expect(await detail).toBe('unknown')
+      await flushed
+      expect(harness.calls).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('honors a fatal refusal before a pending detail can use its direct fallback', async () => {
+    const budget = createReportBudget()
+    const { reporter } = setup({ budget }, () => new Response(null, { status: 429 }))
+    const proxy = pendingRequest()
+    const fetchDirect = vi.fn(async () => new Response(null))
+    const detail = postProblemReport(finding, { ...transport, budget, fetchDirect, fetchImpl: proxy.fetchImpl })
+    await proxy.dispatched
+    reporter.report({ mechanism: 'uncaughtException', source: 'main', level: 'fatal', error: new Error('fatal') })
+    await reporter.flush()
+    proxy.fail(new Error('net::ERR_PROXY_CONNECTION_FAILED'))
+    expect(await detail).toBe('unsent')
+    expect(fetchDirect).not.toHaveBeenCalled()
+    expect(budget.available()).toBe(false)
+  })
+
+  it('honors an earlier refusal and the live switch on the fatal path', async () => {
+    for (const status of [413, 200]) {
+      const budget = createReportBudget()
+      const { reporter, harness } = setup({ budget })
+      const first = pendingRequest()
+      const detail = postProblemReport(finding, { ...transport, budget, fetchImpl: first.fetchImpl })
+      await first.dispatched
+      first.respond(new Response(null, { status }))
+      reporter.report({ mechanism: 'uncaughtException', source: 'main', level: 'fatal', error: new Error('fatal') })
+      if (status === 200) harness.enabled = false
+      await Promise.all([reporter.flush(), detail])
+      expect(harness.calls).toHaveLength(0)
+      expect(budget.available()).toBe(status === 200)
     }
   })
 
