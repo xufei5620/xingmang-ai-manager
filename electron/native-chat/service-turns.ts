@@ -11,7 +11,8 @@ import type {
   ChatTurnStopReason,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { changes, checkRoom, indexEntry, preferences, updated } from './service-conversations'
+import { sameChatModel } from './service-catalog-options'
+import { changes, checkRoom, indexEntry, needsDeepSeekSelection, preferences, updated } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
 import { buildQuestionNote, type NativeChatQuestionLog } from './service-question-log'
 import type { ChatRooms } from './service-rooms'
@@ -388,6 +389,7 @@ function begin(
     await unlessStopped(folders.confirm(lease, record))
     check()
     const { providerId, projectPath } = record
+    if (needsDeepSeekSelection(record) && input.modelId === undefined) reject('MODEL_UNAVAILABLE')
     const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath)))
     check()
     if (input.skillIds && !options.skillSupport.supported) reject('SKILL_UNSUPPORTED')
@@ -414,7 +416,10 @@ function begin(
     guard = createNativeChatGuard(runtime.adapter, {
       initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues,
     })
-    await unlessStopped(runtime.beginTurn({ requestId, modelId }))
+    const previousGroup = sameChatModel(providerId, record.modelId, modelId) ? record.deepSeekGroupHash : undefined
+    const binding = await unlessStopped(runtime.beginTurn({
+      requestId, modelId, ...(previousGroup ? { deepSeekGroupHash: previousGroup } : {}),
+    }))
     check()
     await unlessStopped(folders.confirm(lease, record))
     check()
@@ -479,7 +484,7 @@ function begin(
           (nativeTurnId && result.turnId !== nativeTurnId)) reject('TURN_MISMATCH')
       nativeTurnId = result.turnId
     }
-    await log.write('accepted', { nativeTurnId })
+    await log.write('accepted', { nativeTurnId, ...binding })
     acknowledged = true
     if (current()) {
       stream.start()

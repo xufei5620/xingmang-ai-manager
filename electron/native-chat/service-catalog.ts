@@ -8,7 +8,9 @@ import {
   emptyProvider,
   isCatalogId,
   isCatalogModel,
+  offeredModels,
   resolvePreferences,
+  sameChatModel,
 } from './service-catalog-options'
 import type {
   ChatDefaultProviderSnapshot,
@@ -207,11 +209,30 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     else unread.clear()
   }
 
-  function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {
+  function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string, selection?: ServicePreferences): Promise<ChatProviderOption> {
     const key = JSON.stringify([lease.siteId, lease.userId, lease.sessionRevision, id, folder ?? null])
     const now = Date.now()
     const previous = known.get(key)
-    if (previous && now >= previous.at && now - previous.at < knownFor) return previous.answer
+    if (previous && now >= previous.at && now - previous.at < knownFor) {
+      if (!selection || id !== 'dsh') return previous.answer
+      // Reuse the installed tool's capabilities, never the account's choice of
+      // payer or wire spelling for a new turn. Do not restart the tool to check a rename.
+      return previous.answer.then(async provider => {
+        check(lease)
+        const offered = await accountModels(lease, id)
+        const models = offeredModels(id, provider.models, offered)
+        // The account may have resolved an ambiguity since the last probe.
+        // A newly available model needs its own capabilities before we can send.
+        const requested = selection.modelId
+        if (requested && offered.some(name => sameChatModel(id, name, requested))
+          && !models.some(model => sameChatModel(id, model.id, requested))) {
+          if (known.get(key) === previous) known.delete(key)
+          return probe(lease, id, folder)
+        }
+        if (!models.length) throw new CatalogFault('MODEL_UNAVAILABLE')
+        return { ...provider, models }
+      })
+    }
     const entry = { id, at: now, answer: ask(lease, id, folder), answered: false }
     known.set(key, entry)
     // A tool that could not answer is asked again next time.
@@ -236,6 +257,13 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       const code = isChatErrorCode(native.error.code) ? native.error.code : 'PROVIDER_UNAVAILABLE'
       if (code !== 'TOOL_NOT_INSTALLED') throw toolFault(id, code, native.error.actionHint)
     }
+    const models = await accountModels(lease, id)
+    // Checked last: do not send the customer to install a tool this account cannot use.
+    if (!native.ok) throw new CatalogFault('TOOL_NOT_INSTALLED')
+    return availableProvider(id, native.data, models)
+  }
+
+  async function accountModels(lease: UiAccountLease, id: ServiceProviderId): Promise<readonly string[]> {
     let models: readonly string[]
     try {
       models = await deps.listAccountModels(lease, id)
@@ -255,9 +283,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       throw new CatalogFault('PROVIDER_RESPONSE_FAILED', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
     if (models.length === 0) throw new CatalogFault('TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。')
-    // Checked last: do not send the customer to install a tool this account cannot use.
-    if (!native.ok) throw new CatalogFault('TOOL_NOT_INSTALLED')
-    return availableProvider(id, native.data, models)
+    return models
   }
 
   async function entries(lease: UiAccountLease): Promise<ChatProviderOption[]> {
@@ -394,10 +420,10 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         const changes = parseChanges(input)
         if (providerId(changes.providerId) !== id) invalid()
         const saved = buildPreferences(base, changes, deps.now())
-        if (changes.modelId !== undefined && changes.modelId !== base?.modelId && changes.reasoningEffort === undefined) {
+        if (changes.modelId !== undefined && !sameChatModel(id, base?.modelId ?? null, changes.modelId) && changes.reasoningEffort === undefined) {
           saved.reasoningEffort = null
         }
-        const provider = await probe(owner, id, folder)
+        const provider = await probe(owner, id, folder, saved)
         return withFiles(owner, buildOptions(provider, resolvePreferences(provider, saved, changes, true)), changes.pendingAttachmentIds)
       }, lease)
     },

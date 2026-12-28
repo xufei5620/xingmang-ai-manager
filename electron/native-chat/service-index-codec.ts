@@ -34,7 +34,8 @@ const firstVersionKeys = [
 const secondVersionKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
 const thirdVersionKeys = [...secondVersionKeys, 'retiredRequests']
 const conversationKeys = [...thirdVersionKeys, 'skillTurns']
-const currentVersion = 4
+const boundConversationKeys = [...conversationKeys, 'deepSeekGroupHash']
+const currentVersion = 5
 
 function invalid(): never {
   throw new NativeChatIndexError('invalid')
@@ -164,7 +165,7 @@ function validateSkillTurns(turns: unknown): void {
   }
 }
 
-function validateIndex(value: unknown): asserts value is NativeChatIndex {
+function validateIndex(value: unknown, version = currentVersion): asserts value is NativeChatIndex {
   fields(value, ['defaultProviderId', 'defaults', 'conversations'])
   if (value.defaultProviderId !== null && !isProvider(value.defaultProviderId)) invalid()
   fields(value.defaults)
@@ -178,8 +179,11 @@ function validateIndex(value: unknown): asserts value is NativeChatIndex {
   let available = limits.receipts
   array(value.conversations, limits.conversations)
   for (const item of value.conversations) {
-    fields(item, conversationKeys)
+    const bound = version === currentVersion && isRecord(item) && dataField(item, 'deepSeekGroupHash')
+    fields(item, bound ? boundConversationKeys : conversationKeys)
     preferences(item)
+    if (bound && (item.providerId !== 'dsh' || item.billingSourceKind !== 'xingmang-account' || item.modelId === null
+      || typeof item.deepSeekGroupHash !== 'string' || !/^[0-9a-f]{64}$/.test(item.deepSeekGroupHash))) invalid()
     if (!id(item.conversationId) || ids.has(item.conversationId) || !isProvider(item.providerId)
       || (item.billingSourceKind !== 'xingmang-account' && item.billingSourceKind !== 'customer-own-credential')
       || !text(item.title, limits.title) || (item.projectLabel !== null && !label(item.projectLabel))
@@ -221,7 +225,8 @@ function serialize(owner: Owner, index: unknown, version = currentVersion): stri
 
 export function encodeNativeChatIndex(owner: Owner, index: NativeChatIndex): string {
   validateIndex(index)
-  return serialize(owner, index)
+  // Keep the old format until there is a payer binding an older reader cannot preserve.
+  return serialize(owner, index, index.conversations.some(item => item.deepSeekGroupHash) ? currentVersion : 4)
 }
 
 // Checks nothing beyond what it needs: the result is validated like any other.
@@ -250,11 +255,12 @@ export function decodeNativeChatIndex(owner: Owner, content: string): NativeChat
     invalid()
   }
   if (!isRecord(value)) invalid()
-  const version = value.version === 1 || value.version === 2 || value.version === 3 ? value.version : currentVersion
+  const version = value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4 ? value.version : currentVersion
   // Round-trip the complete private format, including the expected owner,
   // to reject duplicate keys, unexpected fields and future schema versions.
   if (!isRecord(value.index) || serialize(owner, value.index, version) !== content) invalid()
-  const index = version === currentVersion ? value.index : upgrade(value.index, version)
-  validateIndex(index)
+  const index = version === 4 || version === currentVersion ? value.index : upgrade(value.index, version)
+  validateIndex(index, version)
+  if (version === currentVersion && !index.conversations.some(item => item.deepSeekGroupHash)) invalid()
   return index
 }

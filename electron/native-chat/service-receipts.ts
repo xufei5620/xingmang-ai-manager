@@ -127,7 +127,7 @@ export function journal(
   // As soon as dispatch becomes ambiguous, the pending receipt must survive.
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
-    details: { nativeSessionId?: string; nativeTurnId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
+    details: { nativeSessionId?: string; nativeTurnId?: string; deepSeekGroupHash?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
       if (status === 'opened') scope.check(lease)
@@ -142,6 +142,7 @@ export function journal(
         item.nativeSessionId = details.nativeSessionId
       } else if (status === 'accepted') {
         const { permissionMode } = keepPermission ? item : selection
+        if (details.deepSeekGroupHash) item.deepSeekGroupHash = details.deepSeekGroupHash
         Object.assign(item, selection, {
           permissionMode, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
           preview: previewOf(request.input.text) ?? item.preview,

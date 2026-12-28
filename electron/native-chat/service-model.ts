@@ -36,6 +36,8 @@ export interface ChatSkillTurn {
 }
 
 export interface IndexedConversation extends ServicePreferences {
+  /** Only the payer of the last accepted DeepSeek model, never a credential or an authorization. */
+  deepSeekGroupHash?: string
   conversationId: string
   nativeSessionId: string | null
   providerId: ServiceProviderId
@@ -79,7 +81,7 @@ export interface NativeChatIndexStore {
 
 export interface NativeChatRuntime {
   adapter: NativeChatProviderAdapter
-  beginTurn(input: { requestId: string; modelId: string | null }): Promise<void>
+  beginTurn(input: { requestId: string; modelId: string | null; deepSeekGroupHash?: string }): Promise<void | { deepSeekGroupHash: string }>
   endTurn(requestId: string): void
   /** Whether anything of this turn has been handed to the site. Never reset. */
   hasForwarded(): boolean
