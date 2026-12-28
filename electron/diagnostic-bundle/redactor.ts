@@ -5,13 +5,19 @@ import { cutAtBreak, decodePercent, redactTruncatedSuffix, redactWrappedSecrets,
 
 // 崩溃报告也会在启动时用到这里。只依赖文本规则，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 8
+export const bundleRedactorVersion = 9
 
-// 两套包覆盖安装时共用旧日志，工具配置里也可能还写着另一套的地址。只遮对方的字样和完整主机名，
-// 保留当前站和第三方的地址，方便客服判断连错了哪条线路。
+// 代号也是域名的一部分。只认独立的代号和完整的主机名，不能把本站或第三方的地址一起遮掉。
+// 网址的参数和片段已经过通用脱敏，另一站的下载路径也不应留作安装指引。
+function packageReferences(labels: RegExp, ids: RegExp, hosts: RegExp): RegExp {
+  const boundary = String.raw`(?![\w-]|\.[\w-])`
+  const address = String.raw`(?:https?://)?(?:${hosts.source})\.solov\.cc${boundary}(?::\d{1,5})?(?:/[\w./%~+-]*)?(?:\?\[REDACTED\])?`
+  return new RegExp(String.raw`${labels.source}|(?<![\w.-])(?:(?:${ids.source})${boundary}|${address})`, 'gi')
+}
+
 const otherPackageReferences: Readonly<Record<PackageSite, RegExp>> = {
-  xm: /历史账号|历史站|老站|(?<![\w.-])(?:api(?:-direct)?|invoice-api)\.solov\.cc(?![\w-]|\.[\w-])/gi,
-  api: /星芒账号/g,
+  xm: packageReferences(/历史账[号户]|历史站|老站/, /solov-api|sub2api/, /api(?:-direct)?|invoice-api|docs-sub/),
+  api: packageReferences(/星芒账[号户]/, /solov|new-api/, /xm(?:-direct)?|invoice-xm|docs-new/),
 }
 
 // 正文能否外带由原始分类决定。分类显示时仍要脱敏，不能用遮过的名字反推权限。
@@ -255,6 +261,7 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     .sort((left, right) => right.length - left.length)
 
   const otherPackage = context.packageSite && otherPackageReferences[context.packageSite]
+  const otherRoute = context.packageSite && (context.packageSite === 'xm' ? 'solov-api' : 'solov')
 
   function hideKnownSecrets(value: string): string {
     return secretForms.reduce((rest, secret) => rest.replaceAll(secret, redacted), value)
@@ -330,7 +337,8 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
         const privateArgs = new Set(credentialArgumentValues(input.map((arg) => typeof arg === 'string' ? arg : '')))
         return input.map((entry) => privateArgs.has(entry) ? redacted : redactValue(entry, ancestors))
       }
-      return Object.fromEntries(Object.entries(input).map(([key, entry]) => [
+      // 启动日志同时记录两站的偏好和实际线路。只遮键名仍会多显示一条线路。
+      return Object.fromEntries(Object.entries(input).filter(([key]) => key !== otherRoute).map(([key, entry]) => [
         text(key),
         isSensitiveField(key, entry) ? redacted : redactValue(entry, ancestors),
       ]))

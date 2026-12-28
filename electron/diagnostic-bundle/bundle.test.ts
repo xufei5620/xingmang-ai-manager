@@ -8,6 +8,7 @@ import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import type { DiagnosticsReport } from '../diagnostics'
 import type { RuntimeLogEntry } from '../runtime-log'
+import { apiSiteAppReleaseDownloadUrl, appReleaseDownloadUrl } from '../app-download-page'
 import { buildDiagnosticBundle, diagnosticBundleFileName, type BundleHealthItem, type DiagnosticBundleSources } from './bundle'
 import { createBundleRedactor, type BundleRedactionContext } from './redactor'
 import { buildZip } from './zip'
@@ -95,6 +96,18 @@ function sources(overrides: Partial<DiagnosticBundleSources> = {}): DiagnosticBu
 }
 
 describe('diagnostic bundle', () => {
+  it('keeps the current download page and reason in the archived log after a package switch', async () => {
+    const redactor = createBundleRedactor({ ...windowsContext, packageSite: 'xm' })
+    const message = '下载失败 ' + apiSiteAppReleaseDownloadUrl + ' ENOTFOUND ' + appReleaseDownloadUrl
+    const result = await buildDiagnosticBundle(sources({ logs: async () => [entry({ message })] }), redactor, now)
+    expect(result.missing).toEqual([])
+    const files = readZip(result.content)
+    const log = files.get('01-xingmang-core/main-runtime.log')
+    expect(log).toContain('ENOTFOUND')
+    expect(log).toContain(appReleaseDownloadUrl.split('#')[0])
+    expect([...files.values()].join('\n')).not.toContain('docs-sub.solov.cc')
+  })
+
   it('keeps adjacent masked rows separate when the original quoted fields were incomplete', async () => {
     const redactor = createBundleRedactor(windowsContext)
     const messages = ['错误一 {\\"password\\":\\"fixtureMarker', '正常日志', '错误二 {\\"token\\":\\"fixtureMarker']

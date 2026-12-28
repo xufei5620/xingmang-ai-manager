@@ -40,9 +40,14 @@ function reportWith(input: Record<string, unknown>): DiagnosticsReport {
 
 describe('classic diagnostics export', () => {
   it('hides a previous package endpoint in the exported diagnostics without editing the inspection', () => {
-    const report = reportWith({ baseUrl: 'https://api-direct.solov.cc/v1', current: 'https://xm.solov.cc/' })
+    const report = reportWith({
+      baseUrl: 'https://api-direct.solov.cc/v1', current: 'https://xm.solov.cc/',
+      siteId: 'solov-api', reason: 'getaddrinfo ENOTFOUND docs-sub.solov.cc',
+    })
     const output = createDiagnosticsExport(report)
     expect(output).not.toContain('api-direct.solov.cc')
+    expect(output).not.toMatch(/docs-sub|solov-api/i)
+    expect(output).toContain('getaddrinfo ENOTFOUND')
     expect(output).toContain('https://xm.solov.cc/')
     expect(report.items[0].details?.baseUrl).toBe('https://api-direct.solov.cc/v1')
   })

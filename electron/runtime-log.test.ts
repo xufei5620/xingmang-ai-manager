@@ -7,6 +7,7 @@ import { CommandRunnerError } from './command-runner'
 import { describeBundleLogEntry } from './diagnostic-bundle/bundle'
 import { buildLogExport, presentLogEntries } from './diagnostic-bundle/log-view'
 import * as redaction from './diagnostic-bundle/redactor'
+import { createRelayEndpointRoutingSnapshot } from './relay-sites'
 import {
   buildFeedbackAccountLine,
   describeRuntimeLogWriteFailure,
@@ -169,6 +170,32 @@ describe('summarizeRuntimeLogFile', () => {
 })
 
 describe('RuntimeLogStore', () => {
+  it('keeps only this package in startup and failover reports without changing the local log', async () => {
+    const store = createStore()
+    const routes = createRelayEndpointRoutingSnapshot()
+    store.log('info', 'config', 'relay.route.active', '本次运行用的连接线路', {
+      preferences: routes.preferences, lines: routes.lines(),
+    })
+    store.log('info', 'network', 'relay.route.changed', '线路切换', { siteId: 'solov-api', reason: 'probe-failed' })
+    store.log('warn', 'install', 'download.failed', '下载失败', { reason: 'getaddrinfo ENOTFOUND docs-sub.solov.cc' })
+    const { snapshot, redactor } = store.prepareFeedback(true)
+    const { entries } = await snapshot()
+    const before = fs.readFileSync(store.filePath, 'utf8')
+    expect(before).toContain('solov-api')
+    expect(before).toContain('docs-sub.solov.cc')
+    const listed = entries.map((entry) => redaction.redactReportFields(redactor, { ...entry }))
+    expect(listed.find((entry) => entry.event === 'relay.route.active')?.detail).toEqual({
+      preferences: { solov: 'auto' }, lines: { solov: routes.lines().solov },
+    })
+    for (const shown of [JSON.stringify(listed), await store.feedbackReport()]) {
+      expect(shown).not.toMatch(/solov-api|docs-sub/i)
+      expect(shown).toContain('solov')
+      expect(shown).toContain('probe-failed')
+      expect(shown).toContain('getaddrinfo ENOTFOUND')
+    }
+    expect(fs.readFileSync(store.filePath, 'utf8')).toBe(before)
+  })
+
   it('keeps the old log file intact while hiding the other package in classic feedback', async () => {
     const store = createStore()
     const old = JSON.stringify({

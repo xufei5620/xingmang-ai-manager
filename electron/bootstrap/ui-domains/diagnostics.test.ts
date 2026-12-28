@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as bundleRedaction from '../../diagnostic-bundle/redactor'
 import type { DiagnosticItem, DiagnosticsProgress, DiagnosticsReport } from '../../diagnostics'
 import type { RuntimeLogEntry } from '../../runtime-log'
-import { sub2ApiSupportServiceUrl, supportServiceUrl } from '../../relay-sites'
+import { createRelayEndpointRoutingSnapshot, sub2ApiSupportServiceUrl, supportServiceUrl } from '../../relay-sites'
 import * as localData from '../../safe-local-data'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { DiagnosticsDomainEvent, DiagnosticsDomainService } from '../../ui-bridge/core/diagnostics-contract'
@@ -306,9 +306,29 @@ describe('diagnostics domain', () => {
     expect(content).not.toMatch(/Alice|sk-test|第 1 条/)
   })
 
+  it('shows the local route alone before sign-in and keeps a previous download error useful', async () => {
+    const routes = createRelayEndpointRoutingSnapshot()
+    const detail = { preferences: routes.preferences, lines: routes.lines() }
+    const entries = [
+      logEntry('1', { source: 'config', event: 'relay.route.active', message: '本次运行用的连接线路', detail }),
+      logEntry('2', { detail: { reason: 'getaddrinfo ENOTFOUND DOCS-SUB.solov.cc' } }),
+    ]
+    const fixture = createFixture({ readLogs: async () => entries }, null)
+    const logs = await fixture.service.listLogs()
+    if (!logs.ok) throw new Error('missing logs')
+    expect(logs.data.find((row) => row.id === '1')?.detail).toBe(
+      'preferences: {"solov":"auto"}\nlines: ' + JSON.stringify({ solov: detail.lines.solov }),
+    )
+    expect(logs.data.find((row) => row.id === '2')?.detail).toContain('ENOTFOUND')
+    expect(JSON.stringify(logs.data)).not.toMatch(/solov-api|docs-sub/i)
+    expect(detail.preferences['solov-api']).toBe('auto')
+  })
+
   it.each([
-    ['xm', '历史账号 历史站 老站 https://API-DIRECT.solov.cc/v1', '星芒账号', /历史账号|历史站|老站|api(?:-direct)?\.solov\.cc/i],
-    ['api', '星芒账号', '历史账号', /星芒账号/],
+    ['xm', '历史账号 历史站 老站 https://API-DIRECT.solov.cc/v1 solov-api https://docs-sub.solov.cc/guide/manager#offline-packages',
+      '星芒账号 https://docs-new.solov.cc', /历史账号|历史站|老站|api(?:-direct)?\.solov\.cc|solov-api|docs-sub|offline-packages/i],
+    ['api', '星芒账号 https://xm-direct.solov.cc/v1 solov https://docs-new.solov.cc/guide/manager#download-installers',
+      '历史账号 https://docs-sub.solov.cc', /星芒账号|xm-direct|docs-new|download-installers|\bsolov\b(?!\.)/i],
   ] as const)('uses the %s package identity for old logs and support reports before sign-in', async (packageSite, other, own, forbidden) => {
     const entry = logEntry('4', { source: 'network', message: '连接失败 ' + other + ' ' + own, detail: { endpoint: other } })
     const fixture = createFixture({ packageSite, readLogs: async () => [entry], buildFeedbackReport: async () => entry.message }, null)

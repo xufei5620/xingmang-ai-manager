@@ -6,7 +6,7 @@ const ts = require('typescript')
 const { readFragments } = require('./changelog-collect.cjs')
 
 const root = path.resolve(__dirname, '..')
-const siteWords = /历史账号|历史站|老站|星芒账号|(?<![\w.-])(?:invoice-api|api(?:-direct)?)\.solov\.cc(?![\w-]|\.[\w-])/gi
+const siteWords = /历史账[号户]|历史站|老站|星芒账[号户]|(?<![\w.-])(?:sub2api|(?:invoice-api|api(?:-direct)?|docs-(?:sub|new))\.solov\.cc)(?![\w-]|\.[\w-])/gi
 const xm = '星芒账号'
 const history = '历史账号'
 const api = 'api.solov.cc'
@@ -30,6 +30,32 @@ function reviewedUses() {
   allow('electron/relay-sites.ts', 'relaySites/solov-api/invoicePortalUrl', 'invoice-api.solov.cc')
   allow('electron/relay-sites.ts', 'siteEndpoints/solov-api/origin', api, 'api-direct.solov.cc')
   allow('src/renderer-v2/account-context.ts', 'siteOrigins/solov-api', api)
+
+  // 安装、离线包、下载服务都是两套独立的地址，只登记定义，不放过其他文案里的网址。
+  for (const [site, host] of [['api', 'docs-sub.solov.cc'], ['xm', 'docs-new.solov.cc']]) {
+    allow('electron/app-download-page.ts', site === 'api' ? 'apiSiteAppReleaseDownloadUrl' : 'appReleaseDownloadUrl', host)
+    allow('electron/claude-desktop-install-failure.ts', site === 'api' ? 'apiSiteClaudeDesktopOfflinePackagesUrl' : 'claudeDesktopOfflinePackagesUrl', host)
+    allow('electron/desktop-bucket-ticket.ts', 'desktopBucketTicketServiceUrls/' + site, host)
+  }
+
+  // 协议里的后台标识、旧存储键与浏览器夹具参数。普通文案即使只有一个后台名也要报。
+  const backend = 'sub2api'
+  allow('electron/adapters/invoice-records.ts', 'orderKinds/sub2api:payment_order', backend)
+  allow('electron/adapters/invoice-records.ts', 'orderKinds/sub2api:admin_balance', backend)
+  allow('electron/realm-account-vault.ts', 'captureRealmCredential/kind', backend)
+  allow('electron/realm-account.ts', 'accountRealms/api-account/solov-api/backend', backend)
+  allow('electron/realm-account.ts', 'parseRealmSavedAccount/kind', backend)
+  allow('electron/relay-sites.ts', 'relaySites/solov-api/accountBackend', backend)
+  allow('electron/relay-sites.ts', 'retiredRelaySiteIds', backend)
+  allow('electron/sub2api-account-client.ts', 'createSub2ApiAccountClient/tokens/saved/credential/kind', backend)
+  allow('electron/sub2api-relay-backend.ts', 'parseSubscriptionSelf/all/source', backend)
+  const features = 'src/renderer-v2/features/'
+  allow(features + 'app/use-billing-estimate.ts', "useBillingEstimate/realm if site === 'solov-api'", backend)
+  allow(features + 'chat/storage.ts', 'legacyHistoryKeys', backend)
+  allow(features + 'chat/storage.ts', 'readWorkspace', backend)
+  for (const owner of ['createVideo/site', 'createVideo/perCallUsd', 'bridge/listAiChatGroups/name', 'bridge/prepareAiChatGroup/models', 'Fixture']) {
+    allow(features + 'chat/browser-fixture.tsx', owner, backend)
+  }
 
   // 按当次账号、工作台租约或保管库的归属二选一，不以磁盘上有没有旧配置来判断。
   function either(file, field, condition, whenTrue, whenFalse) {
@@ -170,6 +196,11 @@ function sourceUses(file, text) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
   const hits = []
   function add(node, value) {
+    // 后台判别值的类型、比较和 case 标签不会显示。返回值、提示和 JSX 仍逐条核对。
+    const parent = node.parent
+    if (ts.isStringLiteral(node) && value === 'sub2api' && (ts.isLiteralTypeNode(parent)
+      || ts.isCaseClause(parent) || (ts.isBinaryExpression(parent)
+        && [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind)))) return
     for (const match of value.match(siteWords) ?? []) {
       const word = match.toLowerCase()
       const owner = ownerOf(node) + siteGuard(node)
@@ -181,6 +212,7 @@ function sourceUses(file, text) {
   function literal(node) {
     if (ts.isStringLiteralLike(node) || ts.isJsxText(node)) return node.text
     if (ts.isParenthesizedExpression(node)) return literal(node.expression)
+    if (isInlineJsx(node)) return jsxText(node)
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       return literal(node.left) + literal(node.right)
     }
@@ -190,8 +222,25 @@ function sourceUses(file, text) {
     ts.forEachChild(node, visit)
     return '\0'
   }
+  // 加粗、着色等不打断一句话。属性单独查，不能把提示、未知插值或相邻标题拼到正文里。
+  function isInlineJsx(node) {
+    return ts.isJsxFragment(node) || (ts.isJsxElement(node)
+      && /^(?:b|strong|span|em|i|u|s|mark|small|code|a)$/.test(node.openingElement.tagName.getText()))
+  }
+  function jsxText(node) {
+    if (ts.isJsxElement(node)) visit(node.openingElement)
+    return node.children.map((child) => {
+      if (ts.isJsxText(child)) return child.text.replace(/^\s*\n\s*|\s*\n\s*$/g, '')
+      if (ts.isJsxExpression(child)) return child.expression ? literal(child.expression) : ''
+      if (isInlineJsx(child)) return jsxText(child)
+      visit(child)
+      return '\0'
+    }).join('')
+  }
   function visit(node) {
-    if (ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateExpression(node)
+    if (ts.isJsxElement(node) || ts.isJsxFragment(node)) {
+      add(node, jsxText(node))
+    } else if (ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateExpression(node)
       || (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken)) {
       add(node, literal(node))
     } else ts.forEachChild(node, visit)
@@ -223,6 +272,25 @@ test('detects JSX, hints, literal joins and templates but not comments or redact
     'sample.tsx page 历史站', 'sample.tsx page 老站', 'sample.tsx page 历史账号',
     'sample.tsx link api-direct.solov.cc', 'sample.tsx label 星芒账号', 'sample.tsx label 历史账号',
   ])
+})
+
+test('checks fixed login text across inline markup without joining unrelated content', () => {
+  const file = 'xingmang/panels/pages/login/LoginPage.tsx'
+  for (const word of ['历史账号', '历史账户', 'Sub2API', 'docs-sub.solov.cc']) {
+    const title = '<h1>登录<strong>' + word.slice(0, 2) + '</strong>' + word.slice(2) + '</h1>'
+    const key = file + ' title ' + word.toLowerCase()
+    assert.deepEqual(sourceUses(file, 'const title = ' + title).map((hit) => hit.key), [key])
+  }
+  const nested = 'const title = <h1>登录{<strong>历史</strong>}账号</h1>'
+  assert.deepEqual(sourceUses(file, nested).map((hit) => hit.key), [file + ' title 历史账号'])
+  const dynamic = '<><h1>历史{label}账号</h1><h1>历史</h1><h1>账号</h1></>'
+  assert.deepEqual(sourceUses(file, 'const title = ' + dynamic), [])
+})
+
+test('checks the alternate account name, backend and download host in user release notes', () => {
+  for (const word of ['历史账户', 'Sub2API', 'docs-sub.solov.cc']) {
+    assert.deepEqual(('请查看 ' + word).match(siteWords), [word])
+  }
 })
 
 test('moving a registered login title outside its site branch invalidates the entry', () => {
