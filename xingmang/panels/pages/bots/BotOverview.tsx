@@ -1,6 +1,6 @@
 import type { ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
 import type { CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
-import { useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
@@ -9,7 +9,7 @@ import { ActionButton, usePending } from './ActionButton'
 import { BirdTile } from './BotParts'
 import { BotScene, type PerchedBird } from './BotScene'
 import { formatRunTime, limits, maxBirdsOnBranch, resolvePose, resolveTone } from './bot-state'
-import type { ActionResult, BotsActions, MailBot, SuggestedKind } from './types'
+import type { ActionResult, BotsActions, MailBot, RequestDraft, SuggestedKind } from './types'
 
 export const suggestedBots: Readonly<Record<SuggestedKind, { readonly name: string; readonly description: string; readonly action: string }>> = {
   mail: { name: '邮件助手', description: '每天早上汇总待回复和即将到期的邮件', action: '连接邮箱' },
@@ -21,33 +21,67 @@ const examples = ['每天 21:30 汇总销售表', '每天生成 10 道口算题'
 
 interface DescribeBoxProps {
   initialRequest?: string
+  failedRequest?: string
+  requestDraft?: RequestDraft
   voiceButton?: ReactNode
   onDescribe(request: string): ActionResult
 }
 
 /** 用一句话说清让 Bot 做什么。 */
-export function DescribeBox({ initialRequest = '', voiceButton, onDescribe }: DescribeBoxProps) {
-  const [request, setRequest] = useState(initialRequest)
+export function DescribeBox({ initialRequest = '', failedRequest, voiceButton, onDescribe, requestDraft }: DescribeBoxProps) {
+  const [request, setRequest] = useState(failedRequest ?? initialRequest)
+  const [status, setStatus] = useState<'reading' | 'unreadable' | 'editing' | 'failed' | 'saved'>(requestDraft ? 'reading' : 'editing')
+  const latestWrite = useRef<Promise<boolean> | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const [pending, run] = usePending()
   const empty = request.trim() === ''
-  // 已经交给 AI 去写的、点例子填进去的，丢了也不用重打。
-  useUnsavedText('Bot 的描述', !empty && !pending && request.trim() !== initialRequest.trim() && !examples.includes(request))
+  const busy = pending || status === 'reading'
+  useEffect(() => {
+    if (!requestDraft) return
+    let current = true
+    void requestDraft.read().then((text) => {
+      if (!current) return
+      // 失败回执里的原话可能已被客户清空。只有主动点「重新描述」或「停止」才还原那一句。
+      setRequest(text ?? initialRequest)
+      setStatus('saved')
+    }, () => { if (current) setStatus('unreadable') })
+    return () => {
+      current = false
+      latestWrite.current = null
+    }
+  }, [requestDraft, initialRequest])
+
+  function change(text: string) {
+    setRequest(text)
+    if (!requestDraft || status === 'unreadable') return
+    setStatus('editing')
+    const writing = requestDraft.save(text)
+    latestWrite.current = writing
+    function finish(saved: boolean) {
+      if (latestWrite.current === writing) setStatus(saved ? 'saved' : 'failed')
+    }
+    void writing.then(finish, () => finish(false))
+  }
+
+  // 只有主程序还没留住的字，离开时才需要问。
+  useUnsavedText('Bot 的描述', status !== 'saved' && !busy && !empty && request.trim() !== initialRequest.trim() && !examples.includes(request))
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (!empty) run(() => onDescribe(request.trim()))
+    if (!busy && !empty) run(() => onDescribe(request.trim()))
   }
   return (
     <>
       <form className="bots-describe" onSubmit={submit}>
-        <input ref={input} className="bots-grow" autoComplete="off" maxLength={limits.maxRequestLength} aria-label="描述 Bot 的任务" placeholder="描述 Bot 的任务，例如：每天 21:30 汇总销售表" value={request} onChange={(event) => setRequest(event.target.value)} />
+        <input ref={input} className="bots-grow" autoComplete="off" maxLength={limits.maxRequestLength} aria-label="描述 Bot 的任务" placeholder="描述 Bot 的任务，例如：每天 21:30 汇总销售表" value={request} readOnly={busy} onChange={(event) => change(event.target.value)} />
         {voiceButton}
-        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || pending}><Icon name="arrow-up" size={20} /></button>
+        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy}><Icon name="arrow-up" size={20} /></button>
       </form>
+      {status === 'unreadable' && <p role="status">上次的描述暂时读不出来，请先复制新写的内容，退出后不会保留。</p>}
+      {status === 'failed' && <p role="status">任务描述没有保存，请先复制要保留的内容。</p>}
       <div className="bots-examples">
-        {examples.map((example) => <button key={example} type="button" className="bots-chip" onClick={() => {
+        {examples.map((example) => <button key={example} type="button" className="bots-chip" disabled={busy} onClick={() => {
           // 只填进输入框，客户看过、点了生成才用 AI。
-          setRequest(example)
+          change(example)
           input.current?.focus()
         }}>{example}</button>)}
       </div>
@@ -72,7 +106,7 @@ export function SuggestedBots({ kinds, onAdd }: { kinds: ReadonlyArray<Suggested
 export const presetKinds: ReadonlyArray<SuggestedKind> = ['mail', 'news', 'tidy']
 
 /** 一个 Bot 都没有时看到的：现成的几只已经站好了。 */
-export function BotWelcome({ kinds, voiceButton, actions }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions }) {
+export function BotWelcome({ kinds, voiceButton, actions, requestDraft }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions; requestDraft?: RequestDraft }) {
   const birds = kinds.map((kind): PerchedBird => ({ id: kind, avatar: kind, pose: 'rest', name: suggestedBots[kind].name, tone: 'quiet', statusLabel: suggestedBots[kind].action, onOpen: () => actions.onAddSuggested(kind) }))
   return (
     <ScrollArea>
@@ -92,7 +126,7 @@ export function BotWelcome({ kinds, voiceButton, actions }: { kinds: ReadonlyArr
         </div>
         <div className="bots-own">
           <p>自定义 Bot</p>
-          <DescribeBox voiceButton={voiceButton} onDescribe={actions.onDescribe} />
+          <DescribeBox voiceButton={voiceButton} onDescribe={actions.onDescribe} requestDraft={requestDraft} />
         </div>
       </div>
     </ScrollArea>

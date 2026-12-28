@@ -112,7 +112,13 @@ export interface BotsActions {
   onNotify(message: ToastMessage): void
 }
 
+export interface RequestDraft {
+  read(): Promise<string | null>
+  save(text: string): Promise<boolean>
+}
+
 export interface BotsPageProps {
+  readonly requestDraft?: RequestDraft
   readonly view: BotsView
   readonly overview: CompanionOverview
   readonly mail: MailBot | null

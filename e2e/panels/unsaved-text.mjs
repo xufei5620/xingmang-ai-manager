@@ -7,17 +7,36 @@ function installFakeHost() {
   const quiet = () => () => undefined
   const calls = []
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入', retryable: false } })) })
+  const userId = Number(new URLSearchParams(location.search).get('user')) || 7
   const session = {
-    authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, account: { userId: 7, username: 'demo', displayName: '示例', group: 'default' },
+    authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId, sessionRevision: 1 }, account: { userId, username: 'demo', displayName: '示例', group: 'default' },
     restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang', supportsSavedAccountSwitch: true },
   }
   const bots = () => import('/xingmang/panels/fixtures/bots.ts')
+  const botRequest = `test-bot-request-${userId}`
   const domains = {
     automations: service({ subscribe: quiet, getOverview: async () => ok((await import('/xingmang/panels/fixtures/automations.ts')).sampleOverview) }),
     bots: service({
       subscribe: quiet,
-      getOverview: async () => ok((await bots())[window.noBots ? 'emptyOverview' : 'overview']),
-      describeDraft: async () => ok((await bots()).salesDraft),
+      getOverview: async () => {
+        const sample = await bots()
+        if (window.failedRequest) return ok({
+          ...sample.emptyOverview,
+          draft: { ...sample.salesDraft, phase: 'failed', failedAt: 'writing', request: window.failedRequest },
+        })
+        return ok(window.noBots ? sample.emptyOverview : sample.overview)
+      },
+      getRequestDraft: async () => ok(sessionStorage.getItem(botRequest)),
+      saveRequestDraft: async ({ text }) => {
+        if (!window.canKeepRequest) return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '没有存好' } }
+        if (text) sessionStorage.setItem(botRequest, text)
+        else sessionStorage.removeItem(botRequest)
+        return ok(null)
+      },
+      describeDraft: async () => {
+        sessionStorage.setItem('test-bot-submitted', 'yes')
+        return ok((await bots()).salesDraft)
+      },
       updateDraft: async ({ description }) => { calls.push(['updateDraft', description]); return ok({ ...(await bots()).salesDraft, description }) },
       getCompanion: async ({ companionId }) => {
         const { newsBot, salesDoneBot } = await bots()
@@ -31,7 +50,7 @@ function installFakeHost() {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ getSession: async () => ok(session), subscribe: quiet, logout: async () => { calls.push('logout'); return ok(session) } }),
     billing: service({ subscribe: quiet }), recovery: service({}),
-    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
+    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     domains: { list: async () => ok({ ready: ['automations', 'bots', 'settings'], failed: [] }), forSession: () => domains },
   }
 }
@@ -123,6 +142,59 @@ export default function register({ check, open, visit }) {
     await page.locator('.bots-page').waitFor({ state: 'detached' })
     assert.equal(await question(page).count(), 0)
   })
+
+  checkHost('an unsent bot request survives reopening without generating anything and stays cleared after erasing it', async (page) => {
+    const request = '每周五  合并销售表 📊'
+    const input = page.getByRole('textbox', { name: '描述 Bot 的任务' })
+    const reopen = async () => {
+      await visit(page, page.url(), '.xm-sidebar')
+      await goTo(page, /^Bot/)
+      await input.waitFor()
+      await page.waitForFunction(() => document.querySelector('.bots-describe input:enabled:not([readonly])'))
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('test-bot-submitted')), null)
+    }
+    await goTo(page, /^Bot/)
+    await input.fill(request)
+    await reopen()
+    assert.equal(await input.inputValue(), request)
+    await input.fill('')
+    await reopen()
+    assert.equal(await input.inputValue(), '')
+  }, () => { window.noBots = true; window.canKeepRequest = true })
+
+  checkHost('the new bot form restores only the current account and never submits on return', async (page) => {
+    const input = page.getByRole('textbox', { name: '描述 Bot 的任务' })
+    const openNew = async (user) => {
+      await visit(page, `/xingmang/panels/host/index.html?user=${user}`, '.xm-sidebar')
+      await goTo(page, /^Bot/)
+      await goTo(page, '新建 Bot')
+      await page.locator('.bots-describe input:enabled:not([readonly])').waitFor()
+    }
+    await openNew(7)
+    await input.fill('这一份留给甲')
+    await goTo(page, '首页')
+    await page.locator('.bots-page').waitFor({ state: 'detached' })
+    await openNew(8)
+    assert.equal(await input.inputValue(), '')
+    await input.fill('这一份留给乙')
+    await openNew(7)
+    assert.equal(await input.inputValue(), '这一份留给甲')
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('test-bot-submitted')), null)
+  }, () => { window.canKeepRequest = true })
+
+  checkHost('clearing a failed bot request prevents its earlier text from returning on the next visit', async (page) => {
+    const input = page.getByRole('textbox', { name: '描述 Bot 的任务' })
+    await page.evaluate(() => sessionStorage.setItem('test-bot-request-7', window.failedRequest))
+    await goTo(page, /^Bot/)
+    await page.locator('.bots-describe input:enabled:not([readonly])').waitFor()
+    assert.equal(await input.inputValue(), '上次生成失败')
+    await input.fill('')
+    await goTo(page, '首页')
+    await page.locator('.bots-page').waitFor({ state: 'detached' })
+    await goTo(page, /^Bot/)
+    await page.locator('.bots-describe input:enabled:not([readonly])').waitFor()
+    assert.equal(await input.inputValue(), '')
+  }, () => { window.canKeepRequest = true; window.failedRequest = '上次生成失败' })
 
   checkHost('a half-written bot description is asked about, an example is not', async (page) => {
     await goTo(page, /^Bot/)

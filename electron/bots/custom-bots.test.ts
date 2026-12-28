@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
+import { createBotStore } from './bot-store'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionCustomResult, CompanionDetail, CompanionDraft, CompanionNewsResult } from './contract'
@@ -91,6 +92,124 @@ async function enabled(): Promise<CompanionDetail> {
   const { draftId, revision } = await tried()
   return unwrap(await service.enableDraft({ draftId, revision }))
 }
+
+describe('unsent bot requests', () => {
+  const text = '  每天  核对销售表 📊  '
+  const keep = async (value: string) => unwrap(await service.saveRequestDraft({ text: value }))
+  const readRequest = async () => unwrap(await service.getRequestDraft())
+
+  it('recovers the exact input from disk without a shutdown hook, a new bot or an AI call', async () => {
+    await keep(text)
+    const restarted = start()
+    try {
+      expect(unwrap(await restarted.getRequestDraft())).toBe(text)
+      const overview = unwrap(await restarted.getOverview())
+      expect(overview).toMatchObject({ companions: [], draft: null })
+      expect(JSON.stringify(overview)).not.toContain(text)
+      expect(kit.requests).toHaveLength(0)
+      expect(kit.logs.join()).not.toContain(text)
+    } finally {
+      await restarted.dispose()
+    }
+  })
+
+  it('drains the last edit on normal exit and keeps an explicit clear across restarts', async () => {
+    const edits = [keep('每'), keep('每天'), keep(text)]
+    await service.suspend()
+    await Promise.all(edits)
+    await service.dispose()
+    service = start()
+    expect(await readRequest()).toBe(text)
+    await keep('')
+    await service.dispose()
+    service = start()
+    expect(await readRequest()).toBeNull()
+    expect(kit.requests).toHaveLength(0)
+  })
+
+  it('keeps edits with their original account, including the last edit before switching', async () => {
+    const saving = keep(text)
+    kit.signIn('8')
+    expect(await readRequest()).toBeNull()
+    await keep('别人的任务')
+    await saving
+    kit.signOut()
+    expect(await service.getRequestDraft()).toMatchObject({ ok: false })
+    kit.signIn('7')
+    expect(await readRequest()).toBe(text)
+    kit.signIn('8')
+    expect(await readRequest()).toBe('别人的任务')
+  })
+
+  it('refuses a late read from the previous account', async () => {
+    await keep(text)
+    const reading = service.getRequestDraft()
+    kit.signIn('8')
+    expect(await reading).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(await readRequest()).toBeNull()
+  })
+
+  it('isolates the same numeric user on the two sites', async () => {
+    const store = createBotStore({ userDataPath: kit.userData, storage: kit.storage })
+    const other = { realmId: 'api-account', userId: '7' } as const
+    await keep(text)
+    expect(await store.readRequest(other)).toBeNull()
+    await store.writeRequest(other, '另一个站点')
+    await keep('')
+    expect(await store.readRequest(other)).toBe('另一个站点')
+  })
+
+  it('allows the next edit to retry after secure storage was temporarily unavailable', async () => {
+    await keep(text)
+    kit.storage.available = false
+    expect(await service.saveRequestDraft({ text: '未存上的话' })).toMatchObject({ ok: false })
+    kit.storage.available = true
+    await keep('下一次输入')
+    expect(await readRequest()).toBe('下一次输入')
+  })
+
+  it('uses encrypted bounded storage and leaves an unreadable future version intact', async () => {
+    await keep(text)
+    const file = path.join(kit.userData, 'companions', 'v1', 'xm-account', 'user-7', 'request.dat')
+    const stored = fs.readFileSync(file, 'utf8')
+    expect(stored).not.toContain(text)
+    expect(JSON.parse(kit.storage.decryptString(Buffer.from(stored, 'base64')))).toEqual({ version: 1, text })
+    expect(await service.saveRequestDraft({ text: 'a'.repeat(121) })).toMatchObject({ ok: false })
+    expect(await readRequest()).toBe(text)
+    const future = kit.storage.encryptString(JSON.stringify({ version: 2, text })).toString('base64')
+    fs.writeFileSync(file, future)
+    expect(await service.getRequestDraft()).toMatchObject({ ok: false })
+    expect(await service.saveRequestDraft({ text: '' })).toMatchObject({ ok: false })
+    expect(fs.readFileSync(file, 'utf8')).toBe(future)
+  })
+
+  it('keeps a rejected generation and clears the input only once a matching config was saved', async () => {
+    await keep(text)
+    answers('不是配置')
+    const failed = unwrap(await service.describeDraft({ request: text.trim(), clientRequestId: requestId() }))
+    await untilDraft(failed.draftId, ({ phase }) => phase === 'failed')
+    expect(await readRequest()).toBe(text)
+    await described()
+    expect(await readRequest()).toBe(text)
+    await keep('  每天核对销售表  ')
+    await described()
+    expect(await readRequest()).toBeNull()
+  })
+
+  it('does not erase an edit made while generating even if the same words are typed again', async () => {
+    let finish!: (answer: string) => void
+    const waiting = new Promise<string>((resolve) => { finish = resolve })
+    kit.answer = async () => waiting
+    await keep(text)
+    const { draftId } = unwrap(await service.describeDraft({ request: text.trim(), clientRequestId: requestId() }))
+    expect(await readRequest()).toBe(text)
+    await keep('新任务')
+    await keep(text)
+    finish(config)
+    await untilDraft(draftId, ({ phase }) => phase === 'configuring')
+    expect(await readRequest()).toBe(text)
+  })
+})
 
 describe('building a bot', () => {
   it('writes a config, tries it on the chosen files only, and starts the schedule when enabled', async () => {

@@ -5,7 +5,7 @@ import { Button } from '../../ui/controls'
 import { createBotsController } from '../../pages/bots/bots-controller'
 import { BotsPage } from '../../pages/bots/BotsPage'
 import { resolveMailEntry } from '../../pages/bots/mail-bot'
-import type { BotsActions, BotsPageProps } from '../../pages/bots/types'
+import type { BotsActions, BotsPageProps, RequestDraft } from '../../pages/bots/types'
 import { useLeaveGuard } from '../../pages/shared/unsaved-text'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
@@ -34,6 +34,17 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
   const { domains, openFeatures, accountScope, signedIn } = props
   const latest = useRef(props)
   latest.current = props
+  // 同一账号续期不重置输入框；下一笔交给续期后的接口。换人时整页会重新挂载。
+  const [requestDraft] = useState<RequestDraft>(() => ({
+    async read() {
+      const reply = await latest.current.domains.bots.getRequestDraft()
+      if (!reply.ok) throw new Error(reply.error.customerMessage)
+      return reply.data
+    },
+    async save(text) {
+      return (await latest.current.domains.bots.saveRequestDraft({ text })).ok
+    },
+  }))
   const [controller] = useState(() => {
     function open(id: SidebarPageId, missing: string) {
       const { navigate, showToast, openFeatures: opened } = latest.current
@@ -69,6 +80,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
   const { mail, offersMail } = resolveMailEntry(mailReading, now)
   return (
     <BotsPage
+      requestDraft={requestDraft}
       view={view}
       overview={offersMail ? overview : { ...overview, suggestedKinds: overview.suggestedKinds.filter((kind) => kind !== 'mail') }}
       mail={mail}

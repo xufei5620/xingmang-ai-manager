@@ -8,8 +8,11 @@ import { ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, remove
 import { isSafeStorageUsable } from '../safe-storage-backend'
 import { BotRequestError } from './bot-errors'
 import { botLimits, isBotId, parseStoredBot, type StoredBot } from './bot-schema'
+import { COMPANION_LIMITS } from './contract'
 
 export interface BotStore {
+  readRequest(owner: RealmAccountOwner): Promise<string | null>
+  writeRequest(owner: RealmAccountOwner, text: string): Promise<void>
   load(owner: RealmAccountOwner): Promise<{ readonly bots: readonly StoredBot[]; readonly unreadable: number }>
   /** isCurrent 在换掉旧文件的前一刻再问一次：账号换了，就不写。 */
   save(owner: RealmAccountOwner, bot: StoredBot, isCurrent: () => boolean): Promise<void>
@@ -18,6 +21,11 @@ export interface BotStore {
 
 const label = 'Bot 数据'
 const maximumBots = 200
+const maximumRequestBytes = 16 * 1024
+
+export function isRequestText(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= COMPANION_LIMITS.maxRequestLength && !/[\r\n\u0000]/.test(value)
+}
 
 export function createBotStore({ userDataPath, storage }: { userDataPath: string; storage: SafeStorageLike }): BotStore {
   function ownerDirectory(input: RealmAccountOwner): string {
@@ -37,7 +45,35 @@ export function createBotStore({ userDataPath, storage }: { userDataPath: string
     if (!isSafeStorageUsable(storage)) throw new BotRequestError('SECURE_STORAGE_UNAVAILABLE', '系统安全存储不可用，暂时不能使用 Bot')
   }
 
+  // 输入框里的字跟生成的配置分开，重启时清理未启用的 Bot 不会动到它。
+  function requestFile(owner: RealmAccountOwner): string {
+    return path.join(ownerDirectory(owner), 'request.dat')
+  }
+
+  async function readRequest(owner: RealmAccountOwner): Promise<string | null> {
+    assertUsable()
+    const encrypted = await readSafeUtf8File(requestFile(owner), label, maximumRequestBytes)
+    if (encrypted === null) return null
+    const data: unknown = JSON.parse(storage.decryptString(Buffer.from(encrypted, 'base64')))
+    if (!data || typeof data !== 'object' || !('version' in data) || data.version !== 1 || !('text' in data) || !isRequestText(data.text)) {
+      throw new Error('无法读取 Bot 的任务描述')
+    }
+    return data.text
+  }
+
   return {
+    readRequest,
+    async writeRequest(owner, text) {
+      assertUsable()
+      if (!isRequestText(text)) throw new Error('任务描述格式不对')
+      const file = requestFile(owner)
+      if (text === '') return removeSafeDataFile(file, label)
+      const encrypted = storage.encryptString(JSON.stringify({ version: 1, text })).toString('base64')
+      if (encrypted.length > maximumRequestBytes) throw new Error('任务描述太长')
+      ensureSafeDataDirectory(path.dirname(file), label)
+      await writeAtomicSafeUtf8File(file, encrypted, label)
+    },
+
     async load(owner) {
       assertUsable()
       const directory = ownerDirectory(owner)
