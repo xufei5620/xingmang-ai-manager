@@ -304,13 +304,25 @@ git push origin v0.2.6
 
 上面第 1~7 步都可以交给 `.github/workflows/publish-release.yml` 做，只有「在真机上装一遍验收」搬不走。手工路径没有作废，两条都能用。
 
-工作流在 Actions 页面选 **publish-release**，点 Run workflow，填三项：
+在 Actions 页面选 **publish-release**，点 Run workflow。正常发布保留「只存档」未勾选，按原来填前三项。
 
 - **要发布的版本号**：必须与 `package.json` 完全一致，对不上直接失败（防误发）。
 - **这次发布哪些平台的包**：`all`（默认，Windows、macOS、Linux）/ `both`（和原来一样，只有 Windows 与 macOS）/ `windows` / `macos` / `linux`。
 - **上传以后先自动推给多少电脑**：平时保持默认的 `20`（见下面「分批放量」）；`5`、`50`、`0`（先不自动推，只给自己点「检查更新」的人）按需选；`100` 只给快修通道里客户正卡着、要强制更新的那种（见下面「热修版本」）。选了 `100`，运行页面上会有一条黄色提示，两次批准之前都看得到。
 
-然后它会：先把这一版的 tag 占在本次出包的 commit 上（见下面「触发时就占 tag」）→ 出 Windows 包（走 `release:build:unsigned` 的完整发布门禁，带私有加速线路）→ 出 macOS 双架构包（用已发布的那张签名证书，见 2.2）→ 出 Linux 的 x64 与 arm64 两个 deb（见下面「Linux 开关」）→ **先传安装包与 blockmap → 逐字节复核能从客户会用的地址下载下来 → 写好分批放量、核对客户读得到 → 最后才覆盖 `latest.yml` / `latest-mac.yml`（以及 Linux 的两份清单）** → 每个平台各跑一次 `update:verify-feed` → 在占好的 tag 上建 GitHub Release。
+- **只存档，不推给客户**默认关闭。勾选后只接受 `both`，忽略放量比例。下文的正式发布步骤只在未勾选时执行。
+
+#### 只存档，不推给客户
+
+为 1.0 预存 0.2.28 回退包时，确认版本号后选 **both**，勾选 **只存档，不推给客户**。只把放量选为 `0` 仍会让手动检查更新的客户看到新版。首次批准前在运行摘要核对版本和「只存档」字样。两次批准仍分别放行 Mac 正式签名出包和 `archive` 写入更新目录。
+
+两站各自存放带版本号的 Windows 安装包、两种芯片的 Mac DMG 和 ZIP、EXE 和 ZIP 对应的差分文件。两站都核对完下载内容后，各自保存已按站签名的 `manifests/<版本>/latest.yml` 和 `manifests/<版本>/latest-mac.yml`。直链可以下载，请按正式包保管。根清单和 `service-status.json` 保持原样，自动和手动检查都不会因此看到新版本。不会创建或移动 tag、创建 GitHub Release、同步 COS 下载页、签发出处证明或上传 Sentry 对照表。
+
+上传前先核对两站全部同名对象。内容一致就复用，只补缺件。内容不同或无法确认时停下，保留已有对象。中断后优先在**原运行中只重跑 archive 作业**，重新出包即使版本号相同也可能产生不同的字节。保存成功摘要里的提交、运行编号、四份清单的链接、大小和摘要。按第 8 节使用 `rollback-release` 时，填入要切换的站所对应的 `xm_mac_sha256`、`api_mac_sha256`，无需先让客户收到这版。
+
+#### 正常发布
+
+先把这一版的 tag 占在本次出包的 commit 上（见下面「触发时就占 tag」）→ 出 Windows 包（走 `release:build:unsigned` 的完整发布门禁，带私有加速线路）→ 出 macOS 双架构包（用已发布的那张签名证书，见 2.2）→ 出 Linux 的 x64 与 arm64 两个 deb（见下面「Linux 开关」）→ **先传安装包与 blockmap → 逐字节复核能从客户会用的地址下载下来 → 写好分批放量、核对客户读得到 → 最后才覆盖 `latest.yml` / `latest-mac.yml`（以及 Linux 的两份清单）** → 每个平台各跑一次 `update:verify-feed` → 在占好的 tag 上建 GitHub Release。
 
 这次选了 Windows 或 macOS，它的出包作业没有成功（失败、超时被取消都算），publish 作业就不跑，不会悄悄只发另一个平台、让这个平台的客户收不到这一版（#1090）。Linux 算不算数看下面的开关。
 
