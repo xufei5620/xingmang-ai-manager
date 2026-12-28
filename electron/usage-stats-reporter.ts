@@ -1,6 +1,8 @@
 import path from 'node:path'
+import { createPackagedProblemReports, type ProblemReports } from './bootstrap/problem-reports'
 import { readBoundedResponseText } from './bounded-response'
 import { isProxyConnectionFailure } from './network-failure'
+import { definitelyUnsent } from './problem-reports/sender'
 import {
   ensureSafeDataDirectory,
   readSafeUtf8File,
@@ -29,9 +31,11 @@ export interface UsageStatsReporterOptions {
   filePath: string
   /** 从同一份设置读出已开启的批次号。关闭、读失败或无法确认批次都返回 null。 */
   readBatch(): string | null
+  /** 与明细共用本地队列；次数只搭当天这一次请求。 */
+  problems?: ProblemReports
   /** 除计数以外的那些（版本、系统、装了哪些工具……）。只读手上现成的，不起新检测。 */
   collect(): Promise<UsageStatsSnapshot>
-  /** 只会拿两个固定地址来调，所以比 typeof fetch 窄。 */
+  /** 只访问现有的统计和错误报告地址。 */
   fetchImpl(url: string, init: RequestInit): Promise<Response>
   /** 仅系统代理没在听时，备用地址用现成的直连会话。 */
   fetchDirect?(url: string, init: RequestInit): Promise<Response>
@@ -121,18 +125,6 @@ function sameOrigin(url: string, origin: string): boolean {
   }
 }
 
-// Only failures known to precede transmission allow another route or a
-// retry. A timeout, reset, cancellation or generic fetch error may arrive
-// after the server has already counted this machine.
-function definitelyUnsent(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  const cause = error.cause ?? error
-  if (cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string') {
-    return /^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENETDOWN|UND_ERR_CONNECT_TIMEOUT)$/.test(cause.code)
-  }
-  return /^net::ERR_(NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|CONNECTION_REFUSED|ADDRESS_UNREACHABLE)$/.test(error.message)
-}
-
 async function deliver(
   pathName: string,
   options: UsageStatsReporterOptions,
@@ -191,6 +183,10 @@ function due(state: UsageStatsState, day: string): boolean {
 export function createUsageStatsReporter(options: UsageStatsReporterOptions): UsageStatsReporter {
   if (!path.isAbsolute(options.filePath)) throw new Error('匿名使用统计记录必须使用绝对路径。')
   const now = options.now ?? (() => new Date())
+  const problems = options.problems ?? createPackagedProblemReports({
+    directory: path.dirname(options.filePath), readBatch: options.readBatch, fetchImpl: options.fetchImpl, fetchDirect: options.fetchDirect, now,
+    onWarning: (reason) => options.onLocalFailure?.(new Error('问题报告处理失败：' + reason)),
+  })
   let cached: UsageStatsState | null = null
   let pending: UsageStatsState | null = null
   // Abort in-flight requests immediately. The persisted batch covers restarts.
@@ -252,13 +248,15 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     const previous = consent
     consent = new AbortController()
     previous.abort()
-    return serial(clearCounters).catch((error: unknown) => { options.onLocalFailure?.(error) })
+    const clearing = serial(clearCounters).catch((error: unknown) => { options.onLocalFailure?.(error) })
+    return Promise.all([clearing, problems?.discard()]).then(() => undefined)
   }
 
   function record(event: UsageStatsEvent): void {
     if (stopped) return
     const batch = options.readBatch()
     if (!batch) return
+    problems?.record(event)
     const { signal } = consent
     void serial(async () => {
       if (signal.aborted) return
@@ -278,6 +276,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     if (checking) return 'skipped'
     checking = true
     try {
+      problems?.retry()
       return await sendIfDue(consent.signal, batch)
     } catch (error) {
       options.onLocalFailure?.(error)
@@ -309,7 +308,17 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
       return { pathName, state, attempts }
     })
     if (!prepared) return current() ? 'skipped' : 'disabled'
-    const outcome = await deliver(prepared.pathName, options, signal, () => current() && usageStatsDay(now()) === day)
+    // A queue failure must not suppress the existing daily report. Once
+    // reserved, however, the optional counts follow their own consent too,
+    // including on the second route and while a response is in flight.
+    const counts = await problems?.prepareCounts(prepared.pathName).catch(() => {
+      options.onLocalFailure?.(new Error('问题计数暂时无法读取。'))
+      return null
+    })
+    const deliverySignal = counts ? AbortSignal.any([signal, counts.signal]) : signal
+    const outcome = await deliver(counts?.pathName ?? prepared.pathName, options, deliverySignal,
+      () => current() && usageStatsDay(now()) === day && (!counts || counts.current()))
+    await counts?.settle(outcome).catch(() => { options.onLocalFailure?.(new Error('问题计数回执保存失败。')) })
     if (outcome === 'unsent') {
       await serial(async () => {
         const state = await load()
@@ -342,6 +351,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     start() {
       if (running || stopped) return
       running = true
+      problems?.start()
       const batch = options.readBatch()
       if (!batch) void discard()
       else void serial(async () => {
@@ -353,11 +363,12 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     stop() {
       running = false
       stopped = true
+      problems?.stop()
       if (timer) clearTimeout(timer)
       timer = null
     },
     idle() {
-      return queue.then(() => undefined, () => undefined)
+      return Promise.all([queue, problems?.idle()]).then(() => undefined, () => undefined)
     },
   }
 }
