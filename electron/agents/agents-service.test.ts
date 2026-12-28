@@ -119,6 +119,31 @@ describe('agents service', () => {
     expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'installed' })
   })
 
+  it.each(['update', 'reinstall'] as const)('keeps the chosen task when a Codex %s download fails', async (action) => {
+    const observe = vi.fn()
+    const onInstallFinished = vi.fn()
+    const fixture = createFixture({
+      'cli:install': (_args, target) => {
+        target.send('cli:install-progress', { provider: 'codex', stage: 'download', percent: 10 })
+        throw new Error('read ECONNRESET')
+      },
+    }, undefined, { onInstallFailure: createInstallFailureObserver(observe), onInstallFinished })
+    fixture.scan.mockResolvedValue({
+      clis: { claude: cli(true), codex: cli(true, { updateAvailable: true, latestVersion: '1.1.0' }) },
+      desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'installed', version: '1.0.0', updateVersion: '1.1.0' })
+    expect(await fixture.service[action]({ toolId: 'codex' })).toMatchObject({ ok: true })
+    const task = action === 'update' ? 'update' : 'install'
+    await vi.waitFor(async () => expect(await fixture.statusOf('codex')).toMatchObject({ kind: 'failed', task }))
+    expect(onInstallFinished.mock.calls).toEqual([[{ name: 'Codex', task, succeeded: false }]])
+    expect(observe.mock.calls).toStrictEqual([[{
+      kind: 'install', target: 'codex', category: 'network', detail: { step: 'download', reason: 'interrupted' },
+      ...(action === 'update' ? { toolUpdate: true } : {}),
+    }]])
+  })
+
   it('installs, waits for the key to be written, then says it is done', async () => {
     const key = deferred<{ status: 'ready' }>()
     const fixture = createFixture({

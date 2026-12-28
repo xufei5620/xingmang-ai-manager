@@ -15,6 +15,7 @@ import {
   renameWithTransientRetry,
 } from './safe-local-data'
 import { isRecord } from './input-guards'
+import { isRecoveryUuid, parseStrictJson } from './recovery-inbox-v1'
 
 /** 工具线路要给客户看的状态（xm 三线路 5.1.5、C20，main.ts 从 tool-route-controller.ts 整理出来）。 */
 export interface RelayToolRouteStatus {
@@ -661,8 +662,46 @@ export function readAppSettings(
     ?? defaultAppSettings(homeDirectory)
 }
 
-function settingsContent(settings: AppSettings): string {
-  return `${JSON.stringify(parseSettingsValue(settings), null, 2)}\n`
+// Problem reporting requires a valid primary record. Never infer consent
+// from a backup, the default settings or a partially readable preference.
+function problemPreferences(content: string | null) {
+  if (!content) return null
+  const raw = parseStrictJson(Buffer.from(content), MAX_SETTINGS_BYTES)
+  if (!isRecord(raw) || raw.version !== 2 || raw.problemReportingNoticeShown !== true
+    || (raw.crashReporting !== undefined && typeof raw.crashReporting !== 'boolean')
+    || (raw.problemReportingBatch !== undefined && !isRecoveryUuid(raw.problemReportingBatch))) return null
+  return { enabled: parseSettingsValue(raw).crashReporting !== false, batch: raw.problemReportingBatch }
+}
+
+export function readProblemReportingBatch(filePath: string, usageBatch: string): string | null {
+  if (!isRecoveryUuid(usageBatch)) return null
+  const prefs = problemPreferences(readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES))
+  if (!prefs?.enabled) return null
+  return prefs.batch ? usageBatch + ':' + prefs.batch : usageBatch
+}
+
+function primaryText(filePath: string): string | null {
+  try {
+    return readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
+  } catch {
+    return null
+  }
+}
+
+function settingsContent(settings: AppSettings, current: string | null): string {
+  const next = parseSettingsValue(settings)
+  // Keep this local generation out of AppSettings (also returned over IPC).
+  // Revoke it in the same atomic replacement as the opt-out. A crash or a
+  // busy queue after that point must not revive the previous generation.
+  let previous
+  try {
+    previous = problemPreferences(current)
+  } catch {
+    // Do not restore the notice or the generation from a damaged primary.
+  }
+  if (!previous) return `${JSON.stringify(next, null, 2)}\n`
+  const problemReportingBatch = previous.enabled === (next.crashReporting !== false) ? previous.batch : randomUUID()
+  return `${JSON.stringify({ ...next, problemReportingNoticeShown: true, problemReportingBatch }, null, 2)}\n`
 }
 
 async function writeDurableUtf8(filePath: string, content: string): Promise<void> {
@@ -683,12 +722,12 @@ async function performAtomicSettingsWrite(
   filePath: string,
   settings: AppSettings,
   hooks: AppSettingsWriteHooks,
+  content = settingsContent(settings, primaryText(filePath)),
 ): Promise<void> {
   const directory = path.dirname(filePath)
   const temporaryPath = path.join(directory, `.${path.basename(filePath)}.${randomUUID()}.tmp`)
   const backupPath = `${filePath}.bak`
   const backupTemporaryPath = `${backupPath}.${randomUUID()}.tmp`
-  const content = settingsContent(settings)
 
   ensureSafeDataDirectory(directory, '应用设置目录')
   try {
@@ -728,14 +767,10 @@ async function writeSettingsIfChanged(
   settings: AppSettings,
   hooks: AppSettingsWriteHooks,
 ): Promise<boolean> {
-  let current: string | null = null
-  try {
-    current = readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
-  } catch {
-    // Unreadable primary: fall through and rewrite it from the effective record.
-  }
-  if (current === settingsContent(settings)) return false
-  await performAtomicSettingsWrite(filePath, settings, hooks)
+  const current = primaryText(filePath)
+  const content = settingsContent(settings, current)
+  if (current === content) return false
+  await performAtomicSettingsWrite(filePath, settings, hooks, content)
   return true
 }
 

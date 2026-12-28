@@ -48,12 +48,15 @@ interface InstallEvent {
   target: UsageInstallTarget
   category: UsageFailureCategory
   detail?: InstallDetail
+  /** 问题编号区分工具更新和安装，旧日报仍把两者合在安装里计数。 */
+  toolUpdate?: true
 }
 
 export type UsageStatsEvent =
   | InstallEvent
   | { kind: 'update'; step: UsageUpdateStep; category: UsageFailureCategory }
-  | { kind: 'hang'; hang: UsageHangKind }
+  // 意外退出的时间只供主进程判断，日报只计这一次退出。
+  | { kind: 'hang'; hang: UsageHangKind; exitTimes?: readonly number[] }
 
 /** 键是 usageEventKey 给的那几种，值是 1 到 usageCounterCap 的整数。 */
 export type UsageStatsCounters = Readonly<Record<string, number>>
@@ -585,14 +588,14 @@ const panelTargets: Readonly<Record<AgentToolId | 'dsh', UsageInstallTarget>> = 
   antigravity: 'antigravity', 'antigravity-desktop': 'antigravityDesktop',
 }
 
-export type InstallFailureObserver = (tool: string, error: unknown, progress?: string) => void
+export type InstallFailureObserver = (tool: string, error: unknown, progress?: string, task?: 'install' | 'update') => void
 
 export function createInstallFailureObserver(observe?: (operation: UsageOperation) => void): InstallFailureObserver {
-  return (tool, error, progress) => {
+  return (tool, error, progress, task) => {
     if (!observe || !Object.hasOwn(panelTargets, tool)) return
     try {
       const event = installEvent(panelTargets[tool as keyof typeof panelTargets], error, progress)
-      if (event) observe(event)
+      if (event) observe(task === 'update' ? { ...event, toolUpdate: true } : event)
     } catch {
       // 统计出错不能打断安装失败后的清理和提示。
     }

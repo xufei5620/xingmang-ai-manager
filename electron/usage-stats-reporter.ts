@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { createPackagedProblemReports, type ProblemReports } from './bootstrap/problem-reports'
 import { readBoundedResponseText } from './bounded-response'
+import type { ReportBudget } from './crash-reporter'
 import { isProxyConnectionFailure } from './network-failure'
 import { definitelyUnsent } from './problem-reports/sender'
 import {
@@ -33,6 +34,8 @@ export interface UsageStatsReporterOptions {
   readBatch(): string | null
   /** 与明细共用本地队列；次数只搭当天这一次请求。 */
   problems?: ProblemReports
+  budget?: ReportBudget
+  crashReportingEnabled?(): boolean
   /** 除计数以外的那些（版本、系统、装了哪些工具……）。只读手上现成的，不起新检测。 */
   collect(): Promise<UsageStatsSnapshot>
   /** 只访问现有的统计和错误报告地址。 */
@@ -185,6 +188,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
   const now = options.now ?? (() => new Date())
   const problems = options.problems ?? createPackagedProblemReports({
     directory: path.dirname(options.filePath), readBatch: options.readBatch, fetchImpl: options.fetchImpl, fetchDirect: options.fetchDirect, now,
+    budget: options.budget, crashReportingEnabled: options.crashReportingEnabled,
     onWarning: (reason) => options.onLocalFailure?.(new Error('问题报告处理失败：' + reason)),
   })
   let cached: UsageStatsState | null = null

@@ -1,12 +1,11 @@
 import path from 'node:path'
-import { onAppSettingsWritten } from '../app-settings'
+import { onAppSettingsWritten, readProblemReportingBatch } from '../app-settings'
 import { crashReportDsn, parseProblemReport, shouldReportCrashes } from '../crash-report'
-import { isRecord } from '../input-guards'
+import { createReportBudget, type ReportBudget } from '../crash-reporter'
 import { buildProblemCode, problemPlans } from '../problem-reports/codes'
 import { postProblemReport } from '../problem-reports/sender'
 import { createProblemStore, type DeliveryOutcome } from '../problem-reports/store'
 import type { ProblemIdentity, ProblemReport } from '../problem-reports/types'
-import { readSafeUtf8FileSync, removeSafeDataFile } from '../safe-local-data'
 import { shouldSendUsageStats, usageStatsDay, type UsageStatsEvent } from '../usage-stats'
 
 interface PackageMetadata {
@@ -19,6 +18,8 @@ interface PackageMetadata {
 interface ProblemHost {
   directory: string
   readBatch(): string | null
+  crashReportingEnabled?(): boolean
+  budget?: ReportBudget
   fetchImpl(url: string, init: RequestInit): Promise<Response>
   fetchDirect?(url: string, init: RequestInit): Promise<Response>
   now(): Date
@@ -62,7 +63,7 @@ export function createPackagedProblemReports(host: ProblemHost): ProblemReports 
 function identityFor(event: UsageStatsEvent): ProblemIdentity | null {
   if (event.kind === 'install') {
     if (!event.detail || event.target === 'opencode') return null
-    return { kind: 'install', target: event.target, step: event.detail.step, reason: event.detail.reason }
+    return { kind: event.toolUpdate ? 'toolUpdate' : 'install', target: event.target, step: event.detail.step, reason: event.detail.reason }
   }
   if (event.kind === 'update') return { kind: 'appUpdate', target: 'app', reason: 'unknown' }
   switch (event.hang) {
@@ -93,6 +94,7 @@ export function createProblemReports(options: ProblemOptions): ProblemReports | 
     || !shouldSendUsageStats({ ...policy, preference: undefined })) return
 
   const settings = path.join(directory, 'settings.json')
+  const budget = options.budget ?? createReportBudget()
   let stopped = false
   let clearing: Promise<void> | undefined
   let needsClear = false
@@ -107,13 +109,8 @@ export function createProblemReports(options: ProblemOptions): ProblemReports | 
     if (needsClear) return null
     try {
       const batch = options.readBatch()
-      if (!batch) return null
-      // readAppSettings may fall back to a backup or default to enabled.
-      // Only the explicit notice on the current, readable primary counts.
-      const raw = readSafeUtf8FileSync(settings, '应用设置文件', 1024 * 1024)
-      const prefs: unknown = raw && JSON.parse(raw)
-      return isRecord(prefs) && prefs.version === 2 && prefs.problemReportingNoticeShown === true
-        && (prefs.crashReporting === undefined || prefs.crashReporting === true) ? batch : null
+      if (!batch || options.crashReportingEnabled?.() === false) return null
+      return readProblemReportingBatch(settings, batch)
     } catch {
       options.onWarning?.('settings')
       return null
@@ -130,10 +127,10 @@ export function createProblemReports(options: ProblemOptions): ProblemReports | 
 
   // Network operations never hold the disk lock or delay the next save.
   async function drain(scope: NonNullable<ReturnType<typeof capture>>) {
-    while (scope.current()) {
+    while (budget.available() && scope.current()) {
       const slot = await store.reserveDetail()
       if (!slot) return
-      const outcome = await postProblemReport(slot.report, { ...options, ...scope })
+      const outcome = await postProblemReport(slot.report, { ...options, ...scope, budget })
       await slot.settle(outcome)
       if (outcome !== 'sent') {
         if (scope.current()) options.onWarning?.('send')
@@ -159,14 +156,20 @@ export function createProblemReports(options: ProblemOptions): ProblemReports | 
       if (!scope) return
       const finding = 'kind' in event ? findingFor(event) : event
       if (!finding) return
-      const report = parseProblemReport({
-        schema: 1, day: usageStatsDay(now()), version: metadata.version, os, count: 1,
-        code: finding.code, checks: finding.checks, changes: finding.changes,
-      })
-      if (!report) return
-      writes = writes.then(async () => {
-        if (scope.current() && await store.record(report) && scope.current()) retry()
-      }).catch(() => { options.onWarning?.('queue') })
+      const at = now()
+      const times = 'kind' in event && event.kind === 'hang' && event.hang === 'unexpectedExit' ? event.exitTimes : undefined
+      const days = times ? new Set(times.filter(time => Number.isSafeInteger(time) && time > 0 && time <= at.getTime())
+        .map(time => usageStatsDay(new Date(time)))) : [usageStatsDay(at)]
+      for (const day of days) {
+        const report = parseProblemReport({
+          schema: 1, day, version: metadata.version, os, count: 1,
+          code: finding.code, checks: finding.checks, changes: finding.changes,
+        })
+        if (!report) continue
+        writes = writes.then(async () => {
+          if (scope.current() && await store.record(report) && scope.current()) retry()
+        }).catch(() => { options.onWarning?.('queue') })
+      }
     } catch {
       options.onWarning?.('queue')
     }
@@ -191,10 +194,7 @@ export function createProblemReports(options: ProblemOptions): ProblemReports | 
     consent = new AbortController()
     revoked.abort()
     clearing = writes.then(async () => {
-      await Promise.all([
-        store.clear(),
-        removeSafeDataFile(path.join(directory, 'problem-baseline.json'), '问题自查基线'),
-      ])
+      await store.clear()
       needsClear = false
     }).catch(() => { options.onWarning?.('clear') }).finally(() => { clearing = undefined })
     writes = clearing

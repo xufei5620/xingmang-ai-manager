@@ -89,7 +89,7 @@ import { buildUnexpectedExitRelaunchArgs, describeUnexpectedExitError, recordUne
 import { clearDisplayCrashRecord, inspectDisplayLaunch, isDisplayCrash, pruneStaleDisplayCrashRecord, recordDisplayCrash, type DisplayLaunch } from './display-compat'
 import { ConfigBackupStore } from './backups'
 import { crashReportDist, crashReportDsn, crashReportEnvironmentName, crashReportRelease, crashReportSelfTestEnvironmentKey, shouldReportCrashes } from './crash-report'
-import { createCrashReporter } from './crash-reporter'
+import { createCrashReporter, createReportBudget } from './crash-reporter'
 import { collectRendererCallStack, mainHangReportInput, rendererHangReportInput, shouldReportHangsThisSession } from './hang-report'
 import { createMainHangWatchdog } from './main-hang-watchdog'
 import { classifyNetworkFailure } from './network-failure'
@@ -903,7 +903,9 @@ function crashReportingEnabled(): boolean {
  * can leave the machine is built and redacted by crash-report.ts; this only
  * supplies the runtime facts and answers "is the switch on".
  */
+const reportBudget = createReportBudget()
 const crashReporter = createCrashReporter({
+  budget: reportBudget,
   dsn: crashReportDsn,
   clientName: `xingmang-ai-manager/${appValue(() => app.getVersion(), '0.0.0')}`,
   runtime: {
@@ -1214,8 +1216,9 @@ if (!hasSingleInstanceLock) {
     })
     // 上次是不是意外退出的：读完就记成「说过了」，这次启动里一直挂在窗口能力上，界面据此说一句。
     let unexpectedExit: UnexpectedExitNotice | null = null
+    let exitTimes: readonly number[] = []
     try {
-      unexpectedExit = takeUnexpectedExitNotice(unexpectedExitRecordPath(managerDataDirectory), Date.now())
+      unexpectedExit = takeUnexpectedExitNotice(unexpectedExitRecordPath(managerDataDirectory), Date.now(), times => { exitTimes = times })
     } catch (error) {
       runtimeLog.exception('main', 'app.unexpected-exit.read-failed', error)
     }
@@ -2481,6 +2484,8 @@ if (!hasSingleInstanceLock) {
     }
     const usageStats = createUsageStatsReporter({
       filePath: path.join(managerDataDirectory, 'usage-stats.json'),
+      budget: reportBudget,
+      crashReportingEnabled,
       readBatch: readUsageBatch,
       collect: async () => {
         const siteId = accounts.getSiteId()
@@ -2513,7 +2518,7 @@ if (!hasSingleInstanceLock) {
       onLocalFailure: (error) => { runtimeLog.exception('usage-stats', 'local.failed', error) },
     })
     noteUsageEvent = (event) => { usageStats.record(event) }
-    if (unexpectedExit) usageStats.record({ kind: 'hang', hang: 'unexpectedExit' })
+    if (unexpectedExit) usageStats.record({ kind: 'hang', hang: 'unexpectedExit', exitTimes })
     usageStats.start()
     // 客户端版本上报（client-version-report.ts，yoyo 11-20 选的「软件主动报给控制台」）：登录着才报，每天最多一次
     // 站点、这个站的用户编号、版本、系统、芯片，给 console.solov.cc 的用户详情用。跟上面的匿名统计是两路，不受那个开关管。

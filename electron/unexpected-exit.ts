@@ -139,7 +139,11 @@ export function buildUnexpectedExitNotice(entries: readonly UnexpectedExitEntry[
  * 10 分钟内的几条给下一次数重开次数用。同步、先删后写：这时还没有别的代码会写这份
  * 记录，出事的那条追加也是同步的，不会插进这两步中间。
  */
-export function takeUnexpectedExitNotice(recordPath: string, now: number): UnexpectedExitNotice | null {
+export function takeUnexpectedExitNotice(
+  recordPath: string,
+  now: number,
+  onPendingTimes?: (times: readonly number[]) => void,
+): UnexpectedExitNotice | null {
   const content = readSafeUtf8FileSync(recordPath, fileLabel, maximumBytes)
   if (content === null) return null
   const entries = parseUnexpectedExitEntries(content, now)
@@ -149,5 +153,8 @@ export function takeUnexpectedExitNotice(recordPath: string, now: number): Unexp
     .map((entry) => ({ ...entry, notified: true }))
   removeSafeDataFileSync(recordPath, fileLabel)
   if (kept.length > 0) appendSafeUtf8FileSync(recordPath, serializeEntries(kept), fileLabel, { durable: true })
+  // The notice repeats already-shown entries and omits older pending ones.
+  // Only pass timestamps for newly acknowledged exits, never the error text.
+  if (notice) onPendingTimes?.(entries.filter(entry => !entry.notified).map(entry => entry.at))
   return notice
 }
