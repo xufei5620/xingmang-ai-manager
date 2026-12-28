@@ -120,6 +120,8 @@ export interface UpdateSnapshot {
   autoUpdateSupported?: boolean
   /** 装回了旧版或读不准退回记录。此时没提示新版不表示已是最新。 */
   pausedAfterRollback?: boolean
+  /** 换线路查到的包并非客户刚点的那一版。强制更新窗口也得等他再点。 */
+  needsDownloadConfirmation?: boolean
   /**
    * 这次启动是不是刚更新完、这一版随包带了哪些改动（installed-release.ts）。整个
    * 进程生命周期内不变：更新页要一直能看到「当前版本的更新内容」，而「已更新到」
@@ -390,7 +392,7 @@ export interface UpdaterRuntime {
    * process); returning nothing launches synchronously. A rejection is
    * reported as an install failure.
    */
-  prepareInstallQuit?: () => Promise<void> | void
+  prepareInstallQuit?: (manualUpgradeTarget?: string) => Promise<void> | void
   /** The installer did not start after prepareInstallQuit: the app keeps running. */
   installQuitAborted?: () => void
   /**
@@ -1173,10 +1175,11 @@ export function createUpdaterService(
   // 快照、下载、开机/退出/闲时安装共用这一项，免得界面在等人点击时却写着「正在后台下载」。
   const rollbackHold = rollbackFromVersion !== null || runtime.rollbackRecordUnreadable === true
   const pausedAfterRollback = () => rollbackHold && !minimumRequired && !isWithdrawn(runtime.currentVersion)
-  // electron-updater 会在检查时换掉下一次下载用的版本和地址。客户手动选过以后，
-  // 这一趟运行的后台检查只读服务状态，不能再拿新清单替掉那份选择。
+  // electron-updater 查清单会换掉下载地址。只要还有手动选择（含可重试的下载），
+  // 后台就只读服务状态。手动检查没找到版本、查失败或提议撤回时恢复查新。
   let manualUpdateRequested = false
-  const keepManualUpdate = () => manualUpdateRequested && pausedAfterRollback()
+  const keepManualUpdate = () => manualUpdateRequested && (pausedAfterRollback()
+    || (snapshot.needsDownloadConfirmation === true && !isUpdateBelowRequiredVersion(snapshot)))
   const autoUpdateSupported = () => channelAllowsAutoUpdate && !pausedAfterRollback()
   const autoDownload = (): boolean => {
     if (!autoUpdateSupported()) return false
@@ -1239,7 +1242,7 @@ export function createUpdaterService(
   let minimumFollowUpPromise: Promise<void> | null = null
   // 安装包在直连那份上没下成、换回默认更新地址以后的那一次重查（见 downloadOnFallbackFeed）；version 是
   // 在下的那一版。没在重查时为 null。
-  let feedRecheck: { version: string | null } | null = null
+  let feedRecheck: { version: string | null; keepVersion: boolean } | null = null
   // 后台下载没下成以后的补试（见 scheduleDownloadRetry）：version 是这一串补试在下的版本，attempts 是
   // 已经排过几次。换了版本从头数，下好了清掉。
   let downloadRetry: { version: string; attempts: number } | null = null
@@ -1360,6 +1363,9 @@ export function createUpdaterService(
     // 空间缺口同理：它只描述「这个版本摆着、这一轮没下」，阶段一离开 available
     // （开始下、重新检查、出错、被撤回）就不再成立。
     const phase = patch.phase ?? snapshot.phase
+    if (patch.phase === 'idle' || patch.phase === 'not-available' || (patch.phase === 'error' && failedStep === 'check')) {
+      manualUpdateRequested = false
+    }
     const diskShortfall = phase !== 'available'
       ? null
       : patch.diskShortfall !== undefined ? patch.diskShortfall : snapshot.diskShortfall ?? null
@@ -1386,6 +1392,7 @@ export function createUpdaterService(
       rollback: merged.rollback === true,
     })
     snapshot = { ...merged, requiredVersion, autoUpdateSupported: autoUpdateSupported(), pausedAfterRollback: pausedAfterRollback() }
+    if (phase !== 'available') delete snapshot.needsDownloadConfirmation
     if (refreshingDownloaded && phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) {
       snapshot.checkingMinimumVersion = true
     } else {
@@ -1521,7 +1528,8 @@ export function createUpdaterService(
     if (
       !installRequest
       && isWithdrawn(snapshot.availableVersion)
-      && (snapshot.phase === 'available' || snapshot.phase === 'downloaded' || snapshot.phase === 'cancelled')
+      && (snapshot.phase === 'available' || snapshot.phase === 'downloaded' || snapshot.phase === 'cancelled'
+        || (manualUpdateRequested && snapshot.phase === 'error' && snapshot.failedStep === 'download'))
     ) withdrawOffer()
     // 最低版本是软件开着时才定下的：上一次检查可能已经说过「没有新版本」或拿着不够格的候选/已下包，
     // 刚变成「必须更新」时按定时检查的规则补查：查完自动更新还开着就接着下，免得再等三小时。
@@ -1631,7 +1639,10 @@ export function createUpdaterService(
     emit({ error: null })
     let preparation: Promise<void> | void
     try {
-      preparation = runtime.prepareInstallQuit?.()
+      // 记录读不准时，只有客户确认安装才留下目标版本。紧急更新走自动安装时不算。
+      const manualTarget = runtime.rollbackRecordUnreadable && (manualUpdateRequested || !autoDownload())
+        ? snapshot.availableVersion : null
+      preparation = runtime.prepareInstallQuit?.(manualTarget ?? undefined)
     } catch (error) {
       reportInstallFailure(error)
       return false
@@ -1974,7 +1985,13 @@ export function createUpdaterService(
       emit({ phase: 'checking', progress: null, error: null })
     },
     'update-not-available': (info) => {
-      if (ignoreBackgroundOffer() || probingDownloaded() || hideRollbackOffer(info) || blockIncompatibleMacUpdate(info)) return
+      if (ignoreBackgroundOffer() || probingDownloaded()) return
+      // 状态文件刚撤回手里的选择，这一轮就查替代版本。清单仍指向被撤的包时保持收回状态。
+      if (checkMode === 'automatic' && pausedAfterRollback() && isWithdrawn(info.version)) {
+        withdrawOffer()
+        return
+      }
+      if (hideRollbackOffer(info) || blockIncompatibleMacUpdate(info)) return
       lastOfferedInfo = null
       applyInfo('not-available', info)
     },
@@ -2005,11 +2022,16 @@ export function createUpdaterService(
       if (intelMac) Object.assign(info, buildIntelMacUpdateInfo(info))
       offeredPackageBytes = resolveUpdatePackageBytes(info)
       lastOfferedInfo = info
+      // 第一条线路有时先报错，重试成功后仍应保留手动找到的版本。
+      if (checkMode === 'manual') manualUpdateRequested = true
       // 换地址重查时阶段留在「正在下载」，接着就下：闪回「有新版本」的那一下，「必须更新」那道门和
       // 自动更新都会当成还没开始下，再起一次下载。
       // 退回后，客户点了下载只同意这一版，备用线路换成更新的版本也等他确认。
-      const resume = feedRecheck && (!pausedAfterRollback() || feedRecheck.version === info.version)
-      applyInfo(resume ? 'downloading' : 'available', info, { diskShortfall: null })
+      const confirm = feedRecheck?.keepVersion && feedRecheck.version !== info.version
+      const resume = feedRecheck && !confirm && (feedRecheck.version === info.version || !pausedAfterRollback())
+      applyInfo(resume ? 'downloading' : 'available', info, {
+        diskShortfall: null, ...(confirm ? { needsDownloadConfirmation: true } : {}),
+      })
     },
     'update-downloaded': (event) => {
       if (pausedAfterRollback() && (snapshot.phase !== 'downloading' || snapshot.availableVersion !== event.version)) return
@@ -2264,8 +2286,7 @@ export function createUpdaterService(
       await inFlightCheck.promise
       if (disposed) return cloneSnapshot(snapshot)
     }
-    if (options.manual) manualUpdateRequested = true
-    else if (keepManualUpdate()) return cloneSnapshot(snapshot)
+    if (!options.manual && keepManualUpdate()) return cloneSnapshot(snapshot)
     if (rollbackHold && downloadInFlight && snapshot.phase !== 'downloaded') return cloneSnapshot(snapshot)
     // 手动检查也能找替代包，沿用定时复查对安装交接和 Mac 已接手包的保护。
     // Linux system-installer 在旧候选下 requiredVersion 为 null，也须沿用 downloadedBelowMinimum 进入复查，避免丢掉检查入口。
@@ -2279,6 +2300,7 @@ export function createUpdaterService(
       // failed install would lock out update checks for the whole session.
       || (snapshot.phase === 'downloaded' && !snapshot.error)
     ) return cloneSnapshot(snapshot)
+    if (options.manual) manualUpdateRequested = true
     const thisCheck = ++latestCheck
     const beforeCheck = snapshot
     const stillCurrent = () => !disposed && thisCheck === latestCheck && (options.manual === true || !keepManualUpdate())
@@ -2552,23 +2574,24 @@ export function createUpdaterService(
   // （AppUpdater 把它和清单一起记在 updateInfoAndProvider 里），光换地址不重查，再下还是去直连那份。
   // 这是最后一次自动重下，和换直连那次一样按 updateDownloadRetryStallMs 多等一会儿才算停住。
   // 返回 true＝下好了；false＝重查以后这一版不再可下（那份上没有新版本了），照重查的结果摆着。
-  async function downloadOnFallbackFeed(fullPackage: boolean, stopIfHeld: () => boolean): Promise<boolean> {
+  async function downloadOnFallbackFeed(fullPackage: boolean, keepVersion: boolean, stopIfHeld: () => boolean): Promise<boolean> {
     progressSamples = []
     emit({ phase: 'downloading', error: null, progress: null })
-    feedRecheck = { version: snapshot.availableVersion }
+    feedRecheck = { version: snapshot.availableVersion, keepVersion }
+    lastOfferedInfo = null
     try {
       await checkWatched()
     } finally {
       feedRecheck = null
     }
     if (disposed || currentPhase() !== 'downloading' || stopIfHeld()) return false
+    if (!lastOfferedInfo) throw new Error('备用线路未能查到更新信息，请重试。')
     await downloadWatched(fullPackage, updateDownloadRetryStallMs)
     return true
   }
 
   const download = async (mode: 'manual' | 'automatic', options: UpdateDownloadOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
-    if (mode === 'manual') manualUpdateRequested = true
     const matchingDownload = downloadInFlight
     if (
       matchingDownload
@@ -2579,13 +2602,15 @@ export function createUpdaterService(
     }
     if (snapshot.phase === 'downloading') return cloneSnapshot(snapshot)
     if (snapshot.phase !== 'available') throw new Error('当前没有可下载的新版本')
+    if (mode === 'manual') manualUpdateRequested = true
+    const keepVersion = mode === 'manual' && rollbackHold
     const targetVersion = snapshot.availableVersion
     // 量盘、换代理或换更新地址期间，最低版本要求或本机撤回可能已解除。
     // error 事件会清空原提议，换地址又可能查到新提议。每次真正下载前按这次要下的版本重新判断。
     const initialOffer = lastOfferedInfo
     const stopIfHeld = () => {
       if (disposed) return true
-      if (mode === 'manual' && rollbackHold) {
+      if (keepVersion) {
         if (snapshot.availableVersion !== targetVersion) return true
         if (!isWithdrawn(targetVersion)) return false
         withdrawOffer()
@@ -2623,6 +2648,8 @@ export function createUpdaterService(
       progressSamples = []
       verifiedPackage = null
       downloadedPackageBytes = null
+      // 紧急更新可能在手动检查后接手。只有这次真正发起下载的选择才能留给安装阶段。
+      manualUpdateRequested = mode === 'manual'
       const startedAt = Date.now()
       const receivedAtStart = readReceivedBytes()
       emit({ phase: 'downloading', progress: null, error: null })
@@ -2666,7 +2693,7 @@ export function createUpdaterService(
           const fullPackage = failure instanceof UpdateDownloadStalled
           const proxyFailed = retry && !stall
           let downloaded = false
-          const run = async () => { downloaded = await downloadOnFallbackFeed(fullPackage, stopIfHeld) }
+          const run = async () => { downloaded = await downloadOnFallbackFeed(fullPackage, keepVersion, stopIfHeld) }
           try {
             if (proxyFailed) await retryOffProxy(run)
             else await run()
@@ -2758,7 +2785,7 @@ export function createUpdaterService(
   }
 
   async function autoDownloadCandidate(allowFollowUp: boolean, developmentDeferred = false): Promise<UpdateSnapshot> {
-    if (currentPhase() !== 'available' || !autoDownload()) return cloneSnapshot(snapshot)
+    if (currentPhase() !== 'available' || snapshot.needsDownloadConfirmation || !autoDownload()) return cloneSnapshot(snapshot)
     if (isUpdateBelowRequiredVersion(snapshot)) {
       if (allowFollowUp && takeMinimumFollowUp(effectiveMinimum())) {
         return scheduledCheckInternal(false)

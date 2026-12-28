@@ -17,10 +17,12 @@
  * 历史版每次都会重写整份 last-run-version.json。退回来源必须单独存，
  * 否则在两个版本之间切换一次，自动更新就会把刚退掉的版本装回来。
  */
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isRecord } from './input-guards'
-import { ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
+import { resolveRelocatedPath } from './relocated-folders'
+import { assertSafeDataFile, ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8FileSync, removeSafeDataFile, removeSafeDataFileSync, renameWithTransientRetrySync, SafeDataReadLimitError, writeAtomicSafeUtf8File } from './safe-local-data'
 import type { InstalledRelease } from './updater'
 import { compareVersionsBy, parseInstalledReleaseVersion } from './versions'
 
@@ -33,6 +35,8 @@ const MAX_NOTES = 60
 const MAX_NOTE_LENGTH = 1000
 const storeLabel = '上次运行版本记录'
 const rollbackLabel = '退回前版本记录'
+const upgradeLabel = '手动更新记录'
+const upgradeFile = 'manual-upgrade.json'
 const MAX_STORE_BYTES = 4 * 1024
 
 /** a 比 b 新返回正数；任一边不是 x.y.z 返回 null。 */
@@ -123,29 +127,87 @@ export interface LastRunVersionStore {
   write(version: string): Promise<void>
 }
 
+// 下载完成和请求安装都不能证明装好了。只在确认安装时留下起点和目标，
+// 下次启动必须真的跑在这个更高的版本上，才有依据重建损坏的记录。
+export async function rememberManualUpgrade(directory: string, fromVersion: string, target: string): Promise<void> {
+  const targetVersion = target.replace(/^v/, '')
+  if ((compareReleaseVersions(targetVersion, fromVersion) ?? 0) <= 0) return
+  ensureSafeDataDirectory(directory, upgradeLabel)
+  const record = { version: 1, fromVersion, targetVersion }
+  await writeAtomicSafeUtf8File(path.join(directory, upgradeFile), `${JSON.stringify(record)}\n`, upgradeLabel)
+}
+
+type VersionField = 'lastRunVersion' | 'rollbackFromVersion'
+
+interface VersionRecord {
+  version: string | null
+  // 读不到不等于读坏。被占用、有链接或来自新版的记录，即使手动升级也不能动。
+  state: 'ok' | 'damaged' | 'unavailable'
+}
+
+function readVersion(filePath: string, label: string, field: VersionField): VersionRecord {
+  const damaged: VersionRecord = { version: null, state: 'damaged' }
+  const unavailable: VersionRecord = { version: null, state: 'unavailable' }
+  try {
+    const content = readSafeUtf8FileSync(filePath, label, MAX_STORE_BYTES)
+    // Windows 在上级是文件时也会报找不到路径，只有确认不存在才能按首次运行处理。
+    if (content === null) return localPathPresentSync(filePath) ? unavailable : { version: null, state: 'ok' }
+    const value: unknown = JSON.parse(content)
+    if (!isRecord(value)) return damaged
+    if (typeof value.version === 'number' && value.version > 1) return unavailable
+    const version = value[field]
+    return value.version === 1 && typeof version === 'string' && parseInstalledReleaseVersion(version)
+      ? { version, state: 'ok' } : damaged
+  } catch (error) {
+    return error instanceof SyntaxError || error instanceof SafeDataReadLimitError ? damaged : unavailable
+  }
+}
+
+function preserveDamagedVersion(filePath: string, label: string, field: VersionField): void {
+  const source = resolveRelocatedPath(filePath)
+  const backup = `${source}.corrupt-${randomUUID()}.bak`
+  renameWithTransientRetrySync(source, backup, () => {
+    if (resolveRelocatedPath(filePath) !== source || !assertSafeDataFile(source, label)
+      || assertSafeDataFile(backup, label) || readVersion(source, label, field).state !== 'damaged') {
+      throw new Error(`${label}已变化，已停止备份。`)
+    }
+  })
+}
+
 export function createLastRunVersionStore(options: { filePath: string }): LastRunVersionStore {
   if (!path.isAbsolute(options.filePath)) throw new Error('上次运行版本记录必须使用绝对路径。')
   const directory = path.dirname(options.filePath)
   const rollbackPath = path.join(directory, 'rollback-from-version.json')
-  function readVersion(filePath: string, label: string, field: 'lastRunVersion' | 'rollbackFromVersion') {
-    const unreadable = { version: null, unreadable: true }
+  const upgradePath = path.join(directory, upgradeFile)
+  const readLastRun = () => readVersion(options.filePath, storeLabel, 'lastRunVersion')
+  function recoverManualUpgrade(currentVersion: string, lastRun: VersionRecord, source: VersionRecord): boolean {
+    if (!localPathPresentSync(upgradePath)) return false
     try {
-      const content = readSafeUtf8FileSync(filePath, label, MAX_STORE_BYTES)
-      // Windows 在上级是文件时也会报找不到路径，只有确认不存在才能按首次运行处理。
-      if (content === null) return { version: null, unreadable: localPathPresentSync(filePath) }
-      const value: unknown = JSON.parse(content)
-      if (!isRecord(value) || value.version !== 1) return unreadable
-      const version = value[field]
-      return typeof version === 'string' && parseInstalledReleaseVersion(version) ? { version, unreadable: false } : unreadable
+      const content = readSafeUtf8FileSync(upgradePath, upgradeLabel, MAX_STORE_BYTES)
+      if (!content) return false
+      const record: unknown = JSON.parse(content)
+      if (!isRecord(record) || record.version !== 1 || typeof record.fromVersion !== 'string') return false
+      const upgraded = record.targetVersion === currentVersion && (compareReleaseVersions(currentVersion, record.fromVersion) ?? 0) > 0
+      if (upgraded) {
+        if (lastRun.state === 'unavailable' || source.state === 'unavailable') return false
+        if (lastRun.state === 'damaged') preserveDamagedVersion(options.filePath, storeLabel, 'lastRunVersion')
+        if (source.state === 'damaged') preserveDamagedVersion(rollbackPath, rollbackLabel, 'rollbackFromVersion')
+      }
+      // 安装没成功也要作废，免得以后碰巧装到同一版时把旧请求当成新的。
+      removeSafeDataFileSync(upgradePath, upgradeLabel)
+      return upgraded
     } catch {
-      return unreadable
+      // 文件被占用或备份失败时不覆盖原件，保留这次更新的依据供下次启动重试。
+      return false
     }
   }
-  const readLastRun = () => readVersion(options.filePath, storeLabel, 'lastRunVersion')
   function readForLaunch(currentVersion: string): LaunchVersions {
-    const { version: recordedVersion, unreadable: lastRunUnreadable } = readLastRun()
-    const { version: storedSource, unreadable: sourceUnreadable } = readVersion(rollbackPath, rollbackLabel, 'rollbackFromVersion')
-    const rollbackRecordUnreadable = lastRunUnreadable || sourceUnreadable
+    const lastRun = readLastRun()
+    const source = readVersion(rollbackPath, rollbackLabel, 'rollbackFromVersion')
+    const recordedVersion = lastRun.version
+    const storedSource = source.version
+    const recovered = recoverManualUpgrade(currentVersion, lastRun, source)
+    const rollbackRecordUnreadable = !recovered && (lastRun.state !== 'ok' || source.state !== 'ok')
     // 连退两次也保留较高的那一版；真正运行到它或更高版本时才恢复普通更新。
     let rollbackFromVersion: string | null = null
     for (const version of [recordedVersion, storedSource]) {
@@ -153,7 +215,7 @@ export function createLastRunVersionStore(options: { filePath: string }): LastRu
     }
     async function persist(): Promise<void> {
       if (!parseInstalledReleaseVersion(currentVersion)) throw new Error('版本号格式无效。')
-      if (rollbackRecordUnreadable) throw new Error(`${lastRunUnreadable ? storeLabel : rollbackLabel}无法读取，已保留原记录。`)
+      if (rollbackRecordUnreadable) throw new Error(`${lastRun.state !== 'ok' ? storeLabel : rollbackLabel}无法读取，已保留原记录。`)
       if (recordedVersion === currentVersion && storedSource === rollbackFromVersion) return
       ensureSafeDataDirectory(directory, storeLabel)
       // 两份各自原子替换。退回时，先保存来源，失败就不覆盖唯一证据。

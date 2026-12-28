@@ -9,6 +9,7 @@ import {
   hasPriorRunRecord,
   parseBundledReleaseNotes,
   readBundledReleaseNotes,
+  rememberManualUpgrade,
   resolveInstalledRelease,
 } from './installed-release'
 
@@ -263,6 +264,91 @@ describe('installed release', () => {
     expect(fs.readFileSync(filePath, 'utf8')).toBe(content)
     expect(fs.readFileSync(source, 'utf8')).toBe(rollback)
     expect(store.readForLaunch('1.0.1').rollbackRecordUnreadable).toBe(true)
+  })
+
+  it.each(['0.2.28', '0.2.27', '1.0.2'])('does not reuse a manual attempt if the next launch is %s instead of the target', async (version) => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    fs.writeFileSync(filePath, 'incomplete')
+    await rememberManualUpgrade(directory, '0.2.28', '1.0.1')
+    const store = createLastRunVersionStore({ filePath })
+    await expect(store.readForLaunch(version).persist()).rejects.toThrow()
+    expect(store.readForLaunch('1.0.1').rollbackRecordUnreadable).toBe(true)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('incomplete')
+  })
+
+  it('keeps the original bytes and the hold if the damage cannot be backed up', async () => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    const store = createLastRunVersionStore({ filePath })
+    fs.writeFileSync(filePath, 'truncated')
+    await rememberManualUpgrade(directory, '0.2.28', 'v1.0.1')
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('disk failure') })
+    const failed = store.readForLaunch('1.0.1')
+    rename.mockRestore()
+    expect(failed.rollbackRecordUnreadable).toBe(true)
+    await expect(failed.persist()).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('truncated')
+    const next = store.readForLaunch('1.0.1')
+    expect(next.rollbackRecordUnreadable).toBe(false)
+    await next.persist()
+    expect(store.read()).toBe('1.0.1')
+    fs.writeFileSync(filePath, 'new damage')
+    expect(store.readForLaunch('1.0.1').rollbackRecordUnreadable).toBe(true)
+  })
+
+  it('never repairs from malformed or non-increasing manual upgrade evidence', async () => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    const marker = path.join(directory, 'manual-upgrade.json')
+    const store = createLastRunVersionStore({ filePath })
+    fs.writeFileSync(filePath, 'incomplete')
+    fc.assert(fc.property(fc.oneof(fc.uint8Array(), fc.constantFrom('0.2.28', '1.0.1', '0.2.27-rc.1')), (input) => {
+      const record = typeof input === 'string'
+        ? JSON.stringify({ version: 1, fromVersion: input, targetVersion: '0.2.28' }) : input
+      fs.writeFileSync(marker, record)
+      expect(store.readForLaunch('0.2.28').rollbackRecordUnreadable).toBe(true)
+      expect(fs.readFileSync(filePath, 'utf8')).toBe('incomplete')
+    }))
+  })
+
+  it('retains a higher known rollback source while repairing an unreadable last run', async () => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    const source = path.join(directory, 'rollback-from-version.json')
+    fs.writeFileSync(filePath, 'bad')
+    const rollback = JSON.stringify({ version: 1, rollbackFromVersion: '1.0.10' })
+    fs.writeFileSync(source, rollback)
+    await rememberManualUpgrade(directory, '0.2.28', '1.0.1')
+    const launch = createLastRunVersionStore({ filePath }).readForLaunch('1.0.1')
+    expect(launch).toMatchObject({ rollbackRecordUnreadable: false, rollbackFromVersion: '1.0.10' })
+    await launch.persist()
+    expect(fs.readFileSync(source, 'utf8')).toBe(rollback)
+  })
+
+  it('never moves an inaccessible record even after a manual upgrade, then retries when readable', async () => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    const source = path.join(directory, 'rollback-from-version.json')
+    fs.writeFileSync(filePath, 'unfinished')
+    fs.writeFileSync(source, 'broken')
+    await rememberManualUpgrade(directory, '0.2.28', '1.0.1')
+    const store = createLastRunVersionStore({ filePath })
+    const openSync = fs.openSync
+    const lock = vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
+      if (target === source) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      return openSync(target, flags, mode)
+    })
+    const launch = store.readForLaunch('1.0.1')
+    lock.mockRestore()
+    expect(launch.rollbackRecordUnreadable).toBe(true)
+    await expect(launch.persist()).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('unfinished')
+    expect(fs.readFileSync(source, 'utf8')).toBe('broken')
+    const retry = store.readForLaunch('1.0.1')
+    await retry.persist()
+    expect(store.read()).toBe('1.0.1')
+    expect(fs.readdirSync(directory).filter((name) => name.includes('.corrupt-'))).toHaveLength(2)
   })
 
   it('refuses to overwrite a malformed rollback source even if the last run looks like a rollback', async () => {

@@ -9,7 +9,7 @@ import { previousAutoInstallFailureMessage, resolvePreviousAutoInstallFailure, t
 import { createCliModelHintsStore } from '../cli-model-hints-store'
 import { runWithTrustedWindowsProcessEnvironment, trustedCommandEnvironment } from '../command-runner'
 import { readDiskSpace, tightestDiskSpace, updateDownloadProbeTargets } from '../disk-space'
-import type { InstalledRelease } from '../installed-release'
+import { rememberManualUpgrade, type InstalledRelease } from '../installed-release'
 import type { PackageSite } from '../package-site'
 import { platformCapabilitiesFor } from '../platform-capabilities'
 import { openWithSystemInstaller, readLinuxPackageType, resolveLinuxInstallMethod, resolveRootControlledExecutable, resolveSystemPackageOpener, systemInstallerEnvironment } from '../linux-deb-update'
@@ -346,7 +346,12 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       installEnvironmentGuard: process.platform === 'win32'
         ? (launch) => runWithTrustedWindowsProcessEnvironment(launch)
         : undefined,
-      prepareInstallQuit: () => updateQuitHandoff()?.prepare(),
+      prepareInstallQuit: (manualTarget) => {
+        const ready = updateQuitHandoff()?.prepare()
+        if (!manualTarget) return ready
+        return Promise.resolve(ready).then(() => rememberManualUpgrade(managerDataDirectory, app.getVersion(), manualTarget)
+          .catch((cause: unknown) => runtimeLog.exception('updater', 'install.manual.record-failed', cause)))
+      },
       installQuitAborted: () => { updateQuitHandoff()?.abort() },
       reportBackgroundError: (error) => runtimeLog.exception('updater', 'download.background.failed', error),
       retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,
