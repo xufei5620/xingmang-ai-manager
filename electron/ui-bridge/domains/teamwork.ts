@@ -72,7 +72,14 @@ export const teamworkDomain = defineUiDomain<TeamworkDomainService>()({
         }
       },
     },
-    regeneratePlan: { log: 'normal', input: parseTarget },
+    regeneratePlan: {
+      log: 'normal',
+      input(value) {
+        const input = requirePlainObject(value, ['teamworkId', 'revision', 'coordinatorProviderId'], label)
+        const target = readTarget(input)
+        return input.coordinatorProviderId === undefined ? target : { ...target, coordinatorProviderId: requireProviderId(input.coordinatorProviderId) }
+      },
+    },
     getByConversation: {
       log: 'quiet-success',
       input: (value) => ({ conversationId: requireIdentifier(requirePlainObject(value, ['conversationId'], label).conversationId, '对话编号') }),

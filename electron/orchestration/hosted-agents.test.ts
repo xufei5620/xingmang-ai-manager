@@ -178,6 +178,13 @@ describe('teamwork over the hosted chats', () => {
     expect(classifyChatFailure('INSUFFICIENT_BALANCE', true)).toBe('insufficient-balance')
   })
 
+  it('distinguishes a refused model from an unreachable provider or an empty balance', () => {
+    expect(classifyChatFailure('MODEL_TEMPORARILY_UNAVAILABLE', true)).toBe('model-unavailable')
+    expect(classifyChatFailure('MODEL_UNAVAILABLE', true)).toBe('model-unavailable')
+    expect(classifyChatFailure('PROVIDER_UNAVAILABLE', true)).toBe('no-available-account')
+    expect(classifyChatFailure('INSUFFICIENT_BALANCE', false)).toBe('insufficient-balance')
+  })
+
   it('keeps a Codex conversation in use separate from both network and unknown failures', () => {
     expect(classifyChatFailure('CONVERSATION_IN_USE', true)).toBe('conversation-in-use')
     expect(classifyChatFailure('CONVERSATION_IN_USE', false)).toBe('conversation-in-use')

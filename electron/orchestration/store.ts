@@ -56,7 +56,9 @@ function isStoredTeamwork(value: unknown): value is StoredTeamwork {
     && hasLists(value, ['providers', 'tasks', 'rounds', 'requestIds', 'entries', 'summary'])
     && (value.tasks as unknown[]).every(isStoredTask) && (value.entries as unknown[]).every(isRecord) && isTextList(value.summary) && isTextList(value.requestIds)
     && (value.providers as unknown[]).every((item) => isRecord(item) && hasTexts(item, ['providerId', 'displayName', 'billingSource']))
-    && (value.rounds as unknown[]).every((item) => isRecord(item) && hasTexts(item, ['roundId', 'purpose', 'providerId']) && roundStates.includes(String(item.state)))
+    && (value.rounds as unknown[]).every((item) => isRecord(item) && hasTexts(item, ['roundId', 'purpose', 'providerId']) && roundStates.includes(String(item.state))
+      && (item.requestSent === undefined || typeof item.requestSent === 'boolean')
+      && (item.coordinatorRejected === undefined || typeof item.coordinatorRejected === 'boolean'))
 }
 
 /** 每组分工一个文件，按站点和账号分开放。 */

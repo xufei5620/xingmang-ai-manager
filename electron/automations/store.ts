@@ -102,7 +102,7 @@ const runStatuses: ReadonlySet<string> = new Set<StoredRunStatus>([
   'paused', 'unconfirmed', 'skipped',
 ])
 const failureReasons: ReadonlySet<string> = new Set<AutomationFailureReason>([
-  'network', 'insufficient-balance', 'ai-unavailable', 'ai-busy', 'tool-exited', 'folder-unavailable',
+  'network', 'insufficient-balance', 'model-unavailable', 'ai-unavailable', 'ai-busy', 'tool-exited', 'folder-unavailable',
   'app-restarted', 'account-switched', 'conversation-in-use', 'other',
 ])
 const changeActions: ReadonlySet<string> = new Set<AutomationPendingChange['action']>(['create', 'modify', 'delete', 'move', 'several'])

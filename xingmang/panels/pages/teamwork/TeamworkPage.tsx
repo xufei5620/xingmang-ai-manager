@@ -10,6 +10,7 @@ import { readReducedMotion } from '../../ui/reduced-motion'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { EmptyResult, FileChangeList } from './FileChanges'
 import { PlanCard, type PlanActions } from './PlanCard'
+import { PlanFailureCard, type PlanRetryActions } from './PlanFailureCard'
 import { TaskDetail, type TaskActions } from './TaskDetail'
 import { describeProgress, findPrimaryTask, findProvider } from './task-state'
 import { TeamworkGraph } from './TeamworkGraph'
@@ -17,7 +18,7 @@ import { CompletedSummary, CoordinatorRow, CustomerBubble, RequestCard, Teamwork
 import type { Teamwork, TeamworkTab } from './types'
 import './teamwork.css'
 
-export interface TeamworkPageProps extends PlanActions, TaskActions, Omit<LogActions, 'onOpenTask'> {
+export interface TeamworkPageProps extends PlanActions, PlanRetryActions, TaskActions, Omit<LogActions, 'onOpenTask'> {
   teamwork: Teamwork
   tab: TeamworkTab
   selectedTaskId?: string
@@ -31,8 +32,8 @@ export interface TeamworkPageProps extends PlanActions, TaskActions, Omit<LogAct
   onSelectTask(taskId: string | undefined): void
   onOpenChange(changeId: string): void
   onResume(): void
-  /** 清单没列出来时再试一次。会再发一次请求，只能由客户点。 */
-  onPlanAgain(): void
+  /** 另一份清单不能沿用这里还没确认的选择。 */
+  planAttempt?: string
   /** 没给的不显示。 */
   onOpenInTool?(): void
   onContinueInTerminal?(): void
@@ -152,7 +153,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
                 <CustomerBubble>{teamwork.request}</CustomerBubble>
                 <CoordinatorRow provider={coordinator}>
                   {teamwork.phase === 'planning' && <span className="teamwork-thinking" role="status">正在拆分任务</span>}
-                  {teamwork.phase === 'plan-failed' && <><div className="teamwork-text">未能生成任务清单。</div><div className="teamwork-summary-actions"><Button onClick={props.onPlanAgain}>重新生成</Button></div></>}
+                  {teamwork.phase === 'plan-failed' && <PlanFailureCard key={props.planAttempt} {...props} />}
                   {teamwork.phase === 'awaiting-start' && <><TraceRow icon="folder-open" text={`已查看 ${teamwork.folderLabel}`} detail={teamwork.folderContents} /><PlanCard {...props} /></>}
                 </CoordinatorRow>
                 <TeamworkEntries teamwork={teamwork} onOpenTask={openTask} />

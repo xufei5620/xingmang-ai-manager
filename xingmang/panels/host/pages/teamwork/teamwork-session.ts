@@ -8,6 +8,7 @@ export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
 
 export interface TeamworkSessionState {
   readonly status: 'loading' | 'failed' | 'missing' | 'ready'
+  readonly planPending: boolean
   readonly snapshot: TeamworkSnapshot | null
   readonly rollback: TaskRollbackSnapshot | null
   /** 打开撤销那张清单时定下的，照它撤，撤的就是客户看到的那几个。 */
@@ -24,7 +25,7 @@ export type TeamworkSession = ReturnType<typeof createTeamworkSession>
 /** 一组分工的画面背后那一份：读、跟着事件更新、把客户点的交出去。 */
 export function createTeamworkSession({ domains, conversationId, notify }: { readonly domains: TeamworkDomains; readonly conversationId: string; notify(text: string): void }) {
   const { teamwork, taskRollback } = domains
-  const store = createObservable<TeamworkSessionState>({ status: 'loading', snapshot: null, rollback: null, preview: null })
+  const store = createObservable<TeamworkSessionState>({ status: 'loading', planPending: false, snapshot: null, rollback: null, preview: null })
   let open = false
   const busy = new Set<string>()
 
@@ -114,12 +115,32 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
 
     /** 照最新的那一份去做；做成了回 true。 */
     act(key: string, send: (snapshot: TeamworkSnapshot, api: TeamworkDomains['teamwork']) => Reply<TeamworkSnapshot>): Promise<boolean> {
+      if (!open || (key === 'message' && busy.has('plan'))) return Promise.resolve(false)
       return once(key, async () => {
         const { snapshot } = store.getState()
         const next = snapshot && await ask(() => send(snapshot, teamwork))
         if (next) showSnapshot(next)
         return Boolean(next)
       }).then((done) => done === true)
+    },
+
+    /** 换主 AI 只对眼前这次失败生效。补发消息也会重新列清单，不能同时发两次。 */
+    async regeneratePlan(shown: TeamworkSnapshot, coordinatorProviderId = shown.coordinatorProviderId): Promise<void> {
+      const { snapshot } = store.getState()
+      if (!open || busy.has('message') || snapshot?.status !== 'plan-failed' || snapshot.coordinatorBusy) return
+      const { teamworkId, revision } = shown
+      if (shown.status !== 'plan-failed' || shown.conversationId !== conversationId || snapshot.teamworkId !== teamworkId || snapshot.revision !== revision) return
+      if (!snapshot.providers.some((provider) => provider.providerId === coordinatorProviderId && provider.available)) return
+      await once('plan', async () => {
+        store.setState((current) => ({ ...current, planPending: true }))
+        try {
+          const change = coordinatorProviderId === shown.coordinatorProviderId ? {} : { coordinatorProviderId }
+          const next = await ask(() => teamwork.regeneratePlan({ teamworkId, revision, ...change }))
+          if (next?.teamworkId === teamworkId && store.getState().snapshot?.teamworkId === teamworkId) showSnapshot(next)
+        } finally {
+          store.setState((current) => ({ ...current, planPending: false }))
+        }
+      })
     },
 
     async showInFolder(location: string | null): Promise<void> {

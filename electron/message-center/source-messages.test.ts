@@ -28,6 +28,16 @@ function record(change: Partial<CompanionRunRecord>): CompanionRunRecord {
 }
 
 describe('automation messages', () => {
+  it('distinguishes a model failure from an empty balance in the task result', () => {
+    expect(buildAutomationMessages({ runs: [
+      run({ status: 'failed', failureReason: 'model-unavailable' }),
+      run({ runId: 'r2', status: 'failed', failureReason: 'insufficient-balance' }),
+    ] })).toMatchObject([
+      { category: 'task', detail: '这个模型暂时用不了，换一个模型试试' },
+      { category: 'task', detail: '余额不足，任务未完成' },
+    ])
+  })
+
   it('explains how to free a Codex conversation in the task result', () => {
     const blocked = run({ status: 'failed', failureReason: 'conversation-in-use' })
     expect(buildAutomationMessages({ runs: [blocked] })).toMatchObject([{

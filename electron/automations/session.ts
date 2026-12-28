@@ -17,7 +17,7 @@ import {
   type AutomationErrorCode, type AutomationFailureReason, type AutomationFolder, type AutomationRunView,
   type AutomationTaskDraft, type AutomationTaskView,
 } from '../ui-bridge/core/automation-contract'
-import { CHAT_CONVERSATION_IN_USE_MESSAGE } from '../ui-bridge/core/chat-contract'
+import { CHAT_CONVERSATION_IN_USE_MESSAGE, CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type { UnattendedRateLimiter } from './unattended-rate-limiter'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 
@@ -311,6 +311,7 @@ export function createAutomationSession(
     if (run.pauseReason === 'ran-too-long') notify(run, 'paused', '已经运行 1 小时，先停下了')
     else if (run.pauseReason === 'failed-repeatedly') notify(run, 'paused', '连着 3 次没做成，先停下了')
     else if (run.failureReason === 'conversation-in-use') notify(run, 'failed', CHAT_CONVERSATION_IN_USE_MESSAGE)
+    else if (run.failureReason === 'model-unavailable') notify(run, 'failed', CHAT_MODEL_UNAVAILABLE_MESSAGE)
     else notify(run, 'failed', run.failureReason === 'insufficient-balance' ? '余额不足，未完成' : '未完成')
   }
 

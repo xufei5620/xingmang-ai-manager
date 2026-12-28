@@ -14,8 +14,9 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
   /** 结果不明时再点一次还是同一组，不会开出两组、付两次钱。换了话、换了账号才算新的。 */
   let attempt: { readonly owner: string | null; readonly text: string; readonly conversationId: string; readonly clientRequestId: string } | null = null
 
-  return async function startTeamwork(teamwork: UiDomainApis['teamwork'], owner: string | null): Promise<string | undefined> {
-    const { homeText, providerId, choices, folderId } = chat.getState()
+  return async function startTeamwork(teamwork: UiDomainApis['teamwork'], owner: string | null, coordinator?: string): Promise<string | undefined> {
+    const { homeText, providerId: homeId, choices, folderId } = chat.getState()
+    const providerId = coordinator ?? homeId
     const choice = choices[providerId]
     if (homeText.trim() === '') return undefined
     if (!choice?.permissionMode) {

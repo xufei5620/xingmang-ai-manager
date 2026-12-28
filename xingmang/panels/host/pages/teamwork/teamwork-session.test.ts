@@ -7,6 +7,13 @@ function snapshot(revision: number, change: Partial<TeamworkSnapshot> = {}): Tea
   return { teamworkId: 't', conversationId: 'c', revision, status: 'running', ...change } as TeamworkSnapshot
 }
 
+function failedPlan(): TeamworkSnapshot {
+  return snapshot(3, {
+    status: 'plan-failed', coordinatorProviderId: 'codex',
+    providers: [{ providerId: 'codex', displayName: 'Codex', available: true, canWork: true, canReview: true, unavailableLabel: null, billingSource: 'xingmang-account', isCoordinator: true, recommended: false }],
+  })
+}
+
 async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, taskRollback: Partial<TeamworkDomains['taskRollback']> = {}) {
   const listeners = new Set<(event: TeamworkEvent) => void>()
   const undoListeners = new Set<(event: TaskRollbackDomainEvent) => void>()
@@ -22,6 +29,60 @@ async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, task
 }
 
 describe('teamwork page session', () => {
+  it('sends the selected coordinator and displayed revision just once and rejects stale retries', async () => {
+    const regeneratePlan = vi.fn<TeamworkDomains['teamwork']['regeneratePlan']>(async () => ({ ok: true as const, data: snapshot(4, { status: 'planning' }) }))
+    const f = await fixture({ regeneratePlan })
+    const failed = snapshot(3, { status: 'plan-failed', coordinatorProviderId: 'codex', providers: [
+      { providerId: 'grok', displayName: 'Grok', available: true, canWork: false, canReview: false, unavailableLabel: '仅限主 AI', billingSource: 'official-account', isCoordinator: false, recommended: false },
+    ] })
+    f.emit(failed)
+    await f.session.regeneratePlan(failed, 'missing')
+    await f.session.regeneratePlan(failed)
+    expect(regeneratePlan).not.toHaveBeenCalled()
+    const first = f.session.regeneratePlan(failed, 'grok')
+    expect(f.session.getState().planPending).toBe(true)
+    const again = f.session.regeneratePlan(failed, 'grok')
+    const send = vi.fn(async () => ({ ok: true as const, data: snapshot(4) }))
+    const message = f.session.act('message', send)
+    await Promise.all([first, again, message])
+    expect(send).not.toHaveBeenCalled()
+    expect(f.session.getState().planPending).toBe(false)
+    f.emit({ ...failed, revision: 5 })
+    await f.session.regeneratePlan(failed, 'grok')
+    await f.session.regeneratePlan({ ...failed, revision: 5, teamworkId: 'other' }, 'grok')
+    f.stop()
+    await f.session.regeneratePlan({ ...failed, revision: 5 }, 'grok')
+    expect(regeneratePlan).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', revision: 3, coordinatorProviderId: 'grok' })
+  })
+
+  it('does not replace a newer teamwork with a late retry receipt', async () => {
+    let finish!: () => void
+    const f = await fixture({ regeneratePlan: async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return { ok: true, data: snapshot(4, { status: 'planning' }) }
+    } })
+    const failed = failedPlan()
+    f.emit(failed)
+    const pending = f.session.regeneratePlan(failed)
+    f.emit(snapshot(1, { teamworkId: 'another' }))
+    finish()
+    await pending
+    expect(f.session.getState().snapshot?.teamworkId).toBe('another')
+    f.stop()
+  })
+
+  it('omits a coordinator change for a normal retry and releases the button after refusal', async () => {
+    const regeneratePlan = vi.fn<TeamworkDomains['teamwork']['regeneratePlan']>(async () => ({ ok: false as const, error: { code: 'PROVIDER_UNAVAILABLE' as const, customerMessage: '暂不可用', retryable: false } }))
+    const f = await fixture({ regeneratePlan })
+    const failed = failedPlan()
+    f.emit(failed)
+    await f.session.regeneratePlan(failed, 'codex')
+    expect(regeneratePlan).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', revision: 3 })
+    expect(f.session.getState().planPending).toBe(false)
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith('暂不可用')
+    f.stop()
+  })
+
   it('opens each teamwork location once while pending and allows a retry after rejection', async () => {
     const showInFolder = vi.fn<TeamworkDomains['teamwork']['showInFolder']>(async () => ({ ok: true as const, data: null }))
       .mockRejectedValueOnce(new Error('offline'))

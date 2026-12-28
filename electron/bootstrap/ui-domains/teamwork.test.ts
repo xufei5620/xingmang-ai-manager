@@ -70,6 +70,15 @@ const plan = { title: '周报', main: 1, tasks: [{ title: '甲', goal: '写', re
 const request = { clientRequestId: 'r', conversationId: 'c', projectId: 'picked', coordinatorProviderId: 'claude', permissionMode: 'ask', text: '写周报' } as const
 
 describe('teamwork domain', () => {
+  it('allows the customer to change only the coordinator when retrying a plan', () => {
+    const parse = teamworkDomain.methods.regeneratePlan.input
+    const target = { teamworkId: 't', revision: 3 }
+    expect(parse(target)).toEqual(target)
+    expect(parse({ ...target, coordinatorProviderId: 'codex' })).toEqual({ ...target, coordinatorProviderId: 'codex' })
+    for (const coordinatorProviderId of [null, '', 3, '../x']) expect(() => parse({ ...target, coordinatorProviderId })).toThrow()
+    for (const extra of [{ folder: 'x' }, { text: 'x' }, { modelId: 'x' }, { revision: -1 }]) expect(() => parse({ ...target, ...extra })).toThrow()
+  })
+
   it('refuses missing, extra and malformed fields', () => {
     const { create, changePlan, actOnTask, respondApproval, showInFolder, stop } = teamworkDomain.methods
     expect(create.input(request)).toEqual(request)

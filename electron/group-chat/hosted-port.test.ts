@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import { failure } from '../native-chat/service-scope'
 import { conversationTooLargeMessage } from '../native-chat/types'
 import { createHostedGroupChatPort } from './hosted-port'
 import type { GroupChatTurnEvent } from './port'
@@ -7,8 +8,12 @@ import type { GroupChatTurnEvent } from './port'
 const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
 const photo = { attachmentId: 'photo-1', name: '图片 1', kind: 'image', sizeBytes: 3 } as const
 
-async function setUp() {
+async function setUp(requestSent?: boolean) {
   const chats = createFakeHostedChatPort({ origin: 'group', lease })
+  if (requestSent !== undefined) {
+    const { subscribe } = chats.port
+    chats.port.subscribe = listener => subscribe(event => listener(event.type === 'failed' ? { ...event, requestSent } : event))
+  }
   const readImage = vi.fn(async () => ({ bytes: new Uint8Array([1, 2, 3]) }))
   const port = createHostedGroupChatPort({ port: chats.port, readImage })
   const events: GroupChatTurnEvent[] = []
@@ -53,6 +58,37 @@ describe('group chat on top of the hosted chats', () => {
     chats.failNextSend('unknown')
     expect(await send()).toEqual({ status: 'unknown' })
     expect(chats.turns).toHaveLength(0)
+  })
+
+  it('keeps a failed resume unsent and uses the same model hint as a new turn', async () => {
+    const { chats, port, target, send } = await setUp()
+    await port.close(target)
+    vi.spyOn(chats.port, 'resume').mockResolvedValueOnce({ ok: false, error: failure('MODEL_UNAVAILABLE') })
+    const submit = vi.spyOn(chats.port, 'send')
+    expect(await send()).toMatchObject({
+      status: 'rejected', failure: { code: 'MODEL_UNAVAILABLE', customerMessage: '这个模型暂时用不了，换一个模型试试' },
+    })
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true, undefined])('warns of possible charges based on delivery even before the first word: %s', async (requestSent) => {
+    const { chats, send, events } = await setUp(requestSent)
+    await send()
+    chats.turns[0].fail(failure('MODEL_TEMPORARILY_UNAVAILABLE'))
+    const event = events.at(-1)
+    if (event?.type !== 'failed') throw new Error('missing failure')
+    expect(event.hasProgress).toBe(false)
+    expect(event.failure.customerMessage).toContain('这个模型暂时用不了，换一个模型试试')
+    expect(event.failure.customerMessage.includes('扣费')).toBe(requestSent !== false)
+    expect(chats.turns).toHaveLength(1)
+  })
+
+  it.each(['INSUFFICIENT_BALANCE', 'PROVIDER_UNAVAILABLE'] as const)('keeps a genuine %s distinct from a model failure', async (code) => {
+    const { chats, send, events } = await setUp()
+    await send()
+    const error = failure(code)
+    chats.turns[0].fail(error)
+    expect(events.at(-1)).toMatchObject({ type: 'failed', failure: error })
   })
 
   it('says to start a new group chat, not a new conversation, once the pictures no longer fit', async () => {

@@ -29,6 +29,12 @@ describe('bot status', () => {
 })
 
 describe('notices', () => {
+  it('suggests changing the model first while keeping completed work', () => {
+    expect(resolveNotice({ ...salesFailedBot, stopReason: 'ai-unavailable' })).toMatchObject({
+      title: '这个模型暂时用不了，换一个模型试试', detail: expect.stringContaining('已完成的结果保留'), actions: ['change-ai', 'continue'],
+    })
+  })
+
   it('says why the bot stopped and what can be done', () => {
     expect(resolveNotice(salesNoBalanceBot)).toMatchObject({ title: '余额不足，已暂停', actions: ['recharge', 'continue'] })
     expect(resolveNotice(salesTooLongBot)).toMatchObject({ detail: '已核对 5 张表中的 3 张，已完成的结果保留。', actions: ['continue', 'stop'] })

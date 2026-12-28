@@ -5,6 +5,7 @@ import type { UnattendedRateLimiter } from '../automations/unattended-rate-limit
 import { matchNetworkFailureMessage } from '../network-failure'
 import type { RealmAccountOwner } from '../realm-account'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import { UnattendedModelError, type UnattendedModelClient } from '../unattended-model/client'
 import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
 import { BotRequestError, BotStepError } from './bot-errors'
@@ -346,7 +347,7 @@ export function createBotSession(options: BotSessionOptions) {
     if (error instanceof UnattendedModelError) {
       if (error.kind === 'unknown') return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
       if (error.reason === 'insufficient-balance') return { stopReason: 'insufficient-balance', step: '请求 AI', summary: '余额不足' }
-      if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '所选 AI 暂不可用' }
+      if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: CHAT_MODEL_UNAVAILABLE_MESSAGE }
       return { stopReason: null, step: '请求 AI', summary: describeRequestFailure(error) }
     }
     if (error instanceof BotStepError) return { stopReason: error.reason === 'folder-unavailable' ? 'folder-unavailable' : null, step: error.step, summary: error.message }

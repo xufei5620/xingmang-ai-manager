@@ -9,6 +9,7 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { createNativeChatIndexStore } from '../service-index'
 import type { NativeChatRuntimeFactory } from '../service-model'
 import { take } from '../service-scope'
+import { mapErrorToNativeChatError } from '../types'
 import { connectHostedChats } from './hosted-chats'
 import type { HostedChatEvent, HostedChatOrigin, HostedChatSendInput } from './types'
 
@@ -82,6 +83,13 @@ function writeRequest(file: string) {
 }
 
 describe('hosted chats', () => {
+  it('keeps the request receipt when a hosted model rejects the turn before any text', async () => {
+    const f = fixture({ defaultScript: { deltas: [], emitTurnFailed: mapErrorToNativeChatError({ statusCode: 402 }) } })
+    const { port, input, until } = await f.start()
+    expect(await port.send(input())).toMatchObject({ outcome: 'accepted' })
+    expect(await until('failed')).toMatchObject({ requestSent: true, error: { code: 'MODEL_TEMPORARILY_UNAVAILABLE' } })
+  })
+
   it('sends once, keeps this permission out of the settings, and ends each turn with one event after the tool is gone', async () => {
     const f = fixture({ defaultScript: { deltas: ['好', '了'], completionText: '好了' } })
     const { port, events, input, until, ref } = await f.start('automation')

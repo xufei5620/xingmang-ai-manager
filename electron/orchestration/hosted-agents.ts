@@ -13,10 +13,11 @@ function isHostedProvider(providerId: string): providerId is HostedChatProviderI
 
 export function classifyChatFailure(code: ChatErrorCode, online: boolean): AgentFailureKind {
   if (code === 'CONVERSATION_IN_USE') return 'conversation-in-use'
-  if (!online) return 'local-network-offline'
   if (code === 'INSUFFICIENT_BALANCE') return 'insufficient-balance'
+  if (code === 'MODEL_TEMPORARILY_UNAVAILABLE' || code === 'MODEL_UNAVAILABLE') return 'model-unavailable'
+  if (!online) return 'local-network-offline'
   if (code === 'NETWORK_ERROR' || code === 'PROVIDER_RESPONSE_FAILED') return 'service-unreachable'
-  if (code === 'PROVIDER_UNAVAILABLE' || code === 'MODEL_UNAVAILABLE') return 'no-available-account'
+  if (code === 'PROVIDER_UNAVAILABLE') return 'no-available-account'
   if (code === 'TOOL_EXITED' || code === 'TOOL_NOT_INSTALLED' || code === 'TOOL_NOT_CONFIGURED') return 'tool-exited'
   return 'unknown-error'
 }
@@ -84,8 +85,12 @@ export function createHostedAgents({ chats, isOnline, getLease, platform }: Host
       waiting.delete(event.message.messageId)
       emit({ ...scope, type: 'action-finished', approvalId })
     } else if (event.type === 'completed') emit({ ...scope, type: 'round-completed', text: event.answer, toolClosed: event.toolClosed })
-    else if (event.type === 'failed') emit({ ...scope, type: 'round-failed', failure: classifyChatFailure(event.error.code, isOnline()), hasProgress: event.hasProgress, toolClosed: event.toolClosed })
-    else if (event.type === 'stopped') emit({ ...scope, type: 'round-failed', failure: event.reason === 'insufficient-balance' ? 'insufficient-balance' : event.reason === 'network-disconnected' ? isOnline() ? 'service-unreachable' : 'local-network-offline' : 'tool-exited', hasProgress: event.hasProgress, toolClosed: event.toolClosed })
+    else if (event.type === 'failed' || event.type === 'stopped') {
+      const failure = event.type === 'failed' ? classifyChatFailure(event.error.code, isOnline())
+        : event.reason === 'insufficient-balance' ? 'insufficient-balance'
+          : event.reason === 'network-disconnected' ? classifyChatFailure('NETWORK_ERROR', isOnline()) : 'tool-exited'
+      emit({ ...scope, type: 'round-failed', failure, hasProgress: event.hasProgress, toolClosed: event.toolClosed, requestSent: event.requestSent })
+    }
     if (event.type === 'completed' || event.type === 'failed' || event.type === 'stopped') {
       steps.delete(event.conversationId)
       refusals.delete(event.clientRequestId)

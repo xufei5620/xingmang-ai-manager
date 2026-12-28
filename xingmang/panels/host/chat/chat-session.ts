@@ -1071,6 +1071,7 @@ export function createChatSession(options: ChatSessionOptions) {
   return {
     getState: store.getState,
     subscribe: store.subscribe,
+    loadDefaults,
 
     /**
      * 现在是谁。同一个人重新登录：内容留着，重新读一遍。换了人、退出：上一个人的全部清掉。

@@ -778,10 +778,85 @@ describe('teamwork interruptions', () => {
     expect(rounds(world, 'plan')).toHaveLength(1)
   })
 
-  it('keeps the usual plan failure without a Codex notice for other errors', async () => {
+  it('only changes the coordinator on an explicit retry and keeps the original project and request', async () => {
+    const world = create(behaveWell(plan({ title: '甲' })))
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
+    unwrap(await world.domain.create({ clientRequestId: 'first', conversationId: 'conversation', projectId: 'project', coordinatorProviderId: 'claude', modelId: 'old-model', reasoningEffort: 'high', permissionMode: 'ask', text: '每周一生成经营周报' }))
+    const failed = await until(world, ({ status }) => status === 'plan-failed')
+    expect(failed).toMatchObject({ startBlockedReason: '这个模型暂时用不了，换一个模型试试', planMayHaveCharged: false, coordinatorRejected: true })
+    expect(world.opens).toHaveLength(1)
+    expect(world.turns).toHaveLength(0)
+    const target = { teamworkId: failed.teamworkId, revision: failed.revision, coordinatorProviderId: 'deepseek' }
+    expect(await world.domain.regeneratePlan({ ...target, revision: target.revision - 1 })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
+    expect(await world.domain.regeneratePlan({ ...target, coordinatorProviderId: 'missing' })).toMatchObject({ ok: false, error: { code: 'PROVIDER_UNAVAILABLE' } })
+    world.control.send = null
+    const retries = await Promise.all([world.domain.regeneratePlan(target), world.domain.regeneratePlan(target)])
+    expect(retries.filter(({ ok }) => ok)).toHaveLength(1)
+    const ready = await until(world, ({ status }) => status === 'awaiting-start')
+    expect(ready).toMatchObject({ coordinatorProviderId: 'deepseek', request: failed.request, folderName: '经营数据' })
+    expect(ready.planMayHaveCharged).not.toBe(true)
+    expect(world.opens).toHaveLength(2)
+    expect(world.opens[1]).toMatchObject({ providerId: 'deepseek', folder, sessionId: null, access: 'read-only' })
+    expect(world.opens[1].modelId).toBeUndefined()
+    expect(world.opens[1].reasoningEffort).toBeUndefined()
+    expect(world.turns).toHaveLength(1)
+    expect(world.turns[0].prompt).toContain(failed.request)
+    expect(world.closes).toContain('session-1')
+  })
+
+  it('warns about an unknown send across a restart and never sends it again by itself', async () => {
+    const world = create(behaveWell(null))
+    world.control.send = () => ({ outcome: 'unknown' })
+    const failed = await prepare(world)
+    expect(failed).toMatchObject({ status: 'plan-failed', planMayHaveCharged: true, startBlockedReason: expect.stringContaining('未能确认') })
+    await world.service.dispose()
+    const reopened = create(behaveWell(null))
+    expect(await current(reopened)).toMatchObject({ status: 'plan-failed', planMayHaveCharged: true })
+    expect(reopened.opens).toHaveLength(0)
+  })
+
+  it.each([false, true, undefined])('uses the receipt, not visible progress, for a rejected plan (sent %s)', async (requestSent) => {
+    const world: World = create(({ sessionId, roundId }) => world.emit({
+      type: 'round-failed', sessionId, roundId, failure: 'model-unavailable', hasProgress: false, toolClosed: true, requestSent,
+    }))
+    const failed = await prepare(world)
+    expect(failed).toMatchObject({ status: 'plan-failed', planMayHaveCharged: requestSent !== false, coordinatorRejected: true })
+    expect(unwrap(await world.domain.list())).toMatchObject([{ coordinatorProviderId: 'claude', coordinatorRejected: true }])
+    expect(world.turns).toHaveLength(1)
+  })
+
+  it('rechecks a stale choice, keeps the revision request and does not use the former session', async () => {
+    const world = create(behaveWell(plan({ title: '甲' })))
+    const { teamworkId } = await prepare(world)
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'change', text: '月报放在最后一页' }))
+    const failed = await until(world, ({ status }) => status === 'plan-failed')
+    const input = { teamworkId, revision: failed.revision, coordinatorProviderId: 'deepseek' }
+    world.control.providers = providers.filter(({ providerId }) => providerId !== 'deepseek')
+    expect(await world.domain.regeneratePlan(input)).toMatchObject({ ok: false, error: { code: 'PROVIDER_UNAVAILABLE' } })
+    expect(world.opens).toHaveLength(2)
+    expect((await current(world)).coordinatorProviderId).toBe('claude')
+    world.control.providers = [...providers]
+    world.control.send = null
+    unwrap(await world.domain.regeneratePlan(input))
+    await until(world, ({ status }) => status === 'awaiting-start')
+    expect(world.turns).toHaveLength(2)
+    expect(world.turns[1].prompt).toContain('月报放在最后一页')
+    expect(world.turns[1].sessionId).not.toBe(world.turns[0].sessionId)
+  })
+
+  it('keeps a model refusal visible during work and waits for the customer', async () => {
+    const world = create(behaveWell(plan({ title: '甲' }), { work: (turn) => turn.fail('model-unavailable', true) }))
+    await start(world)
+    const blocked = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    expect(blocked.tasks[0].interruption).toMatchObject({ kind: 'model-unavailable', customerMessage: '这个模型暂时用不了，换一个模型试试', hasProgress: true, allowTopup: false })
+    expect(rounds(world, 'work')).toHaveLength(1)
+  })
+
+  it('reports a service connection failure without a Codex notice or a charge warning', async () => {
     const world = create(behaveWell(null))
     world.control.send = () => ({ outcome: 'not-sent', failure: 'service-unreachable' })
-    expect(await prepare(world)).toMatchObject({ status: 'plan-failed', startBlockedReason: '任务清单未能生成，请重新生成。', entries: [] })
+    expect(await prepare(world)).toMatchObject({ status: 'plan-failed', startBlockedReason: '暂时连接不上，可稍后再试或换一个 AI。', planMayHaveCharged: false, entries: [] })
   })
 
   it('keeps the fallback summary and explains why Codex could not write it', async () => {
