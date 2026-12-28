@@ -369,7 +369,8 @@ export interface CompanionDomainService {
   }): Reply<CompanionDetail>
   decideNewFiles(input: Target & { readonly fileIds: readonly string[]; readonly decision: 'allow' | 'ignore' }): Reply<CompanionDetail>
 
-  saveMemory(input: Target & { readonly memoryId?: string; readonly text: string }): Reply<CompanionDetail>
+  /** 编辑用 memoryId，撤销删除用原来的 restoreId，两个都不传才是新建。 */
+  saveMemory(input: Target & { readonly memoryId?: string; readonly restoreId?: string; readonly text: string }): Reply<CompanionDetail>
   removeMemory(input: Target & { readonly memoryId: string }): Reply<CompanionDetail>
   setNewsItemReduced(input: Target & { readonly itemId: string; readonly reduced: boolean }): Reply<CompanionDetail>
   openNewsSource(input: Target & { readonly itemId: string }): Reply<null>

@@ -810,7 +810,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     saveMemory: (input) => act(input, async (session, botId, fields) => {
       const text = readLine(fields, 'text', COMPANION_LIMITS.maxMemoryLength, '记忆')
       const memoryId = fields.memoryId === undefined ? null : readId(fields, 'memoryId')
+      const restoreId = fields.restoreId === undefined ? null : readId(fields, 'restoreId')
+      if (memoryId !== null && restoreId !== null) throw invalid()
       await session.update(botId, (bot) => {
+        if (restoreId !== null) {
+          // 资讯用原编号认“减少此类内容”。写成后回话丢了，再试也不能多一条或覆盖后来的编辑。
+          return bot.memories.some((memory) => memory.memoryId === restoreId) ? bot : addMemory(bot, text, restoreId)
+        }
         if (memoryId !== null) {
           if (!bot.memories.some((memory) => memory.memoryId === memoryId)) throw new BotRequestError('REQUEST_NOT_FOUND', '这条记忆已删除')
           return { ...bot, memories: bot.memories.map((memory) => memory.memoryId === memoryId ? { memoryId, text } : memory) }
@@ -831,7 +837,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         if (result?.kind !== 'news' || !item) throw new BotRequestError('REQUEST_NOT_FOUND', '这条资讯已更新')
         const known = bot.memories.some(({ memoryId }) => memoryId === item.reducedBy)
         if (known === reduced) return bot
-        const memoryId = randomUUID()
+        // 删掉偏好后又给同一条资讯做标记，沿用原编号。旧撤销不会再添一份，同文的其他记忆也不受影响。
+        const memoryId = item.reducedBy ?? randomUUID()
         const changed = reduced
           ? addMemory(bot, `减少此类内容：${item.title}`.slice(0, COMPANION_LIMITS.maxMemoryLength), memoryId)
           : { ...bot, memories: bot.memories.filter((memory) => memory.memoryId !== item.reducedBy) }

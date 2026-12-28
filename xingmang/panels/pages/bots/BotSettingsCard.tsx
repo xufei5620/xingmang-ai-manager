@@ -2,11 +2,12 @@ import type { CompanionDetail } from '../../../core/companion-contract'
 import { useState, type FormEvent } from 'react'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
 import { limits, resolvePose, resolveTone } from './bot-state'
-import type { BotsActions, SettingsChange } from './types'
+import type { BotDetailView, BotsActions, SettingsChange } from './types'
 
 function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(text: string): unknown; onCancel(): void }) {
   const [text, setText] = useState(initial)
@@ -25,11 +26,11 @@ function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(t
   )
 }
 
-function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions }) {
+function Memories({ bot, actions }: { bot: BotDetailView; actions: BotsActions }) {
   /** 正在改哪一条；'new' 是新加的那条。 */
   const [editing, setEditing] = useState<string | null>(null)
   const leave = useLeaveGuard()
-  const { memories, companionId } = bot
+  const { memories, companionId, memoryRetries = [] } = bot
   const full = memories.length >= limits.maxMemories
   async function save(text: string, memoryId?: string) {
     // 没存上的留着输入框，不用再打一遍。
@@ -52,7 +53,13 @@ function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions
             </div>
           ))}
         {editing === 'new' && <MemoryEditor initial="" onSave={(text) => save(text)} onCancel={() => setEditing(null)} />}
-        {memories.length === 0 && editing === null && <p>暂无记忆</p>}
+        {memoryRetries.map(({ memoryId, text, retry }) => (
+          <div key={`retry:${memoryId}`} role="status">
+            <span>未恢复 · {text}</span>
+            <ActionButton variant="quiet" onAction={retry}>重试</ActionButton>
+          </div>
+        ))}
+        {memories.length === 0 && memoryRetries.length === 0 && editing === null && <p>暂无记忆</p>}
       </div>
     </>
   )
@@ -83,7 +90,9 @@ export function ScheduleCard({ bot, startsAtLogin, onChange, onStartAtLoginChang
 }
 
 /** 每个 Bot 右边那一栏：样子、时间、记住的、能碰的。 */
-export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: CompanionDetail; startsAtLogin: boolean; actions: BotsActions }) {
+export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: BotDetailView; startsAtLogin: boolean; actions: BotsActions }) {
+  const [asking, setAsking] = useState(false)
+  const [removing, run] = usePending()
   const pose = resolvePose(resolveTone(bot))
   const { companionId, folder, kind } = bot
   const change = (next: SettingsChange) => actions.onChangeSettings(companionId, next)
@@ -110,7 +119,20 @@ export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: Companio
           </>
         )}
       </div>
-      <ActionButton variant="quiet" className="bots-remove" onAction={() => actions.onRemove(companionId)}>删除 Bot</ActionButton>
+      <Button variant="quiet" className="bots-remove" disabled={removing} aria-busy={removing || undefined} onClick={() => setAsking(true)}>删除 Bot</Button>
+      {asking && (
+        <SettingsSubdialog label="删除 Bot" width={420} top={270} className="small centered" onClose={() => setAsking(false)} footer={<>
+          <Button data-autofocus onClick={() => setAsking(false)}>取消</Button>
+          <Button variant="danger" onClick={(event) => {
+            if (isRepeatedClick(event)) return
+            setAsking(false)
+            run(() => actions.onRemove(companionId))
+          }}>删除</Button>
+        </>}>
+          <h2>删除 Bot？</h2>
+          <p style={{ overflowWrap: 'anywhere' }}>“{bot.name}”将停止运行，设置、记忆和运行记录也会一起删除。</p>
+        </SettingsSubdialog>
+      )}
     </>
   )
 }

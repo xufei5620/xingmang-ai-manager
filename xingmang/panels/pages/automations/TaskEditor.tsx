@@ -4,10 +4,12 @@ import newTaskImage from '../../assets/automations/new-task.webp'
 import type { DesktopPlatform } from '../../app/types'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Segmented, Switch } from '../../ui/controls'
+import { isRepeatedClick } from '../../ui/deliberate-click'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { changeFrequency, describeWaiting, findAi, findDraftProblem, frequencyOptions, resolveAiLogo, shiftDay, shiftTime, showTime, weekdays } from './automation-state'
 import { findTemplate } from './templates'
 
@@ -16,7 +18,8 @@ const titleLimit = 40
 const contentLimit = 4000
 
 export interface TaskEditorProps {
-  mode: 'create' | 'edit'
+  /** 新建时为 null。改过名字但没保存时，删除针对的仍是原任务。 */
+  savedTitle: string | null
   draft: AutomationTaskDraft
   /** 草稿里只有文件夹编号，名字另外带着。 */
   folder: AutomationFolder | null
@@ -106,7 +109,9 @@ function AiPicker({ options, providerId, onSelect }: AiPickerProps) {
 }
 
 export function TaskEditor(props: TaskEditorProps) {
-  const { mode, draft, folder, restored, busy, aiOptions, launchAtLogin, onChange } = props
+  const { savedTitle, draft, folder, restored, busy, aiOptions, launchAtLogin, onChange } = props
+  const [asking, setAsking] = useState(false)
+  const mode = savedTitle === null ? 'create' : 'edit'
   const content = useRef<HTMLTextAreaElement>(null)
   const { schedule } = draft
   const template = findTemplate(draft.templateId)
@@ -114,10 +119,9 @@ export function TaskEditor(props: TaskEditorProps) {
   const name = mode === 'create' ? '新建任务' : '编辑任务'
 
   useEffect(() => {
-    // 名字已经有了就不抢焦点，免得读屏软件跳过标题。
+    // 刚打开或刚清空才聚焦空白任务。模板有标题，不抢读屏焦点。
     if (mode === 'create' && !draft.templateId) content.current?.focus({ preventScroll: true })
-  // 只在刚打开时放一次焦点。
-  }, [])
+  }, [restored])
 
   function submit(run: () => void) {
     const problem = findDraftProblem(draft, aiOptions)
@@ -133,7 +137,7 @@ export function TaskEditor(props: TaskEditorProps) {
     <Dialog label={name} width={660} topPercent={schedule.frequency === 'weekly' ? 4 : 100 * 60 / 900} closeOnScrim className="automations-editor" onClose={props.changed ? undefined : props.onClose}>
       <div className="automations-editor-close"><IconButton icon="x" iconSize={19} label="关闭" title={props.changed ? '关闭' : '关闭 Esc'} onClick={props.onClose} /></div>
       <div className={classNames('automations-editor-picture', template && 'automations-from-template')} style={{ backgroundImage: `url("${template?.image ?? newTaskImage}")` }}>
-        {restored && <span className="automations-restored">已恢复未完成的内容<button type="button" onClick={props.onClear}>清空</button></span>}
+        {restored && <span className="automations-restored">已恢复未完成的内容<button type="button" disabled={busy} onClick={() => setAsking(true)}>清空</button></span>}
       </div>
       <div className="automations-editor-body">
         <input className="automations-title" aria-label="任务名称" placeholder="输入任务名称" maxLength={titleLimit} value={draft.title} onChange={(event) => onChange({ title: event.target.value })} />
@@ -192,11 +196,27 @@ export function TaskEditor(props: TaskEditorProps) {
         </div>
       </div>
       <div className="automations-editor-actions">
-        {mode === 'edit' && <Button variant="quiet" className="automations-remove" disabled={busy} onClick={props.onRemove}>删除</Button>}
+        {mode === 'edit' && <Button variant="quiet" className="automations-remove" disabled={busy} onClick={() => setAsking(true)}>删除</Button>}
         <span className="xm-spacer" />
         <Button className="automations-try" disabled={busy} onClick={() => submit(props.onTry)}><Icon name="play" size={16} />试运行</Button>
         <Button variant="primary" className="automations-save" disabled={busy} onClick={() => submit(props.onSave)}>{mode === 'create' ? '创建' : '保存'}</Button>
       </div>
+      {asking && (
+        <SettingsSubdialog label={mode === 'edit' ? '删除自动任务' : '清空草稿'} width={420} top={270} className="small centered" onClose={() => setAsking(false)} footer={<>
+          <Button data-autofocus onClick={() => setAsking(false)}>取消</Button>
+          <Button variant="danger" disabled={busy} onClick={(event) => {
+            if (isRepeatedClick(event)) return
+            setAsking(false)
+            if (mode === 'edit') props.onRemove()
+            else props.onClear()
+          }}>{mode === 'edit' ? '删除' : '清空'}</Button>
+        </>}>
+          <h2>{mode === 'edit' ? '删除自动任务？' : '清空草稿？'}</h2>
+          {mode === 'edit'
+            ? <p style={{ overflowWrap: 'anywhere' }}>“{savedTitle}”将不再自动执行，任务内容和执行时间会一起删除。{props.changed && '未保存的修改也会丢失。'}</p>
+            : <p>草稿里的任务名称、任务内容和执行设置都会清空，无法恢复。</p>}
+        </SettingsSubdialog>
+      )}
     </Dialog>
   )
 }

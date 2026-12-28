@@ -33,6 +33,17 @@ describe('Toast', () => {
     expect(dismissToast(dismissToast(next))).toEqual(emptyToastLine)
   })
 
+  it('drops expired notices even while they are waiting behind an unrelated action', () => {
+    const owner = new AbortController()
+    const undo = { key: 1, text: '画布已删除', actionLabel: '撤销' }
+    const failed = { key: 2, text: '保存失败', signal: owner.signal }
+    const saved = { key: 3, text: '已保存' }
+    const line = [undo, failed, saved].reduce(receiveToast, emptyToastLine)
+    owner.abort()
+    expect(dismissToast(line)).toEqual({ shown: saved, waiting: [] })
+    expect(receiveToast(line, { ...undo, signal: owner.signal })).toBe(line)
+  })
+
   it('shows anything newer at once when nothing would be lost', () => {
     const saved = { key: 1, text: '已保存' }
     const copied = { key: 2, text: '已复制' }

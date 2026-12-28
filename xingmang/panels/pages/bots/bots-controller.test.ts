@@ -3,6 +3,7 @@ import type { CompanionDetail, CompanionDomainEvent, CompanionDomainService, Com
 import { allowedDraft, newsSetupBot, overview, reviewDraft, salesDoneBot, tidyBot } from '../../fixtures/bots'
 import type { ToastMessage } from '../../ui/Toast'
 import { createBotsController } from './bots-controller'
+import { createMemoryUndo } from './memory-undo'
 
 const ok = <TData>(data: TData) => ({ ok: true as const, data })
 const refused = (code: string, customerMessage: string) => ({ ok: false as const, error: { code, customerMessage, retryable: false } })
@@ -24,10 +25,24 @@ function setUp(methods: Partial<Record<keyof CompanionDomainService, (input: nev
       return Promise.resolve(methods[name]?.(input))
     },
   }) as CompanionDomainService
-  const controller = createBotsController({ service: () => service, newId: () => `id-${id += 1}`, showToast: (toast) => { toasts.push(toast) }, onOpenMail: vi.fn(), onRecharge: vi.fn(), onChangeStartAtLogin: vi.fn() })
+  let active = service
+  let owner = new AbortController()
+  const showToast = (toast: ToastMessage) => { toasts.push(toast) }
+  let memory = createMemoryUndo(owner.signal, () => active, showToast)
+  const renew = (overrides: Partial<CompanionDomainService> = {}) => {
+    active = new Proxy(service, { get: (target, name: keyof CompanionDomainService) => overrides[name] ?? target[name] })
+    memory.recheck()
+  }
+  const switchAccount = () => {
+    owner.abort()
+    owner = new AbortController()
+    memory = createMemoryUndo(owner.signal, () => active, showToast)
+    renew()
+  }
+  const controller = createBotsController({ service: () => active, memory: () => memory, newId: () => `id-${id += 1}`, showToast, onOpenMail: vi.fn(), onRecharge: vi.fn(), onChangeStartAtLogin: vi.fn() })
   controller.connect()
   const names = () => calls.map(([name]) => name)
-  return { controller, actions: controller.actions, calls, names, toasts, emit: (event: CompanionDomainEvent) => emit(event) }
+  return { controller, actions: controller.actions, calls, names, toasts, renew, switchAccount, emit: (event: CompanionDomainEvent) => emit(event) }
 }
 
 async function openBot(bot: CompanionDetail, methods: Parameters<typeof setUp>[0]) {
@@ -149,7 +164,358 @@ describe('createBotsController', () => {
     expect(toasts[0]?.actionLabel).toBe('撤销')
     toasts[0]?.onAction?.()
     await settle()
-    expect(calls.at(-1)).toEqual(['saveMemory', { companionId: 'sales', text: memory!.text }])
+    expect(calls.at(-1)).toEqual(['saveMemory', { companionId: 'sales', restoreId: memory!.memoryId, text: memory!.text }])
+  })
+
+  it('restores both queued memory deletions once, even when undo is clicked twice', async () => {
+    const { actions, calls, toasts } = await openBot(salesDoneBot, {
+      removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot),
+    })
+    await Promise.all(salesDoneBot.memories.map(({ memoryId }) => actions.onRemoveMemory('sales', memoryId)))
+    const undo = toasts.at(-1)
+    expect(undo?.text).toContain('2 条记忆')
+    undo?.onAction?.()
+    undo?.onAction?.()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory')).toEqual(salesDoneBot.memories.map(({ memoryId, text }) => ['saveMemory', { companionId: 'sales', restoreId: memoryId, text }]))
+  })
+
+  it('does not restore a refused deletion or a memory already put back', async () => {
+    const [first, second] = salesDoneBot.memories
+    let refuse = true
+    const { actions, calls, toasts } = await openBot(salesDoneBot, {
+      removeMemory: () => refuse ? refused('UNAVAILABLE', '删除失败') : ok(salesDoneBot),
+      saveMemory: () => ok(salesDoneBot),
+    })
+    await actions.onRemoveMemory('sales', first!.memoryId)
+    refuse = false
+    await actions.onRemoveMemory('sales', second!.memoryId)
+    toasts.at(-1)?.onAction?.()
+    await settle()
+    await actions.onRemoveMemory('sales', first!.memoryId)
+    toasts.at(-1)?.onAction?.()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([second!.text, first!.text])
+  })
+
+  it('restores each memory to its own bot after a quick switch', async () => {
+    const other = { ...salesDoneBot, companionId: 'other' }
+    const { actions, calls, toasts } = await openBot(salesDoneBot, {
+      getCompanion: ({ companionId }: { companionId: string }) => ok(companionId === 'sales' ? salesDoneBot : other),
+      removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot),
+    })
+    const memory = salesDoneBot.memories[0]!
+    await actions.onRemoveMemory('sales', memory.memoryId)
+    await actions.onOpenBot('other')
+    await actions.onRemoveMemory('other', memory.memoryId)
+    toasts.at(-1)?.onAction?.()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory').map(([, { companionId }]) => companionId)).toEqual(['sales', 'other'])
+  })
+
+  it('starts a fresh undo after the previous deletion notice has expired', async () => {
+    vi.useFakeTimers()
+    try {
+      const { actions, calls, toasts } = await openBot(salesDoneBot, {
+        removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot),
+      })
+      const [first, second] = salesDoneBot.memories
+      await actions.onRemoveMemory('sales', first!.memoryId)
+      await vi.advanceTimersByTimeAsync(5000)
+      await actions.onRemoveMemory('sales', second!.memoryId)
+      toasts.at(-1)?.onAction?.()
+      await vi.runAllTimersAsync()
+      expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([second!.text])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the first undo when the next click is prompt but its reply is late', async () => {
+    vi.useFakeTimers()
+    try {
+      const [first, second] = salesDoneBot.memories
+      const { actions, calls, toasts } = await openBot(salesDoneBot, {
+        async removeMemory({ memoryId }: { memoryId: string }) {
+          if (memoryId === second!.memoryId) await new Promise((resolve) => setTimeout(resolve, 6000))
+          return ok(salesDoneBot)
+        },
+        saveMemory: () => ok(salesDoneBot),
+      })
+      await actions.onRemoveMemory('sales', first!.memoryId)
+      await vi.advanceTimersByTimeAsync(600)
+      const pending = actions.onRemoveMemory('sales', second!.memoryId)
+      await vi.advanceTimersByTimeAsync(6100)
+      await pending
+      toasts.at(-1)?.onAction?.()
+      await vi.runAllTimersAsync()
+      expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([first!.text, second!.text])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('restores both memories once through the renewed service for the same account', async () => {
+    const [first, second] = salesDoneBot.memories
+    const { actions, calls, toasts, renew } = await openBot(salesDoneBot, { removeMemory: () => ok(salesDoneBot) })
+    await actions.onRemoveMemory('sales', first!.memoryId)
+    renew()
+    await actions.onRemoveMemory('sales', second!.memoryId)
+    const saveMemory = vi.fn(async () => ok(salesDoneBot))
+    renew({ saveMemory })
+    const undo = toasts.at(-1)
+    expect(undo?.text).toContain('2 条记忆')
+    undo?.onAction?.()
+    undo?.onAction?.()
+    await settle()
+    expect(saveMemory.mock.calls).toHaveLength(2)
+    expect(calls.map(([name]) => name)).toEqual(['removeMemory', 'removeMemory'])
+  })
+
+  it('keeps a deletion that settles after renewal but drops one from another account', async () => {
+    for (const sameOwner of [true, false]) {
+      let finish!: () => void
+      const pending = new Promise<void>((resolve) => { finish = resolve })
+      const { actions, renew, switchAccount, toasts, names } = await openBot(salesDoneBot, {
+        removeMemory: async () => { await pending; return ok(salesDoneBot) }, saveMemory: () => ok(salesDoneBot),
+      })
+      const removal = actions.onRemoveMemory('sales', salesDoneBot.memories[0]!.memoryId)
+      await settle()
+      expect(names()).toEqual(['removeMemory'])
+      if (sameOwner) renew()
+      else switchAccount()
+      finish()
+      await removal
+      expect(toasts).toHaveLength(sameOwner ? 1 : 0)
+      toasts.at(-1)?.onAction?.()
+      await settle()
+      expect(names().filter((name) => name === 'saveMemory')).toHaveLength(sameOwner ? 1 : 0)
+    }
+  })
+
+  it('offers undo only for the deletion confirmed by id after an interrupted login', async () => {
+    const [first, second] = salesDoneBot.memories
+    const bot = { ...salesDoneBot, memories: [first!, { ...second!, text: first!.text }] }
+    let stored = bot
+    const { actions, toasts, calls, renew } = await openBot(bot, {
+      getCompanion: () => ok(stored),
+      removeMemory: ({ memoryId }: { memoryId: string }) => {
+        if (memoryId === first!.memoryId) stored = { ...bot, memories: [bot.memories[1]!] }
+        renew()
+        return refused('ACCOUNT_SWITCHED', '请核对操作结果')
+      },
+      saveMemory: () => ok(bot),
+    })
+    await actions.onRemoveMemory('sales', first!.memoryId)
+    await actions.onRemoveMemory('sales', second!.memoryId)
+    expect(toasts.map(({ text }) => text)).toEqual(['已删除记忆'])
+    toasts[0]!.onAction!()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory').map(([, input]) => input.restoreId)).toEqual([first!.memoryId])
+  })
+
+  it('checks interrupted restores by id and leaves only the missing item for retry', async () => {
+    const [first, second] = salesDoneBot.memories
+    let stored = salesDoneBot
+    const { actions, toasts, controller, renew, calls } = await openBot(stored, {
+      getCompanion: () => ok(stored),
+      removeMemory: ({ memoryId }: { memoryId: string }) => {
+        stored = { ...stored, memories: stored.memories.filter((item) => item.memoryId !== memoryId) }
+        return ok(stored)
+      },
+      saveMemory: ({ restoreId }: { restoreId: string }) => {
+        if (restoreId === first!.memoryId) stored = { ...stored, memories: [first!] }
+        renew()
+        return refused('ACCOUNT_SWITCHED', '请核对操作结果')
+      },
+    })
+    await Promise.all(salesDoneBot.memories.map(({ memoryId }) => actions.onRemoveMemory('sales', memoryId)))
+    toasts.at(-1)!.onAction!()
+    await settle()
+    expect(controller.getState().memoryRetries.map((entry) => entry.memoryId)).toEqual([second!.memoryId])
+    expect(shownBot(controller).memories).toEqual([first])
+    expect(calls.filter(([name]) => name === 'saveMemory')).toHaveLength(2)
+  })
+
+  it('invalidates an old retry once the stored memory is seen, even if edited and deleted again', async () => {
+    const first = salesDoneBot.memories[0]!
+    const empty = { ...salesDoneBot, memories: [] }
+    const edited = { ...salesDoneBot, memories: [{ ...first, text: '后来修改过的内容' }] }
+    const { controller, actions, toasts, calls, emit } = await openBot(salesDoneBot, {
+      removeMemory: () => ok(empty),
+      saveMemory: ({ text }: { text: string }) => text === first.text ? refused('UNAVAILABLE', '写入失败') : ok(edited),
+    })
+    await actions.onRemoveMemory('sales', first.memoryId)
+    toasts.at(-1)!.onAction!()
+    await settle()
+    const stale = controller.getState().memoryRetries[0]!
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: salesDoneBot })
+    expect(controller.getState().memoryRetries).toEqual([])
+    await actions.onSaveMemory('sales', edited.memories[0]!.text, first.memoryId)
+    await actions.onRemoveMemory('sales', first.memoryId)
+    expect(await stale.retry()).toBe(false)
+    toasts.at(-1)!.onAction!()
+    await settle()
+    expect(calls.filter(([name, input]) => name === 'saveMemory' && input.restoreId).map(([, input]) => input.text))
+      .toEqual([first.text, edited.memories[0]!.text])
+  })
+
+  it('checks both ids when the original login returns only after the whole batch was rejected', async () => {
+    const [first, second] = salesDoneBot.memories
+    let switching = false
+    let stored = salesDoneBot
+    const changed = refused('ACCOUNT_SWITCHED', '请核对操作结果')
+    const { actions, calls, toasts, controller, renew } = await openBot(stored, {
+      getCompanion: () => switching ? changed : ok(stored),
+      removeMemory: ({ memoryId }: { memoryId: string }) => {
+        stored = { ...stored, memories: stored.memories.filter((item) => item.memoryId !== memoryId) }
+        return ok(stored)
+      },
+      saveMemory: ({ restoreId }: { restoreId: string }) => {
+        if (restoreId === first!.memoryId) stored = { ...stored, memories: [first!] }
+        switching = true
+        return changed
+      },
+    })
+    await Promise.all(salesDoneBot.memories.map(({ memoryId }) => actions.onRemoveMemory('sales', memoryId)))
+    toasts.at(-1)!.onAction!()
+    await settle()
+    expect(controller.getState().memoryRetries).toEqual([])
+    switching = false
+    calls.length = 0
+    renew()
+    await settle()
+    expect(calls).toEqual([['getCompanion', { companionId: 'sales' }]])
+    expect(controller.getState().memoryRetries.map((entry) => entry.memoryId)).toEqual([second!.memoryId])
+    expect(shownBot(controller).memories).toEqual([first])
+  })
+
+  it('does not repeat a retry while the current sign-in cannot confirm its result', async () => {
+    let switching = false
+    const changed = refused('ACCOUNT_SWITCHED', '请核对操作结果')
+    const { actions, calls, toasts, controller, renew } = await openBot(salesDoneBot, {
+      getCompanion: () => switching ? changed : ok(salesDoneBot),
+      removeMemory: () => ok({ ...salesDoneBot, memories: [] }),
+      saveMemory: () => switching ? changed : refused('UNAVAILABLE', '写入失败'),
+    })
+    await actions.onRemoveMemory('sales', salesDoneBot.memories[0]!.memoryId)
+    toasts.at(-1)!.onAction!()
+    await settle()
+    switching = true
+    const retry = controller.getState().memoryRetries[0]!.retry
+    await Promise.all([retry(), retry()])
+    expect(calls.filter(([name]) => name === 'saveMemory')).toHaveLength(2)
+    expect(controller.getState().memoryRetries).toEqual([])
+    switching = false
+    renew()
+    await settle()
+    expect(controller.getState().memoryRetries).toEqual([])
+    expect(await retry()).toBe(false)
+    expect(calls.filter(([name]) => name === 'saveMemory')).toHaveLength(2)
+  })
+
+  it('restores only the latest text if a memory comes back and is deleted again during one undo window', async () => {
+    const original = salesDoneBot.memories[0]!
+    const edited = { ...original, text: '最新的内容' }
+    const { actions, calls, toasts, emit } = await openBot(salesDoneBot, {
+      removeMemory: () => ok({ ...salesDoneBot, memories: [] }),
+      saveMemory: () => ok({ ...salesDoneBot, memories: [edited] }),
+    })
+    await actions.onRemoveMemory('sales', original.memoryId)
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: { ...salesDoneBot, memories: [edited] } })
+    await actions.onRemoveMemory('sales', edited.memoryId)
+    toasts.at(-1)!.onAction!()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory').map(([, input]) => input.text)).toEqual([edited.text])
+  })
+
+  it('identifies the failed memory and retries only that one even after another renewal', async () => {
+    const [first, second] = salesDoneBot.memories
+    let failure = true
+    const { actions, calls, toasts, renew, controller } = await openBot(salesDoneBot, {
+      removeMemory: () => ok(salesDoneBot),
+      saveMemory: ({ text }: { text: string }) => text === second!.text && failure ? refused('UNAVAILABLE', '没有完成，请稍后再试') : ok(salesDoneBot),
+    })
+    await Promise.all(salesDoneBot.memories.map(({ memoryId }) => actions.onRemoveMemory('sales', memoryId)))
+    const undo = toasts.at(-1)
+    undo?.onAction?.()
+    await settle()
+    const { memoryRetries } = controller.getState()
+    expect(memoryRetries).toMatchObject([{ companionId: 'sales', memoryId: second!.memoryId, text: second!.text }])
+    expect(JSON.stringify(toasts)).not.toContain(second!.text)
+    failure = false
+    renew()
+    const retry = memoryRetries[0]!.retry
+    await Promise.all([retry(), retry()])
+    await retry()
+    undo?.onAction?.()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([first!.text, second!.text, second!.text])
+    expect(controller.getState().memoryRetries).toEqual([])
+  })
+
+  it('drops queued restores and late errors if the owner changes during undo', async () => {
+    let finish!: () => void
+    const writing = new Promise<void>((resolve) => { finish = resolve })
+    const { actions, calls, toasts, switchAccount, controller } = await openBot(salesDoneBot, {
+      removeMemory: () => ok(salesDoneBot),
+      saveMemory: async () => { await writing; return refused('UNAVAILABLE', '保存失败') },
+    })
+    await Promise.all(salesDoneBot.memories.map(({ memoryId }) => actions.onRemoveMemory('sales', memoryId)))
+    const undo = toasts.at(-1)!
+    undo.onAction!()
+    await settle()
+    expect(calls.filter(([name]) => name === 'saveMemory')).toHaveLength(1)
+    switchAccount()
+    finish()
+    await settle()
+    expect(undo.signal?.aborted).toBe(true)
+    expect(calls.filter(([name]) => name === 'saveMemory')).toHaveLength(1)
+    expect(toasts.at(-1)).toBe(undo)
+    expect(controller.getState().memoryRetries).toEqual([])
+  })
+
+  it('keeps failure rows on their original bot and refuses a retry after switching accounts', async () => {
+    const other = { ...salesDoneBot, companionId: 'other' }
+    const { actions, calls, toasts, controller, switchAccount } = await openBot(salesDoneBot, {
+      getCompanion: ({ companionId }: { companionId: string }) => ok(companionId === 'sales' ? salesDoneBot : other),
+      removeMemory: () => ok({ ...salesDoneBot, memories: [] }),
+      saveMemory: () => refused('UNAVAILABLE', '写入失败'),
+    })
+    await actions.onRemoveMemory('sales', salesDoneBot.memories[0]!.memoryId)
+    toasts.at(-1)!.onAction!()
+    await settle()
+    const failed = controller.getState().memoryRetries[0]!
+    expect(shownBot(controller)).toMatchObject({ memoryRetries: [failed] })
+    await actions.onOpenBot('other')
+    expect(shownBot(controller)).not.toHaveProperty('memoryRetries')
+    const error = toasts.at(-1)!
+    switchAccount()
+    expect(error.signal?.aborted).toBe(true)
+    expect(await failed.retry()).toBe(false)
+    expect(calls.filter(([name]) => name === 'saveMemory')).toHaveLength(1)
+  })
+
+  it('ignores old undo buttons and timers after an account switch', async () => {
+    vi.useFakeTimers()
+    try {
+      const [first, second] = salesDoneBot.memories
+      const { actions, calls, toasts, switchAccount } = await openBot(salesDoneBot, {
+        removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot),
+      })
+      await actions.onRemoveMemory('sales', first!.memoryId)
+      await vi.advanceTimersByTimeAsync(3000)
+      switchAccount()
+      toasts.at(-1)?.onAction?.()
+      await actions.onRemoveMemory('sales', second!.memoryId)
+      await vi.advanceTimersByTimeAsync(2000)
+      await actions.onRemoveMemory('sales', first!.memoryId)
+      toasts.at(-1)?.onAction?.()
+      await vi.runAllTimersAsync()
+      expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([second!.text, first!.text])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('never saves a waiting edit of a discarded draft into the next one', async () => {

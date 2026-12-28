@@ -8,7 +8,8 @@ import type {
 } from '../../../core/companion-contract'
 import type { UiResult } from '../../../core/common'
 import type { ToastMessage } from '../../ui/Toast'
-import type { BotsActions, BotsView, DraftChange, NewsChange, SettingsChange } from './types'
+import type { MemoryUndo } from './memory-undo'
+import type { BotsActions, BotsView, DraftChange, MemoryRetry, NewsChange, SettingsChange } from './types'
 
 type Reply<TData> = Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly code: string; readonly customerMessage: string } }>
 
@@ -25,11 +26,13 @@ export interface BotsState {
   readonly view: BotsView
   readonly loadFailed: string | null
   readonly newCompanionId: string | null
+  readonly memoryRetries: readonly MemoryRetry[]
 }
 
 export interface BotsControllerOptions {
   /** 同一个人续期后会换一份，所以每次现取。 */
   service(): BotsApi
+  memory(): MemoryUndo
   newId(): string
   showToast(message: ToastMessage): void
   onOpenMail(): void
@@ -61,7 +64,7 @@ const failedToReach = '暂时无法完成，请重试'
 export function createBotsController(options: BotsControllerOptions): BotsController {
   const { newId, showToast } = options
   const listeners = new Set<() => void>()
-  let server: BotsState = { overview: null, view: { page: 'overview' }, loadFailed: null, newCompanionId: null }
+  let server: BotsState = { overview: null, view: { page: 'overview' }, loadFailed: null, newCompanionId: null, memoryRetries: [] }
   let state = server
   /** 点了还没存完的几样，先照客户点的显示，快点几下每一下都算数。 */
   const draftEdits: { readonly draftId: string; readonly change: ShownDraftChange }[] = []
@@ -85,6 +88,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     }
     if (view.page !== 'detail') return server
     let { bot } = view
+    const memoryRetries = server.memoryRetries.filter((item) => item.companionId === bot.companionId)
+    if (memoryRetries.length) bot = { ...bot, memoryRetries }
     for (const { companionId, change: { topics, ...rest } } of botEdits) {
       if (companionId === bot.companionId) bot = { ...bot, ...rest, ...(topics && bot.news && { news: { ...bot.news, topics } }) }
     }
@@ -97,20 +102,22 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     for (const listener of [...listeners]) listener()
   }
 
-  async function call<TData>(request: () => Reply<TData>, accept?: (data: TData) => void): Promise<{ readonly ok: boolean; readonly unsure: boolean }> {
+  async function call<TData>(request: () => Reply<TData>, accept?: (data: TData) => void, scope?: AbortSignal): Promise<{ readonly ok: boolean; readonly unsure: boolean }> {
+    if (scope?.aborted) return { ok: false, unsure: false }
     let reply: Awaited<Reply<TData>>
     try {
       reply = await request()
     } catch {
-      showToast({ text: failedToReach })
+      if (!scope?.aborted) showToast({ text: failedToReach, signal: scope })
       return { ok: false, unsure: true }
     }
+    if (scope?.aborted) return { ok: false, unsure: false }
     if (reply.ok) {
       accept?.(reply.data)
       return { ok: true, unsure: false }
     }
     // 换了账号，整页会重来，不用再说一句。
-    if (reply.error.code !== 'ACCOUNT_SWITCHED') showToast({ text: reply.error.customerMessage })
+    if (reply.error.code !== 'ACCOUNT_SWITCHED') showToast({ text: reply.error.customerMessage, signal: scope })
     if (reply.error.code === 'STALE_REVISION') refreshView()
     return { ok: false, unsure: unsureCodes.has(reply.error.code) }
   }
@@ -144,6 +151,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   }
 
   function showBot(bot: CompanionDetail): void {
+    options.memory().observe(bot)
     if (server.view.page === 'detail' && server.view.bot.companionId === bot.companionId) commit({ view: { page: 'detail', bot } })
   }
 
@@ -156,6 +164,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   }
 
   function openDetail(bot: CompanionDetail, isNew = false): void {
+    options.memory().observe(bot)
     visit += 1
     commit({ view: { page: 'detail', bot }, ...(isNew && { newCompanionId: bot.companionId }) })
   }
@@ -225,7 +234,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     return once(`${companionId}:${key}`, async () => (await call(request, showBot)).ok)
   }
 
-  function editBot(companionId: string, change: ShownBotChange, request: () => Reply<CompanionDetail>): Promise<boolean> {
+  function editBot(companionId: string, change: ShownBotChange, request: () => Reply<CompanionDetail>, scope?: AbortSignal): Promise<boolean> {
     const edit = { companionId, change }
     botEdits.push(edit)
     commit()
@@ -233,13 +242,20 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       const { ok } = await call(request, (bot) => {
         botEdits.splice(botEdits.indexOf(edit), 1)
         showBot(bot)
-      })
+      }, scope)
       return ok
     }, false).finally(() => {
       const index = botEdits.indexOf(edit)
       if (index >= 0) botEdits.splice(index, 1)
       commit()
     })
+  }
+
+  function removeMemory(companionId: string, memoryId: string): Promise<boolean> {
+    const bot = currentBot(companionId)
+    const text = bot?.memories.find((memory) => memory.memoryId === memoryId)?.text
+    if (!bot || text === undefined) return Promise.resolve(false)
+    return options.memory().remove({ companionId, companionName: bot.name, memoryId, text }, enqueue)
   }
 
   function editPlan(companionId: string, change: Pick<Parameters<CompanionDomainService['updateTidyPlan']>[0], 'moveFile' | 'renameFolder'>): Promise<boolean> {
@@ -360,13 +376,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       return editBot(companionId, { ...(schedule && { schedule }), ...(ai && { ai }) }, () => options.service().updateSettings({ companionId, ...change }))
     },
     onChangeNews: (companionId, change: NewsChange) => editBot(companionId, change.topics ? { topics: change.topics } : {}, () => options.service().updateNewsSettings({ companionId, ...change })),
-    onSaveMemory: (companionId, text, memoryId) => editBot(companionId, {}, () => options.service().saveMemory({ companionId, text, ...(memoryId !== undefined && { memoryId }) })),
-    onRemoveMemory: (companionId, memoryId) => once(`${companionId}:memory:${memoryId}`, async () => {
-      const text = currentBot(companionId)?.memories.find((memory) => memory.memoryId === memoryId)?.text
-      const ok = await editBot(companionId, {}, () => options.service().removeMemory({ companionId, memoryId }))
-      if (ok && text !== undefined) showToast({ text: '已删除记忆', actionLabel: '撤销', onAction: () => void actions.onSaveMemory(companionId, text) })
-      return ok
-    }),
+    onSaveMemory: (companionId, text, memoryId) => editBot(companionId, {}, () => options.service().saveMemory({ companionId, text, ...(memoryId !== undefined && { memoryId }) }), options.memory().scope),
+    onRemoveMemory: (companionId, memoryId) => once(`${companionId}:memory:${memoryId}`, () => removeMemory(companionId, memoryId)),
     onDecideNewFiles: (companionId, decision) => onBot(companionId, 'files', async () => {
       const files = currentBot(companionId)?.newFiles ?? server.overview?.companions.find((bot) => bot.companionId === companionId)?.newFiles ?? []
       return (await call(() => options.service().decideNewFiles({ companionId, fileIds: files.map(({ fileId }) => fileId), decision }), showBot)).ok
@@ -401,10 +412,17 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     },
     reload: () => void loadOverview(),
     connect() {
+      const stopMemory = options.memory().subscribe((memoryRetries, bot) => {
+        const view = bot && currentBot(bot.companionId) ? { page: 'detail' as const, bot } : server.view
+        commit({ memoryRetries, view })
+      })
       const unsubscribe = options.service().subscribe(handle)
       void loadOverview()
       refreshView()
-      return unsubscribe
+      return () => {
+        stopMemory()
+        unsubscribe()
+      }
     },
   }
 }

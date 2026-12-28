@@ -27,6 +27,95 @@ function installTidyHost() {
   }
 }
 
+// 预览页的 Bot 不会变化。这里用正式入口，记录真正发到主程序的操作。
+function installBotsHost() {
+  const ok = (data) => ({ ok: true, data })
+  const service = (methods) => new Proxy({ subscribe: () => () => undefined, ...methods }, {
+    get: (target, key) => target[key] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不可用', retryable: false } })),
+  })
+  const owner = { siteId: 'xm', userId: 7 }
+  const session = {
+    authenticated: true, sessionRevision: 1, lease: { ...owner, sessionRevision: 1 }, account: { userId: 7, username: 'demo', displayName: '示例', group: 'default' },
+    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
+  }
+  const sample = () => import('/xingmang/panels/fixtures/bots.ts')
+  const stored = new Map()
+  let current = session
+  const listeners = new Set()
+  window.expireBotLogin = () => {
+    const notice = { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' }
+    for (const listener of listeners) listener({ type: 'session-expired', sessionRevision: 2, notice })
+  }
+  window.changeBotSession = (userId, sessionRevision) => {
+    const next = { ...session, sessionRevision, account: { ...session.account, userId }, lease: { ...owner, userId, sessionRevision } }
+    current = next
+    for (const listener of listeners) listener({ type: 'session-changed', sessionRevision, session: next })
+  }
+  const switched = { ok: false, error: { code: 'ACCOUNT_SWITCHED', customerMessage: '请在原账号中核对操作结果', retryable: false } }
+  // 主程序会在写之前和交回结果时分别核对登录。存好以后换了登录，界面拿不到这一次的结果。
+  async function written(revision, result) {
+    stored.set(result.companionId, result)
+    if (window.delayBotReply) {
+      window.delayBotReply = false
+      await new Promise((resolve) => { window.finishBotWrite = resolve })
+    }
+    return !window.switchingBotLogin && revision === current.sessionRevision ? ok(result) : switched
+  }
+  window.botCalls = []
+  const bots = (revision) => service({
+    getOverview: async () => ok({ ...(await sample()).overview, sessionRevision: revision }),
+    getCompanion: async ({ companionId }) => {
+      if (window.switchingBotLogin) {
+        window.readWhileSwitching = true
+        return switched
+      }
+      if (revision !== current.sessionRevision) return switched
+      if (!stored.has(companionId)) {
+        const { newsBot, salesDoneBot } = await sample()
+        stored.set(companionId, companionId === 'news' ? newsBot : salesDoneBot)
+      }
+      window.botRevision = revision
+      return ok(stored.get(companionId))
+    },
+    removeMemory: async ({ companionId, memoryId }) => {
+      if (revision !== current.sessionRevision) return switched
+      const bot = stored.get(companionId)
+      return written(revision, { ...bot, memories: bot.memories.filter((entry) => entry.memoryId !== memoryId) })
+    },
+    saveMemory: async ({ companionId, text, restoreId, memoryId }) => {
+      if (revision !== current.sessionRevision) return switched
+      window.botCalls.push(['save', companionId, text])
+      window.savedAtRevision = revision
+      if (window.failOnce === text) {
+        window.failOnce = null
+        return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: '保存失败', retryable: true } }
+      }
+      const bot = stored.get(companionId)
+      let { memories } = bot
+      if (memoryId) memories = memories.map((entry) => entry.memoryId === memoryId ? { ...entry, text } : entry)
+      else if (!memories.some((entry) => entry.memoryId === restoreId)) {
+        memories = [...memories, { memoryId: restoreId ?? crypto.randomUUID(), text }]
+      }
+      return written(revision, { ...bot, memories })
+    },
+    remove: async ({ companionId }) => {
+      window.botCalls.push(['remove', companionId])
+      return ok({ undoToken: 'restore-sales' })
+    },
+    undoRemove: async ({ undoToken }) => {
+      window.botCalls.push(['undo', undoToken])
+      return ok((await sample()).salesDoneBot)
+    },
+  })
+  window.xingmangUi = {
+    window: service({ getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({ getSession: async () => ok(current), subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }),
+    billing: service({}), recovery: service({}),
+    chat: service({ listDrafts: async () => ok({ owner, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
+    domains: { list: async () => ok({ ready: ['bots', 'settings'], failed: [] }), forSession: (revision) => ({ bots: bots(revision), settings: service({}) }) },
+  }
+}
+
 export default function register({ check, open, visit }) {
   const openBots = (scenario) => open(scenario, '.bots-page')
 
@@ -79,6 +168,271 @@ export default function register({ check, open, visit }) {
       await page.close()
     }
   })
+
+  async function openSales(page) {
+    await page.getByRole('button', { name: /^Bot/ }).first().click()
+    await page.locator('.bots-page').getByRole('button', { name: /对账/ }).first().click()
+    await page.getByRole('button', { name: '删除 Bot' }).waitFor()
+  }
+
+  async function withSalesBot(shared, run) {
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.addInitScript(installBotsHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await openSales(page)
+      await run(page)
+    } finally {
+      await page.close()
+    }
+  }
+
+  check('deleting a bot asks first, defaults to cancel and still offers undo', (shared) => withSalesBot(shared, async (page) => {
+    const remove = page.getByRole('button', { name: '删除 Bot', exact: true })
+    const question = page.getByRole('dialog', { name: '删除 Bot' })
+    await remove.click()
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [])
+    assert.match(await question.innerText(), /销售对账.*记忆.*运行记录/)
+    assert.equal(await question.getByRole('button', { name: '取消' }).evaluate((button) => button === document.activeElement), true)
+    await page.keyboard.press('Enter')
+    assert.equal(await question.count(), 0)
+    await remove.click()
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [])
+    await remove.click()
+    await question.getByRole('button', { name: '删除', exact: true }).click()
+    await page.getByRole('button', { name: '撤销' }).click()
+    await remove.waitFor()
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [['remove', 'sales'], ['undo', 'restore-sales']])
+  }))
+
+  check('deleting two bot memories leaves both recoverable from the visible undo button', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    const original = await list.locator('div > span').allTextContents()
+    assert.equal(original.length, 2)
+    await remove.click()
+    await page.getByText('已删除记忆', { exact: true }).waitFor()
+    // 两次各自独立的点击，第二次不会被当作双击。
+    await page.waitForTimeout(550)
+    await remove.click()
+    await list.getByText('暂无记忆').waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await page.getByRole('button', { name: '撤销' }).click()
+    await list.locator('div > span').nth(1).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.botCalls), original.map((text) => ['save', 'sales', text]))
+    assert.deepEqual(await list.locator('div > span').allTextContents(), original)
+  }))
+
+  check('bot memory undo follows the current login for the same owner and vanishes on a switch', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    const undo = page.getByRole('button', { name: '撤销' })
+    const original = await list.locator('div > span').allTextContents()
+    await remove.click()
+    await undo.waitFor()
+    await page.evaluate(() => window.changeBotSession(7, 2))
+    await page.waitForFunction(() => window.botRevision === 2)
+    await undo.click()
+    assert.equal(await page.evaluate(() => window.savedAtRevision), 2)
+    assert.deepEqual(await list.locator('div > span').allTextContents(), [original[1], original[0]])
+    await remove.click()
+    await undo.waitFor()
+    await undo.focus()
+    await page.evaluate(() => window.changeBotSession(8, 3))
+    await page.locator('.bots-page').waitFor({ state: 'detached' })
+    assert.equal(await undo.count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [['save', 'sales', original[0]]])
+  }))
+
+  check('bot memory undo survives leaving for home but not changing owners there', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const home = page.getByRole('button', { name: '返回首页', exact: true })
+    const undo = page.getByRole('button', { name: '撤销' })
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    await remove.click()
+    await undo.waitFor()
+    await home.click()
+    await list.waitFor({ state: 'detached' })
+    assert.equal(await undo.count(), 1)
+    await undo.click()
+    await openSales(page)
+    assert.equal(await list.locator('div > span').count(), 2)
+    await remove.click()
+    await undo.waitFor()
+    await home.click()
+    await list.waitFor({ state: 'detached' })
+    assert.equal(await undo.count(), 1)
+    await undo.focus()
+    await page.evaluate(() => window.changeBotSession(8, 2))
+    await page.waitForFunction(() => !document.querySelector('.xm-toast button'))
+    assert.equal(await page.evaluate(() => window.botCalls.length), 1)
+  }))
+
+  check('bot memory undo finishes the batch away from the page and keeps only the failed retry', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const original = await list.locator('div > span').allTextContents()
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    await remove.click()
+    await page.getByText('已删除记忆', { exact: true }).waitFor()
+    await page.waitForTimeout(550)
+    await remove.click()
+    await list.getByText('暂无记忆').waitFor()
+    await page.evaluate((text) => { window.delayBotReply = true; window.failOnce = text }, original[1])
+    await page.getByRole('button', { name: '撤销' }).click()
+    await page.waitForFunction(() => !!window.finishBotWrite)
+    await page.getByRole('button', { name: '返回首页', exact: true }).click()
+    await list.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.finishBotWrite())
+    await openSales(page)
+    assert.deepEqual(await page.evaluate(() => window.botCalls), original.map((text) => ['save', 'sales', text]))
+    assert.ok((await list.getByRole('status').innerText()).includes(original[1]))
+    await list.getByRole('button', { name: '重试' }).click()
+    await list.getByRole('status').waitFor({ state: 'detached' })
+    assert.deepEqual(await list.locator('div > span').allTextContents(), original)
+    assert.equal(await page.evaluate(() => window.botCalls.length), 3)
+  }))
+
+  check('bot memory deletion is undoable after a failed login switch masks a successful write', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const undo = page.getByRole('button', { name: '撤销' })
+    await page.evaluate(() => { window.delayBotReply = true })
+    await list.getByRole('button', { name: '删除', exact: true }).first().click()
+    await page.waitForFunction(() => !!window.finishBotWrite)
+    await page.evaluate(() => window.changeBotSession(7, 3))
+    await page.waitForFunction(() => window.botRevision === 3)
+    await page.evaluate(() => window.finishBotWrite())
+    await undo.click()
+    await list.locator('div > span').nth(1).waitFor()
+    assert.equal(await page.evaluate(() => window.savedAtRevision), 3)
+  }))
+
+  check('bot memory undo uses the renewed login after a blocked read away from the page', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    await page.evaluate(() => { window.delayBotReply = true })
+    await list.getByRole('button', { name: '删除', exact: true }).first().click()
+    await page.waitForFunction(() => !!window.finishBotWrite)
+    await page.getByRole('button', { name: '返回首页', exact: true }).click()
+    await list.waitFor({ state: 'detached' })
+    await page.evaluate(() => {
+      window.switchingBotLogin = true
+      window.finishBotWrite()
+    })
+    await page.waitForFunction(() => window.readWhileSwitching)
+    await page.evaluate(() => {
+      window.switchingBotLogin = false
+      window.changeBotSession(7, 3)
+    })
+    await page.getByRole('button', { name: '撤销' }).click()
+    await openSales(page)
+    assert.equal(await list.locator('div > span').count(), 2)
+    assert.equal(await page.evaluate(() => window.savedAtRevision), 3)
+    assert.equal(await page.evaluate(() => window.botCalls.length), 1)
+  }))
+
+  check('bot memory undo checks the stored id when a login change masks the reply', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    const undo = page.getByRole('button', { name: '撤销' })
+    await remove.click()
+    await undo.waitFor()
+    await page.evaluate(() => { window.delayBotReply = true })
+    await undo.click()
+    await page.waitForFunction(() => !!window.finishBotWrite)
+    await page.evaluate(() => window.changeBotSession(7, 3))
+    await page.waitForFunction(() => window.botRevision === 3)
+    await page.evaluate(() => window.finishBotWrite())
+    await list.getByRole('button', { name: '编辑', exact: true }).last().click()
+    await list.getByRole('textbox', { name: '编辑记忆' }).fill('这次编辑的新文字')
+    await list.getByRole('button', { name: '保存', exact: true }).click()
+    await list.getByText('这次编辑的新文字', { exact: true }).waitFor()
+    await list.getByRole('button', { name: '删除', exact: true }).last().click()
+    await undo.waitFor()
+    assert.equal(await list.getByRole('button', { name: '重试' }).count(), 0)
+    await undo.click()
+    await list.getByText('这次编辑的新文字', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '返回首页', exact: true }).click()
+    await openSales(page)
+    assert.equal(await list.getByText('这次编辑的新文字', { exact: true }).count(), 1)
+  }))
+
+  check('a cross-bot memory failure names and marks only the affected bot until the retry succeeds', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    const bot = (name) => page.locator('.xm-column .bots-entry').filter({ hasText: name })
+    const sales = bot('销售对账')
+    const news = bot('每日资讯')
+    const first = await list.locator('div > span').first().innerText()
+    await page.evaluate((text) => { window.failOnce = text }, first)
+    await remove.click()
+    await page.getByText('已删除记忆', { exact: true }).waitFor()
+    await news.click()
+    await list.getByText('标题保持简短').waitFor()
+    await remove.click()
+    await page.getByText('已从 2 个 Bot 删除 2 条记忆').waitFor()
+    await page.getByRole('button', { name: '撤销' }).click()
+    await list.locator('div > span').nth(1).waitFor()
+    await page.locator('.xm-toast').waitFor()
+    assert.match(await page.locator('.xm-toast').innerText(), /销售对账.*记忆未恢复/)
+    assert.equal(await list.getByRole('button', { name: '重试' }).count(), 0)
+    assert.match(await sales.innerText(), /待回答/)
+    assert.match(await sales.innerText(), /记忆未恢复/)
+    assert.doesNotMatch(await news.innerText(), /记忆未恢复/)
+    assert.ok(await sales.locator('.xm-column-label').evaluate((label) => label.scrollWidth <= label.clientWidth))
+    await page.getByRole('button', { name: '返回首页', exact: true }).click()
+    await list.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.changeBotSession(7, 2))
+    await page.getByRole('button', { name: /^Bot/ }).first().click()
+    await sales.getByText('记忆未恢复').waitFor()
+    await sales.click()
+    await list.getByRole('button', { name: '重试' }).click()
+    await list.getByText(first, { exact: true }).waitFor()
+    assert.doesNotMatch(await sales.innerText(), /记忆未恢复/)
+    assert.match(await sales.innerText(), /待回答/)
+    assert.equal(await page.evaluate(() => window.savedAtRevision), 2)
+    assert.equal(await page.evaluate(() => window.botCalls.length), 3)
+  }))
+
+  check('a failed bot memory remains retryable after leaving the expired session dialog and returning as the same owner', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const first = await list.locator('div > span').first().innerText()
+    await page.evaluate((text) => { window.failOnce = text }, first)
+    await list.getByRole('button', { name: '删除', exact: true }).first().click()
+    await page.getByRole('button', { name: '撤销' }).click()
+    const retry = list.getByRole('button', { name: '重试' })
+    await retry.waitFor()
+    await page.evaluate(() => window.expireBotLogin())
+    await page.getByRole('dialog', { name: '重新登录' }).getByRole('button', { name: '切换账号' }).click()
+    await list.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.changeBotSession(7, 3))
+    await page.locator('.xm-column .bots-entry').filter({ hasText: '销售对账' }).click()
+    await retry.click()
+    await list.getByText(first, { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.savedAtRevision), 3)
+    assert.equal(await page.evaluate(() => window.botCalls.length), 2)
+  }))
+
+  check('a failed bot memory stays beside its own retry button until saved', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const remove = list.getByRole('button', { name: '删除', exact: true }).first()
+    const original = await list.locator('div > span').allTextContents()
+    await page.evaluate((text) => { window.failOnce = text }, original[1])
+    await remove.click()
+    await page.getByText('已删除记忆', { exact: true }).waitFor()
+    await page.waitForTimeout(550)
+    await remove.click()
+    await list.getByText('暂无记忆').waitFor()
+    await page.getByRole('button', { name: '撤销' }).click()
+    const retry = list.getByRole('button', { name: '重试' })
+    await page.getByText('保存失败', { exact: true }).waitFor()
+    assert.equal(await retry.count(), 1)
+    assert.ok((await list.getByRole('status').innerText()).includes(original[1]))
+    await page.locator('.xm-toast').waitFor({ state: 'hidden' })
+    await retry.click()
+    await retry.waitFor({ state: 'hidden' })
+    assert.deepEqual(await list.locator('div > span').allTextContents(), original)
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [...original, original[1]].map((text) => ['save', 'sales', text]))
+  }))
 
   // 一种窗口一条，分得开，不挤在同一份里。
   for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
