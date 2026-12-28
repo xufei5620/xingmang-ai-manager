@@ -36,7 +36,7 @@ async function installFakeHost(platform) {
     accountLabel: '星芒账号',
     tools: [...Object.entries(agentIds), ...desktopTools].map(([provider, id]) => ({
       id, status: agentStatus[id] ?? (installed[provider] ? { kind: 'installed', version: '1.0.0', updateVersion: null } : { kind: 'not-installed' }),
-      sources: id === 'codex' || id === 'codex-desktop' ? ['account', 'customer-own-credential'] : ['account'],
+      sources: id === 'codex' || id === 'codex-desktop' ? ['account', 'official', 'customer-own-credential'] : ['account'],
       source: ownKeySources.has(id) ? 'customer-own-credential' : 'account',
       needsRestart: false, modelId: null, locationLabel: null, canOpenLocation: false, canReinstall: false, canUninstall: false,
     })),
@@ -72,14 +72,14 @@ async function installFakeHost(platform) {
   world.launchSucceeded = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'success', message })
   world.launchFailed = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'problem', message })
   world.cancelOpen = (toolId) => agentEvents.emit({ type: 'launch-cancelled', sessionRevision: 1, toolId })
-  world.sourceChanged = (toolId, message = '账号已切换') => agentEvents.emit({ type: 'notice', action: 'change', sessionRevision: 1, toolId, tone: 'success', message })
+  world.sourceChanged = (toolId, message = '账号已切换', extra = {}) => agentEvents.emit({ type: 'notice', action: 'change', sessionRevision: 1, toolId, tone: 'success', message, ...extra })
   world.signOut = () => accountEvents.emit({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
   world.expire = () => accountEvents.emit({ type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'sessionExpired', customerMessage: '登录已过期' } })
-  world.switchAccount = () => {
-    const lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
-    const account = { userId: 8, username: 'member-8', displayName: '客户 8', group: 'default' }
-    accountEvents.emit({ type: 'account-scope-reset', sessionRevision: 2, lease })
-    accountEvents.emit({ type: 'session-changed', sessionRevision: 2, session: { ...session, sessionRevision: 2, lease, account } })
+  world.switchAccount = (userId = 8, sessionRevision = 2) => {
+    const lease = { siteId: 'xm', userId, sessionRevision }
+    const account = { userId, username: `member-${userId}`, displayName: `客户 ${userId}`, group: 'default' }
+    accountEvents.emit({ type: 'account-scope-reset', sessionRevision, lease })
+    accountEvents.emit({ type: 'session-changed', sessionRevision, session: { ...session, sessionRevision, lease, account } })
   }
   world.grokUpdateFailed = () => {
     agentIds.grok = 'grok'
@@ -113,8 +113,17 @@ async function installFakeHost(platform) {
       }),
     }),
     agents: service({
-      subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()), launch: record('launch'), install: record('agents.install'),
+      subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()), install: record('agents.install'),
+      launch: (input) => {
+        if (world.cannotLaunch) throw new Error('unavailable')
+        return record('launch')(input)
+      },
+      setSource: (input) => {
+        world.calls.push(['setSource', input])
+        return world.changeSource?.() ?? Promise.resolve(ok({ accepted: true }))
+      },
       saveOwnKey: ({ toolId }) => new Promise((resolve) => {
+        world.notSaved = () => resolve({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED', customerMessage: '未能保存，请重新填写。', retryable: true } })
         world.saved = (restartHint) => {
           ownKeySources.add(toolId)
           agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
@@ -130,7 +139,16 @@ async function installFakeHost(platform) {
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => ok(await catalog()), setDefaultProvider: record('setDefaultProvider'),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    domains: { list: async () => ok({ ready: Object.keys(domains), failed: [] }), forSession: () => domains },
+    domains: {
+      list: async () => ok({ ready: Object.keys(domains), failed: [] }),
+      // 和正式的 preload 一样，每次登录只把自己这轮的结果交给页面。
+      forSession: (revision) => ({
+        ...domains,
+        agents: service({ ...domains.agents, subscribe: (listener) => agentEvents.subscribe((event) => {
+          if (event.sessionRevision === revision) listener(event)
+        }) }),
+      }),
+    },
   }
 }
 
@@ -553,6 +571,97 @@ export default function register({ check, open, visit }) {
 
   const restartHint = '如果 Codex 桌面端还开着，请在 Codex 窗口中按 ⌘Q 完全退出，再点「打开原版」让新设置生效。'
 
+  async function chooseOfficial(page, reply) {
+    await page.evaluate(async (mode) => {
+      await window.world.finish('codex')
+      window.world.changeSource = () => {
+        const failure = { ok: false, error: { code: 'TOOL_BUSY', customerMessage: '正在处理上一次切换。', retryable: true } }
+        if (mode === 'busy') return Promise.resolve(failure)
+        if (mode === 'throw') throw new Error('unavailable')
+        if (mode === 'wait') return new Promise((resolve, reject) => {
+          window.world.refuse = () => resolve(failure)
+          window.world.rejectChange = () => reject(new Error('unavailable'))
+        })
+        return Promise.resolve({ ok: true, data: { accepted: true } })
+      }
+    }, reply)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('button', { name: '管理 Codex', exact: true }).click()
+    await page.getByRole('dialog', { name: 'Codex', exact: true }).getByRole('radio', { name: /官方账号/ }).click()
+    assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'official' }])
+  }
+
+  check('a source switch refused after leaving the page does not reach a new login', (shared) => withHost(shared, async (page) => {
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await chooseOfficial(page, 'wait')
+    await page.keyboard.press('Escape')
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    await page.evaluate(() => window.world.switchAccount())
+    await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    await page.evaluate(() => window.world.refuse())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
+
+  for (const [change, reply, late] of [['switchAccount', 'busy', 'refuse'], ['expire', 'throw', 'rejectChange']]) {
+    check(`a source switch refusal follows the customer home but clears with the queued result upon ${change}`, (shared) => withHost(shared, async (page) => {
+      await chooseOfficial(page, reply)
+      const refusal = page.getByText(reply === 'busy' ? '正在处理上一次切换。' : '操作未完成，请重试', { exact: true })
+      await refusal.waitFor({ timeout: 3000 })
+      await page.evaluate(() => window.world.sourceChanged('codex', '上一次切换没有完成。', { tone: 'problem' }))
+      await page.keyboard.press('Escape')
+      await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+      await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+      assert.ok(await refusal.isVisible())
+      await page.evaluate((fn) => window.world[fn](), change)
+      if (change === 'switchAccount') await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+      else await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+    }))
+
+    check(`a source switch drops both an event at ${change} and a late ${late} after returning to the original customer`, (shared) => withHost(shared, async (page) => {
+      await chooseOfficial(page, 'wait')
+      await page.keyboard.press('Escape')
+      await page.evaluate((fn) => {
+        window.world[fn]()
+        // 旧页面此时仍有它的订阅，React 还没来得及换到下一次登录。
+        window.world.sourceChanged('codex', '旧登录的切换失败。', { tone: 'problem' })
+      }, change)
+      if (change === 'switchAccount') await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+      else await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+      await page.evaluate(() => window.world.switchAccount(7, 3))
+      await page.getByRole('button', { name: '客户 7 的账号' }).waitFor({ timeout: 3000 })
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      await page.getByRole('article', { name: 'Codex', exact: true }).waitFor()
+      await page.evaluate((finish) => {
+        window.world[finish]()
+        window.world.sourceChanged('codex', '旧登录的切换失败。', { tone: 'problem' })
+      }, late)
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+      await page.evaluate(() => window.world.sourceChanged('codex', '这次切换失败。', { tone: 'problem', sessionRevision: 3 }))
+      await page.getByText('这次切换失败。', { exact: true }).waitFor({ timeout: 3000 })
+      await page.evaluate(() => window.world.switchAccount(8, 4))
+      await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+    }))
+  }
+
+  check('a source switch keeps a long check result separate from the quit instruction in a small window', (shared) => withHost(shared, async (page) => {
+    await resize(page, { width: 960, height: 560 })
+    await chooseOfficial(page, 'accepted')
+    const message = '已改用当前账号。已经打开的工具仍会使用先前的设置，请保存好工作。当前账号余额不足。请检查账号和用量，确认可用后再试。'
+    await page.evaluate(([text, hint]) => window.world.sourceChanged('codex', text, { restartHint: hint }), [message, restartHint])
+    const notice = page.locator('.xm-toast > span')
+    await notice.waitFor({ timeout: 3000 })
+    assert.equal(await notice.innerText(), `${message}\n${restartHint}`)
+    const size = await notice.evaluate((node) => ({ shown: node.clientHeight, full: node.scrollHeight, bottom: node.getBoundingClientRect().bottom }))
+    assert.ok(size.full <= size.shown + 1 && size.bottom < 560, JSON.stringify(size))
+  }, 'macos'))
+
   check('the whole Codex switch warning and quit instruction fit in a narrow Mac window', (shared) => withHost(shared, async (page) => {
     await resize(page, { width: 960, height: 560 })
     await page.evaluate(() => window.world.finish('codex'))
@@ -571,7 +680,7 @@ export default function register({ check, open, visit }) {
       const form = await openKeyForm(page, name, name === 'Codex 桌面端')
       await page.evaluate((hint) => window.world.saved(hint), restartHint)
       await form.waitFor({ state: 'detached' })
-      assert.equal(await page.locator('.xm-toast > span').innerText(), `API Key 已保存。${restartHint}`)
+      assert.equal(await page.locator('.xm-toast > span').innerText(), `API Key 已保存。\n${restartHint}`)
       await page.evaluate(() => window.world.switchAccount())
       await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
       assert.equal(await page.locator('.xm-toast').count(), 0)
@@ -592,6 +701,17 @@ export default function register({ check, open, visit }) {
     await page.evaluate((hint) => window.world.saved(hint), restartHint)
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
+
+  check('a visible personal key error and its input disappear when the login expires', (shared) => withHost(shared, async (page) => {
+    const form = await openKeyForm(page, 'Codex')
+    await page.evaluate(() => window.world.notSaved())
+    const error = form.getByText('未能保存，请重新填写。', { exact: true })
+    await error.waitFor({ timeout: 3000 })
+    await page.evaluate(() => window.world.expire())
+    await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+    assert.equal(await page.getByText('未能保存，请重新填写。', { exact: true }).count(), 0)
+    assert.equal(await page.getByRole('dialog', { name: 'Codex 的 API Key', includeHidden: true }).count(), 0)
   }))
 
   check('an agent launch failure follows the customer home once and releases its listener', (shared) => withHost(shared, async (page) => {
@@ -621,6 +741,21 @@ export default function register({ check, open, visit }) {
     await home.click()
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
     assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+  }))
+
+  check('an agent launch that throws immediately releases its listener and clears the error on expiry', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(async () => {
+      await window.world.finish('codex')
+      window.world.cannotLaunch = true
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const before = await page.evaluate(() => window.world.agentListeners())
+    await page.getByRole('article', { name: 'Codex', exact: true }).getByRole('button', { name: '打开原版' }).click()
+    await page.getByText('操作未完成，请重试', { exact: true }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), before)
+    await page.evaluate(() => window.world.expire())
+    await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+    assert.equal(await page.locator('.xm-toast').count(), 0)
   }))
 
   check('an agent launch keeps one listener across repeat clicks and clears it on cancellation or sign-out', (shared) => withHost(shared, async (page) => {

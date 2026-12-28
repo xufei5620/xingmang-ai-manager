@@ -2,11 +2,13 @@ import { useCallback, useEffect, useState } from 'react'
 
 export interface ToastMessage {
   text: string
+  /** 接下来要做的事另起一行，不能挤掉上面的检查结果。 */
+  detail?: string
   actionLabel?: string
   onAction?(): void
   /** 有下一步要做的提示不能被普通成功消息盖掉。 */
   important?: boolean
-  /** 从收到提示起就监听，排队时也能撤回。离开队列时停止监听。 */
+  /** 同一份监听函数代表同一个有效期，到期时连排队的也一起撤回。 */
   until?(remove: () => void): () => void
 }
 
@@ -37,7 +39,7 @@ export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
   const { shown, waiting } = line
   if (message.actionLabel) return { shown: message, waiting: shown?.important && !shown.actionLabel ? [shown, ...waiting] : waiting }
   if (!shown || (!shown.actionLabel && !shown.important && waiting.length === 0)) return { shown: message, waiting }
-  if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.until === message.until && toast.important === message.important)) return line
+  if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.detail === message.detail && toast.until === message.until && toast.important === message.important)) return line
   const before = message.important ? waiting.findIndex((item) => !item.important) : -1
   return { shown, waiting: before < 0 ? [...waiting, message] : [...waiting.slice(0, before), message, ...waiting.slice(before)] }
 }
@@ -71,8 +73,10 @@ export function createToastQueue(render: (toast: KeyedToast | undefined) => void
     const next = receiveToast(line, item)
     if (next === line) return
     if (item.until) subscriptions.set(item, item.until(() => {
-      if (line.shown === item) dismiss(item.key)
-      else if (line.waiting.includes(item)) update({ ...line, waiting: line.waiting.filter((other) => other !== item) })
+      // 一次收完，免得撤第一条时又把同一人的下一条推到前台。旧的回调不能收走新登录的提示。
+      if (!subscriptions.has(item)) return
+      const waiting = line.waiting.filter((other) => other.until !== item.until)
+      update(line.shown?.until === item.until ? dismissToast({ waiting }) : { ...line, waiting })
     }))
     update(next)
   }
@@ -103,8 +107,10 @@ export function Toast({ message, onDismiss }: { message: ToastMessage; onDismiss
   }, [held, onDismiss])
   return (
     <div className="xm-toast" role="status" onMouseEnter={() => setHeld(true)} onMouseLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
-      {/* 退出指引在自检结果之后，小窗口的第三行不一定放得下。 */}
-      <span style={message.important ? { WebkitLineClamp: 'unset' } : undefined}>{shortenQuotedNames(message.text)}</span>
+      <span style={message.important ? { WebkitLineClamp: 'unset' } : undefined}>
+        {message.important ? message.text : shortenQuotedNames(message.text)}
+        {message.detail && <span style={{ display: 'block' }}>{message.detail}</span>}
+      </span>
       {message.actionLabel
         ? <button type="button" onClick={() => { onDismiss(); message.onAction?.() }}>{message.actionLabel}</button>
         : <i />}

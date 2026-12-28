@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AgentsDomainService, AgentToolId } from '../../../core/agents-contract'
+import type { AgentsAccepted, AgentsDomainService, AgentToolId } from '../../../core/agents-contract'
 import type { UiResult } from '../../../core/common'
 import { AgentsPage } from '../../pages/agents/AgentsPage'
 import { agentChatProvider, deepSeekInstalled } from '../../pages/agents/agents-state'
@@ -26,7 +26,7 @@ function untilLoginEnds(remove: () => void): () => void {
 // 打开先回「已受理」，真正的结果可能在切页以后才到。同一次登录、同一工具只等一份。
 const opening = new WeakMap<AgentsApi, Set<AgentToolId>>()
 
-function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: HostPageProps['showToast']): void {
+async function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: HostPageProps['showToast']): Promise<void> {
   const pending = opening.get(agents) ?? new Set<AgentToolId>()
   if (pending.has(toolId)) return
   opening.set(agents, pending)
@@ -50,13 +50,15 @@ function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: HostPageP
     if (message) showToast({ text: message, important: true, until: untilLoginEnds })
   }
 
-  void agents.launch({ toolId }).then(
-    (result) => { if (!result.ok) finish(result.error.code === 'ACCOUNT_SWITCHED' ? undefined : result.error.customerMessage) },
-    () => finish('操作未完成，请重试'),
-  )
+  try {
+    const result = await agents.launch({ toolId })
+    if (!result.ok) finish(result.error.code === 'ACCOUNT_SWITCHED' ? undefined : result.error.customerMessage)
+  } catch {
+    finish('操作未完成，请重试')
+  }
 }
 
-function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToast, navigate, restartComputer }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, signedIn, platform, openedId, chat, chatState, showToast, navigate, restartComputer }: HostPageProps<'agents'>) {
   const { agents } = domains
   const openLocation = useOpenActions(agents)
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
@@ -67,19 +69,25 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
   useEffect(() => { toast.current = showToast })
 
   useEffect(() => {
+    if (!signedIn) return undefined
     function showUnread(text: string): void {
       setSnapshot((shown) => (shown.tools.some(({ status }) => status.kind !== 'checking') ? shown : blankSnapshot('unknown')))
       toast.current({ text })
     }
     let current = true
     let pushed = false
+    // 过期时页面会留在登录框后面。不要等 React 换掉旧订阅才开始挡旧事件。
+    const stop = untilLoginEnds(() => {
+      current = false
+      setOwnKeyToolId(undefined)
+    })
     const unsubscribe = agents.subscribe((event) => {
       if (!current) return
       if (event.type === 'notice') {
         if (event.action === 'launch') return
         // 通知没有单独的安装事件类型，只替换装好的那一句，保留主程序的其他提示。
         const installed = event.toolId === 'deepseek' && event.tone === 'success' && event.message.includes('已装好')
-        if (event.action === 'change') toast.current({ text: event.message, important: true, until: untilLoginEnds })
+        if (event.action === 'change') toast.current({ text: event.message, detail: event.restartHint, important: true, until: untilLoginEnds })
         else toast.current({ text: installed ? `${agentLooks.deepseek.name} ${deepSeekInstalled}` : event.message })
       } else if (event.type === 'snapshot-changed') {
         pushed = true
@@ -94,9 +102,10 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
     }, () => { if (current && !pushed) showUnread('暂时无法读取工具，请重试') })
     return () => {
       current = false
+      stop()
       unsubscribe()
     }
-  }, [agents])
+  }, [agents, signedIn])
 
   const opened = snapshot.tools.find(({ id }) => id === openToolId)
   const modelsToolId = opened?.modelId ? opened.id : undefined
@@ -121,7 +130,7 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
   }
 
   const install = forTool((toolId) => send(agents.install({ toolIds: [toolId] })))
-  const openOwnWindow = forTool((toolId) => launchTool(agents, toolId, showToast))
+  const openOwnWindow = forTool((toolId) => void launchTool(agents, toolId, showToast))
   const openInChat = forTool((toolId) => {
     const providerId = agentChatProvider(toolId)
     if (!providerId || !chat) return toast.current({ text: '暂时无法打开对话，请稍后重试' })
@@ -131,23 +140,30 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
     navigate('home')
   })
 
-  async function saveOwnKey(toolId: AgentToolId, ownApiKey: string): Promise<string | undefined> {
+  // 请求发出去前就认准这次登录。受理前的拒绝直接返回，受理后的结果走上面的 notice。
+  async function changeSetting(request: () => Promise<UiResult<AgentsAccepted>>, kind: 'change' | 'save-key'): Promise<string | undefined> {
     let current = true
     const stop = untilLoginEnds(() => {
       current = false
       stop()
-      setOwnKeyToolId(undefined)
     })
-    try {
-      const result = await agents.saveOwnKey({ toolId, ownApiKey })
+    function failed(text: string): string | undefined {
       if (!current) return undefined
-      if (!result.ok) return result.error.customerMessage
+      if (kind === 'save-key') return text
+      toast.current({ text, important: true, until: untilLoginEnds })
+      return undefined
+    }
+    try {
+      const result = await request()
+      if (!current) return undefined
+      if (!result.ok) return result.error.code === 'ACCOUNT_SWITCHED' ? undefined : failed(result.error.customerMessage)
+      if (kind !== 'save-key') return undefined
       const { restartHint } = result.data
       setOwnKeyToolId(undefined)
-      toast.current({ text: restartHint ? `API Key 已保存。${restartHint}` : 'API Key 已保存', important: Boolean(restartHint), until: untilLoginEnds })
+      toast.current({ text: restartHint ? 'API Key 已保存。' : 'API Key 已保存', detail: restartHint, important: Boolean(restartHint), until: untilLoginEnds })
       return undefined
     } catch {
-      return current ? '操作未完成，请重试' : undefined
+      return failed('操作未完成，请重试')
     } finally {
       if (current) stop()
     }
@@ -181,9 +197,9 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
         onRestart={openOwnWindow}
         onRestartComputer={restartComputer}
         onRecheck={() => send(agents.recheck())}
-        onSourceChange={(id, source) => { if (isAgentToolId(id)) send(agents.setSource({ toolId: id, source })) }}
+        onSourceChange={(id, source) => { if (isAgentToolId(id)) void changeSetting(() => agents.setSource({ toolId: id, source }), 'change') }}
         onEnterOwnKey={forTool(setOwnKeyToolId)}
-        onModelChange={(id, modelId) => { if (isAgentToolId(id)) send(agents.setModel({ toolId: id, modelId })) }}
+        onModelChange={(id, modelId) => { if (isAgentToolId(id)) void changeSetting(() => agents.setModel({ toolId: id, modelId }), 'change') }}
         onDriveChange={doNothing}
         onOpenLocation={forTool((toolId) => void openLocation(toolId, () => agents.openLocation({ toolId }), (text) => toast.current({ text })))}
         onShowBackups={doNothing}
@@ -193,7 +209,7 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
         <OwnKeyDialog
           toolName={agentLooks[ownKeyToolId].name}
           replacing={snapshot.tools.some(({ id, source }) => id === ownKeyToolId && source === 'customer-own-credential')}
-          onSave={(ownApiKey) => saveOwnKey(ownKeyToolId, ownApiKey)}
+          onSave={(ownApiKey) => changeSetting(() => agents.saveOwnKey({ toolId: ownKeyToolId, ownApiKey }), 'save-key')}
           onClose={() => setOwnKeyToolId(undefined)}
         />
       )}

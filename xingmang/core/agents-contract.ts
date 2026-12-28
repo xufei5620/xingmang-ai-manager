@@ -144,6 +144,8 @@ export type AgentsDomainEvent =
       readonly action?: 'launch' | 'change'
       readonly tone: 'success' | 'problem'
       readonly message: string
+      /** 跟自检结果分开显示，避免长提示把余额或额度说明挤掉。 */
+      readonly restartHint?: string
     }
 
 /**

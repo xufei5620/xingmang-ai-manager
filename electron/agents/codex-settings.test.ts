@@ -39,6 +39,48 @@ function fixture() {
 }
 
 describe('Mac Codex settings observations', () => {
+  it('does not mistake a previous format digest for a change to the files', async () => {
+    const app = fixture()
+    app.save()
+    const file = path.join(app.userData, 'mac-codex-settings.json')
+    fs.writeFileSync(file, JSON.stringify({ fingerprint: 'a'.repeat(64), lastSeen: 50, oldAt: 0, newAt: 40 }))
+    expect(await app.observe(20)).toBe('unknown')
+    app.at(150)
+    expect(await app.create()(101)).toBe('current')
+    app.save('model-b')
+    expect(await app.observe(101)).toBe('outdated')
+  })
+
+  it('retires a pending change as soon as Codex is observed to have stopped', async () => {
+    const app = fixture()
+    app.save()
+    await app.observe()
+    app.at(200)
+    app.save('model-b')
+    expect(await app.observe(10)).toBe('outdated')
+    app.at(300)
+    expect(await app.observe('stopped')).toBe('current')
+    const stored = JSON.parse(fs.readFileSync(path.join(app.userData, 'mac-codex-settings.json'), 'utf8'))
+    expect(stored.oldAt).toBe(0)
+    expect(await app.create()(10)).not.toBe('outdated')
+  })
+
+  it.each(['experimental_bearer_token', 'env_key'])('notices changes to the selected connection %s without exposing its content', async (field) => {
+    const app = fixture()
+    const save = (value: string) => {
+      app.save()
+      fs.appendFileSync(app.config, `\n${field} = "${value}"\n`)
+    }
+    save('fixture-value-a')
+    await app.observe()
+    app.at(200)
+    save('fixture-value-b')
+    const status = await app.create()(10)
+    expect(status).toBe('outdated')
+    const stored = fs.readFileSync(path.join(app.userData, 'mac-codex-settings.json'), 'utf8')
+    expect(stored).not.toContain('fixture-value')
+  })
+
   it('only blocks a process known to predate a real change, even after recreating the service', async () => {
     const app = fixture()
     app.save()
@@ -58,16 +100,18 @@ describe('Mac Codex settings observations', () => {
     expect(await reopened(199)).toBe('outdated')
   })
 
-  it('takes a first baseline without trusting a newly touched file, comments or unrelated settings', async () => {
+  it('compares the entire file including comments and unrelated settings, but ignores timestamps', async () => {
     const app = fixture()
     app.save()
     expect(await app.observe(1)).toBe('unknown')
     app.at(200)
     app.save()
-    fs.appendFileSync(app.config, '\n# note\n[unrelated]\nvalue = true\n')
     fs.utimesSync(app.auth, 1000, 1000)
     expect(await app.observe(1)).toBe('unknown')
     expect(await app.observe(101)).toBe('current')
+    app.at(250)
+    fs.appendFileSync(app.config, '\n# note\n[unrelated]\nvalue = true\n')
+    expect(await app.observe(101)).toBe('outdated')
     app.at(300)
     app.save('model-b')
     await app.observe()
@@ -76,12 +120,13 @@ describe('Mac Codex settings observations', () => {
     expect(await app.observe(301)).toBe('current')
   })
 
-  it('observes missing settings, first setup and removal without counting an empty file as setup', async () => {
+  it('distinguishes missing files, a new comment-only file, first setup and removal', async () => {
     const app = fixture()
     expect(await app.observe(1)).toBe('unknown')
     app.at(150)
     fs.writeFileSync(app.config, '# a comment')
-    expect(await app.observe(101)).toBe('current')
+    expect(await app.observe(1)).toBe('outdated')
+    expect(await app.observe(101)).toBe('unknown')
     app.at(200)
     app.save()
     expect(await app.observe(1)).toBe('outdated')
@@ -129,13 +174,13 @@ describe('Mac Codex settings observations', () => {
       const files = fs.readdirSync(app.userData)
       expect(files).toHaveLength(1)
       const saved = JSON.parse(fs.readFileSync(path.join(app.userData, files[0]), 'utf8'))
-      expect(Object.keys(saved).sort()).toEqual(['fingerprint', 'lastSeen', 'newAt', 'oldAt'])
-      expect(typeof saved.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(saved.fingerprint)).toBe(true)
+      expect(Object.keys(saved).sort()).toEqual(['lastSeen', 'newAt', 'oldAt', 'rawFingerprint'])
+      expect(typeof saved.rawFingerprint === 'string' && /^[a-f0-9]{64}$/.test(saved.rawFingerprint)).toBe(true)
       expect([saved.lastSeen, saved.newAt, saved.oldAt].every(Number.isSafeInteger)).toBe(true)
     }), { numRuns: 5 })
   })
 
-  it('detects official login without tracking login refreshes or a key ignored in ChatGPT mode', async () => {
+  it('compares the entire auth file even when official login stays selected', async () => {
     const app = fixture()
     const login = (revision: number) => fs.writeFileSync(app.auth, JSON.stringify({
       auth_mode: 'chatgpt', OPENAI_API_KEY: 'unused-' + revision,
@@ -145,9 +190,11 @@ describe('Mac Codex settings observations', () => {
     app.at(200)
     login(1)
     expect(await app.observe(1)).toBe('outdated')
+    app.at(250)
+    expect(await app.observe(201)).toBe('current')
     app.at(300)
     login(2)
-    expect(await app.observe(201)).toBe('current')
+    expect(await app.observe(201)).toBe('outdated')
   })
 
   it('ignores unreadable configurations without moving the last reliable observation', async () => {
@@ -174,9 +221,9 @@ describe('Mac Codex settings observations', () => {
     await app.observe()
     app.at(200)
     app.save('model-b')
-    expect(await app.observe('stopped')).toBe('current')
     for (const start of [null, NaN, 0, -1, 5.5, 201]) expect(await app.observe(start)).toBe('unknown')
     expect(await app.observe(1)).toBe('outdated')
+    expect(await app.observe('stopped')).toBe('current')
     app.at(50)
     expect(await app.observe(1)).toBe('unknown')
     app.at(300)
