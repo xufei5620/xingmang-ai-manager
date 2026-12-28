@@ -30,6 +30,7 @@ export type MemoryUndo = ReturnType<typeof createMemoryUndo>
 export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, showToast: (message: ToastMessage) => void) {
   const listeners = new Set<Listener>()
   const checks = new Set<Check>()
+  const unobservedWrites = new Set<Check>()
   let retries: MemoryRetry[] = []
   let group: Group | undefined
 
@@ -47,8 +48,13 @@ export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, sho
 
   // 同一编号再次出现时，原来的重试就永久失效。之后客户可能又改了它，甚至又删了它。
   function observe(bot: CompanionDetail): void {
-    if (scope.aborted || (!retries.length && !checks.size)) return
+    if (scope.aborted || (!retries.length && !checks.size && !unobservedWrites.size)) return
     const ids = new Set(bot.memories.map(({ memoryId }) => memoryId))
+    // 切页后可能已经读到写入结果，甚至又编辑过。旧回话只能结束那次操作，不能再发布整份旧详情。
+    for (const check of unobservedWrites) {
+      if (check.item.companionId !== bot.companionId) continue
+      if (ids.has(check.item.memoryId) === check.restored) unobservedWrites.delete(check)
+    }
     forgetRetries(bot.companionId, ids)
     for (const check of checks) {
       if (check.item.companionId !== bot.companionId) continue
@@ -81,6 +87,7 @@ export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, sho
     const { companionId, memoryId, text } = check.item
     const api = service()
     let reply
+    unobservedWrites.add(check)
     try {
       reply = check.restored
         ? await api.saveMemory({ companionId, restoreId: memoryId, text })
@@ -88,10 +95,13 @@ export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, sho
     } catch {
       reply = null
     }
+    const unseen = unobservedWrites.delete(check)
     if (scope.aborted) return false
     if (reply?.ok) {
-      observe(reply.data)
-      publish(reply.data)
+      if (unseen) {
+        observe(reply.data)
+        publish(reply.data)
+      }
       check.finish(true)
       return true
     }
@@ -170,6 +180,7 @@ export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, sho
     clearTimeout(group?.timer)
     group = undefined
     checks.clear()
+    unobservedWrites.clear()
     retries = []
     listeners.clear()
   }, { once: true })

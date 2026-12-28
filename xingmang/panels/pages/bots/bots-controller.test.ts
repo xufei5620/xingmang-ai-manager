@@ -39,10 +39,11 @@ function setUp(methods: Partial<Record<keyof CompanionDomainService, (input: nev
     memory = createMemoryUndo(owner.signal, () => active, showToast)
     renew()
   }
-  const controller = createBotsController({ service: () => active, memory: () => memory, newId: () => `id-${id += 1}`, showToast, onOpenMail: vi.fn(), onRecharge: vi.fn(), onChangeStartAtLogin: vi.fn() })
-  controller.connect()
+  const createPage = () => createBotsController({ service: () => active, memory: () => memory, newId: () => `id-${id += 1}`, showToast, onOpenMail: vi.fn(), onRecharge: vi.fn(), onChangeStartAtLogin: vi.fn() })
+  const controller = createPage()
+  const leave = controller.connect()
   const names = () => calls.map(([name]) => name)
-  return { controller, actions: controller.actions, calls, names, toasts, renew, switchAccount, emit: (event: CompanionDomainEvent) => emit(event) }
+  return { controller, actions: controller.actions, calls, names, toasts, renew, switchAccount, createPage, leave, emit: (event: CompanionDomainEvent) => emit(event) }
 }
 
 async function openBot(bot: CompanionDetail, methods: Parameters<typeof setUp>[0]) {
@@ -452,6 +453,52 @@ describe('createBotsController', () => {
     await settle()
     expect(calls.filter(([name]) => name === 'saveMemory').map(([, { text }]) => text)).toEqual([first!.text, second!.text, second!.text])
     expect(controller.getState().memoryRetries).toEqual([])
+  })
+
+  it('keeps a newer edit after returning to the bot while an earlier undo reply is held', async () => {
+    const [first, second] = salesDoneBot.memories
+    let stored = salesDoneBot
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const { actions, toasts, createPage, leave } = await openBot(stored, {
+      getCompanion: () => ok(stored),
+      removeMemory: ({ memoryId }: { memoryId: string }) => {
+        stored = { ...stored, memories: stored.memories.filter((entry) => entry.memoryId !== memoryId) }
+        return ok(stored)
+      },
+      saveMemory: async ({ memoryId, restoreId, text }: { memoryId?: string; restoreId?: string; text: string }) => {
+        stored = { ...stored, memories: restoreId
+          ? [...stored.memories, { memoryId: restoreId, text }]
+          : stored.memories.map((entry) => entry.memoryId === memoryId ? { ...entry, text } : entry) }
+        const reply = ok(stored)
+        if (restoreId === first!.memoryId) await held
+        return reply
+      },
+    })
+    await actions.onRemoveMemory('sales', first!.memoryId)
+    await actions.onRemoveMemory('sales', second!.memoryId)
+    toasts.at(-1)!.onAction!()
+    await settle()
+    expect(stored.memories).toEqual([first])
+    leave()
+    const page = createPage()
+    const disconnect = page.connect()
+    await page.actions.onOpenBot('sales')
+    const edit = { ...first!, text: '只看电脑新品' }
+    await page.actions.onSaveMemory('sales', edit.text, edit.memoryId)
+    const seen: string[] = []
+    page.subscribe(() => {
+      for (const memory of shownBot(page).memories) if (memory.memoryId === edit.memoryId) seen.push(memory.text)
+    })
+    release()
+    await settle()
+    expect(seen).not.toContain(first!.text)
+    expect(shownBot(page).memories).toEqual([edit, second])
+    await page.actions.onRemoveMemory('sales', edit.memoryId)
+    toasts.at(-1)!.onAction!()
+    await settle()
+    expect(stored.memories).toEqual([second, edit])
+    disconnect()
   })
 
   it('drops queued restores and late errors if the owner changes during undo', async () => {
