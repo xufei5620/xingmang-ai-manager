@@ -25,7 +25,7 @@ const ref = { reportId, mailId: 'chen' }
 
 type Handler = (input: { reportId: string; mailId: string; expectedRevision: number; dailyTime?: string; filtered?: object }) => Promise<unknown>
 
-function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } = {}, state: MailAppState = mailState) {
+function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } = {}, state: MailAppState = mailState, memory = createMailPageMemory()) {
   let listener: ((event: MailEvent) => void) | null = null
   const handlers = {
     getState: async () => ok(state), getReport: async ({ reportId: id }) => ok({ ...report, reportId: id }), readMail: async ({ mailId }) => ok(mailBodies[mailId]!),
@@ -45,7 +45,6 @@ function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } =
     return () => { listener = null }
   }
   const toasts: ToastMessage[] = []
-  const memory = createMailPageMemory()
   const shownReminders = new Set<string>()
   const readClipboard = vi.fn(async () => 'abcdefghijklmnop')
   const openRecharge = vi.fn()
@@ -217,6 +216,82 @@ describe('mail controller', () => {
     for (const [code, field] of cases) {
       const fixture = createFixture({ connectMailbox: async () => fail(code, '连不上') })
       expect(await fixture.controller.actions.connect(input), code).toEqual({ error: '连不上', ...field })
+    }
+  })
+
+  it('keeps a first connection with its account and rejects another submit from a new controller', async () => {
+    const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const input = { providerId: 'gmail', address: 'lin@gmail.com', credential: 'abcdefghijklmnop' } as const
+    let finish: (reply: unknown) => void = () => undefined
+    const old = createFixture({ connectMailbox: () => new Promise((resolve) => { finish = resolve }) }, empty)
+    await old.settle()
+    const connecting = old.controller.actions.connect(input)
+    old.stop()
+    const reopened = createFixture({}, empty, old.memory)
+    const other = createFixture({}, empty)
+    await reopened.settle()
+    expect(reopened.controller.getSnapshot().connecting).toBe('gmail')
+    expect(other.controller.getSnapshot().connecting).toBeNull()
+    expect((await reopened.controller.actions.connect(input)).error).toContain('正在连接')
+    expect(reopened.inputsOf('connectMailbox')).toHaveLength(0)
+    finish(fail('CREDENTIAL_REJECTED', '授权码不正确'))
+    await connecting
+    expect(reopened.controller.getSnapshot().connecting).toBeNull()
+    expect(reopened.toasts).toEqual([{ text: '授权码不正确' }])
+    expect(other.toasts).toEqual([])
+  })
+
+  it('ignores an older empty read when the first connection succeeds during a session renewal', async () => {
+    const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const connected = { ...empty, mailboxes: [mailState.mailboxes[0]!] }
+    let finish: (reply: unknown) => void = () => undefined
+    const old = createFixture({ connectMailbox: () => new Promise((resolve) => { finish = resolve }) }, empty)
+    await old.settle()
+    const connecting = old.controller.actions.connect({ providerId: 'qq', address: 'lin@qq.com', credential: 'abcdefghijklmnop' })
+    old.stop()
+    let late: (reply: unknown) => void = () => undefined
+    const getState = vi.fn<Handler>().mockImplementationOnce(() => new Promise((resolve) => { late = resolve })).mockResolvedValue(ok(connected))
+    const current = createFixture({ getState }, empty, old.memory)
+    finish(ok(connected.mailboxes[0]))
+    await connecting
+    late(ok(empty))
+    await current.settle()
+    expect(current.controller.getSnapshot().state).toEqual(connected)
+    expect(current.controller.getSnapshot().connecting).toBeNull()
+    expect(current.inputsOf('acceptAndStart')).toEqual([])
+  })
+
+  it('keeps the form locked through the recheck and offers a read, not another connection, if it fails', async () => {
+    const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    let finishRead: (reply: unknown) => void = () => undefined
+    const getState = vi.fn<Handler>().mockResolvedValueOnce(ok(empty))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve }))
+      .mockResolvedValue(ok({ ...empty, mailboxes: mailState.mailboxes }))
+    const fixture = createFixture({ getState }, empty)
+    await fixture.settle()
+    const connecting = fixture.controller.actions.connect({ providerId: 'qq', address: 'lin@qq.com', credential: 'abcdefghijklmnop' })
+    await fixture.settle()
+    fixture.controller.show({ screen: 'setup', step: 'choose', providerId: 'qq', from: 'setup' })
+    expect(fixture.controller.getSnapshot().connecting).toBe('qq')
+    finishRead(fail('SERVER_ERROR', '未能读取'))
+    await connecting
+    expect(fixture.controller.getSnapshot()).toMatchObject({ state: null, stateFailure: '未能读取', connecting: null })
+    fixture.controller.reloadState()
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().state?.mailboxes).toEqual(mailState.mailboxes)
+    expect(fixture.inputsOf('connectMailbox')).toHaveLength(1)
+  })
+
+  it('rechecks an uncertain first connection without retrying or starting a report', async () => {
+    const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    for (const connectMailbox of [async () => fail('MAILBOX_ALREADY_CONNECTED', '已连接'), async () => { throw new Error('lost') }]) {
+      const getState = vi.fn<Handler>().mockResolvedValueOnce(ok(empty)).mockResolvedValue(ok({ ...empty, mailboxes: mailState.mailboxes }))
+      const fixture = createFixture({ getState, connectMailbox }, empty)
+      await fixture.settle()
+      await fixture.controller.actions.connect({ providerId: 'qq', address: 'lin@qq.com', credential: 'abcdefghijklmnop' })
+      expect(fixture.controller.getSnapshot().state?.mailboxes).toEqual(mailState.mailboxes)
+      expect(fixture.inputsOf('connectMailbox')).toHaveLength(1)
+      expect(fixture.inputsOf('acceptAndStart')).toEqual([])
     }
   })
 

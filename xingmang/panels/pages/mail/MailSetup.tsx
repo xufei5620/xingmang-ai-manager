@@ -60,10 +60,11 @@ function LostNotice({ title, text }: { title: string; text: string }) {
 interface ChooseStepProps {
   sampleDay: { monthDay: string; weekday: string }
   state: MailData['state']
+  connecting: MailData['connecting']
   onChoose(id: MailProviderId): void
 }
 
-function ChooseStep({ sampleDay, state, onChoose }: ChooseStepProps) {
+function ChooseStep({ sampleDay, state, connecting, onChoose }: ChooseStepProps) {
   return (
     <div className="mail-choose">
       <h1>每天一份邮件汇报</h1>
@@ -72,7 +73,7 @@ function ChooseStep({ sampleDay, state, onChoose }: ChooseStepProps) {
       <div className="mail-providers">
         {mailProviderIds.map((id) => <button key={id} type="button" className="mail-card" onClick={() => onChoose(id)}><MailLogo providerId={id} size={44} /><b>{mailProviderNames[id]}</b></button>)}
       </div>
-      <small>Outlook 与企业邮箱即将支持</small>
+      {connecting ? <small role="status">正在连接 {mailProviderNames[connecting]}</small> : <small>Outlook 与企业邮箱即将支持</small>}
       <div className="mail-card mail-sample" aria-hidden="true">
         <div className="mail-banner"><div><b>{sampleDay.monthDay}</b><span>{sampleDay.weekday}</span></div><h1>23 封新邮件，3 封待回复</h1></div>
         <div className="mail-list">
@@ -163,7 +164,7 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
   async function connect(event: FormEvent) {
     event.preventDefault()
     // 在地址框按回车也能提交，不一定先失焦。
-    if (pending.current === 'connecting' || !finishAddress()) return
+    if (pending.current === 'connecting' || data.connecting || !finishAddress()) return
     // 左侧那四家只在第一次设置时有，见 MailColumn。从设置里添加的，返回后能选的是还没连上的那几家。
     const { enabled, mailboxes } = data.state
     const canGoBack = view.from === 'settings' && mailboxId === undefined && !mailboxes.some((mailbox) => mailbox.providerId === findMailOwner(address))
@@ -257,7 +258,9 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
             </>
           )}
           <p id="mail-connect-charge" className="mail-connect-charge">{describeConnectCharge(mailboxId !== undefined, data.state.sessionOnly)}</p>
-          <Button type="submit" variant="primary" disabled={connecting || askGoogle} aria-describedby="mail-connect-charge">{connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />连接中</> : '连接'}</Button>
+          <Button type="submit" variant="primary" disabled={connecting || !!data.connecting || askGoogle} aria-describedby="mail-connect-charge">
+            {connecting || data.connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />{data.connecting ? `正在连接 ${mailProviderNames[data.connecting]}` : '连接中'}</> : '连接'}
+          </Button>
         </form>
       </div>
     </div>
@@ -339,7 +342,7 @@ export function MailSetup(props: MailSetupProps) {
       <div className="mail-setup">
         <div className="mail-setup-back">{canGoBack && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
         <Steps current={view.step} />
-        {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
+        {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} connecting={data.connecting} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
         {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} />}
         {view.step === 'privacy' && <PrivacyStep {...props} />}
       </div>

@@ -32,6 +32,17 @@ describe('settleMailView', () => {
     expect(settleMailView({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' }, empty)).toMatchObject({ step: 'choose' })
   })
 
+  it('uses the first connected mailbox instead of a remembered choice or unfinished form', () => {
+    const first = mailState.mailboxes[0]!
+    const state = { ...empty, mailboxes: [first] }
+    for (const step of ['choose', 'credential'] as const) {
+      const view = { screen: 'setup', step, providerId: 'icloud', from: 'setup' } as const
+      expect(settleMailView(view, empty)).toEqual(view)
+      expect(settleMailView(view, state)).toEqual({ screen: 'setup', step: 'privacy', providerId: first.providerId, from: 'setup' })
+      expect(draw(view, { state })).toContain('同意并开始')
+    }
+  })
+
   it('leaves the first setup once reports are on, but lets another mailbox be added', () => {
     expect(settleMailView({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' }, mailState)).toEqual(reportView)
     expect(settleMailView({ screen: 'setup', step: 'credential', providerId: 'icloud', from: 'settings' }, mailState)).toMatchObject({ screen: 'setup' })
