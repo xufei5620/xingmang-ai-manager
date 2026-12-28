@@ -86,6 +86,10 @@ describe('automation run actions', () => {
 
   it('never offers to run again when the result is unknown', () => {
     expect(runActions(run('unconfirmed'))).toEqual(['view'])
+    const paused = run('unconfirmed', { pauseReason: 'failed-repeatedly' })
+    expect(describeRun(paused).label).toContain('结果未确认')
+    expect(describeRun(paused).label).toContain('已暂停')
+    expect(runActions(paused)).toEqual(['view'])
   })
 
   it('offers what the main process says about continuing or retrying, and nothing else', () => {

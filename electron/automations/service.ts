@@ -27,6 +27,7 @@ const actionHints: Partial<Record<AutomationErrorCode, UiActionHint>> = { UNAUTH
 export function createAutomationService(environment: AutomationEnvironment): AutomationMainService {
   const listeners = new Set<(event: AutomationDomainEvent) => void>()
   let session: AutomationSession | null = null
+  let suspended: AutomationSession | null = null
   let switching: Promise<void> = Promise.resolve()
   let disposed = false
   let version = 0
@@ -110,7 +111,13 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     const previous = session
     session = null
     const closing = previous?.close(reason, quit).catch(environment.onError)
-    switching = switching.then(() => closing).then(() => {
+    switching = switching.then(() => closing).then(async () => {
+      if (previous && reason === 'app-restarted') suspended = previous
+      // 退出被撤回时，先写完仍在收尾的回执再读盘。切换账号或真的退出时不留订阅。
+      if (suspended && (disposed || target || reason === 'account-switched')) {
+        await suspended.disconnect()
+        suspended = null
+      }
       // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
       if (disposed || !target || own !== switchCount) return
       session = createAutomationSession(environment, ownerOfLease(target), target, announceChange)
