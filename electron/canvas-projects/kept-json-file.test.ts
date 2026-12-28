@@ -125,6 +125,19 @@ describe('kept JSON recovery', () => {
     expect(fs.readdirSync(directory)).toHaveLength(2)
   })
 
+  it('protects a newer primary on a direct write even with invalid UTF-8 in its body', async () => {
+    fs.writeFileSync(file + '.bak', previous)
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 2 }), fc.integer({ min: 0, max: 5 }), async (version, offset) => {
+      const newer = Buffer.from(JSON.stringify({ title: '新版', version }))
+      newer[newer.indexOf('新') + offset] = 0xff
+      fs.writeFileSync(file, newer)
+      await expect(writeKeptJson(file, withFavorite, format, () => {})).rejects.toThrow('更新的版本')
+      expect(fs.readFileSync(file)).toEqual(newer)
+      expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(previous)
+      expect(fs.readdirSync(directory).sort()).toEqual(['prompts.json', 'prompts.json.bak'])
+    }), { numRuns: 12 })
+  })
+
   it('does not replace a newer backup changed during the rename retry', async () => {
     fs.writeFileSync(file, previous)
     fs.writeFileSync(file + '.bak', '{"version":2}')

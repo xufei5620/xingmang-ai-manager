@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { assertRecoveryPath, ensureRecoveryDirectory } from '../recovery-files'
-import { localPathPresentSync, readSafeFileBytes, renameWithTransientRetrySync, SafeDataReadLimitError, writeAtomicSafeUtf8File } from '../safe-local-data'
+import {
+  localPathPresentSync, readSafeFileBytes, renameWithTransientRetrySync, SafeDataReadLimitError, writeAtomicSafeBinaryFile, writeAtomicSafeUtf8File,
+} from '../safe-local-data'
 import { CanvasFailure } from './canvas-failure'
 
 export type KeptReading<T> =
@@ -17,18 +19,31 @@ export interface KeptJsonFormat<T> {
   readonly label: string
   readonly maximumBytes: number
   read(text: string): KeptReading<T>
+  /** 仅用于正文损坏但结构、编号仍完整的生成记录。其他文件不能把替代字符当成原文。 */
+  canRecoverText?(value: T): boolean
 }
 
 function backupPath(file: string): string {
   return file + '.bak'
 }
 
-/** 解码会把坏字节换成合法的替代字符，正文里的损坏仍可能通过 JSON 校验。权限、路径和读盘异常仍然阻止写入。 */
-async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<string | { state: 'missing' } | { state: 'damaged' }> {
+type Source<T> = string | { state: 'missing' } | { state: 'newer-version' } | {
+  state: 'damaged'
+  recoverable?: { value: T; bytes: Buffer }
+}
+
+async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<Source<T>> {
   try {
     const bytes = await readSafeFileBytes(file, format.label, format.maximumBytes)
     if (bytes === null) return { state: 'missing' }
-    return isUtf8(bytes) ? bytes.toString('utf8') : { state: 'damaged' }
+    const text = bytes.toString('utf8')
+    if (isUtf8(bytes)) return text
+    // 正文缺字节时仍可能认出新版。读和写都要优先保护新版，不能退回旧备份覆盖它。
+    const decoded = format.read(text)
+    if (decoded.state !== 'ready') return decoded
+    return format.canRecoverText?.(decoded.value)
+      ? { state: 'damaged', recoverable: { value: decoded.value, bytes } }
+      : { state: 'damaged' }
   } catch (error) {
     if (error instanceof SafeDataReadLimitError) return { state: 'damaged' }
     throw error
@@ -37,6 +52,9 @@ async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<s
 
 async function readOne<T>(file: string, format: KeptJsonFormat<T>): Promise<KeptFile<T>> {
   const source = await readSource(file, format)
+  if (typeof source !== 'string' && source.state === 'damaged' && source.recoverable) {
+    return { state: 'ready', value: source.recoverable.value }
+  }
   return typeof source === 'string' ? format.read(source) : source
 }
 
@@ -61,11 +79,15 @@ function assertSameSource(file: string, label: string, before: fs.BigIntStats | 
   }
 }
 
-/** 新版备份不是坏文件，留给能读它的版本时要分得清。 */
-function setAside(file: string, label: string, before: fs.BigIntStats | undefined, assertCurrent: () => void, reason: 'damaged' | 'newer-version'): void {
+function asidePath(file: string, reason: 'damaged' | 'newer-version'): string {
   const parsed = path.parse(file)
   const suffix = reason === 'newer-version' ? 'newer' : 'damaged'
-  const target = path.join(parsed.dir, `${parsed.name}.${suffix}-${randomUUID()}${parsed.ext}`)
+  return path.join(parsed.dir, `${parsed.name}.${suffix}-${randomUUID()}${parsed.ext}`)
+}
+
+/** 新版备份不是坏文件，留给能读它的版本时要分得清。 */
+function setAside(file: string, label: string, before: fs.BigIntStats | undefined, assertCurrent: () => void, reason: 'damaged' | 'newer-version'): void {
+  const target = asidePath(file, reason)
   renameWithTransientRetrySync(file, target, () => {
     assertCurrent()
     assertRecoveryPath(file)
@@ -103,7 +125,8 @@ export async function writeKeptJson<T>(
   // 先查完两份再动手。备份改名不成时，主文件还在原处。
   const backup = backupPath(file)
   const backupBefore = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false })
-  const previous = await readOne(backup, format)
+  const prior = await readSource(backup, format)
+  const previous = typeof prior === 'string' ? format.read(prior) : prior
   if (previous.state === 'damaged' || previous.state === 'newer-version') {
     try {
       setAside(backup, format.label, backupBefore, assertCurrent, previous.state)
@@ -125,6 +148,19 @@ export async function writeKeptJson<T>(
 
   if (reading.state === 'ready' && typeof present === 'string') {
     await replace(backup, present, previous.state === 'ready', backupBefore)
+  }
+  if (typeof present !== 'string' && present.state === 'damaged' && present.recoverable) {
+    // 不能先移走唯一记着点击编号的文件。先另存原字节，原位替换失败时仍能凭它查回结果。
+    const target = asidePath(file, 'damaged')
+    await writeAtomicSafeBinaryFile(target, present.recoverable.bytes, format.label, {
+      beforeReplace() {
+        assertCurrent()
+        assertRecoveryPath(file)
+        assertSameSource(file, format.label, before)
+        if (localPathPresentSync(target)) throw new Error(`${format.label}没有存上`)
+      },
+    })
+    return replace(file, text, true, before)
   }
   if (reading.state === 'damaged') setAside(file, format.label, before, assertCurrent, 'damaged')
   await replace(file, text, reading.state === 'ready', before)

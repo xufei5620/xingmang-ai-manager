@@ -104,12 +104,23 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return path.join(base, projectId, 'turns.json')
   }
 
-  async function readTurns(root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null): Promise<readonly StoredTurn[]> {
-    const kept = await readKeptJson(turnsPath(root, place, projectId), turnsFormat)
-    if (kept.state === 'ready') return kept.value.turns
+  function recordFormat(place: CanvasTurnPlace, projectId: string | null): typeof turnsFormat {
+    if (place === 'video') return turnsFormat
+    return {
+      ...turnsFormat,
+      // 通过完整的轮次校验，点击、图片和操作编号都在。另存过的画布仍要按原来的 deskProjectId 查账。
+      canRecoverText: ({ turns }) => turns.every((turn) => turn.place === place && turn.projectId === projectId),
+    }
+  }
+
+  async function readTurns(root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, writing = false): Promise<readonly StoredTurn[]> {
+    const kept = await readKeptJson(turnsPath(root, place, projectId), recordFormat(place, projectId))
     if (kept.state === 'newer-version') throw new CanvasFailure('NEWER_VERSION', '生成记录是用更新的版本存的，请先更新星芒。')
-    // 扣费的记录另有一份（requests/ 和账本），这里坏了只是少了几句描述；坏的那份改名留着。
-    return []
+    // 上一份可以用来找回已有结果，但它不能证明后来没发过。账本只有图片编号，不能反推出点击编号。
+    if (writing && place !== 'video' && (kept.state === 'damaged' || (kept.state === 'ready' && kept.fromBackup))) {
+      throw new CanvasFailure('DAMAGED', '生成记录不完整，无法核对上一次是否已发送。为避免重复扣费，这次没有重新发送，请联系客服。')
+    }
+    return kept.state === 'ready' ? kept.value.turns : []
   }
 
   async function changeTurns(
@@ -117,9 +128,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     change: (turns: readonly StoredTurn[]) => readonly StoredTurn[] | null,
   ): Promise<void> {
     await account.folder.change(async (root) => {
-      const next = change(await readTurns(root, place, projectId))
+      const next = change(await readTurns(root, place, projectId, true))
       if (!next) throw new CanvasFailure('LIMIT_REACHED', '还没查清的生成太多了，请先点它们上面的「查询结果」。')
-      await writeKeptJson(turnsPath(root, place, projectId), { version: 1, turns: next }, turnsFormat, account.folder.assertCurrent)
+      await writeKeptJson(turnsPath(root, place, projectId), { version: 1, turns: next }, recordFormat(place, projectId), account.folder.assertCurrent)
     })
   }
 
