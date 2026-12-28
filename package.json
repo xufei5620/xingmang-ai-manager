@@ -27,6 +27,7 @@
     "compile:legacy": "cross-env XINGMANG_RENDERER=legacy npm run compile:runtime",
     "check:v2": "node e2e/renderer-v2-testid-inventory.cjs",
     "check:wording": "node scripts/check-customer-wording.cjs",
+    "check:button-names": "node scripts/check-button-names.cjs",
     "check:legacy": "cross-env XINGMANG_RENDERER=legacy vite build --outDir dist-legacy",
     "test:v2": "npm run test:v2:vitest && npm run test:v2:browser",
     "test:v2:vitest": "cross-env XINGMANG_RENDERER=v2 vitest run src/renderer-v2 electron/platform --no-file-parallelism --testTimeout=30000",

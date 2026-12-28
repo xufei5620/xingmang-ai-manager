@@ -9,6 +9,7 @@ scripts/build-orca-workbench.test.cjs
 scripts/build-plugin-icons.test.cjs
 scripts/bundle-release-notes.test.cjs
 scripts/changelog-collect.test.cjs
+scripts/check-button-names.test.cjs
 scripts/check-customer-wording.test.cjs
 scripts/ci-apt-set-aside-microsoft-sources.test.cjs
 scripts/ci-block-production-hosts.test.cjs
