@@ -426,6 +426,21 @@ describe('billing adapter in an account-scoped host', () => {
     expect(window.openUrl).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    ['Stripe', 6.97, 10],
+    ['stripe', null, null],
+  ])('follows the code %s and not its name when it orders', async (type, quoted, credited) => {
+    const { service, client, info } = fixture()
+    info.paymentMethods.push({ ...info.paymentMethods[0], name: 'Stripe', type: 'Stripe' })
+    info.paymentMethods.find((method) => method.type === 'stripe')!.name = '支付宝'
+    await service.topup.getTopupInfo()
+    await service.topup.quoteTopupAmount({ amount: topup.amount })
+    client.quoteTopupAmount.mockClear()
+    expect(await service.topup.createTopupPayment({ ...topup, paymentMethod: type })).toMatchObject({ ok: true })
+    expect(client.createTopupPayment).toHaveBeenCalledWith({ ...topup, paymentMethod: type })
+    expect(client.quoteTopupAmount).toHaveBeenCalledTimes(quoted === null ? 0 : 1)
+  })
+
   it('keeps the Stripe page closed when its order could not be identified', async () => {
     const { service, client, window } = fixture()
     client.createTopupPayment.mockResolvedValueOnce({ ...checkout, tradeNo: null })

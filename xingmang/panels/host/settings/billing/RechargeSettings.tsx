@@ -168,6 +168,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const quote = pricedOnPage ? pagePricedQuote : listedQuote
   const tiers = pricedOnPage ? new Map(amounts.map((value) => [value, pagePricedQuote])) : quotedTiers
   const flow = usePaymentFlow(props, {
+    siteId,
     balance,
     today,
     readBalance,

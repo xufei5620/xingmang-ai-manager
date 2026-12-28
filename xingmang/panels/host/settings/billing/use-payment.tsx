@@ -8,7 +8,7 @@ import type { Day } from '../../../pages/settings/records/calendar'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import type { HostSettingsProps } from '../define'
 import { copyText } from './copy'
-import { toPaymentRecord } from './mapping'
+import { toPaymentRecord, type PaymentContext } from './mapping'
 import { openTradeNos } from './orders-source'
 import { createPaymentController, type PaymentController, type PaymentControllerOptions, type PaymentState, type PlaceOrder } from './payment-controller'
 
@@ -30,6 +30,7 @@ export function revealPayment(payments: Payments, tradeNo: string): void {
 }
 
 interface PaymentFlowOptions {
+  readonly siteId: PaymentContext['siteId']
   readonly balance: number | null
   readonly today: Day
   readBalance(): Promise<number | null>
@@ -83,7 +84,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   const dialog = payTwice
     ? (
         <PayTwiceDialog
-          payment={toPaymentRecord(payTwice, { newBalance: null, plan: options.findPlan?.(payTwice) ?? null, today: options.today })}
+          payment={toPaymentRecord(payTwice, { siteId: options.siteId, newBalance: null, plan: options.findPlan?.(payTwice) ?? null, today: options.today })}
           onCopy={(text) => copyText(text, showToast)}
           onPayAnyway={() => controller.answerPayTwice(true, payTwice)}
           onCancel={() => controller.answerPayTwice(false, payTwice)}
@@ -92,7 +93,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
     : payment && state.open
     ? (
         <PaymentDialog
-          payment={toPaymentRecord(payment, { newBalance: state.newBalance, plan: options.findPlan?.(payment) ?? null, today: options.today })}
+          payment={toPaymentRecord(payment, { siteId: options.siteId, newBalance: state.newBalance, plan: options.findPlan?.(payment) ?? null, today: options.today })}
           previousBalance={state.previousBalance}
           canReopen={payment.canReopen}
           busy={state.busy || state.placing}

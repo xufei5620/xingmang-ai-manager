@@ -2225,6 +2225,16 @@ describe('billing and subscription requests', () => {
       expect(JSON.parse(String(fetchImpl.mock.calls[1][1]?.body))).toEqual({ amount: 20, payment_method: 'stripe' })
     })
 
+    it('orders through the ordinary channel for a code that only looks like Stripe', async () => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(jsonResponse({
+        message: 'success', data: { out_trade_no: 'trade-9' }, url: 'https://pay.example.com/submit',
+      }))
+      expect(await client.createTopupPayment({ amount: 20, paymentMethod: 'Stripe' })).toMatchObject({ tradeNo: 'trade-9' })
+      expect(orderPosts(fetchImpl)).toEqual(['/api/user/pay'])
+    })
+
     it('checks a derived order number against the session in the link', async () => {
       expect((await pay(ordersPage([]), ordersPage([wireOrder(8, { trade_no: derived })]))).result.tradeNo).toBe(derived)
       expect((await pay(ordersPage([]), ordersPage([wireOrder(8, { trade_no: `stripe_${'0'.repeat(32)}` })]))).result.tradeNo).toBeNull()

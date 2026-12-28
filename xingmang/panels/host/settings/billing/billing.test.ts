@@ -117,6 +117,40 @@ describe('recharge methods', () => {
   })
 })
 
+describe('payment method names', () => {
+  const method = (type: string, displayName: string) => ({ type, displayName, provider: type === 'stripe' ? 'stripe' : 'epay', minTopup: 1 })
+  const list = (siteId: 'xm' | 'api', ...methods: Array<ReturnType<typeof method>>) =>
+    toTopupMethods({ paymentMethods: methods } as unknown as Parameters<typeof toTopupMethods>[0], siteId)
+  const names = (...args: Parameters<typeof list>) => list(...args).map(({ id, label }) => [id, label])
+
+  it('keeps the Stripe name for the one code that orders through Stripe', () => {
+    expect(list('xm', method('alipay', '支付宝'), method('Stripe', 'Stripe'), method('stripe', 'Stripe')).map(({ id, label, pricedOnPage }) => [id, label, pricedOnPage]))
+      .toEqual([['alipay', '支付宝', undefined], ['Stripe', 'Stripe', undefined], ['stripe', '国际支付', true]])
+    expect(names('xm', method('Stripe', '国际支付'))).toEqual([['Stripe', 'Stripe']])
+    expect(names('xm', method('alipay', '支付宝'), method('stripe', '支付宝'))).toEqual([['alipay', '支付宝'], ['stripe', '国际支付']])
+  })
+
+  it('lists only one of the methods that would read the same', () => {
+    expect(names('xm', method('other', '支付宝'), method('alipay', 'alipay'), method('wxpay', '微信支付'))).toEqual([['alipay', '支付宝'], ['wxpay', '微信支付']])
+    expect(names('xm', method('one', '快捷支付'), method('two', '快捷 支付'))).toEqual([['one', '快捷支付']])
+    expect(names('xm', method('alipay', '支付宝'), method('alipay', '另一个'))).toEqual([['alipay', '支付宝']])
+  })
+
+  it('says the same name in the payment dialog as on the button', () => {
+    const methods = [method('Stripe', 'Stripe'), method('stripe', '支付宝'), method('alipay', '支付宝')]
+    for (const { id, label } of list('xm', ...methods)) {
+      const { displayName } = methods.find(({ type }) => type === id)!
+      expect(toPaymentRecord({ ...payment, methodType: id, methodName: displayName }, { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' }).methodLabel).toBe(label)
+    }
+  })
+
+  it('leaves the names of the other account service alone', () => {
+    const stripe = { ...method('stripe', 'stripe'), provider: 'epay' }
+    expect(names('api', stripe, method('alipay', '支付宝'), method('alipay_direct', '支付宝'))).toEqual([['stripe', 'stripe'], ['alipay', '支付宝'], ['alipay_direct', '支付宝']])
+    expect(toPaymentRecord({ ...payment, methodType: 'stripe', methodName: 'stripe' }, { siteId: 'api', newBalance: null, plan: null, today: '2026-12-20' }).methodLabel).toBe('stripe')
+  })
+})
+
 describe('order mapping', () => {
   it('only continues pending orders listed for the signed-in session', () => {
     const orders = [order, { ...order, id: 8, tradeNo: 'USR8' }, { ...order, id: 7, tradeNo: 'USR7' },
@@ -135,11 +169,11 @@ describe('order mapping', () => {
   it('leaves an amount blank when nobody said which currency it is', () => {
     expect(toOrderRecord(order, 'xm', [], null)).toMatchObject({ amount: 18, currency: 'CNY' })
     expect(toOrderRecord({ ...order, paymentMethod: 'stripe', paymentProvider: 'stripe' }, 'xm', [], null).amount).toBeNull()
-    const paid = { newBalance: null, plan: null, today: '2026-12-20' } as const
+    const paid = { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' } as const
     expect(toPaymentRecord({ ...payment, bonusUsd: 2 }, paid).purpose).toMatchObject({ credited: 20, bonus: 2 })
     expect(toPaymentRecord(payment, paid).purpose).not.toHaveProperty('bonus')
-    expect(toPaymentRecord({ ...payment, payable: { amount: 18, currency: 'EUR' } }, { newBalance: null, plan: null, today: '2026-12-20' }).payable).toBeNull()
-    expect(toPaymentRecord({ ...payment, payable: { amount: 10, currency: 'usd' } }, { newBalance: null, plan: null, today: '2026-12-20' })).toMatchObject({ payable: 10, payableCurrency: 'USD' })
+    expect(toPaymentRecord({ ...payment, payable: { amount: 18, currency: 'EUR' } }, { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' }).payable).toBeNull()
+    expect(toPaymentRecord({ ...payment, payable: { amount: 10, currency: 'usd' } }, { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' })).toMatchObject({ payable: 10, payableCurrency: 'USD' })
   })
 
   it('uses the currency of each historical order even when its channel suggests another one', () => {
@@ -162,14 +196,14 @@ describe('order mapping', () => {
   })
 
   it('does not substitute a selected amount or a credited balance for an incomplete payment price', () => {
-    const context = { newBalance: 32, plan: null, today: '2026-12-20' } as const
+    const context = { siteId: 'xm', newBalance: 32, plan: null, today: '2026-12-20' } as const
     for (const payable of [null, { amount: 18, currency: 'EUR' }, { amount: 0, currency: 'CNY' }, { amount: Infinity, currency: 'USD' }]) {
       expect(toPaymentRecord({ ...payment, payable }, context)).toMatchObject({ payable: null, payableCurrency: null })
     }
   })
 
   it('maps the original quote independently from the actual checkout and never borrows its currency', () => {
-    const context = { newBalance: null, plan: null, today: '2026-12-20' } as const
+    const context = { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' } as const
     for (const [code, currency] of [[' usd ', 'USD'], ['CNY', 'CNY'], ['EUR', null], ['', null]] as const) {
       const confirmation = { quoted: { amount: 3.15, currency: code } }
       expect(toPaymentRecord({ ...payment, confirmation }, context)).toMatchObject({
@@ -233,8 +267,8 @@ describe('order mapping', () => {
   })
 
   it('works out names, credits and end days without guessing', () => {
-    expect(resolveMethodLabel('wxpay', 'wxpay')).toBe('微信支付')
-    expect(resolveMethodLabel('alipay', '星星支付')).toBe('星星支付')
+    expect(resolveMethodLabel('wxpay', 'wxpay', 'xm')).toBe('微信支付')
+    expect(resolveMethodLabel('alipay', '星星支付', 'xm')).toBe('星星支付')
     expect(resolveCreditedUsd(10, {})).toBe(10)
     expect(resolveCreditedUsd(10, { creditMultiplier: 0.143 })).toBe(1.43)
     expect(resolveCreditedUsd(49, { creditMultiplier: 2, creditUnknownFrom: 50 })).toBe(98)
