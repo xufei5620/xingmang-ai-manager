@@ -551,6 +551,50 @@ describe('native chat interactive prompts', () => {
       return buildNativeApproval({ ...permission, toolName, arguments: args }, root)
     }
 
+    it('names only the outside leaf and never offers it as a write target or preview', () => {
+      const file = path.join(root + '-other', 'private', 'index.html')
+      for (const [tool, args] of [
+        ['Write', { file_path: file, content: 'private text' }],
+        ['Edit', { filePath: '../private/index.html', new_string: 'private text' }],
+        ['write_file', { path: file, other: true }],
+        ['fileChange', { changes: [{ path: file, kind: { type: 'add' }, diff: 'private text' }] }],
+        ['apply_patch', { input: '*** Begin Patch\n*** Add File: ../private/index.html\n+private text\n*** End Patch' }],
+      ] as const) {
+        const result = build(tool, args)
+        expect(result).toMatchObject({ writeTargets: null, fileChanges: null, approval: {
+          kind: 'edit-file', complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
+        } })
+        expect(JSON.stringify(result.approval)).not.toContain('private')
+      }
+      const moved = build('fileChange', { changes: [{ path: 'old.txt', kind: { type: 'update', move_path: file } }] })
+      expect(moved.approval).toMatchObject({ complete: false, files: [], showCommandReasons: [{ code: 'outside-project-folder' }] })
+      const mixed = build('fileChange', { changes: [
+        { path: 'old.txt', kind: { type: 'delete' } }, { path: file, kind: { type: 'add' } },
+      ] })
+      expect(mixed).toMatchObject({ writeTargets: null, fileChanges: null, approval: {
+        kind: 'edit-file', complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
+      } })
+    })
+
+    it('does not mistake an unclear local write for an outside one or reveal unsafe names', () => {
+      for (const args of [
+        { file_path: 'index.html', newOption: true }, { file_path: 'x.html', path: '../outside.html' },
+        { file_path: 'sub/../index.html' }, { file_path: 'index.html', content: '[TRUNCATED]' },
+      ]) {
+        const result = build('Write', args)
+        expect(result).toMatchObject({ writeTargets: null, approval: { complete: false, showCommandReasons: [] } })
+        expect(result.approval.files.every(file => !file.outsideProjectFolder)).toBe(true)
+      }
+      const unsafe = build('Write', { file_path: '../private/hidden\u202e.txt', content: 'secret' })
+      expect(unsafe.approval.files).toEqual([{ displayName: '项目外文件', outsideProjectFolder: true }])
+      expect(JSON.stringify(unsafe.approval)).not.toMatch(/secret|hidden|private/)
+      expect(build('Write', { file_path: '..' }).approval.files).toEqual([{ displayName: '项目外文件', outsideProjectFolder: true }])
+      const incomplete = build('Write', { file_path: '../index.html', content: '[TRUNCATED]' })
+      expect(incomplete).toMatchObject({ writeTargets: null, approval: {
+        complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
+      } })
+    })
+
     it('lets a new file come with new folders, unless something appears there meanwhile', () => {
       const file = path.join(root, 'site', 'css', 'main.css')
       const write = build('Write', { file_path: file, content: 'a\nb\n' })

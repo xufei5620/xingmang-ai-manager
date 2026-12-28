@@ -33,6 +33,7 @@ export interface NativeChatPromptOptions {
   readonly now: () => string
   readonly emit: (event: ChatDomainEvent) => void
   readonly onChange?: () => void
+  readonly onUnrecognizedApproval?: (signature: string) => void
   /** Called once for every question that was on screen, with the answer that the tool has been given, if any. */
   readonly onQuestion?: (request: ChatQuestionPromptRequest, answer: QuestionAnswer | null, state?: 'expired') => void
   /** Nobody sits at this computer to look at what goes, so deleting files can only be refused. */
@@ -143,6 +144,15 @@ function questionAnswer(
   return { answers: Object.fromEntries(choices), ...(texts.size ? { freeTextAnswers: Object.fromEntries(texts) } : {}) }
 }
 
+// Tool names and object keys also come from the tool. Keep only short
+// identifiers, never paths, argument values, summaries or nested keys.
+function approvalSignature(event: NativeChatApprovalRequestedEvent): string {
+  const identifier = (name: string) => /^[a-z_][a-z0-9_]{0,63}$/i.test(name) && redactSecretPatterns(name) === name
+  const tool = identifier(event.toolName) ? event.toolName : 'unknown'
+  const fields = isRecord(event.arguments) ? Object.keys(event.arguments).filter(identifier).slice(0, 24).sort() : []
+  return tool + '(' + fields.join(',') + ')'
+}
+
 /** One queue per public turn. The service has already matched the guard event to the active turn. */
 export function createNativeChatPrompts(options: NativeChatPromptOptions): NativeChatPrompts {
   const { conversationId, turnId, guard, isAccountCurrent, emit, now, onChange } = options
@@ -226,6 +236,9 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
       })
     } else if (event.type === 'approval-requested') {
       const { approval: details, toolName, unchanged, writeTargets, fileChanges } = buildNativeApproval(event, options.projectPath)
+      if (!details.complete && !details.files.length && !details.showCommandReasons.some(reason => reason.code === 'outside-project-folder')) {
+        options.onUnrecognizedApproval?.(approvalSignature(event))
+      }
       const approval = {
         ...details, complete: details.complete && !(options.unattended && details.kind === 'delete-file'),
         ...(event.subagentNumber ? { subagent: helperRef(turnId, event.subagentNumber) } : {}),

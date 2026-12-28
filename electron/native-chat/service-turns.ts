@@ -69,6 +69,7 @@ interface TurnDeps {
   folders: NativeChatFolders
   createRuntime: NativeChatRuntimeFactory
   openLog(providerId: ServiceProviderId): NativeChatGuardOptions['log']
+  onUnrecognizedApproval?(providerId: ServiceProviderId, signature: string): void
   onTiming?: (timing: NativeChatTiming) => void
   attachments: NativeChatAttachments
 }
@@ -476,6 +477,7 @@ function begin(
       unattended: origin === 'remote' || origin === 'automation', plans: origin === 'home',
       emit: event => { observe(event); scope.emit(event) },
       onWriteTargets: (id, targets, changes) => extras.onWriteTargets?.(id, targets, changes),
+      onUnrecognizedApproval: signature => deps.onUnrecognizedApproval?.(providerId, signature),
       onQuestion: (request, given, state) => {
         const message = buildQuestionNote(request, given, `${turnId}-question-${request.requestId}`, state)
         stream?.note(message)

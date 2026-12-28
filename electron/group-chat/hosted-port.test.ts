@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
 import { conversationTooLargeMessage } from '../native-chat/types'
@@ -44,6 +45,23 @@ describe('group chat on top of the hosted chats', () => {
     await send()
     void chats.turns[0].askApproval({ approval: { complete: false }, writeTargets: [{ absolutePath: '/work/a', change: 'create' }] })
     expect(events.find((event) => event.type === 'request-opened')).toMatchObject({ writeTargets: null })
+  })
+
+  it('never offers an outside edit as an allowed target regardless of the file names or order', async () => {
+    const inside = fc.array(fc.string(), { maxLength: 5 }).map((names) => names.map((displayName) => ({ displayName, outsideProjectFolder: false })))
+    await fc.assert(fc.asyncProperty(inside, fc.string(), inside, fc.boolean(), async (before, displayName, after, complete) => {
+      const { chats, events, send, port } = await setUp()
+      await send()
+      const [turn] = chats.turns
+      // 即使下层同时给了一条看似可放行的内部路径，也不能拿它盖过越界标记。
+      void turn.askApproval({
+        approval: { kind: 'edit-file', complete, files: [...before, { displayName, outsideProjectFolder: true }, ...after] },
+        writeTargets: [{ absolutePath: '/work/index.html', change: 'create' }],
+      })
+      expect(events.at(-1)).toMatchObject({ type: 'request-opened', outsideWrite: true, writeTargets: null })
+      turn.complete()
+      port.dispose()
+    }))
   })
 
   it('tells a message that never left from one that may have arrived, and repeats neither', async () => {

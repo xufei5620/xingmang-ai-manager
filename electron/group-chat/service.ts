@@ -179,6 +179,7 @@ interface LiveMember {
   /** 这一轮已经来过它做事的消息，能确定它收到了。 */
   answering: boolean
   requests: GroupChatPendingRequest[]
+  readonly denials: Map<string, ReturnType<typeof setTimeout>>
   stopUnconfirmed: boolean
   turnId: string | null
   /** 编号还没回来时先到的消息。编号回来再对，上一轮迟到的不会当成这一轮的。 */
@@ -311,6 +312,7 @@ function createLiveMember(): LiveMember {
     answerUnsaved: false,
     keeping: Promise.resolve(),
     requests: [],
+    denials: new Map(),
     stopUnconfirmed: false,
     turnId: null,
     earlyEvents: null,
@@ -1168,6 +1170,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     delete member.sendUnsettled
     live.activity = null
     live.requests = []
+    for (const timer of live.denials.values()) clearTimeout(timer)
+    live.denials.clear()
     live.stopUnconfirmed = false
     live.controller = null
     for (const waiter of [...live.waiters]) waiter()
@@ -1373,7 +1377,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }
   }
 
-  function openRequest(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: Extract<GroupChatTurnEvent, { type: 'request-opened' }>): void {
+  function clearDenial(live: LiveMember, requestId: string): boolean {
+    clearTimeout(live.denials.get(requestId))
+    return live.denials.delete(requestId)
+  }
+
+  async function openRequest(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: Extract<GroupChatTurnEvent, { type: 'request-opened' }>): Promise<void> {
     const { request, conversationId, turnId } = event
     const askCustomer = (): void => {
       live.requests.push(request)
@@ -1381,23 +1390,34 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       emit(scope, group)
     }
     // 副本里写文件要不要自动答应，只看这一处。
-    const verdict = request.kind === 'permission' && member.state !== 'stopping'
-      ? judgeWriteTargets(scope.store.workRoot(group.record.groupId, member.providerId), event.writeTargets)
-      : 'ask'
+    const verdict = request.kind !== 'permission' ? 'ask' : event.outsideWrite ? 'deny'
+      : judgeWriteTargets(scope.store.workRoot(group.record.groupId, member.providerId), event.writeTargets)
     const { lease } = live
-    if (verdict === 'ask' || lease === null) {
-      askCustomer()
+    if (verdict === 'ask' || lease === null || member.state === 'stopping') {
+      if (verdict !== 'deny') askCustomer()
       return
     }
-    const decision = verdict === 'allow' ? 'allow-once' : 'deny'
-    port.respond({
-      ...conversationInput(scope, group, member, conversationId, controlLease(lease)),
-      response: { kind: 'permission', requestId: request.requestId, conversationId, decision },
-    }).catch((error: unknown) => {
+    const { requestId } = request
+    // 拒绝没送到不能改问客户，也不能一直等。工具已收下、先发来「已处理」就不用再停。
+    const stopIfPending = (): void => {
+      if (live.listening && live.turnId === turnId && clearDenial(live, requestId) && member.state !== 'stopping') {
+        void stopMember(scope, group, member)
+      }
+    }
+    if (verdict === 'deny') live.denials.set(requestId, setTimeout(stopIfPending, stopTimeoutMs))
+    try {
+      await port.respond({
+        ...conversationInput(scope, group, member, conversationId, controlLease(lease)),
+        response: { kind: 'permission', requestId, conversationId, decision: verdict === 'allow' ? 'allow-once' : 'deny' },
+        ...(verdict === 'deny' ? { reason: '只能写在当前文件夹里。请改用当前文件夹内的相对路径，在本轮继续完成任务。' } : {}),
+      })
+    } catch (error) {
       log('respond', error)
-      // 没答成，工具还在等。换成客户来答，别让它一直挂着。
-      if (live.listening && live.turnId === turnId) askCustomer()
-    })
+      if (verdict === 'deny') stopIfPending()
+      else if (live.listening && live.turnId === turnId) askCustomer()
+    } finally {
+      if (verdict === 'deny' && live.turnId === turnId) clearDenial(live, requestId)
+    }
   }
 
   /** 存下来的那一份。没有，或者读不出来，是 null。 */
@@ -1420,6 +1440,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
   function applyTurnEvent(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: GroupChatTurnEvent): void {
     if (event.type === 'request-resolved') {
+      clearDenial(live, event.requestId)
       live.requests = live.requests.filter((request) => request.requestId !== event.requestId)
       if (member.state === 'awaiting' && live.requests.length === 0) member.state = 'running'
       emit(scope, group)
@@ -1441,7 +1462,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         emitSoon(scope, group)
         return
       case 'request-opened':
-        openRequest(scope, group, member, live, event)
+        void openRequest(scope, group, member, live, event)
         return
       case 'completed':
       case 'stopped':

@@ -164,6 +164,29 @@ export default function register({ check, open }) {
     assert.equal(await covered(), false)
   })
 
+  check('Codex and Claude Code each show their own page and can be adopted from the enlarged preview', async (page) => {
+    const pictures = new Set()
+    for (const name of ['Codex', 'Claude Code']) {
+      await openGroupChat('5已完成')
+      await page.getByRole('button', { name: `全屏预览 ${name}`, exact: true }).click()
+      const zoomed = page.locator('.group-chat-card.zoomed')
+      const pictureOf = (card) => card.getByRole('img', { name: `${name} 做的网页`, exact: true }).evaluate(async (image) => {
+        await image.decode()
+        return image.currentSrc
+      })
+      const source = await pictureOf(zoomed)
+      pictures.add(source)
+      await zoomed.getByRole('button', { name: '采用此版本', exact: true }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByRole('heading', { name: `将 ${name} 的版本写入“花店”`, exact: true }).waitFor()
+      await dialog.getByRole('button', { name: '写入', exact: true }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await page.keyboard.press('Escape')
+      assert.equal(await pictureOf(page.locator('.group-chat-card.featured')), source)
+    }
+    assert.equal(pictures.size, 2)
+  })
+
   check('adopting keeps both copies and deletes nothing unless the customer changes it, and starts on Cancel', async (page) => {
     await openGroupChat('5已完成')
     await page.getByRole('button', { name: '采用此版本', exact: true }).first().click()

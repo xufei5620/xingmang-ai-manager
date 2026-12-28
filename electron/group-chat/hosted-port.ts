@@ -139,13 +139,20 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
         if (label) emit({ ...turn, type: 'activity', label })
         return
       }
-      case 'approval-opened':
+      case 'approval-opened': {
+        const { approval } = event.request
+        // 越界的写入没有可放行的完整路径。移动文件时甚至不能列文件名，只留了越界提示。
+        const outsideWrite = approval.kind === 'edit-file' && (approval.files.some((file) => file.outsideProjectFolder)
+          || approval.showCommandReasons.some((reason) => reason.code === 'outside-project-folder'))
         return emit({
           ...turn,
           type: 'request-opened',
           request: event.request,
-          writeTargets: event.writeTargets && { paths: event.writeTargets.map((target) => target.absolutePath) },
+          outsideWrite,
+          writeTargets: !outsideWrite && approval.kind === 'edit-file' && approval.complete && event.writeTargets
+            ? { paths: event.writeTargets.map((target) => target.absolutePath) } : null,
         })
+      }
       case 'question-opened':
         return emit({ ...turn, type: 'request-opened', request: event.request, writeTargets: null })
       case 'request-closed':
@@ -236,7 +243,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       return halt('close', input)
     },
 
-    async respond({ lease, conversationId, response }) {
+    async respond({ lease, conversationId, response, reason }) {
       // 界面的回答原样带过来，内容由对话服务核对。
       const reply = response as ChatInteractiveResponseInput
       const { requestId } = response
@@ -250,7 +257,9 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       }
       if (reply.kind !== 'permission') throw new GroupChatError('REQUEST_EXPIRED')
       const decision = reply.decision === 'allow-once' ? 'allow-once' : 'deny'
-      unwrap(await port.respondApproval({ lease, conversationId, requestId, decision }), 'REQUEST_EXPIRED')
+      unwrap(await port.respondApproval({
+        lease, conversationId, requestId, decision, ...(decision === 'deny' && reason ? { reason } : {}),
+      }), 'REQUEST_EXPIRED')
     },
 
     async readAnswer(input) {

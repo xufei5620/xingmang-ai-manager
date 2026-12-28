@@ -83,9 +83,14 @@ function tagsFor(details: ChatApprovalDetails): ReadonlyArray<ApprovalTag> {
 }
 
 export function describeApproval(details: ChatApprovalDetails): ApprovalView {
-  const canAllow = isComplete(details)
+  // 移动文件时，主进程有时只能确认越界，不能安全列出文件名。
+  const outside = details.kind === 'edit-file' && (
+    details.files.some(file => file.outsideProjectFolder)
+    || details.showCommandReasons.some(reason => reason.code === 'outside-project-folder')
+  )
+  const canAllow = !outside && isComplete(details)
   const command = details.command?.trim() ? details.command : undefined
-  const statement = statementFor(details, canAllow)
+  const statement = outside ? { text: '在项目文件夹以外，不能批准', from: 'incomplete' as const } : statementFor(details, canAllow)
   return {
     icon: icons[details.kind],
     title: titleFor(details),

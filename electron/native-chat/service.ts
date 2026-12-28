@@ -243,7 +243,12 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const { questions, drafts } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
-  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming })
+  const turns = createTurns({
+    scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming,
+    onUnrecognizedApproval(providerId, reason) {
+      try { deps.log?.('native-chat.approval.unrecognized', { providerId, reason }) } catch { /* The card must still open. */ }
+    },
+  })
   const { restore, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy, forkSource: turns.forkSource,
     async forkSession(lease, conversationId, projectFolder, source) {

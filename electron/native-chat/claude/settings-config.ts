@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { claudeDeniedRelayTools } from '../../claude-relay-tools'
 import {
   commandEnvironment,
   trustedCommandEnvironment,
@@ -147,6 +148,7 @@ export interface ClaudeTempSettingsPayload {
   }
   permissions: {
     defaultMode: ClaudeWirePermissionMode
+    deny: readonly string[]
   }
   attribution?: { commit: ''; pr: '' }
   disableAllHooks?: true
@@ -725,6 +727,8 @@ export async function writeClaudeSettingsFile(
     },
     permissions: {
       defaultMode: options.defaultMode,
+      // The managed session deliberately ignores the customer's settings.
+      deny: claudeDeniedRelayTools,
     },
     ...(options.hidesCommitAttribution ? { attribution: { commit: '', pr: '' } } : {}),
     ...(options.probeMode ? { disableAllHooks: true } : {}),
