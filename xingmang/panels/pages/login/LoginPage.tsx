@@ -1399,6 +1399,12 @@ export function LoginPage(props: LoginPageProps) {
               title="重新打开星芒，切回经典界面"
               aria-disabled={busy || undefined}
               aria-busy={busyAction === 'classic' || undefined}
+              onKeyDown={(event) => {
+                // 保留焦点时，长按回车会重复点击，忙时按下的空格还可能在取消后才松开。
+                if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || busy || inFlightGenerationRef.current !== null)) {
+                  event.preventDefault()
+                }
+              }}
               onClick={() => void runHostAction({ action: 'classic', run: props.onReturnToClassic })}
             >
               切回经典界面

@@ -1778,7 +1778,7 @@ if (!hasSingleInstanceLock) {
     // 窗口生命周期在主窗口建好后才有；更新在那之前不会下载完，这里先占个位。
     let updateQuitHandoff: { prepare(): Promise<void> | undefined; abort(): void } | null = null
     // 退出流程（窗口生命周期）在 IPC 注册之后才建好，先占个位。
-    let requestRelaunch: (() => Promise<boolean>) | null = null
+    let requestRelaunch: ((options?: { throwOnFailure: boolean }) => Promise<boolean>) | null = null
     // 更新页「确认重启安装」、托盘「重启并安装」前问那一句（主窗口建好后接上）；true = 照常装。
     let confirmUpdateInstall: (() => Promise<boolean>) | null = null
     // 「立即重启」电脑前问「创作」里还有没有在做的事（D10 那一问，主窗口建好后接上）；true = 照常重启。
@@ -3535,7 +3535,7 @@ if (!hasSingleInstanceLock) {
         ))
         mainRendererRelease?.reportActivity(activity.busy, work)
       },
-      relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      relaunchApp: async () => await requestRelaunch?.({ throwOnFailure: true }) ?? false,
       retrySignIn: () => accountRestoreRetry.retryNow(),
       account: {
         realmAccounts: accounts,
@@ -4250,11 +4250,13 @@ if (!hasSingleInstanceLock) {
       powerMonitor.on('shutdown', onPowerOff)
       quitCleanup.add('power-off-watch', () => { powerMonitor.off('shutdown', onPowerOff) })
     }
-    requestRelaunch = async () => {
+    requestRelaunch = async (options) => {
       relaunchRequested = true
       runtimeLog.log('info', 'window', 'relaunch.requested', '用户要求重开软件')
       const result = await lifecycle.requestQuit()
       if (result !== 'quit-requested') relaunchRequested = false
+      // 试用界面用 false 表示客户取消。系统重开失败时要还原偏好并让登录页提示重试。
+      if (result === 'failed' && options?.throwOnFailure) throw new Error('星芒未能重新打开，请重试')
       return result === 'quit-requested' && relaunchRequested
     }
     // 菜单栏右侧的图标可能看不到。等重开流程接好，应用名菜单里也给同一个切换入口。

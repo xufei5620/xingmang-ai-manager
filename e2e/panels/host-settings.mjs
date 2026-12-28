@@ -1023,6 +1023,39 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'returnToClassic'), [[]])
   })
 
+  for (const key of ['Enter', 'Space']) {
+    check(`a held ${key} cannot repeat a cancelled trial switch`, async (page) => {
+      await openHost(page, { trial: true, signedOut: true, switchCancelled: true, held: 'returnToClassic' })
+      const field = page.locator('[data-login-field="u"]')
+      await field.fill('draft@example.com')
+      const password = page.locator('[data-login-field="pwd"]')
+      await password.fill('typed-password')
+      const button = page.getByRole('button', { name: '切回经典界面' })
+      await button.focus()
+      if (key === 'Space') {
+        await page.keyboard.press('Enter')
+        for (let i = 0; i < 12; i++) await page.keyboard.press(i % 2 ? 'Enter' : 'Space')
+      }
+      await page.keyboard.down(key)
+      try {
+        assert.equal(await button.getAttribute('aria-busy'), 'true')
+        await page.evaluate(() => window.fakeHost.release())
+        await page.locator('.login-footer [aria-busy="true"]').waitFor({ state: 'detached' })
+        // 回车在按下时触发，空格在松开时触发。两种按键都跨过了退出确认。
+        if (key === 'Enter') await page.keyboard.down('Enter')
+      } finally {
+        await page.keyboard.up(key)
+      }
+      assert.deepEqual(await called(page, 'returnToClassic'), [[]])
+      assert.equal(await button.evaluate((node) => node === document.activeElement), true)
+      assert.equal(await field.inputValue(), 'draft@example.com')
+      assert.equal(await password.inputValue(), 'typed-password')
+      await page.keyboard.press(key)
+      assert.deepEqual(await called(page, 'returnToClassic'), [[], []])
+      await page.evaluate(() => window.fakeHost.release())
+    })
+  }
+
   check('a trial hides the switch during password reset verification including backup codes', async (page) => {
     await openHost(page, { trial: true, signedOut: true, requireTwoFactor: true })
     const button = page.getByRole('button', { name: '切回经典界面' })
