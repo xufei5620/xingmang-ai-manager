@@ -148,4 +148,30 @@ export default function register({ check, open }) {
     }
     await remove.click({ trial: true })
   })
+
+  check('short windows show an overflow hint without having to hover or scroll first', async (page) => {
+    await page.setViewportSize(compact)
+    const cases = [
+      ['设置_外观设置', '.xm-settings-nav', '.xm-settings-content'],
+      ['设置_数据隐私', '.xm-settings-content'],
+      ['设置_用量明细_3使用记录', '.xm-settings-content'],
+      ['首页', '.home-page'],
+      ['AI智能体', '.agents-page'],
+    ]
+    for (const [screen, ...areas] of cases) {
+      await page.mouse.move(0, 0)
+      await open(screen, areas[0])
+      await page.evaluate(() => {
+        document.documentElement.dataset.largeText = 'true'
+        const app = document.querySelector('.xm-app')
+        app.dataset.platform = 'macos'
+        app.dataset.theme = 'dark'
+      })
+      for (const area of areas) {
+        const thumb = page.locator(area + ' > .xm-scroll > .xm-scroll-thumb')
+        await thumb.waitFor()
+        assert.ok(await thumb.evaluate((element) => Number(getComputedStyle(element).opacity) > 0), screen + ' ' + area)
+      }
+    }
+  })
 }
