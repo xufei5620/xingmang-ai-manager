@@ -84,8 +84,8 @@ export type AutomationConversationEvent = { readonly conversationId: string } & 
       readonly change?: AutomationPendingChange | null
       readonly declineOnly?: boolean
     }
-  /** 客户答了或批准了，AI 接着做。 */
-  | { readonly type: 'resolved' }
+  /** 问题或批准框已收起。退出时也会收到，不能据此恢复下一次计划。 */
+  | { readonly type: 'resolved'; readonly requestId: string }
   | { readonly type: 'completed'; readonly clientRequestId?: string; readonly text: string; readonly costLabel?: string | null; readonly stillOpen?: boolean }
   | ({ readonly type: 'stopped' } & AutomationTurnEnd)
   | ({ readonly type: 'failed'; readonly reason: AutomationFailureReason } & AutomationTurnEnd)

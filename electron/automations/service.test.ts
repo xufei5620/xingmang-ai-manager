@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { buildAutomationMessages } from '../message-center/source-messages'
 import { connectHostedChats } from '../native-chat/internal/hosted-chats'
 import { mapErrorToNativeChatError } from '../native-chat/types'
 import { account, cleanUpServices, fixture as createChatFixture } from '../native-chat/service.test-support'
@@ -59,6 +60,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0), port?: AutomationCo
   function open() {
     return createAutomationService({
       store,
+      currentVersion: '1.0.0',
       conversations: port ?? conversations.port,
       host: {
         notify: (notice) => notices.push(notice),
@@ -124,6 +126,235 @@ async function createWithTask(overrides: Partial<AutomationTaskDraft> = {}, star
 }
 
 const nine = new Date(2026, 11, 26, 9, 0)
+
+describe('persistent task pauses', () => {
+  it('resumes only the future schedule once, never the unconfirmed run or a newer pause', async () => {
+    const { fixture, taskId } = await createWithTask()
+    fixture.conversations.behavior.send = async () => ({ outcome: 'unknown' })
+    await fixture.advanceTo(new Date(2026, 11, 28, 9))
+    const { runs: [last], tasks: [task] } = await fixture.overview()
+    expect(task.pause?.reason).toBe('failed-repeatedly')
+    expect(task.nextRunAt).toBeNull()
+    const resume = { taskId, enabled: true, resumePauseId: task.pause!.id }
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 29, 9))
+    const replies = await Promise.all(Array.from({ length: 6 }, () => fixture.service.setEnabled(resume)))
+    expect(replies.filter((answer) => answer.ok)).toHaveLength(1)
+    await fixture.crash()
+    expect(fixture.conversations.sent).toHaveLength(3)
+    expect((await fixture.overview()).tasks[0]).toMatchObject({ attentionRunId: null, nextRunAt: new Date(2026, 11, 30, 9).toISOString() })
+    expect(await fixture.service.continueRun({ runId: last.runId, clientRequestId: requestId(12) }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    await fixture.advanceTo(new Date(2027, 0, 1, 9))
+    expect((await fixture.overview()).tasks[0].pause?.id).not.toBe(resume.resumePauseId)
+    expect(await fixture.service.setEnabled(resume)).toMatchObject({ ok: false })
+    await fixture.advanceTo(new Date(2027, 0, 2, 9))
+    expect(fixture.conversations.sent).toHaveLength(6)
+  })
+
+  it('preserves a question on undo and only resumes it after the customer answers', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q', canRemember: false })
+    await fixture.settle()
+    await fixture.service.removeTask({ taskId })
+    await fixture.service.restoreTask({ taskId })
+    await fixture.crash()
+    const { tasks: [task], runs: [run] } = await fixture.overview()
+    expect(task.pause?.reason).toBe('awaiting-answer')
+    expect(run).toMatchObject({ status: 'awaiting-answer', pendingRequestId: null, resume: null })
+    expect(await fixture.service.setEnabled({ taskId, enabled: true, resumePauseId: task.pause!.id })).toMatchObject({ ok: false })
+    await fixture.advanceTo(new Date(2026, 11, 27, 9))
+    expect(fixture.conversations.sent).toHaveLength(1)
+    fixture.conversations.behavior.readNewAnswer = async () => '已经补充'
+    await fixture.advanceTo(new Date(2026, 11, 28, 9))
+    expect(fixture.conversations.sent).toHaveLength(2)
+    expect((await fixture.overview()).tasks[0].pause).toBeUndefined()
+  })
+
+  it.each(['quit', 'update', 'deadline', 'crash'] as const)('keeps the hour limit through %s while stopping', async (order) => {
+    const { fixture } = await createWithTask()
+    fixture.conversations.behavior.stop = () => new Promise(() => undefined)
+    const ten = new Date(2026, 11, 26, 10)
+    await fixture.advanceTo(ten)
+    expect(fixture.conversations.stopped).toEqual(['conversation-1'])
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    const stop = () => fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    if (order === 'deadline') {
+      await fixture.advanceTo(new Date(ten.getTime() + 20_001))
+      expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'unconfirmed', resume: null })
+      stop()
+    } else if (order !== 'crash') {
+      const quit = fixture.service.suspend({ chatStopped: Promise.resolve(), updateFrom: order === 'update' ? '1.0.0' : undefined })
+      stop()
+      await quit
+    }
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 27, 9))
+    expect(fixture.conversations.sent).toHaveLength(1)
+    const { runs: [skipped, run], tasks: [task] } = await fixture.overview()
+    expect(skipped).toMatchObject({ status: 'skipped', skipReason: 'paused' })
+    expect(run).toMatchObject(order === 'crash' ? { status: 'unconfirmed', resume: null } : { status: 'paused', resume: 'continue' })
+    expect(run.pauseReason).toBe('ran-too-long')
+    expect(task.attentionRunId).toBe(run.runId)
+  })
+
+  it('does not mistake a closed question at quit for a customer response', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'answer', requestId: 'question', canRemember: false })
+    await fixture.settle()
+    // 对话关闭也会收走问题。刚好跟退出排在一起时，不能当成客户已答。
+    fixture.conversations.emit(conversationId, { type: 'resolved', requestId: 'question' })
+    const quit = fixture.service.suspend({ chatStopped: Promise.resolve() })
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    await quit
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 27, 9))
+    expect(fixture.conversations.sent).toHaveLength(1)
+    expect((await fixture.overview()).runs[1]).toMatchObject({ status: 'awaiting-answer', pendingRequestId: null })
+  })
+
+  it('ignores the resolution of an earlier question from the same conversation', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'answer', requestId: 'later', canRemember: false })
+    fixture.conversations.emit(conversationId, { type: 'resolved', requestId: 'earlier' })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'awaiting-answer', pendingRequestId: 'later' })
+    await fixture.advanceTo(new Date(2026, 11, 27, 9))
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it.each([999, 1001, null])('keeps the question across an update with stop at %s ms', async (delay) => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'answer', requestId: 'ask', canRemember: true })
+    await fixture.settle()
+    const quit = fixture.service.suspend({ chatStopped: Promise.resolve(), updateFrom: '1.0.0' })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(nine.getTime() + (delay ?? 1001)))
+    if (delay !== null) fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    await quit
+    await fixture.service.switchAccount(alice)
+    await fixture.settle()
+    await fixture.advanceTo(new Date(2026, 11, 27, 9))
+    expect(fixture.conversations.sent).toHaveLength(1)
+    const { runs: [skipped, run] } = await fixture.overview()
+    expect(skipped.status).toBe('skipped')
+    expect(run).toMatchObject({ status: delay === null ? 'unconfirmed' : 'awaiting-answer', pendingRequestId: null, resume: null })
+    expect(run).not.toHaveProperty('updateInterrupted')
+  })
+
+  it.each([true, false])('keeps a repeated failure pause after undoing deletion (unknown: %s)', async (unknown) => {
+    const { fixture, taskId } = await createWithTask()
+    fixture.conversations.behavior.send = async () => unknown ? { outcome: 'unknown' } : { outcome: 'not-sent', reason: 'network' }
+    await fixture.advanceTo(new Date(2026, 11, 28, 9))
+    const [last] = (await fixture.overview()).runs
+    const notice = fixture.notices.at(-1)
+    expect(await fixture.service.removeTask({ taskId })).toMatchObject({ ok: true })
+    expect(await fixture.service.restoreTask({ taskId })).toMatchObject({ ok: true })
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 29, 9))
+    expect(fixture.conversations.sent).toHaveLength(3)
+    const { tasks: [task], runs: [skipped, previous] } = await fixture.overview()
+    expect(task.attentionRunId).toBe(last.runId)
+    expect(skipped.skipReason).toBe('paused')
+    expect(previous).toMatchObject({ status: unknown ? 'unconfirmed' : 'paused', pauseReason: 'failed-repeatedly', resume: unknown ? null : 'retry' })
+    expect(notice?.kind).toBe('paused')
+    expect(notice?.body).toBe(unknown ? '结果未确认，连续 3 次未完成，已暂停' : '连着 3 次没做成，先停下了')
+    expect(buildAutomationMessages({ runs: [last] })[0]?.detail).toBe(notice?.body)
+  })
+
+  it.each(['completed', 'stopped'] as const)('does not unpause on a late %s receipt for the third attempt', async (type) => {
+    const { fixture, taskId } = await createWithTask()
+    for (let day = 26; day <= 28; day += 1) {
+      await fixture.advanceTo(new Date(2026, 11, day, 9))
+      const { conversationId } = fixture.conversations.sent.at(-1)!
+      fixture.conversations.emit(conversationId, { type: 'failed', reason: 'network', stillOpen: day === 28 })
+      await fixture.settle()
+    }
+    const [last] = (await fixture.overview()).runs
+    expect(last).toMatchObject({ status: 'unconfirmed', resume: null })
+    fixture.conversations.emit(last.conversationId!, type === 'completed' ? { type, text: '完成了' } : { type })
+    await fixture.settle()
+    expect((await fixture.overview()).runs[0].status).toBe(type)
+    await fixture.service.setEnabled({ taskId, enabled: false })
+    await fixture.service.setEnabled({ taskId, enabled: true })
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 29, 9))
+    expect(fixture.conversations.sent).toHaveLength(3)
+    expect((await fixture.overview()).runs[0].skipReason).toBe('paused')
+  })
+
+  it('keeps an old unconfirmed run separate from the current update shutdown', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: true })
+    await fixture.settle()
+    const closing = fixture.service.suspend({ chatStopped: Promise.resolve(), updateFrom: '1.0.0' })
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    await closing
+    const saved = JSON.parse(fixture.files.get('1')!) as LoadedAutomationState
+    expect(saved.runs[0]).toMatchObject({ status: 'stopped', failureReason: null })
+    expect(saved.runs[0].pendingUpdateFrom).toBeUndefined()
+  })
+
+  it('recognizes an update stop received after the quit was already called off', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    const quit = fixture.service.suspend({ chatStopped: Promise.resolve(), updateFrom: '1.0.0' })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(nine.getTime() + 1_001))
+    await quit
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'unconfirmed', resume: null })
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', resume: 'continue', updateInterrupted: true })
+    await fixture.crash()
+    expect((await fixture.overview()).runs[0].updateInterrupted).toBe(true)
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('honors the saved failure count when an older undo lost the pause on the run', async () => {
+    const { fixture } = await createWithTask()
+    fixture.conversations.behavior.send = async () => ({ outcome: 'unknown' })
+    await fixture.advanceTo(new Date(2026, 11, 28, 9))
+    const saved = JSON.parse(fixture.files.get('1')!) as LoadedAutomationState
+    fixture.files.set('1', JSON.stringify({
+      tasks: saved.tasks.map((task) => ({ ...task, pause: undefined })),
+      runs: saved.runs.map((run) => ({ ...run, pauseReason: null })),
+    }))
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 29, 9))
+    expect(fixture.conversations.sent).toHaveLength(3)
+    expect((await fixture.overview()).tasks[0].pause?.reason).toBe('failed-repeatedly')
+  })
+
+  it.each(['paused', 'stopped', 'failed'] as const)('makes an uncertain legacy %s record view-only', async (status) => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const saved = JSON.parse(fixture.files.get('1')!) as LoadedAutomationState
+    const [run] = saved.runs
+    const old = {
+      ...run, status, hasProgress: true, endedAt: nine.toISOString(),
+      pauseReason: status === 'paused' ? 'failed-repeatedly' : null,
+      failureReason: status === 'stopped' ? 'app-restarted' : 'other',
+    }
+    fixture.files.set('1', JSON.stringify({ ...saved, runs: [old] }))
+    await fixture.crash()
+    await fixture.crash()
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'unconfirmed', resume: null })
+    expect(await fixture.service.continueRun({ runId: run.runId, clientRequestId: requestId(6) }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    if (status === 'paused') await fixture.advanceTo(new Date(2026, 11, 27, 9))
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+})
 
 describe('automation service', () => {
   it('keeps a stop without a matching turn receipt view-only even if stopping returned successfully', async () => {
@@ -252,9 +483,11 @@ describe('automation service', () => {
     fixture.conversations.emit(conversationId, { type: 'completed', clientRequestId, text: '已经做好。' })
     fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
     const overview = await fixture.overview()
-    expect(overview.runs).toMatchObject([{ status: 'failed' }, { status: 'completed', summary: '已经做好' }, { status: 'failed' }])
-    expect(overview.attentionCount).toBe(0)
+    expect(overview.runs).toMatchObject([{ status: 'paused', failureReason: 'network' }, { status: 'completed', summary: '已经做好' }, { status: 'failed' }])
+    expect(overview.attentionCount).toBe(1)
     expect(JSON.parse(fixture.files.get('1')!).tasks[0].failures).toBe(1)
+    await fixture.advanceTo(new Date(2026, 11, 29, 9))
+    expect(fixture.conversations.sent).toHaveLength(3)
   })
 
   it('accepts a late closed stop once and ignores a late question or an unnumbered end', async () => {
@@ -355,7 +588,7 @@ describe('automation service', () => {
     ])
     expect(overview.attentionCount).toBe(1)
     expect(overview.tasks[0].attentionRunId).toBe(overview.runs[2].runId)
-    fixture.conversations.emit('conversation-1', { type: 'resolved' })
+    fixture.conversations.emit('conversation-1', { type: 'resolved', requestId: 'q1' })
     fixture.conversations.emit('conversation-1', { type: 'completed', text: '已完成' })
     await fixture.advanceTo(new Date(2026, 11, 29, 9, 0))
     expect(fixture.conversations.sent).toHaveLength(2)
@@ -506,7 +739,7 @@ describe('automation service', () => {
     const { runs: [{ runId }] } = await fixture.overview()
     const text = '密码：hunter2'
     expect(await fixture.service.rememberAnswer({ runId, text })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
-    fixture.conversations.emit('conversation-1', { type: 'resolved' })
+    fixture.conversations.emit('conversation-1', { type: 'resolved', requestId: 'q1' })
     fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q2', canRemember: true })
     await fixture.settle()
     expect((await fixture.service.rememberAnswer({ runId, text })).ok).toBe(false)
@@ -608,7 +841,7 @@ describe('automation service', () => {
     for (let step = 1; step <= 12; step += 1) {
       await wait(`command-${step}`)
       expect((await fixture.overview())).toMatchObject({ attentionCount: 1, runs: [{ status: 'awaiting-confirmation', pendingRequestId: `command-${step}`, requestCount: 1 }] })
-      fixture.conversations.emit('conversation-1', { type: 'resolved' })
+      fixture.conversations.emit('conversation-1', { type: 'resolved', requestId: `command-${step}` })
       await fixture.settle()
     }
     await fixture.advanceTo(new Date(2026, 11, 26, 9, 5))
@@ -620,7 +853,7 @@ describe('automation service', () => {
     expect(fixture.notices).toHaveLength(2)
     await fixture.advanceTo(new Date(2026, 11, 26, 9, 30))
     expect(fixture.notices).toHaveLength(2)
-    fixture.conversations.emit('conversation-1', { type: 'resolved' })
+    fixture.conversations.emit('conversation-1', { type: 'resolved', requestId: 'command-13' })
     await wait('command-14')
     await fixture.service.switchAccount(null)
     await fixture.advanceTo(new Date(2026, 11, 26, 9, 40))
@@ -918,7 +1151,7 @@ describe('automation service', () => {
     await fixture.advanceTo(nine)
     const [{ conversationId, clientRequestId }] = fixture.conversations.sent
     fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'answer', canRemember: false, requestId: 'private' })
-    fixture.conversations.emit(conversationId, { type: 'resolved' })
+    fixture.conversations.emit(conversationId, { type: 'resolved', requestId: 'private' })
     await fixture.settle()
     fixture.conversations.behavior.stop = async () => {
       fixture.conversations.emit(conversationId, { type: 'completed', clientRequestId, text: '不要保留这句话', stillOpen: false })
@@ -1123,7 +1356,8 @@ describe('automation service', () => {
     // 跑满 1 小时也停不下来，跟客户点停止一样。
     await fixture.advanceTo(new Date(2026, 11, 26, 10, 1))
     expect((await fixture.overview()).runs.map(({ status }) => status)).toEqual(['queued', 'unconfirmed'])
-    expect(fixture.notices.at(-1)?.body).toBe('结果未确认，请查看')
+    expect(fixture.notices.at(-1)?.body).toBe('结果未确认，运行满 1 小时，已暂停')
+    expect(buildAutomationMessages(await fixture.overview())[0].detail).toBe(fixture.notices.at(-1)?.body)
     await fixture.advanceTo(new Date(2026, 11, 26, 11, 2))
     expect(fixture.conversations.opened).toHaveLength(2)
   })
@@ -1204,7 +1438,7 @@ describe('automation service', () => {
     expect((await fixture.overview()).tasks).toMatchObject([{ title: draft.title }])
   })
 
-  it('takes a paused run off the list when its task is deleted or the customer stops it', async () => {
+  it('hides a deleted task but keeps its schedule paused when only the run is stopped', async () => {
     const { fixture, taskId } = await createWithTask()
     await fixture.advanceTo(new Date(2026, 11, 26, 10, 1))
     expect(await fixture.overview()).toMatchObject({ attentionCount: 1, runs: [{ status: 'paused' }] })
@@ -1214,7 +1448,9 @@ describe('automation service', () => {
     await other.fixture.advanceTo(new Date(2026, 11, 26, 10, 1))
     const { runs } = await other.fixture.overview()
     expect(await other.fixture.service.stopRun({ runId: runs[0].runId })).toMatchObject({ data: { status: 'stopped' } })
-    expect((await other.fixture.overview()).attentionCount).toBe(0)
+    expect(await other.fixture.overview()).toMatchObject({ attentionCount: 1, tasks: [{ pause: { reason: 'ran-too-long' } }] })
+    await other.fixture.advanceTo(new Date(2026, 11, 27, 9))
+    expect(other.fixture.conversations.sent).toHaveLength(1)
   })
 
   it.each([
@@ -1271,7 +1507,7 @@ describe('automation service', () => {
     await fixture.advanceTo(nine)
     fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q', canRemember: false })
     await fixture.settle()
-    fixture.conversations.emit('conversation-1', { type: 'resolved' })
+    fixture.conversations.emit('conversation-1', { type: 'resolved', requestId: 'q' })
     await fixture.settle()
     // 两个都在 a 里跑着，两个位置都占满，b 要等。
     await fixture.advanceTo(new Date(2026, 11, 26, 9, 31))

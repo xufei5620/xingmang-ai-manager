@@ -6,6 +6,7 @@ import type { CompanionOverview, CompanionRunRecord } from '../ui-bridge/core/co
 import type { TeamworkListItem } from '../ui-bridge/core/teamwork-contract'
 import type { GroupChatMemberView, GroupChatView } from '../group-chat/types'
 import { identifyRun } from '../bots/run-identity'
+import { describeAutomationPause } from '../automations/run-state'
 import type { SourceMessage } from './types'
 
 const runFailures: Readonly<Record<AutomationFailureReason, string>> = {
@@ -29,8 +30,8 @@ function describeRun(run: AutomationRunView): Pick<SourceMessage, 'category' | '
   switch (run.status) {
     case 'awaiting-answer': return { category: 'waiting', detail: '待回答' }
     case 'awaiting-confirmation': return { category: 'waiting', detail: run.declineOnly ? '待确认，只能拒绝' : '待确认' }
-    case 'paused': return { category: 'waiting', detail: run.pauseReason === 'failed-repeatedly' ? '连续 3 次未完成，已暂停' : '运行满 1 小时，已暂停' }
-    case 'unconfirmed': return { category: 'task', detail: '结果未确认，请查看对话' }
+    case 'paused': return { category: 'waiting', detail: describeAutomationPause(run) }
+    case 'unconfirmed': return { category: run.pauseReason ? 'waiting' : 'task', detail: describeAutomationPause(run) }
     case 'completed': return { category: 'task', detail: run.summary || '任务已完成' }
     case 'failed': return { category: 'task', detail: runFailures[run.failureReason ?? 'other'] }
     // 正在跑的、客户自己停的、到点跳过的，任务页上都看得到，不算消息。

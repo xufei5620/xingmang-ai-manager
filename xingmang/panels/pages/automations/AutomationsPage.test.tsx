@@ -24,6 +24,23 @@ function render(change: Partial<AutomationsPageProps> = {}): string {
 }
 
 describe('automations page', () => {
+  it('separates continuing the schedule from retrying a run with no known result', () => {
+    const task = { ...sampleOverview.tasks[0], enabled: true, attentionRunId: 'r', pause: { id: 'p', reason: 'ran-too-long' } } as const
+    const run = { ...sampleOverview.runs[0], taskId: task.taskId, runId: 'r', title: task.title, status: 'unconfirmed', pauseReason: 'ran-too-long', resume: null } as const
+    const html = render({ overview: { ...sampleOverview, tasks: [task], runs: [run] } })
+    expect(html).toContain('继续计划')
+    expect(html).toContain('>已暂停</button>')
+    expect(html).toContain('结果未确认，运行满 1 小时，已暂停')
+    expect(html).toContain(`aria-label="查看 ${task.title}"`)
+    expect(html).not.toContain(`aria-label="继续 ${task.title}"`)
+    expect(html).not.toContain(`aria-label="重试 ${task.title}"`)
+    const waiting = { ...run, status: 'awaiting-answer', pauseReason: null } as const
+    expect(render({ overview: { ...sampleOverview, tasks: [task], runs: [waiting] } })).not.toContain('继续计划')
+    const missing = render({ overview: { ...sampleOverview, tasks: [task], runs: [{ ...run, conversationId: null }] } })
+    expect(missing).toContain('>已暂停</span>')
+    expect(missing).not.toContain('>已暂停</button>')
+  })
+
   it('lists tasks, recommendations and runs', () => {
     const html = render()
     for (const text of ['昨日订单检查', '每日单词', '执行记录', '2 笔订单待退款', '运行满 1 小时，已暂停']) expect(html).toContain(text)

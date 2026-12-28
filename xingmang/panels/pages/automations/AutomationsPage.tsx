@@ -47,14 +47,24 @@ interface TaskCardProps {
   busy: boolean
   onEdit(): void
   onToggle(enabled: boolean): void
+  onResume(pauseId: string): void
   onAttention(run: AutomationRunView): void
 }
 
+const pauseReasons = {
+  'ran-too-long': '运行满 1 小时',
+  'failed-repeatedly': '连续 3 次未完成',
+  'awaiting-answer': '等待回答',
+}
+
 /** 整张卡片点开是编辑。开关和「待回答」是另外的按钮，浮在上面，不套在同一个按钮里。 */
-function TaskCard({ task, attention, busy, onEdit, onToggle, onAttention }: TaskCardProps) {
+function TaskCard({ task, attention, busy, onEdit, onToggle, onResume, onAttention }: TaskCardProps) {
   const template = findTemplate(task.templateId)
   const look = resolveTaskLook(task)
-  const attentionLabel = attention && describeRun(attention)
+  const pause = task.pause
+  const showPause = pause && (!attention || !isUnderway(attention))
+  const attentionLabel = showPause || attention?.status === 'paused' ? '已暂停' : attention && describeRun(attention).label
+  const reason = showPause ? pauseReasons[pause.reason] : undefined
   return (
     <article className={classNames('automations-card', !task.enabled && 'automations-card-off')}>
       <button type="button" className="automations-card-open" aria-label={`编辑 ${task.title}，${describeSchedule(task.schedule)}`} onClick={onEdit} />
@@ -63,11 +73,22 @@ function TaskCard({ task, attention, busy, onEdit, onToggle, onAttention }: Task
           ? <span className="automations-card-picture" style={{ backgroundImage: `url("${template.image}")` }} />
           : <span className="automations-card-picture" style={{ background: look.background }}><Icon name={look.icon} size={20} /></span>}
         <span className="xm-spacer" />
+        {showPause && task.enabled && (
+          <button type="button" className="automations-resume" disabled={busy} aria-label={`继续计划 ${task.title}`}
+            title="从下次开始执行，不重发这一次" onClick={() => onResume(pause.id)}>继续计划</button>
+        )}
         <Switch label={`启用 ${task.title}`} checked={task.enabled} onChange={(enabled) => { if (!busy) onToggle(enabled) }} />
       </div>
       <div className="automations-card-when">
         <b>{showTime(task.schedule.time)}</b><span>{describeFrequency(task.schedule)}</span>
-        {attention && attentionLabel && <><span className="xm-spacer" /><button type="button" className="automations-attention" onClick={() => onAttention(attention)}>{attention.status === 'paused' ? '已暂停' : attentionLabel.label}</button></>}
+        {attentionLabel && (
+          <>
+            <span className="xm-spacer" />
+            {attention?.conversationId
+              ? <button type="button" className="automations-attention" title={reason} onClick={() => onAttention(attention)}>{attentionLabel}</button>
+              : <span className="automations-attention" title={reason}>{attentionLabel}</span>}
+          </>
+        )}
       </div>
       <span className="automations-card-title" title={task.title}>{task.title}</span>
     </article>
@@ -234,11 +255,17 @@ export function AutomationsPage(props: AutomationsPageProps) {
   }
 
   function toggle(task: AutomationTaskView, enabled: boolean) {
-    void perform(() => actions.setEnabled({ taskId: task.taskId, enabled }), () => onNotify({
-      text: enabled ? `已启用，${describeSchedule(task.schedule)} 执行` : `已停用 ${task.title}`,
+    void perform(() => actions.setEnabled({ taskId: task.taskId, enabled }), (saved) => onNotify({
+      text: !enabled ? `已停用 ${task.title}` : saved.pause ? '已启用，计划仍暂停' : `已启用，${describeSchedule(task.schedule)} 执行`,
       actionLabel: '撤销',
       onAction: () => void perform(() => actions.setEnabled({ taskId: task.taskId, enabled: !enabled })),
     }))
+  }
+
+  function resumeSchedule(taskId: string, resumePauseId: string) {
+    void perform(() => actions.setEnabled({ taskId, enabled: true, resumePauseId }), () => {
+      onNotify({ text: '已继续计划，从下次开始执行' })
+    })
   }
 
   function remove(task: AutomationTaskView) {
@@ -328,7 +355,11 @@ export function AutomationsPage(props: AutomationsPageProps) {
         <ScrollArea>
           <div className="automations-body">
             {tasks.length > 0
-              ? <div className="automations-cards">{tasks.map((task) => <TaskCard key={task.taskId} task={task} attention={attentionOf(task.taskId)} busy={busy} onEdit={() => openTask(task)} onToggle={(enabled) => toggle(task, enabled)} onAttention={openConversation} />)}</div>
+              ? <div className="automations-cards">{tasks.map((task) => (
+                <TaskCard key={task.taskId} task={task} attention={attentionOf(task.taskId)} busy={busy}
+                  onEdit={() => openTask(task)} onToggle={(enabled) => toggle(task, enabled)}
+                  onResume={(id) => resumeSchedule(task.taskId, id)} onAttention={openConversation} />
+              ))}</div>
               : <div className="automations-empty"><img src={emptyImage} height={128} alt="" /><div><b>暂无自动任务</b><span>{templates.length > 0 ? '从推荐任务开始，或新建任务' : '新建任务后将在这里显示'}</span></div></div>}
             {templates.length > 0 && (
               <>

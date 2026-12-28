@@ -128,7 +128,8 @@ export function describeRun(run: AutomationRunView, attention?: AutomationRunVie
     case 'paused': return { tone: 'attention', icon: 'hand', label: run.pauseReason === 'failed-repeatedly' ? '连续 3 次未完成，已暂停' : '运行满 1 小时，已暂停' }
     case 'unconfirmed': return {
       tone: 'attention', icon: 'hand',
-      label: run.pauseReason === 'failed-repeatedly' ? '结果未确认，连续 3 次未完成，已暂停' : '结果未确认，请查看对话',
+      label: run.pauseReason === 'failed-repeatedly' ? '结果未确认，连续 3 次未完成，已暂停'
+        : run.pauseReason === 'ran-too-long' ? '结果未确认，运行满 1 小时，已暂停' : '结果未确认，请查看对话',
     }
     case 'skipped': return { tone: 'idle', icon: 'clock-3', label: describeSkip(run, attention) }
   }

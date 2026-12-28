@@ -141,7 +141,7 @@ export function createSampleActions(read: () => AutomationOverview, write: (over
       write({ ...read(), runs: [run, ...read().runs] })
       return { ok: true, data: run }
     },
-    continueRun: async ({ runId }) => replaceRun(runId, { status: 'running', resume: null, requestCount: (read().runs.find((run) => run.runId === runId)?.requestCount ?? 0) + 1 }),
+    continueRun: async ({ runId }) => replaceRun(runId, { status: 'running', pauseReason: null, resume: null, requestCount: (read().runs.find((run) => run.runId === runId)?.requestCount ?? 0) + 1 }),
     // 继续过的那一次停不下来，两种结果都点得到。
     stopRun: async ({ runId }) => replaceRun(runId, (read().runs.find((run) => run.runId === runId)?.requestCount ?? 0) > 1
       ? { status: 'unconfirmed', resume: null }
