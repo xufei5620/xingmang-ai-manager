@@ -17,7 +17,7 @@ import { createSmokeRuntime } from './smoke-runtime.mjs'
 import { normaliseScreenText } from './verify-app-plan.mjs'
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const fixturePath = path.join(projectRoot, 'e2e', 'verify-app-fixture.cjs')
+export const fixturePath = path.join(projectRoot, 'e2e', 'verify-app-fixture.cjs')
 const { loginAccount, loginPassword } = await import('./verify-app-fixture.cjs').then((module) => module.default ?? module)
 const chatQuestion = '用一句话介绍你自己'
 const chatAnswer = '你好，我可以帮你**写代码、改文件、整理资料**。想从哪一件开始？'
@@ -51,7 +51,8 @@ function parseOptions(argv) {
   return { out: path.resolve(process.cwd(), out), tools: tools === undefined ? undefined : path.resolve(process.cwd(), tools) }
 }
 
-if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY && process.env.XINGMANG_VERIFY_APP_XVFB !== '1') {
+const direct = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (direct && process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY && process.env.XINGMANG_VERIFY_APP_XVFB !== '1') {
   const wrapped = spawnSync('xvfb-run', ['-a', process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
     stdio: 'inherit',
     env: { ...process.env, XINGMANG_VERIFY_APP_XVFB: '1' },
@@ -63,32 +64,37 @@ if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND
   process.exit(wrapped.status ?? 1)
 }
 
-const { out, tools } = parseOptions(process.argv.slice(2))
+const { out, tools } = direct ? parseOptions(process.argv.slice(2)) : {}
 
-for (const required of [
-  'dist-electron/platform/entry.js',
-  'dist-electron/catalog.js',
-  'dist-electron/ui-bridge/preload.js',
-  'dist-panels/index.html',
-]) {
-  if (!existsSync(path.join(projectRoot, required))) {
+export function missingBuildFile() {
+  return [
+    'dist-electron/platform/entry.js',
+    'dist-electron/catalog.js',
+    'dist-electron/ui-bridge/preload.js',
+    'dist-panels/index.html',
+  ].find((required) => !existsSync(path.join(projectRoot, required)))
+}
+
+if (direct) {
+  const required = missingBuildFile()
+  if (required) {
     process.stderr.write(`没找到 ${required}：请先执行 npm run compile。\n`)
     process.exit(2)
   }
 }
 
-const { stepBudgetMs, progress, withDeadline, trackProcessIds, releaseProcessIds, run } = createSmokeRuntime({
+const { stepBudgetMs, progress, withDeadline, trackProcessIds, releaseProcessIds, run } = direct ? createSmokeRuntime({
   name: 'verify-app-1.0',
   stepBudgetMs: Number(process.env.XINGMANG_SMOKE_STEP_TIMEOUT_MS ?? 60_000),
   totalBudgetMs: tools ? 480_000 : 240_000,
-})
+}) : {}
 
 const pageErrors = []
 const consoleErrors = []
 let application
 let mainWindow
 
-async function prepareSandbox(theme = 'light') {
+export async function prepareSandbox(theme = 'light') {
   const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-verify-app-1.0-'))
   const userHome = path.join(sandbox, 'home')
   const userData = path.join(sandbox, 'user-data')
@@ -168,7 +174,7 @@ async function waitForMainWindowCondition(label, predicate, timeoutMs = 15_000) 
   throw new Error(`等待主窗口状态「${label}」超时`)
 }
 
-async function settle(page) {
+export async function settle(page) {
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => undefined)
   await page.waitForTimeout(300)
 }
@@ -192,15 +198,15 @@ async function capture(label) {
   return text
 }
 
-async function signIn() {
-  await mainWindow.getByRole('heading', { name: '登录星芒 AI' }).waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
-  await capture('login')
-  await mainWindow.locator('input[autocomplete="username"]').fill(loginAccount)
-  await mainWindow.locator('input[autocomplete="current-password"]').fill(loginPassword)
-  await mainWindow.getByRole('button', { name: '登录', exact: true }).click({ timeout: stepBudgetMs })
-  await mainWindow.getByText('想做什么，交给星芒').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+export async function signIn(page, captureLogin, timeout = fixtureReadyTimeoutMs) {
+  await page.getByRole('heading', { name: '登录星芒 AI' }).waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
+  await captureLogin?.('login')
+  await page.locator('input[autocomplete="username"]').fill(loginAccount)
+  await page.locator('input[autocomplete="current-password"]').fill(loginPassword)
+  await page.getByRole('button', { name: '登录', exact: true }).click({ timeout })
+  await page.getByText('想做什么，交给星芒').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
   // 刚从登录页换过来的一小会儿不收鼠标点击（use-leftover-clicks.ts），像客户那样看清了再点。
-  await mainWindow.waitForTimeout(1_000)
+  await page.waitForTimeout(1_000)
 }
 
 // 从首页发第一句，到看见回答为止。选哪一家由调用的人定，免得默认换了这里悄悄改测别家。
@@ -443,7 +449,7 @@ async function main() {
     await settle(mainWindow)
 
     progress('signing in against the fixture')
-    await withDeadline('sign-in', fixtureReadyTimeoutMs * 2, signIn)
+    await withDeadline('sign-in', fixtureReadyTimeoutMs * 2, () => signIn(mainWindow, capture, stepBudgetMs))
     assert.ok((await capture('home')).includes('想做什么，交给星芒'))
     if (tools) {
       for (const providerName of ['Codex', 'Claude Code']) {
@@ -564,4 +570,4 @@ async function main() {
   return { out, passed: true }
 }
 
-await run(main)
+if (direct) await run(main)
