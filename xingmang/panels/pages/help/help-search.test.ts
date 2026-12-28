@@ -53,6 +53,17 @@ describe('findArticles', () => {
     expect(search('采用此版本')[0]).toBe('group-chat')
   })
 
+  it.each([
+    ['由另一个 AI 检查', 'teamwork'],
+    ['立即更新', 'mail-report'],
+    ['待回答', 'automations'],
+    ['待确认', 'automations'],
+    ['重命名', 'canvas'],
+    ['创建副本', 'canvas'],
+  ])('finds the relevant guide first for %s', (query, id) => {
+    expect(search(query)[0]).toBe(id)
+  })
+
   it('finds the new guides by everyday names, charges and ways to stop', () => {
     const guides = [
       ['首页对话', 'home-chat'], ['分工', 'teamwork'], ['群聊', 'group-chat'], ['bot', 'bots'],
