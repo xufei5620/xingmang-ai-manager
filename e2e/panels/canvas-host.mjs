@@ -120,7 +120,9 @@ function installFakeBridge() {
               ? disk.video.gone?.includes(assetId) ? fail('NOT_FOUND', '没有找到这段视频，可能已经移走了。') : ok({ assetId, dataUrl: disk.video.cover, width: 320, height: 180, ...(assetId.startsWith('film') ? { video: { mediaUrl: disk.video.film, durationSeconds: 5 } } : {}) })
               : ok({ assetId, dataUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=', width: 240, height: 180 }),
           importPictures: record('importPictures', async () => ok({ assets: [picture('frame-1', '首帧图')], skipped: 0 })),
-          importPictureBytes: record('importPictureBytes', async ({ name, bytes }) => ok({ ...picture('grabbed', name), bytes: bytes.length })),
+          importPictureBytes: record('importPictureBytes', async ({ name, bytes }) => disk.badPicture
+            ? fail('PICTURE_UNSUPPORTED', `“${name}”打不开，请换成 PNG、JPG 或 WebP 再试。`)
+            : ok({ ...picture('grabbed', name), bytes: bytes.length })),
           exportPictures: record('exportPictures', async ({ assetIds }) => ok({ saved: assetIds.length, failed: 0 })),
           listTemplates: async () => ok([]),
           listAssets: async () => ok({ assets: disk.video?.turns.flatMap(({ prompt, outputs }) => outputs.flatMap(({ assetId }) => assetId ? [{ ...picture(assetId, prompt), kind: 'video', durationSeconds: 5 }] : [])) ?? [] }),
@@ -250,6 +252,63 @@ export default function register({ check, open, visit }) {
   async function savedWords(page) {
     return page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects.map(({ document }) => document.nodes.map(({ text }) => text).join()))
   }
+
+  // 用浏览器自己的剪贴板和快捷键，粘贴事件落在哪里由浏览器决定。
+  async function copyPicture(page, text) {
+    await page.evaluate(async (words) => {
+      const canvas = new OffscreenCanvas(2, 2)
+      canvas.getContext('2d').fillRect(0, 0, 2, 2)
+      const picture = await canvas.convertToBlob()
+      const item = { 'image/png': picture }
+      if (words) item['text/plain'] = new Blob([words], { type: 'text/plain' })
+      await navigator.clipboard.write([new ClipboardItem(item)])
+    }, text)
+  }
+
+  check('canvas pastes a clipboard image once after a toolbar click and again from the side column', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await newBoard(page).click()
+    await page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '移动' }).click()
+    await copyPicture(page)
+    await page.keyboard.press('ControlOrMeta+v')
+    const pictures = page.locator('[data-node] img')
+    await pictures.first().waitFor()
+    assert.equal((await called(page, 'importPictureBytes')).length, 1)
+
+    await page.locator('.canvas-recent').first().click()
+    assert.equal(await page.locator('.canvas-board').evaluate((board) => board.contains(document.activeElement)), false)
+    await page.keyboard.press('ControlOrMeta+v')
+    await pictures.nth(1).waitFor({ timeout: 5000 })
+    assert.equal((await called(page, 'importPictureBytes')).length, 2)
+    assert.equal((await called(page, 'importPictures')).length, 0)
+    await page.keyboard.press('ControlOrMeta+z')
+    assert.equal(await pictures.count(), 1)
+  })
+
+  check('canvas names a rejected clipboard image and leaves text editing and dialogs alone', async (page) => {
+    await openHost(page, { badPicture: true })
+    await openCanvas(page)
+    await newBoard(page).click()
+    await page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '文字' }).click()
+    const typing = page.locator('[data-node] textarea')
+    await typing.waitFor()
+    await copyPicture(page, '只粘这一句话')
+    await page.keyboard.press('ControlOrMeta+v')
+    assert.equal(await typing.inputValue(), '只粘这一句话')
+    await page.keyboard.press('Escape')
+    await closeWindow(page)
+    await closeQuestion(page).waitFor()
+    await copyPicture(page)
+    await page.keyboard.press('ControlOrMeta+v')
+    await closeQuestion(page).getByRole('button', { name: '取消' }).click()
+    await closeQuestion(page).waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'importPictureBytes')).length, 0)
+    await page.keyboard.press('ControlOrMeta+v')
+    await page.getByText(/“.+\.png”打不开/).waitFor({ timeout: 5000 })
+    assert.equal((await called(page, 'importPictureBytes')).length, 1)
+    assert.equal(await page.locator('[data-node]').count(), 1)
+  })
 
   check('the canvas asks for a folder before anything can be drawn, and opens once there is one', async (page) => {
     await openHost(page, { folder: 'missing' })

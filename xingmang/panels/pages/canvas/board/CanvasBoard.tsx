@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type PointerEvent, type ReactNode, type SyntheticEvent } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type PointerEvent, type ReactNode, type SyntheticEvent } from 'react'
 import type { DesktopPlatform } from '../../../app/types'
 import emptyBird from '../../../assets/illustrations/empty-bird.png'
 import { classNames } from '../../../ui/class-names'
@@ -456,20 +456,30 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (cut) removeSelected()
   }
 
-  function pasteFromClipboard(event: ClipboardEvent<HTMLDivElement>) {
-    if (!onBoard(event) || isTyping(event.target)) return
+  // 点「最近打开」或关掉弹窗后，焦点可能留在画板外。只要画板还在前台，图片就贴到这张上。
+  const pasteFromClipboard = useEffectEvent((event: globalThis.ClipboardEvent) => {
+    const surface = root.current
+    const { clipboardData, target } = event
+    if (!surface || surface.closest('[inert], [hidden]') || !clipboardData || event.defaultPrevented) return
+    if (!(target instanceof Element) || isTyping(target) || (target instanceof HTMLElement && target.isContentEditable)) return
+    const clip = clipboard.current
+    const copied = clip && clipboardData.getData(clipType) === clip.token ? clip : null
+    if (!surface.contains(target)) {
+      if (!copied && clipboardData.files.length === 0) return
+      // 后面紧接着按撤销、剪切，也要落在刚才粘贴的画板上。
+      surface.focus({ preventScroll: true })
+    }
     event.preventDefault()
-    const copied = clipboard.current
-    if (copied && event.clipboardData.getData(clipType) === copied.token) {
+    if (copied) {
       const here = copied.from === boardToken
       const content = here ? copied.content : bringNodes(copied.content, centerPoint())
       const pasted = here ? copied.pasted + 1 : 0
       clipboard.current = { ...copied, content, from: boardToken, pasted }
       return paste(content, 28 * pasted)
     }
-    const files = [...event.clipboardData.files]
+    const files = [...clipboardData.files]
     if (files.length > 0) return props.onImport(files, centerPoint())
-    const pasted = event.clipboardData.getData('text/plain').trim()
+    const pasted = clipboardData.getData('text/plain').trim()
     const text = limitText(pasted)
     if (!text || !hasRoom(1)) return
     if (text !== pasted) onNotify({ text: '文字太长，只保留了前面 2 万字' })
@@ -477,7 +487,12 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const node = createNode('text', newId(), centerPoint(), { text, width, height: textHeight(text, width) })
     edit((current) => addNodes(current, [node], []))
     select(new Set([node.id]))
-  }
+  })
+
+  useEffect(() => {
+    document.addEventListener('paste', pasteFromClipboard)
+    return () => document.removeEventListener('paste', pasteFromClipboard)
+  }, [])
 
   function zoom(factor: number) {
     settle(zoomAt(view, { x: size.width / 2, y: size.height / 2 }, factor))
@@ -558,7 +573,6 @@ export function CanvasBoard(props: CanvasBoardProps) {
       onKeyUp={onKeyUp}
       onCopy={(event) => copy(event, false)}
       onCut={(event) => copy(event, true)}
-      onPaste={pasteFromClipboard}
       onDoubleClick={(event) => {
         if (!onSurface(event)) return
         const node = nodes.find(({ id }) => id === idAt(event.target, 'node'))
