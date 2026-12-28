@@ -523,6 +523,31 @@ describe('news', () => {
     expect(kit.opened).toEqual([`${long}1`])
   })
 
+  it('keeps one news preference when undo follows marking the same article again', async () => {
+    const companionId = await ready()
+    await kit.clock.advance(day)
+    const detail = await until(read(companionId), ({ result }) => result !== null)
+    const { items } = detail.result as CompanionNewsResult
+    const reduce = (reduced: boolean) => service.setNewsItemReduced({ companionId, itemId: items[0]!.itemId, reduced })
+    const original = unwrap(await reduce(true)).memories[0]!
+    // 客户自己写了相同的话，不能因为文字一样就一并算进这条资讯。
+    const other = unwrap(await service.saveMemory({ companionId, text: original.text })).memories[1]!
+    unwrap(await service.removeMemory({ companionId, memoryId: original.memoryId }))
+    const again = unwrap(await reduce(true)).memories
+    const undo = { companionId, restoreId: original.memoryId, text: original.text }
+    expect(unwrap(await service.saveMemory(undo)).memories).toEqual(again)
+    expect(again).toEqual([other, original])
+    const changed = unwrap(await service.saveMemory({ companionId, memoryId: original.memoryId, text: '只减少同款手机的资讯' }))
+    expect(unwrap(await service.saveMemory(undo)).memories).toEqual(changed.memories)
+    await service.dispose()
+    service = start()
+    await service.start()
+    const cleared = unwrap(await reduce(false))
+    expect(cleared.memories).toEqual([other])
+    expect((cleared.result as CompanionNewsResult).items[0]!.reduced).toBe(false)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('restores the two original news preferences exactly once across retries and restart', async () => {
     const companionId = await ready()
     await kit.clock.advance(day)
