@@ -70,6 +70,7 @@ const guides: Record<string, Record<string, string[]>> = {
     'canvas/GenerationPages.tsx': ['生成图片', '停止', '添加到画布', '重新生成'],
     'canvas/GenerationControls.tsx': ['生成'],
     'canvas/OutputTile.tsx': ['结果待核对', '查询结果', '图片没有存下来', '重新保存', '重试'],
+    'canvas/UnresolvedDialog.tsx': ['先不生成', '重新生成'],
   },
   classic: {
     '../../../electron/bootstrap/ui-services.ts': ['切回经典界面', '切回 1.0 新界面'],
@@ -99,6 +100,12 @@ describe('help guides', () => {
     const text = guide('mail-report').steps.map(({ text }) => text).join(' ')
     expect(text).toMatch(/“同意并开始”.*立即整理首份汇报.*通过过滤.*可能.*扣费/)
     expect(text).toMatch(/“分析中”.*等待.*列表为空.*没有.*整理.*“立即更新”/)
+  })
+
+  it('distinguishes reading existing mail from requesting another batch of analysis', () => {
+    const steps = guide('mail-report').steps.map(({ text }) => text)
+    expect(steps.find((text) => text.includes('“立即更新”'))).toMatch(/邮件较长.*分批.*“立即更新”.*可能.*用量/)
+    expect(steps.find((text) => text.includes('点日期'))).toMatch(/有了分析结果后.*点日期.*点邮件.*查看原文.*不会.*扣费/)
   })
 
   it('explains when a Bot result becomes a file before the user enables it', () => {

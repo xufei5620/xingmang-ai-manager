@@ -100,6 +100,20 @@ describe('help content', () => {
     expect(text).toMatch(/重试.*重新生成.*扣费/)
   })
 
+  it('distinguishes a single retry from the group button and the confirmation dialog', () => {
+    const steps = article('canvas').steps.map(({ text }) => text)
+    expect(steps.find((text) => text.includes('没找回'))).toMatch(/先.*用量明细.*别点其他组/)
+    expect(steps.find((text) => text.includes('“重试”'))).toMatch(/卡片.*“重试”只.*这一张.*全部成功.*标题.*“重新生成”.*整组/)
+    expect(steps.find((text) => text.includes('确认框'))).toMatch(/“重新生成”.*重试一张.*只.*一张.*“先不生成”/)
+  })
+
+  it('warns about replacing the draft before offering prompt editing on the image page only', () => {
+    const steps = article('image-failed').steps.map(({ text }) => text)
+    expect(steps.find((text) => text.includes('“修改描述”'))).toMatch(/“生成图片”页.*先.*复制.*“修改描述”.*原描述.*替换.*输入框/)
+    expect(steps).toContainEqual(expect.stringMatching(/画布.*只有“重试”.*没有“修改描述”/))
+    expect(search('修改描述 输入框')).toContain('image-failed')
+  })
+
   it('separates possible image charges, recovery and a new paid attempt', () => {
     const steps = article('image-failed').steps
     const text = steps.map((step) => step.text).join('\n')
