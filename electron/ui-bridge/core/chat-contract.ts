@@ -1160,6 +1160,12 @@ export interface ChatDraftContinuation extends Pick<ChatConversationDefaultsSnap
   readonly retryExtras?: readonly ChatDraftExtra[]
 }
 
+/** 较早被占用挡下的一句。放弃重试后仍保留原话，供客户复制。 */
+export interface ChatHeldQuestion extends ChatDraftContinuation {
+  readonly retryText: string
+  readonly dismissed?: boolean
+}
+
 /** 输入框里还没发出去的字。附件、文件夹、技能本身不在里面，只记当时带着哪几样，下次好说要重新选。 */
 export interface ChatDraft {
   /** null 是首页的输入框。 */
@@ -1174,6 +1180,8 @@ export interface ChatDraft {
   /** 交出去之前，客户在这段对话最后已经连着说过几遍一样的话。没说过就不写。下次多出来一遍，才算这一句到了。 */
   readonly unconfirmedRepeats?: number
   readonly continuation?: ChatDraftContinuation
+  /** 只在对话里保存，和当前正在处理的那一句分开。 */
+  readonly heldQuestions?: readonly ChatHeldQuestion[]
 }
 
 /** 这些字是谁的。换账号时晚到的一次保存，凭它才不会记到新账号名下。 */

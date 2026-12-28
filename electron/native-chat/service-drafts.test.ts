@@ -651,6 +651,19 @@ describe('the files with unsent words', () => {
     })
   })
 
+  it('never reports a held question draft as kept when its file would exceed the read limit', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const item = { modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, retryText: 'x'.repeat(200_000) }
+    const last = { ...item, retryText: '' }
+    const draft = { conversationId: 'talk-1', text: '', heldQuestions: [...Array(41).fill(item), last] }
+    const bytesLeft = 8 * 1024 * 1024 - Buffer.byteLength(JSON.stringify({ version: 1, draft })) - 1
+    last.retryText = 'x'.repeat(bytesLeft + 1)
+    expect(await drafts.save(owner, draft)).toEqual({ kept: false, problem: 'no-room' })
+    last.retryText = 'x'.repeat(bytesLeft)
+    expect(await drafts.save(owner, draft)).toEqual({ kept: true })
+    expect((await restart())[0]?.heldQuestions?.at(-1)?.retryText.length).toBe(bytesLeft)
+  })
+
   it('are said not to be kept when there is no room, and never keep half of a text', async () => {
     const drafts = createNativeChatDrafts(root)
     const long = '长'.repeat(200_000)
@@ -975,6 +988,46 @@ describe('unsent words in the chat service', () => {
       { ...original, continuation: { ...original.continuation, retryExtras: [{ kind: 'attachment', name: '订单.pdf' }] } }, copy,
     ]))
     expect(await restart(colleague, base)).toEqual([])
+  })
+
+  it('keeps every held question with its own choices and names even when nothing else is left', async () => {
+    const { chat, root: base } = fixture()
+    const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: false } as const
+    const first = { ...choice, retryText: '  接着写\n', retryExtras: [{ kind: 'attachment', name: 'D:\\客户\\订单.pdf' }] } as const
+    const second = { ...choice, modelId: 'codex-large', fastMode: true, retryText: first.retryText, retryExtras: [{ kind: 'skill', name: '周报整理' }] } as const
+    const held = { conversationId: 'talk-1', text: '', heldQuestions: [first, second] }
+    const clean = { ...first, retryExtras: [{ kind: 'attachment', name: '订单.pdf' }] }
+    expect(take(await chat.saveDraft({ owner, ...held }))).toEqual({ kept: true })
+    expect(readSaved(owner, base)).toEqual([{ ...held, heldQuestions: [clean, second] }])
+    expect(await restart(owner, base)).toEqual([{ ...held, heldQuestions: [clean, second] }])
+
+    const another = { ...held, text: '新草稿', continuation: { ...choice, retryText: '正在处理' }, heldQuestions: [{ ...first, dismissed: true }, second] }
+    expect(take(await chat.saveDraft({ owner, ...another }))).toEqual({ kept: true })
+    expect(await restart(owner, base)).toEqual([{ ...another, heldQuestions: [{ ...clean, dismissed: true }, second] }])
+    const sent = { ...held, continuation: choice, unconfirmedText: '请确认', unconfirmedRepeats: 2, heldQuestions: [{ ...second, dismissed: true }] }
+    expect(take(await chat.saveDraft({ owner, ...sent }))).toEqual({ kept: true })
+    expect(await restart(owner, base)).toEqual([sent])
+    expect(await restart(colleague, base)).toEqual([])
+    expect(take(await chat.saveDraft({ owner, ...held, heldQuestions: [] }))).toEqual({ kept: true })
+    expect(await restart(owner, base)).toEqual([])
+  })
+
+  it('rejects malformed or excessive held questions without replacing the last good draft', async () => {
+    const { chat, root: base } = fixture()
+    const item = { modelId: null, reasoningEffort: null, permissionMode: 'ask', interactionMode: 'default', fastMode: false, retryText: '原话' } as const
+    const held = { conversationId: 'talk-1', text: '', heldQuestions: [item] }
+    expect(take(await chat.saveDraft({ owner, ...held }))).toEqual({ kept: true })
+    for (const change of [
+      { conversationId: null }, { heldQuestions: {} }, { heldQuestions: new Array(1) }, { heldQuestions: Array(201).fill(item) },
+      { heldQuestions: Array(15).fill({ ...item, retryText: '长'.repeat(200_000) }) },
+      ...[{ retryText: undefined }, { retryText: ' ' }, { retryText: '长'.repeat(200_001) }, { dismissed: 1 }, { path: 'x' },
+        { retryExtras: [{ kind: 'skill', name: '周报', path: 'x' }] }, { retryExtras: new Array(1) }, { permissionMode: 'admin' },
+      ].map(invalid => ({ heldQuestions: [item, { ...item, ...invalid }] })),
+    ]) {
+      const input = { owner, ...held, ...change }
+      expect(await chat.saveDraft(input as ChatDraft & { owner: ChatDraftOwner })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(await restart(owner, base)).toEqual([held])
   })
 
   it('rejects invalid continuation options before saving them', async () => {

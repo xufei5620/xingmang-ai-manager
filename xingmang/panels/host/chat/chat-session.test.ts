@@ -120,6 +120,93 @@ describe('words that were not sent', () => {
     expect(view('talk-2')?.text).toBe('')
   })
 
+  it.each([false, true])('keeps both busy questions, their choices and the next draft across restarts (late read: %s)', async late => {
+    const original: ChatDraft = {
+      conversationId: 'talk-1', text: '乙',
+      continuation: { modelId: 'codex-large', permissionMode: 'auto', reasoningEffort: 'high', interactionMode: 'default', fastMode: null, retryText: '甲' },
+    }
+    let finish: (() => void) | undefined
+    const { session, stored, sendMessage, sent, handed, view } = await openWithDrafts([original], late ? {
+      listDrafts: () => new Promise(resolve => { finish = () => resolve(uiOk({ owner, maxTextLength: 50, drafts: [original] })) }),
+    } : {})
+    const id = 'talk-1'
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    session.changeSelection(id, { permissionId: 'ask', modelId: 'codex-small' })
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.setText(id, '丙')
+    session.send(id)
+    await settle()
+    if (late) finish?.()
+    else session.setText(id, '乙')
+    await settle()
+    expect(sent.map(input => input.text)).toEqual(['丙'])
+    expect(view(id)?.text).toBe('乙')
+    const saved = handed.at(-1)!
+    expect(saved).toMatchObject({
+      text: '乙', continuation: { retryText: '丙', permissionMode: 'ask', modelId: 'codex-small' },
+      heldQuestions: [original.continuation],
+    })
+    const reopened = await openWithDrafts([saved])
+    reopened.stored.set(id, createFakeConversation(id))
+    reopened.session.open(id)
+    await settle()
+    expect(reopened.sent).toHaveLength(0)
+    expect(reopened.view(id)?.outgoing?.text).toBe('丙')
+    const first = reopened.view(id)!.heldQuestions![0]
+    reopened.session.retryHeld(id, first)
+    reopened.session.retryHeld(id, first)
+    expect(reopened.sent).toHaveLength(1)
+    expect(reopened.sent[0]).toMatchObject({ text: '甲', permissionMode: 'auto', modelId: 'codex-large', reasoningEffort: 'high' })
+    expect(reopened.view(id)?.heldQuestions).toMatchObject([{ retryText: '丙', modelId: 'codex-small', permissionMode: 'ask' }])
+    expect(reopened.view(id)?.text).toBe('乙')
+  })
+
+  it('keeps dismissed text copyable after reopening without rearming the question or losing the next draft', async () => {
+    const id = 'talk-1'
+    const question = { ...emptyChoice, retryText: '之前的问题', retryExtras: [{ kind: 'attachment', name: '截图' }] } as const
+    const { session, stored, handed, view } = await openWithDrafts([{ conversationId: id, text: '下一句', continuation: question }])
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    session.dismissRetry(id)
+    session.setText(id, '字'.repeat(51))
+    expect(handed.at(-1)).toMatchObject({ text: '', heldQuestions: [{ retryText: question.retryText, dismissed: true }] })
+    session.setText(id, '新草稿')
+    const saved = handed.at(-1)!
+    expect(saved.heldQuestions?.[0].retryExtras).toBeUndefined()
+    expect(view(id)?.text).toBe('新草稿')
+    const reopened = await openWithDrafts([saved])
+    reopened.stored.set(id, createFakeConversation(id))
+    reopened.session.open(id)
+    await settle()
+    const inactive = reopened.view(id)!.heldQuestions![0]
+    reopened.session.retryHeld(id, inactive)
+    reopened.session.resend(id)
+    expect(reopened.sent).toHaveLength(0)
+    expect(inactive).toMatchObject({ retryText: '之前的问题', dismissed: true })
+    reopened.session.send(id)
+    expect(reopened.sent.map(input => input.text)).toEqual(['新草稿'])
+  })
+
+  it('warns if a full question list cannot be saved and keeps the words in memory', async () => {
+    const id = 'talk-1'
+    const question = { ...emptyChoice, retryText: '旧问题' }
+    const { session, stored, view, notes, saveDraft } = await openWithDrafts([{
+      conversationId: id, text: '', continuation: question, heldQuestions: Array.from({ length: 200 }, () => ({ ...question })),
+    }])
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    saveDraft.mockResolvedValue(uiErr('INVALID_INPUT', '未发送的问题格式错误'))
+    session.dismissRetry(id)
+    await settle()
+    expect(view(id)?.heldQuestions).toHaveLength(201)
+    expect(session.hasUnsentWords()).toBe(true)
+    expect(notes).toContain('没发出去的文字太多，这一段在退出账号或关闭星芒后不会保留')
+  })
+
   it('are not doubled when the same person signs in again, and those that could not be handed over are tried once more', async () => {
     const { session, handed, saveDraft, listDrafts } = await openWithDrafts([{ conversationId: null, text: '上次写的' }])
     saveDraft.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '账号已变化'))
@@ -1572,9 +1659,10 @@ describe('attachments', () => {
     expect(JSON.stringify(saved)).not.toContain(picture.attachmentId)
     const other = { ...picture, attachmentId: 'other', name: '下一句的图' }
     const added = { ...picture, attachmentId: 'again' }
+    const picks = [[other], [added]]
     const { session, sent, view, notes, stored } = await openWithPicture({
       listDrafts: async () => uiOk({ owner, maxTextLength: 200, drafts: saved ? [saved] : [] }),
-      selectAttachments: async () => uiOk({ canceled: false, added: [other, added], limits }),
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
     })
     stored.set('talk-1', detail)
     session.open('talk-1')
@@ -1585,6 +1673,9 @@ describe('attachments', () => {
     expect(sent).toHaveLength(0)
     expect(notes.at(-1)).toContain(picture.name)
     await session.addAttachments('talk-1', 'dialog')
+    session.resend('talk-1')
+    expect(sent).toHaveLength(0)
+    await session.reselectRetryAttachments('talk-1')
     session.resend('talk-1')
     expect(sent).toHaveLength(1)
     expect(sent[0]).toMatchObject({ text: '看图', permissionMode: 'auto', reasoningEffort: 'high', attachments: [added] })
@@ -1600,9 +1691,11 @@ describe('attachments', () => {
       },
     }
     const other = { ...picture, attachmentId: 'other' }
+    const selected = { ...picture, attachmentId: 'confirmed' }
+    const picks = [[other, picture], [other, selected], [selected]]
     const { session, stored, view, sent } = await openWithPicture({
       listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [saved] }),
-      selectAttachments: async () => uiOk({ canceled: false, added: [other, picture], limits }),
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
     })
     stored.set('talk-1', createFakeConversation('talk-1'))
     session.open('talk-1')
@@ -1613,8 +1706,143 @@ describe('attachments', () => {
     expect(view('talk-1')?.attachments).toEqual([other, picture])
     session.removeAttachment('talk-1', 'other')
     session.resend('talk-1')
+    expect(sent).toHaveLength(0)
+    await session.reselectRetryAttachments('talk-1')
+    session.resend('talk-1')
+    expect(sent).toHaveLength(0)
+    await session.reselectRetryAttachments('talk-1')
+    session.resend('talk-1')
     expect(sent).toHaveLength(1)
-    expect(sent[0].attachments).toEqual([picture])
+    expect(sent[0].attachments).toEqual([selected])
+    expect(view('talk-1')?.attachments).toEqual([picture])
+  })
+
+  it('allows leaving an incompatible picture retry without losing the text or sending its picture with the next message', async () => {
+    const id = 'talk-1'
+    const { session, sendMessage, stored, sent, view, emit, notes } = await openWithPicture()
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.addAttachments(id, 'dialog')
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.setText(id, '带图的问题')
+    session.send(id)
+    await settle()
+    const provider = createFakeProvider('codex')
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([{ ...provider, models: [provider.models[1]] }]) })
+    session.setText(id, '单独的文字')
+    session.resend(id)
+    session.changeSelection(id, { modelId: 'codex-small' })
+    session.resend(id)
+    expect(sent).toHaveLength(1)
+    expect(notes.at(-1)).toBe('这个模型看不了图片')
+    session.dismissRetry(id)
+    expect(view(id)?.outgoing).toBeUndefined()
+    expect(view(id)?.heldQuestions).toMatchObject([{ retryText: '带图的问题', dismissed: true }])
+    session.send(id)
+    expect(sent).toHaveLength(2)
+    expect(sent[1].text).toBe('单独的文字')
+    expect(sent[1].attachments).toBeUndefined()
+  })
+
+  it('never takes a same-named picture from the next draft for a restored question', async () => {
+    const id = 'talk-1'
+    const saved: ChatDraft = {
+      conversationId: id, text: '下一句',
+      continuation: { modelId: 'codex-large', permissionMode: 'ask', reasoningEffort: 'high', interactionMode: 'default', fastMode: null,
+        retryText: '第一句', retryExtras: [{ kind: 'attachment', name: picture.name }] },
+    }
+    const again = { ...picture, attachmentId: 'for-first' }
+    const picks = [[picture], [again]]
+    const { session, stored, sent, view } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [saved] }),
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.addAttachments(id, 'dialog')
+    session.resend(id)
+    expect(sent).toEqual([])
+    await session.reselectRetryAttachments(id)
+    expect(sent).toEqual([])
+    session.resend(id)
+    expect(sent[0]).toMatchObject({ text: '第一句', attachments: [again] })
+    expect(view(id)).toMatchObject({ text: '下一句', attachments: [picture] })
+  })
+
+  it('rejects a late attachment after dismissal and leaves the next question untouched', async () => {
+    const id = 'talk-1'
+    let finish!: () => void
+    const removeAttachment = vi.fn(async ({ attachmentId }: { attachmentId: string }) => uiOk({ attachmentId, removed: true as const }))
+    const { session, stored, view, sent } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [{
+        conversationId: id, text: '下一句', continuation: { ...emptyChoice, retryText: '原话', retryExtras: [{ kind: 'attachment', name: picture.name }] },
+      }] }),
+      removeAttachment,
+      selectAttachments: () => new Promise(resolve => { finish = () => resolve(uiOk({ canceled: false, added: [picture], limits })) }),
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    const picking = session.reselectRetryAttachments(id)
+    session.dismissRetry(id)
+    finish()
+    await picking
+    expect(view(id)).toMatchObject({ text: '下一句', attachments: [], outgoing: undefined })
+    expect(removeAttachment).toHaveBeenCalledWith({ conversationId: id, attachmentId: picture.attachmentId })
+    expect(sent).toHaveLength(0)
+  })
+
+  it('keeps the picture on its own card when it has expired and requires a new selection there', async () => {
+    const id = 'talk-1'
+    const { session, stored, sendMessage, view, sent } = await openWithPicture()
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.addAttachments(id, 'dialog')
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用')).mockResolvedValueOnce(uiErr('ATTACHMENT_NOT_FOUND', '附件已失效'))
+    session.setText(id, '看图')
+    session.send(id)
+    await settle()
+    session.setText(id, '另外的文字')
+    session.resend(id)
+    await settle()
+    expect(view(id)).toMatchObject({ text: '另外的文字', outgoing: { text: '看图' }, outgoingMissing: [{ kind: 'attachment', name: picture.name }] })
+    session.resend(id)
+    expect(sent).toHaveLength(2)
+    await session.reselectRetryAttachments(id)
+    session.resend(id)
+    expect(sent[2]).toMatchObject({ text: '看图', attachments: [picture] })
+  })
+
+  it('keeps identical blocked questions distinct and sends the selected picture only after switching back to a compatible model', async () => {
+    const id = 'talk-1'
+    const { session, stored, sendMessage, sent, view, emit } = await openWithPicture()
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.addAttachments(id, 'dialog')
+    sendMessage.mockResolvedValue(uiErr('CONVERSATION_IN_USE', '占用'))
+    for (const permissionId of ['auto', 'ask']) {
+      session.changeSelection(id, { permissionId })
+      session.setText(id, '继续')
+      session.send(id)
+      await settle()
+    }
+    const first = view(id)!.heldQuestions![0]
+    const provider = createFakeProvider('codex')
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([{ ...provider, models: [provider.models[1]] }]) })
+    session.retryHeld(id, first)
+    session.changeSelection(id, { modelId: 'codex-small' })
+    session.resend(id)
+    expect(sent).toHaveLength(2)
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([provider]) })
+    session.changeSelection(id, { modelId: 'codex-large' })
+    expect(sent).toHaveLength(2)
+    session.resend(id)
+    expect(sent[2]).toMatchObject({ text: '继续', permissionMode: 'auto', attachments: [picture] })
+    expect(view(id)?.heldQuestions).toMatchObject([{ retryText: '继续', permissionMode: 'ask' }])
   })
 
   it('waits for explicit model selection if the chosen model disappears while reading the copy', async () => {

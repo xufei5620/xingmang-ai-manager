@@ -54,9 +54,10 @@ function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folde
 }
 
 /** 说不准发没发出去的那一句单独记，下次打开先对一遍记录。占用挡下的那句另存，其他没发出的字放回输入框。 */
-function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras, outgoingRepeats, forkDraft, choice, retryChoice }: OpenConversation): Words {
+function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras, outgoingRepeats, forkDraft, choice, retryChoice, heldQuestions }: OpenConversation): Words {
   const extras = joinExtras(missing, toExtras(attachments, skills))
-  const typed = toWords(text, extras)
+  const held = heldQuestions?.length ? { heldQuestions } : {}
+  const typed = { ...toWords(text, extras), ...held }
   if (!outgoing) return forkDraft && choice && text.trim() ? { ...typed, continuation: choice } : typed
   const outgoingExtras = joinExtras(outgoingMissing, toExtras(outgoingAttachments, outgoingSkills))
   const { kind } = outgoing.status
@@ -74,21 +75,22 @@ function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outg
     ...typed,
     continuation: { ...retryChoice, retryText: outgoing.text, ...(outgoingExtras.length > 0 && { retryExtras: outgoingExtras }) },
   }
-  return toWords(joinWords(outgoing.text, text), joinExtras(outgoingExtras, extras))
+  return { ...toWords(joinWords(outgoing.text, text), joinExtras(outgoingExtras, extras)), ...held }
 }
 
 function sameWords(left: Words | undefined, right: Words): boolean {
   const a = left?.continuation
   const b = right.continuation
   return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText && left?.unconfirmedRepeats === right.unconfirmedRepeats
+    && left?.heldQuestions === right.heldQuestions
     && sameExtras(left?.extras, right.extras) && sameExtras(left?.unconfirmedExtras, right.unconfirmedExtras)
     && a?.modelId === b?.modelId && a?.reasoningEffort === b?.reasoningEffort && a?.permissionMode === b?.permissionMode
     && a?.interactionMode === b?.interactionMode && a?.fastMode === b?.fastMode
     && a?.retryText === b?.retryText && sameExtras(a?.retryExtras, b?.retryExtras)
 }
 
-function isEmpty({ text, unconfirmedText, continuation }: Words): boolean {
-  return text.trim() === '' && !unconfirmedText && !continuation?.retryText
+function isEmpty({ text, unconfirmedText, continuation, heldQuestions }: Words): boolean {
+  return text.trim() === '' && !unconfirmedText && !continuation?.retryText && !heldQuestions?.length
 }
 
 /**
@@ -127,15 +129,20 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     const entry: Handed = { words, tooLong, lost: tooLong || (before?.lost ?? false) }
     handed.set(id, entry)
     if (tooLong && !before?.tooLong) notify(tooLongMessage)
-    // 太长的已经请主程序把旧的那份清掉了，接着往下写不用每个字再说一遍。
-    if (tooLong && before?.tooLong) return
+    // 下一句超长时也要保留之前被挡下的原话。
+    if (tooLong && before?.tooLong && words.heldQuestions === before.words.heldQuestions && !words.continuation && !before.words.continuation) return
     reportRisk()
-    const saved = await chat.saveDraft({ owner, conversationId: id, ...(tooLong ? { text: '' } : words) }).catch(() => undefined)
+    const short = {
+      text: '',
+      ...(words.heldQuestions && { heldQuestions: words.heldQuestions }),
+      ...(words.continuation?.retryText && words.continuation.retryText.length <= maxTextLength && { continuation: words.continuation }),
+    }
+    const saved = await chat.saveDraft({ owner, conversationId: id, ...(tooLong ? short : words) }).catch(() => undefined)
     if (tooLong || handed.get(id) !== entry) return
     const lost = !saved?.ok || !saved.data.kept
     handed.set(id, { ...entry, lost })
     // 刚点了发送、只有那一句没记下的不说：它还在屏幕上，说了像是没发成。
-    const typed = words.text.trim() !== ''
+    const typed = words.text.trim() !== '' || !!words.continuation?.retryText || !!words.heldQuestions?.length
     if (saved?.ok && saved.data.problem === 'not-written') {
       handAgain ??= setTimeout(handLost, handAgainDelay)
       if (typed && !toldNotWritten) notify(notWrittenMessages[saved.data.cause ?? 'unknown'])
@@ -144,6 +151,9 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       if (lost && !entry.lost) notify(noRoomMessage)
       // 清掉一段不用占地方，短的一段也可能正好写得下。都写进去了才算好了，不然隔一会儿就说一遍。
       if (typed && !lostSomething()) toldNotWritten = false
+    } else if (saved?.error.code === 'INVALID_INPUT' && words.heldQuestions?.length && !entry.lost) {
+      // 超过列表上限时，主程序会在写入前拒绝整份草稿。
+      notify(noRoomMessage)
     }
     reportRisk()
   }

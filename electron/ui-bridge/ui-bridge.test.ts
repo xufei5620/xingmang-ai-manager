@@ -588,6 +588,28 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('allows bounded held questions on conversation drafts and validates every nested field', async () => {
+    const fixture = createBridgeFixture()
+    const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
+    const continuation = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: false }
+    const first = { ...continuation, retryText: '  第一条\n', retryExtras: [{ kind: 'skill', name: '周报' }] }
+    const second = { ...continuation, modelId: 'codex-large', retryText: '第二条', dismissed: true }
+    const draft = { owner: { siteId: 'xm', userId: 314 }, conversationId: 'conv-1', text: '', heldQuestions: [first, second] }
+    for (const valid of [draft, { ...draft, continuation, unconfirmedText: '等待确认' }, { ...draft, continuation: first, heldQuestions: Array(200).fill(second) }]) {
+      await expect(run(valid)).resolves.toMatchObject({ ok: true })
+      expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith(valid)
+    }
+    for (const change of [
+      { conversationId: null }, { continuation: second }, { heldQuestions: {} }, { heldQuestions: new Array(1) }, { heldQuestions: Array(201).fill(first) },
+      { heldQuestions: Array(15).fill({ ...second, retryText: '长'.repeat(200_000) }) },
+      ...[{ retryText: undefined }, { retryText: ' ' }, { retryText: '长'.repeat(200_001) }, { dismissed: 'true' }, { path: 'x' }, { fastMode: 1 },
+        { retryExtras: [{ kind: 'skill', name: '周报', path: 'x' }] }, { retryExtras: new Array(1) }, { retryExtras: Array(65).fill(first.retryExtras[0]) },
+      ].map(invalid => ({ heldQuestions: [first, { ...second, ...invalid }] })),
+    ]) await expect(run({ ...draft, ...change })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(3)
+    fixture.dispose()
+  })
+
   it('takes unsent words exactly as they were written and nothing that is not one of the fields', async () => {
     const fixture = createBridgeFixture()
     const good = { owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '  第一行\n\t第二行  ' }

@@ -37,6 +37,13 @@ export interface OutgoingMessage {
     | { kind: 'blocked'; code: ChatErrorCode; customerMessage?: string }
 }
 
+interface RetryControls {
+  missing?: string
+  onReselect?(): void
+  onChangeModel?(): void
+  onDismiss(): void
+}
+
 export interface ConversationPageActions extends Omit<TranscriptActions, 'onNoticeAction' | 'onOpenFolder' | 'onReopenQuestion'> {
   /** “更换模型”由页面自己打开模型菜单，不会传出来。 */
   onNoticeAction(action: Exclude<NoticeActionId, 'change-model'>, turnId: string | undefined): void
@@ -61,6 +68,8 @@ export interface ConversationPageProps extends StopProgress {
   state: ConversationState
   composer: Omit<ConversationComposerProps, 'running' | 'stopping' | 'textareaRef' | 'menu' | 'onMenuChange' | 'usageExcludesSubagents'>
   outgoing?: OutgoingMessage
+  retry?: RetryControls
+  heldQuestions?: ReadonlyArray<{ text: string; attachments: readonly BubbleAttachment[]; retry?: RetryControls; onResend?(): void }>
   forking?: boolean
   earlier: 'idle' | 'loading' | 'failed'
   compacting?: boolean
@@ -116,12 +125,34 @@ function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; o
   )
 }
 
-function Outgoing({ message, providerName, providerLogo, modelName, canFork, onResend, onNoticeAction, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction'] } & StopProgress) {
+function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onResend?: () => void; disabled: boolean }) {
+  return (
+    <div className="conversation-unsent conversation-retry" role="status">
+      {retry.onChangeModel ? (
+        <>
+          <span>这个模型看不了图片</span>
+          <Button variant="quiet" disabled={disabled} onClick={retry.onChangeModel}>换一个模型</Button>
+        </>
+      ) : (
+        <>
+          {retry.missing && <span>{retry.missing}</span>}
+          {retry.onReselect && <Button variant="quiet" disabled={disabled} onClick={retry.onReselect}>重新选择附件</Button>}
+          {onResend && !retry.onReselect && <><span>未发送</span><Button variant="quiet" disabled={disabled} onClick={onResend}>重新发送</Button></>}
+        </>
+      )}
+      <Button variant="quiet" disabled={disabled} onClick={retry.onDismiss}>不重试了</Button>
+    </div>
+  )
+}
+
+function Outgoing({ message, providerName, providerLogo, modelName, canFork, onResend, onNoticeAction, retry, disabled, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean } & StopProgress) {
   const { status, text, attachments } = message
   return (
     <div className="conversation-turn">
-      <UserBubble text={text} attachments={attachments} note={status.kind === 'unsent' && <div className="conversation-unsent" role="status"><Icon name="circle-alert" size={15} />未发送<Button variant="quiet" onClick={onResend}>重新发送</Button></div>} />
-      {status.kind !== 'unsent' && (
+      <UserBubble text={text} attachments={attachments} note={retry
+        ? <RetryNote retry={retry} disabled={disabled} onResend={status.kind === 'unsent' ? onResend : undefined} />
+        : status.kind === 'unsent' && <div className="conversation-unsent" role="status"><Icon name="circle-alert" size={15} />未发送<Button variant="quiet" onClick={onResend}>重新发送</Button></div>} />
+      {status.kind !== 'unsent' && !retry?.onChangeModel && (
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
@@ -176,6 +207,10 @@ export function ConversationPage(props: ConversationPageProps) {
   const stopping = detail?.runState === 'stopping'
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
   const canFork = props.header !== undefined && detail?.providerId === 'codex' && !props.forking && !running && !request
+  const retryDisabled = running || !!props.forking || !!request
+  function withModelMenu(retry: RetryControls): RetryControls {
+    return retry.onChangeModel ? { ...retry, onChangeModel() { retry.onChangeModel?.(); setMenu('model') } } : retry
+  }
   const questionLog = useMemo(() => mergeQuestionRecords(detail?.messages ?? [], props.questionLog), [detail?.messages, props.questionLog])
   const questionsByTurn = useMemo(() => groupQuestions(questionLog), [questionLog])
   // 补答的卡片也占输入框的位置；又来了要客户处理的事，或者又开始做事了，就先让开。
@@ -276,7 +311,14 @@ export function ConversationPage(props: ConversationPageProps) {
           )
         })}
         {detail && props.compacting && <div className="conversation-earlier"><Shimmer>正在压缩上下文</Shimmer></div>}
-        {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
+        {detail && props.heldQuestions?.map(({ text, attachments, retry, onResend }, index) => (
+          <div key={index} className="conversation-turn">
+            <UserBubble text={text} attachments={attachments} note={retry
+              ? <RetryNote retry={retry} disabled={retryDisabled} onResend={onResend} />
+              : <div className="conversation-unsent">未发送<Button variant="quiet" onClick={() => actions.onCopy(text, 'text')}>复制</Button></div>} />
+          </div>
+        ))}
+        {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} disabled={retryDisabled} retry={props.retry && withModelMenu(props.retry)} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
       </ConversationFrame>
     </ClockContext>
   )

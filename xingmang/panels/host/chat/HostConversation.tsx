@@ -1,10 +1,11 @@
 import { useEffect } from 'react'
+import type { ChatHeldQuestion } from '../../../core/chat-contract'
 import type { OpenFeatures } from '../../app/features'
 import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
 import { useSubmitOnce } from '../../ui/use-submit-once'
 import { useLatestRequest } from '../latest-request'
-import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
+import { canHoldQuestion, retryImageConflict, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
@@ -54,7 +55,20 @@ function ConversationVisit(props: HostConversationProps) {
 
   const missing = describeMissing(view?.missing ?? [])
   const retry = view?.outgoing && view.selectingRetry
-  const retryHint = retry && (view.outgoing?.status.kind === 'unsent' ? '重新发送' : '重试')
+  const imageConflict = view && retryImageConflict(view, provider)
+  const retryHint = retry && (imageConflict
+    ? '请换一个能看图片的模型，或点「不重试了」'
+    : `请选好模型和权限，再点原消息上的「${view.outgoing?.status.kind === 'unsent' ? '重新发送' : '重试'}」`)
+
+  function retryControls(item?: ChatHeldQuestion) {
+    const missing = (item ? chat.heldMissing(item) : view?.outgoingMissing) ?? []
+    return {
+      missing: describeMissing(missing),
+      onReselect: missing.some(extra => extra.kind === 'attachment') ? () => void chat.reselectRetryAttachments(id, item) : undefined,
+      onChangeModel: !item && imageConflict ? () => chat.selectRetryModel(id) : undefined,
+      onDismiss: () => chat.dismissRetry(id, item),
+    }
+  }
 
   const { onUseProvider } = props
   const { block: skillBlock, ...skillProps } = buildSkillProps({
@@ -82,6 +96,13 @@ function ConversationVisit(props: HostConversationProps) {
       state={detail ? { status: 'ready', detail } : view?.status === 'failed' ? { status: 'failed', customerMessage: view.failedMessage } : { status: 'loading' }}
       header={props.back && { title: detail?.title ?? '对话', back: props.back }}
       outgoing={view?.outgoing}
+      retry={props.back && view && canHoldQuestion(view) ? retryControls() : undefined}
+      heldQuestions={view?.heldQuestions?.map(item => ({
+        text: item.retryText,
+        attachments: chat.heldAttachments(item),
+        retry: !item.dismissed && props.back ? retryControls(item) : undefined,
+        onResend: () => submitOnce(() => chat.retryHeld(id, item)),
+      }))}
       forking={view?.forking}
       earlier={view?.earlier ?? 'idle'}
       answeringRequestId={view?.answeringRequestId}
@@ -92,8 +113,7 @@ function ConversationVisit(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : retryHint
-          ? `请选好模型和权限，再点原消息上的「${retryHint}」` : skillBlock ?? (view?.forkDraft ? missing : undefined),
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : retryHint || (skillBlock ?? (view?.forkDraft ? missing : undefined)),
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',
@@ -128,7 +148,7 @@ function ConversationVisit(props: HostConversationProps) {
             case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
           }
         },
-        onResend: () => chat.resend(id),
+        onResend: () => view?.retryChoice ? submitOnce(() => chat.resend(id)) : chat.resend(id),
         onReload: () => void chat.reload(id),
         onLoadEarlier: () => void chat.loadEarlier(id),
         onApproval: (requestId, decision) => void chat.respondToApproval(id, requestId, decision),

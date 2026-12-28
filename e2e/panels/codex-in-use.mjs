@@ -20,10 +20,16 @@ function installChat(mode) {
   }))
   const state = window.busyChat = { sends: [], copies: [], next: null }
   const listeners = new Set()
+  const keepOriginal = mode === 'late-draft' || mode === 'reopen-file'
+  const savedOriginal = keepOriginal && sessionStorage.getItem('originalDraft')
+  let fileNumber = 0
+  if (mode === 'retry-image') {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { state.clipboard = text } } })
+  }
   const replacement = async () => {
     const { createFakeProvider, createFakeCatalog } = await setup
     const provider = createFakeProvider('codex')
-    return createFakeCatalog([{ ...provider, models: [{ ...provider.models[0], id: 'another', displayName: 'Another' }] }])
+    return createFakeCatalog([{ ...provider, models: [{ ...provider.models[0], id: 'another', displayName: 'Another', supportsImages: mode !== 'retry-image' }] }])
   }
   const savedCopy = () => mode === 'reopen' && sessionStorage.getItem('copy')
   if (savedCopy()) state.next = JSON.parse(savedCopy())
@@ -34,8 +40,13 @@ function installChat(mode) {
       const { createFakeProvider, createFakeCatalog } = await setup
       return ok(createFakeCatalog([createFakeProvider('codex')]))
     },
-    listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: savedCopy() ? [JSON.parse(sessionStorage.getItem('draft'))] : [] }),
+    async listDrafts() {
+      if (savedOriginal && mode === 'late-draft') await new Promise(resolve => { window.finishDrafts = resolve })
+      const saved = savedOriginal || (savedCopy() && sessionStorage.getItem('draft'))
+      return ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: saved ? [JSON.parse(saved)] : [] })
+    },
     async saveDraft(draft) {
+      if (keepOriginal && draft.conversationId === 'original') sessionStorage.setItem('originalDraft', JSON.stringify(draft))
       if (mode === 'reopen' && draft.conversationId === 'copy') sessionStorage.setItem('draft', JSON.stringify(draft))
       return ok({ kept: true })
     },
@@ -48,18 +59,26 @@ function installChat(mode) {
       }
       return ok(state.next)
     },
-    selectAttachments: async () => ok({ added: [{ attachmentId: 'file1', kind: 'text', name: '清单.txt', sizeBytes: 10 }] }),
+    async selectAttachments() {
+      if (mode === 'retry-image') return ok({ added: [{ attachmentId: 'picture', kind: 'image', name: '示意图.png', mimeType: 'image/png', sizeBytes: 10 }] })
+      const attachmentId = savedOriginal ? ['next-file', 'original-file'][fileNumber++] : 'file1'
+      return ok({ added: [{ attachmentId, kind: 'text', name: '清单.txt', sizeBytes: 10 }] })
+    },
     async sendMessage(input) {
       state.sends.push(input)
-      if (mode === 'retry-model' && state.sends.length === 1) {
+      if ((mode === 'retry-model' || mode === 'retry-image') && state.sends.length === 1) {
         const snapshot = await replacement()
         for (const listener of listeners) listener({ type: 'providers-changed', sessionRevision: 1, snapshot })
       }
-      if (input.conversationId === 'original' && (!['retry', 'retry-model'].includes(mode) || state.sends.length === 1)) return fail('CONVERSATION_IN_USE', '占用')
+      const released = (mode === 'reopen-file' && savedOriginal)
+        || (['retry', 'retry-model', 'retry-image'].includes(mode) && state.sends.length > 1)
+      if (input.conversationId === 'original' && !released) return fail('CONVERSATION_IN_USE', '占用')
       const { createFakeMessage } = await setup
       const detail = input.conversationId === 'original' ? await original : state.next
-      detail.messages = [...detail.messages, createFakeMessage('asked', 'answer', 'user', input.text), createFakeMessage('reply', 'answer', 'assistant', '已经收到')]
-      return ok({ accepted: true, conversationId: input.conversationId, turnId: 'answer', userMessageId: 'asked' })
+      const turnId = 'answer-' + state.sends.length
+      const userMessageId = 'asked-' + state.sends.length
+      detail.messages = [...detail.messages, createFakeMessage(userMessageId, turnId, 'user', input.text), createFakeMessage('reply-' + state.sends.length, turnId, 'assistant', '已经收到')]
+      return ok({ accepted: true, conversationId: input.conversationId, turnId, userMessageId })
     },
     async forkConversationToCli(input) {
       state.copies.push(input)
@@ -80,6 +99,103 @@ function installChat(mode) {
 }
 
 export default function register({ check, visit }) {
+  function recovery(mode, name, run) {
+    check('Codex busy recovery: ' + name, async shared => {
+      const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+      try {
+        await page.addInitScript(installChat, mode)
+        await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
+        const button = name => page.getByRole('button', { name, exact: true })
+        const editor = page.getByRole('textbox', { name: '向 Codex 发送消息' })
+        const sends = () => page.evaluate(() => window.busyChat.sends)
+        const open = async () => {
+          await page.getByRole('navigation', { name: '页面' }).getByRole('button', { name: '历史对话' }).click()
+          await button('当前记录').click()
+          await page.getByText('保留的前文').waitFor()
+        }
+        const upload = async () => {
+          await button('添加内容').click()
+          await page.getByRole('menuitem', { name: /^上传/ }).click()
+          await button(mode === 'retry-image' ? '移除 示意图.png' : '移除 清单.txt').waitFor()
+        }
+        const blocked = async text => {
+          await editor.fill(text)
+          await editor.press('Enter')
+          await page.getByText('这段对话正在 Codex 里打开着').waitFor()
+        }
+        await open()
+        if (mode !== 'late-draft') await upload()
+        await blocked('请整理原始材料')
+        await editor.fill('另一份草稿')
+        if (mode !== 'retry-image') {
+          await page.reload()
+          await open()
+        }
+        await run({ page, button, editor, sends, upload, blocked })
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  recovery('late-draft', 'keeps both blocked questions when an earlier draft arrives late', async ({ page, editor, sends, blocked }) => {
+    await blocked('再列一份提纲')
+    await page.evaluate(() => window.finishDrafts())
+    await page.waitForFunction(input => input.value.includes('另一份草稿'), await editor.elementHandle())
+    assert.equal(await editor.inputValue(), '另一份草稿')
+    assert.ok(await page.getByText('请整理原始材料', { exact: true }).isVisible(), 'the first blocked question remains available')
+    assert.ok(await page.getByText('再列一份提纲', { exact: true }).isVisible())
+    assert.deepEqual((await sends()).map(input => input.text), ['再列一份提纲'])
+  })
+
+  recovery('retry-image', 'can leave an incompatible model retry, copy the question and send the next draft alone', async ({ page, button, editor, sends }) => {
+    // 首发刚把“停止”换回“发送”，先等这次防连点结束，取消重试后就能立即核对和发送下一句。
+    await page.getByRole('button', { name: '发送', exact: true, disabled: false }).waitFor()
+    await button('重试').click()
+    await button('选择模型').click()
+    await page.getByText('Another', { exact: true }).click()
+    const question = page.locator('.conversation-turn', { hasText: '请整理原始材料' })
+    await question.getByText('这个模型看不了图片').waitFor()
+    await question.getByRole('button', { name: '换一个模型', exact: true }).click()
+    const menu = page.getByRole('menu', { name: '模型', exact: true })
+    await menu.getByRole('menuitemradio', { name: /Another/ }).waitFor()
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+    assert.ok(await question.getByText('示意图.png').isVisible())
+    await question.getByRole('button', { name: '不重试了', exact: true }).click()
+    await question.getByRole('button', { name: '复制', exact: true }).click()
+    assert.equal(await page.evaluate(() => window.busyChat.clipboard), '请整理原始材料')
+    assert.equal(await editor.inputValue(), '另一份草稿')
+    assert.equal(await button('发送').isEnabled(), true)
+    await editor.press('Enter')
+    await page.getByText('已经收到').waitFor()
+    const requests = await sends()
+    assert.deepEqual(requests.map(request => request.text), ['请整理原始材料', '另一份草稿'])
+    assert.equal(requests[0].attachments[0].attachmentId, 'picture')
+    assert.deepEqual(requests[1].attachments ?? [], [])
+  })
+
+  recovery('reopen-file', 'requires an explicit file choice for the old question even with a same-named file on the next draft', async ({ page, button, editor, sends, upload }) => {
+    await page.getByText('请整理原始材料', { exact: true }).waitFor()
+    await upload()
+    const resend = button('重新发送')
+    if (await resend.isVisible() && await resend.isEnabled()) await resend.click()
+    assert.deepEqual(await sends(), [], 'the new draft file cannot satisfy the old request')
+    await button('重新选择附件').click()
+    await resend.waitFor()
+    assert.deepEqual(await sends(), [], 'selecting a file must not send the question')
+    await resend.click()
+    await page.getByText('已经收到').waitFor()
+    assert.equal(await editor.inputValue(), '另一份草稿')
+    assert.equal(await button('移除 清单.txt').isVisible(), true)
+    await editor.press('Enter')
+    await page.getByText('另一份草稿', { exact: true }).waitFor()
+    assert.deepEqual((await sends()).map(({ text, attachments = [] }) => [text, attachments.map(item => item.attachmentId)]), [
+      ['请整理原始材料', ['original-file']],
+      ['另一份草稿', ['next-file']],
+    ])
+  })
+
   for (const mode of ['question', 'fork in progress']) {
     check(`Codex busy history: reselecting the current conversation preserves the ${mode}`, async (shared) => {
       const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })

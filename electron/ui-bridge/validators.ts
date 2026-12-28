@@ -20,6 +20,7 @@ import type {
   ChatDraftContinuation,
   ChatFileChangeRefInput,
   ChatGetConversationInput,
+  ChatHeldQuestion,
   ChatInteractionMode,
   ChatInteractiveResponseInput,
   ChatMessageAttachmentInput,
@@ -558,17 +559,19 @@ function validateOpenProjectFolder(args: readonly unknown[]): { readonly folderI
 /** 写那段字时还带着哪几样。名字里的位置由对话服务去掉。 */
 function parseDraftExtras(value: unknown): ChatDraftExtra[] {
   if (!Array.isArray(value) || value.length > 64) fail('未发送文字附带内容格式错误')
-  return value.map((item: unknown) => {
+  return Array.from(value, (item: unknown) => {
     const { kind, name } = requirePlainObject(item, ['kind', 'name'], '未发送文字附带内容')
     if ((kind !== 'attachment' && kind !== 'skill' && kind !== 'folder') || typeof name !== 'string' || name.length > 1_024) fail('未发送文字附带内容格式错误')
     return { kind, name }
   })
 }
 
-function parseDraftContinuation(value: unknown): ChatDraftContinuation {
-  const obj = requirePlainObject(value, ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'retryText', 'retryExtras'], '接续选项')
+const continuationFields = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'retryText', 'retryExtras']
+const heldQuestionFields = [...continuationFields, 'dismissed']
+
+function parseDraftContinuation(obj: Record<string, unknown>): ChatDraftContinuation {
   const { retryText, retryExtras } = obj
-  if (retryText !== undefined && (typeof retryText !== 'string' || !retryText.trim() || retryText.length > 200_000)) fail('未发送文字格式错误')
+  if (retryText !== undefined && (typeof retryText !== 'string' || retryText.length > 200_000 || !retryText.trim())) fail('未发送文字格式错误')
   if (retryExtras !== undefined && retryText === undefined) fail('未发送文字附带内容格式错误')
   return {
     modelId: obj.modelId === null ? null : requireModelId(obj.modelId),
@@ -581,20 +584,41 @@ function parseDraftContinuation(value: unknown): ChatDraftContinuation {
   }
 }
 
+function parseHeldQuestions(value: unknown): ChatHeldQuestion[] {
+  if (!Array.isArray(value) || value.length > 200) fail('未发送的问题格式错误')
+  const questions: ChatHeldQuestion[] = []
+  let bytes = 0
+  for (const item of value) {
+    const obj = requirePlainObject(item, heldQuestionFields, '未发送的问题')
+    const choice = parseDraftContinuation(obj)
+    if (choice.retryText === undefined) fail('未发送文字格式错误')
+    const question = {
+      ...choice, retryText: choice.retryText,
+      ...(obj.dismissed !== undefined && { dismissed: requireBoolean(obj.dismissed, '放弃重试') }),
+    }
+    bytes += Buffer.byteLength(JSON.stringify(question))
+    if (bytes > 8 * 1024 * 1024) fail('未发送的问题太长')
+    questions.push(question)
+  }
+  return questions
+}
+
 /** 正文不修剪，客户怎么写的就怎么存回去。是谁的、哪一段对话，由对话服务对着当前账号再查一遍。 */
 function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
-  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation'], '未发送文字参数')
+  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'], '未发送文字参数')
   const owner = requirePlainObject(obj.owner, ['siteId', 'userId'], '账号参数')
   const { siteId } = owner
   if (siteId !== 'xm' && siteId !== 'api') fail('账号参数格式错误')
   const { text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats } = obj
   if (typeof text !== 'string' || text.length > 200_000) fail('未发送文字格式错误')
   if (unconfirmedText !== undefined && (typeof unconfirmedText !== 'string' || unconfirmedText.length > 200_000)) fail('未发送文字格式错误')
-  const continuation = obj.continuation === undefined ? undefined : parseDraftContinuation(obj.continuation)
+  const continuation = obj.continuation === undefined ? undefined : parseDraftContinuation(requirePlainObject(obj.continuation, continuationFields, '接续选项'))
   if (continuation && (obj.conversationId === null || (continuation.retryText && unconfirmedText !== undefined))) fail('接续选项格式错误')
+  if (obj.heldQuestions !== undefined && obj.conversationId === null) fail('未发送的问题格式错误')
   return {
     owner: { siteId, userId: requireSafeIntInRange(owner.userId, '账号标识', 1, Number.MAX_SAFE_INTEGER) },
     ...(continuation && { continuation }),
+    ...(obj.heldQuestions !== undefined && { heldQuestions: parseHeldQuestions(obj.heldQuestions) }),
     conversationId: obj.conversationId === null ? null : requireIdentifier(obj.conversationId, '对话标识'),
     text,
     ...(extras !== undefined ? { extras: parseDraftExtras(extras) } : {}),

@@ -45,6 +45,7 @@
 .conversation-user-text.collapsed { max-height: 219px; overflow: hidden; mask: linear-gradient(#000 62%, transparent); }
 .conversation-user .xm-button { height: 30px; padding: 0 9px; font-size: 13.5px; gap: 4px; }
 .conversation-unsent { display: flex; align-items: center; gap: 6px; margin-top: -2px; font-size: 13.5px; color: var(--danger); }
+.conversation-retry { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; overflow-wrap: anywhere; }
 
 /* 回答 */
 .conversation-assistant { display: flex; align-items: flex-start; gap: 12px; }
