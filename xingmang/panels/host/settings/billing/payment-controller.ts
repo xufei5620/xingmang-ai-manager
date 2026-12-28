@@ -138,7 +138,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
   }
 
   /** 上一单还没有结果、客户也没看过，就把它摆出来，不往下走。 */
-  async function clearPrevious(): Promise<boolean> {
+  async function checkPrevious(): Promise<boolean> {
     const current = await settle(() => payments.getCurrent())
     if (disposed) return false
     if (!current.ok) {
@@ -177,11 +177,22 @@ export function createPaymentController(options: PaymentControllerOptions) {
     return await acknowledge(unfinished.tradeNo) && !disposed
   }
 
-  async function place(order: PlaceOrder) {
-    if (disposed || store.getState().placing) return
+  // 余额购买和在线付款共用同一次占位，从查上一单一直到这次提交结束。
+  // 不让第二次点击替换确认框的回答，也不把第一笔的同意交给两个调用者。
+  async function clearPrevious(proceed?: () => Promise<void>): Promise<boolean> {
+    if (disposed || store.getState().placing) return false
     patch({ placing: true })
     try {
-      if (!await clearPrevious()) return
+      if (!await checkPrevious() || disposed) return false
+      await proceed?.()
+      return true
+    } finally {
+      patch({ placing: false })
+    }
+  }
+
+  async function place(order: PlaceOrder) {
+    await clearPrevious(async () => {
       const previousTradeNo = store.getState().payment?.tradeNo
       const result = await settle(order)
       if (disposed) return
@@ -192,9 +203,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
         return
       }
       if (result.data.tradeNo === null) options.notify('付款页面已打开，完成付款后将自动到账')
-    } finally {
-      patch({ placing: false })
-    }
+    })
   }
 
   async function act(call: (input: { readonly tradeNo: string }) => Promise<UiResult<PaymentSnapshot, string>>) {

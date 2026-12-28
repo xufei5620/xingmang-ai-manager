@@ -66,8 +66,10 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
 
   function pay(order: PlaceOrder) {
-    lastOrder.current = order
-    void controller.place(order)
+    void controller.place(() => {
+      lastOrder.current = order
+      return order()
+    })
   }
 
   const { payment } = state

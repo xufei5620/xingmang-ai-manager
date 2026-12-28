@@ -175,6 +175,50 @@ describe('order mapping', () => {
 })
 
 describe('payment controller', () => {
+  it('lets only the first purchase ask about the previous payment and receive the answer', async () => {
+    const f = controllerFixture({ ...payment, stage: 'review', acknowledged: true })
+    await flush()
+    const first = f.controller.clearPrevious()
+    const second = f.controller.clearPrevious()
+    const online = f.controller.place(f.placed)
+    await flush()
+    expect(f.payments.check).toHaveBeenCalledTimes(1)
+    expect(f.controller.getState().payTwice?.tradeNo).toBe('USR9')
+    f.controller.answerPayTwice(true)
+    expect(await Promise.all([first, second])).toEqual([true, false])
+    await online
+    expect(f.payments.acknowledge).toHaveBeenCalledTimes(1)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ payTwice: null, placing: false })
+    f.stop()
+  })
+
+  it('does not approve two concurrent balance payments when there is no previous order', async () => {
+    const f = controllerFixture()
+    expect(await Promise.all([f.controller.clearPrevious(), f.controller.clearPrevious()])).toEqual([true, false])
+    expect(await f.controller.clearPrevious()).toBe(true)
+    f.stop()
+  })
+
+  it('keeps the purchase reserved after checking until the balance write returns', async () => {
+    const f = controllerFixture()
+    let finish: () => void = () => undefined
+    const write = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+    const first = f.controller.clearPrevious(write)
+    await flush()
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(await f.controller.clearPrevious(write)).toBe(false)
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState().placing).toBe(true)
+    finish()
+    expect(await first).toBe(true)
+    expect(f.controller.getState().placing).toBe(false)
+    await f.controller.place(f.placed)
+    expect(f.placed).toHaveBeenCalledTimes(1)
+    f.stop()
+  })
+
   it('shows the unfinished order instead of placing another', async () => {
     const f = controllerFixture()
     f.payments.getCurrent.mockResolvedValue(uiOk(payment))

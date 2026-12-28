@@ -62,7 +62,6 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   )
   const [pickedPlanId, setPickedPlanId] = useState<string | null>(null)
   const [pickedMethodId, setPickedMethodId] = useState<string | null>(null)
-  const [buying, setBuying] = useState(false)
   const [preference, setPreference] = useState<SubscriptionBillingPreference | null>(null)
   useEffect(() => setPreference(null), [value])
 
@@ -83,14 +82,10 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
       refreshOrders()
     },
   })
-  const paying = buying || flow.state.placing
+  const paying = flow.state.placing
 
   async function buyWithBalance(option: PlanOption) {
-    setBuying(true)
-    // 在线付的那一单可能只是到账晚了，先弄清楚再扣余额，免得同一个套餐买两次。
-    if (!await flow.controller.clearPrevious()) return setBuying(false)
     const result = await settle(() => billing.subscription.purchaseWithBalance({ planId: Number(option.id) }))
-    setBuying(false)
     // 没收到结果的，主进程会把这一次摆成弹窗，不再另说一句。
     if (result.ok || !flow.controller.getState().open) showToast({ text: result.ok ? `${option.title} 已开通` : result.error.customerMessage })
     // 没成也重读：可能是价格刚改过，或者其实已经扣了。
@@ -100,7 +95,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
 
   function pay(option: PlanOption, chosenId: string) {
     if (paying) return
-    if (chosenId === balancePaymentId) return void buyWithBalance(option)
+    if (chosenId === balancePaymentId) return void flow.controller.clearPrevious(() => buyWithBalance(option))
     const method = value?.methods.find((item) => planMethodId(item) === chosenId)
     const input = method && buildSubscriptionPayment(Number(option.id), method)
     if (input) flow.pay(() => billing.subscription.createSubscriptionPayment(input))

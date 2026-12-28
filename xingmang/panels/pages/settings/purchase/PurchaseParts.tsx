@@ -66,7 +66,7 @@ export function PayPanel({ title, value, resultLabel, result, note, recharge, di
           )
         : <div><span>{resultLabel}</span><b>{result}</b></div>}
       {note && <p>{note}</p>}
-      <button type="button" disabled={disabled} onClick={(event) => { if (!recharge || !isRepeatedClick(event)) onPay() }}>{children}</button>
+      <button type="button" disabled={disabled} onClick={(event) => { if (!isRepeatedClick(event)) onPay() }}>{children}</button>
     </div>
   )
 }

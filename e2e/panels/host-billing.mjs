@@ -31,6 +31,11 @@ function installFakeBridge() {
   const invoiceRequest = (page) => ({ id: `page-${page}`, status: 'pending-review', type: 'ordinary', title: `第${page}页工作室`, taxId: '91360200MA0000000X', email: 'demo@example.com', amountMinor: 1800, orderRefs: ['o-9'], invoiceNumber: null, hasDocument: false, reissueRequested: false, reason: null, revision: 1, createdAt: `2026-12-1${page}T03:00:00Z`, issuedAt: null })
   const record = (name, act) => async (...args) => {
     calls.push([name, ...args])
+    if (setup.hold === name) {
+      if (window.fakeHost.release) return fail('BACKEND_GUARD_BLOCKED', '上一笔操作还在处理')
+      await new Promise((resolve) => { window.fakeHost.release = resolve })
+      setup.hold = null
+    }
     return act(...args)
   }
   // 首页和登录不归这里管，没写的方法一律说不支持。
@@ -552,6 +557,23 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '使用', exact: true }).click()
     await dialog.getByText('$5.00 已到账，当前余额 $17.50').waitFor()
     assert.equal((await called(page, 'redeem')).length, 2)
+  })
+
+  check('same-frame balance payments stay busy until the single purchase finishes', async (page) => {
+    await openRecharge(page, { hold: 'buyWithBalance' })
+    await tier(page, '订阅套餐').click()
+    await settings(page).getByRole('radio', { name: /余额.*\$12\.50/ }).click()
+    await tier(page, '立即支付 $10').evaluate((button) => { button.click(); button.click() })
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    assert.deepEqual(await called(page, 'buyWithBalance'), [[{ planId: 3 }]])
+    assert.equal(await tier(page, '正在下单').isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByText('进阶套餐 已开通').waitFor()
+    await tier(page, '立即支付 $10').waitFor()
+    // 如果第一下回得很快，鼠标双击的第二下会落在已经恢复的按钮上。
+    await tier(page, '立即支付 $10').dispatchEvent('click', { detail: 2 })
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+    assert.equal(await page.getByText('上一笔操作还在处理').count(), 0)
   })
 
   check('a plan shows its own currency and is bought once with the balance', async (page) => {
