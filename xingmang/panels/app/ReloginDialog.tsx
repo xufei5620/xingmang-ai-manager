@@ -8,6 +8,7 @@ interface ReloginDialogProps {
   name: string
   avatarUrl?: string
   accountLabel: string
+  draftNotice?: string
   error?: string
   /** 跟在那句错误后面的按钮。 */
   errorAction?: { readonly label: string; onSelect(): void }
@@ -18,7 +19,7 @@ interface ReloginDialogProps {
 }
 
 /** 没有关闭按钮，也不能按 Esc：不重新登录什么都用不了，出路是登录或切换账号。 */
-export function ReloginDialog({ name, avatarUrl, accountLabel, error, errorAction, busy, onSubmit, onForgotPassword, onSwitchAccount }: ReloginDialogProps) {
+export function ReloginDialog({ name, avatarUrl, accountLabel, draftNotice, error, errorAction, busy, onSubmit, onForgotPassword, onSwitchAccount }: ReloginDialogProps) {
   const [password, setPassword] = useState('')
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -44,7 +45,7 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, error, errorActio
           action={<button type="button" className="xm-link" onClick={onForgotPassword}>忘记密码？</button>}
           onValueChange={setPassword}
         />
-        <p>当前页面与未发送的内容会保留</p>
+        <p>{draftNotice ?? '当前页面与未发送的内容会保留'}</p>
         <div className="xm-dialog-actions">
           <Button onClick={onSwitchAccount}>切换账号</Button>
           <Button variant="primary" type="submit">登录</Button>

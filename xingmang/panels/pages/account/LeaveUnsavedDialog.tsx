@@ -1,5 +1,5 @@
 import type { PendingSupportDraft } from '../../../core/close-window-contract'
-import { describeSupportLoss } from './SupportDraftWarning'
+import { describeSupportAfterRelogin } from './SupportDraftWarning'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { Button } from '../../ui/controls'
 
@@ -17,7 +17,7 @@ export function LeaveUnsavedDialog({ switching, unsavedBoardCount, supportDraft,
   return (
     <SettingsSubdialog label={switching ? '切换账号' : '继续登录'} width={400} top={250} className="small centered" onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant={switching ? 'danger' : 'primary'} onClick={onLeave}>{switching ? '仍然切换' : '继续'}</Button></>}>
       <h2>{supportDraft ? '还有客服草稿没发出' : '还有画布没存上'}</h2>
-      {supportDraft && <p>{describeSupportLoss(supportDraft, switching ? '切换账号' : '登录别的账号')}</p>}
+      {supportDraft && <p>{describeSupportAfterRelogin(supportDraft)}</p>}
       {unsavedBoardCount > 0 && <p>有 {unsavedBoardCount} 个画布还没存上，{switching ? '切换账号后就没了。请先重新登录这个账号' : '登录别的账号后就没了。请登录原来的账号'}，再回到画布存好。</p>}
     </SettingsSubdialog>
   )

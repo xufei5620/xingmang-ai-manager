@@ -57,6 +57,12 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
   }
 
   function ask({ runningTaskCount }: { readonly runningTaskCount: number }): Promise<WindowCloseChoice | null> {
+    // 主程序传来的是开框时的总数。重问时只更新草稿和画布，不能再从任务里减一遍。
+    const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0)
+    return showPrompt(Math.max(0, tasks))
+  }
+
+  function showPrompt(runningTaskCount: number): Promise<WindowCloseChoice | null> {
     const window = environment.mainWindow()
     if (!window || window.isDestroyed()) return Promise.resolve(null)
     const contents = window.webContents
@@ -66,6 +72,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
     if (window.isMinimized() || !window.isVisible()) environment.showMainWindow()
     return new Promise((resolve) => {
       const requestId = randomUUID()
+      const warnedDraft = supportDraft
       // 界面在问的时候崩了、重新加载了，那句话就没人答了，交还给系统询问框。
       const abandon = () => request.settle(null)
       const request: PendingClose = {
@@ -78,6 +85,11 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
           contents.removeListener('render-process-gone', abandon)
           contents.removeListener('did-start-loading', abandon)
           if (!answered) publish({ type: 'close-withdrawn', requestId })
+          // 截图可能在客户选退出时才回来。只为还没提醒过的内容重问，新编号让旧框的连点失效。
+          if (choice?.decision === 'quit' && supportDraft && supportDraft !== warnedDraft && warnedDraft !== 'both') {
+            resolve(showPrompt(runningTaskCount))
+            return
+          }
           resolve(choice)
         },
       }
@@ -85,9 +97,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       contents.on('render-process-gone', abandon)
       contents.on('did-start-loading', abandon)
       pending = request
-      // 画布和客服草稿只占着内存，不算仍在运行的任务。
-      const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0)
-      publish({ type: 'close-asked', requestId, runningTaskCount: Math.max(0, tasks), unsavedBoardCount: unsavedBoards, ...(supportDraft ? { supportDraft } : {}) })
+      publish({ type: 'close-asked', requestId, runningTaskCount, unsavedBoardCount: unsavedBoards, ...(warnedDraft ? { supportDraft: warnedDraft } : {}) })
     })
   }
 

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { AccountDomainService, AccountSessionSnapshot } from '../../../core/index'
 import { ReloginDialog } from '../../app/ReloginDialog'
 import { LeaveUnsavedDialog } from '../../pages/account/LeaveUnsavedDialog'
-import { useSupportWarning } from '../../pages/account/SupportDraftWarning'
+import { describeSupportAfterRelogin, useSupportWarning } from '../../pages/account/SupportDraftWarning'
 import { offlineFailureMessage } from '../../pages/login/login-state'
 import { restartAppLabel } from './login-actions'
 
@@ -49,7 +49,17 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
 
   return (
     <>
-      <ReloginDialog name={name} accountLabel={accountLabel} busy={busy} error={error} errorAction={restartNeeded ? { label: restartAppLabel, onSelect: onRestartApp } : undefined} onSubmit={(password) => void submit(password)} onForgotPassword={() => leave(onForgotPassword)} onSwitchAccount={() => leave(onSwitchAccount, true)} />
+      <ReloginDialog
+        name={name}
+        accountLabel={accountLabel}
+        draftNotice={pending && describeSupportAfterRelogin(pending)}
+        busy={busy}
+        error={error}
+        errorAction={restartNeeded ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
+        onSubmit={(password) => void submit(password)}
+        onForgotPassword={() => leave(onForgotPassword)}
+        onSwitchAccount={() => leave(onSwitchAccount, true)}
+      />
       {leaving && pending && (
         <LeaveUnsavedDialog
           switching={leaving.switching}
