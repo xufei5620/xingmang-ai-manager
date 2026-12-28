@@ -1,0 +1,113 @@
+import { describe, expect, it } from 'vitest'
+import type { AgentsSnapshot } from '../../../core/agents-contract'
+import type { ChatConversationSummary, ChatProjectSummary } from '../../../core/index'
+import { createFakeConversation, createFakeProvider } from '../fake-bridge'
+import { toComposerProvider } from '../chat/provider-options'
+import { findNativeTool } from './native-app'
+import { findSummary, pickConversation, searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
+import type { ToolList } from './tool-lists'
+
+const loose = { folderId: 'w', displayName: '默认工作区', isDefaultWorkspace: true }
+
+function talk(id: string, change: Partial<ChatConversationSummary> = {}): ChatConversationSummary {
+  return createFakeConversation(id, { title: id, projectFolder: loose, ...change })
+}
+
+function inFolder(id: string, displayName: string, change: Partial<ChatConversationSummary> = {}): ChatConversationSummary {
+  return talk(id, { projectFolder: { folderId: `grant-${id}`, displayName, isDefaultWorkspace: false }, ...change })
+}
+
+function project(projectId: string, displayName: string, conversationIds: ReadonlyArray<string>, isDefaultWorkspace = false): ChatProjectSummary {
+  return { projectId, displayName, isDefaultWorkspace, conversationCount: conversationIds.length, updatedAt: '', conversationIds }
+}
+
+function ready(conversations: ReadonlyArray<ChatConversationSummary>, projects: ReadonlyArray<ChatProjectSummary> = []): ToolList {
+  return { status: 'ready', conversations, projects }
+}
+
+function draw(list: ToolList, recentCount = 50) {
+  const drawn = toToolConversations(list, recentCount)
+  if (drawn.status !== 'ready') throw new Error('not ready')
+  return drawn
+}
+
+describe('one AI tool as its own column', () => {
+  it('files conversations by project, the project used last first, and two folders of one name apart', () => {
+    const list = ready(
+      [inFolder('a', '网店'), talk('b'), inFolder('c', '网店'), inFolder('d', '网店')],
+      [project('p2', '网店', ['c']), project('p1', '网店', ['a', 'd']), project('p0', '未选择文件夹', ['b'], true)],
+    )
+    expect(draw(list).projects.map(({ id, name, loose: isLoose, total, conversations }) => [id, name, isLoose, total, conversations.map((each) => each.id)])).toEqual([
+      ['p1', '网店', false, 2, ['a', 'd']],
+      ['p0', '未选择文件夹', true, 1, ['b']],
+      ['p2', '网店', false, 1, ['c']],
+    ])
+  })
+
+  it('lists a pinned conversation once, on top, and drops a project that has nothing else in it', () => {
+    const drawn = draw(ready([inFolder('a', '网店', { pinned: true }), talk('b')], [project('p1', '网店', ['a']), project('p0', '', ['b'], true)]))
+    expect(drawn.pinned).toMatchObject([{ id: 'a', projectName: '网店' }])
+    expect(drawn.projects.map(({ name }) => name)).toEqual(['未选择文件夹'])
+    expect(drawn.recent.map(({ id }) => id)).toEqual(['b'])
+  })
+
+  it('never loses a conversation that no project claims', () => {
+    const drawn = draw(ready([inFolder('new', '账本'), talk('b'), talk('c')], [project('p0', '', ['c'], true)]))
+    expect(drawn.projects.map(({ id, conversations }) => [id, conversations.length])).toEqual([['folder:grant-new', 1], ['p0', 2]])
+    expect(draw(ready([talk('b')])).projects).toMatchObject([{ name: '未选择文件夹', loose: true }])
+  })
+
+  it('marks what waits, runs or broke off, and not what the customer stopped', () => {
+    const drawn = draw(ready([
+      talk('asks', { hasPendingRequest: true, pendingRequestKind: 'question' }), talk('runs', { runState: 'running' }), talk('broke', { lastStopReason: 'network-disconnected' }), talk('stopped', { lastStopReason: 'user-stopped' }), talk('done'),
+    ]))
+    expect(drawn.recent.map(({ status }) => status)).toEqual(['waiting', 'running', 'failed', undefined, undefined])
+  })
+
+  it('hands a long list out a part at a time when ordered by time', () => {
+    const list = ready(Array.from({ length: 5 }, (_, index) => talk(`t${index}`)))
+    expect(draw(list, 3)).toMatchObject({ hasMoreRecent: true, recent: [{ id: 't0' }, { id: 't1' }, { id: 't2' }] })
+    expect(draw(list, 5).hasMoreRecent).toBe(false)
+  })
+
+  it('offers the tools that work now, keeps the one on screen, and lights only what needs the customer or still runs', () => {
+    const providers = [createFakeProvider('codex'), createFakeProvider('claude'), createFakeProvider('dsh', { availability: 'not-installed' }), createFakeProvider('grok', { availability: 'not-installed' })].map(toComposerProvider)
+    const lists = { codex: ready([talk('a', { lastStopReason: 'network-disconnected' })]), claude: ready([talk('b', { runState: 'running' }), talk('c', { hasPendingRequest: true })]) }
+    expect(toColumnTools(providers, lists, 'grok').map(({ id, status }) => [id, status])).toEqual([['codex', undefined], ['claude', 'waiting'], ['grok', undefined]])
+  })
+
+  it('finds conversations by name or by project, and says so while the list is still being read', () => {
+    const list = ready([talk('修改 Logo'), inFolder('首页', '陶艺课网站'), talk('别的')])
+    expect(searchConversations(list, ' logo ')).toMatchObject([{ id: '修改 Logo' }])
+    expect(searchConversations(list, '陶艺')).toMatchObject([{ id: '首页' }])
+    expect(searchConversations({ ...list, status: 'loading' }, '陶艺')).toBe('searching')
+  })
+
+  it('goes back to the conversation seen last in a tool, or to its latest one', () => {
+    const list = ready([talk('a'), talk('b')])
+    expect(pickConversation(list, 'b')).toBe('b')
+    expect(pickConversation(list, 'gone')).toBe('a')
+    expect(pickConversation(ready([]), 'b')).toBeUndefined()
+    expect(pickConversation(undefined, undefined)).toBeUndefined()
+    expect(findSummary({ codex: list }, 'b')?.conversationId).toBe('b')
+    expect(findSummary(undefined, 'b')).toBeUndefined()
+  })
+})
+
+describe('the original app of a tool', () => {
+  const snapshotOf = (tools: Record<string, unknown>) => ({ accountLabel: '', tools: Object.entries(tools).map(([id, status]) => ({ id, status })) }) as unknown as AgentsSnapshot
+  const installed = { kind: 'installed', version: null, updateVersion: null }
+
+  it('prefers the desktop app and falls back to the command line one', () => {
+    expect(findNativeTool(snapshotOf({ codex: installed, 'codex-desktop': installed }), 'codex')).toBe('codex-desktop')
+    expect(findNativeTool(snapshotOf({ codex: installed, 'codex-desktop': { kind: 'not-installed' } }), 'codex')).toBe('codex')
+    expect(findNativeTool(snapshotOf({ claude: { kind: 'failed', task: 'update', installed: true } }), 'claude')).toBe('claude')
+  })
+
+  it('offers nothing when it is not installed, not known yet, or the tool has no app of its own', () => {
+    expect(findNativeTool(snapshotOf({ codex: { kind: 'not-installed' }, 'codex-desktop': { kind: 'checking' } }), 'codex')).toBeUndefined()
+    expect(findNativeTool(snapshotOf({ claude: { kind: 'failed', task: 'install' } }), 'claude')).toBeUndefined()
+    expect(findNativeTool(snapshotOf({ deepseek: installed }), 'dsh')).toBeUndefined()
+    expect(findNativeTool(null, 'codex')).toBeUndefined()
+  })
+})

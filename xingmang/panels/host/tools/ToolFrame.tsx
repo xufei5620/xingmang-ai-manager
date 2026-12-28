@@ -1,0 +1,90 @@
+import { useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
+import type { AgentsDomainService } from '../../../core/agents-contract'
+import type { ConversationHeader } from '../../pages/conversation/ConversationFrame'
+import type { ComposerProvider } from '../../pages/home/types'
+import { ToolLayout } from '../../pages/tool-column/ToolLayout'
+import type { ConversationOrder } from '../../pages/tool-column/types'
+import type { BackTarget } from '../../ui/BackButton'
+import type { ToastMessage } from '../../ui/Toast'
+import type { UiDomainApi } from '../bridge'
+import type { ChatSession } from '../chat/chat-session'
+import { useNativeApp } from './native-app'
+import { searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
+import type { ToolLists } from './tool-lists'
+
+/** 离开那一页再回来还是这样。 */
+export interface ToolColumnView {
+  readonly order: ConversationOrder
+  readonly collapsed: boolean
+}
+
+export interface ToolFrameProps {
+  readonly chat: ChatSession
+  readonly lists: ToolLists
+  readonly provider: ComposerProvider
+  readonly providers: ReadonlyArray<ComposerProvider>
+  /** 正看着的那条。正在新建时没有。 */
+  readonly activeId?: string
+  readonly starting: boolean
+  readonly back: BackTarget
+  readonly view: ToolColumnView
+  /** 没接通时没有「打开原版」。 */
+  readonly agents: UiDomainApi<AgentsDomainService> | undefined
+  onViewChange(change: Partial<ToolColumnView>): void
+  onSwitchTool(providerId: string): void
+  onStart(): void
+  onOpen(conversationId: string): void
+  onRemove(conversationId: string): void
+  onShowAll(): void
+  showToast(message: ToastMessage): void
+  children(header: Pick<ConversationHeader, 'back' | 'media'>): ReactNode
+}
+
+/** 按时间排时一次多列这么多，对话多的客户不用一下子全画出来。 */
+const recentStep = 60
+
+/** 一个 AI 工具的对话：左边是它自己的一栏，在里面怎么切，这一栏都不重来。 */
+export function ToolFrame({ chat, lists, provider, providers, activeId, starting, back, view, agents, showToast, onViewChange, children, ...actions }: ToolFrameProps) {
+  const state = useSyncExternalStore(lists.subscribe, lists.getState, lists.getState)
+  const toolId = provider.id
+  const list = state[toolId]
+  const [searchText, setSearchText] = useState('')
+  const [recent, setRecent] = useState({ toolId, count: recentStep })
+  const recentCount = recent.toolId === toolId ? recent.count : recentStep
+  const conversations = useMemo(() => list ? toToolConversations(list, recentCount) : { status: 'loading' as const }, [list, recentCount])
+  const found = useMemo(() => list && searchText.trim() !== '' ? searchConversations(list, searchText) : undefined, [list, searchText])
+  const tools = useMemo(() => toColumnTools(providers, state, toolId), [providers, state, toolId])
+  const openNativeApp = useNativeApp(agents, toolId, showToast)
+
+  return (
+    <ToolLayout
+      tool={provider}
+      tools={tools}
+      back={back}
+      list={conversations}
+      order={view.order}
+      activeId={activeId}
+      starting={starting}
+      found={found}
+      collapsed={view.collapsed}
+      onCollapsedChange={(collapsed) => onViewChange({ collapsed })}
+      actions={{
+        onSwitchTool: actions.onSwitchTool,
+        onStart: actions.onStart,
+        onOpen: actions.onOpen,
+        onShowAll: actions.onShowAll,
+        onReload: () => lists.reload(toolId),
+        onOrderChange: (order) => onViewChange({ order }),
+        onSearch: setSearchText,
+        onLoadMoreRecent: () => setRecent({ toolId, count: recentCount + recentStep }),
+        onOpenNativeApp: openNativeApp,
+        onRename: (id, title) => void chat.rename(id, title),
+        onPin: (id, pinned) => void chat.pin(id, pinned),
+        onExport: (id) => void chat.exportConversation(id),
+        onRemove: actions.onRemove,
+      }}
+    >
+      {children}
+    </ToolLayout>
+  )
+}

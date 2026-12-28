@@ -152,7 +152,8 @@ async function installFakeHost(platform) {
     account: service({ getSession: async () => ok(session), subscribe: accountEvents.subscribe }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => ok(await catalog()), setDefaultProvider: record('setDefaultProvider'),
-      listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
+      listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }),
+      listConversations: async () => ok({ items: [], nextCursor: null, hasMore: false }), listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }) }),
     domains: {
       list: async () => ok({ ready: Object.keys(domains), failed: [] }),
       // 和正式的 preload 一样，每次登录只把自己这轮的结果交给页面。
@@ -189,6 +190,12 @@ export default function register({ check, open, visit }) {
   }
 
   const calls = (page) => page.evaluate(() => window.world.calls)
+
+  /** 到了这个工具自己的一栏，正在新建对话。 */
+  async function startsWith(page, provider) {
+    await page.locator('.xm-page-header h1', { hasText: '新建对话' }).waitFor({ timeout: 3000 })
+    assert.equal(await page.locator('.tool-switcher').textContent(), provider)
+  }
 
   /** 侧栏收放有动画，等它停下来再量。 */
   async function resize(page, size) {
@@ -278,7 +285,7 @@ export default function register({ check, open, visit }) {
     await page.getByText('需要 Windows 授权').waitFor({ state: 'detached' })
   }))
 
-  check('an installed tool says what to do next, and starting DeepSeek opens the home page with DeepSeek chosen', (shared) => withHost(shared, async (page) => {
+  check('an installed tool says what to do next, and starting DeepSeek opens a new conversation with it', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => { window.world.missing('dsh') })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
     const card = page.getByRole('article', { name: 'DeepSeek Harness', exact: true })
@@ -293,18 +300,21 @@ export default function register({ check, open, visit }) {
     assert.equal(await dialog.getByRole('button', { name: /打开原版|在终端中打开/ }).count(), 0)
     await page.keyboard.press('Escape')
     await card.getByRole('button', { name: '在星芒里用' }).click({ timeout: 3000 })
-    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    await startsWith(page, 'DeepSeek')
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [])
   }))
 
-  check('starting DeepSeek from the tools page takes over from whatever the home page had chosen', (shared) => withHost(shared, async (page) => {
+  check('starting DeepSeek from the tools page talks to DeepSeek and leaves the home page on what the customer had chosen', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => window.world.finish('codex'))
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).click()
     await page.getByRole('menuitemradio', { name: /Codex/ }).click()
     await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor()
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
     await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByRole('button', { name: '在星芒里用' }).click()
-    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor({ timeout: 3000 })
+    await startsWith(page, 'DeepSeek')
+    await page.getByRole('button', { name: '返回 AI 智能体' }).waitFor()
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor({ timeout: 3000 })
   }))
 
   check('an install the customer asked for and quit during is called unfinished on both pages, and only goes on when asked', (shared) => withHost(shared, async (page) => {
@@ -471,7 +481,7 @@ export default function register({ check, open, visit }) {
     }
     await page.keyboard.press('Escape')
     await card.getByRole('button', { name: '在星芒里用' }).click()
-    await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor({ timeout: 3000 })
+    await startsWith(page, 'Codex')
     await shoot(page, '开始使用-点完')
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [])
 
@@ -482,7 +492,7 @@ export default function register({ check, open, visit }) {
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [['launch', { toolId: 'codex' }]])
   }))
 
-  check('agent cards launch the original tool or choose the corresponding home provider, never both', (shared) => withHost(shared, async (page) => {
+  check('agent cards launch the original tool or start a conversation with it, never both', (shared) => withHost(shared, async (page) => {
     await page.evaluate(async () => {
       window.world.addDesktop()
       window.world.showAgent('codex-desktop', { kind: 'installed', version: '1.0', updateVersion: null })
@@ -497,15 +507,15 @@ export default function register({ check, open, visit }) {
       await card.getByRole('button', { name: '打开原版', exact: true }).click({ timeout: 3000 })
       assert.deepEqual((await calls(page)).slice(before), [['launch', { toolId: id }]])
       await card.getByRole('button', { name: '在星芒里用' }).click()
-      await page.getByRole('button', { name: `切换 AI，当前：${provider}` }).waitFor({ timeout: 3000 })
-      const home = (await calls(page)).slice(before + 1)
       if (id === 'codex-desktop') {
         // 只装了桌面端，回首页后由客户决定是否装命令行，不能把桌面端当成已经装好的命令行。
+        await page.getByRole('button', { name: `切换 AI，当前：${provider}` }).waitFor({ timeout: 3000 })
         await page.getByText('本机尚未安装 Codex').waitFor({ timeout: 3000 })
-        assert.deepEqual(home, [])
       } else {
-        assert.deepEqual(home, [['setDefaultProvider', { providerId: id }]])
+        await startsWith(page, provider)
       }
+      // 只是在这里聊，不改首页默认用哪一家。
+      assert.deepEqual((await calls(page)).slice(before + 1), [])
     }
   }))
 

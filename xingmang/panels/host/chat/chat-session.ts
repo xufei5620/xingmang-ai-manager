@@ -1142,10 +1142,11 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     loadSkills,
+    loadDefaults,
 
     /** 带着技能的输入框又露面了：技能停用以后再打开的，不重读就一直被“没有找到技能”挡着。null 是首页。 */
-    refreshSkills(id: string | null) {
-      const { homeSkills, providerId: homeProvider, conversations } = store.getState()
+    refreshSkills(id: string | null, homeProvider = store.getState().providerId) {
+      const { homeSkills, conversations } = store.getState()
       const view = id === null ? undefined : conversations[id]
       const providerId = id === null ? homeProvider : view?.detail?.providerId
       const chosen = id === null ? homeSkills : view?.skills ?? []
@@ -1155,8 +1156,8 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     /** `id` 是 null 时是首页的输入框。 */
-    toggleSkill(id: string | null, skillId: string) {
-      const { homeSkills, providerId: homeProvider, skillLists } = store.getState()
+    toggleSkill(id: string | null, skillId: string, homeProvider = store.getState().providerId) {
+      const { homeSkills, skillLists } = store.getState()
       const view = id === null ? undefined : conversation(id)
       const chosen = id === null ? homeSkills : view?.skills ?? []
       if (chosen.some((skill) => skill.id === skillId)) return changeSkills(id, (current) => current.filter((skill) => skill.id !== skillId))
@@ -1195,8 +1196,8 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     /** `id` 是 null 时加到首页的输入框。文件只由主程序去选、去读，这里只知道名字和大小。 */
-    async addAttachments(id: string | null, source: 'dialog' | 'paste'): Promise<void> {
-      const { homeAttachments, providerId: homeProvider, choices } = store.getState()
+    async addAttachments(id: string | null, source: 'dialog' | 'paste', homeProvider = store.getState().providerId): Promise<void> {
+      const { homeAttachments, choices } = store.getState()
       const view = id === null ? undefined : conversation(id)
       const providerId = view?.detail?.providerId ?? homeProvider
       if ((id !== null && !view?.detail) || picking.has(id)) return
@@ -1236,13 +1237,18 @@ export function createChatSession(options: ChatSessionOptions) {
       else if (!result.data.canceled) notify('对话已导出')
     },
 
-    async remove(id: string): Promise<void> {
+    /** 移走了才是 true。 */
+    async remove(id: string): Promise<boolean> {
       const started = generation
       const result = await ask(() => chat.removeConversation({ conversationId: id }))
-      if (started !== generation) return
-      if (!result.ok) return notify(result.error.customerMessage)
+      if (started !== generation) return false
+      if (!result.ok) {
+        notify(result.error.customerMessage)
+        return false
+      }
       forgetConversation(id)
       notify('已从列表移除')
+      return true
     },
 
     /** 对话列表坏了、读不出来时，留着旧文件重新开始。 */
@@ -1295,9 +1301,12 @@ export function createChatSession(options: ChatSessionOptions) {
       patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, text: '', attachments: [], skills: [], missing: undefined }))
     },
 
-    /** 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。 */
-    async sendFromHome(): Promise<string | undefined> {
-      const { homeText, homeAttachments, homeSkills, homeMissing, creating, providerId, choices, folderId } = store.getState()
+    /**
+     * 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。
+     * 在某个工具里新建的写明是哪一家，首页选着的那一家不跟着变。
+     */
+    async sendFromHome(providerId = store.getState().providerId): Promise<string | undefined> {
+      const { homeText, homeAttachments, homeSkills, homeMissing, creating, choices, folderId } = store.getState()
       const choice = choices[providerId]
       if (creating || homeMissing.length > 0 || homeText.trim() === '' || !choice) return undefined
       const started = generation
