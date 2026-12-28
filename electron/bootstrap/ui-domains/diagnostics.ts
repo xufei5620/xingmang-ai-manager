@@ -10,6 +10,7 @@ import { buildLogExport, logViewLimit, presentLogEntries } from '../../diagnosti
 import { createBundleRedactor, type BundleRedactor } from '../../diagnostic-bundle/redactor'
 import type { SetAsideMove } from '../../diagnostic-fixes'
 import type { DiagnosticItem, DiagnosticsRunOptions } from '../../diagnostics'
+import { hasFeedbackDescription } from '../../feedback-message'
 import { isRecord } from '../../input-guards'
 import type { SourceMessage } from '../../message-center/types'
 import { privacyPolicyUrl, resolveSupportServiceUrl, userAgreementUrl } from '../../relay-sites'
@@ -520,7 +521,9 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       // 重新登录后，界面仍有缩略图也不代表原图还在。只复制对得上编号的那张，不让旧编号挡住文字。
       const image = screenshot?.id === screenshotId ? screenshot.png : undefined
       const redactor = createRedactor()
-      const head = redactor.text(`${topicLabels[topic]}\n${text.trim()}`)
+      const description = redactor.text(text.trim())
+      if (!hasFeedbackDescription(description)) return privacyFailure('WRITE_FAILED')
+      const head = redactor.text(`${topicLabels[topic]}\n${description}`)
       // 报告必须和预览一致。预览后密钥可能变了，整份留言再核对一次，不改写客户看过的报告。
       const message = reportId !== null && report ? `${head}\n\n${report.text}` : head
       if (!redactor.isClean(message)) return privacyFailure('WRITE_FAILED')

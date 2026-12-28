@@ -95,6 +95,19 @@ function sources(overrides: Partial<DiagnosticBundleSources> = {}): DiagnosticBu
 }
 
 describe('diagnostic bundle', () => {
+  it('preserves permitted log bodies in the archive when a source also names a user', async () => {
+    const redactor = createBundleRedactor({ ...windowsContext, identityNames: ['install', 'window', 'main', 'chat'] })
+    const logs = ['install', 'main', 'window', 'chat', 'canvas', 'unknown'].map((source, index) =>
+      entry({ source, event: 'failed', message: '故障记录' + index + ' ' + source + ' ' + relayKey }))
+    const bundle = await buildDiagnosticBundle(sources({ logs: async () => logs }), redactor, now)
+    const text = readZip(bundle.content).get('01-xingmang-core/main-runtime.log')!
+    expect(bundle.missing).toEqual([])
+    expect(text.match(/故障记录\d/g)).toEqual(['故障记录0', '故障记录1', '故障记录2'])
+    expect(text).not.toContain(relayKey)
+    expect(text).not.toMatch(/故障记录\d (?:install|main|window)/)
+    expect(text.match(/略去/g)).toHaveLength(3)
+  })
+
   it('keeps the manifest, check schema and log levels independent of local identities', async () => {
     const identities = ['main', 'status', 'data', 'error', 'version', 'state', 'items', 'generatedAt', 'diagnostics', 'counts']
     const redactor = createBundleRedactor({ ...windowsContext, identityNames: identities })

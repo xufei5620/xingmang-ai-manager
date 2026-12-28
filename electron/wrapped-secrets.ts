@@ -174,7 +174,13 @@ export function cutAtBreak(value: string, maximum: number, mode: 'protected' | '
     // Logging cannot open a config file. A value unrecognisable by shape
     // may be joined to Chinese prose or span spaces. Do not persist a
     // fragment that an exact match at export time could no longer find.
-    for (let end = head.length; end > 0; end -= 1) {
+    // An installer can emit pages of ordinary words with no sentence
+    // terminator. Keep whole words from the start, reserving the maximum
+    // configured key length (ipc/handlers/config.ts) before the cut. An
+    // opaque token or an assignment ends this fallback, not the whole log.
+    const prefix = head.slice(0, Math.max(0, maximum - 4_096))
+    const prose = /^(?:(?:\[(?:DEBUG|INFO|WARN|ERROR)\]|[A-Za-z]{1,32}[:!]?|\d{3}|-)[ \t]+)+/.exec(prefix)?.[0].trimEnd() ?? ''
+    for (let end = head.length; end > prose.length; end -= 1) {
       const last = head[end - 1]
       if (/[\p{Script=Han}。！？；\r\n]/u.test(last)
         || (/[.!?;]/.test(last) && /\s/.test(value[end]))
@@ -182,7 +188,7 @@ export function cutAtBreak(value: string, maximum: number, mode: 'protected' | '
         return head.slice(0, end)
       }
     }
-    return ''
+    return prose
   }
   const boundary = Math.max(head.lastIndexOf(' '), head.lastIndexOf('\n'), head.lastIndexOf('\t'))
   if (boundary > 0 && !/\p{Script=Han}/u.test(head.slice(boundary))) return head.slice(0, boundary)

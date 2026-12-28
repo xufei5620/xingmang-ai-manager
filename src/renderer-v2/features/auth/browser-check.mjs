@@ -816,8 +816,58 @@ test('a withheld support copy never offers the blocked text for manual sending',
     await status.waitFor()
     assert.match(await status.innerText(), /隐私检查/)
     assert.doesNotMatch(await status.innerText(), /手动|发送/)
+    assert.doesNotMatch(await page.locator('body').innerText(), /发送给客服|供客服查看|原始信息如下/)
     assert.equal(await page.getByTestId('guide-copy-support-text').count(), 0)
     assert.equal(await page.evaluate(() => window.guideWrites), 0)
+  } finally { await page.close() }
+})
+
+async function pendingGuideCopy(page) {
+  await page.evaluate(() => {
+    window.guideWrites = []
+    window.guideChecks = []
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (value) => { window.guideWrites.push(value) } } })
+    window.xingmang.copyFeedbackReport = () => new Promise((resolve) => {
+      window.guideChecks.push((allowed) => resolve({ entries: 0, supportTextChecked: allowed }))
+    })
+  })
+  await page.getByTestId('guide-route-claude').check()
+  await page.getByTestId('guide-next').click()
+  await page.getByTestId('guide-install').click()
+  await page.getByTestId('guide-copy-support').click()
+}
+
+for (const action of ['retry', 'back']) {
+  test('a pending guide copy cannot write after ' + action, async () => {
+    const page = await open('scenario=guide&auto=1&switchable=1&oddFail=1')
+    try {
+      await pendingGuideCopy(page)
+      await page.getByTestId('guide-' + action).click()
+      await page.locator(action === 'retry' ? '[data-guide-step="connect"]' : '[data-guide-step="choose"]').waitFor()
+      await page.evaluate(() => window.guideChecks[0](true))
+      assert.deepEqual(await page.evaluate(() => window.guideWrites), [])
+      assert.equal(await page.getByTestId('guide-copy-support-status').count(), 0)
+    } finally { await page.close() }
+  })
+}
+
+test('a pending guide copy supersedes earlier checks and clears the previous success', async () => {
+  const page = await open('scenario=guide&auto=1&switchable=1&oddFail=1&theme=dark')
+  try {
+    await pendingGuideCopy(page)
+    const copy = page.getByTestId('guide-copy-support')
+    const status = page.getByTestId('guide-copy-support-status')
+    await page.evaluate(() => window.guideChecks[0](true))
+    await status.filter({ hasText: '已复制' }).waitFor()
+    await copy.click()
+    assert.doesNotMatch(await page.locator('body').innerText(), /已复制|发送给客服/)
+    await copy.click()
+    await page.evaluate(() => window.guideChecks[2](false))
+    await status.filter({ hasText: '隐私检查' }).waitFor()
+    await page.evaluate(() => window.guideChecks[1](true))
+    assert.equal(await page.evaluate(() => window.guideWrites.length), 1)
+    assert.match(await status.innerText(), /隐私检查/)
+    assert.doesNotMatch(await page.locator('body').innerText(), /已复制|发送给客服/)
   } finally { await page.close() }
 })
 

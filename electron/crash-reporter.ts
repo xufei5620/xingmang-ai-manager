@@ -6,6 +6,7 @@ import {
   parseCrashReportDsn,
   type CrashReportEndpoint,
   type CrashReportEnvironment,
+  type CrashReportEvent,
   type CrashReportInput,
 } from './crash-report'
 import { classifyNetworkFailure } from './network-failure'
@@ -163,21 +164,25 @@ export function createCrashReporter(options: CrashReporterOptions): CrashReporte
     configured: true,
     report(input: CrashReportInput): void {
       if (seen.size >= maxEvents || !budget.available() || !options.isEnabled()) return
-      let body: string
+      let event: CrashReportEvent
       let signature: string
       try {
-        const event = buildCrashReportEvent(input, options.runtime, now())
+        event = buildCrashReportEvent(input, options.runtime, now())
         signature = crashReportSignature(event)
         if (seen.has(signature)) return
-        body = buildCrashReportEnvelope(event, now())
       } catch (error) {
         options.onSendFailure?.(error)
         return
       }
       seen.add(signature)
       const priority = input.source === 'main' && input.level === 'fatal' ? 'fatal' : undefined
-      const sent = budget.send(options.isEnabled, () => postEnvelope(endpoint, body, options), priority)
-        .then(() => undefined, error => options.onSendFailure?.(error))
+      const sent = budget.send(options.isEnabled, {
+        async prepare() {
+          // Recheck queued data with the current privacy context before charging the shared budget.
+          const body = buildCrashReportEnvelope(event, now())
+          return () => postEnvelope(endpoint, body, options)
+        },
+      }, priority).then(() => undefined, error => options.onSendFailure?.(error))
       lastCrash = Promise.all([lastCrash, sent]).then(() => undefined)
     },
     flush(): Promise<void> {

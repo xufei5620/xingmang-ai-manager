@@ -2,8 +2,11 @@ import fc from 'fast-check'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { providerIds, type ProviderId } from '../catalog'
 import type { NativeConfigInspection } from '../config-files'
+import { buildCrashReportEnvelope, buildCrashReportEvent } from '../crash-report'
+import { createCrashReporter } from '../crash-reporter'
+import { createBundleRedactor } from '../diagnostic-bundle/redactor'
 import type { DiagnosticsDependencies, DiagnosticsReport } from '../diagnostics'
-import { redactDiagnosticText } from '../diagnostics-redaction'
+import { readCrashReportRedaction, redactDiagnosticText } from '../diagnostics-redaction'
 import { buildFeedbackSelfCheckLines } from '../feedback-self-check'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { SystemSnapshot } from '../system-service'
@@ -195,6 +198,67 @@ describe('diagnostics export with an unreadable tool config', () => {
   beforeEach(() => {
     mocks.inspectProviderConfig.mockReset()
     mocks.runDiagnostics.mockReset()
+  })
+
+  const runtime = {
+    release: 'fixture', dist: 'win32-x64', environment: 'testing', homeDirectory: roots.userHome,
+    appVersion: '1.0.0', electronVersion: '45.0.0', nodeVersion: '22.0.0', osPlatform: 'win32', osRelease: '10.0', arch: 'x64',
+  }
+  const input = { mechanism: 'renderer-error', source: 'renderer', error: '读取失败 ' + keys.claude } as const
+
+  it('uses the startup reader before the diagnostics service exists and stops on unavailable checks', () => {
+    const environment = { ...runtime, readRedaction: () => readCrashReportRedaction(mocks.inspectProviderConfig, roots) }
+    useConfigs([])
+    const event = buildCrashReportEvent(input, environment, new Date())
+    expect(event.exception.values[0].value).toBe('读取失败 [REDACTED]')
+    useConfigs(['codex'])
+    expect(() => buildCrashReportEnvelope(event, new Date())).toThrow(/发送前检查/)
+    expect(() => buildCrashReportEvent(input, environment, new Date())).toThrow(/发送前检查/)
+  })
+
+  it('includes known diagnostic values and fresh configuration with random inputs', async () => {
+    const { diagnostics } = create({ ...runnable(), codexContext: { ...roots, codexEnv: {} } })
+    await runOnce(diagnostics, [])
+    const environment = { ...runtime, readRedaction: diagnostics.crashReportRedaction }
+    fc.assert(fc.property(fc.nat(), (number) => {
+      const mark = 'fixtureWord' + number
+      mocks.inspectProviderConfig.mockReturnValue({ apiKey: mark })
+      const event = buildCrashReportEvent({ ...input, context: '打开失败 ' + mark }, environment, new Date())
+      const envelope = buildCrashReportEnvelope(event, new Date())
+      expect(envelope).toContain('读取失败')
+      expect(envelope).toContain('打开失败')
+      expect(envelope).not.toContain(keys.claude)
+      expect(envelope).not.toContain(mark)
+    }), { numRuns: 12 })
+  })
+
+  it('checks crash payloads and the actual outgoing envelope against the same context as diagnostics', async () => {
+    const { diagnostics } = create({ ...runnable(), codexContext: { ...roots, codexEnv: {} } })
+    useConfigs([])
+    const check = createBundleRedactor({ ...roots, identityNames: [], secrets: diagnostics.redactionSecrets() })
+    const environment = { ...runtime, readRedaction: diagnostics.crashReportRedaction }
+    const sent: string[] = []
+    const reporter = createCrashReporter({
+      runtime: environment, dsn: 'https://example123@o88.ingest.sentry.io/88', clientName: 'fixture', isEnabled: () => true,
+      fetchImpl: async (_, init) => { sent.push(String(init.body)); return new Response('') },
+    })
+    reporter.report(input)
+    await reporter.flush()
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain('读取失败')
+    expect(check.isClean(sent[0].split('\n')[2])).toBe(true)
+    const event = buildCrashReportEvent(input, environment, new Date())
+    expect(check.isClean(JSON.stringify(event))).toBe(true)
+    expect(JSON.stringify(event)).not.toContain(keys.claude)
+  })
+
+  it('rechecks changes to the diagnostic context before sealing an existing crash event', () => {
+    const { diagnostics } = create({ ...runnable(), codexContext: { ...roots, codexEnv: {} } })
+    useConfigs([])
+    const environment = { ...runtime, readRedaction: diagnostics.crashReportRedaction }
+    const event = buildCrashReportEvent({ ...input, error: '读取失败 differentFixtureValue' }, environment, new Date())
+    mocks.inspectProviderConfig.mockReturnValue({ apiKey: 'differentFixtureValue' })
+    expect(() => buildCrashReportEnvelope(event, new Date())).toThrow(/发送前检查/)
   })
 
   it('supplies the report writer with a fresh privacy context only on demand', async () => {

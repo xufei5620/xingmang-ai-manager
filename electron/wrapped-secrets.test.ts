@@ -70,6 +70,25 @@ describe('wrapped secrets', () => {
     expect(cutAtBreak('正文opaqueMarker word two', 20, 'pending-secrets')).toBe('正文')
   })
 
+  it('keeps complete words of ordinary log prose without cutting through a trailing value', () => {
+    const prose = 'Cannot find the installation directory ' + 'disk space low '.repeat(600)
+    fc.assert(fc.property(fc.integer({ min: 8000, max: 8192 }), (limit) => {
+      const text = prose.slice(0, limit - 18) + ' opaqueMarker word two'
+      const shown = cutAtBreak(text, limit, 'pending-secrets')
+      expect(shown.startsWith(prose.slice(0, 200))).toBe(true)
+      expect(shown.includes('opaque')).toBe(false)
+      expect(shown.length).toBeLessThanOrEqual(limit)
+    }))
+  })
+
+  it('keeps the cause of a long system log with a diagnostic prefix', () => {
+    for (const label of ['[WARN] ', 'ENOENT: ', '404 - ', 'npm ERR! code EACCES ']) {
+      const cause = label + 'Cannot find the installation directory'
+      const shown = cutAtBreak(cause + ' disk space low'.repeat(600), 8192, 'pending-secrets')
+      expect(shown.startsWith(cause)).toBe(true)
+    }
+  })
+
   it('keeps the prefix of long unbroken prose and redacts before cutting at a secret boundary', () => {
     const prose = '无需分隔的普通说明'.repeat(10_000)
     expect(cutAtBreak(prose, 120)).toBe(prose.slice(0, 120))

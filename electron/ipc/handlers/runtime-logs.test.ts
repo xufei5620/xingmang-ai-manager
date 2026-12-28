@@ -66,11 +66,20 @@ describe('classic feedback privacy', () => {
   it('keeps ordinary Chinese failure descriptions on the clipboard with and without a report', async () => {
     const { invoke } = fixture()
     for (const attachReport of [true, false]) {
-      for (const description of ['重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应']) {
+      for (const description of ['重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
+        '验证码：点击发送后没有反应。等了几分钟还是没收到。', '重置密码：一直收不到验证码。请帮忙看看。', 'API Key：点了复制按钮没反应，重试也一样。']) {
         await invoke('copy-feedback', { type: 'bug', description, attachReport })
         expect(writes.clipboard.mock.calls.at(-1)?.[0]).toContain(description)
       }
     }
+  })
+
+  it('refuses a support message reduced to a field label and a mask', async () => {
+    const { invoke } = fixture()
+    for (const attachReport of [true, false]) {
+      await expect(invoke('copy-feedback', { type: 'bug', description: '验证码：示例内容', attachReport })).rejects.toThrow(/隐私/)
+    }
+    expect(writes.clipboard).not.toHaveBeenCalled()
   })
 
   it('checks an exact support copy against local context without writing or returning the text', async () => {
