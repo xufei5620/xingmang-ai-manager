@@ -1,7 +1,7 @@
 import type {
   AccountDomainService,
   BillingDomainService,
-  ChatDomainService,
+  ChatBridgeService,
   UiPlatformId,
   UiResult,
   UiUnsubscribe,
@@ -10,6 +10,8 @@ import type {
 export interface UiWindowState {
   readonly platform: UiPlatformId
   readonly maximized: boolean
+  /** 缺省为非全屏，与最大化分别判断。 */
+  readonly fullScreen?: boolean
   readonly theme: 'light' | 'dark'
   /** 客户选的外观；theme 是现在实际显示的那一种。 */
   readonly themeChoice: UiThemeChoice
@@ -108,7 +110,7 @@ export interface UiDomainAccess {
 export interface XingmangUiBridgeApi {
   readonly account: AccountDomainService
   readonly billing: BillingDomainService
-  readonly chat: ChatDomainService
+  readonly chat: ChatBridgeService
   readonly window: UiWindowService
   readonly recovery: UiRecoveryService
   readonly domains: UiDomainAccess

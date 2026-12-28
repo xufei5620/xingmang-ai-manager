@@ -866,6 +866,66 @@ export interface ChatConversationListPage {
   readonly hasMore: boolean
 }
 
+export interface ChatListProjectsInput {
+  /** 省略时合并当前账号下所有工具的对话，供搜索使用。 */
+  readonly providerId?: string
+  /** 只能接着同一次工具筛选翻页。 */
+  readonly cursor?: string
+  /** 默认 50 个项目，最多 200 个。 */
+  readonly limit?: number
+}
+
+export interface ChatProjectSummary {
+  /** 同一账号各工具共用的列表编号。不能用它打开目录或创建对话。 */
+  readonly projectId: string
+  readonly displayName: string
+  readonly isDefaultWorkspace: boolean
+  readonly conversationCount: number
+  /** 筛选后最近一条对话的更新时间。 */
+  readonly updatedAt: string
+  /** 与 listConversations 的结果按编号关联，不按可能重名的显示名关联。 */
+  readonly conversationIds: readonly string[]
+}
+
+export interface ChatProjectListPage {
+  readonly items: readonly ChatProjectSummary[]
+  readonly nextCursor: string | null
+  readonly hasMore: boolean
+}
+
+/** 主程序和预览共用分页规则。先筛工具、归组，再分页，避免一组被对话分页截断。 */
+export function buildChatProjectPage<T extends Pick<ChatConversationSummary, 'providerId' | 'conversationId' | 'updatedAt' | 'projectFolder'>>(
+  records: readonly T[],
+  { providerId, cursor, limit = 50 }: ChatListProjectsInput,
+  projectIdFor: (record: T) => string,
+): ChatProjectListPage | null {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return null
+  type Group = Omit<ChatProjectSummary, 'conversationCount' | 'conversationIds'> & { conversationIds: string[] }
+  const groups = new Map<string, Group>()
+  const ordered = records.filter(record => providerId === undefined || record.providerId === providerId)
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))
+  for (const record of ordered) {
+    const projectId = projectIdFor(record)
+    const group = groups.get(projectId)
+    if (group) {
+      group.conversationIds.push(record.conversationId)
+    } else {
+      const { displayName, isDefaultWorkspace } = record.projectFolder
+      groups.set(projectId, {
+        projectId, isDefaultWorkspace, displayName: isDefaultWorkspace ? '未选择文件夹' : displayName,
+        updatedAt: record.updatedAt, conversationIds: [record.conversationId],
+      })
+    }
+  }
+  const projects = [...groups.values()]
+  const pageCursor = (item: Group) => (providerId ?? 'all') + '.' + item.projectId
+  const start = cursor === undefined ? 0 : projects.findIndex(item => pageCursor(item) === cursor) + 1
+  if (cursor !== undefined && !start) return null
+  const items = projects.slice(start, start + limit).map(item => ({ ...item, conversationCount: item.conversationIds.length }))
+  const hasMore = start + items.length < projects.length
+  return { items, hasMore, nextCursor: hasMore ? pageCursor(items[items.length - 1]) : null }
+}
+
 export interface ChatCreateConversationInput {
   readonly providerId: string
   readonly billingSourceKind?: ChatBillingSourceKind
@@ -1046,6 +1106,8 @@ export type ChatForkToCliResult =
     }
 
 export type ChatDomainEvent =
+  /** 只通知重新读这一条所在的列表，不携带工具的会话编号、问题或回答。 */
+  | { readonly type: 'conversation-status-changed'; readonly sessionRevision: number; readonly conversationId: string }
   | { readonly type: 'providers-changed'; readonly sessionRevision: number; readonly snapshot: ChatProviderCatalogSnapshot }
   | { readonly type: 'default-provider-changed'; readonly sessionRevision: number; readonly snapshot: ChatDefaultProviderSnapshot }
   | { readonly type: 'defaults-changed'; readonly sessionRevision: number; readonly defaults: ChatConversationDefaultsSnapshot }
@@ -1284,4 +1346,100 @@ export interface ChatDomainService {
   startVoiceInput(input?: ChatStartVoiceInputInput): Promise<UiResult<ChatStartVoiceInputResult, ChatErrorCode>>
   stopVoiceInput(input?: ChatStopVoiceInputInput): Promise<UiResult<ChatStopVoiceInputResult, ChatErrorCode>>
   subscribe(listener: (event: ChatDomainEvent) => void): UiUnsubscribe
+}
+
+export interface ChatStatusInput {
+  readonly providerId?: string
+  /** 只匹配标题、列表摘要和文件夹显示名，不打开对话正文。 */
+  readonly query?: string
+}
+
+export interface ChatMarkReadInput {
+  readonly conversationId: string
+  /** 从该条状态原样带回，重新登录后旧标记失效。 */
+  readonly readSessionId: string
+  /** 原样带回看到的那一版。期间又有回答时不清掉新提示。 */
+  readonly answeredAt: string | null
+}
+
+export interface ChatConversationStatus {
+  readonly conversationId: string
+  readonly readSessionId: string
+  readonly providerId: string
+  /** 只认该工具对这一条的占用证据。未知时不要显示占用标记。 */
+  readonly nativeState: 'open' | 'closed' | 'unknown'
+  /** 只打开应用首页不算能打开这条对话。 */
+  readonly canOpenInNativeApp: boolean
+  readonly readAt: string | null
+  readonly answeredAt: string | null
+  /** null 表示读不到，不能当作已读。 */
+  readonly unread: boolean | null
+}
+
+export interface ChatToolInstallation {
+  readonly providerId: string
+  /** null 表示没有可靠的检测结果。 */
+  readonly installed: boolean | null
+  readonly desktopInstalled: boolean | null
+}
+
+export interface ChatToolStatus extends ChatToolInstallation {
+  readonly attention: {
+    readonly conversationId: string
+    readonly kind: 'pending' | 'unfinished' | 'running'
+  } | null
+}
+
+export interface ChatStatusSnapshot {
+  readonly items: readonly ChatConversationStatus[]
+  /** 每家最急的一条不受搜索条件影响。 */
+  readonly tools: readonly ChatToolStatus[]
+}
+
+type StatusRecord = ChatConversationStatus & Pick<ChatConversationSummary,
+  'title' | 'updatedAt' | 'projectFolder' | 'lastMessagePreview' | 'runState' | 'lastStopReason' | 'hasPendingRequest'>
+
+/** 工具可以只报告结束，没有留下可以查看的回答。 */
+export function hasCompletedChatAnswer(message: ChatMessageRecord, changes?: ChatTurnFileChanges): boolean {
+  return message.role === 'assistant' && message.status === 'completed' && (
+    !!message.content.trim() || !!message.attachments?.length
+    || [message.fileChanges, changes].some(files => files?.turnId === message.turnId && files.items.length > 0)
+  )
+}
+
+function attentionKind(record: StatusRecord): NonNullable<ChatToolStatus['attention']>['kind'] | null {
+  if (record.hasPendingRequest || record.runState === 'awaiting-answer') return 'pending'
+  if (record.runState === 'running' || record.runState === 'stopping') return 'running'
+  if (record.runState === 'failed' || (record.lastStopReason && record.lastStopReason !== 'user-stopped')) return 'unfinished'
+  return null
+}
+
+/** 预览与主程序都从完整列表选出每家最急的一件，同级取最近的一条。 */
+export function buildChatStatus(
+  records: readonly StatusRecord[],
+  installations: readonly ChatToolInstallation[],
+  { providerId, query }: ChatStatusInput,
+): ChatStatusSnapshot {
+  const priority = { pending: 3, unfinished: 2, running: 1 }
+  const attention = new Map<string, NonNullable<ChatToolStatus['attention']>>()
+  const needle = query?.trim().toLowerCase()
+  const items: ChatConversationStatus[] = []
+  for (const record of [...records].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))) {
+    const { conversationId, readSessionId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread } = record
+    const kind = attentionKind(record)
+    const previous = attention.get(record.providerId)
+    if (kind && (!previous || priority[kind] > priority[previous.kind])) attention.set(record.providerId, { conversationId, kind })
+    if (providerId !== undefined && providerId !== record.providerId) continue
+    if (needle && ![record.title, record.lastMessagePreview, record.projectFolder.displayName]
+      .some(value => value?.toLowerCase().includes(needle))) continue
+    items.push({ conversationId, providerId: record.providerId, readSessionId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread })
+  }
+  return { items, tools: installations.map(tool => ({ ...tool, attention: attention.get(tool.providerId) ?? null })) }
+}
+
+/** 只在主窗口提供项目和对话状态。内部托管的对话不进入这个列表。 */
+export interface ChatBridgeService extends ChatDomainService {
+  listProjects(input?: ChatListProjectsInput): Promise<UiResult<ChatProjectListPage, ChatErrorCode>>
+  getConversationStatus(input?: ChatStatusInput): Promise<UiResult<ChatStatusSnapshot, ChatErrorCode>>
+  markConversationRead(input: ChatMarkReadInput): Promise<UiResult<{ readonly marked: boolean }, ChatErrorCode>>
 }
