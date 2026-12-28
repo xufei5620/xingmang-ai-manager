@@ -13,6 +13,12 @@ import type { FolderBook } from './folder-book'
 const permission = 'ask-every-write'
 const defaultFolderName = '默认文件夹'
 
+interface HostedTurn {
+  readonly sessionRevision: number
+  readonly clientRequestId: string
+  turnId?: string
+}
+
 function isHostedProvider(id: string): id is HostedChatProviderId {
   return id === 'dsh' || id === 'codex' || id === 'claude'
 }
@@ -45,7 +51,7 @@ function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
   }
 }
 
-/** 换账号时由对话服务接手清理，退出时仍要单独核实工具的结果。 */
+/** 登录失效会先拒绝请求，工具的收尾和回执可能都在后面。 */
 function isGone({ code }: HostedChatError): boolean {
   return code === 'ACCOUNT_SWITCHED' || code === 'UNAUTHENTICATED' || code === 'CONVERSATION_NOT_FOUND'
 }
@@ -129,10 +135,21 @@ export function createHostedConversations(
 ): AutomationConversationPort {
   /** 这次打开、这次登录里已经接上的对话。别的要先接回来才能发。 */
   const connected = new Map<string, number>()
+  const turns = new Map<string, HostedTurn>()
   const listeners = new Set<(event: AutomationConversationEvent) => void>()
   let source: { readonly chats: HostedChatPort; readonly unsubscribe: () => void } | null = null
 
   function relay(event: HostedChatEvent): void {
+    if (event.type === 'account-reset' || event.origin !== 'automation') return
+    // 同一对话可能接着发过。认发送当时的登录代次，续期不丢回执，换人、换轮也不串。
+    const turn = turns.get(event.conversationId)
+    if (!turn || turn.sessionRevision !== event.sessionRevision || turn.clientRequestId !== event.clientRequestId) return
+    if (event.type === 'turn-started') turn.turnId ??= event.turnId
+    if (turn.turnId !== event.turnId) return
+    // 工具未关稳的失败或停止，后面可能还有同一轮的关闭回执。
+    if (event.type === 'completed' || ((event.type === 'failed' || event.type === 'stopped') && event.toolClosed)) {
+      turns.delete(event.conversationId)
+    }
     const mapped = toConversationEvent(event)
     if (mapped) for (const listener of [...listeners]) listener(mapped)
   }
@@ -143,6 +160,7 @@ export function createHostedConversations(
     if (chats && listeners.size > 0 && chats !== source?.chats) {
       source?.unsubscribe()
       connected.clear()
+      turns.clear()
       source = { chats, unsubscribe: chats.subscribe(relay) }
     }
     return chats
@@ -196,13 +214,22 @@ export function createHostedConversations(
     async send({ lease, conversationId, clientRequestId, text }) {
       const chats = connect()
       if (!chats) return { outcome: 'not-sent', reason: 'ai-unavailable' }
-      const sent = await chats.send({ lease, conversationId, clientRequestId, text, permission })
-      if (sent.outcome === 'not-sent') return { outcome: 'not-sent', reason: toFailureReason(sent.error) }
-      return { outcome: sent.outcome }
+      // 开始、甚至完成的事件都可能比 send 的返回值先到。
+      const turn: HostedTurn = { sessionRevision: lease.sessionRevision, clientRequestId }
+      if (listeners.size > 0) turns.set(conversationId, turn)
+      try {
+        const sent = await chats.send({ lease, conversationId, clientRequestId, text, permission })
+        if (sent.outcome === 'not-sent') return { outcome: 'not-sent', reason: toFailureReason(sent.error) }
+        if (sent.outcome === 'accepted') turn.turnId ??= sent.turnId
+        return { outcome: sent.outcome }
+      } finally {
+        if (!turn.turnId && turns.get(conversationId) === turn) turns.delete(conversationId)
+      }
     },
     async stop({ lease, conversationId, forQuit }) {
       const result = await connect()?.stop({ lease, conversationId })
-      if (result && (result.ok ? result.data.toolClosed === true : !forQuit && isGone(result.error))) return
+      if (result?.ok && result.data.toolClosed === true) return
+      if (!forQuit && result && !result.ok && isGone(result.error)) return 'unconfirmed'
       // 没法证明已经停下，任务那边记「结果未确认」。
       throw new Error('没有确认停下')
     },
@@ -222,6 +249,7 @@ export function createHostedConversations(
         listeners.delete(listener)
         if (listeners.size > 0) return
         source?.unsubscribe()
+        turns.clear()
         source = null
       }
     },
