@@ -3,6 +3,46 @@ import assert from 'node:assert/strict'
 export default function register({ check, open }) {
   const openAgents = (scenario) => open(scenario, '.agents-page')
 
+  check('installed agent cards keep both destinations on one line with large text in a small window', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openAgents('AI智能体')
+    await page.evaluate(async () => {
+      // 预览服务器没走打包时的大字处理，按同样的规则把卡片上的小字放大 2px。
+      document.querySelector('.xm-app').dataset.largeText = 'true'
+      const sizes = [...document.querySelectorAll('.agents-card :is(b, button)')].map((node) => [node, parseFloat(getComputedStyle(node).fontSize)])
+      for (const [node, size] of sizes) if (size <= 20) node.style.fontSize = `${size + 2}px`
+      await document.fonts.ready
+    })
+    for (const name of ['Codex', 'Claude Code', 'Codex 桌面端']) {
+      const card = page.getByRole('article', { name, exact: true })
+      const bounds = await card.evaluate((item) => {
+        const rect = item.getBoundingClientRect()
+        const buttons = [...item.querySelectorAll('button')].filter((node) => ['在星芒里用', '打开原版'].includes(node.textContent))
+        return buttons.map((node) => {
+          const box = node.getBoundingClientRect()
+          const range = document.createRange()
+          range.selectNodeContents(node)
+          return { left: box.left - rect.left, right: box.right - rect.left, top: box.top, fits: box.right <= rect.right && box.bottom <= rect.bottom && node.scrollWidth <= node.clientWidth && range.getClientRects().length === 1 }
+        })
+      })
+      assert.equal(bounds.length, 2, name)
+      const [home, original] = bounds
+      assert.ok(home.fits && original.fits && home.left >= 0 && home.right < original.left && home.top === original.top, `${name} ${JSON.stringify(bounds)}`)
+    }
+    assert.ok(await page.locator('.agents-page .xm-scroll-view').evaluate((view) => view.scrollWidth <= view.clientWidth))
+  })
+
+  check('command-line details tell customers where the original tool opens', async (page) => {
+    await openAgents('AI智能体')
+    for (const name of ['Codex', 'Claude Code', 'Grok']) {
+      await page.getByRole('button', { name: `管理 ${name}`, exact: true }).click()
+      const dialog = page.getByRole('dialog', { name, exact: true })
+      await dialog.waitFor()
+      assert.match(await dialog.innerText(), /没有单独的应用图标.*终端/)
+      await page.keyboard.press('Escape')
+    }
+  })
+
   check('agents page fits every window size without sideways scrolling or squeezed cards', async (page) => {
     for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1210, height: 760 }, { width: 1440, height: 900 }, { width: 1920, height: 1080 }]) {
       await page.setViewportSize(viewport)
@@ -53,6 +93,8 @@ export default function register({ check, open }) {
     await dialog.getByRole('radio', { name: /官方账号/ }).click()
     assert.equal(await account.getAttribute('aria-checked'), 'false')
     await dialog.getByText('重新打开后生效').waitFor()
+    await dialog.getByRole('button', { name: '重新打开', exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '在终端中打开' }).waitFor()
   })
 
   check('a saved own API key is marked as the source, and replacing it starts from an empty field', async (page) => {

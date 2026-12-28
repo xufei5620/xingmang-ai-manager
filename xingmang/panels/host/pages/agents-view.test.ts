@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { AgentInstallFailureReason } from '../../../core/agents-contract'
 import type { FirstRunInstallState } from '../../../core/first-run-contract'
 import { describeInstall, readInstallView } from '../../pages/first-run/install-copy'
-import { agentLooks, blankSnapshot, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
+import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
   it('shows every tool as unread instead of checking forever when the first read fails', () => {
@@ -72,6 +72,9 @@ describe('agents page view', () => {
   it('offers the terminal only for tools that start on the home page and have one', () => {
     const tools = toAgentTools(blankSnapshot('unknown'), {}, 'windows')
     expect(tools.filter(({ canOpenInTerminal }) => canOpenInTerminal).map(({ id }) => id)).toEqual(['codex', 'claude'])
+    expect(findAgentToolId('codex')).toBe('codex')
+    expect(findAgentToolId('dsh')).toBe('deepseek')
+    expect(findAgentToolId('grok')).toBeUndefined()
   })
 
   it('only accepts tools it knows', () => {

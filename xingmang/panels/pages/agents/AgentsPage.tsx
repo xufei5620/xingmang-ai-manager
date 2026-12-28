@@ -9,7 +9,7 @@ import emptyBird from '../../assets/illustrations/empty-bird.png'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { AgentDialog } from './AgentDialog'
+import { AgentDialog, LaunchButtons } from './AgentDialog'
 import { AgentTile, MoreToolTile, ProgressBar } from './AgentParts'
 import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, isBusy, isPaused, missingToolIds } from './agents-state'
 import { moreToolCatalog } from './more-tools'
@@ -55,10 +55,10 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
     )
     case 'failed': return (
       <>
-        {status.installed && <Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button>}
+        {status.installed && <div className="agents-launch"><LaunchButtons id={tool.id} onLaunch={actions.onLaunch} /></div>}
         {status.retryLabel && <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>}
         {restarts && <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={actions.onRestartComputer}>{status.restartLabel}</Button>}
-        {(status.installed || status.retryLabel || restarts) && <span className="xm-spacer" />}
+        {(status.retryLabel || restarts) && <span className="xm-spacer" />}
         <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>
       </>
     )
@@ -72,23 +72,23 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
           : <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />}
       </>
     )
-    case 'installed': return (
-      <>
-        <Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button>
-        {status.updateVersion && <Button variant="quiet" className="agents-update" title={`更新到 ${status.updateVersion}`} onClick={() => actions.onUpdate(tool.id)}>更新</Button>}
-        <span className="xm-spacer" />
-        <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />
-      </>
-    )
+    case 'installed': return <div className="agents-launch"><LaunchButtons id={tool.id} onLaunch={actions.onLaunch} /></div>
   }
 }
 
 function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
+  const { status } = tool
   return (
     <article className="agents-card agents-command-line" data-tool={tool.id} aria-label={tool.name}>
       <div className="agents-cover" style={tool.cover && { backgroundImage: `url(${agentCovers[tool.cover]})` }}><AgentTile logo={tool.logo} size={58} /></div>
       <div className="agents-command-line-body">
-        <b>{tool.name}</b>
+        <div className="agents-card-title">
+          <b>{tool.name}</b>
+          {status.kind === 'installed' && <>
+            {status.updateVersion && <Button variant="quiet" className="agents-update" title={`更新到 ${status.updateVersion}`} onClick={() => actions.onUpdate(tool.id)}>更新</Button>}
+            <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />
+          </>}
+        </div>
         <div className="agents-actions"><CommandLineActions tool={tool} {...actions} /></div>
       </div>
     </article>
@@ -97,18 +97,19 @@ function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions
 
 function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions) {
   const { status } = tool
+  const installed = <><LaunchButtons id={tool.id} onLaunch={actions.onLaunch} /><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
   switch (status.kind) {
     case 'checking': return null
     case 'unknown': return <Button onClick={() => actions.onRecheck(tool.id)}>重新检测</Button>
     case 'waiting':
     case 'running': return <CancelButton tool={tool} onCancel={actions.onCancel} />
     case 'failed': return status.installed
-      ? <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+      ? installed
       : status.retryLabel
         ? <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
         : status.restartLabel && actions.onRestartComputer && <Button variant="primary" onClick={actions.onRestartComputer}>{status.restartLabel}</Button>
     case 'not-installed': return <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
-    case 'installed': return <><Button onClick={() => actions.onLaunch(tool.id)}>开始使用</Button><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+    case 'installed': return installed
   }
 }
 

@@ -1,6 +1,18 @@
 import { moreToolCatalog } from './more-tools'
 import type { AgentStatus, AgentTool, InstallStep, MoreTool } from './types'
 
+/** 桌面端和命令行两张卡都能回到 Codex 对话，真正发消息时由首页判断是否还要装命令行。 */
+export function agentChatProvider(id: string): string | undefined {
+  switch (id) {
+    case 'deepseek': return 'dsh'
+    case 'codex-desktop':
+    case 'codex': return 'codex'
+    case 'claude': return 'claude'
+  }
+}
+
+export const deepSeekInstalled = '已装好，没有单独的应用图标，在星芒里用'
+
 export const installSteps: ReadonlyArray<{ id: InstallStep; label: string }> = [
   { id: 'runtime', label: '准备运行环境' },
   { id: 'download', label: '下载' },

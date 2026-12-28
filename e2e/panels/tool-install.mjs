@@ -38,8 +38,10 @@ async function installFakeHost() {
     })),
   })
   let reachable = true
+  // 在同一次页面脚本里复用模块，避免断网恢复时连续两次动态导入丢掉等待中的 Promise。
+  let fakeBridge
   async function catalog() {
-    const { createFakeCatalog, createFakeProvider } = await import('/xingmang/panels/host/fake-bridge.ts')
+    const { createFakeCatalog, createFakeProvider } = await (fakeBridge ??= import('/xingmang/panels/host/fake-bridge.ts'))
     return createFakeCatalog(Object.entries(names).map(([id, displayName]) => createFakeProvider(id, {
       displayName, ...(installed[id] && reachable ? {} : { availability: reachable ? 'not-installed' : 'unavailable', models: [], permissionSupport: { supported: false } }),
     })), 'dsh')
@@ -219,9 +221,14 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.world.showAgent('deepseek', { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: true }))
     await card.getByRole('progressbar').waitFor()
     await page.evaluate(() => window.world.finish('dsh', 'DeepSeek Harness 已装好，可以开始对话'))
-    await card.getByRole('button').first().waitFor()
+    await page.getByText('DeepSeek Harness 已装好，没有单独的应用图标，在星芒里用', { exact: true }).waitFor({ timeout: 3000 })
     await shoot(page, '6-装好以后')
-    await card.getByRole('button', { name: '开始使用' }).click({ timeout: 3000 })
+    await card.getByRole('button', { name: '管理 DeepSeek Harness' }).click()
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek Harness' })
+    await dialog.getByText('已装好，没有单独的应用图标，在星芒里用', { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('button', { name: /打开原版|在终端中打开/ }).count(), 0)
+    await page.keyboard.press('Escape')
+    await card.getByRole('button', { name: '在星芒里用' }).click({ timeout: 3000 })
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [])
   }))
@@ -232,7 +239,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('menuitemradio', { name: /Codex/ }).click()
     await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor()
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByRole('button').first().click()
+    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByRole('button', { name: '在星芒里用' }).click()
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor({ timeout: 3000 })
   }))
 
@@ -357,7 +364,7 @@ export default function register({ check, open, visit }) {
     }
   }))
 
-  check('an installed Codex starts in a conversation on the home page, and the terminal stays in its details', (shared) => withHost(shared, async (page) => {
+  check('an installed Codex keeps the terminal shortcut in its details alongside home chat', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => window.world.finish('codex'))
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
     const card = page.getByRole('article', { name: 'Codex', exact: true })
@@ -369,7 +376,7 @@ export default function register({ check, open, visit }) {
       await shoot(page, `开始使用-Codex详情-${size.width}`)
     }
     await page.keyboard.press('Escape')
-    await card.getByRole('button', { name: '开始使用' }).click()
+    await card.getByRole('button', { name: '在星芒里用' }).click()
     await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor({ timeout: 3000 })
     await shoot(page, '开始使用-点完')
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [])
@@ -379,6 +386,33 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await findCut(details.locator('.agents-dialog-foot')), [])
     await details.getByRole('button', { name: '在终端中打开' }).click()
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [['launch', { toolId: 'codex' }]])
+  }))
+
+  check('agent cards launch the original tool or choose the corresponding home provider, never both', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(async () => {
+      window.world.addDesktop()
+      window.world.showAgent('codex-desktop', { kind: 'installed', version: '1.0', updateVersion: null })
+      await window.world.finish('claude')
+    })
+    for (const [id, name, provider] of [['codex-desktop', 'Codex 桌面端', 'Codex'], ['claude', 'Claude Code', 'Claude Code'], ['codex', 'Codex', 'Codex']]) {
+      if (id === 'codex') await page.evaluate(() => window.world.finish('codex'))
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      const card = page.getByRole('article', { name, exact: true })
+      await card.waitFor()
+      const before = (await calls(page)).length
+      await card.getByRole('button', { name: '打开原版', exact: true }).click({ timeout: 3000 })
+      assert.deepEqual((await calls(page)).slice(before), [['launch', { toolId: id }]])
+      await card.getByRole('button', { name: '在星芒里用' }).click()
+      await page.getByRole('button', { name: `切换 AI，当前：${provider}` }).waitFor({ timeout: 3000 })
+      const home = (await calls(page)).slice(before + 1)
+      if (id === 'codex-desktop') {
+        // 只装了桌面端，回首页后由客户决定是否装命令行，不能把桌面端当成已经装好的命令行。
+        await page.getByText('本机尚未安装 Codex').waitFor({ timeout: 3000 })
+        assert.deepEqual(home, [])
+      } else {
+        assert.deepEqual(home, [['setDefaultProvider', { providerId: id }]])
+      }
+    }
   }))
 
   check('both pages name the same step of an install and write a number only when there is one', (shared) => withHost(shared, async (page) => {

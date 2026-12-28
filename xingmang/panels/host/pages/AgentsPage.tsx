@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { AgentsDomainService, AgentToolId } from '../../../core/agents-contract'
 import type { UiResult } from '../../../core/common'
 import { AgentsPage } from '../../pages/agents/AgentsPage'
+import { agentChatProvider, deepSeekInstalled } from '../../pages/agents/agents-state'
 import { OwnKeyDialog } from '../../pages/agents/OwnKeyDialog'
 import type { UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
@@ -33,8 +34,11 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
     let pushed = false
     const unsubscribe = agents.subscribe((event) => {
       if (!current) return
-      if (event.type === 'notice') toast.current({ text: event.message })
-      else {
+      if (event.type === 'notice') {
+        // 通知没有单独的安装事件类型，只替换装好的那一句，保留主程序的其他提示。
+        const installed = event.toolId === 'deepseek' && event.tone === 'success' && event.message.includes('已装好')
+        toast.current({ text: installed ? `${agentLooks.deepseek.name} ${deepSeekInstalled}` : event.message })
+      } else {
         pushed = true
         setSnapshot(event.snapshot)
       }
@@ -75,12 +79,12 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
 
   const install = forTool((toolId) => send(agents.install({ toolIds: [toolId] })))
   const openOwnWindow = forTool((toolId) => send(agents.launch({ toolId })))
-  const start = forTool((toolId) => {
-    const { chatProviderId } = agentLooks[toolId]
-    // 首页对话里有它就在对话里用，选着别家时换成它。DeepSeek 没有自己的窗口，列表还没读到也回首页。
-    const inChat = chatProviderId !== undefined && (toolId === 'deepseek' || chatState?.providers.some(({ id }) => id === chatProviderId))
-    if (!inChat) return openOwnWindow(toolId)
-    chat?.selectProvider(chatProviderId)
+  const openInChat = forTool((toolId) => {
+    const providerId = agentChatProvider(toolId)
+    if (!providerId || !chat) return toast.current({ text: '暂时无法打开对话，请稍后重试' })
+    // 名单还没到或工具暂时不可用时，只选中，不改默认，也不改成启动外部程序。
+    const provider = chatState?.providers.find(({ id }) => id === providerId)
+    chat.selectProvider(providerId, !provider || provider.unavailable)
     navigate('home')
   })
 
@@ -119,7 +123,7 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
         onUpdate={forTool((toolId) => send(agents.update({ toolId })))}
         onReinstall={forTool((toolId) => send(agents.reinstall({ toolId })))}
         onUninstall={forTool((toolId) => send(agents.uninstall({ toolId })))}
-        onLaunch={start}
+        onLaunch={(id, destination) => destination === 'home' ? openInChat(id) : openOwnWindow(id)}
         onOpenInTerminal={openOwnWindow}
         onRestart={openOwnWindow}
         onRestartComputer={restartComputer}
