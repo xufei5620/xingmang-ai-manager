@@ -35,6 +35,21 @@ afterEach(() => {
 })
 
 describe('local chat read and reply times', () => {
+  it('binds a completion to the local turn without rewriting old rows or accepting a different turn', async () => {
+    const { store, save, open, current } = fixture()
+    await save()
+    const legacy = fs.readFileSync(current)
+    await store.appendAnswer(xm, 'chat-2', later, check, 'turn-two')
+    expect(fs.readFileSync(current + '.bak')).toEqual(legacy)
+    const snapshot = await open().read(xm)
+    expect(snapshot.get('chat-1')).toStrictEqual({ readAt: earlier })
+    expect(snapshot.get('chat-2')).toStrictEqual({ answeredAt: later, turnId: 'turn-two' })
+    expect(await store.acknowledge(xm, 'chat-2', later, later, check, row => row?.turnId === 'turn-three')).toBe(false)
+    expect(await store.acknowledge(xm, 'chat-2', later, later, check, row => row?.turnId === 'turn-two')).toBe(true)
+    expect((await open().read(xm)).get('chat-2')).toStrictEqual({ answeredAt: later, readAt: later, turnId: 'turn-two' })
+    await expect(store.appendAnswer(xm, 'chat-2', later, check, '../bad')).rejects.toThrow()
+  })
+
   it('leaves new accounts untouched and keeps sites and users separate across restarts and sign-ins', async () => {
     const { directory, store, open, current } = fixture()
     expect(await store.read(xm)).toStrictEqual(new Map())

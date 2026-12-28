@@ -780,6 +780,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     async domainsQuiesced() {
       await Promise.all([chatStopped, domains?.quiesced()])
+      await status?.drain()
     },
     activeWork() {
       const replying = chat?.getActiveTurnCount() ?? 0
@@ -791,6 +792,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
         pauseChat()
       }
       await Promise.all([chatStopped, domains?.prepareToQuit({ reason, chatStopped: chat ? chatStopped : undefined })])
+      await status?.drain()
     },
     resumeAfterAbortedQuit() {
       releaseQuitHold?.()

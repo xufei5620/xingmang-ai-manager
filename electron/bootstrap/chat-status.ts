@@ -1,25 +1,35 @@
 import { readChatToolInstallations } from '../agents/tool-facts'
-import { provider } from '../native-chat/service-conversations'
-import type { NativeChatIndexStore } from '../native-chat/service-model'
+import type { NativeChatService } from '../native-chat/service'
+import { describe, provider } from '../native-chat/service-conversations'
+import type { IndexedConversation, NativeChatIndexStore } from '../native-chat/service-model'
+import { newRoom } from '../native-chat/service-rooms'
 import { checkFields, createChatScope, reject, sameOwner, take, validId } from '../native-chat/service-scope'
 import {
-  buildChatStatus,
-  type ChatBridgeService, type ChatConversationRunState, type ChatConversationStatus,
+  buildChatStatus, hasCompletedChatAnswer,
+  type ChatBridgeService, type ChatConversationStatus, type ChatConversationSummary,
   type ChatDomainEvent, type ChatDomainService, type ChatProviderCatalogSnapshot, type ChatStatusInput,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import type { createChatReadStore } from './chat-read-store'
+import type { ChatReadTimes, createChatReadStore } from './chat-read-store'
 
 interface ChatStatusOptions {
   readonly index: Pick<NativeChatIndexStore, 'read'>
   readonly reads: ReturnType<typeof createChatReadStore>
-  readonly service: ChatDomainService
+  readonly service: ChatDomainService & Partial<Pick<NativeChatService, 'getActiveTurns'>>
   readonly currentLease: () => UiAccountLease | null
   readonly platform: NodeJS.Platform
   readonly system?: Parameters<typeof readChatToolInstallations>[0]
 }
 
-type StatusMethods = Pick<ChatBridgeService, 'getConversationStatus' | 'markConversationRead' | 'subscribe' | 'sendMessage' | 'listProviders'>
+type StatusMethods = Pick<ChatBridgeService, 'getConversationStatus' | 'markConversationRead' | 'getConversation' | 'subscribe' | 'sendMessage' | 'listProviders'>
+
+// The index and the read log are separate atomic files. If the latter missed
+// a completion, even a perfectly valid timestamp may belong to an older turn.
+function matchesTurn(record: IndexedConversation, saved: ChatReadTimes | undefined): boolean {
+  const latest = record.receipts.at(-1)
+  if (!latest) return !record.nativeSessionId || !!saved?.turnId
+  return latest.turnId === saved?.turnId
+}
 
 function validateFilter(input: ChatStatusInput): void {
   checkFields(input, ['query', 'providerId'])
@@ -34,7 +44,9 @@ function validateFilter(input: ChatStatusInput): void {
 // question awaiting an answer. Observe it even while the renderer is asleep.
 export function createChatStatus({ index, reads, service, currentLease, platform, system }: ChatStatusOptions) {
   const scope = createChatScope(currentLease)
-  const states = new Map<string, ChatConversationRunState>()
+  const states = new Map<string, Pick<ChatConversationSummary, 'runState' | 'lastStopReason'>>()
+  const pendingAnswers = new Set<Promise<void>>()
+  let readSessionId = scope.nextId()
   const occupied = new Map<string, ReturnType<typeof setTimeout>>()
   const unavailable = new Set<string>()
   const direct = new Set<string>()
@@ -70,47 +82,72 @@ export function createChatStatus({ index, reads, service, currentLease, platform
     catalog = snapshot
   }
 
+  function noteSummary(lease: UiAccountLease, summary: ChatConversationSummary): void {
+    const { owner, conversationId, runState, lastStopReason, nativeAppAccess } = summary
+    if (owner.siteId !== lease.siteId || owner.userId !== lease.userId) return
+    // Opening native history may have superseded a disconnect still in the index.
+    states.set(conversationId, { runState: summary.hasPendingRequest ? 'awaiting-answer' : runState, lastStopReason })
+    // Installation, a CLI resume command and opening the app's home screen
+    // are not evidence that this particular desktop thread can be opened.
+    if (nativeAppAccess.canOpenNativeDesktopApp && nativeAppAccess.nativeDesktopVisibility === 'visible') direct.add(conversationId)
+    else direct.delete(conversationId)
+  }
+
+  function completed(event: Extract<ChatDomainEvent, { type: 'turn-completed' }>): void {
+    // The renderer is paused before other domains and the native tool finish.
+    // Only the tool's completion can settle during that drain. Recheck the
+    // original owner at each write, even if the same user logs in again.
+    const lease = scope.getOwner()
+    if (!lease || event.sessionRevision !== lease.sessionRevision) return
+    const current = () => {
+      const live = currentLease()
+      return scope.getOwner() === lease && sameOwner(lease, live) && live?.sessionRevision === lease.sessionRevision
+    }
+    if (!current()) return
+    const { conversationId: id, turnId, message } = event
+    states.set(id, { runState: 'idle' })
+    if (message.turnId !== turnId || !hasCompletedChatAnswer(message, event.fileChanges)) {
+      notify(lease, id)
+      return
+    }
+    const saving = reads.appendAnswer(lease, id, scope.now(), () => {
+      if (!current()) reject('ACCOUNT_SWITCHED')
+    }, turnId).then(
+      () => { if (scope.isCurrent(lease)) unavailable.delete(id) },
+      () => { if (scope.isCurrent(lease)) unavailable.add(id) },
+    ).then(() => notify(lease, id))
+    pendingAnswers.add(saving)
+    void saving.finally(() => pendingAnswers.delete(saving))
+  }
+
   function observe(event: ChatDomainEvent): void {
     if (event.type === 'message-delta' || event.type === 'reasoning-delta' || event.type === 'tool-activity') return
+    if (event.type === 'turn-completed') return completed(event)
     const lease = scope.getLease()
     if (!lease || event.sessionRevision !== lease.sessionRevision) return
     if (event.type === 'providers-changed') return noteCatalog(lease, event.snapshot)
     if (event.type === 'conversation-created' || event.type === 'conversation-updated') {
-      const { owner, conversationId, runState, nativeAppAccess } = event.conversation
-      if (owner.siteId !== lease.siteId || owner.userId !== lease.userId) return
-      states.set(conversationId, event.conversation.hasPendingRequest ? 'awaiting-answer' : runState)
-      // Installation, a CLI resume command and opening the app's home screen
-      // are not evidence that this particular desktop thread can be opened.
-      if (nativeAppAccess.canOpenNativeDesktopApp && nativeAppAccess.nativeDesktopVisibility === 'visible') direct.add(conversationId)
-      else direct.delete(conversationId)
-      return
+      return noteSummary(lease, event.conversation)
     }
     if (!('conversationId' in event)) return
     const id = event.conversationId
     switch (event.type) {
       case 'turn-started':
         clearOccupied(id)
-        states.set(id, 'running')
+        states.set(id, { runState: 'running' })
         break
       case 'interactive-request-opened':
-        states.set(id, 'awaiting-answer')
+        states.set(id, { runState: 'awaiting-answer' })
         break
       case 'interactive-request-resolved':
-        states.set(id, 'running')
+        states.set(id, { runState: 'running' })
         break
       case 'turn-failed':
-        states.set(id, 'failed')
+        states.set(id, { runState: 'failed' })
         break
       case 'turn-stopped':
-        states.set(id, event.reason === 'user-stopped' ? 'idle' : 'failed')
+        states.set(id, { runState: event.reason === 'user-stopped' ? 'idle' : 'failed' })
         break
-      case 'turn-completed':
-        states.set(id, 'idle')
-        void reads.appendAnswer(lease, id, scope.now(), () => scope.check(lease)).then(
-          () => { if (scope.isCurrent(lease)) unavailable.delete(id) },
-          () => { if (scope.isCurrent(lease)) unavailable.add(id) },
-        ).then(() => notify(lease, id))
-        return
       case 'conversation-removed':
         clearOccupied(id)
         states.delete(id)
@@ -125,6 +162,16 @@ export function createChatStatus({ index, reads, service, currentLease, platform
   const unsubscribe = service.subscribe(observe)
 
   const methods: StatusMethods = {
+    getConversation(input) {
+      return scope.scoped(async lease => {
+        const previous = states.get(input.conversationId)
+        const detail = take(await service.getConversation(input))
+        scope.check(lease)
+        // A new turn may already have overtaken this history read.
+        if (states.get(detail.conversationId) === previous) noteSummary(lease, detail)
+        return detail
+      })
+    },
     getConversationStatus(input = {}) {
       return scope.scoped(async lease => {
         validateFilter(input)
@@ -133,22 +180,24 @@ export function createChatStatus({ index, reads, service, currentLease, platform
         ])
         scope.check(lease)
         const desktop = tools.find(item => item.providerId === 'codex')?.desktopInstalled === true
+        const active = new Set(service.getActiveTurns?.().map(turn => turn.conversationId))
         const records = conversations.map(record => {
-          const { conversationId: id, providerId, projectFolder, title, updatedAt, lastStopReason } = record
-          // An active marker left on disk after a crash is not a live turn.
-          const runState = states.get(id) ?? (record.activeTurnId ? 'failed' : 'idle')
+          const { conversationId: id, providerId, projectFolder, title, updatedAt } = record
+          // Use the same evidence as the conversation list for a cold room.
+          // Only an unowned reservation indicates an interrupted turn.
+          const { runState, lastStopReason } = states.get(id) ?? (
+            record.activeTurnId && !active.has(id) ? { runState: 'failed', lastStopReason: null } : describe(lease, newRoom(record))
+          )
           const busy = runState === 'awaiting-answer' || runState === 'running' || runState === 'stopping'
           const codex = providerId === 'codex' && !!record.nativeSessionId
           const nativeState: ChatConversationStatus['nativeState'] = !codex ? 'unknown'
             : occupied.has(id) ? 'open' : busy ? 'closed' : 'unknown'
           const saved = times?.get(id)
-          const readAt = saved?.readAt ?? null
-          const answeredAt = saved?.answeredAt ?? null
-          // A legacy preview might be a question. Neither its text nor the
-          // last edit time proves that a new answer arrived.
-          const unknown = !times || unavailable.has(id) || (!saved && !!record.nativeSessionId && !!record.preview)
+          const unknown = !times || unavailable.has(id) || !matchesTurn(record, saved)
+          const readAt = unknown ? null : saved?.readAt ?? null
+          const answeredAt = unknown ? null : saved?.answeredAt ?? null
           return {
-            conversationId: id, providerId, projectFolder, title, updatedAt, lastStopReason, runState,
+            conversationId: id, readSessionId, providerId, projectFolder, title, updatedAt, lastStopReason, runState,
             hasPendingRequest: runState === 'awaiting-answer', lastMessagePreview: record.preview ?? undefined,
             nativeState, canOpenInNativeApp: codex && desktop && !busy && direct.has(id),
             readAt, answeredAt, unread: unknown ? null : !!answeredAt && (!readAt || answeredAt > readAt),
@@ -159,15 +208,18 @@ export function createChatStatus({ index, reads, service, currentLease, platform
     },
     markConversationRead(input) {
       return scope.scoped(async lease => {
-        checkFields(input, ['conversationId', 'answeredAt'])
+        checkFields(input, ['conversationId', 'answeredAt', 'readSessionId'])
         const { conversationId: id, answeredAt } = input
-        if (!validId(id) || (answeredAt !== null && (typeof answeredAt !== 'string' || answeredAt.length !== 24
+        if (!validId(id) || !validId(input.readSessionId) || (answeredAt !== null && (typeof answeredAt !== 'string' || answeredAt.length !== 24
           || !Number.isFinite(Date.parse(answeredAt)) || new Date(answeredAt).toISOString() !== answeredAt))) reject('INVALID_INPUT')
+        if (input.readSessionId !== readSessionId) reject('ACCOUNT_SWITCHED')
         const { conversations } = await index.read(lease)
         scope.check(lease)
-        if (!conversations.some(record => record.conversationId === id)) reject('CONVERSATION_NOT_FOUND')
+        const record = conversations.find(item => item.conversationId === id)
+        if (!record) reject('CONVERSATION_NOT_FOUND')
         if (unavailable.has(id)) reject('CONVERSATION_READ_FAILED')
-        const marked = await reads.acknowledge(lease, id, answeredAt, scope.now(), () => scope.check(lease))
+        const marked = await reads.acknowledge(lease, id, answeredAt, scope.now(), () => scope.check(lease),
+          saved => matchesTurn(record, saved))
           .catch(() => reject('CONVERSATION_READ_FAILED'))
         if (marked) notify(lease, id)
         return { marked }
@@ -201,6 +253,7 @@ export function createChatStatus({ index, reads, service, currentLease, platform
   }
 
   function clear(): void {
+    readSessionId = scope.nextId()
     for (const id of occupied.keys()) clearOccupied(id)
     states.clear()
     unavailable.clear()
@@ -211,6 +264,7 @@ export function createChatStatus({ index, reads, service, currentLease, platform
 
   return {
     methods,
+    async drain() { await Promise.all(pendingAnswers) },
     pause: scope.pause,
     settle() { scope.settle(clear) },
     close() { unsubscribe(); scope.close(); clear() },

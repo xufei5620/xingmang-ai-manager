@@ -12,6 +12,8 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 export interface ChatReadTimes {
   readonly readAt?: string
   readonly answeredAt?: string
+  /** The local send receipt, never the tool's session ID or message text. */
+  readonly turnId?: string
 }
 
 type Owner = Pick<UiAccountLease, 'siteId' | 'userId'>
@@ -51,10 +53,11 @@ function timestamp(value: unknown): value is string {
   return Number.isFinite(time) && new Date(time).toISOString() === value
 }
 
-function times(readAt: unknown, answeredAt: unknown): ChatReadTimes {
+function times(readAt: unknown, answeredAt: unknown, turnId?: unknown): ChatReadTimes {
   if ((readAt !== undefined && !timestamp(readAt)) || (answeredAt !== undefined && !timestamp(answeredAt))
+    || (turnId !== undefined && (!validId(turnId) || answeredAt === undefined))
     || (readAt === undefined && answeredAt === undefined)) unavailable()
-  return { ...(readAt && { readAt }), ...(answeredAt && { answeredAt }) }
+  return { ...(readAt && { readAt }), ...(answeredAt && { answeredAt }), ...(turnId && { turnId }) }
 }
 
 function latest(old: ChatReadTimes | undefined): string {
@@ -67,8 +70,11 @@ function latest(old: ChatReadTimes | undefined): string {
 // corruption. It is never used to authenticate a caller or grant file access.
 function encode(owner: Owner, records: ReadonlyMap<string, ChatReadTimes>): string {
   if (records.size > maximumRows) unavailable()
-  const rows = Array.from(records, ([id, { readAt, answeredAt }]) => [id, readAt ?? null, answeredAt ?? null])
-  const payload = { version: 1, siteId: owner.siteId, userId: owner.userId, rows }
+  // Keep old rows byte-for-byte, including when verifying a version one backup.
+  const rows = Array.from(records, ([id, { readAt, answeredAt, turnId }]) =>
+    [id, readAt ?? null, answeredAt ?? null, ...(turnId ? [turnId] : [])])
+  const version = rows.some(row => row.length === 4) ? 2 : 1
+  const payload = { version, siteId: owner.siteId, userId: owner.userId, rows }
   const checksum = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
   const content = JSON.stringify({ ...payload, checksum }) + '\n'
   if (Buffer.byteLength(content) > maximumBytes) unavailable()
@@ -80,8 +86,8 @@ function decode(owner: Owner, content: string): Map<string, ChatReadTimes> {
   if (!isRecord(value) || !Array.isArray(value.rows) || value.rows.length > maximumRows) unavailable()
   const result = new Map<string, ChatReadTimes>()
   for (const row of value.rows) {
-    if (!Array.isArray(row) || row.length !== 3 || !validId(row[0]) || result.has(row[0])) unavailable()
-    result.set(row[0], times(row[1] ?? undefined, row[2] ?? undefined))
+    if (!Array.isArray(row) || (row.length !== 3 && row.length !== 4) || !validId(row[0]) || result.has(row[0])) unavailable()
+    result.set(row[0], times(row[1] ?? undefined, row[2] ?? undefined, row[3]))
   }
   // Rebuild using the expected owner and version. Unknown fields, duplicate keys
   // and copies taken from another account must not become a writable snapshot.
@@ -189,7 +195,7 @@ export function createChatReadStore(userDataDirectory: string) {
       const old = records.get(conversationId)
       const next = change(old)
       if (next === null) return false
-      if (next.readAt === old?.readAt && next.answeredAt === old?.answeredAt) return true
+      if (next.readAt === old?.readAt && next.answeredAt === old?.answeredAt && next.turnId === old?.turnId) return true
       records.set(conversationId, next)
       await commit(file, owner, previous, encode(owner, records), assertCurrent)
       return true
@@ -203,22 +209,24 @@ export function createChatReadStore(userDataDirectory: string) {
     },
     async acknowledge(
       lease: UiAccountLease, conversationId: string, answeredAt: string | null, readAt: string, check: () => void,
+      matches?: (saved: ChatReadTimes | undefined) => boolean,
     ): Promise<boolean> {
       if ((answeredAt !== null && !timestamp(answeredAt)) || !timestamp(readAt)) unavailable()
       return update(lease, conversationId, check, old => {
         // Compare inside the transaction. A reply may have finished while the page was opening.
-        if ((old?.answeredAt ?? null) !== answeredAt) return null
+        if ((old?.answeredAt ?? null) !== answeredAt || (matches && !matches(old))) return null
         const last = latest(old)
         return { ...old, readAt: readAt > last ? readAt : last }
       })
     },
-    async appendAnswer(lease: UiAccountLease, conversationId: string, now: string, check: () => void): Promise<void> {
-      if (!timestamp(now)) unavailable()
+    async appendAnswer(lease: UiAccountLease, conversationId: string, now: string, check: () => void, turnId?: string): Promise<void> {
+      if (!timestamp(now) || (turnId !== undefined && !validId(turnId))) unavailable()
       await update(lease, conversationId, check, old => {
+        if (turnId && old?.turnId === turnId) return old
         // Keep distinct completions ordered across a clock adjustment or a same-ms read.
         const last = latest(old)
         const answeredAt = now > last ? now : new Date(Date.parse(last) + 1).toISOString()
-        return times(old?.readAt, answeredAt)
+        return times(old?.readAt, answeredAt, turnId)
       })
     },
   }

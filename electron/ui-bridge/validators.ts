@@ -662,13 +662,15 @@ function validateGetConversationStatus(args: readonly unknown[]): ChatStatusInpu
 }
 
 function validateMarkConversationRead(args: readonly unknown[]): ChatMarkReadInput {
-  const { conversationId, answeredAt } = requirePlainObject(requireSingleArg(args), ['conversationId', 'answeredAt'], '对话已读参数')
+  const { conversationId, answeredAt, readSessionId } = requirePlainObject(
+    requireSingleArg(args), ['conversationId', 'answeredAt', 'readSessionId'], '对话已读参数',
+  )
   if (answeredAt !== null) {
     if (typeof answeredAt !== 'string' || answeredAt.length !== 24) fail('回答时间格式错误')
     const date = new Date(answeredAt)
     if (!Number.isFinite(date.getTime()) || date.toISOString() !== answeredAt) fail('回答时间格式错误')
   }
-  return { conversationId: requireIdentifier(conversationId, '对话标识'), answeredAt }
+  return { conversationId: requireIdentifier(conversationId, '对话标识'), answeredAt, readSessionId: requireIdentifier(readSessionId, '登录标记') }
 }
 
 function validateConversationIdOnly(args: readonly unknown[]): { readonly conversationId: string } {

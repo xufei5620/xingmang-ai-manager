@@ -130,6 +130,17 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     }
   })
 
+  it('does not mark a preview answer read without its original login', async () => {
+    const { chat } = createMockUiBackend()
+    const status = await chat.getConversationStatus({ providerId: 'codex' })
+    if (!status.ok) throw new Error(status.error.code)
+    const { conversationId, answeredAt, readSessionId } = status.data.items[0]
+    expect(readSessionId).toBeTruthy()
+    expect(await chat.markConversationRead({ conversationId, answeredAt, readSessionId: 'old-session' }))
+      .toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(await chat.markConversationRead({ conversationId, answeredAt, readSessionId })).toMatchObject({ data: { marked: true } })
+  })
+
   it('keeps preview read receipts tied to the displayed answer and account', async () => {
     let clock = '2026-12-28T01:00:00.000Z'
     const backend = createMockUiBackend({ now: () => new Date(clock), turnStepDelayMs: 1000 })
@@ -150,7 +161,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(await current()).toMatchObject({ nativeState: 'closed', answeredAt: null, unread: false })
     clock = '2026-12-28T01:01:00.000Z'
     await backend.flushTurns()
-    const first = { conversationId, answeredAt: clock }
+    const first = { conversationId, answeredAt: clock, readSessionId: (await current()).readSessionId }
     expect(await current()).toEqual({
       ...first, providerId: 'codex', nativeState: 'unknown', canOpenInNativeApp: true, readAt: null, unread: true,
     })
@@ -168,7 +179,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     backend.setPlatform('linux')
     expect(await current()).toMatchObject({ canOpenInNativeApp: false })
     backend.setSiteId('api')
-    expect(await chat.markConversationRead({ conversationId, answeredAt: clock })).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(await chat.markConversationRead({ ...first, answeredAt: clock })).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
     expect((await current()).conversationId).not.toBe(conversationId)
     expect(await current()).toMatchObject({ answeredAt: null, readAt: null, unread: false })
     expect(events).toEqual([])
@@ -179,12 +190,14 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const backend = createMockUiBackend({ now: () => new Date(createdAt) })
     const { chat } = backend
     const conversationId = 'conv-ready-claude'
-    const previous = { conversationId, answeredAt: createdAt }
     const reply = { messageId: 'm1', turnId: 't1', role: 'assistant', content: '会议摘要', createdAt, status: 'completed' } as const
     backend.mockChat.seedMessagesAndFileChanges(conversationId, [
       reply,
       { ...reply, messageId: 'm2', turnId: 't2', status: 'stopped', createdAt: '2026-12-28T09:00:00.000Z' },
     ])
+    const result = await chat.getConversationStatus({ providerId: 'claude' })
+    if (!result.ok) throw new Error(result.error.code)
+    const previous = { conversationId, answeredAt: createdAt, readSessionId: result.data.items[0].readSessionId }
     expect(await chat.markConversationRead(previous)).toMatchObject({ data: { marked: true } })
     const sent = await chat.sendMessage({ conversationId, clientRequestId: randomUUID(), text: '新一轮总结' })
     expect(sent).toMatchObject({ data: { accepted: true } })
@@ -227,7 +240,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       { conversationId: 'conv-await-permission', answeredAt: '2026-02-29T10:00:00.000Z' },
       { conversationId: 'conv-await-permission', answeredAt: null, userId: 7 },
     ]) {
-      expect(await chat.markConversationRead(input)).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+      expect(await chat.markConversationRead({ ...input, readSessionId: 'login-1' })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
     }
   })
 

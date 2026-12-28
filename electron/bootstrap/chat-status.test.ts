@@ -7,7 +7,8 @@ import { createNativeChatIndexStore } from '../native-chat/service-index'
 import type { IndexedConversation, ServiceProviderId } from '../native-chat/service-model'
 import { failure } from '../native-chat/service-scope'
 import { account, cleanUpServices, fixture as nativeFixture } from '../native-chat/service.test-support'
-import { NativeChatAdapterError } from '../native-chat/types'
+import { mapErrorToNativeChatError, NativeChatAdapterError } from '../native-chat/types'
+import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createChatReadStore } from './chat-read-store'
 import { createChatStatus } from './chat-status'
 
@@ -33,7 +34,7 @@ function record(id: number, providerId: ServiceProviderId = 'codex'): IndexedCon
   }
 }
 
-async function fixture(records: IndexedConversation[] = [record(1)]) {
+async function fixture(records: IndexedConversation[] = [record(1)], currentLease: () => UiAccountLease = () => lease) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'xm-chat-status-'))
   roots.push(directory)
   const index = createNativeChatIndexStore(directory)
@@ -48,7 +49,7 @@ async function fixture(records: IndexedConversation[] = [record(1)]) {
     },
     sendMessage: vi.fn(async () => ({ ok: false as const, error: failure('CONVERSATION_IN_USE') })),
   }
-  const open = () => createChatStatus({ index, currentLease: () => lease, service, reads, platform: 'win32' })
+  const open = () => createChatStatus({ index, currentLease, service, reads, platform: 'win32' })
   const host = open()
   return {
     open, host, index, reads, service, listeners,
@@ -71,6 +72,200 @@ function take<T>(result: UiResult<T, string>): T {
 }
 
 describe('conversation status in the main window', () => {
+  it('does not treat an old session without a preview or a bare completion as read evidence', async () => {
+    const { status, emit, host } = await fixture([{ ...record(1), preview: null }])
+    expect(take(await status()).items[0].unread).toBeNull()
+    emit({ ...completed, message: { ...message, content: '  ' } })
+    expect(take(await status()).items[0]).toMatchObject({ answeredAt: null, unread: null })
+    emit({ ...completed, message: { ...message, content: '', attachments: [
+      { attachmentId: 'file-1', name: 'answer.txt', sizeBytes: 12, kind: 'text' },
+    ] } })
+    expect(take(await status()).items[0].unread).toBe(true)
+    host.close()
+  })
+
+  it('only counts files from the completed turn and never counts its notification twice', async () => {
+    const { status, mark, emit, host } = await fixture()
+    const empty = { ...completed, message: { ...message, content: '' } }
+    const changes = {
+      turnId: 'other', complete: true, totalCount: 1,
+      items: [{ changeId: 'change-1', relativePath: 'output.txt', kind: 'added', isText: true, diffAvailable: true, outsideProjectFolder: false }],
+    } as const
+    emit({ ...empty, fileChanges: changes })
+    expect(take(await status()).items[0].answeredAt).toBeNull()
+    const answer = { ...empty, fileChanges: { ...changes, turnId: turn.turnId } }
+    emit(answer)
+    const { conversationId, answeredAt, readSessionId, unread } = take(await status()).items[0]
+    expect(unread).toBe(true)
+    expect(take(await mark({ conversationId, answeredAt, readSessionId })).marked).toBe(true)
+    emit(answer)
+    expect(take(await status()).items[0]).toMatchObject({ answeredAt, unread: false })
+    host.close()
+  })
+
+  it('rejects a receipt from an earlier login even when the identity and clock are unchanged', async () => {
+    const { status, mark, emit, host } = await fixture()
+    emit(completed)
+    const { conversationId, answeredAt, readSessionId } = take(await status()).items[0]
+    host.pause()
+    host.settle()
+    expect(await mark({ conversationId, answeredAt, readSessionId })).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    const fresh = take(await status()).items[0]
+    expect(fresh.readSessionId).not.toBe(readSessionId)
+    expect(fresh.unread).toBe(true)
+    expect(take(await mark({ conversationId, answeredAt, readSessionId: fresh.readSessionId }))).toEqual({ marked: true })
+    host.close()
+  })
+
+  it('does not apply old acknowledgements or pending writes to another site or person with the same identifiers', async () => {
+    let current: UiAccountLease = lease
+    const { index, status, mark, emit, reads, host } = await fixture([record(1)], () => current)
+    emit(completed)
+    const { readSessionId, answeredAt, conversationId } = take(await status()).items[0]
+    if (!answeredAt) throw new Error('Missing answer')
+    const original = await reads.read(lease)
+    for (const next of [{ ...lease, siteId: 'api' } as const, { ...lease, userId: 8 }]) {
+      host.pause()
+      emit({ ...completed, turnId: 'late', message: { ...message, turnId: 'late' } })
+      current = next
+      host.settle()
+      await host.drain()
+      expect(await reads.read(lease)).toEqual(original)
+      expect(await reads.read(next)).toEqual(new Map())
+      await index.update(next, draft => { draft.conversations.push(record(1)) })
+      await reads.appendAnswer(next, conversationId, answeredAt, () => {}, 't1')
+      expect(await mark({ readSessionId, conversationId, answeredAt })).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(take(await status()).items[0]).toMatchObject({ answeredAt, unread: true })
+      current = lease
+      host.settle()
+    }
+    host.close()
+  })
+
+  it.each(['codex', 'claude', 'dsh'] as const)('does not announce an empty %s completion', async provider => {
+    const f = nativeFixture({ defaultScript: { deltas: [], completionText: '' } })
+    const host = createChatStatus({
+      currentLease: () => account, service: f.chat, index: f.store, reads: createChatReadStore(f.root), platform: 'win32',
+    })
+    const id = await f.create(provider)
+    take(await f.send(id))
+    await f.idle()
+    const item = take(await host.methods.getConversationStatus()).items[0]
+    expect(item.answeredAt).toBeNull()
+    expect(item.unread).not.toBe(true)
+    host.close()
+  })
+
+  it.each(['codex', 'claude', 'dsh'] as const)('keeps confirmed %s failures with no stop reason after a restart', async provider => {
+    const f = nativeFixture({ scriptsByRequestId: {
+      first: { turnId: 'one', deltas: [], emitTurnFailed: mapErrorToNativeChatError({ code: 'SUBSCRIPTION_LIMIT' }) },
+      second: { turnId: 'two', deltas: [], emitTurnFailed: mapErrorToNativeChatError({ statusCode: 402 }) },
+    } })
+    for (const request of ['first', 'second']) {
+      const id = await f.create(provider)
+      take(await f.send(id, request))
+      await f.idle()
+      const service = f.build()
+      const summary = take(await service.listConversations()).items.find(item => item.conversationId === id)
+      expect(summary).toMatchObject({ runState: 'failed', lastStopReason: null })
+      const host = createChatStatus({
+        currentLease: () => account, service, index: f.store, reads: createChatReadStore(f.root), platform: 'win32',
+      })
+      const status = take(await host.methods.getConversationStatus())
+      expect(status.tools.find(tool => tool.providerId === provider)?.attention).toEqual({ conversationId: id, kind: 'unfinished' })
+      host.close()
+    }
+  })
+
+  it.each(['codex', 'claude', 'dsh'] as const)('clears a stale %s disconnect after reading a completed history and pinning it', async provider => {
+    const f = nativeFixture({ defaultScript: { deltas: [], emitTurnFailed: mapErrorToNativeChatError({ code: 'NETWORK_ERROR' }) } },
+      { now: () => '2025-12-31T23:59:59.000Z' })
+    const id = await f.create(provider)
+    take(await f.send(id))
+    await f.idle()
+    const service = f.build({ history: async () => ({ ok: true, data: {
+      messages: [{ ...message, turnId: 'next' }], hasEarlier: false, nextBeforeMessageId: null,
+      incomplete: false, title: null, modelId: null, updatedAt: null,
+    } }) })
+    const host = createChatStatus({
+      currentLease: () => account, service, index: f.store, reads: createChatReadStore(f.root), platform: 'win32',
+    })
+    const attention = async () => take(await host.methods.getConversationStatus()).tools.find(tool => tool.providerId === provider)?.attention
+    expect(await attention()).toEqual({ conversationId: id, kind: 'unfinished' })
+    expect(take(await host.methods.getConversation({ conversationId: id }))).toMatchObject({ runState: 'idle', lastStopReason: null })
+    expect(await attention()).toBeNull()
+    take(await service.updateConversation({ conversationId: id, pinned: true }))
+    expect(await attention()).toBeNull()
+    host.close()
+  })
+
+  it.each(['before', 'during', 'failed write'])('never reuses a read time after a second answer (%s)', async when => {
+    const f = nativeFixture({ scriptsByRequestId: {
+      first: { deltas: ['answer one'] }, second: { deltas: ['answer two'] },
+    } })
+    const reads = createChatReadStore(f.root)
+    const open = () => createChatStatus({ currentLease: () => account, service: f.chat, index: f.store, reads, platform: 'win32' })
+    const host = open()
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    const { answeredAt, readSessionId } = take(await host.methods.getConversationStatus()).items[0]
+    const old = { conversationId, answeredAt, readSessionId }
+    expect(take(await host.methods.markConversationRead(old))).toEqual({ marked: true })
+    f.chat.subscribe(event => {
+      if ((when === 'before' && event.type === 'turn-started') || (when === 'during' && event.type === 'turn-completed')) host.pause()
+    })
+    if (when === 'failed write') vi.spyOn(reads, 'appendAnswer').mockRejectedValueOnce(new Error('not writable'))
+    take(await f.send(conversationId, 'second'))
+    await f.idle()
+    expect((await f.store.read(account)).conversations[0].preview).toBe('answer two')
+    await host.drain()
+    host.close()
+    const reopened = open()
+    const latest = take(await reopened.methods.getConversationStatus()).items[0]
+    expect(latest.unread).toBe(when === 'failed write' ? null : true)
+    expect(latest.answeredAt).not.toBe(answeredAt)
+    expect(take(await reopened.methods.markConversationRead({ conversationId, answeredAt, readSessionId: latest.readSessionId })))
+      .toEqual({ marked: false })
+    if (when === 'failed write') {
+      expect(take(await reopened.methods.markConversationRead({ conversationId, answeredAt: null, readSessionId: latest.readSessionId })))
+        .toEqual({ marked: false })
+    }
+    expect(f.beginTurn).toHaveBeenCalledTimes(2)
+    reopened.close()
+  })
+
+  it('distinguishes a live preparation from an abandoned reservation before the first delta', async () => {
+    const f = nativeFixture()
+    const id = await f.create()
+    let resume!: () => void
+    let started!: () => void
+    const entered = new Promise<void>(resolve => { started = resolve })
+    const preparing = new Promise<void>(resolve => { resume = resolve })
+    f.beginTurn.mockImplementationOnce(() => { started(); return preparing })
+    const open = (service: typeof f.chat) => createChatStatus({
+      currentLease: () => account, service, index: f.store, reads: createChatReadStore(f.root), platform: 'win32',
+    })
+    const host = open(f.chat)
+    const pending = host.methods.sendMessage(f.input(id))
+    try {
+      await Promise.race([entered, pending])
+      expect(f.beginTurn).toHaveBeenCalledOnce()
+      expect(f.operations[0].getCalls().sendMessage).toHaveLength(0)
+      expect((await f.store.read(account)).conversations[0].activeTurnId).toBeTruthy()
+      expect(take(await host.methods.getConversationStatus()).tools[0].attention).toBeNull()
+      const cold = open(f.build())
+      expect(take(await cold.methods.getConversationStatus()).tools[0].attention).toEqual({ conversationId: id, kind: 'unfinished' })
+      cold.close()
+    } finally {
+      resume()
+      take(await pending)
+      await f.idle()
+      await host.drain()
+      host.close()
+    }
+  })
+
   it('follows a real service refusal and explicit retry without probing the tool or mistaking a receipt for a new turn', async () => {
     const f = nativeFixture()
     const host = createChatStatus({
@@ -84,7 +279,7 @@ describe('conversation status in the main window', () => {
       await f.idle()
       const answer = await read()
       expect(answer).toMatchObject({ unread: true, canOpenInNativeApp: false })
-      take(await host.methods.markConversationRead({ conversationId: id, answeredAt: answer.answeredAt }))
+      take(await host.methods.markConversationRead({ conversationId: id, answeredAt: answer.answeredAt, readSessionId: answer.readSessionId }))
       f.hasForwarded.mockReturnValue(false)
       f.beginTurn.mockImplementationOnce(async () => {
         f.operations.at(-1)!.setOpenError(new NativeChatAdapterError('CONVERSATION_IN_USE', 'busy'))
@@ -163,7 +358,7 @@ describe('conversation status in the main window', () => {
     const answer = take(await status()).items[0]
     expect(answer).toMatchObject({ unread: true, readAt: null })
     expect(answer.answeredAt).toBeTruthy()
-    const shown = { conversationId: answer.conversationId, answeredAt: answer.answeredAt }
+    const shown = { conversationId: answer.conversationId, answeredAt: answer.answeredAt, readSessionId: answer.readSessionId }
     expect(take(await mark(shown))).toEqual({ marked: true })
     expect(take(await status()).items[0].unread).toBe(false)
     emit({ ...completed, turnId: 't2', message: { ...message, turnId: 't2', messageId: 'm2' } })
@@ -217,8 +412,10 @@ describe('conversation status in the main window', () => {
     const { status, mark, reads, emit, host } = await fixture()
     vi.spyOn(reads, 'appendAnswer').mockRejectedValueOnce(new Error('private'))
     emit(completed)
-    expect(take(await status()).items[0].unread).toBeNull()
-    expect(await mark({ conversationId: 'chat-1', answeredAt: null })).toMatchObject({ error: { code: 'CONVERSATION_READ_FAILED' } })
+    const item = take(await status()).items[0]
+    expect(item.unread).toBeNull()
+    expect(await mark({ conversationId: 'chat-1', answeredAt: null, readSessionId: item.readSessionId }))
+      .toMatchObject({ error: { code: 'CONVERSATION_READ_FAILED' } })
     emit({ ...completed, turnId: 't2', message: { ...message, turnId: 't2' } })
     expect(take(await status()).items[0].unread).toBe(true)
     host.close()
@@ -226,13 +423,15 @@ describe('conversation status in the main window', () => {
 
   it('never invents read state or accepts missing, invalid or foreign IDs', async () => {
     const { status, mark, index, reads, host } = await fixture()
+    const { readSessionId } = take(await status()).items[0]
     const read = vi.spyOn(index, 'read')
     expect(await status({ query: 'x'.repeat(201) })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
     expect(await status({ providerId: 'other' })).toMatchObject({ error: { code: 'UNSUPPORTED' } })
-    expect(await mark({ conversationId: '../other', answeredAt: null })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
-    expect(await mark({ conversationId: 'chat-1', answeredAt: 'invalid' })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    expect(await mark({ conversationId: '../other', answeredAt: null, readSessionId })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    expect(await mark({ conversationId: 'chat-1', answeredAt: 'invalid', readSessionId })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    expect(await mark({ conversationId: 'chat-1', answeredAt: null, readSessionId: '' })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
     expect(read).not.toHaveBeenCalled()
-    expect(await mark({ conversationId: 'chat-2', answeredAt: null })).toMatchObject({ error: { code: 'CONVERSATION_NOT_FOUND' } })
+    expect(await mark({ conversationId: 'chat-2', answeredAt: null, readSessionId })).toMatchObject({ error: { code: 'CONVERSATION_NOT_FOUND' } })
     vi.spyOn(reads, 'read').mockRejectedValueOnce(new Error('private'))
     expect(take(await status()).items[0]).toMatchObject({ readAt: null, answeredAt: null, unread: null })
     host.close()
@@ -248,8 +447,8 @@ describe('conversation status in the main window', () => {
     expect(items).toHaveLength(1)
     expect(items[0]).toMatchObject({ providerId: 'codex', unread: false, answeredAt: null })
     expect(tools.map(tool => tool.providerId).sort()).toEqual(['claude', 'codex', 'dsh'])
-    const { conversationId } = items[0]
-    expect(take(await chat.markConversationRead({ conversationId, answeredAt: null }))).toEqual({ marked: true })
+    const { conversationId, readSessionId } = items[0]
+    expect(take(await chat.markConversationRead({ conversationId, answeredAt: null, readSessionId }))).toEqual({ marked: true })
     expect(take(await chat.getConversationStatus({ query: 'Demo [' })).items).toHaveLength(2)
     expect(take(await chat.getConversationStatus({ providerId: 'codex', query: 'Demo [' })).items[0].readAt).toBeTruthy()
     expect(await createMockUiBackend({ scenario: 'unauthenticated' }).chat.getConversationStatus())
