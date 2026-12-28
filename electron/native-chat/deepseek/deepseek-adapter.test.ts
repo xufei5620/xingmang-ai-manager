@@ -589,6 +589,8 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
 
   it.each([
     { context: { siteId: 'xm' }, status: 403, error: { message: '用户额度不足, 剩余额度: 0', code: 'insufficient_user_quota' }, expected: 'INSUFFICIENT_BALANCE' },
+    { context: { siteId: 'api' }, status: 403, error: { code: 'INSUFFICIENT_BALANCE', message: 'API key 额度已用完' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
+    { context: { siteId: 'xm' }, status: 403, error: { code: 'pre_consume_token_quota_failed', message: '用户额度不足, 剩余额度: 0' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'api' }, status: 403, error: { type: 'billing_error', message: 'insufficient balance' }, expected: 'INSUFFICIENT_BALANCE' },
     { context: { siteId: 'api' }, status: 200, error: { type: 'billing_error', message: 'insufficient balance' }, expected: 'INSUFFICIENT_BALANCE' },
     { context: { siteId: 'api' }, status: 200, error: { type: 'billing_error', message: 'insufficient balance' }, outcome: 'completed', expected: 'INSUFFICIENT_BALANCE' },
@@ -670,6 +672,59 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     if (error.message?.includes('no active subscription')) expect(failure.error.customerMessage).toContain('没有生效的订阅')
     if (expected !== 'INSUFFICIENT_BALANCE') expect(failure.error.customerMessage).not.toContain('充值')
     expect(JSON.stringify(failure)).not.toMatch(/private-relay-trace|private-worker-error|insufficient[_ ]|billing_error|剩余额度|API key 额度已用完|未配置订阅: test/)
+  })
+
+  it.each([
+    ['empty', '', false, 'turn-failed'],
+    ['whitespace', '  ', false, 'turn-failed'],
+    ['earlier step', '', true, 'turn-failed'],
+    ['answered', '已有回答', true, 'turn-completed'],
+  ] as const)('checks a DeepSeek success after a refusal with %s output', async (_, delta, earlierStep, expected) => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    if (earlierStep) fetchImpl.mockResolvedValueOnce(Response.json({
+      choices: [{ message: { content: null, tool_calls: [{ id: 'first', type: 'function', function: { name: 'read', arguments: '{}' } }] } }],
+    }))
+    const refusal = JSON.stringify({ error: { type: 'billing_error', message: 'insufficient balance' } })
+    fetchImpl.mockResolvedValueOnce(earlierStep
+      ? new Response(': ping\n\n: ping\n\n' + refusal, { headers: { 'content-type': 'text/event-stream' } })
+      : Response.json({ error: { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' } }, { status: 403 }))
+    const mock = createMockCodexhostHost({
+      onSend: async (input, emit) => {
+        const session = mock.calls.opens[0]!
+        const request = async () => {
+          const res = await fetch(session.baseUrl + '/chat/completions', {
+            method: 'POST', headers: { Authorization: 'Bearer ' + session.apiKey, 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'deepseek-chat', messages: [] }),
+          })
+          await res.text()
+          return res.status
+        }
+        if (earlierStep) expect(await request()).toBe(200)
+        if (delta) emit({ type: 'textDelta', sessionId: input.sessionId, channel: 'text', delta })
+        expect(await request()).toBe(earlierStep ? 200 : 403)
+        return { sessionId: input.sessionId, turnId: 'empty', outcome: 'succeeded', text: '' }
+      },
+    })
+    const userHome = makeTempDir()
+    const adapter = createDeepSeekNativeChatAdapter({
+      codexhostHost: mock.host, userHome,
+      getQuotaContext: () => ({ siteId: earlierStep ? 'api' : 'xm' }),
+      resolveRuntime: async () => ({ models: ['deepseek-chat'] }),
+      resolveUpstream: async () => ({ baseUrl: 'https://relay.invalid/v1', apiKey: 'fixture-only', fetchImpl }),
+    })
+    const guard = createNativeChatGuard(adapter, { userHome })
+    cleanups.push(() => guard.close().then(() => undefined))
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe(event => events.push(event))
+    const opened = await guard.openOrResumeSession({ projectFolder: makeTempDir(), permissionMode: 'ask', modelId: 'deepseek-chat' })
+    if (!opened.ok) throw new Error(opened.error.code)
+    await guard.sendMessage({ requestId: 'empty', nativeSessionId: opened.data.nativeSessionId, text: 'hi', permissionMode: 'ask' })
+    const terminal = () => events.filter(event => event.type === 'turn-failed' || event.type === 'turn-completed')
+    await vi.waitFor(() => expect(terminal()).toHaveLength(1))
+    expect(terminal()).toMatchObject([expected === 'turn-failed'
+      ? { type: expected, error: { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' } } : { type: expected }])
+    expect(mock.calls.sends).toHaveLength(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(earlierStep ? 2 : 1)
   })
 
   it('2681-14 & Small-5: gates loopback requests strictly to active user turns and keeps turn-completed when a trailing request fails after main text succeeded', async () => {

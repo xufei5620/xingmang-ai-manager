@@ -1402,6 +1402,24 @@ describe('attachments', () => {
     expect(sent).toHaveLength(1)
   })
 
+  it('ignores a stale retry after recovering progress, without blocking the next empty turn', async () => {
+    const { session, sent, stored } = await open()
+    stored.set('talk-2', createFakeConversation('talk-2', { messages: [
+      createFakeMessage('q1', 'turn-1', 'user', '已经做过'),
+      { ...createFakeMessage('a1', 'turn-1', 'assistant', '做了一半'), status: 'failed', hasProgress: true },
+      createFakeMessage('q2', 'turn-2', 'user', '还没开始'),
+      { ...createFakeMessage('a2', 'turn-2', 'system', '回答失败'), status: 'failed', hasProgress: false },
+    ] }))
+    session.open('talk-2')
+    await settle()
+    session.retry('talk-2', 'turn-1')
+    await settle()
+    expect(sent).toEqual([])
+    session.retry('talk-2', 'turn-2')
+    await settle()
+    expect(sent.map(input => input.text)).toEqual(['还没开始'])
+  })
+
   it('never repeats a question without the files it came with', async () => {
     const { session, sent, notes, stored, view } = await openWithPicture()
     stored.set('talk-2', createFakeConversation('talk-2', { messages: [{ ...createFakeMessage('m', 'turn-1', 'user', '看图'), attachments: [picture] }] }))

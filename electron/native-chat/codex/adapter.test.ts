@@ -1124,6 +1124,58 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
   )
 
   it.each([
+    ['queued JSON', '', '', 'turn-failed'],
+    ['queued SSE', '', '', 'turn-failed'],
+    ['HTTP 403', '', '', 'turn-failed'],
+    ['queued SSE', ' \n', '  ', 'turn-failed'],
+    ['queued JSON', '已回答', '', 'turn-completed'],
+    ['HTTP 403', '', '最终回答', 'turn-completed'],
+    ['no error', '', '', 'turn-completed'],
+  ] as const)('handles a Codex success after %s with delta %j and final message %j as %s', async (format, delta, finalMessage, expected) => {
+    const projectFolder = trackTempDir('xm-codex-empty-')
+    let hits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      hits++
+      if (format === 'HTTP 403') {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"ping"}\r\n\r\n'.repeat(2))
+      const refusal = JSON.stringify({ error: { type: 'billing_error', message: 'insufficient balance' } })
+      if (format === 'no error') res.end('data: [DONE]\n\n')
+      else res.end(format === 'queued JSON' ? refusal : `event: error\ndata: ${refusal}\n\n`)
+    })
+    const { adapter } = makeAdapterForScenario({
+      upstreamBaseUrl,
+      getQuotaContext: () => ({ siteId: format === 'HTTP 403' ? 'xm' : 'api' }),
+      scenario: {
+        hitGatewayOnTurn: true,
+        streamDeltas: delta ? [{ channel: 'text', delta }] : [],
+        finalMessage,
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((event) => events.push(event))
+    try {
+      const opened = await guard.openOrResumeSession({ projectFolder, permissionMode: 'ask' })
+      if (!opened.ok) throw new Error(opened.error.code)
+      await guard.sendMessage({ requestId: 'req-empty', nativeSessionId: opened.data.nativeSessionId, text: 'hi' })
+      const terminal = () => events.filter((event) => event.type === 'turn-completed' || event.type === 'turn-failed')
+      await vi.waitFor(() => expect(terminal()).toHaveLength(1))
+      expect(hits).toBe(1)
+      expect(terminal()).toMatchObject([expected === 'turn-failed'
+        ? { type: expected, error: { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' } }
+        : { type: expected, ...(delta || finalMessage ? { text: finalMessage || delta } : {}) }])
+      expect(JSON.stringify(events)).not.toMatch(/insufficient balance|剩余额度: 0/)
+    } finally {
+      await guard.close()
+    }
+  })
+
+  it.each([
     ['gateway', { siteId: 'xm' }, 403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, 'INSUFFICIENT_BALANCE'],
     ['gateway', { siteId: 'api' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
     ['gateway', { siteId: 'api' }, 200, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
@@ -1135,6 +1187,8 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     ['disconnect', { siteId: 'xm' }, 403, { code: 'insufficient_quota', message: '上游返回：用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'xm' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'api' }, 403, { message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'api' }, 403, { code: 'INSUFFICIENT_BALANCE', message: 'API key 额度已用完' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 403, { code: 'pre_consume_token_quota_failed', message: '用户额度不足, 剩余额度: 0' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'xm' }, 500, { code: 'insufficient_quota', message: 'quota exhausted' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'api' }, 402, { message: 'Payment Required' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'api' }, 429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, 'CHAT_KEY_LIMIT'],

@@ -75,7 +75,7 @@ export interface ClaudeLoopbackGateway {
   isClosed(): boolean
   resetObservedTurnState(): void
   getLastObservedUsage(): NativeChatTokenUsage | undefined
-  getLastObservedFailure(): ClaudeObservedFailure | undefined
+  getLastObservedFailure(scope?: 'message'): ClaudeObservedFailure | undefined
   abortActiveRequests(): void
   close(): Promise<void>
 }
@@ -715,6 +715,7 @@ export async function startClaudeLoopbackGateway(
   let turnEpoch = 0
   let lastObservedUsage: NativeChatTokenUsage | undefined
   let lastObservedFailure: ClaudeObservedFailure | undefined
+  let lastMessageFailure: ClaudeObservedFailure | undefined
   const activeControllers = new Map<number, AbortController>()
 
   const sendTurnGateRejected = (res: ServerResponse): void => {
@@ -767,6 +768,7 @@ export async function startClaudeLoopbackGateway(
     const isMessageRoute = sanitizedPath.pathname === '/v1/messages'
     if (isMessageRoute) {
       activeMessageSeq = reqSeq
+      lastMessageFailure = undefined
     } else {
       activeAuxSeq = reqSeq
     }
@@ -790,6 +792,7 @@ export async function startClaudeLoopbackGateway(
       recordedThisRequestError = true
       if (canRecordForTurn()) {
         lastObservedFailure = failure
+        if (isMessageRoute) lastMessageFailure = failure
       }
     }
 
@@ -1402,12 +1405,13 @@ export async function startClaudeLoopbackGateway(
       turnEpoch += 1
       lastObservedUsage = undefined
       lastObservedFailure = undefined
+      lastMessageFailure = undefined
     },
     getLastObservedUsage() {
       return lastObservedUsage
     },
-    getLastObservedFailure() {
-      return lastObservedFailure
+    getLastObservedFailure(scope) {
+      return scope === 'message' ? lastMessageFailure : lastObservedFailure
     },
     abortActiveRequests,
     async close() {

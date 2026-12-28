@@ -17,17 +17,24 @@ afterEach(cleanUpServices)
 const scope = buildHistoryPathScope(['/project'], '/home')
 const words = '帮我整理这段文字'
 const raw = 'private upstream detail'
-const balance = mapErrorToNativeChatError({ statusCode: 403, message: '用户额度不足, 剩余额度: 0' }, { quotaContext: { siteId: 'xm' } })
+const balance = mapErrorToNativeChatError({
+  statusCode: 403, error: { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' },
+}, { quotaContext: { siteId: 'xm' } })
+const apiBalance = mapErrorToNativeChatError({
+  statusCode: 403, error: { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' },
+}, { quotaContext: { siteId: 'api' } })
 const key = mapErrorToNativeChatError({ code: 'CHAT_KEY_LIMIT' }, { quotaContext: { siteId: 'xm', keyTail: '9Ab2' } })
 const subscription = mapErrorToNativeChatError({ code: 'SUBSCRIPTION_LIMIT' })
 const unavailable = mapErrorToNativeChatError({ statusCode: 402, message: raw })
 
-function codex(id: string, status: 'completed' | 'failed' | 'interrupted' | 'question') {
+function codex(id: string, status: 'completed' | 'failed' | 'interrupted' | 'question', progress?: 'step' | 'partial') {
   const items = [{ type: 'userMessage', id: 'u', content: [{ type: 'text', text: words }] }]
+  const work = progress === 'step' ? [{ type: 'commandExecution', id: 'step', status: 'completed' }]
+    : progress === 'partial' ? [{ type: 'agentMessage', id: 'a', text: '已经整理了前半段' }] : []
   return readCodexTurn({
     id, status: status === 'question' ? 'completed' : status, startedAt: 1_700_000_000,
     error: { message: '用户额度不足, 剩余额度: 0', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 403 } } },
-    items: status === 'completed' ? [...items, { type: 'agentMessage', id: 'a', text: '已经做完' }] : items,
+    items: status === 'completed' ? [...items, { type: 'agentMessage', id: 'a', text: '已经做完' }] : [...items, ...work],
   }, scope).messages
 }
 
@@ -45,7 +52,7 @@ function history(messages: readonly HistoryMessageRecord[]): NativeChatHistory {
 describe('verified chat failures after restarting the service', () => {
   it.each([
     ['xm', balance, 'failed', true],
-    ['api', mapErrorToNativeChatError({ statusCode: 403, message: 'Insufficient account balance' }, { quotaContext: { siteId: 'api' } }), 'failed', true],
+    ['api', apiBalance, 'failed', true],
     ['xm', unavailable, 'interrupted', true],
     ['xm', key, 'question', false],
     ['api', subscription, 'interrupted', true],
@@ -75,6 +82,46 @@ describe('verified chat failures after restarting the service', () => {
     expect(f.operations).toHaveLength(1)
   })
 
+  it.each([
+    ['xm', 'step', unavailable, false],
+    ['xm', 'partial', unavailable, true],
+    ['xm', 'step', balance, true],
+    ['api', 'partial', apiBalance, false],
+  ] as const)('keeps a recorded %s %s despite a no-progress receipt for %o', async (siteId, progress, error, forwarded) => {
+    const f = fixture({ defaultScript: { turnId: 'alpha', deltas: [], emitTurnFailed: error } })
+    if (siteId !== account.siteId) await f.switchTo({ ...account, siteId })
+    f.hasForwarded.mockReturnValue(forwarded)
+    const conversationId = await f.create()
+    const input = { ...f.input(conversationId), text: words }
+    const receipt = take(await f.chat.sendMessage(input))
+    await f.idle()
+    expect((await f.read(conversationId)).messages.at(-1)).toMatchObject({
+      failure: { code: error === unavailable ? 'MODEL_TEMPORARILY_UNAVAILABLE' : 'INSUFFICIENT_BALANCE' },
+      hasProgress: false, requestSent: forwarded,
+    })
+    await f.chat.dispose()
+    const messages = codex('alpha', 'failed', progress)
+    const again = f.build({ history: history(messages) })
+    // The completed step itself is on an older page. Even the first page must be safe to act on.
+    const opened = take(await again.getConversation({ conversationId, limit: 1 }))
+    const ending = {
+      turnId: 'alpha', status: 'failed', failure: toChatUiError(unavailable), hasProgress: true, requestSent: forwarded,
+      content: progress === 'partial' ? '已经整理了前半段' : '',
+    }
+    const summary = { runState: 'failed', lastStopReason: null, lastStopHasProgress: true, lastStopRequestSent: forwarded }
+    expect(opened.messages).toMatchObject([ending])
+    expect(opened.messages[0].stopReason).toBeUndefined()
+    expect(opened).toMatchObject(summary)
+    const earlier = take(await again.getConversation({ conversationId, beforeMessageId: opened.messages[0].messageId }))
+    expect(earlier.messages).toEqual(messages.slice(0, -1))
+    const all = take(await again.getConversation({ conversationId }))
+    expect(all.messages).toMatchObject([...messages.slice(0, -1), ending])
+    expect(all).toMatchObject(summary)
+    expect(take(await again.listConversations()).items).toMatchObject([summary])
+    expect(take(await again.sendMessage(input))).toEqual(receipt)
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
   it('keeps older failures on their own turns across pages and never marks a later success', async () => {
     const f = fixture({ scriptsByRequestId: {
       first: { turnId: 'alpha', emitTurnFailed: balance, deltas: ['已经开始处理'] },
@@ -102,6 +149,7 @@ describe('verified chat failures after restarting the service', () => {
     do {
       const page = take(await again.getConversation({ conversationId, limit: 1, beforeMessageId }))
       expect(page.lastStopReason).toBeNull()
+      expect(page).toMatchObject({ runState: 'idle', lastStopHasProgress: true, lastStopRequestSent: false })
       seen.unshift(...page.messages)
       beforeMessageId = page.historyPagination?.nextBeforeMessageId ?? undefined
     } while (beforeMessageId)
@@ -116,10 +164,11 @@ describe('verified chat failures after restarting the service', () => {
     take(await f.send(conversationId))
     await f.idle()
     await f.chat.dispose()
-    for (const messages of [codex('elsewhere', 'interrupted'), codex('alpha', 'completed')]) {
+    for (const messages of [codex('elsewhere', 'interrupted'), codex('elsewhere', 'failed', 'partial'), codex('alpha', 'completed')]) {
       const again = f.build({ history: history(messages) })
       const opened = take(await again.getConversation({ conversationId }))
       expect(opened.lastStopReason).toBeNull()
+      expect(opened.runState).toBe('idle')
       expect(opened.messages).toEqual(messages)
     }
   })
@@ -177,6 +226,30 @@ describe('verified chat failures after restarting the service', () => {
     expect(take(await ambiguous.getConversation({ conversationId })).messages.some(message => message.failure)).toBe(false)
   })
 
+  it('does not attach a wallet notice when the same question in the same second straddles two pages', async () => {
+    const now = '2026-12-28T07:38:00.000Z'
+    const f = fixture({ defaultScript: { turnId: 'adapter-only', deltas: [], emitTurnFailed: balance } }, { now: () => now })
+    const conversationId = await f.create('claude')
+    take(await f.chat.sendMessage({ ...f.input(conversationId), text: words }))
+    await f.idle()
+    await f.chat.dispose()
+    const claude = createClaudeTranscriptParser(() => scope)
+    // Each stopped turn has a question and an ending. The first question is just beyond the 200-message read.
+    for (let i = 0; i <= 100; i++) {
+      const content = i === 0 || i === 100 ? words : '其他问题'
+      claude.row({ type: 'user', uuid: 'uuid-' + i, message: { role: 'user', content }, timestamp: now })
+    }
+    const { messages } = claude.finish()
+    const again = f.build({ history: history(messages) })
+    const newest = take(await again.getConversation({ conversationId, limit: 200 }))
+    expect(newest.historyPagination?.hasEarlier).toBe(true)
+    const older = take(await again.getConversation({ conversationId, beforeMessageId: newest.messages[0].messageId }))
+    expect(older.historyPagination?.hasEarlier).toBe(false)
+    expect([...older.messages, ...newest.messages]).toEqual(messages)
+    expect(newest.lastStopReason).toBeNull()
+    expect(older.lastStopReason).toBeNull()
+  })
+
   it('never uses a recharge action inferred from a pre-index tool error', () => {
     const messages = readCodexTurn({
       id: 'old', status: 'failed', items: [], error: { message: balance.customerMessage },
@@ -204,5 +277,9 @@ describe('verified chat failures after restarting the service', () => {
       failure: { code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' }, hasProgress: false, requestSent: true,
     })
     expect(opened.lastStopReason).toBeNull()
+    const recovered = f.build({ history: history(codex('old', 'failed', 'step')) })
+    const worked = take(await recovered.getConversation({ conversationId, limit: 1 }))
+    expect(worked.messages.at(-1)).toMatchObject({ hasProgress: true, requestSent: true })
+    expect(worked).toMatchObject({ lastStopHasProgress: true, lastStopRequestSent: true, lastStopReason: null })
   })
 })

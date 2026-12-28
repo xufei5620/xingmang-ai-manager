@@ -415,7 +415,8 @@ describe('native chat runtime', () => {
   it.each([
     [new Error('请先登录账号'), 'UNAUTHENTICATED', 'sign-in'],
     [new Error('余额不足'), 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
-    [new Error(relayQuotaFailureMessages.balance), 'INSUFFICIENT_BALANCE', 'topup'],
+    [new Error(relayQuotaFailureMessages.balance), 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
+    [{ statusCode: 403, error: { code: 'insufficient_user_quota', message: '用户额度不足' } }, 'INSUFFICIENT_BALANCE', 'topup'],
     [new Error(relayQuotaFailureMessages.keyLimit), 'CHAT_KEY_LIMIT', 'configure-tool'],
     [new Error('网络 network timeout'), 'NETWORK_ERROR', 'retry'],
     [{ code: 'ENOENT' }, 'TOOL_NOT_INSTALLED', 'install-tool'],

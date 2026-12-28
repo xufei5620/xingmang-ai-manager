@@ -63,6 +63,11 @@ function describeCause(cause: StopCause): StopNotice {
     case 'TOOL_EXITED':
       return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: `${providerName} 已退出${hasProgress ? '，未完成的部分需要手动继续' : ''}`, actions: actions(resume) }
     case 'INSUFFICIENT_BALANCE':
+    case 'MODEL_TEMPORARILY_UNAVAILABLE':
+      if (hasProgress) return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: '已保留本轮进度', actions: actions('continue') }
+      if (cause.code === 'MODEL_TEMPORARILY_UNAVAILABLE') {
+        return { tone: 'warning', icon: 'box', title: '这个模型暂时用不了，换一个模型试试', actions: actions('change-model', resume) }
+      }
       return { tone: 'danger', icon: 'wallet', title: '余额不足', detail: '充值后可从当前进度继续', actions: actions('recharge') }
     case 'CHAT_KEY_LIMIT': {
       const message = cause.customerMessage ?? ''
@@ -80,8 +85,6 @@ function describeCause(cause: StopCause): StopNotice {
         : message.startsWith('订阅额度已用完') ? '订阅额度已用完' : '订阅额度暂不可用'
       return { tone: 'warning', icon: 'wallet', title, detail: '请检查订阅或调整扣费方式', actions: actions(resume) }
     }
-    case 'MODEL_TEMPORARILY_UNAVAILABLE':
-      return { tone: 'warning', icon: 'box', title: '这个模型暂时用不了，换一个模型试试', actions: actions('change-model', resume) }
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
     case 'TOOL_NOT_CONFIGURED':

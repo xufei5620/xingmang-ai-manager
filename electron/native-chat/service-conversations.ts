@@ -73,8 +73,15 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   const pending = live?.pending()
   // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
   const quota = r.receipts.at(-1)?.quota
-  const confirmed = quota && !r.activeTurnId && (room.earlier === 'unread' || room.messages.at(-1)?.failure?.code === quota.failure.code)
-  const lastStopReason = r.lastStopReason === 'insufficient-balance' && (!confirmed || quota.failure.code !== 'INSUFFICIENT_BALANCE')
+  const last = room.messages.at(-1)
+  const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true)
+  const expected = lastStopHasProgress && quota?.failure.code === 'INSUFFICIENT_BALANCE'
+    ? 'MODEL_TEMPORARILY_UNAVAILABLE' : quota?.failure.code
+  // Only the live stream and a matched receipt supply requestSent. A tool's
+  // unrelated failure may carry the same generic code after a partial answer.
+  const confirmed = quota && !r.activeTurnId && (room.earlier === 'unread'
+    || (last?.requestSent !== undefined && last.failure?.code === expected))
+  const lastStopReason = r.lastStopReason === 'insufficient-balance' && (!confirmed || expected !== 'INSUFFICIENT_BALANCE')
     ? null : r.lastStopReason
   return {
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },
@@ -86,7 +93,7 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
     pinned: r.pinned, ...(r.preview ? { lastMessagePreview: r.preview } : {}),
     runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed ? 'failed' : 'idle',
-    lastStopReason, lastStopHasProgress: r.lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
+    lastStopReason, lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
     nativeAppAccess: {
       canForkToCli: false, canOpenNativeDesktopApp: false, storageDirectoryKind: 'unverified',
       nativeDesktopVisibility: 'unverified', nativeCliResumeVisibility: 'unverified',

@@ -180,7 +180,9 @@ describe('claude loopback-gateway', () => {
   })
 
   it.each([
-    [403, { message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm' }, 'INSUFFICIENT_BALANCE'],
+    [403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm' }, 'INSUFFICIENT_BALANCE'],
+    [403, { message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm', hasBalance: true }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     [403, { message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm', hasBalance: true }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     [403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅' }, { siteId: 'xm' }, 'SUBSCRIPTION_LIMIT'],
     [429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, { siteId: 'api' }, 'CHAT_KEY_LIMIT'],
@@ -191,6 +193,29 @@ describe('claude loopback-gateway', () => {
   ] as const)('classifies HTTP %i quota failure %j for %j as %s', (status, error, context, code) => {
     const failure = classifyUpstreamError(status, { error }, '', [], context)
     expect(failure).toMatchObject({ code, statusCode: status, retryable: code === 'MODEL_TEMPORARILY_UNAVAILABLE' })
+  })
+
+  it('keeps a message refusal separate from auxiliary requests and forgets it on a later successful message', async () => {
+    const turnGate = createLoopbackTurnGate()
+    turnGate.openTurn('empty-result')
+    const rejected = () => Response.json({ error: { type: 'billing_error', message: 'insufficient balance' } }, { status: 403 })
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(rejected()).mockResolvedValueOnce(rejected()).mockResolvedValueOnce(Response.json({ content: [] }))
+    const gateway = await startClaudeLoopbackGateway({
+      turnGate, fetchImpl, allowLoopbackUpstream: true,
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'fixture-only' }),
+      getQuotaContext: () => ({ siteId: 'api' }),
+    })
+    cleanups.push(() => gateway.close())
+    for (const [route, status, failed] of [['count_tokens', 403, false], ['', 403, true], ['', 200, false]] as const) {
+      const response = await fetch(gateway.baseUrl + '/v1/messages' + (route ? '/' + route : ''), {
+        method: 'POST', headers: { Authorization: 'Bearer ' + gateway.token, 'content-type': 'application/json' }, body: '{}',
+      })
+      await response.text()
+      expect(response.status).toBe(status)
+      expect(gateway.getLastObservedFailure('message')?.code).toBe(failed ? 'INSUFFICIENT_BALANCE' : undefined)
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
   })
 
   it('classifies Sub2API 403 billing_error, non-auth 403 guard blocks, 404 model unavailable, 413/context_length_exceeded, and SSE inline errors accurately', async () => {

@@ -59,6 +59,16 @@ describe('why an answer stopped', () => {
     expect(describeRecharged('$1.00', true).actions[0]?.id).toBe('continue')
   })
 
+  it('only offers to continue when a recovered quota failure already has work to keep', () => {
+    for (const cause of [
+      { code: 'MODEL_TEMPORARILY_UNAVAILABLE' }, { code: 'INSUFFICIENT_BALANCE' }, { reason: 'insufficient-balance' },
+    ] as const) {
+      const notice = describeStop({ ...cause, hasProgress: true, requestSent: true, providerName: 'Codex' })
+      expect(notice.actions.map(action => action.label)).toEqual(['继续'])
+      expect(JSON.stringify(notice)).not.toMatch(/余额不足|充值|重试|换一个模型/)
+    }
+  })
+
   it('never offers to resend when it is unknown whether the message arrived', () => {
     expect(buttons('SEND_UNCONFIRMED', false)).toEqual([])
     expect(buttons('SEND_UNCONFIRMED', true)).toEqual([])
@@ -69,7 +79,7 @@ describe('why an answer stopped', () => {
   })
 
   it('goes by the stop reason when there is no error code', () => {
-    expect(describeStop({ reason: 'insufficient-balance', hasProgress: true, providerName: 'Codex' }).title).toBe('余额不足')
+    expect(describeStop({ reason: 'insufficient-balance', hasProgress: false, providerName: 'Codex' }).title).toBe('余额不足')
     expect(describeStop({ reason: 'tool-exited', hasProgress: true, providerName: 'Codex' }).detail).toBe('Codex 已退出，未完成的部分需要手动继续')
   })
 

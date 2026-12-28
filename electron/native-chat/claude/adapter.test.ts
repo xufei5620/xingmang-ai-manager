@@ -561,6 +561,8 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     const billing = { type: 'billing_error', message: 'insufficient balance' }
     for (const [site, status, error, code, actionHint] of [
       ['api', 403, billing, 'INSUFFICIENT_BALANCE', 'topup'],
+      ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'API key 额度已用完' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
+      ['xm', 403, { code: 'pre_consume_token_quota_failed', message: '用户额度不足, 剩余额度: 0' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['xm', 403, billing, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['api', 429, { code: 'insufficient_quota', message: 'API key 额度已用完 private-detail' }, 'CHAT_KEY_LIMIT', 'configure-tool'],
       ['xm', 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅 private-detail' }, 'SUBSCRIPTION_LIMIT', 'choose-other-payment'],
@@ -582,7 +584,45 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       if (error.message.includes('no active subscription')) expect(last.error.customerMessage).toContain('没有生效的订阅')
     }
     expect(JSON.stringify(events)).not.toMatch(/insufficient balance|private-detail/)
-    expect(fetchImpl).toHaveBeenCalledTimes(8)
+    expect(fetchImpl).toHaveBeenCalledTimes(10)
+  })
+
+  it('checks an empty Claude success against the refused message but keeps a real answer', async () => {
+    const sb = makeSandbox()
+    const clients = vi.spyOn(streamClient, 'spawnClaudeStreamClient')
+    cleanups.push(() => { clients.mockRestore() })
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      error: { type: 'billing_error', message: 'insufficient balance' },
+    }, { status: 403 }))
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'fake-credential' }),
+      getQuotaContext: () => ({ siteId: 'api' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: { ...process.env, HOME: sb.homeDir, USERPROFILE: sb.homeDir, CLAUDE_CONFIG_DIR: sb.claudeConfigDir },
+      fetchImpl,
+    })
+    cleanups.push(() => adapter.close({ reason: 'shutdown' }).then(() => undefined))
+    const events: NativeChatAdapterEvent[] = []
+    adapter.subscribe(event => events.push(event))
+    const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    const callbacks = clients.mock.calls.at(-1)?.[0].callbacks
+    const onFrame = callbacks?.onFrame
+    if (!callbacks || !onFrame) throw new Error('missing Claude frame handler')
+    for (const result of ['已回答', '  ']) {
+      // Keep the real loopback refusal and vary only the CLI's terminal frame.
+      callbacks.onFrame = frame => onFrame(frame.type === 'result'
+        ? { type: 'result', subtype: 'success', is_error: false, result, session_id: frame.session_id } : frame)
+      const requestId = result.trim() ? 'answered' : 'empty'
+      await adapter.sendMessage({ nativeSessionId, requestId, permissionMode: 'ask', text: 'hi' })
+      await vi.waitFor(() => expect(events.filter(event =>
+        (event.type === 'turn-failed' || event.type === 'turn-completed') && event.requestId === requestId)).toHaveLength(1))
+      expect(events.at(-1)).toMatchObject(result.trim()
+        ? { type: 'turn-completed', requestId, text: result }
+        : { type: 'turn-failed', requestId, error: { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' } })
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
 
   it('isolates subagent frames, filters quiet <synthetic>, maps <synthetic> errors safely without leaking secrets, and supports single-turn exclusivity', async () => {
@@ -2141,7 +2181,7 @@ rl.on('line', async (line) => {
       gateways.mockRestore()
       clients.mockRestore()
     })
-    const raw = 'private-upstream-detail'
+    const raw = 'private-control-detail'
     const fetchImpl = vi.fn<typeof fetch>()
     const adapter = createClaudeNativeChatAdapter({
       resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'sk-ant-fake' }),
@@ -2167,7 +2207,8 @@ rl.on('line', async (line) => {
       ['TIMEOUT', 'NETWORK_ERROR', 'retry'],
       ['PROCESS_EXITED', 'TOOL_EXITED', 'continue'],
       ['STDIN_CLOSED', 'TOOL_EXITED', 'continue'],
-      ['INSUFFICIENT_BALANCE', 'INSUFFICIENT_BALANCE', 'topup'],
+      ['INSUFFICIENT_BALANCE', 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
+      [403, 'INSUFFICIENT_BALANCE', 'topup', 'Insufficient account balance'],
       [408, 'NETWORK_ERROR', 'retry'],
       [402, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       [429, 'CHAT_KEY_LIMIT', 'configure-tool', 'API key 额度已用完'],
@@ -2176,7 +2217,10 @@ rl.on('line', async (line) => {
     ] as const) {
       const generation = gate.getGeneration()
       if (typeof reason === 'number') {
-        fetchImpl.mockResolvedValueOnce(Response.json({ error: { message: detail + raw } }, { status: reason }))
+        const error = code === 'INSUFFICIENT_BALANCE'
+          ? { code: 'INSUFFICIENT_BALANCE', message: detail }
+          : { message: detail + raw }
+        fetchImpl.mockResolvedValueOnce(Response.json({ error }, { status: reason }))
       } else {
         setModel.mockRejectedValueOnce(new streamClient.ClaudeControlRequestError(raw, reason))
       }
@@ -2197,6 +2241,6 @@ rl.on('line', async (line) => {
       expect(gateway.getLastObservedFailure()).toBeUndefined()
       expect(sendUserMessage).not.toHaveBeenCalled()
     }
-    expect(fetchImpl).toHaveBeenCalledTimes(5)
+    expect(fetchImpl).toHaveBeenCalledTimes(6)
   })
 })

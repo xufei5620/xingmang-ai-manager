@@ -2377,10 +2377,14 @@ export function createClaudeNativeChatAdapter(
         ...(observedContextWindow !== null ? { contextWindowTokens: observedContextWindow } : {}),
       })
 
-      const gatewayFailure = session.gateway.getLastObservedFailure()
       const isError = frame.is_error === true || Boolean(turn.pendingSyntheticError && !frame.result)
+      // A refused message can still end in a blank success frame. A failed
+      // auxiliary request (e.g. count_tokens) cannot disprove a successful turn.
+      const gatewayFailure = session.gateway.getLastObservedFailure(isError ? undefined : 'message')
+      const emptyAfterRejection = gatewayFailure && !turn.stopping && !turn.accumulatedText.trim()
+        && !(typeof frame.result === 'string' && frame.result.trim())
 
-      if (isError) {
+      if (isError || emptyAfterRejection) {
         if (gatewayFailure) {
           settleTurnFailed(
             session,

@@ -1777,7 +1777,11 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       if (turn.stopped) clearStreamBuffers(turn.streamBuffers)
       else flushTurnStreamBuffers(session, turn, turnId)
 
-      if (status === 'failed') {
+      // Codex 有时把网关拒绝收成空白的成功。只在本轮没有回答时采信网关，保留已返回的正文和用户中断。
+      const emptyAfterRejection = status === 'completed' && !turn.stopped
+        && session.gateway.getLastUpstreamError() !== undefined
+        && !turn.finalAnswer?.trim() && !turn.accumulatedText.trim()
+      if (status === 'failed' || emptyAfterRejection) {
         turn.settled = true
         if (session.activeTurn === turn) {
           session.activeTurn = null

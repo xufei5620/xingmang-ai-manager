@@ -493,7 +493,7 @@ export function createDeepSeekNativeChatAdapter(
       }
       case 'textDelta': {
         if (!turn || turn.stopped || turn.settled) return
-        if (event.channel !== 'reasoning' && event.delta.length > 0) {
+        if (event.channel !== 'reasoning' && event.delta.trim()) {
           turn.receivedAssistantText = true
         }
         emitEvent({
@@ -1039,10 +1039,9 @@ export function createDeepSeekNativeChatAdapter(
       if (session.closing || session.disconnected || turn.stopped) return
 
       const upstreamErr = session.gateway.getLastUpstreamError()
-      const hasMainOutput =
-        Boolean(sendResult.text?.trim())
-        || turn.receivedAssistantText
-        || session.gateway.hasSucceededRequestInTurn()
+      // A successful request for an earlier step is not itself an answer.
+      // Keep actual text even if the tool made a trailing request that failed.
+      const hasMainOutput = Boolean(sendResult.text?.trim()) || turn.receivedAssistantText
       if (sendResult.outcome === 'failed' || (upstreamErr && !hasMainOutput)) {
         emitEvent({
           type: 'turn-failed',

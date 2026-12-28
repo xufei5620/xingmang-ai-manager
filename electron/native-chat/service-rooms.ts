@@ -6,7 +6,7 @@ import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './histor
 import type { ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { quotaFingerprint, settleStaleTurn } from './service-receipts'
-import { reject, ServiceFault, type ChatScope } from './service-scope'
+import { failure, reject, ServiceFault, type ChatScope } from './service-scope'
 import type { NativeChatStream } from './service-stream'
 import { removeSkillLine } from './skill-names'
 import { restoreQuotaFailure, toChatUiError, type NativeChatResult } from './types'
@@ -67,7 +67,9 @@ function withSkills(messages: readonly ChatMessageRecord[], turns: readonly Chat
 }
 
 /** Codex records the real turn ID. Claude and DeepSeek generate another one for history. */
-function withQuotaFailures(messages: readonly ChatMessageRecord[], record: IndexedConversation): readonly ChatMessageRecord[] {
+function withQuotaFailures(
+  messages: readonly ChatMessageRecord[], record: IndexedConversation, from?: string, until?: string,
+): readonly ChatMessageRecord[] {
   const receipts = record.receipts.flatMap(({ quota, turnId }) => quota ? [{ quota, turnId }] : [])
   if (!receipts.length || !messages.length) return messages
   const last = new Map<string, number>()
@@ -91,16 +93,24 @@ function withQuotaFailures(messages: readonly ChatMessageRecord[], record: Index
       : targets.get(match.question)?.filter(({ createdAt }) => createdAt >= match.startedAt && createdAt <= match.endedAt)
     if (candidates?.length !== 1) continue
     const { turnId } = candidates[0]
-    matched.set(turnId, matched.has(turnId) ? null : receipt)
+    // A page boundary inside the dispatch window can hide another identical question.
+    // A native turn ID, unlike a question, is independent of the page it was read on.
+    const split = 'question' in match && ((from && from >= match.startedAt) || (until && until <= match.endedAt))
+    matched.set(turnId, split || matched.has(turnId) ? null : receipt)
   }
   return messages.flatMap((message, index): ChatMessageRecord[] => {
     const receipt = matched.get(message.turnId)
     if (!receipt || index !== last.get(message.turnId)) return [message]
-    const restored = restoreQuotaFailure(receipt.quota.failure)
-    if (!restored) return [message]
-    const { hasProgress, requestSent } = receipt.quota
+    const stored = restoreQuotaFailure(receipt.quota.failure)
+    if (!stored) return [message]
+    // The transcript marks the ending before pagination. Work seen there may
+    // never have reached the live stream. A later refusal cannot undo it.
+    const { requestSent } = receipt.quota
+    const hasProgress = receipt.quota.hasProgress || message.hasProgress === true
+    const restored = hasProgress && stored.code === 'INSUFFICIENT_BALANCE'
+      ? failure('MODEL_TEMPORARILY_UNAVAILABLE') : toChatUiError(stored)
     const end = {
-      status: 'failed' as const, failure: toChatUiError(restored), hasProgress, requestSent,
+      status: 'failed' as const, failure: restored, hasProgress, requestSent,
       stopReason: restored.code === 'INSUFFICIENT_BALANCE' ? 'insufficient-balance' as const : undefined,
     }
     // A provider may have saved just the question. Give the notice its own
@@ -180,7 +190,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     if (!reason && (!record.lastStopRequestSent || record.receipts.at(-1)?.quota)) return [...messages]
     return messages.map(message => message.turnId !== turnId || (message.status !== 'stopped' && message.status !== 'failed') ? message : {
       ...message, ...(reason && !message.stopReason && { stopReason: reason }),
-      hasProgress: record.lastStopHasProgress, requestSent: record.lastStopRequestSent,
+      hasProgress: message.hasProgress || record.lastStopHasProgress, requestSent: record.lastStopRequestSent,
     })
   }
 
@@ -221,7 +231,8 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const boundary = older.at(-1)?.turnId
     while (boundary && room.messages[overlap]?.turnId === boundary) overlap++
     const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
-    room.messages.splice(0, overlap, ...withNotes(withQuotaFailures(joined, current), notes))
+    const explained = withQuotaFailures(joined, current, from, room.messages[overlap]?.createdAt)
+    room.messages.splice(0, overlap, ...withNotes(explained, notes))
     room.anchor = page.nextBeforeMessageId
     room.earlier = page.hasEarlier && page.nextBeforeMessageId ? 'more' : 'none'
   }
