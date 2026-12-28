@@ -510,6 +510,23 @@ describe('SignedOutShell', () => {
     expect(activeElementStub.current).toBe(dialogClose)
   })
 
+  it('keeps the recovery action next to the copyable reauthentication code', () => {
+    hookHarness.portalInline = true
+    const html = renderToStaticMarkup(
+      <OverlayRootContext.Provider value={{} as HTMLElement}>
+        <ReloginDialog
+          name="Alex" accountLabel="alex@example.com"
+          error="登录失败" problemCode="P05-app-net" errorAction={{ label: '重新打开星芒', onSelect: doNothing }}
+          onSubmit={doNothing} onForgotPassword={doNothing} onSwitchAccount={doNothing}
+        />
+      </OverlayRootContext.Provider>,
+    )
+    expect(html).toContain('登录失败')
+    expect(html).toContain('重新打开星芒')
+    expect(html).toContain('P05-app-net')
+    expect(html).toContain('aria-label="复制问题编号"')
+  })
+
   it('keeps ReloginDialog and Dialog rendering intact inside OverlayRootContext', () => {
     hookHarness.portalInline = true
     const fakeRoot = {} as unknown as HTMLElement

@@ -45,6 +45,8 @@ export type UiSettingKey = keyof UiSettings
 
 export interface UiSettingsSnapshot {
   readonly settings: UiSettings
+  /** 仅 false 表示需要首次说明问题自查上报。旧版没有这一项，不显示。 */
+  readonly problemReportingNoticeShown?: boolean
   /** 这台电脑上改不了的几项，不显示。 */
   readonly unavailable: ReadonlyArray<UiSettingKey>
   /** 改了要重开软件才生效、现在还没生效的几项。 */
@@ -63,7 +65,10 @@ export interface UiSettingsChangedEvent {
   readonly snapshot: UiSettingsSnapshot
 }
 
-export type UiUpdateSettingsInput = Partial<UiSettings>
+/** 告知记录只能单独写，不能夹在普通设置里一起改。 */
+export type UiUpdateSettingsInput =
+  | (Partial<UiSettings> & { readonly problemReportingNoticeShown?: never })
+  | ({ readonly problemReportingNoticeShown: true } & Partial<Record<UiSettingKey, never>>)
 
 export type UiChooseWorkFolderResult =
   | { readonly status: 'cancelled' }

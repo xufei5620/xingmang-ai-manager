@@ -44,11 +44,27 @@ function drawControl(state: DesktopControlState): string {
 
 const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
 
-function drawData(change: { onReadLicenses?: () => Promise<{ ok: true; text: string }>; initialDialog?: DataDialog }): string {
-  return renderToStaticMarkup(<DataPage {...change} storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
+function drawData(change: { onReadLicenses?: () => Promise<{ ok: true; text: string }>; initialDialog?: DataDialog; usageUnavailable?: boolean; shareUsageStatistics?: boolean; sendErrorReports?: boolean }): string {
+  return renderToStaticMarkup(<DataPage storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} {...change} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
 }
 
 describe('settings pages', () => {
+  it('explains which two existing switches control automatic problem reports', () => {
+    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true })
+    expect(html).toContain('两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。')
+    expect(html).toContain('不含账号、对话和文件')
+    expect(html.match(/role="switch"/g)).toHaveLength(2)
+    expect(drawData({ sendErrorReports: true })).toContain('问题自动上报已关闭')
+    expect(drawData({ shareUsageStatistics: true })).toContain('问题自动上报已关闭')
+  })
+
+  it('does not treat an unavailable usage preference as a working on switch', () => {
+    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true, usageUnavailable: true })
+    expect(html).toContain('暂时读不到匿名使用统计设置')
+    expect(html).not.toContain('aria-label="匿名使用统计"')
+    expect(html).toContain('aria-label="自动发送错误报告"')
+  })
+
   it('offers the open source licenses only when they can be read, and never through a dead dialog', () => {
     expect(drawData({ initialDialog: 'licenses' })).not.toContain('开源许可')
     expect(drawData({ onReadLicenses: async () => ({ ok: true, text: '' }) })).toContain('查看开源许可')

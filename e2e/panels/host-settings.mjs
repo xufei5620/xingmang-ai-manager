@@ -40,10 +40,12 @@ function installFakeBridge() {
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
   let snapshot = {
+    problemReportingNoticeShown: setup.problemReportingNoticeShown,
     settings: {
       theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
       launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
       route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
+      ...setup.privacy,
     },
     unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: '',
   }
@@ -88,6 +90,7 @@ function installFakeBridge() {
       }),
       switchSavedAccount: record('switchAccount', async () => setup.keychainRefused ? keychainRefused : ok({ switched: true })),
       login: record('login', async () => {
+        if (setup.loginProblem) return { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '登录失败', problemCode: 'P05-app-net', retryable: true } }
         if (setup.keychainRefused) return keychainRefused
         if (!signedOut) return ok({ status: 'needs-two-factor' })
         signedOut = false
@@ -179,6 +182,10 @@ function installFakeBridge() {
           updateSettings: record('updateSettings', async (input) => {
             await new Promise((resolve) => setTimeout(resolve, 60))
             if (setup.saveFails) return fail('SAVE_FAILED', '设置未能保存，请稍后重试。')
+            if (input.problemReportingNoticeShown === true) {
+              setSnapshot({ ...snapshot, problemReportingNoticeShown: true })
+              return ok(snapshot)
+            }
             setSnapshot({ ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: 'hardwareAcceleration' in input && !input.hardwareAcceleration ? ['hardwareAcceleration'] : [] })
             return ok(snapshot)
           }),
@@ -666,6 +673,114 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '删除', exact: true }).click()
     await settings(page).getByText('暂未删除').waitFor()
     assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
+  })
+
+  const problemNotice = (page) => page.getByRole('region', { name: '问题报告说明' })
+
+  for (const signedOut of [true, false]) {
+    check(`problem reporting is explained once ${signedOut ? 'on the sign-in screen' : 'after restoring a session'}`, async (page) => {
+      await page.setViewportSize({ width: 960, height: 560 })
+      await openHost(page, { signedOut, problemReportingNoticeShown: false })
+      const notice = problemNotice(page)
+      await notice.getByText('出错时，星芒会自动告诉我们是哪一步没成、用的什么版本和系统，不含账号、对话和文件。可以在「设置 › 数据隐私」里关掉。').waitFor()
+      assert.deepEqual(await called(page, 'updateSettings'), [])
+      assert.equal(await notice.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight), true)
+      if (signedOut) {
+        const login = await page.locator('.login-panel').boundingBox()
+        const info = await notice.boundingBox()
+        assert.ok(info.x + info.width <= login.x, '首次说明不能遮住登录表单和底部操作')
+      }
+      await notice.getByRole('button', { name: '知道了' }).click()
+      await notice.waitFor({ state: 'detached' })
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+      await openHost(page, { signedOut, problemReportingNoticeShown: true })
+      assert.equal(await problemNotice(page).count(), 0)
+      assert.deepEqual(await called(page, 'updateSettings'), [])
+    })
+  }
+
+  check('problem reporting waits for readable preferences and never restores a disabled switch', async (page) => {
+    await openHost(page, { problemReportingNoticeShown: false, unavailable: ['shareUsageStatistics'] })
+    const notify = (settings, shown = false) => page.evaluate(async ({ settings, shown }) => {
+      const result = await window.xingmangUi.domains.forSession(null).settings.getSettings()
+      window.fakeHost.emit('settings', {
+        type: 'settings-changed',
+        snapshot: { ...result.data, settings: { ...result.data.settings, ...settings }, unavailable: [], problemReportingNoticeShown: shown },
+      })
+    }, { settings, shown })
+    const notice = problemNotice(page)
+    assert.equal(await notice.count(), 0)
+    await notify({})
+    await notice.waitFor()
+    await notify({ shareUsageStatistics: false })
+    await notice.waitFor({ state: 'detached' })
+    await notify({})
+    await notice.waitFor()
+    await notify({ sendErrorReports: false })
+    await notice.waitFor({ state: 'detached' })
+    await notify({}, true)
+    assert.equal(await notice.count(), 0)
+    assert.deepEqual(await called(page, 'updateSettings'), [])
+  })
+
+  check('problem reporting can be dismissed after a failed save without changing privacy choices', async (page) => {
+    await openHost(page, { problemReportingNoticeShown: false, saveFails: true })
+    const notice = problemNotice(page)
+    await notice.getByRole('button', { name: '知道了' }).click()
+    await notice.waitFor({ state: 'detached' })
+    await page.evaluate(async () => {
+      const result = await window.xingmangUi.domains.forSession(null).settings.getSettings()
+      window.fakeHost.emit('settings', { type: 'settings-changed', snapshot: result.data })
+    })
+    assert.equal(await notice.count(), 0)
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+    await openHost(page, { problemReportingNoticeShown: false })
+    await problemNotice(page).waitFor()
+  })
+
+  check('problem reporting keeps old opt-outs and responds to either privacy switch', async (page) => {
+    await openSettings(page, { problemReportingNoticeShown: false, privacy: { sendErrorReports: false } }, '数据隐私')
+    const privacy = settings(page)
+    await privacy.getByText('问题自动上报已关闭').waitFor()
+    assert.equal(await problemNotice(page).count(), 0)
+    const errors = privacy.getByRole('switch', { name: '自动发送错误报告' })
+    const usage = privacy.getByRole('switch', { name: '匿名使用统计' })
+    assert.equal(await errors.getAttribute('aria-checked'), 'false')
+    await errors.click()
+    await privacy.getByText('问题自动上报', { exact: true }).waitFor()
+    // 开关先改变画面，写完才通知外壳。弹窗还在时说明隐藏着，不能把“看不见”当作已经移除。
+    const reminder = page.locator('.xm-problem-notice')
+    await reminder.waitFor({ state: 'attached' })
+    assert.equal(await reminder.isVisible(), false)
+    await usage.click()
+    await privacy.getByText('问题自动上报已关闭').waitFor()
+    await privacy.getByRole('button', { name: '关闭', exact: true }).click()
+    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.shareUsageStatistics)
+    await reminder.waitFor({ state: 'detached' })
+    assert.equal(await problemNotice(page).count(), 0)
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: true }], [{ shareUsageStatistics: false }]])
+  })
+
+  check('a sign-in problem copies its short code and offers a manual fallback', async (page) => {
+    await openHost(page, { signedOut: true, loginProblem: true })
+    await page.evaluate(() => {
+      window.copiedCodes = []
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: async (text) => {
+          window.copiedCodes.push(text)
+          if (window.copiedCodes.length === 1) throw new Error('clipboard unavailable')
+        },
+      } })
+    })
+    await page.locator('.login-submit').click()
+    const copy = page.getByRole('button', { name: '复制问题编号' })
+    await copy.click()
+    await page.getByText('复制失败，请手动复制').waitFor()
+    assert.equal(await copy.innerText(), 'P05-app-net')
+    await copy.press('Enter')
+    await page.getByText('已复制', { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.copiedCodes), ['P05-app-net', 'P05-app-net'])
+    assert.equal((await called(page, 'login')).length, 1)
   })
 
   check('duplicate copies in the media folder are only removed after the customer agreed', async (page) => {

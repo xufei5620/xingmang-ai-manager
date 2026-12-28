@@ -44,6 +44,17 @@ describe('data transfer file', () => {
     }
   })
 
+  it('does not transfer or import the problem reporting notice from another computer', () => {
+    const raw = buildDataTransferFile(settings({ problemReportingNoticeShown: true }), { conversations: [] }, new Date())
+    expect(raw).not.toContain('problemReportingNoticeShown')
+    const incoming = { theme: 'dark', problemReportingNoticeShown: true } as const
+    const parsed = parseDataTransferFile(JSON.stringify({ ...JSON.parse(raw), settings: incoming }))
+    expect(parsed.settings).toEqual({ theme: 'dark' })
+    const plan = planPortableSettingsImport(settings(), incoming)
+    expect(plan.settings).toEqual({ version: 2, theme: 'dark' })
+    expect(plan.conflictingSettings).toEqual({ version: 2 })
+  })
+
   it('refuses to write a file larger than the import limit', () => {
     const conversations = [{ text: 'x'.repeat(MAX_DATA_TRANSFER_BYTES) }]
     expect(() => buildDataTransferFile(settings(), { conversations }, new Date())).toThrow('64 MB')

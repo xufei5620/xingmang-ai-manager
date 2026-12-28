@@ -192,6 +192,7 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
         // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
         failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : installFailures[state.failureKind ?? 'unknown'],
         percent,
+        ...(state.problemCode ? { problemCode: state.problemCode } : {}),
         ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
         ...(state.diskSpace ? { disk: toInstallDisk(state.diskSpace) } : {}),
         ...(state.retryPage === 'agents' ? { onAgentsPage: true } : {}),

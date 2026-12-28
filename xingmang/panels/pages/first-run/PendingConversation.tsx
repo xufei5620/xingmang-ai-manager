@@ -4,6 +4,7 @@ import type { DesktopPlatform } from '../../app/types'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { ProblemCode } from '../../ui/ProblemCode'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { resolveBirdMood } from './bird-motion'
 import { FirstRunBirds } from './FirstRunBirds'
@@ -92,7 +93,7 @@ function InstallCard(props: PendingConversationProps) {
     return (
       <div className="first-run-card failed" role="alert">
         <b>{copy.title}</b>
-        <p>{copy.detail}</p>
+        <p>{copy.detail}{install.status === 'failed' && <ProblemCode code={install.problemCode} />}</p>
         <span className="first-run-card-buttons"><InstallButtons copy={copy} actions={installActions} /></span>
       </div>
     )

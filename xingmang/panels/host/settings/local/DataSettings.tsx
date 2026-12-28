@@ -114,6 +114,7 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
       backupLimit={listed?.limit ?? 0}
       sendErrorReports={sendErrorReports}
       shareUsageStatistics={shareUsageStatistics}
+      usageUnavailable={settings.value.unavailable.includes('shareUsageStatistics')}
       onCleanUp={cleanUp}
       onPrivacyChange={change}
       onOpenLogs={() => void openLogs()}

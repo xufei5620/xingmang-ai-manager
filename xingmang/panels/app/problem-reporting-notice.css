@@ -1,0 +1,28 @@
+.xm-problem-notice {
+  position: absolute;
+  bottom: 18px;
+  right: 20px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(550px, 100% - 40px);
+  padding: 14px 16px;
+  border: 1px solid var(--line-2);
+  border-radius: 16px;
+  box-shadow: var(--shadow-popover);
+  background: var(--card);
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-app-region: no-drag;
+}
+.xm-problem-notice > svg { flex: none; color: var(--blue); }
+.xm-problem-notice > button { flex: none; }
+/* 登录表单在右边，始终给它留出最小宽度和两边的间距。 */
+.xm-overlay-root[data-signed-out='true'] > .xm-problem-notice {
+  left: 20px;
+  right: auto;
+  width: min(550px, 50% - 40px, 100% - 492px);
+}
+/* 不让被弹窗或菜单盖住的按钮进入键盘的焦点顺序。 */
+.xm-overlay-root:has(.xm-dialog-layer, .xm-popover) > .xm-problem-notice { display: none; }

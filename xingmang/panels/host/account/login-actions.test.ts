@@ -13,6 +13,19 @@ function open(account: Partial<AccountDomainService>) {
 }
 
 describe('login actions', () => {
+  it('keeps the problem code on password, saved-account and two-factor errors without changing recovery actions', async () => {
+    const problemCode = 'P05-app-auth'
+    const { actions } = open({
+      login: async () => ({ ok: false, error: { code: 'INVALID_CREDENTIALS', customerMessage: '登录失败', retryable: false, problemCode } }),
+      switchSavedAccount: async () => ({ ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '连接失败', retryable: true, problemCode: 'P05-app-net' } }),
+      submitTwoFactorCode: async () => ({ ok: false, error: { code: 'TWO_FACTOR_EXPIRED', customerMessage: '验证已超时', retryable: false, problemCode } }),
+    })
+    await expect(actions.onSubmit(typed)).resolves.toMatchObject({ error: { problemCode, action: { kind: 'forgot-password' } }, focusField: 'pwd' })
+    await expect(actions.onSubmit({ ...typed, useSavedPassword: true })).resolves.toMatchObject({ error: { problemCode }, clearSavedPassword: true })
+    await expect(actions.onSelectSavedAccount('s8')).resolves.toMatchObject({ error: { problemCode: 'P05-app-net', highlightBox: false } })
+    await expect(actions.onVerifyCode('123456', 'two-factor')).resolves.toMatchObject({ nextStep: 'in', error: { problemCode, field: 'pwd', highlightBox: false } })
+  })
+
   it('signs in with the typed password', async () => {
     const login = vi.fn(async () => uiOk({ status: 'authenticated' as const, session }))
     const { actions, onSignedIn } = open({ login })

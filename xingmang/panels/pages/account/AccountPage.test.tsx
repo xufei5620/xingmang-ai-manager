@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { AccountPage, type AccountPageProps } from './AccountPage'
+import { AccountSwitcher } from './AccountSwitcher'
 
 function doNothing() {}
 
@@ -27,6 +28,15 @@ function draw(change: Partial<AccountPageProps> = {}): string {
 }
 
 describe('account page', () => {
+  it('shows a copyable code only alongside a failed account switch', () => {
+    const props = { accounts: [], onBack: doNothing, onAdd: doNothing, onSwitch: doNothing, onRemove: doNothing }
+    const html = renderToStaticMarkup(<AccountSwitcher {...props} failure="连接失败" problemCode="P05-app-net" />)
+    expect(html).toContain('连接失败')
+    expect(html).toContain('P05-app-net')
+    expect(html).toContain('aria-label="复制问题编号"')
+    expect(renderToStaticMarkup(<AccountSwitcher {...props} failure="移除失败" />)).not.toContain('复制问题编号')
+  })
+
   it('shows only what this account can do', () => {
     const html = draw()
     for (const hidden of ['修改昵称', '修改密码', '记住密码', '登录设备', '注销账号']) expect(html).not.toContain(hidden)

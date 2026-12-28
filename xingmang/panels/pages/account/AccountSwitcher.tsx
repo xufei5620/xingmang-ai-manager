@@ -4,6 +4,7 @@ import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { isRepeatedClick, useDeliberateClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { PopoverCard } from '../../ui/Popover'
+import { ProblemCode } from '../../ui/ProblemCode'
 import type { SavedAccount } from './types'
 import './account.css'
 
@@ -12,6 +13,7 @@ interface AccountSwitcherProps {
   /** 正在换到哪一个，换完之前不能再点。 */
   switchingId?: string
   failure?: string
+  problemCode?: string
   /** 跟在那句失败后面的按钮。 */
   failureAction?: { readonly label: string; onSelect(): void }
   /** 有对话正在回答，换账号会把它们停掉；有画布还没存上，换了就没了。先问一句。 */
@@ -53,7 +55,7 @@ function SwitchAccountAsk({ runningTaskCount, unsavedBoardCount = 0, onConfirm, 
 }
 
 /** 放在左下角的菜单里，跟账号菜单同一个位置。 */
-export function AccountSwitcher({ accounts, switchingId, failure, failureAction, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
+export function AccountSwitcher({ accounts, switchingId, failure, problemCode, failureAction, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
   const [removingId, setRemovingId] = useState<string>()
   const removing = accounts.find(({ id }) => id === removingId)
   function renderScreen() {
@@ -84,7 +86,13 @@ export function AccountSwitcher({ accounts, switchingId, failure, failureAction,
               {!account.current && <IconButton icon="x" iconSize={16} label={`移除账号 ${account.name}`} title="移除账号" disabled={switchingId !== undefined} onClick={() => setRemovingId(account.id)} />}
             </div>
           ))}
-          {failure && <p className="account-switcher-failure" role="alert">{failure}{failureAction && <button type="button" className="xm-link" onClick={failureAction.onSelect}>{failureAction.label}</button>}</p>}
+          {failure && (
+            <p className="account-switcher-failure" role="alert">
+              {failure}
+              {failureAction && <button type="button" className="xm-link" onClick={failureAction.onSelect}>{failureAction.label}</button>}
+              <ProblemCode code={problemCode} />
+            </p>
+          )}
         </PopoverCard>
         <PopoverCard><MenuRow icon="user-plus" label="添加账号" onSelect={onAdd} /></PopoverCard>
       </>

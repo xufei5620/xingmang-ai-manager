@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { InstallCancelledError } from '../install-cancellation'
 import type { FirstRunCustomerProfile, FirstRunProvider } from './default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome } from './dispatch'
 import { createFirstRunService, type FirstRunServiceOptions } from './first-run-service'
@@ -215,6 +216,87 @@ describe('first run journey', () => {
     await waiting.finishInstall()
     expect(waiting.world.attempts).toHaveLength(1)
     expect(onInstallFinished).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['dsh', 'download', new Error('ECONNRESET private-registry'), 'P01-ds-dl-cut'],
+    ['dsh', 'download', new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }), 'P01-ds-dl-cut'],
+    ['codex', 'download', new Error('net::ERR_CONNECTION_RESET'), 'P01-cx-dl-cut'],
+    ['codex', 'download', new Error('getaddrinfo ENOTFOUND private-registry'), 'P01-cx-dl-net'],
+    ['codex', 'download', new Error('ETIMEDOUT'), 'P01-cx-dl-time'],
+    ['codex', 'install', new Error('EINTEGRITY private-file'), 'P01-cx-vf-hash'],
+    ['claude', 'install', new Error('EPERM private-file'), 'P01-cc-in-perm'],
+    ['claude', 'install', new Error('EBUSY private-file'), 'P01-cc-in-busy'],
+    ['claude', 'configure', new Error('ENOSPC private-file'), 'P01-cc-cf-disk'],
+  ] as const)('uses the same short problem code in events and snapshots for %s at %s (%#)', async (providerId, step, error, problemCode) => {
+    const { world, service, state } = createWorld()
+    world.profile = { ...world.profile, explicitDefaultProviderId: providerId }
+    await state()
+    world.installs[0].progress({ phase: step === 'configure' ? 'verifying' : 'installing-tool', step })
+    world.installs[0].done.reject(error)
+    await settle()
+    const { installState } = await state()
+    expect(installState).toMatchObject({ phase: 'failed', providerId, problemCode })
+    expect(JSON.stringify(installState)).not.toContain('private-')
+    expect(world.events).toContainEqual(expect.objectContaining({ type: 'install-state-changed', installState }))
+    expect((await service.retryDefaultToolInstall()).ok).toBe(true)
+    expect((await state()).installState).not.toHaveProperty('problemCode')
+  })
+
+  it.each([
+    new InstallCancelledError('ECONNRESET'), new Error('已取消管理员授权'), new Error('请重启电脑后再安装 DeepSeek Harness'),
+  ])('omits problem codes when installation was cancelled or needs a restart (%s)', async (error) => {
+    const { world, state } = createWorld()
+    await state()
+    world.installs[0].progress({ phase: 'installing-runtime', step: 'runtime' })
+    world.installs[0].done.reject(error)
+    await settle()
+    expect((await state()).installState).not.toHaveProperty('problemCode')
+  })
+
+  it('does not label a pre-install prompt error as a failed download', async () => {
+    const { world, state } = createWorld()
+    world.confirmInstall = async () => { throw new Error('ECONNRESET') }
+    await state()
+    const { installState } = await state()
+    expect(installState.phase).toBe('failed')
+    expect(installState).not.toHaveProperty('problemCode')
+    expect(world.installs).toEqual([])
+  })
+
+  it('omits codes while waiting in the queue and when reloading after a successful install', async () => {
+    const { world, state, service } = createWorld()
+    await state()
+    world.installs[0].progress({ phase: 'queued', step: 'runtime' })
+    world.installs[0].done.reject(new Error('ECONNRESET'))
+    await settle()
+    expect((await state()).installState).not.toHaveProperty('problemCode')
+
+    expect((await service.retryDefaultToolInstall()).ok).toBe(true)
+    await settle()
+    const reload = deferred<void>()
+    world.chatReady = reload.promise
+    world.installs[1].progress({ phase: 'installing-tool', step: 'download' })
+    world.installs[1].done.resolve()
+    await settle()
+    reload.reject(new Error('ECONNRESET'))
+    await settle()
+    const { installState } = await state()
+    expect(installState).toMatchObject({ phase: 'failed', failureKind: 'network' })
+    expect(installState).not.toHaveProperty('problemCode')
+  })
+
+  it('does not infer a step or code from an install failure shared by the agents page', async () => {
+    const { state } = createWorld({
+      installs: {
+        current: () => null, interrupted: () => false, deepSeekCancelled: () => false,
+        failure: (id) => id === 'codex' ? { reason: 'network', detail: '网络连接中断' } : null,
+        forget() {}, start: () => null, prepare() {}, subscribe: () => () => {},
+      },
+    })
+    const { otherInstalls } = await state()
+    expect(otherInstalls).toMatchObject([{ providerId: 'codex', phase: 'failed', retryPage: 'agents' }])
+    expect(otherInstalls?.[0]).not.toHaveProperty('problemCode')
   })
 
   it('pauses the message when the install fails and resumes it after a retry', async () => {
@@ -728,6 +810,7 @@ describe('first run journey', () => {
     await settle()
     const { installState } = await state()
     expect(installState).toMatchObject({ phase: 'failed', failureKind: 'disk-space', diskSpace: { requiredBytes: gib, availableBytes: gib / 4, volumeLabel: 'C 盘' } })
+    expect(installState).toHaveProperty('problemCode', 'P01-ds-ck-disk')
     expect(JSON.stringify(installState)).not.toContain('someone')
     expect(world.installs).toEqual([])
   })

@@ -903,6 +903,52 @@ describe('UI and window preferences', () => {
     expect(readAppSettings(filePath)).not.toHaveProperty('usageStatsNoticeShown')
   })
 
+  it('keeps the problem reporting notice separate from earlier notices and privacy choices', async () => {
+    const filePath = temporarySettingsPath()
+    const previous = settings({ crashReporting: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true })
+    await writeAppSettings(filePath, previous)
+    expect(readAppSettings(filePath)).not.toHaveProperty('problemReportingNoticeShown')
+    await updateAppSettings(filePath, { version: 2, problemReportingNoticeShown: true })
+    expect(readAppSettings(filePath)).toEqual({ ...previous, problemReportingNoticeShown: true })
+    await updateAppSettings(filePath, { version: 2, problemReportingNoticeShown: false })
+    await normalizeAppSettings(filePath)
+    expect(readAppSettings(filePath)).toEqual({ ...previous, problemReportingNoticeShown: true })
+    for (const value of [false, 1, 'true', null, {}]) {
+      fs.writeFileSync(filePath, JSON.stringify({ ...previous, problemReportingNoticeShown: value }), 'utf8')
+      expect(readAppSettings(filePath)).toEqual(previous)
+    }
+  })
+
+  it('does not mark the problem reporting notice shown when the write fails', async () => {
+    const filePath = temporarySettingsPath()
+    await writeAppSettings(filePath, settings())
+    const update = { version: 2, problemReportingNoticeShown: true } as const
+    await expect(updateAppSettings(filePath, update, { beforeReplace: () => { throw new Error('disk') } })).rejects.toThrow('disk')
+    expect(readAppSettings(filePath)).toEqual(settings())
+    await updateAppSettings(filePath, update)
+    expect(readAppSettings(filePath)).toEqual(settings({ problemReportingNoticeShown: true }))
+  })
+
+  it('never replaces damaged preferences with defaults just to remember the problem notice', async () => {
+    const filePath = temporarySettingsPath()
+    const update = { version: 2, problemReportingNoticeShown: true } as const
+    fs.writeFileSync(filePath, '{"version":2,"crashReporting":f', 'utf8')
+    fs.writeFileSync(`${filePath}.bak`, '{', 'utf8')
+    await expect(updateAppSettings(filePath, update)).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{"version":2,"crashReporting":f')
+    expect(fs.readFileSync(`${filePath}.bak`, 'utf8')).toBe('{')
+  })
+
+  it('remembers the notice on a new installation and preserves legacy choices when concurrent updates are queued', async () => {
+    const filePath = temporarySettingsPath()
+    const update = { version: 2, problemReportingNoticeShown: true } as const
+    await updateAppSettings(filePath, update)
+    expect(readAppSettings(filePath).problemReportingNoticeShown).toBe(true)
+    fs.writeFileSync(filePath, JSON.stringify(settings({ uiScale: '110' })), 'utf8')
+    await Promise.all([updateAppSettings(filePath, { version: 2, crashReporting: false }), updateAppSettings(filePath, update)])
+    expect(readAppSettings(filePath)).toMatchObject({ uiScale: '110', crashReporting: false, problemReportingNoticeShown: true })
+  })
+
   it('migrates old v2 records to the first-run light and mist appearance', async () => {
     const filePath = temporarySettingsPath()
     await writeAppSettings(filePath, settings())

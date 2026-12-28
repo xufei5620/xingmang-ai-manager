@@ -22,6 +22,14 @@ function pendingSend(patch: Partial<FirstRunPendingSendSnapshot>): FirstRunPendi
 }
 
 describe('reading the install state', () => {
+  it('passes the host problem code only for a failed installation and never derives it from the message', () => {
+    const problemCode = 'P01-ds-dl-cut'
+    const failed = installState({ phase: 'failed', failureKind: 'network', customerMessage: '网络连接中断' })
+    expect(readInstallView({ ...failed, problemCode }, false)).toEqual({ status: 'failed', failure: 'network', percent: null, problemCode })
+    expect(readInstallView(failed, false)).not.toHaveProperty('problemCode')
+    expect(readInstallView({ ...failed, phase: 'ready', problemCode }, false)).toEqual({ status: 'ready' })
+  })
+
   it('keeps the pending cancellation visible on the home page', () => {
     const view = readInstallView(installState({ phase: 'installing-runtime', step: 'cancelling' }), false)
     expect(view).toEqual({ status: 'installing', stage: 'cancelling', percent: null })

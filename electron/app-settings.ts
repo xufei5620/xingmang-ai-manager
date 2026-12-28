@@ -186,6 +186,8 @@ export interface AppSettings {
    * 告知不改开关，开关本身在系统界面设置那份文件里（privacy.anonymousUsage）。
    */
   usageStatsNoticeShown?: boolean
+  /** 这台电脑已单独说明问题自查上报（X-66）。只落 true，不从上面两条告知或开关推断。 */
+  problemReportingNoticeShown?: boolean
   /**
    * Consent for the Codex Desktop Chinese runtime patch (E-S3). That patch
    * needs a loopback CDP port which stays open for the whole Codex session and
@@ -303,6 +305,8 @@ export interface AppSettingsUpdate {
   crashReportingNoticeShown?: boolean
   /** Same as crashReportingNoticeShown. */
   usageStatsNoticeShown?: boolean
+  /** Only the 1.0 notice sets this. False or absent never clears it. */
+  problemReportingNoticeShown?: boolean
   codexDesktopChineseRuntimePatch?: CodexChineseRuntimePatchChoice
   uiSkin?: AppUiSkin | 'auto'
   reducedMotion?: boolean
@@ -585,6 +589,7 @@ function parseSettingsValue(value: unknown): AppSettings {
     ...(value.crashReporting === false ? { crashReporting: false as const } : {}),
     ...(value.crashReportingNoticeShown === true ? { crashReportingNoticeShown: true as const } : {}),
     ...(value.usageStatsNoticeShown === true ? { usageStatsNoticeShown: true as const } : {}),
+    ...(value.problemReportingNoticeShown === true ? { problemReportingNoticeShown: true as const } : {}),
     ...(codexDesktopChineseRuntimePatch !== undefined ? { codexDesktopChineseRuntimePatch } : {}),
     uiSkin: uiSkin ?? 'mist',
     ...(optionalBoolean(value.reducedMotion, false) ? { reducedMotion: true as const } : {}),
@@ -833,6 +838,7 @@ export function mergeAppSettings(base: AppSettings, update: AppSettingsUpdate): 
     ...(crashReporting === false ? { crashReporting: false as const } : {}),
     ...(update.crashReportingNoticeShown === true || base.crashReportingNoticeShown === true ? { crashReportingNoticeShown: true as const } : {}),
     ...(update.usageStatsNoticeShown === true || base.usageStatsNoticeShown === true ? { usageStatsNoticeShown: true as const } : {}),
+    ...(update.problemReportingNoticeShown === true || base.problemReportingNoticeShown === true ? { problemReportingNoticeShown: true as const } : {}),
     ...(codexDesktopChineseRuntimePatch !== undefined ? { codexDesktopChineseRuntimePatch } : {}),
     uiSkin,
     ...(reducedMotion ? { reducedMotion: true as const } : {}),
@@ -864,7 +870,14 @@ export function updateAppSettings(
   // the stale-base race this function exists to close, just with a narrower
   // window.
   return enqueueSettingsOperation(filePath, async () => {
-    const merged = mergeAppSettings(readAppSettings(filePath, homeDirectory), update)
+    // 单纯记下告知时，不能拿读取失败后临时显示的默认值盖掉客户原有的隐私选择。
+    const stored = update.problemReportingNoticeShown === true
+      ? readPrimarySettings(filePath) ?? tryReadSettings(`${filePath}.bak`)
+      : readAppSettings(filePath, homeDirectory)
+    if (!stored && (assertSafeDataFile(filePath, '应用设置文件') || assertSafeDataFile(`${filePath}.bak`, '应用设置备份'))) {
+      throw new Error('设置无法读取，未保存问题报告说明。')
+    }
+    const merged = mergeAppSettings(stored ?? defaultAppSettings(homeDirectory), update)
     await writeSettingsIfChanged(filePath, merged, hooks)
     return merged
   })

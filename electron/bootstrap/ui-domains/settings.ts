@@ -191,6 +191,7 @@ export function createSettingsRuntime(
     })
     return {
       settings,
+      problemReportingNoticeShown: stored.problemReportingNoticeShown === true,
       unavailable,
       pendingRestart,
       launchAtLoginNote: platform && platform.startup.requested && !platform.startup.enabled ? platform.startup.note : null,
@@ -281,6 +282,13 @@ export function createSettingsRuntime(
     service: {
       getSettings: async () => ({ ok: true, data: buildSnapshot() }),
       updateSettings: (input) => settle(async () => {
+        if (input.problemReportingNoticeShown === true) {
+          // 和旧告知一样，只记这台电脑说过了，不触发改主题、检查更新等设置联动。
+          await systemService.updateStoredConfig({ version: 2, problemReportingNoticeShown: true })
+          const snapshot = buildSnapshot()
+          if (!snapshot.problemReportingNoticeShown) throw new SettingsError('SAVE_FAILED', '告知记录保存失败，请重试')
+          return snapshot
+        }
         const update = buildStoredUpdate(input, site)
         if (update) await save(update)
         await changePlatform(input)

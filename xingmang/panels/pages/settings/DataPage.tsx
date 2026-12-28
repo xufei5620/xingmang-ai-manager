@@ -49,6 +49,7 @@ interface DataPageProps {
   transfer?: DataTransfer
   sendErrorReports: boolean
   shareUsageStatistics: boolean
+  usageUnavailable?: boolean
   /** 没读到就不给，不显示一个点了没内容的按钮。 */
   legalDocuments?: ReadonlyArray<LoginLegalDocument>
   /** 点开“开源许可”时读随包的清单。没接通就不给，那一行也不显示。 */
@@ -106,7 +107,11 @@ export function DataPage(props: DataPageProps) {
       <SettingsHeading>隐私</SettingsHeading>
       <SettingsCard>
         <SettingsRow title="自动发送错误报告" description="不包含文件内容和 API Key"><Switch label="自动发送错误报告" checked={props.sendErrorReports} onChange={(sendErrorReports) => props.onPrivacyChange({ sendErrorReports })} /></SettingsRow>
-        <SettingsRow title="匿名使用统计"><Switch label="匿名使用统计" checked={props.shareUsageStatistics} onChange={(shareUsageStatistics) => props.onPrivacyChange({ shareUsageStatistics })} /></SettingsRow>
+        {!props.usageUnavailable && <SettingsRow title="匿名使用统计"><Switch label="匿名使用统计" checked={props.shareUsageStatistics} onChange={(shareUsageStatistics) => props.onPrivacyChange({ shareUsageStatistics })} /></SettingsRow>}
+        <SettingsRow
+          title={props.usageUnavailable ? '暂时读不到匿名使用统计设置' : props.sendErrorReports && props.shareUsageStatistics ? '问题自动上报' : '问题自动上报已关闭'}
+          description={props.usageUnavailable ? '设置恢复前不会自动发送问题报告。' : '两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。报告包含版本和系统，不含账号、对话和文件。'}
+        />
         <SettingsRow title="运行日志"><Button aria-label="查看运行日志" onClick={props.onOpenLogs}>查看</Button></SettingsRow>
         {legalDocuments && <SettingsRow title="用户协议和隐私政策"><Button aria-label="查看用户协议和隐私政策" onClick={() => setDialog('legal')}>查看</Button></SettingsRow>}
         {onReadLicenses && <SettingsRow title="开源许可"><Button aria-label="查看开源许可" onClick={() => setDialog('licenses')}>查看</Button></SettingsRow>}

@@ -22,6 +22,7 @@ export interface LoginErrorAction {
 
 export interface LoginErrorState {
   readonly message: string
+  readonly problemCode?: string
   readonly field?: Exclude<LoginFieldId, 'iv'>
   /** 缺省为 true，红框高亮输入框；网络中断与历史账号两步验证可设为 false。 */
   readonly highlightBox?: boolean

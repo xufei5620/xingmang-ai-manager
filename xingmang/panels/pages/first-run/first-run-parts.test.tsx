@@ -33,6 +33,25 @@ function renderConversation(patch: Partial<PendingConversationProps>): string {
 }
 
 describe('install bar', () => {
+  it('shows the problem code with the original explanation and actions on both installation surfaces', () => {
+    const view = { status: 'failed', failure: 'network', percent: null, problemCode: 'P01-ds-dl-cut' } as const
+    const installActions = { ...actions, onCheckNetwork: nothing }
+    const bar = renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={installActions} />)
+    const card = renderConversation({ install: view, installActions })
+    for (const html of [bar, card]) {
+      for (const text of ['网络连接中断', '恢复连接后可继续安装', '重试', '检测网络', view.problemCode, 'aria-label="复制问题编号"']) {
+        expect(html).toContain(text)
+      }
+    }
+    expect(renderConversation({ install: view, message: { text: '周报', attachments: [], failure: 'network' } })).not.toContain(view.problemCode)
+  })
+
+  it('keeps the copy action hidden when an older host returns only the failure reason', () => {
+    const view = { status: 'failed', failure: 'network', percent: null } as const
+    const bar = renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={actions} />)
+    for (const html of [bar, renderConversation({ install: view })]) expect(html).not.toContain('复制问题编号')
+  })
+
   it('writes no number when the size is unknown', () => {
     const html = renderToStaticMarkup(<InstallBar target={target} view={{ status: 'installing', stage: 'download', percent: null }} platform="windows" actions={actions} />)
     expect(html).toContain('正在安装 DeepSeek')
